@@ -134,7 +134,9 @@ route, stays with each service and is described in that service's section.
   service keeps its own copy of these rules.
 - ES reads the caller from the TLS connection its server accepted: its
   server accepts each connection through `internal/callerauth`, which does
-  the TLS handshake, hands the connection's TLS state to no other code and
+  a full TLS handshake on every connection (it resumes no session, and
+  refuses a server configuration whose callbacks could see or decide the
+  verified chains), hands the connection's TLS state to no other code and
   keeps the connection with its requests (the `http.Server` ConnContext
   hook); its API reads the caller from that connection, never from the
   request, which carries no TLS state. ARS, AGS, EGS, and CGS read it from

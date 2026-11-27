@@ -802,7 +802,8 @@ func TestARunNoGrantNamesReachesNoContentPolicyWhateverItsRuntimeProfile(t *test
 // pass unseen; a lookalike that is not a use fails them too. Reflection,
 // unsafe and cgo are outside what the test sees; a new import of any of them
 // in a production file fails TestOperationalGuardImportInventoryIsExact.
-// Edits to grantcaller itself are reviewed as part of the trust root. Moving
+// Edits to grantcaller itself, and to callerauth (internal/callerauth and
+// the packages below it), are reviewed as part of the trust root. Moving
 // one real caller to where another belongs is outside every check: a Caller
 // copied from one variable to another still names a real connection's or
 // delivery's caller, so any edit to how a request's or a delivery's caller is

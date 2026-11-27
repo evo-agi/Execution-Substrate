@@ -883,9 +883,13 @@ Grants live in ES deployment configuration at
     which does the connection's TLS handshake itself, verifying the client's
     certificate chain, and hands the connection's TLS state to no other
     code: a request carries none, and no other package can read or change
-    the certificates the handshake verified. Caller authentication keeps the
-    connection with its requests under a context key no other package can
-    set and reads the caller from that state. Only caller authentication can
+    the certificates the handshake verified. It resumes no TLS session, so
+    every connection's chain comes from that connection's own full
+    handshake, and it refuses a server configuration that names no client
+    CAs or that sets a callback that sees or decides the verified chains,
+    during the handshake or when a session is saved or resumed. Caller
+    authentication keeps the connection with its requests under a context
+    key no other package can set and reads the caller from that state. Only caller authentication can
     make such a connection caller, and admission takes no other kind.
     Admission keeps the caller in a type whose fields only its own small
     package can set, and that package builds one only from a connection
@@ -899,9 +903,10 @@ Grants live in ES deployment configuration at
     and only the ES API reads a caller from one; and that admission builds a
     delivery's caller in one place, from the peer its handoff authenticated.
     Outside those checks are reflection, unsafe and cgo, whose imports the
-    import inventory pins file by file; edits to caller authentication, to
-    that small package and to ES's server setup (which CA it trusts and
-    which listener it serves), which are reviewed as the trust root; and
+    import inventory pins file by file; edits to caller authentication
+    (`internal/callerauth` and the packages below it), to that small
+    package and to ES's server setup (which CAs it trusts and which
+    listener it serves), which are reviewed as the trust root; and
     moving one real caller to where another belongs, so any edit to how a
     request's or a delivery's caller is chosen is an auditor-reviewed
     change;

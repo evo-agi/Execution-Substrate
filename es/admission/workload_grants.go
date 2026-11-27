@@ -149,9 +149,10 @@ func newWorkloadGrantFacts(caller grantcaller.Caller, runtimeProfile string, art
 // It takes a callerauth.ConnectionCaller, which only callerauth can make,
 // and only from a TLS connection that ES's server accepted through
 // callerauth.NewListener and handed it through its ConnContext hook, under a
-// context key no other package can set. That listener does the handshake
-// and hands the connection's TLS state to no other code, so the verified
-// chain is set by the handshake only and no other package can reach it.
+// context key no other package can set. That listener does a full
+// handshake on every connection, resumes no TLS session, and hands the
+// connection's TLS state to no other code, so the verified chain is set by
+// the connection's own handshake only and no other package can reach it.
 // Admission keeps the caller as a grantcaller.Caller, whose fields only
 // package grantcaller can set. So the Go compiler keeps a value from a
 // request, a header, the evidence, configuration or a built connection
