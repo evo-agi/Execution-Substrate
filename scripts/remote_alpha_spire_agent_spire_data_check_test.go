@@ -555,6 +555,97 @@ func TestRemoteAlphaSPIREAgentRootParsesNoSPIREData(t *testing.T) {
 	})
 }
 
+// The driver of TestRemoteAlphaSPIREAgentOwnerRootChecksIsTheOpenedFilesNotThePathsOwner:
+// it replaces read_regular_file by a wrapper that returns the real bytes of
+// agent-data.json with the descriptor's stat changed to another owner, and
+// prints what read_local_agent makes of it.
+const spireAgentOpenedFileOwnerDriver = `import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("ra_opened_file_owner", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
+spec.loader.exec_module(mod)
+root, other_uid = sys.argv[2], int(sys.argv[3])
+cfg = json.load(open(os.path.join(root, "layout.json")))
+L = mod.Layout(**{k: tuple(v) if isinstance(v, list) else v for k, v in cfg.items()})
+r = mod.Runner(L, mod.Report("status", True))
+real = mod.read_regular_file
+def read_a_file_another_account_owns(path, limit=1 << 20):
+    got = real(path, limit)
+    if got is None or os.path.basename(path) != "agent-data.json":
+        return got
+    st = got[1]
+    fields = [st.st_mode, st.st_ino, st.st_dev, st.st_nlink, other_uid, st.st_gid, st.st_size,
+              int(st.st_atime), int(st.st_mtime), int(st.st_ctime)]
+    return got[0], os.stat_result(fields)
+mod.read_regular_file = read_a_file_another_account_owns
+print(json.dumps({"agent": mod.read_local_agent(r)}))
+`
+
+// Root passes agent-data.json to the SPIRE data check only when the SPIRE
+// account owns the file root opened. The owner must come from the stat of
+// the descriptor root read, not from a second lookup by path: between
+// root's open and such a lookup the SPIRE account, which owns the
+// directory, can remove every name of the file root opened and put a file
+// of its own at the path. Nor may a root-owned file pass, which is what
+// that file would be.
+//
+// A sequential test cannot make the opened file and the file at the path
+// differ, so the driver above reports the opened file's owner as another
+// account's while the file at the path stays the test user's, who is the
+// layout's SPIRE account. A rule that reads the owner by path, or by group,
+// or lets uid 0 through, passes the bytes on. As root the case with owner
+// uid 0 skips, as the SPIRE account of the fixture is then root.
+func TestRemoteAlphaSPIREAgentOwnerRootChecksIsTheOpenedFilesNotThePathsOwner(t *testing.T) {
+	cur, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	curUID, err := strconv.Atoi(cur.Uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name string
+		uid  int
+	}{{"root_owns_the_opened_file", 0}, {"another_account_owns_the_opened_file", curUID + 1}} {
+		t.Run(c.name, func(t *testing.T) {
+			if c.uid == curUID {
+				t.Skip("the test user is the account that owns the opened file")
+			}
+			a := newSPIREAgentDataCheckRoot(t)
+			spireAgentDataCheckAgent(t, a) // agent-data.json is the test user's, and the layout's SPIRE account is the test user
+			layout, err := json.Marshal(a.layout)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.write(filepath.Join(a.root, "layout.json"), string(layout), 0o644)
+			driver := filepath.Join(a.root, "opened-file-owner-driver.py")
+			a.write(driver, spireAgentOpenedFileOwnerDriver, 0o644)
+			cmd := exec.Command(a.python, "-I", "-B", driver, a.module, a.root, strconv.Itoa(c.uid))
+			cmd.Dir = executionSubstrateRepoRoot
+			var stderr strings.Builder
+			cmd.Stderr = &stderr
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("driver: %v (stderr %q)", err, stderr.String())
+			}
+			var doc map[string]any
+			if err := json.Unmarshal(out, &doc); err != nil {
+				t.Fatalf("driver printed %q: %v", out, err)
+			}
+			agent, _ := doc["agent"].(map[string]any)
+			reason, _ := agent["reason"].(string)
+			want := "agent-data.json is owned by uid " + strconv.Itoa(c.uid) + ", not " + cur.Username
+			if agent["state"] != "unreadable" || !strings.Contains(reason, want) {
+				t.Fatalf("a file owned by uid %d opened while the path's file is the SPIRE account's: %v; want unreadable, %q", c.uid, doc, want)
+			}
+			if views := spireAgentDataCheckLog(t, a, "view.log"); len(views) != 0 {
+				t.Fatalf("root passed the bytes of a file owned by uid %d to the SPIRE data check: %q", c.uid, views)
+			}
+		})
+	}
+}
+
 // Root still decodes JSON from SPIRE: the SPIRE data check's reply, and in
 // pin, recover and status the output of spire-server agent list, entry show
 // and token generate. Python's decoder is not certificate parsing; what
