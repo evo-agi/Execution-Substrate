@@ -93,8 +93,11 @@ func (a *App) Start(ctx context.Context) (string, error) {
 	// Caller authentication's listener does each connection's TLS handshake
 	// and hands the connection's TLS state to no other code, so a request
 	// carries none (r.TLS is nil) and the certificates its caller is read
-	// from cannot be changed outside internal/callerauth.
-	tlsListener, err := callerauth.NewListener(listener, tlsConfig)
+	// from cannot be changed outside internal/callerauth. It resumes no TLS
+	// session. Given the server, it bounds each handshake by the server's
+	// timeouts and logs a refused one to the server's error log, as Go's HTTP
+	// server does for the handshakes it runs itself.
+	tlsListener, err := callerauth.NewListener(listener, tlsConfig, a.httpServer)
 	if err != nil {
 		listener.Close()
 		return "", fmt.Errorf("listen: %w", err)

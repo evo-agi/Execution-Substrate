@@ -127,7 +127,7 @@ func tcpListener(t *testing.T) net.Listener {
 // connection beneath it, so Go's HTTP server records no TLS state on its
 // requests, and Hijack hands a handler nothing more.
 func TestNewListenerConnectionsHandOutNoTLSState(t *testing.T) {
-	listener, err := callerauth.NewListener(tcpListener(t), &tls.Config{})
+	listener, err := callerauth.NewListener(tcpListener(t), &tls.Config{ClientCAs: x509.NewCertPool()}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,26 +160,46 @@ func TestNewListenerConnectionsHandOutNoTLSState(t *testing.T) {
 	}
 }
 
-// NewListener refuses a configuration with a callback that sees the
-// verified chains during the handshake, or with an ALPN protocol Go's HTTP
-// server would not speak on its connections.
+// NewListener refuses a configuration that names no client CAs (Go would
+// verify client certificates against the system's roots), one with a
+// callback that sees the verified chains during the handshake, one with a
+// session callback, which sees the verified chains when a session is saved
+// and decides them when it is resumed, and one with an ALPN protocol Go's
+// HTTP server would not speak on its connections. Each other configuration
+// below names client CAs, so it is refused for its own field.
 func TestNewListenerRefusesAConfigurationThatCouldChangeTheVerifiedChains(t *testing.T) {
 	inner := tcpListener(t)
+	withCAs := func(set func(*tls.Config)) *tls.Config {
+		config := &tls.Config{ClientCAs: x509.NewCertPool()}
+		set(config)
+		return config
+	}
 	for name, config := range map[string]*tls.Config{
-		"nil":                   nil,
-		"GetConfigForClient":    {GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) { return nil, nil }},
-		"VerifyPeerCertificate": {VerifyPeerCertificate: func([][]byte, [][]*x509.Certificate) error { return nil }},
-		"VerifyConnection":      {VerifyConnection: func(tls.ConnectionState) error { return nil }},
-		"h2":                    {NextProtos: []string{"h2", "http/1.1"}},
+		"nil":          nil,
+		"no ClientCAs": {ClientAuth: tls.RequireAndVerifyClientCert},
+		"GetConfigForClient": withCAs(func(c *tls.Config) {
+			c.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) { return nil, nil }
+		}),
+		"VerifyPeerCertificate": withCAs(func(c *tls.Config) {
+			c.VerifyPeerCertificate = func([][]byte, [][]*x509.Certificate) error { return nil }
+		}),
+		"VerifyConnection": withCAs(func(c *tls.Config) { c.VerifyConnection = func(tls.ConnectionState) error { return nil } }),
+		"WrapSession": withCAs(func(c *tls.Config) {
+			c.WrapSession = func(tls.ConnectionState, *tls.SessionState) ([]byte, error) { return nil, nil }
+		}),
+		"UnwrapSession": withCAs(func(c *tls.Config) {
+			c.UnwrapSession = func([]byte, tls.ConnectionState) (*tls.SessionState, error) { return nil, nil }
+		}),
+		"h2": withCAs(func(c *tls.Config) { c.NextProtos = []string{"h2", "http/1.1"} }),
 	} {
-		if listener, err := callerauth.NewListener(inner, config); err == nil || listener != nil {
+		if listener, err := callerauth.NewListener(inner, config, nil); err == nil || listener != nil {
 			t.Errorf("%s: NewListener accepted the configuration", name)
 		}
 	}
-	if listener, err := callerauth.NewListener(nil, &tls.Config{}); err == nil || listener != nil {
+	if listener, err := callerauth.NewListener(nil, withCAs(func(*tls.Config) {}), nil); err == nil || listener != nil {
 		t.Errorf("NewListener accepted no listener")
 	}
-	if _, err := callerauth.NewListener(inner, &tls.Config{NextProtos: []string{"http/1.1"}}); err != nil {
+	if _, err := callerauth.NewListener(inner, withCAs(func(c *tls.Config) { c.NextProtos = []string{"http/1.1"} }), nil); err != nil {
 		t.Errorf("http/1.1: %v", err)
 	}
 }
@@ -187,7 +207,7 @@ func TestNewListenerRefusesAConfigurationThatCouldChangeTheVerifiedChains(t *tes
 // A connection whose handshake has not completed has no caller, even when
 // ConnContext kept it.
 func TestAuthenticateConnectionRefusesAConnectionBeforeItsHandshake(t *testing.T) {
-	listener, err := callerauth.NewListener(tcpListener(t), &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert})
+	listener, err := callerauth.NewListener(tcpListener(t), &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: x509.NewCertPool()}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

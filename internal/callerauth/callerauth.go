@@ -29,9 +29,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"io"
+	"log"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"execution-substrate/internal/httpx"
@@ -243,32 +246,80 @@ func (a Authenticator) Authenticate(w http.ResponseWriter, r *http.Request) (Cal
 // the certificates its handshake verified. AuthenticateConnection reads the
 // caller from them.
 //
-// NewListener copies config, so later changes to config do not reach the
-// listener. It refuses a config that sets GetConfigForClient,
-// VerifyPeerCertificate or VerifyConnection, which see the verified chains
-// during the handshake and could change them, and one that offers an ALPN
-// protocol other than http/1.1, which Go's HTTP server would not speak on
-// this connection.
-func NewListener(inner net.Listener, config *tls.Config) (net.Listener, error) {
+// NewListener keeps its own copy of config and of the CA pool that
+// config.ClientCAs names, so later changes to either do not reach the
+// listener. It refuses a config:
+//   - that names no ClientCAs, with which Go would verify client
+//     certificates against the system's roots;
+//   - that sets GetConfigForClient, VerifyPeerCertificate or
+//     VerifyConnection, which see the verified chains during the handshake
+//     and could change them;
+//   - that sets WrapSession or UnwrapSession, which see the verified chains
+//     when a session is saved and decide them when it is resumed;
+//   - that offers an ALPN protocol other than http/1.1, which Go's HTTP
+//     server would not speak on this connection.
+//
+// Its copy turns session tickets off, whatever config says, so no
+// connection is resumed and every connection's verified chains come from
+// its own full handshake. On resumption Go re-checks a session's chains
+// only for their validity periods and, on Linux, for ending in a trusted
+// CA, not for their signatures, so a ticket that a stored or leaked ticket
+// key opens could name any caller. Which CAs config trusts stays ES's
+// server setup, reviewed as the trust root. Whether config verifies a
+// client certificate, and at what time, cannot make a caller:
+// AuthenticateConnection refuses a connection whose chain was not
+// verified, and checks every certificate's validity again at the time of
+// each request.
+//
+// Each connection's handshake runs at its first read or write. NewListener
+// treats it as Go's HTTP server treats the handshakes it runs itself,
+// taking from server, the server that will serve the listener, its
+// ErrorLog and its timeouts as they are when NewListener is called: the
+// handshake must end within the smallest positive of ReadHeaderTimeout,
+// ReadTimeout and WriteTimeout, or within an earlier deadline set on the
+// connection, after which the connection's own deadlines apply again; a
+// failed handshake is logged to ErrorLog, or to the standard logger when
+// ErrorLog is nil; and a client that sent plain HTTP gets a 400 response.
+// With a nil server, the handshake has no time bound of its own and a
+// failure is logged to the standard logger.
+func NewListener(inner net.Listener, config *tls.Config, server *http.Server) (net.Listener, error) {
 	switch {
 	case inner == nil:
 		return nil, errors.New("callerauth: no listener")
 	case config == nil:
 		return nil, errors.New("callerauth: no TLS configuration")
+	case config.ClientCAs == nil:
+		return nil, errors.New("callerauth: the TLS configuration names no client CAs")
 	case config.GetConfigForClient != nil || config.VerifyPeerCertificate != nil || config.VerifyConnection != nil:
 		return nil, errors.New("callerauth: the TLS configuration sets a callback that sees the verified chains")
+	case config.WrapSession != nil || config.UnwrapSession != nil:
+		return nil, errors.New("callerauth: the TLS configuration sets a session callback, which sees or decides the verified chains")
 	}
 	for _, protocol := range config.NextProtos {
 		if protocol != "http/1.1" {
 			return nil, errors.New("callerauth: the TLS configuration offers the ALPN protocol " + protocol)
 		}
 	}
-	return &listener{inner: inner, config: config.Clone()}, nil
+	own := config.Clone()
+	own.ClientCAs = config.ClientCAs.Clone()
+	own.SessionTicketsDisabled = true
+	l := &listener{inner: inner, config: own}
+	if server != nil {
+		l.errorLog = server.ErrorLog
+		for _, timeout := range []time.Duration{server.ReadHeaderTimeout, server.ReadTimeout, server.WriteTimeout} {
+			if timeout > 0 && (l.handshakeTimeout == 0 || timeout < l.handshakeTimeout) {
+				l.handshakeTimeout = timeout
+			}
+		}
+	}
+	return l, nil
 }
 
 type listener struct {
-	inner  net.Listener
-	config *tls.Config
+	inner            net.Listener
+	config           *tls.Config
+	errorLog         *log.Logger
+	handshakeTimeout time.Duration
 }
 
 func (l *listener) Accept() (net.Conn, error) {
@@ -276,7 +327,7 @@ func (l *listener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &serverConn{tls: tls.Server(c, l.config)}, nil
+	return &serverConn{tls: tls.Server(c, l.config), errorLog: l.errorLog, handshakeTimeout: l.handshakeTimeout}, nil
 }
 
 func (l *listener) Close() error   { return l.inner.Close() }
@@ -285,20 +336,123 @@ func (l *listener) Addr() net.Addr { return l.inner.Addr() }
 // serverConn is a connection NewListener accepted. It keeps its *tls.Conn in
 // an unexported field and forwards only the net.Conn methods and CloseWrite,
 // so neither its TLS state nor the connection beneath it leaves this
-// package.
+// package. It records the deadlines set on it, so that it can set them
+// again after a handshake with a time bound.
 type serverConn struct {
-	tls *tls.Conn
+	tls              *tls.Conn
+	errorLog         *log.Logger
+	handshakeTimeout time.Duration
+	handshook        sync.Once
+	refused          error
+
+	deadlines     sync.Mutex
+	readDeadline  time.Time
+	writeDeadline time.Time
 }
 
-func (c *serverConn) Read(b []byte) (int, error)         { return c.tls.Read(b) }
-func (c *serverConn) Write(b []byte) (int, error)        { return c.tls.Write(b) }
-func (c *serverConn) Close() error                       { return c.tls.Close() }
-func (c *serverConn) CloseWrite() error                  { return c.tls.CloseWrite() }
-func (c *serverConn) LocalAddr() net.Addr                { return c.tls.LocalAddr() }
-func (c *serverConn) RemoteAddr() net.Addr               { return c.tls.RemoteAddr() }
-func (c *serverConn) SetDeadline(t time.Time) error      { return c.tls.SetDeadline(t) }
-func (c *serverConn) SetReadDeadline(t time.Time) error  { return c.tls.SetReadDeadline(t) }
-func (c *serverConn) SetWriteDeadline(t time.Time) error { return c.tls.SetWriteDeadline(t) }
+// handshake runs the connection's TLS handshake once, as Go's HTTP server
+// runs the handshake of a *tls.Conn: within handshakeTimeout, when it is
+// positive, after which the deadlines set on the connection apply again;
+// and, when it fails, answering a client that sent plain HTTP with 400 and
+// logging the failure.
+func (c *serverConn) handshake() error {
+	c.handshook.Do(func() {
+		if c.handshakeTimeout > 0 {
+			c.deadlines.Lock()
+			bound := time.Now().Add(c.handshakeTimeout)
+			_ = c.tls.SetReadDeadline(earlierDeadline(bound, c.readDeadline))
+			_ = c.tls.SetWriteDeadline(earlierDeadline(bound, c.writeDeadline))
+			c.deadlines.Unlock()
+		}
+		err := c.tls.Handshake()
+		if c.handshakeTimeout > 0 {
+			c.deadlines.Lock()
+			_ = c.tls.SetReadDeadline(c.readDeadline)
+			_ = c.tls.SetWriteDeadline(c.writeDeadline)
+			c.deadlines.Unlock()
+		}
+		if err == nil {
+			return
+		}
+		c.refused = err
+		reason := err.Error()
+		var header tls.RecordHeaderError
+		if errors.As(err, &header) && header.Conn != nil && recordHeaderLooksLikeHTTP(header.RecordHeader) {
+			_, _ = io.WriteString(header.Conn, "HTTP/1.0 400 Bad Request\r\n\r\nClient sent an HTTP request to an HTTPS server.\n")
+			_ = header.Conn.Close()
+			reason = "client sent an HTTP request to an HTTPS server"
+		}
+		if c.errorLog != nil {
+			c.errorLog.Printf("http: TLS handshake error from %s: %v", c.tls.RemoteAddr(), reason)
+		} else {
+			log.Printf("http: TLS handshake error from %s: %v", c.tls.RemoteAddr(), reason)
+		}
+	})
+	return c.refused
+}
+
+// earlierDeadline returns set when it is a deadline earlier than bound, and
+// bound otherwise.
+func earlierDeadline(bound, set time.Time) time.Time {
+	if !set.IsZero() && set.Before(bound) {
+		return set
+	}
+	return bound
+}
+
+// recordHeaderLooksLikeHTTP reports whether the first five bytes a client
+// sent begin a plain HTTP request, as net/http decides it.
+func recordHeaderLooksLikeHTTP(header [5]byte) bool {
+	switch string(header[:]) {
+	case "GET /", "HEAD ", "POST ", "PUT /", "OPTIO":
+		return true
+	}
+	return false
+}
+
+func (c *serverConn) Read(b []byte) (int, error) {
+	if err := c.handshake(); err != nil {
+		return 0, err
+	}
+	return c.tls.Read(b)
+}
+
+func (c *serverConn) Write(b []byte) (int, error) {
+	if err := c.handshake(); err != nil {
+		return 0, err
+	}
+	return c.tls.Write(b)
+}
+
+func (c *serverConn) Close() error         { return c.tls.Close() }
+func (c *serverConn) CloseWrite() error    { return c.tls.CloseWrite() }
+func (c *serverConn) LocalAddr() net.Addr  { return c.tls.LocalAddr() }
+func (c *serverConn) RemoteAddr() net.Addr { return c.tls.RemoteAddr() }
+
+// The deadline setters record the deadline and set it on the connection at
+// once, during a handshake too, so that a deadline set to end a blocked
+// read or write does so.
+
+func (c *serverConn) SetDeadline(t time.Time) error {
+	c.deadlines.Lock()
+	defer c.deadlines.Unlock()
+	c.readDeadline, c.writeDeadline = t, t
+	return c.tls.SetDeadline(t)
+}
+
+func (c *serverConn) SetReadDeadline(t time.Time) error {
+	c.deadlines.Lock()
+	defer c.deadlines.Unlock()
+	c.readDeadline = t
+	return c.tls.SetReadDeadline(t)
+}
+
+func (c *serverConn) SetWriteDeadline(t time.Time) error {
+	c.deadlines.Lock()
+	defer c.deadlines.Unlock()
+	c.writeDeadline = t
+	return c.tls.SetWriteDeadline(t)
+}
 
 // connectionKey is the context key under which ConnContext keeps the
 // connection a server accepted. It is unexported, so no code outside this

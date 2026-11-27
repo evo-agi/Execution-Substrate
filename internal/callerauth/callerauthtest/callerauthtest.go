@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
@@ -572,7 +573,7 @@ func connect(credential *Credential, clientAuth tls.ClientAuthType) (net.Conn, e
 	if err := clientSide.SetDeadline(deadline); err != nil {
 		return nil, err
 	}
-	listener, err := callerauth.NewListener(&pipeListener{conn: serverSide}, serverConfig)
+	listener, err := callerauth.NewListener(&pipeListener{conn: serverSide}, serverConfig, &http.Server{ErrorLog: log.New(io.Discard, "", 0)})
 	if err != nil {
 		return nil, err
 	}

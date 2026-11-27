@@ -507,12 +507,16 @@ func callerIdentityTypedViolations(t *testing.T, target callerIdentityBuildTarge
 // and neither do NewListener's connections or the context key ConnContext
 // uses), a caller that ES's API hands on comes from a connection that ES's
 // server accepted, read from certificates no code outside callerauth can
-// reach. Reflection, unsafe and cgo
-// are outside what this sees; the import inventory in es/admission
-// (TestOperationalGuardImportInventoryIsExact) pins each production file
-// that imports one. Edits to callerauth itself, and to ES's server setup
-// (which CA its listener trusts, which listener it serves), are reviewed as
-// the trust root.
+// reach. Reflection, unsafe and cgo are outside what this sees; the import
+// inventory in es/admission (TestOperationalGuardImportInventoryIsExact)
+// pins each production file that imports one. Edits to callerauth itself
+// (internal/callerauth and the packages below it, which this guard treats
+// as callerauth), and to ES's server setup (which CAs its listener trusts,
+// which listener it serves), are reviewed as the trust root. Moving one
+// real caller to where another belongs is outside every check: a
+// ConnectionCaller copied from one variable to another still names a real
+// connection's caller, so any edit to how a request's or a delivery's
+// caller is chosen is an auditor-reviewed change.
 func TestCallerIdentityIsReadOnlyByCallerauthByType(t *testing.T) {
 	for _, target := range callerIdentityBuildTargets {
 		t.Run(target.goos+"_"+target.goarch, func(t *testing.T) {
@@ -935,7 +939,7 @@ func zzLeakHook(server *http.Server) func(context.Context, net.Conn) context.Con
 	return server.ConnContext
 }
 
-func zzSecondListen(inner net.Listener) (net.Listener, error) { return callerauth.NewListener(inner, nil) }
+func zzSecondListen(inner net.Listener) (net.Listener, error) { return callerauth.NewListener(inner, nil, nil) }
 `,
 	}
 	dir := t.TempDir()

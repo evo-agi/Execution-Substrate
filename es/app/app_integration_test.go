@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"io"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
@@ -431,6 +432,13 @@ type stackOptions struct {
 	// AdmissionPolicy, when set, replaces today's workload grants; it gets
 	// the key ID the fixture signs artifact evidence with.
 	AdmissionPolicy func(signerKeyID string) *esconfig.AdmissionPolicyConfig
+	// ReadTimeoutSeconds and WriteTimeoutSeconds, when positive, replace
+	// ES's HTTP read and write timeouts.
+	ReadTimeoutSeconds  int
+	WriteTimeoutSeconds int
+	// ESErrorLog, when set, becomes the error log of ES's HTTP server
+	// before ES starts.
+	ESErrorLog *log.Logger
 }
 
 type testStack struct {
@@ -464,11 +472,20 @@ func startStack(t *testing.T, opts stackOptions) *testStack {
 		if opts.AdmissionPolicy != nil {
 			cfg.AdmissionPolicy = opts.AdmissionPolicy(stack.fixture.agsKeyID)
 		}
+		if opts.ReadTimeoutSeconds > 0 {
+			cfg.HTTP.ReadTimeoutSeconds = opts.ReadTimeoutSeconds
+		}
+		if opts.WriteTimeoutSeconds > 0 {
+			cfg.HTTP.WriteTimeoutSeconds = opts.WriteTimeoutSeconds
+		}
 	})
 
 	service, err := esapp.New(cfg)
 	if err != nil {
 		t.Fatalf("build es app: %v", err)
+	}
+	if opts.ESErrorLog != nil {
+		esapp.SetHTTPErrorLog(service, opts.ESErrorLog)
 	}
 	stack.es = service
 

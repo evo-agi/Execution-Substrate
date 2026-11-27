@@ -124,7 +124,7 @@ func serveMutualTLSWith(t *testing.T, root testCA, chain [][]byte, key *ecdsa.Pr
 	serverCert := newServerCertificate(t)
 	config := &tls.Config{Certificates: []tls.Certificate{serverCert.pair}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: pool, MinVersion: tls.VersionTLS12}
 	if connection {
-		listener, err := callerauth.NewListener(server.Listener, config)
+		listener, err := callerauth.NewListener(server.Listener, config, server.Config)
 		if err != nil {
 			t.Fatal(err)
 		}
