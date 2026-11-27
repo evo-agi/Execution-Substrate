@@ -555,10 +555,11 @@ func TestRemoteAlphaSPIREAgentRootParsesNoSPIREData(t *testing.T) {
 	})
 }
 
-// The driver of TestRemoteAlphaSPIREAgentOwnerRootChecksIsTheOpenedFilesNotThePathsOwner:
-// it replaces read_regular_file by a wrapper that returns the real bytes of
-// agent-data.json with the descriptor's stat changed to another owner, and
-// prints what read_local_agent makes of it.
+// The driver of TestRemoteAlphaSPIREAgentOwnerRootChecksIsTheOpenedFilesNotThePathsOwner.
+// With an owner uid of 0 or more it replaces read_regular_file by a wrapper
+// that returns the real bytes of agent-data.json with the descriptor's stat
+// changed to that owner; with -1 it changes nothing. It prints what
+// read_local_agent makes of it and the owner of the file at the path.
 const spireAgentOpenedFileOwnerDriver = `import importlib.util, json, os, sys
 spec = importlib.util.spec_from_file_location("ra_opened_file_owner", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
@@ -569,16 +570,17 @@ cfg = json.load(open(os.path.join(root, "layout.json")))
 L = mod.Layout(**{k: tuple(v) if isinstance(v, list) else v for k, v in cfg.items()})
 r = mod.Runner(L, mod.Report("status", True))
 real = mod.read_regular_file
-def read_a_file_another_account_owns(path, limit=1 << 20):
-    got = real(path, limit)
+def read_a_file_another_account_owns(path, *args, **kwargs):
+    got = real(path, *args, **kwargs)
     if got is None or os.path.basename(path) != "agent-data.json":
         return got
-    st = got[1]
-    fields = [st.st_mode, st.st_ino, st.st_dev, st.st_nlink, other_uid, st.st_gid, st.st_size,
-              int(st.st_atime), int(st.st_mtime), int(st.st_ctime)]
+    fields = list(got[1][:10])
+    fields[4] = other_uid
     return got[0], os.stat_result(fields)
-mod.read_regular_file = read_a_file_another_account_owns
-print(json.dumps({"agent": mod.read_local_agent(r)}))
+if other_uid >= 0:
+    mod.read_regular_file = read_a_file_another_account_owns
+path_uid = os.stat(os.path.join(L.agent_data_dir, "agent-data.json")).st_uid
+print(json.dumps({"agent": mod.read_local_agent(r), "path_uid": path_uid}))
 `
 
 // Root passes agent-data.json to the SPIRE data check only when the SPIRE
@@ -593,8 +595,10 @@ print(json.dumps({"agent": mod.read_local_agent(r)}))
 // differ, so the driver above reports the opened file's owner as another
 // account's while the file at the path stays the test user's, who is the
 // layout's SPIRE account. A rule that reads the owner by path, or by group,
-// or lets uid 0 through, passes the bytes on. As root the case with owner
-// uid 0 skips, as the SPIRE account of the fixture is then root.
+// or lets uid 0 through, passes the bytes on. The first case wraps nothing
+// and shows that the same fixture passes the rule, so the refusals come
+// from the opened file's owner alone. As root the case with owner uid 0
+// skips, as the SPIRE account of the fixture is then root.
 func TestRemoteAlphaSPIREAgentOwnerRootChecksIsTheOpenedFilesNotThePathsOwner(t *testing.T) {
 	cur, err := user.Current()
 	if err != nil {
@@ -607,7 +611,7 @@ func TestRemoteAlphaSPIREAgentOwnerRootChecksIsTheOpenedFilesNotThePathsOwner(t 
 	for _, c := range []struct {
 		name string
 		uid  int
-	}{{"root_owns_the_opened_file", 0}, {"another_account_owns_the_opened_file", curUID + 1}} {
+	}{{"the_spire_account_owns_the_opened_file", -1}, {"root_owns_the_opened_file", 0}, {"another_account_owns_the_opened_file", curUID + 1}} {
 		t.Run(c.name, func(t *testing.T) {
 			if c.uid == curUID {
 				t.Skip("the test user is the account that owns the opened file")
@@ -633,13 +637,23 @@ func TestRemoteAlphaSPIREAgentOwnerRootChecksIsTheOpenedFilesNotThePathsOwner(t 
 			if err := json.Unmarshal(out, &doc); err != nil {
 				t.Fatalf("driver printed %q: %v", out, err)
 			}
+			if doc["path_uid"] != float64(curUID) {
+				t.Fatalf("the file at the path is owned by uid %v, not the test user's %d: %v", doc["path_uid"], curUID, doc)
+			}
 			agent, _ := doc["agent"].(map[string]any)
+			views := spireAgentDataCheckLog(t, a, "view.log")
+			if c.uid < 0 {
+				if agent["state"] != "valid" || len(views) != 1 || !strings.Contains(views[0], `"op": "agent"`) {
+					t.Fatalf("agent-data.json the SPIRE account owns: %v, runs of the SPIRE data check %q; want valid, one run", doc, views)
+				}
+				return
+			}
 			reason, _ := agent["reason"].(string)
 			want := "agent-data.json is owned by uid " + strconv.Itoa(c.uid) + ", not " + cur.Username
 			if agent["state"] != "unreadable" || !strings.Contains(reason, want) {
 				t.Fatalf("a file owned by uid %d opened while the path's file is the SPIRE account's: %v; want unreadable, %q", c.uid, doc, want)
 			}
-			if views := spireAgentDataCheckLog(t, a, "view.log"); len(views) != 0 {
+			if len(views) != 0 {
 				t.Fatalf("root passed the bytes of a file owned by uid %d to the SPIRE data check: %q", c.uid, views)
 			}
 		})
