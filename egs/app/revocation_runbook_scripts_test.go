@@ -441,6 +441,7 @@ func TestRevocationRunbookStep2KeepsItsPromises(t *testing.T) {
 		}},
 		{name: "add a key ID", file: runbookLists([]any{}, []any{}), runs: []step2Run{
 			{action: "add", kind: "signer", value: "k1", wantOutput: "added", wantLists: runbookRevoked([]any{"k1"}, []any{}), wantServedSigners: []string{"k1"}},
+			{action: "add", kind: "signer", value: "k1", wantOutput: "already revoked as 'k1'; the file is unchanged", unchanged: true},
 		}},
 		{name: "add replaces a padded key ID with its exact spelling", file: runbookLists([]any{"k2", " k1"}, []any{}), runs: []step2Run{
 			{action: "add", kind: "signer", value: "k1", wantOutput: "replaced ' k1' with 'k1', its exact spelling", wantLists: runbookRevoked([]any{"k2", "k1"}, []any{})},
@@ -509,6 +510,9 @@ func TestRevocationRunbookStep2KeepsItsPromises(t *testing.T) {
 		{name: "remove an absent value", file: runbookLists([]any{}, []any{runbookDigestB}), runs: []step2Run{
 			{action: "remove", kind: "artifact", value: runbookDigestA, wantOutput: "not in the list; the file is unchanged", unchanged: true},
 		}},
+		{name: "remove an absent key ID", file: runbookLists([]any{"k2"}, []any{}), runs: []step2Run{
+			{action: "remove", kind: "signer", value: "k1", wantOutput: "not in the list; the file is unchanged", unchanged: true},
+		}},
 		{name: "remove from a null list", file: runbookLists(nil, nil), runs: []step2Run{
 			{action: "remove", kind: "artifact", value: runbookDigestA, wantOutput: "not in the list", unchanged: true},
 		}},
@@ -523,6 +527,9 @@ func TestRevocationRunbookStep2KeepsItsPromises(t *testing.T) {
 		}},
 		{name: "drop-invalid drops numbers and lists from the digests", file: runbookLists([]any{}, []any{5, runbookDigestA, []any{runbookDigestB}}), wantEGSBefore: refusedType, runs: []step2Run{
 			{action: "drop-invalid", kind: "artifact", wantOutput: "dropped 5, ['" + runbookDigestB + "']", wantLists: runbookRevoked([]any{}, []any{runbookDigestA})},
+		}},
+		{name: "drop-invalid finds nothing to drop in the digests", file: runbookLists([]any{}, []any{runbookDigestA, runbookDigestB}), runs: []step2Run{
+			{action: "drop-invalid", kind: "artifact", wantOutput: "no empty, non-string or duplicate entries; the file is unchanged", unchanged: true},
 		}},
 		{name: "drop-invalid changes one list only", file: runbookLists([]any{"k1"}, []any{""}), wantEGSBefore: refusedEmpty, runs: []step2Run{
 			{action: "drop-invalid", kind: "signer", wantOutput: "the file is unchanged", wantEGS: refusedEmpty, unchanged: true},
