@@ -245,10 +245,12 @@ func TestNewListenerBoundsAHandshakeByTheServersTimeouts(t *testing.T) {
 	}
 }
 
-// After a bounded handshake, the deadlines set on the connection apply
-// again, as Go's HTTP server restores them after the handshakes it runs
-// itself: a client that waits past the bound after its handshake can still
-// send, and be sent, data.
+// After a bounded handshake, the deadlines set on the connection before it
+// apply again, as Go's HTTP server restores them after the handshakes it
+// runs itself; behind Go's HTTP server, the deadline set before the
+// handshake is the read deadline of the first request. A client that waits
+// past the bound after its handshake can still send, and be sent, data,
+// and a read past the deadline set before the handshake times out.
 func TestNewListenerRestoresTheConnectionsDeadlinesAfterAHandshake(t *testing.T) {
 	serverCert := newServerCertificate(t)
 	config := &tls.Config{Certificates: []tls.Certificate{serverCert.pair}, ClientCAs: x509.NewCertPool(), MinVersion: tls.VersionTLS12}
@@ -257,6 +259,13 @@ func TestNewListenerRestoresTheConnectionsDeadlinesAfterAHandshake(t *testing.T)
 		t.Fatal(err)
 	}
 	conn, clientConn := acceptOne(t, listener)
+	deadline := time.Now().Add(4 * time.Second)
+	if err := conn.SetReadDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetWriteDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
 	read := make(chan error, 1)
 	go func() {
 		b := make([]byte, 1)
@@ -285,19 +294,34 @@ func TestNewListenerRestoresTheConnectionsDeadlinesAfterAHandshake(t *testing.T)
 	if _, err := io.ReadFull(client, b); err != nil || b[0] != 'y' {
 		t.Fatalf("the client read %q, %v, want \"y\"", b, err)
 	}
+	go func() { _, err := conn.Read(make([]byte, 1)); read <- err }()
+	select {
+	case err := <-read:
+		if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+			t.Errorf("a read with nothing to read ended with %v, want a timeout", err)
+		}
+		if time.Now().Before(deadline) {
+			t.Errorf("a read with nothing to read ended before the deadline set before the handshake")
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("a read past the deadline set before the handshake did not time out")
+	}
 }
 
 // Behind Go's HTTP server, with ES's kind of timeouts (a read timeout and
 // a write timeout, no ReadHeaderTimeout), a client that connects and sends
 // nothing is cut off at the smaller of the two, as Go's HTTP server does
-// with a *tls.Conn, and a client that completes its handshake and then
-// waits past that bound still gets its answer.
+// with a *tls.Conn; a client that completes its handshake and then sends
+// nothing is cut off at the read timeout; and a client that completes its
+// handshake and then waits past the handshake's bound still gets its
+// answer.
 func TestNewListenerBoundsTheHandshakeBehindGosHTTPServer(t *testing.T) {
 	root := newRootCA(t)
 	leaf, leafKey := clientLeaf(t, &root, "spiffe://execution.internal/operator/local")
 	serverCert := newServerCertificate(t)
 	timeouts := func(s *http.Server) { s.ReadTimeout, s.WriteTimeout = 4*time.Second, time.Second }
 	t.Run("a silent client", func(t *testing.T) {
+		t.Parallel()
 		addr, logged := listenerServer(t, serverConfig(serverCert, root), timeouts)
 		conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
 		if err != nil {
@@ -314,7 +338,30 @@ func TestNewListenerBoundsTheHandshakeBehindGosHTTPServer(t *testing.T) {
 		}
 		logged.waitFor(t, "es-http: http: TLS handshake error from 127.0.0.1:")
 	})
+	t.Run("a client that completes its handshake and sends nothing", func(t *testing.T) {
+		t.Parallel()
+		addr, _ := listenerServer(t, serverConfig(serverCert, root), timeouts)
+		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp", addr, &tls.Config{
+			RootCAs:      serverCert.roots,
+			Certificates: []tls.Certificate{{Certificate: [][]byte{leaf.der}, PrivateKey: leafKey}},
+			MinVersion:   tls.VersionTLS12,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		start := time.Now()
+		conn.SetDeadline(start.Add(10 * time.Second))
+		_, err = conn.Read(make([]byte, 1))
+		if ne, ok := err.(net.Error); err == nil || ok && ne.Timeout() {
+			t.Fatalf("a client that sent no request after its handshake read %v, want the server to end the connection at its read timeout", err)
+		}
+		if elapsed := time.Since(start); elapsed < 2500*time.Millisecond {
+			t.Fatalf("a client that sent no request after its handshake was cut off after %v, want the four-second read timeout, not the handshake's one-second bound", elapsed)
+		}
+	})
 	t.Run("a client that waits after its handshake", func(t *testing.T) {
+		t.Parallel()
 		addr, _ := listenerServer(t, serverConfig(serverCert, root), timeouts)
 		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp", addr, &tls.Config{
 			RootCAs:      serverCert.roots,
