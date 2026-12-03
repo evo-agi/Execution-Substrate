@@ -344,6 +344,21 @@ func (r *revocationRunbookRig) step2(t *testing.T, path string, run step2Run) st
 	if code != run.wantExit || !strings.Contains(output, run.wantOutput) {
 		t.Fatalf("step 2 %s %s %q: exit %d, output\n%s\nwant exit %d and output containing %q", run.action, run.kind, run.value, code, output, run.wantExit, run.wantOutput)
 	}
+	if code == 0 {
+		// "Keep them: step 2 prints the lists again after the change." After
+		// every run that ends normally, whatever branch it took, step 2's last
+		// two lines are the revoked lists exactly as step 1 prints them for
+		// the same file, the lines the operator compares.
+		stepOne, stepOneCode := r.run(t, r.programs.step1, path, r.agsPath)
+		one := strings.Split(strings.TrimRight(stepOne, "\n"), "\n")
+		two := strings.Split(strings.TrimRight(output, "\n"), "\n")
+		if stepOneCode != 0 || len(one) != 4 || !strings.HasPrefix(one[1], "revoked_signers:") || !strings.HasPrefix(one[2], "revoked_artifacts:") {
+			t.Fatalf("step 1 after step 2 %s %s %q: exit %d, lines %q, want exit 0 and four lines with the revoked lists second and third", run.action, run.kind, run.value, stepOneCode, one)
+		}
+		if len(two) < 3 || !reflect.DeepEqual(two[len(two)-2:], one[1:3]) {
+			t.Fatalf("step 2 %s %s %q ends with %q, want the lists again, as step 1 prints them: %q\nfull output:\n%s", run.action, run.kind, run.value, two[max(0, len(two)-2):], one[1:3], output)
+		}
+	}
 	after := stateOf(t, path)
 	if after.mode != before.mode || after.uid != before.uid || after.gid != before.gid {
 		t.Fatalf("step 2 changed the file's mode or owner: %v %d:%d, want %v %d:%d", after.mode, after.uid, after.gid, before.mode, before.uid, before.gid)
@@ -790,39 +805,6 @@ func TestRevocationRunbookStep1PrintsOnlyTheLists(t *testing.T) {
 				t.Fatalf("step 1: exit %d, lines %q, want exit 0 and %q", code, got, tc.want)
 			}
 		})
-	}
-}
-
-// TestRevocationRunbookStep2PrintsTheListsAgainAfterTheChange holds the
-// runbook's "Keep them: step 2 prints the lists again after the change": after
-// each run, step 2's last two lines must be the revoked lists exactly as step
-// 1 prints them for the same file, the lines the operator compares.
-func TestRevocationRunbookStep2PrintsTheListsAgainAfterTheChange(t *testing.T) {
-	t.Parallel()
-	rig := newRevocationRunbookRig(t)
-	path := rig.write(t, rig.doc(runbookLists([]any{"k2"}, []any{runbookDigestB})))
-	runs := []step2Run{
-		{action: "add", kind: "artifact", value: runbookDigestA, wantOutput: "added"},
-		{action: "add", kind: "signer", value: "k1", wantOutput: "added"},
-		{action: "add", kind: "artifact", value: runbookDigestA, wantOutput: "already revoked", unchanged: true},
-		{action: "remove", kind: "artifact", value: runbookDigestB, wantOutput: "the file keeps its owner and mode"},
-		{action: "remove", kind: "signer", value: "no-such-key", wantOutput: "not in the list", unchanged: true},
-		{action: "drop-invalid", kind: "artifact", wantOutput: "no empty, non-string or duplicate entries", unchanged: true},
-	}
-	for i, run := range runs {
-		stepTwo := rig.step2(t, path, run)
-		stepOne, code := rig.run(t, rig.programs.step1, path, rig.agsPath)
-		if code != 0 {
-			t.Fatalf("run %d: step 1 exit %d, output\n%s", i+1, code, stepOne)
-		}
-		one := strings.Split(strings.TrimRight(stepOne, "\n"), "\n")
-		two := strings.Split(strings.TrimRight(stepTwo, "\n"), "\n")
-		if len(one) != 4 || !strings.HasPrefix(one[1], "revoked_signers:") || !strings.HasPrefix(one[2], "revoked_artifacts:") {
-			t.Fatalf("run %d: step 1 printed %q, want four lines with the revoked lists second and third", i+1, one)
-		}
-		if len(two) < 3 || !reflect.DeepEqual(two[len(two)-2:], one[1:3]) {
-			t.Fatalf("run %d (%s %s): step 2 ends with %q, want the lists again, as step 1 prints them: %q\nfull output:\n%s", i+1, run.action, run.kind, two[max(0, len(two)-2):], one[1:3], stepTwo)
-		}
 	}
 }
 
