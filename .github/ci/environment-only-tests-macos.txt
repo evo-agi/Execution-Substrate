@@ -37,10 +37,9 @@ execution-substrate/scripts TestRemoteAlphaP0tGrammarDiagnosticV2VersionedBootst
 # /private/tmp. The box helpers that these tests run check every folder on
 # the way to an output or backup folder and refuse a symbolic link there.
 # The helpers run only on the box, where /var and /tmp are folders. The first
-# four tests use a default folder under /var/tmp. The last two expect a
+# three tests use a default folder under /var/tmp. The last two expect a
 # refusal that names /var/tmp or /var/log, and get the refusal for the link
 # /var first; the other subtests of the second one pass.
-execution-substrate/scripts TestRemoteAlphaESBinaryDeploymentCheckOnlyIsDefaultAndNonMutating
 execution-substrate/scripts TestRemoteAlphaESConfigTLSPrepRecordsDSSecurityWarningsWithoutFailing
 execution-substrate/scripts TestRemoteAlphaESConfigTLSPrepRejectsPreexistingBroadPrepAccount
 execution-substrate/scripts TestRemoteAlphaVaultServiceUserMigrationApplyRequiresReadyPreflight
