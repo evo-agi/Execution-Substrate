@@ -532,6 +532,14 @@ func (h *rotationHost) markWith(name, content string) {
 	}
 }
 
+// unmark takes a marker away, so the fake systemctl behaves as before it.
+func (h *rotationHost) unmark(name string) {
+	h.t.Helper()
+	if err := os.Remove(filepath.Join(h.state, name)); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
 func (h *rotationHost) exists(name string) bool {
 	_, err := os.Lstat(filepath.Join(h.state, name))
 	return err == nil

@@ -178,11 +178,13 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationKeepsOwnersAndGro
 skips-itself execution-substrate/scripts TestSigningKeyRotationWrapperRefusesCodeOfAnotherOwnerAsRoot
 
 # The signing key rotation's tests of a file bound over a config or the
-# index in a service's mount namespace, and of a --host-root that is a bind
+# index in a service's mount namespace, of a rollback's comparison with a
+# folder bound over the configs in one, and of a --host-root that is a bind
 # mount of /, make mounts, which needs root and Linux mount namespaces. The
 # macOS runner runs the tests without root, so they skip themselves. go.yml
 # runs them as root.
 skips-itself execution-substrate/scripts TestSigningKeyRotationSeesTheFilesEachServiceSeesAsRoot
+skips-itself execution-substrate/scripts TestSigningKeyRotationRollbackSeesARealMountNamespaceAsRoot
 skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSlashIsTheHostAsRoot
 
 # The supported-local renderer's signing key tests source

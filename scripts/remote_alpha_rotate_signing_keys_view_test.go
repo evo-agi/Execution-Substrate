@@ -16,8 +16,10 @@ import (
 // Tests of what the rotation asks of the running services and of systemd:
 // that each service sees the host's own config and index files (red-team
 // RT10-4), that a starting ARS is not taken for a stopped one, that a
-// --host-root bind of / is the host (red-team re-check 19, RT19-2), and
-// that a rollback that cannot keep the index it replaces leaves it alone.
+// --host-root bind of / is the host (red-team re-check 19, RT19-2), that a
+// rollback compares what it put back the same way (Codex review, re-check
+// 23), and that a rollback that cannot keep the index it replaces leaves
+// it alone.
 
 var rotationServiceFiles = []string{
 	"etc/execution-substrate/ags.json", "etc/execution-substrate/egs.json", "etc/execution-substrate/es.json",
@@ -55,6 +57,19 @@ func (h *rotationHost) showRoot(unit, root string) {
 		h.t.Fatal(err)
 	}
 	if err := os.Symlink(root, link); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// seenAs makes a process of the fake /proc with the pid given that sees
+// root as its root folder, for a unit whose MainPID names it.
+func (h *rotationHost) seenAs(pid, root string) {
+	h.t.Helper()
+	dir := filepath.Join(h.state, "proc", pid)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		h.t.Fatal(err)
+	}
+	if err := os.Symlink(root, filepath.Join(dir, "root")); err != nil {
 		h.t.Fatal(err)
 	}
 }
@@ -113,10 +128,10 @@ func TestSigningKeyRotationRefusesAServiceThatSeesOtherFiles(t *testing.T) {
 
 // After the restarts, apply asks again: a unit restarted into a root
 // folder of its own, or a config a command at the unit's start rewrote, is
-// a failure, and apply rolls back. A unit that keeps its own root folder
-// when the rollback restarts it still sees other files, so the rollback
-// ends rollback_failed, and a second one settles it once the unit sees the
-// host's files.
+// a failure, and so is a unit with no main process to compare: apply rolls
+// back. A unit that keeps its own root folder when the rollback restarts it
+// still sees other files, so the rollback ends rollback_failed, and a
+// second one settles it once the unit sees the host's files.
 func TestSigningKeyRotationRollsBackWhenARestartedServiceSeesOtherFiles(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -136,6 +151,13 @@ func TestSigningKeyRotationRollsBackWhenARestartedServiceSeesOtherFiles(t *testi
 		{"AGS's config written again when it starts", func(h *rotationHost) {
 			h.markWith("write-config-once-at-restart-ags", string(h.read(rotationConfigPaths["ags"])))
 		}, "/etc/execution-substrate/ags.json no longer holds what the rotation wrote after ags restarted", ""},
+		// apply's comparison requires each unit to show its main process
+		// (only the rollback's leaves a unit without one to the health
+		// check). AGS shows it to the first reading, then none after the
+		// restarts (re-check 23, R06).
+		{"AGS with no main process after the restarts", func(h *rotationHost) {
+			h.markWith("mainpid-seq-ags", "4103\n0\n0\n0\n")
+		}, "ags.service has no main process, so the files it reads cannot be compared", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newRotationHost(t)
@@ -181,6 +203,8 @@ func TestSigningKeyRotationRollsBackWhenARestartedServiceSeesOtherFiles(t *testi
 // at afb5bac). A unit that does not run after the rollback, or whose
 // process is gone on every read, is the health check's to judge:
 // TestSigningKeyRotationRollbackTriesEveryStep ends rolled_back_unhealthy.
+// Its config's bytes are still compared, and a comparison problem fails
+// the rollback whether or not the services answer.
 func TestSigningKeyRotationRollbackComparesWhatItPutBackAfterTheRestarts(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -205,15 +229,46 @@ func TestSigningKeyRotationRollbackComparesWhatItPutBackAfterTheRestarts(t *test
 		// the next two: what was seen is still named, not cleared by a
 		// process that is gone (as one systemd restarts would be).
 		{"AGS seen with a root folder of its own, then gone", func(h *rotationHost) {
-			seen := filepath.Join(h.state, "proc", "4199")
-			if err := os.MkdirAll(seen, 0o755); err != nil {
-				h.t.Fatal(err)
-			}
-			if err := os.Symlink(h.otherRoot(), filepath.Join(seen, "root")); err != nil {
-				h.t.Fatal(err)
-			}
+			h.seenAs("4199", h.otherRoot())
 			h.markWith("mainpid-seq-ags", "4199\n4198\n4198\n")
 		}, func(*rotationHost) {}, "ags sees another file at /etc/execution-substrate/ags.json than the host has there"},
+		// The same with no main process on the next two reads (MainPID=0,
+		// as for a unit systemd is about to restart) instead of a process
+		// that is gone (re-check 23: Opus R01, Sonnet S08).
+		{"AGS seen with a root folder of its own, then with no main process", func(h *rotationHost) {
+			h.seenAs("4199", h.otherRoot())
+			h.markWith("mainpid-seq-ags", "4199\n0\n0\n")
+		}, func(*rotationHost) {}, "ags sees another file at /etc/execution-substrate/ags.json than the host has there"},
+		// A process that is gone on the first read is not compared on that
+		// read; the next read finds the process systemd started, which sees
+		// another file (re-check 23, R04: one read would miss it).
+		{"AGS gone on the first read, then seen with a root folder of its own", func(h *rotationHost) {
+			h.seenAs("4199", h.otherRoot())
+			h.markWith("mainpid-seq-ags", "4198\n4199\n4199\n")
+		}, func(*rotationHost) {}, "ags sees another file at /etc/execution-substrate/ags.json than the host has there"},
+		// A process that runs but whose root folder has no config is not a
+		// process that is gone: the rollback names the file it cannot
+		// compare (re-check 23, R03).
+		{"AGS restarted with a root folder that has no config", func(h *rotationHost) {
+			h.markWith("proc-root-once-at-restart-ags", h.t.TempDir())
+		}, func(h *rotationHost) { h.showRoot("ags", "/") },
+			"cannot see /etc/execution-substrate/ags.json as ags sees it"},
+		// A unit with no main process is not compared by view, but its
+		// config's bytes still are (re-check 23, R02).
+		{"EGS's config written again when it starts, EGS with no main process", func(h *rotationHost) {
+			h.markWith("write-config-once-at-restart-egs", string(h.read(rotationConfigPaths["egs"])))
+			h.markWith("mainpid-egs", "0")
+		}, func(h *rotationHost) { h.unmark("mainpid-egs") },
+			"/etc/execution-substrate/egs.json no longer holds what the rollback put back after egs restarted"},
+		// A comparison problem fails the rollback also when a service does
+		// not answer afterwards: the result says the files are not all back
+		// (rollback_failed, which check names and a second rollback may
+		// settle), not rolled_back_unhealthy (re-check 23, R05).
+		{"a config written again while another service does not answer", func(h *rotationHost) {
+			h.markWith("write-config-once-at-restart-ags", string(h.read(rotationConfigPaths["ags"])))
+			h.mark("fail-restart-egs-always")
+		}, func(h *rotationHost) { h.unmark("fail-restart-egs-always") },
+			"/etc/execution-substrate/ags.json no longer holds what the rollback put back after ags restarted"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newRotationHost(t)
@@ -264,6 +319,114 @@ func TestSigningKeyRotationRollbackComparesWhatItPutBackAfterTheRestarts(t *test
 		stdout, stderr, code = h.run("rollback", "--backup-dir", backup)
 		if r := h.report(stdout, stderr, code); code != 0 || r["result"] != "rolled_back" || !reflect.DeepEqual(h.snapshot(), before) {
 			t.Fatalf("the second rollback: exit %d result %v failure %v\n%s", code, r["result"], r["rollback_failure"], stderr)
+		}
+		h.requireReady()
+	})
+
+	// Each path is read up to three times, so a process systemd replaces
+	// between two reads is not taken for a bad view: AGS's process sees
+	// another file on the first read and the host's on the second, and the
+	// rollback ends rolled_back (Sonnet re-check 23, mutant S10: one read
+	// ends rollback_failed).
+	t.Run("a unit that sees the host's files on a later read", func(t *testing.T) {
+		h := newRotationHost(t)
+		before := h.snapshot()
+		backup := h.apply()["backup_dir"].(string)
+		h.seenAs("4199", h.otherRoot())
+		h.markWith("mainpid-seq-ags", "4199\n4103\n")
+		stdout, stderr, code := h.run("rollback", "--backup-dir", backup)
+		if r := h.report(stdout, stderr, code); code != 0 || r["result"] != "rolled_back" || !reflect.DeepEqual(h.snapshot(), before) {
+			t.Fatalf("rollback: exit %d result %v failure %v\n%s", code, r["result"], r["rollback_failure"], stderr)
+		}
+		h.requireReady()
+	})
+}
+
+// After a rollback_failed, check says what a rollback of that backup would
+// do, read the way the rollback reads it (Sonnet re-check 23, O23-2). A
+// unit that writes a third content into its config when the rollback
+// restarts it leaves a config that is neither the rotated one nor the one
+// replaced: a rollback refuses that backup until the backup's copy is put
+// back by hand, so check says so instead of offering a rollback that
+// refuses, and the refusal names the failed rollback, not an older backup.
+// A backup a rollback cannot read is named as such.
+func TestSigningKeyRotationAdviceAfterAFailedRollbackIsWhatARollbackDoes(t *testing.T) {
+	t.Run("a unit writes a third content into its config", func(t *testing.T) {
+		h := newRotationHost(t)
+		before := h.snapshot()
+		backup := h.apply()["backup_dir"].(string)
+		h.markWith("write-config-once-at-restart-ags", `{"third": "content"}`+"\n")
+		stdout, stderr, code := h.run("rollback", "--backup-dir", backup)
+		report := h.report(stdout, stderr, code)
+		want := "/etc/execution-substrate/ags.json no longer holds what the rollback put back after ags restarted"
+		if failure := fmt.Sprint(report["rollback_failure"]); code != 1 || report["result"] != "rollback_failed" || !strings.Contains(failure, want) {
+			t.Fatalf("rollback: exit %d result %v failure %s, want %q\n%s", code, report["result"], failure, want, stderr)
+		}
+		stdout, stderr, code = h.run("check")
+		problems := rotationProblems(h.report(stdout, stderr, code))
+		for _, want := range []string{
+			"could not put everything back (rollback_failed); /etc/execution-substrate/ags.json is neither the config this backup's rotation wrote nor the one it replaced, so a rollback refuses it until the backup's copy of each such config",
+			"is put back by hand; then `rollback --backup-dir",
+		} {
+			if code != 1 || !strings.Contains(problems, want) {
+				t.Fatalf("check after the failed rollback: exit %d problems %s, want %q", code, problems, want)
+			}
+		}
+		held := h.snapshot()
+		stdout, stderr, code = h.run("rollback", "--backup-dir", backup)
+		want = "/etc/execution-substrate/ags.json is neither the config this backup's rotation wrote nor the one it replaced; the last rollback of this backup could not put everything back and a config changed since: put the backup's copy of each such config"
+		if code != 1 || stdout != "" || !strings.Contains(stderr, want) || strings.Contains(stderr, "latest rotation") {
+			t.Fatalf("the second rollback: exit %d stdout %s stderr %s, want a refusal %q", code, stdout, stderr, want)
+		}
+		if !reflect.DeepEqual(h.snapshot(), held) {
+			t.Fatal("the refused rollback changed a file")
+		}
+		// What the advice says: the backup's copy put back by hand.
+		copy, err := os.ReadFile(filepath.Join(backup, "ags.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.write(rotationConfigPaths["ags"], copy, 0o640)
+		stdout, stderr, code = h.run("check")
+		if problems := rotationProblems(h.report(stdout, stderr, code)); code != 1 || !strings.Contains(problems, "could not put everything back (rollback_failed); `rollback --backup-dir") {
+			t.Fatalf("check once the copy is back: exit %d problems %s", code, problems)
+		}
+		stdout, stderr, code = h.run("rollback", "--backup-dir", backup)
+		if r := h.report(stdout, stderr, code); code != 0 || r["result"] != "rolled_back" || !reflect.DeepEqual(h.snapshot(), before) {
+			t.Fatalf("the rollback once the copy is back: exit %d result %v failure %v\n%s", code, r["result"], r["rollback_failure"], stderr)
+		}
+		h.requireReady()
+	})
+
+	t.Run("a backup a rollback cannot read", func(t *testing.T) {
+		h := newRotationHost(t)
+		before := h.snapshot()
+		backup := h.apply()["backup_dir"].(string)
+		h.markWith("write-config-once-at-restart-ags", string(h.read(rotationConfigPaths["ags"])))
+		stdout, stderr, code := h.run("rollback", "--backup-dir", backup)
+		if r := h.report(stdout, stderr, code); code != 1 || r["result"] != "rollback_failed" {
+			t.Fatalf("rollback: exit %d result %v\n%s", code, r["result"], stderr)
+		}
+		copyPath := filepath.Join(backup, "egs.json")
+		copy, err := os.ReadFile(copyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(copyPath, append(append([]byte{}, copy...), ' '), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, code = h.run("check")
+		problems := rotationProblems(h.report(stdout, stderr, code))
+		want := "could not put everything back (rollback_failed); a rollback cannot read that backup (the backup copy of /etc/execution-substrate/egs.json does not match its manifest); once the host is settled by hand, move"
+		if code != 1 || !strings.Contains(problems, want) || strings.Contains(problems, "tries again") {
+			t.Fatalf("check with a damaged backup: exit %d problems %s, want %q", code, problems, want)
+		}
+		if err := os.WriteFile(copyPath, copy, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, code = h.run("rollback", "--backup-dir", backup)
+		if r := h.report(stdout, stderr, code); code != 0 || r["result"] != "rolled_back" || !reflect.DeepEqual(h.snapshot(), before) {
+			t.Fatalf("the rollback once the copy is whole: exit %d result %v failure %v\n%s", code, r["result"], r["rollback_failure"], stderr)
 		}
 		h.requireReady()
 	})
@@ -359,6 +522,60 @@ func TestSigningKeyRotationSeesTheFilesEachServiceSeesAsRoot(t *testing.T) {
 				t.Fatalf("check: exit %d problems %v, want %q", code, r["problems"], tc.want)
 			}
 		})
+	}
+}
+
+// The rollback's comparison with the kernel's own view: real processes,
+// the real /proc, and a mount namespace in which a copy of the config
+// folder is bound over /etc/execution-substrate for AGS, as BindPaths= of a
+// folder or RootDirectory= would show it (re-check 23). A folder, not a
+// file: renaming a file over a file's mount point detaches that mount in
+// the other namespaces, so the rollback would put its copy back past it.
+// Needs root to make the mount; the CI job runs it as root.
+func TestSigningKeyRotationRollbackSeesARealMountNamespaceAsRoot(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to make mount namespaces and mounts")
+	}
+	if err := rotationMountNamespaceProbe(t); err != nil {
+		t.Skipf("no mount namespaces here: %v", err)
+	}
+	h := newRotationHost(t)
+	h.env = []string{"SIGNING_KEY_ROTATION_TEST_PROC=/proc"}
+	before := h.snapshot()
+	for _, unit := range []string{"ars", "egs", "ags", "es"} {
+		h.startSeenBy(unit, nil)
+	}
+	backup := h.apply()["backup_dir"].(string)
+	// AGS now runs in a namespace that shows a copy of the rotated configs.
+	copyDir := filepath.Join(t.TempDir(), "etc-copy")
+	if err := os.Mkdir(copyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, unit := range []string{"ags", "egs", "es", "ars"} {
+		rel := filepath.Join("etc/execution-substrate", unit+".json")
+		if err := os.WriteFile(filepath.Join(copyDir, unit+".json"), h.read(rel), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.startSeenBy("ags", [][2]string{{copyDir, h.path("etc/execution-substrate")}})
+	stdout, stderr, code := h.run("rollback", "--backup-dir", backup)
+	report := h.report(stdout, stderr, code)
+	want := "ags sees another file at /etc/execution-substrate/ags.json than the host has there"
+	if failure := fmt.Sprint(report["rollback_failure"]); code != 1 || report["result"] != "rollback_failed" || !strings.Contains(failure, want) {
+		t.Fatalf("rollback: exit %d result %v failure %s, want %q\n%s", code, report["result"], failure, want, stderr)
+	}
+	stdout, stderr, code = h.run("check")
+	if r := h.report(stdout, stderr, code); code != 1 || !strings.Contains(rotationProblems(r), "could not put everything back (rollback_failed)") {
+		t.Fatalf("check after the failed rollback: exit %d problems %v", code, r["problems"])
+	}
+	h.startSeenBy("ags", nil)
+	stdout, stderr, code = h.run("rollback", "--backup-dir", backup)
+	if r := h.report(stdout, stderr, code); code != 0 || r["result"] != "rolled_back" || !reflect.DeepEqual(h.snapshot(), before) {
+		t.Fatalf("the second rollback: exit %d result %v failure %v\n%s", code, r["result"], r["rollback_failure"], stderr)
+	}
+	stdout, stderr, code = h.run("check")
+	if r := h.report(stdout, stderr, code); code != 0 || r["result"] != "ready" {
+		t.Fatalf("check after the second rollback: exit %d problems %v\n%s", code, r["problems"], stderr)
 	}
 }
 
