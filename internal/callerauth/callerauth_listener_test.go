@@ -202,6 +202,28 @@ func TestNewListenerLogsARefusedHandshake(t *testing.T) {
 		}
 		logged.waitFor(t, "client sent an HTTP request to an HTTPS server")
 	})
+	t.Run("plain HTTP on the connection itself", func(t *testing.T) {
+		logged := &lockedBuffer{}
+		listener, err := callerauth.NewListener(tcpListener(t), serverConfig(serverCert, root), &http.Server{ErrorLog: log.New(logged, "", 0)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, client := acceptOne(t, listener)
+		client.SetDeadline(time.Now().Add(10 * time.Second))
+		if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: es\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Read(make([]byte, 1)); err == nil {
+			t.Fatal("the connection read a plain HTTP request as TLS")
+		}
+		// The connection itself answers and closes, as Go's HTTP server
+		// does, without waiting for its user to close it.
+		response, err := io.ReadAll(client)
+		if err != nil || string(response) != "HTTP/1.0 400 Bad Request\r\n\r\nClient sent an HTTP request to an HTTPS server.\n" {
+			t.Fatalf("a plain HTTP client read %q, %v, want the 400 response and the end of the connection", response, err)
+		}
+		logged.waitFor(t, "http: TLS handshake error from 127.0.0.1:")
+	})
 }
 
 // A handshake on a connection NewListener accepted must end within the
