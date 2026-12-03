@@ -2697,6 +2697,21 @@ func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
 		restoreRefused(t, h, []string{"restore", "--backup-dir", backupDir}, "this backup holds "+h.path(older)+", the client CA file "+h.path(agsJSON)+" names")
 	})
 
+	// Each config's allowlist is judged against its own current one: a name that
+	// only es.json allows now does not excuse a restored ags.json that adds it.
+	t.Run("a backup ags.json that puts back a name only es.json allows now", func(t *testing.T) {
+		h, _ := applied(t)
+		writeUserCA(h, string(userCAPEM))
+		// AGS's client CA file holds no user CA and both configs bind user, so only
+		// the allowlist rule can refuse.
+		h.write(agsCA, string(runtimeCAPEM), 0o644)
+		h.write(agsJSON, agsConfig(true, "user/claude"), 0o640)
+		backupDir := backupPaths(t, h, agsJSON)
+		h.write(agsJSON, agsConfig(true), 0o640)
+		edit(h, true, "user/claude") // es.json allows user/claude now, ags.json does not
+		restoreRefused(t, h, []string{"restore", "--backup-dir", backupDir}, "would put user/claude back into the allowlist of "+h.path(agsJSON))
+	})
+
 	t.Run("a backup that holds the client CA file through another directory name", func(t *testing.T) {
 		h, _ := applied(t)
 		writeUserCA(h, string(userCAPEM))
