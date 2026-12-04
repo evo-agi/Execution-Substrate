@@ -1204,7 +1204,7 @@ def unfinished_problems():
             continue
         if not os.path.lexists(os.path.join(path, SUMMARY)) and not os.path.lexists(os.path.join(path, ROLLBACK_RECORD)):
             problems.append(f"a rotation did not finish (it was stopped, or its summary could not be written): its "
-                            f"backup is {shown}; `rollback --backup-dir {shown}` puts that backup back")
+                            f"backup is {shown}; " + rollback_advice(path, shown, "puts that backup back"))
             continue
         try:
             result, unfinished = last_outcome(path, shown)
@@ -1213,29 +1213,36 @@ def unfinished_problems():
             continue
         if unfinished:
             problems.append(f"a rollback of {shown} did not finish (it was stopped, or its record could not be "
-                            f"written); `rollback --backup-dir {shown}` finishes it")
+                            f"written); " + rollback_advice(path, shown, "finishes it"))
         elif result == "rollback_failed":
             problems.append(f"the last rollback of {shown} could not put everything back (rollback_failed); "
-                            + rollback_failed_advice(path, shown))
+                            + rollback_advice(path, shown, "tries again", or_settle=True))
     return problems
 
 
-def rollback_failed_advice(path, shown):
-    """What check says to do about a backup whose last rollback ended
-    rollback_failed. The backup and the configs are read the way a rollback
-    reads them, so the advice does not offer a rollback that refuses that
-    backup for what it holds or for a config that changed since (a unit
-    that wrote a third content into its config when the failed rollback
-    restarted it; Sonnet re-check 23 of ES PR #76, O23-2)."""
+def rollback_advice(path, shown, does, or_settle=False):
+    """What check says to do about a backup whose rotation or rollback did
+    not finish, or whose last rollback ended rollback_failed: run
+    `rollback --backup-dir`, which does what does says there. The backup and
+    the configs are read the way a rollback reads them, so the advice does
+    not offer a rollback that refuses that backup for what it holds or for a
+    config that changed since: a unit that wrote a third content into its
+    config when the rotation or a rollback restarted it, or a hand edit
+    (Sonnet re-check 23 of ES PR #76, O23-2, for a failed rollback;
+    re-check 24, Opus O24-2 and Sonnet O24-1, for the two that did not
+    finish). Only a failed rollback's advice offers to settle the host by
+    hand instead (or_settle); a backup a rollback cannot read leaves only
+    that."""
     settle = f"once the host is settled by hand, move {shown} out of {BACKUP_ROOT}"
     try:
         stale = stale_problems(read_backup(path)[0])
     except Refusal as exc:
         return f"a rollback cannot read that backup ({exc}); {settle}"
+    rollback = f"`rollback --backup-dir {shown}` {does}" + (f", or, {settle}" if or_settle else "")
     if stale:
         return (f"{'; '.join(stale)}, so a rollback refuses it until the backup's copy of each such "
-                f"config (in {shown}) is put back by hand; then `rollback --backup-dir {shown}` tries again, or, {settle}")
-    return f"`rollback --backup-dir {shown}` tries again, or, {settle}"
+                f"config (in {shown}) is put back by hand; then {rollback}")
+    return rollback
 
 
 def inspect(mode):
@@ -1998,7 +2005,15 @@ def cmd_rollback(args):
     entries, index = read_backup(backup_dir)
     problems = stale_problems(entries)
     if problems:
-        result, _ = last_outcome(backup_dir, backup_dir)
+        result, unfinished = last_outcome(backup_dir, backup_dir)
+        if unfinished:
+            # A config changed after a rollback of this backup was stopped:
+            # a unit wrote it when that rollback restarted it, or a hand
+            # edit. The rollback named is the one that did not finish, even
+            # after an earlier one that failed (re-check 24, Sonnet O24-1).
+            raise Refusal("; ".join(problems) + "; a rollback of this backup did not finish and a config changed "
+                          f"since: put the backup's copy of each such config (in {backup_dir}) back by hand, then "
+                          "roll back again")
         if result == "rollback_failed":
             # A config changed after this backup's own rollback failed: a
             # unit wrote it when that rollback restarted it, or a hand edit.

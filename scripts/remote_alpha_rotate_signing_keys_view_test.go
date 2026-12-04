@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -481,6 +482,159 @@ func TestSigningKeyRotationAdviceAfterAFailedRollbackIsWhatARollbackDoes(t *test
 			t.Fatalf("the rollback once the copy is whole: exit %d result %v failure %v\n%s", code, r["result"], r["rollback_failure"], stderr)
 		}
 		h.requireReady()
+	})
+}
+
+// A rotation or a rollback that did not finish gets the same advice as a
+// failed rollback (re-check 24, Opus O24-2 and Sonnet O24-1): check reads
+// the backup and the configs as a rollback does, so it does not offer a
+// rollback that refuses. A config that holds neither the rotated nor the
+// replaced config is named, with the backup's copy to put back by hand
+// first; once it is back, check offers the rollback, which then puts
+// everything back. A backup a rollback cannot read is named as such, with
+// no rollback offered. The refusal after a stopped rollback names that
+// rollback, not an earlier one that failed.
+func TestSigningKeyRotationAdviceAfterARunThatDidNotFinishIsWhatARollbackDoes(t *testing.T) {
+	const neither = "/etc/execution-substrate/ags.json is neither the config this backup's rotation wrote nor the one it replaced"
+	third := []byte(`{"third": "content"}` + "\n")
+	// stopRotation leaves the backup of a rotation that a SIGKILL stopped
+	// after it wrote the configs: no summary.json and no rollback.json.
+	stopRotation := func(h *rotationHost, backup string) {
+		if err := os.Remove(filepath.Join(backup, "summary.json")); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+	// stopRollback leaves what a rollback that a SIGKILL stopped leaves
+	// after a failed one: rollback-started.json with an ID that
+	// rollback.json does not hold.
+	stopRollback := func(h *rotationHost, backup string) {
+		path := filepath.Join(backup, "rollback-started.json")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		var started map[string]any
+		if err := json.Unmarshal(data, &started); err != nil {
+			h.t.Fatal(err)
+		}
+		started["rollback_id"] = "00112233aabbccdd"
+		if data, err = json.Marshal(started); err != nil {
+			h.t.Fatal(err)
+		}
+		if err := os.WriteFile(path, append(data, '\n'), 0o600); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		// stop leaves the host with ags.json holding a third content, and
+		// the backup as a run that did not finish leaves it.
+		stop     func(h *rotationHost, backup string)
+		named    string // how check names the backup, before its advice
+		does     string // what check says the rollback does there
+		refusal  string // what the rollback says after the configs it names
+		notNamed string
+	}{
+		{
+			name: "a rotation that did not finish",
+			stop: func(h *rotationHost, backup string) {
+				stopRotation(h, backup)
+				h.write(rotationConfigPaths["ags"], third, 0o640)
+			},
+			named:    "a rotation did not finish (it was stopped, or its summary could not be written): its backup is %s; ",
+			does:     "puts that backup back",
+			refusal:  "a rollback puts a backup back only over the configs its rotation replaced or wrote, so this one is not put back: it is not the latest rotation's backup, or a config was changed after that rotation",
+			notNamed: "could not put everything back",
+		},
+		{
+			name: "a rollback that did not finish after a failed one",
+			stop: func(h *rotationHost, backup string) {
+				h.markWith("write-config-once-at-restart-ags", string(third))
+				stdout, stderr, code := h.run("rollback", "--backup-dir", backup)
+				if r := h.report(stdout, stderr, code); code != 1 || r["result"] != "rollback_failed" {
+					h.t.Fatalf("rollback: exit %d result %v\n%s", code, r["result"], stderr)
+				}
+				stopRollback(h, backup)
+			},
+			named:    "a rollback of %s did not finish (it was stopped, or its record could not be written); ",
+			does:     "finishes it",
+			refusal:  "a rollback of this backup did not finish and a config changed since: put the backup's copy of each such config (in %s) back by hand, then roll back again",
+			notNamed: "the last rollback of this backup",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRotationHost(t)
+			before := h.snapshot()
+			backup := h.apply()["backup_dir"].(string)
+			shown := rotationShownBackup(backup)
+			copy, err := os.ReadFile(filepath.Join(backup, "ags.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.stop(h, backup)
+			named := fmt.Sprintf(tc.named, shown)
+			rollback := "`rollback --backup-dir " + shown + "` " + tc.does
+
+			stdout, stderr, code := h.run("check")
+			problems := rotationProblems(h.report(stdout, stderr, code))
+			want := named + neither + ", so a rollback refuses it until the backup's copy of each such config (in " + shown +
+				") is put back by hand; then " + rollback
+			// Only a failed rollback's advice offers to settle the host by
+			// hand instead.
+			if code != 1 || !strings.Contains(problems, want) || strings.Contains(problems, "settled by hand") {
+				t.Fatalf("check: exit %d problems %s, want %q", code, problems, want)
+			}
+			held := h.snapshot()
+			stdout, stderr, code = h.run("rollback", "--backup-dir", backup)
+			refusal := strings.ReplaceAll(tc.refusal, "%s", backup)
+			if code != 1 || stdout != "" || !strings.Contains(stderr, neither+"; "+refusal) || strings.Contains(stderr, tc.notNamed) {
+				t.Fatalf("rollback: exit %d stdout %q stderr %s, want %q", code, stdout, stderr, refusal)
+			}
+			if !reflect.DeepEqual(h.snapshot(), held) {
+				t.Fatal("the refused rollback changed a file")
+			}
+
+			h.write(rotationConfigPaths["ags"], copy, 0o640)
+			stdout, stderr, code = h.run("check")
+			problems = rotationProblems(h.report(stdout, stderr, code))
+			if code != 1 || !strings.Contains(problems, named+rollback) || strings.Contains(problems, "is neither") || strings.Contains(problems, "settled by hand") {
+				t.Fatalf("check once the copy is back: exit %d problems %s, want %q", code, problems, named+rollback)
+			}
+			stdout, stderr, code = h.run("rollback", "--backup-dir", backup)
+			if r := h.report(stdout, stderr, code); code != 0 || r["result"] != "rolled_back" || !reflect.DeepEqual(h.snapshot(), before) {
+				t.Fatalf("the rollback once the copy is back: exit %d result %v failure %v\n%s", code, r["result"], r["rollback_failure"], stderr)
+			}
+			h.requireReady()
+		})
+	}
+
+	t.Run("a rotation that did not finish, with a backup a rollback cannot read", func(t *testing.T) {
+		h := newRotationHost(t)
+		backup := h.apply()["backup_dir"].(string)
+		shown := rotationShownBackup(backup)
+		stopRotation(h, backup)
+		copyPath := filepath.Join(backup, "egs.json")
+		copy, err := os.ReadFile(copyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(copyPath, append(append([]byte{}, copy...), ' '), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, code := h.run("check")
+		problems := rotationProblems(h.report(stdout, stderr, code))
+		want := "its backup is " + shown + "; a rollback cannot read that backup (the backup copy of /etc/execution-substrate/egs.json " +
+			"does not match its manifest); once the host is settled by hand, move " + shown + " out of /" + rotationBackupRoot
+		if code != 1 || !strings.Contains(problems, want) || strings.Contains(problems, "puts that backup back") {
+			t.Fatalf("check with a damaged backup: exit %d problems %s, want %q", code, problems, want)
+		}
+		held := h.snapshot()
+		if _, stderr, code := h.run("rollback", "--backup-dir", backup); code != 1 || !strings.Contains(stderr, "the backup copy of /etc/execution-substrate/egs.json does not match its manifest") {
+			t.Fatalf("rollback of a damaged backup: exit %d stderr %s", code, stderr)
+		}
+		if !reflect.DeepEqual(h.snapshot(), held) {
+			t.Fatal("the refused rollback changed a file")
+		}
 	})
 }
 

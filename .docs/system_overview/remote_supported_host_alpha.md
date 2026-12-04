@@ -7767,13 +7767,16 @@ that a `SIGKILL` or a crash stops leaves the first without the second, and
 `check` and `apply` name it and the folder whose `rollback --backup-dir`
 finishes it. A rollback that ends `rollback_failed` is named the same way
 until a later rollback of that folder ends otherwise, or, once the host is
-settled by hand, the folder is moved out of the backup root. `check` reads
-that folder and the configs as a rollback would: when a config now holds
-neither the config the rotation wrote nor the one it replaced (a unit wrote
-it when the rollback restarted it, or it was edited), a rollback refuses the
-folder, and `check` and the refusal say to put the backup's copy of that
-config back by hand first; a folder a rollback cannot read is named as
-such. After each file
+settled by hand, the folder is moved out of the backup root. For a folder
+whose rotation or rollback did not finish, and for one whose last rollback
+failed, `check` reads that folder and the configs as a rollback would: when
+a config now holds neither the config the rotation wrote nor the one it
+replaced (a unit wrote it when the rotation or a rollback restarted it, or
+it was edited), a rollback refuses the folder, and `check` and the refusal
+say to put the backup's copy of that config back by hand first, the refusal
+naming a rollback of that folder that did not finish, or else one that
+failed; a folder a rollback cannot read is named as such, with no rollback
+offered. After each file
 it puts back, the rollback reads the file again and requires the backup's
 bytes.
 
@@ -7842,10 +7845,15 @@ config written again while another service does not answer), ended
 `rollback_failed` and settled by a second rollback, while a unit seen with
 other files on one read and with the host's on the next passes (the fake
 shows each process's root folder as a link under its state folder); after
-a failed rollback whose unit wrote a third content into its config,
-`check`'s advice and the second rollback's refusal both asking for the
-backup's copy by hand, and the rollback after it settling the host, and a
-damaged backup named by `check` as one a rollback cannot read; a second `apply`, a `rollback` and `check` while an `apply`
+a failed rollback whose unit wrote a third content into its config, or
+whose configs were changed by hand after it (each of the three, and two at
+once), and after a rotation or a rollback that did not finish with a third
+content in a config, `check`'s advice and the next rollback's refusal both
+naming each such config and asking for the backup's copy by hand, and the
+rollback after it settling the host, and a damaged backup named by `check`
+as one a rollback cannot read; a backup refused for not being the latest
+rotation's, or for a config changed after its rotation or after it was
+rolled back, with both reasons given; a second `apply`, a `rollback` and `check` while an `apply`
 holds the lock, and while another process holds it, `check` leaving the
 running run's backup alone; the removal of an `.incomplete-` folder refused
 while another run holds the lock; a short wait for a `check` that holds it; a backup that appears
