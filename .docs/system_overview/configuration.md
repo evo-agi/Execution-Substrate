@@ -288,19 +288,29 @@ only while those keys are secret to the host.
   32 zero bytes is one, so a placeholder of zeros is not a key. AGS, EGS and
   ES binaries with this check do not start on a host still on such keys, so
   the host has to get its own keys before it runs them;
-  `scripts/internal/esconfigcheck` refuses the same `es.json`. A
+  `scripts/internal/esconfigcheck`, `agsconfigcheck` and `egsconfigcheck`
+  refuse the same configs with each service's own `config.Load`, and the
+  Remote Alpha ES binary deployment runs all three on the box's configs
+  before it installs anything (`remote_supported_host_alpha.md`, "Remote ES
+  Binary Deployment Surface"). A
   supported-local proof root made before setup generated keys keeps the old
   keys, so its services no longer start; running setup again makes a new
   proof root with its own keys.
 - AGS and EGS refuse a 64-byte private key whose second half is not the
   public key of its first half; `signingkeygen` writes 32-byte seeds.
+- `scripts/remote_alpha_rotate_signing_keys.sh` gives the Remote Alpha box
+  new AGS and EGS keys and points EGS and ES at them, with a backup and a
+  rollback (`remote_supported_host_alpha.md`, "Remote Signing Key
+  Rotation").
 - Changing a host's keys makes ES refuse evidence sealed with the old AGS key,
   so artifacts published before the change must be published again from
   their sources through AGS, into an ARS index that does not hold their old
   records: ARS registers one record per artifact digest and refuses a
   different one for the same digest (`contracts.md`, section 6), and the
-  same artifact sealed with a new key has the same artifact digest. A new
-  supported-local proof root starts with an empty index. Old evidence is not
+  same artifact sealed with a new key has the same artifact digest. The
+  Remote Alpha rotation moves the box's index into its backup and gives ARS
+  an empty one; a new supported-local proof root starts with an empty
+  index. The blobs stay where they are: they are named by their digests. Old evidence is not
   re-signed with the new key: anyone could have sealed evidence with a known
   key, so re-signing it would vouch for evidence the host cannot tell from a
   forgery.
@@ -397,16 +407,51 @@ only while those keys are secret to the host.
   - configured literals and matched content must not be exposed through API
     responses, the producer contract, logs, retained bundles, support bundles,
     docs examples other than harmless placeholder markers, or test output
-- `admission_policy.workload_grants` is decided in Workstream F slice F1 and
-  not yet implemented; ES refuses the key until WI-2 lands. It is ES
-  deployment/admin configuration for the owner's workload grants: the list of
-  registered workload identity names, the list of egress lanes, and at most
-  32 exact-match rules, each keyed on publisher principal, evidence signer key
-  ID, artifact type and runtime profile. The field rules, the startup
-  refusals and the evaluation are in
+- `admission_policy.workload_grants` is ES deployment/admin configuration
+  for the owner's workload grants (Workstream F slice F1): the list of egress
+  lanes and at most 32 exact-match rules, each keyed on publisher principal
+  (the AGS caller that published the artifact), caller principal (the ES
+  caller, as ES authenticated it over mTLS), evidence signer key ID, artifact
+  type and runtime profile. A run whose signed evidence requests the network
+  needs a rule that names its publisher and its caller and grants an egress
+  lane, and is otherwise refused with `403 network_access_not_granted`. The
+  signed request alone gives no network. The
+  field rules, the startup refusals and the evaluation are in
   `.docs/execution_lifecycle/contracts.md`, section 5B. No setting turns
-  grants off: once WI-2 lands, a configuration without grants admits only runs
-  that request no network and need no credential.
+  grants off: a configuration without grants admits only runs that request
+  no network.
+  - A rule's `signer_key_id` must be `verification.provenance.key_id`, the
+    only key ES admits artifact evidence from, and its `runtime_profile`
+    must be `static-script/default` or `control-plane-normal-shell/v1`.
+  - A rule's `caller_principal` must be a caller that
+    `authorization.allowed_spiffe_path_prefixes` admits, and both principals
+    need at least two path segments. Neither may be a workload identity:
+    workload identities are never callers (`contracts.md` section 3A).
+  - The registered workload identity names (`workload_identities`) and a
+    rule's `workload_identity` land with WI-3; until then ES refuses both as
+    unknown keys.
+  - Today's grants, written by the example configurations,
+    `scripts/72_supported_local_setup.sh` and the Remote Alpha ES upgrade
+    (`scripts/internal/remote_alpha_upgrade_es.py migrate-config`), give the
+    lane `unrestricted` to `static-script` runs on both runtime profiles,
+    for each `<prefix>` in `authorization.allowed_spiffe_path_prefixes`,
+    where `spiffe://execution.internal/<prefix>` is both the publisher and
+    the caller, signed with the provenance key. A prefix whose first segment
+    is `user`, in any letter case, gets no grant: a person's caller gets a
+    network only where the owner writes a rule that names it. A tool that
+    writes its own ES configuration must write grants for the runs that need
+    a network.
+  - ES reads `es.json` with exact keys: it refuses a key repeated in one
+    object and a key that matches a field only in another letter case,
+    anywhere in the file. `scripts/10_health_check.sh` refuses a repeated key
+    anywhere too, and a key in another letter case along the path it reads
+    (`admission_policy`, `workload_grants`, `rules`, `egress_lane`). So for
+    every file ES starts with, it reports the lanes ES reads; for a file ES
+    refuses only for a key elsewhere, it still prints its line.
+  - While any rule grants the lane `unrestricted`, readiness reports
+    `workload_egress_unrestricted=true`: `scripts/10_health_check.sh`
+    prints that line in its "workload grants" section. It is a `Temporary
+    compatibility edge` that WI-4 removes.
 - `verification.derivation_attestation.*` and `verification.workload_identity_binding.*` remain required because the current ES startup path still constructs those verifier shapes
 - those two verifier config groups are current configuration/startup-verifier residue, not active shared-kernel authorization meaning, not CGS policy truth, and not a settlement of Workstream E runtime-config ownership or Workstream F runtime-identity handoff
 - `runtime_config.workload_zone_vault_config_ref.digest` must point at the current workload-zone Vault config blob in ARS
@@ -689,7 +734,7 @@ The current host-qualification boundary for the supported Linux environment is d
 - an explicit `plugin "docker"` block that refuses privileged containers (`allow_privileged = false`) and allows only the capabilities ES's runtime helper uses to prepare a run and drop to the workload user: `allow_caps = ["chown", "dac_override", "fowner", "kill", "setgid", "setuid", "setpcap"]` (each one is needed: removing any one fails the real Nomad and Docker submit tests)
 - bind mounts enabled in that block through `volumes { enabled = true }`
 - when enabled local runtime-profile images are part of the supported-local proof/runtime surface, Nomad Docker image garbage collection disabled in that block through `gc { image = false }` so Nomad does not remove the configured local profile image after a stopped allocation (the supported config no longer writes the older `client.options` keys `docker.cleanup.image` and `docker.volumes.enabled`, and readiness reads the plugin block instead, which Nomad 2.1 reports as an object and Nomad 2.0 as a list holding one object; both are accepted)
-- Nomad's configuration directory and its data directory (Raft state and keyring) owned by root (`/etc/nomad.d` 0755 with `nomad.hcl` root:root 0640, data directory 0700), because Nomad runs as root
+- Nomad's configuration directory and its data directory (Raft state and keyring) owned by root (`/etc/nomad.d` 0755 with `nomad.hcl` root:root 0640, data directory 0700), because Nomad runs as root. HashiCorp's package gives `/etc/nomad.d` and everything in it to the `nomad` account, and the data directory (not what is in it) as well, on every install or upgrade, so the setup takes the folders back first (owner, mode, and no ACL: an account that owns a folder may set one, and a default ACL there would decide the mode of each file root then creates in it, whatever the umask). It then takes back each other file Nomad's unit reads as root, `nomad.env` (its `EnvironmentFile`) and every other `*.hcl` and `*.json` Nomad loads from the folder: each is copied, contents kept, into a new root-owned file with no write for group or others and no ACL, renamed over the old one, and reported, so that the operator can check what it sets (a name that is not plain printable ASCII is shown quoted and escaped, so that it cannot forge a line of the report); a link or other entry there that is not a regular file or a folder stops the setup. And it follows no link it finds at a name it writes there: it writes `nomad.hcl` as a new file (root:root 0640) and renames it into place, so a link at `nomad.hcl` is replaced and a handle kept open on the old file no longer reaches the config; it reads and backs up the old `nomad.hcl` only when it is a regular file, and copies the backup onto its own name, replacing a link there (a folder there stops the setup before it records a restart or writes `nomad.hcl`, and says to remove it and rerun); it replaces a link at the `tls` folder with a folder, and the certificate files replace links at their names. A later install or upgrade of the package gives the folders and files to the `nomad` account again, until the setup runs again
 - readiness (`scripts/10_health_check.sh`, bring-up and supported-local setup) refuses a Nomad whose agent does not report the Docker-only allowlist, `allow_privileged = false` and capabilities within the list above (`nomad: drivers=docker docker_privileged=refused docker_caps=...`)
 - explicit local data directory for repeatable manual bring-up
 - when the current slice-0 single-node topology binds Nomad to `127.0.0.1`, the Nomad config must also set explicit loopback `advertise` addresses for `http`, `rpc`, and `serf`
@@ -699,6 +744,7 @@ The current host-qualification boundary for the supported Linux environment is d
 - when Nomad uses the Docker driver on Linux, HashiCorp's Docker driver guidance treats root-managed Nomad as the compatible mode for CPU-core / NUMA-aware behavior; user-managed Nomad startup may still be useful for bounded proof and troubleshooting, but it is not the supported-environment baseline
 - access control (ACLs) enabled with `acl { enabled = true }` and bootstrapped, with no anonymous policy; see [Nomad access control](#nomad-access-control) below
 - readiness also refuses a Nomad whose agent does not serve HTTP and RPC over TLS 1.3 with server names verified (`tls=1.3` on the posture line)
+- gossip encrypted: without a gossip key, Nomad's serf port accepts any process that reaches it as a peer, so a local account could start its own Nomad server and join this one as a member and a raft non-voter. `scripts/70_linux_setup.sh` writes a keyring holding one random 32-byte key to `<data_dir>/server/serf.keyring` (`/opt/nomad/data/server/serf.keyring`, root, 0600) before Nomad starts. Nomad reads that keyring when it starts, so `nomad.hcl` names no key and the keyring is the key's only copy. The keyring's folder (`<data_dir>/server`) must be a folder of root's, not a link, that neither its group nor others can write: whoever can write there could put a file of their own where the key is about to be written and read the key, make root write the key through a link, or replace the keyring once it has been checked. The setup refuses any other folder before it writes anything, for example one that a Nomad which once ran as another account left that account's. Later runs keep a sound keyring (a regular file of root's, 0600, holding a JSON list of base64 32-byte keys, in such a folder). Otherwise they write a new one and restart Nomad: a single server has no peer that needs the old key. Nomad reads its keyring, its TLS material and `nomad.hcl` only when it starts, so before the setup changes any of them it writes a root-only record, `<data_dir>/execution-substrate-restart-pending`, which the restart removes: the record is written only as a new file (whatever is at its name, a link included, is removed first, not followed), and a run cut off before its restart leaves the record, so the next run restarts Nomad although it changes nothing itself. A keyring put in place by hand while Nomad runs is not a change the setup made, so no record covers it: a rerun keeps it, and qualification refuses until Nomad is restarted, saying so. Readiness and the setup's qualification refuse an agent whose `/v1/agent/self` does not report `stats.serf.encrypted` as `"true"` (`gossip=encrypted` on the posture line). Remote Supported-Host Alpha's box does not run this setup: its gossip stays unencrypted until its upgrade adds the keyring
 - if a Linux proof host exposes `cpu.totalcompute=0` because Nomad CPU fingerprinting fails, the bounded slice-0 operator path can provide `NOMAD_CLIENT_CPU_TOTAL_COMPUTE` as a temporary client override for that host; this is deployment troubleshooting, not a new cross-service contract
   - when this override is active, the operator path must surface that host as `submit-ready-mode: bounded-override (...)` rather than implying natural schedulability
   - if the override is absent and the host remains at `cpu.totalcompute=0`, the current bring-up path now fails explicitly instead of claiming submit-ready
