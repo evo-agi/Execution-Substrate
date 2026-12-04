@@ -1938,8 +1938,9 @@ def take_lock(L: Layout):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         os.close(fd)
-        raise Refusal("another run of this helper, the ES upgrade (scripts/remote_alpha_upgrade_es.sh) or the recovery "
-                      "reissue holds the lock; run this again once it has finished") from None
+        raise Refusal("another run of this helper, the ES upgrade (scripts/remote_alpha_upgrade_es.sh), the signing key "
+                      "rotation (scripts/remote_alpha_rotate_signing_keys.sh) or the recovery reissue holds the lock; "
+                      "run this again once it has finished") from None
     return fd
 
 

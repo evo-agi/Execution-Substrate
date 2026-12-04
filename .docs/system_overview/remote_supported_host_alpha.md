@@ -4990,6 +4990,21 @@ revoked, so the identities come back later under new names. A rollback
 restores an older ES build, which refuses the binding at its start, so
 `allow` cannot repair this state on it.
 
+### Signing key rotation interaction
+
+The signing key rotation (`scripts/remote_alpha_rotate_signing_keys.sh`,
+section "Remote Signing Key Rotation") writes `ags.json` and `es.json`
+too. It changes only their signer and verification keys and grant rules'
+signer key IDs, so the `user` binding and the `user/` allowlist entries come
+through it unchanged. Its `apply` and `rollback` hold the helper's lock for
+their whole run, from before their first read of a config, so no `allow` or
+`revoke` lands between the rotation's read and write of a config and no
+rollback of either puts back a config the other wrote. While a run of the
+helper holds the lock they refuse and change nothing, and the helper refuses
+while they run. A rotation's `rollback` puts its backup back only over the
+configs that rotation wrote or replaced, so it refuses after an `allow` or a
+`revoke`: roll a rotation back before changing user identities.
+
 ### Network grants for user callers
 
 Network grants are not in this build. Today ES admits a run that a
@@ -8102,6 +8117,15 @@ temporary files alone, since they are its work in progress, and says to run
 lock too, so it never removes the backup of an `apply` that is still
 writing it. The lock ends with the process, also on a `SIGKILL`.
 
+`apply` and `rollback` also hold the user identity helper's lock
+(`/run/execution-substrate-remote-alpha-user-identity.lock`, section
+"Remote Alpha User Caller Identities") for their whole run, from before
+their first read of a config: that helper, the ES upgrade and the recovery
+reissue write `ags.json` or `es.json` too and take the same lock. While
+another run holds it, `apply` and `rollback` refuse before they read a
+config or a backup, and change nothing; a second `apply` or `rollback` of
+this rotation is refused on this lock first. `check` does not take it.
+
 `rollback --backup-dir <dir>` takes only a folder directly under
 `/var/backups/execution-substrate-signing-keys`, `0700` and root's, with a
 manifest and copies that match each other, and it puts a backup back only
@@ -8206,7 +8230,12 @@ backup's copy by hand, and the rollback after it settling the host, and a
 damaged backup named by `check` as one a rollback cannot read; a second `apply`, a `rollback` and `check` while an `apply`
 holds the lock, and while another process holds it, `check` leaving the
 running run's backup alone; the removal of an `.incomplete-` folder refused
-while another run holds the lock; a short wait for a `check` that holds it; a backup that appears
+while another run holds the lock; a short wait for a `check` that holds it; `apply` and `rollback`
+refused before they read a config or a backup while another process holds the user identity
+helper's lock, exclusive or shared, that lock held at each step of both from just after it is
+taken to their last record and free once they end, a link or a folder at its path refused, and
+the user binding and `user/` allowlist entries kept through `apply`
+(`scripts/remote_alpha_rotate_signing_keys_user_identity_lock_test.go`); a backup that appears
 between `apply`'s reading and its lock, and one whose records cannot be
 read, each named; a time limit that ends
 a command's whole process group; the health calls' TLS arguments; every

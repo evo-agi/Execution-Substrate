@@ -467,16 +467,20 @@ func TestSigningKeyRotationRestartsWhatSomethingElseStarted(t *testing.T) {
 // One apply or rollback at a time (red-team RT10-5, Sonnet O-S2). While an
 // apply holds the lock on the backup root, here held just before it writes
 // egs.json, a second apply and a rollback are refused and change nothing,
-// and check names the running apply; the first apply then rotates.
+// and check names the running apply; the first apply then rotates. The
+// second apply and the rollback are refused already on the user identity
+// helper's lock, which the running apply holds too and which they take
+// first.
 func TestSigningKeyRotationRunsOneAtATime(t *testing.T) {
 	h := newRotationHost(t)
 	earlier := h.apply()["backup_dir"].(string)
 	stdout, stderr, code := h.runPausedAt("config-temp-written:egs", func() {
 		mid := h.snapshot()
 		calls := len(h.serviceCalls())
+		const held = "another apply or rollback of this rotation"
 		stdout, stderr, code := h.run("apply")
-		if r := h.report(stdout, stderr, code); code != 1 || !strings.Contains(rotationProblems(r), "an apply or rollback is running now") {
-			t.Errorf("a second apply while one runs: exit %d problems %v\n%s", code, r["problems"], stderr)
+		if code != 1 || !strings.Contains(stderr, held) || strings.TrimSpace(stdout) != "" {
+			t.Errorf("a second apply while one runs: exit %d\nstdout %s\nstderr %s", code, stdout, stderr)
 		}
 		// The running apply's backup and temporary file are its work in
 		// progress: check names the lock, not them, and offers no rollback
@@ -488,7 +492,7 @@ func TestSigningKeyRotationRunsOneAtATime(t *testing.T) {
 			t.Errorf("check while an apply runs: exit %d problems %v", code, r["problems"])
 		}
 		_, stderr, code = h.run("rollback", "--backup-dir", earlier)
-		if code != 1 || !strings.Contains(stderr, "another apply or rollback is running: it holds the lock on /"+rotationBackupRoot) {
+		if code != 1 || !strings.Contains(stderr, held) {
 			t.Errorf("a rollback while an apply runs: exit %d\n%s", code, stderr)
 		}
 		if !reflect.DeepEqual(h.snapshot(), mid) || len(h.serviceCalls()) != calls {
