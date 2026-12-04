@@ -562,9 +562,15 @@ func TestRemoteAlphaESBinaryDeploymentBlocksWhenServicePostureIsNotAccepted(t *t
 	fixture := setupESBinaryDeploymentFixture(t, tmpDir)
 	setupFakeESBinaryDeploymentCommands(t, fakeBin, fixture)
 
-	shellBody := esBinaryDeploymentExpectedSliceShell(fixture) + `
-remote_alpha_deploy_es_binaries_main
-`
+	// The summary path is in the test's folder, as in
+	// TestRemoteAlphaESBinaryDeploymentCheckOnlyIsDefaultAndNonMutating: the
+	// default one under /var/tmp is shared by every user of the machine, and
+	// a folder a normal user's run left there made this test pass as root
+	// for that folder's refusal, not the posture's (re-check 24, O24-1).
+	summaryPath := filepath.Join(tmpDir, "summary", "es-binary-deployment-summary.json")
+	shellBody := esBinaryDeploymentExpectedSliceShell(fixture) + fmt.Sprintf(`
+remote_alpha_deploy_es_binaries_main --summary-path %q
+`, summaryPath)
 	output, err := runSourcedESBinaryDeploymentHelper(
 		t,
 		envWithPath(
@@ -578,6 +584,20 @@ remote_alpha_deploy_es_binaries_main
 	)
 	if err == nil {
 		t.Fatalf("expected helper to fail when service posture is not the current supported es:es posture, output=%s", string(output))
+	}
+	// It fails for the posture, and for nothing else.
+	const want = "service identity is not the current supported binary-deployment posture: expected es:es, got root:root"
+	payload := parseESBinaryDeploymentOutput(t, output)
+	blockers, _ := payload["blockers"].([]any)
+	if len(blockers) != 1 {
+		t.Fatalf("expected the service posture as the only blocker, got %v\noutput=%s", payload["blockers"], output)
+	}
+	blocker, _ := blockers[0].(map[string]any)
+	if blocker["scope"] != "service_posture" || blocker["summary"] != want {
+		t.Fatalf("expected the blocker %q, got %v", want, blocker)
+	}
+	if _, err := os.Stat(summaryPath); !os.IsNotExist(err) {
+		t.Fatalf("check-only wrote %s (stat: %v)", summaryPath, err)
 	}
 }
 
