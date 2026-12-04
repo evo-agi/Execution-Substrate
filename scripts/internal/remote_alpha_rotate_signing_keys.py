@@ -29,6 +29,15 @@ a key the rotation retires:
             anything and its end, with the same ID, in rollback.json, and it
             refuses a backup whose files a rollback already put back
 
+apply and rollback also hold the user identity helper's lock
+(/run/execution-substrate-remote-alpha-user-identity.lock) for their whole
+run, from before their first read of a config: that helper, the ES upgrade
+and the recovery reissue write ags.json or es.json too and take the same
+lock, so none of them writes a config between this run's read and write of
+it, and no rollback of theirs or of this run puts back a config the other
+wrote. While another run holds it, apply and rollback refuse and change
+nothing.
+
 The keys come from the host's own /usr/bin/openssl, so nothing built from a
 checkout runs as root to make them. Each is written as the signer object
 scripts/internal/signingkeygen writes, with the same key ID: the role, a
@@ -1250,6 +1259,7 @@ def inspect(mode):
     the report holds no private key; state holds the documents and bytes
     apply works from."""
     report = {"schema": SCHEMA, "host_root": HOST_ROOT, "mode": mode}
+    test_point("inspect-reading")
     problems = folder_chain_problems(CONFIG_DIR)
     docs, data, files = {}, {}, {}
     for name, path, group in CONFIGS + (("ars", ARS_CONFIG, "ars"),):
@@ -1350,6 +1360,53 @@ def take_lock(root):
             raise Refusal(f"cannot lock {BACKUP_ROOT}: {exc.strerror}; nothing was changed") from None
     LOCK["fd"] = fd
     test_point("locked")
+
+
+# The user identity helper's lock (scripts/remote_alpha_user_identity.sh),
+# which apply and rollback hold for their whole run (see the top of this
+# file). Kept open until the process ends, also on a SIGKILL.
+USER_IDENTITY_LOCK = "/run/execution-substrate-remote-alpha-user-identity.lock"
+USER_IDENTITY_LOCK_FD = {"fd": None}
+
+
+def take_user_identity_lock():
+    """Hold the user identity helper's lock for the rest of this run, or
+    refuse while another run holds it. Opened as the helper opens it."""
+    path = host(USER_IDENTITY_LOCK)
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
+    except OSError as exc:
+        raise Refusal(f"cannot open the user identity helper's lock file {USER_IDENTITY_LOCK}: {exc.strerror}; "
+                      "nothing was changed") from None
+    st = os.fstat(fd)
+    if st.st_uid != os.geteuid() or not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        raise Refusal(f"the lock file {USER_IDENTITY_LOCK} is not a regular file owned by this user; "
+                      "nothing was changed")
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        # flock needs only a descriptor open for reading, so an account
+        # that can open the file can hold the lock and keep every tool that
+        # takes it out.
+        os.close(fd)
+        raise Refusal(f"the lock file {USER_IDENTITY_LOCK} can be opened by other accounts "
+                      f"(mode {stat.S_IMODE(st.st_mode):04o}), and any of them could hold it and keep this rotation, "
+                      "the user identity helper, the ES upgrade and the recovery reissue out; nothing was changed. "
+                      f"Once none of them runs (fuser -v {USER_IDENTITY_LOCK} lists each process that has it open), "
+                      "remove it and run this again: the next run makes it 0600")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise Refusal(f"another apply or rollback of this rotation, a run of the user identity helper "
+                      f"(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh) "
+                      f"or of the recovery reissue, or a shell opened at step 6 of the user identity runbook (Network "
+                      f"access), holds {USER_IDENTITY_LOCK}; nothing was changed. Run this again once it has finished "
+                      f"(fuser -v {USER_IDENTITY_LOCK} lists each process that has it open)") from None
+    except OSError as exc:
+        os.close(fd)
+        raise Refusal(f"cannot lock {USER_IDENTITY_LOCK}: {exc.strerror}; nothing was changed") from None
+    USER_IDENTITY_LOCK_FD["fd"] = fd
+    test_point("user-identity-locked")
 
 
 def lock_problems():
@@ -1867,6 +1924,7 @@ def cmd_apply(_args):
         events.append({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": message})
         say(message, sys.stderr)
 
+    take_user_identity_lock()
     report, state = inspect("apply")
     report["events"] = events
     if report["problems"]:
@@ -1984,6 +2042,7 @@ def cmd_rollback(args):
     parent, name = os.path.split(os.path.normpath(backup_dir))
     if os.path.realpath(parent) != os.path.realpath(root) or not name or name.startswith(".") and not name.startswith(INCOMPLETE_PREFIX):
         raise Refusal(f"{backup_dir} is not a folder directly under {BACKUP_ROOT}")
+    take_user_identity_lock()
 
     def lock_root():
         st = os.lstat(root)

@@ -199,7 +199,8 @@ func newRotationE2EHost(t *testing.T) *rotationE2EHost {
 	base := t.TempDir()
 	h := &rotationE2EHost{t: t, root: filepath.Join(base, "root"), bin: filepath.Join(base, "bin"), state: filepath.Join(base, "state"),
 		ports: map[string]int{}}
-	for _, dir := range []string{h.path("etc/execution-substrate"), h.path("var/lib/ars"), h.path("var/backups"), h.bin, h.state} {
+	// run holds the user identity helper's lock, which apply and rollback take.
+	for _, dir := range []string{h.path("etc/execution-substrate"), h.path("var/lib/ars"), h.path("var/backups"), h.path("run"), h.bin, h.state} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}

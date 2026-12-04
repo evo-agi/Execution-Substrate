@@ -342,7 +342,7 @@ func TestSigningKeyRotationRollbackRefusesABackupOutsideTheRoot(t *testing.T) {
 		h.write(strings.TrimPrefix(filepath.Join(elsewhere, entry.Name()), h.root+"/"), data, 0o600)
 	}
 	before, calls := h.snapshot(), len(h.serviceCalls())
-	stdout, stderr, code := h.run("rollback", "--backup-dir", elsewhere)
+	stdout, stderr, code := h.runChangingNothing("rollback", "--backup-dir", elsewhere)
 	if code != 1 || !strings.Contains(stderr, "is not a folder directly under /var/backups/execution-substrate-signing-keys") {
 		t.Fatalf("rollback of a copy outside the backup root: exit %d\nstdout %s\nstderr %s", code, stdout, stderr)
 	}
@@ -352,7 +352,8 @@ func TestSigningKeyRotationRollbackRefusesABackupOutsideTheRoot(t *testing.T) {
 }
 
 // rollback removes an unfinished backup folder only when root owns it
-// (Sonnet N33, Opus A24).
+// (Sonnet N33, Opus A24), and the refusal leaves every file and folder under
+// the host root as it was (audit 39, A39-1).
 func TestSigningKeyRotationRollbackKeepsAnUnfinishedBackupOfAnotherOwner(t *testing.T) {
 	h := newRotationHost(t)
 	folder := h.path(rotationBackupRoot + "/.incomplete-20261127T000000Z-ags-0000000000000000")
@@ -360,9 +361,58 @@ func TestSigningKeyRotationRollbackKeepsAnUnfinishedBackupOfAnotherOwner(t *test
 		t.Fatal(err)
 	}
 	h.env = []string{fmt.Sprintf("SIGNING_KEY_ROTATION_TEST_ROOT_UID=%d", os.Getuid()+1)}
-	_, stderr, code := h.run("rollback", "--backup-dir", folder)
+	h.makeUserIdentityLockFile()
+	_, stderr, code := h.runChangingNothing("rollback", "--backup-dir", folder)
 	if _, err := os.Lstat(folder); err != nil || code != 1 || !strings.Contains(stderr, "is not a folder root owns") {
 		t.Fatalf("rollback of an unfinished folder another uid owns: exit %d, kept %v\n%s", code, err == nil, stderr)
+	}
+}
+
+// rollback refuses a backup root that root does not own before it reads any
+// backup, and the refusal leaves every file and folder under the host root as
+// it was; once root owns it, the same rollback runs (audit 39, O39-1: no
+// test reached this refusal; apply's own check is in the rotation test).
+func TestSigningKeyRotationRollbackRefusesABackupRootOfAnotherOwner(t *testing.T) {
+	h := newRotationHost(t)
+	backup := h.apply()["backup_dir"].(string)
+	h.env = []string{fmt.Sprintf("SIGNING_KEY_ROTATION_TEST_ROOT_UID=%d", os.Getuid()+1)}
+	before, calls := h.snapshot(), len(h.serviceCalls())
+	stdout, stderr, code := h.runChangingNothing("rollback", "--backup-dir", backup)
+	if code != 1 || !strings.Contains(stderr, "/"+rotationBackupRoot+" must be a folder root owns") {
+		t.Fatalf("rollback with a backup root another uid owns: exit %d\nstdout %s\nstderr %s", code, stdout, stderr)
+	}
+	if !reflect.DeepEqual(h.snapshot(), before) || len(h.serviceCalls()) != calls {
+		t.Fatal("a refused rollback changed something")
+	}
+	h.env = nil
+	stdout, stderr, code = h.run("rollback", "--backup-dir", backup)
+	if r := h.report(stdout, stderr, code); code != 0 || r["result"] != "rolled_back" {
+		t.Fatalf("rollback once root owns the backup root: exit %d result %v\n%s", code, r["result"], stderr)
+	}
+}
+
+// rollback refuses to remove an unfinished backup folder root owns when the
+// backup root is not a folder root owns (here a link to one), before it
+// removes anything, and the refusal leaves every file and folder under the
+// host root as it was (check 41, R41-1: no test reached this refusal on the
+// rollback of an .incomplete- folder; the owner case is in the rotation
+// test's TestSigningKeyRotationKeepsOwnersAndGroupsAsRoot).
+func TestSigningKeyRotationRollbackKeepsAnUnfinishedBackupUnderALinkedBackupRoot(t *testing.T) {
+	h := newRotationHost(t)
+	if err := os.Mkdir(h.path("var/backups/linked-backup-root"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("linked-backup-root", h.path(rotationBackupRoot)); err != nil {
+		t.Fatal(err)
+	}
+	folder := h.path(rotationBackupRoot + "/.incomplete-20261127T000000Z-ags-0000000000000000")
+	if err := os.Mkdir(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h.makeUserIdentityLockFile()
+	stdout, stderr, code := h.runChangingNothing("rollback", "--backup-dir", folder)
+	if _, err := os.Lstat(folder); err != nil || code != 1 || !strings.Contains(stderr, "/"+rotationBackupRoot+" must be a folder root owns") {
+		t.Fatalf("rollback of an unfinished folder under a linked backup root: exit %d, kept %v\nstdout %s\nstderr %s", code, err == nil, stdout, stderr)
 	}
 }
 
@@ -469,16 +519,20 @@ func TestSigningKeyRotationRestartsWhatSomethingElseStarted(t *testing.T) {
 // One apply or rollback at a time (red-team RT10-5, Sonnet O-S2). While an
 // apply holds the lock on the backup root, here held just before it writes
 // egs.json, a second apply and a rollback are refused and change nothing,
-// and check names the running apply; the first apply then rotates.
+// and check names the running apply; the first apply then rotates. The
+// second apply and the rollback are refused already on the user identity
+// helper's lock, which the running apply holds too and which they take
+// first.
 func TestSigningKeyRotationRunsOneAtATime(t *testing.T) {
 	h := newRotationHost(t)
 	earlier := h.apply()["backup_dir"].(string)
 	stdout, stderr, code := h.runPausedAt("config-temp-written:egs", func() {
 		mid := h.snapshot()
 		calls := len(h.serviceCalls())
+		const held = "another apply or rollback of this rotation"
 		stdout, stderr, code := h.run("apply")
-		if r := h.report(stdout, stderr, code); code != 1 || !strings.Contains(rotationProblems(r), "an apply or rollback is running now") {
-			t.Errorf("a second apply while one runs: exit %d problems %v\n%s", code, r["problems"], stderr)
+		if code != 1 || !strings.Contains(stderr, held) || strings.TrimSpace(stdout) != "" {
+			t.Errorf("a second apply while one runs: exit %d\nstdout %s\nstderr %s", code, stdout, stderr)
 		}
 		// The running apply's backup and temporary file are its work in
 		// progress: check names the lock, not them, and offers no rollback
@@ -489,8 +543,8 @@ func TestSigningKeyRotationRunsOneAtATime(t *testing.T) {
 			strings.Contains(rotationProblems(r), "rollback --backup-dir") || strings.Contains(rotationProblems(r), "was left by a rotation") {
 			t.Errorf("check while an apply runs: exit %d problems %v", code, r["problems"])
 		}
-		_, stderr, code = h.run("rollback", "--backup-dir", earlier)
-		if code != 1 || !strings.Contains(stderr, "another apply or rollback is running: it holds the lock on /"+rotationBackupRoot) {
+		_, stderr, code = h.runChangingNothing("rollback", "--backup-dir", earlier)
+		if code != 1 || !strings.Contains(stderr, held) {
 			t.Errorf("a rollback while an apply runs: exit %d\n%s", code, stderr)
 		}
 		if !reflect.DeepEqual(h.snapshot(), mid) || len(h.serviceCalls()) != calls {
@@ -524,7 +578,7 @@ func TestSigningKeyRotationWaitsForNoOneHoldingTheLock(t *testing.T) {
 			t.Fatalf("%s while the lock is held: exit %d problems %v", args[0], code, r["problems"])
 		}
 	}
-	if _, stderr, code := h.run("rollback", "--backup-dir", backup); code != 1 || !strings.Contains(stderr, "another apply or rollback is running") {
+	if _, stderr, code := h.runChangingNothing("rollback", "--backup-dir", backup); code != 1 || !strings.Contains(stderr, "another apply or rollback is running") {
 		t.Fatalf("rollback while the lock is held: exit %d\n%s", code, stderr)
 	}
 	if !reflect.DeepEqual(h.snapshot(), before) {
@@ -878,7 +932,7 @@ func TestSigningKeyRotationRollbackOfAnIncompleteBackupWaitsForTheLock(t *testin
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
-	if _, stderr, code := h.run("rollback", "--backup-dir", dirs[0]); code != 1 || !strings.Contains(stderr, "another apply or rollback is running") {
+	if _, stderr, code := h.runChangingNothing("rollback", "--backup-dir", dirs[0]); code != 1 || !strings.Contains(stderr, "another apply or rollback is running") {
 		t.Fatalf("removal of an incomplete backup while the lock is held: exit %d\n%s", code, stderr)
 	}
 	if got := h.backupDirs(); !reflect.DeepEqual(got, dirs) {

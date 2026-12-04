@@ -43,7 +43,11 @@ func New(cfg config.Config) (*App, error) {
 		service: service,
 	}
 
-	server := api.NewServer(service, cfg.Security.BootstrapIssuerCommonName, cfg.Authorization.AllowedSPIFFEPathPrefixes, app.Started)
+	namespaceIssuers, err := cfg.Security.ParsedNamespaceIssuers()
+	if err != nil {
+		return nil, err
+	}
+	server := api.NewServer(service, cfg.Security.BootstrapIssuerCommonName, cfg.Authorization.AllowedSPIFFEPathPrefixes, app.Started, namespaceIssuers...)
 	// ConnContext keeps each connection the server accepts through
 	// callerauth.NewListener (Start) with that connection's requests, where
 	// the API's AuthenticateConnection reads the caller from it: ES never
