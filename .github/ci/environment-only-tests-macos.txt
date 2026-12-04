@@ -37,10 +37,9 @@ execution-substrate/scripts TestRemoteAlphaP0tGrammarDiagnosticV2VersionedBootst
 # /private/tmp. The box helpers that these tests run check every folder on
 # the way to an output or backup folder and refuse a symbolic link there.
 # The helpers run only on the box, where /var and /tmp are folders. The first
-# four tests use a default folder under /var/tmp. The last two expect a
+# three tests use a default folder under /var/tmp. The last two expect a
 # refusal that names /var/tmp or /var/log, and get the refusal for the link
 # /var first; the other subtests of the second one pass.
-execution-substrate/scripts TestRemoteAlphaESBinaryDeploymentCheckOnlyIsDefaultAndNonMutating
 execution-substrate/scripts TestRemoteAlphaESConfigTLSPrepRecordsDSSecurityWarningsWithoutFailing
 execution-substrate/scripts TestRemoteAlphaESConfigTLSPrepRejectsPreexistingBroadPrepAccount
 execution-substrate/scripts TestRemoteAlphaVaultServiceUserMigrationApplyRequiresReadyPreflight
@@ -159,6 +158,33 @@ skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstr
 # itself on any other system before it looks for the nomad binary and
 # passwordless sudo. The upgrade runs only on the box. go.yml runs the test.
 skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESMovesARealNomadToHTTPS
+
+# The signing key rotation makes its keys with the box's /usr/bin/openssl,
+# which is OpenSSL. The /usr/bin/openssl of macOS is LibreSSL, whose genpkey
+# has no Ed25519, so the test that runs the rotation with the machine's own
+# /usr/bin/openssl skips itself on any system other than Linux. The rotation
+# runs only on the box. go.yml runs the test.
+skips-itself execution-substrate/scripts TestSigningKeyRotationKeysFromOpenSSL
+
+# The signing key rotation's owner and group test gives files to other
+# owners and groups, which needs root. The macOS runner runs the tests
+# without root, so it skips itself. go.yml runs it as root.
+skips-itself execution-substrate/scripts TestSigningKeyRotationKeepsOwnersAndGroupsAsRoot
+
+# The signing key rotation wrapper's test of code that another account owns
+# gives files to other accounts, which needs root. The macOS runner runs the
+# tests without root, so it skips itself. go.yml runs it as root.
+skips-itself execution-substrate/scripts TestSigningKeyRotationWrapperRefusesCodeOfAnotherOwnerAsRoot
+
+# The signing key rotation's tests of a file bound over a config or the
+# index in a service's mount namespace, of a rollback's comparison with a
+# folder bound over the configs in one, and of a --host-root that is a bind
+# mount of /, make mounts, which needs root and Linux mount namespaces. The
+# macOS runner runs the tests without root, so they skip themselves. go.yml
+# runs them as root.
+skips-itself execution-substrate/scripts TestSigningKeyRotationSeesTheFilesEachServiceSeesAsRoot
+skips-itself execution-substrate/scripts TestSigningKeyRotationRollbackSeesARealMountNamespaceAsRoot
+skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSlashIsTheHostAsRoot
 
 # The supported-local renderer's signing key tests source
 # scripts/72_supported_local_setup.sh, which runs on Linux; a Mac runs it in
