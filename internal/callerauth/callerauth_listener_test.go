@@ -406,6 +406,277 @@ func TestNewListenerBoundsTheHandshakeBehindGosHTTPServer(t *testing.T) {
 	})
 }
 
+// One refused handshake leaves exactly one line in the server's error log,
+// however often the connection is read or written afterwards: Go's HTTP
+// server logs a failed handshake once, and reads and writes the connection
+// again after its first read failed (audit 37, R37-1: Z01, Z19).
+func TestNewListenerLogsARefusedHandshakeExactlyOnce(t *testing.T) {
+	root := newRootCA(t)
+	serverCert := newServerCertificate(t)
+	logged := &lockedBuffer{}
+	listener, err := callerauth.NewListener(tcpListener(t), serverConfig(serverCert, root), &http.Server{ErrorLog: log.New(logged, "", 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, clientConn := acceptOne(t, listener)
+	go func() {
+		client := tls.Client(clientConn, &tls.Config{ServerName: "127.0.0.1", InsecureSkipVerify: true, MinVersion: tls.VersionTLS12})
+		client.SetDeadline(time.Now().Add(10 * time.Second))
+		client.Handshake()
+		client.Read(make([]byte, 1))
+	}()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	for i := 0; i < 2; i++ {
+		if _, err := conn.Read(make([]byte, 1)); err == nil {
+			t.Fatal("a client without a certificate was read")
+		}
+	}
+	if _, err := conn.Write([]byte("x")); err == nil {
+		t.Fatal("a refused connection was written")
+	}
+	// The connection logs before its first read returns.
+	if got := strings.Count(logged.String(), "http: TLS handshake error from"); got != 1 {
+		t.Fatalf("%d log lines for one refused handshake, want exactly 1:\n%s", got, logged.String())
+	}
+}
+
+// A connection whose first call is a Write handshakes within the same bound,
+// and logs the same refusal, as one whose first call is a Read (audit 37,
+// R37-1: Z02).
+func TestNewListenerBoundsAHandshakeThatStartsWithAWrite(t *testing.T) {
+	logged := &lockedBuffer{}
+	listener, err := callerauth.NewListener(tcpListener(t), &tls.Config{ClientCAs: x509.NewCertPool()}, &http.Server{WriteTimeout: time.Second, ErrorLog: log.New(logged, "", 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, _ := acceptOne(t, listener)
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { _, err := conn.Write([]byte("x")); done <- err }()
+	select {
+	case err := <-done:
+		if elapsed := time.Since(start); elapsed < 900*time.Millisecond {
+			t.Errorf("the handshake ended after %v, before the one-second bound", elapsed)
+		}
+		if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+			t.Errorf("a write to a silent client ended with %v, want a timeout", err)
+		}
+	case <-time.After(3 * time.Second):
+		conn.Close()
+		t.Fatal("a write before any read started a handshake that the server's bound did not end")
+	}
+	logged.waitFor(t, "http: TLS handshake error from")
+}
+
+// oneConnListener hands out the connections sent on conns until it is
+// closed.
+type oneConnListener struct {
+	conns chan net.Conn
+	done  chan struct{}
+	once  sync.Once
+}
+
+func (l *oneConnListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+func (l *oneConnListener) Close() error   { l.once.Do(func() { close(l.done) }); return nil }
+func (l *oneConnListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1} }
+
+// deafConn never reads what its peer writes.
+type deafConn struct {
+	net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *deafConn) Read([]byte) (int, error) { <-c.closed; return 0, io.EOF }
+func (c *deafConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// The bound covers the handshake's writes too: a client that sends its hello
+// and then reads nothing leaves the server's first flight unwritten (a pipe
+// has no buffer), and the server ends the handshake at the bound (audit 37,
+// R37-1: Z05).
+func TestNewListenerBoundsAHandshakeThatCannotWrite(t *testing.T) {
+	root := newRootCA(t)
+	serverCert := newServerCertificate(t)
+	inner := &oneConnListener{conns: make(chan net.Conn, 1), done: make(chan struct{})}
+	listener, err := callerauth.NewListener(inner, serverConfig(serverCert, root), &http.Server{WriteTimeout: time.Second, ErrorLog: log.New(io.Discard, "", 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverSide, clientSide := net.Pipe()
+	deaf := &deafConn{Conn: clientSide, closed: make(chan struct{})}
+	t.Cleanup(func() { deaf.Close(); serverSide.Close() })
+	inner.conns <- serverSide
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		client := tls.Client(deaf, &tls.Config{ServerName: "127.0.0.1", InsecureSkipVerify: true, MinVersion: tls.VersionTLS12})
+		client.Handshake() // writes its hello, then waits for a read that never comes
+	}()
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { _, err := conn.Read(make([]byte, 1)); done <- err }()
+	select {
+	case err := <-done:
+		if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+			t.Errorf("a handshake that could not write ended with %v, want a timeout", err)
+		}
+		if elapsed := time.Since(start); elapsed < 900*time.Millisecond || elapsed > 2500*time.Millisecond {
+			t.Errorf("the handshake ended after %v, want the one-second bound", elapsed)
+		}
+	case <-time.After(4 * time.Second):
+		conn.Close()
+		t.Fatal("a handshake whose writes cannot finish was not ended by the server's bound")
+	}
+}
+
+// After a bounded handshake, the connection beneath holds again what each
+// deadline setter set before it, on the side or sides that setter sets, and
+// no deadline on a side nobody set (audit 37, R37-1: Z07, Z08, Z09).
+func TestNewListenerRestoresEachDeadlineThatWasSet(t *testing.T) {
+	serverCert := newServerCertificate(t)
+	config := &tls.Config{Certificates: []tls.Certificate{serverCert.pair}, ClientCAs: x509.NewCertPool(), MinVersion: tls.VersionTLS12}
+	for _, step := range []struct {
+		name        string
+		set         func(net.Conn, time.Time) error
+		read, write bool
+	}{
+		{"SetDeadline", func(c net.Conn, t time.Time) error { return c.SetDeadline(t) }, true, true},
+		{"SetReadDeadline", func(c net.Conn, t time.Time) error { return c.SetReadDeadline(t) }, true, false},
+		{"SetWriteDeadline", func(c net.Conn, t time.Time) error { return c.SetWriteDeadline(t) }, false, true},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			inner := &recordingListener{Listener: tcpListener(t), conns: make(chan *recordingConn, 1)}
+			listener, err := callerauth.NewListener(inner, config, &http.Server{WriteTimeout: time.Second, ErrorLog: log.New(io.Discard, "", 0)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn, clientConn := acceptOne(t, listener)
+			under := <-inner.conns
+			when := time.Now().Add(time.Hour)
+			if err := step.set(conn, when); err != nil {
+				t.Fatal(err)
+			}
+			read := make(chan error, 1)
+			go func() { _, err := io.ReadFull(conn, make([]byte, 1)); read <- err }()
+			client := tls.Client(clientConn, &tls.Config{RootCAs: serverCert.roots, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS12})
+			client.SetDeadline(time.Now().Add(10 * time.Second))
+			if err := client.Handshake(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := client.Write([]byte("x")); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-read; err != nil {
+				t.Fatal(err)
+			}
+			calls, times := under.since(0)
+			last := map[string]time.Time{}
+			for i, name := range calls {
+				if name == "SetReadDeadline" || name == "SetWriteDeadline" {
+					last[name] = times[i]
+				}
+			}
+			for _, side := range []struct {
+				name string
+				set  bool
+			}{{"SetReadDeadline", step.read}, {"SetWriteDeadline", step.write}} {
+				got, ok := last[side.name]
+				switch {
+				case !ok:
+					t.Errorf("the handshake never restored the %s side (calls %v)", side.name, calls)
+				case side.set && !got.Equal(when):
+					t.Errorf("after the handshake the connection beneath holds %s(%v), want the deadline set before it, %v", side.name, got, when)
+				case !side.set && !got.IsZero():
+					t.Errorf("after the handshake the connection beneath holds %s(%v), want no deadline on the side nobody set", side.name, got)
+				}
+			}
+		})
+	}
+}
+
+// Go's HTTP server answers a client whose request line starts with GET, HEAD,
+// POST, PUT or OPTIONS in the clear with a 400 and logs it as such; any other
+// first bytes (DELETE here) are only a bad TLS record, with no answer (audit
+// 37, R37-1: Z11-Z15).
+func TestNewListenerAnswersPlainHTTPAsGosHTTPServerDoes(t *testing.T) {
+	serverCert := newServerCertificate(t)
+	for _, tc := range []struct {
+		request string
+		is400   bool
+	}{
+		{"GET / HTTP/1.1\r\nHost: es\r\n\r\n", true},
+		{"HEAD / HTTP/1.1\r\nHost: es\r\n\r\n", true},
+		{"POST /x HTTP/1.1\r\nHost: es\r\nContent-Length: 0\r\n\r\n", true},
+		{"PUT /x HTTP/1.1\r\nHost: es\r\nContent-Length: 0\r\n\r\n", true},
+		{"OPTIONS * HTTP/1.1\r\nHost: es\r\n\r\n", true},
+		{"DELETE /x HTTP/1.1\r\nHost: es\r\n\r\n", false},
+	} {
+		method := strings.SplitN(tc.request, " ", 2)[0]
+		t.Run(method, func(t *testing.T) {
+			logged := &lockedBuffer{}
+			config := &tls.Config{Certificates: []tls.Certificate{serverCert.pair}, ClientCAs: x509.NewCertPool(), MinVersion: tls.VersionTLS12}
+			listener, err := callerauth.NewListener(tcpListener(t), config, &http.Server{ErrorLog: log.New(logged, "", 0)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn, client := acceptOne(t, listener)
+			client.SetDeadline(time.Now().Add(10 * time.Second))
+			if _, err := io.WriteString(client, tc.request); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.Read(make([]byte, 1)); err == nil {
+				t.Fatal("the connection read plain HTTP as TLS")
+			}
+			conn.Close() // Go's HTTP server closes a refused connection; here the test does
+			response, _ := io.ReadAll(client)
+			want := ""
+			reason := "tls: first record does not look like a TLS handshake"
+			if tc.is400 {
+				want = "HTTP/1.0 400 Bad Request\r\n\r\nClient sent an HTTP request to an HTTPS server.\n"
+				reason = "client sent an HTTP request to an HTTPS server"
+			}
+			if string(response) != want {
+				t.Errorf("a %s in the clear got %q, want %q", method, response, want)
+			}
+			logged.waitFor(t, reason)
+		})
+	}
+}
+
+// NewListener refuses a configuration without client CAs whatever its
+// ClientAuth says, since Go would verify client certificates against the
+// host's roots (audit 37, R37-1: Z22).
+func TestNewListenerRefusesNoClientCAsInEveryClientAuthMode(t *testing.T) {
+	serverCert := newServerCertificate(t)
+	for name, mode := range map[string]tls.ClientAuthType{
+		"NoClientCert":               tls.NoClientCert,
+		"RequestClientCert":          tls.RequestClientCert,
+		"RequireAnyClientCert":       tls.RequireAnyClientCert,
+		"VerifyClientCertIfGiven":    tls.VerifyClientCertIfGiven,
+		"RequireAndVerifyClientCert": tls.RequireAndVerifyClientCert,
+	} {
+		t.Run(name, func(t *testing.T) {
+			listener, err := callerauth.NewListener(tcpListener(t), &tls.Config{Certificates: []tls.Certificate{serverCert.pair}, ClientAuth: mode}, nil)
+			if err == nil {
+				listener.Close()
+				t.Fatalf("NewListener accepted a configuration with no client CAs under ClientAuth %s", name)
+			}
+		})
+	}
+}
+
 // recordingConn records the deadlines set on the connection beneath a
 // connection NewListener accepted, and whether it was closed.
 type recordingConn struct {
