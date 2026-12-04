@@ -1145,19 +1145,25 @@ func TestSigningKeyRotationRollbackCommand(t *testing.T) {
 // both reasons, and names a failed rollback only for a backup whose last
 // rollback failed (TestSigningKeyRotationAdviceAfterAFailedRollbackIsWhatARollbackDoes):
 // a backup a rollback put back, whose config changed since, gets the same
-// refusal (re-check 24: Opus O24-3, Sonnet's T09 and T13).
+// refusal (re-check 24: Opus O24-3, Sonnet's T09 and T13). Every config the
+// refusal is about is named (Sonnet re-check 27).
 func TestSigningKeyRotationRollbackRefusesABackupThatIsNotTheLatest(t *testing.T) {
 	const reasons = "a rollback puts a backup back only over the configs its rotation replaced or wrote, so this one is not put back: it is not the latest rotation's backup, or a config was changed after that rotation"
-	refused := func(stderr, config string) bool {
-		return strings.Contains(stderr, "/etc/execution-substrate/"+config+".json is neither the config this backup's rotation wrote nor the one it replaced") &&
-			strings.Contains(stderr, reasons) && !strings.Contains(stderr, "could not put everything back")
+	refused := func(stderr string, configs ...string) bool {
+		for _, config := range configs {
+			if !strings.Contains(stderr, "/etc/execution-substrate/"+config+".json is neither the config this backup's rotation wrote nor the one it replaced") {
+				return false
+			}
+		}
+		return strings.Contains(stderr, reasons) && !strings.Contains(stderr, "could not put everything back")
 	}
 	h := newRotationHost(t)
 	first := h.apply()["backup_dir"].(string)
 	h.apply()
 	before := h.snapshot()
 	stdout, stderr, code := h.run("rollback", "--backup-dir", first)
-	if code != 1 || !refused(stderr, "ags") || stdout != "" {
+	// Each rotation writes all three configs, so all three are named.
+	if code != 1 || !refused(stderr, "egs", "ags", "es") || stdout != "" {
 		t.Fatalf("rollback of the first of two rotations: exit %d\nstdout %s\nstderr %s", code, stdout, stderr)
 	}
 	if !reflect.DeepEqual(h.snapshot(), before) || len(h.serviceCalls()) != 14 {
@@ -1187,6 +1193,32 @@ func TestSigningKeyRotationRollbackRefusesABackupThatIsNotTheLatest(t *testing.T
 		t.Fatalf("rollback of a backup put back, over a config changed since: exit %d stderr %s", code, stderr)
 	}
 	if !reflect.DeepEqual(back.snapshot(), before) {
+		t.Fatal("a refused rollback changed a file")
+	}
+
+	// The same for the backup of a rotation that a SIGKILL stopped, once a
+	// rollback put it back: its rollback.json says how it ended, so check no
+	// longer names a rotation that did not finish, and neither does the
+	// refusal (Opus re-check 27, R27-1).
+	stopped := newRotationHost(t)
+	stopped.mark("signal-KILL-at-restart-ags")
+	if stdout, stderr, code := stopped.run("apply"); code != -1 && code != 137 {
+		t.Fatalf("apply was not killed: exit %d\nstdout %s\nstderr %s", code, stdout, stderr)
+	}
+	dirs := stopped.backupDirs()
+	if len(dirs) != 1 {
+		t.Fatalf("backups %v", dirs)
+	}
+	stdout, stderr, code = stopped.run("rollback", "--backup-dir", dirs[0])
+	if r := stopped.report(stdout, stderr, code); code != 0 || r["result"] != "rolled_back" {
+		t.Fatalf("the rollback of the stopped rotation: exit %d result %v\n%s", code, r["result"], stderr)
+	}
+	stopped.edit("es", func(d map[string]any) { d["http"].(map[string]any)["read_timeout_seconds"] = 7 })
+	before = stopped.snapshot()
+	if _, stderr, code := stopped.run("rollback", "--backup-dir", dirs[0]); code != 1 || !refused(stderr, "es") || strings.Contains(stderr, "did not finish") {
+		t.Fatalf("rollback of a stopped rotation's backup put back, over a config changed since: exit %d stderr %s", code, stderr)
+	}
+	if !reflect.DeepEqual(stopped.snapshot(), before) {
 		t.Fatal("a refused rollback changed a file")
 	}
 }

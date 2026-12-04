@@ -2006,11 +2006,24 @@ def cmd_rollback(args):
     problems = stale_problems(entries)
     if problems:
         result, unfinished = last_outcome(backup_dir, backup_dir)
+        # The refusal names the backup's state in the order check does
+        # (unfinished_problems), so the two tell the same story: a rotation
+        # that did not finish (no summary.json and no rollback.json, even if
+        # its own rollback was stopped too), then a rollback that did not
+        # finish, then a failed one. Each says to put the backup's copy back
+        # by hand first, as check does (Opus re-check 27 of ES PR #88, R27-1
+        # and O27-1; re-check 24, Sonnet O24-1).
+        if not os.path.lexists(os.path.join(backup_dir, SUMMARY)) and \
+                not os.path.lexists(os.path.join(backup_dir, ROLLBACK_RECORD)):
+            # A config changed after the rotation that made this backup was
+            # stopped: a unit wrote it when the rotation restarted it, or a
+            # hand edit.
+            raise Refusal("; ".join(problems) + "; a rotation of this backup did not finish and a config changed "
+                          f"since: put the backup's copy of each such config (in {backup_dir}) back by hand, then "
+                          "roll back again")
         if unfinished:
-            # A config changed after a rollback of this backup was stopped:
-            # a unit wrote it when that rollback restarted it, or a hand
-            # edit. The rollback named is the one that did not finish, even
-            # after an earlier one that failed (re-check 24, Sonnet O24-1).
+            # A config changed after a rollback of this backup was stopped,
+            # even after an earlier one that failed.
             raise Refusal("; ".join(problems) + "; a rollback of this backup did not finish and a config changed "
                           f"since: put the backup's copy of each such config (in {backup_dir}) back by hand, then "
                           "roll back again")
