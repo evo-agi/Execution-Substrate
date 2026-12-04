@@ -40,7 +40,9 @@ none = 0xffffffff
 entries = [(0x01, 6, none), (0x02, 4, 65534), (0x04, 0, none), (0x10, 4, none), (0x20, 0, none)]
 os.setxattr(sys.argv[1], "system.posix_acl_access", struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *e) for e in entries))
 `
-	if out, err := exec.Command("python3", "-I", "-c", script, path).CombinedOutput(); err != nil {
+	cmd := exec.Command("python3", "-I", "-c", script, path)
+	cmd.Dir = t.TempDir()
+	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("giving %s an ACL entry for uid 65534: %v\n%s", path, err, out)
 	}
 	info, err := os.Lstat(path)
