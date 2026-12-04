@@ -1141,14 +1141,23 @@ func TestSigningKeyRotationRollbackCommand(t *testing.T) {
 // TestSigningKeyRotationRollbackRefusesABackupThatIsNotTheLatest: a rollback
 // puts a backup back only over the configs its own rotation wrote (or over
 // its own copies), so a backup from two rotations ago, or one older than a
-// later config change, is refused with nothing changed.
+// later config change, is refused with nothing changed. The refusal gives
+// both reasons, and names a failed rollback only for a backup whose last
+// rollback failed (TestSigningKeyRotationAdviceAfterAFailedRollbackIsWhatARollbackDoes):
+// a backup a rollback put back, whose config changed since, gets the same
+// refusal (re-check 24: Opus O24-3, Sonnet's T09 and T13).
 func TestSigningKeyRotationRollbackRefusesABackupThatIsNotTheLatest(t *testing.T) {
+	const reasons = "a rollback puts a backup back only over the configs its rotation replaced or wrote, so this one is not put back: it is not the latest rotation's backup, or a config was changed after that rotation"
+	refused := func(stderr, config string) bool {
+		return strings.Contains(stderr, "/etc/execution-substrate/"+config+".json is neither the config this backup's rotation wrote nor the one it replaced") &&
+			strings.Contains(stderr, reasons) && !strings.Contains(stderr, "could not put everything back")
+	}
 	h := newRotationHost(t)
 	first := h.apply()["backup_dir"].(string)
 	h.apply()
 	before := h.snapshot()
 	stdout, stderr, code := h.run("rollback", "--backup-dir", first)
-	if code != 1 || !strings.Contains(stderr, "not the latest rotation's") || stdout != "" {
+	if code != 1 || !refused(stderr, "ags") || stdout != "" {
 		t.Fatalf("rollback of the first of two rotations: exit %d\nstdout %s\nstderr %s", code, stdout, stderr)
 	}
 	if !reflect.DeepEqual(h.snapshot(), before) || len(h.serviceCalls()) != 14 {
@@ -1159,10 +1168,25 @@ func TestSigningKeyRotationRollbackRefusesABackupThatIsNotTheLatest(t *testing.T
 	backup := other.apply()["backup_dir"].(string)
 	other.edit("es", func(d map[string]any) { d["http"].(map[string]any)["read_timeout_seconds"] = 7 })
 	before = other.snapshot()
-	if _, stderr, code := other.run("rollback", "--backup-dir", backup); code != 1 || !strings.Contains(stderr, "es.json is neither") {
+	if _, stderr, code := other.run("rollback", "--backup-dir", backup); code != 1 || !refused(stderr, "es") {
 		t.Fatalf("rollback over a config changed after the rotation: exit %d stderr %s", code, stderr)
 	}
 	if !reflect.DeepEqual(other.snapshot(), before) {
+		t.Fatal("a refused rollback changed a file")
+	}
+
+	back := newRotationHost(t)
+	backup = back.apply()["backup_dir"].(string)
+	stdout, stderr, code = back.run("rollback", "--backup-dir", backup)
+	if r := back.report(stdout, stderr, code); code != 0 || r["result"] != "rolled_back" {
+		t.Fatalf("the first rollback: exit %d result %v\n%s", code, r["result"], stderr)
+	}
+	back.edit("es", func(d map[string]any) { d["http"].(map[string]any)["read_timeout_seconds"] = 7 })
+	before = back.snapshot()
+	if _, stderr, code := back.run("rollback", "--backup-dir", backup); code != 1 || !refused(stderr, "es") {
+		t.Fatalf("rollback of a backup put back, over a config changed since: exit %d stderr %s", code, stderr)
+	}
+	if !reflect.DeepEqual(back.snapshot(), before) {
 		t.Fatal("a refused rollback changed a file")
 	}
 }

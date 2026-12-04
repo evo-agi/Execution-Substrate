@@ -61,6 +61,12 @@ func (h *rotationHost) showRoot(unit, root string) {
 	}
 }
 
+// rotationShownBackup is the name the helper gives a backup folder: under
+// the backup root as the host sees it.
+func rotationShownBackup(backup string) string {
+	return "/" + rotationBackupRoot + "/" + filepath.Base(backup)
+}
+
 // seenAs makes a process of the fake /proc with the pid given that sees
 // root as its root folder, for a unit whose MainPID names it.
 func (h *rotationHost) seenAs(pid, root string) {
@@ -362,11 +368,15 @@ func TestSigningKeyRotationAdviceAfterAFailedRollbackIsWhatARollbackDoes(t *test
 		if failure := fmt.Sprint(report["rollback_failure"]); code != 1 || report["result"] != "rollback_failed" || !strings.Contains(failure, want) {
 			t.Fatalf("rollback: exit %d result %v failure %s, want %q\n%s", code, report["result"], failure, want, stderr)
 		}
+		// Both forms of the advice keep the way out: a host settled by hand
+		// lets the folder be moved out of the backup root (Sonnet re-check
+		// 24, T03 and T04).
+		way := "tries again, or, once the host is settled by hand, move " + rotationShownBackup(backup) + " out of /" + rotationBackupRoot
 		stdout, stderr, code = h.run("check")
 		problems := rotationProblems(h.report(stdout, stderr, code))
 		for _, want := range []string{
 			"could not put everything back (rollback_failed); /etc/execution-substrate/ags.json is neither the config this backup's rotation wrote nor the one it replaced, so a rollback refuses it until the backup's copy of each such config",
-			"is put back by hand; then `rollback --backup-dir",
+			"is put back by hand; then `rollback --backup-dir", way,
 		} {
 			if code != 1 || !strings.Contains(problems, want) {
 				t.Fatalf("check after the failed rollback: exit %d problems %s, want %q", code, problems, want)
@@ -388,7 +398,7 @@ func TestSigningKeyRotationAdviceAfterAFailedRollbackIsWhatARollbackDoes(t *test
 		}
 		h.write(rotationConfigPaths["ags"], copy, 0o640)
 		stdout, stderr, code = h.run("check")
-		if problems := rotationProblems(h.report(stdout, stderr, code)); code != 1 || !strings.Contains(problems, "could not put everything back (rollback_failed); `rollback --backup-dir") {
+		if problems := rotationProblems(h.report(stdout, stderr, code)); code != 1 || !strings.Contains(problems, "could not put everything back (rollback_failed); `rollback --backup-dir "+rotationShownBackup(backup)+"` "+way) {
 			t.Fatalf("check once the copy is back: exit %d problems %s", code, problems)
 		}
 		stdout, stderr, code = h.run("rollback", "--backup-dir", backup)
@@ -397,6 +407,48 @@ func TestSigningKeyRotationAdviceAfterAFailedRollbackIsWhatARollbackDoes(t *test
 		}
 		h.requireReady()
 	})
+
+	// Each config that holds neither the rotated nor the replaced config is
+	// named, by check's advice and by the refusal, one config or two at
+	// once (Sonnet re-check 24, T02 and T05).
+	for _, tc := range []struct {
+		name    string
+		configs []string
+	}{
+		{"EGS's config changed by hand after the failed rollback", []string{"egs"}},
+		{"AGS's config changed by hand after the failed rollback", []string{"ags"}},
+		{"ES's config changed by hand after the failed rollback", []string{"es"}},
+		{"EGS's and ES's configs changed by hand after the failed rollback", []string{"egs", "es"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRotationHost(t)
+			backup := h.apply()["backup_dir"].(string)
+			h.markWith("write-config-once-at-restart-ags", string(h.read(rotationConfigPaths["ags"])))
+			stdout, stderr, code := h.run("rollback", "--backup-dir", backup)
+			if r := h.report(stdout, stderr, code); code != 1 || r["result"] != "rollback_failed" {
+				t.Fatalf("rollback: exit %d result %v\n%s", code, r["result"], stderr)
+			}
+			for _, config := range tc.configs {
+				h.write(rotationConfigPaths[config], []byte(`{"third": "`+config+`"}`+"\n"), 0o640)
+			}
+			stdout, stderr, code = h.run("check")
+			problems := rotationProblems(h.report(stdout, stderr, code))
+			held := h.snapshot()
+			_, refusal, rcode := h.run("rollback", "--backup-dir", backup)
+			if code != 1 || rcode != 1 || !strings.Contains(problems, "is put back by hand; then `rollback --backup-dir") {
+				t.Fatalf("check: exit %d problems %s; rollback: exit %d", code, problems, rcode)
+			}
+			for _, config := range tc.configs {
+				want := "/etc/execution-substrate/" + config + ".json is neither the config this backup's rotation wrote nor the one it replaced"
+				if !strings.Contains(problems, want) || !strings.Contains(refusal, want) {
+					t.Fatalf("%s is not named by both\ncheck: %s\nrollback: %s", config, problems, refusal)
+				}
+			}
+			if !reflect.DeepEqual(h.snapshot(), held) {
+				t.Fatal("the refused rollback changed a file")
+			}
+		})
+	}
 
 	t.Run("a backup a rollback cannot read", func(t *testing.T) {
 		h := newRotationHost(t)
