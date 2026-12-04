@@ -1184,7 +1184,7 @@ func TestSigningKeyRotationRollbackRefusesABackupThatIsNotTheLatest(t *testing.T
 	first := h.apply()["backup_dir"].(string)
 	h.apply()
 	before := h.snapshot()
-	stdout, stderr, code := h.run("rollback", "--backup-dir", first)
+	stdout, stderr, code := h.runChangingNothing("rollback", "--backup-dir", first)
 	// Each rotation writes all three configs, so all three are named.
 	if code != 1 || !refused(stderr, "egs", "ags", "es") || stdout != "" {
 		t.Fatalf("rollback of the first of two rotations: exit %d\nstdout %s\nstderr %s", code, stdout, stderr)
@@ -1197,7 +1197,7 @@ func TestSigningKeyRotationRollbackRefusesABackupThatIsNotTheLatest(t *testing.T
 	backup := other.apply()["backup_dir"].(string)
 	other.edit("es", func(d map[string]any) { d["http"].(map[string]any)["read_timeout_seconds"] = 7 })
 	before = other.snapshot()
-	if _, stderr, code := other.run("rollback", "--backup-dir", backup); code != 1 || !refused(stderr, "es") {
+	if _, stderr, code := other.runChangingNothing("rollback", "--backup-dir", backup); code != 1 || !refused(stderr, "es") {
 		t.Fatalf("rollback over a config changed after the rotation: exit %d stderr %s", code, stderr)
 	}
 	if !reflect.DeepEqual(other.snapshot(), before) {
@@ -1212,7 +1212,7 @@ func TestSigningKeyRotationRollbackRefusesABackupThatIsNotTheLatest(t *testing.T
 	}
 	back.edit("es", func(d map[string]any) { d["http"].(map[string]any)["read_timeout_seconds"] = 7 })
 	before = back.snapshot()
-	if _, stderr, code := back.run("rollback", "--backup-dir", backup); code != 1 || !refused(stderr, "es") {
+	if _, stderr, code := back.runChangingNothing("rollback", "--backup-dir", backup); code != 1 || !refused(stderr, "es") {
 		t.Fatalf("rollback of a backup put back, over a config changed since: exit %d stderr %s", code, stderr)
 	}
 	if !reflect.DeepEqual(back.snapshot(), before) {
@@ -1238,7 +1238,7 @@ func TestSigningKeyRotationRollbackRefusesABackupThatIsNotTheLatest(t *testing.T
 	}
 	stopped.edit("es", func(d map[string]any) { d["http"].(map[string]any)["read_timeout_seconds"] = 7 })
 	before = stopped.snapshot()
-	if _, stderr, code := stopped.run("rollback", "--backup-dir", dirs[0]); code != 1 || !refused(stderr, "es") || strings.Contains(stderr, "did not finish") {
+	if _, stderr, code := stopped.runChangingNothing("rollback", "--backup-dir", dirs[0]); code != 1 || !refused(stderr, "es") || strings.Contains(stderr, "did not finish") {
 		t.Fatalf("rollback of a stopped rotation's backup put back, over a config changed since: exit %d stderr %s", code, stderr)
 	}
 	if !reflect.DeepEqual(stopped.snapshot(), before) {
@@ -1249,7 +1249,8 @@ func TestSigningKeyRotationRollbackRefusesABackupThatIsNotTheLatest(t *testing.T
 // TestSigningKeyRotationRollbackRefusesABrokenBackup checks the whole backup
 // before it changes anything: a manifest with the wrong shape or types, a
 // copy changed after the manifest, a folder others can read, and owners or
-// modes the rotation does not restore.
+// modes the rotation does not restore. Each refused rollback leaves every
+// file and folder under the host root, the backup included, as it was.
 func TestSigningKeyRotationRollbackRefusesABrokenBackup(t *testing.T) {
 	editManifest := func(name string, change func(m map[string]any)) func(*rotationHost, string) {
 		return func(h *rotationHost, backup string) {
@@ -1319,7 +1320,7 @@ func TestSigningKeyRotationRollbackRefusesABrokenBackup(t *testing.T) {
 			tc.break_(h, backup)
 			before := h.snapshot()
 			calls := len(h.serviceCalls())
-			stdout, stderr, code := h.run("rollback", "--backup-dir", backup)
+			stdout, stderr, code := h.runChangingNothing("rollback", "--backup-dir", backup)
 			if code != 1 || !strings.Contains(stderr, "refused") || !strings.Contains(stderr, tc.want) {
 				t.Fatalf("rollback exit %d, want 1 refusing with %q\nstdout %s\nstderr %s", code, tc.want, stdout, stderr)
 			}

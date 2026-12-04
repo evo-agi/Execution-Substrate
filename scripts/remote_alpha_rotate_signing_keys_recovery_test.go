@@ -133,7 +133,9 @@ func TestSigningKeyRotationRollbackSaysWhenItCouldNotPutEverythingBack(t *testin
 }
 
 // A backup that was rolled back already is not put back again: its index
-// copy would drop the records ARS took since (Sonnet shadow audit O-S1).
+// copy would drop the records ARS took since (Sonnet shadow audit O-S1). The
+// refused rollback leaves every file and folder under the host root, the
+// backup included, as it was.
 func TestSigningKeyRotationDoesNotRollBackTwice(t *testing.T) {
 	t.Run("after apply rolled itself back", func(t *testing.T) {
 		h := newRotationHost(t)
@@ -145,7 +147,7 @@ func TestSigningKeyRotationDoesNotRollBackTwice(t *testing.T) {
 		}
 		h.writeJSON(rotationIndex, map[string]any{"a": 1, "b": 2, "c": 3, "taken-after-the-rollback": 4}, 0o600)
 		withNew := h.snapshot()
-		stdout, stderr, code = h.run("rollback", "--backup-dir", report["backup_dir"].(string))
+		stdout, stderr, code = h.runChangingNothing("rollback", "--backup-dir", report["backup_dir"].(string))
 		if code != 1 || !strings.Contains(stderr, "was rolled back already (result rolled_back):") {
 			t.Fatalf("a second rollback: exit %d\nstdout %s\nstderr %s", code, stdout, stderr)
 		}
@@ -162,7 +164,7 @@ func TestSigningKeyRotationDoesNotRollBackTwice(t *testing.T) {
 			t.Fatalf("rollback: exit %d result %v", code, r["result"])
 		}
 		before := h.snapshot()
-		if _, stderr, code := h.run("rollback", "--backup-dir", backup); code != 1 || !strings.Contains(stderr, "was rolled back already") {
+		if _, stderr, code := h.runChangingNothing("rollback", "--backup-dir", backup); code != 1 || !strings.Contains(stderr, "was rolled back already") {
 			t.Fatalf("a second rollback: exit %d\n%s", code, stderr)
 		}
 		if !reflect.DeepEqual(h.snapshot(), before) {
@@ -178,7 +180,7 @@ func TestSigningKeyRotationDoesNotRollBackTwice(t *testing.T) {
 			t.Fatalf("rollback: exit %d result %v", code, r["result"])
 		}
 		before := h.snapshot()
-		_, stderr, code = h.run("rollback", "--backup-dir", backup)
+		_, stderr, code = h.runChangingNothing("rollback", "--backup-dir", backup)
 		if code != 1 || !strings.Contains(stderr, "was rolled back already (result rolled_back_unhealthy): its files are back") ||
 			!strings.Contains(stderr, "start the ones that do not run") {
 			t.Fatalf("a second rollback: exit %d\n%s", code, stderr)

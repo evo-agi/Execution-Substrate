@@ -386,7 +386,7 @@ func TestSigningKeyRotationAdviceAfterAFailedRollbackIsWhatARollbackDoes(t *test
 			}
 		}
 		held := h.snapshot()
-		stdout, stderr, code = h.run("rollback", "--backup-dir", backup)
+		stdout, stderr, code = h.runChangingNothing("rollback", "--backup-dir", backup)
 		want = "/etc/execution-substrate/ags.json is neither the config this backup's rotation wrote nor the one it replaced; the last rollback of this backup could not put everything back and a config changed since: put the backup's copy of each such config"
 		if code != 1 || stdout != "" || !strings.Contains(stderr, want) || strings.Contains(stderr, "latest rotation") {
 			t.Fatalf("the second rollback: exit %d stdout %s stderr %s, want a refusal %q", code, stdout, stderr, want)
@@ -437,7 +437,7 @@ func TestSigningKeyRotationAdviceAfterAFailedRollbackIsWhatARollbackDoes(t *test
 			stdout, stderr, code = h.checkChangingNothing()
 			problems := rotationProblems(h.report(stdout, stderr, code))
 			held := h.snapshot()
-			_, refusal, rcode := h.run("rollback", "--backup-dir", backup)
+			_, refusal, rcode := h.runChangingNothing("rollback", "--backup-dir", backup)
 			if code != 1 || rcode != 1 || !strings.Contains(problems, "is put back by hand; then `rollback --backup-dir") {
 				t.Fatalf("check: exit %d problems %s; rollback: exit %d", code, problems, rcode)
 			}
@@ -530,8 +530,18 @@ func (h *rotationHost) hostTree() map[string]string {
 // O27b-3: check reads a backup to give its advice and must write none).
 func (h *rotationHost) checkChangingNothing() (string, string, int) {
 	h.t.Helper()
+	return h.runChangingNothing("check")
+}
+
+// runChangingNothing runs the helper and requires every file and folder
+// under the host root, backups included, to be as it was: check writes
+// nothing, and a refused rollback of a backup changes nothing (check 30,
+// Sonnet O30-1: the refusal tests compared only the three configs and ARS's
+// index).
+func (h *rotationHost) runChangingNothing(args ...string) (string, string, int) {
+	h.t.Helper()
 	before := h.hostTree()
-	stdout, stderr, code := h.run("check")
+	stdout, stderr, code := h.run(args...)
 	if after := h.hostTree(); !reflect.DeepEqual(after, before) {
 		var changed []string
 		for path, desc := range after {
@@ -545,7 +555,7 @@ func (h *rotationHost) checkChangingNothing() (string, string, int) {
 			}
 		}
 		sort.Strings(changed)
-		h.t.Fatalf("check changed %v\nstdout %s\nstderr %s", changed, stdout, stderr)
+		h.t.Fatalf("%v changed %v\nstdout %s\nstderr %s", args, changed, stdout, stderr)
 	}
 	return stdout, stderr, code
 }
@@ -681,7 +691,7 @@ func TestSigningKeyRotationAdviceAfterARunThatDidNotFinishIsWhatARollbackDoes(t 
 					t.Fatalf("check: exit %d problems %s, want %q", code, problems, want)
 				}
 				held := h.snapshot()
-				stdout, stderr, code = h.run("rollback", "--backup-dir", backup)
+				stdout, stderr, code = h.runChangingNothing("rollback", "--backup-dir", backup)
 				refusal := strings.Join(names, "; ") + "; " + strings.ReplaceAll(run.refusal, "%s", backup)
 				if code != 1 || stdout != "" || !strings.Contains(stderr, refusal) {
 					t.Fatalf("rollback: exit %d stdout %q stderr %s, want %q", code, stdout, stderr, refusal)
@@ -735,7 +745,7 @@ func TestSigningKeyRotationAdviceAfterARunThatDidNotFinishIsWhatARollbackDoes(t 
 				t.Fatalf("check with a damaged backup: exit %d problems %s, want %q", code, problems, want)
 			}
 			held := h.snapshot()
-			if _, stderr, code := h.run("rollback", "--backup-dir", backup); code != 1 || !strings.Contains(stderr, "the backup copy of /etc/execution-substrate/egs.json does not match its manifest") {
+			if _, stderr, code := h.runChangingNothing("rollback", "--backup-dir", backup); code != 1 || !strings.Contains(stderr, "the backup copy of /etc/execution-substrate/egs.json does not match its manifest") {
 				t.Fatalf("rollback of a damaged backup: exit %d stderr %s", code, stderr)
 			}
 			if !reflect.DeepEqual(h.snapshot(), held) {
