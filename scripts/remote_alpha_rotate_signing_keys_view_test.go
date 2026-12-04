@@ -535,9 +535,9 @@ func (h *rotationHost) checkChangingNothing() (string, string, int) {
 
 // runChangingNothing runs the helper and requires every file and folder
 // under the host root, backups included, to be as it was: check writes
-// nothing, and a refused rollback of a backup changes nothing (check 30,
-// Sonnet O30-1: the refusal tests compared only the three configs and ARS's
-// index).
+// nothing, and a refused rollback changes nothing, whether it refuses
+// before or after reading the backup (check 30, Sonnet O30-1, and check 35,
+// O35-1: the refusal tests compared only the three configs and ARS's index).
 func (h *rotationHost) runChangingNothing(args ...string) (string, string, int) {
 	h.t.Helper()
 	before := h.hostTree()
