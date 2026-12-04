@@ -1541,7 +1541,7 @@ class Pinning:
         if self.bundle_state["state"] == "not_regular":
             raise Refusal(f"{L.bundle_path} exists and is not a regular file")
         if self.bundle_state["state"] != "matches":
-            self.rep.planned(f"write the server bundle ({self.server_bundle.count} CA certificate(s), read over the admin socket and checked as {L.spire_user}) to {L.bundle_path} as {L.file_owner}:{L.file_group} 0644 (file is {self.bundle_state['state']})")
+            self.rep.planned(f"write the server bundle ({self.server_bundle.count} CA certificate(s), read over the admin socket and checked as {L.spire_user}) to {L.bundle_path} as {L.file_owner}:{L.file_group} 0644 (current file: {self.bundle_state['state']})")
         self.rep.check("bundle file", "ok" if self.bundle_state["state"] == "matches" else "info", f"{self.bundle_state['state']}")
         self.tmpfiles = tmpfiles_coverage(self.r)
         if self.tmpfiles["missing"]:
@@ -2163,7 +2163,7 @@ def mode_refresh(r: Runner, rep: Report, apply: bool) -> None:
         rep.message = "nothing to change"
         return
     rep.check("bundle file", "info", f"{L.bundle_path}: {state['state']}")
-    rep.planned(f"write the server bundle ({bundle.count} CA certificate(s), read over the admin socket and checked as {L.spire_user}) to {L.bundle_path} as {L.file_owner}:{L.file_group} 0644 (file is {state['state']})")
+    rep.planned(f"write the server bundle ({bundle.count} CA certificate(s), read over the admin socket and checked as {L.spire_user}) to {L.bundle_path} as {L.file_owner}:{L.file_group} 0644 (current file: {state['state']})")
     if not apply:
         rep.result = "planned"
         rep.message = "no changes made; rerun with --apply"

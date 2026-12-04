@@ -1320,8 +1320,9 @@ func TestRemoteAlphaSPIREAgentPinAgainstRealSPIRE(t *testing.T) {
 	agentPid, esPid := b.pid("spire-agent.service"), b.pid("es.service")
 	plan := b.helper("pin")
 	plan.expect(t, 0, "planned")
-	if steps, _ := plan.report["plan"].([]any); len(steps) != 5 || !strings.Contains(fmt.Sprint(steps[4]), "install the bundle refresh timer") {
-		t.Fatalf("expected 5 planned steps (bundle, boot rule, config, restart, refresh timer):\n%s", plan)
+	if steps, _ := plan.report["plan"].([]any); len(steps) != 5 || !strings.Contains(fmt.Sprint(steps[0]), "write the server bundle") ||
+		!strings.Contains(fmt.Sprint(steps[0]), "(current file: absent)") || !strings.Contains(fmt.Sprint(steps[4]), "install the bundle refresh timer") {
+		t.Fatalf("expected 5 planned steps (bundle for an absent file, boot rule, config, restart, refresh timer):\n%s", plan)
 	}
 	if !bytes.Equal(spireAgentHelperRead(t, b.agentConf), original) || len(spireAgentHelperGlob(t, b.bundlePath)) != 0 || len(spireAgentHelperGlob(t, filepath.Join(b.tmpfilesDir, "etc/tmpfiles.d/*"))) != 0 ||
 		len(spireAgentHelperGlob(t, filepath.Join(b.unitDir, "*"))) != 0 || len(spireAgentHelperGlob(t, filepath.Join(b.root, "usr/local/*"))) != 0 {
@@ -1628,6 +1629,10 @@ func TestRemoteAlphaSPIREAgentPinAgainstRealSPIRE(t *testing.T) {
 	}
 	stalePlan := b.helper("refresh")
 	stalePlan.expect(t, 0, "planned")
+	if steps, _ := stalePlan.report["plan"].([]any); len(steps) != 1 || !strings.Contains(fmt.Sprint(steps[0]), "write the server bundle") ||
+		!strings.Contains(fmt.Sprint(steps[0]), "(current file: differs)") {
+		t.Fatalf("expected refresh to plan one bundle write for a file that differs:\n%s", stalePlan)
+	}
 	if serverCerts() == fileCerts() {
 		t.Fatalf("refresh without --apply wrote the bundle file")
 	}
