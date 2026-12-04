@@ -255,6 +255,8 @@ type userIdentityBox struct {
 	callers   string
 	lock      string
 	extCAPEM  []byte
+	extCA     *x509.Certificate
+	extCAKey  *rsa.PrivateKey
 	python    string
 }
 
@@ -314,7 +316,7 @@ func newUserIdentityBox(t *testing.T) *userIdentityBox {
 			t.Fatal(err)
 		}
 	}
-	_, _, b.extCAPEM = userIdentityTestCA(t, "Remote Alpha External Client Auth CA")
+	b.extCA, b.extCAKey, b.extCAPEM = userIdentityTestCA(t, "Remote Alpha External Client Auth CA")
 	writeUserIdentityFile(t, b.agsCA, b.extCAPEM, 0o640)
 	writeUserIdentityFile(t, b.esCA, b.extCAPEM, 0o640)
 	// The box's AGS, an older build, still lists the one-segment "operator";
@@ -883,9 +885,19 @@ func startUserIdentityServers(t *testing.T, b *userIdentityBox, cert tls.Certifi
 	}
 	s := &userIdentityServers{}
 	started := func() bool { return true }
+	// ES serves as es/app serves it: callerauth.NewListener does each
+	// connection's TLS handshake, and callerauth.ConnContext hands the
+	// connection to the API, which reads its caller from that connection
+	// only. A server Go's TLS listener starts gives the API no caller.
 	s.es = httptest.NewUnstartedServer(esapi.NewServer(userIdentityESStub{t: t}, esCfg.Security.BootstrapIssuerCommonName, esCfg.Authorization.AllowedSPIFFEPathPrefixes, started, esIssuers...).Handler())
-	s.es.TLS = userIdentityServerTLS(t, cert, esCfg.TLS.ClientCAFile)
-	s.es.StartTLS()
+	s.es.Config.ConnContext = callerauth.ConnContext
+	esListener, err := callerauth.NewListener(s.es.Listener, userIdentityServerTLS(t, cert, esCfg.TLS.ClientCAFile), s.es.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.es.Listener = esListener
+	s.es.Start()
+	s.es.URL = "https://" + esListener.Addr().String()
 	s.ags = httptest.NewUnstartedServer(agsapi.NewServer(userIdentityAGSStub{publishCalls: &s.publishCalls}, agsCfg.Security.BootstrapIssuerCommonName, agsCfg.Authorization.AllowedSPIFFEPathPrefixes, started, agsIssuers...).Handler())
 	s.ags.TLS = userIdentityServerTLS(t, cert, agsCfg.TLS.ClientCAFile)
 	s.ags.StartTLS()
@@ -955,6 +967,19 @@ func (b *userIdentityBox) userCASignedPair(path string) tls.Certificate {
 	if err != nil {
 		b.t.Fatal(err)
 	}
+	return b.signedPair(ca, caKey, path)
+}
+
+// extCASignedPair signs a client certificate for spiffe://execution.internal/
+// <path> with the box's external client CA, as the operator's certificate
+// is, and returns it with its key.
+func (b *userIdentityBox) extCASignedPair(path string) tls.Certificate {
+	b.t.Helper()
+	return b.signedPair(b.extCA, b.extCAKey, path)
+}
+
+func (b *userIdentityBox) signedPair(ca *x509.Certificate, caKey any, path string) tls.Certificate {
+	b.t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		b.t.Fatal(err)

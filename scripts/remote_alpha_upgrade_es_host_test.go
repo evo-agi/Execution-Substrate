@@ -2880,41 +2880,44 @@ func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
 		return func(doc map[string]any) map[string]any { return doc[name].(map[string]any) }
 	}
 
-	// Each backup below is one that ES's own loader reads as unbound beside a
-	// client CA file that holds the user CA, or as admitting a revoked name,
-	// while a reader that took the JSON otherwise would not (re-check 12,
-	// R12-3; Sonnet re-check 12, R12-2). The guard refuses each one. The key
-	// rule covers each object the guard reads (re-check 14, R14-2): the top
-	// level and security above, tls, authorization and a namespace_issuers
-	// entry in the last three.
+	// Each backup below is one that the ES build a rollback or restore starts
+	// reads as unbound beside a client CA file that holds the user CA, or as
+	// admitting a revoked name, while a reader that took the JSON otherwise
+	// would not (re-check 12, R12-3; Sonnet re-check 12, R12-2). The guard
+	// refuses each one. The key rule covers each object the guard reads
+	// (re-check 14, R14-2): the top level and security above, tls,
+	// authorization and a namespace_issuers entry in the last three.
 	t.Run("a backup es.json that ES reads otherwise is refused", func(t *testing.T) {
 		for _, tc := range []struct {
 			name   string
 			craft  func(withClaude, bound, unbound string) string
 			admits string // a user name ES would admit again, or "" when ES reads no binding
+			// keyed is set when the crafted file plays on how keys match,
+			// which current ES's exact-key check refuses at startup.
+			keyed bool
 		}{
 			{"a later ſecurity member empties the binding", func(_, bound, _ string) string {
 				return strings.TrimSuffix(bound, "\n}\n") + ",\n  \"\u017fecurity\": {\"namespace_issuers\": []}\n}\n"
-			}, ""},
+			}, "", true},
 			{"tlſ names the client CA file", func(_, _, unbound string) string {
 				return strings.Replace(unbound, `"tls"`, `"tl\u017f"`, 1)
-			}, ""},
+			}, "", true},
 			{"a repeated tls keeps the client CA file", func(_, _, unbound string) string {
 				return strings.TrimSuffix(unbound, "\n}\n") + ",\n  \"tls\": {}\n}\n"
-			}, ""},
+			}, "", true},
 			{"a repeated authorization keeps a revoked name", func(withClaude, _, _ string) string {
 				return strings.TrimSuffix(withClaude, "\n}\n") + ",\n  \"authorization\": {}\n}\n"
-			}, "user/claude"},
+			}, "user/claude", true},
 			{"a byte that is not UTF-8", func(_, _, unbound string) string {
 				return strings.Replace(unbound, `"bootstrap_issuer_common_name": "`, "\"bootstrap_issuer_common_name\": \"\xff", 1)
-			}, ""},
+			}, "", false},
 			{"a later Client_ca_file in tls names the client CA file", func(_, _, unbound string) string {
 				return laterKey(unbound, func(doc map[string]any) map[string]any {
 					tls := doc["tls"].(map[string]any)
 					tls["client_ca_file"] = "/abs/path/tls/no-user-ca.pem"
 					return tls
 				}, "Client_ca_file", "/"+clientCA)
-			}, ""},
+			}, "", true},
 			{"a later Allowed_spiffe_path_prefixes keeps a revoked name", func(withClaude, bound, _ string) string {
 				var doc map[string]any
 				if err := json.Unmarshal([]byte(withClaude), &doc); err != nil {
@@ -2922,12 +2925,12 @@ func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
 				}
 				return laterKey(bound, section("authorization"), "Allowed_spiffe_path_prefixes",
 					doc["authorization"].(map[string]any)["allowed_spiffe_path_prefixes"])
-			}, "user/claude"},
+			}, "user/claude", true},
 			{"a later Issuer_certificate_sha256 binds user to another CA", func(_, bound, _ string) string {
 				return laterKey(bound, func(doc map[string]any) map[string]any {
 					return doc["security"].(map[string]any)["namespace_issuers"].([]any)[0].(map[string]any)
 				}, "Issuer_certificate_sha256", runtimeSHA)
-			}, ""},
+			}, "", true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				h, _ := applied(t)
@@ -2944,15 +2947,26 @@ func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
 					t.Fatal("the fixture's es.json has no bootstrap_issuer_common_name to spoil")
 				}
 
-				// ES's own loader takes the crafted file and reads what the
-				// guard must not let back.
-				oracle := filepath.Join(t.TempDir(), "es.json")
-				if err := os.WriteFile(oracle, []byte(crafted), 0o600); err != nil {
+				// A rollback or restore starts the ES build from before the
+				// upgrade, whose loader reads es.json with Go's decoder alone:
+				// a key matches a field in any letter case (Unicode folding),
+				// and a repeated key merges into the first. That reader takes
+				// the crafted file and reads what the guard must not let back.
+				var cfg esconfig.Config
+				decoder := json.NewDecoder(strings.NewReader(crafted))
+				decoder.DisallowUnknownFields()
+				if err := decoder.Decode(&cfg); err != nil {
+					t.Fatalf("Go's decoder refuses the crafted es.json, so it shows nothing: %v", err)
+				}
+				// Current ES (from ES PR #73) reads es.json with exact keys and
+				// refuses at startup each file that plays on how keys match,
+				// but it is not the build a rollback starts.
+				loaded := filepath.Join(t.TempDir(), "es.json")
+				if err := os.WriteFile(loaded, []byte(crafted), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				cfg, err := esconfig.Load(oracle)
-				if err != nil {
-					t.Fatalf("ES's loader refuses the crafted es.json, so it shows nothing: %v", err)
+				if _, err := esconfig.Load(loaded); tc.keyed != (err != nil && strings.HasPrefix(err.Error(), "decode config: ")) {
+					t.Fatalf("current ES's loader on the crafted es.json: %v, want a refusal of its keys: %v", err, tc.keyed)
 				}
 				bindsUser := false
 				for _, issuer := range cfg.Security.NamespaceIssuers {

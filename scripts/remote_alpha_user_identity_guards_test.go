@@ -1250,7 +1250,9 @@ func userIdentityAGSPublishCode(agsURL string, serverCA []byte, pair tls.Certifi
 // ES would load them at their next start: a client CA file that holds the
 // user CA has its service's user binding beside it, and both real handlers,
 // started from those files, refuse an operator/local certificate signed with
-// the user CA key (401, or the TLS handshake fails).
+// the user CA key (401, or the TLS handshake fails), while they accept the
+// operator's own, signed by the external client CA, so that a handler that
+// refuses every caller cannot pass.
 func (b *userIdentityBox) requireNoTrustWithoutBinding(what string) {
 	b.t.Helper()
 	caPEM := mustReadUserIdentityFile(b.t, filepath.Join(b.userCADir, "ca-cert.pem"))
@@ -1269,6 +1271,13 @@ func (b *userIdentityBox) requireNoTrustWithoutBinding(what string) {
 	}
 	if code := userIdentityAGSPublishCode(servers.ags.URL, serverCAPEM, forged); code != 0 && code != http.StatusUnauthorized {
 		b.t.Fatalf("%s: AGS answers an operator/local certificate signed with the user CA key with %d", what, code)
+	}
+	operator := b.extCASignedPair("operator/local")
+	if got, err := userIdentityGet(servers.es.URL+"/v1/executions:contract", serverCAPEM, operator); err != nil || !strings.HasPrefix(got, "200 ") {
+		b.t.Fatalf("%s: ES answers the operator's own certificate with %q %v, want 200", what, got, err)
+	}
+	if code := userIdentityAGSPublishCode(servers.ags.URL, serverCAPEM, operator); code != http.StatusBadRequest {
+		b.t.Fatalf("%s: AGS answers the operator's own certificate, publishing an empty body, with %d, want 400", what, code)
 	}
 }
 
