@@ -1813,6 +1813,21 @@ def timer_enabled(state: dict) -> bool:
     return state["timer"].get("UnitFileState") == "enabled" and state["timer"].get("ActiveState") == "active"
 
 
+def pin_timer_hint(r: Runner) -> str:
+    """status's fix for a refresh timer problem. pin --apply reinstalls the
+    timer, but it refuses to install around some problems (a folder above the
+    copy that is not root's or that others can write, a file of a unit's name
+    that it did not write or that is not a regular file, a drop-in, a unit
+    systemd loads from another directory) and around a helper file it would
+    not copy. The hint runs pin's own checks, read only, so where pin would
+    refuse it names that refusal as a fix by hand before pin --apply."""
+    try:
+        TimerInstall(r, Report("pin", False)).inspect()
+    except Refusal as exc:
+        return f"pin refuses until this is fixed by hand: {exc}; then run sudo {PUBLIC_SCRIPT} pin --apply"
+    return f"run sudo {PUBLIC_SCRIPT} pin --apply"
+
+
 def check_refresh_timer(r: Runner, rep: Report) -> None:
     L = r.L
     service_unit = L.refresh_unit_name + ".service"
@@ -1827,7 +1842,13 @@ def check_refresh_timer(r: Runner, rep: Report) -> None:
     problems += unit_definition_problems(state)
     if not timer_enabled(state):
         problems.append(f"{timer_unit} is {state['timer'].get('UnitFileState') or 'unknown'} and {state['timer'].get('ActiveState') or 'unknown'}")
-    hints = [f"run sudo {PUBLIC_SCRIPT} pin --apply"] if problems else []
+    hints = []
+    if problems:
+        try:
+            hints.append(pin_timer_hint(r))
+        except CommandError as exc:
+            rep.check("refresh timer", "fail", str(exc))
+            return
     result = state["service"].get("Result", "")
     if result != "success":
         problems.append(f"its last run failed (Result={result or 'unknown'}, exit status {state['service'].get('ExecMainStatus') or 'unknown'})")

@@ -685,6 +685,84 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 			_, doc := a.run("timer-check")
 			if state, detail := spireAgentGuardCheck(doc, "refresh timer"); state != "attention" || !strings.Contains(detail, d+" is ") || !strings.Contains(detail, "needs directories owned by") {
 				t.Fatalf("status accepted a writable %s: %s %s", rel, state, detail)
+			} else if !strings.Contains(detail, "pin refuses until this is fixed by hand: ") {
+				// pin refuses on the same problem, so status must not
+				// offer pin --apply alone as the fix.
+				t.Fatalf("status sends a writable %s to pin --apply alone, which refuses it: %s", rel, detail)
+			}
+		})
+	}
+	// status's hint follows pin: where pin refuses to install the timer,
+	// status names pin's own refusal as a fix by hand before pin --apply;
+	// where pin installs it, status offers pin --apply alone.
+	for _, c := range []struct {
+		name, refusal string
+		change        func(t *testing.T, a *spireAgentGuardRoot)
+	}{
+		{"unit_file_pin_did_not_write", "was not written by scripts/remote_alpha_spire_agent.sh; move it away by hand", func(t *testing.T, a *spireAgentGuardRoot) {
+			a.write(a.unitPath(".timer"), "[Timer]\nOnCalendar=daily\n", 0o644)
+		}},
+		{"unit_file_that_is_not_a_regular_file", "exists and is not a regular file", func(t *testing.T, a *spireAgentGuardRoot) {
+			if err := os.Remove(a.unitPath(".service")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(a.unitPath(".service"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"drop_in", "that would change what the refresh timer runs; remove them by hand", func(t *testing.T, a *spireAgentGuardRoot) {
+			a.units[spireAgentHelperRefreshUnit+".service"]["DropInPaths"] = a.unitPath(".service") + ".d/override.conf"
+		}},
+		{"unit_loaded_from_elsewhere", "which pin does not manage; remove it by hand", func(t *testing.T, a *spireAgentGuardRoot) {
+			a.units[spireAgentHelperRefreshUnit+".timer"]["FragmentPath"] = filepath.Join(a.root, "run/systemd/system", spireAgentHelperRefreshUnit+".timer")
+		}},
+		{"copy_directory_others_can_write", "the refresh timer's helper copy needs directories owned by", func(t *testing.T, a *spireAgentGuardRoot) {
+			a.chmod(filepath.Join(a.root, "usr/local/libexec/es"), 0o775)
+		}},
+		{"helper_pin_would_not_copy", "pin installs a copy of it for the refresh timer only when", func(t *testing.T, a *spireAgentGuardRoot) {
+			a.units[spireAgentHelperRefreshUnit+".timer"]["ActiveState"] = "inactive"
+			a.chmod(a.module, 0o664)
+		}},
+		{"missing_unit_file", "", func(t *testing.T, a *spireAgentGuardRoot) {
+			if err := os.Remove(a.unitPath(".timer")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"copy_not_as_pin_writes_it", "", func(t *testing.T, a *spireAgentGuardRoot) {
+			a.chmod(filepath.Join(a.root, "usr/local/libexec/es/remote_alpha_spire_agent.py"), 0o664)
+		}},
+		{"unit_systemd_has_not_reloaded", "", func(t *testing.T, a *spireAgentGuardRoot) {
+			a.units[spireAgentHelperRefreshUnit+".timer"]["NeedDaemonReload"] = "yes"
+		}},
+		{"stopped_timer", "", func(t *testing.T, a *spireAgentGuardRoot) {
+			a.units[spireAgentHelperRefreshUnit+".timer"]["ActiveState"] = "inactive"
+		}},
+	} {
+		t.Run("status_hint_follows_pin_"+c.name, func(t *testing.T) {
+			a := newSPIREAgentGuardRoot(t, python, openssl)
+			a.enabledTimer()
+			if _, doc := a.run("timer-check-0644"); func() string { s, _ := spireAgentGuardCheck(doc, "refresh timer"); return s }() != "ok" {
+				t.Fatalf("status on an installed timer: %v", doc)
+			}
+			c.change(t, a)
+			_, doc := a.run("timer-check")
+			state, detail := spireAgentGuardCheck(doc, "refresh timer")
+			if state != "attention" {
+				t.Fatalf("status: %s %s", state, detail)
+			}
+			_, pin := a.run("inspect")
+			if c.refusal == "" {
+				if pin["ok"] != true || !strings.HasSuffix(detail, "; run sudo scripts/remote_alpha_spire_agent.sh pin --apply") || strings.Contains(detail, "by hand") {
+					t.Fatalf("pin installs here, so status should offer pin --apply alone:\nstatus: %s\npin: %v", detail, pin)
+				}
+				return
+			}
+			reason, _ := pin["reason"].(string)
+			if pin["ok"] != false || !strings.Contains(reason, c.refusal) {
+				t.Fatalf("want pin to refuse with %q, got %v", c.refusal, pin)
+			}
+			if !strings.HasSuffix(detail, "; pin refuses until this is fixed by hand: "+reason+"; then run sudo scripts/remote_alpha_spire_agent.sh pin --apply") {
+				t.Fatalf("status does not name pin's refusal as a fix by hand:\nstatus: %s\npin: %s", detail, reason)
 			}
 		})
 	}

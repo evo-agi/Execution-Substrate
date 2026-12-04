@@ -1710,8 +1710,9 @@ func TestRemoteAlphaSPIREAgentPinAgainstRealSPIRE(t *testing.T) {
 	ours := spireAgentHelperRead(t, timerFile)
 	b.write(timerFile, "[Timer]\nOnCalendar=daily\n", 0o644)
 	foreign := b.helper("status")
-	if c := foreign.check("refresh timer"); c == nil || c["state"] != "attention" || !strings.Contains(fmt.Sprint(c["detail"]), timerFile+" is foreign") {
-		t.Fatalf("status did not flag a unit file pin did not write:\n%s", foreign)
+	if c := foreign.check("refresh timer"); c == nil || c["state"] != "attention" || !strings.Contains(fmt.Sprint(c["detail"]), timerFile+" is foreign") ||
+		!strings.Contains(fmt.Sprint(c["detail"]), "pin refuses until this is fixed by hand: "+timerFile+" exists and was not written by") {
+		t.Fatalf("status did not flag a unit file pin did not write, with pin's refusal as the fix:\n%s", foreign)
 	}
 	refusedForeign := b.helper("pin", "--apply")
 	refusedForeign.expect(t, 1, "refused")
@@ -1732,8 +1733,9 @@ func TestRemoteAlphaSPIREAgentPinAgainstRealSPIRE(t *testing.T) {
 	b.write(dropin, "[Service]\nExecStart=\nExecStart=/bin/true\n", 0o644)
 	dropped := b.helper("status")
 	dropped.expect(t, 1, "attention")
-	if c := dropped.check("refresh timer"); c == nil || !strings.Contains(fmt.Sprint(c["detail"]), spireAgentHelperRefreshUnit+".service has drop-ins that change it: "+dropin) {
-		t.Fatalf("status did not flag a drop-in:\n%s", dropped)
+	if c := dropped.check("refresh timer"); c == nil || !strings.Contains(fmt.Sprint(c["detail"]), spireAgentHelperRefreshUnit+".service has drop-ins that change it: "+dropin) ||
+		!strings.Contains(fmt.Sprint(c["detail"]), "pin refuses until this is fixed by hand: "+spireAgentHelperRefreshUnit+".service has drop-ins") {
+		t.Fatalf("status did not flag a drop-in, with pin's refusal as the fix:\n%s", dropped)
 	}
 	refusedDropin := b.helper("pin", "--apply")
 	refusedDropin.expect(t, 1, "refused")
@@ -1750,8 +1752,9 @@ func TestRemoteAlphaSPIREAgentPinAgainstRealSPIRE(t *testing.T) {
 	}
 	unloaded := b.helper("status")
 	unloaded.expect(t, 1, "attention")
-	if c := unloaded.check("refresh timer"); c == nil || !strings.Contains(fmt.Sprint(c["detail"]), spireAgentHelperRefreshUnit+".service changed on disk since systemd last loaded it") {
-		t.Fatalf("status did not flag a unit systemd has not loaded:\n%s", unloaded)
+	if c := unloaded.check("refresh timer"); c == nil || !strings.Contains(fmt.Sprint(c["detail"]), spireAgentHelperRefreshUnit+".service changed on disk since systemd last loaded it") ||
+		!strings.HasSuffix(fmt.Sprint(c["detail"]), "; run sudo scripts/remote_alpha_spire_agent.sh pin --apply") {
+		t.Fatalf("status did not flag a unit systemd has not loaded, with pin --apply as the fix:\n%s", unloaded)
 	}
 	reloads = strings.Count(b.commandLog(), `["daemon-reload"]`)
 	reloaded := b.helper("pin", "--apply")

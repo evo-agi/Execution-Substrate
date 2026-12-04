@@ -6947,7 +6947,9 @@ it last loaded them, as `systemctl show` reports `LoadState`,
 `FragmentPath`, `DropInPaths` and `NeedDaemonReload`, so a masked unit or
 one that systemd refuses for a bad setting is attention; systemd 255 shows
 a drop-in added since its last `daemon-reload` only after the next one; the
-timer enabled and active) and
+timer enabled and active; for any of these `status` suggests `pin --apply`,
+or, where `pin`'s own checks in step 5 below would refuse, names that
+refusal as a fix by hand first) and
 whether its last run succeeded (attention otherwise);
 whether every SPIRE runtime directory (`/run/spire`, `/run/spire/server`,
 `/run/spire/server/private`, `/run/spire/sockets`) is recreated at boot by a
