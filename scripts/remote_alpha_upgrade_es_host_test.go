@@ -1007,7 +1007,7 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 	helper := buildESConfigCheck(t)
 	writeESConfig := func(h *upgradeHost, edit func(doc map[string]any)) {
 		var doc map[string]any
-		_ = json.Unmarshal(boxStartESConfig(t, "http://127.0.0.1:4646"), &doc)
+		_ = json.Unmarshal(boxStartESConfig(h.t, "http://127.0.0.1:4646"), &doc)
 		edit(doc)
 		data, _ := json.Marshal(doc)
 		h.write("etc/execution-substrate/es.json", string(data), 0o640)
@@ -1116,7 +1116,7 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 
 		// The payload.
 		{"the payload is from another commit", func(h *upgradeHost) {
-			writeJSONFile(t, filepath.Join(h.payload, "provenance.json"), map[string]any{"commit": strings.Repeat("a", 40), "go_version": "go1.26.5", "vcs_modified": false})
+			writeJSONFile(h.t, filepath.Join(h.payload, "provenance.json"), map[string]any{"commit": strings.Repeat("a", 40), "go_version": "go1.26.5", "vcs_modified": false})
 		}, "payload", "not the named commit"},
 		{"a payload binary changed", func(h *upgradeHost) {
 			_ = os.WriteFile(filepath.Join(h.payload, "es"), []byte("tampered\n"), 0o755)
@@ -1125,16 +1125,16 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 			_ = os.Chmod(h.payload, 0o775)
 		}, "payload", "group and others cannot write"},
 		{"the payload directory belongs to another account", func(h *upgradeHost) {
-			h.payload = foreignOwnedDir(t)
+			h.payload = foreignOwnedDir(h.t)
 		}, "payload", "a directory that root owns (root:root)"},
 		{"the payload directory belongs to another group", func(h *upgradeHost) {
-			giveAnotherGroup(t, h.payload)
+			giveAnotherGroup(h.t, h.payload)
 		}, "payload", "a directory that root owns (root:root)"},
 		{"a payload binary belongs to another group", func(h *upgradeHost) {
-			giveAnotherGroup(t, filepath.Join(h.payload, "es-runtime-support"))
+			giveAnotherGroup(h.t, filepath.Join(h.payload, "es-runtime-support"))
 		}, "payload", "the payload file es-runtime-support must be root:root"},
 		{"provenance.json belongs to another group", func(h *upgradeHost) {
-			giveAnotherGroup(t, filepath.Join(h.payload, "provenance.json"))
+			giveAnotherGroup(h.t, filepath.Join(h.payload, "provenance.json"))
 		}, "payload", "provenance.json must be root:root"},
 		{"es names another commit in its own build info", func(h *upgradeHost) {
 			h.replacePayloadFile("es", stampedBinary("es", "go1.26.5", strings.Repeat("a", 40), "false"))
@@ -1188,7 +1188,8 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 
 // otherGroup is a group the test may give files to that is not the group
 // of the stand-in root (the test user's own): a supplementary group of the
-// test user, or any group when the tests run as root.
+// test user, or any group when the tests run as root. With neither, it
+// skips the test that calls it, which must be that test's own t.
 func otherGroup(t *testing.T) int {
 	t.Helper()
 	if os.Geteuid() == 0 {
@@ -1203,7 +1204,10 @@ func otherGroup(t *testing.T) int {
 			return gid
 		}
 	}
-	t.Fatalf("the test user has no supplementary group, so no fake Nomad data can have an owner other than the stand-in root")
+	// The CI test gate fails on a test that skips itself unless the list of
+	// environment-only tests names it, so a runner without a second group
+	// fails CI instead of passing these cases unchecked.
+	t.Skip("the test user has no supplementary group, so no fake Nomad data can have an owner other than the stand-in root")
 	return 0
 }
 
