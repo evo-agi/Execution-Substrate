@@ -4881,9 +4881,9 @@ descriptor open for reading, so an account that could open the file could
 hold the lock and keep every tool that takes it out. It decides this before
 it takes the lock, so a loose file another process holds is refused for its
 mode. Each tool that takes this lock makes a missing lock file `0600`. While
-another run holds the lock, the refusal of each tool names every other tool
-that takes it and a locked shell from step 6 of the user identity runbook,
-and points to `fuser -v` to find the holder. `allow` and `revoke` copy the four files
+another run holds the lock, the refusal of each tool names another run of
+that tool, every other tool that takes it and a locked shell from step 6 of
+the user identity runbook, and points to `fuser -v` to find the holder. `allow` and `revoke` copy the four files
 they may change into
 `/etc/execution-substrate/user-ca/backups/<time>-<mode>-<name>/`, write each
 new file through a same-directory temporary file and a rename with the old

@@ -3062,11 +3062,13 @@ func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
 		}
 		hold := func(t *testing.T, h *upgradeHost) { t.Helper(); holdAs(t, h, syscall.LOCK_EX) }
 		const held = "holds /run/execution-substrate-remote-alpha-user-identity.lock; nothing was changed"
-		// The refusal names every other tool that takes this lock and the
-		// runbook's hand edit, and how to find the holder (re-check 18,
-		// O18-1; AR #29 audit, N29-1).
-		const heldBy = "a run of the user identity helper (scripts/remote_alpha_user_identity.sh), of the signing key " +
-			"rotation (scripts/remote_alpha_rotate_signing_keys.sh) or of the recovery reissue, or a shell opened at " +
+		// The refusal names another run of the upgrade, every other tool
+		// that takes this lock and the runbook's hand edit, and how to find
+		// the holder (re-check 18, O18-1; AR #29 audit, N29-1; re-check 20,
+		// N20-1).
+		const heldBy = "another apply, rollback or restore of this upgrade, a run of the user identity helper " +
+			"(scripts/remote_alpha_user_identity.sh), of the signing key rotation " +
+			"(scripts/remote_alpha_rotate_signing_keys.sh) or of the recovery reissue, or a shell opened at " +
 			"step 6 of the user identity runbook (Network access), " + held + ". Run this again once it has finished " +
 			"(fuser -v /run/execution-substrate-remote-alpha-user-identity.lock lists each process that has it open)"
 		// The lock comes before the guard's first read (re-check 14, R14-1):
