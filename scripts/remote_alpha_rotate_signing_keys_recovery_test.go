@@ -342,7 +342,7 @@ func TestSigningKeyRotationRollbackRefusesABackupOutsideTheRoot(t *testing.T) {
 		h.write(strings.TrimPrefix(filepath.Join(elsewhere, entry.Name()), h.root+"/"), data, 0o600)
 	}
 	before, calls := h.snapshot(), len(h.serviceCalls())
-	stdout, stderr, code := h.run("rollback", "--backup-dir", elsewhere)
+	stdout, stderr, code := h.runChangingNothing("rollback", "--backup-dir", elsewhere)
 	if code != 1 || !strings.Contains(stderr, "is not a folder directly under /var/backups/execution-substrate-signing-keys") {
 		t.Fatalf("rollback of a copy outside the backup root: exit %d\nstdout %s\nstderr %s", code, stdout, stderr)
 	}
@@ -489,7 +489,7 @@ func TestSigningKeyRotationRunsOneAtATime(t *testing.T) {
 			strings.Contains(rotationProblems(r), "rollback --backup-dir") || strings.Contains(rotationProblems(r), "was left by a rotation") {
 			t.Errorf("check while an apply runs: exit %d problems %v", code, r["problems"])
 		}
-		_, stderr, code = h.run("rollback", "--backup-dir", earlier)
+		_, stderr, code = h.runChangingNothing("rollback", "--backup-dir", earlier)
 		if code != 1 || !strings.Contains(stderr, "another apply or rollback is running: it holds the lock on /"+rotationBackupRoot) {
 			t.Errorf("a rollback while an apply runs: exit %d\n%s", code, stderr)
 		}
@@ -524,7 +524,7 @@ func TestSigningKeyRotationWaitsForNoOneHoldingTheLock(t *testing.T) {
 			t.Fatalf("%s while the lock is held: exit %d problems %v", args[0], code, r["problems"])
 		}
 	}
-	if _, stderr, code := h.run("rollback", "--backup-dir", backup); code != 1 || !strings.Contains(stderr, "another apply or rollback is running") {
+	if _, stderr, code := h.runChangingNothing("rollback", "--backup-dir", backup); code != 1 || !strings.Contains(stderr, "another apply or rollback is running") {
 		t.Fatalf("rollback while the lock is held: exit %d\n%s", code, stderr)
 	}
 	if !reflect.DeepEqual(h.snapshot(), before) {
@@ -878,7 +878,7 @@ func TestSigningKeyRotationRollbackOfAnIncompleteBackupWaitsForTheLock(t *testin
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
-	if _, stderr, code := h.run("rollback", "--backup-dir", dirs[0]); code != 1 || !strings.Contains(stderr, "another apply or rollback is running") {
+	if _, stderr, code := h.runChangingNothing("rollback", "--backup-dir", dirs[0]); code != 1 || !strings.Contains(stderr, "another apply or rollback is running") {
 		t.Fatalf("removal of an incomplete backup while the lock is held: exit %d\n%s", code, stderr)
 	}
 	if got := h.backupDirs(); !reflect.DeepEqual(got, dirs) {

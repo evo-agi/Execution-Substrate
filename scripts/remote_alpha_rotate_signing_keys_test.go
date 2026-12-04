@@ -1156,7 +1156,7 @@ func TestSigningKeyRotationRollbackCommand(t *testing.T) {
 		t.Fatal("rollback wrote no record into the backup")
 	}
 	h.requireReady()
-	if _, _, code := h.run("rollback", "--backup-dir", h.path("var/backups")); code != 1 {
+	if _, _, code := h.runChangingNothing("rollback", "--backup-dir", h.path("var/backups")); code != 1 {
 		t.Fatalf("rollback of a folder that is not a backup exited %d, want 1", code)
 	}
 }
