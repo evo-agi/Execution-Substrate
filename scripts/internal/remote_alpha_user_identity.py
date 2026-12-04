@@ -2674,7 +2674,9 @@ def mode_allow(r: Runner, rep: Report, apply: bool, name: str) -> None:
         rep.message = f"{prefix} is already allowed, the user CA is installed and bound; nothing to do"
         return
     rep.planned("restart " + " then ".join(units) + "; any failure restores the exact previous bytes and restarts again")
-    rep.planned("add no network grant: a run this caller publishes or submits gets network access only through a rule the box owner writes")
+    rep.planned(f"add no network grant: ES refuses a run {prefix} submits that asks for network access (403 network_access_not_granted) "
+                f"until the box owner adds a rule naming {spiffe_id(L, name)} to admission_policy.workload_grants.rules in {box.es.file.path} "
+                "(the runbook's step 6, \"Network access\")")
     if not apply:
         rep.result = "planned"
         rep.message = "nothing changed; rerun with --apply"

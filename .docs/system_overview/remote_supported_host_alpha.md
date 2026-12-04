@@ -4709,7 +4709,8 @@ Box modes run as root on the box and change nothing without `--apply`:
   anchor if it is not installed yet, bind the `user` namespace to it in the
   AGS and ES `security.namespace_issuers`, add the exact prefix
   `user/<name>` to the AGS and ES allowlists, and restart `ags.service` then
-  `es.service`.
+  `es.service`. It adds no workload grant rule (see "Network grants for user
+  callers").
 - `revoke --name <name> [--apply] [--remove-ca]`: mark the name revoked for
   good, remove every entry for `user/<name>` from both allowlists (repeated
   copies and spellings with extra leading or trailing slashes included) and
@@ -5007,25 +5008,38 @@ configs that rotation wrote or replaced, so it refuses after an `allow` or a
 
 ### Network grants for user callers
 
-Network grants are not in this build. Today ES admits a run that a
-`user/<name>` caller publishes and submits like any allowed caller's run,
-including one that asks for network access.
-
-Network grants are planned (Workstream F, slice WI-2). With them, ES gives a
-run network access only through an owner rule in
+ES gives a run that asks for network access only through an owner rule in
 `admission_policy.workload_grants` that names both the run's publisher
-(`publisher_principal`) and the ES caller that submits it
-(`caller_principal`), and refuses other runs that ask for it with `403
-network_access_not_granted`. A `user/<name>` caller then gets network access
-only where the box owner writes a rule naming it. `allow` does not add such a
-rule, and the Remote Alpha upgrade that brings grants writes none for a
-`user/` name; when grants exist, this section and the runbook will say how to
-add one, and `allow` will name that step instead of adding it. ES refuses at
-startup a rule whose caller the allowlist does not admit, so `revoke` removes
-every rule naming the identity as publisher or caller in the same write that
-removes its allowlist entry, and `status` reports any rule that names a
-`user/` identity that is not active. Runs that do not ask for network access
-are not affected.
+(`publisher_principal`, the AGS caller that published the artifact) and the
+ES caller that submits it (`caller_principal`, as ES authenticated it over
+mTLS), and refuses other such runs with `403 network_access_not_granted`
+(`.docs/execution_lifecycle/contracts.md`, section 5B). The Remote Alpha ES
+upgrade writes rules for the box's other callers and none for a `user/`
+name, and `allow` writes none, so a `user/<name>` caller has no network
+access until the box owner adds a rule naming it. `allow`'s plan says so
+and names that step. Runs that do not ask for network access are not
+affected.
+
+The box owner adds the rule by hand, in `/etc/execution-substrate/es.json`,
+after `allow` has applied, because ES refuses at startup a rule whose caller
+its allowlist does not admit. Holding the helper's lock with `flock`, so
+that no tool that writes `es.json` runs meanwhile, the owner appends to
+`admission_policy.workload_grants.rules` a rule with
+`spiffe://execution.internal/user/<name>` as both `publisher_principal` and
+`caller_principal`, the file's `verification.provenance.key_id` as
+`signer_key_id`, `artifact_type` `static-script`, `runtime_profile`
+`static-script/default` and `egress_lane` `unrestricted`, and restarts
+`es.service`. Step 6 of the runbook has the exact rule and the steps. The
+lane `unrestricted` is the containers' bridge network under the box's host
+firewall. ES matches the rule against the caller's own certificate, so it
+gives no network to another name or to a path below `user/<name>`.
+
+ES refuses at startup a rule whose caller the allowlist does not admit, so
+`revoke` removes every rule naming the identity as publisher or caller in
+the same write that removes its allowlist entry, and `status` reports any
+rule that names a `user/` identity that is not active. The signing key
+rotation moves every rule's `signer_key_id`, a user's included, to AGS's
+new key ID.
 
 ### Not claimed
 

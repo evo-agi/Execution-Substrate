@@ -754,11 +754,9 @@ func TestUserIdentityRevokeRemovesEveryCopyAndGrant(t *testing.T) {
 	if !claudetteRule {
 		t.Fatal("revoke of user/claude removed user/claudette's rule")
 	}
-	if userIdentityESHasWorkloadGrants() {
-		// The edited es.json must still start ES.
-		if err := userIdentityLoadESConfig(b.esConfig); err != nil {
-			t.Fatalf("es/config refuses es.json after revoke: %v", err)
-		}
+	// The edited es.json must still start ES.
+	if err := userIdentityLoadESConfig(b.esConfig); err != nil {
+		t.Fatalf("es/config refuses es.json after revoke: %v", err)
 	}
 	for _, doc := range []map[string]any{before, after} {
 		delete(doc["admission_policy"].(map[string]any)["workload_grants"].(map[string]any), "rules")

@@ -44,7 +44,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -2668,18 +2667,6 @@ func TestUserIdentityIssueChecksWhatOpenSSLSigned(t *testing.T) {
 	b.mustOK(b.caller("install", "--name", "claude", "--cert", out), "install")
 }
 
-// userIdentityESHasWorkloadGrants reports whether es/config has
-// admission_policy.workload_grants (ES PR #73).
-func userIdentityESHasWorkloadGrants() bool {
-	policy := reflect.TypeOf(esconfig.AdmissionPolicyConfig{})
-	for i := 0; i < policy.NumField(); i++ {
-		if name, _, _ := strings.Cut(policy.Field(i).Tag.Get("json"), ","); name == "workload_grants" {
-			return true
-		}
-	}
-	return false
-}
-
 // userIdentityLoadESConfig loads an es.json with ES's own loader, as ES does
 // at startup.
 func userIdentityLoadESConfig(path string) error {
@@ -2687,26 +2674,144 @@ func userIdentityLoadESConfig(path string) error {
 	return err
 }
 
-// TestUserIdentityDocsTrackWorkloadGrants keeps the user identity docs in
-// step with network grants. While ES has no admission_policy.workload_grants,
-// the docs section and the runbook must say that grants are not in this
-// build. Once ES has them, this fails until both say how the box owner grants
-// a user identity network access, allow names that step, and the sentence
-// goes.
-func TestUserIdentityDocsTrackWorkloadGrants(t *testing.T) {
-	const notYet = "Network grants are not in this build"
-	grants := userIdentityESHasWorkloadGrants()
-	for _, rel := range []string{
-		".docs/system_overview/remote_supported_host_alpha.md",
-		".runbooks/system/Governed Execution ES Remote Alpha User Identity.md",
-	} {
-		says := strings.Contains(string(mustReadUserIdentityFile(t, filepath.Join(executionSubstrateRepoRoot, filepath.FromSlash(rel)))), notYet)
-		switch {
-		case grants && says:
-			t.Errorf("%s still says %q, but es/config now has admission_policy.workload_grants: say how the box owner "+
-				"grants a user/<name> caller network access, make allow name that step without adding a grant, and drop the sentence", rel, notYet)
-		case !grants && !says:
-			t.Errorf("%s no longer says %q, but es/config has no admission_policy.workload_grants", rel, notYet)
+// TestUserIdentityNetworkGrantFollowsTheRunbook follows "Network access" in
+// step 6 of the runbook. allow adds no workload grant rule, and its plan
+// names the step that adds one. While the runbook's flock command holds the
+// helper's lock, the helper refuses and changes nothing. The runbook's rule,
+// added by hand after allow, loads in ES's own loader and status stays ok;
+// before allow, ES refuses the same rule. revoke removes it, and ES loads
+// what is left.
+func TestUserIdentityNetworkGrantFollowsTheRunbook(t *testing.T) {
+	requireUserIdentityOpenSSL3(t)
+	const lockPath = "/run/execution-substrate-remote-alpha-user-identity.lock"
+	runbook := string(mustReadUserIdentityFile(t, filepath.Join(executionSubstrateRepoRoot, ".runbooks", "system",
+		"Governed Execution ES Remote Alpha User Identity.md")))
+	start, end := strings.Index(runbook, "### 6. Allow the identity"), strings.Index(runbook, "### 7. Check from the caller's machine")
+	if start < 0 || end < start {
+		t.Fatal("the runbook has no step 6 before step 7")
+	}
+	step6 := runbook[start:end]
+	if !strings.Contains(step6, "**Network access, only if this caller's runs need it.**") {
+		t.Fatal(`step 6 of the runbook has no "Network access" part`)
+	}
+	var lockLine string
+	for _, line := range strings.Split(step6, "\n") {
+		if line = strings.TrimSpace(line); strings.HasPrefix(line, "flock -n "+lockPath+" ") {
+			lockLine = line
 		}
+	}
+	if lockLine == "" {
+		t.Fatalf("step 6 of the runbook gives no command that starts with flock -n %s", lockPath)
+	}
+	const fence = "```json\n"
+	i := strings.Index(step6, fence)
+	if i < 0 || strings.Count(step6, fence) != 1 {
+		t.Fatal("step 6 of the runbook must give its rule in exactly one json block")
+	}
+	block := step6[i+len(fence):]
+	block = strings.TrimSpace(block[:strings.Index(block, "```")])
+
+	b := newUserIdentityBox(t)
+	b.mint("claude")
+	const claudeID = "spiffe://execution.internal/user/claude"
+	plan := b.box("allow", "--name", "claude")
+	for _, want := range []string{"add no network grant", "network_access_not_granted", "a rule naming " + claudeID + " to admission_policy.workload_grants.rules in " + b.esConfig, "step 6"} {
+		if plan.result() != "planned" || !strings.Contains(plan.stdout, want) {
+			t.Fatalf("allow's plan does not say %q:\n%s", want, plan)
+		}
+	}
+	var doc struct {
+		Verification struct {
+			Provenance struct {
+				KeyID string `json:"key_id"`
+			} `json:"provenance"`
+		} `json:"verification"`
+	}
+	if err := json.Unmarshal(mustReadUserIdentityFile(t, b.esConfig), &doc); err != nil || doc.Verification.Provenance.KeyID == "" {
+		t.Fatalf("es.json has no verification.provenance.key_id: %v", err)
+	}
+	ruleText := strings.NewReplacer("<name>", "claude", "<provenance key ID>", doc.Verification.Provenance.KeyID).Replace(block)
+	if strings.ContainsAny(ruleText, "<>") {
+		t.Fatalf("the runbook's rule has a placeholder that step 6 does not name: %s", ruleText)
+	}
+	var rule map[string]any
+	if err := json.Unmarshal([]byte(ruleText), &rule); err != nil {
+		t.Fatalf("the runbook's rule is not one JSON object: %v\n%s", err, ruleText)
+	}
+	addRule := func() {
+		handEditUserIdentityConfig(t, b.esConfig, func(doc map[string]any) {
+			grants := doc["admission_policy"].(map[string]any)["workload_grants"].(map[string]any)
+			grants["rules"] = append(grants["rules"].([]any), rule)
+		})
+	}
+
+	// Before allow, ES refuses the rule at startup: the allowlist does not
+	// admit its caller.
+	before := mustReadUserIdentityFile(t, b.esConfig)
+	addRule()
+	if err := userIdentityLoadESConfig(b.esConfig); err == nil || !strings.Contains(err.Error(), "caller_principal must be a caller authorization.allowed_spiffe_path_prefixes admits") {
+		t.Fatalf("es/config with the runbook's rule before allow: want the caller refused, got %v", err)
+	}
+	editUserIdentityFile(t, b.esConfig, func(string) string { return string(before) })
+
+	b.mustOK(b.box("allow", "--name", "claude", "--apply"), "allow")
+	if strings.Contains(string(mustReadUserIdentityFile(t, b.esConfig)), claudeID) {
+		t.Fatal("allow wrote a workload grant rule naming user/claude")
+	}
+
+	// The runbook's flock command, with the fixture's lock path, opens a
+	// shell that holds the lock; the edit is made while it does.
+	held := exec.Command("/bin/bash", "-c", strings.Replace(lockLine, lockPath, userIdentityShellQuote(b.lock), 1))
+	held.Dir = t.TempDir()
+	held.Env = []string{"PATH=/usr/bin:/bin"}
+	shell, err := held.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var heldOut bytes.Buffer
+	held.Stdout, held.Stderr = &heldOut, &heldOut
+	if err := held.Start(); err != nil {
+		t.Fatalf("the runbook's flock command: %v", err)
+	}
+	marker := filepath.Join(held.Dir, "locked")
+	if _, err := fmt.Fprintf(shell, "touch %s\n", userIdentityShellQuote(marker)); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			shell.Close()
+			_ = held.Wait()
+			t.Fatalf("the shell the runbook's flock command opens did not run its first command: %s", heldOut.String())
+		}
+	}
+	snapshot := b.snapshot()
+	if run := b.box("revoke", "--name", "claude", "--apply"); run.result() != "refused" || !strings.Contains(run.message(), "holds the lock") {
+		t.Fatalf("revoke while the runbook's flock command holds the lock: want refused\n%s", run)
+	}
+	requireSameUserIdentitySnapshot(t, snapshot, b.snapshot(), "a revoke refused while the runbook's flock command holds the lock")
+	addRule()
+	shell.Close()
+	if err := held.Wait(); err != nil {
+		t.Fatalf("the runbook's flock command: %v: %s", err, heldOut.String())
+	}
+
+	if err := userIdentityLoadESConfig(b.esConfig); err != nil {
+		t.Fatalf("es/config refuses es.json with the runbook's rule after allow: %v", err)
+	}
+	if s := b.box("status"); s.result() != "ok" {
+		t.Fatalf("status with the runbook's rule for an active name:\n%s", s)
+	}
+	b.mustOK(b.box("revoke", "--name", "claude", "--apply"), "revoke")
+	if strings.Contains(string(mustReadUserIdentityFile(t, b.esConfig)), claudeID) {
+		t.Fatal("revoke left the runbook's rule for user/claude in es.json")
+	}
+	if err := userIdentityLoadESConfig(b.esConfig); err != nil {
+		t.Fatalf("es/config refuses es.json after revoke: %v", err)
+	}
+	if s := b.box("status"); s.result() != "ok" {
+		t.Fatalf("status after revoke:\n%s", s)
 	}
 }
