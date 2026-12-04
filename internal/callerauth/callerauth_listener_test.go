@@ -409,7 +409,7 @@ func TestNewListenerBoundsTheHandshakeBehindGosHTTPServer(t *testing.T) {
 // One refused handshake leaves exactly one line in the server's error log,
 // however often the connection is read or written afterwards: Go's HTTP
 // server logs a failed handshake once, and reads and writes the connection
-// again after its first read failed (audit 37, R37-1: Z01, Z19).
+// again after its first read failed (audit 37, R37-1).
 func TestNewListenerLogsARefusedHandshakeExactlyOnce(t *testing.T) {
 	root := newRootCA(t)
 	serverCert := newServerCertificate(t)
@@ -442,7 +442,7 @@ func TestNewListenerLogsARefusedHandshakeExactlyOnce(t *testing.T) {
 
 // A connection whose first call is a Write handshakes within the same bound,
 // and logs the same refusal, as one whose first call is a Read (audit 37,
-// R37-1: Z02).
+// R37-1).
 func TestNewListenerBoundsAHandshakeThatStartsWithAWrite(t *testing.T) {
 	logged := &lockedBuffer{}
 	listener, err := callerauth.NewListener(tcpListener(t), &tls.Config{ClientCAs: x509.NewCertPool()}, &http.Server{WriteTimeout: time.Second, ErrorLog: log.New(logged, "", 0)})
@@ -503,7 +503,7 @@ func (c *deafConn) Close() error {
 // The bound covers the handshake's writes too: a client that sends its hello
 // and then reads nothing leaves the server's first flight unwritten (a pipe
 // has no buffer), and the server ends the handshake at the bound (audit 37,
-// R37-1: Z05).
+// R37-1).
 func TestNewListenerBoundsAHandshakeThatCannotWrite(t *testing.T) {
 	root := newRootCA(t)
 	serverCert := newServerCertificate(t)
@@ -541,9 +541,52 @@ func TestNewListenerBoundsAHandshakeThatCannotWrite(t *testing.T) {
 	}
 }
 
+// A write deadline set on the connection before its handshake, earlier than
+// the server's bound, ends a handshake that cannot write, as an earlier read
+// deadline ends one that cannot read (audit 39, observation O39b-1).
+func TestNewListenerAnEarlierWriteDeadlineEndsAHandshakeThatCannotWrite(t *testing.T) {
+	root := newRootCA(t)
+	serverCert := newServerCertificate(t)
+	inner := &oneConnListener{conns: make(chan net.Conn, 1), done: make(chan struct{})}
+	listener, err := callerauth.NewListener(inner, serverConfig(serverCert, root), &http.Server{WriteTimeout: time.Minute, ErrorLog: log.New(io.Discard, "", 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverSide, clientSide := net.Pipe()
+	deaf := &deafConn{Conn: clientSide, closed: make(chan struct{})}
+	t.Cleanup(func() { deaf.Close(); serverSide.Close() })
+	inner.conns <- serverSide
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		client := tls.Client(deaf, &tls.Config{ServerName: "127.0.0.1", InsecureSkipVerify: true, MinVersion: tls.VersionTLS12})
+		client.Handshake() // writes its hello, then waits for a read that never comes
+	}()
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { _, err := conn.Read(make([]byte, 1)); done <- err }()
+	select {
+	case err := <-done:
+		if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+			t.Errorf("a handshake that could not write ended with %v, want a timeout", err)
+		}
+		if elapsed := time.Since(start); elapsed < 900*time.Millisecond || elapsed > 2500*time.Millisecond {
+			t.Errorf("the handshake ended after %v, want the connection's one-second write deadline, not the server's one-minute bound", elapsed)
+		}
+	case <-time.After(4 * time.Second):
+		conn.Close()
+		t.Fatal("a handshake whose writes cannot finish was not ended by the write deadline set on the connection")
+	}
+}
+
 // After a bounded handshake, the connection beneath holds again what each
 // deadline setter set before it, on the side or sides that setter sets, and
-// no deadline on a side nobody set (audit 37, R37-1: Z07, Z08, Z09).
+// no deadline on a side nobody set (audit 37, R37-1).
 func TestNewListenerRestoresEachDeadlineThatWasSet(t *testing.T) {
 	serverCert := newServerCertificate(t)
 	config := &tls.Config{Certificates: []tls.Certificate{serverCert.pair}, ClientCAs: x509.NewCertPool(), MinVersion: tls.VersionTLS12}
@@ -606,10 +649,11 @@ func TestNewListenerRestoresEachDeadlineThatWasSet(t *testing.T) {
 	}
 }
 
-// Go's HTTP server answers a client whose request line starts with GET, HEAD,
-// POST, PUT or OPTIONS in the clear with a 400 and logs it as such; any other
-// first bytes (DELETE here) are only a bad TLS record, with no answer (audit
-// 37, R37-1: Z11-Z15).
+// Go's HTTP server answers a client in the clear with a 400, and logs it as
+// such, only when its first five bytes are "GET /", "HEAD ", "POST ", "PUT /"
+// or "OPTIO"; any other first bytes, a request line that starts with GET or PUT
+// among them, are only a bad TLS record, with no answer (audit 37, R37-1;
+// audit 39, R39-1).
 func TestNewListenerAnswersPlainHTTPAsGosHTTPServerDoes(t *testing.T) {
 	serverCert := newServerCertificate(t)
 	for _, tc := range []struct {
@@ -622,6 +666,12 @@ func TestNewListenerAnswersPlainHTTPAsGosHTTPServerDoes(t *testing.T) {
 		{"PUT /x HTTP/1.1\r\nHost: es\r\nContent-Length: 0\r\n\r\n", true},
 		{"OPTIONS * HTTP/1.1\r\nHost: es\r\n\r\n", true},
 		{"DELETE /x HTTP/1.1\r\nHost: es\r\n\r\n", false},
+		{"PATCH /x HTTP/1.1\r\nHost: es\r\n\r\n", false},
+		{"CONNECT es:443 HTTP/1.1\r\nHost: es\r\n\r\n", false},
+		{"TRACE / HTTP/1.1\r\nHost: es\r\n\r\n", false},
+		{"GET x HTTP/1.1\r\nHost: es\r\n\r\n", false},
+		{"PUT * HTTP/1.1\r\nHost: es\r\n\r\n", false},
+		{"get / HTTP/1.1\r\nHost: es\r\n\r\n", false},
 	} {
 		method := strings.SplitN(tc.request, " ", 2)[0]
 		t.Run(method, func(t *testing.T) {
@@ -657,7 +707,7 @@ func TestNewListenerAnswersPlainHTTPAsGosHTTPServerDoes(t *testing.T) {
 
 // NewListener refuses a configuration without client CAs whatever its
 // ClientAuth says, since Go would verify client certificates against the
-// host's roots (audit 37, R37-1: Z22).
+// host's roots (audit 37, R37-1).
 func TestNewListenerRefusesNoClientCAsInEveryClientAuthMode(t *testing.T) {
 	serverCert := newServerCertificate(t)
 	for name, mode := range map[string]tls.ClientAuthType{
