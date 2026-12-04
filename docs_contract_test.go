@@ -2862,8 +2862,8 @@ func TestReliableSubmitPublicOptInAndVersioningDocsContract(t *testing.T) {
 	)
 	assertContainsAll(t, "current submit handler source", serverSource,
 		"func (s *Server) handleSubmit",
-		"request, ok := s.decodeAuthorizedExecutionRequest(w, r)",
-		"result, err := s.service.Submit(r.Context(), request)",
+		"ctx, request, ok := s.decodeAuthorizedExecutionRequest(w, r)",
+		"result, err := s.service.Submit(ctx, request)",
 	)
 	assertContainsAll(t, "current schema version default source", serviceSource,
 		"func validatePrepareRequest(req *PrepareRequest) *Error",
@@ -2988,10 +2988,10 @@ func TestReliableSubmitContractAdapterFoundationDocsAndSourceContract(t *testing
 		"the unwired private v1 `PlanBinding` producer consumes its actual frozen tuple rather than re-resolving the same categories",
 		"Separate owned material contains all primary payload, runtime-support, compressed/parsed mount, Vault CA, and combined trust-bundle bytes",
 		"The separate private v1 producer now selects only an unwired encoding, commitment and completeness assessment",
-		"does not synthesize `PrepareRequest` or `Manifest` proof from the plan, create a parallel admission engine, tighten the current empty-environment-allowlist contract, or infer authority-handoff inapplicability contrary to current Submit",
-		"Current environment validation remains unchanged",
-		"when a manifest declares allowed environment keys, invocation keys must stay within that set",
-		"when that list is empty, current source does not enforce explicit allowlist membership",
+		"does not synthesize `PrepareRequest` or `Manifest` proof from the plan, create a parallel admission engine, change environment or mount admission, or infer authority-handoff inapplicability contrary to current Submit",
+		"Environment and mount validation belong to the shared admission path, which the plan consumes and does not repeat",
+		"a caller environment key must be a portable name, must not be reserved and must be in the artifact's signed environment allowlist",
+		"an empty list admits nothing",
 		"Current supported `Submit` constructs `authority_handoff`",
 	)
 	assertContainsAll(t, "reliable-submit neutral outcome docs", outcomes,
@@ -4852,7 +4852,7 @@ func TestWorkstreamASharedKernelDecisionIsDocumented(t *testing.T) {
 		"`shared_kernel.md`",
 		"`claims.package.publication` remains AGS-owned publish-time meaning carried inside the signed record",
 		"`claims.admission.authorization` is intentionally limited to `derivation_spec_digest` and `output_id`",
-		"`claims.admission.execution` is intentionally limited to runtime env allowlist, required capabilities, `target_platform`, and `network_access`",
+		"`claims.admission.execution` is intentionally limited to runtime env allowlist, declared mount targets, required capabilities, `target_platform`, and `network_access`",
 		"`artifact_digest` and `payload_digest` remain separate facts.",
 		"The repo now has one active shared artifact evidence kernel:",
 		"The shared kernel is not a standalone service boundary and not a cross-service semantic dumping ground.",
@@ -4880,7 +4880,7 @@ func TestWorkstreamASharedKernelDecisionIsDocumented(t *testing.T) {
 
 	for _, required := range []string{
 		"`invocation.derivation_spec_digest` and `invocation.output_id` are the only currently shared derivation authorization inputs ES compares against aggregate artifact evidence during `:prepare`.",
-		"`:prepare` uses only the narrow shared execution/runtime claims ES currently enforces from aggregate artifact evidence: runtime env allowlist, required capabilities, `target_platform`, and `network_access`.",
+		"`:prepare` uses only the narrow shared execution/runtime claims ES currently enforces from aggregate artifact evidence: runtime env allowlist, declared mount targets, required capabilities, `target_platform`, and `network_access`.",
 		"`:prepare` does not treat Control Plane orchestration, review, checkpoint, finalization, task-attempt, or proof-harness metadata as shared admission facts.",
 	} {
 		if !strings.Contains(lifecycle, required) {
@@ -7686,7 +7686,7 @@ func TestWorkstreamCRuntimeProfileCompatibilityMatrixIsDocumented(t *testing.T) 
 		"| `execution_substrate.runtime_profile` | `Temporary compatibility edge` | The only current request annotation key for opt-in runtime-profile selection. Omitted or empty keeps the default current `static-script` runtime behavior.",
 		"| omitted or empty `execution_substrate.runtime_profile` | `Bounded slice rule` | Accepted. Resolves to the current default runtime name `static-script/default`, uses `execution.base_image`, and injects no profile-specific Codex credential-location metadata.",
 		"| `static-script/default` | `Bounded slice rule` | The current default runtime name used in producer declarations, submit metadata, and `authority_handoff`. It is selected by omitting the annotation or leaving it empty; current source does not treat a non-empty annotation value of `static-script/default` as a separate opt-in selector.",
-		"| `control-plane-normal-shell/v1` | `Temporary compatibility edge` | Accepted only as an explicit opt-in annotation when submit is configured, `execution.runtime_profiles.control_plane_normal_shell.enabled=true`, the artifact is `static-script`, and signed evidence has `network_access=true`.",
+		"| `control-plane-normal-shell/v1` | `Temporary compatibility edge` | Accepted only as an explicit opt-in annotation when submit is configured, `execution.runtime_profiles.control_plane_normal_shell.enabled=true`, the artifact is `static-script`, signed evidence has `network_access=true`, and a workload grant for the run names an egress lane (section 5B).",
 		"| `execution.runtime_profiles.control_plane_normal_shell.*` | `Bounded slice rule` | ES deployment/admin config for enabling and parameterizing the bounded Control Plane normal-shell profile image, Codex CLI path metadata, and workload-Vault credential-location metadata.",
 		"| `execution-substrate/control-plane-normal-shell:supported-local`, `execution-substrate/control-plane-normal-shell:local`, and the supported-local proof Codex shim | `Proof-only or bounded local proof` | Runtime support image/shim values that can realize the configured Control Plane normal-shell profile in local proof paths. They are not accepted runtime-profile annotation values.",
 		"| unsupported or unknown non-empty profile values | `Rejected/unsupported` | Rejected by `:prepare` and by the configured `:submit` path as `unsupported_runtime_profile` before run ID creation, staging, scheduler handoff, or CP run failure.",
