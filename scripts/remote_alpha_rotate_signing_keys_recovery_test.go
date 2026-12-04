@@ -390,6 +390,30 @@ func TestSigningKeyRotationRollbackRefusesABackupRootOfAnotherOwner(t *testing.T
 	}
 }
 
+// rollback refuses to remove an unfinished backup folder root owns when the
+// backup root is not a folder root owns (here a link to one), before it
+// removes anything, and the refusal leaves every file and folder under the
+// host root as it was (check 41, R41-1: no test reached this refusal on the
+// rollback of an .incomplete- folder; the owner case is in the rotation
+// test's TestSigningKeyRotationKeepsOwnersAndGroupsAsRoot).
+func TestSigningKeyRotationRollbackKeepsAnUnfinishedBackupUnderALinkedBackupRoot(t *testing.T) {
+	h := newRotationHost(t)
+	if err := os.Mkdir(h.path("var/backups/linked-backup-root"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("linked-backup-root", h.path(rotationBackupRoot)); err != nil {
+		t.Fatal(err)
+	}
+	folder := h.path(rotationBackupRoot + "/.incomplete-20261127T000000Z-ags-0000000000000000")
+	if err := os.Mkdir(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, code := h.runChangingNothing("rollback", "--backup-dir", folder)
+	if _, err := os.Lstat(folder); err != nil || code != 1 || !strings.Contains(stderr, "/"+rotationBackupRoot+" must be a folder root owns") {
+		t.Fatalf("rollback of an unfinished folder under a linked backup root: exit %d, kept %v\nstdout %s\nstderr %s", code, err == nil, stdout, stderr)
+	}
+}
+
 // A command that outlives its time limit is ended with every process it
 // started: the rotation starts each in a process group of its own and kills
 // the group (Sonnet N19, Opus A50).
