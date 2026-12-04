@@ -561,8 +561,12 @@ func TestRemoteAlphaSPIREAgentRootParsesNoSPIREData(t *testing.T) {
 // owner in the fstat of exactly that descriptor, and forgets it once it is
 // closed, so a later descriptor that reuses the number is not mistaken for
 // it. Any stat taken by path, in read_regular_file or after it, still sees
-// the test user's file. With -1 it changes nothing. It prints what
-// read_local_agent makes of it and the owner of the file at the path.
+// the test user's file. With -2 it wraps os.open alone: right after root
+// opens agent-data.json it renames that file to another name, which keeps
+// its single link, and renames a file of other bytes to agent-data.json,
+// so bytes read anywhere but from that descriptor are not the file root
+// checked. With -1 it changes nothing. It prints what read_local_agent
+// makes of it and the owner of the file at the path.
 const spireAgentOpenedFileOwnerDriver = `import importlib.util, json, os, sys
 spec = importlib.util.spec_from_file_location("ra_opened_file_owner", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
@@ -578,6 +582,9 @@ def open_noting_agent_data(path, *args, **kwargs):
     fd = real_open(path, *args, **kwargs)
     if os.path.basename(os.fspath(path)) == "agent-data.json" and not opened:
         opened.append(fd)
+        if other_uid == -2:
+            os.rename(os.fspath(path), os.fspath(path) + ".opened")
+            os.rename(other_bytes, os.fspath(path))
     return fd
 def fstat_naming_another_owner(fd):
     st = real_fstat(fd)
@@ -590,6 +597,11 @@ def close_forgetting_the_opened_fd(fd):
     if opened and fd == opened[0]:
         opened[0] = -1
     real_close(fd)
+other_bytes = os.path.join(L.agent_data_dir, "other-bytes")
+if other_uid == -2:
+    with open(other_bytes, "wb") as f:
+        f.write(b"not the bytes of the file root opened\n")
+    os.open = open_noting_agent_data
 if other_uid >= 0:
     os.open = open_noting_agent_data
     os.fstat = fstat_naming_another_owner
@@ -613,8 +625,11 @@ print(json.dumps({"agent": mod.read_local_agent(r), "path_uid": path_uid}))
 // between the open and the decision, or by group, or lets uid 0 through,
 // passes the bytes on. The first case wraps nothing
 // and shows that the same fixture passes the rule, so the refusals come
-// from the opened file's owner alone. As root the case with owner uid 0
-// skips, as the SPIRE account of the fixture is then root.
+// from the opened file's owner alone. The last case swaps the file at the
+// path for other bytes once root has opened it: the bytes root passes on
+// must still be the opened file's, read from its descriptor, not bytes
+// read by path. As root the case with owner uid 0 skips, as the SPIRE
+// account of the fixture is then root.
 func TestRemoteAlphaSPIREAgentOwnerRootChecksIsTheOpenedFilesNotThePathsOwner(t *testing.T) {
 	cur, err := user.Current()
 	if err != nil {
@@ -627,7 +642,7 @@ func TestRemoteAlphaSPIREAgentOwnerRootChecksIsTheOpenedFilesNotThePathsOwner(t 
 	for _, c := range []struct {
 		name string
 		uid  int
-	}{{"the_spire_account_owns_the_opened_file", -1}, {"root_owns_the_opened_file", 0}, {"another_account_owns_the_opened_file", curUID + 1}} {
+	}{{"the_spire_account_owns_the_opened_file", -1}, {"root_owns_the_opened_file", 0}, {"another_account_owns_the_opened_file", curUID + 1}, {"the_file_at_the_path_is_swapped_after_the_open", -2}} {
 		t.Run(c.name, func(t *testing.T) {
 			if c.uid == curUID {
 				t.Skip("the test user is the account that owns the opened file")
