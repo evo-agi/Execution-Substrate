@@ -345,7 +345,7 @@ func newRotationHost(t *testing.T) *rotationHost {
 	h := &rotationHost{t: t, root: filepath.Join(base, "root"), bin: filepath.Join(base, "bin"), state: filepath.Join(base, "state"),
 		helper: repoPath(rotateSigningKeysPython)}
 	for _, dir := range []string{h.bin, h.state, filepath.Join(h.root, "etc/execution-substrate"), filepath.Join(h.root, "var/backups"),
-		filepath.Join(h.root, "var/lib/ars"), filepath.Join(h.root, "usr/bin")} {
+		filepath.Join(h.root, "var/lib/ars"), filepath.Join(h.root, "usr/bin"), filepath.Join(h.root, "run")} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -2273,6 +2273,7 @@ func TestSigningKeyRotationKeepsOwnersAndGroupsAsRoot(t *testing.T) {
 		if err := os.Chown(root, 1, 0); err != nil {
 			t.Fatal(err)
 		}
+		h.makeUserIdentityLockFile()
 		stdout, stderr, code := h.runChangingNothing("rollback", "--backup-dir", folder)
 		if _, err := os.Lstat(folder); err != nil || code != 1 || !strings.Contains(stderr, "/"+rotationBackupRoot+" must be a folder root owns") {
 			t.Fatalf("rollback of an unfinished folder under a backup root uid 1 owns: exit %d, kept %v\nstdout %s\nstderr %s", code, err == nil, stdout, stderr)

@@ -101,6 +101,7 @@ execution-substrate/scripts TestRemoteAlphaUpgradeESApplyRollsBackOnFailure
 execution-substrate/scripts TestRemoteAlphaUpgradeESApplyRollsBackWhenInterrupted
 execution-substrate/scripts TestRemoteAlphaUpgradeESRollbackFailuresAreReported
 execution-substrate/scripts TestRemoteAlphaUpgradeESApplySurvivesALostSession
+execution-substrate/scripts TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding
 
 
 # Tests that skip themselves on the runner.
@@ -186,6 +187,12 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationSeesTheFilesEachS
 skips-itself execution-substrate/scripts TestSigningKeyRotationRollbackSeesARealMountNamespaceAsRoot
 skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSlashIsTheHostAsRoot
 
+# The test that the user identity lock's holders refuse a lock file of
+# another owner gives the file to another account, which needs root. The
+# macOS runner runs the tests without root, so it skips itself. go.yml runs
+# it as root.
+skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot
+
 # The supported-local renderer's signing key tests source
 # scripts/72_supported_local_setup.sh, which runs on Linux; a Mac runs it in
 # its Lima guest. Both tests skip themselves on any other system. go.yml runs
@@ -259,3 +266,45 @@ skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstr
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapVaultAPIFailuresWriteSafePhaseSummary/runtime_identity_policy
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapVaultAPIFailuresWriteSafePhaseSummary/service_execution_role
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapWritesAllValidationKeysForWorkloadTrustDomain
+
+# The box modes of the user caller identity helper run only on the box, with
+# its OpenSSL 3, and these tests skip themselves when /usr/bin/openssl is not
+# OpenSSL 3. On macOS it is LibreSSL. The caller-side tests of the helper,
+# which the caller may run on a Mac, do run here.
+skips-itself execution-substrate/scripts TestUserIdentityAllowRefusesAnExpiredCA
+skips-itself execution-substrate/scripts TestUserIdentityAllowRollbackKeepsTheBindingWhileTheCAMayBeTrusted
+skips-itself execution-substrate/scripts TestUserIdentityApplyRollsBackToTheExactBytes
+skips-itself execution-substrate/scripts TestUserIdentityCertificatesMeetTheProfileInGo
+skips-itself execution-substrate/scripts TestUserIdentityCheckNamesEachOutcome
+skips-itself execution-substrate/scripts TestUserIdentityCheckRefusesAServerForAnotherHost
+skips-itself execution-substrate/scripts TestUserIdentityCraftedDERIsRefused
+skips-itself execution-substrate/scripts TestUserIdentityESUpgradeRestoreKeepsTheBinding
+skips-itself execution-substrate/scripts TestUserIdentityFlowThroughRealESAndAGSHandlers
+skips-itself execution-substrate/scripts TestUserIdentityHandCutSaysWhenItCutNothing
+skips-itself execution-substrate/scripts TestUserIdentityHandRemovalFollowsTheRunbook
+skips-itself execution-substrate/scripts TestUserIdentityInitCAReplaceFinishesAfterAStop
+skips-itself execution-substrate/scripts TestUserIdentityInitCAReplaceKeepsRevocations
+skips-itself execution-substrate/scripts TestUserIdentityInitCAReplaceRefusesAKeyPathThatIsNotAFile
+skips-itself execution-substrate/scripts TestUserIdentityInstallRefusesCertificatesOffTheProfile
+skips-itself execution-substrate/scripts TestUserIdentityIssueChecksTheCSR
+skips-itself execution-substrate/scripts TestUserIdentityIssueChecksWhatOpenSSLSigned
+skips-itself execution-substrate/scripts TestUserIdentityIssueRefusesASecondEncodingOfAKey
+skips-itself execution-substrate/scripts TestUserIdentityIssueSaysWhereTheCertificateIsWhenOutFails
+skips-itself execution-substrate/scripts TestUserIdentityNetworkGrantFollowsTheRunbook
+skips-itself execution-substrate/scripts TestUserIdentityNoCutLeavesTrustWithoutBinding
+skips-itself execution-substrate/scripts TestUserIdentityPlainRevokeGoesOnPastAClientCAFileItCannotRead
+skips-itself execution-substrate/scripts TestUserIdentityRefusesABoxFileOwnedByAnotherUID
+skips-itself execution-substrate/scripts TestUserIdentityRefusesACAOffTheProfile
+skips-itself execution-substrate/scripts TestUserIdentityRefusesAndChangesNothing
+skips-itself execution-substrate/scripts TestUserIdentityRefusesUnsafeStates
+skips-itself execution-substrate/scripts TestUserIdentityRemoveCAKeepsTheBindingOfAFileItCannotWrite
+skips-itself execution-substrate/scripts TestUserIdentityRenewalPromotesTheNewKey
+skips-itself execution-substrate/scripts TestUserIdentityReportEscapesCSRText
+skips-itself execution-substrate/scripts TestUserIdentityRevokeBackupFailureSaysRunAgain
+skips-itself execution-substrate/scripts TestUserIdentityRevokeGoesOnWithADriftedCAKeyMode
+skips-itself execution-substrate/scripts TestUserIdentityRevokeRemovesEveryCopyAndGrant
+skips-itself execution-substrate/scripts TestUserIdentityRollbackChecksTheRestoredBytes
+skips-itself execution-substrate/scripts TestUserIdentityStatusAndReplaceGoOnWithABadCAKey
+skips-itself execution-substrate/scripts TestUserIdentityStatusFlagsDrift
+skips-itself execution-substrate/scripts TestUserIdentityStatusReadsBindingsAndRules
+skips-itself execution-substrate/scripts TestUserIdentityStopSignalsLeaveNoHalfChange
