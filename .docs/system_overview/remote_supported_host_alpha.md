@@ -7779,7 +7779,13 @@ that a `SIGKILL` or a crash stops leaves the first without the second, and
 `check` and `apply` name it and the folder whose `rollback --backup-dir`
 finishes it. A rollback that ends `rollback_failed` is named the same way
 until a later rollback of that folder ends otherwise, or, once the host is
-settled by hand, the folder is moved out of the backup root. After each file
+settled by hand, the folder is moved out of the backup root. `check` reads
+that folder and the configs as a rollback would: when a config now holds
+neither the config the rotation wrote nor the one it replaced (a unit wrote
+it when the rollback restarted it, or it was edited), a rollback refuses the
+folder, and `check` and the refusal say to put the backup's copy of that
+config back by hand first; a folder a rollback cannot read is named as
+such. After each file
 it puts back, the rollback reads the file again and requires the backup's
 bytes.
 
@@ -7838,11 +7844,20 @@ and named by `check`; a rollback that cannot keep the index it would
 replace, which leaves it in place; a unit whose main process sees another
 file at its config's path, a symbolic link there, no main process, or a
 gone one, refused before anything changes, and a unit restarted into a root
-folder of its own or whose config is written again when it starts, rolled
-back; the same after a rollback's restarts (a manual one and `apply`'s own,
-and a unit seen with other files on one read and gone on the next),
-ended `rollback_failed` and settled by a second rollback (the fake shows
-each process's root folder as a link under its state folder); a second `apply`, a `rollback` and `check` while an `apply`
+folder of its own, whose config is written again when it starts, or with no
+main process after the restarts, rolled back; the same after a rollback's
+restarts (a manual one and `apply`'s own; a unit seen with other files on
+one read and gone or with no main process on the next, or gone on one read
+and seen with other files on the next; a running unit whose root folder has
+no config; a config written again by a unit with no main process; and a
+config written again while another service does not answer), ended
+`rollback_failed` and settled by a second rollback, while a unit seen with
+other files on one read and with the host's on the next passes (the fake
+shows each process's root folder as a link under its state folder); after
+a failed rollback whose unit wrote a third content into its config,
+`check`'s advice and the second rollback's refusal both asking for the
+backup's copy by hand, and the rollback after it settling the host, and a
+damaged backup named by `check` as one a rollback cannot read; a second `apply`, a `rollback` and `check` while an `apply`
 holds the lock, and while another process holds it, `check` leaving the
 running run's backup alone; the removal of an `.incomplete-` folder refused
 while another run holds the lock; a short wait for a `check` that holds it; a backup that appears
@@ -7852,7 +7867,8 @@ a command's whole process group; the health calls' TLS arguments; every
 refused host and every refused backup above, each leaving the configs, the
 index, the backups and the units alone; and, as root, the owners and groups
 kept, a file bound over a config or the index in a real process's mount
-namespace refused, and a `--host-root` that is a bind mount of `/` taken
+namespace refused, a copy of the config folder bound over it there after a
+rollback's restarts ended `rollback_failed`, and a `--host-root` that is a bind mount of `/` taken
 for the host, so it turns no test hook on. `scripts/remote_alpha_rotate_signing_keys_wrapper_test.go`
 starts the wrapper of a copied clone and plants code that must never run:
 beside a symbolic link to the wrapper, behind a path with `..`, through an

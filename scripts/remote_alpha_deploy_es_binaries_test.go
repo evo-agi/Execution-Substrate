@@ -327,12 +327,21 @@ func TestRemoteAlphaESBinaryDeploymentCheckOnlyIsDefaultAndNonMutating(t *testin
 	fixture := setupESBinaryDeploymentFixture(t, tmpDir)
 	setupFakeESBinaryDeploymentCommands(t, fakeBin, fixture)
 
-	shellBody := esBinaryDeploymentExpectedSliceShell(fixture) + `
-remote_alpha_deploy_es_binaries_main
-`
+	// No mode flag, so the default mode runs. The summary path is in the
+	// test's folder: the default one under /var/tmp is shared by every user
+	// of the machine, and a folder a normal user's run left there made the
+	// same test fail as root (re-check 23, O23-1).
+	summaryPath := filepath.Join(tmpDir, "summary", "es-binary-deployment-summary.json")
+	shellBody := esBinaryDeploymentExpectedSliceShell(fixture) + fmt.Sprintf(`
+remote_alpha_deploy_es_binaries_main --summary-path %q
+`, summaryPath)
 	output, err := runSourcedESBinaryDeploymentHelper(t, envWithPath(fakeBin), shellBody)
 	if err != nil {
 		t.Fatalf("helper failed: %v\noutput=%s", err, string(output))
+	}
+	// Check-only prints its summary and writes no file.
+	if _, err := os.Stat(summaryPath); !os.IsNotExist(err) {
+		t.Fatalf("check-only wrote %s (stat: %v)", summaryPath, err)
 	}
 
 	payload := parseESBinaryDeploymentOutput(t, output)

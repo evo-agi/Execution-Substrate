@@ -223,6 +223,13 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationWrapperRefusesCod
 # the fake systemctl stay in the gate.
 skips-itself execution-substrate/scripts TestSigningKeyRotationSeesTheFilesEachServiceSeesAsRoot
 
+# Scripts package: a rollback compares the files it put back the same way,
+# once the services have restarted. The test binds a copy of the config
+# folder over /etc/execution-substrate in a real process's mount namespace,
+# which needs root, so it skips itself in the step "Test". The checks of the
+# same rule with the fake systemctl stay in the gate.
+skips-itself execution-substrate/scripts TestSigningKeyRotationRollbackSeesARealMountNamespaceAsRoot
+
 # Scripts package: a --host-root that is a bind mount of / must be the host
 # itself, so that it turns no test hook on over the host's files. Making the
 # bind mount needs root, so the test skips itself in the step "Test".
