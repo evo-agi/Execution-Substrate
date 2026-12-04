@@ -9,17 +9,32 @@
 // The package owns authentication only: who is calling. Which authenticated
 // callers may use which route (authorization) stays with each service.
 //
+// ES reads its caller from the TLS connection its server accepted, not from
+// the request: its server accepts connections through NewListener, which
+// does each connection's TLS handshake in this package and hands that
+// connection's TLS state to no other code, and sets ConnContext as its
+// ConnContext hook; its API calls AuthenticateConnection, which returns a
+// ConnectionCaller. Only this package can make a ConnectionCaller, and only
+// from a connection that NewListener accepted and ConnContext kept, so no
+// code elsewhere can build one from a SPIFFE ID, a string, a connection
+// state or a request, or change the certificates it is read from.
+//
 // The rules are the contract in .docs/system_overview/contracts.md, section
 // "3A. Caller Authentication". The five services use this package and keep
 // no copy of these rules.
 package callerauth
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"io"
+	"log"
+	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"execution-substrate/internal/httpx"
@@ -215,8 +230,291 @@ func NewAuthenticator(bootstrapIssuerCommonName string) Authenticator {
 //     identity" when the client certificate's issuer common name is the
 //     bootstrap issuer.
 //
-// Both bodies are plain text.
+// Both bodies are plain text. Authenticate reads r.TLS, the connection state
+// Go's TLS server records on the request.
 func (a Authenticator) Authenticate(w http.ResponseWriter, r *http.Request) (Caller, bool) {
+	return a.authenticateState(w, r.TLS)
+}
+
+// NewListener returns a listener that accepts connections from inner and
+// serves TLS on each with config, as tls.NewListener does, except that the
+// handshake and the connection's TLS state stay in this package: the
+// connection it returns is not a *tls.Conn and has no method that returns
+// its TLS state, its certificates or the connection beneath it. Go's HTTP
+// server therefore leaves r.TLS nil for its requests, and Hijack hands out
+// only this connection, so no code outside this package can read or change
+// the certificates its handshake verified. AuthenticateConnection reads the
+// caller from them.
+//
+// NewListener keeps its own copy of config and of the CA pool that
+// config.ClientCAs names, so later changes to either do not reach the
+// listener. It refuses a config:
+//   - that names no ClientCAs, with which Go would verify client
+//     certificates against the system's roots;
+//   - that sets GetConfigForClient, VerifyPeerCertificate or
+//     VerifyConnection, which see the verified chains during the handshake
+//     and could change them;
+//   - that sets WrapSession or UnwrapSession, which see the verified chains
+//     when a session is saved and decide them when it is resumed;
+//   - that offers an ALPN protocol other than http/1.1, which Go's HTTP
+//     server would not speak on this connection.
+//
+// Its copy turns session tickets off, whatever config says, so no
+// connection is resumed and every connection's verified chains come from
+// its own full handshake. On resumption Go re-checks a session's chains
+// only for their validity periods and, on Linux, for ending in a trusted
+// CA, not for their signatures, so a ticket that a stored or leaked ticket
+// key opens could name any caller. Which CAs config trusts stays ES's
+// server setup, reviewed as the trust root. Whether config verifies a
+// client certificate, and at what time, cannot make a caller:
+// AuthenticateConnection refuses a connection whose chain was not
+// verified, and checks every certificate's validity again at the time of
+// each request.
+//
+// Each connection's handshake runs at its first read or write. NewListener
+// treats it as Go's HTTP server treats the handshakes it runs itself,
+// taking from server, the server that will serve the listener, its
+// ErrorLog and its timeouts as they are when NewListener is called: the
+// handshake must end within the smallest positive of ReadHeaderTimeout,
+// ReadTimeout and WriteTimeout, or within an earlier deadline set on the
+// connection, after which the connection's own deadlines apply again; a
+// failed handshake is logged to ErrorLog, or to the standard logger when
+// ErrorLog is nil; and a client that sent plain HTTP gets a 400 response.
+// With a nil server, the handshake has no time bound of its own and a
+// failure is logged to the standard logger.
+func NewListener(inner net.Listener, config *tls.Config, server *http.Server) (net.Listener, error) {
+	switch {
+	case inner == nil:
+		return nil, errors.New("callerauth: no listener")
+	case config == nil:
+		return nil, errors.New("callerauth: no TLS configuration")
+	case config.ClientCAs == nil:
+		return nil, errors.New("callerauth: the TLS configuration names no client CAs")
+	case config.GetConfigForClient != nil || config.VerifyPeerCertificate != nil || config.VerifyConnection != nil:
+		return nil, errors.New("callerauth: the TLS configuration sets a callback that sees the verified chains")
+	case config.WrapSession != nil || config.UnwrapSession != nil:
+		return nil, errors.New("callerauth: the TLS configuration sets a session callback, which sees or decides the verified chains")
+	}
+	for _, protocol := range config.NextProtos {
+		if protocol != "http/1.1" {
+			return nil, errors.New("callerauth: the TLS configuration offers the ALPN protocol " + protocol)
+		}
+	}
+	own := config.Clone()
+	own.ClientCAs = config.ClientCAs.Clone()
+	own.SessionTicketsDisabled = true
+	l := &listener{inner: inner, config: own}
+	if server != nil {
+		l.errorLog = server.ErrorLog
+		for _, timeout := range []time.Duration{server.ReadHeaderTimeout, server.ReadTimeout, server.WriteTimeout} {
+			if timeout > 0 && (l.handshakeTimeout == 0 || timeout < l.handshakeTimeout) {
+				l.handshakeTimeout = timeout
+			}
+		}
+	}
+	return l, nil
+}
+
+type listener struct {
+	inner            net.Listener
+	config           *tls.Config
+	errorLog         *log.Logger
+	handshakeTimeout time.Duration
+}
+
+func (l *listener) Accept() (net.Conn, error) {
+	c, err := l.inner.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &serverConn{tls: tls.Server(c, l.config), errorLog: l.errorLog, handshakeTimeout: l.handshakeTimeout}, nil
+}
+
+func (l *listener) Close() error   { return l.inner.Close() }
+func (l *listener) Addr() net.Addr { return l.inner.Addr() }
+
+// serverConn is a connection NewListener accepted. It keeps its *tls.Conn in
+// an unexported field and forwards only the net.Conn methods and CloseWrite,
+// so neither its TLS state nor the connection beneath it leaves this
+// package. It records the deadlines set on it, so that it can set them
+// again after a handshake with a time bound.
+type serverConn struct {
+	tls              *tls.Conn
+	errorLog         *log.Logger
+	handshakeTimeout time.Duration
+	handshook        sync.Once
+	refused          error
+
+	deadlines     sync.Mutex
+	readDeadline  time.Time
+	writeDeadline time.Time
+}
+
+// handshake runs the connection's TLS handshake once, as Go's HTTP server
+// runs the handshake of a *tls.Conn: within handshakeTimeout, when it is
+// positive, after which the deadlines set on the connection apply again;
+// and, when it fails, answering a client that sent plain HTTP with 400 and
+// logging the failure.
+func (c *serverConn) handshake() error {
+	c.handshook.Do(func() {
+		if c.handshakeTimeout > 0 {
+			c.deadlines.Lock()
+			bound := time.Now().Add(c.handshakeTimeout)
+			_ = c.tls.SetReadDeadline(earlierDeadline(bound, c.readDeadline))
+			_ = c.tls.SetWriteDeadline(earlierDeadline(bound, c.writeDeadline))
+			c.deadlines.Unlock()
+		}
+		err := c.tls.Handshake()
+		if c.handshakeTimeout > 0 {
+			c.deadlines.Lock()
+			_ = c.tls.SetReadDeadline(c.readDeadline)
+			_ = c.tls.SetWriteDeadline(c.writeDeadline)
+			c.deadlines.Unlock()
+		}
+		if err == nil {
+			return
+		}
+		c.refused = err
+		reason := err.Error()
+		var header tls.RecordHeaderError
+		if errors.As(err, &header) && header.Conn != nil && recordHeaderLooksLikeHTTP(header.RecordHeader) {
+			_, _ = io.WriteString(header.Conn, "HTTP/1.0 400 Bad Request\r\n\r\nClient sent an HTTP request to an HTTPS server.\n")
+			_ = header.Conn.Close()
+			reason = "client sent an HTTP request to an HTTPS server"
+		}
+		if c.errorLog != nil {
+			c.errorLog.Printf("http: TLS handshake error from %s: %v", c.tls.RemoteAddr(), reason)
+		} else {
+			log.Printf("http: TLS handshake error from %s: %v", c.tls.RemoteAddr(), reason)
+		}
+	})
+	return c.refused
+}
+
+// earlierDeadline returns set when it is a deadline earlier than bound, and
+// bound otherwise.
+func earlierDeadline(bound, set time.Time) time.Time {
+	if !set.IsZero() && set.Before(bound) {
+		return set
+	}
+	return bound
+}
+
+// recordHeaderLooksLikeHTTP reports whether the first five bytes a client
+// sent begin a plain HTTP request, as net/http decides it.
+func recordHeaderLooksLikeHTTP(header [5]byte) bool {
+	switch string(header[:]) {
+	case "GET /", "HEAD ", "POST ", "PUT /", "OPTIO":
+		return true
+	}
+	return false
+}
+
+func (c *serverConn) Read(b []byte) (int, error) {
+	if err := c.handshake(); err != nil {
+		return 0, err
+	}
+	return c.tls.Read(b)
+}
+
+func (c *serverConn) Write(b []byte) (int, error) {
+	if err := c.handshake(); err != nil {
+		return 0, err
+	}
+	return c.tls.Write(b)
+}
+
+func (c *serverConn) Close() error         { return c.tls.Close() }
+func (c *serverConn) CloseWrite() error    { return c.tls.CloseWrite() }
+func (c *serverConn) LocalAddr() net.Addr  { return c.tls.LocalAddr() }
+func (c *serverConn) RemoteAddr() net.Addr { return c.tls.RemoteAddr() }
+
+// The deadline setters record the deadline and set it on the connection at
+// once, during a handshake too, so that a deadline set to end a blocked
+// read or write does so.
+
+func (c *serverConn) SetDeadline(t time.Time) error {
+	c.deadlines.Lock()
+	defer c.deadlines.Unlock()
+	c.readDeadline, c.writeDeadline = t, t
+	return c.tls.SetDeadline(t)
+}
+
+func (c *serverConn) SetReadDeadline(t time.Time) error {
+	c.deadlines.Lock()
+	defer c.deadlines.Unlock()
+	c.readDeadline = t
+	return c.tls.SetReadDeadline(t)
+}
+
+func (c *serverConn) SetWriteDeadline(t time.Time) error {
+	c.deadlines.Lock()
+	defer c.deadlines.Unlock()
+	c.writeDeadline = t
+	return c.tls.SetWriteDeadline(t)
+}
+
+// connectionKey is the context key under which ConnContext keeps the
+// connection a server accepted. It is unexported, so no code outside this
+// package can put a connection, or anything else, there.
+type connectionKey struct{}
+
+// ConnContext is the ConnContext hook of an http.Server whose handler calls
+// AuthenticateConnection. The server calls it once for each connection it
+// accepts, before the TLS handshake, and every request on that connection
+// carries the context it returns. When c is a connection that NewListener
+// accepted, ConnContext keeps c in the context; otherwise, a *tls.Conn
+// included, it returns ctx unchanged, and requests on c have no caller
+// identity.
+func ConnContext(ctx context.Context, c net.Conn) context.Context {
+	if conn, ok := c.(*serverConn); ok && conn != nil {
+		return context.WithValue(ctx, connectionKey{}, conn)
+	}
+	return ctx
+}
+
+// ConnectionCaller is a caller that AuthenticateConnection read from the TLS
+// connection a server accepted. Its field is unexported and
+// AuthenticateConnection is the only code that makes a non-zero one, so the
+// Go compiler keeps code outside this package from making one from a SPIFFE
+// ID, a string, a Caller, a connection state or a request. The zero
+// ConnectionCaller is no caller: its ID is the zero SPIFFEID.
+type ConnectionCaller struct {
+	caller Caller
+}
+
+// ID returns the caller's SPIFFE ID.
+func (c ConnectionCaller) ID() SPIFFEID {
+	return c.caller.id
+}
+
+// AuthenticateConnection is Authenticate for a server that accepts
+// connections through NewListener and sets ConnContext: it reads the caller
+// from the TLS state of the connection that ConnContext kept in r's context,
+// at the time of the request, and never reads r.TLS. That state is set by
+// the connection's own handshake, and no code outside this package can reach
+// it, so the caller is the identity whose certificate chain the server
+// verified on that connection. A request whose context holds no such
+// connection, or whose connection has not completed its handshake, has no
+// caller identity. The refusals are Authenticate's.
+func (a Authenticator) AuthenticateConnection(w http.ResponseWriter, r *http.Request) (ConnectionCaller, bool) {
+	var state *tls.ConnectionState
+	if conn, ok := r.Context().Value(connectionKey{}).(*serverConn); ok && conn != nil {
+		if current := conn.tls.ConnectionState(); current.HandshakeComplete {
+			state = &current
+		}
+	}
+	caller, ok := a.authenticateState(w, state)
+	if !ok {
+		return ConnectionCaller{}, false
+	}
+	return ConnectionCaller{caller: caller}, true
+}
+
+// authenticateState applies the caller authentication rules to state, the
+// TLS connection state of a request, and writes the refusal when they refuse
+// it (see Authenticate).
+func (a Authenticator) authenticateState(w http.ResponseWriter, state *tls.ConnectionState) (Caller, bool) {
 	if a.bootstrapIssuerCommonName == "" {
 		httpx.WriteText(w, http.StatusUnauthorized, unauthenticatedBody)
 		return Caller{}, false
@@ -225,7 +523,7 @@ func (a Authenticator) Authenticate(w http.ResponseWriter, r *http.Request) (Cal
 	if a.now != nil {
 		now = a.now
 	}
-	caller, err := CallerFromConnectionState(r.TLS, now())
+	caller, err := CallerFromConnectionState(state, now())
 	if err != nil {
 		httpx.WriteText(w, http.StatusUnauthorized, unauthenticatedBody)
 		return Caller{}, false
