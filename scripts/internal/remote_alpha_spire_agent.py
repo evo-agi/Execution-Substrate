@@ -1821,10 +1821,11 @@ def pin_timer_hint(r: Runner) -> str:
     not write or that is not a regular file, a drop-in, a unit systemd loads
     from another directory) and around a helper file it would not copy: the
     hint names that refusal as a fix by hand before pin --apply. pin plans
-    nothing when its files are in place, no reload is pending and the timer
-    is enabled and active, yet systemd can still report a unit as, for
-    example, bad-setting or error: the hint asks for a hand check, since pin
-    --apply would change nothing. Otherwise pin --apply installs the timer."""
+    nothing for the timer when its files are in place, no reload is pending
+    and the timer is enabled and active, yet systemd can still report a unit
+    as, for example, bad-setting or error: the hint asks for a hand check,
+    since pin --apply would change nothing for the timer. Otherwise pin
+    --apply installs the timer."""
     L = r.L
     install = TimerInstall(r, Report("pin", False))
     try:
@@ -1832,7 +1833,7 @@ def pin_timer_hint(r: Runner) -> str:
     except Refusal as exc:
         return f"pin refuses until this is fixed by hand: {exc}; then run sudo {PUBLIC_SCRIPT} pin --apply"
     if not install.needed():
-        return (f"pin --apply would change nothing (its files are in place, no reload is pending and the timer is enabled and active), "
+        return (f"pin --apply would change nothing for the timer (its files are in place, no reload is pending and the timer is enabled and active), "
                 f"so check by hand why systemd reports the unit as above: systemctl status {L.refresh_unit_name}.service {L.refresh_unit_name}.timer")
     return f"run sudo {PUBLIC_SCRIPT} pin --apply"
 

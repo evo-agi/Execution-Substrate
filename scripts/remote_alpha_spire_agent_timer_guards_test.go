@@ -704,10 +704,10 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 	}
 	// status's hint follows pin's timer step in each of its outcomes: where
 	// pin refuses to install the timer, status names pin's own refusal as a
-	// fix by hand before pin --apply; where pin would change nothing, status
-	// asks for a hand check instead; where pin installs it, status offers pin
-	// --apply alone.
-	nothingHint := "; pin --apply would change nothing (its files are in place, no reload is pending and the timer is enabled and active), so check by hand why systemd reports the unit as above: systemctl status " +
+	// fix by hand before pin --apply; where pin would change nothing for the
+	// timer, status asks for a hand check instead; where pin installs it,
+	// status offers pin --apply alone.
+	nothingHint := "; pin --apply would change nothing for the timer (its files are in place, no reload is pending and the timer is enabled and active), so check by hand why systemd reports the unit as above: systemctl status " +
 		spireAgentHelperRefreshUnit + ".service " + spireAgentHelperRefreshUnit + ".timer"
 	for _, c := range []struct {
 		name, refusal string
@@ -758,6 +758,10 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		{"unit_systemd_reports_as_error", "", true, func(t *testing.T, a *spireAgentGuardRoot) {
 			a.units[spireAgentHelperRefreshUnit+".timer"]["LoadState"] = "error"
 		}},
+		{"unit_systemd_reports_as_bad_setting_with_a_stopped_timer", "", false, func(t *testing.T, a *spireAgentGuardRoot) {
+			a.units[spireAgentHelperRefreshUnit+".service"]["LoadState"] = "bad-setting"
+			a.units[spireAgentHelperRefreshUnit+".timer"]["ActiveState"] = "inactive"
+		}},
 	} {
 		t.Run("status_hint_follows_pin_"+c.name, func(t *testing.T) {
 			a := newSPIREAgentGuardRoot(t, python, openssl)
@@ -772,6 +776,16 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 				t.Fatalf("status: %s %s", state, detail)
 			}
 			_, pin := a.run("inspect")
+			// status and pin's inspect only read systemd.
+			if log, err := os.ReadFile(filepath.Join(a.root, "systemd.json.log")); err != nil {
+				t.Fatal(err)
+			} else {
+				for _, call := range strings.Split(strings.TrimSpace(string(log)), "\n") {
+					if !strings.HasPrefix(call, `["show",`) {
+						t.Fatalf("status or pin's inspect ran systemctl %s", call)
+					}
+				}
+			}
 			if c.nothing {
 				if plan, _ := pin["plan"].([]any); pin["ok"] != true || len(plan) != 0 || !strings.HasSuffix(detail, nothingHint) {
 					t.Fatalf("pin changes nothing here, so status should ask for a hand check:\nstatus: %s\npin: %v", detail, pin)
@@ -816,6 +830,15 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 			}
 			if got, err := os.ReadFile(filepath.Join(a.root, "show-count")); err != nil || string(got) != strconv.Itoa(c.failAt) {
 				t.Fatalf("status went on reading systemd after the failed show (count %q, %v)", got, err)
+			}
+			rows := 0
+			for _, row := range doc["checks"].([]any) {
+				if row.(map[string]any)["name"] == "refresh timer" {
+					rows++
+				}
+			}
+			if rows != 1 {
+				t.Fatalf("a systemctl failure in the %s gave %d refresh timer rows, want 1: %v", c.name, rows, doc["checks"])
 			}
 		})
 	}
