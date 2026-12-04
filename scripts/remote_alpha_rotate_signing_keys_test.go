@@ -1280,13 +1280,15 @@ func TestSigningKeyRotationRollbackRefusesABrokenBackup(t *testing.T) {
 // grant that names another key is refused.
 func TestSigningKeyRotationUpdatesWorkloadGrants(t *testing.T) {
 	grants := func(signers ...string) func(map[string]any) {
-		profiles := []string{"static-script/default", "control-plane-normal-shell/v1"}
+		profiles := []string{"static-script/default", "control-plane-normal-shell/v1", "static-script/default"}
+		// A rule's publisher is not always its caller: the rotation must keep each as it is.
+		publishers := []string{"spiffe://execution.internal/operator/local", "spiffe://execution.internal/operator/publisher", "spiffe://execution.internal/operator/other-publisher"}
 		return func(doc map[string]any) {
 			var rules []any
 			for i, signer := range signers {
 				rules = append(rules, map[string]any{
 					"id":                  fmt.Sprintf("rule-%d", i),
-					"publisher_principal": "spiffe://execution.internal/operator/local",
+					"publisher_principal": publishers[i%len(publishers)],
 					"caller_principal":    "spiffe://execution.internal/operator/local",
 					"signer_key_id":       signer,
 					"artifact_type":       "static-script",
@@ -1307,15 +1309,24 @@ func TestSigningKeyRotationUpdatesWorkloadGrants(t *testing.T) {
 	}
 	h := newRotationHost(t)
 	h.edit("es", grants("ags-key-1", "ags-key-1"))
+	beforeRules := h.doc("es")["admission_policy"].(map[string]any)["workload_grants"].(map[string]any)["rules"].([]any)
 	h.apply()
 	agsID := h.doc("ags")["signer"].(map[string]any)["key_id"]
 	rules := h.doc("es")["admission_policy"].(map[string]any)["workload_grants"].(map[string]any)["rules"].([]any)
 	if len(rules) != 2 {
 		t.Fatalf("es.json has %d workload grant rule(s) after apply, want 2", len(rules))
 	}
-	for _, rule := range rules {
+	for i, rule := range rules {
 		if rule.(map[string]any)["signer_key_id"] != agsID {
 			t.Fatalf("grant %v does not name the new AGS key %v", rule, agsID)
+		}
+		want := map[string]any{}
+		for key, value := range beforeRules[i].(map[string]any) {
+			want[key] = value
+		}
+		want["signer_key_id"] = agsID
+		if !reflect.DeepEqual(rule, map[string]any(want)) {
+			t.Fatalf("grant %d after apply = %v, want the grant it was with only its signer key changed: %v", i, rule, want)
 		}
 	}
 	// ES loads the rotated es.json, grants and all (before the rotation it
@@ -1324,13 +1335,22 @@ func TestSigningKeyRotationUpdatesWorkloadGrants(t *testing.T) {
 		t.Fatalf("ES refuses the rotated es.json: %v", err)
 	}
 
-	other := newRotationHost(t)
-	other.edit("es", grants("ags-key-1", "ags-other"))
-	before := other.snapshot()
-	stdout, stderr, code := other.run("apply")
-	report := other.report(stdout, stderr, code)
-	if code != 1 || !strings.Contains(fmt.Sprint(report["problems"]), "rule-1") || !reflect.DeepEqual(other.snapshot(), before) {
-		t.Fatalf("apply on a grant naming another key: exit %d problems %v", code, report["problems"])
+	for _, tc := range []struct {
+		name, rule string
+		signers    []string
+	}{
+		{"the last grant names another key", "rule-1", []string{"ags-key-1", "ags-other"}},
+		{"the first grant names another key", "rule-0", []string{"ags-other", "ags-key-1"}},
+		{"a grant names EGS's key", "rule-1", []string{"ags-key-1", "egs-key-1", "ags-key-1"}},
+	} {
+		other := newRotationHost(t)
+		other.edit("es", grants(tc.signers...))
+		before := other.snapshot()
+		stdout, stderr, code := other.run("apply")
+		report := other.report(stdout, stderr, code)
+		if code != 1 || !strings.Contains(fmt.Sprint(report["problems"]), tc.rule) || !reflect.DeepEqual(other.snapshot(), before) {
+			t.Fatalf("%s: apply exit %d problems %v", tc.name, code, report["problems"])
+		}
 	}
 }
 
