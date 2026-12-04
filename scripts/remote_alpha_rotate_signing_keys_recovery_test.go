@@ -352,7 +352,8 @@ func TestSigningKeyRotationRollbackRefusesABackupOutsideTheRoot(t *testing.T) {
 }
 
 // rollback removes an unfinished backup folder only when root owns it
-// (Sonnet N33, Opus A24).
+// (Sonnet N33, Opus A24), and the refusal leaves every file and folder under
+// the host root as it was (audit 39, A39-1).
 func TestSigningKeyRotationRollbackKeepsAnUnfinishedBackupOfAnotherOwner(t *testing.T) {
 	h := newRotationHost(t)
 	folder := h.path(rotationBackupRoot + "/.incomplete-20261127T000000Z-ags-0000000000000000")
@@ -360,9 +361,32 @@ func TestSigningKeyRotationRollbackKeepsAnUnfinishedBackupOfAnotherOwner(t *test
 		t.Fatal(err)
 	}
 	h.env = []string{fmt.Sprintf("SIGNING_KEY_ROTATION_TEST_ROOT_UID=%d", os.Getuid()+1)}
-	_, stderr, code := h.run("rollback", "--backup-dir", folder)
+	_, stderr, code := h.runChangingNothing("rollback", "--backup-dir", folder)
 	if _, err := os.Lstat(folder); err != nil || code != 1 || !strings.Contains(stderr, "is not a folder root owns") {
 		t.Fatalf("rollback of an unfinished folder another uid owns: exit %d, kept %v\n%s", code, err == nil, stderr)
+	}
+}
+
+// rollback refuses a backup root that root does not own before it reads any
+// backup, and the refusal leaves every file and folder under the host root as
+// it was; once root owns it, the same rollback runs (audit 39, O39-1: no
+// test reached this refusal; apply's own check is in the rotation test).
+func TestSigningKeyRotationRollbackRefusesABackupRootOfAnotherOwner(t *testing.T) {
+	h := newRotationHost(t)
+	backup := h.apply()["backup_dir"].(string)
+	h.env = []string{fmt.Sprintf("SIGNING_KEY_ROTATION_TEST_ROOT_UID=%d", os.Getuid()+1)}
+	before, calls := h.snapshot(), len(h.serviceCalls())
+	stdout, stderr, code := h.runChangingNothing("rollback", "--backup-dir", backup)
+	if code != 1 || !strings.Contains(stderr, "/"+rotationBackupRoot+" must be a folder root owns") {
+		t.Fatalf("rollback with a backup root another uid owns: exit %d\nstdout %s\nstderr %s", code, stdout, stderr)
+	}
+	if !reflect.DeepEqual(h.snapshot(), before) || len(h.serviceCalls()) != calls {
+		t.Fatal("a refused rollback changed something")
+	}
+	h.env = nil
+	stdout, stderr, code = h.run("rollback", "--backup-dir", backup)
+	if r := h.report(stdout, stderr, code); code != 0 || r["result"] != "rolled_back" {
+		t.Fatalf("rollback once root owns the backup root: exit %d result %v\n%s", code, r["result"], stderr)
 	}
 }
 

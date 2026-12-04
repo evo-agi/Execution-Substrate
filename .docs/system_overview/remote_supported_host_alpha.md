@@ -8008,15 +8008,16 @@ backup's copy by hand, and the rollback after it settling the host; a
 damaged backup named by `check` as one a rollback cannot read after a failed
 rollback and after each of those four; `check`, and each refused rollback
 (over a changed config, of a broken backup, of one rolled back already, of a
-folder that is not a backup or not directly under the backup root, or while
-another run holds the lock), leaving every file and folder under the host
-root, backups included, as it was; a backup refused for not being the latest
-rotation's, or for a config changed after its rotation or after it was rolled
-back (a stopped rotation's backup too, once a rollback put it back), with both
-reasons given and every such config named; a second `apply`, a `rollback` and
-`check` while an `apply` holds the lock, and while another process holds it,
-`check` leaving the
-running run's backup alone; the removal of an `.incomplete-` folder refused
+folder that is not a backup or not directly under the backup root, of an
+`.incomplete-` folder another account owns, when another account owns the
+backup root, or while another run holds the lock), leaving every file and
+folder under the host root, backups included, as it was; a backup refused
+for not being the latest rotation's, or for a config changed after its
+rotation or after it was rolled back (a stopped rotation's backup too, once
+a rollback put it back), with both reasons given and every such config
+named; a second `apply`, a `rollback` and `check` while an `apply` holds the
+lock, and while another process holds it, `check` leaving the running run's
+backup alone; the removal of an `.incomplete-` folder refused
 while another run holds the lock; a short wait for a `check` that holds it; a backup that appears
 between `apply`'s reading and its lock, and one whose records cannot be
 read, each named; a time limit that ends
