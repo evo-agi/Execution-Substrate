@@ -2273,6 +2273,7 @@ func TestSigningKeyRotationKeepsOwnersAndGroupsAsRoot(t *testing.T) {
 		if err := os.Chown(root, 1, 0); err != nil {
 			t.Fatal(err)
 		}
+		h.makeUserIdentityLockFile()
 		stdout, stderr, code := h.runChangingNothing("rollback", "--backup-dir", folder)
 		if _, err := os.Lstat(folder); err != nil || code != 1 || !strings.Contains(stderr, "/"+rotationBackupRoot+" must be a folder root owns") {
 			t.Fatalf("rollback of an unfinished folder under a backup root uid 1 owns: exit %d, kept %v\nstdout %s\nstderr %s", code, err == nil, stdout, stderr)
