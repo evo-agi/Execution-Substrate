@@ -1934,6 +1934,15 @@ def take_lock(L: Layout):
     if st.st_uid != os.geteuid() or not stat.S_ISREG(st.st_mode):
         os.close(fd)
         raise Refusal(f"lock file {L.lock_path} is not a regular file owned by this user")
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        # flock needs only a descriptor open for reading, so an account
+        # that can open the file can hold the lock and keep every tool that
+        # takes it out.
+        os.close(fd)
+        raise Refusal(f"lock file {L.lock_path} can be opened by other accounts (mode {stat.S_IMODE(st.st_mode):04o}), "
+                      "and any of them could hold it and keep this helper, the ES upgrade, the signing key rotation "
+                      f"and the recovery reissue out. Once none of them runs (fuser -v {L.lock_path} lists each "
+                      "process that has it open), remove it and run this again: the next run makes it 0600")
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:

@@ -187,6 +187,12 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationSeesTheFilesEachS
 skips-itself execution-substrate/scripts TestSigningKeyRotationRollbackSeesARealMountNamespaceAsRoot
 skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSlashIsTheHostAsRoot
 
+# The test that the user identity lock's holders refuse a lock file of
+# another owner gives the file to another account, which needs root. The
+# macOS runner runs the tests without root, so it skips itself. go.yml runs
+# it as root.
+skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot
+
 # The supported-local renderer's signing key tests source
 # scripts/72_supported_local_setup.sh, which runs on Linux; a Mac runs it in
 # its Lima guest. Both tests skip themselves on any other system. go.yml runs

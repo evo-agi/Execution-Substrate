@@ -1376,6 +1376,16 @@ def take_user_identity_lock():
         os.close(fd)
         raise Refusal(f"the lock file {USER_IDENTITY_LOCK} is not a regular file owned by this user; "
                       "nothing was changed")
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        # flock needs only a descriptor open for reading, so an account
+        # that can open the file can hold the lock and keep every tool that
+        # takes it out.
+        os.close(fd)
+        raise Refusal(f"the lock file {USER_IDENTITY_LOCK} can be opened by other accounts "
+                      f"(mode {stat.S_IMODE(st.st_mode):04o}), and any of them could hold it and keep this rotation, "
+                      "the user identity helper, the ES upgrade and the recovery reissue out; nothing was changed. "
+                      f"Once none of them runs (fuser -v {USER_IDENTITY_LOCK} lists each process that has it open), "
+                      "remove it and run this again: the next run makes it 0600")
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:

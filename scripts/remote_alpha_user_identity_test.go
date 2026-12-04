@@ -33,6 +33,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -45,6 +46,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -1650,6 +1652,7 @@ func TestUserIdentityRefusesAndChangesNothing(t *testing.T) {
 			b.writeConfig("ags", b.agsConfig, b.agsCA, []string{"user/claude"})
 			return []string{"revoke", "--name", "claude", "--apply"}
 		}, 1, "would become empty"},
+		// The refusal names every tool that takes this lock (re-check 18, O18-1).
 		{"lock held by another run", func(t *testing.T, b *userIdentityBox) []string {
 			minted(t, b)
 			fd, err := syscall.Open(b.lock, syscall.O_RDWR|syscall.O_CREAT, 0o600)
@@ -1661,7 +1664,8 @@ func TestUserIdentityRefusesAndChangesNothing(t *testing.T) {
 				t.Fatal(err)
 			}
 			return []string{"allow", "--name", "claude", "--apply"}
-		}, 1, "holds the lock"},
+		}, 1, "another run of this helper, the ES upgrade (scripts/remote_alpha_upgrade_es.sh), the signing key rotation " +
+			"(scripts/remote_alpha_rotate_signing_keys.sh) or the recovery reissue holds the lock"},
 		{"box mode as another user", func(t *testing.T, b *userIdentityBox) []string {
 			fields := b.layoutFields()
 			fields["required_euid"] = os.Geteuid() + 1
@@ -2701,11 +2705,12 @@ func userIdentityLoadESConfig(path string) error {
 
 // TestUserIdentityNetworkGrantFollowsTheRunbook follows "Network access" in
 // step 6 of the runbook. allow adds no workload grant rule, and its plan
-// names the step that adds one. While the runbook's flock command holds the
-// helper's lock, the helper refuses and changes nothing. The runbook's rule,
-// added by hand after allow, loads in ES's own loader and status stays ok;
-// before allow, ES refuses the same rule. revoke removes it, and ES loads
-// what is left.
+// names the step that adds one. The runbook's flock command makes a missing
+// lock file 0600 under root's usual umask, and its lock ends with the shell
+// it opens. While it holds the helper's lock, the helper refuses and changes
+// nothing. The runbook's rule, added by hand after allow, loads in ES's own
+// loader and status stays ok; before allow, ES refuses the same rule. revoke
+// removes it, and ES loads what is left.
 func TestUserIdentityNetworkGrantFollowsTheRunbook(t *testing.T) {
 	requireUserIdentityOpenSSL3(t)
 	const lockPath = "/run/execution-substrate-remote-alpha-user-identity.lock"
@@ -2721,13 +2726,112 @@ func TestUserIdentityNetworkGrantFollowsTheRunbook(t *testing.T) {
 	}
 	var lockLine string
 	for _, line := range strings.Split(step6, "\n") {
-		if line = strings.TrimSpace(line); strings.HasPrefix(line, "flock -n "+lockPath+" ") {
+		if line = strings.TrimSpace(line); strings.Contains(line, "flock ") && strings.Contains(line, " "+lockPath+" ") {
+			if lockLine != "" {
+				t.Fatalf("step 6 of the runbook gives two flock commands for %s", lockPath)
+			}
 			lockLine = line
 		}
 	}
 	if lockLine == "" {
-		t.Fatalf("step 6 of the runbook gives no command that starts with flock -n %s", lockPath)
+		t.Fatalf("step 6 of the runbook gives no flock command for %s", lockPath)
 	}
+	// startLocked runs the runbook's flock command with the lock at path, in
+	// a bash with root's usual umask 022, and returns once the shell it
+	// opens has run its first command. done ends that shell and waits for
+	// the command to end.
+	startLocked := func(path string) (shell io.Writer, done func()) {
+		t.Helper()
+		held := exec.Command("/bin/bash", "-c", "umask 022; "+strings.Replace(lockLine, lockPath, userIdentityShellQuote(path), 1))
+		held.Dir = t.TempDir()
+		held.Env = []string{"PATH=/usr/bin:/bin"}
+		in, err := held.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		held.Stdout, held.Stderr = &out, &out
+		if err := held.Start(); err != nil {
+			t.Fatalf("the runbook's flock command: %v", err)
+		}
+		marker := filepath.Join(held.Dir, "locked")
+		if _, err := fmt.Fprintf(in, "touch %s\n", userIdentityShellQuote(marker)); err != nil {
+			t.Fatal(err)
+		}
+		for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			if _, err := os.Stat(marker); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				in.Close()
+				_ = held.Wait()
+				t.Fatalf("the shell the runbook's flock command opens did not run its first command: %s", out.String())
+			}
+		}
+		return in, func() {
+			t.Helper()
+			in.Close()
+			if err := held.Wait(); err != nil {
+				t.Fatalf("the runbook's flock command: %v: %s", err, out.String())
+			}
+		}
+	}
+	lockHeld := func(path string) bool {
+		t.Helper()
+		fd, err := syscall.Open(path, syscall.O_RDONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer syscall.Close(fd)
+		switch err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); {
+		case err == nil:
+			return false
+		case errors.Is(err, syscall.EWOULDBLOCK):
+			return true
+		default:
+			t.Fatal(err)
+			return false
+		}
+	}
+
+	// /run is emptied at every boot, so the runbook's command may be the
+	// first to make the lock file. It makes it 0600 even under umask 022,
+	// as the tools make it, so no other account can open it and hold the
+	// lock (re-check 18, F18-1). Its lock ends when the shell ends, also
+	// while a process started there in the background goes on.
+	t.Run("the flock command where no lock file exists", func(t *testing.T) {
+		fresh := filepath.Join(t.TempDir(), "run", filepath.Base(lockPath))
+		if err := os.Mkdir(filepath.Dir(fresh), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		shell, done := startLocked(fresh)
+		info, err := os.Lstat(fresh)
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+			t.Fatalf("the lock file the runbook's command made: %v, %v; want a regular file with mode 0600", info, err)
+		}
+		if !lockHeld(fresh) {
+			t.Fatal("the shell the runbook's command opens does not hold the lock")
+		}
+		pidFile := filepath.Join(filepath.Dir(fresh), "background.pid")
+		if _, err := fmt.Fprintf(shell, "sleep 300 </dev/null >/dev/null 2>&1 & echo $! > %s\n", userIdentityShellQuote(pidFile)); err != nil {
+			t.Fatal(err)
+		}
+		var pid int
+		for deadline := time.Now().Add(20 * time.Second); pid == 0; time.Sleep(20 * time.Millisecond) {
+			if text, err := os.ReadFile(pidFile); err == nil && strings.HasSuffix(string(text), "\n") {
+				if pid, err = strconv.Atoi(strings.TrimSpace(string(text))); err != nil {
+					t.Fatal(err)
+				}
+			} else if time.Now().After(deadline) {
+				t.Fatal("the locked shell did not start its background process")
+			}
+		}
+		t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+		done()
+		if lockHeld(fresh) {
+			t.Error("a process the locked shell left running in the background still holds the lock after the shell ended")
+		}
+	})
 	const fence = "```json\n"
 	i := strings.Index(step6, fence)
 	if i < 0 || strings.Count(step6, fence) != 1 {
@@ -2786,42 +2890,14 @@ func TestUserIdentityNetworkGrantFollowsTheRunbook(t *testing.T) {
 
 	// The runbook's flock command, with the fixture's lock path, opens a
 	// shell that holds the lock; the edit is made while it does.
-	held := exec.Command("/bin/bash", "-c", strings.Replace(lockLine, lockPath, userIdentityShellQuote(b.lock), 1))
-	held.Dir = t.TempDir()
-	held.Env = []string{"PATH=/usr/bin:/bin"}
-	shell, err := held.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var heldOut bytes.Buffer
-	held.Stdout, held.Stderr = &heldOut, &heldOut
-	if err := held.Start(); err != nil {
-		t.Fatalf("the runbook's flock command: %v", err)
-	}
-	marker := filepath.Join(held.Dir, "locked")
-	if _, err := fmt.Fprintf(shell, "touch %s\n", userIdentityShellQuote(marker)); err != nil {
-		t.Fatal(err)
-	}
-	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		if _, err := os.Stat(marker); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			shell.Close()
-			_ = held.Wait()
-			t.Fatalf("the shell the runbook's flock command opens did not run its first command: %s", heldOut.String())
-		}
-	}
+	_, done := startLocked(b.lock)
 	snapshot := b.snapshot()
 	if run := b.box("revoke", "--name", "claude", "--apply"); run.result() != "refused" || !strings.Contains(run.message(), "holds the lock") {
 		t.Fatalf("revoke while the runbook's flock command holds the lock: want refused\n%s", run)
 	}
 	requireSameUserIdentitySnapshot(t, snapshot, b.snapshot(), "a revoke refused while the runbook's flock command holds the lock")
 	addRule()
-	shell.Close()
-	if err := held.Wait(); err != nil {
-		t.Fatalf("the runbook's flock command: %v: %s", err, heldOut.String())
-	}
+	done()
 
 	if err := userIdentityLoadESConfig(b.esConfig); err != nil {
 		t.Fatalf("es/config refuses es.json with the runbook's rule after allow: %v", err)

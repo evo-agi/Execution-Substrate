@@ -4872,8 +4872,13 @@ covering entry under either build, and `status` and `--remove-ca` look for
 
 ### Applying, rollback and evidence
 
-Every box mode but `status` takes an exclusive lock and refuses a lock path
-that is not a regular file. `allow` and `revoke` copy the four files
+Every box mode but `status` takes an exclusive lock
+(`/run/execution-substrate-remote-alpha-user-identity.lock`). It refuses a
+lock path that is not a regular file the running user owns, and a lock file
+that gives its group or other accounts any access: `flock` needs only a
+descriptor open for reading, so an account that could open the file could
+hold the lock and keep every tool that takes it out. Each tool that takes
+this lock makes a missing lock file `0600`. `allow` and `revoke` copy the four files
 they may change into
 `/etc/execution-substrate/user-ca/backups/<time>-<mode>-<name>/`, write each
 new file through a same-directory temporary file and a rename with the old
@@ -4985,7 +4990,9 @@ reads as empty. `apply`, `rollback` and `restore` hold the helper's lock
 (`/run/execution-substrate-remote-alpha-user-identity.lock`) from their
 first read of these files to their last write, so no `allow` or `revoke`
 lands in between; while a run of the helper holds it, they refuse and change
-nothing. To roll an ES upgrade back on a box with user identities, revoke
+nothing, and they refuse a lock file the helper refuses (one that is not a
+regular file root owns, or that gives its group or other accounts any
+access). To roll an ES upgrade back on a box with user identities, revoke
 every name, run `revoke --remove-ca`, then roll back; revoked names stay
 revoked, so the identities come back later under new names. A rollback
 restores an older ES build, which refuses the binding at its start, so
@@ -5023,7 +5030,9 @@ affected.
 The box owner adds the rule by hand, in `/etc/execution-substrate/es.json`,
 after `allow` has applied, because ES refuses at startup a rule whose caller
 its allowlist does not admit. Holding the helper's lock with `flock`, so
-that no tool that writes `es.json` runs meanwhile, the owner appends to
+that no tool that writes `es.json` runs meanwhile (under `umask 077`, so a
+lock file `flock` makes after a boot is `0600` too, and with `-o`, so the
+lock ends with the shell it opens), the owner appends to
 `admission_policy.workload_grants.rules` a rule with
 `spiffe://execution.internal/user/<name>` as both `publisher_principal` and
 `caller_principal`, the file's `verification.provenance.key_id` as
@@ -8138,7 +8147,10 @@ their first read of a config: that helper, the ES upgrade and the recovery
 reissue write `ags.json` or `es.json` too and take the same lock. While
 another run holds it, `apply` and `rollback` refuse before they read a
 config or a backup, and change nothing; a second `apply` or `rollback` of
-this rotation is refused on this lock first. `check` does not take it.
+this rotation is refused on this lock first. An `apply` that fails after it
+wrote holds the lock until its own rollback has ended. Like the helper,
+they refuse a lock file that is not a regular file root owns or that gives
+its group or other accounts any access. `check` does not take it.
 
 `rollback --backup-dir <dir>` takes only a folder directly under
 `/var/backups/execution-substrate-signing-keys`, `0700` and root's, with a
@@ -8247,7 +8259,8 @@ running run's backup alone; the removal of an `.incomplete-` folder refused
 while another run holds the lock; a short wait for a `check` that holds it; `apply` and `rollback`
 refused before they read a config or a backup while another process holds the user identity
 helper's lock, exclusive or shared, that lock held at each step of both from just after it is
-taken to their last record and free once they end, a link or a folder at its path refused, and
+taken to their last record and free once they end, also while a failed `apply` rolls itself back,
+a link, a folder, a FIFO or a file its group or other accounts can open at its path refused, and
 the user binding and `user/` allowlist entries kept through `apply`
 (`scripts/remote_alpha_rotate_signing_keys_user_identity_lock_test.go`); a backup that appears
 between `apply`'s reading and its lock, and one whose records cannot be

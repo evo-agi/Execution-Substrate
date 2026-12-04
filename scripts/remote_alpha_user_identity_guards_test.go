@@ -279,6 +279,16 @@ func TestUserIdentityRollbackChecksTheRestoredBytes(t *testing.T) {
 func TestUserIdentityRefusesUnsafeStates(t *testing.T) {
 	requireUserIdentityOpenSSL3(t)
 	minted := func(t *testing.T, b *userIdentityBox) { b.mint("claude") }
+	// lockFileMode leaves the lock file mint's runs made with mode, for allow.
+	lockFileMode := func(setup func(*testing.T, *userIdentityBox), mode os.FileMode) func(*testing.T, *userIdentityBox) []string {
+		return func(t *testing.T, b *userIdentityBox) []string {
+			setup(t, b)
+			if err := os.Chmod(b.lock, mode); err != nil {
+				t.Fatal(err)
+			}
+			return []string{"allow", "--name", "claude", "--apply"}
+		}
+	}
 	allowed := func(t *testing.T, b *userIdentityBox) {
 		b.mint("claude")
 		b.mustOK(b.box("allow", "--name", "claude", "--apply"), "allow")
@@ -369,6 +379,13 @@ func TestUserIdentityRefusesUnsafeStates(t *testing.T) {
 			}
 			return []string{"allow", "--name", "claude", "--apply"}
 		}, 1, "is not a regular file owned by this user"},
+		// flock needs only a descriptor open for reading, so a lock file its
+		// group or other accounts can open lets any of them hold the lock and
+		// keep the helper, the ES upgrade, the rotation and the reissue out
+		// (re-check 18, F18-1). One mode for each kind of access.
+		{"lock file its group and others can read", lockFileMode(minted, 0o644), 1, "can be opened by other accounts (mode 0644)"},
+		{"lock file its group can write", lockFileMode(minted, 0o620), 1, "can be opened by other accounts (mode 0620)"},
+		{"lock file others can write", lockFileMode(minted, 0o602), 1, "can be opened by other accounts (mode 0602)"},
 		{"a case variant of tls.client_ca_file that Go would read", func(t *testing.T, b *userIdentityBox) []string {
 			minted(t, b)
 			editUserIdentityFile(t, b.esConfig, func(s string) string {

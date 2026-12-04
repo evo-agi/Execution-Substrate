@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -58,8 +59,11 @@ func (h *rotationHost) userIdentityLockHeld() bool {
 
 func TestSigningKeyRotationHoldsTheUserIdentityLock(t *testing.T) {
 	const held = "holds /run/execution-substrate-remote-alpha-user-identity.lock; nothing was changed"
-	// The run holding the lock may be another rotation, so the refusal names it too.
-	const holders = "another apply or rollback of this rotation, or a run of the user identity helper"
+	// The run holding the lock may be another rotation or any other tool that
+	// takes it, so the refusal names each (re-check 18, O18-1).
+	const holders = "another apply or rollback of this rotation, or a run of the user identity helper " +
+		"(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh) or of the " +
+		"recovery reissue, " + held
 
 	// While a run of the helper holds the lock, exclusive or shared, apply and
 	// rollback refuse before they read a config or a backup: here ags.json is
@@ -80,7 +84,7 @@ func TestSigningKeyRotationHoldsTheUserIdentityLock(t *testing.T) {
 				before, backups, calls := h.snapshot(), h.backupDirs(), len(h.serviceCalls())
 				for _, args := range [][]string{{"apply"}, {"rollback", "--backup-dir", backup + "-missing"}} {
 					stdout, stderr, code := h.run(args...)
-					if code != 1 || !strings.Contains(stderr, held) || !strings.Contains(stderr, holders) || strings.TrimSpace(stdout) != "" {
+					if code != 1 || !strings.Contains(stderr, holders) || strings.TrimSpace(stdout) != "" {
 						t.Errorf("%v while the helper's lock is held: exit %d\nstdout %s\nstderr %s", args, code, stdout, stderr)
 					}
 				}
@@ -133,6 +137,63 @@ func TestSigningKeyRotationHoldsTheUserIdentityLock(t *testing.T) {
 			if h.userIdentityLockHeld() {
 				t.Errorf("after rollback paused at %s: the user identity helper's lock is still held", point)
 			}
+		}
+	})
+
+	// An apply that fails after it wrote the configs puts the old ones back
+	// itself, without comparing what they hold now, as rollback does. It
+	// holds the lock then too, to the last record it writes, so no allow or
+	// revoke lands between its rollback's read and write of a config; and the
+	// lock is free once it has ended (re-check 18, F18-2). The failure here is
+	// ES's restart, after both configs and the index were written.
+	t.Run("held while a failed apply rolls itself back", func(t *testing.T) {
+		h := newRotationHost(t)
+		for _, point := range []string{"restored-ags.json", "restored-es.json", "restored-index", "write-summary.json"} {
+			h.mark("fail-restart-es-once")
+			stdout, stderr, code := h.runPausedAt(point, func() {
+				if !h.userIdentityLockHeld() {
+					t.Errorf("a failed apply at %s: the user identity helper's lock is free", point)
+				}
+			}, "apply")
+			if r := h.report(stdout, stderr, code); code != 1 || r["result"] != "rolled_back" {
+				t.Fatalf("a failed apply paused at %s: exit %d result %v failure %v\n%s", point, code, r["result"], r["failure"], stderr)
+			}
+			if h.userIdentityLockHeld() {
+				t.Errorf("after a failed apply paused at %s: the user identity helper's lock is still held", point)
+			}
+		}
+	})
+
+	// A lock file that gives its group or other accounts any access is
+	// refused before the lock is taken, and nothing changes: flock needs
+	// only a descriptor open for reading, so an account that can open it
+	// could hold the lock and keep every tool that takes it out (re-check
+	// 18, F18-1). One mode for each kind of access; back at 0600, both run.
+	t.Run("a lock file other accounts can open", func(t *testing.T) {
+		h := newRotationHost(t)
+		backup := h.apply()["backup_dir"].(string)
+		for _, mode := range []os.FileMode{0o644, 0o620, 0o602} {
+			if err := os.Chmod(h.path(rotationUserIdentityLock), mode); err != nil {
+				t.Fatal(err)
+			}
+			want := fmt.Sprintf("the lock file /run/execution-substrate-remote-alpha-user-identity.lock can be opened by other accounts (mode %04o)", mode)
+			before, backups, calls := h.snapshot(), h.backupDirs(), len(h.serviceCalls())
+			for _, args := range [][]string{{"apply"}, {"rollback", "--backup-dir", backup}} {
+				stdout, stderr, code := h.run(args...)
+				if code != 1 || !strings.Contains(stderr, want) || !strings.Contains(stderr, "nothing was changed") || strings.TrimSpace(stdout) != "" {
+					t.Errorf("%v with the lock file at %04o: exit %d\nstdout %s\nstderr %s", args, mode, code, stdout, stderr)
+				}
+			}
+			if !reflect.DeepEqual(h.snapshot(), before) || !reflect.DeepEqual(h.backupDirs(), backups) || len(h.serviceCalls()) != calls {
+				t.Errorf("a run refused on a lock file at %04o changed something", mode)
+			}
+		}
+		if err := os.Chmod(h.path(rotationUserIdentityLock), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, code := h.run("rollback", "--backup-dir", backup)
+		if r := h.report(stdout, stderr, code); code != 0 || r["result"] != "rolled_back" {
+			t.Fatalf("rollback with the lock file back at 0600: exit %d result %v\n%s", code, r["result"], stderr)
 		}
 	})
 
