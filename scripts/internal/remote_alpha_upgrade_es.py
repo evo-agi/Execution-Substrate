@@ -656,8 +656,10 @@ def take_user_identity_lock():
     except BlockingIOError:
         os.close(fd)
         raise Refusal(f"a run of the user identity helper (scripts/remote_alpha_user_identity.sh), of the signing key "
-                      f"rotation (scripts/remote_alpha_rotate_signing_keys.sh) or of the recovery reissue holds "
-                      f"{USER_IDENTITY_LOCK}; nothing was changed. Run this again once it has finished")
+                      f"rotation (scripts/remote_alpha_rotate_signing_keys.sh) or of the recovery reissue, or a shell "
+                      f"opened at step 6 of the user identity runbook (Network access), holds {USER_IDENTITY_LOCK}; "
+                      f"nothing was changed. Run this again once it has finished (fuser -v {USER_IDENTITY_LOCK} lists "
+                      "each process that has it open)")
     return fd
 
 

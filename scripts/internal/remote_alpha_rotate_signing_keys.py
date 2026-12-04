@@ -1390,10 +1390,11 @@ def take_user_identity_lock():
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         os.close(fd)
-        raise Refusal(f"another apply or rollback of this rotation, or a run of the user identity helper "
+        raise Refusal(f"another apply or rollback of this rotation, a run of the user identity helper "
                       f"(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh) "
-                      f"or of the recovery reissue, holds {USER_IDENTITY_LOCK}; nothing was changed. Run this again "
-                      "once it has finished") from None
+                      f"or of the recovery reissue, or a shell opened at step 6 of the user identity runbook (Network "
+                      f"access), holds {USER_IDENTITY_LOCK}; nothing was changed. Run this again once it has finished "
+                      f"(fuser -v {USER_IDENTITY_LOCK} lists each process that has it open)") from None
     except OSError as exc:
         os.close(fd)
         raise Refusal(f"cannot lock {USER_IDENTITY_LOCK}: {exc.strerror}; nothing was changed") from None

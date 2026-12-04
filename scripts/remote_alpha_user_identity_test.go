@@ -1652,7 +1652,9 @@ func TestUserIdentityRefusesAndChangesNothing(t *testing.T) {
 			b.writeConfig("ags", b.agsConfig, b.agsCA, []string{"user/claude"})
 			return []string{"revoke", "--name", "claude", "--apply"}
 		}, 1, "would become empty"},
-		// The refusal names every tool that takes this lock (re-check 18, O18-1).
+		// The refusal names every tool that takes this lock and the runbook's
+		// hand edit, and how to find the holder; {lock} stands for the box's
+		// lock path (re-check 18, O18-1; AR #29 audit, N29-1).
 		{"lock held by another run", func(t *testing.T, b *userIdentityBox) []string {
 			minted(t, b)
 			fd, err := syscall.Open(b.lock, syscall.O_RDWR|syscall.O_CREAT, 0o600)
@@ -1665,7 +1667,9 @@ func TestUserIdentityRefusesAndChangesNothing(t *testing.T) {
 			}
 			return []string{"allow", "--name", "claude", "--apply"}
 		}, 1, "another run of this helper, the ES upgrade (scripts/remote_alpha_upgrade_es.sh), the signing key rotation " +
-			"(scripts/remote_alpha_rotate_signing_keys.sh) or the recovery reissue holds the lock"},
+			"(scripts/remote_alpha_rotate_signing_keys.sh) or the recovery reissue, or a shell opened at step 6 of the " +
+			"user identity runbook (Network access), holds the lock; run this again once it has finished (fuser -v " +
+			"{lock} lists each process that has it open)"},
 		{"box mode as another user", func(t *testing.T, b *userIdentityBox) []string {
 			fields := b.layoutFields()
 			fields["required_euid"] = os.Geteuid() + 1
@@ -1724,8 +1728,8 @@ func TestUserIdentityRefusesAndChangesNothing(t *testing.T) {
 			if run.code != tc.code {
 				t.Fatalf("want exit %d\n%s", tc.code, run)
 			}
-			if tc.want != "" && (run.doc == nil || run.result() != "refused" || !strings.Contains(run.message(), tc.want)) {
-				t.Fatalf("want refused with %q\n%s", tc.want, run)
+			if want := strings.ReplaceAll(tc.want, "{lock}", b.lock); want != "" && (run.doc == nil || run.result() != "refused" || !strings.Contains(run.message(), want)) {
+				t.Fatalf("want refused with %q\n%s", want, run)
 			}
 			requireSameUserIdentitySnapshot(t, before, b.snapshot(), "a refused run")
 			if r := b.restarts(); len(r) != 0 {
@@ -2736,6 +2740,14 @@ func TestUserIdentityNetworkGrantFollowsTheRunbook(t *testing.T) {
 	if lockLine == "" {
 		t.Fatalf("step 6 of the runbook gives no flock command for %s", lockPath)
 	}
+	// The command whole: -n so that it returns at once while a tool holds
+	// the lock (re-check 19, F19-2), -o so that a process its shell leaves
+	// in the background does not keep the lock, umask 077 so that a lock
+	// file it makes is 0600, and the parentheses so that exec replaces a
+	// subshell, not the owner's own shell. The subtests below run it.
+	if want := "(umask 077 && exec flock -n -o " + lockPath + " bash)"; lockLine != want {
+		t.Fatalf("step 6 of the runbook gives the flock command %q, want %q", lockLine, want)
+	}
 	// startLocked runs the runbook's flock command with the lock at path, in
 	// a bash with root's usual umask 022, and returns once the shell it
 	// opens has run its first command. done ends that shell and waits for
@@ -2830,6 +2842,44 @@ func TestUserIdentityNetworkGrantFollowsTheRunbook(t *testing.T) {
 		done()
 		if lockHeld(fresh) {
 			t.Error("a process the locked shell left running in the background still holds the lock after the shell ended")
+		}
+	})
+	// While another run holds the lock, the command returns at once with
+	// exit status 1 and opens no shell, as step 6 says: a flock without -n
+	// would wait for that run to end (re-check 19, F19-2).
+	t.Run("the flock command while another run holds the lock", func(t *testing.T) {
+		dir := t.TempDir()
+		lock := filepath.Join(dir, filepath.Base(lockPath))
+		fd, err := syscall.Open(lock, syscall.O_RDWR|syscall.O_CREAT, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer syscall.Close(fd)
+		if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			t.Fatal(err)
+		}
+		marker := filepath.Join(dir, "shell-ran")
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "/bin/bash", "-c", "umask 022; "+strings.Replace(lockLine, lockPath, userIdentityShellQuote(lock), 1))
+		cmd.Dir = dir
+		cmd.Env = []string{"PATH=/usr/bin:/bin"}
+		cmd.Stdin = strings.NewReader("touch " + userIdentityShellQuote(marker) + "\n")
+		// On a timeout, end the whole process group: the subshell that runs
+		// flock would otherwise keep waiting, and keep the pipes open.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+		cmd.WaitDelay = 2 * time.Second
+		out, err := cmd.CombinedOutput()
+		if ctx.Err() != nil {
+			t.Fatal("the runbook's flock command waited for the lock another run holds, where step 6 says it returns at once with exit status 1")
+		}
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+			t.Fatalf("the runbook's flock command while another run holds the lock: %v, output %q; want exit status 1", err, out)
+		}
+		if _, err := os.Lstat(marker); err == nil {
+			t.Fatal("the runbook's flock command opened its shell while another run held the lock")
 		}
 	})
 	const fence = "```json\n"

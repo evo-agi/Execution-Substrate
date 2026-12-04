@@ -4875,10 +4875,15 @@ covering entry under either build, and `status` and `--remove-ca` look for
 Every box mode but `status` takes an exclusive lock
 (`/run/execution-substrate-remote-alpha-user-identity.lock`). It refuses a
 lock path that is not a regular file the running user owns, and a lock file
-that gives its group or other accounts any access: `flock` needs only a
+that gives its group or other accounts any access (an ACL entry for another
+account shows in the group bits and counts): `flock` needs only a
 descriptor open for reading, so an account that could open the file could
-hold the lock and keep every tool that takes it out. Each tool that takes
-this lock makes a missing lock file `0600`. `allow` and `revoke` copy the four files
+hold the lock and keep every tool that takes it out. It decides this before
+it takes the lock, so a loose file another process holds is refused for its
+mode. Each tool that takes this lock makes a missing lock file `0600`. While
+another run holds the lock, the refusal of each tool names every other tool
+that takes it and a locked shell from step 6 of the user identity runbook,
+and points to `fuser -v` to find the holder. `allow` and `revoke` copy the four files
 they may change into
 `/etc/execution-substrate/user-ca/backups/<time>-<mode>-<name>/`, write each
 new file through a same-directory temporary file and a rename with the old
@@ -8412,7 +8417,9 @@ while another run holds the lock; a short wait for a `check` that holds it; `app
 refused before they read a config or a backup while another process holds the user identity
 helper's lock, exclusive or shared, that lock held at each step of both from just after it is
 taken to their last record and free once they end, also while a failed `apply` rolls itself back,
-a link, a folder, a FIFO or a file its group or other accounts can open at its path refused, and
+a link, a folder, a FIFO or a file its group or other accounts can open at its path refused (each
+group and other bit on its own, an ACL entry for another account, and such a file another process
+holds, each with the whole refusal), and
 the user binding and `user/` allowlist entries kept through `apply`
 (`scripts/remote_alpha_rotate_signing_keys_user_identity_lock_test.go`); a backup that appears
 between `apply`'s reading and its lock, and one whose records cannot be

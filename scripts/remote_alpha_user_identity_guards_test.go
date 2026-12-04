@@ -289,6 +289,14 @@ func TestUserIdentityRefusesUnsafeStates(t *testing.T) {
 			return []string{"allow", "--name", "claude", "--apply"}
 		}
 	}
+	// lockModeRefusal is the whole refusal of a lock file at mode; {lock}
+	// stands for the box's lock path (re-check 19, N19-1).
+	lockModeRefusal := func(mode os.FileMode) string {
+		return fmt.Sprintf("lock file {lock} can be opened by other accounts (mode %04o), and any of them could hold "+
+			"it and keep this helper, the ES upgrade, the signing key rotation and the recovery reissue out. Once none "+
+			"of them runs (fuser -v {lock} lists each process that has it open), remove it and run this again: the "+
+			"next run makes it 0600", mode)
+	}
 	allowed := func(t *testing.T, b *userIdentityBox) {
 		b.mint("claude")
 		b.mustOK(b.box("allow", "--name", "claude", "--apply"), "allow")
@@ -382,10 +390,40 @@ func TestUserIdentityRefusesUnsafeStates(t *testing.T) {
 		// flock needs only a descriptor open for reading, so a lock file its
 		// group or other accounts can open lets any of them hold the lock and
 		// keep the helper, the ES upgrade, the rotation and the reissue out
-		// (re-check 18, F18-1). One mode for each kind of access.
-		{"lock file its group and others can read", lockFileMode(minted, 0o644), 1, "can be opened by other accounts (mode 0644)"},
-		{"lock file its group can write", lockFileMode(minted, 0o620), 1, "can be opened by other accounts (mode 0620)"},
-		{"lock file others can write", lockFileMode(minted, 0o602), 1, "can be opened by other accounts (mode 0602)"},
+		// (re-check 18, F18-1). Each mode bit on its own, both read bits, an
+		// ACL entry for another account (re-check 19, S19-1), and a loose
+		// file another process holds: that run is refused for the mode, not
+		// sent to wait for a holder (F19-1).
+		{"lock file its group can read", lockFileMode(minted, 0o640), 1, lockModeRefusal(0o640)},
+		{"lock file others can read", lockFileMode(minted, 0o604), 1, lockModeRefusal(0o604)},
+		{"lock file its group can write", lockFileMode(minted, 0o620), 1, lockModeRefusal(0o620)},
+		{"lock file others can write", lockFileMode(minted, 0o602), 1, lockModeRefusal(0o602)},
+		{"lock file its group and others can read", lockFileMode(minted, 0o644), 1, lockModeRefusal(0o644)},
+		{"lock file with an ACL entry for another account", func(t *testing.T, b *userIdentityBox) []string {
+			minted(t, b)
+			if err := os.WriteFile(b.lock, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if !giveLockFileAReadACL(t, b.lock) {
+				t.Fatal("no POSIX ACLs here")
+			}
+			return []string{"allow", "--name", "claude", "--apply"}
+		}, 1, lockModeRefusal(0o640)},
+		{"lock file others can read, held by another process", func(t *testing.T, b *userIdentityBox) []string {
+			minted(t, b)
+			fd, err := syscall.Open(b.lock, syscall.O_RDWR|syscall.O_CREAT, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { syscall.Close(fd) })
+			if err := os.Chmod(b.lock, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := syscall.Flock(fd, syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+				t.Fatal(err)
+			}
+			return []string{"allow", "--name", "claude", "--apply"}
+		}, 1, lockModeRefusal(0o644)},
 		{"a case variant of tls.client_ca_file that Go would read", func(t *testing.T, b *userIdentityBox) []string {
 			minted(t, b)
 			editUserIdentityFile(t, b.esConfig, func(s string) string {
@@ -600,8 +638,8 @@ func TestUserIdentityRefusesUnsafeStates(t *testing.T) {
 			if run.code != tc.code {
 				t.Fatalf("want exit %d\n%s", tc.code, run)
 			}
-			if tc.want != "" && (run.result() != "refused" || !strings.Contains(run.message(), tc.want)) {
-				t.Fatalf("want refused with %q\n%s", tc.want, run)
+			if want := strings.ReplaceAll(tc.want, "{lock}", b.lock); want != "" && (run.result() != "refused" || !strings.Contains(run.message(), want)) {
+				t.Fatalf("want refused with %q\n%s", want, run)
 			}
 			if strings.Contains(run.stderr, "Traceback") {
 				t.Fatalf("the run ended in a traceback\n%s", run)

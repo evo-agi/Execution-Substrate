@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -20,6 +22,41 @@ import (
 // for their whole run, from before their first read of a config.
 
 const rotationUserIdentityLock = "run/execution-substrate-remote-alpha-user-identity.lock"
+
+// giveLockFileAReadACL gives the 0600 file at path a POSIX ACL entry that
+// lets the account 65534 (nobody) read it, as setfacl -m u:nobody:r would,
+// and requires its mode to read 0640 then: the group bits show the ACL's
+// mask, so the tools' mode check sees the entry. It writes the kernel's ACL
+// attribute directly (version 2, then each entry's tag, permission bits and
+// ID, little-endian), so the acl package is not needed. It reports false,
+// and changes nothing, where there are no POSIX ACLs (macOS).
+func giveLockFileAReadACL(t *testing.T, path string) bool {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	const script = `import os, struct, sys
+none = 0xffffffff
+entries = [(0x01, 6, none), (0x02, 4, 65534), (0x04, 0, none), (0x10, 4, none), (0x20, 0, none)]
+os.setxattr(sys.argv[1], "system.posix_acl_access", struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *e) for e in entries))
+`
+	if out, err := exec.Command("python3", "-I", "-c", script, path).CombinedOutput(); err != nil {
+		t.Fatalf("giving %s an ACL entry for uid 65534: %v\n%s", path, err, out)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o640 {
+		t.Fatalf("%s with an ACL entry for uid 65534 has mode %04o, want 0640", path, info.Mode().Perm())
+	}
+	return true
+}
+
+// lockFileModes are the modes the tools' lock file tests try: each read and
+// write bit of the group and of other accounts on its own, and both read
+// bits together (re-check 18, F18-1; re-check 19, S19-1).
+var lockFileModes = []os.FileMode{0o640, 0o604, 0o620, 0o602, 0o644}
 
 // holdUserIdentityLock takes the user identity helper's lock as another
 // process would (how: syscall.LOCK_EX or syscall.LOCK_SH) until the test
@@ -59,11 +96,14 @@ func (h *rotationHost) userIdentityLockHeld() bool {
 
 func TestSigningKeyRotationHoldsTheUserIdentityLock(t *testing.T) {
 	const held = "holds /run/execution-substrate-remote-alpha-user-identity.lock; nothing was changed"
-	// The run holding the lock may be another rotation or any other tool that
-	// takes it, so the refusal names each (re-check 18, O18-1).
-	const holders = "another apply or rollback of this rotation, or a run of the user identity helper " +
+	// The run holding the lock may be another rotation, any other tool that
+	// takes it or the runbook's hand edit, so the refusal names each, and
+	// how to find it (re-check 18, O18-1; AR #29 audit, N29-1).
+	const holders = "another apply or rollback of this rotation, a run of the user identity helper " +
 		"(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh) or of the " +
-		"recovery reissue, " + held
+		"recovery reissue, or a shell opened at step 6 of the user identity runbook (Network access), " + held +
+		". Run this again once it has finished (fuser -v /run/execution-substrate-remote-alpha-user-identity.lock " +
+		"lists each process that has it open)"
 
 	// While a run of the helper holds the lock, exclusive or shared, apply and
 	// rollback refuse before they read a config or a backup: here ags.json is
@@ -168,27 +208,57 @@ func TestSigningKeyRotationHoldsTheUserIdentityLock(t *testing.T) {
 	// refused before the lock is taken, and nothing changes: flock needs
 	// only a descriptor open for reading, so an account that can open it
 	// could hold the lock and keep every tool that takes it out (re-check
-	// 18, F18-1). One mode for each kind of access; back at 0600, both run.
+	// 18, F18-1). Each mode bit on its own, an ACL entry for another
+	// account, and a loose file another process holds: that run is refused
+	// for the mode, not sent to wait for a holder (re-check 19, F19-1). The
+	// refusal is matched whole (N19-1). Back at 0600, both run.
 	t.Run("a lock file other accounts can open", func(t *testing.T) {
 		h := newRotationHost(t)
 		backup := h.apply()["backup_dir"].(string)
-		for _, mode := range []os.FileMode{0o644, 0o620, 0o602} {
-			if err := os.Chmod(h.path(rotationUserIdentityLock), mode); err != nil {
-				t.Fatal(err)
-			}
-			want := fmt.Sprintf("the lock file /run/execution-substrate-remote-alpha-user-identity.lock can be opened by other accounts (mode %04o)", mode)
+		lock := h.path(rotationUserIdentityLock)
+		refused := func(what string, mode os.FileMode) {
+			t.Helper()
+			want := fmt.Sprintf("the lock file %[1]s can be opened by other accounts (mode %04[2]o), and any of them could "+
+				"hold it and keep this rotation, the user identity helper, the ES upgrade and the recovery reissue out; "+
+				"nothing was changed. Once none of them runs (fuser -v %[1]s lists each process that has it open), "+
+				"remove it and run this again: the next run makes it 0600",
+				"/run/execution-substrate-remote-alpha-user-identity.lock", mode)
 			before, backups, calls := h.snapshot(), h.backupDirs(), len(h.serviceCalls())
 			for _, args := range [][]string{{"apply"}, {"rollback", "--backup-dir", backup}} {
 				stdout, stderr, code := h.run(args...)
-				if code != 1 || !strings.Contains(stderr, want) || !strings.Contains(stderr, "nothing was changed") || strings.TrimSpace(stdout) != "" {
-					t.Errorf("%v with the lock file at %04o: exit %d\nstdout %s\nstderr %s", args, mode, code, stdout, stderr)
+				if code != 1 || !strings.Contains(stderr, want) || strings.TrimSpace(stdout) != "" {
+					t.Errorf("%v with the lock file %s: exit %d\nstdout %s\nstderr %s\nwant %s", args, what, code, stdout, stderr, want)
 				}
 			}
 			if !reflect.DeepEqual(h.snapshot(), before) || !reflect.DeepEqual(h.backupDirs(), backups) || len(h.serviceCalls()) != calls {
-				t.Errorf("a run refused on a lock file at %04o changed something", mode)
+				t.Errorf("a run refused on the lock file %s changed something", what)
 			}
 		}
-		if err := os.Chmod(h.path(rotationUserIdentityLock), 0o600); err != nil {
+		for _, mode := range lockFileModes {
+			if err := os.Chmod(lock, mode); err != nil {
+				t.Fatal(err)
+			}
+			refused(fmt.Sprintf("at %04o", mode), mode)
+		}
+		if err := os.Chmod(lock, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if giveLockFileAReadACL(t, lock) {
+			refused("with an ACL entry for uid 65534", 0o640)
+			if err := os.Remove(lock); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(lock, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Chmod(lock, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		release := h.holdUserIdentityLock(syscall.LOCK_SH)
+		refused("at 0644 while another process holds it", 0o644)
+		release()
+		if err := os.Chmod(lock, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		stdout, stderr, code := h.run("rollback", "--backup-dir", backup)

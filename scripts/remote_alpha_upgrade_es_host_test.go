@@ -3062,9 +3062,13 @@ func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
 		}
 		hold := func(t *testing.T, h *upgradeHost) { t.Helper(); holdAs(t, h, syscall.LOCK_EX) }
 		const held = "holds /run/execution-substrate-remote-alpha-user-identity.lock; nothing was changed"
-		// The refusal names every other tool that takes this lock (re-check 18, O18-1).
+		// The refusal names every other tool that takes this lock and the
+		// runbook's hand edit, and how to find the holder (re-check 18,
+		// O18-1; AR #29 audit, N29-1).
 		const heldBy = "a run of the user identity helper (scripts/remote_alpha_user_identity.sh), of the signing key " +
-			"rotation (scripts/remote_alpha_rotate_signing_keys.sh) or of the recovery reissue " + held
+			"rotation (scripts/remote_alpha_rotate_signing_keys.sh) or of the recovery reissue, or a shell opened at " +
+			"step 6 of the user identity runbook (Network access), " + held + ". Run this again once it has finished " +
+			"(fuser -v /run/execution-substrate-remote-alpha-user-identity.lock lists each process that has it open)"
 		// The lock comes before the guard's first read (re-check 14, R14-1):
 		// on a host whose backup the guard refuses, a held lock is what the
 		// refusal names.
@@ -3164,18 +3168,43 @@ func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
 		// refused before the lock is taken, and nothing changes: flock needs
 		// only a descriptor open for reading, so an account that can open it
 		// could hold the lock and keep every tool that takes it out (re-check
-		// 18, F18-1). One mode for each kind of access.
+		// 18, F18-1). Each mode bit on its own, an ACL entry for another
+		// account, and a loose file another process holds: that run is
+		// refused for the mode, not sent to wait for a holder (re-check 19,
+		// F19-1). The refusal is matched whole (N19-1).
+		modeRefusal := func(mode os.FileMode) string {
+			return fmt.Sprintf("the lock file %[1]s can be opened by other accounts (mode %04[2]o), and any of them "+
+				"could hold it and keep the ES upgrade, the user identity helper, the signing key rotation and the "+
+				"recovery reissue out; nothing was changed. Once none of them runs (fuser -v %[1]s lists each process "+
+				"that has it open), remove it and run this again: the next run makes it 0600", helperLock[1], mode)
+		}
 		t.Run("a lock file other accounts can open", func(t *testing.T) {
 			h, backupDir := applied(t)
 			lock := h.path(strings.TrimPrefix(helperLock[1], "/"))
-			for _, mode := range []os.FileMode{0o644, 0o620, 0o602} {
+			for _, mode := range lockFileModes {
 				if err := os.Chmod(lock, mode); err != nil {
 					t.Fatal(err)
 				}
-				want := fmt.Sprintf("the lock file %s can be opened by other accounts (mode %04o)", helperLock[1], mode)
-				restoreRefused(t, h, []string{"rollback", "--backup-dir", backupDir}, want)
-				restoreRefused(t, h, []string{"restore", "--backup-dir", backupDir}, want)
+				restoreRefused(t, h, []string{"rollback", "--backup-dir", backupDir}, modeRefusal(mode))
+				restoreRefused(t, h, []string{"restore", "--backup-dir", backupDir}, modeRefusal(mode))
 			}
+			if err := os.Chmod(lock, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if giveLockFileAReadACL(t, lock) {
+				restoreRefused(t, h, []string{"rollback", "--backup-dir", backupDir}, modeRefusal(0o640))
+				if err := os.Remove(lock); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(lock, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Chmod(lock, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			holdAs(t, h, syscall.LOCK_SH)
+			restoreRefused(t, h, []string{"rollback", "--backup-dir", backupDir}, modeRefusal(0o644))
 			fresh := newUpgradeHost(t, helper)
 			lock = fresh.path(strings.TrimPrefix(helperLock[1], "/"))
 			if err := os.WriteFile(lock, nil, 0o600); err != nil {
@@ -3184,7 +3213,7 @@ func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
 			if err := os.Chmod(lock, 0o644); err != nil {
 				t.Fatal(err)
 			}
-			restoreRefused(t, fresh, []string{"apply", "--payload", fresh.payload, "--commit", fresh.commit}, "can be opened by other accounts (mode 0644)")
+			restoreRefused(t, fresh, []string{"apply", "--payload", fresh.payload, "--commit", fresh.commit}, modeRefusal(0o644))
 			if dirs := backupDirs(t, fresh); len(dirs) != 0 {
 				t.Fatalf("apply refused for the lock file left backups: %v", dirs)
 			}

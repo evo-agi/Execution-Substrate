@@ -1948,8 +1948,9 @@ def take_lock(L: Layout):
     except BlockingIOError:
         os.close(fd)
         raise Refusal("another run of this helper, the ES upgrade (scripts/remote_alpha_upgrade_es.sh), the signing key "
-                      "rotation (scripts/remote_alpha_rotate_signing_keys.sh) or the recovery reissue holds the lock; "
-                      "run this again once it has finished") from None
+                      "rotation (scripts/remote_alpha_rotate_signing_keys.sh) or the recovery reissue, or a shell opened "
+                      "at step 6 of the user identity runbook (Network access), holds the lock; run this again once it "
+                      f"has finished (fuser -v {L.lock_path} lists each process that has it open)") from None
     return fd
 
 
