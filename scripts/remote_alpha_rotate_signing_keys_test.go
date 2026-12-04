@@ -1156,7 +1156,7 @@ func TestSigningKeyRotationRollbackCommand(t *testing.T) {
 		t.Fatal("rollback wrote no record into the backup")
 	}
 	h.requireReady()
-	if _, _, code := h.run("rollback", "--backup-dir", h.path("var/backups")); code != 1 {
+	if _, _, code := h.runChangingNothing("rollback", "--backup-dir", h.path("var/backups")); code != 1 {
 		t.Fatalf("rollback of a folder that is not a backup exited %d, want 1", code)
 	}
 }
@@ -2257,6 +2257,27 @@ func TestSigningKeyRotationKeepsOwnersAndGroupsAsRoot(t *testing.T) {
 			}
 		})
 	}
+	// The rollback of an unfinished backup folder root owns is refused as
+	// well when another account owns the backup root, before it removes
+	// anything, and changes nothing under the host root (check 41, R41-1).
+	t.Run("a rollback of an unfinished folder under a backup root another uid owns", func(t *testing.T) {
+		h := setup(t)
+		root := h.path(rotationBackupRoot)
+		if err := os.Mkdir(root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		folder := root + "/.incomplete-20261127T000000Z-ags-0000000000000000"
+		if err := os.Mkdir(folder, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chown(root, 1, 0); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, code := h.runChangingNothing("rollback", "--backup-dir", folder)
+		if _, err := os.Lstat(folder); err != nil || code != 1 || !strings.Contains(stderr, "/"+rotationBackupRoot+" must be a folder root owns") {
+			t.Fatalf("rollback of an unfinished folder under a backup root uid 1 owns: exit %d, kept %v\nstdout %s\nstderr %s", code, err == nil, stdout, stderr)
+		}
+	})
 }
 
 // TestSigningKeyRotationKnowsEveryKeyField ties the rotation's lists of

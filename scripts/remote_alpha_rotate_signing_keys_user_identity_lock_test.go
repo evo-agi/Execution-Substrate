@@ -60,6 +60,19 @@ os.setxattr(sys.argv[1], "system.posix_acl_access", struct.pack("<I", 2) + b"".j
 // bits together (re-check 18, F18-1; re-check 19, S19-1).
 var lockFileModes = []os.FileMode{0o640, 0o604, 0o620, 0o602, 0o644}
 
+// makeUserIdentityLockFile makes the user identity helper's lock file, 0600,
+// as the first tool since boot that takes the lock would. apply and rollback
+// take that lock before anything else, so on a host without the file a
+// rollback refused later makes it; tests that require a refused rollback to
+// change nothing under the host root make it first, as a box that has run
+// any of those tools has it.
+func (h *rotationHost) makeUserIdentityLockFile() {
+	h.t.Helper()
+	if err := os.WriteFile(h.path(rotationUserIdentityLock), nil, 0o600); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
 // holdUserIdentityLock takes the user identity helper's lock as another
 // process would (how: syscall.LOCK_EX or syscall.LOCK_SH) until the test
 // releases it.
