@@ -556,9 +556,12 @@ func TestRemoteAlphaSPIREAgentRootParsesNoSPIREData(t *testing.T) {
 }
 
 // The driver of TestRemoteAlphaSPIREAgentOwnerRootChecksIsTheOpenedFilesNotThePathsOwner.
-// With an owner uid of 0 or more it replaces read_regular_file by a wrapper
-// that returns the real bytes of agent-data.json with the descriptor's stat
-// changed to that owner; with -1 it changes nothing. It prints what
+// With an owner uid of 0 or more it wraps os.open, os.fstat and os.close:
+// it notes the first descriptor opened for agent-data.json, reports that
+// owner in the fstat of exactly that descriptor, and forgets it once it is
+// closed, so a later descriptor that reuses the number is not mistaken for
+// it. Any stat taken by path, in read_regular_file or after it, still sees
+// the test user's file. With -1 it changes nothing. It prints what
 // read_local_agent makes of it and the owner of the file at the path.
 const spireAgentOpenedFileOwnerDriver = `import importlib.util, json, os, sys
 spec = importlib.util.spec_from_file_location("ra_opened_file_owner", sys.argv[1])
@@ -569,16 +572,28 @@ root, other_uid = sys.argv[2], int(sys.argv[3])
 cfg = json.load(open(os.path.join(root, "layout.json")))
 L = mod.Layout(**{k: tuple(v) if isinstance(v, list) else v for k, v in cfg.items()})
 r = mod.Runner(L, mod.Report("status", True))
-real = mod.read_regular_file
-def read_a_file_another_account_owns(path, *args, **kwargs):
-    got = real(path, *args, **kwargs)
-    if got is None or os.path.basename(path) != "agent-data.json":
-        return got
-    fields = list(got[1][:10])
-    fields[4] = other_uid
-    return got[0], os.stat_result(fields)
+opened = []
+real_open, real_fstat, real_close = os.open, os.fstat, os.close
+def open_noting_agent_data(path, *args, **kwargs):
+    fd = real_open(path, *args, **kwargs)
+    if os.path.basename(os.fspath(path)) == "agent-data.json" and not opened:
+        opened.append(fd)
+    return fd
+def fstat_naming_another_owner(fd):
+    st = real_fstat(fd)
+    if opened and fd == opened[0]:
+        fields = list(st[:10])
+        fields[4] = other_uid
+        return os.stat_result(fields)
+    return st
+def close_forgetting_the_opened_fd(fd):
+    if opened and fd == opened[0]:
+        opened[0] = -1
+    real_close(fd)
 if other_uid >= 0:
-    mod.read_regular_file = read_a_file_another_account_owns
+    os.open = open_noting_agent_data
+    os.fstat = fstat_naming_another_owner
+    os.close = close_forgetting_the_opened_fd
 path_uid = os.stat(os.path.join(L.agent_data_dir, "agent-data.json")).st_uid
 print(json.dumps({"agent": mod.read_local_agent(r), "path_uid": path_uid}))
 `
@@ -594,8 +609,9 @@ print(json.dumps({"agent": mod.read_local_agent(r), "path_uid": path_uid}))
 // A sequential test cannot make the opened file and the file at the path
 // differ, so the driver above reports the opened file's owner as another
 // account's while the file at the path stays the test user's, who is the
-// layout's SPIRE account. A rule that reads the owner by path, or by group,
-// or lets uid 0 through, passes the bytes on. The first case wraps nothing
+// layout's SPIRE account. A rule that reads the owner by path anywhere
+// between the open and the decision, or by group, or lets uid 0 through,
+// passes the bytes on. The first case wraps nothing
 // and shows that the same fixture passes the rule, so the refusals come
 // from the opened file's owner alone. As root the case with owner uid 0
 // skips, as the SPIRE account of the fixture is then root.
