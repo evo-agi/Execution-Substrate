@@ -1034,7 +1034,7 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 	helper := buildESConfigCheck(t)
 	writeESConfig := func(h *upgradeHost, edit func(doc map[string]any)) {
 		var doc map[string]any
-		_ = json.Unmarshal(boxStartESConfig(t, "http://127.0.0.1:4646"), &doc)
+		_ = json.Unmarshal(boxStartESConfig(h.t, "http://127.0.0.1:4646"), &doc)
 		edit(doc)
 		data, _ := json.Marshal(doc)
 		h.write("etc/execution-substrate/es.json", string(data), 0o640)
@@ -1170,7 +1170,7 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 
 		// The payload.
 		{"the payload is from another commit", func(h *upgradeHost) {
-			writeJSONFile(t, filepath.Join(h.payload, "provenance.json"), map[string]any{"commit": strings.Repeat("a", 40), "go_version": "go1.26.5", "vcs_modified": false})
+			writeJSONFile(h.t, filepath.Join(h.payload, "provenance.json"), map[string]any{"commit": strings.Repeat("a", 40), "go_version": "go1.26.5", "vcs_modified": false})
 		}, "payload", "not the named commit"},
 		{"a payload binary changed", func(h *upgradeHost) {
 			_ = os.WriteFile(filepath.Join(h.payload, "es"), []byte("tampered\n"), 0o755)
@@ -1179,16 +1179,16 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 			_ = os.Chmod(h.payload, 0o775)
 		}, "payload", "group and others cannot write"},
 		{"the payload directory belongs to another account", func(h *upgradeHost) {
-			h.payload = foreignOwnedDir(t)
+			h.payload = foreignOwnedDir(h.t)
 		}, "payload", "a directory that root owns (root:root)"},
 		{"the payload directory belongs to another group", func(h *upgradeHost) {
-			giveAnotherGroup(t, h.payload)
+			giveAnotherGroup(h.t, h.payload)
 		}, "payload", "a directory that root owns (root:root)"},
 		{"a payload binary belongs to another group", func(h *upgradeHost) {
-			giveAnotherGroup(t, filepath.Join(h.payload, "es-runtime-support"))
+			giveAnotherGroup(h.t, filepath.Join(h.payload, "es-runtime-support"))
 		}, "payload", "the payload file es-runtime-support must be root:root"},
 		{"provenance.json belongs to another group", func(h *upgradeHost) {
-			giveAnotherGroup(t, filepath.Join(h.payload, "provenance.json"))
+			giveAnotherGroup(h.t, filepath.Join(h.payload, "provenance.json"))
 		}, "payload", "provenance.json must be root:root"},
 		{"es names another commit in its own build info", func(h *upgradeHost) {
 			h.replacePayloadFile("es", stampedBinary("es", "go1.26.5", strings.Repeat("a", 40), "false"))
@@ -1242,7 +1242,8 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 
 // otherGroup is a group the test may give files to that is not the group
 // of the stand-in root (the test user's own): a supplementary group of the
-// test user, or any group when the tests run as root.
+// test user, or any group when the tests run as root. With neither, it
+// skips the test that calls it, which must be that test's own t.
 func otherGroup(t *testing.T) int {
 	t.Helper()
 	if os.Geteuid() == 0 {
@@ -1257,7 +1258,10 @@ func otherGroup(t *testing.T) int {
 			return gid
 		}
 	}
-	t.Fatalf("the test user has no supplementary group, so no fake Nomad data can have an owner other than the stand-in root")
+	// The CI test gate fails on a test that skips itself unless the list of
+	// environment-only tests names it, so a runner without a second group
+	// fails CI instead of passing these cases unchecked.
+	t.Skip("the test user has no supplementary group, so no fake Nomad data can have an owner other than the stand-in root")
 	return 0
 }
 
@@ -1502,6 +1506,40 @@ func TestRemoteAlphaUpgradeESApply(t *testing.T) {
 		t.Fatalf("check of a migrated host with another build of the commit: exit %d, %v", code, report["blockers"])
 	}
 	h.write("usr/local/lib/execution-substrate/bin/es", string(newESBuild), 0o755)
+
+	// The host this upgrade leaves, once a later commit is named: Nomad on
+	// HTTPS and es.json migrated, but es and es-runtime-support are builds
+	// of the commit installed before, neither 16cbf739 nor the one named.
+	// That is the Remote Alpha box after this upgrade ran, so this upgrade
+	// can never be the path that brings it a later ES: check and apply
+	// refuse it, and nothing is stopped or changed. A later ES reaches the
+	// box through the ES binary deployment, which runs the new EGS's own
+	// config check on egs.json before it installs anything
+	// (remote_alpha_deploy_es_binaries_revoked_digest_test.go).
+	installed := strings.Repeat("b", 40)
+	h.write("usr/local/lib/execution-substrate/bin/es", string(stampedBinary("es", "go1.26.5", installed, "false")), 0o755)
+	h.write("usr/local/bin/es-runtime-support", string(stampedBinary("es-runtime-support", "go1.26.5", installed, "false")), 0o755)
+	laterNamed := h.snapshot()
+	h.clearCalls()
+	report, stderr, code = h.check()
+	if code != 1 || report["shape"] != "unknown" || !strings.Contains(stderr, "blocker(s); nothing was changed") ||
+		!strings.Contains(fmt.Sprint(report["blockers"]), "the host is in no shape this upgrade knows; it takes locked-http to https: "+
+			"nomad.hcl: https (the lock and the supported config's tls block); Nomad's TLS directory: https (") ||
+		!strings.Contains(fmt.Sprint(report["blockers"]), "es.json: https (Nomad at https://127.0.0.1:4646, its server key pinned); "+
+			"the ES binaries: unknown (es built from "+installed+", es-runtime-support built from "+installed+")") {
+		t.Fatalf("check of the migrated host on builds of another commit: exit %d, shape %v, blockers %v, %s", code, report["shape"], report["blockers"], stderr)
+	}
+	_, stderr, code = h.apply()
+	if code != 1 || !strings.Contains(stderr, "nothing was changed") {
+		t.Fatalf("apply of the migrated host on builds of another commit: exit %d: %s", code, stderr)
+	}
+	onlyReads(t, h, "a refused check and apply of the migrated host on builds of another commit")
+	assertRestored(t, laterNamed, h.snapshot())
+	if dirs := backupDirs(t, h); len(dirs) != 1 {
+		t.Fatalf("the refused apply of the migrated host on builds of another commit wrote a backup: %v", dirs)
+	}
+	h.write("usr/local/lib/execution-substrate/bin/es", string(newESBuild), 0o755)
+	h.write("usr/local/bin/es-runtime-support", string(newRuntimeSupportBuild), 0o755)
 
 	// rollback puts the host back exactly: Nomad on plain HTTP, no TLS
 	// directory.
