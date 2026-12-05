@@ -16,9 +16,9 @@ package scripts_test
 // joined at a trailing backslash), so it misses a command or argument list
 // assembled across lines or in variables, a go program held in a variable
 // whose name does not hold go (such as "${TOOLCHAIN}" or [toolchain,
-// "build"]), eval, and Python that runs a shell string without os.system,
-// os.popen, shell=True, shlex.split or sh -c on the same line. Review
-// remains the check for those.
+// "build"]), eval, and Python that runs a shell string some other way than
+// os.system, os.popen, shell=True or shlex.split, or sh, bash, dash or zsh
+// with -c, on the same line. Review remains the check for those.
 
 import (
 	"io/fs"
@@ -59,12 +59,17 @@ var (
 	// "build", ...], or ["go"] + ["build", ...].
 	goBuildArgumentList = regexp.MustCompile(goBuildProgram + `(?:\s*,\s*(?:["']-C["']\s*,\s*[^,\]]+|\*[A-Za-z_][\w.]*))*\s*,\s*["'](?:build|run|install)["']` +
 		`|` + goBuildProgram + `\s*\]\s*\+\s*\[\s*["'](?:build|run|install)["']`)
-	// In Python, a shell string that starts with go build, go run or go
-	// install, on a line that runs a shell (os.system, os.popen, shell=True
-	// or shlex.split), or a command of sh -c or bash -c that holds one.
+	// In Python, a shell string that holds go build, go run or go install
+	// anywhere (after a prefix such as env NAME=value or cd dir &&, too),
+	// on a line that runs a shell (os.system, os.popen, shell=True or
+	// shlex.split), or the command of sh, bash, dash or zsh with -c (also
+	// in combined flags such as -lc) that holds one (C95-3 and N95-2 of the
+	// rechecks of PR 95: the string had to start with go, and the flag had
+	// to be -c).
+	goBuildInString    = `["'][^"']*\bgo(?:[0-9][0-9.]*)?(?:\s+-C(?:\s+|=)\S+)?\s+(?:build|run|install)\b`
 	goBuildPythonShell = regexp.MustCompile(`(?:os\.(?:system|popen)\(|shell\s*=\s*True|shlex\.split\()`)
-	goBuildShellString = regexp.MustCompile(`(?:\bf)?["'](?:[^"'\s]*/)?go(?:\s+-C\s+\S+)?\s+(?:build|run|install)\b`)
-	goBuildShDashC     = regexp.MustCompile(`["'](?:/bin/|/usr/bin/)?(?:ba)?sh["']\s*,\s*["']-c["']\s*,\s*f?["'][^"']*\bgo(?:\s+-C\s+\S+)?\s+(?:build|run|install)\b`)
+	goBuildShellString = regexp.MustCompile(goBuildInString)
+	goBuildShDashC     = regexp.MustCompile(`["'](?:/bin/|/usr/bin/)?(?:ba|da|z)?sh["']\s*,\s*["']-[A-Za-z]*c[A-Za-z]*["']\s*,\s*f?` + goBuildInString)
 )
 
 // guardedScript says whether the guard reads the file rel with contents
@@ -249,6 +254,18 @@ func TestGoBuildGuardPatterns(t *testing.T) {
 		{"x.py", `run([which("go"), "build", "./cmd/es"])`, true},
 		{"x.py", `run([shutil.which("go"), "build", "./cmd/es"])`, true},
 		{"x.py", `run([cfg["go"], "build", "./cmd/es"])`, true},
+		// Python shell strings that do not start with go, and other -c
+		// flags (C95-3 and N95-2 of the rechecks of PR 95).
+		{"x.py", `os.system("env CGO_ENABLED=0 go build -o out ./cmd/es")`, true},
+		{"x.py", `subprocess.run("env GOTOOLCHAIN=local go build ./cmd/es", shell=True)`, true},
+		{"x.py", `subprocess.run("cd repo && go build ./cmd/es", shell=True)`, true},
+		{"x.py", `os.popen("GOOS=linux go build ./cmd/es")`, true},
+		{"x.py", `run(shlex.split("env CGO_ENABLED=0 go build ./cmd/es"))`, true},
+		{"x.py", `os.system(f"cd {repo} && /usr/local/go/bin/go install ./x")`, true},
+		{"x.py", `subprocess.run(["bash", "-lc", "go build ./cmd/es"])`, true},
+		{"x.py", `subprocess.run(["/bin/sh", "-ec", "exec go build ./cmd/es"])`, true},
+		{"x.py", `subprocess.run(["zsh", "-c", "go run ./x"])`, true},
+		{"x.py", `subprocess.run(["dash", "-c", "env CGO_ENABLED=0 go install ./x"])`, true},
 		{"x.py", `run([cargo, "build"])`, false},
 		{"x.py", `run(["cargo", "build"])`, false},
 		{"x.py", `        raise Refusal(f"go build {package} failed: {err}")`, false},
@@ -259,6 +276,10 @@ func TestGoBuildGuardPatterns(t *testing.T) {
 		{"x.py", `subprocess.run("cargo build", shell=True)`, false},
 		{"x.py", `subprocess.run(["sh", "-c", "cargo build"])`, false},
 		{"x.py", `run(["cargo"] + ["build"])`, false},
+		{"x.py", `subprocess.run("env CGO_ENABLED=0 cargo build", shell=True)`, false},
+		{"x.py", `os.system("go test ./scripts/")`, false},
+		{"x.py", `os.system("echo the go version")`, false},
+		{"x.py", `subprocess.run(["bash", "-lc", "cargo build"])`, false},
 		{"x.sh", `echo "run go test -c, go generate or go vet"`, false},
 		{"x.sh", `go test -c -o x ./scripts/`, false},
 		{"x.sh", "echo done \\\n  build", false},
