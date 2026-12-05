@@ -16,11 +16,16 @@ for word. Each binary's own Go build info must name its package and the
 commit as a clean build, with exactly the build settings of the go build
 info block. It writes the binaries and build-provenance.json into the new
 payload folder, which may lie in the clone's ignored output folder, and
-changes nothing else. With --scripts it also writes the deployment's two
-scripts, which root runs on the box, from the build's clone of the commit
-into scripts/ next to the payload folder (the upload tree), so that
-everything root receives is the commit's (RT95-2 of the red-team of PR 95);
-never a copy of the caller's worktree.
+changes nothing else. With --scripts it also writes, from the build's
+clone of the commit, the deployment's two scripts, which root runs on the
+box, and scripts/internal/remote_alpha_output_dir.sh, whose function the
+stage step puts in front of root's batches, into scripts/ next to the
+payload folder (the upload tree), so that the files the stage step uploads
+and the text root's batches carry are the commit's, never copies of the
+caller's worktree (RT95-2 of the red-team of PR 95, C95-1 of its
+rechecks). The stage step's own scripts, this file among them, run from
+the caller's worktree, so the clone, its worktree too, must be writable
+by the operator alone.
 
 Whoever runs it is trusted with what it builds: root on the box installs
 it. The checks guard against accidents and against other accounts of the
@@ -57,8 +62,11 @@ PAYLOAD = (("es", "./cmd/es"), ("es-runtime-support", "./cmd/es-runtime-support"
            ("agsconfigcheck", "./scripts/internal/agsconfigcheck"),
            ("egsconfigcheck", "./scripts/internal/egsconfigcheck"))
 # The deployment's scripts that root runs on the box, written with --scripts
-# from the build's clone next to the payload folder.
-STAGED_SCRIPTS = ("scripts/remote_alpha_deploy_es_binaries.sh", "scripts/internal/remote_alpha_deploy_es_binaries.sh")
+# from the build's clone next to the payload folder: the two the stage step
+# uploads, and the output folder check whose function it puts in front of
+# root's batches.
+STAGED_SCRIPTS = ("scripts/remote_alpha_deploy_es_binaries.sh", "scripts/internal/remote_alpha_deploy_es_binaries.sh",
+                  "scripts/internal/remote_alpha_output_dir.sh")
 HEX = set("0123456789abcdef")
 
 

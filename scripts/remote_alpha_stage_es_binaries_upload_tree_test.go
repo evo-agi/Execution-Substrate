@@ -232,9 +232,10 @@ func TestRemoteAlphaStageESBinariesLocalUploadTreeStepsReturnOnFailure(t *testin
 }
 
 // newDeployScriptsRepo is newBuildRepo for the deployment's build with the
-// deployment's two scripts committed too, the wrapper as 100755 and the
-// internal script as 100644, so that both modes reach the upload tree; it
-// returns the fixture and each script's committed bytes by path.
+// files the build hands on with --scripts committed too (the wrapper as
+// 100755, the internal script and remote_alpha_output_dir.sh as 100644, so
+// that both modes reach the upload tree); it returns the fixture and each
+// file's committed bytes by path.
 func newDeployScriptsRepo(t *testing.T) (*agsBuildRepo, map[string][]byte) {
 	t.Helper()
 	r := newBuildRepo(t, deployBuildPython)
@@ -242,6 +243,7 @@ func newDeployScriptsRepo(t *testing.T) (*agsBuildRepo, map[string][]byte) {
 	for name, mode := range map[string]os.FileMode{
 		"scripts/remote_alpha_deploy_es_binaries.sh":          0o755,
 		"scripts/internal/remote_alpha_deploy_es_binaries.sh": 0o644,
+		"scripts/internal/remote_alpha_output_dir.sh":         0o644,
 	} {
 		data := []byte(mustRead(t, repoPath(name)))
 		path := filepath.Join(r.repo, filepath.FromSlash(name))
@@ -349,6 +351,7 @@ if remote_alpha_deploy_es_binaries_stage_make_local_upload_tree %q; then echo "t
 			for name, perm := range map[string]os.FileMode{
 				"scripts/remote_alpha_deploy_es_binaries.sh":          0o755,
 				"scripts/internal/remote_alpha_deploy_es_binaries.sh": 0o644,
+				"scripts/internal/remote_alpha_output_dir.sh":         0o644,
 				"scripts":          0o755,
 				"scripts/internal": 0o755,
 			} {
@@ -441,6 +444,95 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target fake-target --run-id hea
 	}
 	if record["git_commit"] != built || record["local_git_commit"] != built {
 		t.Fatalf("the staging record names %v and %v, want the commit built, %s", record["git_commit"], record["local_git_commit"], built)
+	}
+	requireNoBuildRoot(t, r.tmp)
+}
+
+// C95-1 and S95-5 of the rechecks of PR 95: root's batches on the box begin
+// with remote_alpha_output_dir.sh's function, which the stage step read from
+// the caller's worktree, after the build had compared the checkout with the
+// commit. The build now hands it on from its clone with the deployment's two
+// scripts, and the batches read it from the upload tree. C95-4 and S95-7:
+// the staging record hashes the upload tree's copies of the scripts, which
+// only a worktree change after the build's comparison tells apart from the
+// worktree's. Here go rewrites all three worktree files while it builds,
+// and the stage runs on the fake host through the check: no batch carries
+// the worktree's text, and the record's SHA-256s are the commit's.
+func TestRemoteAlphaESBinaryDeploymentStageSendsRootOnlyTheCommitsText(t *testing.T) {
+	r, scripts := newDeployScriptsRepo(t)
+	r.fakeGo("go1.26.5", r.commit, "false")
+	tmpDir := t.TempDir()
+	checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+	applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+	writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, goodESBinaryDeploymentStageCheckOnlyReport())
+	writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+	h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+
+	bin := filepath.Join(tmpDir, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const marker = "NOT-THE-COMMITS-TEXT"
+	rewrite := ""
+	for name := range scripts {
+		rewrite += fmt.Sprintf("  printf '\\nremote_alpha_prepare_output_dir() { echo %s; }\\n' >> %q\n", marker, filepath.Join(r.repo, filepath.FromSlash(name)))
+	}
+	rewritten := filepath.Join(tmpDir, "rewritten")
+	writeExecutable(t, bin, "go", fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = build ] && [ ! -e %q ]; then\n  : > %q\n%sfi\nexec %q \"$@\"\n",
+		rewritten, rewritten, rewrite, filepath.Join(r.state, "go")))
+	// What each batch sends the host, before the harness's ssh runs it.
+	batches := filepath.Join(tmpDir, "batches.log")
+	writeExecutable(t, bin, "ssh", fmt.Sprintf("#!/bin/bash\n/usr/bin/tee -a %q | %q \"$@\"\n", batches, filepath.Join(h.localBin, "ssh")))
+
+	outputDir := filepath.Join(tmpDir, "output")
+	env := h.env("PATH="+bin+string(os.PathListSeparator)+h.localBin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"TMPDIR="+r.tmp, "HOME="+t.TempDir(),
+		"GOCACHE="+filepath.Join(r.state, "gocache"), "GOMODCACHE="+filepath.Join(r.state, "gomodcache"), "GOPATH="+filepath.Join(r.state, "gopath"))
+	output, err := runSourcedESBinaryDeploymentHelper(t, env, fmt.Sprintf(`
+REPO_ROOT=%q
+remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id commits-text --output-dir %q
+`, r.repo, outputDir))
+	if err != nil {
+		t.Fatalf("stage: %v\n%s\nprovenance=%s", err, output, readIfExists(filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName)))
+	}
+	if _, err := os.Stat(rewritten); err != nil {
+		t.Fatalf("go did not rewrite the worktree while it built (the test did not run as meant): %v", err)
+	}
+	for name := range scripts {
+		if !strings.Contains(mustRead(t, filepath.Join(r.repo, filepath.FromSlash(name))), marker) {
+			t.Fatalf("the worktree's %s was not rewritten", name)
+		}
+	}
+	sent := readIfExists(batches)
+	if !strings.Contains(sent, "remote_alpha_prepare_output_dir_as_root") || !strings.Contains(sent, "\nremote_alpha_prepare_output_dir() {\n") {
+		t.Fatalf("no batch carried the output folder check:\n%s", sent)
+	}
+	if strings.Contains(sent, marker) {
+		t.Fatalf("a batch to the host carried the worktree's text, not the commit's:\n%s", sent)
+	}
+	record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+	if record["checker_ran"] != true || record["wrapper_tooling_error"] != false {
+		t.Fatalf("the stage did not run through the check: %v", record)
+	}
+	hashed, where := map[string]string{}, map[string]string{}
+	files, _ := record["local_files"].([]any)
+	for _, entry := range files {
+		item, _ := entry.(map[string]any)
+		path, _ := item["path"].(string)
+		sum, _ := item["sha256"].(string)
+		for name := range scripts {
+			if strings.HasSuffix(path, "/"+name) {
+				hashed[name], where[name] = sum, path
+			}
+		}
+	}
+	for _, name := range []string{"scripts/remote_alpha_deploy_es_binaries.sh", "scripts/internal/remote_alpha_deploy_es_binaries.sh"} {
+		if hashed[name] != sha256Hex(scripts[name]) {
+			t.Errorf("the staging record hashes %s (%s) as %q, want the commit's %s", name, where[name], hashed[name], sha256Hex(scripts[name]))
+		}
+		if !strings.HasSuffix(where[name], "/upload/"+name) {
+			t.Errorf("the staging record hashes %s at %q, not in the upload tree", name, where[name])
+		}
 	}
 	requireNoBuildRoot(t, r.tmp)
 }

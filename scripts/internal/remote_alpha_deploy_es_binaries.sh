@@ -40,6 +40,9 @@ REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_WRAPPER_PATH=""
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_INTERNAL_PATH=""
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGE_STAT_ARTIFACT_PATH=""
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_CHECK_OUTPUT_ARTIFACT_PATH=""
+# The stage step's local upload tree, which the build writes from its clone
+# of the commit (stage_main sets it).
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_UPLOAD_DIR=""
 
 # Copy of remote_alpha_prepare_output_dir from scripts/internal/remote_alpha_output_dir.sh,
 # which explains it; TestRemoteAlphaOutputDirCopiesMatch keeps the two identical.
@@ -1162,9 +1165,11 @@ remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() {
   # the commit with exactly the build's settings. It makes payload_dir
   # itself, which must not exist yet, and writes build-provenance.json there.
   # With --scripts the build also writes the deployment's two scripts, which
-  # root runs on the box, from its clone of the commit into scripts/ next to
-  # payload_dir, so that root receives the commit's scripts and never this
-  # clone's worktree copies (RT95-2 of the red-team of PR 95).
+  # root runs on the box, and scripts/internal/remote_alpha_output_dir.sh,
+  # whose function root's batches run, from its clone of the commit into
+  # scripts/ next to payload_dir, so that root receives the commit's text and
+  # never this clone's worktree copies (RT95-2 of the red-team of PR 95,
+  # C95-1 of its rechecks).
   local go_program commit
   go_program="$(command -v go)" || return 1
   commit="$(remote_alpha_deploy_es_binaries_stage_git_commit)" || return 1
@@ -1332,11 +1337,18 @@ mkdir -m 0700 -- "${artifact_root}"' \
 
 # Prints scripts/internal/remote_alpha_output_dir.sh followed by BODY, so a
 # remote batch can check the host's artifact folder before root stages into it.
+# The file is the build's copy from its clone of the commit, in the upload
+# tree, never this clone's worktree copy: root runs its function on the box
+# (C95-1 and S95-5 of the rechecks of PR 95).
 remote_alpha_deploy_es_binaries_stage_remote_batch_with_output_dir_check() {
   local body=$1
   local definition
 
-  definition="$(cat -- "${REPO_ROOT}/scripts/internal/remote_alpha_output_dir.sh")" || return 1
+  if [[ -z "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_UPLOAD_DIR}" ]]; then
+    echo "remote alpha ES binary deployment: no upload tree holds the commit's remote_alpha_output_dir.sh" >&2
+    return 1
+  fi
+  definition="$(cat -- "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_UPLOAD_DIR}/scripts/internal/remote_alpha_output_dir.sh")" || return 1
   printf '%s\n%s\n' "${definition}" "${body}"
 }
 
@@ -1902,6 +1914,7 @@ remote_alpha_deploy_es_binaries_stage_main() {
   local tmpdir local_upload_dir stage_stat_path
   tmpdir="$(mktemp -d)"
   local_upload_dir="${tmpdir}/upload"
+  REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_UPLOAD_DIR="${local_upload_dir}"
   stage_stat_path="${tmpdir}/stage-stat.txt"
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_FILE_META_PATH="${tmpdir}/local-files.json"
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_STAGE_STAT_META_PATH="${tmpdir}/stage-stat.json"
