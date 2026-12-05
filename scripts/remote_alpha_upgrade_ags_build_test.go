@@ -39,10 +39,13 @@ func init() {
 // when that file exists, and `go build ... -o <out> <package>` by writing a binary whose Go build info
 // names FAKE_GOVERSION, the package, FAKE_REVISION and FAKE_MODIFIED, with
 // the other build settings a real build writes. With build-fails in
-// FAKE_GO_STATE the build fails; the build info also carries the lines of
+// FAKE_GO_STATE the build fails, saying what that file holds or else a
+// compile error; the build info also carries the lines of
 // extra-build-info there; with build-changes there, the build overwrites
-// the file it names. Each call is logged to go-calls there, its environment
-// to go-env and what its HOME holds to go-home.
+// the file it names. `go telemetry off` keeps the environment it ran with
+// in go-env-telemetry there, or fails with telemetry-fails there. Each call
+// is logged to go-calls there, its environment to go-env, its umask to
+// go-umask and what its HOME holds to go-home.
 func agsUpgradeFakeGo(args []string) int {
 	state := os.Getenv("FAKE_GO_STATE")
 	if log, err := os.OpenFile(filepath.Join(state, "go-calls"), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600); err == nil {
@@ -83,9 +86,26 @@ func agsUpgradeFakeGo(args []string) int {
 		data, _ := json.Marshal(values)
 		fmt.Println(string(data))
 		return 0
+	case len(args) == 2 && args[0] == "telemetry" && args[1] == "off":
+		if _, err := os.Stat(filepath.Join(state, "telemetry-fails")); err == nil {
+			fmt.Fprintln(os.Stderr, "go: failed to set the telemetry mode to off: read-only file system")
+			return 1
+		}
+		env, err := os.ReadFile(filepath.Join(state, "go-env"))
+		if err == nil {
+			err = os.WriteFile(filepath.Join(state, "go-env-telemetry"), env, 0o600)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
 	case len(args) >= 4 && args[0] == "build":
-		if _, err := os.Stat(filepath.Join(state, "build-fails")); err == nil {
-			fmt.Fprintln(os.Stderr, "cmd/ags/main.go:1:1: expected 'package', found 'EOF'")
+		if said, err := os.ReadFile(filepath.Join(state, "build-fails")); err == nil {
+			if len(said) == 0 {
+				said = []byte("cmd/ags/main.go:1:1: expected 'package', found 'EOF'\n")
+			}
+			os.Stderr.Write(said)
 			return 1
 		}
 		if target, err := os.ReadFile(filepath.Join(state, "build-changes")); err == nil {
@@ -206,8 +226,8 @@ func (r *agsBuildRepo) fakeGo(version, revision, modified string) string {
 		r.t.Fatal(err)
 	}
 	path := filepath.Join(r.state, "go")
-	script := fmt.Sprintf("#!/bin/bash\nenv > %q\nls -A \"$HOME\" > %q 2>&1\nexport %s=1 FAKE_GO_STATE=%q FAKE_GOVERSION=%q FAKE_REVISION=%q FAKE_MODIFIED=%q FAKE_GOROOT=%q\nexec %q \"$@\"\n",
-		filepath.Join(r.state, "go-env"), filepath.Join(r.state, "go-home"), agsUpgradeFakeGoEnv, r.state, version, revision, modified, filepath.Join(r.state, "goroot"), self)
+	script := fmt.Sprintf("#!/bin/bash\nenv > %q\numask > %q\nls -A \"$HOME\" > %q 2>&1\nexport %s=1 FAKE_GO_STATE=%q FAKE_GOVERSION=%q FAKE_REVISION=%q FAKE_MODIFIED=%q FAKE_GOROOT=%q\nexec %q \"$@\"\n",
+		filepath.Join(r.state, "go-env"), filepath.Join(r.state, "go-umask"), filepath.Join(r.state, "go-home"), agsUpgradeFakeGoEnv, r.state, version, revision, modified, filepath.Join(r.state, "goroot"), self)
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		r.t.Fatal(err)
 	}
@@ -342,14 +362,22 @@ func TestAGSUpgradeBuildMakesAPayloadFromACleanCheckout(t *testing.T) {
 // tmpdir and removed afterwards; go running in the root's clone; GOPROXY
 // the caller's module download cache seed (when not "") as a file:// proxy,
 // then https://proxy.golang.org; GOSUMDB off; the fixed settings and
-// BUILD_GIT_ENV; and nothing else of the caller's. It returns the root.
+// BUILD_GIT_ENV; and nothing else of the caller's; with umask 077. Before
+// go builds, the build ran `go telemetry off` once, after the go env probes,
+// with the same environment in the root's HOME folder (V93-3 of check 5 of
+// the AGS upgrade), so that go build starts no telemetry process in the
+// root. It returns the root.
 func requireHermeticGo(t *testing.T, goEnv, tmpdir, seed string) string {
 	t.Helper()
-	got := map[string]string{}
-	for _, line := range strings.Split(strings.TrimSpace(mustRead(t, goEnv)), "\n") {
-		key, value, _ := strings.Cut(line, "=")
-		got[key] = value
+	readEnv := func(path string) map[string]string {
+		got := map[string]string{}
+		for _, line := range strings.Split(strings.TrimSpace(mustRead(t, path)), "\n") {
+			key, value, _ := strings.Cut(line, "=")
+			got[key] = value
+		}
+		return got
 	}
+	got := readEnv(goEnv)
 	root := filepath.Dir(got["GOCACHE"])
 	if filepath.Dir(root) != tmpdir || !strings.HasPrefix(filepath.Base(root), "remote-alpha-build-") {
 		t.Errorf("go got GOCACHE=%q, want a folder of a new build root in %s", got["GOCACHE"], tmpdir)
@@ -364,8 +392,10 @@ func requireHermeticGo(t *testing.T, goEnv, tmpdir, seed string) string {
 	// bash names its working folder by the path getcwd gives, which has no
 	// symbolic link: on macOS the temporary folders are under /var, a link
 	// to /private/var.
+	realRoot := root
 	if realTmp, err := filepath.EvalSymlinks(tmpdir); err == nil && got["PWD"] == filepath.Join(realTmp, filepath.Base(root), "clone") {
 		want["PWD"] = got["PWD"]
+		realRoot = filepath.Join(realTmp, filepath.Base(root))
 	}
 	for _, name := range []string{"HOME", "TMPDIR", "GOCACHE", "GOMODCACHE", "GOPATH"} {
 		want[name] = filepath.Join(root, map[string]string{"HOME": "home", "TMPDIR": "tmp", "GOCACHE": "gocache",
@@ -374,22 +404,50 @@ func requireHermeticGo(t *testing.T, goEnv, tmpdir, seed string) string {
 	for key, value := range buildGitEnv {
 		want[key] = value
 	}
-	for key, value := range want {
-		if got[key] != value {
-			t.Errorf("go got %s=%q, want %q", key, got[key], value)
+	requireEnv := func(what string, got map[string]string) {
+		t.Helper()
+		for key, value := range want {
+			if got[key] != value {
+				t.Errorf("%s got %s=%q, want %q", what, key, got[key], value)
+			}
+		}
+		var extra []string
+		for key := range got {
+			// bash sets these itself.
+			if _, ok := want[key]; !ok && key != "SHLVL" && key != "_" && key != "OLDPWD" {
+				extra = append(extra, key)
+			}
+		}
+		sort.Strings(extra)
+		if len(extra) > 0 {
+			t.Errorf("%s got the caller's %v", what, extra)
 		}
 	}
-	var extra []string
-	for key := range got {
-		// bash sets these itself.
-		if _, ok := want[key]; !ok && key != "SHLVL" && key != "_" && key != "OLDPWD" {
-			extra = append(extra, key)
+	requireEnv("go build", got)
+	if umask := strings.TrimSpace(mustRead(t, filepath.Join(filepath.Dir(goEnv), "go-umask"))); umask != "0077" {
+		t.Errorf("go build ran with umask %s, want 0077", umask)
+	}
+	// go telemetry off ran once, after the go env probes and before go
+	// built, with go build's environment, in the root's HOME folder.
+	calls := strings.Split(strings.TrimSpace(mustRead(t, filepath.Join(filepath.Dir(goEnv), "go-calls"))), "\n")
+	run := calls
+	for i := len(calls) - 1; i >= 0; i-- {
+		if calls[i] == "env GOVERSION" {
+			run = calls[i:]
+			break
 		}
 	}
-	sort.Strings(extra)
-	if len(extra) > 0 {
-		t.Errorf("go got the caller's %v", extra)
+	builds := 0
+	for _, call := range run[min(3, len(run)):] {
+		if strings.HasPrefix(call, "build ") {
+			builds++
+		}
 	}
+	if len(run) < 4 || run[1] != "env -json GOROOT GOMODCACHE" || run[2] != "telemetry off" || builds != len(run)-3 {
+		t.Errorf("go calls of the last build %q, want the go env probes, telemetry off and then only go builds", run)
+	}
+	want["PWD"] = filepath.Join(realRoot, "home")
+	requireEnv("go telemetry off", readEnv(filepath.Join(filepath.Dir(goEnv), "go-env-telemetry")))
 	requireNoBuildRoot(t, tmpdir)
 	return root
 }
@@ -711,6 +769,43 @@ func TestAGSUpgradeBuildRefuses(t *testing.T) {
 			}
 			return r.fakeGo("go1.26.5", r.commit, "false"), "", r.commit
 		}, "go build ./cmd/ags failed: cmd/ags/main.go:1:1"},
+		// The refusal tells go's cause, which follows a line for each module
+		// go downloads, many with a new module cache (V93-1 of check 5 of
+		// the AGS upgrade).
+		{"the build fails after go downloads modules", func(r *agsBuildRepo) (string, string, string) {
+			var said strings.Builder
+			for i := range 30 {
+				fmt.Fprintf(&said, "go: downloading example.invalid/module%02d v1.0.0\n", i)
+			}
+			said.WriteString("verifying example.invalid/module07@v1.0.0: checksum mismatch\n")
+			if err := os.WriteFile(filepath.Join(r.state, "build-fails"), []byte(said.String()), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return r.fakeGo("go1.26.5", r.commit, "false"), "", r.commit
+		}, "go build ./cmd/ags failed: verifying example.invalid/module07@v1.0.0: checksum mismatch"},
+		{"go telemetry off fails", func(r *agsBuildRepo) (string, string, string) {
+			if err := os.WriteFile(filepath.Join(r.state, "telemetry-fails"), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return r.fakeGo("go1.26.5", r.commit, "false"), "", r.commit
+		}, "go telemetry off failed: go: failed to set the telemetry mode to off"},
+		// The checkout's tracked files are compared without following a
+		// link: a link to a file with the commit's bytes is not the
+		// commit's file (S95-4 of check 5 of the AGS upgrade).
+		{"a tracked file that is a link to the same bytes", func(r *agsBuildRepo) (string, string, string) {
+			tracked := filepath.Join(r.repo, ".gitignore")
+			same := filepath.Join(r.state, "same-bytes")
+			if err := os.WriteFile(same, []byte(mustRead(t, tracked)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(tracked); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(same, tracked); err != nil {
+				t.Fatal(err)
+			}
+			return r.fakeGo("go1.26.5", r.commit, "false"), "", r.commit
+		}, ".gitignore differs from the commit"},
 		// The helper's own check of the checkout, the second line behind the
 		// wrapper's (mutant M27 of the audits of the AGS upgrade).
 		{"the helper is writable by its group", func(r *agsBuildRepo) (string, string, string) {
@@ -859,7 +954,8 @@ func TestAGSUpgradeBuildRefuses(t *testing.T) {
 			}
 			// The cases that change the checkout themselves, or break git there.
 			changes := map[string]bool{"a changed tracked file": true, "a file whose executable bit differs": true, "a missing file": true,
-				"a tracked file that is now a named pipe": true, "a common folder elsewhere": true, "a submodule in the commit": true}
+				"a tracked file that is now a named pipe": true, "a common folder elsewhere": true, "a submodule in the commit": true,
+				"a tracked file that is a link to the same bytes": true}
 			if !changes[tc.name] {
 				if status := r.git("status", "--porcelain", "--ignored"); status != "" {
 					t.Fatalf("a refused build changed the checkout: %s", status)

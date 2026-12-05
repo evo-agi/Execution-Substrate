@@ -8657,16 +8657,25 @@ Operator interface:
   after checking only its size, and reads modules from its module cache
   without hashing them again). git makes a new clone of the commit there:
   `git init` with no template, so no hook, a `.git/config` that `build`
-  writes itself, and `git fetch` of the commit by its id from the checkout,
-  whose pack transfer hashes every object it receives. So the clone holds
-  exactly the commit's files, whatever the checkout's objects, refs,
-  worktree, attributes and index hold. The modules go needs come through
+  writes itself, and `git fetch` of the commit by its id, at depth 1, from
+  the checkout, whose pack transfer hashes every object it receives. So the
+  clone holds exactly the commit's files, whatever the checkout's objects,
+  refs, worktree, attributes and index hold. At depth 1 a shallow checkout
+  (`git clone --depth`) builds as a full one does, and to the same bytes:
+  go's VCS stamp reads only the commit itself. The modules go needs come through
   go's own module download: `GOPROXY` is the caller's module download cache
   (`cache/download` in the module cache that `go env` names) as a `file://`
   proxy, then `https://proxy.golang.org`, with no `direct`, so no version
   control program runs; and go checks every module against the commit's
   `go.sum` (`GOFLAGS=-mod=readonly`, `GOSUMDB=off`), so that cache supplies
-  only bytes the commit pins and needs no judging. The binaries are built
+  only bytes the commit pins and needs no judging. Before go builds, `build`
+  runs `go telemetry off` with go build's environment, which turns go's
+  telemetry off in the root's `HOME`: `go build` then writes no counter file
+  and starts no telemetry process (go starts that in a session of its own
+  and does not wait for it, so it could write in the root while the root is
+  removed). When `go build` fails, the refusal gives what go said without
+  its `go: downloading` lines, which a new module cache gives one of for
+  each module, so that the cause is not cut off. The binaries are built
   into the root and checked there, and the bytes checked are the bytes
   written into the payload folder.
 - What go and git get. `go build` gets only the root's folders, that
@@ -8680,8 +8689,13 @@ Operator interface:
   (`$HOME/.config/go/env` can set `GOAMD64`, `GOEXPERIMENT`, `GOPROXY` and
   the like). The caller's `HOME`, `GOPATH`, `GOMODCACHE` and `TMPDIR` reach
   only `go env`, which names `GOROOT` and the module cache by them, and the
-  choice of the temporary folder. Every `git` that `build` runs, and those
-  that go runs in the clone for the VCS stamp (`git status`, `git log`), get
+  choice of the temporary folder. With the caller's `HOME`, go's telemetry
+  acts there for `go env`, outside the root, as for any go command of the
+  caller's: its counter files, and the upload process go starts unless the
+  caller's telemetry mode is off. Every `git` that `build` runs, and those
+  that go runs in the clone (`git status`, `git log`, `git config`,
+  `git for-each-ref` and `git cat-file`, for the VCS stamp and the main
+  module's version), get
   `PATH=/usr/bin:/bin`, the root's empty `HOME`, `GIT_CONFIG_NOSYSTEM=1`,
   `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_ATTR_NOSYSTEM=1`,
   `GIT_NO_REPLACE_OBJECTS=1`, `GIT_OPTIONAL_LOCKS=0`,
@@ -8690,9 +8704,14 @@ Operator interface:
   the command scope (`GIT_CONFIG_COUNT`), which no config overrides: no
   system or user git config or attributes, `.netrc` or Go telemetry of the
   caller's reaches them, and no hook, file system monitor or automatic
-  maintenance runs (git 2.47 and later would run that in the background
-  after `git fetch`, writing in the clone while the root is removed). In the checkout no `git` reads a worktree file, so none of
-  its attributes or filters runs.
+  maintenance runs (the fetch also passes `--no-auto-gc`; git 2.47 and later
+  leave automatic maintenance running in the background, where it would
+  write in the clone while the root is removed). In the checkout no `git`
+  reads a worktree file, so none of its attributes or filters runs. A git
+  of the caller's own, though, can leave maintenance running in the
+  checkout's `.git` (git 2.47 and later start it after `git commit` or
+  `git fetch`); when the refusal says a path there is gone (`No such file or
+  directory`), wait for that to end and run `build` again.
 - What go compiles. `build` compares the clone's files with the tree of the
   commit itself, by their git blob hashes and modes, after the checkout and
   again after go builds: every file of the commit must be there with its
@@ -8721,7 +8740,8 @@ Operator interface:
   carry a default access control list, which what is made in it takes
   whatever the umask (a list of a file or folder itself is held to its
   group's mode bits, which are judged), and on macOS no entry may allow an
-  account other than the builder and root a right that writes. A folder
+  account other than the builder and root a right that writes, and a list
+  that does not read as `acl_to_text` writes one is refused. A folder
   that does not exist yet must be one that no other account can make first.
   The payload folder goes into a folder that only the builder and root can
   change, or one with the sticky bit, so that no other account can put

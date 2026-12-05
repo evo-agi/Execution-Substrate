@@ -1837,11 +1837,10 @@ def cmd_rollback(args):
 # --- go build info ---
 # Go build info, read from a binary without running it: the Go version, the
 # main package and the build settings, as `go version -m` prints them. The
-# AGS upgrade (scripts/internal/remote_alpha_upgrade_ags.py), the ES upgrade
-# (scripts/internal/remote_alpha_upgrade_es.py) and the ES binary deployment's
-# build (scripts/internal/remote_alpha_deploy_es_binaries_build.py) carry this
-# block word for word, and a test holds them together. It raises the
-# carrier's Refusal.
+# AGS upgrade (scripts/internal/remote_alpha_upgrade_ags.py) and the ES
+# upgrade (scripts/internal/remote_alpha_upgrade_es.py) carry this block
+# word for word, and a test holds them together. It raises the carrier's
+# Refusal.
 GO_BUILDINFO_MAGIC = b"\xff Go buildinf:"
 
 
@@ -1964,17 +1963,26 @@ def build_settings_problem(blob, what):
 # reach anything in it. In the root go gets a new Go cache, module cache,
 # GOPATH, HOME and TMPDIR, so no cache of the caller's is used, and git a
 # new clone of the commit: git init with no template (so no hook), a git
-# config that build writes itself, and git fetch of the commit by its id
-# from the checkout, whose pack transfer hashes every object it receives.
-# So the clone holds exactly the commit's files, whatever the checkout's
-# objects, refs, worktree and attributes hold. The modules go needs come
+# config that build writes itself, and git fetch of the commit by its id,
+# at depth 1, from the checkout, whose pack transfer hashes every object it
+# receives. So the clone holds exactly the commit's files, whatever the
+# checkout's objects, refs, worktree and attributes hold. Depth 1 gives the
+# clone a shallow file of its own, so that a shallow checkout builds as a
+# full one does: go's VCS stamp reads only the commit itself, and without
+# the shallow file go's git log fails on the parents a shallow checkout
+# lacks. The modules go needs come
 # through go's own module download: GOPROXY is the caller's module download
 # cache as a file:// proxy, then https://proxy.golang.org (no direct, so no
 # version control program runs), and go checks every module's go.mod and
 # files against the commit's go.sum (GOFLAGS=-mod=readonly, GOSUMDB=off),
-# so that cache only supplies bytes the commit pins. The binaries are built
-# into the root and checked there, and the bytes checked are the bytes that
-# write_payload writes into the payload folder.
+# so that cache only supplies bytes the commit pins. Before go builds,
+# build runs go telemetry off with go build's environment, which turns go's
+# telemetry off in the root's HOME: go build then writes no counter file and
+# starts no telemetry process (go starts that in a session of its own and
+# does not wait for it, so the timeout's kill would not reach it, and it
+# would write in the root while the build removes it). The binaries are
+# built into the root and checked there, and the bytes checked are the
+# bytes that write_payload writes into the payload folder.
 #
 # What still comes from outside the root, which build therefore judges:
 # the go program and everything in GOROOT; the folders of BUILD_PATH and
@@ -2000,14 +2008,15 @@ def build_settings_problem(blob, what):
 #
 # What git reads. Every git that build runs (config, rev-parse and ls-tree
 # in the checkout; init, fetch with the upload-pack it starts, checkout,
-# rev-parse and ls-tree in the clone) and every git that go runs (status
-# and log in the clone, for the VCS stamp) gets HOME set to the root's own
-# empty folder and BUILD_GIT_ENV: no system or global git config and no
-# system attributes, no replace objects, no optional locks or prompts, and
+# rev-parse and ls-tree in the clone) and every git that go runs (status,
+# log, config, for-each-ref and cat-file in the clone, for the VCS stamp
+# and the main module's version) gets HOME set to the root's own empty
+# folder and BUILD_GIT_ENV: no system or global git config and no system
+# attributes, no replace objects, no optional locks or prompts, and
 # core.fsmonitor, hooks and automatic maintenance off at the command scope,
-# which no config overrides. Automatic maintenance would have git fetch
-# start a git that goes on in the background (maintenance.autoDetach, git
-# 2.47 and later) and writes in the clone while the root is removed. In the
+# which no config overrides. So no git here starts maintenance, which git
+# 2.47 and later leave running in the background, writing in the clone
+# while the root is removed (the fetch also passes --no-auto-gc). In the
 # checkout no git reads a worktree file, so none of its attributes or
 # filters runs.
 #
@@ -2037,7 +2046,10 @@ BUILD_GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "
                  "GIT_CONFIG_KEY_3": "gc.auto", "GIT_CONFIG_VALUE_3": "0"}
 # What build reads of the caller's environment: go env gets these and the
 # fixed settings below to name GOROOT and the caller's module cache, and
-# TMPDIR names the temporary folder the root goes into. go build gets none
+# TMPDIR names the temporary folder the root goes into. With the caller's
+# HOME, go's telemetry acts there for go env, outside the root, as for any
+# go command of the caller's: its counter files, and the upload process go
+# starts unless the caller's mode is off. go build gets none
 # of them: only the fixed settings, the root's folders, GOPROXY and
 # BUILD_GIT_ENV, so no GOFLAGS, GOPROXY, GOINSECURE or GONOSUMDB of the
 # caller's shapes what is built, and PATH is BUILD_PATH. GOWORK=off: without
@@ -2095,11 +2107,16 @@ def darwin_acl_text(path):
 
 def darwin_acl_write_problem(text, builder):
     """Why the macOS access control list text lets an account other than
-    builder and root write, or None. Each entry after the first line reads
-    tag:uuid:name:id:allow|deny[,flags]:rights, the flags being how the
-    entry is inherited. An entry for others to inherit counts as their own:
-    what is made in the folder takes it."""
-    for line in text.splitlines()[1:]:
+    builder and root write, or None. A text that is not empty starts with
+    the line acl_to_text writes first, !#acl 1, and each entry after it
+    reads tag:uuid:name:id:allow|deny[,flags]:rights, the flags being how
+    the entry is inherited; it is read from its end, since a name may hold
+    a colon. What does not read so is refused. An entry for others to
+    inherit counts as their own: what is made in the folder takes it."""
+    lines = text.splitlines()
+    if lines and lines[0] != "!#acl 1":
+        return f"its access control list is not in the form build reads ({lines[0]})"
+    for line in lines[1:]:
         if not line.strip():
             continue
         fields = line.split(":")
@@ -2108,7 +2125,7 @@ def darwin_acl_write_problem(text, builder):
             return f"its access control list holds an entry build cannot read ({line})"
         if kind[0] != "allow" or not set(fields[-1].split(",")) & BUILD_ACL_WRITE_RIGHTS:
             continue
-        if fields[0] == "user" and fields[3] in ("0", str(builder)):
+        if fields[0] == "user" and fields[-3] in ("0", str(builder)):
             continue
         return f"an entry of its access control list lets another account write ({line})"
     return None
@@ -2308,7 +2325,10 @@ def go_build(go, env, repo, out, package):
     """Build package of the clone at repo into out, with -trimpath and the
     VCS stamp, go's environment env and umask BUILD_UMASK, in a process
     group of its own that is killed if go outlives 15 minutes. Raises the
-    carrier's Refusal when go does not start or fails."""
+    carrier's Refusal when go does not start or fails, with the first 400
+    characters of what go said other than its "go: downloading" lines: a
+    new module cache gives one for each module, and the cause follows
+    them."""
     try:
         proc = subprocess.Popen([go, "build", "-trimpath", "-buildvcs=true", "-o", out, package], env=env, cwd=repo,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -2327,7 +2347,9 @@ def go_build(go, env, repo, out, package):
             raise Refusal(f"go build {package} did not finish within 900 s") from None
         raise
     if proc.returncode != 0:
-        raise Refusal(f"go build {package} failed: {err.decode(errors='replace').strip()[:400]}")
+        said = "\n".join(line for line in err.decode(errors="replace").splitlines()
+                         if not line.startswith("go: downloading "))
+        raise Refusal(f"go build {package} failed: {said.strip()[:400]}")
 
 
 def blob_problem(path, mode, oid):
@@ -2485,7 +2507,7 @@ def hermetic_build(go, checkout, commit, out_dir, packages, check_binary):
         build_git(["init", "--quiet", "--template=", clone], git_env, root)
         with open(os.path.join(clone, ".git", "config"), "w", encoding="utf-8") as handle:
             handle.write(BUILD_CLONE_CONFIG)
-        build_git(["fetch", "--quiet", "--no-tags", "--no-auto-gc", checkout, commit], git_env, clone)
+        build_git(["fetch", "--quiet", "--no-tags", "--no-auto-gc", "--depth=1", checkout, commit], git_env, clone)
         build_git(["checkout", "--quiet", "--detach", commit], git_env, clone)
         head = build_git(["rev-parse", "--verify", "HEAD"], git_env, clone).strip()
         if head != commit:
@@ -2499,6 +2521,9 @@ def hermetic_build(go, checkout, commit, out_dir, packages, check_binary):
             proxy = "file://" + seed + "," + proxy
         env = dict(BUILD_ENV_FIXED, HOME=folders["home"], TMPDIR=folders["tmp"], GOCACHE=folders["gocache"],
                    GOMODCACHE=folders["gomodcache"], GOPATH=folders["gopath"], GOPROXY=proxy, **BUILD_GIT_ENV)
+        proc = build_run([go, "telemetry", "off"], env, folders["home"])
+        if proc.returncode != 0:
+            raise Refusal(f"go telemetry off failed: {proc.stderr.decode(errors='replace').strip()[:400]}")
         blobs = {}
         for name, package in packages:
             out = os.path.join(folders["out"], name)
