@@ -189,7 +189,7 @@ func dropGroupAndOtherWrite(t *testing.T, root string) {
 
 func (r *agsBuildRepo) git(args ...string) string {
 	r.t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", r.repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"}, args...)...)
+	cmd := exec.Command("git", append([]string{"-C", r.repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0"}, args...)...)
 	cmd.Dir = r.repo
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -458,8 +458,12 @@ func callerGit(t *testing.T) (dir, ran string) {
 
 // buildGitEnv is what the build adds to the environment of go and of every
 // git it runs: no system or global git config and no system attributes, no
-// replace objects, no optional locks or prompts, and core.fsmonitor and
-// hooks off at the command scope. The tests pin each value here. What only
+// replace objects, no optional locks or prompts, and core.fsmonitor, hooks
+// and automatic maintenance off at the command scope. The tests pin each
+// value here. A git of 2.47 or later would start automatic maintenance in
+// the background after git fetch, which wrote in a build root that was
+// being removed on macOS's runner; Linux runners' git is older, so only
+// the pin holds that here. What only
 // some have no case for: GIT_CONFIG_NOSYSTEM and GIT_ATTR_NOSYSTEM keep out
 // /etc files, which a test would have to change on the host; no git the
 // build runs (status, log, rev-parse, ls-tree) runs a hook, so
@@ -468,8 +472,9 @@ func callerGit(t *testing.T) (dir, ran string) {
 // sits behind the clone check, which refuses anything but folders and
 // regular files first (check 3 of the AGS upgrade, T93-1).
 var buildGitEnv = map[string]string{"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_ATTR_NOSYSTEM": "1",
-	"GIT_NO_REPLACE_OBJECTS": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_COUNT": "2",
-	"GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false", "GIT_CONFIG_KEY_1": "core.hooksPath", "GIT_CONFIG_VALUE_1": "/dev/null"}
+	"GIT_NO_REPLACE_OBJECTS": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_COUNT": "4",
+	"GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false", "GIT_CONFIG_KEY_1": "core.hooksPath", "GIT_CONFIG_VALUE_1": "/dev/null",
+	"GIT_CONFIG_KEY_2": "maintenance.auto", "GIT_CONFIG_VALUE_2": "false", "GIT_CONFIG_KEY_3": "gc.auto", "GIT_CONFIG_VALUE_3": "0"}
 
 // callerGitConfigHome makes a home folder for the caller whose git config
 // sends git's trace2 events to a file, and shows that a git run from that

@@ -8685,11 +8685,13 @@ Operator interface:
   `PATH=/usr/bin:/bin`, the root's empty `HOME`, `GIT_CONFIG_NOSYSTEM=1`,
   `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_ATTR_NOSYSTEM=1`,
   `GIT_NO_REPLACE_OBJECTS=1`, `GIT_OPTIONAL_LOCKS=0`,
-  `GIT_TERMINAL_PROMPT=0`, and `core.fsmonitor=false` and
-  `core.hooksPath=/dev/null` at the command scope (`GIT_CONFIG_COUNT`), which
-  no config overrides: no system or user git config or attributes, `.netrc`
-  or Go telemetry of the caller's reaches them, and no hook or file system
-  monitor runs. In the checkout no `git` reads a worktree file, so none of
+  `GIT_TERMINAL_PROMPT=0`, and `core.fsmonitor=false`,
+  `core.hooksPath=/dev/null`, `maintenance.auto=false` and `gc.auto=0` at
+  the command scope (`GIT_CONFIG_COUNT`), which no config overrides: no
+  system or user git config or attributes, `.netrc` or Go telemetry of the
+  caller's reaches them, and no hook, file system monitor or automatic
+  maintenance runs (git 2.47 and later would run that in the background
+  after `git fetch`, writing in the clone while the root is removed). In the checkout no `git` reads a worktree file, so none of
   its attributes or filters runs.
 - What go compiles. `build` compares the clone's files with the tree of the
   commit itself, by their git blob hashes and modes, after the checkout and

@@ -208,15 +208,30 @@ VERDICTS = ("pass", "fail", "skip")
 # The time limit that every go test of the gate that runs tests gives each
 # test binary, in place of go test's default of 10 minutes. A test binary
 # that runs longer panics with the stacks of its goroutines and the names of
-# the tests still running. The slowest package, execution-substrate/es/app,
-# took 393 to 432 seconds on most runs of 2026-11-24 and 25 and 578 seconds
-# on a slower runner; on a slower one still, with about 20 seconds of new
-# tests, it reached the default. Runners differ by up to half in speed, so
-# 20 minutes, about twice the slowest run seen, holds that spread with room
-# for the package to grow. A hung test binary still stops within 20 minutes,
-# inside the job's own time limit in each workflow that runs the gate, so
-# the log shows where it hung.
-TIME_LIMIT = "20m"
+# the tests still running. The slowest package is now
+# execution-substrate/scripts: on the two trees trunk_dev has had since ES PR
+# #70 merged (those of #70 and #92), its runs took 821 to 1033 seconds on
+# Linux and 703 to 1143 seconds on macOS (the run with nothing skipped,
+# 1143 s in run 47440365165). Of all its runs in CI so far, the slowest that
+# ended took 1144 s (run 47455955600, the same macOS run on ES PR #93's
+# 44b4bf8), and on that PR's 12bb02b the same run went past the earlier
+# limit of 20 minutes and was stopped there, so how long it would have taken
+# is not known (run 47486622556). Comparable runs of one tree (the same run
+# of the same step) have differed by up to 1.49 times on a runner that was
+# slower throughout the job: 325 s against 483 s on macOS, on the same
+# runner image (runs 45563767720 and 45569786235). That is 1.486 times,
+# within 1 percent of the 1.5 times assumed below. They differed once by
+# 1.88 times, from a stall of about 488 seconds inside one run on a runner
+# that was not slower (run 47302594128). The limit assumes a runner 50
+# percent slower than the slowest run that ended, with one such stall on
+# top: 1.5 times 1144 s, and 488 s, make 2204 s, inside the 2400 s of 40
+# minutes, about twice the slowest run that ended. That holds if a stall
+# adds a fixed time. A stall that grows with the run would not fit (1.88
+# times 1.5 times 1144 s is 3226 s), and which of the two that one stall was
+# is not known. A hung test binary still stops within 40 minutes, inside the
+# job's own time limit in each workflow that runs the gate, so the log shows
+# where it hung.
+TIME_LIMIT = "40m"
 
 # The observed run. See "The observed run" above.
 #

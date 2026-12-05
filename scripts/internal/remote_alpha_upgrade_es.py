@@ -2118,9 +2118,12 @@ def build_settings_problem(blob, what):
 # and log in the clone, for the VCS stamp) gets HOME set to the root's own
 # empty folder and BUILD_GIT_ENV: no system or global git config and no
 # system attributes, no replace objects, no optional locks or prompts, and
-# core.fsmonitor and hooks off at the command scope, which no config
-# overrides. In the checkout no git reads a worktree file, so none of its
-# attributes or filters runs.
+# core.fsmonitor, hooks and automatic maintenance off at the command scope,
+# which no config overrides. Automatic maintenance would have git fetch
+# start a git that goes on in the background (maintenance.autoDetach, git
+# 2.47 and later) and writes in the clone while the root is removed. In the
+# checkout no git reads a worktree file, so none of its attributes or
+# filters runs.
 #
 # What go compiles. build compares the clone's files with the tree of the
 # commit itself, by their git blob hashes and modes, after the checkout and
@@ -2142,8 +2145,10 @@ BUILD_UMASK = 0o077
 BUILD_INPUTS_SHOWN = 20
 BUILD_GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_ATTR_NOSYSTEM": "1",
                  "GIT_NO_REPLACE_OBJECTS": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
-                 "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false",
-                 "GIT_CONFIG_KEY_1": "core.hooksPath", "GIT_CONFIG_VALUE_1": "/dev/null"}
+                 "GIT_CONFIG_COUNT": "4", "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false",
+                 "GIT_CONFIG_KEY_1": "core.hooksPath", "GIT_CONFIG_VALUE_1": "/dev/null",
+                 "GIT_CONFIG_KEY_2": "maintenance.auto", "GIT_CONFIG_VALUE_2": "false",
+                 "GIT_CONFIG_KEY_3": "gc.auto", "GIT_CONFIG_VALUE_3": "0"}
 # What build reads of the caller's environment: go env gets these and the
 # fixed settings below to name GOROOT and the caller's module cache, and
 # TMPDIR names the temporary folder the root goes into. go build gets none
