@@ -1,0 +1,535 @@
+package scripts_test
+
+import (
+	"archive/zip"
+	"bytes"
+	"debug/buildinfo"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"testing"
+)
+
+// The builds of the AGS upgrade and the ES upgrade are hermetic by
+// construction (check 4 of the AGS upgrade, U93-1 to U93-3): each runs go and
+// git in a new build root, with a clone of its own and go folders of its
+// own, and judges only what still comes from outside that root. These tests
+// pin the parts of that the build tests with the fake go do not: access
+// control lists, the clone comparison and git's environment, read through
+// the shared build inputs block, and the module download, with the real go.
+
+// upgradeProbePrelude loads the upgrade helper at argv[1] as the module m.
+const upgradeProbePrelude = `
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+`
+
+// upgradeProbe runs body after upgradeProbePrelude for the upgrade helper at
+// script, a path of the repository, with args as argv[2:] and env added to
+// the test's environment, and returns what it printed, as JSON, into got.
+func upgradeProbe(t *testing.T, script, body string, got any, env []string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("python3", append([]string{"-I", "-B", "-c", upgradeProbePrelude + body, repoPath(script)}, args...)...)
+	cmd.Dir = t.TempDir()
+	cmd.Env = append(os.Environ(), env...)
+	output, err := cmd.Output()
+	if err != nil {
+		var stderr []byte
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			stderr = exitErr.Stderr
+		}
+		t.Fatalf("%v: %s %s", err, output, stderr)
+	}
+	if err := json.Unmarshal(output, got); err != nil {
+		t.Fatalf("%v: %s", err, output)
+	}
+}
+
+// The git that build runs gets the build's own empty HOME, BUILD_PATH and
+// the pinned settings, whatever the caller's HOME (check 4 of the AGS
+// upgrade, S94-4).
+func TestAGSAndESUpgradesGiveGitTheBuildsOwnHome(t *testing.T) {
+	for _, script := range []string{upgradeAGSPython, upgradeESPython} {
+		t.Run(filepath.Base(script), func(t *testing.T) {
+			var got map[string]string
+			upgradeProbe(t, script, `print(json.dumps(m.build_git_env("/the/build/home")))`, &got, []string{"HOME=/the/caller/home"})
+			want := map[string]string{"HOME": "/the/build/home", "PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+			for key, value := range buildGitEnv {
+				want[key] = value
+			}
+			if len(got) != len(want) {
+				t.Errorf("git env %v, want %v", got, want)
+			}
+			for key, value := range want {
+				if got[key] != value {
+					t.Errorf("git env %s=%q, want %q", key, got[key], value)
+				}
+			}
+		})
+	}
+}
+
+// A .git below the top of the build's clone is a file or folder the commit
+// lacks, as any other: only the clone's own .git at its top is left out of
+// the comparison (check 4 of the AGS upgrade, S94-3). The clone is a new
+// clone of the commit, so such a .git could only come from go; the probe
+// puts one into a repository of the test's and asks clone_tree_problems.
+func TestAGSAndESUpgradesRefuseANestedDotGitInTheClone(t *testing.T) {
+	repo := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(filepath.Join(repo, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "sub", "a.txt"), []byte("a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) {
+		cmd := exec.Command("git", append([]string{"-C", repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"}, args...)...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	git("init", "-q")
+	git("add", ".")
+	git("commit", "-q", "-m", "fixture")
+	const probe = `print(json.dumps(m.clone_tree_problems(sys.argv[2], m.build_git_env(sys.argv[3]))))`
+	home := t.TempDir()
+	for _, script := range []string{upgradeAGSPython, upgradeESPython} {
+		t.Run(filepath.Base(script), func(t *testing.T) {
+			var got []string
+			upgradeProbe(t, script, probe, &got, nil, repo, home)
+			if len(got) != 0 {
+				t.Fatalf("the commit's own clone: %q", got)
+			}
+		})
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "sub", ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{filepath.Join("sub", ".git", "config"): "[core]\n", ".github/.git": "gitdir: /elsewhere\n"} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(repo, name)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, script := range []string{upgradeAGSPython, upgradeESPython} {
+		t.Run(filepath.Base(script)+" with nested .git", func(t *testing.T) {
+			var got []string
+			upgradeProbe(t, script, probe, &got, nil, repo, home)
+			want := []string{".github/.git is not in the commit", "sub/.git/config is not in the commit"}
+			sort.Strings(got)
+			if strings.Join(got, "\n") != strings.Join(want, "\n") {
+				t.Fatalf("problems %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// The build reads a macOS access control list from the text acl_to_text
+// writes: an entry that allows any right that changes a file, or what a
+// folder holds, to an account other than the builder (uid 501 here) and
+// root is a problem; a deny entry, an entry with only reading rights and
+// an entry for the builder or root are not; and a line it cannot read is a
+// problem too. The probe runs on every system: it reads text only.
+func TestAGSAndESUpgradesReadMacOSAccessControlLists(t *testing.T) {
+	const uuid = "ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C"
+	writes := []string{"write", "append", "add_file", "add_subdirectory", "delete", "delete_child", "writeattr", "writeextattr", "writesecurity", "chown"}
+	cases := map[string]string{
+		"user:" + uuid + ":builder:501:allow:read,write,append,delete,file_inherit,directory_inherit":  "",
+		"user:" + uuid + ":root:0:allow:write,chown":                                                   "",
+		"group:" + uuid + ":everyone:12:deny:delete":                                                   "",
+		"group:" + uuid + ":admin:80:allow:read,execute,readattr,readextattr,readsecurity,list,search": "",
+		"group:" + uuid + ":wheel:0:allow:add_file":                                                    "an entry of its access control list lets another account write (group:" + uuid + ":wheel:0:allow:add_file)",
+		"user:" + uuid + ":other:502:allow:read":                                                       "",
+		"not an entry":                                                                                 "its access control list holds an entry build cannot read (not an entry)",
+		"user:" + uuid + ":other:502:maybe:write":                                                      "its access control list holds an entry build cannot read (user:" + uuid + ":other:502:maybe:write)",
+	}
+	for _, right := range writes {
+		entry := "user:" + uuid + ":other:502:allow:read," + right
+		cases[entry] = "an entry of its access control list lets another account write (" + entry + ")"
+		entry = "group:" + uuid + ":everyone:12:allow:" + right + ",directory_inherit"
+		cases[entry] = "an entry of its access control list lets another account write (" + entry + ")"
+	}
+	var texts []string
+	var wants []string
+	for entry, want := range cases {
+		texts = append(texts, "!#acl 1\n"+entry+"\n")
+		wants = append(wants, want)
+	}
+	// An entry that is a problem after ones that are not is still found.
+	texts = append(texts, "!#acl 1\ngroup:"+uuid+":everyone:12:deny:delete\nuser:"+uuid+":other:502:allow:delete_child\n", "!#acl 1\n", "")
+	wants = append(wants, "an entry of its access control list lets another account write (user:"+uuid+":other:502:allow:delete_child)", "", "")
+	raw, err := json.Marshal(texts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const probe = `print(json.dumps([m.darwin_acl_write_problem(text, 501) or "" for text in json.loads(sys.argv[2])]))`
+	for _, script := range []string{upgradeAGSPython, upgradeESPython} {
+		t.Run(filepath.Base(script), func(t *testing.T) {
+			var got []string
+			upgradeProbe(t, script, probe, &got, nil, string(raw))
+			if len(got) != len(wants) {
+				t.Fatalf("got %d answers for %d lists", len(got), len(wants))
+			}
+			for i := range wants {
+				if got[i] != wants[i] {
+					t.Errorf("list %q: %q, want %q", texts[i], got[i], wants[i])
+				}
+			}
+		})
+	}
+}
+
+// Linux POSIX access control list tags, as the kernel stores them in the
+// system.posix_acl_access and system.posix_acl_default attributes.
+const (
+	aclUserObj  = 0x01
+	aclUser     = 0x02
+	aclGroupObj = 0x04
+	aclMask     = 0x10
+	aclOther    = 0x20
+	aclNoID     = 0xffffffff
+)
+
+// setPosixACL sets the attribute name of path to the POSIX access control
+// list of entries ({tag, rights, id}), through Python's os.setxattr, which
+// this test binary may lack on the system it is built for.
+func setPosixACL(t *testing.T, path, name string, entries ...[3]uint32) {
+	t.Helper()
+	value := binary.LittleEndian.AppendUint32(nil, 2)
+	for _, entry := range entries {
+		value = binary.LittleEndian.AppendUint16(value, uint16(entry[0]))
+		value = binary.LittleEndian.AppendUint16(value, uint16(entry[1]))
+		value = binary.LittleEndian.AppendUint32(value, entry[2])
+	}
+	cmd := exec.Command("python3", "-I", "-c", "import os, sys\nos.setxattr(sys.argv[1], sys.argv[2], bytes.fromhex(sys.argv[3]), follow_symlinks=False)",
+		path, name, hex.EncodeToString(value))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("set %s on %s: %v %s", name, path, err, out)
+	}
+}
+
+// setDefaultACL gives the folder at path a minimal default access control
+// list, which what is made in it takes.
+func setDefaultACL(t *testing.T, path string) {
+	setPosixACL(t, path, "system.posix_acl_default", [3]uint32{aclUserObj, 7, aclNoID}, [3]uint32{aclGroupObj, 5, aclNoID}, [3]uint32{aclOther, 5, aclNoID})
+}
+
+// macACL adds the entry to the access control list of path with chmod +a.
+func macACL(t *testing.T, path, entry string) {
+	t.Helper()
+	if out, err := exec.Command("/bin/chmod", "+a", entry, path).CombinedOutput(); err != nil {
+		t.Fatalf("chmod +a %q %s: %v %s", entry, path, err, out)
+	}
+}
+
+// The build refuses an access control list through which an account other
+// than the builder and root could change what it builds from, or what is
+// made in the build root: on Linux a default list on any folder it judges
+// (an access list's rights for others are bounded by its mask, which is the
+// group's bits of the mode the build already judges), and on macOS an entry
+// that allows another account a right that writes; and a build root that
+// carries any list (check 4 of the AGS upgrade, U93-1). Each system's
+// cases run on that system, with its own way of setting a list.
+func TestAGSAndESUpgradesRefuseAccessControlListsOthersCouldWriteThrough(t *testing.T) {
+	type aclCase struct {
+		name string
+		set  func(t *testing.T, r *agsBuildRepo) (out string)
+		says []string // what stderr holds, with %t for the folder that holds the fixture; none when the build goes through
+	}
+	var cases []aclCase
+	payload := func(t *testing.T) string { return filepath.Join(t.TempDir(), "payload") }
+	switch runtime.GOOS {
+	case "linux":
+		cases = []aclCase{
+			{"a default list on the temporary folder", func(t *testing.T, r *agsBuildRepo) string {
+				setDefaultACL(t, r.tmp)
+				return payload(t)
+			}, []string{"the temporary folder: %t/tmp carries a default access control list, which what is made in it takes"}},
+			{"a default list on a folder of GOROOT", func(t *testing.T, r *agsBuildRepo) string {
+				src := filepath.Join(r.state, "goroot", "src")
+				if err := os.Mkdir(src, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				setDefaultACL(t, src)
+				return payload(t)
+			}, []string{"GOROOT: %t/state/goroot/src carries a default access control list"}},
+			{"a default list on a folder of the checkout's .git", func(t *testing.T, r *agsBuildRepo) string {
+				setDefaultACL(t, filepath.Join(r.repo, ".git", "objects"))
+				return payload(t)
+			}, []string{"the checkout: %t/repo/.git/objects carries a default access control list"}},
+			{"a default list on the folder the payload folder goes into", func(t *testing.T, r *agsBuildRepo) string {
+				drop := filepath.Join(filepath.Dir(r.repo), "drop")
+				if err := os.Mkdir(drop, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				setDefaultACL(t, drop)
+				return filepath.Join(drop, "payload")
+			}, []string{"the payload folder: %t/drop carries a default access control list"}},
+			// An access list that gives another account all rights, masked
+			// to the group's bits r-x, lets it write nothing.
+			{"an access list for another account, masked", func(t *testing.T, r *agsBuildRepo) string {
+				setPosixACL(t, r.tmp, "system.posix_acl_access", [3]uint32{aclUserObj, 7, aclNoID}, [3]uint32{aclUser, 7, 4242},
+					[3]uint32{aclGroupObj, 5, aclNoID}, [3]uint32{aclMask, 5, aclNoID}, [3]uint32{aclOther, 5, aclNoID})
+				if mode := fileMode(t, r.tmp).Perm(); mode != 0o755 {
+					t.Fatalf("the temporary folder has mode %v with the list, want 0755", mode)
+				}
+				return payload(t)
+			}, nil},
+		}
+	case "darwin":
+		me, err := user.Current()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cases = []aclCase{
+			{"an entry that lets everyone add to the temporary folder", func(t *testing.T, r *agsBuildRepo) string {
+				macACL(t, r.tmp, "everyone allow add_file,add_subdirectory")
+				return payload(t)
+			}, []string{"the temporary folder: %t/tmp: an entry of its access control list lets another account write (group:", ":everyone:12:allow:add_file,add_subdirectory)"}},
+			{"an entry that lets everyone write a file of GOROOT", func(t *testing.T, r *agsBuildRepo) string {
+				version := filepath.Join(r.state, "goroot", "VERSION")
+				if err := os.WriteFile(version, []byte("go1.26.5\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				macACL(t, version, "everyone allow write")
+				return payload(t)
+			}, []string{"GOROOT: %t/state/goroot/VERSION: an entry of its access control list lets another account write (group:"}},
+			{"an entry that lets everyone write a file of the checkout's .git", func(t *testing.T, r *agsBuildRepo) string {
+				macACL(t, filepath.Join(r.repo, ".git", "HEAD"), "everyone allow write")
+				return payload(t)
+			}, []string{"the checkout: %t/repo/.git/HEAD: an entry of its access control list lets another account write (group:"}},
+			{"entries for the builder, and an entry that denies", func(t *testing.T, r *agsBuildRepo) string {
+				macACL(t, r.tmp, me.Username+" allow add_file,add_subdirectory")
+				macACL(t, r.tmp, "everyone deny delete")
+				return payload(t)
+			}, nil},
+			// The builder's own entry, which new folders in the temporary
+			// folder inherit: the build root then carries a list.
+			{"an entry the build root inherits", func(t *testing.T, r *agsBuildRepo) string {
+				macACL(t, r.tmp, me.Username+" allow add_file,add_subdirectory,directory_inherit")
+				return payload(t)
+			}, []string{"the build root: %t/tmp/remote-alpha-build-", " carries an access control list"}},
+		}
+	default:
+		t.Fatalf("no access control list cases for %s", runtime.GOOS)
+	}
+	for _, script := range []string{upgradeAGSPython, upgradeESPython} {
+		for _, tc := range cases {
+			t.Run(filepath.Base(script)+": "+tc.name, func(t *testing.T) {
+				r := newBuildRepo(t, script)
+				goBin := r.fakeGo("go1.26.5", r.commit, "false")
+				out := tc.set(t, r)
+				_, stderr, code := r.build(goBin, out, r.commit)
+				requireNoBuildRoot(t, r.tmp)
+				if len(tc.says) == 0 {
+					if code != 0 {
+						t.Fatalf("build: exit %d\n%s", code, stderr)
+					}
+					return
+				}
+				for _, part := range tc.says {
+					want := strings.ReplaceAll(part, "%t", filepath.Dir(r.repo))
+					if code != 1 || !strings.Contains(stderr, "could change what go builds from: ") || !strings.Contains(stderr, want) {
+						t.Fatalf("build: exit %d, stderr %q, want %q", code, stderr, want)
+					}
+				}
+				if _, err := os.Lstat(out); err == nil {
+					t.Fatalf("a refused build made the payload folder")
+				}
+			})
+		}
+	}
+}
+
+// moduleZip is the zip of module path at version holding files, laid out as
+// go's module proxy protocol serves it.
+func moduleZip(t *testing.T, path, version string, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := zip.NewWriter(&buf)
+	for name, data := range files {
+		f, err := w.Create(path + "@" + version + "/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write([]byte(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// The build's module cache is new, so go downloads every module the commit
+// needs: first from the caller's module download cache as a file:// proxy,
+// then from proxy.golang.org, with GOFLAGS=-mod=readonly and GOSUMDB=off, so
+// that go takes a module only as the commit's go.sum pins it (check 4 of the
+// AGS upgrade, U93-1). This test builds, with the real go, a commit that
+// needs a module that only the caller's download cache holds: the build
+// takes it; with the module's zip there changed, go refuses it; and with
+// the commit's go.sum gone, go refuses to build. The ES upgrade carries the
+// same block (TestAGSAndESUpgradesCheckTheBuildInputsAlike).
+func TestAGSUpgradeBuildTakesModulesOnlyAsGoSumPinsThem(t *testing.T) {
+	const dep, version = "example.invalid/dep", "v1.0.0"
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if goBin, err = filepath.Abs(goBin); err != nil {
+		t.Fatal(err)
+	}
+	goBin = privateGo(t, goBin)
+	// A proxy folder of the test's that serves the module.
+	proxy := t.TempDir()
+	at := filepath.Join(proxy, filepath.FromSlash(dep), "@v")
+	if err := os.MkdirAll(at, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	modFile := "module " + dep + "\n\ngo 1.26\n"
+	for name, data := range map[string][]byte{"list": []byte(version + "\n"), version + ".info": []byte(`{"Version":"` + version + `","Time":"2026-01-01T00:00:00Z"}`),
+		version + ".mod": []byte(modFile),
+		version + ".zip": moduleZip(t, dep, version, map[string]string{"go.mod": modFile, "dep.go": "package dep\n\nconst Name = \"dep\"\n"})} {
+		if err := os.WriteFile(filepath.Join(at, name), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The checkout: a module that needs it.
+	base := t.TempDir()
+	if err := os.Chmod(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(base, "repo")
+	files := map[string]string{
+		"go.mod":          "module execution-substrate\n\ngo 1.26.5\n\nrequire " + dep + " " + version + "\n",
+		"cmd/ags/main.go": "package main\n\nimport \"" + dep + "\"\n\nfunc main() { println(dep.Name) }\n",
+		"scripts/internal/agsconfigcheck/main.go": "package main\n\nfunc main() {}\n",
+		filepath.FromSlash(upgradeAGSPython):      mustRead(t, repoPath(upgradeAGSPython)),
+	}
+	for name, data := range files {
+		path := filepath.Join(repo, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// go mod tidy writes go.sum from the proxy, through the caller's module
+	// cache, whose download cache then holds the module. -modcacherw leaves
+	// that cache writable, so that the test's cleanup can remove it when the
+	// test does not run as root.
+	modcache := filepath.Join(t.TempDir(), "gomodcache")
+	goEnv := []string{"GOWORK=off", "GOENV=off", "GOTOOLCHAIN=local", "GOFLAGS=-modcacherw", "GOSUMDB=off", "GONOSUMDB=", "GOPRIVATE=", "GONOPROXY=",
+		"GOPROXY=file://" + proxy, "GOMODCACHE=" + modcache, "GOCACHE=" + filepath.Join(t.TempDir(), "gocache"), "GOPATH=" + filepath.Join(t.TempDir(), "gopath")}
+	tidy := exec.Command(goBin, "mod", "tidy")
+	tidy.Dir = repo
+	tidy.Env = append(os.Environ(), goEnv...)
+	if out, err := tidy.CombinedOutput(); err != nil {
+		t.Fatalf("go mod tidy: %v\n%s", err, out)
+	}
+	sum := mustRead(t, filepath.Join(repo, "go.sum"))
+	if !strings.Contains(sum, dep+" "+version+" h1:") {
+		t.Fatalf("go.sum %q does not pin %s", sum, dep)
+	}
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"}, args...)...)
+		cmd.Dir = repo
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-q")
+	git("add", ".")
+	git("commit", "-q", "-m", "fixture")
+	commit := git("rev-parse", "HEAD")
+	dropGroupAndOtherWrite(t, repo)
+	tmp := t.TempDir()
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seed := filepath.Join(modcache, "cache", "download")
+	before := treeListing(t, seed)
+	build := func(commit string) (string, string, int) {
+		t.Helper()
+		out := filepath.Join(t.TempDir(), "payload")
+		cmd := exec.Command("python3", "-I", "-B", filepath.Join(repo, filepath.FromSlash(upgradeAGSPython)), "build", "--out", out, "--commit", commit, "--go", goBin)
+		cmd.Dir = t.TempDir()
+		cmd.Env = append(os.Environ(), "GOMODCACHE="+modcache, "GOPATH=", "TMPDIR="+tmp, "HOME="+t.TempDir())
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		code := 0
+		if err := cmd.Run(); err != nil {
+			exitErr, ok := err.(*exec.ExitError)
+			if !ok {
+				t.Fatal(err)
+			}
+			code = exitErr.ExitCode()
+		}
+		requireNoBuildRoot(t, tmp)
+		return out, stderr.String(), code
+	}
+
+	out, stderr, code := build(commit)
+	if code != 0 {
+		t.Fatalf("build: exit %d\n%s", code, stderr)
+	}
+	info, err := buildinfo.ReadFile(filepath.Join(out, "ags"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pinned string
+	for _, line := range strings.Split(sum, "\n") {
+		if fields := strings.Fields(line); len(fields) == 3 && fields[0] == dep && fields[1] == version {
+			pinned = fields[2]
+		}
+	}
+	if len(info.Deps) != 1 || info.Deps[0].Path != dep || info.Deps[0].Version != version || info.Deps[0].Sum != pinned {
+		t.Fatalf("ags was built with %+v, want %s %s %s", info.Deps, dep, version, pinned)
+	}
+	if after := treeListing(t, seed); after != before {
+		t.Fatalf("the build changed the caller's module download cache:\n%s\nwas\n%s", after, before)
+	}
+
+	// The module's zip in the caller's download cache, which go made
+	// read-only, changed.
+	zipPath := filepath.Join(seed, filepath.FromSlash(dep), "@v", version+".zip")
+	if err := os.Chmod(filepath.Dir(zipPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(zipPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(zipPath, moduleZip(t, dep, version, map[string]string{"go.mod": modFile, "dep.go": "package dep\n\nconst Name = \"changed\"\n"}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := build(commit); code != 1 || !strings.Contains(stderr, "go build ./cmd/ags failed: ") ||
+		!strings.Contains(stderr, "verifying "+dep+"@"+version+": checksum mismatch") {
+		t.Fatalf("build with a changed module zip: exit %d\n%s", code, stderr)
+	}
+
+	// A commit without go.sum: go does not add what is missing.
+	git("rm", "-q", "go.sum")
+	git("commit", "-q", "-m", "no go.sum")
+	dropGroupAndOtherWrite(t, repo)
+	if _, stderr, code := build(git("rev-parse", "HEAD")); code != 1 || !strings.Contains(stderr, "go build ./cmd/ags failed: ") ||
+		!strings.Contains(stderr, "missing go.sum entry") {
+		t.Fatalf("build of a commit without go.sum: exit %d\n%s", code, stderr)
+	}
+}
