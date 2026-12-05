@@ -8,6 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -377,6 +380,15 @@ func TestAGSAndESUpgradesCheckTheBuildInputsAlike(t *testing.T) {
 			if blocks[k] != blocks[0] {
 				t.Errorf("the blocks %q of %s and %s differ", strings.TrimSpace(start), sharedBuildBlockCarriers[0], sharedBuildBlockCarriers[k])
 			}
+		}
+		// The block names the files that carry it, and no other (N93-1 of
+		// check 5 of the AGS upgrade).
+		named := regexp.MustCompile(`scripts/[A-Za-z0-9_/]+\.py`).FindAllString(blocks[0], -1)
+		sort.Strings(named)
+		named = slices.Compact(named)
+		carriers := slices.Sorted(slices.Values(sharedBuildBlockCarriers))
+		if !slices.Equal(named, carriers) {
+			t.Errorf("the block %q names %v as its carriers, want %v", strings.TrimSpace(start), named, carriers)
 		}
 	}
 }
