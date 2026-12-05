@@ -429,15 +429,14 @@ print(json.dumps(answers))`
 	}
 }
 
-// On Linux the build root is refused for any list, an access list too, while
-// a folder of the inputs only for a default list (an access list is held to
-// the group's mode bits); a folder others can write is refused even with the
-// sticky bit unless that is allowed for it; and a link in a path is judged
-// by the folders it leads to as well (S95-4 of check 5 of the AGS upgrade).
-func TestAGSAndESUpgradesJudgeLinuxListsStickyFoldersAndLinks(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("Linux access control lists and modes")
-	}
+// A folder others can write is refused even with the sticky bit unless that
+// is allowed for it, and a link in a path is judged by the folders it leads
+// to as well; and on Linux the build root is refused for any list, an access
+// list too, while a folder of the inputs only for a default list (an access
+// list is held to the group's mode bits). S95-4 of check 5 of the AGS
+// upgrade. The lists are Linux's, so on another system only the folders and
+// the link are judged.
+func TestAGSAndESUpgradesJudgeStickyFoldersLinksAndLinuxLists(t *testing.T) {
 	base := t.TempDir()
 	if err := os.Chmod(base, 0o755); err != nil {
 		t.Fatal(err)
@@ -453,8 +452,11 @@ func TestAGSAndESUpgradesJudgeLinuxListsStickyFoldersAndLinks(t *testing.T) {
 		return path
 	}
 	withList := folder("withlist", 0o755)
-	setPosixACL(t, withList, "system.posix_acl_access", [3]uint32{aclUserObj, 7, aclNoID}, [3]uint32{aclUser, 7, 4242},
-		[3]uint32{aclGroupObj, 5, aclNoID}, [3]uint32{aclMask, 5, aclNoID}, [3]uint32{aclOther, 5, aclNoID})
+	linux := runtime.GOOS == "linux"
+	if linux {
+		setPosixACL(t, withList, "system.posix_acl_access", [3]uint32{aclUserObj, 7, aclNoID}, [3]uint32{aclUser, 7, 4242},
+			[3]uint32{aclGroupObj, 5, aclNoID}, [3]uint32{aclMask, 5, aclNoID}, [3]uint32{aclOther, 5, aclNoID})
+	}
 	sticky := folder("sticky", 0o777|os.ModeSticky)
 	open := folder("open", 0o755)
 	if err := os.Mkdir(filepath.Join(open, "inner"), 0o755); err != nil {
@@ -465,6 +467,12 @@ func TestAGSAndESUpgradesJudgeLinuxListsStickyFoldersAndLinks(t *testing.T) {
 	}
 	link := filepath.Join(base, "link")
 	if err := os.Symlink(filepath.Join(open, "inner"), link); err != nil {
+		t.Fatal(err)
+	}
+	// The build names the folder the link leads to by its real path, which
+	// on macOS is under /private/var, not /var.
+	realOpen, err := filepath.EvalSymlinks(open)
+	if err != nil {
 		t.Fatal(err)
 	}
 	raw, err := json.Marshal([]string{withList, sticky, link})
@@ -500,10 +508,10 @@ print(json.dumps({
 				Link            []string `json:"link"`
 			}
 			upgradeProbe(t, script, probe, &got, nil, string(raw))
-			if got.ListAny != withList+" carries an access control list" {
+			if linux && got.ListAny != withList+" carries an access control list" {
 				t.Errorf("an access list, any list refused: %q", got.ListAny)
 			}
-			if got.ListDefaultOnly != "" {
+			if linux && got.ListDefaultOnly != "" {
 				t.Errorf("an access list, only a default list refused: %q", got.ListDefaultOnly)
 			}
 			if !found(got.StickyRefused, sticky, "is writable by its group or others") {
@@ -512,7 +520,7 @@ print(json.dumps({
 			if found(got.StickyAllowed, sticky, "is writable by its group or others") {
 				t.Errorf("a sticky folder others can write, allowed: %q", got.StickyAllowed)
 			}
-			if !found(got.Link, open, "is writable by its group or others") {
+			if !found(got.Link, realOpen, "is writable by its group or others") {
 				t.Errorf("a link into a folder others can write: %q", got.Link)
 			}
 		})
