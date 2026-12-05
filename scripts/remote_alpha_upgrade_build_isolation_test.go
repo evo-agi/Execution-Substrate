@@ -358,21 +358,34 @@ func TestRemoteAlphaUpgradeESBuildIgnoresAGoWorkAndAGoEnvFile(t *testing.T) {
 	c.requireUntouched(t, c.build(t), []string{"es", "es-runtime-support", "esconfigcheck"})
 }
 
-// The AGS upgrade and the ES upgrade check what go builds from with the same
-// code: each carries the block between these two lines word for word.
+// The AGS upgrade and the ES upgrade check what go builds from, run go build
+// and read the Go build info of what it built with the same code: each
+// carries the two blocks between these lines word for word.
+var sharedBuildBlocks = [][2]string{
+	{"# --- build inputs ---\n", "# --- end of build inputs ---\n"},
+	{"# --- go build info ---\n", "# --- end of go build info ---\n"},
+}
+
+// sharedBuildBlockCarriers are the files that carry the shared build blocks.
+var sharedBuildBlockCarriers = []string{upgradeAGSPython, upgradeESPython}
+
 func TestAGSAndESUpgradesCheckTheBuildInputsAlike(t *testing.T) {
-	const start, end = "# --- build inputs ---\n", "# --- end of build inputs ---\n"
-	var blocks []string
-	for _, path := range []string{upgradeAGSPython, upgradeESPython} {
-		source := mustRead(t, repoPath(path))
-		i, j := strings.Index(source, start), strings.Index(source, end)
-		if i < 0 || j < i || strings.Count(source, start) != 1 || strings.Count(source, end) != 1 {
-			t.Fatalf("%s does not hold the build inputs block once", path)
+	for _, markers := range sharedBuildBlocks {
+		start, end := markers[0], markers[1]
+		var blocks []string
+		for _, path := range sharedBuildBlockCarriers {
+			source := mustRead(t, repoPath(path))
+			i, j := strings.Index(source, start), strings.Index(source, end)
+			if i < 0 || j < i || strings.Count(source, start) != 1 || strings.Count(source, end) != 1 {
+				t.Fatalf("%s does not hold the block %q once", path, strings.TrimSpace(start))
+			}
+			blocks = append(blocks, source[i:j+len(end)])
 		}
-		blocks = append(blocks, source[i:j+len(end)])
-	}
-	if blocks[0] != blocks[1] {
-		t.Fatalf("the build inputs blocks of %s and %s differ", upgradeAGSPython, upgradeESPython)
+		for k := 1; k < len(blocks); k++ {
+			if blocks[k] != blocks[0] {
+				t.Errorf("the blocks %q of %s and %s differ", strings.TrimSpace(start), sharedBuildBlockCarriers[0], sharedBuildBlockCarriers[k])
+			}
+		}
 	}
 }
 

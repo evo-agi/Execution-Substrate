@@ -1567,15 +1567,15 @@ func TestAGSUpgradeCheckRefuses(t *testing.T) {
 			h.payloadFile("ags", agsPayloadBuild(strings.Replace(agsPayloadSettings, "build\tGOAMD64=v1\n",
 				"build\tGOAMD64=v1\nbuild\tDefaultGODEBUG=tlsrsakex=1\n", 1)))
 			return nil
-		}, "the payload file ags does not carry exactly the Go build settings this upgrade's build writes: it carries DefaultGODEBUG=tlsrsakex=1"},
+		}, "the payload file ags does not carry exactly the Go build settings the remote alpha build writes: it carries DefaultGODEBUG=tlsrsakex=1"},
 		{"the payload's ags is built for another GOAMD64", func(h *agsHost) []string {
 			h.payloadFile("ags", agsPayloadBuild(strings.Replace(agsPayloadSettings, "GOAMD64=v1", "GOAMD64=v3", 1)))
 			return nil
-		}, "the payload file ags does not carry exactly the Go build settings this upgrade's build writes: it carries GOAMD64=v3"},
+		}, "the payload file ags does not carry exactly the Go build settings the remote alpha build writes: it carries GOAMD64=v3"},
 		{"the payload's ags is built with cgo", func(h *agsHost) []string {
 			h.payloadFile("ags", agsPayloadBuild(strings.Replace(agsPayloadSettings, "CGO_ENABLED=0", "CGO_ENABLED=1", 1)))
 			return nil
-		}, "the payload file ags does not carry exactly the Go build settings this upgrade's build writes: it carries CGO_ENABLED=1"},
+		}, "the payload file ags does not carry exactly the Go build settings the remote alpha build writes: it carries CGO_ENABLED=1"},
 		{"the payload's ags is built with build tags", func(h *agsHost) []string {
 			h.payloadFile("ags", agsPayloadBuild(agsPayloadSettings+"build\t-tags=netgo\n"))
 			return nil
@@ -1583,7 +1583,7 @@ func TestAGSUpgradeCheckRefuses(t *testing.T) {
 		{"the payload's ags is built without -trimpath", func(h *agsHost) []string {
 			h.payloadFile("ags", agsPayloadBuild(strings.Replace(agsPayloadSettings, "build\t-trimpath=true\n", "", 1)))
 			return nil
-		}, "the payload file ags does not carry exactly the Go build settings this upgrade's build writes: it lacks -trimpath"},
+		}, "the payload file ags does not carry exactly the Go build settings the remote alpha build writes: it lacks -trimpath"},
 		{"the payload's ags names a build setting twice", func(h *agsHost) []string {
 			h.payloadFile("ags", agsPayloadBuild("build\t-trimpath=false\n"+agsPayloadSettings))
 			return nil

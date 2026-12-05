@@ -832,6 +832,8 @@ BACKUP_ROOT = "/var/backups/execution-substrate-es-upgrade"
 ES_USER = "es"
 SERVICES = ("ars", "ags", "egs", "es", "vault", "spire-server", "spire-agent", "nomad", "docker")
 PAYLOAD_FILES = ("es", "es-runtime-support", "esconfigcheck")
+PAYLOAD_PACKAGES = {"es": "./cmd/es", "es-runtime-support": "./cmd/es-runtime-support",
+                    "esconfigcheck": "./scripts/internal/esconfigcheck"}
 # The binaries apply installs. Each must name the commit in its own Go build
 # info, not only in provenance.json. esconfigcheck is a checker the upgrade
 # runs, not something it installs.
@@ -1159,82 +1161,19 @@ def valid_commit(commit):
     return isinstance(commit, str) and len(commit) == 40 and set(commit) <= set("0123456789abcdef")
 
 
-GO_BUILDINFO_MAGIC = b"\xff Go buildinf:"
-
-
-def go_uvarint_string(data):
-    """(string, rest) of a Go uvarint-length-prefixed string."""
-    length = shift = i = 0
-    while True:
-        if i >= len(data) or shift > 63:
-            raise Refusal("the Go build info is truncated")
-        byte = data[i]
-        i += 1
-        length |= (byte & 0x7F) << shift
-        if byte < 0x80:
-            break
-        shift += 7
-    if i + length > len(data):
-        raise Refusal("the Go build info is truncated")
-    return data[i:i + length], data[i + length:]
-
-
-def go_build_info(blob):
-    """(Go version, [build setting lines]) from a 64-bit little-endian ELF
-    Go binary's .go.buildinfo section: what `go version -m` reads, read here
-    without running anything. A test keeps the two in agreement."""
-    if blob[:6] != b"\x7fELF\x02\x01" or len(blob) < 64:
-        raise Refusal("not a 64-bit little-endian ELF file")
-    (shoff,) = struct.unpack_from("<Q", blob, 0x28)
-    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", blob, 0x3A)
-    if shentsize != 64 or shstrndx >= shnum or shoff + shnum * 64 > len(blob):
-        raise Refusal("the ELF section headers are malformed")
-
-    def section(index):
-        # (name, file offset, size). Only the sections read here must lie in
-        # the file; .bss and the like occupy none of it.
-        name, _, _, _, offset, size = struct.unpack_from("<IIQQQQ", blob, shoff + index * 64)
-        return name, offset, size
-
-    def contents(offset, size):
-        if offset + size > len(blob):
-            raise Refusal("an ELF section lies outside the file")
-        return blob[offset:offset + size]
-
-    _, names_at, names_size = section(shstrndx)
-    names = contents(names_at, names_size)
-    data = None
-    for index in range(shnum):
-        name, offset, size = section(index)
-        if name >= len(names):
-            raise Refusal("an ELF section name lies outside its table")
-        end = names.find(b"\0", name)
-        if end >= 0 and names[name:end] == b".go.buildinfo":
-            if data is not None:
-                raise Refusal("the binary has two .go.buildinfo sections")
-            data = contents(offset, size)
-    if data is None or len(data) < 32 or data[:14] != GO_BUILDINFO_MAGIC or not data[15] & 2:
-        raise Refusal("the binary carries no Go build info in the inline format of Go 1.18 and later")
-    version, rest = go_uvarint_string(data[32:])
-    modinfo, _ = go_uvarint_string(rest)
-    if len(modinfo) >= 33 and modinfo[-17] == ord("\n"):
-        modinfo = modinfo[16:-16]
-    try:
-        lines = modinfo.decode("utf-8").splitlines()
-        return version.decode("utf-8"), [line[len("build\t"):] for line in lines if line.startswith("build\t")]
-    except UnicodeDecodeError:
-        raise Refusal("the Go build info is not UTF-8") from None
-
-
 def check_build_stamp(name, blob, commit):
     """Refuse a binary whose own build info does not name a clean build of
-    commit with the supported Go."""
-    version, lines = go_build_info(blob)
-    settings = dict(line.partition("=")[::2] for line in lines)
-    if version != SUPPORTED_GO_VERSION or settings.get("vcs.revision") != commit or settings.get("vcs.modified") != "false":
+    commit's package with the supported Go, or carries build settings other
+    than the build's (the go build info block)."""
+    stamp = build_stamp(blob, f"the payload file {name}")
+    if stamp["go_version"] != SUPPORTED_GO_VERSION or stamp["revision"] != commit or stamp["modified"] != "false" or \
+            stamp["main"] != "execution-substrate/" + PAYLOAD_PACKAGES[name][2:]:
         raise Refusal(f"the payload file {name} is not, by its own Go build info, a clean {SUPPORTED_GO_VERSION} build of "
-                      f"{commit}: Go {version!r}, vcs.revision {settings.get('vcs.revision')!r}, "
-                      f"vcs.modified {settings.get('vcs.modified')!r}")
+                      f"{PAYLOAD_PACKAGES[name]} at {commit}: Go {stamp['go_version']!r}, main {stamp['main']!r}, "
+                      f"vcs.revision {stamp['revision']!r}, vcs.modified {stamp['modified']!r}")
+    problem = build_settings_problem(blob, f"the payload file {name}")
+    if problem:
+        raise Refusal(problem)
 
 
 def owned_by_root(st):
@@ -1421,10 +1360,9 @@ def binaries_shape(commit, prov):
     for name, path in (("es", ES_BINARY), ("es-runtime-support", RUNTIME_SUPPORT)):
         try:
             blob, _ = read_regular_file(host(path))
-            _, lines = go_build_info(blob)
+            _, _, settings = go_build_info(blob)
         except (Refusal, OSError) as exc:
             return None, f"unknown ({name}: {exc})"
-        settings = dict(line.partition("=")[::2] for line in lines)
         revision = settings.get("vcs.revision")
         if settings.get("vcs.modified") != "false":
             return None, f"unknown ({name} is a build of a modified checkout of {revision})"
@@ -2009,6 +1947,127 @@ def cmd_rollback(args):
         raise Refusal("ES and AGS do not all answer 200 after the rollback")
 
 
+# --- go build info ---
+# Go build info, read from a binary without running it: the Go version, the
+# main package and the build settings, as `go version -m` prints them. The
+# AGS upgrade (scripts/internal/remote_alpha_upgrade_ags.py), the ES upgrade
+# (scripts/internal/remote_alpha_upgrade_es.py) and the ES binary deployment's
+# build (scripts/internal/remote_alpha_deploy_es_binaries_build.py) carry this
+# block word for word, and a test holds them together. It raises the
+# carrier's Refusal.
+GO_BUILDINFO_MAGIC = b"\xff Go buildinf:"
+
+
+def go_uvarint_string(data):
+    """(string, rest) of a Go uvarint-length-prefixed string."""
+    length = shift = i = 0
+    while True:
+        if i >= len(data) or shift > 63:
+            raise Refusal("the Go build info is truncated")
+        byte = data[i]
+        i += 1
+        length |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            break
+        shift += 7
+    if i + length > len(data):
+        raise Refusal("the Go build info is truncated")
+    return data[i:i + length], data[i + length:]
+
+
+def go_build_info(blob):
+    """(Go version, main package path, {build setting: value}) from a 64-bit
+    little-endian ELF Go binary's .go.buildinfo section: what `go version
+    -m` reads, read here without running anything. A test keeps the two in
+    agreement. Build info that repeats a build setting is refused: go never
+    writes one twice, and only one of the two values would be checked."""
+    if blob[:6] != b"\x7fELF\x02\x01" or len(blob) < 64:
+        raise Refusal("not a 64-bit little-endian ELF file")
+    (shoff,) = struct.unpack_from("<Q", blob, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", blob, 0x3A)
+    if shentsize != 64 or shstrndx >= shnum or shoff + shnum * 64 > len(blob):
+        raise Refusal("the ELF section headers are malformed")
+
+    def section(index):
+        name, _, _, _, offset, size = struct.unpack_from("<IIQQQQ", blob, shoff + index * 64)
+        return name, offset, size
+
+    def contents(offset, size):
+        if offset + size > len(blob):
+            raise Refusal("an ELF section lies outside the file")
+        return blob[offset:offset + size]
+
+    _, names_at, names_size = section(shstrndx)
+    names = contents(names_at, names_size)
+    data = None
+    for index in range(shnum):
+        name, offset, size = section(index)
+        if name >= len(names):
+            raise Refusal("an ELF section name lies outside its table")
+        end = names.find(b"\0", name)
+        if end >= 0 and names[name:end] == b".go.buildinfo":
+            if data is not None:
+                raise Refusal("the binary has two .go.buildinfo sections")
+            data = contents(offset, size)
+    if data is None or len(data) < 32 or data[:14] != GO_BUILDINFO_MAGIC or not data[15] & 2:
+        raise Refusal("the binary carries no Go build info in the inline format of Go 1.18 and later")
+    version, rest = go_uvarint_string(data[32:])
+    modinfo, _ = go_uvarint_string(rest)
+    if len(modinfo) >= 33 and modinfo[-17] == ord("\n"):
+        modinfo = modinfo[16:-16]
+    try:
+        lines = modinfo.decode("utf-8").splitlines()
+        main = next((line.split("\t")[1] for line in lines if line.startswith("path\t")), None)
+        pairs = [line[len("build\t"):].partition("=")[::2] for line in lines if line.startswith("build\t")]
+        settings = dict(pairs)
+    except (UnicodeDecodeError, IndexError):
+        raise Refusal("the Go build info is not readable") from None
+    if len(settings) != len(pairs):
+        raise Refusal("the Go build info repeats a build setting")
+    return version.decode("utf-8"), main, settings
+
+
+def build_stamp(blob, what):
+    """What a binary's own build info says: Go version, main package,
+    vcs.revision and vcs.modified."""
+    try:
+        version, main, settings = go_build_info(blob)
+    except Refusal as exc:
+        raise Refusal(f"{what}: {exc}") from None
+    return {"go_version": version, "main": main, "revision": settings.get("vcs.revision"),
+            "modified": settings.get("vcs.modified")}
+
+
+# The build settings that `go build -trimpath -buildvcs=true`, with the
+# build's fixed environment, writes into each binary's build info: every one
+# of them, each with this value (None: any value; vcs.revision is held to the
+# commit by the stamp), and no other. Any other setting or value, among them
+# DefaultGODEBUG, GOEXPERIMENT, -tags, -ldflags, -gcflags or another GOAMD64,
+# would change what runs while the stamp still named a clean build of the
+# commit, so the builds refuse it, and the upgrades' check and apply refuse
+# it however the binary was made.
+PAYLOAD_BUILD_SETTINGS = {"-buildmode": "exe", "-compiler": "gc", "-trimpath": "true", "CGO_ENABLED": "0",
+                          "GOARCH": "amd64", "GOOS": "linux", "GOAMD64": "v1", "vcs": "git", "vcs.revision": None,
+                          "vcs.time": None, "vcs.modified": "false"}
+
+
+def build_settings_problem(blob, what):
+    """Why a binary's build settings are not exactly the ones the remote alpha
+    build writes, or None."""
+    try:
+        _, _, settings = go_build_info(blob)
+    except Refusal as exc:
+        raise Refusal(f"{what}: {exc}") from None
+    other = sorted(f"{key}={value}" for key, value in settings.items()
+                   if key not in PAYLOAD_BUILD_SETTINGS or PAYLOAD_BUILD_SETTINGS[key] not in (None, value))
+    missing = sorted(key for key in PAYLOAD_BUILD_SETTINGS if key not in settings)
+    if not other and not missing:
+        return None
+    parts = ([f"it carries {', '.join(other)}"] if other else []) + ([f"it lacks {', '.join(missing)}"] if missing else [])
+    return f"{what} does not carry exactly the Go build settings the remote alpha build writes: " + "; ".join(parts)
+# --- end of go build info ---
+
+
 # --- build inputs ---
 # What go builds from. go reads the standard library and its tools from
 # GOROOT, takes a compiled package from GOCACHE after checking only its
@@ -2053,7 +2112,8 @@ def cmd_rollback(args):
 # what they add to the caches stays the builder's alone. The AGS upgrade
 # (scripts/internal/remote_alpha_upgrade_ags.py) and the ES upgrade
 # (scripts/internal/remote_alpha_upgrade_es.py) carry this block word for
-# word, and a test holds the two together.
+# word, and a test holds the two together. go_build is the one place where
+# they run go build, and it raises the carrier's Refusal.
 BUILD_PATH = "/usr/bin:/bin"
 BUILD_UMASK = 0o077
 BUILD_INPUTS_SHOWN = 20
@@ -2188,6 +2248,33 @@ def build_git_env(home):
     return dict(BUILD_GIT_ENV, PATH=BUILD_PATH, LC_ALL="C", HOME=home)
 
 
+def go_build(go, env, repo, out, package):
+    """Build package of the clone at repo into out: the only go build of the
+    remote alpha scripts (a test refuses one outside this block), with
+    -trimpath and the VCS stamp, go's environment env and umask BUILD_UMASK,
+    in a process group of its own that is killed if go outlives 15 minutes.
+    Raises the carrier's Refusal when go does not start or fails."""
+    try:
+        proc = subprocess.Popen([go, "build", "-trimpath", "-buildvcs=true", "-o", out, package], env=env, cwd=repo,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True, close_fds=True, umask=BUILD_UMASK)
+    except OSError as exc:
+        raise Refusal(f"go build {package} did not start: {exc.strerror}") from None
+    try:
+        _, err = proc.communicate(timeout=900)
+    except BaseException as exc:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.wait()
+        if isinstance(exc, subprocess.TimeoutExpired):
+            raise Refusal(f"go build {package} did not finish within 900 s") from None
+        raise
+    if proc.returncode != 0:
+        raise Refusal(f"go build {package} failed: {err.decode(errors='replace').strip()[:400]}")
+
+
 def clone_tree_problems(repo, git_env):
     """Why the files of the clone at repo are not exactly the tree of its
     HEAD commit, or []. Compared here by git blob hashes and modes, not
@@ -2285,17 +2372,14 @@ def build_payload(args, repo, out_dir, home, env):
         raise Refusal(clone_tree_refusal(problems))
     os.mkdir(out_dir, 0o755)
     sums = {}
-    for name, pkg in (("es", "./cmd/es"), ("es-runtime-support", "./cmd/es-runtime-support"),
-                      ("esconfigcheck", "./scripts/internal/esconfigcheck")):
+    for name in PAYLOAD_FILES:
         out = os.path.join(out_dir, name)
-        proc = run([args.go, "build", "-buildvcs=true", "-o", out, pkg], cwd=repo, env=env, timeout=900,
-                   umask=BUILD_UMASK)
-        if proc.returncode != 0:
-            raise Refusal(f"go build {pkg} failed: {proc.stderr.strip()[:400]}")
-        info = run([args.go, "version", "-m", out], env=env, check=True).stdout
-        if f"vcs.revision={args.commit}" not in info or "vcs.modified=false" not in info:
-            raise Refusal(f"{name} does not carry the commit as a clean build")
+        go_build(args.go, env, repo, out, PAYLOAD_PACKAGES[name])
         blob, _ = read_regular_file(out)
+        # Every binary of the payload, the checker too, is a clean build of
+        # the commit with exactly the build's settings (R93-3 of the AGS
+        # upgrade's audits).
+        check_build_stamp(name, blob, args.commit)
         os.chmod(out, 0o755)
         sums[name] = sha256_bytes(blob)
     problems = clone_tree_problems(repo, git_env)

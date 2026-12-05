@@ -526,12 +526,13 @@ func goBinaryWithBuildInfo(version, modinfo string) []byte {
 }
 
 // stampedBinary is a payload binary whose own build info names a Go
-// version, a commit and whether the checkout was modified.
+// version, a commit and whether the checkout was modified, with the other
+// build settings the remote alpha build writes (the go build info block).
 func stampedBinary(name, goVersion, revision, modified string) []byte {
 	return goBinaryWithBuildInfo(goVersion, "path\texecution-substrate/cmd/"+name+"\n"+
 		"mod\texecution-substrate\t(devel)\t\n"+
-		"build\t-buildmode=exe\nbuild\t-compiler=gc\nbuild\tCGO_ENABLED=0\nbuild\tGOARCH=amd64\nbuild\tGOOS=linux\n"+
-		"build\tvcs=git\nbuild\tvcs.revision="+revision+"\nbuild\tvcs.modified="+modified+"\n")
+		"build\t-buildmode=exe\nbuild\t-compiler=gc\nbuild\t-trimpath=true\nbuild\tCGO_ENABLED=0\nbuild\tGOARCH=amd64\nbuild\tGOOS=linux\n"+
+		"build\tGOAMD64=v1\nbuild\tvcs=git\nbuild\tvcs.revision="+revision+"\nbuild\tvcs.time=2026-12-04T00:00:00Z\nbuild\tvcs.modified="+modified+"\n")
 }
 
 // newESBuild and newRuntimeSupportBuild are the payload's binaries: clean
@@ -900,8 +901,8 @@ spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 with open(sys.argv[2], "rb") as handle:
-    version, build = m.go_build_info(handle.read())
-print(json.dumps({"version": version, "build": build}))`
+    version, _, settings = m.go_build_info(handle.read())
+print(json.dumps({"version": version, "build": [f"{key}={value}" for key, value in settings.items()]}))`
 		read := exec.Command("python3", "-I", "-c", code, repoPath(upgradeESPython), binary)
 		read.Dir = dir
 		got, err := read.Output()
@@ -1203,6 +1204,17 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 		{"es carries no Go build info", func(h *upgradeHost) {
 			h.replacePayloadFile("es", []byte("new es build\n"))
 		}, "payload", "not a 64-bit little-endian ELF file"},
+		// Every build setting, not only the commit (R93-3 of the AGS
+		// upgrade's audits).
+		{"es carries a DefaultGODEBUG", func(h *upgradeHost) {
+			h.replacePayloadFile("es", goBinaryWithBuildInfo("go1.26.5", "path\texecution-substrate/cmd/es\nmod\texecution-substrate\t(devel)\t\n"+
+				"build\t-buildmode=exe\nbuild\t-compiler=gc\nbuild\t-trimpath=true\nbuild\tCGO_ENABLED=0\nbuild\tGOARCH=amd64\nbuild\tGOOS=linux\n"+
+				"build\tGOAMD64=v1\nbuild\tDefaultGODEBUG=tlsrsakex=1\nbuild\tvcs=git\nbuild\tvcs.revision="+upgradeTestCommit+"\n"+
+				"build\tvcs.time=2026-12-04T00:00:00Z\nbuild\tvcs.modified=false\n"))
+		}, "payload", "the payload file es does not carry exactly the Go build settings the remote alpha build writes: it carries DefaultGODEBUG=tlsrsakex=1"},
+		{"es-runtime-support is a build of another package", func(h *upgradeHost) {
+			h.replacePayloadFile("es-runtime-support", stampedBinary("es", "go1.26.5", upgradeTestCommit, "false"))
+		}, "payload", "main 'execution-substrate/cmd/es'"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2135,23 +2147,6 @@ func TestRemoteAlphaUpgradeESBuildRefusals(t *testing.T) {
 	}
 }
 
-// fakeGo stands in for the Go toolchain in the build tests: it reports
-// FAKE_GOVERSION, writes a small binary per package, and prints build info
-// with FAKE_REVISION and FAKE_MODIFIED. writeFakeGo writes it with those
-// values in it, since the build passes go only some of its environment.
-const fakeGo = `case "$1" in
-  env) if [[ "$2" == -json ]]; then
-         printf '{"GOROOT": "%s", "GOCACHE": "%s", "GOMODCACHE": "%s", "GOPATH": "%s"}\n' "$FAKE_GOROOT" "${GOCACHE:-}" "${GOMODCACHE:-}" "${GOPATH:-}"
-       else
-         [[ "$2" == GOVERSION ]] && echo "$FAKE_GOVERSION"
-       fi ;;
-  build) out="$4"; printf 'binary of %s\n' "$5" > "$out"
-         if [[ -f "$(dirname "$0")/build-changes" ]]; then printf 'changed while go built\n' > "$(cat "$(dirname "$0")/build-changes")"; fi ;;
-  version) printf '%s: go1.26.5\n\tbuild\tvcs.revision=%s\n\tbuild\tvcs.modified=%s\n' "$3" "$FAKE_REVISION" "$FAKE_MODIFIED" ;;
-  *) exit 2 ;;
-esac
-`
-
 // buildRepo makes a throwaway git repository holding the upgrade script at
 // its place in the tree, with one commit, and names the path of a fake go
 // next to it, which writeFakeGo writes.
@@ -2188,14 +2183,22 @@ func buildRepo(t *testing.T) (repo, script, goBin, commit string) {
 	return repo, script, goBin, head
 }
 
-// writeFakeGo writes the fake go at goBin with the FAKE_ values of env. It
-// records the environment it was started with in go-env next to it, and
-// names the folder goroot next to it as its GOROOT.
+// writeFakeGo writes the fake go of the build tests at goBin, the one of
+// the AGS upgrade's build tests (agsUpgradeFakeGo), with the FAKE_ values of
+// env and the folder next to goBin as its state: it records the environment
+// it was started with in go-env there, names the folder goroot there as its
+// GOROOT, and writes binaries whose Go build info names the package,
+// FAKE_REVISION and FAKE_MODIFIED.
 func writeFakeGo(t *testing.T, goBin string, env map[string]string) {
 	t.Helper()
-	script := fmt.Sprintf("#!/usr/bin/env bash\nset -eu\nenv > %q\nexport FAKE_GOVERSION=%q FAKE_REVISION=%q FAKE_MODIFIED=%q FAKE_GOROOT=%q\n%s",
-		filepath.Join(filepath.Dir(goBin), "go-env"), env["FAKE_GOVERSION"], env["FAKE_REVISION"], env["FAKE_MODIFIED"],
-		filepath.Join(filepath.Dir(goBin), "goroot"), fakeGo)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Dir(goBin)
+	script := fmt.Sprintf("#!/usr/bin/env bash\nset -eu\nenv > %q\nexport %s=1 FAKE_GO_STATE=%q FAKE_GOVERSION=%q FAKE_REVISION=%q FAKE_MODIFIED=%q FAKE_GOROOT=%q\nexec %q \"$@\"\n",
+		filepath.Join(state, "go-env"), agsUpgradeFakeGoEnv, state, env["FAKE_GOVERSION"], env["FAKE_REVISION"], env["FAKE_MODIFIED"],
+		filepath.Join(state, "goroot"), self)
 	if err := os.WriteFile(goBin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -2253,8 +2256,20 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 			_, _ = f.WriteString("\n# local change\n")
 			_ = f.Close()
 		}, says: "the checkout has uncommitted, untracked or ignored files: scripts/internal/remote_alpha_upgrade_es.py differs from the commit"},
-		{name: "build info names another commit", env: map[string]string{"FAKE_REVISION": strings.Repeat("c", 40)}, says: "es does not carry the commit as a clean build"},
-		{name: "build info says modified", env: map[string]string{"FAKE_MODIFIED": "true"}, says: "es does not carry the commit as a clean build"},
+		{name: "build info names another commit", env: map[string]string{"FAKE_REVISION": strings.Repeat("c", 40)}, says: "the payload file es is not, by its own Go build info, a clean go1.26.5 build"},
+		{name: "build info says modified", env: map[string]string{"FAKE_MODIFIED": "true"}, says: "the payload file es is not, by its own Go build info, a clean go1.26.5 build"},
+		// Every build setting, not only the commit (R93-3 of the AGS
+		// upgrade's audits).
+		{name: "build info carries a DefaultGODEBUG", prepare: func(repo string) {
+			if err := os.WriteFile(filepath.Join(filepath.Dir(repo), "extra-build-info"), []byte("build\tDefaultGODEBUG=tlsrsakex=1\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, says: "the payload file es does not carry exactly the Go build settings the remote alpha build writes: it carries DefaultGODEBUG=tlsrsakex=1"},
+		{name: "the build fails", prepare: func(repo string) {
+			if err := os.WriteFile(filepath.Join(filepath.Dir(repo), "build-fails"), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, says: "go build ./cmd/es failed: "},
 		// The Go folders are checked as for the AGS upgrade's build
 		// (TestAGSUpgradeBuildRefuses), with the same code.
 		{name: "a Go cache others can write", prepare: func(repo string) {
@@ -2364,9 +2379,18 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 					t.Fatalf("provenance %v", prov)
 				}
 				sums := prov["sha256"].(map[string]any)
+				for name, pkg := range map[string]string{"es": "cmd/es", "es-runtime-support": "cmd/es-runtime-support", "esconfigcheck": "scripts/internal/esconfigcheck"} {
+					blob := []byte(mustRead(t, filepath.Join(out, name)))
+					if sums[name] != sha256Hex(blob) || !bytes.Contains(blob, []byte("path\texecution-substrate/"+pkg+"\n")) {
+						t.Errorf("%s sha256 %v, or not a build of %s", name, sums[name], pkg)
+					}
+				}
+				// go builds each package once, with -trimpath and the VCS
+				// stamp, through the build inputs block's go_build.
+				calls := mustRead(t, filepath.Join(filepath.Dir(goBin), "go-calls"))
 				for name, pkg := range map[string]string{"es": "./cmd/es", "es-runtime-support": "./cmd/es-runtime-support", "esconfigcheck": "./scripts/internal/esconfigcheck"} {
-					if sums[name] != sha256Hex([]byte("binary of "+pkg+"\n")) {
-						t.Errorf("%s sha256 %v", name, sums[name])
+					if want := "build -trimpath -buildvcs=true -o " + filepath.Join(out, name) + " " + pkg + "\n"; strings.Count(calls, want) != 1 {
+						t.Errorf("go calls %q lack %q once", calls, want)
 					}
 				}
 				// go gets the fixed settings, PATH=/usr/bin:/bin among them,
