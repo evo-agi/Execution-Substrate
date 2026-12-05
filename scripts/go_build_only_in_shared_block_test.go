@@ -6,9 +6,19 @@ package scripts_test
 // ES upgrade and the ES binary deployment's build carry word for word
 // (TestAGSAndESUpgradesCheckTheBuildInputsAlike), with its fixed environment,
 // git settings and checks. A script that runs go build, go run or go install
-// anywhere else fails this test, unless goBuildExceptions names it with its
-// reason. A script is any file of the repository but Go source whose name
-// ends in .sh, .bash or .py, or whose first line starts with "#!".
+// anywhere else, in one of the shapes TestGoBuildGuardPatterns lists, fails
+// this test, unless goBuildExceptions names it with its reason. A script is
+// any file of the repository but Go source whose name ends in .sh, .bash or
+// .py, or whose first line starts with "#!" (guardedScript).
+//
+// It is a text guard, and it does not see every way to run go (S95-2 and
+// F95-2 of the audits of PR 95): it reads one line at a time (shell lines
+// joined at a trailing backslash), so it misses a command or argument list
+// assembled across lines or in variables, a go program held in a variable
+// whose name does not hold go (such as "${TOOLCHAIN}" or [toolchain,
+// "build"]), eval, and Python that runs a shell string without os.system,
+// os.popen, shell=True, shlex.split or sh -c on the same line. Review
+// remains the check for those.
 
 import (
 	"io/fs"
@@ -33,23 +43,63 @@ var goBuildExceptions = map[string]string{
 
 var (
 	// go build, go run or go install as a shell command, in a shell script
-	// or a heredoc in one: go, a path ending in /go, or a variable whose name
-	// holds go, such as "${GO}" or "$go_program".
-	goBuildShellCommand = regexp.MustCompile(`(?:^|[\s;&|(` + "`" + `"'/])(?:go|\$\{?[A-Za-z_]*(?:go|GO)[A-Za-z_]*\}?)["']?\s+(?:build|run|install)(?:\s|$)`)
+	// or a heredoc in one: go or a versioned go (go1.26.5), a path ending in
+	// /go, a variable whose name holds go, such as "${GO}" or "$go_program",
+	// or go found by $(command -v go), $(which go) or $(type -P go); with or
+	// without go's -C <dir> before the command.
+	goBuildShellCommand = regexp.MustCompile(`(?:^|[\s;&|(` + "`" + `"'/])` +
+		`(?:go(?:[0-9][0-9.]*)?|\$\{?[A-Za-z_]*(?:go|GO)[A-Za-z_]*\}?|\$\((?:command\s+-v|which|type\s+-[Pp])\s+go\))` +
+		`["']?(?:\s+-C(?:\s+|=)\S+)?\s+(?:build|run|install)(?:\s|$)`)
+	// The go program in an argument list: go, args.go, go_program, gobin,
+	// GO, os.fspath(go), "go" or a quoted path ending in /go, which("go")
+	// or shutil.which("go"), or a subscript ["go"].
+	goBuildProgram = `(?:\b(?:[A-Za-z_][A-Za-z_0-9]*[._])?(?:go|GO)[A-Za-z_0-9]*\b\)?|["'](?:[^"'\s]*/)?go["']|which\(\s*["']go["']\s*\)|\[\s*["']go["']\s*\])`
 	// go build, go run or go install as an argument list: [go, "build", ...],
-	// ["go", "build", ...], ["/usr/local/go/bin/go", "build", ...],
-	// [args.go, "build", ...], [go_program, "build", ...] or
-	// [os.fspath(go), "build", ...].
-	goBuildArgumentList = regexp.MustCompile(`(?:\b(?:[A-Za-z_][A-Za-z_0-9]*[._])?(?:go|GO)(?:_[A-Za-z_0-9]*)?\b\)?|["'](?:[^"'\s]*/)?go["'])\s*,\s*["'](?:build|run|install)["']`)
+	// ["go", "build", ...], [go, "-C", repo, "build", ...], [go, *flags,
+	// "build", ...], or ["go"] + ["build", ...].
+	goBuildArgumentList = regexp.MustCompile(goBuildProgram + `(?:\s*,\s*(?:["']-C["']\s*,\s*[^,\]]+|\*[A-Za-z_][\w.]*))*\s*,\s*["'](?:build|run|install)["']` +
+		`|` + goBuildProgram + `\s*\]\s*\+\s*\[\s*["'](?:build|run|install)["']`)
+	// In Python, a shell string that starts with go build, go run or go
+	// install, on a line that runs a shell (os.system, os.popen, shell=True
+	// or shlex.split), or a command of sh -c or bash -c that holds one.
+	goBuildPythonShell = regexp.MustCompile(`(?:os\.(?:system|popen)\(|shell\s*=\s*True|shlex\.split\()`)
+	goBuildShellString = regexp.MustCompile(`(?:\bf)?["'](?:[^"'\s]*/)?go(?:\s+-C\s+\S+)?\s+(?:build|run|install)\b`)
+	goBuildShDashC     = regexp.MustCompile(`["'](?:/bin/|/usr/bin/)?(?:ba)?sh["']\s*,\s*["']-c["']\s*,\s*f?["'][^"']*\bgo(?:\s+-C\s+\S+)?\s+(?:build|run|install)\b`)
 )
 
+// guardedScript says whether the guard reads the file rel with contents
+// text: any file but Go source whose name ends in .sh, .bash or .py, or
+// whose first line starts with "#!".
+func guardedScript(rel, text string) bool {
+	if strings.HasSuffix(rel, ".go") {
+		return false
+	}
+	return strings.HasSuffix(rel, ".sh") || strings.HasSuffix(rel, ".bash") || strings.HasSuffix(rel, ".py") || strings.HasPrefix(text, "#!")
+}
+
+// goBuildLine says whether one line of the script name builds Go code. In
+// Python, shell commands count only as goBuildPythonShell and
+// goBuildShDashC see them, since messages name go build too.
+func goBuildLine(name, line string) bool {
+	if goBuildArgumentList.MatchString(line) || goBuildShDashC.MatchString(line) {
+		return true
+	}
+	if strings.HasSuffix(name, ".py") {
+		return goBuildPythonShell.MatchString(line) && goBuildShellString.MatchString(line)
+	}
+	return goBuildShellCommand.MatchString(line)
+}
+
 // goBuildLines returns the lines of text outside the build inputs block that
-// build Go code, skipping comment lines. In Python, only argument lists
-// count, since messages name go build too.
+// build Go code (goBuildLine), and those inside it, skipping comment lines;
+// outside Python, a line that ends in a backslash is read together with the
+// next, and named by its first line.
 func goBuildLines(name, text string) (outside, inside []string) {
 	start, end := sharedBuildBlocks[0][0], sharedBuildBlocks[0][1]
 	inBlock := false
-	for n, line := range strings.Split(text, "\n") {
+	lines := strings.Split(text, "\n")
+	for n := 0; n < len(lines); n++ {
+		line := lines[n]
 		switch line + "\n" {
 		case start:
 			inBlock = true
@@ -61,8 +111,13 @@ func goBuildLines(name, text string) (outside, inside []string) {
 		if strings.HasPrefix(strings.TrimSpace(line), "#") {
 			continue
 		}
-		if goBuildArgumentList.MatchString(line) || (!strings.HasSuffix(name, ".py") && goBuildShellCommand.MatchString(line)) {
-			found := name + ":" + itoa(n+1) + ": " + strings.TrimSpace(line)
+		first := n
+		for !strings.HasSuffix(name, ".py") && strings.HasSuffix(line, "\\") && n+1 < len(lines) {
+			n++
+			line = strings.TrimSuffix(line, "\\") + " " + lines[n]
+		}
+		if goBuildLine(name, line) {
+			found := name + ":" + itoa(first+1) + ": " + strings.TrimSpace(line)
 			if inBlock {
 				inside = append(inside, found)
 			} else {
@@ -109,7 +164,7 @@ func TestScriptsBuildGoOnlyInTheSharedBuildBlock(t *testing.T) {
 			return err
 		}
 		text := string(data)
-		if !strings.HasSuffix(rel, ".sh") && !strings.HasSuffix(rel, ".bash") && !strings.HasSuffix(rel, ".py") && !strings.HasPrefix(text, "#!") {
+		if !guardedScript(rel, text) {
 			return nil
 		}
 		scripts++
@@ -171,16 +226,73 @@ func TestGoBuildGuardPatterns(t *testing.T) {
 		{"x.sh", `"${GO}" build ./cmd/es`, true},
 		{"x.sh", `"$go_program" install ./x`, true},
 		{"x.sh", `/usr/local/go/bin/go build ./cmd/es`, true},
+		// The shapes S95-2 and F95-2 of the audits of PR 95 found unseen.
+		{"x.sh", `go -C "${repo}" build ./cmd/es`, true},
+		{"x.sh", `go -C="${repo}" run ./x`, true},
+		{"x.sh", `"$(command -v go)" build ./cmd/es`, true},
+		{"x.sh", `$(which go) build ./cmd/es`, true},
+		{"x.sh", `$(type -P go) install ./x`, true},
+		{"x.sh", `go1.26.5 build ./cmd/es`, true},
+		{"x.sh", "go \\\n  build ./cmd/es", true},
+		{"x.sh", "env GOTOOLCHAIN=local \\\n  CGO_ENABLED=0 \\\n  go build ./cmd/es", true},
+		{"x.py", `subprocess.run("go build -o out ./cmd/es", shell=True)`, true},
+		{"x.py", `os.system("go build -o out ./cmd/es")`, true},
+		{"x.py", `os.popen(f"go run {tool}")`, true},
+		{"x.py", `run(shlex.split("go build ./cmd/es"))`, true},
+		{"x.py", `subprocess.run(["sh", "-c", "cd x && go build ./cmd/es"])`, true},
+		{"x.py", `subprocess.run(["/bin/bash", "-c", f"go install {pkg}"])`, true},
+		{"x.py", `run(["go", "-C", repo, "build", "./cmd/es"])`, true},
+		{"x.py", `run([go, "-C", repo, "build", "./cmd/es"])`, true},
+		{"x.py", `run(["go"] + ["build", "./cmd/es"])`, true},
+		{"x.py", `run(["go", *flags, "build", "./cmd/es"])`, true},
+		{"x.py", `run([gobin, "build", "./cmd/es"])`, true},
+		{"x.py", `run([which("go"), "build", "./cmd/es"])`, true},
+		{"x.py", `run([shutil.which("go"), "build", "./cmd/es"])`, true},
+		{"x.py", `run([cfg["go"], "build", "./cmd/es"])`, true},
 		{"x.py", `run([cargo, "build"])`, false},
 		{"x.py", `run(["cargo", "build"])`, false},
 		{"x.py", `        raise Refusal(f"go build {package} failed: {err}")`, false},
 		{"x.sh", `  # go build gets those folders by name`, false},
 		{"x.sh", `echo "the go version is"`, false},
 		{"x.sh", `cargo build --release`, false},
+		{"x.py", `    "build_commands": [f"go build -trimpath -o payload/{name} {package}" for name, package in PAYLOAD],`, false},
+		{"x.py", `subprocess.run("cargo build", shell=True)`, false},
+		{"x.py", `subprocess.run(["sh", "-c", "cargo build"])`, false},
+		{"x.py", `run(["cargo"] + ["build"])`, false},
+		{"x.sh", `echo "run go test -c, go generate or go vet"`, false},
+		{"x.sh", `go test -c -o x ./scripts/`, false},
+		{"x.sh", "echo done \\\n  build", false},
+		// What the guard does not see (its doc comment names these limits).
+		{"x.sh", `"${TOOLCHAIN}" build ./cmd/es`, false},
+		{"x.py", `run([toolchain, "build", "./cmd/es"])`, false},
 	} {
 		outside, _ := goBuildLines(tc.name, tc.line)
 		if got := len(outside) == 1; got != tc.want {
 			t.Errorf("%s %q: found %v, want %v", tc.name, tc.line, got, tc.want)
+		}
+	}
+}
+
+// guardedScript reads the files it is meant to read and no other (F95-2:
+// with .py dropped from it, every test of the guard passed).
+func TestGoBuildGuardScriptFiles(t *testing.T) {
+	for _, tc := range []struct {
+		rel, text string
+		want      bool
+	}{
+		{"scripts/x.sh", "set -e\n", true},
+		{"scripts/x.bash", "set -e\n", true},
+		{"scripts/internal/x.py", "import os\n", true},
+		{"scripts/tool", "#!/usr/bin/env bash\n", true},
+		{"scripts/tool", "#!/usr/bin/python3 -I\n", true},
+		{"scripts/x.go", "#!/bin/sh\n", false},
+		{"scripts/x.go", "package scripts\n", false},
+		{"README.md", "go build ./cmd/es\n", false},
+		{"notes.txt", "go build ./cmd/es\n", false},
+		{"Makefile", "build:\n\tgo build ./cmd/es\n", false},
+	} {
+		if got := guardedScript(tc.rel, tc.text); got != tc.want {
+			t.Errorf("guardedScript(%q, %q) = %v, want %v", tc.rel, tc.text, got, tc.want)
 		}
 	}
 }
