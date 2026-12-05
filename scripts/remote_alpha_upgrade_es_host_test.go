@@ -2145,7 +2145,8 @@ const fakeGo = `case "$1" in
        else
          [[ "$2" == GOVERSION ]] && echo "$FAKE_GOVERSION"
        fi ;;
-  build) out="$4"; printf 'binary of %s\n' "$5" > "$out" ;;
+  build) out="$4"; printf 'binary of %s\n' "$5" > "$out"
+         if [[ -f "$(dirname "$0")/build-changes" ]]; then printf 'changed while go built\n' > "$(cat "$(dirname "$0")/build-changes")"; fi ;;
   version) printf '%s: go1.26.5\n\tbuild\tvcs.revision=%s\n\tbuild\tvcs.modified=%s\n' "$3" "$FAKE_REVISION" "$FAKE_MODIFIED" ;;
   *) exit 2 ;;
 esac
@@ -2182,7 +2183,9 @@ func buildRepo(t *testing.T) (repo, script, goBin, commit string) {
 	git("init", "-q")
 	git("add", ".")
 	git("commit", "-q", "-m", "fixture")
-	return repo, script, goBin, git("rev-parse", "HEAD")
+	head := git("rev-parse", "HEAD")
+	dropGroupAndOtherWrite(t, repo)
+	return repo, script, goBin, head
 }
 
 // writeFakeGo writes the fake go at goBin with the FAKE_ values of env. It
@@ -2209,6 +2212,7 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 		commit   func(head string) string
 		afterGo  func(goBin string)
 		extraEnv []string // the caller's, with <dir> for the folder that holds the clone
+		dropIn   bool     // the payload folder goes into a folder others can write
 		says     string
 		succeeds bool
 	}{
@@ -2217,12 +2221,38 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 		{name: "the checkout is at another commit", commit: func(string) string { return strings.Repeat("b", 40) }, says: "the checkout is at"},
 		{name: "an untracked file", prepare: func(repo string) {
 			_ = os.WriteFile(filepath.Join(repo, "stray.txt"), []byte("x"), 0o644)
-		}, says: "uncommitted or untracked files"},
+		}, says: "the checkout has uncommitted, untracked or ignored files: stray.txt is not in the commit; nothing was built"},
 		{name: "a changed tracked file", prepare: func(repo string) {
 			f, _ := os.OpenFile(filepath.Join(repo, "scripts", "internal", "remote_alpha_upgrade_es.py"), os.O_APPEND|os.O_WRONLY, 0)
 			_, _ = f.WriteString("\n# local change\n")
 			_ = f.Close()
-		}, says: "uncommitted or untracked files"},
+		}, says: "the checkout has uncommitted, untracked or ignored files: scripts/internal/remote_alpha_upgrade_es.py differs from the commit"},
+		// The clone's files are compared with the commit by the same code as
+		// the AGS upgrade's build (TestAGSUpgradeBuildRefuses): an ignored
+		// file, which git status leaves out, and a change the index hides
+		// are refused too (check 3 of the AGS upgrade, T93-1).
+		{name: "an ignored file", prepare: func(repo string) {
+			if err := os.WriteFile(filepath.Join(repo, ".git", "info", "exclude"), []byte("*.go\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(repo, "cmd", "es"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(repo, "cmd", "es", "extra.go"), []byte("package main\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, says: "the checkout has uncommitted, untracked or ignored files: cmd/es/extra.go is not in the commit"},
+		{name: "a changed file the index marks assume-unchanged", prepare: func(repo string) {
+			path := filepath.Join(repo, "scripts", "internal", "remote_alpha_upgrade_es.py")
+			cmd := exec.Command("git", "-C", repo, "update-index", "--assume-unchanged", path)
+			cmd.Dir = repo
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git update-index: %v %s", err, out)
+			}
+			f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+			_, _ = f.WriteString("\n# local change\n")
+			_ = f.Close()
+		}, says: "the checkout has uncommitted, untracked or ignored files: scripts/internal/remote_alpha_upgrade_es.py differs from the commit"},
 		{name: "build info names another commit", env: map[string]string{"FAKE_REVISION": strings.Repeat("c", 40)}, says: "es does not carry the commit as a clean build"},
 		{name: "build info says modified", env: map[string]string{"FAKE_MODIFIED": "true"}, says: "es does not carry the commit as a clean build"},
 		// The Go folders are checked as for the AGS upgrade's build
@@ -2246,6 +2276,13 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 				t.Fatal(err)
 			}
 		}, extraEnv: []string{"TMPDIR=<dir>/tmp"}, says: "could change what go builds from: the temporary folder: "},
+		{name: "a payload folder in a folder others can write", dropIn: true, says: "could change what go builds from: the payload folder: "},
+		{name: "the checkout changes while go builds", prepare: func(repo string) {
+			path := filepath.Join(repo, "scripts", "internal", "remote_alpha_upgrade_es.py")
+			if err := os.WriteFile(filepath.Join(filepath.Dir(repo), "build-changes"), []byte(path), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, says: "the checkout changed while go built: scripts/internal/remote_alpha_upgrade_es.py differs from the commit"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2282,14 +2319,27 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 				tc.afterGo(goBin)
 			}
 			out := filepath.Join(t.TempDir(), "payload")
+			if tc.dropIn {
+				drop := filepath.Join(dir, "drop")
+				if err := os.Mkdir(drop, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(drop, 0o777); err != nil {
+					t.Fatal(err)
+				}
+				out = filepath.Join(drop, "payload")
+			}
 			cmd := exec.Command("python3", "-I", script, "build", "--out", out, "--commit", commit, "--go", goBin)
 			cmd.Dir = t.TempDir()
 			// The caller's settings do not shape the build, and git runs from
 			// /usr/bin:/bin, not from the caller's PATH, whose git would fail.
 			callerBin, gitRan := callerGit(t)
+			// The caller's git config does not reach git: its trace2 target
+			// would record every git run.
+			home, traced := callerGitConfigHome(t, repo)
 			cmd.Env = append(append(os.Environ(), goFolders...), "GOFLAGS=-mod=mod", "GOPROXY=http://proxy.invalid", "GOTOOLCHAIN=auto", "GOWORK=auto",
 				"GOENV=/nonexistent/go-env", "CGO_ENABLED=1", "GOINSECURE=*", "GONOSUMDB=*", "LD_PRELOAD=/nonexistent.so",
-				"PATH="+callerBin+":/nonexistent:"+os.Getenv("PATH"))
+				"PATH="+callerBin+":/nonexistent:"+os.Getenv("PATH"), "HOME="+home)
 			for _, entry := range tc.extraEnv {
 				cmd.Env = append(cmd.Env, strings.ReplaceAll(entry, "<dir>", dir))
 			}
@@ -2298,6 +2348,9 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 			err := cmd.Run()
 			if _, statErr := os.Lstat(gitRan); statErr == nil {
 				t.Errorf("the build ran the git in the caller's PATH")
+			}
+			if _, statErr := os.Lstat(traced); statErr == nil {
+				t.Errorf("the build's git read the caller's git config")
 			}
 			if tc.succeeds {
 				if err != nil {
@@ -2325,15 +2378,26 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 					got[key] = value
 				}
 				for key, want := range map[string]string{"PATH": "/usr/bin:/bin", "GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOOS": "linux",
-					"GOARCH": "amd64", "GOFLAGS": "-mod=readonly", "GOWORK": "off", "GOENV": "off", "LC_ALL": "C"} {
+					"GOARCH": "amd64", "GOFLAGS": "-mod=readonly", "GOWORK": "off", "GOENV": "off", "LC_ALL": "C",
+					"GOCACHE": filepath.Join(dir, "gocache"), "GOMODCACHE": filepath.Join(dir, "gomodcache"), "GOPATH": filepath.Join(dir, "gopath")} {
 					if got[key] != want {
 						t.Errorf("go got %s=%q, want %q", key, got[key], want)
 					}
+				}
+				requireBuildGitEnv(t, got)
+				if got["HOME"] == home || !filepath.IsAbs(got["HOME"]) {
+					t.Errorf("go got HOME=%q, want an empty folder of the build's own", got["HOME"])
+				}
+				if _, err := os.Lstat(got["HOME"]); err == nil {
+					t.Errorf("the build left go's HOME %s", got["HOME"])
 				}
 				allowed := map[string]bool{"PATH": true, "HOME": true, "GOPATH": true, "GOMODCACHE": true, "GOCACHE": true, "TMPDIR": true,
 					"GOTOOLCHAIN": true, "CGO_ENABLED": true, "GOOS": true, "GOARCH": true, "GOFLAGS": true, "GOWORK": true, "GOENV": true, "LC_ALL": true,
 					// bash and the fake go set these themselves.
 					"PWD": true, "SHLVL": true, "_": true, "OLDPWD": true}
+				for key := range buildGitEnv {
+					allowed[key] = true
+				}
 				var extra []string
 				for key := range got {
 					if !allowed[key] {

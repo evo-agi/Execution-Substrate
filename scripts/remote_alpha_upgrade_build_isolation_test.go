@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"debug/buildinfo"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -17,9 +18,14 @@ import (
 // still names a clean build of the commit (red-team 01 of the AGS upgrade,
 // RT93-1). Without GOENV=off, go reads the caller's go env file, whose
 // settings (GOAMD64, GOEXPERIMENT, GOPROXY and the like) change the binaries
-// the same way. These tests run each build with the real go, from a clone of
-// a small module with a go.work above it and a go env file in the caller's
-// home, and require binaries that carry nothing of either.
+// the same way. And go runs git status in the clone for the VCS stamp,
+// where a core.fsmonitor setting, in the caller's git config or the
+// clone's, runs a program as the builder (check 3 of the AGS upgrade,
+// T93-1). These tests run each build with the real go, from a clone of a
+// small module with a go.work above it, a go env file and a git config in
+// the caller's home and a git config in the clone that each name such a
+// program, and require binaries that carry nothing of the go.work and the
+// go env file, and that no such program ran.
 
 // goWorkGodebug is the setting the go.work above the clone asks for: Go's
 // RSA key exchange for TLS, which Go turns off by default.
@@ -31,7 +37,9 @@ const goEnvAMD64 = "v3"
 
 type isolationClone struct {
 	repo, script, commit, goBin, home string
-	goFolders                         []string // GOCACHE, GOMODCACHE and GOPATH, as environment entries
+	goFolders                         []string    // GOCACHE, GOMODCACHE and GOPATH, as environment entries
+	monitored                         string      // what the core.fsmonitor programs write when git runs them
+	index                             os.FileInfo // the clone's .git/index before the build
 }
 
 // newIsolationClone makes a git clone of a module named execution-substrate
@@ -43,7 +51,9 @@ type isolationClone struct {
 // cache, module cache and GOPATH of the test's: the upgrades refuse Go
 // folders another account could change, and the host's own cache can hold
 // entries that a run under umask 000 left writable by others (the signing
-// key rotation's tests make some).
+// key rotation's tests make some). For the same reason they use a copy of
+// the host's Go of the test's own: the CI runner keeps its Go in folders
+// others can write (/opt/hostedtoolcache, 0777), which the upgrades refuse.
 func newIsolationClone(t *testing.T, script string, packages []string) *isolationClone {
 	t.Helper()
 	goBin, err := exec.LookPath("go")
@@ -53,6 +63,7 @@ func newIsolationClone(t *testing.T, script string, packages []string) *isolatio
 	if goBin, err = filepath.Abs(goBin); err != nil {
 		t.Fatal(err)
 	}
+	goBin = privateGo(t, goBin)
 	base := t.TempDir()
 	c := &isolationClone{repo: filepath.Join(base, "repo"), goBin: goBin, home: filepath.Join(t.TempDir(), "home")}
 	goDir := t.TempDir()
@@ -110,6 +121,37 @@ func newIsolationClone(t *testing.T, script string, packages []string) *isolatio
 	git("add", ".")
 	git("commit", "-q", "-m", "fixture")
 	c.commit = git("rev-parse", "HEAD")
+	// A core.fsmonitor program, in the caller's git config and in the
+	// clone's, that notes each run. A git status from the home runs the
+	// first, and once the clone names its own, that one.
+	c.monitored = filepath.Join(t.TempDir(), "fsmonitor-ran")
+	monitor := filepath.Join(t.TempDir(), "fsmonitor")
+	if err := os.WriteFile(monitor, []byte("#!/bin/sh\necho \"$1\" >> '"+c.monitored+"'\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(c.home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(c.home, ".gitconfig"), []byte("[core]\n\tfsmonitor = "+monitor+" home\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	status := func() {
+		cmd := exec.Command("git", "-C", c.repo, "status", "--porcelain")
+		cmd.Dir = c.repo
+		cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + c.home}
+		if out, err := cmd.CombinedOutput(); err != nil || len(out) != 0 {
+			t.Fatalf("git status from the home: %v %q", err, out)
+		}
+	}
+	status()
+	git("config", "core.fsmonitor", monitor+" clone")
+	status()
+	if got := mustRead(t, c.monitored); !strings.HasPrefix(got, "home\n") || !strings.HasSuffix(got, "clone\n") {
+		t.Fatalf("git status from the home ran the core.fsmonitor programs as %q, want home, then clone", got)
+	}
+	if err := os.Remove(c.monitored); err != nil {
+		t.Fatal(err)
+	}
 	work := "go 1.26.5\n\nuse ./repo\n\ngodebug " + goWorkGodebug + "\n"
 	if err := os.WriteFile(filepath.Join(base, "go.work"), []byte(work), 0o644); err != nil {
 		t.Fatal(err)
@@ -118,7 +160,7 @@ func newIsolationClone(t *testing.T, script string, packages []string) *isolatio
 	// Linux, $HOME/Library/Application Support/go/env on macOS.
 	envCmd := exec.Command(goBin, "env", "GOENV")
 	envCmd.Dir = t.TempDir()
-	envCmd.Env = append(append(os.Environ(), c.goFolders...), "GOENV=", "HOME="+c.home, "XDG_CONFIG_HOME=")
+	envCmd.Env = append(append(os.Environ(), c.goFolders...), "GOENV=", "GOROOT=", "HOME="+c.home, "XDG_CONFIG_HOME=")
 	envOut, err := envCmd.Output()
 	if err != nil {
 		t.Fatalf("go env GOENV: %v", err)
@@ -134,14 +176,15 @@ func newIsolationClone(t *testing.T, script string, packages []string) *isolatio
 		t.Fatal(err)
 	}
 
-	// The go.work and the go env file are armed: go with its defaults, in
-	// the clone and from the home, builds with both settings.
+	// The go.work, the go env file and the clone's core.fsmonitor are
+	// armed: go with its defaults, in the clone and from the home, builds
+	// with both settings and runs that program.
 	// It uses a Go cache of its own, so that the upgrades' builds find only
 	// what they add to theirs.
 	out := filepath.Join(t.TempDir(), "plain")
 	cmd := exec.Command(goBin, "build", "-o", out, "execution-substrate/"+packages[0])
 	cmd.Dir = c.repo
-	cmd.Env = append(append(os.Environ(), c.goFolders...), "GOWORK=", "GOENV=", "GOAMD64=", "GOFLAGS=", "GOTOOLCHAIN=local", "CGO_ENABLED=0",
+	cmd.Env = append(append(os.Environ(), c.goFolders...), "GOWORK=", "GOENV=", "GOROOT=", "GOAMD64=", "GOFLAGS=", "GOTOOLCHAIN=local", "CGO_ENABLED=0",
 		"GOOS=linux", "GOARCH=amd64", "HOME="+c.home, "XDG_CONFIG_HOME=", "GOCACHE="+filepath.Join(t.TempDir(), "plain-cache"))
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build in the clone: %v\n%s", err, output)
@@ -152,7 +195,79 @@ func newIsolationClone(t *testing.T, script string, packages []string) *isolatio
 	if got := buildSetting(t, out, "GOAMD64"); got != goEnvAMD64 {
 		t.Fatalf("a build from the home carries GOAMD64 %q, want %q from its go env file", got, goEnvAMD64)
 	}
+	// go's own git status ran the clone's core.fsmonitor program.
+	if got, err := os.ReadFile(c.monitored); err != nil || !strings.Contains(string(got), "clone\n") {
+		t.Fatalf("a build in the clone did not run its core.fsmonitor program: %q %v", got, err)
+	}
+	if err := os.Remove(c.monitored); err != nil {
+		t.Fatal(err)
+	}
+	// git made .git under the test process's umask. Changing the modes
+	// also leaves the index's record of the files out of date, so a git
+	// status that may write would write it again.
+	dropGroupAndOtherWrite(t, c.repo)
+	if c.index, err = os.Lstat(filepath.Join(c.repo, ".git", "index")); err != nil {
+		t.Fatal(err)
+	}
 	return c
+}
+
+// privateGo copies the GOROOT of the go at goBin, without its tests and test
+// data, into a new folder of the test's that only this account can change,
+// and returns the go program there, which takes that copy as its GOROOT.
+func privateGo(t *testing.T, goBin string) string {
+	t.Helper()
+	cmd := exec.Command(goBin, "env", "GOROOT")
+	cmd.Dir = t.TempDir()
+	cmd.Env = append(os.Environ(), "GOROOT=", "GOENV=off", "GOTOOLCHAIN=local", "GOFLAGS=")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go env GOROOT: %v", err)
+	}
+	from := strings.TrimSpace(string(out))
+	to := filepath.Join(t.TempDir(), "goroot")
+	if err := filepath.WalkDir(from, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(from, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(to, rel)
+		switch {
+		case entry.IsDir() && entry.Name() == "testdata":
+			return fs.SkipDir
+		case entry.IsDir():
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+			return os.Chmod(target, 0o755)
+		case strings.HasSuffix(entry.Name(), "_test.go"):
+			return nil
+		case !entry.Type().IsRegular():
+			return fmt.Errorf("%s is neither a folder nor a regular file", path)
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		mode := os.FileMode(0o644)
+		if info.Mode()&0o100 != 0 {
+			mode = 0o755
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(target, data, mode); err != nil {
+			return err
+		}
+		return os.Chmod(target, mode)
+	}); err != nil {
+		t.Fatalf("copy GOROOT: %v", err)
+	}
+	return filepath.Join(to, "bin", "go")
 }
 
 // buildSetting is a setting in a binary's Go build info, or "" when it has
@@ -187,6 +302,14 @@ func (c *isolationClone) build(t *testing.T) string {
 
 func (c *isolationClone) requireUntouched(t *testing.T, out string, names []string) {
 	t.Helper()
+	if _, err := os.Lstat(c.monitored); err == nil {
+		t.Errorf("a core.fsmonitor program ran during the build: %q", mustRead(t, c.monitored))
+	}
+	// No git of the build wrote the clone's index (GIT_OPTIONAL_LOCKS=0).
+	if index, err := os.Lstat(filepath.Join(c.repo, ".git", "index")); err != nil || !os.SameFile(index, c.index) ||
+		!index.ModTime().Equal(c.index.ModTime()) {
+		t.Errorf("the build wrote the clone's .git/index (%v)", err)
+	}
 	for _, name := range names {
 		path := filepath.Join(out, name)
 		if mode := fileMode(t, path); mode != 0o755 {

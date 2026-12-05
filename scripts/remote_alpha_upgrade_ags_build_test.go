@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,12 +34,15 @@ func init() {
 
 // agsUpgradeFakeGo answers `go env GOVERSION` with FAKE_GOVERSION, `go env
 // -json <names>` with FAKE_GOROOT as GOROOT and the other names' values in
-// its environment (when it runs with GOENV=off), and
+// its environment, or go's defaults on Linux for those it leaves empty (when
+// it runs with GOENV=off), and
 // `go build ... -o <out> <package>` by writing a binary whose Go build info
 // names FAKE_GOVERSION, the package, FAKE_REVISION and FAKE_MODIFIED, with
 // the other build settings a real build writes. With build-fails in
 // FAKE_GO_STATE the build fails; the build info also carries the lines of
-// extra-build-info there. Each call is logged to go-calls there.
+// extra-build-info there; with build-changes there, the build overwrites
+// the file it names. Each call is logged to go-calls there, its environment
+// to go-env and what its HOME holds to go-home.
 func agsUpgradeFakeGo(args []string) int {
 	state := os.Getenv("FAKE_GO_STATE")
 	if log, err := os.OpenFile(filepath.Join(state, "go-calls"), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600); err == nil {
@@ -56,9 +60,16 @@ func agsUpgradeFakeGo(args []string) int {
 			fmt.Fprintln(os.Stderr, "go env -json ran without GOENV=off")
 			return 1
 		}
+		// go's defaults on Linux, for a name its environment leaves empty.
+		defaults := map[string]string{"GOCACHE": filepath.Join(os.Getenv("HOME"), ".cache", "go-build"), "GOPATH": filepath.Join(os.Getenv("HOME"), "go")}
 		values := map[string]string{}
 		for _, name := range args[2:] {
-			values[name] = os.Getenv(name)
+			if values[name] = os.Getenv(name); values[name] == "" {
+				values[name] = defaults[name]
+			}
+		}
+		if values["GOMODCACHE"] == "" {
+			values["GOMODCACHE"] = filepath.Join(strings.Split(values["GOPATH"], ":")[0], "pkg", "mod")
 		}
 		values["GOROOT"] = os.Getenv("FAKE_GOROOT")
 		data, _ := json.Marshal(values)
@@ -68,6 +79,12 @@ func agsUpgradeFakeGo(args []string) int {
 		if _, err := os.Stat(filepath.Join(state, "build-fails")); err == nil {
 			fmt.Fprintln(os.Stderr, "cmd/ags/main.go:1:1: expected 'package', found 'EOF'")
 			return 1
+		}
+		if target, err := os.ReadFile(filepath.Join(state, "build-changes")); err == nil {
+			if err := os.WriteFile(string(target), []byte("changed while go built\n"), 0o644); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
 		}
 		out, pkg := args[len(args)-2], args[len(args)-1]
 		extra, _ := os.ReadFile(filepath.Join(state, "extra-build-info"))
@@ -131,7 +148,27 @@ func newAGSBuildRepo(t *testing.T) *agsBuildRepo {
 	r.git("add", ".")
 	r.git("commit", "-q", "-m", "fixture")
 	r.commit = r.git("rev-parse", "HEAD")
+	dropGroupAndOtherWrite(t, r.repo)
 	return r
+}
+
+// dropGroupAndOtherWrite takes the group's and others' write bits off
+// everything under root, so that the test process's umask, under which git
+// made .git, does not decide whether the build accepts the clone.
+func dropGroupAndOtherWrite(t *testing.T, root string) {
+	t.Helper()
+	if err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.Type()&fs.ModeSymlink != 0 {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		return os.Chmod(path, info.Mode().Perm()&^0o022)
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (r *agsBuildRepo) git(args ...string) string {
@@ -153,8 +190,8 @@ func (r *agsBuildRepo) fakeGo(version, revision, modified string) string {
 		r.t.Fatal(err)
 	}
 	path := filepath.Join(r.state, "go")
-	script := fmt.Sprintf("#!/bin/bash\nenv > %q\nexport %s=1 FAKE_GO_STATE=%q FAKE_GOVERSION=%q FAKE_REVISION=%q FAKE_MODIFIED=%q FAKE_GOROOT=%q\nexec %q \"$@\"\n",
-		filepath.Join(r.state, "go-env"), agsUpgradeFakeGoEnv, r.state, version, revision, modified, filepath.Join(r.state, "goroot"), self)
+	script := fmt.Sprintf("#!/bin/bash\nenv > %q\nls -A \"$HOME\" > %q 2>&1\nexport %s=1 FAKE_GO_STATE=%q FAKE_GOVERSION=%q FAKE_REVISION=%q FAKE_MODIFIED=%q FAKE_GOROOT=%q\nexec %q \"$@\"\n",
+		filepath.Join(r.state, "go-env"), filepath.Join(r.state, "go-home"), agsUpgradeFakeGoEnv, r.state, version, revision, modified, filepath.Join(r.state, "goroot"), self)
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		r.t.Fatal(err)
 	}
@@ -186,17 +223,31 @@ func (r *agsBuildRepo) build(goBin, out, commit string, env ...string) (string, 
 func TestAGSUpgradeBuildMakesAPayloadFromACleanCheckout(t *testing.T) {
 	r := newAGSBuildRepo(t)
 	goBin := r.fakeGo("go1.26.5", r.commit, "false")
-	out := filepath.Join(t.TempDir(), "payload")
+	// A payload folder may go into a folder with the sticky bit, as /tmp.
+	shared := filepath.Join(t.TempDir(), "shared")
+	if err := os.Mkdir(shared, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(shared, 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(shared, "payload")
 	// The caller's settings do not shape the build, and git runs from
-	// /usr/bin:/bin, not from the caller's PATH, whose git would fail.
+	// /usr/bin:/bin, not from the caller's PATH, whose git would fail. The
+	// caller's git config does not reach git: its trace2 target would record
+	// every git run.
 	callerBin, gitRan := callerGit(t)
+	home, traced := callerGitConfigHome(t, r.repo)
 	_, stderr, code := r.build(goBin, out, r.commit, "GOFLAGS=-mod=mod", "GOPROXY=http://proxy.invalid", "GOTOOLCHAIN=auto", "GOWORK=auto", "GOENV=/nonexistent/go-env",
-		"PATH="+callerBin+":/nonexistent:"+os.Getenv("PATH"), "CGO_ENABLED=1", "GOINSECURE=*", "GONOSUMDB=*", "LD_PRELOAD=/nonexistent.so")
+		"PATH="+callerBin+":/nonexistent:"+os.Getenv("PATH"), "CGO_ENABLED=1", "GOINSECURE=*", "GONOSUMDB=*", "LD_PRELOAD=/nonexistent.so", "HOME="+home)
 	if code != 0 {
 		t.Fatalf("build: exit %d\n%s", code, stderr)
 	}
 	if _, err := os.Lstat(gitRan); err == nil {
 		t.Errorf("the build ran the git in the caller's PATH")
+	}
+	if _, err := os.Lstat(traced); err == nil {
+		t.Errorf("the build's git read the caller's git config")
 	}
 	entries, err := os.ReadDir(out)
 	if err != nil {
@@ -249,15 +300,31 @@ func TestAGSUpgradeBuildMakesAPayloadFromACleanCheckout(t *testing.T) {
 		got[key] = value
 	}
 	for key, want := range map[string]string{"PATH": "/usr/bin:/bin", "GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOOS": "linux",
-		"GOARCH": "amd64", "GOFLAGS": "-mod=readonly", "GOWORK": "off", "GOENV": "off", "LC_ALL": "C"} {
+		"GOARCH": "amd64", "GOFLAGS": "-mod=readonly", "GOWORK": "off", "GOENV": "off", "LC_ALL": "C",
+		"GOCACHE": filepath.Join(r.state, "gocache"), "GOMODCACHE": filepath.Join(r.state, "gomodcache"), "GOPATH": filepath.Join(r.state, "gopath")} {
 		if got[key] != want {
 			t.Errorf("go got %s=%q, want %q", key, got[key], want)
 		}
+	}
+	requireBuildGitEnv(t, got)
+	// go build gets an empty HOME of the build's own, removed afterwards,
+	// not the caller's.
+	if got["HOME"] == home || !filepath.IsAbs(got["HOME"]) {
+		t.Errorf("go got HOME=%q, want an empty folder of the build's own", got["HOME"])
+	}
+	if held := mustRead(t, filepath.Join(r.state, "go-home")); held != "" {
+		t.Errorf("go's HOME held %q", held)
+	}
+	if _, err := os.Lstat(got["HOME"]); err == nil {
+		t.Errorf("the build left go's HOME %s", got["HOME"])
 	}
 	allowed := map[string]bool{"PATH": true, "HOME": true, "GOPATH": true, "GOMODCACHE": true, "GOCACHE": true, "TMPDIR": true,
 		"GOTOOLCHAIN": true, "CGO_ENABLED": true, "GOOS": true, "GOARCH": true, "GOFLAGS": true, "GOWORK": true, "GOENV": true, "LC_ALL": true,
 		// bash sets these itself.
 		"PWD": true, "SHLVL": true, "_": true, "OLDPWD": true}
+	for key := range buildGitEnv {
+		allowed[key] = true
+	}
 	var extra []string
 	for key := range got {
 		if !allowed[key] {
@@ -284,6 +351,96 @@ func callerGit(t *testing.T) (dir, ran string) {
 		t.Fatal(err)
 	}
 	return dir, ran
+}
+
+// buildGitEnv is what the build adds to the environment of go and of every
+// git it runs: no system or global git config and no system attributes, no
+// replace objects, no optional locks or prompts, and core.fsmonitor and
+// hooks off at the command scope. The tests pin each value here. What only
+// some have no case for: GIT_CONFIG_NOSYSTEM and GIT_ATTR_NOSYSTEM keep out
+// /etc files, which a test would have to change on the host; no git the
+// build runs (status, log, rev-parse, ls-tree) runs a hook, so
+// core.hooksPath guards git runs that go makes for a module fetch, as
+// GIT_TERMINAL_PROMPT does; and the S_ISREG test in clone_tree_problems
+// sits behind the clone check, which refuses anything but folders and
+// regular files first (check 3 of the AGS upgrade, T93-1).
+var buildGitEnv = map[string]string{"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_ATTR_NOSYSTEM": "1",
+	"GIT_NO_REPLACE_OBJECTS": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_COUNT": "2",
+	"GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false", "GIT_CONFIG_KEY_1": "core.hooksPath", "GIT_CONFIG_VALUE_1": "/dev/null"}
+
+func requireBuildGitEnv(t *testing.T, got map[string]string) {
+	t.Helper()
+	for key, want := range buildGitEnv {
+		if got[key] != want {
+			t.Errorf("go got %s=%q, want %q", key, got[key], want)
+		}
+	}
+}
+
+// callerGitConfigHome makes a home folder for the caller whose git config
+// sends git's trace2 events to a file, and shows that a git run from that
+// home writes it. It returns the home and that file, which no git of the
+// build may write.
+func callerGitConfigHome(t *testing.T, repo string) (home, traced string) {
+	t.Helper()
+	home = filepath.Join(t.TempDir(), "home")
+	traced = filepath.Join(t.TempDir(), "git-trace")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte("[trace2]\n\teventTarget = "+traced+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("git", "-C", repo, "rev-parse", "HEAD")
+	cmd.Dir = repo
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, "GIT_CONFIG_GLOBAL=") {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	cmd.Env = append(cmd.Env, "HOME="+home, "XDG_CONFIG_HOME=")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git rev-parse from the caller's home: %v %s", err, out)
+	}
+	if _, err := os.Lstat(traced); err != nil {
+		t.Fatalf("a git run from the caller's home did not read its git config: %v", err)
+	}
+	if err := os.Remove(traced); err != nil {
+		t.Fatal(err)
+	}
+	return home, traced
+}
+
+// go build gets go's own folders by name, as go env named them with the
+// caller's HOME, since its HOME is an empty folder of the build's own.
+func TestAGSUpgradeBuildPassesGoFoldersByName(t *testing.T) {
+	r := newAGSBuildRepo(t)
+	goBin := r.fakeGo("go1.26.5", r.commit, "false")
+	home := filepath.Join(t.TempDir(), "home")
+	for _, dir := range []string{filepath.Join(home, ".cache", "go-build"), filepath.Join(home, "go", "pkg", "mod")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dropGroupAndOtherWrite(t, home)
+	out := filepath.Join(t.TempDir(), "payload")
+	if _, stderr, code := r.build(goBin, out, r.commit, "HOME="+home, "GOCACHE=", "GOMODCACHE=", "GOPATH="); code != 0 {
+		t.Fatalf("build: exit %d\n%s", code, stderr)
+	}
+	got := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(mustRead(t, filepath.Join(r.state, "go-env"))), "\n") {
+		key, value, _ := strings.Cut(line, "=")
+		got[key] = value
+	}
+	for key, want := range map[string]string{"GOCACHE": filepath.Join(home, ".cache", "go-build"),
+		"GOMODCACHE": filepath.Join(home, "go", "pkg", "mod"), "GOPATH": filepath.Join(home, "go")} {
+		if got[key] != want {
+			t.Errorf("go build got %s=%q, want %q", key, got[key], want)
+		}
+	}
+	if got["HOME"] == home {
+		t.Errorf("go build got the caller's HOME")
+	}
 }
 
 func TestAGSUpgradeBuildRefuses(t *testing.T) {
@@ -316,6 +473,101 @@ func TestAGSUpgradeBuildRefuses(t *testing.T) {
 			}
 			return r.fakeGo("go1.26.5", r.commit, "false"), "", r.commit
 		}, "the checkout has uncommitted, untracked or ignored files"},
+		// The clone's files are compared with the commit by build itself
+		// (check 3 of the AGS upgrade, T93-1), so nothing that git status
+		// heeds can hide a change.
+		{"a changed file the index marks assume-unchanged", func(r *agsBuildRepo) (string, string, string) {
+			r.git("update-index", "--assume-unchanged", ".gitignore")
+			if err := os.WriteFile(filepath.Join(r.repo, ".gitignore"), []byte("*.tmp\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if status := r.git("status", "--porcelain", "--ignored"); status != "" {
+				t.Fatalf("git status shows %q", status)
+			}
+			return r.fakeGo("go1.26.5", r.commit, "false"), "", r.commit
+		}, "the checkout has uncommitted, untracked or ignored files: .gitignore differs from the commit; nothing was built"},
+		{"a file that a replace ref puts in the commit", func(r *agsBuildRepo) (string, string, string) {
+			if err := os.WriteFile(filepath.Join(r.repo, ".gitignore"), []byte("*.tmp\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			r.git("add", ".gitignore")
+			other := r.git("commit-tree", r.git("write-tree"), "-m", "another tree")
+			r.git("replace", r.commit, other)
+			if status := r.git("status", "--porcelain", "--ignored"); status != "" {
+				t.Fatalf("git status shows %q", status)
+			}
+			dropGroupAndOtherWrite(t, r.repo)
+			return r.fakeGo("go1.26.5", r.commit, "false"), "", r.commit
+		}, "the checkout has uncommitted, untracked or ignored files: .gitignore differs from the commit; nothing was built"},
+		{"a file whose executable bit differs", func(r *agsBuildRepo) (string, string, string) {
+			if err := os.Chmod(filepath.Join(r.repo, ".gitignore"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			return r.fakeGo("go1.26.5", r.commit, "false"), "", r.commit
+		}, "the checkout has uncommitted, untracked or ignored files: .gitignore differs from the commit; nothing was built"},
+		{"a missing file", func(r *agsBuildRepo) (string, string, string) {
+			if err := os.Remove(filepath.Join(r.repo, ".gitignore")); err != nil {
+				t.Fatal(err)
+			}
+			return r.fakeGo("go1.26.5", r.commit, "false"), "", r.commit
+		}, "the checkout has uncommitted, untracked or ignored files: .gitignore is missing; nothing was built"},
+		{"an ignored file, named", func(r *agsBuildRepo) (string, string, string) {
+			if err := os.WriteFile(filepath.Join(r.repo, "scripts", "build.log"), []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return r.fakeGo("go1.26.5", r.commit, "false"), "", r.commit
+		}, "the checkout has uncommitted, untracked or ignored files: scripts/build.log is not in the commit; nothing was built"},
+		{"a submodule in the commit", func(r *agsBuildRepo) (string, string, string) {
+			r.git("update-index", "--add", "--cacheinfo", "160000,"+r.commit+",sub")
+			r.git("commit", "-q", "-m", "a submodule")
+			commit := r.git("rev-parse", "HEAD")
+			dropGroupAndOtherWrite(t, r.repo)
+			return r.fakeGo("go1.26.5", commit, "false"), "", commit
+		}, "the checkout has uncommitted, untracked or ignored files: sub is a submodule, which build does not take"},
+		{"the checkout changes while go builds", func(r *agsBuildRepo) (string, string, string) {
+			if err := os.WriteFile(filepath.Join(r.state, "build-changes"), []byte(filepath.Join(r.repo, ".gitignore")), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return r.fakeGo("go1.26.5", r.commit, "false"), "", r.commit
+		}, "the checkout changed while go built: .gitignore differs from the commit"},
+		{"a clone file its group can write", func(r *agsBuildRepo) (string, string, string) {
+			if err := os.Chmod(filepath.Join(r.repo, ".gitignore"), 0o664); err != nil {
+				t.Fatal(err)
+			}
+			return r.fakeGo("go1.26.5", r.commit, "false"), "", r.commit
+		}, "could change what go builds from: the clone: %r/.gitignore is writable by its group or others (0664)"},
+		{"a .git that is a file naming another folder", func(r *agsBuildRepo) (string, string, string) {
+			moved := filepath.Join(r.state, "gitdir")
+			if err := os.Rename(filepath.Join(r.repo, ".git"), moved); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(r.repo, ".git"), []byte("gitdir: "+moved+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return r.fakeGo("go1.26.5", r.commit, "false"), "", r.commit
+		}, "the clone: %r/.git is not a folder"},
+		{"alternates naming another repository's objects", func(r *agsBuildRepo) (string, string, string) {
+			if err := os.WriteFile(filepath.Join(r.repo, ".git", "objects", "info", "alternates"), []byte(t.TempDir()+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return r.fakeGo("go1.26.5", r.commit, "false"), "", r.commit
+		}, "the clone: %r/.git/objects/info/alternates names a folder of another repository"},
+		{"a common folder elsewhere", func(r *agsBuildRepo) (string, string, string) {
+			if err := os.WriteFile(filepath.Join(r.repo, ".git", "commondir"), []byte(t.TempDir()+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return r.fakeGo("go1.26.5", r.commit, "false"), "", r.commit
+		}, "the clone: %r/.git/commondir names a folder of another repository"},
+		{"a payload folder in a folder others can write", func(r *agsBuildRepo) (string, string, string) {
+			open := filepath.Join(r.state, "drop")
+			if err := os.Mkdir(open, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(open, 0o777); err != nil {
+				t.Fatal(err)
+			}
+			return r.fakeGo("go1.26.5", r.commit, "false"), filepath.Join(open, "payload"), r.commit
+		}, "could change what go builds from: the payload folder: %t/drop is writable by its group or others (0777)"},
 		{"build info names another commit", func(r *agsBuildRepo) (string, string, string) {
 			return r.fakeGo("go1.26.5", strings.Repeat("c", 40), "false"), "", r.commit
 		}, "ags does not carry the commit as a clean build"},
@@ -482,7 +734,7 @@ func TestAGSUpgradeBuildRefuses(t *testing.T) {
 				out = filepath.Join(t.TempDir(), "payload")
 			}
 			_, stderr, code := r.build(goBin, out, commit)
-			says := strings.NewReplacer("%h", r.script, "%t", r.state).Replace(tc.says)
+			says := strings.NewReplacer("%h", r.script, "%t", r.state, "%r", r.repo).Replace(tc.says)
 			if strings.Contains(says, "%s") {
 				says = fmt.Sprintf(says, r.commit)
 			}
@@ -496,9 +748,14 @@ func TestAGSUpgradeBuildRefuses(t *testing.T) {
 			if _, err := os.Lstat(filepath.Join(r.state, "go-calls")); err == nil && strings.Contains(says, "the go program: ") {
 				t.Fatalf("the build ran a go program it refused")
 			}
-			if status := r.git("status", "--porcelain", "--ignored"); tc.name != "an untracked file" && tc.name != "an ignored file" &&
-				tc.name != "a changed tracked file" && status != "" {
-				t.Fatalf("a refused build changed the checkout: %s", status)
+			// The cases that change the checkout themselves, or break git there.
+			changes := map[string]bool{"an untracked file": true, "an ignored file": true, "a changed tracked file": true,
+				"a file whose executable bit differs": true, "a missing file": true, "an ignored file, named": true,
+				"the checkout changes while go builds": true, "a common folder elsewhere": true, "a submodule in the commit": true}
+			if !changes[tc.name] {
+				if status := r.git("status", "--porcelain", "--ignored"); status != "" {
+					t.Fatalf("a refused build changed the checkout: %s", status)
+				}
 			}
 		})
 	}

@@ -7911,10 +7911,14 @@ Operator interface:
   clone, which another account can write in `/tmp`, nor the caller's go env
   file; `git` runs with `PATH=/usr/bin:/bin` too. Before go builds, `build`
   refuses unless only the builder and root can change the go program, Go's
-  folders, `/usr/bin`, `/bin`, `git` and the temporary folder, by the same
-  rules and the same code as the AGS upgrade's build (section "Remote AGS
-  Upgrade"; a test holds the two copies together). go's builds run with
-  umask `077`, and the binaries are made `0755`.
+  folders, `/usr/bin`, `/bin`, `git`, the temporary folder, the clone and the
+  payload folder's place, gives `go build` and its own `git` an empty `HOME`
+  of its own and the same git settings, and compares the clone's files with
+  the commit's tree itself before and after go builds (so an ignored file,
+  which `git status` leaves out, is refused too), all by the same rules and
+  the same code as the AGS upgrade's build (section "Remote AGS Upgrade"; a
+  test holds the two copies together). go's builds run with umask `077`,
+  and the binaries are made `0755`.
 - `sudo scripts/remote_alpha_upgrade_es.sh check --payload <dir> --commit <sha>`
   reads only. It prints a JSON report (schema
   `execution-substrate.remote-alpha.es-upgrade-summary.v2`) with the host's
@@ -8556,7 +8560,8 @@ Operator interface:
   `execution-substrate.remote-alpha.ags-upgrade-payload.v1`: the commit, the
   Go version, `vcs_modified: false`, each file's SHA-256 and the time). Go
   gets only `HOME`, `GOPATH`, `GOMODCACHE`, `GOCACHE` and `TMPDIR` of the
-  caller's environment, with `PATH=/usr/bin:/bin`, `GOTOOLCHAIN=local`,
+  caller's environment (`HOME` only for `go env`; see below), with
+  `PATH=/usr/bin:/bin`, `GOTOOLCHAIN=local`,
   `CGO_ENABLED=0`, `GOOS=linux`, `GOARCH=amd64`, `GOFLAGS=-mod=readonly`,
   `GOWORK=off`, `GOENV=off` and `LC_ALL=C`, so no `GOFLAGS`, `GOPROXY`,
   `GOINSECURE` or `GONOSUMDB` of the caller's shapes the build, no `go.work`
@@ -8568,6 +8573,33 @@ Operator interface:
   `git` with `PATH=/usr/bin:/bin` too. Each binary's own Go build info must
   name the commit, its package, `go1.26.5` and `vcs.modified=false`, and
   carry exactly the build settings such a build writes (below).
+- What git reads. go runs `git status` and `git log` in the clone for the
+  VCS stamp, and `build` runs `git rev-parse` and `git ls-tree` there. git
+  reads settings from `/etc/gitconfig`, `~/.gitconfig`,
+  `~/.config/git/config` and the clone's `.git/config`, attributes and
+  excludes from `/etc/gitattributes`, `~/.config/git` and the clone, and
+  objects from the clone's `.git` and any folder its alternates name; a
+  `core.fsmonitor` setting runs its program at every `git status`, and a
+  replace ref hands out another commit's tree. So `go build` and every
+  `git` that `build` runs get `HOME` set to a new empty folder of the
+  build's own, removed when it ends: no `.gitconfig`, `.config`, `.netrc` or
+  Go telemetry of the caller's reaches them. The caller's `HOME` reaches only
+  `go env`, which names go's folders by it, and `go build` gets those folders
+  by name. They also get `GIT_CONFIG_NOSYSTEM=1`,
+  `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_ATTR_NOSYSTEM=1`,
+  `GIT_NO_REPLACE_OBJECTS=1`, `GIT_OPTIONAL_LOCKS=0`,
+  `GIT_TERMINAL_PROMPT=0`, and `core.fsmonitor=false` and
+  `core.hooksPath=/dev/null` at the command scope (`GIT_CONFIG_COUNT`),
+  which no config of the clone overrides. The clone's `.git` must be a
+  folder there with no `objects/info/alternates` and no `commondir`.
+- What go compiles. `build` compares the clone's files with the tree of its
+  `HEAD` commit itself, by their git blob hashes and modes, before and after
+  go builds: every file of the commit must be there with its content and
+  its executable bit, and nothing else (any file outside `.git` that the
+  commit lacks, ignored or not; a submodule is refused). No git setting,
+  index flag (`assume-unchanged`, `skip-worktree`), exclude or file system
+  monitor can hide a changed, extra or ignored file from that comparison,
+  and a change while go builds is refused afterwards.
 - Before go builds, `build` refuses unless only the builder and root can
   change what go builds from. go reads the standard library and its tools
   from `GOROOT`, takes a compiled package from `GOCACHE` after checking only
@@ -8575,21 +8607,25 @@ Operator interface:
   keeps the checksum database's state under `GOPATH`, runs `git` for the
   VCS stamp, and works in the temporary folder, so another account that
   could change any of them could change the binaries while their build info
-  still named a clean build of the commit. So the go program (checked
-  before it first runs), `GOROOT`, `GOCACHE` and `GOMODCACHE` as `go env`
-  names them, each `GOPATH` folder, `/usr/bin`, `/bin`, the `git` there and
-  the temporary folder (`TMPDIR`, or `/tmp`) must each be the builder's or
+  still named a clean build of the commit, and so could one that could
+  change the clone. So the go program (checked before it first runs),
+  `GOROOT`, `GOCACHE` and `GOMODCACHE` as `go env` names them, each `GOPATH`
+  folder, `/usr/bin`, `/bin`, the `git` there, the temporary folder
+  (`TMPDIR`, or `/tmp`) and the clone must each be the builder's or
   root's and writable by neither its group nor others, and so must every
   folder from `/` down to each (a folder above one may be writable by
   others when it has the sticky bit, as `/tmp` has, and so may the
-  temporary folder itself), and everything in `GOROOT`, `GOCACHE` and
-  `GOMODCACHE`, with no symbolic link there. A folder that does not exist
-  yet must be one that no other account can make first. go's builds run
-  with umask `077`, so that what they add to the caches stays the
-  builder's alone. The refusal names each path and the fix: `chmod -R go-w`
-  on the builder's own Go cache and module cache (a run under a loose umask
-  can leave entries its group can write), or new folders for `GOCACHE` and
-  `GOMODCACHE`.
+  temporary folder itself), and everything in `GOROOT`, `GOCACHE`,
+  `GOMODCACHE` and the clone (its `.git` included), with no symbolic link
+  there. A folder that does not exist yet must be one that no other account
+  can make first. The payload folder must go into a folder that only the
+  builder and root can change, or one with the sticky bit, so that no other
+  account can put another folder in its place before root takes it. go's
+  builds run with umask `077`, so that what they add to the caches stays
+  the builder's alone. The refusal names each path and the fix: `chmod -R
+  go-w` on the builder's own clone, Go cache and module cache (a run under a
+  loose umask can leave entries its group can write), or new folders for
+  `GOCACHE` and `GOMODCACHE`.
 - Root then takes the clone and the payload (`chown -R root:root`,
   `chmod -R go-w`), in folders only root can change.
 - `sudo scripts/remote_alpha_upgrade_ags.sh check --payload <dir> --commit <sha>`
@@ -8637,9 +8673,10 @@ that account's build made, and `check` and `apply` run the payload's
 `agsconfigcheck` as `ags`, which can read AGS's private signing key, as
 AGS itself can. The checks above guard against accidents and against other
 accounts (a `go.work` or go env file another account planted, a Go
-toolchain, Go cache or module cache another account can change, a payload
-another account can change, a build of another commit or of a modified
-checkout); they do not guard against the builder, who can make a payload
+toolchain, Go cache, module cache or clone another account can change, a
+git setting in a file another account could change, a payload another
+account can change, a build of another commit or of a modified checkout);
+they do not guard against the builder, who can make a payload
 that passes them. So build only as an account trusted with AGS and its
 signing key, from a clone of a reviewed commit, and run `check` and `apply`
 only on such a payload.
@@ -8841,18 +8878,33 @@ others can write with the sticky bit, a symbolic link in `GOROOT`,
 a link to the Go cache in a folder others can write and one to a Go cache
 others can write, a named pipe in the Go cache, a `GOPATH` folder its group
 can write, a Go cache another account could make first, and a temporary
-folder others can write); requires that `git` runs from `/usr/bin:/bin`
-when the caller's `PATH` holds a `git` that fails; refuses a Go cache,
+folder others can write; and the clone: a changed file the index marks
+`assume-unchanged`, a file a replace ref puts in the commit, a file whose
+executable bit differs, a missing file, an ignored file, a submodule, a
+change while go builds, a clone file its group can write, a `.git` that is
+a file naming another folder, alternates, a common folder elsewhere, and a
+payload folder in a folder others can write); requires that `git` runs from
+`/usr/bin:/bin` when the caller's `PATH` holds a `git` that fails, that no
+`git` reads the caller's git config (its `trace2` target, which a plain
+`git` run from that home is shown to write, stays empty), that `go build`
+gets an empty `HOME` of the build's own, removed afterwards, the git
+settings above and go's folders by name, also when go's defaults under the
+caller's `HOME` name them, and that a payload folder may go into a folder
+with the sticky bit; refuses a Go cache,
 module cache or `GOROOT` of another account (`root` only; the job's root
 step runs it); and holds the wrapper to the rotation's and starts it from a
 copied clone. The checks of `/usr/bin`, `/bin` and `git` have no case:
 making one of them writable would change the host.
 `scripts/remote_alpha_upgrade_build_isolation_test.go` runs the AGS
 upgrade's and the ES upgrade's `build` with the real `go`, with Go folders
-of its own, from a clone with a `go.work` above it and a go env file in the
-caller's home, after showing that a plain `go build` there takes both, and
-requires binaries that carry neither, have mode `0755`, and left nothing in
-the Go cache that its group or others can write; and requires that the two
+of its own, from a clone with a `go.work` above it, a go env file and a
+`core.fsmonitor` program in the caller's home and another `core.fsmonitor`
+program in the clone's `.git/config`, after showing that a plain `git
+status` from that home runs both programs and a plain `go build` there takes
+the `go.work` and the go env file and runs the clone's program, and requires
+binaries that carry neither setting, have mode `0755`, no `core.fsmonitor`
+program run, the clone's index not written, and nothing left in the Go
+cache that its group or others can write; and requires that the two
 upgrades carry the build inputs check word for word.
 
 ## Python In The Scripts
