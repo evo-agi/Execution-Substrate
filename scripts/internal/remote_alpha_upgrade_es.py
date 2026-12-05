@@ -648,16 +648,17 @@ def take_user_identity_lock():
         os.close(fd)
         raise Refusal(f"the lock file {USER_IDENTITY_LOCK} can be opened by other accounts "
                       f"(mode {stat.S_IMODE(st.st_mode):04o}), and any of them could hold it and keep the ES upgrade, "
-                      "the user identity helper, the signing key rotation and the recovery reissue out; nothing was "
-                      f"changed. Once none of them runs (fuser -v {USER_IDENTITY_LOCK} lists each process that has it "
-                      "open), remove it and run this again: the next run makes it 0600")
+                      "the user identity helper, the signing key rotation, the AGS upgrade and the recovery reissue "
+                      f"out; nothing was changed. Once none of them runs (fuser -v {USER_IDENTITY_LOCK} lists each "
+                      "process that has it open), remove it and run this again: the next run makes it 0600")
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         os.close(fd)
         raise Refusal(f"another apply, rollback or restore of this upgrade, a run of the user identity helper "
                       f"(scripts/remote_alpha_user_identity.sh), of the signing key rotation "
-                      f"(scripts/remote_alpha_rotate_signing_keys.sh) or of the recovery reissue, or a shell "
+                      f"(scripts/remote_alpha_rotate_signing_keys.sh), of the AGS upgrade "
+                      f"(scripts/remote_alpha_upgrade_ags.sh) or of the recovery reissue, or a shell "
                       f"opened at step 6 of the user identity runbook (Network access), holds {USER_IDENTITY_LOCK}; "
                       f"nothing was changed. Run this again once it has finished (fuser -v {USER_IDENTITY_LOCK} lists "
                       "each process that has it open)")

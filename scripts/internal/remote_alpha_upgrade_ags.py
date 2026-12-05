@@ -1,0 +1,1977 @@
+#!/usr/bin/env -S python3 -I
+"""Remote Alpha AGS upgrade: move the box's AGS to a named commit.
+
+This file is the implementation behind scripts/remote_alpha_upgrade_ags.sh.
+It replaces one service binary, AGS's, with a build of a named commit made
+on the box, and changes AGS's config only where that build would refuse
+it: since ES PR #38 an allowlist entry must have two path segments, so the
+entry "operator" (every operator identity) becomes "operator/local", the
+one operator identity the Remote Alpha box issues (the identity ES already
+allows). The old binary accepts the new entry too, so the config change on
+its own breaks nothing.
+
+  build     (unprivileged) build ags and agsconfigcheck from this clean
+            checkout of the named commit into a new payload folder, with
+            provenance (provenance.json)
+  check     (root, read-only) verify the payload and the host and print
+            every change apply would make: the binary (from which commit to
+            which), the config (which allowlist entries change), and the
+            payload's agsconfigcheck's verdict on the config apply would
+            write; refuse anything this upgrade was not written for
+  apply     (root) check; back up the binary and ags.json; write ags.json
+            when it changes; install the binary; restart AGS and check that
+            it runs, answers 200 on /health and sees the files written; on
+            any failure or interrupting signal, put the backup back and
+            restart AGS again
+  rollback  (root) put a backup back and restart AGS, or remove the folder
+            an apply stopped before it changed anything; it records its
+            start (rollback-started.json) before it changes anything and its
+            end, with the same ID, in rollback.json, and it refuses a backup
+            when the binary or ags.json is neither what that backup's apply
+            wrote nor what it replaced
+
+apply and rollback hold the user identity helper's lock
+(/run/execution-substrate-remote-alpha-user-identity.lock) for their whole
+run, from before their first read of ags.json: that helper, the ES upgrade,
+the signing key rotation and the recovery reissue write ags.json or es.json
+too and take the same lock, so none of them writes ags.json between this
+run's read and write of it, and no rollback of this run puts back an
+ags.json another wrote since (a rollback refuses then). While another run
+holds it, apply and rollback refuse and change nothing.
+
+The payload is read once, verified (root:root, not writable by group or
+others, every SHA-256 as provenance.json says, the AGS binary's own Go
+build info naming a clean build of the commit), and installed from those
+bytes. The config apply would write is checked by the payload's
+agsconfigcheck, which calls AGS's own config.Load; it runs as AGS's
+account, so no code of the payload runs as root, from a new root:ags 0750
+folder under /run (a memory file system on the box) that is removed at
+once: ags.json holds AGS's private signing key, so no copy of it is
+written to disk but the backup.
+
+Everything refuses what it does not recognise rather than guess.
+"""
+
+import argparse
+import errno
+import fcntl
+import grp
+import hashlib
+import json
+import os
+import pwd
+import secrets
+import shutil
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import time
+
+SCHEMA = "execution-substrate.remote-alpha.ags-upgrade.v1"
+BACKUP_SCHEMA = "execution-substrate.remote-alpha.ags-upgrade-backup.v1"
+PROVENANCE_SCHEMA = "execution-substrate.remote-alpha.ags-upgrade-payload.v1"
+BACKUP_ROOT = "/var/backups/execution-substrate-ags-upgrade"
+BACKUP_MANIFEST = "manifest.json"
+SUMMARY = "summary.json"
+ROLLBACK_RECORD = "rollback.json"
+ROLLBACK_STARTED = "rollback-started.json"
+# An apply builds its backup under this prefix and renames it to its final
+# name once every copy and the manifest are on disk. Nothing is written
+# before that rename, so a folder still named this way holds nothing that
+# was applied.
+INCOMPLETE_PREFIX = ".incomplete-"
+# Every temporary file this upgrade writes next to a file it replaces is
+# named ".<name><TEMP_MARK><random>".
+TEMP_MARK = ".ags-upgrade."
+
+CONFIG_DIR = "/etc/execution-substrate"
+AGS_CONFIG = CONFIG_DIR + "/ags.json"
+CONFIG_GROUP = "ags"
+CONFIG_MODE = 0o640
+CONFIG_MAX_BYTES = 1 << 20
+BINARY_DIR = "/usr/local/lib/execution-substrate/bin"
+AGS_BINARY = BINARY_DIR + "/ags"
+BINARY_MODE = 0o755
+BINARY_MAX_BYTES = 256 << 20
+HEALTHCHECK_ENV = CONFIG_DIR + "/healthcheck.env"
+UNIT = "ags"
+# Where check and apply put the verified agsconfigcheck and the config it
+# judges: a new root-only folder under /run, removed at once.
+CHECK_PARENT = "/run"
+CHECK_PREFIX = "execution-substrate-ags-upgrade-check."
+HEALTH_WAIT_SECONDS = 60
+SYSTEMCTL = "/usr/bin/systemctl"
+CURL = "/usr/bin/curl"
+# Where the kernel shows each process's own root folder and mounts.
+PROC = "/proc"
+CHILD_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+
+SUPPORTED_GO_VERSION = "go1.26.5"
+# The payload: each file, the package it is built from, and whether apply
+# installs it. provenance.json names them all with their SHA-256. ags must
+# also name the commit in its own Go build info; agsconfigcheck is a checker
+# the upgrade runs, as AGS's account, not something it installs.
+PAYLOAD = (("ags", "./cmd/ags", True), ("agsconfigcheck", "./scripts/internal/agsconfigcheck", False))
+# The account AGS runs as (scripts/internal/remote_alpha_harden_ags_service.sh
+# sets User=ags and Group=ags), and the one the payload's agsconfigcheck runs
+# as: no code of the payload, which an unprivileged account builds, runs as
+# root.
+SERVICE_ACCOUNT = "ags"
+PROVENANCE = "provenance.json"
+HEX = set("0123456789abcdef")
+
+# The allowlist entries this upgrade moves, and to what. A test keeps the
+# targets two-segment prefixes that AGS's config.Load accepts.
+ALLOWLIST_MOVES = {"operator": "operator/local"}
+
+
+class Refusal(Exception):
+    """Nothing was changed."""
+
+
+class Failed(Exception):
+    """Something was changed; the message says what state it left."""
+
+
+class Interrupted(Exception):
+    pass
+
+
+# The host root and test hooks.
+
+HOST_ROOT = "/"
+
+
+def set_host_root(value):
+    """A --host-root that is the folder / is the host itself, whatever its
+    spelling (//, /., /etc/..) and also through a bind mount of / at another
+    path (the same device and inode as /), so it never turns the test hooks
+    on over the host's own files."""
+    global HOST_ROOT
+    try:
+        same = os.path.samefile(value, "/")
+    except OSError:
+        same = False
+    HOST_ROOT = "/" if same or os.path.realpath(value) == "/" else value
+
+
+def host(path):
+    """A host path, under --host-root when the tests set one."""
+    if HOST_ROOT == "/":
+        return path
+    return os.path.join(HOST_ROOT, path.lstrip("/"))
+
+
+def test_mode():
+    """Under a test --host-root, the user running the tests stands in for
+    root and for every service account unless a test names other IDs."""
+    return HOST_ROOT != "/"
+
+
+def test_env(name):
+    if not test_mode():
+        return None
+    return os.environ.get("AGS_UPGRADE_TEST_" + name) or None
+
+
+def root_uid():
+    if test_mode():
+        value = test_env("ROOT_UID")
+        return int(value) if value else os.getuid()
+    return 0
+
+
+def root_gid():
+    if test_mode():
+        value = test_env("ROOT_GID")
+        return int(value) if value else os.getgid()
+    return 0
+
+
+def group_id(name):
+    if test_mode():
+        value = test_env("GID_" + name.upper())
+        return int(value) if value else os.getgid()
+    try:
+        return grp.getgrnam(name).gr_gid
+    except KeyError:
+        raise Refusal(f"group {name} does not exist")
+
+
+def program(name, default):
+    return test_env(name) or default
+
+
+def wait_seconds(seconds):
+    value = test_env("WAIT_SECONDS")
+    return int(value) if value else seconds
+
+
+def test_point(name):
+    """Under a test host root, end the process at a named point
+    (AGS_UPGRADE_TEST_KILL_AT), fail there as a full disk would
+    (AGS_UPGRADE_TEST_FAIL_AT), or wait there while the file
+    AGS_UPGRADE_TEST_PAUSE_MARKER, which it makes, exists
+    (AGS_UPGRADE_TEST_PAUSE_AT), so a test can change the host as someone
+    else would while the upgrade runs. Outside the tests it does nothing."""
+    if test_env("KILL_AT") == name:
+        os.kill(os.getpid(), signal.SIGKILL)
+    if test_env("FAIL_AT") == name:
+        raise OSError(errno.ENOSPC, "No space left on device")
+    if test_env("PAUSE_AT") == name:
+        marker = test_env("PAUSE_MARKER")
+        os.close(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600))
+        deadline = time.monotonic() + 120
+        while os.path.lexists(marker):
+            if time.monotonic() > deadline:
+                raise OSError(errno.ETIMEDOUT, f"the test did not remove {marker}")
+            time.sleep(0.02)
+
+
+def temp_suffix():
+    return test_env("TEMP_SUFFIX") or secrets.token_hex(8)
+
+
+# Signals. While apply or rollback runs, SIGTERM, SIGHUP, SIGINT and SIGQUIT
+# are only recorded. apply turns the first one into a rollback at the next
+# step; a rollback never stops for one.
+
+INTERRUPT_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT)
+SIGNALS = {"received": [], "armed": False}
+
+
+def record_signal(signum, _frame):
+    SIGNALS["received"].append(signal.Signals(signum).name)
+
+
+def catch_signals():
+    for signum in INTERRUPT_SIGNALS:
+        signal.signal(signum, record_signal)
+
+
+def check_stop():
+    if SIGNALS["armed"] and SIGNALS["received"]:
+        raise Interrupted(f"{SIGNALS['received'][0]} received")
+
+
+# Strict JSON. AGS reads its config with Go's encoding/json, which matches a
+# field name in any letter case and lets a later key win; Python's json
+# matches names exactly. A config that both read differently is refused.
+
+def strict_object(pairs):
+    seen = {}
+    out = {}
+    for key, value in pairs:
+        if not key.isascii():
+            raise ValueError(f"the key {key!r} is not ASCII")
+        folded = key.lower()
+        if folded in seen:
+            if seen[folded] == key:
+                raise ValueError(f"the key {key!r} appears twice")
+            raise ValueError(f"the keys {seen[folded]!r} and {key!r} differ only in letter case, which AGS reads "
+                             "as one")
+        seen[folded] = key
+        out[key] = value
+    return out
+
+
+def refuse_constant(name):
+    raise ValueError(f"{name} is not JSON")
+
+
+def finite_number(text):
+    value = float(text)
+    if value in (float("inf"), float("-inf")):
+        raise ValueError(f"the number {text[:40]} is too large for AGS to read")
+    return value
+
+
+def has_lone_surrogate(doc):
+    """Whether a string in doc holds a UTF-16 surrogate that pairs with
+    nothing, from an escape such as \\ud800. Go's encoding/json reads one as
+    U+FFFD, Python keeps it and cannot write it back as UTF-8. Keys are
+    ASCII already (strict_object)."""
+    stack = [doc]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                return True
+    return False
+
+
+def parse_strict(data, what):
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refusal(f"{what} is not UTF-8") from None
+    try:
+        doc = json.loads(text, object_pairs_hook=strict_object, parse_constant=refuse_constant,
+                         parse_float=finite_number)
+    except RecursionError:
+        raise Refusal(f"{what} is nested too deeply") from None
+    except ValueError as exc:
+        raise Refusal(f"{what} is not JSON that AGS and this upgrade read the same way: {exc}") from None
+    if not isinstance(doc, dict):
+        raise Refusal(f"{what} is not a JSON object")
+    if has_lone_surrogate(doc):
+        raise Refusal(f"{what} is not JSON that AGS and this upgrade read the same way: a string holds a \\u escape "
+                      "of half a UTF-16 surrogate pair, which AGS reads as U+FFFD")
+    return doc
+
+
+def render_json(doc):
+    return (json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+# Files.
+
+def sha256_hex(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def mode_text(st):
+    return format(stat.S_IMODE(st.st_mode), "04o")
+
+
+def read_open_file(fd, path, limit):
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise Refusal(f"{path} is not a regular file")
+    if st.st_size > limit:
+        raise Refusal(f"{path} is larger than {limit} bytes")
+    chunks, total = [], 0
+    while True:
+        chunk = os.read(fd, 1 << 20)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise Refusal(f"{path} is larger than {limit} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks), st
+
+
+def read_regular_file(path, limit=CONFIG_MAX_BYTES, dir_fd=None, shown=None):
+    """(data, stat) of a regular file, opened without following a link."""
+    shown = shown or path
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise Refusal(f"{shown} is a symbolic link") from None
+        raise Refusal(f"cannot open {shown}: {exc.strerror}") from None
+    try:
+        return read_open_file(fd, shown, limit)
+    finally:
+        os.close(fd)
+
+
+def limit_of(path):
+    return BINARY_MAX_BYTES if path == AGS_BINARY else CONFIG_MAX_BYTES
+
+
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+def sync_dir(path=None, dir_fd=None):
+    fd = dir_fd if dir_fd is not None else os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        if dir_fd is None:
+            os.close(fd)
+
+
+def write_new_file(path, data, mode=0o600, gid=None):
+    """A new file of mode, refusing anything already at path; root's, with
+    the group gid when one is given (and this run is root's)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        if gid is not None and os.geteuid() == 0:
+            os.fchown(fd, root_uid(), gid)
+        os.fchmod(fd, mode)
+        write_all(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def replace_file(dir_fd, name, data, uid, gid, mode, point=None):
+    """Replace name in the folder dir_fd with data, owner and mode in one
+    rename. The new file is created next to the old one under a name of its
+    own, synced, and renamed over it; nothing at either name is followed,
+    and the new file is removed on any failure before the rename."""
+    tmp = f".{name}{TEMP_MARK}{temp_suffix()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+    renamed = False
+    try:
+        try:
+            write_all(fd, data)
+            if os.geteuid() == 0:
+                os.fchown(fd, uid, gid)
+            os.fchmod(fd, mode)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if point:
+            test_point(point)
+        os.rename(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        renamed = True
+        os.fsync(dir_fd)
+    finally:
+        if not renamed:
+            try:
+                os.unlink(tmp, dir_fd=dir_fd)
+            except OSError:
+                pass
+
+
+def open_dir(path):
+    return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+
+
+def replace_host_file(path, data, uid, gid, mode, point=None):
+    parent, name = os.path.split(host(path))
+    dir_fd = open_dir(parent)
+    try:
+        replace_file(dir_fd, name, data, uid, gid, mode, point)
+    finally:
+        os.close(dir_fd)
+
+
+def write_record(folder, name, doc):
+    """A 0600 JSON record in a backup folder, written in one rename."""
+    test_point("write-" + name)
+    data = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode()
+    dir_fd = open_dir(folder)
+    try:
+        replace_file(dir_fd, name, data, os.geteuid(), os.getegid(), 0o600)
+    finally:
+        os.close(dir_fd)
+
+
+def folder_chain_problems(path):
+    """Why someone other than root could replace a folder from the host
+    root down to path, or anything in it: each must be a folder, not a
+    link, that root owns and that neither its group nor others can write."""
+    problems = []
+    parts = [p for p in path.strip("/").split("/") if p]
+    for i in range(len(parts) + 1):
+        shown = "/" + "/".join(parts[:i])
+        try:
+            st = os.lstat(host(shown))
+        except OSError as exc:
+            problems.append(f"{shown}: {exc.strerror}")
+            break
+        if not stat.S_ISDIR(st.st_mode):
+            problems.append(f"{shown} is not a folder")
+            break
+        if st.st_uid != root_uid():
+            problems.append(f"the folder {shown} does not belong to root")
+        if stat.S_IMODE(st.st_mode) & 0o022:
+            problems.append(f"the folder {shown} is writable by its group or others ({mode_text(st)})")
+    return problems
+
+
+def leftover_temp_files(dir_fd, folder):
+    """([temporary files a stopped upgrade left in a folder], [folders there
+    named like one]). An upgrade writes only files, so a folder with such a
+    name is someone else's."""
+    try:
+        names = os.listdir(dir_fd)
+    except OSError:
+        return [], []
+    files, folders = [], []
+    for name in sorted(names):
+        if not (name.startswith(".") and TEMP_MARK in name):
+            continue
+        try:
+            is_folder = stat.S_ISDIR(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
+        except FileNotFoundError:
+            continue
+        (folders if is_folder else files).append(os.path.join(folder, name))
+    return files, folders
+
+
+def remove_temp_files(dir_fd, names):
+    """Remove the temporary files named; (removed, folders left in place).
+    A name that is a folder by now is left: no upgrade made it."""
+    removed, kept = [], []
+    for path in names:
+        name = os.path.basename(path)
+        if not (name.startswith(".") and TEMP_MARK in name):
+            continue
+        try:
+            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            kept.append(path)
+            continue
+        os.unlink(name, dir_fd=dir_fd)
+        removed.append(path)
+    if removed:
+        os.fsync(dir_fd)
+    return removed, kept
+
+
+# Commands.
+
+def kill_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        proc.communicate(timeout=5)
+    except Exception:  # noqa: BLE001 - reaping only
+        pass
+
+
+def run(args, data=None, timeout=60, env=None, cwd=None, account=None):
+    """Run a command with bytes in and out and a fixed environment, in a
+    process group of its own, and kill the whole group if it outlives the
+    timeout. account: (uid, gid) to run it as, with no other groups."""
+    as_account = {} if account is None else {"user": account[0], "group": account[1], "extra_groups": []}
+    try:
+        proc = subprocess.Popen(args, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(env or CHILD_ENV),
+                                cwd=cwd or "/", start_new_session=True, close_fds=True, **as_account)
+    except OSError as exc:
+        raise Refusal(f"cannot run {args[0]}: {exc.strerror}") from None
+    try:
+        out, err = proc.communicate(data, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill_group(proc)
+        raise Refusal(f"{' '.join(os.path.basename(a) if i == 0 else a for i, a in enumerate(args[:3]))} "
+                      f"did not finish within {timeout} s") from None
+    except BaseException:
+        kill_group(proc)
+        raise
+    return subprocess.CompletedProcess(args, proc.returncode, out, err)
+
+
+def systemctl(*args, check=True):
+    proc = run([program("SYSTEMCTL", SYSTEMCTL), *args], timeout=120)
+    if check and proc.returncode != 0:
+        raise Refusal(f"systemctl {' '.join(args)} failed: {proc.stderr.decode(errors='replace').strip()[:300]}")
+    return proc.stdout.decode(errors="replace")
+
+
+def unit_active():
+    out = systemctl("is-active", UNIT, check=False).split()
+    return out[0] if out else "unknown"
+
+
+def exec_start_problems():
+    """Why the unit does not start the binary this upgrade replaces with the
+    config it reads: exactly one ExecStart, whose program (systemd's path=,
+    what it runs) is the binary and whose argv is the binary and -config
+    <path> (or --config, or either with =). systemctl show prints each
+    command as { path=<program> ; argv[]=<words> ; ... }; with systemd's @
+    prefix argv[0] is only the name the program is given, so argv alone does
+    not say what runs."""
+    out = systemctl("show", f"{UNIT}.service", "-p", "ExecStart")
+    lines = [line[len("ExecStart="):] for line in out.splitlines() if line.startswith("ExecStart=")]
+    commands = [line for line in lines if line.strip()]
+    if len(commands) != 1:
+        return [f"{UNIT}.service has {len(commands)} ExecStart commands, not one"]
+    text = commands[0]
+    path, argv = "?", []
+    if text.startswith("{ path="):
+        path_end = text.find(" ; ")
+        if path_end > 0:
+            path = text[len("{ path="):path_end]
+            rest = text[path_end + len(" ; "):]
+            if rest.startswith("argv[]="):
+                argv_end = rest.find(" ;")
+                if argv_end > 0:
+                    argv = rest[len("argv[]="):argv_end].split()
+    allowed = [[AGS_BINARY, flag, AGS_CONFIG] for flag in ("-config", "--config")] + \
+        [[AGS_BINARY, f"{flag}={AGS_CONFIG}"] for flag in ("-config", "--config")]
+    if path != AGS_BINARY or argv not in allowed:
+        return [f"{UNIT}.service does not start {AGS_BINARY} with -config {AGS_CONFIG} (its ExecStart runs {path} "
+                f"as {' '.join(argv) or '?'})"]
+    return []
+
+
+def main_pid():
+    """The unit's main process ID, or None (systemd shows MainPID=0 for a
+    unit without one)."""
+    out = systemctl("show", f"{UNIT}.service", "-p", "MainPID")
+    for line in out.splitlines():
+        if line.startswith("MainPID="):
+            value = line[len("MainPID="):].strip()
+            if value.isascii() and value.isdigit() and int(value) > 0:
+                return int(value)
+    return None
+
+
+class ProcessGone(Exception):
+    """The process whose view of the files was to be read is gone."""
+
+
+def stat_as_seen(pid, path):
+    """os.lstat of path as the process pid sees it: from its own root folder
+    and through its own mounts (/proc/<pid>/root), one name at a time and
+    without following a symbolic link, since a link there would be read
+    against this process's root folder, not the service's."""
+    root = f"{program('PROC', PROC)}/{pid}/root"
+    try:
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError as exc:
+        raise ProcessGone(f"cannot open {root}: {exc.strerror}") from None
+    try:
+        # A test host root is named by its real path: links above it are
+        # the test machine's (/var on macOS), not the service's.
+        names = [name for name in (os.path.realpath(HOST_ROOT).rstrip("/") + path).split("/") if name]
+        for i, name in enumerate(names):
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                raise Failed(f"/{'/'.join(names[:i + 1])} is a symbolic link there")
+            if i == len(names) - 1:
+                return st
+            next_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+    finally:
+        os.close(fd)
+    raise Failed(f"{path} is not a file path")
+
+
+def view_problems(written=None, writer="the upgrade wrote", running_only=False):
+    """Why AGS's running process may read another binary or config than the
+    host has at their paths. The ExecStart rule pins the command line only:
+    a unit's own root folder or mounts (RootDirectory=, RootImage=,
+    BindPaths=, TemporaryFileSystem= and the like) can put another file
+    under the same name for that service alone, and then AGS keeps running
+    what the upgrade replaced. So each path, as the main process sees it,
+    must be the very file the host has there: the same device and inode.
+    written maps a path to the bytes the upgrade wrote: the host's file must
+    still hold them once the unit has restarted, since a command that runs
+    at the unit's start could have changed it. Each path is tried three
+    times, a restart by systemd in between taken into account. running_only
+    (a rollback): a unit that shows no main process, or whose process is
+    gone, on every try is not compared, since whether AGS runs and answers
+    is the health check's to judge; another file seen on an earlier try is
+    still named, and the bytes are still compared."""
+    problems = []
+    for path in (AGS_BINARY, AGS_CONFIG):
+        problem = None
+        for attempt in range(3):
+            if attempt:
+                time.sleep(0.2)
+            try:
+                pid = main_pid()
+                if pid is None:
+                    if not running_only:
+                        problem = f"{UNIT}.service has no main process, so the files it reads cannot be compared"
+                    continue
+                seen = stat_as_seen(pid, path)
+                mine = os.stat(host(path), follow_symlinks=False)
+            except ProcessGone as exc:
+                if not running_only:
+                    problem = f"cannot see {path} as {UNIT} sees it: {exc}"
+                continue
+            except (OSError, Failed, Refusal) as exc:
+                problem = f"cannot see {path} as {UNIT} sees it: {exc}"
+                continue
+            if (seen.st_dev, seen.st_ino) == (mine.st_dev, mine.st_ino):
+                problem = None
+                break
+            problem = (f"{UNIT} sees another file at {path} than the host has there: its unit gives it a root folder "
+                       f"or mounts of its own, so the upgrade cannot change what it runs or reads")
+        if problem is None and written is not None and path in written:
+            try:
+                now, _ = read_regular_file(host(path), limit_of(path), shown=path)
+            except (Refusal, OSError) as exc:
+                now, problem = None, str(exc)
+            if now is not None and now != written[path]:
+                problem = (f"{path} no longer holds what {writer} after {UNIT} restarted: something that runs when "
+                           f"the unit starts changed it")
+        if problem is not None:
+            problems.append(problem)
+    return problems
+
+
+# Health: AGS's /health at the address its config names, with the
+# operator's certificate (the healthcheck runbook's step 4).
+
+def healthcheck_env():
+    data, _ = read_regular_file(host(HEALTHCHECK_ENV), shown=HEALTHCHECK_ENV)
+    env = {}
+    for line in data.decode(errors="replace").splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            key, _, value = line.partition("=")
+            env[key.strip()] = value.strip().strip("\"'")
+    for key in ("CA_CERT", "OPERATOR_CERT", "OPERATOR_KEY"):
+        if not env.get(key):
+            raise Refusal(f"healthcheck.env has no {key}")
+    return env
+
+
+def healthcheck_env_problems():
+    try:
+        _, st = read_regular_file(host(HEALTHCHECK_ENV), shown=HEALTHCHECK_ENV)
+    except Refusal as exc:
+        return [str(exc)]
+    if st.st_uid != root_uid() or stat.S_IMODE(st.st_mode) & 0o022 or st.st_nlink != 1:
+        return [f"{HEALTHCHECK_ENV} is not a file root owns with one link that neither its group nor others can write"]
+    return []
+
+
+def health_url(doc):
+    http = doc.get("http") if isinstance(doc.get("http"), dict) else {}
+    address, port = http.get("bind_address"), http.get("port")
+    if not isinstance(address, str) or not address or ":" in address or not isinstance(port, int) \
+            or isinstance(port, bool) or not 0 < port < 65536:
+        raise Refusal("ags.json has no http.bind_address (an address without a port) and http.port")
+    return f"https://{address}:{port}/health"
+
+
+def health(doc):
+    """AGS's answer to /health: the HTTP status as text, or the error."""
+    env = healthcheck_env()
+    url = health_url(doc)
+    # -q first: root's ~/.curlrc is not read.
+    proc = run([program("CURL", CURL), "-q", "--noproxy", "*", "--proto", "=https", "-sS", "-m", "10",
+                "-o", "/dev/null", "-w", "%{http_code}", "--cacert", env["CA_CERT"], "--cert", env["OPERATOR_CERT"],
+                "--key", env["OPERATOR_KEY"], url], timeout=15)
+    out = proc.stdout.decode(errors="replace").strip()
+    return url, out if proc.returncode == 0 else "error: " + proc.stderr.decode(errors="replace").strip()[:200]
+
+
+def up(doc):
+    """Whether AGS is active and answers 200, and what was seen."""
+    state = unit_active()
+    url, answer = health(doc)
+    return state == "active" and answer == "200", {"unit": state, "health": {url: answer}}
+
+
+def wait_until_up(doc):
+    deadline = time.monotonic() + wait_seconds(HEALTH_WAIT_SECONDS)
+    while True:
+        check_stop()
+        ok, seen = up(doc)
+        if ok or time.monotonic() >= deadline:
+            return ok, seen
+        time.sleep(1)
+
+
+# Go build info, read from the binary without running it.
+
+GO_BUILDINFO_MAGIC = b"\xff Go buildinf:"
+
+
+def valid_commit(commit):
+    return isinstance(commit, str) and len(commit) == 40 and set(commit) <= HEX
+
+
+def go_uvarint_string(data):
+    """(string, rest) of a Go uvarint-length-prefixed string."""
+    length = shift = i = 0
+    while True:
+        if i >= len(data) or shift > 63:
+            raise Refusal("the Go build info is truncated")
+        byte = data[i]
+        i += 1
+        length |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            break
+        shift += 7
+    if i + length > len(data):
+        raise Refusal("the Go build info is truncated")
+    return data[i:i + length], data[i + length:]
+
+
+def go_build_info(blob):
+    """(Go version, main package path, {build setting: value}) from a 64-bit
+    little-endian ELF Go binary's .go.buildinfo section: what `go version
+    -m` reads, read here without running anything. A test keeps the two in
+    agreement. This is the ES upgrade's reader (scripts/internal/
+    remote_alpha_upgrade_es.py, go_build_info), with the main package path
+    kept too."""
+    if blob[:6] != b"\x7fELF\x02\x01" or len(blob) < 64:
+        raise Refusal("not a 64-bit little-endian ELF file")
+    (shoff,) = struct.unpack_from("<Q", blob, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", blob, 0x3A)
+    if shentsize != 64 or shstrndx >= shnum or shoff + shnum * 64 > len(blob):
+        raise Refusal("the ELF section headers are malformed")
+
+    def section(index):
+        name, _, _, _, offset, size = struct.unpack_from("<IIQQQQ", blob, shoff + index * 64)
+        return name, offset, size
+
+    def contents(offset, size):
+        if offset + size > len(blob):
+            raise Refusal("an ELF section lies outside the file")
+        return blob[offset:offset + size]
+
+    _, names_at, names_size = section(shstrndx)
+    names = contents(names_at, names_size)
+    data = None
+    for index in range(shnum):
+        name, offset, size = section(index)
+        if name >= len(names):
+            raise Refusal("an ELF section name lies outside its table")
+        end = names.find(b"\0", name)
+        if end >= 0 and names[name:end] == b".go.buildinfo":
+            if data is not None:
+                raise Refusal("the binary has two .go.buildinfo sections")
+            data = contents(offset, size)
+    if data is None or len(data) < 32 or data[:14] != GO_BUILDINFO_MAGIC or not data[15] & 2:
+        raise Refusal("the binary carries no Go build info in the inline format of Go 1.18 and later")
+    version, rest = go_uvarint_string(data[32:])
+    modinfo, _ = go_uvarint_string(rest)
+    if len(modinfo) >= 33 and modinfo[-17] == ord("\n"):
+        modinfo = modinfo[16:-16]
+    try:
+        lines = modinfo.decode("utf-8").splitlines()
+        main = next((line.split("\t")[1] for line in lines if line.startswith("path\t")), None)
+        settings = dict(line[len("build\t"):].partition("=")[::2] for line in lines if line.startswith("build\t"))
+        return version.decode("utf-8"), main, settings
+    except (UnicodeDecodeError, IndexError):
+        raise Refusal("the Go build info is not readable") from None
+
+
+def build_stamp(blob, what):
+    """What a binary's own build info says: Go version, main package,
+    vcs.revision and vcs.modified."""
+    try:
+        version, main, settings = go_build_info(blob)
+    except Refusal as exc:
+        raise Refusal(f"{what}: {exc}") from None
+    return {"go_version": version, "main": main, "revision": settings.get("vcs.revision"),
+            "modified": settings.get("vcs.modified")}
+
+
+# The payload.
+
+def owned_by_root(st):
+    return st.st_uid == root_uid() and st.st_gid == root_gid()
+
+
+def parent_chain_problems(path):
+    """Why someone other than root could replace a folder above path: each
+    folder from / down to path's parent must belong to root and be writable
+    by neither its group nor others, unless it has the sticky bit (as /tmp
+    has)."""
+    problems = []
+    parts = [p for p in os.path.realpath(path).strip("/").split("/") if p]
+    for i in range(len(parts)):
+        shown = "/" + "/".join(parts[:i])
+        try:
+            st = os.lstat(shown)
+        except OSError as exc:
+            problems.append(f"{shown}: {exc.strerror}")
+            break
+        mode = stat.S_IMODE(st.st_mode)
+        if st.st_uid not in (0, root_uid()):
+            problems.append(f"the folder {shown} does not belong to root")
+        if mode & 0o022 and not mode & stat.S_ISVTX:
+            problems.append(f"the folder {shown} is writable by its group or others ({mode:04o}) without the sticky bit")
+    return problems
+
+
+def load_payload(payload_dir, commit):
+    """Read and verify a build's payload once. Returns (provenance, {name:
+    bytes}): the bytes that are checked are the bytes that are installed.
+
+    The folder and its files must be root:root and not writable by group or
+    others, in folders only root can change, so no other account can change
+    them after the check. Every file's SHA-256 must match provenance.json,
+    which must name the commit and the supported Go, and the binary apply
+    installs must name the commit and its own package in its own Go build
+    info, as a clean build."""
+    if not valid_commit(commit):
+        raise Refusal("the commit must be a full lower-case 40-character SHA-1")
+    if not os.path.isabs(payload_dir) or os.path.realpath(payload_dir) != os.path.normpath(payload_dir):
+        raise Refusal(f"the payload folder {payload_dir} must be an absolute path without symbolic links")
+    problems = parent_chain_problems(payload_dir)
+    if problems:
+        raise Refusal("someone other than root can replace the payload folder: " + "; ".join(problems))
+    try:
+        dir_fd = open_dir(payload_dir)
+    except OSError as exc:
+        raise Refusal(f"cannot open the payload folder {payload_dir}: {exc.strerror}") from None
+    try:
+        st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_mode & 0o022 or not owned_by_root(st):
+            raise Refusal("the payload folder must be a folder that root owns (root:root) and group and others "
+                          "cannot write")
+        names = sorted(os.listdir(dir_fd))
+        expected = sorted([PROVENANCE] + [name for name, _, _ in PAYLOAD])
+        if names != expected:
+            raise Refusal(f"the payload folder holds {names}, not exactly {expected}")
+        blobs = {}
+        for name in [PROVENANCE] + [name for name, _, _ in PAYLOAD]:
+            blob, fst = read_regular_file(name, BINARY_MAX_BYTES, dir_fd=dir_fd, shown=os.path.join(payload_dir, name))
+            if fst.st_mode & 0o022 or not owned_by_root(fst) or fst.st_nlink != 1:
+                raise Refusal(f"the payload file {name} must be root:root with one link and not writable by group "
+                              "or others")
+            blobs[name] = blob
+    finally:
+        os.close(dir_fd)
+    prov = parse_strict(blobs.pop(PROVENANCE), "provenance.json")
+    if sorted(prov) != sorted(("schema", "commit", "go_version", "vcs_modified", "sha256", "built_at")) \
+            or prov["schema"] != PROVENANCE_SCHEMA:
+        raise Refusal("provenance.json is not one of this upgrade's builds")
+    if prov["commit"] != commit:
+        raise Refusal(f"the payload was built from {prov['commit']!r}, not the named commit {commit!r}")
+    if prov["go_version"] != SUPPORTED_GO_VERSION or prov["vcs_modified"] is not False:
+        raise Refusal(f"the payload was not built with {SUPPORTED_GO_VERSION} from a clean checkout")
+    sums = prov["sha256"]
+    if not isinstance(sums, dict) or sorted(sums) != sorted(name for name, _, _ in PAYLOAD):
+        raise Refusal("provenance.json does not list the SHA-256 of exactly the payload's files")
+    for name, package, installed in PAYLOAD:
+        if sha256_hex(blobs[name]) != sums[name]:
+            raise Refusal(f"the payload file {name} does not match its provenance")
+        if not installed:
+            continue
+        stamp = build_stamp(blobs[name], f"the payload file {name}")
+        want = "execution-substrate/" + package[2:]
+        if stamp != {"go_version": SUPPORTED_GO_VERSION, "main": want, "revision": commit, "modified": "false"}:
+            raise Refusal(f"the payload file {name} is not, by its own Go build info, a clean {SUPPORTED_GO_VERSION} "
+                          f"build of {want} at {commit}: Go {stamp['go_version']!r}, package {stamp['main']!r}, "
+                          f"vcs.revision {stamp['revision']!r}, vcs.modified {stamp['modified']!r}")
+    return prov, blobs
+
+
+# The config.
+
+def migrate_config(doc):
+    """(new doc, [changes]): ags.json with each allowlist entry this upgrade
+    moves replaced by its target, once; the doc itself when nothing moves.
+    Nothing else changes, and the key order is kept."""
+    auth = doc.get("authorization")
+    prefixes = auth.get("allowed_spiffe_path_prefixes") if isinstance(auth, dict) else None
+    if not isinstance(prefixes, list) or not all(isinstance(p, str) for p in prefixes):
+        raise Refusal("ags.json has no authorization.allowed_spiffe_path_prefixes list of strings")
+    moved, changes = [], []
+    for prefix in prefixes:
+        target = ALLOWLIST_MOVES.get(prefix, prefix)
+        if target != prefix:
+            changes.append(f"authorization.allowed_spiffe_path_prefixes: {prefix!r} becomes {target!r}")
+        if target in moved:
+            changes.append(f"authorization.allowed_spiffe_path_prefixes: the second {target!r} is dropped")
+            continue
+        moved.append(target)
+    if not changes:
+        return doc, []
+    new_auth = {key: (moved if key == "allowed_spiffe_path_prefixes" else value) for key, value in auth.items()}
+    return {key: (new_auth if key == "authorization" else value) for key, value in doc.items()}, changes
+
+
+def checker_account():
+    """(uid, gid) of AGS's account, which the payload's agsconfigcheck runs
+    as, or None under a test host root, where the user running the tests
+    stands in for every account."""
+    if test_mode():
+        return None
+    try:
+        uid = pwd.getpwnam(SERVICE_ACCOUNT).pw_uid
+    except KeyError:
+        raise Refusal(f"the account {SERVICE_ACCOUNT} does not exist") from None
+    if uid == 0:
+        raise Refusal(f"the account {SERVICE_ACCOUNT} is root")
+    return uid, group_id(CONFIG_GROUP)
+
+
+def config_checks(checker_blob, candidate, live_path):
+    """The payload's agsconfigcheck's verdicts on the config apply would
+    write and on the live ags.json: {"candidate": (accepted, text), "live":
+    (accepted, text)}. The checker runs as AGS's account with no other
+    groups, as AGS itself will: it reads each config through the group ags,
+    as AGS does, and can write nothing here. The checker (0750) and the
+    candidate (0640), both root:ags, go into a new root:ags 0750 folder
+    under /run, a memory file system on the box, which is removed at once:
+    the candidate holds AGS's private key."""
+    account = checker_account()
+    gid = group_id(CONFIG_GROUP)
+    parent = host(CHECK_PARENT)
+    folder = os.path.join(parent, CHECK_PREFIX + secrets.token_hex(8))
+    os.mkdir(folder, 0o700)
+    try:
+        dir_fd = open_dir(folder)
+        try:
+            if os.geteuid() == 0:
+                os.fchown(dir_fd, root_uid(), gid)
+            os.fchmod(dir_fd, 0o750)
+        finally:
+            os.close(dir_fd)
+        checker = os.path.join(folder, "agsconfigcheck")
+        write_new_file(checker, checker_blob, 0o750, gid)
+        config = os.path.join(folder, "ags.json")
+        write_new_file(config, candidate, 0o640, gid)
+        test_point("config-check-written")
+        verdicts = {}
+        for key, path in (("candidate", config), ("live", host(live_path))):
+            proc = run([checker, path], timeout=30, account=account)
+            text = (proc.stdout + proc.stderr).decode(errors="replace").strip()
+            verdicts[key] = (proc.returncode == 0, text.replace(folder, "<check folder>"))
+        return verdicts
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+# Inspection.
+
+def read_host_file(path, uid, gid, mode, limit):
+    """(data, record, problems) of a file that must be uid:gid with mode
+    and one link."""
+    data, st = read_regular_file(host(path), limit, shown=path)
+    record = {"path": path, "sha256": sha256_hex(data), "size": len(data), "uid": st.st_uid, "gid": st.st_gid,
+              "mode": mode_text(st)}
+    problems = []
+    if st.st_uid != uid or st.st_gid != gid or stat.S_IMODE(st.st_mode) != mode or st.st_nlink != 1:
+        owner = "root:" + (CONFIG_GROUP if path == AGS_CONFIG else "root")
+        problems.append(f"{path} is not a file {owner} {mode:04o} with one link (it is uid {st.st_uid}, gid "
+                        f"{st.st_gid}, {mode_text(st)}, {st.st_nlink} link(s))")
+    return data, record, problems
+
+
+def host_files():
+    """((path, uid, gid, mode)) of the two files this upgrade replaces."""
+    return ((AGS_BINARY, root_uid(), root_gid(), BINARY_MODE),
+            (AGS_CONFIG, root_uid(), group_id(CONFIG_GROUP), CONFIG_MODE))
+
+
+def inspect(mode, payload_dir, commit):
+    """Read everything check and apply look at. Returns (report, state):
+    the report holds no private key; state holds the bytes apply works
+    from."""
+    report = {"schema": SCHEMA, "host_root": HOST_ROOT, "mode": mode, "commit": commit, "payload": payload_dir}
+    test_point("inspect-reading")
+    problems = folder_chain_problems(CONFIG_DIR) + folder_chain_problems(BINARY_DIR) + \
+        folder_chain_problems(CHECK_PARENT)
+    state = {"data": {}, "files": {}}
+    try:
+        prov, blobs = load_payload(payload_dir, commit)
+        report["payload_sha256"] = prov["sha256"]
+        state["blobs"] = blobs
+    except Refusal as exc:
+        problems.append(str(exc))
+        blobs = None
+    for path, uid, gid, file_mode in host_files():
+        try:
+            data, record, more = read_host_file(path, uid, gid, file_mode, limit_of(path))
+            state["data"][path], state["files"][path] = data, record
+            problems += more
+        except Refusal as exc:
+            problems.append(str(exc))
+    doc = None
+    if AGS_CONFIG in state["data"]:
+        try:
+            doc = parse_strict(state["data"][AGS_CONFIG], AGS_CONFIG)
+        except Refusal as exc:
+            problems.append(str(exc))
+    installed = None
+    if AGS_BINARY in state["data"]:
+        try:
+            installed = build_stamp(state["data"][AGS_BINARY], AGS_BINARY)
+            report["installed"] = dict(installed, sha256=state["files"][AGS_BINARY]["sha256"])
+            if installed["main"] != "execution-substrate/cmd/ags":
+                problems.append(f"{AGS_BINARY} is a build of {installed['main']!r}, not of execution-substrate/cmd/ags")
+            if installed["modified"] != "false":
+                problems.append(f"{AGS_BINARY} is a build of a modified checkout of {installed['revision']!r}; "
+                                "this upgrade replaces only a clean build")
+        except Refusal as exc:
+            problems.append(str(exc))
+    problems += healthcheck_env_problems()
+    try:
+        problems += exec_start_problems()
+    except Refusal as exc:
+        problems.append(str(exc))
+    # While another apply or rollback holds the lock, its own backup and
+    # temporary files are work in progress: they are judged, and their
+    # rollback offered, only once it has ended.
+    try:
+        held = lock_problems()
+        problems += held or unfinished_problems()
+    except Refusal as exc:
+        held = []
+        problems.append(str(exc))
+    try:
+        leftovers = [] if held else find_leftovers()
+    except (Refusal, OSError) as exc:
+        problems.append(f"cannot look for files a stopped upgrade left: {exc}")
+        leftovers = []
+    for _, paths, folders in leftovers:
+        for path in paths:
+            problems.append(f"{path} was left by an upgrade that was stopped while it wrote files; "
+                            "`rollback` of that upgrade's backup removes it")
+        for path in folders:
+            problems.append(f"{path} is a folder named like an upgrade's temporary file; no upgrade makes "
+                            "folders, so `rollback` leaves it: find out who made it, then remove it by hand")
+    changes = []
+    if doc is not None:
+        try:
+            new_doc, config_changes = migrate_config(doc)
+            candidate = render_json(new_doc) if config_changes else state["data"][AGS_CONFIG]
+            state["candidate"] = candidate
+            changes += config_changes
+        except (Refusal, ValueError) as exc:
+            problems.append(str(exc))
+            candidate = None
+        if candidate is not None and blobs is not None:
+            try:
+                verdicts = config_checks(blobs["agsconfigcheck"], candidate, AGS_CONFIG)
+            except (Refusal, OSError) as exc:
+                problems.append(f"the payload's agsconfigcheck could not judge ags.json: {exc}")
+            else:
+                report["agsconfigcheck"] = {key: {"accepted": ok, "output": text} for key, (ok, text) in verdicts.items()}
+                if not verdicts["candidate"][0]:
+                    problems.append("AGS at the payload's commit would refuse the ags.json apply would write: "
+                                    + verdicts["candidate"][1])
+        try:
+            ok, report["before"] = up(doc)
+        except Refusal as exc:
+            ok = False
+            problems.append(str(exc))
+        if not ok:
+            problems.append("AGS must run and answer 200 on /health before the upgrade")
+        else:
+            problems += view_problems()
+    if blobs is not None and AGS_BINARY in state["files"]:
+        if sha256_hex(blobs["ags"]) != state["files"][AGS_BINARY]["sha256"]:
+            changes.insert(0, f"{AGS_BINARY}: the build of {installed['revision'] if installed else '?'} "
+                              f"becomes the payload's build of {commit}")
+    report["problems"] = problems
+    if not problems:
+        report["changes"] = changes
+    return report, state
+
+
+# Backups.
+
+# The lock apply and rollback hold on the backup root for their whole run.
+LOCK = {"fd": None}
+LOCK_WAIT_SECONDS = 3
+
+
+def take_lock(root):
+    """Hold an exclusive lock on the backup root folder root for the rest
+    of this run, so that no second apply or rollback runs at the same time.
+    The lock ends with the process, also on a SIGKILL. A check, which takes
+    the lock for a moment only, is waited for a few seconds."""
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                raise Refusal(f"another apply or rollback is running: it holds the lock on {BACKUP_ROOT}; "
+                              "nothing was changed") from None
+            time.sleep(0.1)
+        except OSError as exc:
+            os.close(fd)
+            raise Refusal(f"cannot lock {BACKUP_ROOT}: {exc.strerror}; nothing was changed") from None
+    LOCK["fd"] = fd
+    test_point("locked")
+
+
+# The user identity helper's lock (scripts/remote_alpha_user_identity.sh),
+# which apply and rollback hold for their whole run (see the top of this
+# file). Kept open until the process ends, also on a SIGKILL.
+USER_IDENTITY_LOCK = "/run/execution-substrate-remote-alpha-user-identity.lock"
+USER_IDENTITY_LOCK_FD = {"fd": None}
+
+
+def take_user_identity_lock():
+    """Hold the user identity helper's lock for the rest of this run, or
+    refuse while another run holds it. Opened as the helper opens it."""
+    path = host(USER_IDENTITY_LOCK)
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
+    except OSError as exc:
+        raise Refusal(f"cannot open the user identity helper's lock file {USER_IDENTITY_LOCK}: {exc.strerror}; "
+                      "nothing was changed") from None
+    st = os.fstat(fd)
+    if st.st_uid != os.geteuid() or not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        raise Refusal(f"the lock file {USER_IDENTITY_LOCK} is not a regular file owned by this user; "
+                      "nothing was changed")
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        # flock needs only a descriptor open for reading, so an account
+        # that can open the file can hold the lock and keep every tool that
+        # takes it out.
+        os.close(fd)
+        raise Refusal(f"the lock file {USER_IDENTITY_LOCK} can be opened by other accounts "
+                      f"(mode {stat.S_IMODE(st.st_mode):04o}), and any of them could hold it and keep this upgrade, "
+                      "the user identity helper, the ES upgrade, the signing key rotation and the recovery reissue "
+                      "out; nothing was changed. "
+                      f"Once none of them runs (fuser -v {USER_IDENTITY_LOCK} lists each process that has it open), "
+                      "remove it and run this again: the next run makes it 0600")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise Refusal(f"another apply or rollback of this upgrade, a run of the user identity helper "
+                      f"(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh), "
+                      f"of the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh) or of the recovery "
+                      f"reissue, or a shell opened at step 6 of the user identity runbook (Network access), holds "
+                      f"{USER_IDENTITY_LOCK}; nothing was changed. Run this again once it has finished "
+                      f"(fuser -v {USER_IDENTITY_LOCK} lists each process that has it open)") from None
+    except OSError as exc:
+        os.close(fd)
+        raise Refusal(f"cannot lock {USER_IDENTITY_LOCK}: {exc.strerror}; nothing was changed") from None
+    USER_IDENTITY_LOCK_FD["fd"] = fd
+    test_point("user-identity-locked")
+
+
+def lock_problems():
+    """check: an apply or rollback that holds the lock now. Nothing when
+    this run holds it, or when there is no backup root yet."""
+    if LOCK["fd"] is not None:
+        return []
+    try:
+        fd = os.open(host(BACKUP_ROOT), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return []
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return [f"an apply or rollback is running now (it holds the lock on {BACKUP_ROOT}); its backup and "
+                "temporary files are not judged while it runs: run check again once it has ended"]
+    except OSError as exc:
+        return [f"cannot lock {BACKUP_ROOT}: {exc.strerror}"]
+    finally:
+        os.close(fd)
+    return []
+
+
+def backup_root_ready():
+    root = host(BACKUP_ROOT)
+    parent_problems = folder_chain_problems(os.path.dirname(BACKUP_ROOT))
+    if parent_problems:
+        raise Refusal("; ".join(parent_problems))
+    try:
+        os.mkdir(root, 0o700)
+    except FileExistsError:
+        pass
+    st = os.lstat(root)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != root_uid():
+        raise Refusal(f"{BACKUP_ROOT} must be a folder root owns")
+    os.chmod(root, 0o700)
+    return root
+
+
+def copy_name(path):
+    return os.path.basename(path)
+
+
+def make_backup(state, new_data, commit):
+    """Copy the binary and ags.json, as inspect read them, into a new 0700
+    folder with a manifest of their bytes, owners and modes and of the bytes
+    apply will write. The folder gets its final name only once all of it is
+    on disk and both files still hold what inspect read. The copy of
+    ags.json holds AGS's private key, so the copies are 0600 and the folder
+    is root's alone."""
+    root = backup_root_ready()
+    name = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + commit[:12]
+    incomplete = os.path.join(root, INCOMPLETE_PREFIX + name)
+    final = os.path.join(root, name)
+    os.mkdir(incomplete, 0o700)
+    try:
+        os.chmod(incomplete, 0o700)
+        entries = []
+        for path, _, _, _ in host_files():
+            write_new_file(os.path.join(incomplete, copy_name(path)), state["data"][path])
+            entries.append(dict(state["files"][path], copy=copy_name(path), new_sha256=sha256_hex(new_data[path])))
+        manifest = {"schema": BACKUP_SCHEMA, "commit": commit, "files": entries}
+        write_new_file(os.path.join(incomplete, BACKUP_MANIFEST),
+                       (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode())
+        sync_dir(incomplete)
+        test_point("backup-copied")
+        for path, _, _, _ in host_files():
+            now, _ = read_regular_file(host(path), limit_of(path), shown=path)
+            if sha256_hex(now) != state["files"][path]["sha256"]:
+                raise Refusal(f"{path} changed while apply ran")
+        check_stop()
+        test_point("backup-written")
+        os.rename(incomplete, final)
+        sync_dir(root)
+    except BaseException:
+        shutil.rmtree(incomplete, ignore_errors=True)
+        raise
+    return final
+
+
+def exact_keys(doc, keys, what):
+    if not isinstance(doc, dict) or sorted(doc) != sorted(keys):
+        raise Refusal(f"{what} does not have exactly the fields {sorted(keys)}")
+
+
+def is_hex(value, length):
+    return isinstance(value, str) and len(value) == length and set(value) <= HEX
+
+
+def is_count(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def read_backup(backup_dir):
+    """A backup of this upgrade, with every field and copy checked before
+    anything is restored: [(entry, copy)] for the binary and ags.json, in
+    that order."""
+    try:
+        st = os.lstat(backup_dir)
+    except OSError as exc:
+        raise Refusal(f"cannot read {backup_dir}: {exc.strerror}") from None
+    if not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o700 or st.st_uid != root_uid():
+        raise Refusal("the backup folder must be a 0700 folder root owns")
+    data, _ = read_regular_file(os.path.join(backup_dir, BACKUP_MANIFEST))
+    manifest = parse_strict(data, "the backup manifest")
+    exact_keys(manifest, ("schema", "commit", "files"), "the backup manifest")
+    if manifest["schema"] != BACKUP_SCHEMA or not valid_commit(manifest["commit"]):
+        raise Refusal("the backup manifest is not one of this upgrade")
+    files = manifest["files"]
+    expected = host_files()
+    if not isinstance(files, list) or len(files) != len(expected):
+        raise Refusal("the backup manifest does not list the binary and ags.json")
+    entries = []
+    for entry, (path, uid, gid, mode) in zip(files, expected):
+        exact_keys(entry, ("path", "copy", "sha256", "new_sha256", "size", "uid", "gid", "mode"),
+                   f"the backup manifest's entry for {path}")
+        if entry["path"] != path or entry["copy"] != copy_name(path):
+            raise Refusal("the backup manifest does not list the binary and ags.json in order")
+        if not is_hex(entry["sha256"], 64) or not is_hex(entry["new_sha256"], 64) or not is_count(entry["size"]):
+            raise Refusal(f"the backup manifest's entry for {path} has no SHA-256 or size")
+        if entry["uid"] != uid or entry["gid"] != gid or entry["mode"] != f"{mode:04o}":
+            raise Refusal(f"the backup manifest gives {path} another owner or mode than this upgrade restores "
+                          f"({uid}:{gid} {mode:04o})")
+        copy, _ = read_regular_file(os.path.join(backup_dir, entry["copy"]), limit_of(path))
+        if sha256_hex(copy) != entry["sha256"] or len(copy) != entry["size"]:
+            raise Refusal(f"the backup copy of {path} does not match its manifest")
+        entries.append((entry, copy))
+    return entries
+
+
+def stale_problems(entries):
+    """Files that changed since the apply that made the backup: a rollback
+    restores a backup only over the files that apply wrote, or over its own
+    copies. So no rollback puts back an ags.json that another tool changed
+    since: the user identity helper's allow, for one, which a rollback would
+    otherwise undo while the user CA it installed stays trusted."""
+    problems = []
+    for entry, _ in entries:
+        try:
+            now, _ = read_regular_file(host(entry["path"]), limit_of(entry["path"]), shown=entry["path"])
+        except Refusal as exc:
+            problems.append(str(exc))
+            continue
+        if sha256_hex(now) not in (entry["sha256"], entry["new_sha256"]):
+            problems.append(f"{entry['path']} is neither what this backup's apply wrote nor what it replaced")
+    return problems
+
+
+def backup_entries():
+    """The folders under the backup root, or [] when there is none."""
+    root = host(BACKUP_ROOT)
+    try:
+        names = sorted(os.listdir(root))
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise Refusal(f"cannot list {BACKUP_ROOT}: {exc.strerror}") from None
+    return [(name, os.path.join(root, name)) for name in names]
+
+
+def recorded(path, name, shown):
+    """The record name in the backup folder path, or None."""
+    if not os.path.lexists(os.path.join(path, name)):
+        return None
+    data, _ = read_regular_file(os.path.join(path, name), shown=os.path.join(shown, name))
+    return parse_strict(data, os.path.join(shown, name))
+
+
+def last_outcome(path, shown):
+    """(the result the last apply or rollback recorded in the backup folder
+    path, whether a rollback started there and recorded no end)."""
+    started = recorded(path, ROLLBACK_STARTED, shown)
+    rollback = recorded(path, ROLLBACK_RECORD, shown)
+    summary = recorded(path, SUMMARY, shown)
+    unfinished = started is not None and (rollback is None or rollback.get("rollback_id") != started.get("rollback_id"))
+    latest = rollback if rollback is not None else summary
+    return (latest or {}).get("result"), unfinished
+
+
+def unfinished_problems():
+    """An apply or rollback that a SIGKILL, a crash or a lost record left
+    without an end, or a rollback that could not put everything back."""
+    problems = []
+    for name, path in backup_entries():
+        shown = os.path.join(BACKUP_ROOT, name)
+        if name.startswith(INCOMPLETE_PREFIX):
+            problems.append(f"{shown} is the backup of an apply that stopped before it changed anything; "
+                            f"`rollback --backup-dir {shown}` removes it")
+            continue
+        if not os.path.lexists(os.path.join(path, SUMMARY)) and not os.path.lexists(os.path.join(path, ROLLBACK_RECORD)):
+            problems.append(f"an upgrade did not finish (it was stopped, or its summary could not be written): its "
+                            f"backup is {shown}; " + rollback_advice(path, shown, "puts that backup back"))
+            continue
+        try:
+            result, unfinished = last_outcome(path, shown)
+        except Refusal as exc:
+            problems.append(f"cannot read the records of {shown}: {exc}")
+            continue
+        if unfinished:
+            problems.append(f"a rollback of {shown} did not finish (it was stopped, or its record could not be "
+                            f"written); " + rollback_advice(path, shown, "finishes it"))
+        elif result == "rollback_failed":
+            problems.append(f"the last rollback of {shown} could not put everything back (rollback_failed); "
+                            + rollback_advice(path, shown, "tries again", or_settle=True))
+    return problems
+
+
+def rollback_advice(path, shown, does, or_settle=False):
+    """What check says to do about a backup whose apply or rollback did not
+    finish, or whose last rollback ended rollback_failed. The backup and the
+    files are read the way a rollback reads them, so the advice does not
+    offer a rollback that refuses that backup."""
+    settle = f"once the host is settled by hand, move {shown} out of {BACKUP_ROOT}"
+    try:
+        stale = stale_problems(read_backup(path))
+    except Refusal as exc:
+        return f"a rollback cannot read that backup ({exc}); {settle}"
+    rollback = f"`rollback --backup-dir {shown}` {does}" + (f", or, {settle}" if or_settle else "")
+    if stale:
+        return (f"{'; '.join(stale)}, so a rollback refuses it until the backup's copy of each such "
+                f"file (in {shown}) is put back by hand; then {rollback}")
+    return rollback
+
+
+def find_leftovers():
+    """[(folder, [temporary files a stopped upgrade left there], [folders
+    there named like one])] for the config folder and the binary folder."""
+    found = []
+    for folder in (CONFIG_DIR, BINARY_DIR):
+        dir_fd = open_dir(host(folder))
+        try:
+            paths, folders = leftover_temp_files(dir_fd, folder)
+        finally:
+            os.close(dir_fd)
+        if paths or folders:
+            found.append((folder, paths, folders))
+    return found
+
+
+def remove_leftovers(report, leftovers):
+    """Remove the temporary files a stopped upgrade left. Folders named like
+    one are left in place and named in the report."""
+    removed, kept = [], []
+    for folder, paths, folders in leftovers:
+        kept += folders
+        if not paths:
+            continue
+        dir_fd = open_dir(host(folder))
+        try:
+            done, left = remove_temp_files(dir_fd, paths)
+        finally:
+            os.close(dir_fd)
+        removed += done
+        kept += left
+    report["removed"] = removed
+    if kept:
+        report["folders_left_in_place"] = kept
+
+
+# Output.
+
+OUTPUT = {"lost": False}
+
+
+def say(text, stream=None):
+    """Print, and never raise: a terminal that hung up must not stop apply or
+    its rollback."""
+    try:
+        print(text, file=stream or sys.stdout, flush=True)
+    except (OSError, ValueError):
+        OUTPUT["lost"] = True
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, 1)
+            os.dup2(devnull, 2)
+            os.close(devnull)
+        except OSError:
+            pass
+
+
+def require_root():
+    if not test_mode() and os.geteuid() != 0:
+        raise Refusal("run it as root")
+
+
+# The checkout. check, apply and rollback run this file as root, so nobody
+# but root may be able to change it, and build runs it as the user who
+# builds, so nobody but that user and root may. The wrapper,
+# scripts/remote_alpha_upgrade_ags.sh, checks that before any of this file
+# runs, which is the check that counts: a check in this file is gone once
+# someone replaces the file. This one is the second line, for this file
+# started on its own, and it covers the whole scripts folder.
+
+SCRIPTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def checkout_owner():
+    """The uid that alone, with root, may be able to change the checkout:
+    root for check, apply and rollback on a host, the user who builds for
+    build. Under a test --host-root the guard runs only when a test names
+    the uid in AGS_UPGRADE_TEST_CHECKOUT_OWNER, and None means it does not
+    run."""
+    if not test_mode():
+        return os.geteuid()
+    value = test_env("CHECKOUT_OWNER")
+    return int(value) if value else None
+
+
+def checkout_problems(scripts_dir, owner):
+    """Why someone other than root and owner could change the code this
+    upgrade runs, or [] when nobody else can. Every folder from / down to
+    scripts_dir must belong to root or owner and be writable by neither its
+    group nor others, unless it has the sticky bit (as /tmp has).
+    Everything under scripts_dir must belong to owner, be a folder or a
+    regular file, and be writable by neither its group nor others. No
+    symbolic link counts: one could point anywhere."""
+    problems = []
+    real = os.path.realpath(scripts_dir)
+    if real != scripts_dir:
+        return [f"{scripts_dir} is reached through a symbolic link ({real})"]
+    path = real
+    while True:
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+        try:
+            st = os.lstat(path)
+        except OSError as exc:
+            problems.append(f"{path}: {exc.strerror}")
+            continue
+        mode = stat.S_IMODE(st.st_mode)
+        if not stat.S_ISDIR(st.st_mode):
+            problems.append(f"{path} is not a folder")
+            continue
+        if st.st_uid not in (0, owner):
+            problems.append(f"{path} belongs to uid {st.st_uid}")
+        if mode & 0o022 and not mode & stat.S_ISVTX:
+            problems.append(f"{path} is writable by its group or others ({mode:04o}) without the sticky bit")
+
+    def entry(path):
+        try:
+            st = os.lstat(path)
+        except OSError as exc:
+            problems.append(f"{path}: {exc.strerror}")
+            return
+        mode = stat.S_IMODE(st.st_mode)
+        if stat.S_ISLNK(st.st_mode):
+            problems.append(f"{path} is a symbolic link")
+            return
+        if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+            problems.append(f"{path} is neither a folder nor a regular file")
+            return
+        if st.st_uid != owner:
+            problems.append(f"{path} belongs to uid {st.st_uid}")
+        if mode & 0o022:
+            problems.append(f"{path} is writable by its group or others ({mode:04o})")
+
+    entry(real)
+
+    def walk_error(exc):
+        problems.append(f"{exc.filename}: {exc.strerror}")
+
+    for top, dirs, files in os.walk(real, onerror=walk_error):
+        dirs.sort()
+        for name in sorted(dirs) + sorted(files):
+            entry(os.path.join(top, name))
+    return problems
+
+
+def require_checkout_only_owner_can_change():
+    owner = checkout_owner()
+    if owner is None:
+        return
+    problems = checkout_problems(SCRIPTS_DIR, owner)
+    if problems:
+        who = "root" if owner == 0 else f"root and uid {owner}"
+        shown = "; ".join(problems[:20])
+        more = f" (and {len(problems) - 20} more)" if len(problems) > 20 else ""
+        fix = ("hand the clone to root first (chown -R root:root and chmod -R go-w), in folders that only root can "
+               "change" if owner == 0 else
+               f"run chmod -R go-w on the clone and keep it in folders that only root and uid {owner} can change")
+        raise Refusal(f"someone other than {who} can change the code this upgrade runs: {shown}{more}; {fix}; "
+                      "nothing was changed")
+
+
+# The steps. apply stops at the first failed step and rolls back; a
+# rollback tries every step and records how each one went.
+
+def take_step(steps, name, action, best_effort):
+    try:
+        action()
+    except Exception as exc:  # noqa: BLE001 - recorded; apply re-raises
+        steps.append({"step": name, "result": "failed", "error": str(exc)})
+        if best_effort:
+            return False
+        raise
+    steps.append({"step": name, "result": "done"})
+    if not best_effort:
+        check_stop()
+    return True
+
+
+def restore_file(entry, copy):
+    replace_host_file(entry["path"], copy, entry["uid"], entry["gid"], int(entry["mode"], 8))
+    test_point("restored-" + os.path.basename(entry["path"]))
+    after, _ = read_regular_file(host(entry["path"]), limit_of(entry["path"]), shown=entry["path"])
+    if sha256_hex(after) != entry["sha256"]:
+        raise Failed(f"{entry['path']} does not match its backup after the restore")
+
+
+def restore(report, doc, entries, leftovers):
+    """Put the files (entries with their copies) back, restart AGS, and wait
+    for it. Every step is tried; the result says what state the host is in,
+    and is rolled_back only when every step worked and AGS answers. As after
+    apply's restart, AGS must see the host's files and each file put back
+    must still hold its copy; otherwise the result is rollback_failed."""
+    steps = report.setdefault("rollback_steps", [])
+    restored_ok = True
+    if leftovers:
+        restored_ok &= take_step(steps, "remove the temporary files a stopped upgrade left",
+                                 lambda: remove_leftovers(report, leftovers), True)
+    for entry, copy in entries:
+        restored_ok &= take_step(steps, f"restore {entry['path']}", lambda e=entry, c=copy: restore_file(e, c), True)
+    # A restart, never a start: start does nothing to a unit that something
+    # else started, and such a process may have read the files before they
+    # were put back.
+    service_ok = take_step(steps, f"restart {UNIT}", lambda: systemctl("restart", UNIT), True)
+    if not restored_ok:
+        report["result"] = "rollback_failed"
+        return
+    try:
+        ok, report["after_rollback"] = wait_until_up(doc)
+    except Exception as exc:  # noqa: BLE001 - recorded in the result
+        ok = False
+        report["after_rollback_error"] = str(exc)
+    try:
+        problems = view_problems({entry["path"]: copy for entry, copy in entries}, "the rollback put back",
+                                 running_only=True)
+    except Exception as exc:  # noqa: BLE001 - recorded in the result
+        problems = [f"cannot compare the files AGS sees after the restart: {exc}"]
+    if problems:
+        report["result"] = "rollback_failed"
+        report["rollback_failure"] = "; ".join(problems)
+        return
+    report["result"] = "rolled_back" if ok and service_ok else "rolled_back_unhealthy"
+
+
+# The commands.
+
+def finish(report, backup_dir, record_name):
+    """Print the report, then write it into the backup folder. A record that
+    cannot be written is said on its own line and fails the run, but it
+    never hides the report or calls a changed host unchanged."""
+    report["output_lost"] = OUTPUT["lost"]
+    report["signals_received"] = list(SIGNALS["received"])
+    say(json.dumps(report, indent=2, sort_keys=True))
+    path = os.path.join(backup_dir, record_name)
+    try:
+        write_record(backup_dir, record_name, report)
+    except OSError as exc:
+        return (f"the result is {report['result']}, but {path} could not be written: {exc.strerror or exc}; "
+                f"until the report above is saved there (root's, mode 0600), check names this backup as unfinished")
+    return None
+
+
+def cmd_check(args):
+    report, _ = inspect("check", args.payload, args.commit)
+    if not report["problems"]:
+        report["result"] = "ready" if report["changes"] else "nothing to do"
+    say(json.dumps(report, indent=2, sort_keys=True))
+    if report["problems"]:
+        raise Refusal(f"{len(report['problems'])} problem(s); nothing was changed")
+
+
+def cmd_apply(args):
+    catch_signals()
+    SIGNALS["armed"] = True
+    events = []
+
+    def log(message):
+        events.append({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": message})
+        say(message, sys.stderr)
+
+    take_user_identity_lock()
+    report, state = inspect("apply", args.payload, args.commit)
+    report["events"] = events
+    if report["problems"]:
+        say(json.dumps(report, indent=2, sort_keys=True))
+        raise Refusal(f"{len(report['problems'])} problem(s); nothing was changed")
+    if not report["changes"]:
+        report["result"] = "nothing to do"
+        say(json.dumps(report, indent=2, sort_keys=True))
+        return
+    # From here on this run holds the lock (the backup root is made, when it
+    # is missing, to hold it). A run that started or ended since inspect
+    # left records or changed files: the records are read again here, and
+    # each file is checked again before it is copied and before it is
+    # written.
+    test_point("inspected")
+    take_lock(backup_root_ready())
+    late = unfinished_problems()
+    if late:
+        raise Refusal("; ".join(late) + "; nothing was changed")
+    new_data = {AGS_BINARY: state["blobs"]["ags"], AGS_CONFIG: state["candidate"]}
+    try:
+        check_stop()
+        backup_dir = make_backup(state, new_data, args.commit)
+    except Interrupted as exc:
+        raise Refusal(f"{exc} before any change; nothing was changed") from None
+    except (Refusal, OSError) as exc:
+        raise Refusal(f"{exc}; nothing was changed") from None
+    report["backup_dir"] = backup_dir
+    log("backup written to " + backup_dir)
+
+    # From here on, any failure or interrupting signal puts the backup back.
+    steps = report["steps"] = []
+    written = []
+    failure = None
+    doc = parse_strict(state["candidate"], AGS_CONFIG)
+    try:
+        # ags.json first: the binary that runs now accepts the moved entry
+        # too, so a stop between the two writes leaves an AGS that starts.
+        for path, uid, gid, file_mode in reversed(host_files()):
+            if new_data[path] == state["data"][path]:
+                continue
+            now, _ = read_regular_file(host(path), limit_of(path), shown=path)
+            if sha256_hex(now) != state["files"][path]["sha256"]:
+                raise Refusal(f"{path} changed while apply ran")
+            written.append(path)
+            replace_host_file(path, new_data[path], uid, gid, file_mode, point="temp-written:" + os.path.basename(path))
+            after, _ = read_regular_file(host(path), limit_of(path), shown=path)
+            if after != new_data[path]:
+                raise Refusal(f"{path} does not hold what apply wrote after the write")
+            log(f"{path} written")
+            check_stop()
+        take_step(steps, f"restart {UNIT}", lambda: systemctl("restart", UNIT), False)
+        log(f"{UNIT} restarted")
+        ok, report["after"] = wait_until_up(doc)
+        if not ok:
+            raise Refusal("AGS does not run and answer 200 on /health after the restart")
+        views = view_problems(new_data)
+        if views:
+            raise Refusal("; ".join(views))
+        report["result"] = "upgraded"
+    except (Exception, Interrupted) as exc:  # noqa: BLE001 - every failure after the backup rolls back
+        failure = exc
+    SIGNALS["armed"] = False
+
+    if failure is not None:
+        log(f"apply failed: {failure}; rolling back")
+        report["failure"] = str(failure)
+        try:
+            entries = [(dict(state["files"][path], new_sha256=sha256_hex(new_data[path])), state["data"][path])
+                       for path, _, _, _ in host_files() if path in written]
+            restore(report, parse_strict(state["data"][AGS_CONFIG], AGS_CONFIG), entries, find_leftovers())
+        except Exception as exc:  # noqa: BLE001 - recorded in the result
+            report["result"] = "rollback_failed"
+            report["rollback_failure"] = str(exc)
+        problem = finish(report, backup_dir, SUMMARY)
+        tail = f"; {problem}" if problem else f"; summary {os.path.join(backup_dir, SUMMARY)}"
+        raise Failed(f"apply failed: {failure}; result {report['result']}{tail}")
+    problem = finish(report, backup_dir, SUMMARY)
+    if problem:
+        raise Failed(problem)
+    log("summary written to " + os.path.join(backup_dir, SUMMARY))
+
+
+def cmd_rollback(args):
+    catch_signals()
+    backup_dir = args.backup_dir
+    root = host(BACKUP_ROOT)
+    parent, name = os.path.split(os.path.normpath(backup_dir))
+    hidden = name.startswith(".") and not name.startswith(INCOMPLETE_PREFIX)
+    if os.path.realpath(parent) != os.path.realpath(root) or not name or hidden:
+        raise Refusal(f"{backup_dir} is not a folder directly under {BACKUP_ROOT}")
+    take_user_identity_lock()
+
+    def lock_root():
+        st = os.lstat(root)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != root_uid():
+            raise Refusal(f"{BACKUP_ROOT} must be a folder root owns")
+        take_lock(root)
+
+    if name.startswith(INCOMPLETE_PREFIX):
+        st = os.lstat(backup_dir)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != root_uid():
+            raise Refusal(f"{backup_dir} is not a folder root owns")
+        lock_root()
+        shutil.rmtree(backup_dir)
+        sync_dir(root)
+        say(json.dumps({"schema": SCHEMA, "mode": "rollback", "backup_dir": backup_dir,
+                        "result": "removed_incomplete_backup"}, indent=2, sort_keys=True))
+        return
+    lock_root()
+    entries = read_backup(backup_dir)
+    problems = stale_problems(entries)
+    if problems:
+        result, unfinished = last_outcome(backup_dir, backup_dir)
+        if not os.path.lexists(os.path.join(backup_dir, SUMMARY)) and \
+                not os.path.lexists(os.path.join(backup_dir, ROLLBACK_RECORD)):
+            raise Refusal("; ".join(problems) + "; an upgrade of this backup did not finish and a file changed "
+                          f"since: put the backup's copy of each such file (in {backup_dir}) back by hand, then "
+                          "roll back again")
+        if unfinished:
+            raise Refusal("; ".join(problems) + "; a rollback of this backup did not finish and a file changed "
+                          f"since: put the backup's copy of each such file (in {backup_dir}) back by hand, then "
+                          "roll back again")
+        if result == "rollback_failed":
+            raise Refusal("; ".join(problems) + "; the last rollback of this backup could not put everything back "
+                          f"and a file changed since: put the backup's copy of each such file (in {backup_dir}) "
+                          "back by hand, then roll back again")
+        raise Refusal("; ".join(problems) + "; a rollback puts a backup back only over the files its apply "
+                      "replaced or wrote, so this one is not put back: it is not the latest upgrade's backup, or "
+                      "a file was changed after that upgrade (the user identity helper's allow, the signing key "
+                      "rotation or a hand edit)")
+    result, unfinished = last_outcome(backup_dir, backup_dir)
+    if result in ("rolled_back", "rolled_back_unhealthy") and not unfinished:
+        hint = "" if result == "rolled_back" else (
+            f"; AGS did not start or answer then: run systemctl restart {UNIT} and check")
+        raise Refusal(f"{backup_dir} was rolled back already (result {result}): its files are back, so nothing was "
+                      f"changed{hint}")
+    doc = parse_strict(entries[1][1], f"the backup copy of {AGS_CONFIG}")
+    rollback_id = secrets.token_hex(8)
+    report = {"schema": SCHEMA, "mode": "rollback", "backup_dir": backup_dir, "rollback_id": rollback_id}
+    try:
+        report["restoring"] = build_stamp(entries[0][1], f"the backup copy of {AGS_BINARY}")
+    except Refusal as exc:
+        report["restoring"] = str(exc)
+    say(f"rollback: putting back {AGS_BINARY} and {AGS_CONFIG} from {backup_dir}", sys.stderr)
+    # Written before anything changes, so that check names a rollback that a
+    # SIGKILL or a crash stops, and ended by rollback.json with the same ID.
+    write_record(backup_dir, ROLLBACK_STARTED, {"schema": SCHEMA, "rollback_id": rollback_id,
+                                                "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    try:
+        restore(report, doc, entries, find_leftovers())
+    except Exception as exc:  # noqa: BLE001 - recorded in the result
+        report["result"] = "rollback_failed"
+        report["rollback_failure"] = str(exc)
+    problem = finish(report, backup_dir, ROLLBACK_RECORD)
+    if report["result"] != "rolled_back":
+        raise Failed(f"rollback result {report['result']}" + (f"; {problem}" if problem else ""))
+    if problem:
+        raise Failed(problem)
+
+
+# The build.
+
+# The environment the build passes to go: these from the caller's, and the
+# fixed settings below. Nothing else, so no GOFLAGS, GOPROXY, GOINSECURE or
+# GONOSUMDB of the caller's shapes what is built.
+BUILD_ENV_KEPT = ("PATH", "HOME", "GOPATH", "GOMODCACHE", "GOCACHE", "TMPDIR")
+BUILD_ENV_FIXED = {"GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": "amd64",
+                   "GOFLAGS": "-mod=readonly", "LC_ALL": "C"}
+
+
+def cmd_build(args):
+    """Build the payload from this checkout (unprivileged)."""
+    repo = os.path.dirname(SCRIPTS_DIR)
+    out_dir = os.path.abspath(args.out)
+    if out_dir == repo or out_dir.startswith(repo + os.sep):
+        raise Refusal("the payload folder must be outside the checkout, which must stay clean")
+    if not valid_commit(args.commit):
+        raise Refusal("the commit must be a full lower-case 40-character SHA-1")
+    env = {key: os.environ[key] for key in BUILD_ENV_KEPT if key in os.environ}
+    env.update(BUILD_ENV_FIXED)
+    go = args.go
+    proc = run([go, "env", "GOVERSION"], env=env, cwd=repo)
+    version = proc.stdout.decode(errors="replace").strip()
+    if proc.returncode != 0 or version != SUPPORTED_GO_VERSION:
+        found = version or proc.stderr.decode(errors="replace").strip()[:200]
+        raise Refusal(f"the build needs {SUPPORTED_GO_VERSION}, found {found!r}")
+    git_env = {"PATH": env.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
+               "HOME": env.get("HOME", "/")}
+    head = run(["git", "-C", repo, "rev-parse", "HEAD"], env=git_env).stdout.decode().strip()
+    if head != args.commit:
+        raise Refusal(f"the checkout is at {head or '?'}, not {args.commit}")
+    status = run(["git", "-C", repo, "status", "--porcelain", "--ignored"], env=git_env)
+    if status.returncode != 0 or status.stdout.strip():
+        raise Refusal("the checkout has uncommitted, untracked or ignored files")
+    os.mkdir(out_dir, 0o755)
+    sums = {}
+    for name, package, _ in PAYLOAD:
+        out = os.path.join(out_dir, name)
+        proc = run([go, "build", "-trimpath", "-buildvcs=true", "-o", out, package], env=env, cwd=repo, timeout=900)
+        if proc.returncode != 0:
+            raise Refusal(f"go build {package} failed: {proc.stderr.decode(errors='replace').strip()[:400]}")
+        blob, _ = read_regular_file(out, BINARY_MAX_BYTES)
+        stamp = build_stamp(blob, name)
+        want = {"go_version": SUPPORTED_GO_VERSION, "main": "execution-substrate/" + package[2:],
+                "revision": args.commit, "modified": "false"}
+        if stamp != want:
+            raise Refusal(f"{name} does not carry the commit as a clean build: {stamp}")
+        os.chmod(out, 0o755)
+        sums[name] = sha256_hex(blob)
+    prov = {"schema": PROVENANCE_SCHEMA, "commit": args.commit, "go_version": version, "vcs_modified": False,
+            "sha256": sums, "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    write_new_file(os.path.join(out_dir, PROVENANCE), (json.dumps(prov, indent=2, sort_keys=True) + "\n").encode(),
+                   0o644)
+    say(json.dumps(prov, indent=2, sort_keys=True))
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="remote_alpha_upgrade_ags.py")
+    parser.add_argument("--host-root", default="/", help=argparse.SUPPRESS)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name, func in (("check", cmd_check), ("apply", cmd_apply)):
+        sp = sub.add_parser(name)
+        sp.add_argument("--payload", required=True)
+        sp.add_argument("--commit", required=True)
+        sp.set_defaults(func=func)
+    rb = sub.add_parser("rollback")
+    rb.add_argument("--backup-dir", required=True)
+    rb.set_defaults(func=cmd_rollback)
+    bd = sub.add_parser("build")
+    bd.add_argument("--out", required=True)
+    bd.add_argument("--commit", required=True)
+    bd.add_argument("--go", default="/usr/local/go/bin/go")
+    bd.set_defaults(func=cmd_build)
+    args = parser.parse_args(argv)
+    if not os.path.isabs(args.host_root):
+        print("remote alpha AGS upgrade refused: --host-root must be absolute", file=sys.stderr)
+        return 2
+    set_host_root(args.host_root)
+    try:
+        if args.command != "build":
+            require_root()
+        require_checkout_only_owner_can_change()
+        args.func(args)
+    except Refusal as exc:
+        say(f"remote alpha AGS upgrade refused: {exc}", sys.stderr)
+        return 1
+    except Failed as exc:
+        say(f"remote alpha AGS upgrade: {exc}", sys.stderr)
+        return 1
+    except OSError as exc:
+        say(f"remote alpha AGS upgrade stopped: {exc}", sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
