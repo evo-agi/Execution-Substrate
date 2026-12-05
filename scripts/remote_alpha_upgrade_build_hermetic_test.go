@@ -473,18 +473,21 @@ func macOSACLBytes(magic uint32, count int, rights ...uint32) []byte {
 // and generic write and generic all grant every right that writes, so any
 // bit outside the 14 rights acl_to_text names is a list build cannot read,
 // and so are bytes not in the form acl_copy_ext_native writes (X93-1 of
-// check 7 of the AGS upgrade). The probe runs on every system: it reads
-// bytes only.
+// check 7 of the AGS upgrade). Each of the 32 bits is also judged alone: the
+// 14 named ones are read, the 18 others refused (S98-1 of check 8). The
+// probe runs on every system: it reads bytes only.
 func TestAGSAndESUpgradesReadMacOSAccessControlListBits(t *testing.T) {
 	const magic = 0x012CC16D
+	const named = 0x00103FFE
 	cannot := func(rights uint32) string {
 		return fmt.Sprintf("an entry of its access control list holds rights build cannot read (0x%08x)", rights)
 	}
-	cases := []struct {
+	type bitsCase struct {
 		name string
 		ext  []byte
 		want string
-	}{
+	}
+	cases := []bitsCase{
 		{"no entry", macOSACLBytes(magic, 0), ""},
 		{"every named right", macOSACLBytes(magic, 1, 0x00103FFE), ""},
 		{"read and synchronize, then write", macOSACLBytes(magic, 2, 0x00100002, 0x4), ""},
@@ -499,7 +502,16 @@ func TestAGSAndESUpgradesReadMacOSAccessControlListBits(t *testing.T) {
 		{"another magic number", macOSACLBytes(magic+1, 1, 0x2), "its access control list is not in the form build reads (68 bytes)"},
 		{"fewer entries than the count", macOSACLBytes(magic, 2, 0x2), "its access control list is not in the form build reads (68 bytes)"},
 		{"more entries than the count", macOSACLBytes(magic, 0, 0x00800000), "its access control list is not in the form build reads (68 bytes)"},
-		{"no room for the count", macOSACLBytes(magic, 0)[:40], "its access control list is not in the form build reads (40 bytes)"},
+		{"no room for the list's flags", macOSACLBytes(magic, 0)[:40], "its access control list is not in the form build reads (40 bytes)"},
+		{"no room for the count", macOSACLBytes(magic, 0)[:36], "its access control list is not in the form build reads (36 bytes)"},
+	}
+	for bit := 0; bit < 32; bit++ {
+		rights := uint32(1) << bit
+		want := ""
+		if rights&named == 0 {
+			want = cannot(rights)
+		}
+		cases = append(cases, bitsCase{fmt.Sprintf("rights bit %d alone", bit), macOSACLBytes(magic, 1, rights), want})
 	}
 	var hexes []string
 	for _, tc := range cases {
