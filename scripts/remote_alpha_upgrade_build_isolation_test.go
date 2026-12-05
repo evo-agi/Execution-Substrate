@@ -113,7 +113,7 @@ func newIsolationClone(t *testing.T, script string, packages []string) *isolatio
 		t.Fatal(err)
 	}
 	git := func(args ...string) string {
-		cmd := exec.Command("git", append([]string{"-C", c.repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"}, args...)...)
+		cmd := exec.Command("git", append([]string{"-C", c.repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0"}, args...)...)
 		cmd.Dir = c.repo
 		out, err := cmd.CombinedOutput()
 		if err != nil {
