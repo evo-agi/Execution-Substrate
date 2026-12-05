@@ -104,7 +104,19 @@ func newIsolationClone(t *testing.T, script string, packages []string) *isolatio
 	if err := os.WriteFile(filepath.Join(base, "go.work"), []byte(work), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	goEnv := filepath.Join(c.home, ".config", "go", "env")
+	// Where go reads the go env file from that home: $HOME/.config/go/env on
+	// Linux, $HOME/Library/Application Support/go/env on macOS.
+	envCmd := exec.Command(goBin, "env", "GOENV")
+	envCmd.Dir = t.TempDir()
+	envCmd.Env = append(os.Environ(), "GOENV=", "HOME="+c.home, "XDG_CONFIG_HOME=", "GOCACHE="+c.goCache)
+	envOut, err := envCmd.Output()
+	if err != nil {
+		t.Fatalf("go env GOENV: %v", err)
+	}
+	goEnv := strings.TrimSpace(string(envOut))
+	if rel, err := filepath.Rel(c.home, goEnv); err != nil || strings.HasPrefix(rel, "..") {
+		t.Fatalf("go reads the go env file %q from outside the home %s", goEnv, c.home)
+	}
 	if err := os.MkdirAll(filepath.Dir(goEnv), 0o755); err != nil {
 		t.Fatal(err)
 	}
