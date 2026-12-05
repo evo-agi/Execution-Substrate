@@ -12,7 +12,6 @@ remote_alpha_deploy_es_binaries_remote_stage_root_default="/var/tmp/execution-su
 remote_alpha_deploy_es_binaries_remote_summary_path_default="/var/tmp/execution-substrate-remote-alpha/es-binary-deployment-summary.json"
 remote_alpha_deploy_es_binaries_backup_root_dir_default="/var/tmp/execution-substrate-remote-alpha"
 remote_alpha_deploy_es_binaries_default_output_dir="${REPO_ROOT}/.out/remote-alpha-m75q"
-remote_alpha_deploy_es_binaries_required_go_version="go1.26.5"
 
 REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_STAGING_ON_FAILURE="false"
 REMOTE_ALPHA_DEPLOY_ES_BINARIES_SHOW_HELP="false"
@@ -203,17 +202,6 @@ remote_alpha_deploy_es_binaries_require_command() {
   local name=$1
   if ! command -v "${name}" >/dev/null 2>&1; then
     echo "${name} is required" >&2
-    return 1
-  fi
-}
-
-remote_alpha_deploy_es_binaries_require_supported_go_toolchain() {
-  local observed_version
-
-  remote_alpha_deploy_es_binaries_require_command go || return 1
-  observed_version="$(env GOTOOLCHAIN=local go version 2>/dev/null | awk '{print $3}' || true)"
-  if [[ "${observed_version}" != "${remote_alpha_deploy_es_binaries_required_go_version}" ]]; then
-    echo "unsupported Go toolchain: expected ${remote_alpha_deploy_es_binaries_required_go_version}, observed ${observed_version:-unavailable}" >&2
     return 1
   fi
 }
@@ -1896,7 +1884,10 @@ remote_alpha_deploy_es_binaries_stage_main() {
   remote_alpha_deploy_es_binaries_require_command ssh || return 1
   remote_alpha_deploy_es_binaries_require_command scp || return 1
   remote_alpha_deploy_es_binaries_require_command git || return 1
-  remote_alpha_deploy_es_binaries_require_supported_go_toolchain || return 1
+  # Only where go is: the build judges the go program before it runs it, and
+  # refuses a Go other than the one it supports itself (RT95-3 of the
+  # red-team of PR 95: a version probe here ran the caller's go first).
+  remote_alpha_deploy_es_binaries_require_command go || return 1
 
   remote_alpha_deploy_es_binaries_stage_ensure_parent_dir "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_CHECK_OUTPUT_PATH}"
   remote_alpha_deploy_es_binaries_stage_ensure_parent_dir "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_APPLY_SUMMARY_OUTPUT_PATH}"

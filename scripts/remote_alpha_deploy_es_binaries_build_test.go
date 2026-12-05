@@ -12,6 +12,7 @@ package scripts_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -231,13 +232,72 @@ func TestRemoteAlphaDeployESBinariesBuild(t *testing.T) {
 	}
 }
 
-// The deployment's build needs the Go the deployment's other steps name.
-func TestRemoteAlphaDeployESBinariesBuildNeedsTheDeploymentsGo(t *testing.T) {
-	shell := mustRead(t, repoPath("scripts/internal/remote_alpha_deploy_es_binaries.sh"))
-	helper := mustRead(t, repoPath(deployBuildPython))
-	want := regexp.MustCompile(`(?m)^remote_alpha_deploy_es_binaries_required_go_version="(go[0-9.]+)"$`).FindStringSubmatch(shell)
-	got := regexp.MustCompile(`(?m)^SUPPORTED_GO_VERSION = "(go[0-9.]+)"$`).FindStringSubmatch(helper)
-	if want == nil || got == nil || want[1] != got[1] {
-		t.Fatalf("the deployment names %v and its build %v", want, got)
+// The builds need the Go that go.mod names: the deployment's build is the
+// only place the deployment names it (RT95-3 took the stage step's own
+// version probe out), and the upgrades' builds name the same.
+func TestScriptsBuildsNeedTheGoOfGoMod(t *testing.T) {
+	mod := regexp.MustCompile(`(?m)^go ([0-9.]+)$`).FindStringSubmatch(mustRead(t, repoPath("go.mod")))
+	if mod == nil {
+		t.Fatal("go.mod names no go version")
 	}
+	for _, carrier := range sharedBuildBlockCarriers {
+		got := regexp.MustCompile(`(?m)^SUPPORTED_GO_VERSION = "(go[0-9.]+)"$`).FindStringSubmatch(mustRead(t, repoPath(carrier)))
+		if got == nil || got[1] != "go"+mod[1] {
+			t.Errorf("%s needs %v; go.mod names go %s", carrier, got, mod[1])
+		}
+	}
+}
+
+// RT95-3 of the red-team of PR 95: the stage step ran the caller's go
+// (`go version`) before the build judged the go program, so a go that
+// another account could change had already run as the caller when the
+// build refused it. The stage step now only looks the program up; the
+// build judges it before it runs it. Here go lies in a folder others can
+// write and leaves a mark when it runs: the stage refuses, through the
+// build's judgment, and the mark is never made.
+func TestRemoteAlphaESBinaryDeploymentStageRunsNoGoBeforeTheBuildJudgesIt(t *testing.T) {
+	r := newBuildRepo(t, deployBuildPython)
+	open := filepath.Join(t.TempDir(), "open")
+	if err := os.Mkdir(open, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mark := filepath.Join(t.TempDir(), "go-ran")
+	writeExecutable(t, open, "go", fmt.Sprintf("#!/bin/sh\n: > %q\necho \"go version go1.26.5 linux/amd64\"\n", mark))
+	if err := os.Chmod(open, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := filepath.Join(t.TempDir(), "bin")
+	if err := os.Mkdir(fakeBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sshLog := filepath.Join(t.TempDir(), "ssh.log")
+	for _, name := range []string{"ssh", "scp"} {
+		writeExecutable(t, fakeBin, name, fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nexit 0\n", sshLog))
+	}
+	outputDir := filepath.Join(t.TempDir(), "output")
+	output, err := runSourcedESBinaryDeploymentHelper(t, envWithPath(open+string(os.PathListSeparator)+fakeBin, "TMPDIR="+r.tmp), fmt.Sprintf(`
+REPO_ROOT=%q
+remote_alpha_deploy_es_binaries_stage_main --ssh-target fake-target --run-id go-judged --output-dir %q
+`, r.repo, outputDir))
+	if err == nil {
+		t.Fatalf("the stage went ahead with a go in a folder others can write:\n%s", output)
+	}
+	if _, err := os.Stat(mark); !os.IsNotExist(err) {
+		t.Fatalf("the stage ran the go program before the build judged it (%v):\n%s", err, output)
+	}
+	realOpen, err := filepath.EvalSymlinks(open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "the go program: " + realOpen + " is writable by its group or others"; !strings.Contains(string(output), want) {
+		t.Fatalf("the stage did not refuse through the build's judgment of go (%q):\n%s", want, output)
+	}
+	if log := readIfExists(sshLog); log != "<missing>" {
+		t.Fatalf("the stage reached the host: %q", log)
+	}
+	record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+	if record["failure_classification"] != "wrapper_tooling_error" || record["staging_occurred"] != false {
+		t.Fatalf("staging record: %v", record)
+	}
+	requireNoBuildRoot(t, r.tmp)
 }
