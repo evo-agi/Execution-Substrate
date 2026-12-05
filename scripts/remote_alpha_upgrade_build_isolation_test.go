@@ -358,16 +358,23 @@ func TestRemoteAlphaUpgradeESBuildIgnoresAGoWorkAndAGoEnvFile(t *testing.T) {
 	c.requireUntouched(t, c.build(t), []string{"es", "es-runtime-support", "esconfigcheck"})
 }
 
-// The AGS upgrade and the ES upgrade check what go builds from, run go build
-// and read the Go build info of what it built with the same code: each
-// carries the two blocks between these lines word for word.
+func TestRemoteAlphaDeployESBinariesBuildIgnoresAGoWorkAndAGoEnvFile(t *testing.T) {
+	c := newIsolationClone(t, deployBuildPython, []string{"cmd/es", "cmd/es-runtime-support", "scripts/internal/esconfigcheck",
+		"scripts/internal/agsconfigcheck", "scripts/internal/egsconfigcheck"})
+	c.requireUntouched(t, c.build(t), []string{"es", "es-runtime-support", "esconfigcheck", "agsconfigcheck", "egsconfigcheck"})
+}
+
+// The AGS upgrade, the ES upgrade and the ES binary deployment's build check
+// what go builds from, run go build and read the Go build info of what it
+// built with the same code: each carries the two blocks between these lines
+// word for word.
 var sharedBuildBlocks = [][2]string{
 	{"# --- build inputs ---\n", "# --- end of build inputs ---\n"},
 	{"# --- go build info ---\n", "# --- end of go build info ---\n"},
 }
 
 // sharedBuildBlockCarriers are the files that carry the shared build blocks.
-var sharedBuildBlockCarriers = []string{upgradeAGSPython, upgradeESPython}
+var sharedBuildBlockCarriers = []string{upgradeAGSPython, upgradeESPython, deployBuildPython}
 
 func TestAGSAndESUpgradesCheckTheBuildInputsAlike(t *testing.T) {
 	for _, markers := range sharedBuildBlocks {

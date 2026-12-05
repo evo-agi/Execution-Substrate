@@ -1996,10 +1996,12 @@ def build_settings_problem(blob, what):
 # skip-worktree), exclude or file system monitor can hide a changed, extra or
 # ignored file from that comparison. go's builds run with umask 077, so that
 # what they add to the caches stays the builder's alone. The AGS upgrade
-# (scripts/internal/remote_alpha_upgrade_ags.py) and the ES upgrade
-# (scripts/internal/remote_alpha_upgrade_es.py) carry this block word for
-# word, and a test holds the two together. go_build is the one place where
-# they run go build, and it raises the carrier's Refusal.
+# (scripts/internal/remote_alpha_upgrade_ags.py), the ES upgrade
+# (scripts/internal/remote_alpha_upgrade_es.py) and the ES binary
+# deployment's build (scripts/internal/remote_alpha_deploy_es_binaries_build.py)
+# carry this block word for word, and a test holds them together. go_build is
+# the one place where the remote alpha scripts run go build (a test refuses
+# one elsewhere), and it raises the carrier's Refusal.
 BUILD_PATH = "/usr/bin:/bin"
 BUILD_UMASK = 0o077
 BUILD_INPUTS_SHOWN = 20
@@ -2007,6 +2009,20 @@ BUILD_GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "
                  "GIT_NO_REPLACE_OBJECTS": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
                  "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false",
                  "GIT_CONFIG_KEY_1": "core.hooksPath", "GIT_CONFIG_VALUE_1": "/dev/null"}
+# The environment build passes to go: only these of the caller's, and the
+# fixed settings below. Nothing else, so no GOFLAGS, GOPROXY, GOINSECURE or
+# GONOSUMDB of the caller's shapes what is built, and PATH is BUILD_PATH.
+# GOWORK=off: without it go would also use a go.work file in any folder
+# above the clone, which another account can write in /tmp, and its godebug
+# and replace lines would change the binaries while their build info still
+# names a clean build of the commit. GOENV=off: without it go would read the
+# caller's go env file ($HOME/.config/go/env), which can set GOPROXY,
+# GONOSUMDB, GOEXPERIMENT, GOAMD64 and the like. The caller's HOME reaches
+# only go env, which names go's folders by it; go build gets those folders by
+# name, HOME set to an empty folder of the build's own, and BUILD_GIT_ENV.
+BUILD_ENV_KEPT = ("HOME", "GOPATH", "GOMODCACHE", "GOCACHE", "TMPDIR")
+BUILD_ENV_FIXED = {"PATH": BUILD_PATH, "GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOOS": "linux",
+                   "GOARCH": "amd64", "GOFLAGS": "-mod=readonly", "GOWORK": "off", "GOENV": "off", "LC_ALL": "C"}
 
 
 def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=False):
@@ -2135,11 +2151,10 @@ def build_git_env(home):
 
 
 def go_build(go, env, repo, out, package):
-    """Build package of the clone at repo into out: the only go build of the
-    remote alpha scripts (a test refuses one outside this block), with
-    -trimpath and the VCS stamp, go's environment env and umask BUILD_UMASK,
-    in a process group of its own that is killed if go outlives 15 minutes.
-    Raises the carrier's Refusal when go does not start or fails."""
+    """Build package of the clone at repo into out, with -trimpath and the
+    VCS stamp, go's environment env and umask BUILD_UMASK, in a process
+    group of its own that is killed if go outlives 15 minutes. Raises the
+    carrier's Refusal when go does not start or fails."""
     try:
         proc = subprocess.Popen([go, "build", "-trimpath", "-buildvcs=true", "-o", out, package], env=env, cwd=repo,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -2226,23 +2241,6 @@ def clone_tree_refusal(problems, after=False):
         return "the checkout changed while go built: " + shown + more
     return "the checkout has uncommitted, untracked or ignored files: " + shown + more + "; nothing was built"
 # --- end of build inputs ---
-
-
-# The environment the build passes to go: these from the caller's, and the
-# fixed settings below. Nothing else, so no GOFLAGS, GOPROXY, GOINSECURE or
-# GONOSUMDB of the caller's shapes what is built, and PATH is BUILD_PATH.
-# GOWORK=off: without it go would also use a go.work file in any folder
-# above the clone, which another account can write in /tmp, and its godebug
-# and replace lines would change the binaries while their build info still
-# names a clean build of the commit. GOENV=off: without it go would read
-# the caller's go env file ($HOME/.config/go/env), which can set GOPROXY,
-# GONOSUMDB, GOEXPERIMENT, GOAMD64 and the like. The caller's HOME reaches
-# only go env, which names go's folders by it; go build gets those folders
-# by name, HOME set to an empty folder of the build's own, and BUILD_GIT_ENV
-# (the build inputs block above).
-BUILD_ENV_KEPT = ("HOME", "GOPATH", "GOMODCACHE", "GOCACHE", "TMPDIR")
-BUILD_ENV_FIXED = {"PATH": BUILD_PATH, "GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOOS": "linux",
-                   "GOARCH": "amd64", "GOFLAGS": "-mod=readonly", "GOWORK": "off", "GOENV": "off", "LC_ALL": "C"}
 
 
 def build_payload(args, repo, out_dir, home, env):

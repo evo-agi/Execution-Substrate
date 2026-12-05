@@ -38,45 +38,44 @@ if remote_alpha_deploy_es_binaries_stage_make_local_upload_tree %q; then echo "t
 		}
 	})
 
+	// The payload tree is the deployment's build (TestRemoteAlphaDeployESBinariesBuild
+	// tests it): without a go program, or when the build refuses, it stops
+	// and leaves no build provenance.
 	for _, tc := range []struct {
-		name      string
-		toolchain string // exit status of the toolchain check
-		failBuild string // the go build target that fails, if any
-		wantBuild []string
+		name  string
+		goBin bool
 	}{
-		{"failed toolchain check", "1", "", nil},
-		{"failed first build", "0", "./cmd/es", []string{"./cmd/es"}},
-		{"failed second build", "0", "./cmd/es-runtime-support", []string{"./cmd/es", "./cmd/es-runtime-support"}},
-		{"failed ES config check build", "0", "./scripts/internal/esconfigcheck", []string{"./cmd/es", "./cmd/es-runtime-support", "./scripts/internal/esconfigcheck"}},
-		{"failed EGS config check build", "0", "./scripts/internal/egsconfigcheck", []string{"./cmd/es", "./cmd/es-runtime-support", "./scripts/internal/esconfigcheck", "./scripts/internal/agsconfigcheck", "./scripts/internal/egsconfigcheck"}},
+		{"no go program", false},
+		{"the build refuses", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			tmp := t.TempDir()
 			fakeBin := filepath.Join(tmp, "bin")
-			goLog := filepath.Join(tmp, "go.log")
 			if err := os.Mkdir(fakeBin, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			writeExecutable(t, fakeBin, "go", fmt.Sprintf(`#!/usr/bin/env bash
-target="${!#}"
-printf '%%s\n' "${target}" >> %q
-[[ "${target}" != %q ]]
-`, goLog, tc.failBuild))
+			if tc.goBin {
+				writeExecutable(t, fakeBin, "go", "#!/bin/sh\nexit 0\n")
+			}
+			// A folder that is no clone: no commit, so the build refuses.
+			emptyRepo := filepath.Join(tmp, "repo")
+			if err := os.MkdirAll(filepath.Join(emptyRepo, "scripts", "internal"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(emptyRepo, filepath.FromSlash(deployBuildPython)), []byte(mustRead(t, repoPath(deployBuildPython))), 0o644); err != nil {
+				t.Fatal(err)
+			}
 			payload := filepath.Join(tmp, "payload")
 			output, err := runSourcedESBinaryDeploymentHelper(t, envWithPath(fakeBin), fmt.Sprintf(`
-remote_alpha_deploy_es_binaries_require_supported_go_toolchain() { return %s; }
+REPO_ROOT=%q
 if remote_alpha_deploy_es_binaries_stage_make_local_payload_tree %q; then echo "payload built"; else echo "payload refused"; fi
-`, tc.toolchain, payload))
+`, emptyRepo, payload))
 			if err != nil || !strings.Contains(string(output), "payload refused") {
 				t.Fatalf("payload tree did not stop: %v\n%s", err, output)
 			}
-			var builds []string
-			if log := strings.TrimSpace(readIfExists(goLog)); log != "<missing>" && log != "" {
-				builds = strings.Split(log, "\n")
-			}
-			if strings.Join(builds, " ") != strings.Join(tc.wantBuild, " ") {
-				t.Fatalf("payload tree ran builds %q, want %q", builds, tc.wantBuild)
+			if tc.goBin && !strings.Contains(string(output), "remote alpha ES binary deployment build refused: the commit must be a full lower-case 40-character SHA-1") {
+				t.Fatalf("the build did not say why it refused:\n%s", output)
 			}
 			if _, err := os.Stat(filepath.Join(payload, "build-provenance.json")); !os.IsNotExist(err) {
 				t.Fatalf("payload tree wrote build provenance after a failed step: %v", err)
@@ -94,7 +93,7 @@ func TestRemoteAlphaStageESBinariesLocalUploadTreeStepsReturnOnFailure(t *testin
 	}
 	for name, want := range map[string]int{
 		"remote_alpha_deploy_es_binaries_stage_make_local_upload_tree":  3,
-		"remote_alpha_deploy_es_binaries_stage_make_local_payload_tree": 7,
+		"remote_alpha_deploy_es_binaries_stage_make_local_payload_tree": 2,
 	} {
 		start := "\n" + name + "() {\n"
 		i := strings.Index(helper, start)
@@ -103,13 +102,10 @@ func TestRemoteAlphaStageESBinariesLocalUploadTreeStepsReturnOnFailure(t *testin
 		}
 		body := helper[i+len(start):]
 		body = body[:strings.Index(body, "\n}\n")]
-		if j := strings.Index(body, "<<'PY'"); j >= 0 {
-			body = body[:j]
-		}
 		steps := 0
 		for _, line := range strings.Split(body, "\n") {
 			trimmed := strings.TrimSpace(line)
-			for _, prefix := range []string{"mkdir ", "cp ", "env GOTOOLCHAIN=local ", "remote_alpha_deploy_es_binaries_require_supported_go_toolchain"} {
+			for _, prefix := range []string{"mkdir ", "cp ", "go_program=", "commit="} {
 				if !strings.HasPrefix(trimmed, prefix) {
 					continue
 				}
