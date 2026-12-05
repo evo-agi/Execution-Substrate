@@ -739,8 +739,9 @@ func TestAGSUpgradeRunsTheCheckerOutsideRun(t *testing.T) {
 // The payload's agsconfigcheck runs as AGS's account with no other groups,
 // never as root, so no code of the payload runs as root (mutants M01, M02
 // and M25 of the audits of the AGS upgrade). The test host root names a uid
-// for ags (AGS_UPGRADE_TEST_UID_AGS: 65534, nobody); the upgrade itself runs
-// with a supplementary group, 4242, that it must not pass on; and the
+// for ags (AGS_UPGRADE_TEST_UID_AGS: 65534, nobody) and a group ags other
+// than root's (4243); the upgrade itself runs with root's group and a
+// supplementary group, 4242, that it must not pass on; and the
 // payload's checker is a script that prints whom it runs as. Starting a
 // program as another account needs root, so the test runs as root and skips
 // itself otherwise; go.yml runs it as root.
@@ -785,7 +786,22 @@ func TestAGSUpgradeRunsTheCheckerAsAGSWithNoOtherGroupsAsRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The upgrade runs with root's group (the group of the files the test
+	// made); the group ags is another one, so a checker run with root's
+	// group shows. ags.json is root:ags, as on the box.
 	gid := info.Sys().(*syscall.Stat_t).Gid
+	agsGID := uint32(4243)
+	if gid == agsGID || gid == extraGroup {
+		t.Skipf("the test's files already have the group %d", gid)
+	}
+	if err := os.Chown(h.path(agsUpgradeConfig), -1, int(agsGID)); err != nil {
+		t.Fatal(err)
+	}
+	for i, entry := range h.env {
+		if strings.HasPrefix(entry, "AGS_UPGRADE_TEST_GID_AGS=") {
+			h.env[i] = fmt.Sprintf("AGS_UPGRADE_TEST_GID_AGS=%d", agsGID)
+		}
+	}
 	credential := &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 0, Gid: gid, Groups: []uint32{extraGroup}}}
 	// The supplementary group is there to drop.
 	probe := exec.Command("id", "-G")
@@ -807,7 +823,7 @@ func TestAGSUpgradeRunsTheCheckerAsAGSWithNoOtherGroupsAsRoot(t *testing.T) {
 	if report["result"] != "ready" {
 		t.Fatalf("check: result %v problems %v", report["result"], problemsOf(report))
 	}
-	want := fmt.Sprintf("uid=%d gid=%d groups=%d", agsUID, gid, gid)
+	want := fmt.Sprintf("uid=%d gid=%d groups=%d", agsUID, agsGID, agsGID)
 	verdicts := report["agsconfigcheck"].(map[string]any)
 	for _, key := range []string{"candidate", "live"} {
 		if got := fmt.Sprint(verdicts[key].(map[string]any)["output"]); got != want {
