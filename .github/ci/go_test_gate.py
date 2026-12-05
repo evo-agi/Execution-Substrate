@@ -210,14 +210,20 @@ VERDICTS = ("pass", "fail", "skip")
 # that runs longer panics with the stacks of its goroutines and the names of
 # the tests still running. The slowest package is now
 # execution-substrate/scripts: on the two trees trunk_dev has had since ES PR
-# #70, its runs took 821 to 1033 seconds on Linux and 763 to 1143 seconds on
+# #70, its runs took 821 to 1033 seconds on Linux and 703 to 1143 seconds on
 # macOS (the run with nothing skipped, 1143 s in run 47440365165), and on ES
 # PR #93's 12bb02b that macOS run went past the earlier limit of 20 minutes
-# (run 47486622556). Runs of one tree differ by up to a quarter, and a runner
-# can be 50 percent slower, so 40 minutes, about twice the slowest run seen,
-# holds that spread with room for the package to grow. A hung test binary
-# still stops within 40 minutes, inside the job's own time limit in each
-# workflow that runs the gate, so the log shows where it hung.
+# (run 47486622556). Comparable runs of one tree have differed by up to 30
+# percent (runs 47383574547 and 47369653265), and once by 1.88 times, from a
+# stall of about 488 seconds inside one run on a runner that was not slower
+# (run 47302594128). The limit assumes a runner 50 percent slower than the
+# slowest run seen, with one such stall on top: 1.5 times 1143 s, and 488 s,
+# make 2202 s, inside the 2400 s of 40 minutes, about twice the slowest run
+# seen. That holds if a stall adds a fixed time. A stall that grows with the
+# run would not fit (1.88 times 1.5 times 1143 s is 3223 s), and which of the
+# two that one stall was is not known. A hung test binary still stops within
+# 40 minutes, inside the job's own time limit in each workflow that runs the
+# gate, so the log shows where it hung.
 TIME_LIMIT = "40m"
 
 # The observed run. See "The observed run" above.
