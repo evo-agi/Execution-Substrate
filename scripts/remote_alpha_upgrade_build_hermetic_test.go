@@ -219,6 +219,7 @@ func setPosixACL(t *testing.T, path, name string, entries ...[3]uint32) {
 	}
 	cmd := exec.Command("python3", "-I", "-c", "import os, sys\nos.setxattr(sys.argv[1], sys.argv[2], bytes.fromhex(sys.argv[3]), follow_symlinks=False)",
 		path, name, hex.EncodeToString(value))
+	cmd.Dir = filepath.Dir(path)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("set %s on %s: %v %s", name, path, err, out)
 	}
@@ -233,13 +234,17 @@ func setDefaultACL(t *testing.T, path string) {
 // macACL adds the entry to the access control list of path with chmod +a.
 func macACL(t *testing.T, path, entry string) {
 	t.Helper()
-	if out, err := exec.Command("/bin/chmod", "+a", entry, path).CombinedOutput(); err != nil {
+	cmd := exec.Command("/bin/chmod", "+a", entry, path)
+	cmd.Dir = filepath.Dir(path)
+	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("chmod +a %q %s: %v %s", entry, path, err, out)
 	}
 	// An entry that denies delete would keep the test's cleanup from
 	// removing path, so the list goes first.
 	t.Cleanup(func() {
-		if out, err := exec.Command("/bin/chmod", "-N", path).CombinedOutput(); err != nil {
+		cmd := exec.Command("/bin/chmod", "-N", path)
+		cmd.Dir = filepath.Dir(path)
+		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Errorf("chmod -N %s: %v %s", path, err, out)
 		}
 	})
