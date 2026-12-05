@@ -792,7 +792,7 @@ func TestAGSUpgradeBuildRefuses(t *testing.T) {
 				t.Fatal(err)
 			}
 			return r.fakeGo("go1.26.5", r.commit, "false"), "", r.commit
-		}, "go build ./cmd/ags failed: go: updates to go.mod needed; to update it:"},
+		}, "go build ./cmd/ags failed: go: updates to go.mod needed; to update it:\n\tgo mod tidy"},
 		{"go telemetry off fails", func(r *agsBuildRepo) (string, string, string) {
 			if err := os.WriteFile(filepath.Join(r.state, "telemetry-fails"), nil, 0o644); err != nil {
 				t.Fatal(err)
