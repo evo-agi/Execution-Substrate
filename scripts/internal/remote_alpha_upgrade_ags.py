@@ -2015,11 +2015,14 @@ def build_settings_problem(blob, what):
 # checkout whose tracked files differ from the commit, compared the same
 # way, so that what is built is what the caller sees (untracked and ignored
 # files do not matter, since the clone does not hold them). go's builds run
-# with umask 077. The AGS upgrade (scripts/internal/remote_alpha_upgrade_ags.py)
-# and the ES upgrade (scripts/internal/remote_alpha_upgrade_es.py) carry this
+# with umask 077. The AGS upgrade (scripts/internal/remote_alpha_upgrade_ags.py),
+# the ES upgrade (scripts/internal/remote_alpha_upgrade_es.py) and the ES
+# binary deployment's build
+# (scripts/internal/remote_alpha_deploy_es_binaries_build.py) carry this
 # block word for word, and a test holds them together. hermetic_build runs
-# every build, and go_build is the one place where they run go build. The
-# block raises the carrier's Refusal and reads its SUPPORTED_GO_VERSION.
+# every build, and go_build is the one place where the remote alpha scripts
+# run go build (a test refuses one elsewhere). The block raises the
+# carrier's Refusal and reads its SUPPORTED_GO_VERSION.
 BUILD_PATH = "/usr/bin:/bin"
 BUILD_UMASK = 0o077
 BUILD_INPUTS_SHOWN = 20

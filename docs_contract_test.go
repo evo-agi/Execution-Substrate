@@ -1278,7 +1278,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	assertContainsAll(t, "Remote Alpha Go build policy", remoteAlphaBuild,
 		"remote_alpha_deploy_es_binaries_required_go_version=\"go1.26.5\"",
 		"env GOTOOLCHAIN=local go version",
-		"python3 -I -B \"${clone}/scripts/internal/remote_alpha_deploy_es_binaries_build.py\" build",
+		"python3 -I -B \"${REPO_ROOT}/scripts/internal/remote_alpha_deploy_es_binaries_build.py\" build",
 	)
 	// The deployment's payload build: the build inputs block of the AGS and
 	// ES upgrades, which pins the toolchain and the CGO-free linux/amd64

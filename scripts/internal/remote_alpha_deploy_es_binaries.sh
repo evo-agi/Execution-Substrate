@@ -632,7 +632,7 @@ def load_staged_payload(repo_root):
     if not es_path.exists() or not runtime_path.exists():
         return None, make_status("blocker", "staged payload binaries are missing from the sealed helper payload directory; "
                                  "root on the box builds nothing: build the payload with the stage step, which builds "
-                                 "it unprivileged in a fresh clone of the commit")
+                                 "it unprivileged, from a new clone of the commit in a build root of its own")
     config_checks = {checker: payload_dir / checker for _service, checker, _config in CONFIG_CHECKS}
     missing = [name for name, path in config_checks.items() if not path.exists()]
     if missing:
@@ -653,7 +653,7 @@ def load_staged_payload(repo_root):
 
 def discover_payload():
     """The staged payload. Root on the box never builds one: the stage step
-    builds it unprivileged, with the checks of the build inputs block
+    builds it unprivileged, in the hermetic build of the build inputs block
     (scripts/internal/remote_alpha_deploy_es_binaries_build.py)."""
     return load_staged_payload(REPO_ROOT)
 
@@ -1165,59 +1165,26 @@ remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() {
   # where Bash ignores set -e: each step returns on failure itself, and the
   # last step's status is the function's.
   #
-  # The deployment stages commit HEAD of this clone: the upload tree copies
-  # its helpers from here, and the payload is built from a fresh clone of
-  # that commit, so this clone may hold untracked and ignored files (the
-  # default output folder .out among them) but no change to a tracked file,
-  # which would not be what is staged.
-  #
-  # The payload is built by that clone's
-  # scripts/internal/remote_alpha_deploy_es_binaries_build.py with the build
-  # inputs block of the AGS and ES upgrades' builds: a fixed environment for
-  # go (GOWORK=off and GOENV=off among it), an empty HOME of the build's own,
-  # no system or global git config, Go folders and a clone that only the
-  # builder and root can change, the clone's files exactly the commit's, and
-  # every binary's build info a clean build of the commit with exactly the
-  # build's settings. It makes payload_dir itself, which must not exist yet,
-  # and writes build-provenance.json there.
-  local go_program commit changes source_root status
+  # The deployment stages commit HEAD of this clone. The payload is built by
+  # this clone's scripts/internal/remote_alpha_deploy_es_binaries_build.py,
+  # whose build is the AGS and ES upgrades' hermetic build (their shared
+  # build inputs block): go and git work only in a new build root of its own,
+  # with a new clone of the commit and new Go folders, modules come only as
+  # the commit's go.sum pins them, and it refuses this clone when its tracked
+  # files are not the commit's, or when another account could change its
+  # .git, the Go toolchain, the temporary folder or the payload folder's
+  # place. Untracked and ignored files (the default output folder .out among
+  # them) never reach go. Every binary's build info must be a clean build of
+  # the commit with exactly the build's settings. It makes payload_dir
+  # itself, which must not exist yet, and writes build-provenance.json there.
+  local go_program commit
   go_program="$(command -v go)" || return 1
   commit="$(remote_alpha_deploy_es_binaries_stage_git_commit)" || return 1
   if [[ ! "${commit}" =~ ^[0-9a-f]{40}$ ]]; then
     echo "remote alpha ES binary deployment refused: ${REPO_ROOT} is not a git clone with a commit to deploy" >&2
     return 1
   fi
-  changes="$(GIT_OPTIONAL_LOCKS=0 git -C "${REPO_ROOT}" status --porcelain --untracked-files=no)" || return 1
-  if [[ -n "${changes}" ]]; then
-    printf 'remote alpha ES binary deployment refused: the clone changes tracked files of commit %s, which the deployment stages; commit or stash them:\n%s\n' \
-      "${commit}" "${changes}" >&2
-    return 1
-  fi
-  source_root="$(mktemp -d)" || return 1
-  remote_alpha_deploy_es_binaries_stage_build_from_fresh_clone "${source_root}" "${payload_dir}" "${go_program}" "${commit}"
-  status=$?
-  rm -rf -- "${source_root}"
-  return "${status}"
-}
-
-# Clones commit of REPO_ROOT into source_root/clone, a folder only the
-# caller can enter, and builds the payload with that clone's build helper.
-# No system, global or environment git config, attributes file, template or
-# hook shapes the clone (the build checks its files against the commit's
-# tree anyway), and umask 022 leaves no file of it writable by group or
-# others, which the build refuses.
-remote_alpha_deploy_es_binaries_stage_build_from_fresh_clone() {
-  local source_root=$1 payload_dir=$2 go_program=$3 commit=$4
-  local clone="${source_root}/clone"
-  (
-    umask 022
-    unset XDG_CONFIG_HOME GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_TEMPLATE_DIR GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE \
-      GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
-    export HOME="${source_root}" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
-    git -c core.hooksPath=/dev/null -c core.fsmonitor=false clone --quiet --no-local --no-checkout -- "${REPO_ROOT}" "${clone}" || exit 1
-    git -C "${clone}" -c core.hooksPath=/dev/null -c core.fsmonitor=false checkout --quiet --detach "${commit}" || exit 1
-  ) || return 1
-  python3 -I -B "${clone}/scripts/internal/remote_alpha_deploy_es_binaries_build.py" build \
+  python3 -I -B "${REPO_ROOT}/scripts/internal/remote_alpha_deploy_es_binaries_build.py" build \
     --out "${payload_dir}" --commit "${commit}" --go "${go_program}" >/dev/null
 }
 

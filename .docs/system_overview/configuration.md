@@ -1741,8 +1741,8 @@ rather than through binary deployment.
 This slice must:
 
 - use only the repo-owned linux/amd64 `es` and `es-runtime-support`
-  artifacts that the stage step builds unprivileged from commit `HEAD`, in a
-  fresh clone, with the build checks of the AGS and ES upgrades
+  artifacts that the stage step builds unprivileged from commit `HEAD`, in
+  the hermetic build of the AGS and ES upgrades
   (`scripts/internal/remote_alpha_deploy_es_binaries_build.py`; section
   "Remote ES Binary Deployment Surface" of
   `.docs/system_overview/remote_supported_host_alpha.md`); root on the box
