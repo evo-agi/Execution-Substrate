@@ -208,15 +208,16 @@ VERDICTS = ("pass", "fail", "skip")
 # The time limit that every go test of the gate that runs tests gives each
 # test binary, in place of go test's default of 10 minutes. A test binary
 # that runs longer panics with the stacks of its goroutines and the names of
-# the tests still running. The slowest package, execution-substrate/es/app,
-# took 393 to 432 seconds on most runs of 2026-11-24 and 25 and 578 seconds
-# on a slower runner; on a slower one still, with about 20 seconds of new
-# tests, it reached the default. Runners differ by up to half in speed, so
-# 20 minutes, about twice the slowest run seen, holds that spread with room
-# for the package to grow. A hung test binary still stops within 20 minutes,
-# inside the job's own time limit in each workflow that runs the gate, so
-# the log shows where it hung.
-TIME_LIMIT = "20m"
+# the tests still running. The slowest package is now
+# execution-substrate/scripts: on the runs of trunk_dev of 2026-12-04 and 05
+# it took 967 to 1033 seconds on Linux and 763 to 987 seconds on macOS, and
+# on a slower macOS runner its run with nothing skipped reached the earlier
+# limit of 20 minutes (ES PR #93, run 47486622556). Runners differ by up to
+# half in speed, so 40 minutes, about twice the slowest run seen, holds that
+# spread with room for the package to grow. A hung test binary still stops
+# within 40 minutes, inside the job's own time limit in each workflow that
+# runs the gate, so the log shows where it hung.
+TIME_LIMIT = "40m"
 
 # The observed run. See "The observed run" above.
 #

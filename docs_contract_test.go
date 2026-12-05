@@ -962,8 +962,8 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"When a listed test panics, the package runs again without it",
 		"The step fails when a run stops and no listed test reported a failure as it stopped: a test that is not listed, or the time limit of `go test`, stopped it",
 		"It also fails the run when the run of an entry for a subtest starts another test under the path of that entry",
-		"Every `go test` of the gate that runs tests gives each test binary a time limit of 20 minutes instead of the default of 10 of `go test`",
-		"A test binary that runs longer panics with the stacks of its goroutines inside the job's own limit of 90 minutes, so the log shows where it hung",
+		"Every `go test` of the gate that runs tests gives each test binary a time limit of 40 minutes instead of the default of 10 of `go test`",
+		"A test binary that runs longer panics with the stacks of its goroutines inside the job's own limit of 150 minutes, so the log shows where it hung",
 		"`.github/ci/go_test_gate_selftest.py` checks these behaviors on every run before the tests",
 		"It also holds the workflow file by its SHA-256, so every edit of the workflow has to change that value in the same change",
 		"A green run is validation evidence for the committed tree on that runner image",
@@ -977,7 +977,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"The runner runs the same major version of macOS as the operator's Mac, so the tests meet the tools that this version of macOS ships, such as `/bin/bash`, `stat`, `chmod` and `/usr/bin/openssl`",
 		"runs the self-check and the two gate steps for the packages that `./scripts/...` names, with a list of its own: `.github/ci/environment-only-tests-macos.txt`, under the same rules",
 		"`go_test_gate.py` takes that package pattern as an optional third argument; without it the gate covers every package of the module",
-		"The macOS job has the same limit of 90 minutes as the Linux job, so a test binary that hangs there also reaches the gate's limit of 20 minutes inside the job",
+		"The macOS job has a limit of 120 minutes, so a test binary that hangs there also reaches the gate's limit of 40 minutes inside the job",
 		"The self-check holds that workflow file by its SHA-256 as well",
 		"A green macOS run is validation evidence that the tests of those packages that its list does not name pass on that runner image",
 		"It is not a run of the other packages on macOS, and not a run on the operator's Mac",
@@ -991,7 +991,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"\n  pull_request:\n",
 		"\n  push:\n    branches:\n      - trunk_dev\n",
 		"runs-on: ubuntu-24.04",
-		"timeout-minutes: 90\n",
+		"timeout-minutes: 150\n",
 		"GOTOOLCHAIN: local",
 		"GOFLAGS: -mod=readonly",
 		"go-version-file: go.mod",
@@ -1017,7 +1017,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"\n  pull_request:\n",
 		"\n  push:\n    branches:\n      - trunk_dev\n",
 		"runs-on: macos-26",
-		"timeout-minutes: 90\n",
+		"timeout-minutes: 120\n",
 		"GOTOOLCHAIN: local",
 		"GOFLAGS: -mod=readonly",
 		"go-version-file: go.mod",
@@ -1061,7 +1061,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	// The time limit of each test binary that the gate starts, which the
 	// baseline doc states.
 	assertContainsAll(t, "Go CI gate test binary time limit", mustRead(t, ".github/ci/go_test_gate.py"),
-		"\nTIME_LIMIT = \"20m\"\n",
+		"\nTIME_LIMIT = \"40m\"\n",
 		"command = [\"go\", \"test\", \"-json\", \"-timeout=\" + TIME_LIMIT] + arguments\n",
 	)
 	for _, path := range []string{
