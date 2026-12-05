@@ -30,7 +30,8 @@ const goWorkGodebug = "tlsrsakex=1"
 const goEnvAMD64 = "v3"
 
 type isolationClone struct {
-	repo, script, commit, goBin, home, goCache string
+	repo, script, commit, goBin, home string
+	goFolders                         []string // GOCACHE, GOMODCACHE and GOPATH, as environment entries
 }
 
 // newIsolationClone makes a git clone of a module named execution-substrate
@@ -38,7 +39,11 @@ type isolationClone struct {
 // place in the tree, with one commit; writes a go.work above it that uses
 // the clone and sets goWorkGodebug; and makes a home folder whose go env
 // file sets goEnvAMD64. A build of a package in the clone with go's
-// defaults, from that home, carries both settings.
+// defaults, from that home, carries both settings. The builds use a new Go
+// cache, module cache and GOPATH of the test's: the upgrades refuse Go
+// folders another account could change, and the host's own cache can hold
+// entries that a run under umask 000 left writable by others (the signing
+// key rotation's tests make some).
 func newIsolationClone(t *testing.T, script string, packages []string) *isolationClone {
 	t.Helper()
 	goBin, err := exec.LookPath("go")
@@ -48,17 +53,22 @@ func newIsolationClone(t *testing.T, script string, packages []string) *isolatio
 	if goBin, err = filepath.Abs(goBin); err != nil {
 		t.Fatal(err)
 	}
-	// The caller's build cache, so that a home without one does not mean
-	// building the standard library afresh.
-	cacheCmd := exec.Command(goBin, "env", "GOCACHE")
-	cacheCmd.Dir = t.TempDir()
-	cacheOut, err := cacheCmd.Output()
-	if err != nil {
-		t.Fatalf("go env GOCACHE: %v", err)
-	}
 	base := t.TempDir()
-	c := &isolationClone{repo: filepath.Join(base, "repo"), goBin: goBin, home: filepath.Join(t.TempDir(), "home"),
-		goCache: strings.TrimSpace(string(cacheOut))}
+	c := &isolationClone{repo: filepath.Join(base, "repo"), goBin: goBin, home: filepath.Join(t.TempDir(), "home")}
+	goDir := t.TempDir()
+	for _, folder := range []struct{ key, name string }{{"GOCACHE", "gocache"}, {"GOMODCACHE", "gomodcache"}, {"GOPATH", "gopath"}} {
+		path := filepath.Join(goDir, folder.name)
+		if err := os.Mkdir(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		c.goFolders = append(c.goFolders, folder.key+"="+path)
+	}
+	if err := os.Chmod(goDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	c.script = filepath.Join(c.repo, script)
 	files := map[string]string{"go.mod": "module execution-substrate\n\ngo 1.26.5\n", script: mustRead(t, repoPath(script))}
 	for _, pkg := range packages {
@@ -108,7 +118,7 @@ func newIsolationClone(t *testing.T, script string, packages []string) *isolatio
 	// Linux, $HOME/Library/Application Support/go/env on macOS.
 	envCmd := exec.Command(goBin, "env", "GOENV")
 	envCmd.Dir = t.TempDir()
-	envCmd.Env = append(os.Environ(), "GOENV=", "HOME="+c.home, "XDG_CONFIG_HOME=", "GOCACHE="+c.goCache)
+	envCmd.Env = append(append(os.Environ(), c.goFolders...), "GOENV=", "HOME="+c.home, "XDG_CONFIG_HOME=")
 	envOut, err := envCmd.Output()
 	if err != nil {
 		t.Fatalf("go env GOENV: %v", err)
@@ -126,11 +136,13 @@ func newIsolationClone(t *testing.T, script string, packages []string) *isolatio
 
 	// The go.work and the go env file are armed: go with its defaults, in
 	// the clone and from the home, builds with both settings.
+	// It uses a Go cache of its own, so that the upgrades' builds find only
+	// what they add to theirs.
 	out := filepath.Join(t.TempDir(), "plain")
 	cmd := exec.Command(goBin, "build", "-o", out, "execution-substrate/"+packages[0])
 	cmd.Dir = c.repo
-	cmd.Env = append(os.Environ(), "GOWORK=", "GOENV=", "GOAMD64=", "GOFLAGS=", "GOTOOLCHAIN=local", "CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64",
-		"HOME="+c.home, "XDG_CONFIG_HOME=", "GOCACHE="+c.goCache)
+	cmd.Env = append(append(os.Environ(), c.goFolders...), "GOWORK=", "GOENV=", "GOAMD64=", "GOFLAGS=", "GOTOOLCHAIN=local", "CGO_ENABLED=0",
+		"GOOS=linux", "GOARCH=amd64", "HOME="+c.home, "XDG_CONFIG_HOME=", "GOCACHE="+filepath.Join(t.TempDir(), "plain-cache"))
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build in the clone: %v\n%s", err, output)
 	}
@@ -166,7 +178,7 @@ func (c *isolationClone) build(t *testing.T) string {
 	out := filepath.Join(t.TempDir(), "payload")
 	cmd := exec.Command("python3", "-I", "-B", c.script, "build", "--out", out, "--commit", c.commit, "--go", c.goBin)
 	cmd.Dir = t.TempDir()
-	cmd.Env = append(os.Environ(), "GOWORK=", "GOENV=", "GOAMD64=", "HOME="+c.home, "XDG_CONFIG_HOME=", "GOCACHE="+c.goCache)
+	cmd.Env = append(append(os.Environ(), c.goFolders...), "GOWORK=", "GOENV=", "GOAMD64=", "HOME="+c.home, "XDG_CONFIG_HOME=")
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, output)
 	}
@@ -177,12 +189,38 @@ func (c *isolationClone) requireUntouched(t *testing.T, out string, names []stri
 	t.Helper()
 	for _, name := range names {
 		path := filepath.Join(out, name)
+		if mode := fileMode(t, path); mode != 0o755 {
+			t.Errorf("%s has mode %v, want 0755", name, mode)
+		}
 		if got := buildSetting(t, path, "DefaultGODEBUG"); got != "" {
 			t.Errorf("%s carries DefaultGODEBUG %q from the go.work above the clone", name, got)
 		}
 		if got := buildSetting(t, path, "GOAMD64"); got != "v1" {
 			t.Errorf("%s carries GOAMD64 %q, want v1: the caller's go env file reached the build", name, got)
 		}
+	}
+	// go ran with umask 077: what it added to the Go cache is the builder's
+	// alone, so the next build does not refuse it.
+	cache := strings.TrimPrefix(c.goFolders[0], "GOCACHE=")
+	entries := 0
+	if err := filepath.WalkDir(cache, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		entries++
+		if path != cache && info.Mode().Perm()&0o077 != 0 {
+			t.Errorf("go left %s in the Go cache with mode %v", path, info.Mode().Perm())
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if entries < 10 {
+		t.Errorf("the Go cache holds %d entries: the build did not use it", entries)
 	}
 }
 
@@ -194,4 +232,22 @@ func TestAGSUpgradeBuildIgnoresAGoWorkAndAGoEnvFile(t *testing.T) {
 func TestRemoteAlphaUpgradeESBuildIgnoresAGoWorkAndAGoEnvFile(t *testing.T) {
 	c := newIsolationClone(t, upgradeESPython, []string{"cmd/es", "cmd/es-runtime-support", "scripts/internal/esconfigcheck"})
 	c.requireUntouched(t, c.build(t), []string{"es", "es-runtime-support", "esconfigcheck"})
+}
+
+// The AGS upgrade and the ES upgrade check what go builds from with the same
+// code: each carries the block between these two lines word for word.
+func TestAGSAndESUpgradesCheckTheBuildInputsAlike(t *testing.T) {
+	const start, end = "# --- build inputs ---\n", "# --- end of build inputs ---\n"
+	var blocks []string
+	for _, path := range []string{upgradeAGSPython, upgradeESPython} {
+		source := mustRead(t, repoPath(path))
+		i, j := strings.Index(source, start), strings.Index(source, end)
+		if i < 0 || j < i || strings.Count(source, start) != 1 || strings.Count(source, end) != 1 {
+			t.Fatalf("%s does not hold the build inputs block once", path)
+		}
+		blocks = append(blocks, source[i:j+len(end)])
+	}
+	if blocks[0] != blocks[1] {
+		t.Fatalf("the build inputs blocks of %s and %s differ", upgradeAGSPython, upgradeESPython)
+	}
 }

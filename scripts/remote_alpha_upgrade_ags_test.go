@@ -832,6 +832,36 @@ func TestAGSUpgradeRunsTheCheckerAsAGSWithNoOtherGroupsAsRoot(t *testing.T) {
 	}
 }
 
+// An ags account that is root is refused before the payload's checker
+// runs (re-check of the AGS upgrade, D93-2, mutant N23): the checker would
+// run as root.
+func TestAGSUpgradeRefusesAnAGSAccountThatIsRoot(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "checker-ran")
+	fake := filepath.Join(t.TempDir(), "agsconfigcheck")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\ntouch '"+marker+"'\necho ags config accepted\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h := newAGSHost(t, fake)
+	h.env = append(h.env, "AGS_UPGRADE_TEST_UID_AGS=0")
+	before := h.tree()
+	report, _, code := h.check()
+	if code != 1 || report["result"] != nil {
+		t.Fatalf("check: exit %d result %v problems %v", code, report["result"], problemsOf(report))
+	}
+	requireProblem(t, report, "the account ags is root")
+	stdout, stderr, code := h.run("apply", "--payload", h.payload, "--commit", agsUpgradeCommit)
+	if code != 1 || !strings.Contains(stdout+stderr, "the account ags is root") {
+		t.Fatalf("apply: exit %d\nstdout %s\nstderr %s", code, stdout, stderr)
+	}
+	requireSameTree(t, "check and apply", before, h.tree())
+	if _, err := os.Lstat(marker); err == nil {
+		t.Fatalf("the payload's checker ran")
+	}
+	if len(h.serviceCalls()) != 0 {
+		t.Fatalf("a refused run touched AGS: %v", h.serviceCalls())
+	}
+}
+
 func TestAGSUpgradeApplyInstallsTheBuildAndMovesTheEntry(t *testing.T) {
 	checker := buildConfigCheck(t, "agsconfigcheck")
 	h := newAGSHost(t, checker)
@@ -1542,6 +1572,10 @@ func TestAGSUpgradeCheckRefuses(t *testing.T) {
 			h.payloadFile("ags", agsPayloadBuild(strings.Replace(agsPayloadSettings, "GOAMD64=v1", "GOAMD64=v3", 1)))
 			return nil
 		}, "the payload file ags does not carry exactly the Go build settings this upgrade's build writes: it carries GOAMD64=v3"},
+		{"the payload's ags is built with cgo", func(h *agsHost) []string {
+			h.payloadFile("ags", agsPayloadBuild(strings.Replace(agsPayloadSettings, "CGO_ENABLED=0", "CGO_ENABLED=1", 1)))
+			return nil
+		}, "the payload file ags does not carry exactly the Go build settings this upgrade's build writes: it carries CGO_ENABLED=1"},
 		{"the payload's ags is built with build tags", func(h *agsHost) []string {
 			h.payloadFile("ags", agsPayloadBuild(agsPayloadSettings+"build\t-tags=netgo\n"))
 			return nil

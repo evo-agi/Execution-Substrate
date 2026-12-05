@@ -543,15 +543,16 @@ def kill_group(proc):
         pass
 
 
-def run(args, data=None, timeout=60, env=None, cwd=None, account=None):
+def run(args, data=None, timeout=60, env=None, cwd=None, account=None, umask=-1):
     """Run a command with bytes in and out and a fixed environment, in a
     process group of its own, and kill the whole group if it outlives the
-    timeout. account: (uid, gid) to run it as, with no other groups."""
+    timeout. account: (uid, gid) to run it as, with no other groups. umask:
+    the child's, when not -1."""
     as_account = {} if account is None else {"user": account[0], "group": account[1], "extra_groups": []}
     try:
         proc = subprocess.Popen(args, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(env or CHILD_ENV),
-                                cwd=cwd or "/", start_new_session=True, close_fds=True, **as_account)
+                                cwd=cwd or "/", start_new_session=True, close_fds=True, umask=umask, **as_account)
     except OSError as exc:
         raise Refusal(f"cannot run {args[0]}: {exc.strerror}") from None
     try:
@@ -1943,18 +1944,151 @@ def cmd_rollback(args):
 
 # The build.
 
+# --- build inputs ---
+# What go builds from. go reads the standard library and its tools from
+# GOROOT, takes a compiled package from GOCACHE after checking only its
+# size, reads modules from GOMODCACHE without hashing them again, keeps the
+# checksum database's state under GOPATH, runs git from PATH for the VCS
+# stamp, and works in the temporary folder. An account that could change
+# any of them, or the go program, could change the binaries while their
+# build info still named a clean build of the commit. So build refuses
+# unless only the builder and root can change each: every folder from / down
+# to it must be the builder's or root's and writable by neither its group
+# nor others (a folder above it may be, when it has the sticky bit, as /tmp
+# has, and so may the temporary folder itself), and so must everything in
+# GOROOT, GOCACHE and GOMODCACHE, with no symbolic link there. A folder that
+# does not exist yet must be one that no other account can make first. go
+# gets PATH=/usr/bin:/bin, and its builds run with umask 077, so that what
+# it adds to the caches stays the builder's alone. The AGS upgrade
+# (scripts/internal/remote_alpha_upgrade_ags.py) and the ES upgrade
+# (scripts/internal/remote_alpha_upgrade_es.py) carry this block word for
+# word, and a test holds the two together.
+BUILD_PATH = "/usr/bin:/bin"
+BUILD_UMASK = 0o077
+BUILD_INPUTS_SHOWN = 20
+
+
+def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=False):
+    """Why an account other than builder and root could change path (a
+    folder, or with kind "file" a regular file), or []. walk: everything in
+    the folder too. sticky_ok: the folder itself may be writable by others
+    when it has the sticky bit."""
+    if not isinstance(path, str) or not os.path.isabs(path):
+        return [f"{path!r} is not an absolute path"]
+    problems = []
+    judged = set()
+
+    def judge(shown, st, sticky):
+        if st.st_uid not in (0, builder):
+            problems.append(f"{shown} belongs to uid {st.st_uid}")
+        mode = stat.S_IMODE(st.st_mode)
+        if not stat.S_ISLNK(st.st_mode) and mode & 0o022 and not (sticky and mode & stat.S_ISVTX):
+            problems.append(f"{shown} is writable by its group or others ({mode:04o})")
+
+    real = os.path.realpath(path)
+    nearest = None
+    # The path as given, whose links the folders they are in hold, and the
+    # path they lead to.
+    for candidate in dict.fromkeys((os.path.normpath(path), real)):
+        parts = [part for part in candidate.split("/") if part]
+        nearest = None
+        for i in range(len(parts) + 1):
+            shown = "/" + "/".join(parts[:i])
+            leaf = i == len(parts)
+            try:
+                st = os.lstat(shown)
+            except FileNotFoundError:
+                break
+            except OSError as exc:
+                return problems + [f"{shown}: {exc.strerror}"]
+            nearest = shown
+            if shown in judged:
+                continue
+            judged.add(shown)
+            if stat.S_ISLNK(st.st_mode):
+                judge(shown, st, False)
+            elif leaf and kind == "file":
+                if not stat.S_ISREG(st.st_mode):
+                    problems.append(f"{shown} is not a regular file")
+                judge(shown, st, False)
+            elif not stat.S_ISDIR(st.st_mode):
+                return problems + [f"{shown} is not a folder"]
+            else:
+                judge(shown, st, sticky_ok if leaf else True)
+    if nearest != real:
+        if kind == "file":
+            return problems + [f"{path} does not exist"]
+        mode = stat.S_IMODE(os.lstat(nearest).st_mode)
+        if mode & 0o022 and mode & stat.S_ISVTX:
+            problems.append(f"{path} does not exist, and another account could make it first in {nearest}")
+        return problems
+    if walk:
+        def walk_error(exc):
+            problems.append(f"{exc.filename}: {exc.strerror}")
+
+        for top, dirs, files in os.walk(real, onerror=walk_error):
+            for name in dirs + files:
+                entry = os.path.join(top, name)
+                try:
+                    st = os.lstat(entry)
+                except OSError as exc:
+                    problems.append(f"{entry}: {exc.strerror}")
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    problems.append(f"{entry} is a symbolic link")
+                elif not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+                    problems.append(f"{entry} is neither a folder nor a regular file")
+                else:
+                    judge(entry, st, False)
+    return problems
+
+
+def build_input_problems(builder, go_env, tmpdir):
+    """Why an account other than builder and root could change what go
+    builds from, or []. go_env: what `go env -json GOROOT GOCACHE GOMODCACHE
+    GOPATH` says; tmpdir: the temporary folder go works in."""
+    if not isinstance(go_env, dict) or not all(isinstance(go_env.get(key), str)
+                                               for key in ("GOROOT", "GOCACHE", "GOMODCACHE", "GOPATH")):
+        return ["go env did not name GOROOT, GOCACHE, GOMODCACHE and GOPATH"]
+    problems = []
+    for key in ("GOROOT", "GOCACHE", "GOMODCACHE"):
+        problems += [f"{key}: {p}" for p in build_path_problems(go_env[key], builder, walk=True)]
+    for entry in go_env["GOPATH"].split(os.pathsep):
+        if entry:
+            problems += [f"GOPATH: {p}" for p in build_path_problems(entry, builder)]
+    for folder in BUILD_PATH.split(os.pathsep):
+        problems += [f"PATH: {p}" for p in build_path_problems(folder, builder)]
+    git = shutil.which("git", path=BUILD_PATH)
+    if git is None:
+        problems.append(f"PATH: there is no git in {BUILD_PATH}")
+    else:
+        problems += [f"git: {p}" for p in build_path_problems(git, builder, kind="file")]
+    problems += [f"the temporary folder: {p}" for p in build_path_problems(tmpdir, builder, sticky_ok=True)]
+    return problems
+
+
+def build_inputs_refusal(problems):
+    shown = "; ".join(problems[:BUILD_INPUTS_SHOWN])
+    more = f" (and {len(problems) - BUILD_INPUTS_SHOWN} more)" if len(problems) > BUILD_INPUTS_SHOWN else ""
+    return ("an account other than the builder and root could change what go builds from: " + shown + more +
+            "; make each folder named here the builder's or root's and not writable by its group or others (for "
+            "the builder's own Go cache and module cache, chmod -R go-w), or point GOCACHE and GOMODCACHE at new "
+            "folders of the builder's; nothing was built")
+# --- end of build inputs ---
+
+
 # The environment the build passes to go: these from the caller's, and the
 # fixed settings below. Nothing else, so no GOFLAGS, GOPROXY, GOINSECURE or
-# GONOSUMDB of the caller's shapes what is built. GOWORK=off: without it go
+# GONOSUMDB of the caller's shapes what is built, and PATH is BUILD_PATH. GOWORK=off: without it go
 # would also use a go.work file in any folder above the clone, which another
 # account can write in /tmp, and its godebug and replace lines would change
 # the binaries while their build info still names a clean build of the
 # commit. GOENV=off: without it go would read the caller's go env file
 # ($HOME/.config/go/env), which can set GOPROXY, GONOSUMDB, GOEXPERIMENT,
 # GOAMD64 and the like.
-BUILD_ENV_KEPT = ("PATH", "HOME", "GOPATH", "GOMODCACHE", "GOCACHE", "TMPDIR")
-BUILD_ENV_FIXED = {"GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": "amd64",
-                   "GOFLAGS": "-mod=readonly", "GOWORK": "off", "GOENV": "off", "LC_ALL": "C"}
+BUILD_ENV_KEPT = ("HOME", "GOPATH", "GOMODCACHE", "GOCACHE", "TMPDIR")
+BUILD_ENV_FIXED = {"PATH": BUILD_PATH, "GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOOS": "linux",
+                   "GOARCH": "amd64", "GOFLAGS": "-mod=readonly", "GOWORK": "off", "GOENV": "off", "LC_ALL": "C"}
 
 
 def cmd_build(args):
@@ -1968,13 +2102,24 @@ def cmd_build(args):
     env = {key: os.environ[key] for key in BUILD_ENV_KEPT if key in os.environ}
     env.update(BUILD_ENV_FIXED)
     go = args.go
+    builder = os.geteuid()
+    problems = [f"the go program: {p}" for p in build_path_problems(go, builder, kind="file")]
+    if problems:
+        raise Refusal(build_inputs_refusal(problems))
     proc = run([go, "env", "GOVERSION"], env=env, cwd=repo)
     version = proc.stdout.decode(errors="replace").strip()
     if proc.returncode != 0 or version != SUPPORTED_GO_VERSION:
         found = version or proc.stderr.decode(errors="replace").strip()[:200]
         raise Refusal(f"the build needs {SUPPORTED_GO_VERSION}, found {found!r}")
-    git_env = {"PATH": env.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
-               "HOME": env.get("HOME", "/")}
+    proc = run([go, "env", "-json", "GOROOT", "GOCACHE", "GOMODCACHE", "GOPATH"], env=env, cwd=repo)
+    try:
+        go_env = json.loads(proc.stdout.decode()) if proc.returncode == 0 else None
+    except ValueError:
+        go_env = None
+    problems = build_input_problems(builder, go_env, env.get("TMPDIR") or "/tmp")
+    if problems:
+        raise Refusal(build_inputs_refusal(problems))
+    git_env = {"PATH": BUILD_PATH, "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1", "HOME": env.get("HOME", "/")}
     head = run(["git", "-C", repo, "rev-parse", "HEAD"], env=git_env).stdout.decode().strip()
     if head != args.commit:
         raise Refusal(f"the checkout is at {head or '?'}, not {args.commit}")
@@ -1985,7 +2130,8 @@ def cmd_build(args):
     sums = {}
     for name, package, _ in PAYLOAD:
         out = os.path.join(out_dir, name)
-        proc = run([go, "build", "-trimpath", "-buildvcs=true", "-o", out, package], env=env, cwd=repo, timeout=900)
+        proc = run([go, "build", "-trimpath", "-buildvcs=true", "-o", out, package], env=env, cwd=repo, timeout=900,
+                   umask=BUILD_UMASK)
         if proc.returncode != 0:
             raise Refusal(f"go build {package} failed: {proc.stderr.decode(errors='replace').strip()[:400]}")
         blob, _ = read_regular_file(out, BINARY_MAX_BYTES)

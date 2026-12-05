@@ -257,3 +257,9 @@ skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerI
 # account, and the upgrade with a supplementary group it must drop, needs
 # root, so the test skips itself in the step "Test".
 skips-itself execution-substrate/scripts TestAGSUpgradeRunsTheCheckerAsAGSWithNoOtherGroupsAsRoot
+
+# Scripts package: the AGS upgrade's build refuses a Go folder that another
+# account owns (scripts/remote_alpha_upgrade_ags_build_test.go). Giving a
+# folder to another account needs root, so the test skips itself in the
+# step "Test".
+skips-itself execution-substrate/scripts TestAGSUpgradeBuildRefusesGoFoldersOfAnotherAccountAsRoot

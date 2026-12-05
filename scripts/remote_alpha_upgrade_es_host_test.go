@@ -2140,7 +2140,11 @@ func TestRemoteAlphaUpgradeESBuildRefusals(t *testing.T) {
 // with FAKE_REVISION and FAKE_MODIFIED. writeFakeGo writes it with those
 // values in it, since the build passes go only some of its environment.
 const fakeGo = `case "$1" in
-  env) [[ "$2" == GOVERSION ]] && echo "$FAKE_GOVERSION" ;;
+  env) if [[ "$2" == -json ]]; then
+         printf '{"GOROOT": "%s", "GOCACHE": "%s", "GOMODCACHE": "%s", "GOPATH": "%s"}\n' "$FAKE_GOROOT" "${GOCACHE:-}" "${GOMODCACHE:-}" "${GOPATH:-}"
+       else
+         [[ "$2" == GOVERSION ]] && echo "$FAKE_GOVERSION"
+       fi ;;
   build) out="$4"; printf 'binary of %s\n' "$5" > "$out" ;;
   version) printf '%s: go1.26.5\n\tbuild\tvcs.revision=%s\n\tbuild\tvcs.modified=%s\n' "$3" "$FAKE_REVISION" "$FAKE_MODIFIED" ;;
   *) exit 2 ;;
@@ -2182,12 +2186,17 @@ func buildRepo(t *testing.T) (repo, script, goBin, commit string) {
 }
 
 // writeFakeGo writes the fake go at goBin with the FAKE_ values of env. It
-// records the environment it was started with in go-env next to it.
+// records the environment it was started with in go-env next to it, and
+// names the folder goroot next to it as its GOROOT.
 func writeFakeGo(t *testing.T, goBin string, env map[string]string) {
 	t.Helper()
-	script := fmt.Sprintf("#!/usr/bin/env bash\nset -eu\nenv > %q\nexport FAKE_GOVERSION=%q FAKE_REVISION=%q FAKE_MODIFIED=%q\n%s",
-		filepath.Join(filepath.Dir(goBin), "go-env"), env["FAKE_GOVERSION"], env["FAKE_REVISION"], env["FAKE_MODIFIED"], fakeGo)
+	script := fmt.Sprintf("#!/usr/bin/env bash\nset -eu\nenv > %q\nexport FAKE_GOVERSION=%q FAKE_REVISION=%q FAKE_MODIFIED=%q FAKE_GOROOT=%q\n%s",
+		filepath.Join(filepath.Dir(goBin), "go-env"), env["FAKE_GOVERSION"], env["FAKE_REVISION"], env["FAKE_MODIFIED"],
+		filepath.Join(filepath.Dir(goBin), "goroot"), fakeGo)
 	if err := os.WriteFile(goBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(goBin, 0o755); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -2198,6 +2207,8 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 		prepare  func(repo string)
 		env      map[string]string
 		commit   func(head string) string
+		afterGo  func(goBin string)
+		extraEnv []string // the caller's, with <dir> for the folder that holds the clone
 		says     string
 		succeeds bool
 	}{
@@ -2214,6 +2225,27 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 		}, says: "uncommitted or untracked files"},
 		{name: "build info names another commit", env: map[string]string{"FAKE_REVISION": strings.Repeat("c", 40)}, says: "es does not carry the commit as a clean build"},
 		{name: "build info says modified", env: map[string]string{"FAKE_MODIFIED": "true"}, says: "es does not carry the commit as a clean build"},
+		// The Go folders are checked as for the AGS upgrade's build
+		// (TestAGSUpgradeBuildRefuses), with the same code.
+		{name: "a Go cache others can write", prepare: func(repo string) {
+			if err := os.Chmod(filepath.Join(filepath.Dir(repo), "gocache"), 0o777); err != nil {
+				t.Fatal(err)
+			}
+		}, says: "an account other than the builder and root could change what go builds from: GOCACHE: "},
+		{name: "the go program is writable by its group", afterGo: func(goBin string) {
+			if err := os.Chmod(goBin, 0o775); err != nil {
+				t.Fatal(err)
+			}
+		}, says: "could change what go builds from: the go program: "},
+		{name: "a temporary folder others can write", prepare: func(repo string) {
+			tmp := filepath.Join(filepath.Dir(repo), "tmp")
+			if err := os.Mkdir(tmp, 0o777); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(tmp, 0o777); err != nil {
+				t.Fatal(err)
+			}
+		}, extraEnv: []string{"TMPDIR=<dir>/tmp"}, says: "could change what go builds from: the temporary folder: "},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2223,6 +2255,22 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 				commit = tc.commit(head)
 			}
 			env := map[string]string{"FAKE_GOVERSION": "go1.26.5", "FAKE_REVISION": head, "FAKE_MODIFIED": "false"}
+			// The build's Go folders, which only this account can change.
+			dir := filepath.Dir(repo)
+			if err := os.Chmod(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			var goFolders []string
+			for _, name := range []string{"goroot", "gocache", "gomodcache", "gopath"} {
+				if err := os.Mkdir(filepath.Join(dir, name), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(filepath.Join(dir, name), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			goFolders = append(goFolders, "GOCACHE="+filepath.Join(dir, "gocache"), "GOMODCACHE="+filepath.Join(dir, "gomodcache"),
+				"GOPATH="+filepath.Join(dir, "gopath"))
 			for k, v := range tc.env {
 				env[k] = v
 			}
@@ -2230,15 +2278,27 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 				tc.prepare(repo)
 			}
 			writeFakeGo(t, goBin, env)
+			if tc.afterGo != nil {
+				tc.afterGo(goBin)
+			}
 			out := filepath.Join(t.TempDir(), "payload")
 			cmd := exec.Command("python3", "-I", script, "build", "--out", out, "--commit", commit, "--go", goBin)
 			cmd.Dir = t.TempDir()
-			// The caller's settings do not shape the build.
-			cmd.Env = append(os.Environ(), "GOFLAGS=-mod=mod", "GOPROXY=http://proxy.invalid", "GOTOOLCHAIN=auto", "GOWORK=auto", "GOENV=/nonexistent/go-env",
-				"CGO_ENABLED=1", "GOINSECURE=*", "GONOSUMDB=*", "LD_PRELOAD=/nonexistent.so")
+			// The caller's settings do not shape the build, and git runs from
+			// /usr/bin:/bin, not from the caller's PATH, whose git would fail.
+			callerBin, gitRan := callerGit(t)
+			cmd.Env = append(append(os.Environ(), goFolders...), "GOFLAGS=-mod=mod", "GOPROXY=http://proxy.invalid", "GOTOOLCHAIN=auto", "GOWORK=auto",
+				"GOENV=/nonexistent/go-env", "CGO_ENABLED=1", "GOINSECURE=*", "GONOSUMDB=*", "LD_PRELOAD=/nonexistent.so",
+				"PATH="+callerBin+":/nonexistent:"+os.Getenv("PATH"))
+			for _, entry := range tc.extraEnv {
+				cmd.Env = append(cmd.Env, strings.ReplaceAll(entry, "<dir>", dir))
+			}
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &stdout, &stderr
 			err := cmd.Run()
+			if _, statErr := os.Lstat(gitRan); statErr == nil {
+				t.Errorf("the build ran the git in the caller's PATH")
+			}
 			if tc.succeeds {
 				if err != nil {
 					t.Fatalf("build: %v\n%s", err, stderr.String())
@@ -2256,16 +2316,16 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 						t.Errorf("%s sha256 %v", name, sums[name])
 					}
 				}
-				// go gets the fixed settings and only PATH, HOME, GOPATH,
-				// GOMODCACHE, GOCACHE and TMPDIR of the caller's, as the AGS
-				// upgrade's build passes them.
+				// go gets the fixed settings, PATH=/usr/bin:/bin among them,
+				// and only HOME, GOPATH, GOMODCACHE, GOCACHE and TMPDIR of the
+				// caller's, as the AGS upgrade's build passes them.
 				got := map[string]string{}
 				for _, line := range strings.Split(strings.TrimSpace(mustRead(t, filepath.Join(filepath.Dir(goBin), "go-env"))), "\n") {
 					key, value, _ := strings.Cut(line, "=")
 					got[key] = value
 				}
-				for key, want := range map[string]string{"GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": "amd64",
-					"GOFLAGS": "-mod=readonly", "GOWORK": "off", "GOENV": "off", "LC_ALL": "C"} {
+				for key, want := range map[string]string{"PATH": "/usr/bin:/bin", "GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOOS": "linux",
+					"GOARCH": "amd64", "GOFLAGS": "-mod=readonly", "GOWORK": "off", "GOENV": "off", "LC_ALL": "C"} {
 					if got[key] != want {
 						t.Errorf("go got %s=%q, want %q", key, got[key], want)
 					}
@@ -2292,6 +2352,10 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 			}
 			if _, err := os.Lstat(filepath.Join(out, "provenance.json")); err == nil {
 				t.Fatalf("a refused build wrote provenance")
+			}
+			// A go program another account could change does not run.
+			if _, err := os.Lstat(filepath.Join(filepath.Dir(goBin), "go-env")); err == nil && strings.Contains(tc.says, "the go program: ") {
+				t.Fatalf("the build ran a go program it refused")
 			}
 		})
 	}

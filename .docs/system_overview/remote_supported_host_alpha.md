@@ -7901,14 +7901,20 @@ Operator interface:
   clean checkout and an output folder outside it. It builds `es`,
   `es-runtime-support` and `esconfigcheck` with `-buildvcs=true`, checks
   that each binary's build info names `<sha>` with `vcs.modified=false`, and
-  writes `provenance.json` with their SHA-256. Go gets only `PATH`, `HOME`,
+  writes `provenance.json` with their SHA-256. Go gets only `HOME`,
   `GOPATH`, `GOMODCACHE`, `GOCACHE` and `TMPDIR` of the caller's
-  environment, with `GOTOOLCHAIN=local`, `CGO_ENABLED=0`, `GOOS=linux`,
-  `GOARCH=amd64`, `GOFLAGS=-mod=readonly`, `GOWORK=off`, `GOENV=off` and
-  `LC_ALL=C`, as for the AGS upgrade's build, so no `GOFLAGS`, `GOPROXY`,
-  `GOINSECURE` or `GONOSUMDB` of the caller's shapes the build, and neither
-  does a `go.work` file in a folder above the clone, which another account
-  can write in `/tmp`, nor the caller's go env file.
+  environment, with `PATH=/usr/bin:/bin`, `GOTOOLCHAIN=local`,
+  `CGO_ENABLED=0`, `GOOS=linux`, `GOARCH=amd64`, `GOFLAGS=-mod=readonly`,
+  `GOWORK=off`, `GOENV=off` and `LC_ALL=C`, as for the AGS upgrade's build,
+  so no `GOFLAGS`, `GOPROXY`, `GOINSECURE` or `GONOSUMDB` of the caller's
+  shapes the build, and neither does a `go.work` file in a folder above the
+  clone, which another account can write in `/tmp`, nor the caller's go env
+  file; `git` runs with `PATH=/usr/bin:/bin` too. Before go builds, `build`
+  refuses unless only the builder and root can change the go program, Go's
+  folders, `/usr/bin`, `/bin`, `git` and the temporary folder, by the same
+  rules and the same code as the AGS upgrade's build (section "Remote AGS
+  Upgrade"; a test holds the two copies together). go's builds run with
+  umask `077`, and the binaries are made `0755`.
 - `sudo scripts/remote_alpha_upgrade_es.sh check --payload <dir> --commit <sha>`
   reads only. It prints a JSON report (schema
   `execution-substrate.remote-alpha.es-upgrade-summary.v2`) with the host's
@@ -8549,19 +8555,41 @@ Operator interface:
   and writes `provenance.json` there (schema
   `execution-substrate.remote-alpha.ags-upgrade-payload.v1`: the commit, the
   Go version, `vcs_modified: false`, each file's SHA-256 and the time). Go
-  gets only `PATH`, `HOME`, `GOPATH`, `GOMODCACHE`, `GOCACHE` and `TMPDIR` of
-  the caller's environment, with `GOTOOLCHAIN=local`, `CGO_ENABLED=0`,
-  `GOOS=linux`, `GOARCH=amd64`, `GOFLAGS=-mod=readonly`, `GOWORK=off`,
-  `GOENV=off` and `LC_ALL=C`, so no `GOFLAGS`, `GOPROXY`, `GOINSECURE` or
-  `GONOSUMDB` of the caller's shapes the build, no `go.work` file in a
-  folder above the clone does either (another account can write one in
-  `/tmp`, and its `godebug` and `replace` lines would change the binaries
-  while their build info still named a clean build of the commit), and
-  neither does the caller's go env file (`$HOME/.config/go/env`, which can
-  set `GOAMD64`, `GOEXPERIMENT`, `GOPROXY` and the like). Each binary's own
-  Go build info must name the commit, its package, `go1.26.5` and
-  `vcs.modified=false`, and carry exactly the build settings such a build
-  writes (below).
+  gets only `HOME`, `GOPATH`, `GOMODCACHE`, `GOCACHE` and `TMPDIR` of the
+  caller's environment, with `PATH=/usr/bin:/bin`, `GOTOOLCHAIN=local`,
+  `CGO_ENABLED=0`, `GOOS=linux`, `GOARCH=amd64`, `GOFLAGS=-mod=readonly`,
+  `GOWORK=off`, `GOENV=off` and `LC_ALL=C`, so no `GOFLAGS`, `GOPROXY`,
+  `GOINSECURE` or `GONOSUMDB` of the caller's shapes the build, no `go.work`
+  file in a folder above the clone does either (another account can write
+  one in `/tmp`, and its `godebug` and `replace` lines would change the
+  binaries while their build info still named a clean build of the commit),
+  and neither does the caller's go env file (`$HOME/.config/go/env`, which
+  can set `GOAMD64`, `GOEXPERIMENT`, `GOPROXY` and the like). `build` runs
+  `git` with `PATH=/usr/bin:/bin` too. Each binary's own Go build info must
+  name the commit, its package, `go1.26.5` and `vcs.modified=false`, and
+  carry exactly the build settings such a build writes (below).
+- Before go builds, `build` refuses unless only the builder and root can
+  change what go builds from. go reads the standard library and its tools
+  from `GOROOT`, takes a compiled package from `GOCACHE` after checking only
+  its size, reads modules from `GOMODCACHE` without hashing them again,
+  keeps the checksum database's state under `GOPATH`, runs `git` for the
+  VCS stamp, and works in the temporary folder, so another account that
+  could change any of them could change the binaries while their build info
+  still named a clean build of the commit. So the go program (checked
+  before it first runs), `GOROOT`, `GOCACHE` and `GOMODCACHE` as `go env`
+  names them, each `GOPATH` folder, `/usr/bin`, `/bin`, the `git` there and
+  the temporary folder (`TMPDIR`, or `/tmp`) must each be the builder's or
+  root's and writable by neither its group nor others, and so must every
+  folder from `/` down to each (a folder above one may be writable by
+  others when it has the sticky bit, as `/tmp` has, and so may the
+  temporary folder itself), and everything in `GOROOT`, `GOCACHE` and
+  `GOMODCACHE`, with no symbolic link there. A folder that does not exist
+  yet must be one that no other account can make first. go's builds run
+  with umask `077`, so that what they add to the caches stays the
+  builder's alone. The refusal names each path and the fix: `chmod -R go-w`
+  on the builder's own Go cache and module cache (a run under a loose umask
+  can leave entries its group can write), or new folders for `GOCACHE` and
+  `GOMODCACHE`.
 - Root then takes the clone and the payload (`chown -R root:root`,
   `chmod -R go-w`), in folders only root can change.
 - `sudo scripts/remote_alpha_upgrade_ags.sh check --payload <dir> --commit <sha>`
@@ -8608,7 +8636,8 @@ Whoever runs `build` is trusted with AGS itself. Root installs the binary
 that account's build made, and `check` and `apply` run the payload's
 `agsconfigcheck` as `ags`, which can read AGS's private signing key, as
 AGS itself can. The checks above guard against accidents and against other
-accounts (a `go.work` or go env file another account planted, a payload
+accounts (a `go.work` or go env file another account planted, a Go
+toolchain, Go cache or module cache another account can change, a payload
 another account can change, a build of another commit or of a modified
 checkout); they do not guard against the builder, who can make a payload
 that passes them. So build only as an account trusted with AGS and its
@@ -8767,7 +8796,8 @@ both changes and both verdicts and changing nothing, its two check folders
 in their places with their modes, nothing under `/run` that can run, and
 both removed; the checker run as a stand-in account for `ags` with no other
 groups, though the upgrade itself has one (`root` only; the job's root
-step runs it); `apply` installing the payload's bytes, moving the entry
+step runs it), and an `ags` account that is root refused by `check` and
+`apply` before the checker runs, with nothing changed; `apply` installing the payload's bytes, moving the entry
 with nothing else changed and the key order kept, AGS's own `config.Load`
 accepting the result, one restart, the backup and its records, and then
 `nothing to do`; only the binary, or only the config, written when the other
@@ -8803,13 +8833,27 @@ and its provenance, the go commands and the environment go gets, and each
 refusal (another Go, another commit, an untracked, ignored or changed file,
 build info that names another commit or a modified checkout or carries a
 `DefaultGODEBUG`, a failed build, a helper others can change, a payload
-folder inside the checkout or already there, a short commit); and holds the
-wrapper to the rotation's and starts it from a copied clone.
+folder inside the checkout or already there, a short commit, and the Go
+folders: a go program its group can write, which then never runs, or that
+is not a regular file, a Go cache others can write, also with the sticky
+bit, a module cache file its group can write and a module cache folder
+others can write with the sticky bit, a symbolic link in `GOROOT`,
+a link to the Go cache in a folder others can write and one to a Go cache
+others can write, a named pipe in the Go cache, a `GOPATH` folder its group
+can write, a Go cache another account could make first, and a temporary
+folder others can write); requires that `git` runs from `/usr/bin:/bin`
+when the caller's `PATH` holds a `git` that fails; refuses a Go cache,
+module cache or `GOROOT` of another account (`root` only; the job's root
+step runs it); and holds the wrapper to the rotation's and starts it from a
+copied clone. The checks of `/usr/bin`, `/bin` and `git` have no case:
+making one of them writable would change the host.
 `scripts/remote_alpha_upgrade_build_isolation_test.go` runs the AGS
-upgrade's and the ES upgrade's `build` with the real `go` from a clone with
-a `go.work` above it and a go env file in the caller's home, after showing
-that a plain `go build` there takes both, and requires binaries that carry
-neither.
+upgrade's and the ES upgrade's `build` with the real `go`, with Go folders
+of its own, from a clone with a `go.work` above it and a go env file in the
+caller's home, after showing that a plain `go build` there takes both, and
+requires binaries that carry neither, have mode `0755`, and left nothing in
+the Go cache that its group or others can write; and requires that the two
+upgrades carry the build inputs check word for word.
 
 ## Python In The Scripts
 
