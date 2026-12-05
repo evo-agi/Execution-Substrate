@@ -8649,7 +8649,9 @@ Operator interface:
   whatever the umask (a list of a file or folder itself is held to its
   group's mode bits, which are judged), and on macOS no entry may allow an
   account other than the builder and root a right that writes, and a list
-  that does not read as `acl_to_text` writes one is refused. A folder
+  that does not read as `acl_to_text` writes one (a word it does not write
+  for the entry's kind, inheritance or rights, an empty one too) is
+  refused. A folder
   that does not exist yet must be one that no other account can make first.
   The payload folder goes into a folder that only the builder and root can
   change, or one with the sticky bit, so that no other account can put

@@ -2066,6 +2066,10 @@ BUILD_CLONE_CONFIG = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n
 # what a folder holds.
 BUILD_ACL_WRITE_RIGHTS = frozenset(("write", "append", "add_file", "add_subdirectory", "delete", "delete_child",
                                     "writeattr", "writeextattr", "writesecurity", "chown"))
+# Every right acl_to_text writes: those that write, those that read or
+# look, and synchronize, which does neither.
+BUILD_ACL_RIGHTS = BUILD_ACL_WRITE_RIGHTS | frozenset(("read", "execute", "list", "search", "readattr", "readextattr",
+                                                       "readsecurity", "synchronize"))
 # The inheritance flags acl_to_text writes after allow or deny.
 BUILD_ACL_FLAGS = frozenset(("inherited", "file_inherit", "directory_inherit", "limit_inherit", "only_inherit"))
 BUILD_DARWIN_LIBC = {}
@@ -2107,8 +2111,9 @@ def darwin_acl_write_problem(text, builder):
     builder and root write, or None. A text that is not empty starts with
     the line acl_to_text writes first, !#acl 1, and each entry after it
     reads tag:uuid:name:id:allow|deny[,flags]:rights, the flags being how
-    the entry is inherited; it is read from its end, since a name may hold
-    a colon. What does not read so is refused. An entry for others to
+    the entry is inherited and the rights words of BUILD_ACL_RIGHTS; it is
+    read from its end, since a name may hold a colon. What does not read so
+    is refused, an unknown or empty rights word too. An entry for others to
     inherit counts as their own: what is made in the folder takes it."""
     lines = text.splitlines()
     if lines and lines[0] != "!#acl 1":
@@ -2118,9 +2123,10 @@ def darwin_acl_write_problem(text, builder):
             continue
         fields = line.split(":")
         kind = fields[-2].split(",") if len(fields) >= 6 else [""]
-        if kind[0] not in ("allow", "deny") or not set(kind[1:]) <= BUILD_ACL_FLAGS:
+        rights = set(fields[-1].split(","))
+        if kind[0] not in ("allow", "deny") or not set(kind[1:]) <= BUILD_ACL_FLAGS or not rights <= BUILD_ACL_RIGHTS:
             return f"its access control list holds an entry build cannot read ({line})"
-        if kind[0] != "allow" or not set(fields[-1].split(",")) & BUILD_ACL_WRITE_RIGHTS:
+        if kind[0] != "allow" or not rights & BUILD_ACL_WRITE_RIGHTS:
             continue
         if fields[0] == "user" and fields[-3] in ("0", str(builder)):
             continue
