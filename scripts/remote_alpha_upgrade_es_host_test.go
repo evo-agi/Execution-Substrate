@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -2136,10 +2137,9 @@ func TestRemoteAlphaUpgradeESBuildRefusals(t *testing.T) {
 
 // fakeGo stands in for the Go toolchain in the build tests: it reports
 // FAKE_GOVERSION, writes a small binary per package, and prints build info
-// with FAKE_REVISION and FAKE_MODIFIED.
-const fakeGo = `#!/usr/bin/env bash
-set -eu
-case "$1" in
+// with FAKE_REVISION and FAKE_MODIFIED. writeFakeGo writes it with those
+// values in it, since the build passes go only some of its environment.
+const fakeGo = `case "$1" in
   env) [[ "$2" == GOVERSION ]] && echo "$FAKE_GOVERSION" ;;
   build) out="$4"; printf 'binary of %s\n' "$5" > "$out" ;;
   version) printf '%s: go1.26.5\n\tbuild\tvcs.revision=%s\n\tbuild\tvcs.modified=%s\n' "$3" "$FAKE_REVISION" "$FAKE_MODIFIED" ;;
@@ -2148,7 +2148,8 @@ esac
 `
 
 // buildRepo makes a throwaway git repository holding the upgrade script at
-// its place in the tree, with one commit, and a fake go next to it.
+// its place in the tree, with one commit, and names the path of a fake go
+// next to it, which writeFakeGo writes.
 func buildRepo(t *testing.T) (repo, script, goBin, commit string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -2165,9 +2166,6 @@ func buildRepo(t *testing.T) (repo, script, goBin, commit string) {
 		t.Fatal(err)
 	}
 	goBin = filepath.Join(dir, "go")
-	if err := os.WriteFile(goBin, []byte(fakeGo), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	git := func(args ...string) string {
 		cmd := exec.Command("git", append([]string{"-C", repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"}, args...)...)
 		cmd.Dir = repo
@@ -2181,6 +2179,17 @@ func buildRepo(t *testing.T) (repo, script, goBin, commit string) {
 	git("add", ".")
 	git("commit", "-q", "-m", "fixture")
 	return repo, script, goBin, git("rev-parse", "HEAD")
+}
+
+// writeFakeGo writes the fake go at goBin with the FAKE_ values of env. It
+// records the environment it was started with in go-env next to it.
+func writeFakeGo(t *testing.T, goBin string, env map[string]string) {
+	t.Helper()
+	script := fmt.Sprintf("#!/usr/bin/env bash\nset -eu\nenv > %q\nexport FAKE_GOVERSION=%q FAKE_REVISION=%q FAKE_MODIFIED=%q\n%s",
+		filepath.Join(filepath.Dir(goBin), "go-env"), env["FAKE_GOVERSION"], env["FAKE_REVISION"], env["FAKE_MODIFIED"], fakeGo)
+	if err := os.WriteFile(goBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing.T) {
@@ -2220,13 +2229,13 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 			if tc.prepare != nil {
 				tc.prepare(repo)
 			}
+			writeFakeGo(t, goBin, env)
 			out := filepath.Join(t.TempDir(), "payload")
 			cmd := exec.Command("python3", "-I", script, "build", "--out", out, "--commit", commit, "--go", goBin)
 			cmd.Dir = t.TempDir()
-			cmd.Env = os.Environ()
-			for k, v := range env {
-				cmd.Env = append(cmd.Env, k+"="+v)
-			}
+			// The caller's settings do not shape the build.
+			cmd.Env = append(os.Environ(), "GOFLAGS=-mod=mod", "GOPROXY=http://proxy.invalid", "GOTOOLCHAIN=auto", "GOWORK=auto",
+				"CGO_ENABLED=1", "GOINSECURE=*", "GONOSUMDB=*", "LD_PRELOAD=/nonexistent.so")
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &stdout, &stderr
 			err := cmd.Run()
@@ -2246,6 +2255,34 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 					if sums[name] != sha256Hex([]byte("binary of "+pkg+"\n")) {
 						t.Errorf("%s sha256 %v", name, sums[name])
 					}
+				}
+				// go gets the fixed settings and only PATH, HOME, GOPATH,
+				// GOMODCACHE, GOCACHE and TMPDIR of the caller's, as the AGS
+				// upgrade's build passes them.
+				got := map[string]string{}
+				for _, line := range strings.Split(strings.TrimSpace(mustRead(t, filepath.Join(filepath.Dir(goBin), "go-env"))), "\n") {
+					key, value, _ := strings.Cut(line, "=")
+					got[key] = value
+				}
+				for key, want := range map[string]string{"GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": "amd64",
+					"GOFLAGS": "-mod=readonly", "GOWORK": "off", "LC_ALL": "C"} {
+					if got[key] != want {
+						t.Errorf("go got %s=%q, want %q", key, got[key], want)
+					}
+				}
+				allowed := map[string]bool{"PATH": true, "HOME": true, "GOPATH": true, "GOMODCACHE": true, "GOCACHE": true, "TMPDIR": true,
+					"GOTOOLCHAIN": true, "CGO_ENABLED": true, "GOOS": true, "GOARCH": true, "GOFLAGS": true, "GOWORK": true, "LC_ALL": true,
+					// bash and the fake go set these themselves.
+					"PWD": true, "SHLVL": true, "_": true, "OLDPWD": true}
+				var extra []string
+				for key := range got {
+					if !allowed[key] {
+						extra = append(extra, key)
+					}
+				}
+				sort.Strings(extra)
+				if len(extra) > 0 {
+					t.Errorf("go got the caller's %v", extra)
 				}
 				return
 			}

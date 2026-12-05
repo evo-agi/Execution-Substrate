@@ -2006,6 +2006,18 @@ def cmd_rollback(args):
         raise Refusal("ES and AGS do not all answer 200 after the rollback")
 
 
+# The environment the build passes to go: these from the caller's, and the
+# fixed settings below, as the AGS upgrade's build passes them. Nothing else,
+# so no GOFLAGS, GOPROXY, GOINSECURE or GONOSUMDB of the caller's shapes what
+# is built. GOWORK=off: without it go would also use a go.work file in any
+# folder above the clone, which another account can write in /tmp, and its
+# godebug and replace lines would change the binaries while their build info
+# still names a clean build of the commit.
+BUILD_ENV_KEPT = ("PATH", "HOME", "GOPATH", "GOMODCACHE", "GOCACHE", "TMPDIR")
+BUILD_ENV_FIXED = {"GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": "amd64",
+                   "GOFLAGS": "-mod=readonly", "GOWORK": "off", "LC_ALL": "C"}
+
+
 def cmd_build(args):
     """Build the payload from this checkout (unprivileged)."""
     repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -2015,12 +2027,8 @@ def cmd_build(args):
     if not valid_commit(args.commit):
         raise Refusal("the commit must be a full lower-case 40-character SHA-1")
     go = args.go
-    # GOWORK=off: without it go would also use a go.work file in any folder
-    # above the clone, which another account can write in /tmp, and its
-    # godebug and replace lines would change the binaries while their build
-    # info still names a clean build of the commit.
-    env = dict(os.environ, GOTOOLCHAIN="local", CGO_ENABLED="0", GOOS="linux", GOARCH="amd64", GOFLAGS="-mod=readonly",
-               GOWORK="off")
+    env = {key: os.environ[key] for key in BUILD_ENV_KEPT if key in os.environ}
+    env.update(BUILD_ENV_FIXED)
     version = run([go, "env", "GOVERSION"], env=env, check=True).stdout.strip()
     if version != SUPPORTED_GO_VERSION:
         raise Refusal(f"the build needs {SUPPORTED_GO_VERSION}, found {version}")

@@ -7899,12 +7899,16 @@ Operator interface:
   unprivileged, in a fresh clone checked out at `<sha>`. It requires Go
   `go1.26.5` (`/usr/local/go/bin/go` by default; `--go` names another), a
   clean checkout and an output folder outside it. It builds `es`,
-  `es-runtime-support` and `esconfigcheck` for linux/amd64 with
-  `CGO_ENABLED=0`, `GOTOOLCHAIN=local`, `-mod=readonly`, `GOWORK=off` (so no
-  `go.work` file in a folder above the clone, which another account can
-  write in `/tmp`, changes the binaries) and `-buildvcs=true`, checks that
-  each binary's build info names `<sha>` with `vcs.modified=false`, and
-  writes `provenance.json` with their SHA-256.
+  `es-runtime-support` and `esconfigcheck` with `-buildvcs=true`, checks
+  that each binary's build info names `<sha>` with `vcs.modified=false`, and
+  writes `provenance.json` with their SHA-256. Go gets only `PATH`, `HOME`,
+  `GOPATH`, `GOMODCACHE`, `GOCACHE` and `TMPDIR` of the caller's
+  environment, with `GOTOOLCHAIN=local`, `CGO_ENABLED=0`, `GOOS=linux`,
+  `GOARCH=amd64`, `GOFLAGS=-mod=readonly`, `GOWORK=off` and `LC_ALL=C`, as
+  for the AGS upgrade's build, so no `GOFLAGS`, `GOPROXY`, `GOINSECURE` or
+  `GONOSUMDB` of the caller's shapes the build, and no `go.work` file in a
+  folder above the clone, which another account can write in `/tmp`, does
+  either.
 - `sudo scripts/remote_alpha_upgrade_es.sh check --payload <dir> --commit <sha>`
   reads only. It prints a JSON report (schema
   `execution-substrate.remote-alpha.es-upgrade-summary.v2`) with the host's
