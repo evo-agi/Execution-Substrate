@@ -1172,6 +1172,10 @@ remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() {
     echo "remote alpha ES binary deployment refused: ${REPO_ROOT} is not a git clone with a commit to deploy" >&2
     return 1
   fi
+  # The staging record names this commit, the one handed to the build: HEAD
+  # is read once, since a second read after the build could name a commit
+  # other than the one built (S95-4 of the audit of PR 95).
+  REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_GIT_COMMIT="${commit}"
   python3 -I -B "${REPO_ROOT}/scripts/internal/remote_alpha_deploy_es_binaries_build.py" build \
     --out "${payload_dir}" --commit "${commit}" --go "${go_program}" "$@" >/dev/null
 }
@@ -1183,8 +1187,10 @@ remote_alpha_deploy_es_binaries_stage_make_local_upload_tree() {
   # failure itself, and the payload step's status is the function's. The
   # build writes both the payload and the deployment's scripts (--scripts),
   # all from its own clone of the commit; nothing is copied from this
-  # clone's worktree.
-  mkdir "${upload_dir}" || return 1
+  # clone's worktree. The upload folder is the payload folder's place,
+  # which the build refuses when its group or others may write it, so it is
+  # made 0700 whatever the caller's umask (S95-1 of the audit of PR 95).
+  mkdir -m 0700 "${upload_dir}" || return 1
   remote_alpha_deploy_es_binaries_stage_make_local_payload_tree "${upload_dir}/payload" --scripts
 }
 
@@ -1910,7 +1916,6 @@ remote_alpha_deploy_es_binaries_stage_main() {
     remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "local ES binary deployment upload tree was missing required staged files"
     return 1
   }
-  REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_GIT_COMMIT="$(remote_alpha_deploy_es_binaries_stage_git_commit)"
   local helper_paths=(
     "${local_upload_dir}/scripts/remote_alpha_deploy_es_binaries.sh"
     "${local_upload_dir}/scripts/internal/remote_alpha_deploy_es_binaries.sh"

@@ -91,7 +91,12 @@ if remote_alpha_deploy_es_binaries_stage_make_local_payload_tree %q; then echo "
 // output folder .out among them, even ones its group can write, and stays
 // as it was; a change to a tracked file, which would not be what is
 // staged, is refused; and neither the caller's git config, in HOME and in
-// the environment, nor its umask reaches the build.
+// the environment, nor its umask reaches the build. The test runs the
+// upload tree, the step stage_main runs, which makes the upload folder
+// itself: under umask 0002 it was 0775, and the build refused it as the
+// payload folder's place (S95-1 and F95-1 of the audits of PR 95). The
+// clone itself was made under the test's umask, with group and others'
+// write taken off, as the build requires of a clone's .git.
 func TestRemoteAlphaStageESBinariesPayloadIsBuiltFromTheCommitOfHEAD(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -125,11 +130,12 @@ func TestRemoteAlphaStageESBinariesPayloadIsBuiltFromTheCommitOfHEAD(t *testing.
 			deployBuildPython + " differs from the commit; commit or stash the changes; nothing was built"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := newBuildRepo(t, deployBuildPython)
+			r, _ := newDeployScriptsRepo(t)
 			r.fakeGo("go1.26.5", r.commit, "false")
 			tc.prepare(t, r)
 			before := treeListing(t, r.repo)
-			payload := filepath.Join(t.TempDir(), "payload")
+			upload := filepath.Join(t.TempDir(), "upload")
+			payload := filepath.Join(upload, "payload")
 			// The caller's git config, in HOME and in the environment, would
 			// check the files out with CRLF line ends, which the build's
 			// clone comparison refuses.
@@ -145,8 +151,8 @@ func TestRemoteAlphaStageESBinariesPayloadIsBuiltFromTheCommitOfHEAD(t *testing.
 			output, err := runSourcedESBinaryDeploymentHelper(t, env, fmt.Sprintf(`
 REPO_ROOT=%q
 umask 0002
-if remote_alpha_deploy_es_binaries_stage_make_local_payload_tree %q; then echo "payload built"; else echo "payload refused"; fi
-`, r.repo, payload))
+if remote_alpha_deploy_es_binaries_stage_make_local_upload_tree %q; then echo "payload built"; else echo "payload refused"; fi
+`, r.repo, upload))
 			if err != nil {
 				t.Fatalf("payload tree: %v\n%s", err, output)
 			}
@@ -166,6 +172,9 @@ if remote_alpha_deploy_es_binaries_stage_make_local_payload_tree %q; then echo "
 			}
 			if !strings.Contains(string(output), "payload built") {
 				t.Fatalf("payload tree refused:\n%s", output)
+			}
+			if info, err := os.Lstat(upload); err != nil || info.Mode().Perm() != 0o700 {
+				t.Fatalf("the upload folder under umask 0002: %v %v, want 0700", info, err)
 			}
 			var prov map[string]any
 			if err := json.Unmarshal([]byte(mustRead(t, filepath.Join(payload, "build-provenance.json"))), &prov); err != nil {
@@ -310,6 +319,7 @@ func TestRemoteAlphaStageESBinariesUploadTreeTakesTheScriptsFromTheBuildsClone(t
 				"GOCACHE="+filepath.Join(r.state, "gocache"), "GOMODCACHE="+filepath.Join(r.state, "gomodcache"), "GOPATH="+filepath.Join(r.state, "gopath"))
 			output, err := runSourcedESBinaryDeploymentHelper(t, env, fmt.Sprintf(`
 REPO_ROOT=%q
+umask 0002
 if remote_alpha_deploy_es_binaries_stage_make_local_upload_tree %q; then echo "tree assembled"; else echo "tree refused"; fi
 `, r.repo, upload))
 			if err != nil {
@@ -382,6 +392,55 @@ func TestRemoteAlphaDeployESBinariesBuildRefusesAnExistingScriptsFolder(t *testi
 	}
 	if _, err := os.Stat(filepath.Join(r.state, "go-env")); !os.IsNotExist(err) {
 		t.Fatalf("the build ran go: %v", err)
+	}
+	requireNoBuildRoot(t, r.tmp)
+}
+
+// S95-4 of the audit of PR 95: the stage step read HEAD for the build and
+// again after it for the staging record, so a HEAD that moved while go
+// built put another commit in the record than the one built. HEAD is now
+// read once, by the payload tree, and the record names the commit handed
+// to the build. Here go commits in the caller's clone when it first
+// builds, and the host refuses sudo, so the stage stops after the build
+// and writes its record.
+func TestRemoteAlphaESBinaryDeploymentStageRecordsTheCommitItBuilt(t *testing.T) {
+	r, _ := newDeployScriptsRepo(t)
+	r.fakeGo("go1.26.5", r.commit, "false")
+	built := r.commit
+	bin := filepath.Join(t.TempDir(), "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(t.TempDir(), "moved")
+	writeExecutable(t, bin, "go", fmt.Sprintf(`#!/bin/sh
+if [ "$1" = build ] && [ ! -e %[1]q ]; then
+  : > %[1]q
+  /usr/bin/git -C %[2]q -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false -c maintenance.auto=false -c gc.auto=0 commit -q --allow-empty -m moved || exit 1
+fi
+exec %[3]q "$@"
+`, moved, r.repo, filepath.Join(r.state, "go")))
+	sshLog := filepath.Join(t.TempDir(), "ssh.log")
+	writeExecutable(t, bin, "ssh", fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nexit 1\n", sshLog))
+	writeExecutable(t, bin, "scp", fmt.Sprintf("#!/bin/sh\nprintf 'scp %%s\\n' \"$*\" >> %q\nexit 0\n", sshLog))
+	outputDir := filepath.Join(t.TempDir(), "output")
+	env := envWithPath(bin, "TMPDIR="+r.tmp, "HOME="+t.TempDir(),
+		"GOCACHE="+filepath.Join(r.state, "gocache"), "GOMODCACHE="+filepath.Join(r.state, "gomodcache"), "GOPATH="+filepath.Join(r.state, "gopath"))
+	output, err := runSourcedESBinaryDeploymentHelper(t, env, fmt.Sprintf(`
+REPO_ROOT=%q
+remote_alpha_deploy_es_binaries_stage_main --ssh-target fake-target --run-id head-moved --output-dir %q
+`, r.repo, outputDir))
+	if err == nil {
+		t.Fatalf("the stage went ahead although the host refused sudo:\n%s", output)
+	}
+	if head := r.git("rev-parse", "HEAD"); head == built {
+		t.Fatalf("HEAD did not move while go built (the test did not run as meant):\n%s", output)
+	}
+	record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+	if record["failure_classification"] != "sudo_unavailable" {
+		t.Fatalf("the stage did not stop at sudo after the build: %v\n%s", record, output)
+	}
+	if record["git_commit"] != built || record["local_git_commit"] != built {
+		t.Fatalf("the staging record names %v and %v, want the commit built, %s", record["git_commit"], record["local_git_commit"], built)
 	}
 	requireNoBuildRoot(t, r.tmp)
 }
