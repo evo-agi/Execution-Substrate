@@ -8871,14 +8871,16 @@ refusal (another Go, another commit, an untracked, ignored or changed file,
 build info that names another commit or a modified checkout or carries a
 `DefaultGODEBUG`, a failed build, a helper others can change, a payload
 folder inside the checkout or already there, a short commit, and the Go
-folders: a go program its group can write, which then never runs, or that
-is not a regular file, a Go cache others can write, also with the sticky
-bit, a module cache file its group can write and a module cache folder
+folders: a go program its group can write, which then never runs, that
+is not a regular file, or that is named by a relative path, a Go cache
+others can write, also with the sticky bit, a Go cache folder and a Go
+cache file only others can write, a module cache file its group can write and a module cache folder
 others can write with the sticky bit, a symbolic link in `GOROOT`,
 a link to the Go cache in a folder others can write and one to a Go cache
 others can write, a named pipe in the Go cache, a `GOPATH` folder its group
 can write, a Go cache another account could make first, and a temporary
-folder others can write; and the clone: a changed file the index marks
+folder others can write, and a `go env` that names no folder, prints
+`null` or names one by a number; and the clone: a changed file the index marks
 `assume-unchanged`, a file a replace ref puts in the commit, a file whose
 executable bit differs, a missing file, an ignored file, a submodule, a
 change while go builds, a clone file its group can write, a `.git` that is
@@ -8891,13 +8893,19 @@ gets an empty `HOME` of the build's own, removed afterwards, the git
 settings above and go's folders by name, also when go's defaults under the
 caller's `HOME` name them, and that a payload folder may go into a folder
 with the sticky bit; refuses a Go cache,
-module cache or `GOROOT` of another account (`root` only; the job's root
-step runs it); and holds the wrapper to the rotation's and starts it from a
-copied clone. The checks of `/usr/bin`, `/bin` and `git` have no case:
-making one of them writable would change the host.
+module cache or `GOROOT` of another account, and a link another account
+owns to the Go cache or to the go program (`root` only; the job's root step
+runs it); and holds the wrapper to the rotation's and starts it from a
+copied clone. Making `/usr/bin`, `/bin` or `git` writable would change the
+host, so `TestAGSAndESUpgradesCheckThePathFoldersAndGit` runs both
+upgrades' check with `BUILD_PATH` pointed at folders of its own, and
+requires a folder there that its group or others can write, a `git` its
+group can write and a missing `git` refused.
 `scripts/remote_alpha_upgrade_build_isolation_test.go` runs the AGS
-upgrade's and the ES upgrade's `build` with the real `go`, with Go folders
-of its own, from a clone with a `go.work` above it, a go env file and a
+upgrade's and the ES upgrade's `build` with the real `go`, from a copy of
+the host's `GOROOT` that only the test's account can change (GitHub's
+runner keeps Go under folders others can write, which `build` refuses),
+with Go folders of its own, from a clone with a `go.work` above it, a go env file and a
 `core.fsmonitor` program in the caller's home and another `core.fsmonitor`
 program in the clone's `.git/config`, after showing that a plain `git
 status` from that home runs both programs and a plain `go build` there takes

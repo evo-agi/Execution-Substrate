@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"debug/buildinfo"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -372,5 +373,92 @@ func TestAGSAndESUpgradesCheckTheBuildInputsAlike(t *testing.T) {
 	}
 	if blocks[0] != blocks[1] {
 		t.Fatalf("the build inputs blocks of %s and %s differ", upgradeAGSPython, upgradeESPython)
+	}
+}
+
+// buildInputsProbe runs build_input_problems of the upgrade helper at
+// argv[1] with BUILD_PATH set to argv[2], for the folders of the JSON object
+// in argv[3], and prints the problems as JSON.
+const buildInputsProbe = `
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+m.BUILD_PATH = sys.argv[2]
+a = json.loads(sys.argv[3])
+print(json.dumps(m.build_input_problems(os.geteuid(), a["go_env"], a["tmpdir"], a["repo"], a["out"])))
+`
+
+// The build checks the folders of its PATH and the git there as it checks
+// the Go folders (re-check of the AGS upgrade, D93-3). Making /usr/bin, /bin
+// or git writable would change the host, so this test points the block's
+// BUILD_PATH at folders of its own (check 3 of the AGS upgrade, S93D-2).
+func TestAGSAndESUpgradesCheckThePathFoldersAndGit(t *testing.T) {
+	for _, script := range []string{upgradeAGSPython, upgradeESPython} {
+		t.Run(filepath.Base(script), func(t *testing.T) {
+			base := t.TempDir()
+			folder := func(name string) string {
+				path := filepath.Join(base, name)
+				if err := os.MkdirAll(path, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				return path
+			}
+			chmod := func(path string, mode os.FileMode) {
+				if err := os.Chmod(path, mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			args := map[string]any{
+				"go_env": map[string]string{"GOROOT": folder("goroot"), "GOCACHE": folder("gocache"), "GOMODCACHE": folder("gomodcache"), "GOPATH": folder("gopath")},
+				"tmpdir": folder("tmp"), "repo": filepath.Dir(folder("repo/.git")), "out": filepath.Join(base, "payload"),
+			}
+			bin, other := folder("bin"), folder("other")
+			git := filepath.Join(bin, "git")
+			if err := os.WriteFile(git, []byte("#!/bin/sh\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			chmod(git, 0o755)
+			chmod(base, 0o755)
+			raw, err := json.Marshal(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			problems := func() []string {
+				t.Helper()
+				cmd := exec.Command("python3", "-I", "-B", "-c", buildInputsProbe, repoPath(script), bin+":"+other, string(raw))
+				cmd.Dir = base
+				output, err := cmd.Output()
+				if err != nil {
+					t.Fatalf("%v: %s", err, output)
+				}
+				var got []string
+				if err := json.Unmarshal(output, &got); err != nil {
+					t.Fatalf("%v: %s", err, output)
+				}
+				return got
+			}
+			requireOne := func(want string) {
+				t.Helper()
+				if got := problems(); len(got) != 1 || got[0] != want {
+					t.Fatalf("problems %q, want only %q", got, want)
+				}
+			}
+			if got := problems(); len(got) != 0 {
+				t.Fatalf("folders only this account can change were refused: %q", got)
+			}
+			chmod(other, 0o775)
+			requireOne("PATH: " + other + " is writable by its group or others (0775)")
+			chmod(other, 0o757)
+			requireOne("PATH: " + other + " is writable by its group or others (0757)")
+			chmod(other, 0o755)
+			chmod(git, 0o775)
+			requireOne("git: " + git + " is writable by its group or others (0775)")
+			chmod(git, 0o755)
+			if err := os.Remove(git); err != nil {
+				t.Fatal(err)
+			}
+			requireOne("PATH: there is no git in " + bin + ":" + other)
+		})
 	}
 }
