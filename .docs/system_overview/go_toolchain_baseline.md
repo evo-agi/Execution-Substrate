@@ -164,10 +164,11 @@ Every `go test` of the gate that runs tests gives each test binary a time
 limit of 40 minutes instead of the default of 10 of `go test`: the slowest
 package, `execution-substrate/scripts`, takes up to 19 minutes on the current
 tree and once went past an earlier limit of 20 minutes. Comparable runs of one
-tree have differed by up to 30 percent, and once by 1.88 times from a stall of
-about 8 minutes inside one run. The limit assumes a runner 50 percent slower
-than the slowest run seen, with one such stall on top; `.github/ci/go_test_gate.py`
-names the runs and says when that holds. A test binary
+tree have differed by up to 1.49 times on a runner that was slower throughout,
+within 1 percent of the 1.5 times the limit assumes, and once by 1.88 times
+from a stall of about 8 minutes inside one run. The limit assumes a runner 50
+percent slower than the slowest run that ended, with one such stall on top;
+`.github/ci/go_test_gate.py` names the runs and says when that holds. A test binary
 that runs longer panics with the stacks of its goroutines inside the job's own
 limit of 165 minutes, so the log shows where it hung.
 `.github/ci/go_test_gate_selftest.py` checks these behaviors on every run before
