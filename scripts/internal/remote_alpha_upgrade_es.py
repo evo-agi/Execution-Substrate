@@ -1951,10 +1951,11 @@ def cmd_rollback(args):
 # --- go build info ---
 # Go build info, read from a binary without running it: the Go version, the
 # main package and the build settings, as `go version -m` prints them. The
-# AGS upgrade (scripts/internal/remote_alpha_upgrade_ags.py) and the ES
-# upgrade (scripts/internal/remote_alpha_upgrade_es.py) carry this block
-# word for word, and a test holds them together. It raises the carrier's
-# Refusal.
+# AGS upgrade (scripts/internal/remote_alpha_upgrade_ags.py), the ES upgrade
+# (scripts/internal/remote_alpha_upgrade_es.py) and the ES binary deployment's
+# build (scripts/internal/remote_alpha_deploy_es_binaries_build.py) carry this
+# block word for word, and a test holds them together. It raises the
+# carrier's Refusal.
 GO_BUILDINFO_MAGIC = b"\xff Go buildinf:"
 
 
