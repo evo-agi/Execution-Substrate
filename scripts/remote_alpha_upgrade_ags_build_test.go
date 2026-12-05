@@ -42,7 +42,10 @@ func init() {
 // FAKE_GO_STATE the build fails, saying what that file holds or else a
 // compile error; the build info also carries the lines of
 // extra-build-info there; with build-changes there, the build overwrites
-// the file it names. `go telemetry off` keeps the environment it ran with
+// the file it names; a line "<package> <main path>" of build-main there
+// gives that package's binary another main package path, and a line
+// "<package> <go version>" of build-goversion there another Go version in
+// its build info (go env GOVERSION still says FAKE_GOVERSION). `go telemetry off` keeps the environment it ran with
 // in go-env-telemetry there, or fails with telemetry-fails there. Each call
 // is logged to go-calls there, its environment to go-env, its umask to
 // go-umask and what its HOME holds to go-home.
@@ -116,7 +119,16 @@ func agsUpgradeFakeGo(args []string) int {
 		}
 		out, pkg := args[len(args)-2], args[len(args)-1]
 		extra, _ := os.ReadFile(filepath.Join(state, "extra-build-info"))
-		blob := goBinaryWithBuildInfo(os.Getenv("FAKE_GOVERSION"), "path\texecution-substrate/"+strings.TrimPrefix(pkg, "./")+"\n"+
+		mainPath, goVersion := "execution-substrate/"+strings.TrimPrefix(pkg, "./"), os.Getenv("FAKE_GOVERSION")
+		for file, value := range map[string]*string{"build-main": &mainPath, "build-goversion": &goVersion} {
+			data, _ := os.ReadFile(filepath.Join(state, file))
+			for _, line := range strings.Split(string(data), "\n") {
+				if name, other, ok := strings.Cut(line, " "); ok && name == pkg {
+					*value = other
+				}
+			}
+		}
+		blob := goBinaryWithBuildInfo(goVersion, "path\t"+mainPath+"\n"+
 			"mod\texecution-substrate\t(devel)\t\n"+
 			"build\t-buildmode=exe\nbuild\t-compiler=gc\nbuild\t-trimpath=true\nbuild\tCGO_ENABLED=0\nbuild\tGOARCH=amd64\nbuild\tGOOS=linux\n"+
 			"build\tGOAMD64=v1\n"+string(extra)+"build\tvcs=git\nbuild\tvcs.revision="+os.Getenv("FAKE_REVISION")+"\n"+

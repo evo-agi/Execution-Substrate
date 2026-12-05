@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 const deployBuildPython = "scripts/internal/remote_alpha_deploy_es_binaries_build.py"
@@ -97,6 +98,19 @@ func TestRemoteAlphaDeployESBinariesBuild(t *testing.T) {
 		}, says: "go build ./cmd/es failed: cmd/ags/main.go:1:1"},
 		{name: "build info names another commit", revision: strings.Repeat("c", 40), says: "es does not carry the commit as a clean build of ./cmd/es"},
 		{name: "build info says modified", modified: "true", says: "es does not carry the commit as a clean build of ./cmd/es"},
+		// Each part of the stamp on its own (F95-3 and S95-3 of the audits of
+		// PR 95): one binary whose build info names another package, or
+		// another Go than go env GOVERSION says.
+		{name: "build info names another package", prepare: func(t *testing.T, r *agsBuildRepo) {
+			if err := os.WriteFile(filepath.Join(r.state, "build-main"), []byte("./scripts/internal/egsconfigcheck execution-substrate/scripts/internal/agsconfigcheck\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, says: "egsconfigcheck does not carry the commit as a clean build of ./scripts/internal/egsconfigcheck"},
+		{name: "build info names another Go", prepare: func(t *testing.T, r *agsBuildRepo) {
+			if err := os.WriteFile(filepath.Join(r.state, "build-goversion"), []byte("./cmd/es-runtime-support go1.26.1\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, says: "es-runtime-support does not carry the commit as a clean build of ./cmd/es-runtime-support"},
 		{name: "build info carries a DefaultGODEBUG", prepare: func(t *testing.T, r *agsBuildRepo) {
 			if err := os.WriteFile(filepath.Join(r.state, "extra-build-info"), []byte("build\tDefaultGODEBUG=tlsrsakex=1\n"), 0o644); err != nil {
 				t.Fatal(err)
@@ -181,6 +195,26 @@ func TestRemoteAlphaDeployESBinariesBuild(t *testing.T) {
 			}
 			if prov["git_commit"] != r.commit || prov["go_version"] != "go1.26.5" || prov["dirty_worktree"] != false || prov["source_kind"] != "local_build" {
 				t.Fatalf("provenance %v", prov)
+			}
+			// The record's schema, its build commands, its empty status and
+			// its time, as the contract names them (F95-3 and S95-3).
+			wantCommands := []any{
+				"go build -trimpath -buildvcs=true -o payload/es ./cmd/es",
+				"go build -trimpath -buildvcs=true -o payload/es-runtime-support ./cmd/es-runtime-support",
+				"go build -trimpath -buildvcs=true -o payload/esconfigcheck ./scripts/internal/esconfigcheck",
+				"go build -trimpath -buildvcs=true -o payload/agsconfigcheck ./scripts/internal/agsconfigcheck",
+				"go build -trimpath -buildvcs=true -o payload/egsconfigcheck ./scripts/internal/egsconfigcheck",
+			}
+			if prov["schema"] != "execution-substrate.remote-alpha.es-binary-deployment-payload.v2" ||
+				fmt.Sprint(prov["build_commands"]) != fmt.Sprint(wantCommands) || fmt.Sprint(prov["git_status_short"]) != "[]" {
+				t.Fatalf("provenance %v", prov)
+			}
+			builtAt, err := time.Parse("2006-01-02T15:04:05Z", fmt.Sprint(prov["built_at"]))
+			if err != nil || time.Since(builtAt) < -time.Minute || time.Since(builtAt) > 10*time.Minute {
+				t.Fatalf("provenance built_at %v: %v", prov["built_at"], err)
+			}
+			if len(prov) != 9 {
+				t.Fatalf("provenance holds %d fields, want 9: %v", len(prov), prov)
 			}
 			sums := prov["sha256"].(map[string]any)
 			entries, err := os.ReadDir(out)
