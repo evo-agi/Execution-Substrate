@@ -396,31 +396,44 @@ func TestAGSAndESUpgradesRefuseAccessControlListsOthersCouldWriteThrough(t *test
 }
 
 // The macOS branch of the access control list check, run on any system
-// with the platform and the list text put in (S95-4 of check 5 of the AGS
-// upgrade; no other test reaches it on Linux): the build root may carry no
-// list at all, and a folder of the inputs no entry that lets another
-// account write.
+// with the platform and the list put in, as text and as bytes (S95-4 of
+// check 5 of the AGS upgrade; no other test reaches it on Linux): the build
+// root may carry no list at all, and a folder of the inputs no entry that
+// lets another account write, whether its text shows a right that writes
+// or its bytes hold a generic right that acl_to_text does not print (X93-1
+// of check 7).
 func TestAGSAndESUpgradesJudgeMacOSListsOnAnySystem(t *testing.T) {
 	const uuid = "ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C"
 	builders := "user:" + uuid + ":builder:501:allow,directory_inherit:write,append"
 	others := "group:" + uuid + ":everyone:12:allow:write,append"
-	texts := []string{"!#acl 1\n" + builders + "\n", "!#acl 1\n" + others + "\n", ""}
-	raw, err := json.Marshal(texts)
+	readOnly := "user:" + uuid + ":other:502:allow:read"
+	type list struct {
+		Text   string `json:"text"`
+		Rights uint32 `json:"rights"` // of the one entry in the list's bytes
+	}
+	lists := []list{{"!#acl 1\n" + builders + "\n", 0x26}, {"!#acl 1\n" + others + "\n", 0x24}, {"", 0},
+		{"!#acl 1\n" + readOnly + "\n", 0x2}, {"!#acl 1\n" + readOnly + "\n", 0x00800002}}
+	raw, err := json.Marshal(lists)
 	if err != nil {
 		t.Fatal(err)
 	}
 	const probe = `
+import struct
 m.sys.platform = "darwin"
 st = os.lstat(os.getcwd())
 answers = []
-for text in json.loads(sys.argv[2]):
-    m.darwin_acl_text = lambda path, text=text: text
+for entry in json.loads(sys.argv[2]):
+    ext = b"" if not entry["text"] else (struct.pack("=I16s16sII", 0x012CC16D, bytes(16), bytes(16), 1, 0) +
+                                         struct.pack("=16sII", bytes(16), 1, entry["rights"]))
+    m.darwin_acl = lambda path, entry=entry, ext=ext: (entry["text"], ext)
     answers.append([m.build_acl_problem("/p", st, 501, any_list=True) or "", m.build_acl_problem("/p", st, 501) or ""])
 print(json.dumps(answers))`
 	wants := [][2]string{
 		{"/p carries an access control list", ""},
 		{"/p carries an access control list", "/p: an entry of its access control list lets another account write (" + others + ")"},
 		{"", ""},
+		{"/p carries an access control list", ""},
+		{"/p carries an access control list", "/p: an entry of its access control list holds rights build cannot read (0x00800002)"},
 	}
 	for _, script := range []string{upgradeAGSPython, upgradeESPython} {
 		t.Run(filepath.Base(script), func(t *testing.T) {
@@ -431,7 +444,82 @@ print(json.dumps(answers))`
 			}
 			for i := range wants {
 				if got[i] != wants[i] {
-					t.Errorf("list %q: %q, want %q", texts[i], got[i], wants[i])
+					t.Errorf("list %+v: %q, want %q", lists[i], got[i], wants[i])
+				}
+			}
+		})
+	}
+}
+
+// macOSACLBytes is a macOS access control list as acl_copy_ext_native
+// writes it, in host order: the magic number, the owner's and the group's
+// guids, the entry count and the list's flags, then for each entry its
+// guid, its flags (1: allow) and rights.
+func macOSACLBytes(magic uint32, count int, rights ...uint32) []byte {
+	b := binary.NativeEndian.AppendUint32(nil, magic)
+	b = append(b, make([]byte, 32)...)
+	b = binary.NativeEndian.AppendUint32(b, uint32(count))
+	b = binary.NativeEndian.AppendUint32(b, 0)
+	for _, r := range rights {
+		b = append(b, make([]byte, 16)...)
+		b = binary.NativeEndian.AppendUint32(b, 1)
+		b = binary.NativeEndian.AppendUint32(b, r)
+	}
+	return b
+}
+
+// The macOS reader judges an entry's rights as bits as well as by their
+// text: acl_to_text does not print the generic rights the kernel honours,
+// and generic write and generic all grant every right that writes, so any
+// bit outside the 14 rights acl_to_text names is a list build cannot read,
+// and so are bytes not in the form acl_copy_ext_native writes (X93-1 of
+// check 7 of the AGS upgrade). The probe runs on every system: it reads
+// bytes only.
+func TestAGSAndESUpgradesReadMacOSAccessControlListBits(t *testing.T) {
+	const magic = 0x012CC16D
+	cannot := func(rights uint32) string {
+		return fmt.Sprintf("an entry of its access control list holds rights build cannot read (0x%08x)", rights)
+	}
+	cases := []struct {
+		name string
+		ext  []byte
+		want string
+	}{
+		{"no entry", macOSACLBytes(magic, 0), ""},
+		{"every named right", macOSACLBytes(magic, 1, 0x00103FFE), ""},
+		{"read and synchronize, then write", macOSACLBytes(magic, 2, 0x00100002, 0x4), ""},
+		{"read and generic write", macOSACLBytes(magic, 1, 0x00800002), cannot(0x00800002)},
+		{"read and generic all", macOSACLBytes(magic, 1, 0x00200002), cannot(0x00200002)},
+		{"generic read", macOSACLBytes(magic, 1, 0x01000000), cannot(0x01000000)},
+		{"generic execute", macOSACLBytes(magic, 1, 0x00400000), cannot(0x00400000)},
+		{"bit 0", macOSACLBytes(magic, 1, 0x1), cannot(0x1)},
+		{"bit 14", macOSACLBytes(magic, 1, 0x4000), cannot(0x4000)},
+		{"bit 31", macOSACLBytes(magic, 1, 0x80000002), cannot(0x80000002)},
+		{"a generic right in the second entry", macOSACLBytes(magic, 2, 0x2, 0x00800000), cannot(0x00800000)},
+		{"another magic number", macOSACLBytes(magic+1, 1, 0x2), "its access control list is not in the form build reads (68 bytes)"},
+		{"fewer entries than the count", macOSACLBytes(magic, 2, 0x2), "its access control list is not in the form build reads (68 bytes)"},
+		{"more entries than the count", macOSACLBytes(magic, 0, 0x00800000), "its access control list is not in the form build reads (68 bytes)"},
+		{"no room for the count", macOSACLBytes(magic, 0)[:40], "its access control list is not in the form build reads (40 bytes)"},
+	}
+	var hexes []string
+	for _, tc := range cases {
+		hexes = append(hexes, hex.EncodeToString(tc.ext))
+	}
+	raw, err := json.Marshal(hexes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const probe = `print(json.dumps([m.darwin_acl_bits_problem(bytes.fromhex(h)) or "" for h in json.loads(sys.argv[2])]))`
+	for _, script := range []string{upgradeAGSPython, upgradeESPython} {
+		t.Run(filepath.Base(script), func(t *testing.T) {
+			var got []string
+			upgradeProbe(t, script, probe, &got, nil, string(raw))
+			if len(got) != len(cases) {
+				t.Fatalf("got %d answers for %d lists", len(got), len(cases))
+			}
+			for i, tc := range cases {
+				if got[i] != tc.want {
+					t.Errorf("%s: %q, want %q", tc.name, got[i], tc.want)
 				}
 			}
 		})
@@ -540,8 +628,9 @@ print(json.dumps({
 // go's alone, with umask 077, waits 900 s at most, and then kills the whole
 // group, children too, and says so; an interrupt while it waits kills the
 // group too and reaches the caller (G02, the 11th decision of S95-4; W93-1
-// and S96-1 of check 6 of the AGS upgrade). The probe cuts the real wait to
-// 0.3 s, and go is a script that sleeps.
+// and S96-1 of check 6 of the AGS upgrade); go is reaped before go_build
+// returns (OX93-1 of check 7). The probe cuts the real wait to 0.3 s, and go
+// is a script that sleeps.
 func TestAGSAndESUpgradesRunGoBuildInItsOwnGroupAndKillTheGroup(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o755); err != nil {
@@ -553,6 +642,7 @@ func TestAGSAndESUpgradesRunGoBuildInItsOwnGroupAndKillTheGroup(t *testing.T) {
 	}
 	const probe = `
 calls = {"killpg": []}
+procs = []
 real_popen = m.subprocess.Popen
 class P(real_popen):
     def __init__(self, *args, **kwargs):
@@ -560,6 +650,7 @@ class P(real_popen):
         calls["umask"] = kwargs.get("umask")
         super().__init__(*args, **kwargs)
         calls["pid"] = self.pid
+        procs.append(self)
     def communicate(self, input=None, timeout=None):
         calls["timeout"] = timeout
         calls["leader"] = os.getpgid(self.pid) == self.pid
@@ -580,10 +671,12 @@ except m.Refusal as exc:
 except KeyboardInterrupt:
     out["interrupted"] = True
 out["calls"] = calls
+out["reaped"] = bool(procs) and procs[0].returncode is not None
 print(json.dumps(out))`
 	type result struct {
 		Raised      string `json:"raised"`
 		Interrupted bool   `json:"interrupted"`
+		Reaped      bool   `json:"reaped"`
 		Calls       struct {
 			Session bool     `json:"session"`
 			Umask   int      `json:"umask"`
@@ -606,6 +699,9 @@ print(json.dumps(out))`
 				}
 				if got.Calls.Timeout != 900 {
 					t.Errorf("the wait for go was %d s, want 900", got.Calls.Timeout)
+				}
+				if !got.Reaped {
+					t.Errorf("go_build returned before it reaped the go it killed")
 				}
 				if len(got.Calls.Killpg) != 1 || got.Calls.Killpg[0] != [2]int{got.Calls.Pid, 9} {
 					t.Errorf("killpg calls %v, want one of (%d, SIGKILL)", got.Calls.Killpg, got.Calls.Pid)
