@@ -146,7 +146,7 @@ func TestAGSAndESUpgradesReadMacOSAccessControlLists(t *testing.T) {
 	const uuid = "ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C"
 	writes := []string{"write", "append", "add_file", "add_subdirectory", "delete", "delete_child", "writeattr", "writeextattr", "writesecurity", "chown"}
 	cases := map[string]string{
-		"user:" + uuid + ":builder:501:allow:read,write,append,delete,file_inherit,directory_inherit":  "",
+		"user:" + uuid + ":builder:501:allow,file_inherit,directory_inherit:read,write,append,delete":  "",
 		"user:" + uuid + ":root:0:allow:write,chown":                                                   "",
 		"group:" + uuid + ":everyone:12:deny:delete":                                                   "",
 		"group:" + uuid + ":admin:80:allow:read,execute,readattr,readextattr,readsecurity,list,search": "",
@@ -154,11 +154,15 @@ func TestAGSAndESUpgradesReadMacOSAccessControlLists(t *testing.T) {
 		"user:" + uuid + ":other:502:allow:read":                                                       "",
 		"not an entry":                                                                                 "its access control list holds an entry build cannot read (not an entry)",
 		"user:" + uuid + ":other:502:maybe:write":                                                      "its access control list holds an entry build cannot read (user:" + uuid + ":other:502:maybe:write)",
+		"user:" + uuid + ":other:502:allow,inherited:read":                                             "",
+		"group:" + uuid + ":everyone:12:deny,only_inherit:delete":                                      "",
+		"user:" + uuid + ":other:502:allow,sideways:read":                                              "its access control list holds an entry build cannot read (user:" + uuid + ":other:502:allow,sideways:read)",
+		"user:" + uuid + ":builder:501:allow,directory_inherit:write,append":                           "",
 	}
 	for _, right := range writes {
 		entry := "user:" + uuid + ":other:502:allow:read," + right
 		cases[entry] = "an entry of its access control list lets another account write (" + entry + ")"
-		entry = "group:" + uuid + ":everyone:12:allow:" + right + ",directory_inherit"
+		entry = "group:" + uuid + ":everyone:12:allow,directory_inherit:" + right
 		cases[entry] = "an entry of its access control list lets another account write (" + entry + ")"
 	}
 	var texts []string
@@ -232,6 +236,13 @@ func macACL(t *testing.T, path, entry string) {
 	if out, err := exec.Command("/bin/chmod", "+a", entry, path).CombinedOutput(); err != nil {
 		t.Fatalf("chmod +a %q %s: %v %s", entry, path, err, out)
 	}
+	// An entry that denies delete would keep the test's cleanup from
+	// removing path, so the list goes first.
+	t.Cleanup(func() {
+		if out, err := exec.Command("/bin/chmod", "-N", path).CombinedOutput(); err != nil {
+			t.Errorf("chmod -N %s: %v %s", path, err, out)
+		}
+	})
 }
 
 // The build refuses an access control list through which an account other
@@ -297,7 +308,9 @@ func TestAGSAndESUpgradesRefuseAccessControlListsOthersCouldWriteThrough(t *test
 			{"an entry that lets everyone add to the temporary folder", func(t *testing.T, r *agsBuildRepo) string {
 				macACL(t, r.tmp, "everyone allow add_file,add_subdirectory")
 				return payload(t)
-			}, []string{"the temporary folder: %t/tmp: an entry of its access control list lets another account write (group:", ":everyone:12:allow:add_file,add_subdirectory)"}},
+				// acl_to_text names the folder rights add_file and
+				// add_subdirectory by the file rights of the same bits.
+			}, []string{"the temporary folder: %t/tmp: an entry of its access control list lets another account write (group:", ":everyone:12:allow:write,append)"}},
 			{"an entry that lets everyone write a file of GOROOT", func(t *testing.T, r *agsBuildRepo) string {
 				version := filepath.Join(r.state, "goroot", "VERSION")
 				if err := os.WriteFile(version, []byte("go1.26.5\n"), 0o644); err != nil {

@@ -2166,6 +2166,8 @@ BUILD_CLONE_CONFIG = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n
 # what a folder holds.
 BUILD_ACL_WRITE_RIGHTS = frozenset(("write", "append", "add_file", "add_subdirectory", "delete", "delete_child",
                                     "writeattr", "writeextattr", "writesecurity", "chown"))
+# The inheritance flags acl_to_text writes after allow or deny.
+BUILD_ACL_FLAGS = frozenset(("inherited", "file_inherit", "directory_inherit", "limit_inherit", "only_inherit"))
 BUILD_DARWIN_LIBC = {}
 
 
@@ -2203,14 +2205,17 @@ def darwin_acl_text(path):
 def darwin_acl_write_problem(text, builder):
     """Why the macOS access control list text lets an account other than
     builder and root write, or None. Each entry after the first line reads
-    tag:uuid:name:id:allow|deny:rights."""
+    tag:uuid:name:id:allow|deny[,flags]:rights, the flags being how the
+    entry is inherited. An entry for others to inherit counts as their own:
+    what is made in the folder takes it."""
     for line in text.splitlines()[1:]:
         if not line.strip():
             continue
         fields = line.split(":")
-        if len(fields) < 6 or fields[-2] not in ("allow", "deny"):
+        kind = fields[-2].split(",") if len(fields) >= 6 else [""]
+        if kind[0] not in ("allow", "deny") or not set(kind[1:]) <= BUILD_ACL_FLAGS:
             return f"its access control list holds an entry build cannot read ({line})"
-        if fields[-2] != "allow" or not set(fields[-1].split(",")) & BUILD_ACL_WRITE_RIGHTS:
+        if kind[0] != "allow" or not set(fields[-1].split(",")) & BUILD_ACL_WRITE_RIGHTS:
             continue
         if fields[0] == "user" and fields[3] in ("0", str(builder)):
             continue
