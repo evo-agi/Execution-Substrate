@@ -390,7 +390,7 @@ func TestAGSAndESUpgradesCheckTheBuildInputsAlike(t *testing.T) {
 		}
 		// The block names the files that carry it, and no other (N93-1 of
 		// check 5 of the AGS upgrade).
-		named := regexp.MustCompile(`scripts/[A-Za-z0-9_/]+\.py`).FindAllString(blocks[0], -1)
+		named := regexp.MustCompile(`scripts/[A-Za-z0-9_./-]+\.[A-Za-z]+`).FindAllString(blocks[0], -1)
 		sort.Strings(named)
 		named = slices.Compact(named)
 		carriers := slices.Sorted(slices.Values(sharedBuildBlockCarriers))

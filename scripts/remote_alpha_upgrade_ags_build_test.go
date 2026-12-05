@@ -783,6 +783,16 @@ func TestAGSUpgradeBuildRefuses(t *testing.T) {
 			}
 			return r.fakeGo("go1.26.5", r.commit, "false"), "", r.commit
 		}, "go build ./cmd/ags failed: verifying example.invalid/module07@v1.0.0: checksum mismatch"},
+		// Only the download lines go: a cause of go's own that starts with
+		// "go: " stays (OW93-1 and S96-1 of check 6 of the AGS upgrade).
+		{"the build fails with a go: line of go's own after downloads", func(r *agsBuildRepo) (string, string, string) {
+			said := "go: downloading example.invalid/a v1.0.0\ngo: downloading example.invalid/b v1.0.0\n" +
+				"go: updates to go.mod needed; to update it:\n\tgo mod tidy\n"
+			if err := os.WriteFile(filepath.Join(r.state, "build-fails"), []byte(said), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return r.fakeGo("go1.26.5", r.commit, "false"), "", r.commit
+		}, "go build ./cmd/ags failed: go: updates to go.mod needed; to update it:"},
 		{"go telemetry off fails", func(r *agsBuildRepo) (string, string, string) {
 			if err := os.WriteFile(filepath.Join(r.state, "telemetry-fails"), nil, 0o644); err != nil {
 				t.Fatal(err)

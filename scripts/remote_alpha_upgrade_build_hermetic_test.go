@@ -144,8 +144,10 @@ func TestAGSAndESUpgradesRefuseANestedDotGitInTheClone(t *testing.T) {
 // an entry for the builder or root are not; and a line it cannot read is a
 // problem too, as is a text without the header line acl_to_text writes.
 // The id is read from the end of an entry, since a name may hold a colon
-// (S95-2 of check 5 of the AGS upgrade). The probe runs on every system:
-// it reads text only.
+// (S95-2 of check 5 of the AGS upgrade), and a rights word acl_to_text does
+// not write, or an empty one, is an entry it cannot read, for a deny entry
+// too (W93-2 and S96-2 of check 6). The probe runs on every system: it reads
+// text only.
 func TestAGSAndESUpgradesReadMacOSAccessControlLists(t *testing.T) {
 	const uuid = "ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C"
 	writes := []string{"write", "append", "add_file", "add_subdirectory", "delete", "delete_child", "writeattr", "writeextattr", "writesecurity", "chown"}
@@ -168,6 +170,13 @@ func TestAGSAndESUpgradesReadMacOSAccessControlLists(t *testing.T) {
 		"user:" + uuid + ":a:0:b:502:allow:write":                                                                    "an entry of its access control list lets another account write (user:" + uuid + ":a:0:b:502:allow:write)",
 		"user:" + uuid + ":x:501::502:allow:write":                                                                   "an entry of its access control list lets another account write (user:" + uuid + ":x:501::502:allow:write)",
 		"user:" + uuid + ":build:er:501:allow:write":                                                                 "",
+		"user:" + uuid + ":other:502:allow:read,execute,list,search,readattr,readextattr,readsecurity,synchronize":   "",
+		"user:" + uuid + ":other:502:allow:frobnicate":                                                               "its access control list holds an entry build cannot read (user:" + uuid + ":other:502:allow:frobnicate)",
+		"user:" + uuid + ":other:502:allow:read,frobnicate":                                                          "its access control list holds an entry build cannot read (user:" + uuid + ":other:502:allow:read,frobnicate)",
+		"user:" + uuid + ":builder:501:allow:frobnicate":                                                             "its access control list holds an entry build cannot read (user:" + uuid + ":builder:501:allow:frobnicate)",
+		"group:" + uuid + ":everyone:12:deny:frobnicate":                                                             "its access control list holds an entry build cannot read (group:" + uuid + ":everyone:12:deny:frobnicate)",
+		"user:" + uuid + ":other:502:allow:":                                                                         "its access control list holds an entry build cannot read (user:" + uuid + ":other:502:allow:)",
+		"user:" + uuid + ":other:502:allow:read,,write":                                                              "its access control list holds an entry build cannot read (user:" + uuid + ":other:502:allow:read,,write)",
 	}
 	for _, right := range writes {
 		entry := "user:" + uuid + ":other:502:allow:read," + right
@@ -524,6 +533,95 @@ print(json.dumps({
 				t.Errorf("a link into a folder others can write: %q", got.Link)
 			}
 		})
+	}
+}
+
+// go_build starts go in a session of its own, so that its process group is
+// go's alone, with umask 077, waits 900 s at most, and then kills the whole
+// group, children too, and says so; an interrupt while it waits kills the
+// group too and reaches the caller (G02, the 11th decision of S95-4; W93-1
+// and S96-1 of check 6 of the AGS upgrade). The probe cuts the real wait to
+// 0.3 s, and go is a script that sleeps.
+func TestAGSAndESUpgradesRunGoBuildInItsOwnGroupAndKillTheGroup(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	goBin := filepath.Join(dir, "go")
+	if err := os.WriteFile(goBin, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const probe = `
+calls = {"killpg": []}
+real_popen = m.subprocess.Popen
+class P(real_popen):
+    def __init__(self, *args, **kwargs):
+        calls["session"] = kwargs.get("start_new_session")
+        calls["umask"] = kwargs.get("umask")
+        super().__init__(*args, **kwargs)
+        calls["pid"] = self.pid
+    def communicate(self, input=None, timeout=None):
+        calls["timeout"] = timeout
+        calls["leader"] = os.getpgid(self.pid) == self.pid
+        if sys.argv[3] == "interrupt":
+            raise KeyboardInterrupt()
+        return super().communicate(input, 0.3)
+m.subprocess.Popen = P
+real_killpg = m.os.killpg
+def killpg(pid, sig):
+    calls["killpg"].append([pid, int(sig)])
+    return real_killpg(pid, sig)
+m.os.killpg = killpg
+out = {"raised": "", "interrupted": False}
+try:
+    m.go_build(sys.argv[2], dict(os.environ), os.getcwd(), os.path.join(os.getcwd(), "out"), "./cmd/ags")
+except m.Refusal as exc:
+    out["raised"] = str(exc)
+except KeyboardInterrupt:
+    out["interrupted"] = True
+out["calls"] = calls
+print(json.dumps(out))`
+	type result struct {
+		Raised      string `json:"raised"`
+		Interrupted bool   `json:"interrupted"`
+		Calls       struct {
+			Session bool     `json:"session"`
+			Umask   int      `json:"umask"`
+			Timeout int      `json:"timeout"`
+			Leader  bool     `json:"leader"`
+			Pid     int      `json:"pid"`
+			Killpg  [][2]int `json:"killpg"`
+		} `json:"calls"`
+	}
+	for _, script := range []string{upgradeAGSPython, upgradeESPython} {
+		for _, how := range []string{"limit", "interrupt"} {
+			t.Run(filepath.Base(script)+"/"+how, func(t *testing.T) {
+				var got result
+				upgradeProbe(t, script, probe, &got, nil, goBin, how)
+				if !got.Calls.Session || !got.Calls.Leader {
+					t.Errorf("go did not run in a session of its own: session %v, leader %v", got.Calls.Session, got.Calls.Leader)
+				}
+				if got.Calls.Umask != 0o077 {
+					t.Errorf("go ran with umask %o, want 077", got.Calls.Umask)
+				}
+				if got.Calls.Timeout != 900 {
+					t.Errorf("the wait for go was %d s, want 900", got.Calls.Timeout)
+				}
+				if len(got.Calls.Killpg) != 1 || got.Calls.Killpg[0] != [2]int{got.Calls.Pid, 9} {
+					t.Errorf("killpg calls %v, want one of (%d, SIGKILL)", got.Calls.Killpg, got.Calls.Pid)
+				}
+				switch how {
+				case "limit":
+					if got.Raised != "go build ./cmd/ags did not finish within 900 s" {
+						t.Errorf("refusal %q, want that go did not finish within 900 s", got.Raised)
+					}
+				case "interrupt":
+					if !got.Interrupted || got.Raised != "" {
+						t.Errorf("an interrupt while waiting for go: reached the caller %v, refusal %q", got.Interrupted, got.Raised)
+					}
+				}
+			})
+		}
 	}
 }
 
