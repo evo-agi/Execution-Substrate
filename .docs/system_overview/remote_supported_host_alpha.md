@@ -7900,9 +7900,11 @@ Operator interface:
   `go1.26.5` (`/usr/local/go/bin/go` by default; `--go` names another), a
   clean checkout and an output folder outside it. It builds `es`,
   `es-runtime-support` and `esconfigcheck` for linux/amd64 with
-  `CGO_ENABLED=0`, `GOTOOLCHAIN=local`, `-mod=readonly` and
-  `-buildvcs=true`, checks that each binary's build info names `<sha>` with
-  `vcs.modified=false`, and writes `provenance.json` with their SHA-256.
+  `CGO_ENABLED=0`, `GOTOOLCHAIN=local`, `-mod=readonly`, `GOWORK=off` (so no
+  `go.work` file in a folder above the clone, which another account can
+  write in `/tmp`, changes the binaries) and `-buildvcs=true`, checks that
+  each binary's build info names `<sha>` with `vcs.modified=false`, and
+  writes `provenance.json` with their SHA-256.
 - `sudo scripts/remote_alpha_upgrade_es.sh check --payload <dir> --commit <sha>`
   reads only. It prints a JSON report (schema
   `execution-substrate.remote-alpha.es-upgrade-summary.v2`) with the host's
@@ -8545,10 +8547,14 @@ Operator interface:
   Go version, `vcs_modified: false`, each file's SHA-256 and the time). Go
   gets only `PATH`, `HOME`, `GOPATH`, `GOMODCACHE`, `GOCACHE` and `TMPDIR` of
   the caller's environment, with `GOTOOLCHAIN=local`, `CGO_ENABLED=0`,
-  `GOOS=linux`, `GOARCH=amd64`, `GOFLAGS=-mod=readonly` and `LC_ALL=C`, so no
-  `GOFLAGS`, `GOPROXY`, `GOINSECURE` or `GONOSUMDB` of the caller's shapes
-  the build. Each binary's own Go build info must name the commit, its
-  package, `go1.26.5` and `vcs.modified=false`.
+  `GOOS=linux`, `GOARCH=amd64`, `GOFLAGS=-mod=readonly`, `GOWORK=off` and
+  `LC_ALL=C`, so no `GOFLAGS`, `GOPROXY`, `GOINSECURE` or `GONOSUMDB` of the
+  caller's shapes the build, and no `go.work` file in a folder above the
+  clone does either (another account can write one in `/tmp`, and its
+  `godebug` and `replace` lines would change the binaries while their build
+  info still named a clean build of the commit). Each binary's own Go build
+  info must name the commit, its package, `go1.26.5` and
+  `vcs.modified=false`.
 - Root then takes the clone and the payload (`chown -R root:root`,
   `chmod -R go-w`), in folders only root can change.
 - `sudo scripts/remote_alpha_upgrade_ags.sh check --payload <dir> --commit <sha>`
@@ -8586,11 +8592,13 @@ together), must name a clean `go1.26.5` build of
 The payload's `agsconfigcheck` calls AGS's own `config.Load` and nothing
 else (a test keeps it that thin). `check` and `apply` run it on the config
 `apply` would write and on the live `ags.json` as AGS's account (`ags`, with
-no other groups), never as root, so no code of the payload runs as root: the
-checker (`0750`) and the config it judges (`0640`), both root:ags, go into a
-new root:ags `0750` folder under `/run`, a memory file system on the box,
-which is removed at once. `ags.json` holds AGS's private signing key, so the
-backup holds the only copy written to disk. `check` and `apply` refuse when
+no other groups), never as root, so no code of the payload runs as root.
+Each goes into a new root:ags `0750` folder, removed at once: the config it
+judges (`0640` root:ags) under `/run`, a memory file system on the box, and
+the checker (`0750` root:ags) under `/usr/local/lib/execution-substrate`, on
+the file system AGS itself runs from, since `/run` may not allow running
+programs (Ubuntu mounts it `noexec`). `ags.json` holds AGS's private signing
+key, so the backup holds the only copy written to disk. `check` and `apply` refuse when
 the payload's AGS would refuse the config `apply` would write.
 
 `ags.json` is read as strictly as the rotation reads the configs (a key that

@@ -2015,7 +2015,12 @@ def cmd_build(args):
     if not valid_commit(args.commit):
         raise Refusal("the commit must be a full lower-case 40-character SHA-1")
     go = args.go
-    env = dict(os.environ, GOTOOLCHAIN="local", CGO_ENABLED="0", GOOS="linux", GOARCH="amd64", GOFLAGS="-mod=readonly")
+    # GOWORK=off: without it go would also use a go.work file in any folder
+    # above the clone, which another account can write in /tmp, and its
+    # godebug and replace lines would change the binaries while their build
+    # info still names a clean build of the commit.
+    env = dict(os.environ, GOTOOLCHAIN="local", CGO_ENABLED="0", GOOS="linux", GOARCH="amd64", GOFLAGS="-mod=readonly",
+               GOWORK="off")
     version = run([go, "env", "GOVERSION"], env=env, check=True).stdout.strip()
     if version != SUPPORTED_GO_VERSION:
         raise Refusal(f"the build needs {SUPPORTED_GO_VERSION}, found {version}")

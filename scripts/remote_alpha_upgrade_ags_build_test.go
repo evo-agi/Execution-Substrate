@@ -156,7 +156,7 @@ func TestAGSUpgradeBuildMakesAPayloadFromACleanCheckout(t *testing.T) {
 	goBin := r.fakeGo("go1.26.5", r.commit, "false")
 	out := filepath.Join(t.TempDir(), "payload")
 	// The caller's settings do not shape the build.
-	_, stderr, code := r.build(goBin, out, r.commit, "GOFLAGS=-mod=mod", "GOPROXY=http://proxy.invalid", "GOTOOLCHAIN=auto",
+	_, stderr, code := r.build(goBin, out, r.commit, "GOFLAGS=-mod=mod", "GOPROXY=http://proxy.invalid", "GOTOOLCHAIN=auto", "GOWORK=auto",
 		"CGO_ENABLED=1", "GOINSECURE=*", "GONOSUMDB=*", "LD_PRELOAD=/nonexistent.so")
 	if code != 0 {
 		t.Fatalf("build: exit %d\n%s", code, stderr)
@@ -203,20 +203,21 @@ func TestAGSUpgradeBuildMakesAPayloadFromACleanCheckout(t *testing.T) {
 		}
 	}
 	// go gets the fixed settings and only PATH, HOME, GOPATH, GOMODCACHE,
-	// GOCACHE and TMPDIR of the caller's.
+	// GOCACHE and TMPDIR of the caller's. GOWORK=off keeps a go.work file
+	// above the clone out (TestAGSUpgradeBuildIgnoresAGoWorkAbove).
 	got := map[string]string{}
 	for _, line := range strings.Split(strings.TrimSpace(mustRead(t, filepath.Join(r.state, "go-env"))), "\n") {
 		key, value, _ := strings.Cut(line, "=")
 		got[key] = value
 	}
 	for key, want := range map[string]string{"GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": "amd64",
-		"GOFLAGS": "-mod=readonly", "LC_ALL": "C"} {
+		"GOFLAGS": "-mod=readonly", "GOWORK": "off", "LC_ALL": "C"} {
 		if got[key] != want {
 			t.Errorf("go got %s=%q, want %q", key, got[key], want)
 		}
 	}
 	allowed := map[string]bool{"PATH": true, "HOME": true, "GOPATH": true, "GOMODCACHE": true, "GOCACHE": true, "TMPDIR": true,
-		"GOTOOLCHAIN": true, "CGO_ENABLED": true, "GOOS": true, "GOARCH": true, "GOFLAGS": true, "LC_ALL": true,
+		"GOTOOLCHAIN": true, "CGO_ENABLED": true, "GOOS": true, "GOARCH": true, "GOFLAGS": true, "GOWORK": true, "LC_ALL": true,
 		// bash sets these itself.
 		"PWD": true, "SHLVL": true, "_": true, "OLDPWD": true}
 	var extra []string

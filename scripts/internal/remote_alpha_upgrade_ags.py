@@ -100,6 +100,9 @@ UNIT = "ags"
 # Where check and apply put the verified agsconfigcheck and the config it
 # judges: a new root-only folder under /run, removed at once.
 CHECK_PARENT = "/run"
+# The checker itself runs from the file system AGS runs from: /run may not
+# allow running programs (Ubuntu mounts it noexec).
+CHECKER_PARENT = os.path.dirname(BINARY_DIR)
 CHECK_PREFIX = "execution-substrate-ags-upgrade-check."
 HEALTH_WAIT_SECONDS = 60
 SYSTEMCTL = "/usr/bin/systemctl"
@@ -989,41 +992,52 @@ def checker_account():
     return uid, group_id(CONFIG_GROUP)
 
 
+def new_check_folder(parent, gid, folders):
+    """Make a new root:ags 0750 folder under parent for one config check,
+    noting it in folders before anything else can fail."""
+    folder = os.path.join(host(parent), CHECK_PREFIX + secrets.token_hex(8))
+    os.mkdir(folder, 0o700)
+    folders.append(folder)
+    dir_fd = open_dir(folder)
+    try:
+        if os.geteuid() == 0:
+            os.fchown(dir_fd, root_uid(), gid)
+        os.fchmod(dir_fd, 0o750)
+    finally:
+        os.close(dir_fd)
+    return folder
+
+
 def config_checks(checker_blob, candidate, live_path):
     """The payload's agsconfigcheck's verdicts on the config apply would
     write and on the live ags.json: {"candidate": (accepted, text), "live":
     (accepted, text)}. The checker runs as AGS's account with no other
     groups, as AGS itself will: it reads each config through the group ags,
-    as AGS does, and can write nothing here. The checker (0750) and the
-    candidate (0640), both root:ags, go into a new root:ags 0750 folder
-    under /run, a memory file system on the box, which is removed at once:
-    the candidate holds AGS's private key."""
+    as AGS does, and can write nothing here. Each goes into a new root:ags
+    0750 folder, removed at once: the candidate (0640 root:ags), which holds
+    AGS's private key, under /run, a memory file system; the checker (0750
+    root:ags) under /usr/local/lib/execution-substrate, on the file system
+    AGS itself runs from, since /run may not allow running programs."""
     account = checker_account()
     gid = group_id(CONFIG_GROUP)
-    parent = host(CHECK_PARENT)
-    folder = os.path.join(parent, CHECK_PREFIX + secrets.token_hex(8))
-    os.mkdir(folder, 0o700)
+    folders = []
     try:
-        dir_fd = open_dir(folder)
-        try:
-            if os.geteuid() == 0:
-                os.fchown(dir_fd, root_uid(), gid)
-            os.fchmod(dir_fd, 0o750)
-        finally:
-            os.close(dir_fd)
-        checker = os.path.join(folder, "agsconfigcheck")
+        checker = os.path.join(new_check_folder(CHECKER_PARENT, gid, folders), "agsconfigcheck")
         write_new_file(checker, checker_blob, 0o750, gid)
-        config = os.path.join(folder, "ags.json")
+        config = os.path.join(new_check_folder(CHECK_PARENT, gid, folders), "ags.json")
         write_new_file(config, candidate, 0o640, gid)
         test_point("config-check-written")
         verdicts = {}
         for key, path in (("candidate", config), ("live", host(live_path))):
             proc = run([checker, path], timeout=30, account=account)
             text = (proc.stdout + proc.stderr).decode(errors="replace").strip()
-            verdicts[key] = (proc.returncode == 0, text.replace(folder, "<check folder>"))
+            for folder in folders:
+                text = text.replace(folder, "<check folder>")
+            verdicts[key] = (proc.returncode == 0, text)
         return verdicts
     finally:
-        shutil.rmtree(folder, ignore_errors=True)
+        for folder in folders:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 # Inspection.
@@ -1882,10 +1896,14 @@ def cmd_rollback(args):
 
 # The environment the build passes to go: these from the caller's, and the
 # fixed settings below. Nothing else, so no GOFLAGS, GOPROXY, GOINSECURE or
-# GONOSUMDB of the caller's shapes what is built.
+# GONOSUMDB of the caller's shapes what is built. GOWORK=off: without it go
+# would also use a go.work file in any folder above the clone, which another
+# account can write in /tmp, and its godebug and replace lines would change
+# the binaries while their build info still names a clean build of the
+# commit.
 BUILD_ENV_KEPT = ("PATH", "HOME", "GOPATH", "GOMODCACHE", "GOCACHE", "TMPDIR")
 BUILD_ENV_FIXED = {"GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": "amd64",
-                   "GOFLAGS": "-mod=readonly", "LC_ALL": "C"}
+                   "GOFLAGS": "-mod=readonly", "GOWORK": "off", "LC_ALL": "C"}
 
 
 def cmd_build(args):

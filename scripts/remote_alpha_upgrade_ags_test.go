@@ -577,13 +577,97 @@ func TestAGSUpgradeCheckReportsEveryChangeAndChangesNothing(t *testing.T) {
 	if strings.Contains(fmt.Sprint(verdicts), h.root) {
 		t.Errorf("a verdict names the check folder: %v", verdicts)
 	}
-	// The folder the checker ran in is gone.
+	// The folders the checker and the config it judged were in are gone.
 	entries, err := os.ReadDir(h.path("run"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(entries) != 0 {
 		t.Errorf("check left %v in /run", entries)
+	}
+	if entries, err = os.ReadDir(h.path("usr/local/lib/execution-substrate")); err != nil || len(entries) != 1 {
+		t.Errorf("check left %v in /usr/local/lib/execution-substrate (%v)", entries, err)
+	}
+}
+
+// The checker runs from a folder under /usr/local/lib/execution-substrate,
+// on the file system AGS runs from, and /run holds only the config it
+// judges, which holds AGS's private key and needs a memory file system: /run
+// may not allow running programs (Ubuntu mounts it noexec), and a checker
+// there could not run, so check and apply would refuse every host (red-team
+// 01 of the AGS upgrade, RT93-2).
+func TestAGSUpgradeRunsTheCheckerOutsideRun(t *testing.T) {
+	h := newAGSHost(t, buildConfigCheck(t, "agsconfigcheck"))
+	marker := filepath.Join(h.state, "paused")
+	h.env = append(h.env, "AGS_UPGRADE_TEST_PAUSE_AT=config-check-written", "AGS_UPGRADE_TEST_PAUSE_MARKER="+marker)
+	cmd := h.command("check", "--payload", h.payload, "--commit", agsUpgradeCommit)
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if _, err := os.Lstat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			t.Fatalf("check did not reach config-check-written:\n%s", out.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for _, tc := range []struct {
+		parent, name string
+		mode         os.FileMode
+	}{
+		{"usr/local/lib/execution-substrate", "agsconfigcheck", 0o750},
+		{"run", "ags.json", 0o640},
+	} {
+		folders, err := filepath.Glob(h.path(tc.parent + "/execution-substrate-ags-upgrade-check.*"))
+		if err != nil || len(folders) != 1 {
+			t.Errorf("/%s holds the check folders %v (%v), want one", tc.parent, folders, err)
+			continue
+		}
+		if mode := fileMode(t, folders[0]).Perm(); mode != 0o750 {
+			t.Errorf("%s has mode %v, want 0750", folders[0], mode)
+		}
+		entries, err := os.ReadDir(folders[0])
+		if err != nil || len(entries) != 1 || entries[0].Name() != tc.name {
+			t.Errorf("%s holds %v (%v), want only %s", folders[0], entries, err, tc.name)
+			continue
+		}
+		if mode := fileMode(t, filepath.Join(folders[0], tc.name)); mode != tc.mode {
+			t.Errorf("%s/%s has mode %v, want %v", folders[0], tc.name, mode, tc.mode)
+		}
+	}
+	// Nothing under /run can be run.
+	if err := filepath.WalkDir(h.path("run"), func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
+			t.Errorf("%s under /run can be run (%v)", path, info.Mode().Perm())
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil || !strings.Contains(out.String(), `"result": "ready"`) {
+		t.Fatalf("check paused at config-check-written: %v\n%s", err, out.String())
+	}
+	for _, parent := range []string{"run", "usr/local/lib/execution-substrate"} {
+		if folders, _ := filepath.Glob(h.path(parent + "/execution-substrate-ags-upgrade-check.*")); len(folders) != 0 {
+			t.Errorf("check left %v", folders)
+		}
 	}
 }
 
