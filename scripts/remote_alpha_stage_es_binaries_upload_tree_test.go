@@ -138,7 +138,10 @@ func TestRemoteAlphaStageESBinariesPayloadIsBuiltFromTheCommitOfHEAD(t *testing.
 			if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte("[core]\n\tautocrlf = true\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
+			// Go folders of the fixture's own, as its build runs get, so that
+			// a module download cache of the caller's is no seed here.
 			env := envWithPath(r.state, "TMPDIR="+r.tmp, "HOME="+home,
+				"GOCACHE="+filepath.Join(r.state, "gocache"), "GOMODCACHE="+filepath.Join(r.state, "gomodcache"), "GOPATH="+filepath.Join(r.state, "gopath"),
 				"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=core.autocrlf", "GIT_CONFIG_VALUE_0=true")
 			output, err := runSourcedESBinaryDeploymentHelper(t, env, fmt.Sprintf(`
 REPO_ROOT=%q
