@@ -2000,8 +2000,10 @@ def build_settings_problem(blob, what):
 # Linux no folder may carry a default ACL, which what is made in it takes
 # whatever the umask (an ACL of a file or folder itself is held to its
 # group's mode bits, which are judged), and on macOS no entry may let an
-# account other than the builder and root write. A folder that does not
-# exist yet must be one that no other account can make first.
+# account other than the builder and root write, judged from the list's
+# text and from its rights bits, since acl_to_text does not print the
+# generic rights the kernel honours. A folder that does not exist yet must
+# be one that no other account can make first.
 # The rest is the system: git's own programs where git is installed (git
 # --exec-path), the shared libraries and the dynamic loader, which build
 # does not judge.
@@ -2066,24 +2068,41 @@ BUILD_CLONE_CONFIG = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n
 # what a folder holds.
 BUILD_ACL_WRITE_RIGHTS = frozenset(("write", "append", "add_file", "add_subdirectory", "delete", "delete_child",
                                     "writeattr", "writeextattr", "writesecurity", "chown"))
-# Every right acl_to_text writes: those that write, those that read or
-# look, and synchronize, which does neither.
+# Every rights word acl_to_text writes, those that write, those that read
+# or look, and synchronize, which does neither; and list, search, add_file
+# and add_subdirectory, older names of the bits it writes as read, execute,
+# write and append.
 BUILD_ACL_RIGHTS = BUILD_ACL_WRITE_RIGHTS | frozenset(("read", "execute", "list", "search", "readattr", "readextattr",
                                                        "readsecurity", "synchronize"))
+# The rights bits acl_to_text names (Apple's kauth.h: bits 1 to 13, read to
+# chown, and bit 20, synchronize). The kernel also honours generic rights
+# (bits 21 to 24), which acl_to_text does not print, and generic write and
+# generic all grant every right that writes: so an entry whose rights hold
+# any other bit is one build cannot read, whatever its text says.
+BUILD_ACL_NAMED_BITS = 0x00103FFE
+# The kauth_filesec that acl_copy_ext_native writes: a magic number, the
+# owner's and the group's guids, the entry count and the list's flags (44
+# bytes), then 24 bytes for each entry: its guid, flags and rights.
+BUILD_ACL_FILESEC_MAGIC = 0x012CC16D
 # The inheritance flags acl_to_text writes after allow or deny.
 BUILD_ACL_FLAGS = frozenset(("inherited", "file_inherit", "directory_inherit", "limit_inherit", "only_inherit"))
 BUILD_DARWIN_LIBC = {}
 
 
-def darwin_acl_text(path):
-    """The text of the extended access control list of path on macOS, as
-    acl_to_text writes it, or "" when it has none."""
+def darwin_acl(path):
+    """The extended access control list of path on macOS, read once, as
+    (its text as acl_to_text writes it, its bytes as acl_copy_ext_native
+    writes them), or ("", b"") when it has none."""
     if not BUILD_DARWIN_LIBC:
         libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
         libc.acl_get_link_np.restype = ctypes.c_void_p
         libc.acl_get_link_np.argtypes = (ctypes.c_char_p, ctypes.c_int)
         libc.acl_to_text.restype = ctypes.c_void_p
         libc.acl_to_text.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+        libc.acl_size.restype = ctypes.c_ssize_t
+        libc.acl_size.argtypes = (ctypes.c_void_p,)
+        libc.acl_copy_ext_native.restype = ctypes.c_ssize_t
+        libc.acl_copy_ext_native.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ssize_t)
         libc.acl_free.argtypes = (ctypes.c_void_p,)
         BUILD_DARWIN_LIBC["libc"] = libc
     libc = BUILD_DARWIN_LIBC["libc"]
@@ -2091,19 +2110,40 @@ def darwin_acl_text(path):
     if not acl:
         err = ctypes.get_errno()
         if err == errno.ENOENT:
-            return ""
+            return "", b""
         raise OSError(err, os.strerror(err), path)
     try:
+        size = libc.acl_size(acl)
+        buf = ctypes.create_string_buffer(max(size, 0))
+        size = libc.acl_copy_ext_native(buf, acl, size) if size >= 0 else size
+        if size < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), path)
         text = libc.acl_to_text(acl, None)
         if not text:
             err = ctypes.get_errno()
             raise OSError(err, os.strerror(err), path)
         try:
-            return ctypes.string_at(text).decode("utf-8", "replace")
+            return ctypes.string_at(text).decode("utf-8", "replace"), buf.raw[:size]
         finally:
             libc.acl_free(text)
     finally:
         libc.acl_free(acl)
+
+
+def darwin_acl_bits_problem(ext):
+    """Why the macOS access control list ext, the bytes acl_copy_ext_native
+    writes (BUILD_ACL_FILESEC_MAGIC's layout, in host order), is not in that
+    form or holds an entry with a rights bit acl_to_text does not name, or
+    None."""
+    count = struct.unpack_from("=I", ext, 36)[0] if len(ext) >= 44 else -1
+    if count < 0 or struct.unpack_from("=I", ext, 0)[0] != BUILD_ACL_FILESEC_MAGIC or len(ext) != 44 + 24 * count:
+        return f"its access control list is not in the form build reads ({len(ext)} bytes)"
+    for i in range(count):
+        rights = struct.unpack_from("=I", ext, 44 + 24 * i + 20)[0]
+        if rights & ~BUILD_ACL_NAMED_BITS:
+            return f"an entry of its access control list holds rights build cannot read ({rights:#010x})"
+    return None
 
 
 def darwin_acl_write_problem(text, builder):
@@ -2156,10 +2196,10 @@ def build_acl_problem(path, st, builder, any_list=False):
                     return f"{path} carries a default access control list, which what is made in it takes"
                 return f"{path} carries an access control list"
         elif sys.platform == "darwin":
-            text = darwin_acl_text(path)
+            text, ext = darwin_acl(path)
             if text and any_list:
                 return f"{path} carries an access control list"
-            problem = darwin_acl_write_problem(text, builder) if text else None
+            problem = (darwin_acl_bits_problem(ext) or darwin_acl_write_problem(text, builder)) if text else None
             if problem:
                 return f"{path}: {problem}"
     except OSError as exc:
