@@ -2215,13 +2215,24 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
     """Why an account other than builder and root could change path (a
     folder, or with kind "file" a regular file), or []. walk: everything in
     the folder too. sticky_ok: the folder itself may be writable by others
-    when it has the sticky bit."""
+    when it has the sticky bit.
+
+    The path is followed one name at a time, as the kernel follows it: each
+    symbolic link on the way is read and its target followed from the folder
+    that holds the link (from / when the target is absolute), and ".." goes
+    up from the folder reached so far, which after a link is where the link
+    led. Every folder and link reached is judged, so a link in the middle of
+    a path, and the folder that holds it, are judged too, however many links
+    the path passes through (RT95-1 of the red-team of PR 95)."""
     if not isinstance(path, str) or not os.path.isabs(path):
         return [f"{path!r} is not an absolute path"]
     problems = []
     judged = set()
 
     def judge(shown, st, sticky):
+        if (shown, sticky) in judged:
+            return
+        judged.add((shown, sticky))
         if st.st_uid not in (0, builder):
             problems.append(f"{shown} belongs to uid {st.st_uid}")
         mode = stat.S_IMODE(st.st_mode)
@@ -2231,43 +2242,63 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
         if acl:
             problems.append(acl)
 
-    real = os.path.realpath(path)
-    nearest = None
-    # The path as given, whose links the folders they are in hold, and the
-    # path they lead to.
-    for candidate in dict.fromkeys((os.path.normpath(path), real)):
-        parts = [part for part in candidate.split("/") if part]
-        nearest = None
-        for i in range(len(parts) + 1):
-            shown = "/" + "/".join(parts[:i])
-            leaf = i == len(parts)
+    def found():
+        return list(dict.fromkeys(problems))
+
+    names = [name for name in path.split("/") if name]
+    real = "/"
+    links = 0
+    try:
+        judge("/", os.lstat("/"), True)
+        while names:
+            name = names.pop(0)
+            if name == ".":
+                continue
+            if name == "..":
+                real = os.path.dirname(real)
+                continue
+            shown = os.path.join(real, name)
             try:
                 st = os.lstat(shown)
             except FileNotFoundError:
+                # Not there yet: judged below by the folder it would go in.
+                names.insert(0, name)
                 break
-            except OSError as exc:
-                return problems + [f"{shown}: {exc.strerror}"]
-            nearest = shown
-            if shown in judged:
-                continue
-            judged.add(shown)
             if stat.S_ISLNK(st.st_mode):
                 judge(shown, st, False)
-            elif leaf and kind == "file":
-                if not stat.S_ISREG(st.st_mode):
-                    problems.append(f"{shown} is not a regular file")
-                judge(shown, st, False)
-            elif not stat.S_ISDIR(st.st_mode):
-                return problems + [f"{shown} is not a folder"]
+                links += 1
+                if links > 40:
+                    return found() + [f"{path}: too many symbolic links on the way"]
+                target = os.readlink(shown)
+                if target.startswith("/"):
+                    real = "/"
+                names = [part for part in target.split("/") if part] + names
+            elif stat.S_ISDIR(st.st_mode):
+                judge(shown, st, True)
+                real = shown
+            elif names:
+                return found() + [f"{shown} is not a folder"]
             else:
-                judge(shown, st, sticky_ok if leaf else True)
-    if nearest != real:
-        if kind == "file":
-            return problems + [f"{path} does not exist"]
-        mode = stat.S_IMODE(os.lstat(nearest).st_mode)
-        if mode & 0o022 and mode & stat.S_ISVTX:
-            problems.append(f"{path} does not exist, and another account could make it first in {nearest}")
-        return problems
+                real = shown
+        if names:
+            if kind == "file":
+                return found() + [f"{path} does not exist"]
+            mode = stat.S_IMODE(os.lstat(real).st_mode)
+            if mode & 0o022 and mode & stat.S_ISVTX:
+                problems.append(f"{path} does not exist, and another account could make it first in {real}")
+            return found()
+        st = os.lstat(real)
+    except OSError as exc:
+        return found() + [f"{exc.filename or path}: {exc.strerror}"]
+    # Where the path leads, judged as the path itself.
+    if kind == "file":
+        if not stat.S_ISREG(st.st_mode):
+            problems.append(f"{real} is not a regular file")
+        judge(real, st, False)
+    elif not stat.S_ISDIR(st.st_mode):
+        return found() + [f"{real} is not a folder"]
+    else:
+        judge(real, st, sticky_ok)
     if walk:
         def walk_error(exc):
             problems.append(f"{exc.filename}: {exc.strerror}")
@@ -2286,7 +2317,7 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
                     problems.append(f"{entry} is neither a folder nor a regular file")
                 else:
                     judge(entry, st, False)
-    return problems
+    return found()
 
 
 def build_input_problems(builder, goroot, tmpdir, checkout, out_dir):

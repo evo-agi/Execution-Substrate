@@ -13,6 +13,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -631,6 +632,117 @@ print(json.dumps({
 			}
 			if !found(got.Link, realOpen, "is writable by its group or others") {
 				t.Errorf("a link into a folder others can write: %q", got.Link)
+			}
+		})
+	}
+}
+
+// The build follows every path it judges one name at a time, as the kernel
+// does, and judges every folder and link on the way (RT95-1 of the red-team
+// of PR 95): a go program, a GOROOT, a temporary folder, a checkout's .git
+// and the folder the payload folder goes into, each reached through two
+// links whose middle link lies in a folder others can write, are refused,
+// in every carrier of the shared block; so is a path whose "link/../.."
+// leaves that folder out of its text and of where it leads. The same
+// targets reached through one link in a tight folder pass, and a loop of
+// links is refused.
+func TestScriptsBuildsJudgeEveryLinkOnTheWay(t *testing.T) {
+	base := t.TempDir()
+	if err := os.Chmod(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mkdir := func(rel string, mode os.FileMode) {
+		path := filepath.Join(base, rel)
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := func(rel, target string) {
+		if err := os.Symlink(target, filepath.Join(base, rel)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, rel := range []string{"safe", "safe/go", "safe/go/bin", "safe/tmp", "safe/checkout", "safe/checkout/.git",
+		"safe/out", "safe/a", "safe/a/b", "safe/y"} {
+		mkdir(rel, 0o755)
+	}
+	for rel, mode := range map[string]os.FileMode{"safe/go/bin/go": 0o755, "safe/checkout/.git/HEAD": 0o644} {
+		if err := os.WriteFile(filepath.Join(base, rel), []byte("x\n"), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Join(base, rel), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkdir("open", 0o755)
+	for _, name := range []string{"go", "tmp", "checkout", "out"} {
+		link("open/"+name, filepath.Join(base, "safe", name))
+		link("first-"+name, filepath.Join(base, "open", name))
+	}
+	link("open/l", filepath.Join(base, "safe/a/b"))
+	link("ok-go", filepath.Join(base, "safe/go"))
+	link("loop1", filepath.Join(base, "loop2"))
+	link("loop2", filepath.Join(base, "loop1"))
+	// Others may write the folder that holds the middle links.
+	if err := os.Chmod(filepath.Join(base, "open"), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	// The build names folders by where it reaches them, which on macOS is
+	// under /private/var, not /var.
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := filepath.Join(realBase, "open")
+	const probe = `
+b = sys.argv[2]
+me = os.geteuid()
+p = lambda rel: os.path.join(b, rel)
+print(json.dumps({
+  "go program": m.build_path_problems(p("first-go/bin/go"), me, kind="file"),
+  "GOROOT": m.build_path_problems(p("first-go"), me, walk=True),
+  "temporary folder": m.build_path_problems(p("first-tmp"), me, sticky_ok=True),
+  ".git": m.build_path_problems(p("first-checkout/.git"), me, walk=True),
+  "payload folder's place": m.build_path_problems(p("first-out"), me, sticky_ok=True),
+  "link/../..": m.build_path_problems(p("open/l/../../y"), me),
+  "inputs": m.build_input_problems(me, p("first-go"), p("first-tmp"), p("first-checkout"), p("first-out/payload")),
+  "one link, tight": m.build_path_problems(p("ok-go/bin/go"), me, kind="file"),
+  "one link, tight, walk": m.build_path_problems(p("ok-go"), me, walk=True),
+  "dot dot, tight": m.build_path_problems(p("safe/a/../y"), me),
+  "loop": m.build_path_problems(p("loop1/x"), me),
+}))`
+	refusesOpen := func(problems []string, prefix string) bool {
+		for _, p := range problems {
+			if strings.HasPrefix(p, prefix+open+" ") && strings.Contains(p, "is writable by its group or others") {
+				return true
+			}
+		}
+		return false
+	}
+	for _, script := range sharedBuildBlockCarriers {
+		t.Run(filepath.Base(script), func(t *testing.T) {
+			var got map[string][]string
+			upgradeProbe(t, script, probe, &got, nil, base)
+			for _, name := range []string{"go program", "GOROOT", "temporary folder", ".git", "payload folder's place", "link/../.."} {
+				if !refusesOpen(got[name], "") {
+					t.Errorf("%s reached through a link in a folder others can write, not refused: %q", name, got[name])
+				}
+			}
+			for _, label := range []string{"GOROOT: ", "the temporary folder: ", "the checkout: ", "the payload folder: "} {
+				if !refusesOpen(got["inputs"], label) {
+					t.Errorf("build_input_problems: %s reached through a link in a folder others can write, not refused: %q", label, got["inputs"])
+				}
+			}
+			for _, name := range []string{"one link, tight", "one link, tight, walk", "dot dot, tight"} {
+				if len(got[name]) != 0 {
+					t.Errorf("%s: refused: %q", name, got[name])
+				}
+			}
+			if want := filepath.Join(base, "loop1/x") + ": too many symbolic links on the way"; !slices.Contains(got["loop"], want) {
+				t.Errorf("a loop of links: %q, want %q", got["loop"], want)
 			}
 		})
 	}
