@@ -161,11 +161,16 @@ stopped: a test that is not listed, or the time limit of `go test`, stopped
 it. It also fails the run when the run of an entry for a subtest starts
 another test under the path of that entry.
 Every `go test` of the gate that runs tests gives each test binary a time
-limit of 20 minutes instead of the default of 10 of `go test`: the slowest
-package has reached that default on a slow runner, and runners differ by up to
-half in speed. A test binary that runs longer panics with the stacks of its
-goroutines inside the job's own limit of 90 minutes, so the log shows where it
-hung.
+limit of 40 minutes instead of the default of 10 of `go test`: the slowest
+package, `execution-substrate/scripts`, takes up to 19 minutes on the current
+tree and once went past an earlier limit of 20 minutes. Comparable runs of one
+tree have differed by up to 1.49 times on a runner that was slower throughout,
+within 1 percent of the 1.5 times the limit assumes, and once by 1.88 times
+from a stall of about 8 minutes inside one run. The limit assumes a runner 50
+percent slower than the slowest run that ended, with one such stall on top;
+`.github/ci/go_test_gate.py` names the runs and says when that holds. A test binary
+that runs longer panics with the stacks of its goroutines inside the job's own
+limit of 165 minutes, so the log shows where it hung.
 `.github/ci/go_test_gate_selftest.py` checks these behaviors on every run before
 the tests. It also holds the workflow file by its SHA-256, so every edit of the
 workflow has to change that value in the same change.
@@ -190,8 +195,8 @@ self-check and the two gate steps for the packages that `./scripts/...` names,
 with a list of its own: `.github/ci/environment-only-tests-macos.txt`, under
 the same rules. `go_test_gate.py` takes that package pattern as an optional
 third argument; without it the gate covers every package of the module. The
-macOS job has the same limit of 90 minutes as the Linux job, so a test binary
-that hangs there also reaches the gate's limit of 20 minutes inside the job.
+macOS job has a limit of 140 minutes, so a test binary that hangs there also
+reaches the gate's limit of 40 minutes inside the job.
 The self-check holds that workflow file by its SHA-256 as well. A green macOS run
 is validation evidence that the tests of those packages that its list does not
 name pass on that runner image. It is not a run of the other packages on
