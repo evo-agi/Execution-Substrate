@@ -629,8 +629,11 @@ print(json.dumps({
 // group, children too, and says so; an interrupt while it waits kills the
 // group too and reaches the caller (G02, the 11th decision of S95-4; W93-1
 // and S96-1 of check 6 of the AGS upgrade); go is reaped before go_build
-// returns (OX93-1 of check 7). The probe cuts the real wait to 0.3 s, and go
-// is a script that sleeps.
+// returns (OX93-1 of check 7). A kill that finds the group already gone
+// (go ended between the wait and the kill) hides neither the refusal nor
+// the interrupt, and go reads nothing from the caller's standard input
+// (O97-1 and O97-2 of check 7). The probe cuts the real wait to 0.3 s, and
+// go is a script that sleeps.
 func TestAGSAndESUpgradesRunGoBuildInItsOwnGroupAndKillTheGroup(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o755); err != nil {
@@ -641,6 +644,7 @@ func TestAGSAndESUpgradesRunGoBuildInItsOwnGroupAndKillTheGroup(t *testing.T) {
 		t.Fatal(err)
 	}
 	const probe = `
+import errno
 calls = {"killpg": []}
 procs = []
 real_popen = m.subprocess.Popen
@@ -648,49 +652,62 @@ class P(real_popen):
     def __init__(self, *args, **kwargs):
         calls["session"] = kwargs.get("start_new_session")
         calls["umask"] = kwargs.get("umask")
+        calls["stdin_null"] = kwargs.get("stdin") == m.subprocess.DEVNULL
         super().__init__(*args, **kwargs)
         calls["pid"] = self.pid
         procs.append(self)
     def communicate(self, input=None, timeout=None):
         calls["timeout"] = timeout
         calls["leader"] = os.getpgid(self.pid) == self.pid
-        if sys.argv[3] == "interrupt":
+        if sys.argv[3].startswith("interrupt"):
             raise KeyboardInterrupt()
         return super().communicate(input, 0.3)
 m.subprocess.Popen = P
 real_killpg = m.os.killpg
 def killpg(pid, sig):
     calls["killpg"].append([pid, int(sig)])
-    return real_killpg(pid, sig)
+    real_killpg(pid, sig)
+    if sys.argv[3].endswith("group gone"):
+        raise ProcessLookupError(errno.ESRCH, os.strerror(errno.ESRCH))
 m.os.killpg = killpg
-out = {"raised": "", "interrupted": False}
+out = {"raised": "", "interrupted": False, "other": ""}
 try:
     m.go_build(sys.argv[2], dict(os.environ), os.getcwd(), os.path.join(os.getcwd(), "out"), "./cmd/ags")
 except m.Refusal as exc:
     out["raised"] = str(exc)
 except KeyboardInterrupt:
     out["interrupted"] = True
+except BaseException as exc:
+    out["other"] = repr(exc)
 out["calls"] = calls
 out["reaped"] = bool(procs) and procs[0].returncode is not None
 print(json.dumps(out))`
 	type result struct {
 		Raised      string `json:"raised"`
 		Interrupted bool   `json:"interrupted"`
+		Other       string `json:"other"`
 		Reaped      bool   `json:"reaped"`
 		Calls       struct {
-			Session bool     `json:"session"`
-			Umask   int      `json:"umask"`
-			Timeout int      `json:"timeout"`
-			Leader  bool     `json:"leader"`
-			Pid     int      `json:"pid"`
-			Killpg  [][2]int `json:"killpg"`
+			Session   bool     `json:"session"`
+			Umask     int      `json:"umask"`
+			StdinNull bool     `json:"stdin_null"`
+			Timeout   int      `json:"timeout"`
+			Leader    bool     `json:"leader"`
+			Pid       int      `json:"pid"`
+			Killpg    [][2]int `json:"killpg"`
 		} `json:"calls"`
 	}
 	for _, script := range []string{upgradeAGSPython, upgradeESPython} {
-		for _, how := range []string{"limit", "interrupt"} {
+		for _, how := range []string{"limit", "interrupt", "limit, group gone", "interrupt, group gone"} {
 			t.Run(filepath.Base(script)+"/"+how, func(t *testing.T) {
 				var got result
 				upgradeProbe(t, script, probe, &got, nil, goBin, how)
+				if got.Other != "" {
+					t.Errorf("go_build raised %s, which hid the refusal or the interrupt", got.Other)
+				}
+				if !got.Calls.StdinNull {
+					t.Errorf("go's standard input is not /dev/null")
+				}
 				if !got.Calls.Session || !got.Calls.Leader {
 					t.Errorf("go did not run in a session of its own: session %v, leader %v", got.Calls.Session, got.Calls.Leader)
 				}
@@ -706,7 +723,7 @@ print(json.dumps(out))`
 				if len(got.Calls.Killpg) != 1 || got.Calls.Killpg[0] != [2]int{got.Calls.Pid, 9} {
 					t.Errorf("killpg calls %v, want one of (%d, SIGKILL)", got.Calls.Killpg, got.Calls.Pid)
 				}
-				switch how {
+				switch strings.TrimSuffix(how, ", group gone") {
 				case "limit":
 					if got.Raised != "go build ./cmd/ags did not finish within 900 s" {
 						t.Errorf("refusal %q, want that go did not finish within 900 s", got.Raised)
