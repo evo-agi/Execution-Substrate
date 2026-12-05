@@ -2329,6 +2329,80 @@ def build_acl_problem(path, st, builder, any_list=False):
     return None
 
 
+
+# A macOS volume mounted with ownership ignored (MNT_IGNORE_OWNERSHIP of
+# statfs's f_flags, Finder's "Ignore ownership on this volume", mount's
+# noowners, hdiutil's -owners off) reports every file to an account other
+# than root as owned by that account (xnu bsd/vfs/kpi_vfs.c,
+# vnode_attr_handle_uid_and_gid: uid 99 becomes the caller's uid), so the
+# owner check passes there for every account, and every account may change
+# what it holds (RT95-4 of the red-team of PR 95). build_path_problems
+# refuses a folder or file on such a volume. statfs is read through
+# libSystem with the layout of xnu's bsd/sys/mount.h for 64-bit inodes
+# (__DARWIN_STRUCT_STATFS64; the symbol statfs$INODE64 on x86_64, statfs on
+# arm64): f_bsize at byte 0, f_flags at 64, f_fstypename (16 bytes) at 72,
+# f_mntonname (MAXPATHLEN, 1024 bytes) at 88, 2168 bytes in all. A layout
+# that does not read so is refused, as is a statfs that fails.
+BUILD_STATFS_SIZE = 2168
+BUILD_STATFS_FLAGS_AT = 64
+BUILD_STATFS_FSTYPENAME_AT = 72
+BUILD_STATFS_MNTONNAME_AT = 88
+BUILD_MNT_IGNORE_OWNERSHIP = 0x00200000
+BUILD_DARWIN_STATFS = {}
+
+
+def statfs_fields(raw):
+    """(f_flags, f_mntonname) of raw, a macOS struct statfs as
+    BUILD_STATFS_SIZE bytes in host order; raises ValueError when raw does
+    not read as that layout."""
+    if len(raw) != BUILD_STATFS_SIZE:
+        raise ValueError(f"{len(raw)} bytes")
+    bsize = struct.unpack_from("=I", raw, 0)[0]
+    flags = struct.unpack_from("=I", raw, BUILD_STATFS_FLAGS_AT)[0]
+    fstype = raw[BUILD_STATFS_FSTYPENAME_AT:BUILD_STATFS_MNTONNAME_AT]
+    mnt = raw[BUILD_STATFS_MNTONNAME_AT:BUILD_STATFS_MNTONNAME_AT + 1024]
+    name = fstype.split(b"\0", 1)[0]
+    if (not bsize or b"\0" not in fstype or not name or not all(c.isalnum() or c in "_-" for c in name.decode("ascii", "replace"))
+            or b"\0" not in mnt or not mnt.startswith(b"/")):
+        raise ValueError(f"f_bsize {bsize}, f_fstypename {fstype!r}, f_mntonname {mnt[:64]!r}")
+    return flags, os.fsdecode(mnt.split(b"\0", 1)[0])
+
+
+def darwin_statfs(path):
+    """(f_flags, f_mntonname) of the volume that holds path, by statfs on
+    macOS (statfs_fields)."""
+    if not BUILD_DARWIN_STATFS:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        call = getattr(libc, "statfs$INODE64" if os.uname().machine == "x86_64" else "statfs")
+        call.restype = ctypes.c_int
+        call.argtypes = (ctypes.c_char_p, ctypes.c_char_p)
+        BUILD_DARWIN_STATFS["statfs"] = call
+    buf = ctypes.create_string_buffer(BUILD_STATFS_SIZE)
+    if BUILD_DARWIN_STATFS["statfs"](os.fsencode(path), buf) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), path)
+    return statfs_fields(buf.raw)
+
+
+# How build_path_problems reads a volume's flags: statfs on macOS; no other
+# system ignores ownership so.
+BUILD_VOLUME_FLAGS = darwin_statfs if sys.platform == "darwin" else None
+
+
+def build_volume_problem(path):
+    """Why the volume that holds path (a folder or regular file, not a link)
+    lets every account own what it holds, or None (BUILD_VOLUME_FLAGS)."""
+    try:
+        flags, mnt = BUILD_VOLUME_FLAGS(path)
+    except OSError as exc:
+        return f"{path}: whether its volume ignores ownership cannot be read ({exc.strerror})"
+    except ValueError as exc:
+        return f"{path}: whether its volume ignores ownership cannot be read (statfs does not read as build reads it: {exc})"
+    if flags & BUILD_MNT_IGNORE_OWNERSHIP:
+        return (f"{path} lies on a volume that ignores ownership (mounted on {mnt}), where every account "
+                f"sees itself as the owner of every file")
+    return None
+
 def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=False):
     """Why an account other than builder and root could change path (a
     folder, or with kind "file" a regular file), or []. walk: everything in
@@ -2341,16 +2415,26 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
     up from the folder reached so far, which after a link is where the link
     led. Every folder and link reached is judged, so a link in the middle of
     a path, and the folder that holds it, are judged too, however many links
-    the path passes through (RT95-1 of the red-team of PR 95)."""
+    the path passes through (RT95-1 of the red-team of PR 95). On macOS a
+    folder or file on a volume that ignores ownership is refused
+    (build_volume_problem, RT95-4)."""
     if not isinstance(path, str) or not os.path.isabs(path):
         return [f"{path!r} is not an absolute path"]
     problems = []
     judged = set()
+    volumes = set()
 
     def judge(shown, st, sticky):
         if (shown, sticky) in judged:
             return
         judged.add((shown, sticky))
+        # Once for each volume reached, by its first folder or file: a
+        # link lies on the volume of the folder that holds it.
+        if BUILD_VOLUME_FLAGS and not stat.S_ISLNK(st.st_mode) and st.st_dev not in volumes:
+            volumes.add(st.st_dev)
+            volume = build_volume_problem(shown)
+            if volume:
+                problems.append(volume)
         if st.st_uid not in (0, builder):
             problems.append(f"{shown} belongs to uid {st.st_uid}")
         mode = stat.S_IMODE(st.st_mode)

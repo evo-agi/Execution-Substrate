@@ -847,6 +847,127 @@ print(json.dumps(out))`
 	}
 }
 
+// RT95-4 of the red-team of PR 95: on a macOS volume mounted with ownership
+// ignored, every account other than root sees itself as the owner of every
+// file (xnu, vnode_attr_handle_uid_and_gid), so the owner check passed
+// there for every account. The path judge now reads each volume's statfs
+// flags once, by the first folder or file it reaches there, and refuses a
+// volume with MNT_IGNORE_OWNERSHIP, or one whose flags it cannot read.
+// Here statfs_fields reads crafted bytes in the layout of xnu's
+// bsd/sys/mount.h, and the judge runs with stand-ins for statfs; the
+// macOS test (remote_alpha_build_volume_ownership_darwin_test.go) reads a
+// real disk image mounted with ownership ignored, and one without.
+func TestScriptsBuildsRefuseAVolumeThatIgnoresOwnership(t *testing.T) {
+	base := t.TempDir()
+	if err := os.Chmod(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"tree", "tree/a", "tree/a/b", "tree/.git"} {
+		if err := os.MkdirAll(filepath.Join(base, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Join(base, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(base, "tree/a/b/f"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const probe = `
+import errno, struct
+base = sys.argv[2]
+me = os.geteuid()
+def raw(flags=0x00201000, bsize=4096, fstype=b"hfs", mnt=b"/Volumes/owners off", size=2168):
+    b = bytearray(2168)
+    struct.pack_into("=I", b, 0, bsize)
+    struct.pack_into("=I", b, 64, flags)
+    b[72:72 + len(fstype)] = fstype
+    b[88:88 + len(mnt)] = mnt
+    return bytes(b[:size]) if size <= 2168 else bytes(b) + b"\0" * (size - 2168)
+def fields(**kw):
+    try:
+        return list(m.statfs_fields(raw(**kw)))
+    except ValueError as exc:
+        return "ValueError: " + str(exc)
+out = {
+  "ignores": fields(),
+  "keeps": fields(flags=0x00001000),
+  "short": fields(size=2160),
+  "no block size": fields(bsize=0),
+  "type unended": fields(fstype=b"x" * 16),
+  "no type": fields(fstype=b""),
+  "type not a name": fields(fstype=b"a b"),
+  "mount not absolute": fields(mnt=b"Volumes/x"),
+  "mount unended": fields(mnt=b"/" * 1024),
+}
+calls = []
+def judge_with(result):
+    def fake(path):
+        calls.append(path)
+        if isinstance(result, Exception):
+            raise result
+        return result
+    m.BUILD_VOLUME_FLAGS = fake
+    del calls[:]
+    problems = m.build_path_problems(os.path.join(base, "tree"), me, walk=True)
+    return {"problems": problems, "calls": len(calls)}
+out["judge ignores"] = judge_with((0x00201000, "/Volumes/owners off"))
+out["judge keeps"] = judge_with((0x00001000, "/"))
+out["judge cannot read"] = judge_with(OSError(errno.EACCES, os.strerror(errno.EACCES), base))
+out["judge unreadable layout"] = judge_with(ValueError("f_bsize 0"))
+m.BUILD_VOLUME_FLAGS = lambda path: (0x00201000, "/Volumes/owners off")
+out["inputs"] = m.build_input_problems(me, os.path.join(base, "tree"), os.path.join(base, "tree"), os.path.join(base, "tree"), os.path.join(base, "tree", "payload"))
+print(json.dumps(out))`
+	const ignores = "/ lies on a volume that ignores ownership (mounted on /Volumes/owners off), where every account sees itself as the owner of every file"
+	for _, script := range sharedBuildBlockCarriers {
+		t.Run(filepath.Base(script), func(t *testing.T) {
+			var got map[string]any
+			upgradeProbe(t, script, probe, &got, nil, base)
+			if fmt.Sprint(got["ignores"]) != fmt.Sprint([]any{float64(0x00201000), "/Volumes/owners off"}) {
+				t.Errorf("statfs_fields: %v", got["ignores"])
+			}
+			if fmt.Sprint(got["keeps"]) != fmt.Sprint([]any{float64(0x00001000), "/Volumes/owners off"}) {
+				t.Errorf("statfs_fields without the flag: %v", got["keeps"])
+			}
+			for _, name := range []string{"short", "no block size", "type unended", "no type", "type not a name", "mount not absolute", "mount unended"} {
+				if text, _ := got[name].(string); !strings.HasPrefix(text, "ValueError: ") {
+					t.Errorf("statfs_fields read a layout that is not statfs's (%s): %v", name, got[name])
+				}
+			}
+			judged := func(name string) ([]string, float64) {
+				entry, _ := got[name].(map[string]any)
+				list, _ := entry["problems"].([]any)
+				problems := make([]string, 0, len(list))
+				for _, p := range list {
+					problems = append(problems, fmt.Sprint(p))
+				}
+				calls, _ := entry["calls"].(float64)
+				return problems, calls
+			}
+			// One volume here: its flags are read once, by "/", the first
+			// folder reached, and a volume that ignores ownership is said
+			// once, however many folders and files the walk reaches on it.
+			for name, want := range map[string][]string{
+				"judge ignores":           {ignores},
+				"judge keeps":             {},
+				"judge cannot read":       {"/: whether its volume ignores ownership cannot be read (Permission denied)"},
+				"judge unreadable layout": {"/: whether its volume ignores ownership cannot be read (statfs does not read as build reads it: f_bsize 0)"},
+			} {
+				problems, calls := judged(name)
+				if !slices.Equal(problems, want) || calls != 1 {
+					t.Errorf("%s: %q after %v reads of statfs, want %q after one", name, problems, calls, want)
+				}
+			}
+			inputs := fmt.Sprint(got["inputs"])
+			for _, label := range []string{"GOROOT: ", "the temporary folder: ", "the checkout: ", "the payload folder: "} {
+				if !strings.Contains(inputs, label+ignores) {
+					t.Errorf("build_input_problems does not refuse %son a volume that ignores ownership: %s", label, inputs)
+				}
+			}
+		})
+	}
+}
+
 // go_build starts go in a session of its own, so that its process group is
 // go's alone, with umask 077, waits 900 s at most, and then kills the whole
 // group, children too, and says so; an interrupt while it waits kills the
