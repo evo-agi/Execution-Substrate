@@ -25,6 +25,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -176,7 +177,8 @@ print(json.dumps(out))
 // The fake systemctl keeps unit properties in systemd.json. enable --now and
 // disable --now set UnitFileState and ActiveState; daemon-reload appends a
 // byte to "reload_mutates" when it names a file, and merges "on_reload" into
-// the units' properties.
+// the units' properties. When the file fail-show-at holds n, the nth show
+// (counted in show-count) fails as systemctl does without a bus.
 const spireAgentGuardSystemctl = `import json, os, sys
 STATE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "systemd.json")
 st = json.load(open(STATE))
@@ -198,6 +200,14 @@ if len(args) == 3 and args[1] == "--now" and args[0] in ("enable", "disable"):
     json.dump(st, open(STATE, "w"))
     sys.exit(0)
 if args[0] == "show":
+    fail_at = os.path.join(os.path.dirname(STATE), "fail-show-at")
+    if os.path.exists(fail_at):
+        count = os.path.join(os.path.dirname(STATE), "show-count")
+        n = int(open(count).read()) + 1 if os.path.exists(count) else 1
+        open(count, "w").write(str(n))
+        if n == int(open(fail_at).read()):
+            sys.stderr.write("Failed to connect to bus: No such file or directory\n")
+            sys.exit(1)
     props = args[2].split("=", 1)[1].split(",")
     u = units.get(args[1], {})
     for p in props:
@@ -685,6 +695,150 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 			_, doc := a.run("timer-check")
 			if state, detail := spireAgentGuardCheck(doc, "refresh timer"); state != "attention" || !strings.Contains(detail, d+" is ") || !strings.Contains(detail, "needs directories owned by") {
 				t.Fatalf("status accepted a writable %s: %s %s", rel, state, detail)
+			} else if !strings.Contains(detail, "pin refuses until this is fixed by hand: ") {
+				// pin refuses on the same problem, so status must not
+				// offer pin --apply alone as the fix.
+				t.Fatalf("status sends a writable %s to pin --apply alone, which refuses it: %s", rel, detail)
+			}
+		})
+	}
+	// status's hint follows pin's timer step in each of its outcomes: where
+	// pin refuses to install the timer, status names pin's own refusal as a
+	// fix by hand before pin --apply; where pin would change nothing for the
+	// timer, status asks for a hand check instead; where pin installs it,
+	// status offers pin --apply alone.
+	nothingHint := "; pin --apply would change nothing for the timer (its files are in place, no reload is pending and the timer is enabled and active), so check by hand why systemd reports the unit as above: systemctl status " +
+		spireAgentHelperRefreshUnit + ".service " + spireAgentHelperRefreshUnit + ".timer"
+	for _, c := range []struct {
+		name, refusal string
+		nothing       bool
+		change        func(t *testing.T, a *spireAgentGuardRoot)
+	}{
+		{"unit_file_pin_did_not_write", "was not written by scripts/remote_alpha_spire_agent.sh; move it away by hand", false, func(t *testing.T, a *spireAgentGuardRoot) {
+			a.write(a.unitPath(".timer"), "[Timer]\nOnCalendar=daily\n", 0o644)
+		}},
+		{"unit_file_that_is_not_a_regular_file", "exists and is not a regular file", false, func(t *testing.T, a *spireAgentGuardRoot) {
+			if err := os.Remove(a.unitPath(".service")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(a.unitPath(".service"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"drop_in", "that would change what the refresh timer runs; remove them by hand", false, func(t *testing.T, a *spireAgentGuardRoot) {
+			a.units[spireAgentHelperRefreshUnit+".service"]["DropInPaths"] = a.unitPath(".service") + ".d/override.conf"
+		}},
+		{"unit_loaded_from_elsewhere", "which pin does not manage; remove it by hand", false, func(t *testing.T, a *spireAgentGuardRoot) {
+			a.units[spireAgentHelperRefreshUnit+".timer"]["FragmentPath"] = filepath.Join(a.root, "run/systemd/system", spireAgentHelperRefreshUnit+".timer")
+		}},
+		{"copy_directory_others_can_write", "the refresh timer's helper copy needs directories owned by", false, func(t *testing.T, a *spireAgentGuardRoot) {
+			a.chmod(filepath.Join(a.root, "usr/local/libexec/es"), 0o775)
+		}},
+		{"helper_pin_would_not_copy", "pin installs a copy of it for the refresh timer only when", false, func(t *testing.T, a *spireAgentGuardRoot) {
+			a.units[spireAgentHelperRefreshUnit+".timer"]["ActiveState"] = "inactive"
+			a.chmod(a.module, 0o664)
+		}},
+		{"missing_unit_file", "", false, func(t *testing.T, a *spireAgentGuardRoot) {
+			if err := os.Remove(a.unitPath(".timer")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"copy_not_as_pin_writes_it", "", false, func(t *testing.T, a *spireAgentGuardRoot) {
+			a.chmod(filepath.Join(a.root, "usr/local/libexec/es/remote_alpha_spire_agent.py"), 0o664)
+		}},
+		{"unit_systemd_has_not_reloaded", "", false, func(t *testing.T, a *spireAgentGuardRoot) {
+			a.units[spireAgentHelperRefreshUnit+".timer"]["NeedDaemonReload"] = "yes"
+		}},
+		{"stopped_timer", "", false, func(t *testing.T, a *spireAgentGuardRoot) {
+			a.units[spireAgentHelperRefreshUnit+".timer"]["ActiveState"] = "inactive"
+		}},
+		{"unit_systemd_reports_as_bad_setting", "", true, func(t *testing.T, a *spireAgentGuardRoot) {
+			a.units[spireAgentHelperRefreshUnit+".service"]["LoadState"] = "bad-setting"
+		}},
+		{"unit_systemd_reports_as_error", "", true, func(t *testing.T, a *spireAgentGuardRoot) {
+			a.units[spireAgentHelperRefreshUnit+".timer"]["LoadState"] = "error"
+		}},
+		{"unit_systemd_reports_as_bad_setting_with_a_stopped_timer", "", false, func(t *testing.T, a *spireAgentGuardRoot) {
+			a.units[spireAgentHelperRefreshUnit+".service"]["LoadState"] = "bad-setting"
+			a.units[spireAgentHelperRefreshUnit+".timer"]["ActiveState"] = "inactive"
+		}},
+	} {
+		t.Run("status_hint_follows_pin_"+c.name, func(t *testing.T) {
+			a := newSPIREAgentGuardRoot(t, python, openssl)
+			a.enabledTimer()
+			if _, doc := a.run("timer-check-0644"); func() string { s, _ := spireAgentGuardCheck(doc, "refresh timer"); return s }() != "ok" {
+				t.Fatalf("status on an installed timer: %v", doc)
+			}
+			c.change(t, a)
+			_, doc := a.run("timer-check")
+			state, detail := spireAgentGuardCheck(doc, "refresh timer")
+			if state != "attention" {
+				t.Fatalf("status: %s %s", state, detail)
+			}
+			_, pin := a.run("inspect")
+			// status and pin's inspect only read systemd.
+			if log, err := os.ReadFile(filepath.Join(a.root, "systemd.json.log")); err != nil {
+				t.Fatal(err)
+			} else {
+				for _, call := range strings.Split(strings.TrimSpace(string(log)), "\n") {
+					if !strings.HasPrefix(call, `["show",`) {
+						t.Fatalf("status or pin's inspect ran systemctl %s", call)
+					}
+				}
+			}
+			if c.nothing {
+				if plan, _ := pin["plan"].([]any); pin["ok"] != true || len(plan) != 0 || !strings.HasSuffix(detail, nothingHint) {
+					t.Fatalf("pin changes nothing here, so status should ask for a hand check:\nstatus: %s\npin: %v", detail, pin)
+				}
+				return
+			}
+			if c.refusal == "" {
+				if plan, _ := pin["plan"].([]any); pin["ok"] != true || len(plan) == 0 || !strings.HasSuffix(detail, "; run sudo scripts/remote_alpha_spire_agent.sh pin --apply") || strings.Contains(detail, "by hand") {
+					t.Fatalf("pin installs here, so status should offer pin --apply alone:\nstatus: %s\npin: %v", detail, pin)
+				}
+				return
+			}
+			reason, _ := pin["reason"].(string)
+			if pin["ok"] != false || !strings.Contains(reason, c.refusal) {
+				t.Fatalf("want pin to refuse with %q, got %v", c.refusal, pin)
+			}
+			if !strings.HasSuffix(detail, "; pin refuses until this is fixed by hand: "+reason+"; then run sudo scripts/remote_alpha_spire_agent.sh pin --apply") {
+				t.Fatalf("status does not name pin's refusal as a fix by hand:\nstatus: %s\npin: %s", detail, reason)
+			}
+		})
+	}
+	// A systemctl failure while status reads the timer, in its own read or in
+	// the hint's read of pin's checks, makes the row fail with systemctl's
+	// error; the check returns, so status goes on to its other rows.
+	for _, c := range []struct {
+		name   string
+		failAt int
+	}{{"status_read", 1}, {"hint_read", 3}} {
+		t.Run("systemctl_failure_in_the_"+c.name+"_fails_the_timer_row", func(t *testing.T) {
+			a := newSPIREAgentGuardRoot(t, python, openssl)
+			a.enabledTimer()
+			if _, doc := a.run("timer-check-0644"); func() string { s, _ := spireAgentGuardCheck(doc, "refresh timer"); return s }() != "ok" {
+				t.Fatalf("status on an installed timer: %v", doc)
+			}
+			a.units[spireAgentHelperRefreshUnit+".timer"]["ActiveState"] = "inactive"
+			a.write(filepath.Join(a.root, "fail-show-at"), strconv.Itoa(c.failAt), 0o644)
+			_, doc := a.run("timer-check")
+			state, detail := spireAgentGuardCheck(doc, "refresh timer")
+			if doc["ok"] != true || state != "fail" || !strings.Contains(detail, "systemctl show ") || !strings.Contains(detail, "exited 1: Failed to connect to bus") ||
+				strings.Contains(detail, "by hand") || strings.Contains(detail, "pin --apply") {
+				t.Fatalf("a systemctl failure in the %s: ok=%v reason=%v state=%s detail=%s", c.name, doc["ok"], doc["reason"], state, detail)
+			}
+			if got, err := os.ReadFile(filepath.Join(a.root, "show-count")); err != nil || string(got) != strconv.Itoa(c.failAt) {
+				t.Fatalf("status went on reading systemd after the failed show (count %q, %v)", got, err)
+			}
+			rows := 0
+			for _, row := range doc["checks"].([]any) {
+				if row.(map[string]any)["name"] == "refresh timer" {
+					rows++
+				}
+			}
+			if rows != 1 {
+				t.Fatalf("a systemctl failure in the %s gave %d refresh timer rows, want 1: %v", c.name, rows, doc["checks"])
 			}
 		})
 	}
