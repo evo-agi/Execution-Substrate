@@ -6311,6 +6311,90 @@ Its sourced internal implementation is:
 
 - `scripts/internal/remote_alpha_deploy_es_binaries.sh`
 
+Its payload build, which the stage step runs on the caller's workstation and
+does not stage, is:
+
+- `scripts/internal/remote_alpha_deploy_es_binaries_build.py`
+
+The payload is built from commit `HEAD` of the caller's clone, and root on
+the box builds nothing:
+
+- The stage step runs the clone's own
+  `remote_alpha_deploy_es_binaries_build.py build --out <payload> --commit
+  <HEAD> --go <the go on PATH>`, unprivileged. Its build is the AGS
+  upgrade's hermetic build, with the AGS upgrade's build inputs block and
+  go build info block word for word (section "Remote AGS Upgrade";
+  `TestAGSAndESUpgradesCheckTheBuildInputsAlike` holds the deployment's
+  build, the AGS upgrade's and the ES upgrade's together): go and git work
+  only in a new build root of its own, with a new clone of the commit, new
+  Go folders and an empty `HOME`; modules come only as the commit's
+  `go.sum` pins them; and the build judges what still comes from outside
+  the root (the go program, `GOROOT`, `/usr/bin`, `/bin`, `git`, the
+  temporary folder, the clone's `.git` and the payload folder's place)
+  before go builds. It builds `./cmd/es`, `./cmd/es-runtime-support` and
+  the three config checks with `go build -trimpath -buildvcs=true` and
+  `go1.26.5`, and each binary's own Go build info must name a clean
+  `go1.26.5` build of its package at the commit with exactly the build's
+  settings. The clone's tracked files must be the commit's, since what the
+  stage step stages is the commit: a changed one is refused. Its untracked
+  and ignored files, the default output folder `.out/remote-alpha-m75q`
+  among them, never reach go, and the clone stays as it was (no `git` of the
+  build writes its index). The payload folder must not exist yet; it may lie
+  in the clone's ignored output folder. The build writes
+  `payload/build-provenance.json` (schema
+  `execution-substrate.remote-alpha.es-binary-deployment-payload.v2`: the
+  commit, the Go version, `dirty_worktree: false`, the build commands, each
+  binary's SHA-256 and the time). Any refusal stops the stage step before
+  anything is uploaded, as a `wrapper_tooling_error`.
+- The workstation's Go therefore has to pass the same checks as the box's
+  Go for the upgrades: a Go installation that a group or others can write
+  (Homebrew can leave its folders writable by the `admin` group, for
+  example), or one with an access control list entry that lets another
+  account write, is refused with the path and the fix. The workstation's Go
+  cache and module cache are not used; its module download cache only seeds
+  the build's downloads.
+- The root-owned helper on the box only loads the staged payload. Without
+  one, it reports the blocker `local_payload`, which names the stage step;
+  it no longer builds a payload as root from a tree that holds the sources,
+  with whatever `go` and environment root had.
+- Tests. `scripts/remote_alpha_deploy_es_binaries_build_test.go` runs the
+  build against a throwaway git repository with the AGS upgrade's fake `go`
+  and fixture: the payload and its provenance, also into the clone's
+  ignored output folder past untracked files, which the build leaves as
+  they were; go building each package once into the build root from its
+  clone, with only the root's folders and the fixed settings; and the
+  refusals that reach it (another Go, another commit, a short commit, a
+  changed tracked file, a change in the build's clone while go builds, a
+  checkout `.git` file its group can write, a temporary folder others can
+  write, a `GOROOT` others can write, a go program named by a relative
+  path, a failed build, build info that names another commit or a modified
+  checkout or carries a `DefaultGODEBUG`, a payload folder that exists or
+  that goes into a folder others can write).
+  `scripts/remote_alpha_upgrade_build_isolation_test.go` runs it with the
+  real `go` past a `go.work` above the clone and a go env file, as it runs
+  the upgrades' builds. `scripts/remote_alpha_stage_es_binaries_upload_tree_test.go`
+  runs the stage step's payload tree: the caller's untracked and ignored
+  files, even ones its group can write, its git config in `HOME` and in the
+  environment (`core.autocrlf`, which would check files out with other line
+  ends) and umask `002` change nothing, the caller's clone is left byte for
+  byte as it was, go builds in the build root's clone, the root is removed,
+  and a changed tracked file is refused.
+  `scripts/remote_alpha_deploy_es_binaries_test.go` requires that the
+  helper without a staged payload runs no `go`, even from a tree with the
+  sources.
+- No script builds Go code outside the build inputs block.
+  `scripts/go_build_only_in_shared_block_test.go` fails when a script of
+  the repository (a `.sh`, `.bash` or `.py` file, or one whose first line
+  starts with `#!`) runs `go build`, `go run` or `go install` anywhere else,
+  as a shell command or an argument list, unless the test names the script
+  with its reason: the supported-local setup and proof scripts
+  (`scripts/72_supported_local_setup.sh`, `scripts/73_supported_local_proof.sh`),
+  which build for the developer's own local Docker setup, and
+  `scripts/generate_control_plane_dockerfile.sh`, whose `go build` lines
+  run inside the image build. A named script that builds nothing any more
+  fails it too, and each carrier of the block runs `go build` exactly once,
+  in `go_build`.
+
 When remote staging is used through `--ssh-target`, the helper must stage only
 the minimal helper files plus the built linux/amd64 binary payloads required
 for this surface:
@@ -6339,7 +6423,8 @@ root-owned install step later consumes:
 Execution must still run only from a root-owned staged path under
 `/var/tmp/execution-substrate-remote-alpha/helper-staging/<run-id>/`, not from
 a user-writable upload directory, and the staged provenance record must include
-the local git commit when available, whether the worktree was dirty, the
+the local git commit, whether the worktree was dirty (it cannot be, for a
+tracked file, since the build refuses that), the
 sha256 of each staged helper or payload file, the remote staged path, and the
 remote owner or mode proving the staged tree was root-owned before execution.
 
@@ -6358,9 +6443,12 @@ The required operator flow for this binary-deployment surface is:
    tree before upload and treat any missing staged helper or payload path as
    structured `wrapper_tooling_error` evidence rather than surfacing a raw
    root-owned `install: cannot stat` failure.
-2. Treat check-only as planning evidence only. It must build or locate the
-   repo-owned linux/amd64 artifacts through the established repo build path,
-   record dirty-worktree or build provenance, compare local and live hashes,
+2. Treat check-only as planning evidence only. It must use the staged
+   linux/amd64 payload that the stage step built (above) and record its
+   build provenance (a dirty-worktree build no longer reaches the box: the
+   build refuses a checkout whose tracked files differ from the commit, and
+   builds the commit itself in a new clone), compare local and live
+   hashes,
    and report hash differences as `deployment_needed` rather than as a failed
    host mutation.
 3. Use `--apply` only after explicit approval and after the helper reports no
@@ -7905,7 +7993,8 @@ Operator interface:
   exactly the build's settings, and writes them, mode `0755`, and
   `provenance.json` with their SHA-256 into the new folder. The build is
   the AGS upgrade's hermetic build (section "Remote AGS Upgrade"), by the
-  same rules and the same code, which a test holds together: go and git
+  same rules and the same code (the ES binary deployment's build carries it
+  too, and a test holds the three copies together): go and git
   work only in a new build root of their own, with a new clone of the
   commit, new Go folders and an empty `HOME`, modules come only as the
   commit's `go.sum` pins them, and `build` judges what still comes from
@@ -7966,9 +8055,12 @@ binary deployment ("Remote ES Binary Deployment Surface").
   file does not match the SHA-256 it records
 - `es` or `es-runtime-support` does not name, in its own Go build info (the
   `.go.buildinfo` section that `go version -m` reads, read here without
-  running anything), Go `go1.26.5`, `vcs.revision=<commit>` and
-  `vcs.modified=false`. A test keeps that reader in agreement with
-  `go version -m`. `apply` repeats the check and installs copies with the
+  running anything), a clean `go1.26.5` build of its package
+  (`execution-substrate/cmd/es` or `execution-substrate/cmd/es-runtime-support`)
+  at the commit (`vcs.revision=<commit>`, `vcs.modified=false`), or does not
+  carry exactly the build settings `build` writes, each once: the AGS
+  upgrade's list (section "Remote AGS Upgrade"), checked by the same code. A
+  test keeps that reader in agreement with `go version -m`. `apply` repeats the check and installs copies with the
   same SHA-256. `esconfigcheck` is bound by its owner and SHA-256 only, since the
   upgrade runs it and does not install it
 - the named commit is `16cbf739`, or the host has no shape it knows
@@ -8969,8 +9061,10 @@ status` from that home runs both programs and a plain `go build` there takes
 the `go.work` and the go env file and runs the clone's program, and requires
 binaries that carry neither setting, have mode `0755`, no `core.fsmonitor`
 program run, the clone's index not written, the caller's Go folders and
-temporary folder left empty; and requires that the two upgrades carry the
-build inputs check word for word.
+temporary folder left empty; and requires that the two upgrades and the ES
+binary deployment's build carry the build inputs block and the go build
+info block word for word. It runs the deployment's build with the real
+`go` the same way.
 
 ## Python In The Scripts
 

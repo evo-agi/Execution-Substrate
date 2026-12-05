@@ -1,0 +1,243 @@
+package scripts_test
+
+// The ES binary deployment's build (scripts/internal/remote_alpha_deploy_es_binaries_build.py),
+// which the stage step runs on the caller's workstation, is the hermetic
+// build of the AGS and ES upgrades, with their build inputs block and go
+// build info block (O93-4 of the AGS upgrade's audits): these tests run it
+// with the fake go and the fixture of the AGS upgrade's build tests
+// (newBuildRepo), for what the deployment adds (its five binaries, their
+// build info, its provenance, a payload folder in the clone's output
+// folder) and the block's refusals that reach it.
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+const deployBuildPython = "scripts/internal/remote_alpha_deploy_es_binaries_build.py"
+
+// deployPayload is what the deployment's payload holds, by file and package.
+var deployPayload = [][2]string{
+	{"es", "./cmd/es"}, {"es-runtime-support", "./cmd/es-runtime-support"},
+	{"esconfigcheck", "./scripts/internal/esconfigcheck"}, {"agsconfigcheck", "./scripts/internal/agsconfigcheck"},
+	{"egsconfigcheck", "./scripts/internal/egsconfigcheck"},
+}
+
+func TestRemoteAlphaDeployESBinariesBuild(t *testing.T) {
+	cases := []struct {
+		name     string
+		prepare  func(t *testing.T, r *agsBuildRepo)
+		goVer    string // the fake go's version, go1.26.5 when ""
+		revision string // the commit its build info names, the fixture's when ""
+		modified string // its vcs.modified, false when ""
+		commit   func(head string) string
+		goArg    func(goBin string) string
+		out      func(t *testing.T, r *agsBuildRepo) string
+		says     string // with <base> for the folder that holds the fixture and <commit> for its commit
+	}{
+		{name: "a clean build"},
+		// The default output folder is .out in the clone, which git ignores:
+		// it and other untracked files never reach go.
+		{name: "a payload folder in the clone's ignored output folder, with untracked files", prepare: func(t *testing.T, r *agsBuildRepo) {
+			for name, data := range map[string]string{filepath.Join(".git", "info", "exclude"): ".out/\n", "notes.txt": "x"} {
+				if err := os.WriteFile(filepath.Join(r.repo, name), []byte(data), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.MkdirAll(filepath.Join(r.repo, ".out", "remote-alpha-m75q", "es-binary-deployment-stage"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			dropGroupAndOtherWrite(t, r.repo)
+		}, out: func(t *testing.T, r *agsBuildRepo) string {
+			return filepath.Join(r.repo, ".out", "remote-alpha-m75q", "es-binary-deployment-stage", "payload")
+		}},
+		{name: "another Go", goVer: "go1.26.1", says: "the build needs go1.26.5, found 'go1.26.1'"},
+		{name: "the checkout is at another commit", commit: func(string) string { return strings.Repeat("b", 40) },
+			says: "the checkout is at <commit>, not " + strings.Repeat("b", 40)},
+		{name: "a short commit", commit: func(head string) string { return head[:7] }, says: "the commit must be a full lower-case 40-character SHA-1"},
+		{name: "a changed tracked file", prepare: func(t *testing.T, r *agsBuildRepo) {
+			f, err := os.OpenFile(r.script, os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = f.WriteString("\n# local change\n")
+			_ = f.Close()
+		}, says: "the checkout changes files of commit <commit>, which is what the build builds: " + deployBuildPython + " differs from the commit; commit or stash the changes; nothing was built"},
+		{name: "the build's clone changes while go builds", prepare: func(t *testing.T, r *agsBuildRepo) {
+			if err := os.WriteFile(filepath.Join(r.state, "build-changes"), []byte(".gitignore"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, says: "the build's clone changed while go built: .gitignore differs from the commit"},
+		{name: "a checkout git file its group can write", prepare: func(t *testing.T, r *agsBuildRepo) {
+			if err := os.Chmod(filepath.Join(r.repo, ".git", "HEAD"), 0o664); err != nil {
+				t.Fatal(err)
+			}
+		}, says: "could change what go builds from: the checkout: <base>/repo/.git/HEAD is writable by its group or others (0664)"},
+		{name: "a temporary folder others can write", prepare: func(t *testing.T, r *agsBuildRepo) {
+			if err := os.Chmod(r.tmp, 0o777); err != nil {
+				t.Fatal(err)
+			}
+		}, says: "could change what go builds from: the temporary folder: <base>/tmp is writable by its group or others (0777)"},
+		{name: "a GOROOT others can write", prepare: func(t *testing.T, r *agsBuildRepo) {
+			if err := os.Chmod(filepath.Join(r.state, "goroot"), 0o757); err != nil {
+				t.Fatal(err)
+			}
+		}, says: "could change what go builds from: GOROOT: <base>/state/goroot is writable by its group or others (0757)"},
+		{name: "a go program named by a relative path", goArg: func(string) string { return "go" }, says: "the go program: 'go' is not an absolute path"},
+		{name: "the build fails", prepare: func(t *testing.T, r *agsBuildRepo) {
+			if err := os.WriteFile(filepath.Join(r.state, "build-fails"), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, says: "go build ./cmd/es failed: cmd/ags/main.go:1:1"},
+		{name: "build info names another commit", revision: strings.Repeat("c", 40), says: "es does not carry the commit as a clean build of ./cmd/es"},
+		{name: "build info says modified", modified: "true", says: "es does not carry the commit as a clean build of ./cmd/es"},
+		{name: "build info carries a DefaultGODEBUG", prepare: func(t *testing.T, r *agsBuildRepo) {
+			if err := os.WriteFile(filepath.Join(r.state, "extra-build-info"), []byte("build\tDefaultGODEBUG=tlsrsakex=1\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, says: "es does not carry exactly the Go build settings the remote alpha build writes: it carries DefaultGODEBUG=tlsrsakex=1"},
+		{name: "a payload folder that exists", out: func(t *testing.T, r *agsBuildRepo) string { return t.TempDir() },
+			says: "already exists (File exists); name a new one"},
+		{name: "a payload folder in a folder others can write", out: func(t *testing.T, r *agsBuildRepo) string {
+			drop := filepath.Join(filepath.Dir(r.repo), "drop")
+			if err := os.Mkdir(drop, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(drop, 0o777); err != nil {
+				t.Fatal(err)
+			}
+			return filepath.Join(drop, "payload")
+		}, says: "could change what go builds from: the payload folder: <base>/drop is writable by its group or others (0777)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newBuildRepo(t, deployBuildPython)
+			base := filepath.Dir(r.repo)
+			or := func(value, fallback string) string {
+				if value == "" {
+					return fallback
+				}
+				return value
+			}
+			commit := r.commit
+			if tc.commit != nil {
+				commit = tc.commit(r.commit)
+			}
+			if tc.prepare != nil {
+				tc.prepare(t, r)
+			}
+			goBin := r.fakeGo(or(tc.goVer, "go1.26.5"), or(tc.revision, r.commit), or(tc.modified, "false"))
+			goArg := goBin
+			if tc.goArg != nil {
+				goArg = tc.goArg(goBin)
+			}
+			out := filepath.Join(t.TempDir(), "payload")
+			if tc.out != nil {
+				out = tc.out(t, r)
+			}
+			before := treeListing(t, r.repo)
+			// The caller's settings do not shape the build, git runs from
+			// /usr/bin:/bin and not from the caller's PATH, and no git reads
+			// the caller's git config.
+			callerBin, gitRan := callerGit(t)
+			home, traced := callerGitConfigHome(t, r.repo)
+			_, stderr, code := r.build(goArg, out, commit, "GOFLAGS=-mod=mod", "GOPROXY=http://proxy.invalid", "GOTOOLCHAIN=auto",
+				"GOWORK=auto", "GOENV=/nonexistent/go-env", "CGO_ENABLED=1", "GODEBUG=tlsrsakex=1", "GOEXPERIMENT=boringcrypto",
+				"LD_PRELOAD=/nonexistent.so", "PATH="+callerBin+":/nonexistent:"+os.Getenv("PATH"), "HOME="+home)
+			if _, statErr := os.Lstat(gitRan); statErr == nil {
+				t.Errorf("the build ran the git in the caller's PATH")
+			}
+			if _, statErr := os.Lstat(traced); statErr == nil {
+				t.Errorf("the build's git read the caller's git config")
+			}
+			requireNoBuildRoot(t, r.tmp)
+			if tc.says != "" {
+				says := strings.NewReplacer("<base>", base, "<commit>", r.commit).Replace(tc.says)
+				if code != 1 || !strings.Contains(stderr, says) {
+					t.Fatalf("build: exit %d, stderr %q, want %q", code, stderr, says)
+				}
+				if tc.name != "a payload folder that exists" {
+					if _, err := os.Lstat(out); err == nil {
+						t.Fatalf("a refused build made the payload folder")
+					}
+				}
+				if after := treeListing(t, r.repo); after != before {
+					t.Errorf("the build changed the checkout:\n%s\nwas\n%s", after, before)
+				}
+				return
+			}
+			if code != 0 {
+				t.Fatalf("build: exit %d\n%s", code, stderr)
+			}
+			var prov map[string]any
+			if err := json.Unmarshal([]byte(mustRead(t, filepath.Join(out, "build-provenance.json"))), &prov); err != nil {
+				t.Fatal(err)
+			}
+			if prov["git_commit"] != r.commit || prov["go_version"] != "go1.26.5" || prov["dirty_worktree"] != false || prov["source_kind"] != "local_build" {
+				t.Fatalf("provenance %v", prov)
+			}
+			sums := prov["sha256"].(map[string]any)
+			entries, err := os.ReadDir(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != len(deployPayload)+1 {
+				t.Fatalf("the payload holds %d files, want %d", len(entries), len(deployPayload)+1)
+			}
+			// go gets the root's own folders and the fixed settings, and builds
+			// each package once, in the root's clone, into the root.
+			root := requireHermeticGo(t, filepath.Join(r.state, "go-env"), r.tmp, "")
+			calls := mustRead(t, filepath.Join(r.state, "go-calls"))
+			for _, item := range deployPayload {
+				name, pkg := item[0], item[1]
+				blob := []byte(mustRead(t, filepath.Join(out, name)))
+				if sums[name] != sha256Hex(blob) || !bytes.Contains(blob, []byte("path\texecution-substrate/"+pkg[2:]+"\n")) {
+					t.Errorf("%s: sha256 %v, or not a build of %s", name, sums[name], pkg)
+				}
+				if mode := modeOf(t, filepath.Join(out, name)); mode != 0o755 {
+					t.Errorf("%s has mode %04o, want 0755", name, mode)
+				}
+				if want := "build -trimpath -buildvcs=true -o " + filepath.Join(root, "out", name) + " " + pkg + "\n"; strings.Count(calls, want) != 1 {
+					t.Errorf("go calls %q lack %q once", calls, want)
+				}
+			}
+			if strings.Count(calls, "build ") != len(deployPayload) {
+				t.Errorf("go calls %q, want %d builds", calls, len(deployPayload))
+			}
+			if held := mustRead(t, filepath.Join(r.state, "go-home")); held != "" {
+				t.Errorf("go's HOME held %q", held)
+			}
+			// The build changes nothing in the checkout but the payload folder
+			// it was asked for.
+			after := treeListing(t, r.repo)
+			if rel, err := filepath.Rel(r.repo, out); err == nil && !strings.HasPrefix(rel, "..") {
+				var kept []string
+				for _, line := range strings.Split(after, "\n") {
+					if !strings.HasPrefix(line, filepath.ToSlash(rel)) {
+						kept = append(kept, line)
+					}
+				}
+				after = strings.Join(kept, "\n")
+			}
+			if after != before {
+				t.Errorf("the build changed the checkout:\n%s\nwas\n%s", after, before)
+			}
+		})
+	}
+}
+
+// The deployment's build needs the Go the deployment's other steps name.
+func TestRemoteAlphaDeployESBinariesBuildNeedsTheDeploymentsGo(t *testing.T) {
+	shell := mustRead(t, repoPath("scripts/internal/remote_alpha_deploy_es_binaries.sh"))
+	helper := mustRead(t, repoPath(deployBuildPython))
+	want := regexp.MustCompile(`(?m)^remote_alpha_deploy_es_binaries_required_go_version="(go[0-9.]+)"$`).FindStringSubmatch(shell)
+	got := regexp.MustCompile(`(?m)^SUPPORTED_GO_VERSION = "(go[0-9.]+)"$`).FindStringSubmatch(helper)
+	if want == nil || got == nil || want[1] != got[1] {
+		t.Fatalf("the deployment names %v and its build %v", want, got)
+	}
+}

@@ -7,6 +7,7 @@ package scripts_test
 // failure, so a failed step stops the tree there.
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -38,49 +39,149 @@ if remote_alpha_deploy_es_binaries_stage_make_local_upload_tree %q; then echo "t
 		}
 	})
 
+	// The payload tree is the deployment's build (TestRemoteAlphaDeployESBinariesBuild
+	// tests it): without a go program, or in a folder that is no clone, it
+	// stops and leaves no build provenance.
 	for _, tc := range []struct {
-		name      string
-		toolchain string // exit status of the toolchain check
-		failBuild string // the go build target that fails, if any
-		wantBuild []string
+		name  string
+		goBin bool
 	}{
-		{"failed toolchain check", "1", "", nil},
-		{"failed first build", "0", "./cmd/es", []string{"./cmd/es"}},
-		{"failed second build", "0", "./cmd/es-runtime-support", []string{"./cmd/es", "./cmd/es-runtime-support"}},
-		{"failed ES config check build", "0", "./scripts/internal/esconfigcheck", []string{"./cmd/es", "./cmd/es-runtime-support", "./scripts/internal/esconfigcheck"}},
-		{"failed EGS config check build", "0", "./scripts/internal/egsconfigcheck", []string{"./cmd/es", "./cmd/es-runtime-support", "./scripts/internal/esconfigcheck", "./scripts/internal/agsconfigcheck", "./scripts/internal/egsconfigcheck"}},
+		{"no go program", false},
+		{"no clone", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			tmp := t.TempDir()
 			fakeBin := filepath.Join(tmp, "bin")
-			goLog := filepath.Join(tmp, "go.log")
 			if err := os.Mkdir(fakeBin, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			writeExecutable(t, fakeBin, "go", fmt.Sprintf(`#!/usr/bin/env bash
-target="${!#}"
-printf '%%s\n' "${target}" >> %q
-[[ "${target}" != %q ]]
-`, goLog, tc.failBuild))
+			if tc.goBin {
+				writeExecutable(t, fakeBin, "go", "#!/bin/sh\nexit 0\n")
+			}
+			// A folder that is no clone: there is no commit to deploy.
+			emptyRepo := filepath.Join(tmp, "repo")
+			if err := os.MkdirAll(filepath.Join(emptyRepo, "scripts", "internal"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(emptyRepo, filepath.FromSlash(deployBuildPython)), []byte(mustRead(t, repoPath(deployBuildPython))), 0o644); err != nil {
+				t.Fatal(err)
+			}
 			payload := filepath.Join(tmp, "payload")
 			output, err := runSourcedESBinaryDeploymentHelper(t, envWithPath(fakeBin), fmt.Sprintf(`
-remote_alpha_deploy_es_binaries_require_supported_go_toolchain() { return %s; }
+REPO_ROOT=%q
 if remote_alpha_deploy_es_binaries_stage_make_local_payload_tree %q; then echo "payload built"; else echo "payload refused"; fi
-`, tc.toolchain, payload))
+`, emptyRepo, payload))
 			if err != nil || !strings.Contains(string(output), "payload refused") {
 				t.Fatalf("payload tree did not stop: %v\n%s", err, output)
 			}
-			var builds []string
-			if log := strings.TrimSpace(readIfExists(goLog)); log != "<missing>" && log != "" {
-				builds = strings.Split(log, "\n")
-			}
-			if strings.Join(builds, " ") != strings.Join(tc.wantBuild, " ") {
-				t.Fatalf("payload tree ran builds %q, want %q", builds, tc.wantBuild)
+			if tc.goBin && !strings.Contains(string(output), "remote alpha ES binary deployment refused: "+emptyRepo+" is not a git clone with a commit to deploy") {
+				t.Fatalf("the payload tree did not say why it refused:\n%s", output)
 			}
 			if _, err := os.Stat(filepath.Join(payload, "build-provenance.json")); !os.IsNotExist(err) {
 				t.Fatalf("payload tree wrote build provenance after a failed step: %v", err)
 			}
+		})
+	}
+}
+
+// The deployment stages commit HEAD of the caller's clone, whose own build
+// helper builds the payload in a build root of its own, from a new clone of
+// that commit (the hermetic build, TestRemoteAlphaDeployESBinariesBuild):
+// so the caller's clone may hold untracked and ignored files, the default
+// output folder .out among them, even ones its group can write, and stays
+// as it was; a change to a tracked file, which would not be what is
+// staged, is refused; and neither the caller's git config, in HOME and in
+// the environment, nor its umask reaches the build.
+func TestRemoteAlphaStageESBinariesPayloadIsBuiltFromTheCommitOfHEAD(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		prepare func(t *testing.T, r *agsBuildRepo)
+		says    string // with <commit> for the fixture's commit
+	}{
+		{name: "untracked and ignored files of the caller's clone", prepare: func(t *testing.T, r *agsBuildRepo) {
+			if err := os.WriteFile(filepath.Join(r.repo, ".git", "info", "exclude"), []byte(".out/\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(r.repo, ".out", "remote-alpha-m75q"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{".out/remote-alpha-m75q/es-binary-deployment-check-only.json", "notes.txt"} {
+				if err := os.WriteFile(filepath.Join(r.repo, filepath.FromSlash(name)), []byte("{}\n"), 0o666); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(filepath.Join(r.repo, filepath.FromSlash(name)), 0o666); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}},
+		{name: "a changed tracked file", prepare: func(t *testing.T, r *agsBuildRepo) {
+			f, err := os.OpenFile(r.script, os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = f.WriteString("\n# local change\n")
+			_ = f.Close()
+		}, says: "remote alpha ES binary deployment build refused: the checkout changes files of commit <commit>, which is what the build builds: " +
+			deployBuildPython + " differs from the commit; commit or stash the changes; nothing was built"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newBuildRepo(t, deployBuildPython)
+			r.fakeGo("go1.26.5", r.commit, "false")
+			tc.prepare(t, r)
+			before := treeListing(t, r.repo)
+			payload := filepath.Join(t.TempDir(), "payload")
+			// The caller's git config, in HOME and in the environment, would
+			// check the files out with CRLF line ends, which the build's
+			// clone comparison refuses.
+			home := t.TempDir()
+			if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte("[core]\n\tautocrlf = true\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			// Go folders of the fixture's own, as its build runs get, so that
+			// a module download cache of the caller's is no seed here.
+			env := envWithPath(r.state, "TMPDIR="+r.tmp, "HOME="+home,
+				"GOCACHE="+filepath.Join(r.state, "gocache"), "GOMODCACHE="+filepath.Join(r.state, "gomodcache"), "GOPATH="+filepath.Join(r.state, "gopath"),
+				"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=core.autocrlf", "GIT_CONFIG_VALUE_0=true")
+			output, err := runSourcedESBinaryDeploymentHelper(t, env, fmt.Sprintf(`
+REPO_ROOT=%q
+umask 0002
+if remote_alpha_deploy_es_binaries_stage_make_local_payload_tree %q; then echo "payload built"; else echo "payload refused"; fi
+`, r.repo, payload))
+			if err != nil {
+				t.Fatalf("payload tree: %v\n%s", err, output)
+			}
+			if after := treeListing(t, r.repo); after != before {
+				t.Errorf("the payload tree changed the caller's clone:\n%s\nwant\n%s", after, before)
+			}
+			requireNoBuildRoot(t, r.tmp)
+			if tc.says != "" {
+				says := strings.ReplaceAll(tc.says, "<commit>", r.commit)
+				if !strings.Contains(string(output), "payload refused") || !strings.Contains(string(output), says) {
+					t.Fatalf("the payload tree did not refuse with %q:\n%s", says, output)
+				}
+				if _, err := os.Lstat(payload); !os.IsNotExist(err) {
+					t.Fatalf("a refused payload tree made the payload folder: %v", err)
+				}
+				return
+			}
+			if !strings.Contains(string(output), "payload built") {
+				t.Fatalf("payload tree refused:\n%s", output)
+			}
+			var prov map[string]any
+			if err := json.Unmarshal([]byte(mustRead(t, filepath.Join(payload, "build-provenance.json"))), &prov); err != nil {
+				t.Fatal(err)
+			}
+			if prov["git_commit"] != r.commit || prov["dirty_worktree"] != false {
+				t.Fatalf("provenance %v", prov)
+			}
+			for _, item := range deployPayload {
+				if _, err := os.Stat(filepath.Join(payload, item[0])); err != nil {
+					t.Errorf("the payload lacks %s: %v", item[0], err)
+				}
+			}
+			// go built in the build root's clone, with the root's folders.
+			requireHermeticGo(t, filepath.Join(r.state, "go-env"), r.tmp, "")
 		})
 	}
 }
@@ -94,7 +195,7 @@ func TestRemoteAlphaStageESBinariesLocalUploadTreeStepsReturnOnFailure(t *testin
 	}
 	for name, want := range map[string]int{
 		"remote_alpha_deploy_es_binaries_stage_make_local_upload_tree":  3,
-		"remote_alpha_deploy_es_binaries_stage_make_local_payload_tree": 7,
+		"remote_alpha_deploy_es_binaries_stage_make_local_payload_tree": 2,
 	} {
 		start := "\n" + name + "() {\n"
 		i := strings.Index(helper, start)
@@ -103,13 +204,10 @@ func TestRemoteAlphaStageESBinariesLocalUploadTreeStepsReturnOnFailure(t *testin
 		}
 		body := helper[i+len(start):]
 		body = body[:strings.Index(body, "\n}\n")]
-		if j := strings.Index(body, "<<'PY'"); j >= 0 {
-			body = body[:j]
-		}
 		steps := 0
 		for _, line := range strings.Split(body, "\n") {
 			trimmed := strings.TrimSpace(line)
-			for _, prefix := range []string{"mkdir ", "cp ", "env GOTOOLCHAIN=local ", "remote_alpha_deploy_es_binaries_require_supported_go_toolchain"} {
+			for _, prefix := range []string{"mkdir ", "cp ", "go_program=", "commit=", "changes=", "source_root="} {
 				if !strings.HasPrefix(trimmed, prefix) {
 					continue
 				}
