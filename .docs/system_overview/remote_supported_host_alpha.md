@@ -6320,8 +6320,8 @@ The payload is built from commit `HEAD` of the caller's clone, and root on
 the box builds nothing:
 
 - The stage step runs the clone's own
-  `remote_alpha_deploy_es_binaries_build.py build --out <payload> --commit
-  <HEAD> --go <the go on PATH>`, unprivileged. Its build is the AGS
+  `remote_alpha_deploy_es_binaries_build.py build --out <upload>/payload
+  --commit <HEAD> --go <the go on PATH> --scripts`, unprivileged. Its build is the AGS
   upgrade's hermetic build, with the AGS upgrade's build inputs block and
   go build info block word for word (section "Remote AGS Upgrade";
   `TestAGSAndESUpgradesCheckTheBuildInputsAlike` holds the deployment's
@@ -6331,7 +6331,8 @@ the box builds nothing:
   `go.sum` pins them; and the build judges what still comes from outside
   the root (the go program, `GOROOT`, `/usr/bin`, `/bin`, `git`, the
   temporary folder, the clone's `.git` and the payload folder's place)
-  before go builds. It builds `./cmd/es`, `./cmd/es-runtime-support` and
+  before go builds, every folder and link on the way to each, and on macOS
+  their volumes (section "Remote AGS Upgrade"). It builds `./cmd/es`, `./cmd/es-runtime-support` and
   the three config checks with `go build -trimpath -buildvcs=true` and
   `go1.26.5`, and each binary's own Go build info must name a clean
   `go1.26.5` build of its package at the commit with exactly the build's
@@ -6344,8 +6345,19 @@ the box builds nothing:
   `payload/build-provenance.json` (schema
   `execution-substrate.remote-alpha.es-binary-deployment-payload.v2`: the
   commit, the Go version, `dirty_worktree: false`, the build commands, each
-  binary's SHA-256 and the time). Any refusal stops the stage step before
-  anything is uploaded, as a `wrapper_tooling_error`.
+  binary's SHA-256 and the time). With `--scripts` it also writes the
+  deployment's two scripts, which root runs on the box, from its own clone
+  of the commit into `scripts/` next to the payload folder, each read once
+  and compared with the commit's blob and mode, and refuses a `scripts`
+  folder that is already there: the stage step copies nothing from the
+  clone's worktree, so everything root receives is the commit's, whatever
+  the worktree holds and whenever it changes. Any refusal stops the stage
+  step before anything is uploaded, as a `wrapper_tooling_error`.
+- The stage step makes the upload folder, the payload folder's place, `0700`
+  whatever the caller's umask, and only looks `go` up on `PATH`: it runs no
+  `go` before the build has judged the program, and the build refuses a Go
+  other than `go1.26.5` itself. The staging record names the commit the
+  stage step handed to the build; `HEAD` is read once.
 - The workstation's Go therefore has to pass the same checks as the box's
   Go for the upgrades: a Go installation that a group or others can write
   (Homebrew can leave its folders writable by the `admin` group, for
@@ -6367,27 +6379,48 @@ the box builds nothing:
   changed tracked file, a change in the build's clone while go builds, a
   checkout `.git` file its group can write, a temporary folder others can
   write, a `GOROOT` others can write, a go program named by a relative
-  path, a failed build, build info that names another commit or a modified
-  checkout or carries a `DefaultGODEBUG`, a payload folder that exists or
-  that goes into a folder others can write).
+  path, a failed build, build info that names another commit, another
+  package, another Go or a modified checkout or carries a `DefaultGODEBUG`,
+  a payload folder that exists or that goes into a folder others can
+  write), and the record's schema, build commands, empty status and time;
+  with `--scripts`, a `scripts` folder that exists is refused.
   `scripts/remote_alpha_upgrade_build_isolation_test.go` runs it with the
   real `go` past a `go.work` above the clone and a go env file, as it runs
   the upgrades' builds. `scripts/remote_alpha_stage_es_binaries_upload_tree_test.go`
-  runs the stage step's payload tree: the caller's untracked and ignored
-  files, even ones its group can write, its git config in `HOME` and in the
-  environment (`core.autocrlf`, which would check files out with other line
-  ends) and umask `002` change nothing, the caller's clone is left byte for
-  byte as it was, go builds in the build root's clone, the root is removed,
-  and a changed tracked file is refused.
+  runs the stage step's upload tree, the step `stage_main` runs, under umask
+  `002`: the caller's untracked and ignored files, even ones its group can
+  write, and its git config in `HOME` and in the environment
+  (`core.autocrlf`, which would check files out with other line ends)
+  change nothing, the upload folder is `0700`, the caller's clone is left
+  byte for byte as it was, go builds in the build root's clone, the root is
+  removed, and a changed tracked file is refused; the two scripts in the
+  upload tree are the commit's even when the worktree's copies change at
+  copy time and are put back before the build compares them, or change
+  while go builds. The stage step runs no `go` in a folder others can write
+  (`remote_alpha_deploy_es_binaries_build_test.go`), and its record names
+  the commit built when `HEAD` moves while go builds.
+  `scripts/remote_alpha_upgrade_build_hermetic_test.go` holds the path
+  judge to links on the way, to `statfs` (crafted bytes) and to the files
+  handed on from the clone, in all three carriers; on macOS,
+  `scripts/remote_alpha_build_volume_ownership_darwin_test.go` attaches a
+  disk image with `-owners off` (refused) and `-owners on` (not refused).
   `scripts/remote_alpha_deploy_es_binaries_test.go` requires that the
   helper without a staged payload runs no `go`, even from a tree with the
   sources.
-- No script builds Go code outside the build inputs block.
+- A text guard keeps Go builds in the build inputs block.
   `scripts/go_build_only_in_shared_block_test.go` fails when a script of
   the repository (a `.sh`, `.bash` or `.py` file, or one whose first line
-  starts with `#!`) runs `go build`, `go run` or `go install` anywhere else,
-  as a shell command or an argument list, unless the test names the script
-  with its reason: the supported-local setup and proof scripts
+  starts with `#!`, a choice it tests) runs `go build`, `go run` or
+  `go install` anywhere else in one of the shapes its pattern test lists: a
+  shell command (also with `go -C <dir>`, a versioned go, go found by
+  `$(command -v go)`, `$(which go)` or `$(type -P go)`, or continued over
+  lines with a backslash), an argument list (also with `-C <dir>` or
+  `*flags` before the command, or `["go"] + ["build", ...]`), and in Python
+  a shell string run by `os.system`, `os.popen`, `shell=True`,
+  `shlex.split` or `sh -c`. It reads one line at a time, so it does not see
+  a command assembled across lines or in variables, a go program held in a
+  variable whose name does not hold go, or `eval`: review remains the check
+  for those. It fails unless the test names the script with its reason: the supported-local setup and proof scripts
   (`scripts/72_supported_local_setup.sh`, `scripts/73_supported_local_proof.sh`),
   which build for the developer's own local Docker setup, and
   `scripts/generate_control_plane_dockerfile.sh`, whose `go build` lines
@@ -6399,8 +6432,9 @@ When remote staging is used through `--ssh-target`, the helper must stage only
 the minimal helper files plus the built linux/amd64 binary payloads required
 for this surface:
 
-- `scripts/remote_alpha_deploy_es_binaries.sh`
-- `scripts/internal/remote_alpha_deploy_es_binaries.sh`
+- `scripts/remote_alpha_deploy_es_binaries.sh` and
+  `scripts/internal/remote_alpha_deploy_es_binaries.sh`, as the build wrote
+  them from its clone of the commit
 - one staged payload file for `/usr/local/lib/execution-substrate/bin/es`
 - one staged payload file for `/usr/local/bin/es-runtime-support`
 - three staged config checks, `payload/esconfigcheck`,
@@ -8743,7 +8777,16 @@ Operator interface:
   account other than the builder and root a right that writes, and a list
   that does not read as `acl_to_text` writes one (a word it does not write
   for the entry's kind, inheritance or rights, an empty one too) is
-  refused. A folder
+  refused. Each path is followed one name at a time, as the kernel follows
+  it: a symbolic link on the way is read and its target followed from the
+  folder that holds it, and every folder and link reached is judged, so a
+  link anywhere on the path, and the folder that holds it, are held to the
+  same rules (more than 40 links on one path are refused). On macOS a
+  folder or file on a volume mounted with ownership ignored (Finder's
+  "Ignore ownership on this volume", `noowners`, `hdiutil -owners off`) is
+  refused, since there every account but root sees itself as the owner of
+  every file; `build` reads each volume's flags once with `statfs`, and
+  refuses one it cannot read. A folder
   that does not exist yet must be one that no other account can make first.
   The payload folder goes into a folder that only the builder and root can
   change, or one with the sticky bit, so that no other account can put

@@ -1274,11 +1274,16 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"linuxSetupFakeValidateTarEffectPath(path, path, extractionRoot)",
 	)
 
+	// The stage step leaves the Go version to its build, which judges the go
+	// program before it runs it: the stage step runs no go of its own
+	// (RT95-3 of the red-team of PR 95).
 	remoteAlphaBuild := mustRead(t, "scripts/internal/remote_alpha_deploy_es_binaries.sh")
 	assertContainsAll(t, "Remote Alpha Go build policy", remoteAlphaBuild,
-		"remote_alpha_deploy_es_binaries_required_go_version=\"go1.26.5\"",
-		"env GOTOOLCHAIN=local go version",
 		"python3 -I -B \"${REPO_ROOT}/scripts/internal/remote_alpha_deploy_es_binaries_build.py\" build",
+	)
+	assertContainsNone(t, "Remote Alpha Go build policy", remoteAlphaBuild,
+		"go version",
+		"remote_alpha_deploy_es_binaries_required_go_version",
 	)
 	// The deployment's payload build: the build inputs block of the AGS and
 	// ES upgrades, which pins the toolchain and the CGO-free linux/amd64
