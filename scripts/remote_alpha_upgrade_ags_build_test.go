@@ -591,7 +591,7 @@ func TestAGSUpgradeBuildRefuses(t *testing.T) {
 				t.Fatal(err)
 			}
 			return r.fakeGo("go1.26.5", r.commit, "false"), "", r.commit
-		}, "ags does not carry exactly the Go build settings this upgrade's build writes: it carries DefaultGODEBUG=tlsrsakex=1"},
+		}, "ags does not carry exactly the Go build settings the remote alpha build writes: it carries DefaultGODEBUG=tlsrsakex=1"},
 		{"the build fails", func(r *agsBuildRepo) (string, string, string) {
 			if err := os.WriteFile(filepath.Join(r.state, "build-fails"), nil, 0o644); err != nil {
 				t.Fatal(err)
