@@ -686,9 +686,39 @@ func TestScriptsBuildsJudgeEveryLinkOnTheWay(t *testing.T) {
 	link("ok-go", filepath.Join(base, "safe/go"))
 	link("loop1", filepath.Join(base, "loop2"))
 	link("loop2", filepath.Join(base, "loop1"))
-	// Others may write the folder that holds the middle links.
-	if err := os.Chmod(filepath.Join(base, "open"), 0o777); err != nil {
-		t.Fatal(err)
+	// ".." after a link goes up from where the link led, as the kernel goes
+	// (C95-2 and S95-6 of the rechecks of PR 95): f/abs/../x and
+	// f/rel/../x reach safe/p/x, which others can write, and not f/x, which
+	// is tight, nor safe/p/t/x, which does not exist; the same for the file
+	// g. A judge that ignored ".." or took it from the path's text would
+	// accept them.
+	for _, rel := range []string{"f", "f/x", "safe/p", "safe/p/t", "safe/p/x"} {
+		mkdir(rel, 0o755)
+	}
+	for rel, mode := range map[string]os.FileMode{"f/g": 0o644, "safe/p/g": 0o666} {
+		if err := os.WriteFile(filepath.Join(base, rel), []byte("x\n"), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Join(base, rel), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link("f/abs", filepath.Join(base, "safe/p/t"))
+	link("f/rel", "../safe/p/t")
+	// A chain of 41 links in a tight folder, c0 -> c1 -> ... -> c40 -> safe:
+	// from c1 the path passes 40 links, from c0 41, one more than the
+	// kernel follows.
+	mkdir("chain", 0o755)
+	for i := 0; i < 40; i++ {
+		link(fmt.Sprintf("chain/c%d", i), fmt.Sprintf("c%d", i+1))
+	}
+	link("chain/c40", filepath.Join(base, "safe"))
+	// Others may write the folder that holds the middle links, and
+	// safe/p/x.
+	for _, rel := range []string{"open", "safe/p/x"} {
+		if err := os.Chmod(filepath.Join(base, rel), 0o777); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// The build names folders by where it reaches them, which on macOS is
 	// under /private/var, not /var.
@@ -713,6 +743,12 @@ print(json.dumps({
   "one link, tight, walk": m.build_path_problems(p("ok-go"), me, walk=True),
   "dot dot, tight": m.build_path_problems(p("safe/a/../y"), me),
   "loop": m.build_path_problems(p("loop1/x"), me),
+  "abs link, dot dot": m.build_path_problems(p("f/abs/../x"), me),
+  "rel link, dot dot": m.build_path_problems(p("f/rel/../x"), me),
+  "abs link, dot dot, file": m.build_path_problems(p("f/abs/../g"), me, kind="file"),
+  "rel link, dot dot, file": m.build_path_problems(p("f/rel/../g"), me, kind="file"),
+  "40 links": m.build_path_problems(p("chain/c1/a"), me),
+  "41 links": m.build_path_problems(p("chain/c0/a"), me),
 }))`
 	refusesOpen := func(problems []string, prefix string) bool {
 		for _, p := range problems {
@@ -743,6 +779,22 @@ print(json.dumps({
 			}
 			if want := filepath.Join(base, "loop1/x") + ": too many symbolic links on the way"; !slices.Contains(got["loop"], want) {
 				t.Errorf("a loop of links: %q, want %q", got["loop"], want)
+			}
+			for name, want := range map[string]string{
+				"abs link, dot dot":       filepath.Join(realBase, "safe/p/x") + " is writable by its group or others (0777)",
+				"rel link, dot dot":       filepath.Join(realBase, "safe/p/x") + " is writable by its group or others (0777)",
+				"abs link, dot dot, file": filepath.Join(realBase, "safe/p/g") + " is writable by its group or others (0666)",
+				"rel link, dot dot, file": filepath.Join(realBase, "safe/p/g") + " is writable by its group or others (0666)",
+			} {
+				if !slices.Equal(got[name], []string{want}) {
+					t.Errorf("%s: %q, want only %q", name, got[name], want)
+				}
+			}
+			if len(got["40 links"]) != 0 {
+				t.Errorf("a path through 40 links in a tight folder: refused: %q", got["40 links"])
+			}
+			if want := []string{filepath.Join(base, "chain/c0/a") + ": too many symbolic links on the way"}; !slices.Equal(got["41 links"], want) {
+				t.Errorf("a path through 41 links: %q, want %q", got["41 links"], want)
 			}
 		})
 	}
