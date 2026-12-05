@@ -57,8 +57,12 @@ print(json.dumps({"root": [flags, on], "volume": [vflags, von],
 			}
 			hdiutil("attach", "-quiet", "-nobrowse", "-noautoopen", "-noverify", "-owners", owners, "-mountpoint", mnt, image)
 			t.Cleanup(func() {
-				if out, err := exec.Command("/usr/bin/hdiutil", "detach", "-quiet", mnt).CombinedOutput(); err != nil {
-					if out2, err2 := exec.Command("/usr/bin/hdiutil", "detach", "-quiet", "-force", mnt).CombinedOutput(); err2 != nil {
+				detach := exec.Command("/usr/bin/hdiutil", "detach", "-quiet", mnt)
+				detach.Dir = work
+				if out, err := detach.CombinedOutput(); err != nil {
+					force := exec.Command("/usr/bin/hdiutil", "detach", "-quiet", "-force", mnt)
+					force.Dir = work
+					if out2, err2 := force.CombinedOutput(); err2 != nil {
 						t.Errorf("hdiutil detach: %v %s; -force: %v %s", err, out, err2, out2)
 					}
 				}
