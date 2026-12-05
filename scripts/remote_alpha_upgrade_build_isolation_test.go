@@ -37,10 +37,10 @@ const goWorkGodebug = "tlsrsakex=1"
 const goEnvAMD64 = "v3"
 
 type isolationClone struct {
-	repo, script, commit, goBin, home string
-	goFolders                         []string    // GOCACHE, GOMODCACHE and GOPATH, as environment entries
-	monitored                         string      // what the core.fsmonitor programs write when git runs them
-	index                             os.FileInfo // the clone's .git/index before the build
+	repo, script, commit, goBin, home, tmp string
+	goFolders                              []string    // GOCACHE, GOMODCACHE and GOPATH, as environment entries
+	monitored                              string      // what the core.fsmonitor programs write when git runs them
+	index                                  os.FileInfo // the clone's .git/index before the build
 }
 
 // newIsolationClone makes a git clone of a module named execution-substrate
@@ -66,7 +66,10 @@ func newIsolationClone(t *testing.T, script string, packages []string) *isolatio
 	}
 	goBin = privateGo(t, goBin)
 	base := t.TempDir()
-	c := &isolationClone{repo: filepath.Join(base, "repo"), goBin: goBin, home: filepath.Join(t.TempDir(), "home")}
+	c := &isolationClone{repo: filepath.Join(base, "repo"), goBin: goBin, home: filepath.Join(t.TempDir(), "home"), tmp: t.TempDir()}
+	if err := os.Chmod(c.tmp, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	goDir := t.TempDir()
 	for _, folder := range []struct{ key, name string }{{"GOCACHE", "gocache"}, {"GOMODCACHE", "gomodcache"}, {"GOPATH", "gopath"}} {
 		path := filepath.Join(goDir, folder.name)
@@ -294,7 +297,7 @@ func (c *isolationClone) build(t *testing.T) string {
 	out := filepath.Join(t.TempDir(), "payload")
 	cmd := exec.Command("python3", "-I", "-B", c.script, "build", "--out", out, "--commit", c.commit, "--go", c.goBin)
 	cmd.Dir = t.TempDir()
-	cmd.Env = append(append(os.Environ(), c.goFolders...), "GOWORK=", "GOENV=", "GOAMD64=", "HOME="+c.home, "XDG_CONFIG_HOME=")
+	cmd.Env = append(append(os.Environ(), c.goFolders...), "GOWORK=", "GOENV=", "GOAMD64=", "HOME="+c.home, "XDG_CONFIG_HOME=", "TMPDIR="+c.tmp)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, output)
 	}
@@ -323,28 +326,17 @@ func (c *isolationClone) requireUntouched(t *testing.T, out string, names []stri
 			t.Errorf("%s carries GOAMD64 %q, want v1: the caller's go env file reached the build", name, got)
 		}
 	}
-	// go ran with umask 077: what it added to the Go cache is the builder's
-	// alone, so the next build does not refuse it.
-	cache := strings.TrimPrefix(c.goFolders[0], "GOCACHE=")
-	entries := 0
-	if err := filepath.WalkDir(cache, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	// The build used none of the caller's Go folders (check 4 of the AGS
+	// upgrade, U93-1): go got new ones in the build's root, which the build
+	// removed.
+	for _, entry := range c.goFolders {
+		folder := entry[strings.Index(entry, "=")+1:]
+		if entries, err := os.ReadDir(folder); err != nil || len(entries) != 0 {
+			t.Errorf("the build used the caller's %s (%d entries, %v)", entry, len(entries), err)
 		}
-		info, err := os.Lstat(path)
-		if err != nil {
-			return err
-		}
-		entries++
-		if path != cache && info.Mode().Perm()&0o077 != 0 {
-			t.Errorf("go left %s in the Go cache with mode %v", path, info.Mode().Perm())
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
 	}
-	if entries < 10 {
-		t.Errorf("the Go cache holds %d entries: the build did not use it", entries)
+	if entries, err := os.ReadDir(c.tmp); err != nil || len(entries) != 0 {
+		t.Errorf("the build left %d entries in the temporary folder (%v)", len(entries), err)
 	}
 }
 
@@ -399,7 +391,7 @@ m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 m.BUILD_PATH = sys.argv[2]
 a = json.loads(sys.argv[3])
-print(json.dumps(m.build_input_problems(os.geteuid(), a["go_env"], a["tmpdir"], a["repo"], a["out"])))
+print(json.dumps(m.build_input_problems(os.geteuid(), a["goroot"], a["tmpdir"], a["repo"], a["out"])))
 `
 
 // The build checks the folders of its PATH and the git there as it checks
@@ -423,7 +415,7 @@ func TestAGSAndESUpgradesCheckThePathFoldersAndGit(t *testing.T) {
 				}
 			}
 			args := map[string]any{
-				"go_env": map[string]string{"GOROOT": folder("goroot"), "GOCACHE": folder("gocache"), "GOMODCACHE": folder("gomodcache"), "GOPATH": folder("gopath")},
+				"goroot": folder("goroot"),
 				"tmpdir": folder("tmp"), "repo": filepath.Dir(folder("repo/.git")), "out": filepath.Join(base, "payload"),
 			}
 			bin, other := folder("bin"), folder("other")

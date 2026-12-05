@@ -50,6 +50,7 @@ prints key or token material.
 
 import argparse
 import base64
+import ctypes
 import errno
 import fcntl
 import grp
@@ -2069,51 +2070,70 @@ def build_settings_problem(blob, what):
 
 
 # --- build inputs ---
-# What go builds from. go reads the standard library and its tools from
-# GOROOT, takes a compiled package from GOCACHE after checking only its
-# size, reads modules from GOMODCACHE without hashing them again, keeps the
-# checksum database's state under GOPATH, runs git from PATH for the VCS
-# stamp, works in the temporary folder, and compiles the clone's files. An
-# account that could change any of them, or the go program, could change the
-# binaries while their build info still named a clean build of the commit.
-# So build refuses unless only the builder and root can change each: every
-# folder from / down to it must be the builder's or root's and writable by
-# neither its group nor others (a folder above it may be, when it has the
-# sticky bit, as /tmp has, and so may the temporary folder itself), and so
-# must everything in GOROOT, GOCACHE, GOMODCACHE and the clone, with no
-# symbolic link there. A folder that does not exist yet must be one that no
-# other account can make first. The payload folder goes into a folder that
-# only the builder and root can change, or one with the sticky bit, so that
-# no other account can put another folder in its place before root takes it.
+# The build is hermetic by construction (check 4 of the AGS upgrade, U93-1
+# and U93-2): go and git work only in a new folder of the build's own, the
+# build root, which tempfile.mkdtemp makes in the temporary folder (mode
+# 0700, made by that call alone); build refuses a root that carries an
+# access control list, so that no account but the builder and root can
+# reach anything in it. In the root go gets a new Go cache, module cache,
+# GOPATH, HOME and TMPDIR, so no cache of the caller's is used, and git a
+# new clone of the commit: git init with no template (so no hook), a git
+# config that build writes itself, and git fetch of the commit by its id
+# from the checkout, whose pack transfer hashes every object it receives.
+# So the clone holds exactly the commit's files, whatever the checkout's
+# objects, refs, worktree and attributes hold. The modules go needs come
+# through go's own module download: GOPROXY is the caller's module download
+# cache as a file:// proxy, then https://proxy.golang.org (no direct, so no
+# version control program runs), and go checks every module's go.mod and
+# files against the commit's go.sum (GOFLAGS=-mod=readonly, GOSUMDB=off),
+# so that cache only supplies bytes the commit pins. The binaries are built
+# into the root and checked there, and the bytes checked are the bytes that
+# write_payload writes into the payload folder.
 #
-# What git reads. go runs git status and git log in the clone for the VCS
-# stamp, and build runs git rev-parse and git ls-tree there. git reads
-# settings from /etc/gitconfig, ~/.gitconfig, ~/.config/git/config and the
-# clone's .git/config, attributes and excludes from /etc/gitattributes,
-# ~/.config/git and the clone, and objects from the clone's .git and any
-# folder its alternates name; a core.fsmonitor setting runs its program at
-# every git status, and a replace ref hands out another commit's tree. So
-# the go builds and every git that build runs get HOME set to a new empty
-# folder of the build's own (no .gitconfig, .config, .netrc or Go telemetry
-# of the caller's reaches them; go's own folders are the ones go env named
-# with the caller's HOME, passed by name), and BUILD_GIT_ENV: no system or
-# global git config and no system attributes, no replace objects, no
-# optional locks or prompts, and core.fsmonitor and hooks off at the
-# command scope, which no config of the clone overrides. The clone's .git
-# must be a folder there with no alternates and no common folder elsewhere.
+# What still comes from outside the root, which build therefore judges:
+# the go program and everything in GOROOT; the folders of BUILD_PATH and
+# the git there; the temporary folder the root goes into; the checkout's
+# .git and everything in it, whose config must include no other file
+# (include, includeIf) and which must name no object store elsewhere
+# (alternates, commondir); the folder the payload folder goes into; and
+# the commit, by its id. For each, only the builder and root may be able to
+# change it: every folder from / down to it must be the builder's or root's
+# and writable by neither its group nor others (a folder above it may be,
+# when it has the sticky bit, as /tmp has, and so may the temporary folder
+# and the folder the payload folder goes into themselves), and so must
+# everything in GOROOT and the checkout's .git, with no symbolic link
+# there. No access control list may let another account write either: on
+# Linux no folder may carry a default ACL, which what is made in it takes
+# whatever the umask (an ACL of a file or folder itself is held to its
+# group's mode bits, which are judged), and on macOS no entry may let an
+# account other than the builder and root write. A folder that does not
+# exist yet must be one that no other account can make first.
+# The rest is the system: git's own programs where git is installed (git
+# --exec-path), the shared libraries and the dynamic loader, which build
+# does not judge.
 #
-# What go compiles. build compares the clone's files with the tree of its
-# HEAD commit itself, by their git blob hashes and modes, before and after
-# go builds: every file of the commit must be there with its content and
-# its executable bit, and nothing else (any file outside .git that the
-# commit lacks, ignored or not). No git setting, index flag (assume-unchanged,
-# skip-worktree), exclude or file system monitor can hide a changed, extra or
-# ignored file from that comparison. go's builds run with umask 077, so that
-# what they add to the caches stays the builder's alone. The AGS upgrade
-# (scripts/internal/remote_alpha_upgrade_ags.py) and the ES upgrade
-# (scripts/internal/remote_alpha_upgrade_es.py) carry this block word for
-# word, and a test holds the two together. go_build is the one place where
-# they run go build, and it raises the carrier's Refusal.
+# What git reads. Every git that build runs (config, rev-parse and ls-tree
+# in the checkout; init, fetch with the upload-pack it starts, checkout,
+# rev-parse and ls-tree in the clone) and every git that go runs (status
+# and log in the clone, for the VCS stamp) gets HOME set to the root's own
+# empty folder and BUILD_GIT_ENV: no system or global git config and no
+# system attributes, no replace objects, no optional locks or prompts, and
+# core.fsmonitor and hooks off at the command scope, which no config
+# overrides. In the checkout no git reads a worktree file, so none of its
+# attributes or filters runs.
+#
+# What go compiles. build compares the clone's files with the tree of the
+# commit itself, by their git blob hashes and modes, after the checkout and
+# again after go builds: every file of the commit must be there with its
+# content and its executable bit, and nothing else. It also refuses a
+# checkout whose tracked files differ from the commit, compared the same
+# way, so that what is built is what the caller sees (untracked and ignored
+# files do not matter, since the clone does not hold them). go's builds run
+# with umask 077. The AGS upgrade (scripts/internal/remote_alpha_upgrade_ags.py)
+# and the ES upgrade (scripts/internal/remote_alpha_upgrade_es.py) carry this
+# block word for word, and a test holds them together. hermetic_build runs
+# every build, and go_build is the one place where they run go build. The
+# block raises the carrier's Refusal and reads its SUPPORTED_GO_VERSION.
 BUILD_PATH = "/usr/bin:/bin"
 BUILD_UMASK = 0o077
 BUILD_INPUTS_SHOWN = 20
@@ -2121,6 +2141,111 @@ BUILD_GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "
                  "GIT_NO_REPLACE_OBJECTS": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
                  "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false",
                  "GIT_CONFIG_KEY_1": "core.hooksPath", "GIT_CONFIG_VALUE_1": "/dev/null"}
+# What build reads of the caller's environment: go env gets these and the
+# fixed settings below to name GOROOT and the caller's module cache, and
+# TMPDIR names the temporary folder the root goes into. go build gets none
+# of them: only the fixed settings, the root's folders, GOPROXY and
+# BUILD_GIT_ENV, so no GOFLAGS, GOPROXY, GOINSECURE or GONOSUMDB of the
+# caller's shapes what is built, and PATH is BUILD_PATH. GOWORK=off: without
+# it go would also use a go.work file in any folder above the clone, and its
+# godebug and replace lines would change the binaries while their build
+# info still named a clean build of the commit. GOENV=off: without it go
+# would read a go env file ($HOME/.config/go/env), which can set GOPROXY,
+# GONOSUMDB, GOEXPERIMENT, GOAMD64 and the like.
+BUILD_ENV_KEPT = ("HOME", "GOPATH", "GOMODCACHE", "TMPDIR")
+BUILD_ENV_FIXED = {"PATH": BUILD_PATH, "GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOOS": "linux",
+                   "GOARCH": "amd64", "GOFLAGS": "-mod=readonly", "GOWORK": "off", "GOENV": "off", "GOSUMDB": "off",
+                   "LC_ALL": "C"}
+BUILD_MODULE_PROXY = "https://proxy.golang.org"
+BUILD_ROOT_FOLDERS = ("home", "tmp", "gocache", "gomodcache", "gopath", "out")
+BUILD_CLONE_CONFIG = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n"
+# The rights of a macOS access control list entry that change a file, or
+# what a folder holds.
+BUILD_ACL_WRITE_RIGHTS = frozenset(("write", "append", "add_file", "add_subdirectory", "delete", "delete_child",
+                                    "writeattr", "writeextattr", "writesecurity", "chown"))
+BUILD_DARWIN_LIBC = {}
+
+
+def darwin_acl_text(path):
+    """The text of the extended access control list of path on macOS, as
+    acl_to_text writes it, or "" when it has none."""
+    if not BUILD_DARWIN_LIBC:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        libc.acl_get_link_np.restype = ctypes.c_void_p
+        libc.acl_get_link_np.argtypes = (ctypes.c_char_p, ctypes.c_int)
+        libc.acl_to_text.restype = ctypes.c_void_p
+        libc.acl_to_text.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+        libc.acl_free.argtypes = (ctypes.c_void_p,)
+        BUILD_DARWIN_LIBC["libc"] = libc
+    libc = BUILD_DARWIN_LIBC["libc"]
+    acl = libc.acl_get_link_np(os.fsencode(path), 0x100)  # ACL_TYPE_EXTENDED
+    if not acl:
+        err = ctypes.get_errno()
+        if err == errno.ENOENT:
+            return ""
+        raise OSError(err, os.strerror(err), path)
+    try:
+        text = libc.acl_to_text(acl, None)
+        if not text:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), path)
+        try:
+            return ctypes.string_at(text).decode("utf-8", "replace")
+        finally:
+            libc.acl_free(text)
+    finally:
+        libc.acl_free(acl)
+
+
+def darwin_acl_write_problem(text, builder):
+    """Why the macOS access control list text lets an account other than
+    builder and root write, or None. Each entry after the first line reads
+    tag:uuid:name:id:allow|deny:rights."""
+    for line in text.splitlines()[1:]:
+        if not line.strip():
+            continue
+        fields = line.split(":")
+        if len(fields) < 6 or fields[-2] not in ("allow", "deny"):
+            return f"its access control list holds an entry build cannot read ({line})"
+        if fields[-2] != "allow" or not set(fields[-1].split(",")) & BUILD_ACL_WRITE_RIGHTS:
+            continue
+        if fields[0] == "user" and fields[3] in ("0", str(builder)):
+            continue
+        return f"an entry of its access control list lets another account write ({line})"
+    return None
+
+
+def build_acl_problem(path, st, builder, any_list=False):
+    """Why an access control list of path (st: its lstat) could let an
+    account other than builder and root change it or what is made in it, or
+    None. any_list: any access control list at all."""
+    if stat.S_ISLNK(st.st_mode):
+        return None
+    try:
+        if sys.platform.startswith("linux"):
+            names = ["system.posix_acl_default"] if stat.S_ISDIR(st.st_mode) else []
+            if any_list:
+                names.insert(0, "system.posix_acl_access")
+            for name in names:
+                try:
+                    os.getxattr(path, name, follow_symlinks=False)
+                except OSError as exc:
+                    if exc.errno in (errno.ENODATA, errno.ENOTSUP):
+                        continue
+                    raise
+                if name == "system.posix_acl_default":
+                    return f"{path} carries a default access control list, which what is made in it takes"
+                return f"{path} carries an access control list"
+        elif sys.platform == "darwin":
+            text = darwin_acl_text(path)
+            if text and any_list:
+                return f"{path} carries an access control list"
+            problem = darwin_acl_write_problem(text, builder) if text else None
+            if problem:
+                return f"{path}: {problem}"
+    except OSError as exc:
+        return f"{path}: its access control list cannot be read ({exc.strerror})"
+    return None
 
 
 def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=False):
@@ -2139,6 +2264,9 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
         mode = stat.S_IMODE(st.st_mode)
         if not stat.S_ISLNK(st.st_mode) and mode & 0o022 and not (sticky and mode & stat.S_ISVTX):
             problems.append(f"{shown} is writable by its group or others ({mode:04o})")
+        acl = build_acl_problem(shown, st, builder)
+        if acl:
+            problems.append(acl)
 
     real = os.path.realpath(path)
     nearest = None
@@ -2198,21 +2326,15 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
     return problems
 
 
-def build_input_problems(builder, go_env, tmpdir, repo, out_dir):
-    """Why an account other than builder and root could change what go
-    builds from, or the payload folder before root takes it, or []. go_env:
-    what `go env -json GOROOT GOCACHE GOMODCACHE GOPATH` says; tmpdir: the
-    temporary folder go works in; repo: the clone; out_dir: the payload
-    folder."""
-    if not isinstance(go_env, dict) or not all(isinstance(go_env.get(key), str)
-                                               for key in ("GOROOT", "GOCACHE", "GOMODCACHE", "GOPATH")):
-        return ["go env did not name GOROOT, GOCACHE, GOMODCACHE and GOPATH"]
-    problems = []
-    for key in ("GOROOT", "GOCACHE", "GOMODCACHE"):
-        problems += [f"{key}: {p}" for p in build_path_problems(go_env[key], builder, walk=True)]
-    for entry in go_env["GOPATH"].split(os.pathsep):
-        if entry:
-            problems += [f"GOPATH: {p}" for p in build_path_problems(entry, builder)]
+def build_input_problems(builder, goroot, tmpdir, checkout, out_dir):
+    """Why an account other than builder and root could change what the
+    build takes from outside its root, or the payload folder before root
+    takes it, or []. goroot: GOROOT, as go env names it; tmpdir: the
+    temporary folder the root goes into; checkout: the checkout whose commit
+    is built; out_dir: the payload folder."""
+    if not isinstance(goroot, str):
+        return ["go env did not name GOROOT"]
+    problems = [f"GOROOT: {p}" for p in build_path_problems(goroot, builder, walk=True)]
     for folder in BUILD_PATH.split(os.pathsep):
         problems += [f"PATH: {p}" for p in build_path_problems(folder, builder)]
     git = shutil.which("git", path=BUILD_PATH)
@@ -2221,13 +2343,14 @@ def build_input_problems(builder, go_env, tmpdir, repo, out_dir):
     else:
         problems += [f"git: {p}" for p in build_path_problems(git, builder, kind="file")]
     problems += [f"the temporary folder: {p}" for p in build_path_problems(tmpdir, builder, sticky_ok=True)]
-    problems += [f"the clone: {p}" for p in build_path_problems(repo, builder, walk=True)]
-    dot_git = os.path.join(repo, ".git")
+    dot_git = os.path.join(checkout, ".git")
     if not os.path.isdir(dot_git) or os.path.islink(dot_git):
-        problems.append(f"the clone: {dot_git} is not a folder")
+        problems.append(f"the checkout: {dot_git} is not a folder")
+    else:
+        problems += [f"the checkout: {p}" for p in build_path_problems(dot_git, builder, walk=True)]
     for name in ("objects/info/alternates", "commondir"):
         if os.path.lexists(os.path.join(dot_git, name)):
-            problems.append(f"the clone: {os.path.join(dot_git, name)} names a folder of another repository")
+            problems.append(f"the checkout: {os.path.join(dot_git, name)} names a folder of another repository")
     problems += [f"the payload folder: {p}"
                  for p in build_path_problems(os.path.dirname(out_dir), builder, sticky_ok=True)]
     return problems
@@ -2237,23 +2360,56 @@ def build_inputs_refusal(problems):
     shown = "; ".join(problems[:BUILD_INPUTS_SHOWN])
     more = f" (and {len(problems) - BUILD_INPUTS_SHOWN} more)" if len(problems) > BUILD_INPUTS_SHOWN else ""
     return ("an account other than the builder and root could change what go builds from: " + shown + more +
-            "; make each folder named here the builder's or root's and not writable by its group or others (for "
-            "the builder's own clone, Go cache and module cache, chmod -R go-w), or point GOCACHE and GOMODCACHE "
-            "at new folders of the builder's; nothing was built")
+            "; make each folder named here the builder's or root's, not writable by its group or others and with "
+            "no access control list that lets another account write (setfacl -k takes a default one off on "
+            "Linux, chmod -N every one on macOS), or point TMPDIR at another folder; nothing was built")
 
 
 def build_git_env(home):
-    """The environment build runs git with in the clone: BUILD_GIT_ENV and
-    home as HOME."""
+    """The environment build runs git with: BUILD_GIT_ENV and home as
+    HOME."""
     return dict(BUILD_GIT_ENV, PATH=BUILD_PATH, LC_ALL="C", HOME=home)
 
 
+def build_run(args, env, cwd, timeout=300):
+    """Run a program of the build with no input and return its
+    CompletedProcess; raises the carrier's Refusal when it does not start or
+    finish."""
+    try:
+        return subprocess.run(args, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=timeout, close_fds=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Refusal(f"{os.path.basename(args[0])} {args[1]} did not run: {exc}") from None
+
+
+def build_git(args, env, cwd):
+    """Run git with args in cwd and return what it printed; raises the
+    carrier's Refusal when it fails."""
+    proc = build_run([shutil.which("git", path=BUILD_PATH) or "git"] + args, env, cwd)
+    if proc.returncode != 0:
+        raise Refusal(f"git {args[0]} in {cwd} failed: {proc.stderr.decode(errors='replace').strip()[:300]}")
+    return proc.stdout.decode(errors="replace")
+
+
+def checkout_config_problems(checkout, env):
+    """Why the git config of the checkout names another file, or []."""
+    config = os.path.join(checkout, ".git", "config")
+    proc = build_run([shutil.which("git", path=BUILD_PATH) or "git", "config", "--file", config, "--no-includes",
+                      "--name-only", "--list"], env, checkout)
+    if proc.returncode != 0:
+        return [f"the checkout: git cannot read {config}: {proc.stderr.decode(errors='replace').strip()[:200]}"]
+    names = sorted({name for name in proc.stdout.decode(errors="replace").splitlines()
+                    if name.lower().startswith(("include.", "includeif."))})
+    if names:
+        return [f"the checkout: {config} includes other files ({', '.join(names)})"]
+    return []
+
+
 def go_build(go, env, repo, out, package):
-    """Build package of the clone at repo into out: the only go build of the
-    remote alpha scripts (a test refuses one outside this block), with
-    -trimpath and the VCS stamp, go's environment env and umask BUILD_UMASK,
-    in a process group of its own that is killed if go outlives 15 minutes.
-    Raises the carrier's Refusal when go does not start or fails."""
+    """Build package of the clone at repo into out, with -trimpath and the
+    VCS stamp, go's environment env and umask BUILD_UMASK, in a process
+    group of its own that is killed if go outlives 15 minutes. Raises the
+    carrier's Refusal when go does not start or fails."""
     try:
         proc = subprocess.Popen([go, "build", "-trimpath", "-buildvcs=true", "-o", out, package], env=env, cwd=repo,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -2275,16 +2431,34 @@ def go_build(go, env, repo, out, package):
         raise Refusal(f"go build {package} failed: {err.decode(errors='replace').strip()[:400]}")
 
 
-def clone_tree_problems(repo, git_env):
+def blob_problem(path, mode, oid):
+    """Why the file at path is not the blob oid with git mode mode, or
+    None. It opens nothing but a regular file, and follows no link."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    except FileNotFoundError:
+        return "is missing"
+    except OSError:
+        return "differs from the commit"
+    with os.fdopen(fd, "rb") as handle:
+        st = os.fstat(handle.fileno())
+        if mode not in (b"100644", b"100755") or not stat.S_ISREG(st.st_mode) or \
+                bool(st.st_mode & stat.S_IXUSR) != (mode == b"100755"):
+            return "differs from the commit"
+        data = handle.read()
+    digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", b"blob %d\0" % len(data) + data)
+    return None if digest.hexdigest() == oid else "differs from the commit"
+
+
+def clone_tree_problems(repo, git_env, tracked_only=False):
     """Why the files of the clone at repo are not exactly the tree of its
     HEAD commit, or []. Compared here by git blob hashes and modes, not
-    asked of git status."""
-    git = shutil.which("git", path=BUILD_PATH)
-    try:
-        proc = subprocess.run([git, "ls-tree", "-r", "-z", "--full-tree", "HEAD"], env=git_env, cwd=repo,
-                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
-    except (OSError, subprocess.SubprocessError) as exc:
-        return [f"git ls-tree did not run: {exc}"]
+    asked of git status. tracked_only: only whether each file of the commit
+    is there as the commit has it (a checkout's untracked and ignored files
+    do not matter); a submodule or a link of the commit is left to the
+    clone's comparison."""
+    proc = build_run([shutil.which("git", path=BUILD_PATH) or "git", "ls-tree", "-r", "-z", "--full-tree", "HEAD"],
+                     git_env, repo)
     if proc.returncode != 0:
         return [f"git ls-tree failed: {proc.stderr.decode(errors='replace').strip()[:200]}"]
     want = {}
@@ -2295,9 +2469,16 @@ def clone_tree_problems(repo, git_env):
             if len(fields) != 3 or not name:
                 return [f"git ls-tree printed {record[:200]!r}"]
             want[name] = (fields[0], fields[2].decode("ascii", "replace"))
-    problems = []
-    seen = set()
     top = os.fsencode(repo)
+    problems = []
+    if tracked_only:
+        for rel, (mode, oid) in want.items():
+            if mode in (b"100644", b"100755"):
+                problem = blob_problem(os.path.join(top, rel), mode, oid)
+                if problem:
+                    problems.append(f"{os.fsdecode(rel)} {problem}")
+        return problems
+    seen = set()
     for folder, dirs, files in os.walk(top):
         if folder == top:
             dirs[:] = [name for name in dirs if name != b".git"]
@@ -2305,27 +2486,15 @@ def clone_tree_problems(repo, git_env):
         for name in dirs + files:
             path = os.path.join(folder, name)
             rel = os.path.relpath(path, top)
-            shown = os.fsdecode(rel)
-            st = os.lstat(path)
-            if stat.S_ISDIR(st.st_mode):
+            if stat.S_ISDIR(os.lstat(path).st_mode):
                 continue
             if rel not in want:
-                problems.append(f"{shown} is not in the commit")
+                problems.append(f"{os.fsdecode(rel)} is not in the commit")
                 continue
             seen.add(rel)
-            mode, oid = want[rel]
-            # The clone holds only folders and regular files
-            # (build_input_problems); S_ISREG keeps a named pipe made since
-            # from being opened.
-            if mode not in (b"100644", b"100755") or not stat.S_ISREG(st.st_mode) or \
-                    bool(st.st_mode & stat.S_IXUSR) != (mode == b"100755"):
-                problems.append(f"{shown} differs from the commit")
-                continue
-            with open(path, "rb") as handle:
-                data = handle.read()
-            digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", b"blob %d\0" % len(data) + data)
-            if digest.hexdigest() != oid:
-                problems.append(f"{shown} differs from the commit")
+            problem = blob_problem(path, *want[rel])
+            if problem:
+                problems.append(f"{os.fsdecode(rel)} {problem}")
     for rel, (mode, _) in want.items():
         if rel not in seen:
             what = "is a submodule, which build does not take" if mode == b"160000" else "is missing"
@@ -2337,91 +2506,149 @@ def clone_tree_refusal(problems, after=False):
     shown = "; ".join(problems[:BUILD_INPUTS_SHOWN])
     more = f" (and {len(problems) - BUILD_INPUTS_SHOWN} more)" if len(problems) > BUILD_INPUTS_SHOWN else ""
     if after:
-        return "the checkout changed while go built: " + shown + more
-    return "the checkout has uncommitted, untracked or ignored files: " + shown + more + "; nothing was built"
-# --- end of build inputs ---
+        return "the build's clone changed while go built: " + shown + more
+    return "the build's clone of the commit is not the commit: " + shown + more + "; nothing was built"
 
 
-# The environment the build passes to go: these from the caller's, and the
-# fixed settings below, as the AGS upgrade's build passes them. Nothing else,
-# so no GOFLAGS, GOPROXY, GOINSECURE or GONOSUMDB of the caller's shapes what
-# is built, and PATH is BUILD_PATH. GOWORK=off: without it go would also use
-# a go.work file in any folder above the clone, which another account can
-# write in /tmp, and its godebug and replace lines would change the binaries
-# while their build info still names a clean build of the commit. GOENV=off:
-# without it go would read the caller's go env file ($HOME/.config/go/env),
-# which can set GOPROXY, GONOSUMDB, GOEXPERIMENT, GOAMD64 and the like. The
-# caller's HOME reaches only go env, which names go's folders by it; go build
-# gets those folders by name, HOME set to an empty folder of the build's own,
-# and BUILD_GIT_ENV (the build inputs block above).
-BUILD_ENV_KEPT = ("HOME", "GOPATH", "GOMODCACHE", "GOCACHE", "TMPDIR")
-BUILD_ENV_FIXED = {"PATH": BUILD_PATH, "GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOOS": "linux",
-                   "GOARCH": "amd64", "GOFLAGS": "-mod=readonly", "GOWORK": "off", "GOENV": "off", "LC_ALL": "C"}
+def checkout_changes_refusal(problems, commit):
+    shown = "; ".join(problems[:BUILD_INPUTS_SHOWN])
+    more = f" (and {len(problems) - BUILD_INPUTS_SHOWN} more)" if len(problems) > BUILD_INPUTS_SHOWN else ""
+    return (f"the checkout changes files of commit {commit}, which is what the build builds: " + shown + more +
+            "; commit or stash the changes; nothing was built")
 
 
-def build_payload(args, repo, out_dir, home, env):
-    """Check the checkout and build the payload's binaries into out_dir with
-    go's environment env and HOME home; return their SHA-256s."""
-    git_env = build_git_env(home)
-    git = shutil.which("git", path=BUILD_PATH)
-    head = run([git, "rev-parse", "HEAD"], env=git_env, cwd=repo).stdout.strip()
-    if head != args.commit:
-        raise Refusal(f"the checkout is at {head or '?'}, not {args.commit}")
-    problems = clone_tree_problems(repo, git_env)
-    if problems:
-        raise Refusal(clone_tree_refusal(problems))
-    os.mkdir(out_dir, 0o755)
-    sums = {}
-    for name in PAYLOAD_FILES:
-        out = os.path.join(out_dir, name)
-        go_build(args.go, env, repo, out, PAYLOAD_PACKAGES[name])
-        blob, _ = read_regular_file(out)
-        # Every binary of the payload, the checker too, is a clean build of
-        # the commit with exactly the build's settings (R93-3 of the AGS
-        # upgrade's audits).
-        check_build_stamp(name, blob, args.commit)
-        os.chmod(out, 0o755)
-        sums[name] = sha256_bytes(blob)
-    problems = clone_tree_problems(repo, git_env)
-    if problems:
-        raise Refusal(clone_tree_refusal(problems, after=True))
-    return sums
+def remove_build_root(root):
+    """Remove the build root, where go makes the module cache read-only."""
+    for top, dirs, _ in os.walk(root):
+        for name in dirs:
+            path = os.path.join(top, name)
+            try:
+                if not os.path.islink(path):
+                    os.chmod(path, 0o700)
+            except OSError:
+                pass
+    shutil.rmtree(root, ignore_errors=True)
 
 
-def cmd_build(args):
-    """Build the payload from this checkout (unprivileged)."""
-    repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    out_dir = os.path.abspath(args.out)
-    if out_dir == repo or out_dir.startswith(repo + os.sep):
-        raise Refusal("the payload directory must be outside the checkout, which must stay clean")
-    if not valid_commit(args.commit):
-        raise Refusal("the commit must be a full lower-case 40-character SHA-1")
-    go = args.go
-    env = {key: os.environ[key] for key in BUILD_ENV_KEPT if key in os.environ}
-    env.update(BUILD_ENV_FIXED)
+def hermetic_build(go, checkout, commit, out_dir, packages, check_binary):
+    """Build each (name, package) of packages, a main package of commit as
+    the checkout at checkout holds it, with the go program go, in a new
+    build root, and return ({name: the binary's bytes}, the Go version).
+    out_dir: the payload folder the carrier makes next; check_binary(name,
+    data) raises the carrier's Refusal for a binary it does not take."""
     builder = os.geteuid()
     problems = [f"the go program: {p}" for p in build_path_problems(go, builder, kind="file")]
     if problems:
         raise Refusal(build_inputs_refusal(problems))
-    version = run([go, "env", "GOVERSION"], env=env, check=True).stdout.strip()
-    if version != SUPPORTED_GO_VERSION:
-        raise Refusal(f"the build needs {SUPPORTED_GO_VERSION}, found {version}")
-    proc = run([go, "env", "-json", "GOROOT", "GOCACHE", "GOMODCACHE", "GOPATH"], env=env, cwd=repo)
+    caller = {key: os.environ[key] for key in BUILD_ENV_KEPT if key in os.environ}
+    probe = dict(caller, **BUILD_ENV_FIXED)
+    proc = build_run([go, "env", "GOVERSION"], probe, checkout)
+    version = proc.stdout.decode(errors="replace").strip()
+    if proc.returncode != 0 or version != SUPPORTED_GO_VERSION:
+        found = version or proc.stderr.decode(errors="replace").strip()[:200]
+        raise Refusal(f"the build needs {SUPPORTED_GO_VERSION}, found {found!r}")
+    proc = build_run([go, "env", "-json", "GOROOT", "GOMODCACHE"], probe, checkout)
     try:
-        go_env = json.loads(proc.stdout) if proc.returncode == 0 else None
+        go_env = json.loads(proc.stdout.decode()) if proc.returncode == 0 else None
     except ValueError:
         go_env = None
-    tmpdir = env.get("TMPDIR") or "/tmp"
-    problems = build_input_problems(builder, go_env, tmpdir, repo, out_dir)
+    if not isinstance(go_env, dict) or not all(isinstance(go_env.get(key), str) for key in ("GOROOT", "GOMODCACHE")):
+        raise Refusal(build_inputs_refusal(["go env did not name GOROOT and GOMODCACHE"]))
+    tmpdir = caller.get("TMPDIR") or "/tmp"
+    problems = build_input_problems(builder, go_env["GOROOT"], tmpdir, checkout, out_dir)
     if problems:
         raise Refusal(build_inputs_refusal(problems))
-    home = tempfile.mkdtemp(prefix="remote-alpha-build-home-", dir=tmpdir)
+    root = tempfile.mkdtemp(prefix="remote-alpha-build-", dir=tmpdir)
     try:
-        sums = build_payload(args, repo, out_dir, home, dict(env, HOME=home, GOCACHE=go_env["GOCACHE"],
-                                                             GOMODCACHE=go_env["GOMODCACHE"], GOPATH=go_env["GOPATH"],
-                                                             **BUILD_GIT_ENV))
+        st = os.lstat(root)
+        if st.st_uid != builder or stat.S_IMODE(st.st_mode) != 0o700:
+            problems.append(f"the build root: {root} is not the builder's alone ({stat.S_IMODE(st.st_mode):04o}, "
+                            f"uid {st.st_uid})")
+        acl = build_acl_problem(root, st, builder, any_list=True)
+        if acl:
+            problems.append(f"the build root: {acl}")
+        if problems:
+            raise Refusal(build_inputs_refusal(problems))
+        folders = {name: os.path.join(root, name) for name in BUILD_ROOT_FOLDERS}
+        for path in folders.values():
+            os.mkdir(path, 0o700)
+        clone = os.path.join(root, "clone")
+        git_env = build_git_env(folders["home"])
+        problems = checkout_config_problems(checkout, git_env)
+        if problems:
+            raise Refusal(build_inputs_refusal(problems))
+        head = build_git(["rev-parse", "--verify", "HEAD"], git_env, checkout).strip()
+        if head != commit:
+            raise Refusal(f"the checkout is at {head or '?'}, not {commit}")
+        problems = clone_tree_problems(checkout, git_env, tracked_only=True)
+        if problems:
+            raise Refusal(checkout_changes_refusal(problems, commit))
+        build_git(["init", "--quiet", "--template=", clone], git_env, root)
+        with open(os.path.join(clone, ".git", "config"), "w", encoding="utf-8") as handle:
+            handle.write(BUILD_CLONE_CONFIG)
+        build_git(["fetch", "--quiet", "--no-tags", "--no-auto-gc", checkout, commit], git_env, clone)
+        build_git(["checkout", "--quiet", "--detach", commit], git_env, clone)
+        head = build_git(["rev-parse", "--verify", "HEAD"], git_env, clone).strip()
+        if head != commit:
+            raise Refusal(f"the build's clone is at {head or '?'}, not {commit}")
+        problems = clone_tree_problems(clone, git_env)
+        if problems:
+            raise Refusal(clone_tree_refusal(problems))
+        proxy = BUILD_MODULE_PROXY
+        seed = os.path.join(go_env["GOMODCACHE"], "cache", "download")
+        if os.path.isabs(seed) and os.path.isdir(seed) and all(c.isalnum() or c in "/._-+~@" for c in seed):
+            proxy = "file://" + seed + "," + proxy
+        env = dict(BUILD_ENV_FIXED, HOME=folders["home"], TMPDIR=folders["tmp"], GOCACHE=folders["gocache"],
+                   GOMODCACHE=folders["gomodcache"], GOPATH=folders["gopath"], GOPROXY=proxy, **BUILD_GIT_ENV)
+        blobs = {}
+        for name, package in packages:
+            out = os.path.join(folders["out"], name)
+            go_build(go, env, clone, out, package)
+            with open(out, "rb") as handle:
+                blobs[name] = handle.read()
+            check_binary(name, blobs[name])
+        problems = clone_tree_problems(clone, git_env)
+        if problems:
+            raise Refusal(clone_tree_refusal(problems, after=True))
+        return blobs, version
     finally:
-        shutil.rmtree(home, ignore_errors=True)
+        remove_build_root(root)
+
+
+def write_payload(out_dir, blobs):
+    """Make the payload folder out_dir and write each binary of blobs into
+    it, mode 0755; return their SHA-256s."""
+    os.mkdir(out_dir, 0o755)
+    sums = {}
+    for name, data in blobs.items():
+        fd = os.open(os.path.join(out_dir, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                     getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o755)
+        with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), 0o755)
+            handle.write(data)
+        sums[name] = hashlib.sha256(data).hexdigest()
+    return sums
+# --- end of build inputs ---
+
+
+def cmd_build(args):
+    """Build the payload of the commit of this checkout (unprivileged), in a
+    new build root (the build inputs block)."""
+    repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    out_dir = os.path.abspath(args.out)
+    if out_dir == repo or out_dir.startswith(repo + os.sep):
+        raise Refusal("the payload directory must be outside the checkout")
+    if not valid_commit(args.commit):
+        raise Refusal("the commit must be a full lower-case 40-character SHA-1")
+    if os.path.lexists(out_dir):
+        raise Refusal(f"the payload directory {out_dir} already exists (File exists); name a new one")
+    # Every binary of the payload, the checker too, is a clean build of the
+    # commit with exactly the build's settings (R93-3 of the AGS upgrade's
+    # audits).
+    blobs, version = hermetic_build(args.go, repo, args.commit, out_dir,
+                                    [(name, PAYLOAD_PACKAGES[name]) for name in PAYLOAD_FILES],
+                                    lambda name, blob: check_build_stamp(name, blob, args.commit))
+    sums = write_payload(out_dir, blobs)
     prov = {"commit": args.commit, "go_version": version, "vcs_modified": False, "sha256": sums,
             "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     with open(os.path.join(out_dir, "provenance.json"), "x", encoding="utf-8") as handle:
