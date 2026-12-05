@@ -76,9 +76,10 @@ including values shorter than 32 bytes and bindings longer than 256 bytes.
 Only complete codec-3 rows require CallerRef/SubmitKeyRef of exactly 32 bytes
 and PlanBinding of 1..256 bytes. No mutation history is stored.
 
-The current Remote Alpha ES binary deployment path builds ES through
-`CGO_ENABLED=0 GOOS=linux GOARCH=amd64` for both the Python and shell payload
-builders in `scripts/internal/remote_alpha_deploy_es_binaries.sh`. This build
+The current Remote Alpha ES binary deployment path builds ES with
+`CGO_ENABLED=0 GOOS=linux GOARCH=amd64` in its one payload build,
+`scripts/internal/remote_alpha_deploy_es_binaries_build.py`, which the stage
+step of `scripts/internal/remote_alpha_deploy_es_binaries.sh` runs. This build
 posture is part of the current deployment reality and must be preserved by the
 first reliable-submit store implementation path.
 

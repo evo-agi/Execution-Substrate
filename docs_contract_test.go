@@ -1278,9 +1278,18 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	assertContainsAll(t, "Remote Alpha Go build policy", remoteAlphaBuild,
 		"remote_alpha_deploy_es_binaries_required_go_version=\"go1.26.5\"",
 		"env GOTOOLCHAIN=local go version",
-		"\"env\", \"GOTOOLCHAIN=local\", \"CGO_ENABLED=0\", \"GOOS=linux\", \"GOARCH=amd64\", \"go\", \"build\"",
-		"env GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o \"${payload_dir}/es\" ./cmd/es",
-		"env GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o payload/es ./cmd/es",
+		"python3 -I -B \"${clone}/scripts/internal/remote_alpha_deploy_es_binaries_build.py\" build",
+	)
+	// The deployment's payload build: the build inputs block of the AGS and
+	// ES upgrades, which pins the toolchain and the CGO-free linux/amd64
+	// target for go.
+	remoteAlphaPayloadBuild := mustRead(t, "scripts/internal/remote_alpha_deploy_es_binaries_build.py")
+	assertContainsAll(t, "Remote Alpha payload build Go policy", remoteAlphaPayloadBuild,
+		"SUPPORTED_GO_VERSION = \"go1.26.5\"",
+		"BUILD_ENV_FIXED = {\"PATH\": BUILD_PATH, \"GOTOOLCHAIN\": \"local\", \"CGO_ENABLED\": \"0\", \"GOOS\": \"linux\",",
+		"\"GOARCH\": \"amd64\"",
+		"subprocess.Popen([go, \"build\", \"-trimpath\", \"-buildvcs=true\", \"-o\", out, package]",
+		"(\"es\", \"./cmd/es\")",
 	)
 
 	controlPlane := mustRead(t, "scripts/internal/control_plane.sh")
@@ -4043,13 +4052,13 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"promise automatic data migration",
 	)
 
-	buildScript := mustRead(t, "scripts/internal/remote_alpha_deploy_es_binaries.sh")
+	buildScript := mustRead(t, "scripts/internal/remote_alpha_deploy_es_binaries_build.py")
 	assertContainsAll(t, "current Remote Alpha ES build contract", buildScript,
-		"CGO_ENABLED=0",
-		"GOOS=linux",
-		"GOARCH=amd64",
-		"go\", \"build\", \"-o\", os.fspath(es_path), \"./cmd/es\"",
-		"go build -o \"${payload_dir}/es\" ./cmd/es",
+		"\"CGO_ENABLED\": \"0\"",
+		"\"GOOS\": \"linux\"",
+		"\"GOARCH\": \"amd64\"",
+		"subprocess.Popen([go, \"build\", \"-trimpath\", \"-buildvcs=true\", \"-o\", out, package]",
+		"(\"es\", \"./cmd/es\")",
 	)
 	configSource := mustRead(t, "es/config/config.go")
 	executionConfig := docSection(t, configSource, "type ExecutionConfig struct {", "type VerificationConfig struct {")

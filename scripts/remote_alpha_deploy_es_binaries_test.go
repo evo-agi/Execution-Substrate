@@ -839,3 +839,45 @@ func TestRemoteAlphaESBinaryDeploymentRequiresTheExactExecStart(t *testing.T) {
 		})
 	}
 }
+
+// Root on the box builds nothing (O93-4 of the AGS upgrade's audits): a
+// helper run without a staged payload is the blocker local_payload, which
+// names the stage step, even from a tree that holds cmd/es and
+// cmd/es-runtime-support, from which the helper once built the payload as
+// root with whatever go and environment root had. No go runs.
+func TestRemoteAlphaESBinaryDeploymentWithoutAStagedPayloadBuildsNothing(t *testing.T) {
+	t.Parallel()
+	goRan := ""
+	payload := runESBinaryDeploymentCheckOnlyWith(t, func(f esBinaryDeploymentFixture) []string {
+		for _, name := range []string{"es", "es-runtime-support"} {
+			if err := os.Remove(filepath.Join(f.PayloadDir, name)); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(f.RepoRoot, "cmd", name), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		goBin := filepath.Join(filepath.Dir(f.RepoRoot), "go-bin")
+		if err := os.Mkdir(goBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		goRan = filepath.Join(filepath.Dir(f.RepoRoot), "go-ran")
+		writeExecutable(t, goBin, "go", fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\necho 'go version go1.26.5 linux/amd64'\n", goRan))
+		return []string{"PATH=" + goBin + string(os.PathListSeparator) + filepath.Join(filepath.Dir(f.RepoRoot), "bin") +
+			string(os.PathListSeparator) + os.Getenv("PATH")}
+	})
+	found := false
+	for _, raw := range payload["blockers"].([]any) {
+		blocker := raw.(map[string]any)
+		if blocker["scope"] == "local_payload" && strings.Contains(fmt.Sprint(blocker["summary"]),
+			"staged payload binaries are missing from the sealed helper payload directory; root on the box builds nothing") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no local_payload blocker for the missing payload in %v", payload["blockers"])
+	}
+	if _, err := os.Lstat(goRan); !os.IsNotExist(err) {
+		t.Fatalf("the helper ran go: %s", readIfExists(goRan))
+	}
+}
