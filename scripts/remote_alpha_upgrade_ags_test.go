@@ -61,9 +61,21 @@ if [[ -e "$s/unhealthy" || -e "$s/unhealthy-after-restart-${n:-0}" ]]; then prin
 printf 200
 `
 
+// agsPayloadSettings are the build settings a real build of cmd/ags at
+// agsUpgradeCommit by the upgrade's build writes, as go writes them.
+const agsPayloadSettings = "build\t-buildmode=exe\nbuild\t-compiler=gc\nbuild\t-trimpath=true\nbuild\tCGO_ENABLED=0\n" +
+	"build\tGOARCH=amd64\nbuild\tGOOS=linux\nbuild\tGOAMD64=v1\nbuild\tvcs=git\nbuild\tvcs.revision=" + agsUpgradeCommit + "\n" +
+	"build\tvcs.time=2026-12-04T00:00:00Z\nbuild\tvcs.modified=false\n"
+
+// agsPayloadBuild is a go1.26.5 build of cmd/ags, by its build info, with
+// these build settings.
+func agsPayloadBuild(settings string) []byte {
+	return goBinaryWithBuildInfo("go1.26.5", "path\texecution-substrate/cmd/ags\nmod\texecution-substrate\t(devel)\t\n"+settings)
+}
+
 var (
 	boxAGSBuild = stampedBinary("ags", "go1.26.1", agsBoxCommit, "false")
-	newAGSBuild = stampedBinary("ags", "go1.26.5", agsUpgradeCommit, "false")
+	newAGSBuild = agsPayloadBuild(agsPayloadSettings)
 )
 
 type agsHost struct {
@@ -210,6 +222,16 @@ func (h *agsHost) payloadFile(name string, data []byte) {
 	}
 	files[name] = data
 	h.writePayload(files, nil)
+}
+
+// payloadBytes is a payload file's bytes.
+func (h *agsHost) payloadBytes(name string) []byte {
+	h.t.Helper()
+	data, err := os.ReadFile(filepath.Join(h.payload, name))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return data
 }
 
 func (h *agsHost) path(rel string) string { return filepath.Join(h.root, filepath.FromSlash(rel)) }
@@ -384,6 +406,49 @@ func (h *agsHost) onlyBackup() string {
 		h.t.Fatalf("backup folders %v, want one", dirs)
 	}
 	return dirs[0]
+}
+
+// pausedRun starts the upgrade with args and waits until it is paused at
+// point (AGS_UPGRADE_TEST_PAUSE_AT). resume lets it go on and returns its
+// output and exit status.
+func (h *agsHost) pausedRun(point string, args ...string) (resume func() (string, int)) {
+	h.t.Helper()
+	marker := filepath.Join(h.state, "paused")
+	cmd := h.command(args...)
+	cmd.Env = append(cmd.Env, "AGS_UPGRADE_TEST_PAUSE_AT="+point, "AGS_UPGRADE_TEST_PAUSE_MARKER="+marker)
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		h.t.Fatal(err)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if _, err := os.Lstat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			h.t.Fatalf("%s did not reach %s:\n%s", args[0], point, out.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return func() (string, int) {
+		h.t.Helper()
+		if err := os.Remove(marker); err != nil {
+			h.t.Fatal(err)
+		}
+		code := 0
+		if err := cmd.Wait(); err != nil {
+			exitErr, ok := err.(*exec.ExitError)
+			if !ok {
+				h.t.Fatal(err)
+			}
+			code = exitErr.ExitCode()
+		}
+		h.noKey("output of "+strings.Join(args, " "), out.String())
+		return out.String(), code
+	}
 }
 
 func (h *agsHost) record(dir, name string) map[string]any {
@@ -671,6 +736,86 @@ func TestAGSUpgradeRunsTheCheckerOutsideRun(t *testing.T) {
 	}
 }
 
+// The payload's agsconfigcheck runs as AGS's account with no other groups,
+// never as root, so no code of the payload runs as root (mutants M01, M02
+// and M25 of the audits of the AGS upgrade). The test host root names a uid
+// for ags (AGS_UPGRADE_TEST_UID_AGS: 65534, nobody); the upgrade itself runs
+// with a supplementary group, 4242, that it must not pass on; and the
+// payload's checker is a script that prints whom it runs as. Starting a
+// program as another account needs root, so the test runs as root and skips
+// itself otherwise; go.yml runs it as root.
+func TestAGSUpgradeRunsTheCheckerAsAGSWithNoOtherGroupsAsRoot(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to run a program as another account")
+	}
+	const agsUID, extraGroup = 65534, 4242
+	fake := filepath.Join(t.TempDir(), "agsconfigcheck")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\necho \"uid=$(id -u) gid=$(id -g) groups=$(id -G)\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h := newAGSHost(t, fake)
+	// The stand-in for ags must pass through every folder above the check
+	// folders, as ags does on the box. The test's own temporary folders are
+	// 0700.
+	temp, err := filepath.EvalSymlinks(os.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for dir := filepath.Dir(h.root); dir != temp; dir = filepath.Dir(dir) {
+		if rel, err := filepath.Rel(temp, dir); err != nil || strings.HasPrefix(rel, "..") {
+			t.Skipf("the test host root %s is not under the temporary folder %s", h.root, temp)
+		}
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for dir := temp; ; dir = filepath.Dir(dir) {
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm()&0o001 == 0 {
+			t.Skipf("others cannot pass through %s, above the test host root", dir)
+		}
+		if dir == filepath.Dir(dir) {
+			break
+		}
+	}
+	info, err := os.Stat(h.path(agsUpgradeConfig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gid := info.Sys().(*syscall.Stat_t).Gid
+	credential := &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 0, Gid: gid, Groups: []uint32{extraGroup}}}
+	// The supplementary group is there to drop.
+	probe := exec.Command("id", "-G")
+	probe.Dir = h.state
+	probe.SysProcAttr = credential
+	if out, err := probe.Output(); err != nil || !strings.Contains(" "+string(out), fmt.Sprintf(" %d", extraGroup)) {
+		t.Fatalf("a process started like the upgrade has groups %q (%v), want %d among them", out, err, extraGroup)
+	}
+
+	h.env = append(h.env, fmt.Sprintf("AGS_UPGRADE_TEST_UID_AGS=%d", agsUID))
+	cmd := h.command("check", "--payload", h.payload, "--commit", agsUpgradeCommit)
+	cmd.SysProcAttr = credential
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("check: %v\nstdout %s\nstderr %s", err, stdout.String(), stderr.String())
+	}
+	report := h.report(stdout.String(), stderr.String(), 0)
+	if report["result"] != "ready" {
+		t.Fatalf("check: result %v problems %v", report["result"], problemsOf(report))
+	}
+	want := fmt.Sprintf("uid=%d gid=%d groups=%d", agsUID, gid, gid)
+	verdicts := report["agsconfigcheck"].(map[string]any)
+	for _, key := range []string{"candidate", "live"} {
+		if got := fmt.Sprint(verdicts[key].(map[string]any)["output"]); got != want {
+			t.Errorf("the checker ran on the %s config as %q, want %q", key, got, want)
+		}
+	}
+}
+
 func TestAGSUpgradeApplyInstallsTheBuildAndMovesTheEntry(t *testing.T) {
 	checker := buildConfigCheck(t, "agsconfigcheck")
 	h := newAGSHost(t, checker)
@@ -814,6 +959,58 @@ func TestAGSUpgradeAppliesOnlyWhatDiffers(t *testing.T) {
 			t.Fatalf("allowlist %s", got)
 		}
 	})
+
+	// Only a repeat that a move makes is dropped. AGS accepts a repeated
+	// entry, and one that was there before is not the upgrade's to change.
+	setAllowlist := func(h *agsHost, entries ...any) {
+		doc := agsConfigDoc(t, h.read(agsUpgradeConfig))
+		doc["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": entries}
+		data, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.write(agsUpgradeConfig, append(data, '\n'), 0o640)
+	}
+
+	t.Run("a repeat without operator is not the upgrade's to change", func(t *testing.T) {
+		h := newAGSHost(t, checker)
+		h.write(agsUpgradeBinary, newAGSBuild, 0o755)
+		setAllowlist(h, "operator/local", "service/control-plane", "service/control-plane")
+		h.requireCheck("nothing to do")
+	})
+
+	t.Run("a repeat beside operator stays", func(t *testing.T) {
+		h := newAGSHost(t, checker)
+		setAllowlist(h, "user/a", "operator", "user/a")
+		report := h.requireCheck("ready")
+		if got := fmt.Sprint(report["changes"]); strings.Contains(got, "dropped") {
+			t.Fatalf("changes %s", got)
+		}
+		h.upgrade()
+		if got := fmt.Sprint(allowlistOf(t, h.read(agsUpgradeConfig))); got != "[user/a operator/local user/a]" {
+			t.Fatalf("allowlist %s", got)
+		}
+	})
+
+	t.Run("a repeat operator/local that a move makes after it is dropped", func(t *testing.T) {
+		h := newAGSHost(t, checker)
+		setAllowlist(h, "operator/local", "operator/local", "operator")
+		report := h.requireCheck("ready")
+		changes := report["changes"].([]any)
+		dropped := 0
+		for _, change := range changes {
+			if strings.Contains(fmt.Sprint(change), "the second 'operator/local' is dropped") {
+				dropped++
+			}
+		}
+		if dropped != 1 {
+			t.Fatalf("changes %v: want exactly one drop", changes)
+		}
+		h.upgrade()
+		if got := fmt.Sprint(allowlistOf(t, h.read(agsUpgradeConfig))); got != "[operator/local operator/local]" {
+			t.Fatalf("allowlist %s", got)
+		}
+	})
 }
 
 func TestAGSUpgradeRollback(t *testing.T) {
@@ -852,6 +1049,40 @@ func TestAGSUpgradeRollback(t *testing.T) {
 			t.Fatalf("a second rollback: exit %d\n%s", code, stderr)
 		}
 		requireSameTree(t, "a second rollback", before, h.tree())
+	})
+
+	// The binary goes back before ags.json (mutant M13 of the audits): a stop
+	// between the two leaves the old binary with the moved entry, which it
+	// accepts, never the new binary with an entry it refuses. A second
+	// rollback settles the stopped one.
+	t.Run("puts the binary back before ags.json", func(t *testing.T) {
+		h := newAGSHost(t, checker)
+		oldConfig := h.read(agsUpgradeConfig)
+		h.upgrade()
+		newConfig := h.read(agsUpgradeConfig)
+		dir := h.onlyBackup()
+		h.env = append(h.env, "AGS_UPGRADE_TEST_KILL_AT=restored-ags")
+		_, _, code := h.run("rollback", "--backup-dir", dir)
+		if code != -1 && code != 137 {
+			t.Fatalf("rollback was not killed: exit %d", code)
+		}
+		h.env = h.env[:len(h.env)-1]
+		if !bytes.Equal(h.read(agsUpgradeBinary), boxAGSBuild) || !bytes.Equal(h.read(agsUpgradeConfig), newConfig) {
+			t.Fatalf("a rollback stopped after the binary went back did not leave the old binary and the moved entry")
+		}
+		report, _, code := h.check()
+		if code != 1 {
+			t.Fatalf("check after a stopped rollback: exit %d", code)
+		}
+		requireProblem(t, report, "a rollback of /var/backups/execution-substrate-ags-upgrade/")
+		again, stderr, code := h.rollback(dir)
+		if code != 0 || again["result"] != "rolled_back" {
+			t.Fatalf("a second rollback: exit %d result %v\n%s", code, again["result"], stderr)
+		}
+		if !bytes.Equal(h.read(agsUpgradeBinary), boxAGSBuild) || !bytes.Equal(h.read(agsUpgradeConfig), oldConfig) {
+			t.Fatalf("the files are not back")
+		}
+		h.requireCheck("ready")
 	})
 
 	// The user identity helper's allow writes ags.json after the upgrade; a
@@ -923,6 +1154,10 @@ func TestAGSUpgradeApplyRollsBackOnFailure(t *testing.T) {
 			"SIGTERM received", "systemctl restart ags | systemctl restart ags"},
 		{"SIGHUP as AGS restarts", func(h *agsHost) { h.mark("signal-HUP-at-restart-ags", "") },
 			"SIGHUP received", "systemctl restart ags | systemctl restart ags"},
+		{"SIGINT as AGS restarts", func(h *agsHost) { h.mark("signal-INT-at-restart-ags", "") },
+			"SIGINT received", "systemctl restart ags | systemctl restart ags"},
+		{"SIGQUIT as AGS restarts", func(h *agsHost) { h.mark("signal-QUIT-at-restart-ags", "") },
+			"SIGQUIT received", "systemctl restart ags | systemctl restart ags"},
 		{"a full disk as ags.json is written", func(h *agsHost) { h.env = append(h.env, "AGS_UPGRADE_TEST_FAIL_AT=temp-written:ags.json") },
 			"No space left on device", "systemctl restart ags"},
 		{"a full disk as the binary is written", func(h *agsHost) { h.env = append(h.env, "AGS_UPGRADE_TEST_FAIL_AT=temp-written:ags") },
@@ -958,6 +1193,167 @@ func TestAGSUpgradeApplyRollsBackOnFailure(t *testing.T) {
 			h.requireCheck("ready")
 		})
 	}
+}
+
+// Two mutants of the audits of the AGS upgrade survive these tests, and no
+// test can kill them. M16 drops apply's check for a stop signal right after
+// the restart step: wait_until_up checks for one first, so a signal that
+// arrives during the restart rolls back all the same (the SIGTERM to SIGQUIT
+// cases above). M23 drops the fsync before a rename: only a power loss
+// tells the two apart.
+
+// apply reads the host again under its locks and before each change, so a
+// change that lands after check's reading stops it (mutants M09, M10 and
+// M11 of the audits of the AGS upgrade).
+func TestAGSUpgradeApplyLooksAgainBeforeEachChange(t *testing.T) {
+	checker := buildConfigCheck(t, "agsconfigcheck")
+	applyArgs := func(h *agsHost) []string {
+		return []string{"apply", "--payload", h.payload, "--commit", agsUpgradeCommit}
+	}
+	editByHand := func(h *agsHost) []byte {
+		edited := bytes.Replace(h.read(agsUpgradeConfig), []byte(`"service/control-plane"`), []byte(`"service/control-plane",
+      "service/by-hand"`), 1)
+		h.write(agsUpgradeConfig, edited, 0o640)
+		return edited
+	}
+
+	t.Run("an unfinished upgrade that appears after check's reading", func(t *testing.T) {
+		h := newAGSHost(t, checker)
+		oldConfig := h.read(agsUpgradeConfig)
+		resume := h.pausedRun("inspected", applyArgs(h)...)
+		stray := h.path(agsUpgradeBackupRoot + "/.incomplete-20261205T000000Z-0123456789ab")
+		for _, dir := range []string{h.path(agsUpgradeBackupRoot), stray} {
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out, code := resume()
+		if code != 1 || !strings.Contains(out, "is the backup of an apply that stopped before it changed anything") ||
+			!strings.Contains(out, "; nothing was changed") {
+			t.Fatalf("apply: exit %d\n%s", code, out)
+		}
+		if !bytes.Equal(h.read(agsUpgradeBinary), boxAGSBuild) || !bytes.Equal(h.read(agsUpgradeConfig), oldConfig) {
+			t.Fatalf("apply changed a file")
+		}
+		if dirs := h.backupDirs(); len(dirs) != 1 || dirs[0] != stray || len(h.serviceCalls()) != 0 {
+			t.Fatalf("backups %v, calls %v", dirs, h.serviceCalls())
+		}
+	})
+
+	t.Run("ags.json changed after the backup copies", func(t *testing.T) {
+		h := newAGSHost(t, checker)
+		resume := h.pausedRun("backup-copied", applyArgs(h)...)
+		edited := editByHand(h)
+		out, code := resume()
+		if code != 1 || !strings.Contains(out, "/etc/execution-substrate/ags.json changed while apply ran; nothing was changed") {
+			t.Fatalf("apply: exit %d\n%s", code, out)
+		}
+		if !bytes.Equal(h.read(agsUpgradeBinary), boxAGSBuild) || !bytes.Equal(h.read(agsUpgradeConfig), edited) {
+			t.Fatalf("apply changed a file")
+		}
+		if dirs := h.backupDirs(); len(dirs) != 0 || len(h.serviceCalls()) != 0 {
+			t.Fatalf("backups %v, calls %v", dirs, h.serviceCalls())
+		}
+	})
+
+	t.Run("ags.json changed before its write", func(t *testing.T) {
+		h := newAGSHost(t, checker)
+		resume := h.pausedRun("backup-written", applyArgs(h)...)
+		edited := editByHand(h)
+		out, code := resume()
+		if code != 1 || !strings.Contains(out, "apply failed: /etc/execution-substrate/ags.json changed while apply ran; result rolled_back") {
+			t.Fatalf("apply: exit %d\n%s", code, out)
+		}
+		if !bytes.Equal(h.read(agsUpgradeBinary), boxAGSBuild) || !bytes.Equal(h.read(agsUpgradeConfig), edited) {
+			t.Fatalf("apply wrote over the change made by hand, or installed the binary")
+		}
+		if summary := h.record(h.onlyBackup(), "summary.json"); summary["result"] != "rolled_back" {
+			t.Fatalf("summary %v", summary)
+		}
+	})
+}
+
+// holdFolderLock holds an exclusive flock on a folder from another
+// process, as another apply or rollback holds the backup root's, until the
+// returned function is called.
+func holdFolderLock(t *testing.T, path string) func() {
+	t.Helper()
+	cmd := exec.Command("python3", "-I", "-c", `import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
+fcntl.flock(fd, fcntl.LOCK_EX)
+print("held", flush=True)
+sys.stdin.read()`, path)
+	cmd.Dir = t.TempDir()
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 5)
+	if _, err := stdout.Read(buf); err != nil || string(buf[:4]) != "held" {
+		t.Fatalf("the lock holder did not start: %v %q", err, buf)
+	}
+	release := func() {
+		stdin.Close()
+		_ = cmd.Wait()
+	}
+	t.Cleanup(release)
+	return release
+}
+
+// apply and rollback each take the lock on the backup root, and refuse while
+// another run holds it; check and apply's first reading name such a run
+// (mutants M22, M29 and M32 of the audits of the AGS upgrade).
+func TestAGSUpgradeTakesTheBackupRootLock(t *testing.T) {
+	h := newAGSHost(t, buildConfigCheck(t, "agsconfigcheck"))
+	h.upgrade()
+	dir := h.onlyBackup()
+	// The old binary back by hand: apply has a change to make again, and the
+	// backup is still one a rollback may put back.
+	h.write(agsUpgradeBinary, boxAGSBuild, 0o755)
+	h.requireCheck("ready")
+	applyArgs := []string{"apply", "--payload", h.payload, "--commit", agsUpgradeCommit}
+	running := "an apply or rollback is running now (it holds the lock on /var/backups/execution-substrate-ags-upgrade)"
+	busy := "another apply or rollback is running: it holds the lock on /var/backups/execution-substrate-ags-upgrade; nothing was changed"
+	before := h.tree()
+
+	release := holdFolderLock(t, h.path(agsUpgradeBackupRoot))
+	report, _, code := h.check()
+	if code != 1 {
+		t.Fatalf("check while the lock is held: exit %d result %v", code, report["result"])
+	}
+	requireProblem(t, report, running)
+	if stdout, stderr, code := h.run(applyArgs...); code != 1 || !strings.Contains(stdout, running) {
+		t.Fatalf("apply: exit %d\nstdout %s\nstderr %s", code, stdout, stderr)
+	}
+	if stdout, stderr, code := h.run("rollback", "--backup-dir", dir); code != 1 || !strings.Contains(stdout+stderr, busy) {
+		t.Fatalf("rollback: exit %d\nstdout %s\nstderr %s", code, stdout, stderr)
+	}
+	release()
+
+	// A run that takes the lock after apply's first reading: apply waits
+	// for it, then refuses.
+	resume := h.pausedRun("inspected", applyArgs...)
+	release = holdFolderLock(t, h.path(agsUpgradeBackupRoot))
+	if out, code := resume(); code != 1 || !strings.Contains(out, busy) {
+		t.Fatalf("apply: exit %d\n%s", code, out)
+	}
+	release()
+
+	requireSameTree(t, "refused runs", before, h.tree())
+	if got := strings.Join(h.serviceCalls(), " | "); got != "systemctl restart ags" {
+		t.Fatalf("a refused run touched AGS: %q", got)
+	}
+	h.requireCheck("ready")
 }
 
 func TestAGSUpgradeRollbackFailuresAreReported(t *testing.T) {
@@ -1022,6 +1418,22 @@ func TestAGSUpgradeAfterAKill(t *testing.T) {
 				t.Fatalf("apply was not killed: exit %d", code)
 			}
 			h.env = h.env[:len(h.env)-1]
+			// ags.json is written before the binary (mutants M12 and M31 of
+			// the audits): a stop between the two writes leaves the old
+			// binary with the moved entry, which it accepts.
+			switch tc.point {
+			case "backup-written", "temp-written:ags.json":
+				if !bytes.Equal(h.read(agsUpgradeBinary), boxAGSBuild) || !bytes.Equal(h.read(agsUpgradeConfig), oldConfig) {
+					t.Fatalf("a kill at %s left a changed file", tc.point)
+				}
+			case "temp-written:ags":
+				if !bytes.Equal(h.read(agsUpgradeBinary), boxAGSBuild) {
+					t.Fatalf("a kill as the binary was written left another binary")
+				}
+				if got := fmt.Sprint(allowlistOf(t, h.read(agsUpgradeConfig))); got != "[operator/local service/control-plane]" {
+					t.Fatalf("a kill as the binary was written left the allowlist %s: ags.json was not written first", got)
+				}
+			}
 			report, _, code := h.check()
 			if code != 1 {
 				t.Fatalf("check after a kill: exit %d", code)
@@ -1105,12 +1517,37 @@ func TestAGSUpgradeCheckRefuses(t *testing.T) {
 			h.payloadFile("ags", stampedBinary("ags", "go1.26.1", agsUpgradeCommit, "false"))
 			return nil
 		}, "Go 'go1.26.1'"},
+		{"the payload's ags carries a DefaultGODEBUG", func(h *agsHost) []string {
+			h.payloadFile("ags", agsPayloadBuild(strings.Replace(agsPayloadSettings, "build\tGOAMD64=v1\n",
+				"build\tGOAMD64=v1\nbuild\tDefaultGODEBUG=tlsrsakex=1\n", 1)))
+			return nil
+		}, "the payload file ags does not carry exactly the Go build settings this upgrade's build writes: it carries DefaultGODEBUG=tlsrsakex=1"},
+		{"the payload's ags is built for another GOAMD64", func(h *agsHost) []string {
+			h.payloadFile("ags", agsPayloadBuild(strings.Replace(agsPayloadSettings, "GOAMD64=v1", "GOAMD64=v3", 1)))
+			return nil
+		}, "the payload file ags does not carry exactly the Go build settings this upgrade's build writes: it carries GOAMD64=v3"},
+		{"the payload's ags is built with build tags", func(h *agsHost) []string {
+			h.payloadFile("ags", agsPayloadBuild(agsPayloadSettings+"build\t-tags=netgo\n"))
+			return nil
+		}, "it carries -tags=netgo"},
+		{"the payload's ags is built without -trimpath", func(h *agsHost) []string {
+			h.payloadFile("ags", agsPayloadBuild(strings.Replace(agsPayloadSettings, "build\t-trimpath=true\n", "", 1)))
+			return nil
+		}, "the payload file ags does not carry exactly the Go build settings this upgrade's build writes: it lacks -trimpath"},
+		{"the payload's ags names a build setting twice", func(h *agsHost) []string {
+			h.payloadFile("ags", agsPayloadBuild("build\t-trimpath=false\n"+agsPayloadSettings))
+			return nil
+		}, "the payload file ags: the Go build info repeats a build setting"},
 		{"the payload's ags is not a Go binary", func(h *agsHost) []string {
 			h.payloadFile("ags", []byte("#!/bin/sh\n"))
 			return nil
 		}, "the payload file ags: not a 64-bit little-endian ELF file"},
 		{"provenance names another Go", func(h *agsHost) []string {
 			h.writePayload(map[string][]byte{"ags": newAGSBuild, "agsconfigcheck": checkerBytes}, map[string]any{"go_version": "go1.26.1"})
+			return nil
+		}, "the payload was not built with go1.26.5 from a clean checkout"},
+		{"provenance says the checkout was modified", func(h *agsHost) []string {
+			h.writePayload(map[string][]byte{"ags": newAGSBuild, "agsconfigcheck": h.payloadBytes("agsconfigcheck")}, map[string]any{"vcs_modified": true})
 			return nil
 		}, "the payload was not built with go1.26.5 from a clean checkout"},
 		{"provenance has another field", func(h *agsHost) []string {
@@ -1129,6 +1566,12 @@ func TestAGSUpgradeCheckRefuses(t *testing.T) {
 			}
 			return nil
 		}, "the payload folder must be a folder that root owns"},
+		{"a folder above the payload is writable by its group", func(h *agsHost) []string {
+			if err := os.Chmod(filepath.Dir(h.payload), 0o775); err != nil {
+				t.Fatal(err)
+			}
+			return nil
+		}, "someone other than root can replace the payload folder: the folder " + "%s is writable by its group or others (0775) without the sticky bit"},
 		{"a payload file has a second link", func(h *agsHost) []string {
 			if err := os.Link(filepath.Join(h.payload, "ags"), filepath.Join(filepath.Dir(h.payload), "ags-link")); err != nil {
 				t.Fatal(err)
@@ -1183,6 +1626,42 @@ func TestAGSUpgradeCheckRefuses(t *testing.T) {
 			h.write(agsUpgradeConfig, withMember(t, h.read(agsUpgradeConfig), `"Authorization": {}`), 0o640)
 			return nil
 		}, "differ only in letter case"},
+		{"ags.json holds half a surrogate pair", func(h *agsHost) []string {
+			h.write(agsUpgradeConfig, withMember(t, h.read(agsUpgradeConfig), `"note": "\ud800"`), 0o640)
+			return nil
+		}, "of half a UTF-16 surrogate pair, which AGS reads as U+FFFD"},
+		{"ags.json holds Infinity", func(h *agsHost) []string {
+			h.write(agsUpgradeConfig, withMember(t, h.read(agsUpgradeConfig), `"note": Infinity`), 0o640)
+			return nil
+		}, "Infinity is not JSON"},
+		{"ags.json holds NaN", func(h *agsHost) []string {
+			h.write(agsUpgradeConfig, withMember(t, h.read(agsUpgradeConfig), `"note": NaN`), 0o640)
+			return nil
+		}, "NaN is not JSON"},
+		{"ags.json holds a number too large for a 64-bit float", func(h *agsHost) []string {
+			h.write(agsUpgradeConfig, withMember(t, h.read(agsUpgradeConfig), `"note": 1e999`), 0o640)
+			return nil
+		}, "the number 1e999 is too large for AGS to read"},
+		{"ags.json has a key that is not ASCII", func(h *agsHost) []string {
+			h.write(agsUpgradeConfig, withMember(t, h.read(agsUpgradeConfig), `"ſecurity": {}`), 0o640)
+			return nil
+		}, "ecurity' is not ASCII"},
+		{"ags.json is not UTF-8", func(h *agsHost) []string {
+			h.write(agsUpgradeConfig, withMember(t, h.read(agsUpgradeConfig), "\"note\": \"\xff\""), 0o640)
+			return nil
+		}, "/etc/execution-substrate/ags.json is not UTF-8"},
+		{"ags.json names a bind address with a port", func(h *agsHost) []string {
+			editConfig(h, func(doc map[string]any) { doc["http"].(map[string]any)["bind_address"] = "127.0.0.1:8444" })
+			return nil
+		}, "ags.json has no http.bind_address (an address without a port) and http.port"},
+		{"ags.json names port 0", func(h *agsHost) []string {
+			editConfig(h, func(doc map[string]any) { doc["http"].(map[string]any)["port"] = 0 })
+			return nil
+		}, "ags.json has no http.bind_address (an address without a port) and http.port"},
+		{"ags.json names a port that is not a number", func(h *agsHost) []string {
+			editConfig(h, func(doc map[string]any) { doc["http"].(map[string]any)["port"] = true })
+			return nil
+		}, "ags.json has no http.bind_address (an address without a port) and http.port"},
 		{"ags.json has no allowlist", func(h *agsHost) []string {
 			editConfig(h, func(doc map[string]any) { delete(doc, "authorization") })
 			return nil
@@ -1199,6 +1678,10 @@ func TestAGSUpgradeCheckRefuses(t *testing.T) {
 		}, "unknown field"},
 		{"the unit starts another program", func(h *agsHost) []string {
 			h.mark("execstart-ags", "ExecStart={ path=/usr/local/bin/ags ; argv[]=/usr/local/bin/ags -config /etc/execution-substrate/ags.json ; ignore_errors=no }\n")
+			return nil
+		}, "ags.service does not start /usr/local/lib/execution-substrate/bin/ags with -config /etc/execution-substrate/ags.json"},
+		{"the unit starts another program with the binary's arguments", func(h *agsHost) []string {
+			h.mark("execstart-ags", "ExecStart={ path=/usr/local/bin/other ; argv[]=/usr/local/lib/execution-substrate/bin/ags -config /etc/execution-substrate/ags.json ; ignore_errors=no }\n")
 			return nil
 		}, "ags.service does not start /usr/local/lib/execution-substrate/bin/ags with -config /etc/execution-substrate/ags.json"},
 		{"the unit reads another config", func(h *agsHost) []string {
@@ -1273,11 +1756,15 @@ func TestAGSUpgradeCheckRefuses(t *testing.T) {
 			if code != 1 || report["result"] != nil || report["changes"] != nil {
 				t.Fatalf("check: exit %d result %v changes %v problems %v", code, report["result"], report["changes"], problemsOf(report))
 			}
-			requireProblem(t, report, tc.problem)
+			problem := tc.problem
+			if strings.Contains(problem, "%s") {
+				problem = fmt.Sprintf(problem, filepath.Dir(h.payload))
+			}
+			requireProblem(t, report, problem)
 			requireSameTree(t, "check", before, h.tree())
 			// apply refuses for the same reason and changes nothing.
 			stdout, stderr, code := h.run(append([]string{"apply", "--payload", h.payload, "--commit", agsUpgradeCommit}, extra...)...)
-			if code != 1 || !strings.Contains(stdout+stderr, tc.problem) {
+			if code != 1 || !strings.Contains(stdout+stderr, problem) {
 				t.Fatalf("apply: exit %d\nstdout %s\nstderr %s", code, stdout, stderr)
 			}
 			requireSameTree(t, "apply", before, h.tree())

@@ -246,6 +246,14 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSl
 # Scripts package: the user identity helper, the ES upgrade, the AGS upgrade
 # and the signing key rotation must each refuse a user identity lock file
 # that another account owns, since that account could hold the lock and
-# keep them all out (scripts/remote_alpha_user_identity_lock_owner_test.go). Giving the file to
-# another account needs root, so the test skips itself in the step "Test".
+# keep them all out (scripts/remote_alpha_user_identity_lock_owner_test.go).
+# Giving the file to another account needs root, so the test skips itself in
+# the step "Test".
 skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot
+
+# Scripts package: the AGS upgrade runs the payload's agsconfigcheck as AGS's
+# account with no other groups, never as root
+# (scripts/remote_alpha_upgrade_ags_test.go). Starting a program as another
+# account, and the upgrade with a supplementary group it must drop, needs
+# root, so the test skips itself in the step "Test".
+skips-itself execution-substrate/scripts TestAGSUpgradeRunsTheCheckerAsAGSWithNoOtherGroupsAsRoot

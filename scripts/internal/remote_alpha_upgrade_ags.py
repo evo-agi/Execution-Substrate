@@ -805,7 +805,8 @@ def go_build_info(blob):
     -m` reads, read here without running anything. A test keeps the two in
     agreement. This is the ES upgrade's reader (scripts/internal/
     remote_alpha_upgrade_es.py, go_build_info), with the main package path
-    kept too."""
+    kept too, and build info that repeats a build setting refused: go never
+    writes one twice, and only one of the two values would be checked."""
     if blob[:6] != b"\x7fELF\x02\x01" or len(blob) < 64:
         raise Refusal("not a 64-bit little-endian ELF file")
     (shoff,) = struct.unpack_from("<Q", blob, 0x28)
@@ -843,10 +844,13 @@ def go_build_info(blob):
     try:
         lines = modinfo.decode("utf-8").splitlines()
         main = next((line.split("\t")[1] for line in lines if line.startswith("path\t")), None)
-        settings = dict(line[len("build\t"):].partition("=")[::2] for line in lines if line.startswith("build\t"))
-        return version.decode("utf-8"), main, settings
+        pairs = [line[len("build\t"):].partition("=")[::2] for line in lines if line.startswith("build\t")]
+        settings = dict(pairs)
     except (UnicodeDecodeError, IndexError):
         raise Refusal("the Go build info is not readable") from None
+    if len(settings) != len(pairs):
+        raise Refusal("the Go build info repeats a build setting")
+    return version.decode("utf-8"), main, settings
 
 
 def build_stamp(blob, what):
@@ -858,6 +862,34 @@ def build_stamp(blob, what):
         raise Refusal(f"{what}: {exc}") from None
     return {"go_version": version, "main": main, "revision": settings.get("vcs.revision"),
             "modified": settings.get("vcs.modified")}
+
+
+# The build settings that `go build -trimpath -buildvcs=true`, with the
+# build's fixed environment, writes into each binary's build info: every one
+# of them, each with this value (None: any value; vcs.revision is held to the
+# commit by the stamp), and no other. Any other setting or value, among them
+# DefaultGODEBUG, GOEXPERIMENT, -tags, -ldflags, -gcflags or another GOAMD64,
+# would change what runs while the stamp still named a clean build of the
+# commit, so build, check and apply refuse it however the binary was made.
+PAYLOAD_BUILD_SETTINGS = {"-buildmode": "exe", "-compiler": "gc", "-trimpath": "true", "CGO_ENABLED": "0",
+                          "GOARCH": "amd64", "GOOS": "linux", "GOAMD64": "v1", "vcs": "git", "vcs.revision": None,
+                          "vcs.time": None, "vcs.modified": "false"}
+
+
+def build_settings_problem(blob, what):
+    """Why a binary's build settings are not exactly the ones this upgrade's
+    build writes, or None."""
+    try:
+        _, _, settings = go_build_info(blob)
+    except Refusal as exc:
+        raise Refusal(f"{what}: {exc}") from None
+    other = sorted(f"{key}={value}" for key, value in settings.items()
+                   if key not in PAYLOAD_BUILD_SETTINGS or PAYLOAD_BUILD_SETTINGS[key] not in (None, value))
+    missing = sorted(key for key in PAYLOAD_BUILD_SETTINGS if key not in settings)
+    if not other and not missing:
+        return None
+    parts = ([f"it carries {', '.join(other)}"] if other else []) + ([f"it lacks {', '.join(missing)}"] if missing else [])
+    return f"{what} does not carry exactly the Go build settings this upgrade's build writes: " + "; ".join(parts)
 
 
 # The payload.
@@ -949,6 +981,9 @@ def load_payload(payload_dir, commit):
             raise Refusal(f"the payload file {name} is not, by its own Go build info, a clean {SUPPORTED_GO_VERSION} "
                           f"build of {want} at {commit}: Go {stamp['go_version']!r}, package {stamp['main']!r}, "
                           f"vcs.revision {stamp['revision']!r}, vcs.modified {stamp['modified']!r}")
+        problem = build_settings_problem(blobs[name], f"the payload file {name}")
+        if problem:
+            raise Refusal(problem)
     return prov, blobs
 
 
@@ -962,31 +997,45 @@ def migrate_config(doc):
     prefixes = auth.get("allowed_spiffe_path_prefixes") if isinstance(auth, dict) else None
     if not isinstance(prefixes, list) or not all(isinstance(p, str) for p in prefixes):
         raise Refusal("ags.json has no authorization.allowed_spiffe_path_prefixes list of strings")
-    moved, changes = [], []
+    # An entry is dropped when an earlier entry already holds its value and a
+    # move made one of the two; the first stays. Repeats that no move takes
+    # part in stay as they are: AGS accepts them, and they are not this
+    # upgrade's to change.
+    moved, by_move, changes = [], [], []
     for prefix in prefixes:
         target = ALLOWLIST_MOVES.get(prefix, prefix)
         if target != prefix:
             changes.append(f"authorization.allowed_spiffe_path_prefixes: {prefix!r} becomes {target!r}")
-        if target in moved:
+        if target in moved and (target != prefix or any(by_move[i] for i, kept in enumerate(moved) if kept == target)):
             changes.append(f"authorization.allowed_spiffe_path_prefixes: the second {target!r} is dropped")
             continue
         moved.append(target)
+        by_move.append(target != prefix)
     if not changes:
         return doc, []
     new_auth = {key: (moved if key == "allowed_spiffe_path_prefixes" else value) for key, value in auth.items()}
     return {key: (new_auth if key == "authorization" else value) for key, value in doc.items()}, changes
 
 
-def checker_account():
-    """(uid, gid) of AGS's account, which the payload's agsconfigcheck runs
-    as, or None under a test host root, where the user running the tests
+def user_id(name):
+    """An account's uid. Under a test host root, the uid a test names for it
+    (AGS_UPGRADE_TEST_UID_<NAME>), or None, where the user running the tests
     stands in for every account."""
     if test_mode():
-        return None
+        value = test_env("UID_" + name.upper())
+        return int(value) if value else None
     try:
-        uid = pwd.getpwnam(SERVICE_ACCOUNT).pw_uid
+        return pwd.getpwnam(name).pw_uid
     except KeyError:
-        raise Refusal(f"the account {SERVICE_ACCOUNT} does not exist") from None
+        raise Refusal(f"the account {name} does not exist") from None
+
+
+def checker_account():
+    """(uid, gid) of AGS's account, which the payload's agsconfigcheck runs
+    as, or None under a test host root that names no uid for it."""
+    uid = user_id(SERVICE_ACCOUNT)
+    if uid is None:
+        return None
     if uid == 0:
         raise Refusal(f"the account {SERVICE_ACCOUNT} is root")
     return uid, group_id(CONFIG_GROUP)
@@ -1900,10 +1949,12 @@ def cmd_rollback(args):
 # would also use a go.work file in any folder above the clone, which another
 # account can write in /tmp, and its godebug and replace lines would change
 # the binaries while their build info still names a clean build of the
-# commit.
+# commit. GOENV=off: without it go would read the caller's go env file
+# ($HOME/.config/go/env), which can set GOPROXY, GONOSUMDB, GOEXPERIMENT,
+# GOAMD64 and the like.
 BUILD_ENV_KEPT = ("PATH", "HOME", "GOPATH", "GOMODCACHE", "GOCACHE", "TMPDIR")
 BUILD_ENV_FIXED = {"GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": "amd64",
-                   "GOFLAGS": "-mod=readonly", "GOWORK": "off", "LC_ALL": "C"}
+                   "GOFLAGS": "-mod=readonly", "GOWORK": "off", "GOENV": "off", "LC_ALL": "C"}
 
 
 def cmd_build(args):
@@ -1943,6 +1994,9 @@ def cmd_build(args):
                 "revision": args.commit, "modified": "false"}
         if stamp != want:
             raise Refusal(f"{name} does not carry the commit as a clean build: {stamp}")
+        problem = build_settings_problem(blob, name)
+        if problem:
+            raise Refusal(problem)
         os.chmod(out, 0o755)
         sums[name] = sha256_hex(blob)
     prov = {"schema": PROVENANCE_SCHEMA, "commit": args.commit, "go_version": version, "vcs_modified": False,

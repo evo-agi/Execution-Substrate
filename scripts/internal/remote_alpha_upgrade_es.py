@@ -534,10 +534,12 @@ USER_NAMESPACE = "user"
 USER_CA_CERT = "/etc/execution-substrate/user-ca/ca-cert.pem"
 USER_IDENTITY_WAY = ("revoke every user name and then run revoke --name <the last one> --remove-ca --apply with "
                      "scripts/remote_alpha_user_identity.sh (see the user identity runbook), then run this again")
-# The helper, and the recovery reissue of the Remote Alpha Linux recovery
-# runbook, change es.json, ags.json and the client CA files only while they
-# hold this lock. restore, rollback and apply hold it from their first read of
-# those files to their last write, so no allow or revoke lands in between.
+# The helper, the recovery reissue of the Remote Alpha Linux recovery
+# runbook, the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh)
+# and the AGS upgrade (scripts/remote_alpha_upgrade_ags.sh) change es.json,
+# ags.json and the client CA files only while they hold this lock. restore,
+# rollback and apply hold it from their first read of those files to their
+# last write, so no allow, revoke, rotation or AGS upgrade lands in between.
 USER_IDENTITY_LOCK = "/run/execution-substrate-remote-alpha-user-identity.lock"
 
 # Go's encoding/json matches a key to a struct field without regard to case,
@@ -2012,10 +2014,12 @@ def cmd_rollback(args):
 # is built. GOWORK=off: without it go would also use a go.work file in any
 # folder above the clone, which another account can write in /tmp, and its
 # godebug and replace lines would change the binaries while their build info
-# still names a clean build of the commit.
+# still names a clean build of the commit. GOENV=off: without it go would
+# read the caller's go env file ($HOME/.config/go/env), which can set
+# GOPROXY, GONOSUMDB, GOEXPERIMENT, GOAMD64 and the like.
 BUILD_ENV_KEPT = ("PATH", "HOME", "GOPATH", "GOMODCACHE", "GOCACHE", "TMPDIR")
 BUILD_ENV_FIXED = {"GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": "amd64",
-                   "GOFLAGS": "-mod=readonly", "GOWORK": "off", "LC_ALL": "C"}
+                   "GOFLAGS": "-mod=readonly", "GOWORK": "off", "GOENV": "off", "LC_ALL": "C"}
 
 
 def cmd_build(args):

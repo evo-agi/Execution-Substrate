@@ -7904,11 +7904,11 @@ Operator interface:
   writes `provenance.json` with their SHA-256. Go gets only `PATH`, `HOME`,
   `GOPATH`, `GOMODCACHE`, `GOCACHE` and `TMPDIR` of the caller's
   environment, with `GOTOOLCHAIN=local`, `CGO_ENABLED=0`, `GOOS=linux`,
-  `GOARCH=amd64`, `GOFLAGS=-mod=readonly`, `GOWORK=off` and `LC_ALL=C`, as
-  for the AGS upgrade's build, so no `GOFLAGS`, `GOPROXY`, `GOINSECURE` or
-  `GONOSUMDB` of the caller's shapes the build, and no `go.work` file in a
-  folder above the clone, which another account can write in `/tmp`, does
-  either.
+  `GOARCH=amd64`, `GOFLAGS=-mod=readonly`, `GOWORK=off`, `GOENV=off` and
+  `LC_ALL=C`, as for the AGS upgrade's build, so no `GOFLAGS`, `GOPROXY`,
+  `GOINSECURE` or `GONOSUMDB` of the caller's shapes the build, and neither
+  does a `go.work` file in a folder above the clone, which another account
+  can write in `/tmp`, nor the caller's go env file.
 - `sudo scripts/remote_alpha_upgrade_es.sh check --payload <dir> --commit <sha>`
   reads only. It prints a JSON report (schema
   `execution-substrate.remote-alpha.es-upgrade-summary.v2`) with the host's
@@ -8551,18 +8551,22 @@ Operator interface:
   Go version, `vcs_modified: false`, each file's SHA-256 and the time). Go
   gets only `PATH`, `HOME`, `GOPATH`, `GOMODCACHE`, `GOCACHE` and `TMPDIR` of
   the caller's environment, with `GOTOOLCHAIN=local`, `CGO_ENABLED=0`,
-  `GOOS=linux`, `GOARCH=amd64`, `GOFLAGS=-mod=readonly`, `GOWORK=off` and
-  `LC_ALL=C`, so no `GOFLAGS`, `GOPROXY`, `GOINSECURE` or `GONOSUMDB` of the
-  caller's shapes the build, and no `go.work` file in a folder above the
-  clone does either (another account can write one in `/tmp`, and its
-  `godebug` and `replace` lines would change the binaries while their build
-  info still named a clean build of the commit). Each binary's own Go build
-  info must name the commit, its package, `go1.26.5` and
-  `vcs.modified=false`.
+  `GOOS=linux`, `GOARCH=amd64`, `GOFLAGS=-mod=readonly`, `GOWORK=off`,
+  `GOENV=off` and `LC_ALL=C`, so no `GOFLAGS`, `GOPROXY`, `GOINSECURE` or
+  `GONOSUMDB` of the caller's shapes the build, no `go.work` file in a
+  folder above the clone does either (another account can write one in
+  `/tmp`, and its `godebug` and `replace` lines would change the binaries
+  while their build info still named a clean build of the commit), and
+  neither does the caller's go env file (`$HOME/.config/go/env`, which can
+  set `GOAMD64`, `GOEXPERIMENT`, `GOPROXY` and the like). Each binary's own
+  Go build info must name the commit, its package, `go1.26.5` and
+  `vcs.modified=false`, and carry exactly the build settings such a build
+  writes (below).
 - Root then takes the clone and the payload (`chown -R root:root`,
   `chmod -R go-w`), in folders only root can change.
 - `sudo scripts/remote_alpha_upgrade_ags.sh check --payload <dir> --commit <sha>`
-  reads only. It prints a JSON report (schema
+  changes nothing: it writes only the two folders of the config check
+  (below), and removes them before it ends. It prints a JSON report (schema
   `execution-substrate.remote-alpha.ags-upgrade.v1`) with the installed
   build (Go version, revision and SHA-256), the payload's SHA-256s, the
   payload's `agsconfigcheck` verdicts on the live `ags.json` and on the one
@@ -8591,7 +8595,25 @@ write. `provenance.json` must have exactly its six fields, the named commit,
 The AGS binary's own Go build info, read from its `.go.buildinfo` section
 without running it as `go version -m` reads it (a test holds the two
 together), must name a clean `go1.26.5` build of
-`execution-substrate/cmd/ags` at the commit.
+`execution-substrate/cmd/ags` at the commit, and carry exactly the build
+settings that `build` writes, each once: `-buildmode=exe`, `-compiler=gc`,
+`-trimpath=true`, `CGO_ENABLED=0`, `GOARCH=amd64`, `GOOS=linux`,
+`GOAMD64=v1`, `vcs=git`, `vcs.revision`, `vcs.time` and
+`vcs.modified=false`. Any other setting or value, such as a
+`DefaultGODEBUG`, a `GOEXPERIMENT`, `-tags`, `-ldflags` or another
+`GOAMD64`, changes what runs while the rest of the build info still names
+a clean build of the commit, so `build`, `check` and `apply` refuse it.
+
+Whoever runs `build` is trusted with AGS itself. Root installs the binary
+that account's build made, and `check` and `apply` run the payload's
+`agsconfigcheck` as `ags`, which can read AGS's private signing key, as
+AGS itself can. The checks above guard against accidents and against other
+accounts (a `go.work` or go env file another account planted, a payload
+another account can change, a build of another commit or of a modified
+checkout); they do not guard against the builder, who can make a payload
+that passes them. So build only as an account trusted with AGS and its
+signing key, from a clone of a reviewed commit, and run `check` and `apply`
+only on such a payload.
 
 The payload's `agsconfigcheck` calls AGS's own `config.Load` and nothing
 else (a test keeps it that thin). `check` and `apply` run it on the config
@@ -8603,15 +8625,23 @@ the checker (`0750` root:ags) under `/usr/local/lib/execution-substrate`, on
 the file system AGS itself runs from, since `/run` may not allow running
 programs (Ubuntu mounts it `noexec`). `ags.json` holds AGS's private signing
 key, so the backup holds the only copy written to disk. `check` and `apply` refuse when
-the payload's AGS would refuse the config `apply` would write.
+the payload's AGS would refuse the config `apply` would write. A `SIGKILL`
+or a crash during the config check leaves both folders
+(`execution-substrate-ags-upgrade-check.<random>` under `/run` and under
+`/usr/local/lib/execution-substrate`) in place, and `check` does not name
+them: the one under `/run` keeps a copy of AGS's private key, readable by
+root and the group `ags` as `ags.json` is, until the next reboot. Remove
+both with `rm -r` once no `check` or `apply` runs.
 
 `ags.json` is read as strictly as the rotation reads the configs (a key that
 is not ASCII, keys that differ only in letter case, a repeated key, `NaN`
 or `Infinity`, bytes that are not UTF-8, deeper nesting than a config has,
 half a UTF-16 surrogate pair, or a number too large for a 64-bit float are
 refused). Each entry `operator` of `authorization.allowed_spiffe_path_prefixes`
-becomes `operator/local`, and a second `operator/local` that this makes is
-dropped; nothing else changes and the key order is kept. An `ags.json`
+becomes `operator/local`. An entry is then dropped when an earlier entry
+already holds its value and a move made one of the two; the first stays.
+Repeats that no move takes part in stay as they are (AGS accepts them).
+Nothing else changes and the key order is kept. An `ags.json`
 without the entry is not written at all.
 
 `check` and `apply` refuse a host where:
@@ -8733,34 +8763,53 @@ The tests (`scripts/remote_alpha_upgrade_ags_test.go`) run `check`,
 and a key of its own) and an AGS binary that carries only Go build info,
 with the rotation's fake `systemctl`, a fake `curl`, and a payload whose
 `agsconfigcheck` is the real one built from the checkout: `check` reporting
-both changes and both verdicts and changing nothing, the check folder
-removed; `apply` installing the payload's bytes, moving the entry with
-nothing else changed and the key order kept, AGS's own `config.Load`
+both changes and both verdicts and changing nothing, its two check folders
+in their places with their modes, nothing under `/run` that can run, and
+both removed; the checker run as a stand-in account for `ags` with no other
+groups, though the upgrade itself has one (`root` only; the job's root
+step runs it); `apply` installing the payload's bytes, moving the entry
+with nothing else changed and the key order kept, AGS's own `config.Load`
 accepting the result, one restart, the backup and its records, and then
 `nothing to do`; only the binary, or only the config, written when the other
-already matches, and a repeated `operator/local` dropped; a rollback that
-puts both files back once, and refusals of a rollback over an `ags.json`
-changed since, of a folder that is not a backup, and of a broken backup,
-each changing nothing; `apply` rolled back after a failed restart, an AGS
-that does not answer, a config written again as AGS starts, `SIGTERM` and
-`SIGHUP`, and a full disk at each write; `rolled_back_unhealthy` and
-`rollback_failed` reported, and `rollback_failed` named by `check` and
-settled by a second rollback; a kill at four points named by `check`,
-refused by `apply`, and settled by a rollback; every refused host, payload
-and config above, refused by `check` and `apply` alike with nothing changed;
-`apply` and `rollback` refused while another process holds the user
-identity lock, exclusive or shared, that lock held at four points of
-`apply` and free once it ends, and a lock file others can open, or a link at
-its path, refused; the allowlist moves held to entries the current AGS
-refuses and targets it accepts; and the Go build info reader held to
-`debug/buildinfo` on a synthetic and a real binary.
-`scripts/remote_alpha_upgrade_ags_build_test.go` runs `build` against a
-throwaway git repository with a fake `go`: the payload and its provenance,
-the go commands and the environment go gets, and each refusal (another Go,
-another commit, an untracked, ignored or changed file, build info that names
-another commit or a modified checkout, a failed build, a payload folder
-inside the checkout or already there, a short commit); and holds the
+already matches, a repeated `operator/local` that a move makes dropped, and
+repeats no move takes part in kept; a rollback that puts both files back
+once, the binary before `ags.json`, and refusals of a rollback over an
+`ags.json` changed since, of a folder that is not a backup, and of a broken
+backup, each changing nothing; `apply` rolled back after a failed restart,
+an AGS that does not answer, a config written again as AGS starts,
+`SIGTERM`, `SIGHUP`, `SIGINT` and `SIGQUIT`, and a full disk at each write;
+`rolled_back_unhealthy` and `rollback_failed` reported, and
+`rollback_failed` named by `check` and settled by a second rollback; a kill
+at four points, with `ags.json` written before the binary, named by
+`check`, refused by `apply`, and settled by a rollback, and a kill of a
+rollback between its two files settled by a second one; an unfinished
+upgrade that appears after `check`'s reading, and an `ags.json` changed
+after the backup copies or before its write, each stopping `apply`; every
+refused host, payload (among them build settings other than the build's,
+or a setting named twice) and config above (among them each strict JSON
+rule and a health address with a port or a bad port), refused by `check`
+and `apply` alike with nothing changed; `apply` and `rollback` refused
+while another process holds the user identity lock, exclusive or shared,
+that lock held at four points of `apply` and free once it ends, and a lock
+file others can open, or a link at its path, refused; `check` naming a run
+that holds the backup root's lock, and `apply` (also when that run starts
+after its reading) and `rollback` refused while it does; the allowlist
+moves held to entries the current AGS refuses and targets it accepts; and
+the Go build info reader held to `debug/buildinfo` on a synthetic and a
+real binary. The two mutants of the audits that no test can kill are named
+in the test file. `scripts/remote_alpha_upgrade_ags_build_test.go` runs
+`build` against a throwaway git repository with a fake `go`: the payload
+and its provenance, the go commands and the environment go gets, and each
+refusal (another Go, another commit, an untracked, ignored or changed file,
+build info that names another commit or a modified checkout or carries a
+`DefaultGODEBUG`, a failed build, a helper others can change, a payload
+folder inside the checkout or already there, a short commit); and holds the
 wrapper to the rotation's and starts it from a copied clone.
+`scripts/remote_alpha_upgrade_build_isolation_test.go` runs the AGS
+upgrade's and the ES upgrade's `build` with the real `go` from a clone with
+a `go.work` above it and a go env file in the caller's home, after showing
+that a plain `go build` there takes both, and requires binaries that carry
+neither.
 
 ## Python In The Scripts
 

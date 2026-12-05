@@ -32,9 +32,10 @@ func init() {
 
 // agsUpgradeFakeGo answers `go env GOVERSION` with FAKE_GOVERSION, and
 // `go build ... -o <out> <package>` by writing a binary whose Go build info
-// names FAKE_GOVERSION, the package, FAKE_REVISION and FAKE_MODIFIED. With
-// build-fails in FAKE_GO_STATE the build fails. Each call is logged to
-// go-calls there.
+// names FAKE_GOVERSION, the package, FAKE_REVISION and FAKE_MODIFIED, with
+// the other build settings a real build writes. With build-fails in
+// FAKE_GO_STATE the build fails; the build info also carries the lines of
+// extra-build-info there. Each call is logged to go-calls there.
 func agsUpgradeFakeGo(args []string) int {
 	state := os.Getenv("FAKE_GO_STATE")
 	if log, err := os.OpenFile(filepath.Join(state, "go-calls"), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600); err == nil {
@@ -51,10 +52,12 @@ func agsUpgradeFakeGo(args []string) int {
 			return 1
 		}
 		out, pkg := args[len(args)-2], args[len(args)-1]
+		extra, _ := os.ReadFile(filepath.Join(state, "extra-build-info"))
 		blob := goBinaryWithBuildInfo(os.Getenv("FAKE_GOVERSION"), "path\texecution-substrate/"+strings.TrimPrefix(pkg, "./")+"\n"+
 			"mod\texecution-substrate\t(devel)\t\n"+
 			"build\t-buildmode=exe\nbuild\t-compiler=gc\nbuild\t-trimpath=true\nbuild\tCGO_ENABLED=0\nbuild\tGOARCH=amd64\nbuild\tGOOS=linux\n"+
-			"build\tvcs=git\nbuild\tvcs.revision="+os.Getenv("FAKE_REVISION")+"\nbuild\tvcs.modified="+os.Getenv("FAKE_MODIFIED")+"\n")
+			"build\tGOAMD64=v1\n"+string(extra)+"build\tvcs=git\nbuild\tvcs.revision="+os.Getenv("FAKE_REVISION")+"\n"+
+			"build\tvcs.time=2026-12-04T00:00:00Z\nbuild\tvcs.modified="+os.Getenv("FAKE_MODIFIED")+"\n")
 		if err := os.WriteFile(out, blob, 0o755); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
@@ -156,7 +159,7 @@ func TestAGSUpgradeBuildMakesAPayloadFromACleanCheckout(t *testing.T) {
 	goBin := r.fakeGo("go1.26.5", r.commit, "false")
 	out := filepath.Join(t.TempDir(), "payload")
 	// The caller's settings do not shape the build.
-	_, stderr, code := r.build(goBin, out, r.commit, "GOFLAGS=-mod=mod", "GOPROXY=http://proxy.invalid", "GOTOOLCHAIN=auto", "GOWORK=auto",
+	_, stderr, code := r.build(goBin, out, r.commit, "GOFLAGS=-mod=mod", "GOPROXY=http://proxy.invalid", "GOTOOLCHAIN=auto", "GOWORK=auto", "GOENV=/nonexistent/go-env",
 		"CGO_ENABLED=1", "GOINSECURE=*", "GONOSUMDB=*", "LD_PRELOAD=/nonexistent.so")
 	if code != 0 {
 		t.Fatalf("build: exit %d\n%s", code, stderr)
@@ -203,21 +206,22 @@ func TestAGSUpgradeBuildMakesAPayloadFromACleanCheckout(t *testing.T) {
 		}
 	}
 	// go gets the fixed settings and only PATH, HOME, GOPATH, GOMODCACHE,
-	// GOCACHE and TMPDIR of the caller's. GOWORK=off keeps a go.work file
-	// above the clone out (TestAGSUpgradeBuildIgnoresAGoWorkAbove).
+	// GOCACHE and TMPDIR of the caller's. GOWORK=off and GOENV=off keep a
+	// go.work file above the clone and the caller's go env file out
+	// (TestAGSUpgradeBuildIgnoresAGoWorkAndAGoEnvFile).
 	got := map[string]string{}
 	for _, line := range strings.Split(strings.TrimSpace(mustRead(t, filepath.Join(r.state, "go-env"))), "\n") {
 		key, value, _ := strings.Cut(line, "=")
 		got[key] = value
 	}
 	for key, want := range map[string]string{"GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": "amd64",
-		"GOFLAGS": "-mod=readonly", "GOWORK": "off", "LC_ALL": "C"} {
+		"GOFLAGS": "-mod=readonly", "GOWORK": "off", "GOENV": "off", "LC_ALL": "C"} {
 		if got[key] != want {
 			t.Errorf("go got %s=%q, want %q", key, got[key], want)
 		}
 	}
 	allowed := map[string]bool{"PATH": true, "HOME": true, "GOPATH": true, "GOMODCACHE": true, "GOCACHE": true, "TMPDIR": true,
-		"GOTOOLCHAIN": true, "CGO_ENABLED": true, "GOOS": true, "GOARCH": true, "GOFLAGS": true, "GOWORK": true, "LC_ALL": true,
+		"GOTOOLCHAIN": true, "CGO_ENABLED": true, "GOOS": true, "GOARCH": true, "GOFLAGS": true, "GOWORK": true, "GOENV": true, "LC_ALL": true,
 		// bash sets these itself.
 		"PWD": true, "SHLVL": true, "_": true, "OLDPWD": true}
 	var extra []string
@@ -268,12 +272,26 @@ func TestAGSUpgradeBuildRefuses(t *testing.T) {
 		{"build info says modified", func(r *agsBuildRepo) (string, string, string) {
 			return r.fakeGo("go1.26.5", r.commit, "true"), "", r.commit
 		}, "ags does not carry the commit as a clean build"},
+		{"build info carries a DefaultGODEBUG", func(r *agsBuildRepo) (string, string, string) {
+			if err := os.WriteFile(filepath.Join(r.state, "extra-build-info"), []byte("build\tDefaultGODEBUG=tlsrsakex=1\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return r.fakeGo("go1.26.5", r.commit, "false"), "", r.commit
+		}, "ags does not carry exactly the Go build settings this upgrade's build writes: it carries DefaultGODEBUG=tlsrsakex=1"},
 		{"the build fails", func(r *agsBuildRepo) (string, string, string) {
 			if err := os.WriteFile(filepath.Join(r.state, "build-fails"), nil, 0o644); err != nil {
 				t.Fatal(err)
 			}
 			return r.fakeGo("go1.26.5", r.commit, "false"), "", r.commit
 		}, "go build ./cmd/ags failed: cmd/ags/main.go:1:1"},
+		// The helper's own check of the checkout, the second line behind the
+		// wrapper's (mutant M27 of the audits of the AGS upgrade).
+		{"the helper is writable by its group", func(r *agsBuildRepo) (string, string, string) {
+			if err := os.Chmod(r.script, 0o664); err != nil {
+				t.Fatal(err)
+			}
+			return r.fakeGo("go1.26.5", r.commit, "false"), "", r.commit
+		}, "can change the code this upgrade runs: " + "%h is writable by its group or others (0664)"},
 		{"a payload folder inside the checkout", func(r *agsBuildRepo) (string, string, string) {
 			return r.fakeGo("go1.26.5", r.commit, "false"), filepath.Join(r.repo, "payload"), r.commit
 		}, "the payload folder must be outside the checkout, which must stay clean"},
@@ -295,7 +313,7 @@ func TestAGSUpgradeBuildRefuses(t *testing.T) {
 				out = filepath.Join(t.TempDir(), "payload")
 			}
 			_, stderr, code := r.build(goBin, out, commit)
-			says := tc.says
+			says := strings.ReplaceAll(tc.says, "%h", r.script)
 			if strings.Contains(says, "%s") {
 				says = fmt.Sprintf(says, r.commit)
 			}
