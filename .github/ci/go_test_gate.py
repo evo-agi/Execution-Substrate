@@ -209,14 +209,15 @@ VERDICTS = ("pass", "fail", "skip")
 # test binary, in place of go test's default of 10 minutes. A test binary
 # that runs longer panics with the stacks of its goroutines and the names of
 # the tests still running. The slowest package is now
-# execution-substrate/scripts: on the runs of trunk_dev of 2026-12-04 and 05
-# it took 967 to 1033 seconds on Linux and 763 to 987 seconds on macOS, and
-# on a slower macOS runner its run with nothing skipped reached the earlier
-# limit of 20 minutes (ES PR #93, run 47486622556). Runners differ by up to
-# half in speed, so 40 minutes, about twice the slowest run seen, holds that
-# spread with room for the package to grow. A hung test binary still stops
-# within 40 minutes, inside the job's own time limit in each workflow that
-# runs the gate, so the log shows where it hung.
+# execution-substrate/scripts: on the two trees trunk_dev has had since ES PR
+# #70, its runs took 821 to 1033 seconds on Linux and 763 to 1143 seconds on
+# macOS (the run with nothing skipped, 1143 s in run 47440365165), and on ES
+# PR #93's 12bb02b that macOS run went past the earlier limit of 20 minutes
+# (run 47486622556). Runs of one tree differ by up to a quarter, and a runner
+# can be 50 percent slower, so 40 minutes, about twice the slowest run seen,
+# holds that spread with room for the package to grow. A hung test binary
+# still stops within 40 minutes, inside the job's own time limit in each
+# workflow that runs the gate, so the log shows where it hung.
 TIME_LIMIT = "40m"
 
 # The observed run. See "The observed run" above.
