@@ -163,9 +163,12 @@ func TestRemoteAlphaESBinaryDeploymentStageRefusesPlantedArtifactFolder(t *testi
 	output, err := runSourcedESBinaryDeploymentHelper(t, h.env(), fmt.Sprintf(`
 remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() {
   local payload_dir=$1
-  mkdir -p "$payload_dir"
+`+esBinaryStageFakeScripts+`  mkdir -p "$payload_dir"
   printf 'es\n' > "$payload_dir/es"
   printf 'runtime\n' > "$payload_dir/es-runtime-support"
+  printf 'check\n' > "$payload_dir/esconfigcheck"
+  printf 'check\n' > "$payload_dir/agsconfigcheck"
+  printf 'check\n' > "$payload_dir/egsconfigcheck"
   printf '{}\n' > "$payload_dir/build-provenance.json"
 }
 remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id planted --output-dir %q
@@ -176,6 +179,12 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id pl
 	record := readJSONFile(t, filepath.Join(tmpDir, "output", remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
 	if record["failure_classification"] != "wrapper_tooling_error" || record["checker_ran"] != false || record["apply_ran"] != false {
 		t.Fatalf("staging record does not show a refusal before the checker ran: %v", record)
+	}
+	// The refusal is the remote staging's, not a local upload tree that
+	// lacks a file (the payload stand-in once lacked the config checks, so
+	// this test stopped before it reached the planted folder).
+	if blocker, _ := record["sudo_or_preflight_blocker"].(string); !strings.Contains(blocker, "could not install staged ES binary deployment helper tree") {
+		t.Fatalf("staging did not stop at the remote staging: %v", record)
 	}
 	if installLog := readIfExists(h.installLogPath); installLog != "<missing>" {
 		t.Fatalf("root installed staged helpers through a planted artifact folder: %q", installLog)

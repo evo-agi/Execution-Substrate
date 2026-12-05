@@ -42,6 +42,21 @@ func runSourcedESBinaryDeploymentHelper(t *testing.T, env []string, shellBody st
 	return cmd.CombinedOutput()
 }
 
+// esBinaryStageFakeScripts is shell for a stand-in of
+// remote_alpha_deploy_es_binaries_stage_make_local_payload_tree, after its
+// `local payload_dir=$1`. The real build writes the deployment's two scripts
+// next to the payload folder from its own clone of the commit, and only when
+// the upload tree asks with --scripts (RT95-2 of the red-team of PR 95); the
+// stand-in copies this checkout's, also only on --scripts, so a stage that
+// drops the flag stops at its missing scripts. It holds no percent sign, so
+// it may join a format string.
+const esBinaryStageFakeScripts = `  if [ "${2:-}" = "--scripts" ]; then
+    mkdir -p "$(dirname "$payload_dir")/scripts/internal"
+    cp "${REPO_ROOT}/scripts/remote_alpha_deploy_es_binaries.sh" "$(dirname "$payload_dir")/scripts/remote_alpha_deploy_es_binaries.sh"
+    cp "${REPO_ROOT}/scripts/internal/remote_alpha_deploy_es_binaries.sh" "$(dirname "$payload_dir")/scripts/internal/remote_alpha_deploy_es_binaries.sh"
+  fi
+`
+
 func esBinaryDeploymentExpectedSliceShell(f esBinaryDeploymentFixture) string {
 	return fmt.Sprintf(`
 export REPO_ROOT=%q
@@ -277,7 +292,7 @@ exit 0
 	shellBody := fmt.Sprintf(`
 remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() {
   local payload_dir=$1
-  mkdir -p "$payload_dir"
+`+esBinaryStageFakeScripts+`  mkdir -p "$payload_dir"
   printf 'es\n' > "$payload_dir/es"
   printf 'runtime\n' > "$payload_dir/es-runtime-support"
   printf 'check\n' > "$payload_dir/esconfigcheck"

@@ -1125,12 +1125,6 @@ remote_alpha_deploy_es_binaries_stage_ensure_parent_dir() {
   mkdir -p "$(dirname "${path}")"
 }
 
-remote_alpha_deploy_es_binaries_stage_helper_paths() {
-  printf '%s\n' \
-    "${REPO_ROOT}/scripts/remote_alpha_deploy_es_binaries.sh" \
-    "${REPO_ROOT}/scripts/internal/remote_alpha_deploy_es_binaries.sh"
-}
-
 remote_alpha_deploy_es_binaries_stage_required_upload_paths() {
   printf '%s\n' \
     "scripts/remote_alpha_deploy_es_binaries.sh" \
@@ -1161,6 +1155,8 @@ remote_alpha_deploy_es_binaries_stage_git_status_short() {
 
 remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() {
   local payload_dir=$1
+  shift
+  # Any further arguments go to the build (the upload tree passes --scripts).
   # Called as `if ! remote_alpha_deploy_es_binaries_stage_make_local_upload_tree`,
   # where Bash ignores set -e: each step returns on failure itself, and the
   # last step's status is the function's.
@@ -1177,6 +1173,10 @@ remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() {
   # them) never reach go. Every binary's build info must be a clean build of
   # the commit with exactly the build's settings. It makes payload_dir
   # itself, which must not exist yet, and writes build-provenance.json there.
+  # With --scripts the build also writes the deployment's two scripts, which
+  # root runs on the box, from its clone of the commit into scripts/ next to
+  # payload_dir, so that root receives the commit's scripts and never this
+  # clone's worktree copies (RT95-2 of the red-team of PR 95).
   local go_program commit
   go_program="$(command -v go)" || return 1
   commit="$(remote_alpha_deploy_es_binaries_stage_git_commit)" || return 1
@@ -1185,18 +1185,19 @@ remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() {
     return 1
   fi
   python3 -I -B "${REPO_ROOT}/scripts/internal/remote_alpha_deploy_es_binaries_build.py" build \
-    --out "${payload_dir}" --commit "${commit}" --go "${go_program}" >/dev/null
+    --out "${payload_dir}" --commit "${commit}" --go "${go_program}" "$@" >/dev/null
 }
 
 remote_alpha_deploy_es_binaries_stage_make_local_upload_tree() {
   local upload_dir=$1
 
   # Called as `if ! ...`, where Bash ignores set -e: each step returns on
-  # failure itself, and the payload step's status is the function's.
-  mkdir -p "${upload_dir}/scripts/internal" || return 1
-  cp "${REPO_ROOT}/scripts/remote_alpha_deploy_es_binaries.sh" "${upload_dir}/scripts/remote_alpha_deploy_es_binaries.sh" || return 1
-  cp "${REPO_ROOT}/scripts/internal/remote_alpha_deploy_es_binaries.sh" "${upload_dir}/scripts/internal/remote_alpha_deploy_es_binaries.sh" || return 1
-  remote_alpha_deploy_es_binaries_stage_make_local_payload_tree "${upload_dir}/payload"
+  # failure itself, and the payload step's status is the function's. The
+  # build writes both the payload and the deployment's scripts (--scripts),
+  # all from its own clone of the commit; nothing is copied from this
+  # clone's worktree.
+  mkdir "${upload_dir}" || return 1
+  remote_alpha_deploy_es_binaries_stage_make_local_payload_tree "${upload_dir}/payload" --scripts
 }
 
 remote_alpha_deploy_es_binaries_stage_validate_local_upload_tree() {
@@ -1920,8 +1921,8 @@ remote_alpha_deploy_es_binaries_stage_main() {
   }
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_GIT_COMMIT="$(remote_alpha_deploy_es_binaries_stage_git_commit)"
   local helper_paths=(
-    "${REPO_ROOT}/scripts/remote_alpha_deploy_es_binaries.sh"
-    "${REPO_ROOT}/scripts/internal/remote_alpha_deploy_es_binaries.sh"
+    "${local_upload_dir}/scripts/remote_alpha_deploy_es_binaries.sh"
+    "${local_upload_dir}/scripts/internal/remote_alpha_deploy_es_binaries.sh"
     "${local_upload_dir}/payload/es"
     "${local_upload_dir}/payload/es-runtime-support"
     "${local_upload_dir}/payload/esconfigcheck"

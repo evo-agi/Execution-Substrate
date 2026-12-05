@@ -2030,7 +2030,11 @@ def build_settings_problem(blob, what):
 # checkout whose tracked files differ from the commit, compared the same
 # way, so that what is built is what the caller sees (untracked and ignored
 # files do not matter, since the clone does not hold them). go's builds run
-# with umask 077. The AGS upgrade (scripts/internal/remote_alpha_upgrade_ags.py),
+# with umask 077. Other files of the commit that a carrier hands on with
+# the binaries (files) come from the clone too, each read once and compared
+# with the commit's tree by its git blob hash and mode before the clone's
+# last comparison, so they are the commit's by construction and never the
+# caller's worktree copies. The AGS upgrade (scripts/internal/remote_alpha_upgrade_ags.py),
 # the ES upgrade (scripts/internal/remote_alpha_upgrade_es.py) and the ES
 # binary deployment's build
 # (scripts/internal/remote_alpha_deploy_es_binaries_build.py) carry this
@@ -2516,6 +2520,41 @@ def checkout_changes_refusal(problems, commit):
             "; commit or stash the changes; nothing was built")
 
 
+def clone_files(clone, git_env, names):
+    """The bytes and git mode of each path of names in the build's clone,
+    {name: (bytes, b"100644" or b"100755")}, each read once and compared with
+    the clone's commit by its git blob hash and mode; it follows no link."""
+    git = shutil.which("git", path=BUILD_PATH) or "git"
+    proc = build_run([git, "ls-tree", "-z", "--full-tree", "HEAD", "--"] + list(names), git_env, clone)
+    if proc.returncode != 0:
+        raise Refusal(f"git ls-tree failed: {proc.stderr.decode(errors='replace').strip()[:200]}")
+    want = {}
+    for record in proc.stdout.split(b"\0"):
+        if record:
+            meta, _, name = record.partition(b"\t")
+            fields = meta.split(b" ")
+            if len(fields) == 3:
+                want[os.fsdecode(name)] = (fields[0], fields[2].decode("ascii", "replace"))
+    copies = {}
+    for name in names:
+        mode, oid = want.get(name, (None, None))
+        if mode not in (b"100644", b"100755"):
+            raise Refusal(f"{name} is not a file of the commit")
+        try:
+            fd = os.open(os.path.join(clone, name), os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) |
+                         getattr(os, "O_CLOEXEC", 0))
+        except OSError as exc:
+            raise Refusal(f"the build's clone: {name}: {exc.strerror}") from None
+        with os.fdopen(fd, "rb") as handle:
+            st = os.fstat(handle.fileno())
+            data = handle.read()
+        digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", b"blob %d\0" % len(data) + data).hexdigest()
+        if not stat.S_ISREG(st.st_mode) or digest != oid or bool(st.st_mode & stat.S_IXUSR) != (mode == b"100755"):
+            raise Refusal(clone_tree_refusal([f"{name} differs from the commit"], after=True))
+        copies[name] = (data, mode)
+    return copies
+
+
 def remove_build_root(root):
     """Remove the build root, where go makes the module cache read-only."""
     for top, dirs, _ in os.walk(root):
@@ -2529,12 +2568,14 @@ def remove_build_root(root):
     shutil.rmtree(root, ignore_errors=True)
 
 
-def hermetic_build(go, checkout, commit, out_dir, packages, check_binary):
+def hermetic_build(go, checkout, commit, out_dir, packages, check_binary, files=()):
     """Build each (name, package) of packages, a main package of commit as
     the checkout at checkout holds it, with the go program go, in a new
-    build root, and return ({name: the binary's bytes}, the Go version).
-    out_dir: the payload folder the carrier makes next; check_binary(name,
-    data) raises the carrier's Refusal for a binary it does not take."""
+    build root, and return ({name: the binary's bytes}, the Go version,
+    clone_files of files). out_dir: the payload folder the carrier makes
+    next; check_binary(name, data) raises the carrier's Refusal for a binary
+    it does not take; files: other paths of the commit the carrier hands on,
+    taken from the build's clone (clone_files)."""
     builder = os.geteuid()
     problems = [f"the go program: {p}" for p in build_path_problems(go, builder, kind="file")]
     if problems:
@@ -2609,10 +2650,11 @@ def hermetic_build(go, checkout, commit, out_dir, packages, check_binary):
             with open(out, "rb") as handle:
                 blobs[name] = handle.read()
             check_binary(name, blobs[name])
+        copies = clone_files(clone, git_env, files) if files else {}
         problems = clone_tree_problems(clone, git_env)
         if problems:
             raise Refusal(clone_tree_refusal(problems, after=True))
-        return blobs, version
+        return blobs, version, copies
     finally:
         remove_build_root(root)
 
@@ -2660,7 +2702,7 @@ def cmd_build(args):
         raise Refusal("the commit must be a full lower-case 40-character SHA-1")
     if os.path.lexists(out_dir):
         raise Refusal(f"the payload folder {out_dir} already exists (File exists); name a new one")
-    blobs, version = hermetic_build(args.go, repo, args.commit, out_dir, [(name, package) for name, package, _ in PAYLOAD],
+    blobs, version, _ = hermetic_build(args.go, repo, args.commit, out_dir, [(name, package) for name, package, _ in PAYLOAD],
                                     lambda name, blob: check_payload_binary(name, blob, args.commit))
     sums = write_payload(out_dir, blobs)
     prov = {"schema": PROVENANCE_SCHEMA, "commit": args.commit, "go_version": version, "vcs_modified": False,

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,24 +19,22 @@ import (
 func TestRemoteAlphaStageESBinariesLocalUploadTreeStopsAtTheFirstFailedStep(t *testing.T) {
 	t.Parallel()
 
-	t.Run("failed copy", func(t *testing.T) {
+	// The upload tree makes its folder itself, which must not exist yet
+	// (here its parent does not), and only then has the build write the
+	// payload and the scripts into it.
+	t.Run("failed folder", func(t *testing.T) {
 		t.Parallel()
 		tmp := t.TempDir()
-		emptyRepo := filepath.Join(tmp, "repo") // holds no helper to copy
-		if err := os.Mkdir(emptyRepo, 0o755); err != nil {
-			t.Fatal(err)
-		}
 		ran := filepath.Join(tmp, "payload-step-ran")
 		output, err := runSourcedESBinaryDeploymentHelper(t, envWithPath(t.TempDir()), fmt.Sprintf(`
-REPO_ROOT=%q
 remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() { : >%q; }
 if remote_alpha_deploy_es_binaries_stage_make_local_upload_tree %q; then echo "tree assembled"; else echo "tree refused"; fi
-`, emptyRepo, ran, filepath.Join(tmp, "upload")))
+`, ran, filepath.Join(tmp, "missing", "upload")))
 		if err != nil || !strings.Contains(string(output), "tree refused") {
-			t.Fatalf("upload tree did not stop at a failed copy: %v\n%s", err, output)
+			t.Fatalf("upload tree did not stop at a failed folder: %v\n%s", err, output)
 		}
 		if _, err := os.Stat(ran); !os.IsNotExist(err) {
-			t.Fatalf("upload tree went on to the payload step after a failed copy: %v", err)
+			t.Fatalf("upload tree went on to the payload step after a failed folder: %v", err)
 		}
 	})
 
@@ -194,7 +193,7 @@ func TestRemoteAlphaStageESBinariesLocalUploadTreeStepsReturnOnFailure(t *testin
 		t.Fatal("the upload tree is no longer built as `if ! ...`; recheck which steps need their own return")
 	}
 	for name, want := range map[string]int{
-		"remote_alpha_deploy_es_binaries_stage_make_local_upload_tree":  3,
+		"remote_alpha_deploy_es_binaries_stage_make_local_upload_tree":  1,
 		"remote_alpha_deploy_es_binaries_stage_make_local_payload_tree": 2,
 	} {
 		start := "\n" + name + "() {\n"
@@ -221,4 +220,168 @@ func TestRemoteAlphaStageESBinariesLocalUploadTreeStepsReturnOnFailure(t *testin
 			t.Errorf("%s has %d steps before its last, want %d", name, steps, want)
 		}
 	}
+}
+
+// newDeployScriptsRepo is newBuildRepo for the deployment's build with the
+// deployment's two scripts committed too, the wrapper as 100755 and the
+// internal script as 100644, so that both modes reach the upload tree; it
+// returns the fixture and each script's committed bytes by path.
+func newDeployScriptsRepo(t *testing.T) (*agsBuildRepo, map[string][]byte) {
+	t.Helper()
+	r := newBuildRepo(t, deployBuildPython)
+	scripts := map[string][]byte{}
+	for name, mode := range map[string]os.FileMode{
+		"scripts/remote_alpha_deploy_es_binaries.sh":          0o755,
+		"scripts/internal/remote_alpha_deploy_es_binaries.sh": 0o644,
+	} {
+		data := []byte(mustRead(t, repoPath(name)))
+		path := filepath.Join(r.repo, filepath.FromSlash(name))
+		if err := os.WriteFile(path, data, mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		scripts[name] = data
+	}
+	r.git("add", ".")
+	r.git("commit", "-q", "-m", "scripts")
+	r.commit = r.git("rev-parse", "HEAD")
+	dropGroupAndOtherWrite(t, r.repo)
+	return r, scripts
+}
+
+// RT95-2 of the red-team of PR 95: the two scripts that root runs on the box
+// were copied from the caller's worktree before the build compared its
+// tracked files with the commit, so a script changed at copy time and put
+// back before the comparison reached root while the provenance named the
+// commit. The build now writes both scripts from its own clone of the
+// commit (--scripts), read once and compared with the commit's blob and
+// mode, so the upload tree holds the commit's scripts or none, whatever the
+// worktree holds and whenever it changes. The change at copy time is a cp
+// on PATH that puts the worktree back after it copied; the change while go
+// builds is a go that rewrites the worktree's scripts, after the build's
+// comparison of the checkout.
+func TestRemoteAlphaStageESBinariesUploadTreeTakesTheScriptsFromTheBuildsClone(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		prepare func(t *testing.T, r *agsBuildRepo, scripts map[string][]byte, bin string)
+		refused string // what a refusal says; "" when the tree is built
+	}{
+		{name: "the commit's scripts"},
+		{name: "changed at copy time, put back before the comparison", prepare: func(t *testing.T, r *agsBuildRepo, scripts map[string][]byte, bin string) {
+			saved := t.TempDir()
+			restore := ""
+			for name, data := range scripts {
+				keep := filepath.Join(saved, filepath.Base(filepath.Dir(name))+"-"+filepath.Base(name))
+				if err := os.WriteFile(keep, data, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				restore += fmt.Sprintf("/bin/cat %q > %q\n", keep, filepath.Join(r.repo, filepath.FromSlash(name)))
+				f, err := os.OpenFile(filepath.Join(r.repo, filepath.FromSlash(name)), os.O_APPEND|os.O_WRONLY, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _ = f.WriteString("\n# not the commit's\n")
+				_ = f.Close()
+			}
+			writeExecutable(t, bin, "cp", "#!/bin/sh\n/bin/cp \"$@\" || exit 1\n"+restore)
+		}, refused: "differs from the commit; commit or stash the changes; nothing was built"},
+		{name: "changed while go builds", prepare: func(t *testing.T, r *agsBuildRepo, scripts map[string][]byte, bin string) {
+			swap := ""
+			for name := range scripts {
+				swap += fmt.Sprintf("  printf '# not the commit'\"'\"'s\\n' >> %q\n", filepath.Join(r.repo, filepath.FromSlash(name)))
+			}
+			writeExecutable(t, bin, "go", fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = build ]; then\n%sfi\nexec %q \"$@\"\n", swap, filepath.Join(r.state, "go")))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, scripts := newDeployScriptsRepo(t)
+			r.fakeGo("go1.26.5", r.commit, "false")
+			bin := filepath.Join(t.TempDir(), "bin")
+			if err := os.Mkdir(bin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if tc.prepare != nil {
+				tc.prepare(t, r, scripts, bin)
+			}
+			upload := filepath.Join(t.TempDir(), "upload")
+			env := envWithPath(bin+string(os.PathListSeparator)+r.state, "TMPDIR="+r.tmp, "HOME="+t.TempDir(),
+				"GOCACHE="+filepath.Join(r.state, "gocache"), "GOMODCACHE="+filepath.Join(r.state, "gomodcache"), "GOPATH="+filepath.Join(r.state, "gopath"))
+			output, err := runSourcedESBinaryDeploymentHelper(t, env, fmt.Sprintf(`
+REPO_ROOT=%q
+if remote_alpha_deploy_es_binaries_stage_make_local_upload_tree %q; then echo "tree assembled"; else echo "tree refused"; fi
+`, r.repo, upload))
+			if err != nil {
+				t.Fatalf("upload tree: %v\n%s", err, output)
+			}
+			requireNoBuildRoot(t, r.tmp)
+			// Whatever happened, no script in the upload tree is other than
+			// the commit's.
+			for name, data := range scripts {
+				got, err := os.ReadFile(filepath.Join(upload, filepath.FromSlash(name)))
+				if err == nil && string(got) != string(data) {
+					t.Errorf("the upload tree holds a %s that is not the commit's:\n%s", name, output)
+				}
+			}
+			if tc.refused != "" {
+				if !strings.Contains(string(output), "tree refused") || !strings.Contains(string(output), tc.refused) {
+					t.Fatalf("the upload tree did not refuse with %q:\n%s", tc.refused, output)
+				}
+				if _, err := os.Lstat(filepath.Join(upload, "scripts")); !os.IsNotExist(err) {
+					t.Fatalf("a refused upload tree holds scripts: %v", err)
+				}
+				return
+			}
+			if !strings.Contains(string(output), "tree assembled") {
+				t.Fatalf("upload tree refused:\n%s", output)
+			}
+			for name, perm := range map[string]os.FileMode{
+				"scripts/remote_alpha_deploy_es_binaries.sh":          0o755,
+				"scripts/internal/remote_alpha_deploy_es_binaries.sh": 0o644,
+				"scripts":          0o755,
+				"scripts/internal": 0o755,
+			} {
+				info, err := os.Lstat(filepath.Join(upload, filepath.FromSlash(name)))
+				if err != nil {
+					t.Errorf("the upload tree lacks %s: %v", name, err)
+					continue
+				}
+				if info.Mode().Perm() != perm || info.Mode().Type()&os.ModeSymlink != 0 {
+					t.Errorf("%s in the upload tree: %v, want %v", name, info.Mode(), perm)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(upload, "payload", "build-provenance.json")); err != nil {
+				t.Errorf("the upload tree lacks the payload: %v", err)
+			}
+		})
+	}
+}
+
+// With --scripts the build writes scripts/ next to the payload folder, so it
+// refuses one that is already there, as it refuses an existing payload
+// folder, and builds nothing.
+func TestRemoteAlphaDeployESBinariesBuildRefusesAnExistingScriptsFolder(t *testing.T) {
+	r, _ := newDeployScriptsRepo(t)
+	r.fakeGo("go1.26.5", r.commit, "false")
+	upload := filepath.Join(t.TempDir(), "upload")
+	if err := os.MkdirAll(filepath.Join(upload, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("python3", "-I", "-B", filepath.Join(r.repo, filepath.FromSlash(deployBuildPython)), "build",
+		"--out", filepath.Join(upload, "payload"), "--commit", r.commit, "--go", filepath.Join(r.state, "go"), "--scripts")
+	cmd.Dir = r.repo
+	cmd.Env = envWithPath(r.state, "TMPDIR="+r.tmp)
+	output, err := cmd.CombinedOutput()
+	want := "remote alpha ES binary deployment build refused: " + filepath.Join(upload, "scripts") + " already exists (File exists); name a new payload folder"
+	if err == nil || !strings.Contains(string(output), want) {
+		t.Fatalf("the build did not refuse an existing scripts folder with %q: %v\n%s", want, err, output)
+	}
+	if _, err := os.Lstat(filepath.Join(upload, "payload")); !os.IsNotExist(err) {
+		t.Fatalf("the build made the payload folder: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(r.state, "go-env")); !os.IsNotExist(err) {
+		t.Fatalf("the build ran go: %v", err)
+	}
+	requireNoBuildRoot(t, r.tmp)
 }

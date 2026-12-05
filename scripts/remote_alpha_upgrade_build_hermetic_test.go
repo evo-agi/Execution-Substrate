@@ -748,6 +748,105 @@ print(json.dumps({
 	}
 }
 
+// clone_files hands a carrier other files of the commit from the build's
+// clone (the deployment's scripts, RT95-2 of the red-team of PR 95): each is
+// read once, without following a link, and must be the commit's blob with
+// the commit's mode, or the build refuses; a name that is no file of the
+// commit is refused too.
+func TestScriptsBuildsHandOnOnlyTheCommitsFiles(t *testing.T) {
+	const probe = `
+import stat
+clone, home = sys.argv[2], sys.argv[3]
+env = m.build_git_env(home)
+p = lambda name: os.path.join(clone, name)
+out = {}
+def take(label, names):
+    try:
+        out[label] = {n: [d.decode(), mo.decode()] for n, (d, mo) in m.clone_files(clone, env, names).items()}
+    except m.Refusal as exc:
+        out[label] = str(exc)
+take("as committed", ["a.sh", "sub/b.sh"])
+take("no file of the commit", ["c.sh"])
+take("a folder of the commit", ["sub"])
+with open(p("a.sh"), "a") as f:
+    f.write("# changed\n")
+take("changed bytes", ["a.sh"])
+with open(p("a.sh"), "w") as f:
+    f.write("a\n")
+os.chmod(p("a.sh"), 0o755)
+take("changed mode", ["a.sh"])
+os.chmod(p("a.sh"), 0o644)
+os.rename(p("a.sh"), p("a.real"))
+os.symlink("a.real", p("a.sh"))
+take("a link", ["a.sh"])
+print(json.dumps(out))`
+	clone := t.TempDir()
+	if err := os.Chmod(clone, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(clone, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, mode := range map[string]os.FileMode{"a.sh": 0o644, "sub/b.sh": 0o755} {
+		path := filepath.Join(clone, filepath.FromSlash(name))
+		if err := os.WriteFile(path, []byte(filepath.Base(name)[:1]+"\n"), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"init", "-q"}, {"add", "."}, {"commit", "-q", "-m", "fixture"}} {
+		cmd := exec.Command("git", append([]string{"-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+			"-c", "maintenance.auto=false", "-c", "gc.auto=0"}, args...)...)
+		cmd.Dir = clone
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	const changed = "the build's clone changed while go built: a.sh differs from the commit"
+	for _, script := range sharedBuildBlockCarriers {
+		t.Run(filepath.Base(script), func(t *testing.T) {
+			// Each carrier gets the commit as it is: the probe changes a.sh.
+			cmd := exec.Command("git", "checkout", "-q", "-f", "HEAD", "--", ".")
+			cmd.Dir = clone
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git checkout: %v %s", err, out)
+			}
+			_ = os.Remove(filepath.Join(clone, "a.real"))
+			if err := os.Chmod(filepath.Join(clone, "a.sh"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var got map[string]any
+			upgradeProbe(t, script, probe, &got, nil, clone, t.TempDir())
+			committed, _ := got["as committed"].(map[string]any)
+			want := map[string][]string{"a.sh": {"a\n", "100644"}, "sub/b.sh": {"b\n", "100755"}}
+			if len(committed) != len(want) {
+				t.Errorf("as committed: %v, want %v", got["as committed"], want)
+			}
+			for name, w := range want {
+				pair, _ := committed[name].([]any)
+				if len(pair) != 2 || pair[0] != w[0] || pair[1] != w[1] {
+					t.Errorf("as committed: %s is %v, want %v", name, committed[name], w)
+				}
+			}
+			for label, want := range map[string]string{
+				"no file of the commit":  "c.sh is not a file of the commit",
+				"a folder of the commit": "sub is not a file of the commit",
+				"changed bytes":          changed,
+				"changed mode":           changed,
+			} {
+				if got[label] != want {
+					t.Errorf("%s: %v, want %q", label, got[label], want)
+				}
+			}
+			if link, _ := got["a link"].(string); !strings.HasPrefix(link, "the build's clone: a.sh: ") {
+				t.Errorf("a link: %v, want a refusal that names the build's clone and a.sh", got["a link"])
+			}
+		})
+	}
+}
+
 // go_build starts go in a session of its own, so that its process group is
 // go's alone, with umask 077, waits 900 s at most, and then kills the whole
 // group, children too, and says so; an interrupt while it waits kills the
