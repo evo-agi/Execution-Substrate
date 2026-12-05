@@ -1666,7 +1666,8 @@ func TestUserIdentityRefusesAndChangesNothing(t *testing.T) {
 				t.Fatal(err)
 			}
 			return []string{"allow", "--name", "claude", "--apply"}
-		}, 1, "another run of this helper, the ES upgrade (scripts/remote_alpha_upgrade_es.sh), the signing key rotation " +
+		}, 1, "another run of this helper, the ES upgrade (scripts/remote_alpha_upgrade_es.sh), the AGS upgrade " +
+			"(scripts/remote_alpha_upgrade_ags.sh), the signing key rotation " +
 			"(scripts/remote_alpha_rotate_signing_keys.sh) or the recovery reissue, or a shell opened at step 6 of the " +
 			"user identity runbook (Network access), holds the lock; run this again once it has finished (fuser -v " +
 			"{lock} lists each process that has it open)"},

@@ -31,12 +31,12 @@ a key the rotation retires:
 
 apply and rollback also hold the user identity helper's lock
 (/run/execution-substrate-remote-alpha-user-identity.lock) for their whole
-run, from before their first read of a config: that helper, the ES upgrade
-and the recovery reissue write ags.json or es.json too and take the same
-lock, so none of them writes a config between this run's read and write of
-it, and no rollback of theirs or of this run puts back a config the other
-wrote. While another run holds it, apply and rollback refuse and change
-nothing.
+run, from before their first read of a config: that helper, the ES upgrade,
+the AGS upgrade and the recovery reissue write ags.json or es.json too and
+take the same lock, so none of them writes a config between this run's read
+and write of it, and no rollback of theirs or of this run puts back a config
+the other wrote. While another run holds it, apply and rollback refuse and
+change nothing.
 
 The keys come from the host's own /usr/bin/openssl, so nothing built from a
 checkout runs as root to make them. Each is written as the signer object
@@ -1390,18 +1390,19 @@ def take_user_identity_lock():
         os.close(fd)
         raise Refusal(f"the lock file {USER_IDENTITY_LOCK} can be opened by other accounts "
                       f"(mode {stat.S_IMODE(st.st_mode):04o}), and any of them could hold it and keep this rotation, "
-                      "the user identity helper, the ES upgrade and the recovery reissue out; nothing was changed. "
-                      f"Once none of them runs (fuser -v {USER_IDENTITY_LOCK} lists each process that has it open), "
-                      "remove it and run this again: the next run makes it 0600")
+                      "the user identity helper, the ES upgrade, the AGS upgrade and the recovery reissue out; "
+                      f"nothing was changed. Once none of them runs (fuser -v {USER_IDENTITY_LOCK} lists each process "
+                      "that has it open), remove it and run this again: the next run makes it 0600")
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         os.close(fd)
         raise Refusal(f"another apply or rollback of this rotation, a run of the user identity helper "
-                      f"(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh) "
-                      f"or of the recovery reissue, or a shell opened at step 6 of the user identity runbook (Network "
-                      f"access), holds {USER_IDENTITY_LOCK}; nothing was changed. Run this again once it has finished "
-                      f"(fuser -v {USER_IDENTITY_LOCK} lists each process that has it open)") from None
+                      f"(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh), "
+                      f"of the AGS upgrade (scripts/remote_alpha_upgrade_ags.sh) or of the recovery reissue, or a shell "
+                      f"opened at step 6 of the user identity runbook (Network access), holds {USER_IDENTITY_LOCK}; "
+                      f"nothing was changed. Run this again once it has finished (fuser -v {USER_IDENTITY_LOCK} lists "
+                      "each process that has it open)") from None
     except OSError as exc:
         os.close(fd)
         raise Refusal(f"cannot lock {USER_IDENTITY_LOCK}: {exc.strerror}; nothing was changed") from None

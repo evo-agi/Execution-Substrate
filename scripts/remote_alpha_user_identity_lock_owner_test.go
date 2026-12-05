@@ -9,8 +9,8 @@ import (
 	"testing"
 )
 
-// The user identity helper, the ES upgrade and the signing key rotation take
-// one lock, /run/execution-substrate-remote-alpha-user-identity.lock, and
+// The user identity helper, the ES upgrade, the AGS upgrade and the signing
+// key rotation take one lock, /run/execution-substrate-remote-alpha-user-identity.lock, and
 // each refuses a lock file that another account owns: that account could
 // open it, and flock needs only a descriptor open for reading, so it could
 // hold the lock and keep every tool that takes it out (re-check 18, N18-1).
@@ -50,6 +50,8 @@ func TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot(t *testing.T) {
 		{"the ES upgrade", "upgrade", "scripts/internal/remote_alpha_upgrade_es.py",
 			"the lock file /run/execution-substrate-remote-alpha-user-identity.lock is not a regular file owned by this user; nothing was changed"},
 		{"the signing key rotation", "rotation", "scripts/internal/remote_alpha_rotate_signing_keys.py",
+			"the lock file /run/execution-substrate-remote-alpha-user-identity.lock is not a regular file owned by this user; nothing was changed"},
+		{"the AGS upgrade", "ags", "scripts/internal/remote_alpha_upgrade_ags.py",
 			"the lock file /run/execution-substrate-remote-alpha-user-identity.lock is not a regular file owned by this user; nothing was changed"},
 	} {
 		t.Run(tool.name, func(t *testing.T) {
