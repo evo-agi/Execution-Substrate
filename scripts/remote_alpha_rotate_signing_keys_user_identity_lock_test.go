@@ -115,8 +115,9 @@ func TestSigningKeyRotationHoldsTheUserIdentityLock(t *testing.T) {
 	// takes it or the runbook's hand edit, so the refusal names each, and
 	// how to find it (re-check 18, O18-1; AR #29 audit, N29-1).
 	const holders = "another apply or rollback of this rotation, a run of the user identity helper " +
-		"(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh) or of the " +
-		"recovery reissue, or a shell opened at step 6 of the user identity runbook (Network access), " + held +
+		"(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh), of the " +
+		"AGS upgrade (scripts/remote_alpha_upgrade_ags.sh) or of the recovery reissue, or a shell opened at step 6 " +
+		"of the user identity runbook (Network access), " + held +
 		". Run this again once it has finished (fuser -v /run/execution-substrate-remote-alpha-user-identity.lock " +
 		"lists each process that has it open)"
 
@@ -234,7 +235,8 @@ func TestSigningKeyRotationHoldsTheUserIdentityLock(t *testing.T) {
 		refused := func(what string, mode os.FileMode) {
 			t.Helper()
 			want := fmt.Sprintf("the lock file %[1]s can be opened by other accounts (mode %04[2]o), and any of them could "+
-				"hold it and keep this rotation, the user identity helper, the ES upgrade and the recovery reissue out; "+
+				"hold it and keep this rotation, the user identity helper, the ES upgrade, the AGS upgrade and the "+
+				"recovery reissue out; "+
 				"nothing was changed. Once none of them runs (fuser -v %[1]s lists each process that has it open), "+
 				"remove it and run this again: the next run makes it 0600",
 				"/run/execution-substrate-remote-alpha-user-identity.lock", mode)
