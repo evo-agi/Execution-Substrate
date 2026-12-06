@@ -497,7 +497,7 @@ func TestReliableSubmitBindingRejectsMismatchedSignedMountArtifact(t *testing.T)
 	})
 	a2BindSignedPayload(t, &fixtureA, payloadP)
 	fixtureB := fixtureA
-	identityB, err := evidencev1.NewArtifactIdentity(digestBytes(payloadP), "static-script", labeledDigest("cc"))
+	identityB, err := evidencev1.NewArtifactIdentity(digestBytes(payloadP), "static-script", labeledDigest("cc"), fixtureA.evidence.Claims.Package.Identity.PublisherPrincipal)
 	if err != nil {
 		t.Fatal(err)
 	}

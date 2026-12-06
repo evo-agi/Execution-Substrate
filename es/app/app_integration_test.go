@@ -569,7 +569,7 @@ func startDependencyStack(t *testing.T, opts stackOptions) *testStack {
 	derivationSpecDigest := labeledDigest("cc")
 	payloadBytes := []byte("artifact payload bytes")
 	payloadDigest := arsstore.DigestBytes(payloadBytes)
-	identity, err := evidencev1.NewArtifactIdentity(payloadDigest, "static-service", intentDigest)
+	identity, err := evidencev1.NewArtifactIdentity(payloadDigest, "static-service", intentDigest, "spiffe://execution.internal/operator/local")
 	if err != nil {
 		t.Fatalf("derive artifact identity: %v", err)
 	}
@@ -1308,10 +1308,11 @@ func signedArtifactEvidenceJSON(
 			SchemaVersion: evidencev1.Version,
 			Package: evidencev1.PackageClaims{
 				Identity: evidencev1.ArtifactIdentity{
-					ArtifactDigest: artifactDigest,
-					PayloadDigest:  payloadDigest,
-					ArtifactType:   "static-service",
-					IntentDigest:   intentDigest,
+					ArtifactDigest:     artifactDigest,
+					PayloadDigest:      payloadDigest,
+					ArtifactType:       "static-service",
+					IntentDigest:       intentDigest,
+					PublisherPrincipal: "spiffe://execution.internal/operator/local",
 				},
 				Publication: evidencev1.Publication{
 					BuilderService: "artifact-governance",

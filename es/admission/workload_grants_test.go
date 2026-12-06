@@ -547,8 +547,7 @@ func TestPaddedPublisherPrincipalAndSealKeyMatchTheGrantForTheTrimmedValues(t *t
 func TestPublisherPrincipalReachesNoOutputOfARun(t *testing.T) {
 	const canary = "canary-7f3a9d"
 	fixture, payload := signedStaticScriptFixture(t)
-	fixture.evidence.Claims.Package.Publication.Invoker.Principal = "spiffe://execution.internal/operator/" + canary
-	fixture = fixture.resealed(t)
+	fixture = fixture.withPublisher(t, "spiffe://execution.internal/operator/"+canary).resealed(t)
 	granted := esconfig.Config{}
 	grantFixtureNetwork(&granted, fixture)
 	service, stagingRoot, resultsRoot := workloadGrantsTestService(t, fixture, granted.AdmissionPolicy.WorkloadGrants)

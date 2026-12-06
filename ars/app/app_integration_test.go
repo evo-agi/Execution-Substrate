@@ -1330,6 +1330,7 @@ func seedStorageFixture(t *testing.T) seededStorage {
 		state.PayloadDigest,
 		"static-script",
 		"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+		"spiffe://execution.internal/operator/local",
 	)
 	if err != nil {
 		t.Fatalf("derive artifact identity: %v", err)
@@ -1337,13 +1338,14 @@ func seedStorageFixture(t *testing.T) seededStorage {
 	state.ArtifactDigest = identity.ArtifactDigest
 	state.EvidenceJSON = mustMarshalJSON(t, map[string]any{
 		"claims": map[string]any{
-			"schema_version": "v1",
+			"schema_version": evidencev1.Version,
 			"package": map[string]any{
 				"identity": map[string]any{
-					"artifact_digest": state.ArtifactDigest,
-					"payload_digest":  state.PayloadDigest,
-					"artifact_type":   "static-script",
-					"intent_digest":   "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+					"artifact_digest":     state.ArtifactDigest,
+					"payload_digest":      state.PayloadDigest,
+					"artifact_type":       "static-script",
+					"intent_digest":       "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+					"publisher_principal": "spiffe://execution.internal/operator/local",
 				},
 				"publication": map[string]any{
 					"builder_service": "artifact-governance",

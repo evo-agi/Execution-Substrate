@@ -204,7 +204,7 @@ func newPreparedArtifactFixture(t *testing.T) preparedArtifactFixture {
 	intentDigest := labeledDigest("22")
 	buildLogDigest := labeledDigest("33")
 	derivationSpecDigest := labeledDigest("44")
-	artifactIdentity, err := evidencev1.NewArtifactIdentity(payloadDigest, "static-script", intentDigest)
+	artifactIdentity, err := evidencev1.NewArtifactIdentity(payloadDigest, "static-script", intentDigest, "spiffe://execution.internal/operator/local")
 	if err != nil {
 		t.Fatalf("derive artifact identity: %v", err)
 	}
@@ -274,12 +274,31 @@ func newPreparedArtifactFixture(t *testing.T) preparedArtifactFixture {
 func (f preparedArtifactFixture) withPayload(t *testing.T, payload []byte) preparedArtifactFixture {
 	t.Helper()
 	identity := f.evidence.Claims.Package.Identity
-	rederived, err := evidencev1.NewArtifactIdentity(digestBytes(payload), identity.ArtifactType, identity.IntentDigest)
+	rederived, err := evidencev1.NewArtifactIdentity(digestBytes(payload), identity.ArtifactType, identity.IntentDigest, identity.PublisherPrincipal)
 	if err != nil {
 		t.Fatalf("derive artifact identity for served payload: %v", err)
 	}
 	f.evidence.Claims.Package.Identity = rederived
 	return f.resealed(t)
+}
+
+// withPublisher makes the fixture's artifact one that principal published:
+// the invoker becomes that caller and, since claims schema v2 derives the
+// artifact digest with the publisher, the identity is derived again for it.
+// The caller reseals.
+func (f preparedArtifactFixture) withPublisher(t *testing.T, principal string) preparedArtifactFixture {
+	t.Helper()
+	identity := f.evidence.Claims.Package.Identity
+	rederived, err := evidencev1.NewArtifactIdentity(identity.PayloadDigest, identity.ArtifactType, identity.IntentDigest, principal)
+	if err != nil {
+		t.Fatalf("derive artifact identity for publisher %s: %v", principal, err)
+	}
+	f.evidence.Claims.Package.Identity = rederived
+	f.evidence.Claims.Package.Publication.Invoker = evidencev1.Invoker{
+		Service:   strings.TrimPrefix(principal, "spiffe://execution.internal/"),
+		Principal: principal,
+	}
+	return f
 }
 
 // resealed signs the fixture's evidence claims again and points the discovery
