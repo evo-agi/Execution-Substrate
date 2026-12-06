@@ -495,8 +495,9 @@ Dependencies:
 
 - Workstream A
 - Workstream C
-- The open security work on caller identities, network grants, declared env
-  keys and mounts, and per-host signing keys (contract section 17)
+- The security work on caller identities, network grants, declared env keys
+  and mounts, and per-host signing keys, which has landed (ES PRs #70 and #73
+  to #76)
 - Workstream F's cut-off of one named workload (exit criterion 3)
 
 The current bounded planning direction, with the accepted D1b to D1d slices and
@@ -524,8 +525,8 @@ brackets):
   [12]; each CI rehearsal passed once, both scripts ran end to end on a
   throwaway machine once, and `rehearsal-due` is raised when a rehearsal is
   overdue.
-- [ ] AGS's signing key is in Vault's transit engine, and no file on the host
-  holds it, backups included [11].
+- [ ] AGS signs with a key created in Vault's transit engine, which no file
+  ever held [10, 11].
 - [ ] The owner's rules are signed and applied by ES, and no host file changes
   them [2, 4, 6, 7, 10].
 - [ ] An older validly signed policy or EGS list cannot be confirmed as
