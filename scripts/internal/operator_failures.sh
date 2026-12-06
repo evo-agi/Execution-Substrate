@@ -32,6 +32,10 @@ operator_category_input() {
   printf '%s\n' "operator misuse / invalid input"
 }
 
+operator_category_policy() {
+  printf '%s\n' "admission policy refusal"
+}
+
 operator_normalize_category() {
   local raw=$1
   local normalized
@@ -59,6 +63,9 @@ operator_normalize_category() {
       ;;
     input|invalid-input|invalid_input|misuse|"operator misuse / invalid input")
       operator_category_input
+      ;;
+    policy|admission-policy|admission_policy|"admission policy refusal")
+      operator_category_policy
       ;;
     *)
       return 1
@@ -92,6 +99,9 @@ operator_category_key() {
       ;;
     "$(operator_category_input)")
       printf '%s\n' "input"
+      ;;
+    "$(operator_category_policy)")
+      printf '%s\n' "policy"
       ;;
     *)
       return 1
@@ -154,6 +164,9 @@ operator_next_step_for_category() {
       ;;
     "$(operator_category_input)")
       printf '%s\n' "Check request JSON, env vars, readable file paths, and run_id values before retrying ${phase}. ${diagnostics} ${reference}"
+      ;;
+    "$(operator_category_policy)")
+      printf '%s\n' "ES admission policy does not permit this run as requested, so retrying ${phase} unchanged is refused again. For network_access_not_granted, ES configuration has no workload grant naming the artifact's publisher and your ES caller: only the host owner can add one (admission_policy.workload_grants), so ask them, or publish and run the artifact without network access. For a content denial, change the script or command. ${diagnostics} ${reference}"
       ;;
     *)
       printf '%s\n' "Inspect the response below and retry once the underlying issue is clear. ${diagnostics} ${reference}"
@@ -361,6 +374,9 @@ operator_category_for_http_failure() {
       ;;
     artifact_evidence_not_found|artifact_evidence_invalid|artifact_evidence_unavailable|signer_not_allowed|signer_revoked|artifact_revoked|payload_unavailable|mount_artifact_invalid)
       operator_category_trust
+      ;;
+    network_access_not_granted|destructive_shell_command_denied|configured_static_script_content_denied)
+      operator_category_policy
       ;;
     workload_zone_vault_unavailable)
       operator_category_runtime_config

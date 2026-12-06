@@ -2051,4 +2051,5 @@ For operator diagnostics in the current bounded slice:
   - substrate failure (Docker / Nomad / runtime availability)
   - execution failure after successful submit
   - operator misuse / invalid input
+  - admission policy refusal (ES admission policy reason codes such as `network_access_not_granted`)
 - the compact operator troubleshooting matrix for those classes now lives in `.runbooks/system/Governed Execution ES System Bring-Up.md`; it maps each surfaced category to the authoritative check, the most relevant service logs, when retained staging is actually useful, and the next operator action

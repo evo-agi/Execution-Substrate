@@ -541,6 +541,7 @@ Current response shape:
   - `PUT /v1/blobs/{digest}`
   - `POST /v1/artifacts:register`
   - registration is now discovery-centered rather than tuple-centered, with optional secondary descriptor support
+- When ARS refuses the registration as a conflict (`409`: it already holds the same `artifact_digest` with a different discovery or descriptor record), AGS answers `409` with code `artifact_fact_conflict` and a message naming the artifact digest. Any other registration or upload failure answers `503` with code `artifact_registry_unavailable`. AGS uploads the five blobs before it registers, so after a refused registration the blobs it uploaded stay in ARS unregistered: ARS serves no artifact route for them, and blob routes serve them by digest as for any blob.
 
 ### Ownership boundary
 
