@@ -6,20 +6,23 @@ package scripts_test
 // ES upgrade and the ES binary deployment's build carry word for word
 // (TestAGSAndESUpgradesCheckTheBuildInputsAlike), with its fixed environment,
 // git settings and checks. A script that runs go build, go run or go install
-// anywhere else, in one of the shapes TestGoBuildGuardPatterns lists, fails
-// this test, unless goBuildExceptions names it with its reason. A script is
-// any file of the repository but Go source whose name ends in .sh, .bash or
-// .py, or whose first line starts with "#!" (guardedScript).
+// anywhere else fails this test, unless goBuildExceptions names it with its
+// reason. A script is any file of the repository but Go source whose name
+// ends in .sh, .bash or .py, or whose first line starts with "#!"
+// (guardedScript).
 //
-// It is a text guard, and it does not see every way to run go (S95-2 and
-// F95-2 of the audits of PR 95): it reads one line at a time (shell lines
-// joined at a trailing backslash), so it misses a command or argument list
-// assembled across lines or in variables, a go program held in a variable
-// whose name does not hold go (such as "${TOOLCHAIN}", [toolchain,
-// "build"] or f"{toolchain} build") or in an expression (f"{cfg['go']}
-// build"), eval, and Python that runs a shell string some other way than
-// the shapes goBuildPythonShell and goBuildShDashC describe (such as
-// shell=1), on the same line. Review remains the check for those.
+// It is a best-effort tripwire, not a parser of shell or Python, and it
+// claims only the shapes that TestGoBuildGuardPatterns lists as true rows
+// (each part of each pattern has one); the false rows pin what it must not
+// find and what it does not see. It reads one line at a time (shell lines
+// joined at a trailing backslash), so among the ways it misses are a
+// command or argument list assembled across lines or in variables, a go
+// program held in a variable such as ${TOOLCHAIN}, [toolchain, "build"],
+// [mygo, "build"] or f"{mygo} build", or in an expression
+// (f"{cfg['go']} build"), eval, options after -c, and Python that runs a
+// shell string through shell=1 or any other call than the rows show.
+// Review remains the check for all of those (S95-2 and F95-2 of the audits
+// of PR 95, and the guard findings of its rechecks and checks after them).
 
 import (
 	"io/fs"
@@ -62,30 +65,40 @@ var (
 	// "build", ...], or ["go"] + ["build", ...].
 	goBuildArgumentList = regexp.MustCompile(goBuildProgram + `(?:\s*,\s*(?:["']-C["']\s*,\s*[^,\]]+|\*[A-Za-z_][\w.]*))*\s*,\s*["'](?:build|run|install)["']` +
 		`|` + goBuildProgram + `\s*\]\s*\+\s*\[\s*["'](?:build|run|install)["']`)
-	// In Python, a shell string that holds go build, go run or go install
-	// anywhere (after a prefix such as env NAME=value or cd dir &&, too),
-	// with go named (go, a versioned go, a path ending in /go), or a shell
-	// variable $name or ${name} or an f-string field {name} whose name
-	// holds go as in an argument list (goBuildProgram), with or without
-	// go's -C <dir> before the command (C95-3 and N95-2 of the rechecks of
-	// PR 95, L6-1 and N95-4 of its checks 06 and 07).
-	goBuildInString = `["'][^"']*` +
-		`(?:\bgo(?:[0-9][0-9.]*)?|\$\{?[A-Za-z_]*(?:go|GO)[A-Za-z_]*\}?|\{(?:[A-Za-z_][A-Za-z_0-9]*[._])?(?:go|GO)[A-Za-z_0-9]*\})` +
+	// The go command inside a Python string: go named (go, a versioned go,
+	// a path ending in /go), a shell variable $name or ${name} whose name
+	// holds go, or an f-string field {name} whose name is go or GO, starts
+	// with it, or holds it after . or _ ({go}, {GO}, {gobin},
+	// {self.go_program}, {toolchain_go}, but not {mygo}); a quote may
+	// close the variable ("${GO}" build); with or without go's -C <dir>;
+	// then build, run or install as a word.
+	goBuildGoCommand = `(?:\bgo(?:[0-9][0-9.]*)?|\$\{?[A-Za-z_]*(?:go|GO)[A-Za-z_]*\}?|\{(?:[A-Za-z_][A-Za-z_0-9]*[._])?(?:go|GO)[A-Za-z_0-9]*\})` +
 		`["']?(?:\s+-C(?:\s+|=)\S+)?\s+(?:build|run|install)\b`
-	// A Python line that runs a shell string: os.system, os.popen,
-	// subprocess's getoutput or getstatusoutput, asyncio's
-	// create_subprocess_shell, shell=True or shlex.split.
-	goBuildPythonShell = regexp.MustCompile(`(?:\bos\.(?:system|popen)|\b(?:getoutput|getstatusoutput|create_subprocess_shell)|\bshlex\.split)\s*\(|\bshell\s*=\s*True\b`)
+	// A Python shell string that holds the go command after any prefix
+	// without a quote (env NAME=value, cd dir &&), on a line that runs a
+	// shell (goBuildPythonShell) (C95-3 and N95-2 of the rechecks of PR
+	// 95, L6-1 and N95-4 of its checks 06 and 07).
+	goBuildInString    = `["'][^"']*` + goBuildGoCommand
 	goBuildShellString = regexp.MustCompile(goBuildInString)
-	// The command string of sh, bash, dash, zsh or ksh in an argument
-	// list: the shell by name or by any path, or which("bash") and
-	// shutil.which("bash"); then any options, with the argument of -o, +o,
-	// -O, +O, --rcfile and --init-file, then -c or a flag group holding c
-	// (-lc, -ec), an optional "--", and the string, with or without an f,
-	// r or b prefix.
+	// A Python line that runs a shell string: os.system, os.popen,
+	// getoutput or getstatusoutput, create_subprocess_shell or shlex.split,
+	// each called with or without a space before the parenthesis, or
+	// shell=True.
+	goBuildPythonShell = regexp.MustCompile(`(?:\bos\.(?:system|popen)|\b(?:getoutput|getstatusoutput|create_subprocess_shell)|\bshlex\.split)\s*\(|\bshell\s*=\s*True\b`)
+	// The command string of sh, bash, dash, zsh or ksh in an argument list
+	// holds the go command (S95-9 of check 09 of PR 95: also after a prefix
+	// with quotes of the other kind or escaped ones, such as
+	// "cd '{repo}' && go build" or '"$GO" build'): the shell by name or by
+	// any path, or which("bash") and shutil.which("bash"); then options
+	// before -c, each an argument starting with - or +, and the next
+	// argument too after a flag group ending in o or O (-o pipefail,
+	// -eo pipefail, +O extglob) or after --rcfile or --init-file; then -c or
+	// a flag group holding c (-lc, -ec, -ce); an optional "--"; and the
+	// string, with or without an r, f or b prefix (rf"...", too).
 	goBuildShell       = `(?:["'](?:[^"'\s]*/)?(?:ba|da|z|k)?sh["']|\bwhich\(\s*["'](?:ba|da|z|k)?sh["']\s*\))`
-	goBuildShellOption = `(?:\s*,\s*(?:["'][-+][oO]["']\s*,\s*["'][^"']*["']|["']--(?:rcfile|init-file)["']\s*,\s*["'][^"']*["']|["'][-+][^"']*["']))*`
-	goBuildShDashC     = regexp.MustCompile(goBuildShell + goBuildShellOption + `\s*,\s*["']-[A-Za-z]*c[A-Za-z]*["'](?:\s*,\s*["']--["'])?\s*,\s*[rRfFbBuU]{0,2}` + goBuildInString)
+	goBuildShellOption = `(?:\s*,\s*(?:["'][-+][A-Za-z]*[oO]["']\s*,\s*["'][^"']*["']|["']--(?:rcfile|init-file)["']\s*,\s*["'][^"']*["']|["'][-+][^"']*["']))*`
+	goBuildDashCString = `(?:"(?:[^"\\]|\\.)*|'(?:[^'\\]|\\.)*)` + goBuildGoCommand
+	goBuildShDashC     = regexp.MustCompile(goBuildShell + goBuildShellOption + `\s*,\s*["']-[A-Za-z]*c[A-Za-z]*["'](?:\s*,\s*["']--["'])?\s*,\s*[rfb]{0,2}` + goBuildDashCString)
 )
 
 // guardedScript says whether the guard reads the file rel with contents
@@ -316,6 +329,39 @@ func TestGoBuildGuardPatterns(t *testing.T) {
 		{"x.py", `subprocess.run(f"{cargo} build", shell=True)`, false},
 		{"x.py", `subprocess.run(["bash", "-c", f"{cargo} build"])`, false},
 		{"x.sh", `echo "the go builder"`, false},
+		// Every part of each pattern has a row (N95-5 of check 09 of PR 95),
+		// and quotes before go and flag groups taking an argument in a -c
+		// string (S95-9).
+		{"x.sh", `sh -c 'go build'`, true},
+		{"x.sh", `go build; echo built`, true},
+		{"x.sh", `(go build&)`, true},
+		{"x.sh", `go build|tee build.log`, true},
+		{"x.sh", `x=$(go build)`, true},
+		{"x.sh", `go build`, true},
+		{"x.sh", `true;go build ./x`, true},
+		{"x.sh", `true&&go build ./x`, true},
+		{"x.sh", `true||go build ./x`, true},
+		{"x.sh", `$(type -p go) build ./x`, true},
+		{"x.py", `run([toolchain_go, "build", "./x"])`, true},
+		{"x.py", `run([go, "build", "./x"])`, true},
+		{"x.py", `subprocess.run(f"{GO} build ./cmd/es", shell=True)`, true},
+		{"x.py", `os.system(f"{toolchain_go} build ./x")`, true},
+		{"x.py", `subprocess.run("go build ./cmd/es", shell = True)`, true},
+		{"x.py", `subprocess.run(["bash", "--init-file", "rc", "-c", "go build ./cmd/es"])`, true},
+		{"x.py", `subprocess.run(["bash", "+h", "-c", "go build ./cmd/es"])`, true},
+		{"x.py", `subprocess.run(["bash", "-ce", "go build ./cmd/es"])`, true},
+		{"x.py", `subprocess.run(["sh", "-c", b"go build ./cmd/es"])`, true},
+		{"x.py", `subprocess.run(["sh", "-c", r"go build ./cmd/es"])`, true},
+		{"x.py", `subprocess.run(["bash", "-eo", "pipefail", "-c", "go build ./x"])`, true},
+		{"x.py", `subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", "go build ./x"])`, true},
+		{"x.py", `subprocess.run(["bash", "-c", "cd 'x' && go build ./cmd/es"])`, true},
+		{"x.py", `subprocess.run(["bash", "-c", f"cd '{repo}' && go build ./cmd/es"])`, true},
+		{"x.py", `subprocess.run(["bash", "-c", "env X='a b' go build ./x"])`, true},
+		{"x.py", `subprocess.run(['bash', '-c', 'cd "$d" && go build ./x'])`, true},
+		{"x.py", `subprocess.run(['bash', '-c', '"$GO" build ./x'])`, true},
+		{"x.py", `subprocess.run(["bash", "-c", "cd \"$d\" && go build ./x"])`, true},
+		{"x.py", `subprocess.run(["bash", "-c", "echo 'go' && cargo build"])`, false},
+		{"x.py", `subprocess.run(["bash", "-eo", "pipefail", "-c", "cargo build"])`, false},
 		{"x.py", `run([cargo, "build"])`, false},
 		{"x.py", `run(["cargo", "build"])`, false},
 		{"x.py", `        raise Refusal(f"go build {package} failed: {err}")`, false},
@@ -339,6 +385,9 @@ func TestGoBuildGuardPatterns(t *testing.T) {
 		{"x.py", `subprocess.run(f"{toolchain} build ./cmd/es", shell=True)`, false},
 		{"x.py", `subprocess.run(f"{cfg['go']} build ./cmd/es", shell=True)`, false},
 		{"x.py", `subprocess.run("go build ./cmd/es", shell=1)`, false},
+		{"x.py", `run([mygo, "build", "./x"])`, false},
+		{"x.py", `subprocess.run(f"{mygo} build ./x", shell=True)`, false},
+		{"x.py", `subprocess.run(["bash", "-c", "-e", "go build ./x"])`, false},
 	} {
 		outside, _ := goBuildLines(tc.name, tc.line)
 		if got := len(outside) == 1; got != tc.want {

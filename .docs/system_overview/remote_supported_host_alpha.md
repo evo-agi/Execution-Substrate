@@ -6429,31 +6429,51 @@ the box builds nothing:
   `scripts/remote_alpha_deploy_es_binaries_test.go` requires that the
   helper without a staged payload runs no `go`, even from a tree with the
   sources.
-- A text guard keeps Go builds in the build inputs block.
+- A text guard keeps Go builds in the build inputs block. It is a
+  best-effort tripwire, not a parser of shell or Python, and it claims only
+  the shapes that the true rows of `TestGoBuildGuardPatterns` list (every
+  part of each of its patterns has a row).
   `scripts/go_build_only_in_shared_block_test.go` fails when a script of
   the repository (a `.sh`, `.bash` or `.py` file, or one whose first line
   starts with `#!`, a choice it tests) runs `go build`, `go run` or
-  `go install` anywhere else in one of the shapes its pattern test lists: a
-  shell command (also with `go -C <dir>`, a versioned go, a variable whose
-  name holds go, go found by `$(command -v go)`, `$(which go)` or
-  `$(type -P go)`, continued over lines with a backslash, or right before a
-  closing quote), an argument list (also with `-C <dir>` or `*flags` before
-  the command, or `["go"] + ["build", ...]`), and in Python a shell string
-  that holds `go build`, `go run` or `go install` anywhere (after a prefix
-  such as `env NAME=value` or `cd dir &&`, too), with go named or reached
-  through a shell variable `$name` or `${name}` or an f-string field
-  `{name}` whose name holds go, either on a line that runs it with
-  `os.system`, `os.popen`, `getoutput`, `getstatusoutput`,
-  `create_subprocess_shell`, `shell=True` or `shlex.split`, or as the
-  command string of `sh`, `bash`, `dash`, `zsh` or `ksh` (by name, by any
-  path, or through `which("bash")`) after any options (with the argument
-  of `-o`, `+o`, `-O`, `+O`, `--rcfile` and `--init-file`) and `-c` or a
-  flag group holding `c` (such as `-lc`), with or without `--` after it.
-  It reads one line at a time, so it does not see a command assembled
-  across lines or in variables, a go program held in a variable whose name
-  does not hold go or in an expression (such as `{cfg['go']}`), `eval`, or
-  Python that runs a shell string some other way (such as `shell=1`):
-  review remains the check for those. It fails unless the test names the
+  `go install` outside the block in one of these shapes:
+  - a shell command: `go build`, also after `env NAME=value`, `;`, `&&`,
+    `||`, `(` or a backquote; `go -C <dir> build`; `go1.26.5 build`;
+    `/usr/local/go/bin/go build`; `"${GO}" build` or `"$go_program"
+    install`; `$(command -v go)`, `$(which go)`, `$(type -P go)` or
+    `$(type -p go)` before `build`; continued over lines with a backslash;
+    followed by a space, a quote of either kind, a backquote, `;`, `&`,
+    `|`, `)` or the line's end;
+  - an argument list: `[go, "build"]`, `["go", "build"]`, with the program
+    `args.go`, `go_program`, `gobin`, `toolchain_go`, `GO`,
+    `os.fspath(go)`, a quoted path ending in `/go`, `which("go")`,
+    `shutil.which("go")` or `cfg["go"]`; with `"-C", repo` or `*flags`
+    before the command; `["go"] + ["build"]`;
+  - in Python, a shell string run by `os.system` (also with a space before
+    the parenthesis), `os.popen`, `getoutput`, `getstatusoutput`,
+    `create_subprocess_shell`, `shlex.split` or `shell=True` (also with
+    spaces around `=`), that holds `go build`, also after `env
+    NAME=value`, `GOOS=linux` or `cd dir &&`, or holds `go1.26.5 build`,
+    `go -C x build`, a path ending in `/go`, `f"{go} build"`, `{GO}`,
+    `{self.go_program}`, `{toolchain_go}`, `$GO` or `"${GO}"`;
+  - the command string of `sh`, `bash`, `dash`, `zsh` or `ksh` in an
+    argument list, by name, by a path such as `/bin/bash`,
+    `/usr/local/bin/bash` or `/opt/homebrew/bin/zsh`, or through
+    `shutil.which("bash")`; with `-c`, `-lc`, `-ec` or `-ce`, after
+    options such as `-e`, `-l`, `+h`, `--norc`, `-o pipefail`,
+    `-eo pipefail`, `--noprofile --norc -eo pipefail`, `+O extglob`,
+    `--rcfile rc` or `--init-file rc`; with `--` after `-c`; with an `f`,
+    `r`, `rf` or `b` prefix; holding go as the Python shell strings above
+    do, also after quotes of the other kind or escaped ones
+    (`cd '{repo}' && go build`, `env X='a b' go build`, `'"$GO" build'`).
+
+  Among what it does not see, which rows pin: a go program held in a
+  variable such as `${TOOLCHAIN}`, `[toolchain, "build"]`,
+  `[mygo, "build"]` or `f"{mygo} build"`, or in an expression
+  (`{cfg['go']}`); options after `-c`; and `shell=1`. It reads one line at
+  a time, so it also misses a command assembled across lines or in
+  variables, and `eval`. Review remains the check for all of those. It
+  fails unless the test names the
   script with its reason: the supported-local setup and proof scripts
   (`scripts/72_supported_local_setup.sh`, `scripts/73_supported_local_proof.sh`),
   which build for the developer's own local Docker setup, and
