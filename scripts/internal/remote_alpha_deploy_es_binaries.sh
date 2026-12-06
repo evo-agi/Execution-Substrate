@@ -1166,10 +1166,11 @@ remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() {
   # itself, which must not exist yet, and writes build-provenance.json there.
   # With --scripts the build also writes the deployment's two scripts, which
   # root runs on the box, and scripts/internal/remote_alpha_output_dir.sh,
-  # whose function root's batches run, from its clone of the commit into
-  # scripts/ next to payload_dir, so that root receives the commit's text and
-  # never this clone's worktree copies (RT95-2 of the red-team of PR 95,
-  # C95-1 of its rechecks).
+  # whose function the batches that check the host's artifact folder run
+  # (root's install among them), from its clone of the commit into scripts/
+  # next to payload_dir, so that root receives the commit's scripts and
+  # output folder check, never this clone's worktree copies (RT95-2 of the
+  # red-team of PR 95, C95-1 of its rechecks).
   local go_program commit
   go_program="$(command -v go)" || return 1
   commit="$(remote_alpha_deploy_es_binaries_stage_git_commit)" || return 1

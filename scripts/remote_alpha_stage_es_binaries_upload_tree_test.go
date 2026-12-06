@@ -403,13 +403,16 @@ func TestRemoteAlphaDeployESBinariesBuildRefusesAnExistingScriptsFolder(t *testi
 // the stage step's wrapper and internal script, which run from the caller's
 // worktree, and the folders on the way to them: one its group can write is
 // refused before go runs, and nothing is written (O6-1 of check 06 of PR
-// 95). The modes keep each file's executable bit, so git sees no change.
+// 95). The modes keep each file's executable bit, so git sees no change. The
+// scripts folder, on the way to all three judged files, is named once (N8-2
+// and N95-6 of checks 08 and 09: it was named once for each).
 func TestRemoteAlphaDeployESBinariesBuildRefusesStageScriptsOthersCanWrite(t *testing.T) {
 	r, _ := newDeployScriptsRepo(t)
 	r.fakeGo("go1.26.5", r.commit, "false")
-	wrapper := filepath.Join(r.repo, "scripts", "remote_alpha_deploy_es_binaries.sh")
-	internal := filepath.Join(r.repo, "scripts", "internal", "remote_alpha_deploy_es_binaries.sh")
-	for path, mode := range map[string]os.FileMode{wrapper: 0o775, internal: 0o646} {
+	folder := filepath.Join(r.repo, "scripts")
+	wrapper := filepath.Join(folder, "remote_alpha_deploy_es_binaries.sh")
+	internal := filepath.Join(folder, "internal", "remote_alpha_deploy_es_binaries.sh")
+	for path, mode := range map[string]os.FileMode{folder: 0o775, wrapper: 0o775, internal: 0o646} {
 		if err := os.Chmod(path, mode); err != nil {
 			t.Fatal(err)
 		}
@@ -424,9 +427,13 @@ func TestRemoteAlphaDeployESBinariesBuildRefusesStageScriptsOthersCanWrite(t *te
 	cmd.Env = envWithPath(r.state, "TMPDIR="+r.tmp)
 	output, err := cmd.CombinedOutput()
 	want := "remote alpha ES binary deployment build refused: an account other than the builder and root could change the scripts the stage step runs: " +
-		wrapper + " is writable by its group or others (0775); " + internal + " is writable by its group or others (0646); make each file and folder named here"
+		folder + " is writable by its group or others (0775); " + wrapper + " is writable by its group or others (0775); " +
+		internal + " is writable by its group or others (0646); make each file and folder named here"
 	if err == nil || !strings.Contains(string(output), want) {
 		t.Fatalf("the build did not refuse the stage step's scripts with %q: %v\n%s", want, err, output)
+	}
+	if n := strings.Count(string(output), folder+" is writable"); n != 1 {
+		t.Fatalf("the refusal names %s %d times, want once:\n%s", folder, n, output)
 	}
 	entries, err := os.ReadDir(upload)
 	if err != nil || len(entries) != 0 {
@@ -487,8 +494,9 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target fake-target --run-id hea
 	requireNoBuildRoot(t, r.tmp)
 }
 
-// C95-1 and S95-5 of the rechecks of PR 95: root's batches on the box begin
-// with remote_alpha_output_dir.sh's function, which the stage step read from
+// C95-1 and S95-5 of the rechecks of PR 95: the four batches that check the
+// host's artifact folder, root's install among them, begin with
+// remote_alpha_output_dir.sh's function, which the stage step read from
 // the caller's worktree, after the build had compared the checkout with the
 // commit. The build now hands it on from its clone with the deployment's two
 // scripts, and the batches read it from the upload tree. C95-4 and S95-7:

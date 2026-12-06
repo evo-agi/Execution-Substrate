@@ -65,10 +65,11 @@ PAYLOAD = (("es", "./cmd/es"), ("es-runtime-support", "./cmd/es-runtime-support"
            ("esconfigcheck", "./scripts/internal/esconfigcheck"),
            ("agsconfigcheck", "./scripts/internal/agsconfigcheck"),
            ("egsconfigcheck", "./scripts/internal/egsconfigcheck"))
-# The deployment's scripts that root runs on the box, written with --scripts
-# from the build's clone next to the payload folder: the two the stage step
-# uploads, and the output folder check whose function it puts in front of
-# root's batches.
+# The files written with --scripts from the build's clone next to the
+# payload folder: the deployment's two scripts, which the stage step uploads
+# and root runs on the box, and the output folder check, whose function the
+# stage step puts in front of the four batches that check the host's
+# artifact folder (root's install among them).
 STAGED_SCRIPTS = ("scripts/remote_alpha_deploy_es_binaries.sh", "scripts/internal/remote_alpha_deploy_es_binaries.sh",
                   "scripts/internal/remote_alpha_output_dir.sh")
 HEX = set("0123456789abcdef")
@@ -1059,7 +1060,9 @@ def stage_scripts_problems(repo, builder, scripts):
     paths = [os.path.abspath(__file__)]
     if scripts:
         paths += [os.path.join(repo, *name.split("/")) for name in STAGE_STEP_SCRIPTS]
-    return [p for path in paths for p in build_path_problems(path, builder, kind="file")]
+    # A folder on the way to more than one of them is named once (N8-2 and
+    # N95-6 of checks 08 and 09 of PR 95).
+    return list(dict.fromkeys(p for path in paths for p in build_path_problems(path, builder, kind="file")))
 
 
 def cmd_build(args):
@@ -1080,7 +1083,8 @@ def cmd_build(args):
                       "; ".join(problems[:BUILD_INPUTS_SHOWN]) +
                       (f" (and {len(problems) - BUILD_INPUTS_SHOWN} more)" if len(problems) > BUILD_INPUTS_SHOWN else "") +
                       "; make each file and folder named here the builder's or root's, not writable by its group or "
-                      "others and with no access control list that lets another account write; nothing was built")
+                      "others and with no access control list that lets another account write (setfacl -k takes a "
+                      "default one off on Linux, chmod -N every one on macOS); nothing was built")
     blobs, version, copies = hermetic_build(args.go, repo, args.commit, out_dir, PAYLOAD,
                                             lambda name, blob: check_payload_binary(name, blob, args.commit),
                                             STAGED_SCRIPTS if args.scripts else ())
