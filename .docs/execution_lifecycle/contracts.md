@@ -775,11 +775,16 @@ only to choose which evidence blob to read. That evidence must carry a valid
 seal from an allowed signer and claim the requested `artifact_digest`; for the
 primary artifact it must also claim the requested `derivation_spec_digest` and
 `output_id`. ES does not check that it is the only such document.
-`artifact_digest` is not derived from admission claims, so the provenance key
-can seal more than one evidence document that passes these checks, with
-different `network_access`, `target_platform` or runtime interface claims: for
-the primary artifact, with the same artifact digest, derivation spec digest and
-output ID; for a governed mount, with the same artifact digest. When more than
+`artifact_digest` is derived from the payload digest, artifact type, intent
+digest and publisher (claims schema `v2`,
+`.docs/system_overview/contracts.md` section 3) and not from admission claims,
+so the provenance key can seal more than one evidence document from the same
+publisher that passes these checks, with different `network_access`,
+`target_platform` or runtime interface claims: for the primary artifact, with
+the same artifact digest, derivation spec digest and output ID; for a governed
+mount, with the same artifact digest. Another publisher's evidence cannot claim
+that artifact digest, because the digest names the publisher and the evidence
+must name its publisher as the invoker. When more than
 one exists, ARS chooses which of them ES admits. For a mount this changes no
 staged byte, because the artifact digest fixes the payload digest; for the
 primary artifact it decides which execution claims apply. ARS's index accepts

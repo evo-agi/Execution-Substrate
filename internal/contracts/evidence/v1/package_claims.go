@@ -91,7 +91,7 @@ func NewArtifactIdentity(payloadDigest string, artifactType string, intentDigest
 // the artifact type, the intent digest and the publisher principal. The
 // publisher is part of the digest so that no publisher can take or block
 // another publisher's artifact digest (.docs/system_overview/contracts.md,
-// section 5).
+// sections 3 and 5).
 func DeriveArtifactDigest(payloadDigest string, artifactType string, intentDigest string, publisherPrincipal string) (string, error) {
 	trimmedPayloadDigest := strings.TrimSpace(payloadDigest)
 	trimmedArtifactType := strings.TrimSpace(artifactType)

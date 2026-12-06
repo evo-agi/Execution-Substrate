@@ -4967,7 +4967,7 @@ func TestWorkstreamBArtifactPublicationStorageDecisionIsDocumented(t *testing.T)
 		"ARS post-publication ownership",
 		"ES consumer boundary",
 		"`payload_digest` addresses payload bytes.",
-		"`artifact_digest` is package-facing identity derived from `payload_digest`, `artifact_type`, and `intent_digest`.",
+		"`artifact_digest` is package-facing identity derived from `payload_digest`, `artifact_type`, `intent_digest`, and `publisher_principal`.",
 		"The current ARS discovery record is the canonical runtime-discoverable surface",
 		"`POST /v1/artifacts:register` with required `discovery_digest` and optional `descriptor_digest`",
 		"Descriptor support data remains optional and secondary.",
