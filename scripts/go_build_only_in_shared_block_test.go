@@ -12,9 +12,8 @@ package scripts_test
 // (guardedScript).
 //
 // It is a best-effort tripwire, not a parser of shell or Python, and it
-// claims only the shapes that TestGoBuildGuardPatterns lists as true rows
-// (each part of each pattern has one); the false rows pin what it must not
-// find and what it does not see. It reads one line at a time (shell lines
+// claims only the shapes that TestGoBuildGuardPatterns lists as true rows;
+// the false rows pin what it must not find and what it does not see. It reads one line at a time (shell lines
 // joined at a trailing backslash), so among the ways it misses are a
 // command or argument list assembled across lines or in variables, a go
 // program held in a variable such as ${TOOLCHAIN}, [toolchain, "build"],
@@ -48,7 +47,8 @@ var goBuildExceptions = map[string]string{
 var (
 	// go build, go run or go install as a shell command, in a shell script
 	// or a heredoc in one: go or a versioned go (go1.26.5), a path ending in
-	// /go, a variable whose name holds go, such as "${GO}" or "$go_program",
+	// /go, a variable whose name is letters and underscores holding go or GO,
+	// such as "${GO}", "$go_program" or "$my_go" (not "$go2" or "$Go"),
 	// or go found by $(command -v go), $(which go) or $(type -P go); with or
 	// without go's -C <dir> before the command; the command ends the line or
 	// is followed by a space, a quote, a backquote, ;, &, | or ) (O95-12 of
@@ -66,8 +66,9 @@ var (
 	goBuildArgumentList = regexp.MustCompile(goBuildProgram + `(?:\s*,\s*(?:["']-C["']\s*,\s*[^,\]]+|\*[A-Za-z_][\w.]*))*\s*,\s*["'](?:build|run|install)["']` +
 		`|` + goBuildProgram + `\s*\]\s*\+\s*\[\s*["'](?:build|run|install)["']`)
 	// The go command inside a Python string: go named (go, a versioned go,
-	// a path ending in /go), a shell variable $name or ${name} whose name
-	// holds go, or an f-string field {name} whose name is go or GO, starts
+	// a path ending in /go), a shell variable $name or ${name} whose name is
+	// letters and underscores holding go or GO ($go_program, ${mygo}), or an
+	// f-string field {name} whose name is go or GO, starts
 	// with it, or holds it after . or _ ({go}, {GO}, {gobin},
 	// {self.go_program}, {toolchain_go}, but not {mygo}); a quote may
 	// close the variable ("${GO}" build); with or without go's -C <dir>;
@@ -329,9 +330,8 @@ func TestGoBuildGuardPatterns(t *testing.T) {
 		{"x.py", `subprocess.run(f"{cargo} build", shell=True)`, false},
 		{"x.py", `subprocess.run(["bash", "-c", f"{cargo} build"])`, false},
 		{"x.sh", `echo "the go builder"`, false},
-		// Every part of each pattern has a row (N95-5 of check 09 of PR 95),
-		// and quotes before go and flag groups taking an argument in a -c
-		// string (S95-9).
+		// The parts N95-5 of check 09 of PR 95 named, and quotes before go
+		// and flag groups taking an argument in a -c string (S95-9).
 		{"x.sh", `sh -c 'go build'`, true},
 		{"x.sh", `go build; echo built`, true},
 		{"x.sh", `(go build&)`, true},
@@ -362,6 +362,43 @@ func TestGoBuildGuardPatterns(t *testing.T) {
 		{"x.py", `subprocess.run(["bash", "-c", "cd \"$d\" && go build ./x"])`, true},
 		{"x.py", `subprocess.run(["bash", "-c", "echo 'go' && cargo build"])`, false},
 		{"x.py", `subprocess.run(["bash", "-eo", "pipefail", "-c", "cargo build"])`, false},
+		// Parts that the mutant sweeps of checks 10 and 11 of PR 95 found
+		// pinned by no row (N10-1, N11-1): single-quoted forms, the $name
+		// rule, the + form, -C=dir, several flags before the command, and
+		// escaped quotes in a single-quoted -c string.
+		{"x.sh", `'go' build ./x`, true},
+		{"x.sh", `'/usr/local/go/bin/go' build ./x`, true},
+		{"x.sh", `"$my_go" build ./x`, true},
+		{"x.sh", `"${toolchain_go}" build ./x`, true},
+		{"x.py", `run(['go', 'build', './x'])`, true},
+		{"x.py", `run(['/usr/local/go/bin/go', 'build', './x'])`, true},
+		{"x.py", `run([which('go'), 'build', './x'])`, true},
+		{"x.py", `run([cfg['go'], 'build', './x'])`, true},
+		{"x.py", `run(['go', '-C', repo, 'build', './x'])`, true},
+		{"x.py", `run([go, "-C", repo, *flags, "build", "./x"])`, true},
+		{"x.py", `run(['go'] + ['build', './x'])`, true},
+		{"x.py", `run(["go"] + ["run", "./x"])`, true},
+		{"x.py", `run(["go"] + ["install", "./x"])`, true},
+		{"x.py", `run([gobin] + ["build", "./x"])`, true},
+		{"x.py", `run([which("go")] + ["build", "./x"])`, true},
+		{"x.py", `os.system('go build ./x')`, true},
+		{"x.py", `os.system("'/usr/local/go/bin/go' build ./x")`, true},
+		{"x.py", `os.system("'$GO' build ./x")`, true},
+		{"x.py", `os.system("$my_go build ./x")`, true},
+		{"x.py", `os.system("$go_program build ./x")`, true},
+		{"x.py", `os.system("$toolchain_go build ./x")`, true},
+		{"x.py", `os.system("${mygo} build ./x")`, true},
+		{"x.py", `os.system("go -C=x build ./x")`, true},
+		{"x.py", `subprocess.run(['bash', '+O', 'extglob', '--rcfile', 'rc', '-e', '-c', '--', 'go build ./x'])`, true},
+		{"x.py", `subprocess.run([shutil.which('bash'), '-c', 'go build ./x'])`, true},
+		{"x.py", `subprocess.run([shutil.which("sh"), "-c", "go build ./x"])`, true},
+		{"x.py", `subprocess.run([shutil.which("dash"), "-c", "go build ./x"])`, true},
+		{"x.py", `subprocess.run([shutil.which("zsh"), "-c", "go build ./x"])`, true},
+		{"x.py", `subprocess.run([shutil.which("ksh"), "-c", "go build ./x"])`, true},
+		{"x.py", `subprocess.run(['bash', '-c', 'cd \'x\' && go build ./x'])`, true},
+		{"x.py", `subprocess.run(['bash', '-c', 'cd \'$d\' && go build ./x'])`, true},
+		{"x.sh", `"$go2" build ./x`, false},
+		{"x.sh", `"$Go" build ./x`, false},
 		{"x.py", `run([cargo, "build"])`, false},
 		{"x.py", `run(["cargo", "build"])`, false},
 		{"x.py", `        raise Refusal(f"go build {package} failed: {err}")`, false},

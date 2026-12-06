@@ -6431,8 +6431,7 @@ the box builds nothing:
   sources.
 - A text guard keeps Go builds in the build inputs block. It is a
   best-effort tripwire, not a parser of shell or Python, and it claims only
-  the shapes that the true rows of `TestGoBuildGuardPatterns` list (every
-  part of each of its patterns has a row).
+  the shapes that the true rows of `TestGoBuildGuardPatterns` list.
   `scripts/go_build_only_in_shared_block_test.go` fails when a script of
   the repository (a `.sh`, `.bash` or `.py` file, or one whose first line
   starts with `#!`, a choice it tests) runs `go build`, `go run` or
