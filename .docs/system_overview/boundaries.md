@@ -406,7 +406,7 @@ Assemble the publish-time aggregate evidence record, bind publication to the aut
 **Current ownership**
 
 - Publish API at `/v1/artifacts:publish`
-- Artifact digest derivation from package-facing identity inputs rooted in `payload_digest`, `artifact_type`, and `intent_digest`
+- Artifact digest derivation from package-facing identity inputs rooted in `payload_digest`, `artifact_type`, `intent_digest`, and the publisher principal taken from the verified caller identity (claims schema `v2`)
 - Evidence-native publish request grammar with `artifact`, `publication`, and `admission` sections
 - Construction of the aggregate `internal/contracts/evidence/v1` publication record, with package identity/publication claims kept separate from narrow shared derivation request-binding authorization claims and execution/runtime claims
 - Construction of manifest as supporting publication data

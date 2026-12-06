@@ -104,9 +104,10 @@ func TestARSBlobVerificationContractNamesEveryCoveredReadAndRule(t *testing.T) {
 		"claim the requested `artifact_digest`; for the primary artifact it must also claim the requested `derivation_spec_digest` and `output_id`.",
 		"ES does not check that it is the only such document.",
 		"When more than one exists, ARS chooses which of them ES admits.",
-		"the provenance key can seal more than one evidence document that passes these checks, with different `network_access`, `target_platform` or runtime interface claims: for the primary artifact, with the same artifact digest, derivation spec digest and output ID; for a governed mount, with the same artifact digest.",
+		"the provenance key can seal more than one evidence document from the same publisher that passes these checks, with different `network_access`, `target_platform` or runtime interface claims: for the primary artifact, with the same artifact digest, derivation spec digest and output ID; for a governed mount, with the same artifact digest.",
 		"For a mount this changes no staged byte, because the artifact digest fixes the payload digest; for the primary artifact it decides which execution claims apply.",
 		"ARS's index accepts one discovery record per artifact digest, so an ARS that follows its own registration contract always names the first registered document.",
+		"Another publisher's evidence cannot claim that artifact digest, because the digest names the publisher and the evidence must name its publisher as the invoker.",
 	} {
 		if !strings.Contains(section, compactText(required)) {
 			t.Errorf("contracts.md section 5A is missing %q", required)

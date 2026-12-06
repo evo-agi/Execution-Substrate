@@ -99,7 +99,7 @@ Top-level interaction notes:
 
 ### Publication flow
 
-AGS accepts publish requests in the current evidence-native grammar, derives artifact identity from package-facing identity inputs anchored to the payload digest, assembles the current aggregate artifact-evidence record with separate package claims, narrow derivation request-binding authorization claims, a smaller shared execution/runtime contract, and seal, signs that evidence, and writes the canonical publication record through ARS.
+AGS accepts publish requests in the current evidence-native grammar, derives artifact identity from package-facing identity inputs anchored to the payload digest and naming the publisher (the verified caller), assembles the current aggregate artifact-evidence record with separate package claims, narrow derivation request-binding authorization claims, a smaller shared execution/runtime contract, and seal, signs that evidence, and writes the canonical publication record through ARS.
 
 ARS then becomes the storage and retrieval boundary for the published artifact material. The current publication flow is `AGS -> ARS`, and downstream consumers do not bypass ARS for published artifact data.
 
@@ -298,7 +298,7 @@ These are current architectural absences, not omissions to fill automatically.
 - Slice 0 by itself proves the Linux substrate and governed execution handoff only. The current bounded slice reaches strong workload identity through slice `1A` and slice `1B`, and the canonical supported-local proof path now exercises that runtime identity through a real SPIRE-backed JWT-SVID plus bounded Vault dev/test login.
 - AGS retains caller-supplied `policy_decisions` on the publish request even though AGS only normalizes them structurally rather than evaluating them semantically.
 - CGS remains tied to `id.conf` as the current explicit subject-policy grammar.
-- AGS no longer treats artifact identity as raw payload identity. The current bounded rule is instead: `artifact_digest` is a deterministic package identity derived by AGS, while payload bytes remain explicitly discoverable through the runtime-facing payload reference and cross-checked against evidence claims.
+- AGS no longer treats artifact identity as raw payload identity. The current bounded rule is instead: `artifact_digest` is a deterministic package identity derived by AGS from the payload digest, artifact type, intent digest and publisher (claims schema `v2`), while payload bytes remain explicitly discoverable through the runtime-facing payload reference and cross-checked against evidence claims.
 - The current aggregate evidence grammar is intentionally split into package-facing identity/publication claims, narrow derivation request-binding authorization claims, and execution/runtime claims rather than one mixed claim bag.
 
 ## 10. Relationship to detailed docs

@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	arscontract "execution-substrate/ars/contract"
-	arsindex "execution-substrate/ars/index"
 	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
 )
 
@@ -121,13 +120,23 @@ func TestTwoPublishersOfTheSameRequestGetTheirOwnArtifacts(t *testing.T) {
 	}
 }
 
-func readArtifactIndex(t *testing.T, stack *publishedStack) map[string]arsindex.Entry {
+// artifactIndexEntry is the shape of one entry of ARS's index file, read
+// here as data: AGS tests reach ARS only through its contract, app and
+// config packages (service_layout_test.go).
+type artifactIndexEntry struct {
+	ArtifactDigest   string `json:"artifact_digest"`
+	DiscoveryDigest  string `json:"discovery_digest"`
+	DescriptorDigest string `json:"descriptor_digest"`
+	CreatedAt        string `json:"created_at"`
+}
+
+func readArtifactIndex(t *testing.T, stack *publishedStack) map[string]artifactIndexEntry {
 	t.Helper()
 	data, err := os.ReadFile(stack.indexPath)
 	if err != nil {
 		t.Fatalf("read artifact index: %v", err)
 	}
-	var entries map[string]arsindex.Entry
+	var entries map[string]artifactIndexEntry
 	if err := json.Unmarshal(data, &entries); err != nil {
 		t.Fatalf("decode artifact index: %v", err)
 	}
