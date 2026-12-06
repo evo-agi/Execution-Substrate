@@ -12,7 +12,6 @@ remote_alpha_deploy_es_binaries_remote_stage_root_default="/var/tmp/execution-su
 remote_alpha_deploy_es_binaries_remote_summary_path_default="/var/tmp/execution-substrate-remote-alpha/es-binary-deployment-summary.json"
 remote_alpha_deploy_es_binaries_backup_root_dir_default="/var/tmp/execution-substrate-remote-alpha"
 remote_alpha_deploy_es_binaries_default_output_dir="${REPO_ROOT}/.out/remote-alpha-m75q"
-remote_alpha_deploy_es_binaries_required_go_version="go1.26.5"
 
 REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_STAGING_ON_FAILURE="false"
 REMOTE_ALPHA_DEPLOY_ES_BINARIES_SHOW_HELP="false"
@@ -41,6 +40,9 @@ REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_WRAPPER_PATH=""
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_INTERNAL_PATH=""
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGE_STAT_ARTIFACT_PATH=""
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_CHECK_OUTPUT_ARTIFACT_PATH=""
+# The stage step's local upload tree, which the build writes from its clone
+# of the commit (stage_main sets it).
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_UPLOAD_DIR=""
 
 # Copy of remote_alpha_prepare_output_dir from scripts/internal/remote_alpha_output_dir.sh,
 # which explains it; TestRemoteAlphaOutputDirCopiesMatch keeps the two identical.
@@ -207,17 +209,6 @@ remote_alpha_deploy_es_binaries_require_command() {
   fi
 }
 
-remote_alpha_deploy_es_binaries_require_supported_go_toolchain() {
-  local observed_version
-
-  remote_alpha_deploy_es_binaries_require_command go || return 1
-  observed_version="$(env GOTOOLCHAIN=local go version 2>/dev/null | awk '{print $3}' || true)"
-  if [[ "${observed_version}" != "${remote_alpha_deploy_es_binaries_required_go_version}" ]]; then
-    echo "unsupported Go toolchain: expected ${remote_alpha_deploy_es_binaries_required_go_version}, observed ${observed_version:-unavailable}" >&2
-    return 1
-  fi
-}
-
 remote_alpha_deploy_es_binaries_json_field() {
   local json_path=$1
   local dotted_path=$2
@@ -335,7 +326,6 @@ SERVICE_UNIT_PATH = sys.argv[9]
 BACKUP_ROOT_DIR = sys.argv[10]
 REPO_ROOT = pathlib.Path(sys.argv[11])
 CURRENT_SUPPORTED_SERVICE_IDENTITY = ("es", "es")
-SUPPORTED_GO_VERSION = "go1.26.5"
 # The config checks the payload carries, built from the same tree as the
 # binaries, and the config each one judges. The new ES refuses an es.json
 # that the running one accepted, such as one that still verifies with the
@@ -361,21 +351,6 @@ def make_status(classification, summary, **kwargs):
 
 def run_command(args, env=None, cwd=None):
     return subprocess.run(args, capture_output=True, text=True, env=env, cwd=cwd)
-
-
-def unsupported_go_toolchain_status():
-    proc = run_command(["env", "GOTOOLCHAIN=local", "go", "version"])
-    observed = ""
-    if proc.stdout:
-        parts = proc.stdout.strip().split()
-        if len(parts) >= 3:
-            observed = parts[2]
-    if proc.returncode != 0 or observed != SUPPORTED_GO_VERSION:
-        return make_status(
-            "blocker",
-            f"unsupported Go toolchain: expected {SUPPORTED_GO_VERSION}, observed {observed or 'unavailable'}",
-        )
-    return None
 
 
 def mode_string(mode_bits):
@@ -640,101 +615,15 @@ def file_payload_status(path, expected_mode):
     return make_status("pass", f"file metadata captured for {path}", **payload)
 
 
-def git_commit(repo_root):
-    proc = run_command(["git", "-C", os.fspath(repo_root), "rev-parse", "HEAD"])
-    if proc.returncode != 0:
-        return ""
-    return proc.stdout.strip()
-
-
-def git_status_short(repo_root):
-    proc = run_command(["git", "-C", os.fspath(repo_root), "status", "--short"])
-    if proc.returncode != 0:
-        return []
-    return [line.rstrip() for line in proc.stdout.splitlines() if line.strip()]
-
-
-def compute_source_digest_manifest(repo_root):
-    interesting = [
-        repo_root / "go.mod",
-        repo_root / "go.sum",
-        repo_root / "cmd" / "es",
-        repo_root / "cmd" / "es-runtime-support",
-        repo_root / "es",
-        repo_root / "internal",
-        repo_root / "ags",
-        repo_root / "egs",
-        repo_root / "scripts" / "internal" / "esconfigcheck",
-        repo_root / "scripts" / "internal" / "agsconfigcheck",
-        repo_root / "scripts" / "internal" / "egsconfigcheck",
-    ]
-    files = []
-    for item in interesting:
-        if item.is_file():
-            files.append(item)
-            continue
-        if item.is_dir():
-            for path in sorted(item.rglob("*")):
-                if path.is_file():
-                    files.append(path)
-    manifest = []
-    for path in files:
-        manifest.append(
-            {
-                "path": os.fspath(path.relative_to(repo_root)),
-                "sha256": sha256_file(path),
-            }
-        )
-    return manifest
-
-
-def build_local_payload(repo_root):
-    go_status = unsupported_go_toolchain_status()
-    if go_status is not None:
-        return None, go_status
-
-    tmpdir = pathlib.Path(tempfile.mkdtemp(prefix="es-binary-build-"))
-    es_path = tmpdir / "es"
-    runtime_path = tmpdir / "es-runtime-support"
-    build_commands = [
-        ["env", "GOTOOLCHAIN=local", "CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64", "go", "build", "-o", os.fspath(es_path), "./cmd/es"],
-        ["env", "GOTOOLCHAIN=local", "CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64", "go", "build", "-o", os.fspath(runtime_path), "./cmd/es-runtime-support"],
-    ]
-    for _service, checker, _config in CONFIG_CHECKS:
-        build_commands.append(["env", "GOTOOLCHAIN=local", "CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64", "go", "build", "-o",
-                               os.fspath(tmpdir / checker), "./scripts/internal/" + checker])
-    for command in build_commands:
-        proc = run_command(command, cwd=os.fspath(repo_root))
-        if proc.returncode != 0:
-            return None, make_status(
-                "blocker",
-                f"failed to build repo-owned linux/amd64 payload through the established build path: {proc.stderr.strip() or proc.stdout.strip()}",
-                build_commands=[" ".join(cmd) for cmd in build_commands],
-            )
-    provenance = {
-        "source_kind": "local_build",
-        "repo_root": os.fspath(repo_root),
-        "git_commit": git_commit(repo_root),
-        "git_status_short": git_status_short(repo_root),
-        "dirty_worktree": bool(git_status_short(repo_root)),
-        "build_commands": [" ".join(cmd) for cmd in build_commands],
-        "source_file_digests": compute_source_digest_manifest(repo_root),
-    }
-    return {
-        "es_path": es_path,
-        "runtime_path": runtime_path,
-        "config_checks": {checker: tmpdir / checker for _service, checker, _config in CONFIG_CHECKS},
-        "provenance": provenance,
-    }, make_status("pass", "built repo-owned linux/amd64 payload through the established build path")
-
-
 def load_staged_payload(repo_root):
     payload_dir = repo_root / "payload"
     es_path = payload_dir / "es"
     runtime_path = payload_dir / "es-runtime-support"
     provenance_path = payload_dir / "build-provenance.json"
     if not es_path.exists() or not runtime_path.exists():
-        return None, make_status("blocker", "staged payload binaries are missing from the sealed helper payload directory")
+        return None, make_status("blocker", "staged payload binaries are missing from the sealed helper payload directory; "
+                                 "root on the box builds nothing: build the payload with the stage step, which builds "
+                                 "it unprivileged, from a new clone of the commit in a build root of its own")
     config_checks = {checker: payload_dir / checker for _service, checker, _config in CONFIG_CHECKS}
     missing = [name for name, path in config_checks.items() if not path.exists()]
     if missing:
@@ -754,12 +643,10 @@ def load_staged_payload(repo_root):
 
 
 def discover_payload():
-    staged_payload, staged_status = load_staged_payload(REPO_ROOT)
-    if staged_payload is not None:
-        return staged_payload, staged_status
-    if (REPO_ROOT / "cmd" / "es").exists() and (REPO_ROOT / "cmd" / "es-runtime-support").exists():
-        return build_local_payload(REPO_ROOT)
-    return None, staged_status
+    """The staged payload. Root on the box never builds one: the stage step
+    builds it unprivileged, in the hermetic build of the build inputs block
+    (scripts/internal/remote_alpha_deploy_es_binaries_build.py)."""
+    return load_staged_payload(REPO_ROOT)
 
 
 def run_config_checks(payload):
@@ -1229,12 +1116,6 @@ remote_alpha_deploy_es_binaries_stage_ensure_parent_dir() {
   mkdir -p "$(dirname "${path}")"
 }
 
-remote_alpha_deploy_es_binaries_stage_helper_paths() {
-  printf '%s\n' \
-    "${REPO_ROOT}/scripts/remote_alpha_deploy_es_binaries.sh" \
-    "${REPO_ROOT}/scripts/internal/remote_alpha_deploy_es_binaries.sh"
-}
-
 remote_alpha_deploy_es_binaries_stage_required_upload_paths() {
   printf '%s\n' \
     "scripts/remote_alpha_deploy_es_binaries.sh" \
@@ -1265,95 +1146,58 @@ remote_alpha_deploy_es_binaries_stage_git_status_short() {
 
 remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() {
   local payload_dir=$1
+  shift
+  # Any further arguments go to the build (the upload tree passes --scripts).
   # Called as `if ! remote_alpha_deploy_es_binaries_stage_make_local_upload_tree`,
   # where Bash ignores set -e: each step returns on failure itself, and the
   # last step's status is the function's.
-  mkdir -p "${payload_dir}" || return 1
-
-  remote_alpha_deploy_es_binaries_require_supported_go_toolchain || return 1
-  env GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "${payload_dir}/es" ./cmd/es || return 1
-  env GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "${payload_dir}/es-runtime-support" ./cmd/es-runtime-support || return 1
-  # The config checks of ES, AGS and EGS from the same tree: apply runs them
-  # on the box's configs before it installs anything.
-  env GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "${payload_dir}/esconfigcheck" ./scripts/internal/esconfigcheck || return 1
-  env GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "${payload_dir}/agsconfigcheck" ./scripts/internal/agsconfigcheck || return 1
-  env GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "${payload_dir}/egsconfigcheck" ./scripts/internal/egsconfigcheck || return 1
-
-  python3 -I - "${payload_dir}/build-provenance.json" "${REPO_ROOT}" <<'PY'
-import hashlib
-import json
-import pathlib
-import subprocess
-import sys
-
-output_path = pathlib.Path(sys.argv[1])
-repo_root = pathlib.Path(sys.argv[2])
-
-def sha256(path: pathlib.Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-paths = [
-    repo_root / "go.mod",
-    repo_root / "go.sum",
-    repo_root / "cmd" / "es",
-    repo_root / "cmd" / "es-runtime-support",
-    repo_root / "es",
-    repo_root / "internal",
-    repo_root / "ags",
-    repo_root / "egs",
-    repo_root / "scripts" / "internal" / "esconfigcheck",
-    repo_root / "scripts" / "internal" / "agsconfigcheck",
-    repo_root / "scripts" / "internal" / "egsconfigcheck",
-]
-manifest = []
-for item in paths:
-    if item.is_file():
-        manifest.append({"path": str(item.relative_to(repo_root)), "sha256": sha256(item)})
-        continue
-    if item.is_dir():
-        for path in sorted(item.rglob("*")):
-            if path.is_file():
-                manifest.append({"path": str(path.relative_to(repo_root)), "sha256": sha256(path)})
-
-git_commit = ""
-git_status = []
-dirty = False
-proc = subprocess.run(["git", "-C", str(repo_root), "rev-parse", "HEAD"], capture_output=True, text=True)
-if proc.returncode == 0:
-    git_commit = proc.stdout.strip()
-proc = subprocess.run(["git", "-C", str(repo_root), "status", "--short"], capture_output=True, text=True)
-if proc.returncode == 0:
-    git_status = [line.rstrip() for line in proc.stdout.splitlines() if line.strip()]
-    dirty = bool(git_status)
-
-payload = {
-    "source_kind": "local_build",
-    "repo_root": str(repo_root),
-    "git_commit": git_commit,
-    "git_status_short": git_status,
-    "dirty_worktree": dirty,
-    "build_commands": [
-        "env GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o payload/es ./cmd/es",
-        "env GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o payload/es-runtime-support ./cmd/es-runtime-support",
-        "env GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o payload/esconfigcheck ./scripts/internal/esconfigcheck",
-        "env GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o payload/agsconfigcheck ./scripts/internal/agsconfigcheck",
-        "env GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o payload/egsconfigcheck ./scripts/internal/egsconfigcheck",
-    ],
-    "source_file_digests": manifest,
-}
-output_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-PY
+  #
+  # The deployment stages commit HEAD of this clone. The payload is built by
+  # this clone's scripts/internal/remote_alpha_deploy_es_binaries_build.py,
+  # whose build is the AGS and ES upgrades' hermetic build (their shared
+  # build inputs block): go and git work only in a new build root of its own,
+  # with a new clone of the commit and new Go folders, modules come only as
+  # the commit's go.sum pins them, and it refuses this clone when its tracked
+  # files are not the commit's, or when another account could change its
+  # .git, the Go toolchain, the temporary folder or the payload folder's
+  # place. Untracked and ignored files (the default output folder .out among
+  # them) never reach go. Every binary's build info must be a clean build of
+  # the commit with exactly the build's settings. It makes payload_dir
+  # itself, which must not exist yet, and writes build-provenance.json there.
+  # With --scripts the build also writes the deployment's two scripts, which
+  # root runs on the box, and scripts/internal/remote_alpha_output_dir.sh,
+  # whose function the batches that check the host's artifact folder run
+  # (root's install among them), from its clone of the commit into scripts/
+  # next to payload_dir, so that root receives the commit's scripts and
+  # output folder check, never this clone's worktree copies (RT95-2 of the
+  # red-team of PR 95, C95-1 of its rechecks).
+  local go_program commit
+  go_program="$(command -v go)" || return 1
+  commit="$(remote_alpha_deploy_es_binaries_stage_git_commit)" || return 1
+  if [[ ! "${commit}" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "remote alpha ES binary deployment refused: ${REPO_ROOT} is not a git clone with a commit to deploy" >&2
+    return 1
+  fi
+  # The staging record names this commit, the one handed to the build: HEAD
+  # is read once, since a second read after the build could name a commit
+  # other than the one built (S95-4 of the audit of PR 95).
+  REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_GIT_COMMIT="${commit}"
+  python3 -I -B "${REPO_ROOT}/scripts/internal/remote_alpha_deploy_es_binaries_build.py" build \
+    --out "${payload_dir}" --commit "${commit}" --go "${go_program}" "$@" >/dev/null
 }
 
 remote_alpha_deploy_es_binaries_stage_make_local_upload_tree() {
   local upload_dir=$1
 
   # Called as `if ! ...`, where Bash ignores set -e: each step returns on
-  # failure itself, and the payload step's status is the function's.
-  mkdir -p "${upload_dir}/scripts/internal" "${upload_dir}/payload" || return 1
-  cp "${REPO_ROOT}/scripts/remote_alpha_deploy_es_binaries.sh" "${upload_dir}/scripts/remote_alpha_deploy_es_binaries.sh" || return 1
-  cp "${REPO_ROOT}/scripts/internal/remote_alpha_deploy_es_binaries.sh" "${upload_dir}/scripts/internal/remote_alpha_deploy_es_binaries.sh" || return 1
-  remote_alpha_deploy_es_binaries_stage_make_local_payload_tree "${upload_dir}/payload"
+  # failure itself, and the payload step's status is the function's. The
+  # build writes both the payload and the deployment's scripts (--scripts),
+  # all from its own clone of the commit; nothing is copied from this
+  # clone's worktree. The upload folder is the payload folder's place,
+  # which the build refuses when its group or others may write it, so it is
+  # made 0700 whatever the caller's umask (S95-1 of the audit of PR 95).
+  mkdir -m 0700 "${upload_dir}" || return 1
+  remote_alpha_deploy_es_binaries_stage_make_local_payload_tree "${upload_dir}/payload" --scripts
 }
 
 remote_alpha_deploy_es_binaries_stage_validate_local_upload_tree() {
@@ -1494,11 +1338,18 @@ mkdir -m 0700 -- "${artifact_root}"' \
 
 # Prints scripts/internal/remote_alpha_output_dir.sh followed by BODY, so a
 # remote batch can check the host's artifact folder before root stages into it.
+# The file is the build's copy from its clone of the commit, in the upload
+# tree, never this clone's worktree copy: root runs its function on the box
+# (C95-1 and S95-5 of the rechecks of PR 95).
 remote_alpha_deploy_es_binaries_stage_remote_batch_with_output_dir_check() {
   local body=$1
   local definition
 
-  definition="$(cat -- "${REPO_ROOT}/scripts/internal/remote_alpha_output_dir.sh")" || return 1
+  if [[ -z "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_UPLOAD_DIR}" ]]; then
+    echo "remote alpha ES binary deployment: no upload tree holds the commit's remote_alpha_output_dir.sh" >&2
+    return 1
+  fi
+  definition="$(cat -- "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_UPLOAD_DIR}/scripts/internal/remote_alpha_output_dir.sh")" || return 1
   printf '%s\n%s\n' "${definition}" "${body}"
 }
 
@@ -2051,7 +1902,11 @@ remote_alpha_deploy_es_binaries_stage_main() {
   remote_alpha_deploy_es_binaries_require_command python3 || return 1
   remote_alpha_deploy_es_binaries_require_command ssh || return 1
   remote_alpha_deploy_es_binaries_require_command scp || return 1
-  remote_alpha_deploy_es_binaries_require_supported_go_toolchain || return 1
+  remote_alpha_deploy_es_binaries_require_command git || return 1
+  # Only where go is: the build judges the go program before it runs it, and
+  # refuses a Go other than the one it supports itself (RT95-3 of the
+  # red-team of PR 95: a version probe here ran the caller's go first).
+  remote_alpha_deploy_es_binaries_require_command go || return 1
 
   remote_alpha_deploy_es_binaries_stage_ensure_parent_dir "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_CHECK_OUTPUT_PATH}"
   remote_alpha_deploy_es_binaries_stage_ensure_parent_dir "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_APPLY_SUMMARY_OUTPUT_PATH}"
@@ -2060,6 +1915,7 @@ remote_alpha_deploy_es_binaries_stage_main() {
   local tmpdir local_upload_dir stage_stat_path
   tmpdir="$(mktemp -d)"
   local_upload_dir="${tmpdir}/upload"
+  REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_UPLOAD_DIR="${local_upload_dir}"
   stage_stat_path="${tmpdir}/stage-stat.txt"
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_FILE_META_PATH="${tmpdir}/local-files.json"
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_STAGE_STAT_META_PATH="${tmpdir}/stage-stat.json"
@@ -2074,10 +1930,9 @@ remote_alpha_deploy_es_binaries_stage_main() {
     remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "local ES binary deployment upload tree was missing required staged files"
     return 1
   }
-  REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_GIT_COMMIT="$(remote_alpha_deploy_es_binaries_stage_git_commit)"
   local helper_paths=(
-    "${REPO_ROOT}/scripts/remote_alpha_deploy_es_binaries.sh"
-    "${REPO_ROOT}/scripts/internal/remote_alpha_deploy_es_binaries.sh"
+    "${local_upload_dir}/scripts/remote_alpha_deploy_es_binaries.sh"
+    "${local_upload_dir}/scripts/internal/remote_alpha_deploy_es_binaries.sh"
     "${local_upload_dir}/payload/es"
     "${local_upload_dir}/payload/es-runtime-support"
     "${local_upload_dir}/payload/esconfigcheck"
