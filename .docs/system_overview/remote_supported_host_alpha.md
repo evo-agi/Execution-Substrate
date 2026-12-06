@@ -9164,6 +9164,37 @@ binary deployment's build carry the build inputs block and the go build
 info block word for word. It runs the deployment's build with the real
 `go` the same way.
 
+## Claims Schema v2 Move
+
+`Bounded slice rule`: the one move of the Remote Alpha box from artifact
+evidence claims schema `v1` to `v2`, which puts the publisher into the
+artifact digest (`.docs/system_overview/contracts.md`, section 3). It goes in
+this order:
+
+1. With ES and AGS still on schema `v1`, carry the artifact revocations
+   over: step 7 of `.runbooks/system/Governed Execution ES Revoke An Artifact
+   Or Signer.md` (`scripts/internal/revocationcarryover`), until the command
+   exits 0, restarting EGS and then ES after the digests it prints are added.
+   Done later, an ES on schema `v2` would already admit a revoked artifact
+   that its publisher published again.
+2. Upgrade ES (section "Remote ES Binary Deployment Surface") and AGS
+   (section "Remote AGS Upgrade") to the schema `v2` commit, one right after
+   the other. Between the two, nothing published is admitted: an ES on
+   schema `v2` refuses every schema `v1` record, and an ES on schema `v1`
+   refuses every schema `v2` record.
+3. Publish again every artifact that callers still run, and give them the
+   new artifact digests (`artifact_digest` in the publish response). The
+   schema `v1` records stay in ARS, where ES refuses them with
+   `artifact_evidence_invalid`; ARS's index needs no reset, because no schema
+   `v2` digest equals a schema `v1` digest.
+
+Workload grants match the publisher, the caller, the signer key ID, the
+artifact type and the runtime profile, not an artifact digest, so they need
+no change. A reliable-submit original retained from before the move fails its
+recovery check (`OperationalDenied`, fail-closed); no production caller uses
+that path. Rolling only one of the two upgrades back brings the gap of step 2
+back; roll back both, and publish again under schema `v1`.
+
 ## Python In The Scripts
 
 Every Python run that a script under `scripts/` starts, the remote alpha
