@@ -382,6 +382,17 @@ A cut-off runs four steps, in this order:
 Steps 2 and 3 wait neither for ES to come back from its restart nor for it to
 start at all. Only step 4 waits for ES, because it cancels through ES.
 
+On the Remote Alpha box, step 1 holds the lock that serializes the root
+tools that write ES's configuration
+(`/run/execution-substrate-remote-alpha-user-identity.lock`,
+`.docs/system_overview/remote_supported_host_alpha.md`), from its first read
+of ES's configuration or the record to its last write of either. It refuses,
+changing nothing, while another run holds that lock, and every other tool
+that takes the lock names the cut-off when it refuses. Every tool on the box
+that applies the record (below) reads it while it holds that lock, so no
+tool writes a configuration that misses a name the record gained after it
+read it.
+
 Cutting off a name has these outcomes:
 
 - ES hands the identity to no run. A run can hold an identity only with a
@@ -421,14 +432,17 @@ Cutting off a name has these outcomes:
   the runbook says to rotate it where it was issued.
 - The name is never registered again. The record of cut-off names is a file
   of its own on the host, next to ES's configuration and outside Vault and
-  SPIRE, so a Vault reset or a new SPIRE datastore does not lose it. Only the
-  cut-off writes it, and only by adding a name. ES reads it at startup and
-  refuses to start when it is missing or unreadable, or when ES's
-  configuration lists or grants a recorded name. The setup scripts refuse to
-  register a recorded name, and readiness refuses `submit-ready` while SPIRE
-  or Vault holds an entry, role or policy for one, including one made by
-  hand. So an old grant, an old SPIRE entry or the old secrets under
-  `<name>/shared/` never apply to a different workload.
+  SPIRE, so a Vault reset or a new SPIRE datastore does not lose it. Only
+  the cut-off adds a name to it, and nothing removes one. A setup from
+  scratch creates it from the owner's copy (below), and on a host that
+  already runs ES, the upgrade that brings WI-3's ES creates it empty before
+  that ES first starts. ES reads it at startup and refuses to start when it
+  is missing or unreadable, or when ES's configuration lists or grants a
+  recorded name. The setup scripts refuse to register a recorded name, and
+  readiness refuses `submit-ready` while SPIRE or Vault holds an entry, role
+  or policy for one, including one made by hand. So an old grant, an old
+  SPIRE entry or the old secrets under `<name>/shared/` never apply to a
+  different workload.
 - Putting back or rewriting ES's configuration does not bring a name back.
   The ES upgrade's restore and rollback put back an older copy
   (`scripts/internal/remote_alpha_upgrade_es.py`), and the supported-local
@@ -440,10 +454,12 @@ Cutting off a name has these outcomes:
   it cannot read the record.
 - The record also survives the loss of the host. The cut-off runs from the
   owner's own computer and keeps a copy of the record there: it fetches the
-  record after step 1 and fails, saying so, when it cannot write the copy. A
-  setup from scratch on an empty host takes the owner's copy as an input and
-  refuses to start without one; a host that never cut a name off is given an
-  empty record.
+  record after step 1. No step waits for the copy: when it cannot be
+  written, the cut-off still runs steps 2 to 4, then fails, saying so, and
+  running it again once the copy can be written finishes it. A setup from
+  scratch on an empty host takes the owner's copy as an input and refuses to
+  start without one; a host that never cut a name off is given an empty
+  record.
 - Restoring Vault or SPIRE from a backup taken before a cut-off brings back
   what the cut-off deleted, and a Vault restore also brings back the tokens
   issued before it. So the setup scripts restore either one with workload
@@ -506,6 +522,13 @@ each outcome:
 - A cut-off whose ES restart fails still deletes the Vault policy and role
   and the SPIRE entry, and readiness refuses `submit-ready` until ES runs
   with the new record and step 4 is done.
+- A cut-off that cannot write the owner's copy of the record still deletes
+  the Vault policy and role and the SPIRE entry and cancels the runs in
+  flight, then fails, saying so; run again once the copy can be written, it
+  writes the copy.
+- On the Remote Alpha box, a cut-off refuses, changing nothing, while
+  another tool holds the lock of step 1, and the ES upgrade's apply refuses,
+  changing nothing, while a cut-off holds it.
 - Registering the name again is refused, and an entry, role or policy made
   for it by hand makes readiness refuse `submit-ready`.
 - After ES's configuration from before the cut-off is put back by the ES
@@ -517,6 +540,8 @@ each outcome:
 - On an empty host, a setup from scratch given the owner's copy of the
   record refuses to register the name, and one given no copy refuses to
   start.
+- On a host that runs ES from before WI-3, the upgrade to WI-3's ES
+  creates an empty record, and the new ES starts.
 - While Vault is restored from a snapshot taken before the cut-off, a
   workload container reaches no Vault until the setup scripts have deleted
   the name's role and policy again, and readiness refuses `submit-ready`
