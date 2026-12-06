@@ -541,7 +541,7 @@ Current response shape:
   - `PUT /v1/blobs/{digest}`
   - `POST /v1/artifacts:register`
   - registration is now discovery-centered rather than tuple-centered, with optional secondary descriptor support
-- When ARS refuses the registration as a conflict (`409`: it already holds the same `artifact_digest` with a different discovery or descriptor record), AGS answers `409` with code `artifact_fact_conflict` and a message naming the artifact digest. Any other registration or upload failure answers `503` with code `artifact_registry_unavailable`. AGS uploads the five blobs before it registers, so after a refused registration the blobs it uploaded stay in ARS unregistered: ARS serves no artifact route for them, and blob routes serve them by digest as for any blob.
+- When ARS refuses the registration because its index already holds the same `artifact_digest` with a different discovery or descriptor record (`409` with `error` `artifact already registered with different digests` and that `artifact_digest`; the one definition is `ars/contract.ArtifactAlreadyRegisteredError`), AGS answers `409` with code `artifact_fact_conflict` and a message naming the artifact digest. ARS's other `409` answers to the registration (a referenced blob missing, not matching its digest, or not JSON) are storage failures, and they and every other registration or upload failure answer `503` with code `artifact_registry_unavailable`. AGS uploads the five blobs before it registers, so after a refused registration the blobs it uploaded stay in ARS unregistered: ARS serves no artifact route for them, and blob routes serve them by digest as for any blob.
 
 ### Ownership boundary
 
@@ -630,7 +630,7 @@ Current registration record is discovery-centered:
   - reading the referenced blob through the storage layer
   - rejecting missing or corrupted blobs
   - requiring JSON validity for the discovery, evidence, and any secondary descriptor/manifest blobs the registration includes
-- Registration is idempotent for the same discovery/descriptor tuple and a conflict for a different tuple under the same `artifact_digest`.
+- Registration is idempotent for the same discovery/descriptor tuple and a conflict for a different tuple under the same `artifact_digest`. ARS answers that conflict `409` with `error` `artifact already registered with different digests` (`ars/contract.ArtifactAlreadyRegisteredError`, the one definition AGS also reads) and the `artifact_digest`; its other registration `409` answers name a referenced blob that is missing, does not match its digest, or is not JSON.
 - ARS read paths treat referenced blob corruption as a storage failure, not as valid discoverability.
 
 ### Ownership boundary

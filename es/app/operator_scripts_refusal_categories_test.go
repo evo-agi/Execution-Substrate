@@ -78,7 +78,9 @@ func TestPrepareScriptCategorizesANetworkRefusalAsAnAdmissionPolicyRefusal(t *te
 		"failure category: admission policy refusal",
 		"http status: 403",
 		"service code: network_access_not_granted",
-		"only the host owner can add one (admission_policy.workload_grants)",
+		"no workload grant in ES configuration (admission_policy.workload_grants) matches this run",
+		"the signer key ID, the artifact type and the runtime profile, and grant an egress lane",
+		"Only the host owner can add or change one",
 		"scripts/70_diagnostics.sh --category policy",
 		".runbooks/system/Governed Execution ES System Bring-Up.md",
 	} {

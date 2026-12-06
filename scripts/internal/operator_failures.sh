@@ -163,10 +163,10 @@ operator_next_step_for_category() {
       printf '%s\n' "Inspect lifecycle status/logs for the run. Every post-claim outcome retains host staging under execution.staging_root_dir/<run_id>, including successful, failed, canceled, lost, and ambiguous outcomes. ${diagnostics} ${reference}"
       ;;
     "$(operator_category_input)")
-      printf '%s\n' "Check request JSON, env vars, readable file paths, and run_id values before retrying ${phase}. ${diagnostics} ${reference}"
+      printf '%s\n' "Check request JSON, env vars, readable file paths, and run_id values before retrying ${phase}. For artifact_fact_conflict, retrying unchanged is refused again: the artifact registry keeps the first registration of an artifact digest, so change the payload, the artifact type or the intent digest, or use the artifact already registered. ${diagnostics} ${reference}"
       ;;
     "$(operator_category_policy)")
-      printf '%s\n' "ES admission policy does not permit this run as requested, so retrying ${phase} unchanged is refused again. For network_access_not_granted, ES configuration has no workload grant naming the artifact's publisher and your ES caller: only the host owner can add one (admission_policy.workload_grants), so ask them, or publish and run the artifact without network access. For a content denial, change the script or command. ${diagnostics} ${reference}"
+      printf '%s\n' "ES admission policy does not permit this run as requested, so retrying ${phase} unchanged is refused again. For network_access_not_granted, no workload grant in ES configuration (admission_policy.workload_grants) matches this run, or the one that matches grants no egress lane: a grant must name exactly the artifact's publisher, your ES caller, the signer key ID, the artifact type and the runtime profile, and grant an egress lane. Only the host owner can add or change one, so ask them, or publish and run the artifact without network access. For a content denial, change the script or command. ${diagnostics} ${reference}"
       ;;
     *)
       printf '%s\n' "Inspect the response below and retry once the underlying issue is clear. ${diagnostics} ${reference}"
@@ -375,7 +375,7 @@ operator_category_for_http_failure() {
     artifact_evidence_not_found|artifact_evidence_invalid|artifact_evidence_unavailable|signer_not_allowed|signer_revoked|artifact_revoked|payload_unavailable|mount_artifact_invalid)
       operator_category_trust
       ;;
-    network_access_not_granted|destructive_shell_command_denied|configured_static_script_content_denied)
+    network_access_not_granted|workload_identity_not_granted|destructive_shell_command_denied|configured_static_script_content_denied)
       operator_category_policy
       ;;
     workload_zone_vault_unavailable)

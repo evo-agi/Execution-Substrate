@@ -25,6 +25,7 @@ import (
 
 	"execution-substrate/ars/app"
 	"execution-substrate/ars/config"
+	arscontract "execution-substrate/ars/contract"
 	"execution-substrate/ars/index"
 	"execution-substrate/ars/store"
 	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
@@ -476,8 +477,13 @@ func TestArtifactRegistrationRejectsDifferentTuple(t *testing.T) {
 	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if payload.Error != "artifact already registered with different digests" || payload.ArtifactDigest != seeded.ArtifactDigest {
+	// AGS reads this answer, from the one definition in ars/contract, as the
+	// only registration 409 that is about the artifact itself.
+	if payload.Error != arscontract.ArtifactAlreadyRegisteredError || payload.ArtifactDigest != seeded.ArtifactDigest {
 		t.Fatalf("unexpected payload: %+v", payload)
+	}
+	if payload.Error != "artifact already registered with different digests" {
+		t.Fatalf("the already-registered answer changed on the wire: %q", payload.Error)
 	}
 
 	readResponse := doRequest(t, service.Addr(), http.MethodGet, "/v1/artifacts/"+seeded.ArtifactDigest+"/discovery", fixture.clientTLSConfig(t, "service/execution"))

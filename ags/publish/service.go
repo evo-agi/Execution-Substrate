@@ -209,14 +209,17 @@ func (s *Service) Publish(ctx context.Context, caller CallerIdentity, req Publis
 }
 
 // registrationError is the publish error for a registration the artifact
-// registry did not accept. The registry answers 409 when it already holds
-// this artifact digest with a different discovery or descriptor record:
-// that is a conflict about this artifact, not an unavailable registry, so
-// it gets its own status and code, and a retry or a readiness check cannot
-// help. Every other failure keeps the dependency error.
+// registry did not accept. Only the registry's answer that its index
+// already holds this artifact digest with a different discovery or
+// descriptor record (409, arscontract.ArtifactAlreadyRegisteredError, for
+// this digest) is a conflict about this artifact: it gets its own status and
+// code, and a retry or a readiness check cannot help. The registration
+// route's other 409 answers are about a referenced blob (missing, not
+// matching its digest, or not JSON), a storage failure like every other
+// failure, which keeps the dependency error.
 func registrationError(artifactDigest string, err error) *Error {
 	var refused *registryStatusError
-	if errors.As(err, &refused) && refused.status == http.StatusConflict {
+	if errors.As(err, &refused) && refused.alreadyRegistered(artifactDigest) {
 		return &Error{
 			Status: http.StatusConflict,
 			Code:   codeArtifactConflict,
@@ -457,6 +460,21 @@ type registryStatusError struct {
 	operation string
 	status    int
 	body      string
+}
+
+// alreadyRegistered reports whether the registry answered that its index
+// already holds artifactDigest with other digests: status 409 and a body
+// whose error is arscontract.ArtifactAlreadyRegisteredError and whose
+// artifact digest is artifactDigest.
+func (e *registryStatusError) alreadyRegistered(artifactDigest string) bool {
+	if e.status != http.StatusConflict {
+		return false
+	}
+	var answer arscontract.ArtifactErrorResponse
+	if err := json.Unmarshal([]byte(e.body), &answer); err != nil {
+		return false
+	}
+	return answer.Error == arscontract.ArtifactAlreadyRegisteredError && answer.ArtifactDigest == artifactDigest
 }
 
 func (e *registryStatusError) Error() string {

@@ -489,7 +489,7 @@ func (s *Server) handleArtifactRegister(w http.ResponseWriter, r *http.Request) 
 		switch {
 		case errors.As(err, &conflict):
 			writeJSON(w, http.StatusConflict, contract.ArtifactErrorResponse{
-				Error:          "artifact already registered with different digests",
+				Error:          contract.ArtifactAlreadyRegisteredError,
 				ArtifactDigest: conflict.ArtifactDigest,
 			})
 		default:
