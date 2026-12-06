@@ -772,7 +772,7 @@ func TestRedTeamPR13HoldsChangedEvidenceNeverQualifies(t *testing.T) {
 	verifier := operationalInstalledView(f.service).Verifier()
 	sibling := evidence
 	identity, err := evidencev1.NewArtifactIdentity(evidence.Claims.Package.Identity.PayloadDigest,
-		evidence.Claims.Package.Identity.ArtifactType, "sha256:"+strings.Repeat("5", 64))
+		evidence.Claims.Package.Identity.ArtifactType, "sha256:"+strings.Repeat("5", 64), evidence.Claims.Package.Identity.PublisherPrincipal)
 	if err != nil {
 		t.Fatal(err)
 	}

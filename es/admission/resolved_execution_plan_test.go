@@ -2278,7 +2278,7 @@ const trancheB1DefaultNomadJobGolden = `{
             },
             "Driver": "docker",
             "Env": {
-              "EXEC_ARTIFACT_DIGEST": "sha256:610d149e389852da358c03e15f12babbbcba5177558d3fac1bb87d79198fa770",
+              "EXEC_ARTIFACT_DIGEST": "sha256:b554ce19bbdfe2eb13af4d3abc3835e2dbccd0a88a88bc955389cda952c70776",
               "EXEC_PLATFORM_STATE_OWNER_GID": "<GID>",
               "EXEC_PLATFORM_STATE_OWNER_SCHEMA": "v1",
               "EXEC_PLATFORM_STATE_OWNER_UID": "<UID>",
@@ -2293,7 +2293,7 @@ const trancheB1DefaultNomadJobGolden = `{
               "VAULT_ADDR": "https://vault.internal:8200"
             },
             "Meta": {
-              "artifact_digest": "sha256:610d149e389852da358c03e15f12babbbcba5177558d3fac1bb87d79198fa770",
+              "artifact_digest": "sha256:b554ce19bbdfe2eb13af4d3abc3835e2dbccd0a88a88bc955389cda952c70776",
               "derivation_spec_digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
               "output_id": "runtime",
               "run_id": "<RUN_ID>"
@@ -2439,7 +2439,7 @@ const trancheB2ControlPlaneNormalShellNomadJobGolden = `{
             "Driver": "docker",
             "Env": {
               "APP_MODE": "control-plane",
-              "EXEC_ARTIFACT_DIGEST": "sha256:610d149e389852da358c03e15f12babbbcba5177558d3fac1bb87d79198fa770",
+              "EXEC_ARTIFACT_DIGEST": "sha256:b554ce19bbdfe2eb13af4d3abc3835e2dbccd0a88a88bc955389cda952c70776",
               "EXEC_CODEX_CLI_PATH": "/usr/local/bin/codex",
               "EXEC_CODEX_CREDENTIAL_SOURCE": "workload_vault",
               "EXEC_CODEX_CREDENTIAL_VAULT_SECRET_FIELD": "api_key",
@@ -2458,7 +2458,7 @@ const trancheB2ControlPlaneNormalShellNomadJobGolden = `{
               "VAULT_ADDR": "https://vault.internal:8200"
             },
             "Meta": {
-              "artifact_digest": "sha256:610d149e389852da358c03e15f12babbbcba5177558d3fac1bb87d79198fa770",
+              "artifact_digest": "sha256:b554ce19bbdfe2eb13af4d3abc3835e2dbccd0a88a88bc955389cda952c70776",
               "derivation_spec_digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
               "output_id": "runtime",
               "run_id": "<RUN_ID>"

@@ -3,12 +3,25 @@ package evidencev1
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 )
 
-const Version = "v1"
+// Version is the claims schema version AGS writes and ES admits. Schema v2
+// put the publisher into the artifact identity (claims.package.identity.
+// publisher_principal and DeriveArtifactDigest). The Go package keeps its
+// path, internal/contracts/evidence/v1.
+const Version = "v2"
+
+// retiredVersion is the claims schema before v2: its artifact digest does not
+// name the publisher. Records in it are refused with ErrRetiredClaimsSchema.
+const retiredVersion = "v1"
+
+// ErrRetiredClaimsSchema is returned by Claims.Validate for a record in claims
+// schema v1. Such an artifact has to be published again.
+var ErrRetiredClaimsSchema = errors.New("artifact evidence claims schema_version v1 is retired: its artifact_digest does not name the publisher; publish the artifact again")
 
 type Claims struct {
 	SchemaVersion string          `json:"schema_version"`
@@ -36,6 +49,9 @@ func (c Claims) CanonicalBytes() ([]byte, error) {
 }
 
 func (c Claims) Validate() error {
+	if strings.TrimSpace(c.SchemaVersion) == retiredVersion {
+		return ErrRetiredClaimsSchema
+	}
 	if strings.TrimSpace(c.SchemaVersion) != Version {
 		return fmt.Errorf("artifact evidence claims schema_version must be %s", Version)
 	}

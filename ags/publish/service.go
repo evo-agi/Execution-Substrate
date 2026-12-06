@@ -99,6 +99,7 @@ func (s *Service) Publish(ctx context.Context, caller CallerIdentity, req Publis
 		payloadDigest,
 		strings.TrimSpace(req.Artifact.ArtifactType),
 		strings.TrimSpace(req.Artifact.IntentDigest),
+		validation.invoker.Principal,
 	)
 	if err != nil {
 		return PublishResult{}, &Error{Status: http.StatusInternalServerError, Code: codePublishFailed, Message: "derive artifact identity failed"}
@@ -224,7 +225,7 @@ func registrationError(artifactDigest string, err error) *Error {
 			Status: http.StatusConflict,
 			Code:   codeArtifactConflict,
 			Message: fmt.Sprintf(
-				"artifact %s is already registered with different evidence or manifest; the artifact registry keeps the first registration of an artifact digest, which is derived from the payload, the artifact type and the intent digest",
+				"artifact %s is already registered with different evidence or manifest; the artifact registry keeps the first registration of an artifact digest, which is derived from the payload, the artifact type, the intent digest and the publisher, so only your own earlier publication of this artifact can conflict: publish the variant under its own intent digest",
 				artifactDigest,
 			),
 		}

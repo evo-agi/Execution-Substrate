@@ -140,12 +140,16 @@ func TestWorkstreamAAdmissionTreatsPublicationAsSignedButNotESGrammar(t *testing
 
 	// The publisher principal is the one publication claim ES reads, as a
 	// workload grant match fact (.docs/execution_lifecycle/contracts.md,
-	// section 5B). It reaches that grant fact and nothing else.
+	// section 5B). Since claims schema v2 it is also an identity fact
+	// (claims.package.identity.publisher_principal, equal to it), so another
+	// publisher's copy is another artifact with another digest. It reaches
+	// that grant fact and the artifact digest, and nothing else.
 	const otherPublisher = "spiffe://execution.internal/service/other-publisher"
-	variedPublisher := signedWorkstreamAEvidence(t, fixture, func(record *evidencev1.ArtifactEvidence) {
-		record.Claims.Package.Publication.Invoker.Principal = otherPublisher
-	})
-	preparedWithVariedPublisher, err := service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, variedPublisher))
+	publisherFixture := fixture.withPublisher(t, otherPublisher).resealed(t)
+	if publisherFixture.discovery.Artifact.ArtifactDigest == fixture.discovery.Artifact.ArtifactDigest {
+		t.Fatal("another publisher's copy of the artifact must have another artifact digest")
+	}
+	preparedWithVariedPublisher, err := service.prepareArtifactFromDiscovery(publisherFixture.prepareRequest(), fixture.trustModel, discoveredArtifactWithEvidence(t, publisherFixture.discovery, publisherFixture.evidence))
 	if err != nil {
 		t.Fatalf("expected a validly signed publisher variation to prepare, got %+v", err)
 	}
@@ -153,9 +157,21 @@ func TestWorkstreamAAdmissionTreatsPublicationAsSignedButNotESGrammar(t *testing
 		baseline.grantFacts.publisherPrincipal != fixture.evidence.Claims.Package.Publication.Invoker.Principal {
 		t.Fatalf("publisher principal grant facts = %q and %q, want the signed principals", preparedWithVariedPublisher.grantFacts.publisherPrincipal, baseline.grantFacts.publisherPrincipal)
 	}
+	if preparedWithVariedPublisher.manifest.ArtifactDigest != publisherFixture.discovery.Artifact.ArtifactDigest {
+		t.Fatalf("prepared manifest names %q, want the other publisher's artifact digest %q", preparedWithVariedPublisher.manifest.ArtifactDigest, publisherFixture.discovery.Artifact.ArtifactDigest)
+	}
 	preparedWithVariedPublisher.grantFacts.publisherPrincipal = baseline.grantFacts.publisherPrincipal
+	preparedWithVariedPublisher.manifest.ArtifactDigest = baseline.manifest.ArtifactDigest
 	if !reflect.DeepEqual(preparedWithVariedPublisher, baseline) {
-		t.Fatalf("expected the publisher principal to alter only the grant fact\nbaseline=%+v\nvaried=%+v", baseline, preparedWithVariedPublisher)
+		t.Fatalf("expected the publisher principal to alter only the grant fact and the artifact digest\nbaseline=%+v\nvaried=%+v", baseline, preparedWithVariedPublisher)
+	}
+
+	// One publisher's record cannot stand in for another's artifact: the
+	// registry serving the other publisher's record under the first
+	// publisher's digest, for a request naming that digest, is refused.
+	_, err = service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, publisherFixture.evidence))
+	if err == nil || err.Code != codeInvalidRequest || !strings.Contains(err.Message, "artifact digest mismatch between request and artifact evidence") {
+		t.Fatalf("another publisher's record served for the first publisher's digest must be refused, got %+v", err)
 	}
 
 	tamperedPublication := variedPublication

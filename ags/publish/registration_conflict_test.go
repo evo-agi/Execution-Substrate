@@ -62,7 +62,7 @@ func publishToRegistryURL(t *testing.T, registryURL string, client *http.Client)
 		t.Fatal(err)
 	}
 	intentDigest := testWorkstreamBLabeledDigest("aa")
-	identity, err := evidencev1.NewArtifactIdentity(digestBytes([]byte(registrationTestPayload)), registrationTestArtifactType, intentDigest)
+	identity, err := evidencev1.NewArtifactIdentity(digestBytes([]byte(registrationTestPayload)), registrationTestArtifactType, intentDigest, "spiffe://execution.internal/user/claude")
 	if err != nil {
 		t.Fatal(err)
 	}
