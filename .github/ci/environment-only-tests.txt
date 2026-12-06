@@ -198,6 +198,14 @@ skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallSSHDDropInWi
 # itself, since the go command never runs as root in the step that runs it.
 skips-itself execution-substrate/scripts TestSupportedLocalRendererRefusesASigningKeyFileAnotherUserOwns
 
+# Scripts package: the SPIRE agent helper's pin must refuse a copy directory
+# for its refresh timer that another account owns, as root on the box
+# (scripts/internal/remote_alpha_spire_agent.py, helper_copy_dirs). Giving a
+# directory another owner needs root, and the runner runs the tests without
+# root, so the test skips itself there. Without root,
+# TestRemoteAlphaSPIREAgentTimerInstallChecks covers the same check.
+skips-itself execution-substrate/scripts TestRemoteAlphaSPIREAgentPinRefusesACopyDirectoryAnotherAccountOwns
+
 # Scripts package: the Remote Alpha signing key rotation must keep the owner
 # and group of every file it rewrites or restores, and refuse a config, an
 # index or a backup root that another account owns
@@ -234,3 +242,24 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationRollbackSeesAReal
 # itself, so that it turns no test hook on over the host's files. Making the
 # bind mount needs root, so the test skips itself in the step "Test".
 skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSlashIsTheHostAsRoot
+
+# Scripts package: the user identity helper, the ES upgrade, the AGS upgrade
+# and the signing key rotation must each refuse a user identity lock file
+# that another account owns, since that account could hold the lock and
+# keep them all out (scripts/remote_alpha_user_identity_lock_owner_test.go).
+# Giving the file to another account needs root, so the test skips itself in
+# the step "Test".
+skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot
+
+# Scripts package: the AGS upgrade runs the payload's agsconfigcheck as AGS's
+# account with no other groups, never as root
+# (scripts/remote_alpha_upgrade_ags_test.go). Starting a program as another
+# account, and the upgrade with a supplementary group it must drop, needs
+# root, so the test skips itself in the step "Test".
+skips-itself execution-substrate/scripts TestAGSUpgradeRunsTheCheckerAsAGSWithNoOtherGroupsAsRoot
+
+# Scripts package: the AGS upgrade's build refuses a Go folder that another
+# account owns (scripts/remote_alpha_upgrade_ags_build_test.go). Giving a
+# folder to another account needs root, so the test skips itself in the
+# step "Test".
+skips-itself execution-substrate/scripts TestAGSUpgradeBuildRefusesGoFoldersOfAnotherAccountAsRoot

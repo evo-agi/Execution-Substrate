@@ -183,6 +183,8 @@ until then this section describes current behavior.
 - the signer key must be this host's own: AGS refuses at startup a key whose private seed is one byte repeated, the keys of the example configurations (see "Signing keys" below)
 - the current repo-owned runbooks, proofs, and generated helper configs keep this allowlist operator-only, but the caller allowlist is now deployment-configured rather than hard-coded in AGS
 - the first repo-owned non-operator caller activation path uses `service/control-plane`; prefer a narrow allowlist such as `["operator/local", "service/control-plane"]` over a broad `service/` prefix
+- a named person or agent gets an exact `user/<name>` entry, never a bare `user` prefix; on the Remote Alpha box only `scripts/remote_alpha_user_identity.sh` adds and removes these entries (`.docs/system_overview/remote_supported_host_alpha.md`, section "Remote Alpha User Caller Identities")
+- optional `security.namespace_issuers`: a list of `{"path_prefix": "<namespace>", "issuer_certificate_sha256": "<64 lower-case hex>"}` bindings that tie a caller namespace and one client CA to each other, so that CA vouches for no path outside the namespace and no other CA vouches for a path in it (`contracts.md` section 3A); startup refuses a malformed entry, a `workload` namespace, one CA bound twice, and equal or nested namespaces; on the Remote Alpha box the user identity helper writes `user` bound to the user CA with every `allow` and removes it with `revoke --remove-ca`
 - the current repo-owned activation path for that caller is the direct API example at `.examples/control_plane_static_script/run.sh`
 - the companion example templates for that path are `.examples/config/ags.operator_and_control_plane.json` and `.examples/config/es.operator_and_control_plane.json`
 - the default templates `ags.json` and `es.json`, plus the operator runbooks, remain operator-only by default
@@ -231,7 +233,11 @@ AGS no longer exposes a legacy-signing compatibility control. The current publis
   on a host, check its `revoked_artifacts` for upper-case hex (the check in
   the revocation runbook flags it). Write any such entry in lower case, or
   delete it if the list already holds its lower-case form: a duplicate is
-  refused too.
+  refused too. On the Remote Alpha box the ES binary deployment makes this
+  check itself: its EGS config check refuses such an entry, and names it,
+  before it installs anything
+  (`.docs/system_overview/remote_supported_host_alpha.md`, "Remote ES Binary
+  Deployment Surface").
 - `publication.version` and `publication.update_revision` configure
   EGS-owned publication metadata. They are not trust-contract/schema/API
   versioning for the current EGS v1 surface.
@@ -458,6 +464,8 @@ only while those keys are secret to the host.
 - if `nomad` and `execution` are omitted, ES can still support `:prepare` but not `:submit`
 - the current repo-owned runbooks, proofs, and generated helper configs keep this allowlist operator-only, but the caller allowlist is now deployment-configured rather than hard-coded in ES
 - the first repo-owned non-operator caller activation path uses `service/control-plane`; prefer a narrow allowlist such as `["operator/local", "service/control-plane"]` over a broad `service/` prefix
+- a named person or agent gets an exact `user/<name>` entry, never a bare `user` prefix; on the Remote Alpha box only `scripts/remote_alpha_user_identity.sh` adds and removes these entries (`.docs/system_overview/remote_supported_host_alpha.md`, section "Remote Alpha User Caller Identities")
+- optional `security.namespace_issuers`: a list of `{"path_prefix": "<namespace>", "issuer_certificate_sha256": "<64 lower-case hex>"}` bindings that tie a caller namespace and one client CA to each other, so that CA vouches for no path outside the namespace and no other CA vouches for a path in it (`contracts.md` section 3A); startup refuses a malformed entry, a `workload` namespace, one CA bound twice, and equal or nested namespaces; on the Remote Alpha box the user identity helper writes `user` bound to the user CA with every `allow` and removes it with `revoke --remove-ca`
 - the current repo-owned activation path for that caller is the direct API example at `.examples/control_plane_static_script/run.sh`
 - the companion example templates for that path are `.examples/config/ags.operator_and_control_plane.json` and `.examples/config/es.operator_and_control_plane.json`
 - the default templates `ags.json` and `es.json`, plus the operator runbooks, remain operator-only by default

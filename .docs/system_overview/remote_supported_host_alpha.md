@@ -4670,6 +4670,415 @@ Digest summary for the untracked evidence files:
   `dac32b552d6da8b39411839099a3f704e6d70890da147caf2bccbad10a4c59e7`,
   5245 bytes.
 
+## Remote Alpha User Caller Identities
+
+`Bounded slice rule`: the Remote Alpha box may give a named person or agent
+its own API caller identity, `spiffe://execution.internal/user/<name>`, so
+that it calls AGS and ES as itself instead of borrowing the operator or
+Control Plane certificate. The first name is `user/claude` (decided by the box
+owner on 2026-11-23); later users follow the same `user/<name>` form. One
+operator-owned helper, `scripts/remote_alpha_user_identity.sh`, mints and
+installs these identities. The slice adds one product rule, the namespace
+issuer binding of AGS and ES (`.docs/system_overview/contracts.md` section
+3A, configured in `security.namespace_issuers`), and changes no other ES,
+AGS, ARS or EGS code, contract, route or refusal; everything else it changes
+is a Remote Alpha box file.
+
+A `user/<name>` identity is an API identity only. It is not a Unix account,
+gives no SSH or sudo access, and is unrelated to any Unix login of the same
+name on the box (the box login `claude` is a separate grant). Removing someone
+entirely means revoking both.
+
+### Modes
+
+Box modes run as root on the box and change nothing without `--apply`:
+
+- `status`: read-only report of the user CA, the registry, both client CA
+  files (including any other user CA in them), the namespace bindings, the
+  `user/` entries in both allowlists in every spelling, workload grant rules
+  that name an inactive user, unfinished revocations, and the AGS and ES
+  units.
+- `init-ca [--replace] [--apply]`: create the user CA once. It touches no
+  service file. `--replace` replaces it with a new CA, only while the old one
+  is in neither client CA file, bound by neither service, no `user/` entry is
+  in either allowlist, no name is active and no revocation is unfinished;
+  every revoked name stays revoked.
+- `issue --name <name> --csr <file> --out <file> [--apply]`: sign one leaf
+  certificate for `user/<name>` from a CSR made on the caller's machine.
+- `allow --name <name> [--apply]`: install the user CA as a client trust
+  anchor if it is not installed yet, bind the `user` namespace to it in the
+  AGS and ES `security.namespace_issuers`, add the exact prefix
+  `user/<name>` to the AGS and ES allowlists, and restart `ags.service` then
+  `es.service`. It adds no workload grant rule (see "Network grants for user
+  callers").
+- `revoke --name <name> [--apply] [--remove-ca]`: mark the name revoked for
+  good, remove every entry for `user/<name>` from both allowlists (repeated
+  copies and spellings with extra leading or trailing slashes included) and
+  every workload grant rule whose `publisher_principal` or
+  `caller_principal` is `spiffe://execution.internal/user/<name>` or a path
+  below it, and restart both services. `--remove-ca` also retires the CA and
+  removes it from each client CA file that holds it, then the `user` binding
+  of each service whose file no longer holds it; it is refused while any
+  other name is active or any other `user/` entry remains. Once the CA is
+  retired, every `revoke` finishes that removal from wherever an earlier run
+  stopped or failed.
+
+Caller modes run as the caller (refused as root), on the machine that will
+call AGS and ES, and support the Mac's `/usr/bin/python3` (3.9) and its
+LibreSSL `openssl`:
+
+- `request --name <name> [--renew]`: generate the caller's RSA-3072 key and a
+  CSR with subject `CN=<name>` in
+  `~/.config/execution-substrate/callers/<name>/` (directory `0700`, key
+  `0600`). `--renew` puts a new key and CSR in `pending/` next to the
+  current ones.
+- `install --name <name> --cert <file> [--server-ca <file>]`: install the
+  issued certificate after checking that it carries exactly the expected URI
+  SAN and the client-auth usage and matches the local key (a match with
+  `pending/` promotes the renewal key; the old key and certificate move to
+  `previous/`). `--server-ca` stores the public AGS/ES server CA bundle for
+  `check`; every certificate in it must be a CA.
+- `check --name <name> [--url https://<host>:<port> [--service es|ags]]`:
+  check the local files, and with `--url` call the service over mTLS,
+  verifying that the server certificate is for that host. For ES
+  it calls the read-only `GET /v1/executions:contract`. For AGS it sends
+  `POST /v1/artifacts:publish` with an empty body: AGS authenticates and
+  authorizes the caller first and then refuses the empty body with `400
+  invalid_request` before its publish service runs, so the check reaches the
+  authorization decision without publishing anything. The tests pin that
+  order against the real AGS handler.
+
+Only the CSR and public certificates cross machines. The caller's private key
+never leaves the caller's machine and is never printed.
+
+### User CA, custody and leaf profile
+
+The user CA is a separate CA, not the external client CA of the
+`.docs/system_overview/remote_alpha_external_tls_one_time_incident_contract.md`
+family. Profile: RSA-3072, SHA-256, subject `O=Execution Substrate,
+CN=Execution Substrate Remote Alpha User CA`, critical `CA:TRUE, pathlen:0`,
+critical `keyCertSign, cRLSign`, EKU `clientAuth` only, a critical name
+constraint permitting only URIs in `execution.internal`, 400 days. `init-ca`
+and `allow` refuse when either service's
+`security.bootstrap_issuer_common_name` equals the user CA's Common Name.
+
+The user CA key can sign a certificate for any identity in
+`execution.internal`, the operator's and the Control Plane's included: a URI
+name constraint limits only the host of the URI, so it holds the CA to the
+trust domain but not to `user/`. What holds it to `user/` is the namespace
+binding that `allow` writes. With the binding in force, AGS and ES refuse
+with `401` a caller whose chain ends at the user CA unless its path is in
+`user/`, and a `user/` path whose chain ends at any other CA; a leaked user
+CA key can then pass as any `user/<name>` that is allowed, and as no other
+identity. Without it, which is the state of a client CA file that holds the
+user CA with no binding beside it, or of an AGS or ES build older than the
+binding, the user CA key is as strong as the operator's certificate. No step
+of `allow` or `revoke` leaves that state on disk, even when the run is killed
+between two file writes: `allow` writes the binding before it adds the user
+CA to a client CA file; `revoke --remove-ca` removes the user CA from a
+client CA file before it removes that service's binding, and keeps the
+binding when the file cannot be written; and the rollback of a failed `allow`
+keeps a service's config, binding included, while its client CA file may
+still hold the user CA. An AGS or ES build without the binding refuses the
+unknown field at startup, so `allow` fails and rolls back on it (redeploy AGS
+and ES from `trunk_dev` first). `status` checks each service on its own and
+reports a client CA file that holds the user CA while that service's config
+does not bind `user` to it alone, and `revoke` does not end `ok` in that
+state.
+
+Custody: the CA key stays on the box, root-only and without a passphrase, in
+`/etc/execution-substrate/user-ca/` (directory `root:root 0700`, key `0600`).
+Root on the box can already read every service key there, so a passphrase
+would add a secret to keep without protecting against anyone who can reach
+the file. The CA key never leaves the box. Guard every copy of it (a backup,
+a disk image) like the operator's key: until `revoke --remove-ca`, whoever
+holds one can pass as any allowed user name, and as the operator wherever the
+binding is not in force. The recovery runbook's host archives in
+`/var/backups/execution-substrate-remote-alpha/` are such copies: each holds
+all of `/etc/execution-substrate`, the user CA key and the registry included.
+
+Leaves: critical `CA:FALSE`, critical `digitalSignature` only, EKU
+`clientAuth` only, exactly one SAN, the URI
+`spiffe://execution.internal/user/<name>`, subject `CN=<name>`, subject and
+authority key identifiers, a random 127-bit serial (126 random bits, top bit
+set), and 90 days that may not outlast the CA. `issue` copies no CSR
+extension, requires the CSR subject to be exactly `CN=<name>` and its
+self-signature to verify, accepts RSA keys of 3072 to 8192 bits or EC
+P-256/P-384 keys, each only in its one canonical encoding (EC keys as
+uncompressed points, the only form Go reads), refuses a key that the CA, a
+retired CA or any earlier issued certificate already uses, and checks every field of the signed leaf,
+its key included, before it records or writes it. A malformed CSR is
+refused, never a crash. Names are 1 to 32 characters of `a-z`, `0-9` and
+`-`, starting with a letter and not ending with `-`.
+
+The registry `/etc/execution-substrate/user-ca/registry.json` records the
+current CA, every retired one, each name's state and every certificate issued
+for it (serial, SHA-256 of the certificate and of its public key, validity).
+A revoked name is never issued or allowed again, under any CA. Each issued
+certificate is also kept in `issued/`; if `issue` cannot write `--out`, the
+certificate is already recorded and the message names its file there.
+
+`revoke --remove-ca` retires the CA: `issue` and `allow` refuse a retired
+CA, and `init-ca --replace` makes a new one. The replacement keeps the old
+certificate in `retired/<sha256>.pem` and deletes the old key; it builds the
+new CA in a staging directory, puts it in place whole as `next/`, names it in
+the registry, and then moves it into place, so a stop at any point leaves
+either the old CA in force (the next `init-ca --replace` discards `next/` or
+the staging directory) or the new one named (the next `init-ca --replace
+--apply` finishes the move, also when both files have moved and only the
+empty `next/` is left), and every other mode refuses until it is finished.
+
+### Trust installation
+
+AGS and ES each load the file named by their `tls.client_ca_file` once, at
+startup. On the box these are
+`/etc/execution-substrate/tls/external-client-auth-ca.pem` and
+`/etc/execution-substrate/es-tls/server-client-ca.pem`, which the recovery
+runbook keeps byte-identical. `allow` appends the user CA certificate to the
+end of both files and keeps them identical; it refuses unless both services
+point at exactly those files, the two files are identical before the change
+or differ only by the user CA at the end of one (an `allow` stopped between
+its two client CA file writes, which the next `allow` finishes), every block
+in them is a certificate, and the user CA is either absent or
+present exactly once as the final block. The external client CA stays first,
+so tools that read only the first certificate of these files (expiry checks
+and `openssl x509`) still see it.
+
+`allow` also refuses, and `status` reports, a certificate in those files
+that carries the user CA's Common Name but is not the current user CA, or
+that is a retired user CA: it would stay trusted with nothing recording it.
+`allow` refuses when any AGS, ES, ARS or EGS config names either file
+anywhere but AGS's and ES's own `tls.client_ca_file`, by path or as the same
+file under another name, because the user CA would then be trusted there
+too. `allow` refuses a binding in either service that would conflict with
+`user` bound to the user CA. `allow` and `revoke` refuse a service file that
+carries an extended attribute other than a `security.` label (an ACL
+included), since replacing the file would drop it.
+
+Appending to the existing files, instead of pointing the services at a new
+bundle file, keeps a stale bundle from ever breaking operator or Control
+Plane access: a recovery reissue that does not know about the user CA can
+only drop the user CA, which locks out user callers and nobody else.
+
+`allow` refuses when an allowlist entry other than `user/<name>` already
+authorizes `user/<name>`, because revoking the name could not then take
+effect. `revoke` checks the same after removing the name's entries. The
+check uses the broader matching rule of the AGS and ES builds before ES PR
+#38, which also lets a bare `user` or `user/` authorize `user/<name>`;
+builds since then refuse such an entry at startup (`internal/callerallowlist`),
+but the box's AGS may be older. Refusing by the broader rule refuses every
+covering entry under either build, and `status` and `--remove-ca` look for
+`user/` entries by the same rule.
+
+### Applying, rollback and evidence
+
+Every box mode but `status` takes an exclusive lock
+(`/run/execution-substrate-remote-alpha-user-identity.lock`). It refuses a
+lock path that is not a regular file the running user owns, and a lock file
+that gives its group or other accounts any access (an ACL entry for another
+account shows in the group bits and counts): `flock` needs only a
+descriptor open for reading, so an account that could open the file could
+hold the lock and keep every tool that takes it out. It decides this before
+it takes the lock, so a loose file another process holds is refused for its
+mode. Each tool that takes this lock makes a missing lock file `0600`. While
+another run holds the lock, the refusal of each tool names another run of
+that tool, every other tool that takes it and a locked shell from step 6 of
+the user identity runbook, and points to `fuser -v` to find the holder. `allow` and `revoke` copy the four files
+they may change into
+`/etc/execution-substrate/user-ca/backups/<time>-<mode>-<name>/`, write each
+new file through a same-directory temporary file and a rename with the old
+owner, group and mode, and edit only the allowlist array, the namespace
+binding and the grant rules in each JSON file: every other byte is kept, the
+edited document must equal the old one with only that change, and duplicate
+or case-variant JSON keys are refused. They then restart `ags.service` and
+`es.service` in that order and require each to be active with a stable main
+process.
+
+`allow` is one change: any failure, or a stop signal (`SIGHUP`, `SIGINT`,
+`SIGTERM`), restores the exact previous bytes, restarts the services this run
+restarted, reads the files back, and reports the result. A signal that
+arrives during that rollback is held until it ends. `allow` saves the
+registry after both services are back, inside the same change: if the
+registry cannot be saved, the service files go back too.
+
+`revoke` is forward-only. Before any service file changes, it saves in the
+registry that the name is revoked, that the CA is retired (with
+`--remove-ca`), and which services it still has to restart. A failure or a
+stop after that keeps every removal already written, so a service that
+starts later starts without the name; nothing is put back. A stop signal
+that arrives while `revoke` writes the files is held until the writes end and
+then stops it before the restarts. `revoke` needs no CA key: a CA key file
+whose owner or mode has drifted, or that is gone, is reported as `attention`,
+not a reason to stop. `status` reports such a key as a check of its own and
+still checks each service, and `init-ca --replace`, which never reads the old
+key, replaces it. A plain `revoke` writes no client CA file, so one it cannot
+read in the user CA's shape (another CA after the user CA, say) does not stop
+it either: it ends `attention` and says to look at that file; `--remove-ca`
+must cut the file and still refuses. What can still refuse a revocation (a service file with an ACL or a
+`user.` attribute, a directory writable by group or others, an unreadable
+registry or CA certificate, an unfinished `init-ca --replace`) is listed in
+the runbook, with the steps to revoke by hand. The report says
+what did not come back and to run `revoke` again; `status` lists the
+services still to restart; `allow` and `init-ca --replace` refuse while any
+revocation is unfinished; and the next `revoke` of that name restarts what is
+left and clears the record. A revocation cannot be undone; a caller who
+needs access again gets a new name. The backups hold `ags.json`, which
+carries the AGS signer key, so they stay root-only (`0600` files in `0700`
+directories), and the report prints digests of the client CA files but never
+of the configs.
+
+### Revocation and its limits
+
+ES has no certificate revocation list. Revoking a name removes its allowlist
+entries, so AGS and ES answer its API calls with `403`, while its
+certificates stay cryptographically valid until they expire. While the user
+CA stays installed, those certificates still complete the TLS handshake, and
+`GET /health`, which asks for no allowlist entry, stays readable with them
+until they expire or `revoke --remove-ca` removes the CA. One certificate
+cannot be revoked alone: revoke the name and issue a new name. `revoke` does
+not stop or list the runs the caller already submitted (there is no
+per-caller run ownership); cancel any that must not finish. A compromised
+user CA key means revoking every name, `revoke --remove-ca`, deleting the
+recovery archives made before it (they hold the old CA key and the old trust
+state), and `init-ca --replace` before the next name.
+
+User certificates are not SPIRE-issued, like the operator and Control Plane
+certificates. ES accepts them because their issuer Common Name is not the
+bootstrap issuer; the `403` text that names SPIRE for bootstrap callers is
+unchanged by this slice.
+
+### Recovery runbook interaction
+
+The Archived-Runbooks Remote Alpha Linux Recovery runbook must accept
+`user/<name>` allowlist entries and the `user` namespace binding in its
+topology check. When it reissues the external client CA, it keeps the user
+CA trust state and never creates it: it carries the user CA over only when
+both client CA files being replaced end with that exact certificate
+(`/etc/execution-substrate/user-ca/ca-cert.pem`), and otherwise installs the
+new external client CA alone. That the file exists is not enough: `init-ca`
+creates it before any `allow`, and `revoke --remove-ca` keeps it, because the
+registry beside it is what keeps revoked names revoked. Until the runbook
+does this, its topology check refuses a box with user identities, and an
+external reissue drops user access (and only user access). The reissue holds
+the helper's lock from just before it installs until AGS and ES are back, and
+first checks again that `ags.json` and both client CA files are as it staged
+them, so a `revoke` between its staging and its install is never half undone.
+Its saved rollback commands leave `/etc/execution-substrate/user-ca` out, so a
+rollback cannot undo a revocation in the registry or bring back a deleted CA
+key. The service files it puts back may still allow a name revoked since, or
+trust a user CA removed or replaced since, with the `user` binding the archive
+holds beside it; `status` reports each. The owner runs `revoke` again for each
+name it lists, which also finishes removing a retired user CA, and removes an
+older user CA that `init-ca --replace` replaced by hand, as the user identity
+runbook says.
+
+### ES upgrade rollback interaction
+
+The ES upgrade (`scripts/remote_alpha_upgrade_es.sh`) backs up `es.json` but
+not ES's client CA file, so its `rollback` after `allow` would put back an
+`es.json` without the `user` binding beside a client CA file that still holds
+the user CA: ES would then accept a certificate for `operator/local` signed
+with the user CA key. Its `rollback` and `restore` refuse that, the same for
+`ags.json`, and a backup that would put back an allowlist entry under `user/`
+or another bound namespace that the config no longer lists (a revoked name),
+before any service stops, and change nothing. They also refuse a backup that
+holds a client CA file `es.json` or `ags.json` names, now or in the backup
+(matched by path, by file and by directory entry), and a backup or current
+config that Go's JSON decoder could read otherwise than the check does (a
+repeated key, a key that is not lower-case ASCII, such as `ſecurity`, which
+Go reads as `security`, or bytes that are not UTF-8), that is nested too
+deeply for the check to read, or whose `tls.client_ca_file` is not a clean
+absolute path (ES reads a relative one from its own working directory). A
+current config the check cannot read, one that is not JSON at all included,
+blocks `rollback` and `restore` until it is fixed by hand; a missing one
+reads as empty. `apply`, `rollback` and `restore` hold the helper's lock
+(`/run/execution-substrate-remote-alpha-user-identity.lock`) from their
+first read of these files to their last write, so no `allow` or `revoke`
+lands in between; while a run of the helper holds it, they refuse and change
+nothing, and they refuse a lock file the helper refuses (one that is not a
+regular file root owns, or that gives its group or other accounts any
+access). To roll an ES upgrade back on a box with user identities, revoke
+every name, run `revoke --remove-ca`, then roll back; revoked names stay
+revoked, so the identities come back later under new names. A rollback
+restores an older ES build, which refuses the binding at its start, so
+`allow` cannot repair this state on it.
+
+### Signing key rotation interaction
+
+The signing key rotation (`scripts/remote_alpha_rotate_signing_keys.sh`,
+section "Remote Signing Key Rotation") writes `ags.json` and `es.json`
+too. It changes only their signer and verification keys and grant rules'
+signer key IDs, so the `user` binding and the `user/` allowlist entries come
+through it unchanged. Its `apply` and `rollback` hold the helper's lock for
+their whole run, from before their first read of a config, so no `allow` or
+`revoke` lands between the rotation's read and write of a config and no
+rollback of either puts back a config the other wrote. While a run of the
+helper holds the lock they refuse and change nothing, and the helper refuses
+while they run. A rotation's `rollback` puts its backup back only over the
+configs that rotation wrote or replaced, so it refuses after an `allow` or a
+`revoke`: roll a rotation back before changing user identities.
+
+### AGS upgrade interaction
+
+The AGS upgrade (`scripts/remote_alpha_upgrade_ags.sh`, section "Remote AGS
+Upgrade") is how the box gets an AGS that has the binding `allow` writes. It
+writes `ags.json` too, but changes only the allowlist entry `operator`,
+which AGS builds since ES PR #38 refuse, to `operator/local`, so the `user`
+binding and the `user/` allowlist entries come through it unchanged. Its
+`apply` and `rollback` hold the helper's lock for their whole run, from
+before their first read of `ags.json`, and refuse while another run holds
+it; the helper refuses while they run. Its `rollback` puts its backup back
+only over the `ags.json` and AGS binary that upgrade wrote or replaced, so
+it refuses after an `allow` or a `revoke`: the older AGS it would bring
+back refuses the binding at its start. Roll an AGS upgrade back before
+changing user identities.
+
+### Network grants for user callers
+
+ES gives a run that asks for network access only through an owner rule in
+`admission_policy.workload_grants` that names both the run's publisher
+(`publisher_principal`, the AGS caller that published the artifact) and the
+ES caller that submits it (`caller_principal`, as ES authenticated it over
+mTLS), and refuses other such runs with `403 network_access_not_granted`
+(`.docs/execution_lifecycle/contracts.md`, section 5B). The Remote Alpha ES
+upgrade writes rules for the box's other callers and none for a `user/`
+name, and `allow` writes none, so a `user/<name>` caller has no network
+access until the box owner adds a rule naming it. `allow`'s plan says so
+and names that step. Runs that do not ask for network access are not
+affected.
+
+The box owner adds the rule by hand, in `/etc/execution-substrate/es.json`,
+after `allow` has applied, because ES refuses at startup a rule whose caller
+its allowlist does not admit. Holding the helper's lock with `flock`, so
+that no tool that writes `es.json` runs meanwhile (under `umask 077`, so a
+lock file `flock` makes after a boot is `0600` too, and with `-o`, so the
+lock ends with the shell it opens), the owner appends to
+`admission_policy.workload_grants.rules` a rule with
+`spiffe://execution.internal/user/<name>` as both `publisher_principal` and
+`caller_principal`, the file's `verification.provenance.key_id` as
+`signer_key_id`, `artifact_type` `static-script`, `runtime_profile`
+`static-script/default` and `egress_lane` `unrestricted`, and restarts
+`es.service`. Step 6 of the runbook has the exact rule and the steps. The
+lane `unrestricted` is the containers' bridge network under the box's host
+firewall. ES matches the rule against the caller's own certificate, so it
+gives no network to another name or to a path below `user/<name>`.
+
+ES refuses at startup a rule whose caller the allowlist does not admit, so
+`revoke` removes every rule naming the identity as publisher or caller in
+the same write that removes its allowlist entry, and `status` reports any
+rule that names a `user/` identity that is not active. The signing key
+rotation moves every rule's `signer_key_id`, a user's included, to AGS's
+new key ID.
+
+### Not claimed
+
+This slice adds no per-caller run ownership, quotas, run listing, CRL, OCSP,
+CA renewal in place (`init-ca --replace` needs every name revoked first),
+reload without restart, or user role beyond the existing allowlists: a
+`user/<name>` caller can do everything the AGS and ES allowlists permit any
+allowed caller to do. The operator's step-by-step procedure is
+`.runbooks/system/Governed Execution ES Remote Alpha User Identity.md`.
+
 ## Direct Remote Requirements
 
 AGS and ES must be reachable from the Mac over the direct remote HTTPS/mTLS boundary.
@@ -5967,7 +6376,15 @@ The required operator flow for this binary-deployment surface is:
    `es_config_check`, `ags_config_check` or `egs_config_check`, and apply
    then installs nothing and restarts nothing. On the box this puts the
    signing key rotation ("Remote Signing Key Rotation") before a binary
-   deployment from a tree that refuses the published keys. The checks are
+   deployment from a tree that refuses the published keys. It also stops a
+   deployment on an `egs.json` whose `revoked_artifacts` holds a digest in
+   any spelling but `sha256:` and 64 lower-case hex characters
+   (`.docs/system_overview/configuration.md`, EGS), naming the entry: the
+   deployment replaces ES and not EGS, so an older EGS that accepted the
+   entry would keep serving it, the new ES would refuse that trust model and
+   not start, and nothing would put the old ES back.
+   `scripts/remote_alpha_deploy_es_binaries_revoked_digest_test.go` runs the
+   deployment with the real `egsconfigcheck` to hold this. The checks are
    worth something only if `es.service` starts that binary with that
    `es.json`, so `es_service_posture` is a blocker unless the unit has
    exactly one `ExecStart`, whose program (systemd's `path=` in
@@ -6895,15 +7312,25 @@ agent's server address; with `trust_bundle_path` it refuses a server whose
 certificate does not chain to the bundle. With cached agent data, the
 bundle file is not read at all.
 
+The bundle file is a copy of the server's CA certificates, and the server
+replaces its CA on a schedule: it prepares the next CA at half of the
+current CA's life and makes it active at about five sixths. With the
+host's `ca_ttl = "168h"` a new CA appears every 84 hours and is used 56
+hours later, so a copy taken once lacks the CA a fresh bootstrap must
+trust within days (on 2026-11-27 the host's copy, taken on 2026-11-24,
+lacked the prepared CA and still held an expired one). The helper keeps
+the copy current with a timer.
+
 Operator interface (run as root on the host):
 
 - `sudo scripts/remote_alpha_spire_agent.sh status`
 - `sudo scripts/remote_alpha_spire_agent.sh pin` and `sudo scripts/remote_alpha_spire_agent.sh pin --apply`
 - `sudo scripts/remote_alpha_spire_agent.sh recover` and `sudo scripts/remote_alpha_spire_agent.sh recover --apply`, optionally with `--evict-old-agent`
+- `sudo scripts/remote_alpha_spire_agent.sh refresh` and `sudo scripts/remote_alpha_spire_agent.sh refresh --apply`
 - `--json` prints the report as JSON with schema `execution-substrate.remote-alpha.spire-agent.v1`
 
-Without `--apply`, `pin` and `recover` run every check and print their plan,
-and change nothing. The wrapper runs the Python core with `python3 -I -B`.
+Without `--apply`, `pin`, `recover` and `refresh` run every check and print
+their plan, and change nothing. The wrapper runs the Python core with `python3 -I -B`.
 Every path, account, unit and command the helper uses is fixed in its
 `Layout`; it reads no environment variable and accepts no path option. Exit
 status: 0 for success, a plan, or a status with nothing to act on; 1 for a
@@ -6921,11 +7348,36 @@ counts as pinned only when `spire-agent validate` accepts it both plain and
 with `-trustBundle /etc/spire/agent/bootstrap-bundle.pem`, so SPIRE's own
 parser confirms that it reads a trust bundle and no `insecure_bootstrap`);
 whether
-`/etc/spire/agent/bootstrap-bundle.pem` matches the server's current bundle;
+`/etc/spire/agent/bootstrap-bundle.pem` matches the server's current bundle,
+and if not, whether that matters: a file that lacks an unexpired server CA
+issued more than 12 hours ago, or holds an unexpired CA the server no longer
+publishes, is attention; one that lacks only a CA issued in the last 12
+hours is info (the timer's next run adds it); one that differs only in
+expired CAs is ok; a file larger than 1 MiB or not a PEM bundle is
+attention; on a pinned host, whether the bundle refresh timer is
+installed as `pin` installs it (the helper copy and both unit files present
+with `pin`'s bytes, owner `root` and mode `0644`; `/usr/local`,
+`/usr/local/libexec` and `/usr/local/libexec/execution-substrate` owned by
+`root` and writable by no one else; systemd loading each unit from its file
+in `/etc/systemd/system`, with no drop-in and nothing changed on disk since
+it last loaded them, as `systemctl show` reports `LoadState`,
+`FragmentPath`, `DropInPaths` and `NeedDaemonReload`, so a masked unit or
+one that systemd refuses for a bad setting is attention; systemd 255 shows
+a drop-in added since its last `daemon-reload` only after the next one; the
+timer enabled and active; for any of these `status` runs `pin`'s own
+checks in step 5 below: where they would refuse, it names that refusal as a
+fix by hand before `pin --apply`; where `pin` would change nothing for the
+timer (its files in place, no reload pending, the timer enabled and active,
+yet systemd reports a unit as, for example, `bad-setting` or `error`), it
+asks for a hand check with `systemctl status` instead; otherwise it suggests
+`pin --apply`) and
+whether its last run succeeded (attention otherwise);
 whether every SPIRE runtime directory (`/run/spire`, `/run/spire/server`,
 `/run/spire/server/private`, `/run/spire/sockets`) is recreated at boot by a
 tmpfiles.d rule (as `systemd-tmpfiles --cat-config` merges them) or by a
-unit's `RuntimeDirectory=`; and `spire-agent healthcheck`.
+unit's `RuntimeDirectory=`; and `spire-agent healthcheck`. The agent's
+SVID, the server bundle and the bundle file are parsed in the SPIRE data
+check described below, never by root.
 
 `pin --apply` requires an active server, an active and healthy agent with a
 valid SVID and an unbanned server record. In this order it:
@@ -6934,12 +7386,13 @@ valid SVID and an unbanned server record. In this order it:
    that only holds TCP 127.0.0.1:8081 cannot answer. The socket must be
    `spire:spire 0600`, and every directory from its own up to `/run` must be
    writable only by root or `spire` (group-writable only for a `spire` group
-   with no other member, listed or by primary group). Every certificate must
-   be a CA certificate whose only URI SAN is the trust domain, at least one
-   must be unexpired, and nothing but CERTIFICATE blocks may appear. It
-   writes the bundle atomically to `/etc/spire/agent/bootstrap-bundle.pem`,
+   with no other member, listed or by primary group). The SPIRE data check
+   reads and checks the bundle: every certificate must be a CA certificate
+   whose only URI SAN is the trust domain, at least one must be unexpired,
+   and nothing but CERTIFICATE blocks may appear. Root writes the PEM text
+   the check returns atomically to `/etc/spire/agent/bootstrap-bundle.pem`,
    `root:root 0644`, unless the file already holds exactly those
-   certificates.
+   certificates, and reads the file back to compare its bytes.
 2. If some runtime directory has no boot-time rule, writes
    `/etc/tmpfiles.d/spire.conf` with one `d` line per missing directory,
    copying its current owner and mode, after the host's own
@@ -6967,8 +7420,123 @@ valid SVID and an unbanned server record. In this order it:
    `spiffe://execution.internal/workload` served to root, and `es.service`
    active again. On a failure it restores the original `agent.conf`,
    restarts again and reports a failure.
+5. Installs the bundle refresh timer, unless it is already installed as
+   described here. It copies its own file, which must be owned by `root`
+   and writable by no one else, to
+   `/usr/local/libexec/execution-substrate/remote_alpha_spire_agent.py`
+   (`root:root 0644`; it creates `/usr/local/libexec` and
+   `/usr/local/libexec/execution-substrate` as `root:root 0755` if they
+   are missing, and refuses either, or `/usr/local`, when it exists with
+   another owner or is writable by group or others). It writes
+   `execution-substrate-spire-bundle-refresh.service` and
+   `execution-substrate-spire-bundle-refresh.timer` in `/etc/systemd/system`
+   (`root:root 0644`), each starting with a marker line; a file of that name
+   without the marker, a drop-in for either unit, or a unit of that name
+   that systemd loads from another directory is refused for a hand check. It
+   then runs `systemctl daemon-reload` and `systemctl enable --now
+   execution-substrate-spire-bundle-refresh.timer`, and requires both units
+   loaded from their files with no drop-in and the timer enabled and active.
+   The service is a oneshot that runs `/usr/bin/python3 -I -B -S
+   /usr/local/libexec/execution-substrate/remote_alpha_spire_agent.py
+   refresh --apply` as root (`-S`: no site directory, so no `.pth` file runs
+   in the unattended run) with `TimeoutStartSec=5min`. Its sandbox:
+   `ProtectSystem=strict` with write access only to `/etc/spire/agent` and
+   to the helper's lock directory
+   `/run/execution-substrate-remote-alpha-spire-agent`, which the unit names
+   as `RuntimeDirectory=` (`RuntimeDirectoryMode=0700`,
+   `RuntimeDirectoryPreserve=yes`); `ReadOnlyPaths=/run`, so the rest of
+   `/run`, including `/run/systemd`, is read-only (on systemd 255,
+   `ProtectSystem=strict` alone leaves `/run` writable once
+   `ProtectKernelTunables=` or `ProtectControlGroups=` is set);
+   `ProtectHome=yes`, `PrivateTmp=yes`,
+   `PrivateDevices=yes`, `NoNewPrivileges=yes`;
+   `CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_READ_SEARCH` (what
+   `setpriv` needs to run commands as `spire`, and what root needs to reach
+   the admin socket inside `spire`'s `0700` directory);
+   `RestrictAddressFamilies=AF_UNIX`, `RestrictNamespaces=yes`,
+   `RestrictSUIDSGID=yes`, `RestrictRealtime=yes`, `LockPersonality=yes`,
+   `MemoryDenyWriteExecute=yes`, `ProtectKernelTunables=yes`,
+   `ProtectKernelModules=yes`, `ProtectControlGroups=yes`, and
+   `SystemCallFilter=@system-service` with `SystemCallErrorNumber=EPERM`.
+   The sandbox stops the run's own processes from writing outside
+   `/etc/spire/agent` and the lock directory, from using capabilities
+   beyond those three, sockets other than UNIX ones, and system calls
+   outside `@system-service`. It does not confine root: a root process in
+   the unit can still ask systemd over D-Bus (`/run/systemd/private`, the
+   system bus; connecting to a socket is not a write, and the helper's own
+   `systemctl` calls need them) to start a command outside the sandbox,
+   connect to any UNIX socket that root owns, and read any file
+   (`CAP_DAC_READ_SEARCH`). What keeps a flaw in parsing SPIRE's data from
+   root is that root parses none of it (the SPIRE data check, below).
+   The timer, `OnCalendar=*-*-* 00/6:00:00`
+   with `RandomizedDelaySec=15min` and `Persistent=true`, runs it every 6
+   hours and once after a boot that missed a run. On a failure `pin` puts
+   each of these files and directories back as it was, disables the timer
+   if it was not enabled before, and reports a failure that names the pin
+   steps already done, which stay. Run the service once by hand after a
+   first install (`systemctl start
+   execution-substrate-spire-bundle-refresh.service`) to prove it on the
+   host; `status` then shows its result.
 
 A second `pin --apply` changes nothing. `pin` never needs a join token.
+
+`refresh --apply` is what the timer runs. It requires an active server with
+the admin socket checks of `pin`, and an `agent.conf` that is pinned to
+`/etc/spire/agent/bootstrap-bundle.pem` and confirmed by `spire-agent
+validate` as for `status`; it refuses an `insecure_bootstrap` or
+unrecognized `agent.conf` (that is `pin`'s job). It does not need a healthy
+agent. It reads the server bundle as `pin` step 1 does and, only when the
+file does not already hold exactly those certificates, writes it atomically
+as `root:root 0644`; a file that is larger than 1 MiB or not a PEM bundle
+is replaced too, while a symlink or other non-regular file is refused. It
+edits no config, unit or boot rule and restarts nothing, since SPIRE reads
+the file only at a fresh bootstrap. A run that
+another run of the helper holds the lock for is refused, and the timer's
+next run tries again.
+
+The SPIRE data check: everything SPIRE produces that the helper parses as
+certificates (the server bundle, the bundle file it was copied into, the
+agent's SVID in `agent-data.json`) is parsed in a separate process that
+root starts as `spire` with `setpriv` (`/usr/bin/python3 -I -B -S -c`,
+with the helper's own code and the request on stdin). That process runs
+`spire-server bundle show` and every `openssl x509` itself, refuses to run
+as any account other than `spire`, and has 120 s to answer. A flaw in
+`openssl` or in the PEM parsing therefore gives no more than the `spire`
+account already has, and `spire` already decides what the server bundle
+is. Root reads only the files' bytes and the check's JSON reply; it passes
+`agent-data.json`, which lies in a directory `spire` owns, to the check
+only when `spire` owns the opened file (and it has a single link), so root
+never passes on a file `spire` cannot already read: no link, unlink or
+rename changes the owner of the file root opened. It accepts a reply only
+in the exact shapes the check produces (every key, type, state and length
+checked; the PEM text only base64, `=`, `-`, space and newline characters,
+1 byte to 1 MiB; at most 16 certificates; an agent ID under
+`spiffe://execution.internal/spire/agent/`; an SVID expiry from 0 to the
+end of the year 9999), and writes the PEM text as opaque bytes. Root still
+decodes JSON from SPIRE with Python's decoder: the check's reply, and in
+`pin`, `recover` and `status` the output of `spire-server agent list`,
+`entry show` and `token generate`. A wrong shape, an SVID expiry in `agent
+list` that is not a whole number of seconds from 0 to the end of the year
+9999, an entry ID that is not 1 to 255 printable ASCII characters without
+spaces, or nesting too deep for the decoder is a command error, never a
+crash. The text report shows a backslash and every character other than
+printable ASCII in what it quotes as an escape (`\n`, `\x1b`, `\u2028`),
+so quoted text cannot add a line or reach the terminal as a control
+sequence. In `pin --apply` and `recover --apply` root also runs SPIRE's
+own client, `spire-agent api fetch x509`, to see the agent serve
+`spiffe://execution.internal/workload`; it runs as root because that
+workload's registration entry selects `unix:uid:0` and `unix:gid:0`, and
+the helper only matches the `SPIFFE ID:` lines of the client's text.
+
+Every mode bounds what it reads from a command: a command that prints more
+than 4 MiB on stdout or stderr is stopped and the run fails, and so is one
+that runs past its time limit. The server bundle is bounded before any
+certificate is parsed or written: `bundle show` output over 1 MiB, more
+than 16 certificates, or a PEM file over 1 MiB is refused. The helper's
+lock is
+`/run/execution-substrate-remote-alpha-spire-agent/lock`; a run creates the
+directory as `root 0700` when it is missing and refuses one that is not
+root's directory or that others can write.
 
 `recover --apply` runs only when the server is active and the agent's own
 SVID has expired or the agent never attested; it refuses a valid SVID, an
@@ -7029,16 +7597,23 @@ Operator rule: If the box or `spire-server.service` has been off for more
 than a day, run `sudo scripts/remote_alpha_spire_agent.sh status` before
 expecting ES to work, and `sudo scripts/remote_alpha_spire_agent.sh recover --apply`
 when it reports an expired agent SVID. `recover` is never automatic.
+`recover` pins `agent.conf` but leaves the refresh timer to `pin`: on a host
+without the timer, `status` asks for `pin --apply` after a `recover`.
 
 Evidence: the repository tests drive the helper against real SPIRE 1.14.4
 binaries (the pinned release in `scripts/internal/spire_release.sha256`)
 with the host's server, agent and registration shape and short SVID
 lifetimes. They include a fresh bootstrap with the pinned `agent.conf`
 refusing an impostor server on the real server's port, while the same
-bootstrap with the original `agent.conf` attests to it. systemd and
-`setpriv` are replaced by test fakes there, so `Requires=` propagation,
-privilege dropping and boot-time directory creation are proved only by a
-run on the host.
+bootstrap with the original `agent.conf` attests to it, and a server that
+prepares a new CA (`spire-server localauthority x509 prepare`), which
+`status` reports and the refresh service's run copies into the file. Other
+tests check that root's process refuses to parse certificates, that every
+`openssl` run comes from the SPIRE data check, and that root refuses every
+reply outside the check's shapes and writes nothing. systemd
+and `setpriv` are replaced by test fakes there, so `Requires=` propagation,
+privilege dropping, boot-time directory creation and the refresh units'
+sandbox and schedule are proved only by a run on the host.
 
 Not covered (long-term work owned elsewhere): a node attestor that can
 re-attest so that expiry heals itself, expiry alerting from the Maintenance
@@ -7321,13 +7896,22 @@ Scripts:
 Operator interface:
 
 - `scripts/remote_alpha_upgrade_es.sh build --out <dir> --commit <sha>`,
-  unprivileged, in a fresh clone checked out at `<sha>`. It requires Go
-  `go1.26.5` (`/usr/local/go/bin/go` by default; `--go` names another), a
-  clean checkout and an output folder outside it. It builds `es`,
-  `es-runtime-support` and `esconfigcheck` for linux/amd64 with
-  `CGO_ENABLED=0`, `GOTOOLCHAIN=local`, `-mod=readonly` and
-  `-buildvcs=true`, checks that each binary's build info names `<sha>` with
-  `vcs.modified=false`, and writes `provenance.json` with their SHA-256.
+  unprivileged, from a clone whose `HEAD` is `<sha>` and whose tracked files
+  are the commit's. It requires Go `go1.26.5` (`/usr/local/go/bin/go` by
+  default; `--go` names another) and an output folder outside the clone. It
+  builds `es`, `es-runtime-support` and `esconfigcheck` with `go build
+  -trimpath -buildvcs=true`, checks that each binary's build info names
+  `<sha>`, its package, `go1.26.5` and `vcs.modified=false` and carries
+  exactly the build's settings, and writes them, mode `0755`, and
+  `provenance.json` with their SHA-256 into the new folder. The build is
+  the AGS upgrade's hermetic build (section "Remote AGS Upgrade"), by the
+  same rules and the same code, which a test holds together: go and git
+  work only in a new build root of their own, with a new clone of the
+  commit, new Go folders and an empty `HOME`, modules come only as the
+  commit's `go.sum` pins them, and `build` judges what still comes from
+  outside the root (the go program, `GOROOT`, `/usr/bin`, `/bin`, `git`, the
+  temporary folder, the checkout's `.git` and the payload folder's place)
+  before go builds.
 - `sudo scripts/remote_alpha_upgrade_es.sh check --payload <dir> --commit <sha>`
   reads only. It prints a JSON report (schema
   `execution-substrate.remote-alpha.es-upgrade-summary.v2`) with the host's
@@ -7368,7 +7952,11 @@ deletes short-lived probe tokens. Anything else is refused, and the refusal name
 of every part: the pre-lock `nomad.hcl` (SHA-256 `5d5e106c…96b8`, ES PR
 #54's upgrade has not run), a file of unknown content, or parts that
 disagree, such as TLS material left by an `apply` that was cut off before
-its rollback.
+its rollback. That includes the box after this upgrade once a later commit
+is named: Nomad and `es.json` are `https`, but `es` and `es-runtime-support`
+are builds of the commit installed before, so `check` and `apply` refuse it
+and stop and change nothing. A later ES reaches the box through the ES
+binary deployment ("Remote ES Binary Deployment Surface").
 
 `check` refuses when:
 
@@ -7468,7 +8056,14 @@ a leader within 90 seconds at the address the restored `nomad.hcl` serves
 Nomad. It records `rolled_back`, `rolled_back_unhealthy` when the endpoints
 do not answer 200 within 60 seconds, or `rollback_failed`, with the failure.
 `rollback` does the same from a backup folder, ignoring `SIGHUP`, and exits
-1 on any of those failures. It refuses a backup of ES PR #54's upgrade
+1 on any of those failures. Before it stops anything, `rollback` (and
+`restore`) refuses a backup whose `es.json` would not bind a namespace to a
+CA that ES's client CA file holds, or the user CA to `user`, or that would
+put back a `user/` allowlist entry `es.json` no longer lists; no backup may
+hold the client CA file, so the user identity helper's binding and its CA
+must not come apart. `apply`, `rollback` and `restore` hold the helper's
+lock throughout ("ES upgrade rollback interaction" in the user identity
+section). It refuses a backup of ES PR #54's upgrade
 (schema v1), which the script at `16cbf739` restores. Output that can no
 longer be written never stops either one: a terminal that hangs up sends
 `SIGHUP`, so `apply` rolls back, while a closed output pipe alone does not,
@@ -7744,6 +8339,19 @@ temporary files alone, since they are its work in progress, and says to run
 lock too, so it never removes the backup of an `apply` that is still
 writing it. The lock ends with the process, also on a `SIGKILL`.
 
+`apply` and `rollback` also hold the user identity helper's lock
+(`/run/execution-substrate-remote-alpha-user-identity.lock`, section
+"Remote Alpha User Caller Identities") for their whole run, from before
+their first read of a config: that helper, the ES upgrade, the AGS upgrade
+and the recovery reissue write `ags.json` or `es.json` too and take the same
+lock. While
+another run holds it, `apply` and `rollback` refuse before they read a
+config or a backup, and change nothing; a second `apply` or `rollback` of
+this rotation is refused on this lock first. An `apply` that fails after it
+wrote holds the lock until its own rollback has ended. Like the helper,
+they refuse a lock file that is not a regular file root owns or that gives
+its group or other accounts any access. `check` does not take it.
+
 `rollback --backup-dir <dir>` takes only a folder directly under
 `/var/backups/execution-substrate-signing-keys`, `0700` and root's, with a
 manifest and copies that match each other, and it puts a backup back only
@@ -7767,13 +8375,17 @@ that a `SIGKILL` or a crash stops leaves the first without the second, and
 `check` and `apply` name it and the folder whose `rollback --backup-dir`
 finishes it. A rollback that ends `rollback_failed` is named the same way
 until a later rollback of that folder ends otherwise, or, once the host is
-settled by hand, the folder is moved out of the backup root. `check` reads
-that folder and the configs as a rollback would: when a config now holds
-neither the config the rotation wrote nor the one it replaced (a unit wrote
-it when the rollback restarted it, or it was edited), a rollback refuses the
-folder, and `check` and the refusal say to put the backup's copy of that
-config back by hand first; a folder a rollback cannot read is named as
-such. After each file
+settled by hand, the folder is moved out of the backup root. For a folder
+whose rotation or rollback did not finish, and for one whose last rollback
+failed, `check` reads that folder's manifest and copies, and the configs, as
+a rollback first does: when a config now holds neither the config the
+rotation wrote nor the one it replaced (a unit wrote it when the rotation or
+a rollback restarted it, or it was edited), a rollback refuses the folder,
+and `check` and the refusal say to put the backup's copy of that config back
+by hand first, the refusal naming the run that did not finish as `check`
+does (the rotation, even when a rollback of it was stopped too, or else the
+rollback), or else the rollback that failed; a folder a rollback cannot read
+is named as such, with no rollback offered. After each file
 it puts back, the rollback reads the file again and requires the backup's
 bytes.
 
@@ -7842,13 +8454,36 @@ config written again while another service does not answer), ended
 `rollback_failed` and settled by a second rollback, while a unit seen with
 other files on one read and with the host's on the next passes (the fake
 shows each process's root folder as a link under its state folder); after
-a failed rollback whose unit wrote a third content into its config,
-`check`'s advice and the second rollback's refusal both asking for the
-backup's copy by hand, and the rollback after it settling the host, and a
-damaged backup named by `check` as one a rollback cannot read; a second `apply`, a `rollback` and `check` while an `apply`
-holds the lock, and while another process holds it, `check` leaving the
-running run's backup alone; the removal of an `.incomplete-` folder refused
-while another run holds the lock; a short wait for a `check` that holds it; a backup that appears
+a failed rollback whose unit wrote a third content into its config, or
+whose configs were changed by hand after it (each of the three, and two at
+once), and after a rotation, a rotation and then a rollback of it, a first
+rollback, or a rollback after a failed one, each stopped by a `SIGKILL` as
+AGS restarts, with a third content in one config or two, `check`'s advice and
+the next rollback's refusal both naming each such config and asking for the
+backup's copy by hand, and the rollback after it settling the host; a
+damaged backup named by `check` as one a rollback cannot read after a failed
+rollback and after each of those four; `check`, and each refused rollback
+(over a changed config, of a broken backup, of one rolled back already, of a
+folder that is not a backup or not directly under the backup root, of an
+`.incomplete-` folder another account owns, when another account owns the
+backup root, or while another run holds the lock), leaving every file and
+folder under the host root, backups included, as it was (the user identity
+lock file aside, which a run makes when it is missing); a backup refused
+for not being the latest rotation's, or for a config changed after its
+rotation or after it was rolled back (a stopped rotation's backup too, once
+a rollback put it back), with both reasons given and every such config
+named; a second `apply`, a `rollback` and `check` while an `apply` holds the
+lock, and while another process holds it, `check` leaving the running run's
+backup alone; the removal of an `.incomplete-` folder refused
+while another run holds the lock; a short wait for a `check` that holds it; `apply` and `rollback`
+refused before they read a config or a backup while another process holds the user identity
+helper's lock, exclusive or shared, that lock held at each step of both from just after it is
+taken to their last record and free once they end, also while a failed `apply` rolls itself back,
+a link, a folder, a FIFO or a file its group or other accounts can open at its path refused (each
+group and other bit on its own, an ACL entry for another account, and such a file another process
+holds, each with the whole refusal), and
+the user binding and `user/` allowlist entries kept through `apply`
+(`scripts/remote_alpha_rotate_signing_keys_user_identity_lock_test.go`); a backup that appears
 between `apply`'s reading and its lock, and one whose records cannot be
 read, each named; a time limit that ends
 a command's whole process group; the health calls' TLS arguments; every
@@ -7875,6 +8510,469 @@ real ARS, EGS, AGS and ES that load the files it writes: an artifact
 published before the rotation publishes and prepares again after it, a
 record sealed with the old AGS key is refused, ES refuses an EGS still on
 its old key, and a rollback brings back the old keys and the old index.
+
+## Remote AGS Upgrade
+
+`Bounded slice rule`: moves the Remote Alpha box's AGS to a build of one
+named commit, made on the box, with a backup and an exact rollback. The user
+identity helper's `allow` writes `security.namespace_issuers` (section
+"Remote Alpha User Caller Identities"), which AGS builds older than that
+helper refuse at startup, and the box's AGS is such a build (a build of April
+2026, read-only inventory of 2026-12-04); no other tool installs AGS. AGS
+builds since ES PR #38 refuse an allowlist entry with one path segment
+(`internal/callerallowlist`), and the box's `ags.json` lists `operator`. The
+only operator identity the box issues is `operator/local`, the identity ES
+already allows and the one `healthcheck.env` uses, so the upgrade moves that
+entry to `operator/local` in the same step. The older build accepts
+`operator/local` too. The upgrade changes only the AGS binary
+(`/usr/local/lib/execution-substrate/bin/ags`) and, when it lists
+`operator`, `ags.json`; it does not change a unit file, TLS material, a
+client CA file, or another service's binary or config.
+
+Scripts:
+
+- public: `scripts/remote_alpha_upgrade_ags.sh`, which checks the clone and
+  then runs the Python core with `python3 -I -B`
+- internal: `scripts/internal/remote_alpha_upgrade_ags.py`
+
+The wrapper's checks of the clone are the signing key rotation wrapper's,
+word for word apart from the names (section "Remote Signing Key Rotation"),
+and a test holds the two together; the helper checks the whole `scripts`
+folder again. `build` runs them too, as the user who builds: a clone that
+user owns passes, and root later runs what it builds.
+
+Operator interface:
+
+- `scripts/remote_alpha_upgrade_ags.sh build --out <dir> --commit <sha>`,
+  unprivileged, on the box, from a clone whose `HEAD` is the commit and
+  whose tracked files are the commit's (its untracked and ignored files do
+  not matter, since they never reach go). It builds `./cmd/ags` and
+  `./scripts/internal/agsconfigcheck` with `go build -trimpath
+  -buildvcs=true` and the box's Go (`/usr/local/go/bin/go`; `--go` names
+  another), which must be `go1.26.5`, and writes them and `provenance.json`
+  into a new folder outside the clone (schema
+  `execution-substrate.remote-alpha.ags-upgrade-payload.v1`: the commit, the
+  Go version, `vcs_modified: false`, each file's SHA-256 and the time). Each
+  binary's own Go build info must name the commit, its package, `go1.26.5`
+  and `vcs.modified=false`, and carry exactly the build settings such a
+  build writes (below).
+- The build is hermetic by construction. go and git work only in a new
+  folder of the build's own, the build root, which `build` makes in the
+  temporary folder (`TMPDIR`, or `/tmp`) with mode `0700` and removes when it
+  ends; a root that carries an access control list is refused. In the root
+  go gets a new Go cache, module cache, `GOPATH`, `HOME` and `TMPDIR`, so no
+  cache of the caller's is used (go takes a compiled package from its cache
+  after checking only its size, and reads modules from its module cache
+  without hashing them again). git makes a new clone of the commit there:
+  `git init` with no template, so no hook, a `.git/config` that `build`
+  writes itself, and `git fetch` of the commit by its id, at depth 1, from
+  the checkout, whose pack transfer hashes every object it receives. So the
+  clone holds exactly the commit's files, whatever the checkout's objects,
+  refs, worktree, attributes and index hold. At depth 1 a shallow checkout
+  (`git clone --depth`) builds as a full one does, and to the same bytes:
+  go's VCS stamp reads only the commit itself. The modules go needs come through
+  go's own module download: `GOPROXY` is the caller's module download cache
+  (`cache/download` in the module cache that `go env` names) as a `file://`
+  proxy, then `https://proxy.golang.org`, with no `direct`, so no version
+  control program runs; and go checks every module against the commit's
+  `go.sum` (`GOFLAGS=-mod=readonly`, `GOSUMDB=off`), so that cache supplies
+  only bytes the commit pins and needs no judging. Before go builds, `build`
+  runs `go telemetry off` with go build's environment, which turns go's
+  telemetry off in the root's `HOME`: `go build` then writes no counter file
+  and starts no telemetry process (go starts that in a session of its own
+  and does not wait for it, so it could write in the root while the root is
+  removed). When `go build` fails, the refusal gives what go said without
+  its `go: downloading` lines, which a new module cache gives one of for
+  each module, so that the cause is not cut off. The binaries are built
+  into the root and checked there, and the bytes checked are the bytes
+  written into the payload folder.
+- What go and git get. `go build` gets only the root's folders, that
+  `GOPROXY`, `PATH=/usr/bin:/bin`, `GOTOOLCHAIN=local`, `CGO_ENABLED=0`,
+  `GOOS=linux`, `GOARCH=amd64`, `GOFLAGS=-mod=readonly`, `GOWORK=off`,
+  `GOENV=off`, `GOSUMDB=off`, `LC_ALL=C` and the git settings below. So no
+  `GOFLAGS`, `GOPROXY`, `GOINSECURE` or `GONOSUMDB` of the caller's shapes
+  the build, no `go.work` file in a folder above the clone does either (its
+  `godebug` and `replace` lines would change the binaries while their build
+  info still named a clean build of the commit), and no go env file does
+  (`$HOME/.config/go/env` can set `GOAMD64`, `GOEXPERIMENT`, `GOPROXY` and
+  the like). The caller's `HOME`, `GOPATH`, `GOMODCACHE` and `TMPDIR` reach
+  only `go env`, which names `GOROOT` and the module cache by them, and the
+  choice of the temporary folder. With the caller's `HOME`, go's telemetry
+  acts there for `go env`, outside the root, as for any go command of the
+  caller's: its counter files, and the upload process go starts unless the
+  caller's telemetry mode is off. Every `git` that `build` runs, and those
+  that go runs in the clone (`git status`, `git log`, `git config`,
+  `git for-each-ref` and `git cat-file`, for the VCS stamp and the main
+  module's version), get
+  `PATH=/usr/bin:/bin`, the root's empty `HOME`, `GIT_CONFIG_NOSYSTEM=1`,
+  `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_ATTR_NOSYSTEM=1`,
+  `GIT_NO_REPLACE_OBJECTS=1`, `GIT_OPTIONAL_LOCKS=0`,
+  `GIT_TERMINAL_PROMPT=0`, and `core.fsmonitor=false`,
+  `core.hooksPath=/dev/null`, `maintenance.auto=false` and `gc.auto=0` at
+  the command scope (`GIT_CONFIG_COUNT`), which no config overrides: no
+  system or user git config or attributes, `.netrc` or Go telemetry of the
+  caller's reaches them, and no hook, file system monitor or automatic
+  maintenance runs (the fetch also passes `--no-auto-gc`; git 2.47 and later
+  leave automatic maintenance running in the background, where it would
+  write in the clone while the root is removed). In the checkout no `git`
+  reads a worktree file, so none of its attributes or filters runs. A git
+  of the caller's own, though, can leave maintenance running in the
+  checkout's `.git` (git 2.47 and later start it after `git commit` or
+  `git fetch`); when the refusal says a path there is gone (`No such file or
+  directory`), wait for that to end and run `build` again.
+- What go compiles. `build` compares the clone's files with the tree of the
+  commit itself, by their git blob hashes and modes, after the checkout and
+  again after go builds: every file of the commit must be there with its
+  content and its executable bit, and nothing else (a file the commit lacks
+  outside the clone's own `.git`, a nested `.git` among them, or a
+  submodule, is refused), and a change while go builds is refused
+  afterwards. It first compares the checkout's tracked files with the
+  commit the same way, so that what it builds is what the caller sees; no
+  git setting, index flag (`assume-unchanged`, `skip-worktree`) or replace
+  ref can hide a change there.
+- What still comes from outside the root, which `build` judges before go
+  builds: the go program (checked before it first runs) and everything in
+  `GOROOT` as `go env` names it; `/usr/bin`, `/bin` and the `git` there; the
+  temporary folder the root goes into; the checkout's `.git` and everything
+  in it, which git fetches from, and which must be a folder with no
+  `objects/info/alternates` and no `commondir` and whose `config` names no
+  other file (`include.` and `includeIf.` settings); the folder the payload
+  folder goes into; and the commit, by its id. For each, only the builder
+  and root may be able to change it: every folder from `/` down to it must
+  be the builder's or root's and writable by neither its group nor others
+  (a folder above it may be, when it has the sticky bit, as `/tmp` has, and
+  so may the temporary folder and the folder the payload folder goes into
+  themselves), and so must everything in `GOROOT` and the checkout's
+  `.git`, with no symbolic link there. No access control list may let
+  another account write either: on Linux no folder that `build` judges may
+  carry a default access control list, which what is made in it takes
+  whatever the umask (a list of a file or folder itself is held to its
+  group's mode bits, which are judged), and on macOS no entry may allow an
+  account other than the builder and root a right that writes, and a list
+  that does not read as `acl_to_text` writes one (a word it does not write
+  for the entry's kind, inheritance or rights, an empty one too) is
+  refused. A folder
+  that does not exist yet must be one that no other account can make first.
+  The payload folder goes into a folder that only the builder and root can
+  change, or one with the sticky bit, so that no other account can put
+  another folder in its place before root takes it. The refusal names each
+  path and the fix: `chmod go-w`, `setfacl -k` (Linux) or `chmod -N`
+  (macOS), or another `TMPDIR`.
+- The rest is the system, which `build` does not judge: git's own programs
+  where git is installed (`git --exec-path`), the shared libraries and the
+  dynamic loader. go's builds run with umask `077`.
+- Root then takes the clone and the payload (`chown -R root:root`,
+  `chmod -R go-w`), in folders only root can change.
+- `sudo scripts/remote_alpha_upgrade_ags.sh check --payload <dir> --commit <sha>`
+  changes nothing: it writes only the two folders of the config check
+  (below), and removes them before it ends. It prints a JSON report (schema
+  `execution-substrate.remote-alpha.ags-upgrade.v1`) with the installed
+  build (Go version, revision and SHA-256), the payload's SHA-256s, the
+  payload's `agsconfigcheck` verdicts on the live `ags.json` and on the one
+  `apply` would write, AGS's state and answer, every change `apply` would
+  make (the binary, from which commit to which, and each allowlist entry it
+  moves), and the problems. It exits 1 with nothing changed when there is
+  one; otherwise the result is `ready`, or `nothing to do` when the binary is
+  the payload's and no entry moves.
+- `sudo scripts/remote_alpha_upgrade_ags.sh apply --payload <dir> --commit <sha>`
+  runs the same checks, then the steps below.
+- `sudo scripts/remote_alpha_upgrade_ags.sh rollback --backup-dir <dir>`
+  puts a backup back.
+
+Run `apply` under `systemd-run`, as for the rotation, with `-p
+KillMode=mixed -p TimeoutStopSec=300`, so that a dropped SSH session does
+not stop it and stopping the unit leaves it time to roll back.
+
+The payload is read once, verified, and installed from the bytes verified:
+its path must be absolute without symbolic links, every folder above it
+root's and writable by neither its group nor others unless it has the
+sticky bit, and the folder root:root, writable by neither group nor others,
+holding exactly `provenance.json`, `ags` and `agsconfigcheck`, each a
+regular file root:root with one link that neither group nor others can
+write. `provenance.json` must have exactly its six fields, the named commit,
+`go1.26.5` and `vcs_modified: false`, and each file's SHA-256 must match it.
+The AGS binary's own Go build info, read from its `.go.buildinfo` section
+without running it as `go version -m` reads it (a test holds the two
+together), must name a clean `go1.26.5` build of
+`execution-substrate/cmd/ags` at the commit, and carry exactly the build
+settings that `build` writes, each once: `-buildmode=exe`, `-compiler=gc`,
+`-trimpath=true`, `CGO_ENABLED=0`, `GOARCH=amd64`, `GOOS=linux`,
+`GOAMD64=v1`, `vcs=git`, `vcs.revision`, `vcs.time` and
+`vcs.modified=false`. Any other setting or value, such as a
+`DefaultGODEBUG`, a `GOEXPERIMENT`, `-tags`, `-ldflags` or another
+`GOAMD64`, changes what runs while the rest of the build info still names
+a clean build of the commit, so `build`, `check` and `apply` refuse it.
+
+Whoever runs `build` is trusted with AGS itself. Root installs the binary
+that account's build made, and `check` and `apply` run the payload's
+`agsconfigcheck` as `ags`, which can read AGS's private signing key, as
+AGS itself can. The checks above guard against accidents and against other
+accounts (a `go.work` or go env file another account planted, a Go
+toolchain, temporary folder or checkout another account can change, a Go
+cache or module cache of the caller's, which the build does not use, a
+module whose bytes the commit's `go.sum` does not pin, a git setting in a
+file another account could change, a payload another account can change,
+a build of another commit or of a modified checkout);
+they do not guard against the builder, who can make a payload
+that passes them. So build only as an account trusted with AGS and its
+signing key, from a clone of a reviewed commit, and run `check` and `apply`
+only on such a payload.
+
+The payload's `agsconfigcheck` calls AGS's own `config.Load` and nothing
+else (a test keeps it that thin). `check` and `apply` run it on the config
+`apply` would write and on the live `ags.json` as AGS's account (`ags`, with
+no other groups), never as root, so no code of the payload runs as root.
+Each goes into a new root:ags `0750` folder, removed at once: the config it
+judges (`0640` root:ags) under `/run`, a memory file system on the box, and
+the checker (`0750` root:ags) under `/usr/local/lib/execution-substrate`, on
+the file system AGS itself runs from, since `/run` may not allow running
+programs (Ubuntu mounts it `noexec`). `ags.json` holds AGS's private signing
+key, so the backup holds the only copy written to disk. `check` and `apply` refuse when
+the payload's AGS would refuse the config `apply` would write. A `SIGKILL`
+or a crash during the config check leaves both folders
+(`execution-substrate-ags-upgrade-check.<random>` under `/run` and under
+`/usr/local/lib/execution-substrate`) in place, and `check` does not name
+them: the one under `/run` keeps a copy of AGS's private key, readable by
+root and the group `ags` as `ags.json` is, until the next reboot. Remove
+both with `rm -r` once no `check` or `apply` runs.
+
+`ags.json` is read as strictly as the rotation reads the configs (a key that
+is not ASCII, keys that differ only in letter case, a repeated key, `NaN`
+or `Infinity`, bytes that are not UTF-8, deeper nesting than a config has,
+half a UTF-16 surrogate pair, or a number too large for a 64-bit float are
+refused). Each entry `operator` of `authorization.allowed_spiffe_path_prefixes`
+becomes `operator/local`. An entry is then dropped when an earlier entry
+already holds its value and a move made one of the two; the first stays.
+Repeats that no move takes part in stay as they are (AGS accepts them).
+Nothing else changes and the key order is kept. An `ags.json`
+without the entry is not written at all.
+
+`check` and `apply` refuse a host where:
+
+- a folder from `/` down to `/etc/execution-substrate`,
+  `/usr/local/lib/execution-substrate/bin` or `/run` is not root's, is
+  writable by its group or others, or is not a folder; `ags.json` is not a
+  regular file `root:ags 0640` with one link; the AGS binary is not a
+  regular file `root:root 0755` with one link; or `healthcheck.env` is not a
+  regular file root owns with one link that neither its group nor others
+  can write;
+- the installed binary is not, by its own Go build info, a build of
+  `execution-substrate/cmd/ags` from a clean checkout;
+- `ags.service` does not have exactly one `ExecStart`, whose program
+  (systemd's `path=`) is the binary and whose arguments are the binary and
+  `-config /etc/execution-substrate/ags.json`;
+- AGS's main process does not see, at the binary's path and at the
+  config's, the very file the host has there, compared as the rotation
+  compares them, or AGS has no main process;
+- AGS is not active or does not answer 200 on `/health`, at the address
+  `ags.json` names, with the operator certificate of `healthcheck.env`;
+- the payload or the config check refuses (above);
+- an upgrade or a rollback did not finish, or a temporary file of one is
+  left next to the binary or the config, as for the rotation.
+
+`apply` then:
+
+1. takes the user identity helper's lock before its first read, and, once
+   `check`'s reading finds nothing wrong, the lock on
+   `/var/backups/execution-substrate-ags-upgrade`, and reads the backups
+   again under it;
+2. copies the binary and `ags.json`, as `check` read them, into a new
+   folder `/var/backups/execution-substrate-ags-upgrade/<UTC time>-<first
+   12 digits of the commit>` (`0700`; copies `0600`, with each one's
+   SHA-256, owner and mode and the SHA-256 of what will replace it in
+   `manifest.json`). The folder is built under an `.incomplete-` name and
+   gets its final name only once every copy is on disk and both files still
+   hold what `check` read. The copy of `ags.json` holds AGS's private key;
+3. writes `ags.json` first, when an entry moves, then the binary, when it
+   differs, each in one rename with its owner and mode kept, after checking
+   once more that it still holds what `check` read, and reads it back.
+   `ags.json` goes first because the build that runs accepts
+   `operator/local` too, so a stop between the two writes leaves an AGS
+   that starts;
+4. restarts `ags` (a restart, not a start, as for the rotation);
+5. waits up to 60 seconds for AGS to be active and answer 200, then
+   compares the files AGS's main process sees with the host's again and
+   requires each file step 3 wrote to still hold those bytes; either
+   failing fails `apply`, which rolls back;
+6. prints the report and writes it as `summary.json` (`0600`) into the
+   backup folder, with the result `upgraded`.
+
+Each file the upgrade replaces is written as a new file next to it, named
+`.<name>.ags-upgrade.<random>`, created exclusively without following a
+link, synced, and renamed over the old one.
+
+From the backup on, any failure puts back the files `apply` wrote. `SIGTERM`,
+`SIGHUP`, `SIGINT` and `SIGQUIT` are recorded while `apply` runs and turn
+into the same rollback at its next step; the rollback does not stop for
+them. The rollback tries every step even when one fails: it removes the
+upgrade's temporary files, puts the files back, restarts `ags`, waits as in
+step 5, and compares the files as in step 5 (a running AGS must see the
+host's files, and each file must still hold the copy put back). The result
+is `upgraded`, `rolled_back`, `rolled_back_unhealthy` (the files are back,
+but the restart failed or AGS does not answer) or `rollback_failed` (a file
+could not be put back, AGS sees other files, or a file no longer holds its
+copy), with the failure and each step's outcome; `apply` exits 1 on any but
+the first. The report is printed before `summary.json` is written, and a
+summary that cannot be written is said on its own line.
+
+A `SIGKILL`, a crash or a power loss can stop `apply` where nothing can
+roll back. `check` and `apply` then name the unfinished upgrade, its backup
+folder and any temporary file it left, and refuse to run until it is
+settled: `rollback --backup-dir` of that folder puts the backup back and
+removes the temporary files, and of an `.incomplete-` folder, which `apply`
+never got past, it removes the folder and changes nothing else. A folder
+named like a temporary file is someone else's: `check` names it, and a
+rollback leaves it in place under `folders_left_in_place`.
+
+The locks are the rotation's: `apply` and `rollback` hold the lock on the
+backup root for their whole run, so no second one runs at the same time, and
+`check` names a run that holds it and leaves that run's backup and temporary
+files alone. They also hold the user identity helper's lock
+(`/run/execution-substrate-remote-alpha-user-identity.lock`) for their whole
+run, from before their first read of `ags.json`, since that helper, the ES
+upgrade, the signing key rotation and the recovery reissue write `ags.json`
+too and take the same lock; while another run holds it, they refuse and
+change nothing, and like the helper they refuse a lock file that is not a
+regular file root owns or that gives its group or other accounts any
+access. `check` does not take the user identity lock, and takes the backup
+root's lock only for a moment, to see whether a run holds it.
+
+`rollback --backup-dir <dir>` takes only a folder directly under
+`/var/backups/execution-substrate-ags-upgrade`, `0700` and root's, with a
+manifest and copies that match each other, and puts a backup back only
+while the binary and `ags.json` are each what that backup's `apply` wrote or
+what it replaced. So it refuses the backup of an earlier upgrade, and a
+backup whose files were changed since: by the user identity helper's
+`allow` or `revoke` (the older AGS it would bring back refuses the binding
+at its start), by the signing key rotation, or by hand. It refuses a backup
+whose last result is `rolled_back` or `rolled_back_unhealthy`. It writes
+`rollback-started.json` (with an ID) before it changes anything and its
+report, with the same ID, to `rollback.json` when it ends; `check` names a
+rollback that recorded no end, or that ended `rollback_failed`, until a
+later rollback of that folder ends otherwise or, once the host is settled
+by hand, the folder is moved out of the backup root.
+
+Copies of `ags.json` made before the upgrade, such as an ES-upgrade backup
+or a recovery archive, list `operator`, which the upgraded AGS refuses at
+startup: put one back only with the older AGS binary. The upgrade's backup
+folder holds AGS's private key: treat it as secret, and delete it once no
+rollback to the older build is wanted. The Archived-Runbooks Remote Alpha
+Linux Recovery runbook's topology check must accept `operator/local` in
+`ags.json`.
+
+The tests (`scripts/remote_alpha_upgrade_ags_test.go`) run `check`,
+`apply` and `rollback` on a host-shaped folder holding the box's
+`ags.json` (the example config with `operator`, `service/control-plane`
+and a key of its own) and an AGS binary that carries only Go build info,
+with the rotation's fake `systemctl`, a fake `curl`, and a payload whose
+`agsconfigcheck` is the real one built from the checkout: `check` reporting
+both changes and both verdicts and changing nothing, its two check folders
+in their places with their modes, nothing under `/run` that can run, and
+both removed; the checker run as a stand-in account for `ags` with no other
+groups, though the upgrade itself has one (`root` only; the job's root
+step runs it), and an `ags` account that is root refused by `check` and
+`apply` before the checker runs, with nothing changed; `apply` installing the payload's bytes, moving the entry
+with nothing else changed and the key order kept, AGS's own `config.Load`
+accepting the result, one restart, the backup and its records, and then
+`nothing to do`; only the binary, or only the config, written when the other
+already matches, a repeated `operator/local` that a move makes dropped, and
+repeats no move takes part in kept; a rollback that puts both files back
+once, the binary before `ags.json`, and refusals of a rollback over an
+`ags.json` changed since, of a folder that is not a backup, and of a broken
+backup, each changing nothing; `apply` rolled back after a failed restart,
+an AGS that does not answer, a config written again as AGS starts,
+`SIGTERM`, `SIGHUP`, `SIGINT` and `SIGQUIT`, and a full disk at each write;
+`rolled_back_unhealthy` and `rollback_failed` reported, and
+`rollback_failed` named by `check` and settled by a second rollback; a kill
+at four points, with `ags.json` written before the binary, named by
+`check`, refused by `apply`, and settled by a rollback, and a kill of a
+rollback between its two files settled by a second one; an unfinished
+upgrade that appears after `check`'s reading, and an `ags.json` changed
+after the backup copies or before its write, each stopping `apply`; every
+refused host, payload (among them build settings other than the build's,
+or a setting named twice) and config above (among them each strict JSON
+rule and a health address with a port or a bad port), refused by `check`
+and `apply` alike with nothing changed; `apply` and `rollback` refused
+while another process holds the user identity lock, exclusive or shared,
+that lock held at four points of `apply` and free once it ends, and a lock
+file others can open, or a link at its path, refused; `check` naming a run
+that holds the backup root's lock, and `apply` (also when that run starts
+after its reading) and `rollback` refused while it does; the allowlist
+moves held to entries the current AGS refuses and targets it accepts; and
+the Go build info reader held to `debug/buildinfo` on a synthetic and a
+real binary. The two mutants of the audits that no test can kill are named
+in the test file. `scripts/remote_alpha_upgrade_ags_build_test.go` runs
+`build` against a throwaway git repository with a fake `go`: the payload
+and its provenance from a checkout with untracked and ignored files, which
+`build` leaves as they were; the go commands, each building into the build
+root from its clone, and the environment go gets (the root's own folders,
+its clone as the working folder, the `GOPROXY` above, the fixed settings,
+nothing else of the caller's, and a root removed afterwards), also when
+go's defaults under the caller's `HOME` name the caller's module cache,
+whose download cache then seeds `GOPROXY`, and with caller Go folders
+others can write, which the build leaves empty; and each refusal (another
+Go, another commit, and the checkout's tracked files: a changed file, also
+one the index marks `assume-unchanged`, a file a replace ref puts in the
+commit, a file whose executable bit differs, a missing file, a tracked file
+that is now a named pipe and a submodule; a change in the build's clone
+while go builds; the checkout's `.git`: a file there its group can write, a
+`.git` others can write, a `.git` that is a file naming another folder,
+alternates, a common folder elsewhere and a config that includes another
+file, also for a folder; build info that names another commit or a
+modified checkout or carries a `DefaultGODEBUG`; a failed build; a helper
+others can change; the go program: one its group can write, which then
+never runs, one named by a relative path, one that is not a regular file
+and a link to it in a folder others can write; `GOROOT`: a folder or a file
+only others can write, a symbolic link and a named pipe there, and a `go
+env` that names no folder, prints `null` or names one by a number; a
+temporary folder others can write or another account could make first;
+and a payload folder in a folder others can write, inside the checkout or
+already there, and a short commit); requires that `git` runs from
+`/usr/bin:/bin` when the caller's `PATH` holds a `git` that fails, that no
+`git` reads the caller's git config (its `trace2` target, which a plain
+`git` run from that home is shown to write, stays empty), and that a
+payload folder may go into a folder with the sticky bit; refuses `GOROOT`,
+a temporary folder or a checkout's objects of another account, and a link
+another account owns to the temporary folder or to the go program (`root`
+only; the job's root step runs it); and holds the wrapper to the
+rotation's and starts it from a copied clone. The ES upgrade's build test
+(`TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo`) runs
+its three binaries through the same fixture, with its own refusals of
+build info and the block's refusals that reach it. Making `/usr/bin`,
+`/bin` or `git` writable would change the host, so
+`TestAGSAndESUpgradesCheckThePathFoldersAndGit` runs both upgrades' check
+with `BUILD_PATH` pointed at folders of its own, and requires a folder
+there that its group or others can write, a `git` its group can write and
+a missing `git` refused.
+`scripts/remote_alpha_upgrade_build_hermetic_test.go` refuses, for both
+upgrades, an access control list another account could write through
+(on Linux a default list on the temporary folder, on a folder of `GOROOT`,
+on a folder of the checkout's `.git` and on the folder the payload folder
+goes into, while an access list for another account that its mask holds to
+`r-x` goes through; on macOS an entry that lets everyone add to the
+temporary folder or write a file of `GOROOT` or of the checkout's `.git`,
+and an entry of the builder's that the build root inherits, while the
+builder's own entries and an entry that denies go through), each on the
+system it names; reads macOS access control list text as above, every
+right that writes and every kind of entry, on every system; finds a nested
+`.git` in a clone as a file the commit lacks; gives `git` the build's own
+`HOME`, whatever the caller's; and, with the real `go`, builds a commit
+that needs a module only the caller's download cache holds, refuses it once
+that module's zip there has changed (`checksum mismatch`), and refuses a
+commit without `go.sum` (`missing go.sum entry`).
+`scripts/remote_alpha_upgrade_build_isolation_test.go` runs the AGS
+upgrade's and the ES upgrade's `build` with the real `go`, from a copy of
+the host's `GOROOT` that only the test's account can change (GitHub's
+runner keeps Go under folders others can write, which `build` refuses),
+from a clone with a `go.work` above it, a go env file and a
+`core.fsmonitor` program in the caller's home and another `core.fsmonitor`
+program in the clone's `.git/config`, after showing that a plain `git
+status` from that home runs both programs and a plain `go build` there takes
+the `go.work` and the go env file and runs the clone's program, and requires
+binaries that carry neither setting, have mode `0755`, no `core.fsmonitor`
+program run, the clone's index not written, the caller's Go folders and
+temporary folder left empty; and requires that the two upgrades carry the
+build inputs check word for word.
 
 ## Python In The Scripts
 

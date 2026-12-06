@@ -29,6 +29,15 @@ a key the rotation retires:
             anything and its end, with the same ID, in rollback.json, and it
             refuses a backup whose files a rollback already put back
 
+apply and rollback also hold the user identity helper's lock
+(/run/execution-substrate-remote-alpha-user-identity.lock) for their whole
+run, from before their first read of a config: that helper, the ES upgrade,
+the AGS upgrade and the recovery reissue write ags.json or es.json too and
+take the same lock, so none of them writes a config between this run's read
+and write of it, and no rollback of theirs or of this run puts back a config
+the other wrote. While another run holds it, apply and rollback refuse and
+change nothing.
+
 The keys come from the host's own /usr/bin/openssl, so nothing built from a
 checkout runs as root to make them. Each is written as the signer object
 scripts/internal/signingkeygen writes, with the same key ID: the role, a
@@ -1204,7 +1213,7 @@ def unfinished_problems():
             continue
         if not os.path.lexists(os.path.join(path, SUMMARY)) and not os.path.lexists(os.path.join(path, ROLLBACK_RECORD)):
             problems.append(f"a rotation did not finish (it was stopped, or its summary could not be written): its "
-                            f"backup is {shown}; `rollback --backup-dir {shown}` puts that backup back")
+                            f"backup is {shown}; " + rollback_advice(path, shown, "puts that backup back"))
             continue
         try:
             result, unfinished = last_outcome(path, shown)
@@ -1213,29 +1222,36 @@ def unfinished_problems():
             continue
         if unfinished:
             problems.append(f"a rollback of {shown} did not finish (it was stopped, or its record could not be "
-                            f"written); `rollback --backup-dir {shown}` finishes it")
+                            f"written); " + rollback_advice(path, shown, "finishes it"))
         elif result == "rollback_failed":
             problems.append(f"the last rollback of {shown} could not put everything back (rollback_failed); "
-                            + rollback_failed_advice(path, shown))
+                            + rollback_advice(path, shown, "tries again", or_settle=True))
     return problems
 
 
-def rollback_failed_advice(path, shown):
-    """What check says to do about a backup whose last rollback ended
-    rollback_failed. The backup and the configs are read the way a rollback
-    reads them, so the advice does not offer a rollback that refuses that
-    backup for what it holds or for a config that changed since (a unit
-    that wrote a third content into its config when the failed rollback
-    restarted it; Sonnet re-check 23 of ES PR #76, O23-2)."""
+def rollback_advice(path, shown, does, or_settle=False):
+    """What check says to do about a backup whose rotation or rollback did
+    not finish, or whose last rollback ended rollback_failed: run
+    `rollback --backup-dir`, which does what does says there. The backup and
+    the configs are read the way a rollback reads them, so the advice does
+    not offer a rollback that refuses that backup for what it holds or for a
+    config that changed since: a unit that wrote a third content into its
+    config when the rotation or a rollback restarted it, or a hand edit
+    (Sonnet re-check 23 of ES PR #76, O23-2, for a failed rollback;
+    re-check 24, Opus O24-2 and Sonnet O24-1, for the two that did not
+    finish). Only a failed rollback's advice offers to settle the host by
+    hand instead (or_settle); a backup a rollback cannot read leaves only
+    that."""
     settle = f"once the host is settled by hand, move {shown} out of {BACKUP_ROOT}"
     try:
         stale = stale_problems(read_backup(path)[0])
     except Refusal as exc:
         return f"a rollback cannot read that backup ({exc}); {settle}"
+    rollback = f"`rollback --backup-dir {shown}` {does}" + (f", or, {settle}" if or_settle else "")
     if stale:
         return (f"{'; '.join(stale)}, so a rollback refuses it until the backup's copy of each such "
-                f"config (in {shown}) is put back by hand; then `rollback --backup-dir {shown}` tries again, or, {settle}")
-    return f"`rollback --backup-dir {shown}` tries again, or, {settle}"
+                f"config (in {shown}) is put back by hand; then {rollback}")
+    return rollback
 
 
 def inspect(mode):
@@ -1243,6 +1259,7 @@ def inspect(mode):
     the report holds no private key; state holds the documents and bytes
     apply works from."""
     report = {"schema": SCHEMA, "host_root": HOST_ROOT, "mode": mode}
+    test_point("inspect-reading")
     problems = folder_chain_problems(CONFIG_DIR)
     docs, data, files = {}, {}, {}
     for name, path, group in CONFIGS + (("ars", ARS_CONFIG, "ars"),):
@@ -1343,6 +1360,54 @@ def take_lock(root):
             raise Refusal(f"cannot lock {BACKUP_ROOT}: {exc.strerror}; nothing was changed") from None
     LOCK["fd"] = fd
     test_point("locked")
+
+
+# The user identity helper's lock (scripts/remote_alpha_user_identity.sh),
+# which apply and rollback hold for their whole run (see the top of this
+# file). Kept open until the process ends, also on a SIGKILL.
+USER_IDENTITY_LOCK = "/run/execution-substrate-remote-alpha-user-identity.lock"
+USER_IDENTITY_LOCK_FD = {"fd": None}
+
+
+def take_user_identity_lock():
+    """Hold the user identity helper's lock for the rest of this run, or
+    refuse while another run holds it. Opened as the helper opens it."""
+    path = host(USER_IDENTITY_LOCK)
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
+    except OSError as exc:
+        raise Refusal(f"cannot open the user identity helper's lock file {USER_IDENTITY_LOCK}: {exc.strerror}; "
+                      "nothing was changed") from None
+    st = os.fstat(fd)
+    if st.st_uid != os.geteuid() or not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        raise Refusal(f"the lock file {USER_IDENTITY_LOCK} is not a regular file owned by this user; "
+                      "nothing was changed")
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        # flock needs only a descriptor open for reading, so an account
+        # that can open the file can hold the lock and keep every tool that
+        # takes it out.
+        os.close(fd)
+        raise Refusal(f"the lock file {USER_IDENTITY_LOCK} can be opened by other accounts "
+                      f"(mode {stat.S_IMODE(st.st_mode):04o}), and any of them could hold it and keep this rotation, "
+                      "the user identity helper, the ES upgrade, the AGS upgrade and the recovery reissue out; "
+                      f"nothing was changed. Once none of them runs (fuser -v {USER_IDENTITY_LOCK} lists each process "
+                      "that has it open), remove it and run this again: the next run makes it 0600")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise Refusal(f"another apply or rollback of this rotation, a run of the user identity helper "
+                      f"(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh), "
+                      f"of the AGS upgrade (scripts/remote_alpha_upgrade_ags.sh) or of the recovery reissue, or a shell "
+                      f"opened at step 6 of the user identity runbook (Network access), holds {USER_IDENTITY_LOCK}; "
+                      f"nothing was changed. Run this again once it has finished (fuser -v {USER_IDENTITY_LOCK} lists "
+                      "each process that has it open)") from None
+    except OSError as exc:
+        os.close(fd)
+        raise Refusal(f"cannot lock {USER_IDENTITY_LOCK}: {exc.strerror}; nothing was changed") from None
+    USER_IDENTITY_LOCK_FD["fd"] = fd
+    test_point("user-identity-locked")
 
 
 def lock_problems():
@@ -1860,6 +1925,7 @@ def cmd_apply(_args):
         events.append({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": message})
         say(message, sys.stderr)
 
+    take_user_identity_lock()
     report, state = inspect("apply")
     report["events"] = events
     if report["problems"]:
@@ -1977,6 +2043,7 @@ def cmd_rollback(args):
     parent, name = os.path.split(os.path.normpath(backup_dir))
     if os.path.realpath(parent) != os.path.realpath(root) or not name or name.startswith(".") and not name.startswith(INCOMPLETE_PREFIX):
         raise Refusal(f"{backup_dir} is not a folder directly under {BACKUP_ROOT}")
+    take_user_identity_lock()
 
     def lock_root():
         st = os.lstat(root)
@@ -1998,7 +2065,28 @@ def cmd_rollback(args):
     entries, index = read_backup(backup_dir)
     problems = stale_problems(entries)
     if problems:
-        result, _ = last_outcome(backup_dir, backup_dir)
+        result, unfinished = last_outcome(backup_dir, backup_dir)
+        # The refusal names the backup's state in the order check does
+        # (unfinished_problems), so the two tell the same story: a rotation
+        # that did not finish (no summary.json and no rollback.json, even if
+        # its own rollback was stopped too), then a rollback that did not
+        # finish, then a failed one. Each says to put the backup's copy back
+        # by hand first, as check does (Opus re-check 27 of ES PR #88, R27-1
+        # and O27-1; re-check 24, Sonnet O24-1).
+        if not os.path.lexists(os.path.join(backup_dir, SUMMARY)) and \
+                not os.path.lexists(os.path.join(backup_dir, ROLLBACK_RECORD)):
+            # A config changed after the rotation that made this backup was
+            # stopped: a unit wrote it when the rotation restarted it, or a
+            # hand edit.
+            raise Refusal("; ".join(problems) + "; a rotation of this backup did not finish and a config changed "
+                          f"since: put the backup's copy of each such config (in {backup_dir}) back by hand, then "
+                          "roll back again")
+        if unfinished:
+            # A config changed after a rollback of this backup was stopped,
+            # even after an earlier one that failed.
+            raise Refusal("; ".join(problems) + "; a rollback of this backup did not finish and a config changed "
+                          f"since: put the backup's copy of each such config (in {backup_dir}) back by hand, then "
+                          "roll back again")
         if result == "rollback_failed":
             # A config changed after this backup's own rollback failed: a
             # unit wrote it when that rollback restarted it, or a hand edit.
