@@ -1,10 +1,7 @@
 package scripts_test
 
 import (
-	"encoding/json"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -105,71 +102,5 @@ func TestAdmissionPolicyCategoryAcceptsItsAliasesAndLabel(t *testing.T) {
 	// "admission" stays an alias of the trust category.
 	if got, err := runOperatorFailuresFunction(t, "operator_normalize_category", "admission"); err != nil || got != trustCategory {
 		t.Errorf("alias admission: %q %v", got, err)
-	}
-}
-
-func TestDiagnosticsPolicyBundleCollectsTheESLog(t *testing.T) {
-	bringupDir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(bringupDir, "logs"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(bringupDir, "logs", "es.log"), []byte("ES-POLICY-REFUSAL-LOG\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(bringupDir, "logs", "ags.log"), []byte("AGS-LOG\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	outputBase := t.TempDir()
-	cmd := exec.Command("bash", repoPath("scripts/70_diagnostics.sh"), "--category", policyRefusalCategory, "--output-dir", outputBase)
-	cmd.Dir = executionSubstrateRepoRoot
-	cmd.Env = append(os.Environ(), "BRINGUP_DIR="+bringupDir)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("diagnostics: %v %s", err, output)
-	}
-	var bundleJSON string
-	for _, line := range strings.Split(string(output), "\n") {
-		if value, ok := strings.CutPrefix(line, "bundle_json="); ok {
-			bundleJSON = strings.TrimSpace(value)
-		}
-	}
-	if bundleJSON == "" {
-		t.Fatalf("no bundle_json= line: %s", output)
-	}
-	body, err := os.ReadFile(bundleJSON)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var bundle struct {
-		Category    string `json:"category"`
-		CategoryKey string `json:"category_key"`
-		Components  []struct {
-			Name   string `json:"name"`
-			Status string `json:"status"`
-		} `json:"components"`
-	}
-	if err := json.Unmarshal(body, &bundle); err != nil {
-		t.Fatalf("bundle.json: %v %s", err, body)
-	}
-	if bundle.Category != policyRefusalCategory || bundle.CategoryKey != "policy" {
-		t.Fatalf("bundle category = %q / %q", bundle.Category, bundle.CategoryKey)
-	}
-	names := map[string]string{}
-	for _, component := range bundle.Components {
-		names[component.Name] = component.Status
-	}
-	if names["log:es"] != "collected" {
-		t.Fatalf("policy bundle must collect es.log: %+v", bundle.Components)
-	}
-	if _, ok := names["log:ags"]; ok {
-		t.Fatalf("policy bundle collects only es.log, the log of the service that refused: %+v", bundle.Components)
-	}
-	esLog, err := os.ReadFile(filepath.Join(filepath.Dir(bundleJSON), "logs", "es.log"))
-	if err != nil || !strings.Contains(string(esLog), "ES-POLICY-REFUSAL-LOG") {
-		t.Fatalf("bundled es.log: %q %v", esLog, err)
-	}
-	summary, err := os.ReadFile(filepath.Join(filepath.Dir(bundleJSON), "summary.txt"))
-	if err != nil || !strings.Contains(string(summary), "category_bundle=policy") || !strings.Contains(string(summary), "admission_policy.workload_grants") {
-		t.Fatalf("policy bundle summary must name the bundle and say where the grants live: %s %v", summary, err)
 	}
 }

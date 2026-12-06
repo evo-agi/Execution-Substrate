@@ -188,3 +188,51 @@ func TestPublishScriptReportsARegistryConflictAsAnArtifactConflict(t *testing.T)
 		}
 	}
 }
+
+// The policy bundle collects es.log, the log of the service that refused,
+// and says where the grants live. This runs the real collector, as the
+// other category bundle tests here do.
+func TestDiagnosticsPolicyBundleCollectsTheESLog(t *testing.T) {
+	bringupDir := t.TempDir()
+	logsDir := filepath.Join(bringupDir, "logs")
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		t.Fatalf("mkdir logs dir: %v", err)
+	}
+	for name, body := range map[string]string{"es.log": "ES-POLICY-REFUSAL-LOG\n", "ags.log": "AGS-LOG\n"} {
+		if err := os.WriteFile(filepath.Join(logsDir, name), []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+
+	repoRoot := executionPlatformRepoRoot(t)
+	scriptPath := filepath.Join(repoRoot, "scripts", "70_diagnostics.sh")
+	bundleBase := t.TempDir()
+	cmd := exec.Command(scriptPath, "--category", "admission policy refusal", "--output-dir", bundleBase)
+	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(), "BRINGUP_DIR="+bringupDir)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("run diagnostics script: %v output=%s", err, string(output))
+	}
+
+	bundleDir := diagnosticsBundleDirFromOutput(t, string(output))
+	bundle := readDiagnosticsBundleJSON(t, bundleDir)
+	if bundle.Category != "admission policy refusal" || bundle.CategoryKey != "policy" {
+		t.Fatalf("expected the policy bundle, got %+v", bundle)
+	}
+	assertDiagnosticsBundleComponent(t, bundle, "log:es", "collected", "optional")
+	for _, component := range bundle.Components {
+		if component.Name != "log:es" {
+			t.Fatalf("the policy bundle collects only es.log, got component %+v", component)
+		}
+	}
+	if !strings.Contains(readDiagnosticsBundleFile(t, bundleDir, "logs/es.log"), "ES-POLICY-REFUSAL-LOG") {
+		t.Fatalf("expected copied es log in diagnostics bundle")
+	}
+	summary := readDiagnosticsBundleFile(t, bundleDir, "summary.txt")
+	for _, want := range []string{"category_bundle=policy", "admission_policy.workload_grants", "only the host owner can add one"} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("expected %q in the policy bundle summary, got %s", want, summary)
+		}
+	}
+}
