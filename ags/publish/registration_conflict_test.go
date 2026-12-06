@@ -87,7 +87,7 @@ func publishToRegistryURL(t *testing.T, registryURL string, client *http.Client)
 // this file derives.
 func registrationTestArtifactDigest(t *testing.T) string {
 	t.Helper()
-	identity, err := evidencev1.NewArtifactIdentity(digestBytes([]byte(registrationTestPayload)), registrationTestArtifactType, testWorkstreamBLabeledDigest("aa"))
+	identity, err := evidencev1.NewArtifactIdentity(digestBytes([]byte(registrationTestPayload)), registrationTestArtifactType, testWorkstreamBLabeledDigest("aa"), "spiffe://execution.internal/user/claude")
 	if err != nil {
 		t.Fatal(err)
 	}
