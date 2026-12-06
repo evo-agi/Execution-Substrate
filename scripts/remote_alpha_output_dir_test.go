@@ -48,9 +48,11 @@ var remoteAlphaOutputDirCopies = []string{
 }
 
 // remoteAlphaOutputDirSenders are the Mac-side scripts that send the whole
-// definition file to the host at the front of a remote batch.
+// definition file to the host at the front of a remote batch. The ES binary
+// deployment sends the copy its build wrote into the upload tree from the
+// build's clone, not the worktree's.
 var remoteAlphaOutputDirSenders = map[string]string{
-	"scripts/internal/remote_alpha_deploy_es_binaries.sh":       `cat -- "${REPO_ROOT}/scripts/internal/remote_alpha_output_dir.sh"`,
+	"scripts/internal/remote_alpha_deploy_es_binaries.sh":       `cat -- "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_UPLOAD_DIR}/scripts/internal/remote_alpha_output_dir.sh"`,
 	"scripts/internal/remote_alpha_stage_es_config_tls_prep.sh": `cat -- "${REPO_ROOT}/scripts/internal/remote_alpha_output_dir.sh"`,
 	"scripts/remote_alpha_operator.sh":                          `REMOTE_ALPHA_OUTPUT_DIR_DEFINITION="${SCRIPT_DIR}/internal/remote_alpha_output_dir.sh"`,
 }
