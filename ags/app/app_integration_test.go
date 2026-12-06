@@ -568,6 +568,14 @@ func startDependencyStackWithAGSAllowedCallers(t *testing.T, allowedPrefixes []s
 // security.namespace_issuers it returns for the stack's TLS fixture.
 func startDependencyStackWithAGSConfig(t *testing.T, allowedPrefixes []string, namespaceIssuers func(*tlsFixture) []callerauth.NamespaceIssuerConfig) *publishedStack {
 	t.Helper()
+	return startDependencyStackWithTrust(t, allowedPrefixes, namespaceIssuers, nil)
+}
+
+// startDependencyStackWithTrust is startDependencyStackWithAGSConfig with
+// EGS's runtime_trust.artifact_policy.revoked_artifacts set to
+// revokedArtifacts.
+func startDependencyStackWithTrust(t *testing.T, allowedPrefixes []string, namespaceIssuers func(*tlsFixture) []callerauth.NamespaceIssuerConfig, revokedArtifacts []string) *publishedStack {
+	t.Helper()
 
 	fixture := newTLSFixture(t)
 	rootDir := filepath.Join(t.TempDir(), "ars-storage")
@@ -635,7 +643,7 @@ func startDependencyStackWithAGSConfig(t *testing.T, allowedPrefixes []string, n
 				RevokedSigners: []string{},
 			},
 			ArtifactPolicy: egscontract.ArtifactPolicy{
-				RevokedArtifacts: []string{},
+				RevokedArtifacts: append([]string{}, revokedArtifacts...),
 			},
 		},
 		Publication: egscontract.PublicationMetadata{
