@@ -13,6 +13,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -631,6 +632,390 @@ print(json.dumps({
 			}
 			if !found(got.Link, realOpen, "is writable by its group or others") {
 				t.Errorf("a link into a folder others can write: %q", got.Link)
+			}
+		})
+	}
+}
+
+// The build follows every path it judges one name at a time, as the kernel
+// does, and judges every folder and link on the way (RT95-1 of the red-team
+// of PR 95): a go program, a GOROOT, a temporary folder, a checkout's .git
+// and the folder the payload folder goes into, each reached through two
+// links whose middle link lies in a folder others can write, are refused,
+// in every carrier of the shared block; so is a path whose "link/../.."
+// leaves that folder out of its text and of where it leads. The same
+// targets reached through one link in a tight folder pass, and a loop of
+// links is refused.
+func TestScriptsBuildsJudgeEveryLinkOnTheWay(t *testing.T) {
+	base := t.TempDir()
+	if err := os.Chmod(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mkdir := func(rel string, mode os.FileMode) {
+		path := filepath.Join(base, rel)
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := func(rel, target string) {
+		if err := os.Symlink(target, filepath.Join(base, rel)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, rel := range []string{"safe", "safe/go", "safe/go/bin", "safe/tmp", "safe/checkout", "safe/checkout/.git",
+		"safe/out", "safe/a", "safe/a/b", "safe/y"} {
+		mkdir(rel, 0o755)
+	}
+	for rel, mode := range map[string]os.FileMode{"safe/go/bin/go": 0o755, "safe/checkout/.git/HEAD": 0o644} {
+		if err := os.WriteFile(filepath.Join(base, rel), []byte("x\n"), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Join(base, rel), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkdir("open", 0o755)
+	for _, name := range []string{"go", "tmp", "checkout", "out"} {
+		link("open/"+name, filepath.Join(base, "safe", name))
+		link("first-"+name, filepath.Join(base, "open", name))
+	}
+	link("open/l", filepath.Join(base, "safe/a/b"))
+	link("ok-go", filepath.Join(base, "safe/go"))
+	link("loop1", filepath.Join(base, "loop2"))
+	link("loop2", filepath.Join(base, "loop1"))
+	// ".." after a link goes up from where the link led, as the kernel goes
+	// (C95-2 and S95-6 of the rechecks of PR 95): f/abs/../x and
+	// f/rel/../x reach safe/p/x, which others can write, and not f/x, which
+	// is tight, nor safe/p/t/x, which does not exist; the same for the file
+	// g. A judge that ignored ".." or took it from the path's text would
+	// accept them.
+	for _, rel := range []string{"f", "f/x", "safe/p", "safe/p/t", "safe/p/x"} {
+		mkdir(rel, 0o755)
+	}
+	for rel, mode := range map[string]os.FileMode{"f/g": 0o644, "safe/p/g": 0o666} {
+		if err := os.WriteFile(filepath.Join(base, rel), []byte("x\n"), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Join(base, rel), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link("f/abs", filepath.Join(base, "safe/p/t"))
+	link("f/rel", "../safe/p/t")
+	// A chain of 41 links in a tight folder, c0 -> c1 -> ... -> c40 -> safe:
+	// from c1 the path passes 40 links, from c0 41, one more than Linux
+	// follows (macOS follows 32 and refuses a longer path itself, so
+	// nothing is reached there through 33 to 40 links).
+	mkdir("chain", 0o755)
+	for i := 0; i < 40; i++ {
+		link(fmt.Sprintf("chain/c%d", i), fmt.Sprintf("c%d", i+1))
+	}
+	link("chain/c40", filepath.Join(base, "safe"))
+	// Others may write the folder that holds the middle links, and
+	// safe/p/x.
+	for _, rel := range []string{"open", "safe/p/x"} {
+		if err := os.Chmod(filepath.Join(base, rel), 0o777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The build names folders by where it reaches them, which on macOS is
+	// under /private/var, not /var.
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := filepath.Join(realBase, "open")
+	const probe = `
+b = sys.argv[2]
+me = os.geteuid()
+p = lambda rel: os.path.join(b, rel)
+print(json.dumps({
+  "go program": m.build_path_problems(p("first-go/bin/go"), me, kind="file"),
+  "GOROOT": m.build_path_problems(p("first-go"), me, walk=True),
+  "temporary folder": m.build_path_problems(p("first-tmp"), me, sticky_ok=True),
+  ".git": m.build_path_problems(p("first-checkout/.git"), me, walk=True),
+  "payload folder's place": m.build_path_problems(p("first-out"), me, sticky_ok=True),
+  "link/../..": m.build_path_problems(p("open/l/../../y"), me),
+  "inputs": m.build_input_problems(me, p("first-go"), p("first-tmp"), p("first-checkout"), p("first-out/payload")),
+  "one link, tight": m.build_path_problems(p("ok-go/bin/go"), me, kind="file"),
+  "one link, tight, walk": m.build_path_problems(p("ok-go"), me, walk=True),
+  "dot dot, tight": m.build_path_problems(p("safe/a/../y"), me),
+  "loop": m.build_path_problems(p("loop1/x"), me),
+  "abs link, dot dot": m.build_path_problems(p("f/abs/../x"), me),
+  "rel link, dot dot": m.build_path_problems(p("f/rel/../x"), me),
+  "abs link, dot dot, file": m.build_path_problems(p("f/abs/../g"), me, kind="file"),
+  "rel link, dot dot, file": m.build_path_problems(p("f/rel/../g"), me, kind="file"),
+  "40 links": m.build_path_problems(p("chain/c1/a"), me),
+  "41 links": m.build_path_problems(p("chain/c0/a"), me),
+}))`
+	refusesOpen := func(problems []string, prefix string) bool {
+		for _, p := range problems {
+			if strings.HasPrefix(p, prefix+open+" ") && strings.Contains(p, "is writable by its group or others") {
+				return true
+			}
+		}
+		return false
+	}
+	for _, script := range sharedBuildBlockCarriers {
+		t.Run(filepath.Base(script), func(t *testing.T) {
+			var got map[string][]string
+			upgradeProbe(t, script, probe, &got, nil, base)
+			for _, name := range []string{"go program", "GOROOT", "temporary folder", ".git", "payload folder's place", "link/../.."} {
+				if !refusesOpen(got[name], "") {
+					t.Errorf("%s reached through a link in a folder others can write, not refused: %q", name, got[name])
+				}
+			}
+			for _, label := range []string{"GOROOT: ", "the temporary folder: ", "the checkout: ", "the payload folder: "} {
+				if !refusesOpen(got["inputs"], label) {
+					t.Errorf("build_input_problems: %s reached through a link in a folder others can write, not refused: %q", label, got["inputs"])
+				}
+			}
+			for _, name := range []string{"one link, tight", "one link, tight, walk", "dot dot, tight"} {
+				if len(got[name]) != 0 {
+					t.Errorf("%s: refused: %q", name, got[name])
+				}
+			}
+			if want := filepath.Join(base, "loop1/x") + ": too many symbolic links on the way"; !slices.Contains(got["loop"], want) {
+				t.Errorf("a loop of links: %q, want %q", got["loop"], want)
+			}
+			for name, want := range map[string]string{
+				"abs link, dot dot":       filepath.Join(realBase, "safe/p/x") + " is writable by its group or others (0777)",
+				"rel link, dot dot":       filepath.Join(realBase, "safe/p/x") + " is writable by its group or others (0777)",
+				"abs link, dot dot, file": filepath.Join(realBase, "safe/p/g") + " is writable by its group or others (0666)",
+				"rel link, dot dot, file": filepath.Join(realBase, "safe/p/g") + " is writable by its group or others (0666)",
+			} {
+				if !slices.Equal(got[name], []string{want}) {
+					t.Errorf("%s: %q, want only %q", name, got[name], want)
+				}
+			}
+			if len(got["40 links"]) != 0 {
+				t.Errorf("a path through 40 links in a tight folder: refused: %q", got["40 links"])
+			}
+			if want := []string{filepath.Join(base, "chain/c0/a") + ": too many symbolic links on the way"}; !slices.Equal(got["41 links"], want) {
+				t.Errorf("a path through 41 links: %q, want %q", got["41 links"], want)
+			}
+		})
+	}
+}
+
+// clone_files hands a carrier other files of the commit from the build's
+// clone (the deployment's scripts, RT95-2 of the red-team of PR 95): each is
+// read once, without following a link, and must be the commit's blob with
+// the commit's mode, or the build refuses; a name that is no file of the
+// commit is refused too.
+func TestScriptsBuildsHandOnOnlyTheCommitsFiles(t *testing.T) {
+	const probe = `
+import stat
+clone, home = sys.argv[2], sys.argv[3]
+env = m.build_git_env(home)
+p = lambda name: os.path.join(clone, name)
+out = {}
+def take(label, names):
+    try:
+        out[label] = {n: [d.decode(), mo.decode()] for n, (d, mo) in m.clone_files(clone, env, names).items()}
+    except m.Refusal as exc:
+        out[label] = str(exc)
+take("as committed", ["a.sh", "sub/b.sh"])
+take("no file of the commit", ["c.sh"])
+take("a folder of the commit", ["sub"])
+with open(p("a.sh"), "a") as f:
+    f.write("# changed\n")
+take("changed bytes", ["a.sh"])
+with open(p("a.sh"), "w") as f:
+    f.write("a\n")
+os.chmod(p("a.sh"), 0o755)
+take("changed mode", ["a.sh"])
+os.chmod(p("a.sh"), 0o644)
+os.rename(p("a.sh"), p("a.real"))
+os.symlink("a.real", p("a.sh"))
+take("a link", ["a.sh"])
+print(json.dumps(out))`
+	clone := t.TempDir()
+	if err := os.Chmod(clone, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(clone, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, mode := range map[string]os.FileMode{"a.sh": 0o644, "sub/b.sh": 0o755} {
+		path := filepath.Join(clone, filepath.FromSlash(name))
+		if err := os.WriteFile(path, []byte(filepath.Base(name)[:1]+"\n"), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"init", "-q"}, {"add", "."}, {"commit", "-q", "-m", "fixture"}} {
+		cmd := exec.Command("git", append([]string{"-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+			"-c", "maintenance.auto=false", "-c", "gc.auto=0"}, args...)...)
+		cmd.Dir = clone
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	const changed = "the build's clone changed while go built: a.sh differs from the commit"
+	for _, script := range sharedBuildBlockCarriers {
+		t.Run(filepath.Base(script), func(t *testing.T) {
+			// Each carrier gets the commit as it is: the probe changes a.sh.
+			cmd := exec.Command("git", "checkout", "-q", "-f", "HEAD", "--", ".")
+			cmd.Dir = clone
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git checkout: %v %s", err, out)
+			}
+			_ = os.Remove(filepath.Join(clone, "a.real"))
+			if err := os.Chmod(filepath.Join(clone, "a.sh"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var got map[string]any
+			upgradeProbe(t, script, probe, &got, nil, clone, t.TempDir())
+			committed, _ := got["as committed"].(map[string]any)
+			want := map[string][]string{"a.sh": {"a\n", "100644"}, "sub/b.sh": {"b\n", "100755"}}
+			if len(committed) != len(want) {
+				t.Errorf("as committed: %v, want %v", got["as committed"], want)
+			}
+			for name, w := range want {
+				pair, _ := committed[name].([]any)
+				if len(pair) != 2 || pair[0] != w[0] || pair[1] != w[1] {
+					t.Errorf("as committed: %s is %v, want %v", name, committed[name], w)
+				}
+			}
+			for label, want := range map[string]string{
+				"no file of the commit":  "c.sh is not a file of the commit",
+				"a folder of the commit": "sub is not a file of the commit",
+				"changed bytes":          changed,
+				"changed mode":           changed,
+			} {
+				if got[label] != want {
+					t.Errorf("%s: %v, want %q", label, got[label], want)
+				}
+			}
+			if link, _ := got["a link"].(string); !strings.HasPrefix(link, "the build's clone: a.sh: ") {
+				t.Errorf("a link: %v, want a refusal that names the build's clone and a.sh", got["a link"])
+			}
+		})
+	}
+}
+
+// RT95-4 of the red-team of PR 95: on a macOS volume mounted with ownership
+// ignored, every account other than root sees itself as the owner of every
+// file (xnu, vnode_attr_handle_uid_and_gid), so the owner check passed
+// there for every account. The path judge now reads each volume's statfs
+// flags once, by the first folder or file it reaches there, and refuses a
+// volume with MNT_IGNORE_OWNERSHIP, or one whose flags it cannot read.
+// Here statfs_fields reads crafted bytes in the layout of xnu's
+// bsd/sys/mount.h, and the judge runs with stand-ins for statfs; the
+// macOS test (remote_alpha_build_volume_ownership_darwin_test.go) reads a
+// real disk image mounted with ownership ignored, and one without.
+func TestScriptsBuildsRefuseAVolumeThatIgnoresOwnership(t *testing.T) {
+	base := t.TempDir()
+	if err := os.Chmod(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"tree", "tree/a", "tree/a/b", "tree/.git"} {
+		if err := os.MkdirAll(filepath.Join(base, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Join(base, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(base, "tree/a/b/f"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const probe = `
+import errno, struct
+base = sys.argv[2]
+me = os.geteuid()
+def raw(flags=0x00201000, bsize=4096, fstype=b"hfs", mnt=b"/Volumes/owners off", size=2168):
+    b = bytearray(2168)
+    struct.pack_into("=I", b, 0, bsize)
+    struct.pack_into("=I", b, 64, flags)
+    b[72:72 + len(fstype)] = fstype
+    b[88:88 + len(mnt)] = mnt
+    return bytes(b[:size]) if size <= 2168 else bytes(b) + b"\0" * (size - 2168)
+def fields(**kw):
+    try:
+        return list(m.statfs_fields(raw(**kw)))
+    except ValueError as exc:
+        return "ValueError: " + str(exc)
+out = {
+  "ignores": fields(),
+  "keeps": fields(flags=0x00001000),
+  "short": fields(size=2160),
+  "no block size": fields(bsize=0),
+  "type unended": fields(fstype=b"x" * 16),
+  "no type": fields(fstype=b""),
+  "type not a name": fields(fstype=b"a b"),
+  "mount not absolute": fields(mnt=b"Volumes/x"),
+  "mount unended": fields(mnt=b"/" * 1024),
+}
+calls = []
+def judge_with(result):
+    def fake(path):
+        calls.append(path)
+        if isinstance(result, Exception):
+            raise result
+        return result
+    m.BUILD_VOLUME_FLAGS = fake
+    del calls[:]
+    problems = m.build_path_problems(os.path.join(base, "tree"), me, walk=True)
+    return {"problems": problems, "calls": len(calls)}
+out["judge ignores"] = judge_with((0x00201000, "/Volumes/owners off"))
+out["judge keeps"] = judge_with((0x00001000, "/"))
+out["judge cannot read"] = judge_with(OSError(errno.EACCES, os.strerror(errno.EACCES), base))
+out["judge unreadable layout"] = judge_with(ValueError("f_bsize 0"))
+m.BUILD_VOLUME_FLAGS = lambda path: (0x00201000, "/Volumes/owners off")
+out["inputs"] = m.build_input_problems(me, os.path.join(base, "tree"), os.path.join(base, "tree"), os.path.join(base, "tree"), os.path.join(base, "tree", "payload"))
+print(json.dumps(out))`
+	const ignores = "/ lies on a volume that ignores ownership (mounted on /Volumes/owners off), where every account sees itself as the owner of every file"
+	for _, script := range sharedBuildBlockCarriers {
+		t.Run(filepath.Base(script), func(t *testing.T) {
+			var got map[string]any
+			upgradeProbe(t, script, probe, &got, nil, base)
+			if fmt.Sprint(got["ignores"]) != fmt.Sprint([]any{float64(0x00201000), "/Volumes/owners off"}) {
+				t.Errorf("statfs_fields: %v", got["ignores"])
+			}
+			if fmt.Sprint(got["keeps"]) != fmt.Sprint([]any{float64(0x00001000), "/Volumes/owners off"}) {
+				t.Errorf("statfs_fields without the flag: %v", got["keeps"])
+			}
+			for _, name := range []string{"short", "no block size", "type unended", "no type", "type not a name", "mount not absolute", "mount unended"} {
+				if text, _ := got[name].(string); !strings.HasPrefix(text, "ValueError: ") {
+					t.Errorf("statfs_fields read a layout that is not statfs's (%s): %v", name, got[name])
+				}
+			}
+			judged := func(name string) ([]string, float64) {
+				entry, _ := got[name].(map[string]any)
+				list, _ := entry["problems"].([]any)
+				problems := make([]string, 0, len(list))
+				for _, p := range list {
+					problems = append(problems, fmt.Sprint(p))
+				}
+				calls, _ := entry["calls"].(float64)
+				return problems, calls
+			}
+			// One volume here: its flags are read once, by "/", the first
+			// folder reached, and a volume that ignores ownership is said
+			// once, however many folders and files the walk reaches on it.
+			for name, want := range map[string][]string{
+				"judge ignores":           {ignores},
+				"judge keeps":             {},
+				"judge cannot read":       {"/: whether its volume ignores ownership cannot be read (Permission denied)"},
+				"judge unreadable layout": {"/: whether its volume ignores ownership cannot be read (statfs does not read as build reads it: f_bsize 0)"},
+			} {
+				problems, calls := judged(name)
+				if !slices.Equal(problems, want) || calls != 1 {
+					t.Errorf("%s: %q after %v reads of statfs, want %q after one", name, problems, calls, want)
+				}
+			}
+			inputs := fmt.Sprint(got["inputs"])
+			for _, label := range []string{"GOROOT: ", "the temporary folder: ", "the checkout: ", "the payload folder: "} {
+				if !strings.Contains(inputs, label+ignores) {
+					t.Errorf("build_input_problems does not refuse %son a volume that ignores ownership: %s", label, inputs)
+				}
 			}
 		})
 	}

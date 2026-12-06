@@ -1837,10 +1837,11 @@ def cmd_rollback(args):
 # --- go build info ---
 # Go build info, read from a binary without running it: the Go version, the
 # main package and the build settings, as `go version -m` prints them. The
-# AGS upgrade (scripts/internal/remote_alpha_upgrade_ags.py) and the ES
-# upgrade (scripts/internal/remote_alpha_upgrade_es.py) carry this block
-# word for word, and a test holds them together. It raises the carrier's
-# Refusal.
+# AGS upgrade (scripts/internal/remote_alpha_upgrade_ags.py), the ES upgrade
+# (scripts/internal/remote_alpha_upgrade_es.py) and the ES binary deployment's
+# build (scripts/internal/remote_alpha_deploy_es_binaries_build.py) carry this
+# block word for word, and a test holds them together. It raises the
+# carrier's Refusal.
 GO_BUILDINFO_MAGIC = b"\xff Go buildinf:"
 
 
@@ -2029,11 +2030,18 @@ def build_settings_problem(blob, what):
 # checkout whose tracked files differ from the commit, compared the same
 # way, so that what is built is what the caller sees (untracked and ignored
 # files do not matter, since the clone does not hold them). go's builds run
-# with umask 077. The AGS upgrade (scripts/internal/remote_alpha_upgrade_ags.py)
-# and the ES upgrade (scripts/internal/remote_alpha_upgrade_es.py) carry this
+# with umask 077. Other files of the commit that a carrier hands on with
+# the binaries (files) come from the clone too, each read once and compared
+# with the commit's tree by its git blob hash and mode before the clone's
+# last comparison, so they are the commit's by construction and never the
+# caller's worktree copies. The AGS upgrade (scripts/internal/remote_alpha_upgrade_ags.py),
+# the ES upgrade (scripts/internal/remote_alpha_upgrade_es.py) and the ES
+# binary deployment's build
+# (scripts/internal/remote_alpha_deploy_es_binaries_build.py) carry this
 # block word for word, and a test holds them together. hermetic_build runs
-# every build, and go_build is the one place where they run go build. The
-# block raises the carrier's Refusal and reads its SUPPORTED_GO_VERSION.
+# every build, and go_build is the one place where the remote alpha scripts
+# run go build (a test refuses one elsewhere). The block raises the
+# carrier's Refusal and reads its SUPPORTED_GO_VERSION.
 BUILD_PATH = "/usr/bin:/bin"
 BUILD_UMASK = 0o077
 BUILD_INPUTS_SHOWN = 20
@@ -2207,17 +2215,112 @@ def build_acl_problem(path, st, builder, any_list=False):
     return None
 
 
+
+# A macOS volume mounted with ownership ignored (MNT_IGNORE_OWNERSHIP of
+# statfs's f_flags, Finder's "Ignore ownership on this volume", mount's
+# noowners, hdiutil's -owners off) reports every file to an account other
+# than root as owned by that account (xnu bsd/vfs/kpi_vfs.c,
+# vnode_attr_handle_uid_and_gid: uid 99 becomes the caller's uid), so the
+# owner check passes there for every account, and every account may change
+# what it holds (RT95-4 of the red-team of PR 95). build_path_problems
+# refuses a folder or file on such a volume. statfs is read through
+# libSystem with the layout of xnu's bsd/sys/mount.h for 64-bit inodes
+# (__DARWIN_STRUCT_STATFS64; the symbol statfs$INODE64 on x86_64, statfs on
+# arm64): f_bsize at byte 0, f_flags at 64, f_fstypename (16 bytes) at 72,
+# f_mntonname (MAXPATHLEN, 1024 bytes) at 88, 2168 bytes in all. A layout
+# that does not read so is refused, as is a statfs that fails.
+BUILD_STATFS_SIZE = 2168
+BUILD_STATFS_FLAGS_AT = 64
+BUILD_STATFS_FSTYPENAME_AT = 72
+BUILD_STATFS_MNTONNAME_AT = 88
+BUILD_MNT_IGNORE_OWNERSHIP = 0x00200000
+BUILD_DARWIN_STATFS = {}
+
+
+def statfs_fields(raw):
+    """(f_flags, f_mntonname) of raw, a macOS struct statfs as
+    BUILD_STATFS_SIZE bytes in host order; raises ValueError when raw does
+    not read as that layout."""
+    if len(raw) != BUILD_STATFS_SIZE:
+        raise ValueError(f"{len(raw)} bytes")
+    bsize = struct.unpack_from("=I", raw, 0)[0]
+    flags = struct.unpack_from("=I", raw, BUILD_STATFS_FLAGS_AT)[0]
+    fstype = raw[BUILD_STATFS_FSTYPENAME_AT:BUILD_STATFS_MNTONNAME_AT]
+    mnt = raw[BUILD_STATFS_MNTONNAME_AT:BUILD_STATFS_MNTONNAME_AT + 1024]
+    name = fstype.split(b"\0", 1)[0]
+    if (not bsize or b"\0" not in fstype or not name or not all(c.isalnum() or c in "_-" for c in name.decode("ascii", "replace"))
+            or b"\0" not in mnt or not mnt.startswith(b"/")):
+        raise ValueError(f"f_bsize {bsize}, f_fstypename {fstype!r}, f_mntonname {mnt[:64]!r}")
+    return flags, os.fsdecode(mnt.split(b"\0", 1)[0])
+
+
+def darwin_statfs(path):
+    """(f_flags, f_mntonname) of the volume that holds path, by statfs on
+    macOS (statfs_fields)."""
+    if not BUILD_DARWIN_STATFS:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        call = getattr(libc, "statfs$INODE64" if os.uname().machine == "x86_64" else "statfs")
+        call.restype = ctypes.c_int
+        call.argtypes = (ctypes.c_char_p, ctypes.c_char_p)
+        BUILD_DARWIN_STATFS["statfs"] = call
+    buf = ctypes.create_string_buffer(BUILD_STATFS_SIZE)
+    if BUILD_DARWIN_STATFS["statfs"](os.fsencode(path), buf) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), path)
+    return statfs_fields(buf.raw)
+
+
+# How build_path_problems reads a volume's flags: statfs on macOS; no other
+# system ignores ownership so.
+BUILD_VOLUME_FLAGS = darwin_statfs if sys.platform == "darwin" else None
+
+
+def build_volume_problem(path):
+    """Why the volume that holds path (a folder or regular file, not a link)
+    lets every account own what it holds, or None (BUILD_VOLUME_FLAGS)."""
+    try:
+        flags, mnt = BUILD_VOLUME_FLAGS(path)
+    except OSError as exc:
+        return f"{path}: whether its volume ignores ownership cannot be read ({exc.strerror})"
+    except ValueError as exc:
+        return f"{path}: whether its volume ignores ownership cannot be read (statfs does not read as build reads it: {exc})"
+    if flags & BUILD_MNT_IGNORE_OWNERSHIP:
+        return (f"{path} lies on a volume that ignores ownership (mounted on {mnt}), where every account "
+                f"sees itself as the owner of every file")
+    return None
+
 def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=False):
     """Why an account other than builder and root could change path (a
     folder, or with kind "file" a regular file), or []. walk: everything in
     the folder too. sticky_ok: the folder itself may be writable by others
-    when it has the sticky bit."""
+    when it has the sticky bit.
+
+    The path is followed one name at a time, as the kernel follows it: each
+    symbolic link on the way is read and its target followed from the folder
+    that holds the link (from / when the target is absolute), and ".." goes
+    up from the folder reached so far, which after a link is where the link
+    led. Every folder and link reached is judged, so a link in the middle of
+    a path, and the folder that holds it, are judged too, however many links
+    the path passes through (RT95-1 of the red-team of PR 95). On macOS a
+    folder or file on a volume that ignores ownership is refused
+    (build_volume_problem, RT95-4)."""
     if not isinstance(path, str) or not os.path.isabs(path):
         return [f"{path!r} is not an absolute path"]
     problems = []
     judged = set()
+    volumes = set()
 
     def judge(shown, st, sticky):
+        if (shown, sticky) in judged:
+            return
+        judged.add((shown, sticky))
+        # Once for each volume reached, by its first folder or file: a
+        # link lies on the volume of the folder that holds it.
+        if BUILD_VOLUME_FLAGS and not stat.S_ISLNK(st.st_mode) and st.st_dev not in volumes:
+            volumes.add(st.st_dev)
+            volume = build_volume_problem(shown)
+            if volume:
+                problems.append(volume)
         if st.st_uid not in (0, builder):
             problems.append(f"{shown} belongs to uid {st.st_uid}")
         mode = stat.S_IMODE(st.st_mode)
@@ -2227,43 +2330,63 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
         if acl:
             problems.append(acl)
 
-    real = os.path.realpath(path)
-    nearest = None
-    # The path as given, whose links the folders they are in hold, and the
-    # path they lead to.
-    for candidate in dict.fromkeys((os.path.normpath(path), real)):
-        parts = [part for part in candidate.split("/") if part]
-        nearest = None
-        for i in range(len(parts) + 1):
-            shown = "/" + "/".join(parts[:i])
-            leaf = i == len(parts)
+    def found():
+        return list(dict.fromkeys(problems))
+
+    names = [name for name in path.split("/") if name]
+    real = "/"
+    links = 0
+    try:
+        judge("/", os.lstat("/"), True)
+        while names:
+            name = names.pop(0)
+            if name == ".":
+                continue
+            if name == "..":
+                real = os.path.dirname(real)
+                continue
+            shown = os.path.join(real, name)
             try:
                 st = os.lstat(shown)
             except FileNotFoundError:
+                # Not there yet: judged below by the folder it would go in.
+                names.insert(0, name)
                 break
-            except OSError as exc:
-                return problems + [f"{shown}: {exc.strerror}"]
-            nearest = shown
-            if shown in judged:
-                continue
-            judged.add(shown)
             if stat.S_ISLNK(st.st_mode):
                 judge(shown, st, False)
-            elif leaf and kind == "file":
-                if not stat.S_ISREG(st.st_mode):
-                    problems.append(f"{shown} is not a regular file")
-                judge(shown, st, False)
-            elif not stat.S_ISDIR(st.st_mode):
-                return problems + [f"{shown} is not a folder"]
+                links += 1
+                if links > 40:
+                    return found() + [f"{path}: too many symbolic links on the way"]
+                target = os.readlink(shown)
+                if target.startswith("/"):
+                    real = "/"
+                names = [part for part in target.split("/") if part] + names
+            elif stat.S_ISDIR(st.st_mode):
+                judge(shown, st, True)
+                real = shown
+            elif names:
+                return found() + [f"{shown} is not a folder"]
             else:
-                judge(shown, st, sticky_ok if leaf else True)
-    if nearest != real:
-        if kind == "file":
-            return problems + [f"{path} does not exist"]
-        mode = stat.S_IMODE(os.lstat(nearest).st_mode)
-        if mode & 0o022 and mode & stat.S_ISVTX:
-            problems.append(f"{path} does not exist, and another account could make it first in {nearest}")
-        return problems
+                real = shown
+        if names:
+            if kind == "file":
+                return found() + [f"{path} does not exist"]
+            mode = stat.S_IMODE(os.lstat(real).st_mode)
+            if mode & 0o022 and mode & stat.S_ISVTX:
+                problems.append(f"{path} does not exist, and another account could make it first in {real}")
+            return found()
+        st = os.lstat(real)
+    except OSError as exc:
+        return found() + [f"{exc.filename or path}: {exc.strerror}"]
+    # Where the path leads, judged as the path itself.
+    if kind == "file":
+        if not stat.S_ISREG(st.st_mode):
+            problems.append(f"{real} is not a regular file")
+        judge(real, st, False)
+    elif not stat.S_ISDIR(st.st_mode):
+        return found() + [f"{real} is not a folder"]
+    else:
+        judge(real, st, sticky_ok)
     if walk:
         def walk_error(exc):
             problems.append(f"{exc.filename}: {exc.strerror}")
@@ -2282,7 +2405,7 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
                     problems.append(f"{entry} is neither a folder nor a regular file")
                 else:
                     judge(entry, st, False)
-    return problems
+    return found()
 
 
 def build_input_problems(builder, goroot, tmpdir, checkout, out_dir):
@@ -2481,6 +2604,41 @@ def checkout_changes_refusal(problems, commit):
             "; commit or stash the changes; nothing was built")
 
 
+def clone_files(clone, git_env, names):
+    """The bytes and git mode of each path of names in the build's clone,
+    {name: (bytes, b"100644" or b"100755")}, each read once and compared with
+    the clone's commit by its git blob hash and mode; it follows no link."""
+    git = shutil.which("git", path=BUILD_PATH) or "git"
+    proc = build_run([git, "ls-tree", "-z", "--full-tree", "HEAD", "--"] + list(names), git_env, clone)
+    if proc.returncode != 0:
+        raise Refusal(f"git ls-tree failed: {proc.stderr.decode(errors='replace').strip()[:200]}")
+    want = {}
+    for record in proc.stdout.split(b"\0"):
+        if record:
+            meta, _, name = record.partition(b"\t")
+            fields = meta.split(b" ")
+            if len(fields) == 3:
+                want[os.fsdecode(name)] = (fields[0], fields[2].decode("ascii", "replace"))
+    copies = {}
+    for name in names:
+        mode, oid = want.get(name, (None, None))
+        if mode not in (b"100644", b"100755"):
+            raise Refusal(f"{name} is not a file of the commit")
+        try:
+            fd = os.open(os.path.join(clone, name), os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) |
+                         getattr(os, "O_CLOEXEC", 0))
+        except OSError as exc:
+            raise Refusal(f"the build's clone: {name}: {exc.strerror}") from None
+        with os.fdopen(fd, "rb") as handle:
+            st = os.fstat(handle.fileno())
+            data = handle.read()
+        digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", b"blob %d\0" % len(data) + data).hexdigest()
+        if not stat.S_ISREG(st.st_mode) or digest != oid or bool(st.st_mode & stat.S_IXUSR) != (mode == b"100755"):
+            raise Refusal(clone_tree_refusal([f"{name} differs from the commit"], after=True))
+        copies[name] = (data, mode)
+    return copies
+
+
 def remove_build_root(root):
     """Remove the build root, where go makes the module cache read-only."""
     for top, dirs, _ in os.walk(root):
@@ -2494,12 +2652,14 @@ def remove_build_root(root):
     shutil.rmtree(root, ignore_errors=True)
 
 
-def hermetic_build(go, checkout, commit, out_dir, packages, check_binary):
+def hermetic_build(go, checkout, commit, out_dir, packages, check_binary, files=()):
     """Build each (name, package) of packages, a main package of commit as
     the checkout at checkout holds it, with the go program go, in a new
-    build root, and return ({name: the binary's bytes}, the Go version).
-    out_dir: the payload folder the carrier makes next; check_binary(name,
-    data) raises the carrier's Refusal for a binary it does not take."""
+    build root, and return ({name: the binary's bytes}, the Go version,
+    clone_files of files). out_dir: the payload folder the carrier makes
+    next; check_binary(name, data) raises the carrier's Refusal for a binary
+    it does not take; files: other paths of the commit the carrier hands on,
+    taken from the build's clone (clone_files)."""
     builder = os.geteuid()
     problems = [f"the go program: {p}" for p in build_path_problems(go, builder, kind="file")]
     if problems:
@@ -2574,10 +2734,11 @@ def hermetic_build(go, checkout, commit, out_dir, packages, check_binary):
             with open(out, "rb") as handle:
                 blobs[name] = handle.read()
             check_binary(name, blobs[name])
+        copies = clone_files(clone, git_env, files) if files else {}
         problems = clone_tree_problems(clone, git_env)
         if problems:
             raise Refusal(clone_tree_refusal(problems, after=True))
-        return blobs, version
+        return blobs, version, copies
     finally:
         remove_build_root(root)
 
@@ -2625,7 +2786,7 @@ def cmd_build(args):
         raise Refusal("the commit must be a full lower-case 40-character SHA-1")
     if os.path.lexists(out_dir):
         raise Refusal(f"the payload folder {out_dir} already exists (File exists); name a new one")
-    blobs, version = hermetic_build(args.go, repo, args.commit, out_dir, [(name, package) for name, package, _ in PAYLOAD],
+    blobs, version, _ = hermetic_build(args.go, repo, args.commit, out_dir, [(name, package) for name, package, _ in PAYLOAD],
                                     lambda name, blob: check_payload_binary(name, blob, args.commit))
     sums = write_payload(out_dir, blobs)
     prov = {"schema": PROVENANCE_SCHEMA, "commit": args.commit, "go_version": version, "vcs_modified": False,

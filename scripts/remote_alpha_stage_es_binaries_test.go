@@ -399,7 +399,7 @@ func TestRemoteAlphaESBinaryDeploymentStageUploadsExactMinimalHelperTree(t *test
 	shellBody := fmt.Sprintf(`
 remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() {
   local payload_dir=$1
-  mkdir -p "$payload_dir"
+`+esBinaryStageFakeScripts+`  mkdir -p "$payload_dir"
   printf 'es\n' > "$payload_dir/es"
   chmod 0755 "$payload_dir/es"
   printf 'runtime\n' > "$payload_dir/es-runtime-support"
@@ -580,7 +580,7 @@ func TestRemoteAlphaESBinaryDeploymentStageInstallFailureRecordsCleanupAndSkipsA
 	shellBody := fmt.Sprintf(`
 remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() {
   local payload_dir=$1
-  mkdir -p "$payload_dir"
+`+esBinaryStageFakeScripts+`  mkdir -p "$payload_dir"
   printf 'es\n' > "$payload_dir/es"
   chmod 0755 "$payload_dir/es"
   printf 'runtime\n' > "$payload_dir/es-runtime-support"
