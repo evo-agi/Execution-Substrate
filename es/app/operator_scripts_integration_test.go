@@ -212,6 +212,7 @@ func TestBringupScriptUpCheckDownFullProfile(t *testing.T) {
 		Authorization: esconfig.AuthorizationConfig{
 			AllowedSPIFFEPathPrefixes: []string{"operator/local"},
 		},
+		AdmissionPolicy: todaysWorkloadGrants([]string{"operator/local"}, fixture.agsKeyID),
 		Dependencies: esconfig.DependenciesConfig{
 			ArtifactRegistry: esconfig.DependencyConfig{
 				BaseURL:        "https://127.0.0.1:" + itoa(t, arsPort),
@@ -276,6 +277,11 @@ func TestBringupScriptUpCheckDownFullProfile(t *testing.T) {
 	nomadDataDir := filepath.Join(rootDir, "nomad-data")
 	if err := os.MkdirAll(nomadDataDir, 0o755); err != nil {
 		t.Fatalf("mkdir nomad data dir: %v", err)
+	}
+	// Readiness refuses a Nomad that does not encrypt its gossip, so this
+	// Nomad starts with a keyring the setup script's issuer wrote.
+	if err := issueNomadGossipKeyring(nomadDataDir); err != nil {
+		t.Fatal(err)
 	}
 	nomadConfig := []byte(strings.TrimSpace(`
 data_dir = "`+nomadDataDir+`"
@@ -940,6 +946,7 @@ func runFullHealthCheckAgainstFakeNomad(t *testing.T, devMode bool, nodeNetworks
 					"Plugins":    supportedNomadDockerPluginAgentConfig(),
 					"TLSConfig":  supportedNomadTLSAgentConfig(),
 				},
+				"stats": supportedNomadAgentStats(),
 			})
 		case "/v1/nodes":
 			_ = json.NewEncoder(w).Encode([]map[string]any{

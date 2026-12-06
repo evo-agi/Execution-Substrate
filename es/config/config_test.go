@@ -1,6 +1,9 @@
 package config
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -9,7 +12,9 @@ import (
 	"testing"
 	"unicode"
 
+	"execution-substrate/internal/callerauth"
 	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig/v1"
+	"execution-substrate/internal/testutil"
 )
 
 func TestExecutionConfigValidateAllowsDefaultRuntimeIdentityTmpfsSize(t *testing.T) {
@@ -131,8 +136,24 @@ func TestRetainedResultAuditF1SubmitExamplesPassFullConfigValidation(t *testing.
 		"es.operator_and_control_plane.json",
 	} {
 		t.Run(name, func(t *testing.T) {
-			data, err := os.ReadFile(filepath.Join("..", "..", ".examples", "config", name))
+			data, err := os.ReadFile(testutil.Path(filepath.Join(".examples", "config", name)))
 			if err != nil {
+				t.Fatal(err)
+			}
+			// The examples carry known verification keys, which ES refuses
+			// (contracts.md section 3B); everything else validates.
+			var asIs Config
+			if err := json.Unmarshal(data, &asIs); err != nil {
+				t.Fatalf("decode example: %v", err)
+			}
+			if err := asIs.Validate(); err == nil || !strings.Contains(err.Error(), "is a known key") {
+				t.Fatalf("example with its known keys: got %v, want the known-key refusal", err)
+			}
+			var doc map[string]any
+			if err := json.Unmarshal(data, &doc); err != nil {
+				t.Fatalf("decode example: %v", err)
+			}
+			if data, err = json.Marshal(testutil.WithFreshSigningKeys(t, doc)); err != nil {
 				t.Fatal(err)
 			}
 			var cfg Config
@@ -430,7 +451,7 @@ func TestAdmissionPolicyConfigValidateAcceptsHarmlessStaticScriptLiteralMarker(t
 }
 
 func TestConfiguredLiteralPolicyDemoExampleActivatesAdmissionPolicy(t *testing.T) {
-	examplePath := filepath.Join("..", "..", ".examples", "config", "es.configured_literal_policy_demo.json")
+	examplePath := testutil.Path(filepath.Join(".examples", "config", "es.configured_literal_policy_demo.json"))
 	raw, err := os.ReadFile(examplePath)
 	if err != nil {
 		t.Fatalf("read configured literal policy demo example: %v", err)
@@ -1082,22 +1103,22 @@ func validTestConfigJSON() string {
     "trust_model": {
       "algorithm": "ed25519",
       "key_id": "test-key",
-      "public_key_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+      "public_key_hex": "` + testVerificationPublicKeyHex + `"
     },
     "provenance": {
       "algorithm": "ed25519",
       "key_id": "test-key",
-      "public_key_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+      "public_key_hex": "` + testVerificationPublicKeyHex + `"
     },
     "derivation_attestation": {
       "algorithm": "ed25519",
       "key_id": "test-key",
-      "public_key_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+      "public_key_hex": "` + testVerificationPublicKeyHex + `"
     },
     "workload_identity_binding": {
       "algorithm": "ed25519",
       "key_id": "test-key",
-      "public_key_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+      "public_key_hex": "` + testVerificationPublicKeyHex + `"
     }
   },
   "workload_vault_auth": {
@@ -1121,7 +1142,7 @@ func validTestSignerVerifierConfig() SignerVerifierConfig {
 	return SignerVerifierConfig{
 		Algorithm:    "ed25519",
 		KeyID:        "test-key",
-		PublicKeyHex: strings.Repeat("00", 32),
+		PublicKeyHex: testVerificationPublicKeyHex,
 	}
 }
 
@@ -1305,3 +1326,87 @@ func TestNomadTokenFileMustStayOutsideExecutionStorageAndDifferFromTheResultKey(
 		})
 	}
 }
+
+// security.namespace_issuers binds caller namespaces to client CAs; ES
+// refuses at startup any list the shared caller authentication rule refuses,
+// and names the entry.
+func TestSecurityNamespaceIssuersAreCheckedAtStartup(t *testing.T) {
+	digestA := strings.Repeat("ab", 32)
+	digestB := strings.Repeat("cd", 32)
+	cfg := validTestConfig()
+	cfg.Security.NamespaceIssuers = []callerauth.NamespaceIssuerConfig{{PathPrefix: "user", IssuerCertificateSHA256: digestA}}
+	path := filepath.Join(t.TempDir(), "es.json")
+	encoded, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), `"namespace_issuers":[{"path_prefix":"user","issuer_certificate_sha256":"`+digestA+`"}]`) {
+		t.Fatalf("security.namespace_issuers is not spelled as documented: %s", encoded)
+	}
+	if err := os.WriteFile(path, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load refuses a valid namespace_issuers list: %v", err)
+	}
+	issuers, err := loaded.Security.ParsedNamespaceIssuers()
+	if err != nil || len(issuers) != 1 || issuers[0].PathPrefix() != "user" || issuers[0].CASHA256() != digestA {
+		t.Fatalf("ParsedNamespaceIssuers = %v, %v", issuers, err)
+	}
+
+	cfg.Security.NamespaceIssuers = nil
+	if issuers, err := cfg.Security.ParsedNamespaceIssuers(); err != nil || len(issuers) != 0 {
+		t.Fatalf("no namespace_issuers: %v, %v", issuers, err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		entries []callerauth.NamespaceIssuerConfig
+		want    string
+	}{
+		{"empty path", []callerauth.NamespaceIssuerConfig{{PathPrefix: "", IssuerCertificateSHA256: digestA}}, "security.namespace_issuers[0]: path_prefix"},
+		{"leading slash", []callerauth.NamespaceIssuerConfig{{PathPrefix: "user", IssuerCertificateSHA256: digestA}, {PathPrefix: "/operator", IssuerCertificateSHA256: digestB}}, "security.namespace_issuers[1]: path_prefix"},
+		{"upper-case digest", []callerauth.NamespaceIssuerConfig{{PathPrefix: "user", IssuerCertificateSHA256: strings.ToUpper(digestA)}}, "security.namespace_issuers[0]: issuer_certificate_sha256"},
+		{"short digest", []callerauth.NamespaceIssuerConfig{{PathPrefix: "user", IssuerCertificateSHA256: digestA[:62]}}, "security.namespace_issuers[0]: issuer_certificate_sha256"},
+		{"one CA for two namespaces", []callerauth.NamespaceIssuerConfig{{PathPrefix: "user", IssuerCertificateSHA256: digestA}, {PathPrefix: "operator", IssuerCertificateSHA256: digestA}}, "security.namespace_issuers: entries 0 and 1 bind the same CA"},
+		{"nested namespaces", []callerauth.NamespaceIssuerConfig{{PathPrefix: "user", IssuerCertificateSHA256: digestA}, {PathPrefix: "user/team", IssuerCertificateSHA256: digestB}}, "security.namespace_issuers: entries 0 and 1 bind overlapping namespaces"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			cfg.Security.NamespaceIssuers = tc.entries
+			err := cfg.Validate()
+			if err == nil || !strings.HasPrefix(err.Error(), tc.want) {
+				t.Fatalf("Validate = %v, want an error starting %q", err, tc.want)
+			}
+		})
+	}
+
+	var raw map[string]any
+	if err := json.Unmarshal(encoded, &raw); err != nil {
+		t.Fatal(err)
+	}
+	raw["security"].(map[string]any)["namespace_issuers"] = []any{map[string]any{"path_prefix": "user", "issuer_certificate_sha256": digestA, "issuer": "x"}}
+	extra, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, extra, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), `unknown field "issuer"`) {
+		t.Fatalf("Load accepts an unknown field in a namespace_issuers entry: %v", err)
+	}
+}
+
+// testVerificationPublicKeyHex is a key generated for this test run. A
+// placeholder such as 32 zero bytes is not a key: it is a point of small
+// order, for which anyone can sign, and ES refuses it (contracts.md, section
+// 3B).
+var testVerificationPublicKeyHex = func() string {
+	public, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(public)
+}()

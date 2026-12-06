@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
@@ -18,7 +19,9 @@ import (
 	"unicode/utf8"
 
 	"execution-substrate/internal/callerallowlist"
+	"execution-substrate/internal/callerauth"
 	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig/v1"
+	"execution-substrate/internal/knownkeys"
 )
 
 type Config struct {
@@ -51,6 +54,16 @@ type TLSConfig struct {
 
 type SecurityConfig struct {
 	BootstrapIssuerCommonName string `json:"bootstrap_issuer_common_name"`
+	// NamespaceIssuers binds caller path namespaces to the client CA that
+	// may vouch for them, and each such CA to its namespace. See
+	// internal/callerauth.NamespaceIssuer. Empty means no binding.
+	NamespaceIssuers []callerauth.NamespaceIssuerConfig `json:"namespace_issuers,omitempty"`
+}
+
+// ParsedNamespaceIssuers returns security.namespace_issuers in the form the
+// caller authenticator applies, or the reason the list is refused.
+func (c SecurityConfig) ParsedNamespaceIssuers() ([]callerauth.NamespaceIssuer, error) {
+	return callerauth.ParseNamespaceIssuers("security.namespace_issuers", c.NamespaceIssuers)
 }
 
 type AuthorizationConfig struct {
@@ -77,6 +90,7 @@ type DependencyConfig struct {
 
 type AdmissionPolicyConfig struct {
 	ConfiguredStaticScriptLiteralDeny *ConfiguredStaticScriptLiteralDenyPolicyConfig `json:"configured_static_script_literal_deny,omitempty"`
+	WorkloadGrants                    *WorkloadGrantsConfig                          `json:"workload_grants,omitempty"`
 }
 
 type ConfiguredStaticScriptLiteralDenyPolicyMode string
@@ -202,14 +216,13 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("config path is required")
 	}
 
-	file, err := os.Open(path)
+	document, err := os.ReadFile(path)
 	if err != nil {
 		return Config{}, fmt.Errorf("open config: %w", err)
 	}
-	defer file.Close()
 
 	var cfg Config
-	decoder := json.NewDecoder(file)
+	decoder := json.NewDecoder(bytes.NewReader(document))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&cfg); err != nil {
 		return Config{}, fmt.Errorf("decode config: %w", err)
@@ -217,6 +230,9 @@ func Load(path string) (Config, error) {
 	var trailing json.RawMessage
 	if err := decoder.Decode(&trailing); err != io.EOF {
 		return Config{}, fmt.Errorf("decode config: trailing data after first JSON document")
+	}
+	if err := refuseAmbiguousKeys(document, cfg); err != nil {
+		return Config{}, fmt.Errorf("decode config: %w", err)
 	}
 
 	if err := cfg.Validate(); err != nil {
@@ -256,6 +272,9 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.Security.BootstrapIssuerCommonName) == "" {
 		return fmt.Errorf("security.bootstrap_issuer_common_name is required")
 	}
+	if _, err := c.Security.ParsedNamespaceIssuers(); err != nil {
+		return err
+	}
 	if err := c.Authorization.Validate("authorization"); err != nil {
 		return err
 	}
@@ -286,6 +305,11 @@ func (c Config) Validate() error {
 	}
 	if err := c.Verification.WorkloadIdentityBinding.Validate("verification.workload_identity_binding"); err != nil {
 		return err
+	}
+	if c.AdmissionPolicy != nil && c.AdmissionPolicy.WorkloadGrants != nil {
+		if err := c.AdmissionPolicy.WorkloadGrants.validateAgainstConfig("admission_policy.workload_grants", c.Verification.Provenance.KeyID, c.Authorization.AllowedSPIFFEPathPrefixes); err != nil {
+			return err
+		}
 	}
 
 	if err := c.WorkloadVaultAuth.Validate(); err != nil {
@@ -346,6 +370,11 @@ func (c DependencyConfig) Validate(field string) error {
 func (c AdmissionPolicyConfig) Validate() error {
 	if c.ConfiguredStaticScriptLiteralDeny != nil {
 		if err := c.ConfiguredStaticScriptLiteralDeny.Validate("admission_policy.configured_static_script_literal_deny"); err != nil {
+			return err
+		}
+	}
+	if c.WorkloadGrants != nil {
+		if err := c.WorkloadGrants.Validate("admission_policy.workload_grants"); err != nil {
 			return err
 		}
 	}
@@ -709,7 +738,9 @@ func (s SignerVerifierConfig) Validate(field string) error {
 	if len(decoded) != ed25519.PublicKeySize {
 		return fmt.Errorf("%s.public_key_hex must be a %d-byte Ed25519 public key", field, ed25519.PublicKeySize)
 	}
-	return nil
+	// ES trusting a known key would admit evidence or a trust policy that
+	// anyone signed (.docs/system_overview/contracts.md, section 3B).
+	return knownkeys.Check(field+".public_key_hex", decoded)
 }
 
 func (c WorkloadVaultAuthConfig) Validate() error {

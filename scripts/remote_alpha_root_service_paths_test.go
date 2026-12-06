@@ -10,6 +10,7 @@ package scripts_test
 // see owners change.
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -371,7 +372,21 @@ func TestRemoteAlphaResetDisposableVaultNeverHandsOverAPlantedRaftLink(t *testin
 		}()
 		output, err := f.replace(t, false)
 		close(stop)
-		attackerWon := <-won
+		symlinkSucceeded := <-won
+		// What is at the raft path, not os.Symlink's result, says whether the
+		// link was planted. os.Symlink can report an error for a link it made:
+		// Go retries a symlink call that fails with EINTR, and the retry then
+		// fails with EEXIST. A macOS run saw the reset stop at a link that the
+		// racing process had reported as not made. The racing process has
+		// stopped by now, and only it and the reset write the raft path.
+		info, lstatErr := os.Lstat(f.raft)
+		if lstatErr != nil && !errors.Is(lstatErr, os.ErrNotExist) {
+			t.Fatalf("trial %d: lstat %s: %v\n%s", i, f.raft, lstatErr, output)
+		}
+		attackerWon := lstatErr == nil && info.Mode()&os.ModeSymlink != 0
+		if symlinkSucceeded && !attackerWon {
+			t.Fatalf("trial %d: the racing process planted its link, but %s is no longer that link\n%s", i, f.raft, output)
+		}
 		if got := rootPathStat(t, f.victim); got != victim {
 			t.Fatalf("trial %d: the victim directory changed from %+v to %+v\n%s", i, victim, got, output)
 		}
@@ -863,16 +878,32 @@ func byPathOwnershipChangeLines(source string) []string {
 //
 // 70_linux_setup.sh's three lines for Nomad's TLS material came with the
 // Nomad lock's part 2b. install -d makes /etc/nomad.d/tls root:root 0755
-// inside /etc/nomad.d, which setup makes root:root 0755 two lines before. In
+// inside /etc/nomad.d, which setup makes root:root 0755 before, and removes
+// a link at /etc/nomad.d/tls before (Nomad's package gives /etc/nomad.d to
+// the nomad account on every install or upgrade; audit 46, P46-1). In
 // nomad_tls_issue, which runs as root on a host, one line makes the
 // destination folder 0755 (setup's /etc/nomad.d/tls, or the same folder
 // when remote_alpha_upgrade_es.py creates it after checking that
 // /etc/nomad.d is root:root 0755 and that the folder does not exist yet),
 // and the other sets the modes of the new files inside the caller's own
-// mktemp -d folder (0700), which no one else can enter.
+// mktemp -d folder (0700), which no one else can enter. Audit 46 (P46-1)
+// took out its two lines that re-owned and re-moded nomad.hcl by name, which
+// followed a link there: the file is now created root:root 0640 under a
+// temporary name and renamed into place. Re-check 48 (R48-1) made the
+// three install -d lines for Nomad's config, data and TLS folders one, in
+// nomad_folder_take_back, which also removes the folders' ACLs; and
+// nomad_config_write's new chmod 0640 sets the mode of the temporary file
+// that the same root shell has just created exclusively in the root-owned
+// /etc/nomad.d.
+//
+// remote_alpha_rotate_signing_keys.sh's two lines came with ES PR #76 and
+// are the text of its refusals (the advice to hand the clone to root, and
+// to make it writable by no one else); the wrapper changes no owner or
+// mode itself. remote_alpha_upgrade_ags.sh carries the same check word for
+// word, and its two lines are the same two refusals.
 var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/01_bringup.sh":                                           1,
-	"scripts/70_linux_setup.sh":                                       11,
+	"scripts/70_linux_setup.sh":                                       8,
 	"scripts/72_supported_local_setup.sh":                             7,
 	"scripts/73_supported_local_proof.sh":                             1,
 	"scripts/internal/control_plane.sh":                               3,
@@ -891,6 +922,8 @@ var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/internal/remote_alpha_vault_workload_auth_check.sh":      2,
 	"scripts/nomad_acl_setup.sh":                                      1,
 	"scripts/remote_alpha_operator.sh":                                10,
+	"scripts/remote_alpha_rotate_signing_keys.sh":                     2,
+	"scripts/remote_alpha_upgrade_ags.sh":                             2,
 	"scripts/remote_alpha_runtime_identity_helper_summary.sh":         2,
 }
 

@@ -25,6 +25,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	esconfig "execution-substrate/es/config"
+	"execution-substrate/internal/testutil"
 )
 
 // boxNomadHCL is the box's /etc/nomad.d/nomad.hcl as the read-only
@@ -414,8 +417,9 @@ func (h *upgradeHost) marked(name string) bool {
 
 // boxStartESConfig is the box's es.json where this upgrade starts: the
 // operator and control-plane example with Nomad at baseURL over plain HTTP,
-// none of the Nomad TLS keys, and the Nomad token file and retained-result
-// auth that ES PR #54's upgrade set.
+// none of the Nomad TLS keys, no workload grants (the box's build predates
+// them), and the Nomad token file and retained-result auth that ES PR #54's
+// upgrade set.
 func boxStartESConfig(t *testing.T, baseURL string) []byte {
 	t.Helper()
 	data, err := os.ReadFile(repoPath(".examples/config/es.operator_and_control_plane.json"))
@@ -426,6 +430,10 @@ func boxStartESConfig(t *testing.T, baseURL string) []byte {
 	if err := json.Unmarshal(data, &doc); err != nil {
 		t.Fatal(err)
 	}
+	// The box verifies with its own keys; the example's are known keys,
+	// which ES refuses (contracts.md section 3B).
+	testutil.WithFreshSigningKeys(t, doc)
+	delete(doc, "admission_policy")
 	nomad := doc["nomad"].(map[string]any)
 	nomad["base_url"] = baseURL
 	for _, key := range []string{"server_name", "root_ca_file", "server_spki_sha256"} {
@@ -440,6 +448,27 @@ func boxStartESConfig(t *testing.T, baseURL string) []byte {
 		t.Fatal(err)
 	}
 	return append(out, '\n')
+}
+
+// exampleOperatorAndControlPlaneAdmissionPolicy is the admission_policy of
+// the operator and control-plane example: today's workload grants for its
+// allowlist and provenance key, which the upgrade's migrate-config also
+// writes for that es.json.
+func exampleOperatorAndControlPlaneAdmissionPolicy(t *testing.T) map[string]any {
+	t.Helper()
+	data, err := os.ReadFile(repoPath(".examples/config/es.operator_and_control_plane.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	policy, ok := doc["admission_policy"].(map[string]any)
+	if !ok {
+		t.Fatal("the operator and control-plane example has no admission_policy")
+	}
+	return policy
 }
 
 func sha256Hex(data []byte) string {
@@ -496,12 +525,13 @@ func goBinaryWithBuildInfo(version, modinfo string) []byte {
 }
 
 // stampedBinary is a payload binary whose own build info names a Go
-// version, a commit and whether the checkout was modified.
+// version, a commit and whether the checkout was modified, with the other
+// build settings the remote alpha build writes (the go build info block).
 func stampedBinary(name, goVersion, revision, modified string) []byte {
 	return goBinaryWithBuildInfo(goVersion, "path\texecution-substrate/cmd/"+name+"\n"+
 		"mod\texecution-substrate\t(devel)\t\n"+
-		"build\t-buildmode=exe\nbuild\t-compiler=gc\nbuild\tCGO_ENABLED=0\nbuild\tGOARCH=amd64\nbuild\tGOOS=linux\n"+
-		"build\tvcs=git\nbuild\tvcs.revision="+revision+"\nbuild\tvcs.modified="+modified+"\n")
+		"build\t-buildmode=exe\nbuild\t-compiler=gc\nbuild\t-trimpath=true\nbuild\tCGO_ENABLED=0\nbuild\tGOARCH=amd64\nbuild\tGOOS=linux\n"+
+		"build\tGOAMD64=v1\nbuild\tvcs=git\nbuild\tvcs.revision="+revision+"\nbuild\tvcs.time=2026-12-04T00:00:00Z\nbuild\tvcs.modified="+modified+"\n")
 }
 
 // newESBuild and newRuntimeSupportBuild are the payload's binaries: clean
@@ -562,6 +592,8 @@ func newUpgradeHost(t *testing.T, helper string) *upgradeHost {
 	h.mkdir("etc/execution-substrate/retained-result-auth", 0o755)
 	h.write("etc/execution-substrate/retained-result-auth/es.key", strings.Repeat("k", 32), 0o400)
 	h.mkdir("var/backups", 0o755)
+	// Where apply, rollback and restore take the user identity helper's lock.
+	h.mkdir("run", 0o755)
 	// Nomad runs, on plain HTTP, and enforces ACLs.
 	h.mark("locked", "")
 
@@ -759,8 +791,9 @@ func serverKeyPin(t *testing.T, path string) string {
 }
 
 // upgradeLeftovers are the paths an apply leaves on the host even after a
-// rollback: its backups.
-var upgradeLeftovers = regexp.MustCompile(`^var/backups/execution-substrate-es-upgrade(/|$)`)
+// rollback: its backups, and the user identity helper's lock file, which apply
+// creates when no run of the helper has yet.
+var upgradeLeftovers = regexp.MustCompile(`^(var/backups/execution-substrate-es-upgrade(/|$)|run/execution-substrate-remote-alpha-user-identity\.lock$)`)
 
 func assertRestored(t *testing.T, before, after map[string]string) {
 	t.Helper()
@@ -867,8 +900,8 @@ spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 with open(sys.argv[2], "rb") as handle:
-    version, build = m.go_build_info(handle.read())
-print(json.dumps({"version": version, "build": build}))`
+    version, _, settings = m.go_build_info(handle.read())
+print(json.dumps({"version": version, "build": [f"{key}={value}" for key, value in settings.items()]}))`
 		read := exec.Command("python3", "-I", "-c", code, repoPath(upgradeESPython), binary)
 		read.Dir = dir
 		got, err := read.Output()
@@ -972,7 +1005,7 @@ func TestRemoteAlphaUpgradeESCheckChangesNothing(t *testing.T) {
 		}
 	}
 	esConfig := report["es_config"].(map[string]any)
-	if fmt.Sprint(esConfig["changes"]) != "[nomad.base_url nomad.server_name nomad.root_ca_file nomad.server_spki_sha256]" ||
+	if fmt.Sprint(esConfig["changes"]) != "[nomad.base_url nomad.server_name nomad.root_ca_file nomad.server_spki_sha256 admission_policy.workload_grants]" ||
 		esConfig["new_es_accepts_migrated_config"] != true {
 		t.Fatalf("es_config report: %v", esConfig)
 	}
@@ -1002,7 +1035,7 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 	helper := buildESConfigCheck(t)
 	writeESConfig := func(h *upgradeHost, edit func(doc map[string]any)) {
 		var doc map[string]any
-		_ = json.Unmarshal(boxStartESConfig(t, "http://127.0.0.1:4646"), &doc)
+		_ = json.Unmarshal(boxStartESConfig(h.t, "http://127.0.0.1:4646"), &doc)
 		edit(doc)
 		data, _ := json.Marshal(doc)
 		h.write("etc/execution-substrate/es.json", string(data), 0o640)
@@ -1052,8 +1085,35 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 				nomad := doc["nomad"].(map[string]any)
 				nomad["base_url"], nomad["server_name"] = "https://127.0.0.1:4646", "server.global.nomad"
 				nomad["root_ca_file"], nomad["server_spki_sha256"] = "/etc/nomad.d/tls/ca.pem", strings.Repeat("a", 64)
+				doc["admission_policy"] = exampleOperatorAndControlPlaneAdmissionPolicy(t)
 			})
 		}, "shape", "Nomad's TLS directory: absent; es.json: https keys, but nomad.server_spki_sha256 is not the key of the server certificate on disk"},
+		// The box's es.json as ES PR #60's upgrade left it on 2026-11-25: the
+		// start keys and the four Nomad TLS keys, no workload grants. This
+		// upgrade does not move it (it starts from locked-http); the upgrade
+		// between https commits (ES PR #67) does, and writes the grants.
+		{"es.json as an upgrade before workload grants left the box", func(h *upgradeHost) {
+			writeESConfig(h, func(doc map[string]any) {
+				nomad := doc["nomad"].(map[string]any)
+				nomad["base_url"], nomad["server_name"] = "https://127.0.0.1:4646", "server.global.nomad"
+				nomad["root_ca_file"], nomad["server_spki_sha256"] = "/etc/nomad.d/tls/ca.pem", strings.Repeat("a", 64)
+				if _, ok := doc["admission_policy"]; ok {
+					panic("the box's es.json has no admission_policy")
+				}
+			})
+		}, "shape", "es.json: https without workload grants (where an upgrade before workload grants left it; " +
+			"this upgrade starts from locked-http, and the upgrade between https commits moves it)"},
+		{"es.json has workload grants this upgrade did not write", func(h *upgradeHost) {
+			writeESConfig(h, func(doc map[string]any) {
+				nomad := doc["nomad"].(map[string]any)
+				nomad["base_url"], nomad["server_name"] = "https://127.0.0.1:4646", "server.global.nomad"
+				nomad["root_ca_file"], nomad["server_spki_sha256"] = "/etc/nomad.d/tls/ca.pem", strings.Repeat("a", 64)
+				policy := exampleOperatorAndControlPlaneAdmissionPolicy(t)
+				rules := policy["workload_grants"].(map[string]any)["rules"].([]any)
+				rules[0].(map[string]any)["artifact_type"] = "static-service"
+				doc["admission_policy"] = policy
+			})
+		}, "shape", "es.json: unknown (es.json already has an admission_policy other than the workload grants this upgrade writes; it was changed by something other than this upgrade)"},
 		{"the ES binaries are another build", func(h *upgradeHost) {
 			h.write("usr/local/lib/execution-substrate/bin/es", string(stampedBinary("es", "go1.26.5", strings.Repeat("a", 40), "false")), 0o755)
 		}, "shape", "the ES binaries: unknown (es built from " + strings.Repeat("a", 40) + ", es-runtime-support built from " + boxESCommit + ")"},
@@ -1111,7 +1171,7 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 
 		// The payload.
 		{"the payload is from another commit", func(h *upgradeHost) {
-			writeJSONFile(t, filepath.Join(h.payload, "provenance.json"), map[string]any{"commit": strings.Repeat("a", 40), "go_version": "go1.26.5", "vcs_modified": false})
+			writeJSONFile(h.t, filepath.Join(h.payload, "provenance.json"), map[string]any{"commit": strings.Repeat("a", 40), "go_version": "go1.26.5", "vcs_modified": false})
 		}, "payload", "not the named commit"},
 		{"a payload binary changed", func(h *upgradeHost) {
 			_ = os.WriteFile(filepath.Join(h.payload, "es"), []byte("tampered\n"), 0o755)
@@ -1120,16 +1180,16 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 			_ = os.Chmod(h.payload, 0o775)
 		}, "payload", "group and others cannot write"},
 		{"the payload directory belongs to another account", func(h *upgradeHost) {
-			h.payload = foreignOwnedDir(t)
+			h.payload = foreignOwnedDir(h.t)
 		}, "payload", "a directory that root owns (root:root)"},
 		{"the payload directory belongs to another group", func(h *upgradeHost) {
-			giveAnotherGroup(t, h.payload)
+			giveAnotherGroup(h.t, h.payload)
 		}, "payload", "a directory that root owns (root:root)"},
 		{"a payload binary belongs to another group", func(h *upgradeHost) {
-			giveAnotherGroup(t, filepath.Join(h.payload, "es-runtime-support"))
+			giveAnotherGroup(h.t, filepath.Join(h.payload, "es-runtime-support"))
 		}, "payload", "the payload file es-runtime-support must be root:root"},
 		{"provenance.json belongs to another group", func(h *upgradeHost) {
-			giveAnotherGroup(t, filepath.Join(h.payload, "provenance.json"))
+			giveAnotherGroup(h.t, filepath.Join(h.payload, "provenance.json"))
 		}, "payload", "provenance.json must be root:root"},
 		{"es names another commit in its own build info", func(h *upgradeHost) {
 			h.replacePayloadFile("es", stampedBinary("es", "go1.26.5", strings.Repeat("a", 40), "false"))
@@ -1143,6 +1203,17 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 		{"es carries no Go build info", func(h *upgradeHost) {
 			h.replacePayloadFile("es", []byte("new es build\n"))
 		}, "payload", "not a 64-bit little-endian ELF file"},
+		// Every build setting, not only the commit (R93-3 of the AGS
+		// upgrade's audits).
+		{"es carries a DefaultGODEBUG", func(h *upgradeHost) {
+			h.replacePayloadFile("es", goBinaryWithBuildInfo("go1.26.5", "path\texecution-substrate/cmd/es\nmod\texecution-substrate\t(devel)\t\n"+
+				"build\t-buildmode=exe\nbuild\t-compiler=gc\nbuild\t-trimpath=true\nbuild\tCGO_ENABLED=0\nbuild\tGOARCH=amd64\nbuild\tGOOS=linux\n"+
+				"build\tGOAMD64=v1\nbuild\tDefaultGODEBUG=tlsrsakex=1\nbuild\tvcs=git\nbuild\tvcs.revision="+upgradeTestCommit+"\n"+
+				"build\tvcs.time=2026-12-04T00:00:00Z\nbuild\tvcs.modified=false\n"))
+		}, "payload", "the payload file es does not carry exactly the Go build settings the remote alpha build writes: it carries DefaultGODEBUG=tlsrsakex=1"},
+		{"es-runtime-support is a build of another package", func(h *upgradeHost) {
+			h.replacePayloadFile("es-runtime-support", stampedBinary("es", "go1.26.5", upgradeTestCommit, "false"))
+		}, "payload", "main 'execution-substrate/cmd/es'"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1183,7 +1254,8 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 
 // otherGroup is a group the test may give files to that is not the group
 // of the stand-in root (the test user's own): a supplementary group of the
-// test user, or any group when the tests run as root.
+// test user, or any group when the tests run as root. With neither, it
+// skips the test that calls it, which must be that test's own t.
 func otherGroup(t *testing.T) int {
 	t.Helper()
 	if os.Geteuid() == 0 {
@@ -1198,7 +1270,10 @@ func otherGroup(t *testing.T) int {
 			return gid
 		}
 	}
-	t.Fatalf("the test user has no supplementary group, so no fake Nomad data can have an owner other than the stand-in root")
+	// The CI test gate fails on a test that skips itself unless the list of
+	// environment-only tests names it, so a runner without a second group
+	// fails CI instead of passing these cases unchecked.
+	t.Skip("the test user has no supplementary group, so no fake Nomad data can have an owner other than the stand-in root")
 	return 0
 }
 
@@ -1262,7 +1337,8 @@ func TestRemoteAlphaUpgradeESApply(t *testing.T) {
 	}
 
 	// ES's own config loader accepts the migrated es.json, which reaches
-	// Nomad over HTTPS and pins the server key; nothing else changed.
+	// Nomad over HTTPS, pins the server key and carries today's workload
+	// grants; nothing else changed.
 	loadCheck := exec.Command(helper, h.path("etc/execution-substrate/es.json"))
 	loadCheck.Dir = h.state
 	if out, err := loadCheck.CombinedOutput(); err != nil {
@@ -1277,13 +1353,20 @@ func TestRemoteAlphaUpgradeESApply(t *testing.T) {
 		nomad["root_ca_file"] != "/etc/nomad.d/tls/ca.pem" || nomad["server_spki_sha256"] != pin {
 		t.Fatalf("es.json's nomad block %v; the server key's SHA-256 is %s", nomad, pin)
 	}
+	// The grants are those of the operator and control-plane example, whose
+	// allowlist and provenance key the box's es.json shares: one exact grant
+	// per allowlist entry and runtime profile.
+	if want := exampleOperatorAndControlPlaneAdmissionPolicy(t); fmt.Sprint(esConfig["admission_policy"]) != fmt.Sprint(want) {
+		t.Fatalf("es.json's admission_policy %v, want today's workload grants %v", esConfig["admission_policy"], want)
+	}
 	nomad["base_url"] = "http://127.0.0.1:4646"
 	delete(nomad, "server_name")
 	delete(nomad, "root_ca_file")
 	delete(nomad, "server_spki_sha256")
+	delete(esConfig, "admission_policy")
 	_ = json.Unmarshal(boxStartESConfig(t, "http://127.0.0.1:4646"), &startConfig)
 	if fmt.Sprint(esConfig) != fmt.Sprint(startConfig) {
-		t.Fatalf("apply changed more of es.json than Nomad's address and TLS keys:\n%v\n%v", esConfig, startConfig)
+		t.Fatalf("apply changed more of es.json than Nomad's address and TLS keys and the workload grants:\n%v\n%v", esConfig, startConfig)
 	}
 
 	for path, want := range map[string]os.FileMode{
@@ -1435,6 +1518,40 @@ func TestRemoteAlphaUpgradeESApply(t *testing.T) {
 		t.Fatalf("check of a migrated host with another build of the commit: exit %d, %v", code, report["blockers"])
 	}
 	h.write("usr/local/lib/execution-substrate/bin/es", string(newESBuild), 0o755)
+
+	// The host this upgrade leaves, once a later commit is named: Nomad on
+	// HTTPS and es.json migrated, but es and es-runtime-support are builds
+	// of the commit installed before, neither 16cbf739 nor the one named.
+	// That is the Remote Alpha box after this upgrade ran, so this upgrade
+	// can never be the path that brings it a later ES: check and apply
+	// refuse it, and nothing is stopped or changed. A later ES reaches the
+	// box through the ES binary deployment, which runs the new EGS's own
+	// config check on egs.json before it installs anything
+	// (remote_alpha_deploy_es_binaries_revoked_digest_test.go).
+	installed := strings.Repeat("b", 40)
+	h.write("usr/local/lib/execution-substrate/bin/es", string(stampedBinary("es", "go1.26.5", installed, "false")), 0o755)
+	h.write("usr/local/bin/es-runtime-support", string(stampedBinary("es-runtime-support", "go1.26.5", installed, "false")), 0o755)
+	laterNamed := h.snapshot()
+	h.clearCalls()
+	report, stderr, code = h.check()
+	if code != 1 || report["shape"] != "unknown" || !strings.Contains(stderr, "blocker(s); nothing was changed") ||
+		!strings.Contains(fmt.Sprint(report["blockers"]), "the host is in no shape this upgrade knows; it takes locked-http to https: "+
+			"nomad.hcl: https (the lock and the supported config's tls block); Nomad's TLS directory: https (") ||
+		!strings.Contains(fmt.Sprint(report["blockers"]), "es.json: https (Nomad at https://127.0.0.1:4646, its server key pinned); "+
+			"the ES binaries: unknown (es built from "+installed+", es-runtime-support built from "+installed+")") {
+		t.Fatalf("check of the migrated host on builds of another commit: exit %d, shape %v, blockers %v, %s", code, report["shape"], report["blockers"], stderr)
+	}
+	_, stderr, code = h.apply()
+	if code != 1 || !strings.Contains(stderr, "nothing was changed") {
+		t.Fatalf("apply of the migrated host on builds of another commit: exit %d: %s", code, stderr)
+	}
+	onlyReads(t, h, "a refused check and apply of the migrated host on builds of another commit")
+	assertRestored(t, laterNamed, h.snapshot())
+	if dirs := backupDirs(t, h); len(dirs) != 1 {
+		t.Fatalf("the refused apply of the migrated host on builds of another commit wrote a backup: %v", dirs)
+	}
+	h.write("usr/local/lib/execution-substrate/bin/es", string(newESBuild), 0o755)
+	h.write("usr/local/bin/es-runtime-support", string(newRuntimeSupportBuild), 0o755)
 
 	// rollback puts the host back exactly: Nomad on plain HTTP, no TLS
 	// directory.
@@ -2029,127 +2146,192 @@ func TestRemoteAlphaUpgradeESBuildRefusals(t *testing.T) {
 	}
 }
 
-// fakeGo stands in for the Go toolchain in the build tests: it reports
-// FAKE_GOVERSION, writes a small binary per package, and prints build info
-// with FAKE_REVISION and FAKE_MODIFIED.
-const fakeGo = `#!/usr/bin/env bash
-set -eu
-case "$1" in
-  env) [[ "$2" == GOVERSION ]] && echo "$FAKE_GOVERSION" ;;
-  build) out="$4"; printf 'binary of %s\n' "$5" > "$out" ;;
-  version) printf '%s: go1.26.5\n\tbuild\tvcs.revision=%s\n\tbuild\tvcs.modified=%s\n' "$3" "$FAKE_REVISION" "$FAKE_MODIFIED" ;;
-  *) exit 2 ;;
-esac
-`
-
-// buildRepo makes a throwaway git repository holding the upgrade script at
-// its place in the tree, with one commit, and a fake go next to it.
-func buildRepo(t *testing.T) (repo, script, goBin, commit string) {
-	t.Helper()
-	dir := t.TempDir()
-	repo = filepath.Join(dir, "repo")
-	script = filepath.Join(repo, "scripts", "internal", "remote_alpha_upgrade_es.py")
-	if err := os.MkdirAll(filepath.Dir(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	source, err := os.ReadFile(repoPath(upgradeESPython))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(script, source, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	goBin = filepath.Join(dir, "go")
-	if err := os.WriteFile(goBin, []byte(fakeGo), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	git := func(args ...string) string {
-		cmd := exec.Command("git", append([]string{"-C", repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"}, args...)...)
-		cmd.Dir = repo
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v %s", args, err, out)
-		}
-		return strings.TrimSpace(string(out))
-	}
-	git("init", "-q")
-	git("add", ".")
-	git("commit", "-q", "-m", "fixture")
-	return repo, script, goBin, git("rev-parse", "HEAD")
-}
-
+// The ES upgrade's build shares the build inputs block of the AGS
+// upgrade's, so it builds in a new build root too; these cases check what
+// the ES upgrade adds (its three binaries, their build info, its provenance)
+// and that its build takes the block's refusals, with the fixture and the
+// fake go of the AGS upgrade's build tests (newBuildRepo).
 func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing.T) {
 	cases := []struct {
 		name     string
-		prepare  func(repo string)
-		env      map[string]string
-		commit   func(head string) string
-		says     string
+		prepare  func(r *agsBuildRepo)
+		goVer    string // the fake go's version, go1.26.5 when ""
+		revision string // the commit its build info names, the fixture's when ""
+		modified string // its vcs.modified, false when ""
+		commit   string // the commit build is given, the fixture's when ""
+		afterGo  func(goBin string)
+		dropIn   bool   // the payload folder goes into a folder others can write
+		says     string // with %s for the fixture's commit and %t for the folder that holds the fixture
 		succeeds bool
 	}{
-		{name: "a clean build", succeeds: true},
-		{name: "another Go", env: map[string]string{"FAKE_GOVERSION": "go1.26.1"}, says: "the build needs go1.26.5, found go1.26.1"},
-		{name: "the checkout is at another commit", commit: func(string) string { return strings.Repeat("b", 40) }, says: "the checkout is at"},
-		{name: "an untracked file", prepare: func(repo string) {
-			_ = os.WriteFile(filepath.Join(repo, "stray.txt"), []byte("x"), 0o644)
-		}, says: "uncommitted or untracked files"},
-		{name: "a changed tracked file", prepare: func(repo string) {
-			f, _ := os.OpenFile(filepath.Join(repo, "scripts", "internal", "remote_alpha_upgrade_es.py"), os.O_APPEND|os.O_WRONLY, 0)
+		// The build builds the commit in a clone of its own, so the
+		// checkout's untracked and ignored files, a Go file among them,
+		// do not reach go (check 4 of the AGS upgrade, U93-2).
+		{name: "a clean build, with untracked and ignored files in the checkout", prepare: func(r *agsBuildRepo) {
+			if err := os.MkdirAll(filepath.Join(r.repo, "cmd", "es"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for name, data := range map[string]string{"stray.txt": "x", "build.log": "x", filepath.Join("cmd", "es", "extra.go"): "package main\n",
+				filepath.Join(".git", "info", "exclude"): "*.go\n"} {
+				if err := os.WriteFile(filepath.Join(r.repo, name), []byte(data), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dropGroupAndOtherWrite(t, r.repo)
+		}, succeeds: true},
+		{name: "another Go", goVer: "go1.26.1", says: "the build needs go1.26.5, found 'go1.26.1'"},
+		{name: "the checkout is at another commit", commit: strings.Repeat("b", 40), says: "the checkout is at %s, not " + strings.Repeat("b", 40)},
+		// The checkout's tracked files are compared with the commit by the
+		// block itself, as for the AGS upgrade's build
+		// (TestAGSUpgradeBuildRefuses), so a change the index hides is
+		// refused too (check 3 of the AGS upgrade, T93-1).
+		{name: "a changed tracked file", prepare: func(r *agsBuildRepo) {
+			f, _ := os.OpenFile(filepath.Join(r.script), os.O_APPEND|os.O_WRONLY, 0)
 			_, _ = f.WriteString("\n# local change\n")
 			_ = f.Close()
-		}, says: "uncommitted or untracked files"},
-		{name: "build info names another commit", env: map[string]string{"FAKE_REVISION": strings.Repeat("c", 40)}, says: "es does not carry the commit as a clean build"},
-		{name: "build info says modified", env: map[string]string{"FAKE_MODIFIED": "true"}, says: "es does not carry the commit as a clean build"},
+		}, says: "the checkout changes files of commit %s, which is what the build builds: scripts/internal/remote_alpha_upgrade_es.py differs from the commit; commit or stash the changes; nothing was built"},
+		{name: "a changed file the index marks assume-unchanged", prepare: func(r *agsBuildRepo) {
+			r.git("update-index", "--assume-unchanged", "scripts/internal/remote_alpha_upgrade_es.py")
+			f, _ := os.OpenFile(filepath.Join(r.script), os.O_APPEND|os.O_WRONLY, 0)
+			_, _ = f.WriteString("\n# local change\n")
+			_ = f.Close()
+			if status := r.git("status", "--porcelain"); status != "" {
+				t.Fatalf("git status shows %q", status)
+			}
+		}, says: "which is what the build builds: scripts/internal/remote_alpha_upgrade_es.py differs from the commit"},
+		{name: "build info names another commit", revision: strings.Repeat("c", 40), says: "the payload file es is not, by its own Go build info, a clean go1.26.5 build"},
+		{name: "build info says modified", modified: "true", says: "the payload file es is not, by its own Go build info, a clean go1.26.5 build"},
+		// Every build setting, not only the commit (R93-3 of the AGS
+		// upgrade's audits).
+		{name: "build info carries a DefaultGODEBUG", prepare: func(r *agsBuildRepo) {
+			if err := os.WriteFile(filepath.Join(r.state, "extra-build-info"), []byte("build\tDefaultGODEBUG=tlsrsakex=1\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, says: "the payload file es does not carry exactly the Go build settings the remote alpha build writes: it carries DefaultGODEBUG=tlsrsakex=1"},
+		{name: "the build fails", prepare: func(r *agsBuildRepo) {
+			if err := os.WriteFile(filepath.Join(r.state, "build-fails"), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, says: "go build ./cmd/es failed: "},
+		{name: "the go program is writable by its group", afterGo: func(goBin string) {
+			if err := os.Chmod(goBin, 0o775); err != nil {
+				t.Fatal(err)
+			}
+		}, says: "could change what go builds from: the go program: %t/state/go is writable by its group or others (0775)"},
+		{name: "a temporary folder others can write", prepare: func(r *agsBuildRepo) {
+			if err := os.Chmod(r.tmp, 0o777); err != nil {
+				t.Fatal(err)
+			}
+		}, says: "could change what go builds from: the temporary folder: %t/tmp is writable by its group or others (0777)"},
+		{name: "a payload folder in a folder others can write", dropIn: true, says: "could change what go builds from: the payload folder: %t/drop is writable by its group or others (0777)"},
+		// go runs in the build's clone, and the fake go overwrites the
+		// clone's .gitignore there.
+		{name: "the build's clone changes while go builds", prepare: func(r *agsBuildRepo) {
+			if err := os.WriteFile(filepath.Join(r.state, "build-changes"), []byte(".gitignore"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, says: "the build's clone changed while go built: .gitignore differs from the commit"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			repo, script, goBin, head := buildRepo(t)
-			commit := head
-			if tc.commit != nil {
-				commit = tc.commit(head)
-			}
-			env := map[string]string{"FAKE_GOVERSION": "go1.26.5", "FAKE_REVISION": head, "FAKE_MODIFIED": "false"}
-			for k, v := range tc.env {
-				env[k] = v
+			r := newBuildRepo(t, upgradeESPython)
+			base := filepath.Dir(r.repo)
+			or := func(value, fallback string) string {
+				if value == "" {
+					return fallback
+				}
+				return value
 			}
 			if tc.prepare != nil {
-				tc.prepare(repo)
+				tc.prepare(r)
+			}
+			before := treeListing(t, r.repo)
+			goBin := r.fakeGo(or(tc.goVer, "go1.26.5"), or(tc.revision, r.commit), or(tc.modified, "false"))
+			if tc.afterGo != nil {
+				tc.afterGo(goBin)
 			}
 			out := filepath.Join(t.TempDir(), "payload")
-			cmd := exec.Command("python3", "-I", script, "build", "--out", out, "--commit", commit, "--go", goBin)
-			cmd.Dir = t.TempDir()
-			cmd.Env = os.Environ()
-			for k, v := range env {
-				cmd.Env = append(cmd.Env, k+"="+v)
+			if tc.dropIn {
+				drop := filepath.Join(base, "drop")
+				if err := os.Mkdir(drop, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(drop, 0o777); err != nil {
+					t.Fatal(err)
+				}
+				out = filepath.Join(drop, "payload")
 			}
-			var stdout, stderr bytes.Buffer
-			cmd.Stdout, cmd.Stderr = &stdout, &stderr
-			err := cmd.Run()
+			// The caller's settings do not shape the build, and git runs from
+			// /usr/bin:/bin, not from the caller's PATH, whose git would fail.
+			// The caller's git config does not reach git: its trace2 target
+			// would record every git run.
+			callerBin, gitRan := callerGit(t)
+			home, traced := callerGitConfigHome(t, r.repo)
+			_, stderr, code := r.build(goBin, out, or(tc.commit, r.commit), "GOFLAGS=-mod=mod", "GOPROXY=http://proxy.invalid", "GOTOOLCHAIN=auto", "GOWORK=auto",
+				"GOENV=/nonexistent/go-env", "CGO_ENABLED=1", "GOINSECURE=*", "GONOSUMDB=*", "LD_PRELOAD=/nonexistent.so",
+				"PATH="+callerBin+":/nonexistent:"+os.Getenv("PATH"), "HOME="+home)
+			if _, statErr := os.Lstat(gitRan); statErr == nil {
+				t.Errorf("the build ran the git in the caller's PATH")
+			}
+			if _, statErr := os.Lstat(traced); statErr == nil {
+				t.Errorf("the build's git read the caller's git config")
+			}
+			requireNoBuildRoot(t, r.tmp)
+			// The build changes nothing in the checkout, not even its index.
+			if after := treeListing(t, r.repo); after != before {
+				t.Errorf("the build changed the checkout:\n%s\nwas\n%s", after, before)
+			}
 			if tc.succeeds {
-				if err != nil {
-					t.Fatalf("build: %v\n%s", err, stderr.String())
+				if code != 0 {
+					t.Fatalf("build: exit %d\n%s", code, stderr)
 				}
 				var prov map[string]any
 				if err := json.Unmarshal([]byte(mustRead(t, filepath.Join(out, "provenance.json"))), &prov); err != nil {
 					t.Fatal(err)
 				}
-				if prov["commit"] != head || prov["go_version"] != "go1.26.5" || prov["vcs_modified"] != false {
+				if prov["commit"] != r.commit || prov["go_version"] != "go1.26.5" || prov["vcs_modified"] != false || len(prov) != 5 {
 					t.Fatalf("provenance %v", prov)
 				}
 				sums := prov["sha256"].(map[string]any)
-				for name, pkg := range map[string]string{"es": "./cmd/es", "es-runtime-support": "./cmd/es-runtime-support", "esconfigcheck": "./scripts/internal/esconfigcheck"} {
-					if sums[name] != sha256Hex([]byte("binary of "+pkg+"\n")) {
-						t.Errorf("%s sha256 %v", name, sums[name])
+				packages := map[string]string{"es": "cmd/es", "es-runtime-support": "cmd/es-runtime-support", "esconfigcheck": "scripts/internal/esconfigcheck"}
+				for name, pkg := range packages {
+					blob := []byte(mustRead(t, filepath.Join(out, name)))
+					if sums[name] != sha256Hex(blob) || !bytes.Contains(blob, []byte("path\texecution-substrate/"+pkg+"\n")) {
+						t.Errorf("%s sha256 %v, or not a build of %s", name, sums[name], pkg)
 					}
+					if mode := fileMode(t, filepath.Join(out, name)); mode != 0o755 {
+						t.Errorf("%s mode %v", name, mode)
+					}
+				}
+				if len(sums) != len(packages) {
+					t.Errorf("provenance names %v", sums)
+				}
+				// go gets the root's own folders and the fixed settings, and
+				// builds each package once, in the root's clone, into the
+				// root, with -trimpath and the VCS stamp, through the block's
+				// go_build.
+				root := requireHermeticGo(t, filepath.Join(r.state, "go-env"), r.tmp, "")
+				calls := mustRead(t, filepath.Join(r.state, "go-calls"))
+				for name, pkg := range packages {
+					if want := "build -trimpath -buildvcs=true -o " + filepath.Join(root, "out", name) + " ./" + pkg + "\n"; strings.Count(calls, want) != 1 {
+						t.Errorf("go calls %q lack %q once", calls, want)
+					}
+				}
+				if held := mustRead(t, filepath.Join(r.state, "go-home")); held != "" {
+					t.Errorf("go's HOME held %q", held)
 				}
 				return
 			}
-			exitErr, ok := err.(*exec.ExitError)
-			if !ok || exitErr.ExitCode() != 1 || !strings.Contains(stderr.String(), tc.says) {
-				t.Fatalf("build: %v, stderr %q", err, stderr.String())
+			want := strings.ReplaceAll(strings.ReplaceAll(tc.says, "%s", r.commit), "%t", base)
+			if code != 1 || !strings.Contains(stderr, want) {
+				t.Fatalf("build: exit %d, stderr %q, want %q", code, stderr, want)
 			}
-			if _, err := os.Lstat(filepath.Join(out, "provenance.json")); err == nil {
-				t.Fatalf("a refused build wrote provenance")
+			if _, err := os.Lstat(out); err == nil {
+				t.Fatalf("a refused build made the payload folder")
+			}
+			// A go program another account could change does not run.
+			if _, err := os.Lstat(filepath.Join(r.state, "go-env")); err == nil && strings.Contains(tc.says, "the go program: ") {
+				t.Fatalf("the build ran a go program it refused")
 			}
 		})
 	}
@@ -2244,4 +2426,916 @@ func TestRemoteAlphaUpgradeESApplySurvivesALostSession(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding: rollback and
+// restore put es.json back from a backup, and no backup holds ES's client CA
+// file. After the user identity helper's allow, that file holds the user CA
+// and es.json binds user to it; a backup from before allow would take the
+// binding away and leave the CA trusted for any caller, the operator
+// included. One from before a revoke would admit the revoked name again.
+// Both are refused before a service stops, with nothing changed.
+// lockSpanDriver runs one mode of the ES upgrade, as its wrapper does, and
+// asks at each step below whether the user identity helper's lock is held:
+// from a child process that opens the lock file anew, as a run of the helper
+// would. It writes {"code": <exit status>, "seen": [[step, "held"|"free"], ...]}
+// to its third argument.
+const lockSpanDriver = `
+import importlib.util, json, subprocess, sys
+tool, lock, out = sys.argv[1:4]
+spec = importlib.util.spec_from_file_location("upgrade", tool)
+up = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(up)
+PROBE = """
+import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print("held")
+else:
+    print("free")
+"""
+seen = []
+
+def ask(step):
+    probe = subprocess.run([sys.executable, "-I", "-c", PROBE, lock], capture_output=True, text=True, check=True)
+    seen.append([step, probe.stdout.strip()])
+
+def around(name, first, last=None):
+    real = getattr(up, name)
+
+    def wrapped(*args, **kwargs):
+        ask(first)
+        result = real(*args, **kwargs)
+        if last:
+            ask(last)
+        return result
+    setattr(up, name, wrapped)
+
+around("refuse_split_trust", "the guard's first read")
+around("restore_files", "the restore's first write", "the restore's last write")
+around("inspect_host", "apply's first read")
+around("write_summary", "apply's last write")
+code = up.main(sys.argv[4:])
+ask("the end of the run")
+with open(out, "w") as handle:
+    json.dump({"code": code, "seen": seen}, handle)
+`
+
+func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
+	helper := buildESConfigCheck(t)
+	userCA, _, userCAPEM := userIdentityTestCA(t, "Execution Substrate Remote Alpha User CA")
+	runtimeCA, _, runtimeCAPEM := userIdentityTestCA(t, "Remote Alpha Runtime CA")
+	userSHA, runtimeSHA := sha256Hex(userCA.Raw), sha256Hex(runtimeCA.Raw)
+	const esJSON = "etc/execution-substrate/es.json"
+	// The fixture's es.json names /abs/path/tls/runtime-ca.pem as ES's client CA file.
+	const clientCA = "abs/path/tls/runtime-ca.pem"
+
+	applied := func(t *testing.T) (*upgradeHost, string) {
+		h := newUpgradeHost(t, helper)
+		if _, stderr, code := h.apply(); code != 0 {
+			t.Fatalf("apply exited %d: %s", code, stderr)
+		}
+		backupDir, _ := readSummary(t, h)
+		h.mkdir("abs", 0o755)
+		h.mkdir("abs/path", 0o755)
+		h.mkdir("abs/path/tls", 0o755)
+		h.write(clientCA, string(runtimeCAPEM), 0o644)
+		h.clearCalls()
+		return h, backupDir
+	}
+	// edit writes what allow and revoke write into es.json.
+	edit := func(h *upgradeHost, binding bool, add ...string) {
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(mustRead(t, h.path(esJSON))), &doc); err != nil {
+			t.Fatal(err)
+		}
+		security := doc["security"].(map[string]any)
+		delete(security, "namespace_issuers")
+		if binding {
+			security["namespace_issuers"] = []any{map[string]any{"path_prefix": "user", "issuer_certificate_sha256": userSHA}}
+		}
+		auth := doc["authorization"].(map[string]any)
+		var prefixes []any
+		for _, p := range auth["allowed_spiffe_path_prefixes"].([]any) {
+			if !strings.HasPrefix(p.(string), "user/") && !strings.HasPrefix(p.(string), "partner/") {
+				prefixes = append(prefixes, p)
+			}
+		}
+		for _, p := range add {
+			prefixes = append(prefixes, p)
+		}
+		auth["allowed_spiffe_path_prefixes"] = prefixes
+		out, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.write(esJSON, string(out)+"\n", 0o640)
+	}
+
+	t.Run("a backup from before allow is refused before a service stops", func(t *testing.T) {
+		h, backupDir := applied(t)
+		h.write(clientCA, string(runtimeCAPEM)+string(userCAPEM), 0o644)
+		edit(h, true, "user/claude")
+		before := h.snapshot()
+		_, stderr, code := h.run("rollback", "--backup-dir", backupDir)
+		if code != 1 || !strings.Contains(stderr, "would not bind user to it") || !strings.Contains(stderr, "remote_alpha_user_identity.sh") ||
+			!strings.Contains(stderr, "nothing was changed") {
+			t.Fatalf("rollback exited %d: %s", code, stderr)
+		}
+		onlyReads(t, h, "a refused rollback")
+		assertRestored(t, before, h.snapshot())
+	})
+
+	t.Run("rollback goes on once the user CA is out of the client CA file", func(t *testing.T) {
+		h, backupDir := applied(t)
+		// revoke --remove-ca takes the CA out of the client CA file first; a
+		// binding left beside it no longer guards any trust.
+		edit(h, true)
+		if _, stderr, code := h.run("rollback", "--backup-dir", backupDir); code != 0 {
+			t.Fatalf("rollback exited %d: %s", code, stderr)
+		}
+		if strings.Contains(mustRead(t, h.path(esJSON)), "namespace_issuers") {
+			t.Fatalf("rollback did not put the older es.json back")
+		}
+	})
+
+	t.Run("restore refuses the same, and a backup from before a revoke", func(t *testing.T) {
+		h, _ := applied(t)
+		h.write(clientCA, string(runtimeCAPEM)+string(userCAPEM), 0o644)
+		edit(h, true, "user/claude", "user/dana")
+		backupDir := filepath.Join(t.TempDir(), "backup")
+		if _, stderr, code := h.run("backup", "--backup-dir", backupDir, "--path", h.path(esJSON)); code != 0 {
+			t.Fatalf("backup exited %d: %s", code, stderr)
+		}
+		edit(h, true, "user/dana") // revoke --name claude
+		before := h.snapshot()
+		_, stderr, code := h.run("restore", "--backup-dir", backupDir)
+		if code != 1 || !strings.Contains(stderr, "would put user/claude back into the allowlist") {
+			t.Fatalf("restore exited %d: %s", code, stderr)
+		}
+		assertRestored(t, before, h.snapshot())
+
+		older := filepath.Join(t.TempDir(), "older")
+		edit(h, false)
+		if _, stderr, code := h.run("backup", "--backup-dir", older, "--path", h.path(esJSON)); code != 0 {
+			t.Fatalf("backup exited %d: %s", code, stderr)
+		}
+		edit(h, true, "user/dana")
+		before = h.snapshot()
+		if _, stderr, code := h.run("restore", "--backup-dir", older); code != 1 || !strings.Contains(stderr, "would not bind user to it") {
+			t.Fatalf("restore exited %d: %s", code, stderr)
+		}
+		assertRestored(t, before, h.snapshot())
+	})
+
+	t.Run("a backup es.json that hides a key from this check is refused", func(t *testing.T) {
+		h, _ := applied(t)
+		h.write(clientCA, string(runtimeCAPEM)+string(userCAPEM), 0o644)
+		edit(h, true, "user/claude")
+		bound := mustRead(t, h.path(esJSON))
+		h.write(esJSON, strings.Replace(bound, `"security"`, `"Security"`, 1), 0o640)
+		backupDir := filepath.Join(t.TempDir(), "backup")
+		if _, stderr, code := h.run("backup", "--backup-dir", backupDir, "--path", h.path(esJSON)); code != 0 {
+			t.Fatalf("backup exited %d: %s", code, stderr)
+		}
+		h.write(esJSON, bound, 0o640)
+		before := h.snapshot()
+		if _, stderr, code := h.run("restore", "--backup-dir", backupDir); code != 1 || !strings.Contains(stderr, "cannot be read for its namespace bindings") {
+			t.Fatalf("restore exited %d: %s", code, stderr)
+		}
+		assertRestored(t, before, h.snapshot())
+	})
+
+	// The guard's rules, each on its own (re-check 12, R12-2): every case
+	// below passes the other rules, so only the rule it names refuses it.
+	writeUserCA := func(h *upgradeHost, pem string) {
+		h.mkdir("etc/execution-substrate/user-ca", 0o700)
+		h.write("etc/execution-substrate/user-ca/ca-cert.pem", pem, 0o644)
+	}
+	restoreRefused := func(t *testing.T, h *upgradeHost, args []string, want string) {
+		t.Helper()
+		h.clearCalls()
+		before := h.snapshot()
+		_, stderr, code := h.run(args...)
+		if code != 1 || !strings.Contains(stderr, want) || !strings.Contains(stderr, "nothing was changed") {
+			t.Fatalf("%s exited %d, want a refusal naming %q: %s", args[0], code, want, stderr)
+		}
+		onlyReads(t, h, "a refused "+args[0])
+		assertRestored(t, before, h.snapshot())
+	}
+	// backupOf backs up es.json as text has it, then puts current back.
+	backupOf := func(t *testing.T, h *upgradeHost, text, current string) string {
+		t.Helper()
+		h.write(esJSON, text, 0o640)
+		backupDir := filepath.Join(t.TempDir(), "backup")
+		if _, stderr, code := h.run("backup", "--backup-dir", backupDir, "--path", h.path(esJSON)); code != 0 {
+			t.Fatalf("backup exited %d: %s", code, stderr)
+		}
+		h.write(esJSON, current, 0o640)
+		return backupDir
+	}
+
+	t.Run("the user CA in the client CA file needs its binding with es.json gone", func(t *testing.T) {
+		h, backupDir := applied(t)
+		writeUserCA(h, string(userCAPEM))
+		h.write(clientCA, string(runtimeCAPEM)+string(userCAPEM), 0o644)
+		// No current es.json, so no current binding asks for it: only the
+		// user CA's own rule refuses.
+		if err := os.Remove(h.path(esJSON)); err != nil {
+			t.Fatal(err)
+		}
+		restoreRefused(t, h, []string{"rollback", "--backup-dir", backupDir}, "would not bind user to it")
+	})
+
+	t.Run("a current es.json the guard cannot read", func(t *testing.T) {
+		h, backupDir := applied(t)
+		writeUserCA(h, string(userCAPEM))
+		h.write(clientCA, string(runtimeCAPEM)+string(userCAPEM), 0o644)
+		edit(h, true, "user/claude")
+		bound := mustRead(t, h.path(esJSON))
+		// ES's loader reads namespace_iſſuers as namespace_issuers.
+		h.write(esJSON, strings.Replace(bound, `"namespace_issuers"`, `"namespace_i\u017f\u017fuers"`, 1), 0o640)
+		restoreRefused(t, h, []string{"rollback", "--backup-dir", backupDir}, "cannot be read for its namespace bindings")
+	})
+
+	t.Run("a revoked user name comes back with no binding now", func(t *testing.T) {
+		h, _ := applied(t)
+		edit(h, false, "user/claude")
+		withClaude := mustRead(t, h.path(esJSON))
+		edit(h, false)
+		backupDir := backupOf(t, h, withClaude, mustRead(t, h.path(esJSON)))
+		restoreRefused(t, h, []string{"restore", "--backup-dir", backupDir}, "would put user/claude back into the allowlist")
+	})
+
+	t.Run("a name below another bound namespace comes back", func(t *testing.T) {
+		h, _ := applied(t)
+		h.write(clientCA, string(runtimeCAPEM)+string(userCAPEM), 0o644)
+		writeUserCA(h, string(userCAPEM))
+		bindBoth := func(add ...string) string {
+			edit(h, true, add...)
+			var doc map[string]any
+			if err := json.Unmarshal([]byte(mustRead(t, h.path(esJSON))), &doc); err != nil {
+				t.Fatal(err)
+			}
+			security := doc["security"].(map[string]any)
+			security["namespace_issuers"] = append(security["namespace_issuers"].([]any),
+				map[string]any{"path_prefix": "partner", "issuer_certificate_sha256": runtimeSHA})
+			out, err := json.MarshalIndent(doc, "", "  ")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(out) + "\n"
+		}
+		backupDir := backupOf(t, h, bindBoth("user/claude", "partner/acme"), bindBoth("user/claude"))
+		restoreRefused(t, h, []string{"restore", "--backup-dir", backupDir}, "would put partner/acme back into the allowlist")
+	})
+
+	t.Run("a user CA certificate the guard cannot read", func(t *testing.T) {
+		for name, text := range map[string]string{
+			"not base64":       "-----BEGIN CERTIFICATE-----\nnot*base64!!\n-----END CERTIFICATE-----\n",
+			"two certificates": string(userCAPEM) + string(runtimeCAPEM),
+		} {
+			t.Run(name, func(t *testing.T) {
+				h, backupDir := applied(t)
+				writeUserCA(h, text)
+				restoreRefused(t, h, []string{"rollback", "--backup-dir", backupDir}, "cannot read the user CA certificate")
+			})
+		}
+	})
+
+	t.Run("a backup that holds a client CA file", func(t *testing.T) {
+		h, _ := applied(t)
+		writeUserCA(h, string(userCAPEM))
+		h.write(clientCA, string(runtimeCAPEM)+string(userCAPEM), 0o644)
+		edit(h, true, "user/claude")
+		backupDir := filepath.Join(t.TempDir(), "backup")
+		if _, stderr, code := h.run("backup", "--backup-dir", backupDir, "--path", h.path(esJSON), "--path", h.path(clientCA)); code != 0 {
+			t.Fatalf("backup exited %d: %s", code, stderr)
+		}
+		// revoke --remove-ca: the CA leaves the client CA file, then the binding goes.
+		h.write(clientCA, string(runtimeCAPEM), 0o644)
+		edit(h, false)
+		restoreRefused(t, h, []string{"restore", "--backup-dir", backupDir}, "this backup holds "+h.path(clientCA)+", the client CA file")
+	})
+
+	t.Run("a backup that names es.json through another path", func(t *testing.T) {
+		h, _ := applied(t)
+		writeUserCA(h, string(userCAPEM))
+		before := mustRead(t, h.path(esJSON))
+		if err := os.Symlink("execution-substrate", h.path("etc/es-link")); err != nil {
+			t.Fatal(err)
+		}
+		backupDir := filepath.Join(t.TempDir(), "backup")
+		if _, stderr, code := h.run("backup", "--backup-dir", backupDir, "--path", h.path("etc/es-link/es.json")); code != 0 {
+			t.Fatalf("backup exited %d: %s", code, stderr)
+		}
+		h.write(clientCA, string(runtimeCAPEM)+string(userCAPEM), 0o644)
+		edit(h, true, "user/claude")
+		if before == mustRead(t, h.path(esJSON)) {
+			t.Fatal("allow left es.json as it was")
+		}
+		restoreRefused(t, h, []string{"restore", "--backup-dir", backupDir}, "would not bind user to it")
+
+		// Under both names at once, which copy would win is not this check's
+		// to guess.
+		twice := filepath.Join(t.TempDir(), "twice")
+		if _, stderr, code := h.run("backup", "--backup-dir", twice, "--path", h.path(esJSON), "--path", h.path("etc/es-link/es.json")); code != 0 {
+			t.Fatalf("backup exited %d: %s", code, stderr)
+		}
+		restoreRefused(t, h, []string{"restore", "--backup-dir", twice}, "more than once")
+	})
+
+	// The rules on client CA files and on ags.json, each on its own
+	// (re-check 14, R14-3 and Sonnet's R14-2).
+	backupPaths := func(t *testing.T, h *upgradeHost, rels ...string) string {
+		t.Helper()
+		backupDir := filepath.Join(t.TempDir(), "backup")
+		args := []string{"backup", "--backup-dir", backupDir}
+		for _, rel := range rels {
+			args = append(args, "--path", h.path(rel))
+		}
+		if _, stderr, code := h.run(args...); code != 0 {
+			t.Fatalf("backup exited %d: %s", code, stderr)
+		}
+		return backupDir
+	}
+	// withClientCAFile returns es.json text that names file as ES's client CA file.
+	withClientCAFile := func(text string, file any) string {
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(text), &doc); err != nil {
+			t.Fatal(err)
+		}
+		doc["tls"].(map[string]any)["client_ca_file"] = file
+		out, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out) + "\n"
+	}
+	const agsJSON = "etc/execution-substrate/ags.json"
+	const agsCA = "abs/path/tls/ags-ca.pem"
+	// agsConfig is ags.json as allow (bound) or revoke --remove-ca (unbound) leaves it.
+	agsConfig := func(bound bool, names ...string) string {
+		doc := map[string]any{"http": map[string]any{"bind_address": "127.0.0.1", "port": 8444},
+			"tls":           map[string]any{"client_ca_file": "/" + agsCA},
+			"authorization": map[string]any{"allowed_spiffe_path_prefixes": append([]string{"operator/local"}, names...)}}
+		if bound {
+			doc["security"] = map[string]any{"namespace_issuers": []any{map[string]any{"path_prefix": "user", "issuer_certificate_sha256": userSHA}}}
+		}
+		out, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out) + "\n"
+	}
+
+	t.Run("a backup that holds the client CA file only its own es.json names", func(t *testing.T) {
+		h, _ := applied(t)
+		writeUserCA(h, string(userCAPEM))
+		h.write(clientCA, string(runtimeCAPEM)+string(userCAPEM), 0o644)
+		edit(h, false)
+		unbound := mustRead(t, h.path(esJSON))
+		edit(h, true, "user/claude")
+		bound := mustRead(t, h.path(esJSON))
+		// A hand-made backup: an unbound es.json naming another file, and
+		// that file with the user CA in it. The file is gone now, so only
+		// the restored es.json names it.
+		const older = "abs/path/tls/older-ca.pem"
+		h.write(esJSON, withClientCAFile(unbound, "/"+older), 0o640)
+		h.write(older, string(runtimeCAPEM)+string(userCAPEM), 0o644)
+		backupDir := backupPaths(t, h, esJSON, older)
+		h.write(esJSON, bound, 0o640)
+		if err := os.Remove(h.path(older)); err != nil {
+			t.Fatal(err)
+		}
+		restoreRefused(t, h, []string{"restore", "--backup-dir", backupDir}, "this backup holds "+h.path(older)+", the client CA file "+h.path(esJSON)+" names")
+	})
+
+	t.Run("a backup that holds the client CA file only the current ags.json names", func(t *testing.T) {
+		h, _ := applied(t)
+		writeUserCA(h, string(userCAPEM))
+		// Before revoke --remove-ca: AGS's client CA file holds the user CA.
+		h.write(agsCA, string(runtimeCAPEM)+string(userCAPEM), 0o644)
+		backupDir := backupPaths(t, h, agsCA)
+		// After it: the CA is out of the file, then the binding goes.
+		h.write(agsCA, string(runtimeCAPEM), 0o644)
+		h.write(agsJSON, agsConfig(false), 0o640)
+		restoreRefused(t, h, []string{"restore", "--backup-dir", backupDir}, "this backup holds "+h.path(agsCA)+", the client CA file "+h.path(agsJSON)+" names")
+	})
+
+	t.Run("a backup ags.json from before allow", func(t *testing.T) {
+		h, _ := applied(t)
+		writeUserCA(h, string(userCAPEM))
+		h.write(agsCA, string(runtimeCAPEM), 0o644)
+		h.write(agsJSON, agsConfig(false), 0o640)
+		backupDir := backupPaths(t, h, agsJSON)
+		h.write(agsCA, string(runtimeCAPEM)+string(userCAPEM), 0o644)
+		h.write(agsJSON, agsConfig(true, "user/claude"), 0o640)
+		restoreRefused(t, h, []string{"restore", "--backup-dir", backupDir}, "while "+h.path(agsJSON)+" would not bind user to it")
+	})
+
+	// The ags.json half of two more rules: a revoked name must not come back
+	// through a restored ags.json, and a client CA file that only the restored
+	// ags.json names must not be put back. Each is written so that only its
+	// rule can refuse: without it, restore goes ahead.
+	t.Run("a backup ags.json that puts a revoked name back", func(t *testing.T) {
+		h, _ := applied(t)
+		writeUserCA(h, string(userCAPEM))
+		// AGS's client CA file holds no user CA and ags.json binds user now and
+		// in the backup, so only the allowlist rule can refuse.
+		h.write(agsCA, string(runtimeCAPEM), 0o644)
+		h.write(agsJSON, agsConfig(true, "user/claude", "user/dana"), 0o640)
+		backupDir := backupPaths(t, h, agsJSON)
+		h.write(agsJSON, agsConfig(true, "user/dana"), 0o640) // revoke --name claude
+		restoreRefused(t, h, []string{"restore", "--backup-dir", backupDir}, "would put user/claude back into the allowlist of "+h.path(agsJSON))
+	})
+
+	t.Run("a backup that holds the client CA file only its own ags.json names", func(t *testing.T) {
+		h, _ := applied(t)
+		writeUserCA(h, string(userCAPEM))
+		h.write(agsCA, string(runtimeCAPEM), 0o644)
+		// A hand-made backup: an ags.json naming another file, and that file with
+		// the user CA in it. The file is gone now, so only the restored ags.json
+		// names it.
+		const older = "abs/path/tls/older-ags-ca.pem"
+		h.write(agsJSON, strings.Replace(agsConfig(false), "/"+agsCA, "/"+older, 1), 0o640)
+		h.write(older, string(runtimeCAPEM)+string(userCAPEM), 0o644)
+		backupDir := backupPaths(t, h, agsJSON, older)
+		h.write(agsJSON, agsConfig(false), 0o640)
+		if err := os.Remove(h.path(older)); err != nil {
+			t.Fatal(err)
+		}
+		restoreRefused(t, h, []string{"restore", "--backup-dir", backupDir}, "this backup holds "+h.path(older)+", the client CA file "+h.path(agsJSON)+" names")
+	})
+
+	// Each config's allowlist is judged against its own current one: a name that
+	// only es.json allows now does not excuse a restored ags.json that adds it.
+	t.Run("a backup ags.json that puts back a name only es.json allows now", func(t *testing.T) {
+		h, _ := applied(t)
+		writeUserCA(h, string(userCAPEM))
+		// AGS's client CA file holds no user CA and both configs bind user, so only
+		// the allowlist rule can refuse.
+		h.write(agsCA, string(runtimeCAPEM), 0o644)
+		h.write(agsJSON, agsConfig(true, "user/claude"), 0o640)
+		backupDir := backupPaths(t, h, agsJSON)
+		h.write(agsJSON, agsConfig(true), 0o640)
+		edit(h, true, "user/claude") // es.json allows user/claude now, ags.json does not
+		restoreRefused(t, h, []string{"restore", "--backup-dir", backupDir}, "would put user/claude back into the allowlist of "+h.path(agsJSON))
+	})
+
+	t.Run("a backup that holds the client CA file through another directory name", func(t *testing.T) {
+		h, _ := applied(t)
+		writeUserCA(h, string(userCAPEM))
+		h.write(clientCA, string(runtimeCAPEM)+string(userCAPEM), 0o644)
+		if err := os.Symlink("path/tls", h.path("abs/tls-link")); err != nil {
+			t.Fatal(err)
+		}
+		const linked = "abs/tls-link/runtime-ca.pem"
+		backupDir := backupPaths(t, h, linked)
+		// The file is gone now, so only its directory entry matches.
+		if err := os.Remove(h.path(clientCA)); err != nil {
+			t.Fatal(err)
+		}
+		restoreRefused(t, h, []string{"restore", "--backup-dir", backupDir}, "this backup holds "+h.path(linked)+", the client CA file "+h.path(esJSON)+" names")
+	})
+
+	t.Run("a backup that holds a hard link to the client CA file", func(t *testing.T) {
+		h, _ := applied(t)
+		writeUserCA(h, string(userCAPEM))
+		h.write(clientCA, string(runtimeCAPEM)+string(userCAPEM), 0o644)
+		edit(h, true, "user/claude")
+		const hard = "abs/path/tls/hard-link.pem"
+		if err := os.Link(h.path(clientCA), h.path(hard)); err != nil {
+			t.Fatal(err)
+		}
+		backupDir := backupPaths(t, h, hard)
+		restoreRefused(t, h, []string{"restore", "--backup-dir", backupDir}, "this backup holds "+h.path(hard)+", the client CA file "+h.path(esJSON)+" names")
+	})
+
+	t.Run("a client CA file with a block that is not base64", func(t *testing.T) {
+		h, _ := applied(t)
+		writeUserCA(h, string(userCAPEM))
+		edit(h, true, "user/claude")
+		bound := mustRead(t, h.path(esJSON))
+		h.write(clientCA, string(runtimeCAPEM)+string(userCAPEM)+"-----BEGIN CERTIFICATE-----\nnot*base64!!\n-----END CERTIFICATE-----\n", 0o644)
+		backupDir := backupOf(t, h, bound, bound)
+		restoreRefused(t, h, []string{"restore", "--backup-dir", backupDir}, "cannot read the certificates in "+h.path(clientCA))
+	})
+
+	// ES opens a relative tls.client_ca_file from its own working directory,
+	// and its loader accepts one; this tool would read it from its own
+	// (Sonnet re-check 14, R14-3). Only a clean absolute path is read.
+	t.Run("a client CA file that is not a clean absolute path", func(t *testing.T) {
+		for _, tc := range []struct{ name, file string }{
+			{"relative", "runtime-ca.pem"},
+			{"with a dot-dot", "/abs/path/tls/../tls/runtime-ca.pem"},
+			{"with a leading double slash", "//abs/path/tls/runtime-ca.pem"},
+			{"with a NUL", "/abs/path/tls/runtime-ca.pem\x00"},
+		} {
+			file := tc.file
+			shown := strings.ReplaceAll(file, "\x00", `\x00`) // as the refusal prints it
+			t.Run(tc.name, func(t *testing.T) {
+				h, _ := applied(t)
+				writeUserCA(h, string(userCAPEM))
+				h.write(clientCA, string(runtimeCAPEM)+string(userCAPEM), 0o644)
+				edit(h, false)
+				crafted := withClientCAFile(mustRead(t, h.path(esJSON)), file)
+				oracle := filepath.Join(t.TempDir(), "es.json")
+				if err := os.WriteFile(oracle, []byte(crafted), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if cfg, err := esconfig.Load(oracle); err != nil || cfg.TLS.ClientCAFile != file {
+					t.Fatalf("ES's loader does not take %q as the client CA file: %v", file, err)
+				}
+				edit(h, true, "user/claude")
+				bound := mustRead(t, h.path(esJSON))
+				restoreRefused(t, h, []string{"restore", "--backup-dir", backupOf(t, h, crafted, bound)},
+					"tls.client_ca_file '"+shown+"' is not a clean absolute path")
+				// The same in the current es.json.
+				restoreRefused(t, h, []string{"restore", "--backup-dir", backupOf(t, h, bound, withClientCAFile(bound, file))},
+					"is not a clean absolute path")
+			})
+		}
+	})
+
+	// Go reads 10,000 levels; Python's reader can stop sooner. Such a config
+	// is refused with a message, not a traceback (Sonnet re-check 14, R14-4).
+	t.Run("a config nested too deeply to read", func(t *testing.T) {
+		h, _ := applied(t)
+		writeUserCA(h, string(userCAPEM))
+		edit(h, true, "user/claude")
+		bound := mustRead(t, h.path(esJSON))
+		deep := strings.TrimSuffix(bound, "\n}\n") + ",\n  \"probe\": " + strings.Repeat("[", 100000) + strings.Repeat("]", 100000) + "\n}\n"
+		restoreRefused(t, h, []string{"restore", "--backup-dir", backupOf(t, h, deep, bound)}, "the backup's "+h.path(esJSON)+" cannot be read for its namespace bindings (it is nested too deeply to read)")
+		h.write(esJSON, deep, 0o640)
+		restoreRefused(t, h, []string{"restore", "--backup-dir", backupOf(t, h, bound, deep)}, h.path(esJSON)+" cannot be read for its namespace bindings (it is nested too deeply to read)")
+	})
+
+	// laterKey returns text with key set to value as the last member of the
+	// object at, which Go's decoder reads last, so key wins over a field
+	// of the same name in another case.
+	laterKey := func(text string, at func(doc map[string]any) map[string]any, key string, value any) string {
+		t.Helper()
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(text), &doc); err != nil {
+			t.Fatal(err)
+		}
+		// Map keys are written sorted, so a lower-case placeholder that
+		// sorts after every field lands last.
+		at(doc)["zzzz_later"] = value
+		out, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Replace(string(out), `"zzzz_later"`, `"`+key+`"`, 1) + "\n"
+	}
+	section := func(name string) func(doc map[string]any) map[string]any {
+		return func(doc map[string]any) map[string]any { return doc[name].(map[string]any) }
+	}
+
+	// Each backup below is one that the ES build a rollback or restore starts
+	// reads as unbound beside a client CA file that holds the user CA, or as
+	// admitting a revoked name, while a reader that took the JSON otherwise
+	// would not (re-check 12, R12-3; Sonnet re-check 12, R12-2). The guard
+	// refuses each one. The key rule covers each object the guard reads
+	// (re-check 14, R14-2): the top level and security above, tls,
+	// authorization and a namespace_issuers entry in the last three.
+	t.Run("a backup es.json that ES reads otherwise is refused", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			craft  func(withClaude, bound, unbound string) string
+			admits string // a user name ES would admit again, or "" when ES reads no binding
+			// keyed is set when the crafted file plays on how keys match,
+			// which current ES's exact-key check refuses at startup.
+			keyed bool
+		}{
+			{"a later ſecurity member empties the binding", func(_, bound, _ string) string {
+				return strings.TrimSuffix(bound, "\n}\n") + ",\n  \"\u017fecurity\": {\"namespace_issuers\": []}\n}\n"
+			}, "", true},
+			{"tlſ names the client CA file", func(_, _, unbound string) string {
+				return strings.Replace(unbound, `"tls"`, `"tl\u017f"`, 1)
+			}, "", true},
+			{"a repeated tls keeps the client CA file", func(_, _, unbound string) string {
+				return strings.TrimSuffix(unbound, "\n}\n") + ",\n  \"tls\": {}\n}\n"
+			}, "", true},
+			{"a repeated authorization keeps a revoked name", func(withClaude, _, _ string) string {
+				return strings.TrimSuffix(withClaude, "\n}\n") + ",\n  \"authorization\": {}\n}\n"
+			}, "user/claude", true},
+			{"a byte that is not UTF-8", func(_, _, unbound string) string {
+				return strings.Replace(unbound, `"bootstrap_issuer_common_name": "`, "\"bootstrap_issuer_common_name\": \"\xff", 1)
+			}, "", false},
+			{"a later Client_ca_file in tls names the client CA file", func(_, _, unbound string) string {
+				return laterKey(unbound, func(doc map[string]any) map[string]any {
+					tls := doc["tls"].(map[string]any)
+					tls["client_ca_file"] = "/abs/path/tls/no-user-ca.pem"
+					return tls
+				}, "Client_ca_file", "/"+clientCA)
+			}, "", true},
+			{"a later Allowed_spiffe_path_prefixes keeps a revoked name", func(withClaude, bound, _ string) string {
+				var doc map[string]any
+				if err := json.Unmarshal([]byte(withClaude), &doc); err != nil {
+					t.Fatal(err)
+				}
+				return laterKey(bound, section("authorization"), "Allowed_spiffe_path_prefixes",
+					doc["authorization"].(map[string]any)["allowed_spiffe_path_prefixes"])
+			}, "user/claude", true},
+			{"a later Issuer_certificate_sha256 binds user to another CA", func(_, bound, _ string) string {
+				return laterKey(bound, func(doc map[string]any) map[string]any {
+					return doc["security"].(map[string]any)["namespace_issuers"].([]any)[0].(map[string]any)
+				}, "Issuer_certificate_sha256", runtimeSHA)
+			}, "", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h, _ := applied(t)
+				writeUserCA(h, string(userCAPEM))
+				h.write(clientCA, string(runtimeCAPEM)+string(userCAPEM), 0o644)
+				edit(h, false)
+				unbound := mustRead(t, h.path(esJSON))
+				edit(h, true, "user/claude")
+				withClaude := mustRead(t, h.path(esJSON))
+				edit(h, true) // revoke --name claude
+				current := mustRead(t, h.path(esJSON))
+				crafted := tc.craft(withClaude, current, unbound)
+				if !strings.Contains(unbound, `"bootstrap_issuer_common_name": "`) {
+					t.Fatal("the fixture's es.json has no bootstrap_issuer_common_name to spoil")
+				}
+
+				// A rollback or restore starts the ES build from before the
+				// upgrade, whose loader reads es.json with Go's decoder alone:
+				// a key matches a field in any letter case (Unicode folding),
+				// and a repeated key merges into the first. That reader takes
+				// the crafted file and reads what the guard must not let back.
+				var cfg esconfig.Config
+				decoder := json.NewDecoder(strings.NewReader(crafted))
+				decoder.DisallowUnknownFields()
+				if err := decoder.Decode(&cfg); err != nil {
+					t.Fatalf("Go's decoder refuses the crafted es.json, so it shows nothing: %v", err)
+				}
+				// Current ES (from ES PR #73) reads es.json with exact keys and
+				// refuses at startup each file that plays on how keys match,
+				// but it is not the build a rollback starts.
+				loaded := filepath.Join(t.TempDir(), "es.json")
+				if err := os.WriteFile(loaded, []byte(crafted), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := esconfig.Load(loaded); tc.keyed != (err != nil && strings.HasPrefix(err.Error(), "decode config: ")) {
+					t.Fatalf("current ES's loader on the crafted es.json: %v, want a refusal of its keys: %v", err, tc.keyed)
+				}
+				bindsUser := false
+				for _, issuer := range cfg.Security.NamespaceIssuers {
+					bindsUser = bindsUser || (issuer.PathPrefix == "user" && issuer.IssuerCertificateSHA256 == userSHA)
+				}
+				admits := ""
+				for _, prefix := range cfg.Authorization.AllowedSPIFFEPathPrefixes {
+					if prefix == "user/claude" {
+						admits = prefix
+					}
+				}
+				if tc.admits == "" && (bindsUser || cfg.TLS.ClientCAFile != "/"+clientCA) {
+					t.Fatalf("ES reads the crafted es.json as binding user (%v) or naming %q, not as trusting the user CA unbound",
+						bindsUser, cfg.TLS.ClientCAFile)
+				}
+				if admits != tc.admits {
+					t.Fatalf("ES reads the crafted es.json as admitting %q, want %q", admits, tc.admits)
+				}
+
+				backupDir := backupOf(t, h, crafted, current)
+				restoreRefused(t, h, []string{"restore", "--backup-dir", backupDir}, "cannot be read for its namespace bindings")
+			})
+		}
+	})
+
+	// JSON Go refuses (NaN, a client CA file that is not a string), or reads
+	// with U+FFFD in place of a lone surrogate escape, is refused too, though
+	// the binding is kept.
+	t.Run("a backup es.json Go would refuse or read with U+FFFD", func(t *testing.T) {
+		for name, craft := range map[string]func(string) string{
+			"NaN": func(bound string) string {
+				return strings.TrimSuffix(bound, "\n}\n") + ",\n  \"probe\": NaN\n}\n"
+			},
+			"a lone surrogate escape": func(bound string) string {
+				return strings.Replace(bound, `"bootstrap_issuer_common_name": "`, `"bootstrap_issuer_common_name": "\ud800`, 1)
+			},
+			// Go refuses it as a type error, so ES would not start; the guard
+			// refuses it rather than read it as no client CA file.
+			"a client CA file that is not a string": func(bound string) string {
+				return withClientCAFile(bound, 7)
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				h, _ := applied(t)
+				writeUserCA(h, string(userCAPEM))
+				h.write(clientCA, string(runtimeCAPEM)+string(userCAPEM), 0o644)
+				edit(h, true, "user/claude")
+				bound := mustRead(t, h.path(esJSON))
+				crafted := craft(bound)
+				if crafted == bound {
+					t.Fatal("the craft changed nothing")
+				}
+				backupDir := backupOf(t, h, crafted, bound)
+				restoreRefused(t, h, []string{"restore", "--backup-dir", backupDir}, "cannot be read for its namespace bindings")
+			})
+		}
+	})
+
+	t.Run("a key written as an escape reads as ES reads it", func(t *testing.T) {
+		h, _ := applied(t)
+		writeUserCA(h, string(userCAPEM))
+		h.write(clientCA, string(runtimeCAPEM)+string(userCAPEM), 0o644)
+		edit(h, true, "user/claude")
+		bound := mustRead(t, h.path(esJSON))
+		backupDir := backupOf(t, h, strings.Replace(bound, `"security"`, `"\u0073ecurity"`, 1), bound)
+		if _, stderr, code := h.run("restore", "--backup-dir", backupDir); code != 0 {
+			t.Fatalf("restore of a backup that keeps the binding, one key written as an escape, exited %d: %s", code, stderr)
+		}
+	})
+
+	// rollback, restore and apply hold the user identity helper's lock from
+	// their first read to their last write, so no allow or revoke lands in
+	// between; while a run of the helper holds it, they refuse and change
+	// nothing (re-check 12, R12-1).
+	t.Run("the helper's lock", func(t *testing.T) {
+		helperSource := mustRead(t, repoPath("scripts/internal/remote_alpha_user_identity.py"))
+		upgradeSource := mustRead(t, repoPath(upgradeESPython))
+		helperLock := regexp.MustCompile(`lock_path: str = "([^"]+)"`).FindStringSubmatch(helperSource)
+		upgradeLock := regexp.MustCompile(`(?m)^USER_IDENTITY_LOCK = "([^"]+)"`).FindStringSubmatch(upgradeSource)
+		if helperLock == nil || upgradeLock == nil || helperLock[1] != upgradeLock[1] {
+			t.Fatalf("the upgrade's lock %v is not the helper's %v", upgradeLock, helperLock)
+		}
+		holdAs := func(t *testing.T, h *upgradeHost, how int) {
+			t.Helper()
+			fd, err := syscall.Open(h.path(strings.TrimPrefix(helperLock[1], "/")), syscall.O_RDWR|syscall.O_CREAT, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = syscall.Close(fd) })
+			if err := syscall.Flock(fd, how|syscall.LOCK_NB); err != nil {
+				t.Fatal(err)
+			}
+		}
+		hold := func(t *testing.T, h *upgradeHost) { t.Helper(); holdAs(t, h, syscall.LOCK_EX) }
+		const held = "holds /run/execution-substrate-remote-alpha-user-identity.lock; nothing was changed"
+		// The refusal names another run of the upgrade, every other tool
+		// that takes this lock and the runbook's hand edit, and how to find
+		// the holder (re-check 18, O18-1; AR #29 audit, N29-1; re-check 20,
+		// N20-1).
+		const heldBy = "another apply, rollback or restore of this upgrade, a run of the user identity helper " +
+			"(scripts/remote_alpha_user_identity.sh), of the signing key rotation " +
+			"(scripts/remote_alpha_rotate_signing_keys.sh), of the AGS upgrade (scripts/remote_alpha_upgrade_ags.sh) " +
+			"or of the recovery reissue, or a shell opened at " +
+			"step 6 of the user identity runbook (Network access), " + held + ". Run this again once it has finished " +
+			"(fuser -v /run/execution-substrate-remote-alpha-user-identity.lock lists each process that has it open)"
+		// The lock comes before the guard's first read (re-check 14, R14-1):
+		// on a host whose backup the guard refuses, a held lock is what the
+		// refusal names.
+		t.Run("rollback and restore", func(t *testing.T) {
+			h, backupDir := applied(t)
+			writeUserCA(h, string(userCAPEM))
+			h.write(clientCA, string(runtimeCAPEM)+string(userCAPEM), 0o644)
+			edit(h, true, "user/claude")
+			restoreRefused(t, h, []string{"rollback", "--backup-dir", backupDir}, "would not bind user to it")
+			hold(t, h)
+			restoreRefused(t, h, []string{"rollback", "--backup-dir", backupDir}, heldBy)
+			restoreRefused(t, h, []string{"restore", "--backup-dir", backupDir}, heldBy)
+		})
+		// The lock is exclusive: even a shared holder keeps the upgrade out.
+		t.Run("rollback beside a shared holder", func(t *testing.T) {
+			h, backupDir := applied(t)
+			holdAs(t, h, syscall.LOCK_SH)
+			restoreRefused(t, h, []string{"rollback", "--backup-dir", backupDir}, held)
+		})
+		// And before apply acts on what its check found: on a host the check
+		// blocks, a held lock is what the refusal names. That the lock comes
+		// before the check's first read is the next subtest's.
+		t.Run("apply", func(t *testing.T) {
+			h := newUpgradeHost(t, helper)
+			h.write("etc/nomad.d/nomad.hcl", boxNomadHCL, 0o640)
+			restoreRefused(t, h, []string{"apply", "--payload", h.payload, "--commit", h.commit}, "blocker(s); nothing was changed")
+			hold(t, h)
+			restoreRefused(t, h, []string{"apply", "--payload", h.payload, "--commit", h.commit}, held)
+			if dirs := backupDirs(t, h); len(dirs) != 0 {
+				t.Fatalf("apply refused for the lock left backups: %v", dirs)
+			}
+		})
+		// The lock is held from the first read to the last write and to the
+		// end of the run (re-check 14, R14-1): each mode runs in a driver that
+		// asks, at its first read, its first and last writes and its end,
+		// whether a run of the helper could take the lock.
+		t.Run("held from the first read to the last write", func(t *testing.T) {
+			span := func(t *testing.T, h *upgradeHost, want []string, args ...string) {
+				t.Helper()
+				out := filepath.Join(t.TempDir(), "span.json")
+				cmd := exec.Command("python3", append([]string{"-I", "-c", lockSpanDriver, repoPath(upgradeESPython),
+					h.path(strings.TrimPrefix(helperLock[1], "/")), out, "--host-root", h.root}, args...)...)
+				cmd.Dir, cmd.Env = h.state, h.environ()
+				if output, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("the driver failed: %v\n%s", err, output)
+				}
+				var got struct {
+					Code int        `json:"code"`
+					Seen [][]string `json:"seen"`
+				}
+				if err := json.Unmarshal([]byte(mustRead(t, out)), &got); err != nil {
+					t.Fatal(err)
+				}
+				var steps []string
+				for _, step := range got.Seen {
+					steps = append(steps, step[0]+": "+step[1])
+				}
+				if got.Code != 0 || strings.Join(steps, " | ") != strings.Join(want, " | ") {
+					t.Fatalf("%s exited %d and saw\n  %s\nwant\n  %s", args[0], got.Code, strings.Join(steps, " | "), strings.Join(want, " | "))
+				}
+			}
+			restoreSpan := []string{"the guard's first read: held", "the restore's first write: held", "the restore's last write: held", "the end of the run: held"}
+			t.Run("rollback", func(t *testing.T) {
+				h, backupDir := applied(t)
+				span(t, h, restoreSpan, "rollback", "--backup-dir", backupDir)
+			})
+			t.Run("restore", func(t *testing.T) {
+				h, backupDir := applied(t)
+				span(t, h, restoreSpan, "restore", "--backup-dir", backupDir)
+			})
+			t.Run("apply", func(t *testing.T) {
+				h := newUpgradeHost(t, helper)
+				span(t, h, []string{"apply's first read: held", "apply's last write: held", "the end of the run: held"},
+					"apply", "--payload", h.payload, "--commit", h.commit)
+			})
+		})
+		t.Run("a lock file that is not a regular file", func(t *testing.T) {
+			for _, tc := range []struct {
+				name, want string
+				make       func(path string) error
+			}{
+				{"a link", "cannot open the user identity helper's lock file", func(path string) error { return os.Symlink("elsewhere", path) }},
+				{"a FIFO", "is not a regular file owned by this user", func(path string) error { return syscall.Mkfifo(path, 0o600) }},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					h, backupDir := applied(t)
+					lock := h.path(strings.TrimPrefix(helperLock[1], "/"))
+					_ = os.Remove(lock)
+					if err := tc.make(lock); err != nil {
+						t.Fatal(err)
+					}
+					restoreRefused(t, h, []string{"rollback", "--backup-dir", backupDir}, tc.want)
+				})
+			}
+		})
+		// A lock file that gives its group or other accounts any access is
+		// refused before the lock is taken, and nothing changes: flock needs
+		// only a descriptor open for reading, so an account that can open it
+		// could hold the lock and keep every tool that takes it out (re-check
+		// 18, F18-1). Each mode bit on its own, an ACL entry for another
+		// account, and a loose file another process holds: that run is
+		// refused for the mode, not sent to wait for a holder (re-check 19,
+		// F19-1). The refusal is matched whole (N19-1).
+		modeRefusal := func(mode os.FileMode) string {
+			return fmt.Sprintf("the lock file %[1]s can be opened by other accounts (mode %04[2]o), and any of them "+
+				"could hold it and keep the ES upgrade, the user identity helper, the signing key rotation, the AGS "+
+				"upgrade and the recovery reissue out; nothing was changed. Once none of them runs (fuser -v %[1]s "+
+				"lists each process that has it open), remove it and run this again: the next run makes it 0600",
+				helperLock[1], mode)
+		}
+		t.Run("a lock file other accounts can open", func(t *testing.T) {
+			h, backupDir := applied(t)
+			lock := h.path(strings.TrimPrefix(helperLock[1], "/"))
+			for _, mode := range lockFileModes {
+				if err := os.Chmod(lock, mode); err != nil {
+					t.Fatal(err)
+				}
+				restoreRefused(t, h, []string{"rollback", "--backup-dir", backupDir}, modeRefusal(mode))
+				restoreRefused(t, h, []string{"restore", "--backup-dir", backupDir}, modeRefusal(mode))
+			}
+			if err := os.Chmod(lock, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if giveLockFileAReadACL(t, lock) {
+				restoreRefused(t, h, []string{"rollback", "--backup-dir", backupDir}, modeRefusal(0o640))
+				if err := os.Remove(lock); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(lock, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Chmod(lock, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			holdAs(t, h, syscall.LOCK_SH)
+			restoreRefused(t, h, []string{"rollback", "--backup-dir", backupDir}, modeRefusal(0o644))
+			fresh := newUpgradeHost(t, helper)
+			lock = fresh.path(strings.TrimPrefix(helperLock[1], "/"))
+			if err := os.WriteFile(lock, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(lock, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			restoreRefused(t, fresh, []string{"apply", "--payload", fresh.payload, "--commit", fresh.commit}, modeRefusal(0o644))
+			if dirs := backupDirs(t, fresh); len(dirs) != 0 {
+				t.Fatalf("apply refused for the lock file left backups: %v", dirs)
+			}
+		})
+	})
 }

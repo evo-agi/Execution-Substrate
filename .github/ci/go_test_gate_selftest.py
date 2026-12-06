@@ -59,11 +59,11 @@ ROOT_STEP = os.path.join(HERE, "go_test_as_root.py")
 WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go.yml")
 # SHA-256 of that file as it was last reviewed. See
 # test_the_workflow_file_is_the_text_that_was_reviewed.
-WORKFLOW_SHA256 = "618f13cbb26bb0c5181453e1840cae1d419148d4d97083ca5b1f6b6247f9a05c"
+WORKFLOW_SHA256 = "b676fcc0f7b0a5d8fdca925ce3a6afb8d2c749d56babb9c13172ce0ae358b1e3"
 # The workflow that runs the gate on macOS, and its SHA-256 as it was last
 # reviewed. See MacOSWorkflowKeepsWhatTheGateDependsOn.
 MACOS_WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go-macos.yml")
-MACOS_WORKFLOW_SHA256 = "c1bf72a6b7313f891cc8bcaf4ab8fb2ebe1488d3143c616e399071fe41ac45d7"
+MACOS_WORKFLOW_SHA256 = "6ed5908957bd4fa8aaab3737de14966bb2261494d211ae7fda544f2c36c9dd47"
 
 PASS = "pass"
 FAIL = "fail"
@@ -1052,11 +1052,11 @@ class GateCase(unittest.TestCase):
 
     def time_limited(self, output):
         """Require every go test of the gate that runs tests to give each test
-        binary the gate's time limit of 20 minutes, not go test's default.
+        binary the gate's time limit of 40 minutes, not go test's default.
         Return how many such go tests the gate started."""
         runs = re.findall(r"(?m)^\+ (?:\S+=\S+ )*go test -json(.*)$", output)
         for rest in runs:
-            self.assertTrue(rest.startswith(" -timeout=20m -count=1 "), output)
+            self.assertTrue(rest.startswith(" -timeout=40m -count=1 "), output)
         return len(runs)
 
     def refused(self, listing, reason, packages=BASE, files=None, before_any_go_command=False):
@@ -1118,8 +1118,8 @@ class GateCase(unittest.TestCase):
 
     def package_runs(self, output, *commands):
         """Require exactly the given runs of whole packages, in that order. A
-        command is what follows "go test -json -timeout=20m -count=1 "."""
-        found = re.findall(r"(?m)^\+ go test -json -timeout=20m -count=1 ((?!-run ).*)$", output)
+        command is what follows "go test -json -timeout=40m -count=1 "."""
+        found = re.findall(r"(?m)^\+ go test -json -timeout=40m -count=1 ((?!-run ).*)$", output)
         self.assertEqual(found, list(commands), output)
         self.assertEqual(output.count("::group::Run of "), len(commands), output)
 
@@ -1229,7 +1229,7 @@ class GateCase(unittest.TestCase):
         What the gate wrote for those runs must be gone when it has ended.
         """
         runs = re.findall(
-            r"(?m)^\+ GO_TEST_GATE_SKIPPED_NAMES=(\S+) go test -json -timeout=20m -count=1 "
+            r"(?m)^\+ GO_TEST_GATE_SKIPPED_NAMES=(\S+) go test -json -timeout=40m -count=1 "
             r"-overlay (\S+) -skip \S+ (\S+)$",
             output,
         )
@@ -1672,7 +1672,7 @@ class GateSkipsExactlyTheListedSubtest(GateCase):
 
 
 class GateGivesEveryTestBinaryItsTimeLimit(GateCase):
-    # Every go test of the gate that runs tests passes -timeout=20m, so go
+    # Every go test of the gate that runs tests passes -timeout=40m, so go
     # test's default of 10 minutes does not stop a slow package. check()
     # holds every run of every case to that. This case has each kind of run
     # of the mode gate; the runs of the mode still-failing are matched with
@@ -3015,7 +3015,7 @@ class ListedTestsMustStillFail(GateCase):
         )
         # One go test for each entry, also for two entries of one package.
         self.assertEqual(
-            re.findall(r"(?m)^\+ go test -json -timeout=20m -count=1 -run (\S+) (\S+)$", output),
+            re.findall(r"(?m)^\+ go test -json -timeout=40m -count=1 -run (\S+) (\S+)$", output),
             [
                 ("'^TestListed$'", "synth/a"),
                 ("'^TestPreflight$/^rejects_missing_tool$'", "synth/a"),

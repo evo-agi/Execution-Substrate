@@ -215,8 +215,8 @@ built-in ES admission policies that read owner grants from ES
 deployment/admin configuration: `execution-substrate.admission.network-grant/v1`
 (reason code `network_access_not_granted`) and
 `execution-substrate.admission.workload-identity-grant/v1` (reason code
-`workload_identity_not_granted`). Section 5B is their contract. They are not
-yet implemented: the network policy lands with WI-2 and the identity policy
+`workload_identity_not_granted`). Section 5B is their contract. The network
+policy is implemented; the identity policy is not yet implemented and lands
 with WI-3. Grants match exactly and keep the same deliberate absences as the
 configured literal deny policy.
 
@@ -455,7 +455,7 @@ runtime-selection design.
 | `execution_substrate.runtime_profile` | `Temporary compatibility edge` | The only current request annotation key for opt-in runtime-profile selection. Omitted or empty keeps the default current `static-script` runtime behavior. | Not the final runtime-profile selection model, not a shared-kernel grammar, and not CP workflow authority. |
 | omitted or empty `execution_substrate.runtime_profile` | `Bounded slice rule` | Accepted. Resolves to the current default runtime name `static-script/default`, uses `execution.base_image`, and injects no profile-specific Codex credential-location metadata. | Not a package-kind redesign, not proof that every advertised runtime profile can prepare, and not a final default-runtime vocabulary. |
 | `static-script/default` | `Bounded slice rule` | The current default runtime name used in producer declarations, submit metadata, and `authority_handoff`. It is selected by omitting the annotation or leaving it empty; current source does not treat a non-empty annotation value of `static-script/default` as a separate opt-in selector. | Not the final package model and not a promise that the explicit annotation value is accepted unless a future ES-owned migration documents that change. |
-| `control-plane-normal-shell/v1` | `Temporary compatibility edge` | Accepted only as an explicit opt-in annotation when submit is configured, `execution.runtime_profiles.control_plane_normal_shell.enabled=true`, the artifact is `static-script`, and signed evidence has `network_access=true`. | Not the default runtime model, not a package-kind redesign, not a general image/tool marketplace, and not a transfer of CP orchestration, review, checkpoint, or finalization semantics into ES. |
+| `control-plane-normal-shell/v1` | `Temporary compatibility edge` | Accepted only as an explicit opt-in annotation when submit is configured, `execution.runtime_profiles.control_plane_normal_shell.enabled=true`, the artifact is `static-script`, signed evidence has `network_access=true`, and a workload grant for the run names an egress lane (section 5B). | Not the default runtime model, not a package-kind redesign, not a general image/tool marketplace, and not a transfer of CP orchestration, review, checkpoint, or finalization semantics into ES. |
 | `execution.runtime_profiles.control_plane_normal_shell.*` | `Bounded slice rule` | ES deployment/admin config for enabling and parameterizing the bounded Control Plane normal-shell profile image, Codex CLI path metadata, and workload-Vault credential-location metadata. | Not a public runtime-profile name, not credential material, not credential brokerage, and not runtime identity ownership. |
 | `execution-substrate/control-plane-normal-shell:supported-local`, `execution-substrate/control-plane-normal-shell:local`, and the supported-local proof Codex shim | `Proof-only or bounded local proof` | Runtime support image/shim values that can realize the configured Control Plane normal-shell profile in local proof paths. They are not accepted runtime-profile annotation values. | Not production Codex availability, not a runtime-profile vocabulary entry, not submit readiness by itself, and not a long-term image lifecycle architecture. |
 | unsupported or unknown non-empty profile values | `Rejected/unsupported` | Rejected by `:prepare` and by the configured `:submit` path as `unsupported_runtime_profile` before run ID creation, staging, scheduler handoff, or CP run failure. | No fallback profile is selected and no CP review/checkpoint/finalization state is created. |
@@ -512,14 +512,29 @@ object or scheduler handoff.
 - If `mode` is present, it must be `sync` or `async`.
 - `invocation.output_id`, every `argv` element, every environment key and value, and every mount target path must not contain `${`, `%{` or a NUL byte. Nomad's client evaluates `${...}` and `%{...}` in each string of a task's driver configuration as an HCL template (with node attributes, node metadata, the task environment and a set of functions), rewrites the escapes `$${` and `%%{`, and replaces `${name}` in environment and meta values; no process can receive a NUL byte. ES refuses such a request with `400 invalid_request` before anything is staged or sent, so the workload receives exactly the strings ES admitted. Other control bytes are passed on as written.
 - Every `argv` element and every mount target path must also be in Unicode Normalization Form C, must hold only code points that are assigned in the Unicode version of ES's normalization tables (today 15.0.0), and must not begin with a byte order mark (U+FEFF). Nomad's client parses each string of a task's driver configuration with HCL, which drops a byte order mark at the start of a string and holds every string in Normalization Form C, so it would pass such a string on in another form than ES admitted, and two mount targets that differ only in normal form would be one path for the container. A string that holds only assigned code points and is in Normalization Form C stays unchanged under every later version of the normalization tables. ES refuses such a request with `400 invalid_request` before anything is staged or sent. Environment keys and values and `invocation.output_id` are not parsed that way and are not held to this rule.
-- Environment keys must not use reserved runtime/control-plane keys.
-- If the manifest runtime interface declares allowed environment keys, provided keys must stay within that set.
+- The artifact's signed runtime interface, `claims.admission.execution.runtime` in the aggregate evidence, is the only source of what a caller may set in `invocation.env` or mount through `invocation.mounts`. Neither the request nor ES configuration widens it. ES applies the rules below in the shared admission path, so `:prepare`, `:submit` and every other path that admits a request apply them alike.
+- Every environment key must be a portable name: an ASCII letter or underscore, followed by ASCII letters, digits and underscores. A key outside that form could carry an equals sign, which ends the name in the environment string the container receives, so a key such as `VAULT_ADDR=x` would set a reserved variable.
+- Environment keys must not use reserved keys, whether or not the artifact declares them. ES matches reserved keys with ASCII letters folded to upper case, so `http_proxy` is reserved with `HTTPS_PROXY`. The reserved keys are:
+  - ES's own runtime and control-plane keys: `PROJECT_NAME`, `ENVIRONMENT`, `PLATFORM`, `GUID`, `SERVICE_ID`, `SESSION_ID`, `PARENT_SESSION_ID`, `TRACEPARENT`, `EXEC_SVID_PATH`, `VAULT_AGENT_TOKEN_PATH`, `VAULT_ADDR`, `VAULT_CACERT`, `VAULT_NAMESPACE`, `SSL_CERT_FILE`, and every key starting with `EXEC_`;
+  - the keys the GNU C library removes before it starts a set-user-ID program (glibc 2.42, `sysdeps/generic/unsecvars.h`), and every key starting with `LD_`, the dynamic loader's keys;
+  - the keys sudo 1.9.16p2 removes from the environment of every command it runs (`plugins/sudoers/env.c`, `initial_badenv_table`, the entries that apply on Linux), and the entries sudo's development branch adds to that table after 1.9.16p2 (read on 2026-11-26): `_JAVA_OPTIONS`, `CLASSPATH`, `PYTHONSTARTUP`, `NODE_OPTIONS`, `NODE_PATH`, `GIT_SSH_COMMAND`, `GIT_CONFIG_*` and `GCONV_PATH`, which the glibc list above already holds. The 1.9.16p2 wildcard entries `LD_*`, `_RLD*` and `KRB5_CONFIG*` become the prefixes `LD_`, `_RLD` and `KRB5_CONFIG`. The later `GIT_SSH_COMMAND` and `GIT_CONFIG_*` fall under the wider prefix `GIT_`, because Git reads many `GIT_` keys that run commands or change TLS verification, and the later `PYTHONSTARTUP` under the prefix `PYTHON` below. sudo's bash-function entry becomes the prefix `BASH_FUNC_`, the form in which current bash imports a function; such a key also fails the portable-name rule. These keys include shell startup files and options (`ENV`, `BASH_ENV`, `SHELLOPTS`, `PS4` and others) and the best-known module-path and option keys of Python, Perl, Ruby, Node.js, Java and Git. They do not include every such key; the families below add more;
+  - `PATH`, which decides which program a command name or a `#!/usr/bin/env` line runs; `HOME`, which decides where programs read per-user startup and configuration files, such as Python's user site directory and its `usercustomize` module; and `JDK_JAVA_OPTIONS`;
+  - every key starting with `PYTHON`, because CPython reads many such keys to load code or change how it runs;
+  - the keys that send the run's traffic through a host the caller chooses or exempt hosts from a proxy (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `FTP_PROXY`, `NO_PROXY`), change which certificates the run trusts (`SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `NODE_TLS_REJECT_UNAUTHORIZED`), or write its TLS session keys to a file (`SSLKEYLOGFILE`);
+  - whole families whose keys load code, name a program or a configuration file, or change TLS trust, the address a client talks to or its credentials. A family is reserved as a whole, so that the list does not have to keep up with each program's next key: every key starting with `VAULT_` (the Vault client), `XDG_` (per-user configuration directories, which stand in for `HOME`), `OPENSSL_`, `NPM_CONFIG_` (npm reads its settings in either letter case), `NOMAD_` (the scheduler's task variables), `CODEX_` or `OPENAI_` (the agent CLI the control-plane image installs), `PIP_`, `PYTEST_`, `PERL`, `RUBY`, `GEM_`, `BUNDLE_`, `JAVA_`, `MAVEN_`, `GRADLE_`, `DOTNET_`, `CORECLR_`, `COMPLUS_`, `PHP`, `LUA_`, `CARGO_`, `RUSTUP_`, `RUSTC`, `CGO_` (cgo's compiler and linker flags), `PKG_CONFIG` (the pkg-config program a cgo build runs, and the keys that choose the `.pc` files that give it flags and libraries), `DOCKER_`, `SSH_`, `GRPC_` or `CURL_`;
+  - single keys of the same kinds that no list above names and no prefix covers: `WORKLOAD_VAULT_INSECURE_SKIP_VERIFY`, which the repository's own Vault login code reads to skip the TLS check; client configuration files (`WGETRC`, `NETRC`, `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `KUBECONFIG`, `GNUPGHOME`); other proxies and trust stores (`WS_PROXY`, `WSS_PROXY`, `RSYNC_PROXY`, `SOCKS_PROXY`, `AWS_CA_BUNDLE`); Node.js keys that load or write files (`NODE_REPL_EXTERNAL_MODULE`, `NODE_COMPILE_CACHE` and others); the option keys of other Java virtual machines; Python environments and settings modules (`VIRTUAL_ENV`, `DJANGO_SETTINGS_MODULE`); programs that other programs start by name (`SHELL`, `PAGER`, `EDITOR`, `VISUAL`, `BROWSER` and others); the module paths and profiles of R and Tcl; build and archive tool options and helper programs (`MAKEFLAGS`, `TAR_OPTIONS`, `LESSOPEN`, `CC`, `CFLAGS`, `RUSTFLAGS` and others); the Go toolchain keys that choose which toolchain, compiler or helper command runs, where modules, sources and build results come from or go, or how the toolchain builds and fetches (`GOROOT`, `GOPATH`, `GOCACHE`, `GOCACHEPROG`, `GOAUTH`, `GOWORK`, `GOFLAGS`, `GOTOOLCHAIN`, `GOPROXY`, `GOEXPERIMENT`, `FC`, `PKG_CONFIG` and others, every such key `go help environment` lists in Go 1.26.5), and `GODEBUG` and `GOTRACEBACK`, which change how ES's own Go supervisor runs in the container; the GNU C compiler's keys that choose the programs it runs, the headers and libraries it builds with, extra options, or a file it writes with text the caller chooses (`GCC_EXEC_PREFIX`, `COMPILER_PATH`, `LIBRARY_PATH`, `LPATH`, `CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, `OBJC_INCLUDE_PATH`, `OBJCPLUS_INCLUDE_PATH`, `MSP430_GCC_INCLUDE_DIR`, `VSB_DIR`, `GCC_COMPARE_DEBUG`, `DEPENDENCIES_OUTPUT`, `SUNPRO_DEPENDENCIES`, `MAKE`, which names the program gcc's link-time optimizer runs for a parallel link, and `CXX_MODULE_MAPPER`, whose `|program` form names a program the C++ compiler starts: every such key a GCC program reads that the GCC 14.2.0 manual, `gcc/doc/gcc.texi` and the files it includes, names in any section, not only in its section on environment variables, and the two that gcc's driver and preprocessor read and the manual leaves out, `LPATH` and `OBJCPLUS_INCLUDE_PATH`); and `TEXTDOMAINDIR`, `TEXTDOMAIN` and `LANGUAGE`, the directory, domain and language list bash reads the translations of `$"..."` strings from, which it expands as double-quoted text, so a catalog the caller chooses could run commands in a script that translates its messages. Upstream glibc's gettext (`intl/dcigettext.c`, read in 2.39 and 2.42) skips a `LANGUAGE` entry that holds a path only in set-user-ID programs, so such an entry can name a catalog outside the directory; one Ubuntu build of glibc 2.39 ignored such entries, but the backstop does not rest on one build;
+  - every key that ends in `INSECURE_SKIP_VERIFY`, a switch named after InsecureSkipVerify, the setting of Go's TLS library that turns off the certificate check, so that a workload's own switch of that name is reserved without being listed: the repository's Vault login code reads `WORKLOAD_VAULT_INSECURE_SKIP_VERIFY` and the legacy reference workload reads `REFERENCE_VAULT_INSECURE_SKIP_VERIFY`.
+  The exact list is `reservedRuntimeEnvKeys`, `reservedRuntimeEnvPrefixes` and `reservedRuntimeEnvSuffixes` in `es/admission/service.go`, and `TestReservedEnvironmentKeySetIsPinned` pins it. It is a backstop for a publisher's mistake, not the boundary: no list can name every variable every program reads. The boundary is the allowlist in the next rule. Some keys of these kinds stay open on purpose. `LANG` and `LC_ALL` stay open: glibc refuses a locale name that climbs out of the locale directory and looks a name up only under that directory unless `LOCPATH`, which is reserved, is set (`locale/findlocale.c`), so they select only installed locales. `GOOS`, `GOARCH` and the other target keys, `GO111MODULE` and `GOFIPS140` choose only among code the artifact or the Go toolchain already holds. gcc's `SOURCE_DATE_EPOCH` and `GCC_EXTRA_DIAGNOSTIC_OUTPUT` change only a timestamp and the text of its diagnostics. The gcc keys above are the ones a GCC program reads: keys the GCC manual names that a program built with gcc reads when it runs, such as the sanitizer runtime's `ASAN_OPTIONS` and the coverage runtime's `GCOV_PREFIX`, are outside that class and are not reserved.
+- Every environment key must be one the artifact declares in its signed `environment_variables` list, compared byte for byte with the declared entries after surrounding white space is trimmed from them, the form the evidence canonicalization signs. An empty or absent list admits no caller environment key. A publisher that declares a key accepts any value a caller ES admits gives it.
 - If mounts are provided, they must satisfy the current mount contract:
   - artifact-backed
   - read-only
   - absolute cleaned target paths
   - target paths under `/execution/mounts`
   - no overlap between mount targets
+  - each target path one the artifact declares in its signed `mount_targets` list, compared byte for byte with the declared entries after surrounding white space is trimmed from them. An artifact that declares no mount target admits no caller mount, and a declared target that breaks the rules above can never be used. A declared target admits a mount of any artifact that passes evidence and runtime-trust checks, whoever published it: the declaration says where the artifact reads caller-supplied files, not whose files it trusts.
+- A request that breaks a rule on environment keys or mount targets is refused with `400 invalid_request`, except overlapping mount targets, which keep `409 mount_conflict`. ES refuses it after it verifies the artifact evidence and before it reads the payload or any mount artifact, stages anything or contacts Nomad. ES checks environment keys in byte order of the key and reports the first that fails.
+- `invocation.argv` is not bounded by a declaration. The arguments go to the artifact's own entrypoint, and the artifact's code decides what they mean: an artifact that runs its arguments as a command lets every caller ES admits run that command with the artifact's network access and identity.
 - If `execution_substrate.runtime_profile` is present, it must name a runtime profile ES supports and has enabled in config. Unsupported or disabled profile selections fail during `:prepare` before any run ID exists.
 
 ### Response contract
@@ -541,8 +556,14 @@ Successful response is `200` JSON with these contract fields:
 - `:prepare` does not require ARS descriptor or manifest support data on the
   current hot path.
 - `:prepare` verifies publish-time evidence and EGS runtime-trust constraints before success.
-- `:prepare` uses only the narrow shared execution/runtime claims ES currently enforces from aggregate artifact evidence: runtime env allowlist, required capabilities, `target_platform`, and `network_access`.
+- `:prepare` uses only the narrow shared execution/runtime claims ES currently enforces from aggregate artifact evidence: runtime env allowlist, declared mount targets, required capabilities, `target_platform`, and `network_access`.
 - `:prepare` resolves workload-zone vault information through the configured workload-zone Vault config reference and ARS before success.
+- `:prepare` evaluates the network grant policy of section 5B after the
+  workload-zone Vault config read and before the content policies: signed
+  `network_access=true` needs a workload grant that names the run's
+  publisher and its authenticated ES caller and grants an egress lane, and
+  is otherwise refused with `403 network_access_not_granted` before any
+  payload read. `:submit` evaluates it again in the same place.
 - `:prepare` evaluates ES Admission Policy Layer v0 before success. When an
   enabled policy requires payload inspection, `:prepare` may fetch bounded
   payload bytes through the explicit ARS payload digest carried by the
@@ -656,6 +677,7 @@ Successful response is `200` JSON with these contract fields:
 | Aggregate artifact evidence blob or response is unavailable after registration | `503` | `artifact_evidence_unavailable` |
 | Workload-zone vault lookup or blob unavailable | `503` | `workload_zone_vault_unavailable` |
 | Unsupported, disabled, or invalid runtime profile selection | `400` | `unsupported_runtime_profile` |
+| Signed `network_access=true` without a workload grant that names an egress lane (section 5B) | `403` | `network_access_not_granted` |
 | ES admission policy denial | `403` | policy reason code, such as `destructive_shell_command_denied` or `configured_static_script_content_denied` |
 | Required ES admission policy input unavailable | `403` | `admission_policy_input_unavailable` |
 | Dependency payload invalid or dependency request failed | `503` | current endpoint-specific code is preserved and the logical class remains the same as the missing dependency |
@@ -775,13 +797,14 @@ workload identity it gets. The design is the F1 decision in
 
 ### Status
 
-This contract is decided and not yet implemented. The network part lands
-with WI-2 and the identity part with WI-3
-(`.docs/system_overview/runtime_identity_handoff.md`, section 11.10). Until a
-part lands, sections 5 and 6 describe current behavior for it: signed
-`network_access` maps directly to a network mode, and every run receives the
-shared workload identity. The pull request that lands a part moves that text
-to this contract in the same change.
+The network part of this contract is implemented: WI-2 landed it. The
+identity part is decided and not yet implemented; it lands with WI-3
+(`.docs/system_overview/runtime_identity_handoff.md`, section 11.10). Until
+it lands, sections 5 and 6 describe current behavior for it: every run
+receives the shared workload identity. The pull request that lands it moves
+that text to this contract in the same change. The identity part is
+`workload_identities`, a rule's `workload_identity`, evaluation steps 4 and
+5, and the identity values of the decision.
 
 ### Configuration
 
@@ -799,6 +822,7 @@ Grants live in ES deployment configuration at
       {
         "id": "cp-codex",
         "publisher_principal": "spiffe://execution.internal/service/control-plane",
+        "caller_principal": "spiffe://execution.internal/service/control-plane",
         "signer_key_id": "<AGS evidence signing key ID>",
         "artifact_type": "static-script",
         "runtime_profile": "control-plane-normal-shell/v1",
@@ -816,7 +840,13 @@ Grants live in ES deployment configuration at
   diagnostics only.
 - No setting turns grants off. A configuration without `workload_grants`, or
   with no rules, admits only runs that request no network and whose runtime
-  profile needs no credential, and those runs receive no identity.
+  profile needs no credential, and those runs receive no identity. Until
+  WI-3, the credential condition and the identity do not apply: such a
+  configuration admits every run that requests no network, and every run
+  receives the shared workload identity.
+- Until WI-3, ES startup refuses `workload_identities` and a rule's
+  `workload_identity` as unknown keys, so no configuration can name an
+  identity that ES would not give.
 - `workload_identities` lists the names the owner registered with the setup
   scripts (one SPIRE entry, one Vault role and one Vault policy each). A name
   is 1 to 63 characters from `a-z`, `0-9` and `-`, starting with a letter or a
@@ -833,32 +863,92 @@ Grants live in ES deployment configuration at
   - `id`: unique, at most 64 bytes, starting and ending with an ASCII letter
     or digit, and containing only ASCII letters, digits, dot, underscore and
     hyphen (the entry ID rule of the configured literal deny policy);
-  - four required match fields, compared byte for byte:
-    `publisher_principal` (a SPIFFE ID that the caller authentication
-    contract in `.docs/system_overview/contracts.md`, section 3A, accepts,
-    written in that form), `signer_key_id`, `artifact_type`, and
-    `runtime_profile` (the effective profile name, `static-script/default`
-    when the request names none). The publisher principal is the one
-    `claims.package.publication` claim ES admission reads, and only as this
-    match fact: it does not become ES request or response grammar, and no
-    other publication claim reaches admission;
+  - five required match fields, compared byte for byte:
+    `publisher_principal`, the AGS caller that published the artifact, as
+    the verified evidence names it; `caller_principal`, the ES caller that
+    asks ES to run it, as ES authenticated it over mTLS for the request;
+    `signer_key_id`; `artifact_type`; and `runtime_profile` (the effective
+    profile name, `static-script/default` when the request names none). A
+    request selects the default profile only by naming none: the
+    runtime-profile annotation does not accept `static-script/default`. Both
+    principals are SPIFFE IDs that the caller authentication contract in
+    `.docs/system_overview/contracts.md`, section 3A, accepts, written in
+    that form, with at least two path segments. The publisher principal is
+    the one `claims.package.publication` claim ES admission reads, and only
+    as this match fact: it does not become ES request or response grammar,
+    and no other publication claim reaches admission. The caller principal
+    comes only from the client certificate of the connection the request
+    arrived on, never from the request body, the evidence or a header.
+    ES's server accepts each TLS connection through caller authentication,
+    which does the connection's TLS handshake itself, verifying the client's
+    certificate chain, and hands the connection's TLS state to no other
+    code: a request carries none, and no other package can read or change
+    the certificates the handshake verified. It resumes no TLS session, so
+    every connection's chain comes from that connection's own full
+    handshake, and it refuses a server configuration that names no client
+    CAs or that sets a callback that sees or decides the verified chains,
+    during the handshake or when a session is saved or resumed. Caller
+    authentication keeps the connection with its requests under a context
+    key no other package can set and reads the caller from that state. Only caller authentication can
+    make such a connection caller, and admission takes no other kind.
+    Admission keeps the caller in a type whose fields only its own small
+    package can set, and that package builds one only from a connection
+    caller or from the caller a private reliable submit delivery is bound to
+    (step 1 of the decision below). So the Go compiler, not a test, keeps a
+    value from a request, a header, the evidence, configuration or a built
+    connection state from becoming a connection's caller, and keeps code
+    elsewhere from reaching the certificates it is read from. Guard tests
+    check what the compiler cannot see: by type, that only ES's server setup
+    accepts connections through caller authentication and hands them to it,
+    and only the ES API reads a caller from one; and that admission builds a
+    delivery's caller in one place, from the peer its handoff authenticated.
+    Outside those checks are reflection, unsafe and cgo, whose imports the
+    import inventory pins file by file; edits to caller authentication
+    (`internal/callerauth` and the packages below it), to that small
+    package and to ES's server setup (which CAs it trusts and which
+    listener it serves), which are reviewed as the trust root; and
+    moving one real caller to where another belongs, so any edit to how a
+    request's or a delivery's caller is chosen is an auditor-reviewed
+    change;
   - two optional grant fields: `workload_identity`, a name from
     `workload_identities`, and `egress_lane`, a name from `egress_lanes`.
 - ES startup refuses: more than 32 rules; a duplicate rule ID; two rules with
-  the same four match fields, so at most one rule matches a run; a missing or
-  empty match field; a match value with surrounding white space; a name not
-  in its list; a lane other than `unrestricted` before WI-4; and a rule that
-  grants an identity without a lane that reaches the workload-zone Vault.
+  the same five match fields, so at most one rule matches a run; a missing or
+  empty match field; a match value with surrounding white space; a principal
+  with fewer than two path segments; a principal that is a workload
+  identity, since workload identities are never callers; a
+  `caller_principal` that `authorization.allowed_spiffe_path_prefixes` does
+  not admit, since ES would refuse that caller before admission; a name not
+  in its list; a lane other than `unrestricted`, or `unrestricted` with
+  `reaches_workload_vault=false`, before WI-4; and a rule that grants an
+  identity without a lane that reaches the workload-zone Vault.
+- ES startup also refuses rules that could never match a run, and values
+  that differ from a matching one only in what cannot be seen: a
+  `signer_key_id` other than `verification.provenance.key_id`, the only key
+  ES admits artifact evidence from; a `runtime_profile` other than
+  `static-script/default` and `control-plane-normal-shell/v1`; an
+  `artifact_type` or `signer_key_id` longer than 256 bytes, not valid UTF-8,
+  or with control, format or other unprintable characters; a lane without
+  `reaches_workload_vault`; and two lanes with the same name.
 
 ### Evaluation
 
 Two built-in ES admission policies read the same grants. They run on
 `:prepare` and on `:submit` alike, in the shared admission path after
-evidence verification:
+evidence verification and the workload-zone Vault config read, and before
+the content policies, so a refused run fetches no payload for policy
+inspection:
 
-1. ES finds the rule whose four match fields equal the run's facts: the
-   publisher principal and signer key ID from the verified evidence, the
-   artifact type, and the effective runtime profile.
+1. ES finds the rule whose five match fields equal the run's facts: the
+   publisher principal and signer key ID from the verified evidence, with
+   surrounding white space removed; the caller principal ES authenticated for
+   the request; the artifact type; and the effective runtime profile, as the
+   runtime-profile check resolves it. A private reliable submit delivery,
+   which has no public listener yet, matches on the caller its claim is
+   bound to, the authenticated peer of its handoff (for a synthetic replay,
+   the caller fact the replay is bound to), and on no other. A
+   request or delivery that carries no authenticated ES caller matches no
+   rule.
 2. The effective lane is none when signed `network_access` is false,
    whatever the rule grants. When `network_access` is true, it is the rule's
    `egress_lane`.
@@ -877,16 +967,27 @@ evidence verification:
    without an identity receives no identity handoff
    (`.docs/system_overview/runtime_identity_handoff.md`, section 11.5).
 
+Steps 4 and 5 are the identity part.
+
 Rules for these policies:
 
 - The network policy runs first, so a run refused by both reports
   `network_access_not_granted`.
+- A request that names a runtime profile ES does not support gets no grant
+  decision: the runtime-profile check refuses it with `400
+  unsupported_runtime_profile`, as it does without grants. That refusal
+  comes at the grant step, before the content policies, so such a request
+  reads no payload, whoever the caller is. The grant policies match only the
+  two profile names ES supports.
 - Both refusals are deterministic policy denials in the existing redacted
   error envelope. A failure to read the workload-zone Vault config remains an
   unavailable dependency, not a grant denial.
-- The internal decision metadata records the matching rule ID, the effective
-  identity name and the effective lane name. These are safe, non-secret
-  values.
+- The decision holds the matching rule ID, the effective identity name and
+  the effective lane name. These are safe, non-secret values. Until WI-3,
+  nothing reads them: the only lane, `unrestricted`, is realized as the
+  network mode signed `network_access` already selects. WI-3 hands the
+  identity name to runtime realization, and WI-5 carries the names into
+  durable formats.
 - Every delivery that can cause an effect evaluates the grants again with the
   configuration ES runs with at that time, and refuses when a grant was
   removed or narrowed. Read-only receipt recovery does not evaluate them.
@@ -899,7 +1000,13 @@ Rules for these policies:
   own, through the host firewall on the Remote Supported Host Alpha box and
   through the full `bridge` network on supported-local hosts.
   WI-4 removes the value, and from then on ES startup refuses a configuration
-  that uses it.
+  that uses it. Four tests in `es/config` are the trigger. While ES still
+  accepts `unrestricted`, they fail once an egress lane gains a field; once
+  ES accepts another lane named by one of the tests' sample names, alone or
+  listed in any other configuration list as well, or by any string written
+  in ES's source; once any code keeps the grant decision; or once any
+  non-test Go code other than the grant validation in `es/config` and the
+  grant code in admission reads a lane.
 
 ### Guardrails
 
@@ -910,8 +1017,15 @@ Rules for these policies:
 - Grant and admission-policy code names no scheduler or container term:
   runtime realization alone maps an identity name and a lane name to job,
   label, network and environment values.
-- Signed `network_access` stays the publisher's least-privilege request. A
-  grant never gives a network to a run that did not request one.
+- Signed `network_access` stays the publisher's least-privilege request, and
+  only a request: AGS signs what the publisher declared and checks nothing
+  about networks, and the ES grant is the one authority that gives a
+  network. A grant never gives a network to a run that did not request one,
+  and a signed request without a grant that names both the publisher and the
+  ES caller gets none.
+- A grant names one ES caller. Another caller of the same artifact, such as
+  a principal under a `user/` prefix that the caller allowlist admits, gets
+  a network only where a rule names it.
 - Grants are not a sandbox, an egress filter or a firewall. Until WI-4, a
   granted run's network is the current `bridge` network: under the host
   firewall on the Remote Supported Host Alpha box, and without one on
@@ -954,7 +1068,8 @@ bounded receipt, and Nomad submission through ES.
   - `target_platform` unset or `docker`
 - `invocation.annotations["execution_substrate.runtime_profile"]="control-plane-normal-shell/v1"` selects the bounded Control Plane normal-shell runtime profile. That profile remains a `static-script` overlay and additionally requires:
   - explicit ES config under `execution.runtime_profiles.control_plane_normal_shell`
-  - `network_access=true`
+  - `network_access=true`, and therefore a workload grant for the run that
+    names an egress lane (section 5B)
   - a configured profile image
   - an absolute configured Codex CLI path metadata value
   - configured workload-vault secret path and field metadata for Codex credential material
@@ -963,6 +1078,12 @@ bounded receipt, and Nomad submission through ES.
 - Submit resolves payload bytes through the explicit payload digest carried in aggregate evidence, and uses only bytes that hash to that digest (section 5A).
 - Submit reuses the same ES Admission Policy Layer v0 path as `:prepare` and
   cannot bypass a policy that `:prepare` would deny.
+- Submit evaluates the workload grants of section 5B again with the
+  configuration ES runs with at that time. Signed `network_access=true`
+  without a grant that names the run's publisher and its authenticated ES
+  caller and grants an egress lane is refused with `403
+  network_access_not_granted` before payload staging, run ID creation and
+  Nomad submission.
 - Policy denial happens before payload staging, mount staging, run ID creation,
   and Nomad submission.
 - Current submit resolves and freezes one private source-grounded semantic plan
@@ -1283,8 +1404,9 @@ error messages. Private admission formatting redacts ordinary output. No
 universal provider-response or logs limit is selected. Successful public
 receipt, job and handoff shapes stay compatible. Blank schema/version defaults
 to v1; explicit nonblank legacy versions remain accepted; mode defaults async,
-timeout zero and omitted CPU/memory to 10/128. Empty environment allowlist
-meaning and caller/profile/platform precedence stay unchanged. Structural
+timeout zero and omitted CPU/memory to 10/128. Environment and mount
+admission (section 5) and caller/profile/platform precedence are those of the
+shared admission path; the foundation adds no rule of its own. Structural
 `reliable_submit` bodies remain strictly rejected. The selected private schema
 is `execution-substrate.reliable-submit-request/v1` with nested
 `reliable_submit.contract = execution-substrate.reliable-submit/v1`; reliable
@@ -1325,6 +1447,7 @@ Successful response is `202` JSON with these fields:
 | Missing authenticated caller | `401` | plain text |
 | Disallowed or bootstrap caller | `403` | plain text |
 | Prepare-time validation or trust errors | same as `:prepare` | propagated |
+| Signed `network_access=true` without a workload grant that names an egress lane (section 5B) | `403` | `network_access_not_granted` |
 | ES admission policy denial | `403` | policy reason code, such as `destructive_shell_command_denied` or `configured_static_script_content_denied` |
 | Required ES admission policy input unavailable | `403` | `admission_policy_input_unavailable` |
 | Unsupported submission mode | `400` | `unsupported_execution_mode` |
@@ -2098,6 +2221,7 @@ Successful response is `200` JSON with these fields:
 | Unauthorized caller | all lifecycle/execution endpoints | `401` | plain text | authenticated caller identity required |
 | Forbidden caller | all lifecycle/execution endpoints | `403` | plain text | bootstrap or disallowed identity |
 | Aggregate artifact evidence invalid during admission | `:prepare`, `:submit` | `403` | JSON | `artifact_evidence_invalid` |
+| Signed `network_access=true` without a workload grant that names an egress lane | `:prepare`, `:submit` | `403` | JSON | `network_access_not_granted` |
 | Aggregate artifact evidence not registered for admission | `:prepare`, `:submit` | `404` | JSON | `artifact_evidence_not_found` |
 | Invalid `run_id` | `status`, `logs`, `result`, `cancel` | `400` | JSON | `invalid_run_id` |
 | Execution not found | `status`, `logs`, `result`, `cancel` | `404` | JSON | `execution_not_found` |

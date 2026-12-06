@@ -15,6 +15,7 @@ import (
 	"execution-substrate/es/admission"
 	"execution-substrate/es/api"
 	"execution-substrate/es/config"
+	"execution-substrate/internal/callerauth"
 )
 
 type App struct {
@@ -42,10 +43,19 @@ func New(cfg config.Config) (*App, error) {
 		service: service,
 	}
 
-	server := api.NewServer(service, cfg.Security.BootstrapIssuerCommonName, cfg.Authorization.AllowedSPIFFEPathPrefixes, app.Started)
+	namespaceIssuers, err := cfg.Security.ParsedNamespaceIssuers()
+	if err != nil {
+		return nil, err
+	}
+	server := api.NewServer(service, cfg.Security.BootstrapIssuerCommonName, cfg.Authorization.AllowedSPIFFEPathPrefixes, app.Started, namespaceIssuers...)
+	// ConnContext keeps each connection the server accepts through
+	// callerauth.NewListener (Start) with that connection's requests, where
+	// the API's AuthenticateConnection reads the caller from it: ES never
+	// reads its caller from the request.
 	app.httpServer = &http.Server{
 		Addr:         net.JoinHostPort(cfg.HTTP.BindAddress, strconv.Itoa(cfg.HTTP.Port)),
 		Handler:      server.Handler(),
+		ConnContext:  callerauth.ConnContext,
 		ReadTimeout:  cfg.ReadTimeout(),
 		WriteTimeout: cfg.WriteTimeout(),
 		ErrorLog:     log.New(os.Stderr, "es-http: ", log.LstdFlags),
@@ -84,7 +94,18 @@ func (a *App) Start(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("listen: %w", err)
 	}
 
-	tlsListener := tls.NewListener(listener, tlsConfig)
+	// Caller authentication's listener does each connection's TLS handshake
+	// and hands the connection's TLS state to no other code, so a request
+	// carries none (r.TLS is nil) and the certificates its caller is read
+	// from cannot be changed outside internal/callerauth. It resumes no TLS
+	// session. Given the server, it bounds each handshake by the server's
+	// timeouts and logs a refused one to the server's error log, as Go's HTTP
+	// server does for the handshakes it runs itself.
+	tlsListener, err := callerauth.NewListener(listener, tlsConfig, a.httpServer)
+	if err != nil {
+		listener.Close()
+		return "", fmt.Errorf("listen: %w", err)
+	}
 
 	a.mu.Lock()
 	a.listener = listener
