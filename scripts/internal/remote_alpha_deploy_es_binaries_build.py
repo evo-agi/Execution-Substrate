@@ -19,13 +19,17 @@ payload folder, which may lie in the clone's ignored output folder, and
 changes nothing else. With --scripts it also writes, from the build's
 clone of the commit, the deployment's two scripts, which root runs on the
 box, and scripts/internal/remote_alpha_output_dir.sh, whose function the
-stage step puts in front of root's batches, into scripts/ next to the
-payload folder (the upload tree), so that the files the stage step uploads
-and the text root's batches carry are the commit's, never copies of the
-caller's worktree (RT95-2 of the red-team of PR 95, C95-1 of its
-rechecks). The stage step's own scripts, this file among them, run from
-the caller's worktree, so the clone, its worktree too, must be writable
-by the operator alone.
+stage step puts in front of the batches that check the host's artifact
+folder (root's install among them), into scripts/ next to the payload
+folder (the upload tree), so that the files the stage step uploads, and
+that output folder check, are the commit's, never copies of the caller's
+worktree (RT95-2 of the red-team of PR 95, C95-1 of its rechecks). The
+rest of each batch is the stage step's own text: its own scripts, this
+file among them, run from the caller's worktree, so the clone, its
+worktree too, must be writable by the operator alone. The build refuses
+those scripts, and every folder on the way to them, when an account other
+than the builder and root could change them, as it refuses such a .git
+(stage_scripts_problems).
 
 Whoever runs it is trusted with what it builds: root on the box installs
 it. The checks guard against accidents and against other accounts of the
@@ -1036,6 +1040,28 @@ def write_scripts(upload_dir, copies):
             handle.write(data)
 
 
+# The stage step's own scripts, which run from the caller's worktree and
+# not from the build's clone; the build helper is this file.
+STAGE_STEP_SCRIPTS = (
+    "scripts/remote_alpha_deploy_es_binaries.sh",
+    "scripts/internal/remote_alpha_deploy_es_binaries.sh",
+)
+
+
+def stage_scripts_problems(repo, builder, scripts):
+    """Why an account other than builder and root could change the scripts
+    the stage step runs from the caller's worktree, or []: this build helper,
+    and with scripts (--scripts, which only the stage step passes) the
+    wrapper and its internal script, each with every folder on the way to
+    it, judged as the checkout's .git is (O6-1 of check 06 of PR 95). It
+    catches a clone others can write before anyone stages from it; it cannot
+    undo what such an account already changed."""
+    paths = [os.path.abspath(__file__)]
+    if scripts:
+        paths += [os.path.join(repo, *name.split("/")) for name in STAGE_STEP_SCRIPTS]
+    return [p for path in paths for p in build_path_problems(path, builder, kind="file")]
+
+
 def cmd_build(args):
     """Build the payload of the commit of this checkout (unprivileged), in a
     new build root (the build inputs block)."""
@@ -1048,6 +1074,13 @@ def cmd_build(args):
     upload_dir = os.path.dirname(out_dir)
     if args.scripts and os.path.lexists(os.path.join(upload_dir, "scripts")):
         raise Refusal(f"{os.path.join(upload_dir, 'scripts')} already exists (File exists); name a new payload folder")
+    problems = stage_scripts_problems(repo, os.geteuid(), args.scripts)
+    if problems:
+        raise Refusal("an account other than the builder and root could change the scripts the stage step runs: " +
+                      "; ".join(problems[:BUILD_INPUTS_SHOWN]) +
+                      (f" (and {len(problems) - BUILD_INPUTS_SHOWN} more)" if len(problems) > BUILD_INPUTS_SHOWN else "") +
+                      "; make each file and folder named here the builder's or root's, not writable by its group or "
+                      "others and with no access control list that lets another account write; nothing was built")
     blobs, version, copies = hermetic_build(args.go, repo, args.commit, out_dir, PAYLOAD,
                                             lambda name, blob: check_payload_binary(name, blob, args.commit),
                                             STAGED_SCRIPTS if args.scripts else ())

@@ -116,6 +116,20 @@ func TestRemoteAlphaDeployESBinariesBuild(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, says: "es does not carry exactly the Go build settings the remote alpha build writes: it carries DefaultGODEBUG=tlsrsakex=1"},
+		// The build helper runs from the caller's worktree, not from the
+		// build's clone: it and the folders on the way to it must be the
+		// builder's alone, as the checkout's .git is (O6-1 of check 06 of
+		// PR 95). git keeps no group write bit, so the commit is unchanged.
+		{name: "a build helper its group can write", prepare: func(t *testing.T, r *agsBuildRepo) {
+			if err := os.Chmod(r.script, 0o664); err != nil {
+				t.Fatal(err)
+			}
+		}, says: "could change the scripts the stage step runs: <base>/repo/" + deployBuildPython + " is writable by its group or others (0664)"},
+		{name: "a scripts folder others can write", prepare: func(t *testing.T, r *agsBuildRepo) {
+			if err := os.Chmod(filepath.Join(r.repo, "scripts"), 0o757); err != nil {
+				t.Fatal(err)
+			}
+		}, says: "could change the scripts the stage step runs: <base>/repo/scripts is writable by its group or others (0757)"},
 		{name: "a payload folder that exists", out: func(t *testing.T, r *agsBuildRepo) string { return t.TempDir() },
 			says: "already exists (File exists); name a new one"},
 		{name: "a payload folder in a folder others can write", out: func(t *testing.T, r *agsBuildRepo) string {
@@ -288,9 +302,10 @@ func TestScriptsBuildsNeedTheGoOfGoMod(t *testing.T) {
 // build refused it. The stage step now only looks the program up; the
 // build judges it before it runs it. Here go lies in a folder others can
 // write and leaves a mark when it runs: the stage refuses, through the
-// build's judgment, and the mark is never made.
+// build's judgment, and the mark is never made. The clone holds the stage
+// step's scripts, which the build judges too (O6-1 of check 06).
 func TestRemoteAlphaESBinaryDeploymentStageRunsNoGoBeforeTheBuildJudgesIt(t *testing.T) {
-	r := newBuildRepo(t, deployBuildPython)
+	r, _ := newDeployScriptsRepo(t)
 	open := filepath.Join(t.TempDir(), "open")
 	if err := os.Mkdir(open, 0o755); err != nil {
 		t.Fatal(err)

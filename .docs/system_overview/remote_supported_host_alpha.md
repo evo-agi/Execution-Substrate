@@ -6348,18 +6348,24 @@ the box builds nothing:
   binary's SHA-256 and the time). With `--scripts` it also writes, from its
   own clone of the commit, the deployment's two scripts, which root runs on
   the box, and `scripts/internal/remote_alpha_output_dir.sh`, whose function
-  the stage step puts in front of each batch it sends the host, root's
-  among them, into `scripts/` next to the payload folder, each read once
-  and compared with the commit's blob and mode, and refuses a `scripts`
-  folder that is already there. The stage step uploads those two scripts
-  and the payload, and builds its batches from that copy of
-  `remote_alpha_output_dir.sh`, so the files root receives and the text
-  root's batches carry are the commit's, read from the build's clone, even
-  when the worktree changes after the build compared it. The stage step's
-  own scripts (the wrapper, its internal script and the build helper) run
-  from the clone's worktree, so the clone, its worktree too, must be
-  writable by the operator alone. Any refusal stops the stage step before
-  anything is uploaded, as a `wrapper_tooling_error`.
+  the stage step puts in front of each batch that checks the host's
+  artifact folder (root's install, the interactive check and apply
+  sequences, and the cleanup), into `scripts/` next to the payload folder,
+  each read once and compared with the commit's blob and mode, and refuses
+  a `scripts` folder that is already there. The stage step uploads those
+  two scripts and the payload, and reads the output folder check for those
+  batches from that copy of `remote_alpha_output_dir.sh`, so the files root
+  receives, and the output folder check at the front of those batches, are
+  the commit's, read from the build's clone, even when the worktree changes
+  after the build compared it. The rest of each batch is the stage step's
+  own text: its own scripts (the wrapper, its internal script and the build
+  helper) run from the clone's worktree, so the clone, its worktree too,
+  must be writable by the operator alone. The build refuses those three
+  scripts, and every folder on the way to them, when an account other than
+  the builder and root could change them, as it refuses such a `.git`; that
+  catches a clone others can write before anyone stages from it, and cannot
+  undo what such an account already changed. Any refusal stops the stage
+  step before anything is uploaded, as a `wrapper_tooling_error`.
 - The stage step makes the upload folder, the payload folder's place, `0700`
   whatever the caller's umask, and only looks `go` up on `PATH`: it runs no
   `go` before the build has judged the program, and the build refuses a Go
@@ -6406,8 +6412,11 @@ the box builds nothing:
   while go builds; and when go rewrites the worktree's two scripts and
   `remote_alpha_output_dir.sh` while it builds, no batch the stage step
   sends the fake host carries the worktree's text, and the staging record
-  hashes the upload tree's copies, which are the commit's. The stage step
-  runs no `go` in a folder others can write
+  hashes the upload tree's copies, which are the commit's; without the
+  upload tree's copy of `remote_alpha_output_dir.sh` the batch builder
+  refuses and never falls back to the worktree's; and the build refuses
+  the stage step's scripts, or a folder on the way to them, that others can
+  write. The stage step runs no `go` in a folder others can write
   (`remote_alpha_deploy_es_binaries_build_test.go`), and its record names
   the commit built when `HEAD` moves while go builds.
   `scripts/remote_alpha_upgrade_build_hermetic_test.go` holds the path
@@ -6425,18 +6434,27 @@ the box builds nothing:
   the repository (a `.sh`, `.bash` or `.py` file, or one whose first line
   starts with `#!`, a choice it tests) runs `go build`, `go run` or
   `go install` anywhere else in one of the shapes its pattern test lists: a
-  shell command (also with `go -C <dir>`, a versioned go, go found by
-  `$(command -v go)`, `$(which go)` or `$(type -P go)`, or continued over
-  lines with a backslash), an argument list (also with `-C <dir>` or
-  `*flags` before the command, or `["go"] + ["build", ...]`), and in Python
-  a shell string that holds `go build`, `go run` or `go install` anywhere
-  (after a prefix such as `env NAME=value` or `cd dir &&`, too) on a line
-  that runs it with `os.system`, `os.popen`, `shell=True` or `shlex.split`,
-  or as the command of `sh`, `bash`, `dash` or `zsh` with `-c` (also in
-  combined flags such as `-lc`). It reads one line at a time, so it does
-  not see a command assembled across lines or in variables, a go program
-  held in a variable whose name does not hold go, `eval`, or Python that
-  runs a shell string some other way: review remains the check for those. It fails unless the test names the script with its reason: the supported-local setup and proof scripts
+  shell command (also with `go -C <dir>`, a versioned go, a variable whose
+  name holds go, go found by `$(command -v go)`, `$(which go)` or
+  `$(type -P go)`, continued over lines with a backslash, or right before a
+  closing quote), an argument list (also with `-C <dir>` or `*flags` before
+  the command, or `["go"] + ["build", ...]`), and in Python a shell string
+  that holds `go build`, `go run` or `go install` anywhere (after a prefix
+  such as `env NAME=value` or `cd dir &&`, too), with go named or reached
+  through a shell variable `$name` or `${name}` or an f-string field
+  `{name}` whose name holds go, either on a line that runs it with
+  `os.system`, `os.popen`, `getoutput`, `getstatusoutput`,
+  `create_subprocess_shell`, `shell=True` or `shlex.split`, or as the
+  command string of `sh`, `bash`, `dash`, `zsh` or `ksh` (by name, by any
+  path, or through `which("bash")`) after any options (with the argument
+  of `-o`, `+o`, `-O`, `+O`, `--rcfile` and `--init-file`) and `-c` or a
+  flag group holding `c` (such as `-lc`), with or without `--` after it.
+  It reads one line at a time, so it does not see a command assembled
+  across lines or in variables, a go program held in a variable whose name
+  does not hold go or in an expression (such as `{cfg['go']}`), `eval`, or
+  Python that runs a shell string some other way (such as `shell=1`):
+  review remains the check for those. It fails unless the test names the
+  script with its reason: the supported-local setup and proof scripts
   (`scripts/72_supported_local_setup.sh`, `scripts/73_supported_local_proof.sh`),
   which build for the developer's own local Docker setup, and
   `scripts/generate_control_plane_dockerfile.sh`, whose `go build` lines

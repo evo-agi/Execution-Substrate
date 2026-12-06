@@ -706,8 +706,9 @@ func TestScriptsBuildsJudgeEveryLinkOnTheWay(t *testing.T) {
 	link("f/abs", filepath.Join(base, "safe/p/t"))
 	link("f/rel", "../safe/p/t")
 	// A chain of 41 links in a tight folder, c0 -> c1 -> ... -> c40 -> safe:
-	// from c1 the path passes 40 links, from c0 41, one more than the
-	// kernel follows.
+	// from c1 the path passes 40 links, from c0 41, one more than Linux
+	// follows (macOS follows 32 and refuses a longer path itself, so
+	// nothing is reached there through 33 to 40 links).
 	mkdir("chain", 0o755)
 	for i := 0; i < 40; i++ {
 		link(fmt.Sprintf("chain/c%d", i), fmt.Sprintf("c%d", i+1))

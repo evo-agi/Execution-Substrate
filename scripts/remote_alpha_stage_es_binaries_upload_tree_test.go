@@ -399,6 +399,45 @@ func TestRemoteAlphaDeployESBinariesBuildRefusesAnExistingScriptsFolder(t *testi
 	requireNoBuildRoot(t, r.tmp)
 }
 
+// With --scripts, which only the stage step passes, the build also judges
+// the stage step's wrapper and internal script, which run from the caller's
+// worktree, and the folders on the way to them: one its group can write is
+// refused before go runs, and nothing is written (O6-1 of check 06 of PR
+// 95). The modes keep each file's executable bit, so git sees no change.
+func TestRemoteAlphaDeployESBinariesBuildRefusesStageScriptsOthersCanWrite(t *testing.T) {
+	r, _ := newDeployScriptsRepo(t)
+	r.fakeGo("go1.26.5", r.commit, "false")
+	wrapper := filepath.Join(r.repo, "scripts", "remote_alpha_deploy_es_binaries.sh")
+	internal := filepath.Join(r.repo, "scripts", "internal", "remote_alpha_deploy_es_binaries.sh")
+	for path, mode := range map[string]os.FileMode{wrapper: 0o775, internal: 0o646} {
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upload := filepath.Join(t.TempDir(), "upload")
+	if err := os.Mkdir(upload, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("python3", "-I", "-B", filepath.Join(r.repo, filepath.FromSlash(deployBuildPython)), "build",
+		"--out", filepath.Join(upload, "payload"), "--commit", r.commit, "--go", filepath.Join(r.state, "go"), "--scripts")
+	cmd.Dir = r.repo
+	cmd.Env = envWithPath(r.state, "TMPDIR="+r.tmp)
+	output, err := cmd.CombinedOutput()
+	want := "remote alpha ES binary deployment build refused: an account other than the builder and root could change the scripts the stage step runs: " +
+		wrapper + " is writable by its group or others (0775); " + internal + " is writable by its group or others (0646); make each file and folder named here"
+	if err == nil || !strings.Contains(string(output), want) {
+		t.Fatalf("the build did not refuse the stage step's scripts with %q: %v\n%s", want, err, output)
+	}
+	entries, err := os.ReadDir(upload)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("the build wrote into the upload folder: %v %v", entries, err)
+	}
+	if _, err := os.Stat(filepath.Join(r.state, "go-env")); !os.IsNotExist(err) {
+		t.Fatalf("the build ran go: %v", err)
+	}
+	requireNoBuildRoot(t, r.tmp)
+}
+
 // S95-4 of the audit of PR 95: the stage step read HEAD for the build and
 // again after it for the staging record, so a HEAD that moved while go
 // built put another commit in the record than the one built. HEAD is now
@@ -535,4 +574,68 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id co
 		}
 	}
 	requireNoBuildRoot(t, r.tmp)
+}
+
+// The batch builder takes the output folder check only from the upload
+// tree, where the build wrote it from its clone, and refuses without one:
+// with no upload tree named, and with an upload tree that holds no copy, it
+// returns non-zero, prints no batch and never falls back to the worktree's
+// copy (S95-8 of check 07 of PR 95: a fallback to the worktree's file
+// survived every test).
+func TestRemoteAlphaESBinaryDeploymentBatchesTakeTheCheckOnlyFromTheUploadTree(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	write := func(path, text string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const check = "scripts/internal/remote_alpha_output_dir.sh"
+	worktree := filepath.Join(tmp, "worktree")
+	write(filepath.Join(worktree, filepath.FromSlash(check)), "remote_alpha_prepare_output_dir() { echo WORKTREE-PROBE; }\n")
+	withCopy := filepath.Join(tmp, "upload-with-copy")
+	write(filepath.Join(withCopy, filepath.FromSlash(check)), "remote_alpha_prepare_output_dir() { echo UPLOAD-TREE-COPY; }\n")
+	withoutCopy := filepath.Join(tmp, "upload-without-copy")
+	if err := os.MkdirAll(filepath.Join(withoutCopy, "scripts", "internal"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, upload, want string
+	}{
+		{"no upload tree", "", "refused<<>>\n"},
+		{"no copy in the upload tree", withoutCopy, "refused<<>>\n"},
+		{"the upload tree's copy", withCopy, "built<<remote_alpha_prepare_output_dir() { echo UPLOAD-TREE-COPY; }\necho BODY>>\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			output, err := runSourcedESBinaryDeploymentHelper(t, envWithPath(t.TempDir()), fmt.Sprintf(`
+REPO_ROOT=%q
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_UPLOAD_DIR=%q
+if batch="$(remote_alpha_deploy_es_binaries_stage_remote_batch_with_output_dir_check 'echo BODY' 2>%q)"; then
+  printf 'built<<%%s>>\n' "${batch}"
+else
+  printf 'refused<<%%s>>\n' "${batch}"
+fi
+`, worktree, tc.upload, filepath.Join(t.TempDir(), "stderr")))
+			if err != nil {
+				t.Fatalf("batch builder: %v\n%s", err, output)
+			}
+			if string(output) != tc.want {
+				t.Fatalf("batch builder with upload tree %q printed %q, want %q", tc.upload, output, tc.want)
+			}
+		})
+	}
+	// Without an upload tree it says why.
+	output, err := runSourcedESBinaryDeploymentHelper(t, envWithPath(t.TempDir()), fmt.Sprintf(`
+REPO_ROOT=%q
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_UPLOAD_DIR=""
+remote_alpha_deploy_es_binaries_stage_remote_batch_with_output_dir_check 'echo BODY' >/dev/null || echo refused
+`, worktree))
+	if err != nil || !strings.Contains(string(output), "remote alpha ES binary deployment: no upload tree holds the commit's remote_alpha_output_dir.sh\nrefused\n") {
+		t.Fatalf("batch builder without an upload tree did not say why: %v\n%s", err, output)
+	}
 }
