@@ -36,8 +36,8 @@ const (
 	controlPlanePrinc    = "spiffe://execution.internal/service/control-plane"
 	unknownDigest        = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
 
-	// egsPrivateKeyMarker stands in egs.json for EGS's private key; no output
-	// may hold it.
+	// egsPrivateKeyMarker is EGS's private key (an Ed25519 seed) in the
+	// fixture's egs.json; no output may hold it.
 	egsPrivateKeyMarker = "c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00"
 )
 
@@ -60,6 +60,9 @@ type fixture struct {
 	store     *arsstore.FilesystemStore
 	keyID     string
 	keyHex    string
+	pki       pki
+	egs       runningEGS
+	clock     uint64
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -78,6 +81,9 @@ func newFixture(t *testing.T) *fixture {
 	if err := os.MkdirAll(f.rootDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	f.pki = writePKI(t, filepath.Join(dir, "tls"))
+	f.installSystemctl()
+	t.Cleanup(f.stopEGS)
 	store, err := arsstore.NewFilesystemStore(f.rootDir)
 	if err != nil {
 		t.Fatal(err)
@@ -118,27 +124,20 @@ func (f *fixture) writeBlob(data []byte) string {
 	return digest
 }
 
+// writeESConfig writes an ES config with the given provenance key. The
+// host's es.json (f.esPath) also gets the EGS client settings.
 func (f *fixture) writeESConfig(path, keyID, keyHex string) {
 	f.t.Helper()
-	writeJSON(f.t, path, map[string]any{
+	doc := map[string]any{
 		"verification": map[string]any{
 			"provenance":             map[string]any{"algorithm": "ed25519", "key_id": keyID, "public_key_hex": keyHex},
 			"derivation_attestation": map[string]any{"algorithm": "ed25519", "key_id": keyID, "public_key_hex": keyHex},
 		},
-	})
-}
-
-// revoke writes egs.json with EGS's private key marker and the given
-// revoked artifact digests.
-func (f *fixture) revoke(digests ...string) {
-	f.t.Helper()
-	writeJSON(f.t, f.egsPath, map[string]any{
-		"signer": map[string]any{"algorithm": "ed25519", "key_id": "egs-key", "private_key_hex": egsPrivateKeyMarker},
-		"runtime_trust": map[string]any{
-			"signer_policy":   map[string]any{"allowed_signers": []string{f.keyID}, "revoked_signers": []string{}},
-			"artifact_policy": map[string]any{"revoked_artifacts": append([]string{}, digests...)},
-		},
-	})
+	}
+	if path == f.esPath {
+		doc["dependencies"] = map[string]any{"execution_governance": f.egsDependencyConfig()}
+	}
+	writeJSON(f.t, path, doc)
 }
 
 func (f *fixture) index() map[string]indexEntry {
@@ -232,7 +231,7 @@ func TestCarriesOverRecordsTheBaseAGSSealed(t *testing.T) {
 		"signing key backups: none ("+f.backups+" does not exist)",
 		"to add: "+operatorV2Digest+" (carries over "+operatorV1Digest+", publisher "+operatorPrincipal+", registry current)",
 		"to add: "+controlPlaneV2Digest+" (carries over "+controlPlaneV1Digest+", publisher "+controlPlanePrinc+", registry current)",
-		"revoked artifact digests: 2; carried over: 0; already claims schema v2: 0; to add: 2; not found: 0; lapse allowed: 0; refused: 0",
+		"revoked artifact digests: 2; carried over: 0; already claims schema v2: 0; to add: 2; not found: 0; lapse allowed: 0; refused: 0; not served: 0",
 		`not yet carried over: add each "to add" digest with step 2 of the Revoke runbook, restart EGS and then ES, and run this again`,
 	)
 
@@ -244,8 +243,8 @@ func TestCarriesOverRecordsTheBaseAGSSealed(t *testing.T) {
 	requireLines(t, out,
 		"carried over: "+operatorV1Digest+" -> "+operatorV2Digest+" (publisher "+operatorPrincipal+", registry current)",
 		"carried over: "+controlPlaneV1Digest+" -> "+controlPlaneV2Digest+" (publisher "+controlPlanePrinc+", registry current)",
-		"revoked artifact digests: 4; carried over: 2; already claims schema v2: 0; to add: 0; not found: 0; lapse allowed: 0; refused: 0",
-		"every revoked artifact digest is carried over to claims schema v2",
+		"revoked artifact digests: 4; carried over: 2; already claims schema v2: 0; to add: 0; not found: 0; lapse allowed: 0; refused: 0; not served: 0",
+		"every revoked artifact digest is carried over to claims schema v2 and in effect",
 	)
 	if strings.Contains(out, "not found: sha256:") || strings.Contains(out, "to add: sha256:") {
 		t.Fatalf("the derived digests must count as carried over, not as missing:\n%s", out)
@@ -384,7 +383,7 @@ func TestReportsARevokedDigestNoRegistryHolds(t *testing.T) {
 	}
 	requireLines(t, out,
 		"not found: "+unknownDigest+" is in no registry index read, so no claims schema v2 digest can be derived for it",
-		"revoked artifact digests: 3; carried over: 1; already claims schema v2: 0; to add: 0; not found: 1; lapse allowed: 0; refused: 0",
+		"revoked artifact digests: 3; carried over: 1; already claims schema v2: 0; to add: 0; not found: 1; lapse allowed: 0; refused: 0; not served: 0",
 	)
 	if strings.Contains(out, "not found: "+operatorV2Digest) {
 		t.Fatalf("a digest the carry-over derived is not missing:\n%s", out)
@@ -396,7 +395,7 @@ func TestReportsARevokedDigestNoRegistryHolds(t *testing.T) {
 	}
 	requireLines(t, out,
 		"lapse allowed: "+unknownDigest+" is in no registry index read; its revocation matches nothing after the upgrade",
-		"every revoked artifact digest is carried over to claims schema v2",
+		"every revoked artifact digest is carried over to claims schema v2 and in effect",
 	)
 
 	// Each kind of digest that is not on a "not found" line, as the Revoke
@@ -483,55 +482,17 @@ func TestFindsARecordAKeyRotationRetired(t *testing.T) {
 
 func TestAcceptsARecordAlreadyInClaimsSchemaV2(t *testing.T) {
 	f := newFixture(t)
-	public, private, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	payloadDigest := "sha256:ea109919d9750ba3daa089b719969a46e6d7c72c62e01c3b55314bc77263c745"
-	identity, err := evidencev1.NewArtifactIdentity(payloadDigest, "static-service", "sha256:"+strings.Repeat("cd", 32), operatorPrincipal)
-	if err != nil {
-		t.Fatal(err)
-	}
-	claims := evidencev1.Claims{
-		SchemaVersion: evidencev1.Version,
-		Package: evidencev1.PackageClaims{
-			Identity: identity,
-			Publication: evidencev1.Publication{
-				BuilderService:  "artifact-governance",
-				Invoker:         evidencev1.Invoker{Service: "operator/local", Principal: operatorPrincipal},
-				PolicyDecisions: []evidencev1.PolicyDecision{{Rule: "allow", Result: "applied"}},
-				BuildLogDigest:  "sha256:" + strings.Repeat("ee", 32),
-			},
-		},
-		Admission: evidencev1.AdmissionClaims{
-			Authorization: evidencev1.AuthorizationClaims{Derivation: evidencev1.DerivationAuthorization{DerivationSpecDigest: "sha256:" + strings.Repeat("bb", 32), OutputID: "runtime"}},
-			Execution: evidencev1.ExecutionClaims{
-				Runtime:  evidencev1.ExecutionRuntime{EnvironmentVariables: []string{"APP_MODE"}, RequiredCapabilities: []string{}},
-				Workload: evidencev1.ExecutionWorkload{TargetPlatform: "docker"},
-			},
-		},
-	}
-	canonical, err := claims.CanonicalBytes()
-	if err != nil {
-		t.Fatal(err)
-	}
-	evidence := evidencev1.ArtifactEvidence{Claims: claims, Seal: evidencev1.NewSeal(canonical, "ags-v2", "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(private, canonical)))}
-	evidenceDigest := f.writeBlob(mustMarshal(t, evidence))
-	discoveryDigest := f.writeBlob(mustMarshal(t, map[string]any{
-		"schema_version": "v1",
-		"artifact":       map[string]any{"artifact_digest": identity.ArtifactDigest, "artifact_type": "static-service", "intent_digest": identity.IntentDigest},
-		"evidence":       map[string]any{"digest": evidenceDigest, "media_type": "application/json"},
-		"payload":        map[string]any{"digest": payloadDigest, "media_type": "application/octet-stream"},
-	}))
-	f.writeIndex(map[string]indexEntry{identity.ArtifactDigest: {ArtifactDigest: identity.ArtifactDigest, DiscoveryDigest: discoveryDigest, CreatedAt: "2026-12-06T00:00:00Z"}})
-	f.writeESConfig(f.esPath, "ags-v2", hex.EncodeToString(public))
+	f.writeIndex(map[string]indexEntry{})
+	private := f.newV2Key("ags-v2")
+	identity := f.addV2Record(private, "ags-v2", rollbackPayloadDigest, "static-service", rollbackIntentDigest, operatorPrincipal, "operator/local")
+	evidenceDigest := f.readJSONBlob(f.index()[identity.ArtifactDigest].DiscoveryDigest)["evidence"].(map[string]any)["digest"].(string)
 	f.revoke(identity.ArtifactDigest)
 
 	code, out, _ := f.run()
 	if code != 0 {
 		t.Fatalf("exit %d, want 0:\n%s", code, out)
 	}
-	requireLines(t, out, "already claims schema v2: "+identity.ArtifactDigest, "every revoked artifact digest is carried over to claims schema v2")
+	requireLines(t, out, "already claims schema v2: "+identity.ArtifactDigest, "every revoked artifact digest is carried over to claims schema v2 and in effect")
 
 	otherPublic, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {

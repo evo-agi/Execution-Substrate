@@ -85,8 +85,18 @@ func TestRevokeRunbookStep7StagesTheCommandInAFreshPrivateFolder(t *testing.T) {
 	// made, by name.
 	testutil.ContainsAll(t, "step 7", testutil.Compact(section),
 		"If an earlier run of this step left the folder, remove it with `ssh <box> 'rm -r ~/carryover-staging'` and run the block again.",
-		"Then remove the staging folder: `rm -r ~/carryover-staging`.",
+		"Once AGS is upgraded, remove the staging folder: `rm -r ~/carryover-staging`.",
 		"3 when the block did not run the command",
+	)
+
+	// Red-team 14 of PR #99 (RT99-1, RT99-2): the run that counts is the one
+	// between the ES and AGS upgrades, and a rollback gets its schema v1
+	// digests from the command.
+	testutil.ContainsAll(t, "step 7", testutil.Compact(section),
+		"Only then upgrade ES. Then run the root block again, and upgrade AGS only once it exits 0 again:",
+		"From that run until AGS is upgraded, add no revocation",
+		"So before you roll back ES, run this step with `-rollback` after `\"$EXPECTED_SHA256\"`, with the command built from the commit ES runs, until it exits 0,",
+		"Do not derive a schema v1 digest by hand:",
 	)
 }
 
@@ -350,4 +360,90 @@ func otherHexCharacter(c byte) string {
 		return "1"
 	}
 	return "0"
+}
+
+// TestRevokeRunbookStep7NamesTheLinesTheCommandPrints holds the lines that
+// step 7 tells the operator to look for to what the command prints: each
+// must stand in step 7, and, with each <placeholder> standing for any text
+// without spaces and "..." for the rest of the line, match a line the
+// command printed in the runs below.
+func TestRevokeRunbookStep7NamesTheLinesTheCommandPrints(t *testing.T) {
+	var outputs []string
+	collect := func(f *fixture, args ...string) {
+		t.Helper()
+		_, out, errOut := f.run(args...)
+		if errOut != "" {
+			t.Fatalf("stderr %q", errOut)
+		}
+		outputs = append(outputs, out)
+	}
+
+	// The move: digests to add, added but not served, EGS restarted after
+	// ES, in effect, ES not active, one digest no registry holds.
+	f := newFixture(t)
+	f.revoke(operatorV1Digest, controlPlaneV1Digest)
+	collect(f)
+	f.writeRevoked(carriedOverRevocations...)
+	collect(f)
+	f.restartEGS()
+	collect(f)
+	f.restartES()
+	collect(f)
+	f.setUnit(esUnit, "failed")
+	collect(f)
+	f.revoke(append(carriedOverRevocations, unknownDigest)...)
+	collect(f)
+	collect(f, "-allow-lapse", operatorV2Digest)
+
+	// A rollback: a schema v1 record in a rotation's backup and a schema v2
+	// record revoked after the move.
+	f = newFixture(t)
+	backup := filepath.Join(f.backups, "20261208T000000Z-ags-v2")
+	if err := os.MkdirAll(backup, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeJSON(t, filepath.Join(backup, backupIndexName), f.index())
+	f.writeESConfig(filepath.Join(backup, backupESConfigName), f.keyID, f.keyHex)
+	f.writeIndex(map[string]indexEntry{})
+	identity := f.addV2Record(f.newV2Key("ags-v2"), "ags-v2", rollbackPayloadDigest, "data&x", rollbackIntentDigest, operatorPrincipal, "operator/local")
+	f.revoke(operatorV1Digest, identity.ArtifactDigest)
+	collect(f)
+	collect(f, "-rollback")
+	f.revoke(operatorV1Digest, identity.ArtifactDigest, deriveV1ArtifactDigest(rollbackPayloadDigest, "data&x", rollbackIntentDigest))
+	collect(f, "-rollback")
+
+	section, _ := step7(t)
+	section = testutil.Compact(section)
+	placeholder := regexp.MustCompile(`<[^>]+>`)
+	for _, line := range []string{
+		"to add: <digest> (carries over <old digest>, publisher <SPIFFE ID>, registry <name>)",
+		"carried over: <old digest> -> <digest> ...",
+		"already claims schema v2: <digest>",
+		"not found: <digest> ...",
+		"refused: -allow-lapse <digest>: not a revoked artifact digest that no registry holds",
+		"not served: <digest> is in egs.json, but the list EGS serves does not hold it",
+		"not in effect: es.service started before egs.service, so ES may hold an older list than EGS serves",
+		"not in effect: <unit> is <state>, not active",
+		"every revoked artifact digest is carried over to claims schema v2 and in effect",
+		"to add: <schema v1 digest> (carries back <schema v2 digest>, publisher <SPIFFE ID>, registry <name>)",
+		"carried back: <schema v2 digest> -> <schema v1 digest> ...",
+		"already claims schema v1: <digest>",
+		"every revoked artifact digest is carried back to claims schema v1 and in effect",
+	} {
+		if !strings.Contains(section, "`"+line+"`") {
+			t.Errorf("step 7 does not name the line `%s`", line)
+			continue
+		}
+		pattern := regexp.QuoteMeta(line)
+		pattern = strings.Replace(pattern, regexp.QuoteMeta("..."), ".*", 1)
+		pattern = placeholder.ReplaceAllStringFunc(pattern, func(string) string { return `\S+` })
+		matcher := regexp.MustCompile("(?m)^" + pattern + "$")
+		printed := false
+		for _, out := range outputs {
+			printed = printed || matcher.MatchString(out)
+		}
+		if !printed {
+			t.Errorf("the command printed no line that step 7's `%s` names (pattern %s)", line, matcher)
+		}
+	}
 }

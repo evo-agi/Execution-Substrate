@@ -1,0 +1,252 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// carriedOverRevocations is the list of a host whose two schema v1
+// revocations are carried over.
+var carriedOverRevocations = []string{operatorV1Digest, controlPlaneV1Digest, operatorV2Digest, controlPlaneV2Digest}
+
+const notInEffectVerdict = "carried over, but not in effect: restart EGS and then ES (step 3 of the Revoke runbook), and run this again"
+
+// linesWithPrefix returns the lines of out that start with prefix.
+func linesWithPrefix(out, prefix string) []string {
+	var lines []string
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, prefix) {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// TestIsInEffectOnlyOnceEGSServesTheListAndESStartedAfterIt is red-team 14
+// of PR #99, RT99-1: EGS reads egs.json only when it starts, and ES fetches
+// EGS's list only when it starts, so digests added to egs.json are not in
+// effect until EGS and then ES restart. The command must not exit 0 before.
+func TestIsInEffectOnlyOnceEGSServesTheListAndESStartedAfterIt(t *testing.T) {
+	if systemctlPath != "/usr/bin/systemctl" {
+		t.Fatalf("the command asks %s, want /usr/bin/systemctl", systemctlPath)
+	}
+	f := newFixture(t)
+	f.revoke(operatorV1Digest, controlPlaneV1Digest)
+	if code, out, _ := f.run(); code != 1 || len(linesWithPrefix(out, "to add: ")) != 2 || len(linesWithPrefix(out, "not served: ")) != 0 {
+		t.Fatalf("exit %d, want 1 with two digests to add and every revoked digest served:\n%s", code, out)
+	}
+
+	// The operator adds the two digests but restarts nothing.
+	f.writeRevoked(carriedOverRevocations...)
+	code, out, errOut := f.run()
+	if code != 1 || errOut != "" {
+		t.Fatalf("added but not restarted: exit %d, stderr %q, want 1:\n%s", code, errOut, out)
+	}
+	requireLines(t, out,
+		"carried over: "+operatorV1Digest+" -> "+operatorV2Digest+" (publisher "+operatorPrincipal+", registry current)",
+		"not served: "+operatorV2Digest+" is in egs.json, but the list EGS serves does not hold it",
+		"not served: "+controlPlaneV2Digest+" is in egs.json, but the list EGS serves does not hold it",
+		"revoked artifact digests: 4; carried over: 2; already claims schema v2: 0; to add: 0; not found: 0; lapse allowed: 0; refused: 0; not served: 2",
+		notInEffectVerdict,
+	)
+	if got := linesWithPrefix(out, "not served: "); len(got) != 2 {
+		t.Fatalf("want exactly the two added digests not served, got %q", got)
+	}
+
+	// Restarting ES alone fetches EGS's old list again.
+	f.restartES()
+	if code, out, _ = f.run(); code != 1 || len(linesWithPrefix(out, "not served: ")) != 2 {
+		t.Fatalf("only ES restarted: exit %d, want 1 and two digests not served:\n%s", code, out)
+	}
+
+	// EGS restarted after ES: EGS serves them, ES still holds the old list.
+	f.restartEGS()
+	code, out, _ = f.run()
+	if code != 1 || len(linesWithPrefix(out, "not served: ")) != 0 {
+		t.Fatalf("EGS restarted after ES: exit %d, want 1 and nothing unserved:\n%s", code, out)
+	}
+	requireLines(t, out, "not in effect: es.service started before egs.service, so ES may hold an older list than EGS serves", notInEffectVerdict)
+
+	f.restartES()
+	code, out, _ = f.run()
+	if code != 0 || len(linesWithPrefix(out, "not in effect: ")) != 0 {
+		t.Fatalf("EGS and then ES restarted: exit %d, want 0:\n%s", code, out)
+	}
+	requireLines(t, out, "every revoked artifact digest is carried over to claims schema v2 and in effect")
+
+	// ES and EGS started at the same moment: no order is proven.
+	f.writeUnit(egsUnit, "ActiveState=active\nExecMainStartTimestampMonotonic=500\n")
+	f.writeUnit(esUnit, "ActiveState=active\nExecMainStartTimestampMonotonic=500\n")
+	if code, out, _ = f.run(); code != 1 || len(linesWithPrefix(out, "not in effect: es.service started before egs.service")) != 1 {
+		t.Fatalf("same start time: exit %d, want 1:\n%s", code, out)
+	}
+	f.writeUnit(esUnit, "ActiveState=active\nExecMainStartTimestampMonotonic=501\n")
+	if code, out, _ = f.run(); code != 0 {
+		t.Fatalf("ES one microsecond after EGS: exit %d, want 0:\n%s", code, out)
+	}
+
+	log := string(mustRead(t, filepath.Join(f.dir, "systemctl.log")))
+	for _, unit := range []string{egsUnit, esUnit} {
+		if !strings.Contains(log, "show --property=ActiveState --property=ExecMainStartTimestampMonotonic "+unit+"\n") {
+			t.Fatalf("systemctl was not asked for %s as expected:\n%s", unit, log)
+		}
+	}
+}
+
+func TestIsNotInEffectWhileEGSOrESIsNotActive(t *testing.T) {
+	f := newFixture(t)
+	f.revoke(carriedOverRevocations...)
+	if code, out, _ := f.run(); code != 0 {
+		t.Fatalf("exit %d, want 0:\n%s", code, out)
+	}
+
+	f.setUnit(esUnit, "failed")
+	code, out, _ := f.run()
+	if code != 1 {
+		t.Fatalf("ES failed: exit %d, want 1:\n%s", code, out)
+	}
+	if got := linesWithPrefix(out, "not in effect: "); len(got) != 1 || got[0] != "not in effect: es.service is failed, not active" {
+		t.Fatalf("ES failed: got %q:\n%s", got, out)
+	}
+	requireLines(t, out, notInEffectVerdict)
+
+	// A stopped EGS is not asked: the answer would be an error, and the
+	// command says what is not in effect instead.
+	f.restartES()
+	f.stopEGS()
+	f.setUnit(egsUnit, "inactive")
+	code, out, errOut := f.run()
+	if code != 1 || errOut != "" {
+		t.Fatalf("EGS stopped: exit %d, stderr %q, want 1:\n%s", code, errOut, out)
+	}
+	if got := linesWithPrefix(out, "not in effect: "); len(got) != 1 || got[0] != "not in effect: egs.service is inactive, not active" {
+		t.Fatalf("EGS stopped: got %q:\n%s", got, out)
+	}
+	requireLines(t, out, notInEffectVerdict)
+}
+
+// egsAnswer is a trust-model answer in EGS's shape, holding the fixture's
+// egs.json list.
+func (f *fixture) egsAnswer(extra map[string]any) map[string]any {
+	f.t.Helper()
+	var config map[string]any
+	if err := json.Unmarshal(mustRead(f.t, f.egsPath), &config); err != nil {
+		f.t.Fatal(err)
+	}
+	answer := map[string]any{
+		"runtime_trust":  config["runtime_trust"],
+		"algorithm":      "ed25519",
+		"key_id":         egsSignerKeyID,
+		"payload_digest": "sha256:" + strings.Repeat("ab", 32),
+		"signature":      "c2lnbmF0dXJl",
+		"publication":    config["publication"],
+	}
+	for key, value := range extra {
+		answer[key] = value
+	}
+	return answer
+}
+
+func TestRefusesUnitStatesAndEGSAnswersItCannotRead(t *testing.T) {
+	answer := func(f *fixture, body []byte) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/trust-model" || len(r.TLS.PeerCertificates) == 0 || r.TLS.PeerCertificates[0].URIs[0].String() != esCallerID {
+				http.Error(w, "unexpected request", http.StatusTeapot)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(body)
+		}
+	}
+	cases := []struct {
+		name   string
+		change func(f *fixture)
+		want   string
+	}{
+		{"no EGS URL in es.json", func(f *fixture) { f.changeESConfig(func(egs map[string]any) { delete(egs, "base_url") }) }, "dependencies.execution_governance.base_url must be an absolute https URL"},
+		{"an http EGS URL", func(f *fixture) {
+			f.changeESConfig(func(egs map[string]any) {
+				egs["base_url"] = strings.Replace(egs["base_url"].(string), "https:", "http:", 1)
+			})
+		}, "dependencies.execution_governance.base_url must be an absolute https URL"},
+		{"no server name", func(f *fixture) { f.changeESConfig(func(egs map[string]any) { egs["server_name"] = " " }) }, "dependencies.execution_governance.server_name is required"},
+		{"no client key", func(f *fixture) { f.changeESConfig(func(egs map[string]any) { delete(egs, "client_key_file") }) }, "dependencies.execution_governance.client_key_file is required"},
+		{"no timeout", func(f *fixture) { f.changeESConfig(func(egs map[string]any) { egs["timeout_seconds"] = 0 }) }, "dependencies.execution_governance.timeout_seconds must be greater than 0"},
+		{"ES's client key missing", func(f *fixture) { os.Remove(f.pki.esKeyPath) }, "ask EGS for its list: load ES's client certificate"},
+		{"a root CA file without a certificate", func(f *fixture) {
+			f.changeESConfig(func(egs map[string]any) { egs["root_ca_file"] = f.pki.esKeyPath })
+		}, "holds no certificate"},
+		{"a caller EGS refuses", func(f *fixture) {
+			f.changeESConfig(func(egs map[string]any) {
+				egs["client_cert_file"], egs["client_key_file"] = f.pki.otherCertPath, f.pki.otherKeyPath
+			})
+		}, "ask EGS for its list: EGS answered 403"},
+		{"a server name EGS's certificate does not hold", func(f *fixture) {
+			f.changeESConfig(func(egs map[string]any) { egs["server_name"] = "server.artifact-registry.internal" })
+		}, "ask EGS for its list: "},
+		{"EGS not listening", func(f *fixture) { f.stopEGS() }, "ask EGS for its list: "},
+		{"an answer with a field ES does not read", func(f *fixture) {
+			f.serveAsEGS(answer(f, mustMarshal(t, f.egsAnswer(map[string]any{"revoked_artifacts": []string{}}))))
+		}, `ask EGS for its list: decode the answer: json: unknown field "revoked_artifacts"`},
+		{"an answer with trailing data", func(f *fixture) {
+			f.serveAsEGS(answer(f, append(mustMarshal(t, f.egsAnswer(nil)), []byte("{}")...)))
+		}, "ask EGS for its list: decode the answer: trailing data"},
+		{"an answer larger than ES reads", func(f *fixture) {
+			body := mustMarshal(t, f.egsAnswer(nil))
+			body = append(body, []byte(strings.Repeat(" ", maxTrustModelBytes+1-len(body)))...)
+			f.serveAsEGS(answer(f, body))
+		}, "ask EGS for its list: the answer is larger than 262144 bytes"},
+		{"an answer whose list EGS would refuse", func(f *fixture) {
+			bad := f.egsAnswer(nil)
+			bad["runtime_trust"].(map[string]any)["artifact_policy"] = map[string]any{"revoked_artifacts": []string{strings.ToUpper(operatorV1Digest)}}
+			f.serveAsEGS(answer(f, mustMarshal(t, bad)))
+		}, "ask EGS for its list: "},
+		{"a redirect", func(f *fixture) {
+			f.serveAsEGS(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/elsewhere", http.StatusFound) })
+		}, "ask EGS for its list: EGS answered 302"},
+		{"no systemctl", func(f *fixture) { systemctlPath = filepath.Join(f.dir, "bin", "missing") }, "systemctl show egs.service: "},
+		{"a third property", func(f *fixture) {
+			f.writeUnit(esUnit, "ActiveState=active\nExecMainStartTimestampMonotonic=900\nSubState=running\n")
+		}, "systemctl show es.service: want ActiveState and ExecMainStartTimestampMonotonic, got 3 lines"},
+		{"a property twice", func(f *fixture) {
+			f.writeUnit(egsUnit, "ActiveState=active\nActiveState=active\nExecMainStartTimestampMonotonic=900\n")
+		}, `systemctl show egs.service: unexpected line "ActiveState=active"`},
+		{"a line without a value", func(f *fixture) {
+			f.writeUnit(egsUnit, "ActiveState=active\nExecMainStartTimestampMonotonic\n")
+		}, `systemctl show egs.service: unexpected line "ExecMainStartTimestampMonotonic"`},
+		{"a start time that is not a number", func(f *fixture) {
+			f.writeUnit(esUnit, "ActiveState=active\nExecMainStartTimestampMonotonic=soon\n")
+		}, `systemctl show es.service: ExecMainStartTimestampMonotonic "soon" is not a number`},
+		{"an active unit without a start time", func(f *fixture) {
+			f.writeUnit(egsUnit, "ActiveState=active\nExecMainStartTimestampMonotonic=0\n")
+		}, "systemctl show egs.service: the unit is active, but ExecMainStartTimestampMonotonic is 0"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.revoke(carriedOverRevocations...)
+			tc.change(f)
+			code, out, errOut := f.run()
+			if code != 2 || !strings.Contains(errOut, tc.want) || out != "" {
+				t.Fatalf("exit %d, stdout %q, stderr %q; want 2, no stdout and %q", code, out, errOut, tc.want)
+			}
+		})
+	}
+
+	// The stand-in answer is one the command reads: each case above fails
+	// for its one change.
+	f := newFixture(t)
+	f.revoke(carriedOverRevocations...)
+	f.serveAsEGS(answer(f, mustMarshal(t, f.egsAnswer(nil))))
+	if code, out, errOut := f.run(); code != 0 {
+		t.Fatalf("the stand-in EGS's own answer: exit %d, stderr %q:\n%s", code, errOut, out)
+	}
+	f.serveAsEGS(answer(f, mustMarshal(t, f.egsAnswer(map[string]any{"publication": nil}))))
+	if code, out, errOut := f.run(); code != 0 {
+		t.Fatalf("an answer without publication: exit %d, stderr %q:\n%s", code, errOut, out)
+	}
+}
