@@ -399,7 +399,12 @@ func TestReportsARevokedDigestNoRegistryHolds(t *testing.T) {
 		"every revoked artifact digest is carried over to claims schema v2",
 	)
 
-	for _, misuse := range []string{operatorV1Digest, controlPlaneV1Digest} {
+	// Each kind of digest that is not on a "not found" line, as the Revoke
+	// runbook's refused: bullet lists them: one a registry holds (revoked or
+	// not), the schema v2 digest of a revocation already carried over, and
+	// one that is in no registry and not revoked.
+	notRevoked := "sha256:" + strings.Repeat("2", 64)
+	for _, misuse := range []string{operatorV1Digest, controlPlaneV1Digest, operatorV2Digest, notRevoked} {
 		code, out, _ = f.run("-allow-lapse", unknownDigest, "-allow-lapse", misuse)
 		if code != 1 {
 			t.Fatalf("-allow-lapse %s: exit %d, want 1:\n%s", misuse, code, out)
