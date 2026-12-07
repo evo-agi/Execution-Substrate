@@ -14,6 +14,7 @@ import (
 
 	arsstore "execution-substrate/ars/store"
 	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/testutil"
 )
 
 // The fixture in testdata/claims-v1-registry is what the AGS of trunk_dev
@@ -22,6 +23,10 @@ import (
 // mount targets and network access, by service/control-plane. key.json is
 // that AGS's public provenance key. The v1 and v2 digests below were computed
 // independently (Python hashlib over the written-out projections).
+// claimsV1Registry is that fixture, named from the repository root (package
+// testutil says why).
+var claimsV1Registry = testutil.Path("scripts/internal/revocationcarryover/testdata/claims-v1-registry")
+
 const (
 	operatorV1Digest     = "sha256:0b9d943be2ba9194efb91cdb0c9c4b9f3b1e44999e3a47abffb583ee497df3b0"
 	controlPlaneV1Digest = "sha256:db6599957fafa7982d784b6e3fa68a1aa1cd1eda45b9634d22057304ba29f7cb"
@@ -78,20 +83,20 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	f.store = store
-	blobs, err := os.ReadDir(filepath.Join("testdata", "claims-v1-registry", "blobs"))
+	blobs, err := os.ReadDir(filepath.Join(claimsV1Registry, "blobs"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, blob := range blobs {
-		data := mustRead(t, filepath.Join("testdata", "claims-v1-registry", "blobs", blob.Name()))
+		data := mustRead(t, filepath.Join(claimsV1Registry, "blobs", blob.Name()))
 		f.writeBlob(data)
 	}
-	writeFile(t, f.indexPath, mustRead(t, filepath.Join("testdata", "claims-v1-registry", "index.json")))
+	writeFile(t, f.indexPath, mustRead(t, filepath.Join(claimsV1Registry, "index.json")))
 	var key struct {
 		KeyID  string `json:"ags_key_id"`
 		KeyHex string `json:"ags_public_key_hex"`
 	}
-	if err := json.Unmarshal(mustRead(t, filepath.Join("testdata", "claims-v1-registry", "key.json")), &key); err != nil {
+	if err := json.Unmarshal(mustRead(t, filepath.Join(claimsV1Registry, "key.json")), &key); err != nil {
 		t.Fatal(err)
 	}
 	f.keyID, f.keyHex = key.KeyID, key.KeyHex
@@ -608,4 +613,94 @@ func mustMarshal(t *testing.T, value any) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+// After a key rotation retired the index, a second publisher registered the
+// same payload, type and intent (the same claims schema v1 digest) in the
+// fresh index. A revocation of that v1 digest blocked both records under v1,
+// so both publishers' v2 digests must be carried over, and the command exits
+// 0 only when both are revoked (audit 01 of PR #99, F99-1; adopted from the
+// auditor's probe). The second publisher's v1 record is built by undoing the
+// three v2 changes in the canonical bytes by hand, independently of
+// v1CanonicalBytes, and sealed with a new key.
+func TestCarriesOverTwoPublishersOfOneV1DigestAcrossAKeyRotation(t *testing.T) {
+	f := newFixture(t)
+	backup := filepath.Join(f.backups, "20261120T120000Z-ags-new")
+	if err := os.MkdirAll(backup, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	entries := f.index()
+	writeJSON(t, filepath.Join(backup, backupIndexName), entries)
+	f.writeESConfig(filepath.Join(backup, backupESConfigName), f.keyID, f.keyHex)
+
+	newPublic, newPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	discovery := f.readJSONBlob(entries[operatorV1Digest].DiscoveryDigest)
+	evidenceMap := f.readJSONBlob(discovery["evidence"].(map[string]any)["digest"].(string))
+	pkg := evidenceMap["claims"].(map[string]any)["package"].(map[string]any)
+	pkg["publication"].(map[string]any)["invoker"] = map[string]any{"service": "service/control-plane", "principal": controlPlanePrinc}
+
+	var claims evidencev1.Claims
+	if err := json.Unmarshal(mustMarshal(t, evidenceMap["claims"]), &claims); err != nil {
+		t.Fatal(err)
+	}
+	id := claims.Package.Identity
+	v2cp, err := evidencev1.DeriveArtifactDigest(id.PayloadDigest, id.ArtifactType, id.IntentDigest, controlPlanePrinc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2op, err := evidencev1.DeriveArtifactDigest(id.PayloadDigest, id.ArtifactType, id.IntentDigest, operatorPrincipal)
+	if err != nil || v2op != operatorV2Digest {
+		t.Fatalf("v2 digest of the operator's record %s %v, want %s", v2op, err, operatorV2Digest)
+	}
+	v2claims := claims
+	v2claims.SchemaVersion = "v2"
+	v2claims.Package.Identity.ArtifactDigest = v2cp
+	v2claims.Package.Identity.PublisherPrincipal = controlPlanePrinc
+	v2bytes, err := v2claims.CanonicalBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical := string(v2bytes)
+	for _, c := range [][2]string{
+		{`{"schema_version":"v2",`, `{"schema_version":"v1",`},
+		{`"artifact_digest":"` + v2cp + `"`, `"artifact_digest":"` + operatorV1Digest + `"`},
+		{`,"publisher_principal":"` + controlPlanePrinc + `"`, ``},
+	} {
+		if strings.Count(canonical, c[0]) != 1 {
+			t.Fatalf("canonical bytes lack %s", c[0])
+		}
+		canonical = strings.Replace(canonical, c[0], c[1], 1)
+	}
+	seal := evidencev1.NewSeal([]byte(canonical), "ags-new", "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(newPrivate, []byte(canonical))))
+	var sealMap map[string]any
+	if err := json.Unmarshal(mustMarshal(t, seal), &sealMap); err != nil {
+		t.Fatal(err)
+	}
+	evidenceMap["seal"] = sealMap
+	discovery["evidence"].(map[string]any)["digest"] = f.writeBlob(mustMarshal(t, evidenceMap))
+	entry := entries[operatorV1Digest]
+	entry.DiscoveryDigest = f.writeBlob(mustMarshal(t, discovery))
+	f.writeIndex(map[string]indexEntry{operatorV1Digest: entry})
+	f.writeESConfig(f.esPath, "ags-new", hex.EncodeToString(newPublic))
+
+	f.revoke(operatorV1Digest)
+	code, out, errOut := f.run()
+	if code != 1 || errOut != "" {
+		t.Fatalf("exit %d, stderr %q, want 1:\n%s", code, errOut, out)
+	}
+	requireLines(t, out,
+		"to add: "+v2cp+" (carries over "+operatorV1Digest+", publisher "+controlPlanePrinc+", registry current)",
+		"to add: "+operatorV2Digest+" (carries over "+operatorV1Digest+", publisher "+operatorPrincipal+", registry 20261120T120000Z-ags-new)",
+	)
+	f.revoke(operatorV1Digest, v2cp, operatorV2Digest)
+	if code, out, _ = f.run(); code != 0 {
+		t.Fatalf("both added: exit %d, want 0:\n%s", code, out)
+	}
+	f.revoke(operatorV1Digest, v2cp)
+	if code, out, _ = f.run(); code != 1 || !strings.Contains(out, "to add: "+operatorV2Digest) {
+		t.Fatalf("only the current publisher's digest added: exit %d, want 1 with the backup publisher's digest to add:\n%s", code, out)
+	}
 }

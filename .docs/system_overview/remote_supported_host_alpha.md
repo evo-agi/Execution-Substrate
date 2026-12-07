@@ -9195,6 +9195,20 @@ recovery check (`OperationalDenied`, fail-closed); no production caller uses
 that path. Rolling only one of the two upgrades back brings the gap of step 2
 back; roll back both, and publish again under schema `v1`.
 
+A rollback also drops every revocation added after the move. Such an entry
+names a schema `v2` digest, and an ES on schema `v1` admits the same artifact
+under its schema `v1` digest, from the record still in ARS or from a copy
+published again (ES matches a revocation against the requested digest only).
+The carry-over goes from `v1` to `v2` only. So before you roll back, add to
+`revoked_artifacts` the schema `v1` digest of each artifact revoked since the
+move, and restart EGS and then ES. That digest is `sha256:` and the lower-case
+hex SHA-256 of
+`{"schema_version":"v1","payload_digest":"<payload digest>","artifact_type":"<artifact type>","intent_digest":"<intent digest>"}`,
+in that order and without spaces, with the three values from the artifact's
+schema `v2` record. It names every publisher's copy of that artifact under
+schema `v1`. If you cannot derive it for every such artifact, do not roll
+back.
+
 ## Python In The Scripts
 
 Every Python run that a script under `scripts/` starts, the remote alpha
