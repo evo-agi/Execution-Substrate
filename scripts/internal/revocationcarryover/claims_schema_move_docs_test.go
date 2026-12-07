@@ -42,10 +42,10 @@ func TestClaimsSchemaMoveRollbackCarriesBackWithTheCommand(t *testing.T) {
 	testutil.ContainsAll(t, "Claims Schema v2 Move", section,
 		"A rollback also drops every revocation added after the move.",
 		"So roll back in this order. Roll back AGS first:",
-		"Then run step 7 of the Revoke runbook with `-rollback`, built from the commit ES runs, until it exits 0.",
+		"Then run step 7 of the Revoke runbook with `-rollback`, built from the commit ES runs before the rollback, until it exits 0.",
 		"Do not derive it by hand: the rule hashes the JSON that Go's `encoding/json` writes, which escapes `&`, `<`, `>`, U+2028 and U+2029,",
 		"Only then roll back ES. From that run until ES is rolled back, add no revocation.",
-		"Once ES is rolled back, run step 7 with `-rollback` once more and see exit 0",
+		"Once ES is rolled back, run step 7 with `-rollback` once more, with the same build (the schema `v1` commit has no carry-over command), and see exit 0",
 	)
 	testutil.ContainsNone(t, "Claims Schema v2 Move", section, `{"schema_version":"v1"`, "without spaces", "If you cannot derive it")
 }

@@ -95,9 +95,21 @@ func TestRevokeRunbookStep7StagesTheCommandInAFreshPrivateFolder(t *testing.T) {
 	testutil.ContainsAll(t, "step 7", testutil.Compact(section),
 		"Only then upgrade ES. Then run the root block again, and upgrade AGS only once it exits 0 again:",
 		"From that run until AGS is upgraded, add no revocation",
-		"So before you roll back ES, run this step with `-rollback` after `\"$EXPECTED_SHA256\"`, with the command built from the commit ES runs, until it exits 0,",
+		"So before you roll back ES, run this step with `-rollback` after `\"$EXPECTED_SHA256\"`, with the command built from the commit ES runs before the rollback, until it exits 0,",
 		"Do not derive a schema v1 digest by hand:",
 	)
+
+	// Check 04 of PR #99 (N04-1, N04-2): when the step runs, which commit
+	// the command is built from, and that a rollback keeps that build for
+	// the run after the ES rollback, whose commit has no carry-over command.
+	testutil.ContainsAll(t, "step 7", testutil.Compact(section),
+		"and run it again after the ES upgrade, before you upgrade AGS",
+		"For a rollback from schema v2, run it with `-rollback` before and after you roll back ES",
+		"From the Mac, in the clean checkout of the commit with claims schema v2 (for the move, the commit you will deploy; for a rollback, the commit ES runs before the rollback), build the command",
+		"Keep the staging folder and `EXPECTED_SHA256` until the run after the ES rollback exits 0: the schema v1 commit has no `revocationcarryover`, so that run uses the copy built before the rollback.",
+		"Once EGS has answered, it asks `systemctl` again:",
+	)
+	testutil.ContainsNone(t, "step 7", testutil.Compact(section), "Do this once")
 }
 
 // step7SystemPath is where the root program finds its tools, after the
@@ -379,7 +391,8 @@ func TestRevokeRunbookStep7NamesTheLinesTheCommandPrints(t *testing.T) {
 	}
 
 	// The move: digests to add, added but not served, EGS restarted after
-	// ES, in effect, ES not active, one digest no registry holds.
+	// ES, in effect, ES stopping while the command runs, ES not active, one
+	// digest no registry holds.
 	f := newFixture(t)
 	f.revoke(operatorV1Digest, controlPlaneV1Digest)
 	collect(f)
@@ -389,7 +402,15 @@ func TestRevokeRunbookStep7NamesTheLinesTheCommandPrints(t *testing.T) {
 	collect(f)
 	f.restartES()
 	collect(f)
-	f.setUnit(esUnit, "failed")
+	waitPaused, resume := f.pauseAfter(esUnit)
+	_, out, errOut := f.runWhilePaused(waitPaused, func() {
+		f.setUnit(esUnit, "failed")
+		resume()
+	})
+	if errOut != "" {
+		t.Fatalf("stderr %q", errOut)
+	}
+	outputs = append(outputs, out)
 	collect(f)
 	f.revoke(append(carriedOverRevocations, unknownDigest)...)
 	collect(f)
@@ -424,6 +445,7 @@ func TestRevokeRunbookStep7NamesTheLinesTheCommandPrints(t *testing.T) {
 		"not served: <digest> is in egs.json, but the list EGS serves does not hold it",
 		"not in effect: es.service started before egs.service, so ES may hold an older list than EGS serves",
 		"not in effect: <unit> is <state>, not active",
+		"not in effect: <unit> restarted or changed state while this command ran, so the list EGS served may not be the one ES holds",
 		"every revoked artifact digest is carried over to claims schema v2 and in effect",
 		"to add: <schema v1 digest> (carries back <schema v2 digest>, publisher <SPIFFE ID>, registry <name>)",
 		"carried back: <schema v2 digest> -> <schema v1 digest> ...",

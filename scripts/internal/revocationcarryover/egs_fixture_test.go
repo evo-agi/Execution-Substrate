@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -14,11 +15,13 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -154,6 +157,9 @@ func (f *fixture) restartEGS() {
 	if err != nil {
 		f.t.Fatalf("EGS refuses the fixture's egs.json: %v", err)
 	}
+	if f.egsPort != 0 {
+		cfg.HTTP.Port = f.egsPort
+	}
 	app, err := egsapp.New(cfg)
 	if err != nil {
 		f.t.Fatal(err)
@@ -165,6 +171,23 @@ func (f *fixture) restartEGS() {
 	f.egs = app
 	f.setEGSURL("https://" + addr)
 	f.setUnit(egsUnit, "active")
+}
+
+// keepEGSPort makes every later start of EGS listen on the port the running
+// EGS listens on, as EGS does on the host, so that a client that read es.json
+// before a restart reaches the new EGS.
+func (f *fixture) keepEGSPort() {
+	f.t.Helper()
+	if f.egs == nil {
+		f.t.Fatal("keepEGSPort needs a running EGS")
+	}
+	_, port, err := net.SplitHostPort(f.egs.Addr())
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if f.egsPort, err = strconv.Atoi(port); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 func (f *fixture) stopEGS() {
@@ -201,13 +224,23 @@ func (f *fixture) writeUnit(unit, answer string) {
 
 // installSystemctl writes the stand-in systemctl and points the command at
 // it. The stand-in logs its arguments and prints the file of the unit named
-// last, using only shell builtins.
+// last, using only shell builtins (and sleep while paused). While pauseAfter
+// holds a unit, the stand-in, once it has printed that unit's state, waits
+// until the test resumes it.
 func (f *fixture) installSystemctl() {
 	f.t.Helper()
+	pause := filepath.Join(f.dir, "pause") + "/"
+	if err := os.MkdirAll(pause, 0o755); err != nil {
+		f.t.Fatal(err)
+	}
 	script := "#!/bin/sh\n" +
 		"for unit; do :; done\n" +
 		"printf '%s\\n' \"$*\" >>'" + filepath.Join(f.dir, "systemctl.log") + "'\n" +
-		"while IFS= read -r line; do printf '%s\\n' \"$line\"; done <'" + filepath.Join(f.dir, "units") + "/'\"$unit\"\n"
+		"while IFS= read -r line; do printf '%s\\n' \"$line\"; done <'" + filepath.Join(f.dir, "units") + "/'\"$unit\"\n" +
+		"if [ -e '" + pause + "'\"$unit\" ]; then\n" +
+		"  : >'" + pause + "'\"$unit.waiting\"\n" +
+		"  while [ -e '" + pause + "'\"$unit\" ]; do sleep 0.01; done\n" +
+		"fi\n"
 	path := filepath.Join(f.dir, "bin", "systemctl")
 	writeFile(f.t, path, []byte(script))
 	if err := os.Chmod(path, 0o755); err != nil {
@@ -216,6 +249,58 @@ func (f *fixture) installSystemctl() {
 	previous := systemctlPath
 	systemctlPath = path
 	f.t.Cleanup(func() { systemctlPath = previous })
+}
+
+// pauseAfter makes the stand-in systemctl wait, the next time it has printed
+// unit's state, until resume is called. waitPaused returns once it waits.
+func (f *fixture) pauseAfter(unit string) (waitPaused, resume func()) {
+	f.t.Helper()
+	hold := filepath.Join(f.dir, "pause", unit)
+	waiting := hold + ".waiting"
+	writeFile(f.t, hold, nil)
+	waitPaused = func() {
+		f.t.Helper()
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			if _, err := os.Stat(waiting); err == nil {
+				return
+			}
+			if time.Now().After(deadline) {
+				f.t.Fatalf("systemctl was never asked for %s", unit)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	resume = func() {
+		f.t.Helper()
+		if err := os.Remove(hold); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	return waitPaused, resume
+}
+
+// runWhilePaused runs the command, waits until the stand-in systemctl
+// pauses, calls during, and returns the command's exit status and output.
+// during must resume the stand-in.
+func (f *fixture) runWhilePaused(waitPaused, during func()) (int, string, string) {
+	f.t.Helper()
+	type result struct {
+		code        int
+		out, errOut string
+	}
+	done := make(chan result, 1)
+	args := f.args()
+	go func() {
+		var stdout, stderr bytes.Buffer
+		code := run(args, &stdout, &stderr)
+		done <- result{code, stdout.String(), stderr.String()}
+	}()
+	waitPaused()
+	during()
+	r := <-done
+	f.requireNoPrivateKey(r.out, r.errOut)
+	return r.code, r.out, r.errOut
 }
 
 // setEGSURL sets dependencies.execution_governance.base_url in es.json.

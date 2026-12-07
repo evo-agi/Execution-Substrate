@@ -85,16 +85,135 @@ func TestIsInEffectOnlyOnceEGSServesTheListAndESStartedAfterIt(t *testing.T) {
 		t.Fatalf("same start time: exit %d, want 1:\n%s", code, out)
 	}
 	f.writeUnit(esUnit, "ActiveState=active\nExecMainStartTimestampMonotonic=501\n")
+	logPath := filepath.Join(f.dir, "systemctl.log")
+	if err := os.Remove(logPath); err != nil {
+		t.Fatal(err)
+	}
 	if code, out, _ = f.run(); code != 0 {
 		t.Fatalf("ES one microsecond after EGS: exit %d, want 0:\n%s", code, out)
 	}
 
-	log := string(mustRead(t, filepath.Join(f.dir, "systemctl.log")))
-	for _, unit := range []string{egsUnit, esUnit} {
-		if !strings.Contains(log, "show --property=ActiveState --property=ExecMainStartTimestampMonotonic "+unit+"\n") {
-			t.Fatalf("systemctl was not asked for %s as expected:\n%s", unit, log)
-		}
+	// Each unit is asked for before EGS is asked for its list, and again after.
+	ask := "show --property=ActiveState --property=ExecMainStartTimestampMonotonic "
+	want := ask + egsUnit + "\n" + ask + esUnit + "\n" + ask + egsUnit + "\n" + ask + esUnit + "\n"
+	if log := string(mustRead(t, logPath)); log != want {
+		t.Fatalf("systemctl was asked:\n%s\nwant:\n%s", log, want)
 	}
+}
+
+// TestIsNotInEffectWhenEGSOrESChangesWhileItRuns is check 04 of PR #99,
+// F04-1: the command reads both units' state, then asks EGS for its list. An
+// EGS that restarts in between serves a list ES never fetched, and an ES that
+// stops in between holds none, so both units' state is read again after EGS
+// answers and must be unchanged.
+func TestIsNotInEffectWhenEGSOrESChangesWhileItRuns(t *testing.T) {
+	t.Run("EGS restarts", func(t *testing.T) {
+		f := newFixture(t)
+		f.revoke()
+		f.keepEGSPort()
+		// The operator adds the carried-over digests and restarts nothing.
+		f.writeRevoked(carriedOverRevocations...)
+		if code, out, _ := f.run(); code != 1 || len(linesWithPrefix(out, "not served: ")) != 4 {
+			t.Fatalf("baseline: exit %d, want 1 with four digests not served:\n%s", code, out)
+		}
+
+		// EGS restarts (systemd restarting it, or step 3 from another
+		// terminal) after the command read both units, before it asks EGS.
+		waitPaused, resume := f.pauseAfter(esUnit)
+		code, out, errOut := f.runWhilePaused(waitPaused, func() {
+			f.restartEGS()
+			resume()
+		})
+		if code != 1 || errOut != "" {
+			t.Fatalf("EGS restarted while the command ran: exit %d, stderr %q, want 1:\n%s", code, errOut, out)
+		}
+		requireLines(t, out,
+			"not in effect: egs.service restarted or changed state while this command ran, so the list EGS served may not be the one ES holds",
+			"revoked artifact digests: 4; carried over: 2; already claims schema v2: 0; to add: 0; not found: 0; lapse allowed: 0; refused: 0; not served: 0",
+			notInEffectVerdict,
+		)
+		if got := linesWithPrefix(out, "not in effect: "); len(got) != 1 {
+			t.Fatalf("want one not in effect line, got %q", got)
+		}
+
+		// Asked again: ES started before the EGS that serves the digests.
+		code, out, _ = f.run()
+		if code != 1 {
+			t.Fatalf("asked again: exit %d, want 1:\n%s", code, out)
+		}
+		requireLines(t, out, "not in effect: es.service started before egs.service, so ES may hold an older list than EGS serves")
+		f.restartES()
+		if code, out, _ = f.run(); code != 0 {
+			t.Fatalf("ES restarted after EGS: exit %d, want 0:\n%s", code, out)
+		}
+	})
+
+	t.Run("ES stops", func(t *testing.T) {
+		f := newFixture(t)
+		f.revoke(carriedOverRevocations...)
+		f.writeUnit(egsUnit, "ActiveState=active\nExecMainStartTimestampMonotonic=100\n")
+		f.writeUnit(esUnit, "ActiveState=active\nExecMainStartTimestampMonotonic=200\n")
+		if code, out, _ := f.run(); code != 0 {
+			t.Fatalf("baseline: exit %d, want 0:\n%s", code, out)
+		}
+		// ES's main process exits; systemd keeps the time it started.
+		waitPaused, resume := f.pauseAfter(esUnit)
+		code, out, _ := f.runWhilePaused(waitPaused, func() {
+			f.writeUnit(esUnit, "ActiveState=failed\nExecMainStartTimestampMonotonic=200\n")
+			resume()
+		})
+		if code != 1 {
+			t.Fatalf("ES stopped while the command ran: exit %d, want 1:\n%s", code, out)
+		}
+		requireLines(t, out,
+			"not in effect: es.service restarted or changed state while this command ran, so the list EGS served may not be the one ES holds",
+			notInEffectVerdict,
+		)
+		code, out, _ = f.run()
+		if code != 1 {
+			t.Fatalf("asked again: exit %d, want 1:\n%s", code, out)
+		}
+		requireLines(t, out, "not in effect: es.service is failed, not active")
+	})
+}
+
+// TestIsNotInEffectWhileARevokedDigestItDidNotDeriveIsNotServed is check 04
+// of PR #99, F04-2: every revoked digest in egs.json must be served, not only
+// the digests the command derived.
+func TestIsNotInEffectWhileARevokedDigestItDidNotDeriveIsNotServed(t *testing.T) {
+	t.Run("rollback, a record already in claims schema v1", func(t *testing.T) {
+		f := newFixture(t)
+		f.revoke(controlPlaneV1Digest)
+		if code, out, _ := f.run("-rollback"); code != 0 {
+			t.Fatalf("baseline: exit %d, want 0:\n%s", code, out)
+		}
+		f.writeRevoked(controlPlaneV1Digest, operatorV1Digest)
+		code, out, _ := f.run("-rollback")
+		requireLines(t, out,
+			"already claims schema v1: "+operatorV1Digest,
+			"not served: "+operatorV1Digest+" is in egs.json, but the list EGS serves does not hold it",
+		)
+		if code != 1 {
+			t.Fatalf("already-v1 digest added with no restart: exit %d, want 1:\n%s", code, out)
+		}
+	})
+
+	t.Run("move, a digest named with -allow-lapse, listed first", func(t *testing.T) {
+		f := newFixture(t)
+		f.revoke(carriedOverRevocations...)
+		f.writeRevoked(append([]string{unknownDigest}, carriedOverRevocations...)...)
+		code, out, _ := f.run("-allow-lapse", unknownDigest)
+		requireLines(t, out,
+			"lapse allowed: "+unknownDigest+" is in no registry index read; its revocation matches nothing after the upgrade",
+			"not served: "+unknownDigest+" is in egs.json, but the list EGS serves does not hold it",
+		)
+		if got := linesWithPrefix(out, "not served: "); len(got) != 1 {
+			t.Fatalf("want only the lapse-allowed digest not served, got %q", got)
+		}
+		if code != 1 {
+			t.Fatalf("lapse-allowed digest added first with no restart: exit %d, want 1:\n%s", code, out)
+		}
+	})
 }
 
 func TestIsNotInEffectWhileEGSOrESIsNotActive(t *testing.T) {

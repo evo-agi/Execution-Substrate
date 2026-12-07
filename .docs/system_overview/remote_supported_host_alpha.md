@@ -9208,7 +9208,7 @@ published again (ES matches a revocation against the requested digest only).
 So roll back in this order. Roll back AGS first: an ES on schema `v2` refuses
 every schema `v1` record, so nothing the rolled-back AGS publishes is
 admitted. Then run step 7 of the Revoke runbook with `-rollback`, built from
-the commit ES runs, until it exits 0. For each revoked digest whose record is
+the commit ES runs before the rollback, until it exits 0. For each revoked digest whose record is
 in schema `v2`, it prints the schema `v1` digest of the same payload digest,
 artifact type and intent digest, derived by the rule ES on schema `v1`
 applies; add each with step 2 of that runbook, and restart EGS and then ES.
@@ -9217,7 +9217,8 @@ Do not derive it by hand: the rule hashes the JSON that Go's `encoding/json` wri
 `&`, `<`, `>`, U+2028 and U+2029, so a JSON text written by hand gives another
 digest for such an artifact type. Only then roll back ES. From that run until
 ES is rolled back, add no revocation. Once ES is rolled back, run step 7 with
-`-rollback` once more and see exit 0: it shows that the rolled-back ES started
+`-rollback` once more, with the same build (the schema `v1` commit has no
+carry-over command), and see exit 0: it shows that the rolled-back ES started
 after EGS.
 
 ## Python In The Scripts

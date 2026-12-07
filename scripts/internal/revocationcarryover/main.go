@@ -29,7 +29,9 @@
 // it starts (Revoke runbook, step 3). So the command also asks systemd whether
 // EGS and ES run and ES started after EGS, and asks the running EGS for the
 // list it serves, with the EGS client settings of es.json, as ES does when it
-// starts.
+// starts. It asks systemd again once EGS has answered: an EGS or ES that
+// restarted or changed state while it ran is reported, since the list it read
+// may then not be the one ES holds.
 //
 // It reads ARS's current index and every AGS signing key backup the rotation
 // tool left (each holds the ARS index and the ES config it retired, and the
@@ -46,7 +48,8 @@
 // carries to) and in effect (EGS serves each one, and ES started after EGS);
 // 1 not yet: a digest to add, a revoked digest no registry holds, a record
 // that fails a check, a revoked digest EGS does not serve, an EGS or ES that
-// is not active, or an ES that started before EGS; 2 usage, or a config,
+// is not active, an ES that started before EGS, or an EGS or ES that
+// restarted or changed state while the command ran; 2 usage, or a config,
 // index, backup, unit state or EGS answer it cannot read.
 package main
 
@@ -362,9 +365,11 @@ func carryOver(egsPath, arsPath, esPath, backupsDir string, lapses []string, rol
 // in effect. EGS reads egs.json only when it starts, and ES fetches EGS's
 // list only when it starts and does not start without it (Revoke runbook,
 // step 3). So they are in effect when EGS and ES are active, ES started
-// after EGS, and the running EGS serves each one. EGS's signature over the
-// list is not checked here: the ES that started after EGS checked it, or it
-// would not be active.
+// after EGS, and the running EGS serves each one. Both units' state is read
+// again after EGS answers and must be unchanged: if EGS restarted in between,
+// the list read came from an EGS that ES may never have asked. EGS's
+// signature over the list is not checked here: the ES that started after EGS
+// checked it, or it would not be active.
 func checkInEffect(out *report, revoked []string, egs egsDependency) error {
 	egsState, err := unitState(egsUnit)
 	if err != nil {
@@ -400,6 +405,24 @@ func checkInEffect(out *report, revoked []string, egs egsDependency) error {
 	for _, digest := range revoked {
 		if !servedSet[digest] {
 			out.notServed = append(out.notServed, digest)
+		}
+	}
+	// EGS answered: the states read before must still hold, or the answer may
+	// come from another EGS than the one ES was compared with.
+	egsAfter, err := unitState(egsUnit)
+	if err != nil {
+		return err
+	}
+	esAfter, err := unitState(esUnit)
+	if err != nil {
+		return err
+	}
+	for _, unit := range []struct {
+		name          string
+		before, after unitStart
+	}{{egsUnit, egsState, egsAfter}, {esUnit, esState, esAfter}} {
+		if unit.after != unit.before {
+			out.notInEffect = append(out.notInEffect, fmt.Sprintf("%s restarted or changed state while this command ran, so the list EGS served may not be the one ES holds", unit.name))
 		}
 	}
 	return nil

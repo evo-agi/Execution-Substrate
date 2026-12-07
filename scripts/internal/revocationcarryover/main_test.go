@@ -62,6 +62,7 @@ type fixture struct {
 	keyHex    string
 	pki       pki
 	egs       runningEGS
+	egsPort   int // when not 0, EGS listens on this port on every start, as on the host
 	clock     uint64
 }
 
@@ -191,15 +192,24 @@ func (f *fixture) rewrite(artifactDigest string, changeEvidence, changeDiscovery
 
 func (f *fixture) run(extra ...string) (int, string, string) {
 	f.t.Helper()
-	args := append([]string{"-egs-config", f.egsPath, "-ars-config", f.arsPath, "-es-config", f.esPath, "-signing-key-backups", f.backups}, extra...)
 	var stdout, stderr bytes.Buffer
-	code := run(args, &stdout, &stderr)
-	for _, out := range []string{stdout.String(), stderr.String()} {
+	code := run(f.args(extra...), &stdout, &stderr)
+	f.requireNoPrivateKey(stdout.String(), stderr.String())
+	return code, stdout.String(), stderr.String()
+}
+
+// args is the command line run uses: the fixture's paths, then extra.
+func (f *fixture) args(extra ...string) []string {
+	return append([]string{"-egs-config", f.egsPath, "-ars-config", f.arsPath, "-es-config", f.esPath, "-signing-key-backups", f.backups}, extra...)
+}
+
+func (f *fixture) requireNoPrivateKey(outputs ...string) {
+	f.t.Helper()
+	for _, out := range outputs {
 		if strings.Contains(out, egsPrivateKeyMarker) {
 			f.t.Fatalf("output holds EGS's private key:\n%s", out)
 		}
 	}
-	return code, stdout.String(), stderr.String()
 }
 
 func requireLines(t *testing.T, out string, want ...string) {
