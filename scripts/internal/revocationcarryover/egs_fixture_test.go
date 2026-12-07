@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -22,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -223,23 +225,37 @@ func (f *fixture) writeUnit(unit, answer string) {
 }
 
 // installSystemctl writes the stand-in systemctl and points the command at
-// it. The stand-in logs its arguments and prints the file of the unit named
-// last, using only shell builtins (and sleep while paused). While pauseAfter
-// holds a unit, the stand-in, once it has printed that unit's state, waits
-// until the test resumes it.
+// it. The stand-in logs its arguments, counts the calls for each unit, and
+// prints the file of the unit named last, using only shell builtins (and
+// sleep while paused). On the call pauseAfter names, once it has printed
+// the unit's state, it waits until the test resumes it; on the call failOn
+// names, it fails as systemctl does when it cannot reach systemd.
 func (f *fixture) installSystemctl() {
 	f.t.Helper()
-	pause := filepath.Join(f.dir, "pause") + "/"
-	if err := os.MkdirAll(pause, 0o755); err != nil {
-		f.t.Fatal(err)
+	for _, sub := range []string{"pause", "fail", "calls"} {
+		if err := os.MkdirAll(filepath.Join(f.dir, sub), 0o755); err != nil {
+			f.t.Fatal(err)
+		}
 	}
+	pause, fail, calls := filepath.Join(f.dir, "pause")+"/", filepath.Join(f.dir, "fail")+"/", filepath.Join(f.dir, "calls")+"/"
 	script := "#!/bin/sh\n" +
 		"for unit; do :; done\n" +
 		"printf '%s\\n' \"$*\" >>'" + filepath.Join(f.dir, "systemctl.log") + "'\n" +
+		"n=0\n" +
+		"if [ -e '" + calls + "'\"$unit\" ]; then read -r n <'" + calls + "'\"$unit\"; fi\n" +
+		"n=$((n + 1))\n" +
+		"printf '%s\\n' \"$n\" >'" + calls + "'\"$unit\"\n" +
+		"if [ -e '" + fail + "'\"$unit\" ]; then\n" +
+		"  read -r want <'" + fail + "'\"$unit\"\n" +
+		"  if [ \"$n\" = \"$want\" ]; then echo 'Failed to connect to bus: No such file or directory' >&2; exit 1; fi\n" +
+		"fi\n" +
 		"while IFS= read -r line; do printf '%s\\n' \"$line\"; done <'" + filepath.Join(f.dir, "units") + "/'\"$unit\"\n" +
 		"if [ -e '" + pause + "'\"$unit\" ]; then\n" +
-		"  : >'" + pause + "'\"$unit.waiting\"\n" +
-		"  while [ -e '" + pause + "'\"$unit\" ]; do sleep 0.01; done\n" +
+		"  read -r want <'" + pause + "'\"$unit\"\n" +
+		"  if [ \"$n\" = \"$want\" ]; then\n" +
+		"    : >'" + pause + "'\"$unit.waiting\"\n" +
+		"    while [ -e '" + pause + "'\"$unit\" ]; do sleep 0.01; done\n" +
+		"  fi\n" +
 		"fi\n"
 	path := filepath.Join(f.dir, "bin", "systemctl")
 	writeFile(f.t, path, []byte(script))
@@ -251,13 +267,14 @@ func (f *fixture) installSystemctl() {
 	f.t.Cleanup(func() { systemctlPath = previous })
 }
 
-// pauseAfter makes the stand-in systemctl wait, the next time it has printed
-// unit's state, until resume is called. waitPaused returns once it waits.
-func (f *fixture) pauseAfter(unit string) (waitPaused, resume func()) {
+// pauseAfter makes the stand-in systemctl wait, once it has printed unit's
+// state for the nth time from now, until resume is called. waitPaused
+// returns once it waits.
+func (f *fixture) pauseAfter(unit string, nth int) (waitPaused, resume func()) {
 	f.t.Helper()
 	hold := filepath.Join(f.dir, "pause", unit)
 	waiting := hold + ".waiting"
-	writeFile(f.t, hold, nil)
+	writeFile(f.t, hold, []byte(fmt.Sprintf("%d\n", f.systemctlCalls(unit)+nth)))
 	waitPaused = func() {
 		f.t.Helper()
 		deadline := time.Now().Add(30 * time.Second)
@@ -278,6 +295,31 @@ func (f *fixture) pauseAfter(unit string) (waitPaused, resume func()) {
 		}
 	}
 	return waitPaused, resume
+}
+
+// failOn makes the stand-in systemctl fail on its nth call for unit from
+// now.
+func (f *fixture) failOn(unit string, nth int) {
+	f.t.Helper()
+	writeFile(f.t, filepath.Join(f.dir, "fail", unit), []byte(fmt.Sprintf("%d\n", f.systemctlCalls(unit)+nth)))
+}
+
+// systemctlCalls is how many times the stand-in systemctl has been asked
+// for unit.
+func (f *fixture) systemctlCalls(unit string) int {
+	f.t.Helper()
+	data, err := os.ReadFile(filepath.Join(f.dir, "calls", unit))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0
+	}
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return n
 }
 
 // runWhilePaused runs the command, waits until the stand-in systemctl

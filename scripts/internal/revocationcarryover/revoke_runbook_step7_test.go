@@ -110,6 +110,12 @@ func TestRevokeRunbookStep7StagesTheCommandInAFreshPrivateFolder(t *testing.T) {
 		"Once EGS has answered, it asks `systemctl` again:",
 	)
 	testutil.ContainsNone(t, "step 7", testutil.Compact(section), "Do this once")
+
+	// Check 05 of PR #99, O05-2: "What do I need?" names the same commit.
+	needs := testutil.Compact(testutil.Section(t, testutil.Read(t, revokeRunbookPath), "## What do I need?\n", "\n## "))
+	testutil.ContainsAll(t, "What do I need?", needs,
+		"a clean checkout of the Execution-Substrate commit with claims schema v2: for the move, the commit you will deploy; for a rollback, the commit ES runs before the rollback.",
+	)
 }
 
 // step7SystemPath is where the root program finds its tools, after the
@@ -402,7 +408,7 @@ func TestRevokeRunbookStep7NamesTheLinesTheCommandPrints(t *testing.T) {
 	collect(f)
 	f.restartES()
 	collect(f)
-	waitPaused, resume := f.pauseAfter(esUnit)
+	waitPaused, resume := f.pauseAfter(esUnit, 1)
 	_, out, errOut := f.runWhilePaused(waitPaused, func() {
 		f.setUnit(esUnit, "failed")
 		resume()

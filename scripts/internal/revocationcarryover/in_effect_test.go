@@ -119,7 +119,7 @@ func TestIsNotInEffectWhenEGSOrESChangesWhileItRuns(t *testing.T) {
 
 		// EGS restarts (systemd restarting it, or step 3 from another
 		// terminal) after the command read both units, before it asks EGS.
-		waitPaused, resume := f.pauseAfter(esUnit)
+		waitPaused, resume := f.pauseAfter(esUnit, 1)
 		code, out, errOut := f.runWhilePaused(waitPaused, func() {
 			f.restartEGS()
 			resume()
@@ -148,6 +148,32 @@ func TestIsNotInEffectWhenEGSOrESChangesWhileItRuns(t *testing.T) {
 		}
 	})
 
+	// Check 05 of PR #99, F05-1: the second read must come after EGS has
+	// answered. An EGS that restarts after the second read is not seen by
+	// it, so the list read must be the one of the EGS both reads saw: the old
+	// one, which does not serve the digests. With the second read before EGS
+	// is asked, the command would read the new EGS's list and exit 0.
+	t.Run("EGS restarts after the second read", func(t *testing.T) {
+		f := newFixture(t)
+		f.revoke()
+		f.keepEGSPort()
+		f.writeRevoked(carriedOverRevocations...)
+		waitPaused, resume := f.pauseAfter(esUnit, 2)
+		code, out, errOut := f.runWhilePaused(waitPaused, func() {
+			f.restartEGS()
+			resume()
+		})
+		if code != 1 || errOut != "" {
+			t.Fatalf("EGS restarted after the second read: exit %d, stderr %q, want 1:\n%s", code, errOut, out)
+		}
+		if got := linesWithPrefix(out, "not served: "); len(got) != 4 {
+			t.Fatalf("want the four digests not served (the EGS both reads saw answered), got %q:\n%s", got, out)
+		}
+		if got := linesWithPrefix(out, "not in effect: "); len(got) != 0 {
+			t.Fatalf("the restart came after the second read, so no read saw it, got %q", got)
+		}
+	})
+
 	t.Run("ES stops", func(t *testing.T) {
 		f := newFixture(t)
 		f.revoke(carriedOverRevocations...)
@@ -157,7 +183,7 @@ func TestIsNotInEffectWhenEGSOrESChangesWhileItRuns(t *testing.T) {
 			t.Fatalf("baseline: exit %d, want 0:\n%s", code, out)
 		}
 		// ES's main process exits; systemd keeps the time it started.
-		waitPaused, resume := f.pauseAfter(esUnit)
+		waitPaused, resume := f.pauseAfter(esUnit, 1)
 		code, out, _ := f.runWhilePaused(waitPaused, func() {
 			f.writeUnit(esUnit, "ActiveState=failed\nExecMainStartTimestampMonotonic=200\n")
 			resume()
@@ -367,5 +393,29 @@ func TestRefusesUnitStatesAndEGSAnswersItCannotRead(t *testing.T) {
 	f.serveAsEGS(answer(f, mustMarshal(t, f.egsAnswer(map[string]any{"publication": nil}))))
 	if code, out, errOut := f.run(); code != 0 {
 		t.Fatalf("an answer without publication: exit %d, stderr %q:\n%s", code, errOut, out)
+	}
+}
+
+// TestStopsWhenTheSecondReadOfAUnitFails is check 05 of PR #99, O05-1: when
+// systemctl fails on the second read of a unit, after EGS answered, the
+// command cannot tell whether the unit changed, so it stops with exit 2 and
+// prints nothing on standard output.
+func TestStopsWhenTheSecondReadOfAUnitFails(t *testing.T) {
+	for _, unit := range []string{egsUnit, esUnit} {
+		t.Run(unit, func(t *testing.T) {
+			f := newFixture(t)
+			f.revoke(carriedOverRevocations...)
+			if code, out, _ := f.run(); code != 0 {
+				t.Fatalf("baseline: exit %d, want 0:\n%s", code, out)
+			}
+			f.failOn(unit, 2)
+			code, out, errOut := f.run()
+			if code != 2 || out != "" {
+				t.Fatalf("second read of %s failed: exit %d, stdout %q, want 2 and nothing:\n%s", unit, code, out, errOut)
+			}
+			if want := "revocationcarryover: systemctl show " + unit + ": exit status 1: Failed to connect to bus: No such file or directory\n"; errOut != want {
+				t.Fatalf("stderr %q, want %q", errOut, want)
+			}
+		})
 	}
 }
