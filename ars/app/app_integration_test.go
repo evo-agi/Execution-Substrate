@@ -454,6 +454,17 @@ func TestArtifactRegistrationRejectsReferencedBlobThatIsNotJSONAndKeepsArtifactH
 			mutate: func(t *testing.T, state seededStorage) (artifactRegisterRequest, string) {
 				evidenceDigest := store.DigestBytes(undecodable)
 				writeBlobAtDigest(t, state.RootDir, evidenceDigest, undecodable)
+				// Discovery and descriptor both name the bad evidence, so the
+				// request is consistent and only the evidence itself is wrong:
+				// without the decode check it would register (check 08, O08-1).
+				var discovery map[string]any
+				if err := json.Unmarshal(state.DiscoveryJSON, &discovery); err != nil {
+					t.Fatalf("decode discovery json: %v", err)
+				}
+				discovery["evidence"].(map[string]any)["digest"] = evidenceDigest
+				discoveryJSON := mustMarshalJSON(t, discovery)
+				discoveryDigest := store.DigestBytes(discoveryJSON)
+				writeBlobAtDigest(t, state.RootDir, discoveryDigest, discoveryJSON)
 				var descriptor map[string]any
 				if err := json.Unmarshal(state.DescriptorJSON, &descriptor); err != nil {
 					t.Fatalf("decode descriptor json: %v", err)
@@ -463,8 +474,7 @@ func TestArtifactRegistrationRejectsReferencedBlobThatIsNotJSONAndKeepsArtifactH
 				descriptorJSON := mustMarshalJSON(t, descriptor)
 				descriptorDigest := store.DigestBytes(descriptorJSON)
 				writeBlobAtDigest(t, state.RootDir, descriptorDigest, descriptorJSON)
-				request := artifactRegisterRequestFromSeeded(state)
-				request.DescriptorDigest = descriptorDigest
+				request := artifactRegisterRequest{DiscoveryDigest: discoveryDigest, DescriptorDigest: descriptorDigest}
 				return request, evidenceDigest
 			},
 		},
