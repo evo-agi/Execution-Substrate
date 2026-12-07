@@ -90,6 +90,10 @@ func TestRevokeRunbookStep7StagesTheCommandInAFreshPrivateFolder(t *testing.T) {
 	)
 }
 
+// step7SystemPath is where the root program finds its tools, after the
+// stand-ins: /usr/bin and /bin hold them on the box and on a Mac.
+var step7SystemPath = []string{"/usr/bin", "/bin"}
+
 // step7Rig runs step 7's root program, cut from the runbook byte for byte,
 // as the runbook does (bash -s, the staged file and EXPECTED_SHA256 first,
 // then the command's arguments), but without sudo: a stand-in for install
@@ -145,11 +149,25 @@ done
 exec '`+realInstall+`' "$@"
 `)
 	// The box has GNU sha256sum. A Mac has shasum, which checks the same
-	// "digest  path" lines; the check itself is real either way.
-	if _, err := exec.LookPath("sha256sum"); err != nil {
+	// "digest  path" lines; the check itself is real either way. Look where
+	// the program will look, not in the test's own PATH: the macOS runner
+	// has a sha256sum outside /usr/bin and /bin.
+	if !executableIn("sha256sum", step7SystemPath) {
 		writeExecutable(t, filepath.Join(r.bin, "sha256sum"), "#!/bin/sh\nexec shasum -a 256 \"$@\"\n")
 	}
 	return r
+}
+
+// executableIn reports whether one of dirs holds an executable file name, as
+// a shell looking through those folders would find it.
+func executableIn(name string, dirs []string) bool {
+	for _, dir := range dirs {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func writeExecutable(t *testing.T, path, content string) {
@@ -190,7 +208,7 @@ func (r *step7Rig) runIn(tmp, staged, expected string, args ...string) (int, str
 	r.t.Helper()
 	cmd := exec.Command(r.bash, append([]string{"-s", "--", staged, expected}, args...)...)
 	cmd.Dir = r.t.TempDir()
-	cmd.Env = []string{"PATH=" + r.bin + ":/usr/bin:/bin", "TMPDIR=" + tmp, "INSTALL_LOG=" + r.installLog, "LC_ALL=C"}
+	cmd.Env = []string{"PATH=" + strings.Join(append([]string{r.bin}, step7SystemPath...), ":"), "TMPDIR=" + tmp, "INSTALL_LOG=" + r.installLog, "LC_ALL=C"}
 	cmd.Stdin = strings.NewReader(r.program)
 	var stdout, stderr strings.Builder
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
