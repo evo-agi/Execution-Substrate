@@ -413,13 +413,16 @@ func TestArtifactRegistrationRejectsReferencedBlobIntegrityFailureAndKeepsArtifa
 }
 
 // The not-JSON blob answers of registration (check 06 of PR #98, O06-2): a
-// referenced manifest stored intact that is not JSON, and a discovery or
-// descriptor document that is JSON of the wrong shape. Each is a 409 about
-// the blob, never the already-registered answer, which AGS reads as the
-// only registration 409 about the artifact itself.
+// referenced manifest stored intact that is not JSON, a discovery or
+// descriptor document that is JSON of the wrong shape, and evidence that
+// json.Valid accepts but that does not decode (a number out of float64
+// range; delta check 07, F07-1). Each is a 409 about the blob, never the
+// already-registered answer, which AGS reads as the only registration 409
+// about the artifact itself.
 func TestArtifactRegistrationRejectsReferencedBlobThatIsNotJSONAndKeepsArtifactHidden(t *testing.T) {
 	notJSON := []byte("manifest bytes that are not JSON")
 	wrongShape := []byte(`["JSON", "of", "the", "wrong", "shape"]`)
+	undecodable := []byte(`{"claims":{"a":1e400}}`)
 	for _, tc := range []struct {
 		name string
 		// mutate stores the bad blob and returns the request and the digest
@@ -444,6 +447,25 @@ func TestArtifactRegistrationRejectsReferencedBlobThatIsNotJSONAndKeepsArtifactH
 				request := artifactRegisterRequestFromSeeded(state)
 				request.DescriptorDigest = descriptorDigest
 				return request, manifestDigest
+			},
+		},
+		{
+			name: "evidence that is valid JSON but does not decode",
+			mutate: func(t *testing.T, state seededStorage) (artifactRegisterRequest, string) {
+				evidenceDigest := store.DigestBytes(undecodable)
+				writeBlobAtDigest(t, state.RootDir, evidenceDigest, undecodable)
+				var descriptor map[string]any
+				if err := json.Unmarshal(state.DescriptorJSON, &descriptor); err != nil {
+					t.Fatalf("decode descriptor json: %v", err)
+				}
+				pkg := descriptor["package"].(map[string]any)
+				pkg["evidence"].(map[string]any)["digest"] = evidenceDigest
+				descriptorJSON := mustMarshalJSON(t, descriptor)
+				descriptorDigest := store.DigestBytes(descriptorJSON)
+				writeBlobAtDigest(t, state.RootDir, descriptorDigest, descriptorJSON)
+				request := artifactRegisterRequestFromSeeded(state)
+				request.DescriptorDigest = descriptorDigest
+				return request, evidenceDigest
 			},
 		},
 		{
