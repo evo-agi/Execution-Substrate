@@ -199,16 +199,17 @@ func (r *step7Rig) fakeCommand(code string) (string, string) {
 
 func (r *step7Rig) run(staged, expected string, args ...string) (int, string, string) {
 	r.t.Helper()
-	return r.runIn(r.tmp, staged, expected, args...)
+	return r.runWith(nil, staged, expected, args...)
 }
 
-// runIn runs the program with TMPDIR set to tmp, and checks that it leaves
-// tmp as it found it: empty, or missing.
-func (r *step7Rig) runIn(tmp, staged, expected string, args ...string) (int, string, string) {
+// runWith runs the program with the stand-in folders first in PATH, ahead
+// of the rig's own, and checks that it leaves TMPDIR empty.
+func (r *step7Rig) runWith(standIns []string, staged, expected string, args ...string) (int, string, string) {
 	r.t.Helper()
 	cmd := exec.Command(r.bash, append([]string{"-s", "--", staged, expected}, args...)...)
 	cmd.Dir = r.t.TempDir()
-	cmd.Env = []string{"PATH=" + strings.Join(append([]string{r.bin}, step7SystemPath...), ":"), "TMPDIR=" + tmp, "INSTALL_LOG=" + r.installLog, "LC_ALL=C"}
+	path := append(append(append([]string{}, standIns...), r.bin), step7SystemPath...)
+	cmd.Env = []string{"PATH=" + strings.Join(path, ":"), "TMPDIR=" + r.tmp, "INSTALL_LOG=" + r.installLog, "LC_ALL=C"}
 	cmd.Stdin = strings.NewReader(r.program)
 	var stdout, stderr strings.Builder
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -222,10 +223,7 @@ func (r *step7Rig) runIn(tmp, staged, expected string, args ...string) (int, str
 		code = exitErr.ExitCode()
 	}
 	// The program removes its folder on every path.
-	left, err := os.ReadDir(tmp)
-	if os.IsNotExist(err) && tmp != r.tmp {
-		return code, stdout.String(), stderr.String()
-	}
+	left, err := os.ReadDir(r.tmp)
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -284,27 +282,27 @@ func TestRevokeRunbookStep7RunsOnlyARootCopyWithTheMacSHA256(t *testing.T) {
 
 	staged, sum := r.fakeCommand("0")
 	other := sha256.Sum256([]byte("another build"))
-	missingTmp := filepath.Join(t.TempDir(), "missing")
+	// A mktemp that fails, as the box's would when /tmp is full or read-only.
+	// (A missing TMPDIR does not make it fail everywhere: macOS's mktemp then
+	// uses the user's own temporary folder.)
+	failingMktemp := t.TempDir()
+	writeExecutable(t, filepath.Join(failingMktemp, "mktemp"), "#!/bin/sh\necho 'mktemp: stand-in failure' >&2\nexit 1\n")
 	for _, tc := range []struct {
 		name, staged, expected, reason string
-		tmp                            string
+		standIns                       []string
 	}{
-		{name: "mktemp fails", staged: staged, expected: sum, reason: "not run: mktemp failed", tmp: missingTmp},
-		{"another SHA-256", staged, hex.EncodeToString(other[:]), "not run: the installed copy's SHA-256 is not EXPECTED_SHA256", ""},
-		{"its last hex character changed", staged, sum[:63] + otherHexCharacter(sum[63]), "not run: the installed copy's SHA-256 is not EXPECTED_SHA256", ""},
-		{"EXPECTED_SHA256 empty", staged, "", "not run: the installed copy's SHA-256 is not EXPECTED_SHA256", ""},
-		{"the placeholder left in", staged, "<the SHA-256 that shasum printed on the Mac>", "not run: the installed copy's SHA-256 is not EXPECTED_SHA256", ""},
-		{"no staged file", filepath.Join(t.TempDir(), "revocationcarryover"), sum, "not run: the staged file could not be installed", ""},
+		{"mktemp fails", staged, sum, "not run: mktemp failed", []string{failingMktemp}},
+		{"another SHA-256", staged, hex.EncodeToString(other[:]), "not run: the installed copy's SHA-256 is not EXPECTED_SHA256", nil},
+		{"its last hex character changed", staged, sum[:63] + otherHexCharacter(sum[63]), "not run: the installed copy's SHA-256 is not EXPECTED_SHA256", nil},
+		{"EXPECTED_SHA256 empty", staged, "", "not run: the installed copy's SHA-256 is not EXPECTED_SHA256", nil},
+		{"the placeholder left in", staged, "<the SHA-256 that shasum printed on the Mac>", "not run: the installed copy's SHA-256 is not EXPECTED_SHA256", nil},
+		{"no staged file", filepath.Join(t.TempDir(), "revocationcarryover"), sum, "not run: the staged file could not be installed", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := os.Truncate(r.installLog, 0); err != nil && !os.IsNotExist(err) {
 				t.Fatal(err)
 			}
-			tmp := r.tmp
-			if tc.tmp != "" {
-				tmp = tc.tmp
-			}
-			code, stdout, stderr := r.runIn(tmp, tc.staged, tc.expected)
+			code, stdout, stderr := r.runWith(tc.standIns, tc.staged, tc.expected)
 			if code != 3 {
 				t.Errorf("exit status %d, want 3\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 			}
@@ -312,12 +310,9 @@ func TestRevokeRunbookStep7RunsOnlyARootCopyWithTheMacSHA256(t *testing.T) {
 				t.Errorf("the command ran:\n%s", stdout)
 			}
 			requireLines(t, stderr, tc.reason)
-			if tc.tmp != "" {
+			if tc.standIns != nil {
 				if log, err := os.ReadFile(r.installLog); err == nil && len(log) != 0 {
 					t.Errorf("install ran after mktemp failed: %s", log)
-				}
-				if _, err := os.Stat(tc.tmp); !os.IsNotExist(err) {
-					t.Errorf("TMPDIR %s exists after the run: %v", tc.tmp, err)
 				}
 			}
 		})
