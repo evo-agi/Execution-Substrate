@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
 )
 
 // runOperatorFailuresFunction sources scripts/internal/operator_failures.sh
@@ -80,7 +82,12 @@ func TestAdmissionPolicyRefusalNamesTheHostOwnersGrantAndItsDiagnostics(t *testi
 		// PR #98, F98-2), es/admission/workload_grants.go.
 		"the artifact's publisher, your ES caller, the signer key ID, the artifact type and the runtime profile, and grant an egress lane",
 		"Only the host owner can add or change one",
-		"without network access",
+		// Red-team of PR #98, RT98-1: a republish without network access
+		// under the same intent digest conflicts, and the registered
+		// artifact is the refused one, so the advice names the way out.
+		"publish the artifact again without network access under a new intent digest and run that one",
+		"under the same intent digest that publish is refused with artifact_fact_conflict",
+		"the artifact ES just refused",
 		"Run scripts/70_diagnostics.sh --category policy to collect the bounded diagnostics bundle.",
 		"Governed Execution ES System Bring-Up.md",
 	} {
@@ -92,6 +99,25 @@ func TestAdmissionPolicyRefusalNamesTheHostOwnersGrantAndItsDiagnostics(t *testi
 		if strings.Contains(next, wrong) {
 			t.Errorf("next step for a policy refusal must not say %q: %s", wrong, next)
 		}
+	}
+	requireRunbookAdvice(t,
+		"otherwise publish the artifact again without network access under a new intent digest, and run that one: under the same intent digest that publish is refused with `artifact_fact_conflict`",
+		"otherwise publish and run the artifact without network access")
+}
+
+// requireRunbookAdvice checks that the Bring-Up runbook gives the advice
+// the helper gives, and no longer the advice it replaced (RT98-1).
+func requireRunbookAdvice(t *testing.T, want, replaced string) {
+	t.Helper()
+	runbook, err := os.ReadFile(repoPath(".runbooks/system/Governed Execution ES System Bring-Up.md"))
+	if err != nil {
+		t.Fatalf("read runbook: %v", err)
+	}
+	if !strings.Contains(string(runbook), want) {
+		t.Errorf("Bring-Up runbook lacks %q", want)
+	}
+	if strings.Contains(string(runbook), replaced) {
+		t.Errorf("Bring-Up runbook still says %q", replaced)
 	}
 }
 
@@ -106,11 +132,46 @@ func TestInputNextStepSaysARegistryConflictIsRefusedAgain(t *testing.T) {
 	for _, want := range []string{
 		"Check request JSON, env vars, readable file paths, and run_id values before retrying publish.",
 		"For artifact_fact_conflict, retrying unchanged is refused again",
-		"change the payload, the artifact type or the intent digest, or use the artifact already registered",
+		// Red-team of PR #98, RT98-1: the registered artifact may be the one
+		// ES refused, or another publisher's, so it is no equal choice.
+		"Publish under a new intent digest, or change the payload or the artifact type.",
+		"Use the artifact already registered only if you published it yourself and its signed claims are the ones you need; if ES refused it, publish under a new intent digest.",
 	} {
 		if !strings.Contains(next, want) {
 			t.Errorf("next step lacks %q: %s", want, next)
 		}
+	}
+	if strings.Contains(next, "or use the artifact already registered") {
+		t.Errorf("next step offers the registered artifact as an equal choice: %s", next)
+	}
+	requireRunbookAdvice(t,
+		"publish under a new intent digest, or change the payload or the artifact type. Use the artifact already registered only if you published it yourself and its signed claims are the ones you need; if ES refused it, publish under a new intent digest.",
+		"or use the artifact already registered")
+}
+
+// The conflict advice says another publisher's publication also holds the
+// digest, which is true only while the artifact digest leaves the publisher
+// out (claims schema v1). F1 adds the publisher (claims schema v2); then
+// this test fails until the advice drops that clause (red-team of PR #98,
+// RT98-1: nothing else ties the text to F1 landing).
+func TestConflictAdviceNamesAnotherPublisherOnlyWhileTheDigestLeavesThePublisherOut(t *testing.T) {
+	next, err := runOperatorFailuresFunction(t, "operator_next_step_for_category", inputCategory, "publish")
+	if err != nil {
+		t.Fatalf("next step: %v %s", err, next)
+	}
+	runbook, err := os.ReadFile(repoPath(".runbooks/system/Governed Execution ES System Bring-Up.md"))
+	if err != nil {
+		t.Fatalf("read runbook: %v", err)
+	}
+	const clause = "the digest comes from the payload, the artifact type and the intent digest only, so an earlier publication of the same three holds it, yours or another publisher's"
+	if evidencev1.Version != "v1" {
+		t.Fatalf("claims schema %s: the artifact digest now names the publisher (F1), so drop %q from the artifact_fact_conflict advice in scripts/internal/operator_failures.sh and the Bring-Up runbook's input row, then update this test", evidencev1.Version, clause)
+	}
+	if !strings.Contains(next, clause) {
+		t.Errorf("conflict advice lacks %q: %s", clause, next)
+	}
+	if !strings.Contains(string(runbook), clause) {
+		t.Errorf("Bring-Up runbook's input row lacks %q", clause)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"execution-substrate/es/admission"
 	esconfig "execution-substrate/es/config"
 )
 
@@ -278,5 +279,173 @@ func TestDiagnosticsPolicyBundleCollectsTheESLog(t *testing.T) {
 		if !strings.Contains(summary, want) {
 			t.Fatalf("expected %q in the policy bundle summary, got %s", want, summary)
 		}
+	}
+}
+
+// Red-team of PR #98, RT98-1, the box run 59/60 sequence for one publisher
+// that has no workload grant: its network run is refused (403), a republish
+// without network access under the same intent digest conflicts (409), and
+// the artifact already registered is the refused one (403 again). Through
+// the real helpers, the advice at each step names the way out, a publish
+// under a new intent digest, and that way works (publish and prepare
+// succeed). ES's log for the refusal shows only a status class.
+func TestNetworkRefusalThenConflictAdviceLeadsToANewIntentDigest(t *testing.T) {
+	capture := startLogCapture(t)
+	// The grants name ".../operator/local" byte for byte, so the allowed
+	// caller operator/local/ungranted matches no grant.
+	const caller = "operator/local/ungranted"
+	stack := startSubmitStackWithOptionsWithoutNomad(t, submitStackOptions{
+		allowedAGSCallerPrefixes:       []string{"operator/local"},
+		allowedExecutionCallerPrefixes: []string{"operator/local"},
+	})
+
+	repoRoot := executionPlatformRepoRoot(t)
+	certPath, keyPath := writeLeafCertificateFiles(
+		t,
+		t.TempDir(),
+		"ungranted-caller",
+		stack.fixture.runtimeCA,
+		stack.fixture.runtimeCAKey,
+		"ungranted-caller-client",
+		[]*url.URL{mustSPIFFEURL(t, "spiffe://execution.internal/"+caller)},
+	)
+	agsHost, agsPort, err := net.SplitHostPort(stack.ags.Addr())
+	if err != nil {
+		t.Fatalf("split ags addr: %v", err)
+	}
+	esHost, esPort, err := net.SplitHostPort(stack.es.Addr())
+	if err != nil {
+		t.Fatalf("split es addr: %v", err)
+	}
+	payload := base64.StdEncoding.EncodeToString(buildArchiveFromScript(t, "#!/bin/sh\necho network refusal then conflict\n"))
+	run := func(script string, env ...string) (string, error) {
+		cmd := exec.Command(filepath.Join(repoRoot, "scripts", script))
+		cmd.Dir = repoRoot
+		cmd.Env = append(append(os.Environ(),
+			"CA_CERT="+stack.fixture.runtimeCAPath,
+			"OPERATOR_CERT="+certPath,
+			"OPERATOR_KEY="+keyPath,
+		), env...)
+		output, err := cmd.CombinedOutput()
+		return string(output), err
+	}
+	publish := func(intentDigest string, networkAccess bool) (string, error) {
+		publishJSONPath := writeBytesFile(t, t.TempDir(), "publish.json", mustMarshalJSON(t, map[string]any{
+			"artifact_payload_b64": payload,
+			"artifact":             map[string]any{"artifact_type": "static-script", "intent_digest": intentDigest},
+			"publication": map[string]any{
+				"policy_decisions": []map[string]any{{"rule": "allow", "result": "applied"}},
+				"build_log_digest": labeledDigest("e1"),
+			},
+			"admission": map[string]any{
+				"runtime":    map[string]any{"environment_variables": []string{"APP_MODE"}, "required_capabilities": []string{}},
+				"access":     map[string]any{"network_access": networkAccess},
+				"derivation": map[string]any{"derivation_spec_digest": stack.derivationSpecDigest, "output_id": stack.outputID},
+				"workload":   map[string]any{"target_platform": "docker"},
+			},
+		}))
+		return run("20_publish.sh",
+			"AGS_URL=https://"+stack.fixture.agsServerName+":"+agsPort,
+			"AGS_RESOLVE="+stack.fixture.agsServerName+":"+agsPort+":"+agsHost,
+			"PUBLISH_JSON="+publishJSONPath,
+		)
+	}
+	prepare := func(artifactDigest string) (string, error) {
+		prepareJSONPath := writeBytesFile(t, t.TempDir(), "prepare.json", mustMarshalJSON(t, admission.PrepareRequest{
+			SchemaVersion: "v1",
+			Invocation: admission.ArtifactInvocation{
+				SchemaVersion:        "v1",
+				ArtifactDigest:       artifactDigest,
+				DerivationSpecDigest: stack.derivationSpecDigest,
+				OutputID:             stack.outputID,
+				Env:                  map[string]string{"APP_MODE": "test"},
+			},
+			Mode: admission.ExecutionModeAsync,
+		}))
+		return run("30_prepare.sh",
+			"ES_URL=https://"+stack.fixture.esServerName+":"+esPort,
+			"ES_RESOLVE="+stack.fixture.esServerName+":"+esPort+":"+esHost,
+			"PREPARE_JSON="+prepareJSONPath,
+		)
+	}
+	artifactDigestIn := func(output string) string {
+		for _, line := range strings.Split(output, "\n") {
+			if value, ok := strings.CutPrefix(line, "ARTIFACT_DIGEST="); ok {
+				return strings.TrimSpace(value)
+			}
+		}
+		t.Fatalf("publish printed no artifact digest: %s", output)
+		return ""
+	}
+	requireAll := func(step, output string, wants []string) {
+		t.Helper()
+		for _, want := range wants {
+			if !strings.Contains(output, want) {
+				t.Fatalf("%s: expected %q, got %s", step, want, output)
+			}
+		}
+	}
+	refusalAdvice := []string{
+		"failure category: admission policy refusal",
+		"http status: 403",
+		"service code: network_access_not_granted",
+		"publish the artifact again without network access under a new intent digest and run that one",
+		"under the same intent digest that publish is refused with artifact_fact_conflict",
+	}
+
+	// Step 1: the networked artifact publishes, and its run is refused.
+	first, err := publish(stack.intentDigest, true)
+	if err != nil {
+		t.Fatalf("networked publish: %v output=%s", err, first)
+	}
+	refused := artifactDigestIn(first)
+	capture.Reset()
+	step1, err := prepare(refused)
+	if err == nil {
+		t.Fatalf("step 1: expected the network run to be refused, output=%s", step1)
+	}
+	requireAll("step 1", step1, refusalAdvice)
+	events := capture.Events(t)
+	if event := requireEvent(t, events, "inbound_request_complete", "execution", "", "POST /v1/executions:prepare"); event.Status != "client_error" {
+		t.Fatalf("expected es.log to show client_error for the refused prepare, got %+v", event)
+	}
+	if logged := capture.buffer.String(); strings.Contains(logged, "network_access_not_granted") {
+		t.Fatalf("es.log must not carry the reason code: %s", logged)
+	}
+
+	// Step 2: the same payload, type and intent without network access
+	// conflicts, and the advice does not offer the registered artifact as
+	// an equal choice.
+	step2, err := publish(stack.intentDigest, false)
+	if err == nil {
+		t.Fatalf("step 2: expected a conflict, output=%s", step2)
+	}
+	requireAll("step 2", step2, []string{
+		"http status: 409",
+		"service code: artifact_fact_conflict",
+		"Publish under a new intent digest, or change the payload or the artifact type.",
+		"if ES refused it, publish under a new intent digest",
+	})
+	if strings.Contains(step2, "or use the artifact already registered") {
+		t.Fatalf("step 2: the advice offers the refused artifact as an equal choice: %s", step2)
+	}
+
+	// Step 3: the artifact already registered is the refused one.
+	step3, err := prepare(refused)
+	if err == nil {
+		t.Fatalf("step 3: expected the registered artifact to be refused again, output=%s", step3)
+	}
+	requireAll("step 3", step3, refusalAdvice)
+
+	// The way out the advice names: a new intent digest publishes a new
+	// artifact without network access, and its run is admitted.
+	again, err := publish(labeledDigest("a9"), false)
+	if err != nil {
+		t.Fatalf("publish under a new intent digest: %v output=%s", err, again)
+	}
+	if fresh := artifactDigestIn(again); fresh == refused {
+		t.Fatalf("a new intent digest must give a new artifact digest, got %s again", fresh)
+	} else if admitted, err := prepare(fresh); err != nil {
+		t.Fatalf("prepare of the new artifact: %v output=%s", err, admitted)
 	}
 }
