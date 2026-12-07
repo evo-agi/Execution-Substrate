@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -1092,6 +1093,23 @@ func TestHealthCheckScriptRejectsNomadNodeWithoutHostNetwork(t *testing.T) {
 	}
 }
 
+// bringupMatrixCategories are the failure classes of the Bring-Up runbook's
+// troubleshooting matrix ("What do the failures mean?"), in table order.
+var bringupMatrixCategories = []string{
+	"caller authorization / credential failure",
+	"trust / evidence / admission failure",
+	"runtime-config reference or blob failure",
+	"service health / readiness failure",
+	"substrate failure (Docker / Nomad / runtime availability)",
+	"execution outcome after successful submit",
+	"operator misuse / invalid input",
+	"admission policy refusal",
+}
+
+// The helpers still print this label for the execution category; the
+// runbook names it as an accepted alias of the execution row.
+const bringupLegacyExecutionCategory = "execution failure after successful submit"
+
 func TestBringupRunbookTroubleshootingMatrixListsCurrentFailureCategories(t *testing.T) {
 	repoRoot := executionPlatformRepoRoot(t)
 	runbookPath := filepath.Join(repoRoot, ".runbooks", "system", "Governed Execution ES System Bring-Up.md")
@@ -1105,14 +1123,6 @@ func TestBringupRunbookTroubleshootingMatrixListsCurrentFailureCategories(t *tes
 	requiredSnippets := []string{
 		"## What do the failures mean?",
 		"This is the operator troubleshooting matrix that the operator-facing scripts point to.",
-		"caller authorization / credential failure",
-		"trust / evidence / admission failure",
-		"runtime-config reference or blob failure",
-		"service health / readiness failure",
-		"substrate failure (Docker / Nomad / runtime availability)",
-		"execution failure after successful submit",
-		"operator misuse / invalid input",
-		"admission policy refusal",
 		"scripts/01_bringup.sh check",
 		"ars.log",
 		"egs.log",
@@ -1133,6 +1143,90 @@ func TestBringupRunbookTroubleshootingMatrixListsCurrentFailureCategories(t *tes
 			t.Fatalf("expected %q in troubleshooting matrix, got %s", snippet, text)
 		}
 	}
+
+	// Check 06 of PR #98, F06-1: a category label anywhere in the file
+	// (History, Notes) must not stand in for a missing matrix row, so the
+	// categories are read from the matrix's own rows: one row per category,
+	// in order, and no other row.
+	rows := bringupMatrixRowCategories(t, text)
+	if strings.Join(rows, "\n") != strings.Join(bringupMatrixCategories, "\n") {
+		t.Fatalf("troubleshooting matrix rows are\n  %s\nwant\n  %s", strings.Join(rows, "\n  "), strings.Join(bringupMatrixCategories, "\n  "))
+	}
+
+	// Every label the helpers print names a matrix row, except the legacy
+	// execution label, which the runbook names as the execution row's alias.
+	alias := "The legacy surfaced label `" + bringupLegacyExecutionCategory + "` remains an accepted alias for the execution category."
+	if !strings.Contains(strings.Join(strings.Fields(text), " "), alias) {
+		t.Fatalf("runbook no longer names %q as the execution row's alias", bringupLegacyExecutionCategory)
+	}
+	isRow := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		isRow[row] = true
+	}
+	for function, label := range operatorCategoryLabels(t, repoRoot) {
+		if !isRow[label] && label != bringupLegacyExecutionCategory {
+			t.Errorf("%s prints %q, which names no troubleshooting matrix row", function, label)
+		}
+	}
+}
+
+// bringupMatrixRowCategories returns the first cell of each body row of the
+// troubleshooting matrix: the table that starts at its "| Failure class |"
+// header row and ends at its first line that is not a table row.
+func bringupMatrixRowCategories(t *testing.T, text string) []string {
+	t.Helper()
+	const header = "| Failure class | Usually means |"
+	if count := strings.Count(text, header); count != 1 {
+		t.Fatalf("expected one troubleshooting matrix header %q, found %d", header, count)
+	}
+	lines := strings.Split(text[strings.Index(text, header):], "\n")
+	if len(lines) < 2 || !strings.HasPrefix(lines[1], "| --- |") {
+		t.Fatalf("troubleshooting matrix header is not followed by its separator row")
+	}
+	var categories []string
+	for _, line := range lines[2:] {
+		if !strings.HasPrefix(line, "| ") {
+			break
+		}
+		cell, _, found := strings.Cut(strings.TrimPrefix(line, "| "), " |")
+		if !found {
+			t.Fatalf("troubleshooting matrix row has no first cell: %q", line)
+		}
+		categories = append(categories, cell)
+	}
+	return categories
+}
+
+// operatorCategoryLabels reads the category labels the helpers print, from
+// the label functions of scripts/internal/operator_failures.sh. It fails when
+// the set of label functions changes, so a new category also needs a row.
+func operatorCategoryLabels(t *testing.T, repoRoot string) map[string]string {
+	t.Helper()
+	body, err := os.ReadFile(filepath.Join(repoRoot, "scripts", "internal", "operator_failures.sh"))
+	if err != nil {
+		t.Fatalf("read operator_failures.sh: %v", err)
+	}
+	labelFunction := regexp.MustCompile(`(?m)^(operator_category_[a-z_]+)\(\) \{\n  printf '%s\\n' "([^"]+)"\n\}$`)
+	labels := map[string]string{}
+	var functions []string
+	for _, match := range labelFunction.FindAllStringSubmatch(string(body), -1) {
+		labels[match[1]] = match[2]
+		functions = append(functions, match[1])
+	}
+	want := []string{
+		"operator_category_auth",
+		"operator_category_trust",
+		"operator_category_runtime_config",
+		"operator_category_readiness",
+		"operator_category_substrate",
+		"operator_category_execution",
+		"operator_category_input",
+		"operator_category_policy",
+	}
+	if strings.Join(functions, " ") != strings.Join(want, " ") {
+		t.Fatalf("operator_failures.sh label functions are %v, want %v", functions, want)
+	}
+	return labels
 }
 
 func TestLinuxSetupScriptDocumentsSupportedProfileGuardrails(t *testing.T) {

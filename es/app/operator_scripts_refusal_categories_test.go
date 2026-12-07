@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"net"
 	"net/url"
 	"os"
@@ -99,6 +100,7 @@ func TestPrepareScriptCategorizesANetworkRefusalAsAnAdmissionPolicyRefusal(t *te
 // and ARS, a second publication of the same payload, type and intent with
 // other evidence now comes back as a conflict that names the artifact.
 func TestPublishScriptReportsARegistryConflictAsAnArtifactConflict(t *testing.T) {
+	capture := startLogCapture(t)
 	stack := startSubmitStackWithoutNomad(t)
 
 	repoRoot := executionPlatformRepoRoot(t)
@@ -170,6 +172,7 @@ func TestPublishScriptReportsARegistryConflictAsAnArtifactConflict(t *testing.T)
 		t.Fatalf("the same publication again: %v output=%s", err, again)
 	}
 	// Other evidence for the same payload, type and intent conflicts.
+	capture.Reset()
 	second, err := publish(labeledDigest("e2"))
 	if err == nil {
 		t.Fatalf("expected the second publication to fail, output=%s", second)
@@ -187,6 +190,45 @@ func TestPublishScriptReportsARegistryConflictAsAnArtifactConflict(t *testing.T)
 	for _, wrong := range []string{"artifact_registry_unavailable", "service health / readiness failure", "01_bringup.sh check"} {
 		if strings.Contains(second, wrong) {
 			t.Fatalf("a registry conflict must not read as %q: %s", wrong, second)
+		}
+	}
+
+	// What the Bring-Up runbook's input row says ags.log shows for the
+	// conflict (check 06 of PR #98, N06-1): a client_error line for the
+	// publish and for its registry call, and never the status code or the
+	// service code, which only the helper prints.
+	events := capture.Events(t)
+	for _, want := range []struct{ event, dependency, route string }{
+		{"inbound_request_complete", "", "POST /v1/artifacts:publish"},
+		{"outbound_dependency_complete", "artifact-registry", "POST /v1/artifacts:register"},
+	} {
+		if event := requireEvent(t, events, want.event, "artifact-governance", want.dependency, want.route); event.Status != "client_error" {
+			t.Fatalf("expected ags.log to show client_error for %s, got %+v", want.route, event)
+		}
+	}
+	// Every logged event holds only the bounded fields, and its status is a
+	// class; a raw "409" match is not used, since IDs are random hex.
+	bounded := map[string]bool{"event": true, "trace_id": true, "request_id": true, "service": true, "route": true, "dependency": true, "status": true, "duration": true}
+	classes := map[string]bool{"success": true, "client_error": true, "server_error": true, "timeout": true, "dependency_failure": true}
+	for _, line := range strings.Split(capture.buffer.String(), "\n") {
+		if strings.Contains(line, "artifact_fact_conflict") {
+			t.Fatalf("the service logs must not carry the service code, got %q", line)
+		}
+		if !strings.HasPrefix(strings.TrimSpace(line), "{") {
+			continue
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(line), &fields); err != nil {
+			t.Fatalf("decode log line %q: %v", line, err)
+		}
+		for key := range fields {
+			if !bounded[key] {
+				t.Fatalf("log line has field %q beyond the bounded event fields: %q", key, line)
+			}
+		}
+		var status string
+		if err := json.Unmarshal(fields["status"], &status); err != nil || !classes[status] {
+			t.Fatalf("log line status is not a status class: %q", line)
 		}
 	}
 }

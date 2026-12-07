@@ -412,6 +412,97 @@ func TestArtifactRegistrationRejectsReferencedBlobIntegrityFailureAndKeepsArtifa
 	}
 }
 
+// The not-JSON blob answers of registration (check 06 of PR #98, O06-2): a
+// referenced manifest stored intact that is not JSON, and a discovery or
+// descriptor document that is JSON of the wrong shape. Each is a 409 about
+// the blob, never the already-registered answer, which AGS reads as the
+// only registration 409 about the artifact itself.
+func TestArtifactRegistrationRejectsReferencedBlobThatIsNotJSONAndKeepsArtifactHidden(t *testing.T) {
+	notJSON := []byte("manifest bytes that are not JSON")
+	wrongShape := []byte(`["JSON", "of", "the", "wrong", "shape"]`)
+	for _, tc := range []struct {
+		name string
+		// mutate stores the bad blob and returns the request and the digest
+		// the answer names.
+		mutate func(t *testing.T, state seededStorage) (artifactRegisterRequest, string)
+	}{
+		{
+			name: "manifest that is not JSON",
+			mutate: func(t *testing.T, state seededStorage) (artifactRegisterRequest, string) {
+				manifestDigest := store.DigestBytes(notJSON)
+				writeBlobAtDigest(t, state.RootDir, manifestDigest, notJSON)
+				var descriptor map[string]any
+				if err := json.Unmarshal(state.DescriptorJSON, &descriptor); err != nil {
+					t.Fatalf("decode descriptor json: %v", err)
+				}
+				pkg := descriptor["package"].(map[string]any)
+				supporting := pkg["supporting"].([]any)
+				supporting[0].(map[string]any)["digest"] = manifestDigest
+				descriptorJSON := mustMarshalJSON(t, descriptor)
+				descriptorDigest := store.DigestBytes(descriptorJSON)
+				writeBlobAtDigest(t, state.RootDir, descriptorDigest, descriptorJSON)
+				request := artifactRegisterRequestFromSeeded(state)
+				request.DescriptorDigest = descriptorDigest
+				return request, manifestDigest
+			},
+		},
+		{
+			name: "discovery of the wrong shape",
+			mutate: func(t *testing.T, state seededStorage) (artifactRegisterRequest, string) {
+				digest := store.DigestBytes(wrongShape)
+				writeBlobAtDigest(t, state.RootDir, digest, wrongShape)
+				request := artifactRegisterRequestFromSeeded(state)
+				request.DiscoveryDigest = digest
+				return request, digest
+			},
+		},
+		{
+			name: "descriptor of the wrong shape",
+			mutate: func(t *testing.T, state seededStorage) (artifactRegisterRequest, string) {
+				digest := store.DigestBytes(wrongShape)
+				writeBlobAtDigest(t, state.RootDir, digest, wrongShape)
+				request := artifactRegisterRequestFromSeeded(state)
+				request.DescriptorDigest = digest
+				return request, digest
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newTLSFixture(t)
+			state := seedUnregisteredStorageFixture(t)
+			request, badDigest := tc.mutate(t, state)
+			service, seeded := startTestApp(t, fixture, state)
+
+			response := doJSONRequest(t, service.Addr(), http.MethodPost, "/v1/artifacts:register", request, fixture.clientTLSConfig(t, "service/artifact-governance"))
+			defer response.Body.Close()
+
+			if response.StatusCode != http.StatusConflict {
+				t.Fatalf("expected 409, got %d", response.StatusCode)
+			}
+
+			var payload struct {
+				Error  string `json:"error"`
+				Digest string `json:"digest"`
+			}
+			if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if payload.Error != "referenced blob is not valid JSON" || payload.Digest != badDigest {
+				t.Fatalf("unexpected payload: %+v", payload)
+			}
+			if payload.Error == arscontract.ArtifactAlreadyRegisteredError {
+				t.Fatalf("a blob answer must not read as already registered: %+v", payload)
+			}
+
+			readResponse := doRequest(t, service.Addr(), http.MethodGet, "/v1/artifacts/"+seeded.ArtifactDigest+"/discovery", fixture.clientTLSConfig(t, "service/execution"))
+			defer readResponse.Body.Close()
+			if readResponse.StatusCode != http.StatusNotFound {
+				t.Fatalf("expected 404, got %d", readResponse.StatusCode)
+			}
+		})
+	}
+}
+
 func TestArtifactRegistrationIsIdempotentForSameTuple(t *testing.T) {
 	fixture := newTLSFixture(t)
 	service, seeded := startTestApp(t, fixture, seedUnregisteredStorageFixture(t))
