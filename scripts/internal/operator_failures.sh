@@ -32,6 +32,10 @@ operator_category_input() {
   printf '%s\n' "operator misuse / invalid input"
 }
 
+operator_category_policy() {
+  printf '%s\n' "admission policy refusal"
+}
+
 operator_normalize_category() {
   local raw=$1
   local normalized
@@ -59,6 +63,9 @@ operator_normalize_category() {
       ;;
     input|invalid-input|invalid_input|misuse|"operator misuse / invalid input")
       operator_category_input
+      ;;
+    policy|admission-policy|admission_policy|"admission policy refusal")
+      operator_category_policy
       ;;
     *)
       return 1
@@ -92,6 +99,9 @@ operator_category_key() {
       ;;
     "$(operator_category_input)")
       printf '%s\n' "input"
+      ;;
+    "$(operator_category_policy)")
+      printf '%s\n' "policy"
       ;;
     *)
       return 1
@@ -153,7 +163,10 @@ operator_next_step_for_category() {
       printf '%s\n' "Inspect lifecycle status/logs for the run. Every post-claim outcome retains host staging under execution.staging_root_dir/<run_id>, including successful, failed, canceled, lost, and ambiguous outcomes. ${diagnostics} ${reference}"
       ;;
     "$(operator_category_input)")
-      printf '%s\n' "Check request JSON, env vars, readable file paths, and run_id values before retrying ${phase}. ${diagnostics} ${reference}"
+      printf '%s\n' "Check request JSON, env vars, readable file paths, and run_id values before retrying ${phase}. For artifact_fact_conflict, retrying unchanged is refused again: the artifact registry keeps the first registration of an artifact digest, and the digest comes from the payload, the artifact type and the intent digest only, so an earlier publication of the same three holds it, yours or another publisher's. Publish under a new intent digest, or change the payload or the artifact type. Use the artifact already registered only if you published it yourself and its signed claims are the ones you need; if ES refused it, publish under a new intent digest. ${diagnostics} ${reference}"
+      ;;
+    "$(operator_category_policy)")
+      printf '%s\n' "ES admission policy does not permit this run as requested, so retrying ${phase} unchanged is refused again. For network_access_not_granted, no workload grant in ES configuration (admission_policy.workload_grants) matches this run, or the one that matches grants no egress lane: a grant must name exactly the artifact's publisher, your ES caller, the signer key ID, the artifact type and the runtime profile, and grant an egress lane. Only the host owner can add or change one, so ask them, or publish the artifact again without network access under a new intent digest and run that one: under the same intent digest that publish is refused with artifact_fact_conflict, because the registry keeps the first registration, which is the artifact ES just refused. For a content denial, change the script or command. ${diagnostics} ${reference}"
       ;;
     *)
       printf '%s\n' "Inspect the response below and retry once the underlying issue is clear. ${diagnostics} ${reference}"
@@ -361,6 +374,9 @@ operator_category_for_http_failure() {
       ;;
     artifact_evidence_not_found|artifact_evidence_invalid|artifact_evidence_unavailable|signer_not_allowed|signer_revoked|artifact_revoked|payload_unavailable|mount_artifact_invalid)
       operator_category_trust
+      ;;
+    network_access_not_granted|workload_identity_not_granted|destructive_shell_command_denied|configured_static_script_content_denied)
+      operator_category_policy
       ;;
     workload_zone_vault_unavailable)
       operator_category_runtime_config

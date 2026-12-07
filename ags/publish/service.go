@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -193,7 +194,7 @@ func (s *Service) Publish(ctx context.Context, caller CallerIdentity, req Publis
 		DiscoveryDigest:  discoveryDigest,
 		DescriptorDigest: descriptorDigest,
 	}); err != nil {
-		return PublishResult{}, &Error{Status: http.StatusServiceUnavailable, Code: codeDependencyError, Message: err.Error()}
+		return PublishResult{}, registrationError(artifactDigest, err)
 	}
 
 	return PublishResult{
@@ -205,6 +206,30 @@ func (s *Service) Publish(ctx context.Context, caller CallerIdentity, req Publis
 		ManifestDigest:   manifestDigest,
 		PayloadDigest:    payloadDigest,
 	}, nil
+}
+
+// registrationError is the publish error for a registration the artifact
+// registry did not accept. Only the registry's answer that its index
+// already holds this artifact digest with a different discovery or
+// descriptor record (409, arscontract.ArtifactAlreadyRegisteredError, for
+// this digest) is a conflict about this artifact: it gets its own status and
+// code, and a retry or a readiness check cannot help. The registration
+// route's other 409 answers are about a referenced blob (missing, not
+// matching its digest, or not JSON), a storage failure like every other
+// failure, which keeps the dependency error.
+func registrationError(artifactDigest string, err error) *Error {
+	var refused *registryStatusError
+	if errors.As(err, &refused) && refused.alreadyRegistered(artifactDigest) {
+		return &Error{
+			Status: http.StatusConflict,
+			Code:   codeArtifactConflict,
+			Message: fmt.Sprintf(
+				"artifact %s is already registered with different evidence or manifest; the artifact registry keeps the first registration of an artifact digest, which is derived from the payload, the artifact type and the intent digest",
+				artifactDigest,
+			),
+		}
+	}
+	return &Error{Status: http.StatusServiceUnavailable, Code: codeDependencyError, Message: err.Error()}
 }
 
 func (s *Service) buildArtifactEvidence(
@@ -420,9 +445,40 @@ func (c *dependencyClient) registerArtifact(ctx context.Context, requestBody ars
 
 	if response.StatusCode != http.StatusCreated && response.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(response.Body)
-		return fmt.Errorf("register discovery %s: unexpected status %d body=%s", requestBody.DiscoveryDigest, response.StatusCode, strings.TrimSpace(string(body)))
+		return &registryStatusError{
+			operation: "register discovery " + requestBody.DiscoveryDigest,
+			status:    response.StatusCode,
+			body:      strings.TrimSpace(string(body)),
+		}
 	}
 	return nil
+}
+
+// registryStatusError is an artifact registry answer with an unexpected
+// HTTP status, as opposed to a request that never got an answer.
+type registryStatusError struct {
+	operation string
+	status    int
+	body      string
+}
+
+// alreadyRegistered reports whether the registry answered that its index
+// already holds artifactDigest with other digests: status 409 and a body
+// whose error is arscontract.ArtifactAlreadyRegisteredError and whose
+// artifact digest is artifactDigest.
+func (e *registryStatusError) alreadyRegistered(artifactDigest string) bool {
+	if e.status != http.StatusConflict {
+		return false
+	}
+	var answer arscontract.ArtifactErrorResponse
+	if err := json.Unmarshal([]byte(e.body), &answer); err != nil {
+		return false
+	}
+	return answer.Error == arscontract.ArtifactAlreadyRegisteredError && answer.ArtifactDigest == artifactDigest
+}
+
+func (e *registryStatusError) Error() string {
+	return fmt.Sprintf("%s: unexpected status %d body=%s", e.operation, e.status, e.body)
 }
 
 func (c *dependencyClient) get(ctx context.Context, path string) (*http.Response, error) {

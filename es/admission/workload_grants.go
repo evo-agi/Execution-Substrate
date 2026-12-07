@@ -13,8 +13,10 @@ import (
 
 // Workload grants are the owner's grants in ES deployment configuration
 // (admission_policy.workload_grants). A run that requests the network also
-// needs a grant that names its publisher, its caller and an egress lane: the
-// signed network request is the publisher's request, never the authority.
+// needs a grant that names exactly its publisher, its ES caller, the signer
+// key ID, the artifact type and the runtime profile, and grants an egress
+// lane: the signed network request is the publisher's request, never the
+// authority.
 // The contract is .docs/execution_lifecycle/contracts.md, section 5B.
 //
 // This file decides in grant terms only: a rule ID and an egress lane name.

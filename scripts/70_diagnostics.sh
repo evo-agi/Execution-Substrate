@@ -25,7 +25,7 @@ BUNDLE_JSON_PATH=""
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/70_diagnostics.sh --category <auth|trust|runtime-config|readiness|substrate|execution|input>
+  scripts/70_diagnostics.sh --category <auth|trust|runtime-config|readiness|substrate|execution|input|policy>
   scripts/70_diagnostics.sh --run-id <run_id>
   scripts/70_diagnostics.sh --category <...> --run-id <run_id>
 
@@ -473,6 +473,11 @@ collect_category_bundle() {
       summary_line "category_bundle=input"
       copy_bringup_log "ags"
       copy_bringup_log "es"
+      ;;
+    "$(operator_category_policy)")
+      summary_line "category_bundle=policy"
+      copy_bringup_log "es"
+      summary_line "note=ES workload grant rules live in ES configuration at admission_policy.workload_grants; only the host owner can add one."
       ;;
   esac
 }

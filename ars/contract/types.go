@@ -11,6 +11,14 @@ type ArtifactErrorResponse struct {
 	Digest         string `json:"digest,omitempty"`
 }
 
+// ArtifactAlreadyRegisteredError is the error value of ARS's 409 answer to
+// POST /v1/artifacts:register when its index already holds the artifact
+// digest with another discovery or descriptor record. It is the one 409 of
+// that route that is about the artifact itself: the route's other 409
+// answers are about a referenced blob (missing, not matching its digest, or
+// not JSON). ARS writes it and AGS reads it from this one definition.
+const ArtifactAlreadyRegisteredError = "artifact already registered with different digests"
+
 const (
 	ArtifactDiscoverySchemaVersion  = "v1"
 	ArtifactDescriptorSchemaVersion = "v1"
