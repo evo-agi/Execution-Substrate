@@ -65,10 +65,10 @@ func TestPrepareRefusesARecordOfTheRetiredClaimsSchemaV1(t *testing.T) {
 	if err == nil || err.Status != http.StatusForbidden || err.Code != codeArtifactEvidenceInvalid {
 		t.Fatalf("a schema v1 record must be refused as invalid evidence, got %+v", err)
 	}
-	for _, part := range []string{"retired claims schema v1", "does not name the publisher", "publish the artifact again", "new artifact digest"} {
-		if !strings.Contains(err.Message, part) {
-			t.Fatalf("the refusal of a schema v1 record must say %q: %q", part, err.Message)
-		}
+	// The text David approved (2026-12-07): what is wrong and the one thing
+	// to do next; the background is in .docs/system_overview/contracts.md.
+	if want := "artifact evidence uses retired claims schema v1: publish the artifact again and request it by its new artifact digest"; err.Message != want {
+		t.Fatalf("the refusal of a schema v1 record says %q, want %q", err.Message, want)
 	}
 
 	for _, version := range []string{"", "v3", "V1", " v1x"} {

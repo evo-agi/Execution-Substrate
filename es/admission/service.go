@@ -979,7 +979,7 @@ func (s *Service) prepareArtifactFromEvidenceRecord(trustModel egscontract.Runti
 			return preparedArtifact{}, &Error{
 				Status:  http.StatusForbidden,
 				Code:    codeArtifactEvidenceInvalid,
-				Message: "artifact evidence uses the retired claims schema v1, whose artifact digest does not name the publisher; ES admits only claims schema v2, so the publisher must publish the artifact again and the request must name the new artifact digest",
+				Message: "artifact evidence uses retired claims schema v1: publish the artifact again and request it by its new artifact digest",
 			}
 		}
 		return preparedArtifact{}, &Error{
