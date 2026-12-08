@@ -14,7 +14,7 @@ import (
 
 	"execution-substrate/es/admission/internal/admissionstate"
 	"execution-substrate/es/admission/internal/reliablesubmit"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidencev1"
 )
 
 // The evidence cap is the store's: custody and admission refuse the same size.

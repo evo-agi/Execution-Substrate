@@ -79,7 +79,7 @@ import (
 	arsindex "execution-substrate/ars/index"
 	arsstore "execution-substrate/ars/store"
 	egscontract "execution-substrate/egs/contract"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidencev1"
 )
 
 const (

@@ -4823,9 +4823,9 @@ func TestSharedKernelDecisionIsDocumented(t *testing.T) {
 
 	for _, required := range []string{
 		"Workstream A shared-contract and shared-kernel decision",
-		"`internal/contracts/evidence/v1` is the only active shared artifact evidence kernel",
-		"`internal/contracts/evidence/v1` is not a standalone service boundary",
-		"`internal/contracts/evidence/v1` is not a cross-service semantic dumping ground.",
+		"`internal/contracts/evidencev1` is the only active shared artifact evidence kernel",
+		"`internal/contracts/evidencev1` is not a standalone service boundary",
+		"`internal/contracts/evidencev1` is not a cross-service semantic dumping ground.",
 		"A field does not become shared-kernel-owned merely because it lives in or near a shared package.",
 		"`claims.package.identity`",
 		"`claims.package.publication`",
@@ -4851,9 +4851,9 @@ func TestSharedKernelDecisionIsDocumented(t *testing.T) {
 
 	for _, required := range []string{
 		"The Workstream A shared-kernel decision is recorded in `.docs/system_overview/shared_kernel.md`.",
-		"`internal/contracts/evidence/v1` remains the only active shared artifact evidence kernel for the current `AGS -> ARS -> ES` path, but it is not a standalone service boundary.",
+		"`internal/contracts/evidencev1` remains the only active shared artifact evidence kernel for the current `AGS -> ARS -> ES` path, but it is not a standalone service boundary.",
 		"Kernel-level shared meaning stays limited to package identity, narrow derivation request-binding authorization, narrow execution/runtime claims ES actually enforces, and evidence canonicalization plus `seal` verification.",
-		"`internal/contracts/evidence/v1` is not a cross-service semantic dumping ground.",
+		"`internal/contracts/evidencev1` is not a cross-service semantic dumping ground.",
 		"generated evidence, `.out` workspaces, support bundles, retained bundles, reports, traces, logs, summaries, and proof artifacts do not become shared-kernel authority",
 		"Workstream A0 preserves the current `execution_substrate.runtime_profile` annotation and bounded `control-plane-normal-shell/v1` compatibility edge.",
 	} {
@@ -4904,7 +4904,7 @@ func TestSharedKernelDecisionIsDocumented(t *testing.T) {
 
 	for _, required := range []string{
 		"Workstream B consumes the Workstream A shared-kernel decision without widening it.",
-		"`internal/contracts/evidence/v1` remains the narrow evidence-owned kernel, not a dumping ground for AGS publication, ARS discoverability, ES lifecycle, or CP orchestration meaning.",
+		"`internal/contracts/evidencev1` remains the narrow evidence-owned kernel, not a dumping ground for AGS publication, ARS discoverability, ES lifecycle, or CP orchestration meaning.",
 		"generated evidence, retained result bundles, reports, traces, logs, summaries, support bundles, proof artifacts",
 		"outside AGS/ARS/ES core semantics and outside shared kernel authority",
 	} {
@@ -5265,7 +5265,7 @@ func TestESExecutionAdmissionModelDecisionIsDocumented(t *testing.T) {
 		"Workstream E runtime-config ownership redesign",
 		"Workstream F runtime-identity redesign",
 		"ES owns admission composition, prepare-time preflight, submit-time execution handoff, Nomad-backed lifecycle projection, retained opaque result-bundle ownership, and runtime handoff boundary enforcement.",
-		"`internal/contracts/evidence/v1`",
+		"`internal/contracts/evidencev1`",
 		"`artifact_digest` as the payload locator by hidden equality",
 		"`lifecycle_projection`",
 		"`authority_handoff`",
@@ -5395,7 +5395,7 @@ func TestConsolidationCheckpointDocsContract(t *testing.T) {
 	)
 	assertContainsAll(t, "Workstream C7 A/B gates", checkpoint,
 		"Workstream A shared-kernel gate is satisfied and remains narrow.",
-		"`internal/contracts/evidence/v1` remains the only active shared artifact evidence kernel",
+		"`internal/contracts/evidencev1` remains the only active shared artifact evidence kernel",
 		"Workstream B artifact publication/storage gate is satisfied and remains evidence-owned.",
 		"ES must consume artifacts through the designed ARS discoverability surface",
 	)

@@ -13,7 +13,7 @@ import (
 	"testing"
 
 	arsstore "execution-substrate/ars/store"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidencev1"
 	"execution-substrate/internal/testutil"
 )
 

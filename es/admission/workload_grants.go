@@ -8,7 +8,7 @@ import (
 	"execution-substrate/es/admission/internal/grantcaller"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/internal/callerauth"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidencev1"
 )
 
 // Workload grants are the owner's grants in ES deployment configuration

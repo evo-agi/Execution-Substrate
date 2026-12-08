@@ -12,7 +12,7 @@ import (
 // Version is the claims schema version AGS writes and ES admits. Schema v2
 // put the publisher into the artifact identity (claims.package.identity.
 // publisher_principal and DeriveArtifactDigest). The Go package keeps its
-// path, internal/contracts/evidence/v1.
+// name, evidencev1.
 const Version = "v2"
 
 // retiredVersion is the claims schema before v2: its artifact digest does not

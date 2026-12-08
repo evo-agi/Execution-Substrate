@@ -20,7 +20,7 @@ import (
 	"testing"
 
 	"execution-substrate/es/admission/internal/reliablesubmit"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidencev1"
 )
 
 // The test-only TLV reader/writer is limited to the all-present scope-3 outer

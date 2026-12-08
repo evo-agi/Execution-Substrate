@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidencev1"
 )
 
 // runOperatorFailuresFunction sources scripts/internal/operator_failures.sh

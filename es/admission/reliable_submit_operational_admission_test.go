@@ -25,7 +25,7 @@ import (
 	"execution-substrate/es/admission/internal/admissionstate"
 	"execution-substrate/es/admission/internal/reliablesubmit"
 	esconfig "execution-substrate/es/config"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidencev1"
 )
 
 // These fixtures explicitly commission local proof Services. There is no

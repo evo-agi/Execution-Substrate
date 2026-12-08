@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"execution-substrate/es/internal/staticarchive/testcorpus"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidencev1"
 )
 
 func TestPolicyEntrypointInterpretation(t *testing.T) {

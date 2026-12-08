@@ -16,7 +16,7 @@ import (
 	"testing"
 
 	"execution-substrate/ags/sign"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidencev1"
 )
 
 // publishRuntimeInterface publishes one artifact with the given runtime

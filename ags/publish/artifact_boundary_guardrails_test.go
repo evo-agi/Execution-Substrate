@@ -16,7 +16,7 @@ import (
 
 	"execution-substrate/ags/sign"
 	arscontract "execution-substrate/ars/contract"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidencev1"
 )
 
 func TestPublicationOutputProducesSignedEvidenceAndRuntimeDiscovery(t *testing.T) {

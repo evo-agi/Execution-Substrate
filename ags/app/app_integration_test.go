@@ -37,7 +37,7 @@ import (
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/internal/callerauth"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidencev1"
 	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig/v1"
 )
 

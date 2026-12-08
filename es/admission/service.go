@@ -30,7 +30,7 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	"execution-substrate/es/admission/internal/admissionstate"
 	esconfig "execution-substrate/es/config"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidencev1"
 	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig/v1"
 	"execution-substrate/internal/observability"
 

@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	arscontract "execution-substrate/ars/contract"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidencev1"
 )
 
 // Box runs 59/60 (finding F1): the artifact digest did not name the

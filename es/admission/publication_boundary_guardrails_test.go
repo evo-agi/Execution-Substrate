@@ -20,7 +20,7 @@ import (
 	"unicode"
 
 	arscontract "execution-substrate/ars/contract"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidencev1"
 )
 
 func TestAdmissionVerifiesSignedEvidenceEnvelopeAndPackageIdentity(t *testing.T) {
@@ -730,7 +730,7 @@ func TestPublicationAllowRuleJudgesTheCodeNotTheLine(t *testing.T) {
 		"\tSignature   string          `json:\"signature\"`\n" +
 		"\tPublication json.RawMessage `json:\"publication,omitempty\"`\n" +
 		"}\n"
-	const grants = "package admission\n\nimport evidencev1 \"execution-substrate/internal/contracts/evidence/v1\"\n\n" +
+	const grants = "package admission\n\nimport \"execution-substrate/internal/contracts/evidencev1\"\n\n" +
 		"type workloadGrantEvidenceFacts struct {\n\tpublisherPrincipal string\n\tsignerKeyID        string\n}\n\n" +
 		"func workloadGrantEvidenceFactsFrom(evidence evidencev1.ArtifactEvidence) workloadGrantEvidenceFacts {\n" +
 		"\treturn workloadGrantEvidenceFacts{\n\t\tpublisherPrincipal: evidence.Claims.Package.Publication.Invoker.Principal,\n" +
