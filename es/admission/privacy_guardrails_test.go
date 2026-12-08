@@ -46,7 +46,7 @@ import (
 // whole-runtime absence, and Linux cross-compilation remains compile evidence
 // rather than native runtime evidence.
 
-type trancheB2FieldRecord struct {
+type jsonFieldRecord struct {
 	owner     string
 	field     string
 	goType    string
@@ -61,7 +61,7 @@ type trancheB2FieldRecord struct {
 // success key remains owned by the existing endpoint behavior tests. Opaque
 // Logs and result-bundle payload bytes are also intentionally absent: their
 // contracts are headers plus byte-preserving behavior, not JSON fields.
-var trancheB2PublicJSONFieldRecords = []trancheB2FieldRecord{
+var publicJSONFieldRecords = []jsonFieldRecord{
 	{"PrepareRequest", "SchemaVersion", "string", "schema_version", "schema_version", false, ""},
 	{"PrepareRequest", "Invocation", "admission.ArtifactInvocation", "invocation", "invocation", false, "ArtifactInvocation"},
 	{"PrepareRequest", "Mode", "admission.ExecutionMode", "mode", "mode,omitempty", true, ""},
@@ -143,7 +143,7 @@ var trancheB2PublicJSONFieldRecords = []trancheB2FieldRecord{
 	{"ErrorResponse", "Code", "string", "code", "code,omitempty", true, ""},
 }
 
-var trancheB2PublicJSONOwners = map[string]reflect.Type{
+var publicJSONOwners = map[string]reflect.Type{
 	"PrepareRequest":                      reflect.TypeOf(PrepareRequest{}),
 	"ArtifactInvocation":                  reflect.TypeOf(ArtifactInvocation{}),
 	"ExecutionResources":                  reflect.TypeOf(ExecutionResources{}),
@@ -168,7 +168,7 @@ var trancheB2PublicJSONOwners = map[string]reflect.Type{
 // These 20 records freeze only the eight Nomad response/decode structs and
 // fields current production consumes. Compatible unknown provider fields are
 // intentionally accepted by behavior below.
-var trancheB2ProviderJSONFieldRecords = []trancheB2FieldRecord{
+var providerJSONFieldRecords = []jsonFieldRecord{
 	{"nomadJobRegisterResponse", "EvalID", "string", "EvalID", "EvalID", false, ""},
 	{"nomadJobSummary", "ID", "string", "ID", "ID", false, ""},
 	{"nomadJobSummary", "Status", "string", "Status", "Status", false, ""},
@@ -191,7 +191,7 @@ var trancheB2ProviderJSONFieldRecords = []trancheB2FieldRecord{
 	{"nomadTaskEvent", "ExitCode", "int", "ExitCode", "ExitCode", false, ""},
 }
 
-var trancheB2ProviderJSONOwners = map[string]reflect.Type{
+var providerJSONOwners = map[string]reflect.Type{
 	"nomadJobRegisterResponse": reflect.TypeOf(nomadJobRegisterResponse{}),
 	"nomadJobSummary":          reflect.TypeOf(nomadJobSummary{}),
 	"nomadJobTaskGroup":        reflect.TypeOf(nomadJobTaskGroup{}),
@@ -202,26 +202,26 @@ var trancheB2ProviderJSONOwners = map[string]reflect.Type{
 	"nomadTaskEvent":           reflect.TypeOf(nomadTaskEvent{}),
 }
 
-func TestTrancheB2CompactPublicJSONFieldInventory(t *testing.T) {
-	if len(trancheB2PublicJSONFieldRecords) != 79 {
-		t.Fatalf("public execution field record count = %d, want 79", len(trancheB2PublicJSONFieldRecords))
+func TestCompactPublicJSONFieldInventory(t *testing.T) {
+	if len(publicJSONFieldRecords) != 79 {
+		t.Fatalf("public execution field record count = %d, want 79", len(publicJSONFieldRecords))
 	}
-	trancheB2AssertFieldInventory(t, trancheB2PublicJSONFieldRecords, trancheB2PublicJSONOwners)
+	assertJSONFieldInventory(t, publicJSONFieldRecords, publicJSONOwners)
 }
 
-func TestTrancheB2CompactProviderJSONFieldInventory(t *testing.T) {
-	if len(trancheB2ProviderJSONFieldRecords) != 20 {
-		t.Fatalf("Nomad provider field record count = %d, want 20", len(trancheB2ProviderJSONFieldRecords))
+func TestCompactProviderJSONFieldInventory(t *testing.T) {
+	if len(providerJSONFieldRecords) != 20 {
+		t.Fatalf("Nomad provider field record count = %d, want 20", len(providerJSONFieldRecords))
 	}
-	if got := len(trancheB2PublicJSONFieldRecords) + len(trancheB2ProviderJSONFieldRecords); got != 99 {
+	if got := len(publicJSONFieldRecords) + len(providerJSONFieldRecords); got != 99 {
 		t.Fatalf("direct semantic field record count = %d, want 99", got)
 	}
-	trancheB2AssertFieldInventory(t, trancheB2ProviderJSONFieldRecords, trancheB2ProviderJSONOwners)
+	assertJSONFieldInventory(t, providerJSONFieldRecords, providerJSONOwners)
 }
 
-func trancheB2AssertFieldInventory(t *testing.T, records []trancheB2FieldRecord, owners map[string]reflect.Type) {
+func assertJSONFieldInventory(t *testing.T, records []jsonFieldRecord, owners map[string]reflect.Type) {
 	t.Helper()
-	byOwner := make(map[string][]trancheB2FieldRecord, len(owners))
+	byOwner := make(map[string][]jsonFieldRecord, len(owners))
 	for _, record := range records {
 		if _, ok := owners[record.owner]; !ok {
 			t.Fatalf("record names unknown owner %q", record.owner)
@@ -259,14 +259,14 @@ func trancheB2AssertFieldInventory(t *testing.T, records []trancheB2FieldRecord,
 					omitEmpty = true
 				}
 			}
-			got := trancheB2FieldRecord{
+			got := jsonFieldRecord{
 				owner:     ownerName,
 				field:     field.Name,
 				goType:    field.Type.String(),
 				jsonName:  parts[0],
 				jsonTag:   tag,
 				omitEmpty: omitEmpty,
-				nested:    trancheB2NestedOwner(field.Type, owners),
+				nested:    nestedJSONOwner(field.Type, owners),
 			}
 			if got != want {
 				t.Fatalf("field record changed: got %+v want %+v", got, want)
@@ -279,7 +279,7 @@ func trancheB2AssertFieldInventory(t *testing.T, records []trancheB2FieldRecord,
 	}
 }
 
-func trancheB2NestedOwner(fieldType reflect.Type, owners map[string]reflect.Type) string {
+func nestedJSONOwner(fieldType reflect.Type, owners map[string]reflect.Type) string {
 	for {
 		switch fieldType.Kind() {
 		case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
@@ -295,7 +295,7 @@ func trancheB2NestedOwner(fieldType reflect.Type, owners map[string]reflect.Type
 	}
 }
 
-func TestTrancheB2PreparedAdmissionLocalStructure(t *testing.T) {
+func TestPreparedAdmissionLocalStructure(t *testing.T) {
 	wantDataFields := []string{
 		"admittedRequest",
 		"result",
@@ -352,7 +352,7 @@ func TestTrancheB2PreparedAdmissionLocalStructure(t *testing.T) {
 	}
 }
 
-func TestTrancheB2NomadRegistrationRequiresEvalIDAndIgnoresUnknownReceiptRef(t *testing.T) {
+func TestNomadRegistrationRequiresEvalIDAndIgnoresUnknownReceiptRef(t *testing.T) {
 	baseURL, err := url.Parse("http://nomad.test")
 	if err != nil {
 		t.Fatal(err)
@@ -370,7 +370,7 @@ func TestTrancheB2NomadRegistrationRequiresEvalIDAndIgnoresUnknownReceiptRef(t *
 			responseBytes := []byte(test.response)
 			client := &nomadClient{
 				baseURL: baseURL,
-				client: &http.Client{Transport: trancheB2RoundTripFunc(func(*http.Request) (*http.Response, error) {
+				client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 					return &http.Response{
 						StatusCode:    http.StatusOK,
 						Header:        make(http.Header),
@@ -393,23 +393,23 @@ func TestTrancheB2NomadRegistrationRequiresEvalIDAndIgnoresUnknownReceiptRef(t *
 	}
 }
 
-type trancheB2RoundTripFunc func(*http.Request) (*http.Response, error)
+type roundTripFunc func(*http.Request) (*http.Response, error)
 
-func (transport trancheB2RoundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+func (transport roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
 	return transport(request)
 }
 
-func TestTrancheB2GoldenDeclarationsAndDirectEqualityAreLocal(t *testing.T) {
+func TestGoldenDeclarationsAndDirectEqualityAreLocal(t *testing.T) {
 	file, err := parser.ParseFile(token.NewFileSet(), "resolved_execution_plan_test.go", nil, parser.SkipObjectResolution)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	wantValues := map[string]ast.Expr{
-		"trancheB2ControlPlaneNormalShellNomadJobGolden":              nil,
-		"trancheB2ControlPlaneNormalShellAuthorityHandoffGolden":      nil,
-		"trancheB2ControlPlaneNormalShellNomadJobTokenLedger":         nil,
-		"trancheB2ControlPlaneNormalShellAuthorityHandoffTokenLedger": nil,
+		"controlPlaneNormalShellNomadJobGolden":              nil,
+		"controlPlaneNormalShellAuthorityHandoffGolden":      nil,
+		"controlPlaneNormalShellNomadJobTokenLedger":         nil,
+		"controlPlaneNormalShellAuthorityHandoffTokenLedger": nil,
 	}
 	var owningTest *ast.FuncDecl
 	for _, declaration := range file.Decls {
@@ -431,7 +431,7 @@ func TestTrancheB2GoldenDeclarationsAndDirectEqualityAreLocal(t *testing.T) {
 				}
 			}
 		case *ast.FuncDecl:
-			if typed.Name.Name == "TestTrancheB2ControlPlaneNormalShellLiteralNomadJobAndAuthorityHandoff" {
+			if typed.Name.Name == "TestControlPlaneNormalShellLiteralNomadJobAndAuthorityHandoff" {
 				if owningTest != nil {
 					t.Fatal("B2 golden owning test is duplicated")
 				}
@@ -441,16 +441,16 @@ func TestTrancheB2GoldenDeclarationsAndDirectEqualityAreLocal(t *testing.T) {
 	}
 
 	for _, name := range []string{
-		"trancheB2ControlPlaneNormalShellNomadJobGolden",
-		"trancheB2ControlPlaneNormalShellAuthorityHandoffGolden",
+		"controlPlaneNormalShellNomadJobGolden",
+		"controlPlaneNormalShellAuthorityHandoffGolden",
 	} {
 		literal, ok := wantValues[name].(*ast.BasicLit)
 		if !ok || literal.Kind != token.STRING {
 			t.Fatalf("%s must be one direct string literal", name)
 		}
 	}
-	trancheB2AssertDirectTokenLedger(t, wantValues["trancheB2ControlPlaneNormalShellNomadJobTokenLedger"], 14)
-	trancheB2AssertDirectTokenLedger(t, wantValues["trancheB2ControlPlaneNormalShellAuthorityHandoffTokenLedger"], 1)
+	assertDirectTokenLedger(t, wantValues["controlPlaneNormalShellNomadJobTokenLedger"], 14)
+	assertDirectTokenLedger(t, wantValues["controlPlaneNormalShellAuthorityHandoffTokenLedger"], 1)
 	if owningTest == nil || owningTest.Body == nil {
 		t.Fatal("B2 golden owning test is missing")
 	}
@@ -462,7 +462,7 @@ func TestTrancheB2GoldenDeclarationsAndDirectEqualityAreLocal(t *testing.T) {
 	ast.Inspect(owningTest.Body, func(node ast.Node) bool {
 		switch typed := node.(type) {
 		case *ast.IfStmt:
-			left, right, ok := trancheB2DirectDeepEqualInequality(typed.Cond)
+			left, right, ok := directDeepEqualInequality(typed.Cond)
 			if !ok {
 				break
 			}
@@ -473,16 +473,16 @@ func TestTrancheB2GoldenDeclarationsAndDirectEqualityAreLocal(t *testing.T) {
 				foundHandoffEquality = true
 			}
 			if (left == "actualJob" && right == "expandedJob") || (left == "actualHandoff" && right == "expandedHandoff") {
-				if !trancheB2BodyDirectlyFails(typed.Body) {
+				if !bodyDirectlyFails(typed.Body) {
 					t.Fatalf("direct %s/%s inequality does not unconditionally fail its branch", left, right)
 				}
 			}
 		case *ast.CallExpr:
-			name := trancheB2CalledName(typed.Fun)
-			if name == "trancheB1CompareCompleteGolden" {
+			name := callExpressionName(typed.Fun)
+			if name == "planCompareCompleteGolden" {
 				forbiddenComparisonHelperCalls++
 			}
-			if name == "expandTrancheB1ExpectedGolden" {
+			if name == "expandPlanExpectedGolden" {
 				if len(typed.Args) == 0 {
 					t.Fatal("B2 golden expander has no expected source")
 				}
@@ -506,7 +506,7 @@ func TestTrancheB2GoldenDeclarationsAndDirectEqualityAreLocal(t *testing.T) {
 	}
 }
 
-func trancheB2AssertDirectTokenLedger(t *testing.T, expression ast.Expr, wantRows int) {
+func assertDirectTokenLedger(t *testing.T, expression ast.Expr, wantRows int) {
 	t.Helper()
 	ledger, ok := expression.(*ast.CompositeLit)
 	if !ok {
@@ -517,7 +517,7 @@ func trancheB2AssertDirectTokenLedger(t *testing.T, expression ast.Expr, wantRow
 		t.Fatal("B2 token ledger must directly declare a slice")
 	}
 	elementType, ok := arrayType.Elt.(*ast.Ident)
-	if !ok || elementType.Name != "trancheB1GoldenTokenOccurrence" || len(ledger.Elts) != wantRows {
+	if !ok || elementType.Name != "planGoldenTokenOccurrence" || len(ledger.Elts) != wantRows {
 		t.Fatal("B2 token ledger shape/row count changed")
 	}
 	for _, rawRow := range ledger.Elts {
@@ -544,7 +544,7 @@ func trancheB2AssertDirectTokenLedger(t *testing.T, expression ast.Expr, wantRow
 	}
 }
 
-func trancheB2DirectDeepEqualInequality(expression ast.Expr) (string, string, bool) {
+func directDeepEqualInequality(expression ast.Expr) (string, string, bool) {
 	not, ok := expression.(*ast.UnaryExpr)
 	if !ok || not.Op != token.NOT {
 		return "", "", false
@@ -566,7 +566,7 @@ func trancheB2DirectDeepEqualInequality(expression ast.Expr) (string, string, bo
 	return left.Name, right.Name, true
 }
 
-func trancheB2BodyDirectlyFails(body *ast.BlockStmt) bool {
+func bodyDirectlyFails(body *ast.BlockStmt) bool {
 	for _, statement := range body.List {
 		expression, ok := statement.(*ast.ExprStmt)
 		if !ok {
@@ -588,7 +588,7 @@ func trancheB2BodyDirectlyFails(body *ast.BlockStmt) bool {
 	return false
 }
 
-func trancheB2CalledName(expression ast.Expr) string {
+func callExpressionName(expression ast.Expr) string {
 	switch typed := expression.(type) {
 	case *ast.Ident:
 		return typed.Name

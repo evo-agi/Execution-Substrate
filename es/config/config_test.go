@@ -129,7 +129,7 @@ func TestRetainedResultAuthConfigRequiresCanonicalExplicitInputs(t *testing.T) {
 	}
 }
 
-func TestRetainedResultAuditF1SubmitExamplesPassFullConfigValidation(t *testing.T) {
+func TestRetainedResultSubmitExamplesPassFullConfigValidation(t *testing.T) {
 	for _, name := range []string{
 		"es.json",
 		"es.configured_literal_policy_demo.json",
@@ -170,7 +170,7 @@ func TestRetainedResultAuditF1SubmitExamplesPassFullConfigValidation(t *testing.
 	}
 }
 
-func TestRetainedResultAuditF3RootParentIsOutsideSupportedPlacement(t *testing.T) {
+func TestRetainedResultRootParentIsOutsideSupportedPlacement(t *testing.T) {
 	cfg := RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: "/tmp/external-auth/key"}
 	if err := cfg.Validate("execution.retained_result_auth", "/tmp/stage", "/tmp/results"); err != nil {
 		t.Fatalf("nested external key rejected: %v", err)

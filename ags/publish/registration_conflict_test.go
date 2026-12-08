@@ -61,7 +61,7 @@ func publishToRegistryURL(t *testing.T, registryURL string, client *http.Client)
 	if err != nil {
 		t.Fatal(err)
 	}
-	intentDigest := testWorkstreamBLabeledDigest("aa")
+	intentDigest := testLabeledDigest("aa")
 	identity, err := evidencev1.NewArtifactIdentity(digestBytes([]byte(registrationTestPayload)), registrationTestArtifactType, intentDigest, "spiffe://execution.internal/user/claude")
 	if err != nil {
 		t.Fatal(err)
@@ -73,10 +73,10 @@ func publishToRegistryURL(t *testing.T, registryURL string, client *http.Client)
 	}, PublishRequest{
 		ArtifactPayloadB64: base64.StdEncoding.EncodeToString([]byte(registrationTestPayload)),
 		Artifact:           ArtifactInput{ArtifactType: registrationTestArtifactType, IntentDigest: intentDigest},
-		Publication:        PublicationInput{PolicyDecisions: []PolicyDecision{{Rule: "allow", Result: "applied"}}, BuildLogDigest: testWorkstreamBLabeledDigest("bb")},
+		Publication:        PublicationInput{PolicyDecisions: []PolicyDecision{{Rule: "allow", Result: "applied"}}, BuildLogDigest: testLabeledDigest("bb")},
 		Admission: AdmissionInput{
 			Runtime:    RuntimeInterface{EnvironmentVariables: []string{}, RequiredCapabilities: []string{}},
-			Derivation: DerivationInput{DerivationSpecDigest: testWorkstreamBLabeledDigest("cc"), OutputID: "runtime"},
+			Derivation: DerivationInput{DerivationSpecDigest: testLabeledDigest("cc"), OutputID: "runtime"},
 			Workload:   WorkloadInput{TargetPlatform: "docker"},
 		},
 	})
@@ -87,7 +87,7 @@ func publishToRegistryURL(t *testing.T, registryURL string, client *http.Client)
 // this file derives.
 func registrationTestArtifactDigest(t *testing.T) string {
 	t.Helper()
-	identity, err := evidencev1.NewArtifactIdentity(digestBytes([]byte(registrationTestPayload)), registrationTestArtifactType, testWorkstreamBLabeledDigest("aa"), "spiffe://execution.internal/user/claude")
+	identity, err := evidencev1.NewArtifactIdentity(digestBytes([]byte(registrationTestPayload)), registrationTestArtifactType, testLabeledDigest("aa"), "spiffe://execution.internal/user/claude")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,12 +143,12 @@ func TestARegistryConflictIsAnArtifactConflictNotAnUnavailableRegistry(t *testin
 // The bodies are ARS's own, as ars/api writes them.
 func TestRegistrationBlobFailuresAreNotArtifactConflicts(t *testing.T) {
 	artifactDigest := registrationTestArtifactDigest(t)
-	blob := testWorkstreamBLabeledDigest("ee")
+	blob := testLabeledDigest("ee")
 	for name, body := range map[string]string{
 		"referenced blob not found":         `{"error":"referenced blob not found","artifact_digest":"` + artifactDigest + `","digest":"` + blob + `"}`,
 		"stored blob digest mismatch":       `{"error":"stored blob digest mismatch","artifact_digest":"` + artifactDigest + `","digest":"` + blob + `"}`,
 		"referenced blob is not valid JSON": `{"error":"referenced blob is not valid JSON","artifact_digest":"` + artifactDigest + `","digest":"` + blob + `"}`,
-		"already registered, other digest":  alreadyRegisteredAnswer(testWorkstreamBLabeledDigest("dd")),
+		"already registered, other digest":  alreadyRegisteredAnswer(testLabeledDigest("dd")),
 		"already registered, no digest":     `{"error":"artifact already registered with different digests"}`,
 		"other spelling":                    `{"error":"Artifact already registered with different digests","artifact_digest":"` + artifactDigest + `"}`,
 		"empty body":                        ``,

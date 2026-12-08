@@ -72,13 +72,13 @@ var dockerBackedNomadCapabilityProbe struct {
 	reason string
 }
 
-var slice1RuntimeIdentityCapabilityProbe struct {
+var runtimeIdentityCapabilityProbe struct {
 	once   sync.Once
 	reason string
 }
 
 func TestRuntimeIdentityIntegrationCapabilityProbe(t *testing.T) {
-	requireSlice1RuntimeIdentityCapabilities(t)
+	requireRuntimeIdentityCapabilities(t)
 }
 
 func TestSubmitFlowRunsStaticScriptInNomadDocker(t *testing.T) {
@@ -1206,7 +1206,7 @@ func requireMountedSourceNativeCapabilities(t *testing.T) {
 	if _, err := readMountedBootID(); err != nil {
 		t.Skip("mounted-source native witness not qualified by this test: host boot ID unavailable")
 	}
-	requireSlice1RuntimeIdentityCapabilities(t)
+	requireRuntimeIdentityCapabilities(t)
 }
 
 func TestSubmitFlowRemovesRuntimeMountArchiveResidueAfterExtraction(t *testing.T) {
@@ -1962,19 +1962,19 @@ func firstNonZeroDuration(value time.Duration, fallback time.Duration) time.Dura
 
 func startRuntimeIdentitySubmitStack(t *testing.T) *submitStack {
 	t.Helper()
-	requireSlice1RuntimeIdentityCapabilities(t)
+	requireRuntimeIdentityCapabilities(t)
 	return startSubmitStack(t)
 }
 
 func startRuntimeIdentitySubmitStackWithOptions(t *testing.T, opts submitStackOptions) *submitStack {
 	t.Helper()
-	requireSlice1RuntimeIdentityCapabilities(t)
+	requireRuntimeIdentityCapabilities(t)
 	return startSubmitStackWithOptions(t, opts)
 }
 
 func startRuntimeIdentitySubmitStackWithNetworkAccess(t *testing.T, networkAccess bool) *submitStack {
 	t.Helper()
-	requireSlice1RuntimeIdentityCapabilities(t)
+	requireRuntimeIdentityCapabilities(t)
 	return startSubmitStackWithNetworkAccess(t, networkAccess)
 }
 
@@ -2036,23 +2036,23 @@ func probeHealthyDockerBackedNomadClientCapability() string {
 	return ""
 }
 
-func requireSlice1RuntimeIdentityCapabilities(t *testing.T) {
+func requireRuntimeIdentityCapabilities(t *testing.T) {
 	t.Helper()
 	requireHealthyDockerBackedNomadClient(t)
 
-	slice1RuntimeIdentityCapabilityProbe.once.Do(func() {
+	runtimeIdentityCapabilityProbe.once.Do(func() {
 		probeRoot, err := socketTestRootDirPath()
 		if err != nil {
-			slice1RuntimeIdentityCapabilityProbe.reason = runtimeIdentityCapabilitySkipReason(fmt.Sprintf("socket probe root unavailable: %v", err))
+			runtimeIdentityCapabilityProbe.reason = runtimeIdentityCapabilitySkipReason(fmt.Sprintf("socket probe root unavailable: %v", err))
 			return
 		}
 		if err := os.MkdirAll(probeRoot, 0o755); err != nil {
-			slice1RuntimeIdentityCapabilityProbe.reason = runtimeIdentityCapabilitySkipReason(fmt.Sprintf("create socket probe root: %v", err))
+			runtimeIdentityCapabilityProbe.reason = runtimeIdentityCapabilitySkipReason(fmt.Sprintf("create socket probe root: %v", err))
 			return
 		}
 		socketDir, err := os.MkdirTemp(probeRoot, "execution-substrate-socket-probe-")
 		if err != nil {
-			slice1RuntimeIdentityCapabilityProbe.reason = runtimeIdentityCapabilitySkipReason(fmt.Sprintf("create socket probe dir: %v", err))
+			runtimeIdentityCapabilityProbe.reason = runtimeIdentityCapabilitySkipReason(fmt.Sprintf("create socket probe dir: %v", err))
 			return
 		}
 		defer os.RemoveAll(socketDir)
@@ -2060,32 +2060,32 @@ func requireSlice1RuntimeIdentityCapabilities(t *testing.T) {
 		socketPath := filepath.Join(socketDir, "spire-agent.sock")
 		listener, err := net.Listen("unix", socketPath)
 		if err != nil {
-			slice1RuntimeIdentityCapabilityProbe.reason = runtimeIdentityCapabilitySkipReason(fmt.Sprintf("listen on socket probe path: %v", err))
+			runtimeIdentityCapabilityProbe.reason = runtimeIdentityCapabilitySkipReason(fmt.Sprintf("listen on socket probe path: %v", err))
 			return
 		}
 		defer listener.Close()
 		go acceptRuntimeIdentitySocketProbeConnections(listener)
 
 		if reason := probeDockerRuntimeIdentitySocketMount(socketDir); reason != "" {
-			slice1RuntimeIdentityCapabilityProbe.reason = runtimeIdentityCapabilitySkipReason(reason)
+			runtimeIdentityCapabilityProbe.reason = runtimeIdentityCapabilitySkipReason(reason)
 			return
 		}
 
 		probeWorkspace, err := runtimeIdentityCapabilityProbeWorkspace()
 		if err != nil {
-			slice1RuntimeIdentityCapabilityProbe.reason = runtimeIdentityCapabilitySkipReason(fmt.Sprintf("create Nomad allocation probe workspace: %v", err))
+			runtimeIdentityCapabilityProbe.reason = runtimeIdentityCapabilitySkipReason(fmt.Sprintf("create Nomad allocation probe workspace: %v", err))
 			return
 		}
 		defer os.RemoveAll(probeWorkspace)
 
 		if reason := probeNomadRuntimeIdentitySocketAllocation(probeWorkspace, socketDir); reason != "" {
-			slice1RuntimeIdentityCapabilityProbe.reason = runtimeIdentityCapabilitySkipReason(reason)
+			runtimeIdentityCapabilityProbe.reason = runtimeIdentityCapabilitySkipReason(reason)
 			return
 		}
 	})
 
-	if slice1RuntimeIdentityCapabilityProbe.reason != "" {
-		t.Skip(slice1RuntimeIdentityCapabilityProbe.reason)
+	if runtimeIdentityCapabilityProbe.reason != "" {
+		t.Skip(runtimeIdentityCapabilityProbe.reason)
 	}
 }
 

@@ -46,7 +46,7 @@ func TestAdmissionPolicyDecisionShapeRecordsSafeMetadataOnly(t *testing.T) {
 	if deny.SafeMessage != selectedDestructiveShellCommandMessage {
 		t.Fatalf("unexpected safe message %q", deny.SafeMessage)
 	}
-	decisionPayload := mustMarshalWorkstreamCTestJSON(t, deny)
+	decisionPayload := mustMarshalAdmissionTestJSON(t, deny)
 	assertOmitsPolicyFixture(t, decisionPayload, fixture)
 }
 
@@ -74,7 +74,7 @@ func TestSelectedStaticScriptPolicyAllowsBenignAndDeniesSelectedPattern(t *testi
 		t.Fatalf("unexpected safe denial metadata id=%q code=%q message=%q", denied.PolicyID, denied.ReasonCode, denied.SafeMessage)
 	}
 	assertOmitsPolicyFixture(t, denied.SafeMessage, selectedFixture)
-	decisionPayload := mustMarshalWorkstreamCTestJSON(t, denied)
+	decisionPayload := mustMarshalAdmissionTestJSON(t, denied)
 	assertOmitsPolicyFixture(t, decisionPayload, selectedFixture)
 }
 
@@ -106,7 +106,7 @@ func TestConfiguredStaticScriptLiteralDenyPolicyDeniesConfiguredMarkerWithSafeMe
 		t.Fatalf("unexpected configured literal denial metadata: %s %s %q", denied.PolicyID, denied.ReasonCode, denied.SafeMessage)
 	}
 	assertOmitsPolicyFixture(t, denied.SafeMessage, marker)
-	decisionPayload := mustMarshalWorkstreamCTestJSON(t, denied)
+	decisionPayload := mustMarshalAdmissionTestJSON(t, denied)
 	assertOmitsPolicyFixture(t, decisionPayload, marker)
 }
 
@@ -222,7 +222,7 @@ func TestAdmissionPolicyPayloadInputDoesNotDecodeNestedArchives(t *testing.T) {
 
 func TestAdmissionPolicyFetchesPayloadThroughExplicitPayloadDigest(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, _, _ := newWorkstreamCTestService(t, fixture)
+	service, _, _ := newAdmissionTestService(t, fixture)
 	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})

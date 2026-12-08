@@ -18,16 +18,16 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestTrancheB2SubmitNomadResponseBoundAndOneDocument(t *testing.T) {
+func TestSubmitNomadResponseBoundAndOneDocument(t *testing.T) {
 	job := map[string]any{"Job": map[string]any{"ID": "exec-run"}}
-	exact := trancheB2PaddedJSON(
+	exact := paddedJSON(
 		`{"EvalID":" arbitrary eval id ","CompatibleUnknown":"`,
 		`"}`,
 		int(maxDependencyJSONResponseBytes),
 	)
-	exactResponse := trancheB2Response(http.StatusOK, exact, -1)
-	exactProbe := exactResponse.Body.(*trancheB2ReadCloseProbe)
-	client := trancheB2NomadClientWithResponse(t, func(*http.Request) *http.Response {
+	exactResponse := fakeNomadResponse(http.StatusOK, exact, -1)
+	exactProbe := exactResponse.Body.(*readCloseProbe)
+	client := fakeNomadClientWithResponse(t, func(*http.Request) *http.Response {
 		return exactResponse
 	})
 	evalID, err := client.submitJob(context.Background(), job)
@@ -47,8 +47,8 @@ func TestTrancheB2SubmitNomadResponseBoundAndOneDocument(t *testing.T) {
 		"missing eval":    []byte(`{"CompatibleUnknown":true}`),
 	} {
 		t.Run(name, func(t *testing.T) {
-			client := trancheB2NomadClientWithResponse(t, func(*http.Request) *http.Response {
-				return trancheB2Response(http.StatusOK, body, -1)
+			client := fakeNomadClientWithResponse(t, func(*http.Request) *http.Response {
+				return fakeNomadResponse(http.StatusOK, body, -1)
 			})
 			if _, err := client.submitJob(context.Background(), job); err == nil {
 				t.Fatalf("%s registration response succeeded", name)
@@ -72,8 +72,8 @@ func TestTrancheB2SubmitNomadResponseBoundAndOneDocument(t *testing.T) {
 			if test.status != http.StatusOK {
 				body = []byte(`{"private":"provider-body"}`)
 			}
-			probe := &trancheB2ReadCloseProbe{reader: bytes.NewReader(body)}
-			client := trancheB2NomadClientWithResponse(t, func(*http.Request) *http.Response {
+			probe := &readCloseProbe{reader: bytes.NewReader(body)}
+			client := fakeNomadClientWithResponse(t, func(*http.Request) *http.Response {
 				return &http.Response{StatusCode: test.status, Header: make(http.Header), Body: probe, ContentLength: test.contentLength}
 			})
 			if _, err := client.submitJob(context.Background(), job); err == nil {
@@ -89,10 +89,10 @@ func TestTrancheB2SubmitNomadResponseBoundAndOneDocument(t *testing.T) {
 	}
 }
 
-func TestTrancheB2SubmitPublicNomadFailureIsFixedAndProviderBodyFree(t *testing.T) {
+func TestSubmitPublicNomadFailureIsFixedAndProviderBodyFree(t *testing.T) {
 	const marker = "/private/provider/path uid=9123 argv=secret ENV=secret"
 	fixture := newPreparedArtifactFixture(t)
-	service, _, _ := newWorkstreamCTestService(t, fixture)
+	service, _, _ := newAdmissionTestService(t, fixture)
 	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
@@ -144,7 +144,7 @@ func TestStagingClaimFailureMappingHasNoCleanupErrorClass(t *testing.T) {
 
 func TestSubmitRejectsUnexpectedStagingChildBeforeNomadAndRetainsTree(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, stagingRoot, _ := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
 	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
@@ -197,7 +197,7 @@ func TestSubmitRejectsUnexpectedStagingChildBeforeNomadAndRetainsTree(t *testing
 
 func TestSubmitRejectsSpecialBitMutationBeforeNomadAndRetainsTree(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, stagingRoot, _ := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
 	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
@@ -249,7 +249,7 @@ func TestSubmitRejectsSpecialBitMutationBeforeNomadAndRetainsTree(t *testing.T) 
 
 func TestSubmitRejectsRegistrationWindowSpecialBitBeforeNomadAndRetainsTree(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, stagingRoot, _ := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
 	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
@@ -309,7 +309,7 @@ func TestSubmitRejectsRegistrationWindowSpecialBitBeforeNomadAndRetainsTree(t *t
 
 func TestResolvedPlanCustodyRepairWideTreeSubmitHandoff(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, stagingRoot, _ := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
 	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
@@ -348,7 +348,7 @@ func TestResolvedPlanCustodyRepairMountNamesSubmitHandoff(t *testing.T) {
 		"dir/a":                    []byte("plain"),
 	})
 	fixture = fixture.withPayload(t, archive)
-	service, stagingRoot, _ := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
 	request := fixture.prepareRequest()
 	request.Invocation.Mounts = []RuntimeMount{{
 		Source:     MountSource{ArtifactDigest: fixture.discovery.Artifact.ArtifactDigest},
@@ -375,7 +375,7 @@ func TestResolvedPlanCustodyRepairMountNamesSubmitHandoff(t *testing.T) {
 
 func TestSubmitRejectsRootTopologyDriftBeforeStagingClaimAndNomad(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, stagingRoot, _ := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
 	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})

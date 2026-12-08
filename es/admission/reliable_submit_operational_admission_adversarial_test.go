@@ -28,17 +28,18 @@ import (
 // (PR #13). Every Service here is an explicitly commissioned local proof
 // Service; there is still no production commissioning caller.
 //
-// Tests named TestRedTeamPR13Holds* attack the repair and pin the property
-// that survived. TestRedTeamPR13GuardAccessInventoryEscapes pins a finding
-// that held against the maintained typed access guard and fails until the
-// guard (or its documented claim) is repaired.
+// The tests attack the repair and pin the property that survived.
+// TestOperationalAdmissionGuardAccessInventoryEscapes pins a finding that held
+// against the maintained typed access guard and fails until the guard (or its
+// documented claim) is repaired.
 //
 // This is the red team's file (draft PR #15, 5ca4079) adapted to the durable
 // admission generation: commission and withdrawal take the domain, a Service
 // whose content differs advances the domain and fences every older holder,
-// and a view admits nothing before its confirmation. Every test name is kept.
+// and a view admits nothing before its confirmation. The tests are named
+// after the property they pin, not after the red-team.
 
-func redTeamRevokeArtifact(t *testing.T, f *operationalFixture) func(*Service) {
+func revokeArtifactChange(t *testing.T, f *operationalFixture) func(*Service) {
 	t.Helper()
 	digest := operationalV2Original(t, f).resolved.plan.artifactDigest
 	return func(s *Service) {
@@ -46,7 +47,7 @@ func redTeamRevokeArtifact(t *testing.T, f *operationalFixture) func(*Service) {
 	}
 }
 
-func redTeamUncommissionedService(f *operationalFixture) *Service {
+func uncommissionedService(f *operationalFixture) *Service {
 	trust := snapshotRuntimeTrustModel(*f.service.trustModel)
 	old := f.service.provenanceVerifier
 	service := &Service{cfg: f.service.cfg, trustModel: &trust, trustModelVerified: true,
@@ -57,7 +58,7 @@ func redTeamUncommissionedService(f *operationalFixture) *Service {
 	return service
 }
 
-// redTeamRewrittenViewService holds a state the store never issues: a
+// rewrittenRealmViewService holds a state the store never issues: a
 // commissioned and confirmed view of the fixture's own content and current
 // token whose realm fields were then rewritten in memory. The red team built
 // such a view through commissioning, which the store now refuses for any
@@ -71,7 +72,7 @@ func redTeamUncommissionedService(f *operationalFixture) *Service {
 // turns the address of each unexported field into a value it may set. A
 // production file needs the reflect or the unsafe import for the same, and
 // the guard pins both.
-func redTeamRewrittenViewService(t *testing.T, f *operationalFixture, rewrite func(installation *[32]byte, epoch *uint64)) *Service {
+func rewrittenRealmViewService(t *testing.T, f *operationalFixture, rewrite func(installation *[32]byte, epoch *uint64)) *Service {
 	t.Helper()
 	service := operationalProofService(t, f, nil)
 	service.confirmOperationalAdmission(context.Background())
@@ -104,9 +105,9 @@ func redTeamRewrittenViewService(t *testing.T, f *operationalFixture, rewrite fu
 	return service
 }
 
-// redTeamRealmDomain opens the same custody and staging domain through a
+// changedRealmDomain opens the same custody and staging domain through a
 // provider qualified for a changed realm identity.
-func redTeamRealmDomain(t *testing.T, f *operationalFixture, change func(*operationalRealm)) *operationalDomain {
+func changedRealmDomain(t *testing.T, f *operationalFixture, change func(*operationalRealm)) *operationalDomain {
 	t.Helper()
 	realm := f.domain.realm
 	change(&realm)
@@ -137,7 +138,7 @@ func redTeamRealmDomain(t *testing.T, f *operationalFixture, change func(*operat
 	return domain
 }
 
-type redTeamSeed struct {
+type interruptedWrite struct {
 	name     string
 	op       reliablesubmit.OperationalOperation
 	rollback bool
@@ -148,8 +149,8 @@ type redTeamSeed struct {
 	completes bool
 }
 
-func redTeamSeeds() []redTeamSeed {
-	return []redTeamSeed{
+func interruptedWrites() []interruptedWrite {
+	return []interruptedWrite{
 		{"assign rolled back", reliablesubmit.OperationalAssign, true, 1, false, false, true},
 		{"assign committed reply lost", reliablesubmit.OperationalAssign, false, 2, false, false, true},
 		{"intent rolled back", reliablesubmit.OperationalIntent, true, 2, false, false, true},
@@ -159,7 +160,7 @@ func redTeamSeeds() []redTeamSeed {
 	}
 }
 
-func redTeamSeedFixture(t *testing.T, seed redTeamSeed) (*operationalFixture, operationalPrestageState) {
+func interruptedWriteFixture(t *testing.T, seed interruptedWrite) (*operationalFixture, operationalPrestageState) {
 	t.Helper()
 	f := makeOperationalFixture(t, "")
 	if err := f.domain.custody.ConfigureOperationalCommitFaultForProof(seed.op, seed.rollback); err != nil {
@@ -174,9 +175,9 @@ func redTeamSeedFixture(t *testing.T, seed redTeamSeed) (*operationalFixture, op
 	return f, state
 }
 
-// redTeamEffects is the part of the durable and external state that a refused
+// retryEffects is the part of the durable and external state that a refused
 // retry must never change. Provider GETs are read-only observation.
-func redTeamEffects(s operationalPrestageState) [6]any {
+func retryEffects(s operationalPrestageState) [6]any {
 	return [6]any{s.Revision, s.StageEntries, s.Stamp, s.Marker, s.Receipt, s.Posts}
 }
 
@@ -185,14 +186,14 @@ func redTeamEffects(s operationalPrestageState) [6]any {
 // advance, stage, mark or POST. Where the claim had not staged, a later
 // retry under the original allowing authority must still complete exactly
 // once; a stamped or marked claim must never dispatch again.
-func TestRedTeamPR13HoldsDenialMatrixAcrossCrashPoints(t *testing.T) {
+func TestOperationalAdmissionDenialMatrixAcrossCrashPoints(t *testing.T) {
 	type change struct {
 		name    string
 		service func(*testing.T, *operationalFixture) *Service
 	}
 	changes := []change{
 		{"no authority", func(*testing.T, *operationalFixture) *Service { return &Service{} }},
-		{"never commissioned", func(_ *testing.T, f *operationalFixture) *Service { return redTeamUncommissionedService(f) }},
+		{"never commissioned", func(_ *testing.T, f *operationalFixture) *Service { return uncommissionedService(f) }},
 		{"commissioned then withdrawn", func(t *testing.T, f *operationalFixture) *Service {
 			s := operationalProofService(t, f, nil)
 			if !s.withdrawOperationalEffects(context.Background(), f.domain) {
@@ -226,16 +227,16 @@ func TestRedTeamPR13HoldsDenialMatrixAcrossCrashPoints(t *testing.T) {
 		{"authority commissioned for another epoch", func(t *testing.T, f *operationalFixture) *Service {
 			// The admission row names one epoch. The store refuses to commission
 			// another on the same domain, so this Service ends without a view.
-			s := redTeamUncommissionedService(f)
-			other := redTeamRealmDomain(t, f, func(r *operationalRealm) { r.epoch++ })
+			s := uncommissionedService(f)
+			other := changedRealmDomain(t, f, func(r *operationalRealm) { r.epoch++ })
 			if err := s.commissionOperationalAdmission(context.Background(), other); err == nil {
 				t.Fatal("the store commissioned an authority for an epoch its admission row does not name")
 			}
 			return s
 		}},
 		{"authority commissioned for another installation", func(t *testing.T, f *operationalFixture) *Service {
-			s := redTeamUncommissionedService(f)
-			other := redTeamRealmDomain(t, f, func(r *operationalRealm) { r.installation[0] ^= 0xff })
+			s := uncommissionedService(f)
+			other := changedRealmDomain(t, f, func(r *operationalRealm) { r.installation[0] ^= 0xff })
 			if err := s.commissionOperationalAdmission(context.Background(), other); err == nil {
 				t.Fatal("the store commissioned an authority for an installation its admission row does not name")
 			}
@@ -245,10 +246,10 @@ func TestRedTeamPR13HoldsDenialMatrixAcrossCrashPoints(t *testing.T) {
 		// original attacker: a current view that names another epoch or
 		// installation while it holds this domain's content and token.
 		{"view rewritten to name another epoch", func(t *testing.T, f *operationalFixture) *Service {
-			return redTeamRewrittenViewService(t, f, func(_ *[32]byte, epoch *uint64) { *epoch++ })
+			return rewrittenRealmViewService(t, f, func(_ *[32]byte, epoch *uint64) { *epoch++ })
 		}},
 		{"view rewritten to name another installation", func(t *testing.T, f *operationalFixture) *Service {
-			return redTeamRewrittenViewService(t, f, func(installation *[32]byte, _ *uint64) { installation[0] ^= 0xff })
+			return rewrittenRealmViewService(t, f, func(installation *[32]byte, _ *uint64) { installation[0] ^= 0xff })
 		}},
 		{"authority commissioned and confirmed on another database", func(t *testing.T, f *operationalFixture) *Service {
 			// The one way left to hold a view for another installation: a
@@ -267,12 +268,12 @@ func TestRedTeamPR13HoldsDenialMatrixAcrossCrashPoints(t *testing.T) {
 			return s
 		}},
 		{"artifact revoked", func(t *testing.T, f *operationalFixture) *Service {
-			return operationalProofService(t, f, redTeamRevokeArtifact(t, f))
+			return operationalProofService(t, f, revokeArtifactChange(t, f))
 		}},
 	}
-	for _, seed := range redTeamSeeds() {
+	for _, seed := range interruptedWrites() {
 		t.Run(seed.name, func(t *testing.T) {
-			f, seeded := redTeamSeedFixture(t, seed)
+			f, seeded := interruptedWriteFixture(t, seed)
 			for _, change := range changes {
 				service := change.service(t, f)
 				for _, entry := range []string{"handoff", "recover"} {
@@ -283,7 +284,7 @@ func TestRedTeamPR13HoldsDenialMatrixAcrossCrashPoints(t *testing.T) {
 						out = service.recoverOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
 					}
 					after := operationalPrestageStateAt(t, f)
-					if out.kind == operationalAccepted || out.receipt.Valid() || redTeamEffects(after) != redTeamEffects(seeded) {
+					if out.kind == operationalAccepted || out.receipt.Valid() || retryEffects(after) != retryEffects(seeded) {
 						t.Fatalf("%s/%s gained an effect: kind=%d op=%d write=%d reason=%d before=%+v after=%+v",
 							change.name, entry, out.kind, out.operation, out.write, out.reason, seeded, after)
 					}
@@ -304,7 +305,7 @@ func TestRedTeamPR13HoldsDenialMatrixAcrossCrashPoints(t *testing.T) {
 				}
 				return
 			}
-			if final.kind == operationalAccepted || state.Posts != 0 || redTeamEffects(state) != redTeamEffects(seeded) {
+			if final.kind == operationalAccepted || state.Posts != 0 || retryEffects(state) != retryEffects(seeded) {
 				t.Fatalf("stamped or marked claim dispatched again: kind=%d reason=%d before=%+v after=%+v", final.kind, final.reason, seeded, state)
 			}
 		})
@@ -322,7 +323,7 @@ func TestRedTeamPR13HoldsDenialMatrixAcrossCrashPoints(t *testing.T) {
 // this case does not pin the later sample on its own. The subtest "establish
 // gate/deadline passes between the two samples", where the row stays
 // enabled, does.
-func TestRedTeamPR13HoldsNoNewClaimAfterWithdrawal(t *testing.T) {
+func TestOperationalAdmissionNoNewClaimAfterWithdrawal(t *testing.T) {
 	control := makeOperationalFixture(t, "")
 	if out := control.submit(); out.kind != operationalAccepted || operationalPrestageStateAt(t, control).Claims != 1 {
 		t.Fatalf("control fixture was not accepted: kind=%d reason=%d", out.kind, out.reason)
@@ -357,7 +358,7 @@ func TestRedTeamPR13HoldsNoNewClaimAfterWithdrawal(t *testing.T) {
 // not advance, disclose or read an original sealed for the earlier realm,
 // with or without a matching Service authority. The earlier realm's own
 // authority must be unaffected by those attempts.
-func TestRedTeamPR13HoldsCrossRealmIsolation(t *testing.T) {
+func TestOperationalAdmissionCrossRealmIsolation(t *testing.T) {
 	for _, realm := range []struct {
 		name   string
 		change func(*operationalRealm)
@@ -377,17 +378,17 @@ func TestRedTeamPR13HoldsCrossRealmIsolation(t *testing.T) {
 					}
 				}
 				seeded := operationalPrestageStateAt(t, f)
-				domain := redTeamRealmDomain(t, f, realm.change)
+				domain := changedRealmDomain(t, f, realm.change)
 				// A matching authority cannot exist on this database: its admission
 				// row names the original installation and epoch.
-				matching := redTeamUncommissionedService(f)
+				matching := uncommissionedService(f)
 				if err := matching.commissionOperationalAdmission(context.Background(), domain); err == nil {
 					t.Fatal("the store commissioned an authority for a realm its admission row does not name")
 				}
 				// The red team's matching authority held a view for the changed
 				// realm. That state is rebuilt in memory: this domain's content
 				// and token under realm fields that name the changed realm.
-				rewritten := redTeamRewrittenViewService(t, f, func(installation *[32]byte, epoch *uint64) {
+				rewritten := rewrittenRealmViewService(t, f, func(installation *[32]byte, epoch *uint64) {
 					*installation, *epoch = domain.realm.installation, domain.realm.epoch
 				})
 				if _, ok := rewritten.currentOperationalAdmission(domain.realm); !ok {
@@ -401,7 +402,7 @@ func TestRedTeamPR13HoldsCrossRealmIsolation(t *testing.T) {
 					} {
 						after := operationalPrestageStateAt(t, f)
 						if out.kind != operationalUnavailable || out.run != "" || out.receipt.Valid() ||
-							redTeamEffects(after) != redTeamEffects(seeded) {
+							retryEffects(after) != retryEffects(seeded) {
 							t.Fatalf("%s crossed the realm boundary: kind=%d run=%q reason=%d before=%+v after=%+v",
 								name, out.kind, out.run, out.reason, seeded, after)
 						}
@@ -419,7 +420,7 @@ func TestRedTeamPR13HoldsCrossRealmIsolation(t *testing.T) {
 // Reusing the retained submit key with a different invocation, or presenting
 // the retained delivery as another caller, must not advance or disclose the
 // retained claim under a denying or an allowing authority.
-func TestRedTeamPR13HoldsSubmitKeyReuseAndCallerSubstitution(t *testing.T) {
+func TestOperationalAdmissionSubmitKeyReuseAndCallerSubstitution(t *testing.T) {
 	f := operationalSeedIntent(t)
 	seeded := operationalPrestageStateAt(t, f)
 	var envelope map[string]json.RawMessage
@@ -452,18 +453,18 @@ func TestRedTeamPR13HoldsSubmitKeyReuseAndCallerSubstitution(t *testing.T) {
 	for _, arm := range []struct {
 		name      string
 		configure func(*Service)
-	}{{"denying", redTeamRevokeArtifact(t, f)}, {"allowing", nil}} {
+	}{{"denying", revokeArtifactChange(t, f)}, {"allowing", nil}} {
 		name, service := arm.name, operationalProofService(t, f, arm.configure)
 		allowing = service
 		for _, recovery := range []bool{false, true} {
 			reuse := service.operatePrivateHandoff(context.Background(), f.reopen(), f.domain.caller, reused, recovery)
 			if after := operationalPrestageStateAt(t, f); reuse.kind != operationalConflict || reuse.run != "" || reuse.receipt.Valid() ||
-				redTeamEffects(after) != redTeamEffects(seeded) {
+				retryEffects(after) != retryEffects(seeded) {
 				t.Fatalf("%s key reuse (recovery=%t): kind=%d run=%q reason=%d state=%+v", name, recovery, reuse.kind, reuse.run, reuse.reason, after)
 			}
 			foreign := service.operatePrivateHandoff(context.Background(), f.reopen(), other, f.raw, recovery)
 			if after := operationalPrestageStateAt(t, f); foreign.kind != operationalUnauthorized || foreign.run != "" ||
-				redTeamEffects(after) != redTeamEffects(seeded) {
+				retryEffects(after) != retryEffects(seeded) {
 				t.Fatalf("%s caller substitution (recovery=%t): kind=%d run=%q state=%+v", name, recovery, foreign.kind, foreign.run, after)
 			}
 		}
@@ -485,16 +486,16 @@ func TestRedTeamPR13HoldsSubmitKeyReuseAndCallerSubstitution(t *testing.T) {
 // the allowing Service is the current generation and the denying one is
 // fenced; in the last fourteen the order is reversed, so the denying Service
 // judges the claim and the allowing one is fenced.
-func TestRedTeamPR13HoldsConcurrentDenyingAuthorityNeverWrites(t *testing.T) {
+func TestOperationalAdmissionConcurrentDenyingAuthorityNeverWrites(t *testing.T) {
 	for iteration := 0; iteration < 28; iteration++ {
 		f := operationalSeedIntent(t)
 		var denying, allowing *Service
 		if iteration < 14 {
-			denying = operationalProofService(t, f, redTeamRevokeArtifact(t, f))
+			denying = operationalProofService(t, f, revokeArtifactChange(t, f))
 			allowing = operationalProofService(t, f, nil)
 		} else {
 			allowing = operationalProofService(t, f, nil)
-			denying = operationalProofService(t, f, redTeamRevokeArtifact(t, f))
+			denying = operationalProofService(t, f, revokeArtifactChange(t, f))
 		}
 		allowDomain, denyDomain := f.reopen(), f.reopen()
 		var wait sync.WaitGroup
@@ -556,7 +557,7 @@ func TestRedTeamPR13HoldsConcurrentDenyingAuthorityNeverWrites(t *testing.T) {
 
 // A retry must not follow, adopt or write through a planted object at the
 // assigned run's stage name, under a denying or an allowing authority.
-func TestRedTeamPR13HoldsPlantedStageNameOnRetry(t *testing.T) {
+func TestOperationalAdmissionPlantedStageNameOnRetry(t *testing.T) {
 	for _, plant := range []string{"symlink to directory", "dangling symlink", "directory with symlinked payload", "regular file"} {
 		t.Run(plant, func(t *testing.T) {
 			f := makeOperationalFixture(t, "")
@@ -591,7 +592,7 @@ func TestRedTeamPR13HoldsPlantedStageNameOnRetry(t *testing.T) {
 			for _, arm := range []struct {
 				label     string
 				configure func(*Service)
-			}{{"denying", redTeamRevokeArtifact(t, f)}, {"allowing", nil}} {
+			}{{"denying", revokeArtifactChange(t, f)}, {"allowing", nil}} {
 				label, service := arm.label, operationalProofService(t, f, arm.configure)
 				out := service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
 				after := operationalPrestageStateAt(t, f)
@@ -621,7 +622,7 @@ func TestRedTeamPR13HoldsPlantedStageNameOnRetry(t *testing.T) {
 // custody. Any in-place change to the retained object must refuse the retry
 // under an allowing authority without advancing, staging or POSTing, and
 // restoring the exact bytes must let the retry complete.
-func TestRedTeamPR13HoldsSealedOriginalTamperRefused(t *testing.T) {
+func TestOperationalAdmissionSealedOriginalTamperRefused(t *testing.T) {
 	f := operationalSeedIntent(t)
 	seeded := operationalPrestageStateAt(t, f)
 	objects := filepath.Join(f.root, "objects", "v1")
@@ -657,7 +658,7 @@ func TestRedTeamPR13HoldsSealedOriginalTamperRefused(t *testing.T) {
 		out := f.service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
 		after := operationalPrestageStateAt(t, f)
 		overwrite(at, sealed[at])
-		if out.kind != operationalUnavailable || out.run != "" || out.receipt.Valid() || redTeamEffects(after) != redTeamEffects(seeded) {
+		if out.kind != operationalUnavailable || out.run != "" || out.receipt.Valid() || retryEffects(after) != retryEffects(seeded) {
 			t.Fatalf("tampered sealed original at %d/%d was used: kind=%d reason=%d before=%+v after=%+v", at, len(sealed), out.kind, out.reason, seeded, after)
 		}
 	}
@@ -673,7 +674,7 @@ func TestRedTeamPR13HoldsSealedOriginalTamperRefused(t *testing.T) {
 // contract signs whitespace-normalized claims, and the seal is outside the
 // signature); it must never qualify a record whose signed content differs or
 // whose spelling is not the exact canonical encoding.
-func TestRedTeamPR13HoldsChangedEvidenceNeverQualifies(t *testing.T) {
+func TestOperationalAdmissionChangedEvidenceNeverQualifies(t *testing.T) {
 	f := makeOperationalFixture(t, "")
 	original := operationalV2Original(t, f)
 	record := original.resolved.provenanceRecord
@@ -809,7 +810,7 @@ func TestRedTeamPR13HoldsChangedEvidenceNeverQualifies(t *testing.T) {
 	refuse("oversize", record+strings.Repeat(" ", maxOperationalEvidenceBytes))
 }
 
-func FuzzRedTeamPR13DecodeOperationalEvidence(f *testing.F) {
+func FuzzDecodeOperationalEvidence(f *testing.F) {
 	for _, seed := range []string{"", "{}", "null", `{"claims":{},"seal":{}}`, `{"claims":{"package":{"identity":{}}},"seal":{"key_id":"k"}}`, "[]", `"x"`, "\xff"} {
 		f.Add(seed)
 	}
@@ -825,7 +826,7 @@ func FuzzRedTeamPR13DecodeOperationalEvidence(f *testing.F) {
 	})
 }
 
-func FuzzRedTeamPR13ParsePrivateReplayDelivery(f *testing.F) {
+func FuzzParsePrivateReplayDelivery(f *testing.F) {
 	const digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 	f.Add([]byte(`{"schema_version":"` + reliableSubmitRequestSchemaV1 + `","reliable_submit":{"contract":"` + reliableSubmitContractV1 +
 		`","submit_key":"MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE"},"invocation":{"schema_version":"v1","artifact_digest":"` + digest +
@@ -867,7 +868,7 @@ func FuzzRedTeamPR13ParsePrivateReplayDelivery(f *testing.F) {
 // read) and W1 (range, address and write-through counted as reads) findings.
 // The test fails until the guard sees these shapes or the owner document
 // names them as outside its claim and this table is narrowed to match.
-func TestRedTeamPR13GuardAccessInventoryEscapes(t *testing.T) {
+func TestOperationalAdmissionGuardAccessInventoryEscapes(t *testing.T) {
 	const inner = "type inner struct{ n int }; "
 	const flag = "type Service struct{ trustModelVerified bool; other int }; "
 	for _, test := range []struct {

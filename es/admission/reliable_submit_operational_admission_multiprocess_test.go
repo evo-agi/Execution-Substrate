@@ -2,7 +2,7 @@ package admission
 
 // Red-team regression tests for PR #12 at 4416699 (report 28-redteam.md):
 // crashes and contention across processes and on the writer lock of the store.
-// They go beyond TestRedTeamPR12CombinedSIGKILLAtRandomInstants (one kill of
+// They go beyond TestOperationalAdmissionSIGKILLAtRandomInstants (one kill of
 // one process) and the two-process test with a chosen winner: a second kill
 // lands in the recovery of the first, several live processes race for one
 // claim with nothing ordering them, and a foreign connection takes the writer
@@ -23,24 +23,24 @@ import (
 	"execution-substrate/es/admission/internal/reliablesubmit"
 )
 
-// redTeam3KillWindow is the span after the barrier in which a child is
-// killed: lower bound and width in milliseconds (ES_RT_KILL_WINDOW_MS, as in
+// killWindow is the span after the barrier in which a child is
+// killed: lower bound and width in milliseconds (ES_TEST_KILL_WINDOW_MS, as in
 // the adopted SIGKILL test).
-func redTeam3KillWindow(t *testing.T) (int, int) {
+func killWindow(t *testing.T) (int, int) {
 	t.Helper()
 	low, span := 0, 70
-	if v := os.Getenv("ES_RT_KILL_WINDOW_MS"); v != "" {
+	if v := os.Getenv("ES_TEST_KILL_WINDOW_MS"); v != "" {
 		if _, err := fmt.Sscan(v, &low, &span); err != nil || span <= 0 {
-			t.Fatalf("ES_RT_KILL_WINDOW_MS=%q", v)
+			t.Fatalf("ES_TEST_KILL_WINDOW_MS=%q", v)
 		}
 	}
 	return low, span
 }
 
-// redTeam3ChildPath writes the fixture of a child that reports its result
+// childFixturePath writes the fixture of a child that reports its result
 // without asserting one. The sentinel's hold before the pre-stage turn is
 // answered in advance, so the child never waits there.
-func redTeam3ChildPath(t *testing.T, f *operationalFixture) string {
+func childFixturePath(t *testing.T, f *operationalFixture) string {
 	t.Helper()
 	fixture := f.childFixture()
 	fixture.HoldBeforePrestage = true
@@ -55,13 +55,13 @@ func redTeam3ChildPath(t *testing.T, f *operationalFixture) string {
 	return path
 }
 
-// redTeam3Child is one started child that waits at its barrier.
-type redTeam3Child struct {
+// barrierChild is one started child that waits at its barrier.
+type barrierChild struct {
 	operationalChild
 	kill context.CancelFunc
 }
 
-func redTeam3StartChild(t *testing.T, path string) redTeam3Child {
+func startBarrierChild(t *testing.T, path string) barrierChild {
 	t.Helper()
 	ctx, kill := context.WithCancel(context.Background())
 	t.Cleanup(kill)
@@ -73,12 +73,12 @@ func redTeam3StartChild(t *testing.T, path string) redTeam3Child {
 	case <-time.After(60 * time.Second):
 		t.Fatal("child readiness timeout")
 	}
-	return redTeam3Child{operationalChild: child, kill: kill}
+	return barrierChild{operationalChild: child, kill: kill}
 }
 
 // release lets the child pass its barrier and, in advance, the hold before
 // the pre-stage turn.
-func (c redTeam3Child) release(t *testing.T) {
+func (c barrierChild) release(t *testing.T) {
 	t.Helper()
 	if _, err := fmt.Fprint(c.input, "go\ngo\n"); err != nil {
 		t.Fatal(err)
@@ -86,7 +86,7 @@ func (c redTeam3Child) release(t *testing.T) {
 }
 
 // wait returns the kind the child reported, or -1 when it died first.
-func (c redTeam3Child) wait(t *testing.T) int {
+func (c barrierChild) wait(t *testing.T) int {
 	t.Helper()
 	select {
 	case logs := <-c.result:
@@ -99,7 +99,7 @@ func (c redTeam3Child) wait(t *testing.T) int {
 				return kind
 			}
 		}
-		if os.Getenv("ES_RT_KILL_LOGS") != "" {
+		if os.Getenv("ES_TEST_KILL_LOGS") != "" {
 			t.Logf("child logs:\n%s", logs)
 		}
 		return -1
@@ -109,10 +109,10 @@ func (c redTeam3Child) wait(t *testing.T) int {
 	}
 }
 
-// redTeam3Durable checks what holds after any crash or race: the store opens
+// assertDurableAfterCrash checks what holds after any crash or race: the store opens
 // and is sound, one claim exists, nothing was sent twice, and the claim never
 // moved backwards.
-func redTeam3Durable(t *testing.T, f *operationalFixture, before operationalPrestageState, what string) operationalPrestageState {
+func assertDurableAfterCrash(t *testing.T, f *operationalFixture, before operationalPrestageState, what string) operationalPrestageState {
 	t.Helper()
 	var integrity string
 	if err := f.db.QueryRow("PRAGMA integrity_check").Scan(&integrity); err != nil || integrity != "ok" {
@@ -126,15 +126,15 @@ func redTeam3Durable(t *testing.T, f *operationalFixture, before operationalPres
 	return state
 }
 
-// redTeam3Survivor lets the fixture's own Service, a live process of the same
+// finishWithSurvivor lets the fixture's own Service, a live process of the same
 // generation, take the claim after the others ended, and names the end state.
 // Every end state other than completion is one the owner document accepts
 // after a crash: charged stage residue, or a marker without its sender.
-func redTeam3Survivor(t *testing.T, f *operationalFixture, before operationalPrestageState, what string) string {
+func finishWithSurvivor(t *testing.T, f *operationalFixture, before operationalPrestageState, what string) string {
 	t.Helper()
 	ctx := context.Background()
 	out := f.service.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
-	after := redTeam3Durable(t, f, before, what+": survivor")
+	after := assertDurableAfterCrash(t, f, before, what+": survivor")
 	switch {
 	case out.kind == operationalAccepted:
 		if after.Posts != 1 || !after.Receipt || after.Revision != 6 {
@@ -147,7 +147,7 @@ func redTeam3Survivor(t *testing.T, f *operationalFixture, before operationalPre
 		return "stage residue"
 	case after.Posts == 1:
 		again := f.service.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
-		redTeam3Durable(t, f, after, what+": second survivor call")
+		assertDurableAfterCrash(t, f, after, what+": second survivor call")
 		return fmt.Sprintf("sent by a dead process, then kind %d", again.kind)
 	default:
 		t.Fatalf("%s: unexpected end state: out=%s before=%+v after=%+v", what, operationalResultText(out), before, after)
@@ -155,9 +155,9 @@ func redTeam3Survivor(t *testing.T, f *operationalFixture, before operationalPre
 	}
 }
 
-// redTeam3Checkpoints truncates the write-ahead log from a foreign connection
+// foreignCheckpoints truncates the write-ahead log from a foreign connection
 // until the returned function is called.
-func redTeam3Checkpoints(f *operationalFixture, enabled bool) func() {
+func foreignCheckpoints(f *operationalFixture, enabled bool) func() {
 	if !enabled {
 		return func() {}
 	}
@@ -185,30 +185,30 @@ func redTeam3Checkpoints(f *operationalFixture, enabled bool) func() {
 // stays sound, the claim never moves backwards, nothing is sent twice, and
 // the surviving process completes the claim with exactly one POST or leaves it
 // in a documented stopped state without a second POST.
-func TestRedTeamPR12HeadTwoSIGKILLsThenASurvivor(t *testing.T) {
-	random := rand.New(rand.NewSource(redTeam3Seed(t)))
-	low, span := redTeam3KillWindow(t)
+func TestOperationalAdmissionTwoSIGKILLsThenASurvivor(t *testing.T) {
+	random := rand.New(rand.NewSource(raceSeed(t)))
+	low, span := killWindow(t)
 	outcomes := map[string]int{}
-	for round, rounds := 0, redTeam3Rounds(t, 16); round < rounds; round++ {
+	for round, rounds := 0, raceRounds(t, 16); round < rounds; round++ {
 		delays := []time.Duration{time.Duration(low+random.Intn(span)) * time.Millisecond,
 			time.Duration(low+random.Intn(span)) * time.Millisecond}
 		checkpoints := round%2 == 1
 		t.Run(fmt.Sprintf("round %d after %v and %v checkpoints %t", round, delays[0], delays[1], checkpoints), func(t *testing.T) {
 			f, _, state := operationalSeedAt(t, reliablesubmit.OperationalEstablish)
-			path := redTeam3ChildPath(t, f)
-			stop := redTeam3Checkpoints(f, checkpoints)
+			path := childFixturePath(t, f)
+			stop := foreignCheckpoints(f, checkpoints)
 			trace := ""
 			for i, delay := range delays {
-				child := redTeam3StartChild(t, path)
+				child := startBarrierChild(t, path)
 				child.release(t)
 				time.Sleep(delay)
 				child.kill() // exec.CommandContext sends SIGKILL
 				kind := child.wait(t)
-				state = redTeam3Durable(t, f, state, fmt.Sprintf("after kill %d", i+1))
+				state = assertDurableAfterCrash(t, f, state, fmt.Sprintf("after kill %d", i+1))
 				trace += fmt.Sprintf("kill %d: child kind %d, revision %d, posts %d; ", i+1, kind, state.Revision, state.Posts)
 			}
 			stop()
-			outcome := redTeam3Survivor(t, f, state, "two kills")
+			outcome := finishWithSurvivor(t, f, state, "two kills")
 			outcomes[outcome]++
 			t.Logf("%s outcome=%s", trace, outcome)
 		})
@@ -221,11 +221,11 @@ func TestRedTeamPR12HeadTwoSIGKILLsThenASurvivor(t *testing.T) {
 // killed at a random instant. Nothing is sent twice. When no process is
 // killed the claim is not lost: after the race one more delivery ends with
 // exactly one POST and the receipt.
-func TestRedTeamPR12HeadLiveProcessesRaceForOneClaim(t *testing.T) {
-	random := rand.New(rand.NewSource(redTeam3Seed(t)))
-	low, span := redTeam3KillWindow(t)
+func TestOperationalAdmissionLiveProcessesRaceForOneClaim(t *testing.T) {
+	random := rand.New(rand.NewSource(raceSeed(t)))
+	low, span := killWindow(t)
 	outcomes := map[string]int{}
-	for round, rounds := 0, redTeam3Rounds(t, 12); round < rounds; round++ {
+	for round, rounds := 0, raceRounds(t, 12); round < rounds; round++ {
 		victim, delay := -1, time.Duration(0)
 		if round%3 == 2 {
 			victim, delay = random.Intn(3), time.Duration(low+random.Intn(span))*time.Millisecond
@@ -235,8 +235,8 @@ func TestRedTeamPR12HeadLiveProcessesRaceForOneClaim(t *testing.T) {
 		t.Run(fmt.Sprintf("round %d victim %d after %v", round, victim, delay), func(t *testing.T) {
 			ctx := context.Background()
 			f, _, seeded := operationalSeedAt(t, reliablesubmit.OperationalEstablish)
-			path := redTeam3ChildPath(t, f)
-			children := []redTeam3Child{redTeam3StartChild(t, path), redTeam3StartChild(t, path), redTeam3StartChild(t, path)}
+			path := childFixturePath(t, f)
+			children := []barrierChild{startBarrierChild(t, path), startBarrierChild(t, path), startBarrierChild(t, path)}
 			own := f.reopen()
 			parent := make(chan operationalHandoffResult, 1)
 			for _, child := range children {
@@ -264,11 +264,11 @@ func TestRedTeamPR12HeadLiveProcessesRaceForOneClaim(t *testing.T) {
 			if out.kind == operationalAccepted {
 				accepted++
 			}
-			raced := redTeam3Durable(t, f, seeded, "after the race")
+			raced := assertDurableAfterCrash(t, f, seeded, "after the race")
 			if accepted > 0 && (raced.Posts != 1 || !raced.Receipt) {
 				t.Fatalf("accepted without the one POST and its receipt: children=%sparent=%d state=%+v", kinds, out.kind, raced)
 			}
-			outcome := redTeam3Survivor(t, f, raced, "after the race")
+			outcome := finishWithSurvivor(t, f, raced, "after the race")
 			if victim < 0 && outcome != "completed" {
 				t.Fatalf("no process was killed and the claim was lost: children=%sparent=%d raced=%+v outcome=%s",
 					kinds, out.kind, raced, outcome)
@@ -285,9 +285,9 @@ func TestRedTeamPR12HeadLiveProcessesRaceForOneClaim(t *testing.T) {
 // truncates the write-ahead log in between, while a fresh delivery runs.
 // Short contention neither strands the claim nor repeats an effect: the
 // delivery completes with exactly one POST and the receipt.
-func TestRedTeamPR12HeadShortWriterLockContentionDoesNotStrandAClaim(t *testing.T) {
-	seed := redTeam3Seed(t)
-	for round, rounds := 0, redTeam3Rounds(t, 16); round < rounds; round++ {
+func TestOperationalAdmissionShortWriterLockContentionDoesNotStrandAClaim(t *testing.T) {
+	seed := raceSeed(t)
+	for round, rounds := 0, raceRounds(t, 16); round < rounds; round++ {
 		t.Run(fmt.Sprintf("round %d", round), func(t *testing.T) {
 			ctx := context.Background()
 			f := makeOperationalFixture(t, "")

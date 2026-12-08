@@ -65,7 +65,7 @@ func (h callerDeclarationHarness) run(request PrepareRequest) callerDeclarationO
 	var outcome callerDeclarationOutcome
 
 	newService := func() (*Service, *signedPayloadHandler, string, string) {
-		service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, h.fixture)
+		service, stagingRoot, resultsRoot := newAdmissionTestService(t, h.fixture)
 		service.admissionPolicyEvaluator = payloadBlindAdmissionPolicy{}
 		handler := newSignedPayloadHandler(t, h.fixture, h.payload)
 		if h.mount != nil {
@@ -242,13 +242,13 @@ var mustBeReservedEnvironmentPrefixes = []string{
 
 var mustBeReservedEnvironmentSuffixes = []string{"INSECURE_SKIP_VERIFY"}
 
-// redTeam74FamilyKeys are the keys red-team report 19 on PR #74 found
+// previouslyOpenFamilyKeys are the keys red-team report 19 on PR #74 found
 // admitted when a package declared them. Each is now reserved by name or by
 // family. Of the others it listed, TEXTDOMAINDIR and LANGUAGE are reserved by
 // name since re-check 23 and report 24 (see
 // TestReservedEnvironmentKeySetIsPinned), and the five that stay unreserved
 // are in TestOrdinaryEnvironmentKeysAreNotReserved.
-var redTeam74FamilyKeys = []string{
+var previouslyOpenFamilyKeys = []string{
 	"XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "XDG_DATA_HOME", "XDG_DATA_DIRS", "XDG_CACHE_HOME",
 	"VAULT_AGENT_ADDR", "VAULT_PROXY_ADDR", "VAULT_HTTP_PROXY", "VAULT_SKIP_VERIFY", "VAULT_TLS_SERVER_NAME",
 	"VAULT_CAPATH", "VAULT_CLIENT_CERT", "VAULT_CLIENT_KEY", "VAULT_TOKEN",
@@ -273,11 +273,11 @@ var redTeam74FamilyKeys = []string{
 	"NOMAD_META_run_id",
 }
 
-func TestReservedFamiliesCoverTheKeysTheRedTeamFoundOpen(t *testing.T) {
-	if len(redTeam74FamilyKeys) != 87 {
-		t.Fatalf("expected the 87 keys report 19 found open and this repair reserves, got %d", len(redTeam74FamilyKeys))
+func TestReservedFamiliesCoverEveryPreviouslyOpenKey(t *testing.T) {
+	if len(previouslyOpenFamilyKeys) != 87 {
+		t.Fatalf("expected the 87 keys report 19 found open and this repair reserves, got %d", len(previouslyOpenFamilyKeys))
 	}
-	for _, key := range redTeam74FamilyKeys {
+	for _, key := range previouslyOpenFamilyKeys {
 		if !isReservedRuntimeEnvKey(key) {
 			t.Errorf("%q is not reserved", key)
 		}

@@ -873,7 +873,7 @@ probe_control_plane_host_loopback() {
 
   temp_dir="$(mktemp -d)"
   probe_path="${temp_dir}/index.html"
-  printf 'slice0-host-loopback-ok\n' >"${probe_path}"
+  printf 'bringup-host-loopback-ok\n' >"${probe_path}"
   image="$(control_plane_image_ref)"
 
   port="$(python3 -I - <<'PY'
@@ -895,7 +895,7 @@ PY
     echo "slice-0 requires Docker host networking that can reach host loopback from a container; current host does not provide that capability" >&2
     return 1
   fi
-  if [[ "${output}" != "slice0-host-loopback-ok" ]]; then
+  if [[ "${output}" != "bringup-host-loopback-ok" ]]; then
     echo "slice-0 requires Docker host networking that preserves host loopback semantics; probe returned unexpected output" >&2
     return 1
   fi

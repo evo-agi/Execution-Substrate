@@ -10,7 +10,7 @@ import (
 
 func TestAdmissionPolicyPrepareRejectsSelectedStaticScriptPayloadSafely(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 	rawFixture := selectedPatternFixtureText()
 	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(rawFixture),
@@ -67,7 +67,7 @@ func TestAdmissionPolicyPrepareRejectsSelectedStaticScriptPayloadSafely(t *testi
 
 func TestAdmissionPolicySubmitBackstopRejectsBeforeStagingAndNomad(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 	rawFixture := selectedPatternFixtureText()
 	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(rawFixture),
@@ -118,7 +118,7 @@ func TestAdmissionPolicySubmitBackstopRejectsBeforeStagingAndNomad(t *testing.T)
 
 func TestConfiguredStaticScriptLiteralDenyPrepareRejectsConfiguredMarkerSafely(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 	marker := configuredPolicyFixtureMarker()
 	configureConfiguredStaticScriptLiteralDenyService(service, marker)
 	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
@@ -173,7 +173,7 @@ func TestConfiguredStaticScriptLiteralDenyPrepareRejectsConfiguredMarkerSafely(t
 
 func TestConfiguredStaticScriptLiteralDenySubmitBackstopRejectsBeforeStagingAndNomad(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 	marker := configuredPolicyFixtureMarker()
 	configureConfiguredStaticScriptLiteralDenyService(service, marker)
 	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
@@ -225,7 +225,7 @@ func TestConfiguredStaticScriptLiteralDenySubmitBackstopRejectsBeforeStagingAndN
 
 func TestConfiguredStaticScriptLiteralDenyDisabledModeAllowsMatchingPayload(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 	marker := configuredPolicyFixtureMarker()
 	configureConfiguredStaticScriptLiteralDenyServiceMode(service, esconfig.ConfiguredStaticScriptLiteralDenyModeDisabled, marker)
 	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
@@ -274,7 +274,7 @@ func TestConfiguredStaticScriptLiteralDenyDisabledModeAllowsMatchingPayload(t *t
 
 func TestAdmissionPolicyAllowsBenignControlPlaneNormalShellCompatibilityPath(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 	service.cfg.Execution = controlPlaneNormalShellProfileExecutionConfig()
 	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
@@ -321,7 +321,7 @@ func TestAdmissionPolicyAllowsBenignControlPlaneNormalShellCompatibilityPath(t *
 
 func TestAdmissionPolicyPreservesUnsupportedRuntimeProfileResult(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})

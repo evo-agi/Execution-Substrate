@@ -14,7 +14,7 @@ import (
 )
 
 func TestSubmitFlowUsesPlatformOwnedIdentityForVaultLoginAndSecretRead(t *testing.T) {
-	requireSlice1RuntimeIdentityCapabilities(t)
+	requireRuntimeIdentityCapabilities(t)
 
 	gateway := dockerBridgeGateway(t)
 	mockVault := startMockVaultCompatServer(t, newExecutionWorkspaceTempDir(t, "mock-vault-"), mockVaultCompatServerOptions{

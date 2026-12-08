@@ -12,7 +12,7 @@ import (
 	"execution-substrate/es/internal/staticarchive/testcorpus"
 )
 
-func TestA2RuntimeEntrypointInterpretation(t *testing.T) {
+func TestRuntimeEntrypointInterpretation(t *testing.T) {
 	for _, fixture := range testcorpus.Cases() {
 		t.Run(fixture.Name, func(t *testing.T) {
 			archive, err := testcorpus.Archive(fixture.Entries, nil)
@@ -20,7 +20,7 @@ func TestA2RuntimeEntrypointInterpretation(t *testing.T) {
 				t.Fatal(err)
 			}
 			workDir := t.TempDir()
-			err = extractWorkloadArchive(a2RuntimeArchivePath(t, archive), workDir)
+			err = extractWorkloadArchive(corpusRuntimeArchivePath(t, archive), workDir)
 			content, readErr := os.ReadFile(filepath.Join(workDir, "entrypoint"))
 			if fixture.Valid {
 				if err != nil || readErr != nil {
@@ -44,11 +44,11 @@ func TestA2RuntimeEntrypointInterpretation(t *testing.T) {
 	}
 }
 
-func TestA2SparseRuntimeRefusal(t *testing.T) {
+func TestSparseRuntimeRefusal(t *testing.T) {
 	for _, fixture := range testcorpus.SparseCases() {
 		t.Run(fixture.Name, func(t *testing.T) {
 			workDir := t.TempDir()
-			err := extractWorkloadArchive(a2RuntimeArchivePath(t, a2RuntimeArchive(t, fixture.Entries, nil)), workDir)
+			err := extractWorkloadArchive(corpusRuntimeArchivePath(t, corpusRuntimeArchive(t, fixture.Entries, nil)), workDir)
 			if err == nil {
 				t.Fatal("sparse archive extracted successfully")
 			}
@@ -67,11 +67,11 @@ func TestA2SparseRuntimeRefusal(t *testing.T) {
 	}
 }
 
-func TestA2OnceOnlyDestinationAgreement(t *testing.T) {
+func TestOnceOnlyDestinationAgreement(t *testing.T) {
 	for _, fixture := range testcorpus.OnceOnlyCases() {
 		t.Run(fixture.Name, func(t *testing.T) {
 			workDir := t.TempDir()
-			if err := extractWorkloadArchive(a2RuntimeArchivePath(t, a2RuntimeArchive(t, fixture.Entries, nil)), workDir); err != nil {
+			if err := extractWorkloadArchive(corpusRuntimeArchivePath(t, corpusRuntimeArchive(t, fixture.Entries, nil)), workDir); err != nil {
 				t.Fatalf("once-cleaned archive refused: %v", err)
 			}
 			entrypoint, err := os.ReadFile(filepath.Join(workDir, "entrypoint"))
@@ -114,7 +114,7 @@ func TestA2OnceOnlyDestinationAgreement(t *testing.T) {
 	}
 }
 
-func TestA2RuntimeStreamTailRefusal(t *testing.T) {
+func TestRuntimeStreamTailRefusal(t *testing.T) {
 	benign := testcorpus.Entry{Name: "entrypoint", Body: []byte(testcorpus.BenignText)}
 	base, err := testcorpus.Archive([]testcorpus.Entry{benign, {Name: "support/data", Body: []byte("ok")}}, nil)
 	if err != nil {
@@ -137,12 +137,12 @@ func TestA2RuntimeStreamTailRefusal(t *testing.T) {
 		{"truncated late gzip", base[:len(base)-5], false},
 		{"truncated late member with valid gzip", truncatedLate, false},
 		{"concatenated gzip", append(bytes.Clone(base), base...), false},
-		{"nonzero decoded tar tail", a2RuntimeArchive(t, []testcorpus.Entry{benign}, []byte{1}), false},
-		{"zero decoded tar tail", a2RuntimeArchive(t, []testcorpus.Entry{benign}, []byte{0}), true},
-		{"late unsupported", a2RuntimeArchive(t, []testcorpus.Entry{benign, {Name: "support/link", Type: tar.TypeSymlink}}, nil), false},
+		{"nonzero decoded tar tail", corpusRuntimeArchive(t, []testcorpus.Entry{benign}, []byte{1}), false},
+		{"zero decoded tar tail", corpusRuntimeArchive(t, []testcorpus.Entry{benign}, []byte{0}), true},
+		{"late unsupported", corpusRuntimeArchive(t, []testcorpus.Entry{benign, {Name: "support/link", Type: tar.TypeSymlink}}, nil), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := extractWorkloadArchive(a2RuntimeArchivePath(t, tc.payload), t.TempDir())
+			err := extractWorkloadArchive(corpusRuntimeArchivePath(t, tc.payload), t.TempDir())
 			if tc.valid && err != nil {
 				t.Fatalf("valid archive rejected: %v", err)
 			}
@@ -153,7 +153,7 @@ func TestA2RuntimeStreamTailRefusal(t *testing.T) {
 	}
 }
 
-func a2RuntimeArchive(t *testing.T, entries []testcorpus.Entry, trailing []byte) []byte {
+func corpusRuntimeArchive(t *testing.T, entries []testcorpus.Entry, trailing []byte) []byte {
 	t.Helper()
 	payload, err := testcorpus.Archive(entries, trailing)
 	if err != nil {
@@ -162,7 +162,7 @@ func a2RuntimeArchive(t *testing.T, entries []testcorpus.Entry, trailing []byte)
 	return payload
 }
 
-func a2RuntimeArchivePath(t *testing.T, payload []byte) string {
+func corpusRuntimeArchivePath(t *testing.T, payload []byte) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "payload.tar.gz")
 	if err := os.WriteFile(path, payload, 0o600); err != nil {

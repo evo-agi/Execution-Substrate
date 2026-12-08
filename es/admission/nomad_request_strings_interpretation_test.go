@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// redTeam31Rewritten pairs request strings that hold no "${", no "%{" and no
+// nomadRewrittenStrings pairs request strings that hold no "${", no "%{" and no
 // NUL byte with what a workload receives when Nomad's client has decoded them
 // as part of a task's driver configuration. The client parses every string of
 // that configuration as an HCL template and makes a cty string of it. The
@@ -19,7 +19,7 @@ import (
 // (stripUTF8BOM) and hclsyntax/parser_template.go parseExpr
 // (cty.StringVal(tok.Val)); go-cty v1.19.0 cty/value_init.go StringVal and
 // cty/ctystrings/normalize.go (norm.NFC.String).
-var redTeam31Rewritten = []struct{ written, received string }{
+var nomadRewrittenStrings = []struct{ written, received string }{
 	{"\ufeff--flag", "--flag"},  // a leading byte order mark is removed
 	{"cafe\u0301", "caf\u00e9"}, // e and a combining acute accent become one letter
 	{"\u212a", "K"},             // KELVIN SIGN becomes the Latin capital K
@@ -28,9 +28,9 @@ var redTeam31Rewritten = []struct{ written, received string }{
 	{"a\u0302\u0323", "\u1ead"}, // marks in another order become one letter
 }
 
-// redTeam31SentConfig returns the arguments and the mount targets of the one
+// nomadSentConfig returns the arguments and the mount targets of the one
 // task of job, which is the "Job" member of a registration.
-func redTeam31SentConfig(t *testing.T, job []byte) (args, targets []string) {
+func nomadSentConfig(t *testing.T, job []byte) (args, targets []string) {
 	t.Helper()
 	var sent struct {
 		TaskGroups []struct {
@@ -71,8 +71,8 @@ func redTeam31SentConfig(t *testing.T, job []byte) (args, targets []string) {
 //
 // The test passes once ES either refuses such an argument before it sends
 // anything, or sends the form the workload will receive.
-func TestRedTeamRecheck31NomadDoesNotRewriteAdmittedArguments(t *testing.T) {
-	for i, sample := range redTeam31Rewritten {
+func TestNomadDoesNotRewriteAdmittedArguments(t *testing.T) {
+	for i, sample := range nomadRewrittenStrings {
 		t.Run(fmt.Sprintf("ordinary path sample %d", i), func(t *testing.T) {
 			fixture, payload := nomadStringsFixture(t, "", "")
 			request := fixture.prepareRequest()
@@ -91,7 +91,7 @@ func TestRedTeamRecheck31NomadDoesNotRewriteAdmittedArguments(t *testing.T) {
 			if err := json.Unmarshal(bodies[0], &registration); err != nil {
 				t.Fatal(err)
 			}
-			args, _ := redTeam31SentConfig(t, registration.Job)
+			args, _ := nomadSentConfig(t, registration.Job)
 			if last := args[len(args)-1]; last != sample.received {
 				t.Fatalf("the job sent to Nomad carries the caller's argument %+q, which Nomad's client hands to the workload as %+q", last, sample.received)
 			}
@@ -109,7 +109,7 @@ func TestRedTeamRecheck31NomadDoesNotRewriteAdmittedArguments(t *testing.T) {
 				}
 				return
 			}
-			args, _ := redTeam31SentConfig(t, job)
+			args, _ := nomadSentConfig(t, job)
 			if last := args[len(args)-1]; last != sample.received {
 				t.Fatalf("the job sent to Nomad carries the caller's argument %+q, which Nomad's client hands to the workload as %+q (result %s)",
 					last, sample.received, operationalResultText(out))
@@ -125,7 +125,7 @@ func TestRedTeamRecheck31NomadDoesNotRewriteAdmittedArguments(t *testing.T) {
 // other, after ES has answered that the run was submitted.
 //
 // The test passes once such a pair is refused before anything is sent.
-func TestRedTeamRecheck31MountTargetsStayDistinctForNomad(t *testing.T) {
+func TestMountTargetsStayDistinctForNomad(t *testing.T) {
 	for name, pair := range map[string][2]string{
 		"same path after normalization":   {"/caf\u00e9", "/cafe\u0301"},
 		"nested path after normalization": {"/caf\u00e9", "/cafe\u0301/inner"},
@@ -161,12 +161,12 @@ func TestRedTeamRecheck31MountTargetsStayDistinctForNomad(t *testing.T) {
 // The test passes once a request that Nomad refuses for its memory is refused
 // before the private path stores a claim and before the ordinary path sends
 // anything.
-func TestRedTeamRecheck31MemoryBelowNomadMinimumIsRefusedFirst(t *testing.T) {
+func TestMemoryBelowNomadMinimumIsRefusedFirst(t *testing.T) {
 	const nomadMinimumMemoryMB = 10
 	for _, memory := range []int{1, 9} {
 		t.Run(fmt.Sprintf("private path memory_mb %d", memory), func(t *testing.T) {
 			f := makeOperationalFixture(t, "", "alpha")
-			f.raw = redTeam3RequestVariant(t, f, func(outer, _ map[string]any) {
+			f.raw = operationalRequestVariant(t, f, func(outer, _ map[string]any) {
 				outer["resources"] = map[string]any{"cpu": 1, "memory_mb": memory}
 			})
 			out := f.submit()

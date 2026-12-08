@@ -1993,7 +1993,7 @@ func operationalMemberReferences(packages []*typedProductionPackage, member type
 	var references []typedReference
 	for _, pkg := range packages {
 		references = append(references, pkg.referencesMatching(func(candidate types.Object) bool {
-			return trancheB1ObjectIdentity(candidate) == trancheB1ObjectIdentity(member)
+			return planObjectIdentity(candidate) == planObjectIdentity(member)
 		})...)
 		if method, ok := member.(*types.Func); ok {
 			references = append(references, pkg.dynamicMethodReferences(method)...)

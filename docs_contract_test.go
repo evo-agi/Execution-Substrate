@@ -127,7 +127,7 @@ func assertContainsNone(t *testing.T, label string, text string, forbidden ...st
 	testutil.ContainsNone(t, label, text, forbidden...)
 }
 
-var trancheB1ForbiddenDocumentationClaims = []string{
+var semanticOwnershipForbiddenDocumentationClaims = []string{
 	"semantic plan is complete effect identity",
 	"semantic plan is complete provider-effect identity",
 	"semantic-plan equality implies provider-job equality",
@@ -149,9 +149,9 @@ var trancheB1ForbiddenDocumentationClaims = []string{
 	"caller mutation is safe after entry",
 }
 
-func trancheB1DocumentationContradiction(section string) string {
+func semanticOwnershipDocumentationContradiction(section string) string {
 	normalized := strings.ToLower(compactText(section))
-	for _, forbidden := range trancheB1ForbiddenDocumentationClaims {
+	for _, forbidden := range semanticOwnershipForbiddenDocumentationClaims {
 		if strings.Contains(normalized, forbidden) {
 			return forbidden
 		}
@@ -159,7 +159,7 @@ func trancheB1DocumentationContradiction(section string) string {
 	return ""
 }
 
-func assertTrancheB1DocumentationSection(t *testing.T, label string, section string) {
+func assertSemanticOwnershipDocumentationSection(t *testing.T, label string, section string) {
 	t.Helper()
 
 	assertContainsAll(t, label, strings.ToLower(compactText(section)),
@@ -176,7 +176,7 @@ func assertTrancheB1DocumentationSection(t *testing.T, label string, section str
 		"reliable keyed-submit runtime remains unwired",
 		"native linux runtime validation",
 	)
-	if contradiction := trancheB1DocumentationContradiction(section); contradiction != "" {
+	if contradiction := semanticOwnershipDocumentationContradiction(section); contradiction != "" {
 		t.Fatalf("%s contains contradictory B1 claim %q", label, contradiction)
 	}
 }
@@ -378,7 +378,7 @@ func TestResolvedPlanDocumentationTruthAndFiniteInventoriesContract(t *testing.T
 		"`staging_custody_test.go:TestStagingCustodyRefusesEveryPreExistingObjectWithoutChangingIt`",
 		"`writablestate_readiness_test.go:newSyntheticNormalizedRunFixture`",
 		"The direct test-only callers of `materializeExecutionInputs` are exactly",
-		"`executionpackage_test.go:TestTrancheB2TrustMaterializationCauseUsesFixedPublicError`",
+		"`executionpackage_test.go:TestTrustMaterializationCauseUsesFixedPublicError`",
 		"`executionpackage_test.go:(*Service).stageExecutionInputs`",
 		"Synthetic source strings in guardrail mutation tests are validator fixtures, not executable package entry points",
 		"`es/admission:Service.mu:sync.RWMutex`",
@@ -411,7 +411,7 @@ func TestResolvedPlanDocumentationTruthAndFiniteInventoriesContract(t *testing.T
 	)
 }
 
-func TestTrancheB1SemanticOwnershipDocsContract(t *testing.T) {
+func TestSemanticOwnershipDocsContract(t *testing.T) {
 	sections := []struct {
 		label string
 		path  string
@@ -430,7 +430,7 @@ func TestTrancheB1SemanticOwnershipDocsContract(t *testing.T) {
 	var current []string
 	for _, section := range sections {
 		text := docSection(t, mustRead(t, section.path), section.start, section.end)
-		assertTrancheB1DocumentationSection(t, section.label, text)
+		assertSemanticOwnershipDocumentationSection(t, section.label, text)
 		current = append(current, compactText(text))
 	}
 	combined := strings.Join(current, " ")
@@ -455,7 +455,7 @@ func TestTrancheB1SemanticOwnershipDocsContract(t *testing.T) {
 	)
 }
 
-func TestTrancheB1DocumentationNegativeGuardMutants(t *testing.T) {
+func TestSemanticOwnershipDocumentationNegativeGuardMutants(t *testing.T) {
 	for _, test := range []struct {
 		name    string
 		mutant  string
@@ -467,14 +467,14 @@ func TestTrancheB1DocumentationNegativeGuardMutants(t *testing.T) {
 		{"unsafe copy concurrency", "Caller is concurrency-safe during unsynchronized copy.", "caller is concurrency-safe during unsynchronized copy"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := trancheB1DocumentationContradiction(test.mutant); got != test.failure {
+			if got := semanticOwnershipDocumentationContradiction(test.mutant); got != test.failure {
 				t.Fatalf("contradiction = %q, want %q", got, test.failure)
 			}
 		})
 	}
 }
 
-func trancheB2DocumentationContradiction(section string) string {
+func privacyDocumentationContradiction(section string) string {
 	normalized := strings.ToLower(compactText(section))
 	for _, forbidden := range []string{
 		"fetchjob is bounded to 256 kib",
@@ -491,7 +491,7 @@ func trancheB2DocumentationContradiction(section string) string {
 	return ""
 }
 
-func TestTrancheB2PrivacyIndependentAssuranceDocsContract(t *testing.T) {
+func TestPrivacyIndependentAssuranceDocsContract(t *testing.T) {
 	paths := []string{
 		standingAdmissionRulesPath,
 		".docs/system_overview/boundaries.md",
@@ -517,7 +517,7 @@ func TestTrancheB2PrivacyIndependentAssuranceDocsContract(t *testing.T) {
 			"prepared-admission redaction remains pending",
 			"provider-body/lifecycle-log privacy work remain pending",
 		)
-		if contradiction := trancheB2DocumentationContradiction(text); contradiction != "" {
+		if contradiction := privacyDocumentationContradiction(text); contradiction != "" {
 			t.Fatalf("%s contains contradictory B2 claim %q", path, contradiction)
 		}
 		sections = append(sections, text)
@@ -570,7 +570,7 @@ func TestTrancheB2PrivacyIndependentAssuranceDocsContract(t *testing.T) {
 	)
 }
 
-func TestTrancheB2DocumentationNegativeGuardMutants(t *testing.T) {
+func TestPrivacyDocumentationNegativeGuardMutants(t *testing.T) {
 	for _, test := range []struct {
 		name    string
 		mutant  string
@@ -583,14 +583,14 @@ func TestTrancheB2DocumentationNegativeGuardMutants(t *testing.T) {
 		{"reliable runtime wired", "Reliable keyed-submit runtime is wired.", "reliable keyed-submit runtime is wired"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := trancheB2DocumentationContradiction(test.mutant); got != test.failure {
+			if got := privacyDocumentationContradiction(test.mutant); got != test.failure {
 				t.Fatalf("contradiction = %q, want %q", got, test.failure)
 			}
 		})
 	}
 }
 
-func TestTrancheAFilesystemAndResourceCustodyDocsContract(t *testing.T) {
+func TestFilesystemAndResourceCustodyDocsContract(t *testing.T) {
 	admissionRules := compactText(mustRead(t, standingAdmissionRulesPath))
 	contracts := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
 	design := compactText(mustRead(t, ".docs/execution_lifecycle/design.md"))
@@ -3234,7 +3234,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 	security := compactDocSection(t, adrRaw, "## 12. Security, Permissions, And Corruption", "## 13. Initial Deployment Topology")
 	deployment := compactDocSection(t, adrRaw, "## 13. Initial Deployment Topology", "## 14. Required Dependency-Selection Gate")
 	dependencyGate := compactDocSection(t, adrRaw, "## 14. Required Dependency-Selection Gate", "## 15. First Concrete Source Tranche")
-	nextTranche := compactDocSection(t, adrRaw, "## 15. First Concrete Source Tranche", "## 16. Explicit Non-Claims And Open Decisions")
+	firstSourceSection := compactDocSection(t, adrRaw, "## 15. First Concrete Source Tranche", "## 16. Explicit Non-Claims And Open Decisions")
 	privateCustody := compactDocSection(t, adrRaw, "## 15A. Private codec-3 synthetic custody, SQLite and recovery", "## 15B. Proposed private original replay and durable claim progress")
 	nonClaimsOpen := compactDocSection(t, adrRaw, "## 16. Explicit Non-Claims And Open Decisions", "")
 	assertContainsAll(t, "private codec-3 custody ADR", privateCustody,
@@ -3838,7 +3838,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"not legal advice or final packaging clearance",
 		"complete transitive notice inventory and assembled distribution notice remain a later release/packaging gate",
 	)
-	assertContainsAll(t, "reliable-submit persistence ADR next source tranche", nextTranche,
+	assertContainsAll(t, "reliable-submit persistence ADR next source tranche", firstSourceSection,
 		"same-package private durable-record codec",
 		"`es/admission/internal/reliablesubmit`",
 		"one private backend-neutral claim-store port",
@@ -4812,7 +4812,7 @@ func TestPrimaryMilestoneRealignmentPreservesESOwnership(t *testing.T) {
 	}
 }
 
-func TestWorkstreamASharedKernelDecisionIsDocumented(t *testing.T) {
+func TestSharedKernelDecisionIsDocumented(t *testing.T) {
 	record := workstreamRecord(t, "A")
 	sharedKernel := compactText(mustRead(t, ".docs/system_overview/shared_kernel.md"))
 	contracts := compactText(mustRead(t, ".docs/system_overview/contracts.md"))
@@ -4940,7 +4940,7 @@ func TestWorkstreamASharedKernelDecisionIsDocumented(t *testing.T) {
 	}
 }
 
-func TestWorkstreamBArtifactPublicationStorageDecisionIsDocumented(t *testing.T) {
+func TestArtifactPublicationStorageDecisionIsDocumented(t *testing.T) {
 	record := workstreamRecord(t, "B")
 	decisionRaw := mustRead(t, ".docs/system_overview/artifact_publication_storage.md")
 	decision := compactText(decisionRaw)
@@ -5062,7 +5062,7 @@ func TestWorkstreamBArtifactPublicationStorageDecisionIsDocumented(t *testing.T)
 	}
 }
 
-func TestWorkstreamB1ArtifactBoundaryGuardrailPostureIsDocumented(t *testing.T) {
+func TestArtifactBoundaryGuardrailPostureIsDocumented(t *testing.T) {
 	record := workstreamRecord(t, "B")
 	decision := compactText(mustRead(t, ".docs/system_overview/artifact_publication_storage.md"))
 
@@ -5088,7 +5088,7 @@ func TestWorkstreamB1ArtifactBoundaryGuardrailPostureIsDocumented(t *testing.T) 
 	)
 }
 
-func TestWorkstreamBArtifactCompatibilityEdgesStayConsistent(t *testing.T) {
+func TestArtifactCompatibilityEdgesStayConsistent(t *testing.T) {
 	decisionRaw := mustRead(t, ".docs/system_overview/artifact_publication_storage.md")
 	contractsRaw := mustRead(t, ".docs/system_overview/contracts.md")
 	boundariesRaw := mustRead(t, ".docs/system_overview/boundaries.md")
@@ -5163,7 +5163,7 @@ func TestWorkstreamBArtifactCompatibilityEdgesStayConsistent(t *testing.T) {
 	}
 }
 
-func TestWorkstreamB0ArtifactBoundaryGateIsDocumented(t *testing.T) {
+func TestArtifactBoundaryGateIsDocumented(t *testing.T) {
 	record := workstreamRecord(t, "B")
 	decision := compactText(mustRead(t, ".docs/system_overview/artifact_publication_storage.md"))
 	sharedKernel := compactText(mustRead(t, ".docs/system_overview/shared_kernel.md"))
@@ -5248,7 +5248,7 @@ func TestWorkstreamB0ArtifactBoundaryGateIsDocumented(t *testing.T) {
 	}
 }
 
-func TestWorkstreamCESExecutionAdmissionModelDecisionIsDocumented(t *testing.T) {
+func TestESExecutionAdmissionModelDecisionIsDocumented(t *testing.T) {
 	record := workstreamRecord(t, "C")
 	decisionRaw := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
 	decision := compactText(decisionRaw)
@@ -5375,7 +5375,7 @@ func TestWorkstreamCESExecutionAdmissionModelDecisionIsDocumented(t *testing.T) 
 	}
 }
 
-func TestWorkstreamC7CheckpointDocsContract(t *testing.T) {
+func TestConsolidationCheckpointDocsContract(t *testing.T) {
 	record := workstreamRecord(t, "C")
 	checkpointRaw := mustRead(t, ".docs/execution_lifecycle/workstream_c7_checkpoint.md")
 	checkpoint := compactText(checkpointRaw)
@@ -5507,7 +5507,7 @@ func TestWorkstreamC7CheckpointDocsContract(t *testing.T) {
 	)
 }
 
-func TestWorkstreamCProducerContractPrepareBoundaryTestsAreDocumented(t *testing.T) {
+func TestProducerContractPrepareBoundaryTestsAreDocumented(t *testing.T) {
 	checkpoint := compactText(mustRead(t, ".docs/execution_lifecycle/workstream_c7_checkpoint.md"))
 	decision := compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md"))
 	lifecycleContractsRaw := mustRead(t, ".docs/execution_lifecycle/contracts.md")
@@ -5562,7 +5562,7 @@ func TestWorkstreamCProducerContractPrepareBoundaryTestsAreDocumented(t *testing
 	}
 }
 
-func TestWorkstreamC0ExecutionOwnershipGateIsDocumented(t *testing.T) {
+func TestExecutionOwnershipGateIsDocumented(t *testing.T) {
 	plans := compactText(mustRead(t, "PLANS.md"))
 	record := workstreamRecord(t, "C")
 	decision := compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md"))
@@ -5618,7 +5618,7 @@ func TestWorkstreamC0ExecutionOwnershipGateIsDocumented(t *testing.T) {
 	)
 }
 
-func TestWorkstreamC0BoundarySurfaceAssertionsAreDocumented(t *testing.T) {
+func TestBoundarySurfaceAssertionsAreDocumented(t *testing.T) {
 	decision := compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md"))
 	contracts := compactText(mustRead(t, ".docs/system_overview/contracts.md"))
 	boundaries := compactText(mustRead(t, ".docs/system_overview/boundaries.md"))
@@ -5680,7 +5680,7 @@ func TestWorkstreamC0BoundarySurfaceAssertionsAreDocumented(t *testing.T) {
 	}
 }
 
-func TestWorkstreamC1PrepareAdmissionGuardrailPostureIsDocumented(t *testing.T) {
+func TestPrepareAdmissionGuardrailPostureIsDocumented(t *testing.T) {
 	record := workstreamRecord(t, "C")
 	decision := compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md"))
 	postureSection := compactDocSection(t, mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md"), "## 6. Code-facing guardrail posture", "")
@@ -5733,7 +5733,7 @@ func TestWorkstreamC1PrepareAdmissionGuardrailPostureIsDocumented(t *testing.T) 
 	)
 }
 
-func TestWorkstreamC2SubmitLifecycleProjectionGuardrailPostureIsDocumented(t *testing.T) {
+func TestSubmitLifecycleProjectionGuardrailPostureIsDocumented(t *testing.T) {
 	record := workstreamRecord(t, "C")
 	decisionRaw := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
 	decision := compactText(decisionRaw)
@@ -5805,7 +5805,7 @@ func TestWorkstreamC2SubmitLifecycleProjectionGuardrailPostureIsDocumented(t *te
 	)
 }
 
-func TestWorkstreamC3RetainedResultAuthorityHandoffGuardrailPostureIsDocumented(t *testing.T) {
+func TestRetainedResultAuthorityHandoffGuardrailPostureIsDocumented(t *testing.T) {
 	record := workstreamRecord(t, "C")
 	decisionRaw := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
 	decision := compactText(decisionRaw)
@@ -5864,7 +5864,7 @@ func TestWorkstreamC3RetainedResultAuthorityHandoffGuardrailPostureIsDocumented(
 	)
 }
 
-func TestWorkstreamC4RuntimeIdentityVaultHandoffGuardrailPostureIsDocumented(t *testing.T) {
+func TestRuntimeIdentityVaultHandoffGuardrailPostureIsDocumented(t *testing.T) {
 	record := workstreamRecord(t, "C")
 	decisionRaw := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
 	decision := compactText(decisionRaw)
@@ -5929,7 +5929,7 @@ func TestWorkstreamC4RuntimeIdentityVaultHandoffGuardrailPostureIsDocumented(t *
 	)
 }
 
-func TestWorkstreamC5StatusLogsResultCancelCompatibilityGuardrailPostureIsDocumented(t *testing.T) {
+func TestStatusLogsResultCancelCompatibilityGuardrailPostureIsDocumented(t *testing.T) {
 	record := workstreamRecord(t, "C")
 	decisionRaw := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
 	decision := compactText(decisionRaw)
@@ -6020,7 +6020,7 @@ func TestWorkstreamC5StatusLogsResultCancelCompatibilityGuardrailPostureIsDocume
 	)
 }
 
-func TestWorkstreamCLifecycleProjectionAuthorityLabelsAreDocumented(t *testing.T) {
+func TestLifecycleProjectionAuthorityLabelsAreDocumented(t *testing.T) {
 	plans := compactText(mustRead(t, "PLANS.md"))
 	checkpoint := compactText(mustRead(t, ".docs/execution_lifecycle/workstream_c7_checkpoint.md"))
 	decisionRaw := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
@@ -6139,7 +6139,7 @@ func TestWorkstreamCLifecycleProjectionAuthorityLabelsAreDocumented(t *testing.T
 	}
 }
 
-func TestWorkstreamC6AdmissionPolicyLayerV0ContractIsDocumented(t *testing.T) {
+func TestAdmissionPolicyLayerV0ContractIsDocumented(t *testing.T) {
 	record := workstreamRecord(t, "C")
 	decisionRaw := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
 	decision := compactText(decisionRaw)
@@ -6213,7 +6213,7 @@ func TestWorkstreamC6AdmissionPolicyLayerV0ContractIsDocumented(t *testing.T) {
 	)
 }
 
-func TestWorkstreamC6ConfigurableAdmissionPolicyInputsAreDocumented(t *testing.T) {
+func TestConfigurableAdmissionPolicyInputsAreDocumented(t *testing.T) {
 	record := workstreamRecord(t, "C")
 	decision := compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md"))
 	lifecycleContracts := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
@@ -6276,7 +6276,7 @@ func TestWorkstreamC6ConfigurableAdmissionPolicyInputsAreDocumented(t *testing.T
 	)
 }
 
-func TestWorkstreamC6AdmissionPolicyNonClaimsAreDocumented(t *testing.T) {
+func TestAdmissionPolicyNonClaimsAreDocumented(t *testing.T) {
 	decision := compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md"))
 	lifecycleContracts := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
 	mvp := compactText(mustRead(t, ".docs/mvp.md"))
@@ -6339,7 +6339,7 @@ func TestWorkstreamC6AdmissionPolicyNonClaimsAreDocumented(t *testing.T) {
 	}
 }
 
-func TestWorkstreamC0ExternalAuthorityAndEvidenceNonOwnershipIsDocumented(t *testing.T) {
+func TestExternalAuthorityAndEvidenceNonOwnershipIsDocumented(t *testing.T) {
 	plans := compactText(mustRead(t, "PLANS.md"))
 	decision := compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md"))
 	contracts := compactText(mustRead(t, ".docs/system_overview/contracts.md"))
@@ -6407,7 +6407,7 @@ func TestWorkstreamC0ExternalAuthorityAndEvidenceNonOwnershipIsDocumented(t *tes
 	)
 }
 
-func TestWorkstreamDPolicyAuthorizationBoundaryClarificationIsDocumented(t *testing.T) {
+func TestPolicyAuthorizationBoundaryClarificationIsDocumented(t *testing.T) {
 	plansRaw := mustRead(t, "PLANS.md")
 	contractsRaw := mustRead(t, ".docs/system_overview/contracts.md")
 	boundariesRaw := mustRead(t, ".docs/system_overview/boundaries.md")
@@ -6535,7 +6535,7 @@ func TestWorkstreamDPolicyAuthorizationBoundaryClarificationIsDocumented(t *test
 	)
 }
 
-func TestWorkstreamDVersioningGuardrailBeforeSemanticExpansionIsDocumented(t *testing.T) {
+func TestVersioningGuardrailBeforeSemanticExpansionIsDocumented(t *testing.T) {
 	contractsRaw := mustRead(t, ".docs/system_overview/contracts.md")
 	boundariesRaw := mustRead(t, ".docs/system_overview/boundaries.md")
 	architectureRaw := mustRead(t, ".docs/system_overview/architecture.md")
@@ -6619,7 +6619,7 @@ func TestWorkstreamDVersioningGuardrailBeforeSemanticExpansionIsDocumented(t *te
 	)
 }
 
-func TestWorkstreamD1bCGSV2AuthorizeContractDesignIsDocumented(t *testing.T) {
+func TestCGSV2AuthorizeContractDesignIsDocumented(t *testing.T) {
 	contractsRaw := mustRead(t, ".docs/system_overview/contracts.md")
 	boundariesRaw := mustRead(t, ".docs/system_overview/boundaries.md")
 	architectureRaw := mustRead(t, ".docs/system_overview/architecture.md")
@@ -6758,7 +6758,7 @@ func TestWorkstreamD1bCGSV2AuthorizeContractDesignIsDocumented(t *testing.T) {
 	)
 }
 
-func TestWorkstreamD1cEGSVersionedRuntimeTrustWrapperDesignIsDocumented(t *testing.T) {
+func TestEGSVersionedRuntimeTrustWrapperDesignIsDocumented(t *testing.T) {
 	contractsRaw := mustRead(t, ".docs/system_overview/contracts.md")
 	boundariesRaw := mustRead(t, ".docs/system_overview/boundaries.md")
 	architectureRaw := mustRead(t, ".docs/system_overview/architecture.md")
@@ -6870,7 +6870,7 @@ func TestWorkstreamD1cEGSVersionedRuntimeTrustWrapperDesignIsDocumented(t *testi
 	)
 }
 
-func TestWorkstreamD1dIDConfCompatibilityDowngradeIsDocumented(t *testing.T) {
+func TestIDConfCompatibilityDowngradeIsDocumented(t *testing.T) {
 	contractsRaw := mustRead(t, ".docs/system_overview/contracts.md")
 	boundariesRaw := mustRead(t, ".docs/system_overview/boundaries.md")
 	architectureRaw := mustRead(t, ".docs/system_overview/architecture.md")
@@ -6959,7 +6959,7 @@ func TestWorkstreamD1dIDConfCompatibilityDowngradeIsDocumented(t *testing.T) {
 	)
 }
 
-func TestWorkstreamERuntimeConfigOwnershipDecisionIsDocumented(t *testing.T) {
+func TestRuntimeConfigOwnershipDecisionIsDocumented(t *testing.T) {
 	plansRaw := mustRead(t, "PLANS.md")
 	decisionRaw := mustRead(t, ".docs/system_overview/runtime_config_ownership.md")
 	contractsRaw := mustRead(t, ".docs/system_overview/contracts.md")
@@ -7153,7 +7153,7 @@ func TestWorkstreamERuntimeConfigOwnershipDecisionIsDocumented(t *testing.T) {
 	)
 }
 
-func TestWorkstreamERuntimeConfigOwnershipKeepsESCGSOutOfESInternal(t *testing.T) {
+func TestRuntimeConfigOwnershipKeepsESCGSOutOfESInternal(t *testing.T) {
 	forbidden := []string{
 		"execution-substrate/cgs",
 		"credential-governance",
@@ -7187,7 +7187,7 @@ func TestWorkstreamERuntimeConfigOwnershipKeepsESCGSOutOfESInternal(t *testing.T
 	}
 }
 
-func TestWorkstreamFRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
+func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 	decisionRaw := mustRead(t, ".docs/system_overview/runtime_identity_handoff.md")
 	contractsRaw := mustRead(t, ".docs/system_overview/contracts.md")
 	boundariesRaw := mustRead(t, ".docs/system_overview/boundaries.md")
@@ -7406,7 +7406,7 @@ func TestWorkstreamFRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testi
 	)
 }
 
-func TestWorkstreamFRuntimeIdentityKeepsESCGSOutOfESInternal(t *testing.T) {
+func TestRuntimeIdentityKeepsESCGSOutOfESInternal(t *testing.T) {
 	forbidden := []string{
 		"execution-substrate/cgs",
 		"credential-governance",
@@ -7440,7 +7440,7 @@ func TestWorkstreamFRuntimeIdentityKeepsESCGSOutOfESInternal(t *testing.T) {
 	}
 }
 
-func TestWorkstreamCResultSurfaceClassificationStaysConsistent(t *testing.T) {
+func TestResultSurfaceClassificationStaysConsistent(t *testing.T) {
 	mvpRaw := mustRead(t, ".docs/mvp.md")
 	decisionRaw := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
 	contractsRaw := mustRead(t, ".docs/system_overview/contracts.md")
@@ -7530,7 +7530,7 @@ func TestWorkstreamCResultSurfaceClassificationStaysConsistent(t *testing.T) {
 	)
 }
 
-func TestWorkstreamCRetainedResultBundleClarificationIsDocumented(t *testing.T) {
+func TestRetainedResultBundleClarificationIsDocumented(t *testing.T) {
 	decisionRaw := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
 	lifecycleRaw := mustRead(t, ".docs/execution_lifecycle/contracts.md")
 	boundariesRaw := mustRead(t, ".docs/system_overview/boundaries.md")
@@ -7581,7 +7581,7 @@ func TestWorkstreamCRetainedResultBundleClarificationIsDocumented(t *testing.T) 
 	)
 }
 
-func TestWorkstreamCRuntimeProfileBoundaryStaysNarrow(t *testing.T) {
+func TestRuntimeProfileBoundaryStaysNarrow(t *testing.T) {
 	mvpRaw := mustRead(t, ".docs/mvp.md")
 	decisionRaw := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
 	contractsRaw := mustRead(t, ".docs/system_overview/contracts.md")
@@ -7684,7 +7684,7 @@ func TestWorkstreamCRuntimeProfileBoundaryStaysNarrow(t *testing.T) {
 	}
 }
 
-func TestWorkstreamCRuntimeProfileCompatibilityMatrixIsDocumented(t *testing.T) {
+func TestRuntimeProfileCompatibilityMatrixIsDocumented(t *testing.T) {
 	lifecycleContractsRaw := mustRead(t, ".docs/execution_lifecycle/contracts.md")
 	lifecycleContracts := compactText(lifecycleContractsRaw)
 	matrix := compactDocSection(t, lifecycleContractsRaw, "## 4B. Runtime profile compatibility matrix", "## 5. Prepare contract")
@@ -12671,7 +12671,7 @@ func TestIntegratedResultCustodyDocumentationMatchesSelectedEffects(t *testing.T
 
 func TestPrivateReplayProgressSynchronizationInventoryDocsContract(t *testing.T) {
 	t.Parallel()
-	const guardPath = "es/admission/workstream_c_guardrails_test.go"
+	const guardPath = "es/admission/execution_admission_guardrails_test.go"
 	const guardName = "TestExecutionSubstrateProductionHasNoA3LeaseRegistryOrPoisonDesign"
 	file, err := parser.ParseFile(token.NewFileSet(), guardPath, nil, 0)
 	if err != nil {
@@ -13498,7 +13498,7 @@ func TestRetainedResultAuthProtocolDocsContract(t *testing.T) {
 	}
 }
 
-func TestRetainedResultAuditF2CurrentClaimedRootRetentionDocs(t *testing.T) {
+func TestRetainedResultCurrentClaimedRootRetentionDocs(t *testing.T) {
 	section := func(path, start, end string) string {
 		t.Helper()
 		content := mustRead(t, path)
@@ -13546,7 +13546,7 @@ func TestRetainedResultAuditF2CurrentClaimedRootRetentionDocs(t *testing.T) {
 	}
 }
 
-func TestRetainedResultAuditF1F3OperatorReferenceAndPlacementDocs(t *testing.T) {
+func TestRetainedResultOperatorReferenceAndPlacementDocs(t *testing.T) {
 	admissionRules := compactText(mustRead(t, standingAdmissionRulesPath))
 	config := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
 	contract := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
@@ -13565,7 +13565,7 @@ func TestRetainedResultAuditF1F3OperatorReferenceAndPlacementDocs(t *testing.T) 
 	}
 }
 
-func TestRetainedResultReview04ConsumerEntrypointAndOwnedScopeDocs(t *testing.T) {
+func TestRetainedResultConsumerEntrypointAndOwnedScopeDocs(t *testing.T) {
 	admissionRules := compactText(mustRead(t, standingAdmissionRulesPath))
 	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
 	contract := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
@@ -13695,7 +13695,7 @@ func TestRetainedResultReviewDocsContract(t *testing.T) {
 	}
 }
 
-func TestReview06GovernedRuntimeMountReadabilityContract(t *testing.T) {
+func TestGovernedRuntimeMountReadabilityDocsContract(t *testing.T) {
 	checks := []struct {
 		path    string
 		phrases []string
@@ -13714,7 +13714,7 @@ func TestReview06GovernedRuntimeMountReadabilityContract(t *testing.T) {
 	}
 }
 
-func TestReview20InstalledMountIdentityFixtureContract(t *testing.T) {
+func TestInstalledMountIdentityFixtureDocsContract(t *testing.T) {
 	checks := []struct {
 		path    string
 		phrases []string
@@ -13733,7 +13733,7 @@ func TestReview20InstalledMountIdentityFixtureContract(t *testing.T) {
 	}
 }
 
-func TestReview22TaskLabelFixtureContract(t *testing.T) {
+func TestTaskLabelFixtureDocsContract(t *testing.T) {
 	checks := []struct {
 		path    string
 		phrases []string
@@ -13752,7 +13752,7 @@ func TestReview22TaskLabelFixtureContract(t *testing.T) {
 	}
 }
 
-func TestReview07CustodyRecordedModeContract(t *testing.T) {
+func TestCustodyRecordedModeDocsContract(t *testing.T) {
 	checks := []struct {
 		path    string
 		phrases []string
@@ -13771,7 +13771,7 @@ func TestReview07CustodyRecordedModeContract(t *testing.T) {
 	}
 }
 
-func TestReview08RegistrationModeContract(t *testing.T) {
+func TestRegistrationModeDocsContract(t *testing.T) {
 	checks := []struct {
 		path    string
 		phrases []string
@@ -13790,7 +13790,7 @@ func TestReview08RegistrationModeContract(t *testing.T) {
 	}
 }
 
-func TestReview10ProofArtifactBoundaryContract(t *testing.T) {
+func TestProofArtifactBoundaryDocsContract(t *testing.T) {
 	checks := []struct {
 		path    string
 		phrases []string
@@ -13814,7 +13814,7 @@ func TestReview10ProofArtifactBoundaryContract(t *testing.T) {
 	}
 }
 
-func TestReview11ProofCaptureAndManifestContract(t *testing.T) {
+func TestProofCaptureAndManifestDocsContract(t *testing.T) {
 	checks := []struct {
 		path    string
 		phrases []string
@@ -13837,7 +13837,7 @@ func TestReview11ProofCaptureAndManifestContract(t *testing.T) {
 	}
 }
 
-func TestReview12ProofAllocationExactOneContract(t *testing.T) {
+func TestProofAllocationExactOneDocsContract(t *testing.T) {
 	checks := []struct {
 		path    string
 		phrases []string
@@ -13857,7 +13857,7 @@ func TestReview12ProofAllocationExactOneContract(t *testing.T) {
 	}
 }
 
-func TestReview13ProofAllocationStrictJSONContract(t *testing.T) {
+func TestProofAllocationStrictJSONDocsContract(t *testing.T) {
 	checks := []struct {
 		path    string
 		phrases []string
@@ -13877,7 +13877,7 @@ func TestReview13ProofAllocationStrictJSONContract(t *testing.T) {
 	}
 }
 
-func TestReview14SupportedLocalRootOwnerIntegrationContract(t *testing.T) {
+func TestSupportedLocalRootOwnerIntegrationDocsContract(t *testing.T) {
 	checks := []struct {
 		path    string
 		phrases []string
@@ -13903,7 +13903,7 @@ func TestReview14SupportedLocalRootOwnerIntegrationContract(t *testing.T) {
 	}
 }
 
-func TestReview16SupportedLocalFullReadinessRootOwnerContract(t *testing.T) {
+func TestSupportedLocalFullReadinessRootOwnerDocsContract(t *testing.T) {
 	checks := []struct {
 		path    string
 		phrases []string
@@ -13925,7 +13925,7 @@ func TestReview16SupportedLocalFullReadinessRootOwnerContract(t *testing.T) {
 	}
 }
 
-func TestReview17ProofResultHandoffContract(t *testing.T) {
+func TestProofResultHandoffDocsContract(t *testing.T) {
 	checks := []struct {
 		path    string
 		phrases []string

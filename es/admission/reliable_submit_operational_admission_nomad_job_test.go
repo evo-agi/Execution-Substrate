@@ -8,11 +8,11 @@ import (
 	"testing"
 )
 
-// redTeam3NomadTemplate reports whether Nomad's client would evaluate part of
+// isNomadTemplate reports whether Nomad's client would evaluate part of
 // s instead of passing it on as written. The client decodes every string of a
 // task's driver configuration as an HCL template: "${" opens an interpolation
 // and "%{" a directive unless the opening character is doubled ("$${", "%%{").
-func redTeam3NomadTemplate(s string) bool {
+func isNomadTemplate(s string) bool {
 	for i := 0; i+1 < len(s); i++ {
 		if (s[i] == '$' || s[i] == '%') && s[i+1] == '{' && (i == 0 || s[i-1] != s[i]) {
 			return true
@@ -40,7 +40,7 @@ func redTeam3NomadTemplate(s string) bool {
 //
 // The test passes once ES either refuses such an argv before it sends
 // anything, or sends it in a form Nomad passes on as written.
-func TestRedTeamPR12HeadCallerArgvIsNotEvaluatedByNomad(t *testing.T) {
+func TestOperationalAdmissionCallerArgvIsNotEvaluatedByNomad(t *testing.T) {
 	for i, argv := range [][]string{
 		{"${attr.unique.hostname}"},
 		{"plain", `${env["NOMAD_ALLOC_ID"]}`},
@@ -74,7 +74,7 @@ func TestRedTeamPR12HeadCallerArgvIsNotEvaluatedByNomad(t *testing.T) {
 				t.Fatalf("job shape: %v", err)
 			}
 			for _, arg := range sent.TaskGroups[0].Tasks[0].Config.Args {
-				if redTeam3NomadTemplate(arg) {
+				if isNomadTemplate(arg) {
 					t.Fatalf("the job sent to Nomad carries the caller's argument %q, which Nomad's client evaluates instead of passing on (result %s)",
 						arg, operationalResultText(out))
 				}
@@ -101,18 +101,18 @@ func TestRedTeamPR12HeadCallerArgvIsNotEvaluatedByNomad(t *testing.T) {
 //
 // The test passes once such a request either completes or is refused before
 // it takes a claim and a reservation.
-func TestRedTeamPR12HeadRequestTooLargeForAJobTakesNoClaim(t *testing.T) {
+func TestOperationalAdmissionRequestTooLargeForAJobTakesNoClaim(t *testing.T) {
 	for name, argv := range map[string][]any{
 		"one argument of 65536 bytes":         {strings.Repeat("a", 65536)},
 		"one argument of 12000 escaped bytes": {strings.Repeat("<", 12000)},
-		"one hundred arguments of 2000 bytes": redTeam3Repeat(strings.Repeat("a", 2000), 100),
+		"one hundred arguments of 2000 bytes": repeatedStrings(strings.Repeat("a", 2000), 100),
 		"one argument of 12000 control bytes": {strings.Repeat("\x01", 12000)},
 		"one argument of 63000 bytes":         {strings.Repeat("a", 63000)},
 		"one argument of 10500 escaped bytes": {strings.Repeat("&", 10500)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := makeOperationalFixture(t, "", "alpha")
-			f.raw = redTeam3RequestVariant(t, f, func(_, invocation map[string]any) { invocation["argv"] = argv })
+			f.raw = operationalRequestVariant(t, f, func(_, invocation map[string]any) { invocation["argv"] = argv })
 			out := f.submit()
 			state := operationalPrestageStateAt(t, f)
 			if out.kind == operationalAccepted && state.Posts == 1 && state.Receipt {

@@ -449,7 +449,7 @@ func TestPublishRejectsRemovedWorkloadBindingFields(t *testing.T) {
 	assertPublishError(t, response, http.StatusBadRequest, "invalid_request")
 }
 
-func TestWorkstreamBPublishRejectsControlPlaneProofGrammar(t *testing.T) {
+func TestPublishRejectsControlPlaneProofGrammar(t *testing.T) {
 	for _, field := range []string{
 		"attempt_manifest",
 		"retained_result_manifest",

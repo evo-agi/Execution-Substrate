@@ -19,10 +19,10 @@ import (
 	"execution-substrate/es/admission/internal/reliablesubmit"
 )
 
-// redTeamCombinedDistinctContent returns a configure function whose content
+// distinctContentConfigure returns a configure function whose content
 // differs from the fixture's and from every other index, and allows the
 // fixture's claim.
-func redTeamCombinedDistinctContent(i int) func(*Service) {
+func distinctContentConfigure(i int) func(*Service) {
 	return func(s *Service) {
 		digit := "0123456789abcdef"[i%16 : i%16+1]
 		s.trustModel.ArtifactPolicy.RevokedArtifacts = append(s.trustModel.ArtifactPolicy.RevokedArtifacts,
@@ -34,7 +34,7 @@ func redTeamCombinedDistinctContent(i int) func(*Service) {
 // g1 view of content A carries the same digest as the stored row but another
 // generation. It must stay fenced at every cut and at a fresh delivery; only
 // the Service that holds g3 may complete the claim.
-func TestRedTeamPR12CombinedGenerationABAKeepsOldViewFenced(t *testing.T) {
+func TestOperationalAdmissionGenerationABAKeepsOldViewFenced(t *testing.T) {
 	ctx := context.Background()
 	for _, fault := range []reliablesubmit.OperationalOperation{reliablesubmit.OperationalEstablish,
 		reliablesubmit.OperationalAssign, reliablesubmit.OperationalIntent} {
@@ -73,15 +73,15 @@ func TestRedTeamPR12CombinedGenerationABAKeepsOldViewFenced(t *testing.T) {
 // generation at once. Exactly one wins; every loser stays closed, installs no
 // view and acts on nothing; the winner completes the claim with one POST.
 // Two Services with the same content may both join the winning generation.
-func TestRedTeamPR12CombinedConcurrentAdvanceHasOneWinner(t *testing.T) {
+func TestOperationalAdmissionConcurrentAdvanceHasOneWinner(t *testing.T) {
 	ctx := context.Background()
 	f, _, seeded := operationalSeedAt(t, reliablesubmit.OperationalAssign)
 	const n = 8
 	services := make([]*Service, n)
 	for i := range services {
-		services[i], _ = operationalUncommissionedService(t, f, redTeamCombinedDistinctContent(i))
+		services[i], _ = operationalUncommissionedService(t, f, distinctContentConfigure(i))
 	}
-	twin, _ := operationalUncommissionedService(t, f, redTeamCombinedDistinctContent(0))
+	twin, _ := operationalUncommissionedService(t, f, distinctContentConfigure(0))
 	start := make(chan struct{})
 	errs := make([]error, n+1)
 	var wg sync.WaitGroup
@@ -136,7 +136,7 @@ func TestRedTeamPR12CombinedConcurrentAdvanceHasOneWinner(t *testing.T) {
 // commission, not by an advance of the same digest. Only new content enables
 // it. The withdrawn Service and every Service still holding the old token stay
 // closed afterwards.
-func TestRedTeamPR12CombinedWithdrawnDomainNeedsNewContent(t *testing.T) {
+func TestOperationalAdmissionWithdrawnDomainNeedsNewContent(t *testing.T) {
 	ctx := context.Background()
 	f, _, seeded := operationalSeedAt(t, reliablesubmit.OperationalAssign)
 	joined := operationalProofService(t, f, nil)
@@ -175,7 +175,7 @@ func TestRedTeamPR12CombinedWithdrawnDomainNeedsNewContent(t *testing.T) {
 // The admission row and the claim triggers refuse raw SQL that skips the Go
 // operations: every transition other than withdraw and advance, deletion, a
 // second row, and codec-5 progress or establishment while no row is enabled.
-func TestRedTeamPR12CombinedAdmissionRowTriggersRefuseRawWrites(t *testing.T) {
+func TestOperationalAdmissionRowTriggersRefuseRawWrites(t *testing.T) {
 	ctx := context.Background()
 	f, _, _ := operationalSeedAt(t, reliablesubmit.OperationalAssign)
 	other := operationalProofService(t, f, operationalAllowingChange) // row is generation 2 now
@@ -256,7 +256,7 @@ func TestRedTeamPR12CombinedAdmissionRowTriggersRefuseRawWrites(t *testing.T) {
 // claim with exactly one POST. After staging the claim keeps its residue and
 // never sends (owner document, "After staging the claim keeps its charged
 // residue"); a marker that committed without its sender is never sent.
-func TestRedTeamPR12CombinedAdvanceBetweenCommitAndRelease(t *testing.T) {
+func TestOperationalAdmissionAdvanceBetweenCommitAndRelease(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name                     string
@@ -314,7 +314,7 @@ func TestRedTeamPR12CombinedAdvanceBetweenCommitAndRelease(t *testing.T) {
 // another order and with padding confirms; any change of content, including
 // one that only widens the allowed signers, latches supersession, and the
 // latch survives EGS serving the commissioned trust again.
-func TestRedTeamPR12CombinedConfirmationComparesContent(t *testing.T) {
+func TestOperationalAdmissionConfirmationComparesContent(t *testing.T) {
 	ctx := context.Background()
 	evidenceOf := func(t *testing.T, f *operationalFixture) (string, string) {
 		record := operationalFixtureEvidence(t, f)
@@ -383,7 +383,7 @@ func TestRedTeamPR12CombinedConfirmationComparesContent(t *testing.T) {
 // own custody handle: a fresh delivery (no claim yet) and retained claims at
 // two cuts. Whatever each delivery answers, at most one POST is sent, and one
 // more delivery afterwards ends with exactly one POST and the receipt.
-func TestRedTeamPR12CombinedConcurrentSameClaimSendsOnce(t *testing.T) {
+func TestOperationalAdmissionConcurrentSameClaimSendsOnce(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name string
@@ -443,7 +443,7 @@ func TestRedTeamPR12CombinedConcurrentSameClaimSendsOnce(t *testing.T) {
 // supersession. When the first returns, its equal answer must not reopen the
 // state: supersession is for the life of the state, whatever order the answers
 // arrive in.
-func TestRedTeamPR12CombinedLateEqualConfirmationKeepsSupersession(t *testing.T) {
+func TestOperationalAdmissionLateEqualConfirmationKeepsSupersession(t *testing.T) {
 	ctx := context.Background()
 	f := makeOperationalFixture(t, "")
 	original := snapshotRuntimeTrustModel(*f.service.trustModel)
@@ -490,7 +490,7 @@ func TestRedTeamPR12CombinedLateEqualConfirmationKeepsSupersession(t *testing.T)
 
 // The confirmation counts from the instant before the request was sent, so a
 // slow EGS shortens the window and never lengthens it.
-func TestRedTeamPR12CombinedSlowConfirmationCountsFromTheRequest(t *testing.T) {
+func TestOperationalAdmissionSlowConfirmationCountsFromTheRequest(t *testing.T) {
 	ctx := context.Background()
 	f := makeOperationalFixture(t, "")
 	var entered time.Time
@@ -510,7 +510,7 @@ func TestRedTeamPR12CombinedSlowConfirmationCountsFromTheRequest(t *testing.T) {
 // A fresh delivery whose artifact EGS has revoked since commissioning is
 // refused after one confirmation: no claim row, no sealed original, no
 // reservation.
-func TestRedTeamPR12CombinedRevokedAtEGSRefusesFreshDelivery(t *testing.T) {
+func TestOperationalAdmissionRevokedAtEGSRefusesFreshDelivery(t *testing.T) {
 	f := makeOperationalFixture(t, "")
 	// A confirmation inside the deadline already exists: only the one before
 	// establishment can learn of the revocation.
@@ -533,7 +533,7 @@ func TestRedTeamPR12CombinedRevokedAtEGSRefusesFreshDelivery(t *testing.T) {
 // new directory in its place, and a link to another directory. Every form is
 // refused before a stage exists, nothing is created in either directory, and
 // the claim is not poisoned: once the root is back, the claim completes.
-func TestRedTeamPR12CombinedStagingRootSwapRefused(t *testing.T) {
+func TestOperationalAdmissionStagingRootSwapRefused(t *testing.T) {
 	ctx := context.Background()
 	for _, swap := range []string{"link to the moved root", "new directory in place", "link to another directory"} {
 		t.Run(swap, func(t *testing.T) {

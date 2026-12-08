@@ -562,7 +562,7 @@ func TestSubmitStagesOnlyThePayloadBytesThatHashToTheSignedDigest(t *testing.T) 
 		{name: "signed bytes with a trailing byte", served: append(append([]byte(nil), signed...), 0)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+			service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 			service.admissionPolicyEvaluator = payloadBlindAdmissionPolicy{}
 			handler := newSignedPayloadHandler(t, fixture, test.served)
 			service.arsClient = newResolvedPlanDependencyClient(t, handler)
@@ -604,7 +604,7 @@ func TestAdmissionPolicyInspectsOnlyPayloadBytesThatHashToTheSignedDigest(t *tes
 			{name: "substituted bytes", served: substituted},
 		} {
 			t.Run(string(mode)+" "+test.name, func(t *testing.T) {
-				service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+				service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 				handler := newSignedPayloadHandler(t, fixture, test.served)
 				service.arsClient = newResolvedPlanDependencyClient(t, handler)
 				nomad := &nomadRegistrationLog{}
@@ -657,7 +657,7 @@ func TestSubmitRefusesMountBytesAndEvidenceThatDoNotHashToTheirDigests(t *testin
 		{name: "re-encoded mount evidence", mountPayload: mountArchive, mountEvidence: reencodedJSONDocument(t, mountFixture.evidence), wantCode: codeArtifactEvidenceUnavailable, wantMessage: artifactEvidenceDigestMismatchMessage},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+			service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 			handler := newSignedPayloadHandler(t, fixture, signed).withMount(mountFixture, test.mountPayload)
 			if test.mountEvidence != nil {
 				handler.mountEvidence = test.mountEvidence
@@ -714,7 +714,7 @@ func TestSubmitRefusesAMountDiscoveryRecordForAnotherArtifact(t *testing.T) {
 				if substitute {
 					served, servedArchive = other, otherArchive
 				}
-				service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+				service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 				service.admissionPolicyEvaluator = payloadBlindAdmissionPolicy{}
 				inner := newSignedPayloadHandler(t, fixture, signed).withMount(served, servedArchive)
 				var mu sync.Mutex
@@ -789,7 +789,7 @@ func TestPrepareRefusesEvidenceAndVaultBlobsThatDoNotHashToTheirDigests(t *testi
 	} {
 		for _, mode := range []ExecutionMode{"", ExecutionModeAsync} {
 			t.Run(string(mode)+" "+test.name, func(t *testing.T) {
-				service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+				service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 				handler := newSignedPayloadHandler(t, fixture, signed)
 				if test.evidence != nil {
 					handler.evidenceDocument = test.evidence

@@ -332,7 +332,7 @@ func TestValidateRequiresTheIdentityPublisherToBeTheInvoker(t *testing.T) {
 	}
 }
 
-func TestWorkstreamBPackageIdentityKeepsPayloadAndArtifactDigestDistinct(t *testing.T) {
+func TestPackageIdentityKeepsPayloadAndArtifactDigestDistinct(t *testing.T) {
 	payloadDigest := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	identity, err := NewArtifactIdentity(
 		payloadDigest,

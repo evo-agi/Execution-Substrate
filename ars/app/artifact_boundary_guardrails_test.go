@@ -9,7 +9,7 @@ import (
 	arscontract "execution-substrate/ars/contract"
 )
 
-func TestWorkstreamBDiscoveryRecordIsRuntimeFacingSurface(t *testing.T) {
+func TestDiscoveryRecordIsRuntimeFacingSurface(t *testing.T) {
 	fixture := newTLSFixture(t)
 	service, seeded := startTestApp(t, fixture, seedStorageFixture(t))
 
@@ -65,7 +65,7 @@ func TestWorkstreamBDiscoveryRecordIsRuntimeFacingSurface(t *testing.T) {
 	}
 }
 
-func TestWorkstreamBDiscoveryOnlyRegistrationDoesNotRequireDescriptorManifestSupport(t *testing.T) {
+func TestDiscoveryOnlyRegistrationDoesNotRequireDescriptorManifestSupport(t *testing.T) {
 	fixture := newTLSFixture(t)
 	service, seeded := startTestApp(t, fixture, seedUnregisteredStorageFixture(t))
 

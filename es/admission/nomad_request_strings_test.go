@@ -78,7 +78,7 @@ func nomadStringsFixture(t *testing.T, extraEnv, outputID string) (preparedArtif
 // returns the result, the error and every body the synthetic Nomad received.
 func nomadStringsSubmit(t *testing.T, fixture preparedArtifactFixture, payload []byte, request PrepareRequest) (SubmitResult, *Error, [][]byte) {
 	t.Helper()
-	service, _, _ := newWorkstreamCTestService(t, fixture)
+	service, _, _ := newAdmissionTestService(t, fixture)
 	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, payload, nil))
 	var bodies [][]byte
 	service.nomadClient = newResolvedPlanNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -278,7 +278,7 @@ func TestOperationalHandoffRefusesAnEnvironmentValueThatNomadWouldEvaluate(t *te
 	for i, value := range nomadEvaluatedSamples {
 		t.Run(fmt.Sprintf("sample %d", i), func(t *testing.T) {
 			f := makeOperationalFixture(t, "")
-			f.raw = redTeam3RequestVariant(t, f, func(_, invocation map[string]any) {
+			f.raw = operationalRequestVariant(t, f, func(_, invocation map[string]any) {
 				invocation["env"] = map[string]any{"APP_MODE": value}
 			})
 			out := f.submit()
@@ -326,7 +326,7 @@ func TestNomadKeepsDriverStringRefusesWhatNomadWouldRewrite(t *testing.T) {
 		"\xed\xa0\x80", // an encoded surrogate
 		"\xc0\xaf",     // an overlong encoding of '/'
 	}
-	for _, pair := range redTeam31Rewritten {
+	for _, pair := range nomadRewrittenStrings {
 		rewritten = append(rewritten, pair.written)
 	}
 	for _, s := range rewritten {

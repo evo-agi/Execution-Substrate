@@ -310,7 +310,7 @@ func TestARequestTheRuntimeProfileGateRefusesGetsItsRefusalNotAGrantDenial(t *te
 // was built with replaced.
 func workloadGrantsTestService(t *testing.T, fixture preparedArtifactFixture, grants *esconfig.WorkloadGrantsConfig) (*Service, string, string) {
 	t.Helper()
-	service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 	if grants == nil {
 		service.cfg.AdmissionPolicy = nil
 	} else {

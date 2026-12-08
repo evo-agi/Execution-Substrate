@@ -19,7 +19,7 @@ import (
 	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
 )
 
-func TestWorkstreamBPublicationOutputProducesSignedEvidenceAndRuntimeDiscovery(t *testing.T) {
+func TestPublicationOutputProducesSignedEvidenceAndRuntimeDiscovery(t *testing.T) {
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("generate signing key: %v", err)
@@ -71,18 +71,18 @@ func TestWorkstreamBPublicationOutputProducesSignedEvidenceAndRuntimeDiscovery(t
 		ArtifactPayloadB64: base64.StdEncoding.EncodeToString([]byte("artifact payload bytes")),
 		Artifact: ArtifactInput{
 			ArtifactType: "static-script",
-			IntentDigest: testWorkstreamBLabeledDigest("aa"),
+			IntentDigest: testLabeledDigest("aa"),
 		},
 		Publication: PublicationInput{
 			PolicyDecisions: []PolicyDecision{{Rule: "allow", Result: "applied"}},
-			BuildLogDigest:  testWorkstreamBLabeledDigest("bb"),
+			BuildLogDigest:  testLabeledDigest("bb"),
 		},
 		Admission: AdmissionInput{
 			Runtime: RuntimeInterface{
 				EnvironmentVariables: []string{"APP_MODE"},
 			},
 			Derivation: DerivationInput{
-				DerivationSpecDigest: testWorkstreamBLabeledDigest("cc"),
+				DerivationSpecDigest: testLabeledDigest("cc"),
 				OutputID:             "runtime",
 			},
 			Workload: WorkloadInput{
@@ -136,7 +136,7 @@ func TestWorkstreamBPublicationOutputProducesSignedEvidenceAndRuntimeDiscovery(t
 	if discovery.Evidence.Digest != result.EvidenceDigest || discovery.Payload.Digest != result.PayloadDigest {
 		t.Fatalf("discovery must expose evidence and payload refs, got %+v", discovery)
 	}
-	assertWorkstreamBJSONOmits(t, uploaded[result.DiscoveryDigest],
+	assertArtifactJSONOmits(t, uploaded[result.DiscoveryDigest],
 		"descriptor_digest",
 		"manifest_digest",
 		"supporting",
@@ -148,7 +148,7 @@ func TestWorkstreamBPublicationOutputProducesSignedEvidenceAndRuntimeDiscovery(t
 	)
 }
 
-func assertWorkstreamBJSONOmits(t *testing.T, payload []byte, forbidden ...string) {
+func assertArtifactJSONOmits(t *testing.T, payload []byte, forbidden ...string) {
 	t.Helper()
 
 	text := string(payload)
@@ -159,6 +159,6 @@ func assertWorkstreamBJSONOmits(t *testing.T, payload []byte, forbidden ...strin
 	}
 }
 
-func testWorkstreamBLabeledDigest(hexPair string) string {
+func testLabeledDigest(hexPair string) string {
 	return "sha256:" + strings.Repeat(hexPair, 32)
 }

@@ -15,9 +15,9 @@ import (
 	"execution-substrate/es/admission/internal/reliablesubmit"
 )
 
-// redTeam3RequestVariant returns the fixture's request after edit changed its
+// operationalRequestVariant returns the fixture's request after edit changed its
 // outer object or its invocation.
-func redTeam3RequestVariant(t *testing.T, f *operationalFixture, edit func(outer, invocation map[string]any)) []byte {
+func operationalRequestVariant(t *testing.T, f *operationalFixture, edit func(outer, invocation map[string]any)) []byte {
 	t.Helper()
 	var outer map[string]any
 	if err := json.Unmarshal(f.raw, &outer); err != nil {
@@ -31,7 +31,7 @@ func redTeam3RequestVariant(t *testing.T, f *operationalFixture, edit func(outer
 	return raw
 }
 
-func redTeam3Repeat(s string, n int) []any {
+func repeatedStrings(s string, n int) []any {
 	out := make([]any, n)
 	for i := range out {
 		out[i] = s
@@ -39,7 +39,7 @@ func redTeam3Repeat(s string, n int) []any {
 	return out
 }
 
-func redTeam3Entries(n, keyBytes, valueBytes int) map[string]any {
+func sizedEntries(n, keyBytes, valueBytes int) map[string]any {
 	out := map[string]any{}
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("k%04d", i)
@@ -48,20 +48,20 @@ func redTeam3Entries(n, keyBytes, valueBytes int) map[string]any {
 	return out
 }
 
-// redTeam3ExtremeRequests are requests at the edges of what the delivery
+// extremeOperationalRequests are requests at the edges of what the delivery
 // parser accepts: counts and sizes at their limits, empty and absent members,
 // and strings that are valid JSON and unusual as arguments.
-func redTeam3ExtremeRequests(t *testing.T, f *operationalFixture) map[string][]byte {
+func extremeOperationalRequests(t *testing.T, f *operationalFixture) map[string][]byte {
 	t.Helper()
-	v := func(edit func(outer, invocation map[string]any)) []byte { return redTeam3RequestVariant(t, f, edit) }
+	v := func(edit func(outer, invocation map[string]any)) []byte { return operationalRequestVariant(t, f, edit) }
 	return map[string][]byte{
 		"base":                     f.raw,
 		"argv absent":              v(func(_, i map[string]any) { delete(i, "argv") }),
 		"argv empty list":          v(func(_, i map[string]any) { i["argv"] = []any{} }),
-		"argv 100 empty strings":   v(func(_, i map[string]any) { i["argv"] = redTeam3Repeat("", 100) }),
-		"argv 100 of 2000 bytes":   v(func(_, i map[string]any) { i["argv"] = redTeam3Repeat(strings.Repeat("a", 2000), 100) }),
+		"argv 100 empty strings":   v(func(_, i map[string]any) { i["argv"] = repeatedStrings("", 100) }),
+		"argv 100 of 2000 bytes":   v(func(_, i map[string]any) { i["argv"] = repeatedStrings(strings.Repeat("a", 2000), 100) }),
 		"argv one of 65536":        v(func(_, i map[string]any) { i["argv"] = []any{strings.Repeat("a", 65536)} }),
-		"argv three of 65536":      v(func(_, i map[string]any) { i["argv"] = redTeam3Repeat(strings.Repeat("a", 65536), 3) }),
+		"argv three of 65536":      v(func(_, i map[string]any) { i["argv"] = repeatedStrings(strings.Repeat("a", 65536), 3) }),
 		"argv control bytes":       v(func(_, i map[string]any) { i["argv"] = []any{"\x01\x1f\x7f"} }),
 		"argv unicode":             v(func(_, i map[string]any) { i["argv"] = []any{"\U0001F603", " ", "�", "é"} }),
 		"env absent":               v(func(_, i map[string]any) { delete(i, "env") }),
@@ -69,11 +69,11 @@ func redTeam3ExtremeRequests(t *testing.T, f *operationalFixture) map[string][]b
 		"env value empty":          v(func(_, i map[string]any) { i["env"] = map[string]any{"APP_MODE": ""} }),
 		"env value 60000 bytes":    v(func(_, i map[string]any) { i["env"] = map[string]any{"APP_MODE": strings.Repeat("e", 60000)} }),
 		"annotations empty map":    v(func(_, i map[string]any) { i["annotations"] = map[string]any{} }),
-		"annotations 128":          v(func(_, i map[string]any) { i["annotations"] = redTeam3Entries(128, 8, 8) }),
-		"annotations 128 large":    v(func(_, i map[string]any) { i["annotations"] = redTeam3Entries(128, 1000, 500) }),
+		"annotations 128":          v(func(_, i map[string]any) { i["annotations"] = sizedEntries(128, 8, 8) }),
+		"annotations 128 large":    v(func(_, i map[string]any) { i["annotations"] = sizedEntries(128, 1000, 500) }),
 		"annotation empty key":     v(func(_, i map[string]any) { i["annotations"] = map[string]any{"": "x"} }),
-		"annotation key 1024":      v(func(_, i map[string]any) { i["annotations"] = redTeam3Entries(1, 1024, 1) }),
-		"annotation value 65536":   v(func(_, i map[string]any) { i["annotations"] = redTeam3Entries(1, 8, 65536) }),
+		"annotation key 1024":      v(func(_, i map[string]any) { i["annotations"] = sizedEntries(1, 1024, 1) }),
+		"annotation value 65536":   v(func(_, i map[string]any) { i["annotations"] = sizedEntries(1, 8, 65536) }),
 		"profile empty":            v(func(_, i map[string]any) { i["annotations"] = map[string]any{runtimeProfileAnnotationKey: ""} }),
 		"profile blank":            v(func(_, i map[string]any) { i["annotations"] = map[string]any{runtimeProfileAnnotationKey: " \t "} }),
 		"mounts empty list":        v(func(_, i map[string]any) { i["mounts"] = []any{} }),
@@ -87,8 +87,8 @@ func redTeam3ExtremeRequests(t *testing.T, f *operationalFixture) map[string][]b
 		"invocation schema empty":  v(func(_, i map[string]any) { i["schema_version"] = "" }),
 		"invocation schema absent": v(func(_, i map[string]any) { delete(i, "schema_version") }),
 		"everything large": v(func(o, i map[string]any) {
-			i["argv"] = redTeam3Repeat(strings.Repeat("a", 900), 100)
-			i["annotations"] = redTeam3Entries(128, 200, 600)
+			i["argv"] = repeatedStrings(strings.Repeat("a", 900), 100)
+			i["annotations"] = sizedEntries(128, 200, 600)
 			i["env"] = map[string]any{"APP_MODE": strings.Repeat("e", 30000)}
 			o["timeout_seconds"] = 5
 			o["resources"] = map[string]any{"cpu": 100, "memory_mb": 64}
@@ -104,7 +104,7 @@ func redTeam3ExtremeRequests(t *testing.T, f *operationalFixture) map[string][]b
 // composer writes the verifier reads back, the store's shape check accepts,
 // and the retained qualification judges exactly as it judges the composed
 // original.
-func TestRedTeamPR12HeadEveryComposedOriginalReadsBack(t *testing.T) {
+func TestOperationalAdmissionEveryComposedOriginalReadsBack(t *testing.T) {
 	ctx := context.Background()
 	f := makeOperationalFixture(t, "", "alpha", "beta")
 	caller, err := newSyntheticCallerFact(f.domain.caller.String())
@@ -113,7 +113,7 @@ func TestRedTeamPR12HeadEveryComposedOriginalReadsBack(t *testing.T) {
 	}
 	f.confirm()
 	composed := 0
-	for name, raw := range redTeam3ExtremeRequests(t, f) {
+	for name, raw := range extremeOperationalRequests(t, f) {
 		delivery, err := parsePrivateReplayDelivery(raw, caller)
 		if err != nil {
 			t.Fatalf("%s: the delivery parser refuses a request the table holds as valid", name)
@@ -144,15 +144,15 @@ func TestRedTeamPR12HeadEveryComposedOriginalReadsBack(t *testing.T) {
 // The same through the store: large requests whose job still fits the
 // provider's limit of 65,536 bytes are delivered, sealed, read back by every
 // step and completed with exactly one POST.
-func TestRedTeamPR12HeadLargeRequestsThatFitComplete(t *testing.T) {
+func TestOperationalAdmissionLargeRequestsThatFitComplete(t *testing.T) {
 	for name, edit := range map[string]func(outer, invocation map[string]any){
-		"annotations 128 large": func(_, i map[string]any) { i["annotations"] = redTeam3Entries(128, 1000, 500) },
-		"argv 100 of 500 bytes": func(_, i map[string]any) { i["argv"] = redTeam3Repeat(strings.Repeat("a", 500), 100) },
+		"annotations 128 large": func(_, i map[string]any) { i["annotations"] = sizedEntries(128, 1000, 500) },
+		"argv 100 of 500 bytes": func(_, i map[string]any) { i["argv"] = repeatedStrings(strings.Repeat("a", 500), 100) },
 		"argv one of 60000":     func(_, i map[string]any) { i["argv"] = []any{strings.Repeat("a", 60000)} },
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := makeOperationalFixture(t, "", "alpha", "beta")
-			f.raw = redTeam3RequestVariant(t, f, edit)
+			f.raw = operationalRequestVariant(t, f, edit)
 			assertOperationalCompleted(t, f, f.submit(), name)
 			assertOperationalCompleted(t, f, f.service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw), name+", delivered again")
 		})
@@ -166,7 +166,7 @@ func TestRedTeamPR12HeadLargeRequestsThatFitComplete(t *testing.T) {
 // are not tied. That is harmless while the policy context reads none of them.
 // This test fails when the policy context gains a member, so that whoever
 // adds an input derived from the request ties it to the bound plan first.
-func TestRedTeamPR12HeadPolicyContextReadsOnlyTiedRequestMembers(t *testing.T) {
+func TestOperationalAdmissionPolicyContextReadsOnlyTiedRequestMembers(t *testing.T) {
 	want := []string{"InvocationArgv", "ArtifactDigest", "PayloadDigest", "PayloadByteCount", "ArtifactType",
 		"RuntimeProfileName", "TargetPlatform", "NetworkAccess", "StaticScriptPayloadText", "StaticScriptPayloadTextPresent"}
 	var got []string

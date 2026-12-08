@@ -17,8 +17,8 @@ import (
 	"execution-substrate/es/admission/internal/reliablesubmit"
 )
 
-// redTeam3Standard decodes with the standard library, numbers kept as text.
-func redTeam3Standard(raw []byte) (any, error) {
+// decodeStandardJSON decodes with the standard library, numbers kept as text.
+func decodeStandardJSON(raw []byte) (any, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	var value any
@@ -28,21 +28,21 @@ func redTeam3Standard(raw []byte) (any, error) {
 	return value, nil
 }
 
-// redTeam3Plain turns the provider's value into the standard library's shape.
-func redTeam3Plain(value any) any {
+// plainJSONValue turns the provider's value into the standard library's shape.
+func plainJSONValue(value any) any {
 	switch v := value.(type) {
 	case privateJSONNumber:
 		return json.Number(string(v))
 	case []any:
 		out := make([]any, len(v))
 		for i := range v {
-			out[i] = redTeam3Plain(v[i])
+			out[i] = plainJSONValue(v[i])
 		}
 		return out
 	case map[string]any:
 		out := make(map[string]any, len(v))
 		for k, x := range v {
-			out[k] = redTeam3Plain(x)
+			out[k] = plainJSONValue(x)
 		}
 		return out
 	default:
@@ -55,7 +55,7 @@ func redTeam3Plain(value any) any {
 // accepts too and reads as the same value, and the canonical rendering is
 // stable: it parses again to the same rendering and the same value. A
 // difference between the two readers would let one answer mean two things.
-func FuzzRedTeamPR12HeadParseOperationalJSON(f *testing.F) {
+func FuzzParseOperationalJSON(f *testing.F) {
 	for _, seed := range []string{`{}`, `[]`, `null`, `0`, `-1`, `18446744073709551615`, `"😃"`, `{"a":[1,{"b":null}],"c":"\u0000\\"}`,
 		`{"ID":"esoh-job-00","Meta":{"es_operational_correlation_v1":"aa"},"Stop":false}`, ` [ 1 , 2 ] `, `01`, `1.5`, `"\x7f"`, "\" \"", `{"a":1,"a":2}`} {
 		f.Add([]byte(seed))
@@ -65,11 +65,11 @@ func FuzzRedTeamPR12HeadParseOperationalJSON(f *testing.F) {
 		if err != nil {
 			return
 		}
-		standard, err := redTeam3Standard(raw)
+		standard, err := decodeStandardJSON(raw)
 		if err != nil {
 			t.Fatalf("the provider's reader accepted what the standard library refuses (%v): %q", err, raw)
 		}
-		if !reflect.DeepEqual(redTeam3Plain(value), standard) {
+		if !reflect.DeepEqual(plainJSONValue(value), standard) {
 			t.Fatalf("the two readers disagree on the value of %q", raw)
 		}
 		canonical := appendOperationalJSON(nil, value)
@@ -80,16 +80,16 @@ func FuzzRedTeamPR12HeadParseOperationalJSON(f *testing.F) {
 		if second := appendOperationalJSON(nil, again); !bytes.Equal(second, canonical) {
 			t.Fatalf("the canonical rendering is not stable: %q then %q", canonical, second)
 		}
-		rendered, err := redTeam3Standard(canonical)
+		rendered, err := decodeStandardJSON(canonical)
 		if err != nil || !reflect.DeepEqual(rendered, standard) {
 			t.Fatalf("the canonical rendering %q changed the value of %q (%v)", canonical, raw, err)
 		}
 	})
 }
 
-// redTeam3Covers reports whether rendered carries every member of job
+// renderedCoversJob reports whether rendered carries every member of job
 // unchanged at the same place.
-func redTeam3Covers(rendered, job any) bool {
+func renderedCoversJob(rendered, job any) bool {
 	switch j := job.(type) {
 	case map[string]any:
 		r, ok := rendered.(map[string]any)
@@ -98,7 +98,7 @@ func redTeam3Covers(rendered, job any) bool {
 		}
 		for k, v := range j {
 			x, ok := r[k]
-			if !ok || !redTeam3Covers(x, v) {
+			if !ok || !renderedCoversJob(x, v) {
 				return false
 			}
 		}
@@ -109,7 +109,7 @@ func redTeam3Covers(rendered, job any) bool {
 			return false
 		}
 		for i := range j {
-			if !redTeam3Covers(r[i], j[i]) {
+			if !renderedCoversJob(r[i], j[i]) {
 				return false
 			}
 		}
@@ -123,7 +123,7 @@ func redTeam3Covers(rendered, job any) bool {
 // any template and any job, a rendering that succeeds carries every member of
 // the job unchanged: a template can add literal defaults, never drop or
 // replace what the job says.
-func FuzzRedTeamPR12HeadRenderOperationalTemplate(f *testing.F) {
+func FuzzRenderOperationalTemplate(f *testing.F) {
 	f.Add([]byte(`{"ID":{"$job0":"/ID"},"Meta":{"$job0":"/Meta"},"Stop":false}`), []byte(`{"ID":"a","Meta":{"k":"v"}}`))
 	f.Add([]byte(`{"TaskGroups":[{"Name":{"$job0":"/TaskGroups/0/Name"},"Tasks":[{"Config":{"args":{"$job0":"/TaskGroups/0/Tasks/0/Config/args"}}}]}]}`),
 		[]byte(`{"TaskGroups":[{"Name":"g","Tasks":[{"Config":{"args":["${x}","b"]}}]}]}`))
@@ -142,14 +142,14 @@ func FuzzRedTeamPR12HeadRenderOperationalTemplate(f *testing.F) {
 		if err != nil {
 			return
 		}
-		if !redTeam3Covers(rendered, job) {
+		if !renderedCoversJob(rendered, job) {
 			t.Fatalf("template %q dropped or replaced a member of job %q: %q", templateRaw, jobRaw, appendOperationalJSON(nil, rendered))
 		}
 		_ = appendOperationalJSON(nil, rendered)
 	})
 }
 
-type redTeam3Original struct {
+type composedOriginal struct {
 	wire   []byte
 	keys   operationalOriginalKeys
 	realm  operationalRealm
@@ -159,15 +159,15 @@ type redTeam3Original struct {
 }
 
 var (
-	redTeam3OriginalOnce  sync.Once
-	redTeam3OriginalValue redTeam3Original
+	composedOriginalOnce  sync.Once
+	composedOriginalValue composedOriginal
 )
 
-// redTeam3ComposeOriginal composes the fixture's retained original once per
+// composeRetainedOriginal composes the fixture's retained original once per
 // process. The values it keeps do not depend on the fixture staying open.
-func redTeam3ComposeOriginal(t *testing.T) redTeam3Original {
+func composeRetainedOriginal(t *testing.T) composedOriginal {
 	t.Helper()
-	redTeam3OriginalOnce.Do(func() {
+	composedOriginalOnce.Do(func() {
 		f := makeOperationalFixture(t, "", "alpha", "beta")
 		caller, err := newSyntheticCallerFact(f.domain.caller.String())
 		if err != nil {
@@ -181,21 +181,21 @@ func redTeam3ComposeOriginal(t *testing.T) redTeam3Original {
 		if err != nil {
 			t.Fatal(err)
 		}
-		redTeam3OriginalValue = redTeam3Original{wire: bytes.Clone(original.wire), keys: f.domain.keys, realm: f.domain.realm,
+		composedOriginalValue = composedOriginal{wire: bytes.Clone(original.wire), keys: f.domain.keys, realm: f.domain.realm,
 			claim: request.refs.claimID, plan: original.assessment.boundPlan,
 			fields: operationalVectorFields(t, original.wire[14:], 11)}
 	})
-	if redTeam3OriginalValue.wire == nil {
+	if composedOriginalValue.wire == nil {
 		t.Fatal("the fixture's original could not be composed in this process")
 	}
-	return redTeam3OriginalValue
+	return composedOriginalValue
 }
 
-// redTeam3Edit applies an edit script to a copy of wire: groups of five bytes
+// applyEditScript applies an edit script to a copy of wire: groups of five bytes
 // (operation, three bytes of offset, value). The first byte of the script
 // says whether the aggregate length of the header is corrected afterwards, so
 // that edits which change the size still reach the field reader.
-func redTeam3Edit(wire, script []byte) []byte {
+func applyEditScript(wire, script []byte) []byte {
 	out := bytes.Clone(wire)
 	if len(script) == 0 {
 		return out
@@ -236,7 +236,7 @@ func redTeam3Edit(wire, script []byte) []byte {
 // own comparison and digest, the evidence record (field 8) by the signature
 // check of the retained qualification, and the retained request (field 2) by
 // validateOperationalPlan for the members it compares.
-func FuzzRedTeamPR12HeadVerifyOperationalOriginal(f *testing.F) {
+func FuzzVerifyOperationalOriginal(f *testing.F) {
 	f.Add([]byte{})
 	f.Add([]byte{0, 0, 0, 0, 20, 1})
 	f.Add([]byte{1, 2, 0, 1, 0, 3})
@@ -244,8 +244,8 @@ func FuzzRedTeamPR12HeadVerifyOperationalOriginal(f *testing.F) {
 	f.Add([]byte{0, 1, 0, 0, 9, 2})
 	f.Add([]byte{0x30, 0x30, 0x2e, 0x28, 0x30, 0x01})
 	f.Fuzz(func(t *testing.T, script []byte) {
-		original := redTeam3ComposeOriginal(t)
-		wire := redTeam3Edit(original.wire, script)
+		original := composeRetainedOriginal(t)
+		wire := applyEditScript(original.wire, script)
 		_, _ = reliablesubmit.MatchOperationalOriginal(original.claim, original.plan, wire)
 		verified, err := verifyOperationalOriginal(wire, original.keys, original.realm)
 		if err != nil {

@@ -24,7 +24,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestTrancheB2GovernedResultRetentionLogsContainOnlyValidatedRunID(t *testing.T) {
+func TestGovernedResultRetentionLogsContainOnlyValidatedRunID(t *testing.T) {
 	const runID = "run-0123456789abcdef"
 	const privateMarker = "private-result-path-uid-9123-env-secret"
 	missingResultsRoot := filepath.Join(physicalTestTempDir(t), privateMarker, "missing")
@@ -127,7 +127,7 @@ func TestRetainTerminalResultPackagesResultDirectory(t *testing.T) {
 	}
 }
 
-func TestWorkstreamC3RetainedResultBundleRemainsESOwnedOpaqueOutput(t *testing.T) {
+func TestRetainedResultBundleRemainsESOwnedOpaqueOutput(t *testing.T) {
 	service, locator, layout := newResultTestService(t)
 	for _, dir := range []string{
 		layout.resultStageDir,

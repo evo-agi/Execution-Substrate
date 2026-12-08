@@ -116,8 +116,8 @@ func privateReplayServiceFixture(t *testing.T) (*Service, []byte, syntheticCalle
 	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
-	a2BindSignedPayload(t, &fixture, payload)
-	service, _, _ := newWorkstreamCTestService(t, fixture)
+	bindSignedPayload(t, &fixture, payload)
+	service, _, _ := newAdmissionTestService(t, fixture)
 	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, payload, nil))
 	service.nomadClient = newResolvedPlanNomadClient(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("private replay reached provider registration") }))
 	key := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x31}, 32))

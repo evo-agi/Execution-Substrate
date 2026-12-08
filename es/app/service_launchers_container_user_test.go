@@ -1229,7 +1229,7 @@ done
 printf 'docker %s\n' "$*" >> "$ROOT_EVENTS"
 case "$1 $2" in
   "info "|"image inspect") exit 0 ;;
-  "run --rm") printf 'slice0-host-loopback-ok\n'; exit 0 ;;
+  "run --rm") printf 'bringup-host-loopback-ok\n'; exit 0 ;;
 esac
 exit 97
 `,
@@ -1338,7 +1338,7 @@ esac
 printf 'docker %s\n' "$1" >> "$ROOT_EVENTS"
 case "$1 $2" in
   "info "|"image inspect"|"rm -f") exit 0 ;;
-  "run --rm") printf 'slice0-host-loopback-ok\n'; exit 0 ;;
+  "run --rm") printf 'bringup-host-loopback-ok\n'; exit 0 ;;
 esac
 exit 97
 `,
@@ -1420,7 +1420,7 @@ esac
 printf 'docker %s\n' "$1" >> "$ROOT_EVENTS"
 case "$1 $2" in
   "info "|"image inspect"|"rm -f") exit 0 ;;
-  "run --rm") printf 'slice0-host-loopback-ok\n'; exit 0 ;;
+  "run --rm") printf 'bringup-host-loopback-ok\n'; exit 0 ;;
 esac
 exit 97
 `,
@@ -1873,7 +1873,7 @@ printf 'docker %s\n' "$1" >> "$ROOT_EVENTS"
 case "$1 $2" in
   "rm -f") exec "$ROOT_REAL_DOCKER" "$@" ;;
   "info "|"image inspect") exit 0 ;;
-  "run --rm") printf 'slice0-host-loopback-ok\n'; exit 0 ;;
+  "run --rm") printf 'bringup-host-loopback-ok\n'; exit 0 ;;
 esac
 exit 97
 `,

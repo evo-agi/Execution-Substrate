@@ -140,7 +140,7 @@ func TestRetainedResultAuthRequiredStartupFailsWithoutKeyAndPrepareOnlySkipsIt(t
 	}
 }
 
-func TestRetainedResultAuditF3StartupRejectsRootParentBeforeEffects(t *testing.T) {
+func TestRetainedResultStartupRejectsRootParentBeforeEffects(t *testing.T) {
 	workspace := physicalTestTempDir(t)
 	stage := filepath.Join(workspace, "uncreated-stage")
 	results := filepath.Join(workspace, "uncreated-results")
@@ -164,7 +164,7 @@ func TestRetainedResultAuditF3StartupRejectsRootParentBeforeEffects(t *testing.T
 	}
 }
 
-func TestRetainedResultAuditF1RenderedConfigConstructsConfiguredService(t *testing.T) {
+func TestRetainedResultRenderedConfigConstructsConfiguredService(t *testing.T) {
 	workspace := physicalTestTempDir(t)
 	proofDir := filepath.Join(workspace, "proof")
 	stage := filepath.Join(proofDir, "es-staging")
@@ -709,7 +709,7 @@ func newExecutionRootStartupTestConfig(t *testing.T, stagingRoot string, results
 	}
 }
 
-func TestTrancheB2PreparedAdmissionOrdinaryFormattingAndJSONPrivacy(t *testing.T) {
+func TestPreparedAdmissionOrdinaryFormattingAndJSONPrivacy(t *testing.T) {
 	prepared := preparedAdmission{
 		admittedRequest:             PrepareRequest{SchemaVersion: "private-schema"},
 		result:                      PrepareResult{Success: true},
@@ -1001,7 +1001,7 @@ func TestFetchWorkloadZoneVaultConfigDecodesValidBlobAndRejectsInvalidBlob(t *te
 
 func TestSubmitFailsAtAdmissionWhenWorkloadZoneVaultBlobIsUnavailable(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 	request := fixture.prepareRequest()
 	request.Mode = ExecutionModeAsync
 
