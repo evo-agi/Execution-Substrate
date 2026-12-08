@@ -27,7 +27,7 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
-	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig/v1"
+	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig"
 )
 
 func TestResolvedPlanCustodyHermeticAmbiguousRegistrationRetainsStage(t *testing.T) {

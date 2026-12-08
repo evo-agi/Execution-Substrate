@@ -13,7 +13,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"execution-substrate/internal/contracts/evidencev1"
+	evidencev1 "execution-substrate/internal/contracts/evidence"
 )
 
 func TestOperationalRetainedRequestEnvIsJudgedByTheSignedDeclaration(t *testing.T) {

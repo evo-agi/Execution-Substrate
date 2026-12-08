@@ -37,8 +37,8 @@ import (
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/internal/callerauth"
-	"execution-substrate/internal/contracts/evidencev1"
-	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig/v1"
+	evidencev1 "execution-substrate/internal/contracts/evidence"
+	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig"
 )
 
 func TestPrepareFlowReturnsBoundedPreflightSuccess(t *testing.T) {

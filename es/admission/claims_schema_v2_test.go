@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"execution-substrate/internal/contracts/evidencev1"
+	evidencev1 "execution-substrate/internal/contracts/evidence"
 )
 
 // v1CanonicalClaims is the canonical claims form AGS signed before claims

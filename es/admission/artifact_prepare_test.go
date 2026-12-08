@@ -15,7 +15,7 @@ import (
 
 	arscontract "execution-substrate/ars/contract"
 	egscontract "execution-substrate/egs/contract"
-	"execution-substrate/internal/contracts/evidencev1"
+	evidencev1 "execution-substrate/internal/contracts/evidence"
 )
 
 func TestFetchArtifactDiscoveryRecordReturnsDiscoveryPayload(t *testing.T) {

@@ -20,7 +20,7 @@ on implemented behavior.
   not by ARS blob mechanics, ES startup placement, CGS, EGS publication
   metadata, IM profiles, support bundles, or CP orchestration.
 - The current typed shared schema for workload-zone Vault runtime config is
-  `internal/contracts/runtimeconfig/v1`.
+  `internal/contracts/runtimeconfig`.
 - ARS owns blob storage and blob read by digest. ARS does not own
   workload-zone Vault runtime-config semantics.
 - ES is the current runtime-config consumer and lookup orchestrator during
@@ -70,11 +70,11 @@ on implemented behavior.
 
 | Surface | Class | Current rule |
 | --- | --- | --- |
-| Workload-zone Vault runtime-config semantics | `Current invariant` | Semantics live in the runtime-config contract surface. Today that typed surface is `internal/contracts/runtimeconfig/v1`. |
-| `internal/contracts/runtimeconfig/v1.WorkloadZoneVaultConfigRef` | `Current invariant` | The required ref is a named typed ref, not an anonymous string. |
-| `internal/contracts/runtimeconfig/v1.WorkloadZoneVaultConfigBlob` and `WorkloadZoneVaultConfig` | `Current invariant` | The typed schema carries Vault HTTPS address, JWT auth mount, auth role, JWT audience, and optional non-secret `ca_bundle_pem` trust material. |
+| Workload-zone Vault runtime-config semantics | `Current invariant` | Semantics live in the runtime-config contract surface. Today that typed surface is `internal/contracts/runtimeconfig`. |
+| `internal/contracts/runtimeconfig.WorkloadZoneVaultConfigRef` | `Current invariant` | The required ref is a named typed ref, not an anonymous string. |
+| `internal/contracts/runtimeconfig.WorkloadZoneVaultConfigBlob` and `WorkloadZoneVaultConfig` | `Current invariant` | The typed schema carries Vault HTTPS address, JWT auth mount, auth role, JWT audience, and optional non-secret `ca_bundle_pem` trust material. |
 | ARS blob storage and read by digest | `Current invariant` | ARS owns storing and reading the referenced blob by digest. ARS does not own runtime-config semantics. |
-| ES prepare/submit lookup orchestration | `Current invariant` | ES is the current consumer and lookup orchestrator: it reads the validated startup ref, fetches the blob from ARS, decodes it through `internal/contracts/runtimeconfig/v1`, and derives local workload-vault handoff metadata. |
+| ES prepare/submit lookup orchestration | `Current invariant` | ES is the current consumer and lookup orchestrator: it reads the validated startup ref, fetches the blob from ARS, decodes it through `internal/contracts/runtimeconfig`, and derives local workload-vault handoff metadata. |
 | ES startup-config placement of `runtime_config.workload_zone_vault_config_ref` | `Compatibility/config residue`, `Reopened redesign seam` | ES startup config currently carries the required ref and validates it before ES serves governed execution traffic. The placement is not the final runtime-config owner unless a later Workstream E slice explicitly decides that. |
 | Digest-only ref shape | `Temporary compatibility edge`, `Bounded slice rule` | The current ref points to the blob by digest. This is active today and must be preserved for compatibility until a documented Workstream E replacement exists. |
 | No ACS runtime-config lookup hop | `Current invariant` | The live runtime-config path is ES startup config ref -> ARS blob read -> typed runtime-config decode. There is no ACS hop. |
@@ -87,7 +87,7 @@ on implemented behavior.
 
 **Current ownership**
 
-- `internal/contracts/runtimeconfig/v1` owns the current typed shared schema for
+- `internal/contracts/runtimeconfig` owns the current typed shared schema for
   workload-zone Vault runtime-config semantics.
 - ARS owns blob storage, integrity, and read by digest after a digest is known.
   ES does not rely on ARS integrity for this blob: it decodes the

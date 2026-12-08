@@ -43,12 +43,12 @@ Those absences are current facts, not design commitments.
 - CGS is a direct authorize-only boundary. It is active today, but it is not
   part of the current ES hot path.
 - ARS is the storage and discoverability authority, not the governance or execution authority. Other services must not rely on ARS to make trust or policy decisions for them.
-- `internal/contracts/runtimeconfig/v1` is the shared schema surface for the workload-zone Vault config reference and blob. It is not a standalone service boundary.
+- `internal/contracts/runtimeconfig` is the shared schema surface for the workload-zone Vault config reference and blob. It is not a standalone service boundary.
 - The Workstream E E0 runtime-config ownership decision lives in
   `runtime_config_ownership.md`: runtime-config semantics live in the
   runtime-config contract surface, ARS owns blob storage/read by digest only,
   and ES is the current consumer and lookup orchestrator.
-- `internal/contracts/evidencev1` is now the active shared cross-service kernel for the primary AGS-published artifact path into ES. It is not itself a standalone service boundary.
+- `internal/contracts/evidence` is now the active shared cross-service kernel for the primary AGS-published artifact path into ES. It is not itself a standalone service boundary.
 - The Workstream A classification of what is kernel-level shared meaning versus service-owned contract lives in `shared_kernel.md`.
 - The shared evidence package is not a cross-service semantic dumping ground.
   Package placement does not make AGS publication claims, ARS
@@ -288,9 +288,9 @@ Provide the explicit shared reference and config schema ES uses to resolve workl
 
 **Current ownership**
 
-- `internal/contracts/runtimeconfig/v1.WorkloadZoneVaultConfigRef`
-- `internal/contracts/runtimeconfig/v1.WorkloadZoneVaultConfigBlob`
-- `internal/contracts/runtimeconfig/v1.WorkloadZoneVaultConfig`
+- `internal/contracts/runtimeconfig.WorkloadZoneVaultConfigRef`
+- `internal/contracts/runtimeconfig.WorkloadZoneVaultConfigBlob`
+- `internal/contracts/runtimeconfig.WorkloadZoneVaultConfig`
 - ES startup validation that `runtime_config.workload_zone_vault_config_ref` exists before ES serves traffic
 - Runtime-config semantics for the current workload-zone Vault reference/blob
   surface
@@ -408,9 +408,9 @@ Assemble the publish-time aggregate evidence record, bind publication to the aut
 - Publish API at `/v1/artifacts:publish`
 - Artifact digest derivation from package-facing identity inputs rooted in `payload_digest`, `artifact_type`, `intent_digest`, and the publisher principal taken from the verified caller identity (claims schema `v2`)
 - Evidence-native publish request grammar with `artifact`, `publication`, and `admission` sections
-- Construction of the aggregate `internal/contracts/evidencev1` publication record, with package identity/publication claims kept separate from narrow shared derivation request-binding authorization claims and execution/runtime claims
+- Construction of the aggregate `internal/contracts/evidence` publication record, with package identity/publication claims kept separate from narrow shared derivation request-binding authorization claims and execution/runtime claims
 - Construction of manifest as supporting publication data
-- Signing of the aggregate artifact-evidence record using `internal/contracts/evidencev1`
+- Signing of the aggregate artifact-evidence record using `internal/contracts/evidence`
 - Bounded publish caller authorization through configured SPIFFE path-prefix allowlists, with the current repo-owned configs remaining operator-only
 - Uploading blobs to ARS and registering the evidence-centered artifact record with ARS
 
@@ -447,7 +447,7 @@ Assemble the publish-time aggregate evidence record, bind publication to the aut
 
 - Whether AGS should continue to be the publication boundary for the current fact family
 - Whether the current fact assembly model should continue to define the shared cross-service package
-- Whether `internal/contracts/evidencev1` should remain the architecture-defining kernel behind AGS publication
+- Whether `internal/contracts/evidence` should remain the architecture-defining kernel behind AGS publication
 
 ## 8. ES boundary
 
@@ -479,7 +479,7 @@ a temporary compatibility edge; whole-root reclamation remains reopened.
 - Composition across startup-owned runtime-config references, ARS, and EGS during prepare and submit, with CGS explicitly outside the current hot path
 - Current runtime-config consumer and lookup orchestration during prepare and
   submit; the workload-zone Vault runtime-config semantics themselves live in
-  `internal/contracts/runtimeconfig/v1`
+  `internal/contracts/runtimeconfig`
 - Startup-time trust model loading and verification
 - Nomad job submission and bounded runtime mount/environment assembly
 - Projection of lifecycle and logs from Nomad without synthesizing independent ES lifecycle state, including the bounded status `lifecycle_projection` read-coordination fact
@@ -969,7 +969,7 @@ Provide a separate authorize-only decision surface for workload credential acces
 
 | Package / layer | Current role | Boundary note |
 | --- | --- | --- |
-| `internal/contracts/evidencev1` | Active shared kernel for the aggregate AGS -> ARS -> ES artifact-evidence path | Cross-service kernel and redesign pressure point, but not a standalone service boundary |
+| `internal/contracts/evidence` | Active shared kernel for the aggregate AGS -> ARS -> ES artifact-evidence path | Cross-service kernel and redesign pressure point, but not a standalone service boundary |
 | `internal/httpx` | Cross-cutting transport helper for strict JSON request decoding, text responses, JSON responses, and method negotiation headers | Support layer only; it standardizes low-level HTTP mechanics without owning auth, lifecycle, or domain behavior |
 | `internal/observability` | Cross-cutting utility for request tracing, dependency logging, and trace propagation decisions | Support layer only; it does not own business behavior or define service authority |
 | `internal/callerauth` | Cross-cutting caller authentication for ARS, AGS, EGS, CGS, and ES: reads the caller's SPIFFE ID from the verified client certificate and applies the one rule in `contracts.md` section 3A, including the bootstrap-issuer refusal | Authentication only; every allowlist, route, and policy decision (authorization) stays service-local. `internal/callerauth/callerauthtest` is test support that only test files import |
@@ -981,7 +981,7 @@ These layers can create coupling pressure without owning domain responsibilities
 
 ## 12. Boundary leaks and pressure points
 
-- `internal/contracts/evidencev1` now concentrates the shared artifact-kernel role between AGS, ARS, and ES. That shared-kernel scope is active today and remains a redesign pressure point rather than a declared final boundary split.
+- `internal/contracts/evidence` now concentrates the shared artifact-kernel role between AGS, ARS, and ES. That shared-kernel scope is active today and remains a redesign pressure point rather than a declared final boundary split.
 - ES, ARS, and the runtime-config surface currently participate in a tight choreography around reference resolution, artifact retrieval, trust validation, and execution preparation. ES carries the composition burden, but the split is still under redesign pressure.
 - The ARS runtime-facing discovery record and secondary descriptor support path constrain both AGS publication and ES discoverability. That storage-facing model still reaches further into service interaction than a pure storage boundary would.
 - ES runtime identity handoff currently depends on reserved runtime workspace paths and environment conventions, including a temporary legacy alias. Those conventions are real, but they should not be mistaken for a settled ownership split between ES and runtime-side components.
@@ -1004,7 +1004,7 @@ These layers can create coupling pressure without owning domain responsibilities
 - EGS policy-publication shape, especially the current trust model form
 - CGS authorize and policy-input shape, especially the role of `id.conf`
 - ES runtime identity handoff surface, including reserved runtime workspace conventions
-- The role of `internal/contracts/evidencev1` in cross-boundary coupling
+- The role of `internal/contracts/evidence` in cross-boundary coupling
 
 These seams are intentionally open in the redesign phase. Future readers must not treat the current shapes as fixed endpoints without an explicit decision.
 

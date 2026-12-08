@@ -4823,9 +4823,9 @@ func TestSharedKernelDecisionIsDocumented(t *testing.T) {
 
 	for _, required := range []string{
 		"Workstream A shared-contract and shared-kernel decision",
-		"`internal/contracts/evidencev1` is the only active shared artifact evidence kernel",
-		"`internal/contracts/evidencev1` is not a standalone service boundary",
-		"`internal/contracts/evidencev1` is not a cross-service semantic dumping ground.",
+		"`internal/contracts/evidence` is the only active shared artifact evidence kernel",
+		"`internal/contracts/evidence` is not a standalone service boundary",
+		"`internal/contracts/evidence` is not a cross-service semantic dumping ground.",
 		"A field does not become shared-kernel-owned merely because it lives in or near a shared package.",
 		"`claims.package.identity`",
 		"`claims.package.publication`",
@@ -4851,9 +4851,9 @@ func TestSharedKernelDecisionIsDocumented(t *testing.T) {
 
 	for _, required := range []string{
 		"The Workstream A shared-kernel decision is recorded in `.docs/system_overview/shared_kernel.md`.",
-		"`internal/contracts/evidencev1` remains the only active shared artifact evidence kernel for the current `AGS -> ARS -> ES` path, but it is not a standalone service boundary.",
+		"`internal/contracts/evidence` remains the only active shared artifact evidence kernel for the current `AGS -> ARS -> ES` path, but it is not a standalone service boundary.",
 		"Kernel-level shared meaning stays limited to package identity, narrow derivation request-binding authorization, narrow execution/runtime claims ES actually enforces, and evidence canonicalization plus `seal` verification.",
-		"`internal/contracts/evidencev1` is not a cross-service semantic dumping ground.",
+		"`internal/contracts/evidence` is not a cross-service semantic dumping ground.",
 		"generated evidence, `.out` workspaces, support bundles, retained bundles, reports, traces, logs, summaries, and proof artifacts do not become shared-kernel authority",
 		"Workstream A0 preserves the current `execution_substrate.runtime_profile` annotation and bounded `control-plane-normal-shell/v1` compatibility edge.",
 	} {
@@ -4904,7 +4904,7 @@ func TestSharedKernelDecisionIsDocumented(t *testing.T) {
 
 	for _, required := range []string{
 		"Workstream B consumes the Workstream A shared-kernel decision without widening it.",
-		"`internal/contracts/evidencev1` remains the narrow evidence-owned kernel, not a dumping ground for AGS publication, ARS discoverability, ES lifecycle, or CP orchestration meaning.",
+		"`internal/contracts/evidence` remains the narrow evidence-owned kernel, not a dumping ground for AGS publication, ARS discoverability, ES lifecycle, or CP orchestration meaning.",
 		"generated evidence, retained result bundles, reports, traces, logs, summaries, support bundles, proof artifacts",
 		"outside AGS/ARS/ES core semantics and outside shared kernel authority",
 	} {
@@ -5265,7 +5265,7 @@ func TestESExecutionAdmissionModelDecisionIsDocumented(t *testing.T) {
 		"Workstream E runtime-config ownership redesign",
 		"Workstream F runtime-identity redesign",
 		"ES owns admission composition, prepare-time preflight, submit-time execution handoff, Nomad-backed lifecycle projection, retained opaque result-bundle ownership, and runtime handoff boundary enforcement.",
-		"`internal/contracts/evidencev1`",
+		"`internal/contracts/evidence`",
 		"`artifact_digest` as the payload locator by hidden equality",
 		"`lifecycle_projection`",
 		"`authority_handoff`",
@@ -5395,7 +5395,7 @@ func TestConsolidationCheckpointDocsContract(t *testing.T) {
 	)
 	assertContainsAll(t, "Workstream C7 A/B gates", checkpoint,
 		"Workstream A shared-kernel gate is satisfied and remains narrow.",
-		"`internal/contracts/evidencev1` remains the only active shared artifact evidence kernel",
+		"`internal/contracts/evidence` remains the only active shared artifact evidence kernel",
 		"Workstream B artifact publication/storage gate is satisfied and remains evidence-owned.",
 		"ES must consume artifacts through the designed ARS discoverability surface",
 	)
@@ -6996,7 +6996,7 @@ func TestRuntimeConfigOwnershipDecisionIsDocumented(t *testing.T) {
 		"The Workstream E runtime-config ownership decision is recorded in `.docs/system_overview/runtime_config_ownership.md`.",
 		"E0 is docs/tests-only.",
 		"Runtime-config semantics are owned by the runtime-config contract surface.",
-		"The current typed shared schema for workload-zone Vault runtime config is `internal/contracts/runtimeconfig/v1`.",
+		"The current typed shared schema for workload-zone Vault runtime config is `internal/contracts/runtimeconfig`.",
 		"ARS owns blob storage and read by digest only.",
 		"ES is the current runtime-config consumer and lookup orchestrator during `:prepare` and `:submit`.",
 		"ES startup config currently carries the required workload-zone Vault runtime-config reference. That placement is compatibility/config residue on a reopened ownership seam, not the declared final owner.",
@@ -7016,7 +7016,7 @@ func TestRuntimeConfigOwnershipDecisionIsDocumented(t *testing.T) {
 	assertContainsAll(t, "runtime-config ownership decision summary", decision,
 		"E0 documents the current ownership model before any behavior-changing Workstream E implementation.",
 		"Runtime-config semantics are owned by the runtime-config contract surface, not by ARS blob mechanics, ES startup placement, CGS, EGS publication metadata, IM profiles, support bundles, or CP orchestration.",
-		"The current typed shared schema for workload-zone Vault runtime config is `internal/contracts/runtimeconfig/v1`.",
+		"The current typed shared schema for workload-zone Vault runtime config is `internal/contracts/runtimeconfig`.",
 		"ARS owns blob storage and blob read by digest.",
 		"ES is the current runtime-config consumer and lookup orchestrator during `:prepare` and `:submit`.",
 		"That placement is compatibility/config residue on a reopened ownership seam, not the declared final owner.",
@@ -7090,7 +7090,7 @@ func TestRuntimeConfigOwnershipDecisionIsDocumented(t *testing.T) {
 
 	assertContainsAll(t, "ES boundary runtime-config E0 alignment", esBoundary,
 		"Current runtime-config consumer and lookup orchestration during prepare and submit",
-		"`internal/contracts/runtimeconfig/v1`",
+		"`internal/contracts/runtimeconfig`",
 		"Runtime-config semantic ownership beyond ES's current consumer/lookup role",
 		"`authority_handoff.runtime_config_refs` as runtime-config authority or live credential truth",
 	)
@@ -7099,13 +7099,13 @@ func TestRuntimeConfigOwnershipDecisionIsDocumented(t *testing.T) {
 		"`.docs/system_overview/runtime_config_ownership.md`: runtime-config semantics live in the runtime-config contract surface, ARS owns blob storage/read by digest only, and ES is the current consumer and lookup orchestrator.",
 		"ES startup config currently carries the required workload-zone Vault runtime-config reference as compatibility/config residue on a reopened ownership seam",
 		"does that runtime-config lookup directly, with no ACS hop",
-		"`internal/contracts/runtimeconfig/v1` owns the typed semantics, ARS owns blob storage/read by digest",
+		"`internal/contracts/runtimeconfig` owns the typed semantics, ARS owns blob storage/read by digest",
 		"ARS blob mechanics, ES startup placement, CGS, EGS publication metadata, IM profiles, support bundles, CP orchestration state, and evidence/report artifacts are not runtime-config authority.",
 		"ES startup-config placement of `runtime_config.workload_zone_vault_config_ref`, the digest-only ref shape, and `workload_vault_auth.default_mode` are compatibility/config residue or bounded current surfaces for Workstream E",
 	)
 
 	assertContainsAll(t, "configuration runtime-config E0 alignment", configuration,
-		"Runtime-config semantics live in the runtime-config contract surface; the current typed shared schema is `internal/contracts/runtimeconfig/v1`.",
+		"Runtime-config semantics live in the runtime-config contract surface; the current typed shared schema is `internal/contracts/runtimeconfig`.",
 		"ARS owns blob storage/read by digest only. ES is the current runtime-config consumer and lookup orchestrator during prepare and submit.",
 		"There is no ACS hop in the runtime-config path.",
 		"the required typed runtime-config reference must be configured and validated before ES serves governed execution traffic",
@@ -7118,7 +7118,7 @@ func TestRuntimeConfigOwnershipDecisionIsDocumented(t *testing.T) {
 
 	assertContainsAll(t, "admission model runtime-config E0 alignment", admissionModel,
 		"`.docs/system_overview/runtime_config_ownership.md`",
-		"`internal/contracts/runtimeconfig/v1` owns the typed semantics, ARS owns blob storage/read by digest only, and ES is the current consumer and lookup orchestrator during `:prepare` and `:submit`. There is no ACS hop.",
+		"`internal/contracts/runtimeconfig` owns the typed semantics, ARS owns blob storage/read by digest only, and ES is the current consumer and lookup orchestrator during `:prepare` and `:submit`. There is no ACS hop.",
 		"ES startup-config placement of the required runtime-config ref is compatibility/config residue on a reopened Workstream E ownership seam.",
 		"The startup guarantee is that the typed ref is configured and validated before ES serves governed execution traffic",
 		"`authority_handoff.runtime_config_refs` is non-secret handoff evidence only.",
@@ -7129,7 +7129,7 @@ func TestRuntimeConfigOwnershipDecisionIsDocumented(t *testing.T) {
 
 	assertContainsAll(t, "execution lifecycle prepare runtime-config E0 alignment", prepareContract,
 		"`.docs/system_overview/runtime_config_ownership.md`",
-		"runtime-config semantics live in `internal/contracts/runtimeconfig/v1`, ARS owns blob storage/read by digest only, ES is the current consumer and lookup orchestrator, and no ACS hop exists.",
+		"runtime-config semantics live in `internal/contracts/runtimeconfig`, ARS owns blob storage/read by digest only, ES is the current consumer and lookup orchestrator, and no ACS hop exists.",
 		"ES startup-config placement of the required runtime-config reference is compatibility/config residue on a reopened ownership seam",
 		"`workload_vault_auth.default_mode` is current ES config residue and bounded current behavior, not a generalized runtime-auth-plan contract.",
 	)
@@ -7141,7 +7141,7 @@ func TestRuntimeConfigOwnershipDecisionIsDocumented(t *testing.T) {
 
 	assertContainsAll(t, "execution implementation runtime-config E0 alignment", compactText(implementationApp+" "+implementationPrepare),
 		"`.docs/system_overview/runtime_config_ownership.md`",
-		"Runtime-config semantics live in `internal/contracts/runtimeconfig/v1`; ARS owns blob storage/read by digest only; ES is the current consumer and lookup orchestrator.",
+		"Runtime-config semantics live in `internal/contracts/runtimeconfig`; ARS owns blob storage/read by digest only; ES is the current consumer and lookup orchestrator.",
 		"That startup rule is a typed reference-availability guarantee, not a startup blob-fetch guarantee and not final runtime-config ownership by ES startup config.",
 		"There is no ACS hop in this runtime-config path.",
 		"CGS is not a current read dependency of `Prepare` or `Submit`",

@@ -20,7 +20,7 @@ import (
 	"sync"
 	"testing"
 
-	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig/v1"
+	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig"
 )
 
 // arsRequestLog records every ARS request path a test server receives. The

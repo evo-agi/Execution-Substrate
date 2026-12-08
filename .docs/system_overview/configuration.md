@@ -34,7 +34,7 @@ This repository does not ship ready-to-run service config examples. Operators mu
 The Workstream E E0 ownership decision is recorded in
 `.docs/system_overview/runtime_config_ownership.md`. Runtime-config semantics
 live in the runtime-config contract surface; the current typed shared schema is
-`internal/contracts/runtimeconfig/v1`.
+`internal/contracts/runtimeconfig`.
 
 ARS owns blob storage/read by digest only. ES is the current runtime-config
 consumer and lookup orchestrator during prepare and submit. ES startup config
@@ -59,7 +59,7 @@ There is no ACS hop in the runtime-config path.
 ### Minimal valid configuration
 
 - `runtime_config.workload_zone_vault_config_ref.digest` must contain the digest of the named workload-zone Vault config blob
-- the current workload-zone Vault blob must satisfy `internal/contracts/runtimeconfig/v1.WorkloadZoneVaultConfigBlob`
+- the current workload-zone Vault blob must satisfy `internal/contracts/runtimeconfig.WorkloadZoneVaultConfigBlob`
 - the required typed runtime-config reference must be configured and validated
   before ES serves governed execution traffic; this is a reference-availability
   startup guarantee, not a startup blob-fetch guarantee
@@ -360,7 +360,7 @@ only while those keys are secret to the host.
 - Docker under Nomad for container runtime
 - local filesystem storage for retained result bundles outside the staging root
 - workload-zone Vault config reference installed in ES startup config, with the blob available through ARS
-- the current workload-zone Vault blob must satisfy the `internal/contracts/runtimeconfig/v1.WorkloadZoneVaultConfigBlob` schema
+- the current workload-zone Vault blob must satisfy the `internal/contracts/runtimeconfig.WorkloadZoneVaultConfigBlob` schema
 
 ### Minimal valid configuration
 

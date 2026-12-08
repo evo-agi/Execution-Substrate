@@ -28,7 +28,7 @@ import (
 	arscontract "execution-substrate/ars/contract"
 	"execution-substrate/ars/index"
 	"execution-substrate/ars/store"
-	"execution-substrate/internal/contracts/evidencev1"
+	evidencev1 "execution-substrate/internal/contracts/evidence"
 )
 
 func TestLoadConfigRejectsMissingFile(t *testing.T) {

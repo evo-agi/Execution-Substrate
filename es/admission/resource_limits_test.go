@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig/v1"
+	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig"
 	"golang.org/x/sys/unix"
 )
 

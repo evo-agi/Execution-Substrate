@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"execution-substrate/internal/contracts/evidencev1"
+	evidencev1 "execution-substrate/internal/contracts/evidence"
 )
 
 const (

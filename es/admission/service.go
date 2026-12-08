@@ -30,8 +30,8 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	"execution-substrate/es/admission/internal/admissionstate"
 	esconfig "execution-substrate/es/config"
-	"execution-substrate/internal/contracts/evidencev1"
-	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig/v1"
+	evidencev1 "execution-substrate/internal/contracts/evidence"
+	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/observability"
 
 	"golang.org/x/text/unicode/norm"

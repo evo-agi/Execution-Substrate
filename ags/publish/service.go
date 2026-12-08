@@ -23,7 +23,7 @@ import (
 	"execution-substrate/ags/config"
 	"execution-substrate/ags/sign"
 	arscontract "execution-substrate/ars/contract"
-	"execution-substrate/internal/contracts/evidencev1"
+	evidencev1 "execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/observability"
 )
 

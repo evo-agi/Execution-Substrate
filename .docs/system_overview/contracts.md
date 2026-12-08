@@ -43,8 +43,8 @@ Workstream A decision explicitly classifies it that way.
 
 ### Current producers / consumers
 
-- `AGS` produces aggregate artifact evidence using `internal/contracts/evidencev1` for the publish path.
-- `ES` treats the `internal/contracts/evidencev1` artifact record as the canonical admission input.
+- `AGS` produces aggregate artifact evidence using `internal/contracts/evidence` for the publish path.
+- `ES` treats the `internal/contracts/evidence` artifact record as the canonical admission input.
 - `ARS` stores and serves the evidence record as the first-class artifact representation, and ARS does not interpret signing semantics.
 - `EGS` does not use either package; it has its own runtime-trust signing surface.
 
@@ -53,8 +53,8 @@ Workstream A decision explicitly classifies it that way.
 `Observed current contract`
 
 - The repo now has one active shared artifact evidence kernel:
-  - `internal/contracts/evidencev1`
-- `internal/contracts/evidencev1` defines one aggregate `ArtifactEvidence` record with these top-level sections:
+  - `internal/contracts/evidence`
+- `internal/contracts/evidence` defines one aggregate `ArtifactEvidence` record with these top-level sections:
   - `claims`
   - `seal`
 - The `claims` section currently carries:
@@ -65,7 +65,7 @@ Workstream A decision explicitly classifies it that way.
   - `identity`
   - `publication`
 - The aggregate evidence claims carry explicit `artifact_digest` and `payload_digest` fields inside `claims.package.identity`.
-- Claims schema `v2` is the current schema. `claims.package.identity` carries `artifact_digest`, `payload_digest`, `artifact_type`, `intent_digest` and `publisher_principal`, the AGS caller that published the artifact; `publisher_principal` must equal `claims.package.publication.invoker.principal`. `artifact_digest` is the SHA-256 (labeled `sha256:`) of the canonical JSON `{"schema_version":"v2","payload_digest":…,"artifact_type":…,"intent_digest":…,"publisher_principal":…}` (`internal/contracts/evidencev1`, `DeriveArtifactDigest`). The publisher is part of the digest so that no publisher can take or block another publisher's artifact digest in ARS; two publishers of the same payload, artifact type and intent get two artifacts.
+- Claims schema `v2` is the current schema. `claims.package.identity` carries `artifact_digest`, `payload_digest`, `artifact_type`, `intent_digest` and `publisher_principal`, the AGS caller that published the artifact; `publisher_principal` must equal `claims.package.publication.invoker.principal`. `artifact_digest` is the SHA-256 (labeled `sha256:`) of the canonical JSON `{"schema_version":"v2","payload_digest":…,"artifact_type":…,"intent_digest":…,"publisher_principal":…}` (`internal/contracts/evidence`, `DeriveArtifactDigest`). The publisher is part of the digest so that no publisher can take or block another publisher's artifact digest in ARS; two publishers of the same payload, artifact type and intent get two artifacts.
 - Claims schema `v1` is retired: its `artifact_digest` did not name the publisher. A `v1` record fails validation, and an artifact published under it must be published again (section 7).
 - `claims.package.identity` is the current kernel-level shared package-identity surface for the `AGS -> ARS -> ES` path.
 - `claims.package.identity` is the shared-kernel identity surface ES consumes.
@@ -81,7 +81,7 @@ Workstream A decision explicitly classifies it that way.
 `Current invariant`
 
 - AGS signs canonical aggregate evidence bytes and ES reconstructs those bytes before verifying the evidence `seal`.
-- When ES uses `internal/contracts/evidencev1`, it verifies:
+- When ES uses `internal/contracts/evidence`, it verifies:
   - `claims.schema_version == "v2"`; a `v1` record is refused with HTTP 403 and code `artifact_evidence_invalid`, saying that the publisher must publish the artifact again
   - `claims.package.identity.publisher_principal` equals `claims.package.publication.invoker.principal`, and `artifact_digest` equals the digest re-derived from the identity facts
   - expected `algorithm`
@@ -115,7 +115,7 @@ Workstream A decision explicitly classifies it that way.
 
 `Reopened redesign seam`
 
-- The shared-kernel role of `internal/contracts/evidencev1` remains explicitly reopened by `PLANS.md`.
+- The shared-kernel role of `internal/contracts/evidence` remains explicitly reopened by `PLANS.md`.
 - The new aggregate evidence record is active today, but it is still a first migration cut rather than the declared end-state kernel.
 
 ## 3A. Caller Authentication Contract
@@ -408,7 +408,7 @@ The authoritative E0 runtime-config ownership decision lives in
 
 ### Current producers / consumers
 
-- Startup config installs the required `internal/contracts/runtimeconfig/v1.WorkloadZoneVaultConfigRef`.
+- Startup config installs the required `internal/contracts/runtimeconfig.WorkloadZoneVaultConfigRef`.
 - `ES` consumes that reference directly from its validated startup config.
 - `ARS` serves the blob addressed by the reference digest.
 - There is no ACS hop in the runtime-config path.
@@ -417,16 +417,16 @@ The authoritative E0 runtime-config ownership decision lives in
 
 `Observed current contract`
 
-- `internal/contracts/runtimeconfig/v1.WorkloadZoneVaultConfigRef`
-- `internal/contracts/runtimeconfig/v1.WorkloadZoneVaultConfigBlob`
-- `internal/contracts/runtimeconfig/v1.WorkloadZoneVaultConfig`
+- `internal/contracts/runtimeconfig.WorkloadZoneVaultConfigRef`
+- `internal/contracts/runtimeconfig.WorkloadZoneVaultConfigBlob`
+- `internal/contracts/runtimeconfig.WorkloadZoneVaultConfig`
 
 ### Current invariants
 
 `Current invariant`
 
 - The workload-zone Vault config reference is explicit and typed rather than being an anonymous digest string.
-- The workload-zone Vault blob schema is defined by `internal/contracts/runtimeconfig/v1.WorkloadZoneVaultConfigBlob`.
+- The workload-zone Vault blob schema is defined by `internal/contracts/runtimeconfig.WorkloadZoneVaultConfigBlob`.
 - The current blob schema carries the Vault HTTPS address, JWT auth mount, auth role, JWT audience, and optional non-secret `ca_bundle_pem` trust material for Vault TLS verification.
 - ES consumes the typed `WorkloadZoneVaultConfig` derived from that blob rather than owning ad hoc local parsing of the blob shape.
 - ARS remains the blob storage and read authority after the digest is known.
@@ -440,7 +440,7 @@ The authoritative E0 runtime-config ownership decision lives in
 
 ### Ownership boundary
 
-- `internal/contracts/runtimeconfig/v1` owns the shared schema surface for the reference and blob meaning.
+- `internal/contracts/runtimeconfig` owns the shared schema surface for the reference and blob meaning.
 - ES startup validation currently owns the guarantee that a workload-zone Vault config reference has been installed before ES serves traffic. This is a reference-availability guarantee, not a startup blob-fetch guarantee.
 - ES is the current runtime-config consumer and lookup orchestrator during `:prepare` and `:submit`.
 - ARS owns blob storage and retrieval by digest only. ARS does not own workload-zone Vault runtime-config semantics.
@@ -518,7 +518,7 @@ Current response shape:
   - `spiffe://execution.internal/service/control-plane`
 - AGS computes `payload_digest` from payload bytes.
 - AGS derives `artifact_digest` separately from deterministic package identity inputs: `payload_digest`, `artifact_type`, `intent_digest`, and the publisher, which AGS takes from the verified caller identity of the publish request and never from the request body (claims schema `v2`, section 3). Artifact identity is no longer equal to payload identity by shortcut, and it is no longer derived from admission/runtime claim material.
-- AGS now also assembles and signs one aggregate `internal/contracts/evidencev1` record whose `claims` section is deliberately split between:
+- AGS now also assembles and signs one aggregate `internal/contracts/evidence` record whose `claims` section is deliberately split between:
   - `claims.package` for publication/discoverability-facing meaning
   - `claims.admission.authorization` for derivation request-binding meaning only
   - `claims.admission.execution` for the smaller shared runtime contract ES currently consumes:
@@ -533,7 +533,7 @@ Current response shape:
   - manifest
   - runtime-facing artifact discovery record
   - artifact descriptor as secondary publication/support data
-- AGS signs aggregate artifact evidence using `internal/contracts/evidencev1`.
+- AGS signs aggregate artifact evidence using `internal/contracts/evidence`.
 - AGS derives publication caller binding directly from the authenticated caller SPIFFE identity, records the caller path as `claims.package.publication.invoker.service`, and always emits `claims.package.publication.builder_service = "artifact-governance"` in aggregate evidence.
 - AGS now rejects non-docker `admission.workload.target_platform` values at publish time because the active shared runtime contract only admits empty or `docker` target platforms.
 - AGS publish requests currently carry execution access at `admission.access.network_access`; that runtime-facing input is emitted into `claims.admission.execution.access` rather than into shared authorization claims. It is the publisher's request, signed as the publisher declared it: AGS checks nothing about networks, and a signed `network_access=true` gives no network by itself. ES gives a network only through its own workload grants, which name both the publisher and the ES caller (`.docs/execution_lifecycle/contracts.md`, section 5B).
@@ -975,7 +975,7 @@ Current successful response shapes:
   - `spiffe://execution.internal/operator/local`
 - The first repo-owned non-operator ES caller activation path is Control Plane at:
   - `spiffe://execution.internal/service/control-plane`
-- `:prepare` validates request shape, fetches the artifact discovery record from ARS, follows that record to aggregate evidence and payload references, verifies the evidence record with `internal/contracts/evidencev1`, enforces the current EGS runtime-trust payload against the evidence signer key, reads the configured workload-zone Vault blob from ARS through `internal/contracts/runtimeconfig/v1`, derives the bounded workload-vault handoff directly from that runtime config plus ES `workload_vault_auth.default_mode` and optional Vault CA trust material, and returns bounded preflight success only.
+- `:prepare` validates request shape, fetches the artifact discovery record from ARS, follows that record to aggregate evidence and payload references, verifies the evidence record with `internal/contracts/evidence`, enforces the current EGS runtime-trust payload against the evidence signer key, reads the configured workload-zone Vault blob from ARS through `internal/contracts/runtimeconfig`, derives the bounded workload-vault handoff directly from that runtime config plus ES `workload_vault_auth.default_mode` and optional Vault CA trust material, and returns bounded preflight success only.
 - `:prepare` evaluates ES Admission Policy Layer v0 before success. When an
   enabled ES admission policy requires payload inspection, `:prepare` may read
   bounded static-script payload text through the explicit ARS payload digest
@@ -984,7 +984,7 @@ Current successful response shapes:
   inheriting ARS support tuple grammar as ES public grammar.
 - `:prepare` and `:submit` make ES the current runtime-config consumer and
   lookup orchestrator only. Runtime-config semantics live in
-  `internal/contracts/runtimeconfig/v1`, ARS owns blob read by digest, and no
+  `internal/contracts/runtimeconfig`, ARS owns blob read by digest, and no
   ACS lookup hop exists on this path.
 - ES startup-config placement of the workload-zone Vault config ref is
   compatibility/config residue on a reopened Workstream E ownership seam, even
@@ -1631,7 +1631,7 @@ Current runtime rules:
 The following active edges are compatibility-heavy enough to keep in one place:
 
 - `ES` currently uses `/v1/executions:prepare` as an active milestone surface rather than a declared long-term public execution API.
-- `internal/contracts/evidencev1` now separates signed `claims` content from the `seal` envelope, but the package still remains the active shared artifact kernel and therefore still concentrates substantial cross-service meaning.
+- `internal/contracts/evidence` now separates signed `claims` content from the `seal` envelope, but the package still remains the active shared artifact kernel and therefore still concentrates substantial cross-service meaning.
 - `ES` currently uses `/execution/staged`, `/execution/run`, `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, and the current ES-owned runtime-identity backing layout as active runtime conventions.
 - `ES` currently supports `control-plane-normal-shell/v1` as one bounded annotation-selected runtime-profile overlay for a CP-owned normal-shell attempt path, not as a general runtime-profile framework.
 - `CGS` currently uses `id.conf` as a local policy input format.
@@ -1640,7 +1640,7 @@ The following active edges are compatibility-heavy enough to keep in one place:
 
 The following cross-service seams are active today and explicitly not fixed architectural endpoints:
 
-- The shared-kernel role of `internal/contracts/evidencev1`.
+- The shared-kernel role of `internal/contracts/evidence`.
 - The ARS registration and index model.
 - The workload-zone Vault runtime-config ownership surface.
 - The AGS publish grammar and fact-assembly model.

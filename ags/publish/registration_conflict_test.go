@@ -14,7 +14,7 @@ import (
 
 	"execution-substrate/ags/sign"
 	arscontract "execution-substrate/ars/contract"
-	"execution-substrate/internal/contracts/evidencev1"
+	evidencev1 "execution-substrate/internal/contracts/evidence"
 )
 
 // The payload, type and intent every publish in this file sends, so the

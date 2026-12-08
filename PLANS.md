@@ -270,9 +270,9 @@ The following are useful current implementation facts and should remain visible 
 - ES reaches Nomad only over TLS 1.3 at a loopback `nomad.base_url`, trusting only `nomad.root_ca_file` for `nomad.server_name` and only the server key `nomad.server_spki_sha256` pins.
 - ES currently composes startup-owned runtime-config references, ARS, and EGS in its hot path. CGS exists but is not in the current ES hot path.
 - The current primary artifact model crossing AGS, ARS, and ES is aggregate evidence plus payload, with manifest retained as supporting publication data.
-- The repository now also carries a first parallel shared evidence kernel in `internal/contracts/evidencev1` for the primary `AGS -> ARS -> ES` artifact path, and ES now requires that aggregate evidence on its first-class admission path.
+- The repository now also carries a first parallel shared evidence kernel in `internal/contracts/evidence` for the primary `AGS -> ARS -> ES` artifact path, and ES now requires that aggregate evidence on its first-class admission path.
 - ARS currently exposes immutable blob reads plus a smaller runtime-facing discovery record for evidence and payload, while retaining descriptor/manifest support data as secondary publication discoverability.
-- The repository now carries a small shared runtime-config surface in `internal/contracts/runtimeconfig/v1` for the named workload-zone Vault config reference and the current workload-zone Vault config blob schema.
+- The repository now carries a small shared runtime-config surface in `internal/contracts/runtimeconfig` for the named workload-zone Vault config reference and the current workload-zone Vault config blob schema.
 - ES startup config currently carries the required workload-zone Vault config reference, while ARS remains the blob/discoverability owner for the corresponding runtime-config blob.
 - CGS currently loads explicit subject policy records from startup `id.conf` input and returns bounded authorization decisions through `POST /v1/credential/authorize`.
 - EGS currently publishes a signed runtime-trust payload with signer policy and artifact revocation policy, alongside separate EGS-owned publication metadata.
@@ -288,7 +288,7 @@ The following are useful current implementation facts and should remain visible 
 - ES now exposes `GET /v1/executions/{run_id}/result` as a bounded retained-result bundle retrieval surface. The bundle is opaque tar.gz data keyed by `run_id`, not a Control Plane checkpoint, orchestration decision, or ES-owned lifecycle-state record.
 - The primary operator bring-up/check path now distinguishes service health, prepare-ready state, and full submit-ready state instead of treating ES `/health` alone as execution readiness.
 - The current bounded operator hot path now uses the operator SPIFFE identity as the sole caller for AGS publish and ES execution/lifecycle entry surfaces; `service/deployment` no longer defines that current slice.
-- The current shared execution/runtime contract in `internal/contracts/evidencev1` is now limited to environment allowlist input, declared mount targets, required runtime capabilities, `target_platform`, and `network_access`; non-runtime workload metadata no longer defines the live AGS -> ARS -> ES hot path.
+- The current shared execution/runtime contract in `internal/contracts/evidence` is now limited to environment allowlist input, declared mount targets, required runtime capabilities, `target_platform`, and `network_access`; non-runtime workload metadata no longer defines the live AGS -> ARS -> ES hot path.
 - The artifact's signed environment allowlist and declared mount targets are the only source of what a caller may set or mount in a run: an empty list admits nothing, a caller key must be a portable name, and ES reserves loader, shell-startup, program-lookup, interpreter, proxy and TLS-trust keys whatever the artifact declares (`.docs/execution_lifecycle/contracts.md`, section 5).
 - ES currently injects `EXEC_WORKLOAD_IDENTITY_ENDPOINT` as its bounded workload-visible runtime identity handoff and internally backs the discovered endpoint with a run-scoped ES-owned runtime subtree.
 - ES currently derives its workload-vault handoff from workload-zone vault runtime fields plus a bounded local default auth mode rather than from workload-attribute selector policy.
@@ -308,7 +308,7 @@ The following are useful current implementation facts and should remain visible 
 - The current slice-0 operator path records the ES same-path staging proof at bring-up time, while slice `1A` and slice `1B` now separately prove the first bounded strong workload-identity handoff for runtime workloads.
 - The current slice-0 operator path has been functionally proved on a real Linux VM through the real ES -> Nomad -> Docker execution path, and the current supported local reference profile on this Mac is Lima `qemu` + Ubuntu 24.04 arm64 with pre-managed non-`-dev` Nomad and positive natural `cpu.totalcompute`; the previously investigated VMware/aarch64 and Lima `vz` local profiles remain unsupported on this Mac because natural `cpu.totalcompute` stays `0`.
 - The current AGS publish path now distinguishes artifact identity from payload identity: payload bytes remain content-addressed by `payload_digest`, while AGS derives `artifact_digest` from package-facing identity inputs and the publisher (claims schema `v2`) before registering the runtime-facing discovery record through ARS.
-- The current shared authorization surface inside `internal/contracts/evidencev1` is now limited to derivation request binding (`derivation_spec_digest`, `output_id`); workload-binding, policy-linkage, producer-trace, and derivation-constraint residue no longer define the active shared kernel.
+- The current shared authorization surface inside `internal/contracts/evidence` is now limited to derivation request binding (`derivation_spec_digest`, `output_id`); workload-binding, policy-linkage, producer-trace, and derivation-constraint residue no longer define the active shared kernel.
 
 These facts describe the current repository. They are not, by themselves, decisions that the reset must preserve.
 
@@ -329,7 +329,7 @@ More specifically, the redesign phase explicitly reopens or qualifies these prev
 - The current ARS registration, index, and read contract are reopened. The current runtime-facing discovery record, secondary descriptor support path, and discoverability shape remain implementation facts, not fixed architecture.
 - The current AGS publish contract and fact assembly model are reopened. The existing manifest and signed-fact bundle are not presumed to be the enduring publication grammar.
 - The current cross-service contract forms are reopened. Existing wire and package contracts survive only until they are explicitly retained, replaced, or wrapped as temporary compatibility edges.
-- The historical `contracts/signing/v2` package no longer participates in any current code path. The repository now relies on `internal/contracts/evidencev1` as the only active shared artifact kernel, while the long-term scope of that kernel remains under review.
+- The historical `contracts/signing/v2` package no longer participates in any current code path. The repository now relies on `internal/contracts/evidence` as the only active shared artifact kernel, while the long-term scope of that kernel remains under review.
 - The current ES, ARS, CGS, and EGS interaction model is reopened. Existing call paths and non-call paths are current facts, not architectural endpoints.
 - The current ES public execution and admission shape is reopened. This includes the `:prepare` and `:submit` split, current request and result DTOs, current scheduler receipt model, and current lifecycle projection model.
 - The current runtime identity handoff conventions are reopened. The current path layout, `vault_identity_jwt` handoff shape, and reserved container paths are implementation choices that must now be justified or replaced.
@@ -383,7 +383,7 @@ Purpose:
 
 Target files and packages:
 
-- `internal/contracts/evidencev1/`
+- `internal/contracts/evidence/`
 - `ags/publish/`
 - `es/admission/`
 - `egs/contract/`
@@ -520,7 +520,7 @@ Purpose:
 
 Target files and packages:
 
-- `internal/contracts/runtimeconfig/v1`
+- `internal/contracts/runtimeconfig`
 - `es/config/`
 - `es/admission/`
 - `es/app/`

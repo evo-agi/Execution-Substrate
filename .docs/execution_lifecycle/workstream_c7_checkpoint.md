@@ -45,7 +45,7 @@ versioning plan is documented first.
 ## 2. A And B Gate State
 
 Workstream A shared-kernel gate is satisfied and remains narrow.
-`internal/contracts/evidencev1` remains the only active shared artifact
+`internal/contracts/evidence` remains the only active shared artifact
 evidence kernel for the current `AGS -> ARS -> ES` path. It is not a standalone
 service boundary, not a shared semantic dumping ground, and not ownership for
 ES public execution/lifecycle grammar, CP orchestration, IM readiness, support

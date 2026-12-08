@@ -20,7 +20,7 @@ import (
 
 	"execution-substrate/internal/callerallowlist"
 	"execution-substrate/internal/callerauth"
-	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig/v1"
+	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/knownkeys"
 )
 

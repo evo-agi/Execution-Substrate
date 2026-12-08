@@ -15,7 +15,7 @@ import (
 	"testing"
 
 	"execution-substrate/es/admission/internal/reliablesubmit"
-	"execution-substrate/internal/contracts/evidencev1"
+	evidencev1 "execution-substrate/internal/contracts/evidence"
 )
 
 // The success fixture goes through actual admission and submit resolution. The

@@ -13,11 +13,11 @@ import (
 	"testing"
 
 	arsstore "execution-substrate/ars/store"
-	"execution-substrate/internal/contracts/evidencev1"
+	evidencev1 "execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/testutil"
 )
 
-// The fixture in testdata/claims-v1-registry is what the AGS of trunk_dev
+// The fixture in testdata/retired-schema-registry is what the AGS of trunk_dev
 // f173058 (claims schema v1) wrote into a real ARS: two artifacts of the same
 // payload, one published by operator/local and one, with another intent digest,
 // mount targets and network access, by service/control-plane. key.json is
@@ -25,7 +25,7 @@ import (
 // independently (Python hashlib over the written-out projections).
 // claimsV1Registry is that fixture, named from the repository root (package
 // testutil says why).
-var claimsV1Registry = testutil.Path("scripts/internal/revocationcarryover/testdata/claims-v1-registry")
+var claimsV1Registry = testutil.Path("scripts/internal/revocationcarryover/testdata/retired-schema-registry")
 
 const (
 	operatorV1Digest     = "sha256:0b9d943be2ba9194efb91cdb0c9c4b9f3b1e44999e3a47abffb583ee497df3b0"
