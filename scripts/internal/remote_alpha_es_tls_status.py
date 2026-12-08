@@ -27,7 +27,7 @@ from typing import NamedTuple
 from urllib.parse import urlparse
 
 CONTRACT = "execution-substrate.remote-alpha.es-tls-status-collector/v1"
-STATUS_ROOT = "/var/lib/execution-substrate-remote-alpha/v1/status"
+STATUS_ROOT = "/var/lib/execution-substrate-remote-alpha/status"
 OPENSSL = "/usr/bin/openssl"
 MAX_INPUT = 1048576
 MAX_OUTPUT = 65536
@@ -317,7 +317,7 @@ def open_status_dir() -> int:
     fd = os.open("/", DIR_FLAGS)
     try:
         check_protected_dir(fd)
-        for name, mode in (("var", None), ("lib", None), ("execution-substrate-remote-alpha", 0o755), ("v1", 0o755), ("status", 0o755)):
+        for name, mode in (("var", None), ("lib", None), ("execution-substrate-remote-alpha", 0o755), ("status", 0o755)):
             child = os.open(name, DIR_FLAGS, dir_fd=fd)
             try:
                 info = check_protected_dir(child, mode)

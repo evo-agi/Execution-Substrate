@@ -48,7 +48,7 @@ maintenance-agent authority inside this repository.
 
 `Bounded slice rule`: the P0s/P0t dedicated status collector writes only
 nonsecret evidence/projection under the pre-existing root-owned
-`/var/lib/execution-substrate-remote-alpha/v1/status` namespace. Its exact
+`/var/lib/execution-substrate-remote-alpha/status` namespace. Its exact
 canonical files are `es-service-tls-status-summary.json` and
 `es-governance-tls-status-summary.json`, with separate status-only schemas.
 Their persistent same-scope locks are `.es-service-tls-status.lock` and

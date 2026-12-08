@@ -25,8 +25,8 @@ REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_REMOTE_SUMMARY_DIR="/var/tmp/executio
 REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_REMOTE_SUMMARY="/var/tmp/execution-substrate-remote-alpha/vault-workload-auth-bootstrap-summary.json"
 REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_CONFIG="/etc/execution-substrate/vault/workload-zone-vault-config.json"
 REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_SPIRE_SERVER_SOCKET="/run/spire/server/private/api.sock"
-REMOTE_ALPHA_ES_SERVICE_TLS_STATUS_REMOTE_SUMMARY="/var/lib/execution-substrate-remote-alpha/v1/status/es-service-tls-status-summary.json"
-REMOTE_ALPHA_ES_GOVERNANCE_TLS_STATUS_REMOTE_SUMMARY="/var/lib/execution-substrate-remote-alpha/v1/status/es-governance-tls-status-summary.json"
+REMOTE_ALPHA_ES_SERVICE_TLS_STATUS_REMOTE_SUMMARY="/var/lib/execution-substrate-remote-alpha/status/es-service-tls-status-summary.json"
+REMOTE_ALPHA_ES_GOVERNANCE_TLS_STATUS_REMOTE_SUMMARY="/var/lib/execution-substrate-remote-alpha/status/es-governance-tls-status-summary.json"
 REMOTE_ALPHA_OPERATOR_HEALTHCHECK_TLS_RENEW_STAGE_ROOT="/tmp/execution-substrate-remote-alpha-operator-healthcheck-tls-renew"
 REMOTE_ALPHA_OPERATOR_HEALTHCHECK_TLS_RENEW_REMOTE_SUMMARY="/var/tmp/execution-substrate-remote-alpha/operator-healthcheck-tls-renew-summary.json"
 
@@ -617,9 +617,9 @@ recovery_session_plan() {
     "  vault-workload-auth-bootstrap --ssh-target <target> --prepare-spire-bundle-read --interactive-tty - implemented bounded remote capability/filesystem preparation mode; prepares only fixed SPIRE server bundle-read access by the helper user through ssh -tt, may request OS sudo for user ACLs, and prints no SPIRE bundle contents" \
     "  vault-workload-auth-bootstrap --ssh-target <target> --execute-bootstrap --prepare-summary-path --prepare-config-readability --prepare-spire-bundle-read --interactive-tty - implemented combined preparation plus staged bootstrap mode; summary preparation, config readability preparation, then SPIRE bundle-read preparation run before helper staging and before any Vault/root/proof prompt" \
     "  vault-workload-auth-bootstrap --ssh-target <target> --execute-bootstrap --interactive-tty - implemented Mac-side staged bootstrap mode; stages only the dedicated bootstrap public/internal helper pair, invokes only the public helper over ssh -tt, leaves the non-secret summary remote, and attempts cleanup without transcript capture" \
-    "  es-service-tls-status --ssh-target <target> --interactive-tty - dedicated collector stages one file, self-cleans before status work, and writes /var/lib/execution-substrate-remote-alpha/v1/status/es-service-tls-status-summary.json." \
+    "  es-service-tls-status --ssh-target <target> --interactive-tty - dedicated collector stages one file, self-cleans before status work, and writes /var/lib/execution-substrate-remote-alpha/status/es-service-tls-status-summary.json." \
     "  es-service-tls-renew - held before contact pending a separately designed contract." \
-    "  es-governance-tls-status --ssh-target <target> --interactive-tty - dedicated collector stages one file, self-cleans before status work, and writes /var/lib/execution-substrate-remote-alpha/v1/status/es-governance-tls-status-summary.json." \
+    "  es-governance-tls-status --ssh-target <target> --interactive-tty - dedicated collector stages one file, self-cleans before status work, and writes /var/lib/execution-substrate-remote-alpha/status/es-governance-tls-status-summary.json." \
     "  es-governance-tls-grammar-diagnostic --verify-only or --ssh-target <target> --interactive-tty - separate bounded first-rejection diagnostic; no status publication, renewal, repair, or restoration." \
     "  es-governance-tls-renew - held before contact pending a separately designed contract." \
     "  operator-healthcheck-tls-status --ssh-target <target> --interactive-tty - implemented Mac-side staged host-local operator healthcheck TLS evidence mode; stages only the operator healthcheck TLS public/internal helper pair, invokes only --status over ssh -tt, leaves the canonical summary on the remote host, and performs no mutation" \

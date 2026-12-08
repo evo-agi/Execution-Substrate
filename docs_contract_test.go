@@ -9917,7 +9917,7 @@ func TestRemoteAlphaProtectedEvidencePathsV1Contract(t *testing.T) {
 	artifact := compactText(mustRead(t, ".docs/system_overview/artifact_hygiene.md"))
 	for label, value := range map[string]string{"route rules": routeRules, "Remote Alpha": remote, "artifact hygiene": artifact} {
 		assertContainsAll(t, label+" protected status acceptance", value,
-			"/var/lib/execution-substrate-remote-alpha/v1/status",
+			"/var/lib/execution-substrate-remote-alpha/status",
 			"es-service-tls-status-summary.json", "es-governance-tls-status-summary.json",
 			".es-service-tls-status.lock", ".es-governance-tls-status.lock",
 			"root:root", "0755", "0644", "0600", "single-link",
