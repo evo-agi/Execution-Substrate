@@ -17,15 +17,17 @@ import (
 	"execution-substrate/internal/testutil"
 )
 
-// The fixture in testdata/retired-schema-registry is what the AGS of trunk_dev
+// The fixture files testdata/registry_*.json are what the AGS of trunk_dev
 // f173058 (claims schema v1) wrote into a real ARS: two artifacts of the same
 // payload, one published by operator/local and one, with another intent digest,
-// mount targets and network access, by service/control-plane. key.json is
-// that AGS's public provenance key. The v1 and v2 digests below were computed
-// independently (Python hashlib over the written-out projections).
-// claimsV1Registry is that fixture, named from the repository root (package
-// testutil says why).
-var claimsV1Registry = testutil.Path("scripts/internal/revocationcarryover/testdata/retired-schema-registry")
+// mount targets and network access, by service/control-plane. The index and
+// the blobs (each named by its SHA-256) hold claims schema v1, hence _v1;
+// registry_key.json is that AGS's public provenance key. The test writes them
+// into a fresh ARS. The v1 and v2 digests below were computed independently
+// (Python hashlib over the written-out projections). claimsV1Registry is the
+// folder that holds them, named from the repository root (package testutil
+// says why).
+var claimsV1Registry = testutil.Path("scripts/internal/revocationcarryover/testdata")
 
 const (
 	operatorV1Digest     = "sha256:0b9d943be2ba9194efb91cdb0c9c4b9f3b1e44999e3a47abffb583ee497df3b0"
@@ -90,20 +92,19 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	f.store = store
-	blobs, err := os.ReadDir(filepath.Join(claimsV1Registry, "blobs"))
-	if err != nil {
-		t.Fatal(err)
+	blobs, err := filepath.Glob(filepath.Join(claimsV1Registry, "registry_blob_*_v1.json"))
+	if err != nil || len(blobs) == 0 {
+		t.Fatalf("no registry blob fixtures in %s: %v", claimsV1Registry, err)
 	}
 	for _, blob := range blobs {
-		data := mustRead(t, filepath.Join(claimsV1Registry, "blobs", blob.Name()))
-		f.writeBlob(data)
+		f.writeBlob(mustRead(t, blob))
 	}
-	writeFile(t, f.indexPath, mustRead(t, filepath.Join(claimsV1Registry, "index.json")))
+	writeFile(t, f.indexPath, mustRead(t, filepath.Join(claimsV1Registry, "registry_index_v1.json")))
 	var key struct {
 		KeyID  string `json:"ags_key_id"`
 		KeyHex string `json:"ags_public_key_hex"`
 	}
-	if err := json.Unmarshal(mustRead(t, filepath.Join(claimsV1Registry, "key.json")), &key); err != nil {
+	if err := json.Unmarshal(mustRead(t, filepath.Join(claimsV1Registry, "registry_key.json")), &key); err != nil {
 		t.Fatal(err)
 	}
 	f.keyID, f.keyHex = key.KeyID, key.KeyHex

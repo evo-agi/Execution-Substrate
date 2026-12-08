@@ -249,13 +249,14 @@ func TestRepositoryFilesUsesGitWhenTheRootHasGitMetadata(t *testing.T) {
 	})
 }
 
-// versionedFolderName matches a folder name that carries a version: "v" and
-// a digit, alone or joined to other words (v0, v1, evidencev1,
+// versionedFolderName matches a name that carries a version: "v" and a
+// digit, alone or joined to other words (v0, v1, evidencev1,
 // claims-v1-registry, schema_V2); "ver" or "version" and a digit, maybe after
 // one "-", "_" or "." (claims_ver2, schema-version-3); or a dotted number
 // (2.0). Plain words stay legal (versions, evidence). David's rule
-// (2026-12-08): no folder name carries a version; a version goes in a file
-// name, like es/admission/internal/reliablesubmit/testdata/replay_header_v1.hex.
+// (2026-12-08): no folder or code file name carries a version; only a data
+// file name does, like
+// es/admission/internal/reliablesubmit/testdata/replay_header_v1.hex.
 var versionedFolderName = regexp.MustCompile(`(?i)v[0-9]|ver(sion)?[-_.]?[0-9]|[0-9]\.[0-9]`)
 
 // versionedFolders returns, sorted, every folder in files whose name carries
@@ -285,7 +286,7 @@ func checkFolderNames(files []string) error {
 		return fmt.Errorf("the repository file list is empty: the folder check would pass without looking at anything")
 	}
 	if folders := versionedFolders(files); len(folders) != 0 {
-		return fmt.Errorf("folder name carries a version (%s): take it out of the folder name and put it in the file names", strings.Join(folders, ", "))
+		return fmt.Errorf("folder name carries a version (%s): take it out of the folder name; only data files carry a version in their names", strings.Join(folders, ", "))
 	}
 	return nil
 }
@@ -304,8 +305,8 @@ func TestCheckFolderNamesFailsOnEachProblem(t *testing.T) {
 		want  string
 	}{
 		{"empty list", nil, "the repository file list is empty: the folder check would pass without looking at anything"},
-		{"one versioned folder", []string{"a/v1/x.go", "b/c_v1.go"}, "folder name carries a version (a/v1): take it out of the folder name and put it in the file names"},
-		{"each folder named once", []string{"a/v1/x.go", "a/v1/y.go", "b/v2/z.go"}, "folder name carries a version (a/v1, b/v2): take it out of the folder name and put it in the file names"},
+		{"one versioned folder", []string{"a/v1/x.go", "b/c_v1.hex"}, "folder name carries a version (a/v1): take it out of the folder name; only data files carry a version in their names"},
+		{"each folder named once", []string{"a/v1/x.go", "a/v1/y.go", "b/v2/z.go"}, "folder name carries a version (a/v1, b/v2): take it out of the folder name; only data files carry a version in their names"},
 		{"versions only in file names", []string{"a/x_v1.go", "versions/y.go"}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -320,6 +321,97 @@ func TestCheckFolderNamesFailsOnEachProblem(t *testing.T) {
 	}
 }
 
+// isCodeFile reports whether a file is code (Go, shell or Python) rather
+// than data. Data files (fixtures, schemas, wire samples) may carry a version
+// in their names; code files may not.
+func isCodeFile(name string) bool {
+	return strings.HasSuffix(name, ".go") || strings.HasSuffix(name, ".sh") || strings.HasSuffix(name, ".py")
+}
+
+// versionedCodeFiles returns, sorted, every code file in files whose own name
+// carries a version (David 2026-12-08: no version in code file or folder
+// names; only data files carry one).
+func versionedCodeFiles(files []string) []string {
+	var versioned []string
+	for _, file := range files {
+		name := path.Base(file)
+		if isCodeFile(name) && versionedFolderName.MatchString(strings.TrimSuffix(name, path.Ext(name))) {
+			versioned = append(versioned, file)
+		}
+	}
+	sort.Strings(versioned)
+	return versioned
+}
+
+// checkCodeFileNames fails when a code file name in files carries a version,
+// and when files is empty, because then it would pass without looking at
+// anything.
+func checkCodeFileNames(files []string) error {
+	if len(files) == 0 {
+		return fmt.Errorf("the repository file list is empty: the code file name check would pass without looking at anything")
+	}
+	if versioned := versionedCodeFiles(files); len(versioned) != 0 {
+		return fmt.Errorf("code file name carries a version (%s): take the version out of the file name; only data files carry one", strings.Join(versioned, ", "))
+	}
+	return nil
+}
+
+func TestNoCodeFileNameCarriesAVersion(t *testing.T) {
+	files, _ := repositoryFiles(t)
+	if err := checkCodeFileNames(files); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCheckCodeFileNamesFailsOnEachProblem(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files []string
+		want  string
+	}{
+		{"empty list", nil, "the repository file list is empty: the code file name check would pass without looking at anything"},
+		{"one versioned code file", []string{"a/x_v1.go", "a/y.go"}, "code file name carries a version (a/x_v1.go): take the version out of the file name; only data files carry one"},
+		{"two versioned code files", []string{"b/run_v2.sh", "a/x_v1_test.go"}, "code file name carries a version (a/x_v1_test.go, b/run_v2.sh): take the version out of the file name; only data files carry one"},
+		{"versions only in data files and folders", []string{"a/testdata/header_v1.hex", "a/v1/x.go"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ""
+			if err := checkCodeFileNames(tc.files); err != nil {
+				got = err.Error()
+			}
+			if got != tc.want {
+				t.Fatalf("checkCodeFileNames(%q) = %q, want %q", tc.files, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestVersionedCodeFilesFindsEveryShape(t *testing.T) {
+	got := strings.Join(versionedCodeFiles([]string{
+		"es/admission/claims_schema_v2_test.go",
+		"internal/contracts/runtimeconfig/workload_zone_vault_v1.go",
+		"scripts/run_V3.sh",
+		"scripts/internal/tool_version2.py",
+		"x/go1.26_probe.go",
+		"es/admission/claims_schema_test.go",
+		"es/admission/internal/reliablesubmit/testdata/replay_header_v1.hex",
+		"scripts/internal/revocationcarryover/testdata/registry_index_v1.json",
+		"internal/contracts/evidence/v1/claims.go",
+		"x/versions.go",
+		"x/v2",
+	}), "\n")
+	want := strings.Join([]string{
+		"es/admission/claims_schema_v2_test.go",
+		"internal/contracts/runtimeconfig/workload_zone_vault_v1.go",
+		"scripts/internal/tool_version2.py",
+		"scripts/run_V3.sh",
+		"x/go1.26_probe.go",
+	}, "\n")
+	if got != want {
+		t.Fatalf("versioned code files:\n%s\nwant:\n%s", got, want)
+	}
+}
+
 func TestVersionedFoldersFindsEveryShape(t *testing.T) {
 	files := []string{
 		"internal/contracts/evidence/v1/claims.go",
@@ -327,8 +419,8 @@ func TestVersionedFoldersFindsEveryShape(t *testing.T) {
 		"scripts/internal/x/testdata/claims-v1-registry/blobs/a.json",
 		".docs/schema_V2/notes.md",
 		"es/admission/internal/reliablesubmit/testdata/replay_header_v1.hex",
-		"internal/contracts/runtimeconfig/workload_zone_vault_v1.go",
-		"scripts/internal/revocationcarryover/testdata/retired-schema-registry/index.json",
+		"internal/contracts/runtimeconfig/workload_zone_vault.go",
+		"scripts/internal/revocationcarryover/testdata/registry_index_v1.json",
 		"es/internal/ownershipnorm/levels.go",
 		"v2/notes.md",
 		"api/v0/x.go",
