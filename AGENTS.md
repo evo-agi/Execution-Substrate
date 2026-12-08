@@ -115,6 +115,7 @@ During implementation:
 - do not introduce implicit coupling between services
 - do not rely on implementation shortcuts as justification for architecture
 - keep compatibility edges explicit and narrow when they are intentionally retained
+- keep versions out of the names you choose: a folder, a code file (`.go`, `.sh`, `.py`, an extensionless script, a Dockerfile), a Go package and an import alias carry no version; only a data file (a fixture, schema or wire sample, or any file under a `testdata` folder) may carry one, as a `_vN` suffix (`replay_header_v1.hex`). IPv4 and IPv6 are not versions, and an API route such as `/v1/`, a contract ID or a module import path is not a name you choose. The guards in `artifact_hygiene_test.go` enforce this rule.
 
 If a change touches a `Current invariant`, the related authoritative docs must be revised explicitly.
 

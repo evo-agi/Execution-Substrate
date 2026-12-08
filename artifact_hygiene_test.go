@@ -265,15 +265,21 @@ var versionedName = regexp.MustCompile(`(?i)v[0-9]|ver(sion)?[-_.]?[0-9]|[0-9]\.
 
 // notAVersion matches words that look like a version to versionedName but
 // name something else: IPv4 and IPv6, which the repository's firewall code
-// and tests name.
-var notAVersion = regexp.MustCompile(`(?i)ipv[46]`)
+// and tests name. Only a word of its own counts: at the start of the name,
+// after a character that is not a letter (firewall_ipv6), or written with a
+// capital I after a lowercase letter (firewallIPv6). In ownershipv4 or zipv6
+// the letters "ip" end another word, so the v4 or v6 there is a version.
+// Only the four letters are set aside: ip_v4 is not an IP word, and a
+// number after the word stays in the name (ipv6.2.0 carries 2.0).
+// Submatch 1 or 2 is the character before the word.
+var notAVersion = regexp.MustCompile(`(^|[^A-Za-z])(?i:ipv[46])|([a-z])I(?i:pv[46])`)
 
 // carriesVersion reports whether name carries a version once the words of
-// notAVersion are set aside. Each is replaced by "_", so the text on its two
-// sides is not joined into a new match, and a version beside it still counts
-// (ipv6_v2).
+// notAVersion are set aside. Each is replaced by "_", keeping the character
+// before it, so the text on its two sides is not joined into a new match,
+// and a version beside it still counts (ipv6_v2, v2_ipv6).
 func carriesVersion(name string) bool {
-	return versionedName.MatchString(notAVersion.ReplaceAllString(name, "_"))
+	return versionedName.MatchString(notAVersion.ReplaceAllString(name, "${1}${2}_"))
 }
 
 // versionedFolders returns, sorted, every folder in files whose name carries
@@ -467,6 +473,16 @@ func TestVersionedCodeFilesFindsEveryShape(t *testing.T) {
 		"x/schema.v2.json",
 		"es/x/Dockerfile_v2.dev",
 		"x/ipv2_probe.go",
+		"x/ownershipv4.go",
+		"x/schema_v6.go",
+		"x/v2_ipv6.go",
+		"x/zip_v4.sh",
+		"x/appv6.py",
+		"x/claimsv2ipv6.go",
+		"x/GZIPv4.sh",
+		"x/firewallIPv6_test.go",
+		"x/ipv6.2.0.go",
+		"x/ip_v4.go",
 		"internal/contracts/evidence/v1/claims.go",
 		"x/versions.go",
 		".examples/x/entrypoint",
@@ -485,14 +501,23 @@ func TestVersionedCodeFilesFindsEveryShape(t *testing.T) {
 		"scripts/run_V3.sh",
 		"scripts/tool.2.0",
 		"top_v1_test.go",
+		"x/GZIPv4.sh",
 		"x/TestData/probe_v1.go",
+		"x/appv6.py",
+		"x/claimsv2ipv6.go",
 		"x/go1.26_probe.go",
+		"x/ip_v4.go",
 		"x/ipv2_probe.go",
+		"x/ipv6.2.0.go",
 		"x/notestdata/probe_v1.go",
+		"x/ownershipv4.go",
 		"x/run.sh.v1",
+		"x/schema_v6.go",
 		"x/testdata_old/probe_v1.go",
 		"x/testdata_v1.go",
 		"x/v2",
+		"x/v2_ipv6.go",
+		"x/zip_v4.sh",
 	}, "\n")
 	if got != want {
 		t.Fatalf("versioned code files:\n%s\nwant:\n%s", got, want)
@@ -523,6 +548,7 @@ func TestVersionedFoldersFindsEveryShape(t *testing.T) {
 		"x/ipv6/a.go",
 		"x/IPv4/a.go",
 		"x/ipv6v2/a.go",
+		"x/zipv6/a.go",
 	}
 	got := strings.Join(versionedFolders(files), "\n")
 	want := strings.Join([]string{
@@ -541,6 +567,7 @@ func TestVersionedFoldersFindsEveryShape(t *testing.T) {
 		"x/ipv6v2",
 		"x/ver_1",
 		"x/version0",
+		"x/zipv6",
 	}, "\n")
 	if got != want {
 		t.Fatalf("versioned folders:\n%s\nwant:\n%s", got, want)
@@ -632,6 +659,7 @@ func TestVersionedGoNamesFindsEveryShape(t *testing.T) {
 		"x/dotted.go":           "package x\n\nimport (\n\tver_3 \"execution-substrate/x\"\n\t\"fmt\"\n)\n",
 		"x/ipv6.go":             "package ipv6\n\nimport ipv4 \"golang.org/x/net/ipv4\"\n",
 		"x/ip.go":               "package ip\n\nimport ipv6v2 \"x\"\n",
+		"x/gzip.go":             "package ownershipv6\n\nimport gzipv4 \"x\"\n",
 		"x/TestData/f.go":       "package fixturev2\n",
 		"x/testdata/inner/c.go": "package c\n\nimport schemav1 \"x\"\n",
 	}
@@ -650,6 +678,8 @@ func TestVersionedGoNamesFindsEveryShape(t *testing.T) {
 		"x/TestData/f.go: package fixturev2",
 		"x/dotted.go: import alias ver_3",
 		"x/external_test.go: import alias ev2",
+		"x/gzip.go: import alias gzipv4",
+		"x/gzip.go: package ownershipv6",
 		"x/ip.go: import alias ipv6v2",
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
