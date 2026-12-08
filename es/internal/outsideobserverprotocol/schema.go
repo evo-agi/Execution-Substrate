@@ -4,7 +4,7 @@ package outsideobserverprotocol
 // a true process claim or a matching digest is not proof of an observation,
 // authenticated peer, durable commit, consumed receipt, or execution authority.
 
-type EvidenceFrameV1 struct {
+type EvidenceFrame struct {
 	Schema             string
 	Version            int64
 	RunID              string
@@ -25,7 +25,7 @@ type EvidenceFrameV1 struct {
 	RecordHash         string
 }
 
-type AckV1 struct {
+type Ack struct {
 	Schema           string
 	Version          int64
 	RunID            string
@@ -39,7 +39,7 @@ type AckV1 struct {
 	CommitID         string
 }
 
-type JournalHeaderV2 struct {
+type JournalHeader struct {
 	Schema                         string
 	Version                        int64
 	RunID                          string
@@ -58,7 +58,7 @@ type JournalHeaderV2 struct {
 	JournalIdentitySHA256          string
 }
 
-type JournalFrameV2 struct {
+type JournalFrame struct {
 	Schema                string
 	Version               int64
 	EvidenceRecordHash    string
@@ -71,10 +71,10 @@ type JournalFrameV2 struct {
 	SourceSequence        int64
 	TransactionKind       string
 	TransactionSequence   int64
-	EmbeddedFrame         EvidenceFrameV1
+	EmbeddedFrame         EvidenceFrame
 }
 
-type JournalCommitV2 struct {
+type JournalCommit struct {
 	Schema                   string
 	Version                  int64
 	CommitHash               string
@@ -102,7 +102,7 @@ type ProtocolLimits struct {
 	SessionAggregateMaxBytes   int64
 }
 
-type ObserverHelloV1 struct {
+type ObserverHello struct {
 	Schema                   string
 	Version                  int64
 	RunID                    string
@@ -118,7 +118,7 @@ type ObserverHelloV1 struct {
 	RequestedLimits          ProtocolLimits
 }
 
-type ReceiverHelloV1 struct {
+type ReceiverHello struct {
 	Schema                   string
 	Version                  int64
 	RunID                    string
@@ -130,7 +130,7 @@ type ReceiverHelloV1 struct {
 	AcceptedLimits           ProtocolLimits
 }
 
-type SupervisorStartedV1 struct {
+type SupervisorStarted struct {
 	ParentPID                int64
 	PID                      int64
 	ProcessGroupID           int64
@@ -144,7 +144,7 @@ type SupervisorStartedV1 struct {
 	ExecutionAuthorityDigest string
 }
 
-type SupervisorExitObservedV1 struct {
+type SupervisorExitObserved struct {
 	PID            int64
 	ProcStartToken string
 	WaitCodeKind   string
@@ -155,7 +155,7 @@ type SupervisorExitObservedV1 struct {
 	IdentityMatch  bool
 }
 
-type SupervisorReapedV1 struct {
+type SupervisorReaped struct {
 	PID                  int64
 	ProcStartToken       string
 	PIDFDBound           bool
@@ -164,7 +164,7 @@ type SupervisorReapedV1 struct {
 	TerminalStatusSHA256 string
 }
 
-type NamespaceDrainedV1 struct {
+type NamespaceDrained struct {
 	SupervisorPID         int64
 	TermSignalCount       int64
 	KillSignalCount       int64
@@ -173,7 +173,7 @@ type NamespaceDrainedV1 struct {
 	WaitIDAllResult       string
 }
 
-type SourceCompleteV1 struct {
+type SourceComplete struct {
 	ResultKind                     string
 	SupervisorTerminalStatusSHA256 string
 	SupervisorReapedOnce           bool
