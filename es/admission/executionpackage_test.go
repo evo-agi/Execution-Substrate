@@ -13,7 +13,7 @@ import (
 	esconfig "execution-substrate/es/config"
 )
 
-func TestTrancheB2TrustMaterializationCauseUsesFixedPublicError(t *testing.T) {
+func TestTrustMaterializationCauseUsesFixedPublicError(t *testing.T) {
 	const marker = "private-trust-location-uid-9123-env-secret"
 	stagingRoot := physicalTestTempDir(t)
 	custody, layout := claimTestStagingCustody(t, stagingRoot, "run-0123456789abcdef")
@@ -42,7 +42,7 @@ func TestTrancheB2TrustMaterializationCauseUsesFixedPublicError(t *testing.T) {
 			},
 		},
 	)
-	trancheB2AssertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "stage workload vault trust material failed", marker)
+	assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "stage workload vault trust material failed", marker)
 	if bytes.Contains(captured.Bytes(), []byte(marker)) {
 		t.Fatalf("trust-material cause escaped into ordinary logs: %q", captured.String())
 	}
@@ -162,7 +162,7 @@ func TestExecutionPackageLayoutLocalizesStageAndRuntimePaths(t *testing.T) {
 	}
 }
 
-func TestTrancheB1ResolvedRuntimeCommandExactVectors(t *testing.T) {
+func TestResolvedRuntimeCommandExactVectors(t *testing.T) {
 	tests := []struct {
 		name    string
 		argv    []string

@@ -6,9 +6,9 @@ import (
 	"testing"
 )
 
-func TestWorkstreamBAdmissionHotPathUsesDiscoveryAndEvidenceNotSupportTupleGrammar(t *testing.T) {
+func TestAdmissionHotPathUsesDiscoveryAndEvidenceNotSupportTupleGrammar(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
@@ -57,7 +57,7 @@ func TestWorkstreamBAdmissionHotPathUsesDiscoveryAndEvidenceNotSupportTupleGramm
 	}
 }
 
-func TestWorkstreamBAdmissionDistinguishesPayloadDigestFromArtifactDigest(t *testing.T) {
+func TestAdmissionDistinguishesPayloadDigestFromArtifactDigest(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service := fixture.service()
 	request := fixture.prepareRequest()
@@ -83,7 +83,7 @@ func TestWorkstreamBAdmissionDistinguishesPayloadDigestFromArtifactDigest(t *tes
 	}
 }
 
-func TestWorkstreamBAdmissionPublicGrammarExcludesARSSupportTuplesAndCPProofFields(t *testing.T) {
+func TestAdmissionPublicGrammarExcludesARSSupportTuplesAndCPProofFields(t *testing.T) {
 	fieldNames := collectJSONFieldNames(t,
 		PrepareRequest{},
 		ArtifactInvocation{},
@@ -125,7 +125,7 @@ func TestWorkstreamBAdmissionPublicGrammarExcludesARSSupportTuplesAndCPProofFiel
 	}
 }
 
-func TestWorkstreamBControlPlaneNormalShellCompatibilitySurfaceUnchanged(t *testing.T) {
+func TestControlPlaneNormalShellProfileConstantsUnchanged(t *testing.T) {
 	if runtimeProfileAnnotationKey != "execution_substrate.runtime_profile" {
 		t.Fatalf("runtime profile annotation compatibility key changed to %q", runtimeProfileAnnotationKey)
 	}

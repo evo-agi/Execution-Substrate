@@ -79,7 +79,7 @@ func TestRetainedResultAuthHandlerDoesNotEmitSuccessBodyOnServiceFailure(t *test
 	}
 }
 
-func TestWorkstreamC2StatusLogsResultCancelCompatibilityShapesStayUnchanged(t *testing.T) {
+func TestStatusLogsResultCancelCompatibilityShapesStayUnchanged(t *testing.T) {
 	service := fakeLifecycleService{
 		statusResult: admission.ExecutionStatusResult{
 			Success: true,
@@ -198,7 +198,7 @@ func TestWorkstreamC2StatusLogsResultCancelCompatibilityShapesStayUnchanged(t *t
 	)
 }
 
-func TestWorkstreamC3ResultRouteCompatibilityReturnsOpaqueGzipWithoutRunControlShape(t *testing.T) {
+func TestResultRouteCompatibilityReturnsOpaqueGzipWithoutRunControlShape(t *testing.T) {
 	opaquePayload := []byte(`{"review":"opaque workload content","checkpoint":"not ES grammar","finalization":"not ES grammar"}`)
 	service := fakeLifecycleService{
 		resultBundle: admission.ExecutionResultBundle{
@@ -245,7 +245,7 @@ func TestWorkstreamC3ResultRouteCompatibilityReturnsOpaqueGzipWithoutRunControlS
 	)
 }
 
-func TestWorkstreamCRetainedResultRouteStaysSeparateFromSubmitStatusLogsAndCancel(t *testing.T) {
+func TestRetainedResultRouteStaysSeparateFromSubmitStatusLogsAndCancel(t *testing.T) {
 	submitCalls := 0
 	statusCalls := 0
 	logsCalls := 0
@@ -291,7 +291,7 @@ func TestWorkstreamCRetainedResultRouteStaysSeparateFromSubmitStatusLogsAndCance
 	assertHeader(t, recorder.Result(), headerOutcomeSource, "es_retained_result_store")
 	assertHeader(t, recorder.Result(), headerOutcomeObservation, "retained_result_bundle")
 	assertHeader(t, recorder.Result(), headerOutcomeAccessClass, "opaque_result_bundle")
-	assertWorkstreamC5HeaderOmitsRunControlCredentialAndBackendAuthority(t, recorder.Result().Header)
+	assertHeaderOmitsRunControlCredentialAndBackendAuthority(t, recorder.Result().Header)
 	if string(recorder.Body.Bytes()) != string(resultPayload) {
 		t.Fatalf("expected retained result bytes, got %q", recorder.Body.String())
 	}
@@ -300,7 +300,7 @@ func TestWorkstreamCRetainedResultRouteStaysSeparateFromSubmitStatusLogsAndCance
 	}
 }
 
-func TestWorkstreamCRetainedResultRouteRejectsPathLikeReferencesBeforeService(t *testing.T) {
+func TestRetainedResultRouteRejectsPathLikeReferencesBeforeService(t *testing.T) {
 	resultCalls := 0
 	service := fakeLifecycleService{
 		resultCalls: &resultCalls,
@@ -327,7 +327,7 @@ func TestWorkstreamCRetainedResultRouteRejectsPathLikeReferencesBeforeService(t 
 	}
 }
 
-func TestWorkstreamC4PublicRuntimeIdentityVaultResponsesExcludeCredentialLeaseAndRawSPIREMaterial(t *testing.T) {
+func TestPublicRuntimeIdentityVaultResponsesExcludeCredentialLeaseAndRawSPIREMaterial(t *testing.T) {
 	handoff := &admission.ExecutionAuthorityHandoff{
 		AuthorityPath: "workload_identity_endpoint/workload_vault",
 		RuntimeProfile: admission.ExecutionAuthorityRuntimeProfile{
@@ -405,17 +405,17 @@ func TestWorkstreamC4PublicRuntimeIdentityVaultResponsesExcludeCredentialLeaseAn
 	if submitRecorder.Code != http.StatusAccepted {
 		t.Fatalf("expected submit 202, got %d body=%s", submitRecorder.Code, submitRecorder.Body.String())
 	}
-	assertWorkstreamC4PublicResponseOmitsCredentialLeaseAndRawSPIRE(t, submitRecorder.Body.String())
+	assertPublicResponseOmitsCredentialLeaseAndRawSPIRE(t, submitRecorder.Body.String())
 
 	statusRecorder := httptest.NewRecorder()
 	server.Handler().ServeHTTP(statusRecorder, authorizedLifecycleRequest(http.MethodGet, "/v1/executions/run-0123456789abcdef/status"))
 	if statusRecorder.Code != http.StatusOK {
 		t.Fatalf("expected status 200, got %d body=%s", statusRecorder.Code, statusRecorder.Body.String())
 	}
-	assertWorkstreamC4PublicResponseOmitsCredentialLeaseAndRawSPIRE(t, statusRecorder.Body.String())
+	assertPublicResponseOmitsCredentialLeaseAndRawSPIRE(t, statusRecorder.Body.String())
 }
 
-func TestWorkstreamC5LifecycleEnvelopesAndHeadersExcludeRunControlAndCredentialFields(t *testing.T) {
+func TestLifecycleEnvelopesAndHeadersExcludeRunControlAndCredentialFields(t *testing.T) {
 	handoff := &admission.ExecutionAuthorityHandoff{
 		AuthorityPath: "workload_identity_endpoint/workload_vault",
 		RuntimeProfile: admission.ExecutionAuthorityRuntimeProfile{
@@ -521,7 +521,7 @@ func TestWorkstreamC5LifecycleEnvelopesAndHeadersExcludeRunControlAndCredentialF
 		"authority_handoff",
 		"terminal",
 	)
-	assertWorkstreamC5EnvelopeOmitsRunControlCredentialAndBackendAuthority(t, statusRecorder.Body.String())
+	assertEnvelopeOmitsRunControlCredentialAndBackendAuthority(t, statusRecorder.Body.String())
 
 	logsRecorder := httptest.NewRecorder()
 	server.Handler().ServeHTTP(logsRecorder, authorizedLifecycleRequest(http.MethodGet, "/v1/executions/run-0123456789abcdef/logs"))
@@ -533,7 +533,7 @@ func TestWorkstreamC5LifecycleEnvelopesAndHeadersExcludeRunControlAndCredentialF
 	assertHeader(t, logsRecorder.Result(), headerOutcomeObservation, "nomad_task_stdout")
 	assertHeader(t, logsRecorder.Result(), headerOutcomeAccessClass, "plaintext_stdout")
 	assertHeader(t, logsRecorder.Result(), headerProviderTerminalObserved, "false")
-	assertWorkstreamC5HeaderOmitsRunControlCredentialAndBackendAuthority(t, logsRecorder.Result().Header)
+	assertHeaderOmitsRunControlCredentialAndBackendAuthority(t, logsRecorder.Result().Header)
 	if logsRecorder.Body.String() != logPayload {
 		t.Fatalf("expected logs payload bytes unchanged, got %q", logsRecorder.Body.String())
 	}
@@ -547,7 +547,7 @@ func TestWorkstreamC5LifecycleEnvelopesAndHeadersExcludeRunControlAndCredentialF
 	assertHeader(t, resultRecorder.Result(), headerOutcomeSource, "es_retained_result_store")
 	assertHeader(t, resultRecorder.Result(), headerOutcomeObservation, "retained_result_bundle")
 	assertHeader(t, resultRecorder.Result(), headerOutcomeAccessClass, "opaque_result_bundle")
-	assertWorkstreamC5HeaderOmitsRunControlCredentialAndBackendAuthority(t, resultRecorder.Result().Header)
+	assertHeaderOmitsRunControlCredentialAndBackendAuthority(t, resultRecorder.Result().Header)
 	if string(resultRecorder.Body.Bytes()) != string(resultPayload) {
 		t.Fatalf("expected result payload bytes unchanged, got %q", resultRecorder.Body.String())
 	}
@@ -558,10 +558,10 @@ func TestWorkstreamC5LifecycleEnvelopesAndHeadersExcludeRunControlAndCredentialF
 		t.Fatalf("expected cancel 200, got %d body=%s", cancelRecorder.Code, cancelRecorder.Body.String())
 	}
 	assertJSONFieldsExactForAPI(t, cancelRecorder.Body.Bytes(), "success", "run_id", "status", "outcome_evidence")
-	assertWorkstreamC5EnvelopeOmitsRunControlCredentialAndBackendAuthority(t, cancelRecorder.Body.String())
+	assertEnvelopeOmitsRunControlCredentialAndBackendAuthority(t, cancelRecorder.Body.String())
 }
 
-func TestWorkstreamCLifecycleProjectionAuthorityLabelsStaySeparatedAtAPIBoundary(t *testing.T) {
+func TestLifecycleProjectionAuthorityLabelsStaySeparatedAtAPIBoundary(t *testing.T) {
 	statusCalls := 0
 	logsCalls := 0
 	resultCalls := 0
@@ -649,7 +649,7 @@ func TestWorkstreamCLifecycleProjectionAuthorityLabelsStaySeparatedAtAPIBoundary
 		*statusPayload.OutcomeEvidence.LifecycleProjection != statusPayload.LifecycleProjection {
 		t.Fatalf("unexpected lifecycle projection authority labels %+v", statusPayload)
 	}
-	assertWorkstreamCLifecycleAuthorityEnvelopeOmitsForbidden(t, statusRecorder.Body.String())
+	assertLifecycleAuthorityEnvelopeOmitsForbidden(t, statusRecorder.Body.String())
 	assertTextOmitsAllForAPI(t, statusRecorder.Body.String(),
 		logPayload,
 		string(resultPayload),
@@ -670,7 +670,7 @@ func TestWorkstreamCLifecycleProjectionAuthorityLabelsStaySeparatedAtAPIBoundary
 	assertHeader(t, logsRecorder.Result(), headerOutcomeSource, "nomad")
 	assertHeader(t, logsRecorder.Result(), headerOutcomeObservation, "nomad_task_stdout")
 	assertHeader(t, logsRecorder.Result(), headerOutcomeAccessClass, "plaintext_stdout")
-	assertWorkstreamCLifecycleAuthorityHeaderOmitsForbidden(t, logsRecorder.Result().Header)
+	assertLifecycleAuthorityHeaderOmitsForbidden(t, logsRecorder.Result().Header)
 	if logsRecorder.Body.String() != logPayload {
 		t.Fatalf("expected logs body to remain separate payload content, got %q", logsRecorder.Body.String())
 	}
@@ -688,7 +688,7 @@ func TestWorkstreamCLifecycleProjectionAuthorityLabelsStaySeparatedAtAPIBoundary
 	assertHeader(t, resultRecorder.Result(), headerOutcomeSource, "es_retained_result_store")
 	assertHeader(t, resultRecorder.Result(), headerOutcomeObservation, "retained_result_bundle")
 	assertHeader(t, resultRecorder.Result(), headerOutcomeAccessClass, "opaque_result_bundle")
-	assertWorkstreamCLifecycleAuthorityHeaderOmitsForbidden(t, resultRecorder.Result().Header)
+	assertLifecycleAuthorityHeaderOmitsForbidden(t, resultRecorder.Result().Header)
 	if string(resultRecorder.Body.Bytes()) != string(resultPayload) {
 		t.Fatalf("expected result body to remain separate opaque payload content, got %q", resultRecorder.Body.String())
 	}
@@ -713,7 +713,7 @@ func TestWorkstreamCLifecycleProjectionAuthorityLabelsStaySeparatedAtAPIBoundary
 		*cancelPayload.OutcomeEvidence.ProviderTerminalObserved {
 		t.Fatalf("unexpected cancel authority labels %+v", cancelPayload)
 	}
-	assertWorkstreamCLifecycleAuthorityEnvelopeOmitsForbidden(t, cancelRecorder.Body.String())
+	assertLifecycleAuthorityEnvelopeOmitsForbidden(t, cancelRecorder.Body.String())
 }
 
 func TestProducerContractEndpointRequiresAuthorizedCallerAndReturnsDeclaration(t *testing.T) {
@@ -752,7 +752,7 @@ func TestProducerContractEndpointRequiresAuthorizedCallerAndReturnsDeclaration(t
 	}
 }
 
-func TestWorkstreamCProducerContractEndpointStaysReadOnlyProducerDeclaration(t *testing.T) {
+func TestProducerContractEndpointStaysReadOnlyProducerDeclaration(t *testing.T) {
 	healthCalls := 0
 	contractCalls := 0
 	prepareCalls := 0
@@ -895,7 +895,7 @@ func TestWorkstreamCProducerContractEndpointStaysReadOnlyProducerDeclaration(t *
 	}
 }
 
-func TestWorkstreamCContractPrepareAndSubmitRemainSeparatedAtAPIBoundary(t *testing.T) {
+func TestContractPrepareAndSubmitRemainSeparatedAtAPIBoundary(t *testing.T) {
 	contractCalls := 0
 	prepareCalls := 0
 	submitCalls := 0
@@ -965,7 +965,7 @@ func TestWorkstreamCContractPrepareAndSubmitRemainSeparatedAtAPIBoundary(t *test
 	)
 }
 
-func TestWorkstreamCPrepareFailureEnvelopeIsAdmissionBoundaryNotCPRunFailure(t *testing.T) {
+func TestPrepareFailureEnvelopeIsAdmissionBoundaryNotCPRunFailure(t *testing.T) {
 	prepareCalls := 0
 	submitCalls := 0
 	server := NewServer(fakeLifecycleService{
@@ -1020,7 +1020,7 @@ func TestWorkstreamCPrepareFailureEnvelopeIsAdmissionBoundaryNotCPRunFailure(t *
 	)
 }
 
-func TestWorkstreamCPrepareRejectsUpstreamAndControlPlaneGrammarFields(t *testing.T) {
+func TestPrepareRejectsUpstreamAndControlPlaneGrammarFields(t *testing.T) {
 	baseInvocation := `"invocation":{"schema_version":"v1","artifact_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","derivation_spec_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","output_id":"runtime"}`
 	tests := []struct {
 		name string
@@ -1085,7 +1085,7 @@ func TestWorkstreamCPrepareRejectsUpstreamAndControlPlaneGrammarFields(t *testin
 	}
 }
 
-func TestWorkstreamC2SubmitRejectsControlPlaneRunControlGrammarBeforeServiceCall(t *testing.T) {
+func TestSubmitRejectsControlPlaneRunControlGrammarBeforeServiceCall(t *testing.T) {
 	baseInvocation := `"invocation":{"schema_version":"v1","artifact_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","derivation_spec_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","output_id":"runtime"}`
 	tests := []struct {
 		name string
@@ -1141,7 +1141,7 @@ func TestWorkstreamC2SubmitRejectsControlPlaneRunControlGrammarBeforeServiceCall
 	}
 }
 
-func TestWorkstreamCExecutionCompatibilityRoutesRemainAvailable(t *testing.T) {
+func TestExecutionCompatibilityRoutesRemainAvailable(t *testing.T) {
 	var prepareRequest admission.PrepareRequest
 	var submitRequest admission.PrepareRequest
 	service := fakeLifecycleService{
@@ -1589,7 +1589,7 @@ func boolPtr(value bool) *bool {
 	return &value
 }
 
-func assertWorkstreamC4PublicResponseOmitsCredentialLeaseAndRawSPIRE(t *testing.T, text string) {
+func assertPublicResponseOmitsCredentialLeaseAndRawSPIRE(t *testing.T, text string) {
 	t.Helper()
 
 	for _, field := range []string{
@@ -1616,10 +1616,10 @@ func assertWorkstreamC4PublicResponseOmitsCredentialLeaseAndRawSPIRE(t *testing.
 	)
 }
 
-func assertWorkstreamC5EnvelopeOmitsRunControlCredentialAndBackendAuthority(t *testing.T, text string) {
+func assertEnvelopeOmitsRunControlCredentialAndBackendAuthority(t *testing.T, text string) {
 	t.Helper()
 
-	assertTextOmitsAllForAPI(t, text, workstreamC5ForbiddenEnvelopeTermsForAPI()...)
+	assertTextOmitsAllForAPI(t, text, forbiddenEnvelopeTermsForAPI()...)
 	assertTextOmitsAllForAPI(t, text,
 		"exec-run-0123456789abcdef",
 		"alloc-",
@@ -1635,13 +1635,13 @@ func assertWorkstreamC5EnvelopeOmitsRunControlCredentialAndBackendAuthority(t *t
 	)
 }
 
-func assertWorkstreamC5HeaderOmitsRunControlCredentialAndBackendAuthority(t *testing.T, header http.Header) {
+func assertHeaderOmitsRunControlCredentialAndBackendAuthority(t *testing.T, header http.Header) {
 	t.Helper()
 
-	assertTextOmitsAllForAPI(t, compactHeaderText(header), workstreamC5ForbiddenHeaderTermsForAPI()...)
+	assertTextOmitsAllForAPI(t, compactHeaderText(header), forbiddenHeaderTermsForAPI()...)
 }
 
-func workstreamC5ForbiddenEnvelopeTermsForAPI() []string {
+func forbiddenEnvelopeTermsForAPI() []string {
 	terms := []string{
 		`"review":`,
 		`"checkpoint":`,
@@ -1657,13 +1657,13 @@ func workstreamC5ForbiddenEnvelopeTermsForAPI() []string {
 		`"workflow_id":`,
 		`"cp_workflow_id":`,
 	}
-	for _, field := range workstreamC5ForbiddenCredentialFieldNamesForAPI() {
+	for _, field := range forbiddenCredentialFieldNamesForAPI() {
 		terms = append(terms, `"`+field+`":`)
 	}
 	return terms
 }
 
-func workstreamC5ForbiddenHeaderTermsForAPI() []string {
+func forbiddenHeaderTermsForAPI() []string {
 	return append([]string{
 		"review",
 		"checkpoint",
@@ -1683,10 +1683,10 @@ func workstreamC5ForbiddenHeaderTermsForAPI() []string {
 		"write_guard",
 		"lifecycle_store",
 		"retained_result_id",
-	}, workstreamC5ForbiddenCredentialFieldNamesForAPI()...)
+	}, forbiddenCredentialFieldNamesForAPI()...)
 }
 
-func workstreamC5ForbiddenCredentialFieldNamesForAPI() []string {
+func forbiddenCredentialFieldNamesForAPI() []string {
 	return []string{
 		"vault_token",
 		"client_token",
@@ -1703,10 +1703,10 @@ func workstreamC5ForbiddenCredentialFieldNamesForAPI() []string {
 	}
 }
 
-func assertWorkstreamCLifecycleAuthorityEnvelopeOmitsForbidden(t *testing.T, text string) {
+func assertLifecycleAuthorityEnvelopeOmitsForbidden(t *testing.T, text string) {
 	t.Helper()
 
-	assertTextOmitsAllForAPI(t, text, workstreamCLifecycleAuthorityForbiddenJSONTermsForAPI()...)
+	assertTextOmitsAllForAPI(t, text, lifecycleAuthorityForbiddenJSONTermsForAPI()...)
 	assertTextOmitsAllForAPI(t, text,
 		"exec-run-0123456789abcdef",
 		"alloc-",
@@ -1717,13 +1717,13 @@ func assertWorkstreamCLifecycleAuthorityEnvelopeOmitsForbidden(t *testing.T, tex
 	)
 }
 
-func assertWorkstreamCLifecycleAuthorityHeaderOmitsForbidden(t *testing.T, header http.Header) {
+func assertLifecycleAuthorityHeaderOmitsForbidden(t *testing.T, header http.Header) {
 	t.Helper()
 
-	assertTextOmitsAllForAPI(t, compactHeaderText(header), workstreamCLifecycleAuthorityForbiddenHeaderTermsForAPI()...)
+	assertTextOmitsAllForAPI(t, compactHeaderText(header), lifecycleAuthorityForbiddenHeaderTermsForAPI()...)
 }
 
-func workstreamCLifecycleAuthorityForbiddenJSONTermsForAPI() []string {
+func lifecycleAuthorityForbiddenJSONTermsForAPI() []string {
 	fields := []string{
 		"nomad_job_id",
 		"job_id",
@@ -1767,7 +1767,7 @@ func workstreamCLifecycleAuthorityForbiddenJSONTermsForAPI() []string {
 	return terms
 }
 
-func workstreamCLifecycleAuthorityForbiddenHeaderTermsForAPI() []string {
+func lifecycleAuthorityForbiddenHeaderTermsForAPI() []string {
 	return []string{
 		"nomad_job_id",
 		"job_id",

@@ -19,47 +19,47 @@ import (
 	"execution-substrate/es/admission/internal/reliablesubmit"
 )
 
-// redTeam3Rounds returns the number of randomized rounds: the given number,
-// a quarter of it with -short, or ES_RT3_ROUNDS when that is set.
-func redTeam3Rounds(t *testing.T, normal int) int {
+// raceRounds returns the number of randomized rounds: the given number,
+// a quarter of it with -short, or ES_TEST_RACE_ROUNDS when that is set.
+func raceRounds(t *testing.T, normal int) int {
 	t.Helper()
 	rounds := normal
 	if testing.Short() {
 		rounds = max(normal/4, 2)
 	}
-	if v := os.Getenv("ES_RT3_ROUNDS"); v != "" {
+	if v := os.Getenv("ES_TEST_RACE_ROUNDS"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n <= 0 {
-			t.Fatalf("ES_RT3_ROUNDS=%q", v)
+			t.Fatalf("ES_TEST_RACE_ROUNDS=%q", v)
 		}
 		rounds = n
 	}
 	return rounds
 }
 
-func redTeam3Seed(t *testing.T) int64 {
+func raceSeed(t *testing.T) int64 {
 	t.Helper()
 	seed := time.Now().UnixNano()
-	if v := os.Getenv("ES_RT3_SEED"); v != "" {
+	if v := os.Getenv("ES_TEST_RACE_SEED"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil {
-			t.Fatalf("ES_RT3_SEED=%q", v)
+			t.Fatalf("ES_TEST_RACE_SEED=%q", v)
 		}
 		seed = n
 	}
-	t.Logf("seed %d (set ES_RT3_SEED to repeat)", seed)
+	t.Logf("seed %d (set ES_TEST_RACE_SEED to repeat)", seed)
 	return seed
 }
 
-// redTeam3Snapshot is one consistent read of the claim table, taken without
+// claimSnapshot is one consistent read of the claim table, taken without
 // the testing.T so that a racing goroutine can take it.
-type redTeam3Snapshot struct {
+type claimSnapshot struct {
 	Claims, Revision int
 	Marker, Receipt  bool
 }
 
-func redTeam3SnapshotAt(f *operationalFixture) (redTeam3Snapshot, error) {
-	var s redTeam3Snapshot
+func claimSnapshotAt(f *operationalFixture) (claimSnapshot, error) {
+	var s claimSnapshot
 	var marker, receipt int
 	err := f.db.QueryRow(`SELECT count(*), coalesce(max(revision),0), coalesce(max(dispatch_ref IS NOT NULL),0),
 coalesce(max(receipt_ref IS NOT NULL),0) FROM reliable_submit_claims`).Scan(&s.Claims, &s.Revision, &marker, &receipt)
@@ -67,15 +67,15 @@ coalesce(max(receipt_ref IS NOT NULL),0) FROM reliable_submit_claims`).Scan(&s.C
 	return s, err
 }
 
-// redTeam3Triggers are the points of a running handoff at which the racing
+// raceTriggers are the points of a running handoff at which the racing
 // goroutine is released. It is released, not awaited: the handoff goes on
 // while the other Service writes.
-var redTeam3Triggers = []string{"timer", "beforeEstablish", "afterEstablish", "beforePrestage", "beforeStageCreate",
+var raceTriggers = []string{"timer", "beforeEstablish", "afterEstablish", "beforePrestage", "beforeStageCreate",
 	"beforeMaterialize", "beforeStamp", "beforeMarker", "beforeConsume", "beforeEntrySample",
 	"release assign", "release intent", "release stamp", "release mark"}
 
-// redTeam3Arm makes the named point of a handoff on d call fire, once.
-func redTeam3Arm(t *testing.T, d *operationalDomain, trigger string, fire func()) {
+// armHandoffTrigger makes the named point of a handoff on d call fire, once.
+func armHandoffTrigger(t *testing.T, d *operationalDomain, trigger string, fire func()) {
 	t.Helper()
 	var once sync.Once
 	hit := func() { once.Do(fire) }
@@ -118,38 +118,38 @@ func redTeam3Arm(t *testing.T, d *operationalDomain, trigger string, fire func()
 	d.proof = hooks
 }
 
-type redTeam3Change struct {
+type racingRead struct {
 	done bool
-	snap redTeam3Snapshot
+	snap claimSnapshot
 	err  error
 }
 
-// redTeam3RaceChange runs one fresh handoff of the fixture's claim by the
+// raceChangeAgainstHandoff runs one fresh handoff of the fixture's claim by the
 // fixture's Service and, from a point chosen at random, lets change run on
 // another goroutine. change reports whether the durable change is confirmed.
 // It returns the handoff's result, what the racing goroutine read right
 // after its change returned, and the final state.
-func redTeam3RaceChange(t *testing.T, f *operationalFixture, random *rand.Rand, change func() bool) (operationalHandoffResult, redTeam3Change, operationalPrestageState, string) {
+func raceChangeAgainstHandoff(t *testing.T, f *operationalFixture, random *rand.Rand, change func() bool) (operationalHandoffResult, racingRead, operationalPrestageState, string) {
 	t.Helper()
-	trigger := redTeam3Triggers[random.Intn(len(redTeam3Triggers))]
+	trigger := raceTriggers[random.Intn(len(raceTriggers))]
 	delay := time.Duration(random.Intn(3000)) * time.Microsecond
 	if trigger == "timer" {
 		delay = time.Duration(random.Intn(40000)) * time.Microsecond
 	}
 	d := f.reopen()
 	start := make(chan struct{})
-	changed := make(chan redTeam3Change, 1)
+	changed := make(chan racingRead, 1)
 	go func() {
 		<-start
 		time.Sleep(delay)
-		var c redTeam3Change
+		var c racingRead
 		c.done = change()
-		c.snap, c.err = redTeam3SnapshotAt(f)
+		c.snap, c.err = claimSnapshotAt(f)
 		changed <- c
 	}()
-	redTeam3Arm(t, d, trigger, func() { close(start) })
+	armHandoffTrigger(t, d, trigger, func() { close(start) })
 	out := f.service.handoffOperational(context.Background(), d, d.caller, f.raw)
-	var c redTeam3Change
+	var c racingRead
 	select {
 	case <-start:
 		select {
@@ -204,10 +204,10 @@ func redTeam3RaceChange(t *testing.T, f *operationalFixture, random *rand.Rand, 
 // write of the running handoff commits, and no POST is sent for a marker that
 // was not durable by then (owner document, "A returned withdrawal therefore
 // means that no later first-effect write commits on the domain").
-func TestRedTeamPR12HeadWithdrawalAtRandomInstantsFencesARunningHandoff(t *testing.T) {
-	random := rand.New(rand.NewSource(redTeam3Seed(t)))
+func TestOperationalAdmissionWithdrawalAtRandomInstantsFencesARunningHandoff(t *testing.T) {
+	random := rand.New(rand.NewSource(raceSeed(t)))
 	outcomes := map[string]int{}
-	for round, rounds := 0, redTeam3Rounds(t, 24); round < rounds; round++ {
+	for round, rounds := 0, raceRounds(t, 24); round < rounds; round++ {
 		own := round%2 == 1
 		t.Run(fmt.Sprintf("round %d own %t", round, own), func(t *testing.T) {
 			ctx := context.Background()
@@ -217,7 +217,7 @@ func TestRedTeamPR12HeadWithdrawalAtRandomInstantsFencesARunningHandoff(t *testi
 				withdrawer = operationalProofService(t, f, nil)
 			}
 			dw := f.reopen()
-			out, c, final, what := redTeam3RaceChange(t, f, random, func() bool {
+			out, c, final, what := raceChangeAgainstHandoff(t, f, random, func() bool {
 				return withdrawer.withdrawOperationalEffects(ctx, dw)
 			})
 			if c.done {
@@ -244,16 +244,16 @@ func TestRedTeamPR12HeadWithdrawalAtRandomInstantsFencesARunningHandoff(t *testi
 // further first-effect write and sends no POST for a marker that was not
 // durable by then. A claim the old generation left before staging is
 // completed by the new generation with exactly one POST.
-func TestRedTeamPR12HeadAdvanceAtRandomInstantsFencesARunningHandoff(t *testing.T) {
-	random := rand.New(rand.NewSource(redTeam3Seed(t)))
+func TestOperationalAdmissionAdvanceAtRandomInstantsFencesARunningHandoff(t *testing.T) {
+	random := rand.New(rand.NewSource(raceSeed(t)))
 	outcomes := map[string]int{}
-	for round, rounds := 0, redTeam3Rounds(t, 24); round < rounds; round++ {
+	for round, rounds := 0, raceRounds(t, 24); round < rounds; round++ {
 		t.Run(fmt.Sprintf("round %d", round), func(t *testing.T) {
 			ctx := context.Background()
 			f := makeOperationalFixture(t, "")
 			next, _ := operationalUncommissionedService(t, f, operationalAllowingChange)
 			da := f.reopen()
-			out, c, final, what := redTeam3RaceChange(t, f, random, func() bool {
+			out, c, final, what := raceChangeAgainstHandoff(t, f, random, func() bool {
 				return next.advanceOperationalAdmission(ctx, da, 1) == nil
 			})
 			outcomes[fmt.Sprintf("raced=%t at-return=%d kind=%d final=%d posts=%d", c.done, c.snap.Revision, out.kind, final.Revision, final.Posts)]++

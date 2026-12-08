@@ -12,7 +12,7 @@ import (
 // These small raw-header fixtures prove what the pinned archive/tar reader
 // returns. The large logical case is inspected only at Next; its body is never
 // read or expanded by this test.
-func TestA2SparseFixtureHeaders(t *testing.T) {
+func TestSparseFixtureHeaders(t *testing.T) {
 	seen := map[SparseFormat]bool{}
 	for _, fixture := range Cases() {
 		index := -1

@@ -25,7 +25,7 @@ import (
 // with exactly one POST or leaves it in one of the documented stopped states
 // (charged stage residue, or a marker without its sender) without a POST.
 // Nothing ever sends twice.
-func TestRedTeamPR12CombinedSIGKILLAtRandomInstants(t *testing.T) {
+func TestOperationalAdmissionSIGKILLAtRandomInstants(t *testing.T) {
 	if os.Getenv("ES_OPERATIONAL_CHILD_FIXTURE") != "" {
 		t.Skip("parent only")
 	}
@@ -39,7 +39,7 @@ func TestRedTeamPR12CombinedSIGKILLAtRandomInstants(t *testing.T) {
 	// After the barrier the child needs some tens of milliseconds for the
 	// whole handoff; the window spans it (calibrated on linux/amd64).
 	low, span := 0, 60
-	if v := os.Getenv("ES_RT_KILL_WINDOW_MS"); v != "" {
+	if v := os.Getenv("ES_TEST_KILL_WINDOW_MS"); v != "" {
 		if _, err := fmt.Sscan(v, &low, &span); err != nil {
 			t.Fatal(err)
 		}
@@ -109,7 +109,7 @@ func TestRedTeamPR12CombinedSIGKILLAtRandomInstants(t *testing.T) {
 			default:
 				t.Fatalf("unexpected state after SIGKILL (child died=%t): out=%s killed=%+v after=%+v", died, operationalResultText(out), killed, after)
 			}
-			if os.Getenv("ES_RT_KILL_LOGS") != "" {
+			if os.Getenv("ES_TEST_KILL_LOGS") != "" {
 				t.Logf("child logs:\n%s", logs)
 			}
 			outcomes[outcome]++

@@ -416,7 +416,7 @@ func TestResolvedExecutionMaterialOwnsBytesBeforeHostMaterialization(t *testing.
 
 func TestResolvedExecutionPrepareAdmissionRetainsExactVaultReferenceAndAdmittedRequest(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, _, _ := newWorkstreamCTestService(t, fixture)
+	service, _, _ := newAdmissionTestService(t, fixture)
 	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
@@ -470,7 +470,7 @@ func TestSubmitStopsBeforeFreezeWithoutRunOrFilesystemEffects(t *testing.T) {
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
-	service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 	request := fixture.prepareRequest()
 	request.Mode = ExecutionModeAsync
 	service.cfg.Execution.RuntimeSupportBinary = filepath.Join(physicalTestTempDir(t), "missing-runtime-support")
@@ -497,7 +497,7 @@ func TestSubmitAmbiguousNomadFailurePreservesPrimaryErrorAndRetainsRoot(t *testi
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
-	service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 	for _, root := range []string{stagingRoot, resultsRoot} {
 		if err := os.Chown(root, os.Getuid(), os.Getgid()); err != nil {
 			t.Fatalf("align golden fixture owner with process identity: %v", err)
@@ -545,7 +545,7 @@ func TestResolvedSubmitLegacyEquivalenceOneNomadRegistrationAndAuthorityRecovery
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
-	service, _, _ := newWorkstreamCTestService(t, fixture)
+	service, _, _ := newAdmissionTestService(t, fixture)
 	request := fixture.prepareRequest()
 	request.TimeoutSeconds = 17
 	request.Resources = nil
@@ -677,7 +677,7 @@ func TestRuntimeSupportMaterialIdentityMatchesCapturedBytes(t *testing.T) {
 	}
 }
 
-func TestTrancheB1SemanticPlanIsHostInvariantAndHostProjectionIsFinite(t *testing.T) {
+func TestSemanticPlanIsHostInvariantAndHostProjectionIsFinite(t *testing.T) {
 	facts := resolvedPlanFacts{
 		requestSchemaVersion:    "v1",
 		invocationSchemaVersion: "v1",
@@ -719,7 +719,7 @@ func TestTrancheB1SemanticPlanIsHostInvariantAndHostProjectionIsFinite(t *testin
 		t.Helper()
 		run := newResolvedRunProjection(plan, host, locator)
 		stagedMounts := []stagedRuntimeMount{{sourceDir: run.layout.mountContentsDir(0), targetPath: "/workspace/config", readOnly: true}}
-		return trancheB1GenericJSON(t, buildNomadJobSpec(run.nomadJobProjection(stagedMounts)))
+		return planGenericJSON(t, buildNomadJobSpec(run.nomadJobProjection(stagedMounts)))
 	}
 	baseJob := providerJob(baseHost)
 
@@ -798,13 +798,13 @@ func TestTrancheB1SemanticPlanIsHostInvariantAndHostProjectionIsFinite(t *testin
 			if !reflect.DeepEqual(plan, planBeforeProjection) {
 				t.Fatal("host dimension changed admitted semantic truth")
 			}
-			hostDiffs := trancheB1HostContextDifferences(baseHost, test.host)
+			hostDiffs := planHostContextDifferences(baseHost, test.host)
 			if !reflect.DeepEqual(hostDiffs, test.wantHostDiffs) {
 				t.Fatalf("host-context differences = %v, want %v", hostDiffs, test.wantHostDiffs)
 			}
 			job := providerJob(test.host)
 			providerDiffs := make([]string, 0)
-			trancheB1JSONDifferences(baseJob, job, "", &providerDiffs)
+			planJSONDifferences(baseJob, job, "", &providerDiffs)
 			sort.Strings(providerDiffs)
 			if !reflect.DeepEqual(providerDiffs, test.wantProviderDiffs) {
 				t.Fatalf("provider JSON-pointer differences = %v, want %v", providerDiffs, test.wantProviderDiffs)
@@ -818,7 +818,7 @@ func TestTrancheB1SemanticPlanIsHostInvariantAndHostProjectionIsFinite(t *testin
 	}
 }
 
-func trancheB1HostContextDifferences(first hostMaterializationContext, second hostMaterializationContext) []string {
+func planHostContextDifferences(first hostMaterializationContext, second hostMaterializationContext) []string {
 	differences := make([]string, 0)
 	if first.stagingRootDir != second.stagingRootDir {
 		differences = append(differences, "stagingRootDir")
@@ -838,9 +838,9 @@ func trancheB1HostContextDifferences(first hostMaterializationContext, second ho
 	return differences
 }
 
-func TestTrancheB1QualifiedHostCaptureNormalizesEquivalentConfiguration(t *testing.T) {
+func TestQualifiedHostCaptureNormalizesEquivalentConfiguration(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
@@ -867,8 +867,8 @@ func TestTrancheB1QualifiedHostCaptureNormalizesEquivalentConfiguration(t *testi
 		t.Fatalf("equivalent host configuration produced distinct contexts: canonical=%+v normalized=%+v", canonical.host, normalized.host)
 	}
 	locator := newExecutionLocatorFromRunID("run-0123456789abcdef")
-	canonicalJob := trancheB1GenericJSON(t, buildNomadJobSpec(newResolvedRunProjection(canonical.plan, canonical.host, locator).nomadJobProjection(nil)))
-	normalizedJob := trancheB1GenericJSON(t, buildNomadJobSpec(newResolvedRunProjection(normalized.plan, normalized.host, locator).nomadJobProjection(nil)))
+	canonicalJob := planGenericJSON(t, buildNomadJobSpec(newResolvedRunProjection(canonical.plan, canonical.host, locator).nomadJobProjection(nil)))
+	normalizedJob := planGenericJSON(t, buildNomadJobSpec(newResolvedRunProjection(normalized.plan, normalized.host, locator).nomadJobProjection(nil)))
 	if !reflect.DeepEqual(canonicalJob, normalizedJob) {
 		t.Fatal("equivalent host configuration changed provider values")
 	}
@@ -877,7 +877,7 @@ func TestTrancheB1QualifiedHostCaptureNormalizesEquivalentConfiguration(t *testi
 	}
 }
 
-func TestTrancheB1QualifiedHostCaptureRejectsEmptyOrRelativeFacts(t *testing.T) {
+func TestQualifiedHostCaptureRejectsEmptyOrRelativeFacts(t *testing.T) {
 	base := submitConfigSnapshot{
 		stagingRootDir:             "/stage",
 		resultsRootDir:             "/results",
@@ -906,13 +906,13 @@ func TestTrancheB1QualifiedHostCaptureRejectsEmptyOrRelativeFacts(t *testing.T) 
 	}
 }
 
-func TestTrancheB1PayloadDigestLineageIsDistinctPrivateAndPreEffect(t *testing.T) {
+func TestPayloadDigestLineageIsDistinctPrivateAndPreEffect(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
-	service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 	request := fixture.prepareRequest()
 	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
 	service.nomadClient = newResolvedPlanNomadClient(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
@@ -968,8 +968,8 @@ func TestResolvedMountProvenanceCarriesSignedPayloadDigest(t *testing.T) {
 	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
-	a2BindSignedPayload(t, &fixture, policyPayload)
-	service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+	bindSignedPayload(t, &fixture, policyPayload)
+	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 	request := fixture.prepareRequest()
 	request.Invocation.Mounts = []RuntimeMount{
 		{Source: MountSource{ArtifactDigest: fixture.discovery.Artifact.ArtifactDigest}, TargetPath: "/execution/mounts/first", ReadOnly: true},
@@ -1026,7 +1026,7 @@ func TestResolvedMountProvenanceCarriesSignedPayloadDigest(t *testing.T) {
 	assertDirectoryEmpty(t, resultsRoot)
 }
 
-func TestTrancheB1PayloadDigestIsAbsentFromEveryCurrentProfileProjection(t *testing.T) {
+func TestPayloadDigestIsAbsentFromEveryCurrentProfileProjection(t *testing.T) {
 	const payloadSentinel = "sha256:feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface"
 	profiles := []struct {
 		name  string
@@ -1105,13 +1105,13 @@ func TestTrancheB1PayloadDigestIsAbsentFromEveryCurrentProfileProjection(t *test
 	}
 }
 
-func TestTrancheB1AdmissionOwnedCopyIsolatesPostCopyCallerMutation(t *testing.T) {
+func TestAdmissionOwnedCopyIsolatesPostCopyCallerMutation(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
-	service, _, _ := newWorkstreamCTestService(t, fixture)
+	service, _, _ := newAdmissionTestService(t, fixture)
 	request := fixture.prepareRequest()
 	request.SchemaVersion = ""
 	request.Invocation.SchemaVersion = ""
@@ -1138,7 +1138,7 @@ func TestTrancheB1AdmissionOwnedCopyIsolatesPostCopyCallerMutation(t *testing.T)
 		t.Fatal("caller mutation after the owned copy changed the frozen admitted snapshot")
 	}
 
-	prepareService, _, _ := newWorkstreamCTestService(t, fixture)
+	prepareService, _, _ := newAdmissionTestService(t, fixture)
 	prepareService.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
 	prepareRequest := fixture.prepareRequest()
 	prepareRequest.Mode = ExecutionModeSync
@@ -1147,7 +1147,7 @@ func TestTrancheB1AdmissionOwnedCopyIsolatesPostCopyCallerMutation(t *testing.T)
 		t.Fatalf("Prepare intent changed its existing mode behavior: prepared=%v err=%+v", preparedForPrepare.admittedRequest.Mode, prepareErr)
 	}
 
-	unsupportedService, _, _ := newWorkstreamCTestService(t, fixture)
+	unsupportedService, _, _ := newAdmissionTestService(t, fixture)
 	dependencyCalls := 0
 	unsupportedService.arsClient = newResolvedPlanDependencyClient(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		dependencyCalls++
@@ -1168,7 +1168,7 @@ func TestTrancheB1AdmissionOwnedCopyIsolatesPostCopyCallerMutation(t *testing.T)
 	}
 }
 
-func TestTrancheB1AuthorityApplicabilityIsStructuralForCurrentProfiles(t *testing.T) {
+func TestAuthorityApplicabilityIsStructuralForCurrentProfiles(t *testing.T) {
 	profiles := []struct {
 		name               string
 		profile            resolvedRuntimeProfile
@@ -1222,7 +1222,7 @@ func TestTrancheB1AuthorityApplicabilityIsStructuralForCurrentProfiles(t *testin
 	}
 }
 
-func TestTrancheB2PreSubmissionOperationalCausesUseFixedPublicMessages(t *testing.T) {
+func TestPreSubmissionOperationalCausesUseFixedPublicMessages(t *testing.T) {
 	const marker = "private-path-uid-9123-argv-secret-env-secret"
 	fixture := newPreparedArtifactFixture(t)
 	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
@@ -1250,20 +1250,20 @@ func TestTrancheB2PreSubmissionOperationalCausesUseFixedPublicMessages(t *testin
 
 	t.Run("host context", func(t *testing.T) {
 		captured.Reset()
-		service, _, _ := newWorkstreamCTestService(t, fixture)
+		service, _, _ := newAdmissionTestService(t, fixture)
 		service.cfg.Execution.StagingRootDir = "relative/" + marker
 		service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
 		service.nomadClient = newResolvedPlanNomadClient(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 			t.Fatal("host-context failure reached Nomad")
 		}))
 		_, publicErr := service.Submit(testCallerContext(), fixture.prepareRequest())
-		trancheB2AssertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "derive execution host context failed", marker)
+		assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "derive execution host context failed", marker)
 		assertMarkerAbsentFromLogs(t)
 	})
 
 	t.Run("trust capture", func(t *testing.T) {
 		captured.Reset()
-		service, _, _ := newWorkstreamCTestService(t, fixture)
+		service, _, _ := newAdmissionTestService(t, fixture)
 		tlsFixture := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 		certificateDER := tlsFixture.TLS.Certificates[0].Certificate[0]
 		tlsFixture.Close()
@@ -1301,25 +1301,25 @@ func TestTrancheB2PreSubmissionOperationalCausesUseFixedPublicMessages(t *testin
 			t.Fatal("trust-capture failure reached Nomad")
 		}))
 		_, publicErr := service.Submit(testCallerContext(), fixture.prepareRequest())
-		trancheB2AssertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "stage workload vault trust material failed", marker)
+		assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "stage workload vault trust material failed", marker)
 		assertMarkerAbsentFromLogs(t)
 	})
 
 	t.Run("platform owner", func(t *testing.T) {
 		captured.Reset()
-		service, _, _ := newWorkstreamCTestService(t, fixture)
+		service, _, _ := newAdmissionTestService(t, fixture)
 		service.cfg.Execution.ResultsRootDir = filepath.Join(physicalTestTempDir(t), marker, "missing-results")
 		service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
 		service.nomadClient = newResolvedPlanNomadClient(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 			t.Fatal("owner-derivation failure reached Nomad")
 		}))
 		_, publicErr := service.Submit(testCallerContext(), fixture.prepareRequest())
-		trancheB2AssertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "derive execution platform state owner failed", marker)
+		assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "derive execution platform state owner failed", marker)
 		assertMarkerAbsentFromLogs(t)
 	})
 }
 
-func trancheB2AssertFixedPublicError(t *testing.T, publicErr *Error, status int, code string, message string, forbidden ...string) {
+func assertFixedPublicError(t *testing.T, publicErr *Error, status int, code string, message string, forbidden ...string) {
 	t.Helper()
 	if publicErr == nil || publicErr.Status != status || publicErr.Code != code || publicErr.Message != message {
 		t.Fatalf("unexpected fixed public error: %+v", publicErr)
@@ -1342,7 +1342,7 @@ func trancheB2AssertFixedPublicError(t *testing.T, publicErr *Error, status int,
 	}
 }
 
-func TestTrancheB1DefaultProfileLiteralNomadJobAndAuthorityHandoff(t *testing.T) {
+func TestDefaultProfileLiteralNomadJobAndAuthorityHandoff(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
@@ -1350,7 +1350,7 @@ func TestTrancheB1DefaultProfileLiteralNomadJobAndAuthorityHandoff(t *testing.T)
 	fixture = fixture.withPayload(t, policyPayload)
 	fixture.evidence.Claims.Admission.Execution.Access.NetworkAccess = false
 	resignPreparedArtifactFixture(t, &fixture)
-	service, stagingRoot, _ := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
 	request := fixture.prepareRequest()
 	request.Mode = ""
 	request.TimeoutSeconds = 0
@@ -1388,7 +1388,7 @@ func TestTrancheB1DefaultProfileLiteralNomadJobAndAuthorityHandoff(t *testing.T)
 		t.Fatal(err)
 	}
 	var expectedJob any
-	if err := json.Unmarshal([]byte(trancheB1DefaultNomadJobGolden), &expectedJob); err != nil {
+	if err := json.Unmarshal([]byte(planDefaultNomadJobGolden), &expectedJob); err != nil {
 		t.Fatal(err)
 	}
 	stagingInfo, statErr := os.Stat(stagingRoot)
@@ -1399,41 +1399,41 @@ func TestTrancheB1DefaultProfileLiteralNomadJobAndAuthorityHandoff(t *testing.T)
 	if !ok {
 		t.Fatal("golden fixture did not expose native owner metadata")
 	}
-	values := trancheB1DefaultGoldenTokenValues(result.RunID, stagingRoot, service.cfg.Execution.SPIREWorkloadAPISocketPath, int(stagingStat.Uid), int(stagingStat.Gid))
-	if actualErr := rejectTrancheB1ActualGoldenTokens(actualJob); actualErr != nil {
+	values := planDefaultGoldenTokenValues(result.RunID, stagingRoot, service.cfg.Execution.SPIREWorkloadAPISocketPath, int(stagingStat.Uid), int(stagingStat.Gid))
+	if actualErr := rejectPlanActualGoldenTokens(actualJob); actualErr != nil {
 		t.Fatal(actualErr)
 	}
-	expandedJob, expandErr := expandTrancheB1ExpectedGolden(expectedJob, trancheB1DefaultNomadJobTokenLedger, values)
+	expandedJob, expandErr := expandPlanExpectedGolden(expectedJob, planDefaultNomadJobTokenLedger, values)
 	if expandErr != nil {
 		t.Fatal(expandErr)
 	}
-	if compareErr := trancheB1CompareCompleteGolden(actualJob, expandedJob); compareErr != nil {
+	if compareErr := planCompareCompleteGolden(actualJob, expandedJob); compareErr != nil {
 		actualPretty, _ := json.MarshalIndent(actualJob, "", "  ")
 		expectedPretty, _ := json.MarshalIndent(expandedJob, "", "  ")
 		t.Fatalf("complete literal Nomad job changed: %v\nactual:\n%s\nexpected:\n%s", compareErr, actualPretty, expectedPretty)
 	}
 
-	actualHandoff := trancheB1GenericJSON(t, result.AuthorityHandoff)
+	actualHandoff := planGenericJSON(t, result.AuthorityHandoff)
 	var expectedHandoff any
-	if err := json.Unmarshal([]byte(trancheB1DefaultAuthorityHandoffGolden), &expectedHandoff); err != nil {
+	if err := json.Unmarshal([]byte(planDefaultAuthorityHandoffGolden), &expectedHandoff); err != nil {
 		t.Fatal(err)
 	}
-	if actualErr := rejectTrancheB1ActualGoldenTokens(actualHandoff); actualErr != nil {
+	if actualErr := rejectPlanActualGoldenTokens(actualHandoff); actualErr != nil {
 		t.Fatal(actualErr)
 	}
-	expandedHandoff, expandHandoffErr := expandTrancheB1ExpectedGolden(expectedHandoff, trancheB1DefaultAuthorityHandoffTokenLedger, values)
+	expandedHandoff, expandHandoffErr := expandPlanExpectedGolden(expectedHandoff, planDefaultAuthorityHandoffTokenLedger, values)
 	if expandHandoffErr != nil {
 		t.Fatal(expandHandoffErr)
 	}
-	if compareErr := trancheB1CompareCompleteGolden(actualHandoff, expandedHandoff); compareErr != nil {
+	if compareErr := planCompareCompleteGolden(actualHandoff, expandedHandoff); compareErr != nil {
 		actualPretty, _ := json.MarshalIndent(actualHandoff, "", "  ")
 		expectedPretty, _ := json.MarshalIndent(expandedHandoff, "", "  ")
 		t.Fatalf("literal authority handoff changed: %v\nactual:\n%s\nexpected:\n%s", compareErr, actualPretty, expectedPretty)
 	}
 }
 
-func TestTrancheB2ControlPlaneNormalShellLiteralNomadJobAndAuthorityHandoff(t *testing.T) {
-	if len(trancheB2ControlPlaneNormalShellNomadJobTokenLedger) != 14 || len(trancheB2ControlPlaneNormalShellAuthorityHandoffTokenLedger) != 1 {
+func TestControlPlaneNormalShellLiteralNomadJobAndAuthorityHandoff(t *testing.T) {
+	if len(controlPlaneNormalShellNomadJobTokenLedger) != 14 || len(controlPlaneNormalShellAuthorityHandoffTokenLedger) != 1 {
 		t.Fatal("control-plane golden token occurrence inventory changed")
 	}
 	fixture := newPreparedArtifactFixture(t).withMountTargets(t, "/execution/mounts/config")
@@ -1441,7 +1441,7 @@ func TestTrancheB2ControlPlaneNormalShellLiteralNomadJobAndAuthorityHandoff(t *t
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
-	service, stagingRoot, _ := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
 	profileConfig := controlPlaneNormalShellProfileExecutionConfig()
 	service.cfg.Execution.RuntimeProfiles = profileConfig.RuntimeProfiles
 	request := fixture.prepareRequest()
@@ -1486,7 +1486,7 @@ func TestTrancheB2ControlPlaneNormalShellLiteralNomadJobAndAuthorityHandoff(t *t
 		t.Fatal(err)
 	}
 	var expectedJob any
-	if err := json.Unmarshal([]byte(trancheB2ControlPlaneNormalShellNomadJobGolden), &expectedJob); err != nil {
+	if err := json.Unmarshal([]byte(controlPlaneNormalShellNomadJobGolden), &expectedJob); err != nil {
 		t.Fatal(err)
 	}
 	stagingInfo, err := os.Stat(stagingRoot)
@@ -1505,44 +1505,44 @@ func TestTrancheB2ControlPlaneNormalShellLiteralNomadJobAndAuthorityHandoff(t *t
 		"<GID>":          strconv.Itoa(int(stagingStat.Gid)),
 		"<SPIRE_SOURCE>": filepath.Dir(service.cfg.Execution.SPIREWorkloadAPISocketPath),
 	}
-	if err := rejectTrancheB1ActualGoldenTokens(actualJob); err != nil {
+	if err := rejectPlanActualGoldenTokens(actualJob); err != nil {
 		t.Fatal(err)
 	}
-	expandedJob, err := expandTrancheB1ExpectedGolden(expectedJob, trancheB2ControlPlaneNormalShellNomadJobTokenLedger, values)
+	expandedJob, err := expandPlanExpectedGolden(expectedJob, controlPlaneNormalShellNomadJobTokenLedger, values)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(actualJob, expandedJob) {
 		differences := make([]string, 0)
-		trancheB1JSONDifferences(actualJob, expandedJob, "", &differences)
+		planJSONDifferences(actualJob, expandedJob, "", &differences)
 		sort.Strings(differences)
 		actualPretty, _ := json.MarshalIndent(actualJob, "", "  ")
 		expectedPretty, _ := json.MarshalIndent(expandedJob, "", "  ")
 		t.Fatalf("complete control-plane literal Nomad job changed at JSON pointers %v\nactual:\n%s\nexpected:\n%s", differences, actualPretty, expectedPretty)
 	}
 
-	actualHandoff := trancheB1GenericJSON(t, result.AuthorityHandoff)
+	actualHandoff := planGenericJSON(t, result.AuthorityHandoff)
 	var expectedHandoff any
-	if err := json.Unmarshal([]byte(trancheB2ControlPlaneNormalShellAuthorityHandoffGolden), &expectedHandoff); err != nil {
+	if err := json.Unmarshal([]byte(controlPlaneNormalShellAuthorityHandoffGolden), &expectedHandoff); err != nil {
 		t.Fatal(err)
 	}
-	if err := rejectTrancheB1ActualGoldenTokens(actualHandoff); err != nil {
+	if err := rejectPlanActualGoldenTokens(actualHandoff); err != nil {
 		t.Fatal(err)
 	}
-	expandedHandoff, err := expandTrancheB1ExpectedGolden(expectedHandoff, trancheB2ControlPlaneNormalShellAuthorityHandoffTokenLedger, values)
+	expandedHandoff, err := expandPlanExpectedGolden(expectedHandoff, controlPlaneNormalShellAuthorityHandoffTokenLedger, values)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(actualHandoff, expandedHandoff) {
 		differences := make([]string, 0)
-		trancheB1JSONDifferences(actualHandoff, expandedHandoff, "", &differences)
+		planJSONDifferences(actualHandoff, expandedHandoff, "", &differences)
 		sort.Strings(differences)
 		actualPretty, _ := json.MarshalIndent(actualHandoff, "", "  ")
 		expectedPretty, _ := json.MarshalIndent(expandedHandoff, "", "  ")
 		t.Fatalf("literal control-plane authority handoff changed at JSON pointers %v\nactual:\n%s\nexpected:\n%s", differences, actualPretty, expectedPretty)
 	}
 
-	actualJobBeforeNegatives := trancheB1CloneGenericJSON(t, actualJob)
+	actualJobBeforeNegatives := planCloneGenericJSON(t, actualJob)
 	for _, negative := range []struct {
 		name        string
 		pointer     string
@@ -1555,8 +1555,8 @@ func TestTrancheB2ControlPlaneNormalShellLiteralNomadJobAndAuthorityHandoff(t *t
 		{name: "job envelope", pointer: "/Job/Type", replacement: "service"},
 	} {
 		t.Run("wrong job "+negative.name, func(t *testing.T) {
-			mutatedExpected := trancheB1CloneGenericJSON(t, expandedJob)
-			if err := trancheB1SetJSONPointer(mutatedExpected, negative.pointer, negative.replacement); err != nil {
+			mutatedExpected := planCloneGenericJSON(t, expandedJob)
+			if err := planSetJSONPointer(mutatedExpected, negative.pointer, negative.replacement); err != nil {
 				t.Fatal(err)
 			}
 			if reflect.DeepEqual(actualJob, mutatedExpected) {
@@ -1565,7 +1565,7 @@ func TestTrancheB2ControlPlaneNormalShellLiteralNomadJobAndAuthorityHandoff(t *t
 		})
 	}
 
-	actualHandoffBeforeNegatives := trancheB1CloneGenericJSON(t, actualHandoff)
+	actualHandoffBeforeNegatives := planCloneGenericJSON(t, actualHandoff)
 	for _, negative := range []struct {
 		name        string
 		pointer     string
@@ -1576,8 +1576,8 @@ func TestTrancheB2ControlPlaneNormalShellLiteralNomadJobAndAuthorityHandoff(t *t
 		{name: "workload identity endpoint", pointer: "/identity_handoff/endpoint_uri", replacement: "unix:///wrong/endpoint"},
 	} {
 		t.Run("wrong handoff "+negative.name, func(t *testing.T) {
-			mutatedExpected := trancheB1CloneGenericJSON(t, expandedHandoff)
-			if err := trancheB1SetJSONPointer(mutatedExpected, negative.pointer, negative.replacement); err != nil {
+			mutatedExpected := planCloneGenericJSON(t, expandedHandoff)
+			if err := planSetJSONPointer(mutatedExpected, negative.pointer, negative.replacement); err != nil {
 				t.Fatal(err)
 			}
 			if reflect.DeepEqual(actualHandoff, mutatedExpected) {
@@ -1590,43 +1590,43 @@ func TestTrancheB2ControlPlaneNormalShellLiteralNomadJobAndAuthorityHandoff(t *t
 	}
 }
 
-func TestTrancheB1LiteralGoldenTokenStrictness(t *testing.T) {
-	values := trancheB1DefaultGoldenTokenValues("run-0123456789abcdef", "/stage", "/spire/agent.sock", os.Getuid(), os.Getgid())
-	assertFailure := func(name string, expected any, ledger []trancheB1GoldenTokenOccurrence, tokenValues map[string]string, want string) {
+func TestLiteralGoldenTokenStrictness(t *testing.T) {
+	values := planDefaultGoldenTokenValues("run-0123456789abcdef", "/stage", "/spire/agent.sock", os.Getuid(), os.Getgid())
+	assertFailure := func(name string, expected any, ledger []planGoldenTokenOccurrence, tokenValues map[string]string, want string) {
 		t.Helper()
-		if _, err := expandTrancheB1ExpectedGolden(expected, ledger, tokenValues); err == nil || !strings.Contains(err.Error(), want) {
+		if _, err := expandPlanExpectedGolden(expected, ledger, tokenValues); err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("%s: got error %v, want failure containing %q", name, err, want)
 		}
 	}
-	if err := rejectTrancheB1ActualGoldenTokens(map[string]any{"value": "prefix-<RUN_ID>"}); err == nil || !strings.Contains(err.Error(), "actual JSON contains reserved token") {
+	if err := rejectPlanActualGoldenTokens(map[string]any{"value": "prefix-<RUN_ID>"}); err == nil || !strings.Contains(err.Error(), "actual JSON contains reserved token") {
 		t.Fatalf("reserved actual token: got error %v", err)
 	}
 	assertFailure("unknown expected token", map[string]any{"value": "<UNKNOWN>"}, nil, values, "unknown golden token")
-	missingRun := trancheB1CopyGoldenTokenValues(values)
+	missingRun := planCopyGoldenTokenValues(values)
 	missingRun["<RUN_ID>"] = ""
-	assertFailure("unresolved token", map[string]any{"value": "<RUN_ID>"}, []trancheB1GoldenTokenOccurrence{{token: "<RUN_ID>", pointer: "/value", template: "<RUN_ID>"}}, missingRun, "has no concrete value")
+	assertFailure("unresolved token", map[string]any{"value": "<RUN_ID>"}, []planGoldenTokenOccurrence{{token: "<RUN_ID>", pointer: "/value", template: "<RUN_ID>"}}, missingRun, "has no concrete value")
 	assertFailure("unapproved pointer", map[string]any{"value": "<RUN_ID>"}, nil, values, "outside its exact pointer inventory")
-	assertFailure("multiple token candidates", map[string]any{"value": "<RUN_ID>"}, []trancheB1GoldenTokenOccurrence{
+	assertFailure("multiple token candidates", map[string]any{"value": "<RUN_ID>"}, []planGoldenTokenOccurrence{
 		{token: "<RUN_ID>", pointer: "/value", template: "<RUN_ID>"},
 		{token: "<JOB_ID>", pointer: "/value", template: "<RUN_ID>"},
 	}, values, "multiple token candidates")
 }
 
-func TestTrancheB1FiniteAssuranceRepairGoldenTokenObjectKeys(t *testing.T) {
-	values := trancheB1DefaultGoldenTokenValues("run-0123456789abcdef", "/stage", "/spire/agent.sock", 1, 2)
+func TestLiteralGoldenTokenObjectKeys(t *testing.T) {
+	values := planDefaultGoldenTokenValues("run-0123456789abcdef", "/stage", "/spire/agent.sock", 1, 2)
 	assertActualRejected := func(name string, actual any, want string) {
 		t.Helper()
-		before := trancheB1CloneGenericJSON(t, actual)
-		if err := rejectTrancheB1ActualGoldenTokens(actual); err == nil || !strings.Contains(err.Error(), want) {
+		before := planCloneGenericJSON(t, actual)
+		if err := rejectPlanActualGoldenTokens(actual); err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("%s: got error %v, want failure containing %q", name, err, want)
 		}
 		if !reflect.DeepEqual(actual, before) {
 			t.Fatalf("%s: actual JSON was modified during token rejection", name)
 		}
 	}
-	assertExpectedRejected := func(name string, expected any, ledger []trancheB1GoldenTokenOccurrence, tokenValues map[string]string, want string) {
+	assertExpectedRejected := func(name string, expected any, ledger []planGoldenTokenOccurrence, tokenValues map[string]string, want string) {
 		t.Helper()
-		if _, err := expandTrancheB1ExpectedGolden(expected, ledger, tokenValues); err == nil || !strings.Contains(err.Error(), want) {
+		if _, err := expandPlanExpectedGolden(expected, ledger, tokenValues); err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("%s: got error %v, want failure containing %q", name, err, want)
 		}
 	}
@@ -1667,15 +1667,15 @@ func TestTrancheB1FiniteAssuranceRepairGoldenTokenObjectKeys(t *testing.T) {
 		assertExpectedRejected("unknown value token", map[string]any{"value": "<UNKNOWN>"}, nil, values, "unknown golden token")
 	})
 	t.Run("unresolved value token", func(t *testing.T) {
-		missingRun := trancheB1CopyGoldenTokenValues(values)
+		missingRun := planCopyGoldenTokenValues(values)
 		missingRun["<RUN_ID>"] = ""
-		assertExpectedRejected("unresolved value token", map[string]any{"value": "<RUN_ID>"}, []trancheB1GoldenTokenOccurrence{{token: "<RUN_ID>", pointer: "/value", template: "<RUN_ID>"}}, missingRun, "has no concrete value")
+		assertExpectedRejected("unresolved value token", map[string]any{"value": "<RUN_ID>"}, []planGoldenTokenOccurrence{{token: "<RUN_ID>", pointer: "/value", template: "<RUN_ID>"}}, missingRun, "has no concrete value")
 	})
 
 	t.Run("ordinary keys and exact pointer expansion", func(t *testing.T) {
 		expected := map[string]any{"ordinary/key~part": map[string]any{"value": "prefix-<RUN_ID>-suffix"}}
-		ledger := []trancheB1GoldenTokenOccurrence{{token: "<RUN_ID>", pointer: "/ordinary~1key~0part/value", template: "prefix-<RUN_ID>-suffix"}}
-		expanded, err := expandTrancheB1ExpectedGolden(expected, ledger, values)
+		ledger := []planGoldenTokenOccurrence{{token: "<RUN_ID>", pointer: "/ordinary~1key~0part/value", template: "prefix-<RUN_ID>-suffix"}}
+		expanded, err := expandPlanExpectedGolden(expected, ledger, values)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1683,7 +1683,7 @@ func TestTrancheB1FiniteAssuranceRepairGoldenTokenObjectKeys(t *testing.T) {
 		if !reflect.DeepEqual(expanded, want) {
 			t.Fatalf("ordinary-key expansion changed: got %#v want %#v", expanded, want)
 		}
-		if err := rejectTrancheB1ActualGoldenTokens(want); err != nil {
+		if err := rejectPlanActualGoldenTokens(want); err != nil {
 			t.Fatalf("ordinary concrete actual JSON rejected: %v", err)
 		}
 	})
@@ -1696,16 +1696,16 @@ func TestTrancheB1FiniteAssuranceRepairGoldenTokenObjectKeys(t *testing.T) {
 		{name: "substring-overlapping concrete values", values: map[string]string{"<RUN_ID>": "run", "<JOB_ID>": "exec-run"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			tokenValues := trancheB1CopyGoldenTokenValues(values)
+			tokenValues := planCopyGoldenTokenValues(values)
 			for token, value := range test.values {
 				tokenValues[token] = value
 			}
 			expected := map[string]any{"run": "<RUN_ID>", "job": "<JOB_ID>"}
-			ledger := []trancheB1GoldenTokenOccurrence{
+			ledger := []planGoldenTokenOccurrence{
 				{token: "<RUN_ID>", pointer: "/run", template: "<RUN_ID>"},
 				{token: "<JOB_ID>", pointer: "/job", template: "<JOB_ID>"},
 			}
-			expanded, err := expandTrancheB1ExpectedGolden(expected, ledger, tokenValues)
+			expanded, err := expandPlanExpectedGolden(expected, ledger, tokenValues)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1717,7 +1717,7 @@ func TestTrancheB1FiniteAssuranceRepairGoldenTokenObjectKeys(t *testing.T) {
 	}
 }
 
-func TestTrancheB1LiteralGoldenPointerOwnershipHandlesEqualAndOverlappingValues(t *testing.T) {
+func TestLiteralGoldenPointerOwnershipHandlesEqualAndOverlappingValues(t *testing.T) {
 	for _, test := range []struct {
 		name   string
 		values map[string]string
@@ -1728,15 +1728,15 @@ func TestTrancheB1LiteralGoldenPointerOwnershipHandlesEqualAndOverlappingValues(
 		t.Run(test.name, func(t *testing.T) {
 			actual := map[string]any{"run": test.values["<RUN_ID>"], "job": test.values["<JOB_ID>"]}
 			expected := map[string]any{"run": "<RUN_ID>", "job": "<JOB_ID>"}
-			ledger := []trancheB1GoldenTokenOccurrence{
+			ledger := []planGoldenTokenOccurrence{
 				{token: "<RUN_ID>", pointer: "/run", template: "<RUN_ID>"},
 				{token: "<JOB_ID>", pointer: "/job", template: "<JOB_ID>"},
 			}
-			values := trancheB1DefaultGoldenTokenValues("unused", "/stage", "/spire/agent.sock", 1, 2)
+			values := planDefaultGoldenTokenValues("unused", "/stage", "/spire/agent.sock", 1, 2)
 			for token, value := range test.values {
 				values[token] = value
 			}
-			expanded, err := expandTrancheB1ExpectedGolden(expected, ledger, values)
+			expanded, err := expandPlanExpectedGolden(expected, ledger, values)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1747,13 +1747,13 @@ func TestTrancheB1LiteralGoldenPointerOwnershipHandlesEqualAndOverlappingValues(
 	}
 }
 
-func TestTrancheB1LiteralGoldenRejectsMateriallyWrongLeaves(t *testing.T) {
+func TestLiteralGoldenRejectsMateriallyWrongLeaves(t *testing.T) {
 	var literal any
-	if err := json.Unmarshal([]byte(trancheB1DefaultNomadJobGolden), &literal); err != nil {
+	if err := json.Unmarshal([]byte(planDefaultNomadJobGolden), &literal); err != nil {
 		t.Fatal(err)
 	}
-	values := trancheB1DefaultGoldenTokenValues("run-0123456789abcdef", "/stage", "/run/spire/agent.sock", 1, 2)
-	expected, err := expandTrancheB1ExpectedGolden(literal, trancheB1DefaultNomadJobTokenLedger, values)
+	values := planDefaultGoldenTokenValues("run-0123456789abcdef", "/stage", "/run/spire/agent.sock", 1, 2)
+	expected, err := expandPlanExpectedGolden(literal, planDefaultNomadJobTokenLedger, values)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1769,11 +1769,11 @@ func TestTrancheB1LiteralGoldenRejectsMateriallyWrongLeaves(t *testing.T) {
 		{"envelope", "/Job/Type", "service"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			actual := trancheB1CloneGenericJSON(t, expected)
-			if err := trancheB1SetJSONPointer(actual, test.pointer, test.value); err != nil {
+			actual := planCloneGenericJSON(t, expected)
+			if err := planSetJSONPointer(actual, test.pointer, test.value); err != nil {
 				t.Fatal(err)
 			}
-			compareErr := trancheB1CompareCompleteGolden(actual, expected)
+			compareErr := planCompareCompleteGolden(actual, expected)
 			if compareErr == nil || !strings.Contains(compareErr.Error(), test.pointer) {
 				t.Fatalf("wrong %s leaf did not fail at %s: %v", test.name, test.pointer, compareErr)
 			}
@@ -1781,15 +1781,15 @@ func TestTrancheB1LiteralGoldenRejectsMateriallyWrongLeaves(t *testing.T) {
 	}
 }
 
-type trancheB1GoldenTokenOccurrence struct {
+type planGoldenTokenOccurrence struct {
 	token    string
 	pointer  string
 	template string
 }
 
-var trancheB1GoldenTokens = []string{"<RUN_ID>", "<JOB_ID>", "<STAGING_ROOT>", "<UID>", "<GID>", "<SPIRE_SOURCE>"}
+var planGoldenTokens = []string{"<RUN_ID>", "<JOB_ID>", "<STAGING_ROOT>", "<UID>", "<GID>", "<SPIRE_SOURCE>"}
 
-var trancheB1DefaultNomadJobTokenLedger = []trancheB1GoldenTokenOccurrence{
+var planDefaultNomadJobTokenLedger = []planGoldenTokenOccurrence{
 	{token: "<JOB_ID>", pointer: "/Job/ID", template: "<JOB_ID>"},
 	{token: "<JOB_ID>", pointer: "/Job/Name", template: "<JOB_ID>"},
 	{token: "<RUN_ID>", pointer: "/Job/Meta/run_id", template: "<RUN_ID>"},
@@ -1805,11 +1805,11 @@ var trancheB1DefaultNomadJobTokenLedger = []trancheB1GoldenTokenOccurrence{
 	{token: "<RUN_ID>", pointer: "/Job/TaskGroups/0/Tasks/0/Meta/run_id", template: "<RUN_ID>"},
 }
 
-var trancheB1DefaultAuthorityHandoffTokenLedger = []trancheB1GoldenTokenOccurrence{
+var planDefaultAuthorityHandoffTokenLedger = []planGoldenTokenOccurrence{
 	{token: "<RUN_ID>", pointer: "/identity_handoff/endpoint_uri", template: "unix:///run/es-runtime-identity/<RUN_ID>/endpoint"},
 }
 
-var trancheB2ControlPlaneNormalShellNomadJobTokenLedger = []trancheB1GoldenTokenOccurrence{
+var controlPlaneNormalShellNomadJobTokenLedger = []planGoldenTokenOccurrence{
 	{token: "<JOB_ID>", pointer: "/Job/ID", template: "<JOB_ID>"},
 	{token: "<JOB_ID>", pointer: "/Job/Name", template: "<JOB_ID>"},
 	{token: "<RUN_ID>", pointer: "/Job/Meta/run_id", template: "<RUN_ID>"},
@@ -1826,11 +1826,11 @@ var trancheB2ControlPlaneNormalShellNomadJobTokenLedger = []trancheB1GoldenToken
 	{token: "<GID>", pointer: "/Job/TaskGroups/0/Tasks/0/Env/EXEC_PLATFORM_STATE_OWNER_GID", template: "<GID>"},
 }
 
-var trancheB2ControlPlaneNormalShellAuthorityHandoffTokenLedger = []trancheB1GoldenTokenOccurrence{
+var controlPlaneNormalShellAuthorityHandoffTokenLedger = []planGoldenTokenOccurrence{
 	{token: "<RUN_ID>", pointer: "/identity_handoff/endpoint_uri", template: "unix:///run/es-runtime-identity/<RUN_ID>/endpoint"},
 }
 
-func trancheB1DefaultGoldenTokenValues(runID string, stagingRoot string, spireSocketPath string, ownerUID int, ownerGID int) map[string]string {
+func planDefaultGoldenTokenValues(runID string, stagingRoot string, spireSocketPath string, ownerUID int, ownerGID int) map[string]string {
 	return map[string]string{
 		"<JOB_ID>":       "exec-" + runID,
 		"<RUN_ID>":       runID,
@@ -1841,7 +1841,7 @@ func trancheB1DefaultGoldenTokenValues(runID string, stagingRoot string, spireSo
 	}
 }
 
-func trancheB1CopyGoldenTokenValues(values map[string]string) map[string]string {
+func planCopyGoldenTokenValues(values map[string]string) map[string]string {
 	result := make(map[string]string, len(values))
 	for token, value := range values {
 		result[token] = value
@@ -1849,12 +1849,12 @@ func trancheB1CopyGoldenTokenValues(values map[string]string) map[string]string 
 	return result
 }
 
-func rejectTrancheB1ActualGoldenTokens(actual any) error {
-	knownTokens := make(map[string]bool, len(trancheB1GoldenTokens))
-	for _, token := range trancheB1GoldenTokens {
+func rejectPlanActualGoldenTokens(actual any) error {
+	knownTokens := make(map[string]bool, len(planGoldenTokens))
+	for _, token := range planGoldenTokens {
 		knownTokens[token] = true
 	}
-	if match, found := trancheB1TokenInTree(actual, knownTokens, ""); found {
+	if match, found := planTokenInTree(actual, knownTokens, ""); found {
 		if match.objectKey {
 			if match.known {
 				return fmt.Errorf("actual JSON contains reserved token in object key at %s", match.pointer)
@@ -1869,9 +1869,9 @@ func rejectTrancheB1ActualGoldenTokens(actual any) error {
 	return nil
 }
 
-func expandTrancheB1ExpectedGolden(expected any, ledger []trancheB1GoldenTokenOccurrence, values map[string]string) (any, error) {
-	knownTokens := make(map[string]bool, len(trancheB1GoldenTokens))
-	for _, token := range trancheB1GoldenTokens {
+func expandPlanExpectedGolden(expected any, ledger []planGoldenTokenOccurrence, values map[string]string) (any, error) {
+	knownTokens := make(map[string]bool, len(planGoldenTokens))
+	for _, token := range planGoldenTokens {
 		knownTokens[token] = true
 		if value, ok := values[token]; !ok || value == "" {
 			return nil, fmt.Errorf("golden token %s has no concrete value", token)
@@ -1882,7 +1882,7 @@ func expandTrancheB1ExpectedGolden(expected any, ledger []trancheB1GoldenTokenOc
 			return nil, fmt.Errorf("unknown golden token value %q", token)
 		}
 	}
-	byPointer := make(map[string]trancheB1GoldenTokenOccurrence, len(ledger))
+	byPointer := make(map[string]planGoldenTokenOccurrence, len(ledger))
 	ledgerTokens := make(map[string]bool, len(knownTokens))
 	for _, occurrence := range ledger {
 		if !knownTokens[occurrence.token] {
@@ -1903,12 +1903,12 @@ func expandTrancheB1ExpectedGolden(expected any, ledger []trancheB1GoldenTokenOc
 		ledgerTokens[occurrence.token] = true
 	}
 	for token := range knownTokens {
-		if !ledgerTokens[token] && len(ledger) == len(trancheB1DefaultNomadJobTokenLedger) {
+		if !ledgerTokens[token] && len(ledger) == len(planDefaultNomadJobTokenLedger) {
 			return nil, fmt.Errorf("golden token %s has no exact pointer inventory", token)
 		}
 	}
 	usedPointers := make(map[string]bool, len(byPointer))
-	expanded, err := trancheB1ExpandExpectedValue(expected, "", byPointer, values, knownTokens, usedPointers)
+	expanded, err := planExpandExpectedValue(expected, "", byPointer, values, knownTokens, usedPointers)
 	if err != nil {
 		return nil, err
 	}
@@ -1917,7 +1917,7 @@ func expandTrancheB1ExpectedGolden(expected any, ledger []trancheB1GoldenTokenOc
 			return nil, fmt.Errorf("golden ledger pointer %s does not identify an expected token", pointer)
 		}
 	}
-	if match, found := trancheB1TokenInTree(expanded, knownTokens, ""); found {
+	if match, found := planTokenInTree(expanded, knownTokens, ""); found {
 		if match.objectKey {
 			return nil, fmt.Errorf("expanded expected JSON has unresolved token-shaped object key at %s", match.pointer)
 		}
@@ -1926,7 +1926,7 @@ func expandTrancheB1ExpectedGolden(expected any, ledger []trancheB1GoldenTokenOc
 	return expanded, nil
 }
 
-func trancheB1ExpandExpectedValue(value any, pointer string, ledger map[string]trancheB1GoldenTokenOccurrence, values map[string]string, knownTokens map[string]bool, used map[string]bool) (any, error) {
+func planExpandExpectedValue(value any, pointer string, ledger map[string]planGoldenTokenOccurrence, values map[string]string, knownTokens map[string]bool, used map[string]bool) (any, error) {
 	switch typed := value.(type) {
 	case map[string]any:
 		result := make(map[string]any, len(typed))
@@ -1936,11 +1936,11 @@ func trancheB1ExpandExpectedValue(value any, pointer string, ledger map[string]t
 		}
 		sort.Strings(keys)
 		for _, key := range keys {
-			if _, _, found := trancheB1TokenShapeInString(key, knownTokens); found {
-				return nil, fmt.Errorf("expected JSON object key contains token-shaped sentinel at %s", trancheB1ObjectKeyDiagnosticPointer(pointer))
+			if _, _, found := planTokenShapeInString(key, knownTokens); found {
+				return nil, fmt.Errorf("expected JSON object key contains token-shaped sentinel at %s", planObjectKeyDiagnosticPointer(pointer))
 			}
 			child := typed[key]
-			expanded, err := trancheB1ExpandExpectedValue(child, pointer+"/"+trancheB1EscapeJSONPointer(key), ledger, values, knownTokens, used)
+			expanded, err := planExpandExpectedValue(child, pointer+"/"+planEscapeJSONPointer(key), ledger, values, knownTokens, used)
 			if err != nil {
 				return nil, err
 			}
@@ -1950,7 +1950,7 @@ func trancheB1ExpandExpectedValue(value any, pointer string, ledger map[string]t
 	case []any:
 		result := make([]any, len(typed))
 		for index, child := range typed {
-			expanded, err := trancheB1ExpandExpectedValue(child, pointer+"/"+strconv.Itoa(index), ledger, values, knownTokens, used)
+			expanded, err := planExpandExpectedValue(child, pointer+"/"+strconv.Itoa(index), ledger, values, knownTokens, used)
 			if err != nil {
 				return nil, err
 			}
@@ -1958,7 +1958,7 @@ func trancheB1ExpandExpectedValue(value any, pointer string, ledger map[string]t
 		}
 		return result, nil
 	case string:
-		tokens, err := trancheB1TokensInString(typed, knownTokens)
+		tokens, err := planTokensInString(typed, knownTokens)
 		if err != nil {
 			return nil, err
 		}
@@ -1982,7 +1982,7 @@ func trancheB1ExpandExpectedValue(value any, pointer string, ledger map[string]t
 	}
 }
 
-func trancheB1TokensInString(value string, known map[string]bool) ([]string, error) {
+func planTokensInString(value string, known map[string]bool) ([]string, error) {
 	var tokens []string
 	remaining := value
 	for {
@@ -2003,13 +2003,13 @@ func trancheB1TokensInString(value string, known map[string]bool) ([]string, err
 	}
 }
 
-type trancheB1GoldenTreeTokenMatch struct {
+type planGoldenTreeTokenMatch struct {
 	pointer   string
 	known     bool
 	objectKey bool
 }
 
-func trancheB1TokenInTree(value any, known map[string]bool, pointer string) (trancheB1GoldenTreeTokenMatch, bool) {
+func planTokenInTree(value any, known map[string]bool, pointer string) (planGoldenTreeTokenMatch, bool) {
 	switch typed := value.(type) {
 	case map[string]any:
 		keys := make([]string, 0, len(typed))
@@ -2018,30 +2018,30 @@ func trancheB1TokenInTree(value any, known map[string]bool, pointer string) (tra
 		}
 		sort.Strings(keys)
 		for _, key := range keys {
-			_, knownToken, found := trancheB1TokenShapeInString(key, known)
+			_, knownToken, found := planTokenShapeInString(key, known)
 			if found {
-				return trancheB1GoldenTreeTokenMatch{pointer: trancheB1ObjectKeyDiagnosticPointer(pointer), known: knownToken, objectKey: true}, true
+				return planGoldenTreeTokenMatch{pointer: planObjectKeyDiagnosticPointer(pointer), known: knownToken, objectKey: true}, true
 			}
-			if match, found := trancheB1TokenInTree(typed[key], known, pointer+"/"+trancheB1EscapeJSONPointer(key)); found {
+			if match, found := planTokenInTree(typed[key], known, pointer+"/"+planEscapeJSONPointer(key)); found {
 				return match, true
 			}
 		}
 	case []any:
 		for index, child := range typed {
-			if match, found := trancheB1TokenInTree(child, known, pointer+"/"+strconv.Itoa(index)); found {
+			if match, found := planTokenInTree(child, known, pointer+"/"+strconv.Itoa(index)); found {
 				return match, true
 			}
 		}
 	case string:
-		_, knownToken, found := trancheB1TokenShapeInString(typed, known)
+		_, knownToken, found := planTokenShapeInString(typed, known)
 		if found {
-			return trancheB1GoldenTreeTokenMatch{pointer: pointer, known: knownToken}, true
+			return planGoldenTreeTokenMatch{pointer: pointer, known: knownToken}, true
 		}
 	}
-	return trancheB1GoldenTreeTokenMatch{}, false
+	return planGoldenTreeTokenMatch{}, false
 }
 
-func trancheB1TokenShapeInString(value string, known map[string]bool) (string, bool, bool) {
+func planTokenShapeInString(value string, known map[string]bool) (string, bool, bool) {
 	start := strings.IndexByte(value, '<')
 	if start < 0 {
 		return "", false, false
@@ -2054,13 +2054,13 @@ func trancheB1TokenShapeInString(value string, known map[string]bool) (string, b
 	return token, known[token], true
 }
 
-func trancheB1ObjectKeyDiagnosticPointer(pointer string) string {
+func planObjectKeyDiagnosticPointer(pointer string) string {
 	return pointer + "/<object-key>"
 }
 
-func trancheB1CompareCompleteGolden(actual any, expected any) error {
+func planCompareCompleteGolden(actual any, expected any) error {
 	differences := make([]string, 0)
-	trancheB1JSONDifferences(actual, expected, "", &differences)
+	planJSONDifferences(actual, expected, "", &differences)
 	sort.Strings(differences)
 	if len(differences) != 0 {
 		return fmt.Errorf("complete literal golden differs at JSON pointers %v", differences)
@@ -2068,7 +2068,7 @@ func trancheB1CompareCompleteGolden(actual any, expected any) error {
 	return nil
 }
 
-func trancheB1CloneGenericJSON(t *testing.T, value any) any {
+func planCloneGenericJSON(t *testing.T, value any) any {
 	t.Helper()
 	encoded, err := json.Marshal(value)
 	if err != nil {
@@ -2081,7 +2081,7 @@ func trancheB1CloneGenericJSON(t *testing.T, value any) any {
 	return clone
 }
 
-func trancheB1SetJSONPointer(root any, pointer string, value any) error {
+func planSetJSONPointer(root any, pointer string, value any) error {
 	segments := strings.Split(strings.TrimPrefix(pointer, "/"), "/")
 	if pointer == "" || len(segments) == 0 {
 		return fmt.Errorf("non-root JSON pointer is required")
@@ -2121,7 +2121,7 @@ func trancheB1SetJSONPointer(root any, pointer string, value any) error {
 	return fmt.Errorf("JSON pointer %s was not assigned", pointer)
 }
 
-func trancheB1GenericJSON(t *testing.T, value any) any {
+func planGenericJSON(t *testing.T, value any) any {
 	t.Helper()
 	encoded, err := json.Marshal(value)
 	if err != nil {
@@ -2134,7 +2134,7 @@ func trancheB1GenericJSON(t *testing.T, value any) any {
 	return generic
 }
 
-func trancheB1JSONDifferences(first any, second any, pointer string, differences *[]string) {
+func planJSONDifferences(first any, second any, pointer string, differences *[]string) {
 	firstMap, firstIsMap := first.(map[string]any)
 	secondMap, secondIsMap := second.(map[string]any)
 	if firstIsMap || secondIsMap {
@@ -2152,12 +2152,12 @@ func trancheB1JSONDifferences(first any, second any, pointer string, differences
 		for key := range keys {
 			firstValue, firstOK := firstMap[key]
 			secondValue, secondOK := secondMap[key]
-			childPointer := pointer + "/" + trancheB1EscapeJSONPointer(key)
+			childPointer := pointer + "/" + planEscapeJSONPointer(key)
 			if !firstOK || !secondOK {
 				*differences = append(*differences, childPointer)
 				continue
 			}
-			trancheB1JSONDifferences(firstValue, secondValue, childPointer, differences)
+			planJSONDifferences(firstValue, secondValue, childPointer, differences)
 		}
 		return
 	}
@@ -2169,7 +2169,7 @@ func trancheB1JSONDifferences(first any, second any, pointer string, differences
 			return
 		}
 		for index := range firstSlice {
-			trancheB1JSONDifferences(firstSlice[index], secondSlice[index], pointer+"/"+strconv.Itoa(index), differences)
+			planJSONDifferences(firstSlice[index], secondSlice[index], pointer+"/"+strconv.Itoa(index), differences)
 		}
 		return
 	}
@@ -2178,7 +2178,7 @@ func trancheB1JSONDifferences(first any, second any, pointer string, differences
 	}
 }
 
-func trancheB1EscapeJSONPointer(value string) string {
+func planEscapeJSONPointer(value string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(value, "~", "~0"), "/", "~1")
 }
 
@@ -2192,7 +2192,7 @@ func resignPreparedArtifactFixture(t *testing.T, fixture *preparedArtifactFixtur
 	fixture.discovery.Evidence.Digest = digestBytes(servedJSONDocument(t, fixture.evidence))
 }
 
-const trancheB1DefaultNomadJobGolden = `{
+const planDefaultNomadJobGolden = `{
   "Job": {
     "Datacenters": [
       "dc1"
@@ -2312,7 +2312,7 @@ const trancheB1DefaultNomadJobGolden = `{
   }
 }`
 
-const trancheB1DefaultAuthorityHandoffGolden = `{
+const planDefaultAuthorityHandoffGolden = `{
   "authority_path": "workload_identity_endpoint/workload_vault",
   "evidence": {
     "identity_handoff": "submitted_runtime_environment",
@@ -2344,7 +2344,7 @@ const trancheB1DefaultAuthorityHandoffGolden = `{
   }
 }`
 
-const trancheB2ControlPlaneNormalShellNomadJobGolden = `{
+const controlPlaneNormalShellNomadJobGolden = `{
   "Job": {
     "Datacenters": [
       "dc1"
@@ -2477,7 +2477,7 @@ const trancheB2ControlPlaneNormalShellNomadJobGolden = `{
   }
 }`
 
-const trancheB2ControlPlaneNormalShellAuthorityHandoffGolden = `{
+const controlPlaneNormalShellAuthorityHandoffGolden = `{
   "authority_path": "workload_identity_endpoint/workload_vault",
   "codex_credential_location": {
     "cli_path": "/usr/local/bin/codex",
@@ -2646,7 +2646,7 @@ func TestSubmitUsesSingleCapturedPlacementSnapshot(t *testing.T) {
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
-	service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 	request := fixture.prepareRequest()
 	// The successful Vault read occurs before the resolver's configuration
 	// snapshot. An independent Submit results-root read sees the earlier value.
@@ -2687,7 +2687,7 @@ func TestSubmitArtifactAndProfileErrorsPrecedePlacementValidation(t *testing.T) 
 		fixture := newPreparedArtifactFixture(t).withPayload(t, policyPayload)
 		fixture.evidence.Claims.Admission.Execution.Runtime.RequiredCapabilities = []string{"unsupported-device"}
 		resignPreparedArtifactFixture(t, &fixture)
-		service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+		service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 		service.cfg.Execution.ResultsRootDir = "relative/invalid-results-root"
 		service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
 		service.nomadClient = newResolvedPlanNomadClient(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
@@ -2702,7 +2702,7 @@ func TestSubmitArtifactAndProfileErrorsPrecedePlacementValidation(t *testing.T) 
 	})
 	t.Run("profile", func(t *testing.T) {
 		fixture := newPreparedArtifactFixture(t).withPayload(t, policyPayload)
-		service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+		service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 		service.cfg.Execution.ResultsRootDir = "relative/invalid-results-root"
 		service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
 		service.nomadClient = newResolvedPlanNomadClient(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
@@ -2721,7 +2721,7 @@ func TestSubmitArtifactAndProfileErrorsPrecedePlacementValidation(t *testing.T) 
 
 func TestSubmitPreservesExplicitNonblankLegacySchemasWithoutReliableEnablement(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, _, _ := newWorkstreamCTestService(t, fixture)
+	service, _, _ := newAdmissionTestService(t, fixture)
 	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})

@@ -12,7 +12,7 @@ import (
 
 // Next may parse bounded sparse metadata. The namespace check must then refuse
 // the returned header without a call to the logical body reader.
-func TestA2SparseNamespaceRejectsBeforeBody(t *testing.T) {
+func TestSparseNamespaceRejectsBeforeBody(t *testing.T) {
 	for _, fixture := range testcorpus.SparseCases() {
 		t.Run(fixture.Name, func(t *testing.T) {
 			payload, err := testcorpus.Archive(fixture.Entries, nil)
@@ -47,7 +47,7 @@ func TestA2SparseNamespaceRejectsBeforeBody(t *testing.T) {
 	}
 }
 
-func TestA2OnceOnlyNamespaceNames(t *testing.T) {
+func TestOnceOnlyNamespaceNames(t *testing.T) {
 	for _, fixture := range testcorpus.OnceOnlyCases() {
 		t.Run(fixture.Name, func(t *testing.T) {
 			payload, err := testcorpus.Archive(fixture.Entries, nil)

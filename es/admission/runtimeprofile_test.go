@@ -189,7 +189,7 @@ func TestResolveExecutionRuntimeProfileReturnsControlPlaneNormalShellMetadata(t 
 		testWorkloadZoneVaultConfigDigest,
 		stagedWorkloadTrustMaterial{},
 	)
-	payload := mustMarshalWorkstreamCTestJSON(t, handoff)
+	payload := mustMarshalAdmissionTestJSON(t, handoff)
 	assertTextOmitsAll(t, payload,
 		`"private_key":`,
 		`"pem_body":`,

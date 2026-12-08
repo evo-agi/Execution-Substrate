@@ -23,7 +23,7 @@ import (
 	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
 )
 
-func TestWorkstreamAAdmissionVerifiesSignedEvidenceEnvelopeAndPackageIdentity(t *testing.T) {
+func TestAdmissionVerifiesSignedEvidenceEnvelopeAndPackageIdentity(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service := fixture.service()
 	request := fixture.prepareRequest()
@@ -63,7 +63,7 @@ func TestWorkstreamAAdmissionVerifiesSignedEvidenceEnvelopeAndPackageIdentity(t 
 	}
 }
 
-func TestWorkstreamAAdmissionUsesOnlyNarrowExecutionClaimsFromEvidence(t *testing.T) {
+func TestAdmissionUsesOnlyNarrowExecutionClaimsFromEvidence(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service := fixture.service()
 	request := fixture.prepareRequest()
@@ -71,7 +71,7 @@ func TestWorkstreamAAdmissionUsesOnlyNarrowExecutionClaimsFromEvidence(t *testin
 		"ALLOWED_MODE": "test",
 	}
 
-	evidence := signedWorkstreamAEvidence(t, fixture, func(record *evidencev1.ArtifactEvidence) {
+	evidence := signedAdmissionEvidence(t, fixture, func(record *evidencev1.ArtifactEvidence) {
 		record.Claims.Admission.Execution.Runtime.EnvironmentVariables = []string{"ALLOWED_MODE"}
 		record.Claims.Admission.Execution.Runtime.RequiredCapabilities = []string{"needs-special-device"}
 		record.Claims.Admission.Execution.Workload.TargetPlatform = "docker"
@@ -104,7 +104,7 @@ func TestWorkstreamAAdmissionUsesOnlyNarrowExecutionClaimsFromEvidence(t *testin
 	}
 }
 
-func TestWorkstreamAAdmissionTreatsPublicationAsSignedButNotESGrammar(t *testing.T) {
+func TestAdmissionTreatsPublicationAsSignedButNotESGrammar(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service := fixture.service()
 	request := fixture.prepareRequest()
@@ -116,7 +116,7 @@ func TestWorkstreamAAdmissionTreatsPublicationAsSignedButNotESGrammar(t *testing
 
 	// Every publication claim but the publisher principal leaves the
 	// prepared artifact as it was.
-	variedPublication := signedWorkstreamAEvidence(t, fixture, func(record *evidencev1.ArtifactEvidence) {
+	variedPublication := signedAdmissionEvidence(t, fixture, func(record *evidencev1.ArtifactEvidence) {
 		record.Claims.Package.Publication = evidencev1.Publication{
 			BuilderService: "alternate-ags-builder",
 			Invoker: evidencev1.Invoker{
@@ -182,7 +182,7 @@ func TestWorkstreamAAdmissionTreatsPublicationAsSignedButNotESGrammar(t *testing
 	}
 }
 
-func TestWorkstreamAAdmissionDTOsExcludePublicationARSSupportAndCPGrammar(t *testing.T) {
+func TestAdmissionDTOsExcludePublicationARSSupportAndCPGrammar(t *testing.T) {
 	fieldNames := collectJSONFieldNames(t,
 		PrepareRequest{},
 		ArtifactInvocation{},
@@ -247,7 +247,7 @@ type zzJSONName string
 // decoding matches to a guarded name must be found by that name: an embedded
 // unexported struct, an untagged field or a key in another case would
 // otherwise put a guarded name into a public DTO with every guard passing.
-func TestWorkstreamAJSONFieldNamesFollowEncodingJSON(t *testing.T) {
+func TestJSONFieldNamesFollowEncodingJSON(t *testing.T) {
 	trust := zzJSONTrust{Publication: json.RawMessage("true"), KeyID: "k"}
 	for _, test := range []struct {
 		name  string
@@ -449,7 +449,7 @@ func zzJSONGuardReports(t *testing.T, check func(testing.TB)) *zzJSONGuardRecord
 // A type with its own MarshalJSON or UnmarshalJSON writes and reads whatever
 // keys its code chooses, so the DTO guards refuse it rather than read fields
 // that encoding/json does not use for it.
-func TestWorkstreamAJSONFieldNamesRefuseOwnCodecs(t *testing.T) {
+func TestJSONFieldNamesRefuseOwnCodecs(t *testing.T) {
 	for _, test := range []struct {
 		name  string
 		value any
@@ -482,7 +482,7 @@ func TestWorkstreamAJSONFieldNamesRefuseOwnCodecs(t *testing.T) {
 		}{}, nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, custom := workstreamAJSONDecodableKeysOf(test.value)
+			_, custom := jsonDecodableKeysOf(test.value)
 			if !slices.Equal(custom, test.want) {
 				t.Fatalf("types with their own codec %q, want %q", custom, test.want)
 			}
@@ -553,7 +553,7 @@ type zzJSONNode struct {
 // The presence guards require keys that ES writes, where it writes them. The
 // paths they compare must be exactly what encoding/json writes for a value
 // whose fields all hold something.
-func TestWorkstreamAJSONKeyPathsAreWhatEncodingJSONWrites(t *testing.T) {
+func TestJSONKeyPathsAreWhatEncodingJSONWrites(t *testing.T) {
 	for _, test := range []struct {
 		name  string
 		value any
@@ -619,7 +619,7 @@ func TestWorkstreamAJSONKeyPathsAreWhatEncodingJSONWrites(t *testing.T) {
 		}{}, []string{"own"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			got := slices.Sorted(maps.Keys(workstreamAJSONWrittenKeyPaths(t, test.value)))
+			got := slices.Sorted(maps.Keys(jsonWrittenKeyPaths(t, test.value)))
 			want := slices.Sorted(slices.Values(test.want))
 			if !slices.Equal(got, want) {
 				t.Fatalf("written key paths %q, want %q", got, want)
@@ -641,7 +641,7 @@ func TestWorkstreamAJSONKeyPathsAreWhatEncodingJSONWrites(t *testing.T) {
 			Star string `json:"*"`
 		}{},
 	} {
-		refused := zzJSONGuardReports(t, func(t testing.TB) { workstreamAJSONWrittenKeyPaths(t, value) })
+		refused := zzJSONGuardReports(t, func(t testing.TB) { jsonWrittenKeyPaths(t, value) })
 		if !strings.Contains(refused.fatal, "cannot name unambiguously") {
 			t.Fatalf("key paths were built from %T's keys: %q", value, refused.fatal)
 		}
@@ -684,8 +684,8 @@ func zzJSONObjectKeys(value any) []string {
 	return keys
 }
 
-func TestWorkstreamAESImplementationDoesNotExposeAGSPublicationGrammar(t *testing.T) {
-	assertNoForbiddenWorkstreamASourceTerms(t, workstreamAESBoundaryNonTestGoFiles(t), []workstreamASourceTerm{
+func TestESImplementationDoesNotExposeAGSPublicationGrammar(t *testing.T) {
+	assertNoForbiddenPublicationSourceTerms(t, esBoundaryNonTestGoFiles(t), []publicationSourceTerm{
 		{
 			name:        "AGS-owned publication Go identifier",
 			identifiers: []string{"Publication", "publication", "Published", "published", "Publisher", "publisher", "BuilderService", "builderService", "BuildLogDigest", "PolicyDecision", "PolicyDecisions", "Invoker", "SourceURI", "SourceUri", "PublishedAt"},
@@ -694,15 +694,15 @@ func TestWorkstreamAESImplementationDoesNotExposeAGSPublicationGrammar(t *testin
 			name:            "AGS-owned publication JSON/string spelling",
 			stringSpellings: []string{"builder_service", "source_uri", "published_at", "publication", "build_log_digest", "policy_decisions", "invoker"},
 		},
-	}, allowedWorkstreamAPublicationOccurrence)
+	}, allowedPublicationOccurrence)
 }
 
 // The allow rule of the publication guard judges the identifier or literal
 // that holds a forbidden spelling, never the text of its line: a comment
 // that names an allowed identifier, or an allowed field written beside other
 // code, allows nothing.
-func TestWorkstreamAPublicationAllowRuleJudgesTheCodeNotTheLine(t *testing.T) {
-	terms := []workstreamASourceTerm{
+func TestPublicationAllowRuleJudgesTheCodeNotTheLine(t *testing.T) {
+	terms := []publicationSourceTerm{
 		{
 			name:        "AGS-owned publication Go identifier",
 			identifiers: []string{"Publication", "publication", "Published", "published", "Publisher", "publisher", "BuilderService", "builderService", "BuildLogDigest", "PolicyDecision", "PolicyDecisions", "Invoker", "SourceURI", "SourceUri", "PublishedAt"},
@@ -714,8 +714,8 @@ func TestWorkstreamAPublicationAllowRuleJudgesTheCodeNotTheLine(t *testing.T) {
 	}
 	refused := func(file, source string) []string {
 		var names []string
-		for _, occurrence := range workstreamASourceOccurrencesOf(t, file, []byte(source), terms) {
-			if !allowedWorkstreamAPublicationOccurrence(occurrence) {
+		for _, occurrence := range publicationSourceOccurrencesOf(t, file, []byte(source), terms) {
+			if !allowedPublicationOccurrence(occurrence) {
 				names = append(names, fmt.Sprintf("%d:%s", occurrence.line, occurrence.spelling))
 			}
 		}
@@ -832,8 +832,8 @@ func TestWorkstreamAPublicationAllowRuleJudgesTheCodeNotTheLine(t *testing.T) {
 	}
 }
 
-func TestWorkstreamAESBoundaryImportsExcludeARSSupportAndAGSPublicationPackages(t *testing.T) {
-	blocked := []workstreamABlockedImport{
+func TestESBoundaryImportsExcludeARSSupportAndAGSPublicationPackages(t *testing.T) {
+	blocked := []blockedPublicationImport{
 		{path: "execution-substrate/ars/index", reason: "ARS index support remains ARS-owned and must not become ES grammar"},
 		{path: "execution-substrate/ars/store", reason: "ARS storage support remains ARS-owned and must not become ES grammar"},
 		{path: "execution-substrate/ars/descriptor", reason: "ARS descriptor support remains ARS-owned and must not become ES grammar"},
@@ -842,7 +842,7 @@ func TestWorkstreamAESBoundaryImportsExcludeARSSupportAndAGSPublicationPackages(
 		{path: "execution-substrate/ags/", reason: "AGS publication packages remain AGS-owned and must not become ES grammar"},
 	}
 
-	for _, file := range workstreamAESBoundaryNonTestGoFiles(t) {
+	for _, file := range esBoundaryNonTestGoFiles(t) {
 		data, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatalf("read %s: %v", file, err)
@@ -857,7 +857,7 @@ func TestWorkstreamAESBoundaryImportsExcludeARSSupportAndAGSPublicationPackages(
 				t.Fatalf("unquote import in %s: %v", file, err)
 			}
 			for _, forbidden := range blocked {
-				if blockedWorkstreamAImportMatches(importPath, forbidden.path) {
+				if blockedPublicationImportMatches(importPath, forbidden.path) {
 					t.Fatalf("%s imports %q: %s", file, importPath, forbidden.reason)
 				}
 			}
@@ -865,8 +865,8 @@ func TestWorkstreamAESBoundaryImportsExcludeARSSupportAndAGSPublicationPackages(
 	}
 }
 
-func TestWorkstreamAESImplementationExcludesControlPlaneGrammar(t *testing.T) {
-	assertNoForbiddenWorkstreamASourceTerms(t, workstreamAESBoundaryNonTestGoFiles(t), []workstreamASourceTerm{
+func TestESImplementationExcludesControlPlaneGrammar(t *testing.T) {
+	assertNoForbiddenPublicationSourceTerms(t, esBoundaryNonTestGoFiles(t), []publicationSourceTerm{
 		{name: "CP attempt manifest grammar", identifiers: []string{"AttemptManifest"}, stringSpellings: []string{"attempt_manifest", "attempt-manifest"}},
 		{name: "CP review grammar", identifiers: []string{"Review"}, stringSpellings: []string{"review"}},
 		{name: "CP checkpoint grammar", identifiers: []string{"Checkpoint"}, stringSpellings: []string{"checkpoint"}},
@@ -880,7 +880,7 @@ func TestWorkstreamAESImplementationExcludesControlPlaneGrammar(t *testing.T) {
 	}, nil)
 }
 
-func TestWorkstreamAControlPlaneNormalShellCompatibilitySurfaceUnchanged(t *testing.T) {
+func TestControlPlaneNormalShellProfileStillResolves(t *testing.T) {
 	if runtimeProfileAnnotationKey != "execution_substrate.runtime_profile" {
 		t.Fatalf("runtime profile annotation compatibility key changed to %q", runtimeProfileAnnotationKey)
 	}
@@ -908,7 +908,7 @@ func TestWorkstreamAControlPlaneNormalShellCompatibilitySurfaceUnchanged(t *test
 	}
 }
 
-func signedWorkstreamAEvidence(t *testing.T, fixture preparedArtifactFixture, mutate func(*evidencev1.ArtifactEvidence)) evidencev1.ArtifactEvidence {
+func signedAdmissionEvidence(t *testing.T, fixture preparedArtifactFixture, mutate func(*evidencev1.ArtifactEvidence)) evidencev1.ArtifactEvidence {
 	t.Helper()
 
 	record := fixture.evidence
@@ -936,38 +936,38 @@ func discoveredArtifactWithEvidence(t *testing.T, discovery arscontract.Artifact
 	}
 }
 
-// workstreamAJSONDecodableKeys holds the object keys that encoding/json writes
+// jsonDecodableKeys holds the object keys that encoding/json writes
 // or reads for the public DTOs a guard names, as collectJSONFieldNames records
 // them. It answers one question, for the guards that keep a key out of the
 // DTOs: may decoding take this key? A guard that requires a key to stay
 // present asks assertJSONKeyPathsWritten instead, because decoding takes a key
 // in any case and from any depth, while encoding/json writes it in one case at
 // one place.
-type workstreamAJSONDecodableKeys struct {
+type jsonDecodableKeys struct {
 	keys map[string]struct{}
 }
 
 // accepts reports whether decoding into one of the DTOs may take key: some
 // field's key is key, or differs from it only in case.
-func (decodable workstreamAJSONDecodableKeys) accepts(key string) bool {
-	_, ok := decodable.keys[workstreamAJSONKeyFold(key)]
+func (decodable jsonDecodableKeys) accepts(key string) bool {
+	_, ok := decodable.keys[jsonKeyFold(key)]
 	return ok
 }
 
-func collectJSONFieldNames(t testing.TB, values ...any) workstreamAJSONDecodableKeys {
+func collectJSONFieldNames(t testing.TB, values ...any) jsonDecodableKeys {
 	t.Helper()
 
-	decodable, custom := workstreamAJSONDecodableKeysOf(values...)
+	decodable, custom := jsonDecodableKeysOf(values...)
 	if len(custom) > 0 {
 		t.Fatalf("public DTO types %q have their own MarshalJSON or UnmarshalJSON, so no guard can see which keys they write or read", custom)
 	}
 	return decodable
 }
 
-// workstreamAJSONDecodableKeysOf records the keys of values' types
+// jsonDecodableKeysOf records the keys of values' types
 // (collectJSONFieldNamesFromType), and names every type it reached that has
-// its own MarshalJSON or UnmarshalJSON (workstreamAJSONCustomCodec).
-func workstreamAJSONDecodableKeysOf(values ...any) (workstreamAJSONDecodableKeys, []string) {
+// its own MarshalJSON or UnmarshalJSON (jsonCustomCodec).
+func jsonDecodableKeysOf(values ...any) (jsonDecodableKeys, []string) {
 	names := map[string]struct{}{}
 	seen := map[reflect.Type]bool{}
 	custom := map[reflect.Type]bool{}
@@ -979,17 +979,17 @@ func workstreamAJSONDecodableKeysOf(values ...any) (workstreamAJSONDecodableKeys
 		customNames = append(customNames, typ.String())
 	}
 	slices.Sort(customNames)
-	return workstreamAJSONDecodableKeys{keys: names}, customNames
+	return jsonDecodableKeys{keys: names}, customNames
 }
 
 // collectJSONFieldNamesFromType records every object key that encoding/json
 // writes or reads for typ, and for the struct types its fields, elements and
 // map values hold. Each key is recorded as written and in the folded form in
-// which decoding matches it (workstreamAJSONKeyFold), so a guard's lower-case
+// which decoding matches it (jsonKeyFold), so a guard's lower-case
 // name finds a key that differs from it only in case.
 func collectJSONFieldNamesFromType(typ reflect.Type, names map[string]struct{}, seen, custom map[reflect.Type]bool) {
 	for {
-		if workstreamAJSONCustomCodec(typ) {
+		if jsonCustomCodec(typ) {
 			custom[typ] = true
 			return
 		}
@@ -1005,36 +1005,36 @@ func collectJSONFieldNamesFromType(typ reflect.Type, names map[string]struct{}, 
 
 	for i := 0; i < typ.NumField(); i++ {
 		field := typ.Field(i)
-		key, promoted, encoded := workstreamAJSONFieldKey(field)
+		key, promoted, encoded := jsonFieldKey(field)
 		if !encoded {
 			continue
 		}
 		if !promoted {
 			names[key] = struct{}{}
-			names[workstreamAJSONKeyFold(key)] = struct{}{}
+			names[jsonKeyFold(key)] = struct{}{}
 		}
 		collectJSONFieldNamesFromType(field.Type, names, seen, custom)
 	}
 }
 
 var (
-	workstreamAJSONMarshaler   = reflect.TypeFor[json.Marshaler]()
-	workstreamAJSONUnmarshaler = reflect.TypeFor[json.Unmarshaler]()
-	workstreamAJSONRawMessage  = reflect.TypeFor[json.RawMessage]()
+	jsonMarshaler   = reflect.TypeFor[json.Marshaler]()
+	jsonUnmarshaler = reflect.TypeFor[json.Unmarshaler]()
+	jsonRawMessage  = reflect.TypeFor[json.RawMessage]()
 )
 
-// workstreamAJSONCustomCodec reports whether typ, or a pointer to it, has its
+// jsonCustomCodec reports whether typ, or a pointer to it, has its
 // own MarshalJSON or UnmarshalJSON. encoding/json then writes and reads
 // whatever keys that code chooses, which no reading of typ's fields can see.
 // json.RawMessage is the one exception: it carries a JSON value through as
 // data and has no keys of its own.
-func workstreamAJSONCustomCodec(typ reflect.Type) bool {
-	if typ == workstreamAJSONRawMessage {
+func jsonCustomCodec(typ reflect.Type) bool {
+	if typ == jsonRawMessage {
 		return false
 	}
 	pointer := reflect.PointerTo(typ)
-	return typ.Implements(workstreamAJSONMarshaler) || pointer.Implements(workstreamAJSONMarshaler) ||
-		typ.Implements(workstreamAJSONUnmarshaler) || pointer.Implements(workstreamAJSONUnmarshaler)
+	return typ.Implements(jsonMarshaler) || pointer.Implements(jsonMarshaler) ||
+		typ.Implements(jsonUnmarshaler) || pointer.Implements(jsonUnmarshaler)
 }
 
 // assertJSONKeyPathsWritten fails, naming each missing path, unless
@@ -1049,13 +1049,13 @@ func assertJSONKeyPathsWritten(t testing.TB, root any, what string, paths ...str
 }
 
 // missingJSONKeyPaths returns the paths, of those given, that encoding/json
-// does not write for root's type (workstreamAJSONWrittenKeyPaths). Only the
+// does not write for root's type (jsonWrittenKeyPaths). Only the
 // exact key at the exact place counts: a key in another case, without its
 // tag, moved into another object or dropped by a name clash is missing.
 func missingJSONKeyPaths(t testing.TB, root any, paths ...string) []string {
 	t.Helper()
 
-	written := workstreamAJSONWrittenKeyPaths(t, root)
+	written := jsonWrittenKeyPaths(t, root)
 	var missing []string
 	for _, path := range paths {
 		if !written[path] {
@@ -1065,9 +1065,9 @@ func missingJSONKeyPaths(t testing.TB, root any, paths ...string) []string {
 	return missing
 }
 
-// workstreamAJSONWrittenKeyPaths returns every object-key path that
+// jsonWrittenKeyPaths returns every object-key path that
 // encoding/json writes for a value of root's type whose fields all hold
-// something (workstreamAFillJSONValue). json.Marshal itself decides the keys:
+// something (fillJSONValue). json.Marshal itself decides the keys:
 // tag names exactly as written, Go names for untagged fields, the fields of
 // embedded structs promoted, a field tagged "-" left out, two fields that
 // claim one name at one depth both dropped, a shallower or tagged field
@@ -1078,11 +1078,11 @@ func missingJSONKeyPaths(t testing.TB, root any, paths ...string) []string {
 // the top with ".". "[]" after a key stands for the elements of the array it
 // holds, and "*" for the one entry of a map. A key that holds ".", "[", "]"
 // or "*" would let one path name two places, so it fails the test instead.
-func workstreamAJSONWrittenKeyPaths(t testing.TB, root any) map[string]bool {
+func jsonWrittenKeyPaths(t testing.TB, root any) map[string]bool {
 	t.Helper()
 
 	value := reflect.New(reflect.TypeOf(root))
-	workstreamAFillJSONValue(value.Elem(), map[reflect.Type]bool{})
+	fillJSONValue(value.Elem(), map[reflect.Type]bool{})
 	var both map[string]bool
 	for _, written := range []any{value.Interface(), value.Elem().Interface()} {
 		encoded, err := json.Marshal(written)
@@ -1094,7 +1094,7 @@ func workstreamAJSONWrittenKeyPaths(t testing.TB, root any) map[string]bool {
 			t.Fatalf("encoding/json wrote %s for %T, which does not decode: %v", encoded, written, err)
 		}
 		paths, ambiguous := map[string]bool{}, map[string]bool{}
-		workstreamAJSONObjectKeyPaths("", decoded, paths, ambiguous)
+		jsonObjectKeyPaths("", decoded, paths, ambiguous)
 		if len(ambiguous) > 0 {
 			t.Fatalf("encoding/json writes keys %q for %T, which a key path cannot name unambiguously", slices.Sorted(maps.Keys(ambiguous)), written)
 		}
@@ -1107,7 +1107,7 @@ func workstreamAJSONWrittenKeyPaths(t testing.TB, root any) map[string]bool {
 	return both
 }
 
-// workstreamAFillJSONValue puts something into value and into everything it
+// fillJSONValue puts something into value and into everything it
 // holds, so that json.Marshal writes every key it would ever write for
 // value's type: the string "x", the number 1, true, a pointer to a filled
 // value, one filled element in a slice, filled elements in an array, one
@@ -1119,9 +1119,9 @@ func workstreamAJSONWrittenKeyPaths(t testing.TB, root any) map[string]bool {
 // unexported struct type (which reflection cannot set, and encoding/json
 // cannot decode into) stay empty: no key beneath them is written, so none can
 // be required.
-func workstreamAFillJSONValue(value reflect.Value, filling map[reflect.Type]bool) {
+func fillJSONValue(value reflect.Value, filling map[reflect.Type]bool) {
 	typ := value.Type()
-	if typ == workstreamAJSONRawMessage {
+	if typ == jsonRawMessage {
 		value.SetBytes([]byte("null"))
 		return
 	}
@@ -1131,7 +1131,7 @@ func workstreamAFillJSONValue(value reflect.Value, filling map[reflect.Type]bool
 			return
 		}
 		pointer := reflect.New(typ.Elem())
-		workstreamAFillJSONValue(pointer.Elem(), filling)
+		fillJSONValue(pointer.Elem(), filling)
 		value.Set(pointer)
 	case reflect.Struct:
 		if filling[typ] {
@@ -1145,23 +1145,23 @@ func workstreamAFillJSONValue(value reflect.Value, filling map[reflect.Type]bool
 			// whole, but its exported fields can, and encoding/json promotes
 			// them.
 			if field.CanSet() || (typ.Field(i).Anonymous && field.Kind() == reflect.Struct) {
-				workstreamAFillJSONValue(field, filling)
+				fillJSONValue(field, filling)
 			}
 		}
 	case reflect.Slice:
 		slice := reflect.MakeSlice(typ, 1, 1)
-		workstreamAFillJSONValue(slice.Index(0), filling)
+		fillJSONValue(slice.Index(0), filling)
 		value.Set(slice)
 	case reflect.Array:
 		for i := range value.Len() {
-			workstreamAFillJSONValue(value.Index(i), filling)
+			fillJSONValue(value.Index(i), filling)
 		}
 	case reflect.Map:
 		if typ.Key().Kind() != reflect.String {
 			return
 		}
 		entry := reflect.New(typ.Elem()).Elem()
-		workstreamAFillJSONValue(entry, filling)
+		fillJSONValue(entry, filling)
 		filled := reflect.MakeMapWithSize(typ, 1)
 		filled.SetMapIndex(reflect.ValueOf("").Convert(typ.Key()), entry)
 		value.Set(filled)
@@ -1178,11 +1178,11 @@ func workstreamAFillJSONValue(value reflect.Value, filling map[reflect.Type]bool
 	}
 }
 
-// workstreamAJSONObjectKeyPaths records the path of every object key in a
+// jsonObjectKeyPaths records the path of every object key in a
 // decoded JSON value, below prefix. The empty key, which only a map entry
-// from workstreamAFillJSONValue has, is named "*". A key that holds ".", "[",
+// from fillJSONValue has, is named "*". A key that holds ".", "[",
 // "]" or "*" goes into ambiguous instead of a path.
-func workstreamAJSONObjectKeyPaths(prefix string, value any, paths, ambiguous map[string]bool) {
+func jsonObjectKeyPaths(prefix string, value any, paths, ambiguous map[string]bool) {
 	switch value := value.(type) {
 	case map[string]any:
 		for key, nested := range value {
@@ -1199,22 +1199,22 @@ func workstreamAJSONObjectKeyPaths(prefix string, value any, paths, ambiguous ma
 				path = prefix + "." + segment
 			}
 			paths[path] = true
-			workstreamAJSONObjectKeyPaths(path, nested, paths, ambiguous)
+			jsonObjectKeyPaths(path, nested, paths, ambiguous)
 		}
 	case []any:
 		for _, nested := range value {
-			workstreamAJSONObjectKeyPaths(prefix+"[]", nested, paths, ambiguous)
+			jsonObjectKeyPaths(prefix+"[]", nested, paths, ambiguous)
 		}
 	}
 }
 
-// workstreamAJSONFieldKey applies encoding/json's rules (typeFields) to one
+// jsonFieldKey applies encoding/json's rules (typeFields) to one
 // struct field. A field tagged "-" is not encoded, and neither is an
 // unexported field, unless it embeds a struct. An embedded struct, or a
 // pointer to one, without a valid tag name has no key of its own: its fields
 // are promoted, even when its type is unexported. Any other field's key is
 // its valid tag name, or else its Go name.
-func workstreamAJSONFieldKey(field reflect.StructField) (key string, promoted bool, encoded bool) {
+func jsonFieldKey(field reflect.StructField) (key string, promoted bool, encoded bool) {
 	embedded := field.Type
 	if embedded.Kind() == reflect.Pointer {
 		embedded = embedded.Elem()
@@ -1231,7 +1231,7 @@ func workstreamAJSONFieldKey(field reflect.StructField) (key string, promoted bo
 		return "", false, false
 	}
 	name, _, _ := strings.Cut(tag, ",")
-	if !workstreamAValidJSONTagName(name) {
+	if !validJSONTagName(name) {
 		name = ""
 	}
 	if name == "" && field.Anonymous && embedded.Kind() == reflect.Struct {
@@ -1243,9 +1243,9 @@ func workstreamAJSONFieldKey(field reflect.StructField) (key string, promoted bo
 	return name, false, true
 }
 
-// workstreamAValidJSONTagName is encoding/json's isValidTag. A field whose tag
+// validJSONTagName is encoding/json's isValidTag. A field whose tag
 // name fails it keeps its Go name as its key.
-func workstreamAValidJSONTagName(name string) bool {
+func validJSONTagName(name string) bool {
 	if name == "" {
 		return false
 	}
@@ -1259,13 +1259,13 @@ func workstreamAValidJSONTagName(name string) bool {
 	return true
 }
 
-// workstreamAJSONKeyFold is the form in which decoding compares an object key
+// jsonKeyFold is the form in which decoding compares an object key
 // with a field's key: encoding/json matches keys without regard to case, as
 // bytes.EqualFold does, so each rune stands for its whole case-folding orbit.
 // The orbit is written as the lower case of its smallest rune, so "Review",
 // "REVIEW" and "review" all fold to "review", and "policy_decisions" spelled
 // with the long s U+017F folds to "policy_decisions".
-func workstreamAJSONKeyFold(key string) string {
+func jsonKeyFold(key string) string {
 	return strings.Map(func(r rune) rune {
 		smallest := r
 		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
@@ -1292,7 +1292,7 @@ func nonTestGoFiles(t *testing.T, root string) []string {
 	return files
 }
 
-func workstreamAESBoundaryNonTestGoFiles(t *testing.T) []string {
+func esBoundaryNonTestGoFiles(t *testing.T) []string {
 	t.Helper()
 
 	files := []string{}
@@ -1303,16 +1303,16 @@ func workstreamAESBoundaryNonTestGoFiles(t *testing.T) []string {
 	return files
 }
 
-type workstreamASourceTerm struct {
+type publicationSourceTerm struct {
 	name            string
 	identifiers     []string
 	stringSpellings []string
 }
 
-type workstreamASourceOccurrence struct {
+type publicationSourceOccurrence struct {
 	file     string
 	line     int
-	term     workstreamASourceTerm
+	term     publicationSourceTerm
 	spelling string
 	source   string
 	// node is the identifier or string literal that holds the spelling, and
@@ -1322,16 +1322,16 @@ type workstreamASourceOccurrence struct {
 	syntax *ast.File
 }
 
-type workstreamABlockedImport struct {
+type blockedPublicationImport struct {
 	path   string
 	reason string
 }
 
-func assertNoForbiddenWorkstreamASourceTerms(t *testing.T, files []string, terms []workstreamASourceTerm, allow func(workstreamASourceOccurrence) bool) {
+func assertNoForbiddenPublicationSourceTerms(t *testing.T, files []string, terms []publicationSourceTerm, allow func(publicationSourceOccurrence) bool) {
 	t.Helper()
 
 	for _, file := range files {
-		for _, occurrence := range forbiddenWorkstreamASourceOccurrences(t, file, terms) {
+		for _, occurrence := range forbiddenPublicationSourceOccurrences(t, file, terms) {
 			if allow != nil && allow(occurrence) {
 				continue
 			}
@@ -1340,20 +1340,20 @@ func assertNoForbiddenWorkstreamASourceTerms(t *testing.T, files []string, terms
 	}
 }
 
-func forbiddenWorkstreamASourceOccurrences(t *testing.T, file string, terms []workstreamASourceTerm) []workstreamASourceOccurrence {
+func forbiddenPublicationSourceOccurrences(t *testing.T, file string, terms []publicationSourceTerm) []publicationSourceOccurrence {
 	t.Helper()
 
 	data, err := os.ReadFile(file)
 	if err != nil {
 		t.Fatalf("read %s: %v", file, err)
 	}
-	return workstreamASourceOccurrencesOf(t, file, data, terms)
+	return publicationSourceOccurrencesOf(t, file, data, terms)
 }
 
-// workstreamASourceOccurrencesOf lists the occurrences of the terms in the
+// publicationSourceOccurrencesOf lists the occurrences of the terms in the
 // identifiers and string literals of one Go source, read as the file named
 // file.
-func workstreamASourceOccurrencesOf(t *testing.T, file string, data []byte, terms []workstreamASourceTerm) []workstreamASourceOccurrence {
+func publicationSourceOccurrencesOf(t *testing.T, file string, data []byte, terms []publicationSourceTerm) []publicationSourceOccurrence {
 	t.Helper()
 
 	fileSet := token.NewFileSet()
@@ -1362,7 +1362,7 @@ func workstreamASourceOccurrencesOf(t *testing.T, file string, data []byte, term
 		t.Fatalf("parse %s: %v", file, err)
 	}
 	lines := strings.Split(string(data), "\n")
-	occurrences := []workstreamASourceOccurrence{}
+	occurrences := []publicationSourceOccurrence{}
 
 	ast.Inspect(parsed, func(node ast.Node) bool {
 		switch n := node.(type) {
@@ -1370,12 +1370,12 @@ func workstreamASourceOccurrencesOf(t *testing.T, file string, data []byte, term
 			for _, term := range terms {
 				for _, spelling := range term.identifiers {
 					if strings.Contains(n.Name, spelling) {
-						occurrences = append(occurrences, workstreamASourceOccurrence{
+						occurrences = append(occurrences, publicationSourceOccurrence{
 							file:     file,
 							line:     guardPosition(fileSet, n.Pos()).Line,
 							term:     term,
 							spelling: spelling,
-							source:   workstreamASourceLine(lines, guardPosition(fileSet, n.Pos()).Line),
+							source:   publicationSourceLine(lines, guardPosition(fileSet, n.Pos()).Line),
 							node:     n,
 							syntax:   parsed,
 						})
@@ -1393,12 +1393,12 @@ func workstreamASourceOccurrencesOf(t *testing.T, file string, data []byte, term
 			for _, term := range terms {
 				for _, spelling := range term.stringSpellings {
 					if strings.Contains(value, spelling) {
-						occurrences = append(occurrences, workstreamASourceOccurrence{
+						occurrences = append(occurrences, publicationSourceOccurrence{
 							file:     file,
 							line:     guardPosition(fileSet, n.Pos()).Line,
 							term:     term,
 							spelling: spelling,
-							source:   workstreamASourceLine(lines, guardPosition(fileSet, n.Pos()).Line),
+							source:   publicationSourceLine(lines, guardPosition(fileSet, n.Pos()).Line),
 							node:     n,
 							syntax:   parsed,
 						})
@@ -1411,28 +1411,28 @@ func workstreamASourceOccurrencesOf(t *testing.T, file string, data []byte, term
 	return occurrences
 }
 
-func workstreamASourceLine(lines []string, line int) string {
+func publicationSourceLine(lines []string, line int) string {
 	if line <= 0 || line > len(lines) {
 		return ""
 	}
 	return strings.TrimSpace(lines[line-1])
 }
 
-// workstreamAAdmissionPolicyDecisionObjects are the objects of es/admission's
+// admissionPolicyDecisionObjects are the objects of es/admission's
 // policy.go that hold PolicyDecision, with their kinds: ES Admission Policy
 // Layer v0 owns AdmissionPolicyDecision as a local policy seam type and its
 // two constructors. This is not AGS claims.package.publication PolicyDecision
 // grammar.
-var workstreamAAdmissionPolicyDecisionObjects = map[string]ast.ObjKind{
+var admissionPolicyDecisionObjects = map[string]ast.ObjKind{
 	"AdmissionPolicyDecision":      ast.Typ,
 	"AllowAdmissionPolicyDecision": ast.Fun,
 	"DenyAdmissionPolicyDecision":  ast.Fun,
 }
 
-// allowedWorkstreamAPublicationOccurrence allows an occurrence by the code
+// allowedPublicationOccurrence allows an occurrence by the code
 // that holds it, never by the text of its line: a comment on the same line
 // allows nothing.
-func allowedWorkstreamAPublicationOccurrence(occurrence workstreamASourceOccurrence) bool {
+func allowedPublicationOccurrence(occurrence publicationSourceOccurrence) bool {
 	switch occurrence.spelling {
 	case "PolicyDecision":
 		// Only the top-level declarations of the seam type and its
@@ -1443,7 +1443,7 @@ func allowedWorkstreamAPublicationOccurrence(occurrence workstreamASourceOccurre
 		if !ok || occurrence.file != "policy.go" || occurrence.syntax == nil || occurrence.syntax.Scope == nil {
 			return false
 		}
-		kind, named := workstreamAAdmissionPolicyDecisionObjects[identifier.Name]
+		kind, named := admissionPolicyDecisionObjects[identifier.Name]
 		object := occurrence.syntax.Scope.Lookup(identifier.Name)
 		return named && object != nil && object.Kind == kind && identifier.Obj == object
 	case "Publication", "publication":
@@ -1452,16 +1452,16 @@ func allowedWorkstreamAPublicationOccurrence(occurrence workstreamASourceOccurre
 		// this is not AGS claims.package.publication or an ES public
 		// admission/API/app field. Only the name and the tag of that one field
 		// are allowed.
-		field := workstreamAIgnoredRuntimeTrustPublicationField(occurrence.syntax)
+		field := ignoredRuntimeTrustPublicationField(occurrence.syntax)
 		if occurrence.file == "service.go" && field != nil &&
 			(occurrence.node == field.Names[0] || occurrence.node == field.Tag) {
 			return true
 		}
-		return workstreamAWorkloadGrantPublisherRead(occurrence)
+		return workloadGrantPublisherRead(occurrence)
 	case "Invoker":
-		return workstreamAWorkloadGrantPublisherRead(occurrence)
+		return workloadGrantPublisherRead(occurrence)
 	case "Publisher", "publisher":
-		return workstreamAWorkloadGrantPublisherField(occurrence)
+		return workloadGrantPublisherField(occurrence)
 	}
 	return false
 }
@@ -1474,33 +1474,33 @@ func allowedWorkstreamAPublicationOccurrence(occurrence workstreamASourceOccurre
 // not another publication claim, not the same read elsewhere, and not a
 // publisher field of any other type.
 const (
-	workstreamAWorkloadGrantFile          = "workload_grants.go"
-	workstreamAWorkloadGrantReadFunction  = "workloadGrantEvidenceFactsFrom"
-	workstreamAWorkloadGrantFactsType     = "workloadGrantEvidenceFacts"
-	workstreamAWorkloadGrantPublisherName = "publisherPrincipal"
+	workloadGrantFile          = "workload_grants.go"
+	workloadGrantReadFunction  = "workloadGrantEvidenceFactsFrom"
+	workloadGrantFactsType     = "workloadGrantEvidenceFacts"
+	workloadGrantPublisherName = "publisherPrincipal"
 )
 
-// workstreamAWorkloadGrantPublisherRead allows Publication and Invoker only
+// workloadGrantPublisherRead allows Publication and Invoker only
 // as the selectors of the one read
 // <parameter>.Claims.Package.Publication.Invoker.Principal in the top-level
 // function workloadGrantEvidenceFactsFrom, whose only parameter is the
 // verified evidencev1.ArtifactEvidence. The root of the read is compared by
 // object, so a local or a closure parameter of the same name is another
 // value and is refused.
-func workstreamAWorkloadGrantPublisherRead(occurrence workstreamASourceOccurrence) bool {
+func workloadGrantPublisherRead(occurrence publicationSourceOccurrence) bool {
 	identifier, ok := occurrence.node.(*ast.Ident)
-	if !ok || occurrence.file != workstreamAWorkloadGrantFile || occurrence.syntax == nil ||
+	if !ok || occurrence.file != workloadGrantFile || occurrence.syntax == nil ||
 		(identifier.Name != "Publication" && identifier.Name != "Invoker") {
 		return false
 	}
-	function := workstreamATopLevelFunction(occurrence.syntax, workstreamAWorkloadGrantReadFunction)
+	function := topLevelFunctionDecl(occurrence.syntax, workloadGrantReadFunction)
 	if function == nil || function.Body == nil || len(function.Type.Params.List) != 1 ||
 		len(function.Type.Params.List[0].Names) != 1 {
 		return false
 	}
 	parameter := function.Type.Params.List[0]
 	if typeName, ok := parameter.Type.(*ast.SelectorExpr); !ok || typeName.Sel.Name != "ArtifactEvidence" ||
-		!workstreamAIsIdent(typeName.X, "evidencev1") {
+		!isIdentNamed(typeName.X, "evidencev1") {
 		return false
 	}
 	allowed := false
@@ -1534,18 +1534,18 @@ func workstreamAWorkloadGrantPublisherRead(occurrence workstreamASourceOccurrenc
 	return allowed
 }
 
-// workstreamAWorkloadGrantPublisherField allows the identifier
+// workloadGrantPublisherField allows the identifier
 // publisherPrincipal only as the field of the top-level type
 // workloadGrantEvidenceFacts, as a key in a composite literal of that type,
 // and as a selector, which can name only that field: a field of the same
 // name declared anywhere else is refused.
-func workstreamAWorkloadGrantPublisherField(occurrence workstreamASourceOccurrence) bool {
+func workloadGrantPublisherField(occurrence publicationSourceOccurrence) bool {
 	identifier, ok := occurrence.node.(*ast.Ident)
-	if !ok || occurrence.file != workstreamAWorkloadGrantFile || occurrence.syntax == nil ||
-		identifier.Name != workstreamAWorkloadGrantPublisherName {
+	if !ok || occurrence.file != workloadGrantFile || occurrence.syntax == nil ||
+		identifier.Name != workloadGrantPublisherName {
 		return false
 	}
-	ancestors := workstreamAAncestors(occurrence.syntax, identifier)
+	ancestors := astAncestors(occurrence.syntax, identifier)
 	if len(ancestors) == 0 {
 		return false
 	}
@@ -1557,7 +1557,7 @@ func workstreamAWorkloadGrantPublisherField(occurrence workstreamASourceOccurren
 			return false
 		}
 		literal, ok := ancestors[len(ancestors)-2].(*ast.CompositeLit)
-		return ok && workstreamAIsIdent(literal.Type, workstreamAWorkloadGrantFactsType)
+		return ok && isIdentNamed(literal.Type, workloadGrantFactsType)
 	case *ast.Field:
 		if len(parent.Names) != 1 || parent.Names[0] != identifier || len(ancestors) < 5 {
 			return false
@@ -1567,14 +1567,14 @@ func workstreamAWorkloadGrantPublisherField(occurrence workstreamASourceOccurren
 		typeSpec, isSpec := ancestors[len(ancestors)-4].(*ast.TypeSpec)
 		general, isDecl := ancestors[len(ancestors)-5].(*ast.GenDecl)
 		return isStruct && isSpec && isDecl && len(ancestors) == 6 && general.Tok == token.TYPE &&
-			typeSpec.Type == structType && typeSpec.Name.Name == workstreamAWorkloadGrantFactsType
+			typeSpec.Type == structType && typeSpec.Name.Name == workloadGrantFactsType
 	}
 	return false
 }
 
-// workstreamATopLevelFunction returns the top-level function, not method, of
+// topLevelFunctionDecl returns the top-level function, not method, of
 // that name, or nil.
-func workstreamATopLevelFunction(syntax *ast.File, name string) *ast.FuncDecl {
+func topLevelFunctionDecl(syntax *ast.File, name string) *ast.FuncDecl {
 	for _, declaration := range syntax.Decls {
 		if function, ok := declaration.(*ast.FuncDecl); ok && function.Recv == nil && function.Name.Name == name {
 			return function
@@ -1583,14 +1583,14 @@ func workstreamATopLevelFunction(syntax *ast.File, name string) *ast.FuncDecl {
 	return nil
 }
 
-func workstreamAIsIdent(expression ast.Expr, name string) bool {
+func isIdentNamed(expression ast.Expr, name string) bool {
 	identifier, ok := expression.(*ast.Ident)
 	return ok && identifier.Name == name
 }
 
-// workstreamAAncestors returns the nodes that enclose target in syntax,
+// astAncestors returns the nodes that enclose target in syntax,
 // outermost first, or nil when target is not in syntax.
-func workstreamAAncestors(syntax *ast.File, target ast.Node) []ast.Node {
+func astAncestors(syntax *ast.File, target ast.Node) []ast.Node {
 	var stack, found []ast.Node
 	ast.Inspect(syntax, func(node ast.Node) bool {
 		if found != nil {
@@ -1610,10 +1610,10 @@ func workstreamAAncestors(syntax *ast.File, target ast.Node) []ast.Node {
 	return found
 }
 
-// workstreamAIgnoredRuntimeTrustPublicationField finds the field
+// ignoredRuntimeTrustPublicationField finds the field
 // Publication json.RawMessage `json:"publication,omitempty"` of the struct
 // type signedRuntimeTrustResponse, or returns nil.
-func workstreamAIgnoredRuntimeTrustPublicationField(syntax *ast.File) *ast.Field {
+func ignoredRuntimeTrustPublicationField(syntax *ast.File) *ast.Field {
 	if syntax == nil {
 		return nil
 	}
@@ -1648,7 +1648,7 @@ func workstreamAIgnoredRuntimeTrustPublicationField(syntax *ast.File) *ast.Field
 	return nil
 }
 
-func blockedWorkstreamAImportMatches(importPath string, blockedPath string) bool {
+func blockedPublicationImportMatches(importPath string, blockedPath string) bool {
 	if strings.HasSuffix(blockedPath, "/") {
 		return importPath == strings.TrimSuffix(blockedPath, "/") || strings.HasPrefix(importPath, blockedPath)
 	}

@@ -195,7 +195,7 @@ func assertOperationalNoFurtherEffect(t *testing.T, f *operationalFixture, befor
 	}
 }
 
-func TestPR12RetainedAdmissionCuts(t *testing.T) {
+func TestOperationalRetainedAdmissionCuts(t *testing.T) {
 	t.Run("allowed v2 retained policy", func(t *testing.T) {
 		f := operationalSeedIntent(t)
 		f.required.Store(0)
@@ -302,7 +302,7 @@ func TestPR12RetainedAdmissionCuts(t *testing.T) {
 	})
 }
 
-func TestPR12ReceiptAdmissionIndependence(t *testing.T) {
+func TestOperationalReceiptAdmissionIndependence(t *testing.T) {
 	t.Run("accepted retired key closed stage", func(t *testing.T) {
 		f := makeOperationalFixture(t, "")
 		first := f.submit()
@@ -1546,7 +1546,7 @@ func (f admissionCountTransport) RoundTrip(r *http.Request) (*http.Response, err
 // generation is fenced and judges nothing. A later generation that allows the
 // claim completes it, so a denial before staging neither advances nor poisons
 // the claim.
-func TestPR12RetryAfterPolicyChange(t *testing.T) {
+func TestOperationalAdmissionRetryAfterPolicyChange(t *testing.T) {
 	for _, seed := range []struct {
 		name         string
 		fault        reliablesubmit.OperationalOperation
@@ -2589,10 +2589,10 @@ func TestOperationalAdmissionOutcomeMapping(t *testing.T) {
 		}},
 		// Integrity: the stored original does not fit the domain reading it.
 		{"existing original read through another epoch", integrity, func(t *testing.T, f *operationalFixture) arranged {
-			return arranged{f.service, redTeamRealmDomain(t, f, func(r *operationalRealm) { r.epoch++ })}
+			return arranged{f.service, changedRealmDomain(t, f, func(r *operationalRealm) { r.epoch++ })}
 		}},
 		{"existing original read through another installation", integrity, func(t *testing.T, f *operationalFixture) arranged {
-			return arranged{f.service, redTeamRealmDomain(t, f, func(r *operationalRealm) { r.installation[7] ^= 0x40 })}
+			return arranged{f.service, changedRealmDomain(t, f, func(r *operationalRealm) { r.installation[7] ^= 0x40 })}
 		}},
 	}
 	for _, seed := range []struct {
@@ -2886,7 +2886,7 @@ func TestOperationalAdmissionViewIsBoundToTheDomainRealm(t *testing.T) {
 				reads.Add(1)
 				return base.RoundTrip(r)
 			})
-			other := redTeamRealmDomain(t, f, change)
+			other := changedRealmDomain(t, f, change)
 			f.confirm()
 			row := operationalAdmissionRowAt(t, f)
 			out := f.service.handoffOperational(ctx, other, other.caller, f.raw)

@@ -916,7 +916,7 @@ func TestSupportedLocalExecutionRootBothCallersReachProfileCheck(t *testing.T) {
 printf 'docker %s\n' "$*" >> "$ROOT_EVENTS"
 case "$1 $2" in
   "info "|"image inspect") exit 0 ;;
-  "run --rm") printf 'slice0-host-loopback-ok\n'; exit 0 ;;
+  "run --rm") printf 'bringup-host-loopback-ok\n'; exit 0 ;;
 esac
 exit 97
 `,

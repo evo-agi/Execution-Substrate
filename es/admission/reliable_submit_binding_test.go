@@ -27,8 +27,8 @@ func reliableBindingResolvedFixture(t *testing.T) (resolvedExecution, reliableBi
 	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
-	a2BindSignedPayload(t, &fixture, payload)
-	service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+	bindSignedPayload(t, &fixture, payload)
+	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, payload, nil))
 	service.nomadClient = newResolvedPlanNomadClient(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Fatal("private binding resolution must not register a job")
@@ -184,8 +184,8 @@ func TestReliableSubmitBindingEquivalentSparseAndExplicitInputs(t *testing.T) {
 	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
-	a2BindSignedPayload(t, &fixture, payload)
-	service, _, _ := newWorkstreamCTestService(t, fixture)
+	bindSignedPayload(t, &fixture, payload)
+	service, _, _ := newAdmissionTestService(t, fixture)
 	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, payload, nil))
 	service.nomadClient = newResolvedPlanNomadClient(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Fatal("resolver registered a job")
@@ -294,8 +294,8 @@ func TestReliableSubmitBindingEmptyUnresolvedAndApplicability(t *testing.T) {
 	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
-	a2BindSignedPayload(t, &fixture, payload)
-	service, _, _ := newWorkstreamCTestService(t, fixture)
+	bindSignedPayload(t, &fixture, payload)
+	service, _, _ := newAdmissionTestService(t, fixture)
 	service.cfg.Execution.RuntimeProfiles = controlPlaneNormalShellProfileExecutionConfig().RuntimeProfiles
 	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, payload, nil))
 	service.nomadClient = newResolvedPlanNomadClient(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
@@ -495,7 +495,7 @@ func TestReliableSubmitBindingRejectsMismatchedSignedMountArtifact(t *testing.T)
 	payloadP := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
-	a2BindSignedPayload(t, &fixtureA, payloadP)
+	bindSignedPayload(t, &fixtureA, payloadP)
 	fixtureB := fixtureA
 	identityB, err := evidencev1.NewArtifactIdentity(digestBytes(payloadP), "static-script", labeledDigest("cc"), fixtureA.evidence.Claims.Package.Identity.PublisherPrincipal)
 	if err != nil {
@@ -528,7 +528,7 @@ func TestReliableSubmitBindingRejectsMismatchedSignedMountArtifact(t *testing.T)
 		{"A A Q byte mismatch", fixtureA, mismatchedBytes, true, true, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixtureA)
+			service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixtureA)
 			request := fixtureA.prepareRequest()
 			request.Invocation.Mounts = []RuntimeMount{{
 				Source:     MountSource{ArtifactDigest: fixtureA.discovery.Artifact.ArtifactDigest},

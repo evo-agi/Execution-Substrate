@@ -299,7 +299,7 @@ func TestProducerContractRuntimeProfileMatrixStaysBoundedAndNonSecret(t *testing
 	assertRuntimeProfileStatus(t, profiles, runtimeProfileDefaultStaticScript, "enabled")
 	assertRuntimeProfileStatus(t, profiles, runtimeProfileControlPlaneNormalShell, "enabled")
 
-	payload := mustMarshalWorkstreamCTestJSON(t, declaration)
+	payload := mustMarshalAdmissionTestJSON(t, declaration)
 	assertTextOmitsAll(t, payload,
 		"execution-substrate/control-plane-normal-shell:supported-local",
 		"/usr/local/bin/codex",
@@ -326,7 +326,7 @@ func TestProducerContractDeclarationDoesNotExposeSecretPayloadOrPathMaterial(t *
 	cfg.Execution.RuntimeProfiles.ControlPlaneNormalShell.CredentialVaultSecretPath = "proof-secrets/data/codex-runtime-profile"
 	cfg.Execution.RuntimeProfiles.ControlPlaneNormalShell.CredentialVaultSecretField = "api_key"
 
-	payload := mustMarshalWorkstreamCTestJSON(t, producerContractDeclaration(cfg))
+	payload := mustMarshalAdmissionTestJSON(t, producerContractDeclaration(cfg))
 	assertTextOmitsAll(t, payload,
 		"proof-secrets/data/codex-runtime-profile",
 		"api_key",

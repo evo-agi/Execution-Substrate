@@ -324,7 +324,7 @@ func requireSyntheticArchiveFunction(pkg *typedProductionPackage, name string) t
 	return pkg.pkg.Scope().Lookup(name)
 }
 
-func TestTrancheB1FiniteSemanticShapeGuardrails(t *testing.T) {
+func TestFiniteSemanticShapeGuardrails(t *testing.T) {
 	sources := map[string]string{
 		"authorityhandoff.go":             mustReadAdmissionSource(t, "authorityhandoff.go"),
 		"executionpackage.go":             mustReadAdmissionSource(t, "executionpackage.go"),
@@ -335,16 +335,16 @@ func TestTrancheB1FiniteSemanticShapeGuardrails(t *testing.T) {
 		"resolved_execution_plan_test.go": mustReadAdmissionSource(t, "resolved_execution_plan_test.go"),
 		"submit_test.go":                  mustReadAdmissionSource(t, "submit_test.go"),
 	}
-	if err := validateTrancheB1StructInventories(sources); err != nil {
+	if err := validatePlanStructInventories(sources); err != nil {
 		t.Fatal(err)
 	}
-	if err := validateTrancheB1BoundedSourceInventories(sources); err != nil {
+	if err := validatePlanBoundedSourceInventories(sources); err != nil {
 		t.Fatal(err)
 	}
-	if err := validateTrancheB1LiteralGoldenSource(sources["resolved_execution_plan_test.go"], sources["submit_test.go"]); err != nil {
+	if err := validatePlanLiteralGoldenSource(sources["resolved_execution_plan_test.go"], sources["submit_test.go"]); err != nil {
 		t.Fatal(err)
 	}
-	if err := validateTrancheB1PayloadProjectionSources(sources); err != nil {
+	if err := validatePlanPayloadProjectionSources(sources); err != nil {
 		t.Fatal(err)
 	}
 
@@ -383,16 +383,16 @@ func TestTrancheB1FiniteSemanticShapeGuardrails(t *testing.T) {
 	}
 	for _, view := range views {
 		pkg := requireTypedProductionPackage(t, view.packages, "execution-substrate/es/admission")
-		if err := validateTrancheB1SemanticProducerFreeze(pkg); err != nil {
+		if err := validatePlanSemanticProducerFreeze(pkg); err != nil {
 			t.Fatalf("%s: %v", view.target, err)
 		}
-		if err := validateTrancheB1PostFreezeClosure(pkg, trancheB1ExpectedPostFreezeInventory(view.target)); err != nil {
+		if err := validatePlanPostFreezeClosure(pkg, planExpectedPostFreezeInventory(view.target)); err != nil {
 			t.Fatalf("%s: %v", view.target, err)
 		}
 	}
 }
 
-func TestTrancheB1FiniteSemanticShapeGuardrailsRejectMutants(t *testing.T) {
+func TestFiniteSemanticShapeGuardrailsRejectMutants(t *testing.T) {
 	baseSources := map[string]string{
 		"authorityhandoff.go":             mustReadAdmissionSource(t, "authorityhandoff.go"),
 		"executionpackage.go":             mustReadAdmissionSource(t, "executionpackage.go"),
@@ -417,35 +417,35 @@ func TestTrancheB1FiniteSemanticShapeGuardrailsRejectMutants(t *testing.T) {
 	}{
 		{
 			name:     "verified mount artifact provenance removed",
-			validate: validateTrancheB1StructInventories,
+			validate: validatePlanStructInventories,
 			mutate: func(sources map[string]string) {
 				sources["resolved_execution_plan.go"] = strings.Replace(sources["resolved_execution_plan.go"], "verifiedArtifactDigest", "lostVerifiedArtifactDigest", 1)
 			},
 		},
 		{
 			name:     "host owner in semantic plan",
-			validate: validateTrancheB1StructInventories,
+			validate: validatePlanStructInventories,
 			mutate: func(sources map[string]string) {
 				sources["resolved_execution_plan.go"] = strings.Replace(sources["resolved_execution_plan.go"], "type resolvedExecutionPlan struct {\n\tprivateExecutionValue", "type resolvedExecutionPlan struct {\n\tprivateExecutionValue\n\towner executionPlatformStateOwner", 1)
 			},
 		},
 		{
 			name:     "duplicate supervisor grammar",
-			validate: validateTrancheB1BoundedSourceInventories,
+			validate: validatePlanBoundedSourceInventories,
 			mutate: func(sources map[string]string) {
 				sources["executionpackage.go"] += "\nfunc duplicateCommandGrammar() []string { return []string{\"supervisor\", \"--payload-archive\", \"--work-dir\", \"--result-dir\", \"--entrypoint\", \"--timeout-seconds\", \"--\"} }\n"
 			},
 		},
 		{
 			name:     "payload sourced from artifact identity",
-			validate: validateTrancheB1BoundedSourceInventories,
+			validate: validatePlanBoundedSourceInventories,
 			mutate: func(sources map[string]string) {
 				sources["resolved_execution_plan.go"] = strings.Replace(sources["resolved_execution_plan.go"], "payloadDigest:           prepared.artifact.payloadDigest", "payloadDigest:           prepared.admittedRequest.Invocation.ArtifactDigest", 1)
 			},
 		},
 		{
 			name:     "caller mode mutation before owned snapshot",
-			validate: validateTrancheB1BoundedSourceInventories,
+			validate: validatePlanBoundedSourceInventories,
 			mutate: func(sources map[string]string) {
 				sources["service.go"] = strings.Replace(sources["service.go"], "func (s *Service) prepareAdmission(ctx context.Context, req PrepareRequest, intent admissionIntent) (preparedAdmission, *Error) {\n\treq = snapshotAdmissionRequest(req)", "func (s *Service) prepareAdmission(ctx context.Context, req PrepareRequest, intent admissionIntent) (preparedAdmission, *Error) {\n\treq.Mode = ExecutionModeAsync\n\treq = snapshotAdmissionRequest(req)", 1)
 			},
@@ -453,16 +453,16 @@ func TestTrancheB1FiniteSemanticShapeGuardrailsRejectMutants(t *testing.T) {
 		{
 			name: "production-derived golden expected value",
 			validate: func(sources map[string]string) error {
-				return validateTrancheB1LiteralGoldenSource(sources["resolved_execution_plan_test.go"], sources["submit_test.go"])
+				return validatePlanLiteralGoldenSource(sources["resolved_execution_plan_test.go"], sources["submit_test.go"])
 			},
 			mutate: func(sources map[string]string) {
-				sources["resolved_execution_plan_test.go"] = strings.Replace(sources["resolved_execution_plan_test.go"], "json.Unmarshal([]byte(trancheB1DefaultNomadJobGolden), &expectedJob)", "json.Unmarshal(submittedBody, &expectedJob)", 1)
+				sources["resolved_execution_plan_test.go"] = strings.Replace(sources["resolved_execution_plan_test.go"], "json.Unmarshal([]byte(planDefaultNomadJobGolden), &expectedJob)", "json.Unmarshal(submittedBody, &expectedJob)", 1)
 			},
 		},
 		{
 			name: "direct payload metadata",
 			validate: func(sources map[string]string) error {
-				return validateTrancheB1PayloadProjectionSources(sources)
+				return validatePlanPayloadProjectionSources(sources)
 			},
 			mutate: func(sources map[string]string) {
 				sources["authorityhandoff.go"] = strings.Replace(sources["authorityhandoff.go"], "\t\texecutionAuthorityMetadataSchemaKey:                  executionAuthorityMetadataSchemaVersion,", "\t\t\"payload_digest\": \"private\",\n\t\texecutionAuthorityMetadataSchemaKey:                  executionAuthorityMetadataSchemaVersion,", 1)
@@ -470,7 +470,7 @@ func TestTrancheB1FiniteSemanticShapeGuardrailsRejectMutants(t *testing.T) {
 		},
 		{
 			name:     "payload digest in environment",
-			validate: validateTrancheB1BoundedSourceInventories,
+			validate: validatePlanBoundedSourceInventories,
 			mutate: func(sources map[string]string) {
 				sources["resolved_execution_plan.go"] = strings.Replace(sources["resolved_execution_plan.go"], "\tenvironment[\"EXEC_RUN_ID\"] = locator.RunID", "\tenvironment[\"EXEC_RUN_ID\"] = locator.RunID\n\tenvironment[\"PRIVATE\"] = plan.payloadDigest", 1)
 			},
@@ -478,7 +478,7 @@ func TestTrancheB1FiniteSemanticShapeGuardrailsRejectMutants(t *testing.T) {
 		{
 			name: "payload digest in authority handoff",
 			validate: func(sources map[string]string) error {
-				return validateTrancheB1PayloadProjectionSources(sources)
+				return validatePlanPayloadProjectionSources(sources)
 			},
 			mutate: func(sources map[string]string) {
 				sources["authorityhandoff.go"] = strings.Replace(sources["authorityhandoff.go"], "\treturn result\n}\n\nfunc buildExecutionAuthorityHandoff", "\tresult.Evidence.Source = \"payload_digest:\" + projection.runtimeProfileName\n\treturn result\n}\n\nfunc buildExecutionAuthorityHandoff", 1)
@@ -487,7 +487,7 @@ func TestTrancheB1FiniteSemanticShapeGuardrailsRejectMutants(t *testing.T) {
 		{
 			name: "payload digest in public receipt",
 			validate: func(sources map[string]string) error {
-				return validateTrancheB1PayloadProjectionSources(sources)
+				return validatePlanPayloadProjectionSources(sources)
 			},
 			mutate: func(sources map[string]string) {
 				sources["types.go"] = strings.Replace(sources["types.go"], "type SubmitResult struct {", "type SubmitResult struct {\n\tPayloadDigest string `json:\"payload_digest\"`", 1)
@@ -496,7 +496,7 @@ func TestTrancheB1FiniteSemanticShapeGuardrailsRejectMutants(t *testing.T) {
 		{
 			name: "golden expected value returned by helper",
 			validate: func(sources map[string]string) error {
-				return validateTrancheB1LiteralGoldenSource(sources["resolved_execution_plan_test.go"], sources["submit_test.go"])
+				return validatePlanLiteralGoldenSource(sources["resolved_execution_plan_test.go"], sources["submit_test.go"])
 			},
 			mutate: func(sources map[string]string) {
 				sources["resolved_execution_plan_test.go"] = strings.Replace(sources["resolved_execution_plan_test.go"], "\tstagingInfo, statErr := os.Stat(stagingRoot)", "\texpectedJob = mutationExpectedTree(actualJob)\n\tstagingInfo, statErr := os.Stat(stagingRoot)", 1)
@@ -505,7 +505,7 @@ func TestTrancheB1FiniteSemanticShapeGuardrailsRejectMutants(t *testing.T) {
 		{
 			name: "golden expected subtree imported by helper",
 			validate: func(sources map[string]string) error {
-				return validateTrancheB1LiteralGoldenSource(sources["resolved_execution_plan_test.go"], sources["submit_test.go"])
+				return validatePlanLiteralGoldenSource(sources["resolved_execution_plan_test.go"], sources["submit_test.go"])
 			},
 			mutate: func(sources map[string]string) {
 				sources["resolved_execution_plan_test.go"] = strings.Replace(sources["resolved_execution_plan_test.go"], "\tstagingInfo, statErr := os.Stat(stagingRoot)", "\texpectedJob.(map[string]any)[\"Job\"] = mutationExpectedSubtree()\n\tstagingInfo, statErr := os.Stat(stagingRoot)", 1)
@@ -514,10 +514,10 @@ func TestTrancheB1FiniteSemanticShapeGuardrailsRejectMutants(t *testing.T) {
 		{
 			name: "golden expected literal composed from production constant",
 			validate: func(sources map[string]string) error {
-				return validateTrancheB1LiteralGoldenSource(sources["resolved_execution_plan_test.go"], sources["submit_test.go"])
+				return validatePlanLiteralGoldenSource(sources["resolved_execution_plan_test.go"], sources["submit_test.go"])
 			},
 			mutate: func(sources map[string]string) {
-				sources["resolved_execution_plan_test.go"] = strings.Replace(sources["resolved_execution_plan_test.go"], "const trancheB1DefaultNomadJobGolden = `", "const trancheB1DefaultNomadJobGolden = executionRuntimeSupportPath + `", 1)
+				sources["resolved_execution_plan_test.go"] = strings.Replace(sources["resolved_execution_plan_test.go"], "const planDefaultNomadJobGolden = `", "const planDefaultNomadJobGolden = executionRuntimeSupportPath + `", 1)
 			},
 		},
 	}
@@ -583,7 +583,7 @@ func (custody *stagingCustody) writeFileWithHookAndParentMode() {
 }
 `
 	baselineHookPackage := typeCheckSyntheticProductionPackage(t, hookFile, hookBaseline)
-	if _, err := validateTrancheB1ReviewedChildRegistrationHook(baselineHookPackage); err != nil {
+	if _, err := validatePlanReviewedChildRegistrationHook(baselineHookPackage); err != nil {
 		t.Fatalf("reviewed nil-hook baseline failed: %v", err)
 	}
 	for _, mutation := range []struct {
@@ -601,7 +601,7 @@ func (custody *stagingCustody) writeFileWithHookAndParentMode() {
 				t.Fatal("hook mutation anchor absent")
 			}
 			pkg := typeCheckSyntheticProductionPackage(t, hookFile, mutant)
-			if _, err := validateTrancheB1ReviewedChildRegistrationHook(pkg); err == nil {
+			if _, err := validatePlanReviewedChildRegistrationHook(pkg); err == nil {
 				t.Fatal("child-registration hook mutation escaped exact object/site guard")
 			}
 		})
@@ -623,20 +623,20 @@ func (executionPackageLayout) runtimeMountSpecs() {}
 func cleanHelper() {}
 `
 	globalBaseline := typeCheckSyntheticProductionPackage(t, "submit.go", globalClosureBaseline)
-	if _, err := trancheB1BuildPostFreezeClosure(globalBaseline); err != nil {
+	if _, err := planBuildPostFreezeClosure(globalBaseline); err != nil {
 		t.Fatalf("package-global closure baseline failed: %v", err)
 	}
 	t.Run("another mutable package-global even with ForTest suffix", func(t *testing.T) {
 		mutant := strings.Replace(globalClosureBaseline, "func cleanHelper() {}", "var otherMutableForTest func()\nfunc cleanHelper() { if otherMutableForTest != nil { otherMutableForTest() } }", 1)
 		pkg := typeCheckSyntheticProductionPackage(t, "submit.go", mutant)
-		_, err := trancheB1BuildPostFreezeClosure(pkg)
+		_, err := planBuildPostFreezeClosure(pkg)
 		if err == nil || !strings.Contains(err.Error(), "mutable package-global otherMutableForTest") {
 			t.Fatalf("unreviewed mutable global escaped exact closure guard: %v", err)
 		}
 	})
 }
 
-func TestTrancheB1FiniteAssuranceRepairCriticalReferenceMultiplicity(t *testing.T) {
+func TestPlanGuardCriticalReferenceMultiplicity(t *testing.T) {
 	const source = `package admission
 func criticalConstructor() {}
 func use() {
@@ -663,7 +663,7 @@ func use() {
 	}
 }
 
-func TestTrancheB1SemanticProducerFreezeRejectsMutants(t *testing.T) {
+func TestSemanticProducerFreezeRejectsMutants(t *testing.T) {
 	const base = `package admission
 type ExecutionMode string
 type Service struct{}
@@ -684,8 +684,8 @@ func (s *Service) resolveExecutionForSubmit() {
 }
 `
 	const fileName = "es/admission/resolved_execution_plan.go"
-	want := trancheB1SemanticFreezeExpectation{
-		want: trancheB1SemanticFreezeInventory{
+	want := planSemanticFreezeExpectation{
+		want: planSemanticFreezeInventory{
 			factsComposite: []string{fileName + ":Service.resolveExecutionForSubmit"},
 			planComposite:  []string{fileName + ":newResolvedExecutionPlan"},
 			planCalls:      []string{fileName + ":Service.resolveExecutionForSubmit"},
@@ -698,7 +698,7 @@ func (s *Service) resolveExecutionForSubmit() {
 		hydrationWrites: 0,
 	}
 	baseline := typeCheckSyntheticProductionPackage(t, fileName, base)
-	if err := validateTrancheB1SemanticProducerFreeze(baseline, want); err != nil {
+	if err := validatePlanSemanticProducerFreeze(baseline, want); err != nil {
 		t.Fatalf("synthetic semantic-producer baseline failed: %v", err)
 	}
 	for _, test := range []struct {
@@ -715,7 +715,7 @@ func (s *Service) resolveExecutionForSubmit() {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			pkg := typeCheckSyntheticProductionPackage(t, fileName, test.mutant)
-			if err := validateTrancheB1SemanticProducerFreeze(pkg, want); err == nil || !strings.Contains(err.Error(), test.wantErr) {
+			if err := validatePlanSemanticProducerFreeze(pkg, want); err == nil || !strings.Contains(err.Error(), test.wantErr) {
 				t.Fatalf("semantic producer/freeze mutant did not fail for %s: %v", test.wantErr, err)
 			}
 		})
@@ -729,7 +729,7 @@ func (s *Service) resolveExecutionForSubmit() {
 	})
 }
 
-func TestTrancheB1FiniteAssuranceRepairSemanticAggregateMutations(t *testing.T) {
+func TestPlanGuardSemanticAggregateMutations(t *testing.T) {
 	const fileName = "es/admission/resolved_execution_plan.go"
 	const base = `package admission
 type resolvedMountPlan struct { readOnly bool }
@@ -769,8 +769,8 @@ func (s *Service) resolveExecutionForSubmit() {
 	_ = plan
 }
 `
-	want := trancheB1SemanticFreezeExpectation{
-		want: trancheB1SemanticFreezeInventory{
+	want := planSemanticFreezeExpectation{
+		want: planSemanticFreezeInventory{
 			factsComposite: []string{fileName + ":Service.resolveExecutionForSubmit"},
 			planComposite:  []string{fileName + ":newResolvedExecutionPlan"},
 			planCalls:      []string{fileName + ":Service.resolveExecutionForSubmit"},
@@ -783,7 +783,7 @@ func (s *Service) resolveExecutionForSubmit() {
 		hydrationWrites: 0,
 	}
 	baseline := typeCheckSyntheticProductionPackage(t, fileName, base)
-	if err := validateTrancheB1SemanticProducerFreeze(baseline, want); err != nil {
+	if err := validatePlanSemanticProducerFreeze(baseline, want); err != nil {
 		t.Fatalf("defensive-copy semantic constructor baseline failed: %v", err)
 	}
 	mutateAtFreeze := func(fragment string) string {
@@ -814,7 +814,7 @@ func (s *Service) resolveExecutionForSubmit() {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			pkg := typeCheckSyntheticProductionPackage(t, fileName, test.mutant)
-			if err := validateTrancheB1SemanticProducerFreeze(pkg, want); err == nil || !strings.Contains(err.Error(), test.wantErr) {
+			if err := validatePlanSemanticProducerFreeze(pkg, want); err == nil || !strings.Contains(err.Error(), test.wantErr) {
 				t.Fatalf("semantic mutant did not fail for %s: %v", test.wantErr, err)
 			}
 		})
@@ -833,13 +833,13 @@ func localAggregateWrites() {
 }
 `
 		pkg := typeCheckSyntheticProductionPackage(t, fileName, positive)
-		if err := validateTrancheB1SemanticProducerFreeze(pkg, want); err != nil {
+		if err := validatePlanSemanticProducerFreeze(pkg, want); err != nil {
 			t.Fatalf("unrelated local aggregate write rejected: %v", err)
 		}
 	})
 }
 
-func TestTrancheB1ValidationOwnershipRejectsSecondCallers(t *testing.T) {
+func TestValidationOwnershipRejectsSecondCallers(t *testing.T) {
 	const fileName = "es/admission/service.go"
 	const base = `package admission
 type PrepareRequest struct{}
@@ -868,7 +868,7 @@ func (s *Service) Submit() {}
 	}
 }
 
-func TestTrancheB1PostFreezeClosureRejectsHelperIndirectionMutants(t *testing.T) {
+func TestPostFreezeClosureRejectsHelperIndirectionMutants(t *testing.T) {
 	base := `package admission
 type Config struct { Datacenter string; StagingRoot string }
 type PrepareRequest struct { Root string }
@@ -888,7 +888,7 @@ func (executionPackageLayout) runtimeMountSpecs() {}
 func cleanHelper() {}
 `
 	baselinePackage := typeCheckSyntheticProductionPackage(t, "submit.go", base)
-	baseline, err := trancheB1BuildPostFreezeClosure(baselinePackage)
+	baseline, err := planBuildPostFreezeClosure(baselinePackage)
 	if err != nil {
 		t.Fatalf("synthetic post-freeze baseline failed: %v", err)
 	}
@@ -917,7 +917,7 @@ func directHelper() {}`, "directHelper", true},
 		t.Run(test.name, func(t *testing.T) {
 			mutant := strings.Replace(base, "func cleanHelper() {}", test.replacement, 1)
 			pkg := typeCheckSyntheticProductionPackage(t, "submit.go", mutant)
-			got, buildErr := trancheB1BuildPostFreezeClosure(pkg)
+			got, buildErr := planBuildPostFreezeClosure(pkg)
 			if test.dynamic {
 				if buildErr != nil {
 					t.Fatalf("function-value mutant returned unrelated error: %v", buildErr)
@@ -934,7 +934,7 @@ func directHelper() {}`, "directHelper", true},
 	}
 }
 
-func TestTrancheB1PostFreezeStructuredResponseInventoryReconciliation(t *testing.T) {
+func TestPostFreezeStructuredResponseInventoryReconciliation(t *testing.T) {
 	const base = `package admission
 import (
 	"bytes"
@@ -980,11 +980,11 @@ func decodeCompatibleJSONDocument(reader io.Reader, target any) error {
 }
 `
 	baselinePackage := typeCheckSyntheticProductionPackage(t, "submit.go", base)
-	baseline, err := trancheB1BuildPostFreezeClosure(baselinePackage)
+	baseline, err := planBuildPostFreezeClosure(baselinePackage)
 	if err != nil {
 		t.Fatalf("synthetic B2 response topology baseline failed: %v", err)
 	}
-	wantStructured := trancheB1InventoryOccurrences(`
+	wantStructured := planInventoryOccurrences(`
 submit.go:decodeBoundedCompatibleJSONDocumentResponse->bytes:bytes.NewReader 1
 submit.go:decodeBoundedCompatibleJSONDocumentResponse->synthetic/admission.decodeCompatibleJSONDocument 1
 submit.go:decodeBoundedCompatibleJSONDocumentResponse->synthetic/admission.readBoundedResponseBody 1
@@ -1027,14 +1027,14 @@ submit.go:readBoundedResponseBody->io:io.ReadAll 1
 				t.Fatal("structured-response mutation anchor was absent")
 			}
 			mutantPackage := typeCheckSyntheticProductionPackage(t, "submit.go", mutantSource)
-			if err := validateTrancheB1PostFreezeClosure(mutantPackage, baseline); err == nil {
+			if err := validatePlanPostFreezeClosure(mutantPackage, baseline); err == nil {
 				t.Fatal("unreviewed structured-response topology change escaped exact B1 accounting")
 			}
 		})
 	}
 }
 
-func TestTrancheB1FiniteAssuranceRepairRetainedNomadDatacenter(t *testing.T) {
+func TestPlanGuardRetainedNomadDatacenter(t *testing.T) {
 	const base = `package admission
 import "net/http"
 type nomadClient struct { datacenter string; client *http.Client }
@@ -1063,11 +1063,11 @@ func (executionPackageLayout) runtimeMountSpecs() {}
 func (c *nomadClient) submitJob(job *nomadJob) { c.client.CloseIdleConnections(); _ = job }
 `
 	baselinePackage := typeCheckSyntheticProductionPackage(t, "submit.go", base)
-	baseline, err := trancheB1BuildPostFreezeClosure(baselinePackage)
+	baseline, err := planBuildPostFreezeClosure(baselinePackage)
 	if err != nil {
 		t.Fatalf("typed provider/Nomad transport baseline failed: %v", err)
 	}
-	if err := validateTrancheB1PostFreezeClosure(baselinePackage, baseline); err != nil {
+	if err := validatePlanPostFreezeClosure(baselinePackage, baseline); err != nil {
 		t.Fatalf("typed provider/Nomad transport inventory was not stable: %v", err)
 	}
 
@@ -1110,12 +1110,12 @@ func (c *nomadClient) submitJob(job *nomadJob) { c.client.CloseIdleConnections()
 		t.Run(test.name, func(t *testing.T) {
 			pkg := typeCheckSyntheticProductionPackage(t, "submit.go", test.mutant)
 			if test.inventoryFailure {
-				if err := validateTrancheB1PostFreezeClosure(pkg, baseline); err == nil {
+				if err := validatePlanPostFreezeClosure(pkg, baseline); err == nil {
 					t.Fatal("function-valued retained datacenter mutation escaped the exact dynamic inventory")
 				}
 				return
 			}
-			_, buildErr := trancheB1BuildPostFreezeClosure(pkg)
+			_, buildErr := planBuildPostFreezeClosure(pkg)
 			if buildErr == nil || !strings.Contains(buildErr.Error(), "reads forbidden retained nomadClient.datacenter") {
 				t.Fatalf("retained datacenter mutation error = %v, want exact object-identity read failure", buildErr)
 			}
@@ -1127,13 +1127,13 @@ func (c *nomadClient) submitJob(job *nomadJob) { c.client.CloseIdleConnections()
 func (c *nomadClient) lifecycleDatacenterOutsideSubmitProjection() string { return c.datacenter }
 `
 		pkg := typeCheckSyntheticProductionPackage(t, "submit.go", positive)
-		if _, err := trancheB1BuildPostFreezeClosure(pkg); err != nil {
+		if _, err := planBuildPostFreezeClosure(pkg); err != nil {
 			t.Fatalf("unreachable lifecycle use was accidentally frozen: %v", err)
 		}
 	})
 }
 
-func validateTrancheB1StructInventories(sources map[string]string) error {
+func validatePlanStructInventories(sources map[string]string) error {
 	want := map[string][]string{
 		"resolvedRuntimeCommand": {
 			"privateExecutionValue", "executable:string", "arguments:[]string",
@@ -1192,7 +1192,7 @@ func validateTrancheB1StructInventories(sources map[string]string) error {
 				}
 				fields := make([]string, 0, len(structure.Fields.List))
 				for _, field := range structure.Fields.List {
-					fieldType := trancheB1ASTTypeName(field.Type)
+					fieldType := planASTTypeName(field.Type)
 					if len(field.Names) == 0 {
 						fields = append(fields, fieldType)
 						continue
@@ -1214,24 +1214,24 @@ func validateTrancheB1StructInventories(sources map[string]string) error {
 	return nil
 }
 
-func trancheB1ASTTypeName(expression ast.Expr) string {
+func planASTTypeName(expression ast.Expr) string {
 	switch typed := expression.(type) {
 	case *ast.Ident:
 		return typed.Name
 	case *ast.StarExpr:
-		return "*" + trancheB1ASTTypeName(typed.X)
+		return "*" + planASTTypeName(typed.X)
 	case *ast.ArrayType:
-		return "[]" + trancheB1ASTTypeName(typed.Elt)
+		return "[]" + planASTTypeName(typed.Elt)
 	case *ast.MapType:
-		return "map[" + trancheB1ASTTypeName(typed.Key) + "]" + trancheB1ASTTypeName(typed.Value)
+		return "map[" + planASTTypeName(typed.Key) + "]" + planASTTypeName(typed.Value)
 	case *ast.SelectorExpr:
-		return trancheB1ASTTypeName(typed.X) + "." + typed.Sel.Name
+		return planASTTypeName(typed.X) + "." + typed.Sel.Name
 	default:
 		return "<unsupported>"
 	}
 }
 
-func validateTrancheB1BoundedSourceInventories(sources map[string]string) error {
+func validatePlanBoundedSourceInventories(sources map[string]string) error {
 	resolved := sources["resolved_execution_plan.go"]
 	executionPackage := sources["executionpackage.go"]
 	service := sources["service.go"]
@@ -1239,7 +1239,7 @@ func validateTrancheB1BoundedSourceInventories(sources map[string]string) error 
 	if resolved == "" || executionPackage == "" || service == "" || submit == "" {
 		return fmt.Errorf("B1 source inventory is incomplete")
 	}
-	planSection, err := trancheB1SourceSection(resolved, "type resolvedPlanFacts struct", "type resolvedTrustMaterial struct")
+	planSection, err := planSourceSection(resolved, "type resolvedPlanFacts struct", "type resolvedTrustMaterial struct")
 	if err != nil {
 		return err
 	}
@@ -1248,14 +1248,14 @@ func validateTrancheB1BoundedSourceInventories(sources map[string]string) error 
 			return fmt.Errorf("semantic plan retains forbidden host/run/raw fact %q", forbidden)
 		}
 	}
-	authoritySection, err := trancheB1SourceSection(resolved, "type resolvedAuthorityPlan struct", "type resolvedPlanFacts struct")
+	authoritySection, err := planSourceSection(resolved, "type resolvedAuthorityPlan struct", "type resolvedPlanFacts struct")
 	if err != nil {
 		return err
 	}
 	if strings.Contains(authoritySection, "applicable") {
 		return fmt.Errorf("current authority plan regained an inapplicable state")
 	}
-	runSection, err := trancheB1SourceSection(resolved, "func newResolvedRunProjection", "func (run resolvedRunProjection) nomadJobProjection")
+	runSection, err := planSourceSection(resolved, "func newResolvedRunProjection", "func (run resolvedRunProjection) nomadJobProjection")
 	if err != nil {
 		return err
 	}
@@ -1275,7 +1275,7 @@ func validateTrancheB1BoundedSourceInventories(sources map[string]string) error 
 			return fmt.Errorf("host-only injection inventory changed for %q", value)
 		}
 	}
-	providerSection, err := trancheB1SourceSection(resolved, "func (run resolvedRunProjection) nomadJobProjection", "func copyResolvedRuntimeProfile")
+	providerSection, err := planSourceSection(resolved, "func (run resolvedRunProjection) nomadJobProjection", "func copyResolvedRuntimeProfile")
 	if err != nil {
 		return err
 	}
@@ -1287,7 +1287,7 @@ func validateTrancheB1BoundedSourceInventories(sources map[string]string) error 
 	if strings.Count(resolved, "payloadDigest:           prepared.artifact.payloadDigest") != 1 {
 		return fmt.Errorf("payload digest must have one cross-checked plan producer")
 	}
-	jobBuilderSection, err := trancheB1SourceSection(submit, "func buildNomadJobSpec", "func newNomadClient")
+	jobBuilderSection, err := planSourceSection(submit, "func buildNomadJobSpec", "func newNomadClient")
 	if err != nil {
 		return err
 	}
@@ -1297,7 +1297,7 @@ func validateTrancheB1BoundedSourceInventories(sources map[string]string) error 
 	if strings.Contains(resolved, "resolvedRuntimeSupervisorArgs") || strings.Contains(executionPackage, "runtimeSupervisorArgs") {
 		return fmt.Errorf("duplicate runtime command grammar returned")
 	}
-	normalizePathSection, err := trancheB1SourceSection(resolved, "func normalizeAbsoluteSubmitPath", "func normalizeSubmitPlacementFacts")
+	normalizePathSection, err := planSourceSection(resolved, "func normalizeAbsoluteSubmitPath", "func normalizeSubmitPlacementFacts")
 	if err != nil {
 		return err
 	}
@@ -1306,7 +1306,7 @@ func validateTrancheB1BoundedSourceInventories(sources map[string]string) error 
 			return fmt.Errorf("absolute host-path normalization inventory changed for %q", required)
 		}
 	}
-	placementSection, err := trancheB1SourceSection(resolved, "func normalizeSubmitPlacementFacts", "func newHostMaterializationContext")
+	placementSection, err := planSourceSection(resolved, "func normalizeSubmitPlacementFacts", "func newHostMaterializationContext")
 	if err != nil {
 		return err
 	}
@@ -1322,7 +1322,7 @@ func validateTrancheB1BoundedSourceInventories(sources map[string]string) error 
 			return fmt.Errorf("normalized submit-placement inventory changed for %q", required)
 		}
 	}
-	literalSites, err := trancheB1GrammarLiteralSites("executionpackage.go", executionPackage)
+	literalSites, err := planGrammarLiteralSites("executionpackage.go", executionPackage)
 	if err != nil {
 		return err
 	}
@@ -1332,14 +1332,14 @@ func validateTrancheB1BoundedSourceInventories(sources map[string]string) error 
 			return fmt.Errorf("runtime command grammar inventory changed for %q: %v", literal, literalSites[literal])
 		}
 	}
-	producerSites, err := trancheB1CompositeLiteralSites(map[string]string{"executionpackage.go": executionPackage, "resolved_execution_plan.go": resolved}, "resolvedRuntimeCommand")
+	producerSites, err := planCompositeLiteralSites(map[string]string{"executionpackage.go": executionPackage, "resolved_execution_plan.go": resolved}, "resolvedRuntimeCommand")
 	if err != nil {
 		return err
 	}
 	if !reflect.DeepEqual(producerSites, []string{"executionpackage.go:newResolvedRuntimeCommand"}) {
 		return fmt.Errorf("typed runtime command producer inventory changed: %v", producerSites)
 	}
-	prepareSection, err := trancheB1SourceSection(service, "func (s *Service) prepareAdmission", "func (s *Service) prepareArtifact")
+	prepareSection, err := planSourceSection(service, "func (s *Service) prepareAdmission", "func (s *Service) prepareArtifact")
 	if err != nil {
 		return err
 	}
@@ -1356,7 +1356,7 @@ func validateTrancheB1BoundedSourceInventories(sources map[string]string) error 
 	if strings.Count(service, "validatePrepareRequest(&req)") != 1 {
 		return fmt.Errorf("admission request validation/defaulting gained a second mutable owner")
 	}
-	resolverSection, err := trancheB1SourceSection(resolved, "func (s *Service) resolveExecutionForSubmit", "func captureRuntimeSupport")
+	resolverSection, err := planSourceSection(resolved, "func (s *Service) resolveExecutionForSubmit", "func captureRuntimeSupport")
 	if err != nil {
 		return err
 	}
@@ -1379,7 +1379,7 @@ func validateTrancheB1BoundedSourceInventories(sources map[string]string) error 
 			return fmt.Errorf("host-context capture rereads raw configured fact %q", raw)
 		}
 	}
-	jobSites, err := trancheB1NomadJobLiteralSites("submit.go", submit)
+	jobSites, err := planNomadJobLiteralSites("submit.go", submit)
 	if err != nil {
 		return err
 	}
@@ -1389,7 +1389,7 @@ func validateTrancheB1BoundedSourceInventories(sources map[string]string) error 
 	return nil
 }
 
-func validateTrancheB1PayloadProjectionSources(sources map[string]string) error {
+func validatePlanPayloadProjectionSources(sources map[string]string) error {
 	resolved := sources["resolved_execution_plan.go"]
 	submit := sources["submit.go"]
 	authority := sources["authorityhandoff.go"]
@@ -1397,19 +1397,19 @@ func validateTrancheB1PayloadProjectionSources(sources map[string]string) error 
 	if resolved == "" || submit == "" || authority == "" || publicTypes == "" {
 		return fmt.Errorf("payload projection source inventory is incomplete")
 	}
-	provider, err := trancheB1SourceSection(resolved, "func (run resolvedRunProjection) nomadJobProjection", "func copyResolvedRuntimeProfile")
+	provider, err := planSourceSection(resolved, "func (run resolvedRunProjection) nomadJobProjection", "func copyResolvedRuntimeProfile")
 	if err != nil {
 		return err
 	}
-	jobBuilder, err := trancheB1SourceSection(submit, "func buildNomadJobSpec", "func newNomadClient")
+	jobBuilder, err := planSourceSection(submit, "func buildNomadJobSpec", "func newNomadClient")
 	if err != nil {
 		return err
 	}
-	authorityBuilder, err := trancheB1SourceSection(authority, "func buildResolvedExecutionAuthorityHandoff", "func buildExecutionAuthorityHandoff")
+	authorityBuilder, err := planSourceSection(authority, "func buildResolvedExecutionAuthorityHandoff", "func buildExecutionAuthorityHandoff")
 	if err != nil {
 		return err
 	}
-	metadata, err := trancheB1SourceSection(authority, "func executionAuthorityMetadata", "func executionAuthorityHandoffFromSubmittedRuntimeSpec")
+	metadata, err := planSourceSection(authority, "func executionAuthorityMetadata", "func executionAuthorityHandoffFromSubmittedRuntimeSpec")
 	if err != nil {
 		return err
 	}
@@ -1470,7 +1470,7 @@ func validateTrancheB1PayloadProjectionSources(sources map[string]string) error 
 	return nil
 }
 
-func validateTrancheB1LiteralGoldenSource(resolvedTestSource string, submitTestSource string) error {
+func validatePlanLiteralGoldenSource(resolvedTestSource string, submitTestSource string) error {
 	if strings.Contains(resolvedTestSource, "newNomadJobTestProjection") || strings.Contains(submitTestSource, "newNomadJobTestProjection") {
 		return fmt.Errorf("self-confirming Nomad projection helper returned")
 	}
@@ -1480,12 +1480,12 @@ func validateTrancheB1LiteralGoldenSource(resolvedTestSource string, submitTestS
 		return err
 	}
 	directStringConstants := map[string]bool{
-		"trancheB1DefaultNomadJobGolden":         false,
-		"trancheB1DefaultAuthorityHandoffGolden": false,
+		"planDefaultNomadJobGolden":         false,
+		"planDefaultAuthorityHandoffGolden": false,
 	}
 	directLedgers := map[string]bool{
-		"trancheB1DefaultNomadJobTokenLedger":         false,
-		"trancheB1DefaultAuthorityHandoffTokenLedger": false,
+		"planDefaultNomadJobTokenLedger":         false,
+		"planDefaultAuthorityHandoffTokenLedger": false,
 	}
 	var goldenTest *ast.FuncDecl
 	for _, declaration := range file.Decls {
@@ -1512,7 +1512,7 @@ func validateTrancheB1LiteralGoldenSource(resolvedTestSource string, submitTestS
 							return fmt.Errorf("golden ledger %s must be one direct variable literal", name.Name)
 						}
 						ledger, ok := valueSpec.Values[index].(*ast.CompositeLit)
-						if !ok || trancheB1ASTTypeName(ledger.Type) != "[]trancheB1GoldenTokenOccurrence" || len(ledger.Elts) == 0 {
+						if !ok || planASTTypeName(ledger.Type) != "[]planGoldenTokenOccurrence" || len(ledger.Elts) == 0 {
 							return fmt.Errorf("golden ledger %s is not a direct non-empty token-pointer literal", name.Name)
 						}
 						for _, element := range ledger.Elts {
@@ -1536,7 +1536,7 @@ func validateTrancheB1LiteralGoldenSource(resolvedTestSource string, submitTestS
 				}
 			}
 		case *ast.FuncDecl:
-			if typed.Name.Name == "TestTrancheB1DefaultProfileLiteralNomadJobAndAuthorityHandoff" {
+			if typed.Name.Name == "TestDefaultProfileLiteralNomadJobAndAuthorityHandoff" {
 				goldenTest = typed
 			}
 		}
@@ -1558,19 +1558,19 @@ func validateTrancheB1LiteralGoldenSource(resolvedTestSource string, submitTestS
 	for _, required := range []string{
 		"service.Submit(testCallerContext(), request)",
 		"json.Unmarshal(submittedBody, &actualJob)",
-		"json.Unmarshal([]byte(trancheB1DefaultNomadJobGolden), &expectedJob)",
-		"json.Unmarshal([]byte(trancheB1DefaultAuthorityHandoffGolden), &expectedHandoff)",
-		"rejectTrancheB1ActualGoldenTokens(actualJob)",
-		"rejectTrancheB1ActualGoldenTokens(actualHandoff)",
-		"expandTrancheB1ExpectedGolden(expectedJob, trancheB1DefaultNomadJobTokenLedger, values)",
-		"expandTrancheB1ExpectedGolden(expectedHandoff, trancheB1DefaultAuthorityHandoffTokenLedger, values)",
+		"json.Unmarshal([]byte(planDefaultNomadJobGolden), &expectedJob)",
+		"json.Unmarshal([]byte(planDefaultAuthorityHandoffGolden), &expectedHandoff)",
+		"rejectPlanActualGoldenTokens(actualJob)",
+		"rejectPlanActualGoldenTokens(actualHandoff)",
+		"expandPlanExpectedGolden(expectedJob, planDefaultNomadJobTokenLedger, values)",
+		"expandPlanExpectedGolden(expectedHandoff, planDefaultAuthorityHandoffTokenLedger, values)",
 		"registrationCalls != 1",
 	} {
 		if strings.Count(section, required) != 1 {
 			return fmt.Errorf("literal golden source lost required independent step %q", required)
 		}
 	}
-	for _, forbidden := range []string{"newResolvedExecutionPlan", "newResolvedRunProjection", ".nomadJobProjection", "buildNomadJobSpec", "resolvedSemanticRuntimeEnvironment", "newResolvedRuntimeCommand", "json.Unmarshal(submittedBody, &expectedJob)", "normalizeTrancheB1GoldenTree", "os.ReadFile", "golden generator"} {
+	for _, forbidden := range []string{"newResolvedExecutionPlan", "newResolvedRunProjection", ".nomadJobProjection", "buildNomadJobSpec", "resolvedSemanticRuntimeEnvironment", "newResolvedRuntimeCommand", "json.Unmarshal(submittedBody, &expectedJob)", "normalizePlanGoldenTree", "os.ReadFile", "golden generator"} {
 		if strings.Contains(section, forbidden) {
 			return fmt.Errorf("literal golden expected value became production-derived through %q", forbidden)
 		}
@@ -1579,7 +1579,7 @@ func validateTrancheB1LiteralGoldenSource(resolvedTestSource string, submitTestS
 		switch typed := node.(type) {
 		case *ast.AssignStmt:
 			for _, lhs := range typed.Lhs {
-				if trancheB1ExpressionContainsIdentifier(lhs, "expectedJob") || trancheB1ExpressionContainsIdentifier(lhs, "expectedHandoff") {
+				if planExpressionContainsIdentifier(lhs, "expectedJob") || planExpressionContainsIdentifier(lhs, "expectedHandoff") {
 					err = fmt.Errorf("literal golden expected tree is assigned from an external value at %s", guardPosition(fset, lhs.Pos()))
 					return false
 				}
@@ -1587,13 +1587,13 @@ func validateTrancheB1LiteralGoldenSource(resolvedTestSource string, submitTestS
 		case *ast.CallExpr:
 			usesExpected := false
 			for _, argument := range typed.Args {
-				if trancheB1ExpressionContainsIdentifier(argument, "expectedJob") || trancheB1ExpressionContainsIdentifier(argument, "expectedHandoff") {
+				if planExpressionContainsIdentifier(argument, "expectedJob") || planExpressionContainsIdentifier(argument, "expectedHandoff") {
 					usesExpected = true
 				}
 			}
 			if usesExpected {
 				callee := exprSourceName(typed.Fun)
-				if callee != "json.Unmarshal" && callee != "expandTrancheB1ExpectedGolden" {
+				if callee != "json.Unmarshal" && callee != "expandPlanExpectedGolden" {
 					err = fmt.Errorf("literal golden expected tree flows through unreviewed helper %s", callee)
 					return false
 				}
@@ -1604,7 +1604,7 @@ func validateTrancheB1LiteralGoldenSource(resolvedTestSource string, submitTestS
 	if err != nil {
 		return err
 	}
-	expansionSection, expansionErr := trancheB1SourceSection(resolvedTestSource, "func expandTrancheB1ExpectedGolden", "func trancheB1ExpandExpectedValue")
+	expansionSection, expansionErr := planSourceSection(resolvedTestSource, "func expandPlanExpectedGolden", "func planExpandExpectedValue")
 	if expansionErr != nil {
 		return expansionErr
 	}
@@ -1614,7 +1614,7 @@ func validateTrancheB1LiteralGoldenSource(resolvedTestSource string, submitTestS
 	return nil
 }
 
-func trancheB1ExpressionContainsIdentifier(expression ast.Expr, name string) bool {
+func planExpressionContainsIdentifier(expression ast.Expr, name string) bool {
 	found := false
 	ast.Inspect(expression, func(node ast.Node) bool {
 		identifier, ok := node.(*ast.Ident)
@@ -1627,7 +1627,7 @@ func trancheB1ExpressionContainsIdentifier(expression ast.Expr, name string) boo
 	return found
 }
 
-func trancheB1SourceSection(source string, start string, end string) (string, error) {
+func planSourceSection(source string, start string, end string) (string, error) {
 	startIndex := strings.Index(source, start)
 	if startIndex < 0 {
 		return "", fmt.Errorf("B1 source section start %q not found", start)
@@ -1639,7 +1639,7 @@ func trancheB1SourceSection(source string, start string, end string) (string, er
 	return source[startIndex : startIndex+len(start)+endIndex], nil
 }
 
-func trancheB1GrammarLiteralSites(fileName string, source string) (map[string][]string, error) {
+func planGrammarLiteralSites(fileName string, source string) (map[string][]string, error) {
 	file, err := parser.ParseFile(token.NewFileSet(), fileName, source, parser.AllErrors)
 	if err != nil {
 		return nil, err
@@ -1666,7 +1666,7 @@ func trancheB1GrammarLiteralSites(fileName string, source string) (map[string][]
 	return sites, nil
 }
 
-func trancheB1CompositeLiteralSites(sources map[string]string, typeName string) ([]string, error) {
+func planCompositeLiteralSites(sources map[string]string, typeName string) ([]string, error) {
 	var sites []string
 	for fileName, source := range sources {
 		file, err := parser.ParseFile(token.NewFileSet(), fileName, source, parser.AllErrors)
@@ -1676,7 +1676,7 @@ func trancheB1CompositeLiteralSites(sources map[string]string, typeName string) 
 		parents := astParentMap(file)
 		ast.Inspect(file, func(node ast.Node) bool {
 			literal, ok := node.(*ast.CompositeLit)
-			if !ok || trancheB1ASTTypeName(literal.Type) != typeName {
+			if !ok || planASTTypeName(literal.Type) != typeName {
 				return true
 			}
 			sites = append(sites, typedFunctionSite(fileName, enclosingFunction(parents, literal)))
@@ -1687,7 +1687,7 @@ func trancheB1CompositeLiteralSites(sources map[string]string, typeName string) 
 	return sites, nil
 }
 
-func trancheB1NomadJobLiteralSites(fileName string, source string) ([]string, error) {
+func planNomadJobLiteralSites(fileName string, source string) ([]string, error) {
 	file, err := parser.ParseFile(token.NewFileSet(), fileName, source, parser.AllErrors)
 	if err != nil {
 		return nil, err
@@ -5701,7 +5701,7 @@ func TestOperationalGuardReadsUnadjustedPositions(t *testing.T) {
 }
 
 const (
-	operationalGuardPositionFile      = "es/admission/workstream_c_guardrails_test.go"
+	operationalGuardPositionFile      = "es/admission/execution_admission_guardrails_test.go"
 	operationalGuardPositionExemption = "operationalGuardMovedPosition"
 )
 
@@ -7662,7 +7662,7 @@ func (pkg *typedProductionPackage) referencesTo(target types.Object) []typedRefe
 	}
 	if field, ok := target.(*types.Var); ok && field.IsField() {
 		if owner := pkg.structDeclaring(field); owner != nil {
-			references = append(references, pkg.wholeValueReferences(owner, field, trancheB1ObjectIdentity(field))...)
+			references = append(references, pkg.wholeValueReferences(owner, field, planObjectIdentity(field))...)
 			sortTypedReferences(references)
 		}
 	}
@@ -7709,7 +7709,7 @@ func (pkg *typedProductionPackage) dynamicMethodReferences(target *types.Func) [
 			references = append(references, typedReference{
 				packagePath:       pkg.importPath,
 				site:              typedFunctionSite(fileName, enclosingFunction(parents, identifier)),
-				objectIdentity:    trancheB1ObjectIdentity(target),
+				objectIdentity:    planObjectIdentity(target),
 				referenceKind:     kind,
 				accessKind:        kind,
 				insideFuncLiteral: insideFunctionLiteral(parents, identifier),
@@ -8270,7 +8270,7 @@ func (pkg *typedProductionPackage) referencesMatching(matches func(types.Object)
 			references = append(references, typedReference{
 				packagePath:       pkg.importPath,
 				site:              typedFunctionSite(fileName, enclosingFunction(parents, identifier)),
-				objectIdentity:    trancheB1ObjectIdentity(object),
+				objectIdentity:    planObjectIdentity(object),
 				referenceKind:     referenceKind,
 				accessKind:        accessKind,
 				directCall:        directCall,
@@ -8638,7 +8638,7 @@ func typeCheckSyntheticImportingPackage(t *testing.T, importPath string, fileNam
 	}
 }
 
-type trancheB1PostFreezeInventory struct {
+type planPostFreezeInventory struct {
 	reachable  []string
 	external   []string
 	dynamic    []string
@@ -8646,12 +8646,12 @@ type trancheB1PostFreezeInventory struct {
 	structured []string
 }
 
-func trancheB1ExpectedPostFreezeInventory(target productionBuildTarget) trancheB1PostFreezeInventory {
+func planExpectedPostFreezeInventory(target productionBuildTarget) planPostFreezeInventory {
 	if target.goos != "darwin" && target.goos != "linux" {
-		return trancheB1PostFreezeInventory{}
+		return planPostFreezeInventory{}
 	}
-	inventory := trancheB1PostFreezeInventory{
-		reachable: trancheB1InventoryWords(`
+	inventory := planPostFreezeInventory{
+		reachable: planInventoryWords(`
 es/admission/authorityhandoff.go:buildResolvedExecutionAuthorityHandoff
 es/admission/authorityhandoff.go:executionAuthorityCodexCredential
 es/admission/authorityhandoff.go:executionAuthorityMetadata
@@ -8756,7 +8756,7 @@ es/admission/submit.go:buildNomadJobSpec
 es/admission/submit.go:nomadClient.submitJob
 es/admission/submit.go:stagingClaimSubmissionError
 `),
-		external: trancheB1InventoryOccurrences(`
+		external: planInventoryOccurrences(`
 builtin.append 16
 builtin.copy 3
 builtin.delete 1
@@ -8817,7 +8817,7 @@ strings:strings.Split 5
 strings:strings.TrimPrefix 3
 strings:strings.TrimSpace 8
 `),
-		dynamic: trancheB1InventoryOccurrences(`
+		dynamic: planInventoryOccurrences(`
 es/admission/mounts.go:materializeValidatedRuntimeMounts-><builtin>:(error).Error 1
 es/admission/nomad_access.go:nomadClient.verifyAccessControl->io:(io.Closer).Close 2
 es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot->call-through-failAfterCreation 10
@@ -8833,7 +8833,7 @@ es/admission/staging_custody.go:validateExpectedDirectoryEntries->execution-subs
 es/admission/staging_custody.go:validateExpectedDirectoryEntries->io/fs:(io/fs.DirEntry).Name 1
 es/admission/submit.go:nomadClient.submitJob->io:(io.Closer).Close 1
 `),
-		closures: trancheB1InventoryWords(`
+		closures: planInventoryWords(`
 es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot:func-literal
 es/admission/staging_custody.go:openQualifiedDirectoryClean:func-literal
 es/admission/staging_custody.go:stagingCustody.revalidateDirectoryChildren:func-literal
@@ -8841,7 +8841,7 @@ es/admission/staging_custody.go:stagingCustody.revalidateExpectedChildAt:func-li
 es/admission/submit.go:Service.Submit#post-freeze:func-literal
 es/admission/submit.go:Service.Submit#post-freeze:func-literal
 `),
-		structured: trancheB1InventoryOccurrences(`
+		structured: planInventoryOccurrences(`
 es/admission/nomad_access.go:nomadClient.verifyAccessControl->execution-substrate/es/admission.decodeBoundedCompatibleJSONDocumentResponse 1
 es/admission/resource_limits.go:readBoundedResponseBody->io:io.ReadAll 1
 es/admission/service.go:decodeBoundedCompatibleJSONDocumentResponse->bytes:bytes.NewReader 1
@@ -8860,7 +8860,7 @@ es/admission/submit.go:nomadClient.submitJob->execution-substrate/es/admission.d
 			}
 			linuxReachable = append(linuxReachable, strings.Replace(value, "staging_custody_darwin.go", "staging_custody_linux.go", 1))
 		}
-		linuxReachable = append(linuxReachable, trancheB1InventoryWords(`
+		linuxReachable = append(linuxReachable, planInventoryWords(`
 es/admission/execution_roots_linux.go:decodeLinuxMountInfoPath
 es/admission/execution_roots_linux.go:linuxHasDescendantMount
 es/admission/execution_roots_linux.go:observeLinuxExecutionRoot
@@ -8873,7 +8873,7 @@ es/admission/execution_roots_linux.go:validLinuxMountInfoToken
 es/admission/execution_roots_linux.go:validateLinuxStatxIdentity
 `)...)
 		inventory.reachable = linuxReachable
-		inventory.external = trancheB1InventoryOccurrences(`
+		inventory.external = planInventoryOccurrences(`
 builtin.append 19
 builtin.copy 3
 builtin.delete 1
@@ -8953,13 +8953,13 @@ strings:strings.TrimSpace 8
 	return inventory
 }
 
-func trancheB1InventoryWords(value string) []string {
+func planInventoryWords(value string) []string {
 	result := strings.Fields(value)
 	sort.Strings(result)
 	return result
 }
 
-func trancheB1InventoryOccurrences(value string) []string {
+func planInventoryOccurrences(value string) []string {
 	fields := strings.Fields(value)
 	if len(fields)%2 != 0 {
 		panic("B1 occurrence inventory must contain label/count pairs")
@@ -8978,7 +8978,7 @@ func trancheB1InventoryOccurrences(value string) []string {
 	return result
 }
 
-type trancheB1SemanticFreezeInventory struct {
+type planSemanticFreezeInventory struct {
 	factsComposite []string
 	planComposite  []string
 	allocations    []string
@@ -8996,27 +8996,27 @@ type trancheB1SemanticFreezeInventory struct {
 	planPayload    []string
 }
 
-type trancheB1SemanticFreezeExpectation struct {
-	want            trancheB1SemanticFreezeInventory
+type planSemanticFreezeExpectation struct {
+	want            planSemanticFreezeInventory
 	hydrationWrites int
 }
 
-func validateTrancheB1SemanticProducerFreeze(pkg *typedProductionPackage, fixture ...trancheB1SemanticFreezeExpectation) error {
+func validatePlanSemanticProducerFreeze(pkg *typedProductionPackage, fixture ...planSemanticFreezeExpectation) error {
 	if len(fixture) > 1 {
 		return fmt.Errorf("semantic freeze accepts at most one fixture expectation")
 	}
-	facts := trancheB1RequireNamedType(pkg, "resolvedPlanFacts")
-	plan := trancheB1RequireNamedType(pkg, "resolvedExecutionPlan")
+	facts := planRequireNamedType(pkg, "resolvedPlanFacts")
+	plan := planRequireNamedType(pkg, "resolvedExecutionPlan")
 	if facts == nil || plan == nil {
 		return fmt.Errorf("semantic plan/facts type inventory is incomplete")
 	}
-	factsPayload := trancheB1StructFieldByName(facts, "payloadDigest")
-	planPayload := trancheB1StructFieldByName(plan, "payloadDigest")
+	factsPayload := planStructFieldByName(facts, "payloadDigest")
+	planPayload := planStructFieldByName(plan, "payloadDigest")
 	if factsPayload == nil || planPayload == nil {
 		return fmt.Errorf("semantic payload field inventory is incomplete")
 	}
-	directMembers := trancheB1DirectSemanticMemberBindings(pkg, facts, plan)
-	inventory := trancheB1SemanticFreezeInventory{}
+	directMembers := planDirectSemanticMemberBindings(pkg, facts, plan)
+	inventory := planSemanticFreezeInventory{}
 	for fileName, file := range pkg.files {
 		parents := astParentMap(file)
 		ast.Inspect(file, func(node ast.Node) bool {
@@ -9045,17 +9045,17 @@ func validateTrancheB1SemanticProducerFreeze(pkg *typedProductionPackage, fixtur
 					inventory.planComposite = append(inventory.planComposite, site(typed))
 				}
 			case *ast.CallExpr:
-				callObject := trancheB1CallObject(pkg, typed)
+				callObject := planCallObject(pkg, typed)
 				if builtin, ok := callObject.(*types.Builtin); ok {
 					if builtin.Name() == "new" && len(typed.Args) == 1 {
 						allocatedType := pkg.info.TypeOf(typed.Args[0])
 						if types.Identical(allocatedType, facts) || types.Identical(allocatedType, plan) {
-							inventory.allocations = append(inventory.allocations, trancheB1SemanticOccurrence(pkg, fileName, parents, typed, "new", trancheB1TypeIdentity(allocatedType)))
+							inventory.allocations = append(inventory.allocations, planSemanticOccurrence(pkg, fileName, parents, typed, "new", planTypeIdentity(allocatedType)))
 						}
 					}
-					if destination := trancheB1BuiltinMutationDestination(builtin.Name(), typed.Args); destination != nil {
-						if root, rooted := trancheB1SemanticExpressionRoot(destination, pkg, facts, plan, directMembers); rooted {
-							inventory.fieldWrites = append(inventory.fieldWrites, trancheB1SemanticOccurrence(pkg, fileName, parents, destination, "builtin-"+builtin.Name(), root))
+					if destination := planBuiltinMutationDestination(builtin.Name(), typed.Args); destination != nil {
+						if root, rooted := planSemanticExpressionRoot(destination, pkg, facts, plan, directMembers); rooted {
+							inventory.fieldWrites = append(inventory.fieldWrites, planSemanticOccurrence(pkg, fileName, parents, destination, "builtin-"+builtin.Name(), root))
 						}
 					}
 				}
@@ -9078,12 +9078,12 @@ func validateTrancheB1SemanticProducerFreeze(pkg *typedProductionPackage, fixtur
 					return true
 				}
 				signature, _ := object.Type().(*types.Signature)
-				if signature != nil && trancheB1TupleContainsExactType(signature.Results(), plan) {
+				if signature != nil && planTupleContainsExactType(signature.Results(), plan) {
 					inventory.planFunctions = append(inventory.planFunctions, typedFunctionSite(fileName, typed))
 				}
 			case *ast.FuncLit:
 				signature, _ := pkg.info.TypeOf(typed).(*types.Signature)
-				if signature != nil && (trancheB1TupleContainsExactType(signature.Results(), plan) || trancheB1TupleContainsExactType(signature.Results(), facts)) {
+				if signature != nil && (planTupleContainsExactType(signature.Results(), plan) || planTupleContainsExactType(signature.Results(), facts)) {
 					inventory.closures = append(inventory.closures, site(typed))
 				}
 			case *ast.ReturnStmt:
@@ -9103,13 +9103,13 @@ func validateTrancheB1SemanticProducerFreeze(pkg *typedProductionPackage, fixtur
 						}
 						continue
 					}
-					if root, rooted := trancheB1SemanticExpressionRoot(lhs, pkg, facts, plan, directMembers); rooted {
-						inventory.fieldWrites = append(inventory.fieldWrites, trancheB1SemanticOccurrence(pkg, fileName, parents, lhs, "assignment", root))
+					if root, rooted := planSemanticExpressionRoot(lhs, pkg, facts, plan, directMembers); rooted {
+						inventory.fieldWrites = append(inventory.fieldWrites, planSemanticOccurrence(pkg, fileName, parents, lhs, "assignment", root))
 					}
 				}
 			case *ast.IncDecStmt:
-				if root, rooted := trancheB1SemanticExpressionRoot(typed.X, pkg, facts, plan, directMembers); rooted {
-					inventory.fieldWrites = append(inventory.fieldWrites, trancheB1SemanticOccurrence(pkg, fileName, parents, typed.X, "inc-dec", root))
+				if root, rooted := planSemanticExpressionRoot(typed.X, pkg, facts, plan, directMembers); rooted {
+					inventory.fieldWrites = append(inventory.fieldWrites, planSemanticOccurrence(pkg, fileName, parents, typed.X, "inc-dec", root))
 				}
 			case *ast.Ident:
 				object := pkg.info.Uses[typed]
@@ -9148,7 +9148,7 @@ func validateTrancheB1SemanticProducerFreeze(pkg *typedProductionPackage, fixtur
 		return fmt.Errorf("private verified-original hydration write inventory changed: got %d want %d", hydrationWrites, wantHydrationWrites)
 	}
 	inventory.fieldWrites = retainedFieldWrites
-	want := trancheB1SemanticFreezeInventory{
+	want := planSemanticFreezeInventory{
 		factsComposite: []string{"es/admission/reliable_submit_replay_hydration.go:privateReplayReader.plan", "es/admission/reliable_submit_replay_hydration.go:privateReplayReader.plan", "es/admission/resolved_execution_plan.go:Service.resolveExecutionForSubmit"},
 		planComposite:  []string{"es/admission/resolved_execution_plan.go:newResolvedExecutionPlan"},
 		planCalls:      []string{"es/admission/reliable_submit_operational_format.go:verifyOperationalOriginal", "es/admission/reliable_submit_replay_hydration.go:decodePrivateReplayOriginal", "es/admission/resolved_execution_plan.go:Service.resolveExecutionForSubmit"},
@@ -9216,7 +9216,7 @@ func validateTrancheB1SemanticProducerFreeze(pkg *typedProductionPackage, fixtur
 	return nil
 }
 
-func trancheB1DirectSemanticMemberBindings(pkg *typedProductionPackage, facts *types.Named, plan *types.Named) map[types.Object]string {
+func planDirectSemanticMemberBindings(pkg *typedProductionPackage, facts *types.Named, plan *types.Named) map[types.Object]string {
 	bindings := make(map[types.Object]string)
 	changed := true
 	for changed {
@@ -9230,14 +9230,14 @@ func trancheB1DirectSemanticMemberBindings(pkg *typedProductionPackage, facts *t
 					}
 					for index, lhs := range typed.Lhs {
 						identifier, ok := lhs.(*ast.Ident)
-						if !ok || !trancheB1MutableAggregateType(pkg.info.TypeOf(identifier)) {
+						if !ok || !planMutableAggregateType(pkg.info.TypeOf(identifier)) {
 							continue
 						}
-						root, rooted := trancheB1SemanticExpressionRoot(typed.Rhs[index], pkg, facts, plan, bindings)
+						root, rooted := planSemanticExpressionRoot(typed.Rhs[index], pkg, facts, plan, bindings)
 						if !rooted {
 							continue
 						}
-						object := trancheB1IdentifierObject(pkg, identifier)
+						object := planIdentifierObject(pkg, identifier)
 						if object != nil {
 							existing := bindings[object]
 							if existing == "" {
@@ -9254,14 +9254,14 @@ func trancheB1DirectSemanticMemberBindings(pkg *typedProductionPackage, facts *t
 						return true
 					}
 					for index, name := range typed.Names {
-						if !trancheB1MutableAggregateType(pkg.info.TypeOf(name)) {
+						if !planMutableAggregateType(pkg.info.TypeOf(name)) {
 							continue
 						}
-						root, rooted := trancheB1SemanticExpressionRoot(typed.Values[index], pkg, facts, plan, bindings)
+						root, rooted := planSemanticExpressionRoot(typed.Values[index], pkg, facts, plan, bindings)
 						if !rooted {
 							continue
 						}
-						object := trancheB1IdentifierObject(pkg, name)
+						object := planIdentifierObject(pkg, name)
 						if object != nil {
 							existing := bindings[object]
 							if existing == "" {
@@ -9281,29 +9281,29 @@ func trancheB1DirectSemanticMemberBindings(pkg *typedProductionPackage, facts *t
 	return bindings
 }
 
-func trancheB1SemanticExpressionRoot(expression ast.Expr, pkg *typedProductionPackage, facts *types.Named, plan *types.Named, directMembers map[types.Object]string) (string, bool) {
+func planSemanticExpressionRoot(expression ast.Expr, pkg *typedProductionPackage, facts *types.Named, plan *types.Named, directMembers map[types.Object]string) (string, bool) {
 	switch typed := expression.(type) {
 	case *ast.Ident:
-		if root, ok := directMembers[trancheB1IdentifierObject(pkg, typed)]; ok {
+		if root, ok := directMembers[planIdentifierObject(pkg, typed)]; ok {
 			return root, true
 		}
-		return trancheB1SemanticRootType(pkg.info.TypeOf(typed), facts, plan)
+		return planSemanticRootType(pkg.info.TypeOf(typed), facts, plan)
 	case *ast.SelectorExpr:
-		return trancheB1SemanticExpressionRoot(typed.X, pkg, facts, plan, directMembers)
+		return planSemanticExpressionRoot(typed.X, pkg, facts, plan, directMembers)
 	case *ast.IndexExpr:
-		return trancheB1SemanticExpressionRoot(typed.X, pkg, facts, plan, directMembers)
+		return planSemanticExpressionRoot(typed.X, pkg, facts, plan, directMembers)
 	case *ast.IndexListExpr:
-		return trancheB1SemanticExpressionRoot(typed.X, pkg, facts, plan, directMembers)
+		return planSemanticExpressionRoot(typed.X, pkg, facts, plan, directMembers)
 	case *ast.ParenExpr:
-		return trancheB1SemanticExpressionRoot(typed.X, pkg, facts, plan, directMembers)
+		return planSemanticExpressionRoot(typed.X, pkg, facts, plan, directMembers)
 	case *ast.StarExpr:
-		return trancheB1SemanticExpressionRoot(typed.X, pkg, facts, plan, directMembers)
+		return planSemanticExpressionRoot(typed.X, pkg, facts, plan, directMembers)
 	default:
 		return "", false
 	}
 }
 
-func trancheB1SemanticRootType(candidate types.Type, facts *types.Named, plan *types.Named) (string, bool) {
+func planSemanticRootType(candidate types.Type, facts *types.Named, plan *types.Named) (string, bool) {
 	for {
 		pointer, ok := candidate.(*types.Pointer)
 		if !ok {
@@ -9320,7 +9320,7 @@ func trancheB1SemanticRootType(candidate types.Type, facts *types.Named, plan *t
 	return "", false
 }
 
-func trancheB1MutableAggregateType(candidate types.Type) bool {
+func planMutableAggregateType(candidate types.Type) bool {
 	if candidate == nil {
 		return false
 	}
@@ -9332,14 +9332,14 @@ func trancheB1MutableAggregateType(candidate types.Type) bool {
 	}
 }
 
-func trancheB1IdentifierObject(pkg *typedProductionPackage, identifier *ast.Ident) types.Object {
+func planIdentifierObject(pkg *typedProductionPackage, identifier *ast.Ident) types.Object {
 	if object := pkg.info.Uses[identifier]; object != nil {
 		return object
 	}
 	return pkg.info.Defs[identifier]
 }
 
-func trancheB1BuiltinMutationDestination(name string, arguments []ast.Expr) ast.Expr {
+func planBuiltinMutationDestination(name string, arguments []ast.Expr) ast.Expr {
 	if len(arguments) == 0 {
 		return nil
 	}
@@ -9351,12 +9351,12 @@ func trancheB1BuiltinMutationDestination(name string, arguments []ast.Expr) ast.
 	}
 }
 
-func trancheB1SemanticOccurrence(pkg *typedProductionPackage, fileName string, parents map[ast.Node]ast.Node, node ast.Node, kind string, objectIdentity string) string {
+func planSemanticOccurrence(pkg *typedProductionPackage, fileName string, parents map[ast.Node]ast.Node, node ast.Node, kind string, objectIdentity string) string {
 	position := guardPosition(pkg.fset, node.Pos())
 	return fmt.Sprintf("%s@%d:%d[%s:%s]", typedFunctionSite(fileName, enclosingFunction(parents, node)), position.Line, position.Column, kind, objectIdentity)
 }
 
-func trancheB1TypeIdentity(candidate types.Type) string {
+func planTypeIdentity(candidate types.Type) string {
 	if candidate == nil {
 		return "<nil>"
 	}
@@ -9368,7 +9368,7 @@ func trancheB1TypeIdentity(candidate types.Type) string {
 	})
 }
 
-func trancheB1RequireNamedType(pkg *typedProductionPackage, name string) *types.Named {
+func planRequireNamedType(pkg *typedProductionPackage, name string) *types.Named {
 	typeName, _ := pkg.pkg.Scope().Lookup(name).(*types.TypeName)
 	if typeName == nil {
 		return nil
@@ -9377,7 +9377,7 @@ func trancheB1RequireNamedType(pkg *typedProductionPackage, name string) *types.
 	return named
 }
 
-func trancheB1StructFieldSet(named *types.Named) map[*types.Var]bool {
+func planStructFieldSet(named *types.Named) map[*types.Var]bool {
 	result := make(map[*types.Var]bool)
 	if named == nil {
 		return result
@@ -9392,7 +9392,7 @@ func trancheB1StructFieldSet(named *types.Named) map[*types.Var]bool {
 	return result
 }
 
-func trancheB1StructFieldByName(named *types.Named, name string) *types.Var {
+func planStructFieldByName(named *types.Named, name string) *types.Var {
 	if named == nil {
 		return nil
 	}
@@ -9408,7 +9408,7 @@ func trancheB1StructFieldByName(named *types.Named, name string) *types.Var {
 	return nil
 }
 
-func trancheB1TupleContainsExactType(tuple *types.Tuple, target types.Type) bool {
+func planTupleContainsExactType(tuple *types.Tuple, target types.Type) bool {
 	if tuple == nil || target == nil {
 		return false
 	}
@@ -9420,8 +9420,8 @@ func trancheB1TupleContainsExactType(tuple *types.Tuple, target types.Type) bool
 	return false
 }
 
-func validateTrancheB1PostFreezeClosure(pkg *typedProductionPackage, want trancheB1PostFreezeInventory) error {
-	got, err := trancheB1BuildPostFreezeClosure(pkg)
+func validatePlanPostFreezeClosure(pkg *typedProductionPackage, want planPostFreezeInventory) error {
+	got, err := planBuildPostFreezeClosure(pkg)
 	if err != nil {
 		return err
 	}
@@ -9440,8 +9440,8 @@ func validateTrancheB1PostFreezeClosure(pkg *typedProductionPackage, want tranch
 			mismatches = append(mismatches, fmt.Sprintf(
 				"%s:\n got\n%s\nwant\n%s",
 				label,
-				trancheB1InventoryCountText(inventory.got),
-				trancheB1InventoryCountText(inventory.want),
+				planInventoryCountText(inventory.got),
+				planInventoryCountText(inventory.want),
 			))
 		}
 	}
@@ -9452,7 +9452,7 @@ func validateTrancheB1PostFreezeClosure(pkg *typedProductionPackage, want tranch
 	return nil
 }
 
-func trancheB1InventoryCountText(values []string) string {
+func planInventoryCountText(values []string) string {
 	counts := make(map[string]int, len(values))
 	for _, value := range values {
 		counts[value]++
@@ -9475,7 +9475,7 @@ func trancheB1InventoryCountText(values []string) string {
 // This exception is for one nil production hook at two owned-child registration
 // sites. It is deliberately checked independently of the closure walker so an
 // extra reference cannot become an implied exception merely by being reachable.
-func validateTrancheB1ReviewedChildRegistrationHook(pkg *typedProductionPackage) (*types.Var, error) {
+func validatePlanReviewedChildRegistrationHook(pkg *typedProductionPackage) (*types.Var, error) {
 	const fileName = "es/admission/staging_custody.go"
 	const hookName = "beforeStagingChildRegistrationStatForTest"
 	hook, ok := pkg.pkg.Scope().Lookup(hookName).(*types.Var)
@@ -9554,16 +9554,16 @@ func validateTrancheB1ReviewedChildRegistrationHook(pkg *typedProductionPackage)
 	return hook, nil
 }
 
-func trancheB1BuildPostFreezeClosure(pkg *typedProductionPackage) (trancheB1PostFreezeInventory, error) {
+func planBuildPostFreezeClosure(pkg *typedProductionPackage) (planPostFreezeInventory, error) {
 	if pkg.importPath != "execution-substrate/es/admission" && pkg.importPath != "synthetic/admission" {
-		return trancheB1PostFreezeInventory{}, fmt.Errorf("post-freeze closure requires the admission package, got %s", pkg.importPath)
+		return planPostFreezeInventory{}, fmt.Errorf("post-freeze closure requires the admission package, got %s", pkg.importPath)
 	}
 	var reviewedChildHook *types.Var
 	if pkg.importPath == "execution-substrate/es/admission" {
 		var err error
-		reviewedChildHook, err = validateTrancheB1ReviewedChildRegistrationHook(pkg)
+		reviewedChildHook, err = validatePlanReviewedChildRegistrationHook(pkg)
 		if err != nil {
-			return trancheB1PostFreezeInventory{}, err
+			return planPostFreezeInventory{}, err
 		}
 	}
 	functionDecls := make(map[*types.Func]*ast.FuncDecl)
@@ -9584,10 +9584,10 @@ func trancheB1BuildPostFreezeClosure(pkg *typedProductionPackage) (trancheB1Post
 			functionSites[object] = typedFunctionSite(fileName, function)
 		}
 	}
-	serviceFields := trancheB1NamedStructFields(pkg, "Service")
-	prepareRequestFields := trancheB1NamedStructFields(pkg, "PrepareRequest")
-	preparedAdmissionFields := trancheB1NamedStructFields(pkg, "preparedAdmission")
-	retainedNomadDatacenter := trancheB1NamedStructField(pkg, "nomadClient", "datacenter")
+	serviceFields := planNamedStructFields(pkg, "Service")
+	prepareRequestFields := planNamedStructFields(pkg, "PrepareRequest")
+	preparedAdmissionFields := planNamedStructFields(pkg, "preparedAdmission")
+	retainedNomadDatacenter := planNamedStructField(pkg, "nomadClient", "datacenter")
 	forbiddenFunctions := map[string]bool{
 		"prepareAdmission":                        true,
 		"snapshotAdmissionRequest":                true,
@@ -9603,10 +9603,10 @@ func trancheB1BuildPostFreezeClosure(pkg *typedProductionPackage) (trancheB1Post
 		"captureWorkloadTrustMaterial":            true,
 	}
 
-	resolver, resolverOK := trancheB1LookupMethod(pkg, "Service", "resolveExecutionForSubmit")
-	submit, submitOK := trancheB1LookupMethod(pkg, "Service", "Submit")
+	resolver, resolverOK := planLookupMethod(pkg, "Service", "resolveExecutionForSubmit")
+	submit, submitOK := planLookupMethod(pkg, "Service", "Submit")
 	if !resolverOK || !submitOK {
-		return trancheB1PostFreezeInventory{}, fmt.Errorf("post-freeze Submit/resolver roots are absent")
+		return planPostFreezeInventory{}, fmt.Errorf("post-freeze Submit/resolver roots are absent")
 	}
 	explicitRoots := []struct {
 		receiver string
@@ -9625,12 +9625,12 @@ func trancheB1BuildPostFreezeClosure(pkg *typedProductionPackage) (trancheB1Post
 		var function *types.Func
 		var ok bool
 		if root.receiver == "" {
-			function, ok = trancheB1LookupFunction(pkg, root.name)
+			function, ok = planLookupFunction(pkg, root.name)
 		} else {
-			function, ok = trancheB1LookupMethod(pkg, root.receiver, root.name)
+			function, ok = planLookupMethod(pkg, root.receiver, root.name)
 		}
 		if !ok {
-			return trancheB1PostFreezeInventory{}, fmt.Errorf("post-freeze root %s.%s is absent", root.receiver, root.name)
+			return planPostFreezeInventory{}, fmt.Errorf("post-freeze root %s.%s is absent", root.receiver, root.name)
 		}
 		if !queued[function] {
 			queued[function] = true
@@ -9638,7 +9638,7 @@ func trancheB1BuildPostFreezeClosure(pkg *typedProductionPackage) (trancheB1Post
 		}
 	}
 
-	inventory := trancheB1PostFreezeInventory{reachable: []string{"es/admission/submit.go:Service.Submit#post-freeze"}}
+	inventory := planPostFreezeInventory{reachable: []string{"es/admission/submit.go:Service.Submit#post-freeze"}}
 	var violations []string
 	processNode := func(root ast.Node, site string, parents map[ast.Node]ast.Node, allowSubmitClosure bool) {
 		ast.Inspect(root, func(node ast.Node) bool {
@@ -9655,12 +9655,12 @@ func trancheB1BuildPostFreezeClosure(pkg *typedProductionPackage) (trancheB1Post
 				if pkg.info.Types[typed.Fun].IsType() {
 					return true
 				}
-				object := trancheB1CallObject(pkg, typed)
+				object := planCallObject(pkg, typed)
 				if object == nil {
-					inventory.dynamic = append(inventory.dynamic, site+"->"+trancheB1ASTTypeName(typed.Fun))
+					inventory.dynamic = append(inventory.dynamic, site+"->"+planASTTypeName(typed.Fun))
 					return true
 				}
-				if identity, selected := trancheB1SelectedStructuredCallIdentity(pkg, object); selected {
+				if identity, selected := planSelectedStructuredCallIdentity(pkg, object); selected {
 					inventory.structured = append(inventory.structured, site+"->"+identity)
 				}
 				switch callable := object.(type) {
@@ -9669,8 +9669,8 @@ func trancheB1BuildPostFreezeClosure(pkg *typedProductionPackage) (trancheB1Post
 				case *types.Func:
 					if selection, ok := typed.Fun.(*ast.SelectorExpr); ok {
 						if selected := pkg.info.Selections[selection]; selected != nil {
-							if selected.Kind() != types.MethodVal || trancheB1UnderlyingInterface(selected.Recv()) {
-								inventory.dynamic = append(inventory.dynamic, site+"->"+trancheB1QualifiedFunction(callable))
+							if selected.Kind() != types.MethodVal || planUnderlyingInterface(selected.Recv()) {
+								inventory.dynamic = append(inventory.dynamic, site+"->"+planQualifiedFunction(callable))
 								return true
 							}
 						}
@@ -9680,13 +9680,13 @@ func trancheB1BuildPostFreezeClosure(pkg *typedProductionPackage) (trancheB1Post
 							violations = append(violations, site+" reaches forbidden post-freeze source function "+callable.Name())
 						}
 						if _, exists := functionDecls[callable]; !exists {
-							inventory.dynamic = append(inventory.dynamic, site+"->"+trancheB1QualifiedFunction(callable))
+							inventory.dynamic = append(inventory.dynamic, site+"->"+planQualifiedFunction(callable))
 						} else if !queued[callable] {
 							queued[callable] = true
 							queue = append(queue, callable)
 						}
 					} else {
-						inventory.external = append(inventory.external, trancheB1QualifiedFunction(callable))
+						inventory.external = append(inventory.external, planQualifiedFunction(callable))
 					}
 				default:
 					inventory.dynamic = append(inventory.dynamic, site+"->call-through-"+object.Name())
@@ -9703,7 +9703,7 @@ func trancheB1BuildPostFreezeClosure(pkg *typedProductionPackage) (trancheB1Post
 				}
 				if variable, ok := object.(*types.Var); ok {
 					switch {
-					case variable == retainedNomadDatacenter && trancheB1IdentifierIsRead(typed, parents):
+					case variable == retainedNomadDatacenter && planIdentifierIsRead(typed, parents):
 						position := guardPosition(pkg.fset, typed.Pos())
 						violations = append(violations, fmt.Sprintf("%s reads forbidden retained nomadClient.datacenter at %s:%d:%d", site, filepath.Base(position.Filename), position.Line, position.Column))
 					case serviceFields[variable] && variable.Name() != "nomadClient":
@@ -9730,7 +9730,7 @@ func trancheB1BuildPostFreezeClosure(pkg *typedProductionPackage) (trancheB1Post
 				}
 				call, direct := parents[expression].(*ast.CallExpr)
 				if !direct || call.Fun != expression {
-					inventory.dynamic = append(inventory.dynamic, site+"->"+trancheB1QualifiedFunction(function))
+					inventory.dynamic = append(inventory.dynamic, site+"->"+planQualifiedFunction(function))
 				}
 			}
 			return true
@@ -9739,16 +9739,16 @@ func trancheB1BuildPostFreezeClosure(pkg *typedProductionPackage) (trancheB1Post
 
 	submitDecl := functionDecls[submit]
 	if submitDecl == nil || submitDecl.Body == nil {
-		return trancheB1PostFreezeInventory{}, fmt.Errorf("Service.Submit declaration is absent")
+		return planPostFreezeInventory{}, fmt.Errorf("Service.Submit declaration is absent")
 	}
-	submitFile, submitParents := trancheB1FileAndParentsForNode(pkg, parentsByFile, submitDecl)
+	submitFile, submitParents := planFileAndParentsForNode(pkg, parentsByFile, submitDecl)
 	_ = submitFile
 	resolverStatement := -1
 	for index, statement := range submitDecl.Body.List {
 		found := false
 		ast.Inspect(statement, func(node ast.Node) bool {
 			call, ok := node.(*ast.CallExpr)
-			if ok && trancheB1CallObject(pkg, call) == resolver {
+			if ok && planCallObject(pkg, call) == resolver {
 				found = true
 				return false
 			}
@@ -9760,7 +9760,7 @@ func trancheB1BuildPostFreezeClosure(pkg *typedProductionPackage) (trancheB1Post
 		}
 	}
 	if resolverStatement < 0 {
-		return trancheB1PostFreezeInventory{}, fmt.Errorf("Service.Submit resolver return continuation was not found")
+		return planPostFreezeInventory{}, fmt.Errorf("Service.Submit resolver return continuation was not found")
 	}
 	for _, statement := range submitDecl.Body.List[resolverStatement+1:] {
 		processNode(statement, "es/admission/submit.go:Service.Submit#post-freeze", submitParents, true)
@@ -9776,12 +9776,12 @@ func trancheB1BuildPostFreezeClosure(pkg *typedProductionPackage) (trancheB1Post
 		processed[function] = true
 		declaration := functionDecls[function]
 		if declaration == nil || declaration.Body == nil {
-			violations = append(violations, "reachable package-local function has no direct declaration: "+trancheB1QualifiedFunction(function))
+			violations = append(violations, "reachable package-local function has no direct declaration: "+planQualifiedFunction(function))
 			continue
 		}
 		site := functionSites[function]
 		inventory.reachable = append(inventory.reachable, site)
-		_, parents := trancheB1FileAndParentsForNode(pkg, parentsByFile, declaration)
+		_, parents := planFileAndParentsForNode(pkg, parentsByFile, declaration)
 		processNode(declaration.Body, site, parents, false)
 	}
 	sort.Strings(inventory.reachable)
@@ -9796,7 +9796,7 @@ func trancheB1BuildPostFreezeClosure(pkg *typedProductionPackage) (trancheB1Post
 	return inventory, nil
 }
 
-func trancheB1SelectedStructuredCallIdentity(pkg *typedProductionPackage, object types.Object) (string, bool) {
+func planSelectedStructuredCallIdentity(pkg *typedProductionPackage, object types.Object) (string, bool) {
 	function, ok := object.(*types.Func)
 	if !ok || function.Pkg() == nil {
 		return "", false
@@ -9809,7 +9809,7 @@ func trancheB1SelectedStructuredCallIdentity(pkg *typedProductionPackage, object
 			return "", false
 		}
 	}
-	identity := trancheB1QualifiedFunction(function)
+	identity := planQualifiedFunction(function)
 	switch identity {
 	case "bytes:bytes.NewReader", "encoding/json:(*encoding/json.Decoder).Decode", "encoding/json:encoding/json.NewDecoder", "io:io.ReadAll":
 		return identity, true
@@ -9817,12 +9817,12 @@ func trancheB1SelectedStructuredCallIdentity(pkg *typedProductionPackage, object
 		return "", false
 	}
 }
-func trancheB1LookupFunction(pkg *typedProductionPackage, name string) (*types.Func, bool) {
+func planLookupFunction(pkg *typedProductionPackage, name string) (*types.Func, bool) {
 	function, ok := pkg.pkg.Scope().Lookup(name).(*types.Func)
 	return function, ok
 }
 
-func trancheB1LookupMethod(pkg *typedProductionPackage, receiverName string, methodName string) (*types.Func, bool) {
+func planLookupMethod(pkg *typedProductionPackage, receiverName string, methodName string) (*types.Func, bool) {
 	typeName, ok := pkg.pkg.Scope().Lookup(receiverName).(*types.TypeName)
 	if !ok {
 		return nil, false
@@ -9842,7 +9842,7 @@ func trancheB1LookupMethod(pkg *typedProductionPackage, receiverName string, met
 	return function, ok
 }
 
-func trancheB1NamedStructFields(pkg *typedProductionPackage, name string) map[*types.Var]bool {
+func planNamedStructFields(pkg *typedProductionPackage, name string) map[*types.Var]bool {
 	result := make(map[*types.Var]bool)
 	typeName, ok := pkg.pkg.Scope().Lookup(name).(*types.TypeName)
 	if !ok {
@@ -9866,8 +9866,8 @@ func trancheB1NamedStructFields(pkg *typedProductionPackage, name string) map[*t
 	return result
 }
 
-func trancheB1NamedStructField(pkg *typedProductionPackage, typeName string, fieldName string) *types.Var {
-	for field := range trancheB1NamedStructFields(pkg, typeName) {
+func planNamedStructField(pkg *typedProductionPackage, typeName string, fieldName string) *types.Var {
+	for field := range planNamedStructFields(pkg, typeName) {
 		if field.Name() == fieldName {
 			return field
 		}
@@ -9875,7 +9875,7 @@ func trancheB1NamedStructField(pkg *typedProductionPackage, typeName string, fie
 	return nil
 }
 
-func trancheB1IdentifierIsRead(identifier *ast.Ident, parents map[ast.Node]ast.Node) bool {
+func planIdentifierIsRead(identifier *ast.Ident, parents map[ast.Node]ast.Node) bool {
 	expression := ast.Expr(identifier)
 	if selector, ok := parents[identifier].(*ast.SelectorExpr); ok && selector.Sel == identifier {
 		expression = selector
@@ -9895,7 +9895,7 @@ func trancheB1IdentifierIsRead(identifier *ast.Ident, parents map[ast.Node]ast.N
 	return true
 }
 
-func trancheB1CallObject(pkg *typedProductionPackage, call *ast.CallExpr) types.Object {
+func planCallObject(pkg *typedProductionPackage, call *ast.CallExpr) types.Object {
 	switch function := call.Fun.(type) {
 	case *ast.Ident:
 		return pkg.info.Uses[function]
@@ -9909,7 +9909,7 @@ func trancheB1CallObject(pkg *typedProductionPackage, call *ast.CallExpr) types.
 	}
 }
 
-func trancheB1UnderlyingInterface(value types.Type) bool {
+func planUnderlyingInterface(value types.Type) bool {
 	if pointer, ok := value.(*types.Pointer); ok {
 		value = pointer.Elem()
 	}
@@ -9917,7 +9917,7 @@ func trancheB1UnderlyingInterface(value types.Type) bool {
 	return ok
 }
 
-func trancheB1QualifiedFunction(function *types.Func) string {
+func planQualifiedFunction(function *types.Func) string {
 	path := "<builtin>"
 	if function.Pkg() != nil {
 		path = function.Pkg().Path()
@@ -9925,12 +9925,12 @@ func trancheB1QualifiedFunction(function *types.Func) string {
 	return path + ":" + function.FullName()
 }
 
-func trancheB1ObjectIdentity(object types.Object) string {
+func planObjectIdentity(object types.Object) string {
 	if object == nil {
 		return "<nil>"
 	}
 	if function, ok := object.(*types.Func); ok {
-		return trancheB1QualifiedFunction(function)
+		return planQualifiedFunction(function)
 	}
 	return types.ObjectString(object, func(pkg *types.Package) string {
 		if pkg == nil {
@@ -9940,7 +9940,7 @@ func trancheB1ObjectIdentity(object types.Object) string {
 	})
 }
 
-func trancheB1FileAndParentsForNode(pkg *typedProductionPackage, parentsByFile map[string]map[ast.Node]ast.Node, wanted ast.Node) (string, map[ast.Node]ast.Node) {
+func planFileAndParentsForNode(pkg *typedProductionPackage, parentsByFile map[string]map[ast.Node]ast.Node, wanted ast.Node) (string, map[ast.Node]ast.Node) {
 	for fileName, file := range pkg.files {
 		if file.Pos() <= wanted.Pos() && wanted.End() <= file.End() {
 			return fileName, parentsByFile[fileName]
@@ -10472,7 +10472,7 @@ func validateStaticArchiveCompletionBody(pkg *typedProductionPackage) error {
 	return nil
 }
 
-func validateTrancheASemanticCallFlow(pkg *typedProductionPackage) error {
+func validateSemanticCallFlow(pkg *typedProductionPackage) error {
 	if err := validateSemanticCallSequence(pkg, "", "claimStagingCustodyFromQualifiedRoot", []semanticCallDefinition{
 		{label: "revalidate configured root", receiver: "qualifiedDirectory", name: "verifyVisible"},
 		{label: "exclusively create run root", importPath: "golang.org/x/sys/unix", name: "Mkdirat"},
@@ -10547,7 +10547,7 @@ func validateSemanticCallSequence(pkg *typedProductionPackage, callerReceiver st
 			if !ok {
 				return true
 			}
-			object := trancheB1CallObject(pkg, call)
+			object := planCallObject(pkg, call)
 			for _, step := range steps {
 				if object != step.target {
 					continue
@@ -10609,13 +10609,13 @@ func resolveSemanticCallTarget(pkg *typedProductionPackage, definition semanticC
 		return found, nil
 	}
 	if definition.receiver != "" {
-		function, ok := trancheB1LookupMethod(pkg, definition.receiver, definition.name)
+		function, ok := planLookupMethod(pkg, definition.receiver, definition.name)
 		if !ok {
 			return nil, fmt.Errorf("method %s.%s is missing", definition.receiver, definition.name)
 		}
 		return function, nil
 	}
-	function, ok := trancheB1LookupFunction(pkg, definition.name)
+	function, ok := planLookupFunction(pkg, definition.name)
 	if !ok {
 		return nil, fmt.Errorf("function %s is missing", definition.name)
 	}
@@ -10722,11 +10722,11 @@ func (s *Service) Submit() {
 	}
 }
 
-func TestTrancheAResourceAndFilesystemCustodySourceGuardrails(t *testing.T) {
+func TestResourceAndFilesystemCustodySourceGuardrails(t *testing.T) {
 	views := loadTypedProductionPackages(t, "./es/admission")
 	for _, view := range views {
 		pkg := requireTypedProductionPackage(t, view.packages, "execution-substrate/es/admission")
-		if err := validateTrancheASemanticCallFlow(pkg); err != nil {
+		if err := validateSemanticCallFlow(pkg); err != nil {
 			t.Fatalf("%s: %v", view.target, err)
 		}
 		platformObserver := requirePackageFunction(t, pkg, "platformObserveExecutionRoots")
@@ -10920,9 +10920,9 @@ func assertSingleTypedParameter(t *testing.T, rel string, name string, want stri
 	t.Fatalf("%s not found in %s", name, rel)
 }
 
-func TestWorkstreamCPrepareStaysBoundedAndAvoidsDescriptorGrammar(t *testing.T) {
+func TestPrepareStaysBoundedAndAvoidsDescriptorGrammar(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
@@ -10968,7 +10968,7 @@ func TestWorkstreamCPrepareStaysBoundedAndAvoidsDescriptorGrammar(t *testing.T) 
 		t.Fatalf("expected prepare to use discovery, evidence, runtime-config, and bounded policy payload reads, got %v", arsCalls)
 	}
 
-	payload := mustMarshalWorkstreamCTestJSON(t, result)
+	payload := mustMarshalAdmissionTestJSON(t, result)
 	assertTextOmitsAll(t, payload,
 		`"run_id"`,
 		`"status"`,
@@ -10991,7 +10991,7 @@ func TestWorkstreamCPrepareStaysBoundedAndAvoidsDescriptorGrammar(t *testing.T) 
 	)
 }
 
-func TestWorkstreamCAdmissionConsumesDiscoveryEvidencePackageIdentityAndRuntimeClaims(t *testing.T) {
+func TestAdmissionConsumesDiscoveryEvidencePackageIdentityAndRuntimeClaims(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service := fixture.service()
 	request := fixture.prepareRequest()
@@ -10999,7 +10999,7 @@ func TestWorkstreamCAdmissionConsumesDiscoveryEvidencePackageIdentityAndRuntimeC
 		"C1_ALLOWED_ENV": "true",
 	}
 
-	evidence := signedWorkstreamAEvidence(t, fixture, func(record *evidencev1.ArtifactEvidence) {
+	evidence := signedAdmissionEvidence(t, fixture, func(record *evidencev1.ArtifactEvidence) {
 		record.Claims.Admission.Execution.Runtime.EnvironmentVariables = []string{"C1_ALLOWED_ENV"}
 		record.Claims.Admission.Execution.Runtime.RequiredCapabilities = []string{"c1-special-runtime"}
 		record.Claims.Admission.Execution.Workload.TargetPlatform = "docker"
@@ -11036,7 +11036,7 @@ func TestWorkstreamCAdmissionConsumesDiscoveryEvidencePackageIdentityAndRuntimeC
 	}
 }
 
-func TestWorkstreamCAdmissionKeepsPayloadDigestAndPackageIdentityMismatchDistinct(t *testing.T) {
+func TestAdmissionKeepsPayloadDigestAndPackageIdentityMismatchDistinct(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service := fixture.service()
 	request := fixture.prepareRequest()
@@ -11072,9 +11072,9 @@ func TestWorkstreamCAdmissionKeepsPayloadDigestAndPackageIdentityMismatchDistinc
 	}
 }
 
-func TestWorkstreamCPrepareRejectsUnsupportedRuntimeProfileWithoutRunState(t *testing.T) {
+func TestPrepareRejectsUnsupportedRuntimeProfileWithoutRunState(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
@@ -11116,9 +11116,9 @@ func TestWorkstreamCPrepareRejectsUnsupportedRuntimeProfileWithoutRunState(t *te
 	}
 }
 
-func TestWorkstreamCSubmitRejectsSyncModeBeforeAdmission(t *testing.T) {
+func TestSubmitRejectsSyncModeBeforeAdmission(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 	request := fixture.prepareRequest()
 	request.Mode = ExecutionModeSync
 
@@ -11140,9 +11140,9 @@ func TestWorkstreamCSubmitRejectsSyncModeBeforeAdmission(t *testing.T) {
 	assertDirectoryEmpty(t, resultsRoot)
 }
 
-func TestWorkstreamCSubmitDoesNotBypassAdmissionBeforePayloadOrNomad(t *testing.T) {
+func TestSubmitDoesNotBypassAdmissionBeforePayloadOrNomad(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 	request := fixture.prepareRequest()
 	request.Mode = ExecutionModeAsync
 	request.Invocation.DerivationSpecDigest = labeledDigest("ff")
@@ -11174,9 +11174,9 @@ func TestWorkstreamCSubmitDoesNotBypassAdmissionBeforePayloadOrNomad(t *testing.
 	}
 }
 
-func TestWorkstreamCSubmitReceiptRemainsBoundedAndHidesSchedulerIdentifiers(t *testing.T) {
+func TestSubmitReceiptRemainsBoundedAndHidesSchedulerIdentifiers(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, _, _ := newWorkstreamCTestService(t, fixture)
+	service, _, _ := newAdmissionTestService(t, fixture)
 	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
@@ -11253,7 +11253,7 @@ func TestWorkstreamCSubmitReceiptRemainsBoundedAndHidesSchedulerIdentifiers(t *t
 		t.Fatalf("expected submit to use discovery, evidence, runtime-config, and payload reads only, got %v", arsCalls)
 	}
 
-	payload := mustMarshalWorkstreamCTestJSON(t, result)
+	payload := mustMarshalAdmissionTestJSON(t, result)
 	assertJSONFieldsExact(t, result, "success", "submitted", "run_id", "status", "authority_handoff")
 	assertTextOmitsAll(t, payload,
 		`"attempt"`,
@@ -11295,7 +11295,7 @@ func TestWorkstreamCSubmitReceiptRemainsBoundedAndHidesSchedulerIdentifiers(t *t
 	)
 }
 
-func TestWorkstreamC2PublicSubmitAndLifecycleDTOsExcludeCPRunControlGrammar(t *testing.T) {
+func TestPublicSubmitAndLifecycleDTOsExcludeCPRunControlGrammar(t *testing.T) {
 	fieldNames := collectJSONFieldNames(t,
 		SubmitResult{},
 		ExecutionStatusResult{},
@@ -11348,7 +11348,7 @@ func TestWorkstreamC2PublicSubmitAndLifecycleDTOsExcludeCPRunControlGrammar(t *t
 	}
 }
 
-func TestWorkstreamC3PublicResultAuthorityAndOutcomeDTOsExcludeRunControlAndLiveAuthorityFields(t *testing.T) {
+func TestPublicResultAuthorityAndOutcomeDTOsExcludeRunControlAndLiveAuthorityFields(t *testing.T) {
 	fieldNames := collectJSONFieldNames(t,
 		SubmitResult{},
 		ExecutionStatusResult{},
@@ -11428,7 +11428,7 @@ func TestWorkstreamC3PublicResultAuthorityAndOutcomeDTOsExcludeRunControlAndLive
 	}
 }
 
-func TestWorkstreamC4RuntimeIdentityVaultPublicDTOsExcludeCredentialLeaseAndRawSPIREFields(t *testing.T) {
+func TestRuntimeIdentityVaultPublicDTOsExcludeCredentialLeaseAndRawSPIREFields(t *testing.T) {
 	fieldNames := collectJSONFieldNames(t,
 		SubmitResult{},
 		ExecutionStatusResult{},
@@ -11450,7 +11450,7 @@ func TestWorkstreamC4RuntimeIdentityVaultPublicDTOsExcludeCredentialLeaseAndRawS
 		ProducerOutcomeEvidenceSurfaceDeclaration{},
 	)
 
-	for _, forbidden := range workstreamC4ForbiddenCredentialFieldNames() {
+	for _, forbidden := range forbiddenCredentialFieldNames() {
 		if fieldNames.accepts(forbidden) {
 			t.Fatalf("C4 public DTOs must not expose runtime credential, Vault lease, or raw SPIRE field %q", forbidden)
 		}
@@ -11473,7 +11473,7 @@ func TestWorkstreamC4RuntimeIdentityVaultPublicDTOsExcludeCredentialLeaseAndRawS
 	}
 }
 
-func TestWorkstreamC4AuthorityHandoffCarriesOnlyNonSecretRuntimeIdentityVaultMetadata(t *testing.T) {
+func TestAuthorityHandoffCarriesOnlyNonSecretRuntimeIdentityVaultMetadata(t *testing.T) {
 	handoff := buildResolvedExecutionAuthorityHandoff(newExecutionAuthorityHandoffProjection(
 		executionRuntimeProfile{
 			name: runtimeProfileControlPlaneNormalShell,
@@ -11517,8 +11517,8 @@ func TestWorkstreamC4AuthorityHandoffCarriesOnlyNonSecretRuntimeIdentityVaultMet
 		t.Fatalf("expected workload-zone Vault handoff metadata only, got %+v", handoff)
 	}
 
-	payload := mustMarshalWorkstreamCTestJSON(t, handoff)
-	assertTextOmitsAll(t, payload, workstreamC4ForbiddenCredentialJSONKeys()...)
+	payload := mustMarshalAdmissionTestJSON(t, handoff)
+	assertTextOmitsAll(t, payload, forbiddenCredentialJSONKeys()...)
 	assertTextOmitsAll(t, payload,
 		"/run/spire/sockets/agent.sock",
 		"/run/spire/server/private/api.sock",
@@ -11527,7 +11527,7 @@ func TestWorkstreamC4AuthorityHandoffCarriesOnlyNonSecretRuntimeIdentityVaultMet
 	)
 }
 
-func TestWorkstreamC4AuthorityHandoffRecoveryIgnoresCredentialLikeSubmittedEnv(t *testing.T) {
+func TestAuthorityHandoffRecoveryIgnoresCredentialLikeSubmittedEnv(t *testing.T) {
 	env := map[string]string{
 		runtimeIdentityEndpointEnvKey:      "unix:///run/es-runtime-identity/run-0123456789abcdef/endpoint",
 		"VAULT_ADDR":                       "https://vault.internal:8200",
@@ -11558,8 +11558,8 @@ func TestWorkstreamC4AuthorityHandoffRecoveryIgnoresCredentialLikeSubmittedEnv(t
 	if !ok {
 		t.Fatal("expected authority handoff recovery from submitted non-secret runtime metadata")
 	}
-	payload := mustMarshalWorkstreamCTestJSON(t, handoff)
-	assertTextOmitsAll(t, payload, workstreamC4ForbiddenCredentialJSONKeys()...)
+	payload := mustMarshalAdmissionTestJSON(t, handoff)
+	assertTextOmitsAll(t, payload, forbiddenCredentialJSONKeys()...)
 	assertTextOmitsAll(t, payload,
 		"blocked-test-value",
 		"/run/spire/sockets/agent.sock",
@@ -11567,7 +11567,7 @@ func TestWorkstreamC4AuthorityHandoffRecoveryIgnoresCredentialLikeSubmittedEnv(t
 	)
 }
 
-func TestWorkstreamCLifecycleProjectionAndCancelReceiptsHideNomadIdentifiers(t *testing.T) {
+func TestLifecycleProjectionAndCancelReceiptsHideNomadIdentifiers(t *testing.T) {
 	service := Service{
 		cfg: minimalLifecycleConfig(t),
 		nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -11597,7 +11597,7 @@ func TestWorkstreamCLifecycleProjectionAndCancelReceiptsHideNomadIdentifiers(t *
 	if statusResult.OutcomeEvidence.LifecycleProjection == nil || statusResult.OutcomeEvidence.LifecycleProjection.Revision != statusResult.LifecycleProjection.Revision {
 		t.Fatalf("expected status outcome evidence to repeat the opaque lifecycle projection, got %+v", statusResult.OutcomeEvidence)
 	}
-	statusPayload := mustMarshalWorkstreamCTestJSON(t, statusResult)
+	statusPayload := mustMarshalAdmissionTestJSON(t, statusResult)
 	assertTextOmitsAll(t, statusPayload,
 		`"job_id"`,
 		`"allocation_id"`,
@@ -11619,7 +11619,7 @@ func TestWorkstreamCLifecycleProjectionAndCancelReceiptsHideNomadIdentifiers(t *
 	if cancelResult.OutcomeEvidence.ProviderTerminalObserved == nil || *cancelResult.OutcomeEvidence.ProviderTerminalObserved {
 		t.Fatalf("expected bounded cancel receipt without terminal truth claim, got %+v", cancelResult)
 	}
-	cancelPayload := mustMarshalWorkstreamCTestJSON(t, cancelResult)
+	cancelPayload := mustMarshalAdmissionTestJSON(t, cancelResult)
 	assertTextOmitsAll(t, cancelPayload,
 		`"job_id"`,
 		`"allocation_id"`,
@@ -11635,7 +11635,7 @@ func TestWorkstreamCLifecycleProjectionAndCancelReceiptsHideNomadIdentifiers(t *
 	)
 }
 
-func TestWorkstreamC2LifecycleProjectionRevisionIsOpaqueNomadReadCoordinationOnly(t *testing.T) {
+func TestLifecycleProjectionRevisionIsOpaqueNomadReadCoordinationOnly(t *testing.T) {
 	service := Service{
 		cfg: minimalLifecycleConfig(t),
 		nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -11683,7 +11683,7 @@ func TestWorkstreamC2LifecycleProjectionRevisionIsOpaqueNomadReadCoordinationOnl
 		t.Fatalf("expected outcome evidence to repeat opaque projection token, got %+v", result.OutcomeEvidence)
 	}
 
-	payload := mustMarshalWorkstreamCTestJSON(t, result)
+	payload := mustMarshalAdmissionTestJSON(t, result)
 	assertTextOmitsAll(t, payload,
 		`"nomad_job_id"`,
 		`"job_id"`,
@@ -11703,7 +11703,7 @@ func TestWorkstreamC2LifecycleProjectionRevisionIsOpaqueNomadReadCoordinationOnl
 	)
 }
 
-func TestWorkstreamCAuthorityHandoffAndOutcomeEvidenceRemainBoundedNonAuthority(t *testing.T) {
+func TestAuthorityHandoffAndOutcomeEvidenceRemainBoundedNonAuthority(t *testing.T) {
 	handoff := buildResolvedExecutionAuthorityHandoff(newExecutionAuthorityHandoffProjection(
 		executionRuntimeProfile{name: runtimeProfileDefaultStaticScript},
 		runtimeIdentityHandoff{
@@ -11728,7 +11728,7 @@ func TestWorkstreamCAuthorityHandoffAndOutcomeEvidenceRemainBoundedNonAuthority(
 	}
 
 	projection := LifecycleProjection{Source: lifecycleProjectionSourceNomad, Revision: "opaque-c1-read-token"}
-	payload := mustMarshalWorkstreamCTestJSON(t, struct {
+	payload := mustMarshalAdmissionTestJSON(t, struct {
 		AuthorityHandoff ExecutionAuthorityHandoff  `json:"authority_handoff"`
 		OutcomeEvidence  []ExecutionOutcomeEvidence `json:"outcome_evidence"`
 	}{
@@ -11776,7 +11776,7 @@ func TestWorkstreamCAuthorityHandoffAndOutcomeEvidenceRemainBoundedNonAuthority(
 	)
 }
 
-func TestWorkstreamC3DefaultAuthorityHandoffExcludesLiveCredentialAndRetainedResultAuthority(t *testing.T) {
+func TestDefaultAuthorityHandoffExcludesLiveCredentialAndRetainedResultAuthority(t *testing.T) {
 	handoff := buildResolvedExecutionAuthorityHandoff(newExecutionAuthorityHandoffProjection(
 		executionRuntimeProfile{name: runtimeProfileDefaultStaticScript},
 		runtimeIdentityHandoff{
@@ -11794,7 +11794,7 @@ func TestWorkstreamC3DefaultAuthorityHandoffExcludesLiveCredentialAndRetainedRes
 		stagedWorkloadTrustMaterial{},
 	))
 
-	payload := mustMarshalWorkstreamCTestJSON(t, handoff)
+	payload := mustMarshalAdmissionTestJSON(t, handoff)
 	assertTextOmitsAll(t, payload,
 		`"token"`,
 		`"lease"`,
@@ -11816,7 +11816,7 @@ func TestWorkstreamC3DefaultAuthorityHandoffExcludesLiveCredentialAndRetainedRes
 	)
 }
 
-func TestWorkstreamC3ControlPlaneNormalShellAuthorityHandoffOnlyCarriesCredentialLocationCompatibility(t *testing.T) {
+func TestControlPlaneNormalShellAuthorityHandoffOnlyCarriesCredentialLocationCompatibility(t *testing.T) {
 	handoff := buildResolvedExecutionAuthorityHandoff(newExecutionAuthorityHandoffProjection(
 		executionRuntimeProfile{
 			name: runtimeProfileControlPlaneNormalShell,
@@ -11848,7 +11848,7 @@ func TestWorkstreamC3ControlPlaneNormalShellAuthorityHandoffOnlyCarriesCredentia
 		t.Fatalf("expected current non-secret credential-location compatibility metadata, got %+v", handoff.CodexCredentialLocation)
 	}
 
-	payload := mustMarshalWorkstreamCTestJSON(t, handoff)
+	payload := mustMarshalAdmissionTestJSON(t, handoff)
 	assertTextOmitsAll(t, payload,
 		`"token"`,
 		`"lease"`,
@@ -11870,7 +11870,7 @@ func TestWorkstreamC3ControlPlaneNormalShellAuthorityHandoffOnlyCarriesCredentia
 	)
 }
 
-func TestWorkstreamC3OutcomeEvidenceLabelsRemainBoundedCompatibilityVocabulary(t *testing.T) {
+func TestOutcomeEvidenceLabelsRemainBoundedCompatibilityVocabulary(t *testing.T) {
 	projection := LifecycleProjection{Source: lifecycleProjectionSourceNomad, Revision: "opaque-c3-read-token"}
 
 	tests := []struct {
@@ -11926,7 +11926,7 @@ func TestWorkstreamC3OutcomeEvidenceLabelsRemainBoundedCompatibilityVocabulary(t
 			if !reflect.DeepEqual(tt.evidence, tt.want) {
 				t.Fatalf("outcome evidence label compatibility changed: got %+v want %+v", tt.evidence, tt.want)
 			}
-			payload := mustMarshalWorkstreamCTestJSON(t, tt.evidence)
+			payload := mustMarshalAdmissionTestJSON(t, tt.evidence)
 			assertTextOmitsAll(t, payload,
 				`"scheduler_id"`,
 				`"workflow"`,
@@ -11941,7 +11941,7 @@ func TestWorkstreamC3OutcomeEvidenceLabelsRemainBoundedCompatibilityVocabulary(t
 	}
 }
 
-func TestWorkstreamC5LifecycleCompatibilityDTOsAndEvidenceStayNonAuthority(t *testing.T) {
+func TestLifecycleCompatibilityDTOsAndEvidenceStayNonAuthority(t *testing.T) {
 	fieldNames := collectJSONFieldNames(t,
 		ExecutionStatusResult{},
 		ExecutionCancelResult{},
@@ -12076,7 +12076,7 @@ func TestWorkstreamC5LifecycleCompatibilityDTOsAndEvidenceStayNonAuthority(t *te
 		t.Fatalf("unexpected C5 cancel outcome evidence %+v", evidenceBySurface["cancel"])
 	}
 
-	payload := mustMarshalWorkstreamCTestJSON(t, evidenceBySurface)
+	payload := mustMarshalAdmissionTestJSON(t, evidenceBySurface)
 	assertTextOmitsAll(t, payload,
 		`"review":`,
 		`"checkpoint":`,
@@ -12108,7 +12108,7 @@ func TestWorkstreamC5LifecycleCompatibilityDTOsAndEvidenceStayNonAuthority(t *te
 	)
 }
 
-func TestWorkstreamCLifecycleProjectionAuthorityLabelsStayNomadReadModelOnly(t *testing.T) {
+func TestLifecycleProjectionAuthorityLabelsStayNomadReadModelOnly(t *testing.T) {
 	fieldNames := collectJSONFieldNames(t,
 		ExecutionStatusResult{},
 		ExecutionCancelResult{},
@@ -12118,7 +12118,7 @@ func TestWorkstreamCLifecycleProjectionAuthorityLabelsStayNomadReadModelOnly(t *
 		ExecutionResultBundle{},
 	)
 
-	for _, forbidden := range workstreamCLifecycleProjectionAuthorityForbiddenFields() {
+	for _, forbidden := range lifecycleProjectionAuthorityForbiddenFields() {
 		if fieldNames.accepts(forbidden) {
 			t.Fatalf("lifecycle/status projection DTOs must not expose authority field %q", forbidden)
 		}
@@ -12157,7 +12157,7 @@ func TestWorkstreamCLifecycleProjectionAuthorityLabelsStayNomadReadModelOnly(t *
 		t.Fatal("expected status/logs/cancel labels to stay Nomad-backed and result labels to stay retained-result-store backed")
 	}
 
-	payload := mustMarshalWorkstreamCTestJSON(t, struct {
+	payload := mustMarshalAdmissionTestJSON(t, struct {
 		Status ExecutionStatusResult          `json:"status"`
 		Logs   ExecutionOutcomeEvidence       `json:"logs"`
 		Result ExecutionOutcomeEvidence       `json:"result"`
@@ -12182,7 +12182,7 @@ func TestWorkstreamCLifecycleProjectionAuthorityLabelsStayNomadReadModelOnly(t *
 		},
 		Meta: map[string]LifecycleProjection{"same_run_read_model": projection},
 	})
-	assertTextOmitsAll(t, payload, workstreamCLifecycleProjectionAuthorityForbiddenJSONTerms()...)
+	assertTextOmitsAll(t, payload, lifecycleProjectionAuthorityForbiddenJSONTerms()...)
 	assertTextOmitsAll(t, payload,
 		"exec-run-0123456789abcdef",
 		"alloc-authority",
@@ -12194,7 +12194,7 @@ func TestWorkstreamCLifecycleProjectionAuthorityLabelsStayNomadReadModelOnly(t *
 	)
 }
 
-func TestWorkstreamC2ControlPlaneNormalShellCompatibilitySurfaceUnchanged(t *testing.T) {
+func TestControlPlaneNormalShellProfileKeepsImageAndMetadata(t *testing.T) {
 	if runtimeProfileAnnotationKey != "execution_substrate.runtime_profile" {
 		t.Fatalf("runtime profile annotation compatibility key changed to %q", runtimeProfileAnnotationKey)
 	}
@@ -12225,9 +12225,9 @@ func TestWorkstreamC2ControlPlaneNormalShellCompatibilitySurfaceUnchanged(t *tes
 	}
 }
 
-func TestWorkstreamCRuntimeSupportFixtureIsHermetic(t *testing.T) {
+func TestRuntimeSupportFixtureIsHermetic(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, fixture)
+	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 	runtimeSupportPath := service.cfg.Execution.RuntimeSupportBinary
 
 	if !filepath.IsAbs(runtimeSupportPath) {
@@ -12278,7 +12278,7 @@ func TestWorkstreamCRuntimeSupportFixtureIsHermetic(t *testing.T) {
 	assertDirectoryEmpty(t, resultsRoot)
 }
 
-func newWorkstreamCTestService(t *testing.T, fixture preparedArtifactFixture) (*Service, string, string) {
+func newAdmissionTestService(t *testing.T, fixture preparedArtifactFixture) (*Service, string, string) {
 	t.Helper()
 
 	stagingRoot := physicalTestTempDir(t)
@@ -12366,7 +12366,7 @@ func assertDirectoryEmpty(t *testing.T, dir string) {
 	}
 }
 
-func mustMarshalWorkstreamCTestJSON(t *testing.T, payload any) string {
+func mustMarshalAdmissionTestJSON(t *testing.T, payload any) string {
 	t.Helper()
 
 	data, err := json.Marshal(payload)
@@ -12407,7 +12407,7 @@ func assertTextOmitsAll(t *testing.T, text string, forbidden ...string) {
 	}
 }
 
-func workstreamC4ForbiddenCredentialFieldNames() []string {
+func forbiddenCredentialFieldNames() []string {
 	return []string{
 		"vault_token",
 		"client_token",
@@ -12425,8 +12425,8 @@ func workstreamC4ForbiddenCredentialFieldNames() []string {
 	}
 }
 
-func workstreamC4ForbiddenCredentialJSONKeys() []string {
-	fields := workstreamC4ForbiddenCredentialFieldNames()
+func forbiddenCredentialJSONKeys() []string {
+	fields := forbiddenCredentialFieldNames()
 	keys := make([]string, 0, len(fields))
 	for _, field := range fields {
 		keys = append(keys, `"`+field+`":`)
@@ -12434,7 +12434,7 @@ func workstreamC4ForbiddenCredentialJSONKeys() []string {
 	return keys
 }
 
-func workstreamCLifecycleProjectionAuthorityForbiddenFields() []string {
+func lifecycleProjectionAuthorityForbiddenFields() []string {
 	return []string{
 		"nomad_job_id",
 		"job_id",
@@ -12472,8 +12472,8 @@ func workstreamCLifecycleProjectionAuthorityForbiddenFields() []string {
 	}
 }
 
-func workstreamCLifecycleProjectionAuthorityForbiddenJSONTerms() []string {
-	fields := workstreamCLifecycleProjectionAuthorityForbiddenFields()
+func lifecycleProjectionAuthorityForbiddenJSONTerms() []string {
+	fields := lifecycleProjectionAuthorityForbiddenFields()
 	terms := make([]string, 0, len(fields))
 	for _, field := range fields {
 		terms = append(terms, `"`+field+`":`)

@@ -993,7 +993,7 @@ test-only callers of `claimStagingCustody` are exactly:
 
 The direct test-only callers of `materializeExecutionInputs` are exactly:
 
-- `executionpackage_test.go:TestTrancheB2TrustMaterializationCauseUsesFixedPublicError`;
+- `executionpackage_test.go:TestTrustMaterializationCauseUsesFixedPublicError`;
 - `executionpackage_test.go:(*Service).stageExecutionInputs`;
 - `resolved_execution_plan_test.go:TestResolvedExecutionMaterialOwnsBytesBeforeHostMaterialization`;
 - `resolved_execution_plan_test.go:TestRuntimeSupportMaterialIdentityMatchesCapturedBytes`.

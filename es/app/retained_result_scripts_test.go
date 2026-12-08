@@ -53,7 +53,7 @@ func auditScriptSource(t *testing.T, scriptPath, body string, overrides ...strin
 	return command.CombinedOutput()
 }
 
-func TestRetainedResultAuditF1SetupAndWrapperRefuseUnsafeMetadataBeforeEffects(t *testing.T) {
+func TestRetainedResultSetupAndWrapperRefuseUnsafeMetadataBeforeEffects(t *testing.T) {
 	repoRoot := executionPlatformRepoRoot(t)
 	workspace := t.TempDir()
 	proofDir := filepath.Join(workspace, "proof")
@@ -153,7 +153,7 @@ run`
 	}
 }
 
-func TestRetainedResultAuditF1WrapperBuildsExactGuestMetadataArguments(t *testing.T) {
+func TestRetainedResultWrapperBuildsExactGuestMetadataArguments(t *testing.T) {
 	repoRoot := executionPlatformRepoRoot(t)
 	proofScript := filepath.Join(repoRoot, "scripts", "73_supported_local_proof.sh")
 	guestPath := "/opt/external auth /keys/key"
@@ -198,7 +198,7 @@ type review04ScriptFixture struct {
 	env         map[string]string
 }
 
-func newReview04ScriptFixture(t *testing.T) review04ScriptFixture {
+func newRetainedResultSetupFixture(t *testing.T) review04ScriptFixture {
 	t.Helper()
 	root := t.TempDir()
 	bin := filepath.Join(root, "bin")
@@ -349,14 +349,14 @@ func (fixture review04ScriptFixture) assertNoOperationalEffects(t *testing.T) {
 	}
 }
 
-func TestRetainedResultReview04SetupInvocationModes(t *testing.T) {
+func TestRetainedResultSetupInvocationModes(t *testing.T) {
 	for _, test := range []struct{ script, mode string }{
 		{"72_supported_local_setup.sh", "file"},
 		{"72_supported_local_setup.sh", "stdin"},
 		{"73_supported_local_proof.sh", "file"},
 	} {
 		t.Run(test.script+" "+test.mode+" help", func(t *testing.T) {
-			fixture := newReview04ScriptFixture(t)
+			fixture := newRetainedResultSetupFixture(t)
 			output, err := fixture.invoke(t, test.script, test.mode, "--help")
 			if err != nil || strings.Count(output, "Usage:") != 1 {
 				t.Fatalf("real help dispatcher failed: err=%v output=%q", err, output)
@@ -366,7 +366,7 @@ func TestRetainedResultReview04SetupInvocationModes(t *testing.T) {
 	}
 	for _, script := range []string{"72_supported_local_setup.sh", "73_supported_local_proof.sh"} {
 		t.Run(script+" sourced", func(t *testing.T) {
-			fixture := newReview04ScriptFixture(t)
+			fixture := newRetainedResultSetupFixture(t)
 			output, err := fixture.invoke(t, script, "source", "")
 			if err != nil || output != "SOURCE_OK\n" {
 				t.Fatalf("sourcing dispatched or hid production function: err=%v output=%q", err, output)
@@ -380,7 +380,7 @@ func TestRetainedResultReview04SetupInvocationModes(t *testing.T) {
 		{"73_supported_local_proof.sh", "file"},
 	} {
 		t.Run(test.script+" "+test.mode+" unknown", func(t *testing.T) {
-			fixture := newReview04ScriptFixture(t)
+			fixture := newRetainedResultSetupFixture(t)
 			output, err := fixture.invoke(t, test.script, test.mode, "unknown-action")
 			if err == nil || strings.Count(output, "Usage:") != 1 {
 				t.Fatalf("unknown action silently succeeded or missed dispatcher: err=%v output=%q", err, output)
@@ -390,7 +390,7 @@ func TestRetainedResultReview04SetupInvocationModes(t *testing.T) {
 	}
 }
 
-func TestRetainedResultReview04StdinSetupRejectsBeforeEffects(t *testing.T) {
+func TestRetainedResultStdinSetupRejectsBeforeEffects(t *testing.T) {
 	const refusal = "supported-local retained-result auth metadata or key placement is invalid\n"
 	for _, test := range []struct{ mode, variable, value string }{
 		{"file", "SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_STORE_ID", ""},
@@ -399,7 +399,7 @@ func TestRetainedResultReview04StdinSetupRejectsBeforeEffects(t *testing.T) {
 		{"stdin", "SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_ID", "Upper"},
 	} {
 		t.Run(test.mode+" "+test.variable+" "+test.value, func(t *testing.T) {
-			fixture := newReview04ScriptFixture(t)
+			fixture := newRetainedResultSetupFixture(t)
 			fixture.env[test.variable] = test.value
 			output, err := fixture.invoke(t, "72_supported_local_setup.sh", test.mode, "setup")
 			if err == nil || output != refusal {
@@ -414,10 +414,10 @@ func TestRetainedResultReview04StdinSetupRejectsBeforeEffects(t *testing.T) {
 	}
 }
 
-func TestRetainedResultReview04RootScopeRejectedBeforeEffects(t *testing.T) {
+func TestRetainedResultRootScopeRejectedBeforeEffects(t *testing.T) {
 	const refusal = "supported-local retained-result auth metadata or key placement is invalid\n"
 	t.Run("setup proof", func(t *testing.T) {
-		fixture := newReview04ScriptFixture(t)
+		fixture := newRetainedResultSetupFixture(t)
 		fixture.env["SUPPORTED_LOCAL_PROOF_DIR"] = "/"
 		output, err := fixture.invoke(t, "72_supported_local_setup.sh", "file", "setup")
 		if err == nil || output != "SUPPORTED_LOCAL_PROOF_DIR is unsafe\n" {
@@ -437,7 +437,7 @@ func TestRetainedResultReview04RootScopeRejectedBeforeEffects(t *testing.T) {
 		"SUPPORTED_LOCAL_HOST_PROOF_DIR",
 	} {
 		t.Run(variable, func(t *testing.T) {
-			fixture := newReview04ScriptFixture(t)
+			fixture := newRetainedResultSetupFixture(t)
 			fixture.env[variable] = "/"
 			output, err := fixture.invoke(t, "73_supported_local_proof.sh", "file", "run")
 			if err == nil || output != refusal {
@@ -452,7 +452,7 @@ func TestRetainedResultReview04RootScopeRejectedBeforeEffects(t *testing.T) {
 	}
 }
 
-func TestRetainedResultReview04ScopeContainment(t *testing.T) {
+func TestRetainedResultScopeContainment(t *testing.T) {
 	const key = "/opt/external auth /keys/key"
 	for _, test := range []struct {
 		name, key, scope string
@@ -472,7 +472,7 @@ func TestRetainedResultReview04ScopeContainment(t *testing.T) {
 		{"stale cleanup", "/tmp/es-proof-old/keys/key", "/opt/proof", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			fixture := newReview04ScriptFixture(t)
+			fixture := newRetainedResultSetupFixture(t)
 			command := exec.Command("/bin/bash", "-c",
 				`source "$1"; supported_local_validate_retained_result_auth "$2" "$3" "$4" "$5"`,
 				"bash", fixture.scriptPath("internal/supported_local_retained_result_auth.sh"),

@@ -73,7 +73,7 @@ func TestBoundedResponseAcquisitionRejectsOversizedContentLengthBeforeRead(t *te
 	}
 }
 
-func TestTrancheAResourceLimitLedgerConstantsAndAggregateCeiling(t *testing.T) {
+func TestResourceLimitLedgerConstantsAndAggregateCeiling(t *testing.T) {
 	tests := []struct {
 		name string
 		got  int64
@@ -103,7 +103,7 @@ func TestTrancheAResourceLimitLedgerConstantsAndAggregateCeiling(t *testing.T) {
 	}
 }
 
-func TestTrancheABoundedDependencyPublicErrorMappings(t *testing.T) {
+func TestBoundedDependencyPublicErrorMappings(t *testing.T) {
 	oversizedClient := func(t *testing.T, limit int64) *dependencyClient {
 		t.Helper()
 		return newArtifactRegistryTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -172,7 +172,7 @@ func TestBoundedDependencyHealthPreservesExtensionTolerance(t *testing.T) {
 	}
 }
 
-func TestTrancheAMountTransportLimitUsesPublicMountError(t *testing.T) {
+func TestMountTransportLimitUsesPublicMountError(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service := fixture.service()
 	service.arsClient = newArtifactRegistryTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -202,7 +202,7 @@ func TestTrancheAMountTransportLimitUsesPublicMountError(t *testing.T) {
 	}
 }
 
-func TestTrancheALocalMaterialBoundariesUseSelectedLimits(t *testing.T) {
+func TestLocalMaterialBoundariesUseSelectedLimits(t *testing.T) {
 	root := physicalTestTempDir(t)
 	runtimeSupport := filepath.Join(root, "runtime-support")
 	if err := os.WriteFile(runtimeSupport, nil, 0o700); err != nil {

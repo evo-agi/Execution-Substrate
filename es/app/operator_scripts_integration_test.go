@@ -29,8 +29,8 @@ import (
 )
 
 func TestBringupScriptUpCheckDownFullProfile(t *testing.T) {
-	requireSlice0BringupCapabilities(t)
-	requireSlice1RuntimeIdentityCapabilities(t)
+	requireBringupCapabilities(t)
+	requireRuntimeIdentityCapabilities(t)
 	keepWorkspace := os.Getenv("EXECUTION_PLATFORM_KEEP_TEST_WORKSPACE") == "1"
 
 	repoRoot := executionPlatformRepoRoot(t)
@@ -3973,7 +3973,7 @@ func itoa(t *testing.T, value int) string {
 	return strconv.Itoa(value)
 }
 
-func requireSlice0BringupCapabilities(t *testing.T) {
+func requireBringupCapabilities(t *testing.T) {
 	t.Helper()
 
 	if _, err := exec.LookPath("docker"); err != nil {
@@ -3994,7 +3994,7 @@ func requireSlice0BringupCapabilities(t *testing.T) {
 
 	server := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = w.Write([]byte("slice0-host-loopback-ok\n"))
+			_, _ = w.Write([]byte("bringup-host-loopback-ok\n"))
 		}),
 	}
 	defer server.Close()
@@ -4004,7 +4004,7 @@ func requireSlice0BringupCapabilities(t *testing.T) {
 
 	address := "http://" + listener.Addr().String()
 	output, err := exec.Command("docker", "run", "--rm", "--network", "host", "alpine:3.20", "wget", "-q", "-O", "-", address).CombinedOutput()
-	if err != nil || !strings.Contains(string(output), "slice0-host-loopback-ok") {
+	if err != nil || !strings.Contains(string(output), "bringup-host-loopback-ok") {
 		t.Skipf("slice 0 bringup requires Docker host networking that preserves host loopback; err=%v output=%s", err, string(output))
 	}
 }

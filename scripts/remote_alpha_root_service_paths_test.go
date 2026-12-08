@@ -967,7 +967,7 @@ func TestRootScriptByNameOwnershipChangesStayCounted(t *testing.T) {
 
 // The three steps the red-team found acting by name in service folders now
 // change owners and modes only through descriptors.
-func TestRedTeamFixedStepsChangeOwnersOnlyThroughDescriptors(t *testing.T) {
+func TestServiceFolderStepsChangeOwnersOnlyThroughDescriptors(t *testing.T) {
 	t.Parallel()
 	read := func(parts ...string) string {
 		return mustRead(t, filepath.Join(append([]string{executionSubstrateRepoRoot, "scripts"}, parts...)...))

@@ -1239,7 +1239,7 @@ func TestReplayExistingStateModeNotRepaired(t *testing.T) {
 // Each case runs in a child test process because the original blocking open
 // cannot be interrupted by canceling a Go context. The parent owns the bound.
 func TestReplayObjectFIFORefusal(t *testing.T) {
-	const childScenario = "ES_PR8_REPLAY_FIFO_CHILD_SCENARIO"
+	const childScenario = "ES_TEST_REPLAY_FIFO_CHILD_SCENARIO"
 	if scenario := os.Getenv(childScenario); scenario != "" {
 		runReplayObjectFIFOChild(t, scenario)
 		return
@@ -1251,8 +1251,8 @@ func TestReplayObjectFIFORefusal(t *testing.T) {
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestReplayObjectFIFORefusal$", "-test.v")
 			cmd.Env = append(os.Environ(), childScenario+"="+scenario)
 			output, err := cmd.CombinedOutput()
-			ready := []byte("PR8_FIFO_READY " + scenario + "\n")
-			done := []byte("PR8_FIFO_DONE " + scenario + "\n")
+			ready := []byte("REPLAY_FIFO_READY " + scenario + "\n")
+			done := []byte("REPLAY_FIFO_DONE " + scenario + "\n")
 			if !bytes.Contains(output, ready) {
 				t.Fatalf("FIFO helper did not reach the guarded open: error=%v output_sha256=%x", err, sha256.Sum256(output))
 			}
@@ -1276,7 +1276,7 @@ func runReplayObjectFIFOChild(t *testing.T, scenario string) {
 			t.Fatal(err)
 		}
 		makeReplayFIFO(t, marker)
-		fmt.Printf("PR8_FIFO_READY %s\n", scenario)
+		fmt.Printf("REPLAY_FIFO_READY %s\n", scenario)
 		custody, err := OpenPrivateReplayCustody(ctx, root)
 		if custody != nil {
 			_ = custody.Close()
@@ -1285,7 +1285,7 @@ func runReplayObjectFIFOChild(t *testing.T, scenario string) {
 		if !errors.Is(err, errClaimStoreUnsupported) {
 			t.Fatalf("FIFO marker refusal category: %v", err)
 		}
-		fmt.Printf("PR8_FIFO_DONE %s\n", scenario)
+		fmt.Printf("REPLAY_FIFO_DONE %s\n", scenario)
 		return
 	}
 	if scenario != "preclaim" && scenario != "claimed" {
@@ -1329,7 +1329,7 @@ func runReplayObjectFIFOChild(t *testing.T, scenario string) {
 		t.Fatal(err)
 	}
 	makeReplayFIFO(t, object)
-	fmt.Printf("PR8_FIFO_READY %s\n", scenario)
+	fmt.Printf("REPLAY_FIFO_READY %s\n", scenario)
 	if scenario == "preclaim" {
 		_, created, err := custody.EstablishSyntheticClaim(ctx, frozen, publication)
 		if created || !errors.Is(err, errClaimStoreUnavailable) {
@@ -1359,7 +1359,7 @@ func runReplayObjectFIFOChild(t *testing.T, scenario string) {
 			t.Fatalf("FIFO claimed row count=%d error=%v", count, err)
 		}
 	}
-	fmt.Printf("PR8_FIFO_DONE %s\n", scenario)
+	fmt.Printf("REPLAY_FIFO_DONE %s\n", scenario)
 }
 
 func makeReplayFIFO(t *testing.T, path string) {
@@ -1374,7 +1374,7 @@ func makeReplayFIFO(t *testing.T, path string) {
 }
 
 func TestReplayReadOnlyCandidateOpenContract(t *testing.T) {
-	const directChild = "ES_PR8_REPLAY_FIFO_DIRECT_CHILD"
+	const directChild = "ES_TEST_REPLAY_FIFO_DIRECT_CHILD"
 	if os.Getenv(directChild) == "1" {
 		root := t.TempDir()
 		makeReplayFIFO(t, filepath.Join(root, "fifo"))
@@ -1383,7 +1383,7 @@ func TestReplayReadOnlyCandidateOpenContract(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer unix.Close(rootFD)
-		fmt.Println("PR8_DIRECT_READY")
+		fmt.Println("REPLAY_DIRECT_READY")
 		fd, err := openReplayReadOnlyCandidate(rootFD, "fifo")
 		if err != nil {
 			t.Fatalf("nonblocking FIFO open failed: %v", err)
@@ -1394,7 +1394,7 @@ func TestReplayReadOnlyCandidateOpenContract(t *testing.T) {
 		if statErr != nil || closeErr != nil || replayFileQualified(held) {
 			t.Fatalf("FIFO descriptor was accepted or not closed: stat=%v close=%v", statErr, closeErr)
 		}
-		fmt.Println("PR8_DIRECT_DONE")
+		fmt.Println("REPLAY_DIRECT_DONE")
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -1402,13 +1402,13 @@ func TestReplayReadOnlyCandidateOpenContract(t *testing.T) {
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestReplayReadOnlyCandidateOpenContract$", "-test.v")
 	cmd.Env = append(os.Environ(), directChild+"=1")
 	output, err := cmd.CombinedOutput()
-	if !bytes.Contains(output, []byte("PR8_DIRECT_READY\n")) {
+	if !bytes.Contains(output, []byte("REPLAY_DIRECT_READY\n")) {
 		t.Fatalf("direct FIFO helper did not reach open: error=%v output_sha256=%x", err, sha256.Sum256(output))
 	}
 	if ctx.Err() != nil {
 		t.Fatalf("direct FIFO helper blocked after readiness: %v", ctx.Err())
 	}
-	if err != nil || !bytes.Contains(output, []byte("PR8_DIRECT_DONE\n")) {
+	if err != nil || !bytes.Contains(output, []byte("REPLAY_DIRECT_DONE\n")) {
 		t.Fatalf("direct FIFO helper failed: error=%v output_sha256=%x", err, sha256.Sum256(output))
 	}
 

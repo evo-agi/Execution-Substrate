@@ -184,13 +184,13 @@ func TestCancelStopsNomadJobWithoutPurge(t *testing.T) {
 	}
 }
 
-func TestTrancheB2StopJobConstructsExactNonPurgingDelete(t *testing.T) {
+func TestStopJobConstructsExactNonPurgingDelete(t *testing.T) {
 	for _, runID := range []string{"run-0123456789abcdef", "run-fedcba9876543210"} {
 		t.Run(runID, func(t *testing.T) {
 			jobID := "exec-" + runID
-			response := trancheB2Response(http.StatusOK, []byte(`{"EvalID":"ignored"}`), int64(len(`{"EvalID":"ignored"}`)))
-			probe := response.Body.(*trancheB2ReadCloseProbe)
-			client := trancheB2NomadClientWithResponse(t, func(request *http.Request) *http.Response {
+			response := fakeNomadResponse(http.StatusOK, []byte(`{"EvalID":"ignored"}`), int64(len(`{"EvalID":"ignored"}`)))
+			probe := response.Body.(*readCloseProbe)
+			client := fakeNomadClientWithResponse(t, func(request *http.Request) *http.Response {
 				if request.Method != http.MethodDelete {
 					t.Fatalf("cancel method = %s, want DELETE", request.Method)
 				}
@@ -227,7 +227,7 @@ func TestTrancheB2StopJobConstructsExactNonPurgingDelete(t *testing.T) {
 	}
 }
 
-func TestTrancheB2StopJobStatusMappingsCloseWithoutReading(t *testing.T) {
+func TestStopJobStatusMappingsCloseWithoutReading(t *testing.T) {
 	for _, test := range []struct {
 		name       string
 		status     int
@@ -239,9 +239,9 @@ func TestTrancheB2StopJobStatusMappingsCloseWithoutReading(t *testing.T) {
 		{name: "provider unavailable", status: http.StatusBadGateway, wantStatus: http.StatusServiceUnavailable, wantCode: codeExecutionRuntimeUnavailable},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			response := trancheB2Response(test.status, []byte("private-cancel-provider-body"), int64(len("private-cancel-provider-body")))
-			probe := response.Body.(*trancheB2ReadCloseProbe)
-			client := trancheB2NomadClientWithResponse(t, func(*http.Request) *http.Response { return response })
+			response := fakeNomadResponse(test.status, []byte("private-cancel-provider-body"), int64(len("private-cancel-provider-body")))
+			probe := response.Body.(*readCloseProbe)
+			client := fakeNomadClientWithResponse(t, func(*http.Request) *http.Response { return response })
 			publicErr := client.stopJob(context.Background(), "exec-run-0123456789abcdef")
 			if test.wantCode == "" {
 				if publicErr != nil {
@@ -280,7 +280,7 @@ func TestFetchJobMapsNotFoundAndFetchTaskLogsMapsConflict(t *testing.T) {
 	}
 }
 
-func TestTrancheB2NomadNonSuccessBodiesAreNotReadAndAreClosed(t *testing.T) {
+func TestNomadNonSuccessBodiesAreNotReadAndAreClosed(t *testing.T) {
 	const marker = "private-nomad-non-success-body"
 	for _, test := range []struct {
 		name       string
@@ -331,9 +331,9 @@ func TestTrancheB2NomadNonSuccessBodiesAreNotReadAndAreClosed(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			response := trancheB2Response(test.status, []byte(marker), int64(len(marker)))
-			probe := response.Body.(*trancheB2ReadCloseProbe)
-			client := trancheB2NomadClientWithResponse(t, func(*http.Request) *http.Response { return response })
+			response := fakeNomadResponse(test.status, []byte(marker), int64(len(marker)))
+			probe := response.Body.(*readCloseProbe)
+			client := fakeNomadClientWithResponse(t, func(*http.Request) *http.Response { return response })
 			publicErr := test.invoke(client)
 			if publicErr == nil || publicErr.Status != test.wantStatus || publicErr.Code != test.wantCode {
 				t.Fatalf("non-success mapping = %+v, want status=%d code=%q", publicErr, test.wantStatus, test.wantCode)
@@ -348,18 +348,18 @@ func TestTrancheB2NomadNonSuccessBodiesAreNotReadAndAreClosed(t *testing.T) {
 	}
 }
 
-func TestTrancheB2LifecycleStructuredNomadReadersEnforceBoundedOneDocument(t *testing.T) {
+func TestLifecycleStructuredNomadReadersEnforceBoundedOneDocument(t *testing.T) {
 	t.Run("projected allocation list", func(t *testing.T) {
-		exact := trancheB2PaddedJSON(
+		exact := paddedJSON(
 			`[{"ID":"alloc-1","ModifyIndex":7,"CompatibleUnknown":"`,
 			`"}]`,
 			int(maxDependencyJSONResponseBytes),
 		)
-		listResponse := trancheB2Response(http.StatusOK, exact, -1)
-		listProbe := listResponse.Body.(*trancheB2ReadCloseProbe)
-		detailResponse := trancheB2Response(http.StatusOK, []byte(`{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":8,"TaskStates":{},"CompatibleUnknown":true}`), -1)
-		detailProbe := detailResponse.Body.(*trancheB2ReadCloseProbe)
-		client := trancheB2NomadClientWithResponse(t, func(request *http.Request) *http.Response {
+		listResponse := fakeNomadResponse(http.StatusOK, exact, -1)
+		listProbe := listResponse.Body.(*readCloseProbe)
+		detailResponse := fakeNomadResponse(http.StatusOK, []byte(`{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":8,"TaskStates":{},"CompatibleUnknown":true}`), -1)
+		detailProbe := detailResponse.Body.(*readCloseProbe)
+		client := fakeNomadClientWithResponse(t, func(request *http.Request) *http.Response {
 			switch request.URL.Path {
 			case "/v1/job/exec-run/allocations":
 				return listResponse
@@ -379,15 +379,15 @@ func TestTrancheB2LifecycleStructuredNomadReadersEnforceBoundedOneDocument(t *te
 		}
 
 		tooLarge := append(append([]byte(nil), exact...), ' ')
-		client = trancheB2NomadClientWithResponse(t, func(*http.Request) *http.Response {
-			return trancheB2Response(http.StatusOK, tooLarge, -1)
+		client = fakeNomadClientWithResponse(t, func(*http.Request) *http.Response {
+			return fakeNomadResponse(http.StatusOK, tooLarge, -1)
 		})
 		if _, publicErr := client.fetchProjectedAllocation(context.Background(), "exec-run"); publicErr == nil {
 			t.Fatal("limit-plus-one projected allocation response succeeded")
 		}
 
-		client = trancheB2NomadClientWithResponse(t, func(*http.Request) *http.Response {
-			return trancheB2Response(http.StatusOK, []byte(`[] {}`), -1)
+		client = fakeNomadClientWithResponse(t, func(*http.Request) *http.Response {
+			return fakeNomadResponse(http.StatusOK, []byte(`[] {}`), -1)
 		})
 		if _, publicErr := client.fetchProjectedAllocation(context.Background(), "exec-run"); publicErr == nil {
 			t.Fatal("second projected-allocation JSON document succeeded")
@@ -399,8 +399,8 @@ func TestTrancheB2LifecycleStructuredNomadReadersEnforceBoundedOneDocument(t *te
 			"trailing":   []byte(`[] trailing`),
 		} {
 			t.Run(name, func(t *testing.T) {
-				client := trancheB2NomadClientWithResponse(t, func(*http.Request) *http.Response {
-					return trancheB2Response(http.StatusOK, body, -1)
+				client := fakeNomadClientWithResponse(t, func(*http.Request) *http.Response {
+					return fakeNomadResponse(http.StatusOK, body, -1)
 				})
 				if _, publicErr := client.fetchProjectedAllocation(context.Background(), "exec-run"); publicErr == nil {
 					t.Fatalf("%s projected-allocation response succeeded", name)
@@ -410,14 +410,14 @@ func TestTrancheB2LifecycleStructuredNomadReadersEnforceBoundedOneDocument(t *te
 	})
 
 	t.Run("allocation detail", func(t *testing.T) {
-		exact := trancheB2PaddedJSON(
+		exact := paddedJSON(
 			`{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":9,"TaskStates":{},"CompatibleUnknown":"`,
 			`"}`,
 			int(maxDependencyJSONResponseBytes),
 		)
-		exactResponse := trancheB2Response(http.StatusOK, exact, -1)
-		exactProbe := exactResponse.Body.(*trancheB2ReadCloseProbe)
-		client := trancheB2NomadClientWithResponse(t, func(*http.Request) *http.Response {
+		exactResponse := fakeNomadResponse(http.StatusOK, exact, -1)
+		exactProbe := exactResponse.Body.(*readCloseProbe)
+		client := fakeNomadClientWithResponse(t, func(*http.Request) *http.Response {
 			return exactResponse
 		})
 		allocation, publicErr := client.fetchAllocation(context.Background(), "alloc-1")
@@ -436,8 +436,8 @@ func TestTrancheB2LifecycleStructuredNomadReadersEnforceBoundedOneDocument(t *te
 			"second document": []byte(`{"ID":"alloc-1"} {}`),
 		} {
 			t.Run(name, func(t *testing.T) {
-				client := trancheB2NomadClientWithResponse(t, func(*http.Request) *http.Response {
-					return trancheB2Response(http.StatusOK, body, -1)
+				client := fakeNomadClientWithResponse(t, func(*http.Request) *http.Response {
+					return fakeNomadResponse(http.StatusOK, body, -1)
 				})
 				if _, publicErr := client.fetchAllocation(context.Background(), "alloc-1"); publicErr == nil {
 					t.Fatalf("%s allocation detail succeeded", name)
@@ -447,7 +447,7 @@ func TestTrancheB2LifecycleStructuredNomadReadersEnforceBoundedOneDocument(t *te
 	})
 }
 
-func TestTrancheB2StructuredNomadTransportLengthAndNonSuccessBodies(t *testing.T) {
+func TestStructuredNomadTransportLengthAndNonSuccessBodies(t *testing.T) {
 	const providerMarker = "private-provider-body-path-uid-9123"
 	for _, reader := range []struct {
 		name   string
@@ -485,8 +485,8 @@ func TestTrancheB2StructuredNomadTransportLengthAndNonSuccessBodies(t *testing.T
 				{name: "non-success body", status: http.StatusBadGateway, contentLength: int64(len(providerMarker)), body: []byte(providerMarker)},
 			} {
 				t.Run(test.name, func(t *testing.T) {
-					probe := &trancheB2ReadCloseProbe{reader: bytes.NewReader(test.body)}
-					client := trancheB2NomadClientWithResponse(t, func(*http.Request) *http.Response {
+					probe := &readCloseProbe{reader: bytes.NewReader(test.body)}
+					client := fakeNomadClientWithResponse(t, func(*http.Request) *http.Response {
 						return &http.Response{StatusCode: test.status, Header: make(http.Header), Body: probe, ContentLength: test.contentLength}
 					})
 					publicErr := reader.invoke(client)
@@ -508,15 +508,15 @@ func TestTrancheB2StructuredNomadTransportLengthAndNonSuccessBodies(t *testing.T
 	}
 }
 
-func TestTrancheB2FetchJobRemainsUnboundedCompatibleAndOneDocument(t *testing.T) {
+func TestFetchJobRemainsUnboundedCompatibleAndOneDocument(t *testing.T) {
 	largeValue := strings.Repeat("j", int(maxDependencyJSONResponseBytes)+1)
 	body := []byte(fmt.Sprintf(`{"ID":"exec-run","Status":"running","CompatibleUnknown":true,"TaskGroups":[{"Tasks":[{"Name":"task","Env":{"LARGE":"%s"}}]}]}`, largeValue))
 	if len(body) <= int(maxDependencyJSONResponseBytes) {
 		t.Fatal("oversized job-summary fixture is not oversized")
 	}
-	largeResponse := trancheB2Response(http.StatusOK, body, -1)
-	largeProbe := largeResponse.Body.(*trancheB2ReadCloseProbe)
-	client := trancheB2NomadClientWithResponse(t, func(*http.Request) *http.Response {
+	largeResponse := fakeNomadResponse(http.StatusOK, body, -1)
+	largeProbe := largeResponse.Body.(*readCloseProbe)
+	client := fakeNomadClientWithResponse(t, func(*http.Request) *http.Response {
 		return largeResponse
 	})
 	job, publicErr := client.fetchJob(context.Background(), "exec-run")
@@ -527,22 +527,22 @@ func TestTrancheB2FetchJobRemainsUnboundedCompatibleAndOneDocument(t *testing.T)
 		t.Fatal("successful oversized job-summary body was not closed")
 	}
 
-	client = trancheB2NomadClientWithResponse(t, func(*http.Request) *http.Response {
-		return trancheB2Response(http.StatusOK, []byte(`{"ID":"exec-run"} {}`), -1)
+	client = fakeNomadClientWithResponse(t, func(*http.Request) *http.Response {
+		return fakeNomadResponse(http.StatusOK, []byte(`{"ID":"exec-run"} {}`), -1)
 	})
 	if _, publicErr := client.fetchJob(context.Background(), "exec-run"); publicErr == nil {
 		t.Fatal("second job-summary JSON document succeeded")
 	}
 }
 
-func TestTrancheB2SuccessfulPublicTaskLogsRemainOpaqueAndUnbounded(t *testing.T) {
+func TestSuccessfulPublicTaskLogsRemainOpaqueAndUnbounded(t *testing.T) {
 	want := bytes.Repeat([]byte{0x00, 0xff, 'x', '\n'}, int(maxDependencyJSONResponseBytes/4)+1)
 	if len(want) <= int(maxDependencyJSONResponseBytes) {
 		t.Fatal("public Logs fixture is not above the structured-control limit")
 	}
-	logsResponse := trancheB2Response(http.StatusOK, want, -1)
-	logsProbe := logsResponse.Body.(*trancheB2ReadCloseProbe)
-	client := trancheB2NomadClientWithResponse(t, func(*http.Request) *http.Response {
+	logsResponse := fakeNomadResponse(http.StatusOK, want, -1)
+	logsProbe := logsResponse.Body.(*readCloseProbe)
+	client := fakeNomadClientWithResponse(t, func(*http.Request) *http.Response {
 		return logsResponse
 	})
 	got, publicErr := client.fetchTaskLogs(context.Background(), "alloc-1", nomadTaskName)
@@ -582,23 +582,23 @@ func TestTrancheB2SuccessfulPublicTaskLogsRemainOpaqueAndUnbounded(t *testing.T)
 	}
 }
 
-type trancheB2ReadCloseProbe struct {
+type readCloseProbe struct {
 	reader *bytes.Reader
 	reads  int
 	closed bool
 }
 
-func (p *trancheB2ReadCloseProbe) Read(buffer []byte) (int, error) {
+func (p *readCloseProbe) Read(buffer []byte) (int, error) {
 	p.reads++
 	return p.reader.Read(buffer)
 }
 
-func (p *trancheB2ReadCloseProbe) Close() error {
+func (p *readCloseProbe) Close() error {
 	p.closed = true
 	return nil
 }
 
-func trancheB2PaddedJSON(prefix string, suffix string, size int) []byte {
+func paddedJSON(prefix string, suffix string, size int) []byte {
 	padding := size - len(prefix) - len(suffix)
 	if padding < 0 {
 		panic("invalid padded JSON size")
@@ -606,16 +606,16 @@ func trancheB2PaddedJSON(prefix string, suffix string, size int) []byte {
 	return []byte(prefix + strings.Repeat("x", padding) + suffix)
 }
 
-func trancheB2Response(status int, body []byte, contentLength int64) *http.Response {
+func fakeNomadResponse(status int, body []byte, contentLength int64) *http.Response {
 	return &http.Response{
 		StatusCode:    status,
 		Header:        make(http.Header),
-		Body:          &trancheB2ReadCloseProbe{reader: bytes.NewReader(body)},
+		Body:          &readCloseProbe{reader: bytes.NewReader(body)},
 		ContentLength: contentLength,
 	}
 }
 
-func trancheB2NomadClientWithResponse(t *testing.T, response func(*http.Request) *http.Response) *nomadClient {
+func fakeNomadClientWithResponse(t *testing.T, response func(*http.Request) *http.Response) *nomadClient {
 	t.Helper()
 	baseURL, err := url.Parse("http://nomad.test")
 	if err != nil {

@@ -675,7 +675,7 @@ func TestSubmitRefusesBeforeRunAssignmentWhenNomadAccessControlFails(t *testing.
 				staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 			})
 			fixture = fixture.withPayload(t, policyPayload)
-			service, stagingRoot, _ := newWorkstreamCTestService(t, fixture)
+			service, stagingRoot, _ := newAdmissionTestService(t, fixture)
 			service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
 			jobRequests := 0
 			service.nomadClient = newAccessControlScenarioClient(t, tc.scenario, &jobRequests)

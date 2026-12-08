@@ -12,10 +12,10 @@ import (
 	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
 )
 
-func TestA2PolicyEntrypointInterpretation(t *testing.T) {
+func TestPolicyEntrypointInterpretation(t *testing.T) {
 	for _, fixture := range testcorpus.Cases() {
 		t.Run(fixture.Name, func(t *testing.T) {
-			payload := a2Archive(t, fixture.Entries, nil)
+			payload := corpusArchive(t, fixture.Entries, nil)
 			text, err := staticScriptPayloadTextForAdmissionPolicy(payload)
 			if fixture.Valid {
 				if err != nil || text != fixture.WantText {
@@ -23,7 +23,7 @@ func TestA2PolicyEntrypointInterpretation(t *testing.T) {
 				}
 				return
 			}
-			a2AssertUnavailable(t, err)
+			assertPolicyTextUnavailable(t, err)
 			if text != "" {
 				t.Fatalf("ambiguous input returned %d text bytes", len(text))
 			}
@@ -31,11 +31,11 @@ func TestA2PolicyEntrypointInterpretation(t *testing.T) {
 	}
 }
 
-func TestA2SparseAdmissionRefusal(t *testing.T) {
+func TestSparseAdmissionRefusal(t *testing.T) {
 	for _, fixture := range testcorpus.SparseCases() {
 		t.Run(fixture.Name, func(t *testing.T) {
-			text, err := staticScriptPayloadTextForAdmissionPolicy(a2Archive(t, fixture.Entries, nil))
-			a2AssertUnavailable(t, err)
+			text, err := staticScriptPayloadTextForAdmissionPolicy(corpusArchive(t, fixture.Entries, nil))
+			assertPolicyTextUnavailable(t, err)
 			if text != "" {
 				t.Fatalf("sparse archive returned %d entrypoint bytes", len(text))
 			}
@@ -43,10 +43,10 @@ func TestA2SparseAdmissionRefusal(t *testing.T) {
 	}
 }
 
-func TestA2OnceOnlyPolicyAgreement(t *testing.T) {
+func TestOnceOnlyPolicyAgreement(t *testing.T) {
 	for _, fixture := range testcorpus.OnceOnlyCases() {
 		t.Run(fixture.Name, func(t *testing.T) {
-			text, err := staticScriptPayloadTextForAdmissionPolicy(a2Archive(t, fixture.Entries, nil))
+			text, err := staticScriptPayloadTextForAdmissionPolicy(corpusArchive(t, fixture.Entries, nil))
 			if err != nil || text != fixture.WantText {
 				t.Fatalf("once-cleaned policy entrypoint mismatch: length=%d err=%+v", len(text), err)
 			}
@@ -54,17 +54,17 @@ func TestA2OnceOnlyPolicyAgreement(t *testing.T) {
 	}
 }
 
-func TestA2PrepareAndSubmitRejectAmbiguousEntrypoint(t *testing.T) {
+func TestPrepareAndSubmitRejectAmbiguousEntrypoint(t *testing.T) {
 	for _, fixture := range testcorpus.Cases() {
 		if fixture.Valid {
 			continue
 		}
 		for _, operation := range []string{"prepare", "submit"} {
 			t.Run(fixture.Name+"/"+operation, func(t *testing.T) {
-				payload := a2Archive(t, fixture.Entries, nil)
+				payload := corpusArchive(t, fixture.Entries, nil)
 				artifact := newPreparedArtifactFixture(t)
-				a2BindSignedPayload(t, &artifact, payload)
-				service, stagingRoot, resultsRoot := newWorkstreamCTestService(t, artifact)
+				bindSignedPayload(t, &artifact, payload)
+				service, stagingRoot, resultsRoot := newAdmissionTestService(t, artifact)
 				configureConfiguredStaticScriptLiteralDenyService(service, "A2_INERT_DENY_MARKER")
 				arsCalls := map[string]int{}
 				service.arsClient = newArtifactRegistryTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -88,13 +88,13 @@ func TestA2PrepareAndSubmitRejectAmbiguousEntrypoint(t *testing.T) {
 				if operation == "submit" {
 					request.Mode = ExecutionModeAsync
 					result, err := service.Submit(testCallerContext(), request)
-					a2AssertUnavailable(t, err)
+					assertPolicyTextUnavailable(t, err)
 					if result.RunID != "" || result.Submitted {
 						t.Fatalf("ambiguous input got receipt %+v", result)
 					}
 				} else {
 					result, err := service.Prepare(testCallerContext(), request)
-					a2AssertUnavailable(t, err)
+					assertPolicyTextUnavailable(t, err)
 					if result.Success {
 						t.Fatalf("ambiguous input prepared successfully: %+v", result)
 					}
@@ -116,24 +116,24 @@ func TestA2PrepareAndSubmitRejectAmbiguousEntrypoint(t *testing.T) {
 	}
 }
 
-func TestA2PolicyRuntimeEntrypointAgreement(t *testing.T) {
+func TestPolicyRuntimeEntrypointAgreement(t *testing.T) {
 	// Runtimehelper runs this same ordered corpus and compares the materialized
 	// entrypoint to WantText; this side checks the policy-approved bytes.
 	for _, fixture := range testcorpus.Cases() {
 		t.Run(fixture.Name, func(t *testing.T) {
-			text, err := staticScriptPayloadTextForAdmissionPolicy(a2Archive(t, fixture.Entries, nil))
+			text, err := staticScriptPayloadTextForAdmissionPolicy(corpusArchive(t, fixture.Entries, nil))
 			if fixture.Valid {
 				if err != nil || text != fixture.WantText {
 					t.Fatalf("policy bytes differ from common corpus: length=%d err=%+v", len(text), err)
 				}
 			} else {
-				a2AssertUnavailable(t, err)
+				assertPolicyTextUnavailable(t, err)
 			}
 		})
 	}
 }
 
-func TestA2PayloadScanBounds(t *testing.T) {
+func TestPayloadScanBounds(t *testing.T) {
 	benign := testcorpus.Entry{Name: "entrypoint", Body: []byte(testcorpus.BenignText)}
 	for _, tc := range []struct {
 		name     string
@@ -147,13 +147,13 @@ func TestA2PayloadScanBounds(t *testing.T) {
 		{"nonzero tar tail", []testcorpus.Entry{benign}, []byte{0, 1}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			text, err := staticScriptPayloadTextForAdmissionPolicy(a2Archive(t, tc.entries, tc.trailing))
+			text, err := staticScriptPayloadTextForAdmissionPolicy(corpusArchive(t, tc.entries, tc.trailing))
 			if tc.valid {
 				if err != nil || len(text) == 0 {
 					t.Fatalf("valid boundary rejected: %+v", err)
 				}
 			} else {
-				a2AssertUnavailable(t, err)
+				assertPolicyTextUnavailable(t, err)
 			}
 		})
 	}
@@ -164,13 +164,13 @@ func TestA2PayloadScanBounds(t *testing.T) {
 			for i := 1; i < count; i++ {
 				entries[i] = testcorpus.Entry{Name: "support/" + string(rune('A'+i)), Body: nil}
 			}
-			_, err := staticScriptPayloadTextForAdmissionPolicy(a2Archive(t, entries, nil))
+			_, err := staticScriptPayloadTextForAdmissionPolicy(corpusArchive(t, entries, nil))
 			if count == maxAdmissionPolicyStaticScriptEntries {
 				if err != nil {
 					t.Fatalf("at-limit entry count rejected: %+v", err)
 				}
 			} else {
-				a2AssertUnavailable(t, err)
+				assertPolicyTextUnavailable(t, err)
 			}
 		})
 	}
@@ -203,14 +203,14 @@ func TestA2PayloadScanBounds(t *testing.T) {
 					t.Fatalf("decoded limit equality rejected: %+v", policyErr)
 				}
 			} else {
-				a2AssertUnavailable(t, policyErr)
+				assertPolicyTextUnavailable(t, policyErr)
 			}
 		})
 	}
-	base := a2Archive(t, []testcorpus.Entry{benign, {Name: "late", Body: bytes.Repeat([]byte("a"), 1024)}}, nil)
+	base := corpusArchive(t, []testcorpus.Entry{benign, {Name: "late", Body: bytes.Repeat([]byte("a"), 1024)}}, nil)
 	t.Run("truncated late gzip", func(t *testing.T) {
 		_, err := staticScriptPayloadTextForAdmissionPolicy(base[:len(base)-5])
-		a2AssertUnavailable(t, err)
+		assertPolicyTextUnavailable(t, err)
 	})
 	t.Run("truncated late member with valid gzip", func(t *testing.T) {
 		decoded, err := testcorpus.Tar([]testcorpus.Entry{benign, {Name: "late", Body: bytes.Repeat([]byte("a"), 1024)}}, nil)
@@ -222,19 +222,19 @@ func TestA2PayloadScanBounds(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, policyErr := staticScriptPayloadTextForAdmissionPolicy(payload)
-		a2AssertUnavailable(t, policyErr)
+		assertPolicyTextUnavailable(t, policyErr)
 	})
 	t.Run("concatenated gzip", func(t *testing.T) {
 		_, err := staticScriptPayloadTextForAdmissionPolicy(append(bytes.Clone(base), base...))
-		a2AssertUnavailable(t, err)
+		assertPolicyTextUnavailable(t, err)
 	})
 	t.Run("late unsupported after entrypoint", func(t *testing.T) {
-		_, err := staticScriptPayloadTextForAdmissionPolicy(a2Archive(t, []testcorpus.Entry{benign, {Name: "late-link", Type: tar.TypeSymlink}}, nil))
-		a2AssertUnavailable(t, err)
+		_, err := staticScriptPayloadTextForAdmissionPolicy(corpusArchive(t, []testcorpus.Entry{benign, {Name: "late-link", Type: tar.TypeSymlink}}, nil))
+		assertPolicyTextUnavailable(t, err)
 	})
 }
 
-func a2Archive(t *testing.T, entries []testcorpus.Entry, trailing []byte) []byte {
+func corpusArchive(t *testing.T, entries []testcorpus.Entry, trailing []byte) []byte {
 	t.Helper()
 	payload, err := testcorpus.Archive(entries, trailing)
 	if err != nil {
@@ -243,7 +243,7 @@ func a2Archive(t *testing.T, entries []testcorpus.Entry, trailing []byte) []byte
 	return payload
 }
 
-func a2AssertUnavailable(t *testing.T, err *Error) {
+func assertPolicyTextUnavailable(t *testing.T, err *Error) {
 	t.Helper()
 	assertAdmissionError(t, err, http.StatusForbidden, codeAdmissionPolicyInputUnavailable)
 	if err.Message != "admission policy input unavailable" {
@@ -258,7 +258,7 @@ func a2AssertUnavailable(t *testing.T, err *Error) {
 	}
 }
 
-func a2BindSignedPayload(t *testing.T, fixture *preparedArtifactFixture, payload []byte) {
+func bindSignedPayload(t *testing.T, fixture *preparedArtifactFixture, payload []byte) {
 	t.Helper()
 	identity, err := evidencev1.NewArtifactIdentity(digestBytes(payload), "static-script", fixture.evidence.Claims.Package.Identity.IntentDigest, fixture.evidence.Claims.Package.Identity.PublisherPrincipal)
 	if err != nil {

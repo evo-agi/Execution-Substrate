@@ -29,7 +29,7 @@ import (
 // address into a pointer of any type with no unsafe import (found by the PR
 // #13 writer after the red-team). The import inventory now holds every
 // dependency package that is not on the reviewed list, so all five fail it.
-var redTeamRawMemoryDependencies = []string{
+var rawMemoryDependencyPackages = []string{
 	"modernc.org/libc",
 	"modernc.org/libc/sys/types",
 	"modernc.org/memory",
@@ -37,7 +37,7 @@ var redTeamRawMemoryDependencies = []string{
 	"google.golang.org/protobuf/runtime/protoimpl",
 }
 
-func TestRedTeamPR12CombinedRawMemoryDependencyImportIsInventoried(t *testing.T) {
+func TestOperationalAdmissionRawMemoryDependencyImportIsInventoried(t *testing.T) {
 	_, sources := repositoryProductionListings(t, repositoryRootForAdmissionGuard(t))
 	if len(sources) < 100 {
 		t.Fatalf("read only %d production sources", len(sources))
@@ -46,7 +46,7 @@ func TestRedTeamPR12CombinedRawMemoryDependencyImportIsInventoried(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, imported := range redTeamRawMemoryDependencies {
+	for _, imported := range rawMemoryDependencyPackages {
 		for _, form := range []string{"plain", "blank", "renamed"} {
 			for _, added := range []string{"es/admission/added.go", "es/app/added.go", "es/app/testdata/added/added.go"} {
 				t.Run(fmt.Sprintf("%s %s in %s", form, imported, filepath.Dir(added)), func(t *testing.T) {

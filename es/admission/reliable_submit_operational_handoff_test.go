@@ -59,12 +59,12 @@ func makeOperationalFixture(t *testing.T, mode string, argv ...string) *operatio
 	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
-	a2BindSignedPayload(t, &artifact, payload)
+	bindSignedPayload(t, &artifact, payload)
 	evidenceBytes, err := json.Marshal(artifact.evidence)
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, _, _ := newWorkstreamCTestService(t, artifact)
+	service, _, _ := newAdmissionTestService(t, artifact)
 	fixture := &operationalFixture{t: t, service: service}
 	// NewService makes this handle. The fixture builds its Service from a
 	// literal, so the fixture makes the handle itself.

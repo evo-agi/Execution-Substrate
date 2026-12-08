@@ -50,11 +50,11 @@ func publishRuntimeInterface(t *testing.T, runtime RuntimeInterface) (ed25519.Pu
 		SPIFFEID: "spiffe://execution.internal/operator/local",
 	}, PublishRequest{
 		ArtifactPayloadB64: base64.StdEncoding.EncodeToString([]byte("artifact payload bytes")),
-		Artifact:           ArtifactInput{ArtifactType: "static-script", IntentDigest: testWorkstreamBLabeledDigest("aa")},
-		Publication:        PublicationInput{PolicyDecisions: []PolicyDecision{{Rule: "allow", Result: "applied"}}, BuildLogDigest: testWorkstreamBLabeledDigest("bb")},
+		Artifact:           ArtifactInput{ArtifactType: "static-script", IntentDigest: testLabeledDigest("aa")},
+		Publication:        PublicationInput{PolicyDecisions: []PolicyDecision{{Rule: "allow", Result: "applied"}}, BuildLogDigest: testLabeledDigest("bb")},
 		Admission: AdmissionInput{
 			Runtime:    runtime,
-			Derivation: DerivationInput{DerivationSpecDigest: testWorkstreamBLabeledDigest("cc"), OutputID: "runtime"},
+			Derivation: DerivationInput{DerivationSpecDigest: testLabeledDigest("cc"), OutputID: "runtime"},
 			Workload:   WorkloadInput{TargetPlatform: "docker"},
 		},
 	})
