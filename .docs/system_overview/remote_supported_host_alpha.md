@@ -3658,10 +3658,10 @@ host `realpath`.
 
 The protected status contract is
 `execution-substrate.remote-alpha.es-tls-status-evidence/v1` under
-`/var/lib/execution-substrate-remote-alpha/v1/status`. Every component from
+`/var/lib/execution-substrate-remote-alpha/status`. Every component from
 `/var` down must be verified descriptor-first, real root:root directory,
 symlink-free, not group/world writable, without unresolved ACL/equivalent
-access. The three protected directories under `/var/lib` are exact `0755`.
+access. The two protected directories under `/var/lib` are exact `0755`.
 Missing directories fail: separate later host preparation owns creation.
 There is no `private-backups` use in status.
 
