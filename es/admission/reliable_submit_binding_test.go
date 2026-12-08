@@ -37,7 +37,7 @@ func reliableBindingResolvedFixture(t *testing.T) (resolvedExecution, reliableBi
 	if resolveErr != nil {
 		t.Fatalf("resolve admitted synthetic execution: %v", resolveErr)
 	}
-	family, err := newReliableBindingFamily(reliableSubmitRequestSchemaV1, reliableSubmitContractV1)
+	family, err := newReliableBindingFamily(reliableSubmitRequestSchema, reliableSubmitContract)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +211,7 @@ func TestReliableSubmitBindingEquivalentSparseAndExplicitInputs(t *testing.T) {
 	if errA != nil || errB != nil {
 		t.Fatalf("actual admission failed: sparse=%v explicit=%v", errA, errB)
 	}
-	family, _ := newReliableBindingFamily(reliableSubmitRequestSchemaV1, reliableSubmitContractV1)
+	family, _ := newReliableBindingFamily(reliableSubmitRequestSchema, reliableSubmitContract)
 	key, _ := newPrivateBindingKey("same-effective", bytes.Repeat([]byte{0x0b}, 32))
 	aAssessment := reliableBindingMustBuild(t, a, family, key)
 	bAssessment := reliableBindingMustBuild(t, b, family, key)
@@ -595,7 +595,7 @@ func TestReliableSubmitBindingRejectsMismatchedSignedMountArtifact(t *testing.T)
 				resolved.plan.mounts[0].payloadDigest != fixtureA.discovery.Payload.Digest {
 				t.Fatal("requested, verified and signed mount provenance was conflated")
 			}
-			family, _ := newReliableBindingFamily(reliableSubmitRequestSchemaV1, reliableSubmitContractV1)
+			family, _ := newReliableBindingFamily(reliableSubmitRequestSchema, reliableSubmitContract)
 			key, _ := newPrivateBindingKey("signed-mount-test", bytes.Repeat([]byte{0x0b}, 32))
 			if test.wantRefusal {
 				reliableBindingMustRefuse(t, resolved, family, key)
@@ -952,7 +952,7 @@ func TestReliableSubmitBindingCanonicalGoldenVectors(t *testing.T) {
 		host:             hostMaterializationContext{stagingRootDir: "/stage", owner: executionPlatformStateOwner{UID: 0, GID: 0}, spireSourceDir: "/spire", datacenter: "dc"},
 		custodyPlacement: resolvedCustodyPlacement{stagingRootDir: "/stage", resultsRootDir: "/result"},
 	}
-	family, err := newReliableBindingFamily(reliableSubmitRequestSchemaV1, reliableSubmitContractV1)
+	family, err := newReliableBindingFamily(reliableSubmitRequestSchema, reliableSubmitContract)
 	if err != nil {
 		t.Fatal(err)
 	}

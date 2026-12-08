@@ -82,8 +82,8 @@ func makeOperationalFixture(t *testing.T, mode string, argv ...string) *operatio
 	invocation := artifact.prepareRequest().Invocation
 	invocation.Argv = append([]string(nil), argv...)
 	raw, err := json.Marshal(map[string]any{
-		"schema_version":  reliableSubmitRequestSchemaV1,
-		"reliable_submit": map[string]any{"contract": reliableSubmitContractV1, "submit_key": key},
+		"schema_version":  reliableSubmitRequestSchema,
+		"reliable_submit": map[string]any{"contract": reliableSubmitContract, "submit_key": key},
 		"invocation":      invocation,
 	})
 	if err != nil {

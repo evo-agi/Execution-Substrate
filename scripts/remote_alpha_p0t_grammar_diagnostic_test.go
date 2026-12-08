@@ -1409,7 +1409,7 @@ print("OK")
 
 // Every v2 producer control below passes through the current verify_chain and
 // DiagnosticContext. The fake asserts its exact argv and synthetic inputs.
-const grammarV2Fixture = `
+const grammarProducerFixture = `
 import base64
 
 def v2_case(out, err, code=2, operation="verify_client", expect_line=True):
@@ -1461,13 +1461,13 @@ def v2_projection(record):
     return record["first_rejection"]["verify_projection"]
 `
 
-func runGrammarV2Python(t *testing.T, body string) {
+func runGrammarProducerPython(t *testing.T, body string) {
 	t.Helper()
-	runGrammarPython(t, grammarV2Fixture+"\n"+body)
+	runGrammarPython(t, grammarProducerFixture+"\n"+body)
 }
 
 func TestRemoteAlphaP0tGrammarDiagnosticV2VerifyProjection(t *testing.T) {
-	runGrammarV2Python(t, `
+	runGrammarProducerPython(t, `
 issuer=b"error 20 at 0 depth lookup: unable to get local issuer certificate\n"
 expired=b"error 10 at 0 depth lookup: certificate has expired\n"
 terminal=b"error /dev/stdin: verification failed\n"
@@ -1532,7 +1532,7 @@ print("OK")
 }
 
 func TestRemoteAlphaP0tGrammarDiagnosticV2ProjectionSemanticConsistency(t *testing.T) {
-	runGrammarV2Python(t, `
+	runGrammarProducerPython(t, `
 issuer=b"error 20 at 0 depth lookup: unable to get local issuer certificate\n"
 source,_=v2_case(b"",issuer+b"\n")
 assert source["first_rejection"]["response_shape"]["verify_token"]=="20_0_issuer_unavailable"
@@ -1663,7 +1663,7 @@ print("OK")
 }
 
 func TestRemoteAlphaP0tGrammarDiagnosticV2ProjectionLimitsAndPrivacy(t *testing.T) {
-	runGrammarV2Python(t, `
+	runGrammarProducerPython(t, `
 issuer=b"error 20 at 0 depth lookup: unable to get local issuer certificate\n"
 for code,depth,reason,kind in ((1,0,b"x","unknown_numeric"),(999,9,b"x"*128,"unknown_numeric"),
                                (0,0,b"x","unclassified"),(1000,0,b"x","unclassified"),
@@ -1758,7 +1758,7 @@ print("OK")
 }
 
 func TestRemoteAlphaP0tGrammarDiagnosticV2VersionedBootstrap(t *testing.T) {
-	runGrammarV2Python(t, `
+	runGrammarProducerPython(t, `
 for outcome,other in (("no_grammar_rejection_reached",None),("incomplete_other","other_unproved")):
     record=dict(schema_version="es-p0t-openssl-grammar-diagnostic/v2",
                 scope="execution-governance",source_sha256=digest,outcome=outcome,

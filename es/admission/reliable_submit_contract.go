@@ -9,11 +9,11 @@ import (
 )
 
 const (
-	reliableSubmitRequestSchemaV1 = "execution-substrate.reliable-submit-request/v1"
-	reliableSubmitContractV1      = "execution-substrate.reliable-submit/v1"
-	reliableSubmitDiscriminator   = "reliable_submit"
-	reliableSubmitContractField   = "contract"
-	reliableSubmitKeyField        = "submit_key"
+	reliableSubmitRequestSchema = "execution-substrate.reliable-submit-request/v1"
+	reliableSubmitContract      = "execution-substrate.reliable-submit/v1"
+	reliableSubmitDiscriminator = "reliable_submit"
+	reliableSubmitContractField = "contract"
+	reliableSubmitKeyField      = "submit_key"
 
 	reliableSubmitKeyEncodedLength = 43
 	reliableSubmitKeyRawLength     = 32
@@ -53,10 +53,10 @@ func parseValidatedReliableSubmitRequest(payload []byte, canonicalSPIFFEURI stri
 	if err := decodeStrictReliableSubmitJSON(payload, &wire); err != nil {
 		return validatedReliableSubmitRequest{}, errReliableSubmitInvalidRequest
 	}
-	if wire.SchemaVersion != reliableSubmitRequestSchemaV1 {
+	if wire.SchemaVersion != reliableSubmitRequestSchema {
 		return validatedReliableSubmitRequest{}, errReliableSubmitInvalidRequest
 	}
-	if wire.ReliableSubmit.Contract != reliableSubmitContractV1 {
+	if wire.ReliableSubmit.Contract != reliableSubmitContract {
 		return validatedReliableSubmitRequest{}, errReliableSubmitInvalidRequest
 	}
 

@@ -859,7 +859,7 @@ func TestReliableSubmitFoundationDoesNotAlterCurrentPublicDeclarationOrConfig(t 
 	assertAdmissionFoundationOmitsAll(t, "producercontract.go", producerSource,
 		"ReliableSubmit",
 		"reliable_submit",
-		reliableSubmitContractV1,
+		reliableSubmitContract,
 	)
 	executionConfig := admissionSourceSection(t, configSource, "type ExecutionConfig struct {", "type VerificationConfig struct {")
 	assertAdmissionFoundationOmitsAll(t, "ExecutionConfig", executionConfig,
@@ -881,7 +881,7 @@ func TestReliableSubmitFoundationDoesNotAlterCurrentPublicDeclarationOrConfig(t 
 	assertAdmissionFoundationOmitsAll(t, "server.go reliable handling", serverSource,
 		"reliable_submit",
 		"ReliableSubmit",
-		reliableSubmitRequestSchemaV1,
+		reliableSubmitRequestSchema,
 	)
 }
 

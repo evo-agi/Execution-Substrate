@@ -37,7 +37,7 @@ const (
 	platformStateOwnerUIDEnvKey    = "EXEC_PLATFORM_STATE_OWNER_UID"
 	platformStateOwnerGIDEnvKey    = "EXEC_PLATFORM_STATE_OWNER_GID"
 	platformStateOwnerSchemaEnvKey = "EXEC_PLATFORM_STATE_OWNER_SCHEMA"
-	platformStateOwnerSchemaV1     = "v1"
+	platformStateOwnerSchema       = "v1"
 )
 
 var writeMarkerFile = os.WriteFile
@@ -375,8 +375,8 @@ func runtimePlatformStateOwner() (int, int, error) {
 	if schemaValue == "" && uidValue == "" && gidValue == "" {
 		return targetUID, targetGID, nil
 	}
-	if schemaValue != platformStateOwnerSchemaV1 {
-		return 0, 0, fmt.Errorf("runtime platform state owner schema must be %q", platformStateOwnerSchemaV1)
+	if schemaValue != platformStateOwnerSchema {
+		return 0, 0, fmt.Errorf("runtime platform state owner schema must be %q", platformStateOwnerSchema)
 	}
 	if uidValue == "" || gidValue == "" {
 		return 0, 0, fmt.Errorf("runtime platform state owner uid and gid are required together")

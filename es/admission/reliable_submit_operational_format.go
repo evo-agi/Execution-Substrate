@@ -74,7 +74,7 @@ func validateOperationalPlan(delivery privateReplayDelivery, resolved resolvedEx
 		p.runtimeProfile.name == runtimeProfileDefaultStaticScript &&
 		(!i.profile.present || i.profile.value == "" || i.profile.value == p.runtimeProfile.name) &&
 		p.jobEnvelope.jobType == "batch" && p.jobEnvelope.groupCount == 1 && p.jobEnvelope.driver == "docker" &&
-		i.outerSchema == reliableSubmitRequestSchemaV1 && p.requestSchemaVersion == "v1" && p.invocationSchemaVersion == "v1" &&
+		i.outerSchema == reliableSubmitRequestSchema && p.requestSchemaVersion == "v1" && p.invocationSchemaVersion == "v1" &&
 		p.artifactDigest == i.artifactDigest && p.derivationSpecDigest == i.derivationDigest && p.outputID == i.outputID &&
 		(!i.timeout.present || int(i.timeout.value) == p.timeoutSeconds) &&
 		(!i.resources.present || i.resources.value.CPU == p.resources.cpu && i.resources.value.MemoryMB == p.resources.memoryMB) &&

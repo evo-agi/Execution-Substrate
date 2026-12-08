@@ -3051,11 +3051,11 @@ func TestReliableSubmitContractAdapterFoundationDocsAndSourceContract(t *testing
 	}
 
 	assertContainsAll(t, "reliable-submit private request source", contractSource,
-		"reliableSubmitRequestSchemaV1 = \"execution-substrate.reliable-submit-request/v1\"",
-		"reliableSubmitContractV1      = \"execution-substrate.reliable-submit/v1\"",
-		"reliableSubmitDiscriminator   = \"reliable_submit\"",
-		"reliableSubmitContractField   = \"contract\"",
-		"reliableSubmitKeyField        = \"submit_key\"",
+		"reliableSubmitRequestSchema = \"execution-substrate.reliable-submit-request/v1\"",
+		"reliableSubmitContract      = \"execution-substrate.reliable-submit/v1\"",
+		"reliableSubmitDiscriminator = \"reliable_submit\"",
+		"reliableSubmitContractField = \"contract\"",
+		"reliableSubmitKeyField      = \"submit_key\"",
 		"type validatedReliableSubmitRequest struct",
 		"type reliableSubmitWireMarker struct",
 		"func parseValidatedReliableSubmitRequest",
