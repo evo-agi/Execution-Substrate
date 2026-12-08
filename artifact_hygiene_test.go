@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -246,4 +247,60 @@ func TestRepositoryFilesUsesGitWhenTheRootHasGitMetadata(t *testing.T) {
 			t.Fatalf("repositoryFilesIn() = %q with an unreadable .git, want an error", got)
 		}
 	})
+}
+
+// versionedFolderName matches a folder name that carries a version: "v" and
+// digits, alone or joined to other words (v1, evidencev1, claims-v1-registry,
+// schema_V2). David's rule (2026-12-08): no folder name carries a version; a
+// version goes in a file name, like
+// es/admission/internal/reliablesubmit/testdata/replay_header_v1.hex.
+var versionedFolderName = regexp.MustCompile(`(?i)v[0-9]+`)
+
+// versionedFolders returns, sorted, every folder in files whose name carries
+// a version. Only folders count: a file name may carry one.
+func versionedFolders(files []string) []string {
+	seen := map[string]bool{}
+	var folders []string
+	for _, file := range files {
+		segments := strings.Split(file, "/")
+		for i := range segments[:len(segments)-1] {
+			folder := strings.Join(segments[:i+1], "/")
+			if !seen[folder] && versionedFolderName.MatchString(segments[i]) {
+				seen[folder] = true
+				folders = append(folders, folder)
+			}
+		}
+	}
+	sort.Strings(folders)
+	return folders
+}
+
+func TestNoFolderNameCarriesAVersion(t *testing.T) {
+	files, _ := repositoryFiles(t)
+	if folders := versionedFolders(files); len(folders) != 0 {
+		t.Fatalf("folder name carries a version (%s): take it out of the folder name and put it in the file names", strings.Join(folders, ", "))
+	}
+}
+
+func TestVersionedFoldersFindsEveryShape(t *testing.T) {
+	files := []string{
+		"internal/contracts/evidence/v1/claims.go",
+		"internal/contracts/evidencev1/record.go",
+		"scripts/internal/x/testdata/claims-v1-registry/blobs/a.json",
+		".docs/schema_V2/notes.md",
+		"es/admission/internal/reliablesubmit/testdata/replay_header_v1.hex",
+		"internal/contracts/runtimeconfig/workload_zone_vault_v1.go",
+		"scripts/internal/revocationcarryover/testdata/retired-schema-registry/index.json",
+		"es/internal/ownershipnorm/levels.go",
+	}
+	got := strings.Join(versionedFolders(files), "\n")
+	want := strings.Join([]string{
+		".docs/schema_V2",
+		"internal/contracts/evidence/v1",
+		"internal/contracts/evidencev1",
+		"scripts/internal/x/testdata/claims-v1-registry",
+	}, "\n")
+	if got != want {
+		t.Fatalf("versioned folders:\n%s\nwant:\n%s", got, want)
+	}
 }
