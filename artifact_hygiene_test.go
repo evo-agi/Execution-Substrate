@@ -260,7 +260,7 @@ func TestRepositoryFilesUsesGitWhenTheRootHasGitMetadata(t *testing.T) {
 var versionedFolderName = regexp.MustCompile(`(?i)v[0-9]|ver(sion)?[-_.]?[0-9]|[0-9]\.[0-9]`)
 
 // versionedFolders returns, sorted, every folder in files whose name carries
-// a version. Only folders count: a file name may carry one.
+// a version. Only folders count here; versionedCodeFiles checks file names.
 func versionedFolders(files []string) []string {
 	seen := map[string]bool{}
 	var folders []string
