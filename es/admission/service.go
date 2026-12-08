@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -974,6 +975,13 @@ func (s *Service) prepareArtifactFromEvidenceRecord(trustModel egscontract.Runti
 		}
 	}
 	if err := evidence.Validate(); err != nil {
+		if errors.Is(err, evidencev1.ErrRetiredClaimsSchema) {
+			return preparedArtifact{}, &Error{
+				Status:  http.StatusForbidden,
+				Code:    codeArtifactEvidenceInvalid,
+				Message: "artifact evidence uses retired claims schema v1: publish the artifact again and request it by its new artifact digest",
+			}
+		}
 		return preparedArtifact{}, &Error{
 			Status:  http.StatusForbidden,
 			Code:    codeArtifactEvidenceInvalid,

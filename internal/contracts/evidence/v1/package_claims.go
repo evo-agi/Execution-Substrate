@@ -11,11 +11,18 @@ type PackageClaims struct {
 	Publication Publication      `json:"publication"`
 }
 
+// ArtifactIdentity is claims.package.identity. ArtifactDigest is derived
+// from the other four facts by DeriveArtifactDigest, so an artifact's digest
+// names its publisher: the same payload, type and intent published by two
+// publishers are two artifacts. PublisherPrincipal is the SPIFFE ID of the
+// caller that published the artifact, the same value as
+// claims.package.publication.invoker.principal.
 type ArtifactIdentity struct {
-	ArtifactDigest string `json:"artifact_digest"`
-	PayloadDigest  string `json:"payload_digest"`
-	ArtifactType   string `json:"artifact_type"`
-	IntentDigest   string `json:"intent_digest"`
+	ArtifactDigest     string `json:"artifact_digest"`
+	PayloadDigest      string `json:"payload_digest"`
+	ArtifactType       string `json:"artifact_type"`
+	IntentDigest       string `json:"intent_digest"`
+	PublisherPrincipal string `json:"publisher_principal"`
 }
 
 type Publication struct {
@@ -41,10 +48,11 @@ type canonicalPackageClaims struct {
 }
 
 type canonicalArtifactIdentity struct {
-	ArtifactDigest string `json:"artifact_digest"`
-	PayloadDigest  string `json:"payload_digest"`
-	ArtifactType   string `json:"artifact_type"`
-	IntentDigest   string `json:"intent_digest"`
+	ArtifactDigest     string `json:"artifact_digest"`
+	PayloadDigest      string `json:"payload_digest"`
+	ArtifactType       string `json:"artifact_type"`
+	IntentDigest       string `json:"intent_digest"`
+	PublisherPrincipal string `json:"publisher_principal"`
 }
 
 type canonicalInvoker struct {
@@ -64,23 +72,31 @@ type canonicalPublication struct {
 	BuildLogDigest  string              `json:"build_log_digest"`
 }
 
-func NewArtifactIdentity(payloadDigest string, artifactType string, intentDigest string) (ArtifactIdentity, error) {
-	artifactDigest, err := DeriveArtifactDigest(payloadDigest, artifactType, intentDigest)
+func NewArtifactIdentity(payloadDigest string, artifactType string, intentDigest string, publisherPrincipal string) (ArtifactIdentity, error) {
+	artifactDigest, err := DeriveArtifactDigest(payloadDigest, artifactType, intentDigest, publisherPrincipal)
 	if err != nil {
 		return ArtifactIdentity{}, err
 	}
 	return ArtifactIdentity{
-		ArtifactDigest: artifactDigest,
-		PayloadDigest:  strings.TrimSpace(payloadDigest),
-		ArtifactType:   strings.TrimSpace(artifactType),
-		IntentDigest:   strings.TrimSpace(intentDigest),
+		ArtifactDigest:     artifactDigest,
+		PayloadDigest:      strings.TrimSpace(payloadDigest),
+		ArtifactType:       strings.TrimSpace(artifactType),
+		IntentDigest:       strings.TrimSpace(intentDigest),
+		PublisherPrincipal: strings.TrimSpace(publisherPrincipal),
 	}, nil
 }
 
-func DeriveArtifactDigest(payloadDigest string, artifactType string, intentDigest string) (string, error) {
+// DeriveArtifactDigest is the artifact identity rule of claims schema v2: the
+// SHA-256 of the canonical JSON of the schema version, the payload digest,
+// the artifact type, the intent digest and the publisher principal. The
+// publisher is part of the digest so that no publisher can take or block
+// another publisher's artifact digest (.docs/system_overview/contracts.md,
+// sections 3 and 5).
+func DeriveArtifactDigest(payloadDigest string, artifactType string, intentDigest string, publisherPrincipal string) (string, error) {
 	trimmedPayloadDigest := strings.TrimSpace(payloadDigest)
 	trimmedArtifactType := strings.TrimSpace(artifactType)
 	trimmedIntentDigest := strings.TrimSpace(intentDigest)
+	trimmedPublisherPrincipal := strings.TrimSpace(publisherPrincipal)
 
 	if err := validateDigest(trimmedPayloadDigest); err != nil {
 		return "", fmt.Errorf("package identity payload_digest: %w", err)
@@ -91,19 +107,24 @@ func DeriveArtifactDigest(payloadDigest string, artifactType string, intentDiges
 	if err := validateDigest(trimmedIntentDigest); err != nil {
 		return "", fmt.Errorf("package identity intent_digest: %w", err)
 	}
+	if trimmedPublisherPrincipal == "" {
+		return "", fmt.Errorf("package identity publisher_principal is required")
+	}
 
 	type packageIdentityProjection struct {
-		SchemaVersion string `json:"schema_version"`
-		PayloadDigest string `json:"payload_digest"`
-		ArtifactType  string `json:"artifact_type"`
-		IntentDigest  string `json:"intent_digest"`
+		SchemaVersion      string `json:"schema_version"`
+		PayloadDigest      string `json:"payload_digest"`
+		ArtifactType       string `json:"artifact_type"`
+		IntentDigest       string `json:"intent_digest"`
+		PublisherPrincipal string `json:"publisher_principal"`
 	}
 
 	canonical, err := json.Marshal(packageIdentityProjection{
-		SchemaVersion: Version,
-		PayloadDigest: trimmedPayloadDigest,
-		ArtifactType:  trimmedArtifactType,
-		IntentDigest:  trimmedIntentDigest,
+		SchemaVersion:      Version,
+		PayloadDigest:      trimmedPayloadDigest,
+		ArtifactType:       trimmedArtifactType,
+		IntentDigest:       trimmedIntentDigest,
+		PublisherPrincipal: trimmedPublisherPrincipal,
 	})
 	if err != nil {
 		return "", err
@@ -124,12 +145,15 @@ func (p PackageClaims) validate() error {
 		}
 	}
 
-	derivedArtifactDigest, err := DeriveArtifactDigest(p.Identity.PayloadDigest, p.Identity.ArtifactType, p.Identity.IntentDigest)
+	derivedArtifactDigest, err := DeriveArtifactDigest(p.Identity.PayloadDigest, p.Identity.ArtifactType, p.Identity.IntentDigest, p.Identity.PublisherPrincipal)
 	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(p.Identity.ArtifactDigest) != derivedArtifactDigest {
 		return fmt.Errorf("claims.package.identity.artifact_digest must match the derived package identity digest")
+	}
+	if strings.TrimSpace(p.Identity.PublisherPrincipal) != strings.TrimSpace(p.Publication.Invoker.Principal) {
+		return fmt.Errorf("claims.package.identity.publisher_principal must equal claims.package.publication.invoker.principal")
 	}
 
 	requiredStrings := map[string]string{
@@ -159,10 +183,11 @@ func (p PackageClaims) canonicalize() canonicalPackageClaims {
 
 	return canonicalPackageClaims{
 		Identity: canonicalArtifactIdentity{
-			ArtifactDigest: strings.TrimSpace(p.Identity.ArtifactDigest),
-			PayloadDigest:  strings.TrimSpace(p.Identity.PayloadDigest),
-			ArtifactType:   strings.TrimSpace(p.Identity.ArtifactType),
-			IntentDigest:   strings.TrimSpace(p.Identity.IntentDigest),
+			ArtifactDigest:     strings.TrimSpace(p.Identity.ArtifactDigest),
+			PayloadDigest:      strings.TrimSpace(p.Identity.PayloadDigest),
+			ArtifactType:       strings.TrimSpace(p.Identity.ArtifactType),
+			IntentDigest:       strings.TrimSpace(p.Identity.IntentDigest),
+			PublisherPrincipal: strings.TrimSpace(p.Identity.PublisherPrincipal),
 		},
 		Publication: canonicalPublication{
 			BuilderService: strings.TrimSpace(p.Publication.BuilderService),

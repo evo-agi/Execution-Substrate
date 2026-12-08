@@ -54,7 +54,11 @@ Current bounded decision status for Milestone 2B.1:
 - Payload identity and artifact identity remain separate:
   `payload_digest` identifies payload bytes or payload content identity, while
   `artifact_digest` identifies artifact/package identity as currently derived
-  from `payload_digest`, `artifact_type`, and `intent_digest`.
+  from `payload_digest`, `artifact_type`, `intent_digest`, and the publisher
+  principal. Claims schema `v2` (2026-12-06, box-run finding F1) added the
+  publisher so that no publisher can take or block another publisher's
+  artifact digest; schema `v1` records are refused and must be published
+  again.
 - The current discovery/register JSON shapes are retained only as bounded
   slice rules, descriptor/manifest/index/support tuples are
   compatibility/support or implementation-only surfaces unless explicitly

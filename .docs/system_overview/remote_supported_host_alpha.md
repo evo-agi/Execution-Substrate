@@ -9164,6 +9164,63 @@ binary deployment's build carry the build inputs block and the go build
 info block word for word. It runs the deployment's build with the real
 `go` the same way.
 
+## Claims Schema v2 Move
+
+`Bounded slice rule`: the one move of the Remote Alpha box from artifact
+evidence claims schema `v1` to `v2`, which puts the publisher into the
+artifact digest (`.docs/system_overview/contracts.md`, section 3). It goes in
+this order:
+
+1. With ES and AGS still on schema `v1`, carry the artifact revocations
+   over: step 7 of `.runbooks/system/Governed Execution ES Revoke An Artifact
+   Or Signer.md` (`scripts/internal/revocationcarryover`), until the command
+   exits 0, restarting EGS and then ES after the digests it prints are added.
+   Exit 0 also means that they are in effect: `egs.service` and `es.service`
+   are active, ES started after EGS, and the running EGS serves every revoked
+   digest in `egs.json`. Done later, an ES on schema `v2` would already admit a
+   revoked artifact that its publisher published again.
+2. Upgrade ES (section "Remote ES Binary Deployment Surface") to the schema
+   `v2` commit. Then run step 7 again, and upgrade AGS (section "Remote AGS
+   Upgrade") only once it exits 0 again: that run shows that the upgraded ES
+   started after EGS, and it catches a revocation added since step 1. From
+   that run until AGS is upgraded, add no revocation; if one must be added,
+   run step 7 again before AGS is upgraded. Until then nothing published is
+   admitted, so that run comes before any artifact can run under schema `v2`:
+   an ES on schema `v2` refuses every schema `v1` record, and an AGS on schema
+   `v1` writes no other.
+3. Publish again every artifact that callers still run, and give them the
+   new artifact digests (`artifact_digest` in the publish response). The
+   schema `v1` records stay in ARS, where ES refuses them with
+   `artifact_evidence_invalid`; ARS's index needs no reset, because no schema
+   `v2` digest equals a schema `v1` digest.
+
+Workload grants match the publisher, the caller, the signer key ID, the
+artifact type and the runtime profile, not an artifact digest, so they need
+no change. A reliable-submit original retained from before the move fails its
+recovery check (`OperationalDenied`, fail-closed); no production caller uses
+that path. Rolling only one of the two upgrades back brings the gap of step 2
+back; roll back both, and publish again under schema `v1`.
+
+A rollback also drops every revocation added after the move. Such an entry
+names a schema `v2` digest, and an ES on schema `v1` admits the same artifact
+under its schema `v1` digest, from the record still in ARS or from a copy
+published again (ES matches a revocation against the requested digest only).
+So roll back in this order. Roll back AGS first: an ES on schema `v2` refuses
+every schema `v1` record, so nothing the rolled-back AGS publishes is
+admitted. Then run step 7 of the Revoke runbook with `-rollback`, built from
+the commit ES runs before the rollback, until it exits 0. For each revoked digest whose record is
+in schema `v2`, it prints the schema `v1` digest of the same payload digest,
+artifact type and intent digest, derived by the rule ES on schema `v1`
+applies; add each with step 2 of that runbook, and restart EGS and then ES.
+That digest names every publisher's copy of that artifact under schema `v1`.
+Do not derive it by hand: the rule hashes the JSON that Go's `encoding/json` writes, which escapes
+`&`, `<`, `>`, U+2028 and U+2029, so a JSON text written by hand gives another
+digest for such an artifact type. Only then roll back ES. From that run until
+ES is rolled back, add no revocation. Once ES is rolled back, run step 7 with
+`-rollback` once more, with the same build (the schema `v1` commit has no
+carry-over command), and see exit 0: it shows that the rolled-back ES started
+after EGS.
+
 ## Python In The Scripts
 
 Every Python run that a script under `scripts/` starts, the remote alpha

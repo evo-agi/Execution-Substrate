@@ -95,26 +95,56 @@ func TestAdmissionPolicyRefusalNamesTheHostOwnersGrantAndItsDiagnostics(t *testi
 			t.Errorf("next step lacks %q: %s", want, next)
 		}
 	}
-	for _, wrong := range []string{"Check request JSON", "01_bringup.sh check", "EGS trust inputs"} {
+	// Check 10 of PR #98, O10-1: the replaced sentence must not come back
+	// beside the new one.
+	for _, wrong := range []string{"Check request JSON", "01_bringup.sh check", "EGS trust inputs", "publish and run the artifact without network access"} {
 		if strings.Contains(next, wrong) {
 			t.Errorf("next step for a policy refusal must not say %q: %s", wrong, next)
 		}
 	}
-	requireRunbookAdvice(t,
-		"otherwise publish the artifact again without network access under a new intent digest, and run that one: under the same intent digest that publish is refused with `artifact_fact_conflict`",
-		"otherwise publish and run the artifact without network access")
+	requireRunbookAdvice(t, policyRefusalCategory,
+		[]string{
+			"otherwise publish the artifact again without network access under a new intent digest, and run that one: under the same intent digest that publish is refused with `artifact_fact_conflict`",
+			// O09-2 and check 10's O10-3: what es.log shows for a refusal.
+			"`es.log` shows only a `client_error` line for the prepare or submit, never the reason code.",
+		},
+		"publish and run the artifact without network access")
 }
 
-// requireRunbookAdvice checks that the Bring-Up runbook gives the advice
-// the helper gives, and no longer the advice it replaced (RT98-1).
-func requireRunbookAdvice(t *testing.T, want, replaced string) {
+// bringupMatrixRow returns the Bring-Up runbook's troubleshooting matrix
+// row for a category: the one line that starts with "| <category> |".
+func bringupMatrixRow(t *testing.T, category string) string {
 	t.Helper()
 	runbook, err := os.ReadFile(repoPath(".runbooks/system/Governed Execution ES System Bring-Up.md"))
 	if err != nil {
 		t.Fatalf("read runbook: %v", err)
 	}
-	if !strings.Contains(string(runbook), want) {
-		t.Errorf("Bring-Up runbook lacks %q", want)
+	var rows []string
+	for _, line := range strings.Split(string(runbook), "\n") {
+		if strings.HasPrefix(line, "| "+category+" |") {
+			rows = append(rows, line)
+		}
+	}
+	if len(rows) != 1 {
+		t.Fatalf("expected one Bring-Up matrix row for %q, found %d", category, len(rows))
+	}
+	return rows[0]
+}
+
+// requireRunbookAdvice checks that the category's own row of the Bring-Up
+// matrix gives the advice the helper gives, and that no line of the runbook
+// still gives the advice it replaced (RT98-1; row scope: check 10, O10-2).
+func requireRunbookAdvice(t *testing.T, category string, wants []string, replaced string) {
+	t.Helper()
+	row := bringupMatrixRow(t, category)
+	for _, want := range wants {
+		if !strings.Contains(row, want) {
+			t.Errorf("Bring-Up matrix row %q lacks %q", category, want)
+		}
+	}
+	runbook, err := os.ReadFile(repoPath(".runbooks/system/Governed Execution ES System Bring-Up.md"))
+	if err != nil {
+		t.Fatalf("read runbook: %v", err)
 	}
 	if strings.Contains(string(runbook), replaced) {
 		t.Errorf("Bring-Up runbook still says %q", replaced)
@@ -133,9 +163,9 @@ func TestInputNextStepSaysARegistryConflictIsRefusedAgain(t *testing.T) {
 		"Check request JSON, env vars, readable file paths, and run_id values before retrying publish.",
 		"For artifact_fact_conflict, retrying unchanged is refused again",
 		// Red-team of PR #98, RT98-1: the registered artifact may be the one
-		// ES refused, or another publisher's, so it is no equal choice.
+		// ES refused, so it is no equal choice.
 		"Publish under a new intent digest, or change the payload or the artifact type.",
-		"Use the artifact already registered only if you published it yourself and its signed claims are the ones you need; if ES refused it, publish under a new intent digest.",
+		"Use the artifact already registered only if its signed claims are the ones you need; if ES refused it, publish under a new intent digest.",
 	} {
 		if !strings.Contains(next, want) {
 			t.Errorf("next step lacks %q: %s", want, next)
@@ -144,34 +174,41 @@ func TestInputNextStepSaysARegistryConflictIsRefusedAgain(t *testing.T) {
 	if strings.Contains(next, "or use the artifact already registered") {
 		t.Errorf("next step offers the registered artifact as an equal choice: %s", next)
 	}
-	requireRunbookAdvice(t,
-		"publish under a new intent digest, or change the payload or the artifact type. Use the artifact already registered only if you published it yourself and its signed claims are the ones you need; if ES refused it, publish under a new intent digest.",
+	requireRunbookAdvice(t, inputCategory,
+		[]string{"publish under a new intent digest, or change the payload or the artifact type. Use the artifact already registered only if its signed claims are the ones you need; if ES refused it, publish under a new intent digest."},
 		"or use the artifact already registered")
 }
 
-// The conflict advice says another publisher's publication also holds the
-// digest, which is true only while the artifact digest leaves the publisher
-// out (claims schema v1). F1 adds the publisher (claims schema v2); then
-// this test fails until the advice drops that clause (red-team of PR #98,
-// RT98-1: nothing else ties the text to F1 landing).
-func TestConflictAdviceNamesAnotherPublisherOnlyWhileTheDigestLeavesThePublisherOut(t *testing.T) {
+// The conflict advice states the artifact digest rule of the current claims
+// schema. Under v1 the digest left the publisher out, so another
+// publisher's publication also held it; under v2 (F1) the digest names the
+// publisher, so only your own earlier publication can. A schema change
+// fails this test until the advice in scripts/internal/operator_failures.sh
+// and the Bring-Up runbook's input row says the new rule (red-team of
+// PR #98, RT98-1: nothing else ties that text to the digest rule).
+func TestConflictAdviceStatesTheArtifactDigestRuleOfTheClaimsSchema(t *testing.T) {
+	rules := map[string]struct{ says, mustNotSay string }{
+		"v2": {
+			says:       "the digest comes from the payload, the artifact type, the intent digest and the publisher, so only your own earlier publication of the same artifact holds it",
+			mustNotSay: "another publisher",
+		},
+	}
+	rule, ok := rules[evidencev1.Version]
+	if !ok {
+		t.Fatalf("claims schema %s: the artifact_fact_conflict advice in scripts/internal/operator_failures.sh and the Bring-Up runbook's input row state the digest rule of claims schema v2; make them state this schema's rule, then add it here", evidencev1.Version)
+	}
 	next, err := runOperatorFailuresFunction(t, "operator_next_step_for_category", inputCategory, "publish")
 	if err != nil {
 		t.Fatalf("next step: %v %s", err, next)
 	}
-	runbook, err := os.ReadFile(repoPath(".runbooks/system/Governed Execution ES System Bring-Up.md"))
-	if err != nil {
-		t.Fatalf("read runbook: %v", err)
-	}
-	const clause = "the digest comes from the payload, the artifact type and the intent digest only, so an earlier publication of the same three holds it, yours or another publisher's"
-	if evidencev1.Version != "v1" {
-		t.Fatalf("claims schema %s: the artifact digest now names the publisher (F1), so drop %q from the artifact_fact_conflict advice in scripts/internal/operator_failures.sh and the Bring-Up runbook's input row, then update this test", evidencev1.Version, clause)
-	}
-	if !strings.Contains(next, clause) {
-		t.Errorf("conflict advice lacks %q: %s", clause, next)
-	}
-	if !strings.Contains(string(runbook), clause) {
-		t.Errorf("Bring-Up runbook's input row lacks %q", clause)
+	row := bringupMatrixRow(t, inputCategory)
+	for name, text := range map[string]string{"conflict advice": next, "Bring-Up matrix input row": row} {
+		if !strings.Contains(text, rule.says) {
+			t.Errorf("%s lacks %q: %s", name, rule.says, text)
+		}
+		if strings.Contains(text, rule.mustNotSay) {
+			t.Errorf("%s still says %q: %s", name, rule.mustNotSay, text)
+		}
 	}
 }
 

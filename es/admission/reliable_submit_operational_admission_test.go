@@ -435,12 +435,12 @@ func TestOperationalRetainedAdmissionEvidenceV2(t *testing.T) {
 	for name, alter := range map[string]func(*evidencev1.ArtifactEvidence){
 		"artifact digest": func(e *evidencev1.ArtifactEvidence) {
 			identity, _ := evidencev1.NewArtifactIdentity(e.Claims.Package.Identity.PayloadDigest,
-				e.Claims.Package.Identity.ArtifactType, "sha256:"+strings.Repeat("0", 64))
+				e.Claims.Package.Identity.ArtifactType, "sha256:"+strings.Repeat("0", 64), e.Claims.Package.Identity.PublisherPrincipal)
 			e.Claims.Package.Identity = identity
 		},
 		"payload digest": func(e *evidencev1.ArtifactEvidence) {
 			identity, _ := evidencev1.NewArtifactIdentity("sha256:"+strings.Repeat("0", 64),
-				e.Claims.Package.Identity.ArtifactType, e.Claims.Package.Identity.IntentDigest)
+				e.Claims.Package.Identity.ArtifactType, e.Claims.Package.Identity.IntentDigest, e.Claims.Package.Identity.PublisherPrincipal)
 			e.Claims.Package.Identity = identity
 		},
 		"derivation": func(e *evidencev1.ArtifactEvidence) {
@@ -449,7 +449,7 @@ func TestOperationalRetainedAdmissionEvidenceV2(t *testing.T) {
 		"output": func(e *evidencev1.ArtifactEvidence) { e.Claims.Admission.Authorization.Derivation.OutputID = "other" },
 		"artifact type": func(e *evidencev1.ArtifactEvidence) {
 			identity, _ := evidencev1.NewArtifactIdentity(e.Claims.Package.Identity.PayloadDigest,
-				"other", e.Claims.Package.Identity.IntentDigest)
+				"other", e.Claims.Package.Identity.IntentDigest, e.Claims.Package.Identity.PublisherPrincipal)
 			e.Claims.Package.Identity = identity
 		},
 		"network": func(e *evidencev1.ArtifactEvidence) { e.Claims.Admission.Execution.Access.NetworkAccess = true },

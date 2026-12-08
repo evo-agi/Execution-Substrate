@@ -260,7 +260,7 @@ func a2AssertUnavailable(t *testing.T, err *Error) {
 
 func a2BindSignedPayload(t *testing.T, fixture *preparedArtifactFixture, payload []byte) {
 	t.Helper()
-	identity, err := evidencev1.NewArtifactIdentity(digestBytes(payload), "static-script", fixture.evidence.Claims.Package.Identity.IntentDigest)
+	identity, err := evidencev1.NewArtifactIdentity(digestBytes(payload), "static-script", fixture.evidence.Claims.Package.Identity.IntentDigest, fixture.evidence.Claims.Package.Identity.PublisherPrincipal)
 	if err != nil {
 		t.Fatal(err)
 	}

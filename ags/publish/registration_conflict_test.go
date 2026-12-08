@@ -62,7 +62,7 @@ func publishToRegistryURL(t *testing.T, registryURL string, client *http.Client)
 		t.Fatal(err)
 	}
 	intentDigest := testWorkstreamBLabeledDigest("aa")
-	identity, err := evidencev1.NewArtifactIdentity(digestBytes([]byte(registrationTestPayload)), registrationTestArtifactType, intentDigest)
+	identity, err := evidencev1.NewArtifactIdentity(digestBytes([]byte(registrationTestPayload)), registrationTestArtifactType, intentDigest, "spiffe://execution.internal/user/claude")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +87,7 @@ func publishToRegistryURL(t *testing.T, registryURL string, client *http.Client)
 // this file derives.
 func registrationTestArtifactDigest(t *testing.T) string {
 	t.Helper()
-	identity, err := evidencev1.NewArtifactIdentity(digestBytes([]byte(registrationTestPayload)), registrationTestArtifactType, testWorkstreamBLabeledDigest("aa"))
+	identity, err := evidencev1.NewArtifactIdentity(digestBytes([]byte(registrationTestPayload)), registrationTestArtifactType, testWorkstreamBLabeledDigest("aa"), "spiffe://execution.internal/user/claude")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,6 +121,11 @@ func TestARegistryConflictIsAnArtifactConflictNotAnUnavailableRegistry(t *testin
 	}
 	if !strings.Contains(publishErr.Message, artifactDigest) {
 		t.Fatalf("conflict message must name the artifact digest %s: %q", artifactDigest, publishErr.Message)
+	}
+	// Claims schema v2: the digest names the publisher, so the message says
+	// only the caller's own earlier publication can conflict.
+	if !strings.Contains(publishErr.Message, "derived from the payload, the artifact type, the intent digest and the publisher, so only your own earlier publication of this artifact can conflict: publish the variant under its own intent digest") {
+		t.Fatalf("conflict message must say the digest names the publisher and what to do: %q", publishErr.Message)
 	}
 	// The message is AGS's own, never the registry's body.
 	for _, wrong := range []string{"unavailable", "unexpected status", "different digests", "{"} {

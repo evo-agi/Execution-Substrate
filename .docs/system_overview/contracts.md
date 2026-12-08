@@ -65,6 +65,8 @@ Workstream A decision explicitly classifies it that way.
   - `identity`
   - `publication`
 - The aggregate evidence claims carry explicit `artifact_digest` and `payload_digest` fields inside `claims.package.identity`.
+- Claims schema `v2` is the current schema. `claims.package.identity` carries `artifact_digest`, `payload_digest`, `artifact_type`, `intent_digest` and `publisher_principal`, the AGS caller that published the artifact; `publisher_principal` must equal `claims.package.publication.invoker.principal`. `artifact_digest` is the SHA-256 (labeled `sha256:`) of the canonical JSON `{"schema_version":"v2","payload_digest":…,"artifact_type":…,"intent_digest":…,"publisher_principal":…}` (`internal/contracts/evidence/v1`, `DeriveArtifactDigest`). The publisher is part of the digest so that no publisher can take or block another publisher's artifact digest in ARS; two publishers of the same payload, artifact type and intent get two artifacts.
+- Claims schema `v1` is retired: its `artifact_digest` did not name the publisher. A `v1` record fails validation, and an artifact published under it must be published again (section 7).
 - `claims.package.identity` is the current kernel-level shared package-identity surface for the `AGS -> ARS -> ES` path.
 - `claims.package.identity` is the shared-kernel identity surface ES consumes.
   `payload_digest` identifies payload bytes or payload content identity, while
@@ -80,7 +82,8 @@ Workstream A decision explicitly classifies it that way.
 
 - AGS signs canonical aggregate evidence bytes and ES reconstructs those bytes before verifying the evidence `seal`.
 - When ES uses `internal/contracts/evidence/v1`, it verifies:
-  - `claims.schema_version == "v1"`
+  - `claims.schema_version == "v2"`; a `v1` record is refused with HTTP 403 and code `artifact_evidence_invalid`, saying that the publisher must publish the artifact again
+  - `claims.package.identity.publisher_principal` equals `claims.package.publication.invoker.principal`, and `artifact_digest` equals the digest re-derived from the identity facts
   - expected `algorithm`
   - expected `key_id`
   - recomputed `content_digest`
@@ -514,7 +517,7 @@ Current response shape:
 - The first repo-owned non-operator AGS caller activation path is Control Plane at:
   - `spiffe://execution.internal/service/control-plane`
 - AGS computes `payload_digest` from payload bytes.
-- AGS derives `artifact_digest` separately from deterministic package identity inputs: `payload_digest`, `artifact_type`, and `intent_digest`. Artifact identity is no longer equal to payload identity by shortcut, and it is no longer derived from admission/runtime claim material.
+- AGS derives `artifact_digest` separately from deterministic package identity inputs: `payload_digest`, `artifact_type`, `intent_digest`, and the publisher, which AGS takes from the verified caller identity of the publish request and never from the request body (claims schema `v2`, section 3). Artifact identity is no longer equal to payload identity by shortcut, and it is no longer derived from admission/runtime claim material.
 - AGS now also assembles and signs one aggregate `internal/contracts/evidence/v1` record whose `claims` section is deliberately split between:
   - `claims.package` for publication/discoverability-facing meaning
   - `claims.admission.authorization` for derivation request-binding meaning only
@@ -541,7 +544,7 @@ Current response shape:
   - `PUT /v1/blobs/{digest}`
   - `POST /v1/artifacts:register`
   - registration is now discovery-centered rather than tuple-centered, with optional secondary descriptor support
-- When ARS refuses the registration because its index already holds the same `artifact_digest` with a different discovery or descriptor record (`409` with `error` `artifact already registered with different digests` and that `artifact_digest`; the one definition is `ars/contract.ArtifactAlreadyRegisteredError`), AGS answers `409` with code `artifact_fact_conflict` and a message naming the artifact digest. ARS's other `409` answers to the registration (a referenced blob missing, not matching its digest, or not JSON) are storage failures, and they and every other registration or upload failure answer `503` with code `artifact_registry_unavailable`. AGS uploads the five blobs before it registers, so after a refused registration the blobs it uploaded stay in ARS unregistered: ARS serves no artifact route for them, and blob routes serve them by digest as for any blob.
+- When ARS refuses the registration because its index already holds the same `artifact_digest` with a different discovery or descriptor record (`409` with `error` `artifact already registered with different digests` and that `artifact_digest`; the one definition is `ars/contract.ArtifactAlreadyRegisteredError`), AGS answers `409` with code `artifact_fact_conflict` and a message naming the artifact digest. Because the digest names the publisher, only the same publisher's earlier publication of the same payload, artifact type and intent can conflict; a variant needs its own intent digest. ARS's other `409` answers to the registration (a referenced blob missing, not matching its digest, or not JSON) are storage failures, and they and every other registration or upload failure answer `503` with code `artifact_registry_unavailable`. AGS uploads the five blobs before it registers, so after a refused registration the blobs it uploaded stay in ARS unregistered: ARS serves no artifact route for them, and blob routes serve them by digest as for any blob.
 
 ### Ownership boundary
 
@@ -992,6 +995,7 @@ Current successful response shapes:
   - artifact discovery record at `/v1/artifacts/{artifact_digest}/discovery`
   - aggregate evidence blob referenced by that discovery record
   - payload bytes at `/v1/blobs/{payload_digest}:bytes`
+- ES admits only evidence in claims schema `v2` (section 3). Evidence in the retired claims schema `v1` is refused at `:prepare` and `:submit` with HTTP 403 and code `artifact_evidence_invalid`, whose message says that the publisher must publish the artifact again and the request must name the new artifact digest.
 - ES currently interprets EGS `runtime_trust.signer_policy.allowed_signers` as artifact publication evidence signer key IDs.
 - ES verifies and enforces only the signed EGS runtime-trust payload and does not surface EGS publication metadata in `:prepare` results.
 - `:submit` reuses the full `:prepare` path first.
