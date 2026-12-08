@@ -25,8 +25,6 @@ REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_REMOTE_SUMMARY_DIR="/var/tmp/executio
 REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_REMOTE_SUMMARY="/var/tmp/execution-substrate-remote-alpha/vault-workload-auth-bootstrap-summary.json"
 REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_CONFIG="/etc/execution-substrate/vault/workload-zone-vault-config.json"
 REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_SPIRE_SERVER_SOCKET="/run/spire/server/private/api.sock"
-REMOTE_ALPHA_ES_SERVICE_TLS_STATUS_REMOTE_SUMMARY="/var/lib/execution-substrate-remote-alpha/status/es-service-tls-status-summary.json"
-REMOTE_ALPHA_ES_GOVERNANCE_TLS_STATUS_REMOTE_SUMMARY="/var/lib/execution-substrate-remote-alpha/status/es-governance-tls-status-summary.json"
 REMOTE_ALPHA_OPERATOR_HEALTHCHECK_TLS_RENEW_STAGE_ROOT="/tmp/execution-substrate-remote-alpha-operator-healthcheck-tls-renew"
 REMOTE_ALPHA_OPERATOR_HEALTHCHECK_TLS_RENEW_REMOTE_SUMMARY="/var/tmp/execution-substrate-remote-alpha/operator-healthcheck-tls-renew-summary.json"
 

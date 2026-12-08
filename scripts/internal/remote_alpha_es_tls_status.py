@@ -28,6 +28,14 @@ from urllib.parse import urlparse
 
 CONTRACT = "execution-substrate.remote-alpha.es-tls-status-collector/v1"
 STATUS_ROOT = "/var/lib/execution-substrate-remote-alpha/status"
+# The last two folders of STATUS_ROOT are this product's protected folders,
+# exact 0755; the folders above them only need to be root-owned without group
+# or other write. open_status_dir walks STATUS_WALK from "/".
+STATUS_PROTECTED_FOLDERS = 2
+STATUS_WALK = tuple(
+    (name, 0o755 if depth >= len(STATUS_ROOT.split("/")[1:]) - STATUS_PROTECTED_FOLDERS else None)
+    for depth, name in enumerate(STATUS_ROOT.split("/")[1:])
+)
 OPENSSL = "/usr/bin/openssl"
 MAX_INPUT = 1048576
 MAX_OUTPUT = 65536
@@ -317,7 +325,7 @@ def open_status_dir() -> int:
     fd = os.open("/", DIR_FLAGS)
     try:
         check_protected_dir(fd)
-        for name, mode in (("var", None), ("lib", None), ("execution-substrate-remote-alpha", 0o755), ("status", 0o755)):
+        for name, mode in STATUS_WALK:
             child = os.open(name, DIR_FLAGS, dir_fd=fd)
             try:
                 info = check_protected_dir(child, mode)

@@ -115,6 +115,84 @@ func TestRemoteAlphaESServiceTLSStatusCollectorSourceBoundary(t *testing.T) {
 	)
 }
 
+// The collector writes where the docs and the operator's help say it does:
+// its real folder walk goes from "/" through STATUS_ROOT and nowhere else, and
+// STATUS_ROOT is the documented path. The walk runs with stand-ins for the
+// file system calls, because the real folders are root's on the target.
+func TestRemoteAlphaESServiceTLSStatusWalksTheDocumentedStatusFolder(t *testing.T) {
+	const documented = "/var/lib/execution-substrate-remote-alpha/status"
+	const probe = `
+import importlib.util,json,sys
+spec=importlib.util.spec_from_file_location("collector",sys.argv[1])
+m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+opens=[];modes=[]
+def fake_open(path,flags,dir_fd=None):
+    opens.append(path);return 1000+len(opens)
+def fake_check(fd,exact_mode=None):
+    modes.append(exact_mode);return None
+m.os.open=fake_open
+m.os.close=lambda fd:None
+m.check_protected_dir=fake_check
+m.same_entry=lambda parent,name,info:None
+fd=m.open_status_dir()
+print(json.dumps({"root":m.STATUS_ROOT,"opens":opens,"modes":modes,"fd":fd,
+                  "summaries":sorted(scope["canonical"] for scope in m.SCOPES.values())}))
+`
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/bin/python3", "-I", "-B", "-c", probe, remoteAlphaESServiceTLSStatusCollectorPath())
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1")
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("status walk probe: %v\n%s", err, output)
+	}
+	var got struct {
+		Root      string   `json:"root"`
+		Opens     []string `json:"opens"`
+		Modes     []*int   `json:"modes"`
+		FD        int      `json:"fd"`
+		Summaries []string `json:"summaries"`
+	}
+	if err := json.Unmarshal(output, &got); err != nil {
+		t.Fatalf("status walk probe JSON: %v\n%s", err, output)
+	}
+	if got.Root != documented {
+		t.Fatalf("STATUS_ROOT = %q, want the documented %q", got.Root, documented)
+	}
+	if want := []string{"/", "var", "lib", "execution-substrate-remote-alpha", "status"}; strings.Join(got.Opens, "|") != strings.Join(want, "|") {
+		t.Fatalf("status walk opens %q, want %q", got.Opens, want)
+	}
+	if "/"+strings.Join(got.Opens[1:], "/") != got.Root || got.FD != 1000+len(got.Opens) {
+		t.Fatalf("status walk ends at %q (fd %d), want STATUS_ROOT %q (fd %d)", "/"+strings.Join(got.Opens[1:], "/"), got.FD, got.Root, 1000+len(got.Opens))
+	}
+	var modes []string
+	for _, mode := range got.Modes {
+		if mode == nil {
+			modes = append(modes, "any")
+		} else {
+			modes = append(modes, fmt.Sprintf("%04o", *mode))
+		}
+	}
+	if want := "any any any 0755 0755"; strings.Join(modes, " ") != want {
+		t.Fatalf("status walk modes %q, want %q (\"/\", var and lib root-owned without group or other write; the two protected folders exact 0755)", strings.Join(modes, " "), want)
+	}
+	for _, doc := range []string{
+		".docs/standing_rules/remote_alpha_operator_routes.md",
+		".docs/system_overview/remote_supported_host_alpha.md",
+		".docs/system_overview/artifact_hygiene.md",
+	} {
+		text := mustRead(t, filepath.Join(executionSubstrateRepoRoot, doc))
+		assertContainsAll(t, doc+" status folder", text, got.Root)
+		assertContainsNone(t, doc+" old status folder", text, "execution-substrate-remote-alpha/v1")
+	}
+	operator := mustRead(t, remoteAlphaOperatorScriptPath())
+	for _, summary := range got.Summaries {
+		assertContainsAll(t, "operator help names the summary under STATUS_ROOT", operator, got.Root+"/"+summary)
+	}
+	assertContainsNone(t, "operator old status folder", operator, "execution-substrate-remote-alpha/v1")
+}
+
 func TestRemoteAlphaESServiceTLSStatusRejectsUnsupportedCLI(t *testing.T) {
 	for _, args := range [][]string{
 		{},
