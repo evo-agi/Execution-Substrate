@@ -2,6 +2,7 @@ package executionsubstrate_test
 
 import (
 	"fmt"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -506,6 +507,10 @@ func TestVersionedCodeFilesFindsEveryShape(t *testing.T) {
 		"x/natIP4.2.go",
 		"x/iv6_rules.sh",
 		"x/natIv6.go",
+		"x/ipversion_2.go",
+		"x/getIPVersion2.go",
+		"x/v2aIPv6.go",
+		"x/1.2ipv6.go",
 		"internal/contracts/evidence/v1/claims.go",
 		"x/versions.go",
 		".examples/x/entrypoint",
@@ -524,6 +529,7 @@ func TestVersionedCodeFilesFindsEveryShape(t *testing.T) {
 		"scripts/run_V3.sh",
 		"scripts/tool.2.0",
 		"top_v1_test.go",
+		"x/1.2ipv6.go",
 		"x/GZIPv4.sh",
 		"x/TestData/probe_v1.go",
 		"x/appv6.py",
@@ -534,12 +540,14 @@ func TestVersionedCodeFilesFindsEveryShape(t *testing.T) {
 		"x/firewallIPv64.2.go",
 		"x/firewallIPv6_v2.go",
 		"x/firewallIPv6v2.go",
+		"x/getIPVersion2.go",
 		"x/go1.26_probe.go",
 		"x/ip4.2.go",
 		"x/ip_v4.go",
 		"x/ipv2_probe.go",
 		"x/ipv6.2.0.go",
 		"x/ipv64.2.go",
+		"x/ipversion_2.go",
 		"x/iv6_rules.sh",
 		"x/natIP4.2.go",
 		"x/natIv6.go",
@@ -552,6 +560,7 @@ func TestVersionedCodeFilesFindsEveryShape(t *testing.T) {
 		"x/testdata_v1.go",
 		"x/v2",
 		"x/v2_ipv6.go",
+		"x/v2aIPv6.go",
 		"x/zip_v4.sh",
 	}, "\n")
 	if got != want {
@@ -745,6 +754,184 @@ func TestCheckGoNamesFailsOnEachProblem(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Fatalf("checkGoNames(%q) = %q, want %q", tc.files, got, tc.want)
+			}
+		})
+	}
+}
+
+// versionNumber matches the number of a version in a Go identifier ("V1" in
+// operatorV1Digest, "ver_3" in ver_3), so that versionKey can blank it out.
+var versionNumber = regexp.MustCompile(`(?i)(v|ver|version)(_?)[0-9]+`)
+
+// versionKey is name with the number of each version blanked out: names that
+// differ only in their version share a key (operatorV1Digest and
+// operatorV2Digest give operatorV#Digest). An IP word keeps its number, so
+// ruleIPv4V1 and ruleIPv6V1 stay two names, not two versions of one. A match
+// of notAVersion is the character before the IP word, if any, and the
+// four-letter word; both the character and the word's number stay in the
+// key, so ruleIPv6V1 and rulaIPv6V2 stay two names too.
+func versionKey(name string) string {
+	keepIP := notAVersion.ReplaceAllStringFunc(name, func(match string) string {
+		return match[:len(match)-4] + "\x00" + match[len(match)-1:]
+	})
+	return versionNumber.ReplaceAllString(keepIP, "${1}${2}#")
+}
+
+// versionedGoIdentifiers returns, sorted, "FILE: type NAME" or
+// "FILE: const NAME" for every package-level type or constant whose name
+// carries a version when no other package-level type or constant of the same
+// package has the same name with another version. The rule (David
+// 2026-12-08): a type or constant name carries a version only where two
+// versions of it coexist; otherwise the version belongs in the value or a
+// field. A package is a folder and a package name, so an external test
+// package (x_test) is its own. Function and variable names are not checked:
+// many test names name a version that coexists with another (SQLite schemas
+// v3 and v4) without a sibling name, which a name rule cannot tell apart.
+// Go files under testdata are fixtures and are skipped. It fails when a Go
+// file cannot be read or parsed, and when files holds no Go file.
+func versionedGoIdentifiers(files []string, read func(string) ([]byte, error)) ([]string, error) {
+	type declared struct{ file, kind, name, key string }
+	fset := token.NewFileSet()
+	checked := 0
+	keys := map[string]map[string]bool{}
+	var names []declared
+	for _, file := range files {
+		if !strings.HasSuffix(file, ".go") || isTestData(file) {
+			continue
+		}
+		source, err := read(file)
+		if err != nil {
+			return nil, fmt.Errorf("read %s for the Go identifier check: %v", file, err)
+		}
+		syntax, err := parser.ParseFile(fset, file, source, parser.SkipObjectResolution)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s for the Go identifier check: %v", file, err)
+		}
+		checked++
+		pkg := path.Dir(file) + " " + syntax.Name.Name
+		for _, decl := range syntax.Decls {
+			general, ok := decl.(*ast.GenDecl)
+			if !ok || (general.Tok != token.TYPE && general.Tok != token.CONST) {
+				continue
+			}
+			for _, spec := range general.Specs {
+				var idents []*ast.Ident
+				switch spec := spec.(type) {
+				case *ast.TypeSpec:
+					idents = []*ast.Ident{spec.Name}
+				case *ast.ValueSpec:
+					idents = spec.Names
+				}
+				for _, ident := range idents {
+					if !carriesVersion(ident.Name) {
+						continue
+					}
+					key := pkg + " " + versionKey(ident.Name)
+					if keys[key] == nil {
+						keys[key] = map[string]bool{}
+					}
+					keys[key][ident.Name] = true
+					names = append(names, declared{file, general.Tok.String(), ident.Name, key})
+				}
+			}
+		}
+	}
+	if checked == 0 {
+		return nil, fmt.Errorf("the repository file list holds no Go file: the Go identifier check would pass without looking at anything")
+	}
+	var alone []string
+	for _, name := range names {
+		if len(keys[name.key]) < 2 {
+			alone = append(alone, name.file+": "+name.kind+" "+name.name)
+		}
+	}
+	sort.Strings(alone)
+	return alone, nil
+}
+
+// checkGoIdentifiers fails when a package-level type or constant name in
+// files carries a version that no sibling name shares, and when
+// versionedGoIdentifiers fails.
+func checkGoIdentifiers(files []string, read func(string) ([]byte, error)) error {
+	alone, err := versionedGoIdentifiers(files, read)
+	if err != nil {
+		return err
+	}
+	if len(alone) != 0 {
+		return fmt.Errorf("type or constant name carries a version that no other version of it shares (%s): take the version out of the name and keep it in the value or a field; a name carries a version only where two versions coexist", strings.Join(alone, ", "))
+	}
+	return nil
+}
+
+func TestNoLoneVersionInATypeOrConstantName(t *testing.T) {
+	files, _ := repositoryFiles(t)
+	if err := checkGoIdentifiers(files, os.ReadFile); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVersionedGoIdentifiersFindsEveryShape(t *testing.T) {
+	sources := map[string]string{
+		"a/pair.go":          "package a\n\nconst operatorV1Digest = \"x\"\n\nconst operatorV2Digest = \"y\"\n",
+		"a/type.go":          "package a\n\ntype AckV1 struct{}\n",
+		"a/block.go":         "package a\n\nconst (\n\tplain            = 1\n\tschemaV1, schemaV2 = \"v1\", \"v2\"\n\tloneV3           = 3\n)\n",
+		"a/words.go":         "package a\n\nconst schemaVer_3 = 3\n\nconst schemaVer_4 = 4\n\ntype ConfigVersion2 struct{}\n\ntype ConfigVersion3 struct{}\n\nconst limitV10 = 10\n\nconst limitV11 = 11\n",
+		"a/sep.go":           "package a\n\nconst sepVer_1 = 1\n\nconst sepVer2 = 2\n",
+		"a/migrate.go":       "package a\n\nconst migrateV1ToV2 = 1\n\nconst migrateV2ToV3 = 2\n",
+		"a/ip.go":            "package a\n\nconst firewallIPv6 = 1\n\nconst ruleIPv6V2 = 2\n\nconst ruleIPv4V1 = 1\n\nconst ruleIPv6V1 = 1\n\nconst rulaIPv6V3 = 3\n",
+		"a/other.go":         "package a\n\nfunc parseV1() {}\n\nvar cacheV1 = 1\n\nfunc g() {\n\tconst localV1 = 1\n\t_ = localV1\n}\n",
+		"a/external_test.go": "package a_test\n\nconst operatorV3Digest = 3\n",
+		"b/b.go":             "package b\n\nconst operatorV3Digest = 3\n\ntype (\n\tplainType struct{}\n\tHelloV1   struct{}\n)\n",
+		"a/testdata/t.go":    "package t\n\ntype FixtureV1 struct{}\n",
+		"top.go":             "package root\n\nconst topV1 = 1\n",
+	}
+	files := []string{"a/notes_v1.json"}
+	for file := range sources {
+		files = append(files, file)
+	}
+	got, err := versionedGoIdentifiers(files, goNameSources(sources))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"a/block.go: const loneV3",
+		"a/external_test.go: const operatorV3Digest",
+		"a/ip.go: const rulaIPv6V3",
+		"a/ip.go: const ruleIPv4V1",
+		"a/sep.go: const sepVer2",
+		"a/sep.go: const sepVer_1",
+		"a/type.go: type AckV1",
+		"b/b.go: const operatorV3Digest",
+		"b/b.go: type HelloV1",
+		"top.go: const topV1",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("lone versioned Go identifiers:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestCheckGoIdentifiersFailsOnEachProblem(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		files   []string
+		sources map[string]string
+		want    string
+	}{
+		{"empty list", nil, nil, "the repository file list holds no Go file: the Go identifier check would pass without looking at anything"},
+		{"no Go file", []string{"a/x.sh"}, nil, "the repository file list holds no Go file: the Go identifier check would pass without looking at anything"},
+		{"only Go files under testdata", []string{"a/testdata/x.go"}, nil, "the repository file list holds no Go file: the Go identifier check would pass without looking at anything"},
+		{"unreadable Go file", []string{"a/x.go"}, nil, "read a/x.go for the Go identifier check: no file a/x.go"},
+		{"Go file that does not parse", []string{"a/x.go"}, map[string]string{"a/x.go": "package x\n\nconst\n"}, "parse a/x.go for the Go identifier check: a/x.go:3:7: expected 'IDENT', found 'EOF'"},
+		{"one lone version", []string{"a/x.go"}, map[string]string{"a/x.go": "package x\n\ntype AckV1 struct{}\n"}, "type or constant name carries a version that no other version of it shares (a/x.go: type AckV1): take the version out of the name and keep it in the value or a field; a name carries a version only where two versions coexist"},
+		{"a pair in two files of one package", []string{"a/x.go", "a/y.go"}, map[string]string{"a/x.go": "package x\n\nconst kV1 = 1\n", "a/y.go": "package x\n\nconst kV2 = 2\n"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ""
+			if err := checkGoIdentifiers(tc.files, goNameSources(tc.sources)); err != nil {
+				got = err.Error()
+			}
+			if got != tc.want {
+				t.Fatalf("checkGoIdentifiers(%q) = %q, want %q", tc.files, got, tc.want)
 			}
 		})
 	}
