@@ -275,11 +275,14 @@ var versionedName = regexp.MustCompile(`(?i)v[0-9]|ver(sion)?[-_.]?[0-9]|[0-9]\.
 var notAVersion = regexp.MustCompile(`(^|[^A-Za-z])(?i:ipv[46])|([a-z])I(?i:pv[46])`)
 
 // carriesVersion reports whether name carries a version once the words of
-// notAVersion are set aside. Each is replaced by "_", keeping the character
-// before it, so the text on its two sides is not joined into a new match,
-// and a version beside it still counts (ipv6_v2, v2_ipv6).
+// notAVersion are set aside. Each is replaced by "/", keeping the character
+// before it. No name holds "/" and versionedName matches no text with one,
+// so the replacement is a hard break: the text on its two sides is not
+// joined into a new match, the replacement adds no match of its own (in
+// serverIPv62 an "_" would make ver_2), and a version beside the word still
+// counts (ipv6_v2, v2_ipv6).
 func carriesVersion(name string) bool {
-	return versionedName.MatchString(notAVersion.ReplaceAllString(name, "${1}${2}_"))
+	return versionedName.MatchString(notAVersion.ReplaceAllString(name, "${1}${2}/"))
 }
 
 // versionedFolders returns, sorted, every folder in files whose name carries
@@ -483,6 +486,26 @@ func TestVersionedCodeFilesFindsEveryShape(t *testing.T) {
 		"x/firewallIPv6_test.go",
 		"x/ipv6.2.0.go",
 		"x/ip_v4.go",
+		"x/schemaIPv2.go",
+		"x/claims_v2_firewallIPv6.go",
+		"x/firewallIPv6_v2.go",
+		"x/firewallIPv6.2.0.go",
+		"x/firewallIP_v4.go",
+		"x/nat-ipv6addr.sh",
+		"x/rules.ipv6.go",
+		"x/nat64ipv6.go",
+		"x/IPV6_rules.sh",
+		"x/parseIpV4Header.go",
+		"x/ipv4_ipv6_dual.go",
+		"x/serverIPv62.go",
+		"x/natIPv6_ipv4.go",
+		"x/firewallIPv6v2.go",
+		"x/ipv64.2.go",
+		"x/firewallIPv64.2.go",
+		"x/ip4.2.go",
+		"x/natIP4.2.go",
+		"x/iv6_rules.sh",
+		"x/natIv6.go",
 		"internal/contracts/evidence/v1/claims.go",
 		"x/versions.go",
 		".examples/x/entrypoint",
@@ -504,14 +527,26 @@ func TestVersionedCodeFilesFindsEveryShape(t *testing.T) {
 		"x/GZIPv4.sh",
 		"x/TestData/probe_v1.go",
 		"x/appv6.py",
+		"x/claims_v2_firewallIPv6.go",
 		"x/claimsv2ipv6.go",
+		"x/firewallIP_v4.go",
+		"x/firewallIPv6.2.0.go",
+		"x/firewallIPv64.2.go",
+		"x/firewallIPv6_v2.go",
+		"x/firewallIPv6v2.go",
 		"x/go1.26_probe.go",
+		"x/ip4.2.go",
 		"x/ip_v4.go",
 		"x/ipv2_probe.go",
 		"x/ipv6.2.0.go",
+		"x/ipv64.2.go",
+		"x/iv6_rules.sh",
+		"x/natIP4.2.go",
+		"x/natIv6.go",
 		"x/notestdata/probe_v1.go",
 		"x/ownershipv4.go",
 		"x/run.sh.v1",
+		"x/schemaIPv2.go",
 		"x/schema_v6.go",
 		"x/testdata_old/probe_v1.go",
 		"x/testdata_v1.go",
