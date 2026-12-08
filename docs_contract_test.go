@@ -9923,7 +9923,14 @@ func TestRemoteAlphaProtectedEvidencePathsV1Contract(t *testing.T) {
 			".es-service-tls-status.lock", ".es-governance-tls-status.lock",
 			"root:root", "0755", "0644", "0600", "single-link",
 			"finalized", "generation", "legacy", "no", "private-backups")
+		assertContainsNone(t, label+" old protected status folder", value,
+			"/var/lib/execution-substrate-remote-alpha/v1")
 	}
+	assertContainsAll(t, "route rules protected status folders", routeRules,
+		"Pre-existing `/var/lib/execution-substrate-remote-alpha` and its `status` child must each be real root:root `0755` directories")
+	assertContainsAll(t, "Remote Alpha protected status folders", remote,
+		"under `/var/lib/execution-substrate-remote-alpha/status`. Every component from `/var` down must be verified",
+		"The two protected directories under `/var/lib` are exact `0755`.")
 	assertContainsAll(t, "remote final publication", remote,
 		"stage cleanup", "child", "before", "replacement",
 		"without required", "reader", "scope", "route",
