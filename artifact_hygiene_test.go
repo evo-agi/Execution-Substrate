@@ -303,6 +303,11 @@ func TestVersionedFoldersFindsEveryShape(t *testing.T) {
 		"x/claims_ver2/a.json",
 		"x/2.0/a.json",
 		"x/versions/a.json",
+		"x/ver_1/a.json",
+		"x/Version.4/a.json",
+		"x/version0/a.json",
+		"x/0.1/a.json",
+		"x/go1.26/a.json",
 	}
 	got := strings.Join(versionedFolders(files), "\n")
 	want := strings.Join([]string{
@@ -313,8 +318,13 @@ func TestVersionedFoldersFindsEveryShape(t *testing.T) {
 		"scripts/internal/x/testdata/claims-v1-registry",
 		"testdata/schema-version-3",
 		"v2",
+		"x/0.1",
 		"x/2.0",
+		"x/Version.4",
 		"x/claims_ver2",
+		"x/go1.26",
+		"x/ver_1",
+		"x/version0",
 	}, "\n")
 	if got != want {
 		t.Fatalf("versioned folders:\n%s\nwant:\n%s", got, want)
