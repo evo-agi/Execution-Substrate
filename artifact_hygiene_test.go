@@ -277,13 +277,46 @@ func versionedFolders(files []string) []string {
 	return folders
 }
 
-func TestNoFolderNameCarriesAVersion(t *testing.T) {
-	files, _ := repositoryFiles(t)
+// checkFolderNames fails when a folder name in files carries a version, and
+// when files is empty, because then it would pass without looking at
+// anything.
+func checkFolderNames(files []string) error {
 	if len(files) == 0 {
-		t.Fatal("the repository file list is empty: the folder check would pass without looking at anything")
+		return fmt.Errorf("the repository file list is empty: the folder check would pass without looking at anything")
 	}
 	if folders := versionedFolders(files); len(folders) != 0 {
-		t.Fatalf("folder name carries a version (%s): take it out of the folder name and put it in the file names", strings.Join(folders, ", "))
+		return fmt.Errorf("folder name carries a version (%s): take it out of the folder name and put it in the file names", strings.Join(folders, ", "))
+	}
+	return nil
+}
+
+func TestNoFolderNameCarriesAVersion(t *testing.T) {
+	files, _ := repositoryFiles(t)
+	if err := checkFolderNames(files); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCheckFolderNamesFailsOnEachProblem(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files []string
+		want  string
+	}{
+		{"empty list", nil, "the repository file list is empty: the folder check would pass without looking at anything"},
+		{"one versioned folder", []string{"a/v1/x.go", "b/c_v1.go"}, "folder name carries a version (a/v1): take it out of the folder name and put it in the file names"},
+		{"each folder named once", []string{"a/v1/x.go", "a/v1/y.go", "b/v2/z.go"}, "folder name carries a version (a/v1, b/v2): take it out of the folder name and put it in the file names"},
+		{"versions only in file names", []string{"a/x_v1.go", "versions/y.go"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ""
+			if err := checkFolderNames(tc.files); err != nil {
+				got = err.Error()
+			}
+			if got != tc.want {
+				t.Fatalf("checkFolderNames(%q) = %q, want %q", tc.files, got, tc.want)
+			}
+		})
 	}
 }
 
