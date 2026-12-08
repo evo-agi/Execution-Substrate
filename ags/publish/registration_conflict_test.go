@@ -14,7 +14,7 @@ import (
 
 	"execution-substrate/ags/sign"
 	arscontract "execution-substrate/ars/contract"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidence"
 )
 
 // The payload, type and intent every publish in this file sends, so the
@@ -62,7 +62,7 @@ func publishToRegistryURL(t *testing.T, registryURL string, client *http.Client)
 		t.Fatal(err)
 	}
 	intentDigest := testLabeledDigest("aa")
-	identity, err := evidencev1.NewArtifactIdentity(digestBytes([]byte(registrationTestPayload)), registrationTestArtifactType, intentDigest, "spiffe://execution.internal/user/claude")
+	identity, err := evidence.NewArtifactIdentity(digestBytes([]byte(registrationTestPayload)), registrationTestArtifactType, intentDigest, "spiffe://execution.internal/user/claude")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +87,7 @@ func publishToRegistryURL(t *testing.T, registryURL string, client *http.Client)
 // this file derives.
 func registrationTestArtifactDigest(t *testing.T) string {
 	t.Helper()
-	identity, err := evidencev1.NewArtifactIdentity(digestBytes([]byte(registrationTestPayload)), registrationTestArtifactType, testLabeledDigest("aa"), "spiffe://execution.internal/user/claude")
+	identity, err := evidence.NewArtifactIdentity(digestBytes([]byte(registrationTestPayload)), registrationTestArtifactType, testLabeledDigest("aa"), "spiffe://execution.internal/user/claude")
 	if err != nil {
 		t.Fatal(err)
 	}

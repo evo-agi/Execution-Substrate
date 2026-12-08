@@ -16,7 +16,7 @@ import (
 	"testing"
 
 	"execution-substrate/ags/sign"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidence"
 )
 
 // publishRuntimeInterface publishes one artifact with the given runtime
@@ -65,8 +65,8 @@ func publishRuntimeInterface(t *testing.T, runtime RuntimeInterface) (ed25519.Pu
 }
 
 func TestPublishWithoutMountTargetsWritesTheSameShapeAsBefore(t *testing.T) {
-	_, evidence, manifest := publishRuntimeInterface(t, RuntimeInterface{EnvironmentVariables: []string{"APP_MODE"}, RequiredCapabilities: []string{}})
-	for name, document := range map[string][]byte{"evidence": evidence, "manifest": manifest} {
+	_, artifactEvidence, manifest := publishRuntimeInterface(t, RuntimeInterface{EnvironmentVariables: []string{"APP_MODE"}, RequiredCapabilities: []string{}})
+	for name, document := range map[string][]byte{"evidence": artifactEvidence, "manifest": manifest} {
 		if len(document) == 0 || strings.Contains(string(document), "mount_targets") {
 			t.Fatalf("%s of an artifact that declares no mount target must not carry the key: %s", name, document)
 		}
@@ -80,17 +80,17 @@ func TestPublishSignsTheDeclaredMountTargets(t *testing.T) {
 		RequiredCapabilities: []string{},
 		MountTargets:         targets,
 	})
-	var evidence evidencev1.ArtifactEvidence
-	if err := json.Unmarshal(evidenceBytes, &evidence); err != nil {
+	var artifactEvidence evidence.ArtifactEvidence
+	if err := json.Unmarshal(evidenceBytes, &artifactEvidence); err != nil {
 		t.Fatal(err)
 	}
-	if err := evidencev1.Verify(evidence, "ags-artifact-fact-signer", "ed25519", publicKey); err != nil {
+	if err := evidence.Verify(artifactEvidence, "ags-artifact-fact-signer", "ed25519", publicKey); err != nil {
 		t.Fatalf("verify: %v", err)
 	}
-	if got := evidence.Claims.Admission.Execution.Runtime.MountTargets; !reflect.DeepEqual(got, targets) {
+	if got := artifactEvidence.Claims.Admission.Execution.Runtime.MountTargets; !reflect.DeepEqual(got, targets) {
 		t.Fatalf("signed mount targets = %v, want %v", got, targets)
 	}
-	canonical, err := evidence.CanonicalBytes()
+	canonical, err := artifactEvidence.CanonicalBytes()
 	if err != nil || !strings.Contains(string(canonical), `"mount_targets":["/execution/mounts/config","/execution/mounts/source"]`) {
 		t.Fatalf("canonical bytes do not sign the mount targets: %s %v", canonical, err)
 	}
@@ -99,8 +99,8 @@ func TestPublishSignsTheDeclaredMountTargets(t *testing.T) {
 		t.Fatalf("manifest mount targets = %+v %v", manifest.RuntimeInterface, err)
 	}
 	// Tampering with the declaration breaks the seal.
-	evidence.Claims.Admission.Execution.Runtime.MountTargets = append(evidence.Claims.Admission.Execution.Runtime.MountTargets, "/execution/mounts/extra")
-	if err := evidencev1.Verify(evidence, "ags-artifact-fact-signer", "ed25519", publicKey); err == nil {
+	artifactEvidence.Claims.Admission.Execution.Runtime.MountTargets = append(artifactEvidence.Claims.Admission.Execution.Runtime.MountTargets, "/execution/mounts/extra")
+	if err := evidence.Verify(artifactEvidence, "ags-artifact-fact-signer", "ed25519", publicKey); err == nil {
 		t.Fatal("an added mount target must break the seal")
 	}
 }

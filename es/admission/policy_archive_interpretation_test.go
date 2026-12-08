@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"execution-substrate/es/internal/staticarchive/testcorpus"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidence"
 )
 
 func TestPolicyEntrypointInterpretation(t *testing.T) {
@@ -260,7 +260,7 @@ func assertPolicyTextUnavailable(t *testing.T, err *Error) {
 
 func bindSignedPayload(t *testing.T, fixture *preparedArtifactFixture, payload []byte) {
 	t.Helper()
-	identity, err := evidencev1.NewArtifactIdentity(digestBytes(payload), "static-script", fixture.evidence.Claims.Package.Identity.IntentDigest, fixture.evidence.Claims.Package.Identity.PublisherPrincipal)
+	identity, err := evidence.NewArtifactIdentity(digestBytes(payload), "static-script", fixture.evidence.Claims.Package.Identity.IntentDigest, fixture.evidence.Claims.Package.Identity.PublisherPrincipal)
 	if err != nil {
 		t.Fatal(err)
 	}

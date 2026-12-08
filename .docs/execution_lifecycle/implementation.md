@@ -193,7 +193,7 @@ Dependency wiring:
 - The Workstream E E0 decision in
   `.docs/system_overview/runtime_config_ownership.md` classifies that startup
   placement as compatibility/config residue on a reopened ownership seam.
-  Runtime-config semantics live in `internal/contracts/runtimeconfig/v1`; ARS
+  Runtime-config semantics live in `internal/contracts/runtimeconfig`; ARS
   owns blob storage/read by digest only; ES is the current consumer and lookup
   orchestrator.
 - It also builds verifier instances for:
@@ -254,7 +254,7 @@ What the app layer delegates:
 4. Validate the discovery/evidence relationship, verify the evidence seal over the nested evidence claims, enforce EGS runtime-trust signer and artifact policy, cross-check package identity from `claims.package`, cross-check request derivation inputs from the narrow shared `claims.admission.authorization.derivation` surface, and derive only the remaining shared runtime inputs from `claims.admission.execution`: env allowlist, declared mount targets, required capabilities, `target_platform`, and `network_access`. `validateInvocationAgainstManifest` (`es/admission/service.go`) then admits a caller environment key only if it is a portable name, is not reserved and is in the env allowlist, and a caller mount only at a declared target; an empty list admits nothing.
 5. Read the workload-zone Vault config reference captured from validated ES startup config.
 6. Fetch the workload-zone Vault config blob from ARS using that reference, and decode it only after its bytes hash to the reference digest.
-7. Decode and validate the workload-zone Vault blob through `internal/contracts/runtimeconfig/v1`, then resolve the workload-vault auth plan from that typed config plus ES `workload_vault_auth.default_mode`, including optional non-secret Vault CA trust material.
+7. Decode and validate the workload-zone Vault blob through `internal/contracts/runtimeconfig`, then resolve the workload-vault auth plan from that typed config plus ES `workload_vault_auth.default_mode`, including optional non-secret Vault CA trust material.
 8. Evaluate the network grant policy of contracts section 5B
    (`decideWorkloadGrants`): signed `network_access=true` needs a workload
    grant that names the run's publisher and its authenticated ES caller and

@@ -25,7 +25,7 @@ import (
 
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
-	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig/v1"
+	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/knownkeys"
 )
 
@@ -680,7 +680,7 @@ func newExecutionRootStartupTestConfig(t *testing.T, stagingRoot string, results
 			ExecutionGovernance: dependency,
 		},
 		RuntimeConfig: esconfig.RuntimeConfigConfig{
-			WorkloadZoneVaultConfigRef: runtimeconfigv1.WorkloadZoneVaultConfigRef{Digest: testWorkloadZoneVaultConfigDigest},
+			WorkloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{Digest: testWorkloadZoneVaultConfigDigest},
 		},
 		Verification: esconfig.VerificationConfig{
 			TrustModel:              verifier,
@@ -715,7 +715,7 @@ func TestPreparedAdmissionOrdinaryFormattingAndJSONPrivacy(t *testing.T) {
 		result:                      PrepareResult{Success: true},
 		artifact:                    preparedArtifact{payloadDigest: "private-payload"},
 		workloadVaultPlan:           esconfig.ResolvedWorkloadVaultAuthPlan{Address: "https://private-vault.invalid"},
-		workloadZoneVaultConfigRef:  runtimeconfigv1.WorkloadZoneVaultConfigRef{Digest: labeledDigest("91")},
+		workloadZoneVaultConfigRef:  runtimeconfig.WorkloadZoneVaultConfigRef{Digest: labeledDigest("91")},
 		trustModel:                  egscontract.RuntimeTrustPolicy{SignerPolicy: egscontract.SignerPolicy{AllowedSigners: []string{"private-signer"}}},
 		policyPayloadBytes:          []byte("private-bytes"),
 		policyPayloadBytesAvailable: true,
@@ -982,7 +982,7 @@ func TestFetchWorkloadZoneVaultConfigDecodesValidBlobAndRejectsInvalidBlob(t *te
 	// ES verifies the blob against the configured digest, so each case names
 	// the digest of the exact blob it serves.
 	payload = `{"vault_config":{"address":"https://vault.internal:8200","auth_mount":"jwt","auth_role":"execution","jwt_audience":"vault"}}`
-	ref := runtimeconfigv1.WorkloadZoneVaultConfigRef{Digest: digestBytes([]byte(payload))}
+	ref := runtimeconfig.WorkloadZoneVaultConfigRef{Digest: digestBytes([]byte(payload))}
 	config, err := service.fetchWorkloadZoneVaultConfig(context.Background(), ref)
 	if err != nil {
 		t.Fatalf("expected workload-zone vault config fetch to succeed, got %+v", err)
@@ -992,7 +992,7 @@ func TestFetchWorkloadZoneVaultConfigDecodesValidBlobAndRejectsInvalidBlob(t *te
 	}
 
 	payload = `{"vault_config":{"address":"http://bad","auth_mount":"","auth_role":"","jwt_audience":""}}`
-	ref = runtimeconfigv1.WorkloadZoneVaultConfigRef{Digest: digestBytes([]byte(payload))}
+	ref = runtimeconfig.WorkloadZoneVaultConfigRef{Digest: digestBytes([]byte(payload))}
 	_, err = service.fetchWorkloadZoneVaultConfig(context.Background(), ref)
 	if err == nil || err.Code != codeWorkloadZoneVaultUnavailable || err.Message != "artifact registry workload-zone vault blob was invalid" {
 		t.Fatalf("expected invalid workload-zone vault blob to map to unavailable, got %+v", err)

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig/v1"
+	"execution-substrate/internal/contracts/runtimeconfig"
 	"golang.org/x/sys/unix"
 )
 
@@ -128,7 +128,7 @@ func TestBoundedDependencyPublicErrorMappings(t *testing.T) {
 	})
 	t.Run("workload runtime config", func(t *testing.T) {
 		service := Service{arsClient: oversizedClient(t, maxDependencyJSONResponseBytes)}
-		_, got := service.fetchWorkloadZoneVaultConfig(t.Context(), runtimeconfigv1.WorkloadZoneVaultConfigRef{Digest: labeledDigest("a4")})
+		_, got := service.fetchWorkloadZoneVaultConfig(t.Context(), runtimeconfig.WorkloadZoneVaultConfigRef{Digest: labeledDigest("a4")})
 		if got == nil || got.Status != http.StatusServiceUnavailable || got.Code != codeWorkloadZoneVaultUnavailable || got.Message != "artifact registry workload-zone vault blob was invalid" {
 			t.Fatalf("unexpected runtime-config limit mapping: %+v", got)
 		}

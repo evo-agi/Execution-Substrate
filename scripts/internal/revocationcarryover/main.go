@@ -79,7 +79,7 @@ import (
 	arsindex "execution-substrate/ars/index"
 	arsstore "execution-substrate/ars/store"
 	egscontract "execution-substrate/egs/contract"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidence"
 )
 
 const (
@@ -733,11 +733,11 @@ func checkRecord(digest string, entry arsindex.Entry, blobs *arsstore.Filesystem
 	if err != nil {
 		return recordResult{}, fmt.Errorf("evidence %s: %v", discovery.Evidence.Digest, err)
 	}
-	var evidence evidencev1.ArtifactEvidence
-	if err := decodeStrict(evidenceBytes, &evidence); err != nil {
+	var artifactEvidence evidence.ArtifactEvidence
+	if err := decodeStrict(evidenceBytes, &artifactEvidence); err != nil {
 		return recordResult{}, fmt.Errorf("evidence %s: %v", discovery.Evidence.Digest, err)
 	}
-	identity := evidence.Claims.Package.Identity
+	identity := artifactEvidence.Claims.Package.Identity
 	if strings.TrimSpace(identity.ArtifactDigest) != digest {
 		return recordResult{}, fmt.Errorf("evidence %s claims artifact %s", discovery.Evidence.Digest, strings.TrimSpace(identity.ArtifactDigest))
 	}
@@ -747,30 +747,30 @@ func checkRecord(digest string, entry arsindex.Entry, blobs *arsstore.Filesystem
 		return recordResult{}, fmt.Errorf("discovery record %s does not match the identity of evidence %s", entry.DiscoveryDigest, discovery.Evidence.Digest)
 	}
 
-	switch evidence.Claims.SchemaVersion {
-	case evidencev1.Version:
-		if err := evidencev1.Verify(evidence, key.keyID, key.algorithm, key.publicKey); err != nil {
+	switch artifactEvidence.Claims.SchemaVersion {
+	case evidence.Version:
+		if err := evidence.Verify(artifactEvidence, key.keyID, key.algorithm, key.publicKey); err != nil {
 			return recordResult{}, fmt.Errorf("evidence %s: %v", discovery.Evidence.Digest, err)
 		}
 		// Verify checked that digest is the v2 digest of these inputs, so
 		// the v1 rule gets the inputs it checked.
 		v1Digest := deriveV1ArtifactDigest(identity.PayloadDigest, identity.ArtifactType, identity.IntentDigest)
-		return recordResult{other: v1Digest, publisher: strings.TrimSpace(evidence.Claims.Package.Publication.Invoker.Principal)}, nil
+		return recordResult{other: v1Digest, publisher: strings.TrimSpace(artifactEvidence.Claims.Package.Publication.Invoker.Principal)}, nil
 	case retiredSchemaVersion:
-		to, publisher, err := carryOverV1(evidence, digest, key)
+		to, publisher, err := carryOverV1(artifactEvidence, digest, key)
 		if err != nil {
 			return recordResult{}, fmt.Errorf("evidence %s: %v", discovery.Evidence.Digest, err)
 		}
 		return recordResult{retired: true, other: to, publisher: publisher}, nil
 	default:
-		return recordResult{}, fmt.Errorf("evidence %s has claims schema_version %q", discovery.Evidence.Digest, evidence.Claims.SchemaVersion)
+		return recordResult{}, fmt.Errorf("evidence %s has claims schema_version %q", discovery.Evidence.Digest, artifactEvidence.Claims.SchemaVersion)
 	}
 }
 
 // carryOverV1 checks a claims schema v1 record and returns the v2 artifact
 // digest its publisher gets for the same payload, artifact type and intent.
-func carryOverV1(evidence evidencev1.ArtifactEvidence, digest string, key verifier) (string, string, error) {
-	identity := evidence.Claims.Package.Identity
+func carryOverV1(artifactEvidence evidence.ArtifactEvidence, digest string, key verifier) (string, string, error) {
+	identity := artifactEvidence.Claims.Package.Identity
 	if identity.PublisherPrincipal != "" {
 		return "", "", fmt.Errorf("a claims schema v1 record carries no publisher_principal")
 	}
@@ -778,19 +778,19 @@ func carryOverV1(evidence evidencev1.ArtifactEvidence, digest string, key verifi
 	if v1Digest != digest {
 		return "", "", fmt.Errorf("artifact digest %s is not the claims schema v1 digest of its payload digest, artifact type and intent digest", digest)
 	}
-	publisher := strings.TrimSpace(evidence.Claims.Package.Publication.Invoker.Principal)
+	publisher := strings.TrimSpace(artifactEvidence.Claims.Package.Publication.Invoker.Principal)
 	if publisher == "" {
 		return "", "", fmt.Errorf("claims.package.publication.invoker.principal is empty")
 	}
-	v2Digest, err := evidencev1.DeriveArtifactDigest(identity.PayloadDigest, identity.ArtifactType, identity.IntentDigest, publisher)
+	v2Digest, err := evidence.DeriveArtifactDigest(identity.PayloadDigest, identity.ArtifactType, identity.IntentDigest, publisher)
 	if err != nil {
 		return "", "", err
 	}
-	canonical, err := v1CanonicalBytes(evidence.Claims, v1Digest, v2Digest, publisher)
+	canonical, err := v1CanonicalBytes(artifactEvidence.Claims, v1Digest, v2Digest, publisher)
 	if err != nil {
 		return "", "", err
 	}
-	if err := verifySeal(evidence.Seal, canonical, key); err != nil {
+	if err := verifySeal(artifactEvidence.Seal, canonical, key); err != nil {
 		return "", "", err
 	}
 	return v2Digest, publisher, nil
@@ -802,8 +802,8 @@ func carryOverV1(evidence evidencev1.ArtifactEvidence, digest string, key verifi
 // digest, in that order. That JSON escapes &, <, >, U+2028 and U+2029, so a
 // JSON text written by hand or by another encoder can give another digest
 // (TestCarriesBackArtifactTypesGoEscapes pins it to the rule of trunk_dev
-// cf61f1e). The inputs are checked by evidencev1.DeriveArtifactDigest, which
-// carryOverV1 calls with the same ones, and by evidencev1.Verify for a
+// cf61f1e). The inputs are checked by evidence.DeriveArtifactDigest, which
+// carryOverV1 calls with the same ones, and by evidence.Verify for a
 // schema v2 record.
 func deriveV1ArtifactDigest(payloadDigest, artifactType, intentDigest string) string {
 	canonical, err := json.Marshal(struct {
@@ -815,7 +815,7 @@ func deriveV1ArtifactDigest(payloadDigest, artifactType, intentDigest string) st
 	if err != nil {
 		return ""
 	}
-	return evidencev1.ContentDigest(canonical)
+	return evidence.ContentDigest(canonical)
 }
 
 // v1CanonicalBytes returns the bytes AGS sealed for a claims schema v1 record.
@@ -826,8 +826,8 @@ func deriveV1ArtifactDigest(payloadDigest, artifactType, intentDigest string) st
 // check Claims.CanonicalBytes makes on the rest of the record, is shared.
 // TestCarriesOverRecordsTheBaseAGSSealed checks this against records the
 // AGS of trunk_dev f173058 (schema v1) sealed.
-func v1CanonicalBytes(claims evidencev1.Claims, v1Digest, v2Digest, publisher string) ([]byte, error) {
-	claims.SchemaVersion = evidencev1.Version
+func v1CanonicalBytes(claims evidence.Claims, v1Digest, v2Digest, publisher string) ([]byte, error) {
+	claims.SchemaVersion = evidence.Version
 	claims.Package.Identity.ArtifactDigest = v2Digest
 	claims.Package.Identity.PublisherPrincipal = publisher
 	v2Bytes, err := claims.CanonicalBytes()
@@ -839,7 +839,7 @@ func v1CanonicalBytes(claims evidencev1.Claims, v1Digest, v2Digest, publisher st
 		return nil, err
 	}
 	steps := []struct{ from, to string }{
-		{`{"schema_version":"` + evidencev1.Version + `",`, `{"schema_version":"` + retiredSchemaVersion + `",`},
+		{`{"schema_version":"` + evidence.Version + `",`, `{"schema_version":"` + retiredSchemaVersion + `",`},
 		{`"artifact_digest":"` + v2Digest + `"`, `"artifact_digest":"` + v1Digest + `"`},
 		{`,"publisher_principal":` + string(publisherJSON), ``},
 	}
@@ -853,15 +853,15 @@ func v1CanonicalBytes(claims evidencev1.Claims, v1Digest, v2Digest, publisher st
 	return out, nil
 }
 
-// verifySeal makes the checks evidencev1.Verify makes, on given canonical bytes.
-func verifySeal(seal evidencev1.Seal, canonical []byte, key verifier) error {
+// verifySeal makes the checks evidence.Verify makes, on given canonical bytes.
+func verifySeal(seal evidence.Seal, canonical []byte, key verifier) error {
 	if strings.TrimSpace(seal.KeyID) != key.keyID {
 		return fmt.Errorf("sealed with key %q, not the registry's AGS key %q", strings.TrimSpace(seal.KeyID), key.keyID)
 	}
 	if strings.TrimSpace(seal.Algorithm) != key.algorithm {
 		return fmt.Errorf("unexpected signing algorithm")
 	}
-	if strings.TrimSpace(seal.ContentDigest) != evidencev1.ContentDigest(canonical) {
+	if strings.TrimSpace(seal.ContentDigest) != evidence.ContentDigest(canonical) {
 		return fmt.Errorf("content digest mismatch")
 	}
 	signature, err := base64.StdEncoding.DecodeString(strings.TrimSpace(seal.Signature))

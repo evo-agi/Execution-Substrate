@@ -25,7 +25,7 @@ import (
 	"execution-substrate/es/admission/internal/admissionstate"
 	"execution-substrate/es/admission/internal/reliablesubmit"
 	esconfig "execution-substrate/es/config"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidence"
 )
 
 // These fixtures explicitly commission local proof Services. There is no
@@ -253,7 +253,7 @@ func TestOperationalRetainedAdmissionCuts(t *testing.T) {
 	})
 	t.Run("current signer revocation", func(t *testing.T) {
 		f := operationalSeedIntent(t)
-		var record evidencev1.ArtifactEvidence
+		var record evidence.ArtifactEvidence
 		if err := json.Unmarshal([]byte(f.expectedEvidence), &record); err != nil {
 			t.Fatal(err)
 		}
@@ -261,7 +261,7 @@ func TestOperationalRetainedAdmissionCuts(t *testing.T) {
 			s.trustModel.SignerPolicy.RevokedSigners = append(s.trustModel.SignerPolicy.RevokedSigners, record.Seal.KeyID)
 		})
 		verifier := operationalInstalledView(service).Verifier()
-		if err := evidencev1.Verify(record, verifier.KeyID, verifier.Algorithm, verifier.PublicKey); err != nil {
+		if err := evidence.Verify(record, verifier.KeyID, verifier.Algorithm, verifier.PublicKey); err != nil {
 			t.Fatalf("revoked signer signature precondition: %v", err)
 		}
 		before := operationalPrestageStateAt(t, f)
@@ -384,7 +384,7 @@ func TestOperationalRetainedAdmissionEvidenceV2(t *testing.T) {
 			}
 		})
 	}
-	var tampered evidencev1.ArtifactEvidence
+	var tampered evidence.ArtifactEvidence
 	if err := json.Unmarshal([]byte(f.expectedEvidence), &tampered); err != nil {
 		t.Fatal(err)
 	}
@@ -401,18 +401,18 @@ func TestOperationalRetainedAdmissionEvidenceV2(t *testing.T) {
 		t.Fatalf("signature mutant reason=%d", reason)
 	}
 	verifier := operationalInstalledView(f.service).Verifier()
-	resign := func(record *evidencev1.ArtifactEvidence) string {
+	resign := func(record *evidence.ArtifactEvidence) string {
 		t.Helper()
 		canonical, err := record.Claims.CanonicalBytes()
 		if err != nil {
 			t.Fatalf("synthetic contradiction claims: %v", err)
 		}
-		record.Seal = evidencev1.NewSeal(canonical, verifier.KeyID, verifier.Algorithm,
+		record.Seal = evidence.NewSeal(canonical, verifier.KeyID, verifier.Algorithm,
 			base64.StdEncoding.EncodeToString(ed25519.Sign(ed25519.PrivateKey(f.signerPrivateKey), canonical)))
 		if err := record.Validate(); err != nil {
 			t.Fatalf("synthetic contradiction is not a valid record: %v", err)
 		}
-		if err := evidencev1.Verify(*record, verifier.KeyID, verifier.Algorithm, verifier.PublicKey); err != nil {
+		if err := evidence.Verify(*record, verifier.KeyID, verifier.Algorithm, verifier.PublicKey); err != nil {
 			t.Fatalf("synthetic contradiction is not validly signed under retained verifier: %v", err)
 		}
 		encoded, err := json.Marshal(record)
@@ -421,7 +421,7 @@ func TestOperationalRetainedAdmissionEvidenceV2(t *testing.T) {
 		}
 		return string(encoded)
 	}
-	var positive evidencev1.ArtifactEvidence
+	var positive evidence.ArtifactEvidence
 	if err := json.Unmarshal([]byte(f.expectedEvidence), &positive); err != nil {
 		t.Fatal(err)
 	}
@@ -432,33 +432,33 @@ func TestOperationalRetainedAdmissionEvidenceV2(t *testing.T) {
 		f.domain.keys, f.domain.realm); err != nil || !bytes.Equal(wire, original.wire) {
 		t.Fatalf("control: the matching original does not encode to its own bytes: %v", err)
 	}
-	for name, alter := range map[string]func(*evidencev1.ArtifactEvidence){
-		"artifact digest": func(e *evidencev1.ArtifactEvidence) {
-			identity, _ := evidencev1.NewArtifactIdentity(e.Claims.Package.Identity.PayloadDigest,
+	for name, alter := range map[string]func(*evidence.ArtifactEvidence){
+		"artifact digest": func(e *evidence.ArtifactEvidence) {
+			identity, _ := evidence.NewArtifactIdentity(e.Claims.Package.Identity.PayloadDigest,
 				e.Claims.Package.Identity.ArtifactType, "sha256:"+strings.Repeat("0", 64), e.Claims.Package.Identity.PublisherPrincipal)
 			e.Claims.Package.Identity = identity
 		},
-		"payload digest": func(e *evidencev1.ArtifactEvidence) {
-			identity, _ := evidencev1.NewArtifactIdentity("sha256:"+strings.Repeat("0", 64),
+		"payload digest": func(e *evidence.ArtifactEvidence) {
+			identity, _ := evidence.NewArtifactIdentity("sha256:"+strings.Repeat("0", 64),
 				e.Claims.Package.Identity.ArtifactType, e.Claims.Package.Identity.IntentDigest, e.Claims.Package.Identity.PublisherPrincipal)
 			e.Claims.Package.Identity = identity
 		},
-		"derivation": func(e *evidencev1.ArtifactEvidence) {
+		"derivation": func(e *evidence.ArtifactEvidence) {
 			e.Claims.Admission.Authorization.Derivation.DerivationSpecDigest = "sha256:" + strings.Repeat("0", 64)
 		},
-		"output": func(e *evidencev1.ArtifactEvidence) { e.Claims.Admission.Authorization.Derivation.OutputID = "other" },
-		"artifact type": func(e *evidencev1.ArtifactEvidence) {
-			identity, _ := evidencev1.NewArtifactIdentity(e.Claims.Package.Identity.PayloadDigest,
+		"output": func(e *evidence.ArtifactEvidence) { e.Claims.Admission.Authorization.Derivation.OutputID = "other" },
+		"artifact type": func(e *evidence.ArtifactEvidence) {
+			identity, _ := evidence.NewArtifactIdentity(e.Claims.Package.Identity.PayloadDigest,
 				"other", e.Claims.Package.Identity.IntentDigest, e.Claims.Package.Identity.PublisherPrincipal)
 			e.Claims.Package.Identity = identity
 		},
-		"network": func(e *evidencev1.ArtifactEvidence) { e.Claims.Admission.Execution.Access.NetworkAccess = true },
-		"capability": func(e *evidencev1.ArtifactEvidence) {
+		"network": func(e *evidence.ArtifactEvidence) { e.Claims.Admission.Execution.Access.NetworkAccess = true },
+		"capability": func(e *evidence.ArtifactEvidence) {
 			e.Claims.Admission.Execution.Runtime.RequiredCapabilities = []string{"NET_ADMIN"}
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			var record evidencev1.ArtifactEvidence
+			var record evidence.ArtifactEvidence
 			if err := json.Unmarshal([]byte(f.expectedEvidence), &record); err != nil {
 				t.Fatal(err)
 			}
@@ -510,7 +510,7 @@ func TestOperationalRetainedAdmissionEvidenceV2(t *testing.T) {
 			signed := positive
 			candidate.resolved.provenanceRecord = resign(&signed)
 			alter(&candidate)
-			if err := evidencev1.Verify(signed, verifier.KeyID, verifier.Algorithm, verifier.PublicKey); err != nil {
+			if err := evidence.Verify(signed, verifier.KeyID, verifier.Algorithm, verifier.PublicKey); err != nil {
 				t.Fatalf("unchanged retained signature precondition: %v", err)
 			}
 			if operationalEvidenceMatchesOriginal(signed, candidate, f.domain.realm) {
@@ -535,7 +535,7 @@ func TestOperationalRetainedAdmissionEvidenceV2(t *testing.T) {
 	if _, err := verifyOperationalOriginal(variantMutant, f.domain.keys, f.domain.realm); err == nil {
 		t.Fatal("unknown authenticated variant accepted")
 	}
-	var boundary evidencev1.ArtifactEvidence
+	var boundary evidence.ArtifactEvidence
 	if err := json.Unmarshal([]byte(f.expectedEvidence), &boundary); err != nil {
 		t.Fatal(err)
 	}
@@ -1161,7 +1161,7 @@ func TestOperationalRetainedAdmissionInputs(t *testing.T) {
 		if out.kind != operationalAccepted || len(observations) == 0 || retained.required.Load() != int32(len(observations)) || retained.evaluated.Load() != int32(len(observations)) {
 			t.Fatalf("eligible retained built-in policy context not observed: kind=%d seen=%d required=%d evaluated=%d", out.kind, len(observations), retained.required.Load(), retained.evaluated.Load())
 		}
-		var signed evidencev1.ArtifactEvidence
+		var signed evidence.ArtifactEvidence
 		if err := json.Unmarshal([]byte(retained.expectedEvidence), &signed); err != nil {
 			t.Fatal(err)
 		}
@@ -1430,7 +1430,7 @@ func TestOperationalAdmissionCaptureIsSameResolution(t *testing.T) {
 	}
 	// The carrier is one string beside them. No value inside the plan, the PB1
 	// material or the host holds the record or its signature.
-	var signed evidencev1.ArtifactEvidence
+	var signed evidence.ArtifactEvidence
 	if err := json.Unmarshal([]byte(f.expectedEvidence), &signed); err != nil || signed.Seal.Signature == "" {
 		t.Fatalf("signed evidence fixture: %v", err)
 	}
@@ -1446,12 +1446,12 @@ func TestOperationalAdmissionCaptureIsSameResolution(t *testing.T) {
 	}
 	// The resolution carries the record as an immutable string, never as the
 	// typed, mutable evidence value.
-	typed := reflect.TypeOf(evidencev1.ArtifactEvidence{})
+	typed := reflect.TypeOf(evidence.ArtifactEvidence{})
 	if operationalTypeHolds(reflect.TypeOf(original.resolved), typed, map[reflect.Type]bool{}) {
 		t.Fatal("resolved carrier aliases typed mutable evidence")
 	}
 	if !operationalTypeHolds(reflect.TypeOf(struct {
-		held []*evidencev1.ArtifactEvidence
+		held []*evidence.ArtifactEvidence
 	}{}), typed, map[reflect.Type]bool{}) {
 		t.Fatal("control: the type walk did not find typed evidence where it is held")
 	}
@@ -1569,7 +1569,7 @@ func TestOperationalAdmissionRetryAfterPolicyChange(t *testing.T) {
 					original.resolved.plan.artifactDigest)
 			}},
 			{"signer revocation", func(t *testing.T, f *operationalFixture, s *Service) {
-				var record evidencev1.ArtifactEvidence
+				var record evidence.ArtifactEvidence
 				if err := json.Unmarshal([]byte(f.expectedEvidence), &record); err != nil {
 					t.Fatal(err)
 				}
@@ -1635,9 +1635,9 @@ func operationalSeedAt(t *testing.T, fault reliablesubmit.OperationalOperation) 
 	return f, first, state
 }
 
-func operationalFixtureEvidence(t *testing.T, f *operationalFixture) evidencev1.ArtifactEvidence {
+func operationalFixtureEvidence(t *testing.T, f *operationalFixture) evidence.ArtifactEvidence {
 	t.Helper()
-	var record evidencev1.ArtifactEvidence
+	var record evidence.ArtifactEvidence
 	if err := json.Unmarshal([]byte(f.expectedEvidence), &record); err != nil {
 		t.Fatal(err)
 	}
@@ -3570,7 +3570,7 @@ func TestOperationalAdmissionDenialUnderAnEndedContextAnswersDenied(t *testing.T
 	t.Run("a refusal by the verifier", func(t *testing.T) {
 		f := operationalSeedIntent(t)
 		original := operationalV2Original(t, f)
-		var tampered evidencev1.ArtifactEvidence
+		var tampered evidence.ArtifactEvidence
 		if err := json.Unmarshal([]byte(f.expectedEvidence), &tampered); err != nil {
 			t.Fatal(err)
 		}

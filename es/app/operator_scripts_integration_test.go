@@ -25,7 +25,7 @@ import (
 	egsconfig "execution-substrate/egs/config"
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
-	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig/v1"
+	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
 func TestBringupScriptUpCheckDownFullProfile(t *testing.T) {
@@ -76,8 +76,8 @@ func TestBringupScriptUpCheckDownFullProfile(t *testing.T) {
 		t.Fatalf("write artifact index: %v", err)
 	}
 
-	workloadZoneVaultBytes := mustMarshalJSON(t, runtimeconfigv1.WorkloadZoneVaultConfigBlob{
-		VaultConfig: runtimeconfigv1.WorkloadZoneVaultConfig{
+	workloadZoneVaultBytes := mustMarshalJSON(t, runtimeconfig.WorkloadZoneVaultConfigBlob{
+		VaultConfig: runtimeconfig.WorkloadZoneVaultConfig{
 			Address:     "https://" + net.JoinHostPort(dockerGateway, strconv.Itoa(mockVault.port(t))),
 			AuthMount:   "jwt",
 			AuthRole:    "service_execution",
@@ -233,7 +233,7 @@ func TestBringupScriptUpCheckDownFullProfile(t *testing.T) {
 			},
 		},
 		RuntimeConfig: esconfig.RuntimeConfigConfig{
-			WorkloadZoneVaultConfigRef: runtimeconfigv1.WorkloadZoneVaultConfigRef{
+			WorkloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{
 				Digest: workloadZoneVaultDigest,
 			},
 		},

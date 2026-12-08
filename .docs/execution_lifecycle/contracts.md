@@ -575,7 +575,7 @@ Successful response is `200` JSON with these contract fields:
   states what binds it.
 - The Workstream E E0 decision in
   `.docs/system_overview/runtime_config_ownership.md` classifies this path:
-  runtime-config semantics live in `internal/contracts/runtimeconfig/v1`, ARS
+  runtime-config semantics live in `internal/contracts/runtimeconfig`, ARS
   owns blob storage/read by digest only, ES is the current consumer and lookup
   orchestrator, and no ACS hop exists.
 - ES startup-config placement of the required runtime-config reference is

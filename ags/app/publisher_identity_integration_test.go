@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	arscontract "execution-substrate/ars/contract"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidence"
 )
 
 // Box runs 59/60 (finding F1): the artifact digest did not name the
@@ -69,20 +69,20 @@ func TestTwoPublishersOfTheSameRequestGetTheirOwnArtifacts(t *testing.T) {
 		}
 		var discovery arscontract.ArtifactDiscovery
 		readJSONBlob(t, stack.rootDir, entry.DiscoveryDigest, &discovery)
-		var evidence evidencev1.ArtifactEvidence
-		readJSONBlob(t, stack.rootDir, discovery.Evidence.Digest, &evidence)
-		if evidence.Claims.SchemaVersion != "v2" {
-			t.Fatalf("%s's record has claims schema %q, want v2", published.principal, evidence.Claims.SchemaVersion)
+		var artifactEvidence evidence.ArtifactEvidence
+		readJSONBlob(t, stack.rootDir, discovery.Evidence.Digest, &artifactEvidence)
+		if artifactEvidence.Claims.SchemaVersion != "v2" {
+			t.Fatalf("%s's record has claims schema %q, want v2", published.principal, artifactEvidence.Claims.SchemaVersion)
 		}
-		identity := evidence.Claims.Package.Identity
-		if identity.PublisherPrincipal != published.principal || evidence.Claims.Package.Publication.Invoker.Principal != published.principal {
-			t.Fatalf("%s's record names publisher %q and invoker %q", published.principal, identity.PublisherPrincipal, evidence.Claims.Package.Publication.Invoker.Principal)
+		identity := artifactEvidence.Claims.Package.Identity
+		if identity.PublisherPrincipal != published.principal || artifactEvidence.Claims.Package.Publication.Invoker.Principal != published.principal {
+			t.Fatalf("%s's record names publisher %q and invoker %q", published.principal, identity.PublisherPrincipal, artifactEvidence.Claims.Package.Publication.Invoker.Principal)
 		}
-		derived, err := evidencev1.DeriveArtifactDigest(identity.PayloadDigest, identity.ArtifactType, identity.IntentDigest, published.principal)
+		derived, err := evidence.DeriveArtifactDigest(identity.PayloadDigest, identity.ArtifactType, identity.IntentDigest, published.principal)
 		if err != nil || derived != published.response.ArtifactDigest || identity.ArtifactDigest != derived {
 			t.Fatalf("%s's artifact digest %s is not the v2 digest %s of its identity: %v", published.principal, published.response.ArtifactDigest, derived, err)
 		}
-		if err := evidence.Claims.Validate(); err != nil {
+		if err := artifactEvidence.Claims.Validate(); err != nil {
 			t.Fatalf("%s's record does not validate: %v", published.principal, err)
 		}
 	}

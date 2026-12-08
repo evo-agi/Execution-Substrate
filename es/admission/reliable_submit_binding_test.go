@@ -15,7 +15,7 @@ import (
 	"testing"
 
 	"execution-substrate/es/admission/internal/reliablesubmit"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidence"
 )
 
 // The success fixture goes through actual admission and submit resolution. The
@@ -497,7 +497,7 @@ func TestReliableSubmitBindingRejectsMismatchedSignedMountArtifact(t *testing.T)
 	})
 	bindSignedPayload(t, &fixtureA, payloadP)
 	fixtureB := fixtureA
-	identityB, err := evidencev1.NewArtifactIdentity(digestBytes(payloadP), "static-script", labeledDigest("cc"), fixtureA.evidence.Claims.Package.Identity.PublisherPrincipal)
+	identityB, err := evidence.NewArtifactIdentity(digestBytes(payloadP), "static-script", labeledDigest("cc"), fixtureA.evidence.Claims.Package.Identity.PublisherPrincipal)
 	if err != nil {
 		t.Fatal(err)
 	}

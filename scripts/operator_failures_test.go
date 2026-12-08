@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidence"
 )
 
 // runOperatorFailuresFunction sources scripts/internal/operator_failures.sh
@@ -193,9 +193,9 @@ func TestConflictAdviceStatesTheArtifactDigestRuleOfTheClaimsSchema(t *testing.T
 			mustNotSay: "another publisher",
 		},
 	}
-	rule, ok := rules[evidencev1.Version]
+	rule, ok := rules[evidence.Version]
 	if !ok {
-		t.Fatalf("claims schema %s: the artifact_fact_conflict advice in scripts/internal/operator_failures.sh and the Bring-Up runbook's input row state the digest rule of claims schema v2; make them state this schema's rule, then add it here", evidencev1.Version)
+		t.Fatalf("claims schema %s: the artifact_fact_conflict advice in scripts/internal/operator_failures.sh and the Bring-Up runbook's input row state the digest rule of claims schema v2; make them state this schema's rule, then add it here", evidence.Version)
 	}
 	next, err := runOperatorFailuresFunction(t, "operator_next_step_for_category", inputCategory, "publish")
 	if err != nil {

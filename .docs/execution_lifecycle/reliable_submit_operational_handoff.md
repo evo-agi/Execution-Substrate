@@ -299,7 +299,7 @@ unchanged. It amends the unmerged migration 5 to add the admission row of §2;
 migrations 1–4 and their literal hashes are untouched. TLV 8 provenance leaf 1
 is the authenticated ASCII literal `operational_local_v2`, and no other
 literal names an operational original. Leaf 5 is the complete
-signed `evidencev1.ArtifactEvidence` (Claims **and** Seal) encoded by compact
+signed `evidence.ArtifactEvidence` (Claims **and** Seal) encoded by compact
 `encoding/json.Marshal` without a newline. The field is nonempty valid UTF-8
 and at most 256 KiB within the existing 1 MiB original; one exported store
 constant carries that cap for custody and admission. Strict typed decoding

@@ -48,7 +48,7 @@ import (
 	"execution-substrate/es/admission"
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
-	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig/v1"
+	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
 const (
@@ -1889,7 +1889,7 @@ func startSubmitStackWithOptions(t *testing.T, opts submitStackOptions) *submitS
 			},
 		},
 		RuntimeConfig: esconfig.RuntimeConfigConfig{
-			WorkloadZoneVaultConfigRef: runtimeconfigv1.WorkloadZoneVaultConfigRef{
+			WorkloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{
 				Digest: workloadZoneVaultDigest,
 			},
 		},

@@ -8,7 +8,7 @@ import (
 	"execution-substrate/es/admission/internal/grantcaller"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/internal/callerauth"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidence"
 )
 
 // Workload grants are the owner's grants in ES deployment configuration
@@ -43,10 +43,10 @@ type workloadGrantEvidenceFacts struct {
 // forms of both values are trimmed, so the trimmed values are the ones the
 // evidence signature covers. A guard test allows the publication field names
 // in this function only.
-func workloadGrantEvidenceFactsFrom(evidence evidencev1.ArtifactEvidence) workloadGrantEvidenceFacts {
+func workloadGrantEvidenceFactsFrom(artifactEvidence evidence.ArtifactEvidence) workloadGrantEvidenceFacts {
 	return workloadGrantEvidenceFacts{
-		publisherPrincipal: strings.TrimSpace(evidence.Claims.Package.Publication.Invoker.Principal),
-		signerKeyID:        strings.TrimSpace(evidence.Seal.KeyID),
+		publisherPrincipal: strings.TrimSpace(artifactEvidence.Claims.Package.Publication.Invoker.Principal),
+		signerKeyID:        strings.TrimSpace(artifactEvidence.Seal.KeyID),
 	}
 }
 

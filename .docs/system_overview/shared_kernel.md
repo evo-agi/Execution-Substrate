@@ -13,11 +13,11 @@ or the Workstream F runtime-identity redesign.
 
 ## 2. Decision summary
 
-- `internal/contracts/evidence/v1` is the only active shared artifact evidence
+- `internal/contracts/evidence` is the only active shared artifact evidence
   kernel for the current `AGS -> ARS -> ES` path.
-- `internal/contracts/evidence/v1` is not a standalone service boundary and is
+- `internal/contracts/evidence` is not a standalone service boundary and is
   not permission to grow a broad new shared grammar.
-- `internal/contracts/evidence/v1` is not a cross-service semantic dumping
+- `internal/contracts/evidence` is not a cross-service semantic dumping
   ground. A field does not become shared-kernel-owned merely because it lives in
   or near a shared package.
 - The kernel must remain narrow and evidence-owned. Kernel-level shared meaning
@@ -72,7 +72,7 @@ or the Workstream F runtime-identity redesign.
 
 | Surface | Class | Current rule | Guardrail |
 | --- | --- | --- | --- |
-| `internal/contracts/evidence/v1.ArtifactEvidence` envelope, canonicalization, and `seal` verification | `kernel-level shared contract` | AGS signs canonical aggregate evidence bytes; ES reconstructs those bytes and verifies `schema_version`, `algorithm`, `key_id`, `content_digest`, and detached signature before admission succeeds. | Keep the shared kernel evidence-owned. Do not let storage/discoverability, proof harnesses, or CP runtime expectations expand this envelope by convenience. |
+| `internal/contracts/evidence.ArtifactEvidence` envelope, canonicalization, and `seal` verification | `kernel-level shared contract` | AGS signs canonical aggregate evidence bytes; ES reconstructs those bytes and verifies `schema_version`, `algorithm`, `key_id`, `content_digest`, and detached signature before admission succeeds. | Keep the shared kernel evidence-owned. Do not let storage/discoverability, proof harnesses, or CP runtime expectations expand this envelope by convenience. |
 | `claims.package.identity` | `kernel-level shared contract` | `artifact_digest`, `payload_digest`, `artifact_type`, `intent_digest`, and `publisher_principal` are the current shared package-identity facts (claims schema `v2`): `artifact_digest` is derived from the other four, and `publisher_principal` must equal the publication invoker principal. ARS discoverability and ES admission cross-check them today. | Preserve visible separation between artifact identity and payload identity. Do not collapse payload reference into package identity or vice versa by shortcut. |
 | `claims.admission.authorization.derivation` | `kernel-level shared contract` | Shared derivation authorization is intentionally limited to `derivation_spec_digest` and `output_id`. ES compares only those request-binding facts from the evidence record when admitting a request. | Do not add workload binding, policy linkage, producer traces, derivation constraints, or CP task-attempt grammar here without a separate documented redesign. |
 | `claims.admission.execution` | `kernel-level shared contract` | The live shared execution/runtime contract is intentionally limited to runtime environment allowlist, declared mount targets, required capabilities, `target_platform`, and `network_access`. ES uses those claims when preparing and selecting runtime behavior. The environment allowlist and the declared mount targets are the publisher's signed statement of what a caller may set or mount; they are shared because only the signed evidence can carry a per-artifact publisher statement to ES, and ES alone decides what it admits from them (`.docs/execution_lifecycle/contracts.md`, section 5). `mount_targets` is omitted from the canonical bytes when empty, so evidence signed before it existed verifies unchanged. | Do not absorb CP orchestration, review, checkpoint, finalization, task-attempt, proof-harness, or retained-result semantics into shared execution/runtime claims. |
@@ -109,10 +109,10 @@ In the code, the types of a service-owned contract that another service's Go cod
 
 | Surface | Class | What remains open |
 | --- | --- | --- |
-| Long-term scope of `internal/contracts/evidence/v1` | `reopened seam` | Workstream A settles the current minimum kernel only. Whether publication facts stay in this package, shrink further, or move behind a different boundary remains open. |
+| Long-term scope of `internal/contracts/evidence` | `reopened seam` | Workstream A settles the current minimum kernel only. Whether publication facts stay in this package, shrink further, or move behind a different boundary remains open. |
 | ARS registration/discoverability/index shape and precise artifact-identity publication model | `reopened seam` | Workstream B must decide the long-term discoverability surface, optional support-data role, and whether the current artifact-identity derivation/publication model survives unchanged. |
 | ES public execution request shape, lifecycle model, runtime-profile selection surface, and runtime-identity handoff | `reopened seam` | Workstream C and Workstream F must settle these ES-owned surfaces. Workstream A does not grant permission to import upstream or CP grammar into them. |
-| Workload-zone Vault runtime-config owner | `reopened seam` | The current `internal/contracts/runtimeconfig/v1` surface is active and adjacent, but Workstream E remains the place to decide the long-term owner and replacement boundary. |
+| Workload-zone Vault runtime-config owner | `reopened seam` | The current `internal/contracts/runtimeconfig` surface is active and adjacent, but Workstream E remains the place to decide the long-term owner and replacement boundary. |
 
 ## 5. Guardrails for future edits
 

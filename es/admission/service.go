@@ -30,8 +30,8 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	"execution-substrate/es/admission/internal/admissionstate"
 	esconfig "execution-substrate/es/config"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
-	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig/v1"
+	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/observability"
 
 	"golang.org/x/text/unicode/norm"
@@ -424,7 +424,7 @@ type Service struct {
 	cfg        esconfig.Config
 	resultAuth *retainedResultAuthenticator
 
-	workloadZoneVaultConfigRef runtimeconfigv1.WorkloadZoneVaultConfigRef
+	workloadZoneVaultConfigRef runtimeconfig.WorkloadZoneVaultConfigRef
 	arsClient                  *dependencyClient
 	egsClient                  *dependencyClient
 
@@ -487,7 +487,7 @@ type artifactRegistryErrorResponse struct {
 
 type discoveredArtifact struct {
 	discovery arscontract.ArtifactDiscovery
-	evidence  evidencev1.ArtifactEvidence
+	evidence  evidence.ArtifactEvidence
 }
 
 type preparedArtifact struct {
@@ -508,7 +508,7 @@ type preparedAdmission struct {
 	result                      PrepareResult
 	artifact                    preparedArtifact
 	workloadVaultPlan           esconfig.ResolvedWorkloadVaultAuthPlan
-	workloadZoneVaultConfigRef  runtimeconfigv1.WorkloadZoneVaultConfigRef
+	workloadZoneVaultConfigRef  runtimeconfig.WorkloadZoneVaultConfigRef
 	trustModel                  egscontract.RuntimeTrustPolicy
 	policyPayloadBytes          []byte
 	policyPayloadBytesAvailable bool
@@ -836,13 +836,13 @@ func (s *Service) fetchArtifactDiscovery(ctx context.Context, artifactDigest str
 	if err != nil {
 		return discoveredArtifact{}, err
 	}
-	evidence, err := s.fetchArtifactEvidenceBlob(ctx, artifactDigest, discovery.Evidence.Digest)
+	artifactEvidence, err := s.fetchArtifactEvidenceBlob(ctx, artifactDigest, discovery.Evidence.Digest)
 	if err != nil {
 		return discoveredArtifact{}, err
 	}
 	return discoveredArtifact{
 		discovery: discovery,
-		evidence:  evidence,
+		evidence:  artifactEvidence,
 	}, nil
 }
 
@@ -894,7 +894,7 @@ func (s *Service) fetchArtifactDiscoveryRecord(ctx context.Context, artifactDige
 	}
 }
 
-func (s *Service) fetchArtifactEvidenceBlob(ctx context.Context, artifactDigest string, evidenceDigest string) (evidencev1.ArtifactEvidence, *Error) {
+func (s *Service) fetchArtifactEvidenceBlob(ctx context.Context, artifactDigest string, evidenceDigest string) (evidence.ArtifactEvidence, *Error) {
 	unavailable := func(message string) *Error {
 		return &Error{
 			Status:  http.StatusServiceUnavailable,
@@ -906,26 +906,26 @@ func (s *Service) fetchArtifactEvidenceBlob(ctx context.Context, artifactDigest 
 	if fetchErr != nil {
 		switch fetchErr.failure {
 		case arsBlobRequestFailed:
-			return evidencev1.ArtifactEvidence{}, unavailable("artifact evidence read failed")
+			return evidence.ArtifactEvidence{}, unavailable("artifact evidence read failed")
 		case arsBlobReadFailed:
-			return evidencev1.ArtifactEvidence{}, unavailable("artifact evidence payload was invalid")
+			return evidence.ArtifactEvidence{}, unavailable("artifact evidence payload was invalid")
 		case arsBlobDigestMismatch:
-			return evidencev1.ArtifactEvidence{}, unavailable(artifactEvidenceDigestMismatchMessage)
+			return evidence.ArtifactEvidence{}, unavailable(artifactEvidenceDigestMismatchMessage)
 		default:
-			return evidencev1.ArtifactEvidence{}, unavailable("artifact evidence is unavailable")
+			return evidence.ArtifactEvidence{}, unavailable("artifact evidence is unavailable")
 		}
 	}
-	var payload evidencev1.ArtifactEvidence
+	var payload evidence.ArtifactEvidence
 	if err := decodeJSON(bytes.NewReader(evidenceBytes), &payload); err != nil {
-		return evidencev1.ArtifactEvidence{}, unavailable("artifact evidence payload was invalid")
+		return evidence.ArtifactEvidence{}, unavailable("artifact evidence payload was invalid")
 	}
 	return payload, nil
 }
 
 func (s *Service) prepareArtifactFromDiscovery(req PrepareRequest, trustModel egscontract.RuntimeTrustPolicy, discovery discoveredArtifact) (preparedArtifact, *Error) {
 	discoveryRecord := discovery.discovery
-	evidence := discovery.evidence
-	authorization := evidence.Claims.Admission.Authorization
+	artifactEvidence := discovery.evidence
+	authorization := artifactEvidence.Claims.Admission.Authorization
 	if discoveryRecord.Artifact.ArtifactDigest != req.Invocation.ArtifactDigest {
 		return preparedArtifact{}, &Error{
 			Status:  http.StatusBadRequest,
@@ -933,7 +933,7 @@ func (s *Service) prepareArtifactFromDiscovery(req PrepareRequest, trustModel eg
 			Message: "artifact digest mismatch between request and artifact discovery",
 		}
 	}
-	if evidence.Claims.Package.Identity.ArtifactDigest != req.Invocation.ArtifactDigest {
+	if artifactEvidence.Claims.Package.Identity.ArtifactDigest != req.Invocation.ArtifactDigest {
 		return preparedArtifact{}, &Error{
 			Status:  http.StatusBadRequest,
 			Code:    codeInvalidRequest,
@@ -954,7 +954,7 @@ func (s *Service) prepareArtifactFromDiscovery(req PrepareRequest, trustModel eg
 			Message: "output_id does not match artifact evidence",
 		}
 	}
-	artifact, err := s.prepareArtifactFromEvidenceRecord(trustModel, discoveryRecord, evidence)
+	artifact, err := s.prepareArtifactFromEvidenceRecord(trustModel, discoveryRecord, artifactEvidence)
 	if err != nil {
 		return preparedArtifact{}, err
 	}
@@ -964,18 +964,18 @@ func (s *Service) prepareArtifactFromDiscovery(req PrepareRequest, trustModel eg
 	return artifact, nil
 }
 
-func (s *Service) prepareArtifactFromEvidenceRecord(trustModel egscontract.RuntimeTrustPolicy, discovery arscontract.ArtifactDiscovery, evidence evidencev1.ArtifactEvidence) (preparedArtifact, *Error) {
+func (s *Service) prepareArtifactFromEvidenceRecord(trustModel egscontract.RuntimeTrustPolicy, discovery arscontract.ArtifactDiscovery, artifactEvidence evidence.ArtifactEvidence) (preparedArtifact, *Error) {
 	artifactDigest := strings.TrimSpace(discovery.Artifact.ArtifactDigest)
-	execution := evidence.Claims.Admission.Execution
-	if evidence.Claims.Package.Identity.ArtifactDigest != artifactDigest {
+	execution := artifactEvidence.Claims.Admission.Execution
+	if artifactEvidence.Claims.Package.Identity.ArtifactDigest != artifactDigest {
 		return preparedArtifact{}, &Error{
 			Status:  http.StatusForbidden,
 			Code:    codeArtifactEvidenceInvalid,
 			Message: "artifact evidence does not match the requested artifact digest",
 		}
 	}
-	if err := evidence.Validate(); err != nil {
-		if errors.Is(err, evidencev1.ErrRetiredClaimsSchema) {
+	if err := artifactEvidence.Validate(); err != nil {
+		if errors.Is(err, evidence.ErrRetiredClaimsSchema) {
 			return preparedArtifact{}, &Error{
 				Status:  http.StatusForbidden,
 				Code:    codeArtifactEvidenceInvalid,
@@ -988,52 +988,52 @@ func (s *Service) prepareArtifactFromEvidenceRecord(trustModel egscontract.Runti
 			Message: "artifact evidence is structurally invalid",
 		}
 	}
-	if evidence.Claims.Package.Identity.PayloadDigest != strings.TrimSpace(discovery.Payload.Digest) {
+	if artifactEvidence.Claims.Package.Identity.PayloadDigest != strings.TrimSpace(discovery.Payload.Digest) {
 		return preparedArtifact{}, &Error{
 			Status:  http.StatusForbidden,
 			Code:    codeArtifactEvidenceInvalid,
 			Message: "artifact discovery payload reference does not match artifact evidence",
 		}
 	}
-	if evidence.Claims.Package.Identity.ArtifactType != strings.TrimSpace(discovery.Artifact.ArtifactType) {
+	if artifactEvidence.Claims.Package.Identity.ArtifactType != strings.TrimSpace(discovery.Artifact.ArtifactType) {
 		return preparedArtifact{}, &Error{
 			Status:  http.StatusForbidden,
 			Code:    codeArtifactEvidenceInvalid,
 			Message: "artifact discovery artifact type does not match artifact evidence",
 		}
 	}
-	if evidence.Claims.Package.Identity.IntentDigest != strings.TrimSpace(discovery.Artifact.IntentDigest) {
+	if artifactEvidence.Claims.Package.Identity.IntentDigest != strings.TrimSpace(discovery.Artifact.IntentDigest) {
 		return preparedArtifact{}, &Error{
 			Status:  http.StatusForbidden,
 			Code:    codeArtifactEvidenceInvalid,
 			Message: "artifact discovery intent digest does not match artifact evidence",
 		}
 	}
-	if err := evidencev1.Verify(evidence, s.provenanceVerifier.keyID, s.provenanceVerifier.algorithm, s.provenanceVerifier.publicKey); err != nil {
+	if err := evidence.Verify(artifactEvidence, s.provenanceVerifier.keyID, s.provenanceVerifier.algorithm, s.provenanceVerifier.publicKey); err != nil {
 		return preparedArtifact{}, &Error{
 			Status:  http.StatusForbidden,
 			Code:    codeArtifactEvidenceInvalid,
 			Message: "artifact evidence signature verification failed",
 		}
 	}
-	if err := enforceTrustModel(trustModel, evidence.Seal.KeyID, artifactDigest); err != nil {
+	if err := enforceTrustModel(trustModel, artifactEvidence.Seal.KeyID, artifactDigest); err != nil {
 		return preparedArtifact{}, err
 	}
 	return preparedArtifact{
-		manifest:       manifestFromEvidence(evidence),
+		manifest:       manifestFromEvidence(artifactEvidence),
 		payloadDigest:  strings.TrimSpace(discovery.Payload.Digest),
 		targetPlatform: execution.Workload.TargetPlatform,
 		networkAccess:  execution.Access.NetworkAccess,
-		grantFacts:     workloadGrantEvidenceFactsFrom(evidence),
+		grantFacts:     workloadGrantEvidenceFactsFrom(artifactEvidence),
 	}, nil
 }
 
-func manifestFromEvidence(evidence evidencev1.ArtifactEvidence) Manifest {
-	runtime := evidence.Claims.Admission.Execution.Runtime
+func manifestFromEvidence(artifactEvidence evidence.ArtifactEvidence) Manifest {
+	runtime := artifactEvidence.Claims.Admission.Execution.Runtime
 	return Manifest{
-		ArtifactDigest: evidence.Claims.Package.Identity.ArtifactDigest,
-		ArtifactType:   evidence.Claims.Package.Identity.ArtifactType,
-		IntentDigest:   evidence.Claims.Package.Identity.IntentDigest,
+		ArtifactDigest: artifactEvidence.Claims.Package.Identity.ArtifactDigest,
+		ArtifactType:   artifactEvidence.Claims.Package.Identity.ArtifactType,
+		IntentDigest:   artifactEvidence.Claims.Package.Identity.IntentDigest,
 		RuntimeInterface: RuntimeInterface{
 			EnvironmentVariables: append([]string(nil), runtime.EnvironmentVariables...),
 			RequiredCapabilities: append([]string(nil), runtime.RequiredCapabilities...),
@@ -1042,7 +1042,7 @@ func manifestFromEvidence(evidence evidencev1.ArtifactEvidence) Manifest {
 	}
 }
 
-func (s *Service) fetchWorkloadZoneVaultConfig(ctx context.Context, ref runtimeconfigv1.WorkloadZoneVaultConfigRef) (runtimeconfigv1.WorkloadZoneVaultConfig, *Error) {
+func (s *Service) fetchWorkloadZoneVaultConfig(ctx context.Context, ref runtimeconfig.WorkloadZoneVaultConfigRef) (runtimeconfig.WorkloadZoneVaultConfig, *Error) {
 	unavailable := func(message string) *Error {
 		return &Error{
 			Status:  http.StatusServiceUnavailable,
@@ -1054,22 +1054,22 @@ func (s *Service) fetchWorkloadZoneVaultConfig(ctx context.Context, ref runtimec
 	if fetchErr != nil {
 		switch fetchErr.failure {
 		case arsBlobRequestFailed:
-			return runtimeconfigv1.WorkloadZoneVaultConfig{}, unavailable("artifact registry workload-zone vault blob read failed")
+			return runtimeconfig.WorkloadZoneVaultConfig{}, unavailable("artifact registry workload-zone vault blob read failed")
 		case arsBlobReadFailed:
-			return runtimeconfigv1.WorkloadZoneVaultConfig{}, unavailable("artifact registry workload-zone vault blob was invalid")
+			return runtimeconfig.WorkloadZoneVaultConfig{}, unavailable("artifact registry workload-zone vault blob was invalid")
 		case arsBlobDigestMismatch:
-			return runtimeconfigv1.WorkloadZoneVaultConfig{}, unavailable(workloadZoneVaultBlobDigestMismatchMessage)
+			return runtimeconfig.WorkloadZoneVaultConfig{}, unavailable(workloadZoneVaultBlobDigestMismatchMessage)
 		default:
-			return runtimeconfigv1.WorkloadZoneVaultConfig{}, unavailable("artifact registry workload-zone vault blob is unavailable")
+			return runtimeconfig.WorkloadZoneVaultConfig{}, unavailable("artifact registry workload-zone vault blob is unavailable")
 		}
 	}
 
-	var payload runtimeconfigv1.WorkloadZoneVaultConfigBlob
+	var payload runtimeconfig.WorkloadZoneVaultConfigBlob
 	if err := decodeJSON(bytes.NewReader(blobBytes), &payload); err != nil {
-		return runtimeconfigv1.WorkloadZoneVaultConfig{}, unavailable("artifact registry workload-zone vault blob was invalid")
+		return runtimeconfig.WorkloadZoneVaultConfig{}, unavailable("artifact registry workload-zone vault blob was invalid")
 	}
 	if err := payload.Validate(); err != nil {
-		return runtimeconfigv1.WorkloadZoneVaultConfig{}, &Error{
+		return runtimeconfig.WorkloadZoneVaultConfig{}, &Error{
 			Status:  http.StatusServiceUnavailable,
 			Code:    codeWorkloadZoneVaultUnavailable,
 			Message: "artifact registry workload-zone vault blob was invalid",

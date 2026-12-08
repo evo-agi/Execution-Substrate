@@ -15,7 +15,7 @@ import (
 
 	arscontract "execution-substrate/ars/contract"
 	egscontract "execution-substrate/egs/contract"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidence"
 )
 
 func TestFetchArtifactDiscoveryRecordReturnsDiscoveryPayload(t *testing.T) {
@@ -188,7 +188,7 @@ type preparedArtifactFixture struct {
 	keyID      string
 
 	discovery  arscontract.ArtifactDiscovery
-	evidence   evidencev1.ArtifactEvidence
+	evidence   evidence.ArtifactEvidence
 	trustModel egscontract.RuntimeTrustPolicy
 }
 
@@ -204,44 +204,44 @@ func newPreparedArtifactFixture(t *testing.T) preparedArtifactFixture {
 	intentDigest := labeledDigest("22")
 	buildLogDigest := labeledDigest("33")
 	derivationSpecDigest := labeledDigest("44")
-	artifactIdentity, err := evidencev1.NewArtifactIdentity(payloadDigest, "static-script", intentDigest, "spiffe://execution.internal/operator/local")
+	artifactIdentity, err := evidence.NewArtifactIdentity(payloadDigest, "static-script", intentDigest, "spiffe://execution.internal/operator/local")
 	if err != nil {
 		t.Fatalf("derive artifact identity: %v", err)
 	}
 
-	evidence := evidencev1.ArtifactEvidence{
-		Claims: evidencev1.Claims{
-			SchemaVersion: evidencev1.Version,
-			Package: evidencev1.PackageClaims{
+	artifactEvidence := evidence.ArtifactEvidence{
+		Claims: evidence.Claims{
+			SchemaVersion: evidence.Version,
+			Package: evidence.PackageClaims{
 				Identity: artifactIdentity,
-				Publication: evidencev1.Publication{
+				Publication: evidence.Publication{
 					BuilderService: "artifact-governance",
-					Invoker: evidencev1.Invoker{
+					Invoker: evidence.Invoker{
 						Service:   "operator/local",
 						Principal: "spiffe://execution.internal/operator/local",
 					},
-					PolicyDecisions: []evidencev1.PolicyDecision{
+					PolicyDecisions: []evidence.PolicyDecision{
 						{Rule: "allow", Result: "applied"},
 					},
 					BuildLogDigest: buildLogDigest,
 				},
 			},
-			Admission: evidencev1.AdmissionClaims{
-				Authorization: evidencev1.AuthorizationClaims{
-					Derivation: evidencev1.DerivationAuthorization{
+			Admission: evidence.AdmissionClaims{
+				Authorization: evidence.AuthorizationClaims{
+					Derivation: evidence.DerivationAuthorization{
 						DerivationSpecDigest: derivationSpecDigest,
 						OutputID:             "runtime",
 					},
 				},
-				Execution: evidencev1.ExecutionClaims{
-					Runtime: evidencev1.ExecutionRuntime{
+				Execution: evidence.ExecutionClaims{
+					Runtime: evidence.ExecutionRuntime{
 						EnvironmentVariables: []string{"APP_MODE"},
 						RequiredCapabilities: []string{},
 					},
-					Workload: evidencev1.ExecutionWorkload{
+					Workload: evidence.ExecutionWorkload{
 						TargetPlatform: "docker",
 					},
-					Access: evidencev1.ExecutionAccess{
+					Access: evidence.ExecutionAccess{
 						NetworkAccess: true,
 					},
 				},
@@ -254,7 +254,7 @@ func newPreparedArtifactFixture(t *testing.T) preparedArtifactFixture {
 		privateKey: privateKey,
 		keyID:      keyID,
 		discovery:  validArtifactDiscoveryFixture(),
-		evidence:   evidence,
+		evidence:   artifactEvidence,
 		trustModel: egscontract.RuntimeTrustPolicy{
 			SignerPolicy: egscontract.SignerPolicy{
 				AllowedSigners: []string{keyID},
@@ -274,7 +274,7 @@ func newPreparedArtifactFixture(t *testing.T) preparedArtifactFixture {
 func (f preparedArtifactFixture) withPayload(t *testing.T, payload []byte) preparedArtifactFixture {
 	t.Helper()
 	identity := f.evidence.Claims.Package.Identity
-	rederived, err := evidencev1.NewArtifactIdentity(digestBytes(payload), identity.ArtifactType, identity.IntentDigest, identity.PublisherPrincipal)
+	rederived, err := evidence.NewArtifactIdentity(digestBytes(payload), identity.ArtifactType, identity.IntentDigest, identity.PublisherPrincipal)
 	if err != nil {
 		t.Fatalf("derive artifact identity for served payload: %v", err)
 	}
@@ -289,12 +289,12 @@ func (f preparedArtifactFixture) withPayload(t *testing.T, payload []byte) prepa
 func (f preparedArtifactFixture) withPublisher(t *testing.T, principal string) preparedArtifactFixture {
 	t.Helper()
 	identity := f.evidence.Claims.Package.Identity
-	rederived, err := evidencev1.NewArtifactIdentity(identity.PayloadDigest, identity.ArtifactType, identity.IntentDigest, principal)
+	rederived, err := evidence.NewArtifactIdentity(identity.PayloadDigest, identity.ArtifactType, identity.IntentDigest, principal)
 	if err != nil {
 		t.Fatalf("derive artifact identity for publisher %s: %v", principal, err)
 	}
 	f.evidence.Claims.Package.Identity = rederived
-	f.evidence.Claims.Package.Publication.Invoker = evidencev1.Invoker{
+	f.evidence.Claims.Package.Publication.Invoker = evidence.Invoker{
 		Service:   strings.TrimPrefix(principal, "spiffe://execution.internal/"),
 		Principal: principal,
 	}
@@ -309,7 +309,7 @@ func (f preparedArtifactFixture) resealed(t *testing.T) preparedArtifactFixture 
 	if err != nil {
 		t.Fatalf("canonicalize evidence: %v", err)
 	}
-	f.evidence.Seal = evidencev1.NewSeal(canonical, f.keyID, "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(f.privateKey, canonical)))
+	f.evidence.Seal = evidence.NewSeal(canonical, f.keyID, "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(f.privateKey, canonical)))
 
 	identity := f.evidence.Claims.Package.Identity
 	f.discovery.Artifact.ArtifactDigest = identity.ArtifactDigest

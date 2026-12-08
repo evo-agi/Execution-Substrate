@@ -13,7 +13,7 @@ import (
 	"unicode"
 
 	"execution-substrate/internal/callerauth"
-	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig/v1"
+	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/testutil"
 )
 
@@ -337,7 +337,7 @@ func TestRuntimeConfigValidateRejectsMissingWorkloadZoneVaultConfigRef(t *testin
 
 func TestRuntimeConfigValidateAcceptsValidWorkloadZoneVaultConfigRef(t *testing.T) {
 	cfg := RuntimeConfigConfig{
-		WorkloadZoneVaultConfigRef: runtimeconfigv1.WorkloadZoneVaultConfigRef{
+		WorkloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{
 			Digest: " sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef ",
 		},
 	}
@@ -352,7 +352,7 @@ func TestWorkloadVaultAuthResolveUsesVaultRuntimeFields(t *testing.T) {
 		DefaultMode: WorkloadVaultAuthModeVaultIdentityJWT,
 	}
 
-	plan, err := cfg.Resolve(runtimeconfigv1.WorkloadZoneVaultConfig{
+	plan, err := cfg.Resolve(runtimeconfig.WorkloadZoneVaultConfig{
 		Address:     "https://vault.internal:8200",
 		AuthMount:   "jwt",
 		AuthRole:    "service_execution",
@@ -421,7 +421,7 @@ func TestWorkloadVaultAuthResolveRejectsMissingVaultRole(t *testing.T) {
 		DefaultMode: WorkloadVaultAuthModeVaultIdentityJWT,
 	}
 
-	_, err := cfg.Resolve(runtimeconfigv1.WorkloadZoneVaultConfig{
+	_, err := cfg.Resolve(runtimeconfig.WorkloadZoneVaultConfig{
 		Address:     "https://vault.internal:8200",
 		AuthMount:   "jwt",
 		JWTAudience: "vault",
@@ -1040,7 +1040,7 @@ func validTestConfig() Config {
 			},
 		},
 		RuntimeConfig: RuntimeConfigConfig{
-			WorkloadZoneVaultConfigRef: runtimeconfigv1.WorkloadZoneVaultConfigRef{
+			WorkloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{
 				Digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 			},
 		},

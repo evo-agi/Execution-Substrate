@@ -1,4 +1,4 @@
-package evidencev1
+package evidence
 
 import (
 	"encoding/json"

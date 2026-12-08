@@ -95,7 +95,7 @@ artifact path. It does not settle:
 - Generated evidence, `.out`, support bundles, retained bundles, reports,
   traces, logs, summaries, and proof artifacts remain evidence/projection only.
 - Workstream B consumes the Workstream A shared-kernel decision without widening
-  it. `internal/contracts/evidence/v1` remains the narrow evidence-owned kernel,
+  it. `internal/contracts/evidence` remains the narrow evidence-owned kernel,
   not a dumping ground for AGS publication, ARS discoverability, ES lifecycle, or
   CP orchestration meaning.
 
@@ -129,7 +129,7 @@ Role labels used in the classification tables below:
 
 | Surface | Role | Class | Current rule |
 | --- | --- | --- | --- |
-| Aggregate artifact evidence blob (`internal/contracts/evidence/v1.ArtifactEvidence`) | canonical signed publication fact record; runtime-discoverable through ARS discovery | `Current invariant` | AGS assembles and signs this record, ARS stores it by digest, and ES later verifies it after following the ARS discovery record. Descriptor/manifest support data do not replace it as the authoritative publish-time fact record. |
+| Aggregate artifact evidence blob (`internal/contracts/evidence.ArtifactEvidence`) | canonical signed publication fact record; runtime-discoverable through ARS discovery | `Current invariant` | AGS assembles and signs this record, ARS stores it by digest, and ES later verifies it after following the ARS discovery record. Descriptor/manifest support data do not replace it as the authoritative publish-time fact record. |
 | `claims.package.identity` | shared-kernel identity surface ES consumes | `Current invariant` | `artifact_digest`, `payload_digest`, `artifact_type`, `intent_digest`, and `publisher_principal` are the package-identity facts ES cross-checks after following ARS discovery; `publisher_principal` must equal the publication invoker principal. AGS-owned publication claims and ARS support tuples do not replace this identity surface. |
 | Payload blob referenced by `payload_digest` | canonical runtime-consumable payload bytes or content identity | `Current invariant` | `payload_digest` identifies payload bytes or payload content identity. ARS stores and re-verifies those bytes by digest, and ES later consumes payload bytes only through an explicit payload reference and cross-check. ES does not rely on the ARS check: it hashes the exact payload bytes it receives and inspects, stages, or runs them only when they equal the signed `payload_digest`. |
 | ARS discovery record (`GET /v1/artifacts/{artifact_digest}/discovery`, `ars/contract.ArtifactDiscovery`) | canonical runtime-discoverable surface | `Bounded slice rule` | The current record repeats package-facing artifact identity and points to aggregate evidence and payload digests. ES consumes this runtime-facing role today, but the exact JSON/route shape is not frozen beyond the current slice. |
@@ -192,7 +192,7 @@ compatibility surfaces.
 - Do not let ES consume artifacts by inheriting ARS support tuple grammar as ES
   public grammar; ES must consume artifacts through a designed discoverability
   surface.
-- Do not widen `internal/contracts/evidence/v1` beyond the Workstream A
+- Do not widen `internal/contracts/evidence` beyond the Workstream A
   shared-kernel decision just because AGS and ARS currently exchange adjacent
   publication or storage data.
 - Do not let Control Plane examples, probes, `.out` artifacts, proof harnesses,

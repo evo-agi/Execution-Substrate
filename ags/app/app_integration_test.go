@@ -37,8 +37,8 @@ import (
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/internal/callerauth"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
-	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig/v1"
+	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
 const (
@@ -71,10 +71,10 @@ func TestPublishFlowProducesArtifactESAccepts(t *testing.T) {
 	if entry.DiscoveryDigest != stack.publishResponse.DiscoveryDigest {
 		t.Fatalf("expected index discovery digest %q, got %q", stack.publishResponse.DiscoveryDigest, entry.DiscoveryDigest)
 	}
-	var evidence evidencev1.ArtifactEvidence
-	readJSONBlob(t, stack.rootDir, discovery.Evidence.Digest, &evidence)
-	if evidence.Claims.Package.Identity.ArtifactDigest != stack.publishResponse.ArtifactDigest {
-		t.Fatalf("unexpected evidence artifact digest: %q", evidence.Claims.Package.Identity.ArtifactDigest)
+	var artifactEvidence evidence.ArtifactEvidence
+	readJSONBlob(t, stack.rootDir, discovery.Evidence.Digest, &artifactEvidence)
+	if artifactEvidence.Claims.Package.Identity.ArtifactDigest != stack.publishResponse.ArtifactDigest {
+		t.Fatalf("unexpected evidence artifact digest: %q", artifactEvidence.Claims.Package.Identity.ArtifactDigest)
 	}
 	if stack.publishResponse.ArtifactDigest == stack.publishResponse.PayloadDigest {
 		t.Fatalf("expected artifact and payload digests to differ, both were %q", stack.publishResponse.ArtifactDigest)
@@ -82,8 +82,8 @@ func TestPublishFlowProducesArtifactESAccepts(t *testing.T) {
 	if discovery.Payload.Digest != stack.publishResponse.PayloadDigest {
 		t.Fatalf("expected discovery payload digest %q, got %q", stack.publishResponse.PayloadDigest, discovery.Payload.Digest)
 	}
-	if evidence.Claims.Package.Identity.PayloadDigest != stack.publishResponse.PayloadDigest {
-		t.Fatalf("expected evidence payload digest %q, got %q", stack.publishResponse.PayloadDigest, evidence.Claims.Package.Identity.PayloadDigest)
+	if artifactEvidence.Claims.Package.Identity.PayloadDigest != stack.publishResponse.PayloadDigest {
+		t.Fatalf("expected evidence payload digest %q, got %q", stack.publishResponse.PayloadDigest, artifactEvidence.Claims.Package.Identity.PayloadDigest)
 	}
 }
 
@@ -144,9 +144,9 @@ func TestPublishAllowsConfiguredControlPlaneCaller(t *testing.T) {
 	}
 
 	_, discovery := stack.loadDiscovery(t)
-	var evidence map[string]any
-	readJSONBlob(t, stack.rootDir, discovery.Evidence.Digest, &evidence)
-	publication := evidence["claims"].(map[string]any)["package"].(map[string]any)["publication"].(map[string]any)
+	var artifactEvidence map[string]any
+	readJSONBlob(t, stack.rootDir, discovery.Evidence.Digest, &artifactEvidence)
+	publication := artifactEvidence["claims"].(map[string]any)["package"].(map[string]any)["publication"].(map[string]any)
 	invoker := publication["invoker"].(map[string]any)
 	if got := invoker["service"]; got != "service/control-plane" {
 		t.Fatalf("expected invoker service derived from configured caller path, got %v", got)
@@ -238,9 +238,9 @@ func TestPublishDerivesBuilderServiceAndCallerBindingInEvidence(t *testing.T) {
 	}
 
 	_, discovery := stack.loadDiscovery(t)
-	var evidence map[string]any
-	readJSONBlob(t, stack.rootDir, discovery.Evidence.Digest, &evidence)
-	claims := evidence["claims"].(map[string]any)
+	var artifactEvidence map[string]any
+	readJSONBlob(t, stack.rootDir, discovery.Evidence.Digest, &artifactEvidence)
+	claims := artifactEvidence["claims"].(map[string]any)
 	pkg := claims["package"].(map[string]any)
 	publication := pkg["publication"].(map[string]any)
 	if got := publication["builder_service"]; got != "artifact-governance" {
@@ -476,15 +476,15 @@ func TestPrepareRejectsTamperedEvidenceAfterPublish(t *testing.T) {
 	defer stack.shutdownAll(t)
 
 	_, discovery := stack.loadDiscovery(t)
-	var evidence map[string]any
-	readJSONBlob(t, stack.rootDir, discovery.Evidence.Digest, &evidence)
-	claims := evidence["claims"].(map[string]any)
+	var artifactEvidence map[string]any
+	readJSONBlob(t, stack.rootDir, discovery.Evidence.Digest, &artifactEvidence)
+	claims := artifactEvidence["claims"].(map[string]any)
 	admissionPayload := claims["admission"].(map[string]any)
 	execution := admissionPayload["execution"].(map[string]any)
 	workload := execution["workload"].(map[string]any)
 	workload["target_platform"] = "not-docker"
 	stack.mutateDiscoveryAndRestartARS(t, func(discovery *arscontract.ArtifactDiscovery) {
-		discovery.Evidence.Digest = stack.writeJSONBlob(t, evidence)
+		discovery.Evidence.Digest = stack.writeJSONBlob(t, artifactEvidence)
 	})
 
 	startES(t, stack)
@@ -750,7 +750,7 @@ func startES(t *testing.T, stack *publishedStack) {
 			},
 		},
 		RuntimeConfig: esconfig.RuntimeConfigConfig{
-			WorkloadZoneVaultConfigRef: runtimeconfigv1.WorkloadZoneVaultConfigRef{
+			WorkloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{
 				Digest: stack.workloadZoneVaultDigest,
 			},
 		},

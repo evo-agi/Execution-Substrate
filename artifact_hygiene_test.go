@@ -2,11 +2,14 @@ package executionsubstrate_test
 
 import (
 	"fmt"
+	"go/parser"
+	"go/token"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -246,4 +249,503 @@ func TestRepositoryFilesUsesGitWhenTheRootHasGitMetadata(t *testing.T) {
 			t.Fatalf("repositoryFilesIn() = %q with an unreadable .git, want an error", got)
 		}
 	})
+}
+
+// versionedName matches a name that carries a version: "v" and a digit,
+// alone or joined to other words (v0, v1, evidencev1, claims-v1-registry,
+// schema_V2); "ver" or "version" and a digit, maybe after one "-", "_" or "."
+// (claims_ver2, schema-version-3); or a dotted number (2.0). Plain words stay
+// legal (versions, evidence). David's rule (2026-12-08): no folder name, code
+// file name, Go package name or import alias carries a version; only a data
+// file name does, like
+// es/admission/internal/reliablesubmit/testdata/replay_header_v1.hex. The
+// folder, code file and Go name checks share this one matcher, through
+// carriesVersion.
+var versionedName = regexp.MustCompile(`(?i)v[0-9]|ver(sion)?[-_.]?[0-9]|[0-9]\.[0-9]`)
+
+// notAVersion matches words that look like a version to versionedName but
+// name something else: IPv4 and IPv6, which the repository's firewall code
+// and tests name. Only a word of its own counts: at the start of the name,
+// after a character that is not a letter (firewall_ipv6), or written with a
+// capital I after a lowercase letter (firewallIPv6). In ownershipv4 or zipv6
+// the letters "ip" end another word, so the v4 or v6 there is a version.
+// Only the four letters are set aside: ip_v4 is not an IP word, and a
+// number after the word stays in the name (ipv6.2.0 carries 2.0).
+// Submatch 1 or 2 is the character before the word.
+var notAVersion = regexp.MustCompile(`(^|[^A-Za-z])(?i:ipv[46])|([a-z])I(?i:pv[46])`)
+
+// carriesVersion reports whether name carries a version once the words of
+// notAVersion are set aside. Each is replaced by "/", keeping the character
+// before it. No name holds "/" and versionedName matches no text with one,
+// so the replacement is a hard break: the text on its two sides is not
+// joined into a new match, the replacement adds no match of its own (in
+// serverIPv62 an "_" would make ver_2), and a version beside the word still
+// counts (ipv6_v2, v2_ipv6).
+func carriesVersion(name string) bool {
+	return versionedName.MatchString(notAVersion.ReplaceAllString(name, "${1}${2}/"))
+}
+
+// versionedFolders returns, sorted, every folder in files whose name carries
+// a version. Only folders count here; versionedCodeFiles checks file names.
+func versionedFolders(files []string) []string {
+	seen := map[string]bool{}
+	var folders []string
+	for _, file := range files {
+		segments := strings.Split(file, "/")
+		for i := range segments[:len(segments)-1] {
+			folder := strings.Join(segments[:i+1], "/")
+			if !seen[folder] && carriesVersion(segments[i]) {
+				seen[folder] = true
+				folders = append(folders, folder)
+			}
+		}
+	}
+	sort.Strings(folders)
+	return folders
+}
+
+// checkFolderNames fails when a folder name in files carries a version, and
+// when files is empty, because then it would pass without looking at
+// anything.
+func checkFolderNames(files []string) error {
+	if len(files) == 0 {
+		return fmt.Errorf("the repository file list is empty: the folder check would pass without looking at anything")
+	}
+	if folders := versionedFolders(files); len(folders) != 0 {
+		return fmt.Errorf("folder name carries a version (%s): take it out of the folder name; only data files carry a version in their names", strings.Join(folders, ", "))
+	}
+	return nil
+}
+
+func TestNoFolderNameCarriesAVersion(t *testing.T) {
+	files, _ := repositoryFiles(t)
+	if err := checkFolderNames(files); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCheckFolderNamesFailsOnEachProblem(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files []string
+		want  string
+	}{
+		{"empty list", nil, "the repository file list is empty: the folder check would pass without looking at anything"},
+		{"one versioned folder", []string{"a/v1/x.go", "b/c_v1.hex"}, "folder name carries a version (a/v1): take it out of the folder name; only data files carry a version in their names"},
+		{"each folder named once", []string{"a/v1/x.go", "a/v1/y.go", "b/v2/z.go"}, "folder name carries a version (a/v1, b/v2): take it out of the folder name; only data files carry a version in their names"},
+		{"versions only in file names", []string{"a/x_v1.go", "versions/y.go"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ""
+			if err := checkFolderNames(tc.files); err != nil {
+				got = err.Error()
+			}
+			if got != tc.want {
+				t.Fatalf("checkFolderNames(%q) = %q, want %q", tc.files, got, tc.want)
+			}
+		})
+	}
+}
+
+// isCodeFile reports whether a file name is code rather than data: Go, shell
+// or Python by extension, a Dockerfile, or a name with no extension (the
+// repository's extensionless files are executable scripts, such as
+// .examples/*/entrypoint, and Dockerfiles). A last extension that is itself a
+// version or a number (entrypoint.v2, tool.2.0, run.sh.v1) says nothing about
+// the kind of file, so it is set aside first. Data files (fixtures, schemas,
+// wire samples) may carry a version in their names; code files may not.
+func isCodeFile(name string) bool {
+	for ext := path.Ext(name); ext != "" && (carriesVersion(ext) || isNumber(ext[1:])); ext = path.Ext(name) {
+		name = strings.TrimSuffix(name, ext)
+	}
+	return path.Ext(name) == "" || strings.HasPrefix(name, "Dockerfile") ||
+		strings.HasSuffix(name, ".go") || strings.HasSuffix(name, ".sh") || strings.HasSuffix(name, ".py")
+}
+
+// isNumber reports whether s is one or more ASCII digits.
+func isNumber(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// isTestData reports whether a file lies under a testdata folder. Every file
+// there is a fixture, which is data, whatever its extension.
+func isTestData(file string) bool {
+	for _, folder := range strings.Split(path.Dir(file), "/") {
+		if folder == "testdata" {
+			return true
+		}
+	}
+	return false
+}
+
+// versionedCodeFiles returns, sorted, every code file in files whose own name
+// carries a version (David 2026-12-08: no version in code file or folder
+// names; only data files carry one). The whole name is matched, extension
+// included, so Dockerfile.v2 counts.
+func versionedCodeFiles(files []string) []string {
+	var versioned []string
+	for _, file := range files {
+		name := path.Base(file)
+		if isCodeFile(name) && !isTestData(file) && carriesVersion(name) {
+			versioned = append(versioned, file)
+		}
+	}
+	sort.Strings(versioned)
+	return versioned
+}
+
+// checkCodeFileNames fails when a code file name in files carries a version,
+// and when files is empty, because then it would pass without looking at
+// anything.
+func checkCodeFileNames(files []string) error {
+	if len(files) == 0 {
+		return fmt.Errorf("the repository file list is empty: the code file name check would pass without looking at anything")
+	}
+	if versioned := versionedCodeFiles(files); len(versioned) != 0 {
+		return fmt.Errorf("code file name carries a version (%s): take the version out of the file name; only data files carry one", strings.Join(versioned, ", "))
+	}
+	return nil
+}
+
+func TestNoCodeFileNameCarriesAVersion(t *testing.T) {
+	files, _ := repositoryFiles(t)
+	if err := checkCodeFileNames(files); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCheckCodeFileNamesFailsOnEachProblem(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files []string
+		want  string
+	}{
+		{"empty list", nil, "the repository file list is empty: the code file name check would pass without looking at anything"},
+		{"one versioned code file", []string{"a/x_v1.go", "a/y.go"}, "code file name carries a version (a/x_v1.go): take the version out of the file name; only data files carry one"},
+		{"two versioned code files", []string{"b/run_v2.sh", "a/x_v1_test.go"}, "code file name carries a version (a/x_v1_test.go, b/run_v2.sh): take the version out of the file name; only data files carry one"},
+		{"versions only in data files and folders", []string{"a/testdata/header_v1.hex", "a/v1/x.go"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ""
+			if err := checkCodeFileNames(tc.files); err != nil {
+				got = err.Error()
+			}
+			if got != tc.want {
+				t.Fatalf("checkCodeFileNames(%q) = %q, want %q", tc.files, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestVersionedCodeFilesFindsEveryShape(t *testing.T) {
+	got := strings.Join(versionedCodeFiles([]string{
+		"es/admission/claims_schema_v2_test.go",
+		"internal/contracts/runtimeconfig/workload_zone_vault_v1.go",
+		"scripts/run_V3.sh",
+		"scripts/internal/tool_version2.py",
+		"x/go1.26_probe.go",
+		"top_v1_test.go",
+		".examples/x/entrypoint_v2",
+		"es/x/Dockerfile.v2",
+		"x/v2",
+		"es/admission/claims_schema_test.go",
+		"es/admission/internal/reliablesubmit/testdata/replay_header_v1.hex",
+		"scripts/internal/revocationcarryover/testdata/registry_index_v1.json",
+		"x/testdata/probe_v1.go",
+		"x/testdata/blob_v1",
+		"x/testdata/inner/run_v2.sh",
+		"x/notestdata/probe_v1.go",
+		"x/testdata_v1.go",
+		"x/TestData/probe_v1.go",
+		"x/testdata_old/probe_v1.go",
+		".examples/x/entrypoint.v2",
+		"scripts/tool.2.0",
+		"x/run.sh.v1",
+		"scripts/firewall_ipv6_v2_test.go",
+		"scripts/firewall_ipv6_test.go",
+		"scripts/IPv4_rules.sh",
+		"x/lib.so.1",
+		"x/schema.v2.json",
+		"es/x/Dockerfile_v2.dev",
+		"x/ipv2_probe.go",
+		"x/ownershipv4.go",
+		"x/schema_v6.go",
+		"x/v2_ipv6.go",
+		"x/zip_v4.sh",
+		"x/appv6.py",
+		"x/claimsv2ipv6.go",
+		"x/GZIPv4.sh",
+		"x/firewallIPv6_test.go",
+		"x/ipv6.2.0.go",
+		"x/ip_v4.go",
+		"x/schemaIPv2.go",
+		"x/claims_v2_firewallIPv6.go",
+		"x/firewallIPv6_v2.go",
+		"x/firewallIPv6.2.0.go",
+		"x/firewallIP_v4.go",
+		"x/nat-ipv6addr.sh",
+		"x/rules.ipv6.go",
+		"x/nat64ipv6.go",
+		"x/IPV6_rules.sh",
+		"x/parseIpV4Header.go",
+		"x/ipv4_ipv6_dual.go",
+		"x/serverIPv62.go",
+		"x/natIPv6_ipv4.go",
+		"x/firewallIPv6v2.go",
+		"x/ipv64.2.go",
+		"x/firewallIPv64.2.go",
+		"x/ip4.2.go",
+		"x/natIP4.2.go",
+		"x/iv6_rules.sh",
+		"x/natIv6.go",
+		"internal/contracts/evidence/v1/claims.go",
+		"x/versions.go",
+		".examples/x/entrypoint",
+		"es/x/Dockerfile",
+		"top_test.go",
+	}), "\n")
+	want := strings.Join([]string{
+		".examples/x/entrypoint.v2",
+		".examples/x/entrypoint_v2",
+		"es/admission/claims_schema_v2_test.go",
+		"es/x/Dockerfile.v2",
+		"es/x/Dockerfile_v2.dev",
+		"internal/contracts/runtimeconfig/workload_zone_vault_v1.go",
+		"scripts/firewall_ipv6_v2_test.go",
+		"scripts/internal/tool_version2.py",
+		"scripts/run_V3.sh",
+		"scripts/tool.2.0",
+		"top_v1_test.go",
+		"x/GZIPv4.sh",
+		"x/TestData/probe_v1.go",
+		"x/appv6.py",
+		"x/claims_v2_firewallIPv6.go",
+		"x/claimsv2ipv6.go",
+		"x/firewallIP_v4.go",
+		"x/firewallIPv6.2.0.go",
+		"x/firewallIPv64.2.go",
+		"x/firewallIPv6_v2.go",
+		"x/firewallIPv6v2.go",
+		"x/go1.26_probe.go",
+		"x/ip4.2.go",
+		"x/ip_v4.go",
+		"x/ipv2_probe.go",
+		"x/ipv6.2.0.go",
+		"x/ipv64.2.go",
+		"x/iv6_rules.sh",
+		"x/natIP4.2.go",
+		"x/natIv6.go",
+		"x/notestdata/probe_v1.go",
+		"x/ownershipv4.go",
+		"x/run.sh.v1",
+		"x/schemaIPv2.go",
+		"x/schema_v6.go",
+		"x/testdata_old/probe_v1.go",
+		"x/testdata_v1.go",
+		"x/v2",
+		"x/v2_ipv6.go",
+		"x/zip_v4.sh",
+	}, "\n")
+	if got != want {
+		t.Fatalf("versioned code files:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestVersionedFoldersFindsEveryShape(t *testing.T) {
+	files := []string{
+		"internal/contracts/evidence/v1/claims.go",
+		"internal/contracts/evidencev1/record.go",
+		"scripts/internal/x/testdata/claims-v1-registry/blobs/a.json",
+		".docs/schema_V2/notes.md",
+		"es/admission/internal/reliablesubmit/testdata/replay_header_v1.hex",
+		"internal/contracts/runtimeconfig/workload_zone_vault.go",
+		"scripts/internal/revocationcarryover/testdata/registry_index_v1.json",
+		"es/internal/ownershipnorm/levels.go",
+		"v2/notes.md",
+		"api/v0/x.go",
+		"testdata/schema-version-3/a.json",
+		"x/claims_ver2/a.json",
+		"x/2.0/a.json",
+		"x/versions/a.json",
+		"x/ver_1/a.json",
+		"x/Version.4/a.json",
+		"x/version0/a.json",
+		"x/0.1/a.json",
+		"x/go1.26/a.json",
+		"x/ipv6/a.go",
+		"x/IPv4/a.go",
+		"x/ipv6v2/a.go",
+		"x/zipv6/a.go",
+	}
+	got := strings.Join(versionedFolders(files), "\n")
+	want := strings.Join([]string{
+		".docs/schema_V2",
+		"api/v0",
+		"internal/contracts/evidence/v1",
+		"internal/contracts/evidencev1",
+		"scripts/internal/x/testdata/claims-v1-registry",
+		"testdata/schema-version-3",
+		"v2",
+		"x/0.1",
+		"x/2.0",
+		"x/Version.4",
+		"x/claims_ver2",
+		"x/go1.26",
+		"x/ipv6v2",
+		"x/ver_1",
+		"x/version0",
+		"x/zipv6",
+	}, "\n")
+	if got != want {
+		t.Fatalf("versioned folders:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// versionedGoNames returns, sorted, "FILE: package NAME" for every Go file in
+// files whose package clause carries a version and "FILE: import alias NAME"
+// for every import alias that does. An import path may carry a version (a
+// module's /v2 is Go's own rule); only the names this repository chooses are
+// checked. Go files under testdata are fixtures, which are data, and are
+// skipped. read returns a file's bytes. It fails when a Go file cannot be
+// read or parsed, and when files holds no Go file to check.
+func versionedGoNames(files []string, read func(string) ([]byte, error)) ([]string, error) {
+	fset := token.NewFileSet()
+	checked := 0
+	var versioned []string
+	for _, file := range files {
+		if !strings.HasSuffix(file, ".go") || isTestData(file) {
+			continue
+		}
+		source, err := read(file)
+		if err != nil {
+			return nil, fmt.Errorf("read %s for the Go package name check: %v", file, err)
+		}
+		syntax, err := parser.ParseFile(fset, file, source, parser.ImportsOnly)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s for the Go package name check: %v", file, err)
+		}
+		checked++
+		if carriesVersion(syntax.Name.Name) {
+			versioned = append(versioned, file+": package "+syntax.Name.Name)
+		}
+		for _, spec := range syntax.Imports {
+			if spec.Name != nil && carriesVersion(spec.Name.Name) {
+				versioned = append(versioned, file+": import alias "+spec.Name.Name)
+			}
+		}
+	}
+	if checked == 0 {
+		return nil, fmt.Errorf("the repository file list holds no Go file: the Go package name check would pass without looking at anything")
+	}
+	sort.Strings(versioned)
+	return versioned, nil
+}
+
+// checkGoNames fails when a Go package name or import alias in files carries
+// a version, and when versionedGoNames fails.
+func checkGoNames(files []string, read func(string) ([]byte, error)) error {
+	versioned, err := versionedGoNames(files, read)
+	if err != nil {
+		return err
+	}
+	if len(versioned) != 0 {
+		return fmt.Errorf("Go package name or import alias carries a version (%s): take the version out of the name; only data files carry one", strings.Join(versioned, ", "))
+	}
+	return nil
+}
+
+func TestNoGoPackageNameOrImportAliasCarriesAVersion(t *testing.T) {
+	files, _ := repositoryFiles(t)
+	if err := checkGoNames(files, os.ReadFile); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// goNameSources stands in for the repository's files in the Go name
+// self-tests; reading any other file fails.
+func goNameSources(sources map[string]string) func(string) ([]byte, error) {
+	return func(file string) ([]byte, error) {
+		source, ok := sources[file]
+		if !ok {
+			return nil, fmt.Errorf("no file %s", file)
+		}
+		return []byte(source), nil
+	}
+}
+
+func TestVersionedGoNamesFindsEveryShape(t *testing.T) {
+	sources := map[string]string{
+		"internal/contracts/evidencev1/record.go": "package evidencev1\n",
+		"es/x/aliases.go": "package x\n\nimport (\n\t_ \"embed\"\n\t. \"strings\"\n\t\"math/rand/v2\"\n\trand2 \"math/rand\"\n" +
+			"\truntimeconfigv1 \"execution-substrate/internal/contracts/runtimeconfig\"\n)\n",
+		"top.go":                "package schema_V2\n",
+		"x/external_test.go":    "package x_test\n\nimport ev2 \"execution-substrate/x\"\n",
+		"x/versions.go":         "package versions\n\nimport rand \"math/rand/v2\"\n",
+		"x/evidence.go":         "package evidence\n\nimport runtimeconfig \"execution-substrate/internal/contracts/runtimeconfig\"\n",
+		"x/testdata/fixture.go": "package fixturev1\n",
+		"x/dotted.go":           "package x\n\nimport (\n\tver_3 \"execution-substrate/x\"\n\t\"fmt\"\n)\n",
+		"x/ipv6.go":             "package ipv6\n\nimport ipv4 \"golang.org/x/net/ipv4\"\n",
+		"x/ip.go":               "package ip\n\nimport ipv6v2 \"x\"\n",
+		"x/gzip.go":             "package ownershipv6\n\nimport gzipv4 \"x\"\n",
+		"x/TestData/f.go":       "package fixturev2\n",
+		"x/testdata/inner/c.go": "package c\n\nimport schemav1 \"x\"\n",
+	}
+	files := []string{"x/notes_v1.json", "x/run_v2.sh"}
+	for file := range sources {
+		files = append(files, file)
+	}
+	got, err := versionedGoNames(files, goNameSources(sources))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"es/x/aliases.go: import alias runtimeconfigv1",
+		"internal/contracts/evidencev1/record.go: package evidencev1",
+		"top.go: package schema_V2",
+		"x/TestData/f.go: package fixturev2",
+		"x/dotted.go: import alias ver_3",
+		"x/external_test.go: import alias ev2",
+		"x/gzip.go: import alias gzipv4",
+		"x/gzip.go: package ownershipv6",
+		"x/ip.go: import alias ipv6v2",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("versioned Go names:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestCheckGoNamesFailsOnEachProblem(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		files   []string
+		sources map[string]string
+		want    string
+	}{
+		{"empty list", nil, nil, "the repository file list holds no Go file: the Go package name check would pass without looking at anything"},
+		{"no Go file", []string{"a/x.sh", "a/y.json"}, nil, "the repository file list holds no Go file: the Go package name check would pass without looking at anything"},
+		{"only Go files under testdata", []string{"a/testdata/x.go"}, nil, "the repository file list holds no Go file: the Go package name check would pass without looking at anything"},
+		{"unreadable Go file", []string{"a/x.go"}, nil, "read a/x.go for the Go package name check: no file a/x.go"},
+		{"Go file that does not parse", []string{"a/x.go"}, map[string]string{"a/x.go": "packag x\n"}, "parse a/x.go for the Go package name check: a/x.go:1:1: expected 'package', found packag"},
+		{"one versioned package", []string{"a/x.go", "a/y.go"}, map[string]string{"a/x.go": "package xv1\n", "a/y.go": "package y\n"}, "Go package name or import alias carries a version (a/x.go: package xv1): take the version out of the name; only data files carry one"},
+		{"a package and an alias", []string{"b/y.go", "a/x.go"}, map[string]string{"a/x.go": "package x\n\nimport yv2 \"y\"\n", "b/y.go": "package yv2\n"}, "Go package name or import alias carries a version (a/x.go: import alias yv2, b/y.go: package yv2): take the version out of the name; only data files carry one"},
+		{"no version in any name", []string{"a/x.go", "a/x_v1.json"}, map[string]string{"a/x.go": "package x\n\nimport \"math/rand/v2\"\n"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ""
+			if err := checkGoNames(tc.files, goNameSources(tc.sources)); err != nil {
+				got = err.Error()
+			}
+			if got != tc.want {
+				t.Fatalf("checkGoNames(%q) = %q, want %q", tc.files, got, tc.want)
+			}
+		})
+	}
 }

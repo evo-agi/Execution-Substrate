@@ -20,7 +20,7 @@ import (
 
 	"execution-substrate/internal/callerallowlist"
 	"execution-substrate/internal/callerauth"
-	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig/v1"
+	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/knownkeys"
 )
 
@@ -76,7 +76,7 @@ type DependenciesConfig struct {
 }
 
 type RuntimeConfigConfig struct {
-	WorkloadZoneVaultConfigRef runtimeconfigv1.WorkloadZoneVaultConfigRef `json:"workload_zone_vault_config_ref"`
+	WorkloadZoneVaultConfigRef runtimeconfig.WorkloadZoneVaultConfigRef `json:"workload_zone_vault_config_ref"`
 }
 
 type DependencyConfig struct {
@@ -759,7 +759,7 @@ func isValidAuthMode(value WorkloadVaultAuthMode) bool {
 	}
 }
 
-func (c WorkloadVaultAuthConfig) Resolve(vault runtimeconfigv1.WorkloadZoneVaultConfig) (ResolvedWorkloadVaultAuthPlan, error) {
+func (c WorkloadVaultAuthConfig) Resolve(vault runtimeconfig.WorkloadZoneVaultConfig) (ResolvedWorkloadVaultAuthPlan, error) {
 	normalized := vault.Normalized()
 	if err := normalized.Validate(); err != nil {
 		return ResolvedWorkloadVaultAuthPlan{}, err

@@ -18,10 +18,10 @@ heading, never by line number.
 Current bounded decision status for Milestone 2A.1:
 
 - The Workstream A shared-kernel decision is recorded in `.docs/system_overview/shared_kernel.md`.
-- `internal/contracts/evidence/v1` remains the only active shared artifact evidence kernel for the current `AGS -> ARS -> ES` path, but it is not a standalone service boundary.
+- `internal/contracts/evidence` remains the only active shared artifact evidence kernel for the current `AGS -> ARS -> ES` path, but it is not a standalone service boundary.
 - Kernel-level shared meaning stays limited to package identity, narrow derivation request-binding authorization, narrow execution/runtime claims ES actually enforces, and evidence canonicalization plus `seal` verification.
 - AGS publication claims, ARS discoverability/index shapes, ES public execution/lifecycle grammar, and the long-term workload-zone Vault runtime-config owner remain service-owned or reopened elsewhere; Workstream A does not widen them into the kernel.
-- `internal/contracts/evidence/v1` is not a cross-service semantic dumping ground. Fields, helper DTOs, proof outputs, generated evidence, `.out` workspaces, support bundles, retained bundles, reports, traces, logs, summaries, and proof artifacts do not become shared-kernel authority by proximity to the shared evidence package.
+- `internal/contracts/evidence` is not a cross-service semantic dumping ground. Fields, helper DTOs, proof outputs, generated evidence, `.out` workspaces, support bundles, retained bundles, reports, traces, logs, summaries, and proof artifacts do not become shared-kernel authority by proximity to the shared evidence package.
 - Workstream A0 preserves the current `execution_substrate.runtime_profile` annotation and bounded `control-plane-normal-shell/v1` compatibility edge. It does not change the runtime path, runtime-profile selection mechanism, or `static-script` overlay behavior.
 
 ## Workstream B decision record
@@ -224,7 +224,7 @@ Current bounded decision status for Milestone 2C.1:
   logs, and cancel remain bounded read-through projections, and result
   retrieval remains ES-owned opaque bundle access.
 - ES admission composition remains limited to caller auth/allowlist plus ARS
-  discovery/evidence/payload refs, narrow `internal/contracts/evidence/v1`
+  discovery/evidence/payload refs, narrow `internal/contracts/evidence`
   execution claims, EGS runtime-trust output, the configured workload-zone
   Vault runtime-config reference/blob, and the ES-owned Admission Policy Layer
   v0 seam.
@@ -273,7 +273,7 @@ Current docs/tests-only decision status for E0:
   support-bundle input shapes.
 - Runtime-config semantics are owned by the runtime-config contract surface.
   The current typed shared schema for workload-zone Vault runtime config is
-  `internal/contracts/runtimeconfig/v1`.
+  `internal/contracts/runtimeconfig`.
 - ARS owns blob storage and read by digest only. ARS does not own
   workload-zone Vault runtime-config semantics.
 - ES is the current runtime-config consumer and lookup orchestrator during

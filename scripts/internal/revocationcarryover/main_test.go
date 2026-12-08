@@ -13,19 +13,21 @@ import (
 	"testing"
 
 	arsstore "execution-substrate/ars/store"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/testutil"
 )
 
-// The fixture in testdata/claims-v1-registry is what the AGS of trunk_dev
+// The fixture files testdata/registry_*.json are what the AGS of trunk_dev
 // f173058 (claims schema v1) wrote into a real ARS: two artifacts of the same
 // payload, one published by operator/local and one, with another intent digest,
-// mount targets and network access, by service/control-plane. key.json is
-// that AGS's public provenance key. The v1 and v2 digests below were computed
-// independently (Python hashlib over the written-out projections).
-// claimsV1Registry is that fixture, named from the repository root (package
-// testutil says why).
-var claimsV1Registry = testutil.Path("scripts/internal/revocationcarryover/testdata/claims-v1-registry")
+// mount targets and network access, by service/control-plane. The index and
+// the blobs (each named by its SHA-256) hold claims schema v1, hence _v1;
+// registry_key.json is that AGS's public provenance key. The test writes them
+// into a fresh ARS. The v1 and v2 digests below were computed independently
+// (Python hashlib over the written-out projections). claimsV1Registry is the
+// folder that holds them, named from the repository root (package testutil
+// says why).
+var claimsV1Registry = testutil.Path("scripts/internal/revocationcarryover/testdata")
 
 const (
 	operatorV1Digest     = "sha256:0b9d943be2ba9194efb91cdb0c9c4b9f3b1e44999e3a47abffb583ee497df3b0"
@@ -90,20 +92,19 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	f.store = store
-	blobs, err := os.ReadDir(filepath.Join(claimsV1Registry, "blobs"))
-	if err != nil {
-		t.Fatal(err)
+	blobs, err := filepath.Glob(filepath.Join(claimsV1Registry, "registry_blob_*_v1.json"))
+	if err != nil || len(blobs) == 0 {
+		t.Fatalf("no registry blob fixtures in %s: %v", claimsV1Registry, err)
 	}
 	for _, blob := range blobs {
-		data := mustRead(t, filepath.Join(claimsV1Registry, "blobs", blob.Name()))
-		f.writeBlob(data)
+		f.writeBlob(mustRead(t, blob))
 	}
-	writeFile(t, f.indexPath, mustRead(t, filepath.Join(claimsV1Registry, "index.json")))
+	writeFile(t, f.indexPath, mustRead(t, filepath.Join(claimsV1Registry, "registry_index_v1.json")))
 	var key struct {
 		KeyID  string `json:"ags_key_id"`
 		KeyHex string `json:"ags_public_key_hex"`
 	}
-	if err := json.Unmarshal(mustRead(t, filepath.Join(claimsV1Registry, "key.json")), &key); err != nil {
+	if err := json.Unmarshal(mustRead(t, filepath.Join(claimsV1Registry, "registry_key.json")), &key); err != nil {
 		t.Fatal(err)
 	}
 	f.keyID, f.keyHex = key.KeyID, key.KeyHex
@@ -178,9 +179,9 @@ func (f *fixture) rewrite(artifactDigest string, changeEvidence, changeDiscovery
 	discovery := f.readJSONBlob(entry.DiscoveryDigest)
 	evidenceDigest := discovery["evidence"].(map[string]any)["digest"].(string)
 	if changeEvidence != nil {
-		evidence := f.readJSONBlob(evidenceDigest)
-		changeEvidence(evidence)
-		discovery["evidence"].(map[string]any)["digest"] = f.writeBlob(mustMarshal(f.t, evidence))
+		artifactEvidence := f.readJSONBlob(evidenceDigest)
+		changeEvidence(artifactEvidence)
+		discovery["evidence"].(map[string]any)["digest"] = f.writeBlob(mustMarshal(f.t, artifactEvidence))
 	}
 	if changeDiscovery != nil {
 		changeDiscovery(discovery)
@@ -272,8 +273,8 @@ func TestRefusesARecordThatFailsACheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	identity := func(evidence map[string]any) map[string]any {
-		return evidence["claims"].(map[string]any)["package"].(map[string]any)["identity"].(map[string]any)
+	identity := func(artifactEvidence map[string]any) map[string]any {
+		return artifactEvidence["claims"].(map[string]any)["package"].(map[string]any)["identity"].(map[string]any)
 	}
 	cases := []struct {
 		name   string
@@ -294,7 +295,7 @@ func TestRefusesARecordThatFailsACheck(t *testing.T) {
 			f.rewrite(operatorV1Digest, func(e map[string]any) {
 				e["claims"].(map[string]any)["package"].(map[string]any)["publication"].(map[string]any)["builder_service"] = "someone-else"
 				canonical := []byte(`{"schema_version":"v1"}`)
-				e["seal"].(map[string]any)["content_digest"] = evidencev1.ContentDigest(canonical)
+				e["seal"].(map[string]any)["content_digest"] = evidence.ContentDigest(canonical)
 			}, nil)
 		}, "content digest mismatch"},
 		{"another record's seal", func(f *fixture) {
@@ -618,16 +619,16 @@ func TestCarriesOverTwoPublishersOfOneV1DigestAcrossAKeyRotation(t *testing.T) {
 	pkg := evidenceMap["claims"].(map[string]any)["package"].(map[string]any)
 	pkg["publication"].(map[string]any)["invoker"] = map[string]any{"service": "service/control-plane", "principal": controlPlanePrinc}
 
-	var claims evidencev1.Claims
+	var claims evidence.Claims
 	if err := json.Unmarshal(mustMarshal(t, evidenceMap["claims"]), &claims); err != nil {
 		t.Fatal(err)
 	}
 	id := claims.Package.Identity
-	v2cp, err := evidencev1.DeriveArtifactDigest(id.PayloadDigest, id.ArtifactType, id.IntentDigest, controlPlanePrinc)
+	v2cp, err := evidence.DeriveArtifactDigest(id.PayloadDigest, id.ArtifactType, id.IntentDigest, controlPlanePrinc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	v2op, err := evidencev1.DeriveArtifactDigest(id.PayloadDigest, id.ArtifactType, id.IntentDigest, operatorPrincipal)
+	v2op, err := evidence.DeriveArtifactDigest(id.PayloadDigest, id.ArtifactType, id.IntentDigest, operatorPrincipal)
 	if err != nil || v2op != operatorV2Digest {
 		t.Fatalf("v2 digest of the operator's record %s %v, want %s", v2op, err, operatorV2Digest)
 	}
@@ -650,7 +651,7 @@ func TestCarriesOverTwoPublishersOfOneV1DigestAcrossAKeyRotation(t *testing.T) {
 		}
 		canonical = strings.Replace(canonical, c[0], c[1], 1)
 	}
-	seal := evidencev1.NewSeal([]byte(canonical), "ags-new", "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(newPrivate, []byte(canonical))))
+	seal := evidence.NewSeal([]byte(canonical), "ags-new", "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(newPrivate, []byte(canonical))))
 	var sealMap map[string]any
 	if err := json.Unmarshal(mustMarshal(t, seal), &sealMap); err != nil {
 		t.Fatal(err)

@@ -1,4 +1,4 @@
-package evidencev1
+package evidence
 
 type AdmissionClaims struct {
 	Authorization AuthorizationClaims `json:"authorization"`

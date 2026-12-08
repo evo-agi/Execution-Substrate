@@ -20,7 +20,7 @@ import (
 	"testing"
 
 	"execution-substrate/es/admission/internal/reliablesubmit"
-	evidencev1 "execution-substrate/internal/contracts/evidence/v1"
+	"execution-substrate/internal/contracts/evidence"
 )
 
 // The test-only TLV reader/writer is limited to the all-present scope-3 outer
@@ -291,7 +291,7 @@ func operationalVectorDescriptor(content []byte, present bool) []byte {
 	return result
 }
 
-func operationalVectorWire(t *testing.T, f *operationalFixture, original verifiedOperationalOriginal, evidence string) []byte {
+func operationalVectorWire(t *testing.T, f *operationalFixture, original verifiedOperationalOriginal, artifactEvidence string) []byte {
 	t.Helper()
 	i, p, m, r := original.delivery.originalIntent, original.resolved.plan, original.resolved.material, f.domain.realm
 	if len(i.mounts.value) != 0 || len(p.mounts) != 0 || len(m.mounts) != 0 {
@@ -377,8 +377,8 @@ func operationalVectorWire(t *testing.T, f *operationalFixture, original verifie
 	placement := operationalVectorObject([]byte(r.staging), []byte(r.results), []byte(r.spireSocket),
 		[]byte(r.datacenter), operationalVectorU32(uint32(r.owner.UID)), operationalVectorU32(uint32(r.owner.GID)))
 	kind := "operational_local_v2"
-	provenanceLeaf := []byte(evidence)
-	if evidence == "" {
+	provenanceLeaf := []byte(artifactEvidence)
+	if artifactEvidence == "" {
 		kind = "operational_local_v1"
 		provenanceLeaf = operationalVectorSequence()
 	}
@@ -442,7 +442,7 @@ func TestOperationalHandoffIndependentBindingVectors(t *testing.T) {
 	t.Run("complete signed v2 outer wire and PB1 commitment", func(t *testing.T) {
 		f := makeOperationalFixture(t, "")
 		original := operationalV2Original(t, f)
-		var signed evidencev1.ArtifactEvidence
+		var signed evidence.ArtifactEvidence
 		if err := json.Unmarshal([]byte(f.expectedEvidence), &signed); err != nil {
 			t.Fatal(err)
 		}
@@ -465,7 +465,7 @@ func TestOperationalHandoffIndependentBindingVectors(t *testing.T) {
 			!bytes.Equal(fullRecord, []byte(f.expectedEvidence)) || bytes.Equal(fullRecord, claimsOnly) ||
 			signed.Seal.ContentDigest != "sha256:"+hex.EncodeToString(claimsDigest[:]) ||
 			!ed25519.Verify(verifier.PublicKey, claimsOnly, signature) ||
-			evidencev1.Verify(signed, verifier.KeyID, verifier.Algorithm, verifier.PublicKey) != nil {
+			evidence.Verify(signed, verifier.KeyID, verifier.Algorithm, verifier.PublicKey) != nil {
 			t.Fatal("synthetic full Claims and Seal record is not validly signed")
 		}
 		expected := operationalVectorWire(t, f, original, f.expectedEvidence)
@@ -543,7 +543,7 @@ func TestOperationalHandoffIndependentBindingVectors(t *testing.T) {
 				return binary.BigEndian.AppendUint64(buf, uint64(st.Nlink))
 			}
 			seen := false
-			var evidence []byte
+			var artifactEvidence []byte
 			f.domain.proof = &operationalHandoffProofHooks{beforeConsume: func(s *liveSender, owner *handoffOwner) {
 				seen = true
 				b := s.binding
@@ -625,11 +625,11 @@ func TestOperationalHandoffIndependentBindingVectors(t *testing.T) {
 					marker = append(marker, value[:]...)
 				}
 				wantD := sha256.Sum256(binary.BigEndian.AppendUint64(append(marker, mutation...), 4))
-				evidence = bytes.Clone(prefix)
+				artifactEvidence = bytes.Clone(prefix)
 				for _, value := range [][32]byte{wantS, wantD, wantP, wantL} {
-					evidence = append(evidence, value[:]...)
+					artifactEvidence = append(artifactEvidence, value[:]...)
 				}
-				wantC := hmacRef("ESOHCOR1", evidence)
+				wantC := hmacRef("ESOHCOR1", artifactEvidence)
 				if wantL != b.locator || wantP != b.project || !bytes.Equal(wantI[:], actualIntent) ||
 					wantS != b.stamp || wantD != b.marker || correlation != hex.EncodeToString(wantC[:]) {
 					t.Fatal("independent L/P/I/S/D/C preimages disagree with captured sender")
@@ -641,7 +641,7 @@ func TestOperationalHandoffIndependentBindingVectors(t *testing.T) {
 					if sha256.Sum256(changed) == b.stamp {
 						t.Fatal("changed mode produced the retained stage digest")
 					}
-					if hmacRef("ESOHCOR1", evidence[:len(evidence)-1]) == wantC {
+					if hmacRef("ESOHCOR1", artifactEvidence[:len(artifactEvidence)-1]) == wantC {
 						t.Fatal("truncated locator produced the retained carrier")
 					}
 				}
@@ -654,9 +654,9 @@ func TestOperationalHandoffIndependentBindingVectors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			input := append(binary.BigEndian.AppendUint64(bytes.Clone(evidence), operationalTestIndex), evaluation...)
+			input := append(binary.BigEndian.AppendUint64(bytes.Clone(artifactEvidence), operationalTestIndex), evaluation...)
 			wantW := hmacRef("ESOHEVD1", input)
-			wantR := hmacRef("ESOHREC1", append(evidence, wantW[:]...))
+			wantR := hmacRef("ESOHREC1", append(artifactEvidence, wantW[:]...))
 			var gotW, gotR []byte
 			if err := f.db.QueryRow("SELECT provider_observation_ref,receipt_ref FROM reliable_submit_claims WHERE revision=6").Scan(&gotW, &gotR); err != nil {
 				t.Fatal(err)
