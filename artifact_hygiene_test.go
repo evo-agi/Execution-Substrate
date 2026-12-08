@@ -250,11 +250,13 @@ func TestRepositoryFilesUsesGitWhenTheRootHasGitMetadata(t *testing.T) {
 }
 
 // versionedFolderName matches a folder name that carries a version: "v" and
-// digits, alone or joined to other words (v1, evidencev1, claims-v1-registry,
-// schema_V2). David's rule (2026-12-08): no folder name carries a version; a
-// version goes in a file name, like
-// es/admission/internal/reliablesubmit/testdata/replay_header_v1.hex.
-var versionedFolderName = regexp.MustCompile(`(?i)v[0-9]+`)
+// a digit, alone or joined to other words (v0, v1, evidencev1,
+// claims-v1-registry, schema_V2); "ver" or "version" and a digit, maybe after
+// one "-", "_" or "." (claims_ver2, schema-version-3); or a dotted number
+// (2.0). Plain words stay legal (versions, evidence). David's rule
+// (2026-12-08): no folder name carries a version; a version goes in a file
+// name, like es/admission/internal/reliablesubmit/testdata/replay_header_v1.hex.
+var versionedFolderName = regexp.MustCompile(`(?i)v[0-9]|ver(sion)?[-_.]?[0-9]|[0-9]\.[0-9]`)
 
 // versionedFolders returns, sorted, every folder in files whose name carries
 // a version. Only folders count: a file name may carry one.
@@ -277,6 +279,9 @@ func versionedFolders(files []string) []string {
 
 func TestNoFolderNameCarriesAVersion(t *testing.T) {
 	files, _ := repositoryFiles(t)
+	if len(files) == 0 {
+		t.Fatal("the repository file list is empty: the folder check would pass without looking at anything")
+	}
 	if folders := versionedFolders(files); len(folders) != 0 {
 		t.Fatalf("folder name carries a version (%s): take it out of the folder name and put it in the file names", strings.Join(folders, ", "))
 	}
@@ -292,13 +297,24 @@ func TestVersionedFoldersFindsEveryShape(t *testing.T) {
 		"internal/contracts/runtimeconfig/workload_zone_vault_v1.go",
 		"scripts/internal/revocationcarryover/testdata/retired-schema-registry/index.json",
 		"es/internal/ownershipnorm/levels.go",
+		"v2/notes.md",
+		"api/v0/x.go",
+		"testdata/schema-version-3/a.json",
+		"x/claims_ver2/a.json",
+		"x/2.0/a.json",
+		"x/versions/a.json",
 	}
 	got := strings.Join(versionedFolders(files), "\n")
 	want := strings.Join([]string{
 		".docs/schema_V2",
+		"api/v0",
 		"internal/contracts/evidence/v1",
 		"internal/contracts/evidencev1",
 		"scripts/internal/x/testdata/claims-v1-registry",
+		"testdata/schema-version-3",
+		"v2",
+		"x/2.0",
+		"x/claims_ver2",
 	}, "\n")
 	if got != want {
 		t.Fatalf("versioned folders:\n%s\nwant:\n%s", got, want)
