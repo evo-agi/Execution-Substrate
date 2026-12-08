@@ -28,9 +28,9 @@ import (
 // and then the guard fails until it is deleted.
 
 // replayStateOpeners are the functions that create or read state naming
-// objects/v1/: the custody openers, which open a custody root, and the two
+// objects/v1/: the custody openers, which open a custody root, the two
 // SQLite claim store openers, whose schema checks envelope refs against
-// objects/v1/.
+// objects/v1/, and openGate, the store method that runs those migrations.
 var replayStateOpeners = map[string]bool{
 	"openReplayCustody":                 true,
 	"OpenPrivateReplayCustody":          true,
@@ -38,6 +38,7 @@ var replayStateOpeners = map[string]bool{
 	"OpenProvisionedOperationalCustody": true,
 	"openSQLiteClaimStore":              true,
 	"openProvisionedOperationalSQLite":  true,
+	"openGate":                          true,
 }
 
 // allowedReplayStateOpenerUses are the uses outside tests today: the openers
@@ -48,6 +49,7 @@ var allowedReplayStateOpenerUses = []string{
 	"es/admission/internal/reliablesubmit/replay_custody_file.go:OpenPrivateReplayProgressCustody uses OpenPrivateReplayCustody",
 	"es/admission/internal/reliablesubmit/replay_custody_file.go:openReplayCustody uses openProvisionedOperationalSQLite",
 	"es/admission/internal/reliablesubmit/replay_custody_file.go:openReplayCustody uses openSQLiteClaimStore",
+	"es/admission/internal/reliablesubmit/sqlite_store.go:openSQLiteClaimStore uses openGate",
 }
 
 // replayGuardModuleRoot is the module root, four folders above this file.

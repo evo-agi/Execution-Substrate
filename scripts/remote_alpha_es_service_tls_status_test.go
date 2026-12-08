@@ -125,17 +125,17 @@ func TestRemoteAlphaESServiceTLSStatusWalksTheDocumentedStatusFolder(t *testing.
 import importlib.util,json,sys
 spec=importlib.util.spec_from_file_location("collector",sys.argv[1])
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
-opens=[];modes=[]
+opens=[];anchors=[];checked=[];modes=[];entries=[]
 def fake_open(path,flags,dir_fd=None):
-    opens.append(path);return 1000+len(opens)
+    opens.append(path);anchors.append(dir_fd);return 1000+len(opens)
 def fake_check(fd,exact_mode=None):
-    modes.append(exact_mode);return None
+    checked.append(fd);modes.append(exact_mode);return None
 m.os.open=fake_open
 m.os.close=lambda fd:None
 m.check_protected_dir=fake_check
-m.same_entry=lambda parent,name,info:None
+m.same_entry=lambda parent,name,info:entries.append("%d/%s"%(parent,name))
 fd=m.open_status_dir()
-print(json.dumps({"root":m.STATUS_ROOT,"opens":opens,"modes":modes,"fd":fd,
+print(json.dumps({"root":m.STATUS_ROOT,"opens":opens,"anchors":anchors,"checked":checked,"modes":modes,"entries":entries,"fd":fd,
                   "summaries":sorted(scope["canonical"] for scope in m.SCOPES.values())}))
 `
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -150,7 +150,10 @@ print(json.dumps({"root":m.STATUS_ROOT,"opens":opens,"modes":modes,"fd":fd,
 	var got struct {
 		Root      string   `json:"root"`
 		Opens     []string `json:"opens"`
+		Anchors   []*int   `json:"anchors"`
+		Checked   []int    `json:"checked"`
 		Modes     []*int   `json:"modes"`
+		Entries   []string `json:"entries"`
 		FD        int      `json:"fd"`
 		Summaries []string `json:"summaries"`
 	}
@@ -165,6 +168,25 @@ print(json.dumps({"root":m.STATUS_ROOT,"opens":opens,"modes":modes,"fd":fd,
 	}
 	if "/"+strings.Join(got.Opens[1:], "/") != got.Root || got.FD != 1000+len(got.Opens) {
 		t.Fatalf("status walk ends at %q (fd %d), want STATUS_ROOT %q (fd %d)", "/"+strings.Join(got.Opens[1:], "/"), got.FD, got.Root, 1000+len(got.Opens))
+	}
+	// Each folder is opened from the one just checked, never by path, and
+	// is checked to be the entry its parent names.
+	var anchors []string
+	for _, anchor := range got.Anchors {
+		if anchor == nil {
+			anchors = append(anchors, "none")
+		} else {
+			anchors = append(anchors, fmt.Sprint(*anchor))
+		}
+	}
+	if want := "none 1001 1002 1003 1004"; strings.Join(anchors, " ") != want {
+		t.Fatalf("status walk opens each folder from %q, want %q", strings.Join(anchors, " "), want)
+	}
+	if want := "[1001 1002 1003 1004 1005]"; fmt.Sprint(got.Checked) != want {
+		t.Fatalf("status walk checks folders %v, want %s", got.Checked, want)
+	}
+	if want := "1001/var 1002/lib 1003/execution-substrate-remote-alpha 1004/status"; strings.Join(got.Entries, " ") != want {
+		t.Fatalf("status walk confirms entries %q, want %q", strings.Join(got.Entries, " "), want)
 	}
 	var modes []string
 	for _, mode := range got.Modes {
