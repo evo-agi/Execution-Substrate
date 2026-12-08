@@ -259,8 +259,22 @@ func TestRepositoryFilesUsesGitWhenTheRootHasGitMetadata(t *testing.T) {
 // file name, Go package name or import alias carries a version; only a data
 // file name does, like
 // es/admission/internal/reliablesubmit/testdata/replay_header_v1.hex. The
-// folder, code file and Go name checks share this one matcher.
+// folder, code file and Go name checks share this one matcher, through
+// carriesVersion.
 var versionedName = regexp.MustCompile(`(?i)v[0-9]|ver(sion)?[-_.]?[0-9]|[0-9]\.[0-9]`)
+
+// notAVersion matches words that look like a version to versionedName but
+// name something else: IPv4 and IPv6, which the repository's firewall code
+// and tests name.
+var notAVersion = regexp.MustCompile(`(?i)ipv[46]`)
+
+// carriesVersion reports whether name carries a version once the words of
+// notAVersion are set aside. Each is replaced by "_", so the text on its two
+// sides is not joined into a new match, and a version beside it still counts
+// (ipv6_v2).
+func carriesVersion(name string) bool {
+	return versionedName.MatchString(notAVersion.ReplaceAllString(name, "_"))
+}
 
 // versionedFolders returns, sorted, every folder in files whose name carries
 // a version. Only folders count here; versionedCodeFiles checks file names.
@@ -271,7 +285,7 @@ func versionedFolders(files []string) []string {
 		segments := strings.Split(file, "/")
 		for i := range segments[:len(segments)-1] {
 			folder := strings.Join(segments[:i+1], "/")
-			if !seen[folder] && versionedName.MatchString(segments[i]) {
+			if !seen[folder] && carriesVersion(segments[i]) {
 				seen[folder] = true
 				folders = append(folders, folder)
 			}
@@ -327,11 +341,29 @@ func TestCheckFolderNamesFailsOnEachProblem(t *testing.T) {
 // isCodeFile reports whether a file name is code rather than data: Go, shell
 // or Python by extension, a Dockerfile, or a name with no extension (the
 // repository's extensionless files are executable scripts, such as
-// .examples/*/entrypoint, and Dockerfiles). Data files (fixtures, schemas,
+// .examples/*/entrypoint, and Dockerfiles). A last extension that is itself a
+// version or a number (entrypoint.v2, tool.2.0, run.sh.v1) says nothing about
+// the kind of file, so it is set aside first. Data files (fixtures, schemas,
 // wire samples) may carry a version in their names; code files may not.
 func isCodeFile(name string) bool {
+	for ext := path.Ext(name); ext != "" && (carriesVersion(ext) || isNumber(ext[1:])); ext = path.Ext(name) {
+		name = strings.TrimSuffix(name, ext)
+	}
 	return path.Ext(name) == "" || strings.HasPrefix(name, "Dockerfile") ||
 		strings.HasSuffix(name, ".go") || strings.HasSuffix(name, ".sh") || strings.HasSuffix(name, ".py")
+}
+
+// isNumber reports whether s is one or more ASCII digits.
+func isNumber(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // isTestData reports whether a file lies under a testdata folder. Every file
@@ -353,7 +385,7 @@ func versionedCodeFiles(files []string) []string {
 	var versioned []string
 	for _, file := range files {
 		name := path.Base(file)
-		if isCodeFile(name) && !isTestData(file) && versionedName.MatchString(name) {
+		if isCodeFile(name) && !isTestData(file) && carriesVersion(name) {
 			versioned = append(versioned, file)
 		}
 	}
@@ -423,6 +455,18 @@ func TestVersionedCodeFilesFindsEveryShape(t *testing.T) {
 		"x/testdata/inner/run_v2.sh",
 		"x/notestdata/probe_v1.go",
 		"x/testdata_v1.go",
+		"x/TestData/probe_v1.go",
+		"x/testdata_old/probe_v1.go",
+		".examples/x/entrypoint.v2",
+		"scripts/tool.2.0",
+		"x/run.sh.v1",
+		"scripts/firewall_ipv6_v2_test.go",
+		"scripts/firewall_ipv6_test.go",
+		"scripts/IPv4_rules.sh",
+		"x/lib.so.1",
+		"x/schema.v2.json",
+		"es/x/Dockerfile_v2.dev",
+		"x/ipv2_probe.go",
 		"internal/contracts/evidence/v1/claims.go",
 		"x/versions.go",
 		".examples/x/entrypoint",
@@ -430,15 +474,23 @@ func TestVersionedCodeFilesFindsEveryShape(t *testing.T) {
 		"top_test.go",
 	}), "\n")
 	want := strings.Join([]string{
+		".examples/x/entrypoint.v2",
 		".examples/x/entrypoint_v2",
 		"es/admission/claims_schema_v2_test.go",
 		"es/x/Dockerfile.v2",
+		"es/x/Dockerfile_v2.dev",
 		"internal/contracts/runtimeconfig/workload_zone_vault_v1.go",
+		"scripts/firewall_ipv6_v2_test.go",
 		"scripts/internal/tool_version2.py",
 		"scripts/run_V3.sh",
+		"scripts/tool.2.0",
 		"top_v1_test.go",
+		"x/TestData/probe_v1.go",
 		"x/go1.26_probe.go",
+		"x/ipv2_probe.go",
 		"x/notestdata/probe_v1.go",
+		"x/run.sh.v1",
+		"x/testdata_old/probe_v1.go",
 		"x/testdata_v1.go",
 		"x/v2",
 	}, "\n")
@@ -468,6 +520,9 @@ func TestVersionedFoldersFindsEveryShape(t *testing.T) {
 		"x/version0/a.json",
 		"x/0.1/a.json",
 		"x/go1.26/a.json",
+		"x/ipv6/a.go",
+		"x/IPv4/a.go",
+		"x/ipv6v2/a.go",
 	}
 	got := strings.Join(versionedFolders(files), "\n")
 	want := strings.Join([]string{
@@ -483,6 +538,7 @@ func TestVersionedFoldersFindsEveryShape(t *testing.T) {
 		"x/Version.4",
 		"x/claims_ver2",
 		"x/go1.26",
+		"x/ipv6v2",
 		"x/ver_1",
 		"x/version0",
 	}, "\n")
@@ -515,11 +571,11 @@ func versionedGoNames(files []string, read func(string) ([]byte, error)) ([]stri
 			return nil, fmt.Errorf("parse %s for the Go package name check: %v", file, err)
 		}
 		checked++
-		if versionedName.MatchString(syntax.Name.Name) {
+		if carriesVersion(syntax.Name.Name) {
 			versioned = append(versioned, file+": package "+syntax.Name.Name)
 		}
 		for _, spec := range syntax.Imports {
-			if spec.Name != nil && versionedName.MatchString(spec.Name.Name) {
+			if spec.Name != nil && carriesVersion(spec.Name.Name) {
 				versioned = append(versioned, file+": import alias "+spec.Name.Name)
 			}
 		}
@@ -573,7 +629,10 @@ func TestVersionedGoNamesFindsEveryShape(t *testing.T) {
 		"x/versions.go":         "package versions\n\nimport rand \"math/rand/v2\"\n",
 		"x/evidence.go":         "package evidence\n\nimport runtimeconfig \"execution-substrate/internal/contracts/runtimeconfig\"\n",
 		"x/testdata/fixture.go": "package fixturev1\n",
-		"x/dotted.go":           "package x\n\nimport ver_3 \"execution-substrate/x\"\n",
+		"x/dotted.go":           "package x\n\nimport (\n\tver_3 \"execution-substrate/x\"\n\t\"fmt\"\n)\n",
+		"x/ipv6.go":             "package ipv6\n\nimport ipv4 \"golang.org/x/net/ipv4\"\n",
+		"x/ip.go":               "package ip\n\nimport ipv6v2 \"x\"\n",
+		"x/TestData/f.go":       "package fixturev2\n",
 		"x/testdata/inner/c.go": "package c\n\nimport schemav1 \"x\"\n",
 	}
 	files := []string{"x/notes_v1.json", "x/run_v2.sh"}
@@ -588,8 +647,10 @@ func TestVersionedGoNamesFindsEveryShape(t *testing.T) {
 		"es/x/aliases.go: import alias runtimeconfigv1",
 		"internal/contracts/evidencev1/record.go: package evidencev1",
 		"top.go: package schema_V2",
+		"x/TestData/f.go: package fixturev2",
 		"x/dotted.go: import alias ver_3",
 		"x/external_test.go: import alias ev2",
+		"x/ip.go: import alias ipv6v2",
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("versioned Go names:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
