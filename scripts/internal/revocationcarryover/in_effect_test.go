@@ -153,26 +153,30 @@ func TestIsNotInEffectWhenEGSOrESChangesWhileItRuns(t *testing.T) {
 	// it, so the list read must be the one of the EGS both reads saw: the old
 	// one, which does not serve the digests. With the second read before EGS
 	// is asked, the command would read the new EGS's list and exit 0.
-	t.Run("EGS restarts after the second read", func(t *testing.T) {
-		f := newFixture(t)
-		f.revoke()
-		f.keepEGSPort()
-		f.writeRevoked(carriedOverRevocations...)
-		waitPaused, resume := f.pauseAfter(esUnit, 2)
-		code, out, errOut := f.runWhilePaused(waitPaused, func() {
-			f.restartEGS()
-			resume()
+	// Check 06 of PR #99, F06-1: each unit's second read must come after EGS
+	// has answered, so the restart is made after the second read of either.
+	for _, unit := range []string{egsUnit, esUnit} {
+		t.Run("EGS restarts after the second read of "+unit, func(t *testing.T) {
+			f := newFixture(t)
+			f.revoke()
+			f.keepEGSPort()
+			f.writeRevoked(carriedOverRevocations...)
+			waitPaused, resume := f.pauseAfter(unit, 2)
+			code, out, errOut := f.runWhilePaused(waitPaused, func() {
+				f.restartEGS()
+				resume()
+			})
+			if code != 1 || errOut != "" {
+				t.Fatalf("EGS restarted after the second read of %s: exit %d, stderr %q, want 1:\n%s", unit, code, errOut, out)
+			}
+			if got := linesWithPrefix(out, "not served: "); len(got) != 4 {
+				t.Fatalf("want the four digests not served (the EGS both reads saw answered), got %q:\n%s", got, out)
+			}
+			if got := linesWithPrefix(out, "not in effect: "); len(got) != 0 {
+				t.Fatalf("the restart came after the second read, so no read saw it, got %q", got)
+			}
 		})
-		if code != 1 || errOut != "" {
-			t.Fatalf("EGS restarted after the second read: exit %d, stderr %q, want 1:\n%s", code, errOut, out)
-		}
-		if got := linesWithPrefix(out, "not served: "); len(got) != 4 {
-			t.Fatalf("want the four digests not served (the EGS both reads saw answered), got %q:\n%s", got, out)
-		}
-		if got := linesWithPrefix(out, "not in effect: "); len(got) != 0 {
-			t.Fatalf("the restart came after the second read, so no read saw it, got %q", got)
-		}
-	})
+	}
 
 	t.Run("ES stops", func(t *testing.T) {
 		f := newFixture(t)
