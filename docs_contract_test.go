@@ -4229,7 +4229,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("glob reliable-submit package files: %v", err)
 	}
-	if got, want := len(reliableSubmitFiles), 39; got != want {
+	if got, want := len(reliableSubmitFiles), 40; got != want {
 		t.Fatalf("reliable-submit package inventory has %d files: %v", got, reliableSubmitFiles)
 	}
 	assertContainsAll(t, "reliable-submit package current file set", strings.Join(reliableSubmitFiles, " "),
@@ -4256,6 +4256,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"es/admission/internal/reliablesubmit/sqlite_physical_test.go",
 		"es/admission/internal/reliablesubmit/replay_custody_file.go",
 		"es/admission/internal/reliablesubmit/replay_custody_file_test.go",
+		"es/admission/internal/reliablesubmit/replay_object_folder_guard_test.go",
 		"es/admission/internal/reliablesubmit/replay_custody_format.go",
 		"es/admission/internal/reliablesubmit/replay_custody_format_test.go",
 		"es/admission/internal/reliablesubmit/replay_custody_structure.go",
@@ -9917,12 +9918,19 @@ func TestRemoteAlphaProtectedEvidencePathsV1Contract(t *testing.T) {
 	artifact := compactText(mustRead(t, ".docs/system_overview/artifact_hygiene.md"))
 	for label, value := range map[string]string{"route rules": routeRules, "Remote Alpha": remote, "artifact hygiene": artifact} {
 		assertContainsAll(t, label+" protected status acceptance", value,
-			"/var/lib/execution-substrate-remote-alpha/v1/status",
+			"/var/lib/execution-substrate-remote-alpha/status",
 			"es-service-tls-status-summary.json", "es-governance-tls-status-summary.json",
 			".es-service-tls-status.lock", ".es-governance-tls-status.lock",
 			"root:root", "0755", "0644", "0600", "single-link",
 			"finalized", "generation", "legacy", "no", "private-backups")
+		assertContainsNone(t, label+" old protected status folder", value,
+			"/var/lib/execution-substrate-remote-alpha/v1")
 	}
+	assertContainsAll(t, "route rules protected status folders", routeRules,
+		"Pre-existing `/var/lib/execution-substrate-remote-alpha` and its `status` child must each be real root:root `0755` directories")
+	assertContainsAll(t, "Remote Alpha protected status folders", remote,
+		"under `/var/lib/execution-substrate-remote-alpha/status`. Every component from `/var` down must be verified",
+		"The two protected directories under `/var/lib` are exact `0755`.")
 	assertContainsAll(t, "remote final publication", remote,
 		"stage cleanup", "child", "before", "replacement",
 		"without required", "reader", "scope", "route",

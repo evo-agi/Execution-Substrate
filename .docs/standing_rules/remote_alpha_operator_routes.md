@@ -985,14 +985,14 @@ values, never raw aliases or host `realpath`.
 
 The protected status contract is
 `execution-substrate.remote-alpha.es-tls-status-evidence/v1`. Pre-existing
-`/var/lib/execution-substrate-remote-alpha`, its `v1` child, and `v1/status`
+`/var/lib/execution-substrate-remote-alpha` and its `status` child
 must each be real root:root `0755` directories with no symlink, unsafe access,
 or unresolved ACL/equivalent state. The collector never creates a missing
 protected directory; host preparation is separate. It publishes only:
 
-- `/var/lib/execution-substrate-remote-alpha/v1/status/es-service-tls-status-summary.json`
+- `/var/lib/execution-substrate-remote-alpha/status/es-service-tls-status-summary.json`
   with `execution-substrate.remote-alpha.es-service-tls-status-summary.v1`;
-- `/var/lib/execution-substrate-remote-alpha/v1/status/es-governance-tls-status-summary.json`
+- `/var/lib/execution-substrate-remote-alpha/status/es-governance-tls-status-summary.json`
   with `execution-substrate.remote-alpha.es-governance-tls-status-summary.v1`.
 
 Existing targets must be root:root `0644`, regular, single-link, no-follow,
