@@ -20,7 +20,7 @@ import (
 	"unicode"
 
 	arscontract "execution-substrate/ars/contract"
-	evidencev1 "execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/evidence"
 )
 
 func TestAdmissionVerifiesSignedEvidenceEnvelopeAndPackageIdentity(t *testing.T) {
@@ -71,14 +71,14 @@ func TestAdmissionUsesOnlyNarrowExecutionClaimsFromEvidence(t *testing.T) {
 		"ALLOWED_MODE": "test",
 	}
 
-	evidence := signedAdmissionEvidence(t, fixture, func(record *evidencev1.ArtifactEvidence) {
+	artifactEvidence := signedAdmissionEvidence(t, fixture, func(record *evidence.ArtifactEvidence) {
 		record.Claims.Admission.Execution.Runtime.EnvironmentVariables = []string{"ALLOWED_MODE"}
 		record.Claims.Admission.Execution.Runtime.RequiredCapabilities = []string{"needs-special-device"}
 		record.Claims.Admission.Execution.Workload.TargetPlatform = "docker"
 		record.Claims.Admission.Execution.Access.NetworkAccess = false
 	})
 
-	artifact, err := service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, evidence))
+	artifact, err := service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, artifactEvidence))
 	if err != nil {
 		t.Fatalf("expected narrow execution claims to prepare, got %+v", err)
 	}
@@ -98,7 +98,7 @@ func TestAdmissionUsesOnlyNarrowExecutionClaimsFromEvidence(t *testing.T) {
 	request.Invocation.Env = map[string]string{
 		"UNDECLARED_MODE": "test",
 	}
-	_, err = service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, evidence))
+	_, err = service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, artifactEvidence))
 	if err == nil || err.Code != codeInvalidRequest || !strings.Contains(err.Message, "environment key is not allowed") {
 		t.Fatalf("expected evidence runtime env allowlist to guard request env, got %+v", err)
 	}
@@ -116,14 +116,14 @@ func TestAdmissionTreatsPublicationAsSignedButNotESGrammar(t *testing.T) {
 
 	// Every publication claim but the publisher principal leaves the
 	// prepared artifact as it was.
-	variedPublication := signedAdmissionEvidence(t, fixture, func(record *evidencev1.ArtifactEvidence) {
-		record.Claims.Package.Publication = evidencev1.Publication{
+	variedPublication := signedAdmissionEvidence(t, fixture, func(record *evidence.ArtifactEvidence) {
+		record.Claims.Package.Publication = evidence.Publication{
 			BuilderService: "alternate-ags-builder",
-			Invoker: evidencev1.Invoker{
+			Invoker: evidence.Invoker{
 				Service:   "service/other-publisher",
 				Principal: record.Claims.Package.Publication.Invoker.Principal,
 			},
-			PolicyDecisions: []evidencev1.PolicyDecision{
+			PolicyDecisions: []evidence.PolicyDecision{
 				{Rule: "z-publication-owned", Result: "recorded"},
 				{Rule: "a-publication-owned", Result: "recorded"},
 			},
@@ -730,11 +730,11 @@ func TestPublicationAllowRuleJudgesTheCodeNotTheLine(t *testing.T) {
 		"\tSignature   string          `json:\"signature\"`\n" +
 		"\tPublication json.RawMessage `json:\"publication,omitempty\"`\n" +
 		"}\n"
-	const grants = "package admission\n\nimport evidencev1 \"execution-substrate/internal/contracts/evidence\"\n\n" +
+	const grants = "package admission\n\nimport \"execution-substrate/internal/contracts/evidence\"\n\n" +
 		"type workloadGrantEvidenceFacts struct {\n\tpublisherPrincipal string\n\tsignerKeyID        string\n}\n\n" +
-		"func workloadGrantEvidenceFactsFrom(evidence evidencev1.ArtifactEvidence) workloadGrantEvidenceFacts {\n" +
-		"\treturn workloadGrantEvidenceFacts{\n\t\tpublisherPrincipal: evidence.Claims.Package.Publication.Invoker.Principal,\n" +
-		"\t\tsignerKeyID:        evidence.Seal.KeyID,\n\t}\n}\n\n" +
+		"func workloadGrantEvidenceFactsFrom(artifactEvidence evidence.ArtifactEvidence) workloadGrantEvidenceFacts {\n" +
+		"\treturn workloadGrantEvidenceFacts{\n\t\tpublisherPrincipal: artifactEvidence.Claims.Package.Publication.Invoker.Principal,\n" +
+		"\t\tsignerKeyID:        artifactEvidence.Seal.KeyID,\n\t}\n}\n\n" +
 		"func zzKey(f workloadGrantEvidenceFacts) string { return f.publisherPrincipal }\n"
 	for name, test := range map[string]struct{ file, source string }{
 		"the policy seam type and its constructors":   {"policy.go", policy},
@@ -795,21 +795,21 @@ func TestPublicationAllowRuleJudgesTheCodeNotTheLine(t *testing.T) {
 		"the workload grant publisher read as a method": {"workload_grants.go", strings.Replace(grants,
 			"func workloadGrantEvidenceFactsFrom(", "func (workloadGrantEvidenceFacts) workloadGrantEvidenceFactsFrom(", 1), "12:Invoker"},
 		"the workload grant read function with another parameter type": {"workload_grants.go", strings.Replace(grants,
-			"(evidence evidencev1.ArtifactEvidence)", "(evidence evidencev1.Claims)", 1), "12:Publication"},
+			"(artifactEvidence evidence.ArtifactEvidence)", "(artifactEvidence evidence.Claims)", 1), "12:Publication"},
 		"another publication claim in the read function": {"workload_grants.go", grants +
-			"\nfunc zz(evidence evidencev1.ArtifactEvidence) string { return evidence.Claims.Package.Publication.Invoker.Service }\n", "19:Publication"},
+			"\nfunc zz(artifactEvidence evidence.ArtifactEvidence) string { return artifactEvidence.Claims.Package.Publication.Invoker.Service }\n", "19:Publication"},
 		"the invoker service in the read function": {"workload_grants.go", strings.Replace(grants,
 			"Publication.Invoker.Principal", "Publication.Invoker.Service", 1), "12:Invoker"},
 		"the builder service in the read function": {"workload_grants.go", strings.Replace(grants,
-			"evidence.Seal.KeyID", "evidence.Claims.Package.Publication.BuilderService", 1), "13:Publication"},
+			"artifactEvidence.Seal.KeyID", "artifactEvidence.Claims.Package.Publication.BuilderService", 1), "13:Publication"},
 		"the read rooted at a value other than the parameter": {"workload_grants.go", strings.Replace(grants,
-			"evidence.Claims.Package.Publication.Invoker.Principal", "zzOther.Claims.Package.Publication.Invoker.Principal", 1), "12:Publication"},
+			"artifactEvidence.Claims.Package.Publication.Invoker.Principal", "zzOther.Claims.Package.Publication.Invoker.Principal", 1), "12:Publication"},
 		"the read rooted at a closure local that shadows the parameter": {"workload_grants.go", strings.Replace(grants,
 			"\treturn workloadGrantEvidenceFacts{\n",
-			"\tfunc() { evidence := zzOther; _ = evidence.Claims.Package.Publication.Invoker.Principal }()\n\treturn workloadGrantEvidenceFacts{\n", 1), "11:Publication"},
+			"\tfunc() { artifactEvidence := zzOther; _ = artifactEvidence.Claims.Package.Publication.Invoker.Principal }()\n\treturn workloadGrantEvidenceFacts{\n", 1), "11:Publication"},
 		"the read rooted at a closure parameter of the same name and type": {"workload_grants.go", strings.Replace(grants,
 			"\treturn workloadGrantEvidenceFacts{\n",
-			"\t_ = func(evidence evidencev1.ArtifactEvidence) string { return evidence.Claims.Package.Publication.Invoker.Principal }(zzOther)\n\treturn workloadGrantEvidenceFacts{\n", 1), "11:Invoker"},
+			"\t_ = func(artifactEvidence evidence.ArtifactEvidence) string { return artifactEvidence.Claims.Package.Publication.Invoker.Principal }(zzOther)\n\treturn workloadGrantEvidenceFacts{\n", 1), "11:Invoker"},
 		"a publisher field in another struct": {"workload_grants.go", grants +
 			"\ntype PrepareView struct {\n\tpublisherPrincipal string\n}\n", "20:publisher"},
 		"a publisher field in a function-local struct of the facts type's name": {"workload_grants.go", grants +
@@ -908,31 +908,31 @@ func TestControlPlaneNormalShellProfileStillResolves(t *testing.T) {
 	}
 }
 
-func signedAdmissionEvidence(t *testing.T, fixture preparedArtifactFixture, mutate func(*evidencev1.ArtifactEvidence)) evidencev1.ArtifactEvidence {
+func signedAdmissionEvidence(t *testing.T, fixture preparedArtifactFixture, mutate func(*evidence.ArtifactEvidence)) evidence.ArtifactEvidence {
 	t.Helper()
 
 	record := fixture.evidence
 	mutate(&record)
-	record.Seal = evidencev1.Seal{}
+	record.Seal = evidence.Seal{}
 	canonical, err := record.CanonicalBytes()
 	if err != nil {
 		t.Fatalf("canonicalize mutated evidence: %v", err)
 	}
-	record.Seal = evidencev1.NewSeal(canonical, fixture.keyID, "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(fixture.privateKey, canonical)))
+	record.Seal = evidence.NewSeal(canonical, fixture.keyID, "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(fixture.privateKey, canonical)))
 	return record
 }
 
-func discoveredArtifactWithEvidence(t *testing.T, discovery arscontract.ArtifactDiscovery, evidence evidencev1.ArtifactEvidence) discoveredArtifact {
+func discoveredArtifactWithEvidence(t *testing.T, discovery arscontract.ArtifactDiscovery, artifactEvidence evidence.ArtifactEvidence) discoveredArtifact {
 	t.Helper()
 
-	evidenceBytes, err := json.Marshal(evidence)
+	evidenceBytes, err := json.Marshal(artifactEvidence)
 	if err != nil {
 		t.Fatalf("marshal evidence: %v", err)
 	}
 	discovery.Evidence.Digest = digestBytes(evidenceBytes)
 	return discoveredArtifact{
 		discovery: discovery,
-		evidence:  evidence,
+		evidence:  artifactEvidence,
 	}
 }
 
@@ -1484,7 +1484,7 @@ const (
 // as the selectors of the one read
 // <parameter>.Claims.Package.Publication.Invoker.Principal in the top-level
 // function workloadGrantEvidenceFactsFrom, whose only parameter is the
-// verified evidencev1.ArtifactEvidence. The root of the read is compared by
+// verified evidence.ArtifactEvidence. The root of the read is compared by
 // object, so a local or a closure parameter of the same name is another
 // value and is refused.
 func workloadGrantPublisherRead(occurrence publicationSourceOccurrence) bool {
@@ -1500,7 +1500,7 @@ func workloadGrantPublisherRead(occurrence publicationSourceOccurrence) bool {
 	}
 	parameter := function.Type.Params.List[0]
 	if typeName, ok := parameter.Type.(*ast.SelectorExpr); !ok || typeName.Sel.Name != "ArtifactEvidence" ||
-		!isIdentNamed(typeName.X, "evidencev1") {
+		!isIdentNamed(typeName.X, "evidence") {
 		return false
 	}
 	allowed := false

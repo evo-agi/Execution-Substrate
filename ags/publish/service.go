@@ -23,7 +23,7 @@ import (
 	"execution-substrate/ags/config"
 	"execution-substrate/ags/sign"
 	arscontract "execution-substrate/ars/contract"
-	evidencev1 "execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/observability"
 )
 
@@ -95,7 +95,7 @@ func (s *Service) Publish(ctx context.Context, caller CallerIdentity, req Publis
 	}
 
 	payloadDigest := digestBytes(validation.payloadBytes)
-	identity, err := evidencev1.NewArtifactIdentity(
+	identity, err := evidence.NewArtifactIdentity(
 		payloadDigest,
 		strings.TrimSpace(req.Artifact.ArtifactType),
 		strings.TrimSpace(req.Artifact.IntentDigest),
@@ -118,7 +118,7 @@ func (s *Service) Publish(ctx context.Context, caller CallerIdentity, req Publis
 		OutputID:             strings.TrimSpace(req.Admission.Derivation.OutputID),
 	}
 
-	evidence, err := s.buildArtifactEvidence(identity, manifest, metadata, req, validation.invoker)
+	artifactEvidence, err := s.buildArtifactEvidence(identity, manifest, metadata, req, validation.invoker)
 	if err != nil {
 		return PublishResult{}, &Error{Status: http.StatusInternalServerError, Code: codePublishFailed, Message: err.Error()}
 	}
@@ -127,7 +127,7 @@ func (s *Service) Publish(ctx context.Context, caller CallerIdentity, req Publis
 	if err != nil {
 		return PublishResult{}, &Error{Status: http.StatusInternalServerError, Code: codePublishFailed, Message: "marshal manifest failed"}
 	}
-	evidenceBytes, err := json.Marshal(evidence)
+	evidenceBytes, err := json.Marshal(artifactEvidence)
 	if err != nil {
 		return PublishResult{}, &Error{Status: http.StatusInternalServerError, Code: codePublishFailed, Message: "marshal artifact evidence failed"}
 	}
@@ -234,20 +234,20 @@ func registrationError(artifactDigest string, err error) *Error {
 }
 
 func (s *Service) buildArtifactEvidence(
-	identity evidencev1.ArtifactIdentity,
+	identity evidence.ArtifactIdentity,
 	manifest Manifest,
 	metadata DerivationMetadata,
 	req PublishRequest,
 	invoker InvokerInfo,
-) (evidencev1.ArtifactEvidence, error) {
-	record := evidencev1.ArtifactEvidence{
-		Claims: evidencev1.Claims{
-			SchemaVersion: evidencev1.Version,
-			Package: evidencev1.PackageClaims{
+) (evidence.ArtifactEvidence, error) {
+	record := evidence.ArtifactEvidence{
+		Claims: evidence.Claims{
+			SchemaVersion: evidence.Version,
+			Package: evidence.PackageClaims{
 				Identity: identity,
-				Publication: evidencev1.Publication{
+				Publication: evidence.Publication{
 					BuilderService: builderServiceName,
-					Invoker: evidencev1.Invoker{
+					Invoker: evidence.Invoker{
 						Service:   invoker.Service,
 						Principal: invoker.Principal,
 					},
@@ -255,23 +255,23 @@ func (s *Service) buildArtifactEvidence(
 					BuildLogDigest:  strings.TrimSpace(req.Publication.BuildLogDigest),
 				},
 			},
-			Admission: evidencev1.AdmissionClaims{
-				Authorization: evidencev1.AuthorizationClaims{
-					Derivation: evidencev1.DerivationAuthorization{
+			Admission: evidence.AdmissionClaims{
+				Authorization: evidence.AuthorizationClaims{
+					Derivation: evidence.DerivationAuthorization{
 						DerivationSpecDigest: metadata.DerivationSpecDigest,
 						OutputID:             metadata.OutputID,
 					},
 				},
-				Execution: evidencev1.ExecutionClaims{
-					Runtime: evidencev1.ExecutionRuntime{
+				Execution: evidence.ExecutionClaims{
+					Runtime: evidence.ExecutionRuntime{
 						EnvironmentVariables: cloneStringsPreserveShape(manifest.RuntimeInterface.EnvironmentVariables),
 						RequiredCapabilities: cloneStringsPreserveShape(manifest.RuntimeInterface.RequiredCapabilities),
 						MountTargets:         cloneStringsPreserveShape(manifest.RuntimeInterface.MountTargets),
 					},
-					Workload: evidencev1.ExecutionWorkload{
+					Workload: evidence.ExecutionWorkload{
 						TargetPlatform: strings.TrimSpace(req.Admission.Workload.TargetPlatform),
 					},
-					Access: evidencev1.ExecutionAccess{
+					Access: evidence.ExecutionAccess{
 						NetworkAccess: req.Admission.Access.NetworkAccess,
 					},
 				},
@@ -281,13 +281,13 @@ func (s *Service) buildArtifactEvidence(
 
 	canonical, err := record.CanonicalBytes()
 	if err != nil {
-		return evidencev1.ArtifactEvidence{}, err
+		return evidence.ArtifactEvidence{}, err
 	}
 	signature, err := s.signer.SignDetached(canonical)
 	if err != nil {
-		return evidencev1.ArtifactEvidence{}, err
+		return evidence.ArtifactEvidence{}, err
 	}
-	record.Seal = evidencev1.NewSeal(canonical, s.signer.KeyID(), s.signer.Algorithm(), signature)
+	record.Seal = evidence.NewSeal(canonical, s.signer.KeyID(), s.signer.Algorithm(), signature)
 	return record, nil
 }
 
@@ -522,10 +522,10 @@ func cloneStringsPreserveShape(values []string) []string {
 	return append([]string{}, values...)
 }
 
-func toEvidencePolicyDecisions(decisions []PolicyDecision) []evidencev1.PolicyDecision {
-	normalized := make([]evidencev1.PolicyDecision, 0, len(decisions))
+func toEvidencePolicyDecisions(decisions []PolicyDecision) []evidence.PolicyDecision {
+	normalized := make([]evidence.PolicyDecision, 0, len(decisions))
 	for _, decision := range decisions {
-		normalized = append(normalized, evidencev1.PolicyDecision{
+		normalized = append(normalized, evidence.PolicyDecision{
 			Rule:   decision.Rule,
 			Result: decision.Result,
 		})

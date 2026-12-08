@@ -21,7 +21,7 @@ import (
 
 	"execution-substrate/es/admission/internal/admissionstate"
 	"execution-substrate/es/admission/internal/reliablesubmit"
-	evidencev1 "execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/evidence"
 )
 
 // Red-team regression tests for the PR #12 retained current-admission repair
@@ -685,11 +685,11 @@ func TestOperationalAdmissionChangedEvidenceNeverQualifies(t *testing.T) {
 	if reason := f.service.qualifyOperationalRetained(context.Background(), original, f.domain.realm); reason != reliablesubmit.OperationalReasonNone {
 		t.Fatalf("unchanged control did not qualify: reason=%d", reason)
 	}
-	var evidence evidencev1.ArtifactEvidence
-	if err := json.Unmarshal([]byte(record), &evidence); err != nil {
+	var artifactEvidence evidence.ArtifactEvidence
+	if err := json.Unmarshal([]byte(record), &artifactEvidence); err != nil {
 		t.Fatal(err)
 	}
-	signed, err := evidence.CanonicalBytes()
+	signed, err := artifactEvidence.CanonicalBytes()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -735,7 +735,7 @@ func TestOperationalAdmissionChangedEvidenceNeverQualifies(t *testing.T) {
 		if string(changed) == record || !qualifies(string(changed)) {
 			continue
 		}
-		var accepted evidencev1.ArtifactEvidence
+		var accepted evidence.ArtifactEvidence
 		if err := json.Unmarshal(changed, &accepted); err != nil {
 			t.Fatalf("qualified record does not decode: %v", err)
 		}
@@ -747,8 +747,8 @@ func TestOperationalAdmissionChangedEvidenceNeverQualifies(t *testing.T) {
 	if !qualifies(record) {
 		t.Fatal("control after the mutations: the unchanged record no longer qualifies")
 	}
-	reencode := func(change func(*evidencev1.ArtifactEvidence)) string {
-		changed := evidence
+	reencode := func(change func(*evidence.ArtifactEvidence)) string {
+		changed := artifactEvidence
 		change(&changed)
 		encoded, err := json.Marshal(changed)
 		if err != nil {
@@ -757,23 +757,23 @@ func TestOperationalAdmissionChangedEvidenceNeverQualifies(t *testing.T) {
 		return string(encoded)
 	}
 	// Signed-content changes.
-	refuse("network access raised", reencode(func(e *evidencev1.ArtifactEvidence) { e.Claims.Admission.Execution.Access.NetworkAccess = true }))
-	refuse("artifact type changed", reencode(func(e *evidencev1.ArtifactEvidence) { e.Claims.Package.Identity.ArtifactType = "container-image" }))
-	refuse("capability added", reencode(func(e *evidencev1.ArtifactEvidence) {
+	refuse("network access raised", reencode(func(e *evidence.ArtifactEvidence) { e.Claims.Admission.Execution.Access.NetworkAccess = true }))
+	refuse("artifact type changed", reencode(func(e *evidence.ArtifactEvidence) { e.Claims.Package.Identity.ArtifactType = "container-image" }))
+	refuse("capability added", reencode(func(e *evidence.ArtifactEvidence) {
 		e.Claims.Admission.Execution.Runtime.RequiredCapabilities = []string{"CAP_SYS_ADMIN"}
 	}))
-	refuse("environment key added", reencode(func(e *evidencev1.ArtifactEvidence) {
+	refuse("environment key added", reencode(func(e *evidence.ArtifactEvidence) {
 		runtime := &e.Claims.Admission.Execution.Runtime
 		runtime.EnvironmentVariables = append(append([]string(nil), runtime.EnvironmentVariables...), "RED_TEAM_EXTRA")
 	}))
-	refuse("output id changed", reencode(func(e *evidencev1.ArtifactEvidence) { e.Claims.Admission.Authorization.Derivation.OutputID += "x" }))
+	refuse("output id changed", reencode(func(e *evidence.ArtifactEvidence) { e.Claims.Admission.Authorization.Derivation.OutputID += "x" }))
 	// A sibling artifact with the same payload, validly signed by the same
 	// trusted signer and not itself revoked, must not stand in for the
 	// retained artifact.
 	verifier := operationalInstalledView(f.service).Verifier()
-	sibling := evidence
-	identity, err := evidencev1.NewArtifactIdentity(evidence.Claims.Package.Identity.PayloadDigest,
-		evidence.Claims.Package.Identity.ArtifactType, "sha256:"+strings.Repeat("5", 64), evidence.Claims.Package.Identity.PublisherPrincipal)
+	sibling := artifactEvidence
+	identity, err := evidence.NewArtifactIdentity(artifactEvidence.Claims.Package.Identity.PayloadDigest,
+		artifactEvidence.Claims.Package.Identity.ArtifactType, "sha256:"+strings.Repeat("5", 64), artifactEvidence.Claims.Package.Identity.PublisherPrincipal)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -782,10 +782,10 @@ func TestOperationalAdmissionChangedEvidenceNeverQualifies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sibling.Seal = evidencev1.NewSeal(siblingCanonical, verifier.KeyID, verifier.Algorithm,
+	sibling.Seal = evidence.NewSeal(siblingCanonical, verifier.KeyID, verifier.Algorithm,
 		base64.StdEncoding.EncodeToString(ed25519.Sign(ed25519.PrivateKey(f.signerPrivateKey), siblingCanonical)))
-	if err := evidencev1.Verify(sibling, verifier.KeyID, verifier.Algorithm, verifier.PublicKey); err != nil ||
-		sibling.Claims.Package.Identity.ArtifactDigest == evidence.Claims.Package.Identity.ArtifactDigest {
+	if err := evidence.Verify(sibling, verifier.KeyID, verifier.Algorithm, verifier.PublicKey); err != nil ||
+		sibling.Claims.Package.Identity.ArtifactDigest == artifactEvidence.Claims.Package.Identity.ArtifactDigest {
 		t.Fatalf("sibling artifact precondition: %v", err)
 	}
 	siblingRecord, err := json.Marshal(sibling)
@@ -795,9 +795,9 @@ func TestOperationalAdmissionChangedEvidenceNeverQualifies(t *testing.T) {
 	refuse("validly signed sibling artifact", string(siblingRecord))
 	// The seal key id is unsigned; a padded spelling passes the trimmed
 	// signature check and must then fail exact trust-list membership.
-	refuse("seal key id trailing space", reencode(func(e *evidencev1.ArtifactEvidence) { e.Seal.KeyID += " " }))
-	refuse("seal key id leading space", reencode(func(e *evidencev1.ArtifactEvidence) { e.Seal.KeyID = " " + e.Seal.KeyID }))
-	refuse("seal key id no-break space", reencode(func(e *evidencev1.ArtifactEvidence) { e.Seal.KeyID += "\u00a0" }))
+	refuse("seal key id trailing space", reencode(func(e *evidence.ArtifactEvidence) { e.Seal.KeyID += " " }))
+	refuse("seal key id leading space", reencode(func(e *evidence.ArtifactEvidence) { e.Seal.KeyID = " " + e.Seal.KeyID }))
+	refuse("seal key id no-break space", reencode(func(e *evidence.ArtifactEvidence) { e.Seal.KeyID += "\u00a0" }))
 	// Noncanonical spellings of the same record.
 	refuse("leading whitespace", " "+record)
 	refuse("trailing newline", record+"\n")
@@ -815,12 +815,12 @@ func FuzzDecodeOperationalEvidence(f *testing.F) {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, record string) {
-		evidence, err := decodeOperationalEvidence(record)
+		artifactEvidence, err := decodeOperationalEvidence(record)
 		if err != nil {
 			return
 		}
-		encoded, marshalErr := json.Marshal(evidence)
-		if marshalErr != nil || string(encoded) != record || len(record) > maxOperationalEvidenceBytes || evidence.Validate() != nil {
+		encoded, marshalErr := json.Marshal(artifactEvidence)
+		if marshalErr != nil || string(encoded) != record || len(record) > maxOperationalEvidenceBytes || artifactEvidence.Validate() != nil {
 			t.Fatalf("accepted evidence is not the exact bounded valid canonical record: %q", record)
 		}
 	})

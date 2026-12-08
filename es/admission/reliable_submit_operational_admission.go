@@ -14,7 +14,7 @@ import (
 
 	"execution-substrate/es/admission/internal/admissionstate"
 	"execution-substrate/es/admission/internal/reliablesubmit"
-	evidencev1 "execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/evidence"
 )
 
 // The evidence cap is the store's: custody and admission refuse the same size.
@@ -335,25 +335,25 @@ func (s *Service) currentOperationalAdmission(realm operationalRealm) (admission
 	return s.operational.Current(s, realm.installation, realm.epoch)
 }
 
-func decodeOperationalEvidence(record string) (evidencev1.ArtifactEvidence, error) {
-	var evidence evidencev1.ArtifactEvidence
+func decodeOperationalEvidence(record string) (evidence.ArtifactEvidence, error) {
+	var artifactEvidence evidence.ArtifactEvidence
 	if len(record) == 0 || len(record) > maxOperationalEvidenceBytes || !utf8.ValidString(record) {
-		return evidence, errPrivateReplayUnavailable
+		return artifactEvidence, errPrivateReplayUnavailable
 	}
 	decoder := json.NewDecoder(strings.NewReader(record))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&evidence); err != nil {
-		return evidencev1.ArtifactEvidence{}, errPrivateReplayUnavailable
+	if err := decoder.Decode(&artifactEvidence); err != nil {
+		return evidence.ArtifactEvidence{}, errPrivateReplayUnavailable
 	}
 	var extra any
 	if err := decoder.Decode(&extra); err != io.EOF {
-		return evidencev1.ArtifactEvidence{}, errPrivateReplayUnavailable
+		return evidence.ArtifactEvidence{}, errPrivateReplayUnavailable
 	}
-	encoded, err := json.Marshal(evidence)
-	if err != nil || !bytes.Equal(encoded, []byte(record)) || evidence.Validate() != nil {
-		return evidencev1.ArtifactEvidence{}, errPrivateReplayUnavailable
+	encoded, err := json.Marshal(artifactEvidence)
+	if err != nil || !bytes.Equal(encoded, []byte(record)) || artifactEvidence.Validate() != nil {
+		return evidence.ArtifactEvidence{}, errPrivateReplayUnavailable
 	}
-	return evidence, nil
+	return artifactEvidence, nil
 }
 
 func operationalRequestFromIntent(intent privateReplayOriginalIntent) PrepareRequest {
@@ -371,12 +371,12 @@ func operationalRequestFromIntent(intent privateReplayOriginalIntent) PrepareReq
 	return request
 }
 
-func operationalEvidenceMatchesOriginal(evidence evidencev1.ArtifactEvidence, original verifiedOperationalOriginal,
+func operationalEvidenceMatchesOriginal(artifactEvidence evidence.ArtifactEvidence, original verifiedOperationalOriginal,
 	realm operationalRealm) bool {
 	delivery, resolved := original.delivery, original.resolved
 	plan := resolved.plan
-	identity := evidence.Claims.Package.Identity
-	claims := evidence.Claims.Admission
+	identity := artifactEvidence.Claims.Package.Identity
+	claims := artifactEvidence.Claims.Admission
 	if identity.ArtifactDigest != plan.artifactDigest ||
 		identity.ArtifactDigest != delivery.originalIntent.artifactDigest ||
 		identity.PayloadDigest != plan.payloadDigest ||
@@ -391,7 +391,7 @@ func operationalEvidenceMatchesOriginal(evidence evidencev1.ArtifactEvidence, or
 		!validateOperationalPlan(delivery, resolved, realm) {
 		return false
 	}
-	return validateInvocationAgainstManifest(delivery.request.Invocation, manifestFromEvidence(evidence)) == nil
+	return validateInvocationAgainstManifest(delivery.request.Invocation, manifestFromEvidence(artifactEvidence)) == nil
 }
 
 func completeOperationalPolicyInputs(policyCtx *AdmissionPolicyContext, required []AdmissionPolicyInputClass, payload []byte) bool {
@@ -433,19 +433,19 @@ func (s *Service) qualifyOperationalRetained(ctx context.Context, original verif
 	if !ok {
 		return reliablesubmit.OperationalUnavailable
 	}
-	evidence, err := decodeOperationalEvidence(original.resolved.provenanceRecord)
+	artifactEvidence, err := decodeOperationalEvidence(original.resolved.provenanceRecord)
 	if err != nil {
 		return reliablesubmit.OperationalIntegrity
 	}
-	if !operationalEvidenceMatchesOriginal(evidence, original, realm) {
+	if !operationalEvidenceMatchesOriginal(artifactEvidence, original, realm) {
 		return reliablesubmit.OperationalIntegrity
 	}
 	verifier := view.Verifier()
-	if evidencev1.Verify(evidence, verifier.KeyID, verifier.Algorithm, verifier.PublicKey) != nil {
+	if evidence.Verify(artifactEvidence, verifier.KeyID, verifier.Algorithm, verifier.PublicKey) != nil {
 		return reliablesubmit.OperationalDenied
 	}
-	if enforceTrustModel(view.Trust(), evidence.Seal.KeyID,
-		evidence.Claims.Package.Identity.ArtifactDigest) != nil {
+	if enforceTrustModel(view.Trust(), artifactEvidence.Seal.KeyID,
+		artifactEvidence.Claims.Package.Identity.ArtifactDigest) != nil {
 		return reliablesubmit.OperationalDenied
 	}
 	// The built-in set is built from the content the view holds, which is the
@@ -459,10 +459,10 @@ func (s *Service) qualifyOperationalRetained(ctx context.Context, original verif
 		policy.policies = append(policy.policies, proof.stricter)
 	}
 	artifact := preparedArtifact{
-		manifest:       manifestFromEvidence(evidence),
-		payloadDigest:  evidence.Claims.Package.Identity.PayloadDigest,
-		targetPlatform: evidence.Claims.Admission.Execution.Workload.TargetPlatform,
-		networkAccess:  evidence.Claims.Admission.Execution.Access.NetworkAccess,
+		manifest:       manifestFromEvidence(artifactEvidence),
+		payloadDigest:  artifactEvidence.Claims.Package.Identity.PayloadDigest,
+		targetPlatform: artifactEvidence.Claims.Admission.Execution.Workload.TargetPlatform,
+		networkAccess:  artifactEvidence.Claims.Admission.Execution.Access.NetworkAccess,
 	}
 	policyCtx := newAdmissionPolicyContext(original.delivery.request, artifact)
 	required := policy.RequiredInputClasses(policyCtx)

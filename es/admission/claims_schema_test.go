@@ -10,14 +10,14 @@ import (
 	"strings"
 	"testing"
 
-	evidencev1 "execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/evidence"
 )
 
 // v1CanonicalClaims is the canonical claims form AGS signed before claims
 // schema v2, written out here: schema_version "v1" and an identity without
 // publisher_principal whose artifact digest is derived from the payload, the
 // artifact type and the intent alone.
-func v1CanonicalClaims(t *testing.T, record evidencev1.ArtifactEvidence) (string, string) {
+func v1CanonicalClaims(t *testing.T, record evidence.ArtifactEvidence) (string, string) {
 	t.Helper()
 	identity := record.Claims.Package.Identity
 	projection := fmt.Sprintf(`{"schema_version":"v1","payload_digest":%q,"artifact_type":%q,"intent_digest":%q}`, identity.PayloadDigest, identity.ArtifactType, identity.IntentDigest)
@@ -55,7 +55,7 @@ func TestPrepareRefusesARecordOfTheRetiredClaimsSchemaV1(t *testing.T) {
 	retired.Claims.SchemaVersion = "v1"
 	retired.Claims.Package.Identity.ArtifactDigest = v1Digest
 	retired.Claims.Package.Identity.PublisherPrincipal = ""
-	retired.Seal = evidencev1.NewSeal([]byte(canonical), fixture.keyID, "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(fixture.privateKey, []byte(canonical))))
+	retired.Seal = evidence.NewSeal([]byte(canonical), fixture.keyID, "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(fixture.privateKey, []byte(canonical))))
 	discovery := fixture.discovery
 	discovery.Artifact.ArtifactDigest = v1Digest
 	request := fixture.prepareRequest()

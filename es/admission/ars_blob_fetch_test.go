@@ -20,7 +20,7 @@ import (
 	"sync"
 	"testing"
 
-	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig"
+	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
 // arsRequestLog records every ARS request path a test server receives. The
@@ -291,7 +291,7 @@ func TestARSBlobDigestMismatchPublicMappings(t *testing.T) {
 		}
 	})
 	t.Run("workload-zone vault blob", func(t *testing.T) {
-		_, publicErr := service.fetchWorkloadZoneVaultConfig(context.Background(), runtimeconfigv1.WorkloadZoneVaultConfigRef{Digest: signedDigest})
+		_, publicErr := service.fetchWorkloadZoneVaultConfig(context.Background(), runtimeconfig.WorkloadZoneVaultConfigRef{Digest: signedDigest})
 		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codeWorkloadZoneVaultUnavailable)
 		if publicErr.Message != workloadZoneVaultBlobDigestMismatchMessage {
 			t.Fatalf("unexpected vault blob mismatch message %q", publicErr.Message)
@@ -355,7 +355,7 @@ func TestARSBlobCallSitesRequestTheDigestExactlyAsGiven(t *testing.T) {
 				}
 			})
 			t.Run("workload-zone vault blob", func(t *testing.T) {
-				_, publicErr := service.fetchWorkloadZoneVaultConfig(context.Background(), runtimeconfigv1.WorkloadZoneVaultConfigRef{Digest: digest})
+				_, publicErr := service.fetchWorkloadZoneVaultConfig(context.Background(), runtimeconfig.WorkloadZoneVaultConfigRef{Digest: digest})
 				assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codeWorkloadZoneVaultUnavailable)
 				if publicErr.Message != "artifact registry workload-zone vault blob is unavailable" {
 					t.Fatalf("vault call site did not refuse the digest as given: %q", publicErr.Message)
@@ -405,7 +405,7 @@ func TestARSBlobCallSitesMapNotFound(t *testing.T) {
 		}
 	})
 	t.Run("workload-zone vault blob", func(t *testing.T) {
-		_, publicErr := service.fetchWorkloadZoneVaultConfig(context.Background(), runtimeconfigv1.WorkloadZoneVaultConfigRef{Digest: digest})
+		_, publicErr := service.fetchWorkloadZoneVaultConfig(context.Background(), runtimeconfig.WorkloadZoneVaultConfigRef{Digest: digest})
 		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codeWorkloadZoneVaultUnavailable)
 		if publicErr.Message != "artifact registry workload-zone vault blob is unavailable" {
 			t.Fatalf("unexpected vault blob not-found message %q", publicErr.Message)
@@ -427,7 +427,7 @@ func TestWorkloadZoneVaultBlobIsDecodedStrictlyFromVerifiedBytes(t *testing.T) {
 		service := newARSBlobTestService(t, newARSRequestLog(), func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(body))
 		})
-		_, publicErr := service.fetchWorkloadZoneVaultConfig(context.Background(), runtimeconfigv1.WorkloadZoneVaultConfigRef{Digest: digestBytes([]byte(body))})
+		_, publicErr := service.fetchWorkloadZoneVaultConfig(context.Background(), runtimeconfig.WorkloadZoneVaultConfigRef{Digest: digestBytes([]byte(body))})
 		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codeWorkloadZoneVaultUnavailable)
 		if publicErr.Message != "artifact registry workload-zone vault blob was invalid" {
 			t.Fatalf("vault blob %q was not refused by the strict decoder: %q", body, publicErr.Message)
@@ -767,7 +767,7 @@ func TestSubmitRefusesAMountDiscoveryRecordForAnotherArtifact(t *testing.T) {
 
 func TestPrepareRefusesEvidenceAndVaultBlobsThatDoNotHashToTheirDigests(t *testing.T) {
 	fixture, signed := signedStaticScriptFixture(t)
-	substitutedVault, err := json.Marshal(runtimeconfigv1.WorkloadZoneVaultConfigBlob{VaultConfig: runtimeconfigv1.WorkloadZoneVaultConfig{
+	substitutedVault, err := json.Marshal(runtimeconfig.WorkloadZoneVaultConfigBlob{VaultConfig: runtimeconfig.WorkloadZoneVaultConfig{
 		Address:     "https://vault.substituted.invalid:8200",
 		AuthMount:   "jwt",
 		AuthRole:    "execution",
@@ -1229,7 +1229,7 @@ func TestARSBlobReadsKeepTheirOwnReadLimits(t *testing.T) {
 		}
 	})
 	t.Run("workload-zone vault blob", func(t *testing.T) {
-		_, publicErr := serve(t, overLimit(maxDependencyJSONResponseBytes)).fetchWorkloadZoneVaultConfig(context.Background(), runtimeconfigv1.WorkloadZoneVaultConfigRef{Digest: labeledDigest("ac")})
+		_, publicErr := serve(t, overLimit(maxDependencyJSONResponseBytes)).fetchWorkloadZoneVaultConfig(context.Background(), runtimeconfig.WorkloadZoneVaultConfigRef{Digest: labeledDigest("ac")})
 		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codeWorkloadZoneVaultUnavailable)
 		if publicErr.Message != "artifact registry workload-zone vault blob was invalid" {
 			t.Fatalf("vault read was not stopped at its limit: %q", publicErr.Message)

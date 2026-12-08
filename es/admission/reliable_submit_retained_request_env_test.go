@@ -13,23 +13,23 @@ import (
 	"encoding/json"
 	"testing"
 
-	evidencev1 "execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/evidence"
 )
 
 func TestOperationalRetainedRequestEnvIsJudgedByTheSignedDeclaration(t *testing.T) {
 	f := makeOperationalFixture(t, "")
 	original := operationalV2Original(t, f)
 
-	var evidence evidencev1.ArtifactEvidence
-	if err := json.Unmarshal([]byte(f.expectedEvidence), &evidence); err != nil {
+	var artifactEvidence evidence.ArtifactEvidence
+	if err := json.Unmarshal([]byte(f.expectedEvidence), &artifactEvidence); err != nil {
 		t.Fatal(err)
 	}
-	if !operationalEvidenceMatchesOriginal(evidence, original, f.domain.realm) {
+	if !operationalEvidenceMatchesOriginal(artifactEvidence, original, f.domain.realm) {
 		t.Fatal("control: the unchanged retained original does not match its own evidence")
 	}
 	t.Logf("retained evidence declares environment_variables=%q mount_targets=%q",
-		evidence.Claims.Admission.Execution.Runtime.EnvironmentVariables,
-		evidence.Claims.Admission.Execution.Runtime.MountTargets)
+		artifactEvidence.Claims.Admission.Execution.Runtime.EnvironmentVariables,
+		artifactEvidence.Claims.Admission.Execution.Runtime.MountTargets)
 
 	for _, key := range []string{"UNDECLARED_KEY", "LD_PRELOAD", "BASH_ENV", "PATH"} {
 		t.Run(key, func(t *testing.T) {
@@ -37,7 +37,7 @@ func TestOperationalRetainedRequestEnvIsJudgedByTheSignedDeclaration(t *testing.
 			candidate.delivery.request.Invocation.Env = map[string]string{key: "x"}
 			candidate.delivery.originalIntent.env = replayPresence[map[string]string]{present: true, value: map[string]string{key: "x"}}
 
-			if operationalEvidenceMatchesOriginal(evidence, candidate, f.domain.realm) {
+			if operationalEvidenceMatchesOriginal(artifactEvidence, candidate, f.domain.realm) {
 				t.Errorf("a retained request that sets %s matched evidence that declares no such key", key)
 			}
 			if wire, err := encodeOperationalOriginal(candidate.delivery, candidate.resolved, candidate.assessment,

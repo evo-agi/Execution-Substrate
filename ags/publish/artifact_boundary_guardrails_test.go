@@ -16,7 +16,7 @@ import (
 
 	"execution-substrate/ags/sign"
 	arscontract "execution-substrate/ars/contract"
-	evidencev1 "execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/evidence"
 )
 
 func TestPublicationOutputProducesSignedEvidenceAndRuntimeDiscovery(t *testing.T) {
@@ -106,24 +106,24 @@ func TestPublicationOutputProducesSignedEvidenceAndRuntimeDiscovery(t *testing.T
 		t.Fatalf("expected descriptor support digest %q in registration, got %+v", result.DescriptorDigest, registerRequest)
 	}
 
-	var evidence evidencev1.ArtifactEvidence
-	if err := json.Unmarshal(uploaded[result.EvidenceDigest], &evidence); err != nil {
+	var artifactEvidence evidence.ArtifactEvidence
+	if err := json.Unmarshal(uploaded[result.EvidenceDigest], &artifactEvidence); err != nil {
 		t.Fatalf("decode uploaded evidence: %v", err)
 	}
-	if err := evidencev1.Verify(evidence, "ags-artifact-fact-signer", "ed25519", publicKey); err != nil {
+	if err := evidence.Verify(artifactEvidence, "ags-artifact-fact-signer", "ed25519", publicKey); err != nil {
 		t.Fatalf("verify uploaded evidence: %v", err)
 	}
-	if evidence.Claims.Package.Identity.ArtifactDigest != result.ArtifactDigest {
-		t.Fatalf("evidence package identity artifact digest mismatch: %+v", evidence.Claims.Package.Identity)
+	if artifactEvidence.Claims.Package.Identity.ArtifactDigest != result.ArtifactDigest {
+		t.Fatalf("evidence package identity artifact digest mismatch: %+v", artifactEvidence.Claims.Package.Identity)
 	}
-	if evidence.Claims.Package.Identity.PayloadDigest != result.PayloadDigest {
-		t.Fatalf("evidence package identity payload digest mismatch: %+v", evidence.Claims.Package.Identity)
+	if artifactEvidence.Claims.Package.Identity.PayloadDigest != result.PayloadDigest {
+		t.Fatalf("evidence package identity payload digest mismatch: %+v", artifactEvidence.Claims.Package.Identity)
 	}
-	if evidence.Claims.Package.Publication.BuilderService != builderServiceName {
-		t.Fatalf("expected AGS-owned builder service %q, got %+v", builderServiceName, evidence.Claims.Package.Publication)
+	if artifactEvidence.Claims.Package.Publication.BuilderService != builderServiceName {
+		t.Fatalf("expected AGS-owned builder service %q, got %+v", builderServiceName, artifactEvidence.Claims.Package.Publication)
 	}
-	if evidence.Claims.Package.Publication.Invoker.Service != "operator/local" {
-		t.Fatalf("expected caller-bound publication invoker, got %+v", evidence.Claims.Package.Publication.Invoker)
+	if artifactEvidence.Claims.Package.Publication.Invoker.Service != "operator/local" {
+		t.Fatalf("expected caller-bound publication invoker, got %+v", artifactEvidence.Claims.Package.Publication.Invoker)
 	}
 
 	var discovery arscontract.ArtifactDiscovery

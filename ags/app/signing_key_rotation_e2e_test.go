@@ -37,8 +37,8 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
-	evidencev1 "execution-substrate/internal/contracts/evidence"
-	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig"
+	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/testutil"
 )
 
@@ -285,7 +285,7 @@ func newRotationE2EHost(t *testing.T) *rotationE2EHost {
 			ArtifactRegistry:    dependency(arsURL, fixture.arsServerName),
 			ExecutionGovernance: dependency(fmt.Sprintf("https://127.0.0.1:%d", h.ports["egs"]), fixture.egsServerName),
 		},
-		RuntimeConfig: esconfig.RuntimeConfigConfig{WorkloadZoneVaultConfigRef: runtimeconfigv1.WorkloadZoneVaultConfigRef{Digest: vaultDigest}},
+		RuntimeConfig: esconfig.RuntimeConfigConfig{WorkloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{Digest: vaultDigest}},
 		Verification: esconfig.VerificationConfig{
 			TrustModel:              esconfig.SignerVerifierConfig{Algorithm: "ed25519", KeyID: fixture.egsKeyID, PublicKeyHex: fixture.egsPublicKeyHex},
 			Provenance:              agsVerifier,
@@ -489,24 +489,24 @@ func (h *rotationE2EHost) forge(payload string, keyID string, key ed25519.Privat
 	t, s := h.t, h.stack
 	t.Helper()
 	payloadDigest := writeBlobBytes(t, s.rootDir, []byte(payload))
-	identity, err := evidencev1.NewArtifactIdentity(payloadDigest, "static-service", s.intentDigest, operatorSPIFFEID)
+	identity, err := evidence.NewArtifactIdentity(payloadDigest, "static-service", s.intentDigest, operatorSPIFFEID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	record := evidencev1.ArtifactEvidence{Claims: evidencev1.Claims{
-		SchemaVersion: evidencev1.Version,
-		Package: evidencev1.PackageClaims{
+	record := evidence.ArtifactEvidence{Claims: evidence.Claims{
+		SchemaVersion: evidence.Version,
+		Package: evidence.PackageClaims{
 			Identity: identity,
-			Publication: evidencev1.Publication{BuilderService: "artifact-governance",
-				Invoker:         evidencev1.Invoker{Service: operatorCallerPath, Principal: operatorSPIFFEID},
-				PolicyDecisions: []evidencev1.PolicyDecision{{Rule: "allow", Result: "applied"}}, BuildLogDigest: labeledDigest("ee")},
+			Publication: evidence.Publication{BuilderService: "artifact-governance",
+				Invoker:         evidence.Invoker{Service: operatorCallerPath, Principal: operatorSPIFFEID},
+				PolicyDecisions: []evidence.PolicyDecision{{Rule: "allow", Result: "applied"}}, BuildLogDigest: labeledDigest("ee")},
 		},
-		Admission: evidencev1.AdmissionClaims{
-			Authorization: evidencev1.AuthorizationClaims{Derivation: evidencev1.DerivationAuthorization{DerivationSpecDigest: s.derivationSpecDigest, OutputID: s.outputID}},
-			Execution: evidencev1.ExecutionClaims{
-				Runtime:  evidencev1.ExecutionRuntime{EnvironmentVariables: []string{"APP_MODE"}, RequiredCapabilities: []string{}},
-				Workload: evidencev1.ExecutionWorkload{TargetPlatform: "docker"},
-				Access:   evidencev1.ExecutionAccess{NetworkAccess: false},
+		Admission: evidence.AdmissionClaims{
+			Authorization: evidence.AuthorizationClaims{Derivation: evidence.DerivationAuthorization{DerivationSpecDigest: s.derivationSpecDigest, OutputID: s.outputID}},
+			Execution: evidence.ExecutionClaims{
+				Runtime:  evidence.ExecutionRuntime{EnvironmentVariables: []string{"APP_MODE"}, RequiredCapabilities: []string{}},
+				Workload: evidence.ExecutionWorkload{TargetPlatform: "docker"},
+				Access:   evidence.ExecutionAccess{NetworkAccess: false},
 			},
 		},
 	}}
@@ -514,7 +514,7 @@ func (h *rotationE2EHost) forge(payload string, keyID string, key ed25519.Privat
 	if err != nil {
 		t.Fatal(err)
 	}
-	record.Seal = evidencev1.NewSeal(canonical, keyID, "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(key, canonical)))
+	record.Seal = evidence.NewSeal(canonical, keyID, "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(key, canonical)))
 	evidenceDigest := writeBlobBytes(t, s.rootDir, mustMarshalJSON(t, record))
 	discovery := arscontract.ArtifactDiscovery{SchemaVersion: arscontract.ArtifactDiscoverySchemaVersion,
 		Artifact: arscontract.ArtifactIdentity{ArtifactDigest: identity.ArtifactDigest, ArtifactType: "static-service", IntentDigest: s.intentDigest},

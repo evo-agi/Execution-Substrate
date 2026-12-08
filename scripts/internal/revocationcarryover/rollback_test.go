@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	evidencev1 "execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/evidence"
 )
 
 const (
@@ -24,28 +24,28 @@ var rollbackIntentDigest = "sha256:" + strings.Repeat("cd", 32)
 // addV2Record seals a claims schema v2 record with private under keyID, as
 // AGS on schema v2 does for publisher, writes it into ARS's blob store and
 // adds it to the current index.
-func (f *fixture) addV2Record(private ed25519.PrivateKey, keyID, payloadDigest, artifactType, intentDigest, publisher, service string) evidencev1.ArtifactIdentity {
+func (f *fixture) addV2Record(private ed25519.PrivateKey, keyID, payloadDigest, artifactType, intentDigest, publisher, service string) evidence.ArtifactIdentity {
 	f.t.Helper()
-	identity, err := evidencev1.NewArtifactIdentity(payloadDigest, artifactType, intentDigest, publisher)
+	identity, err := evidence.NewArtifactIdentity(payloadDigest, artifactType, intentDigest, publisher)
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	claims := evidencev1.Claims{
-		SchemaVersion: evidencev1.Version,
-		Package: evidencev1.PackageClaims{
+	claims := evidence.Claims{
+		SchemaVersion: evidence.Version,
+		Package: evidence.PackageClaims{
 			Identity: identity,
-			Publication: evidencev1.Publication{
+			Publication: evidence.Publication{
 				BuilderService:  "artifact-governance",
-				Invoker:         evidencev1.Invoker{Service: service, Principal: publisher},
-				PolicyDecisions: []evidencev1.PolicyDecision{{Rule: "allow", Result: "applied"}},
+				Invoker:         evidence.Invoker{Service: service, Principal: publisher},
+				PolicyDecisions: []evidence.PolicyDecision{{Rule: "allow", Result: "applied"}},
 				BuildLogDigest:  "sha256:" + strings.Repeat("ee", 32),
 			},
 		},
-		Admission: evidencev1.AdmissionClaims{
-			Authorization: evidencev1.AuthorizationClaims{Derivation: evidencev1.DerivationAuthorization{DerivationSpecDigest: "sha256:" + strings.Repeat("bb", 32), OutputID: "runtime"}},
-			Execution: evidencev1.ExecutionClaims{
-				Runtime:  evidencev1.ExecutionRuntime{EnvironmentVariables: []string{"APP_MODE"}, RequiredCapabilities: []string{}},
-				Workload: evidencev1.ExecutionWorkload{TargetPlatform: "docker"},
+		Admission: evidence.AdmissionClaims{
+			Authorization: evidence.AuthorizationClaims{Derivation: evidence.DerivationAuthorization{DerivationSpecDigest: "sha256:" + strings.Repeat("bb", 32), OutputID: "runtime"}},
+			Execution: evidence.ExecutionClaims{
+				Runtime:  evidence.ExecutionRuntime{EnvironmentVariables: []string{"APP_MODE"}, RequiredCapabilities: []string{}},
+				Workload: evidence.ExecutionWorkload{TargetPlatform: "docker"},
 			},
 		},
 	}
@@ -53,8 +53,8 @@ func (f *fixture) addV2Record(private ed25519.PrivateKey, keyID, payloadDigest, 
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	evidence := evidencev1.ArtifactEvidence{Claims: claims, Seal: evidencev1.NewSeal(canonical, keyID, "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(private, canonical)))}
-	evidenceDigest := f.writeBlob(mustMarshal(f.t, evidence))
+	artifactEvidence := evidence.ArtifactEvidence{Claims: claims, Seal: evidence.NewSeal(canonical, keyID, "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(private, canonical)))}
+	evidenceDigest := f.writeBlob(mustMarshal(f.t, artifactEvidence))
 	discoveryDigest := f.writeBlob(mustMarshal(f.t, map[string]any{
 		"schema_version": "v1",
 		"artifact":       map[string]any{"artifact_digest": identity.ArtifactDigest, "artifact_type": identity.ArtifactType, "intent_digest": identity.IntentDigest},

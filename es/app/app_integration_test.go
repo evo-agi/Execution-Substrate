@@ -37,8 +37,8 @@ import (
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/internal/callerauth"
-	evidencev1 "execution-substrate/internal/contracts/evidence"
-	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig"
+	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
 func TestPrepareFlowReturnsBoundedPreflightSuccess(t *testing.T) {
@@ -169,7 +169,7 @@ func TestStartupGuaranteeRejectsMissingWorkloadZoneVaultConfigRefBeforeServing(t
 	defer stack.shutdownAll(t)
 
 	cfg := buildESConfig(stack, func(cfg *esconfig.Config) {
-		cfg.RuntimeConfig.WorkloadZoneVaultConfigRef = runtimeconfigv1.WorkloadZoneVaultConfigRef{}
+		cfg.RuntimeConfig.WorkloadZoneVaultConfigRef = runtimeconfig.WorkloadZoneVaultConfigRef{}
 	})
 
 	if _, err := esapp.New(cfg); err == nil || !strings.Contains(err.Error(), "runtime_config.workload_zone_vault_config_ref") {
@@ -182,7 +182,7 @@ func TestStartupGuaranteeRejectsInvalidWorkloadZoneVaultConfigRefBeforeServing(t
 	defer stack.shutdownAll(t)
 
 	cfg := buildESConfig(stack, func(cfg *esconfig.Config) {
-		cfg.RuntimeConfig.WorkloadZoneVaultConfigRef = runtimeconfigv1.WorkloadZoneVaultConfigRef{
+		cfg.RuntimeConfig.WorkloadZoneVaultConfigRef = runtimeconfig.WorkloadZoneVaultConfigRef{
 			Digest: "sha256:not-a-real-digest",
 		}
 	})
@@ -569,7 +569,7 @@ func startDependencyStack(t *testing.T, opts stackOptions) *testStack {
 	derivationSpecDigest := labeledDigest("cc")
 	payloadBytes := []byte("artifact payload bytes")
 	payloadDigest := arsstore.DigestBytes(payloadBytes)
-	identity, err := evidencev1.NewArtifactIdentity(payloadDigest, "static-service", intentDigest, "spiffe://execution.internal/operator/local")
+	identity, err := evidence.NewArtifactIdentity(payloadDigest, "static-service", intentDigest, "spiffe://execution.internal/operator/local")
 	if err != nil {
 		t.Fatalf("derive artifact identity: %v", err)
 	}
@@ -789,7 +789,7 @@ func buildESConfig(stack *testStack, mutate func(*esconfig.Config)) esconfig.Con
 			},
 		},
 		RuntimeConfig: esconfig.RuntimeConfigConfig{
-			WorkloadZoneVaultConfigRef: runtimeconfigv1.WorkloadZoneVaultConfigRef{
+			WorkloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{
 				Digest: stack.workloadZoneVaultDigest,
 			},
 		},
@@ -1303,45 +1303,45 @@ func signedArtifactEvidenceJSON(
 ) []byte {
 	t.Helper()
 
-	record := evidencev1.ArtifactEvidence{
-		Claims: evidencev1.Claims{
-			SchemaVersion: evidencev1.Version,
-			Package: evidencev1.PackageClaims{
-				Identity: evidencev1.ArtifactIdentity{
+	record := evidence.ArtifactEvidence{
+		Claims: evidence.Claims{
+			SchemaVersion: evidence.Version,
+			Package: evidence.PackageClaims{
+				Identity: evidence.ArtifactIdentity{
 					ArtifactDigest:     artifactDigest,
 					PayloadDigest:      payloadDigest,
 					ArtifactType:       "static-service",
 					IntentDigest:       intentDigest,
 					PublisherPrincipal: "spiffe://execution.internal/operator/local",
 				},
-				Publication: evidencev1.Publication{
+				Publication: evidence.Publication{
 					BuilderService: "artifact-governance",
-					Invoker: evidencev1.Invoker{
+					Invoker: evidence.Invoker{
 						Service:   "operator/local",
 						Principal: "spiffe://execution.internal/operator/local",
 					},
-					PolicyDecisions: []evidencev1.PolicyDecision{
+					PolicyDecisions: []evidence.PolicyDecision{
 						{Rule: "allow", Result: "applied"},
 					},
 					BuildLogDigest: labeledDigest("ee"),
 				},
 			},
-			Admission: evidencev1.AdmissionClaims{
-				Authorization: evidencev1.AuthorizationClaims{
-					Derivation: evidencev1.DerivationAuthorization{
+			Admission: evidence.AdmissionClaims{
+				Authorization: evidence.AuthorizationClaims{
+					Derivation: evidence.DerivationAuthorization{
 						DerivationSpecDigest: derivationSpecDigest,
 						OutputID:             "runtime",
 					},
 				},
-				Execution: evidencev1.ExecutionClaims{
-					Runtime: evidencev1.ExecutionRuntime{
+				Execution: evidence.ExecutionClaims{
+					Runtime: evidence.ExecutionRuntime{
 						EnvironmentVariables: []string{"APP_MODE"},
 						RequiredCapabilities: []string{},
 					},
-					Workload: evidencev1.ExecutionWorkload{
+					Workload: evidence.ExecutionWorkload{
 						TargetPlatform: "docker",
 					},
-					Access: evidencev1.ExecutionAccess{
+					Access: evidence.ExecutionAccess{
 						NetworkAccess: networkAccess,
 					},
 				},
@@ -1353,7 +1353,7 @@ func signedArtifactEvidenceJSON(
 	if err != nil {
 		t.Fatalf("canonicalize artifact evidence: %v", err)
 	}
-	record.Seal = evidencev1.NewSeal(canonical, fixture.agsKeyID, "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(fixture.agsPrivateKey, canonical)))
+	record.Seal = evidence.NewSeal(canonical, fixture.agsKeyID, "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(fixture.agsPrivateKey, canonical)))
 	return mustMarshalJSON(t, record)
 }
 

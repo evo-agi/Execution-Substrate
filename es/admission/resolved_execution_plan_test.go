@@ -24,8 +24,8 @@ import (
 
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
-	evidencev1 "execution-substrate/internal/contracts/evidence"
-	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig"
+	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
 func TestResolvedExecutionAdmissionSnapshotDeepCopiesAndPreservesCollectionPresence(t *testing.T) {
@@ -1267,7 +1267,7 @@ func TestPreSubmissionOperationalCausesUseFixedPublicMessages(t *testing.T) {
 		tlsFixture := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 		certificateDER := tlsFixture.TLS.Certificates[0].Certificate[0]
 		tlsFixture.Close()
-		vaultBlob, err := json.Marshal(runtimeconfigv1.WorkloadZoneVaultConfigBlob{VaultConfig: runtimeconfigv1.WorkloadZoneVaultConfig{
+		vaultBlob, err := json.Marshal(runtimeconfig.WorkloadZoneVaultConfigBlob{VaultConfig: runtimeconfig.WorkloadZoneVaultConfig{
 			Address:     "https://vault.internal:8200",
 			AuthMount:   "jwt",
 			AuthRole:    "execution",
@@ -2188,7 +2188,7 @@ func resignPreparedArtifactFixture(t *testing.T, fixture *preparedArtifactFixtur
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixture.evidence.Seal = evidencev1.NewSeal(canonical, fixture.keyID, "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(fixture.privateKey, canonical)))
+	fixture.evidence.Seal = evidence.NewSeal(canonical, fixture.keyID, "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(fixture.privateKey, canonical)))
 	fixture.discovery.Evidence.Digest = digestBytes(servedJSONDocument(t, fixture.evidence))
 }
 

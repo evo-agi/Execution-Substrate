@@ -13,7 +13,7 @@ import (
 	"testing"
 
 	arsstore "execution-substrate/ars/store"
-	evidencev1 "execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/testutil"
 )
 
@@ -179,9 +179,9 @@ func (f *fixture) rewrite(artifactDigest string, changeEvidence, changeDiscovery
 	discovery := f.readJSONBlob(entry.DiscoveryDigest)
 	evidenceDigest := discovery["evidence"].(map[string]any)["digest"].(string)
 	if changeEvidence != nil {
-		evidence := f.readJSONBlob(evidenceDigest)
-		changeEvidence(evidence)
-		discovery["evidence"].(map[string]any)["digest"] = f.writeBlob(mustMarshal(f.t, evidence))
+		artifactEvidence := f.readJSONBlob(evidenceDigest)
+		changeEvidence(artifactEvidence)
+		discovery["evidence"].(map[string]any)["digest"] = f.writeBlob(mustMarshal(f.t, artifactEvidence))
 	}
 	if changeDiscovery != nil {
 		changeDiscovery(discovery)
@@ -273,8 +273,8 @@ func TestRefusesARecordThatFailsACheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	identity := func(evidence map[string]any) map[string]any {
-		return evidence["claims"].(map[string]any)["package"].(map[string]any)["identity"].(map[string]any)
+	identity := func(artifactEvidence map[string]any) map[string]any {
+		return artifactEvidence["claims"].(map[string]any)["package"].(map[string]any)["identity"].(map[string]any)
 	}
 	cases := []struct {
 		name   string
@@ -295,7 +295,7 @@ func TestRefusesARecordThatFailsACheck(t *testing.T) {
 			f.rewrite(operatorV1Digest, func(e map[string]any) {
 				e["claims"].(map[string]any)["package"].(map[string]any)["publication"].(map[string]any)["builder_service"] = "someone-else"
 				canonical := []byte(`{"schema_version":"v1"}`)
-				e["seal"].(map[string]any)["content_digest"] = evidencev1.ContentDigest(canonical)
+				e["seal"].(map[string]any)["content_digest"] = evidence.ContentDigest(canonical)
 			}, nil)
 		}, "content digest mismatch"},
 		{"another record's seal", func(f *fixture) {
@@ -619,16 +619,16 @@ func TestCarriesOverTwoPublishersOfOneV1DigestAcrossAKeyRotation(t *testing.T) {
 	pkg := evidenceMap["claims"].(map[string]any)["package"].(map[string]any)
 	pkg["publication"].(map[string]any)["invoker"] = map[string]any{"service": "service/control-plane", "principal": controlPlanePrinc}
 
-	var claims evidencev1.Claims
+	var claims evidence.Claims
 	if err := json.Unmarshal(mustMarshal(t, evidenceMap["claims"]), &claims); err != nil {
 		t.Fatal(err)
 	}
 	id := claims.Package.Identity
-	v2cp, err := evidencev1.DeriveArtifactDigest(id.PayloadDigest, id.ArtifactType, id.IntentDigest, controlPlanePrinc)
+	v2cp, err := evidence.DeriveArtifactDigest(id.PayloadDigest, id.ArtifactType, id.IntentDigest, controlPlanePrinc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	v2op, err := evidencev1.DeriveArtifactDigest(id.PayloadDigest, id.ArtifactType, id.IntentDigest, operatorPrincipal)
+	v2op, err := evidence.DeriveArtifactDigest(id.PayloadDigest, id.ArtifactType, id.IntentDigest, operatorPrincipal)
 	if err != nil || v2op != operatorV2Digest {
 		t.Fatalf("v2 digest of the operator's record %s %v, want %s", v2op, err, operatorV2Digest)
 	}
@@ -651,7 +651,7 @@ func TestCarriesOverTwoPublishersOfOneV1DigestAcrossAKeyRotation(t *testing.T) {
 		}
 		canonical = strings.Replace(canonical, c[0], c[1], 1)
 	}
-	seal := evidencev1.NewSeal([]byte(canonical), "ags-new", "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(newPrivate, []byte(canonical))))
+	seal := evidence.NewSeal([]byte(canonical), "ags-new", "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(newPrivate, []byte(canonical))))
 	var sealMap map[string]any
 	if err := json.Unmarshal(mustMarshal(t, seal), &sealMap); err != nil {
 		t.Fatal(err)

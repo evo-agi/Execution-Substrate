@@ -28,7 +28,7 @@ import (
 	arscontract "execution-substrate/ars/contract"
 	"execution-substrate/ars/index"
 	"execution-substrate/ars/store"
-	evidencev1 "execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/evidence"
 )
 
 func TestLoadConfigRejectsMissingFile(t *testing.T) {
@@ -1449,7 +1449,7 @@ func seedStorageFixture(t *testing.T) seededStorage {
 	state.JSONDigest = store.DigestBytes(state.JSONBlob)
 	state.ManifestDigest = store.DigestBytes(state.ManifestJSON)
 	state.PayloadDigest = store.DigestBytes(state.PayloadBytes)
-	identity, err := evidencev1.NewArtifactIdentity(
+	identity, err := evidence.NewArtifactIdentity(
 		state.PayloadDigest,
 		"static-script",
 		"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
@@ -1461,7 +1461,7 @@ func seedStorageFixture(t *testing.T) seededStorage {
 	state.ArtifactDigest = identity.ArtifactDigest
 	state.EvidenceJSON = mustMarshalJSON(t, map[string]any{
 		"claims": map[string]any{
-			"schema_version": evidencev1.Version,
+			"schema_version": evidence.Version,
 			"package": map[string]any{
 				"identity": map[string]any{
 					"artifact_digest":     state.ArtifactDigest,

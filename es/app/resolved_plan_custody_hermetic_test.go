@@ -27,7 +27,7 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
-	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig"
+	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
 func TestResolvedPlanCustodyHermeticAmbiguousRegistrationRetainsStage(t *testing.T) {
@@ -571,7 +571,7 @@ func startResolvedPlanCustodyHermeticStack(t *testing.T, handler http.Handler) *
 			},
 		},
 		RuntimeConfig: esconfig.RuntimeConfigConfig{
-			WorkloadZoneVaultConfigRef: runtimeconfigv1.WorkloadZoneVaultConfigRef{
+			WorkloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{
 				Digest: workloadZoneVaultDigest,
 			},
 		},

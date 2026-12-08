@@ -26,8 +26,8 @@ import (
 	"testing"
 
 	esconfig "execution-substrate/es/config"
-	evidencev1 "execution-substrate/internal/contracts/evidence"
-	runtimeconfigv1 "execution-substrate/internal/contracts/runtimeconfig"
+	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
 const validWorkloadZoneVaultConfigBlob = `{"vault_config":{"address":"https://vault.internal:8200","auth_mount":"jwt","auth_role":"execution","jwt_audience":"vault"}}`
@@ -10999,23 +10999,23 @@ func TestAdmissionConsumesDiscoveryEvidencePackageIdentityAndRuntimeClaims(t *te
 		"C1_ALLOWED_ENV": "true",
 	}
 
-	evidence := signedAdmissionEvidence(t, fixture, func(record *evidencev1.ArtifactEvidence) {
+	artifactEvidence := signedAdmissionEvidence(t, fixture, func(record *evidence.ArtifactEvidence) {
 		record.Claims.Admission.Execution.Runtime.EnvironmentVariables = []string{"C1_ALLOWED_ENV"}
 		record.Claims.Admission.Execution.Runtime.RequiredCapabilities = []string{"c1-special-runtime"}
 		record.Claims.Admission.Execution.Workload.TargetPlatform = "docker"
 		record.Claims.Admission.Execution.Access.NetworkAccess = false
 	})
 
-	artifact, err := service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, evidence))
+	artifact, err := service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, artifactEvidence))
 	if err != nil {
 		t.Fatalf("expected discovery, signed evidence, package identity, and runtime claims to prepare, got %+v", err)
 	}
-	if artifact.payloadDigest != evidence.Claims.Package.Identity.PayloadDigest {
+	if artifact.payloadDigest != artifactEvidence.Claims.Package.Identity.PayloadDigest {
 		t.Fatalf("expected payload digest from claims.package.identity, got %q", artifact.payloadDigest)
 	}
-	if artifact.manifest.ArtifactDigest != evidence.Claims.Package.Identity.ArtifactDigest ||
-		artifact.manifest.ArtifactType != evidence.Claims.Package.Identity.ArtifactType ||
-		artifact.manifest.IntentDigest != evidence.Claims.Package.Identity.IntentDigest {
+	if artifact.manifest.ArtifactDigest != artifactEvidence.Claims.Package.Identity.ArtifactDigest ||
+		artifact.manifest.ArtifactType != artifactEvidence.Claims.Package.Identity.ArtifactType ||
+		artifact.manifest.IntentDigest != artifactEvidence.Claims.Package.Identity.IntentDigest {
 		t.Fatal("expected manifest projection from claims.package.identity")
 	}
 	if !reflect.DeepEqual(artifact.manifest.RuntimeInterface.EnvironmentVariables, []string{"C1_ALLOWED_ENV"}) {
@@ -11028,7 +11028,7 @@ func TestAdmissionConsumesDiscoveryEvidencePackageIdentityAndRuntimeClaims(t *te
 		t.Fatalf("expected narrow workload/access claims from signed evidence, got target_platform=%q network_access=%t", artifact.targetPlatform, artifact.networkAccess)
 	}
 
-	tampered := evidence
+	tampered := artifactEvidence
 	tampered.Claims.Admission.Execution.Runtime.EnvironmentVariables = append(tampered.Claims.Admission.Execution.Runtime.EnvironmentVariables, "UNSIGNED_AFTER_SEAL")
 	_, err = service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, tampered))
 	if err == nil || err.Code != codeArtifactEvidenceInvalid || !strings.Contains(err.Message, "signature verification failed") {
@@ -12304,7 +12304,7 @@ func newAdmissionTestService(t *testing.T, fixture preparedArtifactFixture) (*Se
 	service := fixture.service()
 	service.cfg = esconfig.Config{
 		RuntimeConfig: esconfig.RuntimeConfigConfig{
-			WorkloadZoneVaultConfigRef: runtimeconfigv1.WorkloadZoneVaultConfigRef{
+			WorkloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{
 				Digest: testWorkloadZoneVaultConfigDigest,
 			},
 		},
