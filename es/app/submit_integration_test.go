@@ -2725,6 +2725,12 @@ type nomadHarness struct {
 	observerTokenFile string
 	// serfAddr is where the harness Nomad listens for gossip.
 	serfAddr string
+	// transport is the one connection pool of every client the harness
+	// builds (sharedTransport). A transport per client left one idle
+	// connection open per read, and Nomad refuses a client address's
+	// connections past 100, so a long poll stopped seeing Nomad.
+	transportOnce sync.Once
+	transport     *http.Transport
 }
 
 type nomadAllocationSummary struct {
