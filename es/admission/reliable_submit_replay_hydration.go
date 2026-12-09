@@ -201,11 +201,11 @@ func (r *privateReplayReader) original(raw []byte) (privateReplayOriginalIntent,
 	}
 	var intent privateReplayOriginalIntent
 	intent.outerSchema, err = r.string(f, 1, 64)
-	if err != nil || intent.outerSchema != reliableSubmitRequestSchemaV1 {
+	if err != nil || intent.outerSchema != reliableSubmitRequestSchema {
 		return privateReplayOriginalIntent{}, errPrivateReplayUnavailable
 	}
 	intent.contract, err = r.string(f, 2, 64)
-	if err != nil || intent.contract != reliableSubmitContractV1 {
+	if err != nil || intent.contract != reliableSubmitContract {
 		return privateReplayOriginalIntent{}, errPrivateReplayUnavailable
 	}
 	marker, err := r.uint(f, 3, 1, 1)

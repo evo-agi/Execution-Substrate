@@ -91,7 +91,7 @@ func TestPostWorkloadNormalizationPhaseUsesDeclaredPlatformStateOwner(t *testing
 	cfg, platformDir := newPostWorkloadNormalizationFixture(t, runID)
 	t.Setenv("VAULT_CACERT", filepath.Join(platformDir, "workload-vault-ca.pem"))
 	t.Setenv("SSL_CERT_FILE", filepath.Join(platformDir, "workload-ca-bundle.pem"))
-	t.Setenv(platformStateOwnerSchemaEnvKey, platformStateOwnerSchemaV1)
+	t.Setenv(platformStateOwnerSchemaEnvKey, platformStateOwnerSchema)
 	t.Setenv(platformStateOwnerUIDEnvKey, intToString(os.Getuid()))
 	t.Setenv(platformStateOwnerGIDEnvKey, intToString(os.Getgid()))
 
@@ -120,7 +120,7 @@ func TestPostWorkloadNormalizationPhaseFailsWhenDeclaredPlatformStateOwnerIsMalf
 
 	runID := "run-badbadbadbadbadb"
 	cfg, _ := newPostWorkloadNormalizationFixture(t, runID)
-	t.Setenv(platformStateOwnerSchemaEnvKey, platformStateOwnerSchemaV1)
+	t.Setenv(platformStateOwnerSchemaEnvKey, platformStateOwnerSchema)
 	t.Setenv(platformStateOwnerUIDEnvKey, "not-a-number")
 	t.Setenv(platformStateOwnerGIDEnvKey, intToString(os.Getgid()))
 

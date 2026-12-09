@@ -29,7 +29,7 @@ type reliableBindingFamily struct {
 }
 
 func newReliableBindingFamily(schemaVersion, contract string) (reliableBindingFamily, error) {
-	if schemaVersion != reliableSubmitRequestSchemaV1 || contract != reliableSubmitContractV1 {
+	if schemaVersion != reliableSubmitRequestSchema || contract != reliableSubmitContract {
 		return reliableBindingFamily{}, bindingInvalidFamily()
 	}
 	return reliableBindingFamily{schemaVersion: schemaVersion, contract: contract, validated: true}, nil
@@ -132,7 +132,7 @@ type bindingCategoryValidation struct {
 // buildReliableSubmitAdmissionBinding is deliberately runtime-unwired. It
 // reads already resolved facts and never calls admission or an effect owner.
 func buildReliableSubmitAdmissionBinding(resolved resolvedExecution, family reliableBindingFamily, key privateBindingKey) (admissionBindingAssessment, error) {
-	if !family.validated || family.schemaVersion != reliableSubmitRequestSchemaV1 || family.contract != reliableSubmitContractV1 {
+	if !family.validated || family.schemaVersion != reliableSubmitRequestSchema || family.contract != reliableSubmitContract {
 		return admissionBindingAssessment{}, bindingInvalidFamily()
 	}
 	if !key.validated || !bindingKeyIDValid(key.id) {
@@ -247,7 +247,7 @@ func bindingMaterialBudgetValid(resolved resolvedExecution) bool {
 }
 
 func bindingSchemaValid(resolved resolvedExecution, family reliableBindingFamily) bool {
-	return family.validated && family.schemaVersion == reliableSubmitRequestSchemaV1 && family.contract == reliableSubmitContractV1 &&
+	return family.validated && family.schemaVersion == reliableSubmitRequestSchema && family.contract == reliableSubmitContract &&
 		strings.TrimSpace(resolved.plan.requestSchemaVersion) != "" && strings.TrimSpace(resolved.plan.invocationSchemaVersion) != ""
 }
 

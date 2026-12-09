@@ -1721,7 +1721,7 @@ func operationalRawWithKey(t *testing.T, f *operationalFixture, fill byte) []byt
 	if err := json.Unmarshal(f.raw, &request); err != nil {
 		t.Fatal(err)
 	}
-	key, err := json.Marshal(map[string]any{"contract": reliableSubmitContractV1,
+	key, err := json.Marshal(map[string]any{"contract": reliableSubmitContract,
 		"submit_key": base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{fill}, 32))})
 	if err != nil {
 		t.Fatal(err)

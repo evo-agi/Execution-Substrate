@@ -12,7 +12,7 @@ func privateReplayJSON(t *testing.T, extraOuter string, extraInvocation string) 
 	t.Helper()
 	key := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x31}, 32))
 	return []byte(fmt.Sprintf(`{"schema_version":%q,"reliable_submit":{"contract":%q,"submit_key":%q},"invocation":{"artifact_digest":"sha256:a","derivation_spec_digest":"sha256:b","output_id":"o"%s}%s}`,
-		reliableSubmitRequestSchemaV1, reliableSubmitContractV1, key, extraInvocation, extraOuter))
+		reliableSubmitRequestSchema, reliableSubmitContract, key, extraInvocation, extraOuter))
 }
 
 func privateReplayCaller(t *testing.T) syntheticCallerFact {

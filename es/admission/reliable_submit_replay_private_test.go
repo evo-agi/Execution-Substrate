@@ -123,8 +123,8 @@ func privateReplayServiceFixture(t *testing.T) (*Service, []byte, syntheticCalle
 	key := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x31}, 32))
 	request := fixture.prepareRequest()
 	raw, err := json.Marshal(map[string]any{
-		"schema_version":  reliableSubmitRequestSchemaV1,
-		"reliable_submit": map[string]any{"contract": reliableSubmitContractV1, "submit_key": key},
+		"schema_version":  reliableSubmitRequestSchema,
+		"reliable_submit": map[string]any{"contract": reliableSubmitContract, "submit_key": key},
 		"invocation":      request.Invocation,
 	})
 	if err != nil {

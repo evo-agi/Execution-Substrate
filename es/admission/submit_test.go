@@ -442,7 +442,7 @@ func TestResolvedSubmitLegacyEquivalencePreservesEnvironmentAndPlatformFields(t 
 	if env[platformStateOwnerGIDEnvKey] != fmt.Sprintf("%d", os.Getgid()) {
 		t.Fatal("expected platform-state owner GID injection")
 	}
-	if env[platformStateOwnerSchemaEnvKey] != platformStateOwnerSchemaV1 {
+	if env[platformStateOwnerSchemaEnvKey] != platformStateOwnerSchema {
 		t.Fatal("expected platform-state owner schema injection")
 	}
 }

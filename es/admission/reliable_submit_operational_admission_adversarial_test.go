@@ -828,7 +828,7 @@ func FuzzDecodeOperationalEvidence(f *testing.F) {
 
 func FuzzParsePrivateReplayDelivery(f *testing.F) {
 	const digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
-	f.Add([]byte(`{"schema_version":"` + reliableSubmitRequestSchemaV1 + `","reliable_submit":{"contract":"` + reliableSubmitContractV1 +
+	f.Add([]byte(`{"schema_version":"` + reliableSubmitRequestSchema + `","reliable_submit":{"contract":"` + reliableSubmitContract +
 		`","submit_key":"MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE"},"invocation":{"schema_version":"v1","artifact_digest":"` + digest +
 		`","derivation_spec_digest":"` + digest + `","output_id":"out","argv":["a"]}}`))
 	f.Add([]byte(`{}`))
