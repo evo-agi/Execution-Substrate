@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,7 +15,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	esconfig "execution-substrate/es/config"
 )
@@ -196,10 +199,12 @@ func registerTestNomadCA(caFile string) error {
 	return nil
 }
 
+// testNomadRawTransport is a fresh transport for one nomadRawRequest; it
+// keeps no connection open after the response.
 func testNomadRawTransport() *http.Transport {
 	testNomadRoots.Lock()
 	defer testNomadRoots.Unlock()
-	return &http.Transport{Proxy: nil, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: testNomadRoots.pool.Clone()}}
+	return &http.Transport{Proxy: nil, DisableKeepAlives: true, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: testNomadRoots.pool.Clone()}}
 }
 
 // writeUnusedNomadCACertFile writes a CA file for a script run against a
@@ -208,4 +213,82 @@ func writeUnusedNomadCACertFile(dir string) string {
 	path := filepath.Join(dir, "unused-nomad-ca.pem")
 	_ = os.WriteFile(path, []byte("unused by the stand-in curl\n"), 0o644)
 	return path
+}
+
+// TestNomadHarnessReadsShareConnections pins how many connections the
+// harness opens to Nomad. Nomad refuses a client address's connections past
+// 100. When each harness read built its own transport, every poll left one
+// idle connection open, and a wait for an allocation that took longer than
+// about 23 seconds stopped seeing Nomad and timed out on a finished
+// allocation (CI, 2026-12-09). Here a stand-in Nomad counts connections: ten
+// allocation polls and three leader waits use at most two, and each
+// nomadRawRequest closes its own.
+func TestNomadHarnessReadsShareConnections(t *testing.T) {
+	material, err := issueNomadTLSMaterial(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate, err := tls.LoadX509KeyPair(material.certFile, material.keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var opened, closed, fetches atomic.Int64
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/v1/job/job-1/allocations":
+			_, _ = writer.Write([]byte(`[{"ID":"alloc-1","JobID":"job-1","ModifyIndex":1}]`))
+		case "/v1/allocation/alloc-1":
+			status := "pending"
+			if fetches.Add(1) >= 10 {
+				status = "failed"
+			}
+			_, _ = writer.Write([]byte(`{"ID":"alloc-1","JobID":"job-1","ModifyIndex":1,"ClientStatus":"` + status + `"}`))
+		case "/v1/status/leader":
+			_, _ = writer.Write([]byte(`"127.0.0.1:4647"`))
+		default:
+			writer.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}}
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			opened.Add(1)
+		case http.StateClosed, http.StateHijacked:
+			closed.Add(1)
+		}
+	}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	harness := &nomadHarness{addr: server.URL, tls: material, outputPath: filepath.Join(t.TempDir(), "nomad.log")}
+	allocation, reason := harness.waitForTerminalAllocationResult("job-1", 30*time.Second)
+	if reason != "" || allocation.ClientStatus != "failed" || fetches.Load() != 10 {
+		t.Fatalf("wait did not see the failed allocation on the tenth read: reason=%q allocation=%+v reads=%d", reason, allocation, fetches.Load())
+	}
+	for range 3 {
+		if reason := harness.waitLeaderResult(5 * time.Second); reason != "" {
+			t.Fatalf("leader wait: %s", reason)
+		}
+	}
+	if got := opened.Load(); got > 2 {
+		t.Fatalf("10 allocation reads and 3 leader waits opened %d connections, want at most 2", got)
+	}
+
+	if err := registerTestNomadCA(material.caFile); err != nil {
+		t.Fatal(err)
+	}
+	harnessOpened := opened.Load()
+	for range 3 {
+		if status, body := nomadRawRequest(t, http.MethodGet, server.URL+"/v1/status/leader", "", nil); status != http.StatusOK {
+			t.Fatalf("raw request: %d %s", status, body)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for closed.Load() < opened.Load()-harnessOpened && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if raw, gone := opened.Load()-harnessOpened, closed.Load(); raw != 3 || gone != raw {
+		t.Fatalf("3 raw requests opened %d connections and closed %d, want 3 and 3", raw, gone)
+	}
 }

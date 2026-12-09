@@ -134,7 +134,7 @@ func nomadACLToolPath() string {
 
 // waitLeaderResult waits for a Nomad leader; /v1/status/leader needs no token.
 func (n *nomadHarness) waitLeaderResult(timeout time.Duration) string {
-	client := &http.Client{Timeout: 2 * time.Second, Transport: n.tls.transport()}
+	client := &http.Client{Timeout: 2 * time.Second, Transport: n.sharedTransport()}
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		response, err := client.Get(n.addr + "/v1/status/leader")
@@ -209,7 +209,14 @@ func (transport nomadHarnessTransport) RoundTrip(request *http.Request) (*http.R
 }
 
 func (n *nomadHarness) httpClient(timeout time.Duration) *http.Client {
-	return &http.Client{Timeout: timeout, Transport: nomadHarnessTransport{token: n.managementToken, base: n.tls.transport()}}
+	return &http.Client{Timeout: timeout, Transport: nomadHarnessTransport{token: n.managementToken, base: n.sharedTransport()}}
+}
+
+// sharedTransport is the harness's one connection pool, made on first use, so
+// polls reuse a connection instead of each leaving one open.
+func (n *nomadHarness) sharedTransport() *http.Transport {
+	n.transportOnce.Do(func() { n.transport = n.tls.transport() })
+	return n.transport
 }
 
 // cliEnv is the environment for a nomad CLI call as the test operator.
