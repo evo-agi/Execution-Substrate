@@ -29,10 +29,10 @@ func TestReliableSubmitRequestParserAcceptsExactPrivateContract(t *testing.T) {
 	if err != nil {
 		reliableSubmitPrivacyFail(t, "privacy setup: reliable request parsing failed")
 	}
-	if validated.schemaVersion != reliableSubmitRequestSchemaV1 {
+	if validated.schemaVersion != reliableSubmitRequestSchema {
 		reliableSubmitPrivacyFail(t, "privacy validation: schema classification mismatch")
 	}
-	if validated.contract != reliableSubmitContractV1 {
+	if validated.contract != reliableSubmitContract {
 		reliableSubmitPrivacyFail(t, "privacy validation: reliable contract classification mismatch")
 	}
 	if validated.effectiveMode != ExecutionModeAsync {
@@ -409,9 +409,9 @@ func reliableSubmitTestRequestBody(t *testing.T, opts reliableSubmitTestPayloadO
 
 func reliableSubmitTestPayload(submitKey string) map[string]any {
 	return map[string]any{
-		"schema_version": reliableSubmitRequestSchemaV1,
+		"schema_version": reliableSubmitRequestSchema,
 		reliableSubmitDiscriminator: map[string]any{
-			reliableSubmitContractField: reliableSubmitContractV1,
+			reliableSubmitContractField: reliableSubmitContract,
 			reliableSubmitKeyField:      submitKey,
 		},
 		"invocation": map[string]any{

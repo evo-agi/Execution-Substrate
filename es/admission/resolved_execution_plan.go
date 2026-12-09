@@ -731,7 +731,7 @@ func newResolvedRunProjection(plan resolvedExecutionPlan, host hostMaterializati
 	}
 	environment[platformStateOwnerUIDEnvKey] = strconv.Itoa(host.owner.UID)
 	environment[platformStateOwnerGIDEnvKey] = strconv.Itoa(host.owner.GID)
-	environment[platformStateOwnerSchemaEnvKey] = platformStateOwnerSchemaV1
+	environment[platformStateOwnerSchemaEnvKey] = platformStateOwnerSchema
 	environment["EXEC_RUN_ID"] = locator.RunID
 	environment[layout.runtimeIdentity.endpointEnvKey] = layout.runtimeIdentity.endpointURI
 	networkMode := "none"

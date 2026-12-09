@@ -20,7 +20,7 @@ const (
 	platformStateOwnerUIDEnvKey    = "EXEC_PLATFORM_STATE_OWNER_UID"
 	platformStateOwnerGIDEnvKey    = "EXEC_PLATFORM_STATE_OWNER_GID"
 	platformStateOwnerSchemaEnvKey = "EXEC_PLATFORM_STATE_OWNER_SCHEMA"
-	platformStateOwnerSchemaV1     = "v1"
+	platformStateOwnerSchema       = "v1"
 )
 
 type nomadClient struct {

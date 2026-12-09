@@ -197,13 +197,13 @@ func base64Field(obj map[string]any, key string, maxDecoded, maxChars int) ([]by
 
 func b64Chars(maxBytes int) int { return (maxBytes/3)*4 + []int{0, 2, 3}[maxBytes%3] }
 
-func ParseEvidenceFrameV1(raw []byte) (EvidenceFrameV1, error) {
-	var out EvidenceFrameV1
+func ParseEvidenceFrame(raw []byte) (EvidenceFrame, error) {
+	var out EvidenceFrame
 	obj, err := exactObject(raw, maxEvidenceFrameBytes, "schema", "version", "run_id", "entry_digest", "permit_digest", "source_instance_id", "epoch", "sequence", "producer_role", "qualified_clock_ref", "observed_time", "previous_record_hash", "payload_type", "payload_length", "payload_sha256", "payload", "record_hash")
 	if err != nil {
 		return out, err
 	}
-	if err = literalString(obj, "schema", "EvidenceFrameV1"); err != nil {
+	if err = literalString(obj, "schema", "EvidenceFrame"); err != nil {
 		return out, err
 	}
 	if err = literalInt(obj, "version", 1); err != nil {
@@ -242,7 +242,7 @@ func ParseEvidenceFrameV1(raw []byte) (EvidenceFrameV1, error) {
 	if out.Sequence == 1 && out.PreviousRecordHash != "0000000000000000000000000000000000000000000000000000000000000000" {
 		return out, structuralError("initial previous_record_hash")
 	}
-	if out.PayloadType, err = enumField(obj, "payload_type", "SupervisorStartedV1", "SupervisorExitObservedV1", "SupervisorReapedV1", "NamespaceDrainedV1", "SourceCompleteV1"); err != nil {
+	if out.PayloadType, err = enumField(obj, "payload_type", "SupervisorStarted", "SupervisorExitObserved", "SupervisorReaped", "NamespaceDrained", "SourceComplete"); err != nil {
 		return out, err
 	}
 	if out.PayloadLength, err = intField(obj, "payload_length", 0, maxEvidencePayloadBytes); err != nil {
@@ -263,7 +263,7 @@ func ParseEvidenceFrameV1(raw []byte) (EvidenceFrameV1, error) {
 	if out.PayloadValue, err = parseEvidencePayload(out.PayloadType, out.Payload); err != nil {
 		return out, err
 	}
-	if completed, ok := out.PayloadValue.(SourceCompleteV1); ok && completed.LastNonfinalRecordHash != out.PreviousRecordHash {
+	if completed, ok := out.PayloadValue.(SourceComplete); ok && completed.LastNonfinalRecordHash != out.PreviousRecordHash {
 		return out, structuralError("last_nonfinal_record_hash")
 	}
 	if out.PayloadSHA256 != hashDomain("R6J-OBS-PAYLOAD/v1", out.Payload) {
@@ -279,19 +279,19 @@ func ParseEvidenceFrameV1(raw []byte) (EvidenceFrameV1, error) {
 	if err != nil || out.RecordHash != hashDomain("R6J-OBS-RECORD/v1", coreBytes) {
 		return out, structuralError("record_hash")
 	}
-	out.Schema = "EvidenceFrameV1"
+	out.Schema = "EvidenceFrame"
 	out.Version = 1
 	out.ProducerRole = "es/outsideobserver"
 	return out, nil
 }
 
-func ParseAckV1(raw []byte) (AckV1, error) {
-	var out AckV1
+func ParseAck(raw []byte) (Ack, error) {
+	var out Ack
 	obj, err := exactObject(raw, maxAckBytes, "schema", "version", "run_id", "source_instance_id", "epoch", "sequence", "record_hash", "journal_segment_id", "durable_offset", "source_state", "commit_id")
 	if err != nil {
 		return out, err
 	}
-	if err = literalString(obj, "schema", "AckV1"); err != nil {
+	if err = literalString(obj, "schema", "Ack"); err != nil {
 		return out, err
 	}
 	if err = literalInt(obj, "version", 1); err != nil {
@@ -324,18 +324,18 @@ func ParseAckV1(raw []byte) (AckV1, error) {
 	if out.CommitID, err = hexField(obj, "commit_id", 64); err != nil {
 		return out, err
 	}
-	out.Schema = "AckV1"
+	out.Schema = "Ack"
 	out.Version = 1
 	return out, nil
 }
 
-func ParseJournalHeaderV2(raw []byte) (JournalHeaderV2, error) {
-	var out JournalHeaderV2
+func ParseJournalHeader(raw []byte) (JournalHeader, error) {
+	var out JournalHeader
 	obj, err := exactObject(raw, maxCanonicalBytes, "endpoint_nonce", "entry_digest", "epoch", "journal_identity_sha256", "journal_nonce", "observer_session_nonce", "observer_spiffe_id", "permit_consumption_receipt_sha256", "permit_digest", "receiver_session_nonce", "receiver_spiffe_id", "run_id", "schema", "session_binding_sha256", "source_instance_id", "version")
 	if err != nil {
 		return out, err
 	}
-	if err = literalString(obj, "schema", "JournalHeaderV2"); err != nil {
+	if err = literalString(obj, "schema", "JournalHeader"); err != nil {
 		return out, err
 	}
 	if err = literalInt(obj, "version", 2); err != nil {
@@ -391,20 +391,20 @@ func ParseJournalHeaderV2(raw []byte) (JournalHeaderV2, error) {
 	if err != nil || out.JournalIdentitySHA256 != hashDomain("R6J-JOURNAL-IDENTITY/v2", wider) {
 		return out, structuralError("journal_identity_sha256")
 	}
-	out.Schema = "JournalHeaderV2"
+	out.Schema = "JournalHeader"
 	out.Version = 2
 	out.ObserverSPIFFEID = observerSPIFFEID
 	out.ReceiverSPIFFEID = receiverSPIFFEID
 	return out, nil
 }
 
-func ParseJournalFrameV2(raw []byte) (JournalFrameV2, error) {
-	var out JournalFrameV2
+func ParseJournalFrame(raw []byte) (JournalFrame, error) {
+	var out JournalFrame
 	obj, err := exactObject(raw, maxJournalFrameBytes, "evidence_record_hash", "exact_frame_bytes_b64url", "frame_length", "frame_sha256", "journal_identity_sha256", "payload_type", "schema", "session_binding_sha256", "source_sequence", "transaction_kind", "transaction_sequence", "version")
 	if err != nil {
 		return out, err
 	}
-	if err = literalString(obj, "schema", "JournalFrameV2"); err != nil {
+	if err = literalString(obj, "schema", "JournalFrame"); err != nil {
 		return out, err
 	}
 	if err = literalInt(obj, "version", 2); err != nil {
@@ -430,7 +430,7 @@ func ParseJournalFrameV2(raw []byte) (JournalFrameV2, error) {
 			return out, err
 		}
 	}
-	if out.PayloadType, err = enumField(obj, "payload_type", "SupervisorStartedV1", "SupervisorExitObservedV1", "SupervisorReapedV1", "NamespaceDrainedV1", "SourceCompleteV1"); err != nil {
+	if out.PayloadType, err = enumField(obj, "payload_type", "SupervisorStarted", "SupervisorExitObserved", "SupervisorReaped", "NamespaceDrained", "SourceComplete"); err != nil {
 		return out, err
 	}
 	if out.TransactionKind, err = enumField(obj, "transaction_kind", "EVIDENCE", "COMPLETE", "ABORT"); err != nil {
@@ -445,14 +445,14 @@ func ParseJournalFrameV2(raw []byte) (JournalFrameV2, error) {
 	if out.FrameSHA256 != hashDomain("R6J-JOURNAL-FRAME/v2", out.ExactFrameBytes) {
 		return out, structuralError("frame_sha256")
 	}
-	if out.EmbeddedFrame, err = ParseEvidenceFrameV1(out.ExactFrameBytes); err != nil {
+	if out.EmbeddedFrame, err = ParseEvidenceFrame(out.ExactFrameBytes); err != nil {
 		return out, err
 	}
 	if out.EvidenceRecordHash != out.EmbeddedFrame.RecordHash || out.PayloadType != out.EmbeddedFrame.PayloadType || out.SourceSequence != out.EmbeddedFrame.Sequence {
 		return out, structuralError("embedded frame binding")
 	}
 	kind := "EVIDENCE"
-	if completed, ok := out.EmbeddedFrame.PayloadValue.(SourceCompleteV1); ok {
+	if completed, ok := out.EmbeddedFrame.PayloadValue.(SourceComplete); ok {
 		if completed.EvidenceFailure {
 			kind = "ABORT"
 		} else {
@@ -462,18 +462,18 @@ func ParseJournalFrameV2(raw []byte) (JournalFrameV2, error) {
 	if out.TransactionKind != kind {
 		return out, structuralError("transaction_kind")
 	}
-	out.Schema = "JournalFrameV2"
+	out.Schema = "JournalFrame"
 	out.Version = 2
 	return out, nil
 }
 
-func ParseJournalCommitV2(raw []byte) (JournalCommitV2, error) {
-	var out JournalCommitV2
+func ParseJournalCommit(raw []byte) (JournalCommit, error) {
+	var out JournalCommit
 	obj, err := exactObject(raw, maxCanonicalBytes, "commit_hash", "commit_id", "durable_offset_after_commit", "evidence_record_hash", "frame_record_sha256", "journal_identity_sha256", "next_source_state", "previous_commit_hash", "schema", "session_binding_sha256", "source_sequence", "transaction_kind", "transaction_payload_sha256", "transaction_sequence", "version")
 	if err != nil {
 		return out, err
 	}
-	if err = literalString(obj, "schema", "JournalCommitV2"); err != nil {
+	if err = literalString(obj, "schema", "JournalCommit"); err != nil {
 		return out, err
 	}
 	if err = literalInt(obj, "version", 2); err != nil {
@@ -523,7 +523,7 @@ func ParseJournalCommitV2(raw []byte) (JournalCommitV2, error) {
 	if err != nil || out.CommitID != hashDomain("R6J-JOURNAL-COMMIT-ID/v2", commitBytes) {
 		return out, structuralError("commit_id")
 	}
-	out.Schema = "JournalCommitV2"
+	out.Schema = "JournalCommit"
 	out.Version = 2
 	return out, nil
 }
@@ -554,13 +554,13 @@ func parseLimits(v any) (ProtocolLimits, error) {
 	return out, nil
 }
 
-func ParseObserverHelloV1(raw []byte) (ObserverHelloV1, error) {
-	var out ObserverHelloV1
+func ParseObserverHello(raw []byte) (ObserverHello, error) {
+	var out ObserverHello
 	obj, err := exactObject(raw, maxHelloBytes, "schema", "version", "run_id", "entry_digest", "permit_digest", "permit_nonce", "source_instance_id", "epoch", "observer_session_nonce", "endpoint_nonce", "observer_spiffe_id", "expected_receiver_spiffe_id", "requested_limits")
 	if err != nil {
 		return out, err
 	}
-	if err = literalString(obj, "schema", "ObserverHelloV1"); err != nil {
+	if err = literalString(obj, "schema", "ObserverHello"); err != nil {
 		return out, err
 	}
 	if err = literalInt(obj, "version", 1); err != nil {
@@ -598,20 +598,20 @@ func ParseObserverHelloV1(raw []byte) (ObserverHelloV1, error) {
 	if out.RequestedLimits, err = parseLimits(obj["requested_limits"]); err != nil {
 		return out, err
 	}
-	out.Schema = "ObserverHelloV1"
+	out.Schema = "ObserverHello"
 	out.Version = 1
 	out.ObserverSPIFFEID = observerSPIFFEID
 	out.ExpectedReceiverSPIFFEID = receiverSPIFFEID
 	return out, nil
 }
 
-func ParseReceiverHelloV1(raw []byte) (ReceiverHelloV1, error) {
-	var out ReceiverHelloV1
+func ParseReceiverHello(raw []byte) (ReceiverHello, error) {
+	var out ReceiverHello
 	obj, err := exactObject(raw, maxHelloBytes, "schema", "version", "run_id", "entry_digest", "receiver_session_nonce", "endpoint_nonce", "receiver_spiffe_id", "expected_observer_spiffe_id", "accepted_limits")
 	if err != nil {
 		return out, err
 	}
-	if err = literalString(obj, "schema", "ReceiverHelloV1"); err != nil {
+	if err = literalString(obj, "schema", "ReceiverHello"); err != nil {
 		return out, err
 	}
 	if err = literalInt(obj, "version", 1); err != nil {
@@ -638,7 +638,7 @@ func ParseReceiverHelloV1(raw []byte) (ReceiverHelloV1, error) {
 	if out.AcceptedLimits, err = parseLimits(obj["accepted_limits"]); err != nil {
 		return out, err
 	}
-	out.Schema = "ReceiverHelloV1"
+	out.Schema = "ReceiverHello"
 	out.Version = 1
 	out.ReceiverSPIFFEID = receiverSPIFFEID
 	out.ExpectedObserverSPIFFEID = observerSPIFFEID
@@ -647,8 +647,8 @@ func ParseReceiverHelloV1(raw []byte) (ReceiverHelloV1, error) {
 
 func parseEvidencePayload(kind string, raw []byte) (any, error) {
 	switch kind {
-	case "SupervisorStartedV1":
-		var out SupervisorStartedV1
+	case "SupervisorStarted":
+		var out SupervisorStarted
 		obj, err := exactObject(raw, maxEvidencePayloadBytes, "schema", "parent_pid", "pid", "process_group_id", "proc_start_token", "pid_namespace_device", "pid_namespace_inode", "mount_namespace_device", "mount_namespace_inode", "executable_sha256", "pidfd_bound", "execution_authority_digest")
 		if err != nil {
 			return nil, err
@@ -688,8 +688,8 @@ func parseEvidencePayload(kind string, raw []byte) (any, error) {
 			return nil, err
 		}
 		return out, nil
-	case "SupervisorExitObservedV1":
-		var out SupervisorExitObservedV1
+	case "SupervisorExitObserved":
+		var out SupervisorExitObserved
 		obj, err := exactObject(raw, maxEvidencePayloadBytes, "schema", "pid", "proc_start_token", "wait_code_kind", "exit_code", "signal", "core_dumped", "observed_by_pid", "identity_match")
 		if err != nil {
 			return nil, err
@@ -740,8 +740,8 @@ func parseEvidencePayload(kind string, raw []byte) (any, error) {
 		}
 		out.IdentityMatch = true
 		return out, nil
-	case "SupervisorReapedV1":
-		var out SupervisorReapedV1
+	case "SupervisorReaped":
+		var out SupervisorReaped
 		obj, err := exactObject(raw, maxEvidencePayloadBytes, "schema", "pid", "proc_start_token", "pidfd_bound", "reap_count", "wait_owner_pid", "terminal_status_sha256")
 		if err != nil {
 			return nil, err
@@ -771,8 +771,8 @@ func parseEvidencePayload(kind string, raw []byte) (any, error) {
 			return nil, err
 		}
 		return out, nil
-	case "NamespaceDrainedV1":
-		var out NamespaceDrainedV1
+	case "NamespaceDrained":
+		var out NamespaceDrained
 		obj, err := exactObject(raw, maxEvidencePayloadBytes, "schema", "supervisor_pid", "term_signal_count", "kill_signal_count", "reaped_descendant_count", "remaining_pids", "waitid_all_result")
 		if err != nil {
 			return nil, err
@@ -801,8 +801,8 @@ func parseEvidencePayload(kind string, raw []byte) (any, error) {
 		}
 		out.WaitIDAllResult = "ECHILD"
 		return out, nil
-	case "SourceCompleteV1":
-		var out SourceCompleteV1
+	case "SourceComplete":
+		var out SourceComplete
 		obj, err := exactObject(raw, maxEvidencePayloadBytes, "schema", "result_kind", "supervisor_terminal_status_sha256", "supervisor_reaped_once", "namespace_drained", "last_nonfinal_record_hash", "evidence_failure", "terminal_reason")
 		if err != nil {
 			return nil, err

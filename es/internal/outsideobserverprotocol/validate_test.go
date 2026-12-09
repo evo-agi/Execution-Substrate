@@ -34,25 +34,25 @@ func testDomain(domain string, raw []byte) string {
 
 func testPayload(kind string) map[string]any {
 	switch kind {
-	case "SupervisorStartedV1":
+	case "SupervisorStarted":
 		return map[string]any{"schema": kind, "parent_pid": 1, "pid": 2, "process_group_id": 2,
 			"proc_start_token": "42", "pid_namespace_device": 1, "pid_namespace_inode": 2,
 			"mount_namespace_device": 3, "mount_namespace_inode": 4,
 			"executable_sha256": testOneHash, "pidfd_bound": true,
 			"execution_authority_digest": testOneHash}
-	case "SupervisorExitObservedV1":
+	case "SupervisorExitObserved":
 		return map[string]any{"schema": kind, "pid": 2, "proc_start_token": "42",
 			"wait_code_kind": "exited", "exit_code": 0, "signal": nil, "core_dumped": false,
 			"observed_by_pid": 1, "identity_match": true}
-	case "SupervisorReapedV1":
+	case "SupervisorReaped":
 		return map[string]any{"schema": kind, "pid": 2, "proc_start_token": "42",
 			"pidfd_bound": true, "reap_count": 1, "wait_owner_pid": 1,
 			"terminal_status_sha256": testOneHash}
-	case "NamespaceDrainedV1":
+	case "NamespaceDrained":
 		return map[string]any{"schema": kind, "supervisor_pid": 2, "term_signal_count": 0,
 			"kill_signal_count": 0, "reaped_descendant_count": 0,
 			"remaining_pids": []any{}, "waitid_all_result": "ECHILD"}
-	case "SourceCompleteV1":
+	case "SourceComplete":
 		return map[string]any{"schema": kind, "result_kind": "success",
 			"supervisor_terminal_status_sha256": testOneHash, "supervisor_reaped_once": true,
 			"namespace_drained": true, "last_nonfinal_record_hash": testZeroHash,
@@ -64,7 +64,7 @@ func testPayload(kind string) map[string]any {
 func testFrame(t *testing.T, kind string) map[string]any {
 	t.Helper()
 	payload := testJSON(t, testPayload(kind))
-	f := map[string]any{"schema": "EvidenceFrameV1", "version": 1, "run_id": "stage-a",
+	f := map[string]any{"schema": "EvidenceFrame", "version": 1, "run_id": "stage-a",
 		"entry_digest": testOneHash, "permit_digest": testOneHash,
 		"source_instance_id": "source-1", "epoch": 1, "sequence": 1,
 		"producer_role": "es/outsideobserver", "qualified_clock_ref": "clock-1",
@@ -77,7 +77,7 @@ func testFrame(t *testing.T, kind string) map[string]any {
 }
 
 func testAck() map[string]any {
-	return map[string]any{"schema": "AckV1", "version": 1, "run_id": "stage-a",
+	return map[string]any{"schema": "Ack", "version": 1, "run_id": "stage-a",
 		"source_instance_id": "source-1", "epoch": 1, "sequence": 1,
 		"record_hash": testOneHash, "journal_segment_id": testOneHash,
 		"durable_offset": 1, "source_state": "OPEN", "commit_id": testOneHash}
@@ -97,16 +97,16 @@ func testHeader(t *testing.T) map[string]any {
 	core["journal_nonce"] = testNonce
 	core["session_binding_sha256"] = session
 	core["journal_identity_sha256"] = wider
-	core["schema"] = "JournalHeaderV2"
+	core["schema"] = "JournalHeader"
 	core["version"] = 2
 	return core
 }
 
 func testJournalFrame(t *testing.T) map[string]any {
 	t.Helper()
-	f := testFrame(t, "SupervisorStartedV1")
+	f := testFrame(t, "SupervisorStarted")
 	raw := testJSON(t, f)
-	return map[string]any{"schema": "JournalFrameV2", "version": 2,
+	return map[string]any{"schema": "JournalFrame", "version": 2,
 		"evidence_record_hash": f["record_hash"], "exact_frame_bytes_b64url": base64.RawURLEncoding.EncodeToString(raw),
 		"frame_length": len(raw), "frame_sha256": testDomain("R6J-JOURNAL-FRAME/v2", raw),
 		"journal_identity_sha256": testOneHash, "payload_type": f["payload_type"],
@@ -116,7 +116,7 @@ func testJournalFrame(t *testing.T) map[string]any {
 
 func testCommit(t *testing.T) map[string]any {
 	t.Helper()
-	c := map[string]any{"schema": "JournalCommitV2", "version": 2,
+	c := map[string]any{"schema": "JournalCommit", "version": 2,
 		"durable_offset_after_commit": 100, "evidence_record_hash": testOneHash,
 		"frame_record_sha256": testOneHash, "journal_identity_sha256": testOneHash,
 		"next_source_state": "OPEN", "previous_commit_hash": testZeroHash,
@@ -138,7 +138,7 @@ func testLimits() map[string]any {
 }
 
 func testObserverHello() map[string]any {
-	return map[string]any{"schema": "ObserverHelloV1", "version": 1,
+	return map[string]any{"schema": "ObserverHello", "version": 1,
 		"run_id": "stage-a", "entry_digest": testOneHash, "permit_digest": testOneHash,
 		"permit_nonce": testNonce, "source_instance_id": "source-1", "epoch": 1,
 		"observer_session_nonce": testNonce, "endpoint_nonce": testNonce,
@@ -147,7 +147,7 @@ func testObserverHello() map[string]any {
 }
 
 func testReceiverHello() map[string]any {
-	return map[string]any{"schema": "ReceiverHelloV1", "version": 1,
+	return map[string]any{"schema": "ReceiverHello", "version": 1,
 		"run_id": "stage-a", "entry_digest": testOneHash,
 		"receiver_session_nonce": testNonce, "endpoint_nonce": testNonce,
 		"receiver_spiffe_id": receiverSPIFFEID, "expected_observer_spiffe_id": observerSPIFFEID,
@@ -155,11 +155,11 @@ func testReceiverHello() map[string]any {
 }
 
 func TestEvidenceFrameSeventeenFieldsAndHashPreimage(t *testing.T) {
-	f := testFrame(t, "SupervisorStartedV1")
+	f := testFrame(t, "SupervisorStarted")
 	if len(f) != 17 {
 		t.Fatalf("complete field count=%d", len(f))
 	}
-	got, err := ParseEvidenceFrameV1(testJSON(t, f))
+	got, err := ParseEvidenceFrame(testJSON(t, f))
 	if err != nil || got.RecordHash != f["record_hash"] {
 		t.Fatalf("complete frame refused: %v", err)
 	}
@@ -185,17 +185,17 @@ func TestEvidenceFrameSeventeenFieldsAndHashPreimage(t *testing.T) {
 				broken[k] = v
 			}
 		}
-		if _, err := ParseEvidenceFrameV1(testJSON(t, broken)); err == nil {
+		if _, err := ParseEvidenceFrame(testJSON(t, broken)); err == nil {
 			t.Fatalf("missing %s accepted", key)
 		}
-		typed := testFrame(t, "SupervisorStartedV1")
+		typed := testFrame(t, "SupervisorStarted")
 		typed[key] = []any{}
-		if _, err := ParseEvidenceFrameV1(testJSON(t, typed)); err == nil {
+		if _, err := ParseEvidenceFrame(testJSON(t, typed)); err == nil {
 			t.Errorf("wrong JSON kind for %s accepted", key)
 		}
 	}
 	f["unknown"] = true
-	if _, err := ParseEvidenceFrameV1(testJSON(t, f)); err == nil {
+	if _, err := ParseEvidenceFrame(testJSON(t, f)); err == nil {
 		t.Fatal("extra field accepted")
 	}
 }
@@ -207,12 +207,12 @@ func TestEverySelectedShapeClosedAndTyped(t *testing.T) {
 		parse  func([]byte) error
 		ints   []string
 	}{
-		{"AckV1", func(*testing.T) map[string]any { return testAck() }, func(b []byte) error { _, e := ParseAckV1(b); return e }, []string{"version", "epoch", "sequence", "durable_offset"}},
-		{"JournalHeaderV2", testHeader, func(b []byte) error { _, e := ParseJournalHeaderV2(b); return e }, []string{"version", "epoch"}},
-		{"JournalFrameV2", testJournalFrame, func(b []byte) error { _, e := ParseJournalFrameV2(b); return e }, []string{"version", "frame_length", "source_sequence", "transaction_sequence"}},
-		{"JournalCommitV2", testCommit, func(b []byte) error { _, e := ParseJournalCommitV2(b); return e }, []string{"version", "durable_offset_after_commit", "source_sequence", "transaction_sequence"}},
-		{"ObserverHelloV1", func(*testing.T) map[string]any { return testObserverHello() }, func(b []byte) error { _, e := ParseObserverHelloV1(b); return e }, []string{"version", "epoch"}},
-		{"ReceiverHelloV1", func(*testing.T) map[string]any { return testReceiverHello() }, func(b []byte) error { _, e := ParseReceiverHelloV1(b); return e }, []string{"version"}},
+		{"Ack", func(*testing.T) map[string]any { return testAck() }, func(b []byte) error { _, e := ParseAck(b); return e }, []string{"version", "epoch", "sequence", "durable_offset"}},
+		{"JournalHeader", testHeader, func(b []byte) error { _, e := ParseJournalHeader(b); return e }, []string{"version", "epoch"}},
+		{"JournalFrame", testJournalFrame, func(b []byte) error { _, e := ParseJournalFrame(b); return e }, []string{"version", "frame_length", "source_sequence", "transaction_sequence"}},
+		{"JournalCommit", testCommit, func(b []byte) error { _, e := ParseJournalCommit(b); return e }, []string{"version", "durable_offset_after_commit", "source_sequence", "transaction_sequence"}},
+		{"ObserverHello", func(*testing.T) map[string]any { return testObserverHello() }, func(b []byte) error { _, e := ParseObserverHello(b); return e }, []string{"version", "epoch"}},
+		{"ReceiverHello", func(*testing.T) map[string]any { return testReceiverHello() }, func(b []byte) error { _, e := ParseReceiverHello(b); return e }, []string{"version"}},
 	}
 	for _, s := range shapes {
 		t.Run(s.name, func(t *testing.T) {
@@ -255,10 +255,10 @@ func TestEverySelectedShapeClosedAndTyped(t *testing.T) {
 }
 
 func TestFiveEvidencePayloadsAndLocalRefusals(t *testing.T) {
-	for _, kind := range []string{"SupervisorStartedV1", "SupervisorExitObservedV1", "SupervisorReapedV1", "NamespaceDrainedV1", "SourceCompleteV1"} {
+	for _, kind := range []string{"SupervisorStarted", "SupervisorExitObserved", "SupervisorReaped", "NamespaceDrained", "SourceComplete"} {
 		t.Run(kind, func(t *testing.T) {
 			f := testFrame(t, kind)
-			if _, err := ParseEvidenceFrameV1(testJSON(t, f)); err != nil {
+			if _, err := ParseEvidenceFrame(testJSON(t, f)); err != nil {
 				t.Fatalf("valid payload refused: %v", err)
 			}
 			payload := testPayload(kind)
@@ -270,49 +270,49 @@ func TestFiveEvidencePayloadsAndLocalRefusals(t *testing.T) {
 					}
 				}
 				setTestFramePayload(t, f, broken)
-				if _, err := ParseEvidenceFrameV1(testJSON(t, f)); err == nil {
+				if _, err := ParseEvidenceFrame(testJSON(t, f)); err == nil {
 					t.Errorf("missing nested %s accepted", key)
 				}
 				typed := testPayload(kind)
 				typed[key] = map[string]any{}
 				setTestFramePayload(t, f, typed)
-				if _, err := ParseEvidenceFrameV1(testJSON(t, f)); err == nil {
+				if _, err := ParseEvidenceFrame(testJSON(t, f)); err == nil {
 					t.Errorf("wrong nested JSON kind for %s accepted", key)
 				}
 			}
 			payload["unknown"] = true
 			setTestFramePayload(t, f, payload)
-			if _, err := ParseEvidenceFrameV1(testJSON(t, f)); err == nil {
+			if _, err := ParseEvidenceFrame(testJSON(t, f)); err == nil {
 				t.Error("extra nested accepted")
 			}
 		})
 	}
-	wrongDispatch := testFrame(t, "SupervisorStartedV1")
-	wrongDispatch["payload_type"] = "SupervisorReapedV1"
+	wrongDispatch := testFrame(t, "SupervisorStarted")
+	wrongDispatch["payload_type"] = "SupervisorReaped"
 	delete(wrongDispatch, "record_hash")
 	wrongDispatch["record_hash"] = testDomain("R6J-OBS-RECORD/v1", testJSON(t, wrongDispatch))
-	if _, err := ParseEvidenceFrameV1(testJSON(t, wrongDispatch)); err == nil {
+	if _, err := ParseEvidenceFrame(testJSON(t, wrongDispatch)); err == nil {
 		t.Error("wrong selected payload dispatch accepted")
 	}
 	for _, tc := range []struct {
 		kind, key string
 		bad       any
 	}{
-		{"SupervisorStartedV1", "parent_pid", true}, {"SupervisorStartedV1", "pid", json.Number("4294967296")},
-		{"SupervisorStartedV1", "process_group_id", 3}, {"SupervisorStartedV1", "pidfd_bound", false},
-		{"SupervisorExitObservedV1", "signal", 2}, {"SupervisorExitObservedV1", "core_dumped", true},
-		{"SupervisorExitObservedV1", "proc_start_token", "\x7f"},
-		{"SupervisorReapedV1", "reap_count", true}, {"NamespaceDrainedV1", "remaining_pids", []int{2}},
-		{"NamespaceDrainedV1", "term_signal_count", json.Number("9223372036854775808")},
-		{"SourceCompleteV1", "evidence_failure", true}, {"SourceCompleteV1", "last_nonfinal_record_hash", testOneHash},
-		{"SourceCompleteV1", "terminal_reason", "\x7f"},
+		{"SupervisorStarted", "parent_pid", true}, {"SupervisorStarted", "pid", json.Number("4294967296")},
+		{"SupervisorStarted", "process_group_id", 3}, {"SupervisorStarted", "pidfd_bound", false},
+		{"SupervisorExitObserved", "signal", 2}, {"SupervisorExitObserved", "core_dumped", true},
+		{"SupervisorExitObserved", "proc_start_token", "\x7f"},
+		{"SupervisorReaped", "reap_count", true}, {"NamespaceDrained", "remaining_pids", []int{2}},
+		{"NamespaceDrained", "term_signal_count", json.Number("9223372036854775808")},
+		{"SourceComplete", "evidence_failure", true}, {"SourceComplete", "last_nonfinal_record_hash", testOneHash},
+		{"SourceComplete", "terminal_reason", "\x7f"},
 	} {
 		t.Run(tc.kind+"/"+tc.key, func(t *testing.T) {
 			f := testFrame(t, tc.kind)
 			p := testPayload(tc.kind)
 			p[tc.key] = tc.bad
 			setTestFramePayload(t, f, p)
-			if _, err := ParseEvidenceFrameV1(testJSON(t, f)); err == nil {
+			if _, err := ParseEvidenceFrame(testJSON(t, f)); err == nil {
 				t.Fatal("contradictory payload accepted")
 			}
 		})
@@ -330,11 +330,11 @@ func setTestFramePayload(t *testing.T, frame map[string]any, payload map[string]
 }
 
 func TestLocalHashesBoundsAndBase64(t *testing.T) {
-	f := testFrame(t, "SupervisorStartedV1")
+	f := testFrame(t, "SupervisorStarted")
 	for _, key := range []string{"epoch", "sequence", "observed_time", "payload_length"} {
 		orig := f[key]
 		f[key] = true
-		if _, err := ParseEvidenceFrameV1(testJSON(t, f)); err == nil {
+		if _, err := ParseEvidenceFrame(testJSON(t, f)); err == nil {
 			t.Errorf("boolean %s accepted", key)
 		}
 		f[key] = orig
@@ -350,7 +350,7 @@ func TestLocalHashesBoundsAndBase64(t *testing.T) {
 	} {
 		orig := f[tc.key]
 		f[tc.key] = tc.bad
-		if _, err := ParseEvidenceFrameV1(testJSON(t, f)); err == nil {
+		if _, err := ParseEvidenceFrame(testJSON(t, f)); err == nil {
 			t.Errorf("bad %s accepted", tc.key)
 		}
 		f[tc.key] = orig
@@ -358,34 +358,34 @@ func TestLocalHashesBoundsAndBase64(t *testing.T) {
 	f["epoch"] = json.Number("9007199254740993")
 	delete(f, "record_hash")
 	f["record_hash"] = testDomain("R6J-OBS-RECORD/v1", testJSON(t, f))
-	if _, err := ParseEvidenceFrameV1(testJSON(t, f)); err != nil {
+	if _, err := ParseEvidenceFrame(testJSON(t, f)); err != nil {
 		t.Fatalf("exact >2^53 token refused: %v", err)
 	}
 	a := testAck()
 	for _, key := range []string{"epoch", "sequence", "durable_offset"} {
 		orig := a[key]
 		a[key] = json.Number("9223372036854775808")
-		if _, err := ParseAckV1(testJSON(t, a)); err == nil {
+		if _, err := ParseAck(testJSON(t, a)); err == nil {
 			t.Errorf("overflow %s accepted", key)
 		}
 		a[key] = orig
 	}
 	a["sequence"] = 16385
-	if _, err := ParseAckV1(testJSON(t, a)); err == nil {
+	if _, err := ParseAck(testJSON(t, a)); err == nil {
 		t.Error("Ack sequence overflow accepted")
 	}
 	h := testObserverHello()
 	limits := h["requested_limits"].(map[string]any)
 	limits["max_sources"] = true
-	if _, err := ParseObserverHelloV1(testJSON(t, h)); err == nil {
+	if _, err := ParseObserverHello(testJSON(t, h)); err == nil {
 		t.Error("boolean nested fixed limit accepted")
 	}
 	limits["max_sources"] = 64
 	limits["unknown"] = 1
-	if _, err := ParseObserverHelloV1(testJSON(t, h)); err == nil {
+	if _, err := ParseObserverHello(testJSON(t, h)); err == nil {
 		t.Error("extra nested limit accepted")
 	}
-	if _, err := ParseEvidenceFrameV1([]byte(strings.Repeat("x", maxEvidenceFrameBytes+1))); err == nil {
+	if _, err := ParseEvidenceFrame([]byte(strings.Repeat("x", maxEvidenceFrameBytes+1))); err == nil {
 		t.Error("oversize frame accepted")
 	}
 }
@@ -393,35 +393,35 @@ func TestLocalHashesBoundsAndBase64(t *testing.T) {
 func TestJournalLocalSelfConsistencyDoesNotNeedHistory(t *testing.T) {
 	h := testHeader(t)
 	h["session_binding_sha256"] = testZeroHash
-	if _, err := ParseJournalHeaderV2(testJSON(t, h)); err == nil {
+	if _, err := ParseJournalHeader(testJSON(t, h)); err == nil {
 		t.Error("wrong local session hash accepted")
 	}
 	j := testJournalFrame(t)
 	j["frame_sha256"] = testZeroHash
-	if _, err := ParseJournalFrameV2(testJSON(t, j)); err == nil {
+	if _, err := ParseJournalFrame(testJSON(t, j)); err == nil {
 		t.Error("wrong embedded frame hash accepted")
 	}
 	j = testJournalFrame(t)
 	j["transaction_kind"] = "COMPLETE"
-	if _, err := ParseJournalFrameV2(testJSON(t, j)); err == nil {
+	if _, err := ParseJournalFrame(testJSON(t, j)); err == nil {
 		t.Error("wrong local kind accepted")
 	}
 	c := testCommit(t)
 	c["commit_id"] = testZeroHash
-	if _, err := ParseJournalCommitV2(testJSON(t, c)); err == nil {
+	if _, err := ParseJournalCommit(testJSON(t, c)); err == nil {
 		t.Error("wrong split commit ID accepted")
 	}
 	c = testCommit(t)
 	c["next_source_state"] = "COMPLETE"
-	if _, err := ParseJournalCommitV2(testJSON(t, c)); err == nil {
+	if _, err := ParseJournalCommit(testJSON(t, c)); err == nil {
 		t.Error("wrong local state accepted")
 	}
 	for _, tc := range []struct {
 		failure bool
 		kind    string
 	}{{false, "COMPLETE"}, {true, "ABORT"}} {
-		frame := testFrame(t, "SourceCompleteV1")
-		payload := testPayload("SourceCompleteV1")
+		frame := testFrame(t, "SourceComplete")
+		payload := testPayload("SourceComplete")
 		payload["result_kind"] = "supervisor_failure"
 		payload["evidence_failure"] = tc.failure
 		setTestFramePayload(t, frame, payload)
@@ -431,9 +431,9 @@ func TestJournalLocalSelfConsistencyDoesNotNeedHistory(t *testing.T) {
 		wrapper["frame_length"] = len(raw)
 		wrapper["frame_sha256"] = testDomain("R6J-JOURNAL-FRAME/v2", raw)
 		wrapper["evidence_record_hash"] = frame["record_hash"]
-		wrapper["payload_type"] = "SourceCompleteV1"
+		wrapper["payload_type"] = "SourceComplete"
 		wrapper["transaction_kind"] = tc.kind
-		if _, err := ParseJournalFrameV2(testJSON(t, wrapper)); err != nil {
+		if _, err := ParseJournalFrame(testJSON(t, wrapper)); err != nil {
 			t.Errorf("non-success completion with evidence_failure=%t refused: %v", tc.failure, err)
 		}
 	}
@@ -497,19 +497,19 @@ func closeoutRefreshCommitHashes(t *testing.T, commit map[string]any) {
 func closeoutShapeFixture(t *testing.T, shape string) map[string]any {
 	t.Helper()
 	switch shape {
-	case "EvidenceFrameV1":
-		return testFrame(t, "SupervisorStartedV1")
-	case "AckV1":
+	case "EvidenceFrame":
+		return testFrame(t, "SupervisorStarted")
+	case "Ack":
 		return testAck()
-	case "JournalHeaderV2":
+	case "JournalHeader":
 		return testHeader(t)
-	case "JournalFrameV2":
+	case "JournalFrame":
 		return testJournalFrame(t)
-	case "JournalCommitV2":
+	case "JournalCommit":
 		return testCommit(t)
-	case "ObserverHelloV1":
+	case "ObserverHello":
 		return testObserverHello()
-	case "ReceiverHelloV1":
+	case "ReceiverHello":
 		return testReceiverHello()
 	default:
 		t.Fatalf("unknown closeout shape %q", shape)
@@ -519,26 +519,26 @@ func closeoutShapeFixture(t *testing.T, shape string) map[string]any {
 
 func closeoutParseShape(shape string, raw []byte) error {
 	switch shape {
-	case "EvidenceFrameV1":
-		_, err := ParseEvidenceFrameV1(raw)
+	case "EvidenceFrame":
+		_, err := ParseEvidenceFrame(raw)
 		return err
-	case "AckV1":
-		_, err := ParseAckV1(raw)
+	case "Ack":
+		_, err := ParseAck(raw)
 		return err
-	case "JournalHeaderV2":
-		_, err := ParseJournalHeaderV2(raw)
+	case "JournalHeader":
+		_, err := ParseJournalHeader(raw)
 		return err
-	case "JournalFrameV2":
-		_, err := ParseJournalFrameV2(raw)
+	case "JournalFrame":
+		_, err := ParseJournalFrame(raw)
 		return err
-	case "JournalCommitV2":
-		_, err := ParseJournalCommitV2(raw)
+	case "JournalCommit":
+		_, err := ParseJournalCommit(raw)
 		return err
-	case "ObserverHelloV1":
-		_, err := ParseObserverHelloV1(raw)
+	case "ObserverHello":
+		_, err := ParseObserverHello(raw)
 		return err
-	case "ReceiverHelloV1":
-		_, err := ParseReceiverHelloV1(raw)
+	case "ReceiverHello":
+		_, err := ParseReceiverHello(raw)
 		return err
 	default:
 		return structuralError("unknown test shape")
@@ -548,18 +548,18 @@ func closeoutParseShape(shape string, raw []byte) error {
 func closeoutRefreshShapeHashes(t *testing.T, shape string, obj map[string]any) {
 	t.Helper()
 	switch shape {
-	case "EvidenceFrameV1":
+	case "EvidenceFrame":
 		closeoutRefreshRecordHash(t, obj)
-	case "JournalHeaderV2":
+	case "JournalHeader":
 		closeoutRefreshHeaderHashes(t, obj)
-	case "JournalCommitV2":
+	case "JournalCommit":
 		closeoutRefreshCommitHashes(t, obj)
 	}
 }
 
 func closeoutSetJournalFrameSequence(t *testing.T, wrapper map[string]any, n int64) {
 	t.Helper()
-	frame := testFrame(t, "SupervisorStartedV1")
+	frame := testFrame(t, "SupervisorStarted")
 	frame["sequence"] = closeoutNumber(n)
 	closeoutRefreshRecordHash(t, frame)
 	raw := testJSON(t, frame)
@@ -580,28 +580,28 @@ func TestCloseoutSelectedTopLevelNumericKindAndBounds(t *testing.T) {
 		min, max      int64
 		lengthCoupled bool
 	}{
-		{"EvidenceFrameV1", "version", 1, 1, false},
-		{"EvidenceFrameV1", "epoch", 1, closeoutMaxI64, false},
-		{"EvidenceFrameV1", "sequence", 1, 16_384, false},
-		{"EvidenceFrameV1", "observed_time", closeoutMinI64, closeoutMaxI64, false},
-		{"EvidenceFrameV1", "payload_length", 0, 2_097_152, true},
-		{"AckV1", "version", 1, 1, false},
-		{"AckV1", "epoch", 1, closeoutMaxI64, false},
-		{"AckV1", "sequence", 1, 16_384, false},
-		{"AckV1", "durable_offset", 1, closeoutMaxI64, false},
-		{"JournalHeaderV2", "version", 2, 2, false},
-		{"JournalHeaderV2", "epoch", 1, closeoutMaxI64, false},
-		{"JournalFrameV2", "version", 2, 2, false},
-		{"JournalFrameV2", "frame_length", 1, 2_162_688, true},
-		{"JournalFrameV2", "source_sequence", 1, 16_384, false},
-		{"JournalFrameV2", "transaction_sequence", 1, 16_384, false},
-		{"JournalCommitV2", "version", 2, 2, false},
-		{"JournalCommitV2", "durable_offset_after_commit", 1, closeoutMaxI64, false},
-		{"JournalCommitV2", "source_sequence", 1, 16_384, false},
-		{"JournalCommitV2", "transaction_sequence", 1, 16_384, false},
-		{"ObserverHelloV1", "version", 1, 1, false},
-		{"ObserverHelloV1", "epoch", 1, closeoutMaxI64, false},
-		{"ReceiverHelloV1", "version", 1, 1, false},
+		{"EvidenceFrame", "version", 1, 1, false},
+		{"EvidenceFrame", "epoch", 1, closeoutMaxI64, false},
+		{"EvidenceFrame", "sequence", 1, 16_384, false},
+		{"EvidenceFrame", "observed_time", closeoutMinI64, closeoutMaxI64, false},
+		{"EvidenceFrame", "payload_length", 0, 2_097_152, true},
+		{"Ack", "version", 1, 1, false},
+		{"Ack", "epoch", 1, closeoutMaxI64, false},
+		{"Ack", "sequence", 1, 16_384, false},
+		{"Ack", "durable_offset", 1, closeoutMaxI64, false},
+		{"JournalHeader", "version", 2, 2, false},
+		{"JournalHeader", "epoch", 1, closeoutMaxI64, false},
+		{"JournalFrame", "version", 2, 2, false},
+		{"JournalFrame", "frame_length", 1, 2_162_688, true},
+		{"JournalFrame", "source_sequence", 1, 16_384, false},
+		{"JournalFrame", "transaction_sequence", 1, 16_384, false},
+		{"JournalCommit", "version", 2, 2, false},
+		{"JournalCommit", "durable_offset_after_commit", 1, closeoutMaxI64, false},
+		{"JournalCommit", "source_sequence", 1, 16_384, false},
+		{"JournalCommit", "transaction_sequence", 1, 16_384, false},
+		{"ObserverHello", "version", 1, 1, false},
+		{"ObserverHello", "epoch", 1, closeoutMaxI64, false},
+		{"ReceiverHello", "version", 1, 1, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.shape+"/"+tc.field, func(t *testing.T) {
@@ -638,9 +638,9 @@ func TestCloseoutSelectedTopLevelNumericKindAndBounds(t *testing.T) {
 			}{{"at-min", tc.min}, {"at-max", tc.max}} {
 				t.Run(edge.name, func(t *testing.T) {
 					obj := closeoutShapeFixture(t, tc.shape)
-					if tc.shape == "JournalFrameV2" && (tc.field == "source_sequence" || tc.field == "transaction_sequence") {
+					if tc.shape == "JournalFrame" && (tc.field == "source_sequence" || tc.field == "transaction_sequence") {
 						closeoutSetJournalFrameSequence(t, obj, edge.value)
-					} else if tc.shape == "JournalCommitV2" && (tc.field == "source_sequence" || tc.field == "transaction_sequence") {
+					} else if tc.shape == "JournalCommit" && (tc.field == "source_sequence" || tc.field == "transaction_sequence") {
 						obj["source_sequence"] = closeoutNumber(edge.value)
 						obj["transaction_sequence"] = closeoutNumber(edge.value)
 					} else {
@@ -672,8 +672,8 @@ func TestCloseoutBothHelloLimitsObjects(t *testing.T) {
 		{"session_aggregate_max_bytes", 67_108_864},
 	}
 	for _, shape := range []struct{ name, nested string }{
-		{"ObserverHelloV1", "requested_limits"},
-		{"ReceiverHelloV1", "accepted_limits"},
+		{"ObserverHello", "requested_limits"},
+		{"ReceiverHello", "accepted_limits"},
 	} {
 		t.Run(shape.name, func(t *testing.T) {
 			if err := closeoutParseShape(shape.name, testJSON(t, closeoutShapeFixture(t, shape.name))); err != nil {
@@ -722,12 +722,12 @@ func TestCloseoutBothHelloLimitsObjects(t *testing.T) {
 
 func closeoutPayloadFixture(kind, branch string) map[string]any {
 	payload := testPayload(kind)
-	if kind == "SupervisorExitObservedV1" && branch == "signaled" {
+	if kind == "SupervisorExitObserved" && branch == "signaled" {
 		payload["wait_code_kind"] = "signaled"
 		payload["exit_code"] = nil
 		payload["signal"] = 1
 	}
-	if kind == "SourceCompleteV1" && branch == "failure" {
+	if kind == "SourceComplete" && branch == "failure" {
 		payload["result_kind"] = "supervisor_failure"
 	}
 	return payload
@@ -737,35 +737,35 @@ func closeoutParsePayload(t *testing.T, kind string, payload map[string]any) err
 	t.Helper()
 	frame := testFrame(t, kind)
 	setTestFramePayload(t, frame, payload) // Rehash payload bytes, length, and frame record independently.
-	_, err := ParseEvidenceFrameV1(testJSON(t, frame))
+	_, err := ParseEvidenceFrame(testJSON(t, frame))
 	return err
 }
 
 func TestCloseoutFivePayloadNumericKindAndBounds(t *testing.T) {
-	// Every selected payload integer position appears once; SourceCompleteV1
+	// Every selected payload integer position appears once; SourceComplete
 	// has no integer position. Exit has a separate row for each branch number.
 	cases := []struct {
 		kind, branch, field string
 		min, max            int64
 	}{
-		{"SupervisorStartedV1", "", "parent_pid", 1, 1},
-		{"SupervisorStartedV1", "", "pid", 2, 4_294_967_295},
-		{"SupervisorStartedV1", "", "process_group_id", 2, 4_294_967_295},
-		{"SupervisorStartedV1", "", "pid_namespace_device", 0, closeoutMaxI64},
-		{"SupervisorStartedV1", "", "pid_namespace_inode", 0, closeoutMaxI64},
-		{"SupervisorStartedV1", "", "mount_namespace_device", 0, closeoutMaxI64},
-		{"SupervisorStartedV1", "", "mount_namespace_inode", 0, closeoutMaxI64},
-		{"SupervisorExitObservedV1", "exited", "pid", 2, 4_294_967_295},
-		{"SupervisorExitObservedV1", "exited", "exit_code", 0, 255},
-		{"SupervisorExitObservedV1", "signaled", "signal", 1, 64},
-		{"SupervisorExitObservedV1", "exited", "observed_by_pid", 1, 1},
-		{"SupervisorReapedV1", "", "pid", 2, 4_294_967_295},
-		{"SupervisorReapedV1", "", "reap_count", 1, 1},
-		{"SupervisorReapedV1", "", "wait_owner_pid", 1, 1},
-		{"NamespaceDrainedV1", "", "supervisor_pid", 2, 4_294_967_295},
-		{"NamespaceDrainedV1", "", "term_signal_count", 0, closeoutMaxI64},
-		{"NamespaceDrainedV1", "", "kill_signal_count", 0, closeoutMaxI64},
-		{"NamespaceDrainedV1", "", "reaped_descendant_count", 0, closeoutMaxI64},
+		{"SupervisorStarted", "", "parent_pid", 1, 1},
+		{"SupervisorStarted", "", "pid", 2, 4_294_967_295},
+		{"SupervisorStarted", "", "process_group_id", 2, 4_294_967_295},
+		{"SupervisorStarted", "", "pid_namespace_device", 0, closeoutMaxI64},
+		{"SupervisorStarted", "", "pid_namespace_inode", 0, closeoutMaxI64},
+		{"SupervisorStarted", "", "mount_namespace_device", 0, closeoutMaxI64},
+		{"SupervisorStarted", "", "mount_namespace_inode", 0, closeoutMaxI64},
+		{"SupervisorExitObserved", "exited", "pid", 2, 4_294_967_295},
+		{"SupervisorExitObserved", "exited", "exit_code", 0, 255},
+		{"SupervisorExitObserved", "signaled", "signal", 1, 64},
+		{"SupervisorExitObserved", "exited", "observed_by_pid", 1, 1},
+		{"SupervisorReaped", "", "pid", 2, 4_294_967_295},
+		{"SupervisorReaped", "", "reap_count", 1, 1},
+		{"SupervisorReaped", "", "wait_owner_pid", 1, 1},
+		{"NamespaceDrained", "", "supervisor_pid", 2, 4_294_967_295},
+		{"NamespaceDrained", "", "term_signal_count", 0, closeoutMaxI64},
+		{"NamespaceDrained", "", "kill_signal_count", 0, closeoutMaxI64},
+		{"NamespaceDrained", "", "reaped_descendant_count", 0, closeoutMaxI64},
 	}
 	for _, tc := range cases {
 		t.Run(tc.kind+"/"+tc.branch+"/"+tc.field, func(t *testing.T) {
@@ -804,7 +804,7 @@ func TestCloseoutFivePayloadNumericKindAndBounds(t *testing.T) {
 				t.Run(edge.name, func(t *testing.T) {
 					payload := closeoutPayloadFixture(tc.kind, tc.branch)
 					payload[tc.field] = closeoutNumber(edge.value)
-					if tc.kind == "SupervisorStartedV1" && (tc.field == "pid" || tc.field == "process_group_id") {
+					if tc.kind == "SupervisorStarted" && (tc.field == "pid" || tc.field == "process_group_id") {
 						payload["pid"] = closeoutNumber(edge.value)
 						payload["process_group_id"] = closeoutNumber(edge.value)
 					}
@@ -822,16 +822,16 @@ func TestCloseoutPayloadBooleanAndNullablePositions(t *testing.T) {
 		kind, branch, field   string
 		allowTrue, allowFalse bool
 	}{
-		{"SupervisorStartedV1", "", "pidfd_bound", true, false},
-		{"SupervisorExitObservedV1", "exited", "core_dumped", false, true},
-		{"SupervisorExitObservedV1", "signaled", "core_dumped", true, true},
-		{"SupervisorExitObservedV1", "exited", "identity_match", true, false},
-		{"SupervisorExitObservedV1", "signaled", "identity_match", true, false},
-		{"SupervisorReapedV1", "", "pidfd_bound", true, false},
-		{"SourceCompleteV1", "", "supervisor_reaped_once", true, false},
-		{"SourceCompleteV1", "", "namespace_drained", true, false},
-		{"SourceCompleteV1", "", "evidence_failure", false, true},
-		{"SourceCompleteV1", "failure", "evidence_failure", true, true},
+		{"SupervisorStarted", "", "pidfd_bound", true, false},
+		{"SupervisorExitObserved", "exited", "core_dumped", false, true},
+		{"SupervisorExitObserved", "signaled", "core_dumped", true, true},
+		{"SupervisorExitObserved", "exited", "identity_match", true, false},
+		{"SupervisorExitObserved", "signaled", "identity_match", true, false},
+		{"SupervisorReaped", "", "pidfd_bound", true, false},
+		{"SourceComplete", "", "supervisor_reaped_once", true, false},
+		{"SourceComplete", "", "namespace_drained", true, false},
+		{"SourceComplete", "", "evidence_failure", false, true},
+		{"SourceComplete", "failure", "evidence_failure", true, true},
 	}
 	for _, tc := range booleans {
 		t.Run(tc.kind+"/"+tc.branch+"/"+tc.field, func(t *testing.T) {
@@ -875,10 +875,10 @@ func TestCloseoutPayloadBooleanAndNullablePositions(t *testing.T) {
 		{"signaled", "signal", closeoutNumber(64), true},
 		{"signaled", "signal", nil, false},
 	} {
-		t.Run("SupervisorExitObservedV1/"+tc.branch+"/"+tc.field+"/"+strconv.FormatBool(tc.accepted)+"/"+string(testJSON(t, tc.value)), func(t *testing.T) {
-			payload := closeoutPayloadFixture("SupervisorExitObservedV1", tc.branch)
+		t.Run("SupervisorExitObserved/"+tc.branch+"/"+tc.field+"/"+strconv.FormatBool(tc.accepted)+"/"+string(testJSON(t, tc.value)), func(t *testing.T) {
+			payload := closeoutPayloadFixture("SupervisorExitObserved", tc.branch)
 			payload[tc.field] = tc.value
-			err := closeoutParsePayload(t, "SupervisorExitObservedV1", payload)
+			err := closeoutParsePayload(t, "SupervisorExitObserved", payload)
 			if tc.accepted && err != nil {
 				t.Fatalf("valid conditional value refused: %v", err)
 			}
@@ -965,74 +965,74 @@ func TestCloseoutSharedRangeSizeAndBase64Guards(t *testing.T) {
 			}
 		})
 	}
-	frame := testFrame(t, "SupervisorStartedV1")
-	if err := closeoutParseShape("EvidenceFrameV1", testJSON(t, frame)); err != nil {
+	frame := testFrame(t, "SupervisorStarted")
+	if err := closeoutParseShape("EvidenceFrame", testJSON(t, frame)); err != nil {
 		t.Fatalf("exact payload length baseline refused: %v", err)
 	}
 	frame["payload_length"] = closeoutNumber(int64(frame["payload_length"].(int) + 1))
 	closeoutRefreshRecordHash(t, frame)
-	closeoutExpectField(t, closeoutParseShape("EvidenceFrameV1", testJSON(t, frame)), "payload_length")
+	closeoutExpectField(t, closeoutParseShape("EvidenceFrame", testJSON(t, frame)), "payload_length")
 	wrapper := testJournalFrame(t)
 	wrapper["frame_length"] = closeoutNumber(int64(wrapper["frame_length"].(int) + 1))
-	closeoutExpectField(t, closeoutParseShape("JournalFrameV2", testJSON(t, wrapper)), "frame_length")
+	closeoutExpectField(t, closeoutParseShape("JournalFrame", testJSON(t, wrapper)), "frame_length")
 }
 
 func TestCloseoutIndependentHashesAndLocalBindings(t *testing.T) {
-	frame := testFrame(t, "SupervisorStartedV1")
+	frame := testFrame(t, "SupervisorStarted")
 	frame["epoch"] = closeoutNumber(9_007_199_254_740_993)
 	closeoutRefreshRecordHash(t, frame)
-	if err := closeoutParseShape("EvidenceFrameV1", testJSON(t, frame)); err != nil {
+	if err := closeoutParseShape("EvidenceFrame", testJSON(t, frame)); err != nil {
 		t.Fatalf("rehash with exact >2^53 epoch refused: %v", err)
 	}
 	frame["payload_sha256"] = testZeroHash
 	closeoutRefreshRecordHash(t, frame)
-	closeoutExpectField(t, closeoutParseShape("EvidenceFrameV1", testJSON(t, frame)), "payload_sha256")
-	frame = testFrame(t, "SupervisorStartedV1")
+	closeoutExpectField(t, closeoutParseShape("EvidenceFrame", testJSON(t, frame)), "payload_sha256")
+	frame = testFrame(t, "SupervisorStarted")
 	frame["record_hash"] = testZeroHash
-	closeoutExpectField(t, closeoutParseShape("EvidenceFrameV1", testJSON(t, frame)), "record_hash")
+	closeoutExpectField(t, closeoutParseShape("EvidenceFrame", testJSON(t, frame)), "record_hash")
 
 	header := testHeader(t)
 	header["epoch"] = closeoutNumber(9_007_199_254_740_993)
-	closeoutExpectField(t, closeoutParseShape("JournalHeaderV2", testJSON(t, header)), "session_binding_sha256")
+	closeoutExpectField(t, closeoutParseShape("JournalHeader", testJSON(t, header)), "session_binding_sha256")
 	closeoutRefreshHeaderHashes(t, header)
-	if err := closeoutParseShape("JournalHeaderV2", testJSON(t, header)); err != nil {
+	if err := closeoutParseShape("JournalHeader", testJSON(t, header)); err != nil {
 		t.Fatalf("rehash with exact >2^53 epoch refused: %v", err)
 	}
 	header["journal_identity_sha256"] = testZeroHash
-	closeoutExpectField(t, closeoutParseShape("JournalHeaderV2", testJSON(t, header)), "journal_identity_sha256")
+	closeoutExpectField(t, closeoutParseShape("JournalHeader", testJSON(t, header)), "journal_identity_sha256")
 
 	wrapper := testJournalFrame(t)
 	wrapper["frame_sha256"] = testZeroHash
-	closeoutExpectField(t, closeoutParseShape("JournalFrameV2", testJSON(t, wrapper)), "frame_sha256")
+	closeoutExpectField(t, closeoutParseShape("JournalFrame", testJSON(t, wrapper)), "frame_sha256")
 	wrapper = testJournalFrame(t)
 	wrapper["source_sequence"] = closeoutNumber(2)
 	wrapper["transaction_sequence"] = closeoutNumber(2)
-	closeoutExpectField(t, closeoutParseShape("JournalFrameV2", testJSON(t, wrapper)), "embedded frame binding")
+	closeoutExpectField(t, closeoutParseShape("JournalFrame", testJSON(t, wrapper)), "embedded frame binding")
 
 	commit := testCommit(t)
 	commit["source_sequence"] = closeoutNumber(2)
 	commit["transaction_sequence"] = closeoutNumber(2)
-	closeoutExpectField(t, closeoutParseShape("JournalCommitV2", testJSON(t, commit)), "commit_hash")
+	closeoutExpectField(t, closeoutParseShape("JournalCommit", testJSON(t, commit)), "commit_hash")
 	closeoutRefreshCommitHashes(t, commit)
-	if err := closeoutParseShape("JournalCommitV2", testJSON(t, commit)); err != nil {
+	if err := closeoutParseShape("JournalCommit", testJSON(t, commit)); err != nil {
 		t.Fatalf("rehashed commit sequences refused: %v", err)
 	}
 	commit["commit_id"] = testZeroHash
-	closeoutExpectField(t, closeoutParseShape("JournalCommitV2", testJSON(t, commit)), "commit_id")
+	closeoutExpectField(t, closeoutParseShape("JournalCommit", testJSON(t, commit)), "commit_id")
 
-	complete := closeoutPayloadFixture("SourceCompleteV1", "")
+	complete := closeoutPayloadFixture("SourceComplete", "")
 	complete["last_nonfinal_record_hash"] = testOneHash
-	closeoutExpectField(t, closeoutParsePayload(t, "SourceCompleteV1", complete), "last_nonfinal_record_hash")
-	started := closeoutPayloadFixture("SupervisorStartedV1", "")
+	closeoutExpectField(t, closeoutParsePayload(t, "SourceComplete", complete), "last_nonfinal_record_hash")
+	started := closeoutPayloadFixture("SupervisorStarted", "")
 	started["process_group_id"] = closeoutNumber(3)
-	closeoutExpectField(t, closeoutParsePayload(t, "SupervisorStartedV1", started), "process_group_id")
+	closeoutExpectField(t, closeoutParsePayload(t, "SupervisorStarted", started), "process_group_id")
 }
 
-func TestJournalFrameV2WrapperBindings(t *testing.T) {
-	checkFixture := func(t *testing.T, baseline, wrapper map[string]any, changed string) EvidenceFrameV1 {
+func TestJournalFrameWrapperBindings(t *testing.T) {
+	checkFixture := func(t *testing.T, baseline, wrapper map[string]any, changed string) EvidenceFrame {
 		t.Helper()
 		if len(wrapper) != 12 || len(baseline) != 12 {
-			t.Fatal("JournalFrameV2 fixture must have exactly 12 fields")
+			t.Fatal("JournalFrame fixture must have exactly 12 fields")
 		}
 		for key, want := range baseline {
 			if key == changed {
@@ -1053,7 +1053,7 @@ func TestJournalFrameV2WrapperBindings(t *testing.T) {
 		if len(raw) != wrapper["frame_length"].(int) || wrapper["frame_sha256"] != testDomain("R6J-JOURNAL-FRAME/v2", raw) {
 			t.Fatal("embedded frame length or independent digest changed")
 		}
-		embedded, err := ParseEvidenceFrameV1(raw)
+		embedded, err := ParseEvidenceFrame(raw)
 		if err != nil {
 			t.Fatalf("embedded frame is not independently valid: %v", err)
 		}
@@ -1066,7 +1066,7 @@ func TestJournalFrameV2WrapperBindings(t *testing.T) {
 	t.Run("matching-positive", func(t *testing.T) {
 		baseline, wrapper := testJournalFrame(t), testJournalFrame(t)
 		embedded := checkFixture(t, baseline, wrapper, "")
-		parsed, err := ParseJournalFrameV2(testJSON(t, wrapper))
+		parsed, err := ParseJournalFrame(testJSON(t, wrapper))
 		if err != nil {
 			t.Fatalf("matching wrapper refused: %v", err)
 		}
@@ -1081,20 +1081,20 @@ func TestJournalFrameV2WrapperBindings(t *testing.T) {
 		if len(testOneHash) != 64 || wrapper["evidence_record_hash"] == embedded.RecordHash {
 			t.Fatal("outer record hash is not a distinct valid hex64 value")
 		}
-		closeoutExpectField(t, closeoutParseShape("JournalFrameV2", testJSON(t, wrapper)), "embedded frame binding")
+		closeoutExpectField(t, closeoutParseShape("JournalFrame", testJSON(t, wrapper)), "embedded frame binding")
 	})
 	t.Run("payload-type-mismatch", func(t *testing.T) {
 		baseline, wrapper := testJournalFrame(t), testJournalFrame(t)
-		wrapper["payload_type"] = "SupervisorReapedV1"
+		wrapper["payload_type"] = "SupervisorReaped"
 		embedded := checkFixture(t, baseline, wrapper, "payload_type")
-		if embedded.PayloadType != "SupervisorStartedV1" || wrapper["transaction_kind"] != "EVIDENCE" {
+		if embedded.PayloadType != "SupervisorStarted" || wrapper["transaction_kind"] != "EVIDENCE" {
 			t.Fatal("payload mismatch fixture lost its valid local kind")
 		}
-		closeoutExpectField(t, closeoutParseShape("JournalFrameV2", testJSON(t, wrapper)), "embedded frame binding")
+		closeoutExpectField(t, closeoutParseShape("JournalFrame", testJSON(t, wrapper)), "embedded frame binding")
 	})
 }
 
-func TestEvidenceFrameV1InitialPreviousRecordHash(t *testing.T) {
+func TestEvidenceFrameInitialPreviousRecordHash(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		sequence int
@@ -1106,7 +1106,7 @@ func TestEvidenceFrameV1InitialPreviousRecordHash(t *testing.T) {
 		{"sequence-two-nonzero-positive", 2, testOneHash, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			baseline, frame := testFrame(t, "SupervisorStartedV1"), testFrame(t, "SupervisorStartedV1")
+			baseline, frame := testFrame(t, "SupervisorStarted"), testFrame(t, "SupervisorStarted")
 			frame["sequence"] = tc.sequence
 			frame["previous_record_hash"] = tc.previous
 			originalRecordHash := frame["record_hash"]
@@ -1136,10 +1136,10 @@ func TestEvidenceFrameV1InitialPreviousRecordHash(t *testing.T) {
 				if tc.sequence != 1 || tc.previous == testZeroHash || frame["record_hash"] == originalRecordHash {
 					t.Fatal("sequence-one nonzero specimen did not refresh its record hash")
 				}
-				closeoutExpectField(t, closeoutParseShape("EvidenceFrameV1", testJSON(t, frame)), "initial previous_record_hash")
+				closeoutExpectField(t, closeoutParseShape("EvidenceFrame", testJSON(t, frame)), "initial previous_record_hash")
 				return
 			}
-			parsed, err := ParseEvidenceFrameV1(testJSON(t, frame))
+			parsed, err := ParseEvidenceFrame(testJSON(t, frame))
 			if err != nil {
 				t.Fatalf("structurally valid frame refused: %v", err)
 			}
@@ -1154,17 +1154,17 @@ func TestCloseoutPayloadTokenRules(t *testing.T) {
 	// The selected Started token permits ASCII control bytes; later token
 	// fields require printable ASCII. The JSON fixture encodes the control
 	// byte canonically, so the field rule is the only differing guard.
-	started := closeoutPayloadFixture("SupervisorStartedV1", "")
+	started := closeoutPayloadFixture("SupervisorStarted", "")
 	started["proc_start_token"] = "\x01"
-	if err := closeoutParsePayload(t, "SupervisorStartedV1", started); err != nil {
+	if err := closeoutParsePayload(t, "SupervisorStarted", started); err != nil {
 		t.Fatalf("Started ASCII control token refused: %v", err)
 	}
-	for _, kind := range []string{"SupervisorExitObservedV1", "SupervisorReapedV1"} {
+	for _, kind := range []string{"SupervisorExitObserved", "SupervisorReaped"} {
 		payload := closeoutPayloadFixture(kind, "")
 		payload["proc_start_token"] = "\x01"
 		closeoutExpectField(t, closeoutParsePayload(t, kind, payload), "proc_start_token")
 	}
-	for _, kind := range []string{"SupervisorStartedV1", "SupervisorExitObservedV1", "SupervisorReapedV1"} {
+	for _, kind := range []string{"SupervisorStarted", "SupervisorExitObserved", "SupervisorReaped"} {
 		for _, tc := range []struct {
 			name, token string
 			accepted    bool
@@ -1185,5 +1185,68 @@ func TestCloseoutPayloadTokenRules(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestLabelsCarryNoVersionAndRefuseOthers(t *testing.T) {
+	// ES's labels carry no version (David 2026-12-08). Each shape parser
+	// refuses its label with V1 or V2 after it (one is the owner's label),
+	// every other shape's label, and its label in lower or upper case. Each
+	// payload refuses the same forms of its kind as its schema, and every
+	// other kind. The frame's payload_type refuses <kind>V1 and the kind in
+	// lower or upper case; the journal wrapper's payload_type refuses every
+	// <kind>V1 and its frame's kind in lower or upper case.
+	shapes := []string{"EvidenceFrame", "Ack", "JournalHeader", "JournalFrame", "JournalCommit", "ObserverHello", "ReceiverHello"}
+	for _, shape := range shapes {
+		labels := []string{shape + "V1", shape + "V2", strings.ToLower(shape), strings.ToUpper(shape)}
+		for _, other := range shapes {
+			if other != shape {
+				labels = append(labels, other)
+			}
+		}
+		for _, label := range labels {
+			t.Run(shape+"/schema/"+label, func(t *testing.T) {
+				obj := closeoutShapeFixture(t, shape)
+				obj["schema"] = label
+				closeoutRefreshShapeHashes(t, shape, obj)
+				closeoutExpectField(t, closeoutParseShape(shape, testJSON(t, obj)), "schema")
+			})
+		}
+	}
+	kinds := []string{"SupervisorStarted", "SupervisorExitObserved", "SupervisorReaped", "NamespaceDrained", "SourceComplete"}
+	for _, kind := range kinds {
+		labels := []string{kind + "V1", kind + "V2", strings.ToLower(kind), strings.ToUpper(kind)}
+		for _, other := range kinds {
+			if other != kind {
+				labels = append(labels, other)
+			}
+		}
+		for _, label := range labels {
+			t.Run(kind+"/payload_schema/"+label, func(t *testing.T) {
+				payload := testPayload(kind)
+				payload["schema"] = label
+				closeoutExpectField(t, closeoutParsePayload(t, kind, payload), "schema")
+			})
+		}
+		for _, label := range []string{kind + "V1", strings.ToLower(kind), strings.ToUpper(kind)} {
+			t.Run(kind+"/payload_type/"+label, func(t *testing.T) {
+				frame := testFrame(t, kind)
+				frame["payload_type"] = label
+				closeoutRefreshRecordHash(t, frame)
+				_, err := ParseEvidenceFrame(testJSON(t, frame))
+				closeoutExpectField(t, err, "payload_type")
+			})
+		}
+	}
+	wrapperLabels := []string{"supervisorstarted", "SUPERVISORSTARTED"}
+	for _, kind := range kinds {
+		wrapperLabels = append(wrapperLabels, kind+"V1")
+	}
+	for _, label := range wrapperLabels {
+		t.Run("JournalFrame/payload_type/"+label, func(t *testing.T) {
+			wrapper := testJournalFrame(t)
+			wrapper["payload_type"] = label
+			closeoutExpectField(t, closeoutParseShape("JournalFrame", testJSON(t, wrapper)), "payload_type")
+		})
 	}
 }

@@ -94,7 +94,7 @@ func parsePrivateReplayDelivery(raw []byte, caller syntheticCallerFact) (private
 		return privateReplayDelivery{}, errPrivateReplayInvalidDelivery
 	}
 	schema, ok := privateRequiredString(outer, "schema_version", 64)
-	if !ok || schema != reliableSubmitRequestSchemaV1 {
+	if !ok || schema != reliableSubmitRequestSchema {
 		return privateReplayDelivery{}, errPrivateReplayInvalidDelivery
 	}
 	reliable, ok := privateRequiredObject(outer, "reliable_submit", "contract", "submit_key")
@@ -102,7 +102,7 @@ func parsePrivateReplayDelivery(raw []byte, caller syntheticCallerFact) (private
 		return privateReplayDelivery{}, errPrivateReplayInvalidDelivery
 	}
 	contract, ok := privateRequiredString(reliable, "contract", 64)
-	if !ok || contract != reliableSubmitContractV1 {
+	if !ok || contract != reliableSubmitContract {
 		return privateReplayDelivery{}, errPrivateReplayInvalidDelivery
 	}
 	encodedKey, ok := privateRequiredString(reliable, "submit_key", 43)
