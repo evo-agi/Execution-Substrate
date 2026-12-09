@@ -765,14 +765,14 @@ var versionNumber = regexp.MustCompile(`(?i)(v|ver|version)(_?)[0-9]+`)
 
 // versionKey is name with the number of each version blanked out: names that
 // differ only in their version share a key (operatorV1Digest and
-// operatorV2Digest give operatorV#Digest). An IP word keeps its number, so
-// ruleIPv4V1 and ruleIPv6V1 stay two names, not two versions of one. A match
-// of notAVersion is the character before the IP word, if any, and the
-// four-letter word; both the character and the word's number stay in the
-// key, so ruleIPv6V1 and rulaIPv6V2 stay two names too.
+// operatorV2Digest give operatorV#Digest). An IP word stays as written: a
+// NUL goes between its "v" and its number, so versionNumber cannot blank
+// that number. ruleIPv4V1 and ruleIPv6V1 stay two names, not two versions of
+// one, and so do ruleIPv4V1 and ruleIpv4V1. A match of notAVersion is the
+// character before the IP word, if any, and the four-letter word.
 func versionKey(name string) string {
 	keepIP := notAVersion.ReplaceAllStringFunc(name, func(match string) string {
-		return match[:len(match)-4] + "\x00" + match[len(match)-1:]
+		return match[:len(match)-1] + "\x00" + match[len(match)-1:]
 	})
 	return versionNumber.ReplaceAllString(keepIP, "${1}${2}#")
 }
@@ -884,6 +884,19 @@ func TestVersionedGoIdentifiersFindsEveryShape(t *testing.T) {
 		"b/b.go":             "package b\n\nconst operatorV3Digest = 3\n\ntype (\n\tplainType struct{}\n\tHelloV1   struct{}\n)\n",
 		"a/testdata/t.go":    "package t\n\ntype FixtureV1 struct{}\n",
 		"top.go":             "package root\n\nconst topV1 = 1\n",
+		"c/c.go":             "package b\n\ntype HelloV2 struct{}\n",
+		"d/snap_linux.go":    "package d\n\ntype snapV1 struct{}\n",
+		"d/snap_other.go":    "package d\n\ntype snapV1 struct{}\n",
+		"e/start.go":         "package e\n\nconst ipv4V1 = 1\n\nconst ipv6V1 = 1\n\nconst ipv7V2 = 2\n",
+		"f/sep.go":           "package f\n\nconst rule_ipv4_v1 = 1\n\nconst rule_ipv6_v1 = 1\n",
+		"g/upper.go":         "package g\n\nconst rule_IPV4_V1 = 1\n\nconst rule_IPV6_V1 = 1\n",
+		"h/camel.go":         "package h\n\nconst ruleIpv4V1 = 1\n\nconst ruleIpv6V1 = 1\n\nconst ruleIPv6V2 = 2\n\nconst ruleIpv7V2 = 2\n",
+		"i/word.go":          "package i\n\nconst limitV1 = 1\n\nconst limitVersion2 = 2\n",
+		"x/pkg/p.go":         "package pkg\n\nconst tokenV1 = 1\n",
+		"y/pkg/p.go":         "package pkg\n\nconst tokenV2 = 2\n",
+		"x/one/p.go":         "package pkg\n\nconst tokenV3 = 3\n",
+		"j/j.go":             "package j\n\nconst _testTokenV1 = 1\n",
+		"j/j_test.go":        "package j_test\n\nconst TokenV2 = 2\n",
 	}
 	files := []string{"a/notes_v1.json"}
 	for file := range sources {
@@ -903,10 +916,94 @@ func TestVersionedGoIdentifiersFindsEveryShape(t *testing.T) {
 		"a/type.go: type AckV1",
 		"b/b.go: const operatorV3Digest",
 		"b/b.go: type HelloV1",
+		"c/c.go: type HelloV2",
+		"d/snap_linux.go: type snapV1",
+		"d/snap_other.go: type snapV1",
+		"e/start.go: const ipv4V1",
+		"e/start.go: const ipv6V1",
+		"e/start.go: const ipv7V2",
+		"f/sep.go: const rule_ipv4_v1",
+		"f/sep.go: const rule_ipv6_v1",
+		"g/upper.go: const rule_IPV4_V1",
+		"g/upper.go: const rule_IPV6_V1",
+		"h/camel.go: const ruleIPv6V2",
+		"h/camel.go: const ruleIpv4V1",
+		"h/camel.go: const ruleIpv6V1",
+		"h/camel.go: const ruleIpv7V2",
+		"i/word.go: const limitV1",
+		"i/word.go: const limitVersion2",
+		"j/j.go: const _testTokenV1",
+		"j/j_test.go: const TokenV2",
 		"top.go: const topV1",
+		"x/one/p.go: const tokenV3",
+		"x/pkg/p.go: const tokenV1",
+		"y/pkg/p.go: const tokenV2",
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("lone versioned Go identifiers:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// TestVersionKeyKeepsExactlyTheIPWordNumbers checks versionKey name by name
+// against the IP-word exemption the name guards use, branch by branch. In
+// each want, "|" stands for the NUL that holds an IP word's number apart, so
+// the key keeps it (ruleIPv4V1 and ruleIPv6V1 stay two names), and "#" is a
+// version number the key blanks. Where the letters "ipv" and 4 or 6 are not
+// an IP word (zipv4, ruleipv6), the 4 or 6 is a version like any other. A
+// shape that is not an IP word must not hide an IP word right after it
+// (rule_ipv1ipv6), every IP word in a name is kept (nat_ipv4_to_ipv6V1), and
+// a number after the word is not part of it (rule_ipv46V1).
+func TestVersionKeyKeepsExactlyTheIPWordNumbers(t *testing.T) {
+	for _, tc := range []struct{ name, want string }{
+		// At the start of the name, in any case.
+		{"ipv4Rule", "ipv|4Rule"},
+		{"IPv6Rule", "IPv|6Rule"},
+		{"IPV4Rule", "IPV|4Rule"},
+		{"Ipv6Rule", "Ipv|6Rule"},
+		{"iPV4Rule", "iPV|4Rule"},
+		// After a character that is not a letter.
+		{"rule_ipv4", "rule_ipv|4"},
+		{"rule_IPV6", "rule_IPV|6"},
+		{"rule-ipv4", "rule-ipv|4"},
+		{"rule.ipv6", "rule.ipv|6"},
+		{"rule9ipv4", "rule9ipv|4"},
+		{"rule_ipv4Name", "rule_ipv|4Name"},
+		{"rule_ipv4V", "rule_ipv|4V"},
+		// With a capital I after a lowercase letter, p and v in any case.
+		{"ruleIPv4", "ruleIPv|4"},
+		{"ruleIpv6", "ruleIpv|6"},
+		{"ruleIPV4", "ruleIPV|4"},
+		{"ruleIpV6", "ruleIpV|6"},
+		{"ruleIPv4Name", "ruleIPv|4Name"},
+		// Not an IP word: the 4 or 6 is a version.
+		{"zipv4", "zipv#"},
+		{"ruleipv6", "ruleipv#"},
+		{"RULEIPV4", "RULEIPV#"},
+		{"ruleXIPv6", "ruleXIPv#"},
+		// A number after the word is not part of it.
+		{"rule_ipv62", "rule_ipv|62"},
+		{"ruleIPv62", "ruleIPv|62"},
+		{"ruleIPv4.2", "ruleIPv|4.2"},
+		{"rule_ipv46V1", "rule_ipv|46V#"},
+		{"ruleIPv46V1", "ruleIPv|46V#"},
+		// Every IP word in a name.
+		{"nat_ipv4_to_ipv6V1", "nat_ipv|4_to_ipv|6V#"},
+		{"natIPv4ToIPv6V1", "natIPv|4ToIPv|6V#"},
+		// A shape that is not an IP word, right before one, does not hide it.
+		{"rule_ipv1ipv6", "rule_ipv#ipv|6"},
+		{"rule_ipvxIPv6", "rule_ipvxIPv|6"},
+		{"rule_ip_v4ipv6", "rule_ip_v#ipv|6"},
+		{"rule_ip4ipv6", "rule_ip4ipv|6"},
+		{"rule_iv4ipv6", "rule_iv#ipv|6"},
+		{"ruleIPv1IPv6", "ruleIPv#IPv|6"},
+		{"ruleIPvxIPv6", "ruleIPvxIPv|6"},
+		{"ruleIp_v4IPv6", "ruleIp_v#IPv|6"},
+		{"ruleIP4IPv6", "ruleIP4IPv|6"},
+		{"ruleIv4IPv6", "ruleIv#IPv|6"},
+	} {
+		if got := strings.ReplaceAll(versionKey(tc.name), "\x00", "|"); got != tc.want {
+			t.Errorf("versionKey(%q) = %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }
 

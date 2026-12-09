@@ -1187,3 +1187,66 @@ func TestCloseoutPayloadTokenRules(t *testing.T) {
 		}
 	}
 }
+
+func TestLabelsCarryNoVersionAndRefuseOthers(t *testing.T) {
+	// ES's labels carry no version (David 2026-12-08). Each shape parser
+	// refuses its label with V1 or V2 after it (one is the owner's label),
+	// every other shape's label, and its label in lower or upper case. Each
+	// payload refuses the same forms of its kind as its schema, and every
+	// other kind. The frame's payload_type refuses <kind>V1 and the kind in
+	// lower or upper case; the journal wrapper's payload_type refuses every
+	// <kind>V1 and its frame's kind in lower or upper case.
+	shapes := []string{"EvidenceFrame", "Ack", "JournalHeader", "JournalFrame", "JournalCommit", "ObserverHello", "ReceiverHello"}
+	for _, shape := range shapes {
+		labels := []string{shape + "V1", shape + "V2", strings.ToLower(shape), strings.ToUpper(shape)}
+		for _, other := range shapes {
+			if other != shape {
+				labels = append(labels, other)
+			}
+		}
+		for _, label := range labels {
+			t.Run(shape+"/schema/"+label, func(t *testing.T) {
+				obj := closeoutShapeFixture(t, shape)
+				obj["schema"] = label
+				closeoutRefreshShapeHashes(t, shape, obj)
+				closeoutExpectField(t, closeoutParseShape(shape, testJSON(t, obj)), "schema")
+			})
+		}
+	}
+	kinds := []string{"SupervisorStarted", "SupervisorExitObserved", "SupervisorReaped", "NamespaceDrained", "SourceComplete"}
+	for _, kind := range kinds {
+		labels := []string{kind + "V1", kind + "V2", strings.ToLower(kind), strings.ToUpper(kind)}
+		for _, other := range kinds {
+			if other != kind {
+				labels = append(labels, other)
+			}
+		}
+		for _, label := range labels {
+			t.Run(kind+"/payload_schema/"+label, func(t *testing.T) {
+				payload := testPayload(kind)
+				payload["schema"] = label
+				closeoutExpectField(t, closeoutParsePayload(t, kind, payload), "schema")
+			})
+		}
+		for _, label := range []string{kind + "V1", strings.ToLower(kind), strings.ToUpper(kind)} {
+			t.Run(kind+"/payload_type/"+label, func(t *testing.T) {
+				frame := testFrame(t, kind)
+				frame["payload_type"] = label
+				closeoutRefreshRecordHash(t, frame)
+				_, err := ParseEvidenceFrame(testJSON(t, frame))
+				closeoutExpectField(t, err, "payload_type")
+			})
+		}
+	}
+	wrapperLabels := []string{"supervisorstarted", "SUPERVISORSTARTED"}
+	for _, kind := range kinds {
+		wrapperLabels = append(wrapperLabels, kind+"V1")
+	}
+	for _, label := range wrapperLabels {
+		t.Run("JournalFrame/payload_type/"+label, func(t *testing.T) {
+			wrapper := testJournalFrame(t)
+			wrapper["payload_type"] = label
+			closeoutExpectField(t, closeoutParseShape("JournalFrame", testJSON(t, wrapper)), "payload_type")
+		})
+	}
+}
