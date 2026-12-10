@@ -29,6 +29,8 @@ const (
 	step5StopFirstLine = "sudo bash -s -- '<run id>' <<'SH'"
 	boxNomadEnvLine    = "export NOMAD_ADDR=https://127.0.0.1:4646 NOMAD_CACERT=/etc/nomad.d/tls/ca.pem"
 	runSubmitterKey    = "execution_substrate.run_submitter"
+	// step5NoNodeDatacenter is a datacenter no node of the test Nomad is in.
+	step5NoNodeDatacenter = "revoke-step5-no-node"
 )
 
 // revokeRunbookStep5 returns step 5 of the Revoke runbook, from its heading
@@ -110,7 +112,9 @@ func runStep5Program(t *testing.T, program string, args ...string) (string, int)
 
 // step5Job is a job as ES registers it, for the fields step 5 reads: the job
 // meta run_id and run submitter, and the task meta run_id and
-// artifact_digest.
+// artifact_digest. It names a datacenter that no Nomad node is in, so Nomad
+// never places it, whichever drivers the test host has: it stays pending
+// until it is stopped, runs nothing and pulls no image.
 func step5Job(t *testing.T, runID string, submitter string, digest string) []byte {
 	t.Helper()
 	jobMeta := map[string]string{"run_id": runID}
@@ -123,7 +127,7 @@ func step5Job(t *testing.T, runID string, submitter string, digest string) []byt
 			"Name":        "exec-" + runID,
 			"Type":        "batch",
 			"Namespace":   nomadACLNamespace,
-			"Datacenters": []string{"dc1"},
+			"Datacenters": []string{step5NoNodeDatacenter},
 			"Meta":        jobMeta,
 			"TaskGroups": []map[string]any{{
 				"Name":  "group",
@@ -170,7 +174,17 @@ func TestRevokeRunbookStep5BlocksListAndStopRunsOnARealNomad(t *testing.T) {
 		}
 		return output
 	}
+	requireNoAllocation := func(runID string) {
+		t.Helper()
+		status, body := nomadRawRequest(t, http.MethodGet, harness.addr+"/v1/job/exec-"+runID+"/allocations?namespace="+nomadACLNamespace, harness.managementToken, nil)
+		if status != http.StatusOK || strings.TrimSpace(body) != "[]" {
+			t.Fatalf("Nomad placed exec-%s: HTTP %d %s; want no allocation", runID, status, body)
+		}
+	}
 	output := list()
+	for _, runID := range []string{submitted, older} {
+		requireNoAllocation(runID)
+	}
 	for _, want := range []string{
 		"pending " + submitted + " " + digestA + " " + alice + "\n",
 		"pending " + older + " " + digestB + " no-submitter\n",
@@ -230,5 +244,8 @@ func TestRevokeRunbookStep5BlocksListAndStopRunsOnARealNomad(t *testing.T) {
 	}
 	if !strings.Contains(output, "pending "+older+" ") {
 		t.Fatalf("stopping one run changed another:\n%s", output)
+	}
+	for _, runID := range []string{submitted, older} {
+		requireNoAllocation(runID)
 	}
 }
