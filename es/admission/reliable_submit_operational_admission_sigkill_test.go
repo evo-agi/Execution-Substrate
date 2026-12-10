@@ -150,20 +150,24 @@ func TestOperationalAdmissionSIGKILLAtNamedWindows(t *testing.T) {
 		if killed.Claims != 1 || !killed.Marker || killed.Receipt || killed.Posts != 0 {
 			t.Fatalf("not killed between the marker and the POST: %+v", killed)
 		}
+		stored, gets := operationalStoredRun(t, f), killed.Gets
 		// The marker's owner is gone: a later owner never sends, and an
 		// absent job is no proof that none was registered.
 		for i := 0; i < 2; i++ {
 			out := f.service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
 			after := operationalPrestageStateAt(t, f)
-			if out.kind != operationalAmbiguous || out.run == "" || out.receipt.Valid() ||
-				after.Posts != 0 || !after.Marker || after.Receipt || after.Gets == 0 {
+			if out.kind != operationalAmbiguous || out.run != stored || out.receipt.Valid() ||
+				after.Posts != 0 || !after.Marker || after.Receipt || after.Gets <= gets {
 				t.Fatalf("survivor %d after a kill before the POST: out=%s after=%+v", i, operationalResultText(out), after)
 			}
+			gets = after.Gets
 		}
 	})
 	t.Run("job registered before the receipt", func(t *testing.T) {
 		f, _, _ := operationalSeedAt(t, reliablesubmit.OperationalEstablish)
-		registered, release := make(chan struct{}), make(chan struct{})
+		// Buffered, so a POST that arrives after the parent gave up does not
+		// block the fake Nomad's handler and hang the server's close.
+		registered, release := make(chan struct{}, 1), make(chan struct{})
 		f.receiver.mu.Lock()
 		f.receiver.registered, f.receiver.registeredRelease = registered, release
 		f.receiver.mu.Unlock()
@@ -183,6 +187,12 @@ func TestOperationalAdmissionSIGKILLAtNamedWindows(t *testing.T) {
 		}
 		kill()
 		logs := <-child.result
+		f.receiver.mu.Lock()
+		storedJob := append([]byte(nil), f.receiver.job...)
+		f.receiver.mu.Unlock()
+		if len(storedJob) == 0 {
+			t.Fatal("killed before the fake Nomad stored the job")
+		}
 		// Only now may the fake Nomad answer, to a connection nobody holds.
 		released = true
 		close(release)
@@ -196,11 +206,16 @@ func TestOperationalAdmissionSIGKILLAtNamedWindows(t *testing.T) {
 		if killed.Claims != 1 || !killed.Marker || killed.Receipt || killed.Posts != 1 {
 			t.Fatalf("not killed between the registration and the receipt: %+v", killed)
 		}
+		stored := operationalStoredRun(t, f)
+		var job struct{ Meta map[string]string }
+		if err := json.Unmarshal(storedJob, &job); err != nil || job.Meta["run_id"] != stored {
+			t.Fatalf("the job Nomad stored is not the killed child's run %q: %v %q", stored, err, job.Meta["run_id"])
+		}
 		// A later owner observes the registered job and records the receipt
 		// for the same run, without a second POST.
 		first := f.service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
 		after := operationalPrestageStateAt(t, f)
-		if first.kind != operationalAccepted || first.run == "" || !first.receipt.Valid() ||
+		if first.kind != operationalAccepted || first.run != stored || !first.receipt.Valid() ||
 			after.Posts != 1 || !after.Receipt || after.Gets == 0 {
 			t.Fatalf("survivor after a kill before the receipt: out=%s after=%+v", operationalResultText(first), after)
 		}
@@ -249,4 +264,15 @@ func operationalStateAfterKill(t *testing.T, f *operationalFixture) operationalP
 		t.Fatalf("integrity after SIGKILL: %q %v", integrity, err)
 	}
 	return operationalPrestageStateAt(t, f)
+}
+
+// operationalStoredRun returns the run the killed child assigned and stored:
+// the name of the one stage it created for that run.
+func operationalStoredRun(t *testing.T, f *operationalFixture) string {
+	t.Helper()
+	entries, err := os.ReadDir(f.domain.realm.staging)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("stage inventory after SIGKILL: %d %v", len(entries), err)
+	}
+	return entries[0].Name()
 }
