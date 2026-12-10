@@ -852,7 +852,7 @@ Publish a signed trust model that downstream execution logic can verify and enfo
 **Current consumers / collaborators**
 
 - ES loads and verifies the trust model on startup, then uses it during artifact admission
-- ES's private reliable-submit path reads the v2 trust model when it commissions or advances its admission and at each confirmation, and refuses a sequence below its stored floor
+- ES's private reliable-submit path reads the v2 trust model when it commissions or advances its admission, where it refuses trust below its stored floor, and at each confirmation, where it compares the answer with its installed view
 
 **Boundary pressure points**
 

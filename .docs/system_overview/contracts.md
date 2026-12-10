@@ -1232,7 +1232,9 @@ Its signed `trust_model` shape:
 
 - The nonce is 32 random bytes in unpadded base64url, 43 characters, in its
   one canonical spelling. ES draws a new one for each request. EGS answers 400
-  to a request without exactly one query parameter, `nonce`, in that spelling.
+  unless the raw query is exactly `nonce=` and the nonce, compared before
+  anything decodes it: an escaped character, an empty or second parameter
+  and a repeated nonce are refused.
 - EGS authorizes the v2 route exactly as it authorizes
   `GET /v1/trust-model`, signs with the same key, and builds the answer
   from the same configuration at each request.

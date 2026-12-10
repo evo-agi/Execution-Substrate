@@ -4384,6 +4384,8 @@ func TestOperationalNoncedTrustModelFetch(t *testing.T) {
 		before, inModel, end string
 		status               int
 		raw                  []byte
+		// code is the status of an otherwise valid, validly signed answer.
+		code int
 	}
 	encode := func(t *testing.T, a answer) (int, []byte) {
 		t.Helper()
@@ -4405,6 +4407,9 @@ func TestOperationalNoncedTrustModelFetch(t *testing.T) {
 		text := string(body)
 		text = "{" + a.before + text[1:]
 		text = strings.Replace(text, `"trust_model":{`, `"trust_model":{`+a.inModel, 1)
+		if a.code != 0 {
+			return a.code, []byte(text + a.end)
+		}
 		return http.StatusOK, []byte(text + a.end)
 	}
 	fetch := func(t *testing.T, make func(nonce string) answer) (egscontract.RuntimeTrustPolicy, int64, error, []string) {
@@ -4491,6 +4496,10 @@ func TestOperationalNoncedTrustModelFetch(t *testing.T) {
 		},
 		"status 503":   func(a *answer, _ string) { a.status, a.raw = http.StatusServiceUnavailable, []byte("{}") },
 		"empty answer": func(a *answer, _ string) { a.raw = []byte{} },
+		// A validly signed answer counts only under 200 (audit 01 of PR #109, O4).
+		"valid answer under status 500": func(a *answer, _ string) { a.code = http.StatusInternalServerError },
+		"valid answer under status 202": func(a *answer, _ string) { a.code = http.StatusAccepted },
+		"valid answer under status 203": func(a *answer, _ string) { a.code = http.StatusNonAuthoritativeInfo },
 	} {
 		t.Run(name, func(t *testing.T) {
 			lists, got, err, nonces := fetch(t, func(nonce string) answer {

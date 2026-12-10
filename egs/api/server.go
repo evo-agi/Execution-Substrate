@@ -2,7 +2,7 @@ package api
 
 import (
 	"net/http"
-	"net/url"
+	"strings"
 
 	"execution-substrate/egs/contract"
 	"execution-substrate/egs/sign"
@@ -141,18 +141,18 @@ func (s *Server) handleNoncedTrustModel(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-// noncedTrustModelNonce returns the request's nonce when the query holds
-// exactly one parameter, the nonce, once, in its one spelling.
+// noncedTrustModelNonce returns the request's nonce when the raw query is
+// exactly "nonce=" and a valid nonce. The query is compared before anything
+// decodes it: a nonce is unpadded base64url, whose characters need no
+// escaping, so this is the one spelling of a query that holds the nonce
+// parameter once and nothing else. An escaped character, an empty or second
+// parameter and a repeated nonce are refused.
 func noncedTrustModelNonce(r *http.Request) (string, bool) {
-	query, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil || len(query) != 1 {
+	nonce, ok := strings.CutPrefix(r.URL.RawQuery, contract.NoncedTrustModelNonceParameter+"=")
+	if !ok || !contract.ValidNoncedTrustModelNonce(nonce) {
 		return "", false
 	}
-	values, ok := query[contract.NoncedTrustModelNonceParameter]
-	if !ok || len(values) != 1 || !contract.ValidNoncedTrustModelNonce(values[0]) {
-		return "", false
-	}
-	return values[0], true
+	return nonce, true
 }
 
 func authorizedTrustModelCaller(callerPath string) bool {

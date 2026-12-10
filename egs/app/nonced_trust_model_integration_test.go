@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -87,8 +88,9 @@ func TestNoncedTrustModelIsSignedOverTheNonceTheSequenceAndTheLists(t *testing.T
 	}
 }
 
-// A request without exactly one nonce in its one spelling is refused before
-// anything is signed, and the v1 route is unchanged by the v2 route.
+// A request whose raw query is not exactly "nonce=" and a valid nonce is
+// refused before anything is signed, whatever a query parser would decode it
+// to, and the v1 route is unchanged by the v2 route.
 func TestNoncedTrustModelRefusesARequestWithoutExactlyOneNonce(t *testing.T) {
 	fixture := newTLSFixture(t)
 	service := startTestApp(t, fixture, buildConfig(fixture))
@@ -104,11 +106,22 @@ func TestNoncedTrustModelRefusesARequestWithoutExactlyOneNonce(t *testing.T) {
 		"noncanonical spelling": "?nonce=" + good[:42] + "B",
 		"bad escape":            "?nonce=%zz",
 		"other name":            "?challenge=" + good,
+		"empty parameter after": "?nonce=" + good + "&",
+		"empty parameter first": "?&nonce=" + good,
+		"escaped name":          "?%6eonce=" + good,
+		"escaped nonce":         "?nonce=%" + strings.ToUpper(hex.EncodeToString([]byte(good[:1]))) + good[1:],
+		"upper-case name":       "?NONCE=" + good,
+		"semicolon":             "?nonce=" + good + ";x",
+		"empty pair after":      "?nonce=" + good + "&=",
+		"space before":          "?+nonce=" + good,
 	} {
 		status, body := fetchNoncedModel(t, service.Addr(), fixture, query)
 		if status != http.StatusBadRequest || !strings.Contains(string(body), "exactly one query parameter, nonce") {
 			t.Errorf("%s: %d %s", name, status, body)
 		}
+	}
+	if status, body := fetchNoncedModel(t, service.Addr(), fixture, "?nonce="+good); status != http.StatusOK {
+		t.Fatalf("control: the one spelling was refused: %d %s", status, body)
 	}
 	response := doRequest(t, service.Addr(), http.MethodGet, "/v1/trust-model", fixture.clientTLSConfig(t, "service/execution", false))
 	defer response.Body.Close()

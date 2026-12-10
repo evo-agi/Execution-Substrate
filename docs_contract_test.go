@@ -15244,6 +15244,7 @@ func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 		"`format`: exactly `execution-substrate.egs-trust-model/v2`",
 		"`sequence`: EGS's `publication.update_revision`, from 1 to 2^53-1",
 		"ES draws a new one for each request.",
+		"EGS answers 400 unless the raw query is exactly `nonce=` and the nonce, compared before anything decodes it",
 		"EGS authorizes the v2 route exactly as it authorizes `GET /v1/trust-model`, signs with the same key",
 		"The sequenced trust bytes of a v2 trust model are its signed bytes without the `nonce` key.",
 		"whose nonce is not the one it sent, whose sequence is out of range",
@@ -15253,7 +15254,10 @@ func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 		"the v1 response keeps it unsigned.")
 	assertContainsAll(t, "EGS configuration of the sequence", configuration,
 		"only the v2 trust model signs `publication.update_revision`.")
-	assertContainsAll(t, "EGS boundary of the v2 route", boundaries, "`GET /v2/trust-model`")
+	assertContainsAll(t, "EGS boundary of the v2 route", boundaries, "`GET /v2/trust-model`",
+		"when it commissions or advances its admission, where it refuses trust below its stored floor, and at each confirmation, where it compares the answer with its installed view")
+	assertContainsNone(t, "EGS boundary of the v2 route", boundaries,
+		"at each confirmation, and refuses a sequence below its stored floor")
 	assertContainsAll(t, "v2 trust model decision", decisions,
 		"The v2 trust model is a behavior-changing slice on the EGS seam, versioned as D1c requires",
 		"Only ES's private reliable-submit path reads it; ordinary ES startup still reads the v1 route.")
@@ -15261,5 +15265,15 @@ func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 		"Rollback and replay (`CP-ROLLBACK` in §8): a recorded v2 trust model answers another nonce and is refused",
 		"What no answer can show is a publication ES never receives",
 		"Answered for this path: EGS's v2 trust model (`GET /v2/trust-model`) signs a sequence and the caller's nonce",
-		"Open for the startup reference: ordinary startup still reads `GET /v1/trust-model` and keeps no floor")
+		"Open for the startup reference: ordinary startup still reads `GET /v1/trust-model` and keeps no floor",
+		"The floor refuses trust older than the floor from any source",
+		"So a higher sequence that a confirmation saw but no process advanced to is not a floor: if EGS returns to the floor's trust before a restarted process advances",
+		"The revocation runbook therefore forbids restoring EGS to an older configuration or lowering `publication.update_revision`.",
+		"A higher sequence that a confirmation saw is not a floor either: if EGS returns to the floor's trust before a restarted process advances, the older trust is commissioned and confirmed",
+		"Limit of this answer: the floor is the admitted sequence, so a higher sequence that a confirmation saw but no process advanced to is lost if EGS returns to the floor's trust before a restart")
+	assertContainsNone(t, "trust floor in the owner document", owner,
+		"The floor refuses older trust from any source")
+	runbook := compactText(mustRead(t, ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md"))
+	assertContainsAll(t, "revocation runbook operator rule", runbook,
+		"Never restore EGS to an older configuration and never lower `publication.update_revision`")
 }
