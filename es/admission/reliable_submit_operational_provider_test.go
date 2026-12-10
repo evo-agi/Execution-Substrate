@@ -64,7 +64,12 @@ type operationalReceiver struct {
 	sink                   string
 	observeEntered         chan struct{}
 	observeRelease         chan struct{}
-	requests               []operationalReceivedRequest
+	// registered, when set, is told after a POST's job is stored and before
+	// any answer is written; the handler then waits for registeredRelease.
+	// Set both under mu.
+	registered        chan struct{}
+	registeredRelease chan struct{}
+	requests          []operationalReceivedRequest
 }
 
 // operationalReceivedRequest is what the fake Nomad saw of one request: its
@@ -143,7 +148,12 @@ func (r *operationalReceiver) handler(w http.ResponseWriter, q *http.Request) {
 			return
 		}
 		r.job = bytes.Clone(input.Job)
+		registered, registeredRelease := r.registered, r.registeredRelease
 		r.mu.Unlock()
+		if registered != nil {
+			registered <- struct{}{}
+			<-registeredRelease
+		}
 		if mode == "conflict" {
 			w.WriteHeader(http.StatusConflict)
 			return

@@ -118,3 +118,161 @@ func TestOperationalAdmissionSIGKILLAtRandomInstants(t *testing.T) {
 	}
 	t.Logf("outcomes: %v", outcomes)
 }
+
+// TestOperationalAdmissionSIGKILLAtNamedWindows kills a child process at the
+// two instants of the dispatch window that the random-instant tests reach only
+// by chance: after the first marker's COMMIT and before the registration POST,
+// and after Nomad stored the job and before the child stored its receipt. Each
+// window has one required outcome, so a change of timing cannot silently stop
+// testing it.
+func TestOperationalAdmissionSIGKILLAtNamedWindows(t *testing.T) {
+	if os.Getenv("ES_OPERATIONAL_CHILD_FIXTURE") != "" {
+		t.Skip("parent only")
+	}
+	t.Run("marker committed before the POST", func(t *testing.T) {
+		f, _, _ := operationalSeedAt(t, reliablesubmit.OperationalEstablish)
+		fixture := f.childFixture()
+		fixture.HoldBeforePost = true
+		child, kill := startNamedWindowChild(t, fixture)
+		select {
+		case <-child.held:
+		case logs := <-child.result:
+			t.Fatalf("child stopped before its hold:\n%s", logs)
+		case <-time.After(60 * time.Second):
+			t.Fatal("child hold timeout")
+		}
+		kill() // exec.CommandContext sends SIGKILL
+		logs := <-child.result
+		if strings.Contains(logs, "--- PASS: TestOperationalHandoffChildProcess") {
+			t.Fatalf("child survived its kill:\n%s", logs)
+		}
+		killed := operationalStateAfterKill(t, f)
+		if killed.Claims != 1 || !killed.Marker || killed.Receipt || killed.Posts != 0 {
+			t.Fatalf("not killed between the marker and the POST: %+v", killed)
+		}
+		stored, gets := operationalStoredRun(t, f), killed.Gets
+		// The marker's owner is gone: a later owner never sends, and an
+		// absent job is no proof that none was registered.
+		for i := 0; i < 2; i++ {
+			out := f.service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
+			after := operationalPrestageStateAt(t, f)
+			if out.kind != operationalAmbiguous || out.run != stored || out.receipt.Valid() ||
+				after.Posts != 0 || !after.Marker || after.Receipt || after.Gets <= gets {
+				t.Fatalf("survivor %d after a kill before the POST: out=%s after=%+v", i, operationalResultText(out), after)
+			}
+			gets = after.Gets
+		}
+	})
+	t.Run("job registered before the receipt", func(t *testing.T) {
+		f, _, _ := operationalSeedAt(t, reliablesubmit.OperationalEstablish)
+		// Buffered, so a POST that arrives after the parent gave up does not
+		// block the fake Nomad's handler and hang the server's close.
+		registered, release := make(chan struct{}, 1), make(chan struct{})
+		f.receiver.mu.Lock()
+		f.receiver.registered, f.receiver.registeredRelease = registered, release
+		f.receiver.mu.Unlock()
+		released := false
+		defer func() {
+			if !released {
+				close(release)
+			}
+		}()
+		child, kill := startNamedWindowChild(t, f.childFixture())
+		select {
+		case <-registered:
+		case logs := <-child.result:
+			t.Fatalf("child stopped before Nomad stored its job:\n%s", logs)
+		case <-time.After(60 * time.Second):
+			t.Fatal("registration timeout")
+		}
+		kill()
+		logs := <-child.result
+		f.receiver.mu.Lock()
+		storedJob := append([]byte(nil), f.receiver.job...)
+		f.receiver.mu.Unlock()
+		if len(storedJob) == 0 {
+			t.Fatal("killed before the fake Nomad stored the job")
+		}
+		// Only now may the fake Nomad answer, to a connection nobody holds.
+		released = true
+		close(release)
+		f.receiver.mu.Lock()
+		f.receiver.registered, f.receiver.registeredRelease = nil, nil
+		f.receiver.mu.Unlock()
+		if strings.Contains(logs, "--- PASS: TestOperationalHandoffChildProcess") || strings.Contains(logs, "ES_OPERATIONAL_CHILD_RESULT") {
+			t.Fatalf("child survived its kill:\n%s", logs)
+		}
+		killed := operationalStateAfterKill(t, f)
+		if killed.Claims != 1 || !killed.Marker || killed.Receipt || killed.Posts != 1 {
+			t.Fatalf("not killed between the registration and the receipt: %+v", killed)
+		}
+		stored := operationalStoredRun(t, f)
+		var job struct{ Meta map[string]string }
+		if err := json.Unmarshal(storedJob, &job); err != nil || job.Meta["run_id"] != stored {
+			t.Fatalf("the job Nomad stored is not the killed child's run %q: %v %q", stored, err, job.Meta["run_id"])
+		}
+		// A later owner observes the registered job and records the receipt
+		// for the same run, without a second POST.
+		first := f.service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
+		after := operationalPrestageStateAt(t, f)
+		if first.kind != operationalAccepted || first.run != stored || !first.receipt.Valid() ||
+			after.Posts != 1 || !after.Receipt || after.Gets == 0 {
+			t.Fatalf("survivor after a kill before the receipt: out=%s after=%+v", operationalResultText(first), after)
+		}
+		again := f.service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
+		if final := operationalPrestageStateAt(t, f); again.kind != operationalAccepted || again.run != first.run ||
+			!again.receipt.Equal(first.receipt) || final.Posts != 1 {
+			t.Fatalf("replay after recovery: out=%s final=%+v", operationalResultText(again), final)
+		}
+	})
+}
+
+// startNamedWindowChild writes the fixture, starts the child, waits at its
+// barrier and lets it pass. The returned function kills it with SIGKILL.
+func startNamedWindowChild(t *testing.T, fixture operationalChildFixture) (operationalChild, context.CancelFunc) {
+	t.Helper()
+	raw, err := json.Marshal(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "child.json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, kill := context.WithCancel(context.Background())
+	t.Cleanup(kill)
+	child := startOperationalChild(t, ctx, path)
+	select {
+	case <-child.ready:
+	case logs := <-child.result:
+		t.Fatalf("child stopped before readiness:\n%s", logs)
+	case <-time.After(60 * time.Second):
+		t.Fatal("child readiness timeout")
+	}
+	if _, err := fmt.Fprintln(child.input, "go"); err != nil {
+		t.Fatal(err)
+	}
+	return child, kill
+}
+
+// operationalStateAfterKill checks the store's integrity after a kill and
+// returns its state.
+func operationalStateAfterKill(t *testing.T, f *operationalFixture) operationalPrestageState {
+	t.Helper()
+	var integrity string
+	if err := f.db.QueryRow("PRAGMA integrity_check").Scan(&integrity); err != nil || integrity != "ok" {
+		t.Fatalf("integrity after SIGKILL: %q %v", integrity, err)
+	}
+	return operationalPrestageStateAt(t, f)
+}
+
+// operationalStoredRun returns the run the killed child assigned and stored:
+// the name of the one stage it created for that run.
+func operationalStoredRun(t *testing.T, f *operationalFixture) string {
+	t.Helper()
+	entries, err := os.ReadDir(f.domain.realm.staging)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("stage inventory after SIGKILL: %d %v", len(entries), err)
+	}
+	return entries[0].Name()
+}
