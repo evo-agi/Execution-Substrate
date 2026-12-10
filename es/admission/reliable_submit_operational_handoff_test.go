@@ -1020,6 +1020,11 @@ type operationalChildFixture struct {
 	// writer turns and wait for a second "go"; it then reports its result
 	// without asserting one.
 	HoldBeforePrestage bool
+	// HoldBeforePost makes the child report that it is held inside its
+	// sender, after the first marker's COMMIT and immediately before the
+	// registration POST, and wait there. The parent kills it there; a child
+	// that is released instead fails.
+	HoldBeforePost bool
 }
 
 func (f *operationalFixture) childFixture() operationalChildFixture {
@@ -1102,6 +1107,13 @@ func TestOperationalHandoffChildProcess(t *testing.T) {
 		fmt.Printf("ES_OPERATIONAL_CHILD_HELD_RESULT %d %d %d %d %t %t\n", result.kind, result.reason, result.operation, result.write,
 			result.run != "", result.receipt.Valid())
 		return
+	}
+	if f.HoldBeforePost {
+		d.proof = &operationalHandoffProofHooks{beforeEntrySample: func() {
+			fmt.Println("ES_OPERATIONAL_CHILD_HELD")
+			_, _ = fmt.Fscanln(os.Stdin, &gate)
+			t.Errorf("child held before its POST was released instead of killed")
+		}}
 	}
 	result := service.handoffOperational(context.Background(), d, peer, f.Request)
 	if result.run == "" || result.kind != operationalAccepted && result.kind != operationalAmbiguous {
