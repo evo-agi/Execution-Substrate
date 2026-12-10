@@ -1336,34 +1336,59 @@ guards every production reference.
 
 ### Public answer
 
-A keyed submit answers with the response schema
-`execution-substrate.reliable-submit-response/v1`. Its field
-`submission_outcome` takes `accepted`, `pending` or `unknown`. The section 10
-classes map as follows; a `run_id` is disclosed only to the same authorized
-caller and only after assignment.
+Every answer to a keyed submit has two levels. `submission_outcome` is the
+class the caller acts on and takes `accepted`, `pending`, `unknown` or
+`rejected`. `code` names the specific cause of every refusal, as every ES
+error code does; a 202 answer has no `code`. A 202 answer uses the response
+schema `execution-substrate.reliable-submit-response/v1`; a refusal keeps ES's
+error body (`success`, `error`, `code`) and adds `submission_outcome`. The one
+exception is the caller-authorization refusal, which comes before the request
+is read and carries no `submission_outcome`. A `run_id` is disclosed only to
+the same authorized caller and only after assignment.
 
-| Section 10 class | HTTP | Answer | `run_id` | Caller action |
+| `submission_outcome` | Meaning for this body and key | Caller action |
+| --- | --- | --- |
+| `accepted` | Nomad accepted the job | stop |
+| `pending` | ES has not attempted the registration yet, or cannot read or answer for the key now; the work may still run | resend the same body and key; do not move the work to a new key |
+| `unknown` | ES attempted the registration and cannot prove whether Nomad accepted it; the work may be running | resend the same body and key; never send the same work under a new key without checking |
+| `rejected` | this body will not run under this key: ES refused it, and nothing it sent started a run | stop; once the cause is fixed, send the work under a new key |
+
+The section 10 classes map as follows.
+
+| Section 10 class | HTTP | `submission_outcome` | `code` | `run_id` |
 | --- | --- | --- | --- | --- |
-| accepted, exact replay | 202 | `submission_outcome: accepted` with the receipt | yes | none |
-| pending | 202 | `submission_outcome: pending` | after assignment | resend the same body and key |
-| ambiguous | 202 | `submission_outcome: unknown` | after assignment | resend the same body and key; never send the same work under a new key without checking |
-| provably not accepted: Nomad answered 401 or 403 to the registration | 502 | code `submission_rejected`, `submission_outcome: rejected` (names pending owner confirmation) | no | a new key once ES's Nomad access is fixed |
-| conflict | 409 | code `submit_key_conflict` | no | a new key for different work |
-| expired or unavailable correlation | 410 | code `submit_key_expired` | no | check before sending the work under a new key |
-| unauthorized | the current caller-authorization refusal | no claim disclosed | no | none |
+| accepted, exact replay | 202 | `accepted`, with the receipt | none | yes |
+| pending | 202 | `pending` | none | after assignment |
+| ambiguous | 202 | `unknown` | none | after assignment |
+| provably not accepted: Nomad answered 401 or 403 to the registration | 502 | `rejected` | `nomad_registration_refused` | no |
+| conflict | 409 | `rejected` | `submit_key_conflict` | no |
+| expired or unavailable correlation | 410 | the class its tombstone recorded (`accepted`, `rejected` or `unknown`); `unknown` for a key that names another installation | `submit_key_expired` | no |
+| unauthorized | the current caller-authorization refusal | none | none | no claim disclosed |
 
-Refusals before any effect:
+A 410 answer does not change on resend; with `unknown`, the caller checks
+whether the work ran before sending it under a new key.
+
+Other refusals:
 
 - an unavailable, uncommissioned, stale or closed store, admission view or
-  provider: 503 `reliable_submit_unavailable`; the same body and key may be
-  resent;
-- a full claim store or tombstone set: 503 `reliable_submit_capacity_exhausted`;
+  provider, or any other failure that leaves no answer for the key: 503
+  `reliable_submit_unavailable` with `pending`; the same body and key may be
+  resent, and the keyed path never answers 500;
+- a full claim store or tombstone set: 503 `reliable_submit_capacity_exhausted`
+  with `pending`;
 - a request outside the keyed shape (workload network access, mounts, `sync`
   mode, another runtime profile or image; handoff section 1): 422
-  `reliable_submit_shape_unsupported`;
-- a first delivery that ordinary resolution refuses: the code ordinary submit
-  names for that refusal (for example `signer_revoked` or `artifact_revoked`);
-  nothing is stored.
+  `reliable_submit_shape_unsupported` with `rejected`;
+- a malformed request, or a first delivery that ordinary resolution refuses:
+  the code ordinary submit names for that refusal (for example
+  `invalid_request`, `signer_revoked` or `artifact_revoked`), with `rejected`
+  at a 4xx status and `pending` at 503; nothing is stored.
+
+A refusal that stores nothing speaks for that delivery only. ES reads a stored
+claim before it judges a request again, so a caller that sends one delivery of
+a key at a time gets the key's stored outcome on every resend; a caller that
+sends the same key concurrently waits for every answer before it uses a new
+key.
 
 ### Declaration, request and configuration
 
@@ -1421,7 +1446,8 @@ execution existed, and a key is never reused.
 ### Unkeyed submit
 
 Once keyed submit is commissioned and proven on the native target, ES refuses
-a submit body without `reliable_submit` with HTTP 400 `submit_key_required`.
+a submit body without `reliable_submit` with HTTP 400 `submit_key_required`
+and `submission_outcome: rejected`.
 Until that change, the current-behavior statements of section 13 hold. With it
 end, until the keyed shape widens: the `control-plane-normal-shell/v1`
 profile, `sync` mode, caller mounts, workload network access under a grant,
