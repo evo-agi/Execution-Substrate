@@ -19,8 +19,17 @@ type Result struct {
 	Signature     string                      `json:"signature"`
 }
 
+// NoncedTrustModelResult is a signed v2 trust model.
+type NoncedTrustModelResult struct {
+	TrustModel contract.NoncedTrustModel `json:"trust_model"`
+	Algorithm  string                    `json:"algorithm"`
+	KeyID      string                    `json:"key_id"`
+	Signature  string                    `json:"signature"`
+}
+
 type Signer interface {
 	Sign(runtimeTrust contract.RuntimeTrustPolicy) (Result, error)
+	SignNoncedTrustModel(model contract.NoncedTrustModel) (NoncedTrustModelResult, error)
 	Algorithm() string
 	KeyID() string
 }
@@ -99,6 +108,24 @@ func (s *Ed25519Signer) Sign(runtimeTrust contract.RuntimeTrustPolicy) (Result, 
 		KeyID:         s.keyID,
 		PayloadDigest: payloadDigest,
 		Signature:     base64.StdEncoding.EncodeToString(signature),
+	}, nil
+}
+
+// SignNoncedTrustModel signs the model's canonical bytes. The model it
+// returns carries the normalized trust lists it signed.
+func (s *Ed25519Signer) SignNoncedTrustModel(model contract.NoncedTrustModel) (NoncedTrustModelResult, error) {
+	canonical, err := model.CanonicalBytes()
+	if err != nil {
+		return NoncedTrustModelResult{}, err
+	}
+	signature := ed25519.Sign(s.privateKey, canonical)
+	signed := model
+	signed.RuntimeTrust = model.RuntimeTrust.Normalized()
+	return NoncedTrustModelResult{
+		TrustModel: signed,
+		Algorithm:  "ed25519",
+		KeyID:      s.keyID,
+		Signature:  base64.StdEncoding.EncodeToString(signature),
 	}, nil
 }
 

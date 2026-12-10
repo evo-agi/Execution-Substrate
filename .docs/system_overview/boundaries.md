@@ -832,6 +832,7 @@ Publish a signed trust model that downstream execution logic can verify and enfo
 **Current ownership**
 
 - `GET /v1/trust-model`
+- `GET /v2/trust-model`, the v2 trust model: the same lists, the publication's sequence and the caller's nonce, signed together; its `v2` versions the trust-model resource and is not Workstream D's EGS v2 (`.docs/system_overview/contracts.md`, section 8)
 - Signed signer/artifact runtime-trust publication plus separate EGS-owned publication metadata
 - Current runtime-trust and publication-metadata shape in `egs/contract/trustmodel.go`
 - Signing the runtime-trust payload returned to consumers, with publication metadata remaining separate and outside the signed payload
@@ -851,6 +852,7 @@ Publish a signed trust model that downstream execution logic can verify and enfo
 **Current consumers / collaborators**
 
 - ES loads and verifies the trust model on startup, then uses it during artifact admission
+- ES's private reliable-submit path reads the v2 trust model when it commissions or advances its admission and at each confirmation, and refuses a sequence below its stored floor
 
 **Boundary pressure points**
 

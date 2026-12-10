@@ -1,22 +1,30 @@
 package admission
 
-// Tests of three documented limits of the operational handoff, written by the
+// Tests of documented limits of the operational handoff, written by the
 // red-team of the combined change of PR #12 and its fix PR #13 (report
 // 13-red-team.md, section 5, L1 to L3) and adopted unchanged in substance.
 // Each pins the behaviour the owner document names in its limits (§8:
-// CP-ROLLBACK, CP-RELEASE, and ordinary Submit reading trust only at
-// startup). Each passes because the limit exists and fails with "LIMIT
-// CHANGED" when a change closes or moves it. Such a change must update the
-// owner document's limits and this test in the same commit, so a limit cannot
-// close or widen without the documents saying so.
+// CP-RELEASE, and ordinary Submit reading trust only at startup). Each passes
+// because the limit exists and fails with "LIMIT CHANGED" when a change
+// closes or moves it. Such a change must update the owner document's limits
+// and this test in the same commit, so a limit cannot close or widen without
+// the documents saying so. L2 (CP-ROLLBACK) was closed for this path by the
+// v2 trust model; its test now pins the refusal.
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	egscontract "execution-substrate/egs/contract"
+	"execution-substrate/es/admission/internal/admissionstate"
 	"execution-substrate/es/admission/internal/reliablesubmit"
 )
 
@@ -94,16 +102,44 @@ func TestOperationalLimitStartupOnlyTrustOnTheOrdinaryPath(t *testing.T) {
 	}
 }
 
-// CP-ROLLBACK (L2). The signed trust payload has no sequence or
-// expiry. A response recorded while the commissioned trust was published
-// keeps confirming after EGS has revoked the claim's artifact, so the claim
-// is staged and POSTed. Reaching the ES->EGS channel needs the EGS mTLS
-// identity (config requires https with a client certificate), a stale EGS
-// replica, or an EGS restarted from old configuration.
-func TestOperationalLimitRollbackReplayConfirmsOldTrust(t *testing.T) {
+// CP-ROLLBACK, closed for this path (formerly limit L2). The v2 trust model
+// signs the caller's nonce with the sequence and the lists, so an answer
+// recorded while the commissioned trust was current answers its own nonce
+// only. Replayed after EGS revoked the claim's artifact, it confirms nothing:
+// the last confirmation ages past the limit and the claim stops before its
+// next effect. The control is the same run with the live answer, which
+// confirms; the live answer after the revocation latches supersession.
+func TestOperationalRollbackReplayConfirmsNothing(t *testing.T) {
 	ctx := context.Background()
-	f, _, _ := operationalSeedAt(t, reliablesubmit.OperationalAssign)
-	response, err := f.service.egsClient.get(ctx, "/v1/trust-model")
+	// age makes the seed's confirmation older than the limit and leaves any
+	// later confirmation as it is.
+	age := func(t *testing.T, f *operationalFixture) time.Time {
+		t.Helper()
+		seeded := f.service.operational.Inspect(f.service).Confirmed
+		if seeded.IsZero() {
+			t.Fatal("control: the seed did not confirm")
+		}
+		operationalHooks(f.service).skew = func() time.Duration {
+			if f.service.operational.Inspect(f.service).Confirmed.Equal(seeded) {
+				return admissionstate.ConfirmationLimit
+			}
+			return 0
+		}
+		return seeded
+	}
+	t.Run("control: a live confirmation", func(t *testing.T) {
+		f, _, _ := operationalSeedAt(t, reliablesubmit.OperationalAssign)
+		seeded := age(t, f)
+		out := f.service.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
+		assertOperationalCompleted(t, f, out, "a live confirmation of the commissioned trust")
+		if confirmed := f.service.operational.Inspect(f.service).Confirmed; !confirmed.After(seeded) || f.egs.count() != 2 {
+			t.Fatalf("control: the run did not confirm again: confirmed=%v seeded=%v trust requests=%d", confirmed, seeded, f.egs.count())
+		}
+	})
+	f, _, seeded := operationalSeedAt(t, reliablesubmit.OperationalAssign)
+	nonce := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x5a}, egscontract.NoncedTrustModelNonceBytes))
+	response, err := f.service.egsClient.getWithQuery(ctx, egscontract.NoncedTrustModelPath,
+		url.Values{egscontract.NoncedTrustModelNonceParameter: {nonce}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,18 +148,45 @@ func TestOperationalLimitRollbackReplayConfirmsOldTrust(t *testing.T) {
 	if err != nil || response.StatusCode != http.StatusOK {
 		t.Fatalf("record: %d %v", response.StatusCode, err)
 	}
+	// Control: the recorded answer is genuine. It verifies under the key the
+	// Service holds and names the commissioned trust and sequence.
+	var answer signedNoncedTrustModelResponse
+	if err := json.Unmarshal(recorded, &answer); err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := answer.TrustModel.CanonicalBytes()
+	if err != nil || f.service.trustModelVerifier.verifyDetached(canonical, answer.KeyID, answer.Algorithm, answer.Signature) != nil ||
+		answer.TrustModel.Nonce != nonce || answer.TrustModel.Sequence != operationalInstalledView(f.service).Sequence() {
+		t.Fatalf("control: the recorded answer is not a valid answer for the commissioned trust: %v", err)
+	}
 	revoked := snapshotRuntimeTrustModel(*f.service.trustModel)
 	revoked.ArtifactPolicy.RevokedArtifacts = append(revoked.ArtifactPolicy.RevokedArtifacts,
 		operationalFixtureEvidence(t, f).Claims.Package.Identity.ArtifactDigest)
 	f.egs.serve(revoked)
-	// The path to EGS now answers with the recorded response.
+	// The path to EGS now answers every request with the recorded answer.
+	live := f.service.egsClient
+	var replays atomic.Int32
 	f.service.egsClient = newResolvedPlanDependencyClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		replays.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(recorded)
 	}))
+	f.service.egsClient.client.Timeout = 5 * time.Second
+	confirmed := age(t, f)
 	out := f.service.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
-	assertOperationalCompleted(t, f, out, "replayed old trust")
-	t.Logf("artifact revoked at EGS was POSTed under a replayed confirmation: %s", operationalResultText(out))
+	assertOperationalRefusal(t, f, seeded, out, reliablesubmit.OperationalUnavailable)
+	status := f.service.operational.Inspect(f.service)
+	if replays.Load() != 1 || status.Superseded || !status.Confirmed.Equal(confirmed) {
+		t.Fatalf("the replayed answer changed the state: replays=%d superseded=%t confirmed=%v want %v",
+			replays.Load(), status.Superseded, status.Confirmed, confirmed)
+	}
+	// The live answer names the revocation under a higher sequence.
+	f.service.egsClient = live
+	out = f.service.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
+	assertOperationalRefusal(t, f, seeded, out, reliablesubmit.OperationalUnavailable)
+	if !f.service.operational.Inspect(f.service).Superseded {
+		t.Fatal("the live answer after the revocation did not latch supersession")
+	}
 }
 
 type operationalLimitRefuseAll struct{}

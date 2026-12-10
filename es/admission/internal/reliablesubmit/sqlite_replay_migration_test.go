@@ -497,8 +497,8 @@ func TestSQLiteV4MigrationPreservesFullState(t *testing.T) {
 					t.Fatal(err)
 				}
 				after := replayLogicalWitness(t, path, starting)
-				if after.version != 5 || after.appID != sqliteClaimStoreApplicationID || after.digest != sqliteSchema5SHA256 {
-					t.Fatal("upgrade did not reach exactly schema 5")
+				if after.version != sqliteClaimStoreSchemaVersion || after.appID != sqliteClaimStoreApplicationID || after.digest != sqliteSchema6SHA256 {
+					t.Fatal("upgrade did not reach exactly the current schema")
 				}
 				if starting > 0 && !reflect.DeepEqual(before.claims, after.claims) {
 					t.Fatal("old rowid, storage type or complete claim content changed")
@@ -562,7 +562,7 @@ func TestSQLiteV4MigrationPreservesFullState(t *testing.T) {
 			t.Fatalf("canceled recovery acquired store: %v", err)
 		}
 		after := replayLogicalWitness(t, path, 3)
-		if after.version != 5 || after.digest != sqliteSchema5SHA256 ||
+		if after.version != sqliteClaimStoreSchemaVersion || after.digest != sqliteSchema6SHA256 ||
 			!reflect.DeepEqual(before.claims, after.claims) || !reflect.DeepEqual(before.keys, after.keys) ||
 			!reflect.DeepEqual(before.grants, after.grants) || !reflect.DeepEqual(before.ledger, after.ledger) {
 			t.Fatal("canceled recovery changed the actual migrated state")
@@ -697,7 +697,7 @@ func TestSQLiteMigrationOpeningRevalidatedUnderLock(t *testing.T) {
 			}
 		})
 	}
-	for _, version := range []int{0, 1, 2, 3, 4} {
+	for _, version := range []int{0, 1, 2, 3, 4, 5} {
 		t.Run(fmt.Sprintf("Authentic%d", version), func(t *testing.T) {
 			path := fixtureMigrationPath(t, "authentic")
 			before := fixtureSchemaVersion(t, path, version)
@@ -708,7 +708,7 @@ func TestSQLiteMigrationOpeningRevalidatedUnderLock(t *testing.T) {
 			if err := store.close(); err != nil {
 				t.Fatal(err)
 			}
-			fixtureAssertMigrationOutcome(t, path, version, before, 5)
+			fixtureAssertMigrationOutcome(t, path, version, before, sqliteClaimStoreSchemaVersion)
 		})
 	}
 }
@@ -766,7 +766,7 @@ func TestSQLiteMigrationPrecommitClosedWrapperRecovery(t *testing.T) {
 					clock: migrationPreflightClock(func() { openings++ }),
 					beforeMigrationCommit: func(ctx context.Context, conn *sql.Conn) error {
 						if err := verifySQLiteStoreCurrent(ctx, conn); err != nil {
-							t.Fatalf("migration did not reach verified schema 5 inside the transaction: %v", err)
+							t.Fatalf("migration did not reach the verified current schema inside the transaction: %v", err)
 						}
 						precommit++
 						if scenario.closeWrapper {
@@ -802,7 +802,7 @@ func TestSQLiteMigrationPrecommitClosedWrapperRecovery(t *testing.T) {
 						t.Fatalf("sealed original changed: %v", err)
 					}
 				}
-				t.Logf("verified schema 5 before COMMIT, one migration, zero COMMIT attempts, preserved opening schema %d and full logical state", version)
+				t.Logf("verified the current schema before COMMIT, one migration, zero COMMIT attempts, preserved opening schema %d and full logical state", version)
 				if !errors.Is(err, scenario.want) {
 					t.Errorf("pre-COMMIT classification = %v, want %v", err, scenario.want)
 				}
@@ -879,7 +879,7 @@ func TestOperationalHandoffSchema4MigrationPreservesCompleteState(t *testing.T) 
 					t.Fatal(err)
 				}
 				after := replayLogicalWitness(t, path, 0)
-				if after.version != 5 || after.digest != sqliteSchema5SHA256 || len(after.ledger) != 5 ||
+				if after.version != sqliteClaimStoreSchemaVersion || after.digest != sqliteSchema6SHA256 || len(after.ledger) != sqliteClaimStoreSchemaVersion ||
 					!reflect.DeepEqual(before.ledger, after.ledger[:4]) || before.appID != after.appID ||
 					!reflect.DeepEqual(before.claims, after.claims) || !reflect.DeepEqual(before.keys, after.keys) ||
 					!reflect.DeepEqual(before.grants, after.grants) {

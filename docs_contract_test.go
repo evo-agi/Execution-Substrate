@@ -4190,7 +4190,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 
 	sqliteMigrationSource := mustRead(t, "es/admission/internal/reliablesubmit/sqlite_migrations.go")
 	assertContainsAll(t, "current reliable-submit SQLite schema version", sqliteMigrationSource,
-		"sqliteClaimStoreSchemaVersion = 5",
+		"sqliteClaimStoreSchemaVersion = 6",
 	)
 	assertContainsAll(t, "current SQLite schema persists latest operation descriptor", sqliteMigrationSource,
 		"revision INTEGER NOT NULL CHECK (revision > 0)",
@@ -14578,8 +14578,8 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2Contract(t *testing.T) {
 		"Unknown variants fail closed", "Re-derivation of the reliable-submit Reopened redesign seam",
 		"schema 5 is unmerged, stays on the reopened seam and is not a Current invariant")
 	assertContainsAll(t, "durable admission row and operations", owner,
-		"SHA-256 over the label `ESOHADM1`", "Only the store mints a nonzero token",
-		"| Commission | Empty table: insert generation 1 with this digest.",
+		"SHA-256 over the label `ESOHADM2`", "Only the store mints a nonzero token",
+		"| Commission | Empty table: insert generation 1 with this digest and floor.",
 		"| Advance (expected generation g) | Row at generation g with a different digest, enabled or withdrawn",
 		"| Withdraw | Enabled row with the token's installation and epoch: write withdrawn.",
 		"Withdrawal sets the local latch first and then writes the durable row",
@@ -15226,4 +15226,40 @@ func TestARSStorageCheckDocsContract(t *testing.T) {
 		assertContainsAll(t, check.path+" ARS storage check", text, check.required...)
 		assertContainsNone(t, check.path+" stale ARS storage check", text, stale...)
 	}
+}
+
+// The v2 trust model and the trust floor of the reliable-submit admission row
+// (CP-ROLLBACK): the route and its signed shape in the EGS contract, the
+// operator's sequence in the configuration, the decision record, and what the
+// floor answers and leaves open in the owner document.
+func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
+	contracts := compactDocSection(t, mustRead(t, ".docs/system_overview/contracts.md"), "## 8. EGS Policy Contract", "## 9. CGS Authorization Contract")
+	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
+	boundaries := compactDocSection(t, mustRead(t, ".docs/system_overview/boundaries.md"), "## 9. EGS boundary", "## 10. CGS boundary")
+	decisions := compactText(mustRead(t, ".docs/standing_rules/workstream_decisions.md"))
+	owner := compactText(mustRead(t, operationalHandoffOwnerDoc))
+	assertContainsAll(t, "EGS v2 trust model contract", contracts,
+		"`GET /v2/trust-model?nonce=<nonce>`",
+		"It is not the EGS v2 of the Workstream D governance design, and it leaves with the v1 route",
+		"`format`: exactly `execution-substrate.egs-trust-model/v2`",
+		"`sequence`: EGS's `publication.update_revision`, from 1 to 2^53-1",
+		"ES draws a new one for each request.",
+		"EGS authorizes the v2 route exactly as it authorizes `GET /v1/trust-model`, signs with the same key",
+		"The sequenced trust bytes of a v2 trust model are its signed bytes without the `nonce` key.",
+		"whose nonce is not the one it sent, whose sequence is out of range",
+		"Decoding is strict: an unknown field is refused.",
+		"Ordinary ES startup still reads `GET /v1/trust-model`.",
+		"The operator raises `publication.update_revision` by one with every change of `runtime_trust`",
+		"the v1 response keeps it unsigned.")
+	assertContainsAll(t, "EGS configuration of the sequence", configuration,
+		"only the v2 trust model signs `publication.update_revision`.")
+	assertContainsAll(t, "EGS boundary of the v2 route", boundaries, "`GET /v2/trust-model`")
+	assertContainsAll(t, "v2 trust model decision", decisions,
+		"The v2 trust model is a behavior-changing slice on the EGS seam, versioned as D1c requires",
+		"Only ES's private reliable-submit path reads it; ordinary ES startup still reads the v1 route.")
+	assertContainsAll(t, "trust floor in the owner document", owner,
+		"Rollback and replay (`CP-ROLLBACK` in §8): a recorded v2 trust model answers another nonce and is refused",
+		"What no answer can show is a publication ES never receives",
+		"Answered for this path: EGS's v2 trust model (`GET /v2/trust-model`) signs a sequence and the caller's nonce",
+		"Open for the startup reference: ordinary startup still reads `GET /v1/trust-model` and keeps no floor")
 }

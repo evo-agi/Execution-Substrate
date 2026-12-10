@@ -25,6 +25,13 @@ func (s *countingSigner) Sign(contract.RuntimeTrustPolicy) (sign.Result, error) 
 	return sign.Result{}, nil
 }
 
+func (s *countingSigner) SignNoncedTrustModel(contract.NoncedTrustModel) (sign.NoncedTrustModelResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	return sign.NoncedTrustModelResult{}, nil
+}
+
 func (s *countingSigner) Algorithm() string { return "test" }
 func (s *countingSigner) KeyID() string     { return "test" }
 
@@ -46,6 +53,35 @@ func TestEGSTrustModelAppliesTheSharedCallerAuthenticationRule(t *testing.T) {
 		}, testBootstrapIssuer, signer.count)
 	}
 }
+
+// The v2 trust model route authenticates and authorizes exactly as the v1
+// route does (.docs/system_overview/contracts.md, section 8).
+func TestEGSNoncedTrustModelAppliesTheSharedCallerAuthenticationRule(t *testing.T) {
+	signer := &countingSigner{}
+	server := api.NewServer(contract.RuntimeTrustPolicy{}, contract.PublicationMetadata{UpdateRevision: 1}, signer, testBootstrapIssuer, func() bool { return true })
+	for _, path := range []string{"service/execution", "operator/local"} {
+		callerauthtest.CheckRoute(t, server.Handler(), callerauthtest.Route{
+			Name:        "trust_model_v2_as_" + map[string]string{"service/execution": "execution", "operator/local": "operator"}[path],
+			Method:      http.MethodGet,
+			Target:      contract.NoncedTrustModelPath + "?nonce=" + testNonce,
+			AllowedPath: path,
+		}, testBootstrapIssuer, signer.count)
+	}
+	before := signer.count()
+	for _, path := range []string{"operator", "service/execution/sub", "service/deployment"} {
+		state := callerauthtest.State(callerauthtest.Certificate(t, callerauthtest.RuntimeIssuer, callerauthtest.SPIFFEID(path)))
+		response := callerauthtest.Serve(t, server.Handler(), http.MethodGet, contract.NoncedTrustModelPath+"?nonce="+testNonce, "", state)
+		if response.Code != http.StatusForbidden || response.Body.String() != "Caller not authorized for this operation" {
+			t.Errorf("%s: %d %q", path, response.Code, response.Body.String())
+		}
+	}
+	if signer.count() != before {
+		t.Fatalf("unauthorized callers reached the signer %d times", signer.count()-before)
+	}
+}
+
+// testNonce is a nonce in its one spelling: 32 bytes in unpadded base64url.
+const testNonce = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
 
 func TestEGSAuthorizationStaysLocalAfterAuthentication(t *testing.T) {
 	signer := &countingSigner{}

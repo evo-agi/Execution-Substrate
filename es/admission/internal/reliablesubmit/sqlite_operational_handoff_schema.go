@@ -473,3 +473,57 @@ BEGIN
     THEN RAISE(ABORT, 'operational envelope key unavailable') END;
 END;
 `
+
+// Migration 6 adds the trust floor to the operational admission row: the
+// sequence of the EGS v2 trust model the admission content was taken from
+// and the SHA-256 of its sequenced trust bytes. A row it finds was written
+// under a digest that predates the sequence, so it is withdrawn first and
+// keeps every other column; its floor is zero, and only an advance to trust
+// that carries a sequence enables the domain again. The admission triggers
+// are replaced so that no write lowers the floor. No claim column, index or
+// trigger, and no other table, changes.
+const sqliteMigration6SQL = `
+DROP TRIGGER reliable_submit_operational_admission_guard_insert;
+DROP TRIGGER reliable_submit_operational_admission_guard_update;
+UPDATE reliable_submit_operational_admission SET state = 2 WHERE state = 1;
+ALTER TABLE reliable_submit_operational_admission
+  ADD COLUMN trust_sequence INTEGER NOT NULL DEFAULT 0
+  CHECK (trust_sequence BETWEEN 0 AND 9007199254740991 AND (trust_sequence > 0 OR state = 2));
+ALTER TABLE reliable_submit_operational_admission
+  ADD COLUMN trust_digest BLOB NOT NULL DEFAULT X'0000000000000000000000000000000000000000000000000000000000000000'
+  CHECK (length(trust_digest) = 32 AND (trust_digest = zeroblob(32)) = (trust_sequence = 0));
+CREATE TRIGGER reliable_submit_operational_admission_guard_insert
+BEFORE INSERT ON reliable_submit_operational_admission
+BEGIN
+  SELECT CASE WHEN EXISTS (SELECT 1 FROM reliable_submit_operational_admission)
+    OR NEW.singleton IS NOT 1
+    OR NEW.generation IS NOT 1
+    OR NEW.state IS NOT 1
+    OR NOT (NEW.trust_sequence >= 1)
+    THEN RAISE(ABORT, 'invalid operational admission commission') END;
+END;
+CREATE TRIGGER reliable_submit_operational_admission_guard_update
+BEFORE UPDATE ON reliable_submit_operational_admission
+BEGIN
+  SELECT CASE WHEN NEW.singleton IS NOT OLD.singleton
+    OR NEW.installation IS NOT OLD.installation
+    OR NEW.epoch IS NOT OLD.epoch
+    THEN RAISE(ABORT, 'immutable operational admission identity') END;
+  SELECT CASE WHEN NEW.updated_at_unix_ns < OLD.updated_at_unix_ns
+    THEN RAISE(ABORT, 'operational admission time regression') END;
+  SELECT CASE WHEN NOT (NEW.trust_sequence > OLD.trust_sequence
+      OR (NEW.trust_sequence IS OLD.trust_sequence AND NEW.trust_digest IS OLD.trust_digest))
+    THEN RAISE(ABORT, 'operational admission trust below floor') END;
+  SELECT CASE WHEN NOT (
+      (NEW.generation IS OLD.generation
+        AND NEW.admission_digest IS OLD.admission_digest
+        AND NEW.trust_sequence IS OLD.trust_sequence
+        AND NEW.trust_digest IS OLD.trust_digest
+        AND OLD.state = 1 AND NEW.state = 2)
+      OR (NEW.generation IS OLD.generation + 1
+        AND NEW.admission_digest IS NOT OLD.admission_digest
+        AND NEW.trust_sequence >= 1
+        AND NEW.state = 1))
+    THEN RAISE(ABORT, 'invalid operational admission transition') END;
+END;
+`
