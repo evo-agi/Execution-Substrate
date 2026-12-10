@@ -8261,7 +8261,12 @@ key, the token files or Nomad's ACL policies back: the policies stay as
 So after a rollback, `nomad_acl_setup.sh check` from the checkout of
 `16cbf739` refuses the observer policy until `provision` from that checkout
 writes it back; this script's `check` and `apply` accept the rolled-back host
-as `locked-http`. Nothing prints a key or a token.
+as `locked-http`. Nothing prints a key or a token. A rollback, or any
+redeploy, to an ES build from before the run submitter rule
+(`.docs/execution_lifecycle/contracts.md` section 4, run submitter) undoes
+that rule until ES is upgraded again: the older ES answers every run to
+every allowed caller, and a result retained under `result.commit.v2`
+answers `result_unavailable` on it.
 
 The tests (`scripts/remote_alpha_upgrade_es_test.go`,
 `scripts/remote_alpha_upgrade_es_host_test.go` and

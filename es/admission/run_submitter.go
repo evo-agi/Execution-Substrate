@@ -11,8 +11,8 @@ import (
 // runSubmitterMetaKey is the Nomad job meta key under which ES records a
 // run's submitter: the canonical SPIFFE ID of the caller that submitted it
 // (.docs/execution_lifecycle/contracts.md, section 4, run submitter). Only
-// ES's Nomad token may write jobs in ES's namespace, so the value Nomad
-// returns is the one ES wrote.
+// ES's Nomad token, and the host's root-only management token, may write
+// jobs in ES's namespace, so the value Nomad returns is the one ES wrote.
 const runSubmitterMetaKey = "execution_substrate.run_submitter"
 
 // runSubmitter is the caller a lifecycle request comes from, compared with

@@ -317,12 +317,15 @@ These labels are intentionally different. A contract may be live today, relied o
   Any other allowed caller gets exactly the answer for a `run_id` that names
   no run: `404 execution_not_found` with the message
   `execution was not found`. For that caller ES reads no allocation, logs or
-  result, retains nothing and sends no stop request.
+  result bytes, retains nothing and sends no stop request. For `result`, ES
+  does open the run's retained folder and authenticate its record, when one
+  exists, before that answer.
 - ES keeps no run store for this. It records the submitter in the two places
   the lifecycle routes already read. The Nomad job ES registers carries the
   submitter's SPIFFE ID in its job meta under
-  `execution_substrate.run_submitter`. Only ES's Nomad token may write jobs
-  in ES's Nomad namespace, so that value is ES's own record; the workload can
+  `execution_substrate.run_submitter`. Only ES's Nomad token, and the
+  host's root-only Nomad management token, may write jobs in ES's Nomad
+  namespace, so that value is ES's own record; the workload can
   read it, as it can the rest of its job meta (`NOMAD_META_` environment
   variables). The retained-result record `result.commit.v2` carries the
   SHA-256 of the submitter's SPIFFE ID under its HMAC (section 9), so
@@ -343,6 +346,12 @@ These labels are intentionally different. A contract may be live today, relied o
   run owner distinct from the submitter, for example when a proxy submits
   for someone else. No such owner exists today: access follows the submitter
   only.
+- Rolling ES back to a build from before this rule undoes it until ES is
+  upgraded again: the older ES answers every run to every allowed caller,
+  and it reads only `result.commit.v1` records, so a result retained under
+  `result.commit.v2` answers `result_unavailable` on it. The older ES
+  neither changes nor replaces a v2 record, so after the upgrade those
+  results answer their submitters again.
 - Limits: the answers are the same, their timing is not claimed to be. A
   name issued again to another holder would get the name's earlier runs, so
   a revoked name is never issued again.

@@ -225,7 +225,7 @@ func TestRetainedResultIsServedOnlyToTheRunSubmitter(t *testing.T) {
 
 	// A live job that names another submitter than the record does cannot
 	// be made through ES; if it were, the record still does not name the
-	// caller, so its bytes stay unread.
+	// caller, so its result is not served.
 	t.Run("a job and a record that disagree", func(t *testing.T) {
 		service, locator := newService(t)
 		var lookups atomic.Int32
@@ -402,6 +402,73 @@ func TestRetainedResultRecordOfTheEmptySubmitterIsNotServedWithoutACaller(t *tes
 	writeRetainedResultBundleBytesFor(t, service, locator, []byte("bound to no one"), runSubmitter{}.digest())
 	if _, ok, readErr := service.readRetainedResultBundle(locator, runSubmitter{}); ok || readErr == nil || readErr.Code != codeResultUnavailable {
 		t.Fatalf("a reader without a caller read a pair bound to the empty submitter: ok=%t err=%+v", ok, readErr)
+	}
+}
+
+// Status and logs retain a finished run's result for the submitter the job
+// check proved, not for another caller and not for no one: a submitter that
+// read only the run's status or only its logs is served the retained result
+// after Nomad removed the job, without Nomad, and another caller then gets
+// execution_not_found.
+func TestStatusAndLogsRetainTheResultForTheCheckedSubmitter(t *testing.T) {
+	for _, route := range []string{"status", "logs"} {
+		t.Run(route, func(t *testing.T) {
+			service, locator, _ := newResultTestService(t)
+			custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+			if err := custody.writeFile("run/result/summary.txt", []byte("finished"), stableStageFileMode); err != nil {
+				t.Fatal(err)
+			}
+			if err := custody.close(); err != nil {
+				t.Fatal(err)
+			}
+			var gone atomic.Bool
+			var callsAfterGone atomic.Int32
+			service.nomadClient = newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if gone.Load() {
+					callsAfterGone.Add(1)
+					http.Error(w, "job not found", http.StatusNotFound)
+					return
+				}
+				switch r.URL.Path {
+				case "/v1/job/exec-" + locator.RunID:
+					_, _ = w.Write([]byte(`{"ID":"exec-` + locator.RunID + `","Status":"dead",` + testSubmitterJobMeta + `}`))
+				case "/v1/job/exec-" + locator.RunID + "/allocations":
+					_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1}]`))
+				case "/v1/allocation/alloc-1":
+					_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"complete","TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":0}]}}}`))
+				case "/v1/client/fs/logs/alloc-1":
+					_, _ = w.Write([]byte("logs\n"))
+				default:
+					t.Errorf("unexpected Nomad request %s %q", r.Method, r.URL.Path)
+					http.Error(w, "unexpected", http.StatusInternalServerError)
+				}
+			}))
+			var err *Error
+			if route == "status" {
+				_, err = service.Status(testCallerContext(), locator.RunID)
+			} else {
+				_, err = service.Logs(testCallerContext(), locator.RunID)
+			}
+			if err != nil {
+				t.Fatalf("the submitter's %s: %+v", route, err)
+			}
+			recordBytes, readErr := os.ReadFile(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName))
+			if readErr != nil {
+				t.Fatalf("%s retained no record: %v", route, readErr)
+			}
+			if lines := strings.Split(string(recordBytes), "\n"); len(lines) != 12 || lines[4] != "submitter_sha256="+hex.EncodeToString(testRunSubmitterDigestOf(testGrantCaller)) {
+				t.Fatalf("the record %s retained does not name the run's submitter:\n%s", route, recordBytes)
+			}
+
+			gone.Store(true)
+			bundle, resultErr := service.Result(testCallerContext(), locator.RunID)
+			if resultErr != nil || len(bundle.Payload) == 0 || callsAfterGone.Load() != 0 {
+				t.Fatalf("the submitter's result after %s and Nomad GC: %d bytes, err=%+v, Nomad calls=%d; want the retained bundle without Nomad", route, len(bundle.Payload), resultErr, callsAfterGone.Load())
+			}
+			if _, otherErr := service.Result(callerContext(context.Background(), testOtherCaller), locator.RunID); !reflect.DeepEqual(otherErr, executionNotFoundError()) {
+				t.Fatalf("another caller's result after %s and Nomad GC: %+v, want execution_not_found", route, otherErr)
+			}
+		})
 	}
 }
 

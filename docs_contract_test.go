@@ -13523,14 +13523,19 @@ func TestRunSubmitterDocsContract(t *testing.T) {
 		"| Execution not found, or the caller is not the run's submitter | `status`, `logs`, `result`, `cancel` | `404` | JSON | `execution_not_found` |",
 		"a topology failure never falls through to Nomad.",
 		"`submitter_sha256` is the SHA-256 of the run submitter's canonical SPIFFE ID",
+		"Rolling ES back to a build from before this rule undoes it until ES is upgraded again: the older ES answers every run to every allowed caller, and it reads only `result.commit.v1` records, so a result retained under `result.commit.v2` answers `result_unavailable` on it.",
+		"For `result`, ES does open the run's retained folder and authenticate its record, when one exists, before that answer.",
 	} {
 		if !strings.Contains(contract, required) {
 			t.Errorf("lifecycle contract missing run submitter rule %q", required)
 		}
 	}
 	for path, required := range map[string]string{
-		".docs/system_overview/contracts.md":          "ES answers status, logs, result and cancel only for the run's submitter, the caller that submitted it;",
-		"PLANS.md":                                    "ES answers a run's status, logs, result and cancel only to the caller that submitted it, its run submitter,",
+		".docs/system_overview/contracts.md":                                   "ES answers status, logs, result and cancel only for the run's submitter, the caller that submitted it;",
+		".docs/system_overview/remote_supported_host_alpha.md":                 "A rollback, or any redeploy, to an ES build from before the run submitter rule (`.docs/execution_lifecycle/contracts.md` section 4, run submitter) undoes that rule until ES is upgraded again",
+		".docs/supported_local_cp_consumer_runbook.md":                         "The client first: poll with the identity that submitted the run.",
+		".runbooks/system/Governed Execution ES Remote Alpha User Identity.md": "(its listing prints each run's submitter)",
+		"PLANS.md": "ES answers a run's status, logs, result and cancel only to the caller that submitted it, its run submitter,",
 		".docs/execution_lifecycle/implementation.md": "`runSubmitterError` (`es/admission/run_submitter.go`) compares the job's `execution_substrate.run_submitter` meta with the caller in the request context, byte for byte, right after `fetchJob`.",
 	} {
 		if !strings.Contains(compactText(mustRead(t, path)), required) {
