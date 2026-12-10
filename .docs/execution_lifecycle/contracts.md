@@ -1533,8 +1533,8 @@ The current submit contract above remains implemented behavior. A future
 reliable keyed submit mode is an opt-in target contract only, governed by
 `submit_idempotency_correlation_and_recovery.md`.
 
-That target contract keeps current unkeyed submit valid while defining the
-future ES-owned semantics for submit idempotency key handling, submit
+That target contract keeps current unkeyed submit valid, until the refusal
+change its section 18 selects, while defining the future ES-owned semantics for submit idempotency key handling, submit
 correlation, exact replay, conflicting reuse, pending outcome, ambiguous
 outcome, expiry, caller isolation, and response-loss recovery.
 
@@ -1578,10 +1578,11 @@ reject before admission is treated as successful, before effect-capable `run_id`
 assignment, before execution-package staging, before Nomad registration, and
 before fallback to current unkeyed submit.
 
-The target contract leaves public response field names, recovery route,
-state-path configuration, TTL, tombstone handling, HTTP status mapping, public
-error strings, Nomad reconciliation mechanism, and `run_id` generation strategy
-open. The private admission-local foundation selects request-family names,
+Section 18 of that target contract selects the public response field names,
+recovery by resend with no recovery route, the state-path configuration key,
+TTL and tombstone handling, the HTTP status mapping, the public error codes and
+the Nomad reconciliation mechanism; none of them is implemented yet. The
+`run_id` generation strategy remains open. The private admission-local foundation selects request-family names,
 submit-key syntax, caller/key derivation, composite `ClaimID` construction
 through the committed pure-model constructor, and ES-neutral submission-outcome
 semantics, but current handlers do not call that foundation. It does not select

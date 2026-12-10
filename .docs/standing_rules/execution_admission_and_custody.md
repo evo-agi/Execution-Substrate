@@ -130,6 +130,22 @@ a parallel admission engine, change environment or mount admission (which the
 shared admission path owns, `.docs/execution_lifecycle/contracts.md`, section
 5), or infer authority-handoff inapplicability contrary to current `Submit`.
 
+**Wiring program (B1, selected 2026-12-10):** the public keyed path, its
+names, retention and ES-side resolution are selected in
+`.docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md`
+section 18, and the commissioning answers in
+`.docs/execution_lifecycle/reliable_submit_operational_handoff.md` section 8.
+The program lands as separate changes in this order: deterministic crash
+tests; this documentation; the signed trust sequence, the release and Nomad
+access answers, retention, and the run submitter; commissioning; the public
+wire; the reconciler; the proven-not-sent dispatch; the client and the native
+box run; and last the refusal of unkeyed submit. That last change is the
+coordinated compatibility plan the current decision rules require before
+`control-plane-normal-shell/v1`, `sync` mode, caller mounts, granted workload
+network access and other images stop being accepted; they return only as the
+keyed shape widens. Until each change lands, this section's statements about
+current behavior hold.
+
 **Current invariant:** real artifact, capability, target, runtime-profile,
 policy and trust admission remain authoritative; successful legacy receipt,
 Nomad job and authority handoff retain their public semantics. The strict

@@ -1065,11 +1065,13 @@ Stage or other recovery material required for reconciliation must not be destroy
 
 This document does not define the final Nomad query or reconciliation algorithm and does not rely on undocumented Nomad re-registration behavior.
 
+Section 18 selects the reconciliation mechanism for the keyed path: bounded re-observation inside the request, an ES-owned observe-only reconciler of ES's own claims, and a new dispatch only where ES proves that no request byte reached Nomad. The rule above against a second submission after an uncertain response stands.
+
 ## 10. Semantic Outcome Classes
 
-The target contract defines semantic submission outcome classes without
+This section defines the semantic submission outcome classes without
 selecting exact public JSON field names, HTTP status codes, route shapes, or
-error strings. The unavailable contract-adapter foundation adds an
+error strings; section 18 selects them. The unavailable contract-adapter foundation adds an
 admission-local, transport-neutral ES outcome projection for these classes. It
 encodes outcome kind, phase-specific same-caller `RunRef` disclosure,
 `ReceiptRef` presence, whether exact retry of the same request is safe, whether
@@ -1096,7 +1098,7 @@ internally, but same-caller public disclosure remains
 `open_for_later_transport_contract`; the private foundation records no receipt,
 no accepted-reference availability, and no public-transport decision for that
 outcome. Conflict and unauthorized outcomes disclose no existing claim run or
-receipt. Exact public vocabulary and HTTP/public outcome mapping remain open.
+receipt. Section 18 selects the public vocabulary and the HTTP/public outcome mapping.
 
 ## 11. Replay, Authorization, And Admission
 
@@ -1116,13 +1118,15 @@ Retention must cover the supported duplicate-delivery and recovery window.
 
 Deletion or expiry cannot be represented as proof that no prior execution existed. Automatic key reuse after expiry is not allowed by inference. A new semantic attempt uses a new key.
 
-Exact TTL, tombstone, garbage-collection, and archival behavior remain open. Retained correlation metadata remains bounded and non-lifecycle.
+Section 18 selects the retention window, tombstones and garbage collection of custody objects for the keyed path; archival remains open. Retained correlation metadata remains bounded and non-lifecycle.
 
 ## 13. Compatibility And Opt-In Treatment
 
 Current submit without the new key remains valid current behavior. Current no-key submit does not gain reliable replay or recovery claims.
 
 Reliable Coordinator-backed dispatch must use the future explicit opt-in. `control-plane-normal-shell/v1` remains unchanged. Current submit, status, logs, result, cancel, `authority_handoff`, and `outcome_evidence` compatibility remain unchanged by this tranche.
+
+Selected target (section 18): once keyed submit is commissioned and proven on the native target, a submit body without `reliable_submit` is refused. The statements above describe current behavior until that change.
 
 The existing producer declaration keeps its current outer identity:
 
@@ -1256,16 +1260,16 @@ This target contract makes these explicit non-claims:
 - no global state-path configuration or service-startup database construction;
 - no public or runtime schema, migration, backup, restore, or storage migration
   tooling exposed to operators;
-- no exact HTTP code selected;
-- no error string selected;
+- no exact HTTP code implemented; section 18 selects them;
+- no error string implemented; section 18 selects the codes;
 - no public persistent receipt-store implementation;
-- no public reliable response field names;
+- no public reliable response field names implemented; section 18 selects them;
 - no final `run_id` generation strategy;
 - no deterministic `run_id` decision;
 - no recovery query selected;
 - no supplemental header selected;
 - no reliable prepare selected;
-- no Nomad registration retry decision;
+- no Nomad registration retry implemented; section 18 selects when a new dispatch is allowed;
 - no Nomad behavior implemented;
 - no broad lifecycle store;
 - no scheduler;
@@ -1293,8 +1297,8 @@ Reliable keyed-submit runtime implementation requires these local gates:
   ADR tranche that selects latest-operation replay;
 - source-grounded resolved-plan extraction (satisfied by the private current-Submit foundation);
 - narrow persistence and concurrency ADR decision;
-- ES-to-Nomad uncertain-outcome reconciliation decision;
-- retention and expiry decision;
+- ES-to-Nomad uncertain-outcome reconciliation decision (made: section 18);
+- retention and expiry decision (made: section 18);
 - security and privacy review;
 - request, receipt, and error model tests;
 - compatibility tests;
@@ -1302,23 +1306,127 @@ Reliable keyed-submit runtime implementation requires these local gates:
 
 ## 17. Open Seams
 
+Section 18 closes the seams it selects: the public response schema identifier
+and declaration rollout, recovery fields (resend only), replay-only versus
+query route (replay only), the public outcome and error vocabulary, the
+state-path config key, TTL, tombstone and garbage collection, and the Nomad
+reconciliation mechanism.
+
 The following seams remain open:
 
-- exact public producer response schema identifier and final declaration
-  rollout behavior;
-- recovery field names;
-- replay-only versus query route;
-- exact public outcome and error vocabulary;
-- exact reliable-submit state-path config key;
-- TTL, tombstone, and garbage collection;
 - runtime consumption of the private v1 binding and witness, with original-key
   availability and unknown-version refusal;
 - full original explicit-intent/presence capture and key-only exact-retry
   lookup, separately from effective binding equality;
 - durable material custody and host-context replay treatment;
 - plan snapshot versus immutable references;
-- Nomad reconciliation mechanism;
 - deterministic versus random assigned `run_id`;
 - bootstrap exception;
 - caller namespace refinement beyond authenticated identity;
 - later Coordinator consumer mapping.
+
+## 18. Selected Public Wiring
+
+Status: selection only. The B1 wiring program selects the public keyed path
+below (owner decisions of 2026-12-10). Each part lands in its own later change;
+until then the implementation non-claims of section 15 hold, the public route
+keeps its structural keyed refusal, and the commissioning gate of
+[the operational handoff](reliable_submit_operational_handoff.md) section 8
+guards every production reference.
+
+### Public answer
+
+A keyed submit answers with the response schema
+`execution-substrate.reliable-submit-response/v1`. Its field
+`submission_outcome` takes `accepted`, `pending` or `unknown`. The section 10
+classes map as follows; a `run_id` is disclosed only to the same authorized
+caller and only after assignment.
+
+| Section 10 class | HTTP | Answer | `run_id` | Caller action |
+| --- | --- | --- | --- | --- |
+| accepted, exact replay | 202 | `submission_outcome: accepted` with the receipt | yes | none |
+| pending | 202 | `submission_outcome: pending` | after assignment | resend the same body and key |
+| ambiguous | 202 | `submission_outcome: unknown` | after assignment | resend the same body and key; never send the same work under a new key without checking |
+| provably not accepted: Nomad answered 401 or 403 to the registration | 502 | code `submission_rejected`, `submission_outcome: rejected` (names pending owner confirmation) | no | a new key once ES's Nomad access is fixed |
+| conflict | 409 | code `submit_key_conflict` | no | a new key for different work |
+| expired or unavailable correlation | 410 | code `submit_key_expired` | no | check before sending the work under a new key |
+| unauthorized | the current caller-authorization refusal | no claim disclosed | no | none |
+
+Refusals before any effect:
+
+- an unavailable, uncommissioned, stale or closed store, admission view or
+  provider: 503 `reliable_submit_unavailable`; the same body and key may be
+  resent;
+- a full claim store or tombstone set: 503 `reliable_submit_capacity_exhausted`;
+- a request outside the keyed shape (workload network access, mounts, `sync`
+  mode, another runtime profile or image; handoff section 1): 422
+  `reliable_submit_shape_unsupported`;
+- a first delivery that ordinary resolution refuses: the code ordinary submit
+  names for that refusal (for example `signer_revoked` or `artifact_revoked`);
+  nothing is stored.
+
+### Declaration, request and configuration
+
+- The producer declaration's `reliable_submit` sub-contract says `enabled`
+  only while the installation is commissioned and gives `disabled_reason`
+  otherwise. Its one recovery mode is `resend`; there is no query route.
+- There is no enable configuration key: commissioning is the switch, and an
+  uncommissioned ES answers `reliable_submit_unavailable`.
+- The keyed request names its installation in `reliable_submit.installation`,
+  the identifier the producer declaration publishes. A key that names another
+  installation answers `submit_key_expired`, so a key sent before a store loss
+  or restore cannot run again after it.
+- Configuration keys: `reliable_submit.state_dir`, the separate ES-owned state
+  path of the persistence ADR section 12, and `reliable_submit.retention_days`.
+- Every new run records its submitter, and status, logs, result and cancel
+  answer only that caller. The run-submitter change owns that contract.
+- The first native target is the Remote Alpha host (Ubuntu 24.04,
+  linux/amd64) instead of supported-local arm64.
+
+### Retention
+
+Claim and tombstone caps are configured; the proof's four claims do not carry
+over. A claim older than the retention window whose outcome can no longer
+change (accepted, rejected, or ambiguous) becomes a tombstone that holds the
+caller and key references, the `run_id` and the outcome class; its custody
+objects are deleted. The retention window must exceed Nomad's job and
+evaluation garbage-collection thresholds, so that no ambiguous claim is
+tombstoned while its job can still be observed. Tombstones are kept for the
+life of the installation and answer `submit_key_expired`. When the tombstone
+cap is full, new keys are refused with `reliable_submit_capacity_exhausted`; a
+tombstone is never deleted to make room. Expiry is never proof that no
+execution existed, and a key is never reused.
+
+### ES-side resolution
+
+- After a lost, failed or inconclusive registration answer, ES re-observes
+  Nomad inside the request, with reads only, within a fixed budget before it
+  answers.
+- An ES-owned reconciler observes, at startup and on a bounded timer, each of
+  ES's own claims that holds a dispatch marker and no receipt, and records a
+  receipt on positive proof only. Its timer runs well inside Nomad's
+  garbage-collection windows. It sends nothing and adds no claim; it is
+  neither a lifecycle store nor a capability probe, and status, logs and
+  results stay projected from Nomad.
+- Where ES proves that no request byte reached Nomad, because no connection
+  was ever obtained, it records that durably and may dispatch again under a
+  new first marker with the same `run_id` and job ID. Nomad's register-if-new
+  (`EnforceIndex` with `JobModifyIndex` 0) is a second guard.
+- After any answer that leaves acceptance uncertain, ES never sends the
+  registration again (section 9).
+- Cancel of a keyed run first records its receipt. ES refuses to cancel a keyed
+  run whose receipt it cannot record, because a stopped job no longer
+  matches the observation of its registration.
+
+### Unkeyed submit
+
+Once keyed submit is commissioned and proven on the native target, ES refuses
+a submit body without `reliable_submit` with HTTP 400 `submit_key_required`.
+Until that change, the current-behavior statements of section 13 hold. With it
+end, until the keyed shape widens: the `control-plane-normal-shell/v1`
+profile, `sync` mode, caller mounts, workload network access under a grant,
+and images other than the installation's pinned image. No caller outside this
+repository uses the submit route (checked 2026-12-10 against
+`governed-execution-bridge-core` and `governed-execution-coordinator`
+`trunk_dev`).
+
