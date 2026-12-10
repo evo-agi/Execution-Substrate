@@ -144,8 +144,8 @@ func newWorkloadGrantFacts(caller grantcaller.Caller, runtimeProfile string, art
 }
 
 // WithAuthenticatedCaller returns ctx carrying the caller the ES API
-// authenticated over mTLS for this :prepare or :submit. The ES API is its
-// only caller: the caller identity comes from the connection, never from the
+// authenticated over mTLS for this :prepare, :submit, or status, logs,
+// result or cancel of a run. The ES API is its only caller: the caller identity comes from the connection, never from the
 // request body, the evidence or a header.
 //
 // It takes a callerauth.ConnectionCaller, which only callerauth can make,
@@ -164,9 +164,12 @@ func newWorkloadGrantFacts(caller grantcaller.Caller, runtimeProfile string, art
 // typed guard (TestCallerIdentityIsReadOnlyByCallerauthByType).
 //
 // A zero ConnectionCaller carries no caller. ES admission reads the caller
-// only to match workload grants, and it never becomes ES request or response
-// grammar. A context without one matches no grant, so its run gets no
-// network.
+// to match workload grants and as the run submitter: :submit records it in
+// the run's job, and the lifecycle routes compare it with that record
+// (contracts section 4, run submitter). It never becomes ES request or
+// response grammar. A context without one matches no grant, so its run gets
+// no network; :submit refuses it, and the lifecycle routes answer it as for
+// a run that does not exist.
 func WithAuthenticatedCaller(ctx context.Context, caller callerauth.ConnectionCaller) context.Context {
 	return grantcaller.With(ctx, grantcaller.FromConnection(caller))
 }

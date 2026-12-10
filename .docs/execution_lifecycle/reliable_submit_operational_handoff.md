@@ -1601,7 +1601,11 @@ SPIFFE workload identity, no route-level substitution), default-off startup,
 es:es owner-only state/store/custody keys, domain/epoch commissioning, exact
 provider build/pin and writer exclusivity, direct transport and read provenance,
 native stage/mount identity and integrity, finite retained storage, and
-caller-scoped lifecycle access with claim ownership. Current unkeyed Submit
+caller-scoped lifecycle access with claim ownership. The last item is in
+place for every run: the job the handoff projects names the delivery's bound
+claim caller as its run submitter, as an unkeyed Submit's job names its
+caller, and the lifecycle routes answer only that submitter (contracts.md
+section 4, run submitter). Current unkeyed Submit
 and its builder, public structural keyed refusal, handlers, startup and
 fixture composition have zero callers of the target entry. No new public
 HTTP status, DTO field, producer declaration or configuration spelling is

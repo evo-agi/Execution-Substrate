@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"execution-substrate/es/admission/internal/grantcaller"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/internal/observability"
 )
@@ -37,6 +38,18 @@ type nomadJobRegisterResponse struct {
 }
 
 func (s *Service) Submit(ctx context.Context, req PrepareRequest) (SubmitResult, *Error) {
+	// Every run records its submitter, the caller that submitted it
+	// (contracts section 4, run submitter). The ES API always hands
+	// admission the caller of the connection; a context without one submits
+	// nothing.
+	submitter := grantcaller.From(ctx)
+	if submitter.Principal() == "" {
+		return SubmitResult{}, &Error{
+			Status:  http.StatusInternalServerError,
+			Code:    codeSubmissionFailed,
+			Message: "execution submission has no authenticated caller",
+		}
+	}
 	resolved, resolveErr := s.resolveExecutionForSubmit(ctx, req)
 	if resolveErr != nil {
 		return SubmitResult{}, resolveErr
@@ -52,7 +65,7 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (SubmitResult,
 			Message: "generate run id failed",
 		}
 	}
-	run := newResolvedRunProjection(resolved.plan, resolved.host, locator)
+	run := newResolvedRunProjection(resolved.plan, resolved.host, submitter, locator)
 	roots, rootsErr := qualifyExecutionRoots(resolved.custodyPlacement.stagingRootDir, resolved.custodyPlacement.resultsRootDir, nil)
 	if rootsErr != nil {
 		return SubmitResult{}, stagingClaimSubmissionError(rootsErr)
@@ -168,6 +181,7 @@ func resolveTaskResources(resources *ExecutionResources) (cpu int, memoryMB int)
 func buildNomadJobSpec(projection resolvedNomadJobProjection) map[string]any {
 	jobMeta := executionAuthorityMetadata(projection.authorityMetadata)
 	jobMeta["run_id"] = projection.runID
+	jobMeta[runSubmitterMetaKey] = projection.submitter.Principal()
 
 	taskConfig := map[string]any{
 		"image":        projection.runtimeImage,

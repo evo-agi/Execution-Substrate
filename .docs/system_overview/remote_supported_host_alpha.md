@@ -4936,8 +4936,12 @@ CA stays installed, those certificates still complete the TLS handshake, and
 `GET /health`, which asks for no allowlist entry, stays readable with them
 until they expire or `revoke --remove-ca` removes the CA. One certificate
 cannot be revoked alone: revoke the name and issue a new name. `revoke` does
-not stop or list the runs the caller already submitted (there is no
-per-caller run ownership); cancel any that must not finish. A compromised
+not stop or list the runs the caller already submitted. ES answers the
+lifecycle routes of a run only to the caller that submitted it, so neither
+the revoked caller nor the operator's identity can cancel those runs through
+ES: the operator finds them by their run submitter in Nomad and stops the
+ones that must not finish there, as root on the host (runbook "Governed
+Execution ES Revoke An Artifact Or Signer", step 5). A compromised
 user CA key means revoking every name, `revoke --remove-ca`, deleting the
 recovery archives made before it (they hold the old CA key and the old trust
 state), and `init-ca --replace` before the next name.
@@ -5072,11 +5076,13 @@ new key ID.
 
 ### Not claimed
 
-This slice adds no per-caller run ownership, quotas, run listing, CRL, OCSP,
+This slice adds no quotas, run listing, CRL, OCSP,
 CA renewal in place (`init-ca --replace` needs every name revoked first),
 reload without restart, or user role beyond the existing allowlists: a
 `user/<name>` caller can do everything the AGS and ES allowlists permit any
-allowed caller to do. The operator's step-by-step procedure is
+allowed caller to do. Like every ES caller, it reads and cancels only the
+runs it submitted (`.docs/execution_lifecycle/contracts.md` section 4, run
+submitter). The operator's step-by-step procedure is
 `.runbooks/system/Governed Execution ES Remote Alpha User Identity.md`.
 
 ## Direct Remote Requirements

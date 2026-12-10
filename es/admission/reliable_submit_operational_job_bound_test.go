@@ -51,7 +51,7 @@ func operationalFits(t *testing.T, f *operationalFixture, raw []byte) bool {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return f.domain.provider.fits(original.resolved)
+	return f.domain.provider.fits(original.resolved, caller.grant)
 }
 
 // operationalLargestArgvThatFits bisects the largest number of copies of c,

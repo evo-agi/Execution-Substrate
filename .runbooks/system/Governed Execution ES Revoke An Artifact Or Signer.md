@@ -22,7 +22,7 @@ Revoking a signer revokes every artifact that key signed. ES checks every eviden
 - SSH access to the box with `sudo` (the usual path from the Mac).
 - For an artifact: its artifact digest, as printed by the publish step (`artifact_digest` in the publish response; see step 3 of [.runbooks/execution/Governed Execution ES Submit Static Script Workload.md](../execution/Governed%20Execution%20ES%20Submit%20Static%20Script%20Workload.md)). The evidence digest and the payload digest are different values and do not work here.
 - For a signer: the key ID. For the key AGS signs with now, step 1 prints it.
-- To find the runs to cancel in step 5: the `nomad` command on the box. Step 5 runs it as root, through `sudo`.
+- To find and stop the runs in step 5: the `nomad` command on the box. Step 5 runs it as root, through `sudo`.
 - For step 7 only (for the move to claims schema v2, or a rollback from it): on the Mac, Go and a clean checkout of the Execution-Substrate commit with claims schema v2: for the move, the commit you will deploy; for a rollback, the commit ES runs before the rollback.
 - To confirm the refusal: the operator client certificate and the ES URL, exported as in steps 2 and 3 of [.runbooks/system/Governed Execution ES System Bring-Up.md](Governed%20Execution%20ES%20System%20Bring-Up.md), and a prepare request file for the revoked artifact (`PREPARE_JSON`, as in step 4 of the static-script runbook).
 
@@ -224,7 +224,7 @@ Expect the prepare to fail with HTTP 403 and the code `artifact_revoked` (or `si
 
 ### 5. Cancel runs that must not finish
 
-A revocation does not stop runs ES already admitted. ES has no route that lists runs, but each job it submits to Nomad records the run ID and the artifact digest (task meta `run_id` and `artifact_digest`; [es/admission/submit.go](../../es/admission/submit.go), function `buildNomadJobSpec`). The jobs are named `exec-<run_id>` and live in the Nomad namespace `es-submit-v1`, and the box's Nomad gives a request without a token no access to them. The read-only observer token can list and read them, and cannot stop them. On the box that token belongs to root (the ES upgrade sets it up that way: `OBSERVER_USER` in [scripts/internal/remote_alpha_upgrade_es.py](../../scripts/internal/remote_alpha_upgrade_es.py)), so the block runs as root. On the box, run:
+A revocation does not stop runs ES already admitted. ES has no route that lists runs, but each job it submits to Nomad records the run ID and the artifact digest (task meta `run_id` and `artifact_digest`) and the caller that submitted it, its run submitter (job meta `execution_substrate.run_submitter`; [es/admission/submit.go](../../es/admission/submit.go), function `buildNomadJobSpec`). ES answers a run's status, logs, result and cancel only to its run submitter, so a run that another caller submitted cannot be cancelled from the Mac: it is stopped on the box, below. The jobs are named `exec-<run_id>` and live in the Nomad namespace `es-submit-v1`, and the box's Nomad gives a request without a token no access to them. The read-only observer token can list and read them, and cannot stop them. On the box that token belongs to root (the ES upgrade sets it up that way: `OBSERVER_USER` in [scripts/internal/remote_alpha_upgrade_es.py](../../scripts/internal/remote_alpha_upgrade_es.py)), so the block runs as root. On the box, run:
 
 ```bash
 sudo bash -s <<'SH'
@@ -236,24 +236,42 @@ listing=$(nomad job status) || { echo "Nomad did not list the jobs" >&2; exit 1;
 count=0 rc=0
 for job in $(printf '%s\n' "$listing" | grep -oE '^exec-run-[0-9a-f]{16}'); do
   count=$((count + 1))
-  nomad job inspect -t '{{.Status}}{{range .TaskGroups}}{{range .Tasks}} {{index .Meta "run_id"}} {{index .Meta "artifact_digest"}}{{end}}{{end}}' "$job" || { echo "could not read $job" >&2; rc=1; }
+  nomad job inspect -t '{{.Status}}{{range .TaskGroups}}{{range .Tasks}} {{index .Meta "run_id"}} {{index .Meta "artifact_digest"}}{{end}}{{end}} {{with index .Meta "execution_substrate.run_submitter"}}{{.}}{{else}}no-submitter{{end}}' "$job" || { echo "could not read $job" >&2; rc=1; }
 done
 echo "ES jobs in Nomad: $count"
 exit "$rc"
 SH
 ```
 
-Expect one line for each ES job Nomad still holds: its status (`pending`, `running` or `dead`), its run ID and its artifact digest, and then `ES jobs in Nomad:` with their number. If Nomad refuses the token or cannot be reached, the block prints Nomad's error and `Nomad did not list the jobs` and exits 1; that does not mean there is nothing to cancel, so fix the error and run it again. If it prints `could not read` for a job, it exits 1 too: run it again. The token stays in the environment of the root shell that runs the block: it is never on a command line, and it is gone when that shell ends. The block prints nothing else from the job; Nomad may also print a hint about its web UI. Cancel every `pending` or `running` run whose digest is the revoked one. Nomad does not record the signer: for a revoked signer, take the runs from the callers' records, or cancel every `pending` or `running` run.
+Expect one line for each ES job Nomad still holds: its status (`pending`, `running` or `dead`), its run ID, its artifact digest and its run submitter (`no-submitter` for a job ES submitted before it recorded submitters), and then `ES jobs in Nomad:` with their number. If Nomad refuses the token or cannot be reached, the block prints Nomad's error and `Nomad did not list the jobs` and exits 1; that does not mean there is nothing to cancel, so fix the error and run it again. If it prints `could not read` for a job, it exits 1 too: run it again. The token stays in the environment of the root shell that runs the block: it is never on a command line, and it is gone when that shell ends. The block prints nothing else from the job; Nomad may also print a hint about its web UI. Cancel every `pending` or `running` run whose digest is the revoked one. Nomad does not record the signer: for a revoked signer, take the runs from the callers' records, or cancel every `pending` or `running` run.
 
-From the Mac, with the variables from "What do I need?" exported, cancel each run:
+A run whose submitter is the operator's own identity, `spiffe://execution.internal/operator/local`, can be cancelled through ES, from the Mac. Stop every other run on the box, as shown after the Mac command.
+
+From the Mac, with the variables from "What do I need?" exported, cancel each run the operator submitted:
 
 ```bash
 RUN_ID='<run id>' DO_CANCEL=1 WAIT_FOR_TERMINAL=0 scripts/50_lifecycle.sh
 ```
 
-Expect the output to end with ES's answer to the cancel, which holds `"status": "cancel_requested"`: ES answered 200 and has asked Nomad to stop the job. The script reads the run's status and logs before it cancels, so if it stops with an error before that answer, no cancel was sent: run it again. A run that is already terminal needs no cancel; if it did not exit 0, the script says so and exits 1 without cancelling.
+Expect the output to end with ES's answer to the cancel, which holds `"status": "cancel_requested"`: ES answered 200 and has asked Nomad to stop the job. The script reads the run's status and logs before it cancels, so if it stops with an error before that answer, no cancel was sent: run it again. A run that is already terminal needs no cancel; if it did not exit 0, the script says so and exits 1 without cancelling. If the script stops with `execution_not_found` for a run the block above listed, the operator did not submit it: stop it on the box instead.
 
-A cancel is a request to stop, not proof that the workload has stopped. Run the same command with `DO_CANCEL=0 WAIT_FOR_TERMINAL=1` to wait until the status is terminal. After a cancel, it usually ends with `reached terminal state without an exit_code` or `reached terminal state with exit_code=` and a code that is not 0, and exits 1; a workload that finished with exit code 0 before the stop took effect ends with `lifecycle: execution completed successfully` and exits 0. Either way, what matters is that the status is terminal. It gives up after `TIMEOUT_SECONDS` (120 by default). The Nomad block above then shows the job as `dead`.
+On the box, stop a run that another caller submitted, one run ID at a time (replace `<run id>`):
+
+```bash
+sudo bash -s -- '<run id>' <<'SH'
+run_id=$1
+[[ $run_id =~ ^run-[0-9a-f]{16}$ ]] || { echo "not a run ID: $run_id" >&2; exit 1; }
+export NOMAD_ADDR=https://127.0.0.1:4646 NOMAD_CACERT=/etc/nomad.d/tls/ca.pem
+IFS= read -r NOMAD_TOKEN < /etc/execution-substrate/nomad-acl/es-token
+[ -n "$NOMAD_TOKEN" ] || { echo "no ES token" >&2; exit 1; }
+export NOMAD_TOKEN NOMAD_NAMESPACE=es-submit-v1
+nomad job stop -detach -yes "exec-$run_id" || { echo "Nomad did not stop exec-$run_id" >&2; exit 1; }
+SH
+```
+
+It uses ES's own Nomad token, which may write ES's jobs and nothing else, and stops the job the way an ES cancel does (Nomad keeps the stopped job; nothing is purged). Expect one line, the ID of the evaluation Nomad made for the stop (a UUID such as `4e013278-eb8b-2dbf-f039-dc0a3301922d`), and exit 0: Nomad has accepted the stop. If it prints `not a run ID`, check the value; if it prints Nomad's error and `Nomad did not stop`, nothing was stopped: fix the error and run it again. Then run the listing block again until the run's line shows `dead`.
+
+A cancel or a stop is a request to stop, not proof that the workload has stopped. For a run cancelled from the Mac, run the same command with `DO_CANCEL=0 WAIT_FOR_TERMINAL=1` to wait until the status is terminal. After a cancel, it usually ends with `reached terminal state without an exit_code` or `reached terminal state with exit_code=` and a code that is not 0, and exits 1; a workload that finished with exit code 0 before the stop took effect ends with `lifecycle: execution completed successfully` and exits 0. Either way, what matters is that the status is terminal. It gives up after `TIMEOUT_SECONDS` (120 by default). The Nomad block above then shows the job as `dead`.
 
 ### 6. To undo a revocation
 
@@ -427,3 +445,4 @@ It prints one line for each problem in the lists or unknown field name under `ru
 
 - **2026-11-27:** written, because no runbook said how to revoke an artifact or a signer, and a revocation takes effect only after EGS and then ES restart. Audit fixes the same day: lifting and checking no longer open the file (it holds EGS's private key), step 5's cancel is a working command, step 3 waits before it checks, and the reliable-submit sentence matches the code. Second audit fixes the same day: step 5 finds runs through Nomad with the observer token (ES does record the digest in each job), says what a sent cancel and the wait after it print, `remove` keeps one copy of a value listed more than once, `drop-invalid` drops entries that name nothing, and the reliable-submit sentence names what resumes that path. Third round the same day: step 5 runs as root, because the box's observer token is root's; `remove` keeps the copy in the spelling ES matches; `add` replaces a copy EGS refuses; `drop-invalid` also drops extra copies and, with `KIND=allowed`, repairs `allowed_signers`; the check reports empty containers of the wrong type. Fourth round the same day: a padded key ID is said to stay revoked, because EGS and ES trim it; the failure table says to leave out white space that the check shows as an escape; step 2 and the check trim only the white space EGS trims; step 2 refuses a policy that is not an object before it writes and treats a missing `runtime_trust` as empty; step 5 exits 1 when Nomad does not list or read the jobs, and prints how many it found. With #79, EGS and ES refuse a revoked digest in any spelling other than `sha256:` and 64 lower-case hex characters, and the note in Notes says so. With #85, CI runs the three Python programs of this runbook, and Test Evidence names that test.
 - **2026-12-06:** step 7 added for the move to claims schema v2 (box-run finding F1: the publisher becomes part of the artifact digest), so that a revocation does not lapse when its artifact is published again (PR #99). Audit 01 of PR #99 the next day: step 7 stages the command in a fresh private folder in the home folder and runs a copy that root owns, after checking its SHA-256, instead of a fixed name in `/tmp` (the staging rule O14-1); the note after step 7 says that a rollback to schema v1 drops the revocations added after the move. Red-team 14 of PR #99 the same day: the command exits 0 only once the revocations are in effect (EGS serves each one, and ES started after EGS), because an exit 0 that only read `egs.json` let a revocation lapse when EGS had not restarted (RT99-1); the move upgrades ES first and runs step 7 again before AGS; and the rollback gets its schema v1 digests from the command's `-rollback` mode instead of a formula filled in by hand, which gives another digest for artifact types that Go's JSON escapes (RT99-2). Check 04 of PR #99 the same day: the command reads both units' state again after EGS answers, because an EGS restarted in between gave a false exit 0 (F04-1; checks 05 and 06 added the tests that each unit's second read comes after EGS answers); step 7 says when it runs, and that a rollback builds the command from the schema v2 commit and keeps that build for the run after the ES rollback (N04-1, N04-2).
+- **2026-12-10:** step 5 for the run submitter rule (reliable-submit wiring PR 6): ES now answers a run's lifecycle routes only to the caller that submitted it, so the operator can cancel through ES only the runs it submitted. The listing prints each job's run submitter, and a new block stops any other caller's run on the box with ES's own Nomad token.

@@ -4,7 +4,6 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
-	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -39,7 +38,7 @@ func TestGovernedResultRetentionLogsContainOnlyValidatedRunID(t *testing.T) {
 			nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 				switch request.URL.Path {
 				case "/v1/job/exec-" + runID:
-					_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"dead","ModifyIndex":1}`))
+					_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"dead","ModifyIndex":1,` + testSubmitterJobMeta + `}`))
 				case "/v1/job/exec-" + runID + "/allocations":
 					_, _ = w.Write([]byte(`[]`))
 				default:
@@ -62,13 +61,13 @@ func TestGovernedResultRetentionLogsContainOnlyValidatedRunID(t *testing.T) {
 		log.SetPrefix(previousPrefix)
 	})
 
-	if _, publicErr := newService().Status(context.Background(), runID); publicErr != nil {
+	if _, publicErr := newService().Status(testCallerContext(), runID); publicErr != nil {
 		t.Fatalf("status failed before best-effort retention: %+v", publicErr)
 	}
-	if _, publicErr := newService().Result(context.Background(), runID); publicErr == nil || publicErr.Code != codeResultUnavailable {
+	if _, publicErr := newService().Result(testCallerContext(), runID); publicErr == nil || publicErr.Code != codeResultUnavailable {
 		t.Fatalf("result did not preserve unavailable mapping: %+v", publicErr)
 	}
-	newService().maybeRetainTerminalResult(newExecutionLocatorFromRunID(runID), &nomadAllocationDetail{ClientStatus: "complete"})
+	newService().maybeRetainTerminalResult(newExecutionLocatorFromRunID(runID), testRunSubmitter, &nomadAllocationDetail{ClientStatus: "complete"})
 
 	wantLine := "es result retention failed run_id=" + runID
 	lines := strings.Split(strings.TrimSpace(captured.String()), "\n")
@@ -97,7 +96,7 @@ func TestRetainTerminalResultPackagesResultDirectory(t *testing.T) {
 		t.Fatalf("write nested result file: %v", err)
 	}
 
-	retained, err := service.retainTerminalResult(locator)
+	retained, err := service.retainTerminalResult(locator, testRunSubmitter)
 	if err != nil {
 		t.Fatalf("retain terminal result: %v", err)
 	}
@@ -105,7 +104,7 @@ func TestRetainTerminalResultPackagesResultDirectory(t *testing.T) {
 		t.Fatalf("expected result retention to report retained bundle")
 	}
 
-	bundle, ok, resultErr := service.readRetainedResultBundle(locator)
+	bundle, ok, resultErr := service.readRetainedResultBundle(locator, testRunSubmitter)
 	if resultErr != nil {
 		t.Fatalf("read retained result: %+v", resultErr)
 	}
@@ -159,7 +158,7 @@ func TestRetainedResultBundleRemainsESOwnedOpaqueOutput(t *testing.T) {
 		}
 	}
 
-	retained, err := service.retainTerminalResult(locator)
+	retained, err := service.retainTerminalResult(locator, testRunSubmitter)
 	if err != nil {
 		t.Fatalf("retain terminal result: %v", err)
 	}
@@ -175,7 +174,7 @@ func TestRetainedResultBundleRemainsESOwnedOpaqueOutput(t *testing.T) {
 		t.Fatalf("retained result bundle must not live under staging root, got %q", bundlePath)
 	}
 
-	bundle, ok, resultErr := service.readRetainedResultBundle(locator)
+	bundle, ok, resultErr := service.readRetainedResultBundle(locator, testRunSubmitter)
 	if resultErr != nil {
 		t.Fatalf("read retained result: %+v", resultErr)
 	}
@@ -226,7 +225,7 @@ func TestRetainTerminalResultFailsClosedForSymlinkResultEntry(t *testing.T) {
 		t.Fatalf("create result symlink: %v", err)
 	}
 
-	retained, err := service.retainTerminalResult(locator)
+	retained, err := service.retainTerminalResult(locator, testRunSubmitter)
 	if err == nil || !strings.Contains(err.Error(), "unsupported symbolic link") {
 		t.Fatalf("expected symbolic link to fail closed, retained=%v err=%v", retained, err)
 	}
@@ -251,7 +250,7 @@ func TestRetainTerminalResultFailsClosedForHardLinkedResultFile(t *testing.T) {
 		t.Fatalf("create result hardlink: %v", err)
 	}
 
-	retained, err := service.retainTerminalResult(locator)
+	retained, err := service.retainTerminalResult(locator, testRunSubmitter)
 	if err == nil || !strings.Contains(err.Error(), "unsupported hard link") {
 		t.Fatalf("expected hard link to fail closed, retained=%v err=%v", retained, err)
 	}
@@ -272,7 +271,7 @@ func TestRetainTerminalResultFailsClosedForSpecialResultFile(t *testing.T) {
 		t.Fatalf("create result fifo: %v", err)
 	}
 
-	retained, err := service.retainTerminalResult(locator)
+	retained, err := service.retainTerminalResult(locator, testRunSubmitter)
 	if err == nil || !strings.Contains(err.Error(), "unsupported file mode") {
 		t.Fatalf("expected special file to fail closed, retained=%v err=%v", retained, err)
 	}
@@ -308,7 +307,7 @@ func TestRetainedResultPublicationConcurrentWinnerAndValidatedLoser(t *testing.T
 	for index := 0; index < 2; index++ {
 		go func() {
 			defer workers.Done()
-			retained, err := service.retainTerminalResultWithHooks(locator, retainedResultInstallHooks{beforePublish: func() error {
+			retained, err := service.retainTerminalResultWithHooks(locator, testRunSubmitter, retainedResultInstallHooks{beforePublish: func() error {
 				prepared <- struct{}{}
 				<-release
 				return nil
@@ -341,7 +340,7 @@ func TestRetainedResultPublicationConcurrentWinnerAndValidatedLoser(t *testing.T
 	if successes == 0 {
 		t.Fatal("no concurrent publisher completed the result")
 	}
-	if bundle, resultErr := service.Result(context.Background(), locator.RunID); resultErr != nil || len(bundle.Payload) == 0 {
+	if bundle, resultErr := service.Result(testCallerContext(), locator.RunID); resultErr != nil || len(bundle.Payload) == 0 {
 		t.Fatalf("concurrent winner left no authenticated public result: bundle=%q err=%+v", bundle.Payload, resultErr)
 	}
 	info, err := os.Lstat(service.retainedResultBundlePath(locator))
@@ -504,7 +503,7 @@ func TestResultPublicationConflictRetainsStageRoot(t *testing.T) {
 	}
 	writeRetainedResultBundleBytes(t, service, locator, []byte("invalid final"))
 
-	service.maybeRetainTerminalResult(locator, terminalSuccessAllocation())
+	service.maybeRetainTerminalResult(locator, testRunSubmitter, terminalSuccessAllocation())
 
 	if _, err := os.Stat(layout.stageRootDir); err != nil {
 		t.Fatal("invalid existing final changed retained staging")
@@ -526,7 +525,7 @@ func TestResolvedPlanCustodyRepairCleanupRetainsDisplacedResultTemporary(t *test
 			injected := errors.New("injected publication fault")
 			var replacementPath string
 			var replacementBefore os.FileInfo
-			retained, err := service.retainTerminalResultWithHooks(locator, retainedResultInstallHooks{beforePublish: func() error {
+			retained, err := service.retainTerminalResultWithHooks(locator, testRunSubmitter, retainedResultInstallHooks{beforePublish: func() error {
 				entries, err := os.ReadDir(runPath)
 				if err != nil {
 					return err
@@ -591,7 +590,7 @@ func TestResolvedPlanCustodyRepairPublicationRejectsSubstitutedWinnerBeforePubli
 	var legitimate []byte
 	var substituted []byte
 	var substituteIdentity os.FileInfo
-	retained, err := service.retainTerminalResultWithHooks(locator, retainedResultInstallHooks{beforePublish: func() error {
+	retained, err := service.retainTerminalResultWithHooks(locator, testRunSubmitter, retainedResultInstallHooks{beforePublish: func() error {
 		entries, err := os.ReadDir(runPath)
 		if err != nil {
 			return err
@@ -629,7 +628,8 @@ func TestResolvedPlanCustodyRepairPublicationRejectsSubstitutedWinnerBeforePubli
 	if statErr != nil && !os.IsNotExist(statErr) {
 		t.Fatalf("inspect final after injection: %v", statErr)
 	}
-	bundle, readErr := service.Result(context.Background(), locator.RunID)
+	withSubmitterJob(t, service)
+	bundle, readErr := service.Result(testCallerContext(), locator.RunID)
 	if readErr == nil {
 		if !bytes.Equal(bundle.Payload, legitimate) || bytes.Equal(bundle.Payload, substituted) {
 			t.Fatal("successful public result contained bytes other than the writer's candidate")
@@ -652,7 +652,7 @@ func TestRetainedResultAuthReaderWaitsForCommittedPublication(t *testing.T) {
 	release := make(chan struct{})
 	publication := make(chan error, 1)
 	go func() {
-		_, err := service.retainTerminalResultWithHooks(locator, retainedResultInstallHooks{afterFinalInstall: func() error {
+		_, err := service.retainTerminalResultWithHooks(locator, testRunSubmitter, retainedResultInstallHooks{afterFinalInstall: func() error {
 			close(installed)
 			<-release
 			return nil
@@ -660,7 +660,8 @@ func TestRetainedResultAuthReaderWaitsForCommittedPublication(t *testing.T) {
 		publication <- err
 	}()
 	<-installed
-	bundle, readErr := service.Result(context.Background(), locator.RunID)
+	withSubmitterJob(t, service)
+	bundle, readErr := service.Result(testCallerContext(), locator.RunID)
 	if readErr == nil || readErr.Status != http.StatusConflict || readErr.Code != codeResultUnavailable || len(bundle.Payload) != 0 {
 		t.Fatalf("reader served final before authenticated record: bundle=%q err=%+v", bundle.Payload, readErr)
 	}
@@ -668,7 +669,7 @@ func TestRetainedResultAuthReaderWaitsForCommittedPublication(t *testing.T) {
 	if err := <-publication; err != nil {
 		t.Fatalf("complete publication: %v", err)
 	}
-	bundle, readErr = service.Result(context.Background(), locator.RunID)
+	bundle, readErr = service.Result(testCallerContext(), locator.RunID)
 	if readErr != nil || len(bundle.Payload) == 0 {
 		t.Fatalf("completed publication was unavailable: bundle=%q err=%+v", bundle.Payload, readErr)
 	}
@@ -692,10 +693,11 @@ func TestRetainedResultAuthPublisherErrorsAfterInstallAndCommit(t *testing.T) {
 			if err := custody.close(); err != nil {
 				t.Fatal(err)
 			}
-			if retained, err := service.retainTerminalResultWithHooks(locator, test.hooks); err == nil || retained {
+			if retained, err := service.retainTerminalResultWithHooks(locator, testRunSubmitter, test.hooks); err == nil || retained {
 				t.Fatalf("synthetic publisher error not surfaced: retained=%t err=%v", retained, err)
 			}
-			bundle, readErr := service.Result(context.Background(), locator.RunID)
+			withSubmitterJob(t, service)
+			bundle, readErr := service.Result(testCallerContext(), locator.RunID)
 			if test.wantAvailable {
 				if readErr != nil || len(bundle.Payload) == 0 {
 					t.Fatalf("committed bytes unavailable after publisher error: bundle=%q err=%+v", bundle.Payload, readErr)
@@ -719,7 +721,7 @@ func TestRetainedResultAuthRefusesTemporaryInterference(t *testing.T) {
 				t.Fatal(err)
 			}
 			injected := false
-			retained, err := service.retainTerminalResultWithHooks(locator, retainedResultInstallHooks{beforePublish: func() error {
+			retained, err := service.retainTerminalResultWithHooks(locator, testRunSubmitter, retainedResultInstallHooks{beforePublish: func() error {
 				entries, err := os.ReadDir(service.retainedResultRunDir(locator))
 				if err != nil {
 					return err
@@ -757,7 +759,7 @@ func TestRetainedResultAuthRefusesTemporaryInterference(t *testing.T) {
 			if !injected || err == nil || retained {
 				t.Fatalf("temporary interference was not refused: injected=%t retained=%t err=%v", injected, retained, err)
 			}
-			bundle, readErr := service.Result(context.Background(), locator.RunID)
+			bundle, readErr := service.Result(testCallerContext(), locator.RunID)
 			if readErr == nil || len(bundle.Payload) != 0 {
 				t.Fatalf("temporary interference produced a successful result: bundle=%q err=%+v", bundle.Payload, readErr)
 			}
@@ -814,14 +816,15 @@ func TestRetainedResultAuthFinalInterferenceBeforeAndAfterRecord(t *testing.T) {
 			} else {
 				hooks.afterRecordPublish = mutate
 			}
-			retained, err := service.retainTerminalResultWithHooks(locator, hooks)
+			retained, err := service.retainTerminalResultWithHooks(locator, testRunSubmitter, hooks)
 			if !mutated {
 				t.Fatalf("final interference did not execute: retained=%t err=%v", retained, err)
 			}
 			if test.beforeRecord && (err == nil || retained) {
 				t.Fatalf("publisher committed changed final: retained=%t err=%v", retained, err)
 			}
-			bundle, readErr := service.Result(context.Background(), locator.RunID)
+			withSubmitterJob(t, service)
+			bundle, readErr := service.Result(testCallerContext(), locator.RunID)
 			if readErr == nil || readErr.Status != http.StatusConflict || readErr.Code != codeResultUnavailable || len(bundle.Payload) != 0 {
 				t.Fatalf("changed final was served: bundle=%q err=%+v", bundle.Payload, readErr)
 			}
@@ -843,7 +846,7 @@ func TestRetainedResultAuthPublisherErrorWhilePublicReaderExecutes(t *testing.T)
 	injected := errors.New("synthetic error after completed record")
 	publication := make(chan error, 1)
 	go func() {
-		_, err := service.retainTerminalResultWithHooks(locator, retainedResultInstallHooks{afterRecordPublish: func() error {
+		_, err := service.retainTerminalResultWithHooks(locator, testRunSubmitter, retainedResultInstallHooks{afterRecordPublish: func() error {
 			close(committed)
 			<-release
 			return injected
@@ -851,7 +854,7 @@ func TestRetainedResultAuthPublisherErrorWhilePublicReaderExecutes(t *testing.T)
 		publication <- err
 	}()
 	<-committed
-	bundle, readErr := service.Result(context.Background(), locator.RunID)
+	bundle, readErr := service.Result(testCallerContext(), locator.RunID)
 	if readErr != nil || len(bundle.Payload) == 0 {
 		t.Fatalf("completed pair unavailable during publisher error interval: bundle=%q err=%+v", bundle.Payload, readErr)
 	}
@@ -885,7 +888,7 @@ func TestRetainedResultAuthConflictingPublisherDoesNotOverwrite(t *testing.T) {
 	}
 	firstOutcome := make(chan publishOutcome, 1)
 	go func() {
-		retained, err := service.retainTerminalResultWithHooks(locator, retainedResultInstallHooks{beforePublish: func() error {
+		retained, err := service.retainTerminalResultWithHooks(locator, testRunSubmitter, retainedResultInstallHooks{beforePublish: func() error {
 			close(firstPrepared)
 			<-firstRelease
 			return nil
@@ -903,7 +906,7 @@ func TestRetainedResultAuthConflictingPublisherDoesNotOverwrite(t *testing.T) {
 	}
 	secondOutcome := make(chan publishOutcome, 1)
 	go func() {
-		retained, err := service.retainTerminalResultWithHooks(locator, retainedResultInstallHooks{beforePublish: func() error {
+		retained, err := service.retainTerminalResultWithHooks(locator, testRunSubmitter, retainedResultInstallHooks{beforePublish: func() error {
 			close(secondPrepared)
 			<-secondRelease
 			return nil
@@ -939,7 +942,7 @@ func TestRetainedResultAuthConflictingPublisherDoesNotOverwrite(t *testing.T) {
 	if err != nil || !bytes.Equal(afterRecord, beforeRecord) {
 		t.Fatalf("conflicting publisher changed record: err=%v", err)
 	}
-	if bundle, resultErr := service.Result(context.Background(), locator.RunID); resultErr != nil || !bytes.Equal(bundle.Payload, beforeFinal) {
+	if bundle, resultErr := service.Result(testCallerContext(), locator.RunID); resultErr != nil || !bytes.Equal(bundle.Payload, beforeFinal) {
 		t.Fatalf("winner's committed bytes unavailable: err=%+v", resultErr)
 	}
 }
@@ -994,7 +997,7 @@ func TestRetainedResultReviewRepeatedTerminalObservationsReuseAuthenticatedPair(
 	service.nomadClient = newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/job/exec-run-0123456789abcdef":
-			_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"dead"}`))
+			_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"dead",` + testSubmitterJobMeta + `}`))
 		case "/v1/job/exec-run-0123456789abcdef/allocations":
 			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1}]`))
 		case "/v1/allocation/alloc-1":
@@ -1005,10 +1008,10 @@ func TestRetainedResultReviewRepeatedTerminalObservationsReuseAuthenticatedPair(
 			t.Errorf("unexpected Nomad path %q", r.URL.Path)
 		}
 	}))
-	if status, err := service.Status(context.Background(), locator.RunID); err != nil || !status.Terminal {
+	if status, err := service.Status(testCallerContext(), locator.RunID); err != nil || !status.Terminal {
 		t.Fatalf("initial terminal status: status=%+v err=%+v", status, err)
 	}
-	initial, resultErr := service.Result(context.Background(), locator.RunID)
+	initial, resultErr := service.Result(testCallerContext(), locator.RunID)
 	if resultErr != nil || readAdmissionResultBundleEntries(t, initial.Payload)["summary.txt"] != "first" {
 		t.Fatalf("initial retained result: err=%+v", resultErr)
 	}
@@ -1029,16 +1032,16 @@ func TestRetainedResultReviewRepeatedTerminalObservationsReuseAuthenticatedPair(
 			}
 		}
 		for observation := 0; observation < 2; observation++ {
-			if status, err := service.Status(context.Background(), locator.RunID); err != nil || !status.Terminal {
+			if status, err := service.Status(testCallerContext(), locator.RunID); err != nil || !status.Terminal {
 				t.Fatalf("repeat status: status=%+v err=%+v", status, err)
 			}
-			if logs, err := service.Logs(context.Background(), locator.RunID); err != nil || string(logs.Payload) != "synthetic logs\n" {
+			if logs, err := service.Logs(testCallerContext(), locator.RunID); err != nil || string(logs.Payload) != "synthetic logs\n" {
 				t.Fatalf("repeat logs: logs=%q err=%+v", logs.Payload, err)
 			}
-			if retained, err := service.retainTerminalResult(locator); err != nil || !retained {
+			if retained, err := service.retainTerminalResult(locator, testRunSubmitter); err != nil || !retained {
 				t.Fatalf("repeat retention: retained=%t err=%v", retained, err)
 			}
-			bundle, err := service.Result(context.Background(), locator.RunID)
+			bundle, err := service.Result(testCallerContext(), locator.RunID)
 			if err != nil || !bytes.Equal(bundle.Payload, initial.Payload) {
 				t.Fatalf("repeat result changed selected bytes: err=%+v", err)
 			}
@@ -1077,7 +1080,7 @@ func TestRetainedResultReviewInvalidExistingPairCannotRepublish(t *testing.T) {
 				}
 			}
 			baseline := retainedResultReviewInventory(t, service.retainedResultRunDir(locator))
-			if retained, err := service.retainTerminalResult(locator); err == nil || retained {
+			if retained, err := service.retainTerminalResult(locator, testRunSubmitter); err == nil || retained {
 				t.Fatalf("damaged pair was republished: retained=%t err=%v", retained, err)
 			}
 			if got := retainedResultReviewInventory(t, service.retainedResultRunDir(locator)); !reflect.DeepEqual(got, baseline) {
@@ -1253,7 +1256,7 @@ func TestResultReturnsRetainedBundleWithoutRuntimeLookup(t *testing.T) {
 	service, locator, _ := newResultTestService(t)
 	writeRetainedResultBundleBytes(t, service, locator, []byte("already retained"))
 
-	bundle, err := service.Result(context.Background(), locator.RunID)
+	bundle, err := service.Result(testCallerContext(), locator.RunID)
 	if err != nil {
 		t.Fatalf("result should not require runtime when bundle exists: %+v", err)
 	}
@@ -1279,7 +1282,7 @@ func TestResolvedPlanCustodyRepairResultReadRejectsExistingModeWithoutMutation(t
 		t.Fatal(err)
 	}
 	beforeChange := resultMetadataChangeTime(t, before)
-	if _, resultErr := service.Result(context.Background(), locator.RunID); resultErr == nil {
+	if _, resultErr := service.Result(testCallerContext(), locator.RunID); resultErr == nil {
 		t.Fatal("existing directory with wrong mode was accepted")
 	}
 	after, err := os.Lstat(runPath)
@@ -1314,7 +1317,7 @@ func TestResolvedPlanCustodyRepairResultReadValidRepeatHasNoMetadataWrite(t *tes
 	}
 	markerBeforeChange := resultMetadataChangeTime(t, markerBefore)
 	for attempt := 0; attempt < 2; attempt++ {
-		bundle, resultErr := service.Result(context.Background(), locator.RunID)
+		bundle, resultErr := service.Result(testCallerContext(), locator.RunID)
 		if resultErr != nil || string(bundle.Payload) != "existing opaque result" {
 			t.Fatalf("read %d: bundle=%q err=%v", attempt+1, bundle.Payload, resultErr)
 		}
@@ -1375,7 +1378,7 @@ func TestResolvedPlanCustodyRepairResultReadRejectsBundleLinkAndMarkerModeWithou
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, resultErr := service.Result(context.Background(), locator.RunID); resultErr == nil {
+		if _, resultErr := service.Result(testCallerContext(), locator.RunID); resultErr == nil {
 			t.Fatal("hard-linked retained bundle was accepted")
 		}
 		after, err := os.Lstat(bundlePath)
@@ -1400,7 +1403,7 @@ func TestResolvedPlanCustodyRepairResultReadRejectsBundleLinkAndMarkerModeWithou
 			t.Fatal(err)
 		}
 		beforeChange := resultMetadataChangeTime(t, before)
-		if _, resultErr := service.Result(context.Background(), locator.RunID); resultErr == nil {
+		if _, resultErr := service.Result(testCallerContext(), locator.RunID); resultErr == nil {
 			t.Fatal("wrong-mode existing marker was accepted")
 		}
 		after, err := os.Lstat(markerPath)
@@ -1438,10 +1441,10 @@ func TestRetainedResultRoutesRejectRootOverlapBeforeAnyResultMutation(t *testing
 		ResultsRootDir: results,
 	}}}
 	locator := newExecutionLocatorFromRunID("run-0123456789abcdef")
-	if retained, err := service.retainTerminalResult(locator); err == nil || retained {
+	if retained, err := service.retainTerminalResult(locator, testRunSubmitter); err == nil || retained {
 		t.Fatalf("overlapping roots were not refused before retention: retained=%t err=%v", retained, err)
 	}
-	if _, ok, err := service.readRetainedResultBundle(locator); err == nil || ok {
+	if _, ok, err := service.readRetainedResultBundle(locator, testRunSubmitter); err == nil || ok {
 		t.Fatalf("overlapping roots were not refused before read reconciliation: ok=%t err=%v", ok, err)
 	}
 	entries, err := os.ReadDir(results)
@@ -1459,7 +1462,7 @@ func TestResultServesRetainedBundleWhenStagingRootIsAbsentWithoutRuntimeLookup(t
 	service.nomadClient = newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Fatalf("retained-first missing-staging lookup reached Nomad: %s %s", r.Method, r.URL.Path)
 	}))
-	bundle, err := service.Result(context.Background(), locator.RunID)
+	bundle, err := service.Result(testCallerContext(), locator.RunID)
 	if err != nil || string(bundle.Payload) != "retained without staging root" {
 		t.Fatalf("retained bundle was not served with absent staging root: bundle=%q err=%v", bundle.Payload, err)
 	}
@@ -1471,7 +1474,7 @@ func TestResultServesRetainedBundleWhenStagingRunIsAbsentWithoutRuntimeLookup(t 
 	service.nomadClient = newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Fatalf("retained-first missing-run lookup reached Nomad: %s %s", r.Method, r.URL.Path)
 	}))
-	bundle, err := service.Result(context.Background(), locator.RunID)
+	bundle, err := service.Result(testCallerContext(), locator.RunID)
 	if err != nil || string(bundle.Payload) != "retained without staging run" {
 		t.Fatalf("retained bundle was not served with absent staging run: bundle=%q err=%v", bundle.Payload, err)
 	}
@@ -1479,7 +1482,7 @@ func TestResultServesRetainedBundleWhenStagingRunIsAbsentWithoutRuntimeLookup(t 
 
 func TestRetainTerminalResultMissingStageDoesNotCreateResultRun(t *testing.T) {
 	service, locator, _ := newResultTestService(t)
-	retained, err := service.retainTerminalResult(locator)
+	retained, err := service.retainTerminalResult(locator, testRunSubmitter)
 	if err != nil || retained {
 		t.Fatalf("missing stage should be a clean no-result observation: retained=%t err=%v", retained, err)
 	}
@@ -1493,7 +1496,7 @@ func TestReadRetainedResultBundleMissingResultsRootDoesNotProvisionIt(t *testing
 	if err := os.Remove(service.cfg.Execution.ResultsRootDir); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := service.readRetainedResultBundle(locator); err != nil || ok {
+	if _, ok, err := service.readRetainedResultBundle(locator, testRunSubmitter); err != nil || ok {
 		t.Fatalf("missing results root should be a clean absence: ok=%t err=%v", ok, err)
 	}
 	if _, err := os.Stat(service.cfg.Execution.ResultsRootDir); !os.IsNotExist(err) {
@@ -1510,7 +1513,7 @@ func TestReadRetainedResultBundleTopologyFailureDoesNotFallThroughToNomad(t *tes
 		})),
 	}
 	locator := newExecutionLocatorFromRunID("run-0123456789abcdef")
-	if _, err := service.Result(context.Background(), locator.RunID); err == nil || err.Code != codeResultUnavailable {
+	if _, err := service.Result(testCallerContext(), locator.RunID); err == nil || err.Code != codeResultUnavailable {
 		t.Fatalf("expected fixed result-unavailable topology error, got %+v", err)
 	}
 }
@@ -1576,7 +1579,7 @@ func TestResultRetainedBundleLookupIsScopedToRunID(t *testing.T) {
 	writeRetainedResultBundleBytes(t, service, first, []byte("first retained bundle"))
 	writeRetainedResultBundleBytes(t, service, second, []byte("second retained bundle"))
 
-	firstBundle, err := service.Result(context.Background(), first.RunID)
+	firstBundle, err := service.Result(testCallerContext(), first.RunID)
 	if err != nil {
 		t.Fatalf("read first retained bundle: %+v", err)
 	}
@@ -1584,7 +1587,7 @@ func TestResultRetainedBundleLookupIsScopedToRunID(t *testing.T) {
 		t.Fatalf("expected first run bundle only, got %q", string(firstBundle.Payload))
 	}
 
-	secondBundle, err := service.Result(context.Background(), second.RunID)
+	secondBundle, err := service.Result(testCallerContext(), second.RunID)
 	if err != nil {
 		t.Fatalf("read second retained bundle: %+v", err)
 	}
@@ -1604,13 +1607,13 @@ func TestResultRejectsUnsafeResultReferencesBeforeStorageLookup(t *testing.T) {
 		"../" + locator.RunID,
 		"run-0123456789abcdef/../run-fedcba9876543210",
 	} {
-		_, err := service.Result(context.Background(), runID)
+		_, err := service.Result(testCallerContext(), runID)
 		if err == nil || err.Status != http.StatusBadRequest || err.Code != codeInvalidRunID {
 			t.Fatalf("expected invalid_run_id for result reference %q, got %+v", runID, err)
 		}
 	}
 
-	bundle, err := service.Result(context.Background(), locator.RunID)
+	bundle, err := service.Result(testCallerContext(), locator.RunID)
 	if err != nil {
 		t.Fatalf("valid run_id should still retrieve retained bundle: %+v", err)
 	}
@@ -1628,7 +1631,7 @@ func TestRetainTerminalResultDoesNotSynthesizeInternalResultSidecars(t *testing.
 		t.Fatalf("write result file: %v", err)
 	}
 
-	retained, err := service.retainTerminalResult(locator)
+	retained, err := service.retainTerminalResult(locator, testRunSubmitter)
 	if err != nil {
 		t.Fatalf("retain terminal result: %v", err)
 	}
@@ -1636,7 +1639,7 @@ func TestRetainTerminalResultDoesNotSynthesizeInternalResultSidecars(t *testing.
 		t.Fatalf("expected result retention to report retained bundle")
 	}
 
-	bundle, ok, resultErr := service.readRetainedResultBundle(locator)
+	bundle, ok, resultErr := service.readRetainedResultBundle(locator, testRunSubmitter)
 	if resultErr != nil {
 		t.Fatalf("read retained result: %+v", resultErr)
 	}
@@ -1681,7 +1684,7 @@ func TestResultReturnsRuntimeUnavailableWhenRuntimeUnconfiguredAfterNoRetainedBu
 	}
 
 	err := assertResultRuntimeUnavailableNoPanic(t, func() *Error {
-		_, err := service.Result(context.Background(), locator.RunID)
+		_, err := service.Result(testCallerContext(), locator.RunID)
 		return err
 	})
 	payload := resultErrorResponsePayload(t, err)
@@ -1708,7 +1711,7 @@ func TestResultReturnsRuntimeUnavailableWhenConfiguredRuntimeHasNilNomadClientAf
 	service, locator, _ := newResultTestService(t)
 
 	err := assertResultRuntimeUnavailableNoPanic(t, func() *Error {
-		_, err := service.Result(context.Background(), locator.RunID)
+		_, err := service.Result(testCallerContext(), locator.RunID)
 		return err
 	})
 	_ = resultErrorResponsePayload(t, err)
@@ -1718,7 +1721,7 @@ func TestResultRuntimeUnavailableErrorResponseExcludesCredentialSecurityFields(t
 	service, locator, _ := newResultTestService(t)
 
 	err := assertResultRuntimeUnavailableNoPanic(t, func() *Error {
-		_, err := service.Result(context.Background(), locator.RunID)
+		_, err := service.Result(testCallerContext(), locator.RunID)
 		return err
 	})
 	payload := resultErrorResponsePayload(t, err)
@@ -1743,7 +1746,7 @@ func TestResultReturnsNotFoundForTerminalExecutionWithoutOutput(t *testing.T) {
 	service.nomadClient = newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/job/exec-run-0123456789abcdef":
-			_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"dead"}`))
+			_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"dead",` + testSubmitterJobMeta + `}`))
 		case "/v1/job/exec-run-0123456789abcdef/allocations":
 			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1}]`))
 		case "/v1/allocation/alloc-1":
@@ -1753,7 +1756,7 @@ func TestResultReturnsNotFoundForTerminalExecutionWithoutOutput(t *testing.T) {
 		}
 	}))
 
-	_, err := service.Result(context.Background(), locator.RunID)
+	_, err := service.Result(testCallerContext(), locator.RunID)
 	if err == nil || err.Status != http.StatusNotFound || err.Code != codeResultNotFound {
 		t.Fatalf("expected result_not_found, got %+v", err)
 	}
@@ -1764,7 +1767,7 @@ func TestResultReturnsConflictBeforeTerminalExecution(t *testing.T) {
 	service.nomadClient = newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/job/exec-run-0123456789abcdef":
-			_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running"}`))
+			_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running",` + testSubmitterJobMeta + `}`))
 		case "/v1/job/exec-run-0123456789abcdef/allocations":
 			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1}]`))
 		case "/v1/allocation/alloc-1":
@@ -1774,7 +1777,7 @@ func TestResultReturnsConflictBeforeTerminalExecution(t *testing.T) {
 		}
 	}))
 
-	_, err := service.Result(context.Background(), locator.RunID)
+	_, err := service.Result(testCallerContext(), locator.RunID)
 	if err == nil || err.Status != http.StatusConflict || err.Code != codeResultUnavailable {
 		t.Fatalf("expected result_unavailable, got %+v", err)
 	}
@@ -1805,6 +1808,13 @@ func newResultTestService(t *testing.T) (*Service, executionLocator, executionPa
 
 func writeRetainedResultBundleBytes(t *testing.T, service *Service, locator executionLocator, payload []byte) {
 	t.Helper()
+	writeRetainedResultBundleBytesFor(t, service, locator, payload, testRunSubmitter.digest())
+}
+
+// writeRetainedResultBundleBytesFor writes a retained pair whose record binds
+// the submitter digest given.
+func writeRetainedResultBundleBytesFor(t *testing.T, service *Service, locator executionLocator, payload []byte, submitter [sha256.Size]byte) {
+	t.Helper()
 
 	bundlePath := service.retainedResultBundlePath(locator)
 	if err := os.MkdirAll(filepath.Dir(bundlePath), retainedResultRunDirMode); err != nil {
@@ -1823,14 +1833,15 @@ func writeRetainedResultBundleBytes(t *testing.T, service *Service, locator exec
 		t.Fatal(err)
 	}
 	record := retainedResultRecord{
-		storeID: service.resultAuth.storeID,
-		keyID:   service.resultAuth.keyID,
-		runID:   locator.RunID,
-		root:    directory.rootIdentity,
-		run:     directory.runIdentity,
-		final:   custodyIdentityFromStat(finalStat),
-		length:  uint64(len(payload)),
-		digest:  sha256.Sum256(payload),
+		storeID:   service.resultAuth.storeID,
+		keyID:     service.resultAuth.keyID,
+		runID:     locator.RunID,
+		submitter: submitter,
+		root:      directory.rootIdentity,
+		run:       directory.runIdentity,
+		final:     custodyIdentityFromStat(finalStat),
+		length:    uint64(len(payload)),
+		digest:    sha256.Sum256(payload),
 	}
 	if err := os.WriteFile(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName), service.resultAuth.encodeRecord(record), 0o600); err != nil {
 		t.Fatalf("write synthetic committed result record: %v", err)
@@ -1925,7 +1936,8 @@ func readAdmissionResultBundleEntries(t *testing.T, payload []byte) map[string]s
 }
 
 // The invalid-pair refusal is a separate branch from retention attempts: Result
-// reads an existing pair before consulting Nomad or reaching a retention logger.
+// reads an existing pair before it asks Nomad anything but the job lookup that
+// checks the run's submitter, and before it reaches a retention logger.
 func TestIntegratedAuthenticatedRetentionPrivacyAndNoRepair(t *testing.T) {
 	const runID = "run-0123456789abcdef"
 	t.Run("invalid_existing_pair_refuses_without_fallback_or_repair", func(t *testing.T) {
@@ -1944,14 +1956,12 @@ func TestIntegratedAuthenticatedRetentionPrivacyAndNoRepair(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		providerCalls := 0
-		service.nomadClient = newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			providerCalls++
-			t.Errorf("invalid pair fell through to provider: %s", r.URL.Path)
-		}))
-		bundle, publicErr := service.Result(context.Background(), runID)
-		if publicErr == nil || publicErr.Status != http.StatusConflict || publicErr.Code != codeResultUnavailable || len(bundle.Payload) != 0 || providerCalls != 0 {
-			t.Fatalf("invalid pair was served or fell through: payload_len=%d error=%+v provider_calls=%d", len(bundle.Payload), publicErr, providerCalls)
+		// The provider answers only the job lookup that shows the caller is
+		// the run's submitter; any other request is a fallback and fails.
+		lookups := withSubmitterJob(t, service)
+		bundle, publicErr := service.Result(testCallerContext(), runID)
+		if publicErr == nil || publicErr.Status != http.StatusConflict || publicErr.Code != codeResultUnavailable || len(bundle.Payload) != 0 || lookups.Load() != 1 {
+			t.Fatalf("invalid pair was served or fell through: payload_len=%d error=%+v job_lookups=%d", len(bundle.Payload), publicErr, lookups.Load())
 		}
 		afterFinal, err := os.Lstat(finalPath)
 		if err != nil {
@@ -1992,7 +2002,7 @@ func TestIntegratedAuthenticatedRetentionPrivacyAndNoRepair(t *testing.T) {
 					calls = append(calls, r.URL.Path)
 					switch r.URL.Path {
 					case "/v1/job/exec-" + runID:
-						_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"dead","ModifyIndex":1}`))
+						_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"dead","ModifyIndex":1,` + testSubmitterJobMeta + `}`))
 					case "/v1/job/exec-" + runID + "/allocations":
 						if tc.allocation {
 							_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":2}]`))
@@ -2017,17 +2027,17 @@ func TestIntegratedAuthenticatedRetentionPrivacyAndNoRepair(t *testing.T) {
 			t.Cleanup(func() { log.SetOutput(previousWriter); log.SetFlags(previousFlags); log.SetPrefix(previousPrefix) })
 			switch tc.call {
 			case "status":
-				got, publicErr := service.Status(context.Background(), runID)
+				got, publicErr := service.Status(testCallerContext(), runID)
 				if publicErr != nil || !got.Terminal {
 					t.Fatalf("terminal Status changed: result=%+v err=%+v", got, publicErr)
 				}
 			case "logs":
-				got, publicErr := service.Logs(context.Background(), runID)
+				got, publicErr := service.Logs(testCallerContext(), runID)
 				if publicErr != nil || string(got.Payload) != "synthetic-log-body" {
 					t.Fatalf("terminal Logs changed: payload=%q err=%+v", got.Payload, publicErr)
 				}
 			case "result":
-				got, publicErr := service.Result(context.Background(), runID)
+				got, publicErr := service.Result(testCallerContext(), runID)
 				if publicErr == nil || publicErr.Status != http.StatusConflict || publicErr.Code != codeResultUnavailable || len(got.Payload) != 0 {
 					t.Fatalf("Result failure mapping changed: payload=%q err=%+v", got.Payload, publicErr)
 				}

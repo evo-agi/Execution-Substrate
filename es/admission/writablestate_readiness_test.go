@@ -3,7 +3,6 @@ package admission
 import (
 	"archive/tar"
 	"bytes"
-	"context"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -128,7 +127,7 @@ func TestRetainTerminalResultPackagesOwnerOnlyReadableResultTreeWithoutNormaliza
 	writeFileWithMode(t, filepath.Join(layout.resultStageDir, "summary.txt"), []byte("ok\n"), 0o600)
 	writeFileWithMode(t, filepath.Join(layout.resultStageDir, "nested", "result.json"), []byte("{\"status\":\"ok\"}\n"), 0o600)
 
-	retained, err := service.retainTerminalResult(locator)
+	retained, err := service.retainTerminalResult(locator, testRunSubmitter)
 	if err != nil {
 		t.Fatalf("retain terminal result: %v", err)
 	}
@@ -136,7 +135,7 @@ func TestRetainTerminalResultPackagesOwnerOnlyReadableResultTreeWithoutNormaliza
 		t.Fatalf("expected retained result bundle")
 	}
 
-	bundle, ok, resultErr := service.readRetainedResultBundle(locator)
+	bundle, ok, resultErr := service.readRetainedResultBundle(locator, testRunSubmitter)
 	if resultErr != nil {
 		t.Fatalf("read retained result bundle: %+v", resultErr)
 	}
@@ -155,7 +154,7 @@ func TestRetainTerminalResultAcceptsValidOwnershipNormalizationMarker(t *testing
 	writeFileWithMode(t, filepath.Join(layout.resultStageDir, "summary.txt"), []byte("ok\n"), 0o600)
 	writeOwnershipNormalizationMarker(t, layout.platformStageDir, validOwnershipNormalizationMarker(locator.RunID), 0o600)
 
-	retained, err := service.retainTerminalResult(locator)
+	retained, err := service.retainTerminalResult(locator, testRunSubmitter)
 	if err != nil {
 		t.Fatalf("retain terminal result: %v", err)
 	}
@@ -171,7 +170,7 @@ func TestRetainTerminalResultFailsClosedWhenOwnershipNormalizationMarkerIsInvali
 	marker := validOwnershipNormalizationMarker("run-deadbeefdeadbeef")
 	writeOwnershipNormalizationMarker(t, layout.platformStageDir, marker, 0o600)
 
-	retained, err := service.retainTerminalResult(locator)
+	retained, err := service.retainTerminalResult(locator, testRunSubmitter)
 	if err == nil {
 		t.Fatalf("expected invalid normalization marker to fail closed")
 	}
@@ -187,14 +186,14 @@ func TestResultServesRetainedBundleWhileStageRemains(t *testing.T) {
 	service, locator, layout := newResultTestService(t)
 
 	writeFileWithMode(t, filepath.Join(layout.resultStageDir, "summary.txt"), []byte("retained\n"), 0o600)
-	retained, err := service.retainTerminalResult(locator)
+	retained, err := service.retainTerminalResult(locator, testRunSubmitter)
 	if err != nil {
 		t.Fatalf("retain terminal result: %v", err)
 	}
 	if !retained {
 		t.Fatalf("expected retained result bundle")
 	}
-	bundle, resultErr := service.Result(context.Background(), locator.RunID)
+	bundle, resultErr := service.Result(testCallerContext(), locator.RunID)
 	if resultErr != nil {
 		t.Fatalf("result with retained stage: %+v", resultErr)
 	}
@@ -215,7 +214,7 @@ func TestReadRetainedResultBundleFailsClosedWithoutReconcilingExistingFinal(t *t
 	mkdirWithMode(t, resultDir, 0o777)
 	writeFileWithMode(t, service.retainedResultBundlePath(locator), []byte("already retained"), 0o644)
 
-	_, ok, resultErr := service.readRetainedResultBundle(locator)
+	_, ok, resultErr := service.readRetainedResultBundle(locator, testRunSubmitter)
 	if resultErr == nil || ok {
 		t.Fatal("expected wrong-mode existing final to fail closed")
 	}
@@ -238,7 +237,7 @@ func TestStatusTerminalSuccessWithValidNormalizationMarkerRetainsResultAndStage(
 	marker := validOwnershipNormalizationMarker(fixture.locator.RunID)
 	fixture.writeNormalizedRunState(t, &marker)
 
-	status, err := fixture.service.Status(context.Background(), fixture.locator.RunID)
+	status, err := fixture.service.Status(testCallerContext(), fixture.locator.RunID)
 	if err != nil {
 		t.Fatalf("status: %+v", err)
 	}
@@ -251,11 +250,11 @@ func TestStatusTerminalSuccessWithValidNormalizationMarkerRetainsResultAndStage(
 	requirePathExists(t, fixture.layout.stageRootDir)
 	requirePathExists(t, filepath.Join(fixture.layout.resultStageDir, "summary.txt"))
 
-	first, resultErr := fixture.service.Result(context.Background(), fixture.locator.RunID)
+	first, resultErr := fixture.service.Result(testCallerContext(), fixture.locator.RunID)
 	if resultErr != nil {
 		t.Fatalf("result first fetch: %+v", resultErr)
 	}
-	second, resultErr := fixture.service.Result(context.Background(), fixture.locator.RunID)
+	second, resultErr := fixture.service.Result(testCallerContext(), fixture.locator.RunID)
 	if resultErr != nil {
 		t.Fatalf("result second fetch: %+v", resultErr)
 	}
@@ -285,7 +284,7 @@ func TestStatusTerminalSuccessWithoutNormalizationMarkerRemainsAlphaCompatible(t
 	fixture.service.nomadClient = terminalSuccessNomadClient(t, fixture.locator.JobID())
 	fixture.writeNormalizedRunState(t, nil)
 
-	status, err := fixture.service.Status(context.Background(), fixture.locator.RunID)
+	status, err := fixture.service.Status(testCallerContext(), fixture.locator.RunID)
 	if err != nil {
 		t.Fatalf("status: %+v", err)
 	}
@@ -294,7 +293,7 @@ func TestStatusTerminalSuccessWithoutNormalizationMarkerRemainsAlphaCompatible(t
 	}
 	requirePathExists(t, fixture.layout.stageRootDir)
 
-	bundle, ok, resultErr := fixture.service.readRetainedResultBundle(fixture.locator)
+	bundle, ok, resultErr := fixture.service.readRetainedResultBundle(fixture.locator, testRunSubmitter)
 	if resultErr != nil {
 		t.Fatalf("read retained result bundle: %+v", resultErr)
 	}
@@ -326,7 +325,8 @@ func TestResultFailsClosedWhenPreservedNormalizationEvidenceIsInvalid(t *testing
 		CompletedAt:     "2026-04-25T12:00:00Z",
 	}, retainedNormalizationEvidenceFileMode)
 
-	_, err := service.Result(context.Background(), locator.RunID)
+	withSubmitterJob(t, service)
+	_, err := service.Result(testCallerContext(), locator.RunID)
 	if err == nil || err.Status != http.StatusConflict || err.Code != codeResultUnavailable {
 		t.Fatalf("expected invalid preserved normalization evidence to fail closed, got %+v", err)
 	}
@@ -339,7 +339,7 @@ func TestStatusTerminalSuccessWithInvalidNormalizationMarkerSkipsCleanupAndLeave
 	marker.CompletedAt = "not-a-timestamp"
 	fixture.writeNormalizedRunState(t, &marker)
 
-	status, err := fixture.service.Status(context.Background(), fixture.locator.RunID)
+	status, err := fixture.service.Status(testCallerContext(), fixture.locator.RunID)
 	if err != nil {
 		t.Fatalf("status: %+v", err)
 	}
@@ -348,13 +348,13 @@ func TestStatusTerminalSuccessWithInvalidNormalizationMarkerSkipsCleanupAndLeave
 	}
 	requirePathExists(t, fixture.layout.stageRootDir)
 
-	if _, ok, resultErr := fixture.service.readRetainedResultBundle(fixture.locator); resultErr != nil {
+	if _, ok, resultErr := fixture.service.readRetainedResultBundle(fixture.locator, testRunSubmitter); resultErr != nil {
 		t.Fatalf("read retained result bundle: %+v", resultErr)
 	} else if ok {
 		t.Fatalf("did not expect retained result bundle with invalid present marker")
 	}
 
-	_, resultErr := fixture.service.Result(context.Background(), fixture.locator.RunID)
+	_, resultErr := fixture.service.Result(testCallerContext(), fixture.locator.RunID)
 	if resultErr == nil || resultErr.Status != http.StatusConflict || resultErr.Code != codeResultUnavailable {
 		t.Fatalf("expected result_unavailable after invalid marker blocks retention, got %+v", resultErr)
 	}
@@ -366,7 +366,7 @@ func TestStatusTerminalFailureWithValidNormalizationMarkerRetainsStageRootForDeb
 	marker := validOwnershipNormalizationMarker(fixture.locator.RunID)
 	fixture.writeNormalizedRunState(t, &marker)
 
-	status, err := fixture.service.Status(context.Background(), fixture.locator.RunID)
+	status, err := fixture.service.Status(testCallerContext(), fixture.locator.RunID)
 	if err != nil {
 		t.Fatalf("status: %+v", err)
 	}
@@ -378,7 +378,7 @@ func TestStatusTerminalFailureWithValidNormalizationMarkerRetainsStageRootForDeb
 	}
 	requirePathExists(t, fixture.layout.stageRootDir)
 
-	bundle, ok, resultErr := fixture.service.readRetainedResultBundle(fixture.locator)
+	bundle, ok, resultErr := fixture.service.readRetainedResultBundle(fixture.locator, testRunSubmitter)
 	if resultErr != nil {
 		t.Fatalf("read retained result bundle: %+v", resultErr)
 	}
@@ -397,7 +397,7 @@ func TestStatusTerminalLostWithValidNormalizationMarkerRetainsStageRootForDebugg
 	marker := validOwnershipNormalizationMarker(fixture.locator.RunID)
 	fixture.writeNormalizedRunState(t, &marker)
 
-	status, err := fixture.service.Status(context.Background(), fixture.locator.RunID)
+	status, err := fixture.service.Status(testCallerContext(), fixture.locator.RunID)
 	if err != nil {
 		t.Fatalf("status: %+v", err)
 	}
@@ -409,7 +409,7 @@ func TestStatusTerminalLostWithValidNormalizationMarkerRetainsStageRootForDebugg
 	}
 	requirePathExists(t, fixture.layout.stageRootDir)
 
-	bundle, ok, resultErr := fixture.service.readRetainedResultBundle(fixture.locator)
+	bundle, ok, resultErr := fixture.service.readRetainedResultBundle(fixture.locator, testRunSubmitter)
 	if resultErr != nil {
 		t.Fatalf("read retained result bundle: %+v", resultErr)
 	}
@@ -428,7 +428,7 @@ func TestStatusTerminalCanceledWithValidNormalizationMarkerRetainsStageRootAndSe
 	marker := validOwnershipNormalizationMarker(fixture.locator.RunID)
 	fixture.writeNormalizedRunState(t, &marker)
 
-	status, err := fixture.service.Status(context.Background(), fixture.locator.RunID)
+	status, err := fixture.service.Status(testCallerContext(), fixture.locator.RunID)
 	if err != nil {
 		t.Fatalf("status: %+v", err)
 	}
@@ -441,7 +441,7 @@ func TestStatusTerminalCanceledWithValidNormalizationMarkerRetainsStageRootAndSe
 	requirePathExists(t, fixture.layout.stageRootDir)
 	requirePathExists(t, filepath.Join(fixture.layout.resultStageDir, "summary.txt"))
 
-	bundle, ok, resultErr := fixture.service.readRetainedResultBundle(fixture.locator)
+	bundle, ok, resultErr := fixture.service.readRetainedResultBundle(fixture.locator, testRunSubmitter)
 	if resultErr != nil {
 		t.Fatalf("read retained result bundle: %+v", resultErr)
 	}
@@ -453,7 +453,7 @@ func TestStatusTerminalCanceledWithValidNormalizationMarkerRetainsStageRootAndSe
 		t.Fatalf("unexpected summary entry %q", entries["summary.txt"])
 	}
 
-	result, resultErr := fixture.service.Result(context.Background(), fixture.locator.RunID)
+	result, resultErr := fixture.service.Result(testCallerContext(), fixture.locator.RunID)
 	if resultErr != nil {
 		t.Fatalf("result: %+v", resultErr)
 	}
@@ -472,7 +472,7 @@ func TestStatusTerminalCanceledWithInvalidNormalizationMarkerRetainsStageRootAnd
 	marker.CompletedAt = "not-a-timestamp"
 	fixture.writeNormalizedRunState(t, &marker)
 
-	status, err := fixture.service.Status(context.Background(), fixture.locator.RunID)
+	status, err := fixture.service.Status(testCallerContext(), fixture.locator.RunID)
 	if err != nil {
 		t.Fatalf("status: %+v", err)
 	}
@@ -485,13 +485,13 @@ func TestStatusTerminalCanceledWithInvalidNormalizationMarkerRetainsStageRootAnd
 	requirePathExists(t, fixture.layout.stageRootDir)
 	requirePathExists(t, filepath.Join(fixture.layout.resultStageDir, "summary.txt"))
 
-	if _, ok, resultErr := fixture.service.readRetainedResultBundle(fixture.locator); resultErr != nil {
+	if _, ok, resultErr := fixture.service.readRetainedResultBundle(fixture.locator, testRunSubmitter); resultErr != nil {
 		t.Fatalf("read retained result bundle: %+v", resultErr)
 	} else if ok {
 		t.Fatalf("did not expect retained result bundle with invalid present marker on canceled run")
 	}
 
-	_, resultErr := fixture.service.Result(context.Background(), fixture.locator.RunID)
+	_, resultErr := fixture.service.Result(testCallerContext(), fixture.locator.RunID)
 	if resultErr == nil || resultErr.Status != http.StatusConflict || resultErr.Code != codeResultUnavailable {
 		t.Fatalf("expected result_unavailable after invalid marker blocks canceled-run retention, got %+v", resultErr)
 	}
@@ -506,7 +506,7 @@ func TestRetainTerminalResultFailsClosedWhenResultTreeIsUnreadable(t *testing.T)
 	writeFileWithMode(t, filepath.Join(layout.resultStageDir, "summary.txt"), []byte("ok\n"), 0o600)
 	requireChmod000ReadDenied(t, layout.resultStageDir)
 
-	retained, err := service.retainTerminalResult(locator)
+	retained, err := service.retainTerminalResult(locator, testRunSubmitter)
 	if err == nil {
 		t.Fatalf("expected unreadable result tree to fail closed")
 	}
@@ -527,7 +527,7 @@ func TestResultReturnsUnavailableWhenTerminalResultTreeIsUnreadable(t *testing.T
 
 	service.nomadClient = terminalSuccessNomadClient(t, locator.JobID())
 
-	_, err := service.Result(context.Background(), locator.RunID)
+	_, err := service.Result(testCallerContext(), locator.RunID)
 	if err == nil || err.Status != http.StatusConflict || err.Code != codeResultUnavailable {
 		t.Fatalf("expected result_unavailable for unreadable result tree, got %+v", err)
 	}
@@ -642,7 +642,7 @@ func terminalNomadClient(t *testing.T, jobID string, clientStatus string, exitCo
 	return newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/job/" + jobID:
-			_, _ = w.Write([]byte(`{"ID":"` + jobID + `","Status":"dead"}`))
+			_, _ = w.Write([]byte(`{"ID":"` + jobID + `","Status":"dead",` + testSubmitterJobMeta + `}`))
 		case "/v1/job/" + jobID + "/allocations":
 			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1}]`))
 		case "/v1/allocation/alloc-1":

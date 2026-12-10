@@ -130,8 +130,8 @@ These labels matter because implementation shape and public contract are related
 | `es/admission/runtimeprofile.go` | Bounded runtime-profile selection, validation, image selection, and non-secret profile environment metadata | Package-kind redesign, lifecycle semantics, secret brokerage | This keeps the Control Plane normal-shell runtime contract explicit without moving CP control behavior into ES |
 | `es/admission/authorityhandoff.go` | Bounded non-secret authority handoff DTO assembly and recovery from submitted runtime specs | Live credential state, policy approval state, scheduler identity, lifecycle storage | This keeps the CP-consumable handoff read surface grounded in facts ES selected and injected |
 | `es/admission/resolved_execution_plan.go` | Private admitted-request ownership, one pre-side-effect resolved-plan freeze, captured submit material, and narrow typed post-freeze projections | Public DTOs, reliable-submit binding/witness/custody, lifecycle truth, scheduler reconciliation | This prevents submit decisions and material from being re-derived or re-read after side effects begin |
-| `es/admission/submit.go` | Post-freeze `Submit` orchestration, execution-locator creation, run projection, retained staging custody, typed Nomad job assembly, one Nomad submission, and unchanged receipt construction | Pre-freeze source resolution, lifecycle projection after submission, persistent run ownership | This is where ES crosses from the frozen private plan into the current real execution handoff |
-| `es/admission/lifecycle.go` | `Status`, `Logs`, `Cancel`, internal execution-locator resolution, Nomad lookup helpers, projected-allocation policy use, and terminal-result retention triggers | Any ES-owned lifecycle store, retry orchestration, allocation aggregation | This is the post-submit lifecycle projection path |
+| `es/admission/submit.go` | Post-freeze `Submit` orchestration, execution-locator creation, run projection, retained staging custody, typed Nomad job assembly (including the run submitter's job meta), one Nomad submission, and unchanged receipt construction | Pre-freeze source resolution, lifecycle projection after submission, an ES run store | This is where ES crosses from the frozen private plan into the current real execution handoff |
+| `es/admission/lifecycle.go` | `Status`, `Logs`, `Cancel`, internal execution-locator resolution, Nomad lookup helpers, the run submitter check, projected-allocation policy use, and terminal-result retention triggers | Any ES-owned lifecycle store, retry orchestration, allocation aggregation | This is the post-submit lifecycle projection path |
 | `es/admission/results.go` | Retained result bundle lookup, idempotent tar.gz packaging of `/execution/run/result`, and result endpoint service behavior | Output semantics, Control Plane checkpoint meaning, lifecycle ownership | This keeps the retained-result slice narrow and ES-owned without turning it into orchestration state |
 | `es/admission/runtimeidentity.go` | Reserved runtime path definitions, endpoint env conventions, run-scoped endpoint derivation, overlap validation | Endpoint implementation, token minting, token population | This is the boundary guardrail for runtime-identity handoff |
 | `es/admission/mounts.go` | Runtime mount request validation, mount artifact revalidation, mount staging and archive extraction inside the run-scoped execution-package layout | General artifact publication, lifecycle state | This is where mount side effects and mount-specific trust checks live |
@@ -160,6 +160,7 @@ Where behavior lives:
 - Request decoding for `:prepare` and `:submit` happens in `decodeAuthorizedExecutionRequest`.
 - Caller authorization happens in `authorizeExecutionCaller`.
 - Lifecycle path parsing for `status`, `logs`, `result`, and `cancel` happens in `parseLifecycleRequest`.
+- The lifecycle handlers, like `decodeAuthorizedExecutionRequest`, put the caller the connection authenticated in the request context (`admission.WithAuthenticatedCaller`), so the service checks it against the run's submitter.
 - JSON error shaping happens in `writeJSON`.
 - Authorization failures use `writeText`.
 
@@ -563,6 +564,12 @@ Where ES stops and Nomad takes over:
 - `resolveExecutionLocator` trims and validates `run_id` against `^run-[0-9a-f]{16}$`.
 - `resolveExecutionLocator` resolves the current internal locator whose scheduler lookup is `exec-<run_id>`.
 - `fetchJob` reads the Nomad job summary.
+- `runSubmitterError` (`es/admission/run_submitter.go`) compares the job's
+  `execution_substrate.run_submitter` meta with the caller in the request
+  context, byte for byte, right after `fetchJob`. A missing or different
+  submitter returns the same `404 execution_not_found` error `fetchJob`
+  returns for a job Nomad does not hold, so no allocation, log, stop or
+  retention call follows for a caller that is not the run's submitter.
 - `fetchProjectedAllocation` reads the job's allocations and applies the explicit current projected-allocation policy.
 - `fetchAllocation` retrieves the detailed allocation record.
 - The status path derives the public `lifecycle_projection` fact from implementation-private Nomad lifecycle observation inputs, without exposing Nomad job IDs, allocation IDs, or backend revision structure.
@@ -570,7 +577,7 @@ Where ES stops and Nomad takes over:
 
 Status path:
 
-- Fetch job summary.
+- Fetch job summary and check the run submitter.
 - Build a minimal `ExecutionStatusResult` with `lifecycle_projection.source = "nomad"` and an opaque same-run read-coordination `lifecycle_projection.revision`.
 - Add `outcome_evidence` with `source = "nomad"`, the current observation label (`nomad_job_projection`, `nomad_projected_allocation`, or `nomad_task_state_projection`), the same lifecycle projection token, and whether provider terminal state was observed.
 - Recover `authority_handoff` from the submitted runtime spec when the internal ES handoff metadata and submitted environment are present.
@@ -586,7 +593,7 @@ Status path:
 
 Logs path:
 
-- Fetch job summary.
+- Fetch job summary and check the run submitter.
 - Resolve the currently projected allocation.
 - Require task `task` to be in `running` or `dead`.
 - Fetch stdout via Nomad client FS logs endpoint.
@@ -596,7 +603,7 @@ Logs path:
 
 Cancel path:
 
-- Fetch job summary.
+- Fetch job summary and check the run submitter.
 - Stop the job through Nomad with `purge=false`.
 - Return bounded cancel receipt with outcome evidence `nomad_stop_request_accepted` and `provider_terminal_observed = false`, without exposing Nomad job identifiers publicly or claiming the workload has stopped.
 
@@ -986,7 +993,7 @@ How Docker appears in the implementation:
   publication loser temporary under the no-uncertain-unlink rule.
 - Retention now performs a repo-local filesystem preflight before bundle creation so unreadable or unsupported result trees fail closed before ES writes a retained bundle.
 - That retained-result preflight now also validates the ownership-normalization marker when the marker is present under `run/platform`, but current Alpha-compatible behavior still accepts a missing marker and does not require expected owner verification by default.
-- Retention derives the target owner from the qualified results-root handle, packages result contents into `<results_root>/<run_id>/result.tar.gz`, and preserves validated normalization evidence independently. The selected R1 refinement hashes the compressed writer output, keeps and rechecks the candidate descriptor, verifies the installed winner, and exclusively publishes a bounded authenticated `result.commit.v1` record. A public reader authenticates the record and its exact buffered result bytes before success. An unmarked pre-existing final is unavailable and never adopted; existing objects are checked without mutation. Submit requires a qualified staging/results pair with a matching owner model before claim.
+- Retention derives the target owner from the qualified results-root handle, packages result contents into `<results_root>/<run_id>/result.tar.gz`, and preserves validated normalization evidence independently. The selected R1 refinement hashes the compressed writer output, keeps and rechecks the candidate descriptor, verifies the installed winner, and exclusively publishes a bounded authenticated `result.commit.v2` record, which also binds the SHA-256 of the run submitter's SPIFFE ID and which a reader serves only to that submitter. A public reader authenticates the record and its exact buffered result bytes before success. An unmarked pre-existing final is unavailable and never adopted; existing objects are checked without mutation. Submit requires a qualified staging/results pair with a matching owner model before claim.
 - Repeat retained-result reads validate existing result directories, bundles and normalization evidence without ownership or mode syscalls, root provisioning, arbitrary-tree recursion or bundle-content interpretation.
 - The private key is loaded once from an explicit qualified no-follow regular file at configured-submit startup, including the canonical supported-local `BRINGUP_PROFILE=prepare-only` sequence because its generated ES config retains Submit fields. Synthetic tests can exercise the byte protocol; file shape/ownership checks do not prove deployment key isolation. No key is sent to a workload, provider or public response. A genuinely Submit-disabled service has no verifier, and retained result reads remain fail-closed.
 - Key exclusion uses the normalized effective roots, while the configured

@@ -13485,9 +13485,10 @@ func TestRetainedResultAuthProtocolDocsContract(t *testing.T) {
 	for _, required := range []string{
 		"execution.retained_result_auth.store_id",
 		"exactly 32 raw bytes",
-		"es-retained-result-commit-v1",
-		"result.commit.v1",
-		"at most 512 bytes",
+		"es-retained-result-commit-v2",
+		"result.commit.v2",
+		"at most 1024 bytes",
+		"submitter_sha256=<64 lowercase hex digits>",
 		"crypto/hmac.Equal",
 		"buffered response bytes",
 		"never signed or adopted",
@@ -13503,6 +13504,42 @@ func TestRetainedResultAuthProtocolDocsContract(t *testing.T) {
 		!strings.Contains(configuration, "execution.retained_result_auth") ||
 		!strings.Contains(capabilities, "behavior rather than OS label") {
 		t.Fatal("implementation, configuration, or capability protocol rule missing")
+	}
+}
+
+// The run submitter rule (reliable-submit wiring PR 6) is stated in the
+// lifecycle contract, the system overview, PLANS.md and the implementation
+// guide, with the meta key the code writes.
+func TestRunSubmitterDocsContract(t *testing.T) {
+	contract := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
+	for _, required := range []string{
+		"**Run submitter (current contract invariant)**",
+		"`status`, `logs`, `result` and `cancel` answer only the run's submitter. Any other allowed caller gets exactly the answer for a `run_id` that names no run: `404 execution_not_found` with the message `execution was not found`.",
+		"its job meta under `execution_substrate.run_submitter`.",
+		"`:submit` refuses, before any staging or Nomad effect, a request whose context carries no authenticated caller.",
+		"They have no recorded submitter and answer `execution_not_found` to every caller.",
+		"No caller may act on every run, the operator's identity included.",
+		"The term is run submitter, not run owner, so that a later rule can add a run owner distinct from the submitter",
+		"| Execution not found, or the caller is not the run's submitter | `status`, `logs`, `result`, `cancel` | `404` | JSON | `execution_not_found` |",
+		"a topology failure never falls through to Nomad.",
+		"`submitter_sha256` is the SHA-256 of the run submitter's canonical SPIFFE ID",
+	} {
+		if !strings.Contains(contract, required) {
+			t.Errorf("lifecycle contract missing run submitter rule %q", required)
+		}
+	}
+	for path, required := range map[string]string{
+		".docs/system_overview/contracts.md":          "ES answers status, logs, result and cancel only for the run's submitter, the caller that submitted it;",
+		"PLANS.md":                                    "ES answers a run's status, logs, result and cancel only to the caller that submitted it, its run submitter,",
+		".docs/execution_lifecycle/implementation.md": "`runSubmitterError` (`es/admission/run_submitter.go`) compares the job's `execution_substrate.run_submitter` meta with the caller in the request context, byte for byte, right after `fetchJob`.",
+	} {
+		if !strings.Contains(compactText(mustRead(t, path)), required) {
+			t.Errorf("%s missing run submitter rule %q", path, required)
+		}
+	}
+	code := mustRead(t, "es/admission/run_submitter.go")
+	if !strings.Contains(code, `const runSubmitterMetaKey = "execution_substrate.run_submitter"`) {
+		t.Error("es/admission/run_submitter.go does not write the meta key the docs name")
 	}
 }
 

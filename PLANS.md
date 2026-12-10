@@ -234,6 +234,7 @@ Stable semantic contracts for this next package:
 - Maintenance Agent summaries remain scheduler/notifier/local-evidence outputs
   only and do not define ES route semantics.
 - Caller authentication and narrow SPIFFE allowlist authorization remain required on the governed execution path.
+- ES answers a run's status, logs, result and cancel only to the caller that submitted it, its run submitter, and every other caller as for a run that does not exist (`.docs/execution_lifecycle/contracts.md` section 4, run submitter).
 
 Temporary compatibility edges to preserve explicitly during this package:
 

@@ -1,7 +1,6 @@
 package admission
 
 import (
-	"context"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,7 +17,7 @@ func TestStatusRetainsSuccessfulStageRoot(t *testing.T) {
 		nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/v1/job/exec-run-0123456789abcdef":
-				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"dead","ModifyIndex":10}`))
+				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"dead","ModifyIndex":10,` + testSubmitterJobMeta + `}`))
 			case "/v1/job/exec-run-0123456789abcdef/allocations":
 				_, _ = w.Write([]byte(`[{"ID":"alloc-success","ModifyIndex":20}]`))
 			case "/v1/allocation/alloc-success":
@@ -36,7 +35,7 @@ func TestStatusRetainsSuccessfulStageRoot(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(layout.stageRootDir, "sentinel"), []byte("retained"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	result, err := service.Status(context.Background(), locator.RunID)
+	result, err := service.Status(testCallerContext(), locator.RunID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +81,7 @@ func TestStatusRetainsLostStageRootForDebugging(t *testing.T) {
 		nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/v1/job/exec-run-0123456789abcdef":
-				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":10}`))
+				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":10,` + testSubmitterJobMeta + `}`))
 			case "/v1/job/exec-run-0123456789abcdef/allocations":
 				_, _ = w.Write([]byte(`[{"ID":"alloc-lost","ModifyIndex":20}]`))
 			case "/v1/allocation/alloc-lost":
@@ -105,7 +104,7 @@ func TestStatusRetainsLostStageRootForDebugging(t *testing.T) {
 		t.Fatalf("write stage marker: %v", err)
 	}
 
-	result, err := service.Status(context.Background(), locator.RunID)
+	result, err := service.Status(testCallerContext(), locator.RunID)
 	if err != nil {
 		t.Fatalf("status: %+v", err)
 	}
@@ -132,7 +131,7 @@ func TestLifecycleStatusReturnsRuntimeUnavailableWithoutNomad(t *testing.T) {
 		tt := &cases[i]
 		t.Run(tt.name, func(t *testing.T) {
 			err := assertNoPanicRuntimeUnavailable(t, func() *Error {
-				_, err := tt.service.Status(context.Background(), "run-0123456789abcdef")
+				_, err := tt.service.Status(testCallerContext(), "run-0123456789abcdef")
 				return err
 			})
 			assertTextOmitsAll(t, err.Code+" "+err.Message,
@@ -154,7 +153,7 @@ func TestLifecycleLogsReturnsRuntimeUnavailableWithoutNomad(t *testing.T) {
 		tt := &cases[i]
 		t.Run(tt.name, func(t *testing.T) {
 			err := assertNoPanicRuntimeUnavailable(t, func() *Error {
-				_, err := tt.service.Logs(context.Background(), "run-0123456789abcdef")
+				_, err := tt.service.Logs(testCallerContext(), "run-0123456789abcdef")
 				return err
 			})
 			assertTextOmitsAll(t, err.Code+" "+err.Message,
@@ -182,7 +181,7 @@ func TestLifecycleCancelReturnsRuntimeUnavailableWithoutNomad(t *testing.T) {
 		tt := &cases[i]
 		t.Run(tt.name, func(t *testing.T) {
 			err := assertNoPanicRuntimeUnavailable(t, func() *Error {
-				_, err := tt.service.Cancel(context.Background(), "run-0123456789abcdef")
+				_, err := tt.service.Cancel(testCallerContext(), "run-0123456789abcdef")
 				return err
 			})
 			assertTextOmitsAll(t, err.Code+" "+err.Message,
