@@ -1212,8 +1212,7 @@ Current `publication` metadata shape:
 The v2 trust model route is a separately versioned surface beside the
 unchanged v1 route. Its `v2` is the version of the trust-model resource. It
 is not the EGS v2 of the Workstream D governance design, and it leaves with
-the v1 route (below). Its route, format ID and field names are working names
-until the project owner settles them. Its response shape:
+the v1 route (below). Its response shape:
 
 - `trust_model`
 - `algorithm`

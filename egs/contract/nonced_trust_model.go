@@ -14,9 +14,6 @@ import (
 // the trust-model resource, not Workstream D's EGS v2 design. The sequence
 // lets ES keep a floor and refuse older trust; the nonce makes a recorded
 // answer useless for any later request.
-//
-// The route, the format and the field names are working names until the
-// project owner settles them; each is one constant here.
 const (
 	// NoncedTrustModelPath is the EGS route that serves a v2 trust model.
 	NoncedTrustModelPath = "/v2/trust-model"
