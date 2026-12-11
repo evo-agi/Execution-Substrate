@@ -441,7 +441,7 @@ func TestRetainedResultReviewStartupNaturalDirectoryMask(t *testing.T) {
 	if err := custody.close(); err != nil {
 		t.Fatal(err)
 	}
-	if retained, err := service.retainTerminalResult(locator); err != nil || !retained {
+	if retained, err := service.retainTerminalResult(locator, testRunSubmitter); err != nil || !retained {
 		t.Fatalf("qualified startup could not create retained result: retained=%t err=%v", retained, err)
 	}
 	info, err := os.Lstat(service.retainedResultRunDir(locator))
@@ -569,7 +569,7 @@ func TestRetainedResultReviewFreshServiceReopensPersistedResultWithReloadedKey(t
 	if err := custody.close(); err != nil {
 		t.Fatal(err)
 	}
-	if retained, err := first.retainTerminalResult(locator); err != nil || !retained {
+	if retained, err := first.retainTerminalResult(locator, testRunSubmitter); err != nil || !retained {
 		t.Fatalf("first service retention: retained=%t err=%v", retained, err)
 	}
 	committed, err := os.ReadFile(first.retainedResultBundlePath(locator))
@@ -580,7 +580,7 @@ func TestRetainedResultReviewFreshServiceReopensPersistedResultWithReloadedKey(t
 	if err != nil || second == nil {
 		t.Fatalf("fresh same-key service startup: %v", err)
 	}
-	bundle, resultErr := second.Result(context.Background(), locator.RunID)
+	bundle, resultErr := second.Result(testCallerContext(), locator.RunID)
 	if resultErr != nil || !bytes.Equal(bundle.Payload, committed) {
 		t.Fatalf("fresh same-key service could not read persisted bytes: err=%+v", resultErr)
 	}
@@ -598,7 +598,8 @@ func TestRetainedResultReviewFreshServiceReopensPersistedResultWithReloadedKey(t
 	if err != nil || third == nil {
 		t.Fatalf("fresh different-key service startup: %v", err)
 	}
-	bundle, resultErr = third.Result(context.Background(), locator.RunID)
+	withSubmitterJob(t, third)
+	bundle, resultErr = third.Result(testCallerContext(), locator.RunID)
 	if resultErr == nil || resultErr.Status != http.StatusConflict || resultErr.Code != codeResultUnavailable || len(bundle.Payload) != 0 {
 		t.Fatalf("fresh different-key service authenticated old bytes: err=%+v", resultErr)
 	}

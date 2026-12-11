@@ -2,7 +2,6 @@ package admission
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -1160,10 +1159,10 @@ func validatePlanStructInventories(sources map[string]string) error {
 			"privateExecutionValue", "stagingRootDir:string", "resultsRootDir:string", "spireSourceDir:string", "datacenter:string",
 		},
 		"resolvedRunProjection": {
-			"privateExecutionValue", "runID:string", "jobID:string", "layout:executionPackageLayout", "runtimeCommand:resolvedRuntimeCommand", "runtimeImage:string", "environment:map[string]string", "mounts:[]resolvedMountPlan", "networkMode:string", "resources:resolvedTaskResources", "runtimeMountInputs:resolvedRuntimeMountInputs", "jobEnvelope:resolvedJobEnvelope", "datacenters:[]string", "artifactDigest:string", "derivationDigest:string", "outputID:string", "authorityHandoff:executionAuthorityHandoffProjection",
+			"privateExecutionValue", "runID:string", "jobID:string", "submitter:grantcaller.Caller", "layout:executionPackageLayout", "runtimeCommand:resolvedRuntimeCommand", "runtimeImage:string", "environment:map[string]string", "mounts:[]resolvedMountPlan", "networkMode:string", "resources:resolvedTaskResources", "runtimeMountInputs:resolvedRuntimeMountInputs", "jobEnvelope:resolvedJobEnvelope", "datacenters:[]string", "artifactDigest:string", "derivationDigest:string", "outputID:string", "authorityHandoff:executionAuthorityHandoffProjection",
 		},
 		"resolvedNomadJobProjection": {
-			"privateExecutionValue", "runID:string", "jobID:string", "layout:executionPackageLayout", "runtimeCommand:resolvedRuntimeCommand", "runtimeImage:string", "environment:map[string]string", "stagedMounts:[]stagedRuntimeMount", "networkMode:string", "resources:resolvedTaskResources", "runtimeMountInputs:resolvedRuntimeMountInputs", "jobEnvelope:resolvedJobEnvelope", "datacenters:[]string", "artifactDigest:string", "derivationDigest:string", "outputID:string", "authorityMetadata:executionAuthorityMetadataProjection",
+			"privateExecutionValue", "runID:string", "jobID:string", "submitter:grantcaller.Caller", "layout:executionPackageLayout", "runtimeCommand:resolvedRuntimeCommand", "runtimeImage:string", "environment:map[string]string", "stagedMounts:[]stagedRuntimeMount", "networkMode:string", "resources:resolvedTaskResources", "runtimeMountInputs:resolvedRuntimeMountInputs", "jobEnvelope:resolvedJobEnvelope", "datacenters:[]string", "artifactDigest:string", "derivationDigest:string", "outputID:string", "authorityMetadata:executionAuthorityMetadataProjection",
 		},
 	}
 	got := make(map[string][]string, len(want))
@@ -1740,7 +1739,7 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			functionName: "qualifyExecutionRoots",
 			want: map[string]int{
 				"es/admission/execution_roots.go:provisionExecutionRoots":          3,
-				"es/admission/results.go:Service.readRetainedResultBundle":         1,
+				"es/admission/results.go:Service.readRetainedResultPair":           1,
 				"es/admission/results.go:Service.reconcileRetainedResultArtifacts": 1,
 				"es/admission/results.go:Service.retainTerminalResultWithHooks":    1,
 				"es/admission/submit.go:Service.Submit":                            1,
@@ -1787,7 +1786,7 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 		{
 			label:        "existing retained-result opener",
 			functionName: "openExistingRetainedResultDirectory",
-			want:         map[string]int{"es/admission/results.go:Service.readRetainedResultBundle": 1},
+			want:         map[string]int{"es/admission/results.go:Service.readRetainedRunPair": 1},
 		},
 		{
 			label:        "create-capable retained-result opener",
@@ -8771,6 +8770,7 @@ encoding/json:encoding/json.Marshal 1
 encoding/json:encoding/json.NewDecoder 1
 errors:errors.Is 8
 errors:errors.Join 4
+execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
 fmt:fmt.Errorf 115
 fmt:fmt.Sprintf 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Close 57
@@ -8890,6 +8890,7 @@ encoding/json:encoding/json.Marshal 1
 encoding/json:encoding/json.NewDecoder 1
 errors:errors.Is 8
 errors:errors.Join 4
+execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
 fmt:fmt.Errorf 139
 fmt:fmt.Sprintf 4
 golang.org/x/sys/unix:golang.org/x/sys/unix.Close 57
@@ -10838,7 +10839,7 @@ func TestResourceAndFilesystemCustodySourceGuardrails(t *testing.T) {
 	)
 	lifecycleSource := mustReadAdmissionSource(t, "lifecycle.go")
 	assertAdmissionFoundationContainsAll(t, "terminal result attempt remains independent", lifecycleSource,
-		"s.maybeRetainTerminalResult(locator, allocation)",
+		"s.maybeRetainTerminalResult(locator, submitter, allocation)",
 	)
 	assertAdmissionFoundationOmitsAll(t, "lifecycle cannot mutate staging", lifecycleSource,
 		"maybeCleanupSuccessfulStageRoot", "representsUnambiguousSuccessfulCompletion", "openClaimedStagingCustody", "custody.cleanup()", "StagingRootDir",
@@ -11573,7 +11574,7 @@ func TestLifecycleProjectionAndCancelReceiptsHideNomadIdentifiers(t *testing.T) 
 		nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/job/exec-run-0123456789abcdef":
-				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":10,"Meta":{"execution_substrate.authority_handoff.schema":"v1","execution_substrate.authority_handoff.runtime_profile":"static-script/default","execution_substrate.authority_handoff.workload_zone_vault_config_digest":"` + testWorkloadZoneVaultConfigDigest + `"},"TaskGroups":[{"Tasks":[{"Name":"task","Env":{"EXEC_WORKLOAD_IDENTITY_ENDPOINT":"unix:///run/es-runtime-identity/run-0123456789abcdef/endpoint","VAULT_ADDR":"https://vault.internal:8200","EXEC_WORKLOAD_VAULT_AUTH_MODE":"vault_identity_jwt","EXEC_WORKLOAD_VAULT_AUTH_MOUNT":"jwt","EXEC_WORKLOAD_VAULT_AUTH_ROLE":"execution","EXEC_WORKLOAD_VAULT_JWT_AUDIENCE":"vault"}}]}]}`))
+				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":10,"Meta":{"` + runSubmitterMetaKey + `":"` + testGrantCaller + `","execution_substrate.authority_handoff.schema":"v1","execution_substrate.authority_handoff.runtime_profile":"static-script/default","execution_substrate.authority_handoff.workload_zone_vault_config_digest":"` + testWorkloadZoneVaultConfigDigest + `"},"TaskGroups":[{"Tasks":[{"Name":"task","Env":{"EXEC_WORKLOAD_IDENTITY_ENDPOINT":"unix:///run/es-runtime-identity/run-0123456789abcdef/endpoint","VAULT_ADDR":"https://vault.internal:8200","EXEC_WORKLOAD_VAULT_AUTH_MODE":"vault_identity_jwt","EXEC_WORKLOAD_VAULT_AUTH_MOUNT":"jwt","EXEC_WORKLOAD_VAULT_AUTH_ROLE":"execution","EXEC_WORKLOAD_VAULT_JWT_AUDIENCE":"vault"}}]}]}`))
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/job/exec-run-0123456789abcdef/allocations":
 				_, _ = w.Write([]byte(`[{"ID":"alloc-new","ModifyIndex":20}]`))
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/allocation/alloc-new":
@@ -11586,7 +11587,7 @@ func TestLifecycleProjectionAndCancelReceiptsHideNomadIdentifiers(t *testing.T) 
 		})),
 	}
 
-	statusResult, err := service.Status(context.Background(), "run-0123456789abcdef")
+	statusResult, err := service.Status(testCallerContext(), "run-0123456789abcdef")
 	if err != nil {
 		t.Fatalf("status: %+v", err)
 	}
@@ -11612,7 +11613,7 @@ func TestLifecycleProjectionAndCancelReceiptsHideNomadIdentifiers(t *testing.T) 
 		"alloc-new",
 	)
 
-	cancelResult, err := service.Cancel(context.Background(), "run-0123456789abcdef")
+	cancelResult, err := service.Cancel(testCallerContext(), "run-0123456789abcdef")
 	if err != nil {
 		t.Fatalf("cancel: %+v", err)
 	}
@@ -11641,7 +11642,7 @@ func TestLifecycleProjectionRevisionIsOpaqueNomadReadCoordinationOnly(t *testing
 		nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/job/exec-run-0123456789abcdef":
-				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":42}`))
+				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":42,` + testSubmitterJobMeta + `}`))
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/job/exec-run-0123456789abcdef/allocations":
 				_, _ = w.Write([]byte(`[{"ID":"alloc-c2-latest","ModifyIndex":314}]`))
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/allocation/alloc-c2-latest":
@@ -11652,7 +11653,7 @@ func TestLifecycleProjectionRevisionIsOpaqueNomadReadCoordinationOnly(t *testing
 		})),
 	}
 
-	result, err := service.Status(context.Background(), "run-0123456789abcdef")
+	result, err := service.Status(testCallerContext(), "run-0123456789abcdef")
 	if err != nil {
 		t.Fatalf("status: %+v", err)
 	}

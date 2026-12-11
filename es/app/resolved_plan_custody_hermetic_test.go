@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -80,8 +81,10 @@ func TestResolvedPlanCustodyHermeticTerminalSuccessRetainsStage(t *testing.T) {
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/job/") && strings.HasSuffix(r.URL.Path, "/allocations"):
 			_, _ = w.Write([]byte(`[{"ID":"alloc-success","ModifyIndex":20}]`))
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/job/"):
+			// The job names the stack's ES caller as its run submitter, as
+			// ES registered it.
 			jobID := strings.TrimPrefix(r.URL.Path, "/v1/job/")
-			_, _ = w.Write([]byte(fmt.Sprintf(`{"ID":%q,"Status":"dead","ModifyIndex":10}`, jobID)))
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"ID":%q,"Status":"dead","ModifyIndex":10,"Meta":{"execution_substrate.run_submitter":"spiffe://execution.internal/operator/local"}}`, jobID)))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/allocation/alloc-success":
 			_, _ = w.Write([]byte(`{"ID":"alloc-success","ClientStatus":"complete","ModifyIndex":25,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":0}]}}}`))
 		default:
@@ -116,14 +119,14 @@ func TestResolvedPlanCustodyHermeticTerminalSuccessRetainsStage(t *testing.T) {
 }
 
 func TestResolvedPlanCustodyHermeticRepeatedResultReadIsNonMutating(t *testing.T) {
-	stack, runID, expected, nomadCalls := startHermeticCommittedResult(t)
+	stack, runID, expected, nomad := startHermeticCommittedResult(t)
 	runPath := filepath.Join(stack.rootDir, "es-results", runID)
 	before, err := os.Lstat(runPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	beforeChange := hermeticResultChangeTime(t, before)
-	previousCalls := nomadCalls.Load()
+	previousCalls := nomad.calls.Load()
 	for attempt := 0; attempt < 2; attempt++ {
 		response := executionResultRequestWithCaller(t, stack, runID, "operator/local")
 		body := mustReadBody(t, response.Body)
@@ -132,8 +135,8 @@ func TestResolvedPlanCustodyHermeticRepeatedResultReadIsNonMutating(t *testing.T
 			t.Fatalf("result read %d: status=%d body=%q", attempt+1, response.StatusCode, body)
 		}
 	}
-	if nomadCalls.Load() != previousCalls {
-		t.Fatalf("retained fast reads made %d Nomad calls", nomadCalls.Load()-previousCalls)
+	if nomad.calls.Load() != previousCalls {
+		t.Fatalf("retained fast reads made %d Nomad calls", nomad.calls.Load()-previousCalls)
 	}
 	after, err := os.Lstat(runPath)
 	if err != nil {
@@ -222,7 +225,7 @@ func TestRetainedResultReviewHermeticTerminalObservationIdempotence(t *testing.T
 }
 
 func TestResolvedPlanCustodyHermeticAuthenticatedResultHTTPReaderRejectsMutation(t *testing.T) {
-	stack, runID, _, nomadCalls := startHermeticCommittedResult(t)
+	stack, runID, _, nomad := startHermeticCommittedResult(t)
 	finalPath := filepath.Join(stack.rootDir, "es-results", runID, "result.tar.gz")
 	payload, err := os.ReadFile(finalPath)
 	if err != nil {
@@ -232,25 +235,28 @@ func TestResolvedPlanCustodyHermeticAuthenticatedResultHTTPReaderRejectsMutation
 	if err := os.WriteFile(finalPath, payload, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	previousCalls := nomadCalls.Load()
+	previousCalls, previousLookups := nomad.calls.Load(), nomad.lookups.Load()
 	response := executionResultRequestWithCaller(t, stack, runID, "operator/local")
 	body := mustReadBody(t, response.Body)
 	_ = response.Body.Close()
 	if response.StatusCode != http.StatusConflict || !bytes.Contains(body, []byte(`"code":"result_unavailable"`)) || bytes.Equal(body, payload) {
 		t.Fatalf("HTTP reader served altered final: status=%d body=%q", response.StatusCode, body)
 	}
-	if nomadCalls.Load() != previousCalls {
+	// The one Nomad call is the job lookup that shows the caller is the
+	// run's submitter (contracts section 4, run submitter); no allocation,
+	// log or retention read follows.
+	if nomad.calls.Load() != previousCalls+1 || nomad.lookups.Load() != previousLookups+1 {
 		t.Fatal("invalid retained pair fell through to Nomad")
 	}
 }
 
 func TestResolvedPlanCustodyHermeticAuthenticatedResultHTTPReaderRejectsUnmarkedFinal(t *testing.T) {
-	stack, runID, committed, nomadCalls := startHermeticCommittedResult(t)
-	recordPath := filepath.Join(stack.rootDir, "es-results", runID, "result.commit.v1")
+	stack, runID, committed, nomad := startHermeticCommittedResult(t)
+	recordPath := filepath.Join(stack.rootDir, "es-results", runID, "result.commit.v2")
 	if err := os.Remove(recordPath); err != nil {
 		t.Fatal(err)
 	}
-	previousCalls := nomadCalls.Load()
+	previousCalls, previousLookups := nomad.calls.Load(), nomad.lookups.Load()
 	response := executionResultRequestWithCaller(t, stack, runID, "operator/local")
 	body := mustReadBody(t, response.Body)
 	_ = response.Body.Close()
@@ -259,14 +265,21 @@ func TestResolvedPlanCustodyHermeticAuthenticatedResultHTTPReaderRejectsUnmarked
 		bytes.Contains(body, []byte(filepath.Join(stack.rootDir, "es-auth", "key"))) {
 		t.Fatalf("HTTP reader served unmarked final: status=%d body=%q", response.StatusCode, body)
 	}
-	if nomadCalls.Load() != previousCalls {
+	if nomad.calls.Load() != previousCalls+1 || nomad.lookups.Load() != previousLookups+1 {
 		t.Fatal("unmarked final fell through to Nomad")
 	}
 }
 
-func startHermeticCommittedResult(t *testing.T) (*submitStack, string, []byte, *atomic.Int32) {
+// hermeticNomadReads counts the fake Nomad's read requests: every read, and
+// the job lookups among them.
+type hermeticNomadReads struct {
+	calls, lookups atomic.Int32
+}
+
+func startHermeticCommittedResult(t *testing.T) (*submitStack, string, []byte, *hermeticNomadReads) {
 	t.Helper()
-	var nomadCalls atomic.Int32
+	nomad := &hermeticNomadReads{}
+	var registered sync.Map
 	var stack *submitStack
 	stack = startResolvedPlanCustodyHermeticStack(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -278,19 +291,41 @@ func startHermeticCommittedResult(t *testing.T) (*submitStack, string, []byte, *
 			if bytes.Contains(body, []byte(filepath.Join(stack.rootDir, "es-auth", "key"))) || bytes.Contains(body, bytes.Repeat([]byte{0x53}, 32)) {
 				t.Error("retained-result authentication material entered Nomad registration")
 			}
+			// Nomad answers a job lookup with the job's meta as ES
+			// registered it, the run submitter included.
+			var job struct {
+				Job struct {
+					ID   string
+					Meta map[string]string
+				}
+			}
+			if err := json.Unmarshal(body, &job); err != nil || job.Job.ID == "" {
+				t.Errorf("decode fake Nomad registration: %v", err)
+			}
+			registered.Store(job.Job.ID, job.Job.Meta)
 			_, _ = w.Write([]byte(`{"EvalID":"eval-hermetic"}`))
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/job/") && strings.HasSuffix(r.URL.Path, "/allocations"):
-			nomadCalls.Add(1)
+			nomad.calls.Add(1)
 			_, _ = w.Write([]byte(`[{"ID":"alloc-success","ModifyIndex":20}]`))
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/job/"):
-			nomadCalls.Add(1)
+			nomad.calls.Add(1)
+			nomad.lookups.Add(1)
 			jobID := strings.TrimPrefix(r.URL.Path, "/v1/job/")
-			_, _ = w.Write([]byte(fmt.Sprintf(`{"ID":%q,"Status":"dead","ModifyIndex":10}`, jobID)))
+			meta, ok := registered.Load(jobID)
+			if !ok {
+				http.Error(w, "job not found", http.StatusNotFound)
+				return
+			}
+			payload, err := json.Marshal(map[string]any{"ID": jobID, "Status": "dead", "ModifyIndex": 10, "Meta": meta})
+			if err != nil {
+				t.Error(err)
+			}
+			_, _ = w.Write(payload)
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/allocation/alloc-success":
-			nomadCalls.Add(1)
+			nomad.calls.Add(1)
 			_, _ = w.Write([]byte(`{"ID":"alloc-success","ClientStatus":"complete","ModifyIndex":25,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":0}]}}}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/client/fs/logs/alloc-success":
-			nomadCalls.Add(1)
+			nomad.calls.Add(1)
 			_, _ = w.Write([]byte("synthetic logs\n"))
 		default:
 			t.Errorf("unexpected fake Nomad request %s %q", r.Method, r.URL.Path)
@@ -317,7 +352,7 @@ func startHermeticCommittedResult(t *testing.T) (*submitStack, string, []byte, *
 	if first.StatusCode != http.StatusOK || first.Header.Get("Content-Type") != "application/gzip" || len(resultBytes) == 0 {
 		t.Fatalf("first committed result: status=%d body=%q", first.StatusCode, resultBytes)
 	}
-	return stack, submitted.RunID, resultBytes, &nomadCalls
+	return stack, submitted.RunID, resultBytes, nomad
 }
 
 func hermeticResultChangeTime(t *testing.T, info os.FileInfo) string {
@@ -640,4 +675,49 @@ func buildResolvedPlanCustodyHermeticRuntimeSupport(t *testing.T, rootDir string
 		t.Fatalf("build private runtime support: %v output=%s", err, strings.TrimSpace(string(output)))
 	}
 	return outputPath
+}
+
+// Through the real ES API, a second allowed caller gets, on each lifecycle
+// route of the first caller's run, exactly the answer of a run_id that
+// names no run: same status, same body. ES asks Nomad nothing for it after
+// the job lookup, and the run's retained result stays the first caller's.
+func TestResolvedPlanCustodyHermeticRunAnswersOnlyItsSubmitter(t *testing.T) {
+	stack, runID, committed, nomad := startHermeticCommittedResult(t)
+	const unknownRunID = "run-0000000000000000"
+	routes := []struct{ name, method, suffix string }{
+		{"status", http.MethodGet, "/status"},
+		{"logs", http.MethodGet, "/logs"},
+		{"result", http.MethodGet, "/result"},
+		{"cancel", http.MethodPost, ":cancel"},
+	}
+	request := func(method string, path string, callerPath string) (int, []byte) {
+		t.Helper()
+		response := doJSONRequest(t, stack.es.Addr(), method, path, stack.fixture.clientTLSConfigForServer(t, stack.fixture.esServerName, callerPath, false), nil)
+		defer response.Body.Close()
+		return response.StatusCode, mustReadBody(t, response.Body)
+	}
+	for _, route := range routes {
+		wantStatus, wantBody := request(route.method, "/v1/executions/"+unknownRunID+route.suffix, "operator/local")
+		if wantStatus != http.StatusNotFound || !bytes.Contains(wantBody, []byte(`"code":"execution_not_found"`)) {
+			t.Fatalf("%s of an unknown run: status=%d body=%s", route.name, wantStatus, wantBody)
+		}
+		previousCalls, previousLookups := nomad.calls.Load(), nomad.lookups.Load()
+		status, body := request(route.method, "/v1/executions/"+runID+route.suffix, "operator/local/other")
+		if status != wantStatus || !bytes.Equal(body, wantBody) {
+			t.Fatalf("%s of another caller's run: status=%d body=%s, want status=%d body=%s", route.name, status, body, wantStatus, wantBody)
+		}
+		if nomad.calls.Load() != previousCalls+1 || nomad.lookups.Load() != previousLookups+1 {
+			t.Fatalf("%s of another caller's run made %d Nomad reads, %d of them job lookups; want the one job lookup", route.name, nomad.calls.Load()-previousCalls, nomad.lookups.Load()-previousLookups)
+		}
+	}
+	// The submitter still reads its own run: its status and logs, and its
+	// result. Cancel is left out: this fake Nomad takes no stop.
+	for _, route := range routes[:2] {
+		if status, body := request(route.method, "/v1/executions/"+runID+route.suffix, "operator/local"); status != http.StatusOK || bytes.Contains(body, []byte("execution_not_found")) {
+			t.Fatalf("the submitter's %s after another caller's reads: status=%d body=%s", route.name, status, body)
+		}
+	}
+	if status, body := request(http.MethodGet, "/v1/executions/"+runID+"/result", "operator/local"); status != http.StatusOK || !bytes.Equal(body, committed) {
+		t.Fatalf("the submitter's result after another caller's reads: status=%d", status)
+	}
 }

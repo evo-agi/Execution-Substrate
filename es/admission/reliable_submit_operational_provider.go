@@ -23,6 +23,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"execution-substrate/es/admission/internal/grantcaller"
 	"execution-substrate/es/admission/internal/reliablesubmit"
 )
 
@@ -380,6 +381,11 @@ const (
 )
 
 func (p *operationalProvider) project(run resolvedRunProjection, name string) (operationalJob, error) {
+	// A job without a run submitter would be readable by no caller; none is
+	// sent.
+	if run.submitter.Principal() == "" {
+		return operationalJob{}, errOperationalEvidence
+	}
 	nomad := run.nomadJobProjection(nil)
 	nomad.jobID = name
 	job := buildNomadJobSpec(nomad)["Job"].(map[string]any)
@@ -446,10 +452,11 @@ func (j operationalJob) request(carrier string) ([]byte, error) {
 // within their bounds. It projects the job with a stage, a job name
 // and a correlation value of the real lengths, so it is asked before the claim
 // is stored, and a request that does not fit takes no claim and no
-// reservation.
-func (p *operationalProvider) fits(resolved resolvedExecution) bool {
+// reservation. submitter is the run submitter the job will name, the
+// delivery's bound caller, so the projected job has its real length.
+func (p *operationalProvider) fits(resolved resolvedExecution, submitter grantcaller.Caller) bool {
 	stage, name := reliablesubmit.OperationalLocatorShape()
-	job, err := p.project(newResolvedRunProjection(resolved.plan, resolved.host, executionLocator{RunID: stage, jobID: name}), name)
+	job, err := p.project(newResolvedRunProjection(resolved.plan, resolved.host, submitter, executionLocator{RunID: stage, jobID: name}), name)
 	if err != nil {
 		return false
 	}

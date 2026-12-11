@@ -308,6 +308,62 @@ These labels are intentionally different. A contract may be live today, relied o
 - Bootstrap PKI callers return `403`.
 - Authenticated callers outside the configured allowlist return `403`.
 
+**Run submitter (current contract invariant)**
+
+- Every run ES submits records its run submitter: the authenticated caller
+  of the `:submit` that created it, as its canonical SPIFFE ID. A keyed run's
+  submitter is the caller its claim is bound to.
+- `status`, `logs`, `result` and `cancel` answer only the run's submitter.
+  Any other allowed caller gets exactly the answer for a `run_id` that names
+  no run: `404 execution_not_found` with the message
+  `execution was not found`. For that caller ES reads no allocation, logs or
+  result bytes, retains nothing and sends no stop request. For `result`, ES
+  does open the run's retained folder and authenticate its record, when one
+  exists, before that answer.
+- ES keeps no run store for this. It records the submitter in the two places
+  the lifecycle routes already read. The Nomad job ES registers carries the
+  submitter's SPIFFE ID in its job meta under
+  `execution_substrate.run_submitter`. Only ES's Nomad token, and the
+  host's root-only Nomad management token, may write jobs in ES's Nomad
+  namespace, so that value is ES's own record; the workload can
+  read it, as it can the rest of its job meta (`NOMAD_META_` environment
+  variables). The retained-result record `result.commit.v2` carries the
+  SHA-256 of the submitter's SPIFFE ID under its HMAC (section 9), so
+  `result` keeps answering the submitter, and only the submitter, after
+  Nomad has removed the job.
+- `:submit` refuses, before any staging or Nomad effect, a request whose
+  context carries no authenticated caller. Through the API that cannot
+  happen.
+- A job without that meta belongs to a run that an ES from before this
+  rule submitted, before the rule took effect or during a rollback to such
+  an ES (see the bullet on rolling ES back, below). It has no recorded
+  submitter and answers `execution_not_found` to every caller, the caller
+  that submitted it included. A result with only a `result.commit.v1` record was retained by
+  such an ES and is never served: while Nomad holds a job that names the
+  caller as its submitter, that caller gets `result_unavailable` (section
+  9), and every other answer is `execution_not_found`. ES migrates, repairs
+  and deletes nothing: the operator can still read them on the host.
+- No caller may act on every run, the operator's identity included. To stop
+  another caller's run, such as a revoked caller's, the operator stops its
+  Nomad job on the host (runbook "Governed Execution ES Revoke An Artifact Or
+  Signer", step 5).
+- The term is run submitter, not run owner, so that a later rule can add a
+  run owner distinct from the submitter, for example when a proxy submits
+  for someone else. No such owner exists today: access follows the submitter
+  only.
+- Rolling ES back to a build from before this rule undoes it until ES is
+  upgraded again: the older ES answers every run to every allowed caller,
+  and it reads only `result.commit.v1` records, so a result retained under
+  `result.commit.v2` answers `result_unavailable` on it. The older ES
+  neither changes nor replaces a v2 record, so after the upgrade those
+  results answer their submitters again. What the older ES did stays after
+  the upgrade: the runs it submitted have no run submitter, and the results
+  it retained have only a `result.commit.v1` record, so they answer as the
+  bullet on a job without that meta says, to their submitter too.
+- Limits: the answers are the same, their timing is not claimed to be. A
+  name issued again to another holder would get the name's earlier runs, so
+  a revoked name is never issued again.
+
 **Response semantics**
 
 - Authorization failures are plain-text responses, not JSON lifecycle error payloads.
@@ -908,7 +964,9 @@ Grants live in ES deployment configuration at
     (step 1 of the decision below). So the Go compiler, not a test, keeps a
     value from a request, a header, the evidence, configuration or a built
     connection state from becoming a connection's caller, and keeps code
-    elsewhere from reaching the certificates it is read from. Guard tests
+    elsewhere from reaching the certificates it is read from. The same
+    caller is the run submitter of the run a `:submit` creates (section 4,
+    run submitter). Guard tests
     check what the compiler cannot see: by type, that only ES's server setup
     accepts connections through caller authentication and hands them to it,
     and only the ES API reads a caller from one; and that admission builds a
@@ -1615,6 +1673,9 @@ not change this public target contract or create a RunRef/effect permit.
 - `run_id` is required in the path.
 - ES validates `run_id` before any runtime lookup.
 - ES resolves `run_id` through an explicit internal execution-locator policy before reading Nomad.
+- Right after the job lookup, ES compares the job's run submitter with the
+  authenticated caller (section 4, run submitter). A run the caller did not
+  submit answers `execution_not_found`, before any allocation read.
 - Status is read from Nomad job and allocation state.
 
 ### Response contract
@@ -1759,7 +1820,7 @@ Current shape:
 | Missing authenticated caller | `401` | plain text |
 | Disallowed or bootstrap caller | `403` | plain text |
 | Invalid `run_id` | `400` | `invalid_run_id` |
-| Execution not found | `404` | `execution_not_found` |
+| Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |
 | Nomad unavailable or unusable runtime response | `503` | `execution_runtime_unavailable` |
 
 ### Bounded slice notes
@@ -1804,7 +1865,8 @@ Current shape:
 
 **Observed current contract**
 
-- `run_id` validation and internal execution-locator resolution follow the same rules as `status`.
+- `run_id` validation, internal execution-locator resolution and the run
+  submitter check follow the same rules as `status`.
 - ES resolves logs through the currently projected allocation.
 
 ### Response contract
@@ -1850,7 +1912,7 @@ Successful response is:
 | Missing authenticated caller | `401` | plain text |
 | Disallowed or bootstrap caller | `403` | plain text |
 | Invalid `run_id` | `400` | `invalid_run_id` |
-| Execution not found | `404` | `execution_not_found` |
+| Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |
 | Allocation or logs not ready | `409` | `logs_unavailable` |
 | Nomad unavailable or unusable runtime response | `503` | `execution_runtime_unavailable` |
 
@@ -1903,6 +1965,23 @@ Successful response is:
 **Observed current contract**
 
 - `run_id` validation and internal execution-locator resolution follow the same rules as `status` and `logs`.
+- `result` answers only the run's submitter (section 4, run submitter). ES
+  serves a retained bundle when its authenticated record names the caller
+  as submitter, without asking Nomad. Otherwise it answers as it would for a
+  `run_id` with no retained bundle: it needs the runtime, looks the job up
+  and checks the job's run submitter, so a caller that is not the submitter
+  gets `execution_not_found`, or `execution_runtime_unavailable` while Nomad
+  cannot answer, exactly as for a `run_id` that names no run. Only a caller
+  that the record or the live job shows to be the submitter ever gets
+  `result_unavailable` or `result_not_found`. A record that is invalid, or a
+  final with only a `result.commit.v1` record, therefore answers
+  `result_unavailable` only while Nomad still holds the job and the job names
+  the caller, and `execution_not_found` once Nomad has removed it. For such
+  a pair ES asks Nomad only for the job: it reads no allocation and neither
+  retains nor repairs the pair. A results root that fails its checks before
+  ES opens the run's own folder answers `result_unavailable` at once and
+  without Nomad, alike for every caller and every `run_id`, so a topology
+  failure never falls through to Nomad.
 - Retained result bundles are stored outside `execution.staging_root_dir` under `execution.results_root_dir`.
 - Retained bundles are keyed by `run_id`.
 - The only public retained-result lookup reference documented today is the `run_id` in `GET /v1/executions/{run_id}/result`.
@@ -1991,15 +2070,17 @@ fixed profile and successful static configured-root owner/mode check, with no
 root paths or key data. Its explicit container-capability-false field is not
 a substitute for ES's later behavioral qualification or live proof.
 
-The private record is `<results_root>/<run_id>/result.commit.v1`, mode `0600`,
-separate from `ownership-normalization.json`. It is at most 512 bytes and has
-exactly ten LF-terminated ASCII lines, with no extra bytes:
+The private record is `<results_root>/<run_id>/result.commit.v2`, mode `0600`,
+separate from `ownership-normalization.json`. It is at most 1024 bytes (513
+with the longest identifiers) and has exactly eleven LF-terminated ASCII lines,
+with no extra bytes:
 
 ```text
-es-retained-result-commit-v1
+es-retained-result-commit-v2
 store_id=<identifier>
 key_id=<identifier>
 run_id=run-<16 lowercase hex digits>
+submitter_sha256=<64 lowercase hex digits>
 root=<16 lowercase hex device>:<16 lowercase hex inode>:d
 run_dir=<16 lowercase hex device>:<16 lowercase hex inode>:d
 final=<16 lowercase hex device>:<16 lowercase hex inode>:f
@@ -2008,6 +2089,12 @@ sha256=<64 lowercase hex digits>
 mac=<64 lowercase hex digits>
 ```
 
+`submitter_sha256` is the SHA-256 of the run submitter's canonical SPIFFE ID
+(section 4, run submitter), taken from the job's run submitter after the
+caller was checked against it; retention happens only after that check.
+Version 1 of the record, `result.commit.v1` with first line
+`es-retained-result-commit-v1`, at most 512 bytes, had no submitter line. ES no longer reads or
+writes it: a final with only a v1 record is a final without a valid record.
 All integer fields are unsigned, fixed-width hexadecimal, most significant
 digit first. The `d`/`f` suffix is the observed directory/regular-file type.
 The HMAC covers every byte through the `sha256` line's LF, including the
@@ -2098,7 +2185,7 @@ Successful response is:
 | Missing authenticated caller | `401` | plain text |
 | Disallowed or bootstrap caller | `403` | plain text |
 | Invalid `run_id` | `400` | `invalid_run_id` |
-| Execution not found | `404` | `execution_not_found` |
+| Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |
 | Execution is not terminal or retained bundle is not ready | `409` | `result_unavailable` |
 | Execution is terminal but no retained result bundle exists | `404` | `result_not_found` |
 | Nomad unavailable or unusable runtime response while the endpoint still needs terminal lookup | `503` | `execution_runtime_unavailable` |
@@ -2125,8 +2212,9 @@ Successful response is:
 
 **Observed current contract**
 
-- `run_id` validation and internal execution-locator resolution follow the same rules as `status`.
-- ES confirms the job exists, then issues a stop request to Nomad.
+- `run_id` validation, internal execution-locator resolution and the run
+  submitter check follow the same rules as `status`.
+- ES confirms the job exists and that the caller submitted it, then issues a stop request to Nomad.
 
 ### Response contract
 
@@ -2159,7 +2247,7 @@ Successful response is `200` JSON with these fields:
 | Missing authenticated caller | `401` | plain text |
 | Disallowed or bootstrap caller | `403` | plain text |
 | Invalid `run_id` | `400` | `invalid_run_id` |
-| Execution not found | `404` | `execution_not_found` |
+| Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |
 | Nomad unavailable or unusable runtime response | `503` | `execution_runtime_unavailable` |
 
 ### Explicit non-effects
@@ -2184,6 +2272,8 @@ Successful response is `200` JSON with these fields:
 - ES owns one explicit internal execution-locator policy for lifecycle lookup.
 - The current locator resolves scheduler lookup as `nomad_job_id = exec-<run_id>`.
 - Status, logs, and cancel all depend on this derivation today.
+- The run submitter check (section 4) reads the job this lookup names; ES keeps
+  no other record of who submitted a run while it runs.
 - Status responses expose `lifecycle_projection.revision` instead of exposing that internal scheduler lookup target.
 
 **Current contract invariant**
@@ -2239,7 +2329,7 @@ Successful response is `200` JSON with these fields:
 | Signed `network_access=true` without a workload grant that names an egress lane | `:prepare`, `:submit` | `403` | JSON | `network_access_not_granted` |
 | Aggregate artifact evidence not registered for admission | `:prepare`, `:submit` | `404` | JSON | `artifact_evidence_not_found` |
 | Invalid `run_id` | `status`, `logs`, `result`, `cancel` | `400` | JSON | `invalid_run_id` |
-| Execution not found | `status`, `logs`, `result`, `cancel` | `404` | JSON | `execution_not_found` |
+| Execution not found, or the caller is not the run's submitter | `status`, `logs`, `result`, `cancel` | `404` | JSON | `execution_not_found` |
 | Logs not ready | `logs` | `409` | JSON | `logs_unavailable` |
 | Result not ready | `result` | `409` | JSON | `result_unavailable` |
 | Terminal execution has no retained result bundle | `result` | `404` | JSON | `result_not_found` |
@@ -2247,7 +2337,7 @@ Successful response is `200` JSON with these fields:
 | Nomad unavailable or malformed runtime response | `status`, `logs`, `result` when it still needs terminal lookup, `cancel`, and submit runtime path | `503` | JSON | `execution_runtime_unavailable` or `submission_failed` depending on operation |
 | Workload failure reflected in status | `status` | `200` | JSON | failure is expressed in Nomad-derived fields, not a separate HTTP error |
 
-`execution_not_found` is a lifecycle observation absence on the current Nomad-backed lookup for the supplied `run_id`. It is not a producer declaration incompatibility and not, by itself, a submit-readiness or substrate-health result.
+`execution_not_found` is a lifecycle observation absence on the current Nomad-backed lookup for the supplied `run_id`, or the same answer to a caller that is not the run's submitter (section 4, run submitter). It is not a producer declaration incompatibility and not, by itself, a submit-readiness or substrate-health result.
 
 ## 14. Runtime identity and lifecycle edge
 

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -29,14 +30,15 @@ func syntheticResultAuthenticator() *retainedResultAuthenticator {
 func TestRetainedResultAuthRecordRejectsNoncanonicalAndUnauthenticatedBytes(t *testing.T) {
 	auth := syntheticResultAuthenticator()
 	record := retainedResultRecord{
-		storeID: "test_store",
-		keyID:   "test_key",
-		runID:   "run-0123456789abcdef",
-		root:    custodyIdentity{Device: 1, Inode: 2, Mode: unix.S_IFDIR},
-		run:     custodyIdentity{Device: 1, Inode: 3, Mode: unix.S_IFDIR},
-		final:   custodyIdentity{Device: 1, Inode: 4, Mode: unix.S_IFREG},
-		length:  17,
-		digest:  sha256.Sum256([]byte("synthetic payload")),
+		storeID:   "test_store",
+		keyID:     "test_key",
+		runID:     "run-0123456789abcdef",
+		submitter: sha256.Sum256([]byte(testGrantCaller)),
+		root:      custodyIdentity{Device: 1, Inode: 2, Mode: unix.S_IFDIR},
+		run:       custodyIdentity{Device: 1, Inode: 3, Mode: unix.S_IFDIR},
+		final:     custodyIdentity{Device: 1, Inode: 4, Mode: unix.S_IFREG},
+		length:    17,
+		digest:    sha256.Sum256([]byte("synthetic payload")),
 	}
 	encoded := auth.encodeRecord(record)
 	if len(encoded) > retainedResultRecordMaxBytes {
@@ -53,7 +55,8 @@ func TestRetainedResultAuthRecordRejectsNoncanonicalAndUnauthenticatedBytes(t *t
 		{"truncated", encoded[:len(encoded)-1]},
 		{"trailing", append(bytes.Clone(encoded), '\n')},
 		{"forged", bytes.Replace(bytes.Clone(encoded), []byte("length=0000000000000011"), []byte("length=0000000000000012"), 1)},
-		{"unknown version", bytes.Replace(bytes.Clone(encoded), []byte("commit-v1"), []byte("commit-v2"), 1)},
+		{"forged submitter", bytes.Replace(bytes.Clone(encoded), []byte(hex.EncodeToString(record.submitter[:])), []byte(hex.EncodeToString(testRunSubmitterDigestOf(testOtherCaller))), 1)},
+		{"unknown version", bytes.Replace(bytes.Clone(encoded), []byte("commit-v2"), []byte("commit-v3"), 1)},
 		{"oversized", bytes.Repeat([]byte{'x'}, retainedResultRecordMaxBytes+1)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -72,9 +75,14 @@ func TestRetainedResultAuthRecordRejectsNoncanonicalAndUnauthenticatedBytes(t *t
 		name    string
 		payload []byte
 	}{
-		{"signed unknown version", bytes.Replace(bytes.Clone(signedPayload), []byte("commit-v1"), []byte("commit-v2"), 1)},
+		{"signed unknown version", bytes.Replace(bytes.Clone(signedPayload), []byte("commit-v2"), []byte("commit-v3"), 1)},
 		{"signed uppercase digest", bytes.Replace(bytes.Clone(signedPayload), []byte("sha256="+hex.EncodeToString(record.digest[:])), []byte("sha256=A"+hex.EncodeToString(record.digest[:])[1:]), 1)},
 		{"signed duplicate field", append(bytes.Clone(signedPayload), []byte("length=0000000000000011\n")...)},
+		{"signed uppercase submitter", bytes.Replace(bytes.Clone(signedPayload), []byte("submitter_sha256="+hex.EncodeToString(record.submitter[:])), []byte("submitter_sha256="+strings.ToUpper(hex.EncodeToString(record.submitter[:]))), 1)},
+		{"signed short submitter", bytes.Replace(bytes.Clone(signedPayload), []byte("submitter_sha256="+hex.EncodeToString(record.submitter[:])), []byte("submitter_sha256="+hex.EncodeToString(record.submitter[:31])), 1)},
+		{"signed without the submitter line", bytes.Replace(bytes.Clone(signedPayload), []byte("submitter_sha256="+hex.EncodeToString(record.submitter[:])+"\n"), nil, 1)},
+		{"signed submitter after root", bytes.Replace(bytes.Replace(bytes.Clone(signedPayload), []byte("submitter_sha256="+hex.EncodeToString(record.submitter[:])+"\n"), nil, 1), []byte("run_dir="), []byte("submitter_sha256="+hex.EncodeToString(record.submitter[:])+"\nrun_dir="), 1)},
+		{"signed owner line", bytes.Replace(bytes.Clone(signedPayload), []byte("submitter_sha256="), []byte("owner_sha256="), 1)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			mac := hmac.New(sha256.New, auth.key[:])
@@ -320,9 +328,22 @@ func TestRetainedResultAuthPublicReaderRejectsIncompleteAndAlteredPairs(t *testi
 			service, locator, _ := newResultTestService(t)
 			writeRetainedResultBundleBytes(t, service, locator, []byte("synthetic committed bytes"))
 			test.mutate(t, service, locator)
-			bundle, err := service.Result(context.Background(), locator.RunID)
+			// Only the run's submitter, shown by the live job, learns that
+			// the pair is invalid; ES looks the job up and asks Nomad
+			// nothing else, so it neither retains nor repairs the pair.
+			var lookups atomic.Int32
+			service.nomadClient = submitterJobNomad(t, testGrantCaller, &lookups)
+			bundle, err := service.Result(testCallerContext(), locator.RunID)
 			if err == nil || err.Status != http.StatusConflict || err.Code != codeResultUnavailable || len(bundle.Payload) != 0 {
 				t.Fatalf("incomplete or altered pair was served: bundle=%q err=%+v", bundle.Payload, err)
+			}
+			if got := lookups.Load(); got != 1 {
+				t.Fatalf("the submitter's read looked the job up %d times, want 1", got)
+			}
+			// Any other caller gets the answer for a run that does not exist.
+			bundle, err = service.Result(callerContext(context.Background(), testOtherCaller), locator.RunID)
+			if !reflect.DeepEqual(err, executionNotFoundError()) || len(bundle.Payload) != 0 {
+				t.Fatalf("another caller's read of an invalid pair: bundle=%q err=%+v, want execution_not_found", bundle.Payload, err)
 			}
 		})
 	}
@@ -371,7 +392,8 @@ func TestRetainedResultReviewHeldFileRejectsLateMetadataChange(t *testing.T) {
 			if err == nil || ok || len(payload) != 0 {
 				t.Fatalf("late metadata change passed held read: ok=%t payload=%q err=%v", ok, payload, err)
 			}
-			bundle, publicErr := service.Result(context.Background(), locator.RunID)
+			withSubmitterJob(t, service)
+			bundle, publicErr := service.Result(testCallerContext(), locator.RunID)
 			if publicErr == nil || publicErr.Status != http.StatusConflict || publicErr.Code != codeResultUnavailable || len(bundle.Payload) != 0 {
 				t.Fatalf("late metadata change was publicly served: bundle=%q err=%+v", bundle.Payload, publicErr)
 			}
@@ -399,12 +421,12 @@ func TestRetainedResultAuthReaderNeedsVerifierEvenForExistingPair(t *testing.T) 
 	var restarted Service
 	reflect.ValueOf(&restarted).Elem().Set(reflect.ValueOf(service).Elem())
 	restarted.resultAuth = syntheticResultAuthenticator()
-	bundle, err := restarted.Result(context.Background(), locator.RunID)
+	bundle, err := restarted.Result(testCallerContext(), locator.RunID)
 	if err != nil || string(bundle.Payload) != "synthetic committed bytes" {
 		t.Fatalf("same-key restart could not read pair: bundle=%q err=%+v", bundle.Payload, err)
 	}
 	restarted.resultAuth = nil
-	bundle, err = restarted.Result(context.Background(), locator.RunID)
+	bundle, err = restarted.Result(testCallerContext(), locator.RunID)
 	if err == nil || err.Status != http.StatusConflict || len(bundle.Payload) != 0 {
 		t.Fatalf("missing verifier served pair: bundle=%q err=%+v", bundle.Payload, err)
 	}
@@ -422,7 +444,8 @@ func TestRetainedResultAuthCrossRunRecordIsUnavailable(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(service.retainedResultRunDir(second), retainedResultRecordFileName), firstRecord, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	bundle, resultErr := service.Result(context.Background(), second.RunID)
+	withSubmitterJob(t, service)
+	bundle, resultErr := service.Result(testCallerContext(), second.RunID)
 	if resultErr == nil || resultErr.Status != http.StatusConflict || len(bundle.Payload) != 0 {
 		t.Fatalf("cross-run record replay was served: bundle=%q err=%+v", bundle.Payload, resultErr)
 	}
@@ -437,20 +460,21 @@ func TestRetainedResultAuthPreexistingUnmarkedFinalIsNeverAdopted(t *testing.T) 
 	if err := custody.close(); err != nil {
 		t.Fatal(err)
 	}
-	if retained, err := service.retainTerminalResult(locator); err != nil || !retained {
+	if retained, err := service.retainTerminalResult(locator, testRunSubmitter); err != nil || !retained {
 		t.Fatalf("first retention: %t %v", retained, err)
 	}
 	recordPath := filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName)
 	if err := os.Remove(recordPath); err != nil {
 		t.Fatal(err)
 	}
-	if retained, err := service.retainTerminalResult(locator); err == nil || retained {
+	if retained, err := service.retainTerminalResult(locator, testRunSubmitter); err == nil || retained {
 		t.Fatalf("pre-existing unmarked final was adopted: retained=%t err=%v", retained, err)
 	}
 	if _, err := os.Lstat(recordPath); !os.IsNotExist(err) {
 		t.Fatalf("unmarked final gained record: %v", err)
 	}
-	bundle, resultErr := service.Result(context.Background(), locator.RunID)
+	withSubmitterJob(t, service)
+	bundle, resultErr := service.Result(testCallerContext(), locator.RunID)
 	if resultErr == nil || resultErr.Status != http.StatusConflict || len(bundle.Payload) != 0 {
 		t.Fatalf("unmarked final was served: bundle=%q err=%+v", bundle.Payload, resultErr)
 	}

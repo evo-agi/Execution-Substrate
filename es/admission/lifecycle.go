@@ -84,6 +84,10 @@ func (s *Service) Status(ctx context.Context, runID string) (ExecutionStatusResu
 	if err != nil {
 		return ExecutionStatusResult{}, err
 	}
+	if err := runSubmitterError(ctx, job); err != nil {
+		return ExecutionStatusResult{}, err
+	}
+	submitter := runSubmitterFrom(ctx)
 
 	result := ExecutionStatusResult{
 		Success:             true,
@@ -103,7 +107,7 @@ func (s *Service) Status(ctx context.Context, runID string) (ExecutionStatusResu
 		result.Terminal = strings.TrimSpace(job.Status) == "dead"
 		if result.Terminal {
 			result.Status = executionLifecycleStatusTerminal
-			if _, retainErr := s.retainTerminalResult(locator); retainErr != nil {
+			if _, retainErr := s.retainTerminalResult(locator, submitter); retainErr != nil {
 				log.Printf("es result retention failed run_id=%s", locator.RunID)
 			}
 		}
@@ -120,7 +124,7 @@ func (s *Service) Status(ctx context.Context, runID string) (ExecutionStatusResu
 	if !ok {
 		if result.Terminal {
 			result.Status = executionLifecycleStatusTerminal
-			s.maybeRetainTerminalResult(locator, allocation)
+			s.maybeRetainTerminalResult(locator, submitter, allocation)
 		}
 		result.OutcomeEvidence = statusOutcomeEvidence(observation, result.LifecycleProjection, result.Terminal)
 		return result, nil
@@ -136,7 +140,7 @@ func (s *Service) Status(ctx context.Context, runID string) (ExecutionStatusResu
 		result.ExitCode = &exitCode
 	}
 	if result.Terminal {
-		s.maybeRetainTerminalResult(locator, allocation)
+		s.maybeRetainTerminalResult(locator, submitter, allocation)
 	}
 	result.OutcomeEvidence = statusOutcomeEvidence(observation, result.LifecycleProjection, result.Terminal)
 
@@ -178,9 +182,14 @@ func (s *Service) Logs(ctx context.Context, runID string) (ExecutionLogsResult, 
 		return ExecutionLogsResult{}, err
 	}
 
-	if _, err := s.nomadClient.fetchJob(ctx, locator.JobID()); err != nil {
+	job, err := s.nomadClient.fetchJob(ctx, locator.JobID())
+	if err != nil {
 		return ExecutionLogsResult{}, err
 	}
+	if err := runSubmitterError(ctx, job); err != nil {
+		return ExecutionLogsResult{}, err
+	}
+	submitter := runSubmitterFrom(ctx)
 
 	allocation, err := s.nomadClient.fetchProjectedAllocation(ctx, locator.JobID())
 	if err != nil {
@@ -218,7 +227,7 @@ func (s *Service) Logs(ctx context.Context, runID string) (ExecutionLogsResult, 
 	}
 	terminalObserved := allocationTerminal(allocation)
 	if terminalObserved {
-		s.maybeRetainTerminalResult(locator, allocation)
+		s.maybeRetainTerminalResult(locator, submitter, allocation)
 	}
 	return ExecutionLogsResult{
 		OutcomeEvidence: logsOutcomeEvidence(terminalObserved),
@@ -235,7 +244,11 @@ func (s *Service) Cancel(ctx context.Context, runID string) (ExecutionCancelResu
 		return ExecutionCancelResult{}, err
 	}
 
-	if _, err := s.nomadClient.fetchJob(ctx, locator.JobID()); err != nil {
+	job, err := s.nomadClient.fetchJob(ctx, locator.JobID())
+	if err != nil {
+		return ExecutionCancelResult{}, err
+	}
+	if err := runSubmitterError(ctx, job); err != nil {
 		return ExecutionCancelResult{}, err
 	}
 
@@ -282,11 +295,7 @@ func (c *nomadClient) fetchJob(ctx context.Context, jobID string) (nomadJobSumma
 		}
 		return payload, nil
 	case http.StatusNotFound:
-		return nomadJobSummary{}, &Error{
-			Status:  http.StatusNotFound,
-			Code:    codeExecutionNotFound,
-			Message: "execution was not found",
-		}
+		return nomadJobSummary{}, executionNotFoundError()
 	default:
 		return nomadJobSummary{}, nomadUnavailableError(fmt.Sprintf("execution runtime returned status %d", response.StatusCode))
 	}
@@ -408,11 +417,7 @@ func (c *nomadClient) stopJob(ctx context.Context, jobID string) *Error {
 	case http.StatusOK:
 		return nil
 	case http.StatusNotFound:
-		return &Error{
-			Status:  http.StatusNotFound,
-			Code:    codeExecutionNotFound,
-			Message: "execution was not found",
-		}
+		return executionNotFoundError()
 	default:
 		return nomadUnavailableError(fmt.Sprintf("execution cancel returned status %d", response.StatusCode))
 	}

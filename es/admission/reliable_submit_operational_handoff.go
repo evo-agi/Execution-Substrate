@@ -12,6 +12,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"execution-substrate/es/admission/internal/admissionstate"
+	"execution-substrate/es/admission/internal/grantcaller"
 	"execution-substrate/es/admission/internal/reliablesubmit"
 )
 
@@ -236,7 +237,7 @@ func (s *Service) operatePrivateHandoff(ctx context.Context, d *operationalDomai
 	// The job is first projected for real after the run is assigned. A request
 	// whose job could not be sent then would hold its claim slot and its
 	// reservation for good, so it is refused here, before anything is stored.
-	if !d.provider.fits(original.resolved) {
+	if !d.provider.fits(original.resolved, grantcaller.From(ctx)) {
 		return operationalFailure(reliablesubmit.OperationalMalformed)
 	}
 	view, ok := s.currentOperationalAdmission(d.realm)
@@ -369,7 +370,7 @@ func (s *Service) advanceOperational(ctx context.Context, d *operationalDomain, 
 	if !ok {
 		return out
 	}
-	run := newResolvedRunProjection(original.resolved.plan, original.resolved.host, executionLocator{RunID: runID, jobID: jobID})
+	run := newResolvedRunProjection(original.resolved.plan, original.resolved.host, grantcaller.From(ctx), executionLocator{RunID: runID, jobID: jobID})
 	job, err := d.provider.project(run, jobID)
 	if err != nil {
 		return out.withhold(reliablesubmit.OperationalIntegrity)

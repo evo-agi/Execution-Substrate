@@ -353,14 +353,14 @@ func retainTestResultLikeTerminalRun(t *testing.T, staging string, results strin
 			t.Fatalf("workload stand-in: %v", err)
 		}
 	}
-	retained, err := service.retainTerminalResult(locator)
+	retained, err := service.retainTerminalResult(locator, testRunSubmitter)
 	if err != nil {
 		return fmt.Errorf("retain terminal result: %w", err)
 	}
 	if !retained {
 		return errors.New("retain terminal result: nothing was retained")
 	}
-	bundle, ok, resultErr := service.readRetainedResultBundle(locator)
+	bundle, ok, resultErr := service.readRetainedResultBundle(locator, testRunSubmitter)
 	if resultErr != nil {
 		return fmt.Errorf("read retained result: status=%d message=%q", resultErr.Status, resultErr.Message)
 	}
