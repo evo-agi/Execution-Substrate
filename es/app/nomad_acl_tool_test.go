@@ -298,6 +298,10 @@ func TestNomadACLToolAsksNomadWhichGrantsCanSubmit(t *testing.T) {
 		if readNomadTokenFile(t, held.file) == secret {
 			t.Fatalf("provision kept the %s token with a role", held.name)
 		}
+		// As for the wider ES token above: only a 403 shows Nomad deleted it.
+		if status, body := nomadRawRequest(t, http.MethodGet, harness.addr+"/v1/acl/token/self", secret, nil); status != http.StatusForbidden {
+			t.Fatalf("Nomad did not refuse the replaced %s token with a role: HTTP %d %s", held.name, status, body)
+		}
 		if output, err := check(); err != nil {
 			t.Fatalf("check failed after provision replaced the %s token: %v output=%s", held.name, err, output)
 		}
