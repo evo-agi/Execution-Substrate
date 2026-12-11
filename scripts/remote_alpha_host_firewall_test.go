@@ -932,6 +932,11 @@ printf '%%b' "$FAKE_IP_ROUTE"
 // of running it inside a container, and the fake docker names a PID that no
 // process has (above pid_max), so the plan reads no container resolv.conf.
 func TestRemoteAlphaHostFirewallProbeAimsAtTheBoxLANAddress(t *testing.T) {
+	bash4 := exec.Command("/bin/bash", "-c", "declare -A counts=()")
+	bash4.Dir = t.TempDir()
+	if err := bash4.Run(); err != nil {
+		t.Skip("this /bin/bash has no associative arrays, which --probe uses; the box's bash has them")
+	}
 	fakeBin := t.TempDir()
 	state := t.TempDir()
 	calls := filepath.Join(state, "calls")

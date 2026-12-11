@@ -161,7 +161,9 @@ func TestRemoteAlphaResetDisposableVaultFindsTheCheckerInTheOperatorsHome(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeExecutable(t, fakeBin, "find", "#!/bin/sh\necho \"find $1\" >>\""+findCalls+"\"\nexec \""+realFind+"\" \"$@\"\n")
+	// The fake find records every search and runs the real one only inside
+	// the test folder, so a search of / shows up as a call, not a disk walk.
+	writeExecutable(t, fakeBin, "find", "#!/bin/sh\necho \"find $1\" >>\""+findCalls+"\"\ncase \"$1\" in \""+root+"\"/*) exec \""+realFind+"\" \"$@\" ;; esac\nexit 0\n")
 	checker := func(home, relative string) string {
 		path := filepath.Join(home, relative)
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
