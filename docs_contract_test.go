@@ -1432,7 +1432,7 @@ func findMarkdownGoVersions(content string) []markdownGoVersionMention {
 }
 
 func TestFindMarkdownGoVersionsFindsEachForm(t *testing.T) {
-	for _, text := range []string{"go1.26.5", "Go 1.26.5", "go 1.26.5", "golang:1.26.5", "GO1.26.5", "Go 1.26", "`go1.26.5`", "(Go 1.26.5)", "go1.26.5-alpine", "Go\n1.26.5", "go\t1.26.5", "Go\n  1.26.5", "go\n\t1.26.5", "Go  1.26.5", "Go\n                1.26.5", "Go\n\n1.26.5", "Go\n> 1.26.5", "go\n>> 1.26.5", "| Go | 1.26.5 |", "Go\n   1.26.5", "go\n  > > 1.26.5", "Go\r\n1.26.5"} {
+	for _, text := range []string{"go1.26.5", "Go 1.26.5", "go 1.26.5", "golang:1.26.5", "GO1.26.5", "Go 1.26", "`go1.26.5`", "(Go 1.26.5)", "go1.26.5-alpine", "Go\n1.26.5", "go\t1.26.5", "Go\n  1.26.5", "go\n\t1.26.5", "Go  1.26.5", "Go\n                1.26.5", "Go\n\n1.26.5", "Go\n> 1.26.5", "go\n>> 1.26.5", "| Go | 1.26.5 |", "Go\n   1.26.5", "go\n  > > 1.26.5", "Go\r\n1.26.5", "| Go |\n| 1.26.5 |", "Go::\n1.26.5", "| Go | | 1.26.5 |"} {
 		mentions := findMarkdownGoVersions("before " + text + " after")
 		if len(mentions) != 1 || !strings.HasPrefix(mentions[0].version, "1.26") {
 			t.Errorf("findMarkdownGoVersions(%q) = %+v, want one mention of 1.26", text, mentions)
