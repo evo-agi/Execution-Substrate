@@ -376,7 +376,7 @@ func TestNomadHarnessBuildsNoOtherConnectionPool(t *testing.T) {
 				httpName = spec.Name.Name
 			}
 			if httpName == "." || httpName == "_" {
-				found = append(found, fset.Position(spec.Pos()).String()+": net/http imported as "+httpName)
+				found = append(found, fset.PositionFor(spec.Pos(), false).String()+": net/http imported as "+httpName)
 			}
 		}
 		for _, decl := range file.Decls {
@@ -412,12 +412,12 @@ func TestNomadHarnessBuildsNoOtherConnectionPool(t *testing.T) {
 						return true
 					}
 					if functions, ok := allowed[name]; ok && !slices.Contains(functions, fn.Name.Name) {
-						found = append(found, fmt.Sprintf("%s: %s in %s", fset.Position(value.Pos()), name, fn.Name.Name))
+						found = append(found, fmt.Sprintf("%s: %s in %s", fset.PositionFor(value.Pos(), false), name, fn.Name.Name))
 					}
 				case *ast.CompositeLit:
 					if selector, ok := value.Type.(*ast.SelectorExpr); ok && harnessMethod && selector.Sel.Name == "Transport" {
 						if pkg, ok := selector.X.(*ast.Ident); ok && httpName != "" && pkg.Name == httpName {
-							found = append(found, fmt.Sprintf("%s: http.Transport literal in nomadHarness method %s", fset.Position(value.Pos()), fn.Name.Name))
+							found = append(found, fmt.Sprintf("%s: http.Transport literal in nomadHarness method %s", fset.PositionFor(value.Pos(), false), fn.Name.Name))
 						}
 					}
 				}
