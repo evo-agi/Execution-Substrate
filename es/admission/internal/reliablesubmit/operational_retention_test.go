@@ -234,7 +234,9 @@ func TestOperationalRefusalRecord(t *testing.T) {
 
 // The refusal record answers a POST already sent: like acceptance it is not
 // an admission cut, and a retired key still records it.
-func TestOperationalRefusalRecordIsNotAnAdmissionCut(t *testing.T) {
+// Neither the refusal record nor expiry sends anything, so both apply with
+// the domain withdrawn or its keys retired.
+func TestOperationalRefusalRecordAndExpiryAreNotAdmissionCuts(t *testing.T) {
 	ctx := context.Background()
 	for _, state := range []string{"Withdrawn", "RetiredKeys"} {
 		t.Run(state, func(t *testing.T) {
@@ -262,6 +264,10 @@ func TestOperationalRefusalRecordIsNotAnAdmissionCut(t *testing.T) {
 				}
 			}) != OperationalCurrent {
 				t.Fatal("borrow")
+			}
+			if count, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8); count != 1 ||
+				check.Disposition() != OperationalApplied || f.revision() != 7 {
+				t.Fatalf("expiry with the domain %s: count=%d disposition=%d reason=%d", state, count, check.Disposition(), check.Reason())
 			}
 		})
 	}
