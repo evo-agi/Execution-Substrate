@@ -4245,7 +4245,7 @@ func TestOperationalGuardImportInventoryIsExact(t *testing.T) {
 		// configuration to refuse keys encoding/json would match only by
 		// letter case. It reads types only and holds no reflect.Value.
 		"es/config/exact_keys.go":             "reflect sha256:6d78e77d67933646d1f140410506decab47af1355d1793b564a9183153e32aba",
-		"es/runtimehelper/privilege_linux.go": "unsafe sha256:e7c05914ec8734e71d23147c99ed7a3c330110130f470a252c3835806e9f8c60",
+		"es/runtimehelper/privilege_linux.go": "unsafe sha256:4141c74e9883c94cde5c1fe63106112ea1d8dbc5ca0827f2a8aad37d3e9e69b5",
 	}
 	got, err := operationalGuardImportPins(sources)
 	if err != nil {

@@ -933,6 +933,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"`go mod download`, `go mod verify`, `go build ./...`, `go vet ./...`, and the tests of every package of the module",
 		"One more step runs `GOOS=darwin GOARCH=arm64 go vet ./...`",
 		"It type-checks the files that build only on macOS and runs no test",
+		"Another step fails when `gofmt -l .` names a file or exits with an error, so every Go file of the repository, whatever its build constraints, has to be as `gofmt` of that Go version writes it",
 		"Before the tests, the workflow installs Nomad 2.1.1, Vault 2.2.2 and SPIRE 1.14.4 from release downloads that it checks against reviewed SHA-256 values, and pulls the container images that the tests run by reviewed digest",
 		"It reads the SPIRE value from `scripts/internal/spire_release.sha256`, the pin file that `scripts/72_supported_local_setup.sh` and `scripts/73_supported_local_proof.sh` check SPIRE against, so CI and those scripts accept the same SPIRE file",
 		"So the `es/app` integration tests that start a Nomad agent with the Docker driver, and the supported-local setup test that runs Vault and SPIRE, run on that runner",
@@ -970,8 +971,10 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"When a listed test panics, the package runs again without it",
 		"They fail the run when a run stops and no listed test reported a failure as it stopped: a test that is not listed, or the time limit of `go test`, stopped it",
 		"They also fail the run when the run of an entry for a subtest starts another test under the path of that entry",
-		"Every `go test` of the gate that runs tests gives each test binary a time limit of 40 minutes instead of the default of 10 of `go test`",
-		"A test binary that runs longer panics with the stacks of its goroutines inside the shard job's own limit of 90 minutes, so the log shows where it hung",
+		"Every `go test` of the gate that runs tests gives each test binary a time limit of 60 minutes instead of the default of 10 of `go test`",
+		"the slowest package, `execution-substrate/scripts`, took up to 1597 seconds, about 27 minutes, in its run on macOS with nothing skipped in the runs of 2026-12-11 after the gate began to run in shards (run 48761307418), and once went past an earlier limit of 20 minutes",
+		"A test binary that runs longer panics with the stacks of its goroutines inside the shard job's own limit of 120 minutes, so the log shows where it hung",
+		"After every `go test` that runs tests, the gate names the five slowest top-level tests of each package with the seconds that `go test` reported for them, and it warns on the page of the run when a test binary ran for more than half of its time limit; the warning does not fail the run",
 		"`.github/ci/go_test_gate_selftest.py` checks these behaviors on every run, in the job beside the shards",
 		"It also holds the workflow file by its SHA-256, so every edit of the workflow has to change that value in the same change",
 		"A green run is validation evidence for the committed tree on that runner image",
@@ -983,9 +986,10 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"A second workflow, `.github/workflows/go-macos.yml`, runs on the same events on a GitHub-hosted `macos-26` runner",
 		"a change that breaks them only on macOS passes the Linux run",
 		"The runner runs the same major version of macOS as the operator's Mac, so the tests meet the tools that this version of macOS ships, such as `/bin/bash`, `stat`, `chmod` and `/usr/bin/openssl`",
-		"runs the self-check in one job, and the units of the gate for the packages that `./scripts/...` names in the shards of `.github/ci/gate-shards-macos.txt`, with a list of its own: `.github/ci/environment-only-tests-macos.txt`, under the same rules",
+		"runs the units of the gate for the packages that `./scripts/...` names in the shards of `.github/ci/gate-shards-macos.txt`, with a list of its own: `.github/ci/environment-only-tests-macos.txt`, under the same rules",
+		"The self-check runs in the job of the shard `scripts-gate`, after its units, so that a run of the workflow takes three macOS runners and not four: GitHub runs only a few macOS jobs of an account at a time",
 		"`go_test_gate.py` takes that package pattern as an optional third argument; without it the gate covers every package of the module",
-		"Each macOS shard job has a limit of 90 minutes, so a test binary that hangs there also reaches the gate's limit of 40 minutes inside the job",
+		"Each macOS shard job has a limit of 120 minutes, so a test binary that hangs there also reaches the gate's limit of 60 minutes inside the job",
 		"The job `test on macOS`, the check that the branch rules require, checks the records of those shards in the same way; it runs on `ubuntu-24.04`, because it runs no test and no `go` command",
 		"The self-check holds that workflow file by its SHA-256 as well",
 		"A green macOS run is validation evidence that the tests of those packages that its list does not name pass on that runner image",
@@ -994,13 +998,17 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	assertContainsNone(t, "Go baseline stale CI denial", baselineDoc,
 		"no CI system introduced",
 		"skips exactly those entries",
+		"a time limit of 40 minutes",
+		"own limit of 90 minutes",
+		"takes up to 19 minutes on the current tree",
+		"runs the self-check in one job",
 	)
 	ciWorkflow := mustRead(t, ".github/workflows/go.yml")
 	assertContainsAll(t, "Go CI workflow matches the documented baseline", ciWorkflow,
 		"\n  pull_request:\n",
 		"\n  push:\n    branches:\n      - trunk_dev\n",
 		"runs-on: ubuntu-24.04",
-		"timeout-minutes: 90\n",
+		"timeout-minutes: 120\n",
 		"GOTOOLCHAIN: local",
 		"GOFLAGS: -mod=readonly",
 		"go-version-file: go.mod",
@@ -1017,6 +1025,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"run: go build ./...",
 		"run: go vet ./...",
 		"run: GOOS=darwin GOARCH=arm64 go vet ./...",
+		"- name: Check formatting\n        run: |\n          set -euo pipefail\n          unformatted=\"$(gofmt -l .)\"\n",
 		"run: python3 -I -B .github/ci/go_test_gate_selftest.py",
 		"GATE_SHARDS: .github/ci/gate-shards.txt",
 		"run: python3 -I -B .github/ci/go_test_gate.py shard \"$ENVIRONMENT_ONLY_TESTS\" ./... \"$GATE_SHARDS\" \"$GATE_SHARD\" \"$RUNNER_TEMP/gate-record\"",
@@ -1028,7 +1037,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"\n  pull_request:\n",
 		"\n  push:\n    branches:\n      - trunk_dev\n",
 		"runs-on: macos-26",
-		"timeout-minutes: 90\n",
+		"timeout-minutes: 120\n",
 		"GOTOOLCHAIN: local",
 		"GOFLAGS: -mod=readonly",
 		"go-version-file: go.mod",
@@ -1040,9 +1049,26 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"run: python3 -I -B .github/ci/go_test_gate_selftest.py",
 		"GATE_SHARDS: .github/ci/gate-shards-macos.txt",
 		"run: python3 -I -B .github/ci/go_test_gate.py shard \"$ENVIRONMENT_ONLY_TESTS\" \"$TESTED_PACKAGES\" \"$GATE_SHARDS\" \"$GATE_SHARD\" \"$RUNNER_TEMP/gate-record\"",
+		// A leading newline holds the indentation, so the same text under a
+		// step, or at another level, does not match.
+		"\n      GATE_SHARD: scripts-gate\n",
+		"\n        shard: [scripts-observed, rest]\n",
 		"\n  test:\n    name: test on macOS\n    needs: [check, shard]\n    if: always()\n    runs-on: ubuntu-24.04\n",
 		"run: python3 -I -B .github/ci/go_test_gate.py combine \"$ENVIRONMENT_ONLY_TESTS\" \"$TESTED_PACKAGES\" \"$GATE_SHARDS\" \"$RUNNER_TEMP/gate-records\"",
 	)
+	// Each job that runs units of the gate has a limit of 120 minutes: the
+	// shard jobs of both workflows and the macOS job that runs the shard
+	// scripts-gate. Every other job has a shorter limit of its own. The
+	// limit is a key of the job itself, indented by four spaces: under a
+	// step it limits only that step, and the job gets GitHub's default.
+	for _, workflow := range []struct {
+		name, text string
+		jobs       int
+	}{{".github/workflows/go.yml", ciWorkflow, 1}, {".github/workflows/go-macos.yml", macOSWorkflow, 2}} {
+		if got := strings.Count(workflow.text, "\n    timeout-minutes: 120\n"); got != workflow.jobs {
+			t.Fatalf("%s has %d jobs with a limit of 120 minutes, want %d: each job that runs units of the gate needs room for the gate's limit of 60 minutes", workflow.name, got, workflow.jobs)
+		}
+	}
 	// The SPIRE release files that CI and the supported-local scripts accept.
 	// Each line is the line of the release's own checksum file, checked by
 	// downloading the file and hashing it. A change of a pin, or a new version
@@ -1074,8 +1100,10 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	// The time limit of each test binary that the gate starts, which the
 	// baseline doc states.
 	assertContainsAll(t, "Go CI gate test binary time limit", mustRead(t, ".github/ci/go_test_gate.py"),
-		"\nTIME_LIMIT = \"40m\"\n",
+		"\nTIME_LIMIT = \"60m\"\n",
 		"command = [\"go\", \"test\", \"-json\", \"-timeout=\" + TIME_LIMIT] + arguments\n",
+		"\nSLOWEST_SHOWN = 5\n",
+		"\nWARN_AFTER_SECONDS = TIME_LIMIT_SECONDS // 2\n",
 	)
 	for _, path := range []string{
 		".github/ci/environment-only-tests.txt",
