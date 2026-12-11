@@ -634,7 +634,7 @@ require_safe_workload_auth_checker() {
   [[ -n "${checker}" ]] || die "--post-unseal-check: this helper is not in an ES checkout; pass --workload-auth-checker <checkout>/scripts/remote_alpha_vault_workload_auth_check.sh"
   [[ -e "${checker}" ]] || die "--post-unseal-check: no workload-auth checker at ${checker}; pass --workload-auth-checker <checkout>/scripts/remote_alpha_vault_workload_auth_check.sh"
   if ! problems="$(workload_auth_checker_problems "${checker}")"; then
-    die "--post-unseal-check: refusing to run ${checker} with sudo, someone other than root and $(id -un) can change it ($(printf '%s' "${problems}" | head -n 5 | paste -sd ';' -)); run chmod -R go-w on the checkout and keep it in folders only root and you can change"
+    die "--post-unseal-check: refusing to run ${checker} with sudo, someone other than root and $(id -un) can change it ($(printf '%s' "${problems}" | head -n 5 | paste -sd ';' -)); take group and other write off every file and folder in the checkout, and keep it in folders only root and you can change"
   fi
   printf '%s' "${checker}"
 }

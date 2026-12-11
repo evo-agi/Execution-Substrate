@@ -376,7 +376,7 @@ func TestRemoteAlphaResetDisposableVaultRefusesACheckerOthersCanChange(t *testin
 			// The refusal that stops the helper carries the problem and the fix.
 			refusal, refused, _ := runResetHelperFunctions(t, helper, "require_safe_workload_auth_checker", "REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER="+checker)
 			if refused || !strings.Contains(refusal, "--post-unseal-check: refusing to run "+checker+" with sudo, someone other than root and ") ||
-				!strings.Contains(refusal, tc.want) || !strings.Contains(refusal, "run chmod -R go-w on the checkout and keep it in folders only root and you can change") {
+				!strings.Contains(refusal, tc.want) || !strings.Contains(refusal, "take group and other write off every file and folder in the checkout, and keep it in folders only root and you can change") {
 				t.Fatalf("require_safe_workload_auth_checker: ok=%v\n%s", refused, refusal)
 			}
 		})
