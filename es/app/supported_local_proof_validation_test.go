@@ -448,11 +448,6 @@ func assertRuntimeHelperFetchesJWTSVIDFromSPIREAgent(t *testing.T, rootDir strin
 	if result.Response.Error != "" || result.Response.JWT == "" {
 		t.Fatalf("runtime helper endpoint answered error=%q jwt-empty=%t:\n%s", result.Response.Error, result.Response.JWT == "", helperOutput)
 	}
-	expiresAt, err := time.Parse(time.RFC3339, result.Response.ExpiresAt)
-	if err != nil || !expiresAt.After(time.Now()) {
-		t.Fatalf("runtime helper endpoint expires_at = %q (%v), want a future RFC 3339 time", result.Response.ExpiresAt, err)
-	}
-
 	// go-spiffe refuses a JWT-SVID whose "typ" header is neither JWT nor JOSE
 	// (it checks the header only when it is present), so a token with the
 	// header shows that the check ran on what the agent sent.
@@ -468,6 +463,17 @@ func assertRuntimeHelperFetchesJWTSVIDFromSPIREAgent(t *testing.T, rootDir strin
 		t.Fatalf("helper's JWT-SVID header = %s (%v), want typ JWT", headerJSON, err)
 	}
 	claims := decodeJWTClaimsUnverifiedForTest(t, result.Response.JWT)
+	// The endpoint's expires_at is the token's own exp, so a workload that
+	// renews by it never holds the token past its end.
+	exp, err := strconv.ParseFloat(claims["exp"], 64)
+	if err != nil || float64(int64(exp)) != exp {
+		t.Fatalf("helper's JWT-SVID exp claim = %q (%v), want whole seconds", claims["exp"], err)
+	}
+	wantExpiresAt := time.Unix(int64(exp), 0).UTC()
+	expiresAt, err := time.Parse(time.RFC3339, result.Response.ExpiresAt)
+	if err != nil || !expiresAt.Equal(wantExpiresAt) || !expiresAt.After(time.Now()) {
+		t.Fatalf("runtime helper endpoint expires_at = %q (%v), want the token's exp %s, in the future", result.Response.ExpiresAt, err, wantExpiresAt.Format(time.RFC3339))
+	}
 	if got := strings.TrimSpace(claims["iss"]); got != managed["PROOF_VAULT_BOUND_ISSUER"] {
 		t.Fatalf("helper's JWT-SVID issuer = %q, want %q", got, managed["PROOF_VAULT_BOUND_ISSUER"])
 	}

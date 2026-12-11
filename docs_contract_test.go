@@ -1359,8 +1359,9 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 
 // markdownGoVersionPattern finds a Go release named in Markdown: go1.26.12,
 // Go 1.26.12, go 1.26.12 (as in a go.mod), golang:1.26.12 (an image tag),
-// and the same without the patch number.
-var markdownGoVersionPattern = regexp.MustCompile(`(?i)\b(?:go|golang)[ :]?(1\.\d+(?:\.\d+)?)\b`)
+// the same with a line break or tab in place of the space, as a hard-wrapped
+// paragraph or a table has it, and the same without the patch number.
+var markdownGoVersionPattern = regexp.MustCompile(`(?i)\b(?:go|golang)[\s:]?(1\.\d+(?:\.\d+)?)\b`)
 
 // markdownGoVersionAllowed lists the Markdown mentions of a Go release other
 // than go.mod's that stay when the baseline moves: each records the release a
@@ -1399,7 +1400,7 @@ func findMarkdownGoVersions(content string) []markdownGoVersionMention {
 }
 
 func TestFindMarkdownGoVersionsFindsEachForm(t *testing.T) {
-	for _, text := range []string{"go1.26.5", "Go 1.26.5", "go 1.26.5", "golang:1.26.5", "GO1.26.5", "Go 1.26", "`go1.26.5`", "(Go 1.26.5)", "go1.26.5-alpine"} {
+	for _, text := range []string{"go1.26.5", "Go 1.26.5", "go 1.26.5", "golang:1.26.5", "GO1.26.5", "Go 1.26", "`go1.26.5`", "(Go 1.26.5)", "go1.26.5-alpine", "Go\n1.26.5", "go\t1.26.5"} {
 		mentions := findMarkdownGoVersions("before " + text + " after")
 		if len(mentions) != 1 || !strings.HasPrefix(mentions[0].version, "1.26") {
 			t.Errorf("findMarkdownGoVersions(%q) = %+v, want one mention of 1.26", text, mentions)
@@ -1485,6 +1486,7 @@ func TestMarkdownGoVersionProblemsFindsEachKindOfProblem(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		goVersion string
+		allowed   []struct{ path, passage, reason string }
 		markdown  map[string]string
 		want      []string
 	}{
@@ -1519,6 +1521,17 @@ func TestMarkdownGoVersionProblemsFindsEachKindOfProblem(t *testing.T) {
 			want:      []string{`markdownGoVersionAllowed passage "run with Go 1.26.5)" in a.md holds 0 mentions of a release other than go.mod's, want 1; remove the entry if its text is gone or names go.mod's release`},
 		},
 		{
+			name:     "allowed passage that holds two releases",
+			allowed:  []struct{ path, passage, reason string }{{path: "a.md", passage: "run with Go 1.26.5 and Go 1.26.4)", reason: "test"}},
+			markdown: map[string]string{"a.md": "(run with Go 1.26.5 and Go 1.26.4)\n"},
+			want:     []string{`markdownGoVersionAllowed passage "run with Go 1.26.5 and Go 1.26.4)" in a.md holds 2 mentions of a release other than go.mod's, want 1; remove the entry if its text is gone or names go.mod's release`},
+		},
+		{
+			name:     "another release across a hard wrap",
+			markdown: map[string]string{"a.md": "(run with Go 1.26.5)\nbuilt with Go\n1.26.5 here\n"},
+			want:     []string{`a.md:2 names "Go\n1.26.5"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`},
+		},
+		{
 			name:     "allowed passage twice",
 			markdown: map[string]string{"a.md": "(run with Go 1.26.5)\n(run with Go 1.26.5)\n"},
 			want: []string{
@@ -1531,7 +1544,11 @@ func TestMarkdownGoVersionProblemsFindsEachKindOfProblem(t *testing.T) {
 		if goVersion == "" {
 			goVersion = "1.26.12"
 		}
-		got := markdownGoVersionProblems(tc.markdown, goVersion, allowed)
+		caseAllowed := tc.allowed
+		if caseAllowed == nil {
+			caseAllowed = allowed
+		}
+		got := markdownGoVersionProblems(tc.markdown, goVersion, caseAllowed)
 		if !slices.Equal(got, tc.want) {
 			t.Errorf("%s: problems = %q, want %q", tc.name, got, tc.want)
 		}
