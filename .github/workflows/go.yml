@@ -34,10 +34,11 @@ jobs:
   check:
     name: build, vet and check the test gate
     runs-on: ubuntu-24.04
-    # The slowest of these steps so far took 7.5 minutes together (setup 3.2,
-    # the self-check 3.1, the tests as root 1.2, in 11 runs from 2026-12-08
-    # to 2026-12-10), 11.3 on a runner 50 percent slower. The test binary of
-    # the tests as root has a time limit of 10 minutes. 30 leaves room.
+    # The slowest run of this job so far took 6.0 minutes: the self-check
+    # 3.4, the tests as root 1.2 and the other steps 1.4 (the 3 runs of
+    # 2026-12-11 that ran every job: 48689365268, 48695240719 and
+    # 48699281112), 9.0 on a runner 50 percent slower. The test binary of the
+    # tests as root has a time limit of 10 minutes. 30 leaves room.
     timeout-minutes: 30
     env:
       # Use exactly the toolchain installed from go.mod and the committed

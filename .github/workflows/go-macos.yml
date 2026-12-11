@@ -1,14 +1,13 @@
 # Test on macOS the packages whose tests also run on the operator's Mac.
 #
-# The job "build, vet and test" in go.yml runs the tests on Linux only. Many
-# tests of the package execution-substrate/scripts run on the operator's Mac
-# as well, and a change that breaks them only on macOS passes that job. This
-# workflow runs the same test gate on macOS, for the packages that
-# TESTED_PACKAGES names, with a list of its own for the tests that cannot
-# pass, or that skip themselves, on this runner. As in go.yml, the gate runs
-# in shards, and the job "test on macOS", the check that the branch rules
-# require, passes only if every job passed and the shards together ran every
-# unit of the gate exactly once.
+# The workflow go.yml runs the tests on Linux only. Many tests of the package
+# execution-substrate/scripts run on the operator's Mac as well, and a change
+# that breaks them only on macOS passes that workflow. This workflow runs the
+# same test gate on macOS, for the packages that TESTED_PACKAGES names, with a
+# list of its own for the tests that cannot pass, or that skip themselves, on
+# this runner. As in go.yml, the gate runs in shards, and the job "test on
+# macOS", the check that the branch rules require, passes only if every job
+# passed and the shards together ran every unit of the gate exactly once.
 #
 # A pull_request run uses this file as it appears in the pull request's merge
 # commit, so a pull request can be checked before this file reaches its base.
@@ -40,9 +39,10 @@ jobs:
     # meet the tools that this version of macOS ships, such as /bin/bash,
     # stat, chmod and /usr/bin/openssl. The same in "shard".
     runs-on: macos-26
-    # The slowest self-check so far took 4.4 minutes and the setup before it
-    # 0.6 (12 runs from 2026-12-08 to 2026-12-10), 7.5 together on a runner
-    # 50 percent slower. 30 leaves room.
+    # The slowest run of this job so far took 8.2 minutes: the self-check
+    # 7.4, the setup before it 0.6 and the steps after it 0.2 (the 3 runs of
+    # 2026-12-11 that ran every job: 48689365261, 48695240869 and
+    # 48699281031), 12.3 on a runner 50 percent slower. 30 leaves room.
     timeout-minutes: 30
     env:
       # Use exactly the toolchain installed from go.mod and the committed

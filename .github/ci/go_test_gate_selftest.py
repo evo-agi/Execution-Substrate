@@ -15,7 +15,7 @@ whose names differ only in the case of a letter keep two files on a file
 system that does not tell such names apart, as the default one of macOS. A
 test binary that go test started for chosen tests, with -run, keeps its
 marker files apart from those of a run of a whole package. So the checks of
-the step "Listed tests still fail" see what ran in the go test of one entry
+the mode still-failing see what ran in the go test of one entry
 and what ran in the run of its package.
 
 The gate's observed run needs two things of the go command that comes first
@@ -71,11 +71,11 @@ ROOT_STEP = os.path.join(HERE, "go_test_as_root.py")
 WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go.yml")
 # SHA-256 of that file as it was last reviewed. See
 # test_the_workflow_file_is_the_text_that_was_reviewed.
-WORKFLOW_SHA256 = "2ae7aee041bbb55966ae2a3209c0ec6b3ac723af1a2ff240ef54d32a1c176295"
+WORKFLOW_SHA256 = "c74af0981a019181e2c15165d07e7fde68681bfb039823871ebe3d6174af10d6"
 # The workflow that runs the gate on macOS, and its SHA-256 as it was last
 # reviewed. See MacOSWorkflowKeepsWhatTheGateDependsOn.
 MACOS_WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go-macos.yml")
-MACOS_WORKFLOW_SHA256 = "de592202a90667e35d86ebfc1e248f0274e400fdd4c4051e1c704013e242691b"
+MACOS_WORKFLOW_SHA256 = "e4a4200d47f8b82ef261257bd1d6d6eeb534dcfc6e994df7d7e1d39e39a03efc"
 
 PASS = "pass"
 FAIL = "fail"
@@ -267,6 +267,9 @@ PASSING_ODD_STATUS_GO = STAND_IN_GO % (
 FAILING_LIST_GO = STAND_IN_GO % ('[ "$1" = list ]', 1)
 # "go test -list" fails, and every other "go test" is untouched.
 FAILING_TEST_LIST_GO = STAND_IN_GO % ('[ "$1" = test ] && [ "$2" = -list ]', 1)
+# "go test -list" fails for the package synth/a alone.
+FAILING_TEST_LIST_OF_A_GO = STAND_IN_GO % (
+    '[ "$1" = test ] && [ "$2" = -list ] && [ "$4" = synth/a ]', 1)
 # The real go command with a time limit of five seconds for every test binary.
 # A -timeout on the command line, as the gate passes one, wins over GOFLAGS,
 # so the stand-in also puts five seconds in its place.
@@ -2413,7 +2416,7 @@ class GateHoldsEverySkipToTheList(GateCase):
         self.skips_ended(output, ("it passes", "synth/a TestLater"))
 
     def test_step_for_the_listed_failures_runs_nothing_for_these_lines(self):
-        # The step "Listed tests still fail" checks the lines against the
+        # The mode still-failing checks the lines against the
         # module like the gate and judges the entries alone.
         packages = {"a": {"TestListed": FAIL, "TestSkips": SKIP}, "b": {"TestSkips": SKIP}}
         listing = "synth/a TestListed\nskips-itself synth/a TestSkips\nskips-itself synth/b TestSkips\n"
@@ -2827,6 +2830,11 @@ class GateRefusesAListItCannotTakeLiterally(GateCase):
             ["still-failing", "{list}", "{list}"],
             ["gate", "{list}", "./b", "./c"],
             ["still-failing", "{list}", "./...", "extra"],
+            ["shard", "{list}"],
+            ["shard", "{list}", "./...", "shards.txt", "rest"],
+            ["shard", "{list}", "./...", "shards.txt", "rest", "records", "extra"],
+            ["combine", "{list}", "./...", "shards.txt"],
+            ["combine", "{list}", "./...", "shards.txt", "records", "extra"],
         ):
             with self.subTest(arguments=arguments):
                 status, ran, output = run_gate("gate", BASE, "", arguments=arguments)
@@ -2967,10 +2975,15 @@ class GateCoversOnlyTheNamedPackages(unittest.TestCase):
             "./b/....",
             "./b\n",
         ):
-            for mode in ("gate", "still-failing"):
+            for mode, after in (
+                ("gate", []),
+                ("still-failing", []),
+                ("shard", ["shards.txt", "rest", "records"]),
+                ("combine", ["shards.txt", "records"]),
+            ):
                 with self.subTest(mode=mode, pattern=pattern):
                     status, ran, output = run_gate(
-                        mode, NESTED, "", arguments=[mode, "{list}", pattern]
+                        mode, NESTED, "", arguments=[mode, "{list}", pattern] + after
                     )
                     self.assertEqual(status, 2, output)
                     self.assertEqual(ran, set(), output)
@@ -4024,13 +4037,14 @@ class Sharded:
 
 
 def run_shards(packages, listing, shards, names=None, jobs=JOBS_PASSED, tamper=None,
-               pattern="./...", gate=None):
+               pattern="./...", gate=None, go=None):
     """Run each named shard of the shard file text in a new module that is a
     git repository with one commit, then combine. names defaults to every
     shard of the file. jobs is what GO_TEST_GATE_JOBS holds, None for no
     such variable. tamper, when given, is called with the directory of the
-    records, the module and the list file before combine runs. Returns a
-    Sharded."""
+    records, the module and the list file before combine runs. go, as for
+    run_gate, is the text of a script that stands in for the go command in
+    the shards. Returns a Sharded."""
     result = Sharded()
     with tempfile.TemporaryDirectory() as root:
         module = os.path.join(root, "module")
@@ -4050,6 +4064,13 @@ def run_shards(packages, listing, shards, names=None, jobs=JOBS_PASSED, tamper=N
             program = os.path.join(root, "go_test_gate.py")
             with open(program, "w") as handle:
                 handle.write(gate)
+        tools = None
+        if go is not None:
+            tools = os.path.join(root, "bin")
+            os.makedirs(tools)
+            with open(os.path.join(tools, "go"), "w") as handle:
+                handle.write(go)
+            os.chmod(os.path.join(tools, "go"), 0o755)
         if names is None:
             names = [line.split(" ")[0] for line in shards.split("\n")
                      if line and not line.startswith("#")]
@@ -4060,6 +4081,9 @@ def run_shards(packages, listing, shards, names=None, jobs=JOBS_PASSED, tamper=N
             own = os.path.join(root, "record-" + name)
             environment = dict(os.environ)
             environment["GATE_SELFTEST_MARKS"] = marks
+            if tools is not None:
+                environment["GATE_SELFTEST_GO"] = shutil.which("go") or ""
+                environment["PATH"] = tools + os.pathsep + environment.get("PATH", "")
             done = subprocess.run(
                 [sys.executable, "-I", "-B", program, "shard", list_path, pattern,
                  shards_path, name, own],
@@ -4111,6 +4135,31 @@ def edit_record(name, change):
 class ShardsRunEveryUnitOnce(unittest.TestCase):
     """The mode shard runs the units that the shard file gives a shard, and
     together the shards run what the two modes run."""
+
+    def test_every_unit_of_a_package_whose_test_list_failed_fails(self):
+        # As in the modes gate and still-failing: without the names that a
+        # listed package defines, the list cannot be checked against it,
+        # whatever its tests then do. So each unit of that package fails,
+        # also when its runs pass, and the units of the other packages pass.
+        result = run_shards(SHARDED, SHARDED_LIST, "rest *\n", go=FAILING_TEST_LIST_OF_A_GO)
+        output = result.output["rest"]
+        self.assertEqual(result.status["rest"], 1, output)
+        self.assertIn("go test -list for synth/a", output)
+        ran = result.records["rest"]["ran"]
+        self.assertEqual(sorted(ran), sorted(SHARDED_PLAN), output)
+        failed = [unit for unit in SHARDED_PLAN if unit.endswith(":synth/a")]
+        self.assertEqual(
+            failed,
+            ["gate:synth/a", "observed:synth/a", "still-failing-in-package:synth/a",
+             "still-failing-alone:synth/a"],
+        )
+        for unit in SHARDED_PLAN:
+            with self.subTest(unit=unit):
+                self.assertEqual(ran[unit]["passed"], unit not in failed, output)
+        self.assertEqual(result.combined, 1, result.combine_output)
+        for unit in failed:
+            self.assertIn("::error::test gate shards: the unit %s failed in shard rest" % unit,
+                          result.combine_output)
 
     def shards_ran(self, result, units):
         for name, mine in units.items():
