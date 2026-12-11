@@ -76,6 +76,8 @@ var layoutCrossServiceExceptions = map[layoutImport]string{
 	{"ags/app/app_integration_test.go", "ars/index"}:                   "reads ARS's on-disk index of an in-process ARS",
 	{"ags/app/app_integration_test.go", "ars/store"}:                   "reads ARS's on-disk blob store of an in-process ARS",
 	{"ags/app/app_integration_test.go", "es/admission"}:                "builds ES prepare requests, whose types live in es/admission",
+	{"es/admission/trust_model_real_egs_test.go", "egs/api"}:           "drives ES's v2 trust model fetch through the real EGS handler, so ES's query and answer names are checked against EGS's code",
+	{"es/admission/trust_model_real_egs_test.go", "egs/sign"}:          "signs that handler's answers with EGS's own signer",
 	{"es/app/app_integration_test.go", "ars/index"}:                    "writes ARS's on-disk index for an in-process ARS",
 	{"es/app/app_integration_test.go", "ars/store"}:                    "writes ARS's on-disk blob store for an in-process ARS",
 	{"es/app/submit_integration_test.go", "ars/index"}:                 "reads ARS's on-disk index of an in-process ARS",

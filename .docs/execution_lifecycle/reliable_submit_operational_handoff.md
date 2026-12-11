@@ -425,11 +425,12 @@ higher sequence latches supersession, and the floor rises when a restarted
 process advances to that trust. Writing a seen sequence would need a fourth
 writer of the row, called inside the borrow of an original, which the lock
 rule below forbids. So a higher sequence that a confirmation saw but no
-process advanced to is not a floor: if EGS returns to trust older than the
-seen sequence before a restarted process advances, for example after its
-configuration is restored from an older copy, a restarted process admits that
-trust (commissions it, or advances to it when it is above the floor) and
-confirms it. The revocation runbook therefore forbids restoring EGS to an
+process advanced to is not a floor: if EGS returns to older trust that the
+floor still allows (the floor's own trust, or trust under a sequence between
+the floor and the seen one) before a restarted process advances, for example
+after its configuration is restored from an older copy, a restarted process
+admits that trust (commissions the floor's own trust, or advances to the
+other) and confirms it. The revocation runbook therefore forbids restoring EGS to an
 older configuration or lowering `publication.update_revision`. The view, the latches and the
 confirmation time are held by the admission state package below, not by
 fields of `Service`. The verified trust publication
@@ -540,7 +541,7 @@ latches supersession like any other change, and the floor refuses it at the
 next Commission or Advance. What no answer can show is a publication ES
 never receives: an EGS that keeps serving the floor's trust, signed with its
 key, is confirmed. A higher sequence that a confirmation saw is not a floor
-either: if EGS returns to trust older than the seen sequence before a
+either: if EGS returns to older trust that the floor still allows before a
 restarted process advances, the older trust is admitted and confirmed
 (operator rule in the revocation runbook). Within one domain the generation counter still prevents a
 stale process from joining or silently replacing newer content.
