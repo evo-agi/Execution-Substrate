@@ -29,10 +29,11 @@ func healthOf(t *testing.T, server *Server) contract.HealthResponse {
 	return health
 }
 
-// After a failed sync ARS refuses every upload and registration until it
-// restarts (ars/store/durable.go), so its health says that neither storage
-// nor index is ready, and the operator sees why writes fail. NewServer reads
-// the store's own record of that failure.
+// After a failed sync ARS refuses every upload and registration until the
+// host has rebooted and ARS started again (ars/store/durable.go), so its
+// health says that neither storage nor index is ready, and their readiness
+// says stopped, so the operator sees why writes fail. Storage that is gone
+// still says missing. NewServer reads the store's own record of that failure.
 func TestHealthIsUnhealthyAfterAFailedSync(t *testing.T) {
 	root := t.TempDir()
 	blobStore, err := store.NewFilesystemStore(root)
@@ -66,10 +67,17 @@ func TestHealthIsUnhealthyAfterAFailedSync(t *testing.T) {
 		Service: serviceName,
 		AdditionalProperties: contract.HealthAdditionalProperties{
 			Dependencies: contract.HealthDependencies{Storage: "unhealthy", Index: "unhealthy"},
-			Readiness:    contract.HealthReadiness{Storage: "missing", Index: "missing", ServerStarted: "ready"},
+			Readiness:    contract.HealthReadiness{Storage: "stopped", Index: "stopped", ServerStarted: "ready"},
 		},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("health after a failed sync = %+v, want %+v", got, want)
+	}
+
+	if err := os.Remove(root); err != nil {
+		t.Fatal(err)
+	}
+	if readiness := healthOf(t, server).AdditionalProperties.Readiness; readiness.Storage != "missing" || readiness.Index != "stopped" {
+		t.Fatalf("readiness with the storage root gone after a failed sync = %+v, want storage missing, index stopped", readiness)
 	}
 }

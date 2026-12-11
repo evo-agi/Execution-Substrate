@@ -77,9 +77,10 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 		// that root bypasses.
 		needsNonRoot bool
 		// fix names the ownership hint a storage refusal must give: "storage"
-		// for a recursive chown of the storage root, "index" or "index
-		// directory" for a non-recursive chown of that one path, because the
-		// index may share its directory with other state.
+		// for a recursive chown of the storage root, "index", "index
+		// directory" or "runtime directory" for a non-recursive chown of that
+		// one path, because the index may share its directory with other
+		// state.
 		fix string
 		// hintUser is the UID:GID the hint must name; empty means the caller's.
 		hintUser string
@@ -123,6 +124,11 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 		// refusalTailFor, when set, gives more text the refusal must
 		// contain, from the paths the fixture uses.
 		refusalTailFor func(storage, index string) string
+		// runtimeSetting, when set, gives the configured storage.runtime_dir
+		// from the runtime directory the fixture uses (testRuntimeDir), and
+		// noRuntimeSetting leaves storage.runtime_dir out of the config.
+		runtimeSetting   func(runtime string) string
+		noRuntimeSetting bool
 	}
 	identityCases := []testCase{
 		{name: "caller's IDs", idMode: "real", wantUser: callerUser, wantEvents: launchEvents},
@@ -313,6 +319,98 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 		{
 			name: "relative index file refused", idMode: "real", wantEvents: hostRefusalEvents,
 			refusal: "ARS storage check failed: storage.index_file must be an absolute path",
+		},
+		// ARS opens its runtime record in storage.runtime_dir for reading and
+		// writing at startup, creating it when it is missing, and does not
+		// start when it cannot (.docs/system_overview/contracts.md, section
+		// 6). The check refuses what ARS would refuse, before ARS starts.
+		{
+			name: "missing runtime directory created as the caller", idMode: "real", wantUser: callerUser, wantEvents: launchEvents,
+			arrange: func(t *testing.T, storage, index string) {
+				if err := os.Remove(testRuntimeDir(index)); err != nil {
+					t.Fatal(err)
+				}
+			},
+			after: func(t *testing.T, storage, index string, before testIndexSnapshot) {
+				runtime := testRuntimeDir(index)
+				info, err := os.Stat(runtime)
+				if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+					t.Fatalf("runtime directory = %v (err=%v), want a directory of mode 0700", info, err)
+				}
+				record, err := os.Lstat(filepath.Join(runtime, "ars-sync-state"))
+				if err != nil || !record.Mode().IsRegular() || record.Size() != 0 {
+					t.Fatalf("runtime record = %v (err=%v), want the empty file ARS would create", record, err)
+				}
+				for _, info := range []os.FileInfo{info, record} {
+					if stat, ok := info.Sys().(*syscall.Stat_t); !ok || strconv.FormatUint(uint64(stat.Uid), 10) != strings.SplitN(callerUser, ":", 2)[0] {
+						t.Fatalf("%s is not owned by the caller %s", info.Name(), callerUser)
+					}
+				}
+			},
+		},
+		{
+			name: "runtime directory the container identity cannot write in refused", idMode: "real", wantEvents: checkRefusalEvents, needsNonRoot: true,
+			refusal: "ARS storage check failed: ARS cannot open its runtime record for reading and writing as " + callerUser + ": ", fix: "runtime directory",
+			arrange: func(t *testing.T, storage, index string) {
+				if err := os.Chmod(testRuntimeDir(index), 0o500); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(testRuntimeDir(index), 0o700) })
+			},
+			refusalTailFor: func(storage, index string) string { return filepath.Join(testRuntimeDir(index), "ars-sync-state") },
+			after:          requireTestIndexUntouched,
+		},
+		{
+			name: "runtime directory the container identity cannot search refused", idMode: "real", wantEvents: checkRefusalEvents, needsNonRoot: true,
+			refusal: "ARS storage check failed: ARS cannot search this directory as " + callerUser + ": ", fix: "runtime directory",
+			arrange: func(t *testing.T, storage, index string) {
+				if err := os.Chmod(testRuntimeDir(index), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(testRuntimeDir(index), 0o700) })
+			},
+			refusalTailFor: func(storage, index string) string { return testRuntimeDir(index) + ". ARS runs as" },
+			after:          requireTestIndexUntouched,
+		},
+		{
+			name: "missing runtime directory the caller cannot create refused", idMode: "real", wantEvents: hostRefusalEvents, needsNonRoot: true,
+			refusal: "ARS storage check failed: cannot create storage.runtime_dir as you: ",
+			arrange: func(t *testing.T, storage, index string) {
+				readOnly := filepath.Join(filepath.Dir(testRuntimeDir(index)), "read-only")
+				if err := os.Mkdir(readOnly, 0o555); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(readOnly, 0o755) })
+			},
+			runtimeSetting: func(runtime string) string { return filepath.Join(filepath.Dir(runtime), "read-only", "ars-runtime") },
+		},
+		{
+			name: "runtime directory that is a file refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal: "ARS storage check failed: storage.runtime_dir is not a directory: ",
+			arrange: func(t *testing.T, storage, index string) {
+				runtime := testRuntimeDir(index)
+				if err := os.Remove(runtime); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(runtime, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "relative runtime directory refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal:        "ARS storage check failed: storage.runtime_dir must be an absolute path",
+			runtimeSetting: func(runtime string) string { return "ars-runtime" },
+		},
+		{
+			name: "runtime directory left out refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal: "ARS storage check failed: storage.runtime_dir must be an absolute path", noRuntimeSetting: true,
+		},
+		{
+			name: "runtime directory with a trailing slash refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal:        "ARS storage check failed: storage.runtime_dir must be written in normal form, because ARS opens it exactly as written and its mounts use the normal form: ",
+			runtimeSetting: func(runtime string) string { return runtime + "/" },
+			refusalTailFor: func(storage, index string) string { return "; write '" + testRuntimeDir(index) + "'" },
 		},
 		// Audit finding A20-1: ARS stats and opens the configured strings
 		// exactly as written, while its mounts use their normal form, so a
@@ -851,7 +949,23 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 					if test.indexSetting != nil {
 						indexSetting = test.indexSetting(storage, index)
 					}
-					settings["storage"] = map[string]any{"root_dir": root, "index_file": indexSetting}
+					// The runtime directory lets every identity in, so that
+					// only the cases about it are refused there.
+					runtime := testRuntimeDir(index)
+					if err := os.Mkdir(runtime, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(runtime, 0o777); err != nil {
+						t.Fatal(err)
+					}
+					storageSettings := map[string]any{"root_dir": root, "index_file": indexSetting, "runtime_dir": runtime}
+					if test.runtimeSetting != nil {
+						storageSettings["runtime_dir"] = test.runtimeSetting(runtime)
+					}
+					if test.noRuntimeSetting {
+						delete(storageSettings, "runtime_dir")
+					}
+					settings["storage"] = storageSettings
 					if test.arrange != nil {
 						test.arrange(t, storage, index)
 					}
@@ -970,7 +1084,7 @@ exit 97
 						t.Fatalf("the launcher ran no storage check container: %v", err)
 					}
 					got := strings.Split(strings.TrimSuffix(string(checkBytes), "\x00"), "\x00")
-					tail := []string{"ars-storage-probe", storage, index}
+					tail := []string{"ars-storage-probe", storage, index, testRuntimeDir(index)}
 					if len(got) != len(want)+1+len(tail) || strings.Join(got[:len(want)], "\n") != strings.Join(want, "\n") ||
 						strings.Join(got[len(want)+1:], "\n") != strings.Join(tail, "\n") {
 						t.Fatalf("storage check container args = %q, want %q, the probe, then %q", got, want, tail)
@@ -1001,6 +1115,8 @@ exit 97
 						wantFix = chownHint + "chown " + hintUser + " " + index + "\n"
 					case "index directory":
 						wantFix = chownHint + "chown " + hintUser + " " + indexDir + "\n"
+					case "runtime directory":
+						wantFix = chownHint + "chown " + hintUser + " " + testRuntimeDir(index) + "\n"
 					}
 					if wantFix != "" && !strings.Contains(string(output), wantFix) {
 						t.Fatalf("launcher output = %q, want the ownership hint %q", output, wantFix)
@@ -1158,8 +1274,9 @@ func newTestBringupUp(t *testing.T, withIndex bool, docker testStorageCheckDocke
 		"results_root_dir": filepath.Join(up.proof, "es-results"),
 	}})
 	arsConfig := writeJSON("ars.json", map[string]any{"storage": map[string]any{
-		"root_dir":   filepath.Join(up.proof, "ars-storage"),
-		"index_file": filepath.Join(up.proof, "ars-index", "index.json"),
+		"root_dir":    filepath.Join(up.proof, "ars-storage"),
+		"index_file":  filepath.Join(up.proof, "ars-index", "index.json"),
+		"runtime_dir": filepath.Join(up.proof, "ars-runtime"),
 	}})
 	if withIndex {
 		if err := os.Mkdir(filepath.Join(up.proof, "ars-index"), 0o755); err != nil {
@@ -2175,7 +2292,7 @@ func writeTestARSShards(t *testing.T, storage string, second int) int {
 func testARSStorageCheckCommand(t *testing.T, docker testStorageCheckDocker, repo, workspace, storage, index string) *exec.Cmd {
 	t.Helper()
 	config := filepath.Join(workspace, "ars.json")
-	data, err := json.Marshal(map[string]any{"storage": map[string]any{"root_dir": storage, "index_file": index}})
+	data, err := json.Marshal(map[string]any{"storage": map[string]any{"root_dir": storage, "index_file": index, "runtime_dir": filepath.Join(workspace, "ars-runtime")}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2341,12 +2458,23 @@ func requireTestStorageCheckDocker(t *testing.T) testStorageCheckDocker {
 // testARSMountArgs is the docker run mount arguments ARS gets: its read-write
 // directories in sorted order, where a storage root below the index directory
 // shares that directory's mount, then its config read-only.
+// testARSMountArgs is ARS's mounts for the launcher fixture, in the sorted
+// order control_plane_mount_specs prints them: the index directory, the
+// runtime directory beside it (testRuntimeDir), the storage root unless it is
+// below the index directory, then the config.
 func testARSMountArgs(indexDir, storage, config string, storageUnderIndexDir bool) []string {
-	args := []string{"-v", indexDir + ":" + indexDir + ":rw"}
+	runtime := testRuntimeDir(filepath.Join(indexDir, "index.json"))
+	args := []string{"-v", indexDir + ":" + indexDir + ":rw", "-v", runtime + ":" + runtime + ":rw"}
 	if !storageUnderIndexDir {
 		args = append(args, "-v", storage+":"+storage+":rw")
 	}
 	return append(args, "-v", config+":"+config+":ro")
+}
+
+// testRuntimeDir is the ARS runtime directory of a fixture whose index is
+// index: ars-runtime beside the index directory.
+func testRuntimeDir(index string) string {
+	return filepath.Join(filepath.Dir(filepath.Dir(index)), "ars-runtime")
 }
 
 // testControlPlaneContainerName is control_plane_container_name for

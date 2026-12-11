@@ -123,6 +123,11 @@ func (s *FilesystemStore) Write(digest string, data []byte) (bool, error) {
 		return false, fmt.Errorf("read existing blob: %w", err)
 	}
 
+	// Once writes are stopped, a new blob changes nothing on the disk, not
+	// even its shard directories.
+	if err := SyncFailure(); err != nil {
+		return false, fmt.Errorf("store blob: %w", err)
+	}
 	if err := os.MkdirAll(filepath.Dir(blobPath), 0o755); err != nil {
 		return false, fmt.Errorf("create blob directory: %w", err)
 	}

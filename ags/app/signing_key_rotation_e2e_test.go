@@ -234,7 +234,7 @@ func newRotationE2EHost(t *testing.T) *rotationE2EHost {
 	vaultDigest := writeBlobBytes(t, rootDir, mustMarshalJSON(t, map[string]any{
 		"vault_config": map[string]any{"address": "https://vault.internal:8200", "auth_mount": "jwt", "auth_role": "service_execution", "jwt_audience": "vault"},
 	}))
-	h.stack = &publishedStack{fixture: fixture, rootDir: rootDir, indexPath: h.path(rotationE2EIndex), intentDigest: labeledDigest("aa"),
+	h.stack = &publishedStack{fixture: fixture, rootDir: rootDir, indexPath: h.path(rotationE2EIndex), runtimeDir: t.TempDir(), intentDigest: labeledDigest("aa"),
 		derivationSpecDigest: labeledDigest("bb"), outputID: "runtime", workloadZoneVaultDigest: vaultDigest}
 
 	httpConfig := func(name string) map[string]any {

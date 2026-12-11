@@ -97,10 +97,19 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		indexHealthy = true
 	}
 
-	// After a failed sync ARS refuses every upload and registration until it
-	// restarts (ars/store/durable.go), so neither its storage nor its index
-	// is ready, although both are still there to read.
+	// After a failed sync ARS refuses every upload and registration until the
+	// host has rebooted and ARS started again (ars/store/durable.go), so
+	// neither its storage nor its index is ready. Their readiness says
+	// stopped rather than missing while they are still there to read.
+	storageReadiness := readyLabel(storageHealthy)
+	indexReadiness := readyLabel(indexHealthy)
 	if s.syncFailure() != nil {
+		if storageHealthy {
+			storageReadiness = writesStoppedLabel
+		}
+		if indexHealthy {
+			indexReadiness = writesStoppedLabel
+		}
 		storageHealthy = false
 		indexHealthy = false
 	}
@@ -126,8 +135,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 				Index:   healthLabel(indexHealthy),
 			},
 			Readiness: contract.HealthReadiness{
-				Storage:       readyLabel(storageHealthy),
-				Index:         readyLabel(indexHealthy),
+				Storage:       storageReadiness,
+				Index:         indexReadiness,
 				ServerStarted: readyLabel(started),
 			},
 		},
@@ -601,6 +610,10 @@ func healthLabel(healthy bool) string {
 	}
 	return "unhealthy"
 }
+
+// writesStoppedLabel is the readiness of storage and index that are in
+// place while ARS's writes are stopped after a failed sync.
+const writesStoppedLabel = "stopped"
 
 func readyLabel(ready bool) string {
 	if ready {

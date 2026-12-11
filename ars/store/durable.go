@@ -1,9 +1,11 @@
 package store
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 )
 
 // ARS answers a write with success only once what it wrote survives a crash
@@ -30,10 +33,12 @@ import (
 // after the first failed sync it refuses every later write until the host has
 // rebooted, because a directory above the one it renamed into may hold what
 // that sync failed to write, and only a reboot drops the kernel's copy of it.
-// A marker file with the host's boot ID carries the refusal over a restart of
-// ARS in the same boot (OpenSyncFailureMarkers).
+// A record with the host's boot ID carries the refusal over a restart of ARS
+// in the same boot: first the runtime record, on a file system that only a
+// reboot clears, then a marker file in the storage root and in the index
+// directory (OpenSyncFailureRecords).
 //
-// WriteFileAtomically and the marker code below are the only ARS code that
+// WriteFileAtomically and the record code below are the only ARS code that
 // creates, writes or renames a file; durable_guard_test.go in this package
 // holds that rule.
 
@@ -47,17 +52,20 @@ var syncFile = (*os.File).Sync
 // that stopped this ARS process's writes. Because a sync starts only under
 // the lock and only while no sync has failed, a write that returns nil ran
 // all of its syncs before any sync of this process failed, even when writes
-// run at once. markerDirs, also under syncLock, are the directories a failed
-// sync is recorded in.
+// run at once. runtimeRecord and markerDirs, also under syncLock, are where a
+// failed sync is recorded: the runtime record, opened at startup, and the
+// storage directories that get a marker file.
 var (
-	syncLock         sync.Mutex
-	firstSyncFailure atomic.Pointer[failedSync]
-	markerDirs       []string
+	syncLock          sync.Mutex
+	firstSyncFailure  atomic.Pointer[failedSync]
+	runtimeRecord     *os.File
+	runtimeRecordPath string
+	markerDirs        []string
 )
 
 type failedSync struct {
 	err error
-	// remove names marker files the operator removes after a reboot, because
+	// remove names the files the operator removes after a reboot, because
 	// ARS cannot see that the host rebooted (no boot ID). Empty when ARS can.
 	remove []string
 }
@@ -66,8 +74,8 @@ type failedSync struct {
 // in this ARS process or in an earlier one since the host started.
 type EarlierSyncFailedError struct {
 	Err error
-	// Remove names the marker files that only the operator can remove, on a
-	// host where ARS cannot read a boot ID.
+	// Remove names the files that only the operator can remove, on a host
+	// where ARS cannot read a boot ID.
 	Remove []string
 }
 
@@ -93,8 +101,8 @@ func SyncFailure() error {
 }
 
 // syncOne syncs one open file or directory under syncLock, or refuses to once
-// a sync has failed. The first failure is recorded in a marker in each of
-// markerDirs and logged once, with the one thing the operator has to do.
+// a sync has failed. The first failure is recorded and logged once, with the
+// one thing the operator has to do (stopWrites).
 func syncOne(file *os.File) error {
 	syncLock.Lock()
 	defer syncLock.Unlock()
@@ -107,6 +115,19 @@ func syncOne(file *os.File) error {
 	}
 	return nil
 }
+
+// runtimeRecordName is the file in the runtime directory (storage.runtime_dir)
+// where ARS records a failed sync first. The directory is meant to be on a
+// memory file system that only a reboot clears, such as /run on Linux, so the
+// record does not depend on the storage whose sync failed. ARS fills the
+// record with runtimeRecordSize spaces when it starts, keeps it open, and
+// after a failed sync overwrites it in place with a marker padded to the same
+// size: that write needs no new directory entry, no new block and no
+// permission on the directory.
+const (
+	runtimeRecordName = "ars-sync-state"
+	runtimeRecordSize = 4096
+)
 
 // syncFailureMarkerName is the marker file a failed sync leaves in each
 // directory ARS syncs up to, the storage root and the index directory.
@@ -138,21 +159,18 @@ type syncFailureMarker struct {
 }
 
 // stopWrites records the first failed sync, with syncLock held: every later
-// sync and write of this process is refused, and a marker in each of
-// markerDirs refuses them in a later ARS process until the host reboots. The
-// marker is not synced: it only has to outlive this process, not a power
-// loss, since a reboot clears the refusal anyway.
+// sync and write of this process is refused, and the runtime record, then a
+// marker in each of markerDirs, refuses them in a later ARS process until the
+// host reboots. Nothing is synced: the records only have to outlive this
+// process, not a power loss, since a reboot clears the refusal anyway. A
+// place that cannot be written is logged on a line of its own; the process
+// keeps its writes stopped whatever was recorded.
 func stopWrites(err error) {
 	bootID := currentBootID()
-	payload, marshalErr := json.Marshal(syncFailureMarker{BootID: bootID, Error: err.Error()})
+	marker := syncFailureMarker{BootID: bootID, Error: err.Error()}
 	failed := &failedSync{err: err}
 	var unrecorded []string
-	for _, dir := range markerDirs {
-		path := filepath.Join(dir, syncFailureMarkerName)
-		writeErr := marshalErr
-		if writeErr == nil {
-			writeErr = writeMarker(path, payload)
-		}
+	recorded := func(path string, writeErr error) {
 		switch {
 		case writeErr != nil:
 			unrecorded = append(unrecorded, fmt.Sprintf("ARS could not record its stopped writes in %s (%v); reboot the host before ARS restarts", path, writeErr))
@@ -160,12 +178,80 @@ func stopWrites(err error) {
 			failed.remove = append(failed.remove, path)
 		}
 	}
+	if runtimeRecord != nil {
+		recorded(runtimeRecordPath, writeRuntimeRecord(runtimeRecord, runtimeRecordPath, runtimeRecordPage(marker)))
+	}
+	payload, marshalErr := json.Marshal(marker)
+	for _, dir := range markerDirs {
+		path := filepath.Join(dir, syncFailureMarkerName)
+		writeErr := marshalErr
+		if writeErr == nil {
+			writeErr = writeMarkerFile(path, payload)
+		}
+		recorded(path, writeErr)
+	}
 	firstSyncFailure.Store(failed)
 	log.Print(EarlierSyncFailedError{Err: err, Remove: failed.remove}.Error())
 	for _, line := range unrecorded {
 		log.Print(line)
 	}
 }
+
+// runtimeRecordPage returns the runtime record that holds marker: its JSON
+// padded with spaces to runtimeRecordSize. Where the whole would not fit, the
+// error is cut to its longest start, at a character boundary, that does. A
+// record of spaces only holds no failure; any marker, even one whose error
+// was cut to nothing, holds one.
+func runtimeRecordPage(marker syncFailureMarker) []byte {
+	encode := func(errorLength int) []byte {
+		for errorLength > 0 && errorLength < len(marker.Error) && !utf8.RuneStart(marker.Error[errorLength]) {
+			errorLength--
+		}
+		payload, _ := json.Marshal(syncFailureMarker{BootID: marker.BootID, Error: marker.Error[:errorLength]})
+		return payload
+	}
+	payload := encode(len(marker.Error))
+	if len(payload) > runtimeRecordSize {
+		// fits holds a length whose encoding fits, tooLong one whose does not.
+		fits, tooLong := 0, len(marker.Error)
+		for tooLong-fits > 1 {
+			middle := (fits + tooLong) / 2
+			if len(encode(middle)) <= runtimeRecordSize {
+				fits = middle
+			} else {
+				tooLong = middle
+			}
+		}
+		payload = encode(fits)
+	}
+	page := bytes.Repeat([]byte{' '}, runtimeRecordSize)
+	copy(page, payload)
+	return page
+}
+
+// writeRuntimeRecord overwrites the open runtime record with page and checks
+// that path still names it, so that a later ARS process finds what it holds.
+func writeRuntimeRecord(record *os.File, path string, page []byte) error {
+	if _, err := record.WriteAt(page, 0); err != nil {
+		return err
+	}
+	opened, err := record.Stat()
+	if err != nil {
+		return err
+	}
+	named, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(opened, named) {
+		return fmt.Errorf("%s names another file now", path)
+	}
+	return nil
+}
+
+// writeMarkerFile is writeMarker; tests replace it to see what the runtime
+// record holds when the markers are written.
+var writeMarkerFile = writeMarker
 
 // writeMarker writes payload to path through a temporary file and a rename,
 // so that a reader sees a whole marker or none.
@@ -189,45 +275,51 @@ func writeMarker(path string, payload []byte) error {
 	return writeErr
 }
 
-// OpenSyncFailureMarkers runs once at ARS startup, before any write, with
-// every directory ARS syncs up to: the storage root and the index directory.
-// A later failed sync leaves a marker in each. A marker that an earlier ARS
-// process left starts this process with its writes stopped, unless it names
-// another boot ID than the host's now: then the host rebooted since, which
-// dropped whatever the kernel failed to write, so ARS removes the marker and
-// writes again. A marker without a readable boot ID, or a host without one,
-// keeps writes stopped until the operator removes the marker after a reboot.
-func OpenSyncFailureMarkers(dirs ...string) error {
+// decodeMarker returns the marker that data holds, or, when data is not a
+// marker ARS wrote, one without a boot ID whose error says so.
+func decodeMarker(path string, data []byte) syncFailureMarker {
+	var marker syncFailureMarker
+	if err := json.Unmarshal(data, &marker); err != nil {
+		return syncFailureMarker{Error: fmt.Sprintf("%s is not a marker ARS wrote", path)}
+	}
+	return marker
+}
+
+// OpenSyncFailureRecords runs once at ARS startup, before any write, with the
+// runtime directory and every directory ARS syncs up to: the storage root and
+// the index directory. It opens the runtime record, creating it when it is
+// missing, and keeps it open for a later failed sync; ARS does not start when
+// it cannot (the error says why). A failed sync that an earlier ARS process
+// recorded, in the runtime record or in a marker, starts this process with
+// its writes stopped, unless it names another boot ID than the host's now:
+// then the host rebooted since, which dropped whatever the kernel failed to
+// write, so ARS clears it and writes again. A record without a readable boot
+// ID, or a host without one, keeps writes stopped until the operator removes
+// the record after a reboot. The stop is in place before any error returns.
+func OpenSyncFailureRecords(runtimeDir string, storageDirs ...string) error {
 	syncLock.Lock()
 	defer syncLock.Unlock()
 
+	if runtimeRecord != nil {
+		_ = runtimeRecord.Close()
+		runtimeRecord, runtimeRecordPath = nil, ""
+	}
 	markerDirs = nil
 	seen := map[string]bool{}
-	for _, dir := range dirs {
+	for _, dir := range storageDirs {
 		dir = filepath.Clean(dir)
 		if !seen[dir] {
 			seen[dir] = true
 			markerDirs = append(markerDirs, dir)
 		}
 	}
+	if strings.TrimSpace(runtimeDir) == "" {
+		return fmt.Errorf("ARS has no runtime directory to record a failed sync in; set storage.runtime_dir")
+	}
 
 	bootID := currentBootID()
-	var stoppedBy []string
-	var remove []string
-	var stale []string
-	for _, dir := range markerDirs {
-		path := filepath.Join(dir, syncFailureMarkerName)
-		data, err := os.ReadFile(path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		var marker syncFailureMarker
-		switch {
-		case err != nil:
-			marker.Error = fmt.Sprintf("cannot read %s: %v", path, err)
-		case json.Unmarshal(data, &marker) != nil:
-			marker = syncFailureMarker{Error: fmt.Sprintf("%s is not a marker ARS wrote", path)}
-		}
+	var stoppedBy, remove, stale []string
+	consider := func(path string, marker syncFailureMarker) {
 		switch {
 		case bootID != "" && bootIDPattern.MatchString(marker.BootID) && marker.BootID != bootID:
 			stale = append(stale, path)
@@ -239,24 +331,71 @@ func OpenSyncFailureMarkers(dirs ...string) error {
 		}
 	}
 
+	recordPath := filepath.Join(filepath.Clean(runtimeDir), runtimeRecordName)
+	record, err := os.OpenFile(recordPath, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return fmt.Errorf("ARS cannot open its runtime record %s (%v); give ARS's identity a directory there that only a reboot clears", recordPath, err)
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			_ = record.Close()
+		}
+	}()
+	data := make([]byte, runtimeRecordSize+1)
+	n, err := record.ReadAt(data, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("ARS cannot read its runtime record %s (%v); give ARS's identity a directory there that only a reboot clears", recordPath, err)
+	}
+	data = data[:n]
+	clearRecord := false
+	switch {
+	case len(data) == 0 || (len(data) == runtimeRecordSize && len(bytes.TrimRight(data, " ")) == 0):
+		clearRecord = true
+	case len(data) != runtimeRecordSize:
+		consider(recordPath, syncFailureMarker{Error: fmt.Sprintf("%s is not a record ARS wrote", recordPath)})
+	default:
+		consider(recordPath, decodeMarker(recordPath, data))
+		if len(stale) > 0 {
+			stale, clearRecord = nil, true
+		}
+	}
+
+	for _, dir := range markerDirs {
+		path := filepath.Join(dir, syncFailureMarkerName)
+		data, err := os.ReadFile(path)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+		case err != nil:
+			consider(path, syncFailureMarker{Error: fmt.Sprintf("cannot read %s: %v", path, err)})
+		default:
+			consider(path, decodeMarker(path, data))
+		}
+	}
+
+	if len(stoppedBy) > 0 {
+		recordedBy := "an earlier ARS process since the host started"
+		if len(remove) > 0 {
+			recordedBy = "an earlier ARS process"
+		}
+		failed := &failedSync{
+			err:    fmt.Errorf("recorded by %s: %s", recordedBy, strings.Join(stoppedBy, "; ")),
+			remove: remove,
+		}
+		firstSyncFailure.Store(failed)
+		log.Print(EarlierSyncFailedError{Err: failed.err, Remove: failed.remove}.Error())
+	}
 	for _, path := range stale {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove %s, which an ARS process left before the host rebooted: %w", path, err)
 		}
 	}
-	if len(stoppedBy) == 0 {
-		return nil
+	if clearRecord {
+		if err := writeRuntimeRecord(record, recordPath, bytes.Repeat([]byte{' '}, runtimeRecordSize)); err != nil {
+			return fmt.Errorf("ARS cannot write its runtime record %s (%v); give ARS's identity a directory there that only a reboot clears", recordPath, err)
+		}
 	}
-	recordedBy := "an earlier ARS process since the host started"
-	if len(remove) > 0 {
-		recordedBy = "an earlier ARS process"
-	}
-	failed := &failedSync{
-		err:    fmt.Errorf("recorded by %s: %s", recordedBy, strings.Join(stoppedBy, "; ")),
-		remove: remove,
-	}
-	firstSyncFailure.Store(failed)
-	log.Print(EarlierSyncFailedError{Err: failed.err, Remove: failed.remove}.Error())
+	runtimeRecord, runtimeRecordPath, keep = record, recordPath, true
 	return nil
 }
 

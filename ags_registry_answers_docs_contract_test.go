@@ -20,8 +20,7 @@ func TestAGSRegistryAnswersDocsContract(t *testing.T) {
 		"AGS reads at most 64 KiB of any ARS answer body: of a refusal, whose fields it does not read when the answer is longer, and of ARS's health answer, which does not count as healthy when it is longer",
 	)
 	assertContainsAll(t, ".docs/system_overview/observability.md AGS registry failure event", compactText(mustRead(t, ".docs/system_overview/observability.md")),
-		"AGS logs one more event at its outbound boundary to ARS: `artifact_registry_failure`",
-		"it carries ARS's HTTP status, the `error` and `digest` fields of ARS's JSON answer and the number of answer bytes AGS read, or the transport error; each text field is cut at 512 bytes. It does not carry ARS's answer.",
+		"AGS logs one more event at its outbound boundary to ARS: `artifact_registry_failure`, when an upload or registration failed and AGS answered its caller `503 artifact_registry_unavailable` without ARS's details (`.docs/system_overview/contracts.md`, section 5). Besides `trace_id`, `request_id`, `service`, `dependency` and the step, it carries ARS's HTTP status, the `error` and `digest` fields of ARS's JSON answer and the number of answer bytes AGS read, or the transport error; each text field is cut at 512 bytes. It does not carry ARS's answer.",
 		"logging full request or response bodies by default",
 	)
 	assertContainsAll(t, "Bring-Up runbook readiness row", compactText(mustRead(t, ".runbooks/system/Governed Execution ES System Bring-Up.md")),

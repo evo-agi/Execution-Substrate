@@ -182,7 +182,7 @@ func TestAnUnansweredRegistryRequestNamesTheStepButNotTheTransportError(t *testi
 	}
 	logged, _ := events[0]["error"].(string)
 	operation, _ := events[0]["operation"].(string)
-	if !strings.Contains(logged, address) || !strings.Contains(publishErr.Message, operation) || events[0]["status"] != nil || events[0]["answer_bytes"] != nil {
+	if !strings.Contains(logged, address) || !strings.HasPrefix(operation, "the upload of blob sha256:") || !strings.Contains(publishErr.Message, operation) || events[0]["status"] != nil || events[0]["answer_bytes"] != nil {
 		t.Fatalf("logged %v, want the step and the transport error naming %s", events[0], address)
 	}
 }
@@ -324,6 +324,45 @@ func TestRegistryAnswersAreReadWithinTheBound(t *testing.T) {
 	client.client = &http.Client{Timeout: time.Minute, Transport: &answeringTransport{statuses: map[string]int{"GET /health": http.StatusOK}, answered: "GET /health", body: short}}
 	if !client.checkReady(context.Background()) {
 		t.Fatal("a short healthy answer does not count as healthy")
+	}
+}
+
+// The bound is exact: a refusal of exactly maxRegistryAnswerBytes is read
+// whole and logged as not cut, one byte more is cut; a health answer that
+// ends exactly at the bound is decoded, one that ends a byte later is not.
+func TestTheRegistryAnswerBoundIsExact(t *testing.T) {
+	for _, extra := range []int{0, 1} {
+		buffer := captureLog(t)
+		answer := newEndlessAnswer(`{"error":"x"`, maxRegistryAnswerBytes+extra)
+		transport := &answeringTransport{
+			statuses: map[string]int{"PUT /v1/blobs/": http.StatusInternalServerError, "POST /v1/artifacts:register": http.StatusCreated},
+			answered: "PUT /v1/blobs/",
+			body:     answer,
+		}
+		if publishErr, _ := publishToRegistryURL(t, "https://registry.invalid", &http.Client{Transport: transport}); publishErr == nil {
+			t.Fatalf("answer of %d bytes: the publish succeeded", maxRegistryAnswerBytes+extra)
+		}
+		events := registryFailureEvents(t, buffer)
+		if len(events) != 1 {
+			t.Fatalf("answer of %d bytes: events = %v", maxRegistryAnswerBytes+extra, events)
+		}
+		truncated, _ := events[0]["answer_truncated"].(bool)
+		if truncated != (extra == 1) || events[0]["answer_bytes"] != float64(maxRegistryAnswerBytes) {
+			t.Fatalf("answer of %d bytes: logged %v, want %d bytes, cut only when longer", maxRegistryAnswerBytes+extra, events[0], maxRegistryAnswerBytes)
+		}
+	}
+
+	healthy := `{"status":"healthy","ready":true}`
+	for _, extra := range []int{0, 1} {
+		padded := newEndlessAnswer("", maxRegistryAnswerBytes+extra)
+		copy(padded.content[maxRegistryAnswerBytes+extra-len(healthy):], healthy)
+		client := &dependencyClient{
+			baseURL: mustParseURL(t, "https://registry.invalid"),
+			client:  &http.Client{Timeout: time.Minute, Transport: &answeringTransport{statuses: map[string]int{"GET /health": http.StatusOK}, answered: "GET /health", body: padded}},
+		}
+		if got := client.checkReady(context.Background()); got != (extra == 0) {
+			t.Fatalf("health answer of %d bytes: healthy = %v, want %v", maxRegistryAnswerBytes+extra, got, extra == 0)
+		}
 	}
 }
 

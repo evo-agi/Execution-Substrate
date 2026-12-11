@@ -305,6 +305,26 @@ generate_supported_local_signing_keys "$SUPPORTED_LOCAL_PROOF_DIR"`); err != nil
 	if _, err := os.Lstat(s.signingDir()); !os.IsNotExist(err) {
 		t.Fatalf("the signing folder is still there after the render: %v", err)
 	}
+	// ARS records a failed sync in its runtime directory first and does not
+	// start without one (.docs/system_overview/contracts.md, section 6): the
+	// proof root keeps it at ars-runtime, which the renderer creates 0700.
+	var arsConfig struct {
+		Storage map[string]string `json:"storage"`
+	}
+	data, err := os.ReadFile(filepath.Join(s.proof, "ars.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &arsConfig); err != nil {
+		t.Fatal(err)
+	}
+	runtimeDir := filepath.Join(s.proof, "ars-runtime")
+	if arsConfig.Storage["runtime_dir"] != runtimeDir {
+		t.Fatalf("ars.json storage.runtime_dir = %q, want %q", arsConfig.Storage["runtime_dir"], runtimeDir)
+	}
+	if info, err := os.Lstat(runtimeDir); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		t.Fatalf("ARS runtime directory = %v (err=%v), want a directory of mode 0700", info, err)
+	}
 }
 
 // TestSupportedLocalRendererRefusesASigningKeyFileAnotherUserOwns needs a

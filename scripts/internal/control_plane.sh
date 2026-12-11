@@ -182,15 +182,16 @@ control_plane_operator_user() {
 # rule is emulated.
 #
 # On the host, as the caller, the check only reads the config:
-# storage.root_dir and storage.index_file must be absolute paths written in
-# normal form (no surrounding whitespace, no "." or ".." component, no
-# repeated or trailing slash). ARS opens both strings exactly as written,
-# while its mounts are built from their normal form, so only a path already in
-# normal form names the same file for ARS as for its mounts and for this check.
-# The root is created as the caller when it is missing (otherwise Docker would
-# create the bind source as root), and the index file must already exist as a
-# regular file, not a symbolic link (ARS refuses to start without it, and
-# replaces it with a regular file at its first write).
+# storage.root_dir, storage.index_file and storage.runtime_dir must be
+# absolute paths written in normal form (no surrounding whitespace, no "." or
+# ".." component, no repeated or trailing slash). ARS opens these strings
+# exactly as written, while its mounts are built from their normal form, so
+# only a path already in normal form names the same file for ARS as for its
+# mounts and for this check. The root and the runtime directory are created
+# as the caller when they are missing (otherwise Docker would create the bind
+# source as root), and the index file must already exist as a regular file,
+# not a symbolic link (ARS refuses to start without it, and replaces it with a
+# regular file at its first write).
 #
 # In the container, as ARS's identity, it then:
 #   1. changes into every directory on the way to the storage root and to the
@@ -206,14 +207,19 @@ control_plane_operator_user() {
 #      follow one. It removes the files it created in batches, the files of
 #      every 256 walked directories and the rest when the walk is done, and
 #      refuses the first directory where one could not be removed;
-#   4. last, only when everything above passed, writes the index the way ARS
+#   4. changes into every directory on the way to the runtime directory and
+#      opens ARS's runtime record there for reading and writing, creating it
+#      empty when it is missing, as ARS does at startup (an empty record holds
+#      no failed sync);
+#   5. last, only when everything above passed, writes the index the way ARS
 #      does: a new 0600 file with the index's current content, renamed over
 #      it. The index then belongs to ARS's identity, as after ARS's first write.
 # Each step is one ARS takes, so a refusal names a step ARS would fail.
 # The walk starts no process per directory (the shell's own cd, redirections
 # and pattern matching do the work), because ARS's sha256/xx/yy layout grows to
-# 65,794 directories. A refusal before step 4 leaves storage as it was, except
-# for a root created in the host step and a file the check could not remove.
+# 65,794 directories. A refusal before step 5 leaves storage as it was, except
+# for a root or runtime directory created in the host step, an empty runtime
+# record created in step 4, and a file the check could not remove.
 # So does a check stopped by SIGHUP, SIGINT or SIGTERM: the host part passes
 # the signal on to the probe and waits for it, and the probe removes its files
 # before it exits. A probe killed outright, for example by docker rm -f, can
@@ -259,6 +265,7 @@ cfg = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 storage = cfg.get("storage") if isinstance(cfg.get("storage"), dict) else {}
 root_dir = storage.get("root_dir") if isinstance(storage.get("root_dir"), str) else ""
 index_file = storage.get("index_file") if isinstance(storage.get("index_file"), str) else ""
+runtime_dir = storage.get("runtime_dir") if isinstance(storage.get("runtime_dir"), str) else ""
 
 
 def refuse(message, path=None, fix=None, recursive=False):
@@ -293,6 +300,7 @@ def configured_path(key, value):
 
 root = configured_path("root_dir", root_dir)
 index = configured_path("index_file", index_file)
+runtime = configured_path("runtime_dir", runtime_dir)
 
 # The caller must be able to reach both paths to create the root and to see
 # the index; a permission error is a refusal with the path, not a traceback.
@@ -320,6 +328,20 @@ if stat.S_ISLNK(index_info.st_mode):
     refuse(f"storage.index_file must be a regular file, not a symbolic link, because ARS replaces it with a regular file at its first write: {index}")
 if not stat.S_ISREG(index_info.st_mode):
     refuse(f"storage.index_file must be an existing regular file: {index}")
+try:
+    runtime_info = os.stat(runtime)
+except FileNotFoundError:
+    try:
+        runtime.mkdir(mode=0o700, parents=True)
+        runtime_info = os.stat(runtime)
+    except OSError as error:
+        refuse(f"cannot create storage.runtime_dir as you: {runtime} ({error.strerror})")
+except NotADirectoryError:
+    refuse(f"storage.runtime_dir is not a directory: {runtime}")
+except OSError as error:
+    refuse(f"cannot reach storage.runtime_dir as you: {runtime} ({error.strerror}); you need search permission on every directory above it")
+if not stat.S_ISDIR(runtime_info.st_mode):
+    refuse(f"storage.runtime_dir is not a directory: {runtime}")
 
 # A refusal of the probe is one record, the only thing it prints on stdout:
 # REFUSE, the kind, the message and the path, separated by tabs. The path
@@ -328,6 +350,7 @@ PROBE = r'''
 set -u
 root=$1
 index=$2
+runtime=$3
 dir=${index%/*}
 [ -n "$dir" ] || dir=/
 current_tmp=
@@ -469,6 +492,8 @@ remove_walk_files
 exec 3>&-
 rm -f -- "$list"
 list=
+reach "$runtime" runtime "ARS cannot search this directory on its way to storage.runtime_dir"
+true 2>/dev/null 4<> "$runtime/ars-sync-state" || refuse runtime "$runtime/ars-sync-state" "ARS cannot open its runtime record for reading and writing"
 current_tmp=$(mktemp -p "$dir" .artifact-index-check.XXXXXX 2>/dev/null) || {
   current_tmp=
   refuse "index directory" "$dir" "ARS cannot create files in this directory"
@@ -482,7 +507,7 @@ current_tmp=
 command = ["docker", "run", "--rm", "--name", CONTAINER_NAME, "--network", "none", "--user", IDENTITY]
 for spec in MOUNT_SPECS:
     command += ["-v", spec]
-command += ["--entrypoint", "/bin/sh", IMAGE, "-c", PROBE, "ars-storage-probe", str(root), str(index)]
+command += ["--entrypoint", "/bin/sh", IMAGE, "-c", PROBE, "ars-storage-probe", str(root), str(index), str(runtime)]
 # Stopped by SIGHUP, SIGINT or SIGTERM, the check passes the first such signal
 # on to the docker client, which passes it on to the probe, and waits until the
 # probe has removed its files and ended. Only the first: the docker client
@@ -543,6 +568,8 @@ if result.returncode == 42 and record.startswith("REFUSE\t"):
             refuse(message, path, fix=index.parent)
         if kind == "index":
             refuse(message, path, fix=index)
+        if kind == "runtime":
+            refuse(message, path, fix=runtime)
         if kind == "remove":
             # It created the file a moment ago, so ownership and modes are not
             # the cause.
@@ -615,10 +642,13 @@ walk(cfg)
 if service == "ars":
     root_dir = get_path("storage", "root_dir")
     index_file = get_path("storage", "index_file")
+    runtime_dir = get_path("storage", "runtime_dir")
     if root_dir and os.path.isabs(root_dir):
         rw_dirs.add(os.path.normpath(root_dir))
     if index_file and os.path.isabs(index_file):
         rw_dirs.add(os.path.normpath(str(pathlib.Path(index_file).parent)))
+    if runtime_dir and os.path.isabs(runtime_dir):
+        rw_dirs.add(os.path.normpath(runtime_dir))
 elif service == "es":
     staging_root = get_path("execution", "staging_root_dir")
     results_root = get_path("execution", "results_root_dir")

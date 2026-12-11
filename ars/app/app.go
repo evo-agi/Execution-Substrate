@@ -42,7 +42,7 @@ func New(cfg config.Config) (*App, error) {
 
 	// Before anything is written: a sync that failed in an earlier ARS
 	// process since the host started keeps this one's writes stopped.
-	if err := store.OpenSyncFailureMarkers(cfg.Storage.RootDir, filepath.Dir(cfg.Storage.IndexFile)); err != nil {
+	if err := store.OpenSyncFailureRecords(cfg.Storage.RuntimeDir, cfg.Storage.RootDir, filepath.Dir(cfg.Storage.IndexFile)); err != nil {
 		return nil, err
 	}
 
