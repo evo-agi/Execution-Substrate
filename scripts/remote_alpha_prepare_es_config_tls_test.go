@@ -1659,6 +1659,22 @@ printf '%s\n%s' "${remote_alpha_es_config_tls_prep_backup_root_dir_default}" "${
 	if info, err := os.Stat(filepath.Dir(root)); err != nil || !info.IsDir() {
 		t.Fatalf("the backup root's parent %s is not a folder of the test: %v", filepath.Dir(root), err)
 	}
+	// The default is the running test's own folder, not one that tests
+	// share: it is gone once the test that ran the helper has ended.
+	var subtestRoot string
+	t.Run("default root goes with its test", func(t *testing.T) {
+		output, err := runSourcedESConfigTLSPrepHelper(t, env, printBackupRoot)
+		if err != nil {
+			t.Fatalf("print the backup root: %v\n%s", err, output)
+		}
+		_, subtestRoot, _ = strings.Cut(string(output), "\n")
+	})
+	if !filepath.IsAbs(subtestRoot) {
+		t.Fatalf("the subtest's run printed backup root %q, want an absolute folder", subtestRoot)
+	}
+	if _, err := os.Lstat(filepath.Dir(subtestRoot)); !os.IsNotExist(err) {
+		t.Fatalf("a run that names no backup root backs up under %s, which outlives the test that ran it (%v)", filepath.Dir(subtestRoot), err)
+	}
 
 	named := filepath.Join(tmpDir, "named-backup-root")
 	output, err = runSourcedESConfigTLSPrepHelper(t, append(env, "REMOTE_ALPHA_TEST_BACKUP_ROOT="+named), printBackupRoot)

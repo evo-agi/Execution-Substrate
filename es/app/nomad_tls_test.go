@@ -335,27 +335,37 @@ func TestNomadHarnessReadsShareConnections(t *testing.T) {
 
 // TestNomadHarnessBuildsNoOtherConnectionPool keeps every connection pool to
 // a test Nomad the one TestNomadHarnessReadsShareConnections measures. In the
-// es/app test files:
+// es/app test files, in function bodies and package-level declarations alike:
 //   - a selector named transport (nomadTLSMaterial's method, called or not,
-//     and nomadHarness's pool field) appears only in sharedTransport, which
-//     builds the harness's one pool, and newMountedSourceRegistrationProxy,
-//     which builds one long-lived pool per proxy;
+//     and nomadHarness's pool field) appears only in nomadHarness's
+//     sharedTransport, which builds the harness's one pool, and in the
+//     function newMountedSourceRegistrationProxy, which builds one
+//     long-lived pool per proxy;
 //   - nomadTLSMaterial's clientTLSConfig (no arguments, or not called; the
 //     TLS fixture's clientTLSConfig always takes three) appears only in
-//     transport;
-//   - no nomadHarness method has an http.Transport composite literal.
+//     nomadTLSMaterial's transport;
+//   - no nomadHarness method's body names the http.Transport type (in a
+//     composite literal, new, a var or a conversion), and no package-level
+//     type is http.Transport under another name.
 //
-// It is a syntax check: a pool built from the CA file's bytes outside a
-// harness method, or a transport cloned from another one, is not caught.
+// A function is matched by its receiver's type and its name together, so a
+// free function, or another type's method, with an allowed name is refused.
+// It is a syntax check and does not follow types: a pool built from the CA
+// file's bytes outside a harness method, through a type that embeds
+// http.Transport, or cloned from another transport, is not caught.
 func TestNomadHarnessBuildsNoOtherConnectionPool(t *testing.T) {
 	dir := filepath.Join(repoRootFromTestFile(t), "es", "app")
 	files, err := filepath.Glob(filepath.Join(dir, "*_test.go"))
 	if err != nil || len(files) == 0 {
 		t.Fatalf("list es/app test files: %v (%d files)", err, len(files))
 	}
-	allowed := map[string][]string{
-		"transport":       {"sharedTransport", "newMountedSourceRegistrationProxy"},
-		"clientTLSConfig": {"transport"},
+	// function names a function by its receiver's type ("" for a free
+	// function) and its name. A package-level declaration that is not a
+	// function is function{}, which no row allows.
+	type function struct{ receiver, name string }
+	allowed := map[string][]function{
+		"transport":       {{"nomadHarness", "sharedTransport"}, {"", "newMountedSourceRegistrationProxy"}},
+		"clientTLSConfig": {{"nomadTLSMaterial", "transport"}},
 	}
 	var found []string
 	fset := token.NewFileSet()
@@ -379,24 +389,48 @@ func TestNomadHarnessBuildsNoOtherConnectionPool(t *testing.T) {
 				found = append(found, fset.PositionFor(spec.Pos(), false).String()+": net/http imported as "+httpName)
 			}
 		}
+		// isHTTPTransport reports whether expr is net/http's Transport type
+		// as this file names it.
+		isHTTPTransport := func(expr ast.Expr) bool {
+			selector, ok := expr.(*ast.SelectorExpr)
+			if !ok || selector.Sel.Name != "Transport" {
+				return false
+			}
+			pkg, ok := selector.X.(*ast.Ident)
+			return ok && httpName != "" && pkg.Name == httpName
+		}
 		for _, decl := range file.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Body == nil {
-				continue
-			}
-			harnessMethod := false
-			if fn.Recv != nil && len(fn.Recv.List) == 1 {
-				receiver := fn.Recv.List[0].Type
-				if star, ok := receiver.(*ast.StarExpr); ok {
-					receiver = star.X
+			// A function's body, or a whole package-level declaration (a
+			// var's initializer can hold a function literal).
+			var body ast.Node = decl
+			where, label := function{}, "a package-level declaration"
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				if fn.Body == nil {
+					continue
 				}
-				if ident, ok := receiver.(*ast.Ident); ok && ident.Name == "nomadHarness" {
-					harnessMethod = true
+				body, where.name, label = fn.Body, fn.Name.Name, fn.Name.Name
+				if fn.Recv != nil && len(fn.Recv.List) == 1 {
+					receiver := fn.Recv.List[0].Type
+					if star, ok := receiver.(*ast.StarExpr); ok {
+						receiver = star.X
+					}
+					if ident, ok := receiver.(*ast.Ident); ok {
+						where.receiver = ident.Name
+						label = ident.Name + "." + fn.Name.Name
+					}
 				}
 			}
+			if general, ok := decl.(*ast.GenDecl); ok && general.Tok == token.TYPE {
+				for _, spec := range general.Specs {
+					if typeSpec, ok := spec.(*ast.TypeSpec); ok && isHTTPTransport(typeSpec.Type) {
+						found = append(found, fmt.Sprintf("%s: type %s is http.Transport under another name", fset.PositionFor(typeSpec.Pos(), false), typeSpec.Name.Name))
+					}
+				}
+			}
+			harnessMethod := where.receiver == "nomadHarness"
 			// The TLS fixture's clientTLSConfig is called with arguments.
 			calledWithArguments := map[*ast.SelectorExpr]bool{}
-			ast.Inspect(fn.Body, func(node ast.Node) bool {
+			ast.Inspect(body, func(node ast.Node) bool {
 				if call, ok := node.(*ast.CallExpr); ok && len(call.Args) > 0 {
 					if selector, ok := call.Fun.(*ast.SelectorExpr); ok {
 						calledWithArguments[selector] = true
@@ -404,22 +438,20 @@ func TestNomadHarnessBuildsNoOtherConnectionPool(t *testing.T) {
 				}
 				return true
 			})
-			ast.Inspect(fn.Body, func(node ast.Node) bool {
-				switch value := node.(type) {
-				case *ast.SelectorExpr:
-					name := value.Sel.Name
-					if name == "clientTLSConfig" && calledWithArguments[value] {
-						return true
-					}
-					if functions, ok := allowed[name]; ok && !slices.Contains(functions, fn.Name.Name) {
-						found = append(found, fmt.Sprintf("%s: %s in %s", fset.PositionFor(value.Pos(), false), name, fn.Name.Name))
-					}
-				case *ast.CompositeLit:
-					if selector, ok := value.Type.(*ast.SelectorExpr); ok && harnessMethod && selector.Sel.Name == "Transport" {
-						if pkg, ok := selector.X.(*ast.Ident); ok && httpName != "" && pkg.Name == httpName {
-							found = append(found, fmt.Sprintf("%s: http.Transport literal in nomadHarness method %s", fset.PositionFor(value.Pos(), false), fn.Name.Name))
-						}
-					}
+			ast.Inspect(body, func(node ast.Node) bool {
+				selector, ok := node.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				name := selector.Sel.Name
+				if name == "clientTLSConfig" && calledWithArguments[selector] {
+					return true
+				}
+				if functions, ok := allowed[name]; ok && !slices.Contains(functions, where) {
+					found = append(found, fmt.Sprintf("%s: %s in %s", fset.PositionFor(selector.Pos(), false), name, label))
+				}
+				if harnessMethod && isHTTPTransport(selector) {
+					found = append(found, fmt.Sprintf("%s: http.Transport in nomadHarness method %s", fset.PositionFor(selector.Pos(), false), where.name))
 				}
 				return true
 			})

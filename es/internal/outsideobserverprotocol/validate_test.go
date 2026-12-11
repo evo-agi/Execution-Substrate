@@ -1257,8 +1257,8 @@ func TestFixedRoleIdentityAndWaitValuesRefuseOthers(t *testing.T) {
 	// ObserverHello and ReceiverHello, and NamespaceDrained's
 	// waitid_all_result. Each accepts its value and refuses, alone and with
 	// every hash recomputed, the value in another case, with one character
-	// more or one less, the empty string and, for a SPIFFE ID, the other
-	// side's ID.
+	// more or one less, the empty string, the value with a space before or
+	// after it and, for a SPIFFE ID, the other side's ID.
 	const observer = "spiffe://governed-execution.local/es/r6j/outsideobserver"
 	const receiver = "spiffe://governed-execution.local/es/r6j/receiver"
 	otherSide := map[string]string{observer: receiver, receiver: observer}
@@ -1267,7 +1267,7 @@ func TestFixedRoleIdentityAndWaitValuesRefuseOthers(t *testing.T) {
 		if otherCase == want {
 			otherCase = strings.ToLower(want)
 		}
-		values := [][2]string{{"other-case", otherCase}, {"one-more", want + "x"}, {"one-less", want[:len(want)-1]}, {"empty", ""}}
+		values := [][2]string{{"other-case", otherCase}, {"one-more", want + "x"}, {"one-less", want[:len(want)-1]}, {"empty", ""}, {"leading-space", " " + want}, {"trailing-space", want + " "}}
 		if other, ok := otherSide[want]; ok {
 			values = append(values, [2]string{"other-side", other})
 		}
