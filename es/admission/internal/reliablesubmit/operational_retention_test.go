@@ -684,6 +684,57 @@ provider_observation_at_unix_ns=updated_at_unix_ns+1, latest_operation_kind=9`
 			}
 		})
 	}
+	// An expiry changes no column but its own. Each other column the expiry
+	// rule names, changed alone in an otherwise valid expiry, is refused by
+	// that rule before any other rule of the table answers. Where the table's
+	// shape allows a change of that column alone (the phase within 3, 4, 5
+	// and 7, an accepted row's receipt and observation), the expiry rule is
+	// the only rule that refuses it.
+	// The store holds at most four claims, so the row that has only been
+	// established lives in a second store.
+	other := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	if other.establish(other.base) != OperationalApplied {
+		t.Fatal("establish")
+	}
+	fresh := other.base
+	for _, tc := range []struct {
+		column, value string
+		store         *operationalStoreFixture
+		base          durableClaimRecord
+	}{
+		{"phase_tag", "4", f, marked},
+		{"run_ref", "randomblob(32)", other, fresh},
+		{"receipt_ref", "randomblob(32)", f, accepted},
+		{"assigned_at_unix_ns", "updated_at_unix_ns+1", other, fresh},
+		{"effect_intent_ref", "randomblob(32)", other, fresh},
+		{"effect_intent_at_unix_ns", "updated_at_unix_ns+1", other, fresh},
+		{"staging_ref", "randomblob(32)", other, fresh},
+		{"staging_at_unix_ns", "updated_at_unix_ns+1", other, fresh},
+		{"dispatch_ref", "randomblob(32)", f, staged},
+		{"dispatch_at_unix_ns", "updated_at_unix_ns+1", f, staged},
+		{"provider_observation_kind", "3", f, marked},
+		{"provider_observation_ref", "randomblob(32)", f, accepted},
+		{"provider_observation_at_unix_ns", "provider_observation_at_unix_ns+1", f, accepted},
+	} {
+		t.Run("expiry that changes "+tc.column, func(t *testing.T) {
+			s := tc.store
+			before := s.row(tc.base)
+			queued := s.count("SELECT count(*) FROM reliable_submit_custody_disposal")
+			_, err := s.c.base.store.db.ExecContext(ctx, "UPDATE reliable_submit_claims SET "+expiry+", "+tc.column+"="+tc.value+
+				" WHERE claim_rowid=?", s.row(tc.base)["claim_rowid"].(int64))
+			if err == nil || !strings.Contains(err.Error(), "invalid operational expiry") {
+				t.Fatalf("raw write: %v", err)
+			}
+			if !reflect.DeepEqual(before, s.row(tc.base)) || queued != s.count("SELECT count(*) FROM reliable_submit_custody_disposal") {
+				t.Fatal("a refused write changed the store")
+			}
+		})
+	}
+	// Control: the same expiry without the extra column applies there.
+	if _, err := other.c.base.store.db.ExecContext(ctx, "UPDATE reliable_submit_claims SET "+expiry+" WHERE claim_rowid=?",
+		other.row(fresh)["claim_rowid"].(int64)); err != nil || other.row(fresh)["retention_state"] != int64(3) {
+		t.Fatalf("raw expiry of the established row: %v", err)
+	}
 	// Controls: with the domain withdrawn and both keys retired, the store
 	// still takes a refusal record and an expiry, which send nothing.
 	if err := f.c.WithdrawOperationalAdmission(ctx, f.token); err != nil {
