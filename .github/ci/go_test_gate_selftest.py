@@ -5703,12 +5703,55 @@ class WorkflowChecks:
         # "defaults: run: shell:" at the level of the workflow or of a job,
         # or "shell:" or "working-directory:" in a step, changes what every
         # command of those steps does ("shell: true {0}" makes each one pass).
-        # The keys are refused at any level and in any YAML spelling that a
-        # line shows: plain, quoted, or in a flow mapping.
+        # The keys are refused at any level in the spellings that these line
+        # checks know: plain, quoted, in a flow mapping and, below, a line
+        # that starts with an explicit key or an escaped quoted key. Any other
+        # spelling is held only by the hash of the whole file (see
+        # test_the_workflow_file_is_the_text_that_was_reviewed) until a YAML
+        # parser replaces these line checks.
         key = re.compile("(?:^|[\\s{,])[\"']?(?:defaults|shell|working-directory)[\"']?\\s*:")
         self.assertEqual(
             [line for line in self.lines if not line.startswith("#") and key.search(line)], []
         )
+        # Nor may a line start with a key in a spelling that does not show
+        # its name: an explicit key ("? shell" on one line, ": value" on the
+        # next) or a quoted key written with an escape ("s\\x68ell"). The
+        # workflows use neither. Such a key inside a flow mapping, after
+        # another key on its line, is left to the hash of the whole file.
+        hidden = re.compile(r"^(?:- )?(?:\?(?:\s|$)|[\"'][^\"']*\\)")
+        self.assertEqual(
+            [line for line in self.lines if not line.startswith("#") and hidden.search(line)], []
+        )
+
+    def test_every_environment_variable_is_one_that_the_self_check_names(self):
+        # A variable that bash reads when it starts changes what every
+        # command of a run step does, as a default shell would: BASH_ENV
+        # names a file that bash runs first (its value is expanded, so it
+        # can run a command itself), and BASH_FUNC_python3%% defines a
+        # function python3. Set for the workflow, a job or a step, either
+        # turns "python3 ..." into a command that does nothing and passes.
+        # So every env: block, at any level, names only the variables that
+        # this class lists, and env: is written only as a plain block key.
+        # As in the test above, that holds for the spellings that a line
+        # shows. Any other spelling, a variable that a step writes to
+        # GITHUB_ENV, and the values of the listed variables are held by the
+        # hash of the whole file (some values also by tests of their own).
+        lines = self.raw.decode("utf-8").split("\n")
+        key = re.compile("(?:^|[\\s{,])[\"']?env[\"']?\\s*:")
+        found = []
+        for number, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith("#") or not key.search(stripped):
+                continue
+            self.assertIn(stripped, ("env:", "- env:"), line)
+            depth = len(line) - len(line.lstrip()) + (2 if stripped.startswith("- ") else 0)
+            for below in lines[number + 1:]:
+                if not below.strip() or below.strip().startswith("#"):
+                    continue
+                if len(below) - len(below.lstrip()) <= depth:
+                    break
+                found.append(below.strip().split(":")[0])
+        self.assertEqual(sorted(set(found)), sorted(self.environment))
 
     def test_every_action_is_pinned_to_a_full_commit_sha(self):
         uses = [line for line in self.lines if line.startswith(("uses:", "- uses:"))]
@@ -5863,6 +5906,8 @@ class WorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
     required = "build, vet and test"
     check_shards = []
     limits = {"check": 30, "shard": 120, "test": 10}
+    environment = ["AWS_EC2_METADATA_DISABLED", "ENVIRONMENT_ONLY_TESTS", "GATE_SHARD", "GATE_SHARDS",
+                   "GOFLAGS", "GOTOOLCHAIN", "GO_TEST_GATE_JOBS"]
 
     def test_the_gate_commands_are_present_in_their_jobs(self):
         self.assertEqual(
@@ -5911,8 +5956,11 @@ class WorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
             [line for line in self.job["check"] if line.startswith("- ")][:2],
             ["- name: Check out", "- name: Merged files are the pull request's own"],
         )
-        # The step is its name and its command, nothing more: no shell, env,
-        # if or continue-on-error can change what the command does or means.
+        # The step is its name and its command, nothing more: no key of the
+        # step (shell, env, if, continue-on-error, working-directory) can
+        # change what the command does or means. What the job or the
+        # workflow sets around it is refused by the tests of WorkflowChecks
+        # in the forms that they name.
         start = self.job["check"].index("- name: Merged files are the pull request's own")
         step = [self.job["check"][start]]
         for line in self.job["check"][start + 1:]:
@@ -6080,6 +6128,8 @@ class MacOSWorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
     # takes one macOS runner fewer.
     check_shards = ["scripts-gate"]
     limits = {"check": 120, "shard": 120, "test": 10}
+    environment = ["ENVIRONMENT_ONLY_TESTS", "GATE_SHARD", "GATE_SHARDS", "GOFLAGS", "GOTOOLCHAIN",
+                   "GO_TEST_GATE_JOBS", "TESTED_PACKAGES"]
 
     def test_the_gate_commands_are_present_in_their_jobs_for_the_named_packages(self):
         shard = (
