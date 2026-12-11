@@ -8266,7 +8266,12 @@ redeploy, to an ES build from before the run submitter rule
 (`.docs/execution_lifecycle/contracts.md` section 4, run submitter) undoes
 that rule until ES is upgraded again: the older ES answers every run to
 every allowed caller, and a result retained under `result.commit.v2`
-answers `result_unavailable` on it.
+answers `result_unavailable` on it. After the upgrade, a run the older ES
+submitted answers `execution_not_found` to every caller, its submitter
+included, and a result the older ES retained is never served through ES
+(`result_unavailable` while Nomad holds a job that names the caller as its
+submitter, `execution_not_found` otherwise); the operator can still read
+both on the host.
 
 The tests (`scripts/remote_alpha_upgrade_es_test.go`,
 `scripts/remote_alpha_upgrade_es_host_test.go` and

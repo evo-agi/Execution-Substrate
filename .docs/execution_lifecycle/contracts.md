@@ -334,10 +334,15 @@ These labels are intentionally different. A contract may be live today, relied o
 - `:submit` refuses, before any staging or Nomad effect, a request whose
   context carries no authenticated caller. Through the API that cannot
   happen.
-- A job without that meta and a result with only a `result.commit.v1` record
-  belong to runs submitted before this rule. They have no recorded submitter
-  and answer `execution_not_found` to every caller. ES migrates and deletes
-  nothing: the operator can still read them on the host.
+- A job without that meta belongs to a run that an ES from before this
+  rule submitted, before the rule took effect or during a rollback to such
+  an ES (below). It has no recorded submitter and answers
+  `execution_not_found` to every caller, the caller that submitted it
+  included. A result with only a `result.commit.v1` record was retained by
+  such an ES and is never served: while Nomad holds a job that names the
+  caller as its submitter, that caller gets `result_unavailable` (section
+  9), and every other answer is `execution_not_found`. ES migrates, repairs
+  and deletes nothing: the operator can still read them on the host.
 - No caller may act on every run, the operator's identity included. To stop
   another caller's run, such as a revoked caller's, the operator stops its
   Nomad job on the host (runbook "Governed Execution ES Revoke An Artifact Or
@@ -351,7 +356,10 @@ These labels are intentionally different. A contract may be live today, relied o
   and it reads only `result.commit.v1` records, so a result retained under
   `result.commit.v2` answers `result_unavailable` on it. The older ES
   neither changes nor replaces a v2 record, so after the upgrade those
-  results answer their submitters again.
+  results answer their submitters again. What the older ES did stays after
+  the upgrade: the runs it submitted have no run submitter, and the results
+  it retained have only a `result.commit.v1` record, so they answer as the
+  bullet above says, to their submitter too.
 - Limits: the answers are the same, their timing is not claimed to be. A
   name issued again to another holder would get the name's earlier runs, so
   a revoked name is never issued again.

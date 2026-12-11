@@ -406,13 +406,24 @@ func TestRetainedResultRecordOfTheEmptySubmitterIsNotServedWithoutACaller(t *tes
 }
 
 // Status and logs retain a finished run's result for the submitter the job
-// check proved, not for another caller and not for no one: a submitter that
-// read only the run's status or only its logs is served the retained result
-// after Nomad removed the job, without Nomad, and another caller then gets
-// execution_not_found.
+// check proved, not for another caller and not for no one, at every place
+// they retain: a submitter that read only the run's status or only its logs
+// is served the retained result after Nomad removed the job, without Nomad,
+// and another caller then gets execution_not_found.
 func TestStatusAndLogsRetainTheResultForTheCheckedSubmitter(t *testing.T) {
-	for _, route := range []string{"status", "logs"} {
-		t.Run(route, func(t *testing.T) {
+	const terminalAllocation = `{"ID":"alloc-1","ClientStatus":"complete","TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":0}]}}}`
+	for _, test := range []struct {
+		name        string
+		route       string
+		allocations string
+		allocation  string
+	}{
+		{"status of a finished task", "status", `[{"ID":"alloc-1","ModifyIndex":1}]`, terminalAllocation},
+		{"status of a dead job with no allocation left", "status", `[]`, ""},
+		{"status of a terminal allocation without the task's state", "status", `[{"ID":"alloc-1","ModifyIndex":1}]`, `{"ID":"alloc-1","ClientStatus":"complete","TaskStates":{}}`},
+		{"logs of a finished task", "logs", `[{"ID":"alloc-1","ModifyIndex":1}]`, terminalAllocation},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			service, locator, _ := newResultTestService(t)
 			custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
 			if err := custody.writeFile("run/result/summary.txt", []byte("finished"), stableStageFileMode); err != nil {
@@ -429,44 +440,43 @@ func TestStatusAndLogsRetainTheResultForTheCheckedSubmitter(t *testing.T) {
 					http.Error(w, "job not found", http.StatusNotFound)
 					return
 				}
-				switch r.URL.Path {
-				case "/v1/job/exec-" + locator.RunID:
+				switch {
+				case r.URL.Path == "/v1/job/exec-"+locator.RunID:
 					_, _ = w.Write([]byte(`{"ID":"exec-` + locator.RunID + `","Status":"dead",` + testSubmitterJobMeta + `}`))
-				case "/v1/job/exec-" + locator.RunID + "/allocations":
-					_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1}]`))
-				case "/v1/allocation/alloc-1":
-					_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"complete","TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":0}]}}}`))
-				case "/v1/client/fs/logs/alloc-1":
+				case r.URL.Path == "/v1/job/exec-"+locator.RunID+"/allocations":
+					_, _ = w.Write([]byte(test.allocations))
+				case r.URL.Path == "/v1/allocation/alloc-1" && test.allocation != "":
+					_, _ = w.Write([]byte(test.allocation))
+				case r.URL.Path == "/v1/client/fs/logs/alloc-1" && test.route == "logs":
 					_, _ = w.Write([]byte("logs\n"))
 				default:
 					t.Errorf("unexpected Nomad request %s %q", r.Method, r.URL.Path)
 					http.Error(w, "unexpected", http.StatusInternalServerError)
 				}
 			}))
-			var err *Error
-			if route == "status" {
-				_, err = service.Status(testCallerContext(), locator.RunID)
-			} else {
-				_, err = service.Logs(testCallerContext(), locator.RunID)
-			}
-			if err != nil {
-				t.Fatalf("the submitter's %s: %+v", route, err)
+			if test.route == "status" {
+				status, err := service.Status(testCallerContext(), locator.RunID)
+				if err != nil || !status.Terminal {
+					t.Fatalf("the submitter's status: %+v, err=%+v; want terminal", status, err)
+				}
+			} else if _, err := service.Logs(testCallerContext(), locator.RunID); err != nil {
+				t.Fatalf("the submitter's logs: %+v", err)
 			}
 			recordBytes, readErr := os.ReadFile(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName))
 			if readErr != nil {
-				t.Fatalf("%s retained no record: %v", route, readErr)
+				t.Fatalf("%s retained no record: %v", test.route, readErr)
 			}
 			if lines := strings.Split(string(recordBytes), "\n"); len(lines) != 12 || lines[4] != "submitter_sha256="+hex.EncodeToString(testRunSubmitterDigestOf(testGrantCaller)) {
-				t.Fatalf("the record %s retained does not name the run's submitter:\n%s", route, recordBytes)
+				t.Fatalf("the record %s retained does not name the run's submitter:\n%s", test.route, recordBytes)
 			}
 
 			gone.Store(true)
 			bundle, resultErr := service.Result(testCallerContext(), locator.RunID)
 			if resultErr != nil || len(bundle.Payload) == 0 || callsAfterGone.Load() != 0 {
-				t.Fatalf("the submitter's result after %s and Nomad GC: %d bytes, err=%+v, Nomad calls=%d; want the retained bundle without Nomad", route, len(bundle.Payload), resultErr, callsAfterGone.Load())
+				t.Fatalf("the submitter's result after %s and Nomad GC: %d bytes, err=%+v, Nomad calls=%d; want the retained bundle without Nomad", test.route, len(bundle.Payload), resultErr, callsAfterGone.Load())
 			}
 			if _, otherErr := service.Result(callerContext(context.Background(), testOtherCaller), locator.RunID); !reflect.DeepEqual(otherErr, executionNotFoundError()) {
-				t.Fatalf("another caller's result after %s and Nomad GC: %+v, want execution_not_found", route, otherErr)
+				t.Fatalf("another caller's result after %s and Nomad GC: %+v, want execution_not_found", test.route, otherErr)
 			}
 		})
 	}
