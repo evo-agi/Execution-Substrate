@@ -39,9 +39,10 @@ For retained unmarked effects, "current admission" has three parts. The
 store holds one durable admission row: installation, epoch, admission
 generation, admission digest and an enabled or withdrawn state. Service owns
 a view installed at most once by commissioning or advancing that row: the
-returned admission token with deep copies of the normalized trust lists, the
-provenance verifier, the supported built-in policy entries and the release of
-the ES build, which the admission digest also covers. And the
+returned admission token with deep copies of the normalized trust lists and
+their sequence, the provenance verifier, the supported built-in policy
+entries and the release of the ES build, which the admission digest also
+covers. And the
 process must have confirmed that view's trust with EGS within 30 seconds.
 The verified trust owner pointer prevents a copied Service from
 commissioning the same startup proof, and trust JSON remains within the

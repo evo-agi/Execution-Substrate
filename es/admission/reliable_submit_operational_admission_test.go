@@ -3884,6 +3884,66 @@ func typedCallee(info *types.Info, fun ast.Expr) types.Object {
 	return nil
 }
 
+// The admission content carries the release the Service holds, byte for
+// byte, so the admission digest covers every part of it: two releases that
+// differ only in a dependency, the Go version, the main package or module, or
+// a build setting other than the revision present different digests. The
+// other behavioural tests' releases differ only in the revision, so this is
+// the test that sees a content step that drops one of those parts (delta
+// audit 02 of PR #111, C02-F1).
+func TestOperationalAdmissionContentCarriesTheWholeRelease(t *testing.T) {
+	f := makeOperationalFixture(t, "")
+	build := func() *debug.BuildInfo {
+		return &debug.BuildInfo{GoVersion: "go1.26.5", Path: "execution-substrate/cmd/es",
+			Main: debug.Module{Path: "execution-substrate", Version: "(devel)"},
+			Deps: []*debug.Module{{Path: "modernc.org/sqlite", Version: "v1.54.0", Sum: "h1:fixture"}},
+			Settings: []debug.BuildSetting{{Key: "-trimpath", Value: "true"}, {Key: "CGO_ENABLED", Value: "0"},
+				{Key: "vcs", Value: "git"}, {Key: "vcs.revision", Value: strings.Repeat("ab", 20)},
+				{Key: "vcs.modified", Value: "false"}}}
+	}
+	digestOf := func(name string, info *debug.BuildInfo) [32]byte {
+		t.Helper()
+		release := operationalReleaseOf(info, true)
+		if release == "" {
+			t.Fatalf("%s: control: the build has no release", name)
+		}
+		s, _ := operationalUncommissionedService(t, f, func(s *Service) { s.operationalRelease = release })
+		content, digest, ok := operationalContentUnder(s, 7)
+		if !ok || content.Release != release {
+			t.Fatalf("%s: the admission content does not carry the Service's release unchanged: ok=%t\n got %q\nwant %q",
+				name, ok, content.Release, release)
+		}
+		return digest
+	}
+	seen := map[[32]byte]string{digestOf("the build", build()): "the build"}
+	for _, change := range []struct {
+		name string
+		edit func(*debug.BuildInfo)
+	}{
+		{"a dependency's version", func(i *debug.BuildInfo) { i.Deps[0].Version = "v1.54.1" }},
+		{"a dependency's checksum", func(i *debug.BuildInfo) { i.Deps[0].Sum = "h1:other" }},
+		{"one more dependency", func(i *debug.BuildInfo) {
+			i.Deps = append(i.Deps, &debug.Module{Path: "golang.org/x/sys", Version: "v0.30.0", Sum: "h1:fixture"})
+		}},
+		{"the Go version", func(i *debug.BuildInfo) { i.GoVersion = "go1.26.6" }},
+		{"the main package", func(i *debug.BuildInfo) { i.Path = "execution-substrate/cmd/es-other" }},
+		{"the main module", func(i *debug.BuildInfo) { i.Main.Version = "v0.0.0-fixture" }},
+		{"a build setting other than the revision", func(i *debug.BuildInfo) { i.Settings[1].Value = "1" }},
+		{"one more build setting", func(i *debug.BuildInfo) {
+			i.Settings = append(i.Settings, debug.BuildSetting{Key: "-tags", Value: "netgo"})
+		}},
+	} {
+		info := build()
+		change.edit(info)
+		digest := digestOf(change.name, info)
+		if earlier, same := seen[digest]; same {
+			t.Errorf("%s: the release presents the admission digest of %s", change.name, earlier)
+			continue
+		}
+		seen[digest] = change.name
+	}
+}
+
 // CP-RELEASE, as answered: the admission digest covers the release, so a
 // process of another release cannot join the stored generation. Commission
 // refuses it and writes nothing. Only an advance enables the domain for it,

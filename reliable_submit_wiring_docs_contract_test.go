@@ -587,7 +587,7 @@ var reliableSubmitReleaseAnswer = []struct {
 		"The digest still does not read the compiled behaviour of the built-in policies: two builds of one release, the same revision built with the same Go version, dependencies and settings, present one digest.",
 		"built-in policy entries, and the release; the digest is taken over exactly those retained values, so what is hashed is what is enforced.",
 		"Replacing trust, verifier, policy or the ES release advances the generation in the same epoch and does not invalidate any original:",
-		"each selected built-in policy by its identifier with its configured entries in order, and the release.",
+		"Admission content crosses the package boundary as plain data: the normalized trust lists and their sequence, the verifier's algorithm, key ID and public key, each selected built-in policy by its identifier with its configured entries in order, and the release.",
 		"| `CP-RELEASE` | One qualified release per domain is enforced, or the admission digest covers the release. Answered for this path: the admission digest covers the release of the ES build, its build information with a clean git revision, and a build without one cannot commission or advance (§3 \"Admission content, digest, token and view\").",
 		"Open for the startup reference: after an ES upgrade the domain stays closed to the new release until the owner advances it; the commissioning change's operator tool and runbook carry that step. |",
 		"the release `Service.operationalRelease` (set once by `NewService`, read only for the admission content),",
@@ -600,7 +600,7 @@ var reliableSubmitReleaseAnswer = []struct {
 		"run one qualified release",
 	}},
 	{".docs/execution_lifecycle/es_execution_admission_model.md", []string{
-		"the supported built-in policy entries and the release of the ES build, which the admission digest also covers.",
+		"Service owns a view installed at most once by commissioning or advancing that row: the returned admission token with deep copies of the normalized trust lists and their sequence, the provenance verifier, the supported built-in policy entries and the release of the ES build, which the admission digest also covers.",
 		"Service trust-owner, verified, state-handle, release and proof fields",
 		"Replacing trust, verifier, policy or the ES release does not change the epoch. A restarted process advances the generation;",
 	}, []string{
@@ -668,6 +668,9 @@ func TestReliableSubmitReleaseAnswerRejectsUnsafeMutants(t *testing.T) {
 		{"UpgradeStepDropped", "Open for the startup reference: after an ES upgrade the domain stays closed to the new release until the owner advances it", "After an ES upgrade the new release joins"},
 		{"ReleaseNotInView", "built-in policy entries, and the release; the digest is taken over", "built-in policy entries; the digest is taken over"},
 		{"ReleaseNotAcrossBoundary", "configured entries in order, and the release.", "configured entries in order."},
+		// The content lists name the sequence with the trust (delta audit 02
+		// of PR #111, O1).
+		{"SequenceNotAcrossBoundary", "plain data: the normalized trust lists and their sequence, the verifier's", "plain data: the normalized trust lists, the verifier's"},
 		{"ReleaseKeepsGeneration", "Replacing trust, verifier, policy or the ES release advances the generation", "Replacing trust, verifier or policy advances the generation, and a new ES release keeps it,"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -684,6 +687,10 @@ func TestReliableSubmitReleaseAnswerRejectsUnsafeMutants(t *testing.T) {
 	for _, tc := range []struct{ name, path, from, to string }{
 		{"AdmissionModelEpochRuleDropsRelease", ".docs/execution_lifecycle/es_execution_admission_model.md",
 			"Replacing trust, verifier, policy or the ES release does not change the epoch.", "Replacing trust, verifier or policy does not change the epoch."},
+		{"AdmissionModelViewDropsSequence", ".docs/execution_lifecycle/es_execution_admission_model.md",
+			"deep copies of the normalized trust lists and their sequence, the provenance verifier", "deep copies of the normalized trust lists, the provenance verifier"},
+		{"AdmissionModelViewDropsRelease", ".docs/execution_lifecycle/es_execution_admission_model.md",
+			"the supported built-in policy entries and the release of the ES build, which the admission digest also covers.", "the supported built-in policy entries."},
 		{"RecoveryGenerationRuleDropsRelease", ".docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md",
 			"Replacing trust, verifier, policy or the ES release advances the admission generation", "Replacing trust, verifier or policy advances the admission generation"},
 	} {
