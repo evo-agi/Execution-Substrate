@@ -15,7 +15,7 @@ whose names differ only in the case of a letter keep two files on a file
 system that does not tell such names apart, as the default one of macOS. A
 test binary that go test started for chosen tests, with -run, keeps its
 marker files apart from those of a run of a whole package. So the checks of
-the step "Listed tests still fail" see what ran in the go test of one entry
+the mode still-failing see what ran in the go test of one entry
 and what ran in the run of its package.
 
 The gate's observed run needs two things of the go command that comes first
@@ -30,6 +30,14 @@ entry for a subtest fail, and the output says why.
     not let -overlay replace a file beneath GOMODCACHE, and a toolchain that
     the go command downloaded itself lies there.
 
+Three groups check the modes shard and combine: that the shards of a
+shard file run their units, that together they run the tests that the two
+modes run, that a shard file that is not as the gate describes is refused
+before any test runs, and that combine fails unless every job passed and
+the records hold every unit of the plan exactly once, all passed, for the
+tree, list, shard file and packages at hand. Their modules are git
+repositories with one commit, because a record names the tree of HEAD.
+
 One group checks go_test_as_root.py, the step that runs as root the tests
 of one package that skip themselves without root. It runs that program
 in a throwaway module exactly as the workflow runs it. A stand-in for sudo
@@ -37,14 +45,18 @@ comes first on PATH there; it writes down its arguments and runs the command
 as the current user, so the checks need no privilege and prove none.
 
 The last two groups read ../workflows/go.yml and ../workflows/go-macos.yml
-beside this file. Each holds its file as a whole by its SHA-256, so every
-edit of a workflow has to change its value in this file in the same change,
-and checks some properties of the workflow that the gate's guarantees
-depend on.
+beside this file, and the shard files gate-shards.txt and
+gate-shards-macos.txt. Each holds its workflow as a whole by its SHA-256, so
+every edit of a workflow has to change its value in this file in the same
+change, and checks some properties of the workflow that the gate's
+guarantees depend on: among them that the required check runs after every
+other job whatever happened to them, and that the shards of the matrix are
+exactly those of the shard file.
 """
 
 import hashlib
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -59,11 +71,11 @@ ROOT_STEP = os.path.join(HERE, "go_test_as_root.py")
 WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go.yml")
 # SHA-256 of that file as it was last reviewed. See
 # test_the_workflow_file_is_the_text_that_was_reviewed.
-WORKFLOW_SHA256 = "b676fcc0f7b0a5d8fdca925ce3a6afb8d2c749d56babb9c13172ce0ae358b1e3"
+WORKFLOW_SHA256 = "c74af0981a019181e2c15165d07e7fde68681bfb039823871ebe3d6174af10d6"
 # The workflow that runs the gate on macOS, and its SHA-256 as it was last
 # reviewed. See MacOSWorkflowKeepsWhatTheGateDependsOn.
 MACOS_WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go-macos.yml")
-MACOS_WORKFLOW_SHA256 = "6ed5908957bd4fa8aaab3737de14966bb2261494d211ae7fda544f2c36c9dd47"
+MACOS_WORKFLOW_SHA256 = "e4a4200d47f8b82ef261257bd1d6d6eeb534dcfc6e994df7d7e1d39e39a03efc"
 
 PASS = "pass"
 FAIL = "fail"
@@ -255,6 +267,9 @@ PASSING_ODD_STATUS_GO = STAND_IN_GO % (
 FAILING_LIST_GO = STAND_IN_GO % ('[ "$1" = list ]', 1)
 # "go test -list" fails, and every other "go test" is untouched.
 FAILING_TEST_LIST_GO = STAND_IN_GO % ('[ "$1" = test ] && [ "$2" = -list ]', 1)
+# "go test -list" fails for the package synth/a alone.
+FAILING_TEST_LIST_OF_A_GO = STAND_IN_GO % (
+    '[ "$1" = test ] && [ "$2" = -list ] && [ "$4" = synth/a ]', 1)
 # The real go command with a time limit of five seconds for every test binary.
 # A -timeout on the command line, as the gate passes one, wins over GOFLAGS,
 # so the stand-in also puts five seconds in its place.
@@ -2401,7 +2416,7 @@ class GateHoldsEverySkipToTheList(GateCase):
         self.skips_ended(output, ("it passes", "synth/a TestLater"))
 
     def test_step_for_the_listed_failures_runs_nothing_for_these_lines(self):
-        # The step "Listed tests still fail" checks the lines against the
+        # The mode still-failing checks the lines against the
         # module like the gate and judges the entries alone.
         packages = {"a": {"TestListed": FAIL, "TestSkips": SKIP}, "b": {"TestSkips": SKIP}}
         listing = "synth/a TestListed\nskips-itself synth/a TestSkips\nskips-itself synth/b TestSkips\n"
@@ -2815,6 +2830,11 @@ class GateRefusesAListItCannotTakeLiterally(GateCase):
             ["still-failing", "{list}", "{list}"],
             ["gate", "{list}", "./b", "./c"],
             ["still-failing", "{list}", "./...", "extra"],
+            ["shard", "{list}"],
+            ["shard", "{list}", "./...", "shards.txt", "rest"],
+            ["shard", "{list}", "./...", "shards.txt", "rest", "records", "extra"],
+            ["combine", "{list}", "./...", "shards.txt"],
+            ["combine", "{list}", "./...", "shards.txt", "records", "extra"],
         ):
             with self.subTest(arguments=arguments):
                 status, ran, output = run_gate("gate", BASE, "", arguments=arguments)
@@ -2955,10 +2975,15 @@ class GateCoversOnlyTheNamedPackages(unittest.TestCase):
             "./b/....",
             "./b\n",
         ):
-            for mode in ("gate", "still-failing"):
+            for mode, after in (
+                ("gate", []),
+                ("still-failing", []),
+                ("shard", ["shards.txt", "rest", "records"]),
+                ("combine", ["shards.txt", "records"]),
+            ):
                 with self.subTest(mode=mode, pattern=pattern):
                     status, ran, output = run_gate(
-                        mode, NESTED, "", arguments=[mode, "{list}", pattern]
+                        mode, NESTED, "", arguments=[mode, "{list}", pattern] + after
                     )
                     self.assertEqual(status, 2, output)
                     self.assertEqual(ran, set(), output)
@@ -3958,6 +3983,506 @@ class ListedSubtestStandsForItselfAlone(GateCase):
         self.wide(output, ("synth/a TestLate/reg", "TestLate/reg/custody", "TestLate"))
 
 
+# A module for the checks of the shards: packages with entries for whole
+# tests and for a subtest, and packages without entries. Every entry fails,
+# so both modes pass on it.
+SHARDED = {
+    "a": {"TestListed": FAIL, "TestPortable": PASS, "TestPreflight": PREFLIGHT},
+    "b": {"TestListed": FAIL, "TestOther": PASS},
+    "c": {"TestPlain": PASS},
+    "d/e": {"TestDeep": PASS},
+}
+SHARDED_LIST = "synth/a TestListed\n" + LISTED_SUBTEST + "synth/b TestListed\n"
+# The plan for that module and list, in the order of "Units".
+SHARDED_PLAN = [
+    "gate:synth/a",
+    "observed:synth/a",
+    "gate:synth/b",
+    "others",
+    "still-failing-in-package:synth/a",
+    "still-failing-in-package:synth/b",
+    "still-failing-alone:synth/a",
+    "still-failing-alone:synth/b",
+]
+SHARDED_SHARDS = (
+    "# three shards\n"
+    "one gate:synth/a still-failing-alone:synth/b\n"
+    "\n"
+    "two observed:synth/a others still-failing-in-package:synth/a\n"
+    "rest *\n"
+)
+# What the workflow says of the jobs before the required check when all of
+# them succeeded.
+JOBS_PASSED = {"check": {"result": "success", "outputs": {}},
+               "shard": {"result": "success", "outputs": {}}}
+GIT = ["git", "-c", "user.name=gate", "-c", "user.email=gate@example.invalid",
+       "-c", "commit.gpgsign=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0"]
+
+
+class Sharded:
+    """What came of running shards of the gate and then combine."""
+
+    def __init__(self):
+        # For each shard that ran: exit status, output, and the tests that
+        # ran in it: in runs of whole packages, and in go tests for chosen
+        # tests.
+        self.status = {}
+        self.output = {}
+        self.whole = {}
+        self.chosen = {}
+        # The records, by shard, as the shards wrote them.
+        self.records = {}
+        self.combined = None
+        self.combine_output = ""
+
+
+def run_shards(packages, listing, shards, names=None, jobs=JOBS_PASSED, tamper=None,
+               pattern="./...", gate=None, go=None):
+    """Run each named shard of the shard file text in a new module that is a
+    git repository with one commit, then combine. names defaults to every
+    shard of the file. jobs is what GO_TEST_GATE_JOBS holds, None for no
+    such variable. tamper, when given, is called with the directory of the
+    records, the module and the list file before combine runs. go, as for
+    run_gate, is the text of a script that stands in for the go command in
+    the shards. Returns a Sharded."""
+    result = Sharded()
+    with tempfile.TemporaryDirectory() as root:
+        module = os.path.join(root, "module")
+        os.makedirs(module)
+        write_module(module, packages, None)
+        for command in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "synth"]):
+            subprocess.run(GIT + command, cwd=module, check=True, stdout=subprocess.DEVNULL)
+        list_path = os.path.join(root, "list.txt")
+        with open(list_path, "w") as handle:
+            handle.write(listing)
+        shards_path = os.path.join(root, "shards.txt")
+        with open(shards_path, "w") as handle:
+            handle.write(shards)
+        records = os.path.join(root, "records")
+        program = GATE
+        if gate is not None:
+            program = os.path.join(root, "go_test_gate.py")
+            with open(program, "w") as handle:
+                handle.write(gate)
+        tools = None
+        if go is not None:
+            tools = os.path.join(root, "bin")
+            os.makedirs(tools)
+            with open(os.path.join(tools, "go"), "w") as handle:
+                handle.write(go)
+            os.chmod(os.path.join(tools, "go"), 0o755)
+        if names is None:
+            names = [line.split(" ")[0] for line in shards.split("\n")
+                     if line and not line.startswith("#")]
+        for name in names:
+            marks = os.path.join(root, "marks-" + name)
+            chosen = os.path.join(marks, "chosen")
+            os.makedirs(chosen)
+            own = os.path.join(root, "record-" + name)
+            environment = dict(os.environ)
+            environment["GATE_SELFTEST_MARKS"] = marks
+            if tools is not None:
+                environment["GATE_SELFTEST_GO"] = shutil.which("go") or ""
+                environment["PATH"] = tools + os.pathsep + environment.get("PATH", "")
+            done = subprocess.run(
+                [sys.executable, "-I", "-B", program, "shard", list_path, pattern,
+                 shards_path, name, own],
+                cwd=module, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            result.status[name] = done.returncode
+            result.output[name] = done.stdout.decode("utf-8", "replace")
+            result.whole[name] = {
+                marked(entry) for entry in os.listdir(marks) if entry != "chosen"
+            }
+            result.chosen[name] = {marked(entry) for entry in os.listdir(chosen)}
+            # As the workflow does: each shard uploads its record, and the
+            # required check downloads all of them into one directory.
+            if os.path.isdir(own):
+                os.makedirs(records, exist_ok=True)
+                for entry in os.listdir(own):
+                    with open(os.path.join(own, entry), "rb") as handle:
+                        result.records[name] = json.loads(handle.read().decode("utf-8"))
+                    shutil.copy(os.path.join(own, entry), os.path.join(records, entry))
+        os.makedirs(records, exist_ok=True)
+        if tamper is not None:
+            tamper(records, module, list_path)
+        environment = dict(os.environ)
+        environment.pop("GO_TEST_GATE_JOBS", None)
+        if jobs is not None:
+            environment["GO_TEST_GATE_JOBS"] = jobs if isinstance(jobs, str) else json.dumps(jobs)
+        done = subprocess.run(
+            [sys.executable, "-I", "-B", program, "combine", list_path, pattern, shards_path,
+             records],
+            cwd=module, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        result.combined = done.returncode
+        result.combine_output = done.stdout.decode("utf-8", "replace")
+    return result
+
+
+def edit_record(name, change):
+    """Return a tamper function that changes the record of one shard."""
+    def tamper(records, module, list_path):
+        path = os.path.join(records, name + ".json")
+        with open(path) as handle:
+            record = json.load(handle)
+        change(record)
+        with open(path, "w") as handle:
+            json.dump(record, handle)
+    return tamper
+
+
+class ShardsRunEveryUnitOnce(unittest.TestCase):
+    """The mode shard runs the units that the shard file gives a shard, and
+    together the shards run what the two modes run."""
+
+    def test_every_unit_of_a_package_whose_test_list_failed_fails(self):
+        # As in the modes gate and still-failing: without the names that a
+        # listed package defines, the list cannot be checked against it,
+        # whatever its tests then do. So each unit of that package fails,
+        # also when its runs pass, and the units of the other packages pass.
+        result = run_shards(SHARDED, SHARDED_LIST, "rest *\n", go=FAILING_TEST_LIST_OF_A_GO)
+        output = result.output["rest"]
+        self.assertEqual(result.status["rest"], 1, output)
+        self.assertIn("go test -list for synth/a", output)
+        ran = result.records["rest"]["ran"]
+        self.assertEqual(sorted(ran), sorted(SHARDED_PLAN), output)
+        failed = [unit for unit in SHARDED_PLAN if unit.endswith(":synth/a")]
+        self.assertEqual(
+            failed,
+            ["gate:synth/a", "observed:synth/a", "still-failing-in-package:synth/a",
+             "still-failing-alone:synth/a"],
+        )
+        for unit in SHARDED_PLAN:
+            with self.subTest(unit=unit):
+                self.assertEqual(ran[unit]["passed"], unit not in failed, output)
+        self.assertEqual(result.combined, 1, result.combine_output)
+        for unit in failed:
+            self.assertIn("::error::test gate shards: the unit %s failed in shard rest" % unit,
+                          result.combine_output)
+
+    def shards_ran(self, result, units):
+        for name, mine in units.items():
+            self.assertIn(
+                "shard %s runs %d of the %d units of the plan: %s\n"
+                % (name, len(mine), len(SHARDED_PLAN), ", ".join(mine) or "none"),
+                result.output[name],
+            )
+
+    def test_shards_run_their_units_and_together_what_both_modes_run(self):
+        result = run_shards(SHARDED, SHARDED_LIST, SHARDED_SHARDS)
+        everything = "".join(result.output.values())
+        self.assertEqual(result.status, {"one": 0, "two": 0, "rest": 0}, everything)
+        self.shards_ran(result, {
+            "one": ["gate:synth/a", "still-failing-alone:synth/b"],
+            "two": ["observed:synth/a", "others", "still-failing-in-package:synth/a"],
+            "rest": ["gate:synth/b", "still-failing-in-package:synth/b",
+                     "still-failing-alone:synth/a"],
+        })
+        for name, record in result.records.items():
+            self.assertEqual(record["plan"], SHARDED_PLAN)
+            self.assertEqual(record["shard"], name)
+            self.assertTrue(all(outcome["passed"] for outcome in record["ran"].values()))
+        self.assertEqual(result.combined, 0, result.combine_output)
+        self.assertIn(
+            "test gate shards passed: 3 shards ran each of the 8 units of the plan exactly "
+            "once, and every unit and every job before this one passed\n",
+            result.combine_output,
+        )
+        self.assertNotIn("::error::", everything + result.combine_output)
+        # Every go test that runs tests gives each test binary the time limit.
+        for output in result.output.values():
+            for rest in re.findall(r"(?m)^\+ (?:\S+=\S+ )*go test -json(.*)$", output):
+                self.assertTrue(rest.startswith(" -timeout=40m -count=1 "), output)
+        # Together the shards ran the tests that the two modes run.
+        _, gate_ran, gate_output = run_gate("gate", SHARDED, SHARDED_LIST)
+        _, still_ran, still_output = run_gate("still-failing", SHARDED, SHARDED_LIST)
+        self.assertIn("test gate passed", gate_output)
+        self.assertIn("all 3 listed tests still fail", still_output)
+        self.assertEqual(set().union(*result.whole.values()), set(gate_ran) | set(still_ran.whole))
+        self.assertEqual(set().union(*result.chosen.values()), set(still_ran))
+        # And each shard ran exactly the tests of its own units.
+        self.assertEqual(result.chosen["two"], set())
+        self.assertEqual(result.chosen["one"], {"synth/b.TestListed"})
+        self.assertEqual(
+            result.whole["one"], {"synth/a.TestPortable", "synth/a.TestPreflight",
+                                  "synth/a.TestPreflight/rejects_wrong_tool",
+                                  "synth/a.TestPreflight/rejects_missing_tool",
+                                  "synth/a.TestPreflight/accepts_exact_tool"} -
+            {"synth/a.TestPreflight/rejects_missing_tool"})
+
+    def test_the_rest_shard_takes_every_unit_no_line_names(self):
+        result = run_shards(SHARDED, SHARDED_LIST, "rest *\n")
+        self.assertEqual(result.status, {"rest": 0}, result.output["rest"])
+        self.shards_ran(result, {"rest": SHARDED_PLAN})
+        self.assertEqual(result.combined, 0, result.combine_output)
+
+    def test_a_shard_with_no_unit_writes_an_empty_record(self):
+        shards = "all " + " ".join(SHARDED_PLAN) + "\nrest *\n"
+        result = run_shards(SHARDED, SHARDED_LIST, shards)
+        self.assertEqual(result.status, {"all": 0, "rest": 0})
+        self.shards_ran(result, {"all": SHARDED_PLAN, "rest": []})
+        self.assertEqual(result.records["rest"]["ran"], {})
+        self.assertEqual(result.whole["rest"], set())
+        self.assertEqual(result.combined, 0, result.combine_output)
+
+    def test_units_run_on_their_own_in_a_shard(self):
+        # gate makes no observed run after a failed run of its package; a
+        # shard runs the observed run all the same, and both fail.
+        packages = {"a": {"TestPreflight": PREFLIGHT, "TestBroken": FAIL}}
+        result = run_shards(
+            packages, LISTED_SUBTEST, "one gate:synth/a\ntwo observed:synth/a\nrest *\n"
+        )
+        self.assertEqual(result.status["one"], 1, result.output["one"])
+        self.assertEqual(result.status["two"], 1, result.output["two"])
+        self.assertIn("synth/a.TestBroken", result.whole["two"])
+        self.assertFalse(result.records["two"]["ran"]["observed:synth/a"]["passed"])
+        self.assertEqual(result.combined, 1)
+        self.assertIn("::error::test gate shards: the unit gate:synth/a failed in shard one\n",
+                      result.combine_output)
+        self.assertIn("::error::test gate shards: the unit observed:synth/a failed in shard two\n",
+                      result.combine_output)
+
+    def test_a_failing_unit_fails_its_shard_and_combine(self):
+        packages = dict(SHARDED, c={"TestPlain": FAIL})
+        result = run_shards(packages, SHARDED_LIST, SHARDED_SHARDS)
+        self.assertEqual(result.status, {"one": 0, "two": 1, "rest": 0})
+        self.assertIn("::error::unit others failed: the packages without entries\n",
+                      result.output["two"])
+        self.assertIn("::error::shard two failed: units others\n", result.output["two"])
+        self.assertEqual(result.combined, 1)
+        self.assertIn("::error::test gate shards: the unit others failed in shard two\n",
+                      result.combine_output)
+
+    def test_a_still_failing_unit_reports_its_findings(self):
+        packages = dict(SHARDED, b={"TestListed": PASS, "TestOther": PASS})
+        result = run_shards(packages, SHARDED_LIST, SHARDED_SHARDS)
+        self.assertEqual(result.status["one"], 1, result.output["one"])
+        self.assertIn(
+            "::error::listed test no longer fails on this host (it passes): synth/b TestListed.",
+            result.output["one"],
+        )
+        self.assertEqual(result.status["rest"], 1, result.output["rest"])
+        self.assertIn(
+            "::error::listed test does not fail in the run of its package (it passes): "
+            "synth/b TestListed.",
+            result.output["rest"],
+        )
+        self.assertEqual(result.combined, 1)
+
+
+class ShardFileIsTakenLiterally(unittest.TestCase):
+    """A shard file that is not as the gate describes stops the shard with
+    status 2 before any test runs."""
+
+    def refused(self, shards, reason, name="rest"):
+        result = run_shards(SHARDED, SHARDED_LIST, shards, names=[name])
+        output = result.output[name]
+        self.assertEqual(result.status[name], 2, output)
+        self.assertEqual(result.whole[name] | result.chosen[name], set(), output)
+        self.assertNotIn(name, result.records)
+        self.assertRegex(output, r"(?m)^::error::test gate list: .*" + re.escape(reason))
+        self.assertNotIn("go test -json", output)
+        return result
+
+    def test_no_rest_shard(self):
+        self.refused("one gate:synth/a\n", "has no line whose unit is '*'", name="one")
+
+    def test_two_rest_shards(self):
+        self.refused("rest *\nmore *\n", "names the unit * again")
+
+    def test_rest_beside_another_unit(self):
+        self.refused("rest * gate:synth/a\n", "must be the only unit of its line")
+
+    def test_a_shard_named_twice(self):
+        self.refused("rest *\nrest gate:synth/a\n", "repeats the shard rest")
+
+    def test_a_unit_named_twice(self):
+        self.refused("one gate:synth/a\ntwo gate:synth/a\nrest *\n",
+                     "names the unit gate:synth/a again")
+
+    def test_a_unit_that_the_plan_does_not_have(self):
+        for unit in ("observed:synth/b", "gate:synth/c", "gate:synth/a/", "gate", "Others",
+                     "still-failing:synth/a", "gate:synth/a gate:synth/z"):
+            with self.subTest(unit=unit):
+                self.refused("one %s\nrest *\n" % unit, "which the plan for the list does not have")
+
+    def test_a_line_that_is_not_a_name_and_units(self):
+        for line in ("one", "One gate:synth/a", "-one gate:synth/a", "one  gate:synth/a",
+                     "one gate:synth/a ", "o_ne gate:synth/a", " one gate:synth/a"):
+            with self.subTest(line=line):
+                self.refused(line + "\nrest *\n", "is not '<shard name> <unit> [<unit>...]'")
+
+    def test_a_shard_that_the_file_does_not_have(self):
+        for name in ("other", "Rest", "*"):
+            with self.subTest(name=name):
+                self.refused("rest *\n", "has no shard %r" % name, name=name)
+
+
+class CombineChecksThatEveryUnitRanOnce(unittest.TestCase):
+    """combine passes only if every job passed and the records hold every
+    unit of the plan exactly once, all passed, for this tree and list."""
+
+    def refused(self, *problems, **arguments):
+        result = run_shards(SHARDED, SHARDED_LIST, SHARDED_SHARDS, **arguments)
+        self.assertEqual(result.combined, 1, result.combine_output)
+        found = re.findall(r"(?m)^::error::test gate shards: (.*)$", result.combine_output)
+        for problem in problems:
+            self.assertIn(problem, found, result.combine_output)
+        self.assertNotIn("test gate shards passed", result.combine_output)
+        return found
+
+    def test_a_job_that_did_not_succeed(self):
+        for state in ("failure", "cancelled", "skipped", None):
+            with self.subTest(state=state):
+                jobs = dict(JOBS_PASSED, shard={"result": state, "outputs": {}})
+                self.refused("the job shard ended with %s, not success" % state, jobs=jobs)
+
+    def test_no_word_on_the_jobs(self):
+        for jobs in (None, "", "[]", "{}", "not json", '{"check": "success"}'):
+            with self.subTest(jobs=jobs):
+                result = run_shards(SHARDED, SHARDED_LIST, SHARDED_SHARDS, jobs=jobs)
+                self.assertEqual(result.combined, 1, result.combine_output)
+                self.assertRegex(result.combine_output,
+                                 r"(?m)^::error::test gate shards: (GO_TEST_GATE_JOBS does not "
+                                 r"hold|the job check ended with None)")
+
+    def test_a_shard_without_a_record(self):
+        found = self.refused("no record of the shard two", names=["one", "rest"])
+        for unit in ("observed:synth/a", "others", "still-failing-in-package:synth/a"):
+            self.assertIn("the unit %s ran in no shard" % unit, found)
+
+    def test_no_record_at_all(self):
+        found = self.refused("no record of the shard one", names=[])
+        self.assertIn("no record of the shard rest", found)
+
+    def test_no_directory_of_records(self):
+        # As in a cancelled run: no shard uploaded a record, so the download
+        # made no directory. combine still names the jobs and the shards.
+        def removed(records, module, list_path):
+            shutil.rmtree(records)
+        jobs = dict(JOBS_PASSED, shard={"result": "cancelled", "outputs": {}})
+        found = self.refused("the job shard ended with cancelled, not success",
+                             "no record of the shard one", "no record of the shard two",
+                             "no record of the shard rest",
+                             names=[], jobs=jobs, tamper=removed)
+        self.assertEqual(
+            len([p for p in found if p.startswith("the directory of the records does not exist: ")]),
+            1, found)
+
+    def test_a_unit_that_two_shards_ran(self):
+        def twice(record):
+            record["ran"]["gate:synth/b"] = {"passed": True, "seconds": 1}
+        found = self.refused("the unit gate:synth/b ran in 2 shards: one, rest",
+                             tamper=edit_record("one", twice))
+        self.assertTrue(any(problem.startswith("the shard one ran ") for problem in found), found)
+
+    def test_a_unit_that_no_shard_ran(self):
+        def dropped(record):
+            del record["ran"]["others"]
+        self.refused("the unit others ran in no shard", tamper=edit_record("two", dropped))
+
+    def test_a_unit_that_failed(self):
+        def failed(record):
+            record["ran"]["others"]["passed"] = False
+        self.refused("the unit others failed in shard two", tamper=edit_record("two", failed))
+
+    def test_a_unit_outside_the_plan(self):
+        def extra(record):
+            record["ran"]["gate:synth/c"] = {"passed": True, "seconds": 1}
+        self.refused("the unit gate:synth/c is not in the plan", tamper=edit_record("two", extra))
+
+    def test_records_with_different_plans(self):
+        def shorter(record):
+            record["plan"] = record["plan"][:-1]
+        self.refused("the shards worked out different plans", tamper=edit_record("rest", shorter))
+
+    def test_a_plan_that_all_records_share_and_the_shards_do_not_cover(self):
+        def longer(record):
+            record["plan"] = record["plan"] + ["gate:synth/z"]
+        tamper_all = lambda records, module, list_path: [
+            edit_record(name, longer)(records, module, list_path) for name in ("one", "two", "rest")]
+        self.refused("the unit gate:synth/z ran in no shard", tamper=tamper_all)
+
+    def test_a_record_of_another_tree(self):
+        def commit(records, module, list_path):
+            with open(os.path.join(module, "new.go"), "w") as handle:
+                handle.write("package synth\n")
+            for command in (["add", "-A"], ["commit", "-q", "-m", "more"]):
+                subprocess.run(GIT + command, cwd=module, check=True)
+        found = self.refused(tamper=commit)
+        self.assertEqual(len([p for p in found if " was made for tree " in p]), 3, found)
+
+    def test_a_record_of_another_list(self):
+        def edit(records, module, list_path):
+            with open(list_path, "a") as handle:
+                handle.write("# a comment changes the list\n")
+        found = self.refused(tamper=edit)
+        self.assertEqual(len([p for p in found if " was made for list_sha256 " in p]), 3, found)
+
+    def test_a_record_of_another_shard_file_or_pattern(self):
+        def other_shards(record):
+            record["shards_sha256"] = "0" * 64
+        found = self.refused(tamper=edit_record("two", other_shards))
+        self.assertEqual(
+            [p for p in found if " was made for " in p],
+            ["the record of the shard two was made for shards_sha256 %s, not %s"
+             % ("0" * 64, p.split(", not ")[-1]) for p in found if " was made for " in p],
+        )
+        self.assertEqual(len([p for p in found if " was made for shards_sha256 " in p]), 1)
+
+        def other_pattern(record):
+            record["packages"] = "./a"
+        self.refused("the record of the shard two was made for packages ./a, not ./...",
+                     tamper=edit_record("two", other_pattern))
+
+    def test_a_record_under_another_name_or_of_an_unknown_shard(self):
+        def rename(records, module, list_path):
+            os.rename(os.path.join(records, "two.json"), os.path.join(records, "three.json"))
+        found = self.refused("three.json holds the record of the shard two", tamper=rename)
+        self.assertIn("no record of the shard two", found)
+
+        def unknown(record):
+            record["shard"] = "four"
+        def rename_to_four(records, module, list_path):
+            edit_record("two", unknown)(records, module, list_path)
+            os.rename(os.path.join(records, "two.json"), os.path.join(records, "four.json"))
+        found = self.refused(tamper=rename_to_four)
+        self.assertTrue(any("is the record of a shard that" in p for p in found), found)
+
+    def test_a_file_that_is_not_a_record(self):
+        broken = {
+            "notes.txt": "{}",
+            "empty.json": "",
+            "list.json": "[]",
+            "extra.json": None,
+        }
+        for entry, text in broken.items():
+            with self.subTest(entry=entry):
+                def plant(records, module, list_path, entry=entry, text=text):
+                    if text is None:
+                        with open(os.path.join(records, "two.json")) as handle:
+                            record = json.load(handle)
+                        record["extra"] = 1
+                        text = json.dumps(record)
+                        os.unlink(os.path.join(records, "two.json"))
+                    with open(os.path.join(records, entry), "w") as handle:
+                        handle.write(text)
+                self.refused("%s is not a record of a shard" % entry, tamper=plant)
+
+    def test_a_record_whose_fields_have_the_wrong_kind(self):
+        changes = {
+            "passed as a string": lambda r: r["ran"]["others"].update(passed="true"),
+            "seconds as a boolean": lambda r: r["ran"]["others"].update(seconds=True),
+            "another kind": lambda r: r.update(kind="something else"),
+            "a plan of numbers": lambda r: r.update(plan=[1, 2]),
+            "an outcome with more keys": lambda r: r["ran"]["others"].update(more=1),
+        }
+        for what, change in changes.items():
+            with self.subTest(what=what):
+                self.refused("two.json is not a record of a shard", tamper=edit_record("two", change))
+
+
 STAND_IN_SUDO = """#!/bin/sh
 # Stands in for sudo in the checks of go_test_as_root.py. It writes down its
 # arguments and runs the command as the current user.
@@ -4158,27 +4683,71 @@ class RootStepRunsExactlyTheListedTests(unittest.TestCase):
         )
 
 
-class WorkflowKeepsWhatTheGateDependsOn(unittest.TestCase):
+def workflow_jobs(raw):
+    """Return the jobs of a workflow file: each job's id with the lines of its
+    block, stripped, in file order. A job is a key indented by two spaces
+    under the top-level key "jobs:", as the workflows of this repository
+    write it; the hash of the whole file holds every other spelling."""
+    text = raw.decode("utf-8")
+    jobs = []
+    inside = False
+    for line in text.split("\n"):
+        if line == "jobs:":
+            inside = True
+            continue
+        if not inside:
+            continue
+        if line and not line.startswith(" "):
+            inside = False
+            continue
+        match = re.fullmatch(r"  ([A-Za-z_][\w-]*):", line)
+        if match:
+            jobs.append((match.group(1), []))
+        elif jobs:
+            jobs[-1][1].append(line.strip())
+    return jobs
+
+
+def commands_of(lines):
+    return [line[len("run: "):] for line in lines if line.startswith("run: ")]
+
+
+def shard_names(path):
+    """Return the shard names of a shard file, in file order."""
+    with open(path, "rb") as handle:
+        text = handle.read().decode("utf-8")
+    return [
+        line.split(" ")[0] for line in text.split("\n") if line and not line.startswith("#")
+    ]
+
+
+class WorkflowChecks:
+    """What both workflows that run the gate share. The classes below set
+    the workflow file, its reviewed SHA-256, its shard file and the name of
+    its required check."""
+
     @classmethod
     def setUpClass(cls):
-        with open(WORKFLOW, "rb") as handle:
+        with open(cls.path, "rb") as handle:
             cls.raw = handle.read()
         cls.lines = [line.strip() for line in cls.raw.decode("utf-8").split("\n")]
+        cls.jobs = workflow_jobs(cls.raw)
+        cls.job = dict(cls.jobs)
 
     def test_the_workflow_file_is_the_text_that_was_reviewed(self):
         # The other checks of this group read single lines. They cannot see
         # every edit that switches a step off or weakens it: a step-level
         # "env:" or "shell:", a key written in another YAML style, a changed
         # trigger or permission. So the file is held as a whole. Any edit of
-        # it fails here until WORKFLOW_SHA256 is changed in the same change,
-        # which puts the edit in front of whoever reviews that change.
+        # it fails here until its value in this file is changed in the same
+        # change, which puts the edit in front of whoever reviews that change.
         found = hashlib.sha256(self.raw).hexdigest()
         self.assertEqual(
             found,
-            WORKFLOW_SHA256,
+            self.digest,
             "%s is not the text that was reviewed. If the edit is intended, review the "
-            "whole file and set WORKFLOW_SHA256 in %s to %s"
-            % (os.path.normpath(WORKFLOW), os.path.basename(__file__), found),
+            "whole file and set %s in %s to %s"
+            % (os.path.normpath(self.path), self.digest_name, os.path.basename(__file__), found),
         )
 
     def test_every_action_is_pinned_to_a_full_commit_sha(self):
@@ -4188,110 +4757,200 @@ class WorkflowKeepsWhatTheGateDependsOn(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertRegex(line, r"^(- )?uses: [\w.-]+/[\w./-]+@[0-9a-f]{40} # v\S+$")
 
-    def test_the_three_gate_commands_are_present_in_order(self):
-        commands = [line[len("run: "):] for line in self.lines if line.startswith("run: ")]
-        gate_commands = [command for command in commands if "go_test_gate" in command]
+    def test_the_jobs_are_the_check_the_shards_and_the_required_check(self):
+        self.assertEqual([job for job, _ in self.jobs], ["check", "shard", "test"])
+
+    def test_no_step_may_fail_and_only_the_required_check_is_conditional(self):
+        # No line in the plain style allows a step to fail or makes one
+        # conditional, but the one that makes the required check run
+        # whatever happened before it. Other spellings are caught by the hash.
+        for job, lines in self.jobs:
+            for line in lines:
+                with self.subTest(job=job, line=line):
+                    self.assertFalse(line.startswith("continue-on-error:"), line)
+                    if job != "test":
+                        self.assertFalse(line.startswith(("if:", "- if:")), line)
         self.assertEqual(
-            gate_commands,
+            [line for line in self.job["test"] if line.startswith(("if:", "- if:"))],
+            ["if: always()"],
+        )
+
+    def test_the_required_check_needs_every_other_job_and_runs_whatever_happened(self):
+        # A job that a workflow skips counts as passed for a required check.
+        # So the required check runs after every other job, whatever happened
+        # to them, and combine fails unless each of them succeeded.
+        lines = self.job["test"]
+        self.assertEqual(lines[0], "name: " + self.required)
+        self.assertEqual(lines[1], "needs: [%s]" % ", ".join(
+            job for job, _ in self.jobs if job != "test"))
+        self.assertEqual(lines[2], "if: always()")
+        self.assertIn("GO_TEST_GATE_JOBS: ${{ toJSON(needs) }}", lines)
+        # No other job may carry the name of the required check.
+        for job, other in self.jobs:
+            if job != "test":
+                self.assertNotIn("name: " + self.required, other)
+
+    def test_the_matrix_runs_exactly_the_shards_of_the_shard_file(self):
+        matrix = [line for line in self.job["shard"] if line.startswith("shard: [")]
+        self.assertEqual(len(matrix), 1, self.job["shard"])
+        names = matrix[0][len("shard: ["):-1].split(", ")
+        self.assertEqual(names, shard_names(self.shards))
+        self.assertIn("GATE_SHARD: ${{ matrix.shard }}", self.job["shard"])
+        self.assertIn("fail-fast: false", self.job["shard"])
+
+    def test_every_shard_keeps_its_record_and_the_required_check_reads_them(self):
+        shard = self.job["shard"]
+        self.assertIn("name: gate-record-${{ matrix.shard }}", shard)
+        self.assertIn("path: ${{ runner.temp }}/gate-record/", shard)
+        self.assertIn("if-no-files-found: error", shard)
+        self.assertTrue(
+            commands_of(shard)[-1].endswith(' "$GATE_SHARD" "$RUNNER_TEMP/gate-record"'),
+            shard,
+        )
+        test = self.job["test"]
+        self.assertIn("pattern: gate-record-*", test)
+        self.assertIn("merge-multiple: true", test)
+        self.assertIn("path: ${{ runner.temp }}/gate-records", test)
+        self.assertTrue(commands_of(test)[-1].endswith(' "$RUNNER_TEMP/gate-records"'), test)
+
+    def test_the_go_build_cache_is_not_restored(self):
+        setups = [line for line in self.lines if "uses: actions/setup-go@" in line]
+        self.assertEqual(len(setups), 2)
+        self.assertEqual(
+            [line for line in self.lines if line.startswith("cache:")], ["cache: false"] * 2
+        )
+
+
+class WorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
+    path = WORKFLOW
+    digest = WORKFLOW_SHA256
+    digest_name = "WORKFLOW_SHA256"
+    shards = os.path.join(HERE, "gate-shards.txt")
+    required = "build, vet and test"
+
+    def test_the_gate_commands_are_present_in_their_jobs(self):
+        self.assertEqual(
+            [c for c in commands_of(self.job["check"]) if "go_test_gate" in c],
+            ["python3 -I -B .github/ci/go_test_gate_selftest.py"],
+        )
+        self.assertEqual(
+            [c for c in commands_of(self.job["shard"]) if "go_test_gate" in c],
             [
-                "python3 -I -B .github/ci/go_test_gate_selftest.py",
-                'python3 -I -B .github/ci/go_test_gate.py gate "$ENVIRONMENT_ONLY_TESTS"',
-                'python3 -I -B .github/ci/go_test_gate.py still-failing "$ENVIRONMENT_ONLY_TESTS"',
+                'python3 -I -B .github/ci/go_test_gate.py shard "$ENVIRONMENT_ONLY_TESTS" '
+                './... "$GATE_SHARDS" "$GATE_SHARD" "$RUNNER_TEMP/gate-record"',
             ],
         )
-        self.assertIn("ENVIRONMENT_ONLY_TESTS: .github/ci/environment-only-tests.txt", self.lines)
-        for line in self.lines:
-            # No line in the plain style allows a step to fail or makes one
-            # conditional. Other spellings are caught by the hash above.
-            self.assertFalse(line.startswith(("continue-on-error:", "if:", "- if:")), line)
+        self.assertEqual(
+            commands_of(self.job["test"]),
+            [
+                'python3 -I -B .github/ci/go_test_gate.py combine "$ENVIRONMENT_ONLY_TESTS" '
+                './... "$GATE_SHARDS" "$RUNNER_TEMP/gate-records"',
+            ],
+        )
+        for name, value in (
+            ("ENVIRONMENT_ONLY_TESTS", ".github/ci/environment-only-tests.txt"),
+            ("GATE_SHARDS", ".github/ci/gate-shards.txt"),
+        ):
+            found = [line for line in self.lines if line.startswith(name + ":")]
+            self.assertEqual(found, ["%s: %s" % (name, value)] * len(found))
+        for job in ("check", "shard", "test"):
+            self.assertIn(
+                "ENVIRONMENT_ONLY_TESTS: .github/ci/environment-only-tests.txt", self.job[job]
+            )
+        for job in ("shard", "test"):
+            self.assertIn("GATE_SHARDS: .github/ci/gate-shards.txt", self.job[job])
 
-    def test_the_tests_as_root_are_the_last_command_and_no_test_step_calls_sudo(self):
-        commands = [line[len("run: "):] for line in self.lines if line.startswith("run: ")]
+    def test_the_tests_as_root_follow_the_self_check_and_no_test_step_calls_sudo(self):
+        commands = commands_of(self.job["check"])
         as_root = 'python3 -I -B .github/ci/go_test_as_root.py "$ENVIRONMENT_ONLY_TESTS" execution-substrate/scripts'
-        self.assertEqual([command for command in commands if "go_test_as_root" in command], [as_root])
-        self.assertEqual(commands[-1], as_root)
+        self.assertEqual(
+            [command for command in commands_of(self.lines) if "go_test_as_root" in command],
+            [as_root],
+        )
+        self.assertEqual(commands[-2:], ["python3 -I -B .github/ci/go_test_gate_selftest.py", as_root])
         # go_test_as_root.py calls sudo for one command. The only step that
         # calls sudo itself installs the pinned bindfs package.
         bindfs = ("sudo apt-get update && sudo apt-get install -y --no-install-recommends "
                   "bindfs=1.14.7-1.1build2")
-        self.assertEqual([command for command in commands if "sudo" in command], [bindfs])
+        self.assertEqual([command for command in commands_of(self.lines) if "sudo" in command], [bindfs])
+        self.assertIn(bindfs, commands_of(self.job["shard"]))
 
-    def test_the_module_is_type_checked_for_macos(self):
+    def test_the_module_is_built_and_type_checked_for_macos(self):
         # Some test files of the module build only on macOS. The Linux
         # runner never compiles them in the other steps, so a change that
         # breaks their build would pass. This step type-checks them. It
         # does not run them.
-        commands = [line[len("run: "):] for line in self.lines if line.startswith("run: ")]
-        vets = [command for command in commands if "go vet" in command]
-        self.assertEqual(vets, ["go vet ./...", "GOOS=darwin GOARCH=arm64 go vet ./..."])
+        commands = commands_of(self.job["check"])
+        self.assertEqual(
+            [command for command in commands_of(self.lines) if "go vet" in command or "go build" in command],
+            ["go build ./...", "go vet ./...", "GOOS=darwin GOARCH=arm64 go vet ./..."],
+        )
+        self.assertIn("go build ./...", commands)
+        self.assertIn("GOOS=darwin GOARCH=arm64 go vet ./...", commands)
 
-    def test_the_go_build_cache_is_not_restored(self):
-        self.assertIn("cache: false", self.lines)
-        self.assertEqual([line for line in self.lines if line.startswith("cache:")], ["cache: false"])
+    def test_every_job_runs_on_the_same_linux_image(self):
+        self.assertEqual(
+            [line for line in self.lines if line.startswith("runs-on:")],
+            ["runs-on: ubuntu-24.04"] * 3,
+        )
 
 
-class MacOSWorkflowKeepsWhatTheGateDependsOn(unittest.TestCase):
+class MacOSWorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
     """The workflow that runs the gate on macOS, for the packages that its
     TESTED_PACKAGES names, with a list of its own."""
 
-    @classmethod
-    def setUpClass(cls):
-        with open(MACOS_WORKFLOW, "rb") as handle:
-            cls.raw = handle.read()
-        cls.lines = [line.strip() for line in cls.raw.decode("utf-8").split("\n")]
+    path = MACOS_WORKFLOW
+    digest = MACOS_WORKFLOW_SHA256
+    digest_name = "MACOS_WORKFLOW_SHA256"
+    shards = os.path.join(HERE, "gate-shards-macos.txt")
+    required = "test on macOS"
 
-    def test_the_workflow_file_is_the_text_that_was_reviewed(self):
-        # As for go.yml: the checks below read single lines, so the file is
-        # held as a whole.
-        found = hashlib.sha256(self.raw).hexdigest()
+    def test_the_gate_commands_are_present_in_their_jobs_for_the_named_packages(self):
         self.assertEqual(
-            found,
-            MACOS_WORKFLOW_SHA256,
-            "%s is not the text that was reviewed. If the edit is intended, review the "
-            "whole file and set MACOS_WORKFLOW_SHA256 in %s to %s"
-            % (os.path.normpath(MACOS_WORKFLOW), os.path.basename(__file__), found),
+            commands_of(self.job["check"])[-1:],
+            ["python3 -I -B .github/ci/go_test_gate_selftest.py"],
         )
-
-    def test_every_action_is_pinned_to_a_full_commit_sha(self):
-        uses = [line for line in self.lines if line.startswith(("uses:", "- uses:"))]
-        self.assertTrue(uses)
-        for line in uses:
-            with self.subTest(line=line):
-                self.assertRegex(line, r"^(- )?uses: [\w.-]+/[\w./-]+@[0-9a-f]{40} # v\S+$")
-
-    def test_the_three_gate_commands_are_present_in_order_for_the_named_packages(self):
-        commands = [line[len("run: "):] for line in self.lines if line.startswith("run: ")]
-        gate_commands = [command for command in commands if "go_test_gate" in command]
         self.assertEqual(
-            gate_commands,
+            [c for c in commands_of(self.job["shard"]) if "go_test_gate" in c],
             [
-                "python3 -I -B .github/ci/go_test_gate_selftest.py",
-                'python3 -I -B .github/ci/go_test_gate.py gate "$ENVIRONMENT_ONLY_TESTS" '
-                '"$TESTED_PACKAGES"',
-                'python3 -I -B .github/ci/go_test_gate.py still-failing '
-                '"$ENVIRONMENT_ONLY_TESTS" "$TESTED_PACKAGES"',
+                'python3 -I -B .github/ci/go_test_gate.py shard "$ENVIRONMENT_ONLY_TESTS" '
+                '"$TESTED_PACKAGES" "$GATE_SHARDS" "$GATE_SHARD" "$RUNNER_TEMP/gate-record"',
             ],
         )
-        self.assertEqual(commands[-1], gate_commands[-1])
-        self.assertIn(
-            "ENVIRONMENT_ONLY_TESTS: .github/ci/environment-only-tests-macos.txt", self.lines
+        self.assertEqual(
+            commands_of(self.job["test"]),
+            [
+                'python3 -I -B .github/ci/go_test_gate.py combine "$ENVIRONMENT_ONLY_TESTS" '
+                '"$TESTED_PACKAGES" "$GATE_SHARDS" "$RUNNER_TEMP/gate-records"',
+            ],
         )
-        self.assertIn("TESTED_PACKAGES: ./scripts/...", self.lines)
-        for line in self.lines:
-            # As for go.yml: no line in the plain style allows a step to fail
-            # or makes one conditional.
-            self.assertFalse(line.startswith(("continue-on-error:", "if:", "- if:")), line)
+        for name, value in (
+            ("ENVIRONMENT_ONLY_TESTS", ".github/ci/environment-only-tests-macos.txt"),
+            ("TESTED_PACKAGES", "./scripts/..."),
+            ("GATE_SHARDS", ".github/ci/gate-shards-macos.txt"),
+        ):
+            found = [line for line in self.lines if line.startswith(name + ":")]
+            self.assertEqual(found, ["%s: %s" % (name, value)] * len(found))
+        for job in ("shard", "test"):
+            self.assertIn(
+                "ENVIRONMENT_ONLY_TESTS: .github/ci/environment-only-tests-macos.txt",
+                self.job[job],
+            )
+            self.assertIn("TESTED_PACKAGES: ./scripts/...", self.job[job])
+            self.assertIn("GATE_SHARDS: .github/ci/gate-shards-macos.txt", self.job[job])
 
-    def test_it_runs_on_macos_and_calls_no_sudo(self):
-        self.assertIn("runs-on: macos-26", self.lines)
-        self.assertEqual([line for line in self.lines if line.startswith("runs-on:")],
-                         ["runs-on: macos-26"])
-        commands = [line[len("run: "):] for line in self.lines if line.startswith("run: ")]
-        self.assertEqual([command for command in commands if "sudo" in command], [])
-
-    def test_the_go_build_cache_is_not_restored(self):
-        self.assertIn("cache: false", self.lines)
-        self.assertEqual([line for line in self.lines if line.startswith("cache:")], ["cache: false"])
+    def test_the_tests_run_on_macos_and_call_no_sudo(self):
+        # The self-check and the shards run on macOS. The required check runs
+        # no test and no go command.
+        for job, image in (("check", "macos-26"), ("shard", "macos-26"), ("test", "ubuntu-24.04")):
+            self.assertEqual(
+                [line for line in self.job[job] if line.startswith("runs-on:")],
+                ["runs-on: " + image],
+            )
+        self.assertEqual([command for command in commands_of(self.lines) if "sudo" in command], [])
+        self.assertEqual(
+            [command for command in commands_of(self.job["test"]) if "go " in command], []
+        )
 
 
 if __name__ == "__main__":

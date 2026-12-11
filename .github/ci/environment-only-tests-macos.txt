@@ -5,12 +5,13 @@
 # The format and the rules are those of environment-only-tests.txt beside
 # this file, which .github/ci/go_test_gate.py reads and documents. The
 # workflow passes the gate the package pattern in TESTED_PACKAGES, and every
-# line here must name a package that the pattern names. The step "Test" of
-# that workflow skips the entries and runs everything else in those
-# packages. The step "Listed tests still fail" fails the run when an entry
+# line here must name a package that the pattern names. The units of the
+# gate's mode gate skip the entries and run everything else in those
+# packages. The units of the mode still-failing fail the run when an entry
 # passes, skips itself or does not run on that runner, so a change that
 # makes a listed test pass on macOS has to delete its line in the same
-# change.
+# change. The shard jobs of that workflow run the units in their step
+# "Test", as gate-shards-macos.txt gives them.
 #
 # The entries come first in this file, and the lines for tests that skip
 # themselves after them, under their own heading.
