@@ -217,7 +217,7 @@ func TestRevokeRunbookStep5BlocksListAndStopRunsOnARealNomad(t *testing.T) {
 	for _, sentence := range []string{
 		"Expect one line, the ID of the evaluation Nomad made for the stop",
 		"Then run the listing block again until the run's line shows `dead`.",
-		"(`no-submitter` for a job an ES build from before run submitters submitted, during a rollback to one included)",
+		"Expect one line for each ES job Nomad still holds: its status (`pending`, `running` or `dead`), its run ID, its artifact digest and its run submitter (`no-submitter` for a job an ES build from before run submitters submitted, during a rollback to one included), and then `ES jobs in Nomad:` with their number.",
 	} {
 		if !strings.Contains(prose, sentence) {
 			t.Fatalf("step 5 does not say %q", sentence)

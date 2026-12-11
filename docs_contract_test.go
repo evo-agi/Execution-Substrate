@@ -13517,14 +13517,15 @@ func TestRunSubmitterDocsContract(t *testing.T) {
 		"`status`, `logs`, `result` and `cancel` answer only the run's submitter. Any other allowed caller gets exactly the answer for a `run_id` that names no run: `404 execution_not_found` with the message `execution was not found`.",
 		"its job meta under `execution_substrate.run_submitter`.",
 		"`:submit` refuses, before any staging or Nomad effect, a request whose context carries no authenticated caller.",
-		"A job without that meta belongs to a run that an ES from before this rule submitted, before the rule took effect or during a rollback to such an ES (below). It has no recorded submitter and answers `execution_not_found` to every caller, the caller that submitted it included. A result with only a `result.commit.v1` record was retained by such an ES and is never served: while Nomad holds a job that names the caller as its submitter, that caller gets `result_unavailable` (section 9), and every other answer is `execution_not_found`. ES migrates, repairs and deletes nothing: the operator can still read them on the host.",
+		"A job without that meta belongs to a run that an ES from before this rule submitted, before the rule took effect or during a rollback to such an ES (see the bullet on rolling ES back, below). It has no recorded submitter and answers `execution_not_found` to every caller, the caller that submitted it included. A result with only a `result.commit.v1` record was retained by such an ES and is never served: while Nomad holds a job that names the caller as its submitter, that caller gets `result_unavailable` (section 9), and every other answer is `execution_not_found`. ES migrates, repairs and deletes nothing: the operator can still read them on the host.",
 		"No caller may act on every run, the operator's identity included.",
 		"The term is run submitter, not run owner, so that a later rule can add a run owner distinct from the submitter",
 		"| Execution not found, or the caller is not the run's submitter | `status`, `logs`, `result`, `cancel` | `404` | JSON | `execution_not_found` |",
 		"a topology failure never falls through to Nomad.",
 		"`submitter_sha256` is the SHA-256 of the run submitter's canonical SPIFFE ID",
-		"Rolling ES back to a build from before this rule undoes it until ES is upgraded again: the older ES answers every run to every allowed caller, and it reads only `result.commit.v1` records, so a result retained under `result.commit.v2` answers `result_unavailable` on it. The older ES neither changes nor replaces a v2 record, so after the upgrade those results answer their submitters again. What the older ES did stays after the upgrade: the runs it submitted have no run submitter, and the results it retained have only a `result.commit.v1` record, so they answer as the bullet above says, to their submitter too.",
-		"Only ES's Nomad token, and the host's root-only Nomad management token, may write jobs in ES's Nomad namespace, so that value is ES's own record;",
+		"Rolling ES back to a build from before this rule undoes it until ES is upgraded again: the older ES answers every run to every allowed caller, and it reads only `result.commit.v1` records, so a result retained under `result.commit.v2` answers `result_unavailable` on it. The older ES neither changes nor replaces a v2 record, so after the upgrade those results answer their submitters again. What the older ES did stays after the upgrade: the runs it submitted have no run submitter, and the results it retained have only a `result.commit.v1` record, so they answer as the bullet on a job without that meta says, to their submitter too.",
+		"Only ES's Nomad token, and the host's root-only Nomad management token, may write jobs in ES's Nomad namespace, so that value is ES's own record; the workload can read it, as it can the rest of its job meta (`NOMAD_META_` environment variables).",
+		"For that caller ES reads no allocation, logs or result bytes, retains nothing and sends no stop request.",
 		"For `result`, ES does open the run's retained folder and authenticate its record, when one exists, before that answer.",
 	} {
 		if !strings.Contains(contract, required) {
@@ -13535,7 +13536,7 @@ func TestRunSubmitterDocsContract(t *testing.T) {
 		".docs/system_overview/contracts.md":                                   "ES answers status, logs, result and cancel only for the run's submitter, the caller that submitted it;",
 		".docs/system_overview/remote_supported_host_alpha.md":                 "A rollback, or any redeploy, to an ES build from before the run submitter rule (`.docs/execution_lifecycle/contracts.md` section 4, run submitter) undoes that rule until ES is upgraded again: the older ES answers every run to every allowed caller, and a result retained under `result.commit.v2` answers `result_unavailable` on it. After the upgrade, a run the older ES submitted answers `execution_not_found` to every caller, its submitter included, and a result the older ES retained is never served through ES (`result_unavailable` while Nomad holds a job that names the caller as its submitter, `execution_not_found` otherwise); the operator can still read both on the host.",
 		".docs/supported_local_cp_consumer_runbook.md":                         "| `status`, `logs`, `result`, or `cancel` returns `execution_not_found` for a syntactically valid `run_id` | ES has no lifecycle observation of that `run_id` for this caller: the caller is not the run's submitter, or the current Nomad-backed lookup finds no run. ES answers a run only to the caller identity that submitted it, and every other caller exactly as for a run that does not exist (`.docs/execution_lifecycle/contracts.md` section 4, run submitter). This is run lifecycle observation absence, not producer declaration incompatibility or submit readiness. | The client first: poll with the identity that submitted the run. Then ES/Nomad lifecycle observation; CP if the `run_id` was never submitted to this ES instance |",
-		".runbooks/system/Governed Execution ES Remote Alpha User Identity.md": "(its listing prints each run's submitter)",
+		".runbooks/system/Governed Execution ES Remote Alpha User Identity.md": "`revoke` does not stop runs the caller already submitted, and ES answers a run's lifecycle routes only to the caller that submitted it, so neither that caller nor the operator can cancel them through ES: stop any that must not finish on the box, as step 5 of [Governed Execution ES Revoke An Artifact Or Signer](Governed%20Execution%20ES%20Revoke%20An%20Artifact%20Or%20Signer.md#5-cancel-runs-that-must-not-finish) shows (its listing prints each run's submitter).",
 		"PLANS.md": "ES answers a run's status, logs, result and cancel only to the caller that submitted it, its run submitter,",
 		".docs/execution_lifecycle/implementation.md": "`runSubmitterError` (`es/admission/run_submitter.go`) compares the job's `execution_substrate.run_submitter` meta with the caller in the request context, byte for byte, right after `fetchJob`.",
 	} {
@@ -13546,6 +13547,124 @@ func TestRunSubmitterDocsContract(t *testing.T) {
 	code := mustRead(t, "es/admission/run_submitter.go")
 	if !strings.Contains(code, `const runSubmitterMetaKey = "execution_substrate.run_submitter"`) {
 		t.Error("es/admission/run_submitter.go does not write the meta key the docs name")
+	}
+}
+
+// TestRunSubmitterDocsSentences pins, in full, every sentence, table row
+// and code block that the run submitter rule added to or reworded in the
+// docs and runbooks and that TestRunSubmitterDocsContract or the step 5
+// test does not already pin in full. A sentence listed n times must appear
+// exactly n times in its document, so a row each lifecycle route's table
+// repeats is pinned once for each route.
+func TestRunSubmitterDocsSentences(t *testing.T) {
+	for path, sentences := range map[string][]string{
+		".docs/execution_lifecycle/contracts.md": {
+			"Every run ES submits records its run submitter: the authenticated caller of the `:submit` that created it, as its canonical SPIFFE ID.",
+			"A keyed run's submitter is the caller its claim is bound to.",
+			"ES keeps no run store for this.",
+			"It records the submitter in the two places the lifecycle routes already read.",
+			"The Nomad job ES registers carries the submitter's SPIFFE ID in its job meta under `execution_substrate.run_submitter`.",
+			"The retained-result record `result.commit.v2` carries the SHA-256 of the submitter's SPIFFE ID under its HMAC (section 9), so `result` keeps answering the submitter, and only the submitter, after Nomad has removed the job.",
+			"Through the API that cannot happen.",
+			"To stop another caller's run, such as a revoked caller's, the operator stops its Nomad job on the host (runbook \"Governed Execution ES Revoke An Artifact Or Signer\", step 5).",
+			"The term is run submitter, not run owner, so that a later rule can add a run owner distinct from the submitter, for example when a proxy submits for someone else.",
+			"No such owner exists today: access follows the submitter only.",
+			"Limits: the answers are the same, their timing is not claimed to be.",
+			"A name issued again to another holder would get the name's earlier runs, so a revoked name is never issued again.",
+			"The same caller is the run submitter of the run a `:submit` creates (section 4, run submitter).",
+			"Right after the job lookup, ES compares the job's run submitter with the authenticated caller (section 4, run submitter).",
+			"A run the caller did not submit answers `execution_not_found`, before any allocation read.",
+			"| Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |",
+			"| Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |",
+			"| Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |",
+			"| Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |",
+			"`run_id` validation, internal execution-locator resolution and the run submitter check follow the same rules as `status`.",
+			"`run_id` validation, internal execution-locator resolution and the run submitter check follow the same rules as `status`.",
+			"`result` answers only the run's submitter (section 4, run submitter).",
+			"ES serves a retained bundle when its authenticated record names the caller as submitter, without asking Nomad.",
+			"Otherwise it answers as it would for a `run_id` with no retained bundle: it needs the runtime, looks the job up and checks the job's run submitter, so a caller that is not the submitter gets `execution_not_found`, or `execution_runtime_unavailable` while Nomad cannot answer, exactly as for a `run_id` that names no run.",
+			"Only a caller that the record or the live job shows to be the submitter ever gets `result_unavailable` or `result_not_found`.",
+			"A record that is invalid, or a final with only a `result.commit.v1` record, therefore answers `result_unavailable` only while Nomad still holds the job and the job names the caller, and `execution_not_found` once Nomad has removed it.",
+			"For such a pair ES asks Nomad only for the job: it reads no allocation and neither retains nor repairs the pair.",
+			"A results root that fails its checks before ES opens the run's own folder answers `result_unavailable` at once and without Nomad, alike for every caller and every `run_id`, so a topology failure never falls through to Nomad.",
+			"The private record is `<results_root>/<run_id>/result.commit.v2`, mode `0600`, separate from `ownership-normalization.json`.",
+			"It is at most 1024 bytes (513 with the longest identifiers) and has exactly eleven LF-terminated ASCII lines, with no extra bytes:",
+			"```text es-retained-result-commit-v2 store_id=<identifier> key_id=<identifier> run_id=run-<16 lowercase hex digits> submitter_sha256=<64 lowercase hex digits> root=<16 lowercase hex device>:<16 lowercase hex inode>:d run_dir=<16 lowercase hex device>:<16 lowercase hex inode>:d final=<16 lowercase hex device>:<16 lowercase hex inode>:f length=<16 lowercase hex digits> sha256=<64 lowercase hex digits> mac=<64 lowercase hex digits> ```",
+			"`submitter_sha256` is the SHA-256 of the run submitter's canonical SPIFFE ID (section 4, run submitter), taken from the job's run submitter after the caller was checked against it; retention happens only after that check.",
+			"Version 1 of the record, `result.commit.v1` with first line `es-retained-result-commit-v1`, at most 512 bytes, had no submitter line.",
+			"ES no longer reads or writes it: a final with only a v1 record is a final without a valid record.",
+			"ES confirms the job exists and that the caller submitted it, then issues a stop request to Nomad.",
+			"The run submitter check (section 4) reads the job this lookup names;",
+			"ES keeps no other record of who submitted a run while it runs.",
+			"`execution_not_found` is a lifecycle observation absence on the current Nomad-backed lookup for the supplied `run_id`, or the same answer to a caller that is not the run's submitter (section 4, run submitter).",
+		},
+		".docs/execution_lifecycle/implementation.md": {
+			"| `es/admission/submit.go` | Post-freeze `Submit` orchestration, execution-locator creation, run projection, retained staging custody, typed Nomad job assembly (including the run submitter's job meta), one Nomad submission, and unchanged receipt construction | Pre-freeze source resolution, lifecycle projection after submission, an ES run store | This is where ES crosses from the frozen private plan into the current real execution handoff |",
+			"| `es/admission/lifecycle.go` | `Status`, `Logs`, `Cancel`, internal execution-locator resolution, Nomad lookup helpers, the run submitter check, projected-allocation policy use, and terminal-result retention triggers | Any ES-owned lifecycle store, retry orchestration, allocation aggregation | This is the post-submit lifecycle projection path |",
+			"The lifecycle handlers, like `decodeAuthorizedExecutionRequest`, put the caller the connection authenticated in the request context (`admission.WithAuthenticatedCaller`), so the service checks it against the run's submitter.",
+			"A missing or different submitter returns the same `404 execution_not_found` error `fetchJob` returns for a job Nomad does not hold, so no allocation, log, stop or retention call follows for a caller that is not the run's submitter.",
+			"Fetch job summary and check the run submitter.",
+			"Fetch job summary and check the run submitter.",
+			"Fetch job summary and check the run submitter.",
+			"The selected R1 refinement hashes the compressed writer output, keeps and rechecks the candidate descriptor, verifies the installed winner, and exclusively publishes a bounded authenticated `result.commit.v2` record, which also binds the SHA-256 of the run submitter's SPIFFE ID and which a reader serves only to that submitter.",
+		},
+		".docs/execution_lifecycle/reliable_submit_operational_handoff.md": {
+			"The last item is in place for every run: the job the handoff projects names the delivery's bound claim caller as its run submitter, as an unkeyed Submit's job names its caller, and the lifecycle routes answer only that submitter (contracts.md section 4, run submitter).",
+		},
+		".docs/standing_rules/execution_admission_and_custody.md": {
+			"The record is result-byte eligibility plus the binding of the result to its run submitter, which a public result read checks against the caller (lifecycle contracts section 4, run submitter); it has no lifecycle, Coordinator or reliable-submit authority.",
+		},
+		".docs/system_overview/configuration.md": {
+			"authenticated `result.commit.v2` is private result-byte eligibility evidence plus the binding of the result to its run submitter, which `result` checks against the caller; it is not execution success, lifecycle truth or reliable-submit state; legacy unmarked finals, and finals with only a `result.commit.v1` record, stay unavailable",
+		},
+		".docs/system_overview/contracts.md": {
+			"ES answers status, logs, result and cancel only for the run's submitter, the caller that submitted it; any other caller gets the `execution_not_found` answer of a run that does not exist.",
+			"The submitter is recorded in the Nomad job's meta and in the retained-result record, not in an ES run store (`.docs/execution_lifecycle/contracts.md` section 4, run submitter)",
+		},
+		".docs/system_overview/remote_supported_host_alpha.md": {
+			"`revoke` does not stop or list the runs the caller already submitted.",
+			"ES answers the lifecycle routes of a run only to the caller that submitted it, so neither the revoked caller nor the operator's identity can cancel those runs through ES: the operator finds them by their run submitter in Nomad and stops the ones that must not finish there, as root on the host (runbook \"Governed Execution ES Revoke An Artifact Or Signer\", step 5).",
+			"This slice adds no quotas, run listing, CRL, OCSP, CA renewal in place (`init-ca --replace` needs every name revoked first), reload without restart, or user role beyond the existing allowlists: a `user/<name>` caller can do everything the AGS and ES allowlists permit any allowed caller to do.",
+			"Like every ES caller, it reads and cancels only the runs it submitted (`.docs/execution_lifecycle/contracts.md` section 4, run submitter).",
+		},
+		".runbooks/system/Governed Execution ES Remote Alpha User Identity.md": {
+			"**2026-12-10:** the revoke step says how to stop a revoked caller's runs, because ES now answers a run's lifecycle routes only to the caller that submitted it (reliable-submit wiring PR 6).",
+		},
+		".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md": {
+			"To find and stop the runs in step 5: the `nomad` command on the box.",
+			"ES has no route that lists runs, but each job it submits to Nomad records the run ID and the artifact digest (task meta `run_id` and `artifact_digest`) and the caller that submitted it, its run submitter (job meta `execution_substrate.run_submitter`; [es/admission/submit.go](../../es/admission/submit.go), function `buildNomadJobSpec`).",
+			"ES answers a run's status, logs, result and cancel only to its run submitter, so a run that another caller submitted cannot be cancelled from the Mac: it is stopped on the box, below.",
+			"```bash sudo bash -s <<'SH' export NOMAD_ADDR=https://127.0.0.1:4646 NOMAD_CACERT=/etc/nomad.d/tls/ca.pem IFS= read -r NOMAD_TOKEN < /etc/execution-substrate/nomad-acl/observer-token [ -n \"$NOMAD_TOKEN\" ] || { echo \"no observer token\" >&2; exit 1; } export NOMAD_TOKEN NOMAD_NAMESPACE=es-submit-v1 listing=$(nomad job status) || { echo \"Nomad did not list the jobs\" >&2; exit 1; } count=0 rc=0 for job in $(printf '%s\\n' \"$listing\" | grep -oE '^exec-run-[0-9a-f]{16}'); do count=$((count + 1)) nomad job inspect -t '{{.Status}}{{range .TaskGroups}}{{range .Tasks}} {{index .Meta \"run_id\"}} {{index .Meta \"artifact_digest\"}}{{end}}{{end}} {{with index .Meta \"execution_substrate.run_submitter\"}}{{.}}{{else}}no-submitter{{end}}' \"$job\" || { echo \"could not read $job\" >&2; rc=1; } done echo \"ES jobs in Nomad: $count\" exit \"$rc\" SH ```",
+			"A run whose submitter is the operator's own identity, `spiffe://execution.internal/operator/local`, can be cancelled through ES, from the Mac.",
+			"Stop every other run on the box, as shown after the Mac command.",
+			"From the Mac, with the variables from \"What do I need?\" exported, cancel each run the operator submitted:",
+			"If the script stops with `execution_not_found` for a run the block above listed, the operator did not submit it: stop it on the box instead.",
+			"On the box, stop a run that another caller submitted, one run ID at a time (replace `<run id>`):",
+			"```bash sudo bash -s -- '<run id>' <<'SH' run_id=$1 [[ $run_id =~ ^run-[0-9a-f]{16}$ ]] || { echo \"not a run ID: $run_id\" >&2; exit 1; } export NOMAD_ADDR=https://127.0.0.1:4646 NOMAD_CACERT=/etc/nomad.d/tls/ca.pem IFS= read -r NOMAD_TOKEN < /etc/execution-substrate/nomad-acl/es-token [ -n \"$NOMAD_TOKEN\" ] || { echo \"no ES token\" >&2; exit 1; } export NOMAD_TOKEN NOMAD_NAMESPACE=es-submit-v1 nomad job stop -detach -yes \"exec-$run_id\" || { echo \"Nomad did not stop exec-$run_id\" >&2; exit 1; } SH ```",
+			"It uses ES's own Nomad token, which may write ES's jobs and nothing else, and stops the job the way an ES cancel does (Nomad keeps the stopped job; nothing is purged).",
+			"Expect one line, the ID of the evaluation Nomad made for the stop (a UUID such as `4e013278-eb8b-2dbf-f039-dc0a3301922d`), and exit 0:",
+			"Nomad has accepted the stop.",
+			"If it prints `not a run ID`, check the value; if it prints Nomad's error and `Nomad did not stop`, nothing was stopped: fix the error and run it again.",
+			"A cancel or a stop is a request to stop, not proof that the workload has stopped.",
+			"For a run cancelled from the Mac, run the same command with `DO_CANCEL=0 WAIT_FOR_TERMINAL=1` to wait until the status is terminal.",
+			"**2026-12-10:** step 5 for the run submitter rule (reliable-submit wiring PR 6):",
+			"ES now answers a run's lifecycle routes only to the caller that submitted it, so the operator can cancel through ES only the runs it submitted.",
+			"The listing prints each job's run submitter, and a new block stops any other caller's run on the box with ES's own Nomad token.",
+		},
+		"PLANS.md": {
+			"ES answers a run's status, logs, result and cancel only to the caller that submitted it, its run submitter, and every other caller as for a run that does not exist (`.docs/execution_lifecycle/contracts.md` section 4, run submitter).",
+		},
+	} {
+		document := compactText(mustRead(t, path))
+		listed := map[string]int{}
+		for _, sentence := range sentences {
+			listed[sentence]++
+		}
+		for sentence, want := range listed {
+			if got := strings.Count(document, sentence); got != want {
+				t.Errorf("%s says %q %d times, want %d", path, sentence, got, want)
+			}
+		}
 	}
 }
 
