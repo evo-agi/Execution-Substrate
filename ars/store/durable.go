@@ -2,8 +2,11 @@ package store
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 )
 
 // ARS answers a write with success only once what it wrote survives a crash
@@ -14,6 +17,16 @@ import (
 // the file's bytes and the rename in memory for many seconds, so a power loss
 // can leave an empty or missing blob behind an index entry that names it.
 //
+// A sync that succeeds only proves what was still waiting to be written when
+// it ran. After a failed sync Linux may drop the pages it could not write and
+// report the error once, so a later sync of the same file or directory can
+// succeed although the data never reached the disk. ARS therefore never syncs
+// a file it did not just write: when it needs a stored blob or the index on
+// stable storage, it writes a new file and renames it into place again. And
+// after the first failed sync it refuses every later write until it restarts,
+// because a directory above the one it renamed into may hold what that sync
+// failed to write.
+//
 // WriteFileAtomically is the only ARS code that creates, writes or renames a
 // file; durable_guard_test.go in this package holds that rule.
 
@@ -23,6 +36,60 @@ import (
 // F_FULLFSYNC, which also flushes the drive's write cache.
 var syncFile = (*os.File).Sync
 
+// syncLock is held for every sync, and firstSyncFailure holds the first sync
+// that failed in this ARS process. Because a sync starts only under the lock
+// and only while no sync has failed, a write that returns nil ran all of its
+// syncs before any sync of this process failed, even when writes run at once.
+var (
+	syncLock         sync.Mutex
+	firstSyncFailure atomic.Pointer[failedSync]
+)
+
+type failedSync struct {
+	err error
+}
+
+// EarlierSyncFailedError is the refusal of a write after a sync of this ARS
+// process has failed.
+type EarlierSyncFailedError struct {
+	Err error
+}
+
+func (e EarlierSyncFailedError) Error() string {
+	return fmt.Sprintf("ARS stopped writing after a sync of its storage failed (%v); reboot the host, then restart ARS", e.Err)
+}
+
+func (e EarlierSyncFailedError) Unwrap() error {
+	return e.Err
+}
+
+// SyncFailure returns the refusal that every write of this ARS process now
+// gets, or nil while no sync has failed. It does not wait for a sync that is
+// running, so a health check can call it while the disk hangs.
+func SyncFailure() error {
+	if failed := firstSyncFailure.Load(); failed != nil {
+		return EarlierSyncFailedError{Err: failed.err}
+	}
+	return nil
+}
+
+// syncOne syncs one open file or directory under syncLock, or refuses to once
+// a sync of this process has failed. The first failure is logged once, with
+// the one thing the operator has to do.
+func syncOne(file *os.File) error {
+	syncLock.Lock()
+	defer syncLock.Unlock()
+	if err := SyncFailure(); err != nil {
+		return err
+	}
+	if err := syncFile(file); err != nil {
+		firstSyncFailure.Store(&failedSync{err: err})
+		log.Print(EarlierSyncFailedError{Err: err}.Error())
+		return err
+	}
+	return nil
+}
+
 // WriteFileAtomically replaces path with a new file of mode 0600 that holds
 // data. It writes data to a new file in path's directory whose name starts
 // with tempPrefix, syncs that file, renames it over path, and then syncs
@@ -31,9 +98,13 @@ var syncFile = (*os.File).Sync
 // content and every name on the way to it survive a crash. When the file
 // cannot be written or synced it removes the new file and leaves path as it
 // was. When a directory cannot be synced, path already holds data but may not
-// survive a crash; the caller reports a failure, and a later SyncInPlace of
-// path syncs the same directories again.
+// survive a crash; the caller reports a failure, and no later write of this
+// process succeeds. Once a sync of this process has failed it refuses to
+// write at all.
 func WriteFileAtomically(path string, data []byte, tempPrefix string, syncRoot string) error {
+	if err := SyncFailure(); err != nil {
+		return err
+	}
 	dir := filepath.Dir(path)
 	if err := checkSyncRoot(dir, syncRoot); err != nil {
 		return err
@@ -58,7 +129,7 @@ func WriteFileAtomically(path string, data []byte, tempPrefix string, syncRoot s
 	if err := tempFile.Chmod(0o600); err != nil {
 		return fmt.Errorf("chmod temporary file: %w", err)
 	}
-	if err := syncFile(tempFile); err != nil {
+	if err := syncOne(tempFile); err != nil {
 		return fmt.Errorf("sync temporary file: %w", err)
 	}
 	if err := tempFile.Close(); err != nil {
@@ -69,34 +140,6 @@ func WriteFileAtomically(path string, data []byte, tempPrefix string, syncRoot s
 	}
 	committed = true
 
-	return syncDirectoriesUpTo(dir, syncRoot)
-}
-
-// SyncInPlace syncs the existing file at path, and then every directory from
-// path's directory up to and including syncRoot, which must be path's
-// directory or one of its ancestors. ARS calls it before it relies on a file
-// that it did not just write and sync itself: a blob an earlier upload
-// stored, and the index at startup. An ARS process that stopped after a
-// rename but before its syncs leaves a file that every later reader sees but
-// that a power loss can still take away; syncing it first means ARS never
-// reports such a file as stored.
-func SyncInPlace(path string, syncRoot string) error {
-	dir := filepath.Dir(path)
-	if err := checkSyncRoot(dir, syncRoot); err != nil {
-		return err
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return fmt.Errorf("open %s to sync it: %w", path, err)
-	}
-	syncErr := syncFile(file)
-	closeErr := file.Close()
-	if syncErr != nil {
-		return fmt.Errorf("sync %s: %w", path, syncErr)
-	}
-	if closeErr != nil {
-		return fmt.Errorf("close %s: %w", path, closeErr)
-	}
 	return syncDirectoriesUpTo(dir, syncRoot)
 }
 
@@ -127,7 +170,7 @@ func syncDirectory(dir string) error {
 	if err != nil {
 		return fmt.Errorf("open directory %s to sync it: %w", dir, err)
 	}
-	syncErr := syncFile(directory)
+	syncErr := syncOne(directory)
 	closeErr := directory.Close()
 	if syncErr != nil {
 		return fmt.Errorf("sync directory %s: %w", dir, syncErr)

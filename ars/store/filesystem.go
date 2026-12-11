@@ -109,10 +109,13 @@ func (s *FilesystemStore) Write(digest string, data []byte) (bool, error) {
 
 		// A valid blob is already stored at this digest. The content-addressed
 		// contract treats the digest as authoritative, so this is an idempotent
-		// success. An earlier ARS process may have stopped between storing it
-		// and syncing it, so it is synced before ARS reports it as stored.
-		if err := SyncInPlace(blobPath, s.rootDir); err != nil {
-			return false, fmt.Errorf("sync stored blob: %w", err)
+		// success. An earlier ARS process may have stopped before syncing the
+		// stored blob, or its sync may have failed, and a sync of the stored
+		// file now could succeed without writing it (see durable.go). So ARS
+		// writes the blob again from the uploaded bytes, which equal the stored
+		// ones, before it reports it as stored.
+		if err := WriteFileAtomically(blobPath, data, ".ars-upload-", s.rootDir); err != nil {
+			return false, fmt.Errorf("store blob again: %w", err)
 		}
 		return false, nil
 	}

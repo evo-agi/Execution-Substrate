@@ -1,6 +1,7 @@
 package index
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,12 +14,9 @@ import (
 	"execution-substrate/ars/store"
 )
 
-// writeIndexFile and syncIndexInPlace are how the index reaches the disk,
-// through ars/store's durable writes. Tests replace them to see that it does.
-var (
-	writeIndexFile   = store.WriteFileAtomically
-	syncIndexInPlace = store.SyncInPlace
-)
+// writeIndexFile is how the index reaches the disk, through ars/store's
+// durable writes. Tests replace it to see that it does.
+var writeIndexFile = store.WriteFileAtomically
 
 type FileIndex struct {
 	path    string
@@ -31,14 +29,13 @@ func Load(path string) (*FileIndex, error) {
 		return nil, fmt.Errorf("storage.index_file is required")
 	}
 
-	file, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("open artifact index: %w", err)
 	}
-	defer file.Close()
 
 	var entries map[string]Entry
-	decoder := json.NewDecoder(file)
+	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&entries); err != nil {
 		return nil, fmt.Errorf("decode artifact index: %w", err)
@@ -59,12 +56,15 @@ func Load(path string) (*FileIndex, error) {
 	}
 
 	// An earlier ARS process may have renamed a new index into place and
-	// stopped before syncing it. This process serves that index, and answers
-	// a registration it already holds as registered, so it syncs the index
-	// and its directory before serving. It also proves at startup that ARS
-	// can open the index directory, which every registration syncs.
-	if err := syncIndexInPlace(path, filepath.Dir(path)); err != nil {
-		return nil, fmt.Errorf("sync artifact index: %w", err)
+	// stopped before syncing it, or its sync may have failed. This process
+	// serves that index, and answers a registration it already holds as
+	// registered, so the index must be on stable storage first. Syncing the
+	// file found could succeed without writing it (see ars/store/durable.go),
+	// so ARS writes the same bytes again as a new index and renames it into
+	// place. That also proves at startup that ARS can write and open the index
+	// directory, which every registration does.
+	if err := writeIndexFile(path, data, ".artifact-index-", filepath.Dir(path)); err != nil {
+		return nil, fmt.Errorf("write artifact index again: %w", err)
 	}
 
 	return &FileIndex{

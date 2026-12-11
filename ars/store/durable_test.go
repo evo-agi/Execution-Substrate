@@ -1,13 +1,18 @@
 package store
 
 import (
+	"bytes"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // syncRecord is one call of syncFile: what was synced, and what the final
@@ -28,6 +33,10 @@ const absent = "<absent>"
 // fail instead of syncing.
 func recordSyncs(t *testing.T, watched string, fail func(name string, isDir bool) bool) *[]syncRecord {
 	t.Helper()
+	clearSyncFailure(t)
+	if fail != nil {
+		captureLog(t)
+	}
 	var records []syncRecord
 	previous := syncFile
 	t.Cleanup(func() { syncFile = previous })
@@ -49,6 +58,29 @@ func recordSyncs(t *testing.T, watched string, fail func(name string, isDir bool
 		return f.Sync()
 	}
 	return &records
+}
+
+// clearSyncFailure starts the test as a new ARS process would, with no failed
+// sync, and leaves the next test the same way.
+func clearSyncFailure(t *testing.T) {
+	t.Helper()
+	firstSyncFailure.Store(nil)
+	t.Cleanup(func() { firstSyncFailure.Store(nil) })
+}
+
+// captureLog sends the standard logger's output to a buffer for the rest of
+// the test.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buffer bytes.Buffer
+	previousWriter, previousFlags := log.Writer(), log.Flags()
+	log.SetOutput(&buffer)
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		log.SetOutput(previousWriter)
+		log.SetFlags(previousFlags)
+	})
+	return &buffer
 }
 
 func dirRecord(name, final string) syncRecord {
@@ -146,6 +178,7 @@ func TestWriteFileAtomicallySyncsTheFileBeforeTheRenameAndEveryDirectoryAfter(t 
 // the umask, and a umask that takes the owner's write bit would leave a file
 // ARS could not write again.
 func TestWriteFileAtomicallyWritesMode0600UnderANarrowUmask(t *testing.T) {
+	clearSyncFailure(t)
 	root := t.TempDir()
 	path := filepath.Join(root, "file")
 	previous := syscall.Umask(0o277)
@@ -231,51 +264,149 @@ func TestWriteFileAtomicallyRefusesASyncRootThatIsNotAnAncestor(t *testing.T) {
 			t.Fatalf("sync root %s: path holds %q", syncRoot, got)
 		}
 		requireNoTemporaryFiles(t, dir, ".write-test-")
-		err = SyncInPlace(filepath.Join(dir, "missing"), syncRoot)
-		if err == nil || !strings.Contains(err.Error(), "is not "+dir+" or one of its ancestors") {
-			t.Fatalf("SyncInPlace with sync root %s: error = %v, want a refused sync root", syncRoot, err)
-		}
 	}
 	if len(*records) != 0 {
 		t.Fatalf("syncs = %+v, want none", *records)
 	}
 }
 
-// SyncInPlace syncs an existing file and then every directory up to the sync
-// root, bottom up, and reports the first sync that fails.
-func TestSyncInPlaceSyncsTheFileThenEveryDirectory(t *testing.T) {
-	root := t.TempDir()
-	dir := filepath.Join(root, "a", "b")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, "file")
-	if err := os.WriteFile(path, []byte("content\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	records := recordSyncs(t, path, nil)
-	if err := SyncInPlace(path, root); err != nil {
-		t.Fatal(err)
-	}
-	want := []syncRecord{
-		{name: path, isDir: false, final: "content\n"},
-		dirRecord(dir, "content\n"),
-		dirRecord(filepath.Dir(dir), "content\n"),
-		dirRecord(root, "content\n"),
-	}
-	if !reflect.DeepEqual(*records, want) {
-		t.Fatalf("syncs = %+v, want %+v", *records, want)
-	}
+// After a failed sync Linux may drop what it could not write and report the
+// error only once, so a later sync of the same directory can succeed although
+// the earlier rename never reached the disk. The first failed sync, of the new
+// file or of any directory, therefore stops every later write of this ARS
+// process, without touching the disk, and is logged once with what the
+// operator has to do.
+func TestAFailedSyncStopsEveryLaterWrite(t *testing.T) {
+	for _, failingFile := range []bool{true, false} {
+		root := t.TempDir()
+		dir := filepath.Join(root, "a")
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "file")
+		failed := false
+		records := recordSyncs(t, path, func(name string, isDir bool) bool {
+			if failed || isDir == failingFile || (isDir && filepath.Clean(name) != root) {
+				return false
+			}
+			failed = true
+			return true
+		})
+		logged := captureLog(t)
 
-	for _, failing := range []string{path, dir, root} {
-		recordSyncs(t, path, func(name string, isDir bool) bool { return filepath.Clean(name) == failing })
-		err := SyncInPlace(path, root)
-		if err == nil || !strings.Contains(err.Error(), failing) || !strings.Contains(err.Error(), "synthetic sync failure") {
-			t.Fatalf("failing sync of %s: error = %v, want that sync's failure", failing, err)
+		if err := WriteFileAtomically(path, []byte("first\n"), ".write-test-", root); err == nil {
+			t.Fatalf("failing file %v: the write with a failed sync succeeded", failingFile)
+		}
+		if !failed {
+			t.Fatalf("failing file %v: no sync failed", failingFile)
+		}
+		var refusal EarlierSyncFailedError
+		if err := SyncFailure(); !errors.As(err, &refusal) || refusal.Err == nil || refusal.Err.Error() != "synthetic sync failure" {
+			t.Fatalf("failing file %v: SyncFailure() = %v, want the first failed sync", failingFile, err)
+		}
+		wantLog := "ARS stopped writing after a sync of its storage failed (synthetic sync failure); reboot the host, then restart ARS\n"
+		if logged.String() != wantLog {
+			t.Fatalf("failing file %v: log = %q, want %q", failingFile, logged.String(), wantLog)
+		}
+
+		syncsBefore := len(*records)
+		other := filepath.Join(dir, "other")
+		for _, target := range []string{path, other, filepath.Join(root, "missing", "file")} {
+			err := WriteFileAtomically(target, []byte("second\n"), ".write-test-", root)
+			if !errors.As(err, &refusal) || !strings.Contains(err.Error(), "reboot the host, then restart ARS") {
+				t.Fatalf("failing file %v: write of %s after a failed sync = %v, want the refusal", failingFile, target, err)
+			}
+		}
+		if len(*records) != syncsBefore {
+			t.Fatalf("failing file %v: syncs after the failure = %+v, want none", failingFile, (*records)[syncsBefore:])
+		}
+		if got := readOrAbsent(t, other); got != absent {
+			t.Fatalf("failing file %v: %s holds %q after the refusal", failingFile, other, got)
+		}
+		if failingFile {
+			if got := readOrAbsent(t, path); got != absent {
+				t.Fatalf("failing file %v: %s holds %q", failingFile, path, got)
+			}
+		} else if got := readOrAbsent(t, path); got != "first\n" {
+			t.Fatalf("failing file %v: %s holds %q, want the renamed first write", failingFile, path, got)
+		}
+		requireNoTemporaryFiles(t, dir, ".write-test-")
+		if logged.String() != wantLog {
+			t.Fatalf("failing file %v: log after the refusals = %q, want the one line %q", failingFile, logged.String(), wantLog)
 		}
 	}
-	if err := SyncInPlace(filepath.Join(dir, "missing"), root); err == nil {
-		t.Fatal("SyncInPlace of a missing file succeeded")
+}
+
+// A sync that was about to start when another write's sync failed is
+// refused too: the check runs under the same lock as the sync, so a write
+// that began before the failure cannot finish on a sync that ran after it.
+func TestASyncThatStartsAfterAFailureIsRefused(t *testing.T) {
+	root := t.TempDir()
+	records := recordSyncs(t, filepath.Join(root, "watched"), func(name string, isDir bool) bool { return true })
+	logged := captureLog(t)
+	directory, err := os.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer directory.Close()
+	if err := syncOne(directory); err == nil || err.Error() != "synthetic sync failure" {
+		t.Fatalf("first sync = %v, want the synthetic failure", err)
+	}
+	var refusal EarlierSyncFailedError
+	if err := syncOne(directory); !errors.As(err, &refusal) {
+		t.Fatalf("sync after the failure = %v, want the refusal", err)
+	}
+	if len(*records) != 1 {
+		t.Fatalf("syncs = %+v, want only the failed one", *records)
+	}
+	if lines := strings.Count(logged.String(), "\n"); lines != 1 {
+		t.Fatalf("log = %q, want only the first failure logged", logged.String())
+	}
+}
+
+// Syncs run one at a time, so that no sync starts while another may still
+// fail. Writes that run at once still all succeed.
+func TestSyncsRunOneAtATime(t *testing.T) {
+	clearSyncFailure(t)
+	var inFlight, most atomic.Int32
+	previous := syncFile
+	t.Cleanup(func() { syncFile = previous })
+	syncFile = func(f *os.File) error {
+		now := inFlight.Add(1)
+		for {
+			seen := most.Load()
+			if now <= seen || most.CompareAndSwap(seen, now) {
+				break
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+		inFlight.Add(-1)
+		return nil
+	}
+
+	root := t.TempDir()
+	var group sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		dir := filepath.Join(root, string(rune('a'+i)))
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			errs <- WriteFileAtomically(filepath.Join(dir, "file"), []byte("content\n"), ".write-test-", root)
+		}()
+	}
+	group.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := most.Load(); got != 1 {
+		t.Fatalf("at most %d syncs ran at once, want 1", got)
 	}
 }
 
@@ -343,10 +474,13 @@ func TestFilesystemStoreWriteFailsWhenANewBlobCannotBeSynced(t *testing.T) {
 	requireNoTemporaryFiles(t, filepath.Dir(blobPath), ".ars-upload-")
 }
 
-// A blob that is already stored is synced, with its directories, before ARS
-// reports it as stored: an earlier ARS process may have renamed it into place
-// and stopped before syncing it. When that sync fails, the upload fails.
-func TestFilesystemStoreWriteSyncsAStoredBlobBeforeReportingIt(t *testing.T) {
+// A blob that is already stored is written again from the uploaded bytes,
+// as a new file renamed into place, before ARS reports it as stored: an
+// earlier ARS process may have renamed it into place and stopped before
+// syncing it, or its sync may have failed, and a sync of the stored file
+// could then succeed without writing it. When the new write fails, the
+// upload fails.
+func TestFilesystemStoreWritesAStoredBlobAgainBeforeReportingIt(t *testing.T) {
 	root := t.TempDir()
 	blobStore, err := NewFilesystemStore(root)
 	if err != nil {
@@ -354,6 +488,7 @@ func TestFilesystemStoreWriteSyncsAStoredBlobBeforeReportingIt(t *testing.T) {
 	}
 	data := []byte("blob bytes\n")
 	digest := DigestBytes(data)
+	clearSyncFailure(t)
 	if created, err := blobStore.Write(digest, data); err != nil || !created {
 		t.Fatalf("first Write = %v, %v", created, err)
 	}
@@ -362,27 +497,88 @@ func TestFilesystemStoreWriteSyncsAStoredBlobBeforeReportingIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	shard := filepath.Dir(blobPath)
+	stored, err := os.Stat(blobPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	records := recordSyncs(t, blobPath, nil)
 	created, err := blobStore.Write(digest, data)
 	if err != nil || created {
 		t.Fatalf("second Write = %v, %v, want an existing blob", created, err)
 	}
-	want := []syncRecord{
-		{name: blobPath, isDir: false, final: string(data)},
+	if len(*records) != 5 {
+		t.Fatalf("syncs = %+v, want a new file, then four directories up to %s", *records, root)
+	}
+	requireTemporaryFileRecord(t, (*records)[0], shard, ".ars-upload-", string(data))
+	wantDirs := []syncRecord{
 		dirRecord(shard, string(data)),
 		dirRecord(filepath.Dir(shard), string(data)),
 		dirRecord(filepath.Join(root, "sha256"), string(data)),
 		dirRecord(root, string(data)),
 	}
-	if !reflect.DeepEqual(*records, want) {
-		t.Fatalf("syncs = %+v, want %+v", *records, want)
+	if got := (*records)[1:]; !reflect.DeepEqual(got, wantDirs) {
+		t.Fatalf("directory syncs = %+v, want %+v", got, wantDirs)
 	}
+	rewritten, err := os.Stat(blobPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(stored, rewritten) {
+		t.Fatal("the stored blob is the same file after the second upload, want a new file renamed into place")
+	}
+	if got, err := blobStore.Read(digest); err != nil || string(got) != string(data) {
+		t.Fatalf("Read = %q, %v", got, err)
+	}
+	requireNoTemporaryFiles(t, shard, ".ars-upload-")
 
-	for _, failing := range []string{blobPath, root} {
-		recordSyncs(t, blobPath, func(name string, isDir bool) bool { return filepath.Clean(name) == failing })
+	captureLog(t)
+	for _, failing := range []string{"the new file", shard, root} {
+		recordSyncs(t, blobPath, func(name string, isDir bool) bool {
+			if failing == "the new file" {
+				return !isDir
+			}
+			return filepath.Clean(name) == failing
+		})
 		if created, err := blobStore.Write(digest, data); err == nil || created {
 			t.Fatalf("failing sync of %s: Write = %v, %v, want a failure", failing, created, err)
 		}
+	}
+}
+
+// The case the stop exists for: an upload whose rename is done but whose
+// directory sync failed is answered with a failure, and its retry is
+// answered with a failure too, although the blob is there to read, until ARS
+// restarts. A sync now could succeed without writing the earlier rename.
+func TestARetriedUploadAfterAFailedDirectorySyncIsNotReportedStored(t *testing.T) {
+	root := t.TempDir()
+	blobStore, err := NewFilesystemStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("blob bytes\n")
+	digest := DigestBytes(data)
+	blobPath, err := ResolvePath(root, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shard := filepath.Dir(blobPath)
+	records := recordSyncs(t, blobPath, func(name string, isDir bool) bool { return isDir && filepath.Clean(name) == shard })
+	captureLog(t)
+
+	if created, err := blobStore.Write(digest, data); err == nil || created {
+		t.Fatalf("first Write = %v, %v, want the failed directory sync", created, err)
+	}
+	if exists, err := blobStore.Exists(digest); err != nil || !exists {
+		t.Fatalf("Exists = %v, %v, want the renamed blob in place", exists, err)
+	}
+	syncsBefore := len(*records)
+	created, err := blobStore.Write(digest, data)
+	var refusal EarlierSyncFailedError
+	if created || !errors.As(err, &refusal) {
+		t.Fatalf("retried Write = %v, %v, want the refusal", created, err)
+	}
+	if len(*records) != syncsBefore {
+		t.Fatalf("the retry synced %+v, want nothing", (*records)[syncsBefore:])
 	}
 }

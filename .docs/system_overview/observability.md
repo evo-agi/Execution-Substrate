@@ -93,6 +93,8 @@ Additional bounded fields may be included only if they remain operational and no
 
 AGS logs one more event at its outbound boundary to ARS: `artifact_registry_failure`, when an upload or registration failed and AGS answered its caller `503 artifact_registry_unavailable` without ARS's details (`.docs/system_overview/contracts.md`, section 5). Besides `trace_id`, `request_id`, `service`, `dependency` and the step, it carries ARS's HTTP status, the `error` and `digest` fields of ARS's JSON answer and the number of answer bytes AGS read, or the transport error; each text field is cut at 512 bytes. It does not carry ARS's answer.
 
+ARS logs one plain line outside this event model, once per process: `ARS stopped writing after a sync of its storage failed (<error>); reboot the host, then restart ARS`, when a sync of a file or directory it wrote fails and it starts refusing every upload and registration (`.docs/system_overview/contracts.md`, section 6). The error is the operating system's, which names the synced path; the line carries nothing else.
+
 The minimal status classification for observability events is:
 
 - `success`

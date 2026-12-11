@@ -18,6 +18,11 @@ type indexSyncCall struct {
 	path, prefix, root string
 }
 
+type indexWriteCall struct {
+	indexSyncCall
+	data string
+}
+
 func writeEmptyIndex(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "index.json")
@@ -27,32 +32,15 @@ func writeEmptyIndex(t *testing.T) string {
 	return path
 }
 
-// replaceIndexSync makes syncIndexInPlace record its calls, then do what it
-// did, or fail when fail is set, for the rest of the test.
-func replaceIndexSync(t *testing.T, fail bool) *[]indexSyncCall {
-	t.Helper()
-	var calls []indexSyncCall
-	previous := syncIndexInPlace
-	t.Cleanup(func() { syncIndexInPlace = previous })
-	syncIndexInPlace = func(path, root string) error {
-		calls = append(calls, indexSyncCall{path: path, root: root})
-		if fail {
-			return errors.New("synthetic sync failure")
-		}
-		return previous(path, root)
-	}
-	return &calls
-}
-
 // replaceIndexWrite makes writeIndexFile record its calls, then do what it
 // did, or fail when fail is set, for the rest of the test.
-func replaceIndexWrite(t *testing.T, fail bool) *[]indexSyncCall {
+func replaceIndexWrite(t *testing.T, fail bool) *[]indexWriteCall {
 	t.Helper()
-	var calls []indexSyncCall
+	var calls []indexWriteCall
 	previous := writeIndexFile
 	t.Cleanup(func() { writeIndexFile = previous })
 	writeIndexFile = func(path string, data []byte, prefix, root string) error {
-		calls = append(calls, indexSyncCall{path: path, prefix: prefix, root: root})
+		calls = append(calls, indexWriteCall{indexSyncCall: indexSyncCall{path: path, prefix: prefix, root: root}, data: string(data)})
 		if fail {
 			return errors.New("synthetic write failure")
 		}
@@ -62,22 +50,66 @@ func replaceIndexWrite(t *testing.T, fail bool) *[]indexSyncCall {
 }
 
 // An earlier ARS process may have renamed a new index into place and stopped
-// before syncing it. Load syncs the index and its directory before ARS serves
-// it, and refuses to start when it cannot.
-func TestLoadSyncsTheIndexAndItsDirectoryBeforeServing(t *testing.T) {
+// before syncing it, or its sync may have failed, and a sync of the file
+// found could succeed without writing it. Load therefore writes the bytes it
+// read and validated again, as a new index renamed into place through the
+// durable write, before ARS serves it; it refuses to start when it cannot,
+// and writes nothing when the index is not valid.
+func TestLoadWritesTheIndexAgainBeforeServing(t *testing.T) {
 	path := writeEmptyIndex(t)
-	calls := replaceIndexSync(t, false)
-	if _, err := Load(path); err != nil {
+	first, err := Load(path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	want := []indexSyncCall{{path: path, root: filepath.Dir(path)}}
-	if len(*calls) != 1 || (*calls)[0] != want[0] {
-		t.Fatalf("syncs = %+v, want %+v", *calls, want)
+	if _, err := first.Register(Entry{ArtifactDigest: testArtifactDigest, DiscoveryDigest: testDiscoveryDigest}); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	replaceIndexSync(t, true)
-	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "sync artifact index: synthetic sync failure") {
-		t.Fatalf("Load with a failing sync = %v, want a refusal", err)
+	calls := replaceIndexWrite(t, false)
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := indexWriteCall{indexSyncCall: indexSyncCall{path: path, prefix: ".artifact-index-", root: filepath.Dir(path)}, data: string(stored)}
+	if len(*calls) != 1 || (*calls)[0] != want {
+		t.Fatalf("writes = %+v, want %+v", *calls, want)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(before, after) {
+		t.Fatal("the index is the same file after Load, want a new file renamed into place")
+	}
+	if now, err := os.ReadFile(path); err != nil || string(now) != string(stored) {
+		t.Fatalf("index after Load = %q, %v, want the same bytes %q", now, err, stored)
+	}
+	if _, found, err := loaded.Lookup(testArtifactDigest); err != nil || !found {
+		t.Fatalf("Lookup = %v, %v, want the stored entry", found, err)
+	}
+
+	replaceIndexWrite(t, true)
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "write artifact index again: synthetic write failure") {
+		t.Fatalf("Load with a failing write = %v, want a refusal", err)
+	}
+
+	calls = replaceIndexWrite(t, false)
+	if err := os.WriteFile(path, []byte("{\"not\": a valid index"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("Load of an invalid index succeeded")
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("writes = %+v for an invalid index, want none", *calls)
 	}
 }
 
@@ -96,7 +128,7 @@ func TestRegisterWritesTheIndexDurably(t *testing.T) {
 		t.Fatalf("Register = %v, %v", created, err)
 	}
 	want := indexSyncCall{path: path, prefix: ".artifact-index-", root: filepath.Dir(path)}
-	if len(*calls) != 1 || (*calls)[0] != want {
+	if len(*calls) != 1 || (*calls)[0].indexSyncCall != want {
 		t.Fatalf("writes = %+v, want %+v", *calls, want)
 	}
 	reloaded, err := Load(path)

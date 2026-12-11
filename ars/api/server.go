@@ -34,6 +34,7 @@ type Server struct {
 	allowedPathPrefixes []string
 	callers             callerauth.Authenticator
 	isStarted           func() bool
+	syncFailure         func() error
 }
 
 func NewServer(blobStore store.BlobStore, artifactIndex index.Lookup, allowedPathPrefixes []string, bootstrapIssuerCN string, isStarted func() bool) *Server {
@@ -43,6 +44,7 @@ func NewServer(blobStore store.BlobStore, artifactIndex index.Lookup, allowedPat
 		allowedPathPrefixes: append([]string(nil), allowedPathPrefixes...),
 		callers:             callerauth.NewAuthenticator(bootstrapIssuerCN),
 		isStarted:           isStarted,
+		syncFailure:         store.SyncFailure,
 	}
 }
 
@@ -93,6 +95,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	indexHealthy := false
 	if info, err := os.Stat(s.artifactIndex.Path()); err == nil && !info.IsDir() {
 		indexHealthy = true
+	}
+
+	// After a failed sync ARS refuses every upload and registration until it
+	// restarts (ars/store/durable.go), so neither its storage nor its index
+	// is ready, although both are still there to read.
+	if s.syncFailure() != nil {
+		storageHealthy = false
+		indexHealthy = false
 	}
 
 	started := false
