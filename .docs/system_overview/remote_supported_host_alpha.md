@@ -6576,10 +6576,46 @@ The required operator flow for this binary-deployment surface is:
    `sudo_unavailable` from `wrapper_tooling_error`, record whether staging
    occurred, whether the check-only helper ran, and whether transient staging
    was removed.
+   `systemctl restart` returns before ES listens, so after the restart apply
+   probes `/health` once a second, for at most 60 seconds, until ES answers
+   it as ready: HTTP 200 with `"status": "healthy"` and `"ready": true`, the
+   rule ES applies to a dependency's `/health` itself. A 200 alone is not
+   enough, since ES answers `/health` with 200 also while it is not ready.
+   Each probe has a 10-second limit. Only once ES is ready does apply probe
+   the contract, once, and read the unit's posture. The summary's
+   `post_apply_validation.health` records the tries, the seconds waited and
+   the limit. When ES is not ready in time, `health` and `contract` are
+   blockers that give ES's last answer, the contract is not probed and
+   apply exits 1; when `healthcheck.env` or the address in `es.json` no
+   longer lets apply probe the restarted ES, both are blockers too, never a
+   pass that was not observed. Either way the installed binaries stay in
+   place, and the summary holds the backup path and rollback notes.
+   `scripts/remote_alpha_deploy_es_binaries_test.go` holds the wait (a
+   refused connection, a 200 that says not ready, a 503 and an answer that
+   is not JSON each mean try again), the order of the calls, the blockers,
+   and the refusal of a test's wait over 60 seconds before anything is
+   installed.
+   Root writes the apply summary to `es-binary-deployment-summary.json` in
+   the run's artifact folder,
+   `/tmp/execution-substrate-es-binary-deployment-artifacts-<run-id>/`,
+   which the SSH user makes `0700` and can read, unless
+   `--remote-summary-path` names another file; the wrapper then fetches it
+   to `es-binary-deployment-apply-summary.json`. The host-local default,
+   `/var/tmp/execution-substrate-remote-alpha/es-binary-deployment-summary.json`,
+   is only the summary path of the helper run on the host itself: the SSH
+   user cannot fetch it where that folder is `0750` and the user is not in
+   its group, as on the Remote Alpha box.
 5. Remove transient staging after collection unless
    `--keep-staging-on-failure` is requested. Deferred cleanup must remove the
    user-owned remote upload root, the user-owned remote artifact root, and any
-   root-owned helper staging root that was created for the run.
+   root-owned helper staging root that was created for the run. The one
+   exception is an apply summary in the artifact root that could not be
+   fetched: it is the summary's only copy, so the cleanup keeps the artifact
+   root, the wrapper names the summary's path and fails as
+   `wrapper_tooling_error`, and the staging record says transient staging
+   was not removed.
+   `scripts/remote_alpha_stage_es_binaries_test.go` holds the summary
+   paths, the fetch and the kept artifact root.
 6. Do not widen this helper flow into service-user changes, config/TLS
    rewrites, staging/results ownership changes, Nomad task-user changes,
    helper or selector redesign, Vault handoff redesign, or governed proof.

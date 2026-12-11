@@ -11,6 +11,11 @@ remote_alpha_deploy_es_binaries_stage_schema_version="execution-substrate.remote
 remote_alpha_deploy_es_binaries_remote_stage_root_default="/var/tmp/execution-substrate-remote-alpha/helper-staging"
 remote_alpha_deploy_es_binaries_remote_summary_path_default="/var/tmp/execution-substrate-remote-alpha/es-binary-deployment-summary.json"
 remote_alpha_deploy_es_binaries_backup_root_dir_default="/var/tmp/execution-substrate-remote-alpha"
+# The longest apply waits, after it restarts ES, for ES to answer /health as
+# ready (run_apply). A test may set
+# remote_alpha_deploy_es_binaries_health_wait_seconds to a shorter wait,
+# never to a longer one.
+remote_alpha_deploy_es_binaries_health_wait_seconds_limit=60
 remote_alpha_deploy_es_binaries_default_output_dir="${REPO_ROOT}/.out/remote-alpha-m75q"
 
 REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_STAGING_ON_FAILURE="false"
@@ -22,6 +27,9 @@ REMOTE_ALPHA_DEPLOY_ES_BINARIES_TRANSIENT_STAGING_REMOVED="false"
 REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGING_RETAINED_FOR_DIAGNOSTICS="false"
 REMOTE_ALPHA_DEPLOY_ES_BINARIES_REMOTE_UPLOAD_PREPARED="false"
 REMOTE_ALPHA_DEPLOY_ES_BINARIES_REMOTE_CLEANUP_COMPLETED="false"
+# Set when apply ran but its summary, in the run's artifact folder, could not
+# be fetched: the cleanup then keeps that folder, the summary's only copy.
+REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT="false"
 REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_EXIT_CODE=""
 REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE=""
 REMOTE_ALPHA_DEPLOY_ES_BINARIES_SUDO_UNAVAILABLE="false"
@@ -121,6 +129,16 @@ remote_alpha_deploy_es_binaries_defaults() {
   REMOTE_ALPHA_SUMMARY_PATH="${REMOTE_ALPHA_SUMMARY_PATH:-${remote_alpha_deploy_es_binaries_remote_summary_path_default}}"
   REMOTE_ALPHA_SUMMARY_DIR="$(dirname "${REMOTE_ALPHA_SUMMARY_PATH}")"
   remote_alpha_deploy_es_binaries_backup_root_dir="${REMOTE_ALPHA_TEST_BACKUP_ROOT:-${remote_alpha_deploy_es_binaries_backup_root_dir_default}}"
+  remote_alpha_deploy_es_binaries_health_wait_seconds="${remote_alpha_deploy_es_binaries_health_wait_seconds:-${remote_alpha_deploy_es_binaries_health_wait_seconds_limit}}"
+}
+
+remote_alpha_deploy_es_binaries_require_health_wait() {
+  local seconds="${remote_alpha_deploy_es_binaries_health_wait_seconds}"
+  if [[ ! "${seconds}" =~ ^[0-9]{1,3}$ ]] || (( 10#${seconds} > remote_alpha_deploy_es_binaries_health_wait_seconds_limit )); then
+    printf 'remote alpha ES binary deployment: the health wait must be a whole number of seconds from 0 to %s, not %q\n' \
+      "${remote_alpha_deploy_es_binaries_health_wait_seconds_limit}" "${seconds}" >&2
+    return 1
+  fi
 }
 
 remote_alpha_deploy_es_binaries_usage() {
@@ -302,7 +320,8 @@ remote_alpha_deploy_es_binaries_python() {
     "${REMOTE_ALPHA_HEALTHCHECK_ENV_PATH}" \
     "${REMOTE_ALPHA_SERVICE_UNIT_PATH}" \
     "${remote_alpha_deploy_es_binaries_backup_root_dir}" \
-    "${REPO_ROOT}" <<'PY'
+    "${REPO_ROOT}" \
+    "$((10#${remote_alpha_deploy_es_binaries_health_wait_seconds}))" <<'PY'
 import hashlib
 import json
 import os
@@ -312,6 +331,7 @@ import stat as statmod
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 
 SCHEMA_VERSION = sys.argv[1]
@@ -325,6 +345,15 @@ HEALTHCHECK_ENV_PATH = sys.argv[8]
 SERVICE_UNIT_PATH = sys.argv[9]
 BACKUP_ROOT_DIR = sys.argv[10]
 REPO_ROOT = pathlib.Path(sys.argv[11])
+# After the restart, apply probes ES's /health until ES answers it as ready,
+# for at most this many seconds, one try a second. systemctl restart returns
+# once ES's process has started, which is before ES listens, so one probe at
+# once finds nothing listening (box run 58: "Failed to connect ... after
+# 0 ms" on a healthy deployment). Each curl gets PROBE_TIMEOUT_SECONDS, so a
+# connection that hangs does not hold apply.
+HEALTH_WAIT_SECONDS = int(sys.argv[12])
+HEALTH_RETRY_SECONDS = 1
+PROBE_TIMEOUT_SECONDS = 10
 CURRENT_SUPPORTED_SERVICE_IDENTITY = ("es", "es")
 # The config checks the payload carries, built from the same tree as the
 # binaries, and the config each one judges. The new ES refuses an es.json
@@ -576,22 +605,92 @@ def load_runtime_config():
     return make_status("pass", "ES config contains the runtime probe endpoints for this slice", path=CONFIG_PATH, runtime=runtime)
 
 
-def curl_probe(url, env_values):
-    args = [
+def curl_command(env_values, *options):
+    """curl with the operator's certificate, for one of ES's own URLs: -q
+    first, so root's ~/.curlrc is not read; no proxy; HTTPS only; at most
+    PROBE_TIMEOUT_SECONDS. The URL goes last, after options."""
+    return [
         "curl",
-        "-fsS",
+        "-q",
+        "--noproxy",
+        "*",
+        "--proto",
+        "=https",
+        "-sS",
+        "-m",
+        str(PROBE_TIMEOUT_SECONDS),
         "--cacert",
         env_values["CA_CERT"],
         "--cert",
         env_values["OPERATOR_CERT"],
         "--key",
         env_values["OPERATOR_KEY"],
-        url,
+        *options,
     ]
-    proc = run_command(args)
-    if proc.returncode != 0:
-        return make_status("blocker", f"curl probe failed for {url}: {proc.stderr.strip() or proc.stdout.strip()}", url=url)
-    return make_status("pass", f"curl probe passed for {url}", url=url, response=proc.stdout.strip())
+
+
+def run_curl(args):
+    """curl's (exit status, stdout, stderr); a curl that outlives its own
+    time limit is ended and reads as a failed probe."""
+    try:
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=PROBE_TIMEOUT_SECONDS + 5)
+    except subprocess.TimeoutExpired:
+        return None, "", f"curl did not return within {PROBE_TIMEOUT_SECONDS + 5}s"
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def curl_probe(url, env_values):
+    code, out, err = run_curl(curl_command(env_values, "-f", url))
+    if code != 0:
+        return make_status("blocker", f"curl probe failed for {url}: {err.strip() or out.strip()}", url=url)
+    return make_status("pass", f"curl probe passed for {url}", url=url, response=out.strip())
+
+
+def health_try(url, env_values):
+    """One probe of ES's /health: (ready, what ES answered or why there is no
+    answer). ES is ready when /health answers 200 with "status": "healthy"
+    and "ready": true, the rule ES applies to a dependency's /health itself
+    (checkReady in es/admission/service.go). ES answers /health with 200 also
+    while it is not ready (handleHealth in es/api/server.go), so a 200
+    alone is not enough."""
+    code, out, err = run_curl(curl_command(env_values, "-w", "\n%{http_code}", url))
+    if code != 0:
+        return False, (err.strip() or out.strip() or f"curl exit status {code}")[:300]
+    body, _, http_code = out.rpartition("\n")
+    if http_code != "200":
+        return False, f"HTTP {http_code or 'status missing'}: {body.strip()[:300]}"
+    try:
+        answer = json.loads(body)
+    except ValueError:
+        return False, f"HTTP 200 with an answer that is not JSON: {body.strip()[:300]}"
+    if not isinstance(answer, dict) or answer.get("status") != "healthy" or answer.get("ready") is not True:
+        return False, f"HTTP 200 but not ready: {body.strip()[:300]}"
+    return True, body.strip()
+
+
+def wait_for_health(url, env_values):
+    """Probe ES's /health until ES answers it as ready or HEALTH_WAIT_SECONDS
+    have passed; a try that starts at or after the deadline is the last. A
+    pass or a blocker that records the tries and the seconds waited."""
+    started = time.monotonic()
+    deadline = started + HEALTH_WAIT_SECONDS
+    tries = 0
+    while True:
+        tries += 1
+        ready, seen = health_try(url, env_values)
+        waited = round(time.monotonic() - started, 1)
+        fields = {"url": url, "tries": tries, "waited_seconds": waited, "wait_limit_seconds": HEALTH_WAIT_SECONDS}
+        counted = f"{tries} {'try' if tries == 1 else 'tries'}"
+        if ready:
+            return make_status("pass", f"ES answered {url} as ready after {counted} in {waited}s", response=seen, **fields)
+        if time.monotonic() >= deadline:
+            return make_status(
+                "blocker",
+                f"ES did not answer {url} as ready within {HEALTH_WAIT_SECONDS}s of the restart ({counted}); last: {seen}",
+                last_answer=seen,
+                **fields,
+            )
+        time.sleep(min(HEALTH_RETRY_SECONDS, max(deadline - time.monotonic(), 0)))
 
 
 def file_payload_status(path, expected_mode):
@@ -922,14 +1021,27 @@ def run_apply():
         summary["overall_classification"] = "blocker"
         return summary
 
-    service_status = parse_systemctl_show()
+    # ES has restarted, so a probe that cannot run is a blocker, never a
+    # pass: apply reports pass only for an ES seen ready after the restart.
+    # The contract is probed once ES answers /health as ready, and the unit
+    # is read after that wait, not in the second of the restart.
     runtime_config_status = load_runtime_config()
     health_env = load_healthcheck_env()
-    health_status = make_status("not_observed", "health probe skipped because healthcheck env is invalid")
-    contract_status = make_status("not_observed", "contract probe skipped because healthcheck env is invalid")
-    if health_env["classification"] == "pass" and runtime_config_status["classification"] == "pass":
-        health_status = curl_probe(runtime_config_status["runtime"]["health_url"], health_env["values"])
-        contract_status = curl_probe(runtime_config_status["runtime"]["contract_url"], health_env["values"])
+    if health_env["classification"] != "pass":
+        not_probed = f"ES was restarted but could not be probed: {health_env['summary']}"
+        health_status = make_status("blocker", not_probed)
+        contract_status = make_status("blocker", not_probed)
+    elif runtime_config_status["classification"] != "pass":
+        not_probed = f"ES was restarted but could not be probed: {runtime_config_status['summary']}"
+        health_status = make_status("blocker", not_probed)
+        contract_status = make_status("blocker", not_probed)
+    else:
+        health_status = wait_for_health(runtime_config_status["runtime"]["health_url"], health_env["values"])
+        if health_status["classification"] == "pass":
+            contract_status = curl_probe(runtime_config_status["runtime"]["contract_url"], health_env["values"])
+        else:
+            contract_status = make_status("blocker", "contract probe skipped because ES did not answer /health as ready")
+    service_status = parse_systemctl_show()
 
     live_es = file_payload_status(BINARY_PATH, "0755")
     live_runtime = file_payload_status(RUNTIME_SUPPORT_PATH, "0755")
@@ -994,6 +1106,7 @@ remote_alpha_deploy_es_binaries_host_main() {
   fi
 
   remote_alpha_deploy_es_binaries_require_root || return 1
+  remote_alpha_deploy_es_binaries_require_health_wait || return 1
   remote_alpha_deploy_es_binaries_require_command python3 || return 1
   remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_SUMMARY_PATH}")" || return 1
   # Only apply writes backups; check-only must leave the backup root alone.
@@ -1012,7 +1125,8 @@ remote_alpha_deploy_es_binaries_stage_defaults() {
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_APPLY_SUMMARY_OUTPUT_PATH=""
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_PROVENANCE_OUTPUT_PATH=""
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGE_ROOT="${remote_alpha_deploy_es_binaries_remote_stage_root_default}"
-  REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH="${remote_alpha_deploy_es_binaries_remote_summary_path_default}"
+  # Empty means the run's artifact folder (stage_main).
+  REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH=""
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_BIN="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_BIN:-ssh}"
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SCP_BIN="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SCP_BIN:-scp}"
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE:-noninteractive}"
@@ -1373,8 +1487,20 @@ remote_alpha_deploy_es_binaries_stage_upload_remote_tree() {
   done < <(remote_alpha_deploy_es_binaries_stage_required_upload_paths)
 }
 
+# The artifact folder the cleanup removes: none while it holds an apply
+# summary that could not be fetched.
+remote_alpha_deploy_es_binaries_stage_artifact_root_to_remove() {
+  if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT}" == "true" ]]; then
+    printf '\n'
+    return 0
+  fi
+  printf '%s\n' "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}"
+}
+
 remote_alpha_deploy_es_binaries_stage_remove_remote_user_owned_roots() {
-  if [[ -z "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT}" && -z "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}" ]]; then
+  local artifact_root
+  artifact_root="$(remote_alpha_deploy_es_binaries_stage_artifact_root_to_remove)"
+  if [[ -z "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT}" && -z "${artifact_root}" ]]; then
     return 0
   fi
   remote_alpha_deploy_es_binaries_stage_run_remote_batch \
@@ -1388,7 +1514,7 @@ if [[ -n "${artifact_root}" ]]; then
   rm -rf -- "${artifact_root}" || true
 fi' \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT}" \
-    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}"
+    "${artifact_root}"
 }
 
 remote_alpha_deploy_es_binaries_stage_remote_install_staged_tree() {
@@ -1713,7 +1839,8 @@ remote_alpha_deploy_es_binaries_stage_remote_cleanup() {
   if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_REMOTE_UPLOAD_PREPARED}" != "true" && "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGING_OCCURRED}" != "true" && -z "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}" ]]; then
     return 0
   fi
-  local body script
+  local body script artifact_root
+  artifact_root="$(remote_alpha_deploy_es_binaries_stage_artifact_root_to_remove)"
   # Root removes the staging folder only through an artifact folder that
   # passes the same check as staging did.
   body="$(cat <<EOF
@@ -1725,14 +1852,16 @@ if [[ -n "\${staging_root}" ]] && remote_alpha_prepare_output_dir_as_root "\$(di
   sudo -n rm -rf -- "\${staging_root}" || true
 fi
 rm -rf -- "\${upload_root}" || true
-rm -rf -- "\${artifact_root}" || true
+if [[ -n "\${artifact_root}" ]]; then
+  rm -rf -- "\${artifact_root}" || true
+fi
 EOF
 )"
   script="$(remote_alpha_deploy_es_binaries_stage_remote_batch_with_output_dir_check "${body}")" || return 1
   remote_alpha_deploy_es_binaries_stage_run_remote_batch "${script}" \
     "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_STAGING_ROOT}" \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT}" \
-    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}"
+    "${artifact_root}"
 }
 
 remote_alpha_deploy_es_binaries_stage_visible_cleanup_if_needed() {
@@ -1744,7 +1873,9 @@ remote_alpha_deploy_es_binaries_stage_visible_cleanup_if_needed() {
     return 1
   fi
   REMOTE_ALPHA_DEPLOY_ES_BINARIES_REMOTE_CLEANUP_COMPLETED="true"
-  REMOTE_ALPHA_DEPLOY_ES_BINARIES_TRANSIENT_STAGING_REMOVED="true"
+  if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT}" != "true" ]]; then
+    REMOTE_ALPHA_DEPLOY_ES_BINARIES_TRANSIENT_STAGING_REMOVED="true"
+  fi
   return 0
 }
 
@@ -1886,7 +2017,9 @@ remote_alpha_deploy_es_binaries_stage_finalize_on_exit() {
       remote_alpha_deploy_es_binaries_stage_remove_remote_user_owned_roots >/dev/null 2>&1 || true
     elif remote_alpha_deploy_es_binaries_stage_remote_cleanup >/dev/null 2>&1; then
       REMOTE_ALPHA_DEPLOY_ES_BINARIES_REMOTE_CLEANUP_COMPLETED="true"
-      REMOTE_ALPHA_DEPLOY_ES_BINARIES_TRANSIENT_STAGING_REMOVED="true"
+      if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT}" != "true" ]]; then
+        REMOTE_ALPHA_DEPLOY_ES_BINARIES_TRANSIENT_STAGING_REMOVED="true"
+      fi
     fi
   fi
   if [[ -n "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_PROVENANCE_OUTPUT_PATH:-}" ]]; then
@@ -1949,6 +2082,14 @@ remote_alpha_deploy_es_binaries_stage_main() {
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_INTERNAL_PATH="${REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_STAGING_ROOT}/scripts/internal/remote_alpha_deploy_es_binaries.sh"
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGE_STAT_ARTIFACT_PATH="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}/stage-stat.txt"
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_CHECK_OUTPUT_ARTIFACT_PATH="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}/es-binary-deployment-check-only.json"
+  # Root writes the apply summary into the run's artifact folder unless
+  # --remote-summary-path names another file: the SSH user made that folder
+  # 0700 and can read what root writes there. It cannot fetch the host-local
+  # default in /var/tmp/execution-substrate-remote-alpha where that folder is
+  # 0750 and the SSH user is not in its group (box run 58).
+  if [[ -z "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}" ]]; then
+    REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}/es-binary-deployment-summary.json"
+  fi
 
   if [[ "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE}" != "interactive" ]]; then
     remote_alpha_deploy_es_binaries_stage_noninteractive_sudo_preflight || {
@@ -2088,7 +2229,13 @@ done' \
   remote_alpha_deploy_es_binaries_stage_fetch_remote_file \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}" \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_APPLY_SUMMARY_OUTPUT_PATH}" || {
-    remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "could not fetch remote ES binary deployment apply summary"
+    # The summary is the apply's record of its backup and rollback notes, so
+    # the cleanup keeps the artifact folder that holds it.
+    if [[ "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}" == "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}/"* ]]; then
+      REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT="true"
+    fi
+    echo "remote alpha ES binary deployment: could not fetch the apply summary; it stays on the host at ${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}" >&2
+    remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "could not fetch remote ES binary deployment apply summary ${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}; it stays on the host"
     return 1
   }
   remote_alpha_deploy_es_binaries_stage_visible_cleanup_if_needed || return 1

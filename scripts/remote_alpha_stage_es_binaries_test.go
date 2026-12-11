@@ -8,7 +8,6 @@ import (
 	"testing"
 )
 
-const remoteAlphaESBinaryDeploymentStageDefaultSummaryPath = "/var/tmp/execution-substrate-remote-alpha/es-binary-deployment-summary.json"
 const remoteAlphaESBinaryDeploymentStageDefaultStagingRoot = "/var/tmp/execution-substrate-remote-alpha/helper-staging"
 const remoteAlphaESBinaryDeploymentStageCheckOnlyArtifactName = "es-binary-deployment-check-only.json"
 const remoteAlphaESBinaryDeploymentStageApplySummaryArtifactName = "es-binary-deployment-apply-summary.json"
@@ -165,6 +164,10 @@ dest="${args[1]}"
 printf '%%s\t%%s\n' "$src" "$dest" >> %q
 if [[ "$src" == *:* && "$dest" != *:* ]]; then
   remote_path="${src#*:}"
+  if [[ -n "${FAKE_SCP_FETCH_FAIL_ON:-}" && "$remote_path" == *"${FAKE_SCP_FETCH_FAIL_ON}" ]]; then
+    echo "simulated scp failure fetching ${remote_path}" >&2
+    exit 1
+  fi
   mapped_src="${FAKE_REMOTE_ROOT}${remote_path}"
   mkdir -p "$(dirname "$dest")"
   cp "$mapped_src" "$dest"
@@ -633,5 +636,158 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id in
 	remoteStageRoot := fakeRemotePath(h.remoteRoot, remoteAlphaESBinaryDeploymentStageDefaultStagingRoot+"/install-failure")
 	if _, err := os.Stat(remoteStageRoot); !os.IsNotExist(err) {
 		t.Fatalf("staging root should be removed after install failure cleanup: %v", err)
+	}
+}
+
+// The apply summary root writes is one the SSH user can fetch: by default
+// es-binary-deployment-summary.json in the run's artifact folder, which the
+// SSH user made 0700 (box run 58: the old default, in
+// /var/tmp/execution-substrate-remote-alpha, sat in a 0750 folder whose
+// group the SSH user is not in, and the run needed --remote-summary-path to
+// fetch it).
+// --remote-summary-path still names another file. When the summary cannot
+// be fetched, the cleanup keeps the artifact folder that holds it, its only
+// copy with the backup path and rollback notes, and says where it is; the
+// staging and upload folders go as always.
+func TestRemoteAlphaESBinaryDeploymentStageApplyFetchesTheSummaryRootWrote(t *testing.T) {
+	t.Parallel()
+	const artifactRoot = "/tmp/execution-substrate-es-binary-deployment-artifacts-apply-run"
+	const defaultSummary = artifactRoot + "/es-binary-deployment-summary.json"
+	const namedSummary = "/var/tmp/execution-substrate-remote-alpha/named-summary.json"
+	for _, tc := range []struct {
+		name         string
+		args         string
+		fetchFails   bool
+		summary      string
+		keptArtifact bool
+	}{
+		{name: "default summary path", summary: defaultSummary},
+		{name: "named summary path", args: "--remote-summary-path " + namedSummary, summary: namedSummary},
+		{name: "default summary path, fetch fails", fetchFails: true, summary: defaultSummary, keptArtifact: true},
+		{name: "named summary path, fetch fails", args: "--remote-summary-path " + namedSummary, fetchFails: true, summary: namedSummary},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+			applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, goodESBinaryDeploymentStageCheckOnlyReport())
+			writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+			outputDir := filepath.Join(tmpDir, "output")
+			var extraEnv []string
+			if tc.fetchFails {
+				extraEnv = append(extraEnv, "FAKE_SCP_FETCH_FAIL_ON="+filepath.Base(tc.summary))
+			}
+			output, err := runSourcedESBinaryDeploymentHelper(t, h.env(extraEnv...), fmt.Sprintf(`
+remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() {
+  local payload_dir=$1
+`+esBinaryStageFakeScripts+`  mkdir -p "$payload_dir"
+  for name in es es-runtime-support esconfigcheck agsconfigcheck egsconfigcheck; do
+    printf '%%s\n' "$name" > "$payload_dir/$name"
+    chmod 0755 "$payload_dir/$name"
+  done
+  printf '{}\n' > "$payload_dir/build-provenance.json"
+}
+remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id apply-run --apply --output-dir %q %s
+`, outputDir, tc.args))
+			if (err != nil) != tc.fetchFails {
+				t.Fatalf("stage apply returned %v, want a failure only when the fetch fails\n%s\nscp=%s", err, output, readIfExists(h.scpLogPath))
+			}
+			if helperLog := readIfExists(h.helperLogPath); !strings.Contains(helperLog, "apply\t"+tc.summary+"\n") {
+				t.Fatalf("root's apply did not write its summary to %s: %q", tc.summary, helperLog)
+			}
+			record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+			if record["apply_ran"] != true {
+				t.Fatalf("the staging record says apply did not run: %v", record)
+			}
+			localSummary := filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageApplySummaryArtifactName)
+			remoteSummary := fakeRemotePath(h.remoteRoot, tc.summary)
+			if !tc.fetchFails {
+				if got, want := readIfExists(localSummary), readIfExists(applySummaryPath); got != want {
+					t.Fatalf("the fetched summary is %q, want root's %q", got, want)
+				}
+				if record["transient_staging_removed"] != true {
+					t.Fatalf("the staging record says transient staging stayed: %v", record)
+				}
+			} else {
+				blocker, _ := record["sudo_or_preflight_blocker"].(string)
+				if record["failure_classification"] != "wrapper_tooling_error" ||
+					blocker != "could not fetch remote ES binary deployment apply summary "+tc.summary+"; it stays on the host" {
+					t.Fatalf("the staging record does not name the summary left on the host: %v", record)
+				}
+				if !strings.Contains(string(output), "could not fetch the apply summary; it stays on the host at "+tc.summary) {
+					t.Fatalf("the operator is not told where the summary is: %s", output)
+				}
+				if record["transient_staging_removed"] != !tc.keptArtifact {
+					t.Fatalf("transient_staging_removed is %v with the artifact folder kept=%v", record["transient_staging_removed"], tc.keptArtifact)
+				}
+				if got, want := readIfExists(remoteSummary), readIfExists(applySummaryPath); got != want {
+					t.Fatalf("the summary on the host is %q, want root's %q", got, want)
+				}
+			}
+			if _, err := os.Stat(fakeRemotePath(h.remoteRoot, artifactRoot)); (err == nil) != tc.keptArtifact {
+				t.Fatalf("artifact folder kept is %v (stat: %v), want %v", err == nil, err, tc.keptArtifact)
+			}
+			for _, gone := range []string{
+				"/tmp/execution-substrate-es-binary-deployment-upload-apply-run",
+				remoteAlphaESBinaryDeploymentStageDefaultStagingRoot + "/apply-run",
+			} {
+				if _, err := os.Stat(fakeRemotePath(h.remoteRoot, gone)); !os.IsNotExist(err) {
+					t.Fatalf("%s is still on the host: %v", gone, err)
+				}
+			}
+		})
+	}
+}
+
+// The interactive cleanup (--interactive-sudo), which the harness's ssh
+// cannot run end to end, removes the upload folder and keeps the artifact
+// folder while it holds an apply summary that could not be fetched, as the
+// noninteractive cleanup does.
+func TestRemoteAlphaESBinaryDeploymentStageInteractiveCleanupKeepsAnUnfetchedSummary(t *testing.T) {
+	t.Parallel()
+	const uploadRoot = "/tmp/execution-substrate-es-binary-deployment-upload-cleanup-run"
+	const artifactRoot = "/tmp/execution-substrate-es-binary-deployment-artifacts-cleanup-run"
+	for _, keep := range []bool{false, true} {
+		keep := keep
+		t.Run(fmt.Sprintf("summary kept %v", keep), func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, filepath.Join(tmpDir, "unused-check.json"), filepath.Join(tmpDir, "unused-summary.json"))
+			for _, root := range []string{uploadRoot, artifactRoot} {
+				if err := os.MkdirAll(fakeRemotePath(h.remoteRoot, root), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			summary := fakeRemotePath(h.remoteRoot, artifactRoot+"/es-binary-deployment-summary.json")
+			if err := os.WriteFile(summary, []byte("{}\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			output, err := runSourcedESBinaryDeploymentHelper(t, h.env(), fmt.Sprintf(`
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_BIN=ssh
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_TARGET=ds@m75q-test
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT=%s
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT=%s
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE=interactive
+REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT=%v
+remote_alpha_deploy_es_binaries_stage_visible_cleanup_if_needed
+printf 'cleanup completed=%%s staging removed=%%s\n' "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_REMOTE_CLEANUP_COMPLETED}" "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_TRANSIENT_STAGING_REMOVED}"
+`, uploadRoot, artifactRoot, keep))
+			if err != nil {
+				t.Fatalf("the interactive cleanup failed: %v\n%s", err, output)
+			}
+			if _, err := os.Stat(fakeRemotePath(h.remoteRoot, uploadRoot)); !os.IsNotExist(err) {
+				t.Fatalf("the upload folder is still there: %v", err)
+			}
+			if _, err := os.Stat(summary); (err == nil) != keep {
+				t.Fatalf("the summary kept is %v (stat: %v), want %v", err == nil, err, keep)
+			}
+			want := fmt.Sprintf("cleanup completed=true staging removed=%v\n", !keep)
+			if string(output) != want {
+				t.Fatalf("the cleanup recorded %q, want %q", output, want)
+			}
+		})
 	}
 }
