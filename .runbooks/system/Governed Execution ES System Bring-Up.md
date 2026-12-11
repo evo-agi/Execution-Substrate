@@ -39,7 +39,7 @@ When an operator-facing script fails, it points at this runbook. Its section [Wh
 - `gzip`
 - `nomad`
 - `docker`
-- `bash`: the client helpers (`scripts/10_health_check.sh` and `scripts/20_publish.sh` to `scripts/71_diagnostics_summary.sh`) also run under the `/bin/bash` that macOS ships, bash 3.2
+- `bash`: the client helpers (`scripts/10_health_check.sh` and `scripts/20_publish.sh` to `scripts/71_diagnostics_summary.sh`, except `scripts/70_linux_setup.sh`) also run under the `/bin/bash` that macOS ships, bash 3.2
 
 ### Required environment
 

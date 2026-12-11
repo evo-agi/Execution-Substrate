@@ -20,7 +20,7 @@ To run an artifact that is already published, without publishing it again, give 
 scripts/60_execute_loop.sh --artifact-digest sha256:… .examples/execution_loop/static_script_success.input.json
 ```
 
-The loop then makes no request to AGS, so `AGS_URL` is not needed, and it reads only `derivation_spec`, `publish.derivation.output_id`, `prepare` and `submit` from the input spec. ES refuses the run with `400 invalid_request` if that derivation spec or output ID does not match the artifact's evidence.
+The loop then makes no request to AGS, so `AGS_URL` is not needed, and from the input spec it uses only `name` (for the work folder), `derivation_spec`, `publish.derivation.output_id`, `prepare` and `submit`. ES refuses the run with `400 invalid_request` if that derivation spec or output ID does not match the artifact's evidence.
 
 For the first repo-owned non-operator API-facing path, use `".examples/control_plane_static_script/run.sh"`; see Notes.
 

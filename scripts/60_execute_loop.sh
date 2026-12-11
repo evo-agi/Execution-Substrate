@@ -59,8 +59,8 @@ Usage:
 Without --artifact-digest, the loop publishes the input spec's payload through
 AGS, then prepares, submits and follows the run in ES. With --artifact-digest,
 it publishes nothing: it runs the artifact already published under that
-digest, and reads only derivation_spec, publish.derivation.output_id, prepare
-and submit from the input spec.
+digest, and from the input spec it uses only name (for the work folder),
+derivation_spec, publish.derivation.output_id, prepare and submit.
 
 Required environment variables:
   AGS_URL        (not with --artifact-digest)

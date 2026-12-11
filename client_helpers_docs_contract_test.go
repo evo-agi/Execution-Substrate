@@ -21,7 +21,7 @@ func TestClientHelpersDocsSentences(t *testing.T) {
 		},
 		".docs/system_overview/configuration.md": {
 			"- execution failure after successful submit - invalid input - admission policy refusal (ES admission policy reason codes such as `network_access_not_granted`)",
-			"the AGS and ES operator-facing helpers call as the caller identity whose SPIFFE client cert/key `CALLER_CERT` and `CALLER_KEY` name (the operator identity on the repo-owned path, or a user caller's own):",
+			"the AGS and ES operator-facing helpers call as the caller identity whose SPIFFE client cert/key `CALLER_CERT` and `CALLER_KEY` name (the operator identity on the repo-owned path, or a user caller's own): - `CA_CERT` - `CALLER_CERT` - `CALLER_KEY` -",
 			"the compact troubleshooting matrix for those classes now lives in `.runbooks/system/Governed Execution ES System Bring-Up.md`; it maps each surfaced category to the authoritative check, the most relevant service logs, when retained staging is actually useful, and the next operator action",
 		},
 		".runbooks/execution/Governed Execution ES Submit Runtime Identity Reference Workload.md": {
@@ -32,7 +32,7 @@ func TestClientHelpersDocsSentences(t *testing.T) {
 		".runbooks/execution/Governed Execution ES Submit Static Script Workload.md": {
 			"To run an artifact that is already published, without publishing it again, give the loop its digest, for example the `artifact_digest` of an earlier run's `summary.json`:",
 			"```bash scripts/60_execute_loop.sh --artifact-digest sha256:… .examples/execution_loop/static_script_success.input.json ```",
-			"The loop then makes no request to AGS, so `AGS_URL` is not needed, and it reads only `derivation_spec`, `publish.derivation.output_id`, `prepare` and `submit` from the input spec.",
+			"The loop then makes no request to AGS, so `AGS_URL` is not needed, and from the input spec it uses only `name` (for the work folder), `derivation_spec`, `publish.derivation.output_id`, `prepare` and `submit`.",
 			"ES refuses the run with `400 invalid_request` if that derivation spec or output ID does not match the artifact's evidence.",
 			"`CA_CERT`, `CALLER_CERT`, `CALLER_KEY`, `ARS_URL`, `AGS_URL`, `EGS_URL`, `ES_URL`, `NOMAD_ADDR` (`https://127.0.0.1:4646`), and `NOMAD_CACERT` (Nomad's CA, `/etc/nomad.d/tls/ca.pem`) are exported",
 			"then use the troubleshooting matrix in [.runbooks/system/Governed Execution ES System Bring-Up.md](../system/Governed%20Execution%20ES%20System%20Bring-Up.md) to choose the right logs, readiness checks, staging inspection path, and next action for the surfaced failure category",
@@ -42,7 +42,7 @@ func TestClientHelpersDocsSentences(t *testing.T) {
 		},
 		".runbooks/system/Governed Execution ES System Bring-Up.md": {
 			"Its section [What do the failures mean?](#what-do-the-failures-mean) is the troubleshooting matrix.",
-			"`bash`: the client helpers (`scripts/10_health_check.sh` and `scripts/20_publish.sh` to `scripts/71_diagnostics_summary.sh`) also run under the `/bin/bash` that macOS ships, bash 3.2",
+			"`bash`: the client helpers (`scripts/10_health_check.sh` and `scripts/20_publish.sh` to `scripts/71_diagnostics_summary.sh`, except `scripts/70_linux_setup.sh`) also run under the `/bin/bash` that macOS ships, bash 3.2",
 			"```bash export CA_CERT=\"/abs/path/runtime-ca.pem\" export CALLER_CERT=\"/abs/path/operator-client.pem\" export CALLER_KEY=\"/abs/path/operator-client-key.pem\" ```",
 			"The helpers call AGS and ES with the certificate and key that `CALLER_CERT` and `CALLER_KEY` name, the caller identity; on this path that is the operator identity above.",
 			"If `ARS_READ_CERT` and `ARS_READ_KEY` are omitted, those checks fall back to `CALLER_CERT` and `CALLER_KEY`.",

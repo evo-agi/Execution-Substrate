@@ -414,6 +414,9 @@ func TestExecuteLoopRefusesABadArtifactDigestOptionBeforeAnyRequest(t *testing.T
 	spec := executeLoopSpec(t, t.TempDir(), true)
 	upper := "sha256:" + strings.Repeat("A", 64)
 	short := "sha256:" + strings.Repeat("a", 63)
+	long := "sha256:" + strings.Repeat("a", 65)
+	prefixed := "xsha256:" + strings.Repeat("a", 64)
+	nonHex := "sha256:" + strings.Repeat("a", 63) + "g"
 	for _, tc := range []struct {
 		name string
 		args []string
@@ -423,10 +426,16 @@ func TestExecuteLoopRefusesABadArtifactDigestOptionBeforeAnyRequest(t *testing.T
 		{"63 hex characters", []string{"--artifact-digest=" + short, spec}, "--artifact-digest must be sha256: and 64 lower-case hex characters: " + short},
 		{"no label", []string{"--artifact-digest", strings.Repeat("a", 64), spec}, "--artifact-digest must be sha256: and 64 lower-case hex characters: " + strings.Repeat("a", 64)},
 		{"empty value", []string{"--artifact-digest=", spec}, "--artifact-digest must be sha256: and 64 lower-case hex characters: "},
+		{"65 hex characters", []string{"--artifact-digest", long, spec}, "--artifact-digest must be sha256: and 64 lower-case hex characters: " + long},
+		{"text before the label", []string{"--artifact-digest", prefixed, spec}, "--artifact-digest must be sha256: and 64 lower-case hex characters: " + prefixed},
+		{"a letter that is not hex", []string{"--artifact-digest", nonHex, spec}, "--artifact-digest must be sha256: and 64 lower-case hex characters: " + nonHex},
 		{"missing value", []string{spec, "--artifact-digest"}, "--artifact-digest needs the digest of a published artifact"},
 		{"given twice", []string{"--artifact-digest", stubRunDigest, "--artifact-digest", stubRunDigest, spec}, "--artifact-digest is given more than once"},
 		{"unknown option", []string{"--digest", stubRunDigest, spec}, "unknown option: --digest"},
 		{"two spec paths", []string{spec, spec}, "expected one input spec path, got 2"},
+		// "--" ends the options: every argument after it is a spec path.
+		{"two spec paths after --", []string{"--artifact-digest", stubRunDigest, "--", spec, spec}, "expected one input spec path, got 2"},
+		{"an option after -- is a spec path", []string{"--", "--artifact-digest", stubRunDigest}, "expected one input spec path, got 2"},
 	} {
 		t.Run(strings.ReplaceAll(tc.name, " ", "_"), func(t *testing.T) {
 			run := ws.run(t, "bash", "scripts/60_execute_loop.sh", tc.args, map[string]string{"WORKDIR_BASE": filepath.Join(t.TempDir(), "workdirs")})
@@ -460,6 +469,11 @@ func TestExecuteLoopHelpPrintsTheUsageAndRunsNothing(t *testing.T) {
 			if !strings.Contains(run.output, want) {
 				t.Errorf("%v: usage lacks %q:\n%s", args, want, run.output)
 			}
+		}
+		// The usage wraps its text; compare it with the line breaks as spaces.
+		const byDigest = "With --artifact-digest, it publishes nothing: it runs the artifact already published under that digest, and from the input spec it uses only name (for the work folder), derivation_spec, publish.derivation.output_id, prepare and submit."
+		if flat := strings.Join(strings.Fields(run.output), " "); !strings.Contains(flat, byDigest) {
+			t.Errorf("%v: usage lacks %q:\n%s", args, byDigest, run.output)
 		}
 	}
 }

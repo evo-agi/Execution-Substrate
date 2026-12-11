@@ -142,6 +142,19 @@ func TestAuthAdviceNamesTheCallerCredentialAndTheAllowList(t *testing.T) {
 		"Verify `OPERATOR_CERT`")
 }
 
+// Gap 8: every helper ends its failure advice with this line, which no
+// longer calls the matrix the operator's.
+func TestTroubleshootingReferenceLineNamesTheBringUpMatrix(t *testing.T) {
+	got, err := runClientFailuresFunction(t, "client_troubleshooting_reference")
+	if err != nil {
+		t.Fatalf("client_troubleshooting_reference: %v\n%s", err, got)
+	}
+	want := `See "` + repoPath(".runbooks/system/Governed Execution ES System Bring-Up.md") + `" for the troubleshooting matrix.`
+	if got != want {
+		t.Fatalf("reference line\n  %q\nwant\n  %q", got, want)
+	}
+}
+
 // bringupMatrixRow returns the Bring-Up runbook's troubleshooting matrix
 // row for a category: the one line that starts with "| <category> |".
 func bringupMatrixRow(t *testing.T, category string) string {
