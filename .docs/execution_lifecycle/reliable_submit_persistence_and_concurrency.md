@@ -966,9 +966,11 @@ that no prior execution existed. Automatic key reuse after expiry is not
 allowed by inference.
 
 The store must retain historical assignment truth, tombstone, or unavailable
-correlation posture as required by the selected retention policy. Exact TTL,
-garbage collection, archival behavior, compaction, and operator repair remain
-open.
+correlation posture as required by the selected retention policy. [Submit and
+recovery](submit_idempotency_correlation_and_recovery.md) section 18 selects
+the keyed path's retention rule, tombstones and garbage collection of custody
+objects; the default retention window and how the caps are set stay open there.
+Archival behavior, compaction, and operator repair remain open.
 
 Tombstones remain bounded submit-correlation facts. They do not retain lifecycle
 timelines, logs, result contents, cancellation completion, or provider history.
@@ -2076,16 +2078,23 @@ Explicit non-claims:
 - no public replay DTO or public reliable-submit endpoint;
 - no PostgreSQL backend implementation.
 
+Selected in [submit and recovery](submit_idempotency_correlation_and_recovery.md)
+section 18: the state-path config key `reliable_submit.state_dir`, the
+retention, tombstone and garbage-collection policy, the public outcome,
+recovery, HTTP status and error vocabulary, and the reconciliation mechanism.
+
 Open decisions:
 
-- exact reliable-submit state-path config key;
-- exact TTL, tombstone, garbage-collection, archival, and repair policy;
+- the rest of the public 202 answer, including the receipt's fields, and how
+  the claim and tombstone caps and the default retention window are set
+  ([submit and recovery](submit_idempotency_correlation_and_recovery.md)
+  section 17);
+- exact archival and repair policy;
 - exact caller namespace source wiring at the authenticated request boundary;
 - operational replay-envelope/key custody, including production key epoch,
   restore/rollback, TTL/GC and residence choices; the bounded codec-3
   synthetic custody in section 15A does not answer those deployment gates;
 - exact Nomad reconciliation query and evidence rules;
-- exact public receipt, recovery, HTTP status, and error vocabulary;
 - exact runtime submit integration tranche.
 
 A future PostgreSQL backend may implement the same private claim-store port and
