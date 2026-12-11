@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -122,6 +123,18 @@ func (r *operationalReceiver) handler(w http.ResponseWriter, q *http.Request) {
 		if r.entered != nil {
 			r.entered <- struct{}{}
 			<-r.release
+		}
+		// post-status-N answers the registration with HTTP N before the job is
+		// stored, as Nomad answers an ACL refusal before its Raft write.
+		if code, ok := strings.CutPrefix(mode, "post-status-"); ok {
+			status, err := strconv.Atoi(code)
+			if err != nil {
+				status = http.StatusInternalServerError
+			}
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte("Permission denied"))
+			return
 		}
 		if mode == "redirect307" || mode == "redirect308" {
 			code := http.StatusTemporaryRedirect

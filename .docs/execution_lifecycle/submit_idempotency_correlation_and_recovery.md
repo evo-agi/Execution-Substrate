@@ -1375,7 +1375,9 @@ The section 10 classes map as follows.
 | unauthorized | the current caller-authorization refusal | none | none | no claim disclosed |
 
 A 410 answer does not change on resend; with `unknown`, the caller checks
-whether the work ran before sending it under a new key.
+whether the work ran before sending it under a new key. Another body under an
+expired key answers 409 `submit_key_conflict`, judged from the intent
+commitment the expired claim keeps.
 
 Other refusals:
 
@@ -1424,7 +1426,9 @@ over. How the caps are set and the default retention window are still open
 (section 17). A claim older than the retention window whose outcome can no longer
 change (accepted, rejected, or ambiguous) becomes a tombstone that holds the
 caller and key references, the `run_id` and the outcome class; its custody
-objects are deleted. The retention window must exceed Nomad's job and
+objects are deleted. A claim that never sent its registration (no dispatch
+marker) also becomes a tombstone once it is older than the window, with the
+class `rejected`, since nothing it sent can run. The retention window must exceed Nomad's job and
 evaluation garbage-collection thresholds, so that no ambiguous claim is
 tombstoned while its job can still be observed. Tombstones are kept for the
 life of the installation and answer `submit_key_expired`. When the tombstone

@@ -1,0 +1,211 @@
+package admission
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"execution-substrate/es/admission/internal/reliablesubmit"
+)
+
+// operationalClaimState reads the columns the refusal record and expiry
+// write on the fixture's one codec-5 claim.
+type operationalClaimState struct {
+	phase, revision, observation, latest, retention int64
+}
+
+func (f *operationalFixture) claimState() operationalClaimState {
+	f.t.Helper()
+	var s operationalClaimState
+	if err := f.db.QueryRow(`SELECT phase_tag, revision, provider_observation_kind, latest_operation_kind, retention_state
+FROM reliable_submit_claims WHERE codec_version=5`).Scan(&s.phase, &s.revision, &s.observation, &s.latest, &s.retention); err != nil {
+		f.t.Fatal(err)
+	}
+	return s
+}
+
+// countExchanges counts the provider's POST and GET entries from now on.
+func (f *operationalFixture) countExchanges() (posts, gets *atomic.Int32) {
+	posts, gets = new(atomic.Int32), new(atomic.Int32)
+	f.domain.provider.exchangeEntry = func(method string) {
+		switch method {
+		case http.MethodPost:
+			posts.Add(1)
+		case http.MethodGet:
+			gets.Add(1)
+		}
+	}
+	f.t.Cleanup(func() { f.domain.provider.exchangeEntry = nil })
+	return posts, gets
+}
+
+// otherBody is the fixture request under the same key with another argv.
+func (f *operationalFixture) otherBody() []byte {
+	f.t.Helper()
+	var request map[string]any
+	if err := json.Unmarshal(f.raw, &request); err != nil {
+		f.t.Fatal(err)
+	}
+	request["invocation"].(map[string]any)["argv"] = []any{"another"}
+	raw, err := json.Marshal(request)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return raw
+}
+
+// Nomad's 401 or 403 to the one registration of a marker is recorded as the
+// refusal record and answered as not accepted; every other answer keeps the
+// marker's ambiguity. Nothing is ever sent again.
+func TestOperationalHandoffNomadRegistrationRefusal(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		status  int
+		refused bool
+	}{
+		{401, true}, {403, true}, {400, false}, {404, false}, {409, false}, {422, false}, {500, false}, {502, false}, {503, false},
+	} {
+		t.Run(fmt.Sprint(tc.status), func(t *testing.T) {
+			f := makeOperationalFixture(t, fmt.Sprintf("post-status-%d", tc.status))
+			posts, gets := f.countExchanges()
+			first := f.submit()
+			state := f.claimState()
+			if !tc.refused {
+				if first.kind != operationalAmbiguous || first.run == "" || first.operation != reliablesubmit.OperationalMark ||
+					state != (operationalClaimState{3, 5, 0, 5, 1}) || posts.Load() != 1 {
+					t.Fatalf("HTTP %d: kind=%d operation=%d state=%+v posts=%d", tc.status, first.kind, first.operation, state, posts.Load())
+				}
+				again := f.submit()
+				if again.kind != operationalAmbiguous || again.run != first.run || f.claimState() != state || posts.Load() != 1 {
+					t.Fatalf("HTTP %d resend: kind=%d posts=%d", tc.status, again.kind, posts.Load())
+				}
+				return
+			}
+			if first.kind != operationalNotAccepted || first.reason != reliablesubmit.OperationalRegistrationRefused ||
+				first.operation != reliablesubmit.OperationalRefuse || first.write != reliablesubmit.OperationalApplied ||
+				first.run != "" || first.receipt.Valid() || posts.Load() != 1 || gets.Load() != 0 {
+				t.Fatalf("HTTP %d: kind=%d reason=%d operation=%d write=%d posts=%d gets=%d", tc.status, first.kind, first.reason,
+					first.operation, first.write, posts.Load(), gets.Load())
+			}
+			if state != (operationalClaimState{7, 6, 4, 9, 1}) {
+				t.Fatalf("stored refusal record: %+v", state)
+			}
+			for name, resend := range map[string]func() operationalHandoffResult{
+				"resend": f.submit,
+				"recovery": func() operationalHandoffResult {
+					return f.service.recoverOperational(ctx, f.domain, f.domain.caller, f.raw)
+				},
+				"another process": func() operationalHandoffResult {
+					d := f.reopen()
+					return f.service.handoffOperational(ctx, d, d.caller, f.raw)
+				},
+			} {
+				got := resend()
+				if got.kind != operationalNotAccepted || got.operation != 0 || got.run != "" || got.receipt.Valid() ||
+					posts.Load() != 1 || gets.Load() != 0 || f.claimState() != state {
+					t.Fatalf("%s: kind=%d operation=%d posts=%d gets=%d", name, got.kind, got.operation, posts.Load(), gets.Load())
+				}
+			}
+			if posts, gets, _ := f.receiver.counts(); posts != 1 || gets != 0 {
+				t.Fatalf("Nomad saw posts=%d gets=%d", posts, gets)
+			}
+		})
+	}
+}
+
+// A refusal record that does not commit leaves the marker ambiguous for good:
+// ES never infers the refusal later from what it observes.
+func TestOperationalHandoffRefusalRecordCommitFault(t *testing.T) {
+	for _, lost := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ReplyLost-%t", lost), func(t *testing.T) {
+			f := makeOperationalFixture(t, "post-status-403")
+			var err error
+			if lost {
+				err = f.domain.custody.ConfigureOperationalCommitFaultForProof(reliablesubmit.OperationalRefuse, false, func() {})
+			} else {
+				err = f.domain.custody.ConfigureOperationalCommitFaultForProof(reliablesubmit.OperationalRefuse, true)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			posts, gets := f.countExchanges()
+			first := f.submit()
+			if lost {
+				if first.kind != operationalNotAccepted || first.write != reliablesubmit.OperationalOwnCommitConfirmed ||
+					f.claimState() != (operationalClaimState{7, 6, 4, 9, 1}) {
+					t.Fatalf("lost reply: kind=%d write=%d state=%+v", first.kind, first.write, f.claimState())
+				}
+				return
+			}
+			if first.kind != operationalAmbiguous || first.operation != reliablesubmit.OperationalRefuse ||
+				first.write != reliablesubmit.OperationalDefinitelyNotApplied || first.run == "" ||
+				f.claimState() != (operationalClaimState{3, 5, 0, 5, 1}) || posts.Load() != 1 || gets.Load() != 0 {
+				t.Fatalf("rolled back refusal record: kind=%d operation=%d write=%d state=%+v", first.kind, first.operation, first.write, f.claimState())
+			}
+			again := f.submit()
+			if again.kind != operationalAmbiguous || again.run != first.run || f.claimState().revision != 5 || posts.Load() != 1 || gets.Load() == 0 {
+				t.Fatalf("resend after the lost record: kind=%d posts=%d gets=%d", again.kind, posts.Load(), gets.Load())
+			}
+		})
+	}
+}
+
+// An expired claim answers the class its row records from the row alone, with
+// no exchange, on every path; another body under its key is a conflict.
+func TestOperationalHandoffExpiredClaimAnswersItsClass(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, mode string
+		class      reliablesubmit.OperationalExpiredClass
+	}{
+		{"Accepted", "", reliablesubmit.OperationalExpiredAccepted},
+		{"Refused", "post-status-403", reliablesubmit.OperationalExpiredNotAccepted},
+		{"Unknown", "inconclusive", reliablesubmit.OperationalExpiredUnknown},
+		{"NeverSent", "", reliablesubmit.OperationalExpiredNotAccepted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := makeOperationalFixture(t, tc.mode)
+			if tc.name == "NeverSent" {
+				stopped, stop := context.WithCancel(ctx)
+				f.domain.proof = &operationalHandoffProofHooks{beforePrestage: stop}
+				f.service.handoffOperational(stopped, f.domain, f.domain.caller, f.raw)
+				f.domain.proof = nil
+				if posts, _, _ := f.receiver.counts(); posts != 0 || f.claimState().revision != 3 {
+					t.Fatalf("the stopped claim: posts=%d state=%+v", posts, f.claimState())
+				}
+			} else {
+				f.submit()
+			}
+			count, check := f.domain.custody.ExpireOperational(ctx, time.Now().Add(time.Hour), 8)
+			if count != 1 || check.Disposition() != reliablesubmit.OperationalApplied || f.claimState().retention != 3 {
+				t.Fatalf("expiry: count=%d disposition=%d", count, check.Disposition())
+			}
+			posts, gets := f.countExchanges()
+			for name, resend := range map[string]func() operationalHandoffResult{
+				"resend": f.submit,
+				"recovery": func() operationalHandoffResult {
+					return f.service.recoverOperational(ctx, f.domain, f.domain.caller, f.raw)
+				},
+				"another process": func() operationalHandoffResult {
+					d := f.reopen()
+					return f.service.handoffOperational(ctx, d, d.caller, f.raw)
+				},
+			} {
+				got := resend()
+				if got.kind != operationalExpired || got.expired != tc.class || got.run != "" || got.receipt.Valid() ||
+					got.operation != 0 || posts.Load() != 0 || gets.Load() != 0 {
+					t.Fatalf("%s: kind=%d class=%d operation=%d posts=%d gets=%d", name, got.kind, got.expired, got.operation, posts.Load(), gets.Load())
+				}
+			}
+			other := f.service.handoffOperational(ctx, f.domain, f.domain.caller, f.otherBody())
+			if other.kind != operationalConflict || other.reason != reliablesubmit.OperationalIntentConflict ||
+				other.expired != reliablesubmit.OperationalNotExpired || posts.Load() != 0 || gets.Load() != 0 {
+				t.Fatalf("another body under the expired key: kind=%d reason=%d", other.kind, other.reason)
+			}
+		})
+	}
+}

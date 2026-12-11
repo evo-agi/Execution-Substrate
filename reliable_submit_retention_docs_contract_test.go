@@ -56,6 +56,10 @@ var reliableSubmitRefusalAndExpiry = []struct {
 		"| RegistrationRefused | Nomad answered the one POST of the applied marker with 401 or 403, recorded by operation 9 | 0 | NeverPost | Same run, provably not accepted, no receipt |",
 		"Answered for this path: a 401 or 403 answer to the registration is recorded as a refusal and never sent again (§6, operation 9).",
 		"Open for the startup reference: the observation template captured from the qualified Nomad version and the `NomadTokenID` comparison of the selected answers, which the commissioning change carries. |",
+		"Expiry measures a row's age from its last write (`updated_at_unix_ns`).",
+		"An expired claim answers from its row alone and never reads its custody object.",
+		"A resend of the same body gets the class the row records: `accepted` for phase 6; `rejected` for phase 7 and for a row without a dispatch marker, whose registration was never sent; `unknown` for a marked row with neither a receipt nor a refusal record.",
+		"Another body under the same key is a conflict, judged from the intent commitment the row keeps.",
 	}, []string{
 		"No operations 6, 7, 9 or 10 on codec 5",
 		"Always charged and occupied",
@@ -67,6 +71,10 @@ var reliableSubmitRefusalAndExpiry = []struct {
 		"Migration 7 extends that exception to the refusal record and expiry, which send nothing",
 		"For codec 5, expiry is operation 10 on the claim row itself: the row moves once to the tombstoned retention state and keeps its caller, key, run, phase and effect facts, and its original custody file is queued for deletion in the same transaction",
 		"No claim row is deleted.",
+	}, nil},
+	{submitRecoveryDoc, []string{
+		"Another body under an expired key answers 409 `submit_key_conflict`, judged from the intent commitment the expired claim keeps.",
+		"A claim that never sent its registration (no dispatch marker) also becomes a tombstone once it is older than the window, with the class `rejected`, since nothing it sent can run.",
 	}, nil},
 }
 
@@ -134,6 +142,13 @@ func TestReliableSubmitRefusalAndExpiryRejectsUnsafeMutants(t *testing.T) {
 		{"Any403Counts", operationalHandoffOwnerDoc, "the HTTP layer answers 403 only for an error that ends in", "the HTTP layer may answer 403 for any error, for example one that ends in"},
 		{"DisposalQueueUnindexed", operationalHandoffOwnerDoc, "It adds one partial index on active codec-5 rows by `updated_at_unix_ns`, and changes no other table.", "It changes the key registry."},
 		{"ExpiryDeletesRow", reliableSubmitPersistenceDoc, "No claim row is deleted.", "The claim row is deleted."},
+		{"ExpiredReadsCustody", operationalHandoffOwnerDoc, "An expired claim answers from its row alone and never reads its custody object.", "An expired claim reads its custody object first."},
+		{"MarkedExpiresRejected", operationalHandoffOwnerDoc, "`unknown` for a marked row with neither a receipt nor a refusal record", "`rejected` for a marked row with neither a receipt nor a refusal record"},
+		{"NeverSentExpiresUnknown", operationalHandoffOwnerDoc, "`rejected` for phase 7 and for a row without a dispatch marker, whose registration was never sent;", "`rejected` for phase 7 only;"},
+		{"ExpiredOtherBodyTakesClass", operationalHandoffOwnerDoc, "Another body under the same key is a conflict", "Another body under the same key gets the recorded class"},
+		{"AgeFromCreation", operationalHandoffOwnerDoc, "Expiry measures a row's age from its last write (`updated_at_unix_ns`).", "Expiry measures a row's age from its creation."},
+		{"PublicOtherBodyGets410", submitRecoveryDoc, "Another body under an expired key answers 409 `submit_key_conflict`", "Another body under an expired key answers 410 with the recorded class"},
+		{"NeverSentStaysActive", submitRecoveryDoc, "also becomes a tombstone once it is older than the window, with the class `rejected`", "stays active for good"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			text := docs[tc.path]

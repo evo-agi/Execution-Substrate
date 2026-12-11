@@ -223,7 +223,15 @@ constraint in place, and two codec-5 rules change:
 - Expiry (operation 10): an active row moves once to `retention_state` 3 with
   `unavailable_at_unix_ns` and the fixed reason `retention`. The row keeps
   every other column, so its caller, key, run, phase, marker and receipt stay
-  readable, and no later write applies to it.
+  readable, and no later write applies to it. Expiry measures a row's age from
+  its last write (`updated_at_unix_ns`).
+
+An expired claim answers from its row alone and never reads its custody
+object. A resend of the same body gets the class the row records: `accepted`
+for phase 6; `rejected` for phase 7 and for a row without a dispatch marker,
+whose registration was never sent; `unknown` for a marked row with neither a
+receipt nor a refusal record. Another body under the same key is a conflict,
+judged from the intent commitment the row keeps.
 
 The admission clause of the codec-5 update trigger exempts kinds 8, 9 and 10:
 each records an answer to a POST already sent or closes a claim, and none
