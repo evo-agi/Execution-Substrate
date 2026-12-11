@@ -1359,9 +1359,11 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 
 // markdownGoVersionPattern finds a Go release named in Markdown: go1.26.12,
 // Go 1.26.12, go 1.26.12 (as in a go.mod), golang:1.26.12 (an image tag),
-// the same with a line break or tab in place of the space, as a hard-wrapped
-// paragraph or a table has it, and the same without the patch number.
-var markdownGoVersionPattern = regexp.MustCompile(`(?i)\b(?:go|golang)[\s:]?(1\.\d+(?:\.\d+)?)\b`)
+// the same with any run of spaces, tabs and line breaks in place of the
+// space, as a hard-wrapped paragraph, a wrapped list item (a line break and
+// the item's indentation) or a table has it, and the same without the patch
+// number.
+var markdownGoVersionPattern = regexp.MustCompile(`(?i)\b(?:go|golang)[\s:]*(1\.\d+(?:\.\d+)?)\b`)
 
 // markdownGoVersionAllowed lists the Markdown mentions of a Go release other
 // than go.mod's that stay when the baseline moves: each records the release a
@@ -1400,7 +1402,7 @@ func findMarkdownGoVersions(content string) []markdownGoVersionMention {
 }
 
 func TestFindMarkdownGoVersionsFindsEachForm(t *testing.T) {
-	for _, text := range []string{"go1.26.5", "Go 1.26.5", "go 1.26.5", "golang:1.26.5", "GO1.26.5", "Go 1.26", "`go1.26.5`", "(Go 1.26.5)", "go1.26.5-alpine", "Go\n1.26.5", "go\t1.26.5"} {
+	for _, text := range []string{"go1.26.5", "Go 1.26.5", "go 1.26.5", "golang:1.26.5", "GO1.26.5", "Go 1.26", "`go1.26.5`", "(Go 1.26.5)", "go1.26.5-alpine", "Go\n1.26.5", "go\t1.26.5", "Go\n  1.26.5", "go\n\t1.26.5", "Go  1.26.5"} {
 		mentions := findMarkdownGoVersions("before " + text + " after")
 		if len(mentions) != 1 || !strings.HasPrefix(mentions[0].version, "1.26") {
 			t.Errorf("findMarkdownGoVersions(%q) = %+v, want one mention of 1.26", text, mentions)
@@ -1530,6 +1532,20 @@ func TestMarkdownGoVersionProblemsFindsEachKindOfProblem(t *testing.T) {
 			name:     "another release across a hard wrap",
 			markdown: map[string]string{"a.md": "(run with Go 1.26.5)\nbuilt with Go\n1.26.5 here\n"},
 			want:     []string{`a.md:2 names "Go\n1.26.5"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`},
+		},
+		{
+			name:     "another release across a wrapped list item",
+			markdown: map[string]string{"a.md": "(run with Go 1.26.5)\n- built with Go\n  1.26.5 here\n"},
+			want:     []string{`a.md:2 names "Go\n  1.26.5"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`},
+		},
+		{
+			name:      "another release before the allowed passage, whose own mention is go.mod's release",
+			goVersion: "1.26.5",
+			markdown:  map[string]string{"a.md": "Go 1.26.4\n(run with Go 1.26.5)\n"},
+			want: []string{
+				`a.md:1 names "Go 1.26.4"; tracked Markdown names Go 1.26.5, go.mod's release, unless markdownGoVersionAllowed lists the passage`,
+				`markdownGoVersionAllowed passage "run with Go 1.26.5)" in a.md holds 0 mentions of a release other than go.mod's, want 1; remove the entry if its text is gone or names go.mod's release`,
+			},
 		},
 		{
 			name:     "allowed passage twice",
