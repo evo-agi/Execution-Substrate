@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -322,17 +323,80 @@ func TestOperationalHandoffEvidenceThatDoesNotVerifyDisclosesNothing(t *testing.
 				}
 			}
 			discloseNothing("before expiry")
-			count, check := f.domain.expireOperational(ctx, time.Now().Add(time.Hour), 8)
-			if count != 0 || check.Disposition() != reliablesubmit.OperationalRefused || check.Reason() != reliablesubmit.OperationalIntegrity ||
-				f.claimState() != state || posts.Load() != 0 || gets.Load() != 0 {
-				t.Fatalf("expiry of evidence that does not verify: count=%d disposition=%d reason=%d state=%+v",
-					count, check.Disposition(), check.Reason(), f.claimState())
+			var rowid int64
+			var run []byte
+			if err := f.db.QueryRow(`SELECT claim_rowid, run_ref FROM reliable_submit_claims WHERE codec_version=5`).Scan(&rowid, &run); err != nil {
+				t.Fatal(err)
+			}
+			logs := captureOperationalLog(t)
+			// The claim is skipped on every call: never expired, nothing
+			// queued, one log line for it and one for the count.
+			for call := 1; call <= 2; call++ {
+				logs.Reset()
+				count, skips, check := f.domain.expireOperational(ctx, time.Now().Add(time.Hour), 8)
+				skipped := skips.Claims()
+				if count != 0 || check.Disposition() != reliablesubmit.OperationalNoChange || check.Reason() != reliablesubmit.OperationalReasonNone ||
+					len(skipped) != 1 || skipped[0].Rowid() != rowid || skipped[0].Run() != string(run) || skips.Unverifiable() != 0 ||
+					skips.Total() != 1 || f.claimState() != state || posts.Load() != 0 || gets.Load() != 0 {
+					t.Fatalf("expiry %d of evidence that does not verify: count=%d disposition=%d reason=%d skipped=%d state=%+v",
+						call, count, check.Disposition(), check.Reason(), len(skipped), f.claimState())
+				}
+				want := fmt.Sprintf("es reliable submit expiry skipped claim_rowid=%d run_id=%s: its record does not verify; the claim stays active\n"+
+					"es reliable submit expiry left 1 claims active that it cannot verify (0 under keys it cannot use)\n", rowid, run)
+				if logs.String() != want {
+					t.Fatalf("expiry %d logged %q, want %q", call, logs.String(), want)
+				}
 			}
 			var queued int
 			if err := f.db.QueryRow(`SELECT count(*) FROM reliable_submit_custody_disposal`).Scan(&queued); err != nil || queued != 0 {
 				t.Fatalf("expiry queued a custody file: %d %v", queued, err)
 			}
-			discloseNothing("after the refused expiry")
+			discloseNothing("after the skipped expiry")
+		})
+	}
+}
+
+// A terminal claim whose binding key is revoked is counted, not checked: the
+// domain expiry leaves it active, queues nothing and logs only the count line,
+// naming it among the claims held under keys it cannot use.
+func TestOperationalHandoffExpiryCountsEvidenceUnderARevokedKey(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, mode string
+		answer     operationalResultKind
+	}{
+		{"RefusalRecord", "post-status-403", operationalNotAccepted},
+		{"Receipt", "", operationalAccepted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := makeOperationalFixture(t, tc.mode)
+			if first := f.submit(); first.kind != tc.answer {
+				t.Fatalf("control: the terminal answer: %s", operationalResultText(first))
+			}
+			if _, err := f.db.Exec("UPDATE reliable_submit_key_registry SET state=3 WHERE purpose=1"); err != nil {
+				t.Fatal(err)
+			}
+			state := f.claimState()
+			posts, gets := f.countExchanges()
+			logs := captureOperationalLog(t)
+			for call := 1; call <= 2; call++ {
+				logs.Reset()
+				count, skips, check := f.domain.expireOperational(ctx, time.Now().Add(time.Hour), 8)
+				if count != 0 || check.Disposition() != reliablesubmit.OperationalNoChange || check.Reason() != reliablesubmit.OperationalReasonNone ||
+					len(skips.Claims()) != 0 || skips.Unverifiable() != 1 || skips.Total() != 1 ||
+					f.claimState() != state || posts.Load() != 0 || gets.Load() != 0 {
+					t.Fatalf("expiry %d under a revoked key: count=%d disposition=%d reason=%d skips=%+v state=%+v",
+						call, count, check.Disposition(), check.Reason(), skips, f.claimState())
+				}
+				want := "es reliable submit expiry left 1 claims active that it cannot verify (1 under keys it cannot use)\n"
+				if logs.String() != want {
+					t.Fatalf("expiry %d logged %q, want %q", call, logs.String(), want)
+				}
+			}
+			var queued int
+			if err := f.db.QueryRow(`SELECT count(*) FROM reliable_submit_custody_disposal`).Scan(&queued); err != nil || queued != 0 {
+				t.Fatalf("expiry queued a custody file: %d %v", queued, err)
+			}
 		})
 	}
 }
@@ -348,7 +412,7 @@ func TestOperationalHandoffOccupiedByAnExpiredWinner(t *testing.T) {
 	f.domain.proof = &operationalHandoffProofHooks{beforeEstablish: func() {
 		d := f.reopen()
 		winner = f.service.handoffOperational(ctx, d, d.caller, f.raw)
-		expired, _ = d.expireOperational(ctx, time.Now().Add(time.Hour), 8)
+		expired, _, _ = d.expireOperational(ctx, time.Now().Add(time.Hour), 8)
 	}}
 	got := f.submit()
 	f.domain.proof = nil
@@ -392,7 +456,7 @@ func TestOperationalHandoffExpiredClaimAnswersItsClass(t *testing.T) {
 			if state := f.claimState(); state.phase != tc.phase || state.revision != tc.revision || state.retention != 1 {
 				t.Fatalf("control: the claim before expiry: %+v", state)
 			}
-			count, check := f.domain.expireOperational(ctx, time.Now().Add(time.Hour), 8)
+			count, _, check := f.domain.expireOperational(ctx, time.Now().Add(time.Hour), 8)
 			if count != 1 || check.Disposition() != reliablesubmit.OperationalApplied || f.claimState().retention != 3 {
 				t.Fatalf("expiry: count=%d disposition=%d", count, check.Disposition())
 			}
@@ -507,7 +571,7 @@ func TestOperationalHandoffRefusalRaces(t *testing.T) {
 		f := makeOperationalFixture(t, "post-status-403")
 		posts, gets := f.countExchanges()
 		done, release := f.holdRegistration(ctx)
-		if count, check := f.domain.expireOperational(ctx, future, 8); count != 1 || check.Disposition() != reliablesubmit.OperationalApplied {
+		if count, _, check := f.domain.expireOperational(ctx, future, 8); count != 1 || check.Disposition() != reliablesubmit.OperationalApplied {
 			t.Fatalf("expiry during the registration: count=%d disposition=%d reason=%d", count, check.Disposition(), check.Reason())
 		}
 		release()
@@ -565,7 +629,7 @@ func TestOperationalHandoffRefusalRaces(t *testing.T) {
 			finished := make(chan struct{})
 			go func() {
 				defer close(finished)
-				expired, expiry = f.domain.expireOperational(ctx, future, 8)
+				expired, _, expiry = f.domain.expireOperational(ctx, future, 8)
 			}()
 			<-finished
 		}}
@@ -618,4 +682,21 @@ func TestOperationalHandoffRefusalRaces(t *testing.T) {
 			}
 		}
 	})
+}
+
+// captureOperationalLog sends the standard logger to a buffer, without flags
+// or prefix, until the test ends.
+func captureOperationalLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var captured bytes.Buffer
+	previousWriter, previousFlags, previousPrefix := log.Writer(), log.Flags(), log.Prefix()
+	log.SetOutput(&captured)
+	log.SetFlags(0)
+	log.SetPrefix("")
+	t.Cleanup(func() {
+		log.SetOutput(previousWriter)
+		log.SetFlags(previousFlags)
+		log.SetPrefix(previousPrefix)
+	})
+	return &captured
 }

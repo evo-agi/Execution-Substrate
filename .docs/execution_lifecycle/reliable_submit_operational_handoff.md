@@ -233,10 +233,14 @@ A row that holds a receipt or a refusal record answers `accepted` or
 `rejected` for the life of the installation once it expires, and its custody
 object may then be gone. So before such a row expires, expiry verifies the
 receipt or the refusal record against the row's authenticated custody
-original, as a resend does. If that evidence does not verify, no row of the
-batch expires, the expiry answers an integrity failure, and the claim stays
-active and keeps answering one. A row that gains such evidence after it was
-checked is left for a later expiry.
+original, as a resend does. If that evidence does not verify, that row never
+expires: it stays active and keeps answering an integrity failure, while the
+other rows of the batch still expire, so such a row never holds expiry back. A
+row whose evidence was written under a binding or envelope key that the expiry
+was not given, or that is revoked, is counted without being checked and does
+not expire. Expiry reports every claim it skipped and how many it could not
+check, and ES logs one line for each skipped claim and one line with the count.
+A row that gains such evidence after it was checked is left for a later expiry.
 
 An expired claim answers from its row alone and never reads its custody
 object. A resend of the same body gets the class the row records: `accepted`

@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -290,7 +291,7 @@ func TestOperationalRefusalRecordAndExpiryAreNotAdmissionCuts(t *testing.T) {
 			}) != OperationalCurrent {
 				t.Fatal("borrow")
 			}
-			if count, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck()); count != 1 ||
+			if count, _, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck()); count != 1 ||
 				check.Disposition() != OperationalApplied || f.revision() != 7 {
 				t.Fatalf("expiry with the domain %s: count=%d disposition=%d reason=%d", state, count, check.Disposition(), check.Reason())
 			}
@@ -362,7 +363,7 @@ func TestOperationalExpiryAtEveryRevision(t *testing.T) {
 			}
 			f.driveOperational(f.base, tc.revision, tc.terminal)
 			before := f.row(f.base)
-			count, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck())
+			count, _, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck())
 			if count != 1 || check.Disposition() != OperationalApplied || check.Reason() != OperationalReasonNone {
 				t.Fatalf("expiry: count=%d disposition=%d reason=%d", count, check.Disposition(), check.Reason())
 			}
@@ -407,7 +408,7 @@ func TestOperationalExpiryAtEveryRevision(t *testing.T) {
 			if check := f.read(f.c, f.base, OperationalEstablishmentRead, false); check.Disposition() != OperationalRefused {
 				t.Fatalf("establishment read of an expired claim: %d", check.Disposition())
 			}
-			if count, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck()); count != 0 || check.Disposition() != OperationalNoChange {
+			if count, _, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck()); count != 0 || check.Disposition() != OperationalNoChange {
 				t.Fatalf("second expiry: count=%d disposition=%d", count, check.Disposition())
 			}
 			if f.establish(f.base) != OperationalOccupied {
@@ -438,7 +439,7 @@ func TestOperationalExpiryFencesALiveBorrow(t *testing.T) {
 	if f.borrow(f.c, f.base, func(a *OperationalAccess, p OperationalProjection) {
 		marked := operationalDriveTo(t, a, p, 5, f.token)
 		record := operationalTestRefusal(t, a, marked, 403)
-		count, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck())
+		count, _, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck())
 		if count != 1 || check.Disposition() != OperationalApplied {
 			t.Fatalf("expiry under a borrow: count=%d disposition=%d", count, check.Disposition())
 		}
@@ -456,6 +457,42 @@ func TestOperationalExpiryFencesALiveBorrow(t *testing.T) {
 
 // A staged claim that expires under a live borrow never takes its marker, so
 // its registration is never sent (audit 01 of PR #112, O1).
+// A claim alone in its store, accepted or refused, whose binding or envelope
+// key is revoked is counted without being checked: it never expires, stays
+// unchanged and queues nothing. Adapted from the check 02 candidate test,
+// which pinned the refusal the old whole-batch rule gave.
+func TestOperationalExpiryCountsEvidenceUnderARevokedKey(t *testing.T) {
+	ctx := context.Background()
+	for _, terminal := range []string{"accept", "refuse"} {
+		for _, key := range []string{"binding", "envelope"} {
+			t.Run(terminal+"/"+key, func(t *testing.T) {
+				f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+				if f.establish(f.base) != OperationalApplied {
+					t.Fatal("establish")
+				}
+				f.driveOperational(f.base, 5, terminal)
+				id := f.keys.bindingID
+				if key == "envelope" {
+					id = f.keys.envelopeID
+				}
+				if err := f.c.base.store.transitionReplayKeyState(ctx, id, replayKeyStateRevoked); err != nil {
+					t.Fatal(err)
+				}
+				before := f.row(f.base)
+				for call := 0; call < 2; call++ {
+					count, skips, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck())
+					if count != 0 || check.Disposition() != OperationalNoChange || check.Reason() != OperationalReasonNone ||
+						len(skips.Claims()) != 0 || skips.Unverifiable() != 1 || skips.Total() != 1 ||
+						!reflect.DeepEqual(f.row(f.base), before) || f.count("SELECT count(*) FROM reliable_submit_custody_disposal") != 0 {
+						t.Fatalf("call %d: expiry of a %s row under a revoked %s key: count=%d disposition=%d reason=%d skips=%+v",
+							call, terminal, key, count, check.Disposition(), check.Reason(), skips)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestOperationalExpiryFencesTheMarkerCut(t *testing.T) {
 	ctx := context.Background()
 	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
@@ -464,7 +501,7 @@ func TestOperationalExpiryFencesTheMarkerCut(t *testing.T) {
 	}
 	if f.borrow(f.c, f.base, func(a *OperationalAccess, p OperationalProjection) {
 		staged := operationalDriveTo(t, a, p, 4, f.token)
-		if count, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck()); count != 1 ||
+		if count, _, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck()); count != 1 ||
 			check.Disposition() != OperationalApplied {
 			t.Fatalf("expiry under a borrow: count=%d disposition=%d", count, check.Disposition())
 		}
@@ -531,11 +568,43 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 		}
 		return out
 	}
+	// skippedOnly asserts that the claims at skipped were reported, in age
+	// order, and left exactly as they were, and that every other claim
+	// expired with its custody file queued.
+	skippedOnly := func(t *testing.T, f *operationalStoreFixture, bases []durableClaimRecord, before []map[string]any,
+		skips OperationalExpirySkips, skipped ...int) {
+		t.Helper()
+		claims := skips.Claims()
+		if len(claims) != len(skipped) || skips.Unverifiable() != 0 || skips.Total() != len(skipped) {
+			t.Fatalf("skipped %d claims (%d unverifiable), want %d", len(claims), skips.Unverifiable(), len(skipped))
+		}
+		for i, index := range skipped {
+			row := f.row(bases[index])
+			if claims[i].Rowid() != row["claim_rowid"].(int64) || claims[i].Run() != string(row["run_ref"].([]byte)) {
+				t.Fatalf("skipped claim %d is rowid %d run %q, want claim %d", i, claims[i].Rowid(), claims[i].Run(), index)
+			}
+		}
+		for i, base := range bases {
+			kept := false
+			for _, index := range skipped {
+				kept = kept || index == i
+			}
+			switch row := f.row(base); {
+			case kept && !reflect.DeepEqual(row, before[i]):
+				t.Fatalf("skipped claim %d changed", i)
+			case !kept && row["retention_state"] != int64(3):
+				t.Fatalf("claim %d did not expire", i)
+			}
+		}
+		if n := f.count("SELECT count(*) FROM reliable_submit_custody_disposal"); n != len(bases)-len(skipped) {
+			t.Fatalf("%d custody files queued, want %d", n, len(bases)-len(skipped))
+		}
+	}
 	t.Run("VerifierAnswers", func(t *testing.T) {
-		f, bases := setup(t)
-		before := snapshot(f, bases)
+		// Each way the check can fail skips the claims it fails for, and
+		// the claims behind them still expire.
 		calls := 0
-		wrap := func(answer func(OperationalProjection) bool, matchErr error) OperationalTerminalVerifier {
+		wrap := func(f *operationalStoreFixture, answer func(OperationalProjection) bool, matchErr error) OperationalTerminalVerifier {
 			return func(view *OperationalOriginalView) (OperationalOriginalMatch, func(*OperationalAccess, OperationalProjection) bool, error) {
 				match, check, err := f.expiryCheck()(view)
 				if matchErr != nil {
@@ -547,51 +616,264 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 				}, err
 			}
 		}
-		for name, verify := range map[string]OperationalTerminalVerifier{
-			"the receipt does not verify":        wrap(func(p OperationalProjection) bool { return !p.Receipt().Valid() }, nil),
-			"the refusal record does not verify": wrap(func(p OperationalProjection) bool { return !p.Refused() }, nil),
-			"the original does not match": func(view *OperationalOriginalView) (OperationalOriginalMatch, func(*OperationalAccess, OperationalProjection) bool, error) {
-				_, check, err := f.expiryCheck()(view)
-				other := operationalTestClaim(t, f, 214)
-				match, _ := MatchOperationalOriginal(other.claim, other.plan, operationalFixturePayload(t, other, f.keys, f.root))
-				return match, check, err
-			},
-			"the verifier fails": wrap(func(OperationalProjection) bool { return true }, errClaimStoreUnavailable),
-			"no check": func(view *OperationalOriginalView) (OperationalOriginalMatch, func(*OperationalAccess, OperationalProjection) bool, error) {
-				match, _, err := f.expiryCheck()(view)
-				return match, nil, err
-			},
+		for _, tc := range []struct {
+			name    string
+			verify  func(*operationalStoreFixture) OperationalTerminalVerifier
+			skipped []int
+		}{
+			{"the receipt does not verify", func(f *operationalStoreFixture) OperationalTerminalVerifier {
+				return wrap(f, func(p OperationalProjection) bool { return !p.Receipt().Valid() }, nil)
+			}, []int{0}},
+			{"the refusal record does not verify", func(f *operationalStoreFixture) OperationalTerminalVerifier {
+				return wrap(f, func(p OperationalProjection) bool { return !p.Refused() }, nil)
+			}, []int{1}},
+			{"the original does not match", func(f *operationalStoreFixture) OperationalTerminalVerifier {
+				return func(view *OperationalOriginalView) (OperationalOriginalMatch, func(*OperationalAccess, OperationalProjection) bool, error) {
+					_, check, err := f.expiryCheck()(view)
+					other := operationalTestClaim(t, f, 214)
+					match, _ := MatchOperationalOriginal(other.claim, other.plan, operationalFixturePayload(t, other, f.keys, f.root))
+					return match, check, err
+				}
+			}, []int{0, 1}},
+			{"the verifier fails", func(f *operationalStoreFixture) OperationalTerminalVerifier {
+				return wrap(f, func(OperationalProjection) bool { return true }, errClaimStoreUnavailable)
+			}, []int{0, 1}},
+			{"no check", func(f *operationalStoreFixture) OperationalTerminalVerifier {
+				return func(view *OperationalOriginalView) (OperationalOriginalMatch, func(*OperationalAccess, OperationalProjection) bool, error) {
+					match, _, err := f.expiryCheck()(view)
+					return match, nil, err
+				}
+			}, []int{0, 1}},
 		} {
-			count, check := f.c.ExpireOperational(ctx, future, 8, f.keys, verify)
-			if count != 0 || check.Disposition() != OperationalRefused || check.Reason() != OperationalIntegrity {
-				t.Fatalf("%s: count=%d disposition=%d reason=%d", name, count, check.Disposition(), check.Reason())
-			}
-			unchanged(t, f, bases, before)
+			t.Run(tc.name, func(t *testing.T) {
+				f, bases := setup(t)
+				before := snapshot(f, bases)
+				count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, tc.verify(f))
+				if count != len(bases)-len(tc.skipped) || check.Disposition() != OperationalApplied {
+					t.Fatalf("count=%d disposition=%d reason=%d", count, check.Disposition(), check.Reason())
+				}
+				skippedOnly(t, f, bases, before, skips, tc.skipped...)
+			})
 		}
 		// The check runs only for claims that hold evidence: the marked claim
 		// with neither is expired without one.
+		f, bases := setup(t)
 		calls = 0
-		if count, check := f.c.ExpireOperational(ctx, future, 8, f.keys, wrap(func(OperationalProjection) bool { return true }, nil)); count != 3 ||
-			check.Disposition() != OperationalApplied || calls != 2 {
-			t.Fatalf("verified expiry: count=%d disposition=%d checks=%d", count, check.Disposition(), calls)
+		count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, wrap(f, func(OperationalProjection) bool { return true }, nil))
+		if count != 3 || check.Disposition() != OperationalApplied || calls != 2 || skips.Total() != 0 {
+			t.Fatalf("verified expiry: count=%d disposition=%d checks=%d skipped=%d", count, check.Disposition(), calls, skips.Total())
 		}
+		skippedOnly(t, f, bases, nil, skips)
 	})
-	for _, forged := range []struct{ name, column string }{{"ForgedReceipt", "receipt_ref"}, {"ForgedRefusalRecord", "provider_observation_ref"}} {
+	for _, forged := range []struct {
+		name, column string
+		target       int
+	}{{"ForgedReceipt", "receipt_ref", 0}, {"ForgedRefusalRecord", "provider_observation_ref", 1}} {
 		t.Run(forged.name, func(t *testing.T) {
 			f, bases := setup(t)
-			target := bases[0]
-			if forged.column == "provider_observation_ref" {
-				target = bases[1]
-			}
-			forgeStoreClaimColumn(t, f.c.base.store.db, f.row(target)["claim_rowid"].(int64), forged.column)
+			forgeStoreClaimColumn(t, f.c.base.store.db, f.row(bases[forged.target])["claim_rowid"].(int64), forged.column)
 			before := snapshot(f, bases)
-			count, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
-			if count != 0 || check.Disposition() != OperationalRefused || check.Reason() != OperationalIntegrity {
-				t.Fatalf("expiry with forged evidence: count=%d disposition=%d reason=%d", count, check.Disposition(), check.Reason())
+			for call := 1; call <= 2; call++ {
+				count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
+				want, disposition := 2, OperationalApplied
+				if call == 2 {
+					want, disposition = 0, OperationalNoChange
+				}
+				if count != want || check.Disposition() != disposition {
+					t.Fatalf("call %d with forged evidence: count=%d disposition=%d reason=%d", call, count, check.Disposition(), check.Reason())
+				}
+				skippedOnly(t, f, bases, before, skips, forged.target)
 			}
-			unchanged(t, f, bases, before)
 		})
 	}
+	t.Run("FailingClaimNeverStallsExpiry", func(t *testing.T) {
+		// The oldest claim holds a forged refusal record and heads every
+		// batch. Batches of one still reach every claim behind it, one per
+		// call, and the forged claim is never expired.
+		f, bases := setup(t, 1, 2, 0)
+		forgeStoreClaimColumn(t, f.c.base.store.db, f.row(bases[1])["claim_rowid"].(int64), "provider_observation_ref")
+		before := snapshot(f, bases)
+		for call, want := range []struct {
+			count       int
+			disposition OperationalDisposition
+			expired     int
+		}{{1, OperationalApplied, 2}, {1, OperationalApplied, 0}, {0, OperationalNoChange, -1}, {0, OperationalNoChange, -1}} {
+			count, skips, check := f.c.ExpireOperational(ctx, future, 1, f.keys, f.expiryCheck())
+			claims := skips.Claims()
+			if count != want.count || check.Disposition() != want.disposition || len(claims) != 1 ||
+				claims[0].Rowid() != f.row(bases[1])["claim_rowid"].(int64) || skips.Unverifiable() != 0 {
+				t.Fatalf("call %d: count=%d disposition=%d skipped=%d", call+1, count, check.Disposition(), len(claims))
+			}
+			// The report is a copy: changing it changes nothing it reports.
+			claims[0] = OperationalSkippedClaim{}
+			if skips.Claims()[0].Rowid() != f.row(bases[1])["claim_rowid"].(int64) {
+				t.Fatalf("call %d: the skipped claims share their slice", call+1)
+			}
+			if want.expired >= 0 && f.row(bases[want.expired])["retention_state"] != int64(3) {
+				t.Fatalf("call %d did not expire claim %d", call+1, want.expired)
+			}
+			if !reflect.DeepEqual(f.row(bases[1]), before[1]) {
+				t.Fatalf("call %d changed the forged claim", call+1)
+			}
+		}
+	})
+	t.Run("LimitHoldsPastASkippedClaim", func(t *testing.T) {
+		// The scan pages past a skipped claim but never selects more than the
+		// limit: with the forged claim oldest and three claims behind it, a
+		// batch of two expires the next two by age and leaves the youngest.
+		f, bases := setup(t, 1, 2, 0)
+		youngest := operationalTestClaim(t, f, 214)
+		if f.establish(youngest) != OperationalApplied {
+			t.Fatal("establish")
+		}
+		f.driveOperational(youngest, 5, "")
+		forgeStoreClaimColumn(t, f.c.base.store.db, f.row(bases[1])["claim_rowid"].(int64), "provider_observation_ref")
+		before := f.row(bases[1])
+		youngBefore := f.row(youngest)
+		count, skips, check := f.c.ExpireOperational(ctx, future, 2, f.keys, f.expiryCheck())
+		if count != 2 || check.Disposition() != OperationalApplied || len(skips.Claims()) != 1 ||
+			f.row(bases[2])["retention_state"] != int64(3) || f.row(bases[0])["retention_state"] != int64(3) ||
+			!reflect.DeepEqual(f.row(youngest), youngBefore) || !reflect.DeepEqual(f.row(bases[1]), before) {
+			t.Fatalf("count=%d disposition=%d skipped=%d", count, check.Disposition(), len(skips.Claims()))
+		}
+	})
+	t.Run("CancelDuringTheCheckSkipsNothing", func(t *testing.T) {
+		// A call canceled while it checks a claim's evidence refuses and
+		// reports no skipped claim: an interrupted check is not evidence that
+		// fails, so the operator is not told it does not verify.
+		f, bases := setup(t, 0, 1, 2)
+		before := snapshot(f, bases)
+		canceled, cancel := context.WithCancel(ctx)
+		defer cancel()
+		verify := f.expiryCheck()
+		count, skips, check := f.c.ExpireOperational(canceled, future, 8, f.keys,
+			func(view *OperationalOriginalView) (OperationalOriginalMatch, func(*OperationalAccess, OperationalProjection) bool, error) {
+				cancel()
+				return verify(view)
+			})
+		if count != 0 || check.Disposition() != OperationalRefused || check.Reason() != OperationalCanceled || skips.Total() != 0 {
+			t.Fatalf("count=%d disposition=%d reason=%d skips=%+v", count, check.Disposition(), check.Reason(), skips)
+		}
+		unchanged(t, f, bases, before)
+	})
+	t.Run("UnreadableClaimIsReportedAndTheStoreFailsClosed", func(t *testing.T) {
+		// A claim whose row cannot be read (its run reference has the wrong
+		// length, written past the table's CHECK) is skipped and reported by
+		// its row, never refused on by the scan. The row also fails the
+		// store's own check, so the turn writes nothing: the store fails
+		// closed for every write until the row is repaired.
+		f, bases := setup(t, 2, 0, 1)
+		before := snapshot(f, bases)
+		rowid := f.row(bases[2])["claim_rowid"].(int64)
+		forgeStoreClaimValue(t, f.c.base.store.db, rowid, "run_ref", bytes.Repeat([]byte{0x5a}, 32), true)
+		if _, err := f.c.base.store.loadClaim(ctx, loadClaimQuery{claim: bases[2].claim}); !errors.Is(err, errClaimStoreCorrupt) {
+			t.Fatalf("control: the forged claim reads: %v", err)
+		}
+		forged := f.row(bases[2])
+		count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
+		claims := skips.Claims()
+		if count != 0 || check.Disposition() != OperationalRefused || check.Reason() != OperationalUnavailable ||
+			len(claims) != 1 || claims[0].Rowid() != rowid || claims[0].Run() != "" || skips.Unverifiable() != 0 || skips.Total() != 1 {
+			t.Fatalf("count=%d disposition=%d reason=%d skipped=%+v", count, check.Disposition(), check.Reason(), claims)
+		}
+		for i := 0; i < 2; i++ {
+			if got := f.row(bases[i]); !reflect.DeepEqual(got, before[i]) {
+				t.Fatalf("claim %d changed: %v", i, got)
+			}
+		}
+		if got := f.row(bases[2]); !reflect.DeepEqual(got, forged) {
+			t.Fatalf("forged claim changed: %v", got)
+		}
+	})
+	t.Run("KeysItCannotUse", func(t *testing.T) {
+		// Claims holding evidence under keys the call cannot use (a revoked
+		// binding or envelope key, or another key pair) are counted and never
+		// expired; the marked claim, which holds no evidence, still expires.
+		// Retired keys are still usable.
+		for _, mode := range []string{"RevokedBindingKey", "RevokedEnvelopeKey", "OtherKeyPair", "RetiredKeys"} {
+			t.Run(mode, func(t *testing.T) {
+				f, bases := setup(t)
+				before := snapshot(f, bases)
+				keys := f.keys
+				switch mode {
+				case "RevokedBindingKey":
+					if err := f.c.base.store.transitionReplayKeyState(ctx, f.keys.bindingID, replayKeyStateRevoked); err != nil {
+						t.Fatal(err)
+					}
+				case "RevokedEnvelopeKey":
+					if err := f.c.base.store.transitionReplayKeyState(ctx, f.keys.envelopeID, replayKeyStateRevoked); err != nil {
+						t.Fatal(err)
+					}
+				case "OtherKeyPair":
+					keys = fixtureReplayKeys(t, 232)
+					for _, k := range []struct {
+						id      string
+						purpose int
+						fp      [32]byte
+					}{{keys.bindingID, 1, keys.bindingFP}, {keys.envelopeID, 2, keys.envelopeFP}} {
+						if _, err := f.c.base.store.db.Exec("INSERT INTO reliable_submit_key_registry VALUES (?,?,?,1)", k.id, k.purpose, k.fp[:]); err != nil {
+							t.Fatal(err)
+						}
+					}
+				case "RetiredKeys":
+					for _, id := range []string{f.keys.bindingID, f.keys.envelopeID} {
+						if err := f.c.base.store.transitionReplayKeyState(ctx, id, replayKeyStateRetired); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				count, skips, check := f.c.ExpireOperational(ctx, future, 8, keys, f.expiryCheck())
+				if mode == "RetiredKeys" {
+					if count != 3 || check.Disposition() != OperationalApplied || skips.Total() != 0 {
+						t.Fatalf("count=%d disposition=%d skipped=%d", count, check.Disposition(), skips.Total())
+					}
+					return
+				}
+				if count != 1 || check.Disposition() != OperationalApplied || len(skips.Claims()) != 0 || skips.Unverifiable() != 2 ||
+					skips.Total() != 2 || f.row(bases[2])["retention_state"] != int64(3) {
+					t.Fatalf("count=%d disposition=%d skipped=%d unverifiable=%d", count, check.Disposition(), len(skips.Claims()), skips.Unverifiable())
+				}
+				for i := range bases[:2] {
+					if !reflect.DeepEqual(f.row(bases[i]), before[i]) {
+						t.Fatalf("claim %d under keys expiry cannot use changed", i)
+					}
+				}
+				if n := f.count("SELECT count(*) FROM reliable_submit_custody_disposal"); n != 1 {
+					t.Fatalf("%d custody files queued", n)
+				}
+				if count, skips, check := f.c.ExpireOperational(ctx, future, 8, keys, f.expiryCheck()); count != 0 ||
+					check.Disposition() != OperationalNoChange || skips.Unverifiable() != 2 {
+					t.Fatalf("second call: count=%d disposition=%d unverifiable=%d", count, check.Disposition(), skips.Unverifiable())
+				}
+			})
+		}
+	})
+	t.Run("KeyRevokedDuringTheCheck", func(t *testing.T) {
+		// The binding key is revoked while the receipt is checked. The
+		// receipt verified before that and expires; the refusal record,
+		// checked after, is refused as a resend would refuse it.
+		f, bases := setup(t)
+		before := snapshot(f, bases)
+		revoked := false
+		verify := func(view *OperationalOriginalView) (OperationalOriginalMatch, func(*OperationalAccess, OperationalProjection) bool, error) {
+			match, check, err := f.expiryCheck()(view)
+			return match, func(a *OperationalAccess, p OperationalProjection) bool {
+				ok := check(a, p)
+				if !revoked {
+					revoked = true
+					if err := f.c.base.store.transitionReplayKeyState(ctx, f.keys.bindingID, replayKeyStateRevoked); err != nil {
+						t.Error(err)
+					}
+				}
+				return ok
+			}, err
+		}
+		count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, verify)
+		if count != 2 || check.Disposition() != OperationalApplied {
+			t.Fatalf("count=%d disposition=%d reason=%d", count, check.Disposition(), check.Reason())
+		}
+		skippedOnly(t, f, bases, before, skips, 1)
+	})
 	t.Run("DisqualifiedStore", func(t *testing.T) {
 		// A store that no longer qualifies is refused before any custody
 		// object is opened for the check.
@@ -605,7 +887,7 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 		if err := os.Chmod(f.path, 0o640); err != nil {
 			t.Fatal(err)
 		}
-		count, check := f.c.ExpireOperational(ctx, future, 8, f.keys, counting)
+		count, _, check := f.c.ExpireOperational(ctx, future, 8, f.keys, counting)
 		if err := os.Chmod(f.path, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -613,7 +895,7 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 			t.Fatalf("expiry of a disqualified store: count=%d disposition=%d reason=%d opened=%d", count, check.Disposition(), check.Reason(), opened)
 		}
 		unchanged(t, f, bases, before)
-		if count, check := f.c.ExpireOperational(ctx, future, 8, f.keys, counting); count != 3 || check.Disposition() != OperationalApplied || opened != 2 {
+		if count, _, check := f.c.ExpireOperational(ctx, future, 8, f.keys, counting); count != 3 || check.Disposition() != OperationalApplied || opened != 2 {
 			t.Fatalf("expiry once the store qualifies again: count=%d disposition=%d opened=%d", count, check.Disposition(), opened)
 		}
 	})
@@ -639,11 +921,11 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 				return check(a, p)
 			}, err
 		}
-		if count, check := f.c.ExpireOperational(ctx, future, 8, f.keys, verify); count != 2 || check.Disposition() != OperationalApplied ||
+		if count, _, check := f.c.ExpireOperational(ctx, future, 8, f.keys, verify); count != 2 || check.Disposition() != OperationalApplied ||
 			f.row(bases[2])["retention_state"] != int64(1) || f.row(bases[2])["phase_tag"] != int64(7) {
 			t.Fatalf("first turn: count=%d disposition=%d", count, check.Disposition())
 		}
-		if count, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck()); count != 1 || check.Disposition() != OperationalApplied ||
+		if count, _, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck()); count != 1 || check.Disposition() != OperationalApplied ||
 			f.row(bases[2])["retention_state"] != int64(3) {
 			t.Fatalf("second turn: count=%d disposition=%d", count, check.Disposition())
 		}
@@ -655,7 +937,32 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 // own text in one transaction), as a corrupted row or a write outside ES would.
 func forgeStoreClaimColumn(t *testing.T, db *sql.DB, rowid int64, column string) {
 	t.Helper()
-	tx, err := db.Begin()
+	forgeStoreClaimValue(t, db, rowid, column, bytes.Repeat([]byte{0x5a}, 32), false)
+}
+
+// forgeStoreClaimValue is forgeStoreClaimColumn with a chosen value. With
+// ignoreChecks the table's CHECK constraints are suspended for the write, as
+// a write by another SQLite client could, so the row breaks a rule that only
+// the reader then enforces.
+func forgeStoreClaimValue(t *testing.T, db *sql.DB, rowid int64, column string, value any, ignoreChecks bool) {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if ignoreChecks {
+		if _, err := conn.ExecContext(ctx, `PRAGMA ignore_check_constraints=ON`); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if _, err := conn.ExecContext(ctx, `PRAGMA ignore_check_constraints=OFF`); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -680,7 +987,7 @@ func forgeStoreClaimColumn(t *testing.T, db *sql.DB, rowid int64, column string)
 			t.Fatal(err)
 		}
 	}
-	if result, err := tx.Exec(`UPDATE reliable_submit_claims SET `+column+`=? WHERE claim_rowid=?`, bytes.Repeat([]byte{0x5a}, 32), rowid); err != nil {
+	if result, err := tx.Exec(`UPDATE reliable_submit_claims SET `+column+`=? WHERE claim_rowid=?`, value, rowid); err != nil {
 		t.Fatal(err)
 	} else if n, err := result.RowsAffected(); err != nil || n != 1 {
 		t.Fatalf("control: forged rows %d %v", n, err)
@@ -762,43 +1069,45 @@ func TestOperationalExpiryCutoffLimitAndOrder(t *testing.T) {
 		"zero cutoff": {time.Unix(0, 0), 1}, "zero limit": {future, 0}, "negative limit": {future, -1},
 		"limit above the batch": {future, maxOperationalExpiryBatch + 1},
 	} {
-		if count, check := f.c.ExpireOperational(ctx, args.cutoff, args.limit, f.keys, f.expiryCheck()); count != 0 || check.Disposition() != OperationalRefused ||
+		if count, _, check := f.c.ExpireOperational(ctx, args.cutoff, args.limit, f.keys, f.expiryCheck()); count != 0 || check.Disposition() != OperationalRefused ||
 			check.Reason() != OperationalIntegrity || !reflect.DeepEqual(expired(), []bool{false, false, false}) {
 			t.Fatalf("%s: count=%d disposition=%d reason=%d", name, count, check.Disposition(), check.Reason())
 		}
 	}
-	for name, call := range map[string]func() (int, OperationalCheck){
-		"no keys": func() (int, OperationalCheck) {
+	for name, call := range map[string]func() (int, OperationalExpirySkips, OperationalCheck){
+		"no keys": func() (int, OperationalExpirySkips, OperationalCheck) {
 			return f.c.ExpireOperational(ctx, future, 8, PrivateReplayKeys{}, f.expiryCheck())
 		},
-		"no verifier": func() (int, OperationalCheck) { return f.c.ExpireOperational(ctx, future, 8, f.keys, nil) },
+		"no verifier": func() (int, OperationalExpirySkips, OperationalCheck) {
+			return f.c.ExpireOperational(ctx, future, 8, f.keys, nil)
+		},
 	} {
-		if count, check := call(); count != 0 || check.Disposition() != OperationalRefused ||
+		if count, _, check := call(); count != 0 || check.Disposition() != OperationalRefused ||
 			check.Reason() != OperationalIntegrity || !reflect.DeepEqual(expired(), []bool{false, false, false}) {
 			t.Fatalf("%s: count=%d disposition=%d reason=%d", name, count, check.Disposition(), check.Reason())
 		}
 	}
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	if count, check := f.c.ExpireOperational(canceled, future, 8, f.keys, f.expiryCheck()); count != 0 || check.Disposition() != OperationalRefused ||
+	if count, _, check := f.c.ExpireOperational(canceled, future, 8, f.keys, f.expiryCheck()); count != 0 || check.Disposition() != OperationalRefused ||
 		check.Reason() != OperationalCanceled {
 		t.Fatalf("canceled expiry: count=%d disposition=%d reason=%d", count, check.Disposition(), check.Reason())
 	}
-	if count, check := f.c.ExpireOperational(ctx, time.Unix(0, times[0]), 8, f.keys, f.expiryCheck()); count != 0 || check.Disposition() != OperationalNoChange {
+	if count, _, check := f.c.ExpireOperational(ctx, time.Unix(0, times[0]), 8, f.keys, f.expiryCheck()); count != 0 || check.Disposition() != OperationalNoChange {
 		t.Fatalf("a cutoff equal to the oldest write: count=%d disposition=%d", count, check.Disposition())
 	}
-	if count, check := f.c.ExpireOperational(ctx, future, 1, f.keys, f.expiryCheck()); count != 1 || check.Disposition() != OperationalApplied ||
+	if count, _, check := f.c.ExpireOperational(ctx, future, 1, f.keys, f.expiryCheck()); count != 1 || check.Disposition() != OperationalApplied ||
 		!reflect.DeepEqual(expired(), []bool{true, false, false}) {
 		t.Fatalf("limit 1: count=%d disposition=%d expired=%v", count, check.Disposition(), expired())
 	}
-	if count, check := f.c.ExpireOperational(ctx, time.Unix(0, times[2]), 8, f.keys, f.expiryCheck()); count != 1 || check.Disposition() != OperationalApplied ||
+	if count, _, check := f.c.ExpireOperational(ctx, time.Unix(0, times[2]), 8, f.keys, f.expiryCheck()); count != 1 || check.Disposition() != OperationalApplied ||
 		!reflect.DeepEqual(expired(), []bool{true, true, false}) {
 		t.Fatalf("cutoff before the newest: count=%d disposition=%d expired=%v", count, check.Disposition(), expired())
 	}
 	if err := f.c.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if count, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck()); count != 0 || check.Disposition() != OperationalRefused ||
+	if count, _, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck()); count != 0 || check.Disposition() != OperationalRefused ||
 		check.Reason() != OperationalClosed {
 		t.Fatalf("closed custody: count=%d disposition=%d reason=%d", count, check.Disposition(), check.Reason())
 	}
@@ -824,7 +1133,7 @@ func TestOperationalExpiryCommitFault(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			count, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck())
+			count, _, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck())
 			queued := f.count("SELECT count(*) FROM reliable_submit_custody_disposal")
 			states := f.count("SELECT count(*) FROM reliable_submit_claims WHERE codec_version=5 AND retention_state=3")
 			if lost {
@@ -955,7 +1264,7 @@ func TestOperationalRetentionGuardsByRawSQL(t *testing.T) {
 	f.driveOperational(marked, 5, "")
 	f.driveOperational(accepted, 5, "accept")
 	f.driveOperational(staged, 4, "")
-	if count, check := f.c.ExpireOperational(ctx, time.Unix(0, f.row(expired)["updated_at_unix_ns"].(int64)+1), 8, f.keys, f.expiryCheck()); count != 1 ||
+	if count, _, check := f.c.ExpireOperational(ctx, time.Unix(0, f.row(expired)["updated_at_unix_ns"].(int64)+1), 8, f.keys, f.expiryCheck()); count != 1 ||
 		check.Disposition() != OperationalApplied || f.row(expired)["retention_state"] != int64(3) {
 		t.Fatalf("expire the fixture row: count=%d disposition=%d", count, check.Disposition())
 	}
@@ -1259,7 +1568,7 @@ trust_sequence, trust_digest FROM reliable_submit_operational_admission`).Scan(p
 			t.Fatalf("claim %d borrow after migration", i)
 		}
 	}
-	if count, check := c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck()); count != 4 || check.Disposition() != OperationalApplied {
+	if count, _, check := c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck()); count != 4 || check.Disposition() != OperationalApplied {
 		t.Fatalf("expiry after migration: count=%d disposition=%d", count, check.Disposition())
 	}
 	entries, err := os.ReadDir(filepath.Join(f.root, "objects", "v1"))

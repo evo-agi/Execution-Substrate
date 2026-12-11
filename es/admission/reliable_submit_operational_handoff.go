@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"log"
 	"sync"
 	"time"
 
@@ -332,11 +333,14 @@ func (d *operationalDomain) operationalRefusalVerifies(a *reliablesubmit.Operati
 // domain last written before cutoff (reliablesubmit ExpireOperational). The
 // receipt or refusal record of each candidate is verified first, against the
 // job its stored original projects, as a delivery verifies it before
-// answering; a claim whose evidence does not verify is not expired and keeps
-// answering an integrity failure. Nothing calls it yet: running expiry is the
+// answering. A claim that does not verify is skipped: it is never expired,
+// keeps answering an integrity failure, and the claims behind it still
+// expire. Each skipped claim is logged on its own line, and a call that
+// skips any claim logs their number, so the operator sees it. Nothing calls
+// it yet: running expiry, with the health signal for skipped claims, is the
 // second part of the retention change.
-func (d *operationalDomain) expireOperational(ctx context.Context, cutoff time.Time, limit int) (int, reliablesubmit.OperationalCheck) {
-	return d.custody.ExpireOperational(ctx, cutoff, limit, d.keys.storage,
+func (d *operationalDomain) expireOperational(ctx context.Context, cutoff time.Time, limit int) (int, reliablesubmit.OperationalExpirySkips, reliablesubmit.OperationalCheck) {
+	expired, skips, check := d.custody.ExpireOperational(ctx, cutoff, limit, d.keys.storage,
 		func(view *reliablesubmit.OperationalOriginalView) (reliablesubmit.OperationalOriginalMatch,
 			func(*reliablesubmit.OperationalAccess, reliablesubmit.OperationalProjection) bool, error) {
 			original, match, err := d.verifyStoredOperationalOriginal(view)
@@ -355,6 +359,15 @@ func (d *operationalDomain) expireOperational(ctx context.Context, cutoff time.T
 				}
 			}, nil
 		})
+	for _, skipped := range skips.Claims() {
+		log.Printf("es reliable submit expiry skipped claim_rowid=%d run_id=%s: its record does not verify; the claim stays active",
+			skipped.Rowid(), skipped.Run())
+	}
+	if total := skips.Total(); total > 0 {
+		log.Printf("es reliable submit expiry left %d claims active that it cannot verify (%d under keys it cannot use)",
+			total, skips.Unverifiable())
+	}
+	return expired, skips, check
 }
 
 func operationalReadProjection(p reliablesubmit.OperationalProjection) operationalHandoffResult {
