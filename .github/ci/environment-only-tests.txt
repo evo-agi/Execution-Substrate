@@ -14,15 +14,18 @@
 #
 # An entry applies only to the package it names. An entry for a whole test
 # stands for that test with all of its subtests. An entry for a subtest
-# stands for that subtest alone. The step "Test" skips the entries and runs
-# everything else. Tests run unchanged everywhere else.
+# stands for that subtest alone. The units of the gate's mode gate skip the
+# entries and run everything else. Tests run unchanged everywhere else. In
+# CI the shard jobs of go.yml run the units in their step "Test", and
+# gate-shards.txt says which shard runs which unit.
 #
-# Every entry must still fail on the runner. The step "Listed tests still
-# fail" judges every entry twice, in a run of its whole package with nothing
-# skipped and in a go test of its own, and fails the run when an entry
-# passes, skips itself or does not run in one of the two. So an entry cannot
-# outlive its reason: a change that makes a listed test pass on the runner,
-# by porting it or otherwise, has to delete its line in the same change.
+# Every entry must still fail on the runner. The units of the mode
+# still-failing judge every entry twice, in a run of its whole package with
+# nothing skipped and in a go test of its own, and fail the run when an
+# entry passes, skips itself or does not run in one of the two. So an entry
+# cannot outlive its reason: a change that makes a listed test pass on the
+# runner, by porting it or otherwise, has to delete its line in the same
+# change.
 #
 # Only a failure that the testing package reports counts: t.Fatal, t.Error
 # or a panic. A test that ends the process without reporting, for example
@@ -43,16 +46,16 @@
 #   - A subtest that has subtests of its own, or a neighbour whose name
 #     starts with its name and a "/". go test reads a test path as the start
 #     of a path, so the skip for TestA/x also covers every test whose path
-#     starts with "TestA/x/". Both steps check this.
+#     starts with "TestA/x/". The units of both modes check this.
 #
-#     The step "Test" runs a package that has an entry for a subtest a
-#     second time and has go test write down every test that it skips
-#     there. The step fails unless those tests are exactly the entries of
-#     the package. So it names a neighbour that an entry takes with it,
-#     also one that the test starts only when the listed subtest did not
-#     fail, and it names an entry that skipped nothing.
+#     The observed run (the unit observed:P) runs a package that has an
+#     entry for a subtest a second time and has go test write down every
+#     test that it skips there. It fails unless those tests are exactly the
+#     entries of the package. So it names a neighbour that an entry takes
+#     with it, also one that the test starts only when the listed subtest
+#     did not fail, and it names an entry that skipped nothing.
 #
-#     The step "Listed tests still fail" fails the run when the run of an
+#     The units of the mode still-failing fail the run when the run of an
 #     entry starts another test under the path of that entry. Where that
 #     test is a subtest of the listed one and it is what fails, the entry
 #     can name it instead.
@@ -121,21 +124,21 @@ execution-substrate/es/admission/internal/reliablesubmit TestOperationalHandoffS
 
 # Tests that skip themselves on the runner.
 #
-# A test that calls t.Skip takes itself out of the gate. The step "Test"
-# fails the run unless the tests that skipped themselves are exactly the
+# A test that calls t.Skip takes itself out of the gate. The units of the mode
+# gate fail the run unless the tests that skipped themselves are exactly the
 # tests named below, each in the package of its line. So a test that skips
 # itself on the runner needs a line here with its reason, in the change that
-# adds the skip. And a line cannot outlive its reason: when the test passes
-# on the runner, fails there or no longer exists, its line has to go in the
-# same change. The log of the step names every test that skipped itself,
-# with what the test wrote.
+# adds the skip. And a line cannot outlive its reason: when the test passes on
+# the runner, fails there or no longer exists, its line has to go in the same
+# change. The log of the unit names every test that skipped itself, with what
+# the test wrote.
 #
 # A line stands for exactly the test or subtest it names. A subtest that
 # skips itself needs a line of its own, and the name rules for subtests
 # above hold for it. A line must not name an entry, lie inside one or hold
 # one: what lies inside an entry does not run in the gate.
 #
-# These tests do not run in the step "Test". The way to shorten this part of
+# These tests do not run in the gate. The way to shorten this part of
 # the list is to give the runner what a test needs, or to port the test.
 #
 # The lines of the package execution-substrate/scripts are different. The

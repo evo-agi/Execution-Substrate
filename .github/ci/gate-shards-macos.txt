@@ -1,0 +1,13 @@
+# The shards of the test gate in the workflow go-macos.yml, as
+# gate-shards.txt describes for go.yml. The job "test on macOS" checks that
+# together they ran every unit exactly once and that every unit passed.
+#
+# The minutes are medians of 12 runs on trunk_dev and pull requests,
+# 2026-12-08 to 2026-12-10, before the gate ran in shards.
+#
+# scripts gate run 18.0, the packages under scripts/internal 0.1
+scripts-gate gate:execution-substrate/scripts others
+# scripts observed run 16.6, its 26 entries alone 3.8
+scripts-observed observed:execution-substrate/scripts still-failing-alone:execution-substrate/scripts
+# scripts run of the whole package 19.4
+rest *
