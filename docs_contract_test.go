@@ -334,7 +334,7 @@ func TestResolvedExecutionPlanExtractionDocsContract(t *testing.T) {
 		"no public reliable-submit runtime wiring",
 		"no public replay DTO or recovery route",
 		"no public reliable response field names",
-		"no Nomad registration retry decision",
+		"no Nomad registration retry implemented; section 18 selects when a new dispatch is allowed",
 		"no Coordinator schema",
 	)
 	assertContainsAll(t, "resolved-plan persistence boundary", persistence,
@@ -1698,7 +1698,7 @@ func TestSubmitIdempotencyCorrelationAndRecoveryDocsContract(t *testing.T) {
 	safeProjection := compactDocSection(t, targetRaw, "## 14. Safe Projection And Privacy", "## 15. Explicit Non-Claims")
 	nonClaims := compactDocSection(t, targetRaw, "## 15. Explicit Non-Claims", "## 16. Required-Before-Implementation Gates")
 	gates := compactDocSection(t, targetRaw, "## 16. Required-Before-Implementation Gates", "## 17. Open Seams")
-	openSeams := compactDocSection(t, targetRaw, "## 17. Open Seams", "")
+	openSeams := compactDocSection(t, targetRaw, "## 17. Open Seams", "## 18. Selected Public Wiring")
 
 	assertContainsAll(t, "submit recovery target document status", statusPurpose,
 		"TARGET-ONLY: public/operational submit idempotency, correlation, and recovery in this document remain target direction.",
@@ -1980,7 +1980,7 @@ func TestSubmitIdempotencyCorrelationAndRecoveryDocsContract(t *testing.T) {
 		"not proof that no execution existed",
 		"does not silently permit reuse",
 		"unauthorized: deny without disclosing whether the correlation exists",
-		"Exact public vocabulary and HTTP/public outcome mapping remain open",
+		"Section 18 selects the public outcome and error vocabulary and the HTTP/public outcome mapping",
 	)
 	assertContainsAll(t, "submit recovery replay auth", replayAuth,
 		"Idempotency does not authorize execution",
@@ -1996,7 +1996,7 @@ func TestSubmitIdempotencyCorrelationAndRecoveryDocsContract(t *testing.T) {
 		"Deletion or expiry cannot be represented as proof that no prior execution existed",
 		"Automatic key reuse after expiry is not allowed by inference",
 		"A new semantic attempt uses a new key",
-		"Exact TTL, tombstone, garbage-collection, and archival behavior remain open",
+		"Section 18 selects the retention rule, tombstones and garbage collection of custody objects for the keyed path; the default retention window, how the caps are set, and archival remain open",
 		"bounded and non-lifecycle",
 	)
 	assertContainsAll(t, "submit recovery compatibility", compatibility,
@@ -2064,8 +2064,8 @@ func TestSubmitIdempotencyCorrelationAndRecoveryDocsContract(t *testing.T) {
 		"no public or runtime persistence integration",
 		"no global state-path configuration or service-startup database construction",
 		"no public or runtime schema, migration, backup, restore, or storage migration tooling exposed to operators",
-		"no exact HTTP code selected",
-		"no error string selected",
+		"no exact HTTP code implemented; section 18 selects them",
+		"no error string implemented; section 18 selects the codes",
 		"no public persistent receipt-store implementation",
 		"no public reliable response field names",
 		"no final `run_id` generation strategy",
@@ -2073,7 +2073,7 @@ func TestSubmitIdempotencyCorrelationAndRecoveryDocsContract(t *testing.T) {
 		"no recovery query selected",
 		"no supplemental header selected",
 		"no reliable prepare selected",
-		"no Nomad registration retry decision",
+		"no Nomad registration retry implemented; section 18 selects when a new dispatch is allowed",
 		"no Nomad behavior implemented",
 		"no broad lifecycle store",
 		"no scheduler",
@@ -2109,18 +2109,21 @@ func TestSubmitIdempotencyCorrelationAndRecoveryDocsContract(t *testing.T) {
 		"implementation provenance and independent audit",
 	)
 	assertContainsAll(t, "submit recovery open seams", openSeams,
-		"exact public producer response schema identifier and final declaration",
-		"recovery field names",
-		"replay-only versus query route",
-		"exact public outcome and error vocabulary",
-		"exact reliable-submit state-path config key",
-		"TTL, tombstone, and garbage collection",
+		"Section 18 closes the seams it selects: the public response schema identifier and declaration rollout, recovery fields (resend only), replay-only versus query route (replay only), the public outcome and error vocabulary, the state-path config key, TTL, tombstone and garbage collection (except the default retention window and how the caps are set, below), and the Nomad reconciliation mechanism",
 		"plan snapshot versus immutable references",
-		"Nomad reconciliation mechanism",
 		"deterministic versus random assigned `run_id`",
 		"bootstrap exception",
 		"caller namespace refinement beyond authenticated identity",
 		"later Coordinator consumer mapping",
+	)
+	assertContainsNone(t, "submit recovery open seams closed by section 18", openSeams,
+		"- exact public producer response schema identifier",
+		"- recovery field names;",
+		"- replay-only versus query route;",
+		"- exact public outcome and error vocabulary;",
+		"- exact reliable-submit state-path config key;",
+		"- TTL, tombstone, and garbage collection;",
+		"- Nomad reconciliation mechanism;",
 	)
 	custody := standingRuleSection(t, standingAdmissionRulesPath, pairedRootCustodyHeading)
 	admissionRules := compactText(mustRead(t, standingAdmissionRulesPath))
@@ -2655,7 +2658,7 @@ func TestReliableSubmitPublicOptInAndVersioningDocsContract(t *testing.T) {
 	compatibility := compactDocSection(t, targetRaw, "## 13. Compatibility And Opt-In Treatment", "## 14. Safe Projection And Privacy")
 	nonClaims := compactDocSection(t, targetRaw, "## 15. Explicit Non-Claims", "## 16. Required-Before-Implementation Gates")
 	gates := compactDocSection(t, targetRaw, "## 16. Required-Before-Implementation Gates", "## 17. Open Seams")
-	openSeams := compactDocSection(t, targetRaw, "## 17. Open Seams", "")
+	openSeams := compactDocSection(t, targetRaw, "## 17. Open Seams", "## 18. Selected Public Wiring")
 
 	contractsRaw := mustRead(t, ".docs/execution_lifecycle/contracts.md")
 	producerTarget := compactDocSection(t, contractsRaw, "### Target reliable-submit producer sub-contract selection", "### Error contract")
@@ -2785,7 +2788,9 @@ func TestReliableSubmitPublicOptInAndVersioningDocsContract(t *testing.T) {
 		"submit-specific reliable request family distinct from `PrepareRequest`",
 		"execution-substrate.reliable-submit-request/v1",
 		"execution-substrate.reliable-submit/v1",
-		"public receipt vocabulary",
+		"Section 18 of [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md) selects the public outcome and error vocabulary and the recovery mode (resend, no query route); the rest of the 202 answer, including the receipt's fields, stays open there (section 17); none of them is implemented yet.",
+	)
+	assertContainsNone(t, "reliable submit admission reopened seam stale open wording", admissionSeams,
 		"error vocabulary and recovery route remain open",
 	)
 	assertContainsAll(t, "reliable submit implementation absence", implementationAbsence,
@@ -2831,14 +2836,17 @@ func TestReliableSubmitPublicOptInAndVersioningDocsContract(t *testing.T) {
 		"forbid silent downgrade",
 	)
 	assertContainsAll(t, "reliable submit open decisions", openSeams,
-		"exact public producer response schema identifier and final declaration",
-		"recovery field names",
-		"replay-only versus query route",
-		"exact public outcome and error vocabulary",
-		"exact reliable-submit state-path config key",
-		"TTL, tombstone, and garbage collection",
-		"Nomad reconciliation mechanism",
+		"Section 18 closes the seams it selects: the public response schema identifier and declaration rollout, recovery fields (resend only), replay-only versus query route (replay only), the public outcome and error vocabulary, the state-path config key, TTL, tombstone and garbage collection (except the default retention window and how the caps are set, below), and the Nomad reconciliation mechanism",
 		"deterministic versus random assigned `run_id`",
+	)
+	assertContainsNone(t, "reliable submit open decisions closed by section 18", openSeams,
+		"- exact public producer response schema identifier",
+		"- recovery field names;",
+		"- replay-only versus query route;",
+		"- exact public outcome and error vocabulary;",
+		"- exact reliable-submit state-path config key;",
+		"- TTL, tombstone, and garbage collection;",
+		"- Nomad reconciliation mechanism;",
 	)
 	assertContainsAll(t, "reliable submit non-claims", nonClaims,
 		"no reliable submit runtime integration implemented",
@@ -3036,7 +3044,7 @@ func TestReliableSubmitContractAdapterFoundationDocsAndSourceContract(t *testing
 		"no receipt",
 		"no accepted-reference availability",
 		"no public-transport decision",
-		"HTTP/public outcome mapping remain open",
+		"Section 18 selects the public outcome and error vocabulary and the HTTP/public outcome mapping",
 	)
 
 	reliableInvariant := compactDocSection(t, targetRaw, "## 5. Reliable Keyed-Submit Invariant", "## run_id Phase And Disclosure Invariants")
@@ -3797,7 +3805,8 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"Automatic key reuse after expiry is not allowed by inference",
 		"historical assignment truth",
 		"tombstone",
-		"Exact TTL, garbage collection, archival behavior, compaction, and operator repair remain open",
+		"section 18 selects the keyed path's retention rule, tombstones and garbage collection of custody objects; the default retention window and how the caps are set stay open there.",
+		"Archival behavior, compaction, and operator repair remain open",
 		"do not retain lifecycle timelines, logs, result contents, cancellation completion, or provider history",
 	)
 	assertContainsAll(t, "reliable-submit persistence ADR security", security,
@@ -3900,13 +3909,13 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"no history-wide replay or mutation-history store",
 		"no public replay DTO or public reliable-submit endpoint",
 		"no PostgreSQL backend implementation",
-		"exact reliable-submit state-path config key",
-		"exact TTL, tombstone, garbage-collection, archival, and repair policy",
+		"the state-path config key `reliable_submit.state_dir`, the retention, tombstone and garbage-collection policy, the public outcome, recovery, HTTP status and error vocabulary, and the reconciliation mechanism",
+		"the rest of the public 202 answer, including the receipt's fields, and how the claim and tombstone caps and the default retention window are set",
+		"exact archival and repair policy",
 		"exact caller namespace source wiring at the authenticated request boundary",
 		"operational replay-envelope/key custody, including production key epoch",
 		"bounded codec-3 synthetic custody in section 15A does not answer those deployment gates",
 		"exact Nomad reconciliation query and evidence rules",
-		"exact public receipt, recovery, HTTP status, and error vocabulary",
 		"exact runtime submit integration tranche",
 		"A future PostgreSQL backend may implement the same private claim-store port and shared conformance suite",
 		"separate contract and audit",

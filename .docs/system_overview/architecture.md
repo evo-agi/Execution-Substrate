@@ -136,6 +136,8 @@ Lifecycle is Nomad-backed after submission.
 
 ES exposes lifecycle and log endpoints, but it does so by deriving state from Nomad job and allocation data. ES does not keep its own lifecycle store, does not run reconciliation loops, and does not create a separate execution-state authority above Nomad.
 
+Selected for the reliable keyed path ([submit and recovery](../execution_lifecycle/submit_idempotency_correlation_and_recovery.md) section 18): one ES-owned, observe-only reconciler that records the registration receipts of ES's own keyed claims. It records no lifecycle state; status, logs and results stay derived from Nomad. Not implemented yet; the previous paragraph describes current behavior.
+
 ### Policy / authorization flow
 
 EGS and CGS occupy different roles today.

@@ -333,6 +333,15 @@ These rules are active today, but they should be treated as scoped slice design 
 
 These absences are part of the current design shape, not missing implementation work.
 
+Selected for the reliable keyed path, not implemented yet
+([submit and recovery](submit_idempotency_correlation_and_recovery.md) section
+18): one ES-owned, observe-only reconciler that records the registration
+receipts of ES's own keyed claims, and a new dispatch of a keyed claim only
+where ES proves that no request byte reached Nomad. Neither is retry or
+reschedule orchestration: ES never sends a registration again after an
+uncertain answer, and status, logs and results stay derived from Nomad. The
+list above describes current behavior until those changes land.
+
 ## 9. Current lifecycle pressure points
 
 **Reopened lifecycle seams under visible pressure**
