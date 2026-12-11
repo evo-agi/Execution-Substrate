@@ -1205,6 +1205,64 @@ Current `publication` metadata shape:
 - `version`
 - `update_revision`
 
+`Bounded slice rule`
+
+- `GET /v2/trust-model?nonce=<nonce>`
+
+The v2 trust model route is a separately versioned surface beside the
+unchanged v1 route. Its `v2` is the version of the trust-model resource. It
+is not the EGS v2 of the Workstream D governance design, and it leaves with
+the v1 route (below). Its response shape:
+
+- `trust_model`
+- `algorithm`
+- `key_id`
+- `signature`
+
+Its signed `trust_model` shape:
+
+- `format`: exactly `execution-substrate.egs-trust-model/v2`
+- `nonce`: the nonce of the request, echoed
+- `runtime_trust`: the same signer and artifact lists as the v1 payload
+- `sequence`: EGS's `publication.update_revision`, from 1 to 2^53-1
+
+### v2 trust model rules
+
+`Bounded slice rule`
+
+- The nonce is 32 random bytes in unpadded base64url, 43 characters, in its
+  one canonical spelling. ES draws a new one for each request. EGS answers 400
+  unless the raw query is exactly `nonce=` and the nonce, compared before
+  anything decodes it: an escaped character, an empty or second parameter
+  and a repeated nonce are refused.
+- EGS authorizes the v2 route exactly as it authorizes
+  `GET /v1/trust-model`, signs with the same key, and builds the answer
+  from the same configuration at each request.
+- The signed bytes are compact JSON with the keys `format`, `nonce`,
+  `runtime_trust` and `sequence` in that order, where `runtime_trust` is
+  byte for byte the v1 payload's canonical bytes. The signature is Ed25519
+  over those bytes, in standard base64.
+- The sequenced trust bytes of a v2 trust model are its signed bytes without
+  the `nonce` key. Two answers of the same lists at the same sequence have
+  equal sequenced trust bytes, whatever nonce they answer.
+- ES refuses a v2 trust model whose format differs, whose nonce is not the
+  one it sent, whose sequence is out of range, whose lists the v1 payload
+  rules refuse, or whose signature does not verify under
+  `verification.trust_model`.
+  Decoding is strict: an unknown field is refused.
+- Only ES's private reliable-submit path reads the v2 route
+  (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`,
+  "Admission content, digest, token and view" and "Freshness"). It keeps the
+  sequence of the trust it admits under as a durable floor and refuses older
+  trust. Ordinary ES startup still reads `GET /v1/trust-model`.
+- The sequence orders publications; it is not trust-contract, schema or API
+  versioning. The operator raises `publication.update_revision` by one with
+  every change of `runtime_trust` (`.docs/system_overview/configuration.md`).
+- Removal condition: the v2 route is part of EGS's current trust
+  publication, signed with the key ES verifies under
+  `verification.trust_model`. It leaves with the v1 route when a versioned
+  Workstream D contract replaces that publication.
+
 ### Current invariants
 
 `Current invariant`
@@ -1229,7 +1287,9 @@ Current `publication` metadata shape:
 - `payload_digest` and `signature` are the authoritative trust signals in the current contract.
 - EGS publication metadata remains outside the signed `runtime_trust` payload.
   `publication.version` and `publication.update_revision` are EGS-owned
-  metadata, not signed runtime-trust facts.
+  metadata, not signed runtime-trust facts. The v2 trust model signs
+  `publication.update_revision` as its `sequence`, beside the lists and
+  outside them; the v1 response keeps it unsigned.
 - `publication.version` and `publication.update_revision` are EGS-owned
   publication metadata. They are not trust-contract, schema, or API
   versioning for the current EGS surface.

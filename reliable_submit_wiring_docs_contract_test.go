@@ -579,7 +579,7 @@ var reliableSubmitReleaseAnswer = []struct {
 		"Only a build of a full git revision without local changes (`vcs=git`, a 40- or 64-character lowercase hexadecimal `vcs.revision`, `vcs.modified=false`) has a release.",
 		"Any other build has none, and its content has no digest: it cannot commission or advance.",
 		"`NewService` reads the release once; tests supply a fixed one.",
-		"**Admission digest** is SHA-256 over the label `ESOHADM2` followed by length-framed fields:",
+		"**Admission digest** is SHA-256 over the label `ESOHADM3` followed by length-framed fields:",
 		"every configured entry in order, and last the release.",
 		"The digest covers trust, verifier and policy configuration, and the release (`CP-RELEASE` in §8).",
 		"Two ES builds of different releases present different digests for the same configuration.",
@@ -596,12 +596,21 @@ var reliableSubmitReleaseAnswer = []struct {
 		"The digest covers configuration, not the compiled behaviour",
 		"two different ES builds with the same configuration present the same digest",
 		"`ESOHADM1`",
+		"`ESOHADM2`",
 		"run one qualified release",
 	}},
 	{".docs/execution_lifecycle/es_execution_admission_model.md", []string{
 		"the supported built-in policy entries and the release of the ES build, which the admission digest also covers.",
 		"Service trust-owner, verified, state-handle, release and proof fields",
-	}, nil},
+		"Replacing trust, verifier, policy or the ES release does not change the epoch. A restarted process advances the generation;",
+	}, []string{
+		"Replacing trust, verifier or policy does not change the epoch.",
+	}},
+	{".docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md", []string{
+		"Replacing trust, verifier, policy or the ES release advances the admission generation in the same epoch:",
+	}, []string{
+		"Replacing trust, verifier or policy advances the admission generation",
+	}},
 }
 
 func reliableSubmitReleaseAnswerRule(path, text string) bool {
@@ -650,7 +659,8 @@ func TestReliableSubmitReleaseAnswerRejectsUnsafeMutants(t *testing.T) {
 		{"ModifiedBuildReleased", "`vcs.modified=false`) has a release", "any `vcs.modified`) has a release"},
 		{"UnreleasedCommissions", "Any other build has none, and its content has no digest: it cannot commission or advance.", "Any other build commissions with an empty release."},
 		{"RevisionOnly", "the Go version, the main package and module, the dependencies and the build settings, which include the git revision", "the git revision alone"},
-		{"OldLabel", "the label `ESOHADM2` followed", "the label `ESOHADM1` followed"},
+		{"OldLabel", "the label `ESOHADM3` followed", "the label `ESOHADM2` followed"},
+		{"OldestLabel", "the label `ESOHADM3` followed", "the label `ESOHADM1` followed"},
 		{"ReleaseNotHashed", "every configured entry in order, and last the release.", "every configured entry in order."},
 		{"CompiledBehaviourClaimed", "The digest still does not read the compiled behaviour of the built-in policies", "The digest reads the compiled behaviour of the built-in policies"},
 		{"PremiseBack", "The digest covers trust, verifier and policy configuration, and the release", "One qualified release per domain therefore remains a premise. The digest covers trust, verifier and policy configuration, and the release"},
@@ -665,6 +675,27 @@ func TestReliableSubmitReleaseAnswerRejectsUnsafeMutants(t *testing.T) {
 				t.Fatalf("mutation anchor count %d", strings.Count(handoff, tc.from))
 			}
 			if reliableSubmitReleaseAnswerRule(operationalHandoffOwnerDoc, strings.Replace(handoff, tc.from, tc.to, 1)) {
+				t.Fatal("unsafe release mutation survived")
+			}
+		})
+	}
+	// The two parallel sentences outside the owner document (audit 01 of PR
+	// #111, N1).
+	for _, tc := range []struct{ name, path, from, to string }{
+		{"AdmissionModelEpochRuleDropsRelease", ".docs/execution_lifecycle/es_execution_admission_model.md",
+			"Replacing trust, verifier, policy or the ES release does not change the epoch.", "Replacing trust, verifier or policy does not change the epoch."},
+		{"RecoveryGenerationRuleDropsRelease", ".docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md",
+			"Replacing trust, verifier, policy or the ES release advances the admission generation", "Replacing trust, verifier or policy advances the admission generation"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text := compactText(mustRead(t, tc.path))
+			if !reliableSubmitReleaseAnswerRule(tc.path, text) {
+				t.Fatal("real document fails its own release rule")
+			}
+			if strings.Count(text, tc.from) != 1 {
+				t.Fatalf("mutation anchor count %d", strings.Count(text, tc.from))
+			}
+			if reliableSubmitReleaseAnswerRule(tc.path, strings.Replace(text, tc.from, tc.to, 1)) {
 				t.Fatal("unsafe release mutation survived")
 			}
 		})

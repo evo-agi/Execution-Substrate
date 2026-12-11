@@ -53,9 +53,9 @@ replaceable `AdmissionPolicyEvaluator` remains available to ordinary
 admission; the private SQLite writer accepts only an exact inspected
 `admissionPolicySet` of supported built-ins, refusing unknown or nested
 implementations before calling them. Nil uses the validated configuration
-default. Replacing trust, verifier or policy does not change the epoch. A
-restarted process advances the generation; a process holding an older token
-commits no further first-effect write, and in-flight claims are judged again
+default. Replacing trust, verifier, policy or the ES release
+does not change the epoch. A restarted process advances the generation; a
+process holding an older token commits no further first-effect write, and in-flight claims are judged again
 by the new content. Withdrawal is durable and domain-wide. The private path
 confirms trust before first effects; it does not refresh or adopt trust while
 running, and a confirmation that differs latches the process closed. There is

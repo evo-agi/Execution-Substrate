@@ -465,7 +465,7 @@ func TestWorkloadGrantsLeaveTheOperationalAdmissionContentUnchanged(t *testing.T
 	content := func() ([32]byte, bool) {
 		service.mu.Lock()
 		defer service.mu.Unlock()
-		_, digest, ok := service.operationalAdmissionContent()
+		_, digest, ok := operationalContentUnder(service, 1)
 		return digest, ok
 	}
 	without, ok := content()

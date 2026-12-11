@@ -47,17 +47,23 @@ type Policy struct {
 	Entries []PolicyEntry
 }
 
-// Content is the admission content: the normalized trust lists, the evidence
-// verifier, the selected built-in policies with every configured entry, and
-// the release of the ES build. It is plain data. A view holds its own copy and
-// hands out copies.
+// Content is the admission content: the normalized trust lists, the sequence
+// of the v2 trust model that carried them, the evidence verifier, the selected
+// built-in policies with every configured entry, and the release of the ES
+// build. It is plain data. A view holds its own copy and hands out copies.
 type Content struct {
 	Trust    egscontract.RuntimeTrustPolicy
+	Sequence int64
 	Verifier Verifier
 	Policies []Policy
 	// Release names the ES build: the text form of the build information Go
 	// records in the binary. Content without one has no digest.
 	Release string
+}
+
+func cloneContent(content Content) Content {
+	return Content{Trust: cloneTrust(content.Trust), Sequence: content.Sequence,
+		Verifier: cloneVerifier(content.Verifier), Policies: clonePolicies(content.Policies), Release: content.Release}
 }
 
 func cloneTrust(trust egscontract.RuntimeTrustPolicy) egscontract.RuntimeTrustPolicy {
@@ -92,16 +98,17 @@ func frame(b, value []byte) []byte {
 }
 
 // Digest names admission content. It is taken over the values a view holds,
-// so what is hashed is what is enforced. It covers the release, so two
-// releases with equal configuration present two digests. It does not read the
-// compiled behaviour of a built-in policy: two builds of one release present
-// one digest.
+// so what is hashed is what is enforced. The trust enters as its sequenced
+// trust bytes, so one set of lists under two sequences is two contents. It
+// covers the release, so two releases with equal configuration present two
+// digests. It does not read the compiled behaviour of a built-in policy: two
+// builds of one release present one digest.
 func Digest(content Content) ([32]byte, bool) {
-	canonical, err := content.Trust.CanonicalBytes()
+	sequenced, err := egscontract.SequencedTrustBytes(content.Trust, content.Sequence)
 	if err != nil || len(content.Policies) == 0 || content.Release == "" {
 		return [32]byte{}, false
 	}
-	b := frame([]byte("ESOHADM2"), canonical)
+	b := frame([]byte("ESOHADM3"), sequenced)
 	b = frame(b, []byte(content.Verifier.Algorithm))
 	b = frame(b, []byte(content.Verifier.KeyID))
 	b = frame(b, content.Verifier.PublicKey)
@@ -116,6 +123,21 @@ func Digest(content Content) ([32]byte, bool) {
 	}
 	b = frame(b, []byte(content.Release))
 	return sha256.Sum256(b), true
+}
+
+// FloorOf is the trust floor of admission content: its sequence and the
+// SHA-256 of its sequenced trust bytes. The store keeps it beside the digest
+// and refuses a later write under a lower one.
+func FloorOf(content Content) (reliablesubmit.OperationalTrustFloor, bool) {
+	digest, err := egscontract.SequencedTrustDigest(content.Trust, content.Sequence)
+	if err != nil {
+		return reliablesubmit.OperationalTrustFloor{}, false
+	}
+	floor := reliablesubmit.OperationalTrustFloor{Sequence: content.Sequence, Digest: digest}
+	if !floor.Valid() {
+		return reliablesubmit.OperationalTrustFloor{}, false
+	}
+	return floor, true
 }
 
 // state is the protected state. Its lock covers every field but owner, which
@@ -209,8 +231,7 @@ func (h State) Install(owner any, installation [32]byte, epoch uint64, token rel
 	if st == nil || installation == [32]byte{} || epoch == 0 {
 		return false
 	}
-	held := Content{Trust: cloneTrust(content.Trust), Verifier: cloneVerifier(content.Verifier), Policies: clonePolicies(content.Policies),
-		Release: content.Release}
+	held := cloneContent(content)
 	digest, ok := Digest(held)
 	if !ok || !token.Names(installation, epoch, digest) {
 		return false
@@ -257,20 +278,20 @@ func (h State) Confirmable(owner any) (View, bool) {
 	return View{v: st.view}, true
 }
 
-// Confirm compares the trust EGS served with the content of the view, through
-// the admission digest taken with the view's verifier, policies and release.
-// Equal content records started, the time sampled
-// before the request was sent, unless a later time is already recorded.
-// Different content latches supersession for the life of the state. Trust
-// that has no digest, and a view that is not the installed one, change
-// nothing.
-func (h State) Confirm(owner any, confirmed View, trust egscontract.RuntimeTrustPolicy, started time.Time) {
+// Confirm compares the trust and sequence EGS served with the content of the
+// view, through the admission digest taken with the view's verifier, policies
+// and release. Equal content records started, the time sampled before the
+// request was sent, unless a later time is already recorded. Different
+// content, the same lists under another sequence included, latches
+// supersession for the life of the state. Trust that has no digest, and a view
+// that is not the installed one, change nothing.
+func (h State) Confirm(owner any, confirmed View, trust egscontract.RuntimeTrustPolicy, sequence int64, started time.Time) {
 	st := h.held(owner)
 	if st == nil || confirmed.v == nil {
 		return
 	}
-	digest, ok := Digest(Content{Trust: trust, Verifier: confirmed.v.content.Verifier, Policies: confirmed.v.content.Policies,
-		Release: confirmed.v.content.Release})
+	digest, ok := Digest(Content{Trust: trust, Sequence: sequence, Verifier: confirmed.v.content.Verifier,
+		Policies: confirmed.v.content.Policies, Release: confirmed.v.content.Release})
 	if !ok {
 		return
 	}
@@ -370,6 +391,15 @@ func (v View) Trust() egscontract.RuntimeTrustPolicy {
 		return egscontract.RuntimeTrustPolicy{}
 	}
 	return cloneTrust(v.v.content.Trust)
+}
+
+// Sequence returns the sequence of the v2 trust model that carried the
+// view's trust lists, or 0 for no view.
+func (v View) Sequence() int64 {
+	if v.v == nil {
+		return 0
+	}
+	return v.v.content.Sequence
 }
 
 // Verifier returns a copy of the evidence verifier the view enforces.
