@@ -923,8 +923,10 @@ def write_json(path, payload):
     """Writes a report (the apply summary, the pre-apply snapshot; neither
     is secret) as mode 0644 whatever root's umask, so the SSH user the
     staged wrapper runs as can fetch the summary from its own 0700 artifact
-    folder. O_NOFOLLOW and fchmod: a link at path is refused, never
-    followed."""
+    folder. O_NOFOLLOW refuses a symbolic link at path. A hard link there
+    is a regular file, so the write goes into the file it links to and
+    fchmod makes that file 0644; only root and the user who ran sudo can
+    make one, since the folder passed remote_alpha_prepare_output_dir."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         os.fchmod(handle.fileno(), 0o644)

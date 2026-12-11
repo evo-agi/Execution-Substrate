@@ -983,10 +983,10 @@ func TestRemoteAlphaESBinaryDeploymentApplyReplacesAnEarlierSummary(t *testing.T
 	}
 }
 
-// Root never writes the summary through a link someone left at its path:
-// the write is refused, the link's target is left as it was, and the
+// Root never writes the summary through a symbolic link someone left at its
+// path: the write is refused, the link's target is left as it was, and the
 // operator still gets the backup path, which the summary would have held.
-func TestRemoteAlphaESBinaryDeploymentApplyDoesNotWriteTheSummaryThroughALink(t *testing.T) {
+func TestRemoteAlphaESBinaryDeploymentApplyDoesNotWriteTheSummaryThroughASymbolicLink(t *testing.T) {
 	t.Parallel()
 	victim := filepath.Join(t.TempDir(), "victim")
 	run := runESBinaryDeploymentApplyWith(t, esBinaryDeploymentApplyOptions{waitSeconds: "5", beforeRun: func(summaryPath string) {
@@ -998,7 +998,7 @@ func TestRemoteAlphaESBinaryDeploymentApplyDoesNotWriteTheSummaryThroughALink(t 
 		}
 	}})
 	if run.err == nil {
-		t.Fatalf("apply passed with a link at its summary path:\n%s", run.output)
+		t.Fatalf("apply passed with a symbolic link at its summary path:\n%s", run.output)
 	}
 	want := "remote alpha ES binary deployment: could not write the apply summary " + run.summaryPath + " (Too many levels of symbolic links); apply ended as pass and its backup is "
 	if !strings.Contains(string(run.output), want) {
@@ -1014,6 +1014,47 @@ func TestRemoteAlphaESBinaryDeploymentApplyDoesNotWriteTheSummaryThroughALink(t 
 	}
 	if data, _ := os.ReadFile(victim); string(data) != "victim\n" || info.Mode().Perm() != 0o600 {
 		t.Fatalf("the link's target changed: %q mode %04o", data, info.Mode().Perm())
+	}
+}
+
+// A hard link at the summary path is not refused, as the docs say:
+// O_NOFOLLOW refuses only a symbolic link, so root writes the summary into
+// the file the link names and makes that file 0644. Only root and the user
+// who ran sudo can make one in a folder that passed
+// remote_alpha_prepare_output_dir. A write that also refuses a hard link,
+// such as an exclusive temporary file renamed into place, fails here and
+// must change that docs sentence with it.
+func TestRemoteAlphaESBinaryDeploymentApplyWritesTheSummaryThroughAHardLink(t *testing.T) {
+	t.Parallel()
+	linked := filepath.Join(t.TempDir(), "linked")
+	run := runESBinaryDeploymentApplyWith(t, esBinaryDeploymentApplyOptions{waitSeconds: "5", beforeRun: func(summaryPath string) {
+		if err := os.WriteFile(linked, []byte("linked\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(linked, summaryPath); err != nil {
+			t.Fatal(err)
+		}
+	}})
+	if run.err != nil || run.summary["overall_classification"] != "pass" {
+		t.Fatalf("apply did not write its summary through a hard link: %v\n%s\nsummary=%v", run.err, run.output, run.summary)
+	}
+	summaryInfo, err := os.Lstat(run.summaryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkedInfo, err := os.Stat(linked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(summaryInfo, linkedInfo) {
+		t.Fatalf("the summary path is no longer the hard-linked file: %v %v", summaryInfo, linkedInfo)
+	}
+	var linkedSummary map[string]any
+	if data, err := os.ReadFile(linked); err != nil || json.Unmarshal(data, &linkedSummary) != nil || linkedSummary["overall_classification"] != "pass" {
+		t.Fatalf("the hard-linked file does not hold the summary: %v %q", err, data)
+	}
+	if mode := linkedInfo.Mode().Perm(); mode != 0o644 {
+		t.Fatalf("the hard-linked file is mode %04o, want 0644", mode)
 	}
 }
 

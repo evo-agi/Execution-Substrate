@@ -6602,8 +6602,12 @@ The required operator flow for this binary-deployment surface is:
    which the SSH user makes `0700`, so the SSH user can read it, unless
    `--remote-summary-path` names another file; the wrapper then fetches it
    to `es-binary-deployment-apply-summary.json`. Root refuses to write the
-   summary through a link, and then names the backup path in its error
-   instead. The host-local default,
+   summary through a symbolic link, and then names the backup path in its
+   error instead. A hard link at that path is not refused: root writes the
+   summary into the file it links to and makes that file mode `0644`. The
+   summary's folder must first pass `remote_alpha_prepare_output_dir`, so
+   only root and the user who ran sudo can make such a link, and that user
+   already chooses what root runs. The host-local default,
    `/var/tmp/execution-substrate-remote-alpha/es-binary-deployment-summary.json`,
    is only the summary path of the helper run on the host itself: the SSH
    user cannot fetch it where that folder is `0750` and the user is not in
