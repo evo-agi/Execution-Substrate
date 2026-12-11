@@ -215,6 +215,7 @@ func TestDurableWriteGuardRefusesTheWaysAroundIt(t *testing.T) {
 		"O_NOFOLLOW elsewhere": {"ars/store/elsewhere.go", "package p\nimport \"syscall\"\nvar flag = syscall.O_NOFOLLOW\n"},
 		"another syscall name": {durableWriteFile, "package store\nimport \"syscall\"\nfunc f() { _ = syscall.Rename(\"x\", \"y\") }\n"},
 		"O_NOFOLLOW from unix": {durableWriteFile, "package store\nimport \"golang.org/x/sys/unix\"\nvar flag = unix.O_NOFOLLOW\n"},
+		"another O_ name":      {durableWriteFile, "package store\nimport \"syscall\"\nvar flag = syscall.O_TRUNC\n"},
 	} {
 		if got := durableWriteViolations(t, c.file, []byte(c.src)); len(got) != 1 {
 			t.Errorf("%s: the guard found %v in %s, want exactly one refusal", name, got, c.file)

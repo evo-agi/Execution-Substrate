@@ -127,7 +127,10 @@ func syncOne(file *os.File) error {
 // directory, and on a memory file system no new block. The record must be a
 // regular file that ARS opens without following a symbolic link: a link, to
 // /dev/null for example, would take a failure without holding it for a later
-// start.
+// start. Neither the directory nor the record may be writable by group or
+// others: another account that could write either could clear a recorded
+// failure, and ARS would write again after a restart in the same boot. ARS
+// checks their mode bits only, not their owner or the directories above.
 const (
 	runtimeRecordName = "ars-sync-state"
 	runtimeRecordSize = 4096
@@ -345,7 +348,11 @@ func OpenSyncFailureRecords(runtimeDir string, storageDirs ...string) error {
 		}
 	}
 
-	recordPath := filepath.Join(filepath.Clean(runtimeDir), runtimeRecordName)
+	runtimeDir = filepath.Clean(runtimeDir)
+	if info, err := os.Stat(runtimeDir); err == nil && info.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("ARS cannot use its runtime directory %s (group or others can write it); give ARS's identity a directory there that only it can write and only a reboot clears", runtimeDir)
+	}
+	recordPath := filepath.Join(runtimeDir, runtimeRecordName)
 	record, err := os.OpenFile(recordPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return fmt.Errorf("ARS cannot open its runtime record %s (%v); give ARS's identity a directory there that only a reboot clears", recordPath, err)
@@ -356,8 +363,15 @@ func OpenSyncFailureRecords(runtimeDir string, storageDirs ...string) error {
 			_ = record.Close()
 		}
 	}()
-	if info, err := statRuntimeRecord(record); err != nil || !info.Mode().IsRegular() {
+	info, err := statRuntimeRecord(record)
+	if err != nil {
+		return fmt.Errorf("ARS cannot read its runtime record %s (%v); give ARS's identity a directory there that only a reboot clears", recordPath, err)
+	}
+	if !info.Mode().IsRegular() {
 		return fmt.Errorf("ARS cannot use its runtime record %s (not a regular file); give ARS's identity a directory there that only a reboot clears", recordPath)
+	}
+	if info.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("ARS cannot use its runtime record %s (group or others can write it); remove the group and other write permission from it", recordPath)
 	}
 	data := make([]byte, runtimeRecordSize+1)
 	n, err := readRuntimeRecordAt(record, data)

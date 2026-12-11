@@ -5746,8 +5746,9 @@ The active repo-derived ARS service inputs for that ARS step remain:
 
 An ARS built from the current tree also needs `storage.runtime_dir`, which
 this step neither sets nor gives a directory for; the box's ARS upgrade adds
-it, in its own drop-in, as `.docs/system_overview/configuration.md` describes
-at the end of its list of this step's inputs.
+it to `ars.json`, and the directory in its own drop-in, as
+`.docs/system_overview/configuration.md` describes at the end of its list of
+this step's inputs.
 
 `Current invariant`: after the first run the ars account owns its state tree,
 so a rerun must not follow names in it (whole-trunk red-team RT-1,

@@ -191,7 +191,9 @@ control_plane_operator_user() {
 # as the caller when they are missing (otherwise Docker would create the bind
 # source as root), and the index file must already exist as a regular file,
 # not a symbolic link (ARS refuses to start without it, and replaces it with a
-# regular file at its first write).
+# regular file at its first write). A runtime directory, or a runtime record
+# in it, that group or others can write is refused, as ARS refuses it: another
+# account could then clear a failed sync that ARS recorded there.
 #
 # In the container, as ARS's identity, it then:
 #   1. changes into every directory on the way to the storage root and to the
@@ -211,8 +213,8 @@ control_plane_operator_user() {
 #      refuses a runtime record there that is a symbolic link or not a
 #      regular file (ARS opens it without following a link and uses only a
 #      regular file), and opens the record for reading and writing, creating
-#      it empty when it is missing, as ARS does at startup (an empty record
-#      holds no failed sync);
+#      it empty with mode 0600 when it is missing, as ARS does at startup (an
+#      empty record holds no failed sync);
 #   5. last, only when everything above passed, writes the index the way ARS
 #      does: a new 0600 file with the index's current content, renamed over
 #      it. The index then belongs to ARS's identity, as after ARS's first write.
@@ -344,6 +346,18 @@ except OSError as error:
     refuse(f"cannot reach storage.runtime_dir as you: {runtime} ({error.strerror}); you need search permission on every directory above it")
 if not stat.S_ISDIR(runtime_info.st_mode):
     refuse(f"storage.runtime_dir is not a directory: {runtime}")
+# ARS refuses a runtime directory or runtime record that group or others can
+# write, because another account could then clear a failed sync it recorded
+# there. The probe judges a record the caller cannot see, and a link.
+if runtime_info.st_mode & 0o022:
+    refuse("ARS cannot use storage.runtime_dir, which group or others can write", f"{runtime}; use a directory that only you can write")
+record = runtime / "ars-sync-state"
+try:
+    record_info = os.lstat(record)
+except OSError:
+    record_info = None
+if record_info is not None and stat.S_ISREG(record_info.st_mode) and record_info.st_mode & 0o022:
+    refuse("ARS cannot use its runtime record, which group or others can write", f"{record}; remove the group and other write permission from it")
 
 # A refusal of the probe is one record, the only thing it prints on stdout:
 # REFUSE, the kind, the message and the path, separated by tabs. The path
@@ -498,6 +512,7 @@ reach "$runtime" runtime "ARS cannot search this directory on its way to storage
 if [ -L "$runtime/ars-sync-state" ] || { [ -e "$runtime/ars-sync-state" ] && [ ! -f "$runtime/ars-sync-state" ]; }; then
   refuse "runtime record" "$runtime/ars-sync-state" "ARS cannot use its runtime record, which is a symbolic link or not a regular file"
 fi
+umask 077
 true 2>/dev/null 4<> "$runtime/ars-sync-state" || refuse runtime "$runtime/ars-sync-state" "ARS cannot open its runtime record for reading and writing"
 current_tmp=$(mktemp -p "$dir" .artifact-index-check.XXXXXX 2>/dev/null) || {
   current_tmp=

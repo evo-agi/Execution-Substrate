@@ -1041,6 +1041,123 @@ func TestARuntimeRecordThatIsALinkStopsStartup(t *testing.T) {
 	}
 }
 
+// ARS does not start when group or others can write its runtime directory or
+// its runtime record: another account could then clear a failure ARS
+// recorded, and a restart in the same boot would write again. Each write bit
+// is refused alone, and the other bits are not: read and search by group or
+// others, and the sticky bit, which a directory such as /tmp has but which
+// still lets others create files there. A directory reached through a link is
+// judged as the directory it names. A refused record is left as it was.
+func TestARSDoesNotStartWhenGroupOrOthersCanWriteItsRuntimeRecord(t *testing.T) {
+	useBootID(t, bootA)
+	storageRoot := t.TempDir()
+	dirWithMode := func(mode os.FileMode) string {
+		dir := filepath.Join(t.TempDir(), "runtime")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	for _, mode := range []os.FileMode{0o720, 0o702, 0o777, 0o777 | os.ModeSticky} {
+		clearSyncFailure(t)
+		dir := dirWithMode(mode)
+		link := filepath.Join(t.TempDir(), "link")
+		if err := os.Symlink(dir, link); err != nil {
+			t.Fatal(err)
+		}
+		for _, configured := range []string{dir, link} {
+			err := OpenSyncFailureRecords(configured, storageRoot)
+			want := "ARS cannot use its runtime directory " + configured + " (group or others can write it); give ARS's identity a directory there that only it can write and only a reboot clears"
+			if err == nil || err.Error() != want {
+				t.Fatalf("directory %v: OpenSyncFailureRecords(%s) = %v, want %q", mode, configured, err, want)
+			}
+			if runtimeRecord != nil || SyncFailure() != nil {
+				t.Fatalf("directory %v: a runtime record was kept or writes stopped", mode)
+			}
+		}
+		if _, err := os.Lstat(filepath.Join(dir, runtimeRecordName)); !os.IsNotExist(err) {
+			t.Fatalf("directory %v: the refused start created its runtime record (%v)", mode, err)
+		}
+	}
+	for _, mode := range []os.FileMode{0o755, 0o711, 0o750, 0o705, 0o700} {
+		clearSyncFailure(t)
+		dir := dirWithMode(mode)
+		link := filepath.Join(t.TempDir(), "link")
+		if err := os.Symlink(dir, link); err != nil {
+			t.Fatal(err)
+		}
+		for _, configured := range []string{dir, link} {
+			if err := OpenSyncFailureRecords(configured, storageRoot); err != nil {
+				t.Fatalf("directory %v: OpenSyncFailureRecords(%s) = %v, want ARS to start", mode, configured, err)
+			}
+		}
+	}
+
+	held := runtimeRecordPage(syncFailureMarker{BootID: bootA, Error: "sync x: input/output error"})
+	for _, mode := range []os.FileMode{0o620, 0o602, 0o666} {
+		clearSyncFailure(t)
+		dir := t.TempDir()
+		path := writeRuntimeRecordAt(t, dir, held)
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		err := OpenSyncFailureRecords(dir, storageRoot)
+		want := "ARS cannot use its runtime record " + path + " (group or others can write it); remove the group and other write permission from it"
+		if err == nil || err.Error() != want {
+			t.Fatalf("record %v: OpenSyncFailureRecords = %v, want %q", mode, err, want)
+		}
+		if runtimeRecord != nil || SyncFailure() != nil {
+			t.Fatalf("record %v: a runtime record was kept or writes stopped", mode)
+		}
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, held) {
+			t.Fatalf("record %v: the refused start changed the record (err=%v)", mode, err)
+		}
+	}
+	// A record that only its owner can write is used: here it holds a failed
+	// sync from this boot, which keeps writes stopped.
+	for _, mode := range []os.FileMode{0o644, 0o604, 0o640, 0o600} {
+		clearSyncFailure(t)
+		dir := t.TempDir()
+		path := writeRuntimeRecordAt(t, dir, held)
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := OpenSyncFailureRecords(dir, storageRoot); err != nil || SyncFailure() == nil {
+			t.Fatalf("record %v: OpenSyncFailureRecords = %v, SyncFailure() = %v, want ARS to start with writes stopped", mode, err, SyncFailure())
+		}
+	}
+}
+
+// On Linux an access ACL that grants another account write on the runtime
+// directory shows in its group bits, which then hold the ACL mask, so ARS
+// refuses it; a grant without write does not.
+func TestARSDoesNotStartWhenAnACLLetsAnotherAccountWriteItsRuntimeDirectory(t *testing.T) {
+	setfacl, err := exec.LookPath("setfacl")
+	if err != nil {
+		t.Skip("needs setfacl to give the runtime directory an access ACL")
+	}
+	useBootID(t, bootA)
+	storageRoot := t.TempDir()
+	for entry, refused := range map[string]bool{"u:4242:rwx": true, "u:4242:r-x": false} {
+		clearSyncFailure(t)
+		dir := t.TempDir()
+		if output, err := exec.Command(setfacl, "-m", entry, dir).CombinedOutput(); err != nil {
+			t.Skipf("setfacl -m %s: %v: %s", entry, err, output)
+		}
+		err := OpenSyncFailureRecords(dir, storageRoot)
+		want := "ARS cannot use its runtime directory " + dir + " (group or others can write it); give ARS's identity a directory there that only it can write and only a reboot clears"
+		if refused && (err == nil || err.Error() != want) {
+			t.Fatalf("ACL %s: OpenSyncFailureRecords = %v, want %q", entry, err, want)
+		}
+		if !refused && err != nil {
+			t.Fatalf("ACL %s: OpenSyncFailureRecords = %v, want ARS to start", entry, err)
+		}
+	}
+}
+
 // ARS does not start when it cannot look at its runtime record. An open
 // regular file fails a stat or a read only on a failing device, so the test
 // fails the call itself.
@@ -1053,7 +1170,7 @@ func TestARSDoesNotStartWhenItCannotStatItsRuntimeRecord(t *testing.T) {
 	runtimeDir := t.TempDir()
 	recordPath := filepath.Join(runtimeDir, runtimeRecordName)
 	err := OpenSyncFailureRecords(runtimeDir, t.TempDir())
-	want := "ARS cannot use its runtime record " + recordPath + " (not a regular file); give ARS's identity a directory there that only a reboot clears"
+	want := "ARS cannot read its runtime record " + recordPath + " (input/output error); give ARS's identity a directory there that only a reboot clears"
 	if err == nil || err.Error() != want {
 		t.Fatalf("OpenSyncFailureRecords = %v, want %q", err, want)
 	}

@@ -338,8 +338,8 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 					t.Fatalf("runtime directory = %v (err=%v), want a directory of mode 0700", info, err)
 				}
 				record, err := os.Lstat(filepath.Join(runtime, "ars-sync-state"))
-				if err != nil || !record.Mode().IsRegular() || record.Size() != 0 {
-					t.Fatalf("runtime record = %v (err=%v), want the empty file ARS would create", record, err)
+				if err != nil || !record.Mode().IsRegular() || record.Size() != 0 || record.Mode().Perm() != 0o600 {
+					t.Fatalf("runtime record = %v (err=%v), want the empty file of mode 0600 ARS would create", record, err)
 				}
 				for _, info := range []os.FileInfo{info, record} {
 					if stat, ok := info.Sys().(*syscall.Stat_t); !ok || strconv.FormatUint(uint64(stat.Uid), 10) != strings.SplitN(callerUser, ":", 2)[0] {
@@ -432,6 +432,40 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 				}
 			},
 		},
+		// A link to a regular file is refused only by the check's link test,
+		// and a FIFO only by its regular-file test.
+		{
+			name: "runtime record that is a link to a regular file refused", idMode: "real", wantEvents: checkRefusalEvents,
+			refusal: "ARS storage check failed: ARS cannot use its runtime record, which is a symbolic link or not a regular file: ",
+			arrange: func(t *testing.T, storage, index string) {
+				// The target is a regular file that group and others can
+				// write, so a check that followed the link would refuse it
+				// for its mode, with advice that would change the target.
+				target := filepath.Join(testRuntimeDir(index), "ars-sync-state-elsewhere")
+				if err := os.WriteFile(target, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(target, 0o666); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, filepath.Join(testRuntimeDir(index), "ars-sync-state")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			refusalTailFor: testRuntimeRecordRefusalTail,
+			after:          requireTestIndexUntouched,
+		},
+		{
+			name: "runtime record that is a FIFO refused", idMode: "real", wantEvents: checkRefusalEvents,
+			refusal: "ARS storage check failed: ARS cannot use its runtime record, which is a symbolic link or not a regular file: ",
+			arrange: func(t *testing.T, storage, index string) {
+				if err := syscall.Mkfifo(filepath.Join(testRuntimeDir(index), "ars-sync-state"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			refusalTailFor: testRuntimeRecordRefusalTail,
+			after:          requireTestIndexUntouched,
+		},
 		{
 			name: "runtime record that is a directory refused", idMode: "real", wantEvents: checkRefusalEvents,
 			refusal: "ARS storage check failed: ARS cannot use its runtime record, which is a symbolic link or not a regular file: ",
@@ -442,6 +476,55 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			},
 			refusalTailFor: testRuntimeRecordRefusalTail,
 			after:          requireTestIndexUntouched,
+		},
+		// ARS does not start when group or others can write its runtime
+		// directory or its runtime record, because another account could
+		// then clear a failed sync ARS recorded there; the check refuses
+		// both on the host, before the check container, and each write bit
+		// alone. On Linux an ACL that grants another account write shows in
+		// the group bits. Read and search by group and others are accepted.
+		{
+			name: "runtime directory that group can write refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal: "ARS storage check failed: ARS cannot use storage.runtime_dir, which group or others can write: ",
+			arrange: chmodTestRuntimeDir(0o720), refusalTailFor: testRuntimeDirModeRefusalTail, after: requireTestIndexUntouched,
+		},
+		{
+			name: "runtime directory that others can write refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal: "ARS storage check failed: ARS cannot use storage.runtime_dir, which group or others can write: ",
+			arrange: chmodTestRuntimeDir(0o702), refusalTailFor: testRuntimeDirModeRefusalTail, after: requireTestIndexUntouched,
+		},
+		{
+			name: "runtime directory with the sticky bit that everyone can write refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal: "ARS storage check failed: ARS cannot use storage.runtime_dir, which group or others can write: ",
+			arrange: chmodTestRuntimeDir(0o777 | os.ModeSticky), refusalTailFor: testRuntimeDirModeRefusalTail, after: requireTestIndexUntouched,
+		},
+		{
+			name: "runtime directory with an ACL that lets another account write refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal: "ARS storage check failed: ARS cannot use storage.runtime_dir, which group or others can write: ", needsSetfacl: true,
+			arrange: func(t *testing.T, storage, index string) {
+				if output, err := exec.Command("setfacl", "-m", "u:4242:rwx", testRuntimeDir(index)).CombinedOutput(); err != nil {
+					t.Fatalf("setfacl: %v: %s", err, output)
+				}
+			},
+			refusalTailFor: testRuntimeDirModeRefusalTail, after: requireTestIndexUntouched,
+		},
+		{
+			name: "runtime directory that group and others can read and search accepted", idMode: "real", wantUser: callerUser, wantEvents: launchEvents,
+			arrange: chmodTestRuntimeDir(0o755),
+		},
+		{
+			name: "runtime record that group can write refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal: "ARS storage check failed: ARS cannot use its runtime record, which group or others can write: ",
+			arrange: writeTestRuntimeRecord(0o620), refusalTailFor: testRuntimeRecordModeRefusalTail, after: requireTestRuntimeRecordUntouched(0o620),
+		},
+		{
+			name: "runtime record that others can write refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal: "ARS storage check failed: ARS cannot use its runtime record, which group or others can write: ",
+			arrange: writeTestRuntimeRecord(0o602), refusalTailFor: testRuntimeRecordModeRefusalTail, after: requireTestRuntimeRecordUntouched(0o602),
+		},
+		{
+			name: "runtime record that group and others can read accepted", idMode: "real", wantUser: callerUser, wantEvents: launchEvents,
+			arrange: writeTestRuntimeRecord(0o644),
 		},
 		{
 			name: "relative runtime directory refused", idMode: "real", wantEvents: hostRefusalEvents,
@@ -995,14 +1078,19 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 					if test.indexSetting != nil {
 						indexSetting = test.indexSetting(storage, index)
 					}
-					// The runtime directory lets every identity in, so that
-					// only the cases about it are refused there.
+					// The runtime directory belongs to the container identity
+					// and only it can write there, as ARS needs, so that only
+					// the cases about it are refused there. For an identity
+					// with another UID than the caller's (and not root), only
+					// root can hand it over, so a container does that and
+					// hands it back for the cleanup.
 					runtime := testRuntimeDir(index)
 					if err := os.Mkdir(runtime, 0o700); err != nil {
 						t.Fatal(err)
 					}
-					if err := os.Chmod(runtime, 0o777); err != nil {
-						t.Fatal(err)
+					if docker.path != "" && test.idMode == "fake" && test.fakeUID != callerUID && test.fakeUID != "0" {
+						giveTestRuntimeDir(t, docker, runtime, test.fakeUID+":"+test.fakeGID)
+						t.Cleanup(func() { giveTestRuntimeDir(t, docker, runtime, callerUser) })
 					}
 					storageSettings := map[string]any{"root_dir": root, "index_file": indexSetting, "runtime_dir": runtime}
 					if test.runtimeSetting != nil {
@@ -2521,6 +2609,70 @@ func testARSMountArgs(indexDir, storage, config string, storageUnderIndexDir boo
 // runtime record that is a link or not a regular file.
 func testRuntimeRecordRefusalTail(storage, index string) string {
 	return filepath.Join(testRuntimeDir(index), "ars-sync-state") + ". ARS creates its runtime record as a regular file and never follows a link to it; remove this entry, and the check creates the record"
+}
+
+// chmodTestRuntimeDir returns an arrange that gives the fixture's runtime
+// directory mode, and gives it back mode 0700 for the cleanup.
+func chmodTestRuntimeDir(mode os.FileMode) func(t *testing.T, storage, index string) {
+	return func(t *testing.T, storage, index string) {
+		if err := os.Chmod(testRuntimeDir(index), mode); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(testRuntimeDir(index), 0o700) })
+	}
+}
+
+// testRuntimeRecordContent is what writeTestRuntimeRecord puts in a runtime
+// record: a page of spaces, as ARS writes it at startup.
+var testRuntimeRecordContent = strings.Repeat(" ", 4096)
+
+// writeTestRuntimeRecord returns an arrange that puts a runtime record of mode
+// in the fixture's runtime directory.
+func writeTestRuntimeRecord(mode os.FileMode) func(t *testing.T, storage, index string) {
+	return func(t *testing.T, storage, index string) {
+		path := filepath.Join(testRuntimeDir(index), "ars-sync-state")
+		if err := os.WriteFile(path, []byte(testRuntimeRecordContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// requireTestRuntimeRecordUntouched returns an after that requires the index
+// and the runtime record of mode as the fixture left them.
+func requireTestRuntimeRecordUntouched(mode os.FileMode) func(t *testing.T, storage, index string, before testIndexSnapshot) {
+	return func(t *testing.T, storage, index string, before testIndexSnapshot) {
+		requireTestIndexUntouched(t, storage, index, before)
+		path := filepath.Join(testRuntimeDir(index), "ars-sync-state")
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != mode {
+			t.Fatalf("runtime record = %v (err=%v), want the regular file of mode %v the fixture made", info, err, mode)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != testRuntimeRecordContent {
+			t.Fatalf("the refused check changed the runtime record (err=%v)", err)
+		}
+	}
+}
+
+// testRuntimeDirModeRefusalTail and testRuntimeRecordModeRefusalTail are the
+// ends of the storage check's refusals of a runtime directory and of a runtime
+// record that group or others can write.
+func testRuntimeDirModeRefusalTail(storage, index string) string {
+	return testRuntimeDir(index) + "; use a directory that only you can write"
+}
+
+func testRuntimeRecordModeRefusalTail(storage, index string) string {
+	return filepath.Join(testRuntimeDir(index), "ars-sync-state") + "; remove the group and other write permission from it"
+}
+
+// giveTestRuntimeDir makes owner the owner of the runtime directory and of
+// everything in it, as root in a container.
+func giveTestRuntimeDir(t *testing.T, docker testStorageCheckDocker, runtime, owner string) {
+	t.Helper()
+	docker.run(t, "run", "--rm", "--network", "none", "--user", "0:0", "-v", runtime+":/runtime",
+		"--entrypoint", "/bin/chown", testStorageCheckImage, "-R", owner, "/runtime")
 }
 
 // testRuntimeDir is the ARS runtime directory of a fixture whose index is
