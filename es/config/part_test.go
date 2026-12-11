@@ -68,21 +68,23 @@ func TestDecodePartRefusesWhatLoadRefusesInThePart(t *testing.T) {
 	for _, tc := range []struct {
 		name, document string
 		sameMessage    bool
+		absent         bool // the key is not ES's, so the part is absent
 	}{
-		{"Verification at the top level", strings.Replace(raw, `"verification":{`, `"Verification":{`, 1), true},
-		{"verification.Provenance", strings.Replace(raw, `"provenance":{`, `"Provenance":{`, 1), true},
-		{"verificatıon, with a dotless i, is not ES's key", strings.Replace(raw, `"verification":{`, `"verificat`+"ı"+`on":{`, 1), false},
-		{"key_id with a Kelvin sign", inProvenance(`"key_id"`, `"`+kelvin+`ey_id"`), true},
-		{"PUBLIC_KEY_HEX", inProvenance(`"public_key_hex"`, `"PUBLIC_KEY_HEX"`), true},
-		{"verification twice", strings.Replace(raw, `"verification":{`, `"verification":{},"verification":{`, 1), true},
-		{"provenance twice", strings.Replace(raw, `"verification":{`, `"verification":{"provenance":{},`, 1), true},
-		{"key_id twice", inProvenance(`"key_id":`, `"key_id":"x","key_id":`), true},
-		{"an unknown field in the part", inProvenance(`"algorithm"`, `"extra":1,"algorithm"`), true},
-		{"a value of the wrong type", inProvenance(`"key_id":"test-key"`, `"key_id":5`), false},
-		{"the part not an object", strings.Replace(raw, provenance, `"provenance":[]`, 1), false},
-		{"verification not an object", strings.Replace(raw, `"verification":{`, `"verification":"x","zz":{`, 1), false},
-		{"trailing data", raw + `{}`, true},
-		{"not JSON", raw[:len(raw)-1], false},
+		{"Verification at the top level", strings.Replace(raw, `"verification":{`, `"Verification":{`, 1), true, false},
+		{"verification.Provenance", strings.Replace(raw, `"provenance":{`, `"Provenance":{`, 1), true, false},
+		{"verificatıon, with a dotless i, is not ES's key", strings.Replace(raw, `"verification":{`, `"verificat`+"ı"+`on":{`, 1), false, true},
+		{"key_id with a Kelvin sign", inProvenance(`"key_id"`, `"`+kelvin+`ey_id"`), true, false},
+		{"PUBLIC_KEY_HEX", inProvenance(`"public_key_hex"`, `"PUBLIC_KEY_HEX"`), true, false},
+		{"verification twice", strings.Replace(raw, `"verification":{`, `"verification":{},"verification":{`, 1), true, false},
+		{"provenance twice", strings.Replace(raw, `"verification":{`, `"verification":{"provenance":{},`, 1), true, false},
+		{"key_id twice", inProvenance(`"key_id":`, `"key_id":"x","key_id":`), true, false},
+		{"an unknown field in the part", inProvenance(`"algorithm"`, `"extra":1,"algorithm"`), true, false},
+		{"a value of the wrong type", inProvenance(`"key_id":"test-key"`, `"key_id":5`), false, false},
+		{"the part not an object", strings.Replace(raw, provenance, `"provenance":[]`, 1), false, false},
+		{"verification not an object", strings.Replace(raw, `"verification":{`, `"verification":"x","zz":{`, 1), false, false},
+		{"verification an array", strings.Replace(raw, `"verification":{`, `"verification":[],"zz":{`, 1), false, false},
+		{"trailing data", raw + `{}`, true, false},
+		{"not JSON", raw[:len(raw)-1], false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, loadErr := Load(writeTempConfig(t, tc.document))
@@ -90,14 +92,17 @@ func TestDecodePartRefusesWhatLoadRefusesInThePart(t *testing.T) {
 				t.Fatal("control: Load accepts the document")
 			}
 			part, err := DecodePart[SignerVerifierConfig]([]byte(tc.document), "verification", "provenance")
-			if err == nil {
+			if tc.absent {
 				// A key that is not ES's leaves the part absent: Load's
 				// refusal of it is not a key rule, and Validate refuses the
 				// empty part. Both refuse the document.
-				if validateErr := part.Validate("verification.provenance"); validateErr == nil {
-					t.Fatalf("DecodePart read %+v; Load: %v", part, loadErr)
+				if err != nil || part != (SignerVerifierConfig{}) || part.Validate("verification.provenance") == nil {
+					t.Fatalf("DecodePart read %+v, %v; want the empty part Validate refuses (Load: %v)", part, err, loadErr)
 				}
 				return
+			}
+			if err == nil {
+				t.Fatalf("DecodePart read %+v; Load: %v", part, loadErr)
 			}
 			if !strings.HasPrefix(err.Error(), "decode config: ") || tc.sameMessage && err.Error() != loadErr.Error() {
 				t.Fatalf("DecodePart: %v; Load: %v", err, loadErr)
