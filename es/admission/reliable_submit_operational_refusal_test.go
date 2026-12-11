@@ -225,6 +225,30 @@ func TestOperationalHandoffRefusalRecordThatDoesNotVerifyDisclosesNothing(t *tes
 	}
 }
 
+// A delivery that finds no claim, and then loses establishment to another
+// process whose claim completes and expires before the winner is read,
+// answers the winner's expired class.
+func TestOperationalHandoffOccupiedByAnExpiredWinner(t *testing.T) {
+	ctx := context.Background()
+	f := makeOperationalFixture(t, "")
+	var winner operationalHandoffResult
+	expired := 0
+	f.domain.proof = &operationalHandoffProofHooks{beforeEstablish: func() {
+		d := f.reopen()
+		winner = f.service.handoffOperational(ctx, d, d.caller, f.raw)
+		expired, _ = d.custody.ExpireOperational(ctx, time.Now().Add(time.Hour), 8)
+	}}
+	got := f.submit()
+	f.domain.proof = nil
+	if winner.kind != operationalAccepted || expired != 1 {
+		t.Fatalf("control: the other process: %s, expired %d", operationalResultText(winner), expired)
+	}
+	if got.kind != operationalExpired || got.expired != reliablesubmit.OperationalExpiredAccepted ||
+		got.operation != reliablesubmit.OperationalEstablish || got.write != reliablesubmit.OperationalOccupied {
+		t.Fatalf("the delivery that lost establishment: %s class=%d", operationalResultText(got), got.expired)
+	}
+}
+
 // An expired claim answers the class its row records from the row alone, with
 // no exchange, on every path; another body under its key is a conflict.
 func TestOperationalHandoffExpiredClaimAnswersItsClass(t *testing.T) {
