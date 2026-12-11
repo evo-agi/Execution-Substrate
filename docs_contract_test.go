@@ -985,7 +985,8 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"A second workflow, `.github/workflows/go-macos.yml`, runs on the same events on a GitHub-hosted `macos-26` runner",
 		"a change that breaks them only on macOS passes the Linux run",
 		"The runner runs the same major version of macOS as the operator's Mac, so the tests meet the tools that this version of macOS ships, such as `/bin/bash`, `stat`, `chmod` and `/usr/bin/openssl`",
-		"runs the self-check in one job, and the units of the gate for the packages that `./scripts/...` names in the shards of `.github/ci/gate-shards-macos.txt`, with a list of its own: `.github/ci/environment-only-tests-macos.txt`, under the same rules",
+		"runs the units of the gate for the packages that `./scripts/...` names in the shards of `.github/ci/gate-shards-macos.txt`, with a list of its own: `.github/ci/environment-only-tests-macos.txt`, under the same rules",
+		"The self-check runs in the job of the shard `scripts-gate`, after its units, so that a run of the workflow takes three macOS runners and not four",
 		"`go_test_gate.py` takes that package pattern as an optional third argument; without it the gate covers every package of the module",
 		"Each macOS shard job has a limit of 120 minutes, so a test binary that hangs there also reaches the gate's limit of 60 minutes inside the job",
 		"The job `test on macOS`, the check that the branch rules require, checks the records of those shards in the same way; it runs on `ubuntu-24.04`, because it runs no test and no `go` command",
@@ -999,6 +1000,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"a time limit of 40 minutes",
 		"own limit of 90 minutes",
 		"takes up to 19 minutes on the current tree",
+		"runs the self-check in one job",
 	)
 	ciWorkflow := mustRead(t, ".github/workflows/go.yml")
 	assertContainsAll(t, "Go CI workflow matches the documented baseline", ciWorkflow,
@@ -1046,6 +1048,8 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"run: python3 -I -B .github/ci/go_test_gate_selftest.py",
 		"GATE_SHARDS: .github/ci/gate-shards-macos.txt",
 		"run: python3 -I -B .github/ci/go_test_gate.py shard \"$ENVIRONMENT_ONLY_TESTS\" \"$TESTED_PACKAGES\" \"$GATE_SHARDS\" \"$GATE_SHARD\" \"$RUNNER_TEMP/gate-record\"",
+		"      GATE_SHARD: scripts-gate\n",
+		"        shard: [scripts-observed, rest]\n",
 		"\n  test:\n    name: test on macOS\n    needs: [check, shard]\n    if: always()\n    runs-on: ubuntu-24.04\n",
 		"run: python3 -I -B .github/ci/go_test_gate.py combine \"$ENVIRONMENT_ONLY_TESTS\" \"$TESTED_PACKAGES\" \"$GATE_SHARDS\" \"$RUNNER_TEMP/gate-records\"",
 	)

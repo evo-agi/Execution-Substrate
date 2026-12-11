@@ -77,7 +77,7 @@ WORKFLOW_SHA256 = "292983825d7a8c744f7b4afef754cf2def8ac7a3540377274eb02f59d81b4
 # The workflow that runs the gate on macOS, and its SHA-256 as it was last
 # reviewed. See MacOSWorkflowKeepsWhatTheGateDependsOn.
 MACOS_WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go-macos.yml")
-MACOS_WORKFLOW_SHA256 = "66267f09fa6b8feeda2187677adfec44c0df2f36fdaafa489e5b9dbdde147bcc"
+MACOS_WORKFLOW_SHA256 = "fb7d1b6f821d1227b16eb6b622b532a02d6811aec2fb12ccbe9b29ee3cd5f95b"
 
 PASS = "pass"
 FAIL = "fail"
@@ -4725,8 +4725,8 @@ def shard_names(path):
 
 class WorkflowChecks:
     """What both workflows that run the gate share. The classes below set
-    the workflow file, its reviewed SHA-256, its shard file and the name of
-    its required check."""
+    the workflow file, its reviewed SHA-256, its shard file, the name of its
+    required check and the shards that its job check runs, if any."""
 
     @classmethod
     def setUpClass(cls):
@@ -4792,12 +4792,22 @@ class WorkflowChecks:
             if job != "test":
                 self.assertNotIn("name: " + self.required, other)
 
-    def test_the_matrix_runs_exactly_the_shards_of_the_shard_file(self):
+    def test_the_jobs_run_exactly_the_shards_of_the_shard_file(self):
+        # The job check runs the shards of check_shards, in the order of the
+        # shard file, and the matrix of the job shard runs the others, each
+        # shard once.
         matrix = [line for line in self.job["shard"] if line.startswith("shard: [")]
         self.assertEqual(len(matrix), 1, self.job["shard"])
         names = matrix[0][len("shard: ["):-1].split(", ")
-        self.assertEqual(names, shard_names(self.shards))
-        self.assertIn("GATE_SHARD: ${{ matrix.shard }}", self.job["shard"])
+        in_check = [
+            line[len("GATE_SHARD: "):] for line in self.job["check"] if line.startswith("GATE_SHARD:")
+        ]
+        self.assertEqual(in_check, self.check_shards)
+        self.assertEqual(in_check + names, shard_names(self.shards))
+        self.assertEqual(
+            [line for line in self.job["shard"] if line.startswith("GATE_SHARD:")],
+            ["GATE_SHARD: ${{ matrix.shard }}"],
+        )
         self.assertIn("fail-fast: false", self.job["shard"])
 
     def test_every_shard_keeps_its_record_and_the_required_check_reads_them(self):
@@ -4809,6 +4819,14 @@ class WorkflowChecks:
             commands_of(shard)[-1].endswith(' "$GATE_SHARD" "$RUNNER_TEMP/gate-record"'),
             shard,
         )
+        check = self.job["check"]
+        self.assertEqual(
+            [line for line in check if line.startswith("name: gate-record-")],
+            ["name: gate-record-" + name for name in self.check_shards],
+        )
+        if self.check_shards:
+            self.assertIn("path: ${{ runner.temp }}/gate-record/", check)
+            self.assertIn("if-no-files-found: error", check)
         test = self.job["test"]
         self.assertIn("pattern: gate-record-*", test)
         self.assertIn("merge-multiple: true", test)
@@ -4829,6 +4847,7 @@ class WorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
     digest_name = "WORKFLOW_SHA256"
     shards = os.path.join(HERE, "gate-shards.txt")
     required = "build, vet and test"
+    check_shards = []
 
     def test_the_gate_commands_are_present_in_their_jobs(self):
         self.assertEqual(
@@ -4990,19 +5009,20 @@ class MacOSWorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
     digest_name = "MACOS_WORKFLOW_SHA256"
     shards = os.path.join(HERE, "gate-shards-macos.txt")
     required = "test on macOS"
+    # The self-check runs in the job of this shard, after it, so that a run
+    # takes one macOS runner fewer.
+    check_shards = ["scripts-gate"]
 
     def test_the_gate_commands_are_present_in_their_jobs_for_the_named_packages(self):
-        self.assertEqual(
-            commands_of(self.job["check"])[-1:],
-            ["python3 -I -B .github/ci/go_test_gate_selftest.py"],
+        shard = (
+            'python3 -I -B .github/ci/go_test_gate.py shard "$ENVIRONMENT_ONLY_TESTS" '
+            '"$TESTED_PACKAGES" "$GATE_SHARDS" "$GATE_SHARD" "$RUNNER_TEMP/gate-record"'
         )
         self.assertEqual(
-            [c for c in commands_of(self.job["shard"]) if "go_test_gate" in c],
-            [
-                'python3 -I -B .github/ci/go_test_gate.py shard "$ENVIRONMENT_ONLY_TESTS" '
-                '"$TESTED_PACKAGES" "$GATE_SHARDS" "$GATE_SHARD" "$RUNNER_TEMP/gate-record"',
-            ],
+            [c for c in commands_of(self.job["check"]) if "go_test_gate" in c],
+            [shard, "python3 -I -B .github/ci/go_test_gate_selftest.py"],
         )
+        self.assertEqual([c for c in commands_of(self.job["shard"]) if "go_test_gate" in c], [shard])
         self.assertEqual(
             commands_of(self.job["test"]),
             [
@@ -5017,13 +5037,31 @@ class MacOSWorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
         ):
             found = [line for line in self.lines if line.startswith(name + ":")]
             self.assertEqual(found, ["%s: %s" % (name, value)] * len(found))
-        for job in ("shard", "test"):
+        for job in ("check", "shard", "test"):
             self.assertIn(
                 "ENVIRONMENT_ONLY_TESTS: .github/ci/environment-only-tests-macos.txt",
                 self.job[job],
             )
             self.assertIn("TESTED_PACKAGES: ./scripts/...", self.job[job])
             self.assertIn("GATE_SHARDS: .github/ci/gate-shards-macos.txt", self.job[job])
+
+    def test_the_job_check_keeps_the_record_of_its_shard_before_the_self_check(self):
+        # The record is kept whatever the self-check then finds. A failure
+        # of the tests of the shard stops the job before the self-check,
+        # and either failure fails the job and so the required check.
+        self.assertEqual(
+            [line[len("- name: "):] for line in self.job["check"] if line.startswith("- name: ")],
+            [
+                "Check out",
+                "Set up Go from go.mod",
+                "Show toolchain",
+                "Download modules",
+                "Verify module downloads",
+                "Test",
+                "Keep the record of this shard",
+                "Check the test gate",
+            ],
+        )
 
     def test_the_tests_run_on_macos_and_call_no_sudo(self):
         # The self-check and the shards run on macOS. The required check runs
