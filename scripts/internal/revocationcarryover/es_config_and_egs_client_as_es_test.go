@@ -12,6 +12,7 @@ import (
 	"go/token"
 	"go/types"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -103,9 +104,9 @@ func TestAppliesEveryEGSClientSettingOfES(t *testing.T) {
 // http.Client, http.Transport and tls.Config that ES builds for EGS
 // (es/admission/service.go, newDependencyClient) with the ones
 // servedRevocations builds: each literal must set the same fields, and
-// neither function may assign to a field of one of these types anywhere,
-// however it reaches it (a variable, a var declaration, an alias, a type
-// assertion). A setting the side-by-side test cannot see from inside one test
+// neither function may set a field of one of these types after its literal
+// (literalFields lists the ways it catches); newDependencyClient is also
+// pinned whole. A setting the side-by-side test cannot see from inside one test
 // process fails here: a proxy from the environment (Go reads it once per
 // process and never uses it for a loopback address), and any other field one
 // side gains. The values come from the same es.json fields on both sides,
@@ -123,14 +124,87 @@ func TestBuildsItsEGSClientWithTheFieldsESSets(t *testing.T) {
 			t.Fatalf("ES's EGS client sets %s fields %v; the command sets %v: set the same fields as ES in servedRevocations", literal, es[literal], command[literal])
 		}
 	}
+	// The whole of newDependencyClient is pinned too, so that a check ES
+	// adds there on the EGS settings, or any other change to how it builds
+	// the client, is seen (audit 02 of #122, A02-2).
+	if got := funcSource(t, "es/admission/service.go", "newDependencyClient"); got != wantDependencyClient {
+		t.Fatalf("ES builds its EGS client as\n%s\nmake servedRevocations build its client and check the settings the same way (and give TestReadsEGSsListExactlyWhenESDoes a case for the change), then update wantDependencyClient", got)
+	}
 }
 
+// funcSource returns the gofmt text, without comments, of the function named
+// name (no receiver) in the Go file at rel, named from the repository root.
+func funcSource(t *testing.T, rel, name string) string {
+	t.Helper()
+	files := token.NewFileSet()
+	file, err := parser.ParseFile(files, rel, testutil.Read(t, rel), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == name {
+			var text strings.Builder
+			if err := format.Node(&text, files, fn); err != nil {
+				t.Fatal(err)
+			}
+			return text.String()
+		}
+	}
+	t.Fatalf("%s has no function %s", rel, name)
+	return ""
+}
+
+// wantDependencyClient is newDependencyClient without its comments.
+const wantDependencyClient = `func newDependencyClient(cfg esconfig.DependencyConfig, dependencyName string) (*dependencyClient, error) {
+	certificate, err := tls.LoadX509KeyPair(cfg.ClientCertFile, cfg.ClientKeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("load client certificate: %w", err)
+	}
+
+	rootPEM, err := os.ReadFile(cfg.RootCAFile)
+	if err != nil {
+		return nil, fmt.Errorf("read root ca: %w", err)
+	}
+	rootCAs := x509.NewCertPool()
+	if !rootCAs.AppendCertsFromPEM(rootPEM) {
+		return nil, fmt.Errorf("append root ca: no valid certificates found")
+	}
+
+	baseURL, err := url.Parse(cfg.BaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse base url: %w", err)
+	}
+
+	tlsConfig := &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		RootCAs:      rootCAs,
+		ServerName:   cfg.ServerName,
+		Certificates: []tls.Certificate{certificate},
+	}
+
+	transport := &http.Transport{
+		TLSClientConfig: tlsConfig,
+	}
+
+	return &dependencyClient{
+		dependencyName: strings.TrimSpace(dependencyName),
+		baseURL:        baseURL,
+		client: &http.Client{
+			Timeout:   time.Duration(cfg.TimeoutSeconds) * time.Second,
+			Transport: observability.WrapRoundTripper("execution", strings.TrimSpace(dependencyName), true, transport),
+
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+	}, nil
+}`
+
 // TestClientFieldGuardShapes runs the guard behind
-// TestBuildsItsEGSClientWithTheFieldsESSets on small sources. It catches a
-// field set in the literal, and an assignment to a field of one of the three
-// types reached in any way within the function; it does not claim a field set
-// by another function or method that is given the value (audit 01 of #122,
-// F2: those are listed as passing here so that a change to them is seen).
+// TestBuildsItsEGSClientWithTheFieldsESSets on small sources: each shape
+// literalFields claims is refused, and what it does not claim, a function or
+// method given the value, is listed as passing so that a change to either is
+// seen (audits 01 and 02 of #122, F2 and A02-1).
 func TestClientFieldGuardShapes(t *testing.T) {
 	for _, tc := range []struct {
 		name, body string
@@ -147,10 +221,25 @@ func TestClientFieldGuardShapes(t *testing.T) {
 		{"a nested TLS field", `transport := &http.Transport{TLSClientConfig: &tls.Config{}}; transport.TLSClientConfig.InsecureSkipVerify = true`, "sets InsecureSkipVerify"},
 		{"a client field", `client := &http.Client{}; client.CheckRedirect = nil`, "sets CheckRedirect"},
 		{"a field set in a multiple assignment", `transport := &http.Transport{}; n, transport.Proxy = 1, nil; _ = n`, "sets Proxy"},
+		{"a field set with an operator", `transport := &http.Transport{}; transport.MaxIdleConns += 1`, "sets MaxIdleConns"},
+		{"a field changed with ++", `transport := &http.Transport{}; transport.MaxIdleConns++`, "changes MaxIdleConns"},
+		{"a field changed with --", `config := &tls.Config{}; config.MinVersion--`, "changes MinVersion"},
+		{"a field set by a range clause", `transport := &http.Transport{}; for _, transport.Proxy = range proxies {}`, "sets Proxy"},
+		{"a field set by a range key", `client := &http.Client{}; for client.Timeout = range timeouts {}`, "sets Timeout"},
+		{"a pointer to a field", `transport := &http.Transport{}; proxy := &transport.Proxy; *proxy = nil`, "takes the address of Proxy"},
+		{"a pointer to a field in parentheses", `transport := &http.Transport{}; use(&(transport.Proxy))`, "takes the address of Proxy"},
+		{"a write through a pointer", `transport := &http.Transport{}; *transport = *other`, "writes through a pointer"},
+		{"a write through a pointer in parentheses", `transport := &http.Transport{}; (*transport) = http.Transport{}`, "writes through a pointer"},
+		{"the variable given a new value", `transport := &http.Transport{}; transport = other.Clone()`, "gives transport a new value"},
+		{"a var given a new value", `var config = &tls.Config{}; config = nil`, "gives config a new value"},
+		{"a field set in a function literal", `transport := &http.Transport{}; func() { transport.Proxy = nil }()`, "sets Proxy"},
 		{"a literal built twice", `_ = &tls.Config{}; _ = &tls.Config{}`, "builds tls.Config twice"},
 		{"an unkeyed field", `_ = http.Client{nil, nil, nil, 0}`, "unkeyed"},
 		{"not claimed: a helper given the value", `transport := &http.Transport{}; useProxy(transport)`, ""},
 		{"not claimed: a method given the value", `transport := &http.Transport{}; transport.RegisterProtocol("x", nil)`, ""},
+		{"not claimed: reflection", `transport := &http.Transport{}; reflect.ValueOf(transport).Elem().FieldByName("Proxy").Set(proxy)`, ""},
+		{"not claimed: a wrapping round tripper", `transport := &http.Transport{}; _ = &http.Client{Transport: wrap(transport)}`, ""},
+		{"not refused: another variable given a new value", `transport := &http.Transport{}; other := transport; other = nil; _ = other`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			source := "package p\n\nfunc f() {\n\tvar n int\n\t_ = n\n\t" + tc.body + "\n}\n"
@@ -191,9 +280,20 @@ func literalFieldsIn(t *testing.T, rel, fn string) map[string][]string {
 
 // literalFields returns, for the function named fn in source, the sorted
 // field names set in each http.Client, http.Transport and tls.Config
-// composite literal. It refuses a function that builds one of them twice or
-// with an unkeyed field, and any assignment in it to a field named as one of
-// those types' fields, however the target is reached.
+// composite literal. It refuses, in that function and the function literals
+// in it:
+//   - one of those literals built twice, or with an unkeyed field;
+//   - a field named as one of those types' fields set after its literal:
+//     by an assignment (a range clause with = too), with ++ or --, or by
+//     taking its address, however the field is reached (a variable, an alias,
+//     a var declaration, a type assertion, parentheses, a star, an index);
+//   - any write through a pointer (*p = v), which can set a field or a whole
+//     value without naming either;
+//   - a new value given to a variable that holds one of those literals.
+//
+// It does not claim what a function or method given the value does with it
+// (a helper, a method such as RegisterProtocol, reflection, a wrapping round
+// tripper): TestClientFieldGuardShapes lists those as passing.
 func literalFields(name, source, fn string) (map[string][]string, error) {
 	files := token.NewFileSet()
 	file, err := parser.ParseFile(files, name, source, 0)
@@ -209,8 +309,88 @@ func literalFields(name, source, fn string) (map[string][]string, error) {
 	if body == nil {
 		return nil, fmt.Errorf("%s has no function %s", name, fn)
 	}
+	line := func(node ast.Node) int { return files.PositionFor(node.Pos(), false).Line }
+	// clientField returns the name of the first field of the three types
+	// on the way into expr, however it is reached.
+	clientField := func(expr ast.Expr) (string, bool) {
+		for expr != nil {
+			switch e := expr.(type) {
+			case *ast.SelectorExpr:
+				if clientFieldNames[e.Sel.Name] {
+					return e.Sel.Name, true
+				}
+				expr = e.X
+			case *ast.ParenExpr:
+				expr = e.X
+			case *ast.StarExpr:
+				expr = e.X
+			case *ast.IndexExpr:
+				expr = e.X
+			case *ast.TypeAssertExpr:
+				expr = e.X
+			default:
+				expr = nil
+			}
+		}
+		return "", false
+	}
+	isClientLiteral := func(expr ast.Expr) bool {
+		if unary, ok := expr.(*ast.UnaryExpr); ok && unary.Op == token.AND {
+			expr = unary.X
+		}
+		literal, ok := expr.(*ast.CompositeLit)
+		if !ok {
+			return false
+		}
+		selector, ok := literal.Type.(*ast.SelectorExpr)
+		if !ok {
+			return false
+		}
+		pkg, ok := selector.X.(*ast.Ident)
+		return ok && slices.Contains(clientLiterals, pkg.Name+"."+selector.Sel.Name)
+	}
+	// holders are the variables declared with one of the literals as value.
+	holders := map[string]bool{}
+	ast.Inspect(body, func(node ast.Node) bool {
+		switch n := node.(type) {
+		case *ast.AssignStmt:
+			if n.Tok == token.DEFINE && len(n.Lhs) == len(n.Rhs) {
+				for i, value := range n.Rhs {
+					if ident, ok := n.Lhs[i].(*ast.Ident); ok && isClientLiteral(value) {
+						holders[ident.Name] = true
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			if len(n.Names) == len(n.Values) {
+				for i, value := range n.Values {
+					if isClientLiteral(value) {
+						holders[n.Names[i].Name] = true
+					}
+				}
+			}
+		}
+		return true
+	})
 	fields := map[string][]string{}
 	var refused error
+	write := func(target ast.Expr, how string) {
+		if refused != nil {
+			return
+		}
+		if field, ok := clientField(target); ok {
+			refused = fmt.Errorf("%s in %s %s %s after building its value (line %d): set it in the literal", fn, name, how, field, line(target))
+			return
+		}
+		inner := ast.Unparen(target)
+		if _, ok := inner.(*ast.StarExpr); ok {
+			refused = fmt.Errorf("%s in %s writes through a pointer (line %d): set the field in its literal", fn, name, line(target))
+			return
+		}
+		if ident, ok := inner.(*ast.Ident); ok && holders[ident.Name] {
+			refused = fmt.Errorf("%s in %s gives %s a new value after building it (line %d)", fn, name, ident.Name, line(target))
+		}
+	}
 	ast.Inspect(body, func(node ast.Node) bool {
 		if refused != nil {
 			return false
@@ -245,26 +425,32 @@ func literalFields(name, source, fn string) (map[string][]string, error) {
 			slices.Sort(names)
 			fields[literal] = names
 		case *ast.AssignStmt:
-			for _, target := range n.Lhs {
-				for expr := target; expr != nil; {
-					switch e := expr.(type) {
-					case *ast.SelectorExpr:
-						if clientFieldNames[e.Sel.Name] {
-							refused = fmt.Errorf("%s in %s sets %s after building its value (line %d): set it in the literal", fn, name, e.Sel.Name, files.PositionFor(target.Pos(), false).Line)
-							return false
-						}
-						expr = e.X
-					case *ast.ParenExpr:
-						expr = e.X
-					case *ast.StarExpr:
-						expr = e.X
-					case *ast.IndexExpr:
-						expr = e.X
-					case *ast.TypeAssertExpr:
-						expr = e.X
-					default:
-						expr = nil
+			if n.Tok != token.DEFINE {
+				for _, target := range n.Lhs {
+					write(target, "sets")
+				}
+			} else {
+				for _, target := range n.Lhs {
+					if _, ok := target.(*ast.Ident); !ok {
+						write(target, "sets")
 					}
+				}
+			}
+		case *ast.IncDecStmt:
+			write(n.X, "changes")
+		case *ast.RangeStmt:
+			if n.Tok == token.ASSIGN {
+				for _, target := range []ast.Expr{n.Key, n.Value} {
+					if target != nil {
+						write(target, "sets")
+					}
+				}
+			}
+		case *ast.UnaryExpr:
+			if n.Op == token.AND {
+				if field, ok := clientField(n.X); ok {
+					refused = fmt.Errorf("%s in %s takes the address of %s (line %d): set it in the literal", fn, name, field, line(n))
+					return false
 				}
 			}
 		}
@@ -273,49 +459,251 @@ func literalFields(name, source, fn string) (map[string][]string, error) {
 	return fields, refused
 }
 
-// TestFollowsEveryPlaceESReadsItsParts lists every place ES's own code (the
-// non-test Go files under es/) reads verification.provenance or
-// dependencies.execution_governance of its config, or hands verification or
-// dependencies on whole. The command reads both parts as ES's loader does,
-// checks them with their own Validate and builds its provenance key and EGS
-// client as ES builds its own; a check or a change of the value made
-// anywhere else would leave it reading what ES refuses, as the copy of the
-// checks did before this test (audit 01 of #122, F4). A new place fails
-// this test until the command does the same and the place is listed here.
+// TestFollowsEveryPlaceESReadsItsParts pins every place where code that
+// imports ES's config package reads verification.provenance or
+// dependencies.execution_governance, and what it does there (partReadSites
+// says exactly what is pinned). The command reads both parts as ES's loader
+// does, checks them with their own Validate and builds its provenance key and
+// EGS client as ES builds its own; a check made anywhere else would leave it
+// accepting what ES refuses, as the copy of the checks did before this test
+// (audits 01 and 02 of #122, F4 and A02-2). A change fails this test until
+// the command does the same and the list here is updated.
 func TestFollowsEveryPlaceESReadsItsParts(t *testing.T) {
 	want := []string{
-		"es/admission/service.go NewService cfg.Dependencies.ExecutionGovernance",
-		"es/admission/service.go NewService cfg.Verification.Provenance",
-		"es/config/config.go Config.Validate c.Dependencies.ExecutionGovernance",
-		"es/config/config.go Config.Validate c.Verification.Provenance",
-		"es/config/config.go Config.Validate c.Verification.Provenance",
+		"es/admission/reliable_submit_operational_admission.go (*Service).confirmOperationalAdmission uses .egsClient in: s.egsClient",
+		"es/admission/reliable_submit_operational_admission.go (*Service).confirmOperationalAdmission uses .egsClient in: s.egsClient.client",
+		"es/admission/reliable_submit_operational_admission.go (*Service).operationalAdmissionContent uses .provenanceVerifier in: s.provenanceVerifier",
+		"es/admission/reliable_submit_operational_admission.go (*Service).operationalAdmissionContent uses .provenanceVerifier in: s.provenanceVerifier",
+		"es/admission/service.go (*Service).fetchVerifiedTrustModel uses .egsClient in: s.egsClient.client.Timeout",
+		"es/admission/service.go (*Service).fetchVerifiedTrustModel uses .egsClient in: s.egsClient.get(requestCtx, \"/v1/trust-model\")",
+		"es/admission/service.go (*Service).prepareArtifactFromEvidenceRecord uses .provenanceVerifier in: s.provenanceVerifier.algorithm",
+		"es/admission/service.go (*Service).prepareArtifactFromEvidenceRecord uses .provenanceVerifier in: s.provenanceVerifier.keyID",
+		"es/admission/service.go (*Service).prepareArtifactFromEvidenceRecord uses .provenanceVerifier in: s.provenanceVerifier.publicKey",
+		"es/admission/service.go NewService reads cfg.Dependencies.ExecutionGovernance in: egsClient, err := newDependencyClient(cfg.Dependencies.ExecutionGovernance, \"execution-governance\")",
+		"es/admission/service.go NewService reads cfg.Verification.Provenance in: provenanceVerifier, err := newEd25519Verifier(cfg.Verification.Provenance)",
+		"es/admission/service.go NewService uses egsClient in: Service{egsClient: egsClient}",
+		"es/admission/service.go NewService uses provenanceVerifier in: Service{provenanceVerifier: provenanceVerifier}",
+		"es/config/config.go (Config).Validate reads c.Dependencies.ExecutionGovernance in: err := c.Dependencies.ExecutionGovernance.Validate(\"dependencies.execution_governance\")",
+		"es/config/config.go (Config).Validate reads c.Verification.Provenance in: err := c.AdmissionPolicy.WorkloadGrants.validateAgainstConfig(\"admission_policy.workload_grants\", c.Verification.Provenance.KeyID, c.Authorization.AllowedSPIFFEPathPrefixes)",
+		"es/config/config.go (Config).Validate reads c.Verification.Provenance in: err := c.Verification.Provenance.Validate(\"verification.provenance\")",
 	}
-	var got []string
-	err := filepath.WalkDir(testutil.Path("es"), func(path string, entry os.DirEntry, err error) error {
-		if err != nil || entry.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+	sources := esConfigImporterSources(t)
+	for _, rel := range []string{"cmd/es/main.go", "es/admission/service.go", "es/app/app.go", "es/config/config.go"} {
+		if _, ok := sources[rel]; !ok {
+			t.Fatalf("control: the walk did not read %s", rel)
+		}
+	}
+	got, err := partReadSites(sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ES reads verification.provenance or dependencies.execution_governance, or uses what it builds from them, at\n%s\nwant\n%s\nmake the carry-over command read and check the part as each changed place does, then update this list", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// TestPartReadSiteShapes runs partReadSites on a small package shaped like
+// ES's (a part read where a verifier is built, the verifier kept in a field
+// and used elsewhere): each change partReadSites claims changes its list,
+// and each change it does not claim is listed as leaving it the same
+// (audit 02 of #122, A02-2).
+func TestPartReadSiteShapes(t *testing.T) {
+	const base = `package p
+
+func NewService(cfg Config) (*Service, error) {
+	verifier, err := newVerifier(cfg.Verification.Provenance)
+	if err != nil {
+		return nil, err
+	}
+	return &Service{verifier: verifier}, nil
+}
+
+func newVerifier(c SignerConfig) (*Verifier, error) {
+	return &Verifier{keyID: c.KeyID}, nil
+}
+
+func (s *Service) check(record Record) bool {
+	if s.verifier == nil {
+		return false
+	}
+	verifier := s.verifier
+	return record.KeyID == verifier.keyID
+}
+`
+	wantBase := []string{
+		"p/p.go (*Service).check uses .verifier in: s.verifier",
+		"p/p.go (*Service).check uses .verifier in: s.verifier",
+		"p/p.go NewService reads cfg.Verification.Provenance in: verifier, err := newVerifier(cfg.Verification.Provenance)",
+		"p/p.go NewService uses verifier in: Service{verifier: verifier}",
+	}
+	got, err := partReadSites(map[string]string{"p/p.go": base})
+	if err != nil || !slices.Equal(got, wantBase) {
+		t.Fatalf("partReadSites on the base: %v\n%s", err, strings.Join(got, "\n"))
+	}
+	for _, tc := range []struct {
+		name, old, new string
+		claimed        bool
+	}{
+		{"a new read of a part", "\treturn &Service{verifier: verifier}, nil", "\t_ = cfg.Dependencies.ExecutionGovernance.BaseURL\n\treturn &Service{verifier: verifier}, nil", true},
+		{"a part handed on whole", "\treturn &Service{verifier: verifier}, nil", "\tcheckAll(cfg.Verification)\n\treturn &Service{verifier: verifier}, nil", true},
+		{"a local copy at a listed place", "\tverifier, err := newVerifier(cfg.Verification.Provenance)", "\tprovenance := cfg.Verification.Provenance\n\tverifier, err := newVerifier(provenance)", true},
+		{"a check at a listed place", "newVerifier(cfg.Verification.Provenance)", "newVerifier(checked(cfg.Verification.Provenance))", true},
+		{"a check on the built value", "\treturn &Service{verifier: verifier}, nil", "\tif verifier.keyID == \"\" {\n\t\treturn nil, nil\n\t}\n\treturn &Service{verifier: verifier}, nil", true},
+		{"the built value kept in another field", "&Service{verifier: verifier}", "&Service{verifier: verifier, backup: verifier}", true},
+		{"a new use of the field", "func (s *Service) check(", "func (s *Service) refuse() bool { return s.verifier == nil }\n\nfunc (s *Service) check(", true},
+		{"another selector of the field", "verifier := s.verifier\n", "verifier := s.verifier.primary\n", true},
+		{"the field handed on", "return record.KeyID == verifier.keyID", "return record.KeyID == verifier.keyID && verify(s.verifier)", true},
+		{"a package-level read", "func newVerifier(", "var defaultKeyID = loaded.Verification.Provenance.KeyID\n\nfunc newVerifier(", true},
+		{"not claimed: a check inside a function given the part", "\treturn &Verifier{keyID: c.KeyID}, nil", "\tif c.KeyID == \"\" {\n\t\treturn nil, nil\n\t}\n\treturn &Verifier{keyID: c.KeyID}, nil", false},
+		{"not claimed: a change around a use of the field", "\tverifier := s.verifier\n", "\tif record.KeyID == \"\" {\n\t\treturn false\n\t}\n\tverifier := s.verifier\n", false},
+		{"not claimed: a check on a local copy of the field", "return record.KeyID == verifier.keyID", "return verifier.keyID != \"\" && record.KeyID == verifier.keyID", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if strings.Count(base, tc.old) != 1 {
+				t.Fatalf("control: %q occurs %d times", tc.old, strings.Count(base, tc.old))
+			}
+			changed, err := partReadSites(map[string]string{"p/p.go": strings.Replace(base, tc.old, tc.new, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(changed, wantBase) != tc.claimed {
+				t.Fatalf("claimed %t, but partReadSites lists\n%s", tc.claimed, strings.Join(changed, "\n"))
+			}
+		})
+	}
+}
+
+// esConfigImporterSources returns, by path from the repository root, the
+// non-test Go files of every package that imports ES's config package (ES's
+// own packages, cmd/es and other tools), with es/config itself and without
+// this command.
+func esConfigImporterSources(t *testing.T) map[string]string {
+	t.Helper()
+	root := testutil.Path(".")
+	byDir := map[string][]string{}
+	importers := map[string]bool{"es/config": true}
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
 			return err
 		}
-		rel, err := filepath.Rel(testutil.Path("."), path)
+		if entry.IsDir() {
+			if name := entry.Name(); path != root && (strings.HasPrefix(name, ".") || name == "testdata" || name == "vendor") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
 		if err != nil {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
-		file, err := parser.ParseFile(token.NewFileSet(), rel, mustRead(t, path), 0)
+		dir := filepath.ToSlash(filepath.Dir(rel))
+		byDir[dir] = append(byDir[dir], rel)
+		file, err := parser.ParseFile(token.NewFileSet(), rel, mustRead(t, path), parser.ImportsOnly)
 		if err != nil {
 			return err
 		}
-		for _, decl := range file.Decls {
-			name := ""
-			if fn, ok := decl.(*ast.FuncDecl); ok {
-				name = fn.Name.Name
-				if fn.Recv != nil && len(fn.Recv.List) == 1 {
-					receiver := fn.Recv.List[0].Type
-					if star, ok := receiver.(*ast.StarExpr); ok {
-						receiver = star.X
-					}
-					name = types.ExprString(receiver) + "." + name
-				}
+		for _, spec := range file.Imports {
+			if spec.Path.Value == strconv.Quote("execution-substrate/es/config") {
+				importers[dir] = true
 			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(importers, "scripts/internal/revocationcarryover")
+	sources := map[string]string{}
+	for dir := range importers {
+		for _, rel := range byDir[dir] {
+			sources[rel] = testutil.Read(t, rel)
+		}
+	}
+	return sources
+}
+
+// partReadSites lists, sorted, for the Go files in sources (by path):
+//   - each read of a Provenance or ExecutionGovernance field, and each
+//     Verification or Dependencies value used whole, with the statement it
+//     is in, so that a local copy taken there or another use of it in that
+//     statement changes the entry;
+//   - each use, in the same function, of a variable that statement assigns
+//     (other than err), such as the verifier or client built from the part,
+//     with the statement it is in, or the field of the composite literal
+//     that keeps it;
+//   - each selector of such a field anywhere in the files of the same
+//     package, with the selector chain or call it is in.
+//
+// It does not claim what happens inside a function given one of these values
+// (newEd25519Verifier and newDependencyClient are pinned by their own source
+// instead), a check on a local copy of such a field, nor a change around an
+// entry that leaves its text the same: TestPartReadSiteShapes lists these.
+func partReadSites(sources map[string]string) ([]string, error) {
+	files := token.NewFileSet()
+	parsed := map[string]*ast.File{}
+	paths := slices.Sorted(maps.Keys(sources))
+	for _, rel := range paths {
+		file, err := parser.ParseFile(files, rel, sources[rel], 0)
+		if err != nil {
+			return nil, err
+		}
+		parsed[rel] = file
+	}
+	firstLine := func(node ast.Node) string {
+		var text strings.Builder
+		if err := format.Node(&text, files, node); err != nil {
+			return fmt.Sprintf("<%v>", err)
+		}
+		line, _, _ := strings.Cut(text.String(), "\n")
+		return strings.TrimSpace(line)
+	}
+	funcName := func(decl ast.Decl) string {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok {
+			return "(package level)"
+		}
+		if fn.Recv == nil || len(fn.Recv.List) != 1 {
+			return fn.Name.Name
+		}
+		return "(" + types.ExprString(fn.Recv.List[0].Type) + ")." + fn.Name.Name
+	}
+	// walk calls visit with each node and the nodes around it, innermost last.
+	walk := func(root ast.Node, visit func(node ast.Node, stack []ast.Node)) {
+		var stack []ast.Node
+		ast.Inspect(root, func(node ast.Node) bool {
+			if node == nil {
+				stack = stack[:len(stack)-1]
+				return true
+			}
+			visit(node, stack)
+			stack = append(stack, node)
+			return true
+		})
+	}
+	innermostStmt := func(stack []ast.Node) ast.Stmt {
+		for i := len(stack) - 1; i >= 0; i-- {
+			if stmt, ok := stack[i].(ast.Stmt); ok {
+				return stmt
+			}
+		}
+		return nil
+	}
+	var records []string
+	followed := map[string]map[string]bool{} // package directory -> field names
+	follow := func(rel, field string) {
+		dir := filepath.ToSlash(filepath.Dir(rel))
+		if followed[dir] == nil {
+			followed[dir] = map[string]bool{}
+		}
+		followed[dir][field] = true
+	}
+	for _, rel := range paths {
+		for _, decl := range parsed[rel].Decls {
+			name := funcName(decl)
 			selected := map[ast.Expr]bool{}
 			ast.Inspect(decl, func(node ast.Node) bool {
 				if selector, ok := node.(*ast.SelectorExpr); ok {
@@ -323,31 +711,108 @@ func TestFollowsEveryPlaceESReadsItsParts(t *testing.T) {
 				}
 				return true
 			})
-			ast.Inspect(decl, func(node ast.Node) bool {
+			built := map[string]bool{}
+			walk(decl, func(node ast.Node, stack []ast.Node) {
 				selector, ok := node.(*ast.SelectorExpr)
 				if !ok {
-					return true
+					return
 				}
+				read := ""
 				switch selector.Sel.Name {
 				case "Provenance", "ExecutionGovernance":
-					got = append(got, rel+" "+name+" "+types.ExprString(selector))
+					read = types.ExprString(selector)
 				case "Verification", "Dependencies":
 					if !selected[selector] {
-						got = append(got, rel+" "+name+" "+types.ExprString(selector)+" (whole)")
+						read = types.ExprString(selector) + " (whole)"
 					}
 				}
-				return true
+				if read == "" {
+					return
+				}
+				stmt := innermostStmt(stack)
+				if stmt == nil {
+					records = append(records, rel+" "+name+" reads "+read)
+					return
+				}
+				records = append(records, rel+" "+name+" reads "+read+" in: "+firstLine(stmt))
+				if assign, ok := stmt.(*ast.AssignStmt); ok {
+					for _, target := range assign.Lhs {
+						if ident, ok := target.(*ast.Ident); ok && ident.Name != "_" && ident.Name != "err" {
+							built[ident.Name] = true
+						}
+					}
+				}
+				if pair, ok := stack[len(stack)-1].(*ast.KeyValueExpr); ok && pair.Value == ast.Expr(selector) {
+					if key, ok := pair.Key.(*ast.Ident); ok {
+						follow(rel, key.Name)
+					}
+				}
+			})
+			if len(built) == 0 {
+				continue
+			}
+			walk(decl, func(node ast.Node, stack []ast.Node) {
+				ident, ok := node.(*ast.Ident)
+				if !ok || !built[ident.Name] || len(stack) == 0 {
+					return
+				}
+				parent := stack[len(stack)-1]
+				if assign, ok := parent.(*ast.AssignStmt); ok && slices.Contains(assign.Lhs, ast.Expr(ident)) {
+					return // the statement that builds it
+				}
+				if pair, ok := parent.(*ast.KeyValueExpr); ok {
+					if pair.Key == ast.Expr(ident) {
+						return // a field named like it
+					}
+					if key, ok := pair.Key.(*ast.Ident); ok && len(stack) > 1 {
+						if literal, ok := stack[len(stack)-2].(*ast.CompositeLit); ok {
+							records = append(records, rel+" "+name+" uses "+ident.Name+" in: "+types.ExprString(literal.Type)+"{"+key.Name+": "+ident.Name+"}")
+							follow(rel, key.Name)
+							return
+						}
+					}
+				}
+				if selector, ok := parent.(*ast.SelectorExpr); ok && selector.Sel == ident {
+					return // a field or method named like it
+				}
+				stmt := innermostStmt(stack)
+				if stmt == nil {
+					records = append(records, rel+" "+name+" uses "+ident.Name)
+					return
+				}
+				records = append(records, rel+" "+name+" uses "+ident.Name+" in: "+firstLine(stmt))
 			})
 		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
-	slices.Sort(got)
-	if !slices.Equal(got, want) {
-		t.Fatalf("ES reads verification.provenance or dependencies.execution_governance at\n%s\nwant\n%s\nmake the carry-over command read and check the part as each new place does, then list it here", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	for _, rel := range paths {
+		fields := followed[filepath.ToSlash(filepath.Dir(rel))]
+		if len(fields) == 0 {
+			continue
+		}
+		for _, decl := range parsed[rel].Decls {
+			name := funcName(decl)
+			walk(decl, func(node ast.Node, stack []ast.Node) {
+				selector, ok := node.(*ast.SelectorExpr)
+				if !ok || !fields[selector.Sel.Name] {
+					return
+				}
+				var chain ast.Node = selector
+				for i := len(stack) - 1; i >= 0; i-- {
+					if outer, ok := stack[i].(*ast.SelectorExpr); ok && outer.X == chain {
+						chain = outer
+						continue
+					}
+					if call, ok := stack[i].(*ast.CallExpr); ok && call.Fun == chain {
+						chain = call
+					}
+					break
+				}
+				records = append(records, rel+" "+name+" uses ."+selector.Sel.Name+" in: "+types.ExprString(chain.(ast.Expr)))
+			})
+		}
 	}
+	slices.Sort(records)
+	return records, nil
 }
 
 // TestBuildsItsVerifierAndReadsEGSsAnswerAsESDoes pins the two other places
@@ -533,7 +998,8 @@ func TestRefusesWhatESsLoaderRefusesInItsParts(t *testing.T) {
 	base := strings.TrimSuffix(string(mustRead(t, f.esPath)), "\n")
 	provenance := `"provenance":{"algorithm":"ed25519","key_id":"` + f.keyID + `","public_key_hex":"` + f.keyHex + `"}`
 	egsStart := `"execution_governance":{"base_url":"`
-	for _, control := range []string{provenance, egsStart, `"dependencies":{`, `"verification":{`} {
+	egsObject := regexp.MustCompile(`"execution_governance":\{[^{}]*\}`).FindString(base)
+	for _, control := range []string{provenance, provenance + ",", egsStart, "," + egsObject, `"dependencies":{`, `"verification":{`, `"trust_model":{`, `"artifact_registry":{`} {
 		if strings.Count(base, control) != 1 {
 			t.Fatalf("control: the fixture's es.json holds %q %d times", control, strings.Count(base, control))
 		}
@@ -543,6 +1009,18 @@ func TestRefusesWhatESsLoaderRefusesInItsParts(t *testing.T) {
 	}
 	inProvenance := func(old, new string) func(string) string {
 		return replace(provenance, strings.Replace(provenance, old, new, 1))
+	}
+	// moved takes a part out of its own place and puts it in front of the
+	// text at, so that it is absent at its own path.
+	moved := func(part, at, put string) func(string) string {
+		return func(doc string) string {
+			if part == provenance {
+				doc = strings.Replace(doc, provenance+",", ``, 1)
+			} else {
+				doc = strings.Replace(doc, ","+egsObject, ``, 1)
+			}
+			return strings.Replace(doc, at, put, 1)
+		}
 	}
 	kelvin, longS := string(rune(0x212a)), string(rune(0x17f))
 	type part int
@@ -577,6 +1055,15 @@ func TestRefusesWhatESsLoaderRefusesInItsParts(t *testing.T) {
 		{"provenance not an object", replace(provenance, `"provenance":5`), provenancePartOnly, false},
 		{"verification not an object", replace(`"verification":{`, `"verification":5,"zz":{`), provenancePartOnly, false},
 		{"provenance null", replace(provenance, `"provenance":null`), provenancePartOnly, true},
+		// A part at another nesting level, absent at its own path, is not
+		// read (audit 02 of #122, A02-3).
+		{"provenance at the top level, verification renamed", moved(provenance, `"verification":{`, provenance+`,"verification_moved":{`), provenancePartOnly, false},
+		{"provenance at the top level beside verification", moved(provenance, `"verification":{`, provenance+`,"verification":{`), provenancePartOnly, false},
+		{"provenance in dependencies", moved(provenance, `"dependencies":{`, `"dependencies":{`+provenance+`,`), provenancePartOnly, false},
+		{"provenance one level down in trust_model", moved(provenance, `"trust_model":{`, `"trust_model":{`+provenance+`,`), provenancePartOnly, false},
+		{"execution_governance at the top level, dependencies renamed", moved(egsObject, `"dependencies":{`, egsObject+`,"dependencies_moved":{`), egsPartOnly, false},
+		{"execution_governance in verification", moved(egsObject, `"verification":{`, `"verification":{`+egsObject+`,`), egsPartOnly, false},
+		{"execution_governance one level down in artifact_registry", moved(egsObject, `"artifact_registry":{`, `"artifact_registry":{`+egsObject+`,`), egsPartOnly, false},
 		{"no provenance", replace(provenance+",", ``), provenancePartOnly, true},
 		{"a timeout given as text", func(doc string) string {
 			return regexp.MustCompile(`("execution_governance":\{[^}]*"timeout_seconds":)(\d+)`).ReplaceAllString(doc, `$1"$2"`)
@@ -647,9 +1134,13 @@ func TestReadsOnlyTheProvenanceKeyOfABackup(t *testing.T) {
 		"no EGS settings": func(doc map[string]any) {
 			delete(doc["dependencies"].(map[string]any), "execution_governance")
 		},
-		"EGS settings ES refuses": func(doc map[string]any) {
+		"EGS settings a key rule refuses": func(doc map[string]any) {
 			egs := doc["dependencies"].(map[string]any)["execution_governance"].(map[string]any)
-			egs["base_url"], egs["Timeout_Seconds"] = "http://egs.internal", 0
+			egs["Timeout_Seconds"] = 0
+		},
+		"EGS settings Validate refuses": func(doc map[string]any) {
+			egs := doc["dependencies"].(map[string]any)["execution_governance"].(map[string]any)
+			egs["base_url"] = "http://egs.internal"
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

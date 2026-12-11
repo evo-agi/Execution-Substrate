@@ -30,8 +30,23 @@ func TestDecodePartReadsAPartAsLoadReadsIt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("control: %v", err)
 	}
-	escaped := strings.Replace(raw, `"provenance":{`, `"provenance":{`, 1)
-	for name, document := range map[string]string{"exact keys": raw, "a key spelled with an escape": escaped} {
+	// Two keys on the paths and one inside a part, each with one letter
+	// written as a JSON escape: encoding/json decodes them to ES's exact
+	// spelling, and so must the key rules.
+	escaped := raw
+	for _, change := range [][2]string{
+		{`"provenance":{"algorithm":"ed25519","key_id":`, `"\u0070rovenance":{"algorithm":"ed25519","\u006bey_id":`},
+		{`"dependencies":{`, `"dependencie\u0073":{`},
+	} {
+		if strings.Count(escaped, change[0]) != 1 {
+			t.Fatalf("control: %s occurs %d times", change[0], strings.Count(escaped, change[0]))
+		}
+		escaped = strings.Replace(escaped, change[0], change[1], 1)
+	}
+	if escaped == raw || strings.Count(escaped, `\u00`) != 3 {
+		t.Fatal("control: the escaped document is not as this test expects")
+	}
+	for name, document := range map[string]string{"exact keys": raw, "keys spelled with an escape": escaped} {
 		t.Run(name, func(t *testing.T) {
 			provenance, err := DecodePart[SignerVerifierConfig]([]byte(document), "verification", "provenance")
 			if err != nil || provenance != cfg.Verification.Provenance {
@@ -177,6 +192,7 @@ func TestDecodePartReadsThePartOfADocumentLoadRefusesElsewhere(t *testing.T) {
 }
 
 func TestDecodePartAbsentAndNullParts(t *testing.T) {
+	const provenance = `{"algorithm":"ed25519","key_id":"k","public_key_hex":"00"}`
 	for name, document := range map[string]string{
 		"null document":           `null`,
 		"no verification":         `{"http":{}}`,
@@ -185,6 +201,15 @@ func TestDecodePartAbsentAndNullParts(t *testing.T) {
 		"provenance null":         `{"verification":{"provenance":null}}`,
 		"an empty provenance":     `{"verification":{"provenance":{}}}`,
 		"white space around null": " \n{\"verification\":{\"provenance\": null }}\n",
+		// A part at another nesting level is not the part (audit 02 of
+		// #122, A02-3): it is read only at its own path.
+		"provenance at the top level, no verification":         `{"provenance":` + provenance + `,"verification_moved":{"trust_model":{}}}`,
+		"provenance at the top level beside verification":      `{"provenance":` + provenance + `,"verification":{"trust_model":{}}}`,
+		"provenance in a sibling container":                    `{"dependencies":{"provenance":` + provenance + `},"verification":{"trust_model":{}}}`,
+		"provenance one level down in a sibling":               `{"verification":{"trust_model":{"provenance":` + provenance + `}}}`,
+		"provenance one level down in itself":                  `{"verification":{"provenance_moved":{"provenance":` + provenance + `}}}`,
+		"verification one level down in a sibling":             `{"dependencies":{"verification":{"provenance":` + provenance + `}}}`,
+		"provenance under verification's container at the top": `{"zz":{"verification":{"provenance":` + provenance + `}}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			part, err := DecodePart[SignerVerifierConfig]([]byte(document), "verification", "provenance")
