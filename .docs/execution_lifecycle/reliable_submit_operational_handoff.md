@@ -229,6 +229,15 @@ constraint in place, and two codec-5 rules change:
   retention state and the reason after the predecessor revision; a reader
   recomputes it from the row and refuses a row whose descriptor differs.
 
+A row that holds a receipt or a refusal record answers `accepted` or
+`rejected` for the life of the installation once it expires, and its custody
+object may then be gone. So before such a row expires, expiry verifies the
+receipt or the refusal record against the row's authenticated custody
+original, as a resend does. If that evidence does not verify, no row of the
+batch expires, the expiry answers an integrity failure, and the claim stays
+active and keeps answering one. A row that gains such evidence after it was
+checked is left for a later expiry.
+
 An expired claim answers from its row alone and never reads its custody
 object. A resend of the same body gets the class the row records: `accepted`
 for phase 6; `rejected` for phase 7 and for a row without a dispatch marker,
@@ -1405,6 +1414,7 @@ Use SHA-256 unless HMAC is named.
 | C job correlation carrier | HMAC-SHA-256 binding key over `ESOHCOR1`, O, F(run), S, D, P, L. Encode 64 lowercase hex in exactly `Job.Meta["es_operational_correlation_v1"]`. |
 | W durable positive observation ref | HMAC-SHA-256 binding key over `ESOHEVD1`, O, F(run), S, D, P, L, u64 initial index, raw 16-byte evaluation UUID |
 | R durable receipt ref | HMAC-SHA-256 binding key over `ESOHREC1`, O, F(run), S, D, P, L, W |
+| N durable refusal record ref | HMAC-SHA-256 binding key over `ESOHREF1`, O, F(run), S, D, P, L, SHA-256 B32 of the exact registration body sent, u16 HTTP status (401 or 403) |
 
 L is the SHA-256 of its preimage. Stage identity encoding is type u8 (1
 directory, 2 regular), u64 device, u64 inode, u32 uid, u32 gid, u32 POSIX mode
@@ -1564,9 +1574,13 @@ A registration that Nomad answers with HTTP 401 or 403 is a definite refusal
 and in the qualified Nomad version every path that answers 401 or 403 to
 `POST /v1/jobs` ends before the registration's Raft write. In Nomad v2.1.1
 (`d0f21042997689c7690421ede8849be694e2ce46`) the HTTP layer answers 403 only
-for an error that ends in `Permission denied`, `ACL token not found` or the
-registration-disabled error
+for an error that carries its own HTTP code or that ends in
+`Permission denied`, `ACL token not found` or the registration-disabled error
 ([errCodeFromHandler](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/command/agent/http.go#L752-L779)).
+On this path the coded errors carry 400 or 405
+([`JobsRequest`](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/command/agent/job_endpoint.go#L28-L37),
+[`jobUpdate`](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/command/agent/job_endpoint.go#L555-L614)),
+and `Job.Register` returns no coded error.
 [`Job.Register`](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/nomad/job_endpoint.go#L93-L111) and
 [`doRegister`](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/nomad/job_endpoint.go#L115-L207) return each of those
 before the [Raft apply](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/nomad/job_endpoint.go#L342-L362), and after it

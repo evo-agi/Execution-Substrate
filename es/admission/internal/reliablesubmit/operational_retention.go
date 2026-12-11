@@ -2,8 +2,11 @@ package reliablesubmit
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // maxOperationalExpiryBatch bounds the rows one expiry turn writes, so the
@@ -21,6 +24,15 @@ SET revision=?, updated_at_unix_ns=?, retention_state=3, unavailable_at_unix_ns=
     last_mutation_ref=?, latest_operation_kind=10, latest_operation_input_digest=?
 WHERE claim_rowid=? AND codec_version=5 AND revision=? AND retention_state=1`
 
+// OperationalTerminalVerifier verifies, before a claim expires, the evidence
+// its accepted or refused answer rests on. It authenticates the original the
+// view holds, as the verify callback of WithOperationalOriginal does, and
+// returns the match for that original and the check that the access's
+// receipt or refusal record verifies for it. The store calls it for one
+// claim at a time, outside the writer turn, and calls the returned check at
+// most once, with the access and projection of the same claim.
+type OperationalTerminalVerifier func(*OperationalOriginalView) (OperationalOriginalMatch, func(*OperationalAccess, OperationalProjection) bool, error)
+
 // ExpireOperational expires, in one writer turn, at most limit active codec-5
 // claims last written before cutoff, oldest first (operation 10). Each row
 // moves once to the tombstoned retention state with the reason "retention"
@@ -28,11 +40,24 @@ WHERE claim_rowid=? AND codec_version=5 AND revision=? AND retention_state=1`
 // object for deletion. Expiry sends nothing and needs neither an enabled
 // admission row nor an active key. The count is the number of rows this turn
 // expired: it is meaningful only when the turn committed.
-func (c *OperationalCustody) ExpireOperational(ctx context.Context, cutoff time.Time, limit int) (int, OperationalCheck) {
+//
+// A claim that holds a receipt or a refusal record answers accepted or
+// rejected for the life of the installation once it expires, and the custody
+// object that evidence is checked against may then be gone. So before the
+// turn, each such candidate's evidence is verified against its original with
+// verify and keys. If one does not verify, nothing is expired: the call
+// answers an integrity failure and the claim stays active, answering one. A
+// claim the turn finds holding evidence that was not verified at the same
+// revision is left for a later turn.
+//
+// It holds the custody lock in read mode, which is not reentrant: it must not
+// be called from a callback of a borrow on the same handle.
+func (c *OperationalCustody) ExpireOperational(ctx context.Context, cutoff time.Time, limit int, keys PrivateReplayKeys,
+	verify OperationalTerminalVerifier) (int, OperationalCheck) {
 	if c == nil || c.self != c {
 		return 0, operationalRefusal(OperationalClosed)
 	}
-	if ctx.Err() != nil || cutoff.UnixNano() <= 0 || limit < 1 || limit > maxOperationalExpiryBatch {
+	if ctx.Err() != nil || cutoff.UnixNano() <= 0 || limit < 1 || limit > maxOperationalExpiryBatch || !keys.valid || verify == nil {
 		return 0, operationalRefusal(operationalFailureReason(ctx, OperationalIntegrity))
 	}
 	c.mu.RLock()
@@ -40,7 +65,14 @@ func (c *OperationalCustody) ExpireOperational(ctx context.Context, cutoff time.
 	if c.base == nil {
 		return 0, operationalRefusal(OperationalClosed)
 	}
+	if c.qualify() != nil {
+		return 0, operationalRefusal(OperationalIntegrity)
+	}
 	s := c.base.store
+	verified, reason := c.verifyOperationalTerminals(ctx, cutoff, limit, keys, verify)
+	if reason != OperationalReasonNone {
+		return 0, operationalRefusal(reason)
+	}
 	expired := 0
 	result := c.operationalTurn(ctx, OperationalExpire, func(conn *sql.Conn) operationalTurnResult {
 		expired = 0
@@ -59,6 +91,11 @@ func (c *OperationalCustody) ExpireOperational(ctx context.Context, cutoff time.
 				r.retention.state != durableRetentionActive || !r.updatedAt.Before(cutoff) {
 				return operationalTurnResult{kind: OperationalRefused, reason: operationalFailureReason(ctx, OperationalIntegrity)}
 			}
+			if operationalHoldsTerminalEvidence(r) {
+				if revision, ok := verified[operationalClaimKey(r.claim)]; !ok || revision != r.revision {
+					continue
+				}
+			}
 			next, err := expiredOperationalRecord(r, now)
 			if err != nil {
 				return operationalTurnResult{kind: OperationalRefused, reason: operationalFailureReason(ctx, OperationalIntegrity)}
@@ -70,6 +107,9 @@ func (c *OperationalCustody) ExpireOperational(ctx context.Context, cutoff time.
 			last = written
 			expired++
 		}
+		if expired == 0 {
+			return operationalTurnResult{kind: OperationalNoChange}
+		}
 		return operationalTurnResult{kind: OperationalApplied, record: last}
 	})
 	switch result.kind {
@@ -79,6 +119,90 @@ func (c *OperationalCustody) ExpireOperational(ctx context.Context, cutoff time.
 	default:
 		return 0, result.check(ctx)
 	}
+}
+
+// operationalHoldsTerminalEvidence names the rows whose expired class rests on
+// verified evidence: a receipt (phase 6) or a refusal record (phase 7).
+func operationalHoldsTerminalEvidence(r durableClaimRecord) bool {
+	return r.phase.tag == durablePhaseAccepted || r.phase.tag == durablePhaseProvablyNotAcceptedAfterAssignment
+}
+
+func operationalClaimKey(claim ClaimID) string {
+	return string(claim.caller.ref.value) + "\x00" + string(claim.submitKey.ref.value)
+}
+
+// verifyOperationalTerminals reads the turn's candidates outside the writer
+// and verifies the receipt or refusal record of each one that holds such
+// evidence, against its authenticated original. It returns the revision each
+// verified claim was read at. Any claim whose evidence does not verify, or
+// cannot be read, refuses the whole call.
+func (c *OperationalCustody) verifyOperationalTerminals(ctx context.Context, cutoff time.Time, limit int, keys PrivateReplayKeys,
+	verify OperationalTerminalVerifier) (map[string]claimRevision, OperationalReason) {
+	s := c.base.store
+	conn, err := s.checkedConn(ctx)
+	if err != nil {
+		return nil, operationalStorageReason(ctx, err)
+	}
+	claims, err := operationalExpiryCandidates(ctx, conn, cutoff, limit)
+	_ = conn.Close()
+	if err != nil {
+		return nil, operationalStorageReason(ctx, err)
+	}
+	verified := make(map[string]claimRevision, len(claims))
+	for _, claim := range claims {
+		record, err := s.loadClaim(ctx, loadClaimQuery{claim: claim})
+		if err != nil {
+			return nil, operationalStorageReason(ctx, err)
+		}
+		if record.codecVersion != durableClaimCodecVersionOperational || record.retention.state != durableRetentionActive ||
+			!operationalHoldsTerminalEvidence(record) {
+			continue
+		}
+		if !c.operationalTerminalVerifies(ctx, record, keys, verify) {
+			return nil, operationalFailureReason(ctx, OperationalIntegrity)
+		}
+		verified[operationalClaimKey(record.claim)] = record.revision
+	}
+	return verified, OperationalReasonNone
+}
+
+// operationalTerminalVerifies opens the claim's custody object, authenticates
+// the original under keys, lets verify match it, and runs verify's check on
+// an access to that original. The access is closed before it returns.
+func (c *OperationalCustody) operationalTerminalVerifies(ctx context.Context, record durableClaimRecord, keys PrivateReplayKeys,
+	verify OperationalTerminalVerifier) bool {
+	if !progressKeysMatch(record.replay, keys) || c.base.store.checkOriginalReplayKeys(ctx, keys, false) != nil {
+		return false
+	}
+	a := &OperationalAccess{issuer: c, keys: keys, record: record, life: &progressOriginalLifetime{ctx: ctx}, objectFD: -1}
+	a.self = a
+	if err := a.openObject(); err != nil {
+		return false
+	}
+	defer func() {
+		a.life.closed.Store(true)
+		_ = unix.Close(a.objectFD)
+	}()
+	raw, header, err := a.authenticateObject(ctx)
+	if err != nil {
+		return false
+	}
+	a.header = header
+	view, err := operationalOriginalView(ctx, raw)
+	if err != nil {
+		return false
+	}
+	m, check, err := verify(view)
+	view.life.closed.Store(true)
+	a.digest = sha256.Sum256(raw)
+	if err != nil || check == nil || !a.matchesOriginal(m) {
+		return false
+	}
+	p, err := projectOperational(record, header)
+	if err != nil || ctx.Err() != nil {
+		return false
+	}
+	return check(a, p)
 }
 
 func operationalExpiryCandidates(ctx context.Context, conn *sql.Conn, cutoff time.Time, limit int) ([]ClaimID, error) {

@@ -3,9 +3,13 @@ package admission
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -119,6 +123,74 @@ func TestOperationalHandoffNomadRegistrationRefusal(t *testing.T) {
 	}
 }
 
+// The refusal record's reference, computed here from its written preimage:
+// HMAC-SHA-256 under the binding key over ESOHREF1, O, F(run), S, D, P, L, the
+// SHA-256 of the exact body Nomad received, and the HTTP status as u16
+// big-endian. The controls show that the vector tells apart the domain, the
+// key, the field order and the byte order of the status.
+func TestOperationalRefusalRecordIndependentVector(t *testing.T) {
+	for _, status := range []int{401, 403} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			f := makeOperationalFixture(t, fmt.Sprintf("post-status-%d", status))
+			var binding operationalDispatchBinding
+			var prepared []byte
+			f.domain.proof = &operationalHandoffProofHooks{beforeConsume: func(s *liveSender, _ *handoffOwner) {
+				binding, prepared = s.binding, bytes.Clone(s.prepared)
+			}}
+			if out := f.submit(); out.kind != operationalNotAccepted || out.operation != reliablesubmit.OperationalRefuse {
+				t.Fatalf("HTTP %d: kind=%d operation=%d", status, out.kind, out.operation)
+			}
+			var body []byte
+			for _, request := range f.receiver.received() {
+				if request.method == http.MethodPost && request.path == "/v1/jobs" {
+					if body != nil {
+						t.Fatal("more than one registration reached Nomad")
+					}
+					body = request.body
+				}
+			}
+			digest := sha256.Sum256(body)
+			if len(body) == 0 || !bytes.Equal(body, prepared) || digest != binding.request {
+				t.Fatal("the request digest is not the SHA-256 of the body Nomad received")
+			}
+			mac := func(key byte, domain string, data []byte) [32]byte {
+				h := hmac.New(sha256.New, bytes.Repeat([]byte{key}, 32))
+				_, _ = h.Write([]byte(domain))
+				_, _ = h.Write(data)
+				var sum [32]byte
+				copy(sum[:], h.Sum(nil))
+				return sum
+			}
+			evidence := binary.BigEndian.AppendUint32(bytes.Clone(binding.original[:]), uint32(len(binding.run)))
+			evidence = append(evidence, binding.run...)
+			for _, value := range [][32]byte{binding.stamp, binding.marker, binding.project, binding.locator} {
+				evidence = append(evidence, value[:]...)
+			}
+			preimage := binary.BigEndian.AppendUint16(append(bytes.Clone(evidence), digest[:]...), uint16(status))
+			want := mac(181, "ESOHREF1", preimage)
+			var got []byte
+			if err := f.db.QueryRow(`SELECT provider_observation_ref FROM reliable_submit_claims
+WHERE codec_version=5 AND phase_tag=7 AND provider_observation_kind=4`).Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, want[:]) {
+				t.Fatalf("HTTP %d: stored refusal reference %x, independent vector %x", status, got, want)
+			}
+			for name, control := range map[string][32]byte{
+				"receipt domain":       mac(181, "ESOHREC1", preimage),
+				"envelope key":         mac(182, "ESOHREF1", preimage),
+				"little-endian status": mac(181, "ESOHREF1", binary.LittleEndian.AppendUint16(append(bytes.Clone(evidence), digest[:]...), uint16(status))),
+				"request digest first": mac(181, "ESOHREF1", binary.BigEndian.AppendUint16(append(digest[:], evidence...), uint16(status))),
+				"other status":         mac(181, "ESOHREF1", binary.BigEndian.AppendUint16(append(bytes.Clone(evidence), digest[:]...), uint16(401+403-status))),
+			} {
+				if bytes.Equal(got, control[:]) {
+					t.Fatalf("HTTP %d: the stored reference matches the %s control", status, name)
+				}
+			}
+		})
+	}
+}
+
 // A refusal record that does not commit leaves the marker ambiguous for good:
 // ES never infers the refusal later from what it observes.
 func TestOperationalHandoffRefusalRecordCommitFault(t *testing.T) {
@@ -156,16 +228,13 @@ func TestOperationalHandoffRefusalRecordCommitFault(t *testing.T) {
 	}
 }
 
-// A refusal record that does not verify for the request this marker sends
-// discloses nothing: every later delivery answers an integrity failure, sends
-// nothing and reads nothing. The record is replaced with raw SQL, with the
-// claims' update triggers dropped and created again from their own text.
-func TestOperationalHandoffRefusalRecordThatDoesNotVerifyDisclosesNothing(t *testing.T) {
-	ctx := context.Background()
-	f := makeOperationalFixture(t, "post-status-403")
-	if first := f.submit(); first.kind != operationalNotAccepted || f.claimState() != (operationalClaimState{7, 6, 4, 9, 1}) {
-		t.Fatalf("control: the refusal record: %s state=%+v", operationalResultText(first), f.claimState())
-	}
+// forgeOperationalClaimColumn rewrites one column of the fixture's codec-5
+// claim past the store's guards: the claims' update triggers are dropped,
+// the column is rewritten and the triggers are created again from their own
+// text, in one transaction. It models a row corrupted or written outside ES.
+func (f *operationalFixture) forgeOperationalClaimColumn(column string) {
+	f.t.Helper()
+	t := f.t
 	tx, err := f.db.Begin()
 	if err != nil {
 		t.Fatal(err)
@@ -192,7 +261,7 @@ func TestOperationalHandoffRefusalRecordThatDoesNotVerifyDisclosesNothing(t *tes
 		}
 	}
 	forged := bytes.Repeat([]byte{0x5a}, 32)
-	if result, err := tx.Exec(`UPDATE reliable_submit_claims SET provider_observation_ref=? WHERE codec_version=5`, forged); err != nil {
+	if result, err := tx.Exec(`UPDATE reliable_submit_claims SET `+column+`=? WHERE codec_version=5`, forged); err != nil {
 		t.Fatal(err)
 	} else if n, err := result.RowsAffected(); err != nil || n != 1 {
 		t.Fatalf("control: forged rows %d %v", n, err)
@@ -205,23 +274,66 @@ func TestOperationalHandoffRefusalRecordThatDoesNotVerifyDisclosesNothing(t *tes
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	state := f.claimState()
-	posts, gets := f.countExchanges()
-	for name, resend := range map[string]func() operationalHandoffResult{
-		"resend": f.submit,
-		"recovery": func() operationalHandoffResult {
-			return f.service.recoverOperational(ctx, f.domain, f.domain.caller, f.raw)
-		},
-		"another process": func() operationalHandoffResult {
-			d := f.reopen()
-			return f.service.handoffOperational(ctx, d, d.caller, f.raw)
-		},
+}
+
+// A refusal record or a receipt that does not verify for the claim's stored
+// original discloses nothing: every later delivery answers an integrity
+// failure, sends nothing and reads nothing, and expiry, which verifies the
+// evidence first, refuses to turn the claim into an accepted or rejected
+// tombstone, so the claim keeps answering an integrity failure (audit 01 of
+// PR #112, F1).
+func TestOperationalHandoffEvidenceThatDoesNotVerifyDisclosesNothing(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, mode, column string
+		answer             operationalResultKind
+		state              operationalClaimState
+	}{
+		{"RefusalRecord", "post-status-403", "provider_observation_ref", operationalNotAccepted, operationalClaimState{7, 6, 4, 9, 1}},
+		{"Receipt", "", "receipt_ref", operationalAccepted, operationalClaimState{6, 6, 3, 8, 1}},
 	} {
-		got := resend()
-		if got.kind != operationalUnavailable || got.reason != reliablesubmit.OperationalIntegrity || got.run != "" ||
-			got.receipt.Valid() || got.operation != 0 || posts.Load() != 0 || gets.Load() != 0 || f.claimState() != state {
-			t.Fatalf("%s: %s posts=%d gets=%d", name, operationalResultText(got), posts.Load(), gets.Load())
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			f := makeOperationalFixture(t, tc.mode)
+			if first := f.submit(); first.kind != tc.answer || f.claimState() != tc.state {
+				t.Fatalf("control: the terminal answer: %s state=%+v", operationalResultText(first), f.claimState())
+			}
+			f.forgeOperationalClaimColumn(tc.column)
+			state := f.claimState()
+			posts, gets := f.countExchanges()
+			deliveries := map[string]func() operationalHandoffResult{
+				"resend": f.submit,
+				"recovery": func() operationalHandoffResult {
+					return f.service.recoverOperational(ctx, f.domain, f.domain.caller, f.raw)
+				},
+				"another process": func() operationalHandoffResult {
+					d := f.reopen()
+					return f.service.handoffOperational(ctx, d, d.caller, f.raw)
+				},
+			}
+			discloseNothing := func(when string) {
+				t.Helper()
+				for name, resend := range deliveries {
+					got := resend()
+					if got.kind != operationalUnavailable || got.reason != reliablesubmit.OperationalIntegrity || got.run != "" ||
+						got.receipt.Valid() || got.expired != reliablesubmit.OperationalNotExpired || got.operation != 0 ||
+						posts.Load() != 0 || gets.Load() != 0 || f.claimState() != state {
+						t.Fatalf("%s, %s: %s posts=%d gets=%d state=%+v", when, name, operationalResultText(got), posts.Load(), gets.Load(), f.claimState())
+					}
+				}
+			}
+			discloseNothing("before expiry")
+			count, check := f.domain.expireOperational(ctx, time.Now().Add(time.Hour), 8)
+			if count != 0 || check.Disposition() != reliablesubmit.OperationalRefused || check.Reason() != reliablesubmit.OperationalIntegrity ||
+				f.claimState() != state || posts.Load() != 0 || gets.Load() != 0 {
+				t.Fatalf("expiry of evidence that does not verify: count=%d disposition=%d reason=%d state=%+v",
+					count, check.Disposition(), check.Reason(), f.claimState())
+			}
+			var queued int
+			if err := f.db.QueryRow(`SELECT count(*) FROM reliable_submit_custody_disposal`).Scan(&queued); err != nil || queued != 0 {
+				t.Fatalf("expiry queued a custody file: %d %v", queued, err)
+			}
+			discloseNothing("after the refused expiry")
+		})
 	}
 }
 
@@ -236,7 +348,7 @@ func TestOperationalHandoffOccupiedByAnExpiredWinner(t *testing.T) {
 	f.domain.proof = &operationalHandoffProofHooks{beforeEstablish: func() {
 		d := f.reopen()
 		winner = f.service.handoffOperational(ctx, d, d.caller, f.raw)
-		expired, _ = d.custody.ExpireOperational(ctx, time.Now().Add(time.Hour), 8)
+		expired, _ = d.expireOperational(ctx, time.Now().Add(time.Hour), 8)
 	}}
 	got := f.submit()
 	f.domain.proof = nil
@@ -280,7 +392,7 @@ func TestOperationalHandoffExpiredClaimAnswersItsClass(t *testing.T) {
 			if state := f.claimState(); state.phase != tc.phase || state.revision != tc.revision || state.retention != 1 {
 				t.Fatalf("control: the claim before expiry: %+v", state)
 			}
-			count, check := f.domain.custody.ExpireOperational(ctx, time.Now().Add(time.Hour), 8)
+			count, check := f.domain.expireOperational(ctx, time.Now().Add(time.Hour), 8)
 			if count != 1 || check.Disposition() != reliablesubmit.OperationalApplied || f.claimState().retention != 3 {
 				t.Fatalf("expiry: count=%d disposition=%d", count, check.Disposition())
 			}
@@ -308,4 +420,202 @@ func TestOperationalHandoffExpiredClaimAnswersItsClass(t *testing.T) {
 			}
 		})
 	}
+}
+
+// borrowOperationalClaim borrows the fixture's claim as a delivery of its body
+// does: the domain verifies the stored original, and fn gets the access, the
+// projection and the job that original projects. It may run beside a
+// delivery's own borrow, as a second delivery would.
+func (f *operationalFixture) borrowOperationalClaim(ctx context.Context,
+	fn func(*reliablesubmit.OperationalAccess, reliablesubmit.OperationalProjection, operationalJob)) (reliablesubmit.OperationalCheck, error) {
+	caller, err := newSyntheticCallerFact(f.domain.caller.String())
+	if err != nil {
+		return reliablesubmit.OperationalCheck{}, err
+	}
+	delivery, err := parsePrivateReplayDelivery(f.raw, caller)
+	if err != nil {
+		return reliablesubmit.OperationalCheck{}, err
+	}
+	canonical, err := privateIncomingIntent(delivery)
+	if err != nil {
+		return reliablesubmit.OperationalCheck{}, err
+	}
+	var original verifiedOperationalOriginal
+	var projected error
+	check := f.domain.custody.WithOperationalOriginal(withDeliveryCaller(ctx, caller), delivery.refs.claimID, f.domain.keys.storage,
+		canonical, reliablesubmit.OperationalRetainedRead,
+		func(view *reliablesubmit.OperationalOriginalView) (reliablesubmit.OperationalOriginalMatch, error) {
+			var match reliablesubmit.OperationalOriginalMatch
+			var err error
+			original, match, err = f.domain.verifyStoredOperationalOriginal(view)
+			return match, err
+		}, func(a *reliablesubmit.OperationalAccess, p reliablesubmit.OperationalProjection) {
+			job, ok := f.domain.operationalJobOf(original, p)
+			if !ok {
+				projected = fmt.Errorf("the stored original projects no job")
+				return
+			}
+			fn(a, p, job)
+		})
+	return check, projected
+}
+
+// holdRegistration makes the fake Nomad hold the next registration until the
+// returned release runs, and starts a delivery of the fixture body. It returns
+// once the registration has reached Nomad, with the channel the delivery's
+// answer arrives on.
+func (f *operationalFixture) holdRegistration(ctx context.Context) (<-chan operationalHandoffResult, func()) {
+	f.t.Helper()
+	f.receiver.entered = make(chan struct{}, 1)
+	f.receiver.release = make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(f.receiver.release) }) }
+	f.t.Cleanup(release)
+	done := make(chan operationalHandoffResult, 1)
+	go func() { done <- f.service.handoffOperational(ctx, f.domain, f.domain.caller, f.raw) }()
+	select {
+	case <-f.receiver.entered:
+	case out := <-done:
+		f.t.Fatalf("the delivery ended before its registration reached Nomad: kind=%d reason=%d", out.kind, out.reason)
+	case <-time.After(30 * time.Second):
+		f.t.Fatal("the registration did not reach Nomad")
+	}
+	return done, release
+}
+
+func awaitOperationalDelivery(t *testing.T, done <-chan operationalHandoffResult) operationalHandoffResult {
+	t.Helper()
+	select {
+	case out := <-done:
+		return out
+	case <-time.After(30 * time.Second):
+		t.Fatal("the delivery did not answer")
+		return operationalHandoffResult{}
+	}
+}
+
+// The refusal record's write races other writers of the same claim. Each race
+// ends in an answer read from the row the write found, never in a disclosure
+// of an unverified record and never in a second registration.
+func TestOperationalHandoffRefusalRaces(t *testing.T) {
+	ctx := context.Background()
+	future := time.Now().Add(time.Hour)
+	t.Run("ExpiryBeforeTheRefusalWrite", func(t *testing.T) {
+		// Expiry lands while Nomad holds the registration, so the 403 arrives
+		// for a claim that already expired as unknown. The refusal write finds
+		// the expired row and answers its class.
+		f := makeOperationalFixture(t, "post-status-403")
+		posts, gets := f.countExchanges()
+		done, release := f.holdRegistration(ctx)
+		if count, check := f.domain.expireOperational(ctx, future, 8); count != 1 || check.Disposition() != reliablesubmit.OperationalApplied {
+			t.Fatalf("expiry during the registration: count=%d disposition=%d reason=%d", count, check.Disposition(), check.Reason())
+		}
+		release()
+		out := awaitOperationalDelivery(t, done)
+		if out.kind != operationalExpired || out.expired != reliablesubmit.OperationalExpiredUnknown || out.reason != reliablesubmit.OperationalReasonNone ||
+			out.run != "" || out.receipt.Valid() || out.operation != reliablesubmit.OperationalRefuse || out.write != reliablesubmit.OperationalStale {
+			t.Fatalf("refusal after expiry: kind=%d class=%d reason=%d operation=%d write=%d", out.kind, out.expired, out.reason,
+				out.operation, out.write)
+		}
+		if state := f.claimState(); state != (operationalClaimState{3, 6, 0, 10, 3}) {
+			t.Fatalf("stored claim: %+v", state)
+		}
+		again := f.submit()
+		if again.kind != operationalExpired || again.expired != reliablesubmit.OperationalExpiredUnknown || posts.Load() != 1 || gets.Load() != 0 {
+			t.Fatalf("resend: kind=%d class=%d posts=%d gets=%d", again.kind, again.expired, posts.Load(), gets.Load())
+		}
+	})
+	t.Run("AnotherRefusalRecordFirst", func(t *testing.T) {
+		// Another delivery's refusal record for the same marker commits while
+		// Nomad holds this delivery's registration. This delivery's write is
+		// then stale; it reads the stored record, verifies it, and answers it.
+		f := makeOperationalFixture(t, "post-status-403")
+		var binding operationalDispatchBinding
+		f.domain.proof = &operationalHandoffProofHooks{beforeConsume: func(s *liveSender, _ *handoffOwner) { binding = s.binding }}
+		posts, gets := f.countExchanges()
+		done, release := f.holdRegistration(ctx)
+		var first operationalHandoffResult
+		check, err := f.borrowOperationalClaim(ctx, func(a *reliablesubmit.OperationalAccess, p reliablesubmit.OperationalProjection, job operationalJob) {
+			first = f.domain.recordOperationalRefusal(ctx, a, p, job, operationalAck{nomadRefusal: 403, request: binding.request})
+		})
+		if err != nil || check.Disposition() != reliablesubmit.OperationalCurrent || first.kind != operationalNotAccepted ||
+			first.write != reliablesubmit.OperationalApplied {
+			t.Fatalf("first refusal record: err=%v disposition=%d kind=%d write=%d", err, check.Disposition(), first.kind, first.write)
+		}
+		release()
+		out := awaitOperationalDelivery(t, done)
+		if out.kind != operationalNotAccepted || out.reason != reliablesubmit.OperationalRegistrationRefused || out.run != "" ||
+			out.receipt.Valid() || out.operation != reliablesubmit.OperationalRefuse || out.write != reliablesubmit.OperationalStale {
+			t.Fatalf("second refusal record: kind=%d reason=%d operation=%d write=%d", out.kind, out.reason, out.operation, out.write)
+		}
+		if state := f.claimState(); state != (operationalClaimState{7, 6, 4, 9, 1}) || posts.Load() != 1 || gets.Load() != 0 {
+			t.Fatalf("stored claim: %+v posts=%d gets=%d", state, posts.Load(), gets.Load())
+		}
+	})
+	t.Run("MarkerAfterExpiry", func(t *testing.T) {
+		// A staged claim expires before its marker is written. The marker
+		// write finds the expired row, nothing is sent, and the delivery
+		// answers the class of a claim that never sent its registration.
+		f := makeOperationalFixture(t, "")
+		posts, gets := f.countExchanges()
+		expired, expiry := 0, reliablesubmit.OperationalCheck{}
+		f.domain.proof = &operationalHandoffProofHooks{beforeMarker: func() {
+			// Another goroutine, as running expiry would be: the delivery
+			// holds its borrow meanwhile.
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				expired, expiry = f.domain.expireOperational(ctx, future, 8)
+			}()
+			<-finished
+		}}
+		out := f.submit()
+		if expired != 1 || expiry.Disposition() != reliablesubmit.OperationalApplied {
+			t.Fatalf("expiry before the marker: count=%d disposition=%d reason=%d", expired, expiry.Disposition(), expiry.Reason())
+		}
+		if out.kind != operationalExpired || out.expired != reliablesubmit.OperationalExpiredNotAccepted || out.run != "" ||
+			out.operation != reliablesubmit.OperationalMark || out.write != reliablesubmit.OperationalStale || posts.Load() != 0 || gets.Load() != 0 {
+			t.Fatalf("marker after expiry: kind=%d class=%d operation=%d write=%d posts=%d", out.kind, out.expired, out.operation, out.write, posts.Load())
+		}
+		var marker []byte
+		if err := f.db.QueryRow(`SELECT dispatch_ref FROM reliable_submit_claims WHERE codec_version=5`).Scan(&marker); err != nil || marker != nil {
+			t.Fatalf("expired claim holds a marker: %x %v", marker, err)
+		}
+		if state := f.claimState(); state != (operationalClaimState{3, 5, 0, 10, 3}) {
+			t.Fatalf("stored claim: %+v", state)
+		}
+		f.domain.proof = nil
+		if again := f.submit(); again.kind != operationalExpired || again.expired != reliablesubmit.OperationalExpiredNotAccepted || posts.Load() != 0 {
+			t.Fatalf("resend: kind=%d class=%d posts=%d", again.kind, again.expired, posts.Load())
+		}
+		if posts, _, _ := f.receiver.counts(); posts != 0 {
+			t.Fatalf("Nomad saw %d registrations", posts)
+		}
+	})
+	t.Run("StaleWriteAgainstARefusedRow", func(t *testing.T) {
+		// A write that finds a refused row reads it without verifying its
+		// record, so it discloses nothing: no run, no receipt, no class.
+		f := makeOperationalFixture(t, "post-status-403")
+		if out := f.submit(); out.kind != operationalNotAccepted {
+			t.Fatalf("refusal: kind=%d", out.kind)
+		}
+		var refused reliablesubmit.OperationalProjection
+		if check, err := f.borrowOperationalClaim(ctx, func(_ *reliablesubmit.OperationalAccess, p reliablesubmit.OperationalProjection, _ operationalJob) {
+			refused = p
+		}); err != nil || check.Disposition() != reliablesubmit.OperationalCurrent || !refused.Refused() {
+			t.Fatalf("borrow of the refused claim: err=%v disposition=%d", err, check.Disposition())
+		}
+		if out := operationalReadProjection(refused); out.kind != operationalUnavailable || out.reason != reliablesubmit.OperationalIntegrity ||
+			out.run != "" || out.receipt.Valid() || out.expired != reliablesubmit.OperationalNotExpired {
+			t.Fatalf("read projection of a refused row: kind=%d reason=%d run=%q", out.kind, out.reason, out.run)
+		}
+		for _, op := range []reliablesubmit.OperationalOperation{reliablesubmit.OperationalAssign, reliablesubmit.OperationalIntent,
+			reliablesubmit.OperationalStamp, reliablesubmit.OperationalMark, reliablesubmit.OperationalAccept, reliablesubmit.OperationalRefuse} {
+			out := stoppedOperational(ctx, op, reliablesubmit.OperationalStale, refused)
+			if out.kind != operationalUnavailable || out.reason != reliablesubmit.OperationalStaleReason || out.run != "" || out.receipt.Valid() ||
+				out.operation != op || out.write != reliablesubmit.OperationalStale {
+				t.Fatalf("stale %d against a refused row: kind=%d reason=%d run=%q", op, out.kind, out.reason, out.run)
+			}
+		}
+	})
 }

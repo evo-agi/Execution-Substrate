@@ -7,6 +7,8 @@ import (
 
 const reliableSubmitPersistenceDoc = ".docs/execution_lifecycle/reliable_submit_persistence_and_concurrency.md"
 
+const reliableSubmitAdmissionModelDoc = ".docs/execution_lifecycle/es_execution_admission_model.md"
+
 // reliableSubmitRefusalAndExpiry lists, per document, the sentences of the
 // codec-5 refusal record (CP-NOMAD-ACL) and the in-row expiry of migration 7.
 // Each required sentence must appear exactly once; the retired wordings, which
@@ -26,10 +28,14 @@ var reliableSubmitRefusalAndExpiry = []struct {
 		"Expiry sets retention_state 3, unavailable_at_unix_ns and the reason `retention` once; expires_at_unix_ns stays NULL.",
 		"An expired row is immutable and keeps its caller/key occupied; its original custody file is queued for deletion.",
 		"Kind codes 1, 2, 3, 4, 5, 8, 9 and 10 across the selected transitions.",
-		"kind 9 binds the refusal observation ref and kind 10 binds the retention state and reason.",
+		"For kind 1 use existing establish with immutable descriptor, kind 2 binds run, kind 3 binds intent ref, kind 4 stage ref, kind 5 marker ref, kind 8 binds receipt then positive observation ref, kind 9 binds the refusal observation ref and kind 10 binds the retention state and reason.",
+		"Kind=0 with NULL receipt/ref/time until phase 6 or 7.",
+		"No durable ambiguous observation, reconciliation or stage-repair mutation.",
+		"NULL, 1, NULL, empty text respectively while active.",
+		"Applied, confirmed or exact replay project the same run as provably not accepted, with no receipt.",
 		"No operations 6 or 7 on codec 5.",
 		"migration 7 extends the exception to kinds 9 and 10 (below).",
-		"every row copied with its physical rowid, and both row sets compared with explicit BINARY text comparison before the old table is dropped and its triggers and run index are created again.",
+		"Migration 7 rebuilds `reliable_submit_claims` under the same checked opening transaction, as migration 5 did: the same 47 columns, the same constraints for codecs 1–4, every row copied with its physical rowid, and both row sets compared with explicit BINARY text comparison before the old table is dropped and its triggers and run index are created again.",
 		"SQLite cannot change a table constraint in place, and two codec-5 rules change:",
 		"Refusal record (operation 9, `CP-NOMAD-ACL`): from a marked phase-3 row at revision 5 without a receipt, one write sets phase 7 and provider observation kind 4 with its reference and time, leaves the receipt NULL and moves the revision to 6.",
 		"Expiry (operation 10): an active row moves once to `retention_state` 3 with `unavailable_at_unix_ns` and the fixed reason `retention`.",
@@ -46,7 +52,8 @@ var reliableSubmitRefusalAndExpiry = []struct {
 		"| RegistrationRefused | Record the refusal (operation 9) when Nomad answers the registration 401 or 403; never send it again | 0 |",
 		"A registration that Nomad answers with HTTP 401 or 403 is a definite refusal (`CP-NOMAD-ACL`, §8).",
 		"Only the pinned Nomad answers on the direct connection, and in the qualified Nomad version every path that answers 401 or 403 to `POST /v1/jobs` ends before the registration's Raft write.",
-		"In Nomad v2.1.1 (`d0f21042997689c7690421ede8849be694e2ce46`) the HTTP layer answers 403 only for an error that ends in `Permission denied`, `ACL token not found` or the registration-disabled error ([errCodeFromHandler](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/command/agent/http.go#L752-L779)).",
+		"In Nomad v2.1.1 (`d0f21042997689c7690421ede8849be694e2ce46`) the HTTP layer answers 403 only for an error that carries its own HTTP code or that ends in `Permission denied`, `ACL token not found` or the registration-disabled error ([errCodeFromHandler](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/command/agent/http.go#L752-L779)).",
+		"On this path the coded errors carry 400 or 405 ([`JobsRequest`](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/command/agent/job_endpoint.go#L28-L37), [`jobUpdate`](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/command/agent/job_endpoint.go#L555-L614)), and `Job.Register` returns no coded error.",
 		"[`Job.Register`](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/nomad/job_endpoint.go#L93-L111) and [`doRegister`](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/nomad/job_endpoint.go#L115-L207) return each of those before the [Raft apply](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/nomad/job_endpoint.go#L342-L362), and after it only the multiregion steps run, which do nothing in this edition ([job_endpoint_ce.go](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/nomad/job_endpoint_ce.go#L29-L37)).",
 		"The only 401 comes from the [task API's authentication](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/command/agent/http.go#L1290-L1295), before any handler.",
 		"ES records operation 9 in the same invocation: phase 7, provider observation kind 4 with a reference that binds the run, marker, request digest and HTTP status, and no receipt.",
@@ -58,7 +65,12 @@ var reliableSubmitRefusalAndExpiry = []struct {
 		"Open for the startup reference: the observation template captured from the qualified Nomad version and the `NomadTokenID` comparison of the selected answers, which the commissioning change carries. |",
 		"Expiry measures a row's age from its last write (`updated_at_unix_ns`).",
 		"Its operation descriptor binds only the retention state and the reason after the predecessor revision; a reader recomputes it from the row and refuses a row whose descriptor differs.",
+		"A row that holds a receipt or a refusal record answers `accepted` or `rejected` for the life of the installation once it expires, and its custody object may then be gone.",
+		"So before such a row expires, expiry verifies the receipt or the refusal record against the row's authenticated custody original, as a resend does.",
+		"If that evidence does not verify, no row of the batch expires, the expiry answers an integrity failure, and the claim stays active and keeps answering one.",
+		"A row that gains such evidence after it was checked is left for a later expiry.",
 		"An expired claim answers from its row alone and never reads its custody object.",
+		"| N durable refusal record ref | HMAC-SHA-256 binding key over `ESOHREF1`, O, F(run), S, D, P, L, SHA-256 B32 of the exact registration body sent, u16 HTTP status (401 or 403) |",
 		"A resend of the same body gets the class the row records: `accepted` for phase 6; `rejected` for phase 7 and for a row without a dispatch marker, whose registration was never sent; `unknown` for a marked row with neither a receipt nor a refusal record.",
 		"Another body under the same key is a conflict, judged from the intent commitment the row keeps.",
 	}, []string{
@@ -73,6 +85,11 @@ var reliableSubmitRefusalAndExpiry = []struct {
 		"For codec 5, expiry is operation 10 on the claim row itself: the row moves once to the tombstoned retention state and keeps its caller, key, run, phase and effect facts, and its original custody file is queued for deletion in the same transaction",
 		"No claim row is deleted.",
 	}, nil},
+	{reliableSubmitAdmissionModelDoc, []string{
+		"The lock is not reentrant, so neither `operationalAdmissionWrite` nor `ExpireOperational` may be reached from a callback of a borrow on the same handle.",
+	}, []string{
+		"so `operationalAdmissionWrite` must not be reached from a callback",
+	}},
 	{submitRecoveryDoc, []string{
 		"Another body under an expired key answers 409 `submit_key_conflict`, judged from the intent commitment the expired claim keeps.",
 		"A claim that never sent its registration (no dispatch marker) also becomes a tombstone once it is older than the window, with the class `rejected`, since nothing it sent can run.",
@@ -140,7 +157,9 @@ func TestReliableSubmitRefusalAndExpiryRejectsUnsafeMutants(t *testing.T) {
 		{"GateRowUnanswered", operationalHandoffOwnerDoc, "Answered for this path: a 401 or 403 answer to the registration", "Open: a 401 or 403 answer to the registration"},
 		{"MigrationWithoutCompare", operationalHandoffOwnerDoc, "and both row sets compared with explicit BINARY text comparison before the old table is dropped", "and the old table dropped"},
 		{"RefusalAfterApplyCited", operationalHandoffOwnerDoc, "return each of those before the [Raft apply]", "return some of those after the [Raft apply]"},
-		{"Any403Counts", operationalHandoffOwnerDoc, "the HTTP layer answers 403 only for an error that ends in", "the HTTP layer may answer 403 for any error, for example one that ends in"},
+		{"Any403Counts", operationalHandoffOwnerDoc, "the HTTP layer answers 403 only for an error that carries", "the HTTP layer may answer 403 for any error, for example one that carries"},
+		{"CodedRegistration403", operationalHandoffOwnerDoc, "On this path the coded errors carry 400 or 405", "On this path a coded error may carry 403"},
+		{"RegisterCodedError", operationalHandoffOwnerDoc, "and `Job.Register` returns no coded error.", "and `Job.Register` may return a coded 403."},
 		{"DisposalQueueUnindexed", operationalHandoffOwnerDoc, "It adds one partial index on active codec-5 rows by `updated_at_unix_ns`, and changes no other table.", "It changes the key registry."},
 		{"ExpiryDeletesRow", reliableSubmitPersistenceDoc, "No claim row is deleted.", "The claim row is deleted."},
 		{"ExpiredReadsCustody", operationalHandoffOwnerDoc, "An expired claim answers from its row alone and never reads its custody object.", "An expired claim reads its custody object first."},
@@ -150,6 +169,21 @@ func TestReliableSubmitRefusalAndExpiryRejectsUnsafeMutants(t *testing.T) {
 		{"AgeFromCreation", operationalHandoffOwnerDoc, "Expiry measures a row's age from its last write (`updated_at_unix_ns`).", "Expiry measures a row's age from its creation."},
 		{"DescriptorUnchecked", operationalHandoffOwnerDoc, "a reader recomputes it from the row and refuses a row whose descriptor differs.", "a reader trusts the stored descriptor."},
 		{"PublicOtherBodyGets410", submitRecoveryDoc, "Another body under an expired key answers 409 `submit_key_conflict`", "Another body under an expired key answers 410 with the recorded class"},
+		{"RefusalRefReceiptDomain", operationalHandoffOwnerDoc, "binding key over `ESOHREF1`, O, F(run)", "binding key over `ESOHREC1`, O, F(run)"},
+		{"RefusalRefDigestFirst", operationalHandoffOwnerDoc, "`ESOHREF1`, O, F(run), S, D, P, L, SHA-256 B32 of the exact registration body sent,", "`ESOHREF1`, SHA-256 B32 of the exact registration body sent, O, F(run), S, D, P, L,"},
+		{"RefusalRefStatusDropped", operationalHandoffOwnerDoc, "body sent, u16 HTTP status (401 or 403) |", "body sent |"},
+		{"ExpiryTrustsEvidence", operationalHandoffOwnerDoc, "expiry verifies the receipt or the refusal record against the row's authenticated custody original", "expiry trusts the receipt or the refusal record the row holds"},
+		{"UnverifiedEvidenceExpires", operationalHandoffOwnerDoc, "no row of the batch expires, the expiry answers an integrity failure, and the claim stays active and keeps answering one", "the row expires with the class `unknown`"},
+		{"UnverifiedEvidenceSkippedAlone", operationalHandoffOwnerDoc, "no row of the batch expires", "the other rows of the batch still expire"},
+		{"LateEvidenceExpires", operationalHandoffOwnerDoc, "is left for a later expiry", "expires with the class its row holds"},
+		{"TerminalClassTemporary", operationalHandoffOwnerDoc, "for the life of the installation once it expires", "until the window ends again once it expires"},
+		{"TerminalKindOnlyOnAcceptance", operationalHandoffOwnerDoc, "Kind=0 with NULL receipt/ref/time until phase 6 or 7.", "Kind=0 with NULL receipt/ref/time until phase 6."},
+		{"AmbiguousObservationDurable", operationalHandoffOwnerDoc, "No durable ambiguous observation, reconciliation or stage-repair mutation.", "A durable ambiguous observation may be recorded."},
+		{"ActiveRetentionReason", operationalHandoffOwnerDoc, "NULL, 1, NULL, empty text respectively while active.", "NULL, 1, NULL, `retention` respectively while active."},
+		{"MarkerDescriptorDropped", operationalHandoffOwnerDoc, "kind 4 stage ref, kind 5 marker ref, kind 8 binds", "kind 4 stage ref, kind 8 binds"},
+		{"Migration7ColumnsChange", operationalHandoffOwnerDoc, "as migration 5 did: the same 47 columns, the same constraints for codecs 1–4,", "with 48 columns and new constraints for codecs 1–4,"},
+		{"RefusalReplayAccepted", operationalHandoffOwnerDoc, "project the same run as provably not accepted, with no receipt.", "project the same run as accepted, with a receipt."},
+		{"ExpiryReentrant", reliableSubmitAdmissionModelDoc, "so neither `operationalAdmissionWrite` nor `ExpireOperational` may be reached", "so `ExpireOperational` may be reached, but not `operationalAdmissionWrite`,"},
 		{"NeverSentStaysActive", submitRecoveryDoc, "also becomes a tombstone once it is older than the window, with the class `rejected`", "stays active for good"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

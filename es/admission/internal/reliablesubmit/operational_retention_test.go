@@ -83,6 +83,31 @@ func (f *operationalStoreFixture) row(base durableClaimRecord) map[string]any {
 	return out
 }
 
+// expiryCheck is the store fixture's terminal verifier: it names the fixture
+// claim whose original the view holds, by the original's identity field, and
+// checks a receipt or refusal record with the test job, locator and request.
+func (f *operationalStoreFixture) expiryCheck() OperationalTerminalVerifier {
+	return func(view *OperationalOriginalView) (OperationalOriginalMatch, func(*OperationalAccess, OperationalProjection) bool, error) {
+		fields, err := view.Fields()
+		if err != nil || len(fields) != 11 || len(fields[0].Children()) != 2 {
+			return OperationalOriginalMatch{}, nil, errClaimStoreUnavailable
+		}
+		key, err := NewSubmitKeyRef(fields[0].Children()[1].Bytes())
+		if err != nil {
+			return OperationalOriginalMatch{}, nil, err
+		}
+		base := f.base
+		base.claim = mustPrivateClaimID(f.t, f.base.claim.caller, key)
+		match, err := MatchOperationalOriginal(base.claim, base.plan, operationalFixturePayload(f.t, base, f.keys, f.root))
+		return match, func(a *OperationalAccess, p OperationalProjection) bool {
+			if p.Refused() {
+				return a.VerifyOperationalRefusal(p, operationalTestProject, operationalTestLocator, operationalTestRequest)
+			}
+			return a.VerifyOperationalReceipt(p, operationalTestProject, operationalTestLocator)
+		}, err
+	}
+}
+
 // read is a retained read of an expired claim: it must answer from the row
 // and never open the original or lend access.
 func (f *operationalStoreFixture) read(c *OperationalCustody, base durableClaimRecord, read OperationalOriginalRead, otherBody bool) OperationalCheck {
@@ -265,7 +290,7 @@ func TestOperationalRefusalRecordAndExpiryAreNotAdmissionCuts(t *testing.T) {
 			}) != OperationalCurrent {
 				t.Fatal("borrow")
 			}
-			if count, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8); count != 1 ||
+			if count, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck()); count != 1 ||
 				check.Disposition() != OperationalApplied || f.revision() != 7 {
 				t.Fatalf("expiry with the domain %s: count=%d disposition=%d reason=%d", state, count, check.Disposition(), check.Reason())
 			}
@@ -337,7 +362,7 @@ func TestOperationalExpiryAtEveryRevision(t *testing.T) {
 			}
 			f.driveOperational(f.base, tc.revision, tc.terminal)
 			before := f.row(f.base)
-			count, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8)
+			count, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck())
 			if count != 1 || check.Disposition() != OperationalApplied || check.Reason() != OperationalReasonNone {
 				t.Fatalf("expiry: count=%d disposition=%d reason=%d", count, check.Disposition(), check.Reason())
 			}
@@ -382,7 +407,7 @@ func TestOperationalExpiryAtEveryRevision(t *testing.T) {
 			if check := f.read(f.c, f.base, OperationalEstablishmentRead, false); check.Disposition() != OperationalRefused {
 				t.Fatalf("establishment read of an expired claim: %d", check.Disposition())
 			}
-			if count, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8); count != 0 || check.Disposition() != OperationalNoChange {
+			if count, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck()); count != 0 || check.Disposition() != OperationalNoChange {
 				t.Fatalf("second expiry: count=%d disposition=%d", count, check.Disposition())
 			}
 			if f.establish(f.base) != OperationalOccupied {
@@ -413,7 +438,7 @@ func TestOperationalExpiryFencesALiveBorrow(t *testing.T) {
 	if f.borrow(f.c, f.base, func(a *OperationalAccess, p OperationalProjection) {
 		marked := operationalDriveTo(t, a, p, 5, f.token)
 		record := operationalTestRefusal(t, a, marked, 403)
-		count, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8)
+		count, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck())
 		if count != 1 || check.Disposition() != OperationalApplied {
 			t.Fatalf("expiry under a borrow: count=%d disposition=%d", count, check.Disposition())
 		}
@@ -426,6 +451,287 @@ func TestOperationalExpiryFencesALiveBorrow(t *testing.T) {
 		}
 	}) != OperationalCurrent {
 		t.Fatal("borrow")
+	}
+}
+
+// A staged claim that expires under a live borrow never takes its marker, so
+// its registration is never sent (audit 01 of PR #112, O1).
+func TestOperationalExpiryFencesTheMarkerCut(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	if f.establish(f.base) != OperationalApplied {
+		t.Fatal("establish")
+	}
+	if f.borrow(f.c, f.base, func(a *OperationalAccess, p OperationalProjection) {
+		staged := operationalDriveTo(t, a, p, 4, f.token)
+		if count, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck()); count != 1 ||
+			check.Disposition() != OperationalApplied {
+			t.Fatalf("expiry under a borrow: count=%d disposition=%d", count, check.Disposition())
+		}
+		mark := operationalCuts[len(operationalCuts)-1]
+		if mark.op != OperationalMark || mark.revision != 4 {
+			t.Fatal("control: the last cut is not the marker")
+		}
+		unused := 0
+		status, next := mark.attempt(t, a, staged, testOperationalQualificationWith(a, f.token), &unused)
+		row := f.row(f.base)
+		if status == OperationalApplied || status == OperationalMarkerDirect || row["dispatch_ref"] != nil ||
+			row["latest_operation_kind"] != int64(10) || row["revision"] != int64(5) {
+			t.Fatalf("a marker after expiry: disposition=%d row revision=%v kind=%v", status, row["revision"], row["latest_operation_kind"])
+		}
+		if status == OperationalStale && next.ExpiredClass() != OperationalExpiredNotAccepted {
+			t.Fatalf("stale projection of the expired staged row: class=%d", next.ExpiredClass())
+		}
+	}) != OperationalCurrent {
+		t.Fatal("borrow")
+	}
+}
+
+// Expiry verifies the receipt or refusal record of each candidate first, and
+// a claim whose evidence does not verify is never turned into an accepted or
+// rejected tombstone: the call expires nothing and answers an integrity
+// failure (audit 01 of PR #112, F1).
+func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
+	ctx := context.Background()
+	future := time.Now().Add(time.Hour)
+	// setup stores an accepted, a refused and a marked claim, written in the
+	// order given, so expiry reads them oldest first in that order.
+	setup := func(t *testing.T, order ...int) (*operationalStoreFixture, []durableClaimRecord) {
+		f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+		bases := []durableClaimRecord{f.base, operationalTestClaim(t, f, 212), operationalTestClaim(t, f, 213)}
+		for _, base := range bases {
+			if f.establish(base) != OperationalApplied {
+				t.Fatal("establish")
+			}
+		}
+		if len(order) == 0 {
+			order = []int{0, 1, 2}
+		}
+		for _, i := range order {
+			f.driveOperational(bases[i], 5, []string{"accept", "refuse", ""}[i])
+			time.Sleep(2 * time.Millisecond)
+		}
+		return f, bases
+	}
+	unchanged := func(t *testing.T, f *operationalStoreFixture, bases []durableClaimRecord, before []map[string]any) {
+		t.Helper()
+		for i, base := range bases {
+			if !reflect.DeepEqual(f.row(base), before[i]) {
+				t.Fatalf("claim %d changed", i)
+			}
+		}
+		if n := f.count("SELECT count(*) FROM reliable_submit_custody_disposal"); n != 0 {
+			t.Fatalf("%d custody files queued", n)
+		}
+	}
+	snapshot := func(f *operationalStoreFixture, bases []durableClaimRecord) []map[string]any {
+		out := make([]map[string]any, len(bases))
+		for i, base := range bases {
+			out[i] = f.row(base)
+		}
+		return out
+	}
+	t.Run("VerifierAnswers", func(t *testing.T) {
+		f, bases := setup(t)
+		before := snapshot(f, bases)
+		calls := 0
+		wrap := func(answer func(OperationalProjection) bool, matchErr error) OperationalTerminalVerifier {
+			return func(view *OperationalOriginalView) (OperationalOriginalMatch, func(*OperationalAccess, OperationalProjection) bool, error) {
+				match, check, err := f.expiryCheck()(view)
+				if matchErr != nil {
+					return match, check, matchErr
+				}
+				return match, func(a *OperationalAccess, p OperationalProjection) bool {
+					calls++
+					return check(a, p) && answer(p)
+				}, err
+			}
+		}
+		for name, verify := range map[string]OperationalTerminalVerifier{
+			"the receipt does not verify":        wrap(func(p OperationalProjection) bool { return !p.Receipt().Valid() }, nil),
+			"the refusal record does not verify": wrap(func(p OperationalProjection) bool { return !p.Refused() }, nil),
+			"the original does not match": func(view *OperationalOriginalView) (OperationalOriginalMatch, func(*OperationalAccess, OperationalProjection) bool, error) {
+				_, check, err := f.expiryCheck()(view)
+				other := operationalTestClaim(t, f, 214)
+				match, _ := MatchOperationalOriginal(other.claim, other.plan, operationalFixturePayload(t, other, f.keys, f.root))
+				return match, check, err
+			},
+			"the verifier fails": wrap(func(OperationalProjection) bool { return true }, errClaimStoreUnavailable),
+			"no check": func(view *OperationalOriginalView) (OperationalOriginalMatch, func(*OperationalAccess, OperationalProjection) bool, error) {
+				match, _, err := f.expiryCheck()(view)
+				return match, nil, err
+			},
+		} {
+			count, check := f.c.ExpireOperational(ctx, future, 8, f.keys, verify)
+			if count != 0 || check.Disposition() != OperationalRefused || check.Reason() != OperationalIntegrity {
+				t.Fatalf("%s: count=%d disposition=%d reason=%d", name, count, check.Disposition(), check.Reason())
+			}
+			unchanged(t, f, bases, before)
+		}
+		// The check runs only for claims that hold evidence: the marked claim
+		// with neither is expired without one.
+		calls = 0
+		if count, check := f.c.ExpireOperational(ctx, future, 8, f.keys, wrap(func(OperationalProjection) bool { return true }, nil)); count != 3 ||
+			check.Disposition() != OperationalApplied || calls != 2 {
+			t.Fatalf("verified expiry: count=%d disposition=%d checks=%d", count, check.Disposition(), calls)
+		}
+	})
+	for _, forged := range []struct{ name, column string }{{"ForgedReceipt", "receipt_ref"}, {"ForgedRefusalRecord", "provider_observation_ref"}} {
+		t.Run(forged.name, func(t *testing.T) {
+			f, bases := setup(t)
+			target := bases[0]
+			if forged.column == "provider_observation_ref" {
+				target = bases[1]
+			}
+			forgeStoreClaimColumn(t, f.c.base.store.db, f.row(target)["claim_rowid"].(int64), forged.column)
+			before := snapshot(f, bases)
+			count, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
+			if count != 0 || check.Disposition() != OperationalRefused || check.Reason() != OperationalIntegrity {
+				t.Fatalf("expiry with forged evidence: count=%d disposition=%d reason=%d", count, check.Disposition(), check.Reason())
+			}
+			unchanged(t, f, bases, before)
+		})
+	}
+	t.Run("DisqualifiedStore", func(t *testing.T) {
+		// A store that no longer qualifies is refused before any custody
+		// object is opened for the check.
+		f, bases := setup(t)
+		before := snapshot(f, bases)
+		opened := 0
+		counting := func(view *OperationalOriginalView) (OperationalOriginalMatch, func(*OperationalAccess, OperationalProjection) bool, error) {
+			opened++
+			return f.expiryCheck()(view)
+		}
+		if err := os.Chmod(f.path, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		count, check := f.c.ExpireOperational(ctx, future, 8, f.keys, counting)
+		if err := os.Chmod(f.path, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if count != 0 || check.Disposition() != OperationalRefused || check.Reason() != OperationalIntegrity || opened != 0 {
+			t.Fatalf("expiry of a disqualified store: count=%d disposition=%d reason=%d opened=%d", count, check.Disposition(), check.Reason(), opened)
+		}
+		unchanged(t, f, bases, before)
+		if count, check := f.c.ExpireOperational(ctx, future, 8, f.keys, counting); count != 3 || check.Disposition() != OperationalApplied || opened != 2 {
+			t.Fatalf("expiry once the store qualifies again: count=%d disposition=%d opened=%d", count, check.Disposition(), opened)
+		}
+	})
+	t.Run("EvidenceWrittenAfterTheCheck", func(t *testing.T) {
+		// A claim that takes its refusal record after it was read for the
+		// check is left for a later turn; the others still expire. The marked
+		// claim is the oldest, so it is read before the receipt is checked.
+		f, bases := setup(t, 2, 0, 1)
+		verify := func(view *OperationalOriginalView) (OperationalOriginalMatch, func(*OperationalAccess, OperationalProjection) bool, error) {
+			match, check, err := f.expiryCheck()(view)
+			return match, func(a *OperationalAccess, p OperationalProjection) bool {
+				if p.Receipt().Valid() && f.row(bases[2])["phase_tag"] == int64(3) {
+					// The read lock is shared and no writer waits in this
+					// test, so the nested borrow does not deadlock.
+					if f.borrow(f.c, bases[2], func(other *OperationalAccess, marked OperationalProjection) {
+						if status, _ := other.Apply(ctx, marked, operationalTestMutation(t), operationalTestRefusal(t, other, marked, 403), nil); status != OperationalApplied {
+							t.Fatalf("refusal record during the check: %d", status)
+						}
+					}) != OperationalCurrent {
+						t.Fatal("nested borrow")
+					}
+				}
+				return check(a, p)
+			}, err
+		}
+		if count, check := f.c.ExpireOperational(ctx, future, 8, f.keys, verify); count != 2 || check.Disposition() != OperationalApplied ||
+			f.row(bases[2])["retention_state"] != int64(1) || f.row(bases[2])["phase_tag"] != int64(7) {
+			t.Fatalf("first turn: count=%d disposition=%d", count, check.Disposition())
+		}
+		if count, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck()); count != 1 || check.Disposition() != OperationalApplied ||
+			f.row(bases[2])["retention_state"] != int64(3) {
+			t.Fatalf("second turn: count=%d disposition=%d", count, check.Disposition())
+		}
+	})
+}
+
+// forgeStoreClaimColumn rewrites one column of a claim row past the store's
+// guards (the claims' update triggers are dropped and created again from their
+// own text in one transaction), as a corrupted row or a write outside ES would.
+func forgeStoreClaimColumn(t *testing.T, db *sql.DB, rowid int64, column string) {
+	t.Helper()
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.Query(`SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name='reliable_submit_claims' AND sql LIKE '%UPDATE ON reliable_submit_claims%' ORDER BY name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var triggers [][2]string
+	for rows.Next() {
+		var name, text string
+		if err := rows.Scan(&name, &text); err != nil {
+			t.Fatal(err)
+		}
+		triggers = append(triggers, [2]string{name, text})
+	}
+	if err := rows.Close(); err != nil || len(triggers) == 0 {
+		t.Fatalf("control: the claims' update triggers: %d %v", len(triggers), err)
+	}
+	for _, trigger := range triggers {
+		if _, err := tx.Exec(`DROP TRIGGER ` + trigger[0]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if result, err := tx.Exec(`UPDATE reliable_submit_claims SET `+column+`=? WHERE claim_rowid=?`, bytes.Repeat([]byte{0x5a}, 32), rowid); err != nil {
+		t.Fatal(err)
+	} else if n, err := result.RowsAffected(); err != nil || n != 1 {
+		t.Fatalf("control: forged rows %d %v", n, err)
+	}
+	for _, trigger := range triggers {
+		if _, err := tx.Exec(trigger[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A refusal record is authority for the access that bound it and its exact
+// marker projection only: a copy, another access to the same claim and the
+// access after its borrow ends are all refused (audit 01 of PR #112, F4).
+func TestOperationalRefusalRecordAuthorityIsScoped(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	if f.establish(f.base) != OperationalApplied {
+		t.Fatal("establish")
+	}
+	var kept *OperationalRefusalRecord
+	var keptAccess *OperationalAccess
+	var keptMarked OperationalProjection
+	if f.borrow(f.c, f.base, func(a *OperationalAccess, p OperationalProjection) {
+		marked := operationalDriveTo(t, a, p, 5, f.token)
+		record := operationalTestRefusal(t, a, marked, 403)
+		copied := *record
+		if status, _ := a.Apply(ctx, marked, operationalTestMutation(t), &copied, nil); status != OperationalRefused || f.revision() != 5 {
+			t.Fatalf("a copied refusal record: disposition=%d revision=%d", status, f.revision())
+		}
+		if f.borrow(f.c, f.base, func(other *OperationalAccess, otherMarked OperationalProjection) {
+			if status, _ := other.Apply(ctx, otherMarked, operationalTestMutation(t), record, nil); status != OperationalRefused || f.revision() != 5 {
+				t.Fatalf("another access applied the refusal record: disposition=%d revision=%d", status, f.revision())
+			}
+		}) != OperationalCurrent {
+			t.Fatal("foreign access fixture failed")
+		}
+		kept, keptAccess, keptMarked = record, a, marked
+	}) != OperationalCurrent {
+		t.Fatal("borrow")
+	}
+	if status, _ := keptAccess.Apply(ctx, keptMarked, operationalTestMutation(t), kept, nil); status != OperationalRefused || f.revision() != 5 {
+		t.Fatalf("a refusal record after its borrow ended: disposition=%d revision=%d", status, f.revision())
+	}
+	// Control: the same claim still takes a record bound in a live borrow.
+	f.driveOperational(f.base, 5, "refuse")
+	if f.revision() != 6 || f.row(f.base)["phase_tag"] != int64(7) {
+		t.Fatal("control: the refusal record")
 	}
 }
 
@@ -456,32 +762,43 @@ func TestOperationalExpiryCutoffLimitAndOrder(t *testing.T) {
 		"zero cutoff": {time.Unix(0, 0), 1}, "zero limit": {future, 0}, "negative limit": {future, -1},
 		"limit above the batch": {future, maxOperationalExpiryBatch + 1},
 	} {
-		if count, check := f.c.ExpireOperational(ctx, args.cutoff, args.limit); count != 0 || check.Disposition() != OperationalRefused ||
+		if count, check := f.c.ExpireOperational(ctx, args.cutoff, args.limit, f.keys, f.expiryCheck()); count != 0 || check.Disposition() != OperationalRefused ||
+			check.Reason() != OperationalIntegrity || !reflect.DeepEqual(expired(), []bool{false, false, false}) {
+			t.Fatalf("%s: count=%d disposition=%d reason=%d", name, count, check.Disposition(), check.Reason())
+		}
+	}
+	for name, call := range map[string]func() (int, OperationalCheck){
+		"no keys": func() (int, OperationalCheck) {
+			return f.c.ExpireOperational(ctx, future, 8, PrivateReplayKeys{}, f.expiryCheck())
+		},
+		"no verifier": func() (int, OperationalCheck) { return f.c.ExpireOperational(ctx, future, 8, f.keys, nil) },
+	} {
+		if count, check := call(); count != 0 || check.Disposition() != OperationalRefused ||
 			check.Reason() != OperationalIntegrity || !reflect.DeepEqual(expired(), []bool{false, false, false}) {
 			t.Fatalf("%s: count=%d disposition=%d reason=%d", name, count, check.Disposition(), check.Reason())
 		}
 	}
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	if count, check := f.c.ExpireOperational(canceled, future, 8); count != 0 || check.Disposition() != OperationalRefused ||
+	if count, check := f.c.ExpireOperational(canceled, future, 8, f.keys, f.expiryCheck()); count != 0 || check.Disposition() != OperationalRefused ||
 		check.Reason() != OperationalCanceled {
 		t.Fatalf("canceled expiry: count=%d disposition=%d reason=%d", count, check.Disposition(), check.Reason())
 	}
-	if count, check := f.c.ExpireOperational(ctx, time.Unix(0, times[0]), 8); count != 0 || check.Disposition() != OperationalNoChange {
+	if count, check := f.c.ExpireOperational(ctx, time.Unix(0, times[0]), 8, f.keys, f.expiryCheck()); count != 0 || check.Disposition() != OperationalNoChange {
 		t.Fatalf("a cutoff equal to the oldest write: count=%d disposition=%d", count, check.Disposition())
 	}
-	if count, check := f.c.ExpireOperational(ctx, future, 1); count != 1 || check.Disposition() != OperationalApplied ||
+	if count, check := f.c.ExpireOperational(ctx, future, 1, f.keys, f.expiryCheck()); count != 1 || check.Disposition() != OperationalApplied ||
 		!reflect.DeepEqual(expired(), []bool{true, false, false}) {
 		t.Fatalf("limit 1: count=%d disposition=%d expired=%v", count, check.Disposition(), expired())
 	}
-	if count, check := f.c.ExpireOperational(ctx, time.Unix(0, times[2]), 8); count != 1 || check.Disposition() != OperationalApplied ||
+	if count, check := f.c.ExpireOperational(ctx, time.Unix(0, times[2]), 8, f.keys, f.expiryCheck()); count != 1 || check.Disposition() != OperationalApplied ||
 		!reflect.DeepEqual(expired(), []bool{true, true, false}) {
 		t.Fatalf("cutoff before the newest: count=%d disposition=%d expired=%v", count, check.Disposition(), expired())
 	}
 	if err := f.c.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if count, check := f.c.ExpireOperational(ctx, future, 8); count != 0 || check.Disposition() != OperationalRefused ||
+	if count, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck()); count != 0 || check.Disposition() != OperationalRefused ||
 		check.Reason() != OperationalClosed {
 		t.Fatalf("closed custody: count=%d disposition=%d reason=%d", count, check.Disposition(), check.Reason())
 	}
@@ -507,7 +824,7 @@ func TestOperationalExpiryCommitFault(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			count, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8)
+			count, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck())
 			queued := f.count("SELECT count(*) FROM reliable_submit_custody_disposal")
 			states := f.count("SELECT count(*) FROM reliable_submit_claims WHERE codec_version=5 AND retention_state=3")
 			if lost {
@@ -638,7 +955,7 @@ func TestOperationalRetentionGuardsByRawSQL(t *testing.T) {
 	f.driveOperational(marked, 5, "")
 	f.driveOperational(accepted, 5, "accept")
 	f.driveOperational(staged, 4, "")
-	if count, check := f.c.ExpireOperational(ctx, time.Unix(0, f.row(expired)["updated_at_unix_ns"].(int64)+1), 8); count != 1 ||
+	if count, check := f.c.ExpireOperational(ctx, time.Unix(0, f.row(expired)["updated_at_unix_ns"].(int64)+1), 8, f.keys, f.expiryCheck()); count != 1 ||
 		check.Disposition() != OperationalApplied || f.row(expired)["retention_state"] != int64(3) {
 		t.Fatalf("expire the fixture row: count=%d disposition=%d", count, check.Disposition())
 	}
@@ -665,6 +982,7 @@ provider_observation_at_unix_ns=updated_at_unix_ns+1, latest_operation_kind=9`
 		{"refusal record with a receipt", "UPDATE reliable_submit_claims SET " + refusal + ", receipt_ref=randomblob(32) WHERE claim_rowid=?", "CHECK constraint failed", marked},
 		{"refusal record on an accepted row", "UPDATE reliable_submit_claims SET " + refusal + ", receipt_ref=NULL WHERE claim_rowid=?", "invalid operational progress", accepted},
 		{"refusal record that changes the marker", "UPDATE reliable_submit_claims SET " + refusal + ", dispatch_ref=randomblob(32) WHERE claim_rowid=?", "immutable operational progress", marked},
+		{"refusal record at another time", "UPDATE reliable_submit_claims SET " + strings.Replace(refusal, "provider_observation_at_unix_ns=updated_at_unix_ns+1", "provider_observation_at_unix_ns=updated_at_unix_ns", 1) + " WHERE claim_rowid=?", "CHECK constraint failed", marked},
 		{"a step on an expired row", "UPDATE reliable_submit_claims SET " + expiry + " WHERE claim_rowid=?", "expired operational claim is immutable", expired},
 		{"an empty write to an expired row", "UPDATE reliable_submit_claims SET unavailable_reason=unavailable_reason WHERE claim_rowid=?", "expired operational claim is immutable", expired},
 		{"a disposal for an active row", "INSERT INTO reliable_submit_custody_disposal SELECT envelope_ref, claim_rowid, updated_at_unix_ns FROM reliable_submit_claims WHERE claim_rowid=?", "custody disposal names no expired claim", marked},
@@ -687,9 +1005,9 @@ provider_observation_at_unix_ns=updated_at_unix_ns+1, latest_operation_kind=9`
 	// An expiry changes no column but its own. Each other column the expiry
 	// rule names, changed alone in an otherwise valid expiry, is refused by
 	// that rule before any other rule of the table answers. Where the table's
-	// shape allows a change of that column alone (the phase within 3, 4, 5
-	// and 7, an accepted row's receipt and observation), the expiry rule is
-	// the only rule that refuses it.
+	// shape allows a change of that column alone (an accepted row's receipt,
+	// observation reference and observation time), the expiry rule is the
+	// only rule that refuses it.
 	// The store holds at most four claims, so the row that has only been
 	// established lives in a second store.
 	other := newOperationalStoreFixture(t, fixtureReplayRoot(t))
@@ -757,6 +1075,33 @@ provider_observation_at_unix_ns=updated_at_unix_ns+1, latest_operation_kind=9`
 	if _, err := db.ExecContext(ctx, "UPDATE reliable_submit_claims SET "+step+`, dispatch_ref=randomblob(32),
 dispatch_at_unix_ns=updated_at_unix_ns+1, latest_operation_kind=5 WHERE claim_rowid=?`, rowid(accepted)); err == nil {
 		t.Fatal("a marker step on an accepted row in a withdrawn domain")
+	}
+	// A revoked key takes no refusal record: first the envelope key alone,
+	// then the binding key, each on its own marked row of a third store.
+	revoked := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	first, second := revoked.base, operationalTestClaim(t, revoked, 212)
+	for _, base := range []durableClaimRecord{first, second} {
+		if revoked.establish(base) != OperationalApplied {
+			t.Fatal("establish")
+		}
+		revoked.driveOperational(base, 5, "")
+	}
+	for _, tc := range []struct {
+		key, refusal string
+		base         durableClaimRecord
+	}{
+		{revoked.keys.envelopeID, "operational envelope key unavailable", first},
+		{revoked.keys.bindingID, "operational binding key unavailable", second},
+	} {
+		if err := revoked.c.base.store.transitionReplayKeyState(ctx, tc.key, replayKeyStateRevoked); err != nil {
+			t.Fatal(err)
+		}
+		before := revoked.row(tc.base)
+		_, err := revoked.c.base.store.db.ExecContext(ctx, "UPDATE reliable_submit_claims SET "+refusal+" WHERE claim_rowid=?",
+			before["claim_rowid"].(int64))
+		if err == nil || !strings.Contains(err.Error(), tc.refusal) || !reflect.DeepEqual(before, revoked.row(tc.base)) {
+			t.Fatalf("raw refusal record under a revoked key: %v", err)
+		}
 	}
 }
 
@@ -914,7 +1259,7 @@ trust_sequence, trust_digest FROM reliable_submit_operational_admission`).Scan(p
 			t.Fatalf("claim %d borrow after migration", i)
 		}
 	}
-	if count, check := c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8); count != 4 || check.Disposition() != OperationalApplied {
+	if count, check := c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck()); count != 4 || check.Disposition() != OperationalApplied {
 		t.Fatalf("expiry after migration: count=%d disposition=%d", count, check.Disposition())
 	}
 	entries, err := os.ReadDir(filepath.Join(f.root, "objects", "v1"))

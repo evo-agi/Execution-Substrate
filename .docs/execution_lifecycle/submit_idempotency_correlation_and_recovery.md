@@ -1425,7 +1425,8 @@ Claim and tombstone caps are configured; the proof's four claims do not carry
 over. How the caps are set and the default retention window are still open
 (section 17). A claim older than the retention window whose outcome can no longer
 change (accepted, rejected, or ambiguous) becomes a tombstone that holds the
-caller and key references, the `run_id` and the outcome class; its custody
+caller and key references, the intent commitment, the `run_id` and the
+outcome class; its custody
 objects are deleted. A claim that never sent its registration (no dispatch
 marker) also becomes a tombstone once it is older than the window, with the
 class `rejected`, since nothing it sent can run. The retention window must exceed Nomad's job and

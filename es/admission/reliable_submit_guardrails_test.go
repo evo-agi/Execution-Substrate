@@ -1732,7 +1732,7 @@ func TestOperationalHandoffNoPublicStartupOrdinaryOrFixtureCaller(t *testing.T) 
 			{"OperationalCustody", "ConfigureOperationalPrestageProofForProof", map[string]int{}, true},
 			{"OperationalCustody", "EstablishOperational", map[string]int{handoff + "Service.operatePrivateHandoff": 1}, true},
 			{"OperationalAccess", "AdmissionHint", map[string]int{handoff + "Service.advanceOperational": 1}, false},
-			{"", "MatchOperationalOriginal", map[string]int{handoff + "Service.operatePrivateHandoff": 1, storage + "MatchAdmittedOperationalOriginal": 1}, false},
+			{"", "MatchOperationalOriginal", map[string]int{handoff + "operationalDomain.verifyStoredOperationalOriginal": 1, storage + "MatchAdmittedOperationalOriginal": 1}, false},
 			{"", "MatchAdmittedOperationalOriginal", map[string]int{handoff + "Service.advanceOperational": 1}, false},
 			{"OperationalAccess", "ApplyFirstMarker", map[string]int{handoff + "Service.advanceOperational": 1}, true},
 			{"OperationalAccess", "BindOperationalIntent", map[string]int{handoff + "Service.advanceOperational": 1}, true},
@@ -1741,8 +1741,10 @@ func TestOperationalHandoffNoPublicStartupOrdinaryOrFixtureCaller(t *testing.T) 
 			{"OperationalAccess", "BindVerifiedOperationalObservation", map[string]int{provider + "verifiedOperationalObservation.bindOperationalObservation": 1}, true},
 			{"OperationalAccess", "BindOperationalRefusal", map[string]int{handoff + "operationalDomain.recordOperationalRefusal": 1}, true},
 			{"OperationalAccess", "VerifyOperationalRefusal", map[string]int{
-				handoff + "Service.advanceOperational": 1, handoff + "operationalDomain.recordOperationalRefusal": 1}, true},
-			{"OperationalCustody", "ExpireOperational", map[string]int{}, true},
+				handoff + "operationalDomain.operationalRefusalVerifies": 1, handoff + "operationalDomain.recordOperationalRefusal": 1}, true},
+			// Expiry runs only through the domain's verifier, which nothing
+			// calls until running expiry lands (part 2 of the retention change).
+			{"OperationalCustody", "ExpireOperational", map[string]int{handoff + "operationalDomain.expireOperational": 1}, true},
 			{"OperationalMarkerCandidate", "Ref", map[string]int{handoff + "Service.advanceOperational": 1}, true},
 			{"OperationalStageProof", "Requalify", map[string]int{
 				handoff + "liveSender.consume": 1, storage + "OperationalAccess.BindOperationalMarker": 1,
@@ -1769,6 +1771,7 @@ func TestOperationalHandoffNoPublicStartupOrdinaryOrFixtureCaller(t *testing.T) 
 			{"operationalProvider", "observe", map[string]int{handoff + "operationalDomain.reconcileOperational": 1}},
 			{"verifiedOperationalObservation", "bindOperationalObservation", map[string]int{handoff + "operationalDomain.reconcileOperational": 1}},
 			{"operationalDomain", "recordOperationalRefusal", map[string]int{handoff + "operationalDomain.reconcileOperational": 1}},
+			{"operationalDomain", "expireOperational", map[string]int{}},
 			{"operationalProvider", "register", map[string]int{handoff + "liveSender.consume": 1}},
 			{"operationalProvider", "prepareRegister", map[string]int{handoff + "liveSender.consume": 1}},
 			{"operationalProvider", "prepareExchange", map[string]int{provider + "operationalProvider.prepareRegister": 1, provider + "operationalProvider.observe": 2}},
@@ -1797,6 +1800,22 @@ func TestOperationalHandoffNoPublicStartupOrdinaryOrFixtureCaller(t *testing.T) 
 			}},
 		} {
 			if err := validateOperationalAuthorityConstruction(inventory.pkg, inventory.want); err != nil {
+				return err
+			}
+		}
+		// The stored-evidence checks run inside the store's verification
+		// callbacks, so these two inventories admit a call from a closure.
+		for _, member := range []struct {
+			name string
+			want map[string]int
+		}{
+			{"verifyStoredOperationalOriginal", map[string]int{
+				handoff + "Service.operatePrivateHandoff": 1, handoff + "operationalDomain.expireOperational": 1}},
+			{"operationalRefusalVerifies", map[string]int{
+				handoff + "Service.advanceOperational": 1, handoff + "operationalDomain.expireOperational": 1}},
+		} {
+			method := requirePackageMethod(t, pkg, "operationalDomain", member.name)
+			if err := validateTypedReferenceInventory(member.name, pkg.referencesTo(method), member.want, false); err != nil {
 				return err
 			}
 		}
