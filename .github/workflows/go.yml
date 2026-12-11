@@ -134,9 +134,10 @@ jobs:
       # failure.
       fail-fast: false
       matrix:
-        # Exactly the shards of gate-shards.txt. The job "build, vet and
-        # test" fails when one of them has no record.
-        shard: [scripts-gate, scripts-still-failing, app-gate, rest]
+        # Exactly the shards of gate-shards.txt, in its order, longest
+        # first. The job "build, vet and test" fails when one of them has
+        # no record.
+        shard: [rest, app-gate, scripts-gate, scripts-still-failing]
     env:
       # Use exactly the toolchain installed from go.mod and the committed
       # go.sum; never download a different toolchain or rewrite go.mod.

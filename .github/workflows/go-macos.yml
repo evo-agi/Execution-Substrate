@@ -117,9 +117,10 @@ jobs:
       # failure.
       fail-fast: false
       matrix:
-        # Exactly the shards of gate-shards-macos.txt. The job "test on
-        # macOS" fails when one of them has no record.
-        shard: [scripts-gate, scripts-observed, rest]
+        # Exactly the shards of gate-shards-macos.txt, in its order,
+        # longest first. The job "test on macOS" fails when one of them has
+        # no record.
+        shard: [rest, scripts-observed, scripts-gate]
     env:
       # Use exactly the toolchain installed from go.mod and the committed
       # go.sum; never download a different toolchain or rewrite go.mod.

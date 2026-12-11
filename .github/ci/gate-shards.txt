@@ -12,13 +12,24 @@
 #
 # The units are spread so that the shards take about the same time. The
 # minutes are medians of 11 runs on trunk_dev and pull requests, 2026-12-08
-# to 2026-12-10, before the gate ran in shards.
+# to 2026-12-10, before the gate ran in shards, then the time of the whole
+# shard job in the first run of the shards (run 48689365268, 2026-12-11).
 #
-# scripts gate run: 15.7
-scripts-gate gate:execution-substrate/scripts
-# scripts runs of the whole package 15.1, and its 11 entries alone 0.2
-scripts-still-failing still-failing-in-package:execution-substrate/scripts still-failing-alone:execution-substrate/scripts
-# es/app gate run 9.4, reliablesubmit 0.6 + 0.6 + 0.1, the other 53 packages 4.9
-app-gate gate:execution-substrate/es/app gate:execution-substrate/es/admission/internal/reliablesubmit still-failing-in-package:execution-substrate/es/admission/internal/reliablesubmit still-failing-alone:execution-substrate/es/admission/internal/reliablesubmit others
-# es/app observed run 8.5, run of the whole package 8.9, its entries alone 0.1
+# The shards are listed longest first. The matrix of the shard job lists
+# them in the same order (the self-check holds the two to it), and GitHub
+# creates the jobs of a matrix in that order. When every runner that the
+# account may use is busy, the jobs created first are expected to start
+# first, so the longest shard does not wait behind a shorter one (Inference:
+# GitHub does not document the order in which waiting jobs start).
+#
+# es/app observed run 8.5, run of the whole package 8.9, its entries alone
+# 0.1; job 17.3
 rest *
+# es/app gate run 9.4, reliablesubmit 0.6 + 0.6 + 0.1, the other 53 packages
+# 4.9; job 17.1
+app-gate gate:execution-substrate/es/app gate:execution-substrate/es/admission/internal/reliablesubmit still-failing-in-package:execution-substrate/es/admission/internal/reliablesubmit still-failing-alone:execution-substrate/es/admission/internal/reliablesubmit others
+# scripts gate run 15.7; job 16.4
+scripts-gate gate:execution-substrate/scripts
+# scripts run of the whole package 15.1, and its 11 entries alone 0.2; job
+# 16.4
+scripts-still-failing still-failing-in-package:execution-substrate/scripts still-failing-alone:execution-substrate/scripts
