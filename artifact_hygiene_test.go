@@ -526,7 +526,7 @@ func TestAgentsRuleStatesWhatTheNameGuardsCheck(t *testing.T) {
 	for _, extension := range strings.Split(dataExtensionList(), ", ") {
 		quoted = append(quoted, "`"+extension+"`")
 	}
-	want := "check folder names, Go package names, import aliases, package-level type and constant names, and the name of every file that is not a data file; for them a data file is one under a `testdata` folder or one with a data-only extension (" + strings.Join(quoted, ", ") + "), so a JSON fixture or schema that carries a version goes under `testdata`. Function and variable names are not checked."
+	want := "The guards in `artifact_hygiene_test.go` check folder names, Go package names, import aliases, package-level type and constant names, and the name of every file that is not a data file; for them a data file is one under a `testdata` folder or one with a data-only extension (" + strings.Join(quoted, ", ") + "), so a JSON fixture or schema that carries a version goes under `testdata`. Function and variable names are not checked."
 	if rule := mustRead(t, "AGENTS.md"); !strings.Contains(rule, want) {
 		t.Fatalf("AGENTS.md's naming rule does not say what the name guards check as %q: state their scope so, naming the extensions of dataExtensions", want)
 	}
