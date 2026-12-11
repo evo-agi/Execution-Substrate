@@ -119,24 +119,44 @@ that runner. The job sets `AWS_EC2_METADATA_DISABLED=true`: the runner's EC2
 metadata endpoint does not answer, and Nomad's AWS fingerprinter would
 otherwise fail the client of a test agent.
 
+The tests run in shards, so that the workflow takes about as long as its
+slowest shard and not as long as all of them together. The work of the test
+gate falls into units, such as the run of one package with its entries
+skipped, and `.github/ci/gate-shards.txt` gives each unit to one shard. Each
+shard is a job of its own on its own runner, beside the others and beside the
+job that builds, vets and runs the self-check. Each shard writes a record of
+the units that it ran and how each ended. The job `build, vet and test`, the
+check that the branch rules require, runs after every other job whatever
+happened to them, because a job that a workflow skips counts as passed for a
+required check. It fails unless every other job succeeded and the records show
+that together the shards ran every unit of the gate exactly once, for the tree
+and the list at hand, and that every unit passed. A unit that no other line
+of the shard file names runs in the shard `rest`, so a package that gains
+entries is never left without a shard.
+
 `.github/ci/environment-only-tests.txt` is the single statement of what the
-test step excludes and of which tests exclude themselves on that runner. It
-has two kinds of lines. An entry names a test or subtest that cannot pass on
-that runner for host reasons. `.github/ci/go_test_gate.py` skips those entries,
-each only in the package it names. A `skips-itself` line names a test or
-subtest that skips itself on that runner. The test step fails the run unless
-the tests that skipped themselves are exactly the tests that those lines name,
-so a test that skips itself on the runner needs a line, and a line cannot
-outlive its reason. The log of the step names every test that skipped itself.
-For every package the step also fails the run unless every top-level test that
-`go test` lists for the package, and that is not an entry, reported a verdict.
+gated runs exclude and of which tests exclude themselves on that runner. The
+gated runs are two of the three kinds of units of the mode `gate` of the gate:
+the run of each package that has entries, with its entries skipped
+(`gate:P`), and the run of the other packages (`others`). The third kind, the
+observed run (`observed:P`), is described below. The list has two kinds of
+lines. An entry names a test or subtest
+that cannot pass on that runner for host reasons. `.github/ci/go_test_gate.py`
+skips those entries, each only in the package it names. A `skips-itself` line
+names a test or subtest that skips itself on that runner. The gated runs fail
+the run unless the tests that skipped themselves are exactly the tests that
+those lines name, so a test that skips itself on the runner needs a line, and a
+line cannot outlive its reason. The log of the shard names every test that
+skipped itself. For every package the gated runs also fail the run unless every
+top-level test that `go test` lists for the package, and that is not an entry,
+reported a verdict.
 
 `go test` reads a test path as the start of a path, so the skip for a listed
 subtest also covers every test whose path starts with the path of that entry,
-and a skipped test leaves no trace in the output. The test step therefore runs
-a package that has an entry for a subtest a second time, with a test binary
-that writes down every test that `-skip` drops. It fails the run unless those
-tests are exactly the entries of that package. For that one run
+and a skipped test leaves no trace in the output. The gate therefore runs a
+package that has an entry for a subtest a second time, in the observed run,
+with a test binary that writes down every test that `-skip` drops. It fails the
+run unless those tests are exactly the entries of that package. For that one run
 `go test -overlay` builds the test binary with a copy of
 `src/testing/match.go` of the Go standard library, to which the gate adds the
 call that writes the name down. The installed toolchain is not changed, and no
@@ -146,19 +166,19 @@ that file and change the gate in the same change. That run needs a Go
 installation outside the module cache, as `actions/setup-go` makes one on the
 runner: the `go` command does not let `-overlay` replace a file beneath
 `GOMODCACHE`, so with a toolchain that the `go` command downloaded itself the
-test step fails and shows that error.
+observed run fails and shows that error.
 
-A second blocking step judges every entry twice: in a run of its whole package
-with nothing skipped, and in a `go test` of its own. It fails the run when an
-entry no longer fails on the runner in one of the two, so an entry cannot
-outlive its reason. An entry fails there only if the testing package reported
-its failure. A test that was running when the test binary stopped has reported
+The units of the mode `still-failing` judge every entry twice: in a run of its
+whole package with nothing skipped, and in a `go test` of its own. They fail
+the run when an entry no longer fails on the runner in one of the two, so an
+entry cannot outlive its reason. An entry fails there only if the testing
+package reported its failure. A test that was running when the test binary stopped has reported
 none, so a test that ends the process without reporting, for example with
 `os.Exit` or `log.Fatal`, cannot be listed. The run of a package has to come
-to its end. When a listed test panics, the package runs again without it. The
-step fails when a run stops and no listed test reported a failure as it
-stopped: a test that is not listed, or the time limit of `go test`, stopped
-it. It also fails the run when the run of an entry for a subtest starts
+to its end. When a listed test panics, the package runs again without it.
+They fail the run when a run stops and no listed test reported a failure as
+it stopped: a test that is not listed, or the time limit of `go test`, stopped
+it. They also fail the run when the run of an entry for a subtest starts
 another test under the path of that entry.
 Every `go test` of the gate that runs tests gives each test binary a time
 limit of 40 minutes instead of the default of 10 of `go test`: the slowest
@@ -169,11 +189,11 @@ within 1 percent of the 1.5 times the limit assumes, and once by 1.88 times
 from a stall of about 8 minutes inside one run. The limit assumes a runner 50
 percent slower than the slowest run that ended, with one such stall on top;
 `.github/ci/go_test_gate.py` names the runs and says when that holds. A test binary
-that runs longer panics with the stacks of its goroutines inside the job's own
-limit of 165 minutes, so the log shows where it hung.
-`.github/ci/go_test_gate_selftest.py` checks these behaviors on every run before
-the tests. It also holds the workflow file by its SHA-256, so every edit of the
-workflow has to change that value in the same change.
+that runs longer panics with the stacks of its goroutines inside the shard
+job's own limit of 90 minutes, so the log shows where it hung.
+`.github/ci/go_test_gate_selftest.py` checks these behaviors on every run, in
+the job beside the shards. It also holds the workflow file by its SHA-256, so
+every edit of the workflow has to change that value in the same change.
 
 A green run is validation evidence for the committed tree on that runner
 image. It is not design authority. It is not a macOS run, a race-detector run,
@@ -191,12 +211,16 @@ the same major version of macOS as the operator's Mac, so the tests meet the
 tools that this version of macOS ships, such as `/bin/bash`, `stat`, `chmod`
 and `/usr/bin/openssl`. It sets up Go the
 same way, runs `go mod download` and `go mod verify`, and then runs the
-self-check and the two gate steps for the packages that `./scripts/...` names,
-with a list of its own: `.github/ci/environment-only-tests-macos.txt`, under
-the same rules. `go_test_gate.py` takes that package pattern as an optional
-third argument; without it the gate covers every package of the module. The
-macOS job has a limit of 140 minutes, so a test binary that hangs there also
-reaches the gate's limit of 40 minutes inside the job.
+self-check in one job, and the units of the gate for the packages that
+`./scripts/...` names in the shards of `.github/ci/gate-shards-macos.txt`, with
+a list of its own: `.github/ci/environment-only-tests-macos.txt`, under the
+same rules. `go_test_gate.py` takes that package pattern as an optional
+third argument; without it the gate covers every package of the module. Each
+macOS shard job has a limit of 90 minutes, so a test binary that hangs there
+also reaches the gate's limit of 40 minutes inside the job. The job
+`test on macOS`, the check that the branch rules require, checks the records
+of those shards in the same way; it runs on `ubuntu-24.04`, because it runs no
+test and no `go` command.
 The self-check holds that workflow file by its SHA-256 as well. A green macOS run
 is validation evidence that the tests of those packages that its list does not
 name pass on that runner image. It is not a run of the other packages on
