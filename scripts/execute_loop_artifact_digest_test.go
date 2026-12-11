@@ -467,8 +467,10 @@ func TestExecuteLoopRefusesABadArtifactDigestOptionBeforeAnyRequest(t *testing.T
 // The loop refuses a malformed --artifact-digest locally only so that it
 // does not send ES what ES would refuse, so it must check the value with ES
 // admission's own pattern (es/admission/service.go
-// labeledSHA256DigestPattern). ES trims surrounding space before matching
-// and the loop does not, so the loop is stricter only there.
+// labeledSHA256DigestPattern), in the C locale, where the pattern means what
+// it means to Go's regexp (TestExecuteLoopRefusesANonASCIIDigestCharacterInAUTF8Locale).
+// ES trims surrounding space before matching and the loop does not, so the
+// loop is stricter only there.
 func TestExecuteLoopChecksTheArtifactDigestWithESAdmissionsPattern(t *testing.T) {
 	read := func(rel string) string {
 		body, err := os.ReadFile(repoPath(rel))
@@ -477,13 +479,49 @@ func TestExecuteLoopChecksTheArtifactDigestWithESAdmissionsPattern(t *testing.T)
 		}
 		return string(body)
 	}
-	loop := regexp.MustCompile(`(?m)^if \[\[ "\$\{RUN_BY_DIGEST\}" == "true" && ! "\$\{ARTIFACT_DIGEST_OPTION\}" =~ (\S+) \]\]; then$`).FindAllStringSubmatch(read("scripts/60_execute_loop.sh"), -1)
+	loop := regexp.MustCompile(`(?m)^if \[\[ "\$\{RUN_BY_DIGEST\}" == "true" \]\] && ! \(LC_ALL=C; \[\[ "\$\{ARTIFACT_DIGEST_OPTION\}" =~ (\S+) \]\]\); then$`).FindAllStringSubmatch(read("scripts/60_execute_loop.sh"), -1)
 	es := regexp.MustCompile("(?m)^\\s*labeledSHA256DigestPattern\\s*=\\s*regexp\\.MustCompile\\(`([^`]+)`\\)$").FindAllStringSubmatch(read("es/admission/service.go"), -1)
 	if len(loop) != 1 || len(es) != 1 {
 		t.Fatalf("found %d digest checks in scripts/60_execute_loop.sh and %d labeledSHA256DigestPattern in es/admission/service.go, want 1 and 1", len(loop), len(es))
 	}
 	if loop[0][1] != es[0][1] {
 		t.Fatalf("scripts/60_execute_loop.sh checks --artifact-digest with %q, ES admission with %q", loop[0][1], es[0][1])
+	}
+}
+
+// Check 03 of PR #119: ES matches the digest with Go's regexp, where
+// [0-9a-f] is ASCII only, but bash's =~ hands the pattern to the C library,
+// where a range follows the locale's collation order: under en_US.UTF-8 on
+// glibc, [0-9a-f] also matches letters such as "á" and digits such as "٣".
+// The loop must refuse such a digest before any request whatever the
+// caller's locale, set through LC_ALL or through LANG.
+func TestExecuteLoopRefusesANonASCIIDigestCharacterInAUTF8Locale(t *testing.T) {
+	const locale = "en_US.UTF-8"
+	// The rows mean something only if bash really runs in a multibyte locale
+	// here: there "á" is one character, in the C locale it is two bytes.
+	probe := exec.Command("bash", "-c", `printf %s "${#1}"`, "_", "\u00e1")
+	probe.Dir = t.TempDir()
+	probe.Env = []string{"LC_ALL=" + locale, "PATH=" + os.Getenv("PATH")}
+	if out, err := probe.Output(); err != nil || string(out) != "1" {
+		t.Fatalf("bash does not run in a multibyte %s locale here (length of one accented letter: %q, %v)", locale, out, err)
+	}
+	ws := newClientStubWorkspace(t)
+	spec := executeLoopSpec(t, t.TempDir(), true)
+	for _, variable := range []string{"LC_ALL", "LANG"} {
+		for _, ch := range []string{"á", "ä", "٣", "０", "²"} {
+			digest := "sha256:" + strings.Repeat("a", 63) + ch
+			t.Run(variable+"_"+ch, func(t *testing.T) {
+				run := ws.run(t, "bash", "scripts/60_execute_loop.sh", []string{"--artifact-digest", digest, spec}, map[string]string{"WORKDIR_BASE": filepath.Join(t.TempDir(), "workdirs"), variable: locale})
+				if run.exitCode != 1 || len(run.calls) != 0 || len(run.workdirs) != 0 {
+					t.Fatalf("exit %d, requests %v, workdirs %v; want exit 1, no request, no workdir:\n%s", run.exitCode, stubCallPaths(run.calls), run.workdirs, run.output)
+				}
+				for _, want := range []string{"failure category: invalid input", "message: --artifact-digest must be sha256: and 64 lower-case hex characters: " + digest} {
+					if !strings.Contains(run.output, want) {
+						t.Errorf("output lacks %q:\n%s", want, run.output)
+					}
+				}
+			})
+		}
 	}
 }
 

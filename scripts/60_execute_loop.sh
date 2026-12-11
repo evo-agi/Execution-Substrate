@@ -401,7 +401,11 @@ done
 if (( spec_arg_count > 1 )); then
   fail_usage "expected one input spec path, got ${spec_arg_count}"
 fi
-if [[ "${RUN_BY_DIGEST}" == "true" && ! "${ARTIFACT_DIGEST_OPTION}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+# The digest is checked in the C locale, in a subshell so that the caller's
+# locale stays as it is for the rest of the loop: under a UTF-8 locale a bash
+# range such as [0-9a-f] follows the locale's collation order and also
+# matches letters such as "á", while ES's check (Go regexp) is ASCII only.
+if [[ "${RUN_BY_DIGEST}" == "true" ]] && ! (LC_ALL=C; [[ "${ARTIFACT_DIGEST_OPTION}" =~ ^sha256:[0-9a-f]{64}$ ]]); then
   fail_usage "--artifact-digest must be sha256: and 64 lower-case hex characters: ${ARTIFACT_DIGEST_OPTION}"
 fi
 
