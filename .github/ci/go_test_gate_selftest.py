@@ -4307,6 +4307,20 @@ class CombineChecksThatEveryUnitRanOnce(unittest.TestCase):
         found = self.refused("no record of the shard one", names=[])
         self.assertIn("no record of the shard rest", found)
 
+    def test_no_directory_of_records(self):
+        # As in a cancelled run: no shard uploaded a record, so the download
+        # made no directory. combine still names the jobs and the shards.
+        def removed(records, module, list_path):
+            shutil.rmtree(records)
+        jobs = dict(JOBS_PASSED, shard={"result": "cancelled", "outputs": {}})
+        found = self.refused("the job shard ended with cancelled, not success",
+                             "no record of the shard one", "no record of the shard two",
+                             "no record of the shard rest",
+                             names=[], jobs=jobs, tamper=removed)
+        self.assertEqual(
+            len([p for p in found if p.startswith("the directory of the records does not exist: ")]),
+            1, found)
+
     def test_a_unit_that_two_shards_ran(self):
         def twice(record):
             record["ran"]["gate:synth/b"] = {"passed": True, "seconds": 1}

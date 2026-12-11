@@ -216,8 +216,9 @@ combine
     records in RECORDS and the environment variable GO_TEST_GATE_JOBS,
     which the workflow sets to what it says of the jobs that this job
     depends on (toJSON(needs)). It fails when that variable is missing or
-    names a job that did not end with success; when a file in RECORDS is
-    not a record, or not the record that its name says; when SHARDS has a
+    names a job that did not end with success; when RECORDS does not
+    exist; when a file in RECORDS is not a record, or not the record that
+    its name says; when SHARDS has a
     shard that has no record, or a record names a shard that SHARDS does
     not have; when a record was made for another tree than HEAD, another
     LIST, SHARDS or PACKAGES, or another plan than the other records; when
@@ -1514,10 +1515,17 @@ def read_record(path):
 def combine(list_path, pattern, shards_path, records):
     read_entries(list_path)
     shards = read_shards(shards_path)
-    if not os.path.isdir(records):
-        raise ListError("the directory of the records does not exist: %s" % records)
     names = [name for name, _ in shards]
     problems = []
+    # The download of the records makes no directory when no shard uploaded
+    # one, as when every shard failed or the run was cancelled. That is one
+    # more problem, not a reason to stop: the checks below still name the
+    # jobs that did not succeed and every shard that has no record.
+    if os.path.isdir(records):
+        entries = sorted(os.listdir(records))
+    else:
+        problems.append("the directory of the records does not exist: %s" % records)
+        entries = []
 
     raw = os.environ.get(JOBS)
     try:
@@ -1542,7 +1550,7 @@ def combine(list_path, pattern, shards_path, records):
         "packages": pattern,
     }
     found = {}
-    for entry in sorted(os.listdir(records)):
+    for entry in entries:
         path = os.path.join(records, entry)
         record = read_record(path) if entry.endswith(".json") else None
         if record is None:
