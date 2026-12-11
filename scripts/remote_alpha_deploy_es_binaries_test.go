@@ -284,7 +284,7 @@ exit 0
 `, scpLogPath))
 	writeExecutable(t, fakeBin, "go", `#!/bin/sh
 if [ "$1" = "version" ]; then
-  echo "go version go1.26.5 linux/amd64"
+  echo "go version go1.26.12 linux/amd64"
   exit 0
 fi
 exit 0
@@ -879,7 +879,7 @@ func TestRemoteAlphaESBinaryDeploymentWithoutAStagedPayloadBuildsNothing(t *test
 			t.Fatal(err)
 		}
 		goRan = filepath.Join(filepath.Dir(f.RepoRoot), "go-ran")
-		writeExecutable(t, goBin, "go", fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\necho 'go version go1.26.5 linux/amd64'\n", goRan))
+		writeExecutable(t, goBin, "go", fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\necho 'go version go1.26.12 linux/amd64'\n", goRan))
 		return []string{"PATH=" + goBin + string(os.PathListSeparator) + filepath.Join(filepath.Dir(f.RepoRoot), "bin") +
 			string(os.PathListSeparator) + os.Getenv("PATH")}
 	})

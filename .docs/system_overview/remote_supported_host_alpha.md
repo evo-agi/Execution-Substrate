@@ -6334,8 +6334,8 @@ the box builds nothing:
   before go builds, every folder and link on the way to each, and on macOS
   their volumes (section "Remote AGS Upgrade"). It builds `./cmd/es`, `./cmd/es-runtime-support` and
   the three config checks with `go build -trimpath -buildvcs=true` and
-  `go1.26.5`, and each binary's own Go build info must name a clean
-  `go1.26.5` build of its package at the commit with exactly the build's
+  `go1.26.12`, and each binary's own Go build info must name a clean
+  `go1.26.12` build of its package at the commit with exactly the build's
   settings. The clone's tracked files must be the commit's, since what the
   stage step stages is the commit: a changed one is refused. Its untracked
   and ignored files, the default output folder `.out/remote-alpha-m75q`
@@ -6369,7 +6369,7 @@ the box builds nothing:
 - The stage step makes the upload folder, the payload folder's place, `0700`
   whatever the caller's umask, and only looks `go` up on `PATH`: it runs no
   `go` before the build has judged the program, and the build refuses a Go
-  other than `go1.26.5` itself. The staging record names the commit the
+  other than `go1.26.12` itself. The staging record names the commit the
   stage step handed to the build; `HEAD` is read once.
 - The workstation's Go therefore has to pass the same checks as the box's
   Go for the upgrades: a Go installation that a group or others can write
@@ -6437,7 +6437,7 @@ the box builds nothing:
   starts with `#!`, a choice it tests) runs `go build`, `go run` or
   `go install` outside the block in one of these shapes:
   - a shell command: `go build`, also after `env NAME=value`, `;`, `&&`,
-    `||`, `(` or a backquote; `go -C <dir> build`; `go1.26.5 build`;
+    `||`, `(` or a backquote; `go -C <dir> build`; `go1.26.12 build`;
     `/usr/local/go/bin/go build`; `"${GO}" build` or `"$go_program"
     install`; `$(command -v go)`, `$(which go)`, `$(type -P go)` or
     `$(type -p go)` before `build`; continued over lines with a backslash;
@@ -6452,7 +6452,7 @@ the box builds nothing:
     the parenthesis), `os.popen`, `getoutput`, `getstatusoutput`,
     `create_subprocess_shell`, `shlex.split` or `shell=True` (also with
     spaces around `=`), that holds `go build`, also after `env
-    NAME=value`, `GOOS=linux` or `cd dir &&`, or holds `go1.26.5 build`,
+    NAME=value`, `GOOS=linux` or `cd dir &&`, or holds `go1.26.12 build`,
     `go -C x build`, a path ending in `/go`, `f"{go} build"`, `{GO}`,
     `{self.go_program}`, `{toolchain_go}`, `$GO` or `"${GO}"`;
   - the command string of `sh`, `bash`, `dash`, `zsh` or `ksh` in an
@@ -8072,11 +8072,11 @@ Operator interface:
 
 - `scripts/remote_alpha_upgrade_es.sh build --out <dir> --commit <sha>`,
   unprivileged, from a clone whose `HEAD` is `<sha>` and whose tracked files
-  are the commit's. It requires Go `go1.26.5` (`/usr/local/go/bin/go` by
+  are the commit's. It requires Go `go1.26.12` (`/usr/local/go/bin/go` by
   default; `--go` names another) and an output folder outside the clone. It
   builds `es`, `es-runtime-support` and `esconfigcheck` with `go build
   -trimpath -buildvcs=true`, checks that each binary's build info names
-  `<sha>`, its package, `go1.26.5` and `vcs.modified=false` and carries
+  `<sha>`, its package, `go1.26.12` and `vcs.modified=false` and carries
   exactly the build's settings, and writes them, mode `0755`, and
   `provenance.json` with their SHA-256 into the new folder. The build is
   the AGS upgrade's hermetic build (section "Remote AGS Upgrade"), by the
@@ -8142,7 +8142,7 @@ binary deployment ("Remote ES Binary Deployment Surface").
   file does not match the SHA-256 it records
 - `es` or `es-runtime-support` does not name, in its own Go build info (the
   `.go.buildinfo` section that `go version -m` reads, read here without
-  running anything), a clean `go1.26.5` build of its package
+  running anything), a clean `go1.26.12` build of its package
   (`execution-substrate/cmd/es` or `execution-substrate/cmd/es-runtime-support`)
   at the commit (`vcs.revision=<commit>`, `vcs.modified=false`), or does not
   carry exactly the build settings `build` writes, each once: the AGS
@@ -8728,11 +8728,11 @@ Operator interface:
   not matter, since they never reach go). It builds `./cmd/ags` and
   `./scripts/internal/agsconfigcheck` with `go build -trimpath
   -buildvcs=true` and the box's Go (`/usr/local/go/bin/go`; `--go` names
-  another), which must be `go1.26.5`, and writes them and `provenance.json`
+  another), which must be `go1.26.12`, and writes them and `provenance.json`
   into a new folder outside the clone (schema
   `execution-substrate.remote-alpha.ags-upgrade-payload.v1`: the commit, the
   Go version, `vcs_modified: false`, each file's SHA-256 and the time). Each
-  binary's own Go build info must name the commit, its package, `go1.26.5`
+  binary's own Go build info must name the commit, its package, `go1.26.12`
   and `vcs.modified=false`, and carry exactly the build settings such a
   build writes (below).
 - The build is hermetic by construction. go and git work only in a new
@@ -8878,10 +8878,10 @@ sticky bit, and the folder root:root, writable by neither group nor others,
 holding exactly `provenance.json`, `ags` and `agsconfigcheck`, each a
 regular file root:root with one link that neither group nor others can
 write. `provenance.json` must have exactly its six fields, the named commit,
-`go1.26.5` and `vcs_modified: false`, and each file's SHA-256 must match it.
+`go1.26.12` and `vcs_modified: false`, and each file's SHA-256 must match it.
 The AGS binary's own Go build info, read from its `.go.buildinfo` section
 without running it as `go version -m` reads it (a test holds the two
-together), must name a clean `go1.26.5` build of
+together), must name a clean `go1.26.12` build of
 `execution-substrate/cmd/ags` at the commit, and carry exactly the build
 settings that `build` writes, each once: `-buildmode=exe`, `-compiler=gc`,
 `-trimpath=true`, `CGO_ENABLED=0`, `GOARCH=amd64`, `GOOS=linux`,

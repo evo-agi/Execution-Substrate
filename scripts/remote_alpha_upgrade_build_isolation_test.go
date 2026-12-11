@@ -88,7 +88,7 @@ func newIsolationClone(t *testing.T, script string, packages []string) *isolatio
 		t.Fatal(err)
 	}
 	c.script = filepath.Join(c.repo, script)
-	files := map[string]string{"go.mod": "module execution-substrate\n\ngo 1.26.5\n", script: mustRead(t, repoPath(script))}
+	files := map[string]string{"go.mod": "module execution-substrate\n\ngo 1.26.12\n", script: mustRead(t, repoPath(script))}
 	for _, pkg := range packages {
 		files[filepath.Join(pkg, "main.go")] = "package main\n\nfunc main() {}\n"
 	}
@@ -159,7 +159,7 @@ func newIsolationClone(t *testing.T, script string, packages []string) *isolatio
 	if err := os.Remove(c.monitored); err != nil {
 		t.Fatal(err)
 	}
-	work := "go 1.26.5\n\nuse ./repo\n\ngodebug " + goWorkGodebug + "\n"
+	work := "go 1.26.12\n\nuse ./repo\n\ngodebug " + goWorkGodebug + "\n"
 	if err := os.WriteFile(filepath.Join(base, "go.work"), []byte(work), 0o644); err != nil {
 		t.Fatal(err)
 	}

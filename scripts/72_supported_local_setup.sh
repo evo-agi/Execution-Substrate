@@ -59,7 +59,7 @@ NOMAD_ACL_DIR="${SUPPORTED_LOCAL_NOMAD_ACL_DIR:-/etc/execution-substrate/nomad-a
 # The user Nomad runs as (root for nomad.service): tokens go only to a
 # listener that user owns.
 NOMAD_USER="${SUPPORTED_LOCAL_NOMAD_USER:-root}"
-GO_REQUIRED_VERSION="go1.26.5"
+GO_REQUIRED_VERSION="go1.26.12"
 
 ARS_PORT=$((PORT_BASE + 2))
 EGS_PORT=$((PORT_BASE + 3))

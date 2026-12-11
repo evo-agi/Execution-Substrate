@@ -2,10 +2,10 @@
 
 ## 1. Current Status
 
-Go 1.26.5 is the current Execution Substrate minimum Go version and the
+Go 1.26.12 is the current Execution Substrate minimum Go version and the
 supported scripted build/proof toolchain. This document describes current
 repository behavior only with the implementation that raises `go.mod` to
-`go 1.26.5`, updates the supported scripts, and regenerates the tracked
+`go 1.26.12`, updates the supported scripts, and regenerates the tracked
 Dockerfile.
 
 The reliable-submit persistence tranche selects one database dependency for
@@ -19,17 +19,17 @@ by this toolchain baseline.
 The module declares:
 
 ```go
-go 1.26.5
+go 1.26.12
 ```
 
 The repository deliberately commits no explicit `toolchain` directive. The Go
-baseline remains exact Go 1.26.5. Reliable-submit SQLite dependency changes are
+baseline remains exact Go 1.26.12. Reliable-submit SQLite dependency changes are
 owned by the reliable-submit persistence tranche, not by a Go-version upgrade.
 
 ## 3. Toolchain-Selection Policy
 
 Supported build-bearing scripts invoke Go with `GOTOOLCHAIN=local` and check
-that `go version` reports exactly `go1.26.5` before compiling repository Go
+that `go version` reports exactly `go1.26.12` before compiling repository Go
 source. The supported scripts must not rely on hidden automatic toolchain
 download.
 
@@ -52,13 +52,13 @@ proof build.
 
 ## 5. Setup And Docker Treatment
 
-The supported Linux setup path installs exact official Go 1.26.5 archives under
+The supported Linux setup path installs exact official Go 1.26.12 archives under
 `/usr/local/go` after SHA-256 verification. It supports only the documented
 Linux amd64/x86_64 and arm64/aarch64 architecture mappings and fails closed for
 unsupported Linux architectures.
 
 The generated Control Plane build Dockerfile uses the exact official build
-image `golang:1.26.5-alpine3.24` with `ENV GOTOOLCHAIN=local`. The tracked
+image `golang:1.26.12-alpine3.24` with `ENV GOTOOLCHAIN=local`. The tracked
 `.out/Dockerfile` is generated output owned by
 `scripts/generate_control_plane_dockerfile.sh`; it must not be hand-edited.
 The Docker image is selected only as a build image. This tranche does not run,
@@ -66,7 +66,7 @@ pull, or deploy Docker images.
 
 ## 6. Offline Behavior
 
-Warm-cache `GOPROXY=off` builds are supported when the exact Go 1.26.5
+Warm-cache `GOPROXY=off` builds are supported when the exact Go 1.26.12
 toolchain and current module dependencies are already available locally. A cold
 cache requires explicit prior dependency and toolchain availability. This
 baseline introduces no vendoring claim.
@@ -80,7 +80,7 @@ runtime behavior still require later Linux runtime evidence.
 
 ## 8. Database Dependency Scope
 
-The exact Go 1.26.5 baseline now supports the private reliable-submit SQLite
+The exact Go 1.26.12 baseline now supports the private reliable-submit SQLite
 source using `modernc.org/sqlite v1.54.0` under the existing CGO-free build
 requirements. The dependency is limited to
 `es/admission/internal/reliablesubmit`; it is not runtime wiring, a public

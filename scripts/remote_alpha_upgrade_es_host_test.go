@@ -535,13 +535,15 @@ func stampedBinary(name, goVersion, revision, modified string) []byte {
 }
 
 // newESBuild and newRuntimeSupportBuild are the payload's binaries: clean
-// go1.26.5 builds of upgradeTestCommit by their own build info. boxESBuild
-// and boxRuntimeSupportBuild are the box's: builds of boxESCommit.
+// go1.26.12 builds of upgradeTestCommit by their own build info. boxESBuild
+// and boxRuntimeSupportBuild are the box's: builds of boxESCommit, made with
+// another Go, as the box's binaries are after a change of the Go baseline.
+// The upgrade holds only the payload to its Go version.
 var (
-	newESBuild             = stampedBinary("es", "go1.26.5", upgradeTestCommit, "false")
-	newRuntimeSupportBuild = stampedBinary("es-runtime-support", "go1.26.5", upgradeTestCommit, "false")
-	boxESBuild             = stampedBinary("es", "go1.26.5", boxESCommit, "false")
-	boxRuntimeSupportBuild = stampedBinary("es-runtime-support", "go1.26.5", boxESCommit, "false")
+	newESBuild             = stampedBinary("es", "go1.26.12", upgradeTestCommit, "false")
+	newRuntimeSupportBuild = stampedBinary("es-runtime-support", "go1.26.12", upgradeTestCommit, "false")
+	boxESBuild             = stampedBinary("es", "go1.26.1", boxESCommit, "false")
+	boxRuntimeSupportBuild = stampedBinary("es-runtime-support", "go1.26.1", boxESCommit, "false")
 )
 
 // replacePayloadFile puts data in the payload under name and records its
@@ -613,7 +615,7 @@ func newUpgradeHost(t *testing.T, helper string) *upgradeHost {
 		sums[name] = sha256Hex(data)
 	}
 	writeJSONFile(t, filepath.Join(h.payload, "provenance.json"), map[string]any{
-		"commit": upgradeTestCommit, "go_version": "go1.26.5", "vcs_modified": false, "sha256": sums,
+		"commit": upgradeTestCommit, "go_version": "go1.26.12", "vcs_modified": false, "sha256": sums,
 	})
 
 	for name, script := range map[string]string{"systemctl": fakeSystemctl, "curl": fakeCurl, "nomad": fakeNomad,
@@ -1115,10 +1117,10 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 			})
 		}, "shape", "es.json: unknown (es.json already has an admission_policy other than the workload grants this upgrade writes; it was changed by something other than this upgrade)"},
 		{"the ES binaries are another build", func(h *upgradeHost) {
-			h.write("usr/local/lib/execution-substrate/bin/es", string(stampedBinary("es", "go1.26.5", strings.Repeat("a", 40), "false")), 0o755)
+			h.write("usr/local/lib/execution-substrate/bin/es", string(stampedBinary("es", "go1.26.1", strings.Repeat("a", 40), "false")), 0o755)
 		}, "shape", "the ES binaries: unknown (es built from " + strings.Repeat("a", 40) + ", es-runtime-support built from " + boxESCommit + ")"},
 		{"es is a build of a modified checkout", func(h *upgradeHost) {
-			h.write("usr/local/lib/execution-substrate/bin/es", string(stampedBinary("es", "go1.26.5", boxESCommit, "true")), 0o755)
+			h.write("usr/local/lib/execution-substrate/bin/es", string(stampedBinary("es", "go1.26.1", boxESCommit, "true")), 0o755)
 		}, "shape", "the ES binaries: unknown (es is a build of a modified checkout of " + boxESCommit + ")"},
 		{"es is not a Go binary", func(h *upgradeHost) {
 			h.write("usr/local/lib/execution-substrate/bin/es", "old es build\n", 0o755)
@@ -1171,7 +1173,7 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 
 		// The payload.
 		{"the payload is from another commit", func(h *upgradeHost) {
-			writeJSONFile(h.t, filepath.Join(h.payload, "provenance.json"), map[string]any{"commit": strings.Repeat("a", 40), "go_version": "go1.26.5", "vcs_modified": false})
+			writeJSONFile(h.t, filepath.Join(h.payload, "provenance.json"), map[string]any{"commit": strings.Repeat("a", 40), "go_version": "go1.26.12", "vcs_modified": false})
 		}, "payload", "not the named commit"},
 		{"a payload binary changed", func(h *upgradeHost) {
 			_ = os.WriteFile(filepath.Join(h.payload, "es"), []byte("tampered\n"), 0o755)
@@ -1192,10 +1194,10 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 			giveAnotherGroup(h.t, filepath.Join(h.payload, "provenance.json"))
 		}, "payload", "provenance.json must be root:root"},
 		{"es names another commit in its own build info", func(h *upgradeHost) {
-			h.replacePayloadFile("es", stampedBinary("es", "go1.26.5", strings.Repeat("a", 40), "false"))
+			h.replacePayloadFile("es", stampedBinary("es", "go1.26.12", strings.Repeat("a", 40), "false"))
 		}, "payload", "vcs.revision '" + strings.Repeat("a", 40) + "'"},
 		{"es-runtime-support is a build of a modified checkout", func(h *upgradeHost) {
-			h.replacePayloadFile("es-runtime-support", stampedBinary("es-runtime-support", "go1.26.5", upgradeTestCommit, "true"))
+			h.replacePayloadFile("es-runtime-support", stampedBinary("es-runtime-support", "go1.26.12", upgradeTestCommit, "true"))
 		}, "payload", "vcs.modified 'true'"},
 		{"es was built with another Go", func(h *upgradeHost) {
 			h.replacePayloadFile("es", stampedBinary("es", "go1.26.1", upgradeTestCommit, "false"))
@@ -1206,13 +1208,13 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 		// Every build setting, not only the commit (R93-3 of the AGS
 		// upgrade's audits).
 		{"es carries a DefaultGODEBUG", func(h *upgradeHost) {
-			h.replacePayloadFile("es", goBinaryWithBuildInfo("go1.26.5", "path\texecution-substrate/cmd/es\nmod\texecution-substrate\t(devel)\t\n"+
+			h.replacePayloadFile("es", goBinaryWithBuildInfo("go1.26.12", "path\texecution-substrate/cmd/es\nmod\texecution-substrate\t(devel)\t\n"+
 				"build\t-buildmode=exe\nbuild\t-compiler=gc\nbuild\t-trimpath=true\nbuild\tCGO_ENABLED=0\nbuild\tGOARCH=amd64\nbuild\tGOOS=linux\n"+
 				"build\tGOAMD64=v1\nbuild\tDefaultGODEBUG=tlsrsakex=1\nbuild\tvcs=git\nbuild\tvcs.revision="+upgradeTestCommit+"\n"+
 				"build\tvcs.time=2026-12-04T00:00:00Z\nbuild\tvcs.modified=false\n"))
 		}, "payload", "the payload file es does not carry exactly the Go build settings the remote alpha build writes: it carries DefaultGODEBUG=tlsrsakex=1"},
 		{"es-runtime-support is a build of another package", func(h *upgradeHost) {
-			h.replacePayloadFile("es-runtime-support", stampedBinary("es", "go1.26.5", upgradeTestCommit, "false"))
+			h.replacePayloadFile("es-runtime-support", stampedBinary("es", "go1.26.12", upgradeTestCommit, "false"))
 		}, "payload", "main 'execution-substrate/cmd/es'"},
 	}
 	for _, tc := range cases {
@@ -1510,7 +1512,7 @@ func TestRemoteAlphaUpgradeESApply(t *testing.T) {
 
 	// A binary that names the commit but is not the payload's build is no
 	// part of the shape this upgrade leaves.
-	other := stampedBinary("es", "go1.26.5", upgradeTestCommit, "false")
+	other := stampedBinary("es", "go1.26.12", upgradeTestCommit, "false")
 	other = bytes.Replace(other, []byte("build\t-compiler=gc\n"), []byte("build\t-compiler=xx\n"), 1)
 	h.write("usr/local/lib/execution-substrate/bin/es", string(other), 0o755)
 	report, _, code = h.check()
@@ -1529,8 +1531,8 @@ func TestRemoteAlphaUpgradeESApply(t *testing.T) {
 	// config check on egs.json before it installs anything
 	// (remote_alpha_deploy_es_binaries_revoked_digest_test.go).
 	installed := strings.Repeat("b", 40)
-	h.write("usr/local/lib/execution-substrate/bin/es", string(stampedBinary("es", "go1.26.5", installed, "false")), 0o755)
-	h.write("usr/local/bin/es-runtime-support", string(stampedBinary("es-runtime-support", "go1.26.5", installed, "false")), 0o755)
+	h.write("usr/local/lib/execution-substrate/bin/es", string(stampedBinary("es", "go1.26.1", installed, "false")), 0o755)
+	h.write("usr/local/bin/es-runtime-support", string(stampedBinary("es-runtime-support", "go1.26.1", installed, "false")), 0o755)
 	laterNamed := h.snapshot()
 	h.clearCalls()
 	report, stderr, code = h.check()
@@ -2155,7 +2157,7 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 	cases := []struct {
 		name     string
 		prepare  func(r *agsBuildRepo)
-		goVer    string // the fake go's version, go1.26.5 when ""
+		goVer    string // the fake go's version, go1.26.12 when ""
 		revision string // the commit its build info names, the fixture's when ""
 		modified string // its vcs.modified, false when ""
 		commit   string // the commit build is given, the fixture's when ""
@@ -2179,7 +2181,7 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 			}
 			dropGroupAndOtherWrite(t, r.repo)
 		}, succeeds: true},
-		{name: "another Go", goVer: "go1.26.1", says: "the build needs go1.26.5, found 'go1.26.1'"},
+		{name: "another Go", goVer: "go1.26.1", says: "the build needs go1.26.12, found 'go1.26.1'"},
 		{name: "the checkout is at another commit", commit: strings.Repeat("b", 40), says: "the checkout is at %s, not " + strings.Repeat("b", 40)},
 		// The checkout's tracked files are compared with the commit by the
 		// block itself, as for the AGS upgrade's build
@@ -2199,8 +2201,8 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 				t.Fatalf("git status shows %q", status)
 			}
 		}, says: "which is what the build builds: scripts/internal/remote_alpha_upgrade_es.py differs from the commit"},
-		{name: "build info names another commit", revision: strings.Repeat("c", 40), says: "the payload file es is not, by its own Go build info, a clean go1.26.5 build"},
-		{name: "build info says modified", modified: "true", says: "the payload file es is not, by its own Go build info, a clean go1.26.5 build"},
+		{name: "build info names another commit", revision: strings.Repeat("c", 40), says: "the payload file es is not, by its own Go build info, a clean go1.26.12 build"},
+		{name: "build info says modified", modified: "true", says: "the payload file es is not, by its own Go build info, a clean go1.26.12 build"},
 		// Every build setting, not only the commit (R93-3 of the AGS
 		// upgrade's audits).
 		{name: "build info carries a DefaultGODEBUG", prepare: func(r *agsBuildRepo) {
@@ -2246,7 +2248,7 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 				tc.prepare(r)
 			}
 			before := treeListing(t, r.repo)
-			goBin := r.fakeGo(or(tc.goVer, "go1.26.5"), or(tc.revision, r.commit), or(tc.modified, "false"))
+			goBin := r.fakeGo(or(tc.goVer, "go1.26.12"), or(tc.revision, r.commit), or(tc.modified, "false"))
 			if tc.afterGo != nil {
 				tc.afterGo(goBin)
 			}
@@ -2289,7 +2291,7 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 				if err := json.Unmarshal([]byte(mustRead(t, filepath.Join(out, "provenance.json"))), &prov); err != nil {
 					t.Fatal(err)
 				}
-				if prov["commit"] != r.commit || prov["go_version"] != "go1.26.5" || prov["vcs_modified"] != false || len(prov) != 5 {
+				if prov["commit"] != r.commit || prov["go_version"] != "go1.26.12" || prov["vcs_modified"] != false || len(prov) != 5 {
 					t.Fatalf("provenance %v", prov)
 				}
 				sums := prov["sha256"].(map[string]any)

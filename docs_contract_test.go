@@ -826,13 +826,13 @@ func TestESExecutionAdmissionModelFinalAuditRepairContract(t *testing.T) {
 	)
 }
 
-func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
+func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	goMod := mustRead(t, "go.mod")
-	assertContainsAll(t, "go.mod Go 1.26.5 baseline", goMod,
-		"\ngo 1.26.5\n",
-		"github.com/go-jose/go-jose/v4 v4.0.4",
-		"github.com/spiffe/go-spiffe/v2 v2.4.0",
-		"google.golang.org/grpc v1.67.1",
+	assertContainsAll(t, "go.mod Go 1.26.12 baseline", goMod,
+		"\ngo 1.26.12\n",
+		"github.com/go-jose/go-jose/v4 v4.1.6",
+		"github.com/spiffe/go-spiffe/v2 v2.7.0",
+		"google.golang.org/grpc v1.83.2",
 		"modernc.org/sqlite v1.54.0",
 		"modernc.org/libc v1.74.1",
 	)
@@ -849,7 +849,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	)
 
 	goSum := mustRead(t, "go.sum")
-	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(goSum))); got != "5c2e536bc93d89ce2a874a5203207b2bee6a859a90471c7abfbe4850fb00970e" {
+	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(goSum))); got != "0b62d094ecc31ea19d607f63b9cbadeba6e08f91112db7abb3b1b1e18253535c" {
 		t.Fatalf("go.sum SHA-256 changed: got %s", got)
 	}
 
@@ -866,21 +866,21 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	continuousIntegration := compactDocSection(t, baselineDoc, "## 10. Continuous Integration", "## 11. Explicit Non-Claims")
 	nonClaims := compactDocSection(t, baselineDoc, "## 11. Explicit Non-Claims", "")
 	assertContainsAll(t, "Go baseline current status", currentStatus,
-		"Go 1.26.5 is the current Execution Substrate minimum Go version",
+		"Go 1.26.12 is the current Execution Substrate minimum Go version",
 		"supported scripted build/proof toolchain",
 		"`modernc.org/sqlite v1.54.0`",
 		"`modernc.org/libc v1.74.1`",
 		"No PostgreSQL dependency",
 	)
 	assertContainsAll(t, "Go baseline module policy", modulePolicy,
-		"go 1.26.5",
+		"go 1.26.12",
 		"no explicit `toolchain` directive",
-		"baseline remains exact Go 1.26.5",
+		"baseline remains exact Go 1.26.12",
 		"Reliable-submit SQLite dependency changes are owned by the reliable-submit persistence tranche",
 	)
 	assertContainsAll(t, "Go baseline toolchain policy", toolchainPolicy,
 		"`GOTOOLCHAIN=local`",
-		"exactly `go1.26.5`",
+		"exactly `go1.26.12`",
 		"must not rely on hidden automatic toolchain download",
 		"older local Go toolchain fails closed",
 		"newer local Go toolchain is not silently treated as the exact supported proof/build toolchain",
@@ -893,10 +893,10 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"`CGO_ENABLED=0 GOOS=linux GOARCH=amd64`",
 	)
 	assertContainsAll(t, "Go baseline setup and Docker", setupDocker,
-		"exact official Go 1.26.5 archives",
+		"exact official Go 1.26.12 archives",
 		"SHA-256 verification",
 		"fails closed for unsupported Linux architectures",
-		"`golang:1.26.5-alpine3.24`",
+		"`golang:1.26.12-alpine3.24`",
 		"`ENV GOTOOLCHAIN=local`",
 		"must not be hand-edited",
 	)
@@ -1068,7 +1068,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	// one file of its standard library. A change of the Go baseline has to
 	// come to this test, and so to these two values.
 	assertContainsAll(t, "Go CI gate observed-run toolchain", mustRead(t, ".github/ci/go_test_gate.py"),
-		"\nOBSERVED_GO_VERSION = \"go1.26.5\"\n",
+		"\nOBSERVED_GO_VERSION = \"go1.26.12\"\n",
 		"\nMATCH_GO_SHA256 = \"f28418759ed48c72821b5ecc3700041b74151108557618f50d355ea98a1bbebe\"\n",
 	)
 	// The time limit of each test binary that the gate starts, which the
@@ -1102,13 +1102,13 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 
 	linuxSetup := mustRead(t, "scripts/70_linux_setup.sh")
 	assertContainsAll(t, "Linux setup exact official Go install", linuxSetup,
-		"GO_REQUIRED_VERSION=\"go1.26.5\"",
+		"GO_REQUIRED_VERSION=\"go1.26.12\"",
 		"GO_DOWNLOAD_BASE_URL=\"https://go.dev/dl\"",
 		"select_go_toolchain_archive()",
-		"go1.26.5.linux-amd64.tar.gz",
-		"5c2c3b16caefa1d968a94c1daca04a7ca301a496d9b086e17ad77bb81393f053",
-		"go1.26.5.linux-arm64.tar.gz",
-		"fe4789e92b1f33358680864bbe8704289e7bb5fc207d80623c308935bd696d49",
+		"go1.26.12.linux-amd64.tar.gz",
+		"625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f",
+		"go1.26.12.linux-arm64.tar.gz",
+		"f9d17b1a3568a74cf5ff519f43de64dd6b90460fb0fc875324b3df8aba991428",
 		"unsupported Linux architecture for Go ${GO_REQUIRED_VERSION}",
 		"require_go_toolchain_archive_cleanup_trap_ownership()",
 		"for signal in EXIT HUP INT TERM",
@@ -1152,7 +1152,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 
 	supportedSetup := mustRead(t, "scripts/72_supported_local_setup.sh")
 	assertContainsAll(t, "supported-local setup Go policy", supportedSetup,
-		"GO_REQUIRED_VERSION=\"go1.26.5\"",
+		"GO_REQUIRED_VERSION=\"go1.26.12\"",
 		"env GOTOOLCHAIN=local go version",
 		"supported_local_setup_requires_local_go()",
 		"prebuilt/no-local-Go: not applicable for this setup entry point.",
@@ -1170,7 +1170,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 
 	supportedProof := mustRead(t, "scripts/73_supported_local_proof.sh")
 	assertContainsAll(t, "supported-local proof Go policy", supportedProof,
-		"GO_REQUIRED_VERSION=\"go1.26.5\"",
+		"GO_REQUIRED_VERSION=\"go1.26.12\"",
 		"env GOTOOLCHAIN=local go version",
 		"supported_local_proof_requires_local_go()",
 		"prebuilt/no-local-Go: not applicable for this proof entry point.",
@@ -1305,7 +1305,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	// target for go.
 	remoteAlphaPayloadBuild := mustRead(t, "scripts/internal/remote_alpha_deploy_es_binaries_build.py")
 	assertContainsAll(t, "Remote Alpha payload build Go policy", remoteAlphaPayloadBuild,
-		"SUPPORTED_GO_VERSION = \"go1.26.5\"",
+		"SUPPORTED_GO_VERSION = \"go1.26.12\"",
 		"BUILD_ENV_FIXED = {\"PATH\": BUILD_PATH, \"GOTOOLCHAIN\": \"local\", \"CGO_ENABLED\": \"0\", \"GOOS\": \"linux\",",
 		"\"GOARCH\": \"amd64\"",
 		"subprocess.Popen([go, \"build\", \"-trimpath\", \"-buildvcs=true\", \"-o\", out, package]",
@@ -1322,7 +1322,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 
 	generator := mustRead(t, "scripts/generate_control_plane_dockerfile.sh")
 	assertContainsAll(t, "control-plane Dockerfile generator Go policy", generator,
-		"FROM golang:1.26.5-alpine3.24 AS build",
+		"FROM golang:1.26.12-alpine3.24 AS build",
 		"ENV GOTOOLCHAIN=local",
 		"CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build",
 	)
@@ -1345,16 +1345,16 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		t.Fatalf("tracked .out/Dockerfile does not match scripts/generate_control_plane_dockerfile.sh")
 	}
 	assertContainsAll(t, "tracked generated Dockerfile", string(trackedDockerfile),
-		"FROM golang:1.26.5-alpine3.24 AS build",
+		"FROM golang:1.26.12-alpine3.24 AS build",
 		"ENV GOTOOLCHAIN=local",
 	)
 
 	dependencyGate := compactDocSection(t, mustRead(t, ".docs/execution_lifecycle/reliable_submit_persistence_and_concurrency.md"), "## 14. Required Dependency-Selection Gate", "## 15. First Concrete Source Tranche")
 	assertContainsAll(t, "reliable-submit dependency gate Go baseline", dependencyGate,
-		"Go 1.26.5 compatibility",
+		"Go 1.26.12 compatibility",
 		"CGO-free builds under `CGO_ENABLED=0`",
 	)
-	assertContainsNone(t, "reliable-submit dependency gate old Go baseline", dependencyGate, "Go 1.22 compatibility")
+	assertContainsNone(t, "reliable-submit dependency gate old Go baseline", dependencyGate, "Go 1.22 compatibility", "Go 1.26.5 compatibility")
 }
 
 const (
@@ -3840,7 +3840,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"Multi-host shared database, high availability, replication, remote database service operation, and active/active ES writers are non-claims",
 	)
 	assertContainsAll(t, "reliable-submit persistence ADR dependency gate", dependencyGate,
-		"Go 1.26.5 compatibility",
+		"Go 1.26.12 compatibility",
 		"CGO-free builds under `CGO_ENABLED=0`",
 		"linux/amd64 and linux/arm64 support",
 		"`database/sql` behavior or a documented replacement API decision",
@@ -3857,7 +3857,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"`SQLITE-LICENSE` states that SQLite deliverable code and documentation are public domain",
 		"`modernc.org/libc v1.74.1` carries a BSD-3-Clause-style module `LICENSE`",
 		"`LICENSE-3RD-PARTY.md` records additional third-party notices",
-		"`golang.org/x/sys v0.46.0` carries the Go Authors BSD-3-Clause-style `LICENSE`",
+		"`golang.org/x/sys v0.50.0` carries the Go Authors BSD-3-Clause-style `LICENSE`",
 		"`PATENTS` additional patent grant terms",
 		"not legal advice or final packaging clearance",
 		"complete transitive notice inventory and assembled distribution notice remain a later release/packaging gate",

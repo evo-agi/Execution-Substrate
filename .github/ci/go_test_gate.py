@@ -314,7 +314,7 @@ TIME_LIMIT = "40m"
 #
 # The Go version whose testing package was read for it, and the SHA-256 of
 # src/testing/match.go in that version.
-OBSERVED_GO_VERSION = "go1.26.5"
+OBSERVED_GO_VERSION = "go1.26.12"
 MATCH_GO_SHA256 = "f28418759ed48c72821b5ecc3700041b74151108557618f50d355ea98a1bbebe"
 # The one place in that file where a test is dropped because -skip matches
 # it, and the same place with the recording call added.

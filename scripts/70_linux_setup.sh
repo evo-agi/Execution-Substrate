@@ -120,7 +120,7 @@ NOMAD_CONFIG_CHANGED=0
 NOMAD_TLS_ISSUED=0
 NOMAD_GOSSIP_ISSUED=0
 NOMAD_QUALIFY_TOKEN=""
-GO_REQUIRED_VERSION="go1.26.5"
+GO_REQUIRED_VERSION="go1.26.12"
 GO_DOWNLOAD_BASE_URL="https://go.dev/dl"
 GO_PATH_PROFILE="/etc/profile.d/execution-substrate-go.sh"
 GO_SELECTED_ARCHIVE=""
@@ -143,12 +143,12 @@ select_go_toolchain_archive() {
   machine="$(uname -m)"
   case "${machine}" in
     x86_64|amd64)
-      GO_SELECTED_ARCHIVE="go1.26.5.linux-amd64.tar.gz"
-      GO_SELECTED_SHA256="5c2c3b16caefa1d968a94c1daca04a7ca301a496d9b086e17ad77bb81393f053"
+      GO_SELECTED_ARCHIVE="go1.26.12.linux-amd64.tar.gz"
+      GO_SELECTED_SHA256="625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f"
       ;;
     aarch64|arm64)
-      GO_SELECTED_ARCHIVE="go1.26.5.linux-arm64.tar.gz"
-      GO_SELECTED_SHA256="fe4789e92b1f33358680864bbe8704289e7bb5fc207d80623c308935bd696d49"
+      GO_SELECTED_ARCHIVE="go1.26.12.linux-arm64.tar.gz"
+      GO_SELECTED_SHA256="f9d17b1a3568a74cf5ff519f43de64dd6b90460fb0fc875324b3df8aba991428"
       ;;
     *)
       echo "unsupported Linux architecture for Go ${GO_REQUIRED_VERSION}: ${machine}" >&2

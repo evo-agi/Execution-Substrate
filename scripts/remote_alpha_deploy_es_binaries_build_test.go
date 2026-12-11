@@ -34,7 +34,7 @@ func TestRemoteAlphaDeployESBinariesBuild(t *testing.T) {
 	cases := []struct {
 		name     string
 		prepare  func(t *testing.T, r *agsBuildRepo)
-		goVer    string // the fake go's version, go1.26.5 when ""
+		goVer    string // the fake go's version, go1.26.12 when ""
 		revision string // the commit its build info names, the fixture's when ""
 		modified string // its vcs.modified, false when ""
 		commit   func(head string) string
@@ -58,7 +58,7 @@ func TestRemoteAlphaDeployESBinariesBuild(t *testing.T) {
 		}, out: func(t *testing.T, r *agsBuildRepo) string {
 			return filepath.Join(r.repo, ".out", "remote-alpha-m75q", "es-binary-deployment-stage", "payload")
 		}},
-		{name: "another Go", goVer: "go1.26.1", says: "the build needs go1.26.5, found 'go1.26.1'"},
+		{name: "another Go", goVer: "go1.26.1", says: "the build needs go1.26.12, found 'go1.26.1'"},
 		{name: "the checkout is at another commit", commit: func(string) string { return strings.Repeat("b", 40) },
 			says: "the checkout is at <commit>, not " + strings.Repeat("b", 40)},
 		{name: "a short commit", commit: func(head string) string { return head[:7] }, says: "the commit must be a full lower-case 40-character SHA-1"},
@@ -160,7 +160,7 @@ func TestRemoteAlphaDeployESBinariesBuild(t *testing.T) {
 			if tc.prepare != nil {
 				tc.prepare(t, r)
 			}
-			goBin := r.fakeGo(or(tc.goVer, "go1.26.5"), or(tc.revision, r.commit), or(tc.modified, "false"))
+			goBin := r.fakeGo(or(tc.goVer, "go1.26.12"), or(tc.revision, r.commit), or(tc.modified, "false"))
 			goArg := goBin
 			if tc.goArg != nil {
 				goArg = tc.goArg(goBin)
@@ -207,7 +207,7 @@ func TestRemoteAlphaDeployESBinariesBuild(t *testing.T) {
 			if err := json.Unmarshal([]byte(mustRead(t, filepath.Join(out, "build-provenance.json"))), &prov); err != nil {
 				t.Fatal(err)
 			}
-			if prov["git_commit"] != r.commit || prov["go_version"] != "go1.26.5" || prov["dirty_worktree"] != false || prov["source_kind"] != "local_build" {
+			if prov["git_commit"] != r.commit || prov["go_version"] != "go1.26.12" || prov["dirty_worktree"] != false || prov["source_kind"] != "local_build" {
 				t.Fatalf("provenance %v", prov)
 			}
 			// The record's schema, its build commands, its empty status and
@@ -311,7 +311,7 @@ func TestRemoteAlphaESBinaryDeploymentStageRunsNoGoBeforeTheBuildJudgesIt(t *tes
 		t.Fatal(err)
 	}
 	mark := filepath.Join(t.TempDir(), "go-ran")
-	writeExecutable(t, open, "go", fmt.Sprintf("#!/bin/sh\n: > %q\necho \"go version go1.26.5 linux/amd64\"\n", mark))
+	writeExecutable(t, open, "go", fmt.Sprintf("#!/bin/sh\n: > %q\necho \"go version go1.26.12 linux/amd64\"\n", mark))
 	if err := os.Chmod(open, 0o777); err != nil {
 		t.Fatal(err)
 	}
