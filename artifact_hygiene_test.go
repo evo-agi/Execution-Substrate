@@ -252,42 +252,128 @@ func TestRepositoryFilesUsesGitWhenTheRootHasGitMetadata(t *testing.T) {
 	})
 }
 
-// versionedName matches a name that carries a version: "v" and a digit,
-// alone or joined to other words (v0, v1, evidencev1, claims-v1-registry,
-// schema_V2); "ver" or "version" and a digit, maybe after one "-", "_" or "."
-// (claims_ver2, schema-version-3); or a dotted number (2.0). Plain words stay
-// legal (versions, evidence). David's rule (2026-12-08): no folder name, code
-// file name, Go package name or import alias carries a version; only a data
-// file name does, like
+// David's rule (2026-12-08): no folder name, file name, Go package name or
+// import alias carries a version, and only a data file's name does, like
 // es/admission/internal/reliablesubmit/testdata/replay_header_v1.hex. The
-// folder, code file and Go name checks share this one matcher, through
-// carriesVersion.
-var versionedName = regexp.MustCompile(`(?i)v[0-9]|ver(sion)?[-_.]?[0-9]|[0-9]\.[0-9]`)
+// folder, file and Go name checks share one matcher, carriesVersion, and the
+// Go identifier check keys names with versionKey, which reads versions the
+// same way.
 
-// notAVersion matches words that look like a version to versionedName but
-// name something else: IPv4 and IPv6, which the repository's firewall code
-// and tests name. Only a word of its own counts: at the start of the name,
-// after a character that is not a letter (firewall_ipv6), or written with a
-// capital I after a lowercase letter (firewallIPv6). In ownershipv4 or zipv6
-// the letters "ip" end another word, so the v4 or v6 there is a version.
-// Only the four letters are set aside: ip_v4 is not an IP word, and a
-// number after the word stays in the name (ipv6.2.0 carries 2.0).
-// Submatch 1 or 2 is the character before the word.
-var notAVersion = regexp.MustCompile(`(^|[^A-Za-z])(?i:ipv[46])|([a-z])I(?i:pv[46])`)
+// versionAnywhere matches the shapes of a version that count wherever they
+// stand in a name: "v" and a digit, alone or joined to other words (v0, v1,
+// evidencev1, claims-v1-registry, schema_V2); "version" and a digit, maybe
+// after one "-", "_" or "." (schema-version-3, ipversion2); or a dotted
+// number (2.0). Plain words stay legal (versions, evidence). Few words end
+// in "version", so a number after one counts too (conversion2 is flagged;
+// rename such a name).
+var versionAnywhere = regexp.MustCompile(`(?i)v[0-9]|version[-_.]?[0-9]|[0-9]\.[0-9]`)
 
-// carriesVersion reports whether name carries a version once the words of
-// notAVersion are set aside. Each is replaced by "/", keeping the character
-// before it. No name holds "/" and versionedName matches no text with one,
-// so the replacement is a hard break: the text on its two sides is not
-// joined into a new match, the replacement adds no match of its own (in
-// serverIPv62 an "_" would make ver_2), and a version beside the word still
-// counts (ipv6_v2, v2_ipv6).
+// verAndNumber matches the short form "ver" and a digit, maybe after one
+// "-", "_" or "." (claims_ver2, schemaVer_3). It counts only where "ver"
+// begins a word (verBeginsWord): many words end in "ver" (server, driver,
+// observer, resolver, failover), and a number after one of them names a
+// second thing, not a version (server_2, driver2).
+var verAndNumber = regexp.MustCompile(`(?i)ver[-_.]?[0-9]`)
+
+// verBeginsWord reports whether the letters "ver" at name[i] begin a word:
+// at the start of the name; after a character that is not a letter
+// (claims_ver2, and ipv6ver2, where the IP word ends in a digit); or written
+// with a capital V after a lowercase letter (schemaVer2, schemaVER2) or
+// before a lowercase e (IPVer2). In server2, driver_2, failOver2 and
+// fooIPver2 the letters "ver" are lowercase after a letter, and in SERVER2
+// they are capitals inside a run of capitals; there a word that ends in
+// "ver" and a "ver" that begins one cannot be told apart, so the "ver" does
+// not count, because words that end in "ver" are far more common in names.
+func verBeginsWord(name string, i int) bool {
+	if i == 0 || !isASCIILetter(name[i-1]) {
+		return true
+	}
+	return name[i] == 'V' && (isASCIILower(name[i-1]) || (i+1 < len(name) && name[i+1] == 'e'))
+}
+
+// ipWordLetters matches the letters of IPv4 and IPv6 in any case. Two
+// matches cannot overlap, because none holds a second "i".
+var ipWordLetters = regexp.MustCompile(`(?i)ipv[46]`)
+
+// ipWords returns the start and end in name of each IP word: IPv4 and IPv6,
+// which the repository's firewall code and tests name, look like versions
+// but are not. Only a word of its own counts (ipWordBegins). Only the four
+// letters are an IP word: ip_v4 is not one, and a number after the word
+// stays in the name (ipv6.2.0 carries 2.0).
+func ipWords(name string) [][]int {
+	var words [][]int
+	for _, word := range ipWordLetters.FindAllStringIndex(name, -1) {
+		if ipWordBegins(name, word[0]) {
+			words = append(words, word)
+		}
+	}
+	return words
+}
+
+// ipWordBegins reports whether the letters of an IP word at name[i] begin a
+// word of their own: at the start of the name; after a character that is not
+// a letter (firewall_ipv6, and the second word of ipv4ipv6, after the
+// first word's 4); or written with a capital I after a lowercase letter
+// (firewallIPv6). The character before is read in name itself, so one IP
+// word right after another counts. In ownershipv4, zipv6 or ruleXIPv6 the
+// letters "ip" end another word, so the v4 or v6 there is a version. This
+// rule sets fewer words aside than verBeginsWord counts, because setting a
+// word aside hides it from the guards: where the case leaves it open, the
+// guards fail closed both ways.
+func ipWordBegins(name string, i int) bool {
+	if i == 0 || !isASCIILetter(name[i-1]) {
+		return true
+	}
+	return name[i] == 'I' && isASCIILower(name[i-1])
+}
+
+// isASCIILetter reports whether c is an ASCII letter.
+func isASCIILetter(c byte) bool {
+	return isASCIILower(c) || ('A' <= c && c <= 'Z')
+}
+
+// isASCIILower reports whether c is an ASCII lowercase letter.
+func isASCIILower(c byte) bool {
+	return 'a' <= c && c <= 'z'
+}
+
+// carriesVersion reports whether name carries a version once its IP words
+// are set aside. Each IP word is replaced by "/". No name holds "/", no
+// match of versionAnywhere or verAndNumber holds one, and "/" is not a
+// letter, so the replacement is a hard break: the text on its two sides is
+// not joined into a new match, and a version beside the word still counts
+// (ipv6_v2, v2_ipv6, ipv6ver2). A "ver" right after the "/" begins a word,
+// as it does after the IP word's last digit.
 func carriesVersion(name string) bool {
-	return versionedName.MatchString(notAVersion.ReplaceAllString(name, "${1}${2}/"))
+	var rest strings.Builder
+	last := 0
+	for _, word := range ipWords(name) {
+		rest.WriteString(name[last:word[0]])
+		rest.WriteByte('/')
+		last = word[1]
+	}
+	rest.WriteString(name[last:])
+	return hasVersion(rest.String())
+}
+
+// hasVersion reports whether name matches versionAnywhere, or matches
+// verAndNumber where the "ver" begins a word. A match of verAndNumber that
+// does not count hides no other: two cannot overlap, and versionAnywhere
+// searches the whole name on its own.
+func hasVersion(name string) bool {
+	if versionAnywhere.MatchString(name) {
+		return true
+	}
+	for _, match := range verAndNumber.FindAllStringIndex(name, -1) {
+		if verBeginsWord(name, match[0]) {
+			return true
+		}
+	}
+	return false
 }
 
 // versionedFolders returns, sorted, every folder in files whose name carries
-// a version. Only folders count here; versionedCodeFiles checks file names.
+// a version. Only folders count here; versionedFileNames checks file names.
 func versionedFolders(files []string) []string {
 	seen := map[string]bool{}
 	var folders []string
@@ -348,32 +434,20 @@ func TestCheckFolderNamesFailsOnEachProblem(t *testing.T) {
 	}
 }
 
-// isCodeFile reports whether a file name is code rather than data: Go, shell
-// or Python by extension, a Dockerfile, or a name with no extension (the
-// repository's extensionless files are executable scripts, such as
-// .examples/*/entrypoint, and Dockerfiles). A last extension that is itself a
-// version or a number (entrypoint.v2, tool.2.0, run.sh.v1) says nothing about
-// the kind of file, so it is set aside first. Data files (fixtures, schemas,
-// wire samples) may carry a version in their names; code files may not.
-func isCodeFile(name string) bool {
-	for ext := path.Ext(name); ext != "" && (carriesVersion(ext) || isNumber(ext[1:])); ext = path.Ext(name) {
-		name = strings.TrimSuffix(name, ext)
-	}
-	return path.Ext(name) == "" || strings.HasPrefix(name, "Dockerfile") ||
-		strings.HasSuffix(name, ".go") || strings.HasSuffix(name, ".sh") || strings.HasSuffix(name, ".py")
-}
-
-// isNumber reports whether s is one or more ASCII digits.
-func isNumber(s string) bool {
-	if s == "" {
-		return false
-	}
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return true
+// dataExtensions are the extensions of the files that hold only data in
+// this repository: wire samples (.hex), expected and captured output
+// (.golden, .stdout) and certificates (.pem). A file with one of them may
+// carry a version in its name anywhere. A JSON, YAML, TOML, HCL, nft or text
+// file is a config, workflow or doc as often as a fixture or schema, so none
+// of those is on the list: a JSON fixture or schema that carries a version
+// lives under a testdata folder, as registry_index_v1.json and
+// grammar_diagnostic_v2_schema.json do. The extension is the last one,
+// matched exactly, so header.hex.v2 and HEADER_V1.HEX are not data.
+var dataExtensions = map[string]bool{
+	".golden": true,
+	".hex":    true,
+	".pem":    true,
+	".stdout": true,
 }
 
 // isTestData reports whether a file lies under a testdata folder. Every file
@@ -387,15 +461,24 @@ func isTestData(file string) bool {
 	return false
 }
 
-// versionedCodeFiles returns, sorted, every code file in files whose own name
-// carries a version (David 2026-12-08: no version in code file or folder
-// names; only data files carry one). The whole name is matched, extension
-// included, so Dockerfile.v2 counts.
-func versionedCodeFiles(files []string) []string {
+// isDataFile reports whether file is a data file, whose name may carry a
+// version: a file under a testdata folder, or a file whose extension is in
+// dataExtensions. Every other file is not: code (Go, shell, Python, an
+// extensionless script, a Dockerfile), a doc, a workflow and a config carry
+// no version in their names (David 2026-12-08, 15:14Z and 19:15Z), and a file
+// of a kind the list does not name is judged like them, so the check denies
+// by default.
+func isDataFile(file string) bool {
+	return isTestData(file) || dataExtensions[path.Ext(path.Base(file))]
+}
+
+// versionedFileNames returns, sorted, every file in files that is not a data
+// file and whose own name carries a version. The whole name is matched,
+// extension included, so Dockerfile.v2 and design.v2.md count.
+func versionedFileNames(files []string) []string {
 	var versioned []string
 	for _, file := range files {
-		name := path.Base(file)
-		if isCodeFile(name) && !isTestData(file) && carriesVersion(name) {
+		if !isDataFile(file) && carriesVersion(path.Base(file)) {
 			versioned = append(versioned, file)
 		}
 	}
@@ -403,51 +486,79 @@ func versionedCodeFiles(files []string) []string {
 	return versioned
 }
 
-// checkCodeFileNames fails when a code file name in files carries a version,
-// and when files is empty, because then it would pass without looking at
-// anything.
-func checkCodeFileNames(files []string) error {
-	if len(files) == 0 {
-		return fmt.Errorf("the repository file list is empty: the code file name check would pass without looking at anything")
+// dataExtensionList is the sorted, comma-separated list of dataExtensions,
+// for the file name check's message.
+func dataExtensionList() string {
+	var extensions []string
+	for extension := range dataExtensions {
+		extensions = append(extensions, extension)
 	}
-	if versioned := versionedCodeFiles(files); len(versioned) != 0 {
-		return fmt.Errorf("code file name carries a version (%s): take the version out of the file name; only data files carry one", strings.Join(versioned, ", "))
+	sort.Strings(extensions)
+	return strings.Join(extensions, ", ")
+}
+
+// checkFileNames fails when the name of a file in files that is not a data
+// file carries a version, and when files is empty, because then it would
+// pass without looking at anything.
+func checkFileNames(files []string) error {
+	if len(files) == 0 {
+		return fmt.Errorf("the repository file list is empty: the file name check would pass without looking at anything")
+	}
+	if versioned := versionedFileNames(files); len(versioned) != 0 {
+		return fmt.Errorf("file name carries a version (%s): take the version out of the file name; only a data file carries one, under a testdata folder or with the extension %s", strings.Join(versioned, ", "), dataExtensionList())
 	}
 	return nil
 }
 
-func TestNoCodeFileNameCarriesAVersion(t *testing.T) {
+func TestNoFileNameButADataFileNameCarriesAVersion(t *testing.T) {
 	files, _ := repositoryFiles(t)
-	if err := checkCodeFileNames(files); err != nil {
+	if err := checkFileNames(files); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func TestCheckCodeFileNamesFailsOnEachProblem(t *testing.T) {
+// TestAgentsRuleStatesWhatTheNameGuardsCheck keeps AGENTS.md's naming rule
+// in step with the guards in this file: the rule's sentence on the guards
+// names everything they check, the data-only extensions of dataExtensions
+// and no other, and what they leave out.
+func TestAgentsRuleStatesWhatTheNameGuardsCheck(t *testing.T) {
+	var quoted []string
+	for _, extension := range strings.Split(dataExtensionList(), ", ") {
+		quoted = append(quoted, "`"+extension+"`")
+	}
+	want := "The guards in `artifact_hygiene_test.go` check folder names, Go package names, import aliases, package-level type and constant names, and the name of every file that is not a data file; for them a data file is one under a `testdata` folder or one with a data-only extension (" + strings.Join(quoted, ", ") + "), so a JSON fixture or schema that carries a version goes under `testdata`. Function and variable names are not checked."
+	if rule := mustRead(t, "AGENTS.md"); !strings.Contains(rule, want) {
+		t.Fatalf("AGENTS.md's naming rule does not say what the name guards check as %q: state their scope so, naming the extensions of dataExtensions", want)
+	}
+}
+
+func TestCheckFileNamesFailsOnEachProblem(t *testing.T) {
+	const advice = "take the version out of the file name; only a data file carries one, under a testdata folder or with the extension .golden, .hex, .pem, .stdout"
 	for _, tc := range []struct {
 		name  string
 		files []string
 		want  string
 	}{
-		{"empty list", nil, "the repository file list is empty: the code file name check would pass without looking at anything"},
-		{"one versioned code file", []string{"a/x_v1.go", "a/y.go"}, "code file name carries a version (a/x_v1.go): take the version out of the file name; only data files carry one"},
-		{"two versioned code files", []string{"b/run_v2.sh", "a/x_v1_test.go"}, "code file name carries a version (a/x_v1_test.go, b/run_v2.sh): take the version out of the file name; only data files carry one"},
-		{"versions only in data files and folders", []string{"a/testdata/header_v1.hex", "a/v1/x.go"}, ""},
+		{"empty list", nil, "the repository file list is empty: the file name check would pass without looking at anything"},
+		{"one versioned code file", []string{"a/x_v1.go", "a/y.go"}, "file name carries a version (a/x_v1.go): " + advice},
+		{"two versioned code files", []string{"b/run_v2.sh", "a/x_v1_test.go"}, "file name carries a version (a/x_v1_test.go, b/run_v2.sh): " + advice},
+		{"a doc, a workflow and a config", []string{"c/es_v2.json", ".github/workflows/go_v2.yml", ".docs/design_v2.md"}, "file name carries a version (.docs/design_v2.md, .github/workflows/go_v2.yml, c/es_v2.json): " + advice},
+		{"versions only in data files and folders", []string{"a/testdata/header_v1.hex", "a/testdata/config_v2.json", "b/header_v1.hex", "a/v1/x.go"}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := ""
-			if err := checkCodeFileNames(tc.files); err != nil {
+			if err := checkFileNames(tc.files); err != nil {
 				got = err.Error()
 			}
 			if got != tc.want {
-				t.Fatalf("checkCodeFileNames(%q) = %q, want %q", tc.files, got, tc.want)
+				t.Fatalf("checkFileNames(%q) = %q, want %q", tc.files, got, tc.want)
 			}
 		})
 	}
 }
 
-func TestVersionedCodeFilesFindsEveryShape(t *testing.T) {
-	got := strings.Join(versionedCodeFiles([]string{
+func TestVersionedFileNamesFindsEveryShape(t *testing.T) {
+	got := strings.Join(versionedFileNames([]string{
 		"es/admission/claims_schema_v2_test.go",
 		"internal/contracts/runtimeconfig/workload_zone_vault_v1.go",
 		"scripts/run_V3.sh",
@@ -499,6 +610,8 @@ func TestVersionedCodeFilesFindsEveryShape(t *testing.T) {
 		"x/parseIpV4Header.go",
 		"x/ipv4_ipv6_dual.go",
 		"x/serverIPv62.go",
+		"x/verIPv62.go",
+		"x/versionIPv62.go",
 		"x/natIPv6_ipv4.go",
 		"x/firewallIPv6v2.go",
 		"x/ipv64.2.go",
@@ -516,10 +629,66 @@ func TestVersionedCodeFilesFindsEveryShape(t *testing.T) {
 		".examples/x/entrypoint",
 		"es/x/Dockerfile",
 		"top_test.go",
+		// "ver" counts only where it begins a word.
+		"x/driver2.go",
+		"x/server_2.go",
+		"x/cover_3.sh",
+		"x/failOver2.go",
+		"x/SERVER_2.sh",
+		"x/resolver.2.go",
+		"x/fooIPver2.go",
+		"x/schemaver2.go",
+		"x/schemaVer2.go",
+		"x/schemaVER2.go",
+		"x/IPVer2.go",
+		"x/ipv6ver2.go",
+		"x/natIPv6Ver2.go",
+		"x/SCHEMA_VER2.sh",
+		"x/ver2.go",
+		"x/claims.ver2.go",
+		"x/server_2ver3.go",
+		"x/server2.0.go",
+		"x/driver_v2.go",
+		"x/conversion2.go",
+		"x/claims-ver-2.sh",
+		"x/claims_ver.2.go",
+		"x/run_2026-12-08.sh",
+		"x/rule_pv6.go",
+		"x/ruleAIPv6.go",
+		// One IP word right after another.
+		"x/ipv4ipv6_rules.sh",
+		"x/natIPv6IPv4.go",
+		"x/IPv6ipv4.go",
+		"x/ipv4ipv6v2.go",
+		"x/ipv4ipv6_v2.go",
+		// Every file but a data file is checked.
+		".github/workflows/go_v2.yml",
+		".docs/system_overview/design_v2.md",
+		"x/design.v2.md",
+		".examples/config/es_v2.json",
+		"x/nomad_v2.hcl",
+		"x/ruleset_v2.nft",
+		"x/agent.v2.toml",
+		"x/notes_V3.txt",
+		"x/build_v2.log",
+		"x/runtime_v2.tar.gz",
+		"x/header.hex.v2",
+		"x/HEADER_V1.HEX",
+		"x/replay_header_v1.hex",
+		"x/expected_v2.golden",
+		"x/x509_v1.stdout",
+		"x/cert_v1.pem",
+		"x/testdata/config_v2.json",
+		"x/testdata/notes_v2.md",
+		"go.mod",
+		".gitignore",
 	}), "\n")
 	want := strings.Join([]string{
+		".docs/system_overview/design_v2.md",
+		".examples/config/es_v2.json",
 		".examples/x/entrypoint.v2",
 		".examples/x/entrypoint_v2",
+		".github/workflows/go_v2.yml",
 		"es/admission/claims_schema_v2_test.go",
 		"es/x/Dockerfile.v2",
 		"es/x/Dockerfile_v2.dev",
@@ -531,10 +700,21 @@ func TestVersionedCodeFilesFindsEveryShape(t *testing.T) {
 		"top_v1_test.go",
 		"x/1.2ipv6.go",
 		"x/GZIPv4.sh",
+		"x/HEADER_V1.HEX",
+		"x/IPVer2.go",
+		"x/SCHEMA_VER2.sh",
 		"x/TestData/probe_v1.go",
+		"x/agent.v2.toml",
 		"x/appv6.py",
+		"x/build_v2.log",
+		"x/claims-ver-2.sh",
+		"x/claims.ver2.go",
 		"x/claims_v2_firewallIPv6.go",
+		"x/claims_ver.2.go",
 		"x/claimsv2ipv6.go",
+		"x/conversion2.go",
+		"x/design.v2.md",
+		"x/driver_v2.go",
 		"x/firewallIP_v4.go",
 		"x/firewallIPv6.2.0.go",
 		"x/firewallIPv64.2.go",
@@ -542,29 +722,46 @@ func TestVersionedCodeFilesFindsEveryShape(t *testing.T) {
 		"x/firewallIPv6v2.go",
 		"x/getIPVersion2.go",
 		"x/go1.26_probe.go",
+		"x/header.hex.v2",
 		"x/ip4.2.go",
 		"x/ip_v4.go",
 		"x/ipv2_probe.go",
+		"x/ipv4ipv6_v2.go",
+		"x/ipv4ipv6v2.go",
 		"x/ipv6.2.0.go",
 		"x/ipv64.2.go",
+		"x/ipv6ver2.go",
 		"x/ipversion_2.go",
 		"x/iv6_rules.sh",
 		"x/natIP4.2.go",
+		"x/natIPv6Ver2.go",
 		"x/natIv6.go",
+		"x/nomad_v2.hcl",
+		"x/notes_V3.txt",
 		"x/notestdata/probe_v1.go",
 		"x/ownershipv4.go",
+		"x/ruleAIPv6.go",
+		"x/rule_pv6.go",
+		"x/ruleset_v2.nft",
 		"x/run.sh.v1",
+		"x/runtime_v2.tar.gz",
+		"x/schema.v2.json",
 		"x/schemaIPv2.go",
+		"x/schemaVER2.go",
+		"x/schemaVer2.go",
 		"x/schema_v6.go",
+		"x/server2.0.go",
+		"x/server_2ver3.go",
 		"x/testdata_old/probe_v1.go",
 		"x/testdata_v1.go",
 		"x/v2",
 		"x/v2_ipv6.go",
 		"x/v2aIPv6.go",
+		"x/ver2.go",
 		"x/zip_v4.sh",
 	}, "\n")
 	if got != want {
-		t.Fatalf("versioned code files:\n%s\nwant:\n%s", got, want)
+		t.Fatalf("versioned file names:\n%s\nwant:\n%s", got, want)
 	}
 }
 
@@ -593,6 +790,10 @@ func TestVersionedFoldersFindsEveryShape(t *testing.T) {
 		"x/IPv4/a.go",
 		"x/ipv6v2/a.go",
 		"x/zipv6/a.go",
+		"x/driver2/a.go",
+		"x/claimsVer2/a.go",
+		"x/ipv4ipv6/a.go",
+		"x/IPv6IPv4v2/a.go",
 	}
 	got := strings.Join(versionedFolders(files), "\n")
 	want := strings.Join([]string{
@@ -605,7 +806,9 @@ func TestVersionedFoldersFindsEveryShape(t *testing.T) {
 		"v2",
 		"x/0.1",
 		"x/2.0",
+		"x/IPv6IPv4v2",
 		"x/Version.4",
+		"x/claimsVer2",
 		"x/claims_ver2",
 		"x/go1.26",
 		"x/ipv6v2",
@@ -706,6 +909,8 @@ func TestVersionedGoNamesFindsEveryShape(t *testing.T) {
 		"x/gzip.go":             "package ownershipv6\n\nimport gzipv4 \"x\"\n",
 		"x/TestData/f.go":       "package fixturev2\n",
 		"x/testdata/inner/c.go": "package c\n\nimport schemav1 \"x\"\n",
+		"x/dual.go":             "package ipv4ipv6\n\nimport driver2 \"x\"\n",
+		"x/camel.go":            "package camel\n\nimport serverVer2 \"x\"\n",
 	}
 	files := []string{"x/notes_v1.json", "x/run_v2.sh"}
 	for file := range sources {
@@ -720,6 +925,7 @@ func TestVersionedGoNamesFindsEveryShape(t *testing.T) {
 		"internal/contracts/evidencev1/record.go: package evidencev1",
 		"top.go: package schema_V2",
 		"x/TestData/f.go: package fixturev2",
+		"x/camel.go: import alias serverVer2",
 		"x/dotted.go: import alias ver_3",
 		"x/external_test.go: import alias ev2",
 		"x/gzip.go: import alias gzipv4",
@@ -759,22 +965,43 @@ func TestCheckGoNamesFailsOnEachProblem(t *testing.T) {
 	}
 }
 
-// versionNumber matches the number of a version in a Go identifier ("V1" in
-// operatorV1Digest, "ver_3" in ver_3), so that versionKey can blank it out.
-var versionNumber = regexp.MustCompile(`(?i)(v|ver|version)(_?)[0-9]+`)
+// versionNumber matches a version and its number in a Go identifier ("V1"
+// in operatorV1Digest, "ver_3" in ver_3, "Version2" in configVersion2).
+// Submatch 1 is the word and submatch 2 the number. A "ver" counts only
+// where it begins a word, as in carriesVersion.
+var versionNumber = regexp.MustCompile(`(?i)(v|ver|version)_?([0-9]+)`)
 
 // versionKey is name with the number of each version blanked out: names that
 // differ only in their version share a key (operatorV1Digest and
-// operatorV2Digest give operatorV#Digest). An IP word stays as written: a
-// NUL goes between its "v" and its number, so versionNumber cannot blank
-// that number. ruleIPv4V1 and ruleIPv6V1 stay two names, not two versions of
-// one, and so do ruleIPv4V1 and ruleIpv4V1. A match of notAVersion is the
-// character before the IP word, if any, and the four-letter word.
+// operatorV2Digest give operatorV#Digest), and names that differ in anything
+// else do not (driver2V1 and driver3V1 give driver2V# and driver3V#, because
+// the "ver" in driver ends a word). An IP word (ipWords) stays as written: a
+// NUL goes between its "v" and its number, so versionNumber cannot match that
+// number. ruleIPv4V1 and ruleIPv6V1 stay two names, not two versions of one,
+// and so do ruleIPv4V1 and ruleIpv4V1.
 func versionKey(name string) string {
-	keepIP := notAVersion.ReplaceAllStringFunc(name, func(match string) string {
-		return match[:len(match)-1] + "\x00" + match[len(match)-1:]
-	})
-	return versionNumber.ReplaceAllString(keepIP, "${1}${2}#")
+	var keepIP strings.Builder
+	last := 0
+	for _, word := range ipWords(name) {
+		keepIP.WriteString(name[last : word[1]-1])
+		keepIP.WriteByte(0)
+		last = word[1] - 1
+	}
+	keepIP.WriteString(name[last:])
+	marked := keepIP.String()
+
+	var key strings.Builder
+	last = 0
+	for _, match := range versionNumber.FindAllStringSubmatchIndex(marked, -1) {
+		if strings.EqualFold(marked[match[2]:match[3]], "ver") && !verBeginsWord(marked, match[2]) {
+			continue
+		}
+		key.WriteString(marked[last:match[4]])
+		key.WriteByte('#')
+		last = match[5]
+	}
+	key.WriteString(marked[last:])
+	return key.String()
 }
 
 // versionedGoIdentifiers returns, sorted, "FILE: type NAME" or
@@ -790,10 +1017,17 @@ func versionKey(name string) string {
 // Go files under testdata are fixtures and are skipped. It fails when a Go
 // file cannot be read or parsed, and when files holds no Go file.
 func versionedGoIdentifiers(files []string, read func(string) ([]byte, error)) ([]string, error) {
-	type declared struct{ file, kind, name, key string }
+	// A pair key is the package (its folder and its package name) and the
+	// name's versionKey. Its parts are separate fields, so no two packages
+	// share a key (folder k/a with package bc, and k/ab with package c).
+	type pairKey struct{ folder, pkg, version string }
+	type declared struct {
+		file, kind, name string
+		key              pairKey
+	}
 	fset := token.NewFileSet()
 	checked := 0
-	keys := map[string]map[string]bool{}
+	keys := map[pairKey]map[string]bool{}
 	var names []declared
 	for _, file := range files {
 		if !strings.HasSuffix(file, ".go") || isTestData(file) {
@@ -808,7 +1042,6 @@ func versionedGoIdentifiers(files []string, read func(string) ([]byte, error)) (
 			return nil, fmt.Errorf("parse %s for the Go identifier check: %v", file, err)
 		}
 		checked++
-		pkg := path.Dir(file) + " " + syntax.Name.Name
 		for _, decl := range syntax.Decls {
 			general, ok := decl.(*ast.GenDecl)
 			if !ok || (general.Tok != token.TYPE && general.Tok != token.CONST) {
@@ -826,7 +1059,7 @@ func versionedGoIdentifiers(files []string, read func(string) ([]byte, error)) (
 					if !carriesVersion(ident.Name) {
 						continue
 					}
-					key := pkg + " " + versionKey(ident.Name)
+					key := pairKey{path.Dir(file), syntax.Name.Name, versionKey(ident.Name)}
 					if keys[key] == nil {
 						keys[key] = map[string]bool{}
 					}
@@ -897,6 +1130,10 @@ func TestVersionedGoIdentifiersFindsEveryShape(t *testing.T) {
 		"x/one/p.go":         "package pkg\n\nconst tokenV3 = 3\n",
 		"j/j.go":             "package j\n\nconst _testTokenV1 = 1\n",
 		"j/j_test.go":        "package j_test\n\nconst TokenV2 = 2\n",
+		"k/a/x.go":           "package bc\n\nconst fooV1 = 1\n",
+		"k/ab/x.go":          "package c\n\nconst fooV2 = 2\n",
+		"l/driver.go":        "package l\n\nconst driver2V1 = 1\n\nconst driver3V1 = 1\n\nconst serverV1 = 1\n\nconst serverV2 = 2\n",
+		"m/nat.go":           "package m\n\nconst natIPv4IPv6V1 = 1\n\nconst natIPv4IPv4V1 = 1\n",
 	}
 	files := []string{"a/notes_v1.json"}
 	for file := range sources {
@@ -934,6 +1171,12 @@ func TestVersionedGoIdentifiersFindsEveryShape(t *testing.T) {
 		"i/word.go: const limitVersion2",
 		"j/j.go: const _testTokenV1",
 		"j/j_test.go: const TokenV2",
+		"k/a/x.go: const fooV1",
+		"k/ab/x.go: const fooV2",
+		"l/driver.go: const driver2V1",
+		"l/driver.go: const driver3V1",
+		"m/nat.go: const natIPv4IPv4V1",
+		"m/nat.go: const natIPv4IPv6V1",
 		"top.go: const topV1",
 		"x/one/p.go: const tokenV3",
 		"x/pkg/p.go: const tokenV1",
@@ -944,16 +1187,19 @@ func TestVersionedGoIdentifiersFindsEveryShape(t *testing.T) {
 	}
 }
 
-// TestVersionKeyKeepsExactlyTheIPWordNumbers checks versionKey name by name
-// against the IP-word exemption the name guards use, branch by branch. In
-// each want, "|" stands for the NUL that holds an IP word's number apart, so
-// the key keeps it (ruleIPv4V1 and ruleIPv6V1 stay two names), and "#" is a
-// version number the key blanks. Where the letters "ipv" and 4 or 6 are not
-// an IP word (zipv4, ruleipv6), the 4 or 6 is a version like any other. A
-// shape that is not an IP word must not hide an IP word right after it
-// (rule_ipv1ipv6), every IP word in a name is kept (nat_ipv4_to_ipv6V1), and
-// a number after the word is not part of it (rule_ipv46V1).
-func TestVersionKeyKeepsExactlyTheIPWordNumbers(t *testing.T) {
+// TestVersionKeyBlanksExactlyTheVersionNumbers checks versionKey name by
+// name against the IP-word exemption and the "ver" word rule that the name
+// guards use, branch by branch. In each want, "|" stands for the NUL that
+// holds an IP word's number apart, so the key keeps it (ruleIPv4V1 and
+// ruleIPv6V1 stay two names), and "#" is a version number the key blanks.
+// Where the letters "ipv" and a digit are not an IP word (zipv4, ruleipv6,
+// rule_ipv5), the digit is a version like any other. A shape that is not an
+// IP word must not hide an IP word right after it (rule_ipv1ipv6), every IP
+// word in a name is kept, one right after another too (nat_ipv4_to_ipv6V1,
+// rule_ipv4ipv6), and a number after the word is not part of it
+// (rule_ipv46V1). A number after a "ver" that ends another word is not a
+// version (driver2V1).
+func TestVersionKeyBlanksExactlyTheVersionNumbers(t *testing.T) {
 	for _, tc := range []struct{ name, want string }{
 		// At the start of the name, in any case.
 		{"ipv4Rule", "ipv|4Rule"},
@@ -980,6 +1226,8 @@ func TestVersionKeyKeepsExactlyTheIPWordNumbers(t *testing.T) {
 		{"ruleipv6", "ruleipv#"},
 		{"RULEIPV4", "RULEIPV#"},
 		{"ruleXIPv6", "ruleXIPv#"},
+		{"rule_ipv5", "rule_ipv#"},
+		{"ruleIPv5", "ruleIPv#"},
 		// A number after the word is not part of it.
 		{"rule_ipv62", "rule_ipv|62"},
 		{"ruleIPv62", "ruleIPv|62"},
@@ -1000,6 +1248,26 @@ func TestVersionKeyKeepsExactlyTheIPWordNumbers(t *testing.T) {
 		{"ruleIp_v4IPv6", "ruleIp_v#IPv|6"},
 		{"ruleIP4IPv6", "ruleIP4IPv|6"},
 		{"ruleIv4IPv6", "ruleIv#IPv|6"},
+		// One IP word right after another: both are kept.
+		{"rule_ipv4ipv6", "rule_ipv|4ipv|6"},
+		{"ruleIPv4IPv6V1", "ruleIPv|4IPv|6V#"},
+		{"ipv6IPv4", "ipv|6IPv|4"},
+		{"ruleipv4ipv6", "ruleipv#ipv|6"},
+		// A "ver" counts only where it begins a word, as in carriesVersion.
+		{"driver2V1", "driver2V#"},
+		{"server_2", "server_2"},
+		{"failOver2", "failOver2"},
+		{"SERVER_2", "SERVER_2"},
+		{"schemaVer2", "schemaVer#"},
+		{"schemaVER2", "schemaVER#"},
+		{"IPVer2", "IPVer#"},
+		{"ver_3", "ver_#"},
+		{"rule_ver3", "rule_ver#"},
+		{"ruleIPv6ver2", "ruleIPv|6ver#"},
+		{"v1ver2", "v#ver#"},
+		{"server2ver3", "server2ver#"},
+		{"configVersion2", "configVersion#"},
+		{"conversion2", "conversion#"},
 	} {
 		if got := strings.ReplaceAll(versionKey(tc.name), "\x00", "|"); got != tc.want {
 			t.Errorf("versionKey(%q) = %q, want %q", tc.name, got, tc.want)
