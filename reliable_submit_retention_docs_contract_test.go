@@ -1,0 +1,140 @@
+package executionsubstrate_test
+
+import (
+	"strings"
+	"testing"
+)
+
+const reliableSubmitPersistenceDoc = ".docs/execution_lifecycle/reliable_submit_persistence_and_concurrency.md"
+
+// reliableSubmitRefusalAndExpiry lists, per document, the sentences of the
+// codec-5 refusal record (CP-NOMAD-ACL) and the in-row expiry of migration 7.
+// Each required sentence must appear exactly once; the retired wordings, which
+// forbade both, must not appear.
+var reliableSubmitRefusalAndExpiry = []struct {
+	path      string
+	required  []string
+	forbidden []string
+}{
+	{operationalHandoffOwnerDoc, []string{
+		"Append migration 7, under the same checked opening transaction, to rebuild claims for the codec-5 refusal record and expiry and to add the custody disposal queue (\"Migration 7\" below).",
+		"1 pending, 3 effect-capable assigned, 6 accepted, 7 provably not accepted.",
+		"The refusal record preserves run/time and changes a marked 3 to 7. Phases 6 and 7 never change.",
+		"One atomic refusal record writes kind=4 ref/time and leaves the receipt NULL.",
+		"On marker without receipt or refusal record disclose ambiguity.",
+		"The refusal record of §6 is the only negative terminal.",
+		"Expiry sets retention_state 3, unavailable_at_unix_ns and the reason `retention` once; expires_at_unix_ns stays NULL.",
+		"An expired row is immutable and keeps its caller/key occupied; its original custody file is queued for deletion.",
+		"Kind codes 1, 2, 3, 4, 5, 8, 9 and 10 across the selected transitions.",
+		"kind 9 binds the refusal observation ref and kind 10 binds the retention state and reason.",
+		"No operations 6 or 7 on codec 5.",
+		"migration 7 extends the exception to kinds 9 and 10 (below).",
+		"every row copied with its physical rowid, and both row sets compared with explicit BINARY text comparison before the old table is dropped and its triggers and run index are created again.",
+		"SQLite cannot change a table constraint in place, and two codec-5 rules change:",
+		"Refusal record (operation 9, `CP-NOMAD-ACL`): from a marked phase-3 row at revision 5 without a receipt, one write sets phase 7 and provider observation kind 4 with its reference and time, leaves the receipt NULL and moves the revision to 6.",
+		"Expiry (operation 10): an active row moves once to `retention_state` 3 with `unavailable_at_unix_ns` and the fixed reason `retention`.",
+		"The row keeps every other column, so its caller, key, run, phase, marker and receipt stay readable, and no later write applies to it.",
+		"The admission clause of the codec-5 update trigger exempts kinds 8, 9 and 10: each records an answer to a POST already sent or closes a claim, and none sends anything.",
+		"Inserts and kinds 2 to 5 still need an enabled admission row.",
+		"Only the codec-5 expiry trigger inserts a row, in the transaction of the expiry.",
+		"A row leaves the queue only after its file has been unlinked or found absent, and nothing deletes a custody file the queue does not name.",
+		"Closed command variants Establish, Assign, Intent, Stamp, Accept, Refuse, Expire",
+		"| Refusal record | Only a registration answered 401 or 403 in this invocation (§6) records operation 9.",
+		"Refusal or unknown leaves eligible marker ambiguity. |",
+		"| RegistrationRefused | Record the refusal (operation 9) when Nomad answers the registration 401 or 403; never send it again | 0 |",
+		"A registration that Nomad answers with HTTP 401 or 403 is a definite refusal (`CP-NOMAD-ACL`, §8).",
+		"Only the pinned Nomad answers on the direct connection, and in the qualified Nomad version every path that answers 401 or 403 to `POST /v1/jobs` ends before the registration's Raft write.",
+		"ES records operation 9 in the same invocation: phase 7, provider observation kind 4 with a reference that binds the run, marker, request digest and HTTP status, and no receipt.",
+		"That registration is never sent again, and every resend answers the stored refusal without reading Nomad.",
+		"If the record does not commit, the claim keeps its marker and stays ambiguous, as after any other inconclusive answer; ES never infers the refusal later.",
+		"The argument is tied to the qualified Nomad version and is checked again whenever that version changes, with the observation template (§8).",
+		"| RegistrationRefused | Nomad answered the one POST of the applied marker with 401 or 403, recorded by operation 9 | 0 | NeverPost | Same run, provably not accepted, no receipt |",
+		"Answered for this path: a 401 or 403 answer to the registration is recorded as a refusal and never sent again (§6, operation 9).",
+		"Open for the startup reference: the observation template captured from the qualified Nomad version and the `NomadTokenID` comparison of the selected answers, which the commissioning change carries. |",
+	}, []string{
+		"No operations 6, 7, 9 or 10 on codec 5",
+		"Always charged and occupied",
+		"No durable ambiguous/no-acceptance observation, negative terminal or stage-repair mutation",
+		"Kind codes 1, 2, 3, 4, 5 and 8 across",
+		"Kind=0 with NULL receipt/ref/time until phase 6. One atomic acceptance",
+	}},
+	{reliableSubmitPersistenceDoc, []string{
+		"Migration 7 extends that exception to the refusal record and expiry, which send nothing",
+		"For codec 5, expiry is operation 10 on the claim row itself: the row moves once to the tombstoned retention state and keeps its caller, key, run, phase and effect facts, and its original custody file is queued for deletion in the same transaction",
+		"No claim row is deleted.",
+	}, nil},
+}
+
+func reliableSubmitRefusalAndExpiryRule(path, text string) bool {
+	for _, doc := range reliableSubmitRefusalAndExpiry {
+		if doc.path != path {
+			continue
+		}
+		for _, s := range doc.required {
+			if strings.Count(text, s) != 1 {
+				return false
+			}
+		}
+		for _, s := range doc.forbidden {
+			if strings.Contains(text, s) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func TestReliableSubmitRefusalAndExpiryDocsContract(t *testing.T) {
+	for _, doc := range reliableSubmitRefusalAndExpiry {
+		text := compactText(mustRead(t, doc.path))
+		for _, s := range doc.required {
+			if n := strings.Count(text, s); n != 1 {
+				t.Errorf("%s holds %d copies of %q, want 1", doc.path, n, s)
+			}
+		}
+		assertContainsNone(t, doc.path+" retired codec-5 wording", text, doc.forbidden...)
+		if !reliableSubmitRefusalAndExpiryRule(doc.path, text) {
+			t.Errorf("%s fails its own refusal and expiry rule", doc.path)
+		}
+	}
+}
+
+func TestReliableSubmitRefusalAndExpiryRejectsUnsafeMutants(t *testing.T) {
+	docs := map[string]string{}
+	for _, doc := range reliableSubmitRefusalAndExpiry {
+		docs[doc.path] = compactText(mustRead(t, doc.path))
+		if !reliableSubmitRefusalAndExpiryRule(doc.path, docs[doc.path]) {
+			t.Fatalf("real %s fails its own refusal and expiry rule", doc.path)
+		}
+	}
+	for _, tc := range []struct{ name, path, from, to string }{
+		{"RefusalResent", operationalHandoffOwnerDoc, "That registration is never sent again", "That registration may be sent again"},
+		{"RefusalInferredLater", operationalHandoffOwnerDoc, "ES never infers the refusal later", "a later 404 records the refusal"},
+		{"RefusalAfterRaft", operationalHandoffOwnerDoc, "ends before the registration's Raft write", "may end after the registration's Raft write"},
+		{"RefusalWithReceipt", operationalHandoffOwnerDoc, "leaves the receipt NULL and moves the revision to 6", "writes a receipt and moves the revision to 6"},
+		{"RefusalReadsNomad", operationalHandoffOwnerDoc, "every resend answers the stored refusal without reading Nomad", "every resend reads Nomad again"},
+		{"RefusalUnbound", operationalHandoffOwnerDoc, "a reference that binds the run, marker, request digest and HTTP status", "a reference"},
+		{"NomadVersionUntied", operationalHandoffOwnerDoc, "is checked again whenever that version changes", "holds for every Nomad version"},
+		{"TerminalChanges", operationalHandoffOwnerDoc, "Phases 6 and 7 never change.", "Phase 7 may become 6 on a later observation."},
+		{"ExpiredRowWritable", operationalHandoffOwnerDoc, "and no later write applies to it", "and a resend may reactivate it"},
+		{"ExpiredKeyFreed", operationalHandoffOwnerDoc, "keeps its caller/key occupied", "frees its caller/key"},
+		{"DisposalUnbounded", operationalHandoffOwnerDoc, "nothing deletes a custody file the queue does not name", "the disposal step deletes every unreferenced custody file"},
+		{"DisposalOutsideExpiry", operationalHandoffOwnerDoc, "Only the codec-5 expiry trigger inserts a row, in the transaction of the expiry.", "The disposal step inserts rows after the expiry commits."},
+		{"EffectsWithoutAdmission", operationalHandoffOwnerDoc, "Inserts and kinds 2 to 5 still need an enabled admission row.", "Inserts and kinds 2 to 5 need no admission row."},
+		{"OldOperationsBan", operationalHandoffOwnerDoc, "No operations 6 or 7 on codec 5.", "No operations 6, 7, 9 or 10 on codec 5."},
+		{"GateRowUnanswered", operationalHandoffOwnerDoc, "Answered for this path: a 401 or 403 answer to the registration", "Open: a 401 or 403 answer to the registration"},
+		{"MigrationWithoutCompare", operationalHandoffOwnerDoc, "and both row sets compared with explicit BINARY text comparison before the old table is dropped", "and the old table dropped"},
+		{"ExpiryDeletesRow", reliableSubmitPersistenceDoc, "No claim row is deleted.", "The claim row is deleted."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text := docs[tc.path]
+			if strings.Count(text, tc.from) != 1 {
+				t.Fatalf("mutation anchor count %d", strings.Count(text, tc.from))
+			}
+			if reliableSubmitRefusalAndExpiryRule(tc.path, strings.Replace(text, tc.from, tc.to, 1)) {
+				t.Fatal("unsafe refusal or expiry mutation survived")
+			}
+		})
+	}
+}
