@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,6 +52,22 @@ type operationalFixture struct {
 	evaluated        atomic.Int32
 }
 
+// testOperationalRelease is the release every proof Service presents unless a
+// test gives one another. A test binary has no release of its own (Go records
+// no VCS settings in it), so the fixtures supply the release of a clean build
+// of revision ab...ab, named by the production function.
+func testOperationalRelease() string {
+	return testOperationalReleaseAt(strings.Repeat("ab", 20))
+}
+
+// testOperationalReleaseAt is the release of a clean build of revision.
+func testOperationalReleaseAt(revision string) string {
+	return operationalReleaseOf(&debug.BuildInfo{GoVersion: "go1.26.5", Path: "execution-substrate/cmd/es",
+		Main: debug.Module{Path: "execution-substrate", Version: "(devel)"},
+		Settings: []debug.BuildSetting{{Key: "-trimpath", Value: "true"}, {Key: "vcs", Value: "git"},
+			{Key: "vcs.revision", Value: revision}, {Key: "vcs.modified", Value: "false"}}}, true)
+}
+
 func makeOperationalFixture(t *testing.T, mode string, argv ...string) *operationalFixture {
 	t.Helper()
 	ctx := context.Background()
@@ -69,6 +86,7 @@ func makeOperationalFixture(t *testing.T, mode string, argv ...string) *operatio
 	// NewService makes this handle. The fixture builds its Service from a
 	// literal, so the fixture makes the handle itself.
 	service.operational = admissionstate.New(service)
+	service.operationalRelease = testOperationalRelease()
 	service.operationalProof = &operationalAdmissionProofHooks{
 		required:  func([]AdmissionPolicyInputClass) { fixture.required.Add(1) },
 		evaluated: func(bool) { fixture.evaluated.Add(1) },
@@ -1033,7 +1051,8 @@ func TestOperationalHandoffChildProcess(t *testing.T) {
 		t.Fatalf("missing process barrier: %v", err)
 	}
 	service := &Service{trustModel: &f.Trust, provenanceVerifier: &ed25519Verifier{
-		algorithm: f.VerifierAlgorithm, keyID: f.VerifierKeyID, publicKey: f.VerifierKey}, trustModelVerified: true}
+		algorithm: f.VerifierAlgorithm, keyID: f.VerifierKeyID, publicKey: f.VerifierKey}, trustModelVerified: true,
+		operationalRelease: testOperationalRelease()}
 	service.trustModelOwner = service
 	service.operational = admissionstate.New(service)
 	attachOperationalTrustAuthority(t, service, f.Trust)

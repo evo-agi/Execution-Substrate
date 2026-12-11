@@ -43,11 +43,12 @@ device/mount and required capabilities at open and at each operation boundary.
 A pathname, copied identity value, stale handle or empty replacement cannot
 establish continuity. Qualify SQLite's local lock and durability semantics,
 including journal/sidecar fidelity, and kernel descriptor-relative semantics by
-behavior. Cooperating instances run one qualified release on that same local
-domain and present the same admission token. The epoch names the deployment
-identity of §3. Replacing trust, the provenance verifier or the built-in
-policy configuration does not change the epoch; it advances the admission
-generation of the admission row below. An epoch change is not implemented:
+behavior. Cooperating instances run one release on that same local domain
+and present the same admission token; the admission digest covers the
+release, so a process of another release cannot present it (§3). The epoch
+names the deployment identity of §3. Replacing trust, the provenance
+verifier, the built-in policy configuration or the ES release does not change
+the epoch; it advances the admission generation of the admission row below. An epoch change is not implemented:
 the stored installation and epoch are immutable, and a procedure for one is
 the prerequisite `CP-EPOCH` of §8. Any such procedure requires withdrawing
 all old effect-enabled processes and requalification before enabling new
@@ -360,12 +361,20 @@ confirmation of that view's trust with EGS inside the deadline below.
 
 - **Admission content** is the normalized trust model, the provenance
   verifier (algorithm, key ID, public key) and the built-in policy set a
-  process would use to admit.
-- **Admission digest** is SHA-256 over the label `ESOHADM1` followed by
+  process would use to admit, and the release of the ES build it runs.
+- **Release** is the build information Go records in the ES binary
+  (`runtime/debug.ReadBuildInfo`, in its text form): the Go version, the main
+  package and module, the dependencies and the build settings, which include
+  the git revision. Only a build of a full git revision without local changes
+  (`vcs=git`, a 40- or 64-character lowercase hexadecimal `vcs.revision`,
+  `vcs.modified=false`) has a release. Any other build has none, and its
+  content has no digest: it cannot commission or advance. `NewService` reads
+  the release once; tests supply a fixed one.
+- **Admission digest** is SHA-256 over the label `ESOHADM2` followed by
   length-framed fields: the trust model's canonical bytes, the verifier
-  algorithm, key ID and public key, the number of built-in policies, and for
+  algorithm, key ID and public key, the number of built-in policies, for
   each policy its identifier and, for the configured literal-deny policy,
-  every configured entry in order.
+  every configured entry in order, and last the release.
 - **Admission generation** is the store counter that starts at 1 and
   increases by exactly one each time the domain's admission content is
   replaced.
@@ -374,10 +383,15 @@ confirmation of that view's trust with EGS inside the deadline below.
 - **Fence**: a first-effect cut proceeds only if the presented token equals
   the enabled admission row read under the SQLite writer lock.
 
-The digest covers trust, verifier and policy configuration. It does not cover
-the compiled behaviour of the built-in policies: two different ES builds with
-the same configuration present the same digest. One qualified release per
-domain therefore remains a premise, named `CP-RELEASE` in §8.
+The digest covers trust, verifier and policy configuration, and the release
+(`CP-RELEASE` in §8). Two ES builds of different releases present different
+digests for the same configuration. A process of another release finds the
+enabled row's digest different, so Commission refuses it, and only Advance
+enables the domain for it; the advance fences every process of the earlier
+release at its next first-effect cut. The digest still does not read the
+compiled behaviour of the built-in policies: two builds of one release, the
+same revision built with the same Go version, dependencies and settings,
+present one digest.
 
 Three private store operations are the only writers of the admission row.
 Each is one `BEGIN IMMEDIATE` transaction and is idempotent by content, so an
@@ -394,8 +408,8 @@ The view of a Service is installed at most once, after startup
 has loaded and verified trust, by Commission or Advance for the domain's
 nonzero installation and epoch. It holds the returned token and deep copies of
 the normalized trust lists, provenance verifier key bytes and validated
-built-in policy entries; the digest is taken over exactly those retained
-lists, so what is hashed is what is enforced. The view, the latches and the
+built-in policy entries, and the release; the digest is taken over exactly
+those retained values, so what is hashed is what is enforced. The view, the latches and the
 confirmation time are held by the admission state package below, not by
 fields of `Service`. The verified trust publication
 is bound to the original Service instance; a copied precommission Service
@@ -415,8 +429,8 @@ Withdrawal sets the local latch first and then writes the durable row. It
 reports success only when the durable withdrawal is confirmed; a failed or
 unknown write still leaves this process closed. Withdrawal is durable and
 domain-wide, and enabling again requires an advance to new content. Replacing
-trust, verifier or policy advances the generation in the same epoch and does
-not invalidate any original: a claim the new content allows completes, and a
+trust, verifier, policy or the ES release advances the generation in the same
+epoch and does not invalidate any original: a claim the new content allows completes, and a
 claim it denies is refused as denied. None of the three operations may run
 inside a writer turn, and none holds `Service.mu` or the lock of the
 admission state across its store call; the view or latch changes only
@@ -527,9 +541,9 @@ confirmation time that only moves forward, and the deadline arithmetic. The
 admission digest is computed there, over the content the view holds.
 
 Admission content crosses the package boundary as plain data: the
-normalized trust lists, the verifier's algorithm, key ID and public key, and
+normalized trust lists, the verifier's algorithm, key ID and public key,
 each selected built-in policy by its identifier with its configured entries
-in order. It is copied on the way in and on every way out, so no caller
+in order, and the release. It is copied on the way in and on every way out, so no caller
 holds memory that a view enforces. `es/admission` maps its built-in policy
 set to that form and back, and builds the set from the view for every
 evaluation, so what is evaluated is what the digest names. A policy the
@@ -657,7 +671,9 @@ Neither is a direct call, so each is refused as an indirect reference even
 where its site is listed: a gated entry cannot be reached through an
 interface, a constraint or an embedded interface of these packages.
 Exact protected-field reads, assignments and keyed initializers cover verified
-trust ownership, the handle `Service.operational`, and inside the admission
+trust ownership, the handle `Service.operational`, the release
+`Service.operationalRelease` (set once by `NewService`, read only for the
+admission content), and inside the admission
 state package the installed view/withdrawal/supersession/confirmation and
 the view identity/token/content, then the handoff owner links and proof
 hooks; mutex
@@ -1624,7 +1640,7 @@ list, so the gate and this document cannot drift apart.
 | `CP-EPOCH` | An epoch-change procedure exists, with drain or terminal rules for unmarked claims and receipt reads under a historical realm. Until then the stored installation and epoch cannot change. |
 | `CP-POLICY-CUSTODY` | Who may commission, advance and withdraw, and where the installation policy is stored. |
 | `CP-NATIVE` | The native prerequisites of the paragraph above. |
-| `CP-RELEASE` | One qualified release per domain is enforced, or the admission digest covers the release. The digest covers configuration, not the compiled behaviour of the built-in policies. |
+| `CP-RELEASE` | One qualified release per domain is enforced, or the admission digest covers the release. Answered for this path: the admission digest covers the release of the ES build, its build information with a clean git revision, and a build without one cannot commission or advance (§3 "Admission content, digest, token and view"). Open for the startup reference: after an ES upgrade the domain stays closed to the new release until the owner advances it; the commissioning change's operator tool and runbook carry that step. |
 | `CP-NOMAD-ACL` | The provider's Nomad access under access control is settled: the provider's token is the one ES loads from `nomad.token_file` at startup for the current submit client; ES's token holds `submit-job` and `read-job` in the operational namespace and no other policy may write there, set up and checked by the Nomad ACL tool; registration runs the current submit path's access-control check over the provider's own pinned transport before `POST /v1/jobs`; what a 401 or 403 on registration means for the claim is selected; and the provider's endpoint and pin come from the same ES configuration as the current submit client's Nomad identity. |
 | `CP-PUBLIC-MAPPING` | The public mapping of the handoff's results and reasons is selected: what each private reason tells a caller of the public keyed path. It includes what a first delivery that ordinary resolution refuses tells its caller. The private result answers `OperationalUnavailable` there, whatever the cause, while ordinary Submit names a refusal by the rules (`signer_revoked`, `artifact_revoked`). |
 

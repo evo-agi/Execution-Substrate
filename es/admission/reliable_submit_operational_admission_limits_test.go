@@ -5,7 +5,9 @@ package admission
 // 13-red-team.md, section 5, L1 to L3) and adopted unchanged in substance.
 // Each pins the behaviour the owner document names in its limits (§8:
 // CP-ROLLBACK, CP-RELEASE, and ordinary Submit reading trust only at
-// startup). Each passes because the limit exists and fails with "LIMIT
+// startup). CP-RELEASE is answered now: L3 pins what is left of it, two
+// builds of one release, and TestOperationalAdmissionAnotherReleaseCannotJoinAndItsAdvanceFences
+// pins the answer. Each passes because the limit exists and fails with "LIMIT
 // CHANGED" when a change closes or moves it. Such a change must update the
 // owner document's limits and this test in the same commit, so a limit cannot
 // close or widen without the documents saying so.
@@ -135,17 +137,23 @@ func (operationalLimitRefuseAll) Evaluate(context.Context, AdmissionPolicyContex
 	return AdmissionPolicyDecision{Allow: false, PolicyID: "red-team-new-release", ReasonCode: "denied"}
 }
 
-// CP-RELEASE (L3). A build whose compiled policy refuses what
-// the old build allows presents the same digest (the configuration is the
-// same), joins the old generation and fences nobody. The stricter proof
-// evaluator stands in for the changed compiled behaviour: like it, it is
-// outside the digest.
-func TestOperationalLimitNewReleaseJoinsAndDoesNotFence(t *testing.T) {
+// CP-RELEASE (L3), what the answer leaves. The digest covers the release, the
+// build information of the ES binary, and not the compiled behaviour itself.
+// A build of the same release whose compiled policy refuses what the old
+// build allows presents the same digest, joins the old generation and fences
+// nobody. The stricter proof evaluator stands in for the changed compiled
+// behaviour: like it, it is outside the digest. Such a build has build
+// information equal to the old one, which a build from one clean revision
+// with the same Go version, dependencies and settings has.
+func TestOperationalLimitSameReleaseJoinsAndDoesNotFence(t *testing.T) {
 	ctx := context.Background()
 	f, _, _ := operationalSeedAt(t, reliablesubmit.OperationalAssign)
 	before := operationalAdmissionRowAt(t, f)
 	newer := operationalProofService(t, f, func(s *Service) {
 		s.operationalProof = &operationalAdmissionProofHooks{stricter: operationalLimitRefuseAll{}}
+		if s.operationalRelease != f.service.operationalRelease || s.operationalRelease == "" {
+			t.Fatal("control: the second build does not present the release of the first")
+		}
 	})
 	if row := operationalAdmissionRowAt(t, f); row != before {
 		t.Fatalf("the new build changed the row: %+v -> %+v", before, row)

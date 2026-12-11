@@ -1351,7 +1351,9 @@ func operationalAdmissionStoreMembers(admission string) []operationalMemberInven
 // exported functions and methods of the admission state package. No other
 // package can name a field of the state or hold its value, so these calls are
 // all that other packages can do to it. Inspect exists for tests and has no
-// production reference; Installed has none either. Token is read where it is
+// production reference; Installed and Release have none either: the release
+// enters a view only through the content the Service builds, and the digest
+// reads it there. Token is read where it is
 // presented to the store: at establishment, and twice inside the qualifier
 // that every first-effect cut calls, which is a function literal.
 func operationalAdmissionStateMembers(admission string, handoff string, stateFile string) []operationalMemberInventory {
@@ -1372,6 +1374,7 @@ func operationalAdmissionStateMembers(admission string, handoff string, stateFil
 		{"View", "Verifier", map[string]int{admission + "Service.qualifyOperationalRetained": 1}, true},
 		{"View", "Policies", map[string]int{admission + "Service.qualifyOperationalRetained": 1}, true},
 		{"View", "Proof", map[string]int{admission + "operationalProofOf": 1}, true},
+		{"View", "Release", map[string]int{}, true},
 	}
 }
 
@@ -1384,8 +1387,8 @@ var operationalAdmissionStateSurface = []string{
 	"func Digest", "func New",
 	"method State.Commissioned", "method State.Confirm", "method State.Confirmable", "method State.Current", "method State.Inspect",
 	"method State.Install", "method State.Installable", "method State.Withdraw",
-	"method View.Installed", "method View.Policies", "method View.Proof", "method View.Token", "method View.Trust", "method View.Verifier",
-	"type Content{Policies,Trust,Verifier}", "type Policy{Entries,ID}", "type PolicyEntry{ID,Literal}",
+	"method View.Installed", "method View.Policies", "method View.Proof", "method View.Release", "method View.Token", "method View.Trust",
+	"method View.Verifier", "type Content{Policies,Release,Trust,Verifier}", "type Policy{Entries,ID}", "type PolicyEntry{ID,Literal}",
 	"type State{}", "type Status{Confirmed,Superseded,View,Withdrawn}", "type Verifier{Algorithm,KeyID,PublicKey}", "type View{}",
 }
 
@@ -1919,6 +1922,7 @@ func TestOperationalHandoffNoPublicStartupOrdinaryOrFixtureCaller(t *testing.T) 
 				{"View.Verifier", "func zzGuardProbeState(v admissionstate.View) string { return v.Verifier().KeyID }", "reference inventory changed"},
 				{"View.Policies", "func zzGuardProbeState(v admissionstate.View) int { return len(v.Policies()) }", "reference inventory changed"},
 				{"View.Proof", "func zzGuardProbeState(v admissionstate.View) bool { return v.Proof() != nil }", "reference inventory changed"},
+				{"View.Release", "func zzGuardProbeState(v admissionstate.View) string { return v.Release() }", "reference inventory changed"},
 				// A method reached without a call at the site, which an
 				// inventory cannot list at any count.
 				{"State.Inspect", "func zzGuardProbeState(s *Service) func(any) admissionstate.Status { return s.operational.Inspect }", "indirect reference escape"},

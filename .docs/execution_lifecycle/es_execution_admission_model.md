@@ -40,7 +40,8 @@ store holds one durable admission row: installation, epoch, admission
 generation, admission digest and an enabled or withdrawn state. Service owns
 a view installed at most once by commissioning or advancing that row: the
 returned admission token with deep copies of the normalized trust lists, the
-provenance verifier and the supported built-in policy entries. And the
+provenance verifier, the supported built-in policy entries and the release of
+the ES build, which the admission digest also covers. And the
 process must have confirmed that view's trust with EGS within 30 seconds.
 The verified trust owner pointer prevents a copied Service from
 commissioning the same startup proof, and trust JSON remains within the
@@ -76,7 +77,7 @@ supersession latches and the confirmation time are one unexported struct of
 cannot open, so naming, copying or restoring that state does not compile
 outside the package, and every exported function of the package has an exact
 call-site inventory. The protected
-Service trust-owner, verified, state-handle and proof fields, all state and
+Service trust-owner, verified, state-handle, release and proof fields, all state and
 view fields inside that package, and handoff-owner
 Service/view links have exact typed read/write/initializer site inventories,
 which also count whole-value construction, assignment, conversion and

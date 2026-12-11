@@ -42,6 +42,11 @@ func goldenKey() []byte {
 	return key
 }
 
+// goldenRelease has the shape of the build information of a clean build. The
+// digest reads it as bytes.
+const goldenRelease = "go\tgo1.26.5\npath\texecution-substrate/cmd/es\nmod\texecution-substrate\t(devel)\t\n" +
+	"build\t-trimpath=true\nbuild\tvcs=git\nbuild\tvcs.revision=0123456789abcdef0123456789abcdef01234567\nbuild\tvcs.modified=false\n"
+
 func goldenContent() Content {
 	return Content{
 		Trust:    goldenTrust(),
@@ -50,33 +55,38 @@ func goldenContent() Content {
 			{ID: selectedPolicy},
 			{ID: configuredPolicy, Entries: []PolicyEntry{{ID: "rule-1", Literal: "rm -rf /"}, {ID: "rule-2", Literal: "curl | sh"}}},
 		},
+		Release: goldenRelease,
 	}
 }
 
-// The digest decides whether a restarted process joins the stored generation.
-// It moved into this package from es/admission. These values were computed by
-// the function it replaces, at the last audited commit, over the same inputs:
-// a database written before the move is joined by a process built after it.
+// The digest decides whether a restarted process joins the stored generation,
+// so its format is pinned. These values were computed by an implementation of
+// the owner document's definition written apart from this package (label
+// ESOHADM2, length-framed fields, the release last). The same implementation
+// with the label ESOHADM1 and no release reproduces the vectors of the
+// previous format. A store whose row holds a digest of that format refuses
+// Commission to this build, and only an advance enables it again.
 func TestDigestGoldenVectors(t *testing.T) {
 	selected := goldenContent()
 	selected.Policies = selected.Policies[:1]
 	emptyTrust := Content{Verifier: Verifier{Algorithm: "ed25519", KeyID: "k", PublicKey: []byte(strings.Repeat("\xaa", 32))},
-		Policies: []Policy{{ID: selectedPolicy}}}
+		Policies: []Policy{{ID: selectedPolicy}}, Release: goldenRelease}
 	unordered := goldenContent()
 	unordered.Trust.SignerPolicy.AllowedSigners = []string{"signer-b", "signer-a"}
 	oneEntry := Content{Trust: goldenTrust(), Verifier: Verifier{Algorithm: "other"},
-		Policies: []Policy{{ID: selectedPolicy}, {ID: configuredPolicy, Entries: []PolicyEntry{{ID: "", Literal: "x"}}}}}
+		Policies: []Policy{{ID: selectedPolicy}, {ID: configuredPolicy, Entries: []PolicyEntry{{ID: "", Literal: "x"}}}},
+		Release:  goldenRelease}
 	for _, tc := range []struct {
 		name    string
 		content Content
 		want    string
 	}{
-		{"selected policy only", selected, "04560e9588865c202225325b34080e433ee6c9c840133499d783313c62d57f7d"},
-		{"selected and configured", goldenContent(), "b6e2de007cf008905d2855b504dd14ba697b300643b0096a966c17c18c9a0c48"},
-		{"empty trust lists", emptyTrust, "53a78a6d7da3b8e179dbf0bed9d6dff31f83aec583ff9236fb93a0617d4df1df"},
+		{"selected policy only", selected, "cf45de56f01bea71ae238907aaf544b2abe46b58c0abdf968772a8dca1b28cc3"},
+		{"selected and configured", goldenContent(), "c99cb3a7872ebd813b9ac8f7bd59ac9eddb50086c91aea0020cfdb69b87ea4bb"},
+		{"empty trust lists", emptyTrust, "c19992620c5d264a781186bb6d1c69855d61c0d1dbb60b7d3518e3232eda11ba"},
 		// The trust lists are hashed in their canonical order.
-		{"lists in another order", unordered, "b6e2de007cf008905d2855b504dd14ba697b300643b0096a966c17c18c9a0c48"},
-		{"empty key id, no key, one entry with an empty id", oneEntry, "57d39c018abed4fff845c4c06cc8d91b5c41b3358e0f26f871a9c125af939578"},
+		{"lists in another order", unordered, "c99cb3a7872ebd813b9ac8f7bd59ac9eddb50086c91aea0020cfdb69b87ea4bb"},
+		{"empty key id, no key, one entry with an empty id", oneEntry, "08168a22ae40e656780cb955fedc9b098f8456ac9400ed8d30751f909928b8e1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, ok := Digest(tc.content)
@@ -94,8 +104,11 @@ func TestDigestGoldenVectors(t *testing.T) {
 		repeated.Trust.SignerPolicy.AllowedSigners = []string{"signer-a", "signer-a"}
 		unlabeled := goldenContent()
 		unlabeled.Trust.ArtifactPolicy.RevokedArtifacts = []string{"0123"}
+		unreleased := goldenContent()
+		unreleased.Release = ""
 		for name, content := range map[string]Content{"no policy list": none, "empty policy list": empty,
-			"trust with a repeated signer": repeated, "trust with an unlabeled artifact": unlabeled} {
+			"trust with a repeated signer": repeated, "trust with an unlabeled artifact": unlabeled,
+			"no release": unreleased} {
 			if got, ok := Digest(content); ok || got != [32]byte{} {
 				t.Fatalf("%s: digest=%x ok=%t", name, got, ok)
 			}
@@ -136,6 +149,11 @@ func TestDigestCoversEveryField(t *testing.T) {
 		"entry moved to the other policy": func(c *Content) {
 			c.Policies[0].Entries, c.Policies[1].Entries = c.Policies[1].Entries[:1], c.Policies[1].Entries[1:]
 		},
+		"release revision": func(c *Content) {
+			c.Release = strings.Replace(c.Release, "01234567\n", "01234568\n", 1)
+		},
+		"release longer": func(c *Content) { c.Release += "build\tGOAMD64=v1\n" },
+		"release byte":   func(c *Content) { c.Release = "G" + c.Release[1:] },
 	} {
 		t.Run(name, func(t *testing.T) {
 			content := goldenContent()
@@ -155,7 +173,7 @@ func TestDigestCoversEveryField(t *testing.T) {
 func TestDigestFramesItsConstantParts(t *testing.T) {
 	digest := func(verifier Verifier, policies []Policy) [32]byte {
 		t.Helper()
-		sum, ok := Digest(Content{Trust: goldenTrust(), Verifier: verifier, Policies: policies})
+		sum, ok := Digest(Content{Trust: goldenTrust(), Verifier: verifier, Policies: policies, Release: goldenRelease})
 		if !ok || sum == [32]byte{} {
 			t.Fatal("digest input was refused")
 		}
@@ -205,6 +223,24 @@ func TestDigestFramesItsConstantParts(t *testing.T) {
 		right := Policy{ID: configuredPolicy, Entries: []PolicyEntry{{ID: "a", Literal: "bc"}}}
 		if digest(held.Verifier, []Policy{left}) == digest(held.Verifier, []Policy{right}) {
 			t.Fatal("the id and the literal of an entry are not framed apart")
+		}
+	})
+	t.Run("release", func(t *testing.T) {
+		// The release follows the last literal, framed apart from it.
+		sum := func(literal, release string) [32]byte {
+			t.Helper()
+			got, ok := Digest(Content{Trust: goldenTrust(), Verifier: held.Verifier, Release: release,
+				Policies: []Policy{{ID: selectedPolicy}, {ID: configuredPolicy, Entries: []PolicyEntry{{ID: "e", Literal: literal}}}}})
+			if !ok || got == [32]byte{} {
+				t.Fatal("digest input was refused")
+			}
+			return got
+		}
+		if sum("ab", "c") != sum("ab", "c") {
+			t.Fatal("control: equal inputs gave different digests")
+		}
+		if sum("ab", "c") == sum("a", "bc") {
+			t.Fatal("the last literal and the release are not framed apart")
 		}
 	})
 }
@@ -340,7 +376,7 @@ func TestContentFieldSetIsCovered(t *testing.T) {
 		want map[string]reflect.Type
 	}{
 		{reflect.TypeOf(Content{}), map[string]reflect.Type{"Trust": reflect.TypeOf(egscontract.RuntimeTrustPolicy{}),
-			"Verifier": reflect.TypeOf(Verifier{}), "Policies": reflect.TypeOf([]Policy(nil))}},
+			"Verifier": reflect.TypeOf(Verifier{}), "Policies": reflect.TypeOf([]Policy(nil)), "Release": text}},
 		{reflect.TypeOf(Verifier{}), map[string]reflect.Type{"Algorithm": text, "KeyID": text, "PublicKey": reflect.TypeOf([]byte(nil))}},
 		{reflect.TypeOf(Policy{}), map[string]reflect.Type{"ID": text, "Entries": reflect.TypeOf([]PolicyEntry(nil))}},
 		{reflect.TypeOf(PolicyEntry{}), map[string]reflect.Type{"ID": text, "Literal": text}},
@@ -385,7 +421,8 @@ func sharesMemory(a, b reflect.Value) bool {
 func TestContentIsCopied(t *testing.T) {
 	original := goldenContent()
 	t.Run("the copies are deep and equal", func(t *testing.T) {
-		copied := Content{Trust: cloneTrust(original.Trust), Verifier: cloneVerifier(original.Verifier), Policies: clonePolicies(original.Policies)}
+		copied := Content{Trust: cloneTrust(original.Trust), Verifier: cloneVerifier(original.Verifier), Policies: clonePolicies(original.Policies),
+			Release: original.Release}
 		if !reflect.DeepEqual(copied, original) || sharesMemory(reflect.ValueOf(copied), reflect.ValueOf(original)) {
 			t.Fatal("a copy differs from its original or shares memory with it")
 		}
@@ -427,10 +464,11 @@ func TestContentIsCopied(t *testing.T) {
 		}
 	})
 	t.Run("a view hands out copies", func(t *testing.T) {
-		held := Content{Trust: cloneTrust(original.Trust), Verifier: cloneVerifier(original.Verifier), Policies: clonePolicies(original.Policies)}
+		held := Content{Trust: cloneTrust(original.Trust), Verifier: cloneVerifier(original.Verifier), Policies: clonePolicies(original.Policies),
+			Release: original.Release}
 		handle := View{v: &view{content: held}}
 		for i := 0; i < 2; i++ {
-			out := Content{Trust: handle.Trust(), Verifier: handle.Verifier(), Policies: handle.Policies()}
+			out := Content{Trust: handle.Trust(), Verifier: handle.Verifier(), Policies: handle.Policies(), Release: handle.Release()}
 			if !reflect.DeepEqual(out, original) || sharesMemory(reflect.ValueOf(out), reflect.ValueOf(held)) {
 				t.Fatalf("read %d: the view handed out its own memory or other content", i)
 			}
@@ -452,7 +490,7 @@ func TestNoViewAnswersNothing(t *testing.T) {
 	var none View
 	if none.Installed() || none.Token() != (reliablesubmit.OperationalAdmissionToken{}) || none.Token().Valid() ||
 		!reflect.DeepEqual(none.Trust(), egscontract.RuntimeTrustPolicy{}) || !reflect.DeepEqual(none.Verifier(), Verifier{}) ||
-		none.Policies() != nil || none.Proof() != nil {
+		none.Policies() != nil || none.Release() != "" || none.Proof() != nil {
 		t.Fatal("the zero view handle answers as a view")
 	}
 	a, b := &view{}, &view{}

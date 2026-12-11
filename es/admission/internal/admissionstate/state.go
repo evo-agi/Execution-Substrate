@@ -48,12 +48,16 @@ type Policy struct {
 }
 
 // Content is the admission content: the normalized trust lists, the evidence
-// verifier and the selected built-in policies with every configured entry. It
-// is plain data. A view holds its own copy and hands out copies.
+// verifier, the selected built-in policies with every configured entry, and
+// the release of the ES build. It is plain data. A view holds its own copy and
+// hands out copies.
 type Content struct {
 	Trust    egscontract.RuntimeTrustPolicy
 	Verifier Verifier
 	Policies []Policy
+	// Release names the ES build: the text form of the build information Go
+	// records in the binary. Content without one has no digest.
+	Release string
 }
 
 func cloneTrust(trust egscontract.RuntimeTrustPolicy) egscontract.RuntimeTrustPolicy {
@@ -88,15 +92,16 @@ func frame(b, value []byte) []byte {
 }
 
 // Digest names admission content. It is taken over the values a view holds,
-// so what is hashed is what is enforced. It does not cover the compiled
-// behaviour of a built-in policy; two releases with equal configuration
-// present one digest.
+// so what is hashed is what is enforced. It covers the release, so two
+// releases with equal configuration present two digests. It does not read the
+// compiled behaviour of a built-in policy: two builds of one release present
+// one digest.
 func Digest(content Content) ([32]byte, bool) {
 	canonical, err := content.Trust.CanonicalBytes()
-	if err != nil || len(content.Policies) == 0 {
+	if err != nil || len(content.Policies) == 0 || content.Release == "" {
 		return [32]byte{}, false
 	}
-	b := frame([]byte("ESOHADM1"), canonical)
+	b := frame([]byte("ESOHADM2"), canonical)
 	b = frame(b, []byte(content.Verifier.Algorithm))
 	b = frame(b, []byte(content.Verifier.KeyID))
 	b = frame(b, content.Verifier.PublicKey)
@@ -109,6 +114,7 @@ func Digest(content Content) ([32]byte, bool) {
 			b = frame(b, []byte(entry.Literal))
 		}
 	}
+	b = frame(b, []byte(content.Release))
 	return sha256.Sum256(b), true
 }
 
@@ -203,7 +209,8 @@ func (h State) Install(owner any, installation [32]byte, epoch uint64, token rel
 	if st == nil || installation == [32]byte{} || epoch == 0 {
 		return false
 	}
-	held := Content{Trust: cloneTrust(content.Trust), Verifier: cloneVerifier(content.Verifier), Policies: clonePolicies(content.Policies)}
+	held := Content{Trust: cloneTrust(content.Trust), Verifier: cloneVerifier(content.Verifier), Policies: clonePolicies(content.Policies),
+		Release: content.Release}
 	digest, ok := Digest(held)
 	if !ok || !token.Names(installation, epoch, digest) {
 		return false
@@ -251,7 +258,8 @@ func (h State) Confirmable(owner any) (View, bool) {
 }
 
 // Confirm compares the trust EGS served with the content of the view, through
-// the admission digest. Equal content records started, the time sampled
+// the admission digest taken with the view's verifier, policies and release.
+// Equal content records started, the time sampled
 // before the request was sent, unless a later time is already recorded.
 // Different content latches supersession for the life of the state. Trust
 // that has no digest, and a view that is not the installed one, change
@@ -261,7 +269,8 @@ func (h State) Confirm(owner any, confirmed View, trust egscontract.RuntimeTrust
 	if st == nil || confirmed.v == nil {
 		return
 	}
-	digest, ok := Digest(Content{Trust: trust, Verifier: confirmed.v.content.Verifier, Policies: confirmed.v.content.Policies})
+	digest, ok := Digest(Content{Trust: trust, Verifier: confirmed.v.content.Verifier, Policies: confirmed.v.content.Policies,
+		Release: confirmed.v.content.Release})
 	if !ok {
 		return
 	}
@@ -377,6 +386,14 @@ func (v View) Policies() []Policy {
 		return nil
 	}
 	return clonePolicies(v.v.content.Policies)
+}
+
+// Release returns the release of the view's content, or "" for no view.
+func (v View) Release() string {
+	if v.v == nil {
+		return ""
+	}
+	return v.v.content.Release
 }
 
 // Proof returns the value given to Install as proof, unread. Nil in
