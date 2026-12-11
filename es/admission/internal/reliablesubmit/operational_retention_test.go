@@ -455,8 +455,6 @@ func TestOperationalExpiryFencesALiveBorrow(t *testing.T) {
 	}
 }
 
-// A staged claim that expires under a live borrow never takes its marker, so
-// its registration is never sent (audit 01 of PR #112, O1).
 // A claim alone in its store, accepted or refused, whose binding or envelope
 // key is revoked is counted without being checked: it never expires, stays
 // unchanged and queues nothing. Adapted from the check 02 candidate test,
@@ -493,6 +491,159 @@ func TestOperationalExpiryCountsEvidenceUnderARevokedKey(t *testing.T) {
 	}
 }
 
+// The unverifiable count counts only active claims older than the cutoff:
+// a terminal claim that expired before its key was revoked and a terminal
+// claim younger than the cutoff are not counted. Adopted from the check 03
+// candidate test.
+func TestOperationalExpiryUnverifiableCountsOnlyActiveClaimsOlderThanTheCutoff(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	a, b, c := f.base, operationalTestClaim(t, f, 212), operationalTestClaim(t, f, 213)
+	for _, base := range []durableClaimRecord{a, b, c} {
+		if f.establish(base) != OperationalApplied {
+			t.Fatal("establish")
+		}
+	}
+	f.driveOperational(a, 5, "accept")
+	time.Sleep(2 * time.Millisecond)
+	afterA := time.Now()
+	time.Sleep(2 * time.Millisecond)
+	f.driveOperational(b, 5, "refuse")
+	time.Sleep(2 * time.Millisecond)
+	afterB := time.Now()
+	time.Sleep(2 * time.Millisecond)
+	f.driveOperational(c, 5, "accept")
+	if count, skips, check := f.c.ExpireOperational(ctx, afterA, 8, f.keys, f.expiryCheck()); count != 1 ||
+		check.Disposition() != OperationalApplied || skips.Total() != 0 || f.row(a)["retention_state"] != int64(3) {
+		t.Fatalf("control: expiry of the oldest claim: count=%d disposition=%d skips=%+v", count, check.Disposition(), skips)
+	}
+	if err := f.c.base.store.transitionReplayKeyState(ctx, f.keys.bindingID, replayKeyStateRevoked); err != nil {
+		t.Fatal(err)
+	}
+	count, skips, check := f.c.ExpireOperational(ctx, afterB, 8, f.keys, f.expiryCheck())
+	if count != 0 || check.Disposition() != OperationalNoChange || len(skips.Claims()) != 0 || skips.Unverifiable() != 1 {
+		t.Fatalf("a claim younger than the cutoff counted: count=%d disposition=%d claims=%d unverifiable=%d",
+			count, check.Disposition(), len(skips.Claims()), skips.Unverifiable())
+	}
+	// With the cutoff after every write, including the expiry of the first
+	// claim, the two active claims are counted and the expired one is not.
+	count, skips, check = f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck())
+	if count != 0 || check.Disposition() != OperationalNoChange || len(skips.Claims()) != 0 || skips.Unverifiable() != 2 {
+		t.Fatalf("an expired claim under the revoked key counted: count=%d disposition=%d claims=%d unverifiable=%d",
+			count, check.Disposition(), len(skips.Claims()), skips.Unverifiable())
+	}
+}
+
+// A failure to read the key registry is a failure of the store: the call
+// refuses, expires nothing and reports nothing, and never reports claims
+// under active keys as held under keys it cannot use. The first case is the
+// check 03 candidate test (the read before selection fails); the second
+// fails the read inside a claim's own check, after selection.
+func TestOperationalExpiryRegistryReadFailureRefusesTheCall(t *testing.T) {
+	ctx := context.Background()
+	future := time.Now().Add(time.Hour)
+	for _, tc := range []struct {
+		name string
+		fail int
+		// Also fail the second look at the registry that tells a refused
+		// key from a failed read.
+		classify bool
+	}{{"BeforeSelection", 1, false}, {"InAClaimCheck", 2, false}, {"BeforeSelectionAndItsSecondLook", 1, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+			bases := []durableClaimRecord{f.base, operationalTestClaim(t, f, 212), operationalTestClaim(t, f, 213)}
+			for _, base := range bases {
+				if f.establish(base) != OperationalApplied {
+					t.Fatal("establish")
+				}
+			}
+			for i := range bases {
+				f.driveOperational(bases[i], 5, []string{"accept", "refuse", ""}[i])
+				time.Sleep(2 * time.Millisecond)
+			}
+			before := []map[string]any{f.row(bases[0]), f.row(bases[1]), f.row(bases[2])}
+			reads := 0
+			f.c.base.store.a1ReadBeginAttempt = func(ctx context.Context, conn *sql.Conn) error {
+				reads++
+				if reads == tc.fail {
+					return errors.New("injected registry read failure")
+				}
+				return beginRead(ctx, conn)
+			}
+			classified := 0
+			if tc.classify {
+				f.c.base.store.expiryKeysReadTest = func() error {
+					classified++
+					return errors.New("injected registry read failure")
+				}
+			}
+			count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
+			f.c.base.store.a1ReadBeginAttempt = nil
+			f.c.base.store.expiryKeysReadTest = nil
+			if tc.classify && classified != 1 {
+				t.Fatalf("control: the second look ran %d times", classified)
+			}
+			if reads < tc.fail {
+				t.Fatalf("control: the registry was read %d times", reads)
+			}
+			if count != 0 || check.Disposition() != OperationalRefused || check.Reason() != OperationalUnavailable || skips.Total() != 0 {
+				t.Fatalf("registry read failure: count=%d disposition=%d reason=%d claims=%d unverifiable=%d",
+					count, check.Disposition(), check.Reason(), len(skips.Claims()), skips.Unverifiable())
+			}
+			for i := range bases {
+				if !reflect.DeepEqual(f.row(bases[i]), before[i]) {
+					t.Fatalf("claim %d changed", i)
+				}
+			}
+			// The next call reads the registry and expires all three.
+			if count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck()); count != 3 ||
+				check.Disposition() != OperationalApplied || skips.Total() != 0 {
+				t.Fatalf("next call: count=%d disposition=%d skips=%+v", count, check.Disposition(), skips)
+			}
+		})
+	}
+}
+
+// Keys the registry refuses are unusable, not a read failure: the claims
+// holding evidence are counted, the claim without evidence expires, and the
+// read registers nothing. That covers keys the registry has never seen, and
+// a registered key id given with other material (another fingerprint).
+func TestOperationalExpiryCountsEvidenceUnderKeysTheRegistryRefuses(t *testing.T) {
+	ctx := context.Background()
+	for _, mode := range []string{"Unregistered", "OtherBindingMaterial", "OtherEnvelopeMaterial"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+			bases := []durableClaimRecord{f.base, operationalTestClaim(t, f, 212), operationalTestClaim(t, f, 213)}
+			for i, base := range bases {
+				if f.establish(base) != OperationalApplied {
+					t.Fatal("establish")
+				}
+				f.driveOperational(base, 5, []string{"accept", "refuse", ""}[i])
+			}
+			other := fixtureReplayKeys(t, 233)
+			keys := other
+			var err error
+			switch mode {
+			case "OtherBindingMaterial":
+				keys, err = NewPrivateReplayKeys(f.keys.bindingID, other.binding[:], f.keys.envelopeID, f.keys.envelope[:])
+			case "OtherEnvelopeMaterial":
+				keys, err = NewPrivateReplayKeys(f.keys.bindingID, f.keys.binding[:], f.keys.envelopeID, other.envelope[:])
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			registered := f.count("SELECT count(*) FROM reliable_submit_key_registry")
+			count, skips, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, keys, f.expiryCheck())
+			if count != 1 || check.Disposition() != OperationalApplied || len(skips.Claims()) != 0 || skips.Unverifiable() != 2 ||
+				f.row(bases[2])["retention_state"] != int64(3) || f.count("SELECT count(*) FROM reliable_submit_key_registry") != registered {
+				t.Fatalf("%s: count=%d disposition=%d reason=%d skips=%+v", mode, count, check.Disposition(), check.Reason(), skips)
+			}
+		})
+	}
+}
+
+// A staged claim that expires under a live borrow never takes its marker, so
+// its registration is never sent (audit 01 of PR #112, O1).
 func TestOperationalExpiryFencesTheMarkerCut(t *testing.T) {
 	ctx := context.Background()
 	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
@@ -755,6 +906,50 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 			t.Fatalf("count=%d disposition=%d reason=%d skips=%+v", count, check.Disposition(), check.Reason(), skips)
 		}
 		unchanged(t, f, bases, before)
+	})
+	t.Run("RefusedCallReportsWhatItSkipped", func(t *testing.T) {
+		// A call that refuses after it skipped a claim still reports that
+		// claim: here the forged oldest claim is skipped, and the call is
+		// canceled during the check of the next one.
+		f, bases := setup(t, 1, 0, 2)
+		forged := f.row(bases[1])["claim_rowid"].(int64)
+		forgeStoreClaimColumn(t, f.c.base.store.db, forged, "provider_observation_ref")
+		before := snapshot(f, bases)
+		canceled, cancel := context.WithCancel(ctx)
+		defer cancel()
+		verify := f.expiryCheck()
+		checks := 0
+		count, skips, check := f.c.ExpireOperational(canceled, future, 8, f.keys,
+			func(view *OperationalOriginalView) (OperationalOriginalMatch, func(*OperationalAccess, OperationalProjection) bool, error) {
+				if checks++; checks == 2 {
+					cancel()
+				}
+				return verify(view)
+			})
+		claims := skips.Claims()
+		if checks != 2 || count != 0 || check.Disposition() != OperationalRefused || check.Reason() != OperationalCanceled ||
+			len(claims) != 1 || claims[0].Rowid() != forged || skips.Unverifiable() != 0 {
+			t.Fatalf("checks=%d count=%d disposition=%d reason=%d skips=%+v", checks, count, check.Disposition(), check.Reason(), claims)
+		}
+		unchanged(t, f, bases, before)
+	})
+	t.Run("UnreadableClaimAloneAnswersNoChange", func(t *testing.T) {
+		// When the row the store cannot read is the only candidate, no turn
+		// runs: the call answers that nothing changed and reports the row.
+		f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+		if f.establish(f.base) != OperationalApplied {
+			t.Fatal("establish")
+		}
+		f.driveOperational(f.base, 5, "")
+		rowid := f.row(f.base)["claim_rowid"].(int64)
+		forgeStoreClaimValue(t, f.c.base.store.db, rowid, "run_ref", bytes.Repeat([]byte{0x5a}, 32), true)
+		forged := f.row(f.base)
+		count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
+		claims := skips.Claims()
+		if count != 0 || check.Disposition() != OperationalNoChange || len(claims) != 1 || claims[0].Rowid() != rowid ||
+			claims[0].Run() != "" || !reflect.DeepEqual(f.row(f.base), forged) {
+			t.Fatalf("count=%d disposition=%d reason=%d skips=%+v", count, check.Disposition(), check.Reason(), claims)
+		}
 	})
 	t.Run("UnreadableClaimIsReportedAndTheStoreFailsClosed", func(t *testing.T) {
 		// A claim whose row cannot be read (its run reference has the wrong

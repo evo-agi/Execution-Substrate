@@ -238,7 +238,8 @@ expires: it stays active and keeps answering an integrity failure, while the
 other rows of the batch still expire, so such a row never holds expiry back. A
 row whose evidence was written under a binding or envelope key that the expiry
 was not given, or that is revoked, is counted without being checked and does
-not expire. Expiry reports every claim it skipped and how many it could not
+not expire. If the expiry cannot read the key registry, it refuses and expires
+nothing. Expiry reports every claim it skipped and how many it could not
 check, and ES logs one line for each skipped claim and one line with the count.
 A row that gains such evidence after it was checked is left for a later expiry.
 

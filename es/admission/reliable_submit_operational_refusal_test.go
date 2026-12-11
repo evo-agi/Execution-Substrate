@@ -341,7 +341,7 @@ func TestOperationalHandoffEvidenceThatDoesNotVerifyDisclosesNothing(t *testing.
 					t.Fatalf("expiry %d of evidence that does not verify: count=%d disposition=%d reason=%d skipped=%d state=%+v",
 						call, count, check.Disposition(), check.Reason(), len(skipped), f.claimState())
 				}
-				want := fmt.Sprintf("es reliable submit expiry skipped claim_rowid=%d run_id=%s: its record does not verify; the claim stays active\n"+
+				want := fmt.Sprintf("es reliable submit expiry skipped claim_rowid=%d run_id=%s: its record could not be verified; the claim stays active\n"+
 					"es reliable submit expiry left 1 claims active that it cannot verify (0 under keys it cannot use)\n", rowid, run)
 				if logs.String() != want {
 					t.Fatalf("expiry %d logged %q, want %q", call, logs.String(), want)

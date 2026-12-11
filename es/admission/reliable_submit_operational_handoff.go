@@ -360,7 +360,7 @@ func (d *operationalDomain) expireOperational(ctx context.Context, cutoff time.T
 			}, nil
 		})
 	for _, skipped := range skips.Claims() {
-		log.Printf("es reliable submit expiry skipped claim_rowid=%d run_id=%s: its record does not verify; the claim stays active",
+		log.Printf("es reliable submit expiry skipped claim_rowid=%d run_id=%s: its record could not be verified; the claim stays active",
 			skipped.Rowid(), skipped.Run())
 	}
 	if total := skips.Total(); total > 0 {

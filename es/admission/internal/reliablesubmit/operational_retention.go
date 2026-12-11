@@ -78,10 +78,15 @@ func (s OperationalExpirySkips) Total() int { return len(s.claims) + s.unverifia
 // and the call goes on past it to older-than-cutoff claims behind it, so a
 // claim that can never verify cannot stall expiry. Such claims are reported in
 // skips. A claim whose row cannot be read is reported the same way, but such a
-// row also fails the store's own check, so the turn refuses and nothing
-// expires until the row is repaired. Claims holding evidence under keys the
-// call cannot use are not candidates at all; skips counts them. A claim the
-// turn finds changed since it was checked is left for a later turn.
+// row also fails the store's own check, which every writer turn runs: a call
+// that selects any other claim refuses and expires nothing until the row is
+// repaired, and a call whose only candidate is that row answers that nothing
+// changed. Claims holding evidence under keys the call cannot use (revoked,
+// or not registered as given) are not candidates at all; skips counts them.
+// A failed read of the key registry is a failure of the store and refuses the
+// call. A refused call still reports the claims it skipped before it refused.
+// A claim the turn finds changed since it was checked is left for a later
+// turn.
 //
 // It holds the custody lock in read mode, which is not reentrant: it must not
 // be called from a callback of a borrow on the same handle.
@@ -168,14 +173,16 @@ type operationalExpiryCandidate struct {
 // expire: those without a receipt or refusal record, and those whose evidence
 // verifies against its authenticated original. A claim that does not verify,
 // or whose row cannot be read, is skipped and the scan goes on past it. Only a
-// failure of the store itself refuses the call.
+// failure of the store itself refuses the call, including a failed read of the
+// key registry. A refused call still returns the claims it skipped before it
+// refused.
 func (c *OperationalCustody) selectOperationalExpiry(ctx context.Context, cutoff time.Time, limit int, keys PrivateReplayKeys,
 	verify OperationalTerminalVerifier) ([]operationalExpiryCandidate, OperationalExpirySkips, OperationalReason) {
 	s := c.base.store
 	var skips OperationalExpirySkips
-	usable := s.checkOriginalReplayKeys(ctx, keys, false) == nil
-	if ctx.Err() != nil {
-		return nil, skips, operationalFailureReason(ctx, OperationalIntegrity)
+	usable, err := operationalExpiryKeysUsable(ctx, s, keys)
+	if err != nil {
+		return nil, skips, operationalStorageReason(ctx, err)
 	}
 	filter := operationalExpiryKeyFilter{usable: usable, keys: keys}
 	unverifiable, err := operationalExpiryUnverifiable(ctx, s, cutoff, filter)
@@ -204,12 +211,18 @@ func (c *OperationalCustody) selectOperationalExpiry(ctx context.Context, cutoff
 				!record.updatedAt.Before(cutoff) {
 				continue
 			}
-			if operationalHoldsTerminalEvidence(record) && !c.operationalTerminalVerifies(ctx, record, keys, verify) {
-				if ctx.Err() != nil {
-					return nil, skips, operationalFailureReason(ctx, OperationalIntegrity)
+			if operationalHoldsTerminalEvidence(record) {
+				verified, err := c.operationalTerminalVerifies(ctx, record, keys, verify)
+				if err != nil {
+					return nil, skips, operationalStorageReason(ctx, err)
 				}
-				skips.claims = append(skips.claims, OperationalSkippedClaim{rowid: candidate.position.rowid, run: string(record.phase.run.ref.value)})
-				continue
+				if !verified {
+					if ctx.Err() != nil {
+						return nil, skips, operationalFailureReason(ctx, OperationalIntegrity)
+					}
+					skips.claims = append(skips.claims, OperationalSkippedClaim{rowid: candidate.position.rowid, run: string(record.phase.run.ref.value)})
+					continue
+				}
 			}
 			selected = append(selected, operationalExpiryCandidate{claim: record.claim, revision: record.revision})
 			if len(selected) == limit {
@@ -227,16 +240,21 @@ func (c *OperationalCustody) selectOperationalExpiry(ctx context.Context, cutoff
 // the original under keys, lets verify match it, and runs verify's check on
 // an access to that original. The access is closed before it returns. Keys
 // that do not match the row, or that the registry does not hold as active or
-// retired, refuse, as a resend's borrow does.
+// retired, do not verify, as a resend's borrow refuses them. The error is a
+// failed read of the key registry: the claim was not checked, and the call
+// refuses.
 func (c *OperationalCustody) operationalTerminalVerifies(ctx context.Context, record durableClaimRecord, keys PrivateReplayKeys,
-	verify OperationalTerminalVerifier) bool {
-	if !progressKeysMatch(record.replay, keys) || c.base.store.checkOriginalReplayKeys(ctx, keys, false) != nil {
-		return false
+	verify OperationalTerminalVerifier) (bool, error) {
+	if !progressKeysMatch(record.replay, keys) {
+		return false, nil
+	}
+	if usable, err := operationalExpiryKeysUsable(ctx, c.base.store, keys); err != nil || !usable {
+		return false, err
 	}
 	a := &OperationalAccess{issuer: c, keys: keys, record: record, life: &progressOriginalLifetime{ctx: ctx}, objectFD: -1}
 	a.self = a
 	if err := a.openObject(); err != nil {
-		return false
+		return false, nil
 	}
 	defer func() {
 		a.life.closed.Store(true)
@@ -244,24 +262,71 @@ func (c *OperationalCustody) operationalTerminalVerifies(ctx context.Context, re
 	}()
 	raw, header, err := a.authenticateObject(ctx)
 	if err != nil {
-		return false
+		return false, nil
 	}
 	a.header = header
 	view, err := operationalOriginalView(ctx, raw)
 	if err != nil {
-		return false
+		return false, nil
 	}
 	m, check, err := verify(view)
 	view.life.closed.Store(true)
 	a.digest = sha256.Sum256(raw)
 	if err != nil || check == nil || !a.matchesOriginal(m) {
-		return false
+		return false, nil
 	}
 	p, err := projectOperational(record, header)
 	if err != nil || ctx.Err() != nil {
-		return false
+		return false, nil
 	}
-	return check(a, p)
+	return check(a, p), nil
+}
+
+// sqliteOperationalExpiryKeysUsableSQL asks, in one statement, whether the
+// registry holds both keys with their purposes and fingerprints and neither
+// revoked: the conditions under which checkOriginalReplayKeys, read-only and
+// not active-only, accepts them.
+const sqliteOperationalExpiryKeysUsableSQL = `
+SELECT EXISTS (SELECT 1 FROM reliable_submit_key_registry WHERE key_id=? COLLATE BINARY AND purpose=1
+    AND material_fingerprint=? AND state IN (1, 2))
+  AND EXISTS (SELECT 1 FROM reliable_submit_key_registry WHERE key_id=? COLLATE BINARY AND purpose=2
+    AND material_fingerprint=? AND state IN (1, 2))`
+
+// operationalExpiryKeysUsable reports whether the registry holds keys as
+// usable for verifying a claim's evidence, as a resend's borrow checks them.
+// A refused key (missing, mismatched or revoked) answers false; a failed read
+// answers an error, never false. When the borrow's check fails, the registry
+// is asked again in one statement: if it refuses the keys the answer is
+// false, and if it holds them as usable the check failed on its read.
+func operationalExpiryKeysUsable(ctx context.Context, s *sqliteClaimStore, keys PrivateReplayKeys) (bool, error) {
+	if s.checkOriginalReplayKeys(ctx, keys, false) == nil {
+		return true, nil
+	}
+	if ctx.Err() != nil {
+		return false, errClaimStoreUnavailable
+	}
+	conn, err := s.checkedConn(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	var usable int64
+	err = conn.QueryRowContext(ctx, sqliteOperationalExpiryKeysUsableSQL,
+		keys.bindingID, keys.bindingFP[:], keys.envelopeID, keys.envelopeFP[:]).Scan(&usable)
+	if err == nil && s.expiryKeysReadTest != nil {
+		err = s.expiryKeysReadTest()
+	}
+	if err != nil {
+		return false, mapSQLiteError(err)
+	}
+	switch usable {
+	case 0:
+		return false, nil
+	case 1:
+		return false, errClaimStoreUnavailable
+	default:
+		return false, errClaimStoreCorrupt
+	}
 }
 
 // operationalExpiryKeyFilter admits, among the claims holding a receipt or a
