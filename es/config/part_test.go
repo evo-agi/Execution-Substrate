@@ -111,6 +111,33 @@ func TestDecodePartRefusesWhatLoadRefusesInThePart(t *testing.T) {
 	}
 }
 
+// TestDecodePartRefusesAKeyThatFoldsToESsKeyOnThePath: encoding/json and
+// strings.EqualFold match the long s (U+017F) to s and the Kelvin sign
+// (U+212A) to k, so to them "dependencieſ" names ES's dependencies. Load
+// refuses it, and so must DecodePart, with Load's message: a case fold that
+// knows only ASCII would let the key pass as one ES does not know.
+func TestDecodePartRefusesAKeyThatFoldsToESsKeyOnThePath(t *testing.T) {
+	raw := compactTestConfigJSON(t)
+	if strings.Count(raw, `"dependencies":{`) != 1 || !strings.Contains(raw, `"execution_governance":{`) {
+		t.Fatal("control: the compact test config is not as this test expects")
+	}
+	longS := string(rune(0x17f))
+	for _, tc := range []struct{ name, document string }{
+		{"dependencieſ, with a long s", strings.Replace(raw, `"dependencies":{`, `"dependencie`+longS+`":{`, 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, loadErr := Load(writeTempConfig(t, tc.document))
+			if loadErr == nil {
+				t.Fatal("control: Load accepts the document")
+			}
+			part, err := DecodePart[DependencyConfig]([]byte(tc.document), "dependencies", "execution_governance")
+			if err == nil || err.Error() != loadErr.Error() {
+				t.Fatalf("DecodePart: %+v, %v; Load: %v", part, err, loadErr)
+			}
+		})
+	}
+}
+
 // TestDecodePartReadsThePartOfADocumentLoadRefusesElsewhere: a document
 // written for an ES that knows other keys or requires other fields is
 // refused by Load, but its part decodes as it does in a valid document.
