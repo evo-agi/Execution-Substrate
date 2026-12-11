@@ -230,8 +230,22 @@ func TestRemoteAlphaResetDisposableVaultTakesTheCheckerFromItsCheckout(t *testin
 		t.Fatal(err)
 	}
 	linkedHelper := filepath.Join(linkedCheckout, "scripts", "remote_alpha_reset_disposable_vault.sh")
+	// A given checker named with "..", relative to the working folder, or
+	// through a symbolic link is resolved before the check, and the resolved
+	// path is what the check validates and what sudo gets (check 02 of PR
+	// #121, C02-1: the name as given ran another account's file).
+	givenDotDot := filepath.Dir(given) + "/internal/../remote_alpha_vault_workload_auth_check.sh"
+	work := t.TempDir()
+	givenRelative, err := filepath.Rel(work, given)
+	if err != nil {
+		t.Fatal(err)
+	}
+	givenLink := filepath.Join(t.TempDir(), "es")
+	if err := os.Symlink(filepath.Dir(filepath.Dir(given)), givenLink); err != nil {
+		t.Fatal(err)
+	}
 
-	const both = "detect_workload_auth_checker; echo; require_safe_workload_auth_checker; echo"
+	const both = "cd \"${WORK:-.}\"; detect_workload_auth_checker; echo; require_safe_workload_auth_checker; echo"
 	cases := []struct {
 		name, helper string
 		env          []string
@@ -244,6 +258,9 @@ func TestRemoteAlphaResetDisposableVaultTakesTheCheckerFromItsCheckout(t *testin
 		{name: "no home", helper: helper, want: ownChecker + "\n" + ownChecker + "\n"},
 		{name: "checkout behind a symbolic link", helper: linkedHelper, env: []string{"HOME=" + home}, want: ownChecker + "\n" + ownChecker + "\n"},
 		{name: "given checker wins", helper: helper, env: []string{"HOME=" + home, "REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER=" + given}, want: given + "\n" + given + "\n"},
+		{name: "given checker with ..", helper: helper, env: []string{"REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER=" + givenDotDot}, want: given + "\n" + given + "\n"},
+		{name: "given checker relative to the working folder", helper: helper, env: []string{"WORK=" + work, "REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER=" + givenRelative}, want: given + "\n" + given + "\n"},
+		{name: "given checker through a symbolic link", helper: helper, env: []string{"REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER=" + filepath.Join(givenLink, "scripts", "remote_alpha_vault_workload_auth_check.sh")}, want: given + "\n" + given + "\n"},
 		{name: "staged alone", helper: staged, env: []string{"HOME=" + home}, wantRefusal: "--post-unseal-check: no workload-auth checker at " + filepath.Join(stage, "remote_alpha_vault_workload_auth_check.sh") + "; pass --workload-auth-checker"},
 		{name: "staged alone, home is /.", helper: staged, env: []string{"HOME=/."}, wantRefusal: "--post-unseal-check: no workload-auth checker at "},
 	}
@@ -295,18 +312,39 @@ func TestRemoteAlphaResetDisposableVaultRefusesACheckerOthersCanChange(t *testin
 			return filepath.Join(scripts, "remote_alpha_vault_workload_auth_check.sh")
 		}
 	}
-	cases := []struct {
-		name   string
-		change change
-		want   string
-	}{
+	mkdir := func(rel string, mode os.FileMode) change {
+		return func(t *testing.T, scripts string) string {
+			dir := filepath.Join(scripts, rel)
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+			return filepath.Join(scripts, "remote_alpha_vault_workload_auth_check.sh")
+		}
+	}
+	// In want, {root} stands for the folder that holds the checkout (two
+	// folders above the scripts folder). With resolves, the check refuses the
+	// name as given but the helper resolves it first and accepts the result.
+	type row struct {
+		name     string
+		change   change
+		want     string
+		resolves bool
+	}
+	cases := []row{
 		{name: "nobody else can change it", change: chmod(".", 0o755)},
 		{name: "checker writable by its group", change: chmod("remote_alpha_vault_workload_auth_check.sh", 0o775), want: "remote_alpha_vault_workload_auth_check.sh is writable by its group or others (0775)"},
 		{name: "sourced file writable by others", change: chmod("internal/remote_alpha_vault_workload_auth_check.sh", 0o757), want: "internal/remote_alpha_vault_workload_auth_check.sh is writable by its group or others (0757)"},
 		{name: "scripts folder writable by its group", change: chmod(".", 0o775), want: "scripts is writable by its group or others (0775)"},
 		{name: "folder above writable by others", change: chmod("..", 0o777), want: "es is writable by its group or others (0777) without the sticky bit"},
 		{name: "folder above writable by its group", change: chmod("..", 0o775), want: "es is writable by its group or others (0775) without the sticky bit"},
+		{name: "folder above writable only by others", change: chmod("..", 0o757), want: "es is writable by its group or others (0757) without the sticky bit"},
+		{name: "folder two above writable by its group", change: chmod("../..", 0o775), want: "{root} is writable by its group or others (0775) without the sticky bit"},
 		{name: "folder above shared with the sticky bit", change: chmod("..", 0o777|os.ModeSticky)},
+		{name: "shared sticky folder in the scripts folder", change: mkdir("internal/shared", 0o777|os.ModeSticky), want: "internal/shared is writable by its group or others (1777)"},
 		{name: "checker not executable", change: chmod("remote_alpha_vault_workload_auth_check.sh", 0o644), want: "remote_alpha_vault_workload_auth_check.sh is not an executable file"},
 		{name: "symbolic link in the folder", change: func(t *testing.T, scripts string) string {
 			if err := os.Symlink("/bin/sh", filepath.Join(scripts, "internal", "link")); err != nil {
@@ -328,7 +366,7 @@ func TestRemoteAlphaResetDisposableVaultRefusesACheckerOthersCanChange(t *testin
 				t.Fatal(err)
 			}
 			return filepath.Join(link, "remote_alpha_vault_workload_auth_check.sh")
-		}, want: "linked/remote_alpha_vault_workload_auth_check.sh is reached through a symbolic link"},
+		}, want: "linked/remote_alpha_vault_workload_auth_check.sh is reached through a symbolic link", resolves: true},
 		{name: "not in a scripts folder", change: func(t *testing.T, scripts string) string {
 			writeExecutable(t, filepath.Join(scripts, "internal"), "check.sh", "#!/bin/sh\n")
 			return filepath.Join(scripts, "internal", "check.sh")
@@ -346,37 +384,43 @@ func TestRemoteAlphaResetDisposableVaultRefusesACheckerOthersCanChange(t *testin
 			}
 		}
 		cases = append(cases,
-			struct {
-				name   string
-				change change
-				want   string
-			}{name: "sourced file of another account", change: chown("internal/remote_alpha_vault_workload_auth_check.sh"), want: "internal/remote_alpha_vault_workload_auth_check.sh belongs to uid 65534"},
-			struct {
-				name   string
-				change change
-				want   string
-			}{name: "folder above of another account", change: chown(".."), want: "es belongs to uid 65534"},
+			row{name: "sourced file of another account", change: chown("internal/remote_alpha_vault_workload_auth_check.sh"), want: "internal/remote_alpha_vault_workload_auth_check.sh belongs to uid 65534"},
+			row{name: "folder in the scripts folder of another account", change: chown("internal"), want: "internal belongs to uid 65534"},
+			row{name: "folder above of another account", change: chown(".."), want: "es belongs to uid 65534"},
+		)
+	} else {
+		// Root reads every folder; as anyone else a folder the walk cannot
+		// read is a problem, since what it holds goes unchecked.
+		cases = append(cases,
+			row{name: "unreadable folder in the scripts folder", change: mkdir("internal/private", 0), want: "internal/private: Permission denied"},
 		)
 	}
 	for _, tc := range cases {
 		t.Run(strings.ReplaceAll(tc.name, " ", "_"), func(t *testing.T) {
 			scripts := resetHelperCheckout(t)
 			checker := tc.change(t, scripts)
+			want := strings.ReplaceAll(tc.want, "{root}", filepath.Dir(filepath.Dir(scripts)))
 			helper := filepath.Join(scripts, "remote_alpha_reset_disposable_vault.sh")
 			output, ok, _ := runResetHelperFunctions(t, helper, "workload_auth_checker_problems \"$CHECKER\"", "CHECKER="+checker)
-			if tc.want == "" {
+			if want == "" {
 				if !ok || output != "" {
 					t.Fatalf("got ok=%v\n%s\nwant no problem", ok, output)
 				}
 				return
 			}
-			if ok || !strings.Contains(output, tc.want) {
-				t.Fatalf("got ok=%v\n%s\nwant a problem with %q", ok, output, tc.want)
+			if ok || !strings.Contains(output, want) {
+				t.Fatalf("got ok=%v\n%s\nwant a problem with %q", ok, output, want)
+			}
+			refusal, refused, _ := runResetHelperFunctions(t, helper, "require_safe_workload_auth_checker", "REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER="+checker)
+			if tc.resolves {
+				if physical := filepath.Join(scripts, "remote_alpha_vault_workload_auth_check.sh"); !refused || refusal != physical {
+					t.Fatalf("require_safe_workload_auth_checker: ok=%v %q, want the resolved %q", refused, refusal, physical)
+				}
+				return
 			}
 			// The refusal that stops the helper carries the problem and the fix.
-			refusal, refused, _ := runResetHelperFunctions(t, helper, "require_safe_workload_auth_checker", "REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER="+checker)
 			if refused || !strings.Contains(refusal, "--post-unseal-check: refusing to run "+checker+" with sudo, someone other than root and ") ||
-				!strings.Contains(refusal, tc.want) || !strings.Contains(refusal, "take group and other write off every file and folder in the checkout, and keep it in folders only root and you can change") {
+				!strings.Contains(refusal, want) || !strings.Contains(refusal, "take group and other write off every file and folder in the checkout, and keep it in folders only root and you can change") {
 				t.Fatalf("require_safe_workload_auth_checker: ok=%v\n%s", refused, refusal)
 			}
 		})
@@ -434,6 +478,19 @@ func TestRemoteAlphaResetDisposableVaultChecksTheCheckerBeforeAnything(t *testin
 	if got := readCalls(); !ok || got != "sudo "+checker+"\n" {
 		t.Fatalf("post-unseal step with a safe checker: ok=%v calls %q\n%s", ok, got, output)
 	}
+
+	// sudo gets the resolved path, never the name as given.
+	work := t.TempDir()
+	relative, err := filepath.Rel(work, checker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, given := range []string{scripts + "/internal/../remote_alpha_vault_workload_auth_check.sh", relative} {
+		output, ok, _ = runResetHelperFunctions(t, helper, "cd \"$WORK\"; POST_UNSEAL_CHECK=true; run_post_unseal_check_if_requested", path, "WORK="+work, "REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER="+given)
+		if got := readCalls(); !ok || got != "sudo "+checker+"\n" {
+			t.Fatalf("post-unseal step with the checker given as %q: ok=%v calls %q\n%s", given, ok, got, output)
+		}
+	}
 }
 
 // The contract states where the checker comes from and when the helper
@@ -442,7 +499,8 @@ func TestRemoteAlphaResetDisposableVaultDocsNameTheCheckerRule(t *testing.T) {
 	section := compactDocSection(t, mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"), "### Disposable Vault reset/rebootstrap helper", "### Remote Vault evidence")
 	assertContainsAll(t, "reset helper docs section", section,
 		"The checker is the one named by `--workload-auth-checker`, else `scripts/remote_alpha_vault_workload_auth_check.sh` in the checkout that holds the helper; it is never searched for.",
-		"The helper runs it with `sudo` only when nobody but root and the operator can change the scripts folder that holds it (every folder from `/` down belongs to root or the operator and is writable by neither its group nor others unless it has the sticky bit; everything in it belongs to root or the operator, is a folder or a regular file, and is writable by neither its group nor others; no symbolic link), and it checks that before changing anything",
+		"The helper resolves that path once to an absolute path with no `..`, `.` or symbolic link, checks the resolved path, and hands `sudo` exactly that path.",
+		"It runs it with `sudo` only when nobody but root and the operator can change the scripts folder that holds it (every folder from `/` down belongs to root or the operator and is writable by neither its group nor others unless it has the sticky bit; everything in it belongs to root or the operator, is a folder or a regular file, and is writable by neither its group nor others; no symbolic link), and it checks that before changing anything",
 		`cd "$HOME/Repositories/Infrastructure Manager"`,
 	)
 }

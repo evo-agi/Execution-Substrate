@@ -518,16 +518,19 @@ PY
 # named by --workload-auth-checker (or REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER),
 # else the one in the checkout that holds this helper. It is never looked for
 # anywhere else. A helper staged on its own, or read from standard input, has
-# no checkout and so no default.
+# no checkout and so no default. The path is resolved here, once, to an
+# absolute path with no "..", "." or symbolic link: the check validates that
+# path and sudo runs that path, so no step of the name as given (a folder
+# another account owns, or the working folder) can change what sudo runs.
 detect_workload_auth_checker() {
-  local source="${BASH_SOURCE[0]:-}" dir
+  local source="${BASH_SOURCE[0]:-}" candidate
   if [[ -n "${WORKLOAD_AUTH_CHECKER}" ]]; then
-    printf '%s' "${WORKLOAD_AUTH_CHECKER}"
-    return 0
+    candidate="${WORKLOAD_AUTH_CHECKER}"
+  else
+    [[ -f "${source}" ]] || return 0
+    candidate="$(dirname -- "${source}")/remote_alpha_vault_workload_auth_check.sh"
   fi
-  [[ -f "${source}" ]] || return 0
-  dir="$(cd -P -- "$(dirname -- "${source}")" && pwd -P)" || return 0
-  printf '%s/remote_alpha_vault_workload_auth_check.sh' "${dir}"
+  python3 -I -c 'import os, sys; sys.stdout.write(os.path.realpath(sys.argv[1]))' "${candidate}"
 }
 
 # Print why someone other than root and this user could change the code sudo
