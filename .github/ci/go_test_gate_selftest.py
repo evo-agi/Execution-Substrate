@@ -59,7 +59,9 @@ every edit of a workflow has to change its value in this file in the same
 change, and checks some properties of the workflow that the gate's
 guarantees depend on: among them that the required check runs after every
 other job whatever happened to them, and that the shards of the matrix are
-exactly those of the shard file.
+exactly those of the shard file. The group for go.yml also checks two steps
+beside the gate: the vet for macOS, and the formatting check, whose script it
+runs with a stand-in for gofmt.
 """
 
 import contextlib
@@ -81,11 +83,11 @@ ROOT_STEP = os.path.join(HERE, "go_test_as_root.py")
 WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go.yml")
 # SHA-256 of that file as it was last reviewed. See
 # test_the_workflow_file_is_the_text_that_was_reviewed.
-WORKFLOW_SHA256 = "721e32f7fce046690ab13c091328c2e6d81c9738d4bf1bc79792b306ba1bc053"
+WORKFLOW_SHA256 = "b8f37b62a4ff8d004006795fdb1529e2dd65776b08d5248076398c04a66905e4"
 # The workflow that runs the gate on macOS, and its SHA-256 as it was last
 # reviewed. See MacOSWorkflowKeepsWhatTheGateDependsOn.
 MACOS_WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go-macos.yml")
-MACOS_WORKFLOW_SHA256 = "043cfb91d849bed47fb61f197de71f95ac05d6e1a57e1ef5b730114733750b14"
+MACOS_WORKFLOW_SHA256 = "98426fde2b294824179afe55b0221ddb46ba6da265c82339d607211edee2a6f3"
 
 PASS = "pass"
 FAIL = "fail"
@@ -1077,11 +1079,11 @@ class GateCase(unittest.TestCase):
 
     def time_limited(self, output):
         """Require every go test of the gate that runs tests to give each test
-        binary the gate's time limit of 40 minutes, not go test's default.
+        binary the gate's time limit of 60 minutes, not go test's default.
         Return how many such go tests the gate started."""
         runs = re.findall(r"(?m)^\+ (?:\S+=\S+ )*go test -json(.*)$", output)
         for rest in runs:
-            self.assertTrue(rest.startswith(" -timeout=40m -count=1 "), output)
+            self.assertTrue(rest.startswith(" -timeout=60m -count=1 "), output)
         return len(runs)
 
     def refused(self, listing, reason, packages=BASE, files=None, before_any_go_command=False):
@@ -1143,8 +1145,8 @@ class GateCase(unittest.TestCase):
 
     def package_runs(self, output, *commands):
         """Require exactly the given runs of whole packages, in that order. A
-        command is what follows "go test -json -timeout=40m -count=1 "."""
-        found = re.findall(r"(?m)^\+ go test -json -timeout=40m -count=1 ((?!-run ).*)$", output)
+        command is what follows "go test -json -timeout=60m -count=1 "."""
+        found = re.findall(r"(?m)^\+ go test -json -timeout=60m -count=1 ((?!-run ).*)$", output)
         self.assertEqual(found, list(commands), output)
         self.assertEqual(output.count("::group::Run of "), len(commands), output)
 
@@ -1254,7 +1256,7 @@ class GateCase(unittest.TestCase):
         What the gate wrote for those runs must be gone when it has ended.
         """
         runs = re.findall(
-            r"(?m)^\+ GO_TEST_GATE_SKIPPED_NAMES=(\S+) go test -json -timeout=40m -count=1 "
+            r"(?m)^\+ GO_TEST_GATE_SKIPPED_NAMES=(\S+) go test -json -timeout=60m -count=1 "
             r"-overlay (\S+) -skip \S+ (\S+)$",
             output,
         )
@@ -1697,7 +1699,7 @@ class GateSkipsExactlyTheListedSubtest(GateCase):
 
 
 class GateGivesEveryTestBinaryItsTimeLimit(GateCase):
-    # Every go test of the gate that runs tests passes -timeout=40m, so go
+    # Every go test of the gate that runs tests passes -timeout=60m, so go
     # test's default of 10 minutes does not stop a slow package. check()
     # holds every run of every case to that. This case has each kind of run
     # of the mode gate; the runs of the mode still-failing are matched with
@@ -1714,6 +1716,184 @@ class GateGivesEveryTestBinaryItsTimeLimit(GateCase):
         # The run of synth/a with its entry skipped, its observed run, and
         # the run of the package without entries.
         self.assertEqual(self.time_limited(output), 3, output)
+        # Each of those runs names the slowest tests of its package.
+        times = re.findall(r"(?m)^slowest tests of (\S+) in this run: (.*)$", output)
+        self.assertEqual(sorted(package for package, _ in times), ["synth/a", "synth/a", "synth/b"], output)
+        for package, named in times:
+            self.assertRegex(named, r"^Test\w+ \d+\.\d\d s(, Test\w+ \d+\.\d\d s)*$")
+            tests = re.findall(r"(Test\w+) \d+\.\d\d s", named)
+            expected = {"synth/a": ["TestPortable", "TestPreflight"], "synth/b": ["TestOther"]}
+            self.assertEqual(sorted(tests), expected[package], named)
+        self.assertNotIn("::warning", output)
+
+
+def run_go_test_json(events, arguments=("synth/a",), status=0):
+    """Call go_test_json of the gate, in a Python of its own, with a stand-in
+    for go first on PATH that writes the given events of "go test -json" and
+    exits with the given status. Return the exit status that go_test_json
+    returned and what the gate wrote."""
+    with tempfile.TemporaryDirectory() as directory:
+        bin_dir = os.path.join(directory, "bin")
+        os.mkdir(bin_dir)
+        events_path = os.path.join(directory, "events.json")
+        with open(events_path, "w", encoding="utf-8") as handle:
+            handle.write("".join(json.dumps(event) + "\n" for event in events))
+        go = os.path.join(bin_dir, "go")
+        with open(go, "w", encoding="utf-8") as handle:
+            handle.write('#!/bin/sh\ncat "$GATE_SELFTEST_EVENTS"\nexit %d\n' % status)
+        os.chmod(go, 0o755)
+        environment = dict(os.environ)
+        environment["PATH"] = bin_dir + os.pathsep + environment.get("PATH", "")
+        environment["GATE_SELFTEST_EVENTS"] = events_path
+        code = (
+            "import importlib.util, sys\n"
+            "spec = importlib.util.spec_from_file_location('go_test_gate', sys.argv[1])\n"
+            "gate = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(gate)\n"
+            "status, runs = gate.go_test_json(sys.argv[2:])\n"
+            "print('go_test_json returned %d' % status)\n"
+        )
+        done = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", code, GATE] + list(arguments),
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=directory,
+        )
+        if done.returncode != 0:
+            raise AssertionError(done.stderr.decode("utf-8", "replace"))
+        output = done.stdout.decode("utf-8")
+        found = re.findall(r"(?m)^go_test_json returned (\d+)$", output)
+        if len(found) != 1:
+            raise AssertionError(output)
+        return int(found[0]), output
+
+
+def verdict(package, test, action, seconds):
+    """Return the event with which go test reports a verdict."""
+    event = {"Action": action, "Package": package}
+    if test is not None:
+        event["Test"] = test
+    if seconds is not None:
+        event["Elapsed"] = seconds
+    return event
+
+
+class GateReportsWhereTheTimeWent(unittest.TestCase):
+    """After every go test that runs tests, the gate names the slowest
+    top-level tests of each package, and warns when a test binary ran for
+    more than half of its time limit, without changing the exit status."""
+
+    def test_the_slowest_top_level_tests_of_each_package_are_named(self):
+        events = [
+            # The packages are named in the order of their import paths.
+            verdict("synth/b", "TestZ", "pass", 0.0),
+            verdict("synth/b", None, "pass", 1.0),
+            # Equal times are named in the order of the names.
+            verdict("synth/a", "TestC", "fail", 3.25),
+            {"Action": "run", "Package": "synth/a", "Test": "TestB"},
+            {"Action": "run", "Package": "synth/a", "Test": "TestB/x"},
+            # A subtest is never named, however slow.
+            verdict("synth/a", "TestB/x", "pass", 9.0),
+            verdict("synth/a", "TestB", "pass", 3.25),
+            verdict("synth/a", "TestA", "pass", 0.5),
+            # An event that names no package is named with none.
+            {"Action": "pass", "Test": "TestQ", "Elapsed": 4.0},
+            verdict("synth/a", "TestD", "skip", 0.01),
+            verdict("synth/a", "TestE", "pass", 2),
+            verdict("synth/a", "TestF", "pass", 1.0),
+            # A test that reports no number of seconds is not named.
+            verdict("synth/a", "TestG", "pass", None),
+            verdict("synth/a", "TestH", "pass", True),
+            verdict("synth/a", "TestI", "pass", "7"),
+            verdict("synth/a", None, "fail", 10.0),
+            # A package without test files names nothing.
+            verdict("synth/c", None, "skip", 0.0),
+        ]
+        status, output = run_go_test_json(events, ("synth/a", "synth/b", "synth/c"), status=1)
+        self.assertEqual(status, 1, output)
+        self.assertEqual(
+            re.findall(r"(?m)^slowest tests of .*$", output),
+            [
+                "slowest tests of synth/a in this run: TestB 3.25 s, TestC 3.25 s, "
+                "TestE 2.00 s, TestF 1.00 s, TestA 0.50 s",
+                "slowest tests of synth/b in this run: TestZ 0.00 s",
+            ],
+        )
+        self.assertNotIn("::warning", output)
+
+    def test_a_test_binary_past_half_of_its_time_limit_gets_a_warning(self):
+        warning = (
+            "::warning title=Test binary near its time limit::synth/a ran for %s s, more than "
+            "half of the time limit of 60m for a test binary; review TIME_LIMIT in "
+            ".github/ci/go_test_gate.py"
+        )
+        for action, seconds, shown in (
+            ("pass", 1800, None),
+            ("pass", 1800.0, None),
+            ("pass", 1800.01, "1800"),
+            ("pass", 1801.4, "1801"),
+            ("fail", 3600.2, "3600"),
+            ("pass", None, None),
+            ("pass", True, None),
+            ("pass", "2000", None),
+        ):
+            with self.subTest(action=action, seconds=seconds):
+                events = [
+                    verdict("synth/a", "TestA", action, 1.0),
+                    verdict("synth/a", None, action, seconds),
+                ]
+                status, output = run_go_test_json(events)
+                self.assertEqual(status, 0, output)
+                warnings = re.findall(r"(?m)^::warning.*$", output)
+                self.assertEqual(warnings, [] if shown is None else [warning % shown], output)
+
+    def test_the_seconds_of_a_test_binary_are_those_of_its_verdict(self):
+        # A test binary that its time limit stopped inside its first test
+        # has no test that reported seconds, and still gets the warning. An
+        # event of the package without seconds that comes after the verdict
+        # does not take the verdict's seconds away: go test writes the
+        # verdict last, but the gate does not count on that order.
+        warning = (
+            "::warning title=Test binary near its time limit::synth/a ran for %s s, more than "
+            "half of the time limit of 60m for a test binary; review TIME_LIMIT in "
+            ".github/ci/go_test_gate.py"
+        )
+        stopped = [
+            {"Action": "run", "Package": "synth/a", "Test": "TestHang"},
+            {
+                "Action": "output",
+                "Package": "synth/a",
+                "Test": "TestHang",
+                "Output": "panic: test timed out after 1h0m0s\n",
+            },
+            verdict("synth/a", None, "fail", 3600.4),
+        ]
+        later = [
+            verdict("synth/a", "TestA", "pass", 1.0),
+            verdict("synth/a", None, "pass", 2000.0),
+            {"Action": "output", "Package": "synth/a", "Output": "after the verdict\n"},
+        ]
+        for name, events, status, shown in (
+            ("stopped", stopped, 1, "3600"),
+            ("later", later, 0, "2000"),
+        ):
+            with self.subTest(name):
+                code, output = run_go_test_json(events, status=status)
+                self.assertEqual(code, status, output)
+                self.assertEqual(
+                    re.findall(r"(?m)^::warning.*$", output), [warning % shown], output
+                )
+        self.assertNotIn("slowest tests of", run_go_test_json(stopped, status=1)[1])
+
+    def test_the_warning_comes_at_half_of_the_time_limit(self):
+        spec = importlib.util.spec_from_file_location("go_test_gate", GATE)
+        gate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate)
+        self.assertEqual(gate.TIME_LIMIT, "60m")
+        self.assertEqual(gate.TIME_LIMIT_SECONDS, 3600)
+        self.assertEqual(gate.WARN_AFTER_SECONDS, 1800)
+        self.assertEqual(gate.SLOWEST_SHOWN, 5)
 
 
 class GateShowsEveryTestItSkipped(GateCase):
@@ -3050,7 +3230,7 @@ class ListedTestsMustStillFail(GateCase):
         )
         # One go test for each entry, also for two entries of one package.
         self.assertEqual(
-            re.findall(r"(?m)^\+ go test -json -timeout=40m -count=1 -run (\S+) (\S+)$", output),
+            re.findall(r"(?m)^\+ go test -json -timeout=60m -count=1 -run (\S+) (\S+)$", output),
             [
                 ("'^TestListed$'", "synth/a"),
                 ("'^TestPreflight$/^rejects_missing_tool$'", "synth/a"),
@@ -4203,7 +4383,7 @@ class ShardsRunEveryUnitOnce(unittest.TestCase):
         # Every go test that runs tests gives each test binary the time limit.
         for output in result.output.values():
             for rest in re.findall(r"(?m)^\+ (?:\S+=\S+ )*go test -json(.*)$", output):
-                self.assertTrue(rest.startswith(" -timeout=40m -count=1 "), output)
+                self.assertTrue(rest.startswith(" -timeout=60m -count=1 "), output)
         # Together the shards ran the tests that the two modes run.
         _, gate_ran, gate_output = run_gate("gate", SHARDED, SHARDED_LIST)
         _, still_ran, still_output = run_gate("still-failing", SHARDED, SHARDED_LIST)
@@ -5407,11 +5587,14 @@ class MergedFilesCheckHoldsTheCommitToThePullRequestsFiles(unittest.TestCase):
                 self.assertIn(b"::error::merged files, event: ", done.stdout)
 
 
-def workflow_jobs(raw):
+def workflow_jobs(raw, keys_only=False):
     """Return the jobs of a workflow file: each job's id with the lines of its
     block, stripped, in file order. A job is a key indented by two spaces
     under the top-level key "jobs:", as the workflows of this repository
-    write it; the hash of the whole file holds every other spelling."""
+    write it; the hash of the whole file holds every other spelling. With
+    keys_only, a job keeps only the lines that are keys of the job itself,
+    indented by four spaces: a key of a step, or of another key of the job,
+    is indented further, so the same text at another level does not count."""
     text = raw.decode("utf-8")
     jobs = []
     inside = False
@@ -5427,7 +5610,7 @@ def workflow_jobs(raw):
         match = re.fullmatch(r"  ([A-Za-z_][\w-]*):", line)
         if match:
             jobs.append((match.group(1), []))
-        elif jobs:
+        elif jobs and (not keys_only or re.match(r"    [^ #]", line)):
             jobs[-1][1].append(line.strip())
     return jobs
 
@@ -5449,7 +5632,16 @@ def workflow_triggers(raw):
 
 
 def commands_of(lines):
-    return [line[len("run: "):] for line in lines if line.startswith("run: ")]
+    """Return the commands of the "run:" lines among the given stripped lines,
+    also of a step whose first key is run ("- run: ..."). The lines of a
+    "run: |" block are not commands of their own; that step's command is
+    "|"."""
+    return [
+        line[len(prefix):]
+        for line in lines
+        for prefix in ("run: ", "- run: ")
+        if line.startswith(prefix)
+    ]
 
 
 def shard_names(path):
@@ -5463,8 +5655,9 @@ def shard_names(path):
 
 class WorkflowChecks:
     """What both workflows that run the gate share. The classes below set
-    the workflow file, its reviewed SHA-256, its shard file and the name of
-    its required check."""
+    the workflow file, its reviewed SHA-256, its shard file, the name of its
+    required check, the shards that its job check runs, if any, and the time
+    limit of each job in minutes."""
 
     @classmethod
     def setUpClass(cls):
@@ -5534,7 +5727,7 @@ class WorkflowChecks:
         for job, lines in self.jobs:
             for line in lines:
                 with self.subTest(job=job, line=line):
-                    self.assertFalse(line.startswith("continue-on-error:"), line)
+                    self.assertFalse(line.startswith(("continue-on-error:", "- continue-on-error:")), line)
                     if job != "test":
                         self.assertFalse(line.startswith(("if:", "- if:")), line)
         self.assertEqual(
@@ -5557,28 +5750,102 @@ class WorkflowChecks:
             if job != "test":
                 self.assertNotIn("name: " + self.required, other)
 
-    def test_the_matrix_runs_exactly_the_shards_of_the_shard_file(self):
+    def test_the_jobs_run_exactly_the_shards_of_the_shard_file(self):
+        # The job check runs the shards of check_shards, in the order of the
+        # shard file, and the matrix of the job shard runs the others, each
+        # shard once.
         matrix = [line for line in self.job["shard"] if line.startswith("shard: [")]
         self.assertEqual(len(matrix), 1, self.job["shard"])
         names = matrix[0][len("shard: ["):-1].split(", ")
-        self.assertEqual(names, shard_names(self.shards))
-        self.assertIn("GATE_SHARD: ${{ matrix.shard }}", self.job["shard"])
+        in_check = [
+            line[len("GATE_SHARD: "):] for line in self.job["check"] if line.startswith("GATE_SHARD:")
+        ]
+        self.assertEqual(in_check, self.check_shards)
+        self.assertEqual(in_check + names, shard_names(self.shards))
+        self.assertEqual(
+            [line for line in self.job["shard"] if line.startswith("GATE_SHARD:")],
+            ["GATE_SHARD: ${{ matrix.shard }}"],
+        )
         self.assertIn("fail-fast: false", self.job["shard"])
 
+    def assertStep(self, lines, uses, inputs):
+        """Assert that the stripped lines of a job hold a step of the action
+        uses whose "with:" is followed directly by these inputs, in this
+        order, so an input written under another step does not count. It
+        cannot see the level of the last input or an input after these: the
+        hash of the file holds those, as it holds the action's version."""
+        step = ["with:"] + inputs
+        for start in range(1, len(lines) - len(step) + 1):
+            if lines[start - 1].startswith("uses: %s@" % uses) and lines[start:start + len(step)] == step:
+                return
+        self.fail("no step of %s with the inputs %r in a row in %r" % (uses, inputs, lines))
+
     def test_every_shard_keeps_its_record_and_the_required_check_reads_them(self):
+        def keep(name):
+            return [
+                "name: gate-record-" + name,
+                "path: ${{ runner.temp }}/gate-record/",
+                "if-no-files-found: error",
+                "retention-days: 1",
+            ]
+
         shard = self.job["shard"]
-        self.assertIn("name: gate-record-${{ matrix.shard }}", shard)
-        self.assertIn("path: ${{ runner.temp }}/gate-record/", shard)
-        self.assertIn("if-no-files-found: error", shard)
+        self.assertStep(shard, "actions/upload-artifact", keep("${{ matrix.shard }}"))
         self.assertTrue(
             commands_of(shard)[-1].endswith(' "$GATE_SHARD" "$RUNNER_TEMP/gate-record"'),
             shard,
         )
+        check = self.job["check"]
+        self.assertEqual(
+            [line for line in check if line.startswith("name: gate-record-")],
+            ["name: gate-record-" + name for name in self.check_shards],
+        )
+        for name in self.check_shards:
+            self.assertStep(check, "actions/upload-artifact", keep(name))
         test = self.job["test"]
-        self.assertIn("pattern: gate-record-*", test)
-        self.assertIn("merge-multiple: true", test)
-        self.assertIn("path: ${{ runner.temp }}/gate-records", test)
+        self.assertStep(
+            test,
+            "actions/download-artifact",
+            ["pattern: gate-record-*", "merge-multiple: true", "path: ${{ runner.temp }}/gate-records"],
+        )
         self.assertTrue(commands_of(test)[-1].endswith(' "$RUNNER_TEMP/gate-records"'), test)
+
+    def test_every_job_has_its_time_limit(self):
+        # Each job holds the limit that its comment derives from measured
+        # runs. A job that runs units of the gate needs more than the gate's
+        # TIME_LIMIT, so that a hung test binary is stopped by TIME_LIMIT,
+        # with the stacks of its goroutines, and not by the job limit.
+        # GitHub takes timeout-minutes as the limit of a job only as a key
+        # of the job itself; under a step it limits that step alone, and the
+        # job gets GitHub's default of 360 minutes. So the limit is read from
+        # the keys of the job, and no other line of the file may set one: a
+        # step's own limit is no job limit, and one below TIME_LIMIT would
+        # stop a hung test binary before the gate prints its stacks.
+        found = {
+            job: [line for line in keys if line.startswith("timeout-minutes:")]
+            for job, keys in workflow_jobs(self.raw, keys_only=True)
+        }
+        self.assertEqual(
+            found, {job: ["timeout-minutes: %d" % minutes] for job, minutes in self.limits.items()}
+        )
+        self.assertEqual(
+            [line for line in self.lines if line.startswith(("timeout-minutes:", "- timeout-minutes:"))],
+            ["timeout-minutes: %d" % minutes for minutes in self.limits.values()],
+        )
+        spec = importlib.util.spec_from_file_location("go_test_gate", GATE)
+        gate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate)
+        running = [
+            job
+            for job, lines in self.jobs
+            if any(c.startswith("python3 -I -B .github/ci/go_test_gate.py shard ") for c in commands_of(lines))
+        ]
+        self.assertEqual(running, ["check", "shard"] if self.check_shards else ["shard"])
+        for job in running:
+            with self.subTest(job=job):
+                minutes = [int(line.split(": ")[1]) for line in found[job]]
+                self.assertEqual(len(minutes), 1, found[job])
+                self.assertGreater(minutes[0] * 60, gate.TIME_LIMIT_SECONDS)
 
     def test_the_go_build_cache_is_not_restored(self):
         setups = [line for line in self.lines if "uses: actions/setup-go@" in line]
@@ -5594,6 +5861,8 @@ class WorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
     digest_name = "WORKFLOW_SHA256"
     shards = os.path.join(HERE, "gate-shards.txt")
     required = "build, vet and test"
+    check_shards = []
+    limits = {"check": 30, "shard": 120, "test": 10}
 
     def test_the_gate_commands_are_present_in_their_jobs(self):
         self.assertEqual(
@@ -5707,6 +5976,90 @@ class WorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
         self.assertIn("go build ./...", commands)
         self.assertIn("GOOS=darwin GOARCH=arm64 go vet ./...", commands)
 
+    def formatting_step_script(self):
+        """Return the script of the step "Check formatting" of the job check,
+        as the runner runs it: the lines of its "run: |" block without their
+        indentation."""
+        lines = self.raw.decode("utf-8").split("\n")
+        start = lines.index("      - name: Check formatting")
+        self.assertEqual(lines[start + 1], "        run: |")
+        script = []
+        for line in lines[start + 2:]:
+            if not line.startswith("          "):
+                break
+            script.append(line[len("          "):])
+        return "\n".join(script) + "\n"
+
+    def test_every_go_file_has_to_be_as_gofmt_writes_it(self):
+        # gofmt -l exits with status 0 when it would change a file, so the
+        # step fails when gofmt names one, and set -e fails it when gofmt
+        # exits with an error, as it does for a file that does not parse.
+        self.assertIn("- name: Check formatting", self.job["check"])
+        self.assertEqual(
+            [line for line in self.lines if "gofmt -l" in line and not line.startswith("#")],
+            ['unformatted="$(gofmt -l .)"'],
+        )
+        self.assertEqual(
+            self.formatting_step_script(),
+            "set -euo pipefail\n"
+            'unformatted="$(gofmt -l .)"\n'
+            'if [ -n "$unformatted" ]; then\n'
+            "  printf '%s\\n' \"$unformatted\"\n"
+            '  echo "gofmt would change the files above; run gofmt -w on them."\n'
+            "  exit 1\n"
+            "fi\n",
+        )
+
+    def test_the_formatting_step_fails_when_gofmt_names_a_file_or_fails(self):
+        # Runs the script of the step as the runner does (bash -e, the default
+        # shell of a step without "shell:" on Linux) with a stand-in for gofmt
+        # first on PATH, which prints what it is told to and exits with the
+        # status it is told to.
+        script = self.formatting_step_script()
+        with tempfile.TemporaryDirectory() as directory:
+            step = os.path.join(directory, "step.sh")
+            with open(step, "w", encoding="utf-8") as handle:
+                handle.write(script)
+            bin_dir = os.path.join(directory, "bin")
+            os.mkdir(bin_dir)
+            gofmt = os.path.join(bin_dir, "gofmt")
+            with open(gofmt, "w", encoding="utf-8") as handle:
+                handle.write(
+                    "#!/bin/sh\n"
+                    '[ "$*" = "-l ." ] || { echo "unexpected arguments: $*" >&2; exit 9; }\n'
+                    'printf "%s" "$GOFMT_PRINTS"\n'
+                    'exit "$GOFMT_EXITS"\n'
+                )
+            os.chmod(gofmt, 0o755)
+            for prints, exits, status, shown in (
+                ("", "0", 0, ""),
+                ("ars/index/index.go\n", "0", 1, "ars/index/index.go\n"),
+                ("a.go\nb/c.go\n", "0", 1, "a.go\nb/c.go\n"),
+                ("", "2", 2, ""),
+                ("a.go\n", "2", 2, ""),
+            ):
+                with self.subTest(prints=prints, exits=exits):
+                    environment = dict(os.environ)
+                    environment["PATH"] = bin_dir + os.pathsep + environment.get("PATH", "")
+                    environment["GOFMT_PRINTS"] = prints
+                    environment["GOFMT_EXITS"] = exits
+                    done = subprocess.run(
+                        ["bash", "-e", step],
+                        cwd=directory,
+                        env=environment,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                    )
+                    output = done.stdout.decode("utf-8")
+                    self.assertEqual(done.returncode, status, (output, done.stderr))
+                    if status == 1:
+                        self.assertEqual(
+                            output,
+                            shown + "gofmt would change the files above; run gofmt -w on them.\n",
+                        )
+                    else:
+                        self.assertEqual(output, "", done.stderr)
+
     def test_every_job_runs_on_the_same_linux_image(self):
         self.assertEqual(
             [line for line in self.lines if line.startswith("runs-on:")],
@@ -5723,19 +6076,21 @@ class MacOSWorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
     digest_name = "MACOS_WORKFLOW_SHA256"
     shards = os.path.join(HERE, "gate-shards-macos.txt")
     required = "test on macOS"
+    # The self-check runs in the job of this shard, after it, so that a run
+    # takes one macOS runner fewer.
+    check_shards = ["scripts-gate"]
+    limits = {"check": 120, "shard": 120, "test": 10}
 
     def test_the_gate_commands_are_present_in_their_jobs_for_the_named_packages(self):
-        self.assertEqual(
-            commands_of(self.job["check"])[-1:],
-            ["python3 -I -B .github/ci/go_test_gate_selftest.py"],
+        shard = (
+            'python3 -I -B .github/ci/go_test_gate.py shard "$ENVIRONMENT_ONLY_TESTS" '
+            '"$TESTED_PACKAGES" "$GATE_SHARDS" "$GATE_SHARD" "$RUNNER_TEMP/gate-record"'
         )
         self.assertEqual(
-            [c for c in commands_of(self.job["shard"]) if "go_test_gate" in c],
-            [
-                'python3 -I -B .github/ci/go_test_gate.py shard "$ENVIRONMENT_ONLY_TESTS" '
-                '"$TESTED_PACKAGES" "$GATE_SHARDS" "$GATE_SHARD" "$RUNNER_TEMP/gate-record"',
-            ],
+            [c for c in commands_of(self.job["check"]) if "go_test_gate" in c],
+            [shard, "python3 -I -B .github/ci/go_test_gate_selftest.py"],
         )
+        self.assertEqual([c for c in commands_of(self.job["shard"]) if "go_test_gate" in c], [shard])
         self.assertEqual(
             commands_of(self.job["test"]),
             [
@@ -5750,13 +6105,31 @@ class MacOSWorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
         ):
             found = [line for line in self.lines if line.startswith(name + ":")]
             self.assertEqual(found, ["%s: %s" % (name, value)] * len(found))
-        for job in ("shard", "test"):
+        for job in ("check", "shard", "test"):
             self.assertIn(
                 "ENVIRONMENT_ONLY_TESTS: .github/ci/environment-only-tests-macos.txt",
                 self.job[job],
             )
             self.assertIn("TESTED_PACKAGES: ./scripts/...", self.job[job])
             self.assertIn("GATE_SHARDS: .github/ci/gate-shards-macos.txt", self.job[job])
+
+    def test_the_job_check_keeps_the_record_of_its_shard_before_the_self_check(self):
+        # The record is kept whatever the self-check then finds. A failure
+        # of the tests of the shard stops the job before the self-check,
+        # and either failure fails the job and so the required check.
+        self.assertEqual(
+            [line[len("- name: "):] for line in self.job["check"] if line.startswith("- name: ")],
+            [
+                "Check out",
+                "Set up Go from go.mod",
+                "Show toolchain",
+                "Download modules",
+                "Verify module downloads",
+                "Test",
+                "Keep the record of this shard",
+                "Check the test gate",
+            ],
+        )
 
     def test_the_tests_run_on_macos_and_call_no_sudo(self):
         # The self-check and the shards run on macOS. The required check runs
