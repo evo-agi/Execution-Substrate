@@ -439,8 +439,9 @@ func sharesMemory(a, b reflect.Value) bool {
 func TestContentIsCopied(t *testing.T) {
 	original := goldenContent()
 	t.Run("the copies are deep and equal", func(t *testing.T) {
-		copied := Content{Trust: cloneTrust(original.Trust), Sequence: original.Sequence, Verifier: cloneVerifier(original.Verifier),
-			Policies: clonePolicies(original.Policies), Release: original.Release}
+		// cloneContent is the copy Install holds; every field of the content
+		// must come through it.
+		copied := cloneContent(original)
 		if !reflect.DeepEqual(copied, original) || sharesMemory(reflect.ValueOf(copied), reflect.ValueOf(original)) {
 			t.Fatal("a copy differs from its original or shares memory with it")
 		}
@@ -458,7 +459,7 @@ func TestContentIsCopied(t *testing.T) {
 			"policies":   func(c *Content) { c.Policies = original.Policies },
 			"entries":    func(c *Content) { c.Policies[1].Entries = original.Policies[1].Entries },
 		} {
-			shared := Content{Trust: cloneTrust(original.Trust), Sequence: original.Sequence, Verifier: cloneVerifier(original.Verifier), Policies: clonePolicies(original.Policies)}
+			shared := cloneContent(original)
 			share(&shared)
 			if !sharesMemory(reflect.ValueOf(shared), reflect.ValueOf(original)) {
 				t.Fatalf("control: shared %s were not seen", name)
