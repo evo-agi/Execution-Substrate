@@ -38,8 +38,8 @@
 // blobs stay in ARS's blob store), so a record retired by a key rotation is
 // found and checked with the key that signed it. It reads only
 // runtime_trust from egs.json, and only verification.provenance and
-// dependencies.execution_governance from es.json, in ES's own config types
-// and with ES's own checks of them, and prints no other field.
+// dependencies.execution_governance from es.json, decoded and checked by ES's
+// own config package (es/config), and prints no other field.
 //
 // Usage: revocationcarryover [-rollback] [-egs-config path] [-ars-config path]
 // [-es-config path] [-signing-key-backups dir] [-allow-lapse digest]...
@@ -60,7 +60,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -466,53 +465,50 @@ func unitState(unit string) (unitStart, error) {
 	return unitStart{activeState: activeState, started: started}, nil
 }
 
-// esConfigParts are the two parts of es.json the command uses, in ES's own
-// config types (es/config), so that each field is what it is to ES. They are
-// decoded as ES's config loader decodes them, with encoding/json, and each
-// part is checked with its own type's Validate, the check ES makes when it
-// starts, so a value ES refuses is refused here too. Only these two parts are
-// decoded, not the whole file with config.Load: a signing key backup holds
-// the es.json of an earlier ES, and in the runs before the ES upgrade and
-// after an ES rollback the host's es.json is the file of an ES other than the
-// one this command is built from. config.Load can refuse such a file for a
-// field another ES requires or no longer knows, although the two parts mean
-// the same to both. TestReadsTheESConfigPartsESDefines pins these names to
-// ES's Config.
-type esConfigParts struct {
-	Dependencies struct {
-		ExecutionGovernance esconfig.DependencyConfig `json:"execution_governance"`
-	} `json:"dependencies"`
-	Verification struct {
-		Provenance esconfig.SignerVerifierConfig `json:"provenance"`
-	} `json:"verification"`
-}
+// The two parts of es.json the command reads, by their keys from the top.
+// es/config's DecodePart decodes each into the type ES's Config gives it, with
+// the key rules ES's config loader applies to it (every key on the way to the
+// part and inside it spelled exactly as ES spells it and given once, and no
+// field inside it that the type does not have), and each is then checked with
+// its own type's Validate, the check ES makes when it starts. So a part that
+// today's ES refuses at start is refused here too. Only these parts are read,
+// not the whole file with config.Load: a signing key backup holds the es.json
+// of an earlier ES, and in the runs before the ES upgrade and after an ES
+// rollback the host's es.json is the file of an ES other than the one this
+// command is built from. config.Load can refuse such a file for a key outside
+// the two parts that another ES requires or no longer knows, although the
+// parts mean the same to both. Of a backup's es.json only the provenance key
+// is read.
+var (
+	egsSettingsPart = []string{"dependencies", "execution_governance"}
+	provenancePart  = []string{"verification", "provenance"}
+)
 
-func readESConfigParts(path string) (esConfigParts, error) {
+func readESConfig(path string) ([]byte, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return esConfigParts{}, fmt.Errorf("read ES config: %w", err)
+		return nil, fmt.Errorf("read ES config: %w", err)
 	}
-	var parts esConfigParts
-	if err := json.Unmarshal(data, &parts); err != nil {
-		return esConfigParts{}, fmt.Errorf("decode %s: %v", path, err)
-	}
-	return parts, nil
+	return data, nil
 }
 
 // loadHostESConfig reads the host's es.json once: the AGS provenance key and
-// dependencies.execution_governance, how ES reaches EGS, each checked as ES
-// checks it when it starts.
+// dependencies.execution_governance, how ES reaches EGS, each read and
+// checked as ES reads and checks it when it starts.
 func loadHostESConfig(path string) (verifier, esconfig.DependencyConfig, error) {
-	parts, err := readESConfigParts(path)
+	data, err := readESConfig(path)
 	if err != nil {
 		return verifier{}, esconfig.DependencyConfig{}, err
 	}
-	key, err := provenanceKey(path, parts)
+	key, err := provenanceKey(path, data)
 	if err != nil {
 		return verifier{}, esconfig.DependencyConfig{}, err
 	}
-	egs := parts.Dependencies.ExecutionGovernance
-	if err := egs.Validate("dependencies.execution_governance"); err != nil {
+	egs, err := esconfig.DecodePart[esconfig.DependencyConfig](data, egsSettingsPart...)
+	if err != nil {
+		return verifier{}, esconfig.DependencyConfig{}, fmt.Errorf("%s: %w", path, err)
+	}
+	if err := egs.Validate(strings.Join(egsSettingsPart, ".")); err != nil {
 		return verifier{}, esconfig.DependencyConfig{}, fmt.Errorf("%s: %w", path, err)
 	}
 	return key, egs, nil
@@ -628,28 +624,32 @@ func loadARSStorage(path string) (string, string, error) {
 }
 
 // loadProvenanceKey reads the AGS provenance key from the es.json at path, a
-// signing key backup's copy, checked as ES checks it when it starts.
+// signing key backup's copy, read and checked as ES reads and checks it when
+// it starts. The backup's other parts are not read.
 func loadProvenanceKey(path string) (verifier, error) {
-	parts, err := readESConfigParts(path)
+	data, err := readESConfig(path)
 	if err != nil {
 		return verifier{}, err
 	}
-	return provenanceKey(path, parts)
+	return provenanceKey(path, data)
 }
 
-// provenanceKey is verification.provenance of an es.json, checked with ES's
-// own check, known keys refused included, and made into a verifier as ES
-// makes one (es/admission/service.go, newEd25519Verifier).
-func provenanceKey(path string, parts esConfigParts) (verifier, error) {
-	p := parts.Verification.Provenance
-	if err := p.Validate("verification.provenance"); err != nil {
+// provenanceKey is verification.provenance of an es.json, decoded and checked
+// as ES decodes and checks it, known keys refused included, and made into a
+// verifier from the key ES makes its own from (es/config, Ed25519Key).
+func provenanceKey(path string, data []byte) (verifier, error) {
+	p, err := esconfig.DecodePart[esconfig.SignerVerifierConfig](data, provenancePart...)
+	if err != nil {
 		return verifier{}, fmt.Errorf("%s: %w", path, err)
 	}
-	key, err := hex.DecodeString(strings.TrimSpace(p.PublicKeyHex))
-	if err != nil {
-		return verifier{}, fmt.Errorf("%s: verification.provenance.public_key_hex: %v", path, err)
+	if err := p.Validate(strings.Join(provenancePart, ".")); err != nil {
+		return verifier{}, fmt.Errorf("%s: %w", path, err)
 	}
-	return verifier{keyID: strings.TrimSpace(p.KeyID), algorithm: "ed25519", publicKey: ed25519.PublicKey(key)}, nil
+	keyID, publicKey, err := p.Ed25519Key()
+	if err != nil {
+		return verifier{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return verifier{keyID: keyID, algorithm: "ed25519", publicKey: publicKey}, nil
 }
 
 func loadRegistries(indexPath string, currentKey verifier, backupsDir string) ([]registry, report, error) {

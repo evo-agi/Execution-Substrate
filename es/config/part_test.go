@@ -1,0 +1,217 @@
+package config
+
+import (
+	"crypto/ed25519"
+	"encoding/hex"
+	"encoding/json"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+// compactTestConfigJSON is validTestConfigJSON with its keys sorted and no
+// white space, so that a test can change one key or value by its text.
+func compactTestConfigJSON(t *testing.T) string {
+	t.Helper()
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(validTestConfigJSON()), &doc); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestDecodePartReadsAPartAsLoadReadsIt(t *testing.T) {
+	raw := compactTestConfigJSON(t)
+	cfg, err := Load(writeTempConfig(t, raw))
+	if err != nil {
+		t.Fatalf("control: %v", err)
+	}
+	escaped := strings.Replace(raw, `"provenance":{`, `"provenance":{`, 1)
+	for name, document := range map[string]string{"exact keys": raw, "a key spelled with an escape": escaped} {
+		t.Run(name, func(t *testing.T) {
+			provenance, err := DecodePart[SignerVerifierConfig]([]byte(document), "verification", "provenance")
+			if err != nil || provenance != cfg.Verification.Provenance {
+				t.Fatalf("provenance %+v, %v; Load read %+v", provenance, err, cfg.Verification.Provenance)
+			}
+			egs, err := DecodePart[DependencyConfig]([]byte(document), "dependencies", "execution_governance")
+			if err != nil || egs != cfg.Dependencies.ExecutionGovernance {
+				t.Fatalf("execution_governance %+v, %v; Load read %+v", egs, err, cfg.Dependencies.ExecutionGovernance)
+			}
+			verification, err := DecodePart[VerificationConfig]([]byte(document), "verification")
+			if err != nil || !reflect.DeepEqual(verification, cfg.Verification) {
+				t.Fatalf("verification %+v, %v; Load read %+v", verification, err, cfg.Verification)
+			}
+		})
+	}
+}
+
+// TestDecodePartRefusesWhatLoadRefusesInThePart: each document is the valid
+// test config with one change on the way to verification.provenance or
+// inside it. Load refuses it, and DecodePart refuses it with the same
+// message. Load's message for a value of the wrong type names the whole
+// path, DecodePart's the part's own, so for those only the refusal is
+// compared.
+func TestDecodePartRefusesWhatLoadRefusesInThePart(t *testing.T) {
+	raw := compactTestConfigJSON(t)
+	provenance := `"provenance":{"algorithm":"ed25519","key_id":"test-key","public_key_hex":"` + testVerificationPublicKeyHex + `"}`
+	if strings.Count(raw, provenance) != 1 || strings.Count(raw, `"verification":{`) != 1 {
+		t.Fatal("control: the compact test config is not as this test expects")
+	}
+	kelvin := string(rune(0x212a))
+	inProvenance := func(old, new string) string {
+		return strings.Replace(raw, provenance, strings.Replace(provenance, old, new, 1), 1)
+	}
+	for _, tc := range []struct {
+		name, document string
+		sameMessage    bool
+	}{
+		{"Verification at the top level", strings.Replace(raw, `"verification":{`, `"Verification":{`, 1), true},
+		{"verification.Provenance", strings.Replace(raw, `"provenance":{`, `"Provenance":{`, 1), true},
+		{"verificatıon, with a dotless i, is not ES's key", strings.Replace(raw, `"verification":{`, `"verificat`+"ı"+`on":{`, 1), false},
+		{"key_id with a Kelvin sign", inProvenance(`"key_id"`, `"`+kelvin+`ey_id"`), true},
+		{"PUBLIC_KEY_HEX", inProvenance(`"public_key_hex"`, `"PUBLIC_KEY_HEX"`), true},
+		{"verification twice", strings.Replace(raw, `"verification":{`, `"verification":{},"verification":{`, 1), true},
+		{"provenance twice", strings.Replace(raw, `"verification":{`, `"verification":{"provenance":{},`, 1), true},
+		{"key_id twice", inProvenance(`"key_id":`, `"key_id":"x","key_id":`), true},
+		{"an unknown field in the part", inProvenance(`"algorithm"`, `"extra":1,"algorithm"`), true},
+		{"a value of the wrong type", inProvenance(`"key_id":"test-key"`, `"key_id":5`), false},
+		{"the part not an object", strings.Replace(raw, provenance, `"provenance":[]`, 1), false},
+		{"verification not an object", strings.Replace(raw, `"verification":{`, `"verification":"x","zz":{`, 1), false},
+		{"trailing data", raw + `{}`, true},
+		{"not JSON", raw[:len(raw)-1], false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, loadErr := Load(writeTempConfig(t, tc.document))
+			if loadErr == nil {
+				t.Fatal("control: Load accepts the document")
+			}
+			part, err := DecodePart[SignerVerifierConfig]([]byte(tc.document), "verification", "provenance")
+			if err == nil {
+				// A key that is not ES's leaves the part absent: Load's
+				// refusal of it is not a key rule, and Validate refuses the
+				// empty part. Both refuse the document.
+				if validateErr := part.Validate("verification.provenance"); validateErr == nil {
+					t.Fatalf("DecodePart read %+v; Load: %v", part, loadErr)
+				}
+				return
+			}
+			if !strings.HasPrefix(err.Error(), "decode config: ") || tc.sameMessage && err.Error() != loadErr.Error() {
+				t.Fatalf("DecodePart: %v; Load: %v", err, loadErr)
+			}
+		})
+	}
+}
+
+// TestDecodePartReadsThePartOfADocumentLoadRefusesElsewhere: a document
+// written for an ES that knows other keys or requires other fields is
+// refused by Load, but its part decodes as it does in a valid document.
+func TestDecodePartReadsThePartOfADocumentLoadRefusesElsewhere(t *testing.T) {
+	raw := compactTestConfigJSON(t)
+	want, err := DecodePart[SignerVerifierConfig]([]byte(raw), "verification", "provenance")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, document := range map[string]string{
+		"an unknown top-level key":           strings.Replace(raw, `"verification":{`, `"a_key_another_es_knows":1,"verification":{`, 1),
+		"HTTP at the top level":              strings.Replace(raw, `"http":{`, `"HTTP":{`, 1),
+		"http twice":                         strings.Replace(raw, `"http":{`, `"http":{},"http":{`, 1),
+		"no http.bind_address":               strings.Replace(raw, `"bind_address":"127.0.0.1",`, ``, 1),
+		"trust_model twice":                  strings.Replace(raw, `"verification":{`, `"verification":{"trust_model":{},`, 1),
+		"Trust_Model in verification":        strings.Replace(raw, `"trust_model":{`, `"Trust_Model":{`, 1),
+		"an unknown field in trust_model":    strings.Replace(raw, `"trust_model":{`, `"trust_model":{"extra":1,`, 1),
+		"an unknown key beside provenance":   strings.Replace(raw, `"verification":{`, `"verification":{"another_signer":{},`, 1),
+		"Dependencies, off the path":         strings.Replace(raw, `"dependencies":{`, `"Dependencies":{`, 1),
+		"dependencies twice, off the path":   strings.Replace(raw, `"dependencies":{`, `"dependencies":{},"dependencies":{`, 1),
+		"a long s in a key off the path":     strings.Replace(raw, `"security":{`, `"`+string(rune(0x17f))+`ecurity":{`, 1),
+		"a sibling key that differs in case": strings.Replace(raw, `"workload_identity_binding":{`, `"Workload_Identity_Binding":{`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if document == raw {
+				t.Fatal("control: the change did not apply")
+			}
+			if _, err := Load(writeTempConfig(t, document)); err == nil {
+				t.Fatal("control: Load accepts the document")
+			}
+			part, err := DecodePart[SignerVerifierConfig]([]byte(document), "verification", "provenance")
+			if err != nil || part != want {
+				t.Fatalf("DecodePart = %+v, %v; want %+v", part, err, want)
+			}
+		})
+	}
+}
+
+func TestDecodePartAbsentAndNullParts(t *testing.T) {
+	for name, document := range map[string]string{
+		"null document":           `null`,
+		"no verification":         `{"http":{}}`,
+		"verification null":       `{"verification":null}`,
+		"no provenance":           `{"verification":{"trust_model":{}}}`,
+		"provenance null":         `{"verification":{"provenance":null}}`,
+		"an empty provenance":     `{"verification":{"provenance":{}}}`,
+		"white space around null": " \n{\"verification\":{\"provenance\": null }}\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			part, err := DecodePart[SignerVerifierConfig]([]byte(document), "verification", "provenance")
+			if err != nil || part != (SignerVerifierConfig{}) {
+				t.Fatalf("DecodePart = %+v, %v; want the zero value", part, err)
+			}
+		})
+	}
+}
+
+func TestDecodePartRefusesAPathOrTypeOutsideConfig(t *testing.T) {
+	document := []byte(compactTestConfigJSON(t))
+	for name, call := range map[string]func() error{
+		"no path": func() error { _, err := DecodePart[Config](document); return err },
+		"a key Config does not have": func() error {
+			_, err := DecodePart[SignerVerifierConfig](document, "verification", "signer")
+			return err
+		},
+		"a key spelled in another case": func() error {
+			_, err := DecodePart[SignerVerifierConfig](document, "verification", "Provenance")
+			return err
+		},
+		"a path through a value that is not an object": func() error {
+			_, err := DecodePart[string](document, "http", "port", "x")
+			return err
+		},
+		"another type than Config's": func() error {
+			_, err := DecodePart[DependencyConfig](document, "verification", "provenance")
+			return err
+		},
+		"a pointer to Config's type": func() error {
+			_, err := DecodePart[*SignerVerifierConfig](document, "verification", "provenance")
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := call(); err == nil || !strings.HasPrefix(err.Error(), "decode config: ") {
+				t.Fatalf("DecodePart: %v; want a refusal", err)
+			}
+		})
+	}
+	if _, err := DecodePart[SignerVerifierConfig](document, "verification", "Provenance"); err == nil || err.Error() != "decode config: verification.Provenance is not a part of ES's config" {
+		t.Fatalf("message: %v", err)
+	}
+	if _, err := DecodePart[DependencyConfig](document, "verification", "provenance"); err == nil || err.Error() != "decode config: verification.provenance is a config.SignerVerifierConfig in ES's config, not a config.DependencyConfig" {
+		t.Fatalf("message: %v", err)
+	}
+}
+
+func TestEd25519KeyIsTheKeyESVerifiesWith(t *testing.T) {
+	key, err := hex.DecodeString(testVerificationPublicKeyHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyID, publicKey, err := SignerVerifierConfig{Algorithm: "ed25519", KeyID: " test-key\t", PublicKeyHex: " " + testVerificationPublicKeyHex + "\n"}.Ed25519Key()
+	if err != nil || keyID != "test-key" || !publicKey.Equal(ed25519.PublicKey(key)) {
+		t.Fatalf("Ed25519Key = %q, %x, %v", keyID, []byte(publicKey), err)
+	}
+	if _, _, err := (SignerVerifierConfig{KeyID: "k", PublicKeyHex: "zz"}).Ed25519Key(); err == nil || !strings.HasPrefix(err.Error(), "decode k public key: ") {
+		t.Fatalf("not hex: %v", err)
+	}
+}
