@@ -139,22 +139,22 @@ case "$url" in
 {"status":"healthy","ready":true,"service":"execution-governance","additional_properties":{"readiness":{"signer":"initialized","trust_model":"loaded"}}}
 EOF
     ;;
-  https://192.168.1.156:8444/health)
+  https://10.0.0.10:8444/health)
     cat <<'EOF'
 {"status":"healthy","ready":true,"service":"artifact-governance","additional_properties":{"dependencies":{"artifact_registry":"healthy"}}}
 EOF
     ;;
-  https://192.168.1.156:8444/v1/artifacts:publish)
+  https://10.0.0.10:8444/v1/artifacts:publish)
     cat <<'EOF'
 {"published":true,"artifact_digest":"sha256:egs-posture-test-artifact"}
 EOF
     ;;
-  https://192.168.1.156:8445/health)
+  https://10.0.0.10:8445/health)
     cat <<'EOF'
 {"status":"healthy","ready":true,"service":"execution","additional_properties":{"dependencies":{"artifact_registry":"healthy"}}}
 EOF
     ;;
-  https://192.168.1.156:8445/v1/executions:contract)
+  https://10.0.0.10:8445/v1/executions:contract)
     cat <<'EOF'
 {"schema_version":"execution-substrate.producer-contract/v1","service":"execution","governed_execution":{"contract":"governed-execution-producer/v1","enabled":true}}
 EOF
@@ -286,7 +286,7 @@ func TestRemoteAlphaEGSHardeningPassWritesSummaryAndDropIn(t *testing.T) {
 	agsConfigPath := filepath.Join(tmpDir, "ags.json")
 	if err := os.WriteFile(agsConfigPath, []byte(`{
   "http": {
-    "bind_address": "192.168.1.156",
+    "bind_address": "10.0.0.10",
     "port": 8444
   }
 }
@@ -308,7 +308,7 @@ func TestRemoteAlphaEGSHardeningPassWritesSummaryAndDropIn(t *testing.T) {
 	esConfigPath := filepath.Join(tmpDir, "es.json")
 	if err := os.WriteFile(esConfigPath, []byte(`{
   "http": {
-    "bind_address": "192.168.1.156",
+    "bind_address": "10.0.0.10",
     "port": 8445
   }
 }
@@ -363,7 +363,7 @@ ExecStart=%s -config %s
 		"egs:x:993:",
 		[]string{
 			"egs:x:993:993::/nonexistent:/usr/sbin/nologin",
-			"ds:x:1000:1000::/home/ds:/bin/zsh",
+			"alice:x:1000:1000::/home/alice:/bin/zsh",
 		},
 		ownerships,
 	)
@@ -674,7 +674,7 @@ func TestRemoteAlphaEGSHardeningRejectsPreexistingBroadServiceAccount(t *testing
 	agsConfigPath := filepath.Join(tmpDir, "ags.json")
 	if err := os.WriteFile(agsConfigPath, []byte(`{
   "http": {
-    "bind_address": "192.168.1.156",
+    "bind_address": "10.0.0.10",
     "port": 8444
   }
 }
@@ -696,7 +696,7 @@ func TestRemoteAlphaEGSHardeningRejectsPreexistingBroadServiceAccount(t *testing
 	esConfigPath := filepath.Join(tmpDir, "es.json")
 	if err := os.WriteFile(esConfigPath, []byte(`{
   "http": {
-    "bind_address": "192.168.1.156",
+    "bind_address": "10.0.0.10",
     "port": 8445
   }
 }
@@ -751,7 +751,7 @@ ExecStart=%s -config %s
 		"egs:x:993:",
 		[]string{
 			"egs:x:993:993::/nonexistent:/usr/sbin/nologin",
-			"ds:x:1000:1000::/home/ds:/bin/zsh",
+			"alice:x:1000:1000::/home/alice:/bin/zsh",
 		},
 		ownerships,
 	)
@@ -854,7 +854,7 @@ func TestRemoteAlphaEGSHardeningRejectsPreexistingBroadServiceGroup(t *testing.T
 	agsConfigPath := filepath.Join(tmpDir, "ags.json")
 	if err := os.WriteFile(agsConfigPath, []byte(`{
   "http": {
-    "bind_address": "192.168.1.156",
+    "bind_address": "10.0.0.10",
     "port": 8444
   }
 }
@@ -876,7 +876,7 @@ func TestRemoteAlphaEGSHardeningRejectsPreexistingBroadServiceGroup(t *testing.T
 	esConfigPath := filepath.Join(tmpDir, "es.json")
 	if err := os.WriteFile(esConfigPath, []byte(`{
   "http": {
-    "bind_address": "192.168.1.156",
+    "bind_address": "10.0.0.10",
     "port": 8445
   }
 }
@@ -932,7 +932,7 @@ ExecStart=%s -config %s
 		[]string{
 			"egs:x:993:993::/nonexistent:/usr/sbin/nologin",
 			"intruder:x:994:993::/home/intruder:/bin/sh",
-			"ds:x:1000:1000::/home/ds:/bin/zsh",
+			"alice:x:1000:1000::/home/alice:/bin/zsh",
 		},
 		ownerships,
 	)

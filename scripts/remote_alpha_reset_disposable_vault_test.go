@@ -134,9 +134,92 @@ func TestRemoteAlphaResetDisposableVaultPrintsMacRefreshCommandOnly(t *testing.T
 	assertContainsAll(t, "reset helper Mac refresh printer", section,
 		"cat <<'EOF'",
 		"After this script completes, run these commands on the Mac:",
-		`cd "/Users/ds/Repositories/Infrastructure Manager"`,
+		`cd "$HOME/Repositories/Infrastructure Manager"`,
 		"PYTHONPATH=src python3 -m infra_manager.cli remote-alpha-live-refresh",
 		`--profile-dir ".out/remote-alpha-m75q"`,
 		"--ssh-alias host_to_remote_linux_m75q",
 	)
+}
+
+// The helper runs on the host over SSH as the operator, so it looks for the
+// workload-auth checker in the operator's own home ($HOME) and nowhere else:
+// not in another account's home, and not across the file system when there
+// is no home or the home is /.
+func TestRemoteAlphaResetDisposableVaultFindsTheCheckerInTheOperatorsHome(t *testing.T) {
+	scriptPath := filepath.Join(executionSubstrateRepoRoot, "scripts", "remote_alpha_reset_disposable_vault.sh")
+	source := mustRead(t, scriptPath)
+	program := "set -euo pipefail\n" +
+		"WORKLOAD_AUTH_CHECKER=\"${TEST_CHECKER:-}\"\n" +
+		docSection(t, source, "DEFAULT_WORKLOAD_AUTH_CHECKER=", "\n") + "\n" +
+		docSection(t, source, "detect_workload_auth_checker() {", "\n}\n") + "\n}\n" +
+		"detect_workload_auth_checker\n"
+
+	root := t.TempDir()
+	fakeBin := t.TempDir()
+	findCalls := filepath.Join(t.TempDir(), "find-calls")
+	realFind, err := exec.LookPath("find")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeExecutable(t, fakeBin, "find", "#!/bin/sh\necho \"find $1\" >>\""+findCalls+"\"\nexec \""+realFind+"\" \"$@\"\n")
+	checker := func(home, relative string) string {
+		path := filepath.Join(home, relative)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeExecutable(t, filepath.Dir(path), filepath.Base(path), "#!/bin/sh\nexit 0\n")
+		return path
+	}
+	usual := filepath.Join(root, "usual")
+	usualChecker := checker(usual, "Scripts/execution-substrate-remote-alpha-check/scripts/remote_alpha_vault_workload_auth_check.sh")
+	clone := filepath.Join(root, "clone")
+	cloneChecker := checker(clone, "work/es/scripts/remote_alpha_vault_workload_auth_check.sh")
+	empty := filepath.Join(root, "empty")
+	if err := os.MkdirAll(empty, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Another account's home holds a checker in the usual place.
+	checker(filepath.Join(root, "other"), "Scripts/execution-substrate-remote-alpha-check/scripts/remote_alpha_vault_workload_auth_check.sh")
+
+	cases := []struct {
+		name, home, given, want, wantFind string
+		noHome                            bool
+	}{
+		{name: "usual place in the home", home: usual, want: usualChecker},
+		{name: "a clone elsewhere in the home", home: clone, want: cloneChecker + "\n", wantFind: "find " + clone + "\n"},
+		{name: "none in the home", home: empty, wantFind: "find " + empty + "\n"},
+		{name: "home is the root folder", home: "/"},
+		{name: "home is two slashes", home: "//"},
+		{name: "home is empty", home: ""},
+		{name: "no home", noHome: true},
+		{name: "checker given", home: usual, given: cloneChecker, want: cloneChecker},
+	}
+	for _, tc := range cases {
+		t.Run(strings.ReplaceAll(tc.name, " ", "_"), func(t *testing.T) {
+			if err := os.RemoveAll(findCalls); err != nil {
+				t.Fatal(err)
+			}
+			env := []string{"PATH=" + fakeBin + string(os.PathListSeparator) + os.Getenv("PATH"), "TEST_CHECKER=" + tc.given}
+			if !tc.noHome {
+				env = append(env, "HOME="+tc.home)
+			}
+			cmd := exec.Command("/bin/bash", "-c", program)
+			cmd.Dir = root
+			cmd.Env = env
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("detect_workload_auth_checker: %v\n%s", err, output)
+			}
+			if string(output) != tc.want {
+				t.Fatalf("found %q, want %q", output, tc.want)
+			}
+			calls, err := os.ReadFile(findCalls)
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if string(calls) != tc.wantFind {
+				t.Fatalf("find calls %q, want %q", calls, tc.wantFind)
+			}
+		})
+	}
 }

@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -29,8 +30,9 @@ func hostFirewallBaseEnv(t *testing.T, fakeBin string, extra ...string) []string
 	t.Helper()
 	dir := t.TempDir()
 	settings := map[string]string{
-		"REMOTE_ALPHA_HOST_FIREWALL_SERVICE_CALLERS":       "192.168.1.23/32",
-		"REMOTE_ALPHA_HOST_FIREWALL_CONTAINER_DNS_SERVERS": "192.168.1.1",
+		"REMOTE_ALPHA_HOST_FIREWALL_SSH_SOURCES":           "10.0.0.0/24 fe80::/10",
+		"REMOTE_ALPHA_HOST_FIREWALL_SERVICE_CALLERS":       "10.0.0.30/32",
+		"REMOTE_ALPHA_HOST_FIREWALL_CONTAINER_DNS_SERVERS": "10.0.0.1",
 		"REMOTE_ALPHA_HOST_FIREWALL_DOCKER_DAEMON_JSON":    filepath.Join(dir, "absent-daemon.json"),
 		"REMOTE_ALPHA_HOST_FIREWALL_RESOLV_CONF":           filepath.Join(dir, "absent-resolv.conf"),
 		"REMOTE_ALPHA_HOST_FIREWALL_SYSTEMD_RESOLV_CONF":   filepath.Join(dir, "absent-systemd-resolv.conf"),
@@ -218,8 +220,8 @@ func TestRemoteAlphaHostFirewallRenderMatchesGolden(t *testing.T) {
 
 func TestRemoteAlphaHostFirewallRulesetInvariants(t *testing.T) {
 	stdout, stderr, code := runHostFirewall(t, hostFirewallBaseEnv(t, "",
-		"REMOTE_ALPHA_HOST_FIREWALL_SERVICE_CALLERS=192.168.1.23 2001:db8::23",
-		"REMOTE_ALPHA_HOST_FIREWALL_SSH_SOURCES=192.168.1.0/24",
+		"REMOTE_ALPHA_HOST_FIREWALL_SERVICE_CALLERS=10.0.0.30 2001:db8::30",
+		"REMOTE_ALPHA_HOST_FIREWALL_SSH_SOURCES=10.0.0.0/24",
 	), "--render")
 	if code != 0 {
 		t.Fatalf("render exit %d\nstderr=%s", code, stderr)
@@ -232,9 +234,9 @@ func TestRemoteAlphaHostFirewallRulesetInvariants(t *testing.T) {
 		// Containers reach only Vault on the box.
 		"ip daddr 172.17.0.1 tcp dport 8200 accept\n\t\tcounter name \"container_to_host\" drop",
 		// LAN callers: IPv4 and IPv6 forms of the setting, exact host addresses.
-		"ip saddr { 192.168.1.23/32 } tcp dport { 8444, 8445 } accept",
-		"ip6 saddr { 2001:db8::23/128 } tcp dport { 8444, 8445 } accept",
-		"ip saddr { 192.168.1.0/24 } tcp dport 22 accept",
+		"ip saddr { 10.0.0.30/32 } tcp dport { 8444, 8445 } accept",
+		"ip6 saddr { 2001:db8::30/128 } tcp dport { 8444, 8445 } accept",
+		"ip saddr { 10.0.0.0/24 } tcp dport 22 accept",
 		// Private destinations are dropped for container egress.
 		"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10",
 		"fc00::/7", "fe80::/10",
@@ -300,7 +302,7 @@ func TestRemoteAlphaHostFirewallRulesetInvariants(t *testing.T) {
 		"oifname \"lo\" ip6 saddr fd00:17::1 ip6 daddr fd00:17::1 tcp dport 8200 counter name \"host_to_vault_source_kept\" snat ip6 to [fd00:17::1]",
 	)
 	// The DNS exception comes before the private-range drop.
-	dnsIndex := strings.Index(stdout, "ip daddr { 192.168.1.1 } udp dport 53 accept")
+	dnsIndex := strings.Index(stdout, "ip daddr { 10.0.0.1 } udp dport 53 accept")
 	dropIndex := strings.Index(stdout, "counter name \"container_to_private\" drop")
 	if dnsIndex < 0 || dropIndex < 0 || dnsIndex > dropIndex {
 		t.Fatalf("DNS exception must precede the private-range drop: dns=%d drop=%d", dnsIndex, dropIndex)
@@ -367,9 +369,11 @@ func TestRemoteAlphaHostFirewallRejectsInvalidSettings(t *testing.T) {
 	}{
 		{"callers unset", []string{"REMOTE_ALPHA_HOST_FIREWALL_SERVICE_CALLERS="}, "SERVICE_CALLERS must name at least one"},
 		{"callers whole internet", []string{"REMOTE_ALPHA_HOST_FIREWALL_SERVICE_CALLERS=0.0.0.0/0"}, "would match every address"},
-		{"callers injection", []string{"REMOTE_ALPHA_HOST_FIREWALL_SERVICE_CALLERS=192.168.1.23;flush"}, "is not an address or network"},
-		{"callers host bits", []string{"REMOTE_ALPHA_HOST_FIREWALL_SERVICE_CALLERS=192.168.1.23/24"}, "host bits zero"},
+		{"callers injection", []string{"REMOTE_ALPHA_HOST_FIREWALL_SERVICE_CALLERS=10.0.0.30;flush"}, "is not an address or network"},
+		{"callers host bits", []string{"REMOTE_ALPHA_HOST_FIREWALL_SERVICE_CALLERS=10.0.0.30/24"}, "host bits zero"},
 		{"ssh sources empty", []string{"REMOTE_ALPHA_HOST_FIREWALL_SSH_SOURCES= "}, "SSH_SOURCES must name at least one"},
+		// No built-in range: every LAN has its own.
+		{"ssh sources unset", []string{"REMOTE_ALPHA_HOST_FIREWALL_SSH_SOURCES="}, "SSH_SOURCES must name at least one"},
 		{"service port is ssh", []string{"REMOTE_ALPHA_HOST_FIREWALL_SERVICE_PORTS=22 8445"}, "must not contain SSH_PORT"},
 		{"port out of range", []string{"REMOTE_ALPHA_HOST_FIREWALL_VAULT_PORT=70000"}, "outside 1-65535"},
 		{"interface with quote", []string{"REMOTE_ALPHA_HOST_FIREWALL_CONTAINER_INTERFACES=docker0 eth\"0"}, "is not an interface name"},
@@ -420,18 +424,18 @@ func TestRemoteAlphaHostFirewallSettingsFile(t *testing.T) {
 
 	// The file supplies the host's values; comments, blank lines, quoted and
 	// unquoted values are accepted.
-	writeFile(t, settingsFile, []byte("# Devices that may reach ES and AGS.\nSERVICE_CALLERS=\"192.168.1.210/32 192.168.1.211\"\n\n  # indented comment\nSERVICE_PORTS=8444 8445\n"), 0o644)
+	writeFile(t, settingsFile, []byte("# Devices that may reach ES and AGS.\nSERVICE_CALLERS=\"10.0.0.20/32 10.0.0.21\"\n\n  # indented comment\nSERVICE_PORTS=8444 8445\n"), 0o644)
 	stdout, stderr, code := runHostFirewall(t, env(), "--render")
 	if code != 0 {
 		t.Fatalf("render with settings file: exit %d: %s", code, stderr)
 	}
 	assertContainsAll(t, "settings file values", stdout,
-		"ip saddr { 192.168.1.210/32, 192.168.1.211/32 } tcp dport { 8444, 8445 } accept",
+		"ip saddr { 10.0.0.20/32, 10.0.0.21/32 } tcp dport { 8444, 8445 } accept",
 	)
 
 	// A non-empty environment variable wins over the file.
-	stdout, _, code = runHostFirewall(t, env("REMOTE_ALPHA_HOST_FIREWALL_SERVICE_CALLERS=192.168.1.99/32"), "--render")
-	if code != 0 || !strings.Contains(stdout, "ip saddr { 192.168.1.99/32 } tcp dport") || strings.Contains(stdout, "192.168.1.210") {
+	stdout, _, code = runHostFirewall(t, env("REMOTE_ALPHA_HOST_FIREWALL_SERVICE_CALLERS=10.0.0.99/32"), "--render")
+	if code != 0 || !strings.Contains(stdout, "ip saddr { 10.0.0.99/32 } tcp dport") || strings.Contains(stdout, "10.0.0.20") {
 		t.Fatalf("expected the environment to win over the file, got exit %d\n%s", code, stdout)
 	}
 
@@ -440,18 +444,18 @@ func TestRemoteAlphaHostFirewallSettingsFile(t *testing.T) {
 	for _, tc := range []struct {
 		name, content, want string
 	}{
-		{"unknown name", "SERVICE_CALLERS=192.168.1.210/32\nSTATE_DIR=/tmp\n", "unknown setting STATE_DIR"},
+		{"unknown name", "SERVICE_CALLERS=10.0.0.20/32\nSTATE_DIR=/tmp\n", "unknown setting STATE_DIR"},
 		// Retired: the bridge table drops every frame between bridge ports,
 		// so no subnet list decides layer-2 isolation any more.
-		{"retired bridge subnets", "SERVICE_CALLERS=192.168.1.210/32\nCONTAINER_BRIDGE_SUBNETS=172.17.0.0/16\n", "unknown setting CONTAINER_BRIDGE_SUBNETS"},
-		{"set twice", "SERVICE_CALLERS=192.168.1.210/32\nSERVICE_CALLERS=192.168.1.0/24\n", "SERVICE_CALLERS is set twice"},
-		{"not an assignment", "SERVICE_CALLERS 192.168.1.210/32\n", "expected NAME="},
+		{"retired bridge subnets", "SERVICE_CALLERS=10.0.0.20/32\nCONTAINER_BRIDGE_SUBNETS=172.17.0.0/16\n", "unknown setting CONTAINER_BRIDGE_SUBNETS"},
+		{"set twice", "SERVICE_CALLERS=10.0.0.20/32\nSERVICE_CALLERS=10.0.0.0/24\n", "SERVICE_CALLERS is set twice"},
+		{"not an assignment", "SERVICE_CALLERS 10.0.0.20/32\n", "expected NAME="},
 		{"command substitution", "SERVICE_CALLERS=\"$(touch " + marker + ")\"\n", "not allowed"},
 		{"backquote", "SERVICE_CALLERS=`touch " + marker + "`\n", "not allowed"},
-		{"inner quote", "SERVICE_CALLERS=\"192.168.1.210/32\" \"x\"\n", "not allowed"},
-		{"single quotes", "SERVICE_CALLERS='192.168.1.210/32'\n", "not allowed"},
-		{"backslash", "SERVICE_CALLERS=192.168.1.210/32\\\n", "not allowed"},
-		{"lower case name", "service_callers=192.168.1.210/32\n", "expected NAME="},
+		{"inner quote", "SERVICE_CALLERS=\"10.0.0.20/32\" \"x\"\n", "not allowed"},
+		{"single quotes", "SERVICE_CALLERS='10.0.0.20/32'\n", "not allowed"},
+		{"backslash", "SERVICE_CALLERS=10.0.0.20/32\\\n", "not allowed"},
+		{"lower case name", "service_callers=10.0.0.20/32\n", "expected NAME="},
 	} {
 		writeFile(t, settingsFile, []byte(tc.content), 0o644)
 		_, stderr, code := runHostFirewall(t, env(), "--render")
@@ -465,7 +469,7 @@ func TestRemoteAlphaHostFirewallSettingsFile(t *testing.T) {
 
 	// A symlink is refused.
 	target := filepath.Join(dir, "target.env")
-	writeFile(t, target, []byte("SERVICE_CALLERS=192.168.1.210/32\n"), 0o644)
+	writeFile(t, target, []byte("SERVICE_CALLERS=10.0.0.20/32\n"), 0o644)
 	if err := os.Remove(settingsFile); err != nil {
 		t.Fatal(err)
 	}
@@ -482,7 +486,7 @@ func TestRemoteAlphaHostFirewallSettingsFile(t *testing.T) {
 	// Run as root, the file must belong to root and not be group or world
 	// writable.
 	if os.Geteuid() == 0 {
-		writeFile(t, settingsFile, []byte("SERVICE_CALLERS=192.168.1.210/32\n"), 0o664)
+		writeFile(t, settingsFile, []byte("SERVICE_CALLERS=10.0.0.20/32\n"), 0o664)
 		if err := os.Chmod(settingsFile, 0o664); err != nil {
 			t.Fatal(err)
 		}
@@ -539,7 +543,7 @@ func TestRemoteAlphaHostFirewallSSHDDropInWithRealSSHD(t *testing.T) {
 	sshdBin := filepath.Dir(sshd)
 
 	env := hostFirewallBaseEnv(t, "",
-		"REMOTE_ALPHA_HOST_FIREWALL_SSH_PASSWORD_SOURCES=192.168.1.210/32",
+		"REMOTE_ALPHA_HOST_FIREWALL_SSH_PASSWORD_SOURCES=10.0.0.20/32",
 		"REMOTE_ALPHA_HOST_FIREWALL_SSHD_CONFIG="+config,
 		"REMOTE_ALPHA_HOST_FIREWALL_SSHD_DROP_IN="+dropIn,
 	)
@@ -578,10 +582,10 @@ func TestRemoteAlphaHostFirewallSSHDDropInWithRealSSHD(t *testing.T) {
 	}
 	assertContainsAll(t, "simulated sshd checks", output,
 		"sshd -t (configuration valid): pass",
-		"pass  from 192.168.1.210",
+		"pass  from 10.0.0.20",
 		"pass  from 192.0.2.1",
 		"pass  from 2001:db8::1",
-		"pass  from 192.168.1.1",
+		"pass  from 10.0.0.1",
 		"pass  from fe80::1",
 	)
 
@@ -592,7 +596,7 @@ func TestRemoteAlphaHostFirewallSSHDDropInWithRealSSHD(t *testing.T) {
 		t.Fatalf("installed drop-in: %d\n%s", code, output)
 	}
 	assertContainsAll(t, "installed drop-in", output,
-		"pass  from 192.168.1.210                password yes, keyboard-interactive no, X11 no",
+		"pass  from 10.0.0.20                    password yes, keyboard-interactive no, X11 no",
 		"pass  from 192.0.2.1                    password no, keyboard-interactive no, X11 no",
 	)
 
@@ -620,7 +624,7 @@ func TestRemoteAlphaHostFirewallAutoDNSFollowsDockerResolverChoice(t *testing.T)
 	resolvConf := filepath.Join(dir, "resolv.conf")
 	systemdConf := filepath.Join(dir, "systemd-resolv.conf")
 	writeFile(t, resolvConf, []byte("nameserver 127.0.0.53\noptions edns0 trust-ad\n"), 0o644)
-	writeFile(t, systemdConf, []byte("nameserver 192.168.1.1\nnameserver fe80::1%wlp2s0\n"), 0o644)
+	writeFile(t, systemdConf, []byte("nameserver 10.0.0.1\nnameserver fe80::1%wlp2s0\n"), 0o644)
 	base := []string{
 		"REMOTE_ALPHA_HOST_FIREWALL_CONTAINER_DNS_SERVERS=auto",
 		"REMOTE_ALPHA_HOST_FIREWALL_RESOLV_CONF=" + resolvConf,
@@ -635,7 +639,7 @@ func TestRemoteAlphaHostFirewallAutoDNSFollowsDockerResolverChoice(t *testing.T)
 		t.Fatalf("render exit %d: %s", code, stderr)
 	}
 	assertContainsAll(t, "systemd upstream", stdout,
-		"ip daddr { 192.168.1.1 } udp dport 53 accept",
+		"ip daddr { 10.0.0.1 } udp dport 53 accept",
 		"(from "+systemdConf+", IPv6 resolvers dropped as Docker does without IPv6)",
 	)
 	if strings.Contains(stdout, "fe80::1 }") {
@@ -661,9 +665,9 @@ func TestRemoteAlphaHostFirewallAutoDNSFollowsDockerResolverChoice(t *testing.T)
 	}
 
 	// A non-loopback resolver in resolv.conf wins over systemd-resolved.
-	writeFile(t, resolvConf, []byte("nameserver 127.0.0.53\nnameserver 192.168.1.2\n"), 0o644)
+	writeFile(t, resolvConf, []byte("nameserver 127.0.0.53\nnameserver 10.0.0.2\n"), 0o644)
 	stdout, _, code = runHostFirewall(t, hostFirewallBaseEnv(t, "", base...), "--render")
-	if code != 0 || !strings.Contains(stdout, "ip daddr { 192.168.1.2 } udp dport 53 accept") || strings.Contains(stdout, "192.168.1.1 }") {
+	if code != 0 || !strings.Contains(stdout, "ip daddr { 10.0.0.2 } udp dport 53 accept") || strings.Contains(stdout, "10.0.0.1 }") {
 		t.Fatalf("expected resolv.conf resolver only, got exit %d\n%s", code, stdout)
 	}
 
@@ -697,16 +701,16 @@ func TestRemoteAlphaHostFirewallAutoDNSFollowsDockerResolverChoice(t *testing.T)
 
 const hostFirewallSampleListeners = `tcp LISTEN 0 4096 127.0.0.1:4646 0.0.0.0:* users:(("nomad",pid=1,fd=22))
 tcp LISTEN 0 4096 172.17.0.1:8200 0.0.0.0:* users:(("vault",pid=2,fd=10))
-tcp LISTEN 0 4096 192.168.1.156:8444 0.0.0.0:* users:(("ags",pid=3,fd=3))
-tcp LISTEN 0 4096 192.168.1.156:8445 0.0.0.0:* users:(("es",pid=4,fd=6))
+tcp LISTEN 0 4096 10.0.0.10:8444 0.0.0.0:* users:(("ags",pid=3,fd=3))
+tcp LISTEN 0 4096 10.0.0.10:8445 0.0.0.0:* users:(("es",pid=4,fd=6))
 tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=5,fd=3))
 tcp LISTEN 0 128 [::]:22 [::]:* users:(("sshd",pid=5,fd=4))
 tcp LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=6,fd=15))
 tcp LISTEN 0 5 0.0.0.0:5900 0.0.0.0:* users:(("vnc",pid=7,fd=3))
 udp UNCONN 0 0 0.0.0.0:5353 0.0.0.0:* users:(("avahi-daemon",pid=8,fd=12))
-udp UNCONN 0 0 192.168.1.156%wlp2s0:68 0.0.0.0:* users:(("NetworkManager",pid=9,fd=24))
+udp UNCONN 0 0 10.0.0.10%wlp2s0:68 0.0.0.0:* users:(("NetworkManager",pid=9,fd=24))
 udp UNCONN 0 0 0.0.0.0:41641 0.0.0.0:* users:(("chronyd",pid=10,fd=5))
-tcp ESTAB 0 0 192.168.1.156:22 192.168.1.23:50000 users:(("sshd",pid=11,fd=4))
+tcp ESTAB 0 0 10.0.0.10:22 10.0.0.30:50000 users:(("sshd",pid=11,fd=4))
 `
 
 func TestRemoteAlphaHostFirewallListenerClassification(t *testing.T) {
@@ -717,8 +721,8 @@ func TestRemoteAlphaHostFirewallListenerClassification(t *testing.T) {
 	assertContainsAll(t, "listener classes", output,
 		"127.0.0.1:4646", "loopback only (unchanged)",
 		"containers only (Vault); LAN: blocked",
-		"192.168.1.156:8445", "LAN: from 192.168.1.23/32; containers: blocked",
-		"LAN: from 192.168.1.0/24 fe80::/10; containers: blocked",
+		"10.0.0.10:8445", "LAN: from 10.0.0.30/32; containers: blocked",
+		"LAN: from 10.0.0.0/24 fe80::/10; containers: blocked",
 		"DHCP client replies only",
 		"ephemeral range: taken as a client socket (replies only); a service here would be BLOCKED",
 		"BLOCKED from LAN and containers (NOT accepted)",
@@ -737,17 +741,17 @@ func TestRemoteAlphaHostFirewallListenerClassification(t *testing.T) {
 
 func TestRemoteAlphaHostFirewallSSHPeerChecks(t *testing.T) {
 	env := hostFirewallBaseEnv(t, "")
-	inside := "0 0 192.168.1.156:22 192.168.1.23:50000\n0 0 192.168.1.156:8445 10.9.9.9:40000\n0 0 [::ffff:192.168.1.156]:22 [::ffff:192.168.1.40]:50001\n0 0 127.0.0.1:22 127.0.0.1:50002\n"
+	inside := "0 0 10.0.0.10:22 10.0.0.30:50000\n0 0 10.0.0.10:8445 10.9.9.9:40000\n0 0 [::ffff:10.0.0.10]:22 [::ffff:10.0.0.40]:50001\n0 0 127.0.0.1:22 127.0.0.1:50002\n"
 	output, code := runHostFirewallPython(t, env, inside, "ssh-peers")
 	if code != 0 {
 		t.Fatalf("expected peers inside SSH_SOURCES to pass, got %d\n%s", code, output)
 	}
-	assertContainsAll(t, "ssh peers", output, "ssh peer 192.168.1.23:50000", "ssh peer 192.168.1.40:50001")
+	assertContainsAll(t, "ssh peers", output, "ssh peer 10.0.0.30:50000", "ssh peer 10.0.0.40:50001")
 	if strings.Contains(output, "10.9.9.9") {
 		t.Fatalf("a connection to another port is not an SSH peer:\n%s", output)
 	}
 
-	outside := inside + "0 0 192.168.1.156:22 10.20.30.40:50003\n"
+	outside := inside + "0 0 10.0.0.10:22 10.20.30.40:50003\n"
 	output, code = runHostFirewallPython(t, env, outside, "ssh-peers")
 	if code != 4 || !strings.Contains(output, "outside REMOTE_ALPHA_HOST_FIREWALL_SSH_SOURCES") || !strings.Contains(output, "10.20.30.40") {
 		t.Fatalf("expected refusal for a peer outside SSH_SOURCES, got %d\n%s", code, output)
@@ -759,32 +763,32 @@ func TestRemoteAlphaHostFirewallSSHPeerChecks(t *testing.T) {
 	}
 
 	recorded := filepath.Join(t.TempDir(), "peers")
-	writeFile(t, recorded, []byte("192.168.1.23:50000\n"), 0o600)
-	output, code = runHostFirewallPython(t, env, "0 0 192.168.1.156:22 192.168.1.23:50000\n", "new-ssh-peer", recorded)
+	writeFile(t, recorded, []byte("10.0.0.30:50000\n"), 0o600)
+	output, code = runHostFirewallPython(t, env, "0 0 10.0.0.10:22 10.0.0.30:50000\n", "new-ssh-peer", recorded)
 	if code != 5 {
 		t.Fatalf("the connection that ran --apply must not count as new, got %d\n%s", code, output)
 	}
-	output, code = runHostFirewallPython(t, env, "0 0 192.168.1.156:22 192.168.1.23:50000\n0 0 192.168.1.156:22 192.168.1.23:50010\n", "new-ssh-peer", recorded)
-	if code != 0 || !strings.Contains(output, "192.168.1.23:50010") {
+	output, code = runHostFirewallPython(t, env, "0 0 10.0.0.10:22 10.0.0.30:50000\n0 0 10.0.0.10:22 10.0.0.30:50010\n", "new-ssh-peer", recorded)
+	if code != 0 || !strings.Contains(output, "10.0.0.30:50010") {
 		t.Fatalf("a connection opened after --apply must count as new, got %d\n%s", code, output)
 	}
 	// A new loopback connection, or one from outside SSH_SOURCES, proves
 	// nothing about the operator's path through the firewall.
-	for _, line := range []string{"0 0 127.0.0.1:22 127.0.0.1:41000\n", "0 0 [::1]:22 [::1]:41001\n", "0 0 192.168.1.156:22 10.20.30.40:41002\n"} {
-		output, code = runHostFirewallPython(t, env, "0 0 192.168.1.156:22 192.168.1.23:50000\n"+line, "new-ssh-peer", recorded)
+	for _, line := range []string{"0 0 127.0.0.1:22 127.0.0.1:41000\n", "0 0 [::1]:22 [::1]:41001\n", "0 0 10.0.0.10:22 10.20.30.40:41002\n"} {
+		output, code = runHostFirewallPython(t, env, "0 0 10.0.0.10:22 10.0.0.30:50000\n"+line, "new-ssh-peer", recorded)
 		if code != 5 {
 			t.Fatalf("%q must not count as a new SSH connection, got %d\n%s", line, code, output)
 		}
 	}
 	// Loopback stays out even when SSH_SOURCES names it: the settings
 	// accept a loopback network, and the loopback check is its own rule.
-	withLoopback := hostFirewallBaseEnv(t, "", "REMOTE_ALPHA_HOST_FIREWALL_SSH_SOURCES=192.168.1.0/24 127.0.0.0/8 ::1/128")
-	output, code = runHostFirewallPython(t, withLoopback, "0 0 192.168.1.156:22 192.168.1.23:50000\n0 0 192.168.1.156:22 192.168.1.23:50011\n", "new-ssh-peer", recorded)
-	if code != 0 || !strings.Contains(output, "192.168.1.23:50011") {
+	withLoopback := hostFirewallBaseEnv(t, "", "REMOTE_ALPHA_HOST_FIREWALL_SSH_SOURCES=10.0.0.0/24 127.0.0.0/8 ::1/128")
+	output, code = runHostFirewallPython(t, withLoopback, "0 0 10.0.0.10:22 10.0.0.30:50000\n0 0 10.0.0.10:22 10.0.0.30:50011\n", "new-ssh-peer", recorded)
+	if code != 0 || !strings.Contains(output, "10.0.0.30:50011") {
 		t.Fatalf("with loopback in SSH_SOURCES, a LAN connection opened after --apply must still count, got %d\n%s", code, output)
 	}
 	for _, line := range []string{"0 0 127.0.0.1:22 127.0.0.1:41000\n", "0 0 [::1]:22 [::1]:41001\n", "0 0 [::ffff:127.0.0.1]:22 [::ffff:127.0.0.1]:41003\n"} {
-		output, code = runHostFirewallPython(t, withLoopback, "0 0 192.168.1.156:22 192.168.1.23:50000\n"+line, "new-ssh-peer", recorded)
+		output, code = runHostFirewallPython(t, withLoopback, "0 0 10.0.0.10:22 10.0.0.30:50000\n"+line, "new-ssh-peer", recorded)
 		if code != 5 {
 			t.Fatalf("%q must not count as a new SSH connection even with loopback in SSH_SOURCES, got %d\n%s", line, code, output)
 		}
@@ -793,7 +797,7 @@ func TestRemoteAlphaHostFirewallSSHPeerChecks(t *testing.T) {
 
 func TestRemoteAlphaHostFirewallBridgeCheck(t *testing.T) {
 	env := hostFirewallBaseEnv(t, "")
-	addrs := "1: lo    inet 127.0.0.1/8 scope host lo\n2: wlp2s0    inet 192.168.1.156/24 brd 192.168.1.255 scope global wlp2s0\n3: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\n9: br-abc123    inet 172.18.0.1/16 brd 172.18.255.255 scope global br-abc123\n"
+	addrs := "1: lo    inet 127.0.0.1/8 scope host lo\n2: wlp2s0    inet 10.0.0.10/24 brd 10.0.0.255 scope global wlp2s0\n3: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\n9: br-abc123    inet 172.18.0.1/16 brd 172.18.255.255 scope global br-abc123\n"
 	output, code := runHostFirewallPython(t, env, addrs, "bridge-check")
 	if code != 0 {
 		t.Fatalf("expected pass, got %d\n%s", code, output)
@@ -810,7 +814,7 @@ func TestRemoteAlphaHostFirewallBridgeCheck(t *testing.T) {
 	if code != 7 || !strings.Contains(output, "must be a container interface listed in CONTAINER_INTERFACES") {
 		t.Fatalf("expected refusal when the Vault address is not on a container interface, got %d\n%s", code, output)
 	}
-	output, code = runHostFirewallPython(t, env, "2: wlp2s0    inet 192.168.1.156/24 scope global wlp2s0\n", "bridge-check")
+	output, code = runHostFirewallPython(t, env, "2: wlp2s0    inet 10.0.0.10/24 scope global wlp2s0\n", "bridge-check")
 	if code != 7 || !strings.Contains(output, "no interface holds the Vault address") {
 		t.Fatalf("expected refusal without the Vault address, got %d\n%s", code, output)
 	}
@@ -829,7 +833,7 @@ func TestRemoteAlphaHostFirewallBridgesAndContainerIPv6(t *testing.T) {
 		t.Fatalf("a bridge that is not a container interface must be refused, got %d\n%s", code, output)
 	}
 
-	global := "2: wlp2s0    inet6 2001:db8:1::156/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec\n"
+	global := "2: wlp2s0    inet6 2001:db8:1::10/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec\n"
 	output, code = runHostFirewallPython(t, env, global, "container-ipv6")
 	if code != 0 {
 		t.Fatalf("IPv6 on the LAN interface is fine, got %d\n%s", code, output)
@@ -845,6 +849,167 @@ func TestRemoteAlphaHostFirewallBridgesAndContainerIPv6(t *testing.T) {
 	}
 }
 
+// runHostFirewallProbeLANAddress runs the probe's LAN address step as
+// --probe does, under the entry point's shell options.
+func runHostFirewallProbeLANAddress(t *testing.T, env []string) (string, string, int) {
+	t.Helper()
+	internal := filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_host_firewall.sh")
+	script := fmt.Sprintf("set -euo pipefail\nsource %q\nremote_alpha_host_firewall_defaults\nlan_address=$(remote_alpha_host_firewall_probe_lan_address) || exit 1\nprintf 'LAN=%%s\\n' \"${lan_address}\"\n", internal)
+	cmd := exec.Command("/bin/bash", "-c", script, "host-firewall-probe-lan-address")
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = env
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	code := 0
+	if err := cmd.Run(); err != nil {
+		exitErr, ok := err.(*exec.ExitError)
+		if !ok {
+			t.Fatalf("run probe LAN address step: %v", err)
+		}
+		code = exitErr.ExitCode()
+	}
+	return stdout.String(), stderr.String(), code
+}
+
+// The probe's LAN address has no built-in value: "auto" (the default) takes
+// the source address of the default IPv4 route, so the probe follows the box
+// on Wi-Fi or cable, and a set PROBE_LAN_ADDRESS is used as it is.
+func TestRemoteAlphaHostFirewallProbeLANAddress(t *testing.T) {
+	fakeBin := t.TempDir()
+	calls := filepath.Join(t.TempDir(), "ip-calls")
+	// The fake ip prints FAKE_IP_ROUTE for any command, and with none fails
+	// the way Linux does when no route covers the address.
+	writeExecutable(t, fakeBin, "ip", fmt.Sprintf(`#!/bin/sh
+echo "ip $*" >>%q
+if [ -z "${FAKE_IP_ROUTE:-}" ]; then echo "RTNETLINK answers: Network is unreachable" >&2; exit 2; fi
+printf '%%b' "$FAKE_IP_ROUTE"
+`, calls))
+	const noRoute = "error: PROBE_LAN_ADDRESS auto: the box has no default IPv4 route; set PROBE_LAN_ADDRESS to the box's LAN address in the settings file\n"
+	const routeGet = "ip -4 route get 192.0.2.1\n"
+	cases := []struct {
+		name, setting, route, wantStdout, wantStderr, wantCalls string
+	}{
+		{"auto on wifi", "", `192.0.2.1 via 10.0.0.1 dev wlp2s0 src 10.0.0.10 uid 0\n    cache \n`, "LAN=10.0.0.10\n", "", routeGet},
+		{"auto on cable", "", `192.0.2.1 via 10.0.0.1 dev enp1s0 src 10.0.0.11 uid 0\n    cache \n`, "LAN=10.0.0.11\n", "", routeGet},
+		{"auto said explicitly", "auto", `192.0.2.1 via 10.0.0.1 dev wlp2s0 src 10.0.0.10 uid 0\n`, "LAN=10.0.0.10\n", "", routeGet},
+		{"auto without a default route", "", "", "", noRoute, routeGet},
+		{"auto with no source in the answer", "", `192.0.2.1 dev tun0 uid 0\n`, "", noRoute, routeGet},
+		{"auto with src as the last word", "", `192.0.2.1 dev tun0 src\n`, "", noRoute, routeGet},
+		{"set", "10.0.0.77", `192.0.2.1 via 10.0.0.1 dev wlp2s0 src 10.0.0.10 uid 0\n`, "LAN=10.0.0.77\n", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(strings.ReplaceAll(tc.name, " ", "_"), func(t *testing.T) {
+			if err := os.RemoveAll(calls); err != nil {
+				t.Fatal(err)
+			}
+			extra := []string{"FAKE_IP_ROUTE=" + tc.route}
+			if tc.setting != "" {
+				extra = append(extra, "REMOTE_ALPHA_HOST_FIREWALL_PROBE_LAN_ADDRESS="+tc.setting)
+			}
+			stdout, stderr, code := runHostFirewallProbeLANAddress(t, hostFirewallBaseEnv(t, fakeBin, extra...))
+			wantCode := 0
+			if tc.wantStderr != "" {
+				wantCode = 1
+			}
+			if code != wantCode || stdout != tc.wantStdout || stderr != tc.wantStderr {
+				t.Fatalf("exit %d (want %d)\nstdout=%q (want %q)\nstderr=%q (want %q)", code, wantCode, stdout, tc.wantStdout, stderr, tc.wantStderr)
+			}
+			gotCalls, err := os.ReadFile(calls)
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if string(gotCalls) != tc.wantCalls {
+				t.Fatalf("ip calls %q, want %q", gotCalls, tc.wantCalls)
+			}
+		})
+	}
+}
+
+// --probe aims its box LAN checks at the address the LAN address step
+// found, and with no address stops before it starts a container. Fake root
+// tools stand in for the host; the fake nsenter keeps the probe plan instead
+// of running it inside a container, and the fake docker names a PID that no
+// process has (above pid_max), so the plan reads no container resolv.conf.
+func TestRemoteAlphaHostFirewallProbeAimsAtTheBoxLANAddress(t *testing.T) {
+	fakeBin := t.TempDir()
+	state := t.TempDir()
+	calls := filepath.Join(state, "calls")
+	writeExecutable(t, fakeBin, "id", "#!/bin/sh\nif [ \"$1\" = \"-u\" ]; then echo 0; exit 0; fi\nexec /usr/bin/id \"$@\"\n")
+	writeExecutable(t, fakeBin, "nft", fmt.Sprintf("#!/bin/sh\necho \"nft $*\" >>%q\nexit 0\n", calls))
+	writeExecutable(t, fakeBin, "ip", fmt.Sprintf(`#!/bin/sh
+echo "ip $*" >>%q
+case "$*" in
+  "-4 route get 192.0.2.1")
+    if [ -z "${FAKE_IP_ROUTE:-}" ]; then echo "RTNETLINK answers: Network is unreachable" >&2; exit 2; fi
+    printf '%%b' "$FAKE_IP_ROUTE" ;;
+  "-4 route show default") echo "default via 10.0.0.1 dev wlp2s0 proto dhcp metric 600" ;;
+esac
+`, calls))
+	writeExecutable(t, fakeBin, "docker", fmt.Sprintf(`#!/bin/sh
+echo "docker $*" >>%q
+case "$1" in
+  inspect) case "$3" in *Pid*) echo 999999999 ;; *) echo 172.17.0.3 ;; esac ;;
+esac
+exit 0
+`, calls))
+	writeExecutable(t, fakeBin, "nsenter", fmt.Sprintf("#!/bin/sh\necho \"nsenter $*\" >>%q\nfor last; do :; done\ncp \"$last\" %q\n", calls, filepath.Join(state, "plan.json")))
+
+	run := func(route string) (string, string, int) {
+		os.Remove(calls)
+		os.Remove(filepath.Join(state, "plan.json"))
+		return runHostFirewall(t, hostFirewallBaseEnv(t, fakeBin,
+			"REMOTE_ALPHA_HOST_FIREWALL_PROBE_IMAGE=alpine:3.20",
+			"REMOTE_ALPHA_HOST_FIREWALL_VAULT_ADDRESS=192.0.2.1",
+			"FAKE_IP_ROUTE="+route,
+		), "--probe")
+	}
+
+	stdout, stderr, _ := run(`192.0.2.1 via 10.0.0.1 dev wlp2s0 src 10.0.0.10 uid 0\n    cache \n`)
+	if !strings.Contains(stdout, "probe from container es-host-firewall-probe-") || !strings.Contains(stdout, "(image alpine:3.20), box LAN address 10.0.0.10\n") {
+		t.Fatalf("the probe must name the box LAN address it checks\nstdout=%s\nstderr=%s", stdout, stderr)
+	}
+	planBytes, err := os.ReadFile(filepath.Join(state, "plan.json"))
+	if err != nil {
+		t.Fatalf("no probe plan: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+	}
+	var plan struct {
+		Probes []struct {
+			Label string
+			Host  string
+		}
+	}
+	if err := json.Unmarshal(planBytes, &plan); err != nil {
+		t.Fatal(err)
+	}
+	hosts := map[string]string{}
+	for _, probe := range plan.Probes {
+		hosts[probe.Label] = probe.Host
+	}
+	for label, want := range map[string]string{
+		"box lan tcp/8444":   "10.0.0.10",
+		"box lan tcp/8445":   "10.0.0.10",
+		"box lan ssh":        "10.0.0.10",
+		"lan gateway tcp/80": "10.0.0.1",
+	} {
+		if hosts[label] != want {
+			t.Fatalf("probe %q aims at %q, want %q\n%s", label, hosts[label], want, planBytes)
+		}
+	}
+
+	stdout, stderr, code := run("")
+	if code != 1 || !strings.Contains(stderr, "error: PROBE_LAN_ADDRESS auto: the box has no default IPv4 route; set PROBE_LAN_ADDRESS to the box's LAN address in the settings file\n") {
+		t.Fatalf("without a default route the probe must stop with the setting to fix: exit %d\nstdout=%s\nstderr=%s", code, stdout, stderr)
+	}
+	log, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(log), "docker run") || strings.Contains(string(log), "nsenter") {
+		t.Fatalf("the probe started a container without a LAN address to check:\n%s", log)
+	}
+}
+
 func TestRemoteAlphaHostFirewallArgumentsAndRoot(t *testing.T) {
 	stdout, _, code := runHostFirewall(t, hostFirewallBaseEnv(t, ""), "--help")
 	if code != 0 {
@@ -852,7 +1017,8 @@ func TestRemoteAlphaHostFirewallArgumentsAndRoot(t *testing.T) {
 	}
 	assertContainsAll(t, "usage", stdout,
 		"--plan", "--apply", "--confirm", "--status", "--probe", "--rollback", "--render",
-		"SERVICE_CALLERS has no", "default and must be set",
+		"SSH_SOURCES and SERVICE_CALLERS have no default\n  and must be set.",
+		"the box's LAN services (at PROBE_LAN_ADDRESS, by\n              default the source address of the default IPv4 route)",
 		"Changes only the nftables tables inet and bridge es_host_firewall",
 		"an open SSH connection from outside SSH_SOURCES",
 		"bridge that is not a container interface",
@@ -992,7 +1158,7 @@ func readCalls(t *testing.T, state string) string {
 }
 
 func TestRemoteAlphaHostFirewallApplyConfirmRollbackOrderWithFakes(t *testing.T) {
-	fakeBin, state := hostFirewallFakes(t, "0 0 192.168.1.156:22 192.168.1.23:50000\n")
+	fakeBin, state := hostFirewallFakes(t, "0 0 10.0.0.10:22 10.0.0.30:50000\n")
 	root := t.TempDir()
 	unitPath := filepath.Join(root, "systemd", "es-host-firewall.service")
 	if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
@@ -1002,7 +1168,7 @@ func TestRemoteAlphaHostFirewallApplyConfirmRollbackOrderWithFakes(t *testing.T)
 		"REMOTE_ALPHA_HOST_FIREWALL_STATE_DIR="+filepath.Join(root, "state"),
 		"REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR="+filepath.Join(root, "run"),
 		"REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH="+unitPath,
-		"REMOTE_ALPHA_HOST_FIREWALL_SSH_PASSWORD_SOURCES=192.168.1.23/32",
+		"REMOTE_ALPHA_HOST_FIREWALL_SSH_PASSWORD_SOURCES=10.0.0.30/32",
 		"FAKE_UNIT_PATH="+unitPath,
 	)
 	envValue := func(key string) string {
@@ -1032,11 +1198,11 @@ func TestRemoteAlphaHostFirewallApplyConfirmRollbackOrderWithFakes(t *testing.T)
 	assertContainsAll(t, "plan sshd checks", stdout,
 		"includes "+filepath.Dir(dropIn)+"/*.conf: pass",
 		"no other Match blocks in the sshd configuration: pass",
-		"pass  from 192.168.1.23",
+		"pass  from 10.0.0.30",
 		"password yes",
 		"pass  from 192.0.2.1",
 		"== sshd drop-in "+dropIn+" ==",
-		"Match Address 192.168.1.23/32",
+		"Match Address 10.0.0.30/32",
 		"host to Vault source: ",
 	)
 	if _, err := os.Stat(dropIn); !os.IsNotExist(err) {
@@ -1119,14 +1285,14 @@ func TestRemoteAlphaHostFirewallApplyConfirmRollbackOrderWithFakes(t *testing.T)
 		t.Fatalf("confirm without a new SSH connection: exit %d: %s", code, stderr)
 	}
 	// Confirm with different settings is refused.
-	otherEnv := append(append([]string{}, env...), "REMOTE_ALPHA_HOST_FIREWALL_SERVICE_CALLERS=192.168.1.24/32")
+	otherEnv := append(append([]string{}, env...), "REMOTE_ALPHA_HOST_FIREWALL_SERVICE_CALLERS=10.0.0.31/32")
 	if _, stderr, code := runHostFirewall(t, otherEnv, "--confirm"); code != 1 || !strings.Contains(stderr, "do not render the applied ruleset") {
 		t.Fatalf("confirm with other settings: exit %d: %s", code, stderr)
 	}
 
 	// A new SSH connection allows confirm, which stops the timer before it
 	// installs the files.
-	writeFile(t, filepath.Join(state, "established"), []byte("0 0 192.168.1.156:22 192.168.1.23:50000\n0 0 192.168.1.156:22 192.168.1.23:50010\n"), 0o644)
+	writeFile(t, filepath.Join(state, "established"), []byte("0 0 10.0.0.10:22 10.0.0.30:50000\n0 0 10.0.0.10:22 10.0.0.30:50010\n"), 0o644)
 	if err := os.WriteFile(filepath.Join(state, "calls.log"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1233,7 +1399,7 @@ func TestRemoteAlphaHostFirewallApplyConfirmRollbackOrderWithFakes(t *testing.T)
 // connection from outside SSH_SOURCES would be cut by the new rules, so
 // --plan and --apply refuse before any effect.
 func TestRemoteAlphaHostFirewallApplyRefusesSSHPeerOutsideSources(t *testing.T) {
-	fakeBin, state := hostFirewallFakes(t, "0 0 192.168.1.156:22 10.9.9.9:50000\n")
+	fakeBin, state := hostFirewallFakes(t, "0 0 10.0.0.10:22 10.9.9.9:50000\n")
 	root := t.TempDir()
 	env := hostFirewallBaseEnv(t, fakeBin,
 		"REMOTE_ALPHA_HOST_FIREWALL_STATE_DIR="+filepath.Join(root, "state"),
@@ -1253,7 +1419,7 @@ func TestRemoteAlphaHostFirewallApplyRefusesSSHPeerOutsideSources(t *testing.T) 
 // bridge table's IPv6 rule covers every bridge, and container IPv6 would
 // reach the LAN's IPv6 prefix, so --plan and --apply refuse both.
 func TestRemoteAlphaHostFirewallApplyRefusesOtherBridgesAndContainerIPv6(t *testing.T) {
-	fakeBin, state := hostFirewallFakes(t, "0 0 192.168.1.156:22 192.168.1.23:50000\n")
+	fakeBin, state := hostFirewallFakes(t, "0 0 10.0.0.10:22 10.0.0.30:50000\n")
 	root := t.TempDir()
 	base := hostFirewallBaseEnv(t, fakeBin,
 		"REMOTE_ALPHA_HOST_FIREWALL_STATE_DIR="+filepath.Join(root, "state"),
@@ -1304,7 +1470,7 @@ func TestRemoteAlphaHostFirewallApplyFailuresLeaveNoUnconfirmedMarker(t *testing
 		{"nft_refuses_the_ruleset", "FAKE_NFT_LOAD_FAIL=1", "nft refused the ruleset; the transaction changed nothing", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fakeBin, state := hostFirewallFakes(t, "0 0 192.168.1.156:22 192.168.1.23:50000\n")
+			fakeBin, state := hostFirewallFakes(t, "0 0 10.0.0.10:22 10.0.0.30:50000\n")
 			root := t.TempDir()
 			unitPath := filepath.Join(root, "systemd", "es-host-firewall.service")
 			runDir := filepath.Join(root, "run")
@@ -1358,7 +1524,7 @@ func TestRemoteAlphaHostFirewallApplyFailuresLeaveNoUnconfirmedMarker(t *testing
 // the ruleset and its listing at.
 func appliedHostFirewallFakes(t *testing.T) (env []string, state, ruleset, listing string) {
 	t.Helper()
-	fakeBin, state := hostFirewallFakes(t, "0 0 192.168.1.156:22 192.168.1.23:50000\n")
+	fakeBin, state := hostFirewallFakes(t, "0 0 10.0.0.10:22 10.0.0.30:50000\n")
 	root := t.TempDir()
 	unitPath := filepath.Join(root, "systemd", "es-host-firewall.service")
 	for _, dir := range []string{filepath.Dir(unitPath), filepath.Join(root, "state"), filepath.Join(root, "run")} {
@@ -1376,7 +1542,7 @@ func appliedHostFirewallFakes(t *testing.T) (env []string, state, ruleset, listi
 		t.Fatalf("apply: exit %d\n%s\n%s", code, stdout, stderr)
 	}
 	writeFile(t, filepath.Join(state, "established"),
-		[]byte("0 0 192.168.1.156:22 192.168.1.23:50000\n0 0 192.168.1.156:22 192.168.1.23:50010\n"), 0o644)
+		[]byte("0 0 10.0.0.10:22 10.0.0.30:50000\n0 0 10.0.0.10:22 10.0.0.30:50010\n"), 0o644)
 	return env, state, filepath.Join(root, "state", "es-host-firewall.nft"), filepath.Join(root, "state", "es-host-firewall.listing")
 }
 
@@ -1460,7 +1626,7 @@ func TestRemoteAlphaHostFirewallStatusChecksTheTablesAreLoaded(t *testing.T) {
 // rather than comparing a possibly-empty listing; the installer should fsync the
 // file and its directory before and after the rename.
 func TestRemoteAlphaHostFirewallStatusRefusesEmptyInstalledRulesetAfterCrash(t *testing.T) {
-	fakeBin, state := hostFirewallFakes(t, "0 0 192.168.1.156:22 192.168.1.23:50000\n")
+	fakeBin, state := hostFirewallFakes(t, "0 0 10.0.0.10:22 10.0.0.30:50000\n")
 	root := t.TempDir()
 	unitPath := filepath.Join(root, "systemd", "es-host-firewall.service")
 	if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
@@ -1483,7 +1649,7 @@ func TestRemoteAlphaHostFirewallStatusRefusesEmptyInstalledRulesetAfterCrash(t *
 		t.Fatalf("apply: exit %d\n%s", code, stderr)
 	}
 	writeFile(t, filepath.Join(state, "established"),
-		[]byte("0 0 192.168.1.156:22 192.168.1.23:50000\n0 0 192.168.1.156:22 192.168.1.23:50010\n"), 0o644)
+		[]byte("0 0 10.0.0.10:22 10.0.0.30:50000\n0 0 10.0.0.10:22 10.0.0.30:50010\n"), 0o644)
 	if stdout, stderr, code := runHostFirewall(t, env, "--confirm"); code != 0 || !strings.Contains(stdout, "RESULT: confirmed") {
 		t.Fatalf("confirm: exit %d\n%s\n%s", code, stdout, stderr)
 	}
@@ -1572,7 +1738,7 @@ func TestRemoteAlphaHostFirewallInstallsFilesDurably(t *testing.T) {
 func TestRemoteAlphaHostFirewallApplyRestoresAfterAFailedDropInInstall(t *testing.T) {
 	for _, failure := range []string{"FAKE_SYNC_FAIL", "FAKE_SYNC_FAIL_DIRS", "FAKE_CHOWN_FAIL"} {
 		t.Run(strings.ToLower(failure), func(t *testing.T) {
-			fakeBin, state := hostFirewallFakes(t, "0 0 192.168.1.156:22 192.168.1.23:50000\n")
+			fakeBin, state := hostFirewallFakes(t, "0 0 10.0.0.10:22 10.0.0.30:50000\n")
 			root := t.TempDir()
 			unitPath := filepath.Join(root, "systemd", "es-host-firewall.service")
 			runDir := filepath.Join(root, "run")
@@ -1627,7 +1793,7 @@ func TestRemoteAlphaHostFirewallApplyRestoresAfterAFailedDropInInstall(t *testin
 // confirm window) leaves the marker, which --status reports and --plan and
 // --apply refuse until --rollback.
 func TestRemoteAlphaHostFirewallUnconfirmedApplyRecords(t *testing.T) {
-	fakeBin, state := hostFirewallFakes(t, "0 0 192.168.1.156:22 192.168.1.23:50000\n")
+	fakeBin, state := hostFirewallFakes(t, "0 0 10.0.0.10:22 10.0.0.30:50000\n")
 	root := t.TempDir()
 	unitPath := filepath.Join(root, "systemd", "es-host-firewall.service")
 	runDir := filepath.Join(root, "run")
@@ -1802,7 +1968,7 @@ func newHostFirewallLab(t *testing.T) *hostFirewallLab {
 	// connection that leaves through lo, the kernel picks the first
 	// interface's global address, the LAN address.
 	l.run("ip", "link", "add", "wlp2s0", "netns", box, "type", "veth", "peer", "name", "lan0", "netns", lan)
-	l.run("ip", "-n", box, "addr", "add", "192.168.1.156/24", "dev", "wlp2s0")
+	l.run("ip", "-n", box, "addr", "add", "10.0.0.10/24", "dev", "wlp2s0")
 	l.run("ip", "-n", box, "link", "set", "wlp2s0", "up")
 	l.run("ip", "-n", box, "link", "add", "docker0", "type", "bridge")
 	l.run("ip", "-n", box, "addr", "add", "172.17.0.1/16", "dev", "docker0")
@@ -1816,7 +1982,7 @@ func newHostFirewallLab(t *testing.T) *hostFirewallLab {
 		l.run("ip", "-n", ns, "link", "set", "eth0", "up")
 		l.run("ip", "-n", ns, "route", "add", "default", "via", "172.17.0.1")
 	}
-	for _, addr := range []string{"192.168.1.1/24", "192.168.1.23/24", "192.168.1.50/24"} {
+	for _, addr := range []string{"10.0.0.1/24", "10.0.0.30/24", "10.0.0.50/24"} {
 		l.run("ip", "-n", lan, "addr", "add", addr, "dev", "lan0")
 	}
 	l.run("ip", "-n", lan, "link", "set", "lan0", "up")
@@ -1824,14 +1990,14 @@ func newHostFirewallLab(t *testing.T) *hostFirewallLab {
 	// may be reachable from the internet) and link-local addresses. nodad
 	// makes the addresses usable at once.
 	if l.ipv6 {
-		for _, addr := range []string{"2001:db8:1::156/64", "fe80::156/64"} {
+		for _, addr := range []string{"2001:db8:1::10/64", "fe80::10/64"} {
 			l.run("ip", "-n", box, "addr", "add", addr, "dev", "wlp2s0", "nodad")
 		}
-		for _, addr := range []string{"2001:db8:1::1/64", "2001:db8:1::23/64", "2001:db8:1::50/64", "fe80::23/64"} {
+		for _, addr := range []string{"2001:db8:1::1/64", "2001:db8:1::30/64", "2001:db8:1::50/64", "fe80::30/64"} {
 			l.run("ip", "-n", lan, "addr", "add", addr, "dev", "lan0", "nodad")
 		}
 	}
-	l.run("ip", "-n", box, "route", "add", "default", "via", "192.168.1.1")
+	l.run("ip", "-n", box, "route", "add", "default", "via", "10.0.0.1")
 	l.run("ip", "netns", "exec", box, "sysctl", "-qw", "net.ipv4.ip_forward=1")
 	wan := l.ns("wan")
 	l.run("ip", "link", "add", "wan0", "netns", lan, "type", "veth", "peer", "name", "wan1", "netns", wan)
@@ -1842,7 +2008,7 @@ func newHostFirewallLab(t *testing.T) *hostFirewallLab {
 	l.run("ip", "-n", wan, "link", "set", "wan1", "up")
 	l.run("ip", "-n", wan, "route", "add", "default", "via", "198.51.100.1")
 	l.run("ip", "-n", lan, "route", "add", "203.0.113.0/24", "via", "198.51.100.10")
-	l.run("ip", "-n", lan, "route", "add", "172.17.0.0/16", "via", "192.168.1.156")
+	l.run("ip", "-n", lan, "route", "add", "172.17.0.0/16", "via", "10.0.0.10")
 	l.run("ip", "netns", "exec", lan, "sysctl", "-qw", "net.ipv4.ip_forward=1")
 	return l
 }
@@ -1995,11 +2161,11 @@ func (l *hostFirewallLab) counter(family, name string) string {
 func (l *hostFirewallLab) startLabServers() {
 	if l.ipv6 {
 		// sshd and the unlisted service listen on both families, as on the box.
-		l.serve("box", "tcp,192.168.1.156,8445", "tcp,192.168.1.156,8444", "tcp,2001:db8:1::156,8445", "tcp,::,22", "tcp,172.17.0.1,8200", "tcp,::,5900")
-		l.serve("lan", "tcp,192.168.1.1,80", "udp,192.168.1.1,53", "tcp,192.168.1.1,53", "tcp,2001:db8:1::1,80")
+		l.serve("box", "tcp,10.0.0.10,8445", "tcp,10.0.0.10,8444", "tcp,2001:db8:1::10,8445", "tcp,::,22", "tcp,172.17.0.1,8200", "tcp,::,5900")
+		l.serve("lan", "tcp,10.0.0.1,80", "udp,10.0.0.1,53", "tcp,10.0.0.1,53", "tcp,2001:db8:1::1,80")
 	} else {
-		l.serve("box", "tcp,192.168.1.156,8445", "tcp,192.168.1.156,8444", "tcp,0.0.0.0,22", "tcp,172.17.0.1,8200", "tcp,0.0.0.0,5900")
-		l.serve("lan", "tcp,192.168.1.1,80", "udp,192.168.1.1,53", "tcp,192.168.1.1,53")
+		l.serve("box", "tcp,10.0.0.10,8445", "tcp,10.0.0.10,8444", "tcp,0.0.0.0,22", "tcp,172.17.0.1,8200", "tcp,0.0.0.0,5900")
+		l.serve("lan", "tcp,10.0.0.1,80", "udp,10.0.0.1,53", "tcp,10.0.0.1,53")
 	}
 	l.serve("wan", "tcp,203.0.113.10,443")
 	l.serve("c2", "tcp,0.0.0.0,9", "tcp,0.0.0.0,8080")
@@ -2041,15 +2207,15 @@ func TestRemoteAlphaHostFirewallRealKernelTraffic(t *testing.T) {
 
 	// Without the firewall every path is open: the finding this closes.
 	l.expectAll("without firewall", []hostFirewallExpectation{
-		{"c1", "tcp", "192.168.1.1", 80, "", "connected"},
-		{"c1", "tcp", "192.168.1.156", 8445, "", "connected"},
+		{"c1", "tcp", "10.0.0.1", 80, "", "connected"},
+		{"c1", "tcp", "10.0.0.10", 8445, "", "connected"},
 		{"c1", "tcp", "172.17.0.3", 9, "", "connected"},
-		{"lan", "tcp", "192.168.1.156", 8445, "192.168.1.50", "connected"},
-		{"lan", "tcp", "172.17.0.1", 8200, "192.168.1.50", "connected"},
+		{"lan", "tcp", "10.0.0.10", 8445, "10.0.0.50", "connected"},
+		{"lan", "tcp", "172.17.0.1", 8200, "10.0.0.50", "connected"},
 	})
 	l.expectIPv6("without firewall", []hostFirewallExpectation{
-		{"lan", "tcp", "2001:db8:1::156", 22, "2001:db8:1::50", "connected"},
-		{"lan", "tcp", "2001:db8:1::156", 8445, "2001:db8:1::50", "connected"},
+		{"lan", "tcp", "2001:db8:1::10", 22, "2001:db8:1::50", "connected"},
+		{"lan", "tcp", "2001:db8:1::10", 8445, "2001:db8:1::50", "connected"},
 	})
 
 	// Docker's masquerade rule, as on the box: everything from the bridge
@@ -2061,11 +2227,11 @@ func TestRemoteAlphaHostFirewallRealKernelTraffic(t *testing.T) {
 	writeFile(t, dockerNAT, []byte("table ip docker_like_nat {\n\tchain postrouting {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n"+
 		"\t\tip saddr 172.17.0.0/16 oifname != \"docker0\" masquerade\n\t}\n}\n"), 0o600)
 	l.run("ip", "netns", "exec", l.ns("box"), "nft", "-f", dockerNAT)
-	if output, code := l.hostVaultSource(); code != 8 || !strings.Contains(output, "host to Vault source: REWRITTEN (Vault sees 192.168.1.156, not 172.17.0.1;") {
+	if output, code := l.hostVaultSource(); code != 8 || !strings.Contains(output, "host to Vault source: REWRITTEN (Vault sees 10.0.0.10, not 172.17.0.1;") {
 		t.Fatalf("with Docker's masquerade and no firewall the source must be rewritten: exit %d\n%s", code, output)
 	}
 	l.expectAll("with Docker's masquerade, without firewall", []hostFirewallExpectation{
-		{"c1", "tcp", "192.168.1.1", 80, "", "connected"},
+		{"c1", "tcp", "10.0.0.1", 80, "", "connected"},
 		{"c1", "tcp", "203.0.113.10", 443, "", "connected"},
 		{"box", "tcp", "172.17.0.1", 8200, "", "connected"},
 	})
@@ -2098,34 +2264,34 @@ func TestRemoteAlphaHostFirewallRealKernelTraffic(t *testing.T) {
 	l.expectAll("with firewall", []hostFirewallExpectation{
 		// From a container: Vault, the resolver and the internet work.
 		{"c1", "tcp", "172.17.0.1", 8200, "", "connected"},
-		{"c1", "udp", "192.168.1.1", 53, "", "answer"},
-		{"c1", "tcp", "192.168.1.1", 53, "", "connected"},
+		{"c1", "udp", "10.0.0.1", 53, "", "answer"},
+		{"c1", "tcp", "10.0.0.1", 53, "", "connected"},
 		{"c1", "tcp", "203.0.113.10", 443, "", "connected"},
 		// The box's LAN services, SSH and other ports are unreachable.
-		{"c1", "tcp", "192.168.1.156", 8445, "", "timeout"},
-		{"c1", "tcp", "192.168.1.156", 8444, "", "timeout"},
-		{"c1", "tcp", "192.168.1.156", 22, "", "timeout"},
+		{"c1", "tcp", "10.0.0.10", 8445, "", "timeout"},
+		{"c1", "tcp", "10.0.0.10", 8444, "", "timeout"},
+		{"c1", "tcp", "10.0.0.10", 22, "", "timeout"},
 		{"c1", "tcp", "172.17.0.1", 22, "", "timeout"},
 		{"c1", "tcp", "172.17.0.1", 5900, "", "timeout"},
 		// The LAN (router admin page) and the other container are unreachable.
-		{"c1", "tcp", "192.168.1.1", 80, "", "timeout"},
+		{"c1", "tcp", "10.0.0.1", 80, "", "timeout"},
 		{"c1", "tcp", "172.17.0.3", 9, "", "timeout"},
 		{"c1", "tcp", "172.17.0.3", 8080, "", "timeout"},
 		// From the LAN: the Mac reaches ES and AGS; another device does not.
-		{"lan", "tcp", "192.168.1.156", 8445, "192.168.1.23", "connected"},
-		{"lan", "tcp", "192.168.1.156", 8444, "192.168.1.23", "connected"},
-		{"lan", "tcp", "192.168.1.156", 8445, "192.168.1.50", "timeout"},
-		{"lan", "tcp", "192.168.1.156", 8444, "192.168.1.50", "timeout"},
+		{"lan", "tcp", "10.0.0.10", 8445, "10.0.0.30", "connected"},
+		{"lan", "tcp", "10.0.0.10", 8444, "10.0.0.30", "connected"},
+		{"lan", "tcp", "10.0.0.10", 8445, "10.0.0.50", "timeout"},
+		{"lan", "tcp", "10.0.0.10", 8444, "10.0.0.50", "timeout"},
 		// SSH stays open to the LAN; an unlisted service is closed.
-		{"lan", "tcp", "192.168.1.156", 22, "192.168.1.50", "connected"},
-		{"lan", "tcp", "192.168.1.156", 22, "192.168.1.23", "connected"},
-		{"lan", "tcp", "192.168.1.156", 5900, "192.168.1.23", "timeout"},
+		{"lan", "tcp", "10.0.0.10", 22, "10.0.0.50", "connected"},
+		{"lan", "tcp", "10.0.0.10", 22, "10.0.0.30", "connected"},
+		{"lan", "tcp", "10.0.0.10", 5900, "10.0.0.30", "timeout"},
 		// Vault and containers are not reachable from the LAN, even through
 		// a route to the bridge subnet.
-		{"lan", "tcp", "172.17.0.1", 8200, "192.168.1.23", "timeout"},
-		{"lan", "tcp", "172.17.0.3", 8080, "192.168.1.50", "timeout"},
+		{"lan", "tcp", "172.17.0.1", 8200, "10.0.0.30", "timeout"},
+		{"lan", "tcp", "172.17.0.3", 8080, "10.0.0.50", "timeout"},
 		// The box itself still reaches its own services.
-		{"box", "tcp", "192.168.1.156", 8445, "", "connected"},
+		{"box", "tcp", "10.0.0.10", 8445, "", "connected"},
 		{"box", "tcp", "172.17.0.1", 8200, "", "connected"},
 	})
 	// A published port (Docker-style DNAT to a container) is not reachable
@@ -2136,8 +2302,8 @@ func TestRemoteAlphaHostFirewallRealKernelTraffic(t *testing.T) {
 		"\t\tiifname \"wlp2s0\" tcp dport 18080 dnat to 172.17.0.3:8080\n\t}\n}\n"), 0o600)
 	l.run("ip", "netns", "exec", l.ns("box"), "nft", "-f", dnat)
 	l.expectAll("published port", []hostFirewallExpectation{
-		{"lan", "tcp", "192.168.1.156", 18080, "192.168.1.23", "timeout"},
-		{"wan", "tcp", "192.168.1.156", 18080, "198.51.100.10", "timeout"},
+		{"lan", "tcp", "10.0.0.10", 18080, "10.0.0.30", "timeout"},
+		{"wan", "tcp", "10.0.0.10", 18080, "198.51.100.10", "timeout"},
 	})
 
 	// IPv6: the global address (which may be reachable from the internet)
@@ -2145,12 +2311,12 @@ func TestRemoteAlphaHostFirewallRealKernelTraffic(t *testing.T) {
 	// open; neighbour discovery and replies to the box's own connections
 	// still work.
 	l.expectIPv6("with firewall", []hostFirewallExpectation{
-		{"lan", "tcp", "2001:db8:1::156", 22, "2001:db8:1::50", "timeout"},
-		{"lan", "tcp", "2001:db8:1::156", 22, "2001:db8:1::23", "timeout"},
-		{"lan", "tcp", "2001:db8:1::156", 8445, "2001:db8:1::23", "timeout"},
-		{"lan", "tcp", "2001:db8:1::156", 5900, "2001:db8:1::23", "timeout"},
-		{"lan", "tcp", "fe80::156%lan0", 22, "fe80::23%lan0", "connected"},
-		{"lan", "tcp", "fe80::156%lan0", 5900, "fe80::23%lan0", "timeout"},
+		{"lan", "tcp", "2001:db8:1::10", 22, "2001:db8:1::50", "timeout"},
+		{"lan", "tcp", "2001:db8:1::10", 22, "2001:db8:1::30", "timeout"},
+		{"lan", "tcp", "2001:db8:1::10", 8445, "2001:db8:1::30", "timeout"},
+		{"lan", "tcp", "2001:db8:1::10", 5900, "2001:db8:1::30", "timeout"},
+		{"lan", "tcp", "fe80::10%lan0", 22, "fe80::30%lan0", "connected"},
+		{"lan", "tcp", "fe80::10%lan0", 5900, "fe80::30%lan0", "timeout"},
 		{"box", "tcp", "2001:db8:1::1", 80, "", "connected"},
 	})
 
@@ -2173,8 +2339,8 @@ func TestRemoteAlphaHostFirewallRealKernelTraffic(t *testing.T) {
 	writeFile(t, other, []byte("table inet other {\n\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\taccept\n\t}\n\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n\t\taccept\n\t}\n}\n"), 0o600)
 	l.run("ip", "netns", "exec", l.ns("box"), "nft", "-f", other)
 	l.expectAll("with an accept-all table beside it", []hostFirewallExpectation{
-		{"c1", "tcp", "192.168.1.1", 80, "", "timeout"},
-		{"lan", "tcp", "192.168.1.156", 8445, "192.168.1.50", "timeout"},
+		{"c1", "tcp", "10.0.0.1", 80, "", "timeout"},
+		{"lan", "tcp", "10.0.0.10", 8445, "10.0.0.50", "timeout"},
 		{"c1", "tcp", "172.17.0.1", 8200, "", "connected"},
 	})
 }
@@ -2329,7 +2495,7 @@ func TestRemoteAlphaHostFirewallRealKernelBridgeIsolation(t *testing.T) {
 	l.startLabServers()
 	l.expectAll("bridge isolation, br_netfilter calls off", []hostFirewallExpectation{
 		{"c1", "tcp", "172.17.0.1", 8200, "", "connected"},
-		{"c1", "udp", "192.168.1.1", 53, "", "answer"},
+		{"c1", "udp", "10.0.0.1", 53, "", "answer"},
 		{"c1", "tcp", "203.0.113.10", 443, "", "connected"},
 		{"c1", "tcp", "172.17.0.3", 9, "", "timeout"},
 	})
@@ -2398,7 +2564,7 @@ esac
 	if stdout, _, code := inBox(env, "--apply"); code != 1 || !strings.Contains(stdout, "nothing was changed") {
 		t.Fatalf("apply must refuse an unaccepted listener: %d\n%s", code, stdout)
 	}
-	if got := l.probe("c1", "tcp", "192.168.1.1", 80, ""); got != "connected" {
+	if got := l.probe("c1", "tcp", "10.0.0.1", 80, ""); got != "connected" {
 		t.Fatalf("a refused apply must change nothing, got %s", got)
 	}
 
@@ -2413,13 +2579,13 @@ esac
 	if code != 0 {
 		t.Fatalf("apply: %d\n%s\n%s", code, stdout, stderr)
 	}
-	if got := l.probe("c1", "tcp", "192.168.1.1", 80, ""); got != "timeout" {
+	if got := l.probe("c1", "tcp", "10.0.0.1", 80, ""); got != "timeout" {
 		t.Fatalf("applied rules must block the LAN, got %s", got)
 	}
 	rollbackCommand := strings.TrimSpace(readIfExists(filepath.Join(state, "rollback-command")))
 	l.run("ip", "netns", "exec", box, "/bin/bash", "-c", rollbackCommand)
 	writeFile(t, filepath.Join(state, "timer"), []byte("dead\n"), 0o644)
-	if got := l.probe("c1", "tcp", "192.168.1.1", 80, ""); got != "connected" {
+	if got := l.probe("c1", "tcp", "10.0.0.1", 80, ""); got != "connected" {
 		t.Fatalf("the rollback must restore the state before apply, got %s", got)
 	}
 	if out := l.run("ip", "netns", "exec", box, "nft", "list", "tables"); strings.Contains(out, "es_host_firewall") {
@@ -2437,7 +2603,7 @@ esac
 		t.Fatalf("confirm without a new SSH connection: %d %s", code, stderr)
 	}
 	holder := exec.Command("ip", "netns", "exec", l.ns("lan"), "python3", "-I", "-c",
-		"import socket,sys\ns=socket.create_connection(('192.168.1.156',22),source_address=('192.168.1.23',0))\nprint('up',flush=True)\nsys.stdin.read()")
+		"import socket,sys\ns=socket.create_connection(('10.0.0.10',22),source_address=('10.0.0.30',0))\nprint('up',flush=True)\nsys.stdin.read()")
 	holder.Dir = executionSubstrateRepoRoot
 	holderIn, _ := holder.StdinPipe()
 	holderOut, _ := holder.StdoutPipe()
@@ -2524,7 +2690,7 @@ esac
 	if stdout, stderr, code := inBox(env, "--rollback"); code != 0 {
 		t.Fatalf("rollback: %d\n%s\n%s", code, stdout, stderr)
 	}
-	if got := l.probe("c1", "tcp", "192.168.1.1", 80, ""); got != "connected" {
+	if got := l.probe("c1", "tcp", "10.0.0.1", 80, ""); got != "connected" {
 		t.Fatalf("after rollback the LAN is reachable again, got %s", got)
 	}
 	if _, err := os.Stat(unitPath); !os.IsNotExist(err) {

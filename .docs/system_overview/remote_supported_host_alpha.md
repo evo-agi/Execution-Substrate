@@ -7164,7 +7164,7 @@ Manager evidence from the Mac side before treating runtime-identity readiness
 as current:
 
 ```bash
-cd "/Users/ds/Repositories/Infrastructure Manager"
+cd "$HOME/Repositories/Infrastructure Manager"
 PYTHONPATH=src python3 -m infra_manager.cli remote-alpha-live-refresh \
   --profile-dir ".out/remote-alpha-m75q" \
   --ssh-alias host_to_remote_linux_m75q
@@ -7849,7 +7849,8 @@ Rules (`execution-substrate.remote-alpha.host-firewall.v1`, golden file
   nomad`): only `VAULT_ADDRESS:VAULT_PORT` (default `172.17.0.1:8200`)
 - from the LAN: needed ICMP and ICMPv6, DHCP replies, SSH from
   `SSH_SOURCES` on `SSH_PORT`, and `SERVICE_PORTS` (default `8444 8445`, AGS
-  and ES) from `SERVICE_CALLERS`; everything else is counted, rate-limited
+  and ES) from `SERVICE_CALLERS` (neither source list has a default: the
+  host's settings file names both); everything else is counted, rate-limited
   logged and dropped. IPv6 is filtered the same way, so the box's public and
   unique-local IPv6 addresses take only what an IPv6 source entry allows
 - forward: containers reach the listed resolvers on port 53 and the
@@ -7874,7 +7875,7 @@ Rules (`execution-substrate.remote-alpha.host-firewall.v1`, golden file
   docker0` for the default bridge), and the box's own connection to the
   bridge address leaves through `lo`; the kernel then picks the first
   interface's global address, which on the box is the LAN address. Without
-  the chain Vault sees the box as `192.168.1.156`, and the workload role's
+  the chain Vault sees the box as its LAN address, and the workload role's
   `token_bound_cidrs` (`172.17.0.0/16`, P0q-R1) refuses the box's own
   workload-auth check with a plain 403. The identity snat binds the
   connection first, so Docker's rule is not consulted for it; an `accept`
@@ -7960,9 +7961,11 @@ Modes:
   and the counters. Exit 0 only when both tables are loaded, the installed
   ruleset is not empty and is unchanged, and both host checks pass
 - `--probe`: two short-lived containers from `PROBE_IMAGE` (never pulled);
-  Vault, DNS and the internet must work, and the box's LAN services, the LAN
-  gateway and the other container must not; Vault must see the box's own
-  connections from `VAULT_ADDRESS`; the drop counters must move
+  Vault, DNS and the internet must work, and the box's LAN services (at
+  `PROBE_LAN_ADDRESS`, default `auto`: the source address of the default
+  IPv4 route, so Wi-Fi or cable alike), the LAN gateway and the other
+  container must not; Vault must see the box's own connections from
+  `VAULT_ADDRESS`; the drop counters must move
 - `--rollback`: removes both tables, the unit, the installed files, the
   records of an earlier `--apply` under `/var/lib/es-host-firewall` and the
   drop-in (only when it carries the script's marker) and reloads sshd; the

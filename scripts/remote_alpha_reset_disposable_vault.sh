@@ -5,8 +5,10 @@ umask 077
 
 CONFIRMATION_PHRASE="RESET DISPOSABLE REMOTE ALPHA VAULT"
 DEFAULT_SERVICE_NAME="vault"
-DEFAULT_WORKLOAD_AUTH_CHECKER="/home/ds/Scripts/execution-substrate-remote-alpha-check/scripts/remote_alpha_vault_workload_auth_check.sh"
-REMOTE_HEALTH_CHECK_PATH="/home/ds/es-service-bringup-check/10_health_check.sh"
+# Copies the operator keeps in their own home on the host. This helper runs
+# there over SSH as that operator, so $HOME is that home.
+DEFAULT_WORKLOAD_AUTH_CHECKER="${HOME:-}/Scripts/execution-substrate-remote-alpha-check/scripts/remote_alpha_vault_workload_auth_check.sh"
+REMOTE_HEALTH_CHECK_PATH="${HOME:-}/es-service-bringup-check/10_health_check.sh"
 VAULT_WORKLOAD_AUTH_SUMMARY_PATH="/var/tmp/execution-substrate-remote-alpha/vault-workload-auth-summary.json"
 
 MODE="dry-run"
@@ -515,11 +517,14 @@ detect_workload_auth_checker() {
     printf '%s' "${WORKLOAD_AUTH_CHECKER}"
     return 0
   fi
+  # Only in a home of the operator's own: with no home, or / as home, look
+  # nowhere rather than search the whole file system.
+  [[ "${HOME:-}" =~ ^/[^/] ]] || return 0
   if [[ -x "${DEFAULT_WORKLOAD_AUTH_CHECKER}" ]]; then
     printf '%s' "${DEFAULT_WORKLOAD_AUTH_CHECKER}"
     return 0
   fi
-  find /home/ds -path '*/scripts/remote_alpha_vault_workload_auth_check.sh' -type f -perm -u+x 2>/dev/null | sort | head -n 1
+  find "${HOME}" -path '*/scripts/remote_alpha_vault_workload_auth_check.sh' -type f -perm -u+x 2>/dev/null | sort | head -n 1
 }
 
 summary_field() {
@@ -823,7 +828,7 @@ print_mac_refresh_command() {
 
 After this script completes, run these commands on the Mac:
 
-cd "/Users/ds/Repositories/Infrastructure Manager"
+cd "$HOME/Repositories/Infrastructure Manager"
 PYTHONPATH=src python3 -m infra_manager.cli remote-alpha-live-refresh \
   --profile-dir ".out/remote-alpha-m75q" \
   --ssh-alias host_to_remote_linux_m75q
