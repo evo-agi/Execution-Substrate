@@ -34,11 +34,12 @@ jobs:
   check:
     name: build, vet and check the test gate
     runs-on: ubuntu-24.04
-    # The slowest run of this job so far took 6.0 minutes: the self-check
-    # 3.4, the tests as root 1.2 and the other steps 1.4 (the 3 runs of
-    # 2026-12-11 that ran every job: 48689365268, 48695240719 and
-    # 48699281112), 9.0 on a runner 50 percent slower. The test binary of the
-    # tests as root has a time limit of 10 minutes. 30 leaves room.
+    # The slowest run of this job so far took 8.4 minutes: the self-check
+    # 5.2, the tests as root 1.3 and the other steps 1.9 (run 48813257628, of
+    # the 17 runs of this workflow of 2026-12-11 that ran in shards and
+    # passed, 48689365268 to 48813257628), 12.6 on a runner 50 percent
+    # slower. The test binary of the tests as root has a time limit of 10
+    # minutes. 30 leaves room.
     timeout-minutes: 30
     env:
       # Use exactly the toolchain installed from go.mod and the committed
@@ -90,6 +91,20 @@ jobs:
       - name: Vet for macOS
         run: GOOS=darwin GOARCH=arm64 go vet ./...
 
+      # Every Go file of the repository has to be as gofmt of the installed
+      # toolchain writes it. gofmt -l names each file that it would change,
+      # whatever the build constraints of the file, and exits with an error
+      # when a file does not parse. The step fails in both cases.
+      - name: Check formatting
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            printf '%s\n' "$unformatted"
+            echo "gofmt would change the files above; run gofmt -w on them."
+            exit 1
+          fi
+
       # Proves on throwaway modules that the gate's shards, the check of
       # their records and the step below do what they say. It also holds this
       # file by its SHA-256: an edit of this file fails here until the value
@@ -121,15 +136,14 @@ jobs:
     runs-on: ubuntu-24.04
     # Each shard runs its units one after another. The limit has to leave
     # room for the time limit of each test binary in go_test_gate.py
-    # (TIME_LIMIT, 40 minutes) to stop a hung test inside the job, up to the
+    # (TIME_LIMIT, 60 minutes) to stop a hung test inside the job, up to the
     # last test binary of the shard, so that the log shows where it hung. In
-    # the first two runs of the shards (runs 48689365268 and 48695240719,
-    # 2026-12-11) the last test binary of any shard started at most 22.0
-    # minutes in. Adding up the slowest of 11 runs of each unit, from
-    # 2026-12-08 to 2026-12-10, before the gate ran in shards, gives about 24
-    # minutes, 36 on a runner 50 percent slower, which makes 76 with its 40
-    # minutes. 90 leaves room for the tests to grow.
-    timeout-minutes: 90
+    # the 17 runs of this workflow of 2026-12-11 that ran in shards and
+    # passed (48689365268 to 48813257628) the last test binary of any shard
+    # started at most 22.5 minutes into its job (the shard app-gate of run
+    # 48813257628), 33.8 on a runner 50 percent slower, which makes 93.8
+    # with its 60 minutes. 120 leaves room for the tests to grow.
+    timeout-minutes: 120
     strategy:
       # Every shard runs to its end, so one run of the workflow shows every
       # failure.
