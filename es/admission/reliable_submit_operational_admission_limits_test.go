@@ -8,10 +8,13 @@ package admission
 // because the limit exists and fails with "LIMIT CHANGED" when a change
 // closes or moves it. Such a change must update the owner document's limits
 // and this test in the same commit, so a limit cannot close or widen without
-// the documents saying so. L2 (CP-ROLLBACK) was closed for this path by the
-// v2 trust model; its test now pins the refusal. L4, from audit 01 of PR #109
-// (F1), is the part of CP-ROLLBACK the floor leaves open: a sequence that a
-// confirmation saw but no process advanced to is not a floor.
+// the documents saying so. L2 (CP-ROLLBACK) was closed
+// for this path by the v2 trust model; its test now pins the refusal. L4, from
+// audit 01 of PR #109 (F1), is the part of CP-ROLLBACK the floor leaves open:
+// a sequence that a confirmation saw but no process advanced to is not a
+// floor. CP-RELEASE is answered now: L3 pins what is left of it, two builds of
+// one release, and TestOperationalAdmissionAnotherReleaseCannotJoinAndItsAdvanceFences
+// pins the answer.
 
 import (
 	"bytes"
@@ -258,17 +261,23 @@ func (operationalLimitRefuseAll) Evaluate(context.Context, AdmissionPolicyContex
 	return AdmissionPolicyDecision{Allow: false, PolicyID: "red-team-new-release", ReasonCode: "denied"}
 }
 
-// CP-RELEASE (L3). A build whose compiled policy refuses what
-// the old build allows presents the same digest (the configuration is the
-// same), joins the old generation and fences nobody. The stricter proof
-// evaluator stands in for the changed compiled behaviour: like it, it is
-// outside the digest.
-func TestOperationalLimitNewReleaseJoinsAndDoesNotFence(t *testing.T) {
+// CP-RELEASE (L3), what the answer leaves. The digest covers the release, the
+// build information of the ES binary, and not the compiled behaviour itself.
+// A build of the same release whose compiled policy refuses what the old
+// build allows presents the same digest, joins the old generation and fences
+// nobody. The stricter proof evaluator stands in for the changed compiled
+// behaviour: like it, it is outside the digest. Such a build has build
+// information equal to the old one, which a build from one clean revision
+// with the same Go version, dependencies and settings has.
+func TestOperationalLimitSameReleaseJoinsAndDoesNotFence(t *testing.T) {
 	ctx := context.Background()
 	f, _, _ := operationalSeedAt(t, reliablesubmit.OperationalAssign)
 	before := operationalAdmissionRowAt(t, f)
 	newer := operationalProofService(t, f, func(s *Service) {
 		s.operationalProof = &operationalAdmissionProofHooks{stricter: operationalLimitRefuseAll{}}
+		if s.operationalRelease != f.service.operationalRelease || s.operationalRelease == "" {
+			t.Fatal("control: the second build does not present the release of the first")
+		}
 	})
 	if row := operationalAdmissionRowAt(t, f); row != before {
 		t.Fatalf("the new build changed the row: %+v -> %+v", before, row)

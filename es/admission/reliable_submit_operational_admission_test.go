@@ -10,10 +10,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/types"
 	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -144,7 +147,8 @@ func operationalInstalledView(s *Service) admissionstate.View {
 
 // operationalViewContent returns a copy of the content a view enforces.
 func operationalViewContent(view admissionstate.View) admissionstate.Content {
-	return admissionstate.Content{Trust: view.Trust(), Sequence: view.Sequence(), Verifier: view.Verifier(), Policies: view.Policies()}
+	return admissionstate.Content{Trust: view.Trust(), Sequence: view.Sequence(), Verifier: view.Verifier(), Policies: view.Policies(),
+		Release: view.Release()}
 }
 
 // operationalHooks returns the proof hooks the installed view carries: the
@@ -166,7 +170,7 @@ func operationalUncommissionedService(t *testing.T, f *operationalFixture, confi
 			publicKey: bytes.Clone(old.publicKey)},
 		// The ordinary resolver's dependencies, so it can also take a fresh delivery.
 		arsClient: f.service.arsClient, nomadClient: f.service.nomadClient,
-		workloadZoneVaultConfigRef: f.service.workloadZoneVaultConfigRef}
+		workloadZoneVaultConfigRef: f.service.workloadZoneVaultConfigRef, operationalRelease: f.service.operationalRelease}
 	service.trustModelOwner = service
 	service.operational = admissionstate.New(service)
 	if configure != nil {
@@ -3706,6 +3710,251 @@ func TestOperationalAdmissionNewServiceOwnsItsState(t *testing.T) {
 	}
 }
 
+// CP-RELEASE: only the build information of a full git revision without
+// local changes names a release, and the release is the whole text of that
+// build information, so every part of it reaches the admission digest.
+func TestOperationalReleaseOfNamesOnlyACleanGitBuild(t *testing.T) {
+	revision := strings.Repeat("ab", 20)
+	clean := func() *debug.BuildInfo {
+		return &debug.BuildInfo{GoVersion: "go1.26.5", Path: "execution-substrate/cmd/es",
+			Main: debug.Module{Path: "execution-substrate", Version: "(devel)"},
+			Deps: []*debug.Module{{Path: "golang.org/x/sys", Version: "v0.30.0", Sum: "h1:fixture"}},
+			Settings: []debug.BuildSetting{{Key: "-trimpath", Value: "true"}, {Key: "vcs", Value: "git"},
+				{Key: "vcs.revision", Value: revision}, {Key: "vcs.time", Value: "2026-12-11T00:00:00Z"},
+				{Key: "vcs.modified", Value: "false"}}}
+	}
+	setting := func(info *debug.BuildInfo, key, value string) *debug.BuildInfo {
+		for i := range info.Settings {
+			if info.Settings[i].Key == key {
+				info.Settings[i].Value = value
+			}
+		}
+		return info
+	}
+	without := func(info *debug.BuildInfo, key string) *debug.BuildInfo {
+		kept := info.Settings[:0]
+		for _, s := range info.Settings {
+			if s.Key != key {
+				kept = append(kept, s)
+			}
+		}
+		info.Settings = kept
+		return info
+	}
+	if got := operationalReleaseOf(clean(), true); got != clean().String() || got == "" ||
+		!strings.Contains(got, "vcs.revision="+revision) || !strings.Contains(got, "go1.26.5") {
+		t.Fatalf("a clean git build is not named by its build information: %q", got)
+	}
+	sha256Revision := strings.Repeat("cd", 32)
+	if got := operationalReleaseOf(setting(clean(), "vcs.revision", sha256Revision), true); got == "" ||
+		!strings.Contains(got, "vcs.revision="+sha256Revision) {
+		t.Fatalf("a clean build of a 64-character revision has no release: %q", got)
+	}
+	for name, info := range map[string]*debug.BuildInfo{
+		"no build information":      nil,
+		"another VCS":               setting(clean(), "vcs", "hg"),
+		"no VCS setting":            without(clean(), "vcs"),
+		"local changes":             setting(clean(), "vcs.modified", "true"),
+		"no modified setting":       without(clean(), "vcs.modified"),
+		"no revision":               without(clean(), "vcs.revision"),
+		"empty revision":            setting(clean(), "vcs.revision", ""),
+		"short revision":            setting(clean(), "vcs.revision", revision[:39]),
+		"long revision":             setting(clean(), "vcs.revision", revision+"a"),
+		"upper-case revision":       setting(clean(), "vcs.revision", strings.ToUpper(revision)),
+		"revision not hexadecimal":  setting(clean(), "vcs.revision", "g"+revision[1:]),
+		"all-zero revision":         setting(clean(), "vcs.revision", strings.Repeat("0", 40)),
+		"all-zero 64-char revision": setting(clean(), "vcs.revision", strings.Repeat("0", 64)),
+		"a repeated setting": func() *debug.BuildInfo {
+			info := clean()
+			info.Settings = append(info.Settings, debug.BuildSetting{Key: "vcs.modified", Value: "false"})
+			return info
+		}(),
+	} {
+		if got := operationalReleaseOf(info, info != nil); got != "" {
+			t.Errorf("%s: named the release %q", name, got)
+		}
+	}
+	if got := operationalReleaseOf(clean(), false); got != "" {
+		t.Fatalf("build information that was not read named a release: %q", got)
+	}
+	// Two builds that differ in any recorded part are two releases.
+	base := operationalReleaseOf(clean(), true)
+	for name, change := range map[string]func(*debug.BuildInfo){
+		"revision":   func(i *debug.BuildInfo) { setting(i, "vcs.revision", strings.Repeat("ac", 20)) },
+		"Go version": func(i *debug.BuildInfo) { i.GoVersion = "go1.26.6" },
+		"dependency": func(i *debug.BuildInfo) { i.Deps[0].Version = "v0.31.0" },
+		"setting": func(i *debug.BuildInfo) {
+			i.Settings = append(i.Settings, debug.BuildSetting{Key: "GOAMD64", Value: "v3"})
+		},
+		"package": func(i *debug.BuildInfo) { i.Path = "execution-substrate/cmd/other" },
+	} {
+		info := clean()
+		change(info)
+		if got := operationalReleaseOf(info, true); got == "" || got == base {
+			t.Errorf("%s: a change of it alone kept the release: %q", name, got)
+		}
+	}
+}
+
+// NewService names its own build. A default test binary carries no VCS
+// settings, so a Service from NewService in a test has no release: its content
+// has no digest, and the fixtures supply a release. A test binary built with
+// -buildvcs=true in a clean checkout does carry them, and then this test
+// compares the release NewService holds with the binary's own.
+func TestOperationalAdmissionNewServiceReadsTheBuildRelease(t *testing.T) {
+	workspace := physicalTestTempDir(t)
+	cfg := newExecutionRootStartupTestConfig(t, filepath.Join(workspace, "stage"), filepath.Join(workspace, "results"))
+	cfg.Nomad = esconfig.NomadConfig{}
+	cfg.Execution = esconfig.ExecutionConfig{}
+	service, err := NewService(cfg)
+	if err != nil || service == nil {
+		t.Fatalf("control: a prepare-only Service was not constructed: %v", err)
+	}
+	info, ok := debug.ReadBuildInfo()
+	if !ok || info.String() == "" {
+		t.Fatal("control: the test binary has no build information")
+	}
+	if want := operationalReleaseOf(info, ok); service.operationalRelease != want {
+		t.Fatalf("NewService holds the release %q, want %q, the release of this test binary", service.operationalRelease, want)
+	}
+}
+
+// The release NewService holds is the release of the binary's own build
+// information, unchanged: the literal in NewService passes
+// runtime/debug.ReadBuildInfo straight to operationalReleaseOf. A default test
+// binary has no release, so no behavioural test sees a change of this
+// expression that drops the dependencies, the Go version or the build
+// settings before the release is named; this pin does (audit 01 of PR #111,
+// F1). The call targets are resolved through the type checker, so an import
+// alias or a local function of the same name does not satisfy it.
+func TestOperationalAdmissionNewServiceNamesTheReleaseFromItsOwnBuildInformation(t *testing.T) {
+	for _, view := range loadTypedProductionPackages(t, "./es/admission") {
+		pkg := requireTypedProductionPackage(t, view.packages, "execution-substrate/es/admission")
+		releaseOf := requirePackageFunction(t, pkg, "operationalReleaseOf")
+		var sites []string
+		for name, file := range pkg.files {
+			ast.Inspect(file, func(node ast.Node) bool {
+				pair, ok := node.(*ast.KeyValueExpr)
+				if !ok {
+					return true
+				}
+				key, ok := pair.Key.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				field, ok := pkg.info.Uses[key].(*types.Var)
+				if !ok || !field.IsField() || field.Name() != "operationalRelease" {
+					return true
+				}
+				site := filepath.Base(name) + ":" + types.ExprString(pair.Value)
+				call, ok := pair.Value.(*ast.CallExpr)
+				if !ok || len(call.Args) != 1 || call.Ellipsis.IsValid() || typedCallee(pkg.info, call.Fun) != types.Object(releaseOf) {
+					sites = append(sites, site+" (not operationalReleaseOf of one argument)")
+					return true
+				}
+				inner, ok := call.Args[0].(*ast.CallExpr)
+				if !ok || len(inner.Args) != 0 {
+					sites = append(sites, site+" (its argument is not a call without arguments)")
+					return true
+				}
+				read, ok := typedCallee(pkg.info, inner.Fun).(*types.Func)
+				if !ok || read.Pkg() == nil || read.Pkg().Path() != "runtime/debug" || read.Name() != "ReadBuildInfo" {
+					sites = append(sites, site+" (its argument is not runtime/debug.ReadBuildInfo())")
+					return true
+				}
+				sites = append(sites, site)
+				return true
+			})
+		}
+		if want := "service.go:" + "operationalReleaseOf(debug.ReadBuildInfo())"; len(sites) != 1 || sites[0] != want {
+			t.Fatalf("%s/%s: the release initializers are %q, want exactly [%s]", view.target.goos, view.target.goarch, sites, want)
+		}
+	}
+}
+
+// typedCallee is the object a call's function expression names: an
+// identifier or a package-qualified selector, through the type checker.
+func typedCallee(info *types.Info, fun ast.Expr) types.Object {
+	switch fun := ast.Unparen(fun).(type) {
+	case *ast.Ident:
+		return info.Uses[fun]
+	case *ast.SelectorExpr:
+		return info.Uses[fun.Sel]
+	}
+	return nil
+}
+
+// CP-RELEASE, as answered: the admission digest covers the release, so a
+// process of another release cannot join the stored generation. Commission
+// refuses it and writes nothing. Only an advance enables the domain for it,
+// and the advance fences the earlier release at its next first-effect cut.
+func TestOperationalAdmissionAnotherReleaseCannotJoinAndItsAdvanceFences(t *testing.T) {
+	ctx := context.Background()
+	f, _, _ := operationalSeedAt(t, reliablesubmit.OperationalAssign)
+	before := operationalAdmissionRowAt(t, f)
+	newer, _ := operationalUncommissionedService(t, f, func(s *Service) {
+		s.operationalRelease = testOperationalReleaseAt(strings.Repeat("cd", 20))
+	})
+	same, _ := operationalUncommissionedService(t, f, nil)
+	_, sameDigest, sameOK := operationalContentUnder(same, before.Sequence)
+	_, digest, ok := operationalContentUnder(newer, before.Sequence)
+	if !sameOK || sameDigest != before.Digest || !ok || digest == before.Digest {
+		t.Fatalf("control: equal content of the same release must name the row, and of another release must not: %t %t", sameOK, ok)
+	}
+	if err := newer.commissionOperationalAdmission(ctx, f.domain); err == nil {
+		t.Fatal("a process of another release joined the stored generation")
+	}
+	if row := operationalAdmissionRowAt(t, f); row != before {
+		t.Fatalf("the refused commission changed the row: %+v -> %+v", before, row)
+	}
+	if !newer.operational.Installable(newer) || operationalInstalledView(newer).Installed() {
+		t.Fatal("the refused commission installed a view or closed the state")
+	}
+	pre := operationalPrestageStateAt(t, f)
+	if out := newer.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw); out.kind != operationalUnavailable ||
+		out.run != "" || operationalPrestageStateAt(t, f) != pre {
+		t.Fatalf("a process of another release without a view took an effect: %s", operationalResultText(out))
+	}
+	if err := newer.advanceOperationalAdmission(ctx, f.domain, before.Generation); err != nil {
+		t.Fatalf("the advance to the other release: %v", err)
+	}
+	after := operationalAdmissionRowAt(t, f)
+	if after.Generation != before.Generation+1 || after.Digest != digest || after.State != 1 {
+		t.Fatalf("the advance did not write the other release's digest at the next generation: %+v", after)
+	}
+	pre = operationalPrestageStateAt(t, f)
+	fenced := f.service.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
+	assertOperationalRefusal(t, f, pre, fenced, reliablesubmit.OperationalUnavailable)
+	out := newer.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
+	assertOperationalCompleted(t, f, out, "the other release after its advance")
+}
+
+// A build without a release has no admission content: it neither commissions
+// nor advances, and the row is unchanged.
+func TestOperationalAdmissionBuildWithoutReleaseCannotCommissionOrAdvance(t *testing.T) {
+	ctx := context.Background()
+	f := makeOperationalFixture(t, "")
+	before := operationalAdmissionRowAt(t, f)
+	unreleased, _ := operationalUncommissionedService(t, f, func(s *Service) { s.operationalRelease = "" })
+	if _, ok := unreleased.operationalAdmissionContent(); ok {
+		t.Fatal("a build without a release has admission content")
+	}
+	if err := unreleased.commissionOperationalAdmission(ctx, f.domain); err == nil {
+		t.Fatal("a build without a release commissioned")
+	}
+	if err := unreleased.advanceOperationalAdmission(ctx, f.domain, before.Generation); err == nil {
+		t.Fatal("a build without a release advanced")
+	}
+	if row := operationalAdmissionRowAt(t, f); row != before || operationalInstalledView(unreleased).Installed() {
+		t.Fatalf("a build without a release changed the row or holds a view: %+v -> %+v", before, row)
+	}
+	// Control: the same Service with the fixture's release joins.
+	unreleased.operationalRelease = f.service.operationalRelease
+	if err := unreleased.commissionOperationalAdmission(ctx, f.domain); err != nil {
+		t.Fatalf("control: the same Service with a release did not join: %v", err)
+	}
+}
+
 // A token that names a realm and a digest comes only from the store, so the
 // package admissionstate cannot test its own Install and its confirmation of
 // equal content. This test does, with the token and the content of the
@@ -4112,11 +4361,10 @@ func TestOperationalAdmissionPolicyContent(t *testing.T) {
 			t.Fatal("the built set aliases the entries of the content")
 		}
 	})
-	// The digest of the content is the digest the function before the move
-	// took over the set itself, now under the ESOHADM2 layout at sequence 7:
-	// the values are the independent golden vectors of the admission state
-	// package for the same content.
-	t.Run("the digest through the mapping is the digest before the move", func(t *testing.T) {
+	// The digest of the content taken through the mapping is the golden digest
+	// of the admission state package for the same set, sequence and release
+	// (ESOHADM3, sequence 7).
+	t.Run("the digest through the mapping is the golden digest", func(t *testing.T) {
 		key := make([]byte, 32)
 		for i := range key {
 			key[i] = byte(i + 1)
@@ -4129,12 +4377,17 @@ func TestOperationalAdmissionPolicyContent(t *testing.T) {
 			set  admissionPolicySet
 			want string
 		}{
-			"selected":                {selected, "5311e937a76391c46aaedff1de9a5388f7c18328a274ac251ea4d581de6a7784"},
-			"selected and configured": {both, "cb8e3a86c521c3704336363736bfc36b7847cab4f59235c28bd474b93f41763d"},
+			"selected":                {selected, "a0d7ab4aa48e5811bbfa63622455102b7ce6d1d1b1f9addf67dae5acf7417fae"},
+			"selected and configured": {both, "3094d8dbaee0a1c8997ca5c2d451dcab5c72f488c3f5d845d03601bb145e0a53"},
 		} {
 			policies, ok := operationalPolicyContent(tc.set)
+			// The release of the golden vectors of the admission state package.
+			release := "go\tgo1.26.5\npath\texecution-substrate/cmd/es\nmod\texecution-substrate\t(devel)\t\n" +
+				"dep\tmodernc.org/sqlite\tv1.54.0\th1:0123456789abcdefghijklmnopqrstuvwxyzABCDEFG=\n" +
+				"build\t-trimpath=true\nbuild\tvcs=git\nbuild\tvcs.revision=0123456789abcdef0123456789abcdef01234567\nbuild\tvcs.modified=false\n"
 			digest, digestOK := admissionstate.Digest(admissionstate.Content{Trust: trust, Sequence: 7,
-				Verifier: admissionstate.Verifier{Algorithm: "ed25519", KeyID: "key-1", PublicKey: key}, Policies: policies})
+				Verifier: admissionstate.Verifier{Algorithm: "ed25519", KeyID: "key-1", PublicKey: key}, Policies: policies,
+				Release: release})
 			if !ok || !digestOK || fmt.Sprintf("%x", digest) != tc.want {
 				t.Fatalf("%s: digest=%x, want %s", name, digest, tc.want)
 			}

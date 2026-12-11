@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"time"
@@ -158,6 +159,38 @@ func operationalPolicySet(policies []admissionstate.Policy) (admissionPolicySet,
 	return out, true
 }
 
+// operationalReleaseOf names an ES build in the admission digest
+// (CP-RELEASE): the text form of the build information Go records in the
+// binary, which carries the Go version, the main package and module, the
+// dependencies and the build settings with the git revision. Only a build of
+// a full git revision without local changes has a release: vcs=git, a 40- or
+// 64-character lowercase hexadecimal vcs.revision that is not all zero, and
+// vcs.modified=false, each setting present once. Any other build, a test
+// binary included, gets "", and its admission content has no digest.
+func operationalReleaseOf(info *debug.BuildInfo, ok bool) string {
+	if !ok || info == nil {
+		return ""
+	}
+	settings := make(map[string]string, len(info.Settings))
+	for _, setting := range info.Settings {
+		if _, repeated := settings[setting.Key]; repeated {
+			return ""
+		}
+		settings[setting.Key] = setting.Value
+	}
+	revision := settings["vcs.revision"]
+	if settings["vcs"] != "git" || settings["vcs.modified"] != "false" ||
+		(len(revision) != 40 && len(revision) != 64) || strings.Trim(revision, "0") == "" {
+		return ""
+	}
+	for _, ch := range revision {
+		if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') {
+			return ""
+		}
+	}
+	return info.String()
+}
+
 // signedNoncedTrustModelResponse is EGS's answer on its v2 trust model route
 // (.docs/system_overview/contracts.md, section 8).
 type signedNoncedTrustModelResponse struct {
@@ -214,10 +247,15 @@ func (s *Service) fetchVerifiedNoncedTrustModel(ctx context.Context) (egscontrac
 }
 
 // operationalAdmissionContent copies what this Service would enforce: the
-// trust lists it loaded at startup, the verifier and the policies. The copy
-// carries no sequence yet; sequencedOperationalAdmission adds it. The caller
-// holds Service.mu.
+// trust lists it loaded at startup, the verifier, the policies and the release
+// of its build. A build without a release has no admission content, so it
+// asks EGS nothing. The copy carries no sequence yet;
+// sequencedOperationalAdmission adds it. The caller holds Service.mu.
 func (s *Service) operationalAdmissionContent() (admissionstate.Content, bool) {
+	release := s.operationalRelease
+	if release == "" {
+		return admissionstate.Content{}, false
+	}
 	if !s.trustModelVerified || s.trustModelOwner != s || s.trustModel == nil || s.provenanceVerifier == nil ||
 		s.trustModel.Validate() != nil {
 		return admissionstate.Content{}, false
@@ -271,6 +309,7 @@ func (s *Service) operationalAdmissionContent() (admissionstate.Content, bool) {
 			PublicKey: append([]byte(nil), configured.publicKey...),
 		},
 		Policies: policies,
+		Release:  release,
 	}, true
 }
 

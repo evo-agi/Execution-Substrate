@@ -2746,6 +2746,11 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			admission + "Service.confirmOperationalAdmission|read": 2, admission + "Service.currentOperationalAdmission|read": 1,
 		}},
 		{"Service", "operationalProof", map[string]int{service + "NewService|zero-initializer": 1, admission + "Service.installOperationalAdmission|read": 1}},
+		// The release of the build is read once, by the literal in NewService,
+		// and enters only the admission content.
+		{"Service", "operationalRelease", map[string]int{
+			service + "NewService|initializer": 1, admission + "Service.operationalAdmissionContent|read": 1,
+		}},
 		// What a confirmation, a commission and an advance ask, with which key
 		// each verifies the answer, and what commissioning reads its content
 		// from. Each is set once, by the literal in NewService.
@@ -2823,8 +2828,9 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			state + "State.Install|initializer": 1, state + "State.Withdraw|read": 1, state + "State.Confirm|read": 1, state + "View.Token|read": 1,
 		}},
 		{"view", "content", map[string]int{
-			state + "State.Install|initializer": 1, state + "State.Confirm|read": 2, state + "View.Trust|read": 1,
+			state + "State.Install|initializer": 1, state + "State.Confirm|read": 3, state + "View.Trust|read": 1,
 			state + "View.Sequence|read": 1, state + "View.Verifier|read": 1, state + "View.Policies|read": 1,
+			state + "View.Release|read": 1,
 		}},
 		{"view", "proof", map[string]int{state + "State.Install|initializer": 1, state + "View.Proof|read": 1}},
 		{"view", "skew", map[string]int{state + "State.Install|initializer": 1, state + "State.Current|read": 1}},
@@ -5777,7 +5783,7 @@ func slicesContain(values []string, value string) bool {
 // same commit, and a second production file, or a file of another language,
 // is refused. Test files are not held.
 const operationalAdmissionStateDirectory = "es/admission/internal/admissionstate"
-const operationalAdmissionStatePin = "sha256:1da9520aa5fdda1e37fb8bba9fe20aa64f2e645b828d46d0123bb00bb6643b7f"
+const operationalAdmissionStatePin = "sha256:07ec85ffc1c0905315f7a9b80b1bdcebfd24ed577b4700bf4da04ad4fbb03537"
 
 func validateOperationalAdmissionStatePackage(listings map[string][]string, sources map[string]string, pin string) error {
 	entries, ok := listings[operationalAdmissionStateDirectory]

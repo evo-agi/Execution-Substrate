@@ -52,7 +52,7 @@ func uncommissionedService(f *operationalFixture) *Service {
 	old := f.service.provenanceVerifier
 	service := &Service{cfg: f.service.cfg, trustModel: &trust, trustModelVerified: true,
 		provenanceVerifier: &ed25519Verifier{algorithm: old.algorithm, keyID: old.keyID,
-			publicKey: bytes.Clone(old.publicKey)}}
+			publicKey: bytes.Clone(old.publicKey)}, operationalRelease: f.service.operationalRelease}
 	service.trustModelOwner = service
 	service.operational = admissionstate.New(service)
 	return service

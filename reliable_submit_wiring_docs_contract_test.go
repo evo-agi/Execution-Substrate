@@ -561,3 +561,143 @@ func TestReliableSubmitWiringSelectionRejectsUnsafeMutants(t *testing.T) {
 		})
 	}
 }
+
+// reliableSubmitReleaseAnswer lists, per document, the sentences of the
+// CP-RELEASE answer of the reliable-submit wiring program (the admission
+// digest covers the release of the ES build) and the wordings it retired.
+// Each required sentence must appear exactly once in the compacted document.
+var reliableSubmitReleaseAnswer = []struct {
+	path      string
+	required  []string
+	forbidden []string
+}{
+	{operationalHandoffOwnerDoc, []string{
+		"Cooperating instances run one release on that same local domain and present the same admission token; the admission digest covers the release, so a process of another release cannot present it (§3).",
+		"Replacing trust, the provenance verifier, the built-in policy configuration or the ES release does not change the epoch; it advances the admission generation of the admission row below.",
+		"process would use to admit, and the release of the ES build it runs.",
+		"**Release** is the build information Go records in the ES binary (`runtime/debug.ReadBuildInfo`, in its text form): the Go version, the main package and module, the dependencies and the build settings, which include the git revision.",
+		"Only a build of a full git revision without local changes (`vcs=git`, a 40- or 64-character lowercase hexadecimal `vcs.revision`, `vcs.modified=false`) has a release.",
+		"Any other build has none, and its content has no digest: it cannot commission or advance.",
+		"`NewService` reads the release once; tests supply a fixed one.",
+		"**Admission digest** is SHA-256 over the label `ESOHADM3` followed by length-framed fields:",
+		"every configured entry in order, and last the release.",
+		"The digest covers trust, verifier and policy configuration, and the release (`CP-RELEASE` in §8).",
+		"Two ES builds of different releases present different digests for the same configuration.",
+		"A process of another release finds the enabled row's digest different, so Commission refuses it, and only Advance enables the domain for it; the advance fences every process of the earlier release at its next first-effect cut.",
+		"The digest still does not read the compiled behaviour of the built-in policies: two builds of one release, the same revision built with the same Go version, dependencies and settings, present one digest.",
+		"built-in policy entries, and the release; the digest is taken over exactly those retained values, so what is hashed is what is enforced.",
+		"Replacing trust, verifier, policy or the ES release advances the generation in the same epoch and does not invalidate any original:",
+		"each selected built-in policy by its identifier with its configured entries in order, and the release.",
+		"| `CP-RELEASE` | One qualified release per domain is enforced, or the admission digest covers the release. Answered for this path: the admission digest covers the release of the ES build, its build information with a clean git revision, and a build without one cannot commission or advance (§3 \"Admission content, digest, token and view\").",
+		"Open for the startup reference: after an ES upgrade the domain stays closed to the new release until the owner advances it; the commissioning change's operator tool and runbook carry that step. |",
+		"the release `Service.operationalRelease` (set once by `NewService`, read only for the admission content),",
+	}, []string{
+		"One qualified release per domain therefore remains a premise",
+		"The digest covers configuration, not the compiled behaviour",
+		"two different ES builds with the same configuration present the same digest",
+		"`ESOHADM1`",
+		"`ESOHADM2`",
+		"run one qualified release",
+	}},
+	{".docs/execution_lifecycle/es_execution_admission_model.md", []string{
+		"the supported built-in policy entries and the release of the ES build, which the admission digest also covers.",
+		"Service trust-owner, verified, state-handle, release and proof fields",
+		"Replacing trust, verifier, policy or the ES release does not change the epoch. A restarted process advances the generation;",
+	}, []string{
+		"Replacing trust, verifier or policy does not change the epoch.",
+	}},
+	{".docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md", []string{
+		"Replacing trust, verifier, policy or the ES release advances the admission generation in the same epoch:",
+	}, []string{
+		"Replacing trust, verifier or policy advances the admission generation",
+	}},
+}
+
+func reliableSubmitReleaseAnswerRule(path, text string) bool {
+	for _, doc := range reliableSubmitReleaseAnswer {
+		if doc.path != path {
+			continue
+		}
+		for _, s := range doc.required {
+			if strings.Count(text, s) != 1 {
+				return false
+			}
+		}
+		for _, s := range doc.forbidden {
+			if strings.Contains(text, s) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func TestReliableSubmitReleaseAnswerDocsContract(t *testing.T) {
+	for _, doc := range reliableSubmitReleaseAnswer {
+		text := compactText(mustRead(t, doc.path))
+		for _, s := range doc.required {
+			if n := strings.Count(text, s); n != 1 {
+				t.Errorf("%s holds %d copies of %q, want 1", doc.path, n, s)
+			}
+		}
+		assertContainsNone(t, doc.path+" retired release wording", text, doc.forbidden...)
+		if !reliableSubmitReleaseAnswerRule(doc.path, text) {
+			t.Errorf("%s fails its own release rule", doc.path)
+		}
+	}
+}
+
+func TestReliableSubmitReleaseAnswerRejectsUnsafeMutants(t *testing.T) {
+	handoff := compactText(mustRead(t, operationalHandoffOwnerDoc))
+	if !reliableSubmitReleaseAnswerRule(operationalHandoffOwnerDoc, handoff) {
+		t.Fatal("real handoff document fails its own release rule")
+	}
+	for _, tc := range []struct{ name, from, to string }{
+		{"OtherReleaseJoins", "so Commission refuses it, and only Advance enables the domain for it", "so Commission adopts its generation"},
+		{"AdvanceDoesNotFence", "the advance fences every process of the earlier release at its next first-effect cut", "the earlier release keeps its token"},
+		{"ModifiedBuildReleased", "`vcs.modified=false`) has a release", "any `vcs.modified`) has a release"},
+		{"UnreleasedCommissions", "Any other build has none, and its content has no digest: it cannot commission or advance.", "Any other build commissions with an empty release."},
+		{"RevisionOnly", "the Go version, the main package and module, the dependencies and the build settings, which include the git revision", "the git revision alone"},
+		{"OldLabel", "the label `ESOHADM3` followed", "the label `ESOHADM2` followed"},
+		{"OldestLabel", "the label `ESOHADM3` followed", "the label `ESOHADM1` followed"},
+		{"ReleaseNotHashed", "every configured entry in order, and last the release.", "every configured entry in order."},
+		{"CompiledBehaviourClaimed", "The digest still does not read the compiled behaviour of the built-in policies", "The digest reads the compiled behaviour of the built-in policies"},
+		{"PremiseBack", "The digest covers trust, verifier and policy configuration, and the release", "One qualified release per domain therefore remains a premise. The digest covers trust, verifier and policy configuration, and the release"},
+		{"GateRowUnanswered", "Answered for this path: the admission digest covers the release of the ES build", "Open: the admission digest covers configuration only"},
+		{"UpgradeStepDropped", "Open for the startup reference: after an ES upgrade the domain stays closed to the new release until the owner advances it", "After an ES upgrade the new release joins"},
+		{"ReleaseNotInView", "built-in policy entries, and the release; the digest is taken over", "built-in policy entries; the digest is taken over"},
+		{"ReleaseNotAcrossBoundary", "configured entries in order, and the release.", "configured entries in order."},
+		{"ReleaseKeepsGeneration", "Replacing trust, verifier, policy or the ES release advances the generation", "Replacing trust, verifier or policy advances the generation, and a new ES release keeps it,"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if strings.Count(handoff, tc.from) != 1 {
+				t.Fatalf("mutation anchor count %d", strings.Count(handoff, tc.from))
+			}
+			if reliableSubmitReleaseAnswerRule(operationalHandoffOwnerDoc, strings.Replace(handoff, tc.from, tc.to, 1)) {
+				t.Fatal("unsafe release mutation survived")
+			}
+		})
+	}
+	// The two parallel sentences outside the owner document (audit 01 of PR
+	// #111, N1).
+	for _, tc := range []struct{ name, path, from, to string }{
+		{"AdmissionModelEpochRuleDropsRelease", ".docs/execution_lifecycle/es_execution_admission_model.md",
+			"Replacing trust, verifier, policy or the ES release does not change the epoch.", "Replacing trust, verifier or policy does not change the epoch."},
+		{"RecoveryGenerationRuleDropsRelease", ".docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md",
+			"Replacing trust, verifier, policy or the ES release advances the admission generation", "Replacing trust, verifier or policy advances the admission generation"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text := compactText(mustRead(t, tc.path))
+			if !reliableSubmitReleaseAnswerRule(tc.path, text) {
+				t.Fatal("real document fails its own release rule")
+			}
+			if strings.Count(text, tc.from) != 1 {
+				t.Fatalf("mutation anchor count %d", strings.Count(text, tc.from))
+			}
+			if reliableSubmitReleaseAnswerRule(tc.path, strings.Replace(text, tc.from, tc.to, 1)) {
+				t.Fatal("unsafe release mutation survived")
+			}
+		})
+	}
+}

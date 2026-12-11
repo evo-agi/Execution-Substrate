@@ -161,11 +161,13 @@ func TestOperationalHandoffExpiredClaimAnswersItsClass(t *testing.T) {
 	for _, tc := range []struct {
 		name, mode string
 		class      reliablesubmit.OperationalExpiredClass
+		// The claim's phase and revision before it expires.
+		phase, revision int64
 	}{
-		{"Accepted", "", reliablesubmit.OperationalExpiredAccepted},
-		{"Refused", "post-status-403", reliablesubmit.OperationalExpiredNotAccepted},
-		{"Unknown", "inconclusive", reliablesubmit.OperationalExpiredUnknown},
-		{"NeverSent", "", reliablesubmit.OperationalExpiredNotAccepted},
+		{"Accepted", "", reliablesubmit.OperationalExpiredAccepted, 6, 6},
+		{"Refused", "post-status-403", reliablesubmit.OperationalExpiredNotAccepted, 7, 6},
+		{"Unknown", "inconclusive", reliablesubmit.OperationalExpiredUnknown, 3, 5},
+		{"NeverSent", "", reliablesubmit.OperationalExpiredNotAccepted, 3, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := makeOperationalFixture(t, tc.mode)
@@ -179,6 +181,9 @@ func TestOperationalHandoffExpiredClaimAnswersItsClass(t *testing.T) {
 				}
 			} else {
 				f.submit()
+			}
+			if state := f.claimState(); state.phase != tc.phase || state.revision != tc.revision || state.retention != 1 {
+				t.Fatalf("control: the claim before expiry: %+v", state)
 			}
 			count, check := f.domain.custody.ExpireOperational(ctx, time.Now().Add(time.Hour), 8)
 			if count != 1 || check.Disposition() != reliablesubmit.OperationalApplied || f.claimState().retention != 3 {
