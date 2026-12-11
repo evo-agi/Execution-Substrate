@@ -974,6 +974,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"Every `go test` of the gate that runs tests gives each test binary a time limit of 60 minutes instead of the default of 10 of `go test`",
 		"the slowest package, `execution-substrate/scripts`, took up to 1597 seconds, about 27 minutes, in its run on macOS with nothing skipped in the runs of 2026-12-11 after the gate began to run in shards (run 48761307418)",
 		"A test binary that runs longer panics with the stacks of its goroutines inside the shard job's own limit of 120 minutes, so the log shows where it hung",
+		"After every `go test` that runs tests, the gate names the five slowest top-level tests of each package with the seconds that `go test` reported for them, and it warns on the page of the run when a test binary ran for more than half of its time limit; the warning does not fail the run",
 		"`.github/ci/go_test_gate_selftest.py` checks these behaviors on every run, in the job beside the shards",
 		"It also holds the workflow file by its SHA-256, so every edit of the workflow has to change that value in the same change",
 		"A green run is validation evidence for the committed tree on that runner image",
@@ -1086,6 +1087,8 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	assertContainsAll(t, "Go CI gate test binary time limit", mustRead(t, ".github/ci/go_test_gate.py"),
 		"\nTIME_LIMIT = \"60m\"\n",
 		"command = [\"go\", \"test\", \"-json\", \"-timeout=\" + TIME_LIMIT] + arguments\n",
+		"\nSLOWEST_SHOWN = 5\n",
+		"\nWARN_AFTER_SECONDS = TIME_LIMIT_SECONDS // 2\n",
 	)
 	for _, path := range []string{
 		".github/ci/environment-only-tests.txt",

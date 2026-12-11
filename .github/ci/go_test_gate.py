@@ -159,6 +159,15 @@ The observed run
     its own writes into the same record, and the gate then fails. Nothing
     here is a defence against a test that forges the record or that output.
 
+Times
+    After every go test that runs tests, the gate names the slowest
+    top-level tests of each package that go test reported on, with the
+    seconds that go test reported for each, so the log shows where the time
+    of a package went even when its run passed. It warns when a test binary
+    ran for more than half of its time limit, TIME_LIMIT below: the warning
+    is a line that GitHub shows on the page of the run, and it does not
+    change the exit status.
+
 Units
     The work of the two modes falls into units that do not depend on each
     other. The plan for a list and PACKAGES holds them in this order:
@@ -308,6 +317,24 @@ VERDICTS = ("pass", "fail", "skip")
 # binary still stops within 60 minutes, inside the job's own time limit in
 # each workflow that runs the gate, so the log shows where it hung.
 TIME_LIMIT = "60m"
+
+# TIME_LIMIT in seconds. TIME_LIMIT is a whole number of minutes.
+TIME_LIMIT_SECONDS = int(re.fullmatch(r"([1-9][0-9]*)m", TIME_LIMIT).group(1)) * 60
+
+# After every go test that runs tests, the gate names the slowest top-level
+# tests of each package that reported on, with the seconds that go test
+# reported for each, so a log shows where the time of a package went even
+# when its run passed. It names this many of them.
+SLOWEST_SHOWN = 5
+
+# A test binary that runs for more than this many seconds gets a warning,
+# which GitHub shows on the page of the run, whatever came of the run. The
+# limit is meant to be about twice the slowest run that ended, see
+# TIME_LIMIT, so a run past half of it shows that the margin is going. The
+# warning comes while the assumption of TIME_LIMIT can still hold, which it
+# does up to a slowest run of (TIME_LIMIT - 488 s) / 1.5, 2075 seconds for
+# 60 minutes.
+WARN_AFTER_SECONDS = TIME_LIMIT_SECONDS // 2
 
 # The observed run. See "The observed run" above.
 #
@@ -522,6 +549,11 @@ class Run:
         # How go test says the package ended: pass, fail, or skip for a
         # package without test files. None when it did not say.
         self.ended = None
+        # The seconds that go test reported for every top-level test that
+        # reported a verdict, and for the test binary as a whole, when it
+        # said. A test binary that a test stops reports the latter too.
+        self.seconds = {}
+        self.binary_seconds = None
 
 
 def said(outputs):
@@ -534,14 +566,49 @@ def said(outputs):
     return lines[0][:240] + more
 
 
+def elapsed(event):
+    """Return the seconds that a go test event reports, or None when it
+    reports none."""
+    value = event.get("Elapsed")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def report_times(runs):
+    """Write to the log, for every package of one go test that reported on,
+    its slowest top-level tests, and a warning when its test binary ran for
+    more than WARN_AFTER_SECONDS."""
+    for package in sorted(runs):
+        if package == "":
+            continue
+        result = runs[package]
+        if result.seconds:
+            slowest = sorted(result.seconds.items(), key=lambda item: (-item[1], item[0]))
+            emit(
+                "slowest tests of %s in this run: %s"
+                % (
+                    package,
+                    ", ".join("%s %.2f s" % (test, seconds) for test, seconds in slowest[:SLOWEST_SHOWN]),
+                )
+            )
+        if result.binary_seconds is not None and result.binary_seconds > WARN_AFTER_SECONDS:
+            emit(
+                "::warning title=Test binary near its time limit::%s ran for %.0f s, more than "
+                "half of the time limit of %s for a test binary; review TIME_LIMIT in "
+                ".github/ci/go_test_gate.py" % (package, result.binary_seconds, TIME_LIMIT)
+            )
+
+
 def go_test_json(arguments, variables=None):
     """Run "go test -json" with the gate's TIME_LIMIT and the given arguments.
 
     Writes to the log what plain "go test" would: everything that belongs to
     no test, and the output of every top-level test that does not end with
-    pass or skip, its subtests included. Returns the exit status and a Run
-    for every package that go test reported on, by import path. variables
-    holds environment variables to set for this command alone.
+    pass or skip, its subtests included. Then writes what report_times
+    writes. Returns the exit status and a Run for every package that go test
+    reported on, by import path. variables holds environment variables to
+    set for this command alone.
     """
     command = ["go", "test", "-json", "-timeout=" + TIME_LIMIT] + arguments
     show(command, variables)
@@ -581,6 +648,7 @@ def go_test_json(arguments, variables=None):
                 result.finished = True
             if action in VERDICTS:
                 result.ended = action
+                result.binary_seconds = elapsed(event)
             continue
         top = test.split("/")[0]
         started.add(test)
@@ -601,6 +669,9 @@ def go_test_json(arguments, variables=None):
             if action == "skip":
                 result.skipped[test] = said(own)
             if test == top:
+                seconds = elapsed(event)
+                if seconds is not None:
+                    result.seconds[test] = seconds
                 kept = pending.pop((package, top), [])
                 if action == "fail" and kept:
                     emit("".join(kept).rstrip("\n"))
@@ -608,6 +679,7 @@ def go_test_json(arguments, variables=None):
     for key in sorted(pending):
         # A test that began and reported no verdict: the test binary stopped.
         emit("".join(pending[key]).rstrip("\n"))
+    report_times(runs)
     return status, runs
 
 

@@ -194,7 +194,11 @@ from a stall of about 8 minutes inside one run. The limit assumes a runner 50
 percent slower than the slowest run that ended, with one such stall on top;
 `.github/ci/go_test_gate.py` names the runs and says when that holds. A test binary
 that runs longer panics with the stacks of its goroutines inside the shard
-job's own limit of 120 minutes, so the log shows where it hung.
+job's own limit of 120 minutes, so the log shows where it hung. After every
+`go test` that runs tests, the gate names the five slowest top-level tests of
+each package with the seconds that `go test` reported for them, and it warns
+on the page of the run when a test binary ran for more than half of its time
+limit; the warning does not fail the run.
 `.github/ci/go_test_gate_selftest.py` checks these behaviors on every run, in
 the job beside the shards. It also holds the workflow file by its SHA-256, so
 every edit of the workflow has to change that value in the same change.

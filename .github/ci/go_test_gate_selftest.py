@@ -1706,6 +1706,146 @@ class GateGivesEveryTestBinaryItsTimeLimit(GateCase):
         # The run of synth/a with its entry skipped, its observed run, and
         # the run of the package without entries.
         self.assertEqual(self.time_limited(output), 3, output)
+        # Each of those runs names the slowest tests of its package.
+        times = re.findall(r"(?m)^slowest tests of (\S+) in this run: (.*)$", output)
+        self.assertEqual(sorted(package for package, _ in times), ["synth/a", "synth/a", "synth/b"], output)
+        for package, named in times:
+            self.assertRegex(named, r"^Test\w+ \d+\.\d\d s(, Test\w+ \d+\.\d\d s)*$")
+            tests = re.findall(r"(Test\w+) \d+\.\d\d s", named)
+            expected = {"synth/a": ["TestPortable", "TestPreflight"], "synth/b": ["TestOther"]}
+            self.assertEqual(sorted(tests), expected[package], named)
+        self.assertNotIn("::warning", output)
+
+
+def run_go_test_json(events, arguments=("synth/a",), status=0):
+    """Call go_test_json of the gate, in a Python of its own, with a stand-in
+    for go first on PATH that writes the given events of "go test -json" and
+    exits with the given status. Return the exit status that go_test_json
+    returned and what the gate wrote."""
+    with tempfile.TemporaryDirectory() as directory:
+        bin_dir = os.path.join(directory, "bin")
+        os.mkdir(bin_dir)
+        events_path = os.path.join(directory, "events.json")
+        with open(events_path, "w", encoding="utf-8") as handle:
+            handle.write("".join(json.dumps(event) + "\n" for event in events))
+        go = os.path.join(bin_dir, "go")
+        with open(go, "w", encoding="utf-8") as handle:
+            handle.write('#!/bin/sh\ncat "$GATE_SELFTEST_EVENTS"\nexit %d\n' % status)
+        os.chmod(go, 0o755)
+        environment = dict(os.environ)
+        environment["PATH"] = bin_dir + os.pathsep + environment.get("PATH", "")
+        environment["GATE_SELFTEST_EVENTS"] = events_path
+        code = (
+            "import importlib.util, sys\n"
+            "spec = importlib.util.spec_from_file_location('go_test_gate', sys.argv[1])\n"
+            "gate = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(gate)\n"
+            "status, runs = gate.go_test_json(sys.argv[2:])\n"
+            "print('go_test_json returned %d' % status)\n"
+        )
+        done = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", code, GATE] + list(arguments),
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=directory,
+        )
+        if done.returncode != 0:
+            raise AssertionError(done.stderr.decode("utf-8", "replace"))
+        output = done.stdout.decode("utf-8")
+        found = re.findall(r"(?m)^go_test_json returned (\d+)$", output)
+        if len(found) != 1:
+            raise AssertionError(output)
+        return int(found[0]), output
+
+
+def verdict(package, test, action, seconds):
+    """Return the event with which go test reports a verdict."""
+    event = {"Action": action, "Package": package}
+    if test is not None:
+        event["Test"] = test
+    if seconds is not None:
+        event["Elapsed"] = seconds
+    return event
+
+
+class GateReportsWhereTheTimeWent(unittest.TestCase):
+    """After every go test that runs tests, the gate names the slowest
+    top-level tests of each package, and warns when a test binary ran for
+    more than half of its time limit, without changing the exit status."""
+
+    def test_the_slowest_top_level_tests_of_each_package_are_named(self):
+        events = [
+            # The packages are named in the order of their import paths.
+            verdict("synth/b", "TestZ", "pass", 0.0),
+            verdict("synth/b", None, "pass", 1.0),
+            # Equal times are named in the order of the names.
+            verdict("synth/a", "TestC", "fail", 3.25),
+            {"Action": "run", "Package": "synth/a", "Test": "TestB"},
+            {"Action": "run", "Package": "synth/a", "Test": "TestB/x"},
+            # A subtest is never named, however slow.
+            verdict("synth/a", "TestB/x", "pass", 9.0),
+            verdict("synth/a", "TestB", "pass", 3.25),
+            verdict("synth/a", "TestA", "pass", 0.5),
+            # An event that names no package is named with none.
+            {"Action": "pass", "Test": "TestQ", "Elapsed": 4.0},
+            verdict("synth/a", "TestD", "skip", 0.01),
+            verdict("synth/a", "TestE", "pass", 2),
+            verdict("synth/a", "TestF", "pass", 1.0),
+            # A test that reports no number of seconds is not named.
+            verdict("synth/a", "TestG", "pass", None),
+            verdict("synth/a", "TestH", "pass", True),
+            verdict("synth/a", "TestI", "pass", "7"),
+            verdict("synth/a", None, "fail", 10.0),
+            # A package without test files names nothing.
+            verdict("synth/c", None, "skip", 0.0),
+        ]
+        status, output = run_go_test_json(events, ("synth/a", "synth/b", "synth/c"), status=1)
+        self.assertEqual(status, 1, output)
+        self.assertEqual(
+            re.findall(r"(?m)^slowest tests of .*$", output),
+            [
+                "slowest tests of synth/a in this run: TestB 3.25 s, TestC 3.25 s, "
+                "TestE 2.00 s, TestF 1.00 s, TestA 0.50 s",
+                "slowest tests of synth/b in this run: TestZ 0.00 s",
+            ],
+        )
+        self.assertNotIn("::warning", output)
+
+    def test_a_test_binary_past_half_of_its_time_limit_gets_a_warning(self):
+        warning = (
+            "::warning title=Test binary near its time limit::synth/a ran for %s s, more than "
+            "half of the time limit of 60m for a test binary; review TIME_LIMIT in "
+            ".github/ci/go_test_gate.py"
+        )
+        for action, seconds, shown in (
+            ("pass", 1800, None),
+            ("pass", 1800.0, None),
+            ("pass", 1800.01, "1800"),
+            ("pass", 1801.4, "1801"),
+            ("fail", 3600.2, "3600"),
+            ("pass", None, None),
+            ("pass", True, None),
+            ("pass", "2000", None),
+        ):
+            with self.subTest(action=action, seconds=seconds):
+                events = [
+                    verdict("synth/a", "TestA", action, 1.0),
+                    verdict("synth/a", None, action, seconds),
+                ]
+                status, output = run_go_test_json(events)
+                self.assertEqual(status, 0, output)
+                warnings = re.findall(r"(?m)^::warning.*$", output)
+                self.assertEqual(warnings, [] if shown is None else [warning % shown], output)
+
+    def test_the_warning_comes_at_half_of_the_time_limit(self):
+        spec = importlib.util.spec_from_file_location("go_test_gate", GATE)
+        gate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate)
+        self.assertEqual(gate.TIME_LIMIT, "60m")
+        self.assertEqual(gate.TIME_LIMIT_SECONDS, 3600)
+        self.assertEqual(gate.WARN_AFTER_SECONDS, 1800)
+        self.assertEqual(gate.SLOWEST_SHOWN, 5)
 
 
 class GateShowsEveryTestItSkipped(GateCase):
