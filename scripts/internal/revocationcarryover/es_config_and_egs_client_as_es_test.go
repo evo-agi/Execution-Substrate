@@ -100,22 +100,56 @@ func TestAppliesEveryEGSClientSettingOfES(t *testing.T) {
 	}
 }
 
-// TestBuildsItsEGSClientWithTheFieldsESSets compares, in the source, the
-// http.Client, http.Transport and tls.Config that ES builds for EGS
-// (es/admission/service.go, newDependencyClient) with the ones
-// servedRevocations builds: each literal must set the same fields, and
-// neither function may set a field of one of these types after its literal
-// (literalFields lists the ways it catches); newDependencyClient is also
-// pinned whole. A setting the side-by-side test cannot see from inside one test
-// process fails here: a proxy from the environment (Go reads it once per
-// process and never uses it for a loopback address), and any other field one
-// side gains. The values come from the same es.json fields on both sides,
-// and TestReadsEGSsListExactlyWhenESDoes tries them.
-// TestClientFieldGuardShapes lists the shapes this catches and the ones it
-// does not claim.
+// TestBuildsItsEGSClientWithTheFieldsESSets holds the command's EGS client to
+// ES's in the source. ES's newDependencyClient (es/admission/service.go) and
+// the command's servedRevocations are each pinned whole, as gofmt text
+// without comments, together with the import path of each package each one
+// names: a change to how either side builds its client, or to how the
+// command asks EGS, fails here until a person has made the two sides agree
+// again and updated the pins. This is for what the side-by-side test cannot
+// see from inside one test process: a proxy from the environment (Go reads it
+// once per process and never uses it for a loopback address), and any other
+// setting one side gains. The http.Client, http.Transport and tls.Config
+// literals of the two sides must also set the same fields, so that a pin
+// updated for a field ES sets in its literal still fails until the command
+// sets it too. The pins replace a guard over the ways a field can be set
+// after its literal, past which three audits of #122 found more shapes (F2,
+// A02-1, A03-1).
+//
+// Not claimed: process-wide settings the command's binary runs with (a
+// //go:debug line, the GODEBUG variable), and what ES's
+// observability.WrapRoundTripper does around its transport.
 func TestBuildsItsEGSClientWithTheFieldsESSets(t *testing.T) {
-	es := literalFieldsIn(t, "es/admission/service.go", "newDependencyClient")
-	command := literalFieldsIn(t, "scripts/internal/revocationcarryover/main.go", "servedRevocations")
+	const esRel, commandRel = "es/admission/service.go", "scripts/internal/revocationcarryover/main.go"
+	if got := funcSource(t, esRel, "newDependencyClient"); got != wantDependencyClient {
+		t.Fatalf("ES builds its EGS client as\n%s\nmake servedRevocations build its client and check the settings the same way (and give TestReadsEGSsListExactlyWhenESDoes a case for the change), then update wantDependencyClient and wantServedRevocations", got)
+	}
+	if got := funcSource(t, commandRel, "servedRevocations"); got != wantServedRevocations {
+		t.Fatalf("the command builds its EGS client and asks EGS as\n%s\nkeep its client as ES's newDependencyClient builds its own (wantDependencyClient), then update wantServedRevocations", got)
+	}
+	for _, pin := range []struct {
+		rel, fn string
+		want    map[string]string
+	}{
+		{esRel, "newDependencyClient", map[string]string{
+			"esconfig": "execution-substrate/es/config", "fmt": "fmt", "http": "net/http", "observability": "execution-substrate/internal/observability",
+			"os": "os", "strings": "strings", "time": "time", "tls": "crypto/tls", "url": "net/url", "x509": "crypto/x509",
+		}},
+		{commandRel, "servedRevocations", map[string]string{
+			"egscontract": "execution-substrate/egs/contract", "esconfig": "execution-substrate/es/config", "fmt": "fmt", "http": "net/http", "io": "io",
+			"json": "encoding/json", "os": "os", "time": "time", "tls": "crypto/tls", "url": "net/url", "x509": "crypto/x509",
+		}},
+	} {
+		got, err := packagesNamed(pin.rel, testutil.Read(t, pin.rel), pin.fn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !maps.Equal(got, pin.want) {
+			t.Fatalf("%s in %s names the packages %v; want %v: its pinned text means what it says only while each name is the same package", pin.fn, pin.rel, got, pin.want)
+		}
+	}
+	es := literalFieldsIn(t, esRel, "newDependencyClient")
+	command := literalFieldsIn(t, commandRel, "servedRevocations")
 	for _, literal := range clientLiterals {
 		if _, ok := es[literal]; !ok {
 			t.Fatalf("ES's newDependencyClient builds no %s literal; update this test to where ES builds its EGS client", literal)
@@ -124,16 +158,30 @@ func TestBuildsItsEGSClientWithTheFieldsESSets(t *testing.T) {
 			t.Fatalf("ES's EGS client sets %s fields %v; the command sets %v: set the same fields as ES in servedRevocations", literal, es[literal], command[literal])
 		}
 	}
-	// The whole of newDependencyClient is pinned too, so that a check ES
-	// adds there on the EGS settings, or any other change to how it builds
-	// the client, is seen (audit 02 of #122, A02-2).
-	if got := funcSource(t, "es/admission/service.go", "newDependencyClient"); got != wantDependencyClient {
-		t.Fatalf("ES builds its EGS client as\n%s\nmake servedRevocations build its client and check the settings the same way (and give TestReadsEGSsListExactlyWhenESDoes a case for the change), then update wantDependencyClient", got)
-	}
 }
 
-// funcSource returns the gofmt text, without comments, of the function named
-// name (no receiver) in the Go file at rel, named from the repository root.
+// funcDeclName names a function as these tests do: its name, or
+// (receiver type).name for a method.
+func funcDeclName(fn *ast.FuncDecl) string {
+	if fn.Recv == nil || len(fn.Recv.List) != 1 {
+		return fn.Name.Name
+	}
+	return "(" + types.ExprString(fn.Recv.List[0].Type) + ")." + fn.Name.Name
+}
+
+// findFunc returns the function of file that funcDeclName calls name.
+func findFunc(file *ast.File, name string) *ast.FuncDecl {
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && funcDeclName(fn) == name {
+			return fn
+		}
+	}
+	return nil
+}
+
+// funcSource returns the gofmt text, without comments, of the function that
+// funcDeclName calls name in the Go file at rel, named from the repository
+// root.
 func funcSource(t *testing.T, rel, name string) string {
 	t.Helper()
 	files := token.NewFileSet()
@@ -141,17 +189,89 @@ func funcSource(t *testing.T, rel, name string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, decl := range file.Decls {
-		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == name {
-			var text strings.Builder
-			if err := format.Node(&text, files, fn); err != nil {
-				t.Fatal(err)
-			}
-			return text.String()
+	fn := findFunc(file, name)
+	if fn == nil {
+		t.Fatalf("%s has no function %s", rel, name)
+	}
+	var text strings.Builder
+	if err := format.Node(&text, files, fn); err != nil {
+		t.Fatal(err)
+	}
+	return text.String()
+}
+
+// packagesNamed returns, for the function fn (as funcDeclName names it) in
+// the Go source, the import path of each package the function names, by the
+// name it uses there, and of each package the file imports with a dot (as
+// ". path"), so that a pin of the function's text also pins what its names
+// mean. An import without a name is taken by the last element of its path,
+// as the standard library and this module name their packages.
+func packagesNamed(name, source, fn string) (map[string]string, error) {
+	file, err := parser.ParseFile(token.NewFileSet(), name, source, 0)
+	if err != nil {
+		return nil, err
+	}
+	decl := findFunc(file, fn)
+	if decl == nil {
+		return nil, fmt.Errorf("%s has no function %s", name, fn)
+	}
+	imported, named := map[string]string{}, map[string]string{}
+	for _, spec := range file.Imports {
+		importPath, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			return nil, err
+		}
+		local := importPath[strings.LastIndex(importPath, "/")+1:]
+		if spec.Name != nil {
+			local = spec.Name.Name
+		}
+		switch local {
+		case "_":
+		case ".":
+			named[". "+importPath] = importPath
+		default:
+			imported[local] = importPath
 		}
 	}
-	t.Fatalf("%s has no function %s", rel, name)
-	return ""
+	ast.Inspect(decl, func(node ast.Node) bool {
+		if selector, ok := node.(*ast.SelectorExpr); ok {
+			if ident, ok := selector.X.(*ast.Ident); ok {
+				if importPath, ok := imported[ident.Name]; ok {
+					named[ident.Name] = importPath
+				}
+			}
+		}
+		return true
+	})
+	return named, nil
+}
+
+// TestPackagesNamedShapes runs packagesNamed on small files: a package the
+// function names is listed by the name and path it is imported with, a dot
+// import is listed whatever the function names, and a package only the file
+// names is not.
+func TestPackagesNamedShapes(t *testing.T) {
+	for _, tc := range []struct {
+		name, imports string
+		want          map[string]string
+	}{
+		{"an import without a name", `"net/http"`, map[string]string{"http": "net/http"}},
+		{"a second name for the same package", `"net/http"; nethttp "net/http"`, map[string]string{"http": "net/http", "nethttp": "net/http"}},
+		{"the name given to another package", `http "example.com/proxied/http"; nethttp "net/http"`, map[string]string{"http": "example.com/proxied/http", "nethttp": "net/http"}},
+		{"a dot import", `"net/http"; nethttp "net/http"; . "example.com/proxied"`, map[string]string{"http": "net/http", "nethttp": "net/http", ". example.com/proxied": "example.com/proxied"}},
+		{"a package only the file names", `"net/http"; nethttp "net/http"; "os"; _ "embed"`, map[string]string{"http": "net/http", "nethttp": "net/http"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := "package p\n\nimport (" + tc.imports + ")\n\nfunc other() { _ = os.Args }\n\nfunc f() {\n\t_ = &http.Transport{}\n\t_ = nethttp.ProxyFromEnvironment\n}\n"
+			if !strings.Contains(tc.imports, "nethttp") {
+				source = strings.Replace(source, "\t_ = nethttp.ProxyFromEnvironment\n", "", 1)
+			}
+			got, err := packagesNamed("p.go", source, "f")
+			if err != nil || !maps.Equal(got, tc.want) {
+				t.Fatalf("packagesNamed = %v, %v; want %v", got, err, tc.want)
+			}
+		})
+	}
 }
 
 // wantDependencyClient is newDependencyClient without its comments.
@@ -200,52 +320,99 @@ const wantDependencyClient = `func newDependencyClient(cfg esconfig.DependencyCo
 	}, nil
 }`
 
-// TestClientFieldGuardShapes runs the guard behind
-// TestBuildsItsEGSClientWithTheFieldsESSets on small sources: each shape
-// literalFields claims is refused, and what it does not claim, a function or
-// method given the value, is listed as passing so that a change to either is
-// seen (audits 01 and 02 of #122, F2 and A02-1).
-func TestClientFieldGuardShapes(t *testing.T) {
+// wantServedRevocations is servedRevocations without its comments.
+const wantServedRevocations = `func servedRevocations(d esconfig.DependencyConfig) ([]string, error) {
+	certificate, err := tls.LoadX509KeyPair(d.ClientCertFile, d.ClientKeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("ask EGS for its list: load ES's client certificate: %v", err)
+	}
+	rootPEM, err := os.ReadFile(d.RootCAFile)
+	if err != nil {
+		return nil, fmt.Errorf("ask EGS for its list: read the root CA: %v", err)
+	}
+	rootCAs := x509.NewCertPool()
+	if !rootCAs.AppendCertsFromPEM(rootPEM) {
+		return nil, fmt.Errorf("ask EGS for its list: %s holds no certificate", d.RootCAFile)
+	}
+	base, err := url.Parse(d.BaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("ask EGS for its list: %v", err)
+	}
+	transport := &http.Transport{TLSClientConfig: &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		RootCAs:      rootCAs,
+		ServerName:   d.ServerName,
+		Certificates: []tls.Certificate{certificate},
+	}}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{
+		Timeout:   time.Duration(d.TimeoutSeconds) * time.Second,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	response, err := client.Get(base.ResolveReference(&url.URL{Path: "/v1/trust-model"}).String())
+	if err != nil {
+		return nil, fmt.Errorf("ask EGS for its list: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("ask EGS for its list: EGS answered %d", response.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxTrustModelBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("ask EGS for its list: read the answer: %v", err)
+	}
+	if len(body) > maxTrustModelBytes {
+		return nil, fmt.Errorf("ask EGS for its list: the answer is larger than %d bytes", maxTrustModelBytes)
+	}
+	var answer struct {
+		RuntimeTrust  egscontract.RuntimeTrustPolicy ` + "`" + `json:"runtime_trust"` + "`" + `
+		Algorithm     string                         ` + "`" + `json:"algorithm"` + "`" + `
+		KeyID         string                         ` + "`" + `json:"key_id"` + "`" + `
+		PayloadDigest string                         ` + "`" + `json:"payload_digest"` + "`" + `
+		Signature     string                         ` + "`" + `json:"signature"` + "`" + `
+		Publication   json.RawMessage                ` + "`" + `json:"publication,omitempty"` + "`" + `
+	}
+	if err := decodeStrict(body, &answer); err != nil {
+		return nil, fmt.Errorf("ask EGS for its list: decode the answer: %v", err)
+	}
+	if err := answer.RuntimeTrust.Validate(); err != nil {
+		return nil, fmt.Errorf("ask EGS for its list: %v", err)
+	}
+	return answer.RuntimeTrust.Normalized().ArtifactPolicy.RevokedArtifacts, nil
+}`
+
+// TestLiteralFieldsShapes runs literalFields on small sources: it lists the
+// fields set in each literal of the three types, in function literals too,
+// and refuses a type built twice or with an unkeyed field. A field set after
+// its literal is not its concern: the source pins see that.
+func TestLiteralFieldsShapes(t *testing.T) {
 	for _, tc := range []struct {
 		name, body string
+		want       map[string][]string
 		refused    string
 	}{
-		{"the literal only", `transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}; _ = &http.Client{Transport: transport}`, ""},
-		{"a field set through the variable", `transport := &http.Transport{}; transport.Proxy = http.ProxyFromEnvironment`, "sets Proxy"},
-		{"a var declaration", `var transport = &http.Transport{}; transport.Proxy = nil`, "sets Proxy"},
-		{"a var declaration with a type", `var transport *http.Transport = &http.Transport{}; transport.Proxy = nil`, "sets Proxy"},
-		{"an alias", `transport := &http.Transport{}; alias := transport; alias.Proxy = nil`, "sets Proxy"},
-		{"a type assertion", `client := &http.Client{Transport: &http.Transport{}}; client.Transport.(*http.Transport).Proxy = nil`, "sets Proxy"},
-		{"parentheses and a star", `transport := &http.Transport{}; (*transport).Proxy = nil`, "sets Proxy"},
-		{"an index", `transports := []*http.Transport{{}}; transports[0].Proxy = nil`, "sets Proxy"},
-		{"a nested TLS field", `transport := &http.Transport{TLSClientConfig: &tls.Config{}}; transport.TLSClientConfig.InsecureSkipVerify = true`, "sets InsecureSkipVerify"},
-		{"a client field", `client := &http.Client{}; client.CheckRedirect = nil`, "sets CheckRedirect"},
-		{"a field set in a multiple assignment", `transport := &http.Transport{}; n, transport.Proxy = 1, nil; _ = n`, "sets Proxy"},
-		{"a field set with an operator", `transport := &http.Transport{}; transport.MaxIdleConns += 1`, "sets MaxIdleConns"},
-		{"a field changed with ++", `transport := &http.Transport{}; transport.MaxIdleConns++`, "changes MaxIdleConns"},
-		{"a field changed with --", `config := &tls.Config{}; config.MinVersion--`, "changes MinVersion"},
-		{"a field set by a range clause", `transport := &http.Transport{}; for _, transport.Proxy = range proxies {}`, "sets Proxy"},
-		{"a field set by a range key", `client := &http.Client{}; for client.Timeout = range timeouts {}`, "sets Timeout"},
-		{"a pointer to a field", `transport := &http.Transport{}; proxy := &transport.Proxy; *proxy = nil`, "takes the address of Proxy"},
-		{"a pointer to a field in parentheses", `transport := &http.Transport{}; use(&(transport.Proxy))`, "takes the address of Proxy"},
-		{"a write through a pointer", `transport := &http.Transport{}; *transport = *other`, "writes through a pointer"},
-		{"a write through a pointer in parentheses", `transport := &http.Transport{}; (*transport) = http.Transport{}`, "writes through a pointer"},
-		{"the variable given a new value", `transport := &http.Transport{}; transport = other.Clone()`, "gives transport a new value"},
-		{"a var given a new value", `var config = &tls.Config{}; config = nil`, "gives config a new value"},
-		{"a field set in a function literal", `transport := &http.Transport{}; func() { transport.Proxy = nil }()`, "sets Proxy"},
-		{"a literal built twice", `_ = &tls.Config{}; _ = &tls.Config{}`, "builds tls.Config twice"},
-		{"an unkeyed field", `_ = http.Client{nil, nil, nil, 0}`, "unkeyed"},
-		{"not claimed: a helper given the value", `transport := &http.Transport{}; useProxy(transport)`, ""},
-		{"not claimed: a method given the value", `transport := &http.Transport{}; transport.RegisterProtocol("x", nil)`, ""},
-		{"not claimed: reflection", `transport := &http.Transport{}; reflect.ValueOf(transport).Elem().FieldByName("Proxy").Set(proxy)`, ""},
-		{"not claimed: a wrapping round tripper", `transport := &http.Transport{}; _ = &http.Client{Transport: wrap(transport)}`, ""},
-		{"not refused: another variable given a new value", `transport := &http.Transport{}; other := transport; other = nil; _ = other`, ""},
+		{"one literal of each type", `_ = &http.Client{Timeout: 1, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: nil, MinVersion: 1}}}`,
+			map[string][]string{"http.Client": {"Timeout", "Transport"}, "http.Transport": {"TLSClientConfig"}, "tls.Config": {"MinVersion", "RootCAs"}}, ""},
+		{"a literal in a function literal", `build := func() *tls.Config { return &tls.Config{ServerName: "egs"} }; _ = build()`,
+			map[string][]string{"tls.Config": {"ServerName"}}, ""},
+		{"a field set after its literal", `transport := &http.Transport{}; transport.Proxy = nil`,
+			map[string][]string{"http.Transport": {}}, ""},
+		{"a literal built twice", `_ = &tls.Config{}; _ = &tls.Config{}`, nil, "builds tls.Config twice"},
+		{"an unkeyed field", `_ = http.Client{nil, nil, nil, 0}`, nil, "unkeyed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			source := "package p\n\nfunc f() {\n\tvar n int\n\t_ = n\n\t" + tc.body + "\n}\n"
-			_, err := literalFields("p.go", source, "f")
-			if tc.refused == "" && err != nil || tc.refused != "" && (err == nil || !strings.Contains(err.Error(), tc.refused)) {
-				t.Fatalf("guard: %v; want refused %q", err, tc.refused)
+			got, err := literalFields("p.go", "package p\n\nfunc f() {\n\t"+tc.body+"\n}\n", "f")
+			if tc.refused != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.refused) {
+					t.Fatalf("literalFields: %v; want refused %q", err, tc.refused)
+				}
+				return
+			}
+			if err != nil || !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("literalFields = %v, %v; want %v", got, err, tc.want)
 			}
 		})
 	}
@@ -253,19 +420,9 @@ func TestClientFieldGuardShapes(t *testing.T) {
 
 var clientLiterals = []string{"http.Client", "http.Transport", "tls.Config"}
 
-// clientFieldNames are the fields of the three types the guard watches.
-var clientFieldNames = func() map[string]bool {
-	names := map[string]bool{}
-	for _, value := range []any{http.Client{}, http.Transport{}, tls.Config{}} {
-		kind := reflect.TypeOf(value)
-		for i := 0; i < kind.NumField(); i++ {
-			if kind.Field(i).IsExported() {
-				names[kind.Field(i).Name] = true
-			}
-		}
-	}
-	return names
-}()
+// partKeys are the JSON keys of the two parts and of the objects that hold
+// them.
+var partKeys = map[string]bool{"verification": true, "provenance": true, "dependencies": true, "execution_governance": true}
 
 // literalFieldsIn is literalFields on the Go file at rel, named from the
 // repository root, and fails the test on its error.
@@ -280,195 +437,69 @@ func literalFieldsIn(t *testing.T, rel, fn string) map[string][]string {
 
 // literalFields returns, for the function named fn in source, the sorted
 // field names set in each http.Client, http.Transport and tls.Config
-// composite literal. It refuses, in that function and the function literals
-// in it:
-//   - one of those literals built twice, or with an unkeyed field;
-//   - a field named as one of those types' fields set after its literal:
-//     by an assignment (a range clause with = too), with ++ or --, or by
-//     taking its address, however the field is reached (a variable, an alias,
-//     a var declaration, a type assertion, parentheses, a star, an index);
-//   - any write through a pointer (*p = v), which can set a field or a whole
-//     value without naming either;
-//   - a new value given to a variable that holds one of those literals.
-//
-// It does not claim what a function or method given the value does with it
-// (a helper, a method such as RegisterProtocol, reflection, a wrapping round
-// tripper): TestClientFieldGuardShapes lists those as passing.
+// composite literal in it (function literals included). It refuses one of
+// those types built twice, or with an unkeyed field, so that each type has
+// one list to compare. It is not a guard: the source pins are.
 func literalFields(name, source, fn string) (map[string][]string, error) {
-	files := token.NewFileSet()
-	file, err := parser.ParseFile(files, name, source, 0)
+	file, err := parser.ParseFile(token.NewFileSet(), name, source, 0)
 	if err != nil {
 		return nil, err
 	}
-	var body *ast.BlockStmt
-	for _, decl := range file.Decls {
-		if f, ok := decl.(*ast.FuncDecl); ok && f.Recv == nil && f.Name.Name == fn {
-			body = f.Body
-		}
-	}
-	if body == nil {
+	decl := findFunc(file, fn)
+	if decl == nil {
 		return nil, fmt.Errorf("%s has no function %s", name, fn)
 	}
-	line := func(node ast.Node) int { return files.PositionFor(node.Pos(), false).Line }
-	// clientField returns the name of the first field of the three types
-	// on the way into expr, however it is reached.
-	clientField := func(expr ast.Expr) (string, bool) {
-		for expr != nil {
-			switch e := expr.(type) {
-			case *ast.SelectorExpr:
-				if clientFieldNames[e.Sel.Name] {
-					return e.Sel.Name, true
-				}
-				expr = e.X
-			case *ast.ParenExpr:
-				expr = e.X
-			case *ast.StarExpr:
-				expr = e.X
-			case *ast.IndexExpr:
-				expr = e.X
-			case *ast.TypeAssertExpr:
-				expr = e.X
-			default:
-				expr = nil
-			}
-		}
-		return "", false
-	}
-	isClientLiteral := func(expr ast.Expr) bool {
-		if unary, ok := expr.(*ast.UnaryExpr); ok && unary.Op == token.AND {
-			expr = unary.X
-		}
-		literal, ok := expr.(*ast.CompositeLit)
-		if !ok {
-			return false
+	fields := map[string][]string{}
+	var refused error
+	ast.Inspect(decl.Body, func(node ast.Node) bool {
+		literal, ok := node.(*ast.CompositeLit)
+		if !ok || refused != nil {
+			return refused == nil
 		}
 		selector, ok := literal.Type.(*ast.SelectorExpr)
 		if !ok {
-			return false
+			return true
 		}
 		pkg, ok := selector.X.(*ast.Ident)
-		return ok && slices.Contains(clientLiterals, pkg.Name+"."+selector.Sel.Name)
-	}
-	// holders are the variables declared with one of the literals as value.
-	holders := map[string]bool{}
-	ast.Inspect(body, func(node ast.Node) bool {
-		switch n := node.(type) {
-		case *ast.AssignStmt:
-			if n.Tok == token.DEFINE && len(n.Lhs) == len(n.Rhs) {
-				for i, value := range n.Rhs {
-					if ident, ok := n.Lhs[i].(*ast.Ident); ok && isClientLiteral(value) {
-						holders[ident.Name] = true
-					}
-				}
-			}
-		case *ast.ValueSpec:
-			if len(n.Names) == len(n.Values) {
-				for i, value := range n.Values {
-					if isClientLiteral(value) {
-						holders[n.Names[i].Name] = true
-					}
-				}
-			}
+		if !ok || !slices.Contains(clientLiterals, pkg.Name+"."+selector.Sel.Name) {
+			return true
 		}
-		return true
-	})
-	fields := map[string][]string{}
-	var refused error
-	write := func(target ast.Expr, how string) {
-		if refused != nil {
-			return
-		}
-		if field, ok := clientField(target); ok {
-			refused = fmt.Errorf("%s in %s %s %s after building its value (line %d): set it in the literal", fn, name, how, field, line(target))
-			return
-		}
-		inner := ast.Unparen(target)
-		if _, ok := inner.(*ast.StarExpr); ok {
-			refused = fmt.Errorf("%s in %s writes through a pointer (line %d): set the field in its literal", fn, name, line(target))
-			return
-		}
-		if ident, ok := inner.(*ast.Ident); ok && holders[ident.Name] {
-			refused = fmt.Errorf("%s in %s gives %s a new value after building it (line %d)", fn, name, ident.Name, line(target))
-		}
-	}
-	ast.Inspect(body, func(node ast.Node) bool {
-		if refused != nil {
+		typeName := pkg.Name + "." + selector.Sel.Name
+		if _, seen := fields[typeName]; seen {
+			refused = fmt.Errorf("%s builds %s twice in %s", fn, typeName, name)
 			return false
 		}
-		switch n := node.(type) {
-		case *ast.CompositeLit:
-			selector, ok := n.Type.(*ast.SelectorExpr)
+		names := []string{}
+		for _, element := range literal.Elts {
+			pair, ok := element.(*ast.KeyValueExpr)
 			if !ok {
-				return true
-			}
-			pkg, ok := selector.X.(*ast.Ident)
-			if !ok {
-				return true
-			}
-			literal := pkg.Name + "." + selector.Sel.Name
-			if !slices.Contains(clientLiterals, literal) {
-				return true
-			}
-			if _, seen := fields[literal]; seen {
-				refused = fmt.Errorf("%s builds %s twice in %s", fn, literal, name)
+				refused = fmt.Errorf("%s builds %s in %s with an unkeyed field", fn, typeName, name)
 				return false
 			}
-			names := []string{}
-			for _, element := range n.Elts {
-				pair, ok := element.(*ast.KeyValueExpr)
-				if !ok {
-					refused = fmt.Errorf("%s builds %s in %s with an unkeyed field", fn, literal, name)
-					return false
-				}
-				names = append(names, pair.Key.(*ast.Ident).Name)
-			}
-			slices.Sort(names)
-			fields[literal] = names
-		case *ast.AssignStmt:
-			if n.Tok != token.DEFINE {
-				for _, target := range n.Lhs {
-					write(target, "sets")
-				}
-			} else {
-				for _, target := range n.Lhs {
-					if _, ok := target.(*ast.Ident); !ok {
-						write(target, "sets")
-					}
-				}
-			}
-		case *ast.IncDecStmt:
-			write(n.X, "changes")
-		case *ast.RangeStmt:
-			if n.Tok == token.ASSIGN {
-				for _, target := range []ast.Expr{n.Key, n.Value} {
-					if target != nil {
-						write(target, "sets")
-					}
-				}
-			}
-		case *ast.UnaryExpr:
-			if n.Op == token.AND {
-				if field, ok := clientField(n.X); ok {
-					refused = fmt.Errorf("%s in %s takes the address of %s (line %d): set it in the literal", fn, name, field, line(n))
-					return false
-				}
-			}
+			names = append(names, pair.Key.(*ast.Ident).Name)
 		}
+		slices.Sort(names)
+		fields[typeName] = names
 		return true
 	})
 	return fields, refused
 }
 
 // TestFollowsEveryPlaceESReadsItsParts pins every place where code that
-// imports ES's config package reads verification.provenance or
+// imports ES's config package names verification.provenance or
 // dependencies.execution_governance, and what it does there (partReadSites
 // says exactly what is pinned). The command reads both parts as ES's loader
 // does, checks them with their own Validate and builds its provenance key and
 // EGS client as ES builds its own; a check made anywhere else would leave it
 // accepting what ES refuses, as the copy of the checks did before this test
-// (audits 01 and 02 of #122, F4 and A02-2). A change fails this test until
-// the command does the same and the list here is updated.
+// (audits 01, 02 and 03 of #122, F4, A02-2 and A03-2). A change fails this
+// test until the command does the same and the list here is updated. The one
+// function ES gives part of a part that the command does not call itself,
+// validateAgainstConfig, is pinned by its source (audit 03 of #122, O1).
 func TestFollowsEveryPlaceESReadsItsParts(t *testing.T) {
+	if got := funcSource(t, "es/config/workload_grants.go", "(WorkloadGrantsConfig).validateAgainstConfig"); got != wantValidateAgainstConfig {
+		t.Fatalf("ES checks verification.provenance.key_id against its workload grants as\n%s\nif it now refuses a key ID that provenanceKey accepts, make the command refuse it too, then update wantValidateAgainstConfig", got)
+	}
 	want := []string{
 		"es/admission/reliable_submit_operational_admission.go (*Service).confirmOperationalAdmission uses .egsClient in: s.egsClient",
 		"es/admission/reliable_submit_operational_admission.go (*Service).confirmOperationalAdmission uses .egsClient in: s.egsClient.client",
@@ -486,6 +517,10 @@ func TestFollowsEveryPlaceESReadsItsParts(t *testing.T) {
 		"es/config/config.go (Config).Validate reads c.Dependencies.ExecutionGovernance in: err := c.Dependencies.ExecutionGovernance.Validate(\"dependencies.execution_governance\")",
 		"es/config/config.go (Config).Validate reads c.Verification.Provenance in: err := c.AdmissionPolicy.WorkloadGrants.validateAgainstConfig(\"admission_policy.workload_grants\", c.Verification.Provenance.KeyID, c.Authorization.AllowedSPIFFEPathPrefixes)",
 		"es/config/config.go (Config).Validate reads c.Verification.Provenance in: err := c.Verification.Provenance.Validate(\"verification.provenance\")",
+		"es/config/config.go (package level) tags Dependencies DependenciesConfig `json:\"dependencies\"`",
+		"es/config/config.go (package level) tags ExecutionGovernance DependencyConfig `json:\"execution_governance\"`",
+		"es/config/config.go (package level) tags Provenance SignerVerifierConfig `json:\"provenance\"`",
+		"es/config/config.go (package level) tags Verification VerificationConfig `json:\"verification\"`",
 	}
 	sources := esConfigImporterSources(t)
 	for _, rel := range []string{"cmd/es/main.go", "es/admission/service.go", "es/app/app.go", "es/config/config.go"} {
@@ -498,15 +533,31 @@ func TestFollowsEveryPlaceESReadsItsParts(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !slices.Equal(got, want) {
-		t.Fatalf("ES reads verification.provenance or dependencies.execution_governance, or uses what it builds from them, at\n%s\nwant\n%s\nmake the carry-over command read and check the part as each changed place does, then update this list", strings.Join(got, "\n"), strings.Join(want, "\n"))
+		t.Fatalf("ES names verification.provenance or dependencies.execution_governance, or uses what it builds from them, at\n%s\nwant\n%s\nmake the carry-over command read and check the part as each changed place does, then update this list", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
+
+// wantValidateAgainstConfig is WorkloadGrantsConfig.validateAgainstConfig
+// without its comments.
+const wantValidateAgainstConfig = `func (c WorkloadGrantsConfig) validateAgainstConfig(field string, provenanceKeyID string, allowedCallerPrefixes []string) error {
+	provenanceKeyID = strings.TrimSpace(provenanceKeyID)
+	for i, rule := range c.Rules {
+		if rule.SignerKeyID != provenanceKeyID {
+			return fmt.Errorf("%s.rules[%d].signer_key_id must be verification.provenance.key_id, the only key ES admits artifact evidence from", field, i)
+		}
+		caller, err := callerauth.ParseSPIFFEID(rule.CallerPrincipal)
+		if err != nil || !callerallowlist.MatchesAny(caller, allowedCallerPrefixes) {
+			return fmt.Errorf("%s.rules[%d].caller_principal must be a caller authorization.allowed_spiffe_path_prefixes admits", field, i)
+		}
+	}
+	return nil
+}`
 
 // TestPartReadSiteShapes runs partReadSites on a small package shaped like
 // ES's (a part read where a verifier is built, the verifier kept in a field
 // and used elsewhere): each change partReadSites claims changes its list,
 // and each change it does not claim is listed as leaving it the same
-// (audit 02 of #122, A02-2).
+// (audits 02 and 03 of #122, A02-2 and A03-2).
 func TestPartReadSiteShapes(t *testing.T) {
 	const base = `package p
 
@@ -554,9 +605,15 @@ func (s *Service) check(record Record) bool {
 		{"another selector of the field", "verifier := s.verifier\n", "verifier := s.verifier.primary\n", true},
 		{"the field handed on", "return record.KeyID == verifier.keyID", "return record.KeyID == verifier.keyID && verify(s.verifier)", true},
 		{"a package-level read", "func newVerifier(", "var defaultKeyID = loaded.Verification.Provenance.KeyID\n\nfunc newVerifier(", true},
+		{"a read through DecodePart", "\treturn &Service{verifier: verifier}, nil", "\t_, _ = config.DecodePart[config.SignerVerifierConfig](document, \"verification\", \"provenance\")\n\treturn &Service{verifier: verifier}, nil", true},
+		{"a read through DecodePart with a path not written as keys", "\treturn &Service{verifier: verifier}, nil", "\t_, _ = DecodePart[SignerConfig](document, strings.Split(path, \".\")...)\n\treturn &Service{verifier: verifier}, nil", true},
+		{"DecodePart taken as a value", "\treturn &Service{verifier: verifier}, nil", "\tdecode := config.DecodePart[config.DependencyConfig]\n\t_ = decode\n\treturn &Service{verifier: verifier}, nil", true},
+		{"a part named by its key in a map", "\treturn &Service{verifier: verifier}, nil", "\t_ = document[\"execution_governance\"]\n\treturn &Service{verifier: verifier}, nil", true},
+		{"a struct field tagged with a part's key", "func newVerifier(", "type signer struct {\n\tKey SignerConfig `json:\"provenance,omitempty\"`\n}\n\nfunc newVerifier(", true},
 		{"not claimed: a check inside a function given the part", "\treturn &Verifier{keyID: c.KeyID}, nil", "\tif c.KeyID == \"\" {\n\t\treturn nil, nil\n\t}\n\treturn &Verifier{keyID: c.KeyID}, nil", false},
 		{"not claimed: a change around a use of the field", "\tverifier := s.verifier\n", "\tif record.KeyID == \"\" {\n\t\treturn false\n\t}\n\tverifier := s.verifier\n", false},
 		{"not claimed: a check on a local copy of the field", "return record.KeyID == verifier.keyID", "return verifier.keyID != \"\" && record.KeyID == verifier.keyID", false},
+		{"not claimed: a key inside a longer text", "\treturn &Service{verifier: verifier}, nil", "\t_ = `{\"verification\":{\"provenance\":{}}}`\n\treturn &Service{verifier: verifier}, nil", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if strings.Count(base, tc.old) != 1 {
@@ -570,6 +627,18 @@ func (s *Service) check(record Record) bool {
 				t.Fatalf("claimed %t, but partReadSites lists\n%s", tc.claimed, strings.Join(changed, "\n"))
 			}
 		})
+	}
+	// What a read through DecodePart assigns is followed as what a field
+	// read assigns is: a new use of it changes the list.
+	read := strings.Replace(base, "\treturn &Service{verifier: verifier}, nil", "\tpart, err := DecodePart[SignerConfig](document, path...)\n\treturn &Service{verifier: verifier}, nil", 1)
+	used := strings.Replace(read, "&Service{verifier: verifier}", "&Service{verifier: verifier, keyID: part.KeyID}", 1)
+	before, err := partReadSites(map[string]string{"p/p.go": read})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := partReadSites(map[string]string{"p/p.go": used})
+	if err != nil || read == base || used == read || slices.Equal(before, after) {
+		t.Fatalf("a use of what DecodePart read is not followed: %v\n%s", err, strings.Join(after, "\n"))
 	}
 }
 
@@ -627,10 +696,13 @@ func esConfigImporterSources(t *testing.T) map[string]string {
 }
 
 // partReadSites lists, sorted, for the Go files in sources (by path):
-//   - each read of a Provenance or ExecutionGovernance field, and each
-//     Verification or Dependencies value used whole, with the statement it
-//     is in, so that a local copy taken there or another use of it in that
-//     statement changes the entry;
+//   - each place that names one of the parts, or an object that holds one,
+//     with the statement it is in, so that a local copy taken there or
+//     another use of it in that statement changes the entry: a read of a
+//     Provenance or ExecutionGovernance field, a Verification or Dependencies
+//     value used whole, any mention of DecodePart (which names a part by its
+//     keys), a string that is one of the four JSON keys (partKeys), and a
+//     struct field whose json tag names one;
 //   - each use, in the same function, of a variable that statement assigns
 //     (other than err), such as the verifier or client built from the part,
 //     with the statement it is in, or the field of the composite literal
@@ -639,9 +711,10 @@ func esConfigImporterSources(t *testing.T) map[string]string {
 //     package, with the selector chain or call it is in.
 //
 // It does not claim what happens inside a function given one of these values
-// (newEd25519Verifier and newDependencyClient are pinned by their own source
-// instead), a check on a local copy of such a field, nor a change around an
-// entry that leaves its text the same: TestPartReadSiteShapes lists these.
+// (newEd25519Verifier, newDependencyClient and validateAgainstConfig are
+// pinned by their own source instead), a check on a local copy of such a
+// field, a change around an entry that leaves its text the same, nor a key
+// written inside a longer text: TestPartReadSiteShapes lists these.
 func partReadSites(sources map[string]string) ([]string, error) {
 	files := token.NewFileSet()
 	parsed := map[string]*ast.File{}
@@ -662,14 +735,10 @@ func partReadSites(sources map[string]string) ([]string, error) {
 		return strings.TrimSpace(line)
 	}
 	funcName := func(decl ast.Decl) string {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok {
-			return "(package level)"
+		if fn, ok := decl.(*ast.FuncDecl); ok {
+			return funcDeclName(fn)
 		}
-		if fn.Recv == nil || len(fn.Recv.List) != 1 {
-			return fn.Name.Name
-		}
-		return "(" + types.ExprString(fn.Recv.List[0].Type) + ")." + fn.Name.Name
+		return "(package level)"
 	}
 	// walk calls visit with each node and the nodes around it, innermost last.
 	walk := func(root ast.Node, visit func(node ast.Node, stack []ast.Node)) {
@@ -713,17 +782,38 @@ func partReadSites(sources map[string]string) ([]string, error) {
 			})
 			built := map[string]bool{}
 			walk(decl, func(node ast.Node, stack []ast.Node) {
-				selector, ok := node.(*ast.SelectorExpr)
-				if !ok {
-					return
-				}
-				read := ""
-				switch selector.Sel.Name {
-				case "Provenance", "ExecutionGovernance":
-					read = types.ExprString(selector)
-				case "Verification", "Dependencies":
-					if !selected[selector] {
-						read = types.ExprString(selector) + " (whole)"
+				verb, read := "reads", ""
+				switch n := node.(type) {
+				case *ast.SelectorExpr:
+					switch n.Sel.Name {
+					case "Provenance", "ExecutionGovernance":
+						read = types.ExprString(n)
+					case "Verification", "Dependencies":
+						if !selected[n] {
+							read = types.ExprString(n) + " (whole)"
+						}
+					}
+				case *ast.Ident:
+					// DecodePart names a part by its keys, which need not be
+					// written where it is called (audit 03 of #122, A03-2).
+					if declared, ok := stack[len(stack)-1].(*ast.FuncDecl); n.Name == "DecodePart" && !(ok && declared.Name == n) {
+						read = "through DecodePart"
+					}
+				case *ast.BasicLit:
+					text, err := strconv.Unquote(n.Value)
+					if n.Kind != token.STRING || err != nil {
+						return
+					}
+					if field, ok := stack[len(stack)-1].(*ast.Field); ok && field.Tag == n {
+						if key, _, _ := strings.Cut(reflect.StructTag(text).Get("json"), ","); partKeys[key] {
+							var names []string
+							for _, ident := range field.Names {
+								names = append(names, ident.Name)
+							}
+							verb, read = "tags", strings.Join(append(names, types.ExprString(field.Type), n.Value), " ")
+						}
+					} else if partKeys[text] {
+						read = n.Value
 					}
 				}
 				if read == "" {
@@ -731,10 +821,10 @@ func partReadSites(sources map[string]string) ([]string, error) {
 				}
 				stmt := innermostStmt(stack)
 				if stmt == nil {
-					records = append(records, rel+" "+name+" reads "+read)
+					records = append(records, rel+" "+name+" "+verb+" "+read)
 					return
 				}
-				records = append(records, rel+" "+name+" reads "+read+" in: "+firstLine(stmt))
+				records = append(records, rel+" "+name+" "+verb+" "+read+" in: "+firstLine(stmt))
 				if assign, ok := stmt.(*ast.AssignStmt); ok {
 					for _, target := range assign.Lhs {
 						if ident, ok := target.(*ast.Ident); ok && ident.Name != "_" && ident.Name != "err" {
@@ -742,7 +832,7 @@ func partReadSites(sources map[string]string) ([]string, error) {
 						}
 					}
 				}
-				if pair, ok := stack[len(stack)-1].(*ast.KeyValueExpr); ok && pair.Value == ast.Expr(selector) {
+				if pair, ok := stack[len(stack)-1].(*ast.KeyValueExpr); ok && ast.Node(pair.Value) == node {
 					if key, ok := pair.Key.(*ast.Ident); ok {
 						follow(rel, key.Name)
 					}
@@ -1022,6 +1112,34 @@ func TestRefusesWhatESsLoaderRefusesInItsParts(t *testing.T) {
 			return strings.Replace(doc, at, put, 1)
 		}
 	}
+	// asText returns a value's JSON as a string, and reshaped applies change
+	// to the decoded document and encodes it again.
+	asText := func(value any) any {
+		data, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	reshaped := func(change func(doc map[string]any)) func(string) string {
+		return func(text string) string {
+			var doc map[string]any
+			if err := json.Unmarshal([]byte(text), &doc); err != nil {
+				t.Fatal(err)
+			}
+			change(doc)
+			return asText(doc).(string)
+		}
+	}
+	object := func(doc map[string]any, key string) map[string]any { return doc[key].(map[string]any) }
+	unchanged := filepath.Join(t.TempDir(), "es.json")
+	writeFile(t, unchanged, []byte(reshaped(func(map[string]any) {})(base)+"\n"))
+	if _, err := esconfig.Load(unchanged); err != nil {
+		t.Fatalf("control: the fixture's es.json, decoded and encoded again: %v", err)
+	}
+	if _, _, err := loadHostESConfig(unchanged); err != nil {
+		t.Fatalf("control: the fixture's es.json, decoded and encoded again: %v", err)
+	}
 	kelvin, longS := string(rune(0x212a)), string(rune(0x17f))
 	type part int
 	const (
@@ -1055,6 +1173,22 @@ func TestRefusesWhatESsLoaderRefusesInItsParts(t *testing.T) {
 		{"provenance not an object", replace(provenance, `"provenance":5`), provenancePartOnly, false},
 		{"verification not an object", replace(`"verification":{`, `"verification":5,"zz":{`), provenancePartOnly, false},
 		{"provenance null", replace(provenance, `"provenance":null`), provenancePartOnly, true},
+		// Not an object, though it holds the object: an array of one, or a
+		// string holding its JSON (audit 03 of #122, A03-3).
+		{"es.json an array of one object", func(doc string) string { return "[" + doc + "]" }, provenancePartOnly, false},
+		{"es.json a string holding its JSON", func(doc string) string { return asText(doc).(string) }, provenancePartOnly, false},
+		{"verification an array of one object", reshaped(func(doc map[string]any) { doc["verification"] = []any{doc["verification"]} }), provenancePartOnly, false},
+		{"verification a string holding its JSON", reshaped(func(doc map[string]any) { doc["verification"] = asText(doc["verification"]) }), provenancePartOnly, false},
+		{"provenance an array of one object", reshaped(func(doc map[string]any) {
+			object(doc, "verification")["provenance"] = []any{object(doc, "verification")["provenance"]}
+		}), provenancePartOnly, false},
+		{"provenance a string holding its JSON", reshaped(func(doc map[string]any) {
+			object(doc, "verification")["provenance"] = asText(object(doc, "verification")["provenance"])
+		}), provenancePartOnly, false},
+		{"dependencies an array of one object", reshaped(func(doc map[string]any) { doc["dependencies"] = []any{doc["dependencies"]} }), egsPartOnly, false},
+		{"execution_governance a string holding its JSON", reshaped(func(doc map[string]any) {
+			object(doc, "dependencies")["execution_governance"] = asText(object(doc, "dependencies")["execution_governance"])
+		}), egsPartOnly, false},
 		// A part at another nesting level, absent at its own path, is not
 		// read (audit 02 of #122, A02-3).
 		{"provenance at the top level, verification renamed", moved(provenance, `"verification":{`, provenance+`,"verification_moved":{`), provenancePartOnly, false},

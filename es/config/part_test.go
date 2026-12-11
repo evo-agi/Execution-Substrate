@@ -80,6 +80,26 @@ func TestDecodePartRefusesWhatLoadRefusesInThePart(t *testing.T) {
 	inProvenance := func(old, new string) string {
 		return strings.Replace(raw, provenance, strings.Replace(provenance, old, new, 1), 1)
 	}
+	// asText returns a value's JSON as a string, and reshaped applies change
+	// to the decoded document and encodes it again.
+	asText := func(value any) any {
+		data, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	reshaped := func(change func(doc, verification map[string]any)) string {
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+			t.Fatal(err)
+		}
+		change(doc, doc["verification"].(map[string]any))
+		return asText(doc).(string)
+	}
+	if reshaped(func(_, _ map[string]any) {}) != raw {
+		t.Fatal("control: the compact test config does not encode back to itself")
+	}
 	for _, tc := range []struct {
 		name, document string
 		sameMessage    bool
@@ -98,6 +118,18 @@ func TestDecodePartRefusesWhatLoadRefusesInThePart(t *testing.T) {
 		{"the part not an object", strings.Replace(raw, provenance, `"provenance":[]`, 1), false, false},
 		{"verification not an object", strings.Replace(raw, `"verification":{`, `"verification":"x","zz":{`, 1), false, false},
 		{"verification an array", strings.Replace(raw, `"verification":{`, `"verification":[],"zz":{`, 1), false, false},
+		// Not an object, though it holds the object: an array of one, or a
+		// string holding its JSON (audit 03 of #122, A03-3).
+		{"the document an array of one object", "[" + raw + "]", false, false},
+		{"the document a string holding its JSON", asText(raw).(string), false, false},
+		{"verification an array of one object", reshaped(func(doc, verification map[string]any) { doc["verification"] = []any{verification} }), false, false},
+		{"verification a string holding its JSON", reshaped(func(doc, verification map[string]any) { doc["verification"] = asText(verification) }), false, false},
+		{"the part an array of one object", reshaped(func(_, verification map[string]any) {
+			verification["provenance"] = []any{verification["provenance"]}
+		}), false, false},
+		{"the part a string holding its JSON", reshaped(func(_, verification map[string]any) {
+			verification["provenance"] = asText(verification["provenance"])
+		}), false, false},
 		{"trailing data", raw + `{}`, true, false},
 		{"not JSON", raw[:len(raw)-1], false, false},
 	} {
