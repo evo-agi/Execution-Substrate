@@ -1049,19 +1049,23 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"run: python3 -I -B .github/ci/go_test_gate_selftest.py",
 		"GATE_SHARDS: .github/ci/gate-shards-macos.txt",
 		"run: python3 -I -B .github/ci/go_test_gate.py shard \"$ENVIRONMENT_ONLY_TESTS\" \"$TESTED_PACKAGES\" \"$GATE_SHARDS\" \"$GATE_SHARD\" \"$RUNNER_TEMP/gate-record\"",
-		"      GATE_SHARD: scripts-gate\n",
-		"        shard: [scripts-observed, rest]\n",
+		// A leading newline holds the indentation, so the same text under a
+		// step, or at another level, does not match.
+		"\n      GATE_SHARD: scripts-gate\n",
+		"\n        shard: [scripts-observed, rest]\n",
 		"\n  test:\n    name: test on macOS\n    needs: [check, shard]\n    if: always()\n    runs-on: ubuntu-24.04\n",
 		"run: python3 -I -B .github/ci/go_test_gate.py combine \"$ENVIRONMENT_ONLY_TESTS\" \"$TESTED_PACKAGES\" \"$GATE_SHARDS\" \"$RUNNER_TEMP/gate-records\"",
 	)
 	// Each job that runs units of the gate has a limit of 120 minutes: the
 	// shard jobs of both workflows and the macOS job that runs the shard
-	// scripts-gate. Every other job has a shorter limit of its own.
+	// scripts-gate. Every other job has a shorter limit of its own. The
+	// limit is a key of the job itself, indented by four spaces: under a
+	// step it limits only that step, and the job gets GitHub's default.
 	for _, workflow := range []struct {
 		name, text string
 		jobs       int
 	}{{".github/workflows/go.yml", ciWorkflow, 1}, {".github/workflows/go-macos.yml", macOSWorkflow, 2}} {
-		if got := strings.Count(workflow.text, "timeout-minutes: 120\n"); got != workflow.jobs {
+		if got := strings.Count(workflow.text, "\n    timeout-minutes: 120\n"); got != workflow.jobs {
 			t.Fatalf("%s has %d jobs with a limit of 120 minutes, want %d: each job that runs units of the gate needs room for the gate's limit of 60 minutes", workflow.name, got, workflow.jobs)
 		}
 	}

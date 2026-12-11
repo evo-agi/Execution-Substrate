@@ -1838,6 +1838,44 @@ class GateReportsWhereTheTimeWent(unittest.TestCase):
                 warnings = re.findall(r"(?m)^::warning.*$", output)
                 self.assertEqual(warnings, [] if shown is None else [warning % shown], output)
 
+    def test_the_seconds_of_a_test_binary_are_those_of_its_verdict(self):
+        # A test binary that its time limit stopped inside its first test
+        # has no test that reported seconds, and still gets the warning. An
+        # event of the package without seconds that comes after the verdict
+        # does not take the verdict's seconds away: go test writes the
+        # verdict last, but the gate does not count on that order.
+        warning = (
+            "::warning title=Test binary near its time limit::synth/a ran for %s s, more than "
+            "half of the time limit of 60m for a test binary; review TIME_LIMIT in "
+            ".github/ci/go_test_gate.py"
+        )
+        stopped = [
+            {"Action": "run", "Package": "synth/a", "Test": "TestHang"},
+            {
+                "Action": "output",
+                "Package": "synth/a",
+                "Test": "TestHang",
+                "Output": "panic: test timed out after 1h0m0s\n",
+            },
+            verdict("synth/a", None, "fail", 3600.4),
+        ]
+        later = [
+            verdict("synth/a", "TestA", "pass", 1.0),
+            verdict("synth/a", None, "pass", 2000.0),
+            {"Action": "output", "Package": "synth/a", "Output": "after the verdict\n"},
+        ]
+        for name, events, status, shown in (
+            ("stopped", stopped, 1, "3600"),
+            ("later", later, 0, "2000"),
+        ):
+            with self.subTest(name):
+                code, output = run_go_test_json(events, status=status)
+                self.assertEqual(code, status, output)
+                self.assertEqual(
+                    re.findall(r"(?m)^::warning.*$", output), [warning % shown], output
+                )
+        self.assertNotIn("slowest tests of", run_go_test_json(stopped, status=1)[1])
+
     def test_the_warning_comes_at_half_of_the_time_limit(self):
         spec = importlib.util.spec_from_file_location("go_test_gate", GATE)
         gate = importlib.util.module_from_spec(spec)
@@ -4825,11 +4863,14 @@ class RootStepRunsExactlyTheListedTests(unittest.TestCase):
         )
 
 
-def workflow_jobs(raw):
+def workflow_jobs(raw, keys_only=False):
     """Return the jobs of a workflow file: each job's id with the lines of its
     block, stripped, in file order. A job is a key indented by two spaces
     under the top-level key "jobs:", as the workflows of this repository
-    write it; the hash of the whole file holds every other spelling."""
+    write it; the hash of the whole file holds every other spelling. With
+    keys_only, a job keeps only the lines that are keys of the job itself,
+    indented by four spaces: a key of a step, or of another key of the job,
+    is indented further, so the same text at another level does not count."""
     text = raw.decode("utf-8")
     jobs = []
     inside = False
@@ -4845,7 +4886,7 @@ def workflow_jobs(raw):
         match = re.fullmatch(r"  ([A-Za-z_][\w-]*):", line)
         if match:
             jobs.append((match.group(1), []))
-        elif jobs:
+        elif jobs and (not keys_only or re.match(r"    [^ #]", line)):
             jobs[-1][1].append(line.strip())
     return jobs
 
@@ -4951,11 +4992,28 @@ class WorkflowChecks:
         )
         self.assertIn("fail-fast: false", self.job["shard"])
 
+    def assertStep(self, lines, uses, inputs):
+        """Assert that the lines of a job hold a step of the action uses with
+        exactly these inputs under its "with:", in a row: an input written
+        under another step, or at another level, does not count. The action's
+        version is held by the pins and by the hash of the file."""
+        step = ["with:"] + inputs
+        for start in range(1, len(lines) - len(step) + 1):
+            if lines[start - 1].startswith("uses: %s@" % uses) and lines[start:start + len(step)] == step:
+                return
+        self.fail("no step of %s with the inputs %r in a row in %r" % (uses, inputs, lines))
+
     def test_every_shard_keeps_its_record_and_the_required_check_reads_them(self):
+        def keep(name):
+            return [
+                "name: gate-record-" + name,
+                "path: ${{ runner.temp }}/gate-record/",
+                "if-no-files-found: error",
+                "retention-days: 1",
+            ]
+
         shard = self.job["shard"]
-        self.assertIn("name: gate-record-${{ matrix.shard }}", shard)
-        self.assertIn("path: ${{ runner.temp }}/gate-record/", shard)
-        self.assertIn("if-no-files-found: error", shard)
+        self.assertStep(shard, "actions/upload-artifact", keep("${{ matrix.shard }}"))
         self.assertTrue(
             commands_of(shard)[-1].endswith(' "$GATE_SHARD" "$RUNNER_TEMP/gate-record"'),
             shard,
@@ -4965,13 +5023,14 @@ class WorkflowChecks:
             [line for line in check if line.startswith("name: gate-record-")],
             ["name: gate-record-" + name for name in self.check_shards],
         )
-        if self.check_shards:
-            self.assertIn("path: ${{ runner.temp }}/gate-record/", check)
-            self.assertIn("if-no-files-found: error", check)
+        for name in self.check_shards:
+            self.assertStep(check, "actions/upload-artifact", keep(name))
         test = self.job["test"]
-        self.assertIn("pattern: gate-record-*", test)
-        self.assertIn("merge-multiple: true", test)
-        self.assertIn("path: ${{ runner.temp }}/gate-records", test)
+        self.assertStep(
+            test,
+            "actions/download-artifact",
+            ["pattern: gate-record-*", "merge-multiple: true", "path: ${{ runner.temp }}/gate-records"],
+        )
         self.assertTrue(commands_of(test)[-1].endswith(' "$RUNNER_TEMP/gate-records"'), test)
 
     def test_every_job_has_its_time_limit(self):
@@ -4979,12 +5038,22 @@ class WorkflowChecks:
         # runs. A job that runs units of the gate needs more than the gate's
         # TIME_LIMIT, so that a hung test binary is stopped by TIME_LIMIT,
         # with the stacks of its goroutines, and not by the job limit.
+        # GitHub takes timeout-minutes as the limit of a job only as a key
+        # of the job itself; under a step it limits that step alone, and the
+        # job gets GitHub's default of 360 minutes. So the limit is read from
+        # the keys of the job, and no other line of the file may set one: a
+        # step's own limit is no job limit, and one below TIME_LIMIT would
+        # stop a hung test binary before the gate prints its stacks.
         found = {
-            job: [line for line in lines if line.startswith("timeout-minutes:")]
-            for job, lines in self.jobs
+            job: [line for line in keys if line.startswith("timeout-minutes:")]
+            for job, keys in workflow_jobs(self.raw, keys_only=True)
         }
         self.assertEqual(
             found, {job: ["timeout-minutes: %d" % minutes] for job, minutes in self.limits.items()}
+        )
+        self.assertEqual(
+            [line for line in self.lines if line.startswith("timeout-minutes:")],
+            ["timeout-minutes: %d" % minutes for minutes in self.limits.values()],
         )
         spec = importlib.util.spec_from_file_location("go_test_gate", GATE)
         gate = importlib.util.module_from_spec(spec)
