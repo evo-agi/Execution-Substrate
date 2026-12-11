@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -417,6 +418,8 @@ func TestExecuteLoopRefusesABadArtifactDigestOptionBeforeAnyRequest(t *testing.T
 	long := "sha256:" + strings.Repeat("a", 65)
 	prefixed := "xsha256:" + strings.Repeat("a", 64)
 	nonHex := "sha256:" + strings.Repeat("a", 63) + "g"
+	noColon := "sha256" + strings.Repeat("a", 64)
+	otherAlgorithm := "sha512:" + strings.Repeat("a", 64)
 	for _, tc := range []struct {
 		name string
 		args []string
@@ -429,6 +432,8 @@ func TestExecuteLoopRefusesABadArtifactDigestOptionBeforeAnyRequest(t *testing.T
 		{"65 hex characters", []string{"--artifact-digest", long, spec}, "--artifact-digest must be sha256: and 64 lower-case hex characters: " + long},
 		{"text before the label", []string{"--artifact-digest", prefixed, spec}, "--artifact-digest must be sha256: and 64 lower-case hex characters: " + prefixed},
 		{"a letter that is not hex", []string{"--artifact-digest", nonHex, spec}, "--artifact-digest must be sha256: and 64 lower-case hex characters: " + nonHex},
+		{"no colon after the label", []string{"--artifact-digest", noColon, spec}, "--artifact-digest must be sha256: and 64 lower-case hex characters: " + noColon},
+		{"another algorithm", []string{"--artifact-digest", otherAlgorithm, spec}, "--artifact-digest must be sha256: and 64 lower-case hex characters: " + otherAlgorithm},
 		{"missing value", []string{spec, "--artifact-digest"}, "--artifact-digest needs the digest of a published artifact"},
 		{"given twice", []string{"--artifact-digest", stubRunDigest, "--artifact-digest", stubRunDigest, spec}, "--artifact-digest is given more than once"},
 		{"unknown option", []string{"--digest", stubRunDigest, spec}, "unknown option: --digest"},
@@ -436,6 +441,8 @@ func TestExecuteLoopRefusesABadArtifactDigestOptionBeforeAnyRequest(t *testing.T
 		// "--" ends the options: every argument after it is a spec path.
 		{"two spec paths after --", []string{"--artifact-digest", stubRunDigest, "--", spec, spec}, "expected one input spec path, got 2"},
 		{"an option after -- is a spec path", []string{"--", "--artifact-digest", stubRunDigest}, "expected one input spec path, got 2"},
+		{"-- after the spec also ends the options", []string{spec, "--", "--artifact-digest", stubRunDigest}, "expected one input spec path, got 3"},
+		{"a triple dash is an unknown option", []string{"---", spec}, "unknown option: ---"},
 	} {
 		t.Run(strings.ReplaceAll(tc.name, " ", "_"), func(t *testing.T) {
 			run := ws.run(t, "bash", "scripts/60_execute_loop.sh", tc.args, map[string]string{"WORKDIR_BASE": filepath.Join(t.TempDir(), "workdirs")})
@@ -454,6 +461,29 @@ func TestExecuteLoopRefusesABadArtifactDigestOptionBeforeAnyRequest(t *testing.T
 				}
 			}
 		})
+	}
+}
+
+// The loop refuses a malformed --artifact-digest locally only so that it
+// does not send ES what ES would refuse, so it must check the value with ES
+// admission's own pattern (es/admission/service.go
+// labeledSHA256DigestPattern). ES trims surrounding space before matching
+// and the loop does not, so the loop is stricter only there.
+func TestExecuteLoopChecksTheArtifactDigestWithESAdmissionsPattern(t *testing.T) {
+	read := func(rel string) string {
+		body, err := os.ReadFile(repoPath(rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+	loop := regexp.MustCompile(`(?m)^if \[\[ "\$\{RUN_BY_DIGEST\}" == "true" && ! "\$\{ARTIFACT_DIGEST_OPTION\}" =~ (\S+) \]\]; then$`).FindAllStringSubmatch(read("scripts/60_execute_loop.sh"), -1)
+	es := regexp.MustCompile("(?m)^\\s*labeledSHA256DigestPattern\\s*=\\s*regexp\\.MustCompile\\(`([^`]+)`\\)$").FindAllStringSubmatch(read("es/admission/service.go"), -1)
+	if len(loop) != 1 || len(es) != 1 {
+		t.Fatalf("found %d digest checks in scripts/60_execute_loop.sh and %d labeledSHA256DigestPattern in es/admission/service.go, want 1 and 1", len(loop), len(es))
+	}
+	if loop[0][1] != es[0][1] {
+		t.Fatalf("scripts/60_execute_loop.sh checks --artifact-digest with %q, ES admission with %q", loop[0][1], es[0][1])
 	}
 }
 
