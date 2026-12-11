@@ -9,9 +9,16 @@ const submitRecoveryDoc = ".docs/execution_lifecycle/submit_idempotency_correlat
 
 // reliableSubmitWiringSelectionRequired lists the sentences of section 18 of
 // the submit and recovery document that carry a safety or owner decision of
-// the B1 wiring program. Each must appear exactly once in the section.
+// the reliable-submit wiring program. Each must appear exactly once in the
+// section.
 var reliableSubmitWiringSelectionRequired = []string{
 	"Status: selection only.",
+	"The reliable-submit wiring program selects the public keyed path below (owner decisions of 2026-12-10).",
+	"Each part lands in its own later change; until then the implementation non-claims of section 15 hold, the public route keeps its structural keyed refusal, and the commissioning gate of [the operational handoff](reliable_submit_operational_handoff.md) section 8 guards every production reference.",
+	"Every answer to a keyed submit has two levels.",
+	"| `submission_outcome` | Meaning for this body and key | Caller action |",
+	"The section 10 classes map as follows.",
+	"| Section 10 class | HTTP | `submission_outcome` | `code` | `run_id` |",
 	"`execution-substrate.reliable-submit-response/v1`",
 	"`submission_outcome` is the class the caller acts on and takes `accepted`, `pending`, `unknown` or `rejected`",
 	"`code` names the specific cause of every refusal, as every ES error code does; a 202 answer has no `code`.",
@@ -39,6 +46,7 @@ var reliableSubmitWiringSelectionRequired = []string{
 	"A refusal that stores nothing speaks for that delivery only.",
 	"ES reads a stored claim before it judges a request again, so a caller that sends one delivery of a key at a time gets the key's stored outcome on every resend;",
 	"a caller that sends the same key concurrently waits for every answer before it uses a new key.",
+	"The producer declaration's `reliable_submit` sub-contract says `enabled` only while the installation is commissioned and gives `disabled_reason` otherwise.",
 	"Its one recovery mode is `resend`; there is no query route.",
 	"There is no enable configuration key: commissioning is the switch",
 	"The keyed request names its installation in `reliable_submit.installation`",
@@ -46,8 +54,11 @@ var reliableSubmitWiringSelectionRequired = []string{
 	"`reliable_submit.state_dir`",
 	"`reliable_submit.retention_days`",
 	"Every new run records its submitter, and status, logs, result and cancel answer only that caller.",
+	"The run-submitter change owns that contract.",
 	"The first native target is the Remote Alpha host (Ubuntu 24.04, linux/amd64) instead of supported-local arm64.",
 	"Claim and tombstone caps are configured; the proof's four claims do not carry over.",
+	"How the caps are set and the default retention window are still open (section 17).",
+	"A claim older than the retention window whose outcome can no longer change (accepted, rejected, or ambiguous) becomes a tombstone that holds the caller and key references, the `run_id` and the outcome class; its custody objects are deleted.",
 	"The retention window must exceed Nomad's job and evaluation garbage-collection thresholds",
 	"Tombstones are kept for the life of the installation and answer `submit_key_expired`.",
 	"a tombstone is never deleted to make room",
@@ -55,13 +66,18 @@ var reliableSubmitWiringSelectionRequired = []string{
 	"ES re-observes Nomad inside the request, with reads only, within a fixed budget before it answers",
 	"records a receipt on positive proof only",
 	"It sends nothing and adds no claim",
+	"Its timer runs well inside Nomad's garbage-collection windows.",
 	"neither a lifecycle store nor a capability probe",
 	"Where ES proves that no request byte reached Nomad, because no connection was ever obtained",
 	"may dispatch again under a new first marker with the same `run_id` and job ID",
+	"Nomad's register-if-new (`EnforceIndex` with `JobModifyIndex` 0) is a second guard.",
 	"After any answer that leaves acceptance uncertain, ES never sends the registration again (section 9).",
+	"Cancel of a keyed run first records its receipt.",
 	"ES refuses to cancel a keyed run whose receipt it cannot record",
 	"ES refuses a submit body without `reliable_submit` with HTTP 400 `submit_key_required` and `submission_outcome: rejected`.",
 	"Until that change, the current-behavior statements of section 13 hold.",
+	"With it, these stop being accepted until the keyed shape widens: the `control-plane-normal-shell/v1` profile, `sync` mode, caller mounts, workload network access under a grant, and images other than the installation's pinned image.",
+	"No caller outside this repository uses the submit route (checked 2026-12-10 against `governed-execution-bridge-core` and `governed-execution-coordinator` `trunk_dev`).",
 }
 
 // reliableSubmitWiringSelectionForbidden lists wordings that would weaken a
@@ -74,6 +90,12 @@ var reliableSubmitWiringSelectionForbidden = []string{
 	"key may be reused",
 	"submission_rejected",
 	"names pending owner confirmation",
+	"B1",
+	"is implemented",
+	"is lifted",
+	"accepts keyed",
+	"now accepts",
+	"is live",
 }
 
 func reliableSubmitWiringSelectionRule(section string) bool {
@@ -93,15 +115,20 @@ func reliableSubmitWiringSelectionRule(section string) bool {
 // reliableSubmitWiringHandoffRequired lists the selected commissioning answers
 // in section 8 of the operational handoff document.
 var reliableSubmitWiringHandoffRequired = []string{
-	"Selected answers. The B1 wiring program",
-	"Each answer lands in its own change before the commissioning change adds the one startup reference; until then the gate stands unchanged.",
+	"Selected answers. The reliable-submit wiring program",
+	"Each answer lands no later than the commissioning change that adds the one startup reference; the policy custody, the startup refusal of `CP-EPOCH`, default-off, and the Nomad template and accessor check are that change's own content. Until then the gate stands unchanged.",
+	"This document selects no public HTTP status, DTO field, producer declaration or configuration spelling; section 18 of [submit and recovery](submit_idempotency_correlation_and_recovery.md) selects them for the keyed path, and none is implemented yet.",
 	"`CP-ROLLBACK`: a new, versioned EGS route `GET /v2/trust-model` signs a monotonic sequence together with an ES nonce; ES keeps the highest sequence it has used and refuses a lower one.",
+	"That change owns the contract;",
 	"`GET /v1/trust-model` is unchanged.",
 	"`CP-EPOCH`: no epoch change. ES refuses to start with a store whose installation or epoch differs from the installation policy.",
+	"A new installation is a new store, and keys of the old one answer `submit_key_expired`.",
 	"`CP-POLICY-CUSTODY`: the owner commissions, advances and withdraws through a root operator tool on the host.",
 	"a root-owned file under `/etc/execution-substrate/` that ES reads and never writes",
 	"`CP-NATIVE`: the first native target is the Remote Alpha host (Ubuntu 24.04, linux/amd64) instead of supported-local arm64.",
 	"an uncommissioned ES refuses keyed submit with `reliable_submit_unavailable`, and no enable configuration key exists",
+	"Caller-scoped lifecycle access is the run-submitter rule, owned by its own change.",
+	"Finite retained storage is the retention rule of section 18 there.",
 	"`CP-RELEASE`: the admission digest covers the ES build's VCS revision.",
 	"`CP-NOMAD-ACL`: a 401 or 403 answer to the registration is a definite refusal.",
 	"that registration is never sent again",
@@ -110,13 +137,116 @@ var reliableSubmitWiringHandoffRequired = []string{
 	"`CP-PUBLIC-MAPPING`: section 18 there.",
 }
 
+// reliableSubmitWiringHandoffForbidden lists wordings that would make the
+// handoff answers claim running behavior or bring back the colliding label.
+var reliableSubmitWiringHandoffForbidden = []string{
+	"No new public HTTP status",
+	"B1 wiring",
+	"gate is lifted",
+}
+
 func reliableSubmitWiringHandoffRule(section string) bool {
 	for _, s := range reliableSubmitWiringHandoffRequired {
 		if strings.Count(section, s) != 1 {
 			return false
 		}
 	}
+	for _, s := range reliableSubmitWiringHandoffForbidden {
+		if strings.Contains(section, s) {
+			return false
+		}
+	}
 	return true
+}
+
+// reliableSubmitWiringStandingRequired lists the standing-rules sentences of
+// the wiring program: its name, its order, and what the last change ends.
+var reliableSubmitWiringStandingRequired = []string{
+	"**Reliable-submit wiring program (selected 2026-12-10):**",
+	"The program lands as separate changes in this order: deterministic crash tests; this documentation; the signed trust sequence, the release and Nomad access answers, retention, and the run submitter; commissioning; the public wire; the reconciler; the proven-not-sent dispatch; the client and the native box run; and last the refusal of unkeyed submit.",
+	"That last change is the coordinated compatibility plan the current decision rules require before `control-plane-normal-shell/v1`, `sync` mode, caller mounts, granted workload network access and other images stop being accepted; they return only as the keyed shape widens.",
+	"Until each change lands, this section's statements about current behavior hold.",
+}
+
+// reliableSubmitWiringStandingForbidden keeps the colliding label out: B1
+// already names a Workstream C tranche in the same file.
+var reliableSubmitWiringStandingForbidden = []string{
+	"Wiring program (B1",
+	"B1 wiring",
+}
+
+func reliableSubmitWiringStandingRule(rules string) bool {
+	for _, s := range reliableSubmitWiringStandingRequired {
+		if strings.Count(rules, s) != 1 {
+			return false
+		}
+	}
+	for _, s := range reliableSubmitWiringStandingForbidden {
+		if strings.Contains(rules, s) {
+			return false
+		}
+	}
+	return true
+}
+
+// reliableSubmitWiringAlignment lists, per document, the sentences that point
+// a pre-selection passage at section 18 and say it is not implemented yet,
+// and the stale wordings that must stay gone.
+var reliableSubmitWiringAlignment = []struct {
+	path      string
+	required  []string
+	forbidden []string
+}{
+	{
+		path: ".docs/system_overview/architecture.md",
+		required: []string{
+			"does not run reconciliation loops",
+			"one ES-owned, observe-only reconciler that records the registration receipts of ES's own keyed claims. It records no lifecycle state; status, logs and results stay derived from Nomad. Not implemented yet; the sentence above describes current behavior.",
+		},
+	},
+	{
+		path: ".docs/execution_lifecycle/design.md",
+		required: []string{
+			"These absences are part of the current design shape, not missing implementation work.",
+			"Selected for the reliable keyed path, not implemented yet ([submit and recovery](submit_idempotency_correlation_and_recovery.md) section 18): one ES-owned, observe-only reconciler that records the registration receipts of ES's own keyed claims, and a new dispatch of a keyed claim only where ES proves that no request byte reached Nomad.",
+			"Neither is retry or reschedule orchestration: ES never sends a registration again after an uncertain answer, and status, logs and results stay derived from Nomad.",
+			"The list above describes current behavior until those changes land.",
+		},
+	},
+	{
+		path: ".docs/execution_lifecycle/contracts.md",
+		required: []string{
+			"supported recovery modes, the installation identifier that keyed requests name (selected in section 18 of [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md)), and non-authority labels.",
+			"required discriminator, supported recovery modes, the installation identifier, and non-authority labels.",
+			"selects the public response schema string, the public error vocabulary, the recovery mode (resend, no query route) and the enablement behavior (commissioning is the switch); none of them is implemented yet.",
+		},
+		forbidden: []string{
+			"runtime enablement behavior remain open",
+			"remain open for later tranches",
+		},
+	},
+	{
+		path: submitRecoveryDoc,
+		required: []string{
+			"supported recovery modes, the installation identifier that keyed requests name (selected in section 18), and non-authority labels.",
+			"required discriminator, supported recovery modes, the installation identifier, and non-authority labels.",
+			"Section 18 selects recovery by resending the same body and key; there is no query route.",
+			"section 18 adds `installation`, the installation identifier the producer declaration publishes (not implemented yet).",
+			"- how the claim and tombstone caps are set, and the default retention window;",
+		},
+		forbidden: []string{
+			"Recovery-by-key or query-route shape remains open",
+		},
+	},
+	{
+		path: ".docs/execution_lifecycle/es_execution_admission_model.md",
+		required: []string{
+			"Section 18 of [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md) selects the public receipt and error vocabulary and the recovery mode (resend, no query route); none of them is implemented yet.",
+		},
+		forbidden: []string{
+			"error vocabulary and recovery route remain open",
+		},
+	},
 }
 
 func reliableSubmitWiringSelection(t *testing.T) string {
@@ -144,6 +274,25 @@ func TestReliableSubmitWiringSelectionDocsContract(t *testing.T) {
 			t.Errorf("handoff section 8 holds %d copies of %q, want 1", n, s)
 		}
 	}
+	assertContainsNone(t, "handoff section 8 weakened wording", answers, reliableSubmitWiringHandoffForbidden...)
+
+	rules := compactText(mustRead(t, standingAdmissionRulesPath))
+	for _, s := range reliableSubmitWiringStandingRequired {
+		if n := strings.Count(rules, s); n != 1 {
+			t.Errorf("standing rules hold %d copies of %q, want 1", n, s)
+		}
+	}
+	assertContainsNone(t, "standing rules colliding label", rules, reliableSubmitWiringStandingForbidden...)
+
+	for _, doc := range reliableSubmitWiringAlignment {
+		text := compactText(mustRead(t, doc.path))
+		for _, s := range doc.required {
+			if n := strings.Count(text, s); n != 1 {
+				t.Errorf("%s holds %d copies of %q, want 1", doc.path, n, s)
+			}
+		}
+		assertContainsNone(t, doc.path+" stale wording", text, doc.forbidden...)
+	}
 
 	// Section 10, 12, 13 and 17 point at the selection instead of calling it open.
 	doc := mustRead(t, submitRecoveryDoc)
@@ -157,15 +306,6 @@ func TestReliableSubmitWiringSelectionDocsContract(t *testing.T) {
 		"Selected target (section 18): once keyed submit is commissioned and proven on the native target, a submit body without `reliable_submit` is refused.",
 		"The statements above describe current behavior until that change.")
 
-	assertContainsAll(t, "architecture reconciler note",
-		compactText(mustRead(t, ".docs/system_overview/architecture.md")),
-		"does not run reconciliation loops",
-		"one ES-owned, observe-only reconciler that records the registration receipts of ES's own keyed claims. It records no lifecycle state; status, logs and results stay derived from Nomad.")
-	assertContainsAll(t, "standing rules wiring program",
-		compactText(mustRead(t, standingAdmissionRulesPath)),
-		"**Wiring program (B1, selected 2026-12-10):**",
-		"and last the refusal of unkeyed submit. That last change is the coordinated compatibility plan the current decision rules require",
-		"Until each change lands, this section's statements about current behavior hold.")
 	assertContainsAll(t, "contracts target section",
 		compactDocSection(t, mustRead(t, ".docs/execution_lifecycle/contracts.md"), "### Target reliable keyed-submit contract", "## 7. Status contract"),
 		"keeps current unkeyed submit valid, until the refusal change its section 18 selects",
@@ -219,6 +359,18 @@ func TestReliableSubmitWiringSelectionRejectsUnsafeMutants(t *testing.T) {
 		{"ConcurrentNewKeyAtOnce", "waits for every answer before it uses a new key", "may use a new key at once"},
 		{"UnauthorizedDiscloses", "no claim disclosed", "the claim's outcome"},
 		{"AuthRefusalCarriesOutcome", "carries no `submission_outcome`", "carries `submission_outcome: rejected`"},
+		{"StatusClaimsRunning", "until then the implementation non-claims of section 15 hold, the public route keeps its structural keyed refusal", "the public route accepts keyed bodies now"},
+		{"GateLiftedInStatus", "guards every production reference", "is lifted"},
+		{"EnabledByConfiguration", "says `enabled` only while the installation is commissioned", "says `enabled` whenever the configuration allows it"},
+		{"PendingTombstoned", "whose outcome can no longer change (accepted, rejected, or ambiguous)", "in any state, pending included,"},
+		{"TombstoneDropsClass", "the `run_id` and the outcome class; its custody objects are deleted", "the `run_id`; its custody objects are kept"},
+		{"ReconcilerDaily", "Its timer runs well inside Nomad's garbage-collection windows.", "Its timer runs once a day."},
+		{"RegisterIfNewDropped", "Nomad's register-if-new (`EnforceIndex` with `JobModifyIndex` 0) is a second guard.", "Nomad's ordinary register is enough."},
+		{"CancelWithoutReceipt", "Cancel of a keyed run first records its receipt.", "Cancel of a keyed run stops the job first."},
+		{"UnkeyedListDropsMounts", "`sync` mode, caller mounts, workload network access", "`sync` mode, workload network access"},
+		{"CapsSilentlySelected", "How the caps are set and the default retention window are still open (section 17).", "Caps are a release constant."},
+		{"HeaderSwap", "| Section 10 class | HTTP | `submission_outcome` | `code` | `run_id` |", "| Section 10 class | HTTP | `submission_outcome` | `run_id` | `code` |"},
+		{"CallerClaimDropped", "No caller outside this repository uses the submit route", "Callers outside this repository may use the submit route"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if strings.Count(selection, tc.from) != 1 {
@@ -235,13 +387,18 @@ func TestReliableSubmitWiringSelectionRejectsUnsafeMutants(t *testing.T) {
 		t.Fatal("real handoff answers fail their own rule")
 	}
 	for _, tc := range []struct{ name, from, to string }{
-		{"GateLifted", "until then the gate stands unchanged", "the gate is lifted now"},
+		{"GateLifted", "Until then the gate stands unchanged", "The gate is lifted now"},
 		{"EpochChange", "`CP-EPOCH`: no epoch change.", "`CP-EPOCH`: the epoch changes on restart."},
 		{"ACLRetried", "a 401 or 403 answer to the registration is a definite refusal.", "a 401 or 403 answer to the registration is retried."},
 		{"ACLResent", "that registration is never sent again", "that registration is sent again later"},
 		{"TokenIgnored", "`NomadTokenID` is compared with ES's own token accessors instead of being fixed in the template", "`NomadTokenID` is ignored"},
 		{"PolicyWrittenByES", "that ES reads and never writes", "that ES reads and writes"},
 		{"LowerSequence", "and refuses a lower one", "and accepts a lower one after a restart"},
+		{"AnswersAfterCommissioning", "Each answer lands no later than the commissioning change", "Each answer may land after the commissioning change"},
+		{"NewInstallationReusesKeys", "A new installation is a new store, and keys of the old one answer `submit_key_expired`.", "A new installation reuses the old store's keys."},
+		{"OwnershipUnowned", "Caller-scoped lifecycle access is the run-submitter rule, owned by its own change.", "Caller-scoped lifecycle access is not required."},
+		{"RetentionUnbounded", "Finite retained storage is the retention rule of section 18 there.", "Retained storage is unbounded."},
+		{"NoNamesSelectedAnywhere", "section 18 of [submit and recovery](submit_idempotency_correlation_and_recovery.md) selects them for the keyed path", "nothing selects them"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if strings.Count(answers, tc.from) != 1 {
@@ -249,6 +406,26 @@ func TestReliableSubmitWiringSelectionRejectsUnsafeMutants(t *testing.T) {
 			}
 			if reliableSubmitWiringHandoffRule(strings.Replace(answers, tc.from, tc.to, 1)) {
 				t.Fatal("unsafe handoff answer mutation survived")
+			}
+		})
+	}
+
+	rules := compactText(mustRead(t, standingAdmissionRulesPath))
+	if !reliableSubmitWiringStandingRule(rules) {
+		t.Fatal("real standing rules fail their own rule")
+	}
+	for _, tc := range []struct{ name, from, to string }{
+		{"OrderSwapped", "commissioning; the public wire; the reconciler;", "the reconciler; commissioning; the public wire;"},
+		{"UnkeyedNotLast", "and last the refusal of unkeyed submit.", "and the refusal of unkeyed submit first."},
+		{"EndsListDropsMounts", "`sync` mode, caller mounts, granted workload", "`sync` mode, granted workload"},
+		{"CollidingLabel", "**Reliable-submit wiring program (selected 2026-12-10):**", "**Wiring program (B1, selected 2026-12-10):**"},
+	} {
+		t.Run("Standing"+tc.name, func(t *testing.T) {
+			if strings.Count(rules, tc.from) != 1 {
+				t.Fatalf("mutation anchor count %d", strings.Count(rules, tc.from))
+			}
+			if reliableSubmitWiringStandingRule(strings.Replace(rules, tc.from, tc.to, 1)) {
+				t.Fatal("unsafe standing-rules mutation survived")
 			}
 		})
 	}

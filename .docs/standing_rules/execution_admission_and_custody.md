@@ -130,7 +130,7 @@ a parallel admission engine, change environment or mount admission (which the
 shared admission path owns, `.docs/execution_lifecycle/contracts.md`, section
 5), or infer authority-handoff inapplicability contrary to current `Submit`.
 
-**Wiring program (B1, selected 2026-12-10):** the public keyed path, its
+**Reliable-submit wiring program (selected 2026-12-10):** the public keyed path, its
 names, retention and ES-side resolution are selected in
 `.docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md`
 section 18, and the commissioning answers in

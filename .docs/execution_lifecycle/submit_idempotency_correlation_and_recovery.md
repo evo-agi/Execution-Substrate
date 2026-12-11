@@ -1142,12 +1142,13 @@ narrow: it semantically declares only the reliable-submit contract
 family/version supported, whether reliable submit is enabled for the
 installation, a bounded safe unavailable or disabled reason, request and
 response schema identifiers, the minimum safe request-contract discriminator
-required by a reliable client, supported recovery modes, and non-authority
-labels. It is not a generic `capabilities` map, feature registry, plugin
+required by a reliable client, supported recovery modes, the installation
+identifier that keyed requests name (selected in section 18), and
+non-authority labels. It is not a generic `capabilities` map, feature registry, plugin
 registry, or cross-service probing framework. The later declaration should use
 `contract`, `enabled`, `disabled_reason` when disabled, request and response
-schema identifiers, required discriminator, supported recovery modes, and
-non-authority labels. It must not freeze a redundant enabled/status/reason
+schema identifiers, required discriminator, supported recovery modes, the
+installation identifier, and non-authority labels. It must not freeze a redundant enabled/status/reason
 triple, and transient store health is not producer-contract truth.
 
 A future reliable client must use two independent fail-closed gates:
@@ -1157,7 +1158,7 @@ A future reliable client must use two independent fail-closed gates:
 
 The producer declaration alone is not execution authorization, admission, run existence, lifecycle truth, submit readiness, or proof that a specific request will be accepted. The request discriminator alone does not replace producer compatibility negotiation.
 
-The target reliable request uses the existing `POST /v1/executions:submit` route. This tranche does not select a new route. A separate route remains a possible later fallback only if future concrete security or compatibility evidence invalidates the same-route design. Recovery-by-key or query-route shape remains open.
+The target reliable request uses the existing `POST /v1/executions:submit` route. This tranche does not select a new route. A separate route remains a possible later fallback only if future concrete security or compatibility evidence invalidates the same-route design. Section 18 selects recovery by resending the same body and key; there is no query route.
 
 The current unkeyed compatibility variant remains the current
 `PrepareRequest`-compatible request body. The reliable variant uses a
@@ -1168,7 +1169,8 @@ The reliable request schema identifier is
 `execution-substrate.reliable-submit-request/v1`. The mandatory top-level
 structural discriminator is `reliable_submit`. The nested reliable object
 requires `contract = "execution-substrate.reliable-submit/v1"` and
-`submit_key`. The private admission-local request shape contains
+`submit_key`; section 18 adds `installation`, the installation identifier the
+producer declaration publishes (not implemented yet). The private admission-local request shape contains
 `schema_version`, `reliable_submit`, `invocation`, optional `mode`, optional
 `timeout_seconds`, and optional `resources`; it reuses lower-level
 `ArtifactInvocation`, `ExecutionMode`, and `ExecutionResources` values without
@@ -1323,11 +1325,12 @@ The following seams remain open:
 - deterministic versus random assigned `run_id`;
 - bootstrap exception;
 - caller namespace refinement beyond authenticated identity;
+- how the claim and tombstone caps are set, and the default retention window;
 - later Coordinator consumer mapping.
 
 ## 18. Selected Public Wiring
 
-Status: selection only. The B1 wiring program selects the public keyed path
+Status: selection only. The reliable-submit wiring program selects the public keyed path
 below (owner decisions of 2026-12-10). Each part lands in its own later change;
 until then the implementation non-claims of section 15 hold, the public route
 keeps its structural keyed refusal, and the commissioning gate of
@@ -1411,7 +1414,8 @@ key.
 ### Retention
 
 Claim and tombstone caps are configured; the proof's four claims do not carry
-over. A claim older than the retention window whose outcome can no longer
+over. How the caps are set and the default retention window are still open
+(section 17). A claim older than the retention window whose outcome can no longer
 change (accepted, rejected, or ambiguous) becomes a tombstone that holds the
 caller and key references, the `run_id` and the outcome class; its custody
 objects are deleted. The retention window must exceed Nomad's job and
@@ -1448,8 +1452,8 @@ execution existed, and a key is never reused.
 Once keyed submit is commissioned and proven on the native target, ES refuses
 a submit body without `reliable_submit` with HTTP 400 `submit_key_required`
 and `submission_outcome: rejected`.
-Until that change, the current-behavior statements of section 13 hold. With it
-end, until the keyed shape widens: the `control-plane-normal-shell/v1`
+Until that change, the current-behavior statements of section 13 hold. With it,
+these stop being accepted until the keyed shape widens: the `control-plane-normal-shell/v1`
 profile, `sync` mode, caller mounts, workload network access under a grant,
 and images other than the installation's pinned image. No caller outside this
 repository uses the submit route (checked 2026-12-10 against

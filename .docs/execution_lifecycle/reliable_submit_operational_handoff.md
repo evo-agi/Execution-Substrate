@@ -1603,9 +1603,10 @@ provider build/pin and writer exclusivity, direct transport and read provenance,
 native stage/mount identity and integrity, finite retained storage, and
 caller-scoped lifecycle access with claim ownership. Current unkeyed Submit
 and its builder, public structural keyed refusal, handlers, startup and
-fixture composition have zero callers of the target entry. No new public
-HTTP status, DTO field, producer declaration or configuration spelling is
-selected. Current finite inventories enumerate the private typed references in the local candidate.
+fixture composition have zero callers of the target entry. This document selects no public HTTP status, DTO field, producer
+declaration or configuration spelling; section 18 of
+[submit and recovery](submit_idempotency_correlation_and_recovery.md) selects
+them for the keyed path, and none is implemented yet. Current finite inventories enumerate the private typed references in the local candidate.
 
 Commissioning gate. Commission, advance and withdrawal have zero production
 callers, and so have the two private handoff entries and the domain and
@@ -1625,11 +1626,13 @@ list, so the gate and this document cannot drift apart.
 | `CP-NOMAD-ACL` | The provider's Nomad access under access control is settled: the provider's token is the one ES loads from `nomad.token_file` at startup for the current submit client; ES's token holds `submit-job` and `read-job` in the operational namespace and no other policy may write there, set up and checked by the Nomad ACL tool; registration runs the current submit path's access-control check over the provider's own pinned transport before `POST /v1/jobs`; what a 401 or 403 on registration means for the claim is selected; and the provider's endpoint and pin come from the same ES configuration as the current submit client's Nomad identity. |
 | `CP-PUBLIC-MAPPING` | The public mapping of the handoff's results and reasons is selected: what each private reason tells a caller of the public keyed path. It includes what a first delivery that ordinary resolution refuses tells its caller. The private result answers `OperationalUnavailable` there, whatever the cause, while ordinary Submit names a refusal by the rules (`signer_revoked`, `artifact_revoked`). |
 
-Selected answers. The B1 wiring program
+Selected answers. The reliable-submit wiring program
 ([submit and recovery](submit_idempotency_correlation_and_recovery.md) section
-18) answers the prerequisites as follows. Each answer lands in its own change
-before the commissioning change adds the one startup reference; until then the
-gate stands unchanged.
+18) answers the prerequisites as follows. Each answer lands no later than the
+commissioning change that adds the one startup reference; the policy custody,
+the startup refusal of `CP-EPOCH`, default-off, and the Nomad template and
+accessor check are that change's own content. Until then the gate stands
+unchanged.
 
 - `CP-ROLLBACK`: a new, versioned EGS route `GET /v2/trust-model` signs a
   monotonic sequence together with an ES nonce; ES keeps the highest sequence

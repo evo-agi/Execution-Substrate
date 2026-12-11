@@ -2773,7 +2773,9 @@ func TestReliableSubmitPublicOptInAndVersioningDocsContract(t *testing.T) {
 		"submit-specific reliable request family distinct from `PrepareRequest`",
 		"execution-substrate.reliable-submit-request/v1",
 		"execution-substrate.reliable-submit/v1",
-		"public receipt vocabulary",
+		"Section 18 of [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md) selects the public receipt and error vocabulary and the recovery mode (resend, no query route); none of them is implemented yet.",
+	)
+	assertContainsNone(t, "reliable submit admission reopened seam stale open wording", admissionSeams,
 		"error vocabulary and recovery route remain open",
 	)
 	assertContainsAll(t, "reliable submit implementation absence", implementationAbsence,

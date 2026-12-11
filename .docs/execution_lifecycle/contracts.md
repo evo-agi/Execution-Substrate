@@ -392,7 +392,10 @@ only the reliable-submit contract family/version supported, whether reliable
 submit is enabled for this installation, a bounded safe unavailable or disabled
 reason, request and response schema identifiers, the minimum safe
 request-contract discriminator required by a reliable client, supported
-recovery modes, and non-authority labels.
+recovery modes, the installation identifier that keyed requests name (selected
+in section 18 of
+[the submit and recovery contract](submit_idempotency_correlation_and_recovery.md)),
+and non-authority labels.
 
 The target reliable-submit producer sub-contract name is `reliable_submit`.
 The reliable contract identifier is
@@ -402,7 +405,7 @@ request-body discriminator is the top-level `reliable_submit` object. The
 later producer declaration should follow the current narrow style with fields
 for `contract`, `enabled`, `disabled_reason` when disabled, request and
 response schema identifiers, required discriminator, supported recovery modes,
-and non-authority labels. It must not freeze a redundant
+the installation identifier, and non-authority labels. It must not freeze a redundant
 enabled/status/reason triple, and transient store health must not become
 producer-contract truth.
 
@@ -417,8 +420,11 @@ reliable-submit sub-contract and enabled status, and then submit a structurally
 distinct reliable request body. The declaration alone is not sufficient opt-in;
 the request body discriminator remains an independent fail-closed gate.
 
-The exact public response schema string, public error vocabulary, recovery
-route shape, and runtime enablement behavior remain open for later tranches.
+Section 18 of
+[the submit and recovery contract](submit_idempotency_correlation_and_recovery.md)
+selects the public response schema string, the public error vocabulary, the
+recovery mode (resend, no query route) and the enablement behavior
+(commissioning is the switch); none of them is implemented yet.
 The current producer declaration has no implemented reliable-submit
 sub-contract.
 
