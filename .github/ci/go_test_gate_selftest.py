@@ -51,7 +51,9 @@ every edit of a workflow has to change its value in this file in the same
 change, and checks some properties of the workflow that the gate's
 guarantees depend on: among them that the required check runs after every
 other job whatever happened to them, and that the shards of the matrix are
-exactly those of the shard file.
+exactly those of the shard file. The group for go.yml also checks two steps
+beside the gate: the vet for macOS, and the formatting check, whose script it
+runs with a stand-in for gofmt.
 """
 
 import hashlib
@@ -71,7 +73,7 @@ ROOT_STEP = os.path.join(HERE, "go_test_as_root.py")
 WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go.yml")
 # SHA-256 of that file as it was last reviewed. See
 # test_the_workflow_file_is_the_text_that_was_reviewed.
-WORKFLOW_SHA256 = "c74af0981a019181e2c15165d07e7fde68681bfb039823871ebe3d6174af10d6"
+WORKFLOW_SHA256 = "8e3563688273b6ab44be0d8b4954c263a4d8f0078eef0c15899aa87139a56b17"
 # The workflow that runs the gate on macOS, and its SHA-256 as it was last
 # reviewed. See MacOSWorkflowKeepsWhatTheGateDependsOn.
 MACOS_WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go-macos.yml")
@@ -4887,6 +4889,90 @@ class WorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
         )
         self.assertIn("go build ./...", commands)
         self.assertIn("GOOS=darwin GOARCH=arm64 go vet ./...", commands)
+
+    def formatting_step_script(self):
+        """Return the script of the step "Check formatting" of the job check,
+        as the runner runs it: the lines of its "run: |" block without their
+        indentation."""
+        lines = self.raw.decode("utf-8").split("\n")
+        start = lines.index("      - name: Check formatting")
+        self.assertEqual(lines[start + 1], "        run: |")
+        script = []
+        for line in lines[start + 2:]:
+            if not line.startswith("          "):
+                break
+            script.append(line[len("          "):])
+        return "\n".join(script) + "\n"
+
+    def test_every_go_file_has_to_be_as_gofmt_writes_it(self):
+        # gofmt -l exits with status 0 when it would change a file, so the
+        # step fails when gofmt names one, and set -e fails it when gofmt
+        # exits with an error, as it does for a file that does not parse.
+        self.assertIn("- name: Check formatting", self.job["check"])
+        self.assertEqual(
+            [line for line in self.lines if "gofmt -l" in line and not line.startswith("#")],
+            ['unformatted="$(gofmt -l .)"'],
+        )
+        self.assertEqual(
+            self.formatting_step_script(),
+            "set -euo pipefail\n"
+            'unformatted="$(gofmt -l .)"\n'
+            'if [ -n "$unformatted" ]; then\n'
+            "  printf '%s\\n' \"$unformatted\"\n"
+            '  echo "gofmt would change the files above; run gofmt -w on them."\n'
+            "  exit 1\n"
+            "fi\n",
+        )
+
+    def test_the_formatting_step_fails_when_gofmt_names_a_file_or_fails(self):
+        # Runs the script of the step as the runner does (bash -e, the default
+        # shell of a step without "shell:" on Linux) with a stand-in for gofmt
+        # first on PATH, which prints what it is told to and exits with the
+        # status it is told to.
+        script = self.formatting_step_script()
+        with tempfile.TemporaryDirectory() as directory:
+            step = os.path.join(directory, "step.sh")
+            with open(step, "w", encoding="utf-8") as handle:
+                handle.write(script)
+            bin_dir = os.path.join(directory, "bin")
+            os.mkdir(bin_dir)
+            gofmt = os.path.join(bin_dir, "gofmt")
+            with open(gofmt, "w", encoding="utf-8") as handle:
+                handle.write(
+                    "#!/bin/sh\n"
+                    '[ "$*" = "-l ." ] || { echo "unexpected arguments: $*" >&2; exit 9; }\n'
+                    'printf "%s" "$GOFMT_PRINTS"\n'
+                    'exit "$GOFMT_EXITS"\n'
+                )
+            os.chmod(gofmt, 0o755)
+            for prints, exits, status, shown in (
+                ("", "0", 0, ""),
+                ("ars/index/index.go\n", "0", 1, "ars/index/index.go\n"),
+                ("a.go\nb/c.go\n", "0", 1, "a.go\nb/c.go\n"),
+                ("", "2", 2, ""),
+                ("a.go\n", "2", 2, ""),
+            ):
+                with self.subTest(prints=prints, exits=exits):
+                    environment = dict(os.environ)
+                    environment["PATH"] = bin_dir + os.pathsep + environment.get("PATH", "")
+                    environment["GOFMT_PRINTS"] = prints
+                    environment["GOFMT_EXITS"] = exits
+                    done = subprocess.run(
+                        ["bash", "-e", step],
+                        cwd=directory,
+                        env=environment,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                    )
+                    output = done.stdout.decode("utf-8")
+                    self.assertEqual(done.returncode, status, (output, done.stderr))
+                    if status == 1:
+                        self.assertEqual(
+                            output,
+                            shown + "gofmt would change the files above; run gofmt -w on them.\n",
+                        )
+                    else:
+                        self.assertEqual(output, "", done.stderr)
 
     def test_every_job_runs_on_the_same_linux_image(self):
         self.assertEqual(

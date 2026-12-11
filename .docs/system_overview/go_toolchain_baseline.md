@@ -104,7 +104,9 @@ version that `go.mod` declares, with `GOTOOLCHAIN=local` and
 `go mod download`, `go mod verify`, `go build ./...`, `go vet ./...`, and the
 tests of every package of the module. One more step runs
 `GOOS=darwin GOARCH=arm64 go vet ./...`. It type-checks the files that build
-only on macOS and runs no test.
+only on macOS and runs no test. Another step fails when `gofmt -l .` names a
+file or exits with an error, so every Go file of the repository, whatever its
+build constraints, has to be as `gofmt` of that Go version writes it.
 
 Before the tests, the workflow installs Nomad 2.1.1, Vault 2.2.2 and
 SPIRE 1.14.4 from release downloads that it checks against reviewed SHA-256

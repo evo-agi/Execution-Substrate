@@ -90,6 +90,20 @@ jobs:
       - name: Vet for macOS
         run: GOOS=darwin GOARCH=arm64 go vet ./...
 
+      # Every Go file of the repository has to be as gofmt of the installed
+      # toolchain writes it. gofmt -l names each file that it would change,
+      # whatever the build constraints of the file, and exits with an error
+      # when a file does not parse. The step fails in both cases.
+      - name: Check formatting
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            printf '%s\n' "$unformatted"
+            echo "gofmt would change the files above; run gofmt -w on them."
+            exit 1
+          fi
+
       # Proves on throwaway modules that the gate's shards, the check of
       # their records and the step below do what they say. It also holds this
       # file by its SHA-256: an edit of this file fails here until the value
