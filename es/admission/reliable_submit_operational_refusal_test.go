@@ -75,9 +75,10 @@ func TestOperationalHandoffNomadRegistrationRefusal(t *testing.T) {
 			first := f.submit()
 			state := f.claimState()
 			if !tc.refused {
-				if first.kind != operationalAmbiguous || first.run == "" || first.operation != reliablesubmit.OperationalMark ||
-					state != (operationalClaimState{3, 5, 0, 5, 1}) || posts.Load() != 1 {
-					t.Fatalf("HTTP %d: kind=%d operation=%d state=%+v posts=%d", tc.status, first.kind, first.operation, state, posts.Load())
+				if first.kind != operationalAmbiguous || first.reason != reliablesubmit.OperationalHTTPRefusal || first.run == "" ||
+					first.operation != reliablesubmit.OperationalMark || state != (operationalClaimState{3, 5, 0, 5, 1}) || posts.Load() != 1 {
+					t.Fatalf("HTTP %d: kind=%d reason=%d operation=%d state=%+v posts=%d", tc.status, first.kind, first.reason,
+						first.operation, state, posts.Load())
 				}
 				again := f.submit()
 				if again.kind != operationalAmbiguous || again.run != first.run || f.claimState() != state || posts.Load() != 1 {
