@@ -113,7 +113,7 @@ func TestRemoteAlphaResetDisposableVaultHelpDocumentsSafeModes(t *testing.T) {
 		"--execute-reset",
 		"--unseal-only",
 		"--post-unseal-check",
-		"Repo-supported workload-auth checker path for --post-unseal-check.",
+		"Repo-supported workload-auth checker path for --post-unseal-check. Defaults to the one in the checkout that holds this helper. Refused unless only root and you can change its scripts folder.",
 		"it must not be used as production Vault lifecycle automation",
 	)
 	assertContainsNone(t, "reset helper help", help,
@@ -141,87 +141,348 @@ func TestRemoteAlphaResetDisposableVaultPrintsMacRefreshCommandOnly(t *testing.T
 	)
 }
 
-// The helper runs on the host over SSH as the operator, so it looks for the
-// workload-auth checker in the operator's own home ($HOME) and nowhere else:
-// not in another account's home, and not across the file system when there
-// is no home or the home is /.
-func TestRemoteAlphaResetDisposableVaultFindsTheCheckerInTheOperatorsHome(t *testing.T) {
-	scriptPath := filepath.Join(executionSubstrateRepoRoot, "scripts", "remote_alpha_reset_disposable_vault.sh")
-	source := mustRead(t, scriptPath)
-	program := "set -euo pipefail\n" +
-		"WORKLOAD_AUTH_CHECKER=\"${TEST_CHECKER:-}\"\n" +
-		docSection(t, source, "DEFAULT_WORKLOAD_AUTH_CHECKER=", "\n") + "\n" +
-		docSection(t, source, "detect_workload_auth_checker() {", "\n}\n") + "\n}\n" +
-		"detect_workload_auth_checker\n"
-
+// resetHelperCheckout builds a minimal ES checkout below a fresh folder: the
+// reset helper and the workload-auth checker in scripts/, and the file the
+// checker sources in scripts/internal/. Every folder on the way is 0755 and
+// owned by this user, whatever the umask, so it passes the checker check
+// unless a test changes something. It returns the scripts folder.
+func resetHelperCheckout(t *testing.T) string {
+	t.Helper()
 	root := t.TempDir()
-	fakeBin := t.TempDir()
-	findCalls := filepath.Join(t.TempDir(), "find-calls")
-	realFind, err := exec.LookPath("find")
-	if err != nil {
+	if err := os.Chmod(root, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// The fake find records every search and runs the real one only inside
-	// the test folder, so a search of / shows up as a call, not a disk walk.
-	writeExecutable(t, fakeBin, "find", "#!/bin/sh\necho \"find $1\" >>\""+findCalls+"\"\ncase \"$1\" in \""+root+"\"/*) exec \""+realFind+"\" \"$@\" ;; esac\nexit 0\n")
-	checker := func(home, relative string) string {
-		path := filepath.Join(home, relative)
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	scripts := filepath.Join(root, "es", "scripts")
+	if err := os.MkdirAll(filepath.Join(scripts, "internal"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{filepath.Join(root, "es"), scripts, filepath.Join(scripts, "internal")} {
+		if err := os.Chmod(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		writeExecutable(t, filepath.Dir(path), filepath.Base(path), "#!/bin/sh\nexit 0\n")
-		return path
 	}
-	usual := filepath.Join(root, "usual")
-	usualChecker := checker(usual, "Scripts/execution-substrate-remote-alpha-check/scripts/remote_alpha_vault_workload_auth_check.sh")
-	clone := filepath.Join(root, "clone")
-	cloneChecker := checker(clone, "work/es/scripts/remote_alpha_vault_workload_auth_check.sh")
-	empty := filepath.Join(root, "empty")
-	if err := os.MkdirAll(empty, 0o755); err != nil {
+	helper := mustRead(t, filepath.Join(executionSubstrateRepoRoot, "scripts", "remote_alpha_reset_disposable_vault.sh"))
+	for path, content := range map[string]string{
+		filepath.Join(scripts, "remote_alpha_reset_disposable_vault.sh"):                helper,
+		filepath.Join(scripts, "remote_alpha_vault_workload_auth_check.sh"):             "#!/bin/sh\necho checker ran\n",
+		filepath.Join(scripts, "internal", "remote_alpha_vault_workload_auth_check.sh"): "true\n",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return scripts
+}
+
+// runResetHelperFunctions sources the reset helper at helper (which runs
+// none of it) and then runs program, with env added to a PATH that starts
+// with a fake find. It returns the output, whether it succeeded, and the
+// searches the fake find saw: the helper must never search.
+func runResetHelperFunctions(t *testing.T, helper, program string, env ...string) (string, bool, string) {
+	t.Helper()
+	fakeBin := t.TempDir()
+	findCalls := filepath.Join(t.TempDir(), "find-calls")
+	writeExecutable(t, fakeBin, "find", "#!/bin/sh\necho \"find $*\" >>\""+findCalls+"\"\nexit 0\n")
+	cmd := exec.Command("/bin/bash", "-c", "set -euo pipefail\nsource \"$1\"\n"+program, "bash", helper)
+	cmd.Dir = t.TempDir()
+	cmd.Env = append([]string{"PATH=" + fakeBin + string(os.PathListSeparator) + os.Getenv("PATH")}, env...)
+	output, err := cmd.CombinedOutput()
+	calls, readErr := os.ReadFile(findCalls)
+	if readErr != nil && !os.IsNotExist(readErr) {
+		t.Fatal(readErr)
+	}
+	return string(output), err == nil, string(calls)
+}
+
+// The checker that --post-unseal-check runs with sudo comes from the checkout
+// that holds the helper, or from --workload-auth-checker; it is never looked
+// for in $HOME or anywhere else, whatever $HOME is (audit 02 of PR #121,
+// F-1: "/." searched the whole disk and "/tmp" found a planted file).
+func TestRemoteAlphaResetDisposableVaultTakesTheCheckerFromItsCheckout(t *testing.T) {
+	scripts := resetHelperCheckout(t)
+	helper := filepath.Join(scripts, "remote_alpha_reset_disposable_vault.sh")
+	ownChecker := filepath.Join(scripts, "remote_alpha_vault_workload_auth_check.sh")
+
+	// A home that holds checkers where the helper used to look for one, and
+	// a staging folder that holds the helper alone, as the Mac routes stage it.
+	home := t.TempDir()
+	for _, rel := range []string{
+		"Scripts/execution-substrate-remote-alpha-check/scripts/remote_alpha_vault_workload_auth_check.sh",
+		"planted/scripts/remote_alpha_vault_workload_auth_check.sh",
+	} {
+		dir := filepath.Dir(filepath.Join(home, rel))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeExecutable(t, dir, filepath.Base(rel), "#!/bin/sh\necho planted\n")
+	}
+	stage := t.TempDir()
+	writeExecutable(t, stage, "remote_alpha_reset_disposable_vault.sh", mustRead(t, helper))
+	staged := filepath.Join(stage, "remote_alpha_reset_disposable_vault.sh")
+	given := filepath.Join(resetHelperCheckout(t), "remote_alpha_vault_workload_auth_check.sh")
+	// A checkout reached through a symbolic link: the default is the
+	// physical path, which is the one checked and run.
+	linkedCheckout := filepath.Join(t.TempDir(), "es")
+	if err := os.Symlink(filepath.Dir(scripts), linkedCheckout); err != nil {
 		t.Fatal(err)
 	}
-	// Another account's home holds a checker in the usual place.
-	checker(filepath.Join(root, "other"), "Scripts/execution-substrate-remote-alpha-check/scripts/remote_alpha_vault_workload_auth_check.sh")
+	linkedHelper := filepath.Join(linkedCheckout, "scripts", "remote_alpha_reset_disposable_vault.sh")
 
+	const both = "detect_workload_auth_checker; echo; require_safe_workload_auth_checker; echo"
 	cases := []struct {
-		name, home, given, want, wantFind string
-		noHome                            bool
+		name, helper string
+		env          []string
+		want         string
+		wantRefusal  string
 	}{
-		{name: "usual place in the home", home: usual, want: usualChecker},
-		{name: "a clone elsewhere in the home", home: clone, want: cloneChecker + "\n", wantFind: "find " + clone + "\n"},
-		{name: "none in the home", home: empty, wantFind: "find " + empty + "\n"},
-		{name: "home is the root folder", home: "/"},
-		{name: "home is two slashes", home: "//"},
-		{name: "home is empty", home: ""},
-		{name: "no home", noHome: true},
-		{name: "checker given", home: usual, given: cloneChecker, want: cloneChecker},
+		{name: "checkout", helper: helper, env: []string{"HOME=" + home}, want: ownChecker + "\n" + ownChecker + "\n"},
+		{name: "home is /.", helper: helper, env: []string{"HOME=/."}, want: ownChecker + "\n" + ownChecker + "\n"},
+		{name: "home is /tmp", helper: helper, env: []string{"HOME=/tmp"}, want: ownChecker + "\n" + ownChecker + "\n"},
+		{name: "no home", helper: helper, want: ownChecker + "\n" + ownChecker + "\n"},
+		{name: "checkout behind a symbolic link", helper: linkedHelper, env: []string{"HOME=" + home}, want: ownChecker + "\n" + ownChecker + "\n"},
+		{name: "given checker wins", helper: helper, env: []string{"HOME=" + home, "REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER=" + given}, want: given + "\n" + given + "\n"},
+		{name: "staged alone", helper: staged, env: []string{"HOME=" + home}, wantRefusal: "--post-unseal-check: no workload-auth checker at " + filepath.Join(stage, "remote_alpha_vault_workload_auth_check.sh") + "; pass --workload-auth-checker"},
+		{name: "staged alone, home is /.", helper: staged, env: []string{"HOME=/."}, wantRefusal: "--post-unseal-check: no workload-auth checker at "},
 	}
 	for _, tc := range cases {
 		t.Run(strings.ReplaceAll(tc.name, " ", "_"), func(t *testing.T) {
-			if err := os.RemoveAll(findCalls); err != nil {
-				t.Fatal(err)
+			output, ok, finds := runResetHelperFunctions(t, tc.helper, both, tc.env...)
+			if finds != "" {
+				t.Fatalf("the helper searched for the checker: %q", finds)
 			}
-			env := []string{"PATH=" + fakeBin + string(os.PathListSeparator) + os.Getenv("PATH"), "TEST_CHECKER=" + tc.given}
-			if !tc.noHome {
-				env = append(env, "HOME="+tc.home)
+			if strings.Contains(output, home) && !strings.Contains(tc.name, "staged") {
+				t.Fatalf("the helper took a checker from the home:\n%s", output)
 			}
-			cmd := exec.Command("/bin/bash", "-c", program)
-			cmd.Dir = root
-			cmd.Env = env
-			output, err := cmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("detect_workload_auth_checker: %v\n%s", err, output)
+			if tc.wantRefusal != "" {
+				if ok || !strings.Contains(output, tc.wantRefusal) {
+					t.Fatalf("got ok=%v\n%s\nwant a refusal with %q", ok, output, tc.wantRefusal)
+				}
+				if strings.Contains(output, "planted") || strings.Contains(output, filepath.Join(home, "Scripts")) {
+					t.Fatalf("the refusal names a checker from the home:\n%s", output)
+				}
+				return
 			}
-			if string(output) != tc.want {
-				t.Fatalf("found %q, want %q", output, tc.want)
-			}
-			calls, err := os.ReadFile(findCalls)
-			if err != nil && !os.IsNotExist(err) {
-				t.Fatal(err)
-			}
-			if string(calls) != tc.wantFind {
-				t.Fatalf("find calls %q, want %q", calls, tc.wantFind)
+			if !ok || output != tc.want {
+				t.Fatalf("got ok=%v %q, want %q", ok, output, tc.want)
 			}
 		})
+	}
+
+	// Read from standard input the helper has no checkout, so no default.
+	cmd := exec.Command("/bin/bash", "-c", "set -euo pipefail\nsource /dev/stdin\nrequire_safe_workload_auth_checker")
+	cmd.Dir = t.TempDir()
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home}
+	cmd.Stdin = strings.NewReader(mustRead(t, helper))
+	output, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(output), "--post-unseal-check: this helper is not in an ES checkout; pass --workload-auth-checker") {
+		t.Fatalf("helper read from standard input: err=%v\n%s", err, output)
+	}
+}
+
+// The helper runs the checker with sudo only when nobody but root and the
+// operator can change the scripts folder that holds it, which the checker
+// sources from: the root helpers' checkout check.
+func TestRemoteAlphaResetDisposableVaultRefusesACheckerOthersCanChange(t *testing.T) {
+	type change func(t *testing.T, scripts string) (checker string)
+	chmod := func(rel string, mode os.FileMode) change {
+		return func(t *testing.T, scripts string) string {
+			if err := os.Chmod(filepath.Join(scripts, rel), mode); err != nil {
+				t.Fatal(err)
+			}
+			return filepath.Join(scripts, "remote_alpha_vault_workload_auth_check.sh")
+		}
+	}
+	cases := []struct {
+		name   string
+		change change
+		want   string
+	}{
+		{name: "nobody else can change it", change: chmod(".", 0o755)},
+		{name: "checker writable by its group", change: chmod("remote_alpha_vault_workload_auth_check.sh", 0o775), want: "remote_alpha_vault_workload_auth_check.sh is writable by its group or others (0775)"},
+		{name: "sourced file writable by others", change: chmod("internal/remote_alpha_vault_workload_auth_check.sh", 0o757), want: "internal/remote_alpha_vault_workload_auth_check.sh is writable by its group or others (0757)"},
+		{name: "scripts folder writable by its group", change: chmod(".", 0o775), want: "scripts is writable by its group or others (0775)"},
+		{name: "folder above writable by others", change: chmod("..", 0o777), want: "es is writable by its group or others (0777) without the sticky bit"},
+		{name: "folder above writable by its group", change: chmod("..", 0o775), want: "es is writable by its group or others (0775) without the sticky bit"},
+		{name: "folder above shared with the sticky bit", change: chmod("..", 0o777|os.ModeSticky)},
+		{name: "checker not executable", change: chmod("remote_alpha_vault_workload_auth_check.sh", 0o644), want: "remote_alpha_vault_workload_auth_check.sh is not an executable file"},
+		{name: "symbolic link in the folder", change: func(t *testing.T, scripts string) string {
+			if err := os.Symlink("/bin/sh", filepath.Join(scripts, "internal", "link")); err != nil {
+				t.Fatal(err)
+			}
+			return filepath.Join(scripts, "remote_alpha_vault_workload_auth_check.sh")
+		}, want: "internal/link is a symbolic link"},
+		{name: "pipe in the folder", change: func(t *testing.T, scripts string) string {
+			fifo := exec.Command("mkfifo", filepath.Join(scripts, "internal", "pipe"))
+			fifo.Dir = scripts
+			if output, err := fifo.CombinedOutput(); err != nil {
+				t.Fatalf("mkfifo: %v\n%s", err, output)
+			}
+			return filepath.Join(scripts, "remote_alpha_vault_workload_auth_check.sh")
+		}, want: "internal/pipe is neither a folder nor a regular file"},
+		{name: "reached through a symbolic link", change: func(t *testing.T, scripts string) string {
+			link := filepath.Join(filepath.Dir(scripts), "linked")
+			if err := os.Symlink(scripts, link); err != nil {
+				t.Fatal(err)
+			}
+			return filepath.Join(link, "remote_alpha_vault_workload_auth_check.sh")
+		}, want: "linked/remote_alpha_vault_workload_auth_check.sh is reached through a symbolic link"},
+		{name: "not in a scripts folder", change: func(t *testing.T, scripts string) string {
+			writeExecutable(t, filepath.Join(scripts, "internal"), "check.sh", "#!/bin/sh\n")
+			return filepath.Join(scripts, "internal", "check.sh")
+		}, want: "internal/check.sh is not in a checkout's scripts folder, whose files it sources"},
+	}
+	if os.Geteuid() == 0 {
+		// Only root can give a file to another account; as anyone else these
+		// rows cannot be built, and the rows above still run.
+		chown := func(rel string) change {
+			return func(t *testing.T, scripts string) string {
+				if err := os.Lchown(filepath.Join(scripts, rel), 65534, 65534); err != nil {
+					t.Fatal(err)
+				}
+				return filepath.Join(scripts, "remote_alpha_vault_workload_auth_check.sh")
+			}
+		}
+		cases = append(cases,
+			struct {
+				name   string
+				change change
+				want   string
+			}{name: "sourced file of another account", change: chown("internal/remote_alpha_vault_workload_auth_check.sh"), want: "internal/remote_alpha_vault_workload_auth_check.sh belongs to uid 65534"},
+			struct {
+				name   string
+				change change
+				want   string
+			}{name: "folder above of another account", change: chown(".."), want: "es belongs to uid 65534"},
+		)
+	}
+	for _, tc := range cases {
+		t.Run(strings.ReplaceAll(tc.name, " ", "_"), func(t *testing.T) {
+			scripts := resetHelperCheckout(t)
+			checker := tc.change(t, scripts)
+			helper := filepath.Join(scripts, "remote_alpha_reset_disposable_vault.sh")
+			output, ok, _ := runResetHelperFunctions(t, helper, "workload_auth_checker_problems \"$CHECKER\"", "CHECKER="+checker)
+			if tc.want == "" {
+				if !ok || output != "" {
+					t.Fatalf("got ok=%v\n%s\nwant no problem", ok, output)
+				}
+				return
+			}
+			if ok || !strings.Contains(output, tc.want) {
+				t.Fatalf("got ok=%v\n%s\nwant a problem with %q", ok, output, tc.want)
+			}
+			// The refusal that stops the helper carries the problem and the fix.
+			refusal, refused, _ := runResetHelperFunctions(t, helper, "require_safe_workload_auth_checker", "REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER="+checker)
+			if refused || !strings.Contains(refusal, "--post-unseal-check: refusing to run "+checker+" with sudo, someone other than root and ") ||
+				!strings.Contains(refusal, tc.want) || !strings.Contains(refusal, "run chmod -R go-w on the checkout and keep it in folders only root and you can change") {
+				t.Fatalf("require_safe_workload_auth_checker: ok=%v\n%s", refused, refusal)
+			}
+		})
+	}
+}
+
+// --post-unseal-check refuses an unsafe checker before the helper touches
+// Vault or systemd, and the post-unseal step runs only a checker that passed,
+// through sudo.
+func TestRemoteAlphaResetDisposableVaultChecksTheCheckerBeforeAnything(t *testing.T) {
+	scripts := resetHelperCheckout(t)
+	helper := filepath.Join(scripts, "remote_alpha_reset_disposable_vault.sh")
+	checker := filepath.Join(scripts, "remote_alpha_vault_workload_auth_check.sh")
+	fakeBin := t.TempDir()
+	calls := filepath.Join(t.TempDir(), "calls")
+	for _, name := range []string{"systemctl", "vault", "sudo"} {
+		writeExecutable(t, fakeBin, name, "#!/bin/sh\necho \""+name+" $*\" >>\""+calls+"\"\n")
+	}
+	path := "PATH=" + fakeBin + string(os.PathListSeparator) + os.Getenv("PATH")
+	readCalls := func() string {
+		data, err := os.ReadFile(calls)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(calls); err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+
+	if err := os.Chmod(checker, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"--unseal-only", "--execute-reset", "--dry-run"} {
+		cmd := exec.Command("/bin/bash", helper, mode, "--post-unseal-check")
+		cmd.Dir = t.TempDir()
+		cmd.Env = []string{path, "HOME=" + t.TempDir()}
+		output, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(output), "--post-unseal-check: refusing to run "+checker+" with sudo") {
+			t.Fatalf("%s --post-unseal-check with a group-writable checker: err=%v\n%s", mode, err, output)
+		}
+		if got := readCalls(); got != "" {
+			t.Fatalf("%s ran commands before refusing the checker:\n%s", mode, got)
+		}
+	}
+	output, ok, _ := runResetHelperFunctions(t, helper, "POST_UNSEAL_CHECK=true; run_post_unseal_check_if_requested", path)
+	if ok || readCalls() != "" {
+		t.Fatalf("post-unseal step with a group-writable checker: ok=%v\n%s", ok, output)
+	}
+
+	if err := os.Chmod(checker, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	output, ok, _ = runResetHelperFunctions(t, helper, "POST_UNSEAL_CHECK=true; run_post_unseal_check_if_requested", path)
+	if got := readCalls(); !ok || got != "sudo "+checker+"\n" {
+		t.Fatalf("post-unseal step with a safe checker: ok=%v calls %q\n%s", ok, got, output)
+	}
+}
+
+// The contract states where the checker comes from and when the helper
+// refuses it, and keeps the Mac-side refresh command free of a named home.
+func TestRemoteAlphaResetDisposableVaultDocsNameTheCheckerRule(t *testing.T) {
+	section := compactDocSection(t, mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"), "### Disposable Vault reset/rebootstrap helper", "### Remote Vault evidence")
+	assertContainsAll(t, "reset helper docs section", section,
+		"The checker is the one named by `--workload-auth-checker`, else `scripts/remote_alpha_vault_workload_auth_check.sh` in the checkout that holds the helper; it is never searched for.",
+		"The helper runs it with `sudo` only when nobody but root and the operator can change the scripts folder that holds it (every folder from `/` down belongs to root or the operator and is writable by neither its group nor others unless it has the sticky bit; everything in it belongs to root or the operator, is a folder or a regular file, and is writable by neither its group nor others; no symbolic link), and it checks that before changing anything",
+		`cd "$HOME/Repositories/Infrastructure Manager"`,
+	)
+}
+
+// Dry-run names the checker --post-unseal-check would run, or says why
+// there is none or why it would be refused.
+func TestRemoteAlphaResetDisposableVaultDryRunReportsTheChecker(t *testing.T) {
+	scripts := resetHelperCheckout(t)
+	helper := filepath.Join(scripts, "remote_alpha_reset_disposable_vault.sh")
+	checker := filepath.Join(scripts, "remote_alpha_vault_workload_auth_check.sh")
+	stage := t.TempDir()
+	writeExecutable(t, stage, "remote_alpha_reset_disposable_vault.sh", mustRead(t, helper))
+
+	cases := []struct {
+		name, helper, given string
+		mode                os.FileMode
+		want                string
+	}{
+		{name: "safe", helper: helper, mode: 0o755, want: "[INFO] Workload-auth checker: " + checker + "\n"},
+		{name: "refused", helper: helper, mode: 0o775, want: "[WARN] Workload-auth checker " + checker + " would be refused: " + checker + " is writable by its group or others (0775)\n"},
+		{name: "missing", helper: filepath.Join(stage, "remote_alpha_reset_disposable_vault.sh"), mode: 0o755, want: "[WARN] Workload-auth checker not found at " + filepath.Join(stage, "remote_alpha_vault_workload_auth_check.sh") + "\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.Chmod(checker, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			output, ok, _ := runResetHelperFunctions(t, tc.helper, "report_workload_auth_checker")
+			if !ok || output != tc.want {
+				t.Fatalf("got ok=%v %q, want %q", ok, output, tc.want)
+			}
+		})
+	}
+
+	cmd := exec.Command("/bin/bash", "-c", "set -euo pipefail\nsource /dev/stdin\nreport_workload_auth_checker")
+	cmd.Dir = t.TempDir()
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+	cmd.Stdin = strings.NewReader(mustRead(t, helper))
+	output, err := cmd.CombinedOutput()
+	if want := "[WARN] Workload-auth checker: none (this helper is not in an ES checkout and --workload-auth-checker was not given)\n"; err != nil || string(output) != want {
+		t.Fatalf("helper read from standard input: err=%v %q, want %q", err, output, want)
 	}
 }

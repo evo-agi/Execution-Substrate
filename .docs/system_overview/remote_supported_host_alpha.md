@@ -7138,7 +7138,15 @@ Required behavior for this helper:
   command-line argument
 - verify the post-unseal state reports `sealed=false`
 - optionally run the repo-supported workload-auth checker after unseal when
-  the operator requests `--post-unseal-check`
+  the operator requests `--post-unseal-check`. The checker is the one named by
+  `--workload-auth-checker`, else `scripts/remote_alpha_vault_workload_auth_check.sh`
+  in the checkout that holds the helper; it is never searched for. The helper
+  runs it with `sudo` only when nobody but root and the operator can change
+  the scripts folder that holds it (every folder from `/` down belongs to
+  root or the operator and is writable by neither its group nor others unless
+  it has the sticky bit; everything in it belongs to root or the operator, is
+  a folder or a regular file, and is writable by neither its group nor
+  others; no symbolic link), and it checks that before changing anything
 - print the Mac-side Infrastructure Manager live-refresh command after
   completion
 
@@ -7895,8 +7903,14 @@ Settings:
   run as root) a file not owned by root or writable by group or others
 - a non-empty environment variable `REMOTE_ALPHA_HOST_FIREWALL_<NAME>` wins
   over the file; the file wins over the built-in defaults
-- `SERVICE_CALLERS` has no default. Adding a device that may call ES and AGS
-  is one address added there, then `--plan`, `--apply` and `--confirm`
+- `SSH_SOURCES` and `SERVICE_CALLERS` have no default: every LAN has its own
+  range, so the host's settings file names both, and with either unset
+  `--plan` and `--apply` refuse before any change. Adding a device that may
+  call ES and AGS is one address added to `SERVICE_CALLERS`, then `--plan`,
+  `--apply` and `--confirm`
+- `PROBE_LAN_ADDRESS` defaults to `auto`: `--probe` aims at the source address
+  of the box's default IPv4 route (on Wi-Fi or cable alike) and refuses
+  before starting a container when there is no default route
 - `SSH_PASSWORD_SOURCES` (default empty: keys only) must lie inside
   `SSH_SOURCES`
 - `CONTAINER_DNS_SERVERS=auto` picks the resolvers the way Docker does for

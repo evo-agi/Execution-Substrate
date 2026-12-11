@@ -15,8 +15,9 @@ import (
 // account. Examples use the example LAN 10.0.0.0/24 or a documentation
 // range, and $HOME or a placeholder account.
 
-// homeNetworkAddress matches an IPv4 address or network in 192.168.0.0/16.
-var homeNetworkAddress = regexp.MustCompile(`\b192\.168\.\d{1,3}\.\d{1,3}(?:/\d{1,3})?\b`)
+// homeNetworkAddress matches an IPv4 address or network in 192.168.0.0/16,
+// also written with escaped dots as in a regular expression.
+var homeNetworkAddress = regexp.MustCompile(`\b192\\?\.168\\?\.\d{1,3}\\?\.\d{1,3}(?:/\d{1,3})?\b`)
 
 // homeNetworkRange is the one allowed match: the range itself, as named in
 // the lists of private ranges.
@@ -27,8 +28,17 @@ const homeNetworkRange = "192.168.0.0/16"
 // not a home folder.
 var homeFolder = regexp.MustCompile(`(?:^|[^A-Za-z0-9._~-])(/(?:Users|home)/([A-Za-z0-9._-]+))`)
 
-// placeholderAccounts are the account names examples and fixtures may use.
-var placeholderAccounts = map[string]bool{"alice": true, "intruder": true, "go": true}
+// placeholderAccountNames are the account names examples and fixtures may
+// use; AGENTS.md section 8 lists them in this order.
+var placeholderAccountNames = []string{"alice", "intruder", "go"}
+
+var placeholderAccounts = func() map[string]bool {
+	accounts := map[string]bool{}
+	for _, name := range placeholderAccountNames {
+		accounts[name] = true
+	}
+	return accounts
+}()
 
 // privateDetails returns one "path:line: finding" line for each address in
 // 192.168.0.0/16 other than the range itself, and each home folder of an
@@ -46,7 +56,7 @@ func privateDetails(files []string, read func(string) ([]byte, error)) ([]string
 		}
 		for number, line := range strings.Split(string(content), "\n") {
 			for _, address := range homeNetworkAddress.FindAllString(line, -1) {
-				if address != homeNetworkRange {
+				if strings.ReplaceAll(address, `\`, "") != homeNetworkRange {
 					findings = append(findings, fmt.Sprintf("%s:%d: %s is a home-network address; use the example LAN 10.0.0.0/24 or a documentation range (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, 2001:db8::/32)", file, number+1, address))
 				}
 			}
@@ -85,21 +95,28 @@ func TestPrivateDetailsFindsEveryShape(t *testing.T) {
 	lan := "192." + "168."
 	users, home := "/"+"Users/", "/"+"home/"
 	sources := map[string]string{
-		"address.md":     "the box is at " + lan + "7.5 on Wi-Fi\n",
-		"network.go":     "\tSSHSources: \"" + lan + "7.0/24 fe80::/10\",\n",
-		"port.txt":       "listen " + lan + "7.5:8445\n",
-		"mapped.txt":     "peer [::ffff:" + lan + "7.5]:22\n",
-		"zone.txt":       "udp " + lan + "7.5%wlp2s0:68\n",
-		"two.txt":        "first line\n" + lan + "0.1 and " + lan + "255.255\n",
-		"mac-home.sh":    "cd \"" + users + "bob/Repositories/Execution Substrate\"\n",
-		"box-home.sh":    "CHECKER=" + home + "bob/Scripts/check.sh\n",
-		"start.txt":      home + "bob\n",
-		"range.py":       "    \"" + lan + "0.0/16\",\n",
-		"examples.md":    "10.0.0.10, 192.0.2.10, 2001:db8::10, 172.17.0.1\n",
-		"placeholder.go": users + "alice/project " + home + "alice/project " + home + "intruder " + home + "go/pkg/mod\n",
-		"not-a-home.md":  "/srv" + home + "bob, src" + home + "bob, $HOME/Repositories, " + home + "<name>, \"" + "/home\"\n",
-		"not-an-ip.txt":  "version 1" + lan + "7.5 and x" + lan + "7.5\n",
-		"binary.tar.gz":  "\x00" + lan + "7.5 " + users + "bob\n",
+		"address.md":       "the box is at " + lan + "7.5 on Wi-Fi\n",
+		"network.go":       "\tSSHSources: \"" + lan + "7.0/24 fe80::/10\",\n",
+		"port.txt":         "listen " + lan + "7.5:8445\n",
+		"mapped.txt":       "peer [::ffff:" + lan + "7.5]:22\n",
+		"zone.txt":         "udp " + lan + "7.5%wlp2s0:68\n",
+		"two.txt":          "first line\n" + lan + "0.1 and " + lan + "255.255\n",
+		"mac-home.sh":      "cd \"" + users + "bob/Repositories/Execution Substrate\"\n",
+		"box-home.sh":      "CHECKER=" + home + "bob/Scripts/check.sh\n",
+		"start.txt":        home + "bob\n",
+		"range.py":         "    \"" + lan + "0.0/16\",\n",
+		"examples.md":      "10.0.0.10, 192.0.2.10, 2001:db8::10, 172.17.0.1\n",
+		"placeholder.go":   users + "alice/project " + home + "alice/project " + home + "intruder " + home + "go/pkg/mod\n",
+		"not-a-home.md":    "/srv" + home + "bob, src" + home + "bob, $HOME/Repositories, " + home + "<name>, \"" + "/home\"\n",
+		"not-an-ip.txt":    "version 1" + lan + "7.5 and x" + lan + "7.5\n",
+		"binary.tar.gz":    "\x00" + lan + "7.5 " + users + "bob\n",
+		"escaped.go":       "regexp.MustCompile(`192\\." + "168\\.7\\.5`)\n",
+		"file-url.md":      "[notes](file://" + users + "bob/notes.md)\n",
+		"capital.md":       users + "Bob/Repositories\n",
+		"near-alice.sh":    home + "alicex/check.sh\n",
+		"long-octet.txt":   "build " + lan + "7.1234\n",
+		"relative.md":      "see .." + home + "bob\n",
+		"escaped-range.py": "PRIVATE = r\"192\\." + "168\\.0\\.0/16\"\n",
 	}
 	read := func(file string) ([]byte, error) {
 		content, ok := sources[file]
@@ -127,6 +144,13 @@ func TestPrivateDetailsFindsEveryShape(t *testing.T) {
 		{"not-a-home.md", nil},
 		{"not-an-ip.txt", nil},
 		{"binary.tar.gz", nil},
+		{"escaped.go", []string{"escaped.go:1: 192\\." + "168\\.7\\.5 is a home-network address"}},
+		{"file-url.md", []string{"file-url.md:1: " + users + "bob is the home folder of a named account"}},
+		{"capital.md", []string{"capital.md:1: " + users + "Bob is the home folder of a named account"}},
+		{"near-alice.sh", []string{"near-alice.sh:1: " + home + "alicex is the home folder of a named account"}},
+		{"long-octet.txt", nil},
+		{"relative.md", nil},
+		{"escaped-range.py", nil},
 	}
 	for _, tc := range cases {
 		got, err := privateDetails([]string{tc.file}, read)
@@ -163,5 +187,23 @@ func TestPrivateDetailsFindsEveryShape(t *testing.T) {
 	}
 	if _, err := privateDetails([]string{"missing.md"}, read); err == nil {
 		t.Fatal("a file that cannot be read must fail the check")
+	}
+}
+
+// AGENTS.md states the rule this guard holds, with the same placeholder
+// accounts in the same order.
+func TestAgentsRuleNamesThePrivateDetailsGuard(t *testing.T) {
+	t.Parallel()
+	agents := mustRead(t, "AGENTS.md")
+	accounts := "(`" + strings.Join(placeholderAccountNames, "`, `") + "`)"
+	for _, want := range []string{
+		"- keep private details of the people and machines that run ES out of the repository, which is public:",
+		"a LAN address comes from the example LAN `10.0.0.0/24` (box `10.0.0.10`, operator Mac `10.0.0.20`, gateway `10.0.0.1`) or a documentation range (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`), and a home folder is `$HOME` or a placeholder account (`alice`).",
+		"A real host's own addresses and paths belong in its settings files, not in the repository.",
+		"The guard in `public_files_privacy_test.go` refuses any address in `" + homeNetworkRange + "` other than that range itself, and any `/Users/<name>` or `/home/<name>` path whose name is not a placeholder account " + accounts + "\n",
+	} {
+		if !strings.Contains(agents, want) {
+			t.Errorf("AGENTS.md lacks %q", want)
+		}
 	}
 }
