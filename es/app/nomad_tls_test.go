@@ -345,11 +345,13 @@ func TestNomadHarnessReadsShareConnections(t *testing.T) {
 //     TLS fixture's clientTLSConfig always takes three) appears only in
 //     nomadTLSMaterial's transport;
 //   - no nomadHarness method's body names the http.Transport type (in a
-//     composite literal, new, a var or a conversion), and no package-level
-//     type is http.Transport under another name.
+//     composite literal, new, a var or a conversion, under every name the
+//     file imports net/http as), and no package-level type is http.Transport,
+//     or nomadHarness or a pointer to it, under another name.
 //
 // A function is matched by its receiver's type and its name together, so a
 // free function, or another type's method, with an allowed name is refused.
+// Parentheses around a type or a receiver are looked through.
 // It is a syntax check and does not follow types: a pool built from the CA
 // file's bytes outside a harness method, through a type that embeds
 // http.Transport, or cloned from another transport, is not caught.
@@ -374,30 +376,43 @@ func TestNomadHarnessBuildsNoOtherConnectionPool(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// httpName is the name this file gives net/http ("" if it does not
-		// import it).
-		httpName := ""
+		// httpNames holds every name this file imports net/http as (a file
+		// may import it more than once).
+		httpNames := map[string]bool{}
 		for _, spec := range file.Imports {
 			if spec.Path.Value != `"net/http"` {
 				continue
 			}
-			httpName = "http"
+			httpName := "http"
 			if spec.Name != nil {
 				httpName = spec.Name.Name
 			}
+			httpNames[httpName] = true
 			if httpName == "." || httpName == "_" {
 				found = append(found, fset.PositionFor(spec.Pos(), false).String()+": net/http imported as "+httpName)
 			}
 		}
 		// isHTTPTransport reports whether expr is net/http's Transport type
-		// as this file names it.
+		// under one of the names this file gives net/http.
 		isHTTPTransport := func(expr ast.Expr) bool {
-			selector, ok := expr.(*ast.SelectorExpr)
+			selector, ok := ast.Unparen(expr).(*ast.SelectorExpr)
 			if !ok || selector.Sel.Name != "Transport" {
 				return false
 			}
 			pkg, ok := selector.X.(*ast.Ident)
-			return ok && httpName != "" && pkg.Name == httpName
+			return ok && httpNames[pkg.Name]
+		}
+		// baseTypeName is the name of the type expr denotes, through
+		// parentheses and one pointer ("" if it is not a plain name).
+		baseTypeName := func(expr ast.Expr) string {
+			expr = ast.Unparen(expr)
+			if star, ok := expr.(*ast.StarExpr); ok {
+				expr = ast.Unparen(star.X)
+			}
+			if ident, ok := expr.(*ast.Ident); ok {
+				return ident.Name
+			}
+			return ""
 		}
 		for _, decl := range file.Decls {
 			// A function's body, or a whole package-level declaration (a
@@ -410,20 +425,25 @@ func TestNomadHarnessBuildsNoOtherConnectionPool(t *testing.T) {
 				}
 				body, where.name, label = fn.Body, fn.Name.Name, fn.Name.Name
 				if fn.Recv != nil && len(fn.Recv.List) == 1 {
-					receiver := fn.Recv.List[0].Type
-					if star, ok := receiver.(*ast.StarExpr); ok {
-						receiver = star.X
-					}
-					if ident, ok := receiver.(*ast.Ident); ok {
-						where.receiver = ident.Name
-						label = ident.Name + "." + fn.Name.Name
+					if name := baseTypeName(fn.Recv.List[0].Type); name != "" {
+						where.receiver = name
+						label = name + "." + fn.Name.Name
 					}
 				}
 			}
 			if general, ok := decl.(*ast.GenDecl); ok && general.Tok == token.TYPE {
 				for _, spec := range general.Specs {
-					if typeSpec, ok := spec.(*ast.TypeSpec); ok && isHTTPTransport(typeSpec.Type) {
+					typeSpec, ok := spec.(*ast.TypeSpec)
+					if !ok {
+						continue
+					}
+					if isHTTPTransport(typeSpec.Type) {
 						found = append(found, fmt.Sprintf("%s: type %s is http.Transport under another name", fset.PositionFor(typeSpec.Pos(), false), typeSpec.Name.Name))
+					}
+					// A method declared on such a name is a nomadHarness
+					// method that the rows above would not see as one.
+					if baseTypeName(typeSpec.Type) == "nomadHarness" {
+						found = append(found, fmt.Sprintf("%s: type %s is nomadHarness under another name", fset.PositionFor(typeSpec.Pos(), false), typeSpec.Name.Name))
 					}
 				}
 			}

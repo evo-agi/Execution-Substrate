@@ -39,12 +39,15 @@ type vaultServiceUserMigrationFixture struct {
 // runs shellBody. The helper puts its backups, preflight and summary under
 // /var/tmp/execution-substrate-remote-alpha unless a flag names another
 // path, so every run here moves that default to a folder under t.TempDir():
-// no test writes into the host's real artifact folder.
+// no test writes into the host's real artifact folder. shellBody can read
+// the helper's own default as ${vault_migration_host_artifact_root}.
 func runSourcedVaultServiceUserMigrationHelper(t *testing.T, env []string, shellBody string) ([]byte, error) {
 	t.Helper()
 	helperPath := filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_migrate_vault_service_user.sh")
 	artifactRoot := filepath.Join(t.TempDir(), "artifact-root")
-	script := fmt.Sprintf("set -euo pipefail\nsource %q\nremote_alpha_migrate_vault_service_user_default_artifact_root=%q\n%s\n", helperPath, artifactRoot, shellBody)
+	script := fmt.Sprintf("set -euo pipefail\nsource %q\n"+
+		"vault_migration_host_artifact_root=\"${remote_alpha_migrate_vault_service_user_default_artifact_root}\"\n"+
+		"remote_alpha_migrate_vault_service_user_default_artifact_root=%q\n%s\n", helperPath, artifactRoot, shellBody)
 	cmd := exec.Command("/bin/bash", "-c", script)
 	cmd.Dir = executionSubstrateRepoRoot
 	cmd.Env = env
@@ -393,9 +396,9 @@ exit 0
 func TestRemoteAlphaVaultServiceUserMigrationTestRunsKeepArtifactsOutOfTheHostFolder(t *testing.T) {
 	t.Parallel()
 
-	// The four paths a run takes from the helper's default artifact root
-	// when no flag names them: the backup root, the preflight, and the
-	// summary in apply and in check-only mode.
+	// The helper's own default artifact root, then the four paths a run
+	// takes from the default in force when no flag names them: the backup
+	// root, the preflight, and the summary in apply and in check-only mode.
 	const printDefaultPaths = `remote_alpha_migrate_vault_service_user_defaults
 REMOTE_ALPHA_OPERATION_MODE=apply
 remote_alpha_migrate_vault_service_user_finalize_paths
@@ -403,24 +406,29 @@ apply_summary="${REMOTE_ALPHA_SUMMARY_PATH}"
 REMOTE_ALPHA_SUMMARY_PATH=""
 REMOTE_ALPHA_OPERATION_MODE=check_only
 remote_alpha_migrate_vault_service_user_finalize_paths
-printf '%s\n%s\n%s\n%s' "${REMOTE_ALPHA_BACKUP_ROOT_DIR}" "${REMOTE_ALPHA_PRECHECK_PATH}" "${apply_summary}" "${REMOTE_ALPHA_SUMMARY_PATH}"`
+printf '%s\n%s\n%s\n%s\n%s' "${vault_migration_host_artifact_root}" "${REMOTE_ALPHA_BACKUP_ROOT_DIR}" "${REMOTE_ALPHA_PRECHECK_PATH}" "${apply_summary}" "${REMOTE_ALPHA_SUMMARY_PATH}"`
 	env := envWithPath(t.TempDir())
 	for _, entry := range env {
 		if name, _, _ := strings.Cut(entry, "="); name == "REMOTE_ALPHA_BACKUP_ROOT_DIR" || name == "REMOTE_ALPHA_PRECHECK_PATH" || name == "REMOTE_ALPHA_SUMMARY_PATH" {
 			t.Fatalf("the test environment names %s", name)
 		}
 	}
-	// defaultPaths runs the helper and returns the artifact root that all
-	// four default paths share.
+	// defaultPaths runs the helper, checks its own default is the host
+	// folder, and returns the artifact root that all four default paths
+	// share.
 	defaultPaths := func(t *testing.T) string {
 		t.Helper()
 		output, err := runSourcedVaultServiceUserMigrationHelper(t, env, printDefaultPaths)
 		if err != nil {
 			t.Fatalf("print the default paths: %v\n%s", err, output)
 		}
-		paths := strings.Split(string(output), "\n")
+		hostDefault, rest, _ := strings.Cut(string(output), "\n")
+		if hostDefault != "/var/tmp/execution-substrate-remote-alpha" {
+			t.Fatalf("helper output %q, want the host default /var/tmp/execution-substrate-remote-alpha on its first line", output)
+		}
+		paths := strings.Split(rest, "\n")
 		if len(paths) != 4 {
-			t.Fatalf("helper output %q, want four paths", output)
+			t.Fatalf("helper output %q, want the host default and four paths", output)
 		}
 		root := paths[0]
 		want := []string{root, filepath.Join(root, "vault-service-user-migration-check-only.json"), filepath.Join(root, "vault-service-user-migration-apply-summary.json"), filepath.Join(root, "vault-service-user-migration-check-only.json")}

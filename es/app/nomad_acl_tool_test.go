@@ -208,9 +208,10 @@ func TestNomadACLToolAsksNomadWhichGrantsCanSubmit(t *testing.T) {
 	}
 	// Nomad refuses a deleted token with 403. Any other status proves nothing:
 	// 200 means the token still works, and 429 (too many connections from
-	// this address) means Nomad never looked at the token.
-	if status, body := nomadRawRequest(t, http.MethodGet, harness.addr+"/v1/acl/token/self", wider.SecretID, nil); status != http.StatusForbidden {
-		t.Fatalf("Nomad did not refuse the replaced wider ES token: HTTP %d %s", status, body)
+	// this address) means Nomad never looked at the token. The message leaves
+	// out the body, which on a 200 holds the secret.
+	if status, _ := nomadRawRequest(t, http.MethodGet, harness.addr+"/v1/acl/token/self", wider.SecretID, nil); status != http.StatusForbidden {
+		t.Fatalf("Nomad did not refuse the replaced wider ES token: HTTP %d, want 403", status)
 	}
 
 	// A job ACL on ES's or the observer's policy gives the policy's
