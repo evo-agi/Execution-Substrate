@@ -266,11 +266,3 @@ skips-itself execution-substrate/scripts TestAGSUpgradeRunsTheCheckerAsAGSWithNo
 # folder to another account needs root, so the test skips itself in the
 # step "Test".
 skips-itself execution-substrate/scripts TestAGSUpgradeBuildRefusesGoFoldersOfAnotherAccountAsRoot
-
-# Scripts package: the client helpers must parse and run under the bash that
-# macOS ships as /bin/bash, GNU bash 3.2
-# (scripts/client_scripts_macos_bash_test.go). The runner's /bin/bash is
-# bash 5, so the test skips itself there; the macOS runner of go-macos.yml
-# runs it. TestClientHelpersRunAgainstStandInServices runs the same helper
-# checks here with the runner's bash.
-skips-itself execution-substrate/scripts TestClientScriptsRunUnderTheBashOfMacOS

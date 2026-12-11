@@ -7,8 +7,8 @@
 # script that sources this file. So each Python program that a check captures
 # with "$(...)" stands in a function of its own, here-document and all, and
 # the check calls that function inside "$(...)".
-# scripts/client_scripts_macos_bash_test.go runs it with /bin/bash on the
-# macOS runner.
+# scripts/client_scripts_macos_bash_darwin_test.go runs it with /bin/bash on
+# the macOS runner.
 
 # Direct health and diagnostics entrypoints source only bringup.sh. Load the
 # read-only supported-local root validator they share with staging preflight.

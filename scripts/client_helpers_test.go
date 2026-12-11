@@ -13,10 +13,12 @@ import (
 // macOS ships GNU bash 3.2 as /bin/bash, and a caller's Mac runs the client
 // helpers with it (backlog QA-5: scripts/internal/bringup.sh did not parse
 // there, so every helper that sources it failed before doing anything).
-// TestClientHelpersRunAgainstStandInServices runs the helpers with the bash
-// on PATH; TestClientScriptsRunUnderTheBashOfMacOS runs the same checks, and
-// a parse of every repository script a caller runs, with /bin/bash where
-// that is bash 3, which is the macOS runner of .github/workflows/go-macos.yml.
+// checkClientScriptsUnderBash parses every script a caller may run on a Mac
+// and runs the client helpers against stand-in services, with a given bash.
+// TestClientHelpersRunAgainstStandInServices runs it with the bash on PATH,
+// on every runner; TestClientScriptsRunUnderTheBashOfMacOS, in
+// client_scripts_macos_bash_darwin_test.go, which builds only on macOS, runs
+// it with /bin/bash on the macOS runner of .github/workflows/go-macos.yml.
 
 // macOSBashOnlyScripts are numbered scripts that run only on Linux, so bash
 // 3.2 need not parse them.
@@ -319,29 +321,25 @@ func runClientHelpers(t *testing.T, bash string) {
 	})
 }
 
-func TestClientHelpersRunAgainstStandInServices(t *testing.T) {
-	runClientHelpers(t, "bash")
-}
-
-func TestClientScriptsRunUnderTheBashOfMacOS(t *testing.T) {
-	probe := exec.Command("/bin/bash", "-c", `printf '%s' "${BASH_VERSINFO[0]}"`)
-	probe.Dir = executionSubstrateRepoRoot
-	major, err := probe.Output()
-	if err != nil || string(major) != "3" {
-		t.Skipf("/bin/bash is not bash 3 (major version %q, err %v); the macOS runner runs this test", major, err)
-	}
+// checkClientScriptsUnderBash parses, with bash, every script that
+// clientScriptsForMacOSBash lists, then runs the client helpers with it.
+func checkClientScriptsUnderBash(t *testing.T, bash string) {
 	t.Run("parse", func(t *testing.T) {
 		for _, rel := range clientScriptsForMacOSBash(t) {
-			parse := exec.Command("/bin/bash", "-n", repoPath(rel))
+			parse := exec.Command(bash, "-n", repoPath(rel))
 			parse.Dir = executionSubstrateRepoRoot
 			if output, err := parse.CombinedOutput(); err != nil {
-				t.Errorf("/bin/bash -n %s: %v\n%s", rel, err, output)
+				t.Errorf("%s -n %s: %v\n%s", bash, rel, err, output)
 			}
 		}
 	})
 	t.Run("run", func(t *testing.T) {
-		runClientHelpers(t, "/bin/bash")
+		runClientHelpers(t, bash)
 	})
+}
+
+func TestClientHelpersRunAgainstStandInServices(t *testing.T) {
+	checkClientScriptsUnderBash(t, "bash")
 }
 
 // The source lines that clientScriptsForMacOSBash follows, and the ones it
