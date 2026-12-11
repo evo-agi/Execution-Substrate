@@ -1604,9 +1604,11 @@ native stage/mount identity and integrity, finite retained storage, and
 caller-scoped lifecycle access with claim ownership. Current unkeyed Submit
 and its builder, public structural keyed refusal, handlers, startup and
 fixture composition have zero callers of the target entry. This document selects no public HTTP status, DTO field, producer
-declaration or configuration spelling; section 18 of
+declaration or configuration spelling. Section 18 of
 [submit and recovery](submit_idempotency_correlation_and_recovery.md) selects
-them for the keyed path, and none is implemented yet. Current finite inventories enumerate the private typed references in the local candidate.
+the keyed path's HTTP statuses, error codes, declaration fields and
+configuration keys and some of its DTO fields; the rest of the 202 answer and
+how the caps are set stay open there, and none is implemented yet. Current finite inventories enumerate the private typed references in the local candidate.
 
 Commissioning gate. Commission, advance and withdrawal have zero production
 callers, and so have the two private handoff entries and the domain and

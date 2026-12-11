@@ -968,8 +968,9 @@ allowed by inference.
 The store must retain historical assignment truth, tombstone, or unavailable
 correlation posture as required by the selected retention policy. [Submit and
 recovery](submit_idempotency_correlation_and_recovery.md) section 18 selects
-the keyed path's retention window, tombstones and garbage collection of custody
-objects. Archival behavior, compaction, and operator repair remain open.
+the keyed path's retention rule, tombstones and garbage collection of custody
+objects; the default retention window and how the caps are set stay open there.
+Archival behavior, compaction, and operator repair remain open.
 
 Tombstones remain bounded submit-correlation facts. They do not retain lifecycle
 timelines, logs, result contents, cancellation completion, or provider history.
@@ -2078,12 +2079,16 @@ Explicit non-claims:
 - no PostgreSQL backend implementation.
 
 Selected in [submit and recovery](submit_idempotency_correlation_and_recovery.md)
-section 18: the state-path config key `reliable_submit.state_dir`, the TTL,
-tombstone and garbage-collection policy, the public receipt, recovery, HTTP
-status and error vocabulary, and the reconciliation mechanism.
+section 18: the state-path config key `reliable_submit.state_dir`, the
+retention, tombstone and garbage-collection policy, the public outcome,
+recovery, HTTP status and error vocabulary, and the reconciliation mechanism.
 
 Open decisions:
 
+- the rest of the public 202 answer, including the receipt's fields, and how
+  the claim and tombstone caps and the default retention window are set
+  ([submit and recovery](submit_idempotency_correlation_and_recovery.md)
+  section 17);
 - exact archival and repair policy;
 - exact caller namespace source wiring at the authenticated request boundary;
 - operational replay-envelope/key custody, including production key epoch,

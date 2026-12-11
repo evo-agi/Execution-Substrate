@@ -1588,7 +1588,8 @@ Section 18 of that target contract selects some public response field names
 (the response schema identifier, `submission_outcome`, `run_id` and the refusal
 body; the rest of the 202 answer stays open), recovery by resend with no
 recovery route, the state-path configuration key,
-TTL and tombstone handling, the HTTP status mapping, the public error codes and
+TTL and tombstone handling (how the caps are set and the default retention
+window stay open), the HTTP status mapping, the public error codes and
 the Nomad reconciliation mechanism; none of them is implemented yet. The
 `run_id` generation strategy remains open. The private admission-local foundation selects request-family names,
 submit-key syntax, caller/key derivation, composite `ClaimID` construction

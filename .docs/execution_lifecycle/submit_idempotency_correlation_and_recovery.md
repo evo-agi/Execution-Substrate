@@ -1099,7 +1099,7 @@ internally. The private foundation encodes its same-caller public disclosure
 as `open_for_later_transport_contract` and records no receipt, no
 accepted-reference availability, and no public-transport decision for that
 outcome; section 18 selects no public `run_id` for it (not implemented yet). Conflict and unauthorized outcomes disclose no existing claim run or
-receipt. Section 18 selects the public vocabulary and the HTTP/public outcome mapping.
+receipt. Section 18 selects the public outcome and error vocabulary and the HTTP/public outcome mapping.
 
 ## 11. Replay, Authorization, And Admission
 
@@ -1119,7 +1119,7 @@ Retention must cover the supported duplicate-delivery and recovery window.
 
 Deletion or expiry cannot be represented as proof that no prior execution existed. Automatic key reuse after expiry is not allowed by inference. A new semantic attempt uses a new key.
 
-Section 18 selects the retention window, tombstones and garbage collection of custody objects for the keyed path; archival remains open. Retained correlation metadata remains bounded and non-lifecycle.
+Section 18 selects the retention rule, tombstones and garbage collection of custody objects for the keyed path; the default retention window, how the caps are set, and archival remain open. Retained correlation metadata remains bounded and non-lifecycle.
 
 ## 13. Compatibility And Opt-In Treatment
 
@@ -1301,7 +1301,7 @@ Reliable keyed-submit runtime implementation requires these local gates:
 - source-grounded resolved-plan extraction (satisfied by the private current-Submit foundation);
 - narrow persistence and concurrency ADR decision;
 - ES-to-Nomad uncertain-outcome reconciliation decision (made: section 18);
-- retention and expiry decision (made: section 18);
+- retention and expiry decision (made: section 18, except the default window and how the caps are set);
 - security and privacy review;
 - request, receipt, and error model tests;
 - compatibility tests;
@@ -1312,7 +1312,8 @@ Reliable keyed-submit runtime implementation requires these local gates:
 Section 18 closes the seams it selects: the public response schema identifier
 and declaration rollout, recovery fields (resend only), replay-only versus
 query route (replay only), the public outcome and error vocabulary, the
-state-path config key, TTL, tombstone and garbage collection, and the Nomad
+state-path config key, TTL, tombstone and garbage collection (except the default
+retention window and how the caps are set, below), and the Nomad
 reconciliation mechanism.
 
 The following seams remain open:

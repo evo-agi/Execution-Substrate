@@ -1965,7 +1965,7 @@ func TestSubmitIdempotencyCorrelationAndRecoveryDocsContract(t *testing.T) {
 		"not proof that no execution existed",
 		"does not silently permit reuse",
 		"unauthorized: deny without disclosing whether the correlation exists",
-		"Section 18 selects the public vocabulary and the HTTP/public outcome mapping",
+		"Section 18 selects the public outcome and error vocabulary and the HTTP/public outcome mapping",
 	)
 	assertContainsAll(t, "submit recovery replay auth", replayAuth,
 		"Idempotency does not authorize execution",
@@ -1981,7 +1981,7 @@ func TestSubmitIdempotencyCorrelationAndRecoveryDocsContract(t *testing.T) {
 		"Deletion or expiry cannot be represented as proof that no prior execution existed",
 		"Automatic key reuse after expiry is not allowed by inference",
 		"A new semantic attempt uses a new key",
-		"Section 18 selects the retention window, tombstones and garbage collection of custody objects for the keyed path; archival remains open",
+		"Section 18 selects the retention rule, tombstones and garbage collection of custody objects for the keyed path; the default retention window, how the caps are set, and archival remain open",
 		"bounded and non-lifecycle",
 	)
 	assertContainsAll(t, "submit recovery compatibility", compatibility,
@@ -2094,7 +2094,7 @@ func TestSubmitIdempotencyCorrelationAndRecoveryDocsContract(t *testing.T) {
 		"implementation provenance and independent audit",
 	)
 	assertContainsAll(t, "submit recovery open seams", openSeams,
-		"Section 18 closes the seams it selects: the public response schema identifier and declaration rollout, recovery fields (resend only), replay-only versus query route (replay only), the public outcome and error vocabulary, the state-path config key, TTL, tombstone and garbage collection, and the Nomad reconciliation mechanism",
+		"Section 18 closes the seams it selects: the public response schema identifier and declaration rollout, recovery fields (resend only), replay-only versus query route (replay only), the public outcome and error vocabulary, the state-path config key, TTL, tombstone and garbage collection (except the default retention window and how the caps are set, below), and the Nomad reconciliation mechanism",
 		"plan snapshot versus immutable references",
 		"deterministic versus random assigned `run_id`",
 		"bootstrap exception",
@@ -2773,7 +2773,7 @@ func TestReliableSubmitPublicOptInAndVersioningDocsContract(t *testing.T) {
 		"submit-specific reliable request family distinct from `PrepareRequest`",
 		"execution-substrate.reliable-submit-request/v1",
 		"execution-substrate.reliable-submit/v1",
-		"Section 18 of [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md) selects the public receipt and error vocabulary and the recovery mode (resend, no query route); none of them is implemented yet.",
+		"Section 18 of [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md) selects the public outcome and error vocabulary and the recovery mode (resend, no query route); the rest of the 202 answer, including the receipt's fields, stays open there (section 17); none of them is implemented yet.",
 	)
 	assertContainsNone(t, "reliable submit admission reopened seam stale open wording", admissionSeams,
 		"error vocabulary and recovery route remain open",
@@ -2821,7 +2821,7 @@ func TestReliableSubmitPublicOptInAndVersioningDocsContract(t *testing.T) {
 		"forbid silent downgrade",
 	)
 	assertContainsAll(t, "reliable submit open decisions", openSeams,
-		"Section 18 closes the seams it selects: the public response schema identifier and declaration rollout, recovery fields (resend only), replay-only versus query route (replay only), the public outcome and error vocabulary, the state-path config key, TTL, tombstone and garbage collection, and the Nomad reconciliation mechanism",
+		"Section 18 closes the seams it selects: the public response schema identifier and declaration rollout, recovery fields (resend only), replay-only versus query route (replay only), the public outcome and error vocabulary, the state-path config key, TTL, tombstone and garbage collection (except the default retention window and how the caps are set, below), and the Nomad reconciliation mechanism",
 		"deterministic versus random assigned `run_id`",
 	)
 	assertContainsNone(t, "reliable submit open decisions closed by section 18", openSeams,
@@ -3029,7 +3029,7 @@ func TestReliableSubmitContractAdapterFoundationDocsAndSourceContract(t *testing
 		"no receipt",
 		"no accepted-reference availability",
 		"no public-transport decision",
-		"Section 18 selects the public vocabulary and the HTTP/public outcome mapping",
+		"Section 18 selects the public outcome and error vocabulary and the HTTP/public outcome mapping",
 	)
 
 	reliableInvariant := compactDocSection(t, targetRaw, "## 5. Reliable Keyed-Submit Invariant", "## run_id Phase And Disclosure Invariants")
@@ -3790,7 +3790,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"Automatic key reuse after expiry is not allowed by inference",
 		"historical assignment truth",
 		"tombstone",
-		"section 18 selects the keyed path's retention window, tombstones and garbage collection of custody objects",
+		"section 18 selects the keyed path's retention rule, tombstones and garbage collection of custody objects; the default retention window and how the caps are set stay open there.",
 		"Archival behavior, compaction, and operator repair remain open",
 		"do not retain lifecycle timelines, logs, result contents, cancellation completion, or provider history",
 	)
@@ -3894,7 +3894,8 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"no history-wide replay or mutation-history store",
 		"no public replay DTO or public reliable-submit endpoint",
 		"no PostgreSQL backend implementation",
-		"the state-path config key `reliable_submit.state_dir`, the TTL, tombstone and garbage-collection policy, the public receipt, recovery, HTTP status and error vocabulary, and the reconciliation mechanism",
+		"the state-path config key `reliable_submit.state_dir`, the retention, tombstone and garbage-collection policy, the public outcome, recovery, HTTP status and error vocabulary, and the reconciliation mechanism",
+		"the rest of the public 202 answer, including the receipt's fields, and how the claim and tombstone caps and the default retention window are set",
 		"exact archival and repair policy",
 		"exact caller namespace source wiring at the authenticated request boundary",
 		"operational replay-envelope/key custody, including production key epoch",
