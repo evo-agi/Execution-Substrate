@@ -136,9 +136,11 @@ entries is never left without a shard.
 
 `.github/ci/environment-only-tests.txt` is the single statement of what the
 gated runs exclude and of which tests exclude themselves on that runner. The
-gated runs are the units of the mode `gate` of the gate: the run of each
-package that has entries, with its entries skipped, and the run of the other
-packages. The list has two kinds of lines. An entry names a test or subtest
+gated runs are two of the three kinds of units of the mode `gate` of the gate:
+the run of each package that has entries, with its entries skipped
+(`gate:P`), and the run of the other packages (`others`). The third kind, the
+observed run (`observed:P`), is described below. The list has two kinds of
+lines. An entry names a test or subtest
 that cannot pass on that runner for host reasons. `.github/ci/go_test_gate.py`
 skips those entries, each only in the package it names. A `skips-itself` line
 names a test or subtest that skips itself on that runner. The gated runs fail
