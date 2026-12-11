@@ -146,7 +146,59 @@ func validOperationalRun(ref RunRef) bool {
 	return nonzero
 }
 
+// operationalRetentionReason is the one unavailable reason of a codec-5
+// expiry (operation 10).
+const operationalRetentionReason = "retention"
+
 func (r durableClaimRecord) validateOperationalProgress() error {
+	if r.retention.state == durableRetentionActive {
+		return r.validateActiveOperationalProgress()
+	}
+	return r.validateExpiredOperationalProgress()
+}
+
+// validateExpiredOperationalProgress accepts an expired row: operation 10 at
+// the revision after a valid active row, which it repeats in every column but
+// the revision, the time, the mutation, the latest operation and retention.
+func (r durableClaimRecord) validateExpiredOperationalProgress() error {
+	if r.retention.state != durableRetentionTombstoned || r.retention.reason != operationalRetentionReason ||
+		!r.retention.unavailableAt.valid || !r.retention.unavailableAt.value.Equal(r.updatedAt) ||
+		!time.Unix(0, r.updatedAt.UnixNano()).Equal(r.updatedAt) ||
+		r.latestOperation.kind != durableOperationTombstoneOrExpire || r.revision < 2 || r.revision > 7 {
+		return errInvalidDurableRecord
+	}
+	prior := r.clone()
+	prior.revision = r.revision - 1
+	prior.retention = activeDurableRetention()
+	prior.updatedAt = r.createdAt
+	for _, at := range []optionalClaimTime{r.assignedAt, r.effects.intent.at, r.effects.staging.at,
+		r.effects.dispatch.at, r.effects.provider.fact.at} {
+		if at.valid && at.value.After(prior.updatedAt) {
+			prior.updatedAt = at.value
+		}
+	}
+	switch {
+	case prior.revision == 1:
+		prior.latestOperation.kind = durableOperationEstablishClaim
+	case prior.revision < 6:
+		prior.latestOperation.kind = operationalActiveSequence[prior.revision-2]
+	case r.phase.tag == durablePhaseProvablyNotAcceptedAfterAssignment:
+		prior.latestOperation.kind = durableOperationRecordProvablyNotAccepted
+	default:
+		prior.latestOperation.kind = durableOperationAcceptWithReceipt
+	}
+	if r.updatedAt.Before(prior.updatedAt) {
+		return errInvalidDurableRecord
+	}
+	return prior.validateActiveOperationalProgress()
+}
+
+// operationalActiveSequence is the operation of each active revision from 2:
+// revision 6 is acceptance or, instead, the refusal record.
+var operationalActiveSequence = [...]durableOperationKind{durableOperationAssignRun, durableOperationRecordProviderEffectIntent,
+	durableOperationRecordStagingEvidence, durableOperationRecordProviderDispatchAttempt, durableOperationAcceptWithReceipt}
+
+func (r durableClaimRecord) validateActiveOperationalProgress() error {
 	if !r.replay.validForScope(3) || len(r.claim.caller.ref.value) != 32 ||
 		len(r.claim.submitKey.ref.value) != 32 || len(r.plan.binding.ref.value) > 256 ||
 		!operationalNonzeroRef(r.lastMutation.ref.value) || r.expiresAt.valid ||
@@ -188,9 +240,11 @@ func (r durableClaimRecord) validateOperationalProgress() error {
 	if !r.updatedAt.Equal(previous) {
 		return errInvalidDurableRecord
 	}
-	sequence := [...]durableOperationKind{durableOperationAssignRun, durableOperationRecordProviderEffectIntent,
-		durableOperationRecordStagingEvidence, durableOperationRecordProviderDispatchAttempt, durableOperationAcceptWithReceipt}
-	if r.revision < 2 || r.revision > 6 || r.latestOperation.kind != sequence[r.revision-2] {
+	if r.revision < 2 || r.revision > 6 {
+		return errInvalidDurableRecord
+	}
+	refused := r.revision == 6 && r.latestOperation.kind == durableOperationRecordProvablyNotAccepted
+	if r.latestOperation.kind != operationalActiveSequence[r.revision-2] && !refused {
 		return errInvalidDurableRecord
 	}
 	wantPresence := []bool{r.assignedAt.valid, r.effects.intent.present(), r.effects.staging.present(),
@@ -200,11 +254,17 @@ func (r durableClaimRecord) validateOperationalProgress() error {
 			return errInvalidDurableRecord
 		}
 	}
-	if r.revision == 6 {
+	switch {
+	case refused:
+		if r.phase.tag != durablePhaseProvablyNotAcceptedAfterAssignment || r.phase.receipt.Valid() ||
+			r.effects.provider.kind != durableProviderObservationNotAccepted {
+			return errInvalidDurableRecord
+		}
+	case r.revision == 6:
 		if r.phase.tag != durablePhaseAccepted || r.effects.provider.kind != durableProviderObservationAccepted {
 			return errInvalidDurableRecord
 		}
-	} else if r.phase.tag != durablePhaseEffectCapableAssigned {
+	case r.phase.tag != durablePhaseEffectCapableAssigned:
 		return errInvalidDurableRecord
 	}
 	return nil
@@ -483,7 +543,38 @@ const (
 	OperationalApplied
 	OperationalMarkerDirect
 	OperationalAppliedReleaseFailed
+	// OperationalExpired is the answer for an expired claim (operation 10).
+	// It carries the class the row records and reads no custody object.
+	OperationalExpired
 )
+
+// OperationalExpiredClass is the outcome class an expired claim records.
+type OperationalExpiredClass uint8
+
+const (
+	OperationalNotExpired OperationalExpiredClass = iota
+	// OperationalExpiredAccepted: the row holds a receipt (phase 6).
+	OperationalExpiredAccepted
+	// OperationalExpiredNotAccepted: the row holds the refusal record (phase 7),
+	// or no dispatch marker, so its registration was never sent.
+	OperationalExpiredNotAccepted
+	// OperationalExpiredUnknown: the row holds a dispatch marker and neither
+	// a receipt nor a refusal record.
+	OperationalExpiredUnknown
+)
+
+func operationalExpiredClass(r durableClaimRecord) OperationalExpiredClass {
+	switch {
+	case r.retention.state == durableRetentionActive:
+		return OperationalNotExpired
+	case r.phase.tag == durablePhaseAccepted:
+		return OperationalExpiredAccepted
+	case r.phase.tag == durablePhaseProvablyNotAcceptedAfterAssignment, !r.effects.dispatch.present():
+		return OperationalExpiredNotAccepted
+	default:
+		return OperationalExpiredUnknown
+	}
+}
 
 // OperationalReason is a value-free private result classification.
 type OperationalReason uint8
@@ -509,15 +600,20 @@ const (
 	// OperationalDenied means the current admission content refuses this
 	// claim. It is distinct from an absent, fenced or stale authority.
 	OperationalDenied
+	// OperationalRegistrationRefused means Nomad answered the registration
+	// with 401 or 403 (handoff section 6).
+	OperationalRegistrationRefused
 )
 
 type OperationalCheck struct {
 	disposition OperationalDisposition
 	reason      OperationalReason
+	expired     OperationalExpiredClass
 }
 
-func (c OperationalCheck) Disposition() OperationalDisposition { return c.disposition }
-func (c OperationalCheck) Reason() OperationalReason           { return c.reason }
+func (c OperationalCheck) Disposition() OperationalDisposition   { return c.disposition }
+func (c OperationalCheck) Reason() OperationalReason             { return c.reason }
+func (c OperationalCheck) ExpiredClass() OperationalExpiredClass { return c.expired }
 
 func operationalRefusal(reason OperationalReason) OperationalCheck {
 	return OperationalCheck{disposition: OperationalRefused, reason: reason}
@@ -556,9 +652,18 @@ type OperationalProjection struct {
 	stamp       [32]byte
 	dispatch    [32]byte
 	observation [32]byte
+	refused     bool
+	expired     OperationalExpiredClass
 }
 
 func (p OperationalProjection) Revision() int64 { return p.revision }
+
+// Refused reports the refusal record (operation 9): Nomad answered the one
+// registration of this marker with 401 or 403.
+func (p OperationalProjection) Refused() bool { return p.refused }
+
+// ExpiredClass is OperationalNotExpired for an active row.
+func (p OperationalProjection) ExpiredClass() OperationalExpiredClass { return p.expired }
 func (p OperationalProjection) Locator() (stage, job string, ok bool) {
 	if p.run == "" {
 		return "", "", false
@@ -602,7 +707,8 @@ func projectOperational(record durableClaimRecord, header []byte) (OperationalPr
 		return OperationalProjection{}, err
 	}
 	out := OperationalProjection{revision: int64(record.revision), run: string(record.phase.run.ref.value),
-		receipt: record.phase.receipt.clone(), original: identity}
+		receipt: record.phase.receipt.clone(), original: identity,
+		refused: record.phase.tag == durablePhaseProvablyNotAcceptedAfterAssignment, expired: operationalExpiredClass(record)}
 	copy(out.intent[:], record.effects.intent.ref.ref.value)
 	copy(out.stamp[:], record.effects.staging.ref.ref.value)
 	copy(out.dispatch[:], record.effects.dispatch.ref.ref.value)
@@ -733,6 +839,18 @@ func (c *OperationalCustody) WithOperationalOriginal(ctx context.Context, claim 
 	if !progressKeysMatch(record.replay, keys) || c.base.store.checkOriginalReplayKeys(ctx, keys, read == OperationalEstablishmentRead) != nil {
 		return operationalRefusal(operationalFailureReason(ctx, OperationalIntegrity))
 	}
+	if class := operationalExpiredClass(record); class != OperationalNotExpired {
+		// An expired row answers from the row alone: its custody object may
+		// already be deleted. The intent commitment it keeps still tells the
+		// same body from another one.
+		if read != OperationalRetainedRead || ctx.Err() != nil {
+			return operationalRefusal(operationalFailureReason(ctx, OperationalIntegrity))
+		}
+		if !operationalIntentMatches(keys, record, exactIntent) {
+			return OperationalCheck{disposition: OperationalConflict, reason: OperationalIntentConflict}
+		}
+		return OperationalCheck{disposition: OperationalExpired, expired: class}
+	}
 	a := &OperationalAccess{issuer: c, keys: keys, record: record,
 		life: &progressOriginalLifetime{ctx: ctx}, objectFD: -1}
 	a.self = a
@@ -762,16 +880,25 @@ func (c *OperationalCustody) WithOperationalOriginal(ctx context.Context, claim 
 	if err != nil || ctx.Err() != nil {
 		return operationalRefusal(operationalFailureReason(ctx, OperationalIntegrity))
 	}
-	intent, err := encodeReplayField(replayField{id: 2, state: 1, value: exactIntent})
-	if err != nil {
+	if _, err := encodeReplayField(replayField{id: 2, state: 1, value: exactIntent}); err != nil {
 		return operationalRefusal(OperationalIntegrity)
 	}
-	wantIntent := replayHMAC(keys.binding, operationalReplayFormat.intentDomain, intent)
-	if !hmac.Equal(wantIntent[:], record.replay.intentMAC[:]) {
+	if !operationalIntentMatches(keys, record, exactIntent) {
 		return OperationalCheck{disposition: OperationalConflict, reason: OperationalIntentConflict}
 	}
 	use(a, p)
 	return OperationalCheck{disposition: OperationalCurrent}
+}
+
+// operationalIntentMatches compares the exact intent with the commitment the
+// row keeps. An intent that cannot be encoded matches nothing.
+func operationalIntentMatches(keys PrivateReplayKeys, record durableClaimRecord, exactIntent []byte) bool {
+	intent, err := encodeReplayField(replayField{id: 2, state: 1, value: exactIntent})
+	if err != nil {
+		return false
+	}
+	want := replayHMAC(keys.binding, operationalReplayFormat.intentDomain, intent)
+	return hmac.Equal(want[:], record.replay.intentMAC[:])
 }
 
 func (a *OperationalAccess) openObject() error {
@@ -827,7 +954,20 @@ const (
 	OperationalStamp     OperationalOperation = 4
 	OperationalMark      OperationalOperation = 5
 	OperationalAccept    OperationalOperation = 8
+	OperationalRefuse    OperationalOperation = 9
+	OperationalExpire    OperationalOperation = 10
 )
+
+// operationalFirstEffect reports an operation that leads to a POST and so is
+// an admission cut that needs active keys. Acceptance and the refusal record
+// answer a POST already sent; expiry closes a claim. None of them sends.
+func operationalFirstEffect(op OperationalOperation) bool {
+	switch op {
+	case OperationalAssign, OperationalIntent, OperationalStamp, OperationalMark:
+		return true
+	}
+	return false
+}
 
 type operationalCommitFault struct {
 	op        OperationalOperation
@@ -843,7 +983,8 @@ func (c *OperationalCustody) ConfigureOperationalCommitFaultForProof(op Operatio
 		return errClaimStoreUnavailable
 	}
 	switch op {
-	case OperationalEstablish, OperationalAssign, OperationalIntent, OperationalStamp, OperationalMark, OperationalAccept:
+	case OperationalEstablish, OperationalAssign, OperationalIntent, OperationalStamp, OperationalMark, OperationalAccept,
+		OperationalRefuse, OperationalExpire:
 	default:
 		return errClaimStoreUnavailable
 	}
@@ -1383,8 +1524,71 @@ func (a *OperationalAccess) VerifyOperationalReceipt(p OperationalProjection, pr
 	return hmac.Equal(r[:], p.receipt.ref.value)
 }
 
+// OperationalRefusalRecord is scoped to the active original and the exact
+// marker whose one registration Nomad answered with 401 or 403.
+type OperationalRefusalRecord struct {
+	privateReplayRedacted
+	self        *OperationalRefusalRecord
+	access      *OperationalAccess
+	projection  OperationalProjection
+	observation durableFactRef
+}
+
+func (*OperationalRefusalRecord) operationalCommand() {}
+
+// operationalRefusalRef binds the refusal to the run, the stage and marker,
+// the job, the exact request sent and the HTTP status Nomad answered.
+func (a *OperationalAccess) operationalRefusalRef(p OperationalProjection, project, locator, request [32]byte, status int) [32]byte {
+	buf := append(a.evidenceInput(p, project, locator), request[:]...)
+	return replayHMAC(a.keys.binding, "ESOHREF1", binary.BigEndian.AppendUint16(buf, uint16(status)))
+}
+
+// BindOperationalRefusal binds the refusal record of a marked claim whose
+// registration, sent once by this invocation, Nomad answered 401 or 403.
+func (a *OperationalAccess) BindOperationalRefusal(p OperationalProjection, project, locator, request [32]byte,
+	status int) (*OperationalRefusalRecord, error) {
+	if a == nil || a.self != a || !a.life.live() || p.revision != 5 || status != 401 && status != 403 ||
+		!a.busy.CompareAndSwap(false, true) {
+		return nil, errClaimStoreUnavailable
+	}
+	defer a.busy.Store(false)
+	actual, err := projectOperational(a.record, a.header)
+	if err != nil || !operationalProjectionEqual(actual, p) || project == [32]byte{} || locator == [32]byte{} ||
+		request == [32]byte{} || p.dispatch == [32]byte{} || p.intent != operationalIntentRef(p, locator) {
+		return nil, errClaimStoreUnavailable
+	}
+	ref := a.operationalRefusalRef(p, project, locator, request, status)
+	fact, err := newDurableFactRef(ref[:])
+	if err != nil {
+		return nil, errClaimStoreUnavailable
+	}
+	record := &OperationalRefusalRecord{access: a, projection: actual, observation: fact}
+	record.self = record
+	return record, nil
+}
+
+// VerifyOperationalRefusal recomputes the stored refusal reference for the
+// request this marker sends, under either status the record may hold.
+func (a *OperationalAccess) VerifyOperationalRefusal(p OperationalProjection, project, locator, request [32]byte) bool {
+	if a == nil || a.self != a || !a.life.live() || p.revision != 6 || !p.refused || p.receipt.Valid() ||
+		!a.busy.CompareAndSwap(false, true) {
+		return false
+	}
+	defer a.busy.Store(false)
+	actual, err := projectOperational(a.record, a.header)
+	if err != nil || !operationalProjectionEqual(actual, p) {
+		return false
+	}
+	matched := false
+	for _, status := range []int{401, 403} {
+		want := a.operationalRefusalRef(p, project, locator, request, status)
+		matched = hmac.Equal(want[:], p.observation[:]) || matched
+	}
+	return matched
+}
+
 func operationalProjectionEqual(a, b OperationalProjection) bool {
-	return a.revision == b.revision && a.run == b.run &&
+	return a.revision == b.revision && a.run == b.run && a.refused == b.refused && a.expired == b.expired &&
 		hmac.Equal(a.original[:], b.original[:]) && hmac.Equal(a.intent[:], b.intent[:]) &&
 		hmac.Equal(a.stamp[:], b.stamp[:]) && hmac.Equal(a.dispatch[:], b.dispatch[:]) &&
 		hmac.Equal(a.observation[:], b.observation[:]) && hmac.Equal(a.receipt.ref.value, b.receipt.ref.value)
@@ -1453,7 +1657,7 @@ func (a *OperationalAccess) applyOperational(ctx context.Context, p OperationalP
 		return OperationalRefused, OperationalProjection{}
 	}
 	result := a.issuer.operationalTurn(ctx, shape.op, func(conn *sql.Conn) operationalTurnResult {
-		r, k := a.currentForTurn(ctx, conn, p.revision, shape.op != OperationalAccept)
+		r, k := a.currentForTurn(ctx, conn, p.revision, operationalFirstEffect(shape.op))
 		if k == OperationalStale {
 			switch compareDurableLatestOperation(r.latestOperation, latest) {
 			case durableOperationReplayExact:
@@ -1469,10 +1673,11 @@ func (a *OperationalAccess) applyOperational(ctx context.Context, p OperationalP
 		if err != nil || !operationalProjectionEqual(actual, p) {
 			return operationalTurnResult{kind: OperationalRefused}
 		}
-		if shape.op != OperationalAccept {
+		if operationalFirstEffect(shape.op) {
 			// Every first-effect writer compares the presented admission token
 			// with the row read through this turn's connection. Accept with
-			// receipt records a positive fact and is not an admission cut.
+			// receipt and the refusal record answer a POST already sent and
+			// are not admission cuts.
 			current, ok := operationalAdmissionForTurn(ctx, conn)
 			if !ok || !a.qualifiesOriginal(current, qualify) {
 				return operationalTurnResult{kind: OperationalRefused}
@@ -1549,14 +1754,14 @@ func (a *OperationalAccess) applyOperational(ctx context.Context, p OperationalP
 func (a *OperationalAccess) operationalReleaseQualified(ctx context.Context, op OperationalOperation,
 	qualify OperationalQualification, stage *OperationalStageProof) bool {
 	if ctx.Err() != nil || a.issuer.qualify() != nil ||
-		a.issuer.base.store.checkOriginalReplayKeys(ctx, a.keys, op != OperationalAccept) != nil {
+		a.issuer.base.store.checkOriginalReplayKeys(ctx, a.keys, operationalFirstEffect(op)) != nil {
 		return false
 	}
 	_, header, err := a.authenticateObject(ctx)
 	if err != nil || !hmac.Equal(header, a.header) {
 		return false
 	}
-	if op != OperationalAccept {
+	if operationalFirstEffect(op) {
 		// The admission row is read again beside the key state: an advance or a
 		// withdrawal committed after this write's COMMIT releases nothing.
 		current, ok := a.issuer.base.store.pooledOperationalAdmission(ctx)
@@ -1629,6 +1834,30 @@ func (a *OperationalAccess) operationalCommandShape(p OperationalProjection, m O
 			facts := r.effects.clone()
 			facts.provider = durableProviderObservation{kind: durableProviderObservationAccepted, fact: newDurableEffectRefTime(proof.observation, at)}
 			return accepted, facts, r.assignedAt, err
+		}
+	case *OperationalRefusalRecord:
+		record := cmd
+		if record == nil || record.self != record || record.access != a || !operationalProjectionEqual(p, record.projection) ||
+			!record.observation.valid() {
+			return shape, errClaimStoreUnavailable
+		}
+		shape.op = OperationalRefuse
+		shape.parts = []durableOperationInputPart{operationPartFactRef(record.observation)}
+		shape.transition = func(r durableClaimRecord, at time.Time) (ClaimPhase, durableEffectFacts, optionalClaimTime, error) {
+			actual, err := projectOperational(r, a.header)
+			if err != nil || !operationalProjectionEqual(actual, record.projection) || r.revision != 5 ||
+				!r.effects.dispatch.present() || r.effects.provider.present() {
+				return nil, durableEffectFacts{}, noClaimTime(), errInvalidDurableRecord
+			}
+			phase, err := r.hydratePhase()
+			candidate, ok := phase.(ProviderOutcomeCandidatePhase)
+			if err != nil || !ok {
+				return nil, durableEffectFacts{}, noClaimTime(), errInvalidDurableRecord
+			}
+			refused, err := NewProvablyNotAcceptedAfterAssignment(candidate)
+			facts := r.effects.clone()
+			facts.provider = durableProviderObservation{kind: durableProviderObservationNotAccepted, fact: newDurableEffectRefTime(record.observation, at)}
+			return refused, facts, r.assignedAt, err
 		}
 	default:
 		return shape, errClaimStoreUnavailable

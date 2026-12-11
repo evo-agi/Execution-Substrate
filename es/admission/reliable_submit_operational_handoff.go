@@ -42,6 +42,11 @@ const (
 	operationalPending
 	operationalAmbiguous
 	operationalAccepted
+	// operationalNotAccepted: Nomad refused the registration with 401 or 403
+	// and the refusal record is stored.
+	operationalNotAccepted
+	// operationalExpired: the claim is expired; expired carries its class.
+	operationalExpired
 )
 
 type operationalHandoffResult struct {
@@ -52,6 +57,11 @@ type operationalHandoffResult struct {
 	reason    reliablesubmit.OperationalReason
 	operation reliablesubmit.OperationalOperation
 	write     reliablesubmit.OperationalDisposition
+	expired   reliablesubmit.OperationalExpiredClass
+}
+
+func operationalExpiredResult(class reliablesubmit.OperationalExpiredClass) operationalHandoffResult {
+	return operationalHandoffResult{kind: operationalExpired, expired: class}
 }
 
 func operationalFailure(reason reliablesubmit.OperationalReason) operationalHandoffResult {
@@ -210,6 +220,8 @@ func (s *Service) operatePrivateHandoff(ctx context.Context, d *operationalDomai
 	switch existing.Disposition() {
 	case reliablesubmit.OperationalCurrent:
 		return outcome
+	case reliablesubmit.OperationalExpired:
+		return operationalExpiredResult(existing.ExpiredClass())
 	case reliablesubmit.OperationalConflict:
 		return operationalHandoffResult{kind: operationalConflict, reason: existing.Reason()}
 	case reliablesubmit.OperationalAbsent:
@@ -259,6 +271,8 @@ func (s *Service) operatePrivateHandoff(ctx context.Context, d *operationalDomai
 			}
 		case reliablesubmit.OperationalConflict:
 			outcome = operationalHandoffResult{kind: operationalConflict, reason: winner.Reason()}
+		case reliablesubmit.OperationalExpired:
+			outcome = operationalExpiredResult(winner.ExpiredClass())
 		default:
 			outcome = operationalFailure(winner.Reason())
 		}
@@ -282,6 +296,14 @@ func (s *Service) operatePrivateHandoff(ctx context.Context, d *operationalDomai
 }
 
 func operationalReadProjection(p reliablesubmit.OperationalProjection) operationalHandoffResult {
+	if class := p.ExpiredClass(); class != reliablesubmit.OperationalNotExpired {
+		return operationalExpiredResult(class)
+	}
+	if p.Refused() {
+		// The refusal is answered only after its record is verified
+		// (advanceOperational); unverified, it discloses nothing.
+		return operationalFailure(reliablesubmit.OperationalIntegrity)
+	}
 	run, _, _ := p.Locator()
 	_, _, _, marker, _ := p.Bindings()
 	if marker != [32]byte{} {
@@ -373,6 +395,14 @@ func (s *Service) advanceOperational(ctx context.Context, d *operationalDomain, 
 	job, err := d.provider.project(run, jobID)
 	if err != nil {
 		return out.withhold(reliablesubmit.OperationalIntegrity)
+	}
+	if p.Refused() {
+		_, _, _, marker, _ := p.Bindings()
+		body, err := job.request(job.carrierForMarker(d.keys.key.bytes, p, marker))
+		if err == nil && a.VerifyOperationalRefusal(p, job.project, job.locator, sha256.Sum256(body)) {
+			return operationalHandoffResult{kind: operationalNotAccepted, reason: reliablesubmit.OperationalRegistrationRefused}
+		}
+		return operationalFailureAt(ctx, reliablesubmit.OperationalIntegrity)
 	}
 	if p.Receipt().Valid() {
 		if d.proof != nil && d.proof.beforeReceipt != nil {
@@ -556,6 +586,9 @@ func stoppedOperational(ctx context.Context, op reliablesubmit.OperationalOperat
 func (d *operationalDomain) reconcileOperational(ctx context.Context, a *reliablesubmit.OperationalAccess, p reliablesubmit.OperationalProjection,
 	job operationalJob, ack operationalAck) operationalHandoffResult {
 	out := operationalReadProjection(p)
+	if ack.nomadRefusal != 0 && ctx.Err() == nil {
+		return d.recordOperationalRefusal(ctx, a, p, job, ack)
+	}
 	if ack.collision || ack.refused || ctx.Err() != nil {
 		if ack.refused && ack.reason == reliablesubmit.OperationalUnavailable {
 			return out.withhold(reliablesubmit.OperationalUnavailable)
@@ -601,6 +634,40 @@ func (d *operationalDomain) reconcileOperational(ctx context.Context, a *reliabl
 		return operationalFailureAt(ctx, reliablesubmit.OperationalIntegrity).withWrite(reliablesubmit.OperationalAccept, status)
 	}
 	return stoppedOperational(ctx, reliablesubmit.OperationalAccept, status, next)
+}
+
+// recordOperationalRefusal stores the refusal record (operation 9) for the one
+// registration of this marker that Nomad answered 401 or 403. It reads
+// nothing from Nomad and never sends the registration again. Any outcome
+// other than a stored record keeps the marker and its ambiguity.
+func (d *operationalDomain) recordOperationalRefusal(ctx context.Context, a *reliablesubmit.OperationalAccess,
+	p reliablesubmit.OperationalProjection, job operationalJob, ack operationalAck) operationalHandoffResult {
+	out := operationalReadProjection(p)
+	out.reason = reliablesubmit.OperationalRegistrationRefused
+	record, err := a.BindOperationalRefusal(p, job.project, job.locator, ack.request, ack.nomadRefusal)
+	if err != nil {
+		if ctx.Err() != nil {
+			out.reason = reliablesubmit.OperationalCanceled
+		}
+		return out
+	}
+	m, err := reliablesubmit.NewOperationalMutation()
+	if err != nil {
+		return out
+	}
+	status, next := a.Apply(ctx, p, m, record, nil)
+	switch status {
+	case reliablesubmit.OperationalApplied, reliablesubmit.OperationalOwnCommitConfirmed,
+		reliablesubmit.OperationalStale, reliablesubmit.OperationalExactReplay:
+		switch {
+		case next.Refused() && a.VerifyOperationalRefusal(next, job.project, job.locator, ack.request):
+			return (operationalHandoffResult{kind: operationalNotAccepted, reason: reliablesubmit.OperationalRegistrationRefused}).withWrite(reliablesubmit.OperationalRefuse, status)
+		case next.ExpiredClass() != reliablesubmit.OperationalNotExpired:
+			return operationalExpiredResult(next.ExpiredClass()).withWrite(reliablesubmit.OperationalRefuse, status)
+		}
+		return operationalFailureAt(ctx, reliablesubmit.OperationalIntegrity).withWrite(reliablesubmit.OperationalRefuse, status)
+	}
+	return stoppedOperational(ctx, reliablesubmit.OperationalRefuse, status, next)
 }
 
 var errOperationalStageOccupied = errors.New("operational stage occupied")
@@ -696,5 +763,9 @@ func (s *liveSender) consume(owner *handoffOwner) operationalAck {
 	if err := prepared.request.Context().Err(); err != nil {
 		return operationalAck{refused: true, reason: operationalExchangeFailure(err)}
 	}
-	return s.issuer.provider.register(prepared)
+	ack := s.issuer.provider.register(prepared)
+	if ack.nomadRefusal != 0 {
+		ack.request = s.binding.request
+	}
+	return ack
 }

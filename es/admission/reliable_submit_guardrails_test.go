@@ -1737,6 +1737,10 @@ func TestOperationalHandoffNoPublicStartupOrdinaryOrFixtureCaller(t *testing.T) 
 			{"OperationalAccess", "BindOperationalStage", map[string]int{handoff + "Service.advanceOperational": 1}, true},
 			{"OperationalAccess", "BindOperationalMarker", map[string]int{handoff + "Service.advanceOperational": 1}, true},
 			{"OperationalAccess", "BindVerifiedOperationalObservation", map[string]int{provider + "verifiedOperationalObservation.bindOperationalObservation": 1}, true},
+			{"OperationalAccess", "BindOperationalRefusal", map[string]int{handoff + "operationalDomain.recordOperationalRefusal": 1}, true},
+			{"OperationalAccess", "VerifyOperationalRefusal", map[string]int{
+				handoff + "Service.advanceOperational": 1, handoff + "operationalDomain.recordOperationalRefusal": 1}, true},
+			{"OperationalCustody", "ExpireOperational", map[string]int{}, true},
 			{"OperationalMarkerCandidate", "Ref", map[string]int{handoff + "Service.advanceOperational": 1}, true},
 			{"OperationalStageProof", "Requalify", map[string]int{
 				handoff + "liveSender.consume": 1, storage + "OperationalAccess.BindOperationalMarker": 1,
@@ -1762,6 +1766,7 @@ func TestOperationalHandoffNoPublicStartupOrdinaryOrFixtureCaller(t *testing.T) 
 		}{
 			{"operationalProvider", "observe", map[string]int{handoff + "operationalDomain.reconcileOperational": 1}},
 			{"verifiedOperationalObservation", "bindOperationalObservation", map[string]int{handoff + "operationalDomain.reconcileOperational": 1}},
+			{"operationalDomain", "recordOperationalRefusal", map[string]int{handoff + "operationalDomain.reconcileOperational": 1}},
 			{"operationalProvider", "register", map[string]int{handoff + "liveSender.consume": 1}},
 			{"operationalProvider", "prepareRegister", map[string]int{handoff + "liveSender.consume": 1}},
 			{"operationalProvider", "prepareExchange", map[string]int{provider + "operationalProvider.prepareRegister": 1, provider + "operationalProvider.observe": 2}},
@@ -1786,6 +1791,7 @@ func TestOperationalHandoffNoPublicStartupOrdinaryOrFixtureCaller(t *testing.T) 
 				"OperationalStageProof":      storage + "OperationalAccess.BindOperationalStage",
 				"OperationalMarkerCandidate": storage + "OperationalAccess.BindOperationalMarker",
 				"OperationalPositiveProof":   storage + "OperationalAccess.BindVerifiedOperationalObservation",
+				"OperationalRefusalRecord":   storage + "OperationalAccess.BindOperationalRefusal",
 			}},
 		} {
 			if err := validateOperationalAuthorityConstruction(inventory.pkg, inventory.want); err != nil {

@@ -557,7 +557,7 @@ func TestOperationalHandoffSchema4BinaryRefusesSchema5(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := replayLogicalWitness(t, path, 0)
-	if before.version != sqliteClaimStoreSchemaVersion || before.digest != sqliteSchema6SHA256 || len(before.claims) != 5 ||
+	if before.version != sqliteClaimStoreSchemaVersion || before.digest != sqliteSchema7SHA256 || len(before.claims) != 5 ||
 		len(before.ledger) != sqliteClaimStoreSchemaVersion || len(before.keys) != 8 || len(before.grants) != 4 {
 		t.Fatalf("incomplete target schema=%d claims=%d ledger=%d keys=%d grants=%d", before.version, len(before.claims), len(before.ledger), len(before.keys), len(before.grants))
 	}
