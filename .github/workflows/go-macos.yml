@@ -107,20 +107,19 @@ jobs:
     # last test binary of the shard, so that the log shows where it hung.
     # Adding up the slowest of 12 runs of each unit, from 2026-12-08 to
     # 2026-12-10, before the gate ran in shards, gives about 22 minutes. In
-    # the first run of the shards (run 48689365261, 2026-12-11) the last test
-    # binary of any shard started 22.6 minutes in, 33.9 on a runner 50
-    # percent slower, which makes 73.9 with its 40 minutes. 90 leaves room
-    # for the tests to grow.
+    # the first two runs of the shards (runs 48689365261 and 48695240869,
+    # 2026-12-11) the last test binary of any shard started at most 23.0
+    # minutes in, 34.5 on a runner 50 percent slower, which makes 74.5 with
+    # its 40 minutes. 90 leaves room for the tests to grow.
     timeout-minutes: 90
     strategy:
       # Every shard runs to its end, so one run of the workflow shows every
       # failure.
       fail-fast: false
       matrix:
-        # Exactly the shards of gate-shards-macos.txt, in its order,
-        # longest first. The job "test on macOS" fails when one of them has
-        # no record.
-        shard: [rest, scripts-observed, scripts-gate]
+        # Exactly the shards of gate-shards-macos.txt. The job "test on
+        # macOS" fails when one of them has no record.
+        shard: [scripts-gate, scripts-observed, rest]
     env:
       # Use exactly the toolchain installed from go.mod and the committed
       # go.sum; never download a different toolchain or rewrite go.mod.

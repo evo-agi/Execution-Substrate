@@ -3,20 +3,11 @@
 # together they ran every unit exactly once and that every unit passed.
 #
 # The minutes are medians of 12 runs on trunk_dev and pull requests,
-# 2026-12-08 to 2026-12-10, before the gate ran in shards, then the time of
-# the whole shard job in the first run of the shards (run 48689365261,
-# 2026-12-11). Before the shards, the run of the whole package came after
-# two other runs of it in the same job, so it did not include building the
-# package; in its shard it does.
+# 2026-12-08 to 2026-12-10, before the gate ran in shards.
 #
-# The shards are listed longest first, as gate-shards.txt says. That
-# matters most here: GitHub runs at most 5 macOS jobs at a time for the
-# account on the Free, Pro and Team plans, and each run of this workflow
-# needs 4 of them.
-#
-# scripts run of the whole package 19.4; job 23.7
-rest *
-# scripts observed run 16.6, its 26 entries alone 3.8; job 23.1
-scripts-observed observed:execution-substrate/scripts still-failing-alone:execution-substrate/scripts
-# scripts gate run 18.0, the packages under scripts/internal 0.1; job 20.0
+# scripts gate run 18.0, the packages under scripts/internal 0.1
 scripts-gate gate:execution-substrate/scripts others
+# scripts observed run 16.6, its 26 entries alone 3.8
+scripts-observed observed:execution-substrate/scripts still-failing-alone:execution-substrate/scripts
+# scripts run of the whole package 19.4
+rest *

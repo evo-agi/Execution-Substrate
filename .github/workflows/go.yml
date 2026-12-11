@@ -122,22 +122,21 @@ jobs:
     # room for the time limit of each test binary in go_test_gate.py
     # (TIME_LIMIT, 40 minutes) to stop a hung test inside the job, up to the
     # last test binary of the shard, so that the log shows where it hung. In
-    # the first run of the shards (run 48689365268, 2026-12-11) the last test
-    # binary of any shard started 17.2 minutes in. Adding up the slowest of
-    # 11 runs of each unit, from 2026-12-08 to 2026-12-10, before the gate ran
-    # in shards, gives about 24 minutes, 36 on a runner 50 percent slower,
-    # which makes 76 with its 40 minutes. 90 leaves room for the tests to
-    # grow.
+    # the first two runs of the shards (runs 48689365268 and 48695240719,
+    # 2026-12-11) the last test binary of any shard started at most 22.0
+    # minutes in. Adding up the slowest of 11 runs of each unit, from
+    # 2026-12-08 to 2026-12-10, before the gate ran in shards, gives about 24
+    # minutes, 36 on a runner 50 percent slower, which makes 76 with its 40
+    # minutes. 90 leaves room for the tests to grow.
     timeout-minutes: 90
     strategy:
       # Every shard runs to its end, so one run of the workflow shows every
       # failure.
       fail-fast: false
       matrix:
-        # Exactly the shards of gate-shards.txt, in its order, longest
-        # first. The job "build, vet and test" fails when one of them has
-        # no record.
-        shard: [rest, app-gate, scripts-gate, scripts-still-failing]
+        # Exactly the shards of gate-shards.txt. The job "build, vet and
+        # test" fails when one of them has no record.
+        shard: [scripts-gate, scripts-still-failing, app-gate, rest]
     env:
       # Use exactly the toolchain installed from go.mod and the committed
       # go.sum; never download a different toolchain or rewrite go.mod.
