@@ -9,17 +9,16 @@ this check guards; the workflow names trunk_dev. The check runs in the git
 repository in the current directory. That repository has to hold the full
 history, with the commit under test checked out.
 
-Why: the merge queue of BRANCH tests, and then merges, a commit that GitHub
-makes: the tip of BRANCH with the changes of the pull request on top, as one
-squashed commit. The pull request was reviewed at its head. When BRANCH
-changed a file after the pull request's base, and the pull request changed
-that file too, GitHub merges the two versions of the file, and nobody
-reviewed what came of it. A sync of the pull request with BRANCH would show
-such a file in the pull request and get it checked. This check stands in for
-that sync. It fails unless the commit under test holds every file that the
-pull request changes exactly as it is at the head of the pull request, and
-every other file exactly as it is in the commit that the pull request was put
-on.
+Why: a merge queue of BRANCH tests, and then merges, a commit that GitHub
+makes: the tip of BRANCH with the changes of the pull request on top. A
+review sees the pull request's own changes. When BRANCH changed a file after
+the pull request's base, and the pull request changed that file too, GitHub
+merges the two versions of the file, and no review saw what came of it. A
+sync of the pull request with BRANCH would show such a file in the pull
+request and get it checked. This check stands in for that sync. It fails
+unless the commit under test holds every file that the pull request changes
+exactly as it is at the head of the pull request, and every other file
+exactly as it is in the commit that the pull request was put on.
 
 The rule, with P the commit under test, Q its first parent, H the head of the
 pull request, and M the one merge base of Q and H: every path whose entry in
@@ -31,24 +30,29 @@ only if P holds the pull request's version of it, which a merge gives only
 when that version already holds the change of the other side.
 
 Events:
-- merge_group, a run for the merge queue: P is HEAD, and it has to be the
-  head_sha of the event. The ref of the event,
+- merge_group, a run for the merge queue: its base_ref has to be
+  refs/heads/BRANCH; a merge group for any other branch fails with status 2,
+  so that a queue on another branch has to come here first. P is HEAD, and it
+  has to be the head_sha of the event. The ref of the event,
   refs/heads/gh-readonly-queue/BRANCH/pr-N-..., names the pull request N, and
-  H is refs/pull/N/head, fetched from origin. GitHub takes a pull request out
-  of the queue when its head moves. If it moved, H is the new head, and the
-  check fails unless P holds the files of that head.
+  H is refs/pull/N/head, fetched from origin when the check runs. Whether
+  GitHub takes a pull request out of the queue when its head moves is not
+  stated in GitHub's documentation and not yet seen (unverified). If the head
+  moved, H is the new head, and the check fails unless P holds the files of
+  that head; it cannot tell the new head from the head that was reviewed.
 - pull_request into BRANCH: P is HEAD, the test merge that GitHub made and
   the workflow checked out. Its second parent has to be the head of the pull
-  request, and it is H. This run warns early: a pull request whose files
-  BRANCH changed too fails here, as it would in the queue.
+  request, and it is H. This run warns early: a pull request that is behind
+  BRANCH and changed a file that BRANCH changed too fails here, as it would
+  in the queue.
 - pull_request into any other branch, and push: there is nothing to check.
   The check says so and passes.
 Any other event fails with status 2, so that a new trigger of the workflow
 has to come here first.
 
-Exit status: 0 when the commit passes or there is nothing to check, 1 when it
-does not pass or a git command fails, 2 when the arguments or the event are
-not as described here.
+A path in a message has every backslash doubled, and every tab, newline,
+other control character and byte that is not UTF-8 written as a backslash
+and t, n or xNN, so that each message stays on one line.
 """
 
 import json
@@ -119,7 +123,25 @@ def entries(sha):
 
 
 def shown(path):
-    return path.decode("utf-8", "backslashreplace")
+    """Return path for a message, decoded as UTF-8, with every backslash,
+    control character and byte that is not UTF-8 escaped."""
+    out = []
+    for character in path.decode("utf-8", "surrogateescape"):
+        code = ord(character)
+        if character == "\\":
+            out.append("\\\\")
+        elif character == "\t":
+            out.append("\\t")
+        elif character == "\n":
+            out.append("\\n")
+        elif code < 32 or code == 127:
+            out.append("\\x%02x" % code)
+        elif 0xDC80 <= code <= 0xDCFF:
+            # surrogateescape keeps a byte that is not UTF-8 as U+DC80 + byte.
+            out.append("\\x%02x" % (code - 0xDC00))
+        else:
+            out.append(character)
+    return "".join(out)
 
 
 def field(value, *keys):
@@ -150,22 +172,21 @@ def differing(first, second):
     return {path for path in set(first) | set(second) if first.get(path) != second.get(path)}
 
 
+NOT_HELD = "the commit under test does not hold the pull request's version"
+BEYOND = "the commit under test changes a file that the pull request does not change"
+
+
 def judge(tested, base, head, merge_base):
-    """Return what is wrong, one line per path, with the four trees as entries()."""
+    """Return the paths that the pull request changes, and what is wrong as
+    (path, problem) pairs in path order, with the four trees as entries()."""
     own = differing(merge_base, head)
     problems = []
     for path in sorted(own | differing(base, tested)):
         if path in own:
             if tested.get(path) != head.get(path):
-                problems.append(
-                    "%s: the commit under test does not hold the pull request's version"
-                    % shown(path)
-                )
+                problems.append((path, NOT_HELD))
         elif tested.get(path) != base.get(path):
-            problems.append(
-                "%s: the commit under test changes a file that the pull request does not change"
-                % shown(path)
-            )
+            problems.append((path, BEYOND))
     return own, problems
 
 
@@ -180,13 +201,13 @@ def check(tested, base, head, branch, number):
         return 1
     merge_base = bases[0]
     own, problems = judge(entries(tested), entries(base), entries(head), entries(merge_base))
-    for problem in problems:
-        emit("%s: %s" % (NAME, problem))
+    for path, problem in problems:
+        emit("%s: %s: %s" % (NAME, shown(path), problem))
     if problems:
         emit(
             "::error::%s: the commit under test is not pull request #%s's own files on %s "
             "(%d paths differ, first %s); %s"
-            % (NAME, number, base, len(problems), problems[0].split(": ")[0], NEXT % branch)
+            % (NAME, number, base, len(problems), shown(problems[0][0]), NEXT % branch)
         )
         return 1
     emit(
@@ -206,8 +227,10 @@ def merge_group(event, branch):
     head_ref = text(event, "merge_group", "head_ref")
     base_ref = text(event, "merge_group", "base_ref")
     if base_ref != "refs/heads/" + branch:
-        emit("%s: merge group for %s, not %s; nothing to check" % (NAME, base_ref, branch))
-        return 0
+        raise EventError(
+            "merge_group.base_ref is %r, not 'refs/heads/%s'; teach this check the queue of "
+            "that branch before the workflow runs for it" % (base_ref, branch)
+        )
     match = re.fullmatch(
         r"refs/heads/gh-readonly-queue/%s/pr-([1-9][0-9]*)-([0-9a-f]{40})" % re.escape(branch),
         head_ref,

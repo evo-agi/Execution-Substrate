@@ -926,7 +926,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"runtime-state migration",
 	)
 	assertContainsAll(t, "Go baseline continuous integration", continuousIntegration,
-		"`.github/workflows/go.yml` runs on every pull request, on every commit that the merge queue of `trunk_dev` tests, and on every push to `trunk_dev`",
+		"`.github/workflows/go.yml` runs on every pull request, on every commit that a merge queue of `trunk_dev` tests, and on every push to `trunk_dev`",
 		"GitHub-hosted `ubuntu-24.04` runner",
 		"`GOTOOLCHAIN=local` and `GOFLAGS=-mod=readonly`",
 		"restores no build or module cache",
@@ -943,13 +943,15 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"The job `build, vet and test`, the check that the branch rules require, runs after every other job whatever happened to them, because a job that a workflow skips counts as passed for a required check",
 		"It fails unless every other job succeeded and the records show that together the shards ran every unit of the gate exactly once, for the tree and the list at hand, and that every unit passed",
 		"A unit that no other line of the shard file names runs in the shard `rest`, so a package that gains entries is never left without a shard",
-		"The merge queue of `trunk_dev` tests, and then merges, a commit that GitHub makes: `trunk_dev` with the changes of one pull request on top",
+		"When `trunk_dev` has a merge queue, the queue tests, and then merges, a commit that GitHub makes: `trunk_dev` with the changes of one pull request on top",
 		"It merges that commit only when the required checks pass on it, in the runs of the event `merge_group`",
-		"A file that both `trunk_dev` and the pull request changed after the pull request's base is merged in that commit, and nobody reviewed what came of it",
+		"A file that both `trunk_dev` and the pull request changed after the pull request's base is merged in that commit from two versions, and no review saw what came of it",
 		"So the job that builds and vets first runs `.github/ci/merged_files_check.py`, which fails unless the commit under test holds every file that the pull request changes exactly as it is at the head of the pull request, and every other file exactly as it is in the commit below it",
 		"A pull request that fails it needs a sync with `trunk_dev`, and the sync needs a check",
-		"In a run for a pull request into `trunk_dev` the step checks GitHub's test merge of the pull request the same way, as an early warning; in a push run it has nothing to check",
+		"In a run for a pull request into `trunk_dev` the step checks GitHub's test merge of the pull request the same way, so a pull request that is behind `trunk_dev` and changed a file that `trunk_dev` changed too fails there",
+		"In a push run it has nothing to check, and a merge group for any other branch fails it",
 		"The job checks out the whole history for it",
+		"The self-check holds `merged_files_check.py` by its SHA-256, so two changes of it cannot merge without a conflict",
 		"`.github/ci/environment-only-tests.txt` is the single statement of what the gated runs exclude and of which tests exclude themselves on that runner",
 		"The gated runs are two of the three kinds of units of the mode `gate` of the gate: the run of each package that has entries, with its entries skipped (`gate:P`), and the run of the other packages (`others`)",
 		"The third kind, the observed run (`observed:P`), is described below",
@@ -1072,6 +1074,10 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	macOSWorkflowHold := fmt.Sprintf("MACOS_WORKFLOW_SHA256 = \"%x\"\n", sha256.Sum256([]byte(macOSWorkflow)))
 	if !strings.Contains(mustRead(t, ".github/ci/go_test_gate_selftest.py"), "\n"+macOSWorkflowHold) {
 		t.Fatalf("the CI self-check does not hold .github/workflows/go-macos.yml as it is; review the whole workflow, then set %s", strings.TrimSpace(macOSWorkflowHold))
+	}
+	mergedFilesHold := fmt.Sprintf("MERGED_FILES_SHA256 = \"%x\"\n", sha256.Sum256([]byte(mustRead(t, ".github/ci/merged_files_check.py"))))
+	if !strings.Contains(mustRead(t, ".github/ci/go_test_gate_selftest.py"), "\n"+mergedFilesHold) {
+		t.Fatalf("the CI self-check does not hold .github/ci/merged_files_check.py as it is; review the whole file, then set %s", strings.TrimSpace(mergedFilesHold))
 	}
 	// The observed run of the CI gate is written against one Go version and
 	// one file of its standard library. A change of the Go baseline has to

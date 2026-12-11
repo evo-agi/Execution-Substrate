@@ -67,17 +67,18 @@ jobs:
           # request started.
           fetch-depth: 0
 
-      # The merge queue tests, and then merges, a commit that GitHub makes:
-      # trunk_dev with the changes of the pull request on top. A file that
-      # both trunk_dev and the pull request changed after the pull request's
-      # base is merged there, and nobody reviewed what came of it. This step
-      # fails unless the commit under test holds every file that the pull
-      # request changes as it is at the head of the pull request, and every
-      # other file as it is in the commit below it. A pull request that fails
-      # it needs a sync with trunk_dev, and the sync needs a check. In a run
-      # for a pull request into trunk_dev it checks GitHub's test merge the
-      # same way, as an early warning. It has nothing to check in a push run.
-      # merged_files_check.py gives the rule.
+      # A merge queue of trunk_dev tests, and then merges, a commit that
+      # GitHub makes: trunk_dev with the changes of the pull request on top.
+      # A file that both trunk_dev and the pull request changed after the
+      # pull request's base is merged there from two versions, and no review
+      # saw what came of it. This step fails unless the commit under test
+      # holds every file that the pull request changes as it is at the head
+      # of the pull request, and every other file as it is in the commit
+      # below it. A pull request that fails it needs a sync with trunk_dev,
+      # and the sync needs a check. In a run for a pull request into
+      # trunk_dev it checks GitHub's test merge the same way, as an early
+      # warning. It has nothing to check in a push run, and a merge group for
+      # any other branch fails it. merged_files_check.py gives the rule.
       - name: Merged files are the pull request's own
         run: python3 -I -B .github/ci/merged_files_check.py "$GITHUB_EVENT_NAME" "$GITHUB_EVENT_PATH" trunk_dev
 
