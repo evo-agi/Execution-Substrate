@@ -11,11 +11,15 @@
 #
 # A pull_request run uses this file as it appears in the pull request's merge
 # commit, so a pull request can be checked before this file reaches its base.
-# Push runs cover trunk_dev after a merge.
+# A merge_group run is the run for the merge queue of trunk_dev: it tests the
+# commit that the queue made, trunk_dev with the changes of one pull request
+# on top, and the queue merges that commit only when the required checks pass
+# on it. Push runs cover trunk_dev after a merge.
 name: go-macos
 
 on:
   pull_request:
+  merge_group:
   push:
     branches:
       - trunk_dev
@@ -25,8 +29,8 @@ permissions:
 
 concurrency:
   # A newer push to a pull request replaces that pull request's older run.
-  # Each push to trunk_dev has its own group, so every commit there keeps its
-  # own result.
+  # Each commit that the merge queue tests, and each push to trunk_dev, has
+  # the group of its commit, so every such commit keeps its own result.
   group: go-macos-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
