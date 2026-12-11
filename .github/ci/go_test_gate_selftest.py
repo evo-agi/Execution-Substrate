@@ -4892,7 +4892,16 @@ def workflow_jobs(raw, keys_only=False):
 
 
 def commands_of(lines):
-    return [line[len("run: "):] for line in lines if line.startswith("run: ")]
+    """Return the commands of the "run:" lines among the given stripped lines,
+    also of a step whose first key is run ("- run: ..."). The lines of a
+    "run: |" block are not commands of their own; that step's command is
+    "|"."""
+    return [
+        line[len(prefix):]
+        for line in lines
+        for prefix in ("run: ", "- run: ")
+        if line.startswith(prefix)
+    ]
 
 
 def shard_names(path):
@@ -4951,7 +4960,7 @@ class WorkflowChecks:
         for job, lines in self.jobs:
             for line in lines:
                 with self.subTest(job=job, line=line):
-                    self.assertFalse(line.startswith("continue-on-error:"), line)
+                    self.assertFalse(line.startswith(("continue-on-error:", "- continue-on-error:")), line)
                     if job != "test":
                         self.assertFalse(line.startswith(("if:", "- if:")), line)
         self.assertEqual(
@@ -4993,10 +5002,11 @@ class WorkflowChecks:
         self.assertIn("fail-fast: false", self.job["shard"])
 
     def assertStep(self, lines, uses, inputs):
-        """Assert that the lines of a job hold a step of the action uses with
-        exactly these inputs under its "with:", in a row: an input written
-        under another step, or at another level, does not count. The action's
-        version is held by the pins and by the hash of the file."""
+        """Assert that the stripped lines of a job hold a step of the action
+        uses whose "with:" is followed directly by these inputs, in this
+        order, so an input written under another step does not count. It
+        cannot see the level of the last input or an input after these: the
+        hash of the file holds those, as it holds the action's version."""
         step = ["with:"] + inputs
         for start in range(1, len(lines) - len(step) + 1):
             if lines[start - 1].startswith("uses: %s@" % uses) and lines[start:start + len(step)] == step:
@@ -5052,14 +5062,17 @@ class WorkflowChecks:
             found, {job: ["timeout-minutes: %d" % minutes] for job, minutes in self.limits.items()}
         )
         self.assertEqual(
-            [line for line in self.lines if line.startswith("timeout-minutes:")],
+            [line for line in self.lines if line.startswith(("timeout-minutes:", "- timeout-minutes:"))],
             ["timeout-minutes: %d" % minutes for minutes in self.limits.values()],
         )
         spec = importlib.util.spec_from_file_location("go_test_gate", GATE)
         gate = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(gate)
-        shard = re.compile(r"^run: python3 -I -B \.github/ci/go_test_gate\.py shard ")
-        running = [job for job, lines in self.jobs if any(shard.match(line) for line in lines)]
+        running = [
+            job
+            for job, lines in self.jobs
+            if any(c.startswith("python3 -I -B .github/ci/go_test_gate.py shard ") for c in commands_of(lines))
+        ]
         self.assertEqual(running, ["check", "shard"] if self.check_shards else ["shard"])
         for job in running:
             with self.subTest(job=job):
