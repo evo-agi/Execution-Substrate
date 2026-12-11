@@ -1,6 +1,7 @@
 package admission
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -152,6 +153,75 @@ func TestOperationalHandoffRefusalRecordCommitFault(t *testing.T) {
 				t.Fatalf("resend after the lost record: kind=%d posts=%d gets=%d", again.kind, posts.Load(), gets.Load())
 			}
 		})
+	}
+}
+
+// A refusal record that does not verify for the request this marker sends
+// discloses nothing: every later delivery answers an integrity failure, sends
+// nothing and reads nothing. The record is replaced with raw SQL, with the
+// claims' update triggers dropped and created again from their own text.
+func TestOperationalHandoffRefusalRecordThatDoesNotVerifyDisclosesNothing(t *testing.T) {
+	ctx := context.Background()
+	f := makeOperationalFixture(t, "post-status-403")
+	if first := f.submit(); first.kind != operationalNotAccepted || f.claimState() != (operationalClaimState{7, 6, 4, 9, 1}) {
+		t.Fatalf("control: the refusal record: %s state=%+v", operationalResultText(first), f.claimState())
+	}
+	tx, err := f.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.Query(`SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name='reliable_submit_claims' AND sql LIKE '%UPDATE ON reliable_submit_claims%' ORDER BY name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var triggers [][2]string
+	for rows.Next() {
+		var name, text string
+		if err := rows.Scan(&name, &text); err != nil {
+			t.Fatal(err)
+		}
+		triggers = append(triggers, [2]string{name, text})
+	}
+	if err := rows.Close(); err != nil || len(triggers) == 0 {
+		t.Fatalf("control: the claims' update triggers: %d %v", len(triggers), err)
+	}
+	for _, trigger := range triggers {
+		if _, err := tx.Exec(`DROP TRIGGER ` + trigger[0]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	forged := bytes.Repeat([]byte{0x5a}, 32)
+	if result, err := tx.Exec(`UPDATE reliable_submit_claims SET provider_observation_ref=? WHERE codec_version=5`, forged); err != nil {
+		t.Fatal(err)
+	} else if n, err := result.RowsAffected(); err != nil || n != 1 {
+		t.Fatalf("control: forged rows %d %v", n, err)
+	}
+	for _, trigger := range triggers {
+		if _, err := tx.Exec(trigger[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	state := f.claimState()
+	posts, gets := f.countExchanges()
+	for name, resend := range map[string]func() operationalHandoffResult{
+		"resend": f.submit,
+		"recovery": func() operationalHandoffResult {
+			return f.service.recoverOperational(ctx, f.domain, f.domain.caller, f.raw)
+		},
+		"another process": func() operationalHandoffResult {
+			d := f.reopen()
+			return f.service.handoffOperational(ctx, d, d.caller, f.raw)
+		},
+	} {
+		got := resend()
+		if got.kind != operationalUnavailable || got.reason != reliablesubmit.OperationalIntegrity || got.run != "" ||
+			got.receipt.Valid() || got.operation != 0 || posts.Load() != 0 || gets.Load() != 0 || f.claimState() != state {
+			t.Fatalf("%s: %s posts=%d gets=%d", name, operationalResultText(got), posts.Load(), gets.Load())
+		}
 	}
 }
 
