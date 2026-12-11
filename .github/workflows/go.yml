@@ -118,14 +118,16 @@ jobs:
   shard:
     name: test, shard ${{ matrix.shard }}
     runs-on: ubuntu-24.04
-    # Each shard runs its units one after another. The shard whose last test
-    # binary starts latest is expected to start it about 24 minutes in, 36 on
-    # a runner 50 percent slower, which makes 76 with the time limit of each
-    # test binary in go_test_gate.py (TIME_LIMIT, 40 minutes), so that a hung
-    # test stops inside the job and the log shows where it hung. The 24
-    # minutes add up the slowest of 11 runs of each unit, from 2026-12-08 to
-    # 2026-12-10, before the gate ran in shards. 90 leaves room for the tests
-    # to grow.
+    # Each shard runs its units one after another. The limit has to leave
+    # room for the time limit of each test binary in go_test_gate.py
+    # (TIME_LIMIT, 40 minutes) to stop a hung test inside the job, up to the
+    # last test binary of the shard, so that the log shows where it hung. In
+    # the first run of the shards (run 48689365268, 2026-12-11) the last test
+    # binary of any shard started 17.2 minutes in. Adding up the slowest of
+    # 11 runs of each unit, from 2026-12-08 to 2026-12-10, before the gate ran
+    # in shards, gives about 24 minutes, 36 on a runner 50 percent slower,
+    # which makes 76 with its 40 minutes. 90 leaves room for the tests to
+    # grow.
     timeout-minutes: 90
     strategy:
       # Every shard runs to its end, so one run of the workflow shows every
