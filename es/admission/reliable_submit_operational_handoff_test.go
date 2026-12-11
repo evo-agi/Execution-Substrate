@@ -60,10 +60,12 @@ func testOperationalRelease() string {
 	return testOperationalReleaseAt(strings.Repeat("ab", 20))
 }
 
-// testOperationalReleaseAt is the release of a clean build of revision.
+// testOperationalReleaseAt is the release of a clean build of revision. It
+// names a dependency, as the build information of a real ES binary does.
 func testOperationalReleaseAt(revision string) string {
 	return operationalReleaseOf(&debug.BuildInfo{GoVersion: "go1.26.5", Path: "execution-substrate/cmd/es",
 		Main: debug.Module{Path: "execution-substrate", Version: "(devel)"},
+		Deps: []*debug.Module{{Path: "modernc.org/sqlite", Version: "v1.54.0", Sum: "h1:fixture"}},
 		Settings: []debug.BuildSetting{{Key: "-trimpath", Value: "true"}, {Key: "vcs", Value: "git"},
 			{Key: "vcs.revision", Value: revision}, {Key: "vcs.modified", Value: "false"}}}, true)
 }

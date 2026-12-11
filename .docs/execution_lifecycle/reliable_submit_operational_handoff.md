@@ -587,9 +587,9 @@ confirmation time that only moves forward, and the deadline arithmetic. The
 admission digest is computed there, over the content the view holds.
 
 Admission content crosses the package boundary as plain data: the
-normalized trust lists, the verifier's algorithm, key ID and public key,
-each selected built-in policy by its identifier with its configured entries
-in order, and the release. It is copied on the way in and on every way out, so no caller
+normalized trust lists and their sequence, the verifier's algorithm, key ID
+and public key, each selected built-in policy by its identifier with its
+configured entries in order, and the release. It is copied on the way in and on every way out, so no caller
 holds memory that a view enforces. `es/admission` maps its built-in policy
 set to that form and back, and builds the set from the view for every
 evaluation, so what is evaluated is what the digest names. A policy the
