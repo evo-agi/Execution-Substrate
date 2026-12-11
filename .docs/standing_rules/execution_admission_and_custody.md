@@ -65,7 +65,7 @@ private store source, schema, migration, dependency, and tests only; it does not
 add global ES configuration, production runtime wiring, public DTOs, HTTP
 handler behavior, staging, Nomad, lifecycle, Coordinator, Bridge, CP, IM, Git,
 CI, validation, or publication behavior.
-The current Go build baseline is exact Go 1.26.5 as documented in
+The current Go build baseline is exact Go 1.26.12 as documented in
 `.docs/system_overview/go_toolchain_baseline.md`; supported build/proof scripts
 use `GOTOOLCHAIN=local` and do not add a database dependency or storage-family
 implementation.

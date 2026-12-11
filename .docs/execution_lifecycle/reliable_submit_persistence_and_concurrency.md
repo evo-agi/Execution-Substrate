@@ -1020,7 +1020,7 @@ reliable-submit store path.
 Before adding a SQLite driver or concrete store source, the dependency-selection
 tranche must verify from primary sources:
 
-- Go 1.26.5 compatibility;
+- Go 1.26.12 compatibility;
 - CGO-free builds under `CGO_ENABLED=0`;
 - linux/amd64 and linux/arm64 support;
 - `database/sql` behavior or a documented replacement API decision;
@@ -1050,7 +1050,7 @@ modules:
   the same source and binary notice-retention posture, and its local
   `LICENSE-3RD-PARTY.md` records additional third-party notices that must
   accompany applicable source or binary redistribution.
-- `golang.org/x/sys v0.46.0` carries the Go Authors BSD-3-Clause-style `LICENSE`
+- `golang.org/x/sys v0.50.0` carries the Go Authors BSD-3-Clause-style `LICENSE`
   notice posture plus the Go `PATENTS` additional patent grant terms.
 
 This is dependency-governance evidence for the private SQLite store tranche, not

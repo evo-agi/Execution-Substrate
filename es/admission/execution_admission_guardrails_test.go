@@ -4126,18 +4126,18 @@ func repositoryProductionListings(t *testing.T, root string) (map[string][]strin
 // version is held against what the go command selects, so a new version of a
 // listed package is a reviewed change as well.
 var operationalGuardReviewedDependencyPackages = map[string]string{
-	"github.com/go-jose/go-jose/v4":                        "github.com/go-jose/go-jose/v4@v4.0.4",
-	"github.com/go-jose/go-jose/v4/jwt":                    "github.com/go-jose/go-jose/v4@v4.0.4",
-	"github.com/spiffe/go-spiffe/v2/proto/spiffe/workload": "github.com/spiffe/go-spiffe/v2@v2.4.0",
-	"github.com/spiffe/go-spiffe/v2/spiffeid":              "github.com/spiffe/go-spiffe/v2@v2.4.0",
-	"github.com/spiffe/go-spiffe/v2/svid/jwtsvid":          "github.com/spiffe/go-spiffe/v2@v2.4.0",
-	"github.com/spiffe/go-spiffe/v2/workloadapi":           "github.com/spiffe/go-spiffe/v2@v2.4.0",
-	"golang.org/x/sys/unix":                                "golang.org/x/sys@v0.46.0",
-	"golang.org/x/text/unicode/norm":                       "golang.org/x/text@v0.17.0",
-	"golang.org/x/text/unicode/rangetable":                 "golang.org/x/text@v0.17.0",
-	"google.golang.org/grpc":                               "google.golang.org/grpc@v1.67.1",
-	"google.golang.org/grpc/codes":                         "google.golang.org/grpc@v1.67.1",
-	"google.golang.org/grpc/status":                        "google.golang.org/grpc@v1.67.1",
+	"github.com/go-jose/go-jose/v4":                        "github.com/go-jose/go-jose/v4@v4.1.6",
+	"github.com/go-jose/go-jose/v4/jwt":                    "github.com/go-jose/go-jose/v4@v4.1.6",
+	"github.com/spiffe/go-spiffe/v2/proto/spiffe/workload": "github.com/spiffe/go-spiffe/v2@v2.7.0",
+	"github.com/spiffe/go-spiffe/v2/spiffeid":              "github.com/spiffe/go-spiffe/v2@v2.7.0",
+	"github.com/spiffe/go-spiffe/v2/svid/jwtsvid":          "github.com/spiffe/go-spiffe/v2@v2.7.0",
+	"github.com/spiffe/go-spiffe/v2/workloadapi":           "github.com/spiffe/go-spiffe/v2@v2.7.0",
+	"golang.org/x/sys/unix":                                "golang.org/x/sys@v0.50.0",
+	"golang.org/x/text/unicode/norm":                       "golang.org/x/text@v0.44.0",
+	"golang.org/x/text/unicode/rangetable":                 "golang.org/x/text@v0.44.0",
+	"google.golang.org/grpc":                               "google.golang.org/grpc@v1.83.2",
+	"google.golang.org/grpc/codes":                         "google.golang.org/grpc@v1.83.2",
+	"google.golang.org/grpc/status":                        "google.golang.org/grpc@v1.83.2",
 	"modernc.org/sqlite":                                   "modernc.org/sqlite@v1.54.0",
 }
 
@@ -4523,13 +4523,13 @@ func TestOperationalGuardReviewedDependencyPackagesAreExact(t *testing.T) {
 	}{
 		{"a new version of a reviewed module", func(closure map[string]goListProductionPackage, _ map[string]string) {
 			closure["golang.org/x/sys/unix"].Module.Version = "v0.99.0"
-		}, "is provided by golang.org/x/sys@v0.99.0 and the reviewed module is golang.org/x/sys@v0.46.0"},
+		}, "is provided by golang.org/x/sys@v0.99.0 and the reviewed module is golang.org/x/sys@v0.50.0"},
 		{"a replaced reviewed module", func(closure map[string]goListProductionPackage, _ map[string]string) {
 			closure["modernc.org/sqlite"].Module.Replace = &goListModule{Path: "example.com/zzfork", Version: "v1.0.0"}
 		}, "which is replaced by example.com/zzfork v1.0.0"},
 		{"a reviewed package from another module", func(closure map[string]goListProductionPackage, _ map[string]string) {
 			closure["google.golang.org/grpc"].Module.Path = "example.com/zzgrpc"
-		}, "is provided by example.com/zzgrpc@v1.67.1"},
+		}, "is provided by example.com/zzgrpc@v1.83.2"},
 		{"a dependency package taken off the list", func(_ map[string]goListProductionPackage, reviewed map[string]string) {
 			delete(reviewed, "golang.org/x/sys/unix")
 		}, "imports golang.org/x/sys/unix, which is not a reviewed dependency package"},

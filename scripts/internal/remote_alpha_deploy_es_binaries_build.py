@@ -8,7 +8,7 @@ whose stage step runs it on the caller's workstation:
 
 It builds es, es-runtime-support and the config checks of ES, AGS and EGS
 of the named commit, which must be this clone's HEAD with its tracked files
-unchanged, with go1.26.5, in the hermetic build of the build inputs block
+unchanged, with go1.26.12, in the hermetic build of the build inputs block
 below: a new build root with a new clone of the commit and new Go folders,
 modules only as the commit's go.sum pins them, and the outside inputs
 judged first. That block is the AGS upgrade's and the ES upgrade's, word
@@ -56,7 +56,7 @@ class Refusal(Exception):
     """A state the build refuses; nothing is built."""
 
 
-SUPPORTED_GO_VERSION = "go1.26.5"
+SUPPORTED_GO_VERSION = "go1.26.12"
 PROVENANCE = "build-provenance.json"
 PROVENANCE_SCHEMA = "execution-substrate.remote-alpha.es-binary-deployment-payload.v2"
 # What the payload holds: (file, package). The deployment installs es and

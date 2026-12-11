@@ -67,10 +67,10 @@ const agsPayloadSettings = "build\t-buildmode=exe\nbuild\t-compiler=gc\nbuild\t-
 	"build\tGOARCH=amd64\nbuild\tGOOS=linux\nbuild\tGOAMD64=v1\nbuild\tvcs=git\nbuild\tvcs.revision=" + agsUpgradeCommit + "\n" +
 	"build\tvcs.time=2026-12-04T00:00:00Z\nbuild\tvcs.modified=false\n"
 
-// agsPayloadBuild is a go1.26.5 build of cmd/ags, by its build info, with
+// agsPayloadBuild is a go1.26.12 build of cmd/ags, by its build info, with
 // these build settings.
 func agsPayloadBuild(settings string) []byte {
-	return goBinaryWithBuildInfo("go1.26.5", "path\texecution-substrate/cmd/ags\nmod\texecution-substrate\t(devel)\t\n"+settings)
+	return goBinaryWithBuildInfo("go1.26.12", "path\texecution-substrate/cmd/ags\nmod\texecution-substrate\t(devel)\t\n"+settings)
 }
 
 var (
@@ -192,7 +192,7 @@ func (h *agsHost) writePayload(files map[string][]byte, change map[string]any) {
 		sums[name] = sha256Hex(data)
 	}
 	prov := map[string]any{"schema": "execution-substrate.remote-alpha.ags-upgrade-payload.v1", "commit": agsUpgradeCommit,
-		"go_version": "go1.26.5", "vcs_modified": false, "sha256": sums, "built_at": "2026-12-04T23:30:00Z"}
+		"go_version": "go1.26.12", "vcs_modified": false, "sha256": sums, "built_at": "2026-12-04T23:30:00Z"}
 	for key, value := range change {
 		if value == nil {
 			delete(prov, key)
@@ -1548,15 +1548,15 @@ func TestAGSUpgradeCheckRefuses(t *testing.T) {
 			return nil
 		}, "the payload file agsconfigcheck does not match its provenance"},
 		{"the payload's ags is a build of a modified checkout", func(h *agsHost) []string {
-			h.payloadFile("ags", stampedBinary("ags", "go1.26.5", agsUpgradeCommit, "true"))
+			h.payloadFile("ags", stampedBinary("ags", "go1.26.12", agsUpgradeCommit, "true"))
 			return nil
-		}, "the payload file ags is not, by its own Go build info, a clean go1.26.5 build of execution-substrate/cmd/ags"},
+		}, "the payload file ags is not, by its own Go build info, a clean go1.26.12 build of execution-substrate/cmd/ags"},
 		{"the payload's ags is another program", func(h *agsHost) []string {
-			h.payloadFile("ags", stampedBinary("es", "go1.26.5", agsUpgradeCommit, "false"))
+			h.payloadFile("ags", stampedBinary("es", "go1.26.12", agsUpgradeCommit, "false"))
 			return nil
 		}, "package 'execution-substrate/cmd/es'"},
 		{"the payload's ags names another commit", func(h *agsHost) []string {
-			h.payloadFile("ags", stampedBinary("ags", "go1.26.5", agsBoxCommit, "false"))
+			h.payloadFile("ags", stampedBinary("ags", "go1.26.12", agsBoxCommit, "false"))
 			return nil
 		}, "vcs.revision '" + agsBoxCommit + "'"},
 		{"the payload's ags is built with another Go", func(h *agsHost) []string {
@@ -1595,11 +1595,11 @@ func TestAGSUpgradeCheckRefuses(t *testing.T) {
 		{"provenance names another Go", func(h *agsHost) []string {
 			h.writePayload(map[string][]byte{"ags": newAGSBuild, "agsconfigcheck": checkerBytes}, map[string]any{"go_version": "go1.26.1"})
 			return nil
-		}, "the payload was not built with go1.26.5 from a clean checkout"},
+		}, "the payload was not built with go1.26.12 from a clean checkout"},
 		{"provenance says the checkout was modified", func(h *agsHost) []string {
 			h.writePayload(map[string][]byte{"ags": newAGSBuild, "agsconfigcheck": h.payloadBytes("agsconfigcheck")}, map[string]any{"vcs_modified": true})
 			return nil
-		}, "the payload was not built with go1.26.5 from a clean checkout"},
+		}, "the payload was not built with go1.26.12 from a clean checkout"},
 		{"provenance has another field", func(h *agsHost) []string {
 			h.writePayload(map[string][]byte{"ags": newAGSBuild, "agsconfigcheck": checkerBytes}, map[string]any{"note": "x"})
 			return nil
@@ -1639,7 +1639,7 @@ func TestAGSUpgradeCheckRefuses(t *testing.T) {
 		{"the commit is not a full SHA-1", func(h *agsHost) []string { return []string{"--commit", "0123456"} },
 			"the commit must be a full lower-case 40-character SHA-1"},
 		{"the installed binary is another program", func(h *agsHost) []string {
-			h.write(agsUpgradeBinary, stampedBinary("es", "go1.26.5", agsBoxCommit, "false"), 0o755)
+			h.write(agsUpgradeBinary, stampedBinary("es", "go1.26.12", agsBoxCommit, "false"), 0o755)
 			return nil
 		}, "is a build of 'execution-substrate/cmd/es', not of execution-substrate/cmd/ags"},
 		{"the installed binary is a build of a modified checkout", func(h *agsHost) []string {

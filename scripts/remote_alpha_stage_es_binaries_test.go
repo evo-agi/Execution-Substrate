@@ -97,7 +97,7 @@ func setupFakeRemoteESBinaryDeploymentStageHarness(t *testing.T, checkOnlyReport
 
 	writeExecutable(t, localBin, "go", `#!/bin/sh
 if [ "$1" = "version" ]; then
-  echo "go version go1.26.5 linux/amd64"
+  echo "go version go1.26.12 linux/amd64"
   exit 0
 fi
 exit 0
@@ -507,7 +507,7 @@ func TestRemoteAlphaESBinaryDeploymentStageMissingUploadSourceIsStructured(t *te
 	writeExecutable(t, fakeBin, "scp", fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nexit 0\n", scpLogPath))
 	writeExecutable(t, fakeBin, "go", `#!/bin/sh
 if [ "$1" = "version" ]; then
-  echo "go version go1.26.5 linux/amd64"
+  echo "go version go1.26.12 linux/amd64"
   exit 0
 fi
 exit 0

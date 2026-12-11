@@ -251,7 +251,7 @@ jobs:
           }
           pull alpine sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc 3.20
           pull python sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e 3.13-alpine
-          pull golang sha256:0178a641fbb4858c5f1b48e34bdaabe0350a330a1b1149aabd498d0699ff5fb2 1.26.5-alpine3.24
+          pull golang sha256:331a6c8bb44067c328e5bf9b1dece056b1583432ece8f14fd160166c12fc98ef 1.26.12-alpine3.24
 
       # Runs the units of the gate that gate-shards.txt gives to this shard.
       # Each does what that part of the gate did when the gate ran in one
