@@ -392,7 +392,10 @@ only the reliable-submit contract family/version supported, whether reliable
 submit is enabled for this installation, a bounded safe unavailable or disabled
 reason, request and response schema identifiers, the minimum safe
 request-contract discriminator required by a reliable client, supported
-recovery modes, and non-authority labels.
+recovery modes, the installation identifier that keyed requests name (selected
+in section 18 of
+[the submit and recovery contract](submit_idempotency_correlation_and_recovery.md)),
+and non-authority labels.
 
 The target reliable-submit producer sub-contract name is `reliable_submit`.
 The reliable contract identifier is
@@ -402,7 +405,7 @@ request-body discriminator is the top-level `reliable_submit` object. The
 later producer declaration should follow the current narrow style with fields
 for `contract`, `enabled`, `disabled_reason` when disabled, request and
 response schema identifiers, required discriminator, supported recovery modes,
-and non-authority labels. It must not freeze a redundant
+the installation identifier, and non-authority labels. It must not freeze a redundant
 enabled/status/reason triple, and transient store health must not become
 producer-contract truth.
 
@@ -417,8 +420,11 @@ reliable-submit sub-contract and enabled status, and then submit a structurally
 distinct reliable request body. The declaration alone is not sufficient opt-in;
 the request body discriminator remains an independent fail-closed gate.
 
-The exact public response schema string, public error vocabulary, recovery
-route shape, and runtime enablement behavior remain open for later tranches.
+Section 18 of
+[the submit and recovery contract](submit_idempotency_correlation_and_recovery.md)
+selects the public response schema string, the public error vocabulary, the
+recovery mode (resend, no query route) and the enablement behavior
+(commissioning is the switch); none of them is implemented yet.
 The current producer declaration has no implemented reliable-submit
 sub-contract.
 
@@ -1533,8 +1539,8 @@ The current submit contract above remains implemented behavior. A future
 reliable keyed submit mode is an opt-in target contract only, governed by
 `submit_idempotency_correlation_and_recovery.md`.
 
-That target contract keeps current unkeyed submit valid while defining the
-future ES-owned semantics for submit idempotency key handling, submit
+That target contract keeps current unkeyed submit valid, until the refusal
+change its section 18 selects, while defining the future ES-owned semantics for submit idempotency key handling, submit
 correlation, exact replay, conflicting reuse, pending outcome, ambiguous
 outcome, expiry, caller isolation, and response-loss recovery.
 
@@ -1578,10 +1584,14 @@ reject before admission is treated as successful, before effect-capable `run_id`
 assignment, before execution-package staging, before Nomad registration, and
 before fallback to current unkeyed submit.
 
-The target contract leaves public response field names, recovery route,
-state-path configuration, TTL, tombstone handling, HTTP status mapping, public
-error strings, Nomad reconciliation mechanism, and `run_id` generation strategy
-open. The private admission-local foundation selects request-family names,
+Section 18 of that target contract selects some public response field names
+(the response schema identifier, `submission_outcome`, `run_id` and the refusal
+body; the rest of the 202 answer stays open), recovery by resend with no
+recovery route, the state-path configuration key,
+TTL and tombstone handling (how the caps are set and the default retention
+window stay open), the HTTP status mapping, the public error codes and
+the Nomad reconciliation mechanism; none of them is implemented yet. The
+`run_id` generation strategy remains open. The private admission-local foundation selects request-family names,
 submit-key syntax, caller/key derivation, composite `ClaimID` construction
 through the committed pure-model constructor, and ES-neutral submission-outcome
 semantics, but current handlers do not call that foundation. It does not select
