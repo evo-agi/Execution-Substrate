@@ -1071,7 +1071,8 @@ Section 18 selects the reconciliation mechanism for the keyed path: bounded re-o
 
 This section defines the semantic submission outcome classes without
 selecting exact public JSON field names, HTTP status codes, route shapes, or
-error strings; section 18 selects them. The unavailable contract-adapter foundation adds an
+error strings; section 18 selects the HTTP status codes, the error codes and
+some of the public JSON field names, and keeps the existing route. The unavailable contract-adapter foundation adds an
 admission-local, transport-neutral ES outcome projection for these classes. It
 encodes outcome kind, phase-specific same-caller `RunRef` disclosure,
 `ReceiptRef` presence, whether exact retry of the same request is safe, whether
@@ -1094,10 +1095,10 @@ forbid `RunRef` disclosure. Pending after assignment, ambiguous after
 assignment, and accepted outcomes require the same assigned `RunRef` for the
 same authorized caller.
 Provably not accepted after assignment retains the assigned `RunRef`
-internally, but same-caller public disclosure remains
-`open_for_later_transport_contract`; the private foundation records no receipt,
-no accepted-reference availability, and no public-transport decision for that
-outcome. Conflict and unauthorized outcomes disclose no existing claim run or
+internally. The private foundation encodes its same-caller public disclosure
+as `open_for_later_transport_contract` and records no receipt, no
+accepted-reference availability, and no public-transport decision for that
+outcome; section 18 selects no public `run_id` for it (not implemented yet). Conflict and unauthorized outcomes disclose no existing claim run or
 receipt. Section 18 selects the public vocabulary and the HTTP/public outcome mapping.
 
 ## 11. Replay, Authorization, And Admission
@@ -1265,7 +1266,7 @@ This target contract makes these explicit non-claims:
 - no exact HTTP code implemented; section 18 selects them;
 - no error string implemented; section 18 selects the codes;
 - no public persistent receipt-store implementation;
-- no public reliable response field names implemented; section 18 selects them;
+- no public reliable response field names implemented; section 18 selects some of them, and section 17 lists the rest as open;
 - no final `run_id` generation strategy;
 - no deterministic `run_id` decision;
 - no recovery query selected;
@@ -1326,6 +1327,9 @@ The following seams remain open:
 - bootstrap exception;
 - caller namespace refinement beyond authenticated identity;
 - how the claim and tombstone caps are set, and the default retention window;
+- the rest of the 202 answer: the field that carries the response schema
+  identifier, whether the unkeyed answer's `success`, `submitted`, `status` and
+  `authority_handoff` stay, and the fields of the receipt;
 - later Coordinator consumer mapping.
 
 ## 18. Selected Public Wiring
@@ -1347,7 +1351,8 @@ schema `execution-substrate.reliable-submit-response/v1`; a refusal keeps ES's
 error body (`success`, `error`, `code`) and adds `submission_outcome`. The one
 exception is the caller-authorization refusal, which comes before the request
 is read and carries no `submission_outcome`. A `run_id` is disclosed only to
-the same authorized caller and only after assignment.
+the same authorized caller and only after assignment. The rest of the 202 body
+is still open (section 17).
 
 | `submission_outcome` | Meaning for this body and key | Caller action |
 | --- | --- | --- |

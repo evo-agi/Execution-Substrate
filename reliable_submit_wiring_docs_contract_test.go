@@ -1,6 +1,8 @@
 package executionsubstrate_test
 
 import (
+	"io/fs"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -19,12 +21,12 @@ var reliableSubmitWiringSelectionRequired = []string{
 	"| `submission_outcome` | Meaning for this body and key | Caller action |",
 	"The section 10 classes map as follows.",
 	"| Section 10 class | HTTP | `submission_outcome` | `code` | `run_id` |",
-	"`execution-substrate.reliable-submit-response/v1`",
 	"`submission_outcome` is the class the caller acts on and takes `accepted`, `pending`, `unknown` or `rejected`",
 	"`code` names the specific cause of every refusal, as every ES error code does; a 202 answer has no `code`.",
-	"a refusal keeps ES's error body (`success`, `error`, `code`) and adds `submission_outcome`.",
+	"A 202 answer uses the response schema `execution-substrate.reliable-submit-response/v1`; a refusal keeps ES's error body (`success`, `error`, `code`) and adds `submission_outcome`.",
 	"The one exception is the caller-authorization refusal, which comes before the request is read and carries no `submission_outcome`.",
 	"A `run_id` is disclosed only to the same authorized caller and only after assignment.",
+	"The rest of the 202 body is still open (section 17).",
 	"| `accepted` | Nomad accepted the job | stop |",
 	"| `pending` | ES has not attempted the registration yet, or cannot read or answer for the key now; the work may still run | resend the same body and key; do not move the work to a new key |",
 	"| `unknown` | ES attempted the registration and cannot prove whether Nomad accepted it; the work may be running | resend the same body and key; never send the same work under a new key without checking |",
@@ -39,7 +41,7 @@ var reliableSubmitWiringSelectionRequired = []string{
 	"A 410 answer does not change on resend; with `unknown`, the caller checks whether the work ran before sending it under a new key.",
 	"503 `reliable_submit_unavailable` with `pending`; the same body and key may be resent, and the keyed path never answers 500;",
 	"a full claim store or tombstone set: 503 `reliable_submit_capacity_exhausted` with `pending`;",
-	"422 `reliable_submit_shape_unsupported` with `rejected`;",
+	"a request outside the keyed shape (workload network access, mounts, `sync` mode, another runtime profile or image; handoff section 1): 422 `reliable_submit_shape_unsupported` with `rejected`;",
 	"a malformed request, or a first delivery that ordinary resolution refuses: the code ordinary submit names for that refusal",
 	"with `rejected` at a 4xx status and `pending` at 503;",
 	"nothing is stored",
@@ -48,9 +50,9 @@ var reliableSubmitWiringSelectionRequired = []string{
 	"a caller that sends the same key concurrently waits for every answer before it uses a new key.",
 	"The producer declaration's `reliable_submit` sub-contract says `enabled` only while the installation is commissioned and gives `disabled_reason` otherwise.",
 	"Its one recovery mode is `resend`; there is no query route.",
-	"There is no enable configuration key: commissioning is the switch",
-	"The keyed request names its installation in `reliable_submit.installation`",
-	"A key that names another installation answers `submit_key_expired`",
+	"There is no enable configuration key: commissioning is the switch, and an uncommissioned ES answers `reliable_submit_unavailable`.",
+	"The keyed request names its installation in `reliable_submit.installation`, the identifier the producer declaration publishes.",
+	"A key that names another installation answers `submit_key_expired`, so a key sent before a store loss or restore cannot run again after it.",
 	"`reliable_submit.state_dir`",
 	"`reliable_submit.retention_days`",
 	"Every new run records its submitter, and status, logs, result and cancel answer only that caller.",
@@ -61,20 +63,18 @@ var reliableSubmitWiringSelectionRequired = []string{
 	"A claim older than the retention window whose outcome can no longer change (accepted, rejected, or ambiguous) becomes a tombstone that holds the caller and key references, the `run_id` and the outcome class; its custody objects are deleted.",
 	"The retention window must exceed Nomad's job and evaluation garbage-collection thresholds",
 	"Tombstones are kept for the life of the installation and answer `submit_key_expired`.",
-	"a tombstone is never deleted to make room",
+	"When the tombstone cap is full, new keys are refused with `reliable_submit_capacity_exhausted`; a tombstone is never deleted to make room.",
 	"Expiry is never proof that no execution existed, and a key is never reused.",
-	"ES re-observes Nomad inside the request, with reads only, within a fixed budget before it answers",
-	"records a receipt on positive proof only",
-	"It sends nothing and adds no claim",
+	"After a lost, failed or inconclusive registration answer, ES re-observes Nomad inside the request, with reads only, within a fixed budget before it answers.",
+	"An ES-owned reconciler observes, at startup and on a bounded timer, each of ES's own claims that holds a dispatch marker and no receipt, and records a receipt on positive proof only.",
 	"Its timer runs well inside Nomad's garbage-collection windows.",
-	"neither a lifecycle store nor a capability probe",
-	"Where ES proves that no request byte reached Nomad, because no connection was ever obtained",
-	"may dispatch again under a new first marker with the same `run_id` and job ID",
+	"It sends nothing and adds no claim; it is neither a lifecycle store nor a capability probe, and status, logs and results stay projected from Nomad.",
+	"Where ES proves that no request byte reached Nomad, because no connection was ever obtained, it records that durably and may dispatch again under a new first marker with the same `run_id` and job ID.",
 	"Nomad's register-if-new (`EnforceIndex` with `JobModifyIndex` 0) is a second guard.",
 	"After any answer that leaves acceptance uncertain, ES never sends the registration again (section 9).",
 	"Cancel of a keyed run first records its receipt.",
 	"ES refuses to cancel a keyed run whose receipt it cannot record",
-	"ES refuses a submit body without `reliable_submit` with HTTP 400 `submit_key_required` and `submission_outcome: rejected`.",
+	"Once keyed submit is commissioned and proven on the native target, ES refuses a submit body without `reliable_submit` with HTTP 400 `submit_key_required` and `submission_outcome: rejected`.",
 	"Until that change, the current-behavior statements of section 13 hold.",
 	"With it, these stop being accepted until the keyed shape widens: the `control-plane-normal-shell/v1` profile, `sync` mode, caller mounts, workload network access under a grant, and images other than the installation's pinned image.",
 	"No caller outside this repository uses the submit route (checked 2026-12-10 against `governed-execution-bridge-core` and `governed-execution-coordinator` `trunk_dev`).",
@@ -96,6 +96,11 @@ var reliableSubmitWiringSelectionForbidden = []string{
 	"accepts keyed",
 	"now accepts",
 	"is live",
+	"reliable_submit_disabled",
+	"outcome_unknown",
+	"run_owner",
+	"trust-model:statement",
+	"submission_ambiguous",
 }
 
 func reliableSubmitWiringSelectionRule(section string) bool {
@@ -126,12 +131,12 @@ var reliableSubmitWiringHandoffRequired = []string{
 	"`CP-POLICY-CUSTODY`: the owner commissions, advances and withdraws through a root operator tool on the host.",
 	"a root-owned file under `/etc/execution-substrate/` that ES reads and never writes",
 	"`CP-NATIVE`: the first native target is the Remote Alpha host (Ubuntu 24.04, linux/amd64) instead of supported-local arm64.",
-	"an uncommissioned ES refuses keyed submit with `reliable_submit_unavailable`, and no enable configuration key exists",
+	"Default-off means uncommissioned: an uncommissioned ES refuses keyed submit with `reliable_submit_unavailable`, and no enable configuration key exists.",
 	"Caller-scoped lifecycle access is the run-submitter rule, owned by its own change.",
 	"Finite retained storage is the retention rule of section 18 there.",
 	"`CP-RELEASE`: the admission digest covers the ES build's VCS revision.",
 	"`CP-NOMAD-ACL`: a 401 or 403 answer to the registration is a definite refusal.",
-	"that registration is never sent again",
+	"The claim records that Nomad did not accept it, which is positive evidence of no effect, and answers `rejected`; that registration is never sent again.",
 	"The observation template is captured from the qualified Nomad version's own read-back and changes only with it",
 	"`NomadTokenID` is compared with ES's own token accessors instead of being fixed in the template",
 	"`CP-PUBLIC-MAPPING`: section 18 there.",
@@ -143,6 +148,8 @@ var reliableSubmitWiringHandoffForbidden = []string{
 	"No new public HTTP status",
 	"B1 wiring",
 	"gate is lifted",
+	"reliable_submit_disabled",
+	"reliable_submit.enabled",
 }
 
 func reliableSubmitWiringHandoffRule(section string) bool {
@@ -201,7 +208,10 @@ var reliableSubmitWiringAlignment = []struct {
 		path: ".docs/system_overview/architecture.md",
 		required: []string{
 			"does not run reconciliation loops",
-			"one ES-owned, observe-only reconciler that records the registration receipts of ES's own keyed claims. It records no lifecycle state; status, logs and results stay derived from Nomad. Not implemented yet; the sentence above describes current behavior.",
+			"one ES-owned, observe-only reconciler that records the registration receipts of ES's own keyed claims. It records no lifecycle state; status, logs and results stay derived from Nomad. Not implemented yet; the previous paragraph describes current behavior.",
+		},
+		forbidden: []string{
+			"the sentence above describes current behavior",
 		},
 	},
 	{
@@ -219,10 +229,12 @@ var reliableSubmitWiringAlignment = []struct {
 			"supported recovery modes, the installation identifier that keyed requests name (selected in section 18 of [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md)), and non-authority labels.",
 			"required discriminator, supported recovery modes, the installation identifier, and non-authority labels.",
 			"selects the public response schema string, the public error vocabulary, the recovery mode (resend, no query route) and the enablement behavior (commissioning is the switch); none of them is implemented yet.",
+			"Section 18 of that target contract selects some public response field names (the response schema identifier, `submission_outcome`, `run_id` and the refusal body; the rest of the 202 answer stays open), recovery by resend with no recovery route,",
 		},
 		forbidden: []string{
 			"runtime enablement behavior remain open",
 			"remain open for later tranches",
+			"selects the public response field names",
 		},
 	},
 	{
@@ -233,9 +245,18 @@ var reliableSubmitWiringAlignment = []struct {
 			"Section 18 selects recovery by resending the same body and key; there is no query route.",
 			"section 18 adds `installation`, the installation identifier the producer declaration publishes (not implemented yet).",
 			"- how the claim and tombstone caps are set, and the default retention window;",
+			"- the rest of the 202 answer: the field that carries the response schema identifier, whether the unkeyed answer's `success`, `submitted`, `status` and `authority_handoff` stay, and the fields of the receipt;",
+			"section 18 selects the HTTP status codes, the error codes and some of the public JSON field names, and keeps the existing route.",
+			"The private foundation encodes its same-caller public disclosure as `open_for_later_transport_contract` and records no receipt, no accepted-reference availability, and no public-transport decision for that outcome; section 18 selects no public `run_id` for it (not implemented yet).",
+			"- no public reliable response field names implemented; section 18 selects some of them, and section 17 lists the rest as open;",
+			"- ES-to-Nomad uncertain-outcome reconciliation decision (made: section 18);",
+			"- retention and expiry decision (made: section 18);",
 		},
 		forbidden: []string{
 			"Recovery-by-key or query-route shape remains open",
+			"same-caller public disclosure remains",
+			"or error strings; section 18 selects them",
+			"response field names implemented; section 18 selects them;",
 		},
 	},
 	{
@@ -247,6 +268,68 @@ var reliableSubmitWiringAlignment = []struct {
 			"error vocabulary and recovery route remain open",
 		},
 	},
+}
+
+// reliableSubmitRetiredNames are product-facing candidate names that the
+// owner's 2026-12-10 decisions dropped. None may come back in the docs.
+var reliableSubmitRetiredNames = []string{
+	"reliable_submit_disabled",
+	"reliable_submit.enabled",
+	"submission_outcome_unknown",
+	"outcome_unknown",
+	"submission_ambiguous",
+	"submission_rejected",
+	"submit_key_foreign_installation",
+	"run_owner",
+	"trust-model:statement",
+}
+
+// reliableSubmitRetiredNameHits returns "path: name" for every retired name
+// found in the given documents.
+func reliableSubmitRetiredNameHits(docs map[string]string) []string {
+	var hits []string
+	for path, text := range docs {
+		for _, name := range reliableSubmitRetiredNames {
+			if strings.Contains(text, name) {
+				hits = append(hits, path+": "+name)
+			}
+		}
+	}
+	return hits
+}
+
+func reliableSubmitDocsTree(t *testing.T) map[string]string {
+	t.Helper()
+	docs := map[string]string{"PLANS.md": mustRead(t, "PLANS.md")}
+	err := filepath.WalkDir(".docs", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() && strings.HasSuffix(path, ".md") {
+			docs[filepath.ToSlash(path)] = mustRead(t, filepath.ToSlash(path))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk .docs: %v", err)
+	}
+	return docs
+}
+
+func TestReliableSubmitRetiredNamesStayOutOfDocs(t *testing.T) {
+	docs := reliableSubmitDocsTree(t)
+	if _, ok := docs[submitRecoveryDoc]; !ok || len(docs) < 10 {
+		t.Fatalf("docs tree holds %d documents and the submit recovery doc %v, want the whole tree", len(docs), ok)
+	}
+	for _, hit := range reliableSubmitRetiredNameHits(docs) {
+		t.Errorf("retired reliable-submit name in %s", hit)
+	}
+	for _, name := range reliableSubmitRetiredNames {
+		mutated := map[string]string{submitRecoveryDoc: docs[submitRecoveryDoc] + "\n" + name + "\n"}
+		if len(reliableSubmitRetiredNameHits(mutated)) == 0 {
+			t.Errorf("scanner misses retired name %q", name)
+		}
+	}
 }
 
 func reliableSubmitWiringSelection(t *testing.T) string {
@@ -371,6 +454,18 @@ func TestReliableSubmitWiringSelectionRejectsUnsafeMutants(t *testing.T) {
 		{"CapsSilentlySelected", "How the caps are set and the default retention window are still open (section 17).", "Caps are a release constant."},
 		{"HeaderSwap", "| Section 10 class | HTTP | `submission_outcome` | `code` | `run_id` |", "| Section 10 class | HTTP | `submission_outcome` | `run_id` | `code` |"},
 		{"CallerClaimDropped", "No caller outside this repository uses the submit route", "Callers outside this repository may use the submit route"},
+		{"SchemaOnlyReserved", "A 202 answer uses the response schema", "A 202 answer keeps the unkeyed `SubmitResult` body, and reserves the response schema"},
+		{"Rest202Selected", "The rest of the 202 body is still open (section 17).", "The rest of the 202 body keeps the unkeyed answer."},
+		{"UncommissionedDisabled", "an uncommissioned ES answers `reliable_submit_unavailable`", "an uncommissioned ES answers `reliable_submit_disabled`"},
+		{"InstallationCallerChosen", "the identifier the producer declaration publishes", "an identifier the caller chooses"},
+		{"KeyRunsAfterStoreLoss", "cannot run again after it", "may run again after it"},
+		{"ReconcilerEveryJob", "each of ES's own claims that holds a dispatch marker and no receipt", "every job in the operational namespace"},
+		{"StatusFromReconciler", "status, logs and results stay projected from Nomad", "status, logs and results are read from its records"},
+		{"NotSentNotDurable", "it records that durably and may dispatch again", "it may dispatch again"},
+		{"UnkeyedRefusedEarly", "Once keyed submit is commissioned and proven on the native target, ES refuses", "From this change on, ES refuses"},
+		{"ShapeListNarrowed", "(workload network access, mounts, `sync` mode, another runtime profile or image; handoff section 1)", "(workload network access or another image; handoff section 1)"},
+		{"TombstoneCapRunsUnclaimed", "new keys are refused with `reliable_submit_capacity_exhausted`", "new keys run without a stored claim"},
+		{"ReobserveOnlyAfterACL", "After a lost, failed or inconclusive registration answer", "After a Nomad 401 or 403 answer"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if strings.Count(selection, tc.from) != 1 {
@@ -398,6 +493,8 @@ func TestReliableSubmitWiringSelectionRejectsUnsafeMutants(t *testing.T) {
 		{"NewInstallationReusesKeys", "A new installation is a new store, and keys of the old one answer `submit_key_expired`.", "A new installation reuses the old store's keys."},
 		{"OwnershipUnowned", "Caller-scoped lifecycle access is the run-submitter rule, owned by its own change.", "Caller-scoped lifecycle access is not required."},
 		{"RetentionUnbounded", "Finite retained storage is the retention rule of section 18 there.", "Retained storage is unbounded."},
+		{"ACLAnswersUnknown", "and answers `rejected`; that registration", "and answers `unknown`; that registration"},
+		{"DefaultOffEnabledKey", "Default-off means uncommissioned:", "Default-off means `reliable_submit.enabled` is false:"},
 		{"NoNamesSelectedAnywhere", "section 18 of [submit and recovery](submit_idempotency_correlation_and_recovery.md) selects them for the keyed path", "nothing selects them"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

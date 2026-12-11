@@ -1584,8 +1584,10 @@ reject before admission is treated as successful, before effect-capable `run_id`
 assignment, before execution-package staging, before Nomad registration, and
 before fallback to current unkeyed submit.
 
-Section 18 of that target contract selects the public response field names,
-recovery by resend with no recovery route, the state-path configuration key,
+Section 18 of that target contract selects some public response field names
+(the response schema identifier, `submission_outcome`, `run_id` and the refusal
+body; the rest of the 202 answer stays open), recovery by resend with no
+recovery route, the state-path configuration key,
 TTL and tombstone handling, the HTTP status mapping, the public error codes and
 the Nomad reconciliation mechanism; none of them is implemented yet. The
 `run_id` generation strategy remains open. The private admission-local foundation selects request-family names,
