@@ -247,6 +247,7 @@ var reliableSubmitWiringAlignment = []struct {
 			"- how the claim and tombstone caps are set, and the default retention window;",
 			"- the rest of the 202 answer: the field that carries the response schema identifier, whether the unkeyed answer's `success`, `submitted`, `status` and `authority_handoff` stay, and the fields of the receipt;",
 			"section 18 selects the HTTP status codes, the error codes and some of the public JSON field names, and keeps the existing route.",
+			"Provably not accepted after assignment retains the assigned `RunRef` internally.",
 			"The private foundation encodes its same-caller public disclosure as `open_for_later_transport_contract` and records no receipt, no accepted-reference availability, and no public-transport decision for that outcome; section 18 selects no public `run_id` for it (not implemented yet).",
 			"- no public reliable response field names implemented; section 18 selects some of them, and section 17 lists the rest as open;",
 			"- ES-to-Nomad uncertain-outcome reconciliation decision (made: section 18);",
