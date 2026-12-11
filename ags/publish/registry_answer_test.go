@@ -374,3 +374,18 @@ func mustParseURL(t *testing.T, raw string) *url.URL {
 	}
 	return parsed
 }
+
+// Each text field of the artifact_registry_failure event is cut at exactly
+// maxLogFieldBytes (observability.md section 3): a field of that length is
+// logged whole, and one byte more is cut there.
+func TestTheLogFieldCutIsExact(t *testing.T) {
+	for _, extra := range []int{0, 1} {
+		buffer := captureLog(t)
+		value := strings.Repeat("e", maxLogFieldBytes+extra)
+		registryUnavailable(context.Background(), &registryRequestError{operation: "x", err: errors.New(value)})
+		events := registryFailureEvents(t, buffer)
+		if len(events) != 1 || events[0]["error"] != value[:maxLogFieldBytes] {
+			t.Fatalf("field of %d bytes: logged %v, want it whole up to %d bytes and cut there", len(value), events, maxLogFieldBytes)
+		}
+	}
+}

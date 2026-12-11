@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"unicode/utf8"
 )
 
@@ -122,8 +123,11 @@ func syncOne(file *os.File) error {
 // record does not depend on the storage whose sync failed. ARS fills the
 // record with runtimeRecordSize spaces when it starts, keeps it open, and
 // after a failed sync overwrites it in place with a marker padded to the same
-// size: that write needs no new directory entry, no new block and no
-// permission on the directory.
+// size: that write needs no new directory entry and no permission on the
+// directory, and on a memory file system no new block. The record must be a
+// regular file that ARS opens without following a symbolic link: a link, to
+// /dev/null for example, would take a failure without holding it for a later
+// start.
 const (
 	runtimeRecordName = "ars-sync-state"
 	runtimeRecordSize = 4096
@@ -249,6 +253,16 @@ func writeRuntimeRecord(record *os.File, path string, page []byte) error {
 	return nil
 }
 
+// statRuntimeRecord and readRuntimeRecordAt look at the runtime record at
+// startup; tests replace them to see a call that fails, which an open regular
+// file gives only on a failing device.
+var (
+	statRuntimeRecord   = (*os.File).Stat
+	readRuntimeRecordAt = func(record *os.File, data []byte) (int, error) {
+		return record.ReadAt(data, 0)
+	}
+)
+
 // writeMarkerFile is writeMarker; tests replace it to see what the runtime
 // record holds when the markers are written.
 var writeMarkerFile = writeMarker
@@ -332,7 +346,7 @@ func OpenSyncFailureRecords(runtimeDir string, storageDirs ...string) error {
 	}
 
 	recordPath := filepath.Join(filepath.Clean(runtimeDir), runtimeRecordName)
-	record, err := os.OpenFile(recordPath, os.O_RDWR|os.O_CREATE, 0o600)
+	record, err := os.OpenFile(recordPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return fmt.Errorf("ARS cannot open its runtime record %s (%v); give ARS's identity a directory there that only a reboot clears", recordPath, err)
 	}
@@ -342,8 +356,11 @@ func OpenSyncFailureRecords(runtimeDir string, storageDirs ...string) error {
 			_ = record.Close()
 		}
 	}()
+	if info, err := statRuntimeRecord(record); err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("ARS cannot use its runtime record %s (not a regular file); give ARS's identity a directory there that only a reboot clears", recordPath)
+	}
 	data := make([]byte, runtimeRecordSize+1)
-	n, err := record.ReadAt(data, 0)
+	n, err := readRuntimeRecordAt(record, data)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return fmt.Errorf("ARS cannot read its runtime record %s (%v); give ARS's identity a directory there that only a reboot clears", recordPath, err)
 	}

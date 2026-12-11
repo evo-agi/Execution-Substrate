@@ -397,6 +397,52 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 				}
 			},
 		},
+		// ARS opens its runtime record without following a symbolic link and
+		// uses only a regular file, so the check refuses any other entry
+		// there and leaves it as it was.
+		{
+			name: "runtime record that is a link to /dev/null refused", idMode: "real", wantEvents: checkRefusalEvents,
+			refusal: "ARS storage check failed: ARS cannot use its runtime record, which is a symbolic link or not a regular file: ",
+			arrange: func(t *testing.T, storage, index string) {
+				if err := os.Symlink("/dev/null", filepath.Join(testRuntimeDir(index), "ars-sync-state")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			refusalTailFor: testRuntimeRecordRefusalTail,
+			after: func(t *testing.T, storage, index string, before testIndexSnapshot) {
+				requireTestIndexUntouched(t, storage, index, before)
+				if got, err := os.Readlink(filepath.Join(testRuntimeDir(index), "ars-sync-state")); err != nil || got != "/dev/null" {
+					t.Fatalf("runtime record link now reads %q (%v), want it left pointing at /dev/null", got, err)
+				}
+			},
+		},
+		{
+			name: "runtime record that is a dangling link refused", idMode: "real", wantEvents: checkRefusalEvents,
+			refusal: "ARS storage check failed: ARS cannot use its runtime record, which is a symbolic link or not a regular file: ",
+			arrange: func(t *testing.T, storage, index string) {
+				if err := os.Symlink("ars-sync-state-elsewhere", filepath.Join(testRuntimeDir(index), "ars-sync-state")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			refusalTailFor: testRuntimeRecordRefusalTail,
+			after: func(t *testing.T, storage, index string, before testIndexSnapshot) {
+				requireTestIndexUntouched(t, storage, index, before)
+				if _, err := os.Lstat(filepath.Join(testRuntimeDir(index), "ars-sync-state-elsewhere")); !os.IsNotExist(err) {
+					t.Fatalf("the dangling link's target: %v, want it still missing", err)
+				}
+			},
+		},
+		{
+			name: "runtime record that is a directory refused", idMode: "real", wantEvents: checkRefusalEvents,
+			refusal: "ARS storage check failed: ARS cannot use its runtime record, which is a symbolic link or not a regular file: ",
+			arrange: func(t *testing.T, storage, index string) {
+				if err := os.Mkdir(filepath.Join(testRuntimeDir(index), "ars-sync-state"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			},
+			refusalTailFor: testRuntimeRecordRefusalTail,
+			after:          requireTestIndexUntouched,
+		},
 		{
 			name: "relative runtime directory refused", idMode: "real", wantEvents: hostRefusalEvents,
 			refusal:        "ARS storage check failed: storage.runtime_dir must be an absolute path",
@@ -2469,6 +2515,12 @@ func testARSMountArgs(indexDir, storage, config string, storageUnderIndexDir boo
 		args = append(args, "-v", storage+":"+storage+":rw")
 	}
 	return append(args, "-v", config+":"+config+":ro")
+}
+
+// testRuntimeRecordRefusalTail is the end of the storage check's refusal of a
+// runtime record that is a link or not a regular file.
+func testRuntimeRecordRefusalTail(storage, index string) string {
+	return filepath.Join(testRuntimeDir(index), "ars-sync-state") + ". ARS creates its runtime record as a regular file and never follows a link to it; remove this entry, and the check creates the record"
 }
 
 // testRuntimeDir is the ARS runtime directory of a fixture whose index is

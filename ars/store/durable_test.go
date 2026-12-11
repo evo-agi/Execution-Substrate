@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -947,13 +948,26 @@ func TestARSDoesNotStartWithoutItsRuntimeRecord(t *testing.T) {
 		"missing":        {missing, "ARS cannot open its runtime record " + filepath.Join(missing, runtimeRecordName) + " ("},
 		"not a file":     {unreadable, "ARS cannot "},
 	}
-	// A FIFO opens for reading and writing but cannot be read at an
-	// offset, so ARS refuses at the read.
+	// A FIFO opens for reading and writing, but it is not a regular file:
+	// a write into it holds nothing for a later start.
 	fifo := t.TempDir()
 	if err := syscall.Mkfifo(filepath.Join(fifo, runtimeRecordName), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cases["unreadable"] = struct{ dir, want string }{fifo, "ARS cannot read its runtime record " + filepath.Join(fifo, runtimeRecordName) + " ("}
+	cases["FIFO"] = struct{ dir, want string }{fifo, "ARS cannot use its runtime record " + filepath.Join(fifo, runtimeRecordName) + " (not a regular file)"}
+	// A device, which only root can make: a copy of /dev/null takes every
+	// write and holds none.
+	if os.Geteuid() == 0 {
+		var null syscall.Stat_t
+		if err := syscall.Stat("/dev/null", &null); err != nil {
+			t.Fatal(err)
+		}
+		device := t.TempDir()
+		if err := syscall.Mknod(filepath.Join(device, runtimeRecordName), syscall.S_IFCHR|0o600, int(null.Rdev)); err != nil {
+			t.Fatal(err)
+		}
+		cases["device"] = struct{ dir, want string }{device, "ARS cannot use its runtime record " + filepath.Join(device, runtimeRecordName) + " (not a regular file)"}
+	}
 	if os.Geteuid() != 0 {
 		readOnly := t.TempDir()
 		if err := os.Chmod(readOnly, 0o500); err != nil {
@@ -979,6 +993,96 @@ func TestARSDoesNotStartWithoutItsRuntimeRecord(t *testing.T) {
 		if runtimeRecord != nil || SyncFailure() != nil {
 			t.Fatalf("%s: a runtime record was kept or writes stopped", name)
 		}
+	}
+}
+
+// ARS does not start when its runtime record is a symbolic link, wherever it
+// points: written through a link to /dev/null the record would take a failure
+// without holding it, and a dangling link would make ARS create a file at
+// another path. ARS opens the record without following a link and leaves the
+// link and its target as they were.
+func TestARuntimeRecordThatIsALinkStopsStartup(t *testing.T) {
+	useBootID(t, bootA)
+	storageRoot := t.TempDir()
+	elsewhere := t.TempDir()
+	target := filepath.Join(elsewhere, "regular")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(elsewhere, "missing")
+	for name, linkTo := range map[string]string{
+		"link to /dev/null":      "/dev/null",
+		"link to a regular file": target,
+		"dangling link":          missing,
+	} {
+		clearSyncFailure(t)
+		runtimeDir := t.TempDir()
+		recordPath := filepath.Join(runtimeDir, runtimeRecordName)
+		if err := os.Symlink(linkTo, recordPath); err != nil {
+			t.Fatal(err)
+		}
+		err := OpenSyncFailureRecords(runtimeDir, storageRoot)
+		want := "ARS cannot open its runtime record " + recordPath + " ("
+		if err == nil || !strings.HasPrefix(err.Error(), want) || !strings.HasSuffix(err.Error(), "); give ARS's identity a directory there that only a reboot clears") {
+			t.Fatalf("%s: OpenSyncFailureRecords = %v, want it to start %q and end with the one next action", name, err, want)
+		}
+		if runtimeRecord != nil || SyncFailure() != nil {
+			t.Fatalf("%s: a runtime record was kept or writes stopped", name)
+		}
+		if got, err := os.Readlink(recordPath); err != nil || got != linkTo {
+			t.Fatalf("%s: the link now reads %q (%v), want it left pointing at %q", name, got, err, linkTo)
+		}
+	}
+	if data, err := os.ReadFile(target); err != nil || len(data) != 0 {
+		t.Fatalf("the link's target holds %q (%v), want it left empty", data, err)
+	}
+	if _, err := os.Lstat(missing); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the dangling link's target: %v, want it still missing", err)
+	}
+}
+
+// ARS does not start when it cannot look at its runtime record. An open
+// regular file fails a stat or a read only on a failing device, so the test
+// fails the call itself.
+func TestARSDoesNotStartWhenItCannotStatItsRuntimeRecord(t *testing.T) {
+	useBootID(t, bootA)
+	clearSyncFailure(t)
+	original := statRuntimeRecord
+	statRuntimeRecord = func(*os.File) (os.FileInfo, error) { return nil, errors.New("input/output error") }
+	t.Cleanup(func() { statRuntimeRecord = original })
+	runtimeDir := t.TempDir()
+	recordPath := filepath.Join(runtimeDir, runtimeRecordName)
+	err := OpenSyncFailureRecords(runtimeDir, t.TempDir())
+	want := "ARS cannot use its runtime record " + recordPath + " (not a regular file); give ARS's identity a directory there that only a reboot clears"
+	if err == nil || err.Error() != want {
+		t.Fatalf("OpenSyncFailureRecords = %v, want %q", err, want)
+	}
+	if runtimeRecord != nil || SyncFailure() != nil {
+		t.Fatal("a runtime record was kept or writes stopped")
+	}
+}
+
+func TestARSDoesNotStartWhenItCannotReadItsRuntimeRecord(t *testing.T) {
+	useBootID(t, bootA)
+	clearSyncFailure(t)
+	failure := errors.New("input/output error")
+	original := readRuntimeRecordAt
+	readRuntimeRecordAt = func(*os.File, []byte) (int, error) { return 0, failure }
+	t.Cleanup(func() { readRuntimeRecordAt = original })
+	runtimeDir := t.TempDir()
+	recordPath := filepath.Join(runtimeDir, runtimeRecordName)
+	err := OpenSyncFailureRecords(runtimeDir, t.TempDir())
+	want := "ARS cannot read its runtime record " + recordPath + " (input/output error); give ARS's identity a directory there that only a reboot clears"
+	if err == nil || err.Error() != want {
+		t.Fatalf("OpenSyncFailureRecords = %v, want %q", err, want)
+	}
+	if runtimeRecord != nil || SyncFailure() != nil {
+		t.Fatal("a runtime record was kept or writes stopped")
+	}
+	// The end of the record is not a failure: an empty record is clean.
+	readRuntimeRecordAt = func(*os.File, []byte) (int, error) { return 0, io.EOF }
+	if err := OpenSyncFailureRecords(runtimeDir, t.TempDir()); err != nil {
+		t.Fatalf("OpenSyncFailureRecords at the end of an empty record = %v, want a clean start", err)
 	}
 }
 

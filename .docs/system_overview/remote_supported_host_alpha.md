@@ -5744,6 +5744,11 @@ The active repo-derived ARS service inputs for that ARS step remain:
 - systemd drop-in dir `/etc/systemd/system/ars.service.d`
 - systemd drop-in path `/etc/systemd/system/ars.service.d/10-account.conf`
 
+An ARS built from the current tree also needs `storage.runtime_dir`, which
+this step neither sets nor gives a directory for; the box's ARS upgrade adds
+it, in its own drop-in, as `.docs/system_overview/configuration.md` describes
+at the end of its list of this step's inputs.
+
 `Current invariant`: after the first run the ars account owns its state tree,
 so a rerun must not follow names in it (whole-trunk red-team RT-1,
 2026-11-24). The state step opens every directory and file without following

@@ -207,10 +207,12 @@ control_plane_operator_user() {
 #      follow one. It removes the files it created in batches, the files of
 #      every 256 walked directories and the rest when the walk is done, and
 #      refuses the first directory where one could not be removed;
-#   4. changes into every directory on the way to the runtime directory and
-#      opens ARS's runtime record there for reading and writing, creating it
-#      empty when it is missing, as ARS does at startup (an empty record holds
-#      no failed sync);
+#   4. changes into every directory on the way to the runtime directory,
+#      refuses a runtime record there that is a symbolic link or not a
+#      regular file (ARS opens it without following a link and uses only a
+#      regular file), and opens the record for reading and writing, creating
+#      it empty when it is missing, as ARS does at startup (an empty record
+#      holds no failed sync);
 #   5. last, only when everything above passed, writes the index the way ARS
 #      does: a new 0600 file with the index's current content, renamed over
 #      it. The index then belongs to ARS's identity, as after ARS's first write.
@@ -493,6 +495,9 @@ exec 3>&-
 rm -f -- "$list"
 list=
 reach "$runtime" runtime "ARS cannot search this directory on its way to storage.runtime_dir"
+if [ -L "$runtime/ars-sync-state" ] || { [ -e "$runtime/ars-sync-state" ] && [ ! -f "$runtime/ars-sync-state" ]; }; then
+  refuse "runtime record" "$runtime/ars-sync-state" "ARS cannot use its runtime record, which is a symbolic link or not a regular file"
+fi
 true 2>/dev/null 4<> "$runtime/ars-sync-state" || refuse runtime "$runtime/ars-sync-state" "ARS cannot open its runtime record for reading and writing"
 current_tmp=$(mktemp -p "$dir" .artifact-index-check.XXXXXX 2>/dev/null) || {
   current_tmp=
@@ -560,6 +565,11 @@ if result.returncode == 42 and record.startswith("REFUSE\t"):
             refuse(
                 message, path + ". ARS creates only directories and regular files there; replace a link with"
                 " what it points to, or move the entry out of storage.root_dir"
+            )
+        if kind == "runtime record":
+            refuse(
+                message, path + ". ARS creates its runtime record as a regular file and never follows a link to it;"
+                " remove this entry, and the check creates the record"
             )
         message += f" as {IDENTITY}"
         if kind == "storage":

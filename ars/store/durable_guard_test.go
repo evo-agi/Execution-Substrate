@@ -92,7 +92,9 @@ func durableWriteViolations(t *testing.T, rel string, src []byte) []string {
 		if osNames[ident.Name] && osFileWriters[selector.Sel.Name] && rel != durableWriteFile {
 			violations = append(violations, rel+": uses os."+selector.Sel.Name)
 		}
-		if importPath, ok := rawNames[ident.Name]; ok && !strings.HasPrefix(selector.Sel.Name, "SIG") {
+		// durable.go may name syscall.O_NOFOLLOW, which opens the runtime
+		// record without following a link; nothing else of syscall.
+		if importPath, ok := rawNames[ident.Name]; ok && !strings.HasPrefix(selector.Sel.Name, "SIG") && !(rel == durableWriteFile && importPath == "syscall" && selector.Sel.Name == "O_NOFOLLOW") {
 			violations = append(violations, rel+": uses "+importPath+"."+selector.Sel.Name)
 		}
 		return true
@@ -203,8 +205,19 @@ func TestDurableWriteGuardRefusesTheWaysAroundIt(t *testing.T) {
 			t.Errorf("%s: the guard refused %q: %v", name, src, got)
 		}
 	}
-	allowed := "package store\nimport \"os\"\nfunc f() { _ = os.Rename(\"x\", \"y\") }\n"
+	allowed := "package store\nimport (\n\"os\"\n\"syscall\"\n)\nfunc f() { _ = os.Rename(\"x\", \"y\"); _, _ = os.OpenFile(\"x\", os.O_RDWR|syscall.O_NOFOLLOW, 0o600) }\n"
 	if got := durableWriteViolations(t, durableWriteFile, []byte(allowed)); len(got) != 0 {
-		t.Errorf("the guard refused os.Rename in %s: %v", durableWriteFile, got)
+		t.Errorf("the guard refused os.Rename or syscall.O_NOFOLLOW in %s: %v", durableWriteFile, got)
+	}
+	// The one syscall name durable.go may use is that name, from syscall,
+	// in durable.go.
+	for name, c := range map[string]struct{ file, src string }{
+		"O_NOFOLLOW elsewhere": {"ars/store/elsewhere.go", "package p\nimport \"syscall\"\nvar flag = syscall.O_NOFOLLOW\n"},
+		"another syscall name": {durableWriteFile, "package store\nimport \"syscall\"\nfunc f() { _ = syscall.Rename(\"x\", \"y\") }\n"},
+		"O_NOFOLLOW from unix": {durableWriteFile, "package store\nimport \"golang.org/x/sys/unix\"\nvar flag = unix.O_NOFOLLOW\n"},
+	} {
+		if got := durableWriteViolations(t, c.file, []byte(c.src)); len(got) != 1 {
+			t.Errorf("%s: the guard found %v in %s, want exactly one refusal", name, got, c.file)
+		}
 	}
 }
