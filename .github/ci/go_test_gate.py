@@ -5,6 +5,8 @@ Usage, from the module root:
 
     python3 -I -B .github/ci/go_test_gate.py gate LIST [PACKAGES]
     python3 -I -B .github/ci/go_test_gate.py still-failing LIST [PACKAGES]
+    python3 -I -B .github/ci/go_test_gate.py shard LIST PACKAGES SHARDS NAME RECORDS
+    python3 -I -B .github/ci/go_test_gate.py combine LIST PACKAGES SHARDS RECORDS
 
 LIST is a text file naming the tests that cannot pass on a CI runner for host
 reasons. It has two kinds of lines. An entry names a test that fails on the
@@ -157,9 +159,80 @@ The observed run
     its own writes into the same record, and the gate then fails. Nothing
     here is a defence against a test that forges the record or that output.
 
+Units
+    The work of the two modes falls into units that do not depend on each
+    other. The plan for a list and PACKAGES holds them in this order:
+
+      gate:P                      for each package P with entries, in the
+                                  order of the list: its run with its
+                                  entries skipped, and the checks of it;
+      observed:P                  for each such package that has an entry
+                                  for a subtest: its observed run, and the
+                                  checks of it;
+      others                      when some packages have no entry: the go
+                                  test of all of them, and the checks of
+                                  each;
+      still-failing-in-package:P  for each package with entries: the runs of
+                                  that whole package, and the judgement of
+                                  every entry in them;
+      still-failing-alone:P       for each package with entries: the go test
+                                  of each of its entries on its own, and the
+                                  judgement of it.
+
+    The mode gate runs the first three kinds, still-failing the other two,
+    one unit after another. There a unit can depend on the one before it:
+    gate makes no observed run of a package whose run failed, and
+    still-failing makes no go test of an entry when no test of its package
+    started. The mode shard runs every unit on its own.
+
+shard
+    Runs, on this host, the units that the file SHARDS gives to the shard
+    NAME, and writes what came of them into the file NAME.json in the
+    directory RECORDS, which it makes when it does not exist: the record.
+    It checks the list first, as both modes do. The units are those of the
+    plan for LIST and PACKAGES. A workflow runs every shard of SHARDS in a
+    job of its own, side by side, and then combine. Exits 0 only if every
+    unit of the shard passed. Writes the record also when a unit failed,
+    but not when it stops early: with status 2, or with status 1 because a
+    git or go command that it depends on failed, such as go list.
+
+    SHARDS has one line for each shard: its name, one space, and its units,
+    separated by single spaces. A name holds only lower-case letters,
+    digits and "-", and does not start with "-". Exactly one line has the
+    unit "*" as its only unit: its shard runs every unit of the plan that no
+    other line names, so a package that gains entries is never left without
+    a shard. No unit may appear twice, and a unit that the plan does not
+    have is refused, so the file has to change when the plan loses a unit.
+    Empty lines and lines that start with "#" are ignored.
+
+    The record holds the tree of HEAD (git rev-parse HEAD^{tree}), the
+    SHA-256 of LIST and of SHARDS, PACKAGES, the name of the shard, every
+    unit of the plan in order, and for each unit that the shard ran whether
+    it passed and how many seconds it took.
+
+combine
+    Checks that the shards together ran every unit of the plan exactly once
+    and that every unit and every job before it passed. It reads the
+    records in RECORDS and the environment variable GO_TEST_GATE_JOBS,
+    which the workflow sets to what it says of the jobs that this job
+    depends on (toJSON(needs)). It fails when that variable is missing or
+    names a job that did not end with success; when a file in RECORDS is
+    not a record, or not the record that its name says; when SHARDS has a
+    shard that has no record, or a record names a shard that SHARDS does
+    not have; when a record was made for another tree than HEAD, another
+    LIST, SHARDS or PACKAGES, or another plan than the other records; when
+    a shard ran other units than SHARDS gives it; when a unit of the plan
+    ran in no shard or in more than one; and when a unit failed. It runs
+    no go command and no test. The plan is the one that every shard worked
+    out on its own host, which have to agree.
+
+    A job that a workflow skips counts as passed for a required check. So
+    the job that runs combine has to run whatever happened to the jobs
+    before it, and it is the one that a branch rule requires.
+
 Exit status: 0 on success, 1 when a Go command or a check of a run fails, 2
-when the list or the command line is wrong. No test has run when the status
-is 2.
+when the list, SHARDS or the command line is wrong. No test has run when
+the status is 2.
 """
 
 import hashlib
@@ -171,6 +244,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 # One entry: a package import path, one space, a test path. Every part of the
 # test path is letters, digits and underscores (a part after the first may
@@ -187,7 +261,7 @@ ENTRY = re.compile(
 SELF_SKIP = "skips-itself"
 SKIP_LINE = re.compile(re.escape(SELF_SKIP) + " " + ENTRY.pattern)
 
-MODES = ("gate", "still-failing")
+MODES = ("gate", "still-failing", "shard", "combine")
 
 # PACKAGES: "./..." or "./" and directory names joined by "/", optionally
 # with "/..." at the end. See "PACKAGES" above.
@@ -198,7 +272,9 @@ PACKAGES = re.compile(
 )
 
 USAGE = (
-    "usage: go_test_gate.py gate|still-failing LIST [PACKAGES], where PACKAGES is a "
+    "usage: go_test_gate.py gate|still-failing LIST [PACKAGES], "
+    "go_test_gate.py shard LIST PACKAGES SHARDS NAME RECORDS or "
+    "go_test_gate.py combine LIST PACKAGES SHARDS RECORDS, where PACKAGES is a "
     "package pattern relative to the module root, such as ./scripts/..."
 )
 
@@ -818,80 +894,37 @@ def gate(entries, skips, list_path, pattern):
     grouped = by_package(entries)
     declared = by_package(skips)
     listings = check_list(grouped, declared, packages, pattern)
+    others = packages_without_entries(packages, grouped)
 
     scratch = None
     if any("/" in path for _, path in entries):
         scratch = tempfile.mkdtemp(prefix="go-test-gate-")
     try:
-        return gated_runs(
-            packages, grouped, declared, listings, scratch, list_path, len(entries), len(skips)
-        )
+        overlay = None
+        if scratch is not None:
+            overlay = recording_overlay(scratch)
+        failed = []
+        for package, paths in grouped.items():
+            listed = listings[package]
+            if listed is None:
+                # The run of this package below reports the reason.
+                failed.append("go test -list for " + package)
+            problems = gated_package(package, paths, declared, listed, list_path)
+            if not problems and listed is not None and has_subtest(paths):
+                problems = observed_run(
+                    package,
+                    paths,
+                    declared.get(package, []),
+                    listed,
+                    overlay,
+                    os.path.join(scratch, "skipped-names.txt"),
+                    list_path,
+                )
+            failed.extend(problems)
+        failed.extend(packages_without_entries_run(others, declared, listings, list_path))
     finally:
         if scratch is not None:
             shutil.rmtree(scratch, ignore_errors=True)
-
-
-def gated_runs(packages, grouped, declared, listings, scratch, list_path, count, skipping):
-    """Run every package as "gate" describes. scratch is a directory of the
-    gate's own, given when the list has an entry for a subtest."""
-    overlay = None
-    if scratch is not None:
-        overlay = recording_overlay(scratch)
-
-    failed = []
-    for package, paths in grouped.items():
-        listed = listings[package]
-        if listed is None:
-            # The run of this package below reports the reason.
-            failed.append("go test -list for " + package)
-        status, runs = go_test_json(
-            ["-count=1", "-skip", exact_paths(paths), package]
-        )
-        if status != 0:
-            failed.append(package)
-            continue
-        if listed is None:
-            continue
-        skips = declared.get(package, [])
-        problems = check_gated_run(
-            package, paths, skips, listed, one(runs, package), list_path
-        )
-        if not problems and any("/" in path for path in paths):
-            problems = observed_run(
-                package,
-                paths,
-                skips,
-                listed,
-                overlay,
-                os.path.join(scratch, "skipped-names.txt"),
-                list_path,
-            )
-        failed.extend(problems)
-
-    others = [package for package in packages if package not in grouped]
-    if len(others) + len(grouped) != len(packages):
-        raise GoError("the packages with and without entries do not add up")
-    for package in others:
-        # The packages with a line were listed when the list was checked.
-        if package not in listings:
-            listings[package] = top_level_tests(package)
-        if listings[package] is None:
-            # The run below reports the reason.
-            failed.append("go test -list for " + package)
-    if others:
-        status, runs = go_test_json(["-count=1"] + others)
-        if status != 0:
-            failed.append("the packages without entries")
-        for package in others:
-            result = one(runs, package)
-            if result.ended == "fail" or listings[package] is None:
-                # go test has said so above, and the status is not 0.
-                continue
-            failed.extend(
-                check_gated_run(
-                    package, [], declared.get(package, []), listings[package], result, list_path
-                )
-            )
 
     if failed:
         emit("::error::test gate failed: " + "; ".join(failed))
@@ -899,9 +932,66 @@ def gated_runs(packages, grouped, declared, listings, scratch, list_path, count,
     emit(
         "test gate passed: %d packages, %d of them with skipped entries (%d entries); "
         "%d tests skipped themselves, all of them listed"
-        % (len(packages), len(grouped), count, skipping)
+        % (len(packages), len(grouped), len(entries), len(skips))
     )
     return 0
+
+
+def has_subtest(paths):
+    """Report whether one of the entries of a package is for a subtest."""
+    return any("/" in path for path in paths)
+
+
+def packages_without_entries(packages, grouped):
+    """Return the packages that have no entry, in the order of go list."""
+    others = [package for package in packages if package not in grouped]
+    if len(others) + len(grouped) != len(packages):
+        raise GoError("the packages with and without entries do not add up")
+    return others
+
+
+def gated_package(package, paths, declared, listed, list_path):
+    """Run one package with its entries skipped, as "gate" describes, and
+    check the run. listed is what check_list found for the package. Returns
+    the problems found. The observed run is not part of this."""
+    status, runs = go_test_json(["-count=1", "-skip", exact_paths(paths), package])
+    if status != 0:
+        return [package]
+    if listed is None:
+        return []
+    return check_gated_run(
+        package, paths, declared.get(package, []), listed, one(runs, package), list_path
+    )
+
+
+def packages_without_entries_run(others, declared, listings, list_path):
+    """Run every package without entries in one go test and check each.
+    listings holds what check_list found and gains the others. Returns the
+    problems found."""
+    failed = []
+    for package in others:
+        # The packages with a line were listed when the list was checked.
+        if package not in listings:
+            listings[package] = top_level_tests(package)
+        if listings[package] is None:
+            # The run below reports the reason.
+            failed.append("go test -list for " + package)
+    if not others:
+        return failed
+    status, runs = go_test_json(["-count=1"] + others)
+    if status != 0:
+        failed.append("the packages without entries")
+    for package in others:
+        result = one(runs, package)
+        if result.ended == "fail" or listings[package] is None:
+            # go test has said so above, and the status is not 0.
+            continue
+        failed.extend(
+            check_gated_run(
+                package, [], declared.get(package, []), listings[package], result, list_path
+            )
+        )
+    return failed
 
 
 def also_covered(path, started):
@@ -1037,68 +1127,87 @@ def in_the_run_of_its_package(package, paths):
         left = [path for path, _ in later]
 
 
-def still_failing(entries, skips, list_path, pattern):
-    packages = module_packages(pattern)
-    grouped = by_package(entries)
-    listings = check_list(grouped, by_package(skips), packages, pattern)
+class Findings:
+    """What the go tests of still-failing found, collected for its report."""
 
-    stale = []
-    together = []
-    cut_short = []
-    wide = []
-    failed = []
-    for package, paths in grouped.items():
-        if listings[package] is None:
-            # The runs of this package below report the reason.
-            failed.append("go test -list for " + package)
-        # Alone, a listed test could fail only for want of what another test
-        # of its package leaves behind.
-        judgement = in_the_run_of_its_package(package, paths)
-        if judgement is None:
-            failed.append("no test of %s started" % package)
-            continue
-        not_failing, no_verdict = judgement
-        together.extend((package, path, reason) for path, reason in not_failing)
-        if no_verdict is not None:
-            cut_short.append((package, no_verdict))
-        for path in paths:
-            # One go test for each entry: another listed test in the same
-            # process could change what this one does.
-            emit("::group::Expected failure of the listed %s %s" % (package, path))
-            _, runs = go_test_json(["-count=1", "-run", exact_paths([path]), package])
-            emit("::endgroup::")
-            alone = one(runs, package)
-            verdicts, started = alone.verdicts, alone.started
-            if not started:
-                # For example a build failure. The output above has the
-                # reason, and the other entries of the package would meet it too.
-                failed.append("no listed test of %s started" % package)
-                break
-            found = judged(path, alone)
-            if found == "fail":
-                emit(
-                    "still fails: %s %s%s"
-                    % (package, path, subtests_note(path, verdicts, started))
-                )
-            else:
-                stale.append((package, path, NOT_FAILING[found]))
-            others = also_covered(path, started)
-            if others:
-                wide.append((package, path, others))
+    def __init__(self):
+        # (package, entry, how it ended) for entries that passed, skipped
+        # themselves or did not run in a go test of their own.
+        self.stale = []
+        # The same for entries that did not fail in the run of their package.
+        self.together = []
+        # (package, entries left without a verdict) for each run of a whole
+        # package that stopped with no listed test to account for it.
+        self.cut_short = []
+        # (package, entry, other tests) for each entry for a subtest whose
+        # go test also started other tests under its path.
+        self.wide = []
+        # Go commands that failed.
+        self.failed = []
 
-    for package, path, reason in stale:
+
+def still_failing_in_package(package, paths, findings):
+    """Judge every entry of a package in the runs of that whole package.
+
+    Adds what it finds to findings. Returns False when no test of the
+    package started.
+    """
+    judgement = in_the_run_of_its_package(package, paths)
+    if judgement is None:
+        findings.failed.append("no test of %s started" % package)
+        return False
+    not_failing, no_verdict = judgement
+    findings.together.extend((package, path, reason) for path, reason in not_failing)
+    if no_verdict is not None:
+        findings.cut_short.append((package, no_verdict))
+    return True
+
+
+def still_failing_alone(package, paths, findings):
+    """Judge every entry of a package in a go test of its own. Adds what it
+    finds to findings."""
+    for path in paths:
+        # One go test for each entry: another listed test in the same
+        # process could change what this one does.
+        emit("::group::Expected failure of the listed %s %s" % (package, path))
+        _, runs = go_test_json(["-count=1", "-run", exact_paths([path]), package])
+        emit("::endgroup::")
+        alone = one(runs, package)
+        verdicts, started = alone.verdicts, alone.started
+        if not started:
+            # For example a build failure. The output above has the
+            # reason, and the other entries of the package would meet it too.
+            findings.failed.append("no listed test of %s started" % package)
+            break
+        found = judged(path, alone)
+        if found == "fail":
+            emit(
+                "still fails: %s %s%s"
+                % (package, path, subtests_note(path, verdicts, started))
+            )
+        else:
+            findings.stale.append((package, path, NOT_FAILING[found]))
+        others = also_covered(path, started)
+        if others:
+            findings.wide.append((package, path, others))
+
+
+def report_findings(findings, list_path):
+    """Write an error line for everything in findings. Returns 1 when there
+    is something, else 0."""
+    for package, path, reason in findings.stale:
         emit(
             "::error::listed test no longer fails on this host (%s): %s %s. "
             "Delete its line from %s, or correct the line."
             % (reason, package, path, list_path)
         )
-    for package, path, reason in together:
+    for package, path, reason in findings.together:
         emit(
             "::error::listed test does not fail in the run of its package (%s): %s %s. "
             "The gate skips a test that would not fail there. Delete its line from "
             "%s, or correct the line." % (reason, package, path, list_path)
         )
-    for package, no_verdict in cut_short:
+    for package, no_verdict in findings.cut_short:
         emit(
             "::error::the run of %s stopped before its end, and no listed test "
             "accounts for it: none reported a failure as the test binary stopped. A "
@@ -1111,7 +1220,7 @@ def still_failing(entries, skips, list_path, pattern):
                 ", ".join("%s (%s)" % entry for entry in no_verdict) or "none",
             )
         )
-    for package, path, others in wide:
+    for package, path, others in findings.wide:
         emit(
             "::error::listed subtest is not the only test under its path: %s %s also "
             "covers %s. The gate skips them with it. An entry for a subtest must be "
@@ -1119,9 +1228,35 @@ def still_failing(entries, skips, list_path, pattern):
             "subtest, or list the whole test %s."
             % (package, path, ", ".join(others), list_path, path.split("/")[0])
         )
-    if failed:
-        emit("::error::listed tests check failed: " + "; ".join(failed))
-    if stale or together or cut_short or wide or failed:
+    if findings.failed:
+        emit("::error::listed tests check failed: " + "; ".join(findings.failed))
+    if (
+        findings.stale
+        or findings.together
+        or findings.cut_short
+        or findings.wide
+        or findings.failed
+    ):
+        return 1
+    return 0
+
+
+def still_failing(entries, skips, list_path, pattern):
+    packages = module_packages(pattern)
+    grouped = by_package(entries)
+    listings = check_list(grouped, by_package(skips), packages, pattern)
+
+    findings = Findings()
+    for package, paths in grouped.items():
+        if listings[package] is None:
+            # The runs of this package below report the reason.
+            findings.failed.append("go test -list for " + package)
+        # Alone, a listed test could fail only for want of what another test
+        # of its package leaves behind.
+        if still_failing_in_package(package, paths, findings):
+            still_failing_alone(package, paths, findings)
+
+    if report_findings(findings, list_path):
         return 1
     emit(
         "all %d listed tests still fail on this host, each in a run of its own "
@@ -1130,14 +1265,380 @@ def still_failing(entries, skips, list_path, pattern):
     return 0
 
 
+# The kinds of unit, in the order in which a plan holds them. See "Units".
+GATE_UNIT = "gate"
+OBSERVED_UNIT = "observed"
+OTHERS_UNIT = "others"
+IN_PACKAGE_UNIT = "still-failing-in-package"
+ALONE_UNIT = "still-failing-alone"
+# The one unit of SHARDS that stands for every unit that no other line names.
+REST = "*"
+# A shard name in SHARDS: lower-case letters, digits and "-", so that it can
+# be a file name and a value of a workflow matrix as it is.
+SHARD_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
+# The key of a record that says what kind of file it is.
+RECORD_KIND = "go_test_gate shard record"
+# The environment variable that holds, for combine, what the workflow says
+# of the jobs before it.
+JOBS = "GO_TEST_GATE_JOBS"
+
+
+def unit_plan(grouped, others):
+    """Return every unit of both modes, in the order "Units" gives."""
+    plan = []
+    for package, paths in grouped.items():
+        plan.append(GATE_UNIT + ":" + package)
+        if has_subtest(paths):
+            plan.append(OBSERVED_UNIT + ":" + package)
+    if others:
+        plan.append(OTHERS_UNIT)
+    for package in grouped:
+        plan.append(IN_PACKAGE_UNIT + ":" + package)
+    for package in grouped:
+        plan.append(ALONE_UNIT + ":" + package)
+    return plan
+
+
+def read_shards(path):
+    """Return the lines of SHARDS as (name, units) pairs, in file order.
+
+    Raises ListError on a line that is not as "shard" describes, a name
+    used twice, a unit named twice, and unless exactly one line names "*".
+    Whether each unit is one of the plan is checked against the plan.
+    """
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read()
+    except OSError as error:
+        raise ListError("cannot read %s: %s" % (path, error.strerror))
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ListError("%s is not valid UTF-8" % path)
+    shards = []
+    named = set()
+    for number, line in enumerate(text.split("\n"), start=1):
+        if line == "" or line.startswith("#"):
+            continue
+        parts = line.split(" ")
+        if len(parts) < 2 or "" in parts or SHARD_NAME.fullmatch(parts[0]) is None:
+            raise ListError(
+                "%s line %d is not '<shard name> <unit> [<unit>...]', with a shard "
+                "name of lower-case letters, digits and '-': %r" % (path, number, line)
+            )
+        name, units = parts[0], parts[1:]
+        if any(name == other for other, _ in shards):
+            raise ListError("%s line %d repeats the shard %s" % (path, number, name))
+        if REST in units and units != [REST]:
+            raise ListError(
+                "%s line %d: '%s' stands for every unit that no other line names "
+                "and must be the only unit of its line" % (path, number, REST)
+            )
+        for unit in units:
+            if unit in named:
+                raise ListError("%s line %d names the unit %s again" % (path, number, unit))
+            named.add(unit)
+        shards.append((name, units))
+    if [name for name, units in shards if units == [REST]] == []:
+        raise ListError("%s has no line whose unit is '%s'" % (path, REST))
+    return shards
+
+
+def assign(shards, plan, path):
+    """Return, for each shard of SHARDS, the units of the plan that it runs,
+    in plan order. Raises ListError on a unit that the plan does not have."""
+    claimed = {}
+    for name, units in shards:
+        for unit in units:
+            if unit == REST:
+                continue
+            if unit not in plan:
+                raise ListError(
+                    "%s gives the shard %s the unit %s, which the plan for the list "
+                    "does not have; the plan is: %s"
+                    % (path, name, unit, ", ".join(plan) or "empty")
+                )
+            claimed[unit] = name
+    rest = [name for name, units in shards if units == [REST]][0]
+    assigned = {name: [] for name, _ in shards}
+    for unit in plan:
+        assigned[claimed.get(unit, rest)].append(unit)
+    return assigned
+
+
+def head_tree():
+    """Return the tree of HEAD of the git repository in the current directory."""
+    status, output = capture(["git", "rev-parse", "--verify", "HEAD^{tree}"])
+    tree = output.strip()
+    if status != 0 or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tree) is None:
+        raise GoError("git rev-parse --verify HEAD^{tree} failed")
+    return tree
+
+
+def file_sha256(path):
+    """Return the SHA-256 of a file that has already been read."""
+    with open(path, "rb") as handle:
+        return hashlib.sha256(handle.read()).hexdigest()
+
+
+def shard(list_path, pattern, shards_path, name, records):
+    entries, skips = read_entries(list_path)
+    shards = read_shards(shards_path)
+    if SHARD_NAME.fullmatch(name) is None or name not in [other for other, _ in shards]:
+        raise ListError("%s has no shard %r" % (shards_path, name))
+    tree = head_tree()
+    packages = module_packages(pattern)
+    grouped = by_package(entries)
+    declared = by_package(skips)
+    listings = check_list(grouped, declared, packages, pattern)
+    others = packages_without_entries(packages, grouped)
+    plan = unit_plan(grouped, others)
+    mine = assign(shards, plan, shards_path)[name]
+    emit("shard %s runs %d of the %d units of the plan: %s"
+         % (name, len(mine), len(plan), ", ".join(mine) or "none"))
+
+    ran = {}
+    scratch = None
+    overlay = None
+    try:
+        for unit in mine:
+            kind, _, package = unit.partition(":")
+            emit("::group::Unit %s" % unit)
+            emit("::endgroup::")
+            began = time.monotonic()
+            problems = []
+            findings = None
+            paths = grouped.get(package, [])
+            listed = listings.get(package)
+            if kind != OTHERS_UNIT and listed is None:
+                # The go tests below report the reason.
+                problems.append("go test -list for " + package)
+            if kind == GATE_UNIT:
+                problems.extend(gated_package(package, paths, declared, listed, list_path))
+            elif kind == OBSERVED_UNIT:
+                if listed is not None:
+                    if scratch is None:
+                        scratch = tempfile.mkdtemp(prefix="go-test-gate-")
+                        overlay = recording_overlay(scratch)
+                    problems.extend(
+                        observed_run(
+                            package,
+                            paths,
+                            declared.get(package, []),
+                            listed,
+                            overlay,
+                            os.path.join(scratch, "skipped-names.txt"),
+                            list_path,
+                        )
+                    )
+            elif kind == OTHERS_UNIT:
+                problems.extend(
+                    packages_without_entries_run(others, declared, listings, list_path)
+                )
+            elif kind == IN_PACKAGE_UNIT:
+                findings = Findings()
+                still_failing_in_package(package, paths, findings)
+            else:
+                findings = Findings()
+                still_failing_alone(package, paths, findings)
+            if findings is not None:
+                findings.failed[:0] = problems
+                problems = []
+                if report_findings(findings, list_path):
+                    problems.append("see the errors above")
+            elif problems:
+                emit("::error::unit %s failed: %s" % (unit, "; ".join(problems)))
+            seconds = round(time.monotonic() - began, 1)
+            ran[unit] = {"passed": not problems, "seconds": seconds}
+            emit("unit %s %s in %.1f s" % (unit, "failed" if problems else "passed", seconds))
+    finally:
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+    record = {
+        "kind": RECORD_KIND,
+        "shard": name,
+        "tree": tree,
+        "list_sha256": file_sha256(list_path),
+        "shards_sha256": file_sha256(shards_path),
+        "packages": pattern,
+        "plan": plan,
+        "ran": ran,
+    }
+    os.makedirs(records, exist_ok=True)
+    with open(os.path.join(records, name + ".json"), "w") as handle:
+        json.dump(record, handle, indent=1, sort_keys=True)
+    failed = [unit for unit in mine if not ran[unit]["passed"]]
+    if failed:
+        emit("::error::shard %s failed: units %s" % (name, ", ".join(failed)))
+        return 1
+    emit("shard %s passed: %d units" % (name, len(mine)))
+    return 0
+
+
+def read_record(path):
+    """Return the record in the file, or None when it is not one."""
+    try:
+        with open(path, "rb") as handle:
+            record = json.loads(handle.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    shape = {
+        "kind": str,
+        "shard": str,
+        "tree": str,
+        "list_sha256": str,
+        "shards_sha256": str,
+        "packages": str,
+        "plan": list,
+        "ran": dict,
+    }
+    if not isinstance(record, dict) or sorted(record) != sorted(shape):
+        return None
+    if any(not isinstance(record[key], kind) for key, kind in shape.items()):
+        return None
+    if record["kind"] != RECORD_KIND or not all(isinstance(unit, str) for unit in record["plan"]):
+        return None
+    for unit, outcome in record["ran"].items():
+        if (
+            not isinstance(outcome, dict)
+            or sorted(outcome) != ["passed", "seconds"]
+            or not isinstance(outcome["passed"], bool)
+            or isinstance(outcome["seconds"], bool)
+            or not isinstance(outcome["seconds"], (int, float))
+        ):
+            return None
+    return record
+
+
+def combine(list_path, pattern, shards_path, records):
+    read_entries(list_path)
+    shards = read_shards(shards_path)
+    if not os.path.isdir(records):
+        raise ListError("the directory of the records does not exist: %s" % records)
+    names = [name for name, _ in shards]
+    problems = []
+
+    raw = os.environ.get(JOBS)
+    try:
+        jobs = json.loads(raw) if raw is not None else None
+    except ValueError:
+        jobs = None
+    if not isinstance(jobs, dict) or not jobs:
+        problems.append(
+            "%s does not hold what the workflow says of the jobs before this one" % JOBS
+        )
+    else:
+        for job in sorted(jobs):
+            result = jobs[job].get("result") if isinstance(jobs[job], dict) else None
+            if result != "success":
+                problems.append("the job %s ended with %s, not success" % (job, result))
+
+    tree = head_tree()
+    expected = {
+        "tree": tree,
+        "list_sha256": file_sha256(list_path),
+        "shards_sha256": file_sha256(shards_path),
+        "packages": pattern,
+    }
+    found = {}
+    for entry in sorted(os.listdir(records)):
+        path = os.path.join(records, entry)
+        record = read_record(path) if entry.endswith(".json") else None
+        if record is None:
+            problems.append("%s is not a record of a shard" % entry)
+            continue
+        if entry != record["shard"] + ".json":
+            problems.append("%s holds the record of the shard %s" % (entry, record["shard"]))
+            continue
+        if record["shard"] not in names:
+            problems.append("%s is the record of a shard that %s does not have"
+                            % (entry, shards_path))
+            continue
+        for key, value in expected.items():
+            if record[key] != value:
+                problems.append(
+                    "the record of the shard %s was made for %s %s, not %s"
+                    % (record["shard"], key, record[key], value)
+                )
+        found[record["shard"]] = record
+    for name in names:
+        if name not in found:
+            problems.append("no record of the shard %s" % name)
+
+    plans = {tuple(record["plan"]) for record in found.values()}
+    if len(plans) > 1:
+        problems.append("the shards worked out different plans")
+    plan = list(plans.pop()) if len(plans) == 1 else []
+    if len(set(plan)) != len(plan):
+        problems.append("the plan names a unit twice")
+
+    # With one plan, every unit of it is checked, whatever else is wrong,
+    # so that the log names every unit that did not run or pass.
+    ran_in = {}
+    if plan and len(set(plan)) == len(plan):
+        assigned = None
+        try:
+            assigned = assign(shards, plan, shards_path)
+        except ListError as error:
+            problems.append(str(error))
+        for name, record in sorted(found.items()):
+            if assigned is not None and sorted(record["ran"]) != sorted(assigned[name]):
+                problems.append(
+                    "the shard %s ran %s, and %s gives it %s"
+                    % (name, ", ".join(sorted(record["ran"])) or "nothing", shards_path,
+                       ", ".join(assigned[name]) or "nothing")
+                )
+            for unit in record["ran"]:
+                ran_in.setdefault(unit, []).append(name)
+        for unit in plan:
+            shards_of_unit = ran_in.get(unit, [])
+            if len(shards_of_unit) == 0:
+                problems.append("the unit %s ran in no shard" % unit)
+            elif len(shards_of_unit) > 1:
+                problems.append("the unit %s ran in %d shards: %s"
+                                % (unit, len(shards_of_unit), ", ".join(shards_of_unit)))
+            else:
+                outcome = found[shards_of_unit[0]]["ran"][unit]
+                emit("%s: %s in shard %s, %.1f min"
+                     % (unit, "passed" if outcome["passed"] else "FAILED",
+                        shards_of_unit[0], outcome["seconds"] / 60))
+                if not outcome["passed"]:
+                    problems.append("the unit %s failed in shard %s" % (unit, shards_of_unit[0]))
+        for unit in sorted(ran_in):
+            if unit not in plan:
+                problems.append("the unit %s is not in the plan" % unit)
+
+    if problems:
+        for problem in problems:
+            emit("::error::test gate shards: " + problem)
+        return 1
+    emit(
+        "test gate shards passed: %d shards ran each of the %d units of the plan "
+        "exactly once, and every unit and every job before this one passed"
+        % (len(found), len(plan))
+    )
+    return 0
+
+
 def main(arguments):
-    if len(arguments) not in (2, 3) or arguments[0] not in MODES:
+    if not arguments or arguments[0] not in MODES:
         raise ListError(USAGE)
-    pattern = arguments[2] if len(arguments) == 3 else WHOLE_MODULE
+    mode = arguments[0]
+    if mode in ("gate", "still-failing"):
+        if len(arguments) not in (2, 3):
+            raise ListError(USAGE)
+    elif len(arguments) != {"shard": 6, "combine": 5}[mode]:
+        raise ListError(USAGE)
+    pattern = arguments[2] if len(arguments) > 2 else WHOLE_MODULE
     if PACKAGES.fullmatch(pattern) is None:
         raise ListError(USAGE)
+    if mode == "shard":
+        return shard(arguments[1], pattern, arguments[3], arguments[4], arguments[5])
+    if mode == "combine":
+        return combine(arguments[1], pattern, arguments[3], arguments[4])
     entries, skips = read_entries(arguments[1])
-    if arguments[0] == "gate":
+    if mode == "gate":
         return gate(entries, skips, arguments[1], pattern)
     return still_failing(entries, skips, arguments[1], pattern)
 

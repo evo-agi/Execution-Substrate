@@ -3,9 +3,12 @@
 # The job "build, vet and test" in go.yml runs the tests on Linux only. Many
 # tests of the package execution-substrate/scripts run on the operator's Mac
 # as well, and a change that breaks them only on macOS passes that job. This
-# job runs the same test gate on macOS, for the packages that
+# workflow runs the same test gate on macOS, for the packages that
 # TESTED_PACKAGES names, with a list of its own for the tests that cannot
-# pass, or that skip themselves, on this runner.
+# pass, or that skip themselves, on this runner. As in go.yml, the gate runs
+# in shards, and the job "test on macOS", the check that the branch rules
+# require, passes only if every job passed and the shards together ran every
+# unit of the gate exactly once.
 #
 # A pull_request run uses this file as it appears in the pull request's merge
 # commit, so a pull request can be checked before this file reaches its base.
@@ -29,22 +32,18 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
-    name: test on macOS
+  # Proves on this runner that the test gate does what it says. The tests
+  # themselves run in the jobs of "shard", side by side with this one.
+  check:
+    name: check the test gate on macOS
     # The same major version of macOS as the operator's Mac, so the tests
     # meet the tools that this version of macOS ships, such as /bin/bash,
-    # stat, chmod and /usr/bin/openssl.
+    # stat, chmod and /usr/bin/openssl. The same in "shard".
     runs-on: macos-26
-    # The slowest passing run of this job so far took 61.7 minutes (run
-    # 47440365165, 2026-12-04), 92.6 on a runner 50 percent slower. The limit
-    # also has to leave room for the time limit of each test binary in
-    # go_test_gate.py (TIME_LIMIT, 40 minutes) to stop a hung test inside the
-    # job, up to the last test binary of the last step that runs tests, so
-    # that the log shows where it hung. In that run the last test binary of
-    # the gate started 61.3 minutes in, 92.0 on a runner 50 percent slower,
-    # which makes 131.9 with its 40 minutes. 140 leaves room for the tests to
-    # grow.
-    timeout-minutes: 140
+    # The slowest self-check so far took 4.4 minutes and the setup before it
+    # 0.6 (12 runs from 2026-12-08 to 2026-12-10), 7.5 together on a runner
+    # 50 percent slower. 30 leaves room.
+    timeout-minutes: 30
     env:
       # Use exactly the toolchain installed from go.mod and the committed
       # go.sum; never download a different toolchain or rewrite go.mod.
@@ -54,13 +53,14 @@ jobs:
       # reasons, and tests that skip themselves on it. The file gives the
       # reason for each line.
       ENVIRONMENT_ONLY_TESTS: .github/ci/environment-only-tests-macos.txt
-      # The packages that this job gates. go_test_gate.py describes the
+      # The packages that this workflow gates. go_test_gate.py describes the
       # pattern.
       TESTED_PACKAGES: ./scripts/...
     steps:
       # Actions are pinned to full commit SHAs, the same as in go.yml. The
       # comment names the release tag that pointed at that commit when it was
-      # pinned.
+      # pinned. Every release pinned in this file targets the Node.js 24
+      # runtime.
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -85,22 +85,127 @@ jobs:
       - name: Verify module downloads
         run: go mod verify
 
-      # Proves on throwaway modules, on this runner, that the two steps below
-      # do what they say. It holds go.yml and this file by their SHA-256: an
-      # edit of either fails here until its value in the self-check is
-      # changed in the same change.
+      # Proves on throwaway modules, on this runner, that the gate's shards
+      # and the check of their records do what they say. It holds go.yml and
+      # this file by their SHA-256: an edit of either fails here until its
+      # value in the self-check is changed in the same change.
       - name: Check the test gate
         run: python3 -I -B .github/ci/go_test_gate_selftest.py
 
-      # The step "Test" of go.yml, for the packages that TESTED_PACKAGES
-      # names: every test of those packages that is not an entry must report
-      # a verdict, and the tests that skip themselves must be exactly the
-      # "skips-itself" lines of the list.
-      - name: Test
-        run: python3 -I -B .github/ci/go_test_gate.py gate "$ENVIRONMENT_ONLY_TESTS" "$TESTED_PACKAGES"
+  # The test gate of go.yml, for the packages that TESTED_PACKAGES names, in
+  # the shards of gate-shards-macos.txt: every test of those packages that
+  # is not an entry must report a verdict, the tests that skip themselves
+  # must be exactly the "skips-itself" lines of the list, and every entry
+  # must still fail on this runner, in a run of its whole package and in a
+  # go test of its own. Each shard writes a record of the units it ran.
+  shard:
+    name: test on macOS, shard ${{ matrix.shard }}
+    runs-on: macos-26
+    # Each shard runs its units one after another. The shard whose last test
+    # binary starts latest is expected to start it about 22 minutes in, 33 on
+    # a runner 50 percent slower, which makes 73 with the time limit of each
+    # test binary in go_test_gate.py (TIME_LIMIT, 40 minutes), so that a hung
+    # test stops inside the job and the log shows where it hung. The 22
+    # minutes add up the slowest of 12 runs of each unit, from 2026-12-08 to
+    # 2026-12-10, before the gate ran in shards. 90 leaves room for the tests
+    # to grow.
+    timeout-minutes: 90
+    strategy:
+      # Every shard runs to its end, so one run of the workflow shows every
+      # failure.
+      fail-fast: false
+      matrix:
+        # Exactly the shards of gate-shards-macos.txt. The job "test on
+        # macOS" fails when one of them has no record.
+        shard: [scripts-gate, scripts-observed, rest]
+    env:
+      # Use exactly the toolchain installed from go.mod and the committed
+      # go.sum; never download a different toolchain or rewrite go.mod.
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+      # Tests of TESTED_PACKAGES that cannot pass on this runner for host
+      # reasons, and tests that skip themselves on it. The file gives the
+      # reason for each line.
+      ENVIRONMENT_ONLY_TESTS: .github/ci/environment-only-tests-macos.txt
+      # The packages that this workflow gates. go_test_gate.py describes the
+      # pattern.
+      TESTED_PACKAGES: ./scripts/...
+      # Which shard runs which units of the gate.
+      GATE_SHARDS: .github/ci/gate-shards-macos.txt
+      GATE_SHARD: ${{ matrix.shard }}
+    steps:
+      # Actions are pinned to full commit SHAs, the same as in go.yml. The
+      # comment names the release tag that pointed at that commit when it was
+      # pinned. Every release pinned in this file targets the Node.js 24
+      # runtime.
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      # The step "Listed tests still fail" of go.yml, for the same packages:
-      # every entry must still fail on this runner, in a run of its whole
-      # package and in a go test of its own.
-      - name: Listed tests still fail
-        run: python3 -I -B .github/ci/go_test_gate.py still-failing "$ENVIRONMENT_ONLY_TESTS" "$TESTED_PACKAGES"
+      # No build or module cache is restored. Every run downloads the modules
+      # that "go mod verify" then checks, and compiles everything from source.
+      - name: Set up Go from go.mod
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Show toolchain
+        run: go version
+
+      # Typed source guards load packages offline (GOPROXY=off), so every
+      # module in the graph must already be in the module cache.
+      - name: Download modules
+        run: go mod download
+
+      - name: Verify module downloads
+        run: go mod verify
+
+      # Runs the units of the gate that gate-shards-macos.txt gives to this
+      # shard, and writes what came of each into a record.
+      - name: Test
+        run: python3 -I -B .github/ci/go_test_gate.py shard "$ENVIRONMENT_ONLY_TESTS" "$TESTED_PACKAGES" "$GATE_SHARDS" "$GATE_SHARD" "$RUNNER_TEMP/gate-record"
+
+      # The record goes to the job "test on macOS". It is kept one day.
+      - name: Keep the record of this shard
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gate-record-${{ matrix.shard }}
+          path: ${{ runner.temp }}/gate-record/
+          if-no-files-found: error
+          retention-days: 1
+
+  # The required check. It runs whatever happened to the jobs before it,
+  # because a job that a workflow skips counts as passed for a required
+  # check. It fails unless every job before it succeeded, and unless the
+  # records of the shards show that together they ran every unit of the gate
+  # exactly once, for this commit and this list, and that every unit passed.
+  # It runs no test and no go command, so it needs no macOS runner.
+  test:
+    name: test on macOS
+    needs: [check, shard]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      ENVIRONMENT_ONLY_TESTS: .github/ci/environment-only-tests-macos.txt
+      TESTED_PACKAGES: ./scripts/...
+      GATE_SHARDS: .github/ci/gate-shards-macos.txt
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get the records of the shards
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: gate-record-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/gate-records
+
+      - name: Every job passed, and the shards ran every unit once
+        env:
+          GO_TEST_GATE_JOBS: ${{ toJSON(needs) }}
+        run: python3 -I -B .github/ci/go_test_gate.py combine "$ENVIRONMENT_ONLY_TESTS" "$TESTED_PACKAGES" "$GATE_SHARDS" "$RUNNER_TEMP/gate-records"

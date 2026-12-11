@@ -119,6 +119,21 @@ that runner. The job sets `AWS_EC2_METADATA_DISABLED=true`: the runner's EC2
 metadata endpoint does not answer, and Nomad's AWS fingerprinter would
 otherwise fail the client of a test agent.
 
+The tests run in shards, so that the workflow takes about as long as its
+slowest shard and not as long as all of them together. The work of the test
+gate falls into units, such as the run of one package with its entries
+skipped, and `.github/ci/gate-shards.txt` gives each unit to one shard. Each
+shard is a job of its own on its own runner, beside the others and beside the
+job that builds, vets and runs the self-check. Each shard writes a record of
+the units that it ran and how each ended. The job `build, vet and test`, the
+check that the branch rules require, runs after every other job whatever
+happened to them, because a job that a workflow skips counts as passed for a
+required check. It fails unless every other job succeeded and the records show
+that together the shards ran every unit of the gate exactly once, for the tree
+and the list at hand, and that every unit passed. A unit that no other line
+of the shard file names runs in the shard `rest`, so a package that gains
+entries is never left without a shard.
+
 `.github/ci/environment-only-tests.txt` is the single statement of what the
 test step excludes and of which tests exclude themselves on that runner. It
 has two kinds of lines. An entry names a test or subtest that cannot pass on
@@ -169,11 +184,11 @@ within 1 percent of the 1.5 times the limit assumes, and once by 1.88 times
 from a stall of about 8 minutes inside one run. The limit assumes a runner 50
 percent slower than the slowest run that ended, with one such stall on top;
 `.github/ci/go_test_gate.py` names the runs and says when that holds. A test binary
-that runs longer panics with the stacks of its goroutines inside the job's own
-limit of 165 minutes, so the log shows where it hung.
-`.github/ci/go_test_gate_selftest.py` checks these behaviors on every run before
-the tests. It also holds the workflow file by its SHA-256, so every edit of the
-workflow has to change that value in the same change.
+that runs longer panics with the stacks of its goroutines inside the shard
+job's own limit of 90 minutes, so the log shows where it hung.
+`.github/ci/go_test_gate_selftest.py` checks these behaviors on every run, in
+the job beside the shards. It also holds the workflow file by its SHA-256, so
+every edit of the workflow has to change that value in the same change.
 
 A green run is validation evidence for the committed tree on that runner
 image. It is not design authority. It is not a macOS run, a race-detector run,
@@ -191,12 +206,16 @@ the same major version of macOS as the operator's Mac, so the tests meet the
 tools that this version of macOS ships, such as `/bin/bash`, `stat`, `chmod`
 and `/usr/bin/openssl`. It sets up Go the
 same way, runs `go mod download` and `go mod verify`, and then runs the
-self-check and the two gate steps for the packages that `./scripts/...` names,
-with a list of its own: `.github/ci/environment-only-tests-macos.txt`, under
-the same rules. `go_test_gate.py` takes that package pattern as an optional
-third argument; without it the gate covers every package of the module. The
-macOS job has a limit of 140 minutes, so a test binary that hangs there also
-reaches the gate's limit of 40 minutes inside the job.
+self-check in one job, and the units of the gate for the packages that
+`./scripts/...` names in the shards of `.github/ci/gate-shards-macos.txt`, with
+a list of its own: `.github/ci/environment-only-tests-macos.txt`, under the
+same rules. `go_test_gate.py` takes that package pattern as an optional
+third argument; without it the gate covers every package of the module. Each
+macOS shard job has a limit of 90 minutes, so a test binary that hangs there
+also reaches the gate's limit of 40 minutes inside the job. The job
+`test on macOS`, the check that the branch rules require, checks the records
+of those shards in the same way; it runs on `ubuntu-24.04`, because it runs no
+test and no `go` command.
 The self-check holds that workflow file by its SHA-256 as well. A green macOS run
 is validation evidence that the tests of those packages that its list does not
 name pass on that runner image. It is not a run of the other packages on

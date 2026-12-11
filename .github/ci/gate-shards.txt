@@ -1,0 +1,24 @@
+# The shards of the test gate in the workflow go.yml. Each line is one job
+# of that workflow: the name of a shard, then the units of the gate that it
+# runs, one after another. The jobs run side by side, and the job "build,
+# vet and test" then checks that together they ran every unit exactly once
+# and that every unit passed. go_test_gate.py describes the units and this
+# file ("Units", "shard").
+#
+# The shard "rest" runs every unit that no other line names, so a package
+# that gains entries in environment-only-tests.txt is never left out. A
+# line that names a unit that the gate no longer has fails every shard, so
+# this file changes when a package loses its last entry.
+#
+# The units are spread so that the shards take about the same time. The
+# minutes are medians of 11 runs on trunk_dev and pull requests, 2026-12-08
+# to 2026-12-10, before the gate ran in shards.
+#
+# scripts gate run: 15.7
+scripts-gate gate:execution-substrate/scripts
+# scripts runs of the whole package 15.1, and its 11 entries alone 0.2
+scripts-still-failing still-failing-in-package:execution-substrate/scripts still-failing-alone:execution-substrate/scripts
+# es/app gate run 9.4, reliablesubmit 0.6 + 0.6 + 0.1, the other 53 packages 4.9
+app-gate gate:execution-substrate/es/app gate:execution-substrate/es/admission/internal/reliablesubmit still-failing-in-package:execution-substrate/es/admission/internal/reliablesubmit still-failing-alone:execution-substrate/es/admission/internal/reliablesubmit others
+# es/app observed run 8.5, run of the whole package 8.9, its entries alone 0.1
+rest *

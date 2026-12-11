@@ -195,7 +195,7 @@ The final log line is a JSON status object containing:
 
 ## Test Evidence
 
-- **Automated, in CI on every pull request:** the Linux job "build, vet and test" runs `TestSubmitFlowUsesPlatformOwnedIdentityForVaultLoginAndSecretRead`, which submits this runbook's workload, `.examples/runtime_identity_vault_login/entrypoint`, through ES to a real Nomad agent and Docker, with a mock Vault-compatible server in place of the Vault dev/test target. It also runs `TestSupportedLocalSetupScriptBootstrapsRealSPIREAndVaultDevTarget`, the native-Linux bootstrap validation named in Notes.
+- **Automated, in CI on every pull request:** the Linux workflow `go.yml`, whose required check is "build, vet and test", runs `TestSubmitFlowUsesPlatformOwnedIdentityForVaultLoginAndSecretRead`, which submits this runbook's workload, `.examples/runtime_identity_vault_login/entrypoint`, through ES to a real Nomad agent and Docker, with a mock Vault-compatible server in place of the Vault dev/test target. It also runs `TestSupportedLocalSetupScriptBootstrapsRealSPIREAndVaultDevTarget`, the native-Linux bootstrap validation named in Notes.
 - **Not run:** the wrapper and the manual steps above, as written, were not run end to end when this runbook was restructured into this layout on 2026-11-25; no step's commands changed then.
 
 ## History
