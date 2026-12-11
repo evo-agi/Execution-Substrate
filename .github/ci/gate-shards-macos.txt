@@ -1,6 +1,8 @@
 # The shards of the test gate in the workflow go-macos.yml, as
-# gate-shards.txt describes for go.yml. The job "test on macOS" checks that
-# together they ran every unit exactly once and that every unit passed.
+# gate-shards.txt describes for go.yml. The job "check" of that workflow runs
+# the shard scripts-gate and then the self-check, and the jobs of its matrix
+# run the other shards. The job "test on macOS" checks that together they
+# ran every unit exactly once and that every unit passed.
 #
 # The minutes are medians of 12 runs on trunk_dev and pull requests,
 # 2026-12-08 to 2026-12-10, before the gate ran in shards.
