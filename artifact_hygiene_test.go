@@ -517,17 +517,18 @@ func TestNoFileNameButADataFileNameCarriesAVersion(t *testing.T) {
 	}
 }
 
-// TestAgentsRuleNamesTheDataExtensions keeps AGENTS.md's naming rule and
-// dataExtensions in step: the rule names every data-only extension the file
-// name check accepts, and no other.
-func TestAgentsRuleNamesTheDataExtensions(t *testing.T) {
+// TestAgentsRuleStatesWhatTheNameGuardsCheck keeps AGENTS.md's naming rule
+// in step with the guards in this file: the rule's sentence on the guards
+// names everything they check, the data-only extensions of dataExtensions
+// and no other, and what they leave out.
+func TestAgentsRuleStatesWhatTheNameGuardsCheck(t *testing.T) {
 	var quoted []string
 	for _, extension := range strings.Split(dataExtensionList(), ", ") {
 		quoted = append(quoted, "`"+extension+"`")
 	}
-	want := "one with a data-only extension (" + strings.Join(quoted, ", ") + ")"
+	want := "check folder names, Go package names, import aliases, package-level type and constant names, and the name of every file that is not a data file; for them a data file is one under a `testdata` folder or one with a data-only extension (" + strings.Join(quoted, ", ") + "), so a JSON fixture or schema that carries a version goes under `testdata`. Function and variable names are not checked."
 	if rule := mustRead(t, "AGENTS.md"); !strings.Contains(rule, want) {
-		t.Fatalf("AGENTS.md does not name the data-only extensions as %q: name the extensions of dataExtensions in its naming rule", want)
+		t.Fatalf("AGENTS.md's naming rule does not say what the name guards check as %q: state their scope so, naming the extensions of dataExtensions", want)
 	}
 }
 
