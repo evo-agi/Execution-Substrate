@@ -7,12 +7,16 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -220,9 +224,11 @@ func writeUnusedNomadCACertFile(dir string) string {
 // 100. When each harness read built its own transport, every poll left one
 // idle connection open, and a wait for an allocation that took longer than
 // about 23 seconds stopped seeing Nomad and timed out on a finished
-// allocation (CI, 2026-12-09). Here a stand-in Nomad counts connections: ten
-// allocation polls and three leader waits use at most two, and each
-// nomadRawRequest closes its own.
+// allocation (CI, 2026-12-09). Here a stand-in Nomad tracks each connection:
+// ten allocation polls and three leader waits open at most two and leave at
+// most one open, and each nomadRawRequest closes the one it opened.
+// TestNomadHarnessBuildsNoOtherConnectionPool keeps a later harness read on
+// the shared pool too.
 func TestNomadHarnessReadsShareConnections(t *testing.T) {
 	material, err := issueNomadTLSMaterial(t.TempDir())
 	if err != nil {
@@ -232,7 +238,32 @@ func TestNomadHarnessReadsShareConnections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var opened, closed, fetches atomic.Int64
+	var fetches atomic.Int64
+	// connections holds every connection the stand-in accepted, in order,
+	// and whether it has closed; rawPhase marks those nomadRawRequest opens.
+	type connection struct{ raw, closed bool }
+	var mu sync.Mutex
+	var connections []*connection
+	byConn := map[net.Conn]*connection{}
+	rawPhase := false
+	count := func(raw bool) (opened, open int) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range connections {
+			if c.raw == raw {
+				opened++
+				if !c.closed {
+					open++
+				}
+			}
+		}
+		return opened, open
+	}
+	waitUntil := func(done func() bool) {
+		for deadline := time.Now().Add(5 * time.Second); !done() && time.Now().Before(deadline); {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
 		case "/v1/job/job-1/allocations":
@@ -250,12 +281,18 @@ func TestNomadHarnessReadsShareConnections(t *testing.T) {
 		}
 	}))
 	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}}
-	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+	server.Config.ConnState = func(conn net.Conn, state http.ConnState) {
+		mu.Lock()
+		defer mu.Unlock()
 		switch state {
 		case http.StateNew:
-			opened.Add(1)
+			c := &connection{raw: rawPhase}
+			connections = append(connections, c)
+			byConn[conn] = c
 		case http.StateClosed, http.StateHijacked:
-			closed.Add(1)
+			if c := byConn[conn]; c != nil {
+				c.closed = true
+			}
 		}
 	}
 	server.StartTLS()
@@ -271,24 +308,124 @@ func TestNomadHarnessReadsShareConnections(t *testing.T) {
 			t.Fatalf("leader wait: %s", reason)
 		}
 	}
-	if got := opened.Load(); got > 2 {
-		t.Fatalf("10 allocation reads and 3 leader waits opened %d connections, want at most 2", got)
+	// A connection Go chose not to reuse may still be closing: wait for it.
+	// A second pool's idle connection never closes, so the wait ends at its
+	// deadline and the check below fails.
+	waitUntil(func() bool { _, open := count(false); return open <= 1 })
+	if opened, open := count(false); opened > 2 || open > 1 {
+		t.Fatalf("10 allocation reads and 3 leader waits opened %d connections and left %d open, want at most 2 and at most 1", opened, open)
 	}
 
 	if err := registerTestNomadCA(material.caFile); err != nil {
 		t.Fatal(err)
 	}
-	harnessOpened := opened.Load()
+	mu.Lock()
+	rawPhase = true
+	mu.Unlock()
 	for range 3 {
 		if status, body := nomadRawRequest(t, http.MethodGet, server.URL+"/v1/status/leader", "", nil); status != http.StatusOK {
 			t.Fatalf("raw request: %d %s", status, body)
 		}
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for closed.Load() < opened.Load()-harnessOpened && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	waitUntil(func() bool { _, open := count(true); return open == 0 })
+	if opened, open := count(true); opened != 3 || open != 0 {
+		t.Fatalf("3 raw requests opened %d connections and left %d of them open, want 3 and 0", opened, open)
 	}
-	if raw, gone := opened.Load()-harnessOpened, closed.Load(); raw != 3 || gone != raw {
-		t.Fatalf("3 raw requests opened %d connections and closed %d, want 3 and 3", raw, gone)
+}
+
+// TestNomadHarnessBuildsNoOtherConnectionPool keeps every connection pool to
+// a test Nomad the one TestNomadHarnessReadsShareConnections measures. In the
+// es/app test files:
+//   - a selector named transport (nomadTLSMaterial's method, called or not,
+//     and nomadHarness's pool field) appears only in sharedTransport, which
+//     builds the harness's one pool, and newMountedSourceRegistrationProxy,
+//     which builds one long-lived pool per proxy;
+//   - nomadTLSMaterial's clientTLSConfig (no arguments, or not called; the
+//     TLS fixture's clientTLSConfig always takes three) appears only in
+//     transport;
+//   - no nomadHarness method has an http.Transport composite literal.
+//
+// It is a syntax check: a pool built from the CA file's bytes outside a
+// harness method, or a transport cloned from another one, is not caught.
+func TestNomadHarnessBuildsNoOtherConnectionPool(t *testing.T) {
+	dir := filepath.Join(repoRootFromTestFile(t), "es", "app")
+	files, err := filepath.Glob(filepath.Join(dir, "*_test.go"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("list es/app test files: %v (%d files)", err, len(files))
+	}
+	allowed := map[string][]string{
+		"transport":       {"sharedTransport", "newMountedSourceRegistrationProxy"},
+		"clientTLSConfig": {"transport"},
+	}
+	var found []string
+	fset := token.NewFileSet()
+	for _, path := range files {
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// httpName is the name this file gives net/http ("" if it does not
+		// import it).
+		httpName := ""
+		for _, spec := range file.Imports {
+			if spec.Path.Value != `"net/http"` {
+				continue
+			}
+			httpName = "http"
+			if spec.Name != nil {
+				httpName = spec.Name.Name
+			}
+			if httpName == "." || httpName == "_" {
+				found = append(found, fset.Position(spec.Pos()).String()+": net/http imported as "+httpName)
+			}
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			harnessMethod := false
+			if fn.Recv != nil && len(fn.Recv.List) == 1 {
+				receiver := fn.Recv.List[0].Type
+				if star, ok := receiver.(*ast.StarExpr); ok {
+					receiver = star.X
+				}
+				if ident, ok := receiver.(*ast.Ident); ok && ident.Name == "nomadHarness" {
+					harnessMethod = true
+				}
+			}
+			// The TLS fixture's clientTLSConfig is called with arguments.
+			calledWithArguments := map[*ast.SelectorExpr]bool{}
+			ast.Inspect(fn.Body, func(node ast.Node) bool {
+				if call, ok := node.(*ast.CallExpr); ok && len(call.Args) > 0 {
+					if selector, ok := call.Fun.(*ast.SelectorExpr); ok {
+						calledWithArguments[selector] = true
+					}
+				}
+				return true
+			})
+			ast.Inspect(fn.Body, func(node ast.Node) bool {
+				switch value := node.(type) {
+				case *ast.SelectorExpr:
+					name := value.Sel.Name
+					if name == "clientTLSConfig" && calledWithArguments[value] {
+						return true
+					}
+					if functions, ok := allowed[name]; ok && !slices.Contains(functions, fn.Name.Name) {
+						found = append(found, fmt.Sprintf("%s: %s in %s", fset.Position(value.Pos()), name, fn.Name.Name))
+					}
+				case *ast.CompositeLit:
+					if selector, ok := value.Type.(*ast.SelectorExpr); ok && harnessMethod && selector.Sel.Name == "Transport" {
+						if pkg, ok := selector.X.(*ast.Ident); ok && httpName != "" && pkg.Name == httpName {
+							found = append(found, fmt.Sprintf("%s: http.Transport literal in nomadHarness method %s", fset.Position(value.Pos()), fn.Name.Name))
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
+	if len(found) > 0 {
+		t.Fatalf("a Nomad connection pool outside the harness's shared one (use sharedTransport):\n%s", strings.Join(found, "\n"))
 	}
 }
