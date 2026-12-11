@@ -31,19 +31,38 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Proves on this runner that the test gate does what it says. The tests
-  # themselves run in the jobs of "shard", side by side with this one.
+  # Runs the shard scripts-gate of the test gate, as the jobs of "shard" run
+  # the others side by side with this one, and then proves on this runner
+  # that the test gate does what it says.
+  #
+  # The self-check runs here, and not in a job of its own, so that a run of
+  # this workflow takes three macOS runners and not four. GitHub runs only a
+  # few macOS jobs of an account at a time, and when the runs of several
+  # pull requests overlapped on 2026-12-11, jobs of this workflow waited up
+  # to 19.8 minutes for a runner (runs 48728529677, 48729215999,
+  # 48730806980 and 48737039415). In the 16 runs of 2026-12-11 that ran every
+  # shard and passed (48689365261 to 48781126576), the median job took 19.9
+  # minutes for the shard scripts-gate, 23.2 for scripts-observed and 24.1
+  # for rest, and the self-check took 6.8 at the median and 8.2 at most, so
+  # it goes with the shortest shard. It runs after the shard: the log of a
+  # run shows the result of the tests of the shard first, and only a
+  # failure of the tests keeps the self-check from running. A failure of
+  # either fails this job, and so the job "test on macOS".
   check:
-    name: check the test gate on macOS
+    name: test on macOS, shard scripts-gate, and check the test gate
     # The same major version of macOS as the operator's Mac, so the tests
     # meet the tools that this version of macOS ships, such as /bin/bash,
     # stat, chmod and /usr/bin/openssl. The same in "shard".
     runs-on: macos-26
-    # The slowest run of this job so far took 8.2 minutes: the self-check
-    # 7.4, the setup before it 0.6 and the steps after it 0.2 (the 3 runs of
-    # 2026-12-11 that ran every job: 48689365261, 48695240869 and
-    # 48699281031), 12.3 on a runner 50 percent slower. 30 leaves room.
-    timeout-minutes: 30
+    # The limit has to leave room for the time limit of each test binary in
+    # go_test_gate.py (TIME_LIMIT, 60 minutes) to stop a hung test inside the
+    # job, as in "shard". In the 16 runs named above the last test binary of
+    # the shard scripts-gate started at most 22.7 minutes into its job (run
+    # 48777415710), 34.1 on a runner 50 percent slower, which makes 94.1
+    # with its 60 minutes. A run that passes adds the self-check to the
+    # shard: at most 23.0 and 8.2 minutes in those runs, 46.8 together on a
+    # runner 50 percent slower. 120 leaves room for the tests to grow.
+    timeout-minutes: 120
     env:
       # Use exactly the toolchain installed from go.mod and the committed
       # go.sum; never download a different toolchain or rewrite go.mod.
@@ -56,6 +75,9 @@ jobs:
       # The packages that this workflow gates. go_test_gate.py describes the
       # pattern.
       TESTED_PACKAGES: ./scripts/...
+      # Which shard runs which units of the gate, and the shard of this job.
+      GATE_SHARDS: .github/ci/gate-shards-macos.txt
+      GATE_SHARD: scripts-gate
     steps:
       # Actions are pinned to full commit SHAs, the same as in go.yml. The
       # comment names the release tag that pointed at that commit when it was
@@ -85,6 +107,20 @@ jobs:
       - name: Verify module downloads
         run: go mod verify
 
+      # Runs the units of the gate that gate-shards-macos.txt gives to the
+      # shard scripts-gate, and writes what came of each into a record.
+      - name: Test
+        run: python3 -I -B .github/ci/go_test_gate.py shard "$ENVIRONMENT_ONLY_TESTS" "$TESTED_PACKAGES" "$GATE_SHARDS" "$GATE_SHARD" "$RUNNER_TEMP/gate-record"
+
+      # The record goes to the job "test on macOS". It is kept one day.
+      - name: Keep the record of this shard
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gate-record-scripts-gate
+          path: ${{ runner.temp }}/gate-record/
+          if-no-files-found: error
+          retention-days: 1
+
       # Proves on throwaway modules, on this runner, that the gate's shards
       # and the check of their records do what they say. It holds go.yml and
       # this file by their SHA-256: an edit of either fails here until its
@@ -93,33 +129,34 @@ jobs:
         run: python3 -I -B .github/ci/go_test_gate_selftest.py
 
   # The test gate of go.yml, for the packages that TESTED_PACKAGES names, in
-  # the shards of gate-shards-macos.txt: every test of those packages that
-  # is not an entry must report a verdict, the tests that skip themselves
-  # must be exactly the "skips-itself" lines of the list, and every entry
-  # must still fail on this runner, in a run of its whole package and in a
-  # go test of its own. Each shard writes a record of the units it ran.
+  # the other shards of gate-shards-macos.txt: every test of those packages
+  # that is not an entry must report a verdict, the tests that skip
+  # themselves must be exactly the "skips-itself" lines of the list, and
+  # every entry must still fail on this runner, in a run of its whole
+  # package and in a go test of its own. Each shard writes a record of the
+  # units it ran.
   shard:
     name: test on macOS, shard ${{ matrix.shard }}
     runs-on: macos-26
     # Each shard runs its units one after another. The limit has to leave
     # room for the time limit of each test binary in go_test_gate.py
-    # (TIME_LIMIT, 40 minutes) to stop a hung test inside the job, up to the
-    # last test binary of the shard, so that the log shows where it hung.
-    # Adding up the slowest of 12 runs of each unit, from 2026-12-08 to
-    # 2026-12-10, before the gate ran in shards, gives about 22 minutes. In
-    # the first two runs of the shards (runs 48689365261 and 48695240869,
-    # 2026-12-11) the last test binary of any shard started at most 23.0
-    # minutes in, 34.5 on a runner 50 percent slower, which makes 74.5 with
-    # its 40 minutes. 90 leaves room for the tests to grow.
-    timeout-minutes: 90
+    # (TIME_LIMIT, 60 minutes) to stop a hung test inside the job, up to the
+    # last test binary of the shard, so that the log shows where it hung. In
+    # the 16 runs of this workflow of 2026-12-11 that ran every shard and
+    # passed (48689365261 to 48781126576) the last test binary of any shard
+    # started at most 27.7 minutes into its job (the shard scripts-observed
+    # of run 48761307418), 41.6 on a runner 50 percent slower, which makes
+    # 101.6 with its 60 minutes. 120 leaves room for the tests to grow.
+    timeout-minutes: 120
     strategy:
       # Every shard runs to its end, so one run of the workflow shows every
       # failure.
       fail-fast: false
       matrix:
-        # Exactly the shards of gate-shards-macos.txt. The job "test on
-        # macOS" fails when one of them has no record.
-        shard: [scripts-gate, scripts-observed, rest]
+        # The shards of gate-shards-macos.txt but scripts-gate, which runs
+        # in the job "check". The job "test on macOS" fails when a shard of
+        # that file has no record.
+        shard: [scripts-observed, rest]
     env:
       # Use exactly the toolchain installed from go.mod and the committed
       # go.sum; never download a different toolchain or rewrite go.mod.
