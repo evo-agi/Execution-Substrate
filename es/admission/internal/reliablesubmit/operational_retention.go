@@ -130,9 +130,7 @@ func expiredOperationalRecord(r durableClaimRecord, now time.Time) (durableClaim
 	if err != nil {
 		return durableClaimRecord{}, err
 	}
-	latest, err := deriveDurableOperationDescriptor(mutation, durableOperationTombstoneOrExpire, r.revision,
-		operationPartUint16(durableOperationPartRetentionState, uint16(durableRetentionTombstoned)),
-		operationPartString(durableOperationPartRetentionReason, operationalRetentionReason))
+	latest, err := operationalExpiryDescriptor(mutation, r.revision)
 	if err != nil {
 		return durableClaimRecord{}, err
 	}
@@ -146,6 +144,15 @@ func expiredOperationalRecord(r durableClaimRecord, now time.Time) (durableClaim
 		return durableClaimRecord{}, err
 	}
 	return next, nil
+}
+
+// operationalExpiryDescriptor is the latest-operation descriptor of
+// operation 10 after the predecessor revision: its only inputs are the
+// retention state and the reason. The reader recomputes it from the row.
+func operationalExpiryDescriptor(mutation durableMutationRef, predecessor claimRevision) (durableLatestOperationDescriptor, error) {
+	return deriveDurableOperationDescriptor(mutation, durableOperationTombstoneOrExpire, predecessor,
+		operationPartUint16(durableOperationPartRetentionState, uint16(durableRetentionTombstoned)),
+		operationPartString(durableOperationPartRetentionReason, operationalRetentionReason))
 }
 
 func (s *sqliteClaimStore) expireOperationalRow(ctx context.Context, conn *sql.Conn, before, next durableClaimRecord) (durableClaimRecord, error) {

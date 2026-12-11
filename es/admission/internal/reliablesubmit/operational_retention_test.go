@@ -160,6 +160,15 @@ func TestOperationalRefusalRecord(t *testing.T) {
 				acceptance := operationalTestAcceptance(t, a, marked)
 				m := operationalTestMutation(t)
 				record := operationalTestRefusal(t, a, marked, status)
+				// The reference binds the status: the same marker refused
+				// with the other status records another reference, and the
+				// same status binds the same one.
+				if other := operationalTestRefusal(t, a, marked, 401+403-status); other.observation.equal(record.observation) {
+					t.Fatal("the refusal reference does not bind the HTTP status")
+				}
+				if same := operationalTestRefusal(t, a, marked, status); !same.observation.equal(record.observation) {
+					t.Fatal("control: one status bound twice gave two references")
+				}
 				var disposition OperationalDisposition
 				disposition, refused = a.Apply(ctx, marked, m, record, nil)
 				if disposition != OperationalApplied || refused.Revision() != 6 || !refused.Refused() || refused.Receipt().Valid() ||
@@ -338,6 +347,18 @@ func TestOperationalExpiryAtEveryRevision(t *testing.T) {
 				after["updated_at_unix_ns"].(int64) < before["updated_at_unix_ns"].(int64) ||
 				bytes.Equal(after["last_mutation_ref"].([]byte), before["last_mutation_ref"].([]byte)) {
 				t.Fatalf("expired row: %v", after)
+			}
+			// The stored descriptor is operation 10 after the predecessor
+			// revision, binding retention state 3 and the reason "retention".
+			mutation, err := newDurableMutationRef(after["last_mutation_ref"].([]byte))
+			if err != nil {
+				t.Fatal(err)
+			}
+			descriptor, err := deriveDurableOperationDescriptor(mutation, durableOperationTombstoneOrExpire, claimRevision(before["revision"].(int64)),
+				operationPartUint16(durableOperationPartRetentionState, 3), operationPartString(durableOperationPartRetentionReason, "retention"))
+			if binding, ok := operationInputBindingSQL(descriptor).([]byte); err != nil || !ok ||
+				!bytes.Equal(binding, after["latest_operation_input_digest"].([]byte)) {
+				t.Fatalf("the stored operation 10 descriptor is not the documented one: %v", err)
 			}
 			var object string
 			var queued int64
@@ -547,16 +568,46 @@ func TestOperationalRetentionRecordValidation(t *testing.T) {
 			t.Fatal("an expired record expired again")
 		}
 		for name, mutate := range map[string]func(*durableClaimRecord){
-			"another reason":       func(r *durableClaimRecord) { r.retention.reason = "operator" },
-			"the expired state":    func(r *durableClaimRecord) { r.retention.state = durableRetentionExpired },
-			"no unavailable time":  func(r *durableClaimRecord) { r.retention.unavailableAt = noClaimTime() },
-			"another time":         func(r *durableClaimRecord) { r.retention.unavailableAt = someClaimTime(r.updatedAt.Add(time.Nanosecond)) },
-			"another kind":         func(r *durableClaimRecord) { r.latestOperation.kind = durableOperationRecordProviderDispatchAttempt },
-			"a skipped revision":   func(r *durableClaimRecord) { r.revision++ },
-			"no revision step":     func(r *durableClaimRecord) { r.revision-- },
-			"a time before a fact": func(r *durableClaimRecord) { r.updatedAt = r.createdAt; r.retention.unavailableAt = someClaimTime(r.createdAt) },
-			"an expiry time":       func(r *durableClaimRecord) { r.expiresAt = someClaimTime(r.updatedAt) },
-			"a changed phase":      func(r *durableClaimRecord) { r.phase.tag = durablePhasePendingBeforeAssignment },
+			"another reason":      func(r *durableClaimRecord) { r.retention.reason = "operator" },
+			"the expired state":   func(r *durableClaimRecord) { r.retention.state = durableRetentionExpired },
+			"no unavailable time": func(r *durableClaimRecord) { r.retention.unavailableAt = noClaimTime() },
+			"another time": func(r *durableClaimRecord) {
+				r.retention.unavailableAt = someClaimTime(r.updatedAt.Add(time.Nanosecond))
+			},
+			"another kind":       func(r *durableClaimRecord) { r.latestOperation.kind = durableOperationRecordProviderDispatchAttempt },
+			"a skipped revision": func(r *durableClaimRecord) { r.revision++ },
+			"no revision step":   func(r *durableClaimRecord) { r.revision-- },
+			"a time before a fact": func(r *durableClaimRecord) {
+				r.updatedAt = r.createdAt
+				r.retention.unavailableAt = someClaimTime(r.createdAt)
+			},
+			"an expiry time":  func(r *durableClaimRecord) { r.expiresAt = someClaimTime(r.updatedAt) },
+			"a changed phase": func(r *durableClaimRecord) { r.phase.tag = durablePhasePendingBeforeAssignment },
+			// The descriptor of operation 10 binds the retention state and
+			// reason after the predecessor revision.
+			"a descriptor with another reason": func(r *durableClaimRecord) {
+				d, err := deriveDurableOperationDescriptor(r.lastMutation, durableOperationTombstoneOrExpire, r.revision-1,
+					operationPartUint16(durableOperationPartRetentionState, 3), operationPartString(durableOperationPartRetentionReason, "operator"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.latestOperation = d
+			},
+			"a descriptor after another revision": func(r *durableClaimRecord) {
+				d, err := deriveDurableOperationDescriptor(r.lastMutation, durableOperationTombstoneOrExpire, r.revision,
+					operationPartUint16(durableOperationPartRetentionState, 3), operationPartString(durableOperationPartRetentionReason, "retention"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.latestOperation = d
+			},
+			"a descriptor of another mutation": func(r *durableClaimRecord) {
+				m, err := randomOperationalMutation()
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.lastMutation = m
+			},
 		} {
 			r := expired.clone()
 			mutate(&r)

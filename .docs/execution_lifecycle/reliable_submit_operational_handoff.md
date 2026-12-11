@@ -225,7 +225,9 @@ constraint in place, and two codec-5 rules change:
   `unavailable_at_unix_ns` and the fixed reason `retention`. The row keeps
   every other column, so its caller, key, run, phase, marker and receipt stay
   readable, and no later write applies to it. Expiry measures a row's age from
-  its last write (`updated_at_unix_ns`).
+  its last write (`updated_at_unix_ns`). Its operation descriptor binds only the
+  retention state and the reason after the predecessor revision; a reader
+  recomputes it from the row and refuses a row whose descriptor differs.
 
 An expired claim answers from its row alone and never reads its custody
 object. A resend of the same body gets the class the row records: `accepted`

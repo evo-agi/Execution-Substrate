@@ -57,6 +57,7 @@ var reliableSubmitRefusalAndExpiry = []struct {
 		"Answered for this path: a 401 or 403 answer to the registration is recorded as a refusal and never sent again (§6, operation 9).",
 		"Open for the startup reference: the observation template captured from the qualified Nomad version and the `NomadTokenID` comparison of the selected answers, which the commissioning change carries. |",
 		"Expiry measures a row's age from its last write (`updated_at_unix_ns`).",
+		"Its operation descriptor binds only the retention state and the reason after the predecessor revision; a reader recomputes it from the row and refuses a row whose descriptor differs.",
 		"An expired claim answers from its row alone and never reads its custody object.",
 		"A resend of the same body gets the class the row records: `accepted` for phase 6; `rejected` for phase 7 and for a row without a dispatch marker, whose registration was never sent; `unknown` for a marked row with neither a receipt nor a refusal record.",
 		"Another body under the same key is a conflict, judged from the intent commitment the row keeps.",
@@ -147,6 +148,7 @@ func TestReliableSubmitRefusalAndExpiryRejectsUnsafeMutants(t *testing.T) {
 		{"NeverSentExpiresUnknown", operationalHandoffOwnerDoc, "`rejected` for phase 7 and for a row without a dispatch marker, whose registration was never sent;", "`rejected` for phase 7 only;"},
 		{"ExpiredOtherBodyTakesClass", operationalHandoffOwnerDoc, "Another body under the same key is a conflict", "Another body under the same key gets the recorded class"},
 		{"AgeFromCreation", operationalHandoffOwnerDoc, "Expiry measures a row's age from its last write (`updated_at_unix_ns`).", "Expiry measures a row's age from its creation."},
+		{"DescriptorUnchecked", operationalHandoffOwnerDoc, "a reader recomputes it from the row and refuses a row whose descriptor differs.", "a reader trusts the stored descriptor."},
 		{"PublicOtherBodyGets410", submitRecoveryDoc, "Another body under an expired key answers 409 `submit_key_conflict`", "Another body under an expired key answers 410 with the recorded class"},
 		{"NeverSentStaysActive", submitRecoveryDoc, "also becomes a tombstone once it is older than the window, with the class `rejected`", "stays active for good"},
 	} {

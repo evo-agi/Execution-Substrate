@@ -167,6 +167,12 @@ func (r durableClaimRecord) validateExpiredOperationalProgress() error {
 		r.latestOperation.kind != durableOperationTombstoneOrExpire || r.revision < 2 || r.revision > 7 {
 		return errInvalidDurableRecord
 	}
+	// Operation 10 has no input but its retention state and reason, so its
+	// descriptor is recomputed from the row's own mutation and revision.
+	if want, err := operationalExpiryDescriptor(r.lastMutation, r.revision-1); err != nil ||
+		compareDurableLatestOperation(r.latestOperation, want) != durableOperationReplayExact {
+		return errInvalidDurableRecord
+	}
 	prior := r.clone()
 	prior.revision = r.revision - 1
 	prior.retention = activeDurableRetention()
