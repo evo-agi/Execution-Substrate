@@ -1250,3 +1250,70 @@ func TestLabelsCarryNoVersionAndRefuseOthers(t *testing.T) {
 		})
 	}
 }
+
+func TestFixedRoleIdentityAndWaitValuesRefuseOthers(t *testing.T) {
+	// Besides its labels, the parser holds eight fields to one fixed value:
+	// the frame's producer_role, the two SPIFFE IDs of each of JournalHeader,
+	// ObserverHello and ReceiverHello, and NamespaceDrained's
+	// waitid_all_result. Each accepts its value and refuses, alone and with
+	// every hash recomputed, the value in another case, with one character
+	// more or one less, the empty string and, for a SPIFFE ID, the other
+	// side's ID.
+	const observer = "spiffe://governed-execution.local/es/r6j/outsideobserver"
+	const receiver = "spiffe://governed-execution.local/es/r6j/receiver"
+	otherSide := map[string]string{observer: receiver, receiver: observer}
+	wrongValues := func(want string) [][2]string {
+		otherCase := strings.ToUpper(want)
+		if otherCase == want {
+			otherCase = strings.ToLower(want)
+		}
+		values := [][2]string{{"other-case", otherCase}, {"one-more", want + "x"}, {"one-less", want[:len(want)-1]}, {"empty", ""}}
+		if other, ok := otherSide[want]; ok {
+			values = append(values, [2]string{"other-side", other})
+		}
+		return values
+	}
+	for _, site := range []struct{ shape, field, want string }{
+		{"EvidenceFrame", "producer_role", "es/outsideobserver"},
+		{"JournalHeader", "observer_spiffe_id", observer},
+		{"JournalHeader", "receiver_spiffe_id", receiver},
+		{"ObserverHello", "observer_spiffe_id", observer},
+		{"ObserverHello", "expected_receiver_spiffe_id", receiver},
+		{"ReceiverHello", "receiver_spiffe_id", receiver},
+		{"ReceiverHello", "expected_observer_spiffe_id", observer},
+	} {
+		t.Run(site.shape+"/"+site.field+"/fixed", func(t *testing.T) {
+			obj := closeoutShapeFixture(t, site.shape)
+			if obj[site.field] != site.want {
+				t.Fatalf("fixture %s = %v, want %q", site.field, obj[site.field], site.want)
+			}
+			if err := closeoutParseShape(site.shape, testJSON(t, obj)); err != nil {
+				t.Fatalf("fixed value refused: %v", err)
+			}
+		})
+		for _, wrong := range wrongValues(site.want) {
+			t.Run(site.shape+"/"+site.field+"/"+wrong[0], func(t *testing.T) {
+				obj := closeoutShapeFixture(t, site.shape)
+				obj[site.field] = wrong[1]
+				closeoutRefreshShapeHashes(t, site.shape, obj)
+				closeoutExpectField(t, closeoutParseShape(site.shape, testJSON(t, obj)), site.field)
+			})
+		}
+	}
+	t.Run("NamespaceDrained/waitid_all_result/fixed", func(t *testing.T) {
+		payload := testPayload("NamespaceDrained")
+		if payload["waitid_all_result"] != "ECHILD" {
+			t.Fatalf("fixture waitid_all_result = %v, want ECHILD", payload["waitid_all_result"])
+		}
+		if err := closeoutParsePayload(t, "NamespaceDrained", payload); err != nil {
+			t.Fatalf("fixed value refused: %v", err)
+		}
+	})
+	for _, wrong := range wrongValues("ECHILD") {
+		t.Run("NamespaceDrained/waitid_all_result/"+wrong[0], func(t *testing.T) {
+			payload := testPayload("NamespaceDrained")
+			payload["waitid_all_result"] = wrong[1]
+			closeoutExpectField(t, closeoutParsePayload(t, "NamespaceDrained", payload), "waitid_all_result")
+		})
+	}
+}
