@@ -971,8 +971,9 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"When a listed test panics, the package runs again without it",
 		"They fail the run when a run stops and no listed test reported a failure as it stopped: a test that is not listed, or the time limit of `go test`, stopped it",
 		"They also fail the run when the run of an entry for a subtest starts another test under the path of that entry",
-		"Every `go test` of the gate that runs tests gives each test binary a time limit of 40 minutes instead of the default of 10 of `go test`",
-		"A test binary that runs longer panics with the stacks of its goroutines inside the shard job's own limit of 90 minutes, so the log shows where it hung",
+		"Every `go test` of the gate that runs tests gives each test binary a time limit of 60 minutes instead of the default of 10 of `go test`",
+		"the slowest package, `execution-substrate/scripts`, took up to 1597 seconds, about 27 minutes, in its run on macOS with nothing skipped in the runs of 2026-12-11 after the gate began to run in shards (run 48761307418)",
+		"A test binary that runs longer panics with the stacks of its goroutines inside the shard job's own limit of 120 minutes, so the log shows where it hung",
 		"`.github/ci/go_test_gate_selftest.py` checks these behaviors on every run, in the job beside the shards",
 		"It also holds the workflow file by its SHA-256, so every edit of the workflow has to change that value in the same change",
 		"A green run is validation evidence for the committed tree on that runner image",
@@ -986,7 +987,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"The runner runs the same major version of macOS as the operator's Mac, so the tests meet the tools that this version of macOS ships, such as `/bin/bash`, `stat`, `chmod` and `/usr/bin/openssl`",
 		"runs the self-check in one job, and the units of the gate for the packages that `./scripts/...` names in the shards of `.github/ci/gate-shards-macos.txt`, with a list of its own: `.github/ci/environment-only-tests-macos.txt`, under the same rules",
 		"`go_test_gate.py` takes that package pattern as an optional third argument; without it the gate covers every package of the module",
-		"Each macOS shard job has a limit of 90 minutes, so a test binary that hangs there also reaches the gate's limit of 40 minutes inside the job",
+		"Each macOS shard job has a limit of 120 minutes, so a test binary that hangs there also reaches the gate's limit of 60 minutes inside the job",
 		"The job `test on macOS`, the check that the branch rules require, checks the records of those shards in the same way; it runs on `ubuntu-24.04`, because it runs no test and no `go` command",
 		"The self-check holds that workflow file by its SHA-256 as well",
 		"A green macOS run is validation evidence that the tests of those packages that its list does not name pass on that runner image",
@@ -995,13 +996,16 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	assertContainsNone(t, "Go baseline stale CI denial", baselineDoc,
 		"no CI system introduced",
 		"skips exactly those entries",
+		"a time limit of 40 minutes",
+		"own limit of 90 minutes",
+		"takes up to 19 minutes on the current tree",
 	)
 	ciWorkflow := mustRead(t, ".github/workflows/go.yml")
 	assertContainsAll(t, "Go CI workflow matches the documented baseline", ciWorkflow,
 		"\n  pull_request:\n",
 		"\n  push:\n    branches:\n      - trunk_dev\n",
 		"runs-on: ubuntu-24.04",
-		"timeout-minutes: 90\n",
+		"timeout-minutes: 120\n",
 		"GOTOOLCHAIN: local",
 		"GOFLAGS: -mod=readonly",
 		"go-version-file: go.mod",
@@ -1030,7 +1034,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"\n  pull_request:\n",
 		"\n  push:\n    branches:\n      - trunk_dev\n",
 		"runs-on: macos-26",
-		"timeout-minutes: 90\n",
+		"timeout-minutes: 120\n",
 		"GOTOOLCHAIN: local",
 		"GOFLAGS: -mod=readonly",
 		"go-version-file: go.mod",
@@ -1076,7 +1080,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	// The time limit of each test binary that the gate starts, which the
 	// baseline doc states.
 	assertContainsAll(t, "Go CI gate test binary time limit", mustRead(t, ".github/ci/go_test_gate.py"),
-		"\nTIME_LIMIT = \"40m\"\n",
+		"\nTIME_LIMIT = \"60m\"\n",
 		"command = [\"go\", \"test\", \"-json\", \"-timeout=\" + TIME_LIMIT] + arguments\n",
 	)
 	for _, path := range []string{

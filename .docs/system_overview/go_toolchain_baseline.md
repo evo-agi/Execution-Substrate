@@ -183,16 +183,18 @@ it stopped: a test that is not listed, or the time limit of `go test`, stopped
 it. They also fail the run when the run of an entry for a subtest starts
 another test under the path of that entry.
 Every `go test` of the gate that runs tests gives each test binary a time
-limit of 40 minutes instead of the default of 10 of `go test`: the slowest
-package, `execution-substrate/scripts`, takes up to 19 minutes on the current
-tree and once went past an earlier limit of 20 minutes. Comparable runs of one
+limit of 60 minutes instead of the default of 10 of `go test`: the slowest
+package, `execution-substrate/scripts`, took up to 1597 seconds, about
+27 minutes, in its run on macOS with nothing skipped in the runs of 2026-12-11
+after the gate began to run in shards (run 48761307418), and once went past an
+earlier limit of 20 minutes. Comparable runs of one
 tree have differed by up to 1.49 times on a runner that was slower throughout,
 within 1 percent of the 1.5 times the limit assumes, and once by 1.88 times
 from a stall of about 8 minutes inside one run. The limit assumes a runner 50
 percent slower than the slowest run that ended, with one such stall on top;
 `.github/ci/go_test_gate.py` names the runs and says when that holds. A test binary
 that runs longer panics with the stacks of its goroutines inside the shard
-job's own limit of 90 minutes, so the log shows where it hung.
+job's own limit of 120 minutes, so the log shows where it hung.
 `.github/ci/go_test_gate_selftest.py` checks these behaviors on every run, in
 the job beside the shards. It also holds the workflow file by its SHA-256, so
 every edit of the workflow has to change that value in the same change.
@@ -218,8 +220,8 @@ self-check in one job, and the units of the gate for the packages that
 a list of its own: `.github/ci/environment-only-tests-macos.txt`, under the
 same rules. `go_test_gate.py` takes that package pattern as an optional
 third argument; without it the gate covers every package of the module. Each
-macOS shard job has a limit of 90 minutes, so a test binary that hangs there
-also reaches the gate's limit of 40 minutes inside the job. The job
+macOS shard job has a limit of 120 minutes, so a test binary that hangs there
+also reaches the gate's limit of 60 minutes inside the job. The job
 `test on macOS`, the check that the branch rules require, checks the records
 of those shards in the same way; it runs on `ubuntu-24.04`, because it runs no
 test and no `go` command.

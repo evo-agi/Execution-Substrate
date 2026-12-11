@@ -103,15 +103,14 @@ jobs:
     runs-on: macos-26
     # Each shard runs its units one after another. The limit has to leave
     # room for the time limit of each test binary in go_test_gate.py
-    # (TIME_LIMIT, 40 minutes) to stop a hung test inside the job, up to the
-    # last test binary of the shard, so that the log shows where it hung.
-    # Adding up the slowest of 12 runs of each unit, from 2026-12-08 to
-    # 2026-12-10, before the gate ran in shards, gives about 22 minutes. In
-    # the first two runs of the shards (runs 48689365261 and 48695240869,
-    # 2026-12-11) the last test binary of any shard started at most 23.0
-    # minutes in, 34.5 on a runner 50 percent slower, which makes 74.5 with
-    # its 40 minutes. 90 leaves room for the tests to grow.
-    timeout-minutes: 90
+    # (TIME_LIMIT, 60 minutes) to stop a hung test inside the job, up to the
+    # last test binary of the shard, so that the log shows where it hung. In
+    # the 16 runs of this workflow of 2026-12-11 that ran every shard and
+    # passed (48689365261 to 48781126576) the last test binary of any shard
+    # started at most 27.7 minutes into its job (the shard scripts-observed
+    # of run 48761307418), 41.6 on a runner 50 percent slower, which makes
+    # 101.6 with its 60 minutes. 120 leaves room for the tests to grow.
+    timeout-minutes: 120
     strategy:
       # Every shard runs to its end, so one run of the workflow shows every
       # failure.

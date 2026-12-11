@@ -73,11 +73,11 @@ ROOT_STEP = os.path.join(HERE, "go_test_as_root.py")
 WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go.yml")
 # SHA-256 of that file as it was last reviewed. See
 # test_the_workflow_file_is_the_text_that_was_reviewed.
-WORKFLOW_SHA256 = "8e3563688273b6ab44be0d8b4954c263a4d8f0078eef0c15899aa87139a56b17"
+WORKFLOW_SHA256 = "292983825d7a8c744f7b4afef754cf2def8ac7a3540377274eb02f59d81b4409"
 # The workflow that runs the gate on macOS, and its SHA-256 as it was last
 # reviewed. See MacOSWorkflowKeepsWhatTheGateDependsOn.
 MACOS_WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go-macos.yml")
-MACOS_WORKFLOW_SHA256 = "e4a4200d47f8b82ef261257bd1d6d6eeb534dcfc6e994df7d7e1d39e39a03efc"
+MACOS_WORKFLOW_SHA256 = "66267f09fa6b8feeda2187677adfec44c0df2f36fdaafa489e5b9dbdde147bcc"
 
 PASS = "pass"
 FAIL = "fail"
@@ -1069,11 +1069,11 @@ class GateCase(unittest.TestCase):
 
     def time_limited(self, output):
         """Require every go test of the gate that runs tests to give each test
-        binary the gate's time limit of 40 minutes, not go test's default.
+        binary the gate's time limit of 60 minutes, not go test's default.
         Return how many such go tests the gate started."""
         runs = re.findall(r"(?m)^\+ (?:\S+=\S+ )*go test -json(.*)$", output)
         for rest in runs:
-            self.assertTrue(rest.startswith(" -timeout=40m -count=1 "), output)
+            self.assertTrue(rest.startswith(" -timeout=60m -count=1 "), output)
         return len(runs)
 
     def refused(self, listing, reason, packages=BASE, files=None, before_any_go_command=False):
@@ -1135,8 +1135,8 @@ class GateCase(unittest.TestCase):
 
     def package_runs(self, output, *commands):
         """Require exactly the given runs of whole packages, in that order. A
-        command is what follows "go test -json -timeout=40m -count=1 "."""
-        found = re.findall(r"(?m)^\+ go test -json -timeout=40m -count=1 ((?!-run ).*)$", output)
+        command is what follows "go test -json -timeout=60m -count=1 "."""
+        found = re.findall(r"(?m)^\+ go test -json -timeout=60m -count=1 ((?!-run ).*)$", output)
         self.assertEqual(found, list(commands), output)
         self.assertEqual(output.count("::group::Run of "), len(commands), output)
 
@@ -1246,7 +1246,7 @@ class GateCase(unittest.TestCase):
         What the gate wrote for those runs must be gone when it has ended.
         """
         runs = re.findall(
-            r"(?m)^\+ GO_TEST_GATE_SKIPPED_NAMES=(\S+) go test -json -timeout=40m -count=1 "
+            r"(?m)^\+ GO_TEST_GATE_SKIPPED_NAMES=(\S+) go test -json -timeout=60m -count=1 "
             r"-overlay (\S+) -skip \S+ (\S+)$",
             output,
         )
@@ -1689,7 +1689,7 @@ class GateSkipsExactlyTheListedSubtest(GateCase):
 
 
 class GateGivesEveryTestBinaryItsTimeLimit(GateCase):
-    # Every go test of the gate that runs tests passes -timeout=40m, so go
+    # Every go test of the gate that runs tests passes -timeout=60m, so go
     # test's default of 10 minutes does not stop a slow package. check()
     # holds every run of every case to that. This case has each kind of run
     # of the mode gate; the runs of the mode still-failing are matched with
@@ -3042,7 +3042,7 @@ class ListedTestsMustStillFail(GateCase):
         )
         # One go test for each entry, also for two entries of one package.
         self.assertEqual(
-            re.findall(r"(?m)^\+ go test -json -timeout=40m -count=1 -run (\S+) (\S+)$", output),
+            re.findall(r"(?m)^\+ go test -json -timeout=60m -count=1 -run (\S+) (\S+)$", output),
             [
                 ("'^TestListed$'", "synth/a"),
                 ("'^TestPreflight$/^rejects_missing_tool$'", "synth/a"),
@@ -4195,7 +4195,7 @@ class ShardsRunEveryUnitOnce(unittest.TestCase):
         # Every go test that runs tests gives each test binary the time limit.
         for output in result.output.values():
             for rest in re.findall(r"(?m)^\+ (?:\S+=\S+ )*go test -json(.*)$", output):
-                self.assertTrue(rest.startswith(" -timeout=40m -count=1 "), output)
+                self.assertTrue(rest.startswith(" -timeout=60m -count=1 "), output)
         # Together the shards ran the tests that the two modes run.
         _, gate_ran, gate_output = run_gate("gate", SHARDED, SHARDED_LIST)
         _, still_ran, still_output = run_gate("still-failing", SHARDED, SHARDED_LIST)
