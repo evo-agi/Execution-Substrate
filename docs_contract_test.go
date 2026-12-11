@@ -15275,5 +15275,6 @@ func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 		"The floor refuses older trust from any source")
 	runbook := compactText(mustRead(t, ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md"))
 	assertContainsAll(t, "revocation runbook operator rule", runbook,
-		"Never restore EGS to an older configuration and never lower `publication.update_revision`")
+		"Never restore EGS to an older configuration and never lower `publication.update_revision`",
+		"if EGS serves older lists that ES's floor still allows (the lists it admitted, or lists under a sequence between those and the revocation's) before a restarted ES admits the revocation, that path admits them and treats them as current.")
 }
