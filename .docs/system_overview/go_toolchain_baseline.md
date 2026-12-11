@@ -148,7 +148,8 @@ commit below it. A pull request that fails it needs a sync with `trunk_dev`,
 and the sync needs a check. In a run for a pull request into `trunk_dev` the
 step checks GitHub's test merge of the pull request the same way, so a pull
 request that is behind `trunk_dev` and changed a file that `trunk_dev` changed
-too fails there. In a push run it has nothing to check, and a merge group for
+too fails there, unless its version of that file already holds the change of
+`trunk_dev`. In a push run it has nothing to check, and a merge group for
 any other branch fails it. The job checks out the whole history for it. The
 self-check holds `merged_files_check.py` by its SHA-256, so two changes of it
 cannot merge without a conflict.

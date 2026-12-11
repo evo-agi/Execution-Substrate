@@ -948,7 +948,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"A file that both `trunk_dev` and the pull request changed after the pull request's base is merged in that commit from two versions, and no review saw what came of it",
 		"So the job that builds and vets first runs `.github/ci/merged_files_check.py`, which fails unless the commit under test holds every file that the pull request changes exactly as it is at the head of the pull request, and every other file exactly as it is in the commit below it",
 		"A pull request that fails it needs a sync with `trunk_dev`, and the sync needs a check",
-		"In a run for a pull request into `trunk_dev` the step checks GitHub's test merge of the pull request the same way, so a pull request that is behind `trunk_dev` and changed a file that `trunk_dev` changed too fails there",
+		"In a run for a pull request into `trunk_dev` the step checks GitHub's test merge of the pull request the same way, so a pull request that is behind `trunk_dev` and changed a file that `trunk_dev` changed too fails there, unless its version of that file already holds the change of `trunk_dev`",
 		"In a push run it has nothing to check, and a merge group for any other branch fails it",
 		"The job checks out the whole history for it",
 		"The self-check holds `merged_files_check.py` by its SHA-256, so two changes of it cannot merge without a conflict",

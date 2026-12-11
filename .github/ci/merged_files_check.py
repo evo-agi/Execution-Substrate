@@ -44,15 +44,24 @@ Events:
   the workflow checked out. Its second parent has to be the head of the pull
   request, and it is H. This run warns early: a pull request that is behind
   BRANCH and changed a file that BRANCH changed too fails here, as it would
-  in the queue.
+  in the queue, unless its version of that file already holds the change of
+  BRANCH.
 - pull_request into any other branch, and push: there is nothing to check.
   The check says so and passes.
 Any other event fails with status 2, so that a new trigger of the workflow
 has to come here first.
 
-A path in a message has every backslash doubled, and every tab, newline,
-other control character and byte that is not UTF-8 written as a backslash
-and t, n or xNN, so that each message stays on one line.
+A path in a message has every backslash doubled; every tab and newline
+written as a backslash and t or n; every other control character of ASCII
+(U+0000-U+001F, U+007F) as a backslash and xNN; every C1 control character
+(U+0080-U+009F) as a backslash and uNNNN; and every byte that is not UTF-8 as
+a backslash and xNN, with NN 80 or above. So each message stays on one line,
+and an escape names a character or a byte without doubt.
+
+Exit status: 0 when the check passes or has nothing to check; 1 when the
+commit under test fails it, or the repository is not as the check needs
+(shallow, HEAD not the event's commit, a git command failed); 2 when the
+event or the arguments are not as described.
 """
 
 import json
@@ -136,6 +145,9 @@ def shown(path):
             out.append("\\n")
         elif code < 32 or code == 127:
             out.append("\\x%02x" % code)
+        elif 0x80 <= code <= 0x9F:
+            # The C1 controls, as \uNNNN: \xNN at 80 and above is a byte.
+            out.append("\\u%04x" % code)
         elif 0xDC80 <= code <= 0xDCFF:
             # surrogateescape keeps a byte that is not UTF-8 as U+DC80 + byte.
             out.append("\\x%02x" % (code - 0xDC00))
