@@ -62,8 +62,10 @@ other job whatever happened to them, and that the shards of the matrix are
 exactly those of the shard file.
 """
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -4694,7 +4696,7 @@ class RootStepRunsExactlyTheListedTests(unittest.TestCase):
 MERGED_FILES = os.path.join(HERE, "merged_files_check.py")
 # SHA-256 of that file as it was last reviewed. See
 # test_the_check_is_the_text_that_was_reviewed.
-MERGED_FILES_SHA256 = "288cf1a9d739325395aad34fef98fd07f85bd42ec0ae791d2421d8827c13e77c"
+MERGED_FILES_SHA256 = "be7abe035d3128948cb322379674d9611cb983e74db58845f435a2b6269f65f8"
 # Ten lines, so that two sides can change lines far apart and git merges
 # them without a conflict.
 TEN_LINES = "".join("line %d\n" % number for number in range(1, 11))
@@ -4753,8 +4755,8 @@ class MergedFilesRepository:
 
 
 def run_merged_files(base, trunk, pull, made="squash", after=None, event_name=None,
-                     event=None, moved_head=None, shallow=False, before=None, pull_ref=True,
-                     directory=None, number=7):
+                     event=None, moved_head=None, shallow=0, before=None, pull_ref=True,
+                     directory=None, number=7, origin_gone=False):
     """Build a repository and run merged_files_check.py in a full clone of it.
 
     base is the files of the first commit on trunk_dev. trunk and pull are
@@ -4774,8 +4776,11 @@ def run_merged_files(base, trunk, pull, made="squash", after=None, event_name=No
     then it is called with (tested, trunk, head) and returns the event.
     pull_ref False leaves origin without refs/pull/N/head. directory, when
     given, is the folder of the clone, relative to its top, that the check
-    runs in. number is the pull request's number N. Returns a
-    MergedFilesRepository."""
+    runs in. number is the pull request's number N. shallow, when not 0, is
+    the depth of the clone, which then holds only the commit under test and
+    that many commits below it, less one. origin_gone points origin of the
+    clone at a folder that does not exist, so that a fetch fails with an
+    error of several lines. Returns a MergedFilesRepository."""
     result = MergedFilesRepository()
     with tempfile.TemporaryDirectory() as root:
         work = os.path.join(root, "work")
@@ -4830,12 +4835,14 @@ def run_merged_files(base, trunk, pull, made="squash", after=None, event_name=No
         git_in(origin, "update-ref", queue, tested)
         checkout = os.path.join(root, "checkout")
         if shallow:
-            git_in(root, "clone", "-q", "--depth", "1", "--branch",
+            git_in(root, "clone", "-q", "--depth", str(shallow), "--branch",
                    queue[len("refs/heads/"):], "file://" + origin, checkout)
         else:
             git_in(root, "clone", "-q", "--no-checkout", origin, checkout)
             git_in(checkout, "fetch", "-q", "origin", queue)
         git_in(checkout, "checkout", "-q", "--detach", tested)
+        if origin_gone:
+            git_in(checkout, "remote", "set-url", "origin", os.path.join(root, "gone"))
         if event_name is None:
             event_name = "merge_group" if made == "squash" else "pull_request"
         if event is not None:
@@ -5031,6 +5038,18 @@ class MergedFilesCheckHoldsTheCommitToThePullRequestsFiles(unittest.TestCase):
                         after=after)
                     self.assertFailsOn(result, self.BEYOND % "a")
 
+    def test_an_error_of_several_lines_stays_in_its_one_error_line(self):
+        # GitHub's runner reads %0A in the text of an ::error:: line as a
+        # line break of the annotation, so git's error of several lines
+        # stays in it, and nothing of it goes to lines of its own.
+        result = run_merged_files({"a": "a\n"}, [], [{"a": "a2\n"}], origin_gone=True)
+        self.assertEqual(result.status, 1, result.output)
+        lines = result.output.rstrip("\n").split("\n")
+        self.assertEqual(len(lines), 1, result.output)
+        self.assertTrue(lines[0].startswith("::error::merged files: git fetch "), lines[0])
+        self.assertIn("%0A", lines[0])
+        self.assertNotIn("\r", lines[0])
+
     def test_a_git_command_that_fails_fails_the_check_and_names_it(self):
         result = run_merged_files({"a": "a\n"}, [], [{"a": "a2\n"}], pull_ref=False)
         self.assertEqual(result.status, 1, result.output)
@@ -5060,6 +5079,39 @@ class MergedFilesCheckHoldsTheCommitToThePullRequestsFiles(unittest.TestCase):
         ordered = sorted(names, key=lambda name: name.encode("utf-8"))
         self.assertFailsOn(result, *[self.NOT_HELD % shown.get(name, name) for name in ordered])
 
+    def test_a_percent_sign_in_a_path_is_written_for_the_runner_in_the_error_line(self):
+        # The log line shows the path as it is; the ::error:: line writes %
+        # as %25, which GitHub's runner reads back as %. Unescaped, "a%0Ab"
+        # would show in the annotation as two lines, "a" and "b".
+        names = ["a%0Ab", "a%25b"]
+        result = run_merged_files(
+            dict((name, TEN_LINES) for name in names),
+            [dict((name, set_line(TEN_LINES, 1, "trunk_dev")) for name in names)],
+            [dict((name, set_line(TEN_LINES, 10, "pull request")) for name in names)])
+        self.assertEqual(result.status, 1, result.output)
+        self.assertIn("merged files: a%0Ab: the commit under test does not hold", result.output)
+        self.assertIn("merged files: a%25b: the commit under test does not hold", result.output)
+        errors = [line for line in result.output.split("\n") if line.startswith("::error::")]
+        self.assertEqual(len(errors), 1, result.output)
+        self.assertIn("(2 paths differ, first a%250Ab); sync the pull request with trunk_dev "
+                      "and get the sync checked", errors[0])
+
+    def test_the_text_of_an_error_line_is_written_as_the_runner_reads_it(self):
+        # emit() writes %, CR and LF of an ::error:: line's text as %25, %0D
+        # and %0A, which GitHub's runner reads back; other lines as they are.
+        spec = importlib.util.spec_from_file_location("merged_files_check", MERGED_FILES)
+        check = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(check)
+        for text, written in (
+            ("::error::a\rb\nc%0Ad", "::error::a%0Db%0Ac%250Ad\n"),
+            ("merged files: a\rb%", "merged files: a\rb%\n"),
+        ):
+            with self.subTest(text=text):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    check.emit(text)
+                self.assertEqual(out.getvalue(), written)
+
     def test_a_path_is_shown_with_each_byte_that_is_not_text_escaped(self):
         # File names that macOS refuses (bytes that are not UTF-8) cannot be
         # made in a test repository there, so the function that shows a path
@@ -5077,6 +5129,12 @@ class MergedFilesCheckHoldsTheCommitToThePullRequestsFiles(unittest.TestCase):
             # above always names a byte that is not UTF-8; U+00A0 is no control.
             (b"nel\xc2\x85x \xc2\x80 \xc2\x9f \xc2\xa0", "nel\\u0085x \\u0080 \\u009f \u00a0"),
             (b"\x85-byte", "\\x85-byte"),
+            # Format characters and the line and paragraph separators: a
+            # right-to-left override would show the path in another order.
+            ("rlo\u202egp.exe".encode("utf-8"), "rlo\\u202egp.exe"),
+            ("zero\u200bwidth\ufeff".encode("utf-8"), "zero\\u200bwidth\\ufeff"),
+            ("ls\u2028ps\u2029".encode("utf-8"), "ls\\u2028ps\\u2029"),
+            ("\U000e0001tag".encode("utf-8"), "\\U000e0001tag"),
             (b"\xc3\xa4-umlaut \xe2\x82\xac", "\u00e4-umlaut \u20ac"),
             (b"latin1-\xe4", "latin1-\\xe4"),
             (b"cut-\xc3", "cut-\\xc3"),
@@ -5133,11 +5191,15 @@ class MergedFilesCheckHoldsTheCommitToThePullRequestsFiles(unittest.TestCase):
                       % result.tested, result.output)
 
     def test_a_shallow_checkout_is_refused(self):
-        # In the queue (squash) and in the test merge of a pull request.
-        for made in ("squash", "merge"):
-            with self.subTest(made=made):
-                result = run_merged_files({"a": "a\n"}, [], [{"a": "a2\n"}], made=made,
-                                          shallow=True)
+        # In the queue (squash) and in the test merge of a pull request; at
+        # depth 1, where the commit under test has no parent in the clone,
+        # and at depth 3, where its parents are there but not the history
+        # below them.
+        for made, depth in (("squash", 1), ("merge", 1), ("squash", 3), ("merge", 3)):
+            with self.subTest(made=made, depth=depth):
+                result = run_merged_files({"a": "a\n"}, [{"a": "a2\n"}, {"t": "t\n"}],
+                                          [{"b": "b\n"}, {"b": "b2\n"}], made=made,
+                                          shallow=depth)
                 self.assertEqual(result.status, 1, result.output)
                 self.assertIn("::error::merged files: the repository is shallow; check out the "
                               "full history (fetch-depth: 0)\n", result.output)
@@ -5176,6 +5238,17 @@ class MergedFilesCheckHoldsTheCommitToThePullRequestsFiles(unittest.TestCase):
         self.assertEqual(result.status, 1, result.output)
         self.assertIn("::error::merged files: HEAD %s is not the commit of the merge group\n"
                       % result.tested, result.output)
+
+        # In a pull_request run too, Q is the first parent of the test merge,
+        # not pull_request.base.sha.
+        def other_base_sha(tested, trunk, head):
+            return {"pull_request": {"number": 7, "base": {"ref": "trunk_dev", "sha": head},
+                                     "head": {"sha": head}}}
+        result = run_merged_files({"a": "a\n", "b": "b\n"}, [{"a": "a2\n"}], [{"b": "b2\n"}],
+                                  made="merge", event=other_base_sha, event_name="pull_request")
+        self.assertPasses(result)
+        self.assertIn("merged files: commit %s is %s with" % (result.tested, result.trunk),
+                      result.output)
 
         def other_head(tested, trunk, head):
             return {"pull_request": {"number": 7, "base": {"ref": "trunk_dev"},
@@ -5276,6 +5349,16 @@ class MergedFilesCheckHoldsTheCommitToThePullRequestsFiles(unittest.TestCase):
              "pull_request.number of the event is not a pull request number"),
             ("pull_request", {"pull_request": {"number": 7, "head": {"sha": sha}}},
              "the event has no pull_request.base.ref"),
+            # base_ref is read under merge_group only, never from the top level.
+            ("merge_group", {"base_ref": "refs/heads/trunk_dev",
+                             "merge_group": dict(group, base_ref="refs/heads/main")},
+             "merge_group.base_ref is 'refs/heads/main', not"),
+            # A value on the way that is not an object.
+            ("merge_group", {"merge_group": "head_ref"}, "the event has no merge_group.head_ref"),
+            ("pull_request", {"pull_request": dict(request, base=["ref"])},
+             "the event has no pull_request.base.ref"),
+            ("pull_request", {"pull_request": dict(request, head="sha")},
+             "the event has no pull_request.head.sha"),
         ]
         for event_name, payload, message in cases:
             with self.subTest(event_name=event_name, payload=payload):
@@ -5416,6 +5499,23 @@ class WorkflowChecks:
             workflow_triggers(self.raw),
             ["pull_request:", "merge_group:", "push:", "branches:", "- trunk_dev"],
         )
+        # The same block as the file writes it: each event at the level of
+        # the events, and the branch filter under push only.
+        self.assertIn(
+            "\non:\n  pull_request:\n  merge_group:\n  push:\n    branches:\n      - trunk_dev\n\n",
+            self.raw.decode("utf-8"),
+        )
+
+    def test_no_default_shell_or_folder_changes_how_a_run_step_runs(self):
+        # "defaults: run: shell:" at the level of the workflow or of a job,
+        # or "shell:" or "working-directory:" in a step, changes what every
+        # command of those steps does ("shell: true {0}" makes each one pass).
+        # The keys are refused at any level and in any YAML spelling that a
+        # line shows: plain, quoted, or in a flow mapping.
+        key = re.compile("(?:^|[\\s{,])[\"']?(?:defaults|shell|working-directory)[\"']?\\s*:")
+        self.assertEqual(
+            [line for line in self.lines if not line.startswith("#") and key.search(line)], []
+        )
 
     def test_every_action_is_pinned_to_a_full_commit_sha(self):
         uses = [line for line in self.lines if line.startswith(("uses:", "- uses:"))]
@@ -5554,12 +5654,30 @@ class WorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
         self.assertEqual(
             step, ["- name: Merged files are the pull request's own", "run: " + command]
         )
+        # The same step as the file writes it, indentation and all. YAML folds
+        # a deeper line that follows the command into it, even one that starts
+        # with "- ", and even after an empty line; a comment at the indentation
+        # of the steps ends it. So the command is followed by an empty line and
+        # such a comment.
+        self.assertIn(
+            "\n      - name: Merged files are the pull request's own\n        run: %s\n\n      # "
+            % command,
+            self.raw.decode("utf-8"),
+        )
         # That step needs the whole history. The other jobs check out only
         # the commit under test.
         self.assertEqual(
             [line for line in self.lines if line.startswith("fetch-depth:")], ["fetch-depth: 0"]
         )
         self.assertIn("fetch-depth: 0", self.job["check"])
+        # ... and it belongs to the checkout step, not to a later one.
+        start = self.job["check"].index("- name: Check out")
+        checkout = []
+        for line in self.job["check"][start + 1:]:
+            if line.startswith("- "):
+                break
+            checkout.append(line)
+        self.assertIn("fetch-depth: 0", checkout)
 
     def test_the_tests_as_root_follow_the_self_check_and_no_test_step_calls_sudo(self):
         commands = commands_of(self.job["check"])

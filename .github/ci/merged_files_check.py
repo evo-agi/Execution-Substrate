@@ -53,10 +53,16 @@ has to come here first.
 
 A path in a message has every backslash doubled; every tab and newline
 written as a backslash and t or n; every other control character of ASCII
-(U+0000-U+001F, U+007F) as a backslash and xNN; every C1 control character
-(U+0080-U+009F) as a backslash and uNNNN; and every byte that is not UTF-8 as
-a backslash and xNN, with NN 80 or above. So each message stays on one line,
-and an escape names a character or a byte without doubt.
+(U+0000-U+001F, U+007F) as a backslash and xNN; every other character of the
+Unicode categories Cc, Cf, Zl and Zp (the C1 controls, format characters such
+as the bidirectional overrides, the line and paragraph separators) as a
+backslash and uNNNN, or UNNNNNNNN above U+FFFF; and every byte that is not
+UTF-8 as a backslash and xNN, with NN 80 or above. So each message stays on
+one line, shows the path's characters in the order of its bytes, and an
+escape names a character or a byte without doubt. GitHub's runner reads
+%25, %0D and %0A in the text of an ::error:: line as %, CR and LF, so that
+text has every %, CR and LF written so, and a git error of several lines
+stays in its one ::error:: line.
 
 Exit status: 0 when the check passes or has nothing to check; 1 when the
 commit under test fails it, or the repository is not as the check needs
@@ -68,6 +74,7 @@ import json
 import re
 import subprocess
 import sys
+import unicodedata
 
 NAME = "merged files"
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -85,6 +92,11 @@ class CheckError(Exception):
 
 
 def emit(text):
+    if text.startswith("::error::"):
+        # The rest of an ::error:: line is the data of a workflow command:
+        # the runner turns %25, %0D and %0A back into %, CR and LF.
+        text = "::error::" + (
+            text[len("::error::"):].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
     sys.stdout.write(text + "\n")
     sys.stdout.flush()
 
@@ -131,9 +143,16 @@ def entries(sha):
     return found
 
 
+# Characters a path shows escaped: the controls (C0, DEL, C1), the format
+# characters (such as the bidirectional overrides and the zero-width ones),
+# and the line and paragraph separators.
+ESCAPED_CATEGORIES = ("Cc", "Cf", "Zl", "Zp")
+
+
 def shown(path):
     """Return path for a message, decoded as UTF-8, with every backslash,
-    control character and byte that is not UTF-8 escaped."""
+    every character of ESCAPED_CATEGORIES and every byte that is not UTF-8
+    escaped."""
     out = []
     for character in path.decode("utf-8", "surrogateescape"):
         code = ord(character)
@@ -143,14 +162,14 @@ def shown(path):
             out.append("\\t")
         elif character == "\n":
             out.append("\\n")
-        elif code < 32 or code == 127:
-            out.append("\\x%02x" % code)
-        elif 0x80 <= code <= 0x9F:
-            # The C1 controls, as \uNNNN: \xNN at 80 and above is a byte.
-            out.append("\\u%04x" % code)
         elif 0xDC80 <= code <= 0xDCFF:
             # surrogateescape keeps a byte that is not UTF-8 as U+DC80 + byte.
             out.append("\\x%02x" % (code - 0xDC00))
+        elif code < 32 or code == 127:
+            out.append("\\x%02x" % code)
+        elif unicodedata.category(character) in ESCAPED_CATEGORIES:
+            # As \uNNNN or \UNNNNNNNN: \xNN at 80 and above is a byte.
+            out.append("\\u%04x" % code if code <= 0xFFFF else "\\U%08x" % code)
         else:
             out.append(character)
     return "".join(out)
