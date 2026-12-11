@@ -13,6 +13,13 @@ import (
 	"execution-substrate/ars/store"
 )
 
+// writeIndexFile and syncIndexInPlace are how the index reaches the disk,
+// through ars/store's durable writes. Tests replace them to see that it does.
+var (
+	writeIndexFile   = store.WriteFileAtomically
+	syncIndexInPlace = store.SyncInPlace
+)
+
 type FileIndex struct {
 	path    string
 	entries map[string]Entry
@@ -49,6 +56,15 @@ func Load(path string) (*FileIndex, error) {
 		if err := validateEntry(artifactDigest, entry); err != nil {
 			return nil, err
 		}
+	}
+
+	// An earlier ARS process may have renamed a new index into place and
+	// stopped before syncing it. This process serves that index, and answers
+	// a registration it already holds as registered, so it syncs the index
+	// and its directory before serving. It also proves at startup that ARS
+	// can open the index directory, which every registration syncs.
+	if err := syncIndexInPlace(path, filepath.Dir(path)); err != nil {
+		return nil, fmt.Errorf("sync artifact index: %w", err)
 	}
 
 	return &FileIndex{
@@ -155,39 +171,8 @@ func persistEntries(path string, entries map[string]Entry) error {
 	}
 	payload = append(payload, '\n')
 
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("create artifact index directory: %w", err)
-	}
-
-	tempFile, err := os.CreateTemp(filepath.Dir(path), ".artifact-index-*")
-	if err != nil {
-		return fmt.Errorf("create temp artifact index: %w", err)
-	}
-
-	tempPath := tempFile.Name()
-	cleanupTemp := true
-	defer func() {
-		if cleanupTemp {
-			_ = os.Remove(tempPath)
-		}
-	}()
-
-	if _, err := tempFile.Write(payload); err != nil {
-		tempFile.Close()
-		return fmt.Errorf("write temp artifact index: %w", err)
-	}
-	if err := tempFile.Chmod(0o600); err != nil {
-		tempFile.Close()
-		return fmt.Errorf("chmod temp artifact index: %w", err)
-	}
-	if err := tempFile.Close(); err != nil {
-		return fmt.Errorf("close temp artifact index: %w", err)
-	}
-
-	if err := os.Rename(tempPath, path); err != nil {
+	if err := writeIndexFile(path, payload, ".artifact-index-", filepath.Dir(path)); err != nil {
 		return fmt.Errorf("commit artifact index: %w", err)
 	}
-
-	cleanupTemp = false
 	return nil
 }

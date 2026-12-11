@@ -195,7 +195,9 @@ control_plane_operator_user() {
 # In the container, as ARS's identity, it then:
 #   1. changes into every directory on the way to the storage root and to the
 #      index directory;
-#   2. creates and removes a file in the index directory, and reads the index;
+#   2. creates a file in the index directory, finds it again by listing that
+#      directory (ARS opens it for reading to sync it after every write of the
+#      index), removes it, and reads the index;
 #   3. walks the storage root: creates a file in every directory, finds it
 #      again by listing that directory, and opens every regular file for
 #      reading. Any other entry (a symbolic link, FIFO, socket or device) is
@@ -374,11 +376,19 @@ reach() {
     fi
   done
 }
+# A directory the kernel does not let ARS list expands no pattern, so the file
+# just created there is not found; the names are compared without the
+# directory, which may be written with a different number of slashes.
 writable() {
+  local e found=
   current_tmp=$(mktemp -p "$1" .ars-storage-check.XXXXXX 2>/dev/null) || {
     current_tmp=
     refuse "$2" "$1" "ARS cannot create files in this directory"
   }
+  for e in "$1"/.ars-storage-check.*; do
+    [ "${e##*/}" != "${current_tmp##*/}" ] || found=1
+  done
+  [ -n "$found" ] || refuse "$2" "$1" "ARS cannot list this directory"
   rm -f -- "$current_tmp" 2>/dev/null || refuse remove "$1" "ARS cannot remove its own file from this directory"
   current_tmp=
 }

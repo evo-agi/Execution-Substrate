@@ -168,6 +168,21 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			},
 		},
 		{
+			// The identity may create files in the index directory and search
+			// it through the other class, but not list it. ARS opens that
+			// directory for reading to sync it after every write of the
+			// index, so it could not register an artifact.
+			name: "index directory the container identity cannot list refused", idMode: "fake", fakeUID: "4242", fakeGID: "4343", wantEvents: checkRefusalEvents,
+			refusal: "ARS storage check failed: ARS cannot list this directory as 4242:4343", fix: "index directory", hintUser: "4242:4343",
+			arrange: func(t *testing.T, storage, index string) {
+				for path, mode := range map[string]os.FileMode{filepath.Dir(index): 0o773, index: 0o644} {
+					if err := os.Chmod(path, mode); err != nil {
+						t.Fatal(err)
+					}
+				}
+			},
+		},
+		{
 			// Storage the caller owns and shares with the identity's GID,
 			// which is the caller's primary GID. The identity is another UID,
 			// so only the group class lets it in. Python cannot read ACLs

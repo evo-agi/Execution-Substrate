@@ -91,6 +91,8 @@ Structured logs for those events should include only the minimal correlation and
 
 Additional bounded fields may be included only if they remain operational and non-sensitive.
 
+AGS logs one more event at its outbound boundary to ARS: `artifact_registry_failure`, when an upload or registration failed and AGS answered its caller `503 artifact_registry_unavailable` without ARS's details (`.docs/system_overview/contracts.md`, section 5). Besides `trace_id`, `request_id`, `service`, `dependency` and the step, it carries ARS's HTTP status, the `error` and `digest` fields of ARS's JSON answer and the number of answer bytes AGS read, or the transport error; each text field is cut at 512 bytes. It does not carry ARS's answer.
+
 The minimal status classification for observability events is:
 
 - `success`

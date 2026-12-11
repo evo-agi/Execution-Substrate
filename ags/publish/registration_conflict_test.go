@@ -161,24 +161,21 @@ func TestRegistrationBlobFailuresAreNotArtifactConflicts(t *testing.T) {
 		if publishErr == nil || publishErr.Status != http.StatusServiceUnavailable || publishErr.Code != codeDependencyError {
 			t.Fatalf("%s: got %+v, want 503 artifact_registry_unavailable", name, publishErr)
 		}
-		if !strings.HasPrefix(publishErr.Message, "register discovery sha256:") || !strings.Contains(publishErr.Message, `: unexpected status 409 body=`) {
-			t.Fatalf("%s: message %q lost the dependency error's shape", name, publishErr.Message)
-		}
+		requireRegistryRefusalMessage(t, publishErr.Message, http.StatusConflict, "the registration of discovery record sha256:", body)
 	}
 }
 
-// Only the registration conflict changes: every other registry answer and a
-// registry that does not answer keep 503 artifact_registry_unavailable with
-// the message they had before.
+// Only the registration conflict is a 409: every other registry answer and a
+// registry that does not answer keep 503 artifact_registry_unavailable, with
+// a message that names the step and the registry's status but not its answer
+// (registry_answer_test.go).
 func TestOtherRegistryFailuresStayRegistryUnavailable(t *testing.T) {
 	for _, status := range []int{http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable} {
 		publishErr, _ := publishAgainstRegistry(t, http.StatusCreated, status, `{"error":"refused"}`)
 		if publishErr == nil || publishErr.Status != http.StatusServiceUnavailable || publishErr.Code != codeDependencyError {
 			t.Fatalf("registration answered %d: got %+v, want 503 artifact_registry_unavailable", status, publishErr)
 		}
-		if !strings.HasPrefix(publishErr.Message, "register discovery sha256:") || !strings.Contains(publishErr.Message, `: unexpected status `) || !strings.HasSuffix(publishErr.Message, `body={"error":"refused"}`) {
-			t.Fatalf("registration answered %d: message %q lost its earlier shape", status, publishErr.Message)
-		}
+		requireRegistryRefusalMessage(t, publishErr.Message, status, "the registration of discovery record sha256:", `{"error":"refused"}`)
 	}
 
 	// A blob upload the registry refuses with 409 is not a registration
@@ -205,25 +202,25 @@ func TestOtherRegistryFailuresStayRegistryUnavailable(t *testing.T) {
 func TestRegistrationErrorReadsTheRegistryStatus(t *testing.T) {
 	const digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 	answer := alreadyRegisteredAnswer(digest)
-	conflict := registrationError(digest, &registryStatusError{operation: "register discovery x", status: http.StatusConflict, body: answer})
+	conflict := registrationError(context.Background(), digest, &registryStatusError{operation: "register discovery x", status: http.StatusConflict, body: answer})
 	if conflict.Status != http.StatusConflict || conflict.Code != codeArtifactConflict {
 		t.Fatalf("409 = %+v", conflict)
 	}
-	wrapped := registrationError(digest, wrapError(&registryStatusError{operation: "register discovery x", status: http.StatusConflict, body: answer}))
+	wrapped := registrationError(context.Background(), digest, wrapError(&registryStatusError{operation: "register discovery x", status: http.StatusConflict, body: answer}))
 	if wrapped.Status != http.StatusConflict {
 		t.Fatalf("wrapped 409 = %+v", wrapped)
 	}
 	for _, status := range []int{http.StatusOK, http.StatusBadRequest, http.StatusInternalServerError} {
-		other := registrationError(digest, &registryStatusError{operation: "register discovery x", status: status, body: answer})
+		other := registrationError(context.Background(), digest, &registryStatusError{operation: "register discovery x", status: status, body: answer})
 		if other.Status != http.StatusServiceUnavailable || other.Code != codeDependencyError {
 			t.Fatalf("the already-registered body with status %d = %+v, want the dependency error", status, other)
 		}
 	}
-	bare := registrationError(digest, &registryStatusError{operation: "register discovery x", status: http.StatusConflict, body: "{}"})
+	bare := registrationError(context.Background(), digest, &registryStatusError{operation: "register discovery x", status: http.StatusConflict, body: "{}"})
 	if bare.Status != http.StatusServiceUnavailable {
 		t.Fatalf("a 409 without the already-registered answer = %+v, want the dependency error", bare)
 	}
-	plain := registrationError(digest, errString("register discovery x: unexpected status 409 body="+answer))
+	plain := registrationError(context.Background(), digest, errString("register discovery x: unexpected status 409 body="+answer))
 	if plain.Status != http.StatusServiceUnavailable || plain.Code != codeDependencyError {
 		t.Fatalf("an error that only says 409 in its text = %+v, want the dependency error", plain)
 	}
