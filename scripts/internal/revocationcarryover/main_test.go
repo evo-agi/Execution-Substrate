@@ -41,6 +41,15 @@ const (
 	// egsPrivateKeyMarker is EGS's private key (an Ed25519 seed) in the
 	// fixture's egs.json; no output may hold it.
 	egsPrivateKeyMarker = "c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00"
+
+	// otherVerificationKeyHex is the public key of the Ed25519 seed
+	// 0x00, 0x01, ..., 0x1f: the key of es.json's verification parts the
+	// command does not read.
+	otherVerificationKeyHex = "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"
+	// knownAGSKeyHex is the public key of the seed 0x11 repeated, the AGS key
+	// the repository's example configurations once published
+	// (internal/knownkeys).
+	knownAGSKeyHex = "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
 )
 
 type indexEntry struct {
@@ -126,20 +135,41 @@ func (f *fixture) writeBlob(data []byte) string {
 	return digest
 }
 
-// writeESConfig writes an ES config with the given provenance key. The
-// host's es.json (f.esPath) also gets the EGS client settings.
+// writeESConfig writes at path an es.json that ES's own loader accepts, with
+// the given provenance key: a signing key backup's copy is a whole es.json
+// too. dependencies.execution_governance reaches the running EGS with ES's
+// client certificate, and verification.trust_model is EGS's signing key, so
+// ES itself starts from the host's es.json (TestReadsEGSsListExactlyWhenESDoes).
+// The parts the command does not read differ from the ones it reads in every
+// field, so a reader of the wrong part goes wrong.
 func (f *fixture) writeESConfig(path, keyID, keyHex string) {
 	f.t.Helper()
-	doc := map[string]any{
-		"verification": map[string]any{
-			"provenance":             map[string]any{"algorithm": "ed25519", "key_id": keyID, "public_key_hex": keyHex},
-			"derivation_attestation": map[string]any{"algorithm": "ed25519", "key_id": keyID, "public_key_hex": keyHex},
+	otherKey := map[string]any{"algorithm": "ed25519", "key_id": "es-other-key", "public_key_hex": otherVerificationKeyHex}
+	writeJSON(f.t, path, map[string]any{
+		"http":          map[string]any{"bind_address": "127.0.0.1", "port": 0, "read_timeout_seconds": 5, "write_timeout_seconds": 5, "shutdown_timeout_seconds": 5},
+		"tls":           map[string]any{"cert_file": f.pki.egsCertPath, "key_file": f.pki.egsKeyPath, "client_ca_file": f.pki.caPath},
+		"security":      map[string]any{"bootstrap_issuer_common_name": bootstrapIssuerCN},
+		"authorization": map[string]any{"allowed_spiffe_path_prefixes": []string{"operator/local"}},
+		"dependencies": map[string]any{
+			"artifact_registry": map[string]any{
+				"base_url":         "https://127.0.0.1:1",
+				"server_name":      "server.artifact-registry.internal",
+				"client_cert_file": f.pki.otherCertPath,
+				"client_key_file":  f.pki.otherKeyPath,
+				"root_ca_file":     f.pki.otherCAPath,
+				"timeout_seconds":  3,
+			},
+			"execution_governance": f.egsDependencyConfig(),
 		},
-	}
-	if path == f.esPath {
-		doc["dependencies"] = map[string]any{"execution_governance": f.egsDependencyConfig()}
-	}
-	writeJSON(f.t, path, doc)
+		"runtime_config": map[string]any{"workload_zone_vault_config_ref": map[string]any{"digest": "sha256:" + strings.Repeat("0123456789abcdef", 4)}},
+		"verification": map[string]any{
+			"trust_model":               map[string]any{"algorithm": "ed25519", "key_id": egsSignerKeyID, "public_key_hex": egsPublicKeyHex(f.t)},
+			"provenance":                map[string]any{"algorithm": "ed25519", "key_id": keyID, "public_key_hex": keyHex},
+			"derivation_attestation":    otherKey,
+			"workload_identity_binding": otherKey,
+		},
+		"workload_vault_auth": map[string]any{"default_mode": "vault_identity_jwt"},
+	})
 }
 
 func (f *fixture) index() map[string]indexEntry {
@@ -535,7 +565,19 @@ func TestRefusesUsageAndInputsItCannotRead(t *testing.T) {
 		}, nil, "runtime_trust is not as EGS reads it"},
 		{"no ARS storage", func() { writeJSON(t, f.arsPath, map[string]any{"storage": map[string]any{}}) }, nil, "storage.root_dir and storage.index_file are required"},
 		{"no ARS index", func() { os.Remove(f.indexPath) }, nil, "open artifact index"},
-		{"a provenance key of the wrong size", func() { f.writeESConfig(f.esPath, f.keyID, "abcd") }, nil, "must be a hex Ed25519 public key"},
+		{"a provenance key of the wrong size", func() { f.writeESConfig(f.esPath, f.keyID, "abcd") }, nil, "verification.provenance.public_key_hex must be a 32-byte Ed25519 public key"},
+		// ES refuses a provenance key anyone can sign with (es/config,
+		// SignerVerifierConfig.Validate); the command's own copy of the
+		// check, before it used ES's, accepted both.
+		{"a known provenance key", func() { f.writeESConfig(f.esPath, f.keyID, knownAGSKeyHex) }, nil, "/es.json: verification.provenance.public_key_hex is a known key"},
+		{"a small-order provenance key in a backup", func() {
+			backup := filepath.Join(f.backups, "20261120T120000Z-ags-new")
+			if err := os.MkdirAll(backup, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(backup, backupIndexName), []byte("{}\n"))
+			f.writeESConfig(filepath.Join(backup, backupESConfigName), f.keyID, strings.Repeat("00", 32))
+		}, nil, "/20261120T120000Z-ags-new/es.json: verification.provenance.public_key_hex is a key anyone can sign for"},
 		{"a backup without its ES config", func() {
 			backup := filepath.Join(f.backups, "20261120T120000Z-ags-new")
 			if err := os.MkdirAll(backup, 0o700); err != nil {

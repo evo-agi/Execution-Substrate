@@ -316,12 +316,12 @@ func TestRefusesUnitStatesAndEGSAnswersItCannotRead(t *testing.T) {
 		change func(f *fixture)
 		want   string
 	}{
-		{"no EGS URL in es.json", func(f *fixture) { f.changeESConfig(func(egs map[string]any) { delete(egs, "base_url") }) }, "dependencies.execution_governance.base_url must be an absolute https URL"},
+		{"no EGS URL in es.json", func(f *fixture) { f.changeESConfig(func(egs map[string]any) { delete(egs, "base_url") }) }, "dependencies.execution_governance.base_url is required"},
 		{"an http EGS URL", func(f *fixture) {
 			f.changeESConfig(func(egs map[string]any) {
 				egs["base_url"] = strings.Replace(egs["base_url"].(string), "https:", "http:", 1)
 			})
-		}, "dependencies.execution_governance.base_url must be an absolute https URL"},
+		}, "dependencies.execution_governance.base_url must be a valid absolute https URL"},
 		{"no server name", func(f *fixture) { f.changeESConfig(func(egs map[string]any) { egs["server_name"] = " " }) }, "dependencies.execution_governance.server_name is required"},
 		{"no client key", func(f *fixture) { f.changeESConfig(func(egs map[string]any) { delete(egs, "client_key_file") }) }, "dependencies.execution_governance.client_key_file is required"},
 		{"no timeout", func(f *fixture) { f.changeESConfig(func(egs map[string]any) { egs["timeout_seconds"] = 0 }) }, "dependencies.execution_governance.timeout_seconds must be greater than 0"},
