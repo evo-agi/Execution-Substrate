@@ -15,8 +15,12 @@ import (
 )
 
 // writeIndexFile is how the index reaches the disk, through ars/store's
-// durable writes. Tests replace it to see that it does.
-var writeIndexFile = store.WriteFileAtomically
+// durable writes, and syncFailure says whether those writes have stopped
+// after a failed sync. Tests replace them to see that the index uses them.
+var (
+	writeIndexFile = store.WriteFileAtomically
+	syncFailure    = store.SyncFailure
+)
 
 type FileIndex struct {
 	path    string
@@ -62,9 +66,13 @@ func Load(path string) (*FileIndex, error) {
 	// file found could succeed without writing it (see ars/store/durable.go),
 	// so ARS writes the same bytes again as a new index and renames it into
 	// place. That also proves at startup that ARS can write and open the index
-	// directory, which every registration does.
-	if err := writeIndexFile(path, data, ".artifact-index-", filepath.Dir(path)); err != nil {
-		return nil, fmt.Errorf("write artifact index again: %w", err)
+	// directory, which every registration does. When ARS starts with its
+	// writes stopped by an earlier failed sync, it writes nothing: it serves
+	// the index for reading and refuses every registration.
+	if syncFailure() == nil {
+		if err := writeIndexFile(path, data, ".artifact-index-", filepath.Dir(path)); err != nil {
+			return nil, fmt.Errorf("write artifact index again: %w", err)
+		}
 	}
 
 	return &FileIndex{
@@ -99,6 +107,13 @@ func (f *FileIndex) Register(entry Entry) (bool, error) {
 		entry.CreatedAt = time.Now().UTC().Format(time.RFC3339)
 	}
 	if err := validateEntry(entry.ArtifactDigest, entry); err != nil {
+		return false, err
+	}
+
+	// Once a sync has failed, ARS answers no registration with success, not
+	// even one it already holds: that entry may come from an index whose
+	// rename never reached the disk (see ars/store/durable.go).
+	if err := syncFailure(); err != nil {
 		return false, err
 	}
 

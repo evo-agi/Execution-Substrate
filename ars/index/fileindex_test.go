@@ -4,8 +4,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"execution-substrate/ars/store"
 )
 
 const (
@@ -146,5 +149,61 @@ func TestRegisterWritesTheIndexDurably(t *testing.T) {
 	}
 	if _, found, err := fileIndex.Lookup(testOtherDigest); err != nil || found {
 		t.Fatalf("Lookup after a failed write = %v, %v, want no entry", found, err)
+	}
+}
+
+// stopWrites makes the index see ARS's writes stopped by a failed sync for
+// the rest of the test.
+func stopWrites(t *testing.T) {
+	t.Helper()
+	previous := syncFailure
+	t.Cleanup(func() { syncFailure = previous })
+	syncFailure = func() error {
+		return store.EarlierSyncFailedError{Err: errors.New("synthetic sync failure")}
+	}
+}
+
+// Once a sync has failed, ARS starts without writing the index again and
+// serves it for reading, and it answers no registration with success, not
+// even one it already holds, whose index rename may never have reached the
+// disk. The index reads ars/store's own record of that failure.
+func TestTheIndexWritesNothingOnceWritesStopped(t *testing.T) {
+	if reflect.ValueOf(syncFailure).Pointer() != reflect.ValueOf(store.SyncFailure).Pointer() {
+		t.Fatal("the index does not read store.SyncFailure")
+	}
+	path := writeEmptyIndex(t)
+	first, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := Entry{ArtifactDigest: testArtifactDigest, DiscoveryDigest: testDiscoveryDigest}
+	if _, err := first.Register(held); err != nil {
+		t.Fatal(err)
+	}
+
+	stopWrites(t)
+	calls := replaceIndexWrite(t, false)
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load with writes stopped = %v, want the index served for reading", err)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("writes = %+v with writes stopped, want none", *calls)
+	}
+	if _, found, err := loaded.Lookup(testArtifactDigest); err != nil || !found {
+		t.Fatalf("Lookup = %v, %v, want the held entry readable", found, err)
+	}
+	var refusal store.EarlierSyncFailedError
+	for name, entry := range map[string]Entry{
+		"held":  held,
+		"other": {ArtifactDigest: testOtherDigest, DiscoveryDigest: testDiscoveryDigest},
+	} {
+		created, err := loaded.Register(entry)
+		if created || !errors.As(err, &refusal) {
+			t.Fatalf("Register of the %s entry with writes stopped = %v, %v, want the refusal", name, created, err)
+		}
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("writes = %+v with writes stopped, want none", *calls)
 	}
 }

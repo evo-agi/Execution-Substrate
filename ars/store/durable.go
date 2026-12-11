@@ -1,10 +1,14 @@
 package store
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -23,12 +27,15 @@ import (
 // succeed although the data never reached the disk. ARS therefore never syncs
 // a file it did not just write: when it needs a stored blob or the index on
 // stable storage, it writes a new file and renames it into place again. And
-// after the first failed sync it refuses every later write until it restarts,
-// because a directory above the one it renamed into may hold what that sync
-// failed to write.
+// after the first failed sync it refuses every later write until the host has
+// rebooted, because a directory above the one it renamed into may hold what
+// that sync failed to write, and only a reboot drops the kernel's copy of it.
+// A marker file with the host's boot ID carries the refusal over a restart of
+// ARS in the same boot (OpenSyncFailureMarkers).
 //
-// WriteFileAtomically is the only ARS code that creates, writes or renames a
-// file; durable_guard_test.go in this package holds that rule.
+// WriteFileAtomically and the marker code below are the only ARS code that
+// creates, writes or renames a file; durable_guard_test.go in this package
+// holds that rule.
 
 // syncFile asks the kernel to put an open file's or directory's content and
 // metadata on stable storage. It is the one call that does, so tests replace
@@ -36,26 +43,38 @@ import (
 // F_FULLFSYNC, which also flushes the drive's write cache.
 var syncFile = (*os.File).Sync
 
-// syncLock is held for every sync, and firstSyncFailure holds the first sync
-// that failed in this ARS process. Because a sync starts only under the lock
-// and only while no sync has failed, a write that returns nil ran all of its
-// syncs before any sync of this process failed, even when writes run at once.
+// syncLock is held for every sync, and firstSyncFailure holds the failed sync
+// that stopped this ARS process's writes. Because a sync starts only under
+// the lock and only while no sync has failed, a write that returns nil ran
+// all of its syncs before any sync of this process failed, even when writes
+// run at once. markerDirs, also under syncLock, are the directories a failed
+// sync is recorded in.
 var (
 	syncLock         sync.Mutex
 	firstSyncFailure atomic.Pointer[failedSync]
+	markerDirs       []string
 )
 
 type failedSync struct {
 	err error
+	// remove names marker files the operator removes after a reboot, because
+	// ARS cannot see that the host rebooted (no boot ID). Empty when ARS can.
+	remove []string
 }
 
-// EarlierSyncFailedError is the refusal of a write after a sync of this ARS
-// process has failed.
+// EarlierSyncFailedError is the refusal of a write after a sync has failed,
+// in this ARS process or in an earlier one since the host started.
 type EarlierSyncFailedError struct {
 	Err error
+	// Remove names the marker files that only the operator can remove, on a
+	// host where ARS cannot read a boot ID.
+	Remove []string
 }
 
 func (e EarlierSyncFailedError) Error() string {
+	if len(e.Remove) > 0 {
+		return fmt.Sprintf("ARS stopped writing after a sync of its storage failed (%v); reboot the host, then remove %s and restart ARS", e.Err, strings.Join(e.Remove, " and "))
+	}
 	return fmt.Sprintf("ARS stopped writing after a sync of its storage failed (%v); reboot the host, then restart ARS", e.Err)
 }
 
@@ -68,14 +87,14 @@ func (e EarlierSyncFailedError) Unwrap() error {
 // running, so a health check can call it while the disk hangs.
 func SyncFailure() error {
 	if failed := firstSyncFailure.Load(); failed != nil {
-		return EarlierSyncFailedError{Err: failed.err}
+		return EarlierSyncFailedError{Err: failed.err, Remove: failed.remove}
 	}
 	return nil
 }
 
 // syncOne syncs one open file or directory under syncLock, or refuses to once
-// a sync of this process has failed. The first failure is logged once, with
-// the one thing the operator has to do.
+// a sync has failed. The first failure is recorded in a marker in each of
+// markerDirs and logged once, with the one thing the operator has to do.
 func syncOne(file *os.File) error {
 	syncLock.Lock()
 	defer syncLock.Unlock()
@@ -83,10 +102,161 @@ func syncOne(file *os.File) error {
 		return err
 	}
 	if err := syncFile(file); err != nil {
-		firstSyncFailure.Store(&failedSync{err: err})
-		log.Print(EarlierSyncFailedError{Err: err}.Error())
+		stopWrites(err)
 		return err
 	}
+	return nil
+}
+
+// syncFailureMarkerName is the marker file a failed sync leaves in each
+// directory ARS syncs up to, the storage root and the index directory.
+const syncFailureMarkerName = ".ars-sync-failed"
+
+// bootIDPath holds an ID the Linux kernel draws anew at every boot. Tests
+// point it elsewhere.
+var bootIDPath = "/proc/sys/kernel/random/boot_id"
+
+var bootIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// currentBootID returns the host's boot ID, or "" when ARS cannot read one
+// that has the kernel's form: then ARS cannot tell whether the host rebooted.
+func currentBootID() string {
+	data, err := os.ReadFile(bootIDPath)
+	if err != nil {
+		return ""
+	}
+	id := strings.TrimSpace(string(data))
+	if !bootIDPattern.MatchString(id) {
+		return ""
+	}
+	return id
+}
+
+type syncFailureMarker struct {
+	BootID string `json:"boot_id"`
+	Error  string `json:"error"`
+}
+
+// stopWrites records the first failed sync, with syncLock held: every later
+// sync and write of this process is refused, and a marker in each of
+// markerDirs refuses them in a later ARS process until the host reboots. The
+// marker is not synced: it only has to outlive this process, not a power
+// loss, since a reboot clears the refusal anyway.
+func stopWrites(err error) {
+	bootID := currentBootID()
+	payload, marshalErr := json.Marshal(syncFailureMarker{BootID: bootID, Error: err.Error()})
+	failed := &failedSync{err: err}
+	var unrecorded []string
+	for _, dir := range markerDirs {
+		path := filepath.Join(dir, syncFailureMarkerName)
+		writeErr := marshalErr
+		if writeErr == nil {
+			writeErr = writeMarker(path, payload)
+		}
+		switch {
+		case writeErr != nil:
+			unrecorded = append(unrecorded, fmt.Sprintf("ARS could not record its stopped writes in %s (%v); reboot the host before ARS restarts", path, writeErr))
+		case bootID == "":
+			failed.remove = append(failed.remove, path)
+		}
+	}
+	firstSyncFailure.Store(failed)
+	log.Print(EarlierSyncFailedError{Err: err, Remove: failed.remove}.Error())
+	for _, line := range unrecorded {
+		log.Print(line)
+	}
+}
+
+// writeMarker writes payload to path through a temporary file and a rename,
+// so that a reader sees a whole marker or none.
+func writeMarker(path string, payload []byte) error {
+	tempFile, err := os.CreateTemp(filepath.Dir(path), syncFailureMarkerName+"-*")
+	if err != nil {
+		return err
+	}
+	tempPath := tempFile.Name()
+	_, writeErr := tempFile.Write(payload)
+	closeErr := tempFile.Close()
+	if writeErr == nil {
+		writeErr = closeErr
+	}
+	if writeErr == nil {
+		writeErr = os.Rename(tempPath, path)
+	}
+	if writeErr != nil {
+		_ = os.Remove(tempPath)
+	}
+	return writeErr
+}
+
+// OpenSyncFailureMarkers runs once at ARS startup, before any write, with
+// every directory ARS syncs up to: the storage root and the index directory.
+// A later failed sync leaves a marker in each. A marker that an earlier ARS
+// process left starts this process with its writes stopped, unless it names
+// another boot ID than the host's now: then the host rebooted since, which
+// dropped whatever the kernel failed to write, so ARS removes the marker and
+// writes again. A marker without a readable boot ID, or a host without one,
+// keeps writes stopped until the operator removes the marker after a reboot.
+func OpenSyncFailureMarkers(dirs ...string) error {
+	syncLock.Lock()
+	defer syncLock.Unlock()
+
+	markerDirs = nil
+	seen := map[string]bool{}
+	for _, dir := range dirs {
+		dir = filepath.Clean(dir)
+		if !seen[dir] {
+			seen[dir] = true
+			markerDirs = append(markerDirs, dir)
+		}
+	}
+
+	bootID := currentBootID()
+	var stoppedBy []string
+	var remove []string
+	var stale []string
+	for _, dir := range markerDirs {
+		path := filepath.Join(dir, syncFailureMarkerName)
+		data, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		var marker syncFailureMarker
+		switch {
+		case err != nil:
+			marker.Error = fmt.Sprintf("cannot read %s: %v", path, err)
+		case json.Unmarshal(data, &marker) != nil:
+			marker = syncFailureMarker{Error: fmt.Sprintf("%s is not a marker ARS wrote", path)}
+		}
+		switch {
+		case bootID != "" && bootIDPattern.MatchString(marker.BootID) && marker.BootID != bootID:
+			stale = append(stale, path)
+		case bootID != "" && marker.BootID == bootID:
+			stoppedBy = appendOnce(stoppedBy, marker.Error)
+		default:
+			stoppedBy = appendOnce(stoppedBy, marker.Error)
+			remove = append(remove, path)
+		}
+	}
+
+	for _, path := range stale {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove %s, which an ARS process left before the host rebooted: %w", path, err)
+		}
+	}
+	if len(stoppedBy) == 0 {
+		return nil
+	}
+	recordedBy := "an earlier ARS process since the host started"
+	if len(remove) > 0 {
+		recordedBy = "an earlier ARS process"
+	}
+	failed := &failedSync{
+		err:    fmt.Errorf("recorded by %s: %s", recordedBy, strings.Join(stoppedBy, "; ")),
+		remove: remove,
+	}
+	firstSyncFailure.Store(failed)
+	log.Print(EarlierSyncFailedError{Err: failed.err, Remove: failed.remove}.Error())
 	return nil
 }
 
@@ -194,4 +364,15 @@ func checkSyncRoot(dir string, syncRoot string) error {
 		current = parent
 	}
 	return nil
+}
+
+// appendOnce appends value to values unless it is there already, so that
+// the same failure recorded in two markers is named once.
+func appendOnce(values []string, value string) []string {
+	for _, existing := range values {
+		if existing == value {
+			return values
+		}
+	}
+	return append(values, value)
 }

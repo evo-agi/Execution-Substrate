@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 
@@ -36,6 +37,12 @@ func New(cfg config.Config) (*App, error) {
 
 	blobStore, err := store.NewFilesystemStore(cfg.Storage.RootDir)
 	if err != nil {
+		return nil, err
+	}
+
+	// Before anything is written: a sync that failed in an earlier ARS
+	// process since the host started keeps this one's writes stopped.
+	if err := store.OpenSyncFailureMarkers(cfg.Storage.RootDir, filepath.Dir(cfg.Storage.IndexFile)); err != nil {
 		return nil, err
 	}
 
