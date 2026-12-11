@@ -288,6 +288,206 @@ func TestSupportedLocalSetupScriptBootstrapsRealSPIREAndVaultDevTarget(t *testin
 	assertSupportedLocalVaultBlobAlignment(t, proofDir, managed)
 	assertSupportedLocalSPIRERuntimeAlignment(t, proofDir, managed)
 	assertSupportedLocalNomadLock(t, proofDir, nomad, nomadACLDir)
+	assertRuntimeHelperFetchesJWTSVIDFromSPIREAgent(t, rootDir, managed)
+}
+
+// runtimeHelperAgentFetchDriver runs as root. It starts "es-runtime-support
+// helper" with the three variables a run's helper gets, waits for the ready
+// line, asks the helper's endpoint for the JWT-SVID as a workload does, stops
+// the helper with SIGTERM (or kills it if anything else fails) and prints
+// one JSON object with what it saw. The helper gives up when its first fetch fails within 5 seconds, and the agent
+// learns of the workload entry only at its next sync with the server, so a
+// helper that exits with "initial jwt-svid fetch failed" is started again
+// until 60 seconds have passed.
+const runtimeHelperAgentFetchDriver = `
+import json, signal, socket, subprocess, sys, time
+
+
+def on_alarm(signum, frame):
+    raise TimeoutError("the runtime helper driver ran out of time")
+
+
+def start_until_ready(binary, endpoint, audience):
+    deadline = time.monotonic() + 60
+    earlier = []
+    while True:
+        helper = subprocess.Popen(
+            [binary, "helper"],
+            env={
+                "EXEC_WORKLOAD_IDENTITY_ENDPOINT": "unix://" + endpoint,
+                "EXEC_WORKLOAD_VAULT_AUTH_MODE": "vault_identity_jwt",
+                "EXEC_WORKLOAD_VAULT_JWT_AUDIENCE": audience,
+            },
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        output = []
+        for line in helper.stdout:
+            output.append(line.rstrip("\n"))
+            if line.startswith("RUNTIME-HELPER-READY "):
+                return helper, earlier, output
+        helper.wait()
+        if "initial jwt-svid fetch failed" not in "\n".join(output) or time.monotonic() >= deadline:
+            return helper, earlier, output
+        earlier.append(output[-1] if output else "")
+        time.sleep(1)
+
+
+def ask_endpoint(endpoint):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(10)
+        connection.connect(endpoint)
+        connection.sendall(b'{"kind":"jwt_svid","target":"workload_vault"}\n')
+        response = b""
+        while not response.endswith(b"\n"):
+            chunk = connection.recv(65536)
+            if not chunk:
+                break
+            response += chunk
+    return json.loads(response.decode())
+
+
+binary, endpoint, audience = sys.argv[1], sys.argv[2], sys.argv[3]
+signal.signal(signal.SIGALRM, on_alarm)
+signal.alarm(120)
+helper = None
+try:
+    helper, earlier, output = start_until_ready(binary, endpoint, audience)
+    result = {"earlier_attempts": earlier, "ready": helper.returncode is None, "output": output}
+    if result["ready"]:
+        result["response"] = ask_endpoint(endpoint)
+        helper.send_signal(signal.SIGTERM)
+        rest, _ = helper.communicate(timeout=15)
+        output.extend(rest.splitlines())
+    result["exit_code"] = helper.returncode
+    print(json.dumps(result))
+finally:
+    if helper is not None and helper.poll() is None:
+        helper.kill()
+        helper.wait()
+`
+
+// The runtime helper of a run gets its JWT-SVID from the SPIRE agent through
+// go-spiffe's Workload API client, which talks gRPC to the agent. This is the
+// one test in which that client talks to a real SPIRE agent, the agent setup
+// started: every other test of the helper serves the Workload API from a mock
+// built with the same gRPC module, so an incompatible change in go-spiffe or
+// grpc could pass them. The helper must start as 0:0, and the workload entry
+// selects uid 0 and gid 0, so it runs as root, through the root access setup
+// used. Its private SPIRE socket path is a symbolic link to the agent's
+// socket, as the supervisor makes it in a run (to the socket in the mounted
+// agent directory). Vault accepting the token shows that it is the
+// workload's, signed by a key in the bundle that Vault was given.
+func assertRuntimeHelperFetchesJWTSVIDFromSPIREAgent(t *testing.T, rootDir string, managed map[string]string) {
+	t.Helper()
+
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatalf("find python3: %v", err)
+	}
+	workspaceRoot := filepath.Join(rootDir, "rh")
+	workspace := filepath.Join(workspaceRoot, "w")
+	if err := os.MkdirAll(filepath.Join(workspace, "internal"), 0o700); err != nil {
+		t.Fatalf("create runtime helper workspace: %v", err)
+	}
+	// The helper makes both directories root's and leaves its endpoint socket
+	// in the workspace, owned by the workload user.
+	t.Cleanup(func() {
+		remove := exec.Command("rm", "-rf", "--", workspaceRoot)
+		if os.Geteuid() != 0 {
+			remove = exec.Command("sudo", "-n", "rm", "-rf", "--", workspaceRoot)
+		}
+		remove.Dir = rootDir
+		if output, err := remove.CombinedOutput(); err != nil {
+			t.Errorf("remove the runtime helper workspace: %v: %s", err, output)
+		}
+	})
+	if err := os.Symlink(managed["PROOF_SPIRE_AGENT_SOCKET_PATH"], filepath.Join(workspace, "internal", "spire-agent.sock")); err != nil {
+		t.Fatalf("link the helper's SPIRE socket path to the agent socket: %v", err)
+	}
+	endpoint := filepath.Join(workspace, "endpoint.sock")
+	audience := managed["PROOF_VAULT_BOUND_AUDIENCE"]
+
+	args := []string{python, "-I", "-c", runtimeHelperAgentFetchDriver, managed["PROOF_RUNTIME_SUPPORT_BINARY"], endpoint, audience}
+	if os.Geteuid() != 0 {
+		args = append([]string{"sudo", "-n"}, args...)
+	}
+	command := exec.Command(args[0], args[1:]...)
+	command.Dir = rootDir
+	var stderr bytes.Buffer
+	command.Stderr = &stderr
+	stdout, err := command.Output()
+	if err != nil {
+		t.Fatalf("run the runtime helper against the SPIRE agent: %v stderr=%s stdout=%s", err, stderr.String(), stdout)
+	}
+	var result struct {
+		EarlierAttempts []string `json:"earlier_attempts"`
+		Ready           bool     `json:"ready"`
+		ExitCode        int      `json:"exit_code"`
+		Output          []string `json:"output"`
+		Response        struct {
+			JWT       string `json:"jwt"`
+			ExpiresAt string `json:"expires_at"`
+			Error     string `json:"error"`
+		} `json:"response"`
+	}
+	if err := json.Unmarshal(stdout, &result); err != nil {
+		t.Fatalf("decode the runtime helper driver's result: %v stdout=%s stderr=%s", err, stdout, stderr.String())
+	}
+	helperOutput := strings.Join(result.Output, "\n")
+	for i, last := range result.EarlierAttempts {
+		t.Logf("runtime helper attempt %d ended with: %s", i+1, last)
+	}
+	if !result.Ready {
+		t.Fatalf("runtime helper did not become ready against the SPIRE agent on attempt %d (exit %d):\n%s", len(result.EarlierAttempts)+1, result.ExitCode, helperOutput)
+	}
+	if result.ExitCode != 0 {
+		t.Fatalf("runtime helper exited %d after SIGTERM, want 0:\n%s", result.ExitCode, helperOutput)
+	}
+	if result.Response.Error != "" || result.Response.JWT == "" {
+		t.Fatalf("runtime helper endpoint answered error=%q jwt-empty=%t:\n%s", result.Response.Error, result.Response.JWT == "", helperOutput)
+	}
+	expiresAt, err := time.Parse(time.RFC3339, result.Response.ExpiresAt)
+	if err != nil || !expiresAt.After(time.Now()) {
+		t.Fatalf("runtime helper endpoint expires_at = %q (%v), want a future RFC 3339 time", result.Response.ExpiresAt, err)
+	}
+
+	// go-spiffe refuses a JWT-SVID whose "typ" header is neither JWT nor JOSE
+	// (it checks the header only when it is present), so a token with the
+	// header shows that the check ran on what the agent sent.
+	headerPart, _, _ := strings.Cut(result.Response.JWT, ".")
+	headerJSON, err := base64.RawURLEncoding.DecodeString(headerPart)
+	if err != nil {
+		t.Fatalf("decode the helper's JWT-SVID header: %v", err)
+	}
+	var header struct {
+		Typ string `json:"typ"`
+	}
+	if err := json.Unmarshal(headerJSON, &header); err != nil || header.Typ != "JWT" {
+		t.Fatalf("helper's JWT-SVID header = %s (%v), want typ JWT", headerJSON, err)
+	}
+	claims := decodeJWTClaimsUnverifiedForTest(t, result.Response.JWT)
+	if got := strings.TrimSpace(claims["iss"]); got != managed["PROOF_VAULT_BOUND_ISSUER"] {
+		t.Fatalf("helper's JWT-SVID issuer = %q, want %q", got, managed["PROOF_VAULT_BOUND_ISSUER"])
+	}
+	if got := strings.TrimSpace(claims["sub"]); got != managed["PROOF_VAULT_BOUND_SUBJECT"] {
+		t.Fatalf("helper's JWT-SVID subject = %q, want %q", got, managed["PROOF_VAULT_BOUND_SUBJECT"])
+	}
+	if !jwtAudienceContains(claims, audience) {
+		t.Fatalf("helper's JWT-SVID audience: want %q in claims %#v", audience, claims)
+	}
+	clientToken := loginToProofVault(
+		t,
+		managed["PROOF_VAULT_LOCAL_ADDR"],
+		managed["PROOF_VAULT_CA_CERT_FILE"],
+		managed["PROOF_VAULT_AUTH_MOUNT"],
+		managed["PROOF_VAULT_AUTH_ROLE"],
+		result.Response.JWT,
+	)
+	if strings.TrimSpace(clientToken) == "" {
+		t.Fatal("expected a Vault client token for the helper's JWT-SVID")
+	}
 }
 
 // Setup bootstrapped the test Nomad, pointed ES at its own token and at the

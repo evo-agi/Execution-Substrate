@@ -537,13 +537,14 @@ func stampedBinary(name, goVersion, revision, modified string) []byte {
 // newESBuild and newRuntimeSupportBuild are the payload's binaries: clean
 // go1.26.12 builds of upgradeTestCommit by their own build info. boxESBuild
 // and boxRuntimeSupportBuild are the box's: builds of boxESCommit, made with
-// another Go, as the box's binaries are after a change of the Go baseline.
-// The upgrade holds only the payload to its Go version.
+// go1.26.5, the Go baseline before go1.26.12, as the box's binaries are after
+// a change of the baseline. The upgrade holds only the payload to its Go
+// version.
 var (
 	newESBuild             = stampedBinary("es", "go1.26.12", upgradeTestCommit, "false")
 	newRuntimeSupportBuild = stampedBinary("es-runtime-support", "go1.26.12", upgradeTestCommit, "false")
-	boxESBuild             = stampedBinary("es", "go1.26.1", boxESCommit, "false")
-	boxRuntimeSupportBuild = stampedBinary("es-runtime-support", "go1.26.1", boxESCommit, "false")
+	boxESBuild             = stampedBinary("es", "go1.26.5", boxESCommit, "false")
+	boxRuntimeSupportBuild = stampedBinary("es-runtime-support", "go1.26.5", boxESCommit, "false")
 )
 
 // replacePayloadFile puts data in the payload under name and records its
@@ -1117,10 +1118,10 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 			})
 		}, "shape", "es.json: unknown (es.json already has an admission_policy other than the workload grants this upgrade writes; it was changed by something other than this upgrade)"},
 		{"the ES binaries are another build", func(h *upgradeHost) {
-			h.write("usr/local/lib/execution-substrate/bin/es", string(stampedBinary("es", "go1.26.1", strings.Repeat("a", 40), "false")), 0o755)
+			h.write("usr/local/lib/execution-substrate/bin/es", string(stampedBinary("es", "go1.26.5", strings.Repeat("a", 40), "false")), 0o755)
 		}, "shape", "the ES binaries: unknown (es built from " + strings.Repeat("a", 40) + ", es-runtime-support built from " + boxESCommit + ")"},
 		{"es is a build of a modified checkout", func(h *upgradeHost) {
-			h.write("usr/local/lib/execution-substrate/bin/es", string(stampedBinary("es", "go1.26.1", boxESCommit, "true")), 0o755)
+			h.write("usr/local/lib/execution-substrate/bin/es", string(stampedBinary("es", "go1.26.5", boxESCommit, "true")), 0o755)
 		}, "shape", "the ES binaries: unknown (es is a build of a modified checkout of " + boxESCommit + ")"},
 		{"es is not a Go binary", func(h *upgradeHost) {
 			h.write("usr/local/lib/execution-substrate/bin/es", "old es build\n", 0o755)
@@ -1531,8 +1532,8 @@ func TestRemoteAlphaUpgradeESApply(t *testing.T) {
 	// config check on egs.json before it installs anything
 	// (remote_alpha_deploy_es_binaries_revoked_digest_test.go).
 	installed := strings.Repeat("b", 40)
-	h.write("usr/local/lib/execution-substrate/bin/es", string(stampedBinary("es", "go1.26.1", installed, "false")), 0o755)
-	h.write("usr/local/bin/es-runtime-support", string(stampedBinary("es-runtime-support", "go1.26.1", installed, "false")), 0o755)
+	h.write("usr/local/lib/execution-substrate/bin/es", string(stampedBinary("es", "go1.26.5", installed, "false")), 0o755)
+	h.write("usr/local/bin/es-runtime-support", string(stampedBinary("es-runtime-support", "go1.26.5", installed, "false")), 0o755)
 	laterNamed := h.snapshot()
 	h.clearCalls()
 	report, stderr, code = h.check()

@@ -1357,6 +1357,187 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	assertContainsNone(t, "reliable-submit dependency gate old Go baseline", dependencyGate, "Go 1.22 compatibility", "Go 1.26.5 compatibility")
 }
 
+// markdownGoVersionPattern finds a Go release named in Markdown: go1.26.12,
+// Go 1.26.12, go 1.26.12 (as in a go.mod), golang:1.26.12 (an image tag),
+// and the same without the patch number.
+var markdownGoVersionPattern = regexp.MustCompile(`(?i)\b(?:go|golang)[ :]?(1\.\d+(?:\.\d+)?)\b`)
+
+// markdownGoVersionAllowed lists the Markdown mentions of a Go release other
+// than go.mod's that stay when the baseline moves: each records the release a
+// past result was read or computed with. An entry names the file and a
+// passage of it, which must occur once in the file and hold exactly one such
+// mention; an entry that holds none fails, so it goes when its text does.
+var markdownGoVersionAllowed = []struct{ path, passage, reason string }{
+	{
+		path:    ".docs/execution_lifecycle/contracts.md",
+		passage: "every such key `go help environment` lists in Go 1.26.5",
+		reason:  "the release whose `go help environment` the key list was read from",
+	},
+	{
+		path:    ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md",
+		passage: "(the last schema v1 rule, run with Go 1.26.5)",
+		reason:  "the release the reference schema v1 digests were computed with",
+	},
+}
+
+type markdownGoVersionMention struct {
+	offset  int
+	text    string
+	version string
+}
+
+func findMarkdownGoVersions(content string) []markdownGoVersionMention {
+	var mentions []markdownGoVersionMention
+	for _, match := range markdownGoVersionPattern.FindAllStringSubmatchIndex(content, -1) {
+		mentions = append(mentions, markdownGoVersionMention{
+			offset:  match[0],
+			text:    content[match[0]:match[1]],
+			version: content[match[2]:match[3]],
+		})
+	}
+	return mentions
+}
+
+func TestFindMarkdownGoVersionsFindsEachForm(t *testing.T) {
+	for _, text := range []string{"go1.26.5", "Go 1.26.5", "go 1.26.5", "golang:1.26.5", "GO1.26.5", "Go 1.26", "`go1.26.5`", "(Go 1.26.5)", "go1.26.5-alpine"} {
+		mentions := findMarkdownGoVersions("before " + text + " after")
+		if len(mentions) != 1 || !strings.HasPrefix(mentions[0].version, "1.26") {
+			t.Errorf("findMarkdownGoVersions(%q) = %+v, want one mention of 1.26", text, mentions)
+		}
+	}
+	for _, text := range []string{"golang.org/x/net v0.64.0", "Cargo 1.75.0", "argo1.2.3", "go version", "go 2 ways", "Google 1.26.5", "gopls 1.26.5"} {
+		if mentions := findMarkdownGoVersions("before " + text + " after"); len(mentions) != 0 {
+			t.Errorf("findMarkdownGoVersions(%q) = %+v, want none", text, mentions)
+		}
+	}
+}
+
+// Every Go release that a tracked Markdown file names is go.mod's, apart
+// from the passages markdownGoVersionAllowed lists, so a move of the baseline
+// cannot leave a document naming the old release.
+func TestMarkdownGoVersionsMatchGoMod(t *testing.T) {
+	goVersion := regexp.MustCompile(`(?m)^go (\d+\.\d+\.\d+)$`).FindStringSubmatch(mustRead(t, "go.mod"))
+	if goVersion == nil {
+		t.Fatal("go.mod has no go line with a full release")
+	}
+	files, _ := repositoryFiles(t)
+	markdown := map[string]string{}
+	for _, path := range files {
+		if strings.HasSuffix(path, ".md") {
+			markdown[path] = mustRead(t, path)
+		}
+	}
+	if len(markdown) == 0 {
+		t.Fatal("found no tracked Markdown files")
+	}
+	for _, problem := range markdownGoVersionProblems(markdown, goVersion[1], markdownGoVersionAllowed) {
+		t.Error(problem)
+	}
+}
+
+// markdownGoVersionProblems checks the Markdown files (path to content)
+// against go.mod's release and the allowed passages.
+func markdownGoVersionProblems(markdown map[string]string, goVersion string, allowedPassages []struct{ path, passage, reason string }) []string {
+	var problems []string
+	covered := make([]int, len(allowedPassages))
+	paths := make([]string, 0, len(markdown))
+	for path := range markdown {
+		paths = append(paths, path)
+	}
+	slices.Sort(paths)
+	for _, path := range paths {
+		content := markdown[path]
+		for _, mention := range findMarkdownGoVersions(content) {
+			if mention.version == goVersion {
+				continue
+			}
+			allowed := false
+			for i, entry := range allowedPassages {
+				if entry.path != path {
+					continue
+				}
+				start := strings.Index(content, entry.passage)
+				if start >= 0 && mention.offset >= start && mention.offset < start+len(entry.passage) {
+					allowed = true
+					covered[i]++
+				}
+			}
+			if !allowed {
+				line := strings.Count(content[:mention.offset], "\n") + 1
+				problems = append(problems, fmt.Sprintf("%s:%d names %q; tracked Markdown names Go %s, go.mod's release, unless markdownGoVersionAllowed lists the passage", path, line, mention.text, goVersion))
+			}
+		}
+	}
+	for i, entry := range allowedPassages {
+		if n := strings.Count(markdown[entry.path], entry.passage); n != 1 {
+			problems = append(problems, fmt.Sprintf("markdownGoVersionAllowed passage %q occurs %d times in %s, want once", entry.passage, n, entry.path))
+		} else if covered[i] != 1 {
+			problems = append(problems, fmt.Sprintf("markdownGoVersionAllowed passage %q in %s holds %d mentions of a release other than go.mod's, want 1; remove the entry if its text is gone or names go.mod's release", entry.passage, entry.path, covered[i]))
+		}
+	}
+	return problems
+}
+
+func TestMarkdownGoVersionProblemsFindsEachKindOfProblem(t *testing.T) {
+	allowed := []struct{ path, passage, reason string }{
+		{path: "a.md", passage: "run with Go 1.26.5)", reason: "test"},
+	}
+	for _, tc := range []struct {
+		name      string
+		goVersion string
+		markdown  map[string]string
+		want      []string
+	}{
+		{
+			name:     "only go.mod's release and the allowed passage",
+			markdown: map[string]string{"a.md": "Use go1.26.12.\n(run with Go 1.26.5)\n", "b.md": "golang:1.26.12\n"},
+		},
+		{
+			name:     "another release outside the allowed passage, in the same file",
+			markdown: map[string]string{"a.md": "(run with Go 1.26.5)\nUse Go 1.26.5.\n"},
+			want:     []string{`a.md:2 names "Go 1.26.5"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`},
+		},
+		{
+			name:     "another release in another file",
+			markdown: map[string]string{"a.md": "(run with Go 1.26.5)\n", "b.md": "x\ngo 1.26\n"},
+			want:     []string{`b.md:2 names "go 1.26"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`},
+		},
+		{
+			name:     "allowed passage gone",
+			markdown: map[string]string{"a.md": "(run with Go 1.26.12)\n"},
+			want:     []string{`markdownGoVersionAllowed passage "run with Go 1.26.5)" occurs 0 times in a.md, want once`},
+		},
+		{
+			name:     "allowed passage in another file",
+			markdown: map[string]string{"a.md": "(run with Go 1.26.5)\n", "b.md": "(run with Go 1.26.5)\n"},
+			want:     []string{`b.md:1 names "Go 1.26.5"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`},
+		},
+		{
+			name:      "allowed passage names go.mod's release",
+			goVersion: "1.26.5",
+			markdown:  map[string]string{"a.md": "(run with Go 1.26.5)\n"},
+			want:      []string{`markdownGoVersionAllowed passage "run with Go 1.26.5)" in a.md holds 0 mentions of a release other than go.mod's, want 1; remove the entry if its text is gone or names go.mod's release`},
+		},
+		{
+			name:     "allowed passage twice",
+			markdown: map[string]string{"a.md": "(run with Go 1.26.5)\n(run with Go 1.26.5)\n"},
+			want: []string{
+				`a.md:2 names "Go 1.26.5"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`,
+				`markdownGoVersionAllowed passage "run with Go 1.26.5)" occurs 2 times in a.md, want once`,
+			},
+		},
+	} {
+		goVersion := tc.goVersion
+		if goVersion == "" {
+			goVersion = "1.26.12"
+		}
+		got := markdownGoVersionProblems(tc.markdown, goVersion, allowed)
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s: problems = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
 const (
 	staleTargetMaxRelationSpan = 200
 )
