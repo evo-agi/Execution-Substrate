@@ -240,9 +240,11 @@ exit 1
 	// fail, and REMOTE_ALPHA_TEST_HEALTH_FAILURE how: refused (nothing
 	// listens, curl's exit status 7), not_ready (200 with ready false, as ES
 	// answers before it is ready), http_503 (a ready answer with status
-	// 503), not_json, ready_not_healthy (ready true with status unhealthy)
-	// or ready_not_boolean (ready "true"). It counts the tries in the call
-	// log. With -w it prints the HTTP status after the answer, as curl does.
+	// 503), http_204 (a ready answer with status 204), not_json,
+	// json_array (an empty JSON array), ready_not_healthy (ready true with
+	// status unhealthy), ready_not_boolean (ready "true"), ready_one (ready
+	// 1) or status_upper_case (status "HEALTHY"). It counts the tries in the
+	// call log. With -w it prints the HTTP status after the answer, as curl does.
 	// REMOTE_ALPHA_TEST_CURL_ARGS_LOG, when set, gets each call's arguments,
 	// each ended by a unit separator (\037), the call by a record separator
 	// (\036).
@@ -287,14 +289,26 @@ case "$url" in
         http_503)
           code=503
           ;;
+        http_204)
+          code=204
+          ;;
         not_json)
           body='starting'
+          ;;
+        json_array)
+          body='[]'
           ;;
         ready_not_healthy)
           body='{"status":"unhealthy","ready":true}'
           ;;
         ready_not_boolean)
           body='{"status":"healthy","ready":"true"}'
+          ;;
+        ready_one)
+          body='{"status":"healthy","ready":1}'
+          ;;
+        status_upper_case)
+          body='{"status":"HEALTHY","ready":true}'
           ;;
         *)
           echo "unknown health failure: ${REMOTE_ALPHA_TEST_HEALTH_FAILURE:-}" >&2
@@ -636,18 +650,35 @@ remote_alpha_deploy_es_binaries_main --apply --summary-path %q
 // (nil when it wrote none), the call log of systemctl and curl in order, and
 // the helper's output and error.
 type esBinaryDeploymentApplyRun struct {
-	fixture esBinaryDeploymentFixture
-	summary map[string]any
-	calls   []string
-	output  []byte
-	err     error
+	fixture     esBinaryDeploymentFixture
+	summaryPath string
+	summary     map[string]any
+	calls       []string
+	output      []byte
+	err         error
 }
 
 // runESBinaryDeploymentApply runs apply on a new fixture with the fake
 // commands and the environment prepare returns for it. waitSeconds, when not
-// empty, is shell for the health wait the test sets.
+// empty, is shell for the health wait the test sets; empty leaves the
+// tool's own default.
 func runESBinaryDeploymentApply(t *testing.T, waitSeconds string, prepare func(f esBinaryDeploymentFixture) []string) esBinaryDeploymentApplyRun {
 	t.Helper()
+	return runESBinaryDeploymentApplyWith(t, esBinaryDeploymentApplyOptions{waitSeconds: waitSeconds, prepare: prepare})
+}
+
+type esBinaryDeploymentApplyOptions struct {
+	// shell runs before apply, in apply's shell (umask 0077, say).
+	shell       string
+	waitSeconds string
+	prepare     func(f esBinaryDeploymentFixture) []string
+	// beforeRun gets the summary path before apply runs.
+	beforeRun func(summaryPath string)
+}
+
+func runESBinaryDeploymentApplyWith(t *testing.T, o esBinaryDeploymentApplyOptions) esBinaryDeploymentApplyRun {
+	t.Helper()
+	waitSeconds, prepare := o.waitSeconds, o.prepare
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -657,7 +688,7 @@ func runESBinaryDeploymentApply(t *testing.T, waitSeconds string, prepare func(f
 	setupFakeESBinaryDeploymentCommands(t, fakeBin, fixture)
 	callLog := filepath.Join(tmpDir, "calls.log")
 	summaryPath := filepath.Join(tmpDir, "apply-summary.json")
-	shellBody := esBinaryDeploymentExpectedSliceShell(fixture)
+	shellBody := o.shell + esBinaryDeploymentExpectedSliceShell(fixture)
 	if waitSeconds != "" {
 		shellBody += "remote_alpha_deploy_es_binaries_health_wait_seconds=" + waitSeconds + "\n"
 	}
@@ -670,12 +701,19 @@ func runESBinaryDeploymentApply(t *testing.T, waitSeconds string, prepare func(f
 	if prepare != nil {
 		env = append(env, prepare(fixture)...)
 	}
+	if o.beforeRun != nil {
+		o.beforeRun(summaryPath)
+	}
 	output, err := runSourcedESBinaryDeploymentHelper(t, envWithPath(fakeBin, env...), shellBody)
-	run := esBinaryDeploymentApplyRun{fixture: fixture, output: output, err: err}
+	run := esBinaryDeploymentApplyRun{fixture: fixture, summaryPath: summaryPath, output: output, err: err}
 	if data, readErr := os.ReadFile(callLog); readErr == nil && strings.TrimSpace(string(data)) != "" {
 		run.calls = strings.Split(strings.TrimSpace(string(data)), "\n")
 	}
-	if data, readErr := os.ReadFile(summaryPath); readErr == nil {
+	if info, statErr := os.Lstat(summaryPath); statErr == nil && info.Mode().IsRegular() {
+		data, readErr := os.ReadFile(summaryPath)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
 		run.summary = parseESBinaryDeploymentOutput(t, data)
 	}
 	return run
@@ -712,20 +750,28 @@ func TestRemoteAlphaESBinaryDeploymentApplyWaitsForESToAnswerHealthAsReady(t *te
 		name     string
 		failure  string
 		failures int
+		// wait is the wait the test sets; empty leaves the tool's 60 s.
+		wait  string
+		limit float64
 	}{
-		{name: "ready at once"},
-		{name: "nothing listens for two tries", failure: "refused", failures: 2},
-		{name: "answers 200 but not ready for two tries", failure: "not_ready", failures: 2},
-		{name: "answers 503 for two tries", failure: "http_503", failures: 2},
-		{name: "answers without JSON for two tries", failure: "not_json", failures: 2},
-		{name: "answers ready but not healthy for two tries", failure: "ready_not_healthy", failures: 2},
-		{name: "answers ready as a string for two tries", failure: "ready_not_boolean", failures: 2},
+		{name: "ready at once", wait: "30", limit: 30},
+		{name: "ready at once with the tool's own wait", limit: 60},
+		{name: "nothing listens for two tries", failure: "refused", failures: 2, wait: "30", limit: 30},
+		{name: "answers 200 but not ready for two tries", failure: "not_ready", failures: 2, wait: "30", limit: 30},
+		{name: "answers 503 for two tries", failure: "http_503", failures: 2, wait: "30", limit: 30},
+		{name: "answers 204 for two tries", failure: "http_204", failures: 2, wait: "30", limit: 30},
+		{name: "answers without JSON for two tries", failure: "not_json", failures: 2, wait: "30", limit: 30},
+		{name: "answers a JSON array for two tries", failure: "json_array", failures: 2, wait: "30", limit: 30},
+		{name: "answers ready but not healthy for two tries", failure: "ready_not_healthy", failures: 2, wait: "30", limit: 30},
+		{name: "answers ready as a string for two tries", failure: "ready_not_boolean", failures: 2, wait: "30", limit: 30},
+		{name: "answers ready as 1 for two tries", failure: "ready_one", failures: 2, wait: "30", limit: 30},
+		{name: "answers HEALTHY in upper case for two tries", failure: "status_upper_case", failures: 2, wait: "30", limit: 30},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			argsLog := filepath.Join(t.TempDir(), "curl-args.log")
-			run := runESBinaryDeploymentApply(t, "30", func(esBinaryDeploymentFixture) []string {
+			run := runESBinaryDeploymentApply(t, tc.wait, func(esBinaryDeploymentFixture) []string {
 				return []string{
 					"REMOTE_ALPHA_TEST_HEALTH_FAILURE=" + tc.failure,
 					fmt.Sprintf("REMOTE_ALPHA_TEST_HEALTH_FAILURES=%d", tc.failures),
@@ -743,8 +789,14 @@ func TestRemoteAlphaESBinaryDeploymentApplyWaitsForESToAnswerHealthAsReady(t *te
 			}
 			postApply := nestedMap(t, run.summary, "post_apply_validation")
 			health := nestedMap(t, postApply, "health")
-			if health["classification"] != "pass" || health["tries"] != float64(tc.failures+1) || health["wait_limit_seconds"] != float64(30) {
-				t.Fatalf("health is not a pass after %d tries with the 30 s limit: %v", tc.failures+1, health)
+			if health["classification"] != "pass" || health["tries"] != float64(tc.failures+1) || health["wait_limit_seconds"] != tc.limit {
+				t.Fatalf("health is not a pass after %d tries with the %v s limit: %v", tc.failures+1, tc.limit, health)
+			}
+			// A pause of a second follows each try that was not ready, and
+			// no try lasts longer than curl's 10 s limit plus the 5 s after
+			// it.
+			if waited, ok := health["waited_seconds"].(float64); !ok || waited < float64(tc.failures) || waited > float64(tc.failures)+15 {
+				t.Fatalf("health records %v waited seconds, want %d to %d: %v", health["waited_seconds"], tc.failures, tc.failures+15, health)
 			}
 			if health["response"] != `{"status":"healthy","ready":true}` {
 				t.Fatalf("health does not record ES's ready answer: %v", health)
@@ -787,9 +839,13 @@ func TestRemoteAlphaESBinaryDeploymentApplyIsABlockerWhenESIsNotReadyInTime(t *t
 		{failure: "refused", last: "curl: (7) Failed to connect to 127.0.0.1 port 8445"},
 		{failure: "not_ready", last: `HTTP 200 but not ready: {"status":"unhealthy","ready":false}`},
 		{failure: "http_503", last: `HTTP 503: {"status":"healthy","ready":true}`},
+		{failure: "http_204", last: `HTTP 204: {"status":"healthy","ready":true}`},
 		{failure: "not_json", last: "HTTP 200 with an answer that is not JSON: starting"},
+		{failure: "json_array", last: "HTTP 200 but not ready: []"},
 		{failure: "ready_not_healthy", last: `HTTP 200 but not ready: {"status":"unhealthy","ready":true}`},
 		{failure: "ready_not_boolean", last: `HTTP 200 but not ready: {"status":"healthy","ready":"true"}`},
+		{failure: "ready_one", last: `HTTP 200 but not ready: {"status":"healthy","ready":1}`},
+		{failure: "status_upper_case", last: `HTTP 200 but not ready: {"status":"HEALTHY","ready":true}`},
 	} {
 		tc := tc
 		t.Run(tc.failure, func(t *testing.T) {
@@ -812,6 +868,10 @@ func TestRemoteAlphaESBinaryDeploymentApplyIsABlockerWhenESIsNotReadyInTime(t *t
 				!strings.HasPrefix(summary, "ES did not answer https://127.0.0.1:8445/health as ready within 2s of the restart (") ||
 				!strings.HasSuffix(summary, "; last: "+last) || !strings.HasPrefix(last, tc.last) || tries < 2 || tries > 3 {
 				t.Fatalf("health does not say ES was not ready within 2 s after two or three tries a second apart, with the last answer %q: %v", tc.last, health)
+			}
+			// The last try starts at or after the 2 s and lasts at most 15 s.
+			if waited, ok := health["waited_seconds"].(float64); !ok || waited < 2 || waited > 17 || health["wait_limit_seconds"] != float64(2) {
+				t.Fatalf("health records %v waited seconds of a 2 s wait, want 2 to 17: %v", health["waited_seconds"], health)
 			}
 			contract := nestedMap(t, postApply, "contract")
 			if contract["classification"] != "blocker" || contract["summary"] != "contract probe skipped because ES did not answer /health as ready" {
@@ -878,6 +938,82 @@ func TestRemoteAlphaESBinaryDeploymentApplyThatCannotProbeTheRestartedESIsABlock
 				t.Fatalf("apply called %q, want %q", run.calls, want)
 			}
 		})
+	}
+}
+
+// The staged wrapper fetches the summary as the SSH user from its own 0700
+// artifact folder, so root writes it 0644 whatever root's umask (a
+// CIS-style UMASK 027 would leave it 0640 root:root, which that user cannot
+// read).
+func TestRemoteAlphaESBinaryDeploymentApplyWritesTheSummaryReadableWhateverTheUmask(t *testing.T) {
+	t.Parallel()
+	for _, umask := range []string{"0022", "0027", "0077"} {
+		umask := umask
+		t.Run(umask, func(t *testing.T) {
+			t.Parallel()
+			run := runESBinaryDeploymentApplyWith(t, esBinaryDeploymentApplyOptions{shell: "umask " + umask + "\n", waitSeconds: "5"})
+			if run.err != nil || run.summary["overall_classification"] != "pass" {
+				t.Fatalf("apply failed: %v\n%s\nsummary=%v", run.err, run.output, run.summary)
+			}
+			info, err := os.Lstat(run.summaryPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode := info.Mode().Perm(); mode != 0o644 {
+				t.Fatalf("the summary is mode %04o under umask %s, want 0644", mode, umask)
+			}
+		})
+	}
+}
+
+// A rerun replaces the summary an earlier run left at the same path, also
+// one longer than the new one.
+func TestRemoteAlphaESBinaryDeploymentApplyReplacesAnEarlierSummary(t *testing.T) {
+	t.Parallel()
+	run := runESBinaryDeploymentApplyWith(t, esBinaryDeploymentApplyOptions{waitSeconds: "5", beforeRun: func(summaryPath string) {
+		if err := os.WriteFile(summaryPath, []byte(strings.Repeat("earlier summary\n", 4096)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}})
+	if run.err != nil || run.summary["overall_classification"] != "pass" {
+		t.Fatalf("apply did not replace the earlier summary with its own: %v\n%s\nsummary=%v", run.err, run.output, run.summary)
+	}
+	if info, err := os.Lstat(run.summaryPath); err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("the replaced summary is not mode 0644: %v %v", info, err)
+	}
+}
+
+// Root never writes the summary through a link someone left at its path:
+// the write is refused, the link's target is left as it was, and the
+// operator still gets the backup path, which the summary would have held.
+func TestRemoteAlphaESBinaryDeploymentApplyDoesNotWriteTheSummaryThroughALink(t *testing.T) {
+	t.Parallel()
+	victim := filepath.Join(t.TempDir(), "victim")
+	run := runESBinaryDeploymentApplyWith(t, esBinaryDeploymentApplyOptions{waitSeconds: "5", beforeRun: func(summaryPath string) {
+		if err := os.WriteFile(victim, []byte("victim\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(victim, summaryPath); err != nil {
+			t.Fatal(err)
+		}
+	}})
+	if run.err == nil {
+		t.Fatalf("apply passed with a link at its summary path:\n%s", run.output)
+	}
+	want := "remote alpha ES binary deployment: could not write the apply summary " + run.summaryPath + " (Too many levels of symbolic links); apply ended as pass and its backup is "
+	if !strings.Contains(string(run.output), want) {
+		t.Fatalf("apply did not say why it wrote no summary, with the backup path:\n%s\nwant %q", run.output, want)
+	}
+	backup := strings.TrimSpace(strings.SplitN(string(run.output[strings.Index(string(run.output), want)+len(want):]), "\n", 2)[0])
+	if info, err := os.Stat(filepath.Join(backup, "es.pre-apply")); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("the backup path %q it gave holds no es.pre-apply: %v", backup, err)
+	}
+	info, err := os.Stat(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(victim); string(data) != "victim\n" || info.Mode().Perm() != 0o600 {
+		t.Fatalf("the link's target changed: %q mode %04o", data, info.Mode().Perm())
 	}
 }
 

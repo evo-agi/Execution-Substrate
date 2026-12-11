@@ -920,7 +920,15 @@ def compute_check_summary():
 
 
 def write_json(path, payload):
-    pathlib.Path(path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    """Writes a report (the apply summary, the pre-apply snapshot; neither
+    is secret) as mode 0644 whatever root's umask, so the SSH user the
+    staged wrapper runs as can fetch the summary from its own 0700 artifact
+    folder. O_NOFOLLOW and fchmod: a link at path is refused, never
+    followed."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        os.fchmod(handle.fileno(), 0o644)
+        handle.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
 
 
 def install_binary(source_path, dest_path):
@@ -1089,7 +1097,17 @@ def main():
         raise SystemExit(1 if summary["overall_classification"] == "blocker" else 0)
     summary = run_apply()
     pathlib.Path(SUMMARY_PATH).parent.mkdir(parents=True, exist_ok=True)
-    write_json(SUMMARY_PATH, summary)
+    try:
+        write_json(SUMMARY_PATH, summary)
+    except OSError as exc:
+        # The summary is the one record of the backup, so its path goes to
+        # the operator here instead.
+        backup = (summary.get("backup") or {}).get("path") or "none"
+        sys.stderr.write(
+            f"remote alpha ES binary deployment: could not write the apply summary {SUMMARY_PATH} ({exc.strerror}); "
+            f"apply ended as {summary['overall_classification']} and its backup is {backup}\n"
+        )
+        raise SystemExit(1)
     raise SystemExit(1 if summary["overall_classification"] == "blocker" else 0)
 
 
@@ -1487,7 +1505,59 @@ remote_alpha_deploy_es_binaries_stage_upload_remote_tree() {
   done < <(remote_alpha_deploy_es_binaries_stage_required_upload_paths)
 }
 
-# The artifact folder the cleanup removes: none while it holds an apply
+# Whether the apply summary is on the host, asked as the SSH user: present
+# (a regular file), absent (its folder can be searched and nothing is
+# there), or unknown (anything else, the host not answering included).
+remote_alpha_deploy_es_binaries_stage_remote_summary_state() {
+  local status=0
+  remote_alpha_deploy_es_binaries_stage_run_remote_batch \
+    'path=$1
+folder=$(dirname -- "${path}")
+if [[ -f "${path}" && ! -L "${path}" ]]; then
+  exit 0
+fi
+if [[ ! -e "${path}" && ! -L "${path}" && -d "${folder}" && -x "${folder}" ]]; then
+  exit 3
+fi
+exit 4' \
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}" >/dev/null 2>&1 || status=$?
+  case "${status}" in
+    0) printf 'present\n' ;;
+    3) printf 'absent\n' ;;
+    *) printf 'unknown\n' ;;
+  esac
+}
+
+# After apply ran and its summary could not be fetched: the summary is the
+# apply's record of its backup and rollback notes, so the cleanup keeps the
+# artifact folder that holds it, unless the host shows that apply wrote
+# none. The operator is told which of the three it is.
+remote_alpha_deploy_es_binaries_stage_note_unfetched_summary() {
+  local path="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}"
+  local state in_artifact_root="false"
+  if [[ "${path}" == "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}/"* ]]; then
+    in_artifact_root="true"
+  fi
+  state="$(remote_alpha_deploy_es_binaries_stage_remote_summary_state)"
+  case "${state}" in
+    present)
+      REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT="${in_artifact_root}"
+      echo "remote alpha ES binary deployment: could not fetch the apply summary; it stays on the host at ${path}: copy it from there" >&2
+      remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "could not fetch remote ES binary deployment apply summary ${path}; it stays on the host"
+      ;;
+    absent)
+      echo "remote alpha ES binary deployment: apply wrote no summary at ${path}; read apply's error output above" >&2
+      remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "remote ES binary deployment apply wrote no summary at ${path}"
+      ;;
+    *)
+      REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT="${in_artifact_root}"
+      echo "remote alpha ES binary deployment: could not fetch the apply summary or see whether apply wrote it; if it did, it stays on the host at ${path}: look there" >&2
+      remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "could not fetch remote ES binary deployment apply summary ${path}; if apply wrote it, it stays on the host"
+      ;;
+  esac
+}
+
+# The artifact folder the cleanup removes: none while it may hold an apply
 # summary that could not be fetched.
 remote_alpha_deploy_es_binaries_stage_artifact_root_to_remove() {
   if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT}" == "true" ]]; then
@@ -2084,7 +2154,8 @@ remote_alpha_deploy_es_binaries_stage_main() {
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_CHECK_OUTPUT_ARTIFACT_PATH="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}/es-binary-deployment-check-only.json"
   # Root writes the apply summary into the run's artifact folder unless
   # --remote-summary-path names another file: the SSH user made that folder
-  # 0700 and can read what root writes there. It cannot fetch the host-local
+  # 0700, and root writes the summary 0644 (write_json), so the SSH user can
+  # read it. It cannot fetch the host-local
   # default in /var/tmp/execution-substrate-remote-alpha where that folder is
   # 0750 and the SSH user is not in its group (box run 58).
   if [[ -z "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}" ]]; then
@@ -2229,13 +2300,7 @@ done' \
   remote_alpha_deploy_es_binaries_stage_fetch_remote_file \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}" \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_APPLY_SUMMARY_OUTPUT_PATH}" || {
-    # The summary is the apply's record of its backup and rollback notes, so
-    # the cleanup keeps the artifact folder that holds it.
-    if [[ "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}" == "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}/"* ]]; then
-      REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT="true"
-    fi
-    echo "remote alpha ES binary deployment: could not fetch the apply summary; it stays on the host at ${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}" >&2
-    remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "could not fetch remote ES binary deployment apply summary ${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}; it stays on the host"
+    remote_alpha_deploy_es_binaries_stage_note_unfetched_summary
     return 1
   }
   remote_alpha_deploy_es_binaries_stage_visible_cleanup_if_needed || return 1

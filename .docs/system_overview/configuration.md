@@ -1810,9 +1810,10 @@ The current host-local non-secret apply summary for that deployment step is:
 That is the default of the helper run on the host itself. When the wrapper
 stages through `--ssh-target`, root writes the summary instead to
 `es-binary-deployment-summary.json` in the run's artifact folder,
-`/tmp/execution-substrate-es-binary-deployment-artifacts-<run-id>/`, which
-the SSH user makes `0700` and can fetch, unless `--remote-summary-path`
-names another file (section "Remote ES Binary Deployment Surface" of
+`/tmp/execution-substrate-es-binary-deployment-artifacts-<run-id>/`, unless
+`--remote-summary-path` names another file. The SSH user makes that folder
+`0700`, and root writes the summary as mode `0644` whatever its umask, so
+the SSH user can fetch it (section "Remote ES Binary Deployment Surface" of
 `.docs/system_overview/remote_supported_host_alpha.md`).
 
 Check-only must not create that file; instead it must emit stdout JSON in the
@@ -1827,10 +1828,10 @@ Apply must install both binaries atomically as `root:root` mode `0755`, create
 a pre-mutation backup, restart `es.service` at most once, preserve the
 accepted live `es.service` identity for the current host slice, and validate
 `/health` plus `GET /v1/executions:contract` afterward. After the restart it
-waits, for at most 60 seconds, until ES answers `/health` as ready (HTTP 200
-with `"status": "healthy"` and `"ready": true`) before it probes the
-contract; an ES not ready in time, or one it can no longer probe, is a
-blocker. Historical earlier
+probes `/health` until ES answers it as ready (HTTP 200 with
+`"status": "healthy"` and `"ready": true`), with no try starting more than
+60 seconds after the first, before it probes the contract; an ES not ready
+in time, or one it can no longer probe, is a blocker. Historical earlier
 apply evidence may still show `root(default)` because that slice ran before
 service-user migration; current post-migration apply evidence must preserve
 `User=es`, `Group=es`, `UMask=0027` instead of treating it as drift. This is

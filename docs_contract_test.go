@@ -12621,6 +12621,45 @@ func TestRemoteSupportedHostAlphaESBinaryDeploymentOperatorFlowIsDocumented(t *t
 			t.Fatalf("remote ES binary deployment docs missing %q", required)
 		}
 	}
+
+	// The health wait after the restart, the summary root writes for the
+	// staged wrapper, and the artifact folder kept for an unfetched summary,
+	// each sentence in its own document.
+	for _, required := range []string{
+		"`systemctl restart` returns before ES listens, so after the restart apply probes `/health` once a second until ES answers it as ready: HTTP 200 with `\"status\": \"healthy\"` and `\"ready\": true`, the rule ES applies to a dependency's `/health` itself.",
+		"A 200 alone is not enough, since ES answers `/health` with 200 also while it is not ready.",
+		"No try starts more than 60 seconds after the first, and each has a 10-second limit, so the wait ends within 60 seconds plus one try.",
+		"Only once ES is ready does apply probe the contract, once.",
+		"Apply reads the unit's posture last, whether or not ES got ready.",
+		"The summary's `post_apply_validation.health` records the tries, the seconds waited and the limit.",
+		"When ES is not ready in time, `health` is a blocker that gives ES's last answer, `contract` is a blocker that says the probe was skipped, and apply exits 1.",
+		"When `healthcheck.env` or the address in `es.json` no longer lets apply probe the restarted ES, both are blockers too, never a pass that was not observed.",
+		"Either way the installed binaries stay in place, and the summary holds the backup path and rollback notes.",
+		"`scripts/remote_alpha_deploy_es_binaries_test.go` holds the wait, the tool's own 60-second limit, each kind of answer ES's rule refuses, the order of the calls, the blockers, and the refusal of a test's wait over 60 seconds before anything is installed.",
+		"Root writes the apply summary as mode `0644`, whatever its umask, to `es-binary-deployment-summary.json` in the run's artifact folder, `/tmp/execution-substrate-es-binary-deployment-artifacts-<run-id>/`, which the SSH user makes `0700`, so the SSH user can read it, unless `--remote-summary-path` names another file; the wrapper then fetches it to `es-binary-deployment-apply-summary.json`.",
+		"Root refuses to write the summary through a link, and then names the backup path in its error instead.",
+		"The host-local default, `/var/tmp/execution-substrate-remote-alpha/es-binary-deployment-summary.json`, is only the summary path of the helper run on the host itself: the SSH user cannot fetch it where that folder is `0750` and the user is not in its group, as on the Remote Alpha box.",
+		"The one exception is an apply summary in the artifact root that could not be fetched.",
+		"The wrapper then asks the host, as the SSH user, whether the summary is there.",
+		"If it is, or the host cannot tell, the cleanup keeps the artifact root, which may hold the summary's only copy, and the wrapper names the summary's path; if the host shows that apply wrote no summary, the wrapper says so and the cleanup removes the artifact root as always.",
+		"Either way the wrapper fails as `wrapper_tooling_error`, and when it keeps the artifact root the staging record says transient staging was not removed.",
+		"A kept summary is in `/tmp`, so copy it before the host restarts.",
+		"`scripts/remote_alpha_stage_es_binaries_test.go` holds the summary paths, the fetch, the host's three answers and the kept artifact root, with and without `--interactive-sudo`.",
+	} {
+		if !strings.Contains(remote, required) {
+			t.Fatalf("remote_supported_host_alpha.md is missing %q", required)
+		}
+	}
+	for _, required := range []string{
+		"That is the default of the helper run on the host itself.",
+		"When the wrapper stages through `--ssh-target`, root writes the summary instead to `es-binary-deployment-summary.json` in the run's artifact folder, `/tmp/execution-substrate-es-binary-deployment-artifacts-<run-id>/`, unless `--remote-summary-path` names another file.",
+		"The SSH user makes that folder `0700`, and root writes the summary as mode `0644` whatever its umask, so the SSH user can fetch it (section \"Remote ES Binary Deployment Surface\" of `.docs/system_overview/remote_supported_host_alpha.md`).",
+		"After the restart it probes `/health` until ES answers it as ready (HTTP 200 with `\"status\": \"healthy\"` and `\"ready\": true`), with no try starting more than 60 seconds after the first, before it probes the contract; an ES not ready in time, or one it can no longer probe, is a blocker.",
+	} {
+		if !strings.Contains(configuration, required) {
+			t.Fatalf("configuration.md is missing %q", required)
+		}
+	}
 }
 
 func TestIntegratedResultCustodyDocumentationMatchesSelectedEffects(t *testing.T) {
