@@ -15267,10 +15267,10 @@ func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 		"Answered for this path: EGS's v2 trust model (`GET /v2/trust-model`) signs a sequence and the caller's nonce",
 		"Open for the startup reference: ordinary startup still reads `GET /v1/trust-model` and keeps no floor",
 		"The floor refuses trust older than the floor from any source",
-		"So a higher sequence that a confirmation saw but no process advanced to is not a floor: if EGS returns to the floor's trust before a restarted process advances",
+		"So a higher sequence that a confirmation saw but no process advanced to is not a floor: if EGS returns to trust older than the seen sequence before a restarted process advances",
 		"The revocation runbook therefore forbids restoring EGS to an older configuration or lowering `publication.update_revision`.",
-		"A higher sequence that a confirmation saw is not a floor either: if EGS returns to the floor's trust before a restarted process advances, the older trust is commissioned and confirmed",
-		"Limit of this answer: the floor is the admitted sequence, so a higher sequence that a confirmation saw but no process advanced to is lost if EGS returns to the floor's trust before a restart")
+		"A higher sequence that a confirmation saw is not a floor either: if EGS returns to trust older than the seen sequence before a restarted process advances, the older trust is admitted and confirmed",
+		"Limit of this answer: the floor is the admitted sequence, so a higher sequence that a confirmation saw but no process advanced to is lost if EGS returns to trust older than that sequence before a restart")
 	assertContainsNone(t, "trust floor in the owner document", owner,
 		"The floor refuses older trust from any source")
 	runbook := compactText(mustRead(t, ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md"))

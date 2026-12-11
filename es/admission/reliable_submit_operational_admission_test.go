@@ -4418,11 +4418,11 @@ func TestOperationalNoncedTrustModelFetch(t *testing.T) {
 		var nonces []string
 		s := &Service{trustModelVerifier: &ed25519Verifier{algorithm: "ed25519", keyID: "fixture-egs", publicKey: public}}
 		s.egsClient = newResolvedPlanDependencyClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			query := r.URL.Query()
-			nonce := query.Get(egscontract.NoncedTrustModelNonceParameter)
-			if r.Method != http.MethodGet || r.URL.Path != egscontract.NoncedTrustModelPath || len(query) != 1 ||
-				len(query[egscontract.NoncedTrustModelNonceParameter]) != 1 || !egscontract.ValidNoncedTrustModelNonce(nonce) {
-				t.Errorf("request is not one v2 trust model request with one nonce: %s %s", r.Method, r.URL)
+			// The raw query, as EGS compares it (contracts.md §8).
+			nonce, exact := strings.CutPrefix(r.URL.RawQuery, egscontract.NoncedTrustModelNonceParameter+"=")
+			if r.Method != http.MethodGet || r.URL.Path != egscontract.NoncedTrustModelPath || !exact ||
+				!egscontract.ValidNoncedTrustModelNonce(nonce) {
+				t.Errorf("request is not one v2 trust model request with exactly nonce= and one valid nonce: %s %s", r.Method, r.URL)
 			}
 			mu.Lock()
 			nonces = append(nonces, nonce)

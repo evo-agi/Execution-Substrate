@@ -215,9 +215,11 @@ func (a *operationalTrustAuthority) handle(w http.ResponseWriter, r *http.Reques
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	nonce := r.URL.Query().Get(egscontract.NoncedTrustModelNonceParameter)
-	if v2 && (len(r.URL.Query()) != 1 || !egscontract.ValidNoncedTrustModelNonce(nonce)) {
-		a.t.Errorf("synthetic EGS: v2 request without one valid nonce: %q", r.URL.RawQuery)
+	// The raw query, not a decoded one: EGS accepts exactly "nonce=" and a
+	// valid nonce (contracts.md §8), so a respelling by ES fails here too.
+	nonce, exact := strings.CutPrefix(r.URL.RawQuery, egscontract.NoncedTrustModelNonceParameter+"=")
+	if v2 && (!exact || !egscontract.ValidNoncedTrustModelNonce(nonce)) {
+		a.t.Errorf("synthetic EGS: v2 query is not exactly nonce= and one valid nonce: %q", r.URL.RawQuery)
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
