@@ -14,6 +14,14 @@ The steps below are the transparent manual breakdown of that slice. For the pref
 scripts/60_execute_loop.sh .examples/execution_loop/static_script_success.input.json
 ```
 
+To run an artifact that is already published, without publishing it again, give the loop its digest, for example the `artifact_digest` of an earlier run's `summary.json`:
+
+```bash
+scripts/60_execute_loop.sh --artifact-digest sha256:… .examples/execution_loop/static_script_success.input.json
+```
+
+The loop then makes no request to AGS, so `AGS_URL` is not needed, and it reads only `derivation_spec`, `publish.derivation.output_id`, `prepare` and `submit` from the input spec. ES refuses the run with `400 invalid_request` if that derivation spec or output ID does not match the artifact's evidence.
+
 For the first repo-owned non-operator API-facing path, use `".examples/control_plane_static_script/run.sh"`; see Notes.
 
 ## What do I need?
@@ -21,7 +29,7 @@ For the first repo-owned non-operator API-facing path, use `".examples/control_p
 - The stack is already up through [.runbooks/system/Governed Execution ES System Bring-Up.md](../system/Governed%20Execution%20ES%20System%20Bring-Up.md)
 - `BRINGUP_PROFILE=full`
 - `curl`, `python3`, `tar`, `gzip`, `nomad`, and `docker` are available
-- `CA_CERT`, `OPERATOR_CERT`, `OPERATOR_KEY`, `ARS_URL`, `AGS_URL`, `EGS_URL`, `ES_URL`, `NOMAD_ADDR` (`https://127.0.0.1:4646`), and `NOMAD_CACERT` (Nomad's CA, `/etc/nomad.d/tls/ca.pem`) are exported
+- `CA_CERT`, `CALLER_CERT`, `CALLER_KEY`, `ARS_URL`, `AGS_URL`, `EGS_URL`, `ES_URL`, `NOMAD_ADDR` (`https://127.0.0.1:4646`), and `NOMAD_CACERT` (Nomad's CA, `/etc/nomad.d/tls/ca.pem`) are exported
 - Optional `AGS_RESOLVE` and `ES_RESOLVE` are exported if your local URLs require `curl --resolve`
 
 ## How to use it?
@@ -265,7 +273,7 @@ Success indicators:
 A failing helper prints `<phase>: failed`, a `failure category:`, a `message:` and a `next:` line that points at the bring-up runbook's troubleshooting matrix. Keep the bring-up check as the readiness source of truth:
 
 - first re-run `scripts/01_bringup.sh check`
-- then use the operator troubleshooting matrix in [.runbooks/system/Governed Execution ES System Bring-Up.md](../system/Governed%20Execution%20ES%20System%20Bring-Up.md) to choose the right logs, readiness checks, staging inspection path, and next action for the surfaced failure category
+- then use the troubleshooting matrix in [.runbooks/system/Governed Execution ES System Bring-Up.md](../system/Governed%20Execution%20ES%20System%20Bring-Up.md) to choose the right logs, readiness checks, staging inspection path, and next action for the surfaced failure category
 - if you want the bounded data bundle for that same guidance, run `scripts/70_diagnostics.sh --category ...` or `scripts/70_diagnostics.sh --run-id ...`, then `scripts/71_diagnostics_summary.sh <bundle_dir|bundle.json>` for the compact summary
 
 ## Notes
@@ -293,7 +301,7 @@ A failing helper prints `<phase>: failed`, a `failure category:`, a `message:` a
 
 ## Test Evidence
 
-- **Automated, in CI on every pull request:** the Linux workflow `go.yml`, whose required check is "build, vet and test", runs the `es/app` integration tests against a real Nomad agent and Docker. `TestExecuteLoopScriptSuccessAndDeterministicDigests` runs `scripts/60_execute_loop.sh` (publish, prepare, submit, status and logs, the path this runbook breaks down) on a static-script workload and checks terminal state, exit code `0`, the banner in the logs and the artifact digest in its final line. `TestLifecycleScriptObservesExecutionViaPublicRunID` runs `scripts/50_lifecycle.sh` on a submitted run. `TestPublishScriptCategorizesAuthorizationFailure`, `TestPrepareScriptCategorizesRuntimeConfigFailure`, `TestSubmitScriptCategorizesSubstrateFailure` and `TestLifecycleScriptCategorizesExecutionFailure` check the failure reports that step 7 describes.
+- **Automated, in CI on every pull request:** the Linux workflow `go.yml`, whose required check is "build, vet and test", runs the `es/app` integration tests against a real Nomad agent and Docker. `TestExecuteLoopScriptSuccessAndDeterministicDigests` runs `scripts/60_execute_loop.sh` (publish, prepare, submit, status and logs, the path this runbook breaks down) on a static-script workload and checks terminal state, exit code `0`, the banner in the logs and the artifact digest in its final line. `TestExecuteLoopScriptRunsAPublishedArtifactByDigest` publishes a workload the same way, runs it again with `--artifact-digest` and a spec that has no payload, intent, build log or publish request, and checks that the second run published nothing and that ES refuses, with `400 invalid_request` at prepare, a derivation spec or output ID the evidence does not hold. `TestLifecycleScriptObservesExecutionViaPublicRunID` runs `scripts/50_lifecycle.sh` on a submitted run. `TestPublishScriptCategorizesAuthorizationFailure`, `TestPrepareScriptCategorizesRuntimeConfigFailure`, `TestSubmitScriptCategorizesSubstrateFailure` and `TestLifecycleScriptCategorizesExecutionFailure` check the failure reports that step 7 describes.
 - **Not run:** the manual steps above, as written, were not run end to end when this runbook was restructured into this layout on 2026-11-25; no step's commands changed then.
 
 ## History
@@ -304,3 +312,4 @@ A failing helper prints `<phase>: failed`, a `failure category:`, a `message:` a
 - **2026-11-23:** renamed to its current name (PR #37).
 - **2026-11-25:** Nomad over HTTPS: `NOMAD_ADDR` is `https://127.0.0.1:4646`, and `NOMAD_CACERT` is required (PR #60).
 - **2026-11-25:** restructured into the layout of the project's other runbooks (What is it?, What do I need?, How to use it? with numbered steps and the output to expect, Notes, Test Evidence, History); the bring-up runbook it builds on was renamed to `Governed Execution ES System Bring-Up.md`. The note on inspecting retained staging is under Notes rather than under step 7, because it applies after a success too. No command changed.
+- **2026-12-11:** the helpers read the caller's certificate and key from `CALLER_CERT` and `CALLER_KEY`, which replace `OPERATOR_CERT` and `OPERATOR_KEY`, so What do I need? names the new variables; `scripts/60_execute_loop.sh --artifact-digest` runs an artifact that is already published (PR #NNN).

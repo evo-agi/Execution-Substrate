@@ -3,8 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CANONICALIZE_JSON="${SCRIPT_DIR}/canonicalize_json.py"
-# shellcheck source=scripts/internal/operator_failures.sh
-source "${SCRIPT_DIR}/internal/operator_failures.sh"
+# shellcheck source=scripts/internal/client_failures.sh
+source "${SCRIPT_DIR}/internal/client_failures.sh"
 
 DEFAULT_TIMEOUT_SECONDS=120
 POLL_INTERVAL_SECONDS=2
@@ -48,17 +48,26 @@ RESULT_AVAILABLE="false"
 RESULT_BYTES="0"
 OK="false"
 
+RUN_BY_DIGEST="false"
+ARTIFACT_DIGEST_OPTION=""
+
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/60_execute_loop.sh /path/to/input.json
+  scripts/60_execute_loop.sh [--artifact-digest sha256:<64 hex>] /path/to/input.json
+
+Without --artifact-digest, the loop publishes the input spec's payload through
+AGS, then prepares, submits and follows the run in ES. With --artifact-digest,
+it publishes nothing: it runs the artifact already published under that
+digest, and reads only derivation_spec, publish.derivation.output_id, prepare
+and submit from the input spec.
 
 Required environment variables:
-  AGS_URL
+  AGS_URL        (not with --artifact-digest)
   ES_URL
   CA_CERT
-  OPERATOR_CERT
-  OPERATOR_KEY
+  CALLER_CERT
+  CALLER_KEY
 
 Optional environment variables:
   WORKDIR_BASE   Base directory for per-run output workdirs
@@ -142,13 +151,13 @@ finalize() {
     FAILED_PHASE="internal"
   fi
   if [[ "${OK}" != "true" && -z "${FAILURE_CATEGORY}" ]]; then
-    FAILURE_CATEGORY="$(operator_category_input)"
+    FAILURE_CATEGORY="$(client_category_input)"
   fi
   if [[ "${OK}" != "true" && -z "${MESSAGE}" ]]; then
     MESSAGE="execution loop failed"
   fi
   if [[ "${OK}" != "true" && -z "${NEXT_STEP}" ]]; then
-    NEXT_STEP="$(operator_next_step_for_category "${FAILURE_CATEGORY}" "${FAILED_PHASE}")"
+    NEXT_STEP="$(client_next_step_for_category "${FAILURE_CATEGORY}" "${FAILED_PHASE}")"
   fi
 
   write_summary
@@ -178,8 +187,8 @@ fail_phase() {
 require_env() {
   local name=$1
   if [[ -z "${!name:-}" ]]; then
-    operator_report_local_failure "internal" "$(operator_category_input)" "${name} is required"
-    fail_phase "internal" "${name} is required" "" "" "$(operator_category_input)" "$(operator_next_step_for_category "$(operator_category_input)" "internal")"
+    client_report_local_failure "internal" "$(client_category_input)" "${name} is required"
+    fail_phase "internal" "${name} is required" "" "" "$(client_category_input)" "$(client_next_step_for_category "$(client_category_input)" "internal")"
   fi
 }
 
@@ -187,8 +196,8 @@ require_readable() {
   local path=$1
   local label=$2
   if [[ ! -r "${path}" ]]; then
-    operator_report_local_failure "internal" "$(operator_category_input)" "${label} must point to a readable file: ${path}"
-    fail_phase "internal" "${label} must point to a readable file: ${path}" "" "" "$(operator_category_input)" "$(operator_next_step_for_category "$(operator_category_input)" "internal")"
+    client_report_local_failure "internal" "$(client_category_input)" "${label} must point to a readable file: ${path}"
+    fail_phase "internal" "${label} must point to a readable file: ${path}" "" "" "$(client_category_input)" "$(client_next_step_for_category "$(client_category_input)" "internal")"
   fi
 }
 
@@ -240,7 +249,7 @@ curl_json() {
   local stderr_path=$6
   local status_var=$7
 
-  operator_run_request "${method}" "${url}" "${body_path}" "${response_path}" "${resolve_value}" "${OPERATOR_CERT}" "${OPERATOR_KEY}" "${stderr_path}" "${status_var}"
+  client_run_request "${method}" "${url}" "${body_path}" "${response_path}" "${resolve_value}" "${CALLER_CERT}" "${CALLER_KEY}" "${stderr_path}" "${status_var}"
 }
 
 write_phase_http_error() {
@@ -255,18 +264,18 @@ write_phase_http_error() {
   local next_step
   local body
 
-  code="$(operator_response_error_code "${response_path}")"
-  message="$(operator_response_error_message "${response_path}")"
-  body="$(operator_trimmed_file "${response_path}")"
+  code="$(client_response_error_code "${response_path}")"
+  message="$(client_response_error_message "${response_path}")"
+  body="$(client_trimmed_file "${response_path}")"
   if [[ -z "${message}" ]]; then
     message="${fallback}"
   fi
 
-  category="$(operator_category_for_http_failure "${phase}" "${status}" "${code}" "${body}")"
-  next_step="$(operator_next_step_for_category "${category}" "${phase}")"
-  operator_print_failure_report "${phase}" "${category}" "${message}" "${next_step}" "${status}" "${code}"
+  category="$(client_category_for_http_failure "${phase}" "${status}" "${code}" "${body}")"
+  next_step="$(client_next_step_for_category "${category}" "${phase}")"
+  client_print_failure_report "${phase}" "${category}" "${message}" "${next_step}" "${status}" "${code}"
   printf 'response:\n' >&2
-  operator_print_payload "${response_path}" >&2
+  client_print_payload "${response_path}" >&2
   fail_phase "${phase}" "${message}" "${code}" "${status}" "${category}" "${next_step}"
 }
 
@@ -279,14 +288,14 @@ write_phase_transport_error() {
   local next_step
   local detail
 
-  category="$(operator_category_for_transport_failure "${curl_exit}" "${stderr_path}")"
-  next_step="$(operator_next_step_for_category "${category}" "${phase}")"
-  detail="$(operator_trimmed_file "${stderr_path}")"
+  category="$(client_category_for_transport_failure "${curl_exit}" "${stderr_path}")"
+  next_step="$(client_next_step_for_category "${category}" "${phase}")"
+  detail="$(client_trimmed_file "${stderr_path}")"
   if [[ -z "${detail}" ]]; then
     detail="curl failed for ${url}"
   fi
 
-  operator_print_failure_report "${phase}" "${category}" "${detail}" "${next_step}"
+  client_print_failure_report "${phase}" "${category}" "${detail}" "${next_step}"
   if [[ -s "${stderr_path}" ]]; then
     printf 'curl stderr:\n' >&2
     cat "${stderr_path}" >&2
@@ -302,8 +311,8 @@ fail_local_phase() {
   local http_status=${5:-}
   local next_step
 
-  next_step="$(operator_next_step_for_category "${category}" "${phase}")"
-  operator_print_failure_report "${phase}" "${category}" "${message}" "${next_step}" "${http_status}" "${error_code}"
+  next_step="$(client_next_step_for_category "${category}" "${phase}")"
+  client_print_failure_report "${phase}" "${category}" "${message}" "${next_step}" "${http_status}" "${error_code}"
   fail_phase "${phase}" "${message}" "${error_code}" "${http_status}" "${category}" "${next_step}"
 }
 
@@ -335,29 +344,87 @@ print("sha256:" + hashlib.sha256(data).hexdigest())
 PY
 }
 
-if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
-  usage
-  exit 0
+fail_usage() {
+  local message=$1
+  usage >&2
+  client_report_local_failure "internal" "$(client_category_input)" "${message}"
+  fail_phase "internal" "${message}" "" "" "$(client_category_input)" "$(client_next_step_for_category "$(client_category_input)" "internal")"
+}
+
+# Options may stand before or after the input spec path; "--" ends them.
+spec_arg=""
+spec_arg_count=0
+options_done="false"
+while (( $# > 0 )); do
+  if [[ "${options_done}" == "true" ]]; then
+    spec_arg=$1
+    spec_arg_count=$(( spec_arg_count + 1 ))
+    shift
+    continue
+  fi
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --artifact-digest|--artifact-digest=*)
+      if [[ "${RUN_BY_DIGEST}" == "true" ]]; then
+        fail_usage "--artifact-digest is given more than once"
+      fi
+      RUN_BY_DIGEST="true"
+      if [[ "$1" == "--artifact-digest" ]]; then
+        if (( $# < 2 )); then
+          fail_usage "--artifact-digest needs the digest of a published artifact"
+        fi
+        ARTIFACT_DIGEST_OPTION=$2
+        shift 2
+      else
+        ARTIFACT_DIGEST_OPTION=${1#--artifact-digest=}
+        shift
+      fi
+      ;;
+    --)
+      options_done="true"
+      shift
+      ;;
+    -*)
+      fail_usage "unknown option: $1"
+      ;;
+    *)
+      spec_arg=$1
+      spec_arg_count=$(( spec_arg_count + 1 ))
+      shift
+      ;;
+  esac
+done
+
+if (( spec_arg_count > 1 )); then
+  fail_usage "expected one input spec path, got ${spec_arg_count}"
+fi
+if [[ "${RUN_BY_DIGEST}" == "true" && ! "${ARTIFACT_DIGEST_OPTION}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+  fail_usage "--artifact-digest must be sha256: and 64 lower-case hex characters: ${ARTIFACT_DIGEST_OPTION}"
 fi
 
-SPEC_PATH="${1:-${LOOP_SPEC:-}}"
+SPEC_PATH="${spec_arg:-${LOOP_SPEC:-}}"
 if [[ -z "${SPEC_PATH}" ]]; then
   usage >&2
   fail_phase "internal" "input spec path is required"
 fi
 
-require_env AGS_URL
+if [[ "${RUN_BY_DIGEST}" != "true" ]]; then
+  require_env AGS_URL
+fi
 require_env ES_URL
 require_env CA_CERT
-require_env OPERATOR_CERT
-require_env OPERATOR_KEY
+require_env CALLER_CERT
+require_env CALLER_KEY
 
 require_readable "${CA_CERT}" "CA_CERT"
-require_readable "${OPERATOR_CERT}" "OPERATOR_CERT"
-require_readable "${OPERATOR_KEY}" "OPERATOR_KEY"
+require_readable "${CALLER_CERT}" "CALLER_CERT"
+require_readable "${CALLER_KEY}" "CALLER_KEY"
 require_readable "${SPEC_PATH}" "input spec"
 require_readable "${CANONICALIZE_JSON}" "canonicalize_json.py"
-operator_require_json_file_or_die "internal" "input spec" "${SPEC_PATH}"
+client_require_json_file_or_die "internal" "input spec" "${SPEC_PATH}"
 
 SPEC_PATH="$(python3 -I - <<'PY' "${SPEC_PATH}"
 import pathlib
@@ -405,29 +472,33 @@ RESULT_PATH="${WORKDIR}/result.tar.gz"
 
 cp "${SPEC_PATH}" "${INPUT_COPY_PATH}"
 
-python3 -I - <<'PY' "${SPEC_PATH}" "${WORKDIR}"
+python3 -I - <<'PY' "${SPEC_PATH}" "${WORKDIR}" "${RUN_BY_DIGEST}"
 import json
 import pathlib
 import sys
 
 spec_path = pathlib.Path(sys.argv[1]).resolve()
 workdir = pathlib.Path(sys.argv[2]).resolve()
+run_by_digest = sys.argv[3] == "true"
 payload = json.loads(spec_path.read_text(encoding="utf-8"))
 spec_dir = spec_path.parent
 
+# A run by digest publishes nothing, so it needs none of the publish inputs.
 intent = payload.get("intent")
-if intent is None:
+if intent is None and not run_by_digest:
     raise SystemExit("input spec must contain intent")
 
 derivation_spec = payload.get("derivation_spec")
 if derivation_spec is None:
     raise SystemExit("input spec must contain derivation_spec")
 
-raw_intent_path = workdir / "intent.raw.json"
-raw_intent_path.write_text(json.dumps(intent, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
 raw_derivation_path = workdir / "derivation-spec.raw.json"
 raw_derivation_path.write_text(json.dumps(derivation_spec, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+if run_by_digest:
+    raise SystemExit(0)
+
+raw_intent_path = workdir / "intent.raw.json"
+raw_intent_path.write_text(json.dumps(intent, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 build_log = payload.get("build_log", {})
 resolved_payload_path = spec_dir.joinpath(payload["payload_path"]).resolve() if not pathlib.Path(payload["payload_path"]).is_absolute() else pathlib.Path(payload["payload_path"]).resolve()
@@ -451,34 +522,35 @@ metadata = {
 (workdir / "spec-metadata.json").write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
 
-python3 -I "${CANONICALIZE_JSON}" canonicalize "${WORKDIR}/intent.raw.json" > "${INTENT_PATH}"
 python3 -I "${CANONICALIZE_JSON}" canonicalize "${WORKDIR}/derivation-spec.raw.json" > "${DERIVATION_SPEC_PATH}"
-
-INTENT_DIGEST="$(python3 -I "${CANONICALIZE_JSON}" digest "${INTENT_PATH}")"
 DERIVATION_SPEC_DIGEST="$(python3 -I "${CANONICALIZE_JSON}" digest "${DERIVATION_SPEC_PATH}")"
 
-RESOLVED_PAYLOAD_PATH="$(json_get "${WORKDIR}/spec-metadata.json" 'payload["payload_path"]')"
-require_readable "${RESOLVED_PAYLOAD_PATH}" "payload_path"
+if [[ "${RUN_BY_DIGEST}" != "true" ]]; then
+  python3 -I "${CANONICALIZE_JSON}" canonicalize "${WORKDIR}/intent.raw.json" > "${INTENT_PATH}"
+  INTENT_DIGEST="$(python3 -I "${CANONICALIZE_JSON}" digest "${INTENT_PATH}")"
 
-resolved_build_log_path="$(json_get "${WORKDIR}/spec-metadata.json" 'payload["build_log_path"]')"
-build_log_inline="$(json_get "${WORKDIR}/spec-metadata.json" 'payload["build_log_inline"]')"
-if [[ -n "${resolved_build_log_path}" ]]; then
-  cp "${resolved_build_log_path}" "${BUILD_LOG_PATH}"
-elif [[ -n "${build_log_inline}" ]]; then
-  printf '%s' "${build_log_inline}" > "${BUILD_LOG_PATH}"
-else
-  : > "${BUILD_LOG_PATH}"
-fi
-BUILD_LOG_DIGEST="$(compute_file_digest "${BUILD_LOG_PATH}")"
+  RESOLVED_PAYLOAD_PATH="$(json_get "${WORKDIR}/spec-metadata.json" 'payload["payload_path"]')"
+  require_readable "${RESOLVED_PAYLOAD_PATH}" "payload_path"
 
-python3 -I - <<'PY' \
-  "${COMPUTED_DIGESTS_PATH}" \
-  "${INTENT_DIGEST}" \
-  "${DERIVATION_SPEC_DIGEST}" \
-  "${BUILD_LOG_DIGEST}" \
-  "${INTENT_PATH}" \
-  "${DERIVATION_SPEC_PATH}" \
-  "${BUILD_LOG_PATH}"
+  resolved_build_log_path="$(json_get "${WORKDIR}/spec-metadata.json" 'payload["build_log_path"]')"
+  build_log_inline="$(json_get "${WORKDIR}/spec-metadata.json" 'payload["build_log_inline"]')"
+  if [[ -n "${resolved_build_log_path}" ]]; then
+    cp "${resolved_build_log_path}" "${BUILD_LOG_PATH}"
+  elif [[ -n "${build_log_inline}" ]]; then
+    printf '%s' "${build_log_inline}" > "${BUILD_LOG_PATH}"
+  else
+    : > "${BUILD_LOG_PATH}"
+  fi
+  BUILD_LOG_DIGEST="$(compute_file_digest "${BUILD_LOG_PATH}")"
+
+  python3 -I - <<'PY' \
+    "${COMPUTED_DIGESTS_PATH}" \
+    "${INTENT_DIGEST}" \
+    "${DERIVATION_SPEC_DIGEST}" \
+    "${BUILD_LOG_DIGEST}" \
+    "${INTENT_PATH}" \
+    "${DERIVATION_SPEC_PATH}" \
+    "${BUILD_LOG_PATH}"
 import json
 import pathlib
 import sys
@@ -493,6 +565,7 @@ payload = {
 }
 pathlib.Path(sys.argv[1]).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
+fi
 
 python3 -I - <<'PY' \
   "${SPEC_PATH}" \
@@ -502,7 +575,9 @@ python3 -I - <<'PY' \
   "${RESOLVED_PAYLOAD_PATH}" \
   "${INTENT_DIGEST}" \
   "${DERIVATION_SPEC_DIGEST}" \
-  "${BUILD_LOG_DIGEST}"
+  "${BUILD_LOG_DIGEST}" \
+  "${RUN_BY_DIGEST}" \
+  "${ARTIFACT_DIGEST_OPTION}"
 import base64
 import json
 import pathlib
@@ -512,48 +587,54 @@ spec_path = pathlib.Path(sys.argv[1]).resolve()
 publish_path = pathlib.Path(sys.argv[2]).resolve()
 prepare_path = pathlib.Path(sys.argv[3]).resolve()
 submit_path = pathlib.Path(sys.argv[4]).resolve()
-payload_path = pathlib.Path(sys.argv[5]).resolve()
 intent_digest = sys.argv[6]
 derivation_spec_digest = sys.argv[7]
 build_log_digest = sys.argv[8]
+run_by_digest = sys.argv[9] == "true"
+artifact_digest = sys.argv[10] if run_by_digest else ""
 
 spec = json.loads(spec_path.read_text(encoding="utf-8"))
 publish = spec["publish"]
 prepare = spec.get("prepare", {})
 submit = spec.get("submit", {})
 if "caller" in publish:
-    raise SystemExit("publish.caller is no longer supported; caller identity comes from OPERATOR_CERT/OPERATOR_KEY")
+    raise SystemExit("publish.caller is no longer supported; caller identity comes from CALLER_CERT/CALLER_KEY")
 
-artifact_payload_b64 = base64.b64encode(payload_path.read_bytes()).decode("ascii")
+publish_request = None
+if not run_by_digest:
+    payload_path = pathlib.Path(sys.argv[5]).resolve()
+    artifact_payload_b64 = base64.b64encode(payload_path.read_bytes()).decode("ascii")
 
-publish_request = {
-    "artifact_payload_b64": artifact_payload_b64,
-    "artifact": {
-        "artifact_type": publish["artifact_type"],
-        "intent_digest": intent_digest,
-    },
-    "publication": {
-        "policy_decisions": publish["provenance"]["policy_decisions"],
-        "build_log_digest": build_log_digest,
-    },
-    "admission": {
-        "runtime": publish["runtime_interface"],
-        "access": {
-            "network_access": publish["access"]["network_access"],
+    publish_request = {
+        "artifact_payload_b64": artifact_payload_b64,
+        "artifact": {
+            "artifact_type": publish["artifact_type"],
+            "intent_digest": intent_digest,
         },
-        "derivation": {
-            "derivation_spec_digest": derivation_spec_digest,
-            "output_id": publish["derivation"]["output_id"],
+        "publication": {
+            "policy_decisions": publish["provenance"]["policy_decisions"],
+            "build_log_digest": build_log_digest,
         },
-        "workload": {
-            "target_platform": publish.get("workload", {}).get("target_platform", ""),
+        "admission": {
+            "runtime": publish["runtime_interface"],
+            "access": {
+                "network_access": publish["access"]["network_access"],
+            },
+            "derivation": {
+                "derivation_spec_digest": derivation_spec_digest,
+                "output_id": publish["derivation"]["output_id"],
+            },
+            "workload": {
+                "target_platform": publish.get("workload", {}).get("target_platform", ""),
+            },
         },
-    },
-}
+    }
 
+# A published run fills in artifact_digest after AGS answers; a run by digest
+# names it from the start.
 invocation = {
     "schema_version": "v1",
-    "artifact_digest": "",
+    "artifact_digest": artifact_digest,
     "derivation_spec_digest": derivation_spec_digest,
     "output_id": publish["derivation"]["output_id"],
 }
@@ -587,33 +668,38 @@ if resources:
 if "timeout_seconds" in submit:
     submit_request["timeout_seconds"] = submit["timeout_seconds"]
 
-publish_path.write_text(json.dumps(publish_request, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+if publish_request is not None:
+    publish_path.write_text(json.dumps(publish_request, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 prepare_path.write_text(json.dumps(prepare_request, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 submit_path.write_text(json.dumps(submit_request, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
 
 echo "workdir=${WORKDIR}"
 
-publish_status=""
-publish_stderr="${WORKDIR}/publish.stderr"
-if curl_json POST "${AGS_URL}/v1/artifacts:publish" "${PUBLISH_JSON_PATH}" "${PUBLISH_RESPONSE_PATH}" "${AGS_RESOLVE:-}" "${publish_stderr}" publish_status; then
-  :
+if [[ "${RUN_BY_DIGEST}" == "true" ]]; then
+  ARTIFACT_DIGEST="${ARTIFACT_DIGEST_OPTION}"
+  echo "publish: skipped artifact_digest=${ARTIFACT_DIGEST}"
 else
-  curl_exit=$?
-  write_phase_transport_error "publish" "${curl_exit}" "${publish_stderr}" "${AGS_URL}/v1/artifacts:publish"
-fi
-HTTP_STATUS="${publish_status}"
-if [[ "${publish_status}" != "200" ]]; then
-  write_phase_http_error "publish" "${publish_status}" "${PUBLISH_RESPONSE_PATH}" "publish request failed"
-fi
+  publish_status=""
+  publish_stderr="${WORKDIR}/publish.stderr"
+  if curl_json POST "${AGS_URL}/v1/artifacts:publish" "${PUBLISH_JSON_PATH}" "${PUBLISH_RESPONSE_PATH}" "${AGS_RESOLVE:-}" "${publish_stderr}" publish_status; then
+    :
+  else
+    curl_exit=$?
+    write_phase_transport_error "publish" "${curl_exit}" "${publish_stderr}" "${AGS_URL}/v1/artifacts:publish"
+  fi
+  HTTP_STATUS="${publish_status}"
+  if [[ "${publish_status}" != "200" ]]; then
+    write_phase_http_error "publish" "${publish_status}" "${PUBLISH_RESPONSE_PATH}" "publish request failed"
+  fi
 
-ARTIFACT_DIGEST="$(json_get "${PUBLISH_RESPONSE_PATH}" 'payload.get("artifact_digest", "")')"
-if [[ -z "${ARTIFACT_DIGEST}" ]]; then
-  fail_local_phase "publish" "$(operator_category_readiness)" "publish response did not include artifact_digest" "invalid_publish_response" "${publish_status}"
-fi
-echo "publish: success artifact_digest=${ARTIFACT_DIGEST}"
+  ARTIFACT_DIGEST="$(json_get "${PUBLISH_RESPONSE_PATH}" 'payload.get("artifact_digest", "")')"
+  if [[ -z "${ARTIFACT_DIGEST}" ]]; then
+    fail_local_phase "publish" "$(client_category_readiness)" "publish response did not include artifact_digest" "invalid_publish_response" "${publish_status}"
+  fi
+  echo "publish: success artifact_digest=${ARTIFACT_DIGEST}"
 
-python3 -I - <<'PY' "${PREPARE_JSON_PATH}" "${SUBMIT_JSON_PATH}" "${ARTIFACT_DIGEST}"
+  python3 -I - <<'PY' "${PREPARE_JSON_PATH}" "${SUBMIT_JSON_PATH}" "${ARTIFACT_DIGEST}"
 import json
 import pathlib
 import sys
@@ -627,6 +713,7 @@ for path in (prepare_path, submit_path):
     payload["invocation"]["artifact_digest"] = artifact_digest
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
+fi
 
 prepare_status=""
 prepare_stderr="${WORKDIR}/prepare.stderr"
@@ -643,7 +730,7 @@ fi
 
 prepare_success="$(json_get "${PREPARE_RESPONSE_PATH}" 'payload.get("success", False)')"
 if [[ "${prepare_success}" != "True" ]]; then
-  fail_local_phase "prepare" "$(operator_category_readiness)" "prepare response was not successful" "prepare_unsuccessful" "${prepare_status}"
+  fail_local_phase "prepare" "$(client_category_readiness)" "prepare response was not successful" "prepare_unsuccessful" "${prepare_status}"
 fi
 echo "prepare: success"
 
@@ -663,7 +750,7 @@ fi
 RUN_ID="$(json_get "${SUBMIT_RESPONSE_PATH}" 'payload.get("run_id", "")')"
 
 if [[ -z "${RUN_ID}" ]]; then
-  fail_local_phase "submit" "$(operator_category_readiness)" "submit response omitted run_id" "invalid_submit_response" "${submit_status}"
+  fail_local_phase "submit" "$(client_category_readiness)" "submit response omitted run_id" "invalid_submit_response" "${submit_status}"
 fi
 echo "submit: accepted run_id=${RUN_ID}"
 
@@ -684,7 +771,7 @@ deadline_at=$(( $(date +%s) + deadline_seconds ))
 while true; do
   now="$(date +%s)"
   if (( now > deadline_at )); then
-    fail_local_phase "execution" "$(operator_category_execution)" "execution status polling timed out" "execution_timeout"
+    fail_local_phase "execution" "$(client_category_execution)" "execution status polling timed out" "execution_timeout"
   fi
 
   status_http=""
@@ -778,10 +865,10 @@ while true; do
   esac
 
   if [[ "${EXIT_CODE_JSON}" == "null" ]]; then
-    fail_local_phase "execution" "$(operator_category_execution)" "terminal execution did not report an exit code" "execution_failed" "${status_http}"
+    fail_local_phase "execution" "$(client_category_execution)" "terminal execution did not report an exit code" "execution_failed" "${status_http}"
   fi
   if [[ "${EXIT_CODE_JSON}" != "0" ]]; then
-    fail_local_phase "execution" "$(operator_category_execution)" "terminal exit code is ${EXIT_CODE_JSON}" "execution_failed" "${status_http}"
+    fail_local_phase "execution" "$(client_category_execution)" "terminal exit code is ${EXIT_CODE_JSON}" "execution_failed" "${status_http}"
   fi
 
   if [[ "${FETCH_RESULT:-0}" == "1" ]]; then

@@ -313,7 +313,7 @@ SECRET-READ-SUCCESS:runtime-identity-ok
 
 ### 7. If a helper fails
 
-If the later publish / prepare / submit / lifecycle helpers fail, first re-run `scripts/01_bringup.sh check`, then use the operator troubleshooting matrix in [.runbooks/system/Governed Execution ES System Bring-Up.md](../system/Governed%20Execution%20ES%20System%20Bring-Up.md) to choose the right logs, readiness checks, staging inspection path, and next action for the surfaced failure category. If you want the bounded data bundle for that same guidance, run `scripts/70_diagnostics.sh --category ...` or `scripts/70_diagnostics.sh --run-id ...`, then `scripts/71_diagnostics_summary.sh <bundle_dir|bundle.json>`.
+If the later publish / prepare / submit / lifecycle helpers fail, first re-run `scripts/01_bringup.sh check`, then use the troubleshooting matrix in [.runbooks/system/Governed Execution ES System Bring-Up.md](../system/Governed%20Execution%20ES%20System%20Bring-Up.md) to choose the right logs, readiness checks, staging inspection path, and next action for the surfaced failure category. If you want the bounded data bundle for that same guidance, run `scripts/70_diagnostics.sh --category ...` or `scripts/70_diagnostics.sh --run-id ...`, then `scripts/71_diagnostics_summary.sh <bundle_dir|bundle.json>`.
 
 ## Notes
 
@@ -345,3 +345,4 @@ If the later publish / prepare / submit / lifecycle helpers fail, first re-run `
 - **2026-11-23:** renamed to its current name (PR #37).
 - **2026-11-25:** restructured into the layout of the project's other runbooks (What is it?, What do I need?, How to use it? with numbered steps and the output to expect, Notes, Test Evidence, History). Packaging the workload moved from the former section "Reference Workload" to step 1, and the former section "Runtime-Identity Contract In This Legacy Reference Path" is now under "What is it?"; the bring-up runbook was renamed to `Governed Execution ES System Bring-Up.md`. The note on inspecting retained staging is under Notes rather than under step 7, because it applies after a success too. No command changed.
 - **2026-11-27:** the publish request no longer declares `REFERENCE_VAULT_INSECURE_SKIP_VERIFY`, because ES now refuses a caller key that ends in `INSECURE_SKIP_VERIFY`; the note under Notes says why (PR #74).
+- **2026-12-11:** step 7 calls the bring-up runbook's matrix the troubleshooting matrix, no longer the operator troubleshooting matrix, because a user caller runs the helpers too. No command changed (PR #NNN).

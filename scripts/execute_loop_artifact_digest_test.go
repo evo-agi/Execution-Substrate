@@ -1,0 +1,465 @@
+package scripts_test
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// Box runs 59 and 60 (2026-12-06, finding F3): scripts/60_execute_loop.sh
+// always published its input spec first, so it could not run an artifact
+// that was already published. With --artifact-digest it runs that artifact
+// and publishes nothing. These tests run the loop against a stand-in curl
+// that answers like AGS and ES and records every request, so they need no
+// services and run on the macOS runner too.
+
+// stubCurlProgram stands in for curl as the client helpers call it
+// (client_run_request in scripts/internal/client_failures.sh, and
+// curl_tls_get_to_file in scripts/internal/bringup.sh): it writes a canned
+// answer to the --output file, or to stdout without one, prints the HTTP
+// status for --write-out "%{http_code}", exits 22 on an error status with
+// --fail-with-body, and appends each request, with its JSON body and the
+// client certificate and key it names, to the file STUB_CURL_LOG names.
+const stubCurlProgram = `#!/usr/bin/env python3
+import json, os, sys
+
+args = sys.argv[1:]
+output = None
+write_out = False
+fail_with_body = False
+method = "GET"
+body = None
+cert = None
+key = None
+url = None
+index = 0
+while index < len(args):
+    arg = args[index]
+    if arg in ("--output", "--write-out", "-X", "--data", "--cacert", "--cert", "--key", "--resolve", "-H"):
+        value = args[index + 1]
+        if arg == "--output":
+            output = value
+        elif arg == "--write-out":
+            write_out = True
+        elif arg == "-X":
+            method = value
+        elif arg == "--data":
+            with open(value[1:], encoding="utf-8") as handle:
+                body = json.load(handle)
+        elif arg == "--cert":
+            cert = value
+        elif arg == "--key":
+            key = value
+        index += 2
+        continue
+    if arg == "--fail-with-body":
+        fail_with_body = True
+    elif not arg.startswith("-"):
+        url = arg
+    index += 1
+
+path = "/" + url.split("://", 1)[1].split("/", 1)[1]
+with open(os.environ["STUB_CURL_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps({"method": method, "path": path, "body": body, "cert": cert, "key": key}) + "\n")
+
+status, answer = 404, {"code": "not_found"}
+if path == "/health":
+    status, answer = 200, {"status": "ok", "ready": True}
+elif path == "/v1/artifacts:publish":
+    status, answer = 200, {"artifact_digest": os.environ["STUB_PUBLISHED_DIGEST"]}
+elif path == "/v1/executions:prepare":
+    status, answer = 200, {"success": True}
+elif path == "/v1/executions:submit":
+    status, answer = 202, {"run_id": "run-0123456789abcdef", "status": "submitted"}
+elif path.endswith("/status"):
+    status, answer = 200, {"status": "terminal", "terminal": True, "exit_code": 0}
+elif path.endswith("/logs"):
+    status, answer = 200, "STUB-WORKLOAD-LOG\n"
+elif path.endswith(":cancel") and method == "POST":
+    status, answer = 200, {"status": "cancel_requested"}
+text = answer if isinstance(answer, str) else json.dumps(answer)
+if output is None:
+    sys.stdout.write(text)
+else:
+    with open(output, "w", encoding="utf-8") as handle:
+        handle.write(text)
+if write_out:
+    sys.stdout.write(str(status))
+if fail_with_body and status >= 400:
+    raise SystemExit(22)
+`
+
+const (
+	stubPublishedDigest = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	// Every lower-case hex digit, so that the loop's digest check must
+	// accept each of them.
+	stubRunDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+)
+
+type stubCurlCall struct {
+	Method string         `json:"method"`
+	Path   string         `json:"path"`
+	Body   map[string]any `json:"body"`
+	Cert   string         `json:"cert"`
+	Key    string         `json:"key"`
+}
+
+type clientScriptRun struct {
+	output   string
+	exitCode int
+	calls    []stubCurlCall
+	workdirs []string
+}
+
+// clientStubWorkspace holds the stand-in curl, readable stand-ins for the
+// CA bundle and the caller's certificate and key, and the request log.
+type clientStubWorkspace struct {
+	dir string
+	bin string
+	log string
+}
+
+func newClientStubWorkspace(t *testing.T) clientStubWorkspace {
+	t.Helper()
+	dir := t.TempDir()
+	ws := clientStubWorkspace{dir: dir, bin: filepath.Join(dir, "bin"), log: filepath.Join(dir, "curl-requests.jsonl")}
+	if err := os.Mkdir(ws.bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws.bin, "curl"), []byte(stubCurlProgram), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"ca.pem", "caller-cert.pem", "caller-key.pem"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("stand-in\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return ws
+}
+
+// env is the whole environment of a client helper: the stand-in curl ahead
+// of the test's own PATH, the URLs, the CA bundle and the caller's
+// credential, and extra. A name that extra sets to "" is left out.
+func (ws clientStubWorkspace) env(extra map[string]string) []string {
+	values := map[string]string{
+		"PATH":                  ws.bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"HOME":                  ws.dir,
+		"TMPDIR":                ws.dir,
+		"LANG":                  "C",
+		"AGS_URL":               "https://ags.stub.test:8444",
+		"ES_URL":                "https://es.stub.test:8445",
+		"CA_CERT":               filepath.Join(ws.dir, "ca.pem"),
+		"CALLER_CERT":           filepath.Join(ws.dir, "caller-cert.pem"),
+		"CALLER_KEY":            filepath.Join(ws.dir, "caller-key.pem"),
+		"STUB_CURL_LOG":         ws.log,
+		"STUB_PUBLISHED_DIGEST": stubPublishedDigest,
+	}
+	for name, value := range extra {
+		values[name] = value
+	}
+	var env []string
+	for name, value := range values {
+		if value == "" {
+			continue
+		}
+		env = append(env, name+"="+value)
+	}
+	return env
+}
+
+// run starts a client helper with the given bash, at the repository root,
+// and returns its combined output, exit code and the requests it made.
+func (ws clientStubWorkspace) run(t *testing.T, bash string, script string, args []string, extra map[string]string) clientScriptRun {
+	t.Helper()
+	if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bash, append([]string{repoPath(script)}, args...)...)
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = ws.env(extra)
+	output, err := cmd.CombinedOutput()
+	run := clientScriptRun{output: string(output)}
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("run %s: %v", script, err)
+		}
+		run.exitCode = exitErr.ExitCode()
+	}
+	run.calls = readStubCurlCalls(t, ws.log)
+	if base, ok := extra["WORKDIR_BASE"]; ok {
+		entries, err := os.ReadDir(base)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			run.workdirs = append(run.workdirs, filepath.Join(base, entry.Name()))
+		}
+	}
+	return run
+}
+
+func readStubCurlCalls(t *testing.T, path string) []stubCurlCall {
+	t.Helper()
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	var calls []stubCurlCall
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 1<<20), 1<<20)
+	for scanner.Scan() {
+		var call stubCurlCall
+		if err := json.Unmarshal(scanner.Bytes(), &call); err != nil {
+			t.Fatalf("stand-in curl log line %q: %v", scanner.Text(), err)
+		}
+		calls = append(calls, call)
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return calls
+}
+
+func stubCallPaths(calls []stubCurlCall) []string {
+	var paths []string
+	for _, call := range calls {
+		paths = append(paths, call.Method+" "+call.Path)
+	}
+	return paths
+}
+
+// executeLoopSpec writes an input spec for the loop. A full spec has what a
+// publish needs; a spec for a run by digest has only what that run reads.
+func executeLoopSpec(t *testing.T, dir string, full bool) string {
+	t.Helper()
+	spec := map[string]any{
+		"name": "digest-run",
+		"derivation_spec": map[string]any{
+			"platform": "docker",
+			"kind":     "static-script",
+			"metadata": map[string]any{"z": "last", "a": "first"},
+		},
+		"publish": map[string]any{
+			"derivation": map[string]any{"output_id": "runtime"},
+		},
+		"prepare": map[string]any{"env": map[string]any{"APP_MODE": "test"}},
+		"submit": map[string]any{
+			"mode":            "async",
+			"resources":       map[string]any{"cpu": 10, "memory_mb": 128},
+			"timeout_seconds": 60,
+		},
+	}
+	if full {
+		if err := os.WriteFile(filepath.Join(dir, "artifact.tar.gz"), []byte("stand-in payload"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		spec["payload_path"] = "./artifact.tar.gz"
+		spec["intent"] = map[string]any{"kind": "static-script-smoke"}
+		spec["build_log"] = map[string]any{"inline": "build log\n"}
+		spec["publish"] = map[string]any{
+			"artifact_type":     "static-script",
+			"runtime_interface": map[string]any{"environment_variables": []any{"APP_MODE"}, "required_capabilities": []any{}},
+			"provenance":        map[string]any{"policy_decisions": []any{map[string]any{"rule": "allow", "result": "applied"}}},
+			"derivation":        map[string]any{"output_id": "runtime"},
+			"access":            map[string]any{"network_access": false},
+			"workload":          map[string]any{"target_platform": "docker"},
+		}
+	}
+	body, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "input.json")
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+type executeLoopSummary struct {
+	OK                   bool   `json:"ok"`
+	FailedPhase          string `json:"failed_phase"`
+	ArtifactDigest       string `json:"artifact_digest"`
+	IntentDigest         string `json:"intent_digest"`
+	DerivationSpecDigest string `json:"derivation_spec_digest"`
+	BuildLogDigest       string `json:"build_log_digest"`
+	RunID                string `json:"run_id"`
+	LogsAvailable        bool   `json:"logs_available"`
+}
+
+func readExecuteLoopSummary(t *testing.T, run clientScriptRun) executeLoopSummary {
+	t.Helper()
+	if len(run.workdirs) != 1 {
+		t.Fatalf("expected one workdir, found %v; output:\n%s", run.workdirs, run.output)
+	}
+	body, err := os.ReadFile(filepath.Join(run.workdirs[0], "summary.json"))
+	if err != nil {
+		t.Fatalf("read summary: %v; output:\n%s", err, run.output)
+	}
+	var summary executeLoopSummary
+	if err := json.Unmarshal(body, &summary); err != nil {
+		t.Fatalf("decode summary %s: %v", body, err)
+	}
+	return summary
+}
+
+func invocationOf(t *testing.T, call stubCurlCall) map[string]any {
+	t.Helper()
+	invocation, ok := call.Body["invocation"].(map[string]any)
+	if !ok {
+		t.Fatalf("%s %s has no invocation: %v", call.Method, call.Path, call.Body)
+	}
+	return invocation
+}
+
+// runExecuteLoopPublishThenByDigest runs the loop once the usual way, with a
+// full spec, and then by digest, with a spec that has only what a run by
+// digest reads and with no AGS_URL. It checks both runs and returns them.
+func runExecuteLoopPublishThenByDigest(t *testing.T, bash string, digestArgs func(spec string) []string) (clientScriptRun, clientScriptRun) {
+	t.Helper()
+	ws := newClientStubWorkspace(t)
+
+	published := ws.run(t, bash, "scripts/60_execute_loop.sh", []string{executeLoopSpec(t, t.TempDir(), true)},
+		map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "published")})
+	if published.exitCode != 0 {
+		t.Fatalf("published run failed with %d:\n%s", published.exitCode, published.output)
+	}
+	wantPublished := []string{
+		"POST /v1/artifacts:publish",
+		"POST /v1/executions:prepare",
+		"POST /v1/executions:submit",
+		"GET /v1/executions/run-0123456789abcdef/status",
+		"GET /v1/executions/run-0123456789abcdef/logs",
+	}
+	if got := stubCallPaths(published.calls); strings.Join(got, "\n") != strings.Join(wantPublished, "\n") {
+		t.Fatalf("published run made requests\n  %s\nwant\n  %s", strings.Join(got, "\n  "), strings.Join(wantPublished, "\n  "))
+	}
+	publishedDerivation := published.calls[0].Body["admission"].(map[string]any)["derivation"].(map[string]any)["derivation_spec_digest"]
+	if got := invocationOf(t, published.calls[1])["artifact_digest"]; got != stubPublishedDigest {
+		t.Fatalf("published run prepared artifact %v, want the digest AGS answered, %s", got, stubPublishedDigest)
+	}
+	publishedSummary := readExecuteLoopSummary(t, published)
+	if !publishedSummary.OK || publishedSummary.ArtifactDigest != stubPublishedDigest || publishedSummary.IntentDigest == "" || publishedSummary.BuildLogDigest == "" {
+		t.Fatalf("published run summary %+v", publishedSummary)
+	}
+
+	byDigest := ws.run(t, bash, "scripts/60_execute_loop.sh", digestArgs(executeLoopSpec(t, t.TempDir(), false)),
+		map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "by-digest"), "AGS_URL": ""})
+	if byDigest.exitCode != 0 {
+		t.Fatalf("run by digest failed with %d:\n%s", byDigest.exitCode, byDigest.output)
+	}
+	want := wantPublished[1:]
+	if got := stubCallPaths(byDigest.calls); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("run by digest made requests\n  %s\nwant\n  %s", strings.Join(got, "\n  "), strings.Join(want, "\n  "))
+	}
+	for _, call := range byDigest.calls[:2] {
+		invocation := invocationOf(t, call)
+		if invocation["artifact_digest"] != stubRunDigest {
+			t.Errorf("%s names artifact %v, want %s", call.Path, invocation["artifact_digest"], stubRunDigest)
+		}
+		if invocation["derivation_spec_digest"] != publishedDerivation {
+			t.Errorf("%s names derivation spec %v, want the published run's %v", call.Path, invocation["derivation_spec_digest"], publishedDerivation)
+		}
+		if invocation["output_id"] != "runtime" {
+			t.Errorf("%s names output %v, want runtime", call.Path, invocation["output_id"])
+		}
+		if env, _ := invocation["env"].(map[string]any); env["APP_MODE"] != "test" {
+			t.Errorf("%s env %v, want APP_MODE=test", call.Path, invocation["env"])
+		}
+	}
+	if byDigest.calls[1].Body["mode"] != "async" || byDigest.calls[1].Body["timeout_seconds"] != float64(60) {
+		t.Errorf("submit body %v lacks the spec's mode or timeout", byDigest.calls[1].Body)
+	}
+	summary := readExecuteLoopSummary(t, byDigest)
+	if !summary.OK || summary.ArtifactDigest != stubRunDigest || summary.RunID != "run-0123456789abcdef" || !summary.LogsAvailable {
+		t.Fatalf("run by digest summary %+v", summary)
+	}
+	if summary.IntentDigest != "" || summary.BuildLogDigest != "" || summary.DerivationSpecDigest != publishedDerivation {
+		t.Fatalf("run by digest summary names publish inputs or another derivation spec: %+v", summary)
+	}
+	for _, name := range []string{"publish.json", "publish-response.json", "intent.json", "build.log", "computed-digests.json"} {
+		if _, err := os.Stat(filepath.Join(byDigest.workdirs[0], name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("run by digest wrote %s (err %v)", name, err)
+		}
+	}
+	if !strings.Contains(byDigest.output, "publish: skipped artifact_digest="+stubRunDigest) {
+		t.Errorf("run by digest does not say it skipped publish:\n%s", byDigest.output)
+	}
+	return published, byDigest
+}
+
+func TestExecuteLoopRunsAPublishedArtifactByDigestWithoutPublishing(t *testing.T) {
+	for name, digestArgs := range map[string]func(spec string) []string{
+		"option before the spec": func(spec string) []string { return []string{"--artifact-digest", stubRunDigest, spec} },
+		"option after the spec":  func(spec string) []string { return []string{spec, "--artifact-digest=" + stubRunDigest} },
+		"spec after --":          func(spec string) []string { return []string{"--artifact-digest", stubRunDigest, "--", spec} },
+	} {
+		t.Run(strings.ReplaceAll(name, " ", "_"), func(t *testing.T) {
+			runExecuteLoopPublishThenByDigest(t, "bash", digestArgs)
+		})
+	}
+}
+
+// A mistyped option must stop the loop before any request: a run that went
+// on to publish would register the payload under a new artifact.
+func TestExecuteLoopRefusesABadArtifactDigestOptionBeforeAnyRequest(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	spec := executeLoopSpec(t, t.TempDir(), true)
+	upper := "sha256:" + strings.Repeat("A", 64)
+	short := "sha256:" + strings.Repeat("a", 63)
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"upper-case hex", []string{"--artifact-digest", upper, spec}, "--artifact-digest must be sha256: and 64 lower-case hex characters: " + upper},
+		{"63 hex characters", []string{"--artifact-digest=" + short, spec}, "--artifact-digest must be sha256: and 64 lower-case hex characters: " + short},
+		{"no label", []string{"--artifact-digest", strings.Repeat("a", 64), spec}, "--artifact-digest must be sha256: and 64 lower-case hex characters: " + strings.Repeat("a", 64)},
+		{"empty value", []string{"--artifact-digest=", spec}, "--artifact-digest must be sha256: and 64 lower-case hex characters: "},
+		{"missing value", []string{spec, "--artifact-digest"}, "--artifact-digest needs the digest of a published artifact"},
+		{"given twice", []string{"--artifact-digest", stubRunDigest, "--artifact-digest", stubRunDigest, spec}, "--artifact-digest is given more than once"},
+		{"unknown option", []string{"--digest", stubRunDigest, spec}, "unknown option: --digest"},
+		{"two spec paths", []string{spec, spec}, "expected one input spec path, got 2"},
+	} {
+		t.Run(strings.ReplaceAll(tc.name, " ", "_"), func(t *testing.T) {
+			run := ws.run(t, "bash", "scripts/60_execute_loop.sh", tc.args, map[string]string{"WORKDIR_BASE": filepath.Join(t.TempDir(), "workdirs")})
+			if run.exitCode != 1 {
+				t.Fatalf("exit code %d, want 1:\n%s", run.exitCode, run.output)
+			}
+			if len(run.calls) != 0 {
+				t.Fatalf("made requests %v before refusing:\n%s", stubCallPaths(run.calls), run.output)
+			}
+			if len(run.workdirs) != 0 {
+				t.Fatalf("made workdirs %v before refusing", run.workdirs)
+			}
+			for _, want := range []string{"internal: failed", "failure category: invalid input", "message: " + tc.want, "Usage:"} {
+				if !strings.Contains(run.output, want) {
+					t.Errorf("output lacks %q:\n%s", want, run.output)
+				}
+			}
+		})
+	}
+}
+
+func TestExecuteLoopHelpPrintsTheUsageAndRunsNothing(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	spec := executeLoopSpec(t, t.TempDir(), true)
+	for _, args := range [][]string{{"-h"}, {"--help"}, {"--artifact-digest", stubRunDigest, spec, "--help"}} {
+		run := ws.run(t, "bash", "scripts/60_execute_loop.sh", args, map[string]string{"WORKDIR_BASE": filepath.Join(t.TempDir(), "workdirs")})
+		if run.exitCode != 0 || len(run.calls) != 0 || len(run.workdirs) != 0 {
+			t.Fatalf("%v: exit code %d, requests %v, workdirs %v; want 0 and none:\n%s", args, run.exitCode, stubCallPaths(run.calls), run.workdirs, run.output)
+		}
+		for _, want := range []string{"Usage:", "scripts/60_execute_loop.sh [--artifact-digest sha256:<64 hex>] /path/to/input.json", "AGS_URL        (not with --artifact-digest)"} {
+			if !strings.Contains(run.output, want) {
+				t.Errorf("%v: usage lacks %q:\n%s", args, want, run.output)
+			}
+		}
+	}
+}

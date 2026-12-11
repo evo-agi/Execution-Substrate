@@ -16,10 +16,10 @@ import (
 )
 
 // Box run 60 (2026-12-06): ES refused a run that asked for the network,
-// and the prepare helper filed the refusal under "operator misuse / invalid
-// input". Against a real ES that has no grant for this caller, the helper
-// now files it as an admission policy refusal and names the host owner's
-// workload grant.
+// and the prepare helper filed the refusal under the input category (then
+// labelled "operator misuse / invalid input"). Against a real ES that has no
+// grant for this caller, the helper now files it as an admission policy
+// refusal and names the operator's workload grant.
 func TestPrepareScriptCategorizesANetworkRefusalAsAnAdmissionPolicyRefusal(t *testing.T) {
 	const operator, controlPlane = "operator/local", "service/control-plane"
 	stack := startStack(t, stackOptions{
@@ -67,8 +67,8 @@ func TestPrepareScriptCategorizesANetworkRefusalAsAnAdmissionPolicyRefusal(t *te
 		"ES_URL=https://"+stack.fixture.esServerName+":"+esPort,
 		"ES_RESOLVE="+stack.fixture.esServerName+":"+esPort+":"+esHost,
 		"CA_CERT="+stack.fixture.runtimeCAPath,
-		"OPERATOR_CERT="+operatorCertPath,
-		"OPERATOR_KEY="+operatorKeyPath,
+		"CALLER_CERT="+operatorCertPath,
+		"CALLER_KEY="+operatorKeyPath,
 		"PREPARE_JSON="+prepareJSONPath,
 	)
 	output, err := cmd.CombinedOutput()
@@ -82,7 +82,7 @@ func TestPrepareScriptCategorizesANetworkRefusalAsAnAdmissionPolicyRefusal(t *te
 		"service code: network_access_not_granted",
 		"no workload grant in ES configuration (admission_policy.workload_grants) matches this run",
 		"the signer key ID, the artifact type and the runtime profile, and grant an egress lane",
-		"Only the host owner can add or change one",
+		"Only the operator can add or change one",
 		"scripts/70_diagnostics.sh --category policy",
 		".runbooks/system/Governed Execution ES System Bring-Up.md",
 	} {
@@ -90,7 +90,7 @@ func TestPrepareScriptCategorizesANetworkRefusalAsAnAdmissionPolicyRefusal(t *te
 			t.Fatalf("expected %q in prepare failure, got %s", want, text)
 		}
 	}
-	if strings.Contains(text, "operator misuse / invalid input") {
+	if strings.Contains(text, "failure category: invalid input") {
 		t.Fatalf("a policy refusal must not be filed as invalid input: %s", text)
 	}
 }
@@ -147,8 +147,8 @@ func TestPublishScriptReportsARegistryConflictAsAnArtifactConflict(t *testing.T)
 			"AGS_URL=https://"+stack.fixture.agsServerName+":"+agsPort,
 			"AGS_RESOLVE="+stack.fixture.agsServerName+":"+agsPort+":"+agsHost,
 			"CA_CERT="+stack.fixture.runtimeCAPath,
-			"OPERATOR_CERT="+operatorCertPath,
-			"OPERATOR_KEY="+operatorKeyPath,
+			"CALLER_CERT="+operatorCertPath,
+			"CALLER_KEY="+operatorKeyPath,
 			"PUBLISH_JSON="+publishJSONPath,
 		)
 		output, err := cmd.CombinedOutput()
@@ -179,7 +179,7 @@ func TestPublishScriptReportsARegistryConflictAsAnArtifactConflict(t *testing.T)
 		t.Fatalf("expected the second publication to fail, output=%s", second)
 	}
 	for _, want := range []string{
-		"failure category: operator misuse / invalid input",
+		"failure category: invalid input",
 		"http status: 409",
 		"service code: artifact_fact_conflict",
 		"artifact " + artifactDigest + " is already registered with different evidence or manifest",
@@ -275,7 +275,7 @@ func TestDiagnosticsPolicyBundleCollectsTheESLog(t *testing.T) {
 		t.Fatalf("expected copied es log in diagnostics bundle")
 	}
 	summary := readDiagnosticsBundleFile(t, bundleDir, "summary.txt")
-	for _, want := range []string{"category_bundle=policy", "admission_policy.workload_grants", "only the host owner can add one"} {
+	for _, want := range []string{"category_bundle=policy", "admission_policy.workload_grants", "only the operator can add one"} {
 		if !strings.Contains(summary, want) {
 			t.Fatalf("expected %q in the policy bundle summary, got %s", want, summary)
 		}
@@ -323,8 +323,8 @@ func TestNetworkRefusalThenConflictAdviceLeadsToANewIntentDigest(t *testing.T) {
 		cmd.Dir = repoRoot
 		cmd.Env = append(append(os.Environ(),
 			"CA_CERT="+stack.fixture.runtimeCAPath,
-			"OPERATOR_CERT="+certPath,
-			"OPERATOR_KEY="+keyPath,
+			"CALLER_CERT="+certPath,
+			"CALLER_KEY="+keyPath,
 		), env...)
 		output, err := cmd.CombinedOutput()
 		return string(output), err
