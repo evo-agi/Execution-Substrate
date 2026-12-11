@@ -224,8 +224,9 @@ of the gate for the packages that `./scripts/...` names in the shards of
 `.github/ci/environment-only-tests-macos.txt`, under the same rules. The
 self-check runs in the job of the shard `scripts-gate`, after its units, so
 that a run of the workflow takes three macOS runners and not four: GitHub runs
-only a few macOS jobs of an account at a time. `go_test_gate.py` takes that package pattern as an optional
-third argument; without it the gate covers every package of the module. Each
+only a few macOS jobs of an account at a time. `go_test_gate.py` takes that
+package pattern as an optional third argument; without it the gate covers
+every package of the module. Each
 macOS shard job has a limit of 120 minutes, so a test binary that hangs there
 also reaches the gate's limit of 60 minutes inside the job. The job
 `test on macOS`, the check that the branch rules require, checks the records

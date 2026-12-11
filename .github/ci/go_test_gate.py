@@ -302,8 +302,8 @@ VERDICTS = ("pass", "fail", "skip")
 # the slowest was run 48761307418. Before the shards its slowest run that
 # ended took 1144 s (run 47455955600). In the same runs the other macOS runs
 # of the package took at most 1354 s, and on Linux, in the 17 runs of go.yml
-# of 2026-12-11 that passed (48689365268 to 48813257628), its runs took 868
-# to 1126 seconds. Comparable runs of one tree (the same run of the same
+# of 2026-12-11 that ran in shards and passed (48689365268 to 48813257628),
+# its runs took 868 to 1126 seconds. Comparable runs of one tree (the same run of the same
 # step) have differed by up to 1.49 times on a runner that was slower
 # throughout the job: 325 s against 483 s on macOS, on the same runner image
 # (runs 45563767720 and 45569786235). They differed once by 1.88 times, from

@@ -972,7 +972,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"They fail the run when a run stops and no listed test reported a failure as it stopped: a test that is not listed, or the time limit of `go test`, stopped it",
 		"They also fail the run when the run of an entry for a subtest starts another test under the path of that entry",
 		"Every `go test` of the gate that runs tests gives each test binary a time limit of 60 minutes instead of the default of 10 of `go test`",
-		"the slowest package, `execution-substrate/scripts`, took up to 1597 seconds, about 27 minutes, in its run on macOS with nothing skipped in the runs of 2026-12-11 after the gate began to run in shards (run 48761307418)",
+		"the slowest package, `execution-substrate/scripts`, took up to 1597 seconds, about 27 minutes, in its run on macOS with nothing skipped in the runs of 2026-12-11 after the gate began to run in shards (run 48761307418), and once went past an earlier limit of 20 minutes",
 		"A test binary that runs longer panics with the stacks of its goroutines inside the shard job's own limit of 120 minutes, so the log shows where it hung",
 		"After every `go test` that runs tests, the gate names the five slowest top-level tests of each package with the seconds that `go test` reported for them, and it warns on the page of the run when a test binary ran for more than half of its time limit; the warning does not fail the run",
 		"`.github/ci/go_test_gate_selftest.py` checks these behaviors on every run, in the job beside the shards",
@@ -987,7 +987,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"a change that breaks them only on macOS passes the Linux run",
 		"The runner runs the same major version of macOS as the operator's Mac, so the tests meet the tools that this version of macOS ships, such as `/bin/bash`, `stat`, `chmod` and `/usr/bin/openssl`",
 		"runs the units of the gate for the packages that `./scripts/...` names in the shards of `.github/ci/gate-shards-macos.txt`, with a list of its own: `.github/ci/environment-only-tests-macos.txt`, under the same rules",
-		"The self-check runs in the job of the shard `scripts-gate`, after its units, so that a run of the workflow takes three macOS runners and not four",
+		"The self-check runs in the job of the shard `scripts-gate`, after its units, so that a run of the workflow takes three macOS runners and not four: GitHub runs only a few macOS jobs of an account at a time",
 		"`go_test_gate.py` takes that package pattern as an optional third argument; without it the gate covers every package of the module",
 		"Each macOS shard job has a limit of 120 minutes, so a test binary that hangs there also reaches the gate's limit of 60 minutes inside the job",
 		"The job `test on macOS`, the check that the branch rules require, checks the records of those shards in the same way; it runs on `ubuntu-24.04`, because it runs no test and no `go` command",
@@ -1054,6 +1054,17 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"\n  test:\n    name: test on macOS\n    needs: [check, shard]\n    if: always()\n    runs-on: ubuntu-24.04\n",
 		"run: python3 -I -B .github/ci/go_test_gate.py combine \"$ENVIRONMENT_ONLY_TESTS\" \"$TESTED_PACKAGES\" \"$GATE_SHARDS\" \"$RUNNER_TEMP/gate-records\"",
 	)
+	// Each job that runs units of the gate has a limit of 120 minutes: the
+	// shard jobs of both workflows and the macOS job that runs the shard
+	// scripts-gate. Every other job has a shorter limit of its own.
+	for _, workflow := range []struct {
+		name, text string
+		jobs       int
+	}{{".github/workflows/go.yml", ciWorkflow, 1}, {".github/workflows/go-macos.yml", macOSWorkflow, 2}} {
+		if got := strings.Count(workflow.text, "timeout-minutes: 120\n"); got != workflow.jobs {
+			t.Fatalf("%s has %d jobs with a limit of 120 minutes, want %d: each job that runs units of the gate needs room for the gate's limit of 60 minutes", workflow.name, got, workflow.jobs)
+		}
+	}
 	// The SPIRE release files that CI and the supported-local scripts accept.
 	// Each line is the line of the release's own checksum file, checked by
 	// downloading the file and hashing it. A change of a pin, or a new version

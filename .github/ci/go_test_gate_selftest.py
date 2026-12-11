@@ -73,7 +73,7 @@ ROOT_STEP = os.path.join(HERE, "go_test_as_root.py")
 WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go.yml")
 # SHA-256 of that file as it was last reviewed. See
 # test_the_workflow_file_is_the_text_that_was_reviewed.
-WORKFLOW_SHA256 = "292983825d7a8c744f7b4afef754cf2def8ac7a3540377274eb02f59d81b4409"
+WORKFLOW_SHA256 = "af8c62c046d3e2d1d28ef333bc3d5f9f6511e37aa7aacfe8569e31f7c345dafc"
 # The workflow that runs the gate on macOS, and its SHA-256 as it was last
 # reviewed. See MacOSWorkflowKeepsWhatTheGateDependsOn.
 MACOS_WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go-macos.yml")
@@ -4866,7 +4866,8 @@ def shard_names(path):
 class WorkflowChecks:
     """What both workflows that run the gate share. The classes below set
     the workflow file, its reviewed SHA-256, its shard file, the name of its
-    required check and the shards that its job check runs, if any."""
+    required check, the shards that its job check runs, if any, and the time
+    limit of each job in minutes."""
 
     @classmethod
     def setUpClass(cls):
@@ -4973,6 +4974,30 @@ class WorkflowChecks:
         self.assertIn("path: ${{ runner.temp }}/gate-records", test)
         self.assertTrue(commands_of(test)[-1].endswith(' "$RUNNER_TEMP/gate-records"'), test)
 
+    def test_every_job_has_its_time_limit(self):
+        # Each job holds the limit that its comment derives from measured
+        # runs. A job that runs units of the gate needs more than the gate's
+        # TIME_LIMIT, so that a hung test binary is stopped by TIME_LIMIT,
+        # with the stacks of its goroutines, and not by the job limit.
+        found = {
+            job: [line for line in lines if line.startswith("timeout-minutes:")]
+            for job, lines in self.jobs
+        }
+        self.assertEqual(
+            found, {job: ["timeout-minutes: %d" % minutes] for job, minutes in self.limits.items()}
+        )
+        spec = importlib.util.spec_from_file_location("go_test_gate", GATE)
+        gate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate)
+        shard = re.compile(r"^run: python3 -I -B \.github/ci/go_test_gate\.py shard ")
+        running = [job for job, lines in self.jobs if any(shard.match(line) for line in lines)]
+        self.assertEqual(running, ["check", "shard"] if self.check_shards else ["shard"])
+        for job in running:
+            with self.subTest(job=job):
+                minutes = [int(line.split(": ")[1]) for line in found[job]]
+                self.assertEqual(len(minutes), 1, found[job])
+                self.assertGreater(minutes[0] * 60, gate.TIME_LIMIT_SECONDS)
+
     def test_the_go_build_cache_is_not_restored(self):
         setups = [line for line in self.lines if "uses: actions/setup-go@" in line]
         self.assertEqual(len(setups), 2)
@@ -4988,6 +5013,7 @@ class WorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
     shards = os.path.join(HERE, "gate-shards.txt")
     required = "build, vet and test"
     check_shards = []
+    limits = {"check": 30, "shard": 120, "test": 10}
 
     def test_the_gate_commands_are_present_in_their_jobs(self):
         self.assertEqual(
@@ -5152,6 +5178,7 @@ class MacOSWorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
     # The self-check runs in the job of this shard, after it, so that a run
     # takes one macOS runner fewer.
     check_shards = ["scripts-gate"]
+    limits = {"check": 120, "shard": 120, "test": 10}
 
     def test_the_gate_commands_are_present_in_their_jobs_for_the_named_packages(self):
         shard = (
