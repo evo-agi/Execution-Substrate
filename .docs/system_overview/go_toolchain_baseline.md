@@ -97,8 +97,9 @@ migration, or storage repair because the tranche remains unwired.
 
 ## 10. Continuous Integration
 
-`.github/workflows/go.yml` runs on every pull request and on every push to
-`trunk_dev`, on a GitHub-hosted `ubuntu-24.04` runner. It installs the Go
+`.github/workflows/go.yml` runs on every pull request, on every commit that a
+merge queue of `trunk_dev` tests, and on every push to `trunk_dev`, on a
+GitHub-hosted `ubuntu-24.04` runner. It installs the Go
 version that `go.mod` declares, with `GOTOOLCHAIN=local` and
 `GOFLAGS=-mod=readonly`, restores no build or module cache, and runs
 `go mod download`, `go mod verify`, `go build ./...`, `go vet ./...`, and the
@@ -135,6 +136,25 @@ that together the shards ran every unit of the gate exactly once, for the tree
 and the list at hand, and that every unit passed. A unit that no other line
 of the shard file names runs in the shard `rest`, so a package that gains
 entries is never left without a shard.
+
+When `trunk_dev` has a merge queue, the queue tests, and then merges, a commit
+that GitHub makes: `trunk_dev` with the changes of one pull request on top. It
+merges that commit only when the required checks pass on it, in the runs of
+the event `merge_group`. A file that both `trunk_dev` and the pull request
+changed after the pull request's base is merged in that commit from two
+versions, and no review saw what came of it. So the job that builds and vets
+first runs `.github/ci/merged_files_check.py`, which fails unless the commit
+under test holds every file that the pull request changes exactly as it is at
+the head of the pull request, and every other file exactly as it is in the
+commit below it. A pull request that fails it needs a sync with `trunk_dev`,
+and the sync needs a check. In a run for a pull request into `trunk_dev` the
+step checks GitHub's test merge of the pull request the same way, so a pull
+request that is behind `trunk_dev` and changed a file that `trunk_dev` changed
+too fails there, unless its version of that file already holds the change of
+`trunk_dev`. In a push run it has nothing to check, and a merge group for
+any other branch fails it. The job checks out the whole history for it. The
+self-check holds `merged_files_check.py` by its SHA-256, so two changes of it
+cannot merge without a conflict.
 
 `.github/ci/environment-only-tests.txt` is the single statement of what the
 gated runs exclude and of which tests exclude themselves on that runner. The
