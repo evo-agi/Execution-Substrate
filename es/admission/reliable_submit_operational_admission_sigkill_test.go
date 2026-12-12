@@ -10,9 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"execution-substrate/es/admission/internal/reliablesubmit"
 )
@@ -325,10 +326,12 @@ func operationalStoredRun(t *testing.T, f *operationalFixture) string {
 }
 
 // operationalStageTree describes every entry under the staging folder, the
-// folder included, links not followed: its path, type and permission bits,
-// owner, inode, link count, size and modification time, and a file's SHA-256.
-// Two equal descriptions mean nothing in the stage was added, removed,
-// replaced, rewritten or touched in between.
+// folder included, links not followed, with the fields the stage custody check
+// compares (platformStatSnapshotStable) and more: path, device, inode, type and
+// permission bits, owner, link count, size, modification and change time, and
+// a file's SHA-256. Any write to an entry's bytes or inode moves its change
+// time, which no system call sets back, so two equal descriptions mean no entry
+// was added, removed, replaced, written or otherwise changed in between.
 func operationalStageTree(t *testing.T, f *operationalFixture) string {
 	t.Helper()
 	var lines []string
@@ -336,17 +339,13 @@ func operationalStageTree(t *testing.T, f *operationalFixture) string {
 		if err != nil {
 			return err
 		}
-		info, err := entry.Info()
-		if err != nil {
+		var st unix.Stat_t
+		if err := unix.Lstat(path, &st); err != nil {
 			return err
 		}
-		sys, ok := info.Sys().(*syscall.Stat_t)
-		if !ok {
-			return fmt.Errorf("no stat of %s", path)
-		}
-		line := fmt.Sprintf("%s %v uid=%d gid=%d inode=%d links=%d size=%d modified=%d", path, info.Mode(), sys.Uid, sys.Gid,
-			sys.Ino, sys.Nlink, info.Size(), info.ModTime().UnixNano())
-		if info.Mode().IsRegular() {
+		line := fmt.Sprintf("%s dev=%d inode=%d mode=%o uid=%d gid=%d links=%d size=%d modified=%d.%09d changed=%d.%09d",
+			path, st.Dev, st.Ino, st.Mode, st.Uid, st.Gid, st.Nlink, st.Size, st.Mtim.Sec, st.Mtim.Nsec, st.Ctim.Sec, st.Ctim.Nsec)
+		if entry.Type().IsRegular() {
 			raw, err := os.ReadFile(path)
 			if err != nil {
 				return err
