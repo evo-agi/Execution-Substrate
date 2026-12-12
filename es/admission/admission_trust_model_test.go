@@ -298,10 +298,13 @@ func TestHealthReportsWhetherAnAdmissionCouldGetATrustModelNow(t *testing.T) {
 	if !health() {
 		t.Fatal("health reports no trust model while EGS serves one")
 	}
-	_ = captureLog(t)
+	logs := captureLog(t)
 	f.egs.failing(true)
 	if health() {
 		t.Fatal("health reports a trust model while EGS answers 503")
+	}
+	if want := "es health: trust model unavailable: fetch trust model v2: unexpected status 503\n"; logs.String() != want {
+		t.Fatalf("health logged %q, want %q", logs.String(), want)
 	}
 	f.egs.failing(false)
 	sequence := f.egs.current()
@@ -362,5 +365,30 @@ func TestConcurrentAdmissionsNeverMoveTheNewestTrustBack(t *testing.T) {
 	f.admitted()
 	if sequence, _ := f.held(); sequence != f.egs.current() {
 		t.Fatalf("held sequence %d, EGS serves %d", sequence, f.egs.current())
+	}
+}
+
+// acceptTrustModel refuses, and keeps what it holds, when either list cannot
+// be encoded: lists that pass EGS's rules always can, so this guards only a
+// state no answer produces.
+func TestAcceptTrustModelRefusesListsItCannotEncode(t *testing.T) {
+	valid := egscontract.RuntimeTrustPolicy{SignerPolicy: egscontract.SignerPolicy{AllowedSigners: []string{"signer"}}}
+	duplicated := egscontract.RuntimeTrustPolicy{SignerPolicy: egscontract.SignerPolicy{AllowedSigners: []string{"signer", "signer"}}}
+	for name, c := range map[string]struct {
+		held, served egscontract.RuntimeTrustPolicy
+	}{
+		"the lists it holds": {held: duplicated, served: valid},
+		"the lists served":   {held: valid, served: duplicated},
+	} {
+		t.Run(name, func(t *testing.T) {
+			held := snapshotRuntimeTrustModel(c.held)
+			s := &Service{trustModel: &held, trustSequence: 4}
+			if err := s.acceptTrustModel(c.served, 4); err == nil {
+				t.Fatal("accepted lists it cannot encode under the sequence it holds")
+			}
+			if s.trustModel != &held || s.trustSequence != 4 {
+				t.Fatal("a refused answer changed what the Service holds")
+			}
+		})
 	}
 }

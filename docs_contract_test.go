@@ -15337,6 +15337,60 @@ func TestARSStorageCheckDocsContract(t *testing.T) {
 	}
 }
 
+// Live trust (backlog SEC-1): ES asks EGS for the trust model at each
+// admission, so the documents that described a trust model loaded once at
+// startup say so, and none says the old rule.
+func TestLiveTrustIsDocumented(t *testing.T) {
+	boundaries := compactText(mustRead(t, ".docs/system_overview/boundaries.md"))
+	implementation := compactText(mustRead(t, ".docs/execution_lifecycle/implementation.md"))
+	admission := compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md"))
+	owner := compactText(mustRead(t, operationalHandoffOwnerDoc))
+	readme := compactText(mustRead(t, "README.md"))
+	runbook := compactText(mustRead(t, ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md"))
+	assertContainsAll(t, "ES and EGS boundaries", boundaries,
+		"ES asks EGS for the signed trust model when it starts and again for each admission, so every admission depends on EGS; EGS plays no part in a run after its admission.",
+		"- Trust model reading and verification at startup and for each admission",
+		"EGS supplies the signed TrustModel, at startup, for each admission, and again when the private path confirms it before a first effect;",
+		"The v2 trust model's signed `sequence`, EGS's `publication.update_revision`, only orders the trust answers ES accepts (`.docs/system_overview/contracts.md`, section 8); it is not a fact of any run.",
+		"- ES reads and verifies the v2 trust model when it starts and for each admission, and each admission enforces the answer to its own request; ES keeps the newest sequence it accepted and refuses older trust while it runs")
+	assertContainsNone(t, "ES and EGS boundaries", boundaries,
+		"EGS does not sit in the runtime execution path after ES has loaded and verified the trust model.",
+		"Startup-time trust model loading and verification",
+		"ES loads and verifies the trust model on startup")
+	assertContainsAll(t, "ES implementation", implementation,
+		"- the v2 trust model from EGS, asked for by this admission",
+		"- Runtime trust is read from EGS at startup and for each admission, with no cache and no timer. The newest sequence ES accepted lives only in memory, so a restarted ES accepts whatever sequence EGS signs.")
+	assertContainsNone(t, "ES implementation", implementation,
+		"Runtime-trust state loaded from EGS at startup",
+		"Runtime-trust loading is startup-time initialization")
+	assertContainsAll(t, "ES admission model", admission,
+		"the EGS TrustModel answered for this admission and the ES local policy.",
+		"`trustModel *egscontract.RuntimeTrustPolicy` and `trustSequence int64`, the newest trust model the Service accepted;",
+		"The v2 trust model's signed `sequence` only orders the trust answers ES accepts (`.docs/system_overview/contracts.md`, section 8); it is not a fact of any run.")
+	assertContainsNone(t, "ES admission model", admission, "startup-loaded EGS TrustModel")
+	assertContainsAll(t, "operational handoff and live trust", owner,
+		"and only when its lists equal the newest trust the Service has accepted on the ordinary path (`Service.Initialize` and each admission read the v2 route, `.docs/system_overview/contracts.md` section 8), so the view starts from the trust the ordinary path enforces.",
+		"When EGS's lists change later, the ordinary path enforces them at its next admission and the private path's next confirmation latches supersession.")
+	assertContainsNone(t, "operational handoff and live trust", owner,
+		"the trust `Service.Initialize` loaded from `GET /v1/trust-model`")
+	assertContainsAll(t, "README", readme,
+		`ES -->|"read trust<br/>(each admission)"| EGS`,
+		"ES asks EGS for that trust at each admission, so a revocation applies to the next request.")
+	assertContainsNone(t, "README", readme, "ES loads that trust once, when it starts.", "(at startup)")
+	assertContainsAll(t, "revocation runbook live trust steps", runbook,
+		"Step 2 also raises `publication.update_revision` by one: a running ES refuses a changed list under a value it has already accepted, and then refuses every request until EGS serves a higher one",
+		"Expect `added; the file keeps its owner and mode`, then `publication.update_revision raised from <n> to <n+1>`, then the two lists with your entry at the end.",
+		"Requests that reach ES while EGS restarts fail with HTTP 503 and the code `trust_model_unavailable`, and can be sent again once EGS is up.",
+		"A prepare that still succeeds means EGS did not restart after step 2, the host runs an ES older than the rule in \"What is it?\", or the value in the list is not the artifact digest or the key ID of that artifact's seal (failure table).",
+		"| Step 4 fails with HTTP 503 and `trust_model_unavailable` | ES refuses what EGS serves now.",
+		"If both are right, restart ES with `sudo systemctl restart es.service` and repeat step 4 |",
+		"The command cannot tell which ES the host runs, so it asks `systemctl` whether `egs.service` and `es.service` are active and ES started after EGS")
+	assertContainsNone(t, "revocation runbook live trust steps", runbook,
+		"ES fetches EGS's signed list once, when it starts",
+		"as ES does when it starts.",
+		"Only then restart ES:")
+}
+
 // The v2 trust model and the trust floor of the reliable-submit admission row
 // (CP-ROLLBACK): the route and its signed shape in the EGS contract, the
 // operator's sequence in the configuration, the decision record, and what the

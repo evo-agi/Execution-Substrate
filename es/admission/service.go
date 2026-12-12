@@ -738,7 +738,7 @@ func (s *Service) acceptTrustModel(served egscontract.RuntimeTrustPolicy, sequen
 	case sequence < s.trustSequence:
 		return fmt.Errorf("EGS serves trust sequence %d, older than sequence %d, which this ES already used: "+
 			"set EGS's update_revision above %d and restart EGS", sequence, s.trustSequence, s.trustSequence)
-	case sequence == s.trustSequence && s.trustModel != nil:
+	case sequence == s.trustSequence:
 		held, heldErr := s.trustModel.CanonicalBytes()
 		next, nextErr := served.CanonicalBytes()
 		if heldErr != nil || nextErr != nil || !bytes.Equal(held, next) {

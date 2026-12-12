@@ -2541,7 +2541,7 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			fieldName:  "trustModel",
 			want: map[string]int{
 				"es/admission/service.go:NewService|zero-initializer":                                       1,
-				"es/admission/service.go:Service.acceptTrustModel":                                          3,
+				"es/admission/service.go:Service.acceptTrustModel":                                          2,
 				"es/admission/reliable_submit_operational_admission.go:Service.installOperationalAdmission": 2,
 				"es/admission/reliable_submit_operational_admission.go:Service.operationalAdmissionContent": 4,
 			},
