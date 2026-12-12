@@ -200,7 +200,7 @@ func (f *fullReadinessFixture) env(overrides ...string) []string {
 		"ARS_URL=" + f.server.URL + "/ars", "EGS_URL=" + f.server.URL + "/egs",
 		"AGS_URL=" + f.server.URL + "/ags", "ES_URL=" + f.server.URL + "/es",
 		"CA_CERT=" + filepath.Join(f.proof, "ca.pem"),
-		"OPERATOR_CERT=" + filepath.Join(f.proof, "cert.pem"), "OPERATOR_KEY=" + filepath.Join(f.proof, "key.pem"),
+		"CALLER_CERT=" + filepath.Join(f.proof, "cert.pem"), "CALLER_KEY=" + filepath.Join(f.proof, "key.pem"),
 	}
 	return auditControlledScriptEnv(f.t, append(base, overrides...)...)
 }
@@ -970,8 +970,8 @@ exec "$ROOT_REAL_PYTHON" "$@"
 				"ARS_URL=https://127.0.0.1:1", "EGS_URL=https://127.0.0.1:2",
 				"AGS_URL=https://127.0.0.1:3", "ES_URL=https://127.0.0.1:4",
 				"CA_CERT="+filepath.Join(proof, "ca.pem"),
-				"OPERATOR_CERT="+filepath.Join(proof, "operator.pem"),
-				"OPERATOR_KEY="+filepath.Join(proof, "operator-key.pem"),
+				"CALLER_CERT="+filepath.Join(proof, "operator.pem"),
+				"CALLER_KEY="+filepath.Join(proof, "operator-key.pem"),
 			)
 			output, err := command.CombinedOutput()
 			if err == nil || !strings.Contains(string(output), "ES staging invariant failed: supported-local root owner, mode, or identity is invalid") {

@@ -5,10 +5,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 # shellcheck source=scripts/internal/bringup.sh
 source "${SCRIPT_DIR}/internal/bringup.sh"
-# shellcheck source=scripts/internal/operator_failures.sh
-source "${SCRIPT_DIR}/internal/operator_failures.sh"
+# shellcheck source=scripts/internal/client_failures.sh
+source "${SCRIPT_DIR}/internal/client_failures.sh"
 
-OUTPUT_DIR_BASE="${DIAGNOSTICS_OUTPUT_DIR:-${TMPDIR:-/tmp}/operator-diagnostics}"
+OUTPUT_DIR_BASE="${DIAGNOSTICS_OUTPUT_DIR:-${TMPDIR:-/tmp}/client-diagnostics}"
 BRINGUP_DIR="${BRINGUP_DIR:-${REPO_ROOT}/.tmp/bringup}"
 BRINGUP_LOGS_DIR="${BRINGUP_DIR}/logs"
 
@@ -266,7 +266,7 @@ require_es_request_env() {
 
   : >"${output_path}"
 
-  for name in ES_URL CA_CERT OPERATOR_CERT OPERATOR_KEY; do
+  for name in ES_URL CA_CERT CALLER_CERT CALLER_KEY; do
     if [[ -z "${!name:-}" ]]; then
       printf '%s is required\n' "${name}" >>"${output_path}"
       status=1
@@ -277,12 +277,12 @@ require_es_request_env() {
     printf 'CA_CERT is not readable: %s\n' "${CA_CERT}" >>"${output_path}"
     status=1
   fi
-  if [[ -n "${OPERATOR_CERT:-}" && ! -r "${OPERATOR_CERT}" ]]; then
-    printf 'OPERATOR_CERT is not readable: %s\n' "${OPERATOR_CERT}" >>"${output_path}"
+  if [[ -n "${CALLER_CERT:-}" && ! -r "${CALLER_CERT}" ]]; then
+    printf 'CALLER_CERT is not readable: %s\n' "${CALLER_CERT}" >>"${output_path}"
     status=1
   fi
-  if [[ -n "${OPERATOR_KEY:-}" && ! -r "${OPERATOR_KEY}" ]]; then
-    printf 'OPERATOR_KEY is not readable: %s\n' "${OPERATOR_KEY}" >>"${output_path}"
+  if [[ -n "${CALLER_KEY:-}" && ! -r "${CALLER_KEY}" ]]; then
+    printf 'CALLER_KEY is not readable: %s\n' "${CALLER_KEY}" >>"${output_path}"
     status=1
   fi
 
@@ -306,7 +306,7 @@ capture_run_status() {
   fi
 
   set +e
-  operator_run_request GET "${ES_URL}/v1/executions/${RUN_ID}/status" "" "${response_path}" "${ES_RESOLVE:-}" "${OPERATOR_CERT}" "${OPERATOR_KEY}" "${stderr_path}" http_status
+  client_run_request GET "${ES_URL}/v1/executions/${RUN_ID}/status" "" "${response_path}" "${ES_RESOLVE:-}" "${CALLER_CERT}" "${CALLER_KEY}" "${stderr_path}" http_status
   curl_exit=$?
   set -e
 
@@ -337,7 +337,7 @@ capture_run_logs() {
   fi
 
   set +e
-  operator_run_request GET "${ES_URL}/v1/executions/${RUN_ID}/logs" "" "${response_path}" "${ES_RESOLVE:-}" "${OPERATOR_CERT}" "${OPERATOR_KEY}" "${stderr_path}" http_status
+  client_run_request GET "${ES_URL}/v1/executions/${RUN_ID}/logs" "" "${response_path}" "${ES_RESOLVE:-}" "${CALLER_CERT}" "${CALLER_KEY}" "${stderr_path}" http_status
   curl_exit=$?
   set -e
 
@@ -425,25 +425,25 @@ PY
 
 collect_category_bundle() {
   case "${CATEGORY}" in
-    "$(operator_category_auth)")
+    "$(client_category_auth)")
       summary_line "category_bundle=auth"
       copy_bringup_log "ags"
       copy_bringup_log "es"
       ;;
-    "$(operator_category_trust)")
+    "$(client_category_trust)")
       summary_line "category_bundle=trust"
       copy_bringup_log "ags"
       copy_bringup_log "egs"
       copy_bringup_log "es"
       ;;
-    "$(operator_category_runtime_config)")
+    "$(client_category_runtime_config)")
       summary_line "category_bundle=runtime-config"
       capture_runtime_config_health_check
       capture_runtime_config_ref
       copy_bringup_log "ars"
       copy_bringup_log "es"
       ;;
-    "$(operator_category_readiness)")
+    "$(client_category_readiness)")
       summary_line "category_bundle=readiness"
       capture_bringup_check
       copy_bringup_log "ars"
@@ -451,7 +451,7 @@ collect_category_bundle() {
       copy_bringup_log "ags"
       copy_bringup_log "es"
       ;;
-    "$(operator_category_substrate)")
+    "$(client_category_substrate)")
       summary_line "category_bundle=substrate"
       capture_full_health_check
       capture_es_submit_config
@@ -461,7 +461,7 @@ collect_category_bundle() {
       copy_bringup_log "es"
       summary_line "note=Docker daemon logs are outside this repo and are not bundled here."
       ;;
-    "$(operator_category_execution)")
+    "$(client_category_execution)")
       summary_line "category_bundle=execution"
       copy_bringup_log "nomad"
       copy_bringup_log "es"
@@ -469,15 +469,15 @@ collect_category_bundle() {
         summary_line "note=Add --run-id <run_id> to collect public ES status/logs output and retained staging inspection."
       fi
       ;;
-    "$(operator_category_input)")
+    "$(client_category_input)")
       summary_line "category_bundle=input"
       copy_bringup_log "ags"
       copy_bringup_log "es"
       ;;
-    "$(operator_category_policy)")
+    "$(client_category_policy)")
       summary_line "category_bundle=policy"
       copy_bringup_log "es"
-      summary_line "note=ES workload grant rules live in ES configuration at admission_policy.workload_grants; only the host owner can add one."
+      summary_line "note=ES workload grant rules live in ES configuration at admission_policy.workload_grants; only the operator can add one."
       ;;
   esac
 }
@@ -501,7 +501,7 @@ write_bundle_json() {
     "${RUN_ID}" \
     "${BUNDLE_STATUS}" \
     "${BUNDLE_DIR}" \
-    "${OPERATOR_TROUBLESHOOTING_RUNBOOK}"
+    "${CLIENT_TROUBLESHOOTING_RUNBOOK}"
 import json
 import pathlib
 import sys
@@ -568,12 +568,12 @@ if [[ -z "${REQUESTED_CATEGORY}" && -z "${RUN_ID}" ]]; then
 fi
 
 if [[ -n "${REQUESTED_CATEGORY}" ]]; then
-  CATEGORY="$(operator_normalize_category "${REQUESTED_CATEGORY}")" || fail_usage "unsupported category: ${REQUESTED_CATEGORY}"
-  CATEGORY_KEY="$(operator_category_key "${CATEGORY}")" || fail_usage "unsupported category: ${REQUESTED_CATEGORY}"
+  CATEGORY="$(client_normalize_category "${REQUESTED_CATEGORY}")" || fail_usage "unsupported category: ${REQUESTED_CATEGORY}"
+  CATEGORY_KEY="$(client_category_key "${CATEGORY}")" || fail_usage "unsupported category: ${REQUESTED_CATEGORY}"
 fi
 
 if [[ -n "${RUN_ID}" ]]; then
-  operator_validate_run_id_or_die "diagnostics" "${RUN_ID}"
+  client_validate_run_id_or_die "diagnostics" "${RUN_ID}"
 fi
 
 bundle_name=""
@@ -596,7 +596,7 @@ mkdir -p "${BUNDLE_DIR}"
 : >"${COMPONENTS_PATH}"
 
 summary_line "bundle_dir=${BUNDLE_DIR}"
-summary_line "troubleshooting_matrix=${OPERATOR_TROUBLESHOOTING_RUNBOOK}"
+summary_line "troubleshooting_matrix=${CLIENT_TROUBLESHOOTING_RUNBOOK}"
 if [[ -n "${CATEGORY}" ]]; then
   summary_line "category=${CATEGORY}"
   summary_line "category_key=${CATEGORY_KEY}"
@@ -629,5 +629,5 @@ printf 'bundle_status=%s\n' "${BUNDLE_STATUS}"
 printf 'bundle_dir=%s\n' "${BUNDLE_DIR}"
 printf 'bundle_json=%s\n' "${BUNDLE_JSON_PATH}"
 printf 'summary=%s\n' "${SUMMARY_PATH}"
-printf 'troubleshooting_matrix=%s\n' "${OPERATOR_TROUBLESHOOTING_RUNBOOK}"
+printf 'troubleshooting_matrix=%s\n' "${CLIENT_TROUBLESHOOTING_RUNBOOK}"
 printf 'summary_hint=%s\n' "scripts/71_diagnostics_summary.sh <bundle_dir|bundle.json>"
