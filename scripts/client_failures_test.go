@@ -12,14 +12,14 @@ import (
 	"execution-substrate/internal/contracts/evidence"
 )
 
-// runOperatorFailuresFunction sources scripts/internal/operator_failures.sh
+// runClientFailuresFunction sources scripts/internal/client_failures.sh
 // in a fresh bash and runs one of its functions with the given arguments.
 // The script's own paths resolve from its location, so the command runs at
 // the repository root only to match the other tests here.
-func runOperatorFailuresFunction(t *testing.T, function string, args ...string) (string, error) {
+func runClientFailuresFunction(t *testing.T, function string, args ...string) (string, error) {
 	t.Helper()
 	script := `source "$1" && shift && "$@"`
-	cmd := exec.Command("bash", append([]string{"-c", script, "operator-failures-test", repoPath("scripts/internal/operator_failures.sh"), function}, args...)...)
+	cmd := exec.Command("bash", append([]string{"-c", script, "client-failures-test", repoPath("scripts/internal/client_failures.sh"), function}, args...)...)
 	cmd.Dir = executionSubstrateRepoRoot
 	output, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(output)), err
@@ -27,16 +27,16 @@ func runOperatorFailuresFunction(t *testing.T, function string, args ...string) 
 
 const (
 	policyRefusalCategory = "admission policy refusal"
-	inputCategory         = "operator misuse / invalid input"
+	inputCategory         = "invalid input"
 	readinessCategory     = "service health / readiness failure"
 	trustCategory         = "trust / evidence / admission failure"
 )
 
 // Box run 60 (2026-12-06): ES refused a run that asked for the network
-// with 403 network_access_not_granted, and the client filed it under
-// "operator misuse / invalid input", telling the caller to check its JSON
-// and env vars. The refusal is ES admission policy: only the host owner's
-// workload grant changes it. ES's other admission policy reason codes are
+// with 403 network_access_not_granted, and the client filed it under the
+// input category (then labelled "operator misuse / invalid input"), telling
+// the caller to check its JSON and env vars. The refusal is ES admission
+// policy: only the operator's workload grant changes it. ES's other admission policy reason codes are
 // the same kind of refusal.
 func TestAdmissionPolicyRefusalsGetTheirOwnCategory(t *testing.T) {
 	for _, tc := range []struct {
@@ -59,7 +59,7 @@ func TestAdmissionPolicyRefusalsGetTheirOwnCategory(t *testing.T) {
 		{"publish", "409", "artifact_fact_conflict", inputCategory},
 		{"publish", "503", "artifact_registry_unavailable", readinessCategory},
 	} {
-		got, err := runOperatorFailuresFunction(t, "operator_category_for_http_failure", tc.phase, tc.status, tc.code, `{"code":"`+tc.code+`"}`)
+		got, err := runClientFailuresFunction(t, "client_category_for_http_failure", tc.phase, tc.status, tc.code, `{"code":"`+tc.code+`"}`)
 		if err != nil {
 			t.Fatalf("%s %s %s: %v %s", tc.phase, tc.status, tc.code, err, got)
 		}
@@ -69,8 +69,8 @@ func TestAdmissionPolicyRefusalsGetTheirOwnCategory(t *testing.T) {
 	}
 }
 
-func TestAdmissionPolicyRefusalNamesTheHostOwnersGrantAndItsDiagnostics(t *testing.T) {
-	next, err := runOperatorFailuresFunction(t, "operator_next_step_for_category", policyRefusalCategory, "prepare")
+func TestAdmissionPolicyRefusalNamesTheOperatorsGrantAndItsDiagnostics(t *testing.T) {
+	next, err := runClientFailuresFunction(t, "client_next_step_for_category", policyRefusalCategory, "prepare")
 	if err != nil {
 		t.Fatalf("next step: %v %s", err, next)
 	}
@@ -81,7 +81,7 @@ func TestAdmissionPolicyRefusalNamesTheHostOwnersGrantAndItsDiagnostics(t *testi
 		// ES matches all five facts and needs an egress lane (audit 04 of
 		// PR #98, F98-2), es/admission/workload_grants.go.
 		"the artifact's publisher, your ES caller, the signer key ID, the artifact type and the runtime profile, and grant an egress lane",
-		"Only the host owner can add or change one",
+		"Only the operator can add or change one",
 		// Red-team of PR #98, RT98-1: a republish without network access
 		// under the same intent digest conflicts, and the registered
 		// artifact is the refused one, so the advice names the way out.
@@ -109,6 +109,50 @@ func TestAdmissionPolicyRefusalNamesTheHostOwnersGrantAndItsDiagnostics(t *testi
 			"`es.log` shows only a `client_error` line for the prepare or submit, never the reason code.",
 		},
 		"publish and run the artifact without network access")
+}
+
+// Gap 8 (David, 2026-12-06): the client helpers call AGS and ES as the
+// caller identity whose certificate and key CALLER_CERT and CALLER_KEY name,
+// which may be a user's own and not the operator identity, so the auth
+// advice and its matrix row name those two and the allow list that AGS and
+// ES check.
+func TestAuthAdviceNamesTheCallerCredentialAndTheAllowList(t *testing.T) {
+	category, err := runClientFailuresFunction(t, "client_category_auth")
+	if err != nil {
+		t.Fatalf("category: %v %s", err, category)
+	}
+	next, err := runClientFailuresFunction(t, "client_next_step_for_category", category, "submit")
+	if err != nil {
+		t.Fatalf("next step: %v %s", err, next)
+	}
+	for _, want := range []string{
+		"Verify CALLER_CERT and CALLER_KEY are your caller identity's certificate and key, and that AGS or ES allows that identity (authorization.allowed_spiffe_path_prefixes), then retry submit.",
+		"Run scripts/70_diagnostics.sh --category auth to collect the bounded diagnostics bundle.",
+		"Governed Execution ES System Bring-Up.md",
+	} {
+		if !strings.Contains(next, want) {
+			t.Errorf("next step lacks %q: %s", want, next)
+		}
+	}
+	if strings.Contains(next, "OPERATOR_") || strings.Contains(next, "operator identity") {
+		t.Errorf("next step for an auth failure names the operator's credential: %s", next)
+	}
+	requireRunbookAdvice(t, category,
+		[]string{"Verify that `CALLER_CERT` and `CALLER_KEY` are your caller identity's certificate and key, confirm the caller SPIFFE path is allowed by the current `authorization.allowed_spiffe_path_prefixes` in AGS or ES config"},
+		"Verify `OPERATOR_CERT`")
+}
+
+// Gap 8: every helper ends its failure advice with this line, which no
+// longer calls the matrix the operator's.
+func TestTroubleshootingReferenceLineNamesTheBringUpMatrix(t *testing.T) {
+	got, err := runClientFailuresFunction(t, "client_troubleshooting_reference")
+	if err != nil {
+		t.Fatalf("client_troubleshooting_reference: %v\n%s", err, got)
+	}
+	want := `See "` + repoPath(".runbooks/system/Governed Execution ES System Bring-Up.md") + `" for the troubleshooting matrix.`
+	if got != want {
+		t.Fatalf("reference line\n  %q\nwant\n  %q", got, want)
+	}
 }
 
 // bringupMatrixRow returns the Bring-Up runbook's troubleshooting matrix
@@ -155,7 +199,7 @@ func requireRunbookAdvice(t *testing.T, category string, wants []string, replace
 // category, whose next step says to retry; retrying the same publish is
 // always refused, so the next step says what changes the outcome.
 func TestInputNextStepSaysARegistryConflictIsRefusedAgain(t *testing.T) {
-	next, err := runOperatorFailuresFunction(t, "operator_next_step_for_category", inputCategory, "publish")
+	next, err := runClientFailuresFunction(t, "client_next_step_for_category", inputCategory, "publish")
 	if err != nil {
 		t.Fatalf("next step: %v %s", err, next)
 	}
@@ -183,7 +227,7 @@ func TestInputNextStepSaysARegistryConflictIsRefusedAgain(t *testing.T) {
 // schema. Under v1 the digest left the publisher out, so another
 // publisher's publication also held it; under v2 (F1) the digest names the
 // publisher, so only your own earlier publication can. A schema change
-// fails this test until the advice in scripts/internal/operator_failures.sh
+// fails this test until the advice in scripts/internal/client_failures.sh
 // and the Bring-Up runbook's input row says the new rule (red-team of
 // PR #98, RT98-1: nothing else ties that text to the digest rule).
 func TestConflictAdviceStatesTheArtifactDigestRuleOfTheClaimsSchema(t *testing.T) {
@@ -195,9 +239,9 @@ func TestConflictAdviceStatesTheArtifactDigestRuleOfTheClaimsSchema(t *testing.T
 	}
 	rule, ok := rules[evidence.Version]
 	if !ok {
-		t.Fatalf("claims schema %s: the artifact_fact_conflict advice in scripts/internal/operator_failures.sh and the Bring-Up runbook's input row state the digest rule of claims schema v2; make them state this schema's rule, then add it here", evidence.Version)
+		t.Fatalf("claims schema %s: the artifact_fact_conflict advice in scripts/internal/client_failures.sh and the Bring-Up runbook's input row state the digest rule of claims schema v2; make them state this schema's rule, then add it here", evidence.Version)
 	}
-	next, err := runOperatorFailuresFunction(t, "operator_next_step_for_category", inputCategory, "publish")
+	next, err := runClientFailuresFunction(t, "client_next_step_for_category", inputCategory, "publish")
 	if err != nil {
 		t.Fatalf("next step: %v %s", err, next)
 	}
@@ -214,24 +258,43 @@ func TestConflictAdviceStatesTheArtifactDigestRuleOfTheClaimsSchema(t *testing.T
 
 func TestAdmissionPolicyCategoryAcceptsItsAliasesAndLabel(t *testing.T) {
 	for _, alias := range []string{"policy", "admission-policy", "admission_policy", "Admission Policy Refusal", " admission policy refusal "} {
-		got, err := runOperatorFailuresFunction(t, "operator_normalize_category", alias)
+		got, err := runClientFailuresFunction(t, "client_normalize_category", alias)
 		if err != nil || got != policyRefusalCategory {
 			t.Errorf("alias %q: %q %v", alias, got, err)
 		}
-		key, err := runOperatorFailuresFunction(t, "operator_category_key", alias)
+		key, err := runClientFailuresFunction(t, "client_category_key", alias)
 		if err != nil || key != "policy" {
 			t.Errorf("alias %q: key %q %v", alias, key, err)
 		}
 	}
 	// "admission" stays an alias of the trust category.
-	if got, err := runOperatorFailuresFunction(t, "operator_normalize_category", "admission"); err != nil || got != trustCategory {
+	if got, err := runClientFailuresFunction(t, "client_normalize_category", "admission"); err != nil || got != trustCategory {
 		t.Errorf("alias admission: %q %v", got, err)
 	}
 }
 
+// Gap 8: the input category's label is "invalid input"; the retired label
+// "operator misuse / invalid input" is not an alias, since nothing keeps
+// old names working (David, 2026-12-06).
+func TestInputCategoryAcceptsItsAliasesAndLabel(t *testing.T) {
+	for _, alias := range []string{"input", "invalid-input", "invalid_input", "misuse", "invalid input", "Invalid Input", " invalid input "} {
+		got, err := runClientFailuresFunction(t, "client_normalize_category", alias)
+		if err != nil || got != inputCategory {
+			t.Errorf("alias %q: %q %v", alias, got, err)
+		}
+		key, err := runClientFailuresFunction(t, "client_category_key", alias)
+		if err != nil || key != "input" {
+			t.Errorf("alias %q: key %q %v", alias, key, err)
+		}
+	}
+	if got, err := runClientFailuresFunction(t, "client_normalize_category", "operator misuse / invalid input"); err == nil {
+		t.Errorf("the retired label still normalizes, to %q", got)
+	}
+}
+
 // Audit 04 of PR #98, O98-2: the client lists ES's admission policy reason
-// codes by hand, so a new ES policy refusal would fall to "operator misuse /
-// invalid input" (F4 again) unless something ties the list to ES. This test
+// codes by hand, so a new ES policy refusal would fall to "invalid input"
+// (F4 again) unless something ties the list to ES. This test
 // collects the reason codes from both places that define them:
 //
 //   - ES's lifecycle contract, every "reason code `<code>`" it names
@@ -244,7 +307,7 @@ func TestAdmissionPolicyCategoryAcceptsItsAliasesAndLabel(t *testing.T) {
 // every contract code under "admission policy refusal", except
 // admission_policy_input_unavailable: ES failing closed when it cannot read
 // a policy input is not a refusal of the run as requested, and the client
-// files it under "operator misuse / invalid input" on purpose.
+// files it under "invalid input" on purpose.
 func TestEveryESAdmissionPolicyReasonCodeIsAnAdmissionPolicyRefusal(t *testing.T) {
 	const inputUnavailable = "admission_policy_input_unavailable"
 
@@ -300,7 +363,7 @@ func TestEveryESAdmissionPolicyReasonCodeIsAnAdmissionPolicyRefusal(t *testing.T
 			want = inputCategory
 		}
 		for _, phase := range []string{"prepare", "submit"} {
-			got, err := runOperatorFailuresFunction(t, "operator_category_for_http_failure", phase, "403", code, `{"code":"`+code+`"}`)
+			got, err := runClientFailuresFunction(t, "client_category_for_http_failure", phase, "403", code, `{"code":"`+code+`"}`)
 			if err != nil || got != want {
 				t.Errorf("%s 403 %s: client files it under %q (%v), want %q", phase, code, got, err, want)
 			}

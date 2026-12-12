@@ -1,0 +1,71 @@
+package executionsubstrate_test
+
+import (
+	"strings"
+	"testing"
+)
+
+// TestClientHelpersDocsSentences pins, in full, every sentence and table row
+// that the client credential rename (gap 8, CALLER_CERT and CALLER_KEY),
+// the loop's run by digest (--artifact-digest) and the client helpers' run
+// under macOS's bash 3.2 added or reworded in the docs and runbooks. Each
+// must appear as often as it is listed.
+func TestClientHelpersDocsSentences(t *testing.T) {
+	for path, sentences := range map[string][]string{
+		// The category lists name the input category by its label.
+		".docs/execution_lifecycle/implementation.md": {
+			"- execution failure after successful submit - invalid input - admission policy refusal (ES admission policy reason codes such as `network_access_not_granted`)",
+		},
+		".docs/supported_local_cp_consumer_runbook.md": {
+			"Use `.runbooks/system/Governed Execution ES System Bring-Up.md` for the broader troubleshooting matrix and diagnostics collection.",
+		},
+		".docs/system_overview/configuration.md": {
+			"- execution failure after successful submit - invalid input - admission policy refusal (ES admission policy reason codes such as `network_access_not_granted`)",
+			"the AGS and ES operator-facing helpers call as the caller identity whose SPIFFE client cert/key `CALLER_CERT` and `CALLER_KEY` name (the operator identity on the repo-owned path, or a user caller's own): - `CA_CERT` - `CALLER_CERT` - `CALLER_KEY` -",
+			"the compact troubleshooting matrix for those classes now lives in `.runbooks/system/Governed Execution ES System Bring-Up.md`; it maps each surfaced category to the authoritative check, the most relevant service logs, when retained staging is actually useful, and the next operator action",
+		},
+		".runbooks/execution/Governed Execution ES Submit Runtime Identity Reference Workload.md": {
+			"If the later publish / prepare / submit / lifecycle helpers fail, first re-run `scripts/01_bringup.sh check`, then use the troubleshooting matrix in [.runbooks/system/Governed Execution ES System Bring-Up.md](../system/Governed%20Execution%20ES%20System%20Bring-Up.md) to choose the right logs, readiness checks, staging inspection path, and next action for the surfaced failure category.",
+			"**2026-12-11:** step 7 calls the bring-up runbook's matrix the troubleshooting matrix, no longer the operator troubleshooting matrix, because a user caller runs the helpers too.",
+			"No command changed (PR #119).",
+		},
+		".runbooks/execution/Governed Execution ES Submit Static Script Workload.md": {
+			"To run an artifact that is already published, without publishing it again, give the loop its digest, for example the `artifact_digest` of an earlier run's `summary.json`:",
+			"```bash scripts/60_execute_loop.sh --artifact-digest sha256:… .examples/execution_loop/static_script_success.input.json ```",
+			"The loop then makes no request to AGS, so `AGS_URL` is not needed, and from the input spec it uses only `name` (for the work folder), `derivation_spec`, `publish.derivation.output_id`, `prepare` and `submit`.",
+			"ES refuses the run with `400 invalid_request` if that derivation spec or output ID does not match the artifact's evidence.",
+			"`CA_CERT`, `CALLER_CERT`, `CALLER_KEY`, `ARS_URL`, `AGS_URL`, `EGS_URL`, `ES_URL`, `NOMAD_ADDR` (`https://127.0.0.1:4646`), and `NOMAD_CACERT` (Nomad's CA, `/etc/nomad.d/tls/ca.pem`) are exported",
+			"then use the troubleshooting matrix in [.runbooks/system/Governed Execution ES System Bring-Up.md](../system/Governed%20Execution%20ES%20System%20Bring-Up.md) to choose the right logs, readiness checks, staging inspection path, and next action for the surfaced failure category",
+			"`TestExecuteLoopScriptRunsAPublishedArtifactByDigest` publishes a workload the same way, runs it again with `--artifact-digest` and a spec that has no payload, intent, build log or publish request, and checks that the second run published nothing and that ES refuses, with `400 invalid_request` at prepare, a derivation spec or output ID the evidence does not hold.",
+			"**2026-12-11:** the helpers read the caller's certificate and key from `CALLER_CERT` and `CALLER_KEY`, which replace `OPERATOR_CERT` and `OPERATOR_KEY`, so What do I need? names the new variables;",
+			"`scripts/60_execute_loop.sh --artifact-digest` runs an artifact that is already published (PR #119).",
+		},
+		".runbooks/system/Governed Execution ES System Bring-Up.md": {
+			"Its section [What do the failures mean?](#what-do-the-failures-mean) is the troubleshooting matrix.",
+			"`bash`: the client helpers (`scripts/10_health_check.sh` and `scripts/20_publish.sh` to `scripts/71_diagnostics_summary.sh`, except `scripts/70_linux_setup.sh`) also run under the `/bin/bash` that macOS ships, bash 3.2",
+			"```bash export CA_CERT=\"/abs/path/runtime-ca.pem\" export CALLER_CERT=\"/abs/path/operator-client.pem\" export CALLER_KEY=\"/abs/path/operator-client-key.pem\" ```",
+			"The helpers call AGS and ES with the certificate and key that `CALLER_CERT` and `CALLER_KEY` name, the caller identity; on this path that is the operator identity above.",
+			"If `ARS_READ_CERT` and `ARS_READ_KEY` are omitted, those checks fall back to `CALLER_CERT` and `CALLER_KEY`.",
+			"| caller authorization / credential failure | The helper reached AGS or ES, but the caller cert/key was wrong for that operation or TLS auth failed before the request was accepted. | The failing helper itself (`scripts/20_publish.sh`, `scripts/30_prepare.sh`, `scripts/40_submit.sh`, or `scripts/50_lifecycle.sh`). This is not a bring-up readiness failure. | `ags.log` for publish; `es.log` for prepare / submit / lifecycle. | No. There is no admitted run to inspect. | Verify that `CALLER_CERT` and `CALLER_KEY` are your caller identity's certificate and key, confirm the caller SPIFFE path is allowed by the current `authorization.allowed_spiffe_path_prefixes` in AGS or ES config, and remember that the repo-owned operator path keeps those allowlists operator-only by default. Then retry. |",
+			"| invalid input | The helper caught missing env vars, unreadable files, malformed JSON, or an invalid `run_id`, or the service returned a bounded input-validation error, or AGS refused a publish with `409 artifact_fact_conflict`: the artifact registry already holds this artifact digest with other evidence or manifest. | The failing helper itself. | Usually none: the helper's output says what was wrong, with its `http status` and `service code` when a service answered. If the request reached a service, `ags.log` or `es.log` shows only a `client_error` line for it, never the status code or the service code. For the conflict, `ags.log` shows `client_error` for `POST /v1/artifacts:publish` and for its call to the registry, `POST /v1/artifacts:register`. | No. Fix the input first. | Validate request JSON, env vars, readable file paths, and `run_id`, then retry. For `artifact_fact_conflict`, retrying unchanged is refused again, because the registry keeps the first registration of an artifact digest, and the digest comes from the payload, the artifact type, the intent digest and the publisher, so only your own earlier publication of the same artifact holds it: publish under a new intent digest, or change the payload or the artifact type. Use the artifact already registered only if its signed claims are the ones you need; if ES refused it, publish under a new intent digest. |",
+			"| admission policy refusal | ES admission policy refused the run as requested: the run asks for the network and no workload grant matches its publisher, ES caller, signer key ID, artifact type and runtime profile with an egress lane (`network_access_not_granted`; `workload_identity_not_granted` is the same kind of refusal once WI-3 lands), or a content policy denied the script or command (`destructive_shell_command_denied`, `configured_static_script_content_denied`). | The failing prepare / submit helper. This is not a readiness, trust or input failure. | Usually none: the helper's `service code` names the refusal. `es.log` shows only a `client_error` line for the prepare or submit, never the reason code. | No. ES refused before any run existed. | Retrying unchanged is refused again. For a network refusal, only the operator can add or change a workload grant (`admission_policy.workload_grants` in ES configuration: a grant names exactly the publisher, the ES caller, the signer key ID, the artifact type and the runtime profile, and grants an egress lane); otherwise publish the artifact again without network access under a new intent digest, and run that one: under the same intent digest that publish is refused with `artifact_fact_conflict`, because the registry keeps the first registration, which is the artifact ES just refused. For a content denial, change the script or command. |",
+			"The macOS workflow `go-macos.yml`, whose required check is \"test on macOS\", runs `TestClientScriptsRunUnderTheBashOfMacOS`, which parses every numbered script a caller may run on a Mac, and every file one of them sources, with that runner's `/bin/bash` (bash 3.2), and runs the client helpers with it against a stand-in `curl`;",
+			"`TestClientHelpersRunAgainstStandInServices` runs the same helper checks with the runner's `bash` on both workflows.",
+			"**2026-12-11:** the helpers and the bring-up health checks read the caller's certificate and key from `CALLER_CERT` and `CALLER_KEY`, which replace `OPERATOR_CERT` and `OPERATOR_KEY`, so step 2 exports the new names; the input category's label is now `invalid input`, the policy row says that the operator adds or changes a workload grant, and the auth row no longer assumes the operator identity; the helpers parse and run under the `/bin/bash` that macOS ships, bash 3.2, which `scripts/internal/bringup.sh` failed to parse before (PR #119).",
+		},
+		"README.md": {
+			"For those operator-facing helpers, the caller credentials are `CALLER_CERT` and `CALLER_KEY`, the certificate and key of the caller identity they call AGS and ES as;",
+		},
+	} {
+		document := compactText(mustRead(t, path))
+		listed := map[string]int{}
+		for _, sentence := range sentences {
+			listed[sentence]++
+		}
+		for sentence, want := range listed {
+			if got := strings.Count(document, sentence); got != want {
+				t.Errorf("%s says %q %d times, want %d", path, sentence, got, want)
+			}
+		}
+	}
+}
