@@ -436,6 +436,29 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			after: requireTestRuntimeDirLinkOwnedBy(0),
 		},
 		{
+			// The refusal holds for every identity of ARS: a root identity
+			// gets the same refusal as the caller's own (check 05's K1 was
+			// shown for both). Root's runtime directory is closed to the
+			// caller, so only the link and the index are checked after.
+			name: "runtime directory that is a symbolic link refused for a root identity", idMode: "fake", fakeUID: "0", fakeGID: "0", wantEvents: hostRefusalEvents,
+			refusal:        "ARS storage check failed: storage.runtime_dir must be a directory, not a symbolic link, because whoever owns the link can point it elsewhere before ARS starts: ",
+			arrange:        linkTestRuntimeDirOwnedBy("4242:4343"),
+			runtimeSetting: func(runtime string) string { return runtime + "-link" },
+			refusalTailFor: func(storage, index string) string {
+				return testRuntimeDir(index) + "-link; write the path of a directory that ARS's identity owns"
+			},
+			after: func(t *testing.T, storage, index string, before testIndexSnapshot) {
+				requireTestIndexUntouched(t, storage, index, before)
+				info, err := os.Lstat(testRuntimeDir(index) + "-link")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Uid != 4242 || info.Mode()&os.ModeSymlink == 0 {
+					t.Fatalf("runtime directory link = %v, want the link that 4242 owns", info)
+				}
+			},
+		},
+		{
 			name: "runtime directory that is a file refused", idMode: "real", wantEvents: hostRefusalEvents,
 			refusal: "ARS storage check failed: storage.runtime_dir is not a directory: ",
 			arrange: func(t *testing.T, storage, index string) {
@@ -1272,7 +1295,7 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 					// The runtime directory belongs to the container identity
 					// and only it can write there, as ARS needs, so that only
 					// the cases about it are refused there. For an identity
-					// with another UID than the caller's (and not root), only
+					// with another UID than the caller's, root included, only
 					// root can hand it over, so a container does that and
 					// hands it back for the cleanup.
 					runtime := testRuntimeDir(index)
@@ -2891,8 +2914,6 @@ func giveTestRuntimeDir(t *testing.T, docker testStorageCheckDocker, runtime, ow
 		"--entrypoint", "/bin/chown", testStorageCheckImage, "-R", owner, "/runtime")
 }
 
-// testRuntimeDir is the ARS runtime directory of a fixture whose index is
-// index: ars-runtime beside the index directory.
 // linkTestRuntimeDirOwnedBy arranges a link to the runtime directory beside
 // it, named ars-runtime-link, and has root in a container hand the link
 // itself to owner.
@@ -2926,6 +2947,8 @@ func requireTestRuntimeDirLinkOwnedBy(uid uint32) func(t *testing.T, storage, in
 	}
 }
 
+// testRuntimeDir is the ARS runtime directory of a fixture whose index is
+// index: ars-runtime beside the index directory.
 func testRuntimeDir(index string) string {
 	return filepath.Join(filepath.Dir(filepath.Dir(index)), "ars-runtime")
 }
