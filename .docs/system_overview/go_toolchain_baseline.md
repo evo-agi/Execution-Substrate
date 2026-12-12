@@ -231,10 +231,16 @@ Vault and SPIRE that a test starts there are throwaway test instances, not a
 deployment. It does not show that a test named in the list passes: on that
 runner those tests fail or skip themselves.
 
-A second workflow, `.github/workflows/go-macos.yml`, runs on the same events
-on a GitHub-hosted `macos-26` runner, because many tests of the
+A second workflow, `.github/workflows/go-macos.yml`, runs on every pull
+request and on every commit that a merge queue of `trunk_dev` tests, on a
+GitHub-hosted `macos-26` runner, because many tests of the
 `execution-substrate/scripts` package also run on the operator's Mac, and a
-change that breaks them only on macOS passes the Linux run. The runner runs
+change that breaks them only on macOS passes the Linux run. It has no push
+run: the queue moves `trunk_dev` only to the very commit on which the
+required checks passed, so a push run would test that commit again and take
+macOS runners from the next pull request in the queue. If `trunk_dev` ever
+takes merges without the queue again, the push trigger comes back in the same
+change. The runner runs
 the same major version of macOS as the operator's Mac, so the tests meet the
 tools that this version of macOS ships, such as `/bin/bash`, `stat`, `chmod`
 and `/usr/bin/openssl`. It sets up Go the

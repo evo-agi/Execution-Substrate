@@ -992,7 +992,9 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"does not replace the exact-Go preflights of the supported scripts",
 		"The Nomad, Vault and SPIRE that a test starts there are throwaway test instances, not a deployment",
 		"It does not show that a test named in the list passes: on that runner those tests fail or skip themselves",
-		"A second workflow, `.github/workflows/go-macos.yml`, runs on the same events on a GitHub-hosted `macos-26` runner",
+		"A second workflow, `.github/workflows/go-macos.yml`, runs on every pull request and on every commit that a merge queue of `trunk_dev` tests, on a GitHub-hosted `macos-26` runner",
+		"It has no push run: the queue moves `trunk_dev` only to the very commit on which the required checks passed, so a push run would test that commit again and take macOS runners from the next pull request in the queue",
+		"If `trunk_dev` ever takes merges without the queue again, the push trigger comes back in the same change",
 		"a change that breaks them only on macOS passes the Linux run",
 		"The runner runs the same major version of macOS as the operator's Mac, so the tests meet the tools that this version of macOS ships, such as `/bin/bash`, `stat`, `chmod` and `/usr/bin/openssl`",
 		"runs the units of the gate for the packages that `./scripts/...` names in the shards of `.github/ci/gate-shards-macos.txt`, with a list of its own: `.github/ci/environment-only-tests-macos.txt`, under the same rules",
@@ -1011,6 +1013,7 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"own limit of 90 minutes",
 		"takes up to 19 minutes on the current tree",
 		"runs the self-check in one job",
+		"runs on the same events",
 	)
 	ciWorkflow := mustRead(t, ".github/workflows/go.yml")
 	assertContainsAll(t, "Go CI workflow matches the documented baseline", ciWorkflow,
@@ -1045,8 +1048,9 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	)
 	macOSWorkflow := mustRead(t, ".github/workflows/go-macos.yml")
 	assertContainsAll(t, "Go macOS CI workflow matches the documented baseline", macOSWorkflow,
-		"\n  pull_request:\n  merge_group:\n",
-		"\n  push:\n    branches:\n      - trunk_dev\n",
+		// The whole block of events, up to the next top-level key: no push
+		// run, also not after a blank line inside the block.
+		"\non:\n  pull_request:\n  merge_group:\n\npermissions:\n",
 		"runs-on: macos-26",
 		"timeout-minutes: 120\n",
 		"GOTOOLCHAIN: local",
