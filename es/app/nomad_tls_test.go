@@ -362,12 +362,16 @@ func TestNomadHarnessReadsShareConnections(t *testing.T) {
 // T[P, Q]). A method whose receiver it cannot name is never the free
 // function. A free function is named by its name alone.
 //
-// It does not follow types, so it does not catch: a pool built outside a
-// nomadHarness method from the material's CA file, or from another pool's
-// TLS config; a pool cloned from another one; a type that embeds
-// http.Transport; a second nomadHarness for the same Nomad (its
-// sharedTransport builds another pool); or newMountedSourceRegistrationProxy
-// called once per request.
+// It refuses nothing beyond these five spellings. It does not follow types or
+// values, so any other way to make a second pool passes it; for example: a pool
+// built outside a nomadHarness method, with any TLS config (the material's CA
+// file, another pool's TLS config, or one that skips verification); a pool
+// cloned or copied from another one; a pool made by reflection or by a generic
+// helper's new(T); a type that holds an http.Transport, embedded or as a field;
+// a pool maker that sharedTransport or newMountedSourceRegistrationProxy hands
+// out (the guard trusts those two bodies); a second nomadHarness for the same
+// Nomad (its sharedTransport builds another pool); or
+// newMountedSourceRegistrationProxy called once per request.
 func TestNomadHarnessBuildsNoOtherConnectionPool(t *testing.T) {
 	dir := filepath.Join(repoRootFromTestFile(t), "es", "app")
 	files, err := filepath.Glob(filepath.Join(dir, "*_test.go"))
