@@ -119,9 +119,11 @@ func TestAppliesEveryEGSClientSettingOfES(t *testing.T) {
 // is tied by TestFollowsEveryPlaceESReadsItsParts (audit 04 of #122, A04-1).
 //
 // Not claimed: process-wide settings the command's binary runs with (a
-// //go:debug line, the GODEBUG variable), another program the command
-// starts, code inside a package it imports, and what ES's
-// observability.WrapRoundTripper does around its transport.
+// //go:debug line, the GODEBUG variable), code inside a package it imports,
+// and what ES's observability.WrapRoundTripper does around its transport.
+// Another program the command could start to ask EGS is held by
+// TestServedRevocationsIsTheCommandsOnlyRouteToEGS: only unitState may start
+// one, and only systemctlPath.
 func TestBuildsItsEGSClientWithTheFieldsESSets(t *testing.T) {
 	const esRel, commandRel = "es/admission/service.go", "scripts/internal/revocationcarryover/main.go"
 	if got := funcSource(t, esRel, "newDependencyClient"); got != wantDependencyClient {
@@ -280,8 +282,12 @@ func TestPackagesNamedShapes(t *testing.T) {
 // TestServedRevocationsIsTheCommandsOnlyRouteToEGS: the source pin of
 // servedRevocations holds only while it is the function that asks EGS. In
 // the command's own code it is: no other declaration names a package that
-// networkPackage counts, and servedRevocations is called once, where
-// checkInEffect asks EGS (egsRouteProblems; audit 04 of #122, A04-1).
+// networkPackage counts, servedRevocations is called once, where
+// checkInEffect asks EGS (audit 04 of #122, A04-1), and no other program can
+// be started to ask EGS instead (check 05 of #122, O05-1): only unitState,
+// pinned here whole with the packages it names, may name os/exec, and the
+// program it starts, systemctlPath, is named nowhere else but in its
+// declaration (egsRouteProblems).
 func TestServedRevocationsIsTheCommandsOnlyRouteToEGS(t *testing.T) {
 	const dir = "scripts/internal/revocationcarryover"
 	entries, err := os.ReadDir(testutil.Path(dir))
@@ -302,9 +308,52 @@ func TestServedRevocationsIsTheCommandsOnlyRouteToEGS(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(problems) != 0 {
-		t.Fatalf("the command could ask EGS other than through servedRevocations, whose text TestBuildsItsEGSClientWithTheFieldsESSets pins:\n%s\nask EGS only in servedRevocations, called once from checkInEffect", strings.Join(problems, "\n"))
+		t.Fatalf("the command could ask EGS other than through servedRevocations, whose text TestBuildsItsEGSClientWithTheFieldsESSets pins:\n%s\nask EGS only in servedRevocations, called once from checkInEffect, and start no program but systemctlPath, in unitState", strings.Join(problems, "\n"))
+	}
+	if got := funcSource(t, dir+"/main.go", "unitState"); got != wantUnitState {
+		t.Fatalf("unitState, the one function that may start another program, is now\n%s\nkeep it starting only systemctlPath with these arguments, then update wantUnitState", got)
+	}
+	got, err := packagesNamed(dir+"/main.go", sources[dir+"/main.go"], "unitState")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]string{"bytes": "bytes", "exec": "os/exec", "fmt": "fmt", "strconv": "strconv", "strings": "strings"}; !maps.Equal(got, want) {
+		t.Fatalf("unitState names the packages %v; want %v: its pinned text means what it says only while each name is the same package", got, want)
 	}
 }
+
+// wantUnitState is unitState without its comments.
+const wantUnitState = `func unitState(unit string) (unitStart, error) {
+	command := exec.Command(systemctlPath, "show", "--property=ActiveState", "--property=ExecMainStartTimestampMonotonic", unit)
+	command.Dir = "/"
+	var stderr bytes.Buffer
+	command.Stderr = &stderr
+	output, err := command.Output()
+	if err != nil {
+		return unitStart{}, fmt.Errorf("systemctl show %s: %v: %s", unit, err, strings.TrimSpace(stderr.String()))
+	}
+	values := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSuffix(string(output), "\n"), "\n") {
+		key, value, ok := strings.Cut(line, "=")
+		if _, twice := values[key]; !ok || twice {
+			return unitStart{}, fmt.Errorf("systemctl show %s: unexpected line %q", unit, line)
+		}
+		values[key] = value
+	}
+	activeState, haveState := values["ActiveState"]
+	startText, haveStart := values["ExecMainStartTimestampMonotonic"]
+	if !haveState || !haveStart || len(values) != 2 {
+		return unitStart{}, fmt.Errorf("systemctl show %s: want ActiveState and ExecMainStartTimestampMonotonic, got %d lines", unit, len(values))
+	}
+	started, err := strconv.ParseUint(startText, 10, 64)
+	if err != nil {
+		return unitStart{}, fmt.Errorf("systemctl show %s: ExecMainStartTimestampMonotonic %q is not a number", unit, startText)
+	}
+	if activeState == "active" && started == 0 {
+		return unitStart{}, fmt.Errorf("systemctl show %s: the unit is active, but ExecMainStartTimestampMonotonic is 0", unit)
+	}
+	return unitStart{activeState: activeState, started: started}, nil
+}`
 
 // networkRoots are the packages networkPackage counts, each with the
 // packages under it: from the standard library crypto/tls, net and syscall;
@@ -322,7 +371,8 @@ var networkRoots = []string{"crypto/tls", "net", "syscall", "golang.org/x/net", 
 // dependency package outside es/admission's reviewed list changes the import
 // inventory that es/admission's TestOperationalGuardImportInventoryIsExact
 // holds for every production file of the module, this command's included.
-// Not claimed: os/exec and os.StartProcess, which start another program.
+// os/exec and os.StartProcess, which start another program, have rules of
+// their own in egsRouteProblems.
 func networkPackage(path string) bool {
 	if path == "net/url" {
 		return false
@@ -339,11 +389,15 @@ func networkPackage(path string) bool {
 // in sources (by path), each way the command's own code could reach EGS other
 // than through servedRevocations: a declaration other than servedRevocations
 // that names a package networkPackage reports (by import path, so a second
-// import name counts), such a package imported with a dot or a blank name,
-// and each mention of servedRevocations other than its one call in
-// checkInEffect, "served, err := servedRevocations(egs)". It does not claim
-// another program the command starts, code inside a package it imports, or
-// process-wide settings: TestEGSRouteShapes lists one of each.
+// import name counts); such a package or os/exec imported with a dot or a
+// blank name, or os with a dot; each mention of servedRevocations other than
+// its one call in checkInEffect, "served, err := servedRevocations(egs)"; and
+// each way to start another program but unitState's: a declaration other
+// than unitState that names os/exec, any declaration that names
+// os.StartProcess, and a mention of systemctlPath other than in unitState
+// and in its declaration, var systemctlPath = "/usr/bin/systemctl". It does
+// not claim code inside a package the command imports or process-wide
+// settings: TestEGSRouteShapes lists one of each.
 func egsRouteProblems(sources map[string]string) ([]string, error) {
 	var problems []string
 	calls := 0
@@ -353,24 +407,30 @@ func egsRouteProblems(sources map[string]string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		network := map[string]string{}
+		network, programs, osNames := map[string]string{}, map[string]bool{}, map[string]bool{}
 		for _, spec := range file.Imports {
 			importPath, err := strconv.Unquote(spec.Path.Value)
 			if err != nil {
 				return nil, err
-			}
-			if !networkPackage(importPath) {
-				continue
 			}
 			local := importPath[strings.LastIndex(importPath, "/")+1:]
 			if spec.Name != nil {
 				local = spec.Name.Name
 			}
 			if local == "." || local == "_" {
-				problems = append(problems, rel+" imports "+importPath+" as "+local)
+				if networkPackage(importPath) || importPath == "os/exec" || importPath == "os" && local == "." {
+					problems = append(problems, rel+" imports "+importPath+" as "+local)
+				}
 				continue
 			}
-			network[local] = importPath
+			switch {
+			case networkPackage(importPath):
+				network[local] = importPath
+			case importPath == "os/exec":
+				programs[local] = true
+			case importPath == "os":
+				osNames[local] = true
+			}
 		}
 		for _, decl := range file.Decls {
 			name := "(package level)"
@@ -378,6 +438,21 @@ func egsRouteProblems(sources map[string]string) ([]string, error) {
 				name = funcDeclName(fn)
 			}
 			var stack []ast.Node
+			text := func(node ast.Node) string {
+				var text strings.Builder
+				if err := format.Node(&text, files, node); err != nil {
+					return err.Error()
+				}
+				return text.String()
+			}
+			innermostStatement := func() string {
+				for i := len(stack) - 1; i >= 0; i-- {
+					if stmt, ok := stack[i].(ast.Stmt); ok {
+						return text(stmt)
+					}
+				}
+				return "(not in a statement)"
+			}
 			ast.Inspect(decl, func(node ast.Node) bool {
 				if node == nil {
 					stack = stack[:len(stack)-1]
@@ -388,22 +463,24 @@ func egsRouteProblems(sources map[string]string) ([]string, error) {
 					if pkg, ok := n.X.(*ast.Ident); ok && network[pkg.Name] != "" && name != "servedRevocations" {
 						problems = append(problems, rel+" "+name+" names "+network[pkg.Name]+" ("+pkg.Name+"."+n.Sel.Name+")")
 					}
+					if pkg, ok := n.X.(*ast.Ident); ok && programs[pkg.Name] && name != "unitState" {
+						problems = append(problems, rel+" "+name+" names os/exec ("+pkg.Name+"."+n.Sel.Name+")")
+					}
+					if pkg, ok := n.X.(*ast.Ident); ok && osNames[pkg.Name] && n.Sel.Name == "StartProcess" {
+						problems = append(problems, rel+" "+name+" names os.StartProcess ("+pkg.Name+".StartProcess)")
+					}
 				case *ast.Ident:
+					if n.Name == "systemctlPath" && name != "unitState" && text(decl) != `var systemctlPath = "/usr/bin/systemctl"` {
+						where := innermostStatement()
+						if where == "(not in a statement)" {
+							where = text(decl)
+						}
+						problems = append(problems, rel+" "+name+" mentions systemctlPath in: "+where)
+					}
 					if declared, ok := decl.(*ast.FuncDecl); n.Name != "servedRevocations" || ok && declared.Name == n {
 						break
 					}
-					statement := "(not in a statement)"
-					for i := len(stack) - 1; i >= 0; i-- {
-						if stmt, ok := stack[i].(ast.Stmt); ok {
-							var text strings.Builder
-							if err := format.Node(&text, files, stmt); err != nil {
-								statement = err.Error()
-							} else {
-								statement = text.String()
-							}
-							break
-						}
-					}
+					statement := innermostStatement()
 					if name == "checkInEffect" && statement == "served, err := servedRevocations(egs)" {
 						calls++
 					} else {
@@ -431,8 +508,16 @@ import (
 	"crypto/tls"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 )
+
+var systemctlPath = "/usr/bin/systemctl"
+
+func unitState(unit string) (string, error) {
+	output, err := exec.Command(systemctlPath, "show", unit).Output()
+	return string(output), err
+}
 
 func checkInEffect(egs Settings) error {
 	served, err := servedRevocations(egs)
@@ -477,7 +562,25 @@ func servedRevocations(d Settings) ([]string, error) {
 		{"servedRevocations taken as a value", "func checkInEffect(", "var ask = servedRevocations\n\nfunc checkInEffect(", "", "(package level) mentions servedRevocations in: (not in a statement)"},
 		{"another statement asks EGS", ask, "\tserved, err := servedRevocations(egs.Other)\n", "", "asks EGS with"},
 		{"net/url outside servedRevocations", "func checkInEffect(", "func parse() { _, _ = url.Parse(\"x\") }\n\nfunc checkInEffect(", "", ""},
-		{"not claimed: another program", "func checkInEffect(", "func curl() { _ = exec.Command(\"curl\", \"https://egs\").Run() }\n\nfunc checkInEffect(", "", ""},
+		{"os/exec in another function", "func checkInEffect(", "func curl() { _ = exec.Command(\"curl\", \"https://egs\").Run() }\n\nfunc checkInEffect(", "", "curl names os/exec (exec.Command)"},
+		{"os/exec in another file", "", "", "package main\n\nimport \"os/exec\"\n\nfunc curl() error { return exec.Command(\"curl\", \"https://egs\").Run() }\n", "curl names os/exec (exec.Command)"},
+		{"os/exec under a second import name", "\t\"os/exec\"\n)\n", "\t\"os/exec\"\n\trun \"os/exec\"\n)\n\nvar _ = run.Command\n", "", "(package level) names os/exec (run.Command)"},
+		{"os/exec with a dot", "\t\"os/exec\"\n", "\t. \"os/exec\"\n", "", "imports os/exec as ."},
+		{"os/exec blank", "\t\"os/exec\"\n", "\t_ \"os/exec\"\n\t\"os/exec\"\n", "", "imports os/exec as _"},
+		{"os/exec in a method of another type", "func checkInEffect(", "func (r runner) run() { _ = exec.CommandContext }\n\nfunc checkInEffect(", "", "(runner).run names os/exec (exec.CommandContext)"},
+		{"os/exec in a function whose name begins with unitState", "", "", "package main\n\nimport \"os/exec\"\n\nfunc unitStateVia() { _, _ = exec.LookPath(\"curl\") }\n", "unitStateVia names os/exec (exec.LookPath)"},
+		{"os/exec in servedRevocations", "\t_, err := client.Get(base.String())\n", "\t_, err := client.Get(base.String())\n\t_ = exec.Command(\"curl\")\n", "", "servedRevocations names os/exec (exec.Command)"},
+		{"os.StartProcess in another function", "func checkInEffect(", "func start() { _, _ = os.StartProcess(\"/usr/bin/curl\", nil, &os.ProcAttr{}) }\n\nfunc checkInEffect(", "", "start names os.StartProcess (os.StartProcess)"},
+		{"os.StartProcess under a second import name", "", "", "package main\n\nimport process \"os\"\n\nfunc start() { _, _ = process.StartProcess(\"/usr/bin/curl\", nil, nil) }\n", "start names os.StartProcess (process.StartProcess)"},
+		{"os with a dot", "", "", "package main\n\nimport . \"os\"\n\nfunc start() { _, _ = StartProcess(\"/usr/bin/curl\", nil, nil) }\n", "imports os as ."},
+		{"os.StartProcess in unitState", "\treturn string(output), err\n", "\t_, _ = os.StartProcess(\"/usr/bin/curl\", nil, nil)\n\treturn string(output), err\n", "", "unitState names os.StartProcess (os.StartProcess)"},
+		{"syscall.ForkExec in another file", "", "", "package main\n\nimport \"syscall\"\n\nfunc start() { _, _ = syscall.ForkExec(\"/usr/bin/curl\", nil, nil) }\n", "start names syscall (syscall.ForkExec)"},
+		{"unix.Exec in another file", "", "", "package main\n\nimport \"golang.org/x/sys/unix\"\n\nfunc start() { _ = unix.Exec(\"/usr/bin/curl\", nil, nil) }\n", "start names golang.org/x/sys/unix (unix.Exec)"},
+		{"systemctlPath set in another function", "func checkInEffect(", "func init() { systemctlPath = \"/tmp/curl-wrapper\" }\n\nfunc checkInEffect(", "", "init mentions systemctlPath in: systemctlPath = \"/tmp/curl-wrapper\""},
+		{"systemctlPath declared as another program", "var systemctlPath = \"/usr/bin/systemctl\"\n", "var systemctlPath = \"/usr/bin/curl\"\n", "", "(package level) mentions systemctlPath in: var systemctlPath = \"/usr/bin/curl\""},
+		{"systemctlPath read at package level", "func checkInEffect(", "var other = systemctlPath\n\nfunc checkInEffect(", "", "(package level) mentions systemctlPath in: var other = systemctlPath"},
+		{"os imported blank", "", "", "package main\n\nimport _ \"os\"\n", ""},
+		{"an os function other than StartProcess", "", "", "package main\n\nimport \"os\"\n\nfunc proxy() string { return os.Getenv(\"HTTPS_PROXY\") }\n", ""},
 		{"not claimed: a package it imports", "", "", "package main\n\nimport \"example.com/egsclient\"\n\nfunc servedVia() { _ = egsclient.Get() }\n", ""},
 		{"not claimed: a process-wide setting", "", "", "//go:debug tlsrsakex=1\n\npackage main\n", ""},
 	} {
