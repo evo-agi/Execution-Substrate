@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // The job, locator and request a refusal binds in these tests. The locator is
@@ -1769,5 +1771,292 @@ trust_sequence, trust_digest FROM reliable_submit_operational_admission`).Scan(p
 	entries, err := os.ReadDir(filepath.Join(f.root, "objects", "v1"))
 	if err != nil || len(entries) != 4 {
 		t.Fatalf("custody objects: %d %v", len(entries), err)
+	}
+}
+
+// Below: expiry under store and custody failures: a refused call still reports what it
+// skipped, a failed registry read refuses with retired keys too, keys the
+// registry refuses are counted, and a claim whose custody object is missing or
+// altered is skipped, never a stall. Adopted from the check 04 candidate tests
+// of PR #112.
+
+// expiryFailureSetup stores an accepted (0), a refused (1) and a marked (2)
+// claim, written in the order given, as TestOperationalExpiryVerifiesTerminalEvidenceFirst does.
+func expiryFailureSetup(t *testing.T, order ...int) (*operationalStoreFixture, []durableClaimRecord) {
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	bases := []durableClaimRecord{f.base, operationalTestClaim(t, f, 212), operationalTestClaim(t, f, 213)}
+	for _, base := range bases {
+		if f.establish(base) != OperationalApplied {
+			t.Fatal("establish")
+		}
+	}
+	if len(order) == 0 {
+		order = []int{0, 1, 2}
+	}
+	for _, i := range order {
+		f.driveOperational(bases[i], 5, []string{"accept", "refuse", ""}[i])
+		time.Sleep(2 * time.Millisecond)
+	}
+	return f, bases
+}
+
+func expiryFailureSnapshot(f *operationalStoreFixture, bases []durableClaimRecord) []map[string]any {
+	out := make([]map[string]any, len(bases))
+	for i, base := range bases {
+		out[i] = f.row(base)
+	}
+	return out
+}
+
+func expiryFailureUnchanged(t *testing.T, f *operationalStoreFixture, bases []durableClaimRecord, before []map[string]any) {
+	t.Helper()
+	for i, base := range bases {
+		if !reflect.DeepEqual(f.row(base), before[i]) {
+			t.Fatalf("claim %d changed", i)
+		}
+	}
+	if n := f.count("SELECT count(*) FROM reliable_submit_custody_disposal"); n != 0 {
+		t.Fatalf("%d custody files queued", n)
+	}
+}
+
+// The forged oldest claim is skipped, then
+// the registry read inside the next claim's check fails. The call refuses,
+// changes nothing, and still reports the skipped claim.
+func TestOperationalExpiryRegistryReadFailureAfterASkipReportsTheSkip(t *testing.T) {
+	ctx := context.Background()
+	future := time.Now().Add(time.Hour)
+	f, bases := expiryFailureSetup(t, 1, 0, 2)
+	forged := f.row(bases[1])["claim_rowid"].(int64)
+	forgeStoreClaimColumn(t, f.c.base.store.db, forged, "provider_observation_ref")
+	before := expiryFailureSnapshot(f, bases)
+	reads := 0
+	f.c.base.store.a1ReadBeginAttempt = func(ctx context.Context, conn *sql.Conn) error {
+		reads++
+		if reads == 3 {
+			return errors.New("injected registry read failure")
+		}
+		return beginRead(ctx, conn)
+	}
+	count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
+	f.c.base.store.a1ReadBeginAttempt = nil
+	claims := skips.Claims()
+	if reads < 3 || count != 0 || check.Disposition() != OperationalRefused || check.Reason() != OperationalUnavailable ||
+		len(claims) != 1 || claims[0].Rowid() != forged || skips.Unverifiable() != 0 {
+		t.Fatalf("registry read failure after a skip: reads=%d count=%d disposition=%d reason=%d claims=%+v unverifiable=%d",
+			reads, count, check.Disposition(), check.Reason(), claims, skips.Unverifiable())
+	}
+	expiryFailureUnchanged(t, f, bases, before)
+	count, skips, check = f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
+	if count != 2 || check.Disposition() != OperationalApplied || len(skips.Claims()) != 1 || skips.Claims()[0].Rowid() != forged {
+		t.Fatalf("next call: count=%d disposition=%d skips=%+v", count, check.Disposition(), skips.Claims())
+	}
+}
+
+// The forged oldest claim is skipped, then reading the next row fails.
+func TestOperationalExpiryRowReadFailureAfterASkipReportsTheSkip(t *testing.T) {
+	ctx := context.Background()
+	future := time.Now().Add(time.Hour)
+	f, bases := expiryFailureSetup(t, 1, 0, 2)
+	forged := f.row(bases[1])["claim_rowid"].(int64)
+	forgeStoreClaimColumn(t, f.c.base.store.db, forged, "provider_observation_ref")
+	before := expiryFailureSnapshot(f, bases)
+	loads := 0
+	f.c.base.store.pooledReadTest = &sqlitePooledReadTestHooks{begin: func(ctx context.Context, conn *sql.Conn) error {
+		loads++
+		if loads == 2 {
+			return errors.New("injected row read failure")
+		}
+		return beginRead(ctx, conn)
+	}}
+	count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
+	f.c.base.store.pooledReadTest = nil
+	claims := skips.Claims()
+	if loads < 2 || count != 0 || check.Disposition() != OperationalRefused || check.Reason() != OperationalUnavailable ||
+		len(claims) != 1 || claims[0].Rowid() != forged {
+		t.Fatalf("row read failure after a skip: loads=%d count=%d disposition=%d reason=%d claims=%+v", loads, count, check.Disposition(), check.Reason(), claims)
+	}
+	expiryFailureUnchanged(t, f, bases, before)
+}
+
+// Retired keys (still usable) and a failed first look. The second look
+// must find them usable, so the call refuses instead of counting them.
+func TestOperationalExpiryRetiredKeysAndAFailedFirstLookRefuse(t *testing.T) {
+	ctx := context.Background()
+	future := time.Now().Add(time.Hour)
+	for _, which := range []string{"Both", "Binding", "Envelope"} {
+		t.Run(which, func(t *testing.T) {
+			f, bases := expiryFailureSetup(t)
+			ids := map[string][]string{"Both": {f.keys.bindingID, f.keys.envelopeID}, "Binding": {f.keys.bindingID}, "Envelope": {f.keys.envelopeID}}[which]
+			for _, id := range ids {
+				if err := f.c.base.store.transitionReplayKeyState(ctx, id, replayKeyStateRetired); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := expiryFailureSnapshot(f, bases)
+			reads := 0
+			f.c.base.store.a1ReadBeginAttempt = func(ctx context.Context, conn *sql.Conn) error {
+				reads++
+				if reads == 1 {
+					return errors.New("injected registry read failure")
+				}
+				return beginRead(ctx, conn)
+			}
+			count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
+			f.c.base.store.a1ReadBeginAttempt = nil
+			if count != 0 || check.Disposition() != OperationalRefused || check.Reason() != OperationalUnavailable || skips.Total() != 0 {
+				t.Fatalf("retired keys, failed first look: count=%d disposition=%d reason=%d claims=%d unverifiable=%d",
+					count, check.Disposition(), check.Reason(), len(skips.Claims()), skips.Unverifiable())
+			}
+			expiryFailureUnchanged(t, f, bases, before)
+			if count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck()); count != 3 || check.Disposition() != OperationalApplied || skips.Total() != 0 {
+				t.Fatalf("next call: count=%d disposition=%d skips=%+v", count, check.Disposition(), skips)
+			}
+		})
+	}
+}
+
+// A registered key given in the slot of the other purpose is a key the
+// registry refuses: the claims holding evidence are counted, not refused.
+func TestOperationalExpiryKeyInTheWrongPurposeSlotIsCounted(t *testing.T) {
+	ctx := context.Background()
+	future := time.Now().Add(time.Hour)
+	for _, slot := range []string{"EnvelopeKeyAsBinding", "BindingKeyAsEnvelope"} {
+		t.Run(slot, func(t *testing.T) {
+			f, bases := expiryFailureSetup(t)
+			other := fixtureReplayKeys(t, 240)
+			var keys PrivateReplayKeys
+			var err error
+			switch slot {
+			case "EnvelopeKeyAsBinding":
+				if _, err := f.c.base.store.db.Exec("INSERT INTO reliable_submit_key_registry VALUES (?,?,?,1)", other.envelopeID, 2, other.envelopeFP[:]); err != nil {
+					t.Fatal(err)
+				}
+				keys, err = NewPrivateReplayKeys(other.envelopeID, other.envelope[:], f.keys.envelopeID, f.keys.envelope[:])
+			case "BindingKeyAsEnvelope":
+				if _, err := f.c.base.store.db.Exec("INSERT INTO reliable_submit_key_registry VALUES (?,?,?,1)", other.bindingID, 1, other.bindingFP[:]); err != nil {
+					t.Fatal(err)
+				}
+				keys, err = NewPrivateReplayKeys(f.keys.bindingID, f.keys.binding[:], other.bindingID, other.binding[:])
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			count, skips, check := f.c.ExpireOperational(ctx, future, 8, keys, f.expiryCheck())
+			if count != 1 || check.Disposition() != OperationalApplied || len(skips.Claims()) != 0 || skips.Unverifiable() != 2 ||
+				f.row(bases[2])["retention_state"] != int64(3) {
+				t.Fatalf("%s: count=%d disposition=%d reason=%d claims=%d unverifiable=%d", slot, count, check.Disposition(), check.Reason(), len(skips.Claims()), skips.Unverifiable())
+			}
+		})
+	}
+}
+
+// The first look reads the binding key, then
+// fails before the envelope key. The call refuses and changes nothing.
+func TestOperationalExpiryPartialRegistryReadRefuses(t *testing.T) {
+	ctx := context.Background()
+	future := time.Now().Add(time.Hour)
+	for _, at := range []int{1, 2} {
+		t.Run([]string{"", "FirstLook", "InAClaimCheck"}[at], func(t *testing.T) {
+			f, bases := expiryFailureSetup(t)
+			before := expiryFailureSnapshot(f, bases)
+			n := 0
+			f.c.base.store.a1ReadAfterFirstKey = func(*sql.Conn) error {
+				n++
+				if n == at {
+					return errors.New("injected failure after the first key")
+				}
+				return nil
+			}
+			count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
+			f.c.base.store.a1ReadAfterFirstKey = nil
+			if n < at || count != 0 || check.Disposition() != OperationalRefused || check.Reason() != OperationalUnavailable || skips.Total() != 0 {
+				t.Fatalf("partial read at %d: n=%d count=%d disposition=%d reason=%d skips=%+v", at, n, count, check.Disposition(), check.Reason(), skips)
+			}
+			expiryFailureUnchanged(t, f, bases, before)
+		})
+	}
+}
+
+// The binding key is usable, the envelope key revoked, and the first look
+// fails on its read. The second look reads the registry and refuses the keys,
+// so the evidence is counted (correct: the envelope key really is revoked).
+func TestOperationalExpiryFailedFirstLookOverAReallyRevokedKeyCounts(t *testing.T) {
+	ctx := context.Background()
+	future := time.Now().Add(time.Hour)
+	f, bases := expiryFailureSetup(t)
+	if err := f.c.base.store.transitionReplayKeyState(ctx, f.keys.envelopeID, replayKeyStateRevoked); err != nil {
+		t.Fatal(err)
+	}
+	reads := 0
+	f.c.base.store.a1ReadBeginAttempt = func(ctx context.Context, conn *sql.Conn) error {
+		reads++
+		if reads == 1 {
+			return errors.New("injected registry read failure")
+		}
+		return beginRead(ctx, conn)
+	}
+	count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
+	f.c.base.store.a1ReadBeginAttempt = nil
+	if count != 1 || check.Disposition() != OperationalApplied || skips.Unverifiable() != 2 || f.row(bases[2])["retention_state"] != int64(3) {
+		t.Fatalf("count=%d disposition=%d reason=%d skips=%+v", count, check.Disposition(), check.Reason(), skips)
+	}
+}
+
+// An accepted claim whose custody object is gone can never verify. It is
+// skipped, and the claims behind it still expire (the O1 rule: never stall).
+func TestOperationalExpiryMissingCustodyObjectIsSkippedNotAStall(t *testing.T) {
+	ctx := context.Background()
+	future := time.Now().Add(time.Hour)
+	f, bases := expiryFailureSetup(t, 0, 1, 2)
+	rec, err := f.c.base.store.loadClaim(ctx, loadClaimQuery{claim: bases[0].claim})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Unlinkat(f.c.base.parentFD, rec.replay.ref[11:], 0); err != nil {
+		t.Fatal(err)
+	}
+	rowid := f.row(bases[0])["claim_rowid"].(int64)
+	for call := 1; call <= 2; call++ {
+		count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
+		claims := skips.Claims()
+		want := map[int]int{1: 2, 2: 0}[call]
+		wantDisp := map[int]OperationalDisposition{1: OperationalApplied, 2: OperationalNoChange}[call]
+		if count != want || check.Disposition() != wantDisp || len(claims) != 1 || claims[0].Rowid() != rowid {
+			t.Fatalf("call %d: count=%d disposition=%d reason=%d claims=%+v", call, count, check.Disposition(), check.Reason(), claims)
+		}
+	}
+}
+
+// An accepted claim whose custody object was altered (one byte flipped,
+// same file) fails authentication. It is skipped, and the claims behind it
+// still expire.
+func TestOperationalExpiryAlteredCustodyObjectIsSkippedNotAStall(t *testing.T) {
+	ctx := context.Background()
+	future := time.Now().Add(time.Hour)
+	f, bases := expiryFailureSetup(t, 0, 1, 2)
+	rec, err := f.c.base.store.loadClaim(ctx, loadClaimQuery{claim: bases[0].claim})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd, err := unix.Openat(f.c.base.parentFD, rec.replay.ref[11:], unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := make([]byte, 1)
+	off := int64(rec.replay.size / 2)
+	if _, err := unix.Pread(fd, b, off); err != nil {
+		t.Fatal(err)
+	}
+	b[0] ^= 0x01
+	if _, err := unix.Pwrite(fd, b, off); err != nil {
+		t.Fatal(err)
+	}
+	_ = unix.Close(fd)
+	rowid := f.row(bases[0])["claim_rowid"].(int64)
+	count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
+	claims := skips.Claims()
+	if count != 2 || check.Disposition() != OperationalApplied || len(claims) != 1 || claims[0].Rowid() != rowid {
+		t.Fatalf("count=%d disposition=%d reason=%d claims=%+v", count, check.Disposition(), check.Reason(), claims)
 	}
 }
