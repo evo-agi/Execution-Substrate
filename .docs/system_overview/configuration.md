@@ -378,6 +378,11 @@ only while those keys are secret to the host.
 - verifier key IDs and public keys must match the active EGS and AGS signers
 - ES refuses at startup a verifier public key whose private seed is one byte repeated, the keys of the example configurations (see "Signing keys" above)
 - all dependency base URLs must be absolute `https://` URLs
+- each admission and each `GET /health` waits for EGS's trust model at most
+  `dependencies.execution_governance.timeout_seconds` or four fifths of
+  `http.write_timeout_seconds`, whichever is shorter, so the caller gets
+  ES's answer before the write timeout closes the connection
+  (`.docs/system_overview/contracts.md`, section 8)
 - `authorization.allowed_spiffe_path_prefixes` must contain the SPIFFE path prefixes allowed to call the ES execution and lifecycle APIs
 - ES validates each allowed SPIFFE path prefix as a relative path prefix with
   at least two non-empty segments, no leading or trailing slash, and no `.`,

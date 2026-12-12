@@ -1,9 +1,13 @@
 package app_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -66,6 +70,101 @@ func TestPrepareAppliesAnEGSRevocationWithoutAnESRestart(t *testing.T) {
 }
 
 const codeTrustModelUnavailable = "trust_model_unavailable"
+
+// An EGS that accepts the connection and never answers. ES gives the trust
+// read at most four fifths of its HTTP write timeout, so its refusal reaches
+// the caller before the write timeout closes the connection. The stack uses
+// the shipped values: write timeout 5 s, EGS timeout 5 s.
+func TestAHungEGSStillGivesTheCallerTheRefusal(t *testing.T) {
+	stack := startStack(t, stackOptions{EGSPort: reserveTCPPort(t)})
+	if stack.esConfig.HTTP.WriteTimeoutSeconds != 5 || stack.esConfig.Dependencies.ExecutionGovernance.TimeoutSeconds != 5 {
+		t.Fatalf("control: the stack no longer uses the shipped timeouts: write %d s, EGS %d s",
+			stack.esConfig.HTTP.WriteTimeoutSeconds, stack.esConfig.Dependencies.ExecutionGovernance.TimeoutSeconds)
+	}
+	assertPrepareSuccess(t, stack)
+	address := stack.egs.Addr()
+	stack.stopEGS(t)
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		t.Fatalf("listen at EGS's address: %v", err)
+	}
+	var mu sync.Mutex
+	var held []net.Conn
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			held = append(held, conn)
+			mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = listener.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, conn := range held {
+			_ = conn.Close()
+		}
+	})
+
+	client := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{TLSClientConfig: stack.fixture.clientTLSConfig(t, "operator/local", false)}}
+	type answer struct {
+		status int
+		body   []byte
+		err    error
+		took   time.Duration
+	}
+	ask := func(method, path string, body []byte) answer {
+		request, err := http.NewRequest(method, "https://"+stack.es.Addr()+path, bytes.NewReader(body))
+		if err != nil {
+			return answer{err: err}
+		}
+		if body != nil {
+			request.Header.Set("Content-Type", "application/json")
+		}
+		started := time.Now()
+		response, err := client.Do(request)
+		if err != nil {
+			return answer{err: err, took: time.Since(started)}
+		}
+		defer response.Body.Close()
+		read, err := io.ReadAll(response.Body)
+		return answer{status: response.StatusCode, body: read, err: err, took: time.Since(started)}
+	}
+	prepareBody := buildPrepareRequestBody(t, stack)
+	prepared, health := make(chan answer, 1), make(chan answer, 1)
+	go func() { prepared <- ask(http.MethodPost, "/v1/executions:prepare", prepareBody) }()
+	go func() { health <- ask(http.MethodGet, "/health", nil) }()
+
+	p := <-prepared
+	var refusal struct {
+		Code string `json:"code"`
+	}
+	if p.err != nil || p.status != http.StatusServiceUnavailable || json.Unmarshal(p.body, &refusal) != nil || refusal.Code != codeTrustModelUnavailable {
+		t.Fatalf("prepare while EGS hangs: after %v status %d body %s err %v; want 503 %s", p.took, p.status, p.body, p.err, codeTrustModelUnavailable)
+	}
+	h := <-health
+	var readiness struct {
+		Ready                bool `json:"ready"`
+		AdditionalProperties struct {
+			Readiness struct {
+				TrustModel string `json:"trust_model"`
+			} `json:"readiness"`
+		} `json:"additional_properties"`
+	}
+	if h.err != nil || h.status != http.StatusOK || json.Unmarshal(h.body, &readiness) != nil ||
+		readiness.Ready || readiness.AdditionalProperties.Readiness.TrustModel != "missing" {
+		t.Fatalf("health while EGS hangs: after %v status %d body %s err %v; want 200, not ready, trust_model missing", h.took, h.status, h.body, h.err)
+	}
+	for name, took := range map[string]time.Duration{"prepare": p.took, "health": h.took} {
+		if took < 3*time.Second || took >= 5*time.Second {
+			t.Fatalf("%s while EGS hangs answered after %v; want the trust read's 4 s limit, inside the 5 s write timeout", name, took)
+		}
+	}
+}
 
 // stopEGS shuts the stack's EGS down.
 func (s *testStack) stopEGS(t *testing.T) {

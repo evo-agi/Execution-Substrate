@@ -1056,7 +1056,8 @@ func TestPrivateReplayProgressHasNoEffectPaths(t *testing.T) {
 	// EGS stays the synthetic trust authority of the test Service: ordinary
 	// resolution reads the trust model at each admission
 	// (.docs/system_overview/contracts.md, "v2 trust model rules"). That is a
-	// read, not an effect.
+	// read, not an effect, and the synthetic EGS fails the test on any request
+	// other than GET /v2/trust-model.
 	beforeStagingChildRegistrationStatForTest = func(string, int, bool) { stagingCalls.Add(1) }
 	beforeStagingHandoffValidationForTest = func(*stagingCustody) { stagingCalls.Add(1) }
 	defer func() {

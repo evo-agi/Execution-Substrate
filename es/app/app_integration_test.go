@@ -503,8 +503,10 @@ type testStack struct {
 	egsRunning bool
 	esRunning  bool
 
-	// egsConfig is the configuration EGS last started with.
+	// egsConfig is the configuration EGS last started with, and esConfig
+	// the one ES started with.
 	egsConfig egsconfig.Config
+	esConfig  esconfig.Config
 
 	artifactDigest          string
 	intentDigest            string
@@ -544,7 +546,7 @@ func startStack(t *testing.T, opts stackOptions) *testStack {
 	if opts.ESErrorLog != nil {
 		esapp.SetHTTPErrorLog(service, opts.ESErrorLog)
 	}
-	stack.es = service
+	stack.es, stack.esConfig = service, cfg
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

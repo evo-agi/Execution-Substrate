@@ -111,7 +111,7 @@ const revocationRunbookPath = "../../.runbooks/system/Governed Execution ES Revo
 // the same change.
 const (
 	runbookUpperCaseNoteWhenEGSAccepts = "- EGS accepts upper-case hex in a digest, but ES compares the exact text, so an upper-case entry would pass EGS and never match an artifact. Step 2 accepts lower-case only."
-	runbookUpperCaseNoteWhenEGSRefuses = "- EGS refuses upper-case hex in a digest, as step 2 does, and so does ES when it fetches EGS's list: ES compares the exact text, so an upper-case entry could never match an artifact. An older EGS still accepts one, and the box's ES upgrade replaces ES but not EGS, so on the box `egs.service` can be `active` after step 3 while ES refuses every request, with `validate trust model v2:` and the entry in its journal (see the failure table)."
+	runbookUpperCaseNoteWhenEGSRefuses = "- EGS refuses upper-case hex in a digest, as step 2 does, and so does ES when it fetches EGS's list: ES compares the exact text, so an upper-case entry could never match an artifact. EGS refuses one when it starts, so after step 3 `egs.service` is not `active` (failure table) and ES never receives one. An EGS old enough to accept one has no v2 trust model either, and this ES does not start beside it: its journal shows `start app: fetch trust model v2: unexpected status 404`. Upgrade EGS before ES."
 )
 
 var runbookUpperCaseLinesEitherWay = []string{

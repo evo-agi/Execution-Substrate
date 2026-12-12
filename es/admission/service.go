@@ -651,6 +651,8 @@ func (s *Service) Initialize(ctx context.Context) error {
 		s.mu.Unlock()
 		return fmt.Errorf("private operational authority was commissioned during trust load")
 	}
+	// On the fresh Service that Initialize expects, no verified answer is
+	// refused here: every sequence EGS signs is at least 1.
 	if err := s.acceptTrustModel(served, sequence); err != nil {
 		s.mu.Unlock()
 		return err
@@ -714,8 +716,16 @@ func (s *Service) fetchVerifiedNoncedTrustModel(ctx context.Context) (egscontrac
 // change of the lists EGS serves applies to the next admission, without an ES
 // restart. It refuses when EGS cannot be asked or its answer does not verify,
 // and when acceptTrustModel refuses the answer. It holds no lock while it asks
-// EGS.
+// EGS. It gives EGS at most four fifths of ES's HTTP write timeout, besides
+// the EGS client's own timeout, so that a caller still receives the refusal
+// before the write timeout closes its connection when EGS does not answer. A
+// write timeout of zero sets no limit, as in net/http.
 func (s *Service) currentTrustModel(ctx context.Context) (egscontract.RuntimeTrustPolicy, error) {
+	if write := s.cfg.WriteTimeout(); write > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, write-write/5)
+		defer cancel()
+	}
 	served, sequence, err := s.fetchVerifiedNoncedTrustModel(ctx)
 	if err != nil {
 		return egscontract.RuntimeTrustPolicy{}, err

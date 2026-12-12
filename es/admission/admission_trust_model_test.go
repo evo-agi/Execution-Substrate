@@ -2,11 +2,16 @@ package admission
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	egscontract "execution-substrate/egs/contract"
 )
@@ -391,5 +396,109 @@ func TestAcceptTrustModelRefusesListsItCannotEncode(t *testing.T) {
 				t.Fatal("a refused answer changed what the Service holds")
 			}
 		})
+	}
+}
+
+// A caller that goes away ends the trust read: an admission, a health check
+// and a startup whose context ends while EGS hangs return at once, without
+// waiting for the EGS client's timeout.
+func TestATrustReadEndsWhenItsCallerGoesAway(t *testing.T) {
+	for name, call := range map[string]func(*admissionTrustFixture, context.Context) error{
+		"prepare": func(f *admissionTrustFixture, ctx context.Context) error {
+			_, err := f.service.Prepare(ctx, f.artifact.prepareRequest())
+			if err == nil || err.Status != http.StatusServiceUnavailable || err.Code != "trust_model_unavailable" {
+				return fmt.Errorf("prepare: %+v", err)
+			}
+			return nil
+		},
+		"health": func(f *admissionTrustFixture, ctx context.Context) error {
+			if f.service.Health(ctx).TrustModelLoaded {
+				return errors.New("health reports a trust model while EGS hangs")
+			}
+			return nil
+		},
+		"startup": func(f *admissionTrustFixture, ctx context.Context) error {
+			f.service.trustModel, f.service.trustSequence = nil, 0
+			if err := f.service.Initialize(ctx); err == nil {
+				return errors.New("startup succeeded while EGS hangs")
+			}
+			return nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newAdmissionTrustFixture(t)
+			_ = captureLog(t)
+			// A real HTTP EGS that answers nothing until the test ends: the
+			// synthetic EGS answers in the caller's goroutine, where no
+			// context can end its wait.
+			release := make(chan struct{})
+			hung := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+			}))
+			t.Cleanup(hung.Close)
+			t.Cleanup(func() { close(release) })
+			base, err := url.Parse(hung.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.service.egsClient = &dependencyClient{baseURL: base, client: &http.Client{Timeout: 5 * time.Second}}
+			// A write timeout as ES runs with, longer than the EGS timeout, so
+			// only the caller can end the read early.
+			f.service.cfg.HTTP.WriteTimeoutSeconds = 30
+			ctx, cancel := context.WithTimeout(testCallerContext(), 100*time.Millisecond)
+			defer cancel()
+			started := time.Now()
+			if err := call(f, ctx); err != nil {
+				t.Fatal(err)
+			}
+			if took := time.Since(started); took > 2*time.Second {
+				t.Fatalf("returned %v after its caller went away; the trust read did not end with the caller", took)
+			}
+		})
+	}
+}
+
+// A revocation of a mount's artifact that EGS starts serving applies to the
+// next Submit, as a revocation of the main artifact does: the mounts are
+// checked under the lists of the admission's own trust read. (From check 01
+// of this change.) The mount here is signed by the main artifact's key, so a
+// signer revocation refuses the main artifact first and has no row of its own.
+func TestARevocationOfAMountArtifactAppliesAtTheNextSubmit(t *testing.T) {
+	fixture, signed := signedStaticScriptFixture(t)
+	fixture = fixture.withMountTargets(t, "/execution/mounts/config")
+	archive := mustRuntimeMountArchiveBytes(t, runtimeMountArchiveEntry{name: "config.txt", body: []byte("mount"), typeflag: '0', mode: 0o644})
+	mount := fixture.withPayload(t, archive)
+	if mount.discovery.Artifact.ArtifactDigest == fixture.discovery.Artifact.ArtifactDigest {
+		t.Fatal("control: the mount must be another artifact")
+	}
+	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
+	egs := attachOperationalTrustAuthority(t, service, fixture.trustModel)
+	service.admissionPolicyEvaluator = payloadBlindAdmissionPolicy{}
+	service.arsClient = newResolvedPlanDependencyClient(t, newSignedPayloadHandler(t, fixture, signed).withMount(mount, archive))
+	nomad := &nomadRegistrationLog{}
+	service.nomadClient = newCountingNomadClient(t, nomad)
+	request := fixture.prepareRequest()
+	request.Mode = ExecutionModeAsync
+	request.Invocation.Mounts = []RuntimeMount{{
+		Source:     MountSource{ArtifactDigest: mount.discovery.Artifact.ArtifactDigest},
+		TargetPath: "/execution/mounts/config",
+		ReadOnly:   true,
+	}}
+	result, err := service.Submit(testCallerContext(), request)
+	if err != nil || !result.Submitted || nomad.count() != 1 {
+		t.Fatalf("control: submit with the mount: result=%+v err=%+v nomad=%d", result, err, nomad.count())
+	}
+	assertFileContent(t, stagingRoot+"/"+result.RunID+"/"+executionMountsStageDirName+"/00/contents/config.txt", "mount")
+
+	revoked := snapshotRuntimeTrustModel(fixture.trustModel)
+	revoked.ArtifactPolicy.RevokedArtifacts = []string{mount.discovery.Artifact.ArtifactDigest}
+	egs.serve(revoked)
+	result, err = service.Submit(testCallerContext(), request)
+	assertAdmissionError(t, err, http.StatusConflict, codeMountArtifactInvalid)
+	if err.Message != "artifact is revoked by the TrustModel" || result.Submitted || result.RunID != "" || nomad.count() != 1 {
+		t.Fatalf("submit after EGS revoked the mount's artifact: result=%+v err=%+v nomad=%d", result, err, nomad.count())
 	}
 }
