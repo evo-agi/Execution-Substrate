@@ -41,3 +41,7 @@ type ConflictError struct {
 func (e ConflictError) Error() string {
 	return fmt.Sprintf("artifact %s already registered with different digests", e.ArtifactDigest)
 }
+
+// Merge queue probe, commit 1 of 2: a comment only. This throwaway pull
+// request is never merged; it exists to see what the merge queue does when
+// a queued pull request gets a new commit.
