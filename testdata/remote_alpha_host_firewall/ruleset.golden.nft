@@ -6,12 +6,12 @@
 #
 # Settings:
 #   ssh_port = 22
-#   ssh_sources = 192.168.1.0/24 fe80::/10
+#   ssh_sources = 10.0.0.0/24 fe80::/10
 #   service_ports = 8444 8445
-#   service_callers = 192.168.1.23/32
+#   service_callers = 10.0.0.30/32
 #   vault = 172.17.0.1 tcp/8200
 #   container_interfaces = docker0 br-* nomad
-#   container_dns_servers = 192.168.1.1 (from REMOTE_ALPHA_HOST_FIREWALL_CONTAINER_DNS_SERVERS)
+#   container_dns_servers = 10.0.0.1 (from REMOTE_ALPHA_HOST_FIREWALL_CONTAINER_DNS_SERVERS)
 
 # Replace both tables in one transaction. The empty declarations make the
 # deletes succeed when a table does not exist yet. Nothing outside these
@@ -67,9 +67,9 @@ table inet es_host_firewall {
 		icmpv6 type echo-request limit rate 10/second accept
 		udp sport 67 udp dport 68 accept
 		ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept
-		ip saddr { 192.168.1.0/24 } tcp dport 22 accept
+		ip saddr { 10.0.0.0/24 } tcp dport 22 accept
 		ip6 saddr { fe80::/10 } tcp dport 22 accept
-		ip saddr { 192.168.1.23/32 } tcp dport { 8444, 8445 } accept
+		ip saddr { 10.0.0.30/32 } tcp dport { 8444, 8445 } accept
 		limit rate 6/minute log prefix "es-host-firewall lan drop: "
 		counter name "lan_to_host" drop
 	}
@@ -88,8 +88,8 @@ table inet es_host_firewall {
 	# Containers reach the internet, the listed resolvers on port 53, and
 	# nothing private: not the home LAN, not other containers.
 	chain container_egress {
-		ip daddr { 192.168.1.1 } udp dport 53 accept
-		ip daddr { 192.168.1.1 } tcp dport 53 accept
+		ip daddr { 10.0.0.1 } udp dport 53 accept
+		ip daddr { 10.0.0.1 } tcp dport 53 accept
 		ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4 } counter name "container_to_private" drop
 		ip6 daddr { ::1/128, ::ffff:0:0/96, fc00::/7, fe80::/10, ff00::/8 } counter name "container_to_private" drop
 	}

@@ -6576,10 +6576,58 @@ The required operator flow for this binary-deployment surface is:
    `sudo_unavailable` from `wrapper_tooling_error`, record whether staging
    occurred, whether the check-only helper ran, and whether transient staging
    was removed.
+   `systemctl restart` returns before ES listens, so after the restart apply
+   probes `/health` once a second until ES answers it as ready: HTTP 200
+   with `"status": "healthy"` and `"ready": true`, the rule ES applies to a
+   dependency's `/health` itself. A 200 alone is not enough, since ES
+   answers `/health` with 200 also while it is not ready. No try starts
+   more than 60 seconds after the first, and each has a 10-second limit, so
+   the wait ends within 60 seconds plus one try. Only once ES is ready does
+   apply probe the contract, once. Apply reads the unit's posture last,
+   whether or not ES got ready. The summary's
+   `post_apply_validation.health` records the tries, the seconds waited and
+   the limit. When ES is not ready in time, `health` is a blocker that gives
+   ES's last answer, `contract` is a blocker that says the probe was
+   skipped, and apply exits 1. When `healthcheck.env` or the address in
+   `es.json` no longer lets apply probe the restarted ES, both are blockers
+   too, never a pass that was not observed. Either way the installed
+   binaries stay in place, and the summary holds the backup path and
+   rollback notes. `scripts/remote_alpha_deploy_es_binaries_test.go` holds
+   the wait, the tool's own 60-second limit, each kind of answer ES's rule
+   refuses, the order of the calls, the blockers, and the refusal of a
+   test's wait over 60 seconds before anything is installed.
+   Root writes the apply summary as mode `0644`, whatever its umask, to
+   `es-binary-deployment-summary.json` in the run's artifact folder,
+   `/tmp/execution-substrate-es-binary-deployment-artifacts-<run-id>/`,
+   which the SSH user makes `0700`, so the SSH user can read it, unless
+   `--remote-summary-path` names another file; the wrapper then fetches it
+   to `es-binary-deployment-apply-summary.json`. Root refuses to write the
+   summary through a symbolic link, and then names the backup path in its
+   error instead. A hard link at that path is not refused: root writes the
+   summary into the file it links to and makes that file mode `0644`. The
+   summary's folder must first pass `remote_alpha_prepare_output_dir`, so
+   only root and the user who ran sudo can make such a link, and that user
+   already chooses what root runs. The host-local default,
+   `/var/tmp/execution-substrate-remote-alpha/es-binary-deployment-summary.json`,
+   is only the summary path of the helper run on the host itself: the SSH
+   user cannot fetch it where that folder is `0750` and the user is not in
+   its group, as on the Remote Alpha box.
 5. Remove transient staging after collection unless
    `--keep-staging-on-failure` is requested. Deferred cleanup must remove the
    user-owned remote upload root, the user-owned remote artifact root, and any
-   root-owned helper staging root that was created for the run.
+   root-owned helper staging root that was created for the run. The one
+   exception is an apply summary in the artifact root that could not be
+   fetched. The wrapper then asks the host, as the SSH user, whether the
+   summary is there. If it is, or the host cannot tell, the cleanup keeps
+   the artifact root, which may hold the summary's only copy, and the
+   wrapper names the summary's path; if the host shows that apply wrote no
+   summary, the wrapper says so and the cleanup removes the artifact root
+   as always. Either way the wrapper fails as `wrapper_tooling_error`, and
+   when it keeps the artifact root the staging record says transient
+   staging was not removed. A kept summary is in `/tmp`, so copy it before
+   the host restarts. `scripts/remote_alpha_stage_es_binaries_test.go`
+   holds the summary paths, the fetch, the host's three answers and the
+   kept artifact root, with and without `--interactive-sudo`.
 6. Do not widen this helper flow into service-user changes, config/TLS
    rewrites, staging/results ownership changes, Nomad task-user changes,
    helper or selector redesign, Vault handoff redesign, or governed proof.
@@ -7138,7 +7186,19 @@ Required behavior for this helper:
   command-line argument
 - verify the post-unseal state reports `sealed=false`
 - optionally run the repo-supported workload-auth checker after unseal when
-  the operator requests `--post-unseal-check`
+  the operator requests `--post-unseal-check`. The checker is the one named by
+  `--workload-auth-checker`, else `scripts/remote_alpha_vault_workload_auth_check.sh`
+  in the checkout that holds the helper; it is never searched for. The helper
+  resolves that path once per run, before changing anything, to an absolute
+  path with no `..`, `.` or symbolic link, and hands `sudo` exactly that
+  path, so a link that moves during the reset does not change what runs. It
+  runs it with `sudo` only when nobody but root and the operator can change
+  the scripts folder that holds it (every folder from `/` down belongs to
+  root or the operator and is writable by neither its group nor others unless
+  it has the sticky bit; everything in it belongs to root or the operator, is
+  a folder or a regular file, and is writable by neither its group nor
+  others; no symbolic link), and it checks that before changing anything and
+  again right before running it
 - print the Mac-side Infrastructure Manager live-refresh command after
   completion
 
@@ -7164,7 +7224,7 @@ Manager evidence from the Mac side before treating runtime-identity readiness
 as current:
 
 ```bash
-cd "/Users/ds/Repositories/Infrastructure Manager"
+cd "$HOME/Repositories/Infrastructure Manager"
 PYTHONPATH=src python3 -m infra_manager.cli remote-alpha-live-refresh \
   --profile-dir ".out/remote-alpha-m75q" \
   --ssh-alias host_to_remote_linux_m75q
@@ -7849,7 +7909,8 @@ Rules (`execution-substrate.remote-alpha.host-firewall.v1`, golden file
   nomad`): only `VAULT_ADDRESS:VAULT_PORT` (default `172.17.0.1:8200`)
 - from the LAN: needed ICMP and ICMPv6, DHCP replies, SSH from
   `SSH_SOURCES` on `SSH_PORT`, and `SERVICE_PORTS` (default `8444 8445`, AGS
-  and ES) from `SERVICE_CALLERS`; everything else is counted, rate-limited
+  and ES) from `SERVICE_CALLERS` (neither source list has a default: the
+  host's settings file names both); everything else is counted, rate-limited
   logged and dropped. IPv6 is filtered the same way, so the box's public and
   unique-local IPv6 addresses take only what an IPv6 source entry allows
 - forward: containers reach the listed resolvers on port 53 and the
@@ -7874,7 +7935,7 @@ Rules (`execution-substrate.remote-alpha.host-firewall.v1`, golden file
   docker0` for the default bridge), and the box's own connection to the
   bridge address leaves through `lo`; the kernel then picks the first
   interface's global address, which on the box is the LAN address. Without
-  the chain Vault sees the box as `192.168.1.156`, and the workload role's
+  the chain Vault sees the box as its LAN address, and the workload role's
   `token_bound_cidrs` (`172.17.0.0/16`, P0q-R1) refuses the box's own
   workload-auth check with a plain 403. The identity snat binds the
   connection first, so Docker's rule is not consulted for it; an `accept`
@@ -7894,8 +7955,14 @@ Settings:
   run as root) a file not owned by root or writable by group or others
 - a non-empty environment variable `REMOTE_ALPHA_HOST_FIREWALL_<NAME>` wins
   over the file; the file wins over the built-in defaults
-- `SERVICE_CALLERS` has no default. Adding a device that may call ES and AGS
-  is one address added there, then `--plan`, `--apply` and `--confirm`
+- `SSH_SOURCES` and `SERVICE_CALLERS` have no default: every LAN has its own
+  range, so the host's settings file names both, and with either unset
+  `--plan` and `--apply` refuse before any change. Adding a device that may
+  call ES and AGS is one address added to `SERVICE_CALLERS`, then `--plan`,
+  `--apply` and `--confirm`
+- `PROBE_LAN_ADDRESS` defaults to `auto`: `--probe` aims at the source address
+  of the box's default IPv4 route (on Wi-Fi or cable alike) and refuses
+  before starting a container when there is no default route
 - `SSH_PASSWORD_SOURCES` (default empty: keys only) must lie inside
   `SSH_SOURCES`
 - `CONTAINER_DNS_SERVERS=auto` picks the resolvers the way Docker does for
@@ -7960,9 +8027,11 @@ Modes:
   and the counters. Exit 0 only when both tables are loaded, the installed
   ruleset is not empty and is unchanged, and both host checks pass
 - `--probe`: two short-lived containers from `PROBE_IMAGE` (never pulled);
-  Vault, DNS and the internet must work, and the box's LAN services, the LAN
-  gateway and the other container must not; Vault must see the box's own
-  connections from `VAULT_ADDRESS`; the drop counters must move
+  Vault, DNS and the internet must work, and the box's LAN services (at
+  `PROBE_LAN_ADDRESS`, default `auto`: the source address of the default
+  IPv4 route, so Wi-Fi or cable alike), the LAN gateway and the other
+  container must not; Vault must see the box's own connections from
+  `VAULT_ADDRESS`; the drop counters must move
 - `--rollback`: removes both tables, the unit, the installed files, the
   records of an earlier `--apply` under `/var/lib/es-host-firewall` and the
   drop-in (only when it carries the script's marker) and reloads sshd; the
