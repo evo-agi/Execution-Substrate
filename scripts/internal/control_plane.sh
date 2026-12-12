@@ -196,7 +196,9 @@ control_plane_operator_user() {
 # in it, that group or others can write is refused, as ARS refuses it, and so
 # is a runtime directory that another account than ARS's identity or root
 # owns, or a record that another account owns: another account could then
-# clear a failed sync that ARS recorded there.
+# clear a failed sync that ARS recorded there. So is a runtime directory that
+# is a symbolic link, whoever owns it: Docker resolves the link only when it
+# starts a container, so its owner could point it elsewhere after this check.
 #
 # In the container, as ARS's identity, it then:
 #   1. changes into every directory on the way to the storage root and to the
@@ -337,18 +339,23 @@ if stat.S_ISLNK(index_info.st_mode):
     refuse(f"storage.index_file must be a regular file, not a symbolic link, because ARS replaces it with a regular file at its first write: {index}")
 if not stat.S_ISREG(index_info.st_mode):
     refuse(f"storage.index_file must be an existing regular file: {index}")
+# The runtime directory is judged by its own entry, not through a link: the
+# account that owns a link can point it elsewhere after this check, and
+# Docker resolves the link only when it starts ARS's container.
 try:
-    runtime_info = os.stat(runtime)
+    runtime_info = os.lstat(runtime)
 except FileNotFoundError:
     try:
         runtime.mkdir(mode=0o700, parents=True)
-        runtime_info = os.stat(runtime)
+        runtime_info = os.lstat(runtime)
     except OSError as error:
         refuse(f"cannot create storage.runtime_dir as you: {runtime} ({error.strerror})")
 except NotADirectoryError:
     refuse(f"storage.runtime_dir is not a directory: {runtime}")
 except OSError as error:
     refuse(f"cannot reach storage.runtime_dir as you: {runtime} ({error.strerror}); you need search permission on every directory above it")
+if stat.S_ISLNK(runtime_info.st_mode):
+    refuse(f"storage.runtime_dir must be a directory, not a symbolic link, because whoever owns the link can point it elsewhere before ARS starts: {runtime}; write the path of a directory that ARS's identity owns")
 if not stat.S_ISDIR(runtime_info.st_mode):
     refuse(f"storage.runtime_dir is not a directory: {runtime}")
 # ARS refuses a runtime directory or runtime record that group or others can
@@ -532,7 +539,7 @@ umask 077
 true 2>/dev/null 4<> "$runtime/ars-sync-state" || refuse runtime "$runtime/ars-sync-state" "ARS cannot open its runtime record for reading and writing"
 # A default ACL on the directory overrides the umask; ARS's own 0600 create
 # leaves the ACL mask empty, and so does this chmod of the record just made.
-[ -z "$created" ] || chmod 600 "$runtime/ars-sync-state" 2>/dev/null || refuse runtime "$runtime/ars-sync-state" "ARS cannot set the mode of its runtime record"
+[ -z "$created" ] || chmod 600 "$runtime/ars-sync-state" 2>/dev/null || refuse "runtime mode" "$runtime/ars-sync-state" "ARS cannot set the mode of its runtime record"
 current_tmp=$(mktemp -p "$dir" .artifact-index-check.XXXXXX 2>/dev/null) || {
   current_tmp=
   refuse "index directory" "$dir" "ARS cannot create files in this directory"
@@ -614,6 +621,13 @@ if result.returncode == 42 and record.startswith("REFUSE\t"):
             refuse(message, path, fix=index)
         if kind == "runtime":
             refuse(message, path, fix=runtime)
+        if kind == "runtime mode":
+            # ARS's identity created the record a moment ago and owns it, so
+            # no chown can help.
+            refuse(
+                message, path + ". ARS's identity created it a moment ago and owns it, so ownership is not the"
+                " cause; use a runtime directory where the owner of a file may set its mode"
+            )
         if kind == "remove":
             # It created the file a moment ago, so ownership and modes are not
             # the cause.

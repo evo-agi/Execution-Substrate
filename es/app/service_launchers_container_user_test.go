@@ -88,6 +88,10 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 		// with passwordless sudo; needsSupplementaryGroup and needsSetfacl
 		// mark the other fixture requirements.
 		needsSudo, needsSupplementaryGroup, needsSetfacl bool
+		// checkRefusesChmod runs the storage check's container under a
+		// seccomp profile that refuses every chmod, as a file system that
+		// refuses a chmod by the file's owner would.
+		checkRefusesChmod bool
 		// refusalTail, when set, is more text the refusal must contain.
 		refusalTail string
 		// after, when set, runs after the launcher with the index as it was
@@ -385,6 +389,29 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			runtimeSetting: func(runtime string) string { return filepath.Join(filepath.Dir(runtime), "read-only", "ars-runtime") },
 		},
 		{
+			// The host step judges the runtime directory's own entry: an
+			// account that owns a link at that name can point it at its own
+			// directory after the check, and Docker resolves the link only
+			// when it starts ARS (check 05, K1).
+			name: "runtime directory that is a symbolic link refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal: "ARS storage check failed: storage.runtime_dir must be a directory, not a symbolic link, because whoever owns the link can point it elsewhere before ARS starts: ",
+			arrange: func(t *testing.T, storage, index string) {
+				if err := os.Symlink(testRuntimeDir(index), testRuntimeDir(index)+"-link"); err != nil {
+					t.Fatal(err)
+				}
+			},
+			runtimeSetting: func(runtime string) string { return runtime + "-link" },
+			refusalTailFor: func(storage, index string) string {
+				return testRuntimeDir(index) + "-link; write the path of a directory that ARS's identity owns"
+			},
+			after: func(t *testing.T, storage, index string, before testIndexSnapshot) {
+				requireTestIndexUntouched(t, storage, index, before)
+				if _, err := os.Lstat(filepath.Join(testRuntimeDir(index), "ars-sync-state")); !os.IsNotExist(err) {
+					t.Fatalf("the refused check created a runtime record through the link (err=%v)", err)
+				}
+			},
+		},
+		{
 			name: "runtime directory that is a file refused", idMode: "real", wantEvents: hostRefusalEvents,
 			refusal: "ARS storage check failed: storage.runtime_dir is not a directory: ",
 			arrange: func(t *testing.T, storage, index string) {
@@ -635,6 +662,22 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 					t.Fatalf("runtime record = %v (err=%v), want the identity's 0600 record the fixture made", info, err)
 				}
 			},
+		},
+		{
+			// A failed chmod of the record the check just created is refused,
+			// not ignored: under a default ACL the record would keep mode 0660
+			// (check 05, mutant C5).
+			name: "runtime record the check creates but cannot chmod refused", idMode: "real", wantEvents: checkRefusalEvents, needsSetfacl: true, checkRefusesChmod: true,
+			refusal: "ARS storage check failed: ARS cannot set the mode of its runtime record as " + callerUser + ": ",
+			arrange: func(t *testing.T, storage, index string) {
+				if output, err := exec.Command("setfacl", "-d", "-m", "u:4242:rwx", testRuntimeDir(index)).CombinedOutput(); err != nil {
+					t.Fatalf("setfacl: %v: %s", err, output)
+				}
+			},
+			refusalTailFor: func(storage, index string) string {
+				return filepath.Join(testRuntimeDir(index), "ars-sync-state") + ". ARS's identity created it a moment ago and owns it, so ownership is not the cause; use a runtime directory where the owner of a file may set its mode"
+			},
+			after: requireTestIndexUntouched,
 		},
 		{
 			name: "runtime record the check creates under a default ACL has mode 0600", idMode: "real", wantUser: callerUser, wantEvents: launchEvents, needsSetfacl: true,
@@ -1274,6 +1317,10 @@ case "$1 $2" in
     for arg in "$@"; do
       if [ "$arg" = ars-storage-probe ]; then
         printf '%s\0' "$@" > "$LAUNCHER_CHECK_ARGS"
+        if [ -n "${LAUNCHER_CHECK_SECCOMP:-}" ]; then
+          shift
+          exec "$LAUNCHER_REAL_DOCKER" run --security-opt "seccomp=$LAUNCHER_CHECK_SECCOMP" "$@"
+        fi
         exec "$LAUNCHER_REAL_DOCKER" "$@"
       fi
     done
@@ -1296,6 +1343,14 @@ exit 97
 					docker.run(t, "create", "--name", name, testStorageCheckImage, "true")
 					t.Cleanup(func() { _ = exec.Command(docker.path, "rm", "-f", name).Run() })
 				}
+				checkSeccomp := ""
+				if test.checkRefusesChmod {
+					checkSeccomp = filepath.Join(t.TempDir(), "refuse-chmod.json")
+					profile := `{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["chmod","fchmod","fchmodat","fchmodat2"],"action":"SCMP_ACT_ERRNO","errnoRet":1}]}`
+					if err := os.WriteFile(checkSeccomp, []byte(profile), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
 				configVar := strings.ToUpper(service.name) + "_CONFIG"
 				command := exec.Command("/bin/bash", filepath.Join(repo, "scripts", service.script))
 				command.Dir = workspace
@@ -1305,6 +1360,7 @@ exit 97
 					"LAUNCHER_REAL_ID=" + realID, "LAUNCHER_ID_MODE=" + test.idMode,
 					"LAUNCHER_FAKE_UID=" + test.fakeUID, "LAUNCHER_FAKE_GID=" + test.fakeGID,
 					"LAUNCHER_REAL_DOCKER=" + docker.path,
+					"LAUNCHER_CHECK_SECCOMP=" + checkSeccomp,
 					configVar + "=" + config,
 					"BRINGUP_DIR=" + bringupDir,
 					"CONTROL_PLANE_IMAGE=" + testStorageCheckImage,
