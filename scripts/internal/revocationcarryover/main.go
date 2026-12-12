@@ -38,7 +38,8 @@
 // blobs stay in ARS's blob store), so a record retired by a key rotation is
 // found and checked with the key that signed it. It reads only
 // runtime_trust from egs.json, and only verification.provenance and
-// dependencies.execution_governance from es.json, and prints no other field.
+// dependencies.execution_governance from es.json, decoded and checked by ES's
+// own config package (es/config), and prints no other field.
 //
 // Usage: revocationcarryover [-rollback] [-egs-config path] [-ars-config path]
 // [-es-config path] [-signing-key-backups dir] [-allow-lapse digest]...
@@ -59,7 +60,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -79,6 +79,7 @@ import (
 	arsindex "execution-substrate/ars/index"
 	arsstore "execution-substrate/ars/store"
 	egscontract "execution-substrate/egs/contract"
+	esconfig "execution-substrate/es/config"
 	"execution-substrate/internal/contracts/evidence"
 )
 
@@ -264,11 +265,7 @@ func carryOver(egsPath, arsPath, esPath, backupsDir string, lapses []string, rol
 	if err != nil {
 		return report{}, fmt.Errorf("%s: %w", arsPath, err)
 	}
-	currentKey, err := loadProvenanceKey(esPath)
-	if err != nil {
-		return report{}, err
-	}
-	egs, err := loadEGSDependency(esPath)
+	currentKey, egs, err := loadHostESConfig(esPath)
 	if err != nil {
 		return report{}, err
 	}
@@ -370,7 +367,7 @@ func carryOver(egsPath, arsPath, esPath, backupsDir string, lapses []string, rol
 // the list read came from an EGS that ES may never have asked. EGS's
 // signature over the list is not checked here: the ES that started after EGS
 // checked it, or it would not be active.
-func checkInEffect(out *report, revoked []string, egs egsDependency) error {
+func checkInEffect(out *report, revoked []string, egs esconfig.DependencyConfig) error {
 	egsState, err := unitState(egsUnit)
 	if err != nil {
 		return err
@@ -394,7 +391,7 @@ func checkInEffect(out *report, revoked []string, egs egsDependency) error {
 	if esState.activeState == "active" && esState.started <= egsState.started {
 		out.notInEffect = append(out.notInEffect, fmt.Sprintf("%s started before %s, so ES may hold an older list than EGS serves", esUnit, egsUnit))
 	}
-	served, err := egs.servedRevocations()
+	served, err := servedRevocations(egs)
 	if err != nil {
 		return err
 	}
@@ -468,53 +465,64 @@ func unitState(unit string) (unitStart, error) {
 	return unitStart{activeState: activeState, started: started}, nil
 }
 
-// egsDependency is dependencies.execution_governance of es.json: how ES
-// reaches EGS.
-type egsDependency struct {
-	BaseURL        string `json:"base_url"`
-	ServerName     string `json:"server_name"`
-	ClientCertFile string `json:"client_cert_file"`
-	ClientKeyFile  string `json:"client_key_file"`
-	RootCAFile     string `json:"root_ca_file"`
-	TimeoutSeconds int    `json:"timeout_seconds"`
-}
+// The two parts of es.json the command reads, by their keys from the top.
+// es/config's DecodePart decodes each into the type ES's Config gives it, with
+// the key rules ES's config loader applies to it (every key on the way to the
+// part and inside it spelled exactly as ES spells it and given once, and no
+// field inside it that the type does not have), and each is then checked with
+// its own type's Validate, the check ES makes when it starts. So a part that
+// today's ES refuses at start is refused here too. Only these parts are read,
+// not the whole file with config.Load: a signing key backup holds the es.json
+// of an earlier ES, and in the runs before the ES upgrade and after an ES
+// rollback the host's es.json is the file of an ES other than the one this
+// command is built from. config.Load can refuse such a file for a key outside
+// the two parts that another ES requires or no longer knows, although the
+// parts mean the same to both. Of a backup's es.json only the provenance key
+// is read.
+var (
+	egsSettingsPart = []string{"dependencies", "execution_governance"}
+	provenancePart  = []string{"verification", "provenance"}
+)
 
-// loadEGSDependency reads dependencies.execution_governance from es.json and
-// checks it as ES's config loader does.
-func loadEGSDependency(path string) (egsDependency, error) {
+func readESConfig(path string) ([]byte, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return egsDependency{}, fmt.Errorf("read ES config: %w", err)
+		return nil, fmt.Errorf("read ES config: %w", err)
 	}
-	var doc struct {
-		Dependencies struct {
-			ExecutionGovernance egsDependency `json:"execution_governance"`
-		} `json:"dependencies"`
+	return data, nil
+}
+
+// loadHostESConfig reads the host's es.json once: the AGS provenance key and
+// dependencies.execution_governance, how ES reaches EGS, each read and
+// checked as ES reads and checks it when it starts.
+func loadHostESConfig(path string) (verifier, esconfig.DependencyConfig, error) {
+	data, err := readESConfig(path)
+	if err != nil {
+		return verifier{}, esconfig.DependencyConfig{}, err
 	}
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return egsDependency{}, fmt.Errorf("decode %s: %v", path, err)
+	key, err := provenanceKey(path, data)
+	if err != nil {
+		return verifier{}, esconfig.DependencyConfig{}, err
 	}
-	d := doc.Dependencies.ExecutionGovernance
-	const field = "dependencies.execution_governance"
-	if base, err := url.Parse(d.BaseURL); err != nil || base.Scheme != "https" || base.Host == "" {
-		return egsDependency{}, fmt.Errorf("%s: %s.base_url must be an absolute https URL", path, field)
+	egs, err := esconfig.DecodePart[esconfig.DependencyConfig](data, egsSettingsPart...)
+	if err != nil {
+		return verifier{}, esconfig.DependencyConfig{}, fmt.Errorf("%s: %w", path, err)
 	}
-	for name, value := range map[string]string{"server_name": d.ServerName, "client_cert_file": d.ClientCertFile, "client_key_file": d.ClientKeyFile, "root_ca_file": d.RootCAFile} {
-		if strings.TrimSpace(value) == "" {
-			return egsDependency{}, fmt.Errorf("%s: %s.%s is required", path, field, name)
-		}
+	if err := egs.Validate(strings.Join(egsSettingsPart, ".")); err != nil {
+		return verifier{}, esconfig.DependencyConfig{}, fmt.Errorf("%s: %w", path, err)
 	}
-	if d.TimeoutSeconds <= 0 {
-		return egsDependency{}, fmt.Errorf("%s: %s.timeout_seconds must be greater than 0", path, field)
-	}
-	return d, nil
+	return key, egs, nil
 }
 
 // servedRevocations asks the running EGS for the runtime trust it serves,
-// with ES's client certificate, as ES does when it starts
-// (es/admission/service.go, fetchVerifiedTrustModel), and returns its revoked
-// artifact digests.
-func (d egsDependency) servedRevocations() ([]string, error) {
+// with the client ES builds from the same settings when it starts
+// (es/admission/service.go, newDependencyClient and fetchVerifiedTrustModel),
+// and returns its revoked artifact digests. TestReadsEGSsListExactlyWhenESDoes
+// runs ES's own start beside it on the same es.json,
+// TestAppliesEveryEGSClientSettingOfES fails when ES's settings gain a field,
+// and TestBuildsItsEGSClientWithTheFieldsESSets fails when ES's client, its
+// transport or its TLS config sets a field this one does not, or the reverse.
+func servedRevocations(d esconfig.DependencyConfig) ([]string, error) {
 	certificate, err := tls.LoadX509KeyPair(d.ClientCertFile, d.ClientKeyFile)
 	if err != nil {
 		return nil, fmt.Errorf("ask EGS for its list: load ES's client certificate: %v", err)
@@ -615,35 +623,33 @@ func loadARSStorage(path string) (string, string, error) {
 	return doc.Storage.RootDir, doc.Storage.IndexFile, nil
 }
 
+// loadProvenanceKey reads the AGS provenance key from the es.json at path, a
+// signing key backup's copy, read and checked as ES reads and checks it when
+// it starts. The backup's other parts are not read.
 func loadProvenanceKey(path string) (verifier, error) {
-	data, err := os.ReadFile(path)
+	data, err := readESConfig(path)
 	if err != nil {
-		return verifier{}, fmt.Errorf("read ES config: %w", err)
+		return verifier{}, err
 	}
-	var doc struct {
-		Verification struct {
-			Provenance struct {
-				Algorithm    string `json:"algorithm"`
-				KeyID        string `json:"key_id"`
-				PublicKeyHex string `json:"public_key_hex"`
-			} `json:"provenance"`
-		} `json:"verification"`
+	return provenanceKey(path, data)
+}
+
+// provenanceKey is verification.provenance of an es.json, decoded and checked
+// as ES decodes and checks it, known keys refused included, and made into a
+// verifier from the key ES makes its own from (es/config, Ed25519Key).
+func provenanceKey(path string, data []byte) (verifier, error) {
+	p, err := esconfig.DecodePart[esconfig.SignerVerifierConfig](data, provenancePart...)
+	if err != nil {
+		return verifier{}, fmt.Errorf("%s: %w", path, err)
 	}
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return verifier{}, fmt.Errorf("decode %s: %v", path, err)
+	if err := p.Validate(strings.Join(provenancePart, ".")); err != nil {
+		return verifier{}, fmt.Errorf("%s: %w", path, err)
 	}
-	p := doc.Verification.Provenance
-	if strings.TrimSpace(p.Algorithm) != "ed25519" {
-		return verifier{}, fmt.Errorf("%s: verification.provenance.algorithm must be ed25519", path)
+	keyID, publicKey, err := p.Ed25519Key()
+	if err != nil {
+		return verifier{}, fmt.Errorf("%s: %w", path, err)
 	}
-	if strings.TrimSpace(p.KeyID) == "" {
-		return verifier{}, fmt.Errorf("%s: verification.provenance.key_id is required", path)
-	}
-	key, err := hex.DecodeString(strings.TrimSpace(p.PublicKeyHex))
-	if err != nil || len(key) != ed25519.PublicKeySize {
-		return verifier{}, fmt.Errorf("%s: verification.provenance.public_key_hex must be a hex Ed25519 public key", path)
-	}
-	return verifier{keyID: strings.TrimSpace(p.KeyID), algorithm: "ed25519", publicKey: ed25519.PublicKey(key)}, nil
+	return verifier{keyID: keyID, algorithm: "ed25519", publicKey: publicKey}, nil
 }
 
 func loadRegistries(indexPath string, currentKey verifier, backupsDir string) ([]registry, report, error) {

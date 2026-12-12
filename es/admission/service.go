@@ -1394,14 +1394,14 @@ func (c *dependencyClient) checkReady(ctx context.Context) bool {
 }
 
 func newEd25519Verifier(cfg esconfig.SignerVerifierConfig) (*ed25519Verifier, error) {
-	publicKeyBytes, err := hex.DecodeString(strings.TrimSpace(cfg.PublicKeyHex))
+	keyID, publicKey, err := cfg.Ed25519Key()
 	if err != nil {
-		return nil, fmt.Errorf("decode %s public key: %w", cfg.KeyID, err)
+		return nil, err
 	}
 	return &ed25519Verifier{
 		algorithm: "ed25519",
-		keyID:     strings.TrimSpace(cfg.KeyID),
-		publicKey: ed25519.PublicKey(publicKeyBytes),
+		keyID:     keyID,
+		publicKey: publicKey,
 	}, nil
 }
 

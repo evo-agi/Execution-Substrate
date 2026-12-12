@@ -82,6 +82,7 @@ var layoutCrossServiceExceptions = map[layoutImport]string{
 	{"es/app/submit_integration_test.go", "ars/store"}:                 "reads ARS's on-disk blob store of an in-process ARS",
 	{"scripts/internal/revocationcarryover/main.go", "ars/index"}:      "carries revocations over to claims schema v2 by reading ARS's on-disk index with ARS's own reader",
 	{"scripts/internal/revocationcarryover/main.go", "ars/store"}:      "reads the records ARS holds with ARS's own blob reader, which checks each blob's digest",
+	{"scripts/internal/revocationcarryover/main.go", "es/config"}:      "reads the two parts of es.json it uses in ES's own config types, checked with their own Validate",
 	{"scripts/internal/revocationcarryover/main_test.go", "ars/store"}: "writes ARS's on-disk blob store for the carry-over's fixtures",
 	{"scripts/internal/esconfigcheck/main.go", "es/config"}:            "the ES upgrade script checks a config with ES's own loader",
 	{"scripts/internal/agsconfigcheck/main.go", "ags/config"}:          "the ES binary deployment checks the AGS config with AGS's own loader",

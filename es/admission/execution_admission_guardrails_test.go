@@ -4228,6 +4228,11 @@ func TestOperationalGuardImportInventoryIsExact(t *testing.T) {
 		}
 	}
 	want := map[string]string{
+		// Reviewed: DecodePart walks the reflect.Type of the configuration
+		// to check that a part's path and type are ES's, and refuses keys in
+		// the part as the loader does. It reads types only and holds no
+		// reflect.Value.
+		"es/config/part.go":                      "reflect sha256:853f74cd817005e572aa5558c90b8bbea2f027d494bf69e3541f49498bcc7ff7",
 		"es/admission/execution_roots_darwin.go": "unsafe sha256:ef4eb848684af759689740b9c7526dccff3a8c063fb3cf55485fa60ecd78531c",
 		// Reviewed: the ES config loader walks the reflect.Type of the
 		// configuration to refuse keys encoding/json would match only by

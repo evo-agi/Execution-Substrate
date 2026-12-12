@@ -743,6 +743,20 @@ func (s SignerVerifierConfig) Validate(field string) error {
 	return knownkeys.Check(field+".public_key_hex", decoded)
 }
 
+// Ed25519Key returns the key ID and the public key ES verifies with for this
+// signer: the key ID with white space trimmed, and the public key decoded
+// from its trimmed hex. ES builds its verifiers from it
+// (es/admission, newEd25519Verifier), and so does a tool that must verify
+// what ES verifies, such as the revocation carry-over command. Call Validate
+// first: Ed25519Key does not check the key.
+func (s SignerVerifierConfig) Ed25519Key() (string, ed25519.PublicKey, error) {
+	publicKey, err := hex.DecodeString(strings.TrimSpace(s.PublicKeyHex))
+	if err != nil {
+		return "", nil, fmt.Errorf("decode %s public key: %w", s.KeyID, err)
+	}
+	return strings.TrimSpace(s.KeyID), ed25519.PublicKey(publicKey), nil
+}
+
 func (c WorkloadVaultAuthConfig) Validate() error {
 	if !isValidAuthMode(c.DefaultMode) {
 		return fmt.Errorf("workload_vault_auth.default_mode must be vault_identity_jwt")
