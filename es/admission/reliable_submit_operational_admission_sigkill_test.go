@@ -119,12 +119,13 @@ func TestOperationalAdmissionSIGKILLAtRandomInstants(t *testing.T) {
 	t.Logf("outcomes: %v", outcomes)
 }
 
-// TestOperationalAdmissionSIGKILLAtNamedWindows kills a child process at the
-// two instants of the dispatch window that the random-instant tests reach only
-// by chance: after the first marker's COMMIT and before the registration POST,
-// and after Nomad stored the job and before the child stored its receipt. Each
-// window has one required outcome, so a change of timing cannot silently stop
-// testing it.
+// TestOperationalAdmissionSIGKILLAtNamedWindows kills a child process at
+// three instants that the random-instant tests reach only by chance: the two
+// of the dispatch window, after the first marker's COMMIT and before the
+// registration POST, and after Nomad stored the job and before the child
+// stored its receipt; and the one that leaves stage residue, after the
+// stamp's COMMIT and before the first marker. Each window has one required
+// outcome, so a change of timing cannot silently stop testing it.
 func TestOperationalAdmissionSIGKILLAtNamedWindows(t *testing.T) {
 	if os.Getenv("ES_OPERATIONAL_CHILD_FIXTURE") != "" {
 		t.Skip("parent only")
@@ -161,6 +162,45 @@ func TestOperationalAdmissionSIGKILLAtNamedWindows(t *testing.T) {
 				t.Fatalf("survivor %d after a kill before the POST: out=%s after=%+v", i, operationalResultText(out), after)
 			}
 			gets = after.Gets
+		}
+	})
+	t.Run("stamp committed before the marker", func(t *testing.T) {
+		f, _, _ := operationalSeedAt(t, reliablesubmit.OperationalEstablish)
+		fixture := f.childFixture()
+		fixture.HoldBeforeMarker = true
+		child, kill := startNamedWindowChild(t, fixture)
+		select {
+		case <-child.held:
+		case logs := <-child.result:
+			t.Fatalf("child stopped before its hold:\n%s", logs)
+		case <-time.After(60 * time.Second):
+			t.Fatal("child hold timeout")
+		}
+		kill() // exec.CommandContext sends SIGKILL
+		logs := <-child.result
+		if strings.Contains(logs, "--- PASS: TestOperationalHandoffChildProcess") {
+			t.Fatalf("child survived its kill:\n%s", logs)
+		}
+		killed := operationalStateAfterKill(t, f)
+		if killed.Claims != 1 || !killed.Stamp || killed.Marker || killed.Receipt || killed.StageEntries != 1 ||
+			!killed.Materialized || killed.Posts != 0 || killed.Gets != 0 {
+			t.Fatalf("not killed between the stamp and the marker: %+v", killed)
+		}
+		stored := operationalStoredRun(t, f)
+		// The stamp's owner is gone: the stage is charged residue. A later
+		// owner attempts no cut, so it neither marks nor sends, asks neither
+		// Nomad nor the trust authority, evaluates no policy, keeps the stage
+		// as it is and returns the stored run as pending, with no reason.
+		for i := 0; i < 2; i++ {
+			requests := f.egs.count()
+			f.evaluated.Store(0)
+			out := f.service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
+			after := operationalPrestageStateAt(t, f)
+			if out.kind != operationalPending || out.reason != reliablesubmit.OperationalReasonNone || out.run != stored || out.receipt.Valid() ||
+				out.operation != 0 || out.write != 0 || after != killed || f.egs.count() != requests || f.evaluated.Load() != 0 {
+				t.Fatalf("survivor %d after a kill before the marker: out=%s killed=%+v after=%+v trust requests=%d evaluated=%d",
+					i, operationalResultText(out), killed, after, f.egs.count()-requests, f.evaluated.Load())
+			}
 		}
 	})
 	t.Run("job registered before the receipt", func(t *testing.T) {
