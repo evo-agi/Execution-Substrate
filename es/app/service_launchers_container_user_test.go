@@ -1172,9 +1172,9 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			relative bool
 		}{
 			{name: "link that ARS's identity owns", owner: identity.user},
-			{name: "link that the caller owns", owner: callerUser},
+			{name: "relative link that the caller owns", owner: callerUser, relative: true},
 			{name: "link that root owns", owner: "0:0"},
-			{name: "relative link that another account owns", owner: identity.other, relative: true},
+			{name: "link that another account owns", owner: identity.other},
 			// The dangling link names a directory that does not exist yet,
 			// and ARS's identity owns it.
 			{name: "dangling link that ARS's identity owns", owner: identity.user, targetSuffix: "-missing"},
