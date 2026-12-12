@@ -542,6 +542,68 @@ main --unseal-only --post-unseal-check`,
 			t.Fatalf("link to the checkout moved %s: the link points at %q (%v), want the other checkout", name, target, err)
 		}
 	}
+
+	// The check right before sudo looks at the file sudo would run: the
+	// link moves to the other safe checkout and the first checkout's
+	// checker becomes group-writable, so the step refuses that checker
+	// (check 04 of PR #121, N04-1: a re-check of a fresh resolution passed).
+	output, ok, _ = runResetHelperFunctions(t, helper, `ln -sfn "$FIRST" "$LINK"
+run_unseal_only() { ln -sfn "$OTHER" "$LINK"; chmod g+w "$FIRST/scripts/remote_alpha_vault_workload_auth_check.sh"; run_post_unseal_check_if_requested; }
+main --unseal-only --post-unseal-check`, linked...)
+	if err := os.Chmod(checker, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := readCalls(); ok || got != "" || !strings.Contains(output, "--post-unseal-check: refusing to run "+checker+" with sudo") {
+		t.Fatalf("checker weakened and link moved between main's check and the post-unseal step: ok=%v calls %q, want a refusal of %s\n%s", ok, got, checker, output)
+	}
+}
+
+// A folder above the checkout that the check cannot look at counts as a
+// problem, so the check never passes on a folder it did not see. Another
+// account that owns a folder above can rename it away and back while the
+// check runs (check 04 of PR #121, C04-1: with that error ignored, the check
+// passed 7 times in 900 such races). A python3 in front of the real one makes
+// lstat fail for one folder above, as that race does.
+func TestRemoteAlphaResetDisposableVaultRefusesAFolderAboveItCannotSee(t *testing.T) {
+	scripts := resetHelperCheckout(t)
+	helper := filepath.Join(scripts, "remote_alpha_reset_disposable_vault.sh")
+	checker := filepath.Join(scripts, "remote_alpha_vault_workload_auth_check.sh")
+	above := filepath.Dir(filepath.Dir(scripts))
+	realPython, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := t.TempDir()
+	writeExecutable(t, fakeBin, "python3", `#!/bin/sh
+# The custody check runs as "python3 -I - CHECKER" with its program on stdin.
+if [ "$1" = "-I" ] && [ "$2" = "-" ]; then
+  shift 2
+  exec "$REAL_PYTHON3" -I -c 'import os
+real_lstat = os.lstat
+def lstat(path, *args, **kwargs):
+    if path == os.environ.get("FAIL_LSTAT"):
+        raise FileNotFoundError(2, "No such file or directory", path)
+    return real_lstat(path, *args, **kwargs)
+os.lstat = lstat
+exec(compile(open(0).read(), "<custody check>", "exec"))' "$@"
+fi
+exec "$REAL_PYTHON3" "$@"
+`)
+	env := []string{"PATH=" + fakeBin + string(os.PathListSeparator) + os.Getenv("PATH"), "REAL_PYTHON3=" + realPython, "CHECKER=" + checker}
+
+	// Control: the same python3 with no failing folder passes the checkout.
+	output, ok, _ := runResetHelperFunctions(t, helper, `workload_auth_checker_problems "$CHECKER"`, env...)
+	if !ok || output != "" {
+		t.Fatalf("custody check through the stand-in python3: ok=%v\n%s", ok, output)
+	}
+	output, ok, _ = runResetHelperFunctions(t, helper, `workload_auth_checker_problems "$CHECKER"`, append(env, "FAIL_LSTAT="+above)...)
+	if want := above + ": No such file or directory\n"; ok || output != want {
+		t.Fatalf("custody check with a folder above it cannot see: ok=%v %q, want %q", ok, output, want)
+	}
+	output, ok, _ = runResetHelperFunctions(t, helper, "require_safe_workload_auth_checker", append(env, "FAIL_LSTAT="+above, "REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER="+checker)...)
+	if ok || !strings.Contains(output, "--post-unseal-check: refusing to run "+checker+" with sudo, someone other than root and ") || !strings.Contains(output, "("+above+": No such file or directory)") {
+		t.Fatalf("run's check with a folder above it cannot see: ok=%v\n%s", ok, output)
+	}
 }
 
 // The contract states where the checker comes from and when the helper
