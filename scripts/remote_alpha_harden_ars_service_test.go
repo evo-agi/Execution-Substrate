@@ -138,12 +138,12 @@ case "$url" in
 {"status":"healthy","ready":true,"service":"artifact-registry","additional_properties":{"dependencies":{"storage":"healthy","index":"healthy"}}}
 EOF
     ;;
-  https://192.168.1.156:8444/health)
+  https://10.0.0.10:8444/health)
     cat <<'EOF'
 {"status":"healthy","ready":true,"service":"artifact-governance","additional_properties":{"dependencies":{"artifact_registry":"healthy"}}}
 EOF
     ;;
-  https://192.168.1.156:8444/v1/artifacts:publish)
+  https://10.0.0.10:8444/v1/artifacts:publish)
     cat <<'EOF'
 {"published":true,"artifact_digest":"sha256:ars-posture-test-artifact"}
 EOF
@@ -272,7 +272,7 @@ func TestRemoteAlphaARSHardeningPassWritesSummaryAndDropIn(t *testing.T) {
 	agsConfigPath := filepath.Join(tmpDir, "ags.json")
 	if err := os.WriteFile(agsConfigPath, []byte(`{
   "http": {
-    "bind_address": "192.168.1.156",
+    "bind_address": "10.0.0.10",
     "port": 8444
   }
 }

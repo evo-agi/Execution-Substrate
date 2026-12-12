@@ -5,8 +5,10 @@ umask 077
 
 CONFIRMATION_PHRASE="RESET DISPOSABLE REMOTE ALPHA VAULT"
 DEFAULT_SERVICE_NAME="vault"
-DEFAULT_WORKLOAD_AUTH_CHECKER="/home/ds/Scripts/execution-substrate-remote-alpha-check/scripts/remote_alpha_vault_workload_auth_check.sh"
-REMOTE_HEALTH_CHECK_PATH="/home/ds/es-service-bringup-check/10_health_check.sh"
+# A copy the operator keeps in their own home on the host; dry-run only
+# reports whether it is there. This helper runs there over SSH as that
+# operator, so $HOME is that home.
+REMOTE_HEALTH_CHECK_PATH="${HOME:-}/es-service-bringup-check/10_health_check.sh"
 VAULT_WORKLOAD_AUTH_SUMMARY_PATH="/var/tmp/execution-substrate-remote-alpha/vault-workload-auth-summary.json"
 
 MODE="dry-run"
@@ -17,6 +19,8 @@ VAULT_RAFT_PATH="${VAULT_RAFT_PATH:-}"
 VAULT_ADDR_OVERRIDE="${VAULT_ADDR:-}"
 VAULT_CACERT_OVERRIDE="${VAULT_CACERT:-}"
 WORKLOAD_AUTH_CHECKER="${REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER:-}"
+# Set once per run by require_safe_workload_auth_checker, before anything changes.
+RESOLVED_WORKLOAD_AUTH_CHECKER=""
 
 # Copy of remote_alpha_prepare_output_dir from scripts/internal/remote_alpha_output_dir.sh,
 # which explains it; TestRemoteAlphaOutputDirCopiesMatch keeps the two identical.
@@ -118,6 +122,8 @@ Options:
       Vault CLI CA path. Defaults to VAULT_CACERT or config listener CA.
   --workload-auth-checker <path>
       Repo-supported workload-auth checker path for --post-unseal-check.
+      Defaults to the one in the checkout that holds this helper. Refused
+      unless only root and you can change its scripts folder.
   --help
 
 This helper is for disposable Remote Alpha infrastructure only. It does not run
@@ -510,16 +516,143 @@ PY
   esac
 }
 
+# The workload-auth checker that --post-unseal-check runs with sudo: the one
+# named by --workload-auth-checker (or REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER),
+# else the one in the checkout that holds this helper. It is never looked for
+# anywhere else. A helper staged on its own, or read from standard input, has
+# no checkout and so no default. This prints the path resolved to an
+# absolute path with no "..", "." or symbolic link. A run calls it once,
+# through require_safe_workload_auth_checker before anything changes, and
+# sudo runs that resolved path, so no step of the name as given (a folder
+# another account owns, the working folder, a link) can change what sudo runs.
 detect_workload_auth_checker() {
+  local source="${BASH_SOURCE[0]:-}" candidate
   if [[ -n "${WORKLOAD_AUTH_CHECKER}" ]]; then
-    printf '%s' "${WORKLOAD_AUTH_CHECKER}"
-    return 0
+    candidate="${WORKLOAD_AUTH_CHECKER}"
+  else
+    [[ -f "${source}" ]] || return 0
+    candidate="$(dirname -- "${source}")/remote_alpha_vault_workload_auth_check.sh"
   fi
-  if [[ -x "${DEFAULT_WORKLOAD_AUTH_CHECKER}" ]]; then
-    printf '%s' "${DEFAULT_WORKLOAD_AUTH_CHECKER}"
-    return 0
+  python3 -I -c 'import os, sys; sys.stdout.write(os.path.realpath(sys.argv[1]))' "${candidate}"
+}
+
+# Print why someone other than root and this user could change the code sudo
+# would run for the checker, one reason per line, and exit 1; print nothing
+# and exit 0 when nobody else can. The checker sources files from the
+# scripts folder that holds it, so the whole folder counts, as in the root
+# helpers' checkout check (checkout_problems in
+# scripts/internal/remote_alpha_upgrade_ags.py): every folder from / down to
+# it belongs to root or this user and is writable by neither its group nor
+# others unless it has the sticky bit (as /tmp has); everything in it belongs
+# to root or this user, is a folder or a regular file, and is writable by
+# neither its group nor others. No symbolic link counts.
+workload_auth_checker_problems() {
+  python3 -I - "$1" <<'WORKLOAD_AUTH_CHECKER_PY'
+import os
+import stat
+import sys
+
+checker = os.path.abspath(sys.argv[1])
+trusted = (0, os.geteuid())
+problems = []
+scripts_dir = os.path.dirname(checker)
+real = os.path.realpath(checker)
+if real != checker:
+    problems.append(f"{checker} is reached through a symbolic link ({real})")
+elif os.path.basename(scripts_dir) != "scripts":
+    problems.append(f"{checker} is not in a checkout's scripts folder, whose files it sources")
+else:
+    path = scripts_dir
+    while True:
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+        try:
+            st = os.lstat(path)
+        except OSError as exc:
+            problems.append(f"{path}: {exc.strerror}")
+            continue
+        mode = stat.S_IMODE(st.st_mode)
+        if not stat.S_ISDIR(st.st_mode):
+            problems.append(f"{path} is not a folder")
+            continue
+        if st.st_uid not in trusted:
+            problems.append(f"{path} belongs to uid {st.st_uid}")
+        if mode & 0o022 and not mode & stat.S_ISVTX:
+            problems.append(f"{path} is writable by its group or others ({mode:04o}) without the sticky bit")
+
+    def entry(path):
+        try:
+            st = os.lstat(path)
+        except OSError as exc:
+            problems.append(f"{path}: {exc.strerror}")
+            return
+        mode = stat.S_IMODE(st.st_mode)
+        if stat.S_ISLNK(st.st_mode):
+            problems.append(f"{path} is a symbolic link")
+            return
+        if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+            problems.append(f"{path} is neither a folder nor a regular file")
+            return
+        if st.st_uid not in trusted:
+            problems.append(f"{path} belongs to uid {st.st_uid}")
+        if mode & 0o022:
+            problems.append(f"{path} is writable by its group or others ({mode:04o})")
+
+    entry(scripts_dir)
+
+    def walk_error(exc):
+        problems.append(f"{exc.filename}: {exc.strerror}")
+
+    for top, dirs, files in os.walk(scripts_dir, onerror=walk_error):
+        dirs.sort()
+        for name in sorted(dirs) + sorted(files):
+            entry(os.path.join(top, name))
+    if not problems and not (os.path.isfile(checker) and os.access(checker, os.X_OK)):
+        problems.append(f"{checker} is not an executable file")
+for problem in problems:
+    print(problem)
+sys.exit(1 if problems else 0)
+WORKLOAD_AUTH_CHECKER_PY
+}
+
+# Dry-run: say which checker --post-unseal-check would run, and whether it
+# would be refused.
+report_workload_auth_checker() {
+  local checker problems
+  checker="$(detect_workload_auth_checker)"
+  if [[ -z "${checker}" ]]; then
+    warn "Workload-auth checker: none (this helper is not in an ES checkout and --workload-auth-checker was not given)"
+  elif [[ ! -e "${checker}" ]]; then
+    warn "Workload-auth checker not found at ${checker}"
+  elif problems="$(workload_auth_checker_problems "${checker}")"; then
+    info "Workload-auth checker: ${checker}"
+  else
+    warn "Workload-auth checker ${checker} would be refused: $(printf '%s' "${problems}" | head -n 5 | paste -sd ';' -)"
   fi
-  find /home/ds -path '*/scripts/remote_alpha_vault_workload_auth_check.sh' -type f -perm -u+x 2>/dev/null | sort | head -n 1
+}
+
+# Stop unless the resolved checker exists and nobody but root and this user
+# can change it.
+require_workload_auth_checker_custody() {
+  local checker=$1 problems
+  [[ -e "${checker}" ]] || die "--post-unseal-check: no workload-auth checker at ${checker}; pass --workload-auth-checker <checkout>/scripts/remote_alpha_vault_workload_auth_check.sh"
+  if ! problems="$(workload_auth_checker_problems "${checker}")"; then
+    die "--post-unseal-check: refusing to run ${checker} with sudo, someone other than root and $(id -un) can change it ($(printf '%s' "${problems}" | head -n 5 | paste -sd ';' -)); take group and other write off every file and folder in the checkout, and keep it in folders only root and you can change"
+  fi
+}
+
+# Resolve the checker --post-unseal-check may run with sudo, check it, keep
+# the resolved path for this run in RESOLVED_WORKLOAD_AUTH_CHECKER and print
+# it; or stop. main calls this once, before anything changes.
+require_safe_workload_auth_checker() {
+  local checker
+  checker="$(detect_workload_auth_checker)"
+  [[ -n "${checker}" ]] || die "--post-unseal-check: this helper is not in an ES checkout; pass --workload-auth-checker <checkout>/scripts/remote_alpha_vault_workload_auth_check.sh"
+  require_workload_auth_checker_custody "${checker}"
+  RESOLVED_WORKLOAD_AUTH_CHECKER="${checker}"
+  printf '%s' "${checker}"
 }
 
 summary_field() {
@@ -616,7 +749,7 @@ print_vault_status() {
 }
 
 dry_run() {
-  local active fragment dropins identity raft_path addr cacert checker
+  local active fragment dropins identity raft_path addr cacert
   ensure_config_path
   active="$(systemctl_property ActiveState)"
   fragment="$(systemctl_property FragmentPath)"
@@ -625,7 +758,6 @@ dry_run() {
   raft_path="$(detect_raft_path no || true)"
   addr="$(detect_vault_addr no)"
   cacert="$(detect_vault_cacert no || true)"
-  checker="$(detect_workload_auth_checker || true)"
 
   info "Mode: dry-run"
   info "Vault unit: $(unit_name)"
@@ -651,11 +783,7 @@ dry_run() {
   fi
   vault_env_prefix "${addr}" "${cacert}"
   print_vault_status || true
-  if [[ -n "${checker}" ]]; then
-    info "Workload-auth checker: ${checker}"
-  else
-    warn "Workload-auth checker was not found"
-  fi
+  report_workload_auth_checker
   if [[ -e "${REMOTE_HEALTH_CHECK_PATH}" ]]; then
     info "Health-check path present: ${REMOTE_HEALTH_CHECK_PATH}"
   else
@@ -682,9 +810,11 @@ wait_for_vault_status() {
 run_post_unseal_check_if_requested() {
   local checker
   if [[ "${POST_UNSEAL_CHECK}" == "true" ]]; then
-    checker="$(detect_workload_auth_checker || true)"
-    [[ -n "${checker}" ]] || die "--post-unseal-check requested but workload-auth checker was not found"
-    [[ -x "${checker}" ]] || die "workload-auth checker is not executable: ${checker}"
+    # The path main resolved and checked before anything changed, checked
+    # again but never resolved again: sudo runs the file that was validated.
+    checker="${RESOLVED_WORKLOAD_AUTH_CHECKER}"
+    [[ -n "${checker}" ]] || die "--post-unseal-check: the workload-auth checker was not checked before the reset; run the helper itself with --post-unseal-check"
+    require_workload_auth_checker_custody "${checker}"
     info "Running repo-supported workload-auth checker with sudo: ${checker}"
     sudo "${checker}"
   else
@@ -823,7 +953,7 @@ print_mac_refresh_command() {
 
 After this script completes, run these commands on the Mac:
 
-cd "/Users/ds/Repositories/Infrastructure Manager"
+cd "$HOME/Repositories/Infrastructure Manager"
 PYTHONPATH=src python3 -m infra_manager.cli remote-alpha-live-refresh \
   --profile-dir ".out/remote-alpha-m75q" \
   --ssh-alias host_to_remote_linux_m75q
@@ -883,6 +1013,11 @@ main() {
         ;;
     esac
   done
+
+  # Refuse an unsafe checker before anything changes, not after the unseal.
+  if [[ "${POST_UNSEAL_CHECK}" == "true" ]]; then
+    require_safe_workload_auth_checker >/dev/null
+  fi
 
   case "${MODE}" in
     dry-run)

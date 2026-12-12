@@ -12175,6 +12175,7 @@ func TestRemoteSupportedHostAlphaAGSServiceHardeningSliceIsDocumented(t *testing
 		"`not_claimed.new_remote_happy_path_proof`",
 		"`/usr/local/lib/execution-substrate/bin/ags`",
 		"`/etc/execution-substrate/ags.json`",
+		"AGS bind `https://<box LAN address>:8444`",
 		"`/etc/execution-substrate/tls/ags-server-cert.pem`",
 		"`/etc/execution-substrate/tls/ags-server-key.pem`",
 		"`/etc/execution-substrate/tls/combined-service-ca-bundle.pem`",
