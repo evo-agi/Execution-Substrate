@@ -1131,7 +1131,7 @@ Operator helper ownership in the current slice:
   - service health / readiness failure
   - substrate failure (Docker / Nomad / runtime availability)
   - execution failure after successful submit
-  - operator misuse / invalid input
+  - invalid input
   - admission policy refusal (ES admission policy reason codes such as `network_access_not_granted`)
 - the compact troubleshooting matrix for those categories lives in `.runbooks/system/Governed Execution ES System Bring-Up.md`; later helpers point operators there for the matching logs, readiness checks, staging-inspection guidance, and next action
 - `scripts/50_lifecycle.sh` now observes execution strictly through public ES lifecycle endpoints rather than through Nomad job/eval IDs.

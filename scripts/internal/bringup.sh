@@ -1,5 +1,15 @@
 #!/usr/bin/env bash
 
+# The client helpers source this file on the operator's or a user's Mac, whose
+# own bash is 3.2. That bash cannot parse a here-document inside "$(...)":
+# it reads the here-document's text as shell words, so a quote or a
+# parenthesis it reads as unbalanced there is a syntax error that stops every
+# script that sources this file. So each Python program that a check captures
+# with "$(...)" stands in a function of its own, here-document and all, and
+# the check calls that function inside "$(...)".
+# scripts/client_scripts_macos_bash_darwin_test.go runs it with /bin/bash on
+# the macOS runner.
+
 # Direct health and diagnostics entrypoints source only bringup.sh. Load the
 # read-only supported-local root validator they share with staging preflight.
 # shellcheck source=scripts/internal/control_plane.sh
@@ -198,11 +208,11 @@ curl_tls_get_to_file() {
 }
 
 resolve_health_check_credentials() {
-  local cert="${OPERATOR_CERT:-${ARS_READ_CERT:-}}"
-  local key="${OPERATOR_KEY:-${ARS_READ_KEY:-}}"
+  local cert="${CALLER_CERT:-${ARS_READ_CERT:-}}"
+  local key="${CALLER_KEY:-${ARS_READ_KEY:-}}"
 
   if [[ -z "${cert}" || -z "${key}" ]]; then
-    echo "service health verification requires OPERATOR_CERT/OPERATOR_KEY or ARS_READ_CERT/ARS_READ_KEY" >&2
+    echo "service health verification requires CALLER_CERT/CALLER_KEY or ARS_READ_CERT/ARS_READ_KEY" >&2
     return 1
   fi
   require_readable_path "health-check client cert" "${cert}" || return 1
@@ -280,31 +290,10 @@ wait_for_service_ready() {
   return 1
 }
 
-check_nomad_ready_once() {
-  local leader_path
-  local nodes_path
-  local agent_path
-  local summary
-  local status=0
-
-  leader_path="$(mktemp)"
-  nodes_path="$(mktemp)"
-  agent_path="$(mktemp)"
-
-  if ! nomad_curl --fail-with-body --silent --show-error "${NOMAD_ADDR}/v1/status/leader" >"${leader_path}"; then
-    echo "nomad: leader request failed for ${NOMAD_ADDR}/v1/status/leader" >&2
-    status=1
-  elif ! nomad_acl_state_check; then
-    status=1
-  elif ! nomad_api_get "/v1/agent/self" "${agent_path}"; then
-    echo "nomad: agent self request failed for ${NOMAD_ADDR}/v1/agent/self" >&2
-    status=1
-  elif ! nomad_runtime_posture_check "${agent_path}"; then
-    status=1
-  elif ! nomad_api_get "/v1/nodes" "${nodes_path}"; then
-    echo "nomad: node request failed for ${NOMAD_ADDR}/v1/nodes" >&2
-    status=1
-  elif ! summary="$(python3 -I - <<'PY' "${NOMAD_ADDR}" "${leader_path}" "${nodes_path}" "${agent_path}" "${NOMAD_TOKEN_FILE}" "${NOMAD_CACERT}"
+# The Python of check_nomad_ready_once (see the note at the top of
+# this file).
+nomad_ready_summary() {
+  python3 -I - <<'PY' "$@"
 import glob
 import json
 import os
@@ -447,7 +436,33 @@ if not schedulable:
 details = ", ".join(f"{name}:cpu.totalcompute={cpu}" for name, cpu in schedulable)
 print(f"nomad: leader={leader} mode=non-dev ready_nodes={len(ready_nodes)} schedulable_nodes={len(schedulable)} {details}")
 PY
-)"; then
+}
+
+check_nomad_ready_once() {
+  local leader_path
+  local nodes_path
+  local agent_path
+  local summary
+  local status=0
+
+  leader_path="$(mktemp)"
+  nodes_path="$(mktemp)"
+  agent_path="$(mktemp)"
+
+  if ! nomad_curl --fail-with-body --silent --show-error "${NOMAD_ADDR}/v1/status/leader" >"${leader_path}"; then
+    echo "nomad: leader request failed for ${NOMAD_ADDR}/v1/status/leader" >&2
+    status=1
+  elif ! nomad_acl_state_check; then
+    status=1
+  elif ! nomad_api_get "/v1/agent/self" "${agent_path}"; then
+    echo "nomad: agent self request failed for ${NOMAD_ADDR}/v1/agent/self" >&2
+    status=1
+  elif ! nomad_runtime_posture_check "${agent_path}"; then
+    status=1
+  elif ! nomad_api_get "/v1/nodes" "${nodes_path}"; then
+    echo "nomad: node request failed for ${NOMAD_ADDR}/v1/nodes" >&2
+    status=1
+  elif ! summary="$(nomad_ready_summary "${NOMAD_ADDR}" "${leader_path}" "${nodes_path}" "${agent_path}" "${NOMAD_TOKEN_FILE}" "${NOMAD_CACERT}")"; then
     status=1
   else
     echo "${summary}"
@@ -638,25 +653,10 @@ check_runtime_profile_images_once() {
   return "${status}"
 }
 
-check_runtime_profile_image_gc_policy_once() {
-  local config_path=$1
-  local images
-  local response_path
-  local summary
-  local status=0
-
-  images="$(runtime_profile_images_from_es_config "${config_path}")" || return 1
-  if [[ -z "${images}" ]]; then
-    echo "runtime profile image durability: no enabled runtime-profile images"
-    return 0
-  fi
-
-  response_path="$(mktemp)"
-
-  if ! nomad_api_get "/v1/agent/self" "${response_path}"; then
-    echo "runtime profile image durability: nomad agent self request failed for ${NOMAD_ADDR}/v1/agent/self" >&2
-    status=1
-  elif ! summary="$(python3 -I - <<'PY' "${response_path}" "${images}"
+# The Python of check_runtime_profile_image_gc_policy_once (see the note at
+# the top of this file).
+runtime_profile_image_gc_policy_summary() {
+  python3 -I - <<'PY' "$1" "$2"
 import json
 import pathlib
 import sys
@@ -684,7 +684,27 @@ if not isinstance(gc, dict) or gc.get("image") is not False:
     raise SystemExit(1)
 print("runtime profile image durability: nomad docker plugin gc.image=false")
 PY
-)"; then
+}
+
+check_runtime_profile_image_gc_policy_once() {
+  local config_path=$1
+  local images
+  local response_path
+  local summary
+  local status=0
+
+  images="$(runtime_profile_images_from_es_config "${config_path}")" || return 1
+  if [[ -z "${images}" ]]; then
+    echo "runtime profile image durability: no enabled runtime-profile images"
+    return 0
+  fi
+
+  response_path="$(mktemp)"
+
+  if ! nomad_api_get "/v1/agent/self" "${response_path}"; then
+    echo "runtime profile image durability: nomad agent self request failed for ${NOMAD_ADDR}/v1/agent/self" >&2
+    status=1
+  elif ! summary="$(runtime_profile_image_gc_policy_summary "${response_path}" "${images}")"; then
     status=1
   else
     echo "${summary}"
@@ -731,24 +751,10 @@ for path in (
 PY
 }
 
-check_es_submit_config_once() {
-  local config_path=$1
-  local roots_profile="${SUPPORTED_LOCAL_ES_ROOTS_PROFILE:-}"
-  local summary
-
-  case "${roots_profile}" in
-    "")
-      ;;
-    service-root-v1)
-      verify_supported_local_es_root_profile "${config_path}" "es submit config" || return 1
-      ;;
-    *)
-      echo "es submit config: unsupported supported-local roots profile" >&2
-      return 1
-      ;;
-  esac
-
-  if ! summary="$(python3 -I - <<'PY' "$config_path" "$roots_profile"
+# The Python of check_es_submit_config_once (see the note at the top of
+# this file).
+es_submit_config_summary() {
+  python3 -I - <<'PY' "$@"
 import json
 import os
 import pathlib
@@ -837,7 +843,26 @@ print(
     "ready=true"
 )
 PY
-)"; then
+}
+
+check_es_submit_config_once() {
+  local config_path=$1
+  local roots_profile="${SUPPORTED_LOCAL_ES_ROOTS_PROFILE:-}"
+  local summary
+
+  case "${roots_profile}" in
+    "")
+      ;;
+    service-root-v1)
+      verify_supported_local_es_root_profile "${config_path}" "es submit config" || return 1
+      ;;
+    *)
+      echo "es submit config: unsupported supported-local roots profile" >&2
+      return 1
+      ;;
+  esac
+
+  if ! summary="$(es_submit_config_summary "$config_path" "$roots_profile")"; then
     return 1
   fi
 
@@ -855,11 +880,11 @@ check_es_nomad_identity_once() {
 }
 
 resolve_ars_read_credentials() {
-  local cert="${ARS_READ_CERT:-${OPERATOR_CERT:-}}"
-  local key="${ARS_READ_KEY:-${OPERATOR_KEY:-}}"
+  local cert="${ARS_READ_CERT:-${CALLER_CERT:-}}"
+  local key="${ARS_READ_KEY:-${CALLER_KEY:-}}"
 
   if [[ -z "${cert}" || -z "${key}" ]]; then
-    echo "ARS blob readiness verification requires ARS_READ_CERT/ARS_READ_KEY or OPERATOR_CERT/OPERATOR_KEY" >&2
+    echo "ARS blob readiness verification requires ARS_READ_CERT/ARS_READ_KEY or CALLER_CERT/CALLER_KEY" >&2
     return 1
   fi
   require_readable_path "ARS read client cert" "${cert}" || return 1
@@ -868,22 +893,10 @@ resolve_ars_read_credentials() {
   printf '%s\n%s\n' "${cert}" "${key}"
 }
 
-check_workload_zone_vault_blob() {
-  local config_path=$1
-  local resolve="${2:-}"
-  local cert_key
-  local cert
-  local key
-  local digest
-  local response_path
-  local summary
-  local status=0
-
-  cert_key="$(resolve_ars_read_credentials)" || return 1
-  cert="$(printf '%s\n' "${cert_key}" | sed -n '1p')"
-  key="$(printf '%s\n' "${cert_key}" | sed -n '2p')"
-
-  digest="$(python3 -I - <<'PY' "$config_path"
+# The Python of check_workload_zone_vault_blob (see the note at the top of
+# this file).
+workload_zone_vault_blob_digest() {
+  python3 -I - <<'PY' "$@"
 import json
 import pathlib
 import sys
@@ -896,14 +909,12 @@ if not digest:
     raise SystemExit("runtime_config.workload_zone_vault_config_ref.digest is required for workload-zone Vault blob verification")
 print(digest)
 PY
-)" || return 1
+}
 
-  response_path="$(mktemp)"
-
-  if ! curl_tls_get_to_file "${response_path}" "${ARS_URL}/v1/blobs/${digest}:json" "${resolve}" --cert "${cert}" --key "${key}"; then
-    echo "workload-zone vault blob read failed for digest ${digest}" >&2
-    status=1
-  elif ! summary="$(python3 -I - <<'PY' "${response_path}" "${digest}"
+# The Python of check_workload_zone_vault_blob (see the note at the top of
+# this file).
+workload_zone_vault_blob_summary() {
+  python3 -I - <<'PY' "$@"
 import json
 import pathlib
 import ssl
@@ -943,7 +954,31 @@ if ca_bundle is not None:
 
 print(f"workload-zone vault blob: digest={sys.argv[2]} vault_ca_bundle={ca_state} ready=true")
 PY
-)"; then
+}
+
+check_workload_zone_vault_blob() {
+  local config_path=$1
+  local resolve="${2:-}"
+  local cert_key
+  local cert
+  local key
+  local digest
+  local response_path
+  local summary
+  local status=0
+
+  cert_key="$(resolve_ars_read_credentials)" || return 1
+  cert="$(printf '%s\n' "${cert_key}" | sed -n '1p')"
+  key="$(printf '%s\n' "${cert_key}" | sed -n '2p')"
+
+  digest="$(workload_zone_vault_blob_digest "$config_path")" || return 1
+
+  response_path="$(mktemp)"
+
+  if ! curl_tls_get_to_file "${response_path}" "${ARS_URL}/v1/blobs/${digest}:json" "${resolve}" --cert "${cert}" --key "${key}"; then
+    echo "workload-zone vault blob read failed for digest ${digest}" >&2
+    status=1
+  elif ! summary="$(workload_zone_vault_blob_summary "${response_path}" "${digest}")"; then
     status=1
   else
     echo "${summary}"
