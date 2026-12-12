@@ -384,6 +384,17 @@ func networkPackage(path string) bool {
 	return false
 }
 
+// startsAProgram reports whether the standard-library package at path starts
+// a program itself: go/build (it runs GOROOT/bin/go, and GOROOT is a field
+// its caller sets) and go/importer (it runs gccgo from PATH). Of the
+// importable standard-library packages of Go 1.26.5, those that depend on
+// os/exec are os/exec, go/build, go/importer, net/http/cgi and net/http/fcgi
+// (go list -deps); networkPackage counts net/http/cgi and net/http/fcgi, and
+// egsRouteProblems has a rule of its own for os/exec.
+func startsAProgram(path string) bool {
+	return path == "go/build" || path == "go/importer"
+}
+
 // egsRouteProblems lists, for the non-test Go files of the command's package
 // in sources (by path), these shapes and no other:
 //   - a declaration other than servedRevocations that names a package
@@ -404,17 +415,6 @@ func networkPackage(path string) bool {
 // variable the program unitState starts inherits, and a package that can
 // open a connection but is not counted (log/syslog); TestEGSRouteShapes lists
 // these as passing.
-// startsAProgram reports whether the standard-library package at path starts
-// a program itself: go/build (it runs GOROOT/bin/go, and GOROOT is a field
-// its caller sets) and go/importer (it runs gccgo from PATH). Of the
-// importable standard-library packages of Go 1.26.5, those that depend on
-// os/exec are os/exec, go/build, go/importer, net/http/cgi and net/http/fcgi
-// (go list -deps); networkPackage counts net/http/cgi and net/http/fcgi, and
-// egsRouteProblems has a rule of its own for os/exec.
-func startsAProgram(path string) bool {
-	return path == "go/build" || path == "go/importer"
-}
-
 func egsRouteProblems(sources map[string]string) ([]string, error) {
 	var problems []string
 	calls := 0
