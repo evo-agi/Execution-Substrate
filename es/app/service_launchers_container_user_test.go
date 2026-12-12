@@ -1145,11 +1145,16 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 	// as and whoever owns the link, so the cases are the whole table: each
 	// identity ARS can have (the caller's own, root, and an account of its
 	// own, neither the caller nor root, as on the box) against each owner
-	// the link can have (ARS's identity, the caller, root, another account)
-	// and a dangling link. Where two owners are one account for an identity,
-	// both cells stay, so the table is whole on every host. Every cell must
-	// end with the link refusal, the link and the index as they were, and
-	// nothing created through the link.
+	// the link can have (ARS's identity, the caller, root, another account),
+	// a dangling link, and K1's own shape: another account's link to a
+	// directory elsewhere that the rest of the check accepts, so that only
+	// the link refusal stops it. The links also differ in where they point:
+	// by an absolute or a relative path, in their own directory or out of
+	// it, to a directory whose parent the caller owns or one whose parent
+	// root owns, as /run is. Where two owners are one account for an
+	// identity, both cells stay, so the table is whole on every host. Every
+	// cell must end with the link refusal, the link and the index as they
+	// were, and nothing created through the link.
 	for _, identity := range []struct {
 		name, idMode, fakeUID, fakeGID string
 		// user is ARS's identity as UID:GID, and other is an account that
@@ -1161,15 +1166,23 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 		{name: "an identity of its own", idMode: "fake", fakeUID: "4242", fakeGID: "4343", user: "4242:4343", other: "5151:5252"},
 	} {
 		for _, link := range []struct {
-			name, owner, targetSuffix string
+			name, owner, targetSuffix, elsewhereOwner string
+			// relative makes the link name the runtime directory by its
+			// name alone, a path relative to the link's own directory.
+			relative bool
 		}{
 			{name: "link that ARS's identity owns", owner: identity.user},
 			{name: "link that the caller owns", owner: callerUser},
 			{name: "link that root owns", owner: "0:0"},
-			{name: "link that another account owns", owner: identity.other},
+			{name: "relative link that another account owns", owner: identity.other, relative: true},
 			// The dangling link names a directory that does not exist yet,
 			// and ARS's identity owns it.
 			{name: "dangling link that ARS's identity owns", owner: identity.user, targetSuffix: "-missing"},
+			// The link names, by a relative path, a directory outside its
+			// own directory that ARS's identity owns and that the rest of the
+			// check accepts, as K1's link did before it was pointed away. Its
+			// parent belongs to root, as /run does for /run/ars on the box.
+			{name: "relative link that another account owns, to a directory elsewhere that ARS's identity owns, in a directory root owns", owner: identity.other, elsewhereOwner: identity.user},
 		} {
 			arsStorageCases = append(arsStorageCases, testCase{
 				name:    "runtime directory that is a symbolic link refused for " + identity.name + ", " + link.name,
@@ -1177,12 +1190,12 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 				fakeUID: identity.fakeUID, fakeGID: identity.fakeGID,
 				wantEvents:     hostRefusalEvents,
 				refusal:        "ARS storage check failed: storage.runtime_dir must be a directory, not a symbolic link, because whoever owns the link can point it elsewhere before ARS starts: ",
-				arrange:        linkTestRuntimeDir(link.targetSuffix, link.owner),
+				arrange:        linkTestRuntimeDir(link.targetSuffix, link.owner, link.elsewhereOwner, link.relative),
 				runtimeSetting: func(runtime string) string { return runtime + "-link" },
 				refusalTailFor: func(storage, index string) string {
 					return testRuntimeDir(index) + "-link; write the path of a directory that ARS's identity owns"
 				},
-				after: requireTestRuntimeDirLinkKept(link.targetSuffix, link.owner),
+				after: requireTestRuntimeDirLinkKept(link.targetSuffix, link.owner, link.elsewhereOwner, link.relative),
 			})
 		}
 	}
@@ -2897,16 +2910,52 @@ func giveTestRuntimeDir(t *testing.T, docker testStorageCheckDocker, runtime, ow
 }
 
 // linkTestRuntimeDir arranges a link beside the runtime directory, named
-// ars-runtime-link, to the runtime directory with targetSuffix added to its
-// path: an empty suffix names the runtime directory, any other a path that
-// does not exist. The caller creates the link, and for any other owner, root
+// ars-runtime-link. Without an elsewhere owner, the link names the runtime
+// directory with targetSuffix added to its path: an empty suffix names the
+// runtime directory, any other a path that does not exist; relative makes it
+// name that path by its name alone. With an elsewhere owner, it names
+// testRuntimeDirElsewhere by a relative path: a new directory of mode 0755,
+// so that the caller can look inside after the check, which root in a
+// container hands to elsewhereOwner (UID:GID), in a new directory of mode
+// 0755 that root in a container then takes itself; both go back to the caller
+// for the cleanup. The caller creates the link, and for any other owner, root
 // in a container hands the link itself to owner (UID:GID).
-func linkTestRuntimeDir(targetSuffix, owner string) func(t *testing.T, storage, index string) {
+func linkTestRuntimeDir(targetSuffix, owner, elsewhereOwner string, relative bool) func(t *testing.T, storage, index string) {
 	return func(t *testing.T, storage, index string) {
-		if err := os.Symlink(testRuntimeDir(index)+targetSuffix, testRuntimeDir(index)+"-link"); err != nil {
+		caller := strconv.Itoa(os.Getuid()) + ":" + strconv.Itoa(os.Getgid())
+		target := testRuntimeDir(index) + targetSuffix
+		if relative {
+			target = filepath.Base(target)
+		}
+		if elsewhereOwner != "" {
+			elsewhere := testRuntimeDirElsewhere(index)
+			parent := filepath.Dir(elsewhere)
+			for _, dir := range []string{parent, elsewhere} {
+				if err := os.Mkdir(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			docker := requireTestStorageCheckDocker(t)
+			if elsewhereOwner != caller {
+				giveTestRuntimeDir(t, docker, elsewhere, elsewhereOwner)
+				t.Cleanup(func() { giveTestRuntimeDir(t, docker, elsewhere, caller) })
+			}
+			// Only the parent itself goes to root, not the directory in it.
+			docker.run(t, "run", "--rm", "--network", "none", "--user", "0:0", "-v", parent+":/parent",
+				"--entrypoint", "/bin/chown", testStorageCheckImage, "0:0", "/parent")
+			t.Cleanup(func() {
+				docker.run(t, "run", "--rm", "--network", "none", "--user", "0:0", "-v", parent+":/parent",
+					"--entrypoint", "/bin/chown", testStorageCheckImage, caller, "/parent")
+			})
+			target = testRuntimeDirElsewhereLink
+		}
+		if err := os.Symlink(target, testRuntimeDir(index)+"-link"); err != nil {
 			t.Fatal(err)
 		}
-		if owner == strconv.Itoa(os.Getuid())+":"+strconv.Itoa(os.Getgid()) {
+		if owner == caller {
 			return
 		}
 		docker := requireTestStorageCheckDocker(t)
@@ -2916,12 +2965,15 @@ func linkTestRuntimeDir(targetSuffix, owner string) func(t *testing.T, storage, 
 }
 
 // requireTestRuntimeDirLinkKept checks, after a refused check, that the
-// index is untouched; that the link linkTestRuntimeDir(targetSuffix, owner)
-// arranged is still a link that owner's UID owns, to the same path; that the
-// runtime directory is still the caller's empty directory of mode 0700, so
-// no runtime record was created through the link; and, for a dangling link,
-// that its target still does not exist.
-func requireTestRuntimeDirLinkKept(targetSuffix, owner string) func(t *testing.T, storage, index string, before testIndexSnapshot) {
+// index is untouched; that the link linkTestRuntimeDir(targetSuffix, owner,
+// elsewhereOwner, relative) arranged is still a link that owner's UID owns, to
+// the same path; that the runtime directory is still the caller's empty
+// directory of mode 0700, so no runtime record was created through the link;
+// for a dangling link, that its target still does not exist; and, for a link
+// to the directory elsewhere, that it is still the empty directory of mode
+// 0755 that elsewhereOwner's UID owns, in a directory of mode 0755 that root
+// owns.
+func requireTestRuntimeDirLinkKept(targetSuffix, owner, elsewhereOwner string, relative bool) func(t *testing.T, storage, index string, before testIndexSnapshot) {
 	return func(t *testing.T, storage, index string, before testIndexSnapshot) {
 		requireTestIndexUntouched(t, storage, index, before)
 		uid, err := strconv.ParseUint(strings.SplitN(owner, ":", 2)[0], 10, 32)
@@ -2936,8 +2988,15 @@ func requireTestRuntimeDirLinkKept(targetSuffix, owner string) func(t *testing.T
 		if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Uid != uint32(uid) || info.Mode()&os.ModeSymlink == 0 {
 			t.Fatalf("runtime directory link = %v, want the link that %d owns", info, uid)
 		}
-		if target, err := os.Readlink(runtime + "-link"); err != nil || target != runtime+targetSuffix {
-			t.Fatalf("runtime directory link points at %q (err=%v), want %q", target, err, runtime+targetSuffix)
+		wantTarget := runtime + targetSuffix
+		if relative {
+			wantTarget = filepath.Base(wantTarget)
+		}
+		if elsewhereOwner != "" {
+			wantTarget = testRuntimeDirElsewhereLink
+		}
+		if target, err := os.Readlink(runtime + "-link"); err != nil || target != wantTarget {
+			t.Fatalf("runtime directory link points at %q (err=%v), want %q", target, err, wantTarget)
 		}
 		info, err = os.Lstat(runtime)
 		if err != nil {
@@ -2954,8 +3013,42 @@ func requireTestRuntimeDirLinkKept(targetSuffix, owner string) func(t *testing.T
 				t.Fatalf("the refused check created the dangling link's target (err=%v)", err)
 			}
 		}
+		if elsewhereOwner != "" {
+			elsewhereUID, err := strconv.ParseUint(strings.SplitN(elsewhereOwner, ":", 2)[0], 10, 32)
+			if err != nil {
+				t.Fatal(err)
+			}
+			elsewhere := testRuntimeDirElsewhere(index)
+			info, err := os.Lstat(elsewhere)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Uid != uint32(elsewhereUID) || !info.IsDir() || info.Mode().Perm() != 0o755 {
+				t.Fatalf("directory elsewhere = %v, want the directory of mode 0755 that %d owns", info, elsewhereUID)
+			}
+			if entries, err := os.ReadDir(elsewhere); err != nil || len(entries) != 0 {
+				t.Fatalf("the refused check created %v in the directory elsewhere (err=%v)", entries, err)
+			}
+			info, err = os.Lstat(filepath.Dir(elsewhere))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Uid != 0 || !info.IsDir() || info.Mode().Perm() != 0o755 {
+				t.Fatalf("parent of the directory elsewhere = %v, want the directory of mode 0755 that root owns", info)
+			}
+		}
 	}
 }
+
+// testRuntimeDirElsewhere is ars-run/ars-runtime-elsewhere, a directory
+// outside the one that holds the runtime directory and its link, and
+// testRuntimeDirElsewhereLink is the relative path by which a link beside the
+// runtime directory names it.
+func testRuntimeDirElsewhere(index string) string {
+	return filepath.Join(filepath.Dir(filepath.Dir(testRuntimeDir(index))), "ars-run", "ars-runtime-elsewhere")
+}
+
+const testRuntimeDirElsewhereLink = "../ars-run/ars-runtime-elsewhere"
 
 // testRuntimeDir is the ARS runtime directory of a fixture whose index is
 // index: ars-runtime beside the index directory.
