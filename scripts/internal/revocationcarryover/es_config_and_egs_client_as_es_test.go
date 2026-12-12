@@ -280,7 +280,7 @@ func TestPackagesNamedShapes(t *testing.T) {
 // TestServedRevocationsIsTheCommandsOnlyRouteToEGS: the source pin of
 // servedRevocations holds only while it is the function that asks EGS. In
 // the command's own code it is: no other declaration names a package that
-// can open a connection, and servedRevocations is called once, where
+// networkPackage counts, and servedRevocations is called once, where
 // checkInEffect asks EGS (egsRouteProblems; audit 04 of #122, A04-1).
 func TestServedRevocationsIsTheCommandsOnlyRouteToEGS(t *testing.T) {
 	const dir = "scripts/internal/revocationcarryover"
@@ -306,12 +306,33 @@ func TestServedRevocationsIsTheCommandsOnlyRouteToEGS(t *testing.T) {
 	}
 }
 
-// networkPackage reports whether a package at path can open a connection:
-// crypto/tls, net and the packages under net/ (net/url, which only parses,
-// aside), and golang.org/x/net.
+// networkRoots are the packages networkPackage counts, each with the
+// packages under it: from the standard library crypto/tls, net and syscall;
+// golang.org/x/net; and the dependencies on es/admission's reviewed list
+// (which any production file may import without a review) that can open a
+// connection: golang.org/x/sys/unix, google.golang.org/grpc and
+// github.com/spiffe/go-spiffe/v2. In each, every package's name is the last
+// element of its import path, which egsRouteProblems takes as the local name
+// of an import without one.
+var networkRoots = []string{"crypto/tls", "net", "syscall", "golang.org/x/net", "golang.org/x/sys/unix", "google.golang.org/grpc", "github.com/spiffe/go-spiffe/v2"}
+
+// networkPackage reports whether a package at path is one of networkRoots or
+// under one, net/url (which only parses) aside. Held elsewhere, not here: an
+// import of cgo ("C"), of unsafe (which //go:linkname needs) or of a
+// dependency package outside es/admission's reviewed list changes the import
+// inventory that es/admission's TestOperationalGuardImportInventoryIsExact
+// holds for every production file of the module, this command's included.
+// Not claimed: os/exec and os.StartProcess, which start another program.
 func networkPackage(path string) bool {
-	return path == "crypto/tls" || path == "net" || strings.HasPrefix(path, "net/") && path != "net/url" ||
-		path == "golang.org/x/net" || strings.HasPrefix(path, "golang.org/x/net/")
+	if path == "net/url" {
+		return false
+	}
+	for _, root := range networkRoots {
+		if path == root || strings.HasPrefix(path, root+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // egsRouteProblems lists, for the non-test Go files of the command's package
@@ -434,7 +455,7 @@ func servedRevocations(d Settings) ([]string, error) {
 	}{
 		{"the command as it is", "", "", "", ""},
 		{"a second function that names net/http", "", "", "package main\n\nimport \"net/http\"\n\nfunc servedVia() { _ = &http.Client{} }\n", "servedVia names net/http (http.Client)"},
-		{"a copy in the same file, called instead", ask, "\tserved, err := servedRevocationsVia(egs)\n", "", "asks EGS with"},
+		{"checkInEffect calls another function instead", ask, "\tserved, err := servedRevocationsVia(egs)\n", "", "asks EGS with"},
 		{"net/http under a second import name", "\t\"os/exec\"\n)\n", "\t\"os/exec\"\n\tnethttp \"net/http\"\n)\n\nvar _ = nethttp.ProxyFromEnvironment\n", "", "(package level) names net/http (nethttp.ProxyFromEnvironment)"},
 		{"net/http with a dot", "\t\"os/exec\"\n", "\t. \"net/http\"\n\t\"os/exec\"\n", "", "imports net/http as ."},
 		{"net/http blank", "\t\"os/exec\"\n", "\t_ \"net/http\"\n\t\"os/exec\"\n", "", "imports net/http as _"},
@@ -442,7 +463,16 @@ func servedRevocations(d Settings) ([]string, error) {
 		{"net in another file", "", "", "package main\n\nimport \"net\"\n\nfunc dial() { _, _ = net.Dial(\"tcp\", \"egs:8443\") }\n", "dial names net (net.Dial)"},
 		{"a package under net/", "", "", "package main\n\nimport \"net/http/httputil\"\n\nvar _ = httputil.DumpRequest\n", "names net/http/httputil"},
 		{"a method of another type", "func checkInEffect(", "func (s source) get() { _ = http.Get }\n\nfunc checkInEffect(", "", "(source).get names net/http"},
-		{"servedRevocations called twice", "\t_ = served\n", "\t_ = served\n\t_, _ = servedRevocations(egs)\n", "", "checkInEffect mentions servedRevocations in: _, _ = servedRevocations(egs)"},
+		{"syscall in another file", "", "", "package main\n\nimport \"syscall\"\n\nfunc dial() { _, _ = syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0) }\n", "dial names syscall (syscall.Socket)"},
+		{"a package under golang.org/x/net", "", "", "package main\n\nimport \"golang.org/x/net/proxy\"\n\nfunc dialer() { _ = proxy.FromEnvironment() }\n", "dialer names golang.org/x/net/proxy (proxy.FromEnvironment)"},
+		{"golang.org/x/sys/unix", "", "", "package main\n\nimport \"golang.org/x/sys/unix\"\n\nfunc dial() { _, _ = unix.Socket(unix.AF_INET, unix.SOCK_STREAM, 0) }\n", "dial names golang.org/x/sys/unix (unix.Socket)"},
+		{"google.golang.org/grpc", "", "", "package main\n\nimport \"google.golang.org/grpc\"\n\nfunc dial() { _, _ = grpc.NewClient(\"egs:8443\") }\n", "dial names google.golang.org/grpc (grpc.NewClient)"},
+		{"a package under github.com/spiffe/go-spiffe/v2", "", "", "package main\n\nimport \"github.com/spiffe/go-spiffe/v2/workloadapi\"\n\nfunc source() { _ = workloadapi.NewX509Source }\n", "source names github.com/spiffe/go-spiffe/v2/workloadapi (workloadapi.NewX509Source)"},
+		{"a path that only begins as a root's does", "", "", "package main\n\nimport \"golang.org/x/networking\"\n\nfunc dial() { _ = networking.Dial }\n", ""},
+		{"a copy whose name begins with servedRevocations, called after the one call", "\t_ = served\n", "\t_ = served\n\tserved, err = servedRevocationsVia(egs)\n", "package main\n\nimport \"net/http\"\n\nfunc servedRevocationsVia(d Settings) ([]string, error) {\n\t_ = &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}}\n\treturn nil, nil\n}\n", "servedRevocationsVia names net/http (http.Client)"},
+		{"servedRevocations mentioned again in checkInEffect", "\t_ = served\n", "\t_ = served\n\t_, _ = servedRevocations(egs)\n", "", "checkInEffect mentions servedRevocations in: _, _ = servedRevocations(egs)"},
+		{"the one call twice in checkInEffect", "\t_ = served\n", "\t_ = served\n\tif err == nil {\n\t\tserved, err := servedRevocations(egs)\n\t\t_, _ = served, err\n\t}\n", "", "checkInEffect asks EGS with \"served, err := servedRevocations(egs)\" 2 times; want once"},
+		{"the one call in another function", "func checkInEffect(", "func again(egs Settings) error {\n\tserved, err := servedRevocations(egs)\n\t_ = served\n\treturn err\n}\n\nfunc checkInEffect(", "", "again mentions servedRevocations in: served, err := servedRevocations(egs)"},
 		{"servedRevocations called from elsewhere", "func checkInEffect(", "func again(egs Settings) { _, _ = servedRevocations(egs) }\n\nfunc checkInEffect(", "", "again mentions servedRevocations"},
 		{"servedRevocations taken as a value", "func checkInEffect(", "var ask = servedRevocations\n\nfunc checkInEffect(", "", "(package level) mentions servedRevocations in: (not in a statement)"},
 		{"another statement asks EGS", ask, "\tserved, err := servedRevocations(egs.Other)\n", "", "asks EGS with"},
