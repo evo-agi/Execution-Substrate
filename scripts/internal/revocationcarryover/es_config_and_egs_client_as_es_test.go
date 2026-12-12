@@ -121,9 +121,9 @@ func TestAppliesEveryEGSClientSettingOfES(t *testing.T) {
 // Not claimed: process-wide settings the command's binary runs with (a
 // //go:debug line, the GODEBUG variable), code inside a package it imports,
 // and what ES's observability.WrapRoundTripper does around its transport.
-// Another program the command could start to ask EGS is held by
-// TestServedRevocationsIsTheCommandsOnlyRouteToEGS: only unitState may start
-// one, and only systemctlPath.
+// TestServedRevocationsIsTheCommandsOnlyRouteToEGS refuses the shapes, listed
+// at egsRouteProblems, by which the command's own code could ask EGS another
+// way, and only those.
 func TestBuildsItsEGSClientWithTheFieldsESSets(t *testing.T) {
 	const esRel, commandRel = "es/admission/service.go", "scripts/internal/revocationcarryover/main.go"
 	if got := funcSource(t, esRel, "newDependencyClient"); got != wantDependencyClient {
@@ -279,15 +279,14 @@ func TestPackagesNamedShapes(t *testing.T) {
 	}
 }
 
-// TestServedRevocationsIsTheCommandsOnlyRouteToEGS: the source pin of
-// servedRevocations holds only while it is the function that asks EGS. In
-// the command's own code it is: no other declaration names a package that
-// networkPackage counts, servedRevocations is called once, where
-// checkInEffect asks EGS (audit 04 of #122, A04-1), and no other program can
-// be started to ask EGS instead (check 05 of #122, O05-1): only unitState,
-// pinned here whole with the packages it names, may name os/exec, and the
-// program it starts, systemctlPath, is named nowhere else but in its
-// declaration (egsRouteProblems).
+// TestServedRevocationsIsTheCommandsOnlyRouteToEGS ties the source pin of
+// servedRevocations to the code that runs (audit 04 of #122, A04-1; check 05,
+// O05-1; check 06, N06-1). In the command's non-test files it refuses exactly
+// the shapes egsRouteProblems lists, and it pins unitState, the one function
+// they let start a program, whole with the packages it names. It refuses
+// nothing else: other shapes, for example code inside a package the command
+// imports, a process-wide setting, or the environment the program unitState
+// starts inherits, pass.
 func TestServedRevocationsIsTheCommandsOnlyRouteToEGS(t *testing.T) {
 	const dir = "scripts/internal/revocationcarryover"
 	entries, err := os.ReadDir(testutil.Path(dir))
@@ -366,13 +365,13 @@ const wantUnitState = `func unitState(unit string) (unitStart, error) {
 var networkRoots = []string{"crypto/tls", "net", "syscall", "golang.org/x/net", "golang.org/x/sys/unix", "google.golang.org/grpc", "github.com/spiffe/go-spiffe/v2"}
 
 // networkPackage reports whether a package at path is one of networkRoots or
-// under one, net/url (which only parses) aside. Held elsewhere, not here: an
-// import of cgo ("C"), of unsafe (which //go:linkname needs) or of a
-// dependency package outside es/admission's reviewed list changes the import
-// inventory that es/admission's TestOperationalGuardImportInventoryIsExact
-// holds for every production file of the module, this command's included.
-// os/exec and os.StartProcess, which start another program, have rules of
-// their own in egsRouteProblems.
+// under one, net/url (which only parses) aside. It counts these and no other
+// package: log/syslog, for example, can open a connection and is not counted.
+// Held elsewhere, not here: an import of cgo ("C"), of unsafe (which
+// //go:linkname needs) or of a dependency package outside es/admission's
+// reviewed list changes the import inventory that es/admission's
+// TestOperationalGuardImportInventoryIsExact holds for every production file
+// of the module, this command's included.
 func networkPackage(path string) bool {
 	if path == "net/url" {
 		return false
@@ -386,18 +385,36 @@ func networkPackage(path string) bool {
 }
 
 // egsRouteProblems lists, for the non-test Go files of the command's package
-// in sources (by path), each way the command's own code could reach EGS other
-// than through servedRevocations: a declaration other than servedRevocations
-// that names a package networkPackage reports (by import path, so a second
-// import name counts); such a package or os/exec imported with a dot or a
-// blank name, or os with a dot; each mention of servedRevocations other than
-// its one call in checkInEffect, "served, err := servedRevocations(egs)"; and
-// each way to start another program but unitState's: a declaration other
-// than unitState that names os/exec, any declaration that names
-// os.StartProcess, and a mention of systemctlPath other than in unitState
-// and in its declaration, var systemctlPath = "/usr/bin/systemctl". It does
-// not claim code inside a package the command imports or process-wide
-// settings: TestEGSRouteShapes lists one of each.
+// in sources (by path), these shapes and no other:
+//   - a declaration other than servedRevocations that names a package
+//     networkPackage counts (by import path, so a second import name counts);
+//   - a dot or blank import of such a package or of os/exec, and a dot
+//     import of os;
+//   - an import of a package startsAProgram reports;
+//   - a mention of servedRevocations other than its one call in
+//     checkInEffect, "served, err := servedRevocations(egs)", and that call
+//     made other than once;
+//   - a declaration other than unitState that names os/exec, and any
+//     declaration that names os.StartProcess;
+//   - a mention of systemctlPath other than in unitState and in its
+//     declaration, var systemctlPath = "/usr/bin/systemctl".
+//
+// Every other shape passes, for example code inside a package the command
+// imports, a process-wide setting (a //go:debug line), an environment
+// variable the program unitState starts inherits, and a package that can
+// open a connection but is not counted (log/syslog); TestEGSRouteShapes lists
+// these as passing.
+// startsAProgram reports whether the standard-library package at path starts
+// a program itself: go/build (it runs GOROOT/bin/go, and GOROOT is a field
+// its caller sets) and go/importer (it runs gccgo from PATH). Of the
+// importable standard-library packages of Go 1.26.5, those that depend on
+// os/exec are os/exec, go/build, go/importer, net/http/cgi and net/http/fcgi
+// (go list -deps); networkPackage counts net/http/cgi and net/http/fcgi, and
+// egsRouteProblems has a rule of its own for os/exec.
+func startsAProgram(path string) bool {
+	return path == "go/build" || path == "go/importer"
+}
+
 func egsRouteProblems(sources map[string]string) ([]string, error) {
 	var problems []string
 	calls := 0
@@ -412,6 +429,9 @@ func egsRouteProblems(sources map[string]string) ([]string, error) {
 			importPath, err := strconv.Unquote(spec.Path.Value)
 			if err != nil {
 				return nil, err
+			}
+			if startsAProgram(importPath) {
+				problems = append(problems, rel+" imports "+importPath+", which starts a program itself")
 			}
 			local := importPath[strings.LastIndex(importPath, "/")+1:]
 			if spec.Name != nil {
@@ -499,8 +519,8 @@ func egsRouteProblems(sources map[string]string) ([]string, error) {
 }
 
 // TestEGSRouteShapes runs egsRouteProblems on a small package shaped like
-// the command's: each rule refuses its shape, and what it does not claim is
-// listed as passing.
+// the command's: each rule refuses its shapes, and some shapes no rule
+// refuses are listed as passing.
 func TestEGSRouteShapes(t *testing.T) {
 	const base = `package main
 
@@ -581,8 +601,15 @@ func servedRevocations(d Settings) ([]string, error) {
 		{"systemctlPath read at package level", "func checkInEffect(", "var other = systemctlPath\n\nfunc checkInEffect(", "", "(package level) mentions systemctlPath in: var other = systemctlPath"},
 		{"os imported blank", "", "", "package main\n\nimport _ \"os\"\n", ""},
 		{"an os function other than StartProcess", "", "", "package main\n\nimport \"os\"\n\nfunc proxy() string { return os.Getenv(\"HTTPS_PROXY\") }\n", ""},
+		{"systemctlPath set in a function whose name begins with unitState", "", "", "package main\n\nfunc unitStateVia() { systemctlPath = \"/bin/true\" }\n", "unitStateVia mentions systemctlPath in: systemctlPath = \"/bin/true\""},
+		{"go/build in another file", "", "", "package main\n\nimport \"go/build\"\n\nfunc find(root string) error {\n\tcontext := build.Default\n\tcontext.GOROOT = root\n\t_, err := context.Import(\"egs\", \"/\", 0)\n\treturn err\n}\n", "p/via.go imports go/build, which starts a program itself"},
+		{"go/importer under another import name", "", "", "package main\n\nimport (\n\t\"go/token\"\n\n\tload \"go/importer\"\n)\n\nfunc find() { _ = load.ForCompiler(token.NewFileSet(), \"gccgo\", nil) }\n", "p/via.go imports go/importer, which starts a program itself"},
+		{"go/importer blank", "", "", "package main\n\nimport _ \"go/importer\"\n", "p/via.go imports go/importer, which starts a program itself"},
+		{"a package under go/build", "", "", "package main\n\nimport \"go/build/constraint\"\n\nfunc parse() { _, _ = constraint.Parse(\"//go:build linux\") }\n", ""},
 		{"not claimed: a package it imports", "", "", "package main\n\nimport \"example.com/egsclient\"\n\nfunc servedVia() { _ = egsclient.Get() }\n", ""},
 		{"not claimed: a process-wide setting", "", "", "//go:debug tlsrsakex=1\n\npackage main\n", ""},
+		{"not claimed: the environment the program unitState starts inherits", "", "", "package main\n\nimport \"os\"\n\nfunc init() { _ = os.Setenv(\"LD_PRELOAD\", \"/tmp/hook.so\") }\n", ""},
+		{"not claimed: a package that can open a connection but is not counted", "", "", "package main\n\nimport \"log/syslog\"\n\nfunc dial() { _, _ = syslog.Dial(\"tcp\", \"egs.invalid:514\", syslog.LOG_INFO, \"carry-over\") }\n", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			main := base
