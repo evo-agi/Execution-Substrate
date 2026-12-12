@@ -951,8 +951,8 @@ EOF
   run_phase normal-shell-execute run_guest_stdin <<'EOF'
 cd "$GUEST_REPO_ROOT"
 source "$GUEST_PROOF_DIR/env.sh"
-export OPERATOR_CERT="$CONTROL_PLANE_CERT"
-export OPERATOR_KEY="$CONTROL_PLANE_KEY"
+export CALLER_CERT="$CONTROL_PLANE_CERT"
+export CALLER_KEY="$CONTROL_PLANE_KEY"
 export FETCH_RESULT=1
 scripts/60_execute_loop.sh "$GUEST_PROOF_DIR/control_plane_normal_shell_runtime.input.json"
 EOF
