@@ -412,6 +412,30 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			},
 		},
 		{
+			// K1's own shape: another account squatted the name with a link
+			// it owns. The owner of the link plays no part in the refusal.
+			name: "runtime directory that is a symbolic link another account owns refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal:        "ARS storage check failed: storage.runtime_dir must be a directory, not a symbolic link, because whoever owns the link can point it elsewhere before ARS starts: ",
+			arrange:        linkTestRuntimeDirOwnedBy("4242:4343"),
+			runtimeSetting: func(runtime string) string { return runtime + "-link" },
+			refusalTailFor: func(storage, index string) string {
+				return testRuntimeDir(index) + "-link; write the path of a directory that ARS's identity owns"
+			},
+			after: requireTestRuntimeDirLinkOwnedBy(4242),
+		},
+		{
+			// Root may own the runtime directory, but not a link at its name:
+			// the refusal holds whoever owns the link.
+			name: "runtime directory that is a symbolic link root owns refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal:        "ARS storage check failed: storage.runtime_dir must be a directory, not a symbolic link, because whoever owns the link can point it elsewhere before ARS starts: ",
+			arrange:        linkTestRuntimeDirOwnedBy("0:0"),
+			runtimeSetting: func(runtime string) string { return runtime + "-link" },
+			refusalTailFor: func(storage, index string) string {
+				return testRuntimeDir(index) + "-link; write the path of a directory that ARS's identity owns"
+			},
+			after: requireTestRuntimeDirLinkOwnedBy(0),
+		},
+		{
 			name: "runtime directory that is a file refused", idMode: "real", wantEvents: hostRefusalEvents,
 			refusal: "ARS storage check failed: storage.runtime_dir is not a directory: ",
 			arrange: func(t *testing.T, storage, index string) {
@@ -2869,6 +2893,39 @@ func giveTestRuntimeDir(t *testing.T, docker testStorageCheckDocker, runtime, ow
 
 // testRuntimeDir is the ARS runtime directory of a fixture whose index is
 // index: ars-runtime beside the index directory.
+// linkTestRuntimeDirOwnedBy arranges a link to the runtime directory beside
+// it, named ars-runtime-link, and has root in a container hand the link
+// itself to owner.
+func linkTestRuntimeDirOwnedBy(owner string) func(t *testing.T, storage, index string) {
+	return func(t *testing.T, storage, index string) {
+		if err := os.Symlink(testRuntimeDir(index), testRuntimeDir(index)+"-link"); err != nil {
+			t.Fatal(err)
+		}
+		docker := requireTestStorageCheckDocker(t)
+		docker.run(t, "run", "--rm", "--network", "none", "--user", "0:0", "-v", filepath.Dir(testRuntimeDir(index))+":/parent",
+			"--entrypoint", "/bin/chown", testStorageCheckImage, "-h", owner, "/parent/ars-runtime-link")
+	}
+}
+
+// requireTestRuntimeDirLinkOwnedBy checks, after a refused check, that the
+// index is untouched, that the link is still a link that uid owns, and that
+// no runtime record was created through it.
+func requireTestRuntimeDirLinkOwnedBy(uid uint32) func(t *testing.T, storage, index string, before testIndexSnapshot) {
+	return func(t *testing.T, storage, index string, before testIndexSnapshot) {
+		requireTestIndexUntouched(t, storage, index, before)
+		info, err := os.Lstat(testRuntimeDir(index) + "-link")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Uid != uid || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("runtime directory link = %v, want the link that %d owns", info, uid)
+		}
+		if _, err := os.Lstat(filepath.Join(testRuntimeDir(index), "ars-sync-state")); !os.IsNotExist(err) {
+			t.Fatalf("the refused check created a runtime record through the link (err=%v)", err)
+		}
+	}
+}
+
 func testRuntimeDir(index string) string {
 	return filepath.Join(filepath.Dir(filepath.Dir(index)), "ars-runtime")
 }
