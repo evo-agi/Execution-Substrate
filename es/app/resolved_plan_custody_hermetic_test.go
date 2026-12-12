@@ -432,8 +432,9 @@ func startResolvedPlanCustodyHermeticStack(t *testing.T, handler http.Handler) *
 			AllowedSPIFFEPathPrefixes: []string{"service/execution"},
 		},
 		Storage: arsconfig.StorageConfig{
-			RootDir:   arsRootDir,
-			IndexFile: indexPath,
+			RootDir:    arsRootDir,
+			IndexFile:  indexPath,
+			RuntimeDir: t.TempDir(),
 		},
 	}
 	arsService, err := arsapp.New(arsCfg)

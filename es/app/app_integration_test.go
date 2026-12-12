@@ -668,8 +668,9 @@ func startDependencyStack(t *testing.T, opts stackOptions) *testStack {
 			AllowedSPIFFEPathPrefixes: []string{"service/execution"},
 		},
 		Storage: arsconfig.StorageConfig{
-			RootDir:   rootDir,
-			IndexFile: indexPath,
+			RootDir:    rootDir,
+			IndexFile:  indexPath,
+			RuntimeDir: t.TempDir(),
 		},
 	}
 	arsService, err := arsapp.New(arsCfg)

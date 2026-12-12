@@ -126,17 +126,20 @@ until then this section describes current behavior.
 - `authorization.allowed_spiffe_path_prefixes`
 - `storage.root_dir`
 - `storage.index_file`
+- `storage.runtime_dir`
 
 ### Required external dependencies
 
 - local filesystem storage for blobs
 - local filesystem index file for artifact registration
+- a runtime directory for ARS alone, on a file system that only a reboot clears where the host has one
 
 ### Minimal valid configuration
 
 - `storage.root_dir` must point to a writable directory
 - `storage.index_file` must point to a writable file path
-- in bring-up, ARS runs as the operator's UID and primary GID; before starting ARS, `scripts/02_start_ars.sh` (and `scripts/01_bringup.sh up`, before any service) refuses unless `storage.root_dir` and `storage.index_file` are absolute and in normal form (ARS opens them exactly as written, while its mounts use the normal form), creates a missing storage root as the operator, refuses unless the index file exists as a regular file, not a symbolic link, and then does what ARS does with its storage in a short-lived container that runs exactly as ARS will: the same image, the same UID:GID with no supplementary groups, the same mounts, and ARS's container name, so Docker refuses the check while an ARS container still exists. In it, the check searches every directory on the way to the storage root and the index directory, creates and removes a file in the index directory and in every storage directory, finds its file again by listing each storage directory, reads the index and every stored file, refuses any symbolic link or special file below the storage root (ARS never creates one), and last rewrites the index the way ARS does (a new `0600` file with the same content, renamed over it), so the kernel decides each step for that identity. The check starts no process per directory and takes seconds even at ARS's full `sha256/xx/yy` fan-out of 65,794 directories, and `scripts/01_bringup.sh up` starts ARS's readiness wait only once ARS's launcher has passed its own run of the check
+- `storage.runtime_dir` must point to an existing directory in which ARS's identity can create, read and write its runtime record `ars-sync-state`; ARS does not start otherwise. The record must be a regular file, not a symbolic link, and group and others must not be able to write the directory or the record (`contracts.md` section 6). ARS records a failed sync there first, so that a restart before the host reboots keeps its writes stopped (`contracts.md` section 6). It belongs to one ARS, and is meant to be on a file system that only a reboot clears, apart from the storage: on Linux a directory under `/run`. Under systemd, give it with `RuntimeDirectory=` and `RuntimeDirectoryPreserve=yes`, or with a `tmpfiles.d` rule, because a runtime directory removed when ARS stops loses the record. The record carries the host's boot ID, so a directory that survives a reboot also works, as in a supported-local proof root, which keeps it at `<proof root>/ars-runtime`
+- in bring-up, ARS runs as the operator's UID and primary GID; before starting ARS, `scripts/02_start_ars.sh` (and `scripts/01_bringup.sh up`, before any service) refuses unless `storage.root_dir` and `storage.index_file` are absolute and in normal form (ARS opens them exactly as written, while its mounts use the normal form), creates a missing storage root as the operator, refuses unless the index file exists as a regular file, not a symbolic link, refuses unless `storage.runtime_dir` is absolute and in normal form and creates it as the operator with mode `0700` when it is missing, refuses a runtime directory, or a runtime record in it, that group or others can write, as ARS does, or that an account other than ARS's identity owns (root may own the directory), refuses a runtime directory that is a symbolic link (whoever owns the link could point it elsewhere before ARS starts), and then does what ARS does with its storage in a short-lived container that runs exactly as ARS will: the same image, the same UID:GID with no supplementary groups, the same mounts, and ARS's container name, so Docker refuses the check while an ARS container still exists. In it, the check searches every directory on the way to the storage root and the index directory, creates and removes a file in the index directory and in every storage directory, finds its file again by listing each storage directory and the index directory (ARS opens each of them for reading to sync it after a write), reads the index and every stored file, refuses any symbolic link or special file below the storage root (ARS never creates one), refuses a runtime record that is a symbolic link or not a regular file, opens ARS's runtime record in the runtime directory for reading and writing, creating it empty with mode `0600` when it is missing, as ARS does at startup, and last rewrites the index the way ARS does (a new `0600` file with the same content, renamed over it), so the kernel decides each step for that identity. The check starts no process per directory and takes seconds even at ARS's full `sha256/xx/yy` fan-out of 65,794 directories, and `scripts/01_bringup.sh up` starts ARS's readiness wait only once ARS's launcher has passed its own run of the check
 - `security.bootstrap_issuer_common_name` must name the legacy/bootstrap issuer that ARS rejects on both read and write paths
 - `authorization.allowed_spiffe_path_prefixes` must allow ES and other intended readers
 - ARS validates each allowed SPIFFE path prefix at startup with the same rule as AGS and ES (see the ES section below and `contracts.md` section 3A)
@@ -1163,6 +1166,21 @@ repo-derived ARS runtime inputs remain:
 - systemd unit path `/etc/systemd/system/ars.service`
 - systemd drop-in dir `/etc/systemd/system/ars.service.d`
 - systemd drop-in path `/etc/systemd/system/ars.service.d/10-account.conf`
+
+An ARS built from the current tree also needs `storage.runtime_dir` (see the
+ARS section above), which this landed step neither sets in `ars.json` nor
+gives a directory for, and which the ARS the box runs today refuses as an
+unknown field. So the box's ARS upgrade adds both together with the new
+binary: `"runtime_dir": "/run/ars"` in `ars.json`'s `storage`, and
+`RuntimeDirectory=ars`, `RuntimeDirectoryMode=0700` and
+`RuntimeDirectoryPreserve=yes` in the unit's drop-in, so that systemd creates
+`/run/ars` for `ars:ars` and keeps it until the host reboots. Until then an ARS
+from the current tree does not start on the box. Those three lines go in a
+drop-in of their own, such as
+`/etc/systemd/system/ars.service.d/20-runtime-directory.conf`, not in
+`10-account.conf`, because a later run of this step writes `10-account.conf`
+again with only `User`, `Group` and `UMask`. One upgrade step changes the
+binary, the `ars.json` field and that drop-in together.
 
 The repo-owned host-local hardening command for that landed ARS de-root step is
 `scripts/remote_alpha_harden_ars_service.sh`. It must be run as root,

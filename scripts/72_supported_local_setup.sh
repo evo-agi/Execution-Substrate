@@ -1402,6 +1402,12 @@ blob_path.parent.mkdir(parents=True, exist_ok=True)
 blob_path.write_bytes(blob_bytes)
 digest_file.write_text(digest + "\n", encoding="utf-8")
 index_path.write_text("{}\n", encoding="utf-8")
+# ARS records a failed sync in its runtime directory first
+# (.docs/system_overview/contracts.md, section 6). A proof root keeps it
+# beside the storage: the record carries the host's boot ID, so a directory
+# that survives a reboot works too.
+ars_runtime = proof_dir / "ars-runtime"
+ars_runtime.mkdir(mode=0o700, exist_ok=True)
 # The renderer serializes the two roots already provisioned by setup. It does
 # not create, adopt, or normalize execution state.
 
@@ -1414,7 +1420,7 @@ ars_cfg = {
     },
     "security": {"bootstrap_issuer_common_name": "Bootstrap Root CA Example"},
     "authorization": {"allowed_spiffe_path_prefixes": ["service/execution", "service/artifact-governance", "operator/local"]},
-    "storage": {"root_dir": str(ars_storage), "index_file": str(index_path)},
+    "storage": {"root_dir": str(ars_storage), "index_file": str(index_path), "runtime_dir": str(ars_runtime)},
 }
 egs_cfg = {
     "http": {"bind_address": "127.0.0.1", "port": egs_port, "read_timeout_seconds": 5, "write_timeout_seconds": 5, "shutdown_timeout_seconds": 5},

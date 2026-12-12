@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -34,6 +35,13 @@ const (
 	codePublishForbidden = "publish_forbidden"
 	codeArtifactConflict = "artifact_fact_conflict"
 	builderServiceName   = "artifact-governance"
+
+	// maxRegistryAnswerBytes is the most AGS reads of any answer body from
+	// the artifact registry: its health answer and its refusals of an upload
+	// or a registration. ARS's answers are a few hundred bytes; a longer one
+	// is cut there, so a registry that answers without end cannot make AGS
+	// buffer it.
+	maxRegistryAnswerBytes = 64 << 10
 )
 
 var labeledSHA256DigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
@@ -187,7 +195,7 @@ func (s *Service) Publish(ctx context.Context, caller CallerIdentity, req Publis
 
 	for _, upload := range uploads {
 		if err := s.arsClient.putBlob(ctx, upload.digest, upload.data); err != nil {
-			return PublishResult{}, &Error{Status: http.StatusServiceUnavailable, Code: codeDependencyError, Message: err.Error()}
+			return PublishResult{}, registryUnavailable(ctx, err)
 		}
 	}
 
@@ -195,7 +203,7 @@ func (s *Service) Publish(ctx context.Context, caller CallerIdentity, req Publis
 		DiscoveryDigest:  discoveryDigest,
 		DescriptorDigest: descriptorDigest,
 	}); err != nil {
-		return PublishResult{}, registrationError(artifactDigest, err)
+		return PublishResult{}, registrationError(ctx, artifactDigest, err)
 	}
 
 	return PublishResult{
@@ -218,7 +226,7 @@ func (s *Service) Publish(ctx context.Context, caller CallerIdentity, req Publis
 // route's other 409 answers are about a referenced blob (missing, not
 // matching its digest, or not JSON), a storage failure like every other
 // failure, which keeps the dependency error.
-func registrationError(artifactDigest string, err error) *Error {
+func registrationError(ctx context.Context, artifactDigest string, err error) *Error {
 	var refused *registryStatusError
 	if errors.As(err, &refused) && refused.alreadyRegistered(artifactDigest) {
 		return &Error{
@@ -230,7 +238,85 @@ func registrationError(artifactDigest string, err error) *Error {
 			),
 		}
 	}
-	return &Error{Status: http.StatusServiceUnavailable, Code: codeDependencyError, Message: err.Error()}
+	return registryUnavailable(ctx, err)
+}
+
+// registryUnavailable is the publish error for an upload or a registration
+// that failed for any other reason. Its message names the step and the
+// registry's status, or says that the registry did not answer, and never
+// carries the registry's answer or the transport error: those are details of
+// AGS's dependency, not of the caller's request. For the operator, AGS logs
+// one artifact_registry_failure event with the inbound request's trace ID:
+// the step, and the registry's status with the error and digest of its JSON
+// answer, or the transport error. It never logs the answer itself, as
+// .docs/system_overview/observability.md requires of response bodies.
+func registryUnavailable(ctx context.Context, err error) *Error {
+	event := registryFailureEvent{
+		Event:      "artifact_registry_failure",
+		Service:    builderServiceName,
+		Dependency: "artifact-registry",
+	}
+	if trace, ok := observability.TraceContextFromContext(ctx); ok {
+		event.TraceID = trace.TraceID
+		event.RequestID = trace.RequestID
+	}
+	message := "AGS could not send its request to the artifact registry; publish again once the artifact registry is reachable"
+	var refused *registryStatusError
+	var unanswered *registryRequestError
+	switch {
+	case errors.As(err, &refused):
+		event.Operation = refused.operation
+		event.Status = refused.status
+		event.AnswerBytes = &refused.bodyBytes
+		event.AnswerTruncated = refused.truncated
+		var answer arscontract.ArtifactErrorResponse
+		if json.Unmarshal([]byte(refused.body), &answer) == nil {
+			event.RegistryError = cutLogField(answer.Error)
+			if isLabeledSHA256Digest(answer.Digest) {
+				event.RegistryDigest = answer.Digest
+			}
+		}
+		message = fmt.Sprintf("the artifact registry answered %d to %s; publish again once the artifact registry is healthy", refused.status, refused.operation)
+	case errors.As(err, &unanswered):
+		event.Operation = unanswered.operation
+		event.Error = cutLogField(unanswered.err.Error())
+		message = fmt.Sprintf("the artifact registry did not answer %s; publish again once the artifact registry is reachable", unanswered.operation)
+	default:
+		event.Error = cutLogField(err.Error())
+	}
+	if line, marshalErr := json.Marshal(event); marshalErr == nil {
+		log.Print(string(line))
+	}
+	return &Error{Status: http.StatusServiceUnavailable, Code: codeDependencyError, Message: message}
+}
+
+// maxLogFieldBytes bounds each free-text field of registryFailureEvent.
+const maxLogFieldBytes = 512
+
+func cutLogField(value string) string {
+	if len(value) > maxLogFieldBytes {
+		return value[:maxLogFieldBytes]
+	}
+	return value
+}
+
+// registryFailureEvent is the log line registryUnavailable writes. JSON
+// encoding escapes any control character, so no field can start another log
+// line. AnswerBytes is how much of the registry's answer AGS read, at most
+// maxRegistryAnswerBytes, and AnswerTruncated says whether there was more.
+type registryFailureEvent struct {
+	Event           string `json:"event"`
+	TraceID         string `json:"trace_id,omitempty"`
+	RequestID       string `json:"request_id,omitempty"`
+	Service         string `json:"service"`
+	Dependency      string `json:"dependency"`
+	Operation       string `json:"operation,omitempty"`
+	Status          int    `json:"status,omitempty"`
+	RegistryError   string `json:"registry_error,omitempty"`
+	RegistryDigest  string `json:"registry_digest,omitempty"`
+	AnswerBytes     *int   `json:"answer_bytes,omitempty"`
+	AnswerTruncated bool   `json:"answer_truncated,omitempty"`
+	Error           string `json:"error,omitempty"`
 }
 
 func (s *Service) buildArtifactEvidence(
@@ -398,7 +484,7 @@ func (c *dependencyClient) checkReady(ctx context.Context) bool {
 		return false
 	}
 	var payload dependencyHealthResponse
-	decoder := json.NewDecoder(response.Body)
+	decoder := json.NewDecoder(io.LimitReader(response.Body, maxRegistryAnswerBytes))
 	if err := decoder.Decode(&payload); err != nil {
 		return false
 	}
@@ -412,15 +498,15 @@ func (c *dependencyClient) putBlob(ctx context.Context, digest string, data []by
 		return fmt.Errorf("build blob upload request: %w", err)
 	}
 
+	operation := "the upload of blob " + digest
 	response, err := c.client.Do(request)
 	if err != nil {
-		return fmt.Errorf("upload blob %s: %w", digest, err)
+		return &registryRequestError{operation: operation, err: err}
 	}
 	defer response.Body.Close()
 
 	if response.StatusCode != http.StatusCreated && response.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(response.Body)
-		return fmt.Errorf("upload blob %s: unexpected status %d body=%s", digest, response.StatusCode, strings.TrimSpace(string(body)))
+		return newRegistryStatusError(operation, response)
 	}
 	return nil
 }
@@ -438,29 +524,62 @@ func (c *dependencyClient) registerArtifact(ctx context.Context, requestBody ars
 	}
 	request.Header.Set("Content-Type", "application/json")
 
+	operation := "the registration of discovery record " + requestBody.DiscoveryDigest
 	response, err := c.client.Do(request)
 	if err != nil {
-		return fmt.Errorf("register discovery %s: %w", requestBody.DiscoveryDigest, err)
+		return &registryRequestError{operation: operation, err: err}
 	}
 	defer response.Body.Close()
 
 	if response.StatusCode != http.StatusCreated && response.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(response.Body)
-		return &registryStatusError{
-			operation: "register discovery " + requestBody.DiscoveryDigest,
-			status:    response.StatusCode,
-			body:      strings.TrimSpace(string(body)),
-		}
+		return newRegistryStatusError(operation, response)
 	}
 	return nil
 }
 
 // registryStatusError is an artifact registry answer with an unexpected
-// HTTP status, as opposed to a request that never got an answer.
+// HTTP status, as opposed to a request that never got an answer. body is the
+// answer's body as AGS read it, without surrounding white space: at most
+// maxRegistryAnswerBytes, which bodyBytes counts, and truncated says whether
+// the answer was longer.
 type registryStatusError struct {
 	operation string
 	status    int
 	body      string
+	bodyBytes int
+	truncated bool
+}
+
+// newRegistryStatusError reads at most maxRegistryAnswerBytes of the
+// answer's body. A read that fails keeps what it read before the failure.
+func newRegistryStatusError(operation string, response *http.Response) *registryStatusError {
+	body, _ := io.ReadAll(io.LimitReader(response.Body, maxRegistryAnswerBytes+1))
+	truncated := len(body) > maxRegistryAnswerBytes
+	if truncated {
+		body = body[:maxRegistryAnswerBytes]
+	}
+	return &registryStatusError{
+		operation: operation,
+		status:    response.StatusCode,
+		body:      strings.TrimSpace(string(body)),
+		bodyBytes: len(body),
+		truncated: truncated,
+	}
+}
+
+// registryRequestError is a request to the artifact registry that got no
+// answer: it could not be sent, or the connection failed or timed out.
+type registryRequestError struct {
+	operation string
+	err       error
+}
+
+func (e *registryRequestError) Error() string {
+	return e.operation + ": " + e.err.Error()
+}
+
+func (e *registryRequestError) Unwrap() error {
+	return e.err
 }
 
 // alreadyRegistered reports whether the registry answered that its index
@@ -479,7 +598,7 @@ func (e *registryStatusError) alreadyRegistered(artifactDigest string) bool {
 }
 
 func (e *registryStatusError) Error() string {
-	return fmt.Sprintf("%s: unexpected status %d body=%s", e.operation, e.status, e.body)
+	return fmt.Sprintf("%s: the artifact registry answered %d: %q", e.operation, e.status, e.body)
 }
 
 func (c *dependencyClient) get(ctx context.Context, path string) (*http.Response, error) {

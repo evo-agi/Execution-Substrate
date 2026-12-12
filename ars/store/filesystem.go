@@ -1,7 +1,6 @@
 package store
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -107,54 +106,37 @@ func (s *FilesystemStore) Write(digest string, data []byte) (bool, error) {
 				Actual: existingDigest,
 			}
 		}
-		if bytes.Equal(existing, data) {
-			return false, nil
-		}
 
 		// A valid blob is already stored at this digest. The content-addressed
 		// contract treats the digest as authoritative, so this is an idempotent
-		// success even if the caller re-sends equivalent content via a different
-		// byte representation path.
+		// success. An earlier ARS process may have stopped before syncing the
+		// stored blob, or its sync may have failed, and a sync of the stored
+		// file now could succeed without writing it (see durable.go). So ARS
+		// writes the blob again from the uploaded bytes, which equal the stored
+		// ones, before it reports it as stored.
+		if err := WriteFileAtomically(blobPath, data, ".ars-upload-", s.rootDir); err != nil {
+			return false, fmt.Errorf("store blob again: %w", err)
+		}
 		return false, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return false, fmt.Errorf("read existing blob: %w", err)
 	}
 
+	// Once writes are stopped, a new blob changes nothing on the disk, not
+	// even its shard directories.
+	if err := SyncFailure(); err != nil {
+		return false, fmt.Errorf("store blob: %w", err)
+	}
 	if err := os.MkdirAll(filepath.Dir(blobPath), 0o755); err != nil {
 		return false, fmt.Errorf("create blob directory: %w", err)
 	}
 
-	tempFile, err := os.CreateTemp(filepath.Dir(blobPath), ".ars-upload-*")
-	if err != nil {
-		return false, fmt.Errorf("create temp blob: %w", err)
+	// The syncs reach up to the storage root, because MkdirAll may just have
+	// created the shard directories.
+	if err := WriteFileAtomically(blobPath, data, ".ars-upload-", s.rootDir); err != nil {
+		return false, fmt.Errorf("store blob: %w", err)
 	}
-
-	tempPath := tempFile.Name()
-	cleanupTemp := true
-	defer func() {
-		if cleanupTemp {
-			_ = os.Remove(tempPath)
-		}
-	}()
-
-	if _, err := tempFile.Write(data); err != nil {
-		tempFile.Close()
-		return false, fmt.Errorf("write temp blob: %w", err)
-	}
-	if err := tempFile.Chmod(0o600); err != nil {
-		tempFile.Close()
-		return false, fmt.Errorf("chmod temp blob: %w", err)
-	}
-	if err := tempFile.Close(); err != nil {
-		return false, fmt.Errorf("close temp blob: %w", err)
-	}
-
-	if err := os.Rename(tempPath, blobPath); err != nil {
-		return false, fmt.Errorf("commit blob: %w", err)
-	}
-
-	cleanupTemp = false
 	return true, nil
 }
 
