@@ -189,7 +189,7 @@ func TestRemoteAlphaAGSHardeningPassWritesSummaryAndDropIn(t *testing.T) {
 	configPath := filepath.Join(tmpDir, "ags.json")
 	if err := os.WriteFile(configPath, []byte(fmt.Sprintf(`{
   "http": {
-    "bind_address": "192.168.1.156",
+    "bind_address": "10.0.0.10",
     "port": 8444
   },
   "tls": {

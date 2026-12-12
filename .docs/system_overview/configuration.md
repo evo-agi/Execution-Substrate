@@ -1069,7 +1069,7 @@ repo-derived AGS runtime inputs remain:
 - binary path `/usr/local/lib/execution-substrate/bin/ags`
 - config path `/etc/execution-substrate/ags.json`
 - healthcheck env path `/etc/execution-substrate/healthcheck.env`
-- AGS bind `https://192.168.1.156:8444`
+- AGS bind `https://<box LAN address>:8444`
 - AGS server cert `/etc/execution-substrate/tls/ags-server-cert.pem`
 - AGS server key `/etc/execution-substrate/tls/ags-server-key.pem`
 - AGS client CA bundle `/etc/execution-substrate/tls/combined-service-ca-bundle.pem`
