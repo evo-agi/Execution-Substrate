@@ -80,7 +80,7 @@ func TestRequestSizeLimitsDocsContract(t *testing.T) {
 	assertContainsAll(t, "Bring-Up runbook request size limits", runbook,
 		"or AGS or ES refused a request as too long with `413 request_too_large`: an artifact payload over 32 MiB, the most the artifact registry stores as one blob, or a `:prepare` or `:submit` request over 256 KiB. |",
 		"For `request_too_large`, publish a smaller payload, or pass large run inputs in the artifact payload or a mount, not in `argv`, `env` or `annotations`. |",
-		"the input row says what `413 request_too_large` means: AGS refuses an artifact payload over 32 MiB, the most the artifact registry stores as one blob, and ES refuses a `:prepare` or `:submit` request over 256 KiB, before either decodes it.",
+		"the input row says what `413 request_too_large` means: AGS refuses an artifact payload over 32 MiB, the most the artifact registry stores as one blob, and ES refuses a `:prepare` or `:submit` request over 256 KiB, before either decodes it. No step's commands changed (PR #126).",
 	)
 }
 
