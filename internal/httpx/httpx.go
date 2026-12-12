@@ -17,6 +17,11 @@ func DecodeStrictJSON(reader io.Reader, target any) error {
 	}
 	var trailing json.RawMessage
 	if err := decoder.Decode(&trailing); err != io.EOF {
+		// A body that passes its limit after a complete document is too
+		// long, not malformed.
+		if BodyTooLarge(err) {
+			return err
+		}
 		return errors.New("trailing data after first JSON document")
 	}
 	return nil
@@ -25,6 +30,43 @@ func DecodeStrictJSON(reader io.Reader, target any) error {
 func DecodeStrictJSONAndClose(body io.ReadCloser, target any) error {
 	defer body.Close()
 	return DecodeStrictJSON(body, target)
+}
+
+// ReadBody reads the body of r, and refuses one longer than maxBytes with an
+// *http.MaxBytesError (see BodyTooLarge): before it reads anything when the
+// request declares a longer body (Content-Length), and otherwise as soon as
+// the body passes maxBytes, so it reads at most one byte past maxBytes.
+func ReadBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, error) {
+	body, err := limitBody(w, r, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	return io.ReadAll(body)
+}
+
+// DecodeStrictJSONBody is DecodeStrictJSON on the body of r, which it bounds
+// as ReadBody does.
+func DecodeStrictJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, target any) error {
+	body, err := limitBody(w, r, maxBytes)
+	if err != nil {
+		return err
+	}
+	return DecodeStrictJSON(body, target)
+}
+
+// BodyTooLarge reports whether err is the refusal by ReadBody or
+// DecodeStrictJSONBody of a body longer than their limit.
+func BodyTooLarge(err error) bool {
+	var tooLarge *http.MaxBytesError
+	return errors.As(err, &tooLarge)
+}
+
+func limitBody(w http.ResponseWriter, r *http.Request, maxBytes int64) (io.Reader, error) {
+	if r.ContentLength > maxBytes {
+		return nil, &http.MaxBytesError{Limit: maxBytes}
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	return r.Body, nil
 }
 
 func WriteJSON(w http.ResponseWriter, status int, payload any) {

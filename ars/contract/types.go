@@ -19,6 +19,13 @@ type ArtifactErrorResponse struct {
 // not JSON). ARS writes it and AGS reads it from this one definition.
 const ArtifactAlreadyRegisteredError = "artifact already registered with different digests"
 
+// MaxBlobBytes is the largest blob ARS stores and AGS uploads: 32 MiB, the
+// largest artifact payload ES runs (ES reads a primary payload up to this
+// size and refuses a longer one). ARS reads no request body longer than this,
+// and AGS uploads no blob longer than this. Each of the three holds a whole
+// blob in memory, so a larger limit needs them to stream blobs first.
+const MaxBlobBytes int64 = 32 << 20
+
 const (
 	ArtifactDiscoverySchemaVersion  = "v1"
 	ArtifactDescriptorSchemaVersion = "v1"

@@ -335,8 +335,9 @@ observation. Later source and native evidence has its own scope; neither proof
 inheritance nor a repeat follows automatically without a concrete unaccepted
 interaction for a selected operational claim.
 
-**Bounded material and custody rules:** dependency JSON and admission-policy
-payloads are each limited to 256 KiB; primary Submit payload to 32 MiB;
+**Bounded material and custody rules:** `:prepare` and `:submit` request
+bodies, dependency JSON and admission-policy payloads are each limited to
+256 KiB; primary Submit payload to 32 MiB, the most ARS stores as one blob;
 per-mount compressed transport and extracted regular-file bodies to 8 MiB,
 with 32 MiB aggregate limits for each; complete decompressed tar streams to
 16 MiB per mount and 64 MiB aggregate, including headers and trailing bytes;
@@ -830,8 +831,10 @@ following bounded slice rules without beginning the later semantic-plan repair:
 
 - ES bounds discovery, evidence, workload-zone runtime-config, and trust-model
   dependency JSON bodies to 256 KiB each before strict decoding.
+- ES bounds each `:prepare` and `:submit` request body to the same 256 KiB
+  before strict decoding and refuses a longer one with `413 request_too_large`.
 - The Admission Policy Layer payload remains bounded to 256 KiB; the primary
-  Submit payload is bounded to 32 MiB.
+  Submit payload is bounded to 32 MiB, the most ARS stores as one blob.
 - Governed mount transport remains 8 MiB per mount and 32 MiB aggregate.
   Extracted regular-file bodies remain 8 MiB per mount and 32 MiB aggregate.
   The complete decompressed tar stream is additionally bounded to 16 MiB per
