@@ -525,6 +525,130 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 		{
 			name: "runtime record that group and others can read accepted", idMode: "real", wantUser: callerUser, wantEvents: launchEvents,
 			arrange: writeTestRuntimeRecord(0o644),
+			// The check changes the mode only of a record it created.
+			after: func(t *testing.T, storage, index string, before testIndexSnapshot) {
+				path := filepath.Join(testRuntimeDir(index), "ars-sync-state")
+				info, err := os.Lstat(path)
+				if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o644 {
+					t.Fatalf("runtime record = %v (err=%v), want the regular file of mode 0644 the fixture made", info, err)
+				}
+				if got, err := os.ReadFile(path); err != nil || string(got) != testRuntimeRecordContent {
+					t.Fatalf("the check changed the runtime record (err=%v)", err)
+				}
+			},
+		},
+		// Another account that owns the runtime directory or the record
+		// can change its mode at any moment, so the directory must belong
+		// to ARS's identity or to root, and the record to ARS's identity.
+		// The refused directory holds a record of ARS's identity, which the
+		// mode rules alone accept; so does the accepted one of root.
+		{
+			name: "runtime directory that another account owns refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal: "ARS storage check failed: ARS cannot use storage.runtime_dir, which another account owns: ",
+			arrange: func(t *testing.T, storage, index string) {
+				writeTestRuntimeRecord(0o600)(t, storage, index)
+				docker := requireTestStorageCheckDocker(t)
+				docker.run(t, "run", "--rm", "--network", "none", "--user", "0:0", "-v", testRuntimeDir(index)+":/runtime",
+					"--entrypoint", "/bin/sh", testStorageCheckImage, "-c", "chown 4242:4343 /runtime && chmod 0755 /runtime")
+				t.Cleanup(func() { giveTestRuntimeDir(t, docker, testRuntimeDir(index), callerUser) })
+			},
+			refusalTailFor: func(storage, index string) string {
+				return testRuntimeDir(index) + "; use a directory that ARS's identity " + callerUser + " owns"
+			},
+			after: requireTestIndexUntouched,
+		},
+		{
+			name: "runtime directory that root owns accepted", idMode: "real", wantUser: callerUser, wantEvents: launchEvents,
+			arrange: func(t *testing.T, storage, index string) {
+				writeTestRuntimeRecord(0o600)(t, storage, index)
+				docker := requireTestStorageCheckDocker(t)
+				docker.run(t, "run", "--rm", "--network", "none", "--user", "0:0", "-v", testRuntimeDir(index)+":/runtime",
+					"--entrypoint", "/bin/sh", testStorageCheckImage, "-c", "chown 0:0 /runtime && chmod 0755 /runtime")
+				t.Cleanup(func() { giveTestRuntimeDir(t, docker, testRuntimeDir(index), callerUser) })
+			},
+		},
+		{
+			name: "runtime record that another account owns refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal: "ARS storage check failed: ARS cannot use its runtime record, which another account owns: ",
+			arrange: func(t *testing.T, storage, index string) {
+				writeTestRuntimeRecord(0o644)(t, storage, index)
+				docker := requireTestStorageCheckDocker(t)
+				docker.run(t, "run", "--rm", "--network", "none", "--user", "0:0", "-v", testRuntimeDir(index)+":/runtime",
+					"--entrypoint", "/bin/chown", testStorageCheckImage, "4242:4343", "/runtime/ars-sync-state")
+				t.Cleanup(func() { giveTestRuntimeDir(t, docker, testRuntimeDir(index), callerUser) })
+			},
+			refusalTailFor: func(storage, index string) string {
+				return filepath.Join(testRuntimeDir(index), "ars-sync-state") + "; remove it, and the check creates the record"
+			},
+			after: requireTestRuntimeRecordUntouched(0o644),
+		},
+		{
+			// Root may own the runtime directory, but not the record, which
+			// ARS's identity must be able to write without group or other
+			// write bits.
+			name: "runtime record that root owns refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal: "ARS storage check failed: ARS cannot use its runtime record, which another account owns: ",
+			arrange: func(t *testing.T, storage, index string) {
+				writeTestRuntimeRecord(0o644)(t, storage, index)
+				docker := requireTestStorageCheckDocker(t)
+				docker.run(t, "run", "--rm", "--network", "none", "--user", "0:0", "-v", testRuntimeDir(index)+":/runtime",
+					"--entrypoint", "/bin/chown", testStorageCheckImage, "0:0", "/runtime/ars-sync-state")
+				t.Cleanup(func() { giveTestRuntimeDir(t, docker, testRuntimeDir(index), callerUser) })
+			},
+			refusalTailFor: func(storage, index string) string {
+				return filepath.Join(testRuntimeDir(index), "ars-sync-state") + "; remove it, and the check creates the record"
+			},
+			after: requireTestRuntimeRecordUntouched(0o644),
+		},
+		{
+			// The owner rule binds only a regular record: a link that another
+			// account owns is refused as a link, with the link's advice.
+			name: "runtime record that is a link another account owns refused as a link", idMode: "real", wantEvents: checkRefusalEvents,
+			refusal: "ARS storage check failed: ARS cannot use its runtime record, which is a symbolic link or not a regular file: ",
+			arrange: func(t *testing.T, storage, index string) {
+				docker := requireTestStorageCheckDocker(t)
+				docker.run(t, "run", "--rm", "--network", "none", "--user", "0:0", "-v", testRuntimeDir(index)+":/runtime",
+					"--entrypoint", "/bin/sh", testStorageCheckImage, "-c", "ln -s /dev/null /runtime/ars-sync-state && chown -h 4242:4343 /runtime/ars-sync-state")
+			},
+			refusalTailFor: testRuntimeRecordRefusalTail,
+			after:          requireTestIndexUntouched,
+		},
+		{
+			// The record is judged by the UID of ARS's identity, not the
+			// caller's: here the identity, not the caller, owns a record in
+			// a runtime directory of the identity that the caller can search.
+			name: "runtime record of a container identity other than the caller accepted", idMode: "fake", fakeUID: "4242", fakeGID: "4343", wantUser: "4242:4343", wantEvents: launchEvents,
+			arrange: func(t *testing.T, storage, index string) {
+				for path, mode := range map[string]os.FileMode{filepath.Dir(index): 0o777, index: 0o644, storage: 0o777} {
+					if err := os.Chmod(path, mode); err != nil {
+						t.Fatal(err)
+					}
+				}
+				docker := requireTestStorageCheckDocker(t)
+				docker.run(t, "run", "--rm", "--network", "none", "--user", "0:0", "-v", testRuntimeDir(index)+":/runtime",
+					"--entrypoint", "/bin/sh", testStorageCheckImage, "-c", "chmod 0755 /runtime && umask 077 && : > /runtime/ars-sync-state && chown 4242:4343 /runtime/ars-sync-state")
+			},
+			after: func(t *testing.T, storage, index string, before testIndexSnapshot) {
+				info, err := os.Lstat(filepath.Join(testRuntimeDir(index), "ars-sync-state"))
+				stat, ok := info.Sys().(*syscall.Stat_t)
+				if err != nil || !ok || stat.Uid != 4242 || info.Mode().Perm() != 0o600 {
+					t.Fatalf("runtime record = %v (err=%v), want the identity's 0600 record the fixture made", info, err)
+				}
+			},
+		},
+		{
+			name: "runtime record the check creates under a default ACL has mode 0600", idMode: "real", wantUser: callerUser, wantEvents: launchEvents, needsSetfacl: true,
+			arrange: func(t *testing.T, storage, index string) {
+				if output, err := exec.Command("setfacl", "-d", "-m", "u:4242:rwx", testRuntimeDir(index)).CombinedOutput(); err != nil {
+					t.Fatalf("setfacl: %v: %s", err, output)
+				}
+			},
+			after: func(t *testing.T, storage, index string, before testIndexSnapshot) {
+				info, err := os.Lstat(filepath.Join(testRuntimeDir(index), "ars-sync-state"))
+				if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+					t.Fatalf("runtime record = %v (err=%v), want the empty file of mode 0600 ARS would create", info, err)
+				}
+			},
 		},
 		{
 			name: "relative runtime directory refused", idMode: "real", wantEvents: hostRefusalEvents,
@@ -1088,7 +1212,7 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 					if err := os.Mkdir(runtime, 0o700); err != nil {
 						t.Fatal(err)
 					}
-					if docker.path != "" && test.idMode == "fake" && test.fakeUID != callerUID && test.fakeUID != "0" {
+					if docker.path != "" && test.idMode == "fake" && test.fakeUID != callerUID {
 						giveTestRuntimeDir(t, docker, runtime, test.fakeUID+":"+test.fakeGID)
 						t.Cleanup(func() { giveTestRuntimeDir(t, docker, runtime, callerUser) })
 					}
@@ -1510,6 +1634,18 @@ exec "$ROOT_REAL_PYTHON" "$@"
 		"curl":  "#!/bin/sh\nprintf 'unexpected curl\\n' >> \"$ROOT_EVENTS\"\nexit 97\n",
 	}
 	fakeUID, fakeGID, _ := strings.Cut(fakeID, ":")
+	// The runtime directory must belong to ARS's identity, so for a fake
+	// identity root hands it one, as the launcher fixture does.
+	if fakeID != "" && runsCheck {
+		runtime := filepath.Join(proof, "ars-runtime")
+		if err := os.Mkdir(runtime, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		giveTestRuntimeDir(t, docker, runtime, fakeUID+":"+fakeGID)
+		t.Cleanup(func() {
+			giveTestRuntimeDir(t, docker, runtime, strconv.Itoa(os.Getuid())+":"+strconv.Itoa(os.Getgid()))
+		})
+	}
 	if fakeID != "" {
 		fakes["id"] = "#!/bin/sh\ncase \"$*\" in\n  -u) echo " + fakeUID + " ;;\n  -g) echo " + fakeGID + " ;;\n  *) exit 96 ;;\nesac\n"
 	}

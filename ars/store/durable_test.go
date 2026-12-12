@@ -1082,7 +1082,7 @@ func TestARSDoesNotStartWhenGroupOrOthersCanWriteItsRuntimeRecord(t *testing.T) 
 			t.Fatalf("directory %v: the refused start created its runtime record (%v)", mode, err)
 		}
 	}
-	for _, mode := range []os.FileMode{0o755, 0o711, 0o750, 0o705, 0o700} {
+	for _, mode := range []os.FileMode{0o755, 0o711, 0o750, 0o705, 0o700, 0o755 | os.ModeSticky, 0o700 | os.ModeSticky} {
 		clearSyncFailure(t)
 		dir := dirWithMode(mode)
 		link := filepath.Join(t.TempDir(), "link")

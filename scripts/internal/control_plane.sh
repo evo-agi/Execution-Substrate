@@ -178,8 +178,9 @@ control_plane_operator_user() {
 # that Docker refuses the check while an ARS container still exists. The
 # kernel, and on macOS Docker Desktop's file sharing, therefore decides every
 # step for that identity, with whatever groups Docker gives it, through the
-# mounts ARS will see; nothing about owners, groups, modes, ACLs or the sticky
-# rule is emulated.
+# mounts ARS will see. Apart from the owner and mode rule for ARS's runtime
+# directory and record, which the host step below applies itself, nothing
+# about owners, groups, modes, ACLs or the sticky rule is emulated.
 #
 # On the host, as the caller, the check only reads the config:
 # storage.root_dir, storage.index_file and storage.runtime_dir must be
@@ -192,8 +193,10 @@ control_plane_operator_user() {
 # source as root), and the index file must already exist as a regular file,
 # not a symbolic link (ARS refuses to start without it, and replaces it with a
 # regular file at its first write). A runtime directory, or a runtime record
-# in it, that group or others can write is refused, as ARS refuses it: another
-# account could then clear a failed sync that ARS recorded there.
+# in it, that group or others can write is refused, as ARS refuses it, and so
+# is a runtime directory that another account than ARS's identity or root
+# owns, or a record that another account owns: another account could then
+# clear a failed sync that ARS recorded there.
 #
 # In the container, as ARS's identity, it then:
 #   1. changes into every directory on the way to the storage root and to the
@@ -214,7 +217,8 @@ control_plane_operator_user() {
 #      regular file (ARS opens it without following a link and uses only a
 #      regular file), and opens the record for reading and writing, creating
 #      it empty with mode 0600 when it is missing, as ARS does at startup (an
-#      empty record holds no failed sync);
+#      empty record holds no failed sync); a chmod of the record it created
+#      keeps that mode where a default ACL on the directory would widen it;
 #   5. last, only when everything above passed, writes the index the way ARS
 #      does: a new 0600 file with the index's current content, renamed over
 #      it. The index then belongs to ARS's identity, as after ARS's first write.
@@ -262,6 +266,7 @@ if user_match is None:
     print(f"{prefix}: the container identity must be numeric UID:GID, got {sys.argv[2]!r}", file=sys.stderr)
     raise SystemExit(1)
 IDENTITY = f"{user_match.group(1)}:{user_match.group(2)}"
+IDENTITY_UID = int(user_match.group(1))
 IMAGE = sys.argv[3]
 CONTAINER_NAME = sys.argv[4]
 MOUNT_SPECS = sys.argv[5:]
@@ -358,6 +363,15 @@ except OSError:
     record_info = None
 if record_info is not None and stat.S_ISREG(record_info.st_mode) and record_info.st_mode & 0o022:
     refuse("ARS cannot use its runtime record, which group or others can write", f"{record}; remove the group and other write permission from it")
+# Another account that owns the runtime directory, or the record, can change
+# its mode at any moment, so ARS's mode check alone does not keep it out: the
+# directory must belong to ARS's identity or to root, and a regular record in
+# it to ARS's identity. The host sees the real owner, also where Docker
+# Desktop shares the directory, which ARS in its container may not.
+if runtime_info.st_uid not in (IDENTITY_UID, 0):
+    refuse("ARS cannot use storage.runtime_dir, which another account owns", f"{runtime}; use a directory that ARS's identity {IDENTITY} owns")
+if record_info is not None and stat.S_ISREG(record_info.st_mode) and record_info.st_uid != IDENTITY_UID:
+    refuse("ARS cannot use its runtime record, which another account owns", f"{record}; remove it, and the check creates the record")
 
 # A refusal of the probe is one record, the only thing it prints on stdout:
 # REFUSE, the kind, the message and the path, separated by tabs. The path
@@ -509,11 +523,16 @@ exec 3>&-
 rm -f -- "$list"
 list=
 reach "$runtime" runtime "ARS cannot search this directory on its way to storage.runtime_dir"
+created=
+[ -e "$runtime/ars-sync-state" ] || created=1
 if [ -L "$runtime/ars-sync-state" ] || { [ -e "$runtime/ars-sync-state" ] && [ ! -f "$runtime/ars-sync-state" ]; }; then
   refuse "runtime record" "$runtime/ars-sync-state" "ARS cannot use its runtime record, which is a symbolic link or not a regular file"
 fi
 umask 077
 true 2>/dev/null 4<> "$runtime/ars-sync-state" || refuse runtime "$runtime/ars-sync-state" "ARS cannot open its runtime record for reading and writing"
+# A default ACL on the directory overrides the umask; ARS's own 0600 create
+# leaves the ACL mask empty, and so does this chmod of the record just made.
+[ -z "$created" ] || chmod 600 "$runtime/ars-sync-state" 2>/dev/null || refuse runtime "$runtime/ars-sync-state" "ARS cannot set the mode of its runtime record"
 current_tmp=$(mktemp -p "$dir" .artifact-index-check.XXXXXX 2>/dev/null) || {
   current_tmp=
   refuse "index directory" "$dir" "ARS cannot create files in this directory"

@@ -896,6 +896,12 @@ func byPathOwnershipChangeLines(source string) []string {
 // that the same root shell has just created exclusively in the root-owned
 // /etc/nomad.d.
 //
+// control_plane.sh's fourth line (ES #117) is the ARS storage probe's chmod
+// 600 of the runtime record it has just created, as ARS's identity in its
+// container (not root), in a runtime directory that the host step has
+// required to belong to that identity or to root and that no one else can
+// write.
+//
 // remote_alpha_rotate_signing_keys.sh's two lines came with ES PR #76 and
 // are the text of its refusals (the advice to hand the clone to root, and
 // to make it writable by no one else); the wrapper changes no owner or
@@ -906,7 +912,7 @@ var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/70_linux_setup.sh":                                       8,
 	"scripts/72_supported_local_setup.sh":                             7,
 	"scripts/73_supported_local_proof.sh":                             1,
-	"scripts/internal/control_plane.sh":                               3,
+	"scripts/internal/control_plane.sh":                               4,
 	"scripts/internal/nomad_acl.sh":                                   1,
 	"scripts/internal/remote_alpha_deploy_es_binaries.sh":             14,
 	"scripts/internal/remote_alpha_es_service_tls_renew.sh":           7,
