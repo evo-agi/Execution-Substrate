@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -13,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -433,8 +435,13 @@ type Service struct {
 	nomadClient              *nomadClient
 	admissionPolicyEvaluator AdmissionPolicyEvaluator
 
-	mu         sync.RWMutex
-	trustModel *egscontract.RuntimeTrustPolicy
+	mu sync.RWMutex
+	// trustModel and trustSequence are the trust lists and the sequence of
+	// the newest trust model this Service has accepted from EGS: a later
+	// answer must carry a higher sequence, or this sequence with these lists
+	// (currentTrustModel). They live as long as the process.
+	trustModel    *egscontract.RuntimeTrustPolicy
+	trustSequence int64
 	// Private operational authority is commissioned only by the unwired handoff.
 	// trustModelVerified and trustModelOwner say that this Service loaded and
 	// verified its trust model itself; Service.mu protects them.
@@ -472,13 +479,13 @@ type healthResponse struct {
 	Ready  bool   `json:"ready"`
 }
 
-type signedRuntimeTrustResponse struct {
-	RuntimeTrust  egscontract.RuntimeTrustPolicy `json:"runtime_trust"`
-	Algorithm     string                         `json:"algorithm"`
-	KeyID         string                         `json:"key_id"`
-	PayloadDigest string                         `json:"payload_digest"`
-	Signature     string                         `json:"signature"`
-	Publication   json.RawMessage                `json:"publication,omitempty"`
+// signedNoncedTrustModelResponse is EGS's answer on its v2 trust model route
+// (.docs/system_overview/contracts.md, section 8).
+type signedNoncedTrustModelResponse struct {
+	TrustModel egscontract.NoncedTrustModel `json:"trust_model"`
+	Algorithm  string                       `json:"algorithm"`
+	KeyID      string                       `json:"key_id"`
+	Signature  string                       `json:"signature"`
 }
 
 type artifactRegistryErrorResponse struct {
@@ -626,11 +633,13 @@ func validateSPIREWorkloadAPISocketPathConfigShape(path string) error {
 	return nil
 }
 
+// Initialize accepts the first trust model before ES serves: ES does not start
+// without a trust model it can verify.
 func (s *Service) Initialize(ctx context.Context) error {
 	if s.operational.Commissioned() {
 		return fmt.Errorf("private operational authority is already commissioned or withdrawn")
 	}
-	normalized, err := s.fetchVerifiedTrustModel(ctx)
+	served, sequence, err := s.fetchVerifiedNoncedTrustModel(ctx)
 	if err != nil {
 		return err
 	}
@@ -642,7 +651,10 @@ func (s *Service) Initialize(ctx context.Context) error {
 		s.mu.Unlock()
 		return fmt.Errorf("private operational authority was commissioned during trust load")
 	}
-	s.trustModel = &normalized
+	if err := s.acceptTrustModel(served, sequence); err != nil {
+		s.mu.Unlock()
+		return err
+	}
 	s.trustModelVerified = true
 	s.trustModelOwner = s
 	s.mu.Unlock()
@@ -650,48 +662,101 @@ func (s *Service) Initialize(ctx context.Context) error {
 	return nil
 }
 
-// fetchVerifiedTrustModel requests the signed runtime trust model from EGS,
-// verifies its envelope and returns the normalized policy. It reads and
-// changes no Service state; Initialize and the private operational
-// confirmation are its only callers.
-func (s *Service) fetchVerifiedTrustModel(ctx context.Context) (egscontract.RuntimeTrustPolicy, error) {
+// fetchVerifiedNoncedTrustModel asks EGS for the v2 trust model with a nonce
+// drawn for this request alone, and returns its normalized trust lists and
+// their sequence. It refuses an answer that is not strictly the v2 shape,
+// that answers another nonce, whose sequence or lists are outside their
+// rules, or whose signature does not verify under verification.trust_model.
+// It reads and changes no Service state but the dependency and the key, and
+// it holds no lock. currentTrustModel, Initialize, commission, advance and
+// the confirmation are its callers.
+func (s *Service) fetchVerifiedNoncedTrustModel(ctx context.Context) (egscontract.RuntimeTrustPolicy, int64, error) {
+	if s.egsClient == nil || s.egsClient.client == nil || s.trustModelVerifier == nil {
+		return egscontract.RuntimeTrustPolicy{}, 0, errors.New("trust model v2: no EGS client")
+	}
+	var drawn [egscontract.NoncedTrustModelNonceBytes]byte
+	if _, err := rand.Read(drawn[:]); err != nil {
+		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("trust model v2: draw nonce: %w", err)
+	}
+	nonce := base64.RawURLEncoding.EncodeToString(drawn[:])
 	requestCtx, cancel := context.WithTimeout(ctx, s.egsClient.client.Timeout)
 	defer cancel()
-
-	response, err := s.egsClient.get(requestCtx, "/v1/trust-model")
+	response, err := s.egsClient.getWithQuery(requestCtx, egscontract.NoncedTrustModelPath,
+		url.Values{egscontract.NoncedTrustModelNonceParameter: {nonce}})
 	if err != nil {
-		return egscontract.RuntimeTrustPolicy{}, fmt.Errorf("fetch trust model: %w", err)
+		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("fetch trust model v2: %w", err)
 	}
 	defer response.Body.Close()
-
 	if response.StatusCode != http.StatusOK {
-		return egscontract.RuntimeTrustPolicy{}, fmt.Errorf("fetch trust model: unexpected status %d", response.StatusCode)
+		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("fetch trust model v2: unexpected status %d", response.StatusCode)
 	}
-
-	var payload signedRuntimeTrustResponse
+	var payload signedNoncedTrustModelResponse
 	if err := decodeBoundedJSONResponse(response, &payload); err != nil {
-		return egscontract.RuntimeTrustPolicy{}, fmt.Errorf("decode trust model response: %w", err)
+		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("decode trust model v2: %w", err)
 	}
-	if err := payload.RuntimeTrust.Validate(); err != nil {
-		return egscontract.RuntimeTrustPolicy{}, fmt.Errorf("validate trust model: %w", err)
+	if payload.TrustModel.Nonce != nonce {
+		return egscontract.RuntimeTrustPolicy{}, 0, errors.New("trust model v2 answers another nonce")
 	}
-
-	canonical, err := payload.RuntimeTrust.CanonicalBytes()
+	// CanonicalBytes validates the format, the nonce's spelling, the
+	// sequence's range and the lists before it encodes them.
+	canonical, err := payload.TrustModel.CanonicalBytes()
 	if err != nil {
-		return egscontract.RuntimeTrustPolicy{}, fmt.Errorf("canonicalize trust model: %w", err)
+		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("validate trust model v2: %w", err)
 	}
-	if err := s.verifyTrustModelEnvelope(payload, canonical); err != nil {
-		return egscontract.RuntimeTrustPolicy{}, fmt.Errorf("verify trust model: %w", err)
+	if err := s.trustModelVerifier.verifyDetached(canonical, payload.KeyID, payload.Algorithm, payload.Signature); err != nil {
+		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("verify trust model v2: %w", err)
 	}
-
-	return payload.RuntimeTrust.Normalized(), nil
+	return payload.TrustModel.RuntimeTrust.Normalized(), payload.TrustModel.Sequence, nil
 }
 
+// currentTrustModel returns the trust lists an admission enforces: EGS's
+// answer to a request with a nonce of its own, verified and accepted. So a
+// change of the lists EGS serves applies to the next admission, without an ES
+// restart. It refuses when EGS cannot be asked or its answer does not verify,
+// and when acceptTrustModel refuses the answer. It holds no lock while it asks
+// EGS.
+func (s *Service) currentTrustModel(ctx context.Context) (egscontract.RuntimeTrustPolicy, error) {
+	served, sequence, err := s.fetchVerifiedNoncedTrustModel(ctx)
+	if err != nil {
+		return egscontract.RuntimeTrustPolicy{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.acceptTrustModel(served, sequence); err != nil {
+		return egscontract.RuntimeTrustPolicy{}, err
+	}
+	return snapshotRuntimeTrustModel(served), nil
+}
+
+// acceptTrustModel compares a verified answer with the newest trust model
+// this Service has accepted. An answer under a higher sequence becomes the
+// newest. An answer under the newest sequence must carry the same lists. An
+// answer under a lower sequence is refused: ES does not go back to older
+// trust while it runs. The caller holds Service.mu.
+func (s *Service) acceptTrustModel(served egscontract.RuntimeTrustPolicy, sequence int64) error {
+	switch {
+	case sequence < s.trustSequence:
+		return fmt.Errorf("EGS serves trust sequence %d, older than sequence %d, which this ES already used: "+
+			"set EGS's update_revision above %d and restart EGS", sequence, s.trustSequence, s.trustSequence)
+	case sequence == s.trustSequence && s.trustModel != nil:
+		held, heldErr := s.trustModel.CanonicalBytes()
+		next, nextErr := served.CanonicalBytes()
+		if heldErr != nil || nextErr != nil || !bytes.Equal(held, next) {
+			return fmt.Errorf("EGS serves other trust lists under sequence %d, which this ES already used with its own lists: "+
+				"raise EGS's update_revision and restart EGS", sequence)
+		}
+		return nil
+	}
+	accepted := snapshotRuntimeTrustModel(served)
+	s.trustModel = &accepted
+	s.trustSequence = sequence
+	return nil
+}
+
+// Health asks ARS whether it is ready and asks EGS for the trust model the way
+// an admission does, so TrustModelLoaded says whether an admission could get
+// a trust model now.
 func (s *Service) Health(ctx context.Context) HealthSnapshot {
-	// TODO: This milestone slice fetches TrustModel only at startup and does not
-	// 		 treat live EGS reachability as a runtime readiness dependency afterward.
-	// 		 If a later slice introduces background TrustModel refresh or LKG behavior,
-	// 		 revisit ES /health semantics explicitly instead of expanding them by drift.
 	type result struct {
 		ok bool
 	}
@@ -702,15 +767,15 @@ func (s *Service) Health(ctx context.Context) HealthSnapshot {
 		arsCh <- result{ok: s.arsClient.checkReady(ctx)}
 	}()
 
+	_, trustErr := s.currentTrustModel(ctx)
+	if trustErr != nil {
+		log.Printf("es health: trust model unavailable: %v", trustErr)
+	}
 	arsResult := <-arsCh
-
-	s.mu.RLock()
-	loaded := s.trustModel != nil
-	s.mu.RUnlock()
 
 	return HealthSnapshot{
 		ArtifactRegistryHealthy: arsResult.ok,
-		TrustModelLoaded:        loaded,
+		TrustModelLoaded:        trustErr == nil,
 	}
 }
 
@@ -747,8 +812,9 @@ func (s *Service) prepareAdmission(ctx context.Context, req PrepareRequest, inte
 		return preparedAdmission{}, err
 	}
 
-	trustModel := s.currentTrustModel()
-	if trustModel == nil {
+	trustModel, trustErr := s.currentTrustModel(ctx)
+	if trustErr != nil {
+		log.Printf("es admission: trust model unavailable: %v", trustErr)
 		return preparedAdmission{}, &Error{
 			Status:  http.StatusServiceUnavailable,
 			Code:    "trust_model_unavailable",
@@ -756,7 +822,7 @@ func (s *Service) prepareAdmission(ctx context.Context, req PrepareRequest, inte
 		}
 	}
 
-	artifact, err := s.prepareArtifact(ctx, req, *trustModel)
+	artifact, err := s.prepareArtifact(ctx, req, trustModel)
 	if err != nil {
 		return preparedAdmission{}, err
 	}
@@ -796,7 +862,7 @@ func (s *Service) prepareAdmission(ctx context.Context, req PrepareRequest, inte
 		artifact:                    artifact,
 		workloadVaultPlan:           plan,
 		workloadZoneVaultConfigRef:  workloadVaultRef,
-		trustModel:                  snapshotRuntimeTrustModel(*trustModel),
+		trustModel:                  trustModel,
 		policyPayloadBytes:          policyPayloadBytes,
 		policyPayloadBytesAvailable: policyPayloadBytesAvailable,
 	}, nil
@@ -819,16 +885,6 @@ func (s *Service) prepareArtifact(ctx context.Context, req PrepareRequest, trust
 		artifact.provenanceRecord = string(fullRecord)
 	}
 	return artifact, nil
-}
-
-func (s *Service) currentTrustModel() *egscontract.RuntimeTrustPolicy {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.trustModel == nil {
-		return nil
-	}
-	snapshot := snapshotRuntimeTrustModel(*s.trustModel)
-	return &snapshot
 }
 
 func (s *Service) fetchArtifactDiscovery(ctx context.Context, artifactDigest string) (discoveredArtifact, *Error) {
@@ -1076,25 +1132,6 @@ func (s *Service) fetchWorkloadZoneVaultConfig(ctx context.Context, ref runtimec
 		}
 	}
 	return payload.Normalized().VaultConfig, nil
-}
-
-func (s *Service) verifyTrustModelEnvelope(payload signedRuntimeTrustResponse, canonical []byte) error {
-	if strings.TrimSpace(payload.Algorithm) != s.trustModelVerifier.algorithm {
-		return fmt.Errorf("trust model algorithm mismatch")
-	}
-	if strings.TrimSpace(payload.KeyID) != s.trustModelVerifier.keyID {
-		return fmt.Errorf("trust model key_id mismatch")
-	}
-	expectedDigest := digestBytes(canonical)
-	if payload.PayloadDigest != expectedDigest {
-		return fmt.Errorf("trust model payload digest mismatch")
-	}
-	// publication metadata is intentionally outside the signed runtime trust
-	// payload and is ignored for trust decisions here.
-	if err := s.trustModelVerifier.verifyDetached(canonical, payload.KeyID, payload.Algorithm, payload.Signature); err != nil {
-		return err
-	}
-	return nil
 }
 
 func enforceTrustModel(trustModel egscontract.RuntimeTrustPolicy, signerKeyID string, artifactDigest string) *Error {

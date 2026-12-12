@@ -487,6 +487,9 @@ type stackOptions struct {
 	// ESErrorLog, when set, becomes the error log of ES's HTTP server
 	// before ES starts.
 	ESErrorLog *log.Logger
+	// EGSPort, when set, is the port EGS binds, so that a test can start a
+	// new EGS at the address ES asks (restartEGS).
+	EGSPort int
 }
 
 type testStack struct {
@@ -499,6 +502,9 @@ type testStack struct {
 	arsRunning bool
 	egsRunning bool
 	esRunning  bool
+
+	// egsConfig is the configuration EGS last started with.
+	egsConfig egsconfig.Config
 
 	artifactDigest          string
 	intentDigest            string
@@ -696,7 +702,7 @@ func startDependencyStack(t *testing.T, opts stackOptions) *testStack {
 	egsCfg := egsconfig.Config{
 		HTTP: egsconfig.HTTPConfig{
 			BindAddress:            "127.0.0.1",
-			Port:                   0,
+			Port:                   opts.EGSPort,
 			ReadTimeoutSeconds:     5,
 			WriteTimeoutSeconds:    5,
 			ShutdownTimeoutSeconds: 5,
@@ -734,6 +740,7 @@ func startDependencyStack(t *testing.T, opts stackOptions) *testStack {
 		t.Fatalf("build egs app: %v", err)
 	}
 	stack.egs = egsService
+	stack.egsConfig = egsCfg
 	startService(t, egsService.Start, egsService.Addr, fixture.clientTLSConfigForServer(t, fixture.egsServerName, "service/execution", false))
 	stack.egsRunning = true
 

@@ -168,10 +168,10 @@ func makeOperationalFixture(t *testing.T, mode string, argv ...string) *operatio
 	return fixture
 }
 
-// operationalTrustAuthority is the synthetic EGS of one proof Service. It signs
-// and serves one runtime trust model on both routes, the v1 route that
-// Initialize reads and the v2 route with its sequence and the caller's nonce
-// that the private path reads. A test may replace, fail or observe it. Like
+// operationalTrustAuthority is the synthetic EGS of one test Service. It signs
+// and serves one runtime trust model on the v2 route, with its sequence and
+// the caller's nonce, which every trust read of ES uses: Initialize, each
+// admission and the private path. A test may replace, fail or observe it. Like
 // a careful operator, serve raises the sequence by one with each change of
 // the lists; serveAt sets any sequence. It grants nothing: the Service
 // verifies the envelope and compares the served content with the content it
@@ -209,8 +209,7 @@ func (a *operationalTrustAuthority) handle(w http.ResponseWriter, r *http.Reques
 	if hook != nil {
 		hook()
 	}
-	v2 := r.URL.Path == egscontract.NoncedTrustModelPath
-	if r.Method != http.MethodGet || (!v2 && r.URL.Path != "/v1/trust-model") {
+	if r.Method != http.MethodGet || r.URL.Path != egscontract.NoncedTrustModelPath {
 		a.t.Errorf("synthetic EGS: unexpected request %s %s", r.Method, r.URL.Path)
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -218,7 +217,7 @@ func (a *operationalTrustAuthority) handle(w http.ResponseWriter, r *http.Reques
 	// The raw query, not a decoded one: EGS accepts exactly "nonce=" and a
 	// valid nonce (contracts.md §8), so a respelling by ES fails here too.
 	nonce, exact := strings.CutPrefix(r.URL.RawQuery, egscontract.NoncedTrustModelNonceParameter+"=")
-	if v2 && (!exact || !egscontract.ValidNoncedTrustModelNonce(nonce)) {
+	if !exact || !egscontract.ValidNoncedTrustModelNonce(nonce) {
 		a.t.Errorf("synthetic EGS: v2 query is not exactly nonce= and one valid nonce: %q", r.URL.RawQuery)
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -227,11 +226,8 @@ func (a *operationalTrustAuthority) handle(w http.ResponseWriter, r *http.Reques
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	canonical, err := trust.CanonicalBytes()
-	if v2 && err == nil {
-		canonical, err = egscontract.NoncedTrustModel{Format: egscontract.NoncedTrustModelFormat, Nonce: nonce,
-			RuntimeTrust: trust, Sequence: sequence}.CanonicalBytes()
-	}
+	canonical, err := egscontract.NoncedTrustModel{Format: egscontract.NoncedTrustModelFormat, Nonce: nonce,
+		RuntimeTrust: trust, Sequence: sequence}.CanonicalBytes()
 	if err != nil {
 		a.t.Errorf("synthetic EGS: canonical trust: %v", err)
 		w.WriteHeader(http.StatusInternalServerError)
@@ -247,15 +243,9 @@ func (a *operationalTrustAuthority) handle(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	signature := base64.StdEncoding.EncodeToString(ed25519.Sign(signer, canonical))
-	var body []byte
-	if v2 {
-		body, err = json.Marshal(signedNoncedTrustModelResponse{TrustModel: egscontract.NoncedTrustModel{
-			Format: egscontract.NoncedTrustModelFormat, Nonce: nonce, RuntimeTrust: trust.Normalized(), Sequence: sequence},
-			Algorithm: "ed25519", KeyID: "synthetic-egs", Signature: signature})
-	} else {
-		body, err = json.Marshal(signedRuntimeTrustResponse{RuntimeTrust: trust, Algorithm: "ed25519", KeyID: "synthetic-egs",
-			PayloadDigest: digestBytes(canonical), Signature: signature})
-	}
+	body, err := json.Marshal(signedNoncedTrustModelResponse{TrustModel: egscontract.NoncedTrustModel{
+		Format: egscontract.NoncedTrustModelFormat, Nonce: nonce, RuntimeTrust: trust.Normalized(), Sequence: sequence},
+		Algorithm: "ed25519", KeyID: "synthetic-egs", Signature: signature})
 	if err != nil {
 		a.t.Errorf("synthetic EGS: encode: %v", err)
 		w.WriteHeader(http.StatusInternalServerError)

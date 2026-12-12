@@ -15340,7 +15340,8 @@ func TestARSStorageCheckDocsContract(t *testing.T) {
 // The v2 trust model and the trust floor of the reliable-submit admission row
 // (CP-ROLLBACK): the route and its signed shape in the EGS contract, the
 // operator's sequence in the configuration, the decision record, and what the
-// floor answers and leaves open in the owner document.
+// floor answers and leaves open in the owner document. Since backlog SEC-1 ES
+// reads the v2 route for each admission and refuses older trust while it runs.
 func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 	contracts := compactDocSection(t, mustRead(t, ".docs/system_overview/contracts.md"), "## 8. EGS Policy Contract", "## 9. CGS Authorization Contract")
 	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
@@ -15358,35 +15359,63 @@ func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 		"The sequenced trust bytes of a v2 trust model are its signed bytes without the `nonce` key.",
 		"whose nonce is not the one it sent, whose sequence is out of range",
 		"Decoding is strict: an unknown field is refused.",
-		"Ordinary ES startup still reads `GET /v1/trust-model`.",
+		"ES reads the trust model on the v2 route only, never on the v1 route. It asks when it starts, and does not start without a trust model it verifies.",
+		"It asks again for each admission: each Prepare, each Submit and the resolution of each keyed handoff delivery decide under the answer to their own request, so a change of the lists reaches the next admission without an ES restart.",
+		"`GET /health` asks the same way and reports the trust model loaded only when an admission would have accepted the answer.",
+		"An answer under a higher sequence becomes the newest. An answer under that sequence must carry the same lists. An answer under a lower sequence is refused: a running ES does not go back to older trust.",
+		"the admission is refused with 503 `trust_model_unavailable` and ES logs the reason on one line. ES has no fallback, neither the v1 route nor lists it accepted earlier.",
+		"Limits of this rule: the newest sequence lives only in memory, so a restarted ES accepts whatever sequence EGS signs; and a revocation stops no run that ES admitted before it.",
 		"The operator raises `publication.update_revision` by one with every change of `runtime_trust`",
 		"the v1 response keeps it unsigned.")
+	assertContainsNone(t, "EGS v2 trust model contract", contracts,
+		"Ordinary ES startup still reads `GET /v1/trust-model`.",
+		"Only ES's private reliable-submit path reads the v2 route")
 	assertContainsAll(t, "EGS configuration of the sequence", configuration,
-		"only the v2 trust model signs `publication.update_revision`.")
+		"only the v2 trust model signs `publication.update_revision`.",
+		"A running ES refuses trust whose sequence is lower than the newest it has accepted",
+		"a changed `runtime_trust` under the same value, stops every admission of a running ES until EGS publishes a higher one")
 	assertContainsAll(t, "EGS boundary of the v2 route", boundaries, "`GET /v2/trust-model`",
 		"when it commissions or advances its admission, where it refuses trust below its stored floor, and at each confirmation, where it compares the answer with its installed view")
 	assertContainsNone(t, "EGS boundary of the v2 route", boundaries,
 		"at each confirmation, and refuses a sequence below its stored floor")
 	assertContainsAll(t, "v2 trust model decision", decisions,
 		"The v2 trust model is a behavior-changing slice on the EGS seam, versioned as D1c requires",
+		"ES reads only it: at startup, for each admission and on its private reliable-submit path.",
+		"Live trust (backlog SEC-1): each ES admission asks EGS for the v2 trust model and decides under that answer, so a revocation reaches the next admission without an ES restart.",
+		"EGS is therefore a dependency of every admission. ES keeps no cache and no timer: a time-to-live of a few seconds would save one loopback request per admission and add a window in which a revoked artifact is still admitted, a clock and cache state")
+	assertContainsNone(t, "v2 trust model decision", decisions,
 		"Only ES's private reliable-submit path reads it; ordinary ES startup still reads the v1 route.")
 	assertContainsAll(t, "trust floor in the owner document", owner,
 		"Rollback and replay (`CP-ROLLBACK` in §8): a recorded v2 trust model answers another nonce and is refused",
 		"What no answer can show is a publication ES never receives",
 		"Answered for this path: EGS's v2 trust model (`GET /v2/trust-model`) signs a sequence and the caller's nonce",
-		"Open for the startup reference: ordinary startup still reads `GET /v1/trust-model` and keeps no floor",
+		"Open for the startup reference: ordinary startup and each ordinary admission read the v2 route and refuse older trust while ES runs, but keep no durable floor; the change that opens the store at startup checks the floor there. The revocation runbook raises `publication.update_revision` with each change of the lists.",
+		"Ordinary unkeyed Submit reads the trust model for each admission and refuses older trust while ES runs (`.docs/system_overview/contracts.md` section 8); it keeps no durable floor.",
+		"A fresh delivery sends one more trust request, outside the confirmation: its ordinary resolution reads the trust model as every admission does, decides under that answer and never confirms the view with it.",
+		"An admission that accepts newer trust replaces the Service's own trust model, never the view, and an install it races is refused.",
 		"The floor refuses trust older than the floor from any source",
 		"So a higher sequence that a confirmation saw but no process advanced to is not a floor: if EGS returns to older trust that the floor still allows (the floor's own trust, or trust under a sequence between the floor and the seen one) before a restarted process advances, for example after its configuration is restored from an older copy, a restarted process admits that trust (commissions the floor's own trust, or advances to the other) and confirms it.",
 		"The revocation runbook therefore forbids restoring EGS to an older configuration or lowering `publication.update_revision`.",
 		"A higher sequence that a confirmation saw is not a floor either: if EGS returns to older trust that the floor still allows before a restarted process advances, the older trust is admitted and confirmed (operator rule in the revocation runbook).",
 		"Limit of this answer: the floor is the admitted sequence, so a higher sequence that a confirmation saw but no process advanced to is lost if EGS returns to trust older than that sequence before a restart")
 	assertContainsNone(t, "trust floor in the owner document", owner,
-		"The floor refuses older trust from any source")
+		"The floor refuses older trust from any source",
+		"Ordinary unkeyed Submit is unchanged and still reads trust only at startup.",
+		"ordinary startup still reads `GET /v1/trust-model`")
 	runbook := compactText(mustRead(t, ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md"))
 	assertContainsAll(t, "revocation runbook operator rule", runbook,
 		"Never restore EGS to an older configuration and never lower `publication.update_revision`, for example by putting back an `egs.json` copied before a revocation.",
 		"ES's private reliable-submit path keeps as its floor only the sequence it has admitted, not a higher one it has only seen: if EGS serves older lists that ES's floor still allows (the lists it admitted, or lists under a sequence between those and the revocation's) before a restarted ES admits the revocation, that path admits them and treats them as current.",
 		"To undo a revocation, lift it with step 6 instead.")
 	assertContainsAll(t, "revocation runbook sequence note", runbook,
-		"Steps 2 and 6 leave `publication.update_revision` as it is. ES's ordinary path does not read it. ES's private reliable-submit path, which no host runs yet, does: it refuses changed lists under an unchanged value (`.docs/system_overview/configuration.md`, EGS). Before a host runs that path, these steps must raise it by one.")
+		"Steps 2 and 6 raise `publication.update_revision` by one whenever they change the file, because ES refuses changed lists under an unchanged value (`.docs/system_overview/configuration.md`, EGS).")
+	assertContainsAll(t, "revocation runbook live trust", runbook,
+		"**A revocation takes effect once EGS restarts with the new list; ES needs no restart.**",
+		"ES asks EGS for its signed list at each prepare and submit and decides under that answer, so the first request after EGS's restart is refused",
+		"### 3. Restart EGS",
+		"ES needs no restart: its next prepare or submit asks EGS for the new list.")
+	assertContainsNone(t, "revocation runbook live trust", runbook,
+		"### 3. Restart EGS, then ES",
+		"A revocation takes effect only after EGS restarts and then ES restarts.",
+		"Steps 2 and 6 leave `publication.update_revision` as it is.")
 }

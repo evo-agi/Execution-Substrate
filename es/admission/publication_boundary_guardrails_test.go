@@ -737,9 +737,8 @@ func TestPublicationAllowRuleJudgesTheCodeNotTheLine(t *testing.T) {
 		"\t\tsignerKeyID:        artifactEvidence.Seal.KeyID,\n\t}\n}\n\n" +
 		"func zzKey(f workloadGrantEvidenceFacts) string { return f.publisherPrincipal }\n"
 	for name, test := range map[string]struct{ file, source string }{
-		"the policy seam type and its constructors":   {"policy.go", policy},
-		"the ignored runtime-trust publication field": {"service.go", service},
-		"the workload grant publisher read":           {"workload_grants.go", grants},
+		"the policy seam type and its constructors": {"policy.go", policy},
+		"the workload grant publisher read":         {"workload_grants.go", grants},
 	} {
 		t.Run("allowed: "+name, func(t *testing.T) {
 			if got := refused(test.file, test.source); len(got) != 0 {
@@ -767,27 +766,11 @@ func TestPublicationAllowRuleJudgesTheCodeNotTheLine(t *testing.T) {
 			"\nfunc zz() {\nAdmissionPolicyDecision:\n\tfor {\n\t\tbreak AdmissionPolicyDecision\n\t}\n}\n", "10:PolicyDecision"},
 		"a package variable named like a constructor": {"policy.go",
 			"package admission\n\nvar AllowAdmissionPolicyDecision = 1\n", "3:PolicyDecision"},
-		"an identifier with a comment that spells the field": {"service.go", service +
-			"\nvar zzPublication = 1 // Publication json.RawMessage `json:\"publication,omitempty\"`\n", "10:Publication"},
-		"an identifier of type json.RawMessage with the tag in a comment": {"service.go", service +
-			"\nvar zzPublication json.RawMessage // `json:\"publication,omitempty\"`\n", "10:Publication"},
-		"a read of the field on a line that spells it": {"service.go", service +
-			"\nfunc zz(r signedRuntimeTrustResponse) json.RawMessage { return r.Publication } // json.RawMessage `json:\"publication,omitempty\"`\n", "10:Publication"},
-		"the same field in another struct": {"service.go", service +
-			"\ntype PrepareRequest struct {\n\tPublication json.RawMessage `json:\"publication,omitempty\"`\n}\n", "11:Publication"},
-		"the field in a service.go of another package": {"../app/service.go", service, "7:Publication"},
-		"the field in another struct only":             {"service.go", strings.Replace(service, "signedRuntimeTrustResponse", "PrepareRequest", 1), "7:Publication"},
-		"the field with another tag":                   {"service.go", strings.Replace(service, "json:\"publication,omitempty\"", "json:\"publication\"", 1), "7:Publication"},
-		"the field with another type":                  {"service.go", strings.Replace(service, "json.RawMessage", "string         ", 1), "7:Publication"},
-		"the tag in another field":                     {"service.go", strings.Replace(service, "Publication json.RawMessage", "Payload     json.RawMessage", 1), "7:publication"},
-		"the field under a line directive that names service.go": {"zz.go",
-			"//line service.go:2\n" + service, "8:Publication"},
 		"another forbidden identifier in policy.go": {"policy.go", policy +
 			"\nvar zzPublishedAt = 1\n", "9:Published"},
+		"the publication field of EGS's v1 answer, which ES no longer reads": {"service.go", service, "7:Publication"},
 		"another forbidden string in service.go": {"service.go", service +
 			"\nconst zzDecisions = \"policy_decisions\"\n", "10:policy_decisions"},
-		"a second name on the field": {"service.go",
-			strings.Replace(service, "Publication json.RawMessage", "Publication, Zz json.RawMessage", 1), "7:Publication"},
 		"the workload grant publisher read in another file":                            {"service.go", grants, "12:Publication"},
 		"the workload grant publisher read in a workload_grants.go of another package": {"../app/workload_grants.go", grants, "12:Invoker"},
 		"the workload grant publisher read in another function": {"workload_grants.go", strings.Replace(grants,
@@ -820,9 +803,6 @@ func TestPublicationAllowRuleJudgesTheCodeNotTheLine(t *testing.T) {
 			"\nvar zz = struct{ publisherPrincipal string }{publisherPrincipal: \"\"}\n", "19:publisher"},
 		"another publisher identifier in workload_grants.go": {"workload_grants.go", grants +
 			"\nvar zzPublisherName = 1\n", "19:Publisher"},
-		"the field in a function-local struct of that name": {"service.go",
-			"package admission\n\nimport \"encoding/json\"\n\nfunc zz() any {\n\ttype signedRuntimeTrustResponse struct {\n" +
-				"\t\tPublication json.RawMessage `json:\"publication,omitempty\"`\n\t}\n\treturn signedRuntimeTrustResponse{}\n}\n", "7:Publication"},
 	} {
 		t.Run("refused: "+name, func(t *testing.T) {
 			if got := refused(test.file, test.source); !slices.Contains(got, test.want) {
@@ -1447,16 +1427,6 @@ func allowedPublicationOccurrence(occurrence publicationSourceOccurrence) bool {
 		object := occurrence.syntax.Scope.Lookup(identifier.Name)
 		return named && object != nil && object.Kind == kind && identifier.Obj == object
 	case "Publication", "publication":
-		// EGS publishes unsigned runtime-trust publication metadata beside the
-		// signed runtime-trust payload. ES ignores that dependency metadata;
-		// this is not AGS claims.package.publication or an ES public
-		// admission/API/app field. Only the name and the tag of that one field
-		// are allowed.
-		field := ignoredRuntimeTrustPublicationField(occurrence.syntax)
-		if occurrence.file == "service.go" && field != nil &&
-			(occurrence.node == field.Names[0] || occurrence.node == field.Tag) {
-			return true
-		}
 		return workloadGrantPublisherRead(occurrence)
 	case "Invoker":
 		return workloadGrantPublisherRead(occurrence)
@@ -1608,44 +1578,6 @@ func astAncestors(syntax *ast.File, target ast.Node) []ast.Node {
 		return true
 	})
 	return found
-}
-
-// ignoredRuntimeTrustPublicationField finds the field
-// Publication json.RawMessage `json:"publication,omitempty"` of the struct
-// type signedRuntimeTrustResponse, or returns nil.
-func ignoredRuntimeTrustPublicationField(syntax *ast.File) *ast.Field {
-	if syntax == nil {
-		return nil
-	}
-	for _, declaration := range syntax.Decls {
-		general, ok := declaration.(*ast.GenDecl)
-		if !ok || general.Tok != token.TYPE {
-			continue
-		}
-		for _, spec := range general.Specs {
-			typeSpec, ok := spec.(*ast.TypeSpec)
-			if !ok || typeSpec.Name.Name != "signedRuntimeTrustResponse" {
-				continue
-			}
-			structType, ok := typeSpec.Type.(*ast.StructType)
-			if !ok {
-				return nil
-			}
-			for _, field := range structType.Fields.List {
-				if len(field.Names) != 1 || field.Names[0].Name != "Publication" || field.Tag == nil || field.Tag.Value != "`json:\"publication,omitempty\"`" {
-					continue
-				}
-				selector, ok := field.Type.(*ast.SelectorExpr)
-				if !ok {
-					continue
-				}
-				if pkg, ok := selector.X.(*ast.Ident); ok && pkg.Name == "json" && selector.Sel.Name == "RawMessage" {
-					return field
-				}
-			}
-		}
-	}
-	return nil
 }
 
 func blockedPublicationImportMatches(importPath string, blockedPath string) bool {

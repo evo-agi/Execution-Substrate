@@ -28,8 +28,8 @@ effects. Its repair is a re-derivation on the reliable-submit
 [operational handoff contract](reliable_submit_operational_handoff.md). Ordinary
 unkeyed Submit and public keyed refusal remain **Current invariants**. Fresh
 admission still owns one effectful resolution and verifies ARS discovery, the
-complete signed artifact evidence, current startup-loaded EGS TrustModel and
-the ES local policy. A private immutable owned evidence carrier on
+complete signed artifact evidence, the EGS TrustModel answered for this
+admission and the ES local policy. A private immutable owned evidence carrier on
 `preparedArtifact` and separately on `resolvedExecution` transports the same
 successful record to the v2 original builder; it does not enter the plan,
 material, PB1, provider projection or ordinary public result. The carrier's
@@ -435,7 +435,9 @@ evidence.
 - D1c keeps any future EGS versioned runtime-trust wrapper design-only. ES
   continues to consume EGS only for signed signer/artifact runtime trust, and
   EGS publication metadata remains outside the signed payload and outside ES
-  hot-path admission facts.
+  hot-path admission facts. The v2 trust model's signed `sequence` only
+  orders the trust answers ES accepts (`.docs/system_overview/contracts.md`,
+  section 8); it is not a fact of any run.
 - Any future EGS semantic expansion must use explicit
   wrapper/payload/versioning before implementation and must not import CGS
   decisions, runtime-config ownership, runtime identity handoff, AGS/ARS
@@ -1018,7 +1020,7 @@ protects proof configuration.
 
 | Category | Exact field and type | Protected fact | Writers | Readers | Lifetime |
 | --- | --- | --- | --- | --- | --- |
-| Lock | `es/admission:Service.mu:sync.RWMutex` | `trustModel *egscontract.RuntimeTrustPolicy`, verified startup state, and the order of a trust load against the install of the one-shot operational view | `Service.Initialize`, `Service.installOperationalAdmission` | `Service.Health`, `Service.currentTrustModel`, `Service.installOperationalAdmission` | Admission service instance |
+| Lock | `es/admission:Service.mu:sync.RWMutex` | `trustModel *egscontract.RuntimeTrustPolicy` and `trustSequence int64`, the newest trust model the Service accepted; verified startup state; and the order of a trust load or an admission's acceptance against the install of the one-shot operational view | `Service.acceptTrustModel`, called by `Service.Initialize` and `Service.currentTrustModel` under the lock; `Service.Initialize` | `Service.acceptTrustModel`, `Service.installOperationalAdmission` | Admission service instance |
 | Lock | `es/admission/internal/admissionstate:state.mu:sync.RWMutex` | The one-shot operational view of one Service, its monotonic withdrawal and supersession latches, and the last confirmation time | `State.Install`, `State.Withdraw`, `State.Confirm` | `State.Commissioned`, `State.Installable`, `State.Confirmable`, `State.Current`, `State.Inspect` | Admission service instance |
 | Lock | `es/app:App.mu:sync.RWMutex` | `started bool`, `listener net.Listener` | `App.Start` writes both. `App.Shutdown` writes `started`. | `App.Started` reads `started`. `App.Addr` reads `listener`. | App instance |
 | Lock | `es/runtimehelper:helperServer.mu:sync.RWMutex` | `token cachedToken` | `helperServer.fetchAndStoreToken` | `helperServer.currentToken` | Runtime-helper process |

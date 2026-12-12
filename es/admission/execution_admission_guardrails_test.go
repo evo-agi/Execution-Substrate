@@ -2510,8 +2510,7 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			fieldName:  "mu",
 			want: map[string]int{
 				"es/admission/service.go:NewService|zero-initializer":                                       1,
-				"es/admission/service.go:Service.Health":                                                    2,
-				"es/admission/service.go:Service.Initialize":                                                3,
+				"es/admission/service.go:Service.Initialize":                                                4,
 				"es/admission/service.go:Service.currentTrustModel":                                         2,
 				"es/admission/reliable_submit_operational_admission.go:Service.installOperationalAdmission": 4,
 			},
@@ -2542,11 +2541,21 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			fieldName:  "trustModel",
 			want: map[string]int{
 				"es/admission/service.go:NewService|zero-initializer":                                       1,
-				"es/admission/service.go:Service.Health":                                                    1,
-				"es/admission/service.go:Service.Initialize":                                                1,
-				"es/admission/service.go:Service.currentTrustModel":                                         2,
+				"es/admission/service.go:Service.acceptTrustModel":                                          3,
 				"es/admission/reliable_submit_operational_admission.go:Service.installOperationalAdmission": 2,
 				"es/admission/reliable_submit_operational_admission.go:Service.operationalAdmissionContent": 4,
+			},
+		},
+		{
+			// Only acceptTrustModel compares and moves the sequence of the
+			// newest trust model, together with its lists.
+			label:      "admission protected trust sequence",
+			importPath: "execution-substrate/es/admission",
+			typeName:   "Service",
+			fieldName:  "trustSequence",
+			want: map[string]int{
+				"es/admission/service.go:NewService|zero-initializer": 1,
+				"es/admission/service.go:Service.acceptTrustModel":    5,
 			},
 		},
 		{
@@ -2745,12 +2754,12 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 		// each verifies the answer, and what commissioning reads its content
 		// from. Each is set once, by the literal in NewService.
 		{"Service", "egsClient", map[string]int{
-			service + "NewService|initializer": 1, service + "Service.fetchVerifiedTrustModel|read": 2,
-			admission + "Service.fetchVerifiedNoncedTrustModel|read": 4, admission + "Service.confirmOperationalAdmission|read": 2,
+			service + "NewService|initializer": 1, service + "Service.fetchVerifiedNoncedTrustModel|read": 4,
+			admission + "Service.confirmOperationalAdmission|read": 2,
 		}},
 		{"Service", "trustModelVerifier", map[string]int{
-			service + "NewService|initializer": 1, service + "Service.verifyTrustModelEnvelope|read": 3,
-			admission + "Service.fetchVerifiedNoncedTrustModel|read": 2, admission + "Service.confirmOperationalAdmission|read": 1,
+			service + "NewService|initializer": 1, service + "Service.fetchVerifiedNoncedTrustModel|read": 2,
+			admission + "Service.confirmOperationalAdmission|read": 1,
 		}},
 		{"Service", "provenanceVerifier", map[string]int{
 			service + "NewService|initializer": 1, service + "Service.prepareArtifactFromEvidenceRecord|read": 3,
@@ -12326,7 +12335,11 @@ func newAdmissionTestService(t *testing.T, fixture preparedArtifactFixture) (*Se
 	}
 	grantFixtureNetwork(&service.cfg, fixture)
 	service.workloadZoneVaultConfigRef = service.cfg.RuntimeConfig.WorkloadZoneVaultConfigRef
-	service.trustModel = &fixture.trustModel
+	// Each admission asks EGS for the trust model; this synthetic EGS serves
+	// the fixture's. The Service holds it as startup would have accepted it.
+	egs := attachOperationalTrustAuthority(t, &service, fixture.trustModel)
+	accepted := snapshotRuntimeTrustModel(fixture.trustModel)
+	service.trustModel, service.trustSequence = &accepted, egs.current()
 
 	return &service, stagingRoot, resultsRoot
 }

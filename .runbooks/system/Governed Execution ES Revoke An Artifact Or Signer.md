@@ -11,7 +11,7 @@ ES refuses an artifact when EGS's signed runtime-trust list names it:
 
 Both lists live in EGS's config file, `/etc/execution-substrate/egs.json` on the box ([egs/contract/trustmodel.go](../../egs/contract/trustmodel.go), [es/admission/service.go](../../es/admission/service.go), function `enforceTrustModel`).
 
-**A revocation takes effect only after EGS restarts and then ES restarts.** EGS reads its config file when it starts ([cmd/egs/main.go](../../cmd/egs/main.go)). ES fetches EGS's signed list once, when it starts, and does not fetch it again on the normal prepare and submit path (the comment at the top of `Health` in [es/admission/service.go](../../es/admission/service.go)). The private reliable-submit path, which no production caller uses yet, never applies a new list while running: when EGS's list changes, it stops admitting and stays stopped until ES restarts and that path is commissioned or advanced again ([.docs/execution_lifecycle/reliable_submit_operational_handoff.md](../../.docs/execution_lifecycle/reliable_submit_operational_handoff.md), sections "Admission content, digest, token and view" and "Freshness").
+**A revocation takes effect once EGS restarts with the new list; ES needs no restart.** EGS reads its config file when it starts ([cmd/egs/main.go](../../cmd/egs/main.go)). ES asks EGS for its signed list at each prepare and submit and decides under that answer, so the first request after EGS's restart is refused (function `currentTrustModel` in [es/admission/service.go](../../es/admission/service.go)). While EGS is down, ES refuses every request. Step 2 also raises `publication.update_revision` by one: a running ES refuses a changed list under a value it has already accepted, and then refuses every request until EGS serves a higher one ([.docs/system_overview/contracts.md](../../.docs/system_overview/contracts.md), section 8). The private reliable-submit path, which no production caller uses yet, never applies a new list while running: when EGS's list changes, it stops admitting and stays stopped until ES restarts and that path is commissioned or advanced again ([.docs/execution_lifecycle/reliable_submit_operational_handoff.md](../../.docs/execution_lifecycle/reliable_submit_operational_handoff.md), sections "Admission content, digest, token and view" and "Freshness").
 
 A revocation does not stop runs that ES already admitted. Step 5 cancels those.
 
@@ -156,6 +156,13 @@ else:
     else:
         print("no empty, non-string or duplicate entries; the file is unchanged")
 if message:
+    # A running ES refuses changed lists under a sequence it has already
+    # accepted, so every change raises publication.update_revision by one.
+    publication = doc.get("publication")
+    revision = publication.get("update_revision") if isinstance(publication, dict) else None
+    if type(revision) is not int or not 0 < revision < 2**53 - 1:
+        sys.exit("publication.update_revision is not a whole number from 1 to 9007199254740990, so it cannot be raised; repair the file with the tool that wrote it; nothing changed")
+    publication["update_revision"] = revision + 1
     policy[list_key] = entries
     trust[policy_key] = policy
     doc["runtime_trust"] = trust
@@ -181,6 +188,7 @@ if message:
     finally:
         os.close(dfd)
     print(message + "; the file keeps its owner and mode")
+    print(f"publication.update_revision raised from {revision} to {revision + 1}")
 if kind == "allowed":
     print("allowed_signers:  ", policy.get("allowed_signers") or [])
 print("revoked_signers:  ", (trust.get("signer_policy") or {}).get("revoked_signers") or [])
@@ -188,9 +196,9 @@ print("revoked_artifacts:", (trust.get("artifact_policy") or {}).get("revoked_ar
 PY
 ```
 
-Expect `added; the file keeps its owner and mode`, then the two lists with your entry at the end. The file is rewritten with two-space indentation; its content is otherwise the same. Nothing has taken effect yet.
+Expect `added; the file keeps its owner and mode`, then `publication.update_revision raised from <n> to <n+1>`, then the two lists with your entry at the end. The file is rewritten with two-space indentation; its content is otherwise the same but for the raised `publication.update_revision`. A run that leaves the file unchanged leaves that value as it is. Nothing has taken effect yet.
 
-### 3. Restart EGS, then ES
+### 3. Restart EGS
 
 ```bash
 sudo systemctl restart egs.service
@@ -199,17 +207,9 @@ systemctl is-active egs.service
 sudo journalctl -u egs.service --since "-1 min" --no-pager | tail -n 5
 ```
 
-Expect `active`, and no `decode config` or `runtime_trust` error in the journal lines. The wait matters: a unit that exits on a bad config can still show `active` for a moment. Only then restart ES:
+Expect `active`, and no `decode config` or `runtime_trust` error in the journal lines. The wait matters: a unit that exits on a bad config can still show `active` for a moment.
 
-```bash
-sudo systemctl restart es.service
-sleep 5
-systemctl is-active es.service
-```
-
-Expect `active`. The order matters: ES fetches EGS's list once when it starts, with no retry, so ES started before EGS is up fails to start.
-
-Runs already in Nomad keep running while ES restarts. Requests that reach ES during the restart fail and can be sent again (Inference: ES holds no run state that a restart discards; check `journalctl -u es.service` if a request behaves otherwise).
+ES needs no restart: its next prepare or submit asks EGS for the new list. Requests that reach ES while EGS restarts fail with HTTP 503 and the code `trust_model_unavailable`, and can be sent again once EGS is up. Runs already in Nomad keep running.
 
 ### 4. Confirm the refusal
 
@@ -220,7 +220,7 @@ export PREPARE_JSON="/abs/path/execution.json"   # a prepare request for the rev
 scripts/30_prepare.sh
 ```
 
-Expect the prepare to fail with HTTP 403 and the code `artifact_revoked` (or `signer_revoked` for a revoked key). A prepare that still succeeds means ES did not restart after EGS, or the value in the list is not the artifact digest or the key ID of that artifact's seal.
+Expect the prepare to fail with HTTP 403 and the code `artifact_revoked` (or `signer_revoked` for a revoked key). A prepare that still succeeds means EGS did not restart after step 2, the host runs an ES older than the rule in "What is it?", or the value in the list is not the artifact digest or the key ID of that artifact's seal (failure table). A prepare that fails with HTTP 503 and `trust_model_unavailable` means ES refuses what EGS serves now (failure table).
 
 ### 5. Cancel runs that must not finish
 
@@ -267,7 +267,7 @@ For the move, run this step on a host whose ES and AGS still use claims schema v
 
 Claims schema v2 puts the publisher into the artifact digest ([.docs/system_overview/contracts.md](../../.docs/system_overview/contracts.md), section 3). ES then refuses every schema v1 record, so each artifact has to be published again, and it gets a new artifact digest. A revocation names an artifact digest, so a revoked artifact that its publisher publishes again would not be revoked under its new digest. The command `scripts/internal/revocationcarryover` finds, for each revoked digest, the record ARS holds for it, checks the record (the AGS seal, with the key that signed it, and that the digest is the schema v1 digest of the record's payload digest, artifact type and intent digest), and prints the schema v2 digest that the same publisher gets for the same artifact. It reads ARS's index and every AGS signing key backup a key rotation left in `/var/backups/execution-substrate-signing-keys`, because a rotation moves the index into its backup. It reads only `runtime_trust` from `egs.json`, and only `verification.provenance` and `dependencies.execution_governance` from `es.json`, prints no other field, and changes no file.
 
-A digest added to `egs.json` is in effect only once EGS and then ES restart (step 3). So the command also asks `systemctl` whether `egs.service` and `es.service` are active and ES started after EGS, and asks the running EGS for the list it serves, with ES's client certificate, as ES does when it starts. Once EGS has answered, it asks `systemctl` again: if EGS or ES restarted or changed state in between, the list it read may not be the one ES holds. It exits 0 only when every revoked digest in `egs.json` is carried over and in effect.
+A digest added to `egs.json` is in effect once EGS restarts (step 3) for an ES that asks EGS at each request, and only once ES restarts after EGS for an older ES, which read the list only when it started. The command cannot tell which ES the host runs, so it asks `systemctl` whether `egs.service` and `es.service` are active and ES started after EGS, and asks the running EGS for the list it serves, with ES's client certificate. Once EGS has answered, it asks `systemctl` again: if EGS or ES restarted or changed state in between, the list it read may not be the one ES holds. It exits 0 only when every revoked digest in `egs.json` is carried over and in effect.
 
 The carry-over covers the publisher whose record ARS holds. Under schema v2, another publisher's copy of the same payload, artifact type and intent is a different artifact with its own digest, and this revocation does not name it. If such a copy must not run either, revoke its digest with step 2 once it is published.
 
@@ -318,13 +318,13 @@ echo "exit status: $?"
 
 After the SHA-256 check's line, which ends in `: OK`, the command prints one line for each registry it read (`registry current:` and one for each backup, or `signing key backups: none`), one line for each revoked digest, a count line, and a verdict:
 
-- `to add: <digest> (carries over <old digest>, publisher <SPIFFE ID>, registry <name>)`: add `<digest>` with step 2 (`ACTION=add`, `KIND=artifact`, `VALUE=<digest>`). Add every such digest, restart as in step 3, and run the command again.
+- `to add: <digest> (carries over <old digest>, publisher <SPIFFE ID>, registry <name>)`: add `<digest>` with step 2 (`ACTION=add`, `KIND=artifact`, `VALUE=<digest>`). Add every such digest, restart EGS as in step 3 and then ES with `sudo systemctl restart es.service`, and run the command again.
 - `carried over: <old digest> -> <digest> ...`: that digest is already revoked.
 - `already claims schema v2: <digest>`: the record is already in schema v2; nothing to carry over.
 - `not found: <digest> ...`: no registry it read holds a record for that digest, so no schema v2 digest can be derived for it, and after the upgrade the entry matches nothing. If a key rotation backup is kept elsewhere, put it back under `/var/backups/execution-substrate-signing-keys` (or pass its parent folder with `-signing-key-backups`) and run again. If no record exists anywhere, the revocation lapses at the upgrade: to accept that, run the block again with `-allow-lapse <digest>` after `"$EXPECTED_SHA256"` for each such digest; the line then reads `lapse allowed:`.
 - `refused: <digest> in registry <name>: <reason>`: the record fails a check (for example `content digest mismatch` or `signature verification failed`: the record was changed after AGS sealed it, or the registry holds a record sealed by another key). Do not carry it over by hand: find out why the registry holds that record before you go on. The form `refused: -allow-lapse <digest>: not a revoked artifact digest that no registry holds` means that a digest you named with `-allow-lapse` is not on a `not found` line, so it has no revocation that would lapse: for example, it is not in `revoked_artifacts`, a registry holds its record, or it is the schema v2 digest of a revocation already carried over. Name with `-allow-lapse` only the digests of `not found` lines, and run the block again.
-- `not served: <digest> is in egs.json, but the list EGS serves does not hold it`: the digest was added after EGS last started. Restart EGS and then ES (step 3), and run the block again.
-- `not in effect: es.service started before egs.service, so ES may hold an older list than EGS serves`: restart ES (step 3), and run the block again. `not in effect: <unit> is <state>, not active`: start it as in step 3, EGS before ES; if it does not stay active, see "What do the failures mean?". `not in effect: <unit> restarted or changed state while this command ran, so the list EGS served may not be the one ES holds`: run the block again; if a unit keeps restarting, see "What do the failures mean?".
+- `not served: <digest> is in egs.json, but the list EGS serves does not hold it`: the digest was added after EGS last started. Restart EGS (step 3) and then ES (`sudo systemctl restart es.service`), and run the block again.
+- `not in effect: es.service started before egs.service, so ES may hold an older list than EGS serves`: restart ES with `sudo systemctl restart es.service`, and run the block again. `not in effect: <unit> is <state>, not active`: start it with `sudo systemctl start <unit>`, EGS before ES; if it does not stay active, see "What do the failures mean?". `not in effect: <unit> restarted or changed state while this command ran, so the list EGS served may not be the one ES holds`: run the block again; if a unit keeps restarting, see "What do the failures mean?".
 
 Expect the command's last line to be `every revoked artifact digest is carried over to claims schema v2 and in effect`, and the block's last line to be `exit status: 0`. Only then upgrade ES. Then run the root block again, and upgrade AGS only once it exits 0 again: that run shows that the upgraded ES started after EGS, and it catches a revocation added since the first run. From that run until AGS is upgraded, add no revocation (section "Claims Schema v2 Move" of [.docs/system_overview/remote_supported_host_alpha.md](../../.docs/system_overview/remote_supported_host_alpha.md), step 2). The exit status is 1 while a digest is still to add or a line is `not found`, `refused`, `not served` or `not in effect`, 2 when a config, the index, a backup, a unit's state or EGS's answer cannot be read, and 3 when the block did not run the command: the staged file could not be installed, or the installed copy's SHA-256 is not `EXPECTED_SHA256` (copy it again from the Mac, and check the value you set). The reason is on standard error. Once AGS is upgraded, remove the staging folder: `rm -r ~/carryover-staging`.
 
@@ -335,9 +335,10 @@ After the upgrade, the schema v1 entries in `revoked_artifacts` match no artifac
 | What you see | What it means | What to do |
 | --- | --- | --- |
 | Step 2 exits with "an artifact digest is sha256: followed by 64 lowercase hex characters" | The value is not `sha256:` and 64 lower-case hex characters, the only spelling ES matches | Copy the `artifact_digest` from the publish response; nothing was changed |
+| Step 2 exits with "publication.update_revision is not a whole number from 1 to 9007199254740990, so it cannot be raised" | `publication.update_revision` is missing, not a whole number, or at EGS's largest value. EGS refuses to start with the first two | Repair the file with the tool that wrote it; nothing was changed |
 | `egs.service` is not `active` after step 3; `journalctl -u egs.service` shows `decode config` or `runtime_trust...` | EGS refuses the file: invalid JSON, an unknown field, a duplicate entry, or a bad digest. Steps 2 and 6 write none of these, so another edit or tool changed the file | Run the check below. For an empty, non-string or duplicate entry in any of the three lists it names, run step 2 with `ACTION=drop-invalid` and `KIND` set to `artifact`, `signer` or `allowed` (step 6). For a revoked digest in a spelling EGS refuses, run step 2 with `ACTION=remove` and the entry as the check prints it between the quotes, leaving out any white space it shows at either end, as spaces or as escapes such as `\n`, `\t` or `\xa0`: `remove` ignores white space around an entry, and an escape is not the character it stands for. Then add the digest again with `ACTION=add` if it must stay revoked. Then repeat step 3. Invalid JSON, a list that is not a list, or an unknown field outside `runtime_trust` came from the tool that last wrote the file: repair it with that tool, not with an editor. ES cannot start until EGS is up |
-| `es.service` is not `active` after step 3 | ES could not fetch or verify EGS's list at start | Check that `egs.service` is `active`, then read `journalctl -u es.service`. If it shows `validate trust model:` and a revoked digest, ES refuses that spelling although EGS accepted it, as an EGS older than ES does: run the check below, then step 2 with `ACTION=remove` and that entry, and `ACTION=add` with the digest if it must stay revoked, and repeat step 3 |
-| Step 4 still succeeds | ES is still using the list it fetched before the change, or the value does not match | Repeat step 3 in order; compare the value with the artifact digest or the evidence seal's key ID |
+| Step 4 fails with HTTP 503 and `trust_model_unavailable` | ES refuses what EGS serves now. `journalctl -u es.service` names the reason on a line that starts with `es admission: trust model unavailable:` | If it says EGS serves an older sequence, or other lists under a sequence ES already used, a tool other than steps 2 and 6 changed the file and lowered `publication.update_revision` or did not raise it: repair the file with that tool, with the value above the sequence the line names, not with an editor, and repeat step 3. If it shows `validate trust model v2:` and a revoked digest, ES refuses that spelling although EGS accepted it, as an EGS older than ES does: run the check below, then step 2 with `ACTION=remove` and that entry, and `ACTION=add` with the digest if it must stay revoked, and repeat step 3. If EGS does not answer, check that `egs.service` is `active` |
+| Step 4 still succeeds | EGS did not restart after the change, the value does not match, or the host runs an ES older than the rule in "What is it?", which reads the list only when it starts | Repeat step 3; compare the value with the artifact digest or the evidence seal's key ID. If both are right, restart ES with `sudo systemctl restart es.service` and repeat step 4 |
 | Step 4 fails with `signer_not_allowed` instead | The artifact's key is not in `allowed_signers` at all | Nothing to revoke for that key; ES already refuses it |
 
 To find the problems in the lists without showing any other field, run the check below. It also flags a digest in upper-case hex, which ES would never match.
@@ -396,13 +397,13 @@ It prints one line for each problem in the lists or unknown field name under `ru
 
 ## Notes
 
-- EGS refuses upper-case hex in a digest, as step 2 does, and so does ES when it fetches EGS's list: ES compares the exact text, so an upper-case entry could never match an artifact. An older EGS still accepts one, and the box's ES upgrade replaces ES but not EGS, so on the box `egs.service` can be `active` after step 3 while ES refuses to start, with `validate trust model:` and the entry in its journal (see the failure table).
+- EGS refuses upper-case hex in a digest, as step 2 does, and so does ES when it fetches EGS's list: ES compares the exact text, so an upper-case entry could never match an artifact. An older EGS still accepts one, and the box's ES upgrade replaces ES but not EGS, so on the box `egs.service` can be `active` after step 3 while ES refuses every request, with `validate trust model v2:` and the entry in its journal (see the failure table).
 - Any later tool that rewrites `egs.json` (a key rotation, a hardening run) must keep both lists. After such a run, check them with step 1.
 - A supported-local install keeps the same file at its proof root (`EGS_CONFIG`). Make the same change there with `EGS_CONFIG` as the path, stop the proof with step 7 of the bring-up runbook (`scripts/01_bringup.sh down`), and start it again with step 4, which starts EGS before ES.
-- Steps 2 and 6 leave `publication.update_revision` as it is. ES's ordinary path does not read it. ES's private reliable-submit path, which no host runs yet, does: it refuses changed lists under an unchanged value (`.docs/system_overview/configuration.md`, EGS). Before a host runs that path, these steps must raise it by one.
+- Steps 2 and 6 raise `publication.update_revision` by one whenever they change the file, because ES refuses changed lists under an unchanged value (`.docs/system_overview/configuration.md`, EGS). Change the lists only with them, or raise the value by one yourself with the tool that changed them.
 - Never restore EGS to an older configuration and never lower `publication.update_revision`, for example by putting back an `egs.json` copied before a revocation. ES's private reliable-submit path keeps as its floor only the sequence it has admitted, not a higher one it has only seen: if EGS serves older lists that ES's floor still allows (the lists it admitted, or lists under a sequence between those and the revocation's) before a restarted ES admits the revocation, that path admits them and treats them as current. To undo a revocation, lift it with step 6 instead.
 - Step 7 is for the one move from claims schema v1 to v2. Before you run it, check that ES and AGS are still on schema v1: once ES runs schema v2 it refuses every schema v1 record, so the step has to come first.
-- This procedure edits the lists the current code reads. It is interim: the planned owner-policy work moves revocations out of `egs.json` and lets ES apply them without a restart.
+- This procedure edits the lists the current code reads. It is interim: the planned owner-policy work moves revocations out of `egs.json`.
 
 ## Test Evidence
 
@@ -430,3 +431,4 @@ It prints one line for each problem in the lists or unknown field name under `ru
 - **2026-12-06:** step 7 added for the move to claims schema v2 (box-run finding F1: the publisher becomes part of the artifact digest), so that a revocation does not lapse when its artifact is published again (PR #99). Audit 01 of PR #99 the next day: step 7 stages the command in a fresh private folder in the home folder and runs a copy that root owns, after checking its SHA-256, instead of a fixed name in `/tmp` (the staging rule O14-1); the note after step 7 says that a rollback to schema v1 drops the revocations added after the move. Red-team 14 of PR #99 the same day: the command exits 0 only once the revocations are in effect (EGS serves each one, and ES started after EGS), because an exit 0 that only read `egs.json` let a revocation lapse when EGS had not restarted (RT99-1); the move upgrades ES first and runs step 7 again before AGS; and the rollback gets its schema v1 digests from the command's `-rollback` mode instead of a formula filled in by hand, which gives another digest for artifact types that Go's JSON escapes (RT99-2). Check 04 of PR #99 the same day: the command reads both units' state again after EGS answers, because an EGS restarted in between gave a false exit 0 (F04-1; checks 05 and 06 added the tests that each unit's second read comes after EGS answers); step 7 says when it runs, and that a rollback builds the command from the schema v2 commit and keeps that build for the run after the ES rollback (N04-1, N04-2).
 - **2026-12-10:** the note on `publication.update_revision` says that ES's private reliable-submit path now reads it, as the sequence of EGS's v2 trust model, and that these steps must raise it before a host runs that path (reliable-submit `CP-ROLLBACK`). Audit 01 of PR #109 the same day: a note forbids restoring EGS to an older configuration or lowering the value, because that path's floor is the sequence it admitted, not a higher one it only saw.
 - **2026-12-11:** check 04 of PR #109: the note names only the older lists that ES's floor still allows; lists older than the floor are refused.
+- **2026-12-12:** ES asks EGS for the list at each prepare and submit (backlog SEC-1), so a revocation takes effect once EGS restarts and step 3 no longer restarts ES. Step 2 raises `publication.update_revision` by one with every change, because a running ES now refuses changed lists under an unchanged value. Step 7's command still requires ES to have started after EGS, because it cannot tell an older ES from a newer one.

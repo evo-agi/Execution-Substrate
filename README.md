@@ -31,7 +31,7 @@ flowchart LR
     AGS -->|"store"| ARS
     Caller -->|"prepare<br/>submit<br/>status<br/>cancel"| ES
     ES -->|"read package<br/>read evidence"| ARS
-    ES -->|"read trust<br/>(at startup)"| EGS
+    ES -->|"read trust<br/>(each admission)"| EGS
     ES -->|"submit job"| Nomad
     Nomad --> Task
     SPIRE -.->|"identity"| Task
@@ -49,7 +49,8 @@ itself. [Components](#components) below says what each part does.
    ARS. A caller can set or mount only what the package declares.
 2. **Admit.** A caller asks ES to run that exact package. ES reads the package
    and its evidence from ARS and checks them against the signed runtime trust
-   that EGS publishes. ES loads that trust once, when it starts. Missing or
+   that EGS publishes. ES asks EGS for that trust at each admission, so a
+   revocation applies to the next request. Missing or
    corrupt evidence means the request is refused. `prepare` runs these checks without starting anything; `submit`
    runs them and then hands the run off.
 3. **Run.** ES submits a job to Nomad, which starts the workload in a Docker

@@ -290,7 +290,7 @@ What `Prepare` reads:
 
 - ARS runtime-facing discovery plus aggregate artifact evidence from ARS
 - the validated workload-zone Vault config reference from ES startup config
-- Runtime-trust state loaded from EGS at startup
+- the v2 trust model from EGS, asked for by this admission
 - bounded static-script payload text from ARS only when an enabled ES
   admission policy requires that input class
 - CGS is not a current read dependency of `Prepare` or `Submit`
@@ -1150,7 +1150,7 @@ Operator helper ownership in the current slice:
 - There is no retry or reschedule machinery in ES.
 - Runtime identity handling is reservation and path protection, not token ownership or endpoint implementation.
 - Authority handoff reporting is non-secret submit/status read evidence, not a live credential observer.
-- Runtime-trust loading is startup-time initialization rather than a live refresh path in the current slice.
+- Runtime trust is read from EGS at startup and for each admission, with no cache and no timer. The newest sequence ES accepted lives only in memory, so a restarted ES accepts whatever sequence EGS signs.
 - The private operational handoff path, which has no production caller, confirms its commissioned trust with EGS before a retained first effect and refuses unless the last confirmation is less than 30 seconds old. It does not adopt new trust while running, and ordinary Submit does not confirm.
 - Aggregate evidence is the only first-class admission input for the published artifact path.
 

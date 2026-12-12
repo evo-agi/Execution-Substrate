@@ -224,12 +224,14 @@ AGS no longer exposes a legacy-signing compatibility control. The current publis
 - the signer key must be this host's own: EGS refuses at startup a key whose private seed is one byte repeated, the keys of the example configurations (see "Signing keys" below)
 - `publication.update_revision` must be greater than `0` and at most
   2^53-1 (9007199254740991). EGS signs it as the `sequence` of its v2 trust
-  model (`.docs/system_overview/contracts.md`, section 8), and ES's
-  private reliable-submit path refuses trust whose sequence is lower than the
-  one it last admitted under. Raise it by exactly one with every change of
-  `runtime_trust`, and never lower it: a lower value, or a changed
-  `runtime_trust` under the same value, stops that path until EGS publishes
-  a higher one, and a jump cannot be taken back.
+  model (`.docs/system_overview/contracts.md`, section 8). A running ES
+  refuses trust whose sequence is lower than the newest it has accepted, and
+  ES's private reliable-submit path also refuses trust whose sequence is
+  lower than the one it last admitted under. Raise it by exactly one with
+  every change of `runtime_trust`, and never lower it: a lower value, or a
+  changed `runtime_trust` under the same value, stops every admission of a
+  running ES until EGS publishes a higher one, and a jump cannot be taken
+  back.
 - `runtime_trust.signer_policy.allowed_signers` and `revoked_signers` must not contain duplicates or empty values
 - `runtime_trust.artifact_policy.revoked_artifacts`, if present, must contain labeled SHA-256 digests
   in the one spelling ES admits: `sha256:` and 64 lower-case hex characters.

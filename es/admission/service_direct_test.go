@@ -6,7 +6,6 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -857,47 +856,6 @@ func TestValidateInvocationAgainstManifestRejectsReservedAndUndeclaredEnv(t *tes
 	}
 }
 
-func TestVerifyTrustModelEnvelopeAcceptsSignedCanonicalAndIgnoresPublication(t *testing.T) {
-	publicKey, privateKey, err := ed25519.GenerateKey(nil)
-	if err != nil {
-		t.Fatalf("generate ed25519 keypair: %v", err)
-	}
-	model := egscontract.RuntimeTrustPolicy{
-		SignerPolicy: egscontract.SignerPolicy{
-			AllowedSigners: []string{"ags-signer"},
-		},
-	}
-	canonical, err := model.CanonicalBytes()
-	if err != nil {
-		t.Fatalf("canonical bytes: %v", err)
-	}
-
-	service := Service{
-		trustModelVerifier: &ed25519Verifier{
-			algorithm: "ed25519",
-			keyID:     "egs-signer",
-			publicKey: publicKey,
-		},
-	}
-	payload := signedRuntimeTrustResponse{
-		RuntimeTrust:  model,
-		Algorithm:     "ed25519",
-		KeyID:         "egs-signer",
-		PayloadDigest: digestBytes(canonical),
-		Signature:     base64.StdEncoding.EncodeToString(ed25519.Sign(privateKey, canonical)),
-		Publication:   json.RawMessage(`{"version":"ignored","update_revision":7}`),
-	}
-
-	if err := service.verifyTrustModelEnvelope(payload, canonical); err != nil {
-		t.Fatalf("expected trust model envelope verification to succeed, got %v", err)
-	}
-
-	payload.PayloadDigest = "sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
-	if err := service.verifyTrustModelEnvelope(payload, canonical); err == nil || !strings.Contains(err.Error(), "payload digest mismatch") {
-		t.Fatalf("expected payload digest mismatch, got %v", err)
-	}
-}
-
 func TestEnforceTrustModelRejectsDisallowedRevokedAndRevokedArtifact(t *testing.T) {
 	err := enforceTrustModel(egscontract.RuntimeTrustPolicy{
 		SignerPolicy: egscontract.SignerPolicy{
@@ -931,7 +889,7 @@ func TestEnforceTrustModelRejectsDisallowedRevokedAndRevokedArtifact(t *testing.
 	}
 }
 
-func TestHealthReflectsArtifactRegistryReadinessAndLoadedTrustModel(t *testing.T) {
+func TestHealthReflectsArtifactRegistryReadinessAndTheTrustModelEGSServes(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/health" {
 			t.Fatalf("unexpected path %q", r.URL.Path)
@@ -950,12 +908,14 @@ func TestHealthReflectsArtifactRegistryReadinessAndLoadedTrustModel(t *testing.T
 				Transport: server.Client().Transport,
 			},
 		},
-		trustModel: &egscontract.RuntimeTrustPolicy{},
 	}
+	attachOperationalTrustAuthority(t, &service, egscontract.RuntimeTrustPolicy{
+		SignerPolicy: egscontract.SignerPolicy{AllowedSigners: []string{"allowed"}},
+	})
 
 	health := service.Health(context.Background())
 	if !health.ArtifactRegistryHealthy || !health.TrustModelLoaded {
-		t.Fatalf("expected health to reflect ready ARS and loaded trust model, got %+v", health)
+		t.Fatalf("expected health to reflect ready ARS and the trust model EGS serves, got %+v", health)
 	}
 }
 

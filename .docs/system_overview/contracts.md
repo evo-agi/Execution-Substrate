@@ -1250,11 +1250,28 @@ Its signed `trust_model` shape:
   rules refuse, or whose signature does not verify under
   `verification.trust_model`.
   Decoding is strict: an unknown field is refused.
-- Only ES's private reliable-submit path reads the v2 route
+- ES reads the trust model on the v2 route only, never on the v1 route. It
+  asks when it starts, and does not start without a trust model it verifies.
+  It asks again for each admission: each Prepare, each Submit and the
+  resolution of each keyed handoff delivery decide under the answer to their
+  own request, so a change of the lists reaches the next admission without an
+  ES restart. `GET /health` asks the same way and reports the trust model
+  loaded only when an admission would have accepted the answer.
+- ES keeps in memory the sequence and the lists of the newest trust model it
+  has accepted. An answer under a higher sequence becomes the newest. An
+  answer under that sequence must carry the same lists. An answer under a
+  lower sequence is refused: a running ES does not go back to older trust.
+  When EGS does not answer, or its answer breaks a rule of this section, the
+  admission is refused with 503 `trust_model_unavailable` and ES logs the
+  reason on one line. ES has no fallback, neither the v1 route nor lists it
+  accepted earlier.
+- Limits of this rule: the newest sequence lives only in memory, so a
+  restarted ES accepts whatever sequence EGS signs; and a revocation stops no
+  run that ES admitted before it. ES's private reliable-submit path
   (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`,
-  "Admission content, digest, token and view" and "Freshness"). It keeps the
-  sequence of the trust it admits under as a durable floor and refuses older
-  trust. Ordinary ES startup still reads `GET /v1/trust-model`.
+  "Admission content, digest, token and view" and "Freshness") also reads the
+  v2 route, and keeps the sequence of the trust it admits under as a durable
+  floor.
 - The sequence orders publications; it is not trust-contract, schema or API
   versioning. The operator raises `publication.update_revision` by one with
   every change of `runtime_trust` (`.docs/system_overview/configuration.md`).
