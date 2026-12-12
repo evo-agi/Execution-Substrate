@@ -621,12 +621,20 @@ type operationalAck struct {
 	collision  bool
 	refused    bool
 	reason     reliablesubmit.OperationalReason
+	// nomadRefusal is the HTTP status, 401 or 403, with which Nomad refused
+	// the one registration of this marker; request is the digest of the
+	// exact body sent (handoff section 6).
+	nomadRefusal int
+	request      [32]byte
 }
 
 func (p *operationalProvider) register(prepared preparedOperationalExchange) operationalAck {
 	result, reason := p.exchange(prepared, 16384)
 	if result.status == http.StatusConflict {
 		return operationalAck{collision: true, reason: reason}
+	}
+	if result.status == http.StatusUnauthorized || result.status == http.StatusForbidden {
+		return operationalAck{nomadRefusal: result.status, reason: reason}
 	}
 	if reason != reliablesubmit.OperationalReasonNone {
 		return operationalAck{reason: reason}

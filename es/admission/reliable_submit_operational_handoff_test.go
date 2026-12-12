@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,6 +52,24 @@ type operationalFixture struct {
 	evaluated        atomic.Int32
 }
 
+// testOperationalRelease is the release every proof Service presents unless a
+// test gives one another. A test binary has no release of its own (Go records
+// no VCS settings in it), so the fixtures supply the release of a clean build
+// of revision ab...ab, named by the production function.
+func testOperationalRelease() string {
+	return testOperationalReleaseAt(strings.Repeat("ab", 20))
+}
+
+// testOperationalReleaseAt is the release of a clean build of revision. It
+// names a dependency, as the build information of a real ES binary does.
+func testOperationalReleaseAt(revision string) string {
+	return operationalReleaseOf(&debug.BuildInfo{GoVersion: "go1.26.5", Path: "execution-substrate/cmd/es",
+		Main: debug.Module{Path: "execution-substrate", Version: "(devel)"},
+		Deps: []*debug.Module{{Path: "modernc.org/sqlite", Version: "v1.54.0", Sum: "h1:fixture"}},
+		Settings: []debug.BuildSetting{{Key: "-trimpath", Value: "true"}, {Key: "vcs", Value: "git"},
+			{Key: "vcs.revision", Value: revision}, {Key: "vcs.modified", Value: "false"}}}, true)
+}
+
 func makeOperationalFixture(t *testing.T, mode string, argv ...string) *operationalFixture {
 	t.Helper()
 	ctx := context.Background()
@@ -69,6 +88,7 @@ func makeOperationalFixture(t *testing.T, mode string, argv ...string) *operatio
 	// NewService makes this handle. The fixture builds its Service from a
 	// literal, so the fixture makes the handle itself.
 	service.operational = admissionstate.New(service)
+	service.operationalRelease = testOperationalRelease()
 	service.operationalProof = &operationalAdmissionProofHooks{
 		required:  func([]AdmissionPolicyInputClass) { fixture.required.Add(1) },
 		evaluated: func(bool) { fixture.evaluated.Add(1) },
@@ -158,6 +178,9 @@ func makeOperationalFixture(t *testing.T, mode string, argv ...string) *operatio
 	if err := service.commissionOperationalAdmission(ctx, domain); err != nil {
 		t.Fatalf("commission synthetic operational fixture: %v", err)
 	}
+	// The count of trust requests starts after the commission's own fetch,
+	// so it counts confirmations.
+	fixture.egs.reset()
 	fixture.domain, fixture.receiver, fixture.raw, fixture.db = domain, receiver, raw, db
 	fixture.root, fixture.certificate, fixture.template = root, server.Certificate().Raw, template
 	fixture.expectedEvidence = string(evidenceBytes)
@@ -166,18 +189,23 @@ func makeOperationalFixture(t *testing.T, mode string, argv ...string) *operatio
 }
 
 // operationalTrustAuthority is the synthetic EGS of one proof Service. It signs
-// and serves one runtime trust model, which a test may replace, fail or
-// observe. It grants nothing: the Service verifies the envelope and compares
-// the served content with the content it was commissioned with.
+// and serves one runtime trust model on both routes, the v1 route that
+// Initialize reads and the v2 route with its sequence and the caller's nonce
+// that the private path reads. A test may replace, fail or observe it. Like
+// a careful operator, serve raises the sequence by one with each change of
+// the lists; serveAt sets any sequence. It grants nothing: the Service
+// verifies the envelope and compares the served content with the content it
+// was commissioned with.
 type operationalTrustAuthority struct {
-	t       *testing.T
-	private ed25519.PrivateKey
-	mu      sync.Mutex
-	trust   egscontract.RuntimeTrustPolicy
-	fail    bool
-	forge   bool
-	fetches int
-	onFetch func()
+	t        *testing.T
+	private  ed25519.PrivateKey
+	mu       sync.Mutex
+	trust    egscontract.RuntimeTrustPolicy
+	sequence int64
+	fail     bool
+	forge    bool
+	fetches  int
+	onFetch  func()
 }
 
 func attachOperationalTrustAuthority(t *testing.T, s *Service, trust egscontract.RuntimeTrustPolicy) *operationalTrustAuthority {
@@ -186,7 +214,7 @@ func attachOperationalTrustAuthority(t *testing.T, s *Service, trust egscontract
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := &operationalTrustAuthority{t: t, private: private, trust: snapshotRuntimeTrustModel(trust)}
+	a := &operationalTrustAuthority{t: t, private: private, trust: snapshotRuntimeTrustModel(trust), sequence: 1}
 	s.trustModelVerifier = &ed25519Verifier{algorithm: "ed25519", keyID: "synthetic-egs", publicKey: public}
 	s.egsClient = newResolvedPlanDependencyClient(t, http.HandlerFunc(a.handle))
 	s.egsClient.client.Timeout = 5 * time.Second
@@ -196,14 +224,23 @@ func attachOperationalTrustAuthority(t *testing.T, s *Service, trust egscontract
 func (a *operationalTrustAuthority) handle(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	a.fetches++
-	trust, fail, forge, hook := snapshotRuntimeTrustModel(a.trust), a.fail, a.forge, a.onFetch
+	trust, sequence, fail, forge, hook := snapshotRuntimeTrustModel(a.trust), a.sequence, a.fail, a.forge, a.onFetch
 	a.mu.Unlock()
 	if hook != nil {
 		hook()
 	}
-	if r.Method != http.MethodGet || r.URL.Path != "/v1/trust-model" {
+	v2 := r.URL.Path == egscontract.NoncedTrustModelPath
+	if r.Method != http.MethodGet || (!v2 && r.URL.Path != "/v1/trust-model") {
 		a.t.Errorf("synthetic EGS: unexpected request %s %s", r.Method, r.URL.Path)
 		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	// The raw query, not a decoded one: EGS accepts exactly "nonce=" and a
+	// valid nonce (contracts.md §8), so a respelling by ES fails here too.
+	nonce, exact := strings.CutPrefix(r.URL.RawQuery, egscontract.NoncedTrustModelNonceParameter+"=")
+	if v2 && (!exact || !egscontract.ValidNoncedTrustModelNonce(nonce)) {
+		a.t.Errorf("synthetic EGS: v2 query is not exactly nonce= and one valid nonce: %q", r.URL.RawQuery)
+		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 	if fail {
@@ -211,6 +248,10 @@ func (a *operationalTrustAuthority) handle(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	canonical, err := trust.CanonicalBytes()
+	if v2 && err == nil {
+		canonical, err = egscontract.NoncedTrustModel{Format: egscontract.NoncedTrustModelFormat, Nonce: nonce,
+			RuntimeTrust: trust, Sequence: sequence}.CanonicalBytes()
+	}
 	if err != nil {
 		a.t.Errorf("synthetic EGS: canonical trust: %v", err)
 		w.WriteHeader(http.StatusInternalServerError)
@@ -225,8 +266,16 @@ func (a *operationalTrustAuthority) handle(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
-	body, err := json.Marshal(signedRuntimeTrustResponse{RuntimeTrust: trust, Algorithm: "ed25519", KeyID: "synthetic-egs",
-		PayloadDigest: digestBytes(canonical), Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(signer, canonical))})
+	signature := base64.StdEncoding.EncodeToString(ed25519.Sign(signer, canonical))
+	var body []byte
+	if v2 {
+		body, err = json.Marshal(signedNoncedTrustModelResponse{TrustModel: egscontract.NoncedTrustModel{
+			Format: egscontract.NoncedTrustModelFormat, Nonce: nonce, RuntimeTrust: trust.Normalized(), Sequence: sequence},
+			Algorithm: "ed25519", KeyID: "synthetic-egs", Signature: signature})
+	} else {
+		body, err = json.Marshal(signedRuntimeTrustResponse{RuntimeTrust: trust, Algorithm: "ed25519", KeyID: "synthetic-egs",
+			PayloadDigest: digestBytes(canonical), Signature: signature})
+	}
 	if err != nil {
 		a.t.Errorf("synthetic EGS: encode: %v", err)
 		w.WriteHeader(http.StatusInternalServerError)
@@ -237,11 +286,40 @@ func (a *operationalTrustAuthority) handle(w http.ResponseWriter, r *http.Reques
 	_, _ = w.Write(body)
 }
 
-// serve replaces the trust model the synthetic EGS signs from now on.
+// serve replaces the trust model the synthetic EGS signs from now on, and
+// raises the sequence by one when the lists change.
 func (a *operationalTrustAuthority) serve(trust egscontract.RuntimeTrustPolicy) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	old, oldErr := a.trust.CanonicalBytes()
+	next, nextErr := trust.CanonicalBytes()
+	if oldErr != nil || nextErr != nil || !bytes.Equal(old, next) {
+		a.sequence++
+	}
 	a.trust = snapshotRuntimeTrustModel(trust)
+}
+
+// serveAt replaces the trust model and sets the sequence it is signed under,
+// as an EGS restarted from another configuration would.
+func (a *operationalTrustAuthority) serveAt(trust egscontract.RuntimeTrustPolicy, sequence int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.trust = snapshotRuntimeTrustModel(trust)
+	a.sequence = sequence
+}
+
+// current is the sequence the synthetic EGS signs now.
+func (a *operationalTrustAuthority) current() int64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.sequence
+}
+
+// reset sets the count of trust requests to zero.
+func (a *operationalTrustAuthority) reset() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.fetches = 0
 }
 
 func (a *operationalTrustAuthority) failing(fail bool) {
@@ -1033,7 +1111,8 @@ func TestOperationalHandoffChildProcess(t *testing.T) {
 		t.Fatalf("missing process barrier: %v", err)
 	}
 	service := &Service{trustModel: &f.Trust, provenanceVerifier: &ed25519Verifier{
-		algorithm: f.VerifierAlgorithm, keyID: f.VerifierKeyID, publicKey: f.VerifierKey}, trustModelVerified: true}
+		algorithm: f.VerifierAlgorithm, keyID: f.VerifierKeyID, publicKey: f.VerifierKey}, trustModelVerified: true,
+		operationalRelease: testOperationalRelease()}
 	service.trustModelOwner = service
 	service.operational = admissionstate.New(service)
 	attachOperationalTrustAuthority(t, service, f.Trust)

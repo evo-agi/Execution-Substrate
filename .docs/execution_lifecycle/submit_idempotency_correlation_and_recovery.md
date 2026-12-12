@@ -967,8 +967,8 @@ PR #12's current-admission repair makes operational originals
 resolution; `operational_local_v1` is removed and refused. Only an unmarked
 claim presented by a process whose admission token equals the enabled durable
 admission row, and whose trust was confirmed with EGS inside the deadline,
-can progress toward its first effect. Replacing trust, verifier or policy
-advances the admission generation in the same epoch: a retained claim is
+can progress toward its first effect. Replacing trust, verifier, policy or
+the ES release advances the admission generation in the same epoch: a retained claim is
 judged again by the new content, and one it denies is refused as denied until
 a later generation allows it. For every original, a committed accepted receipt is verified from the authenticated historical original and
 exact current caller/eligible ACTIVE or RETIRED original key pair, independently
@@ -1375,7 +1375,9 @@ The section 10 classes map as follows.
 | unauthorized | the current caller-authorization refusal | none | none | no claim disclosed |
 
 A 410 answer does not change on resend; with `unknown`, the caller checks
-whether the work ran before sending it under a new key.
+whether the work ran before sending it under a new key. Another body under an
+expired key answers 409 `submit_key_conflict`, judged from the intent
+commitment the expired claim keeps.
 
 Other refusals:
 
@@ -1423,8 +1425,11 @@ Claim and tombstone caps are configured; the proof's four claims do not carry
 over. How the caps are set and the default retention window are still open
 (section 17). A claim older than the retention window whose outcome can no longer
 change (accepted, rejected, or ambiguous) becomes a tombstone that holds the
-caller and key references, the `run_id` and the outcome class; its custody
-objects are deleted. The retention window must exceed Nomad's job and
+caller and key references, the intent commitment, the `run_id` and the
+outcome class; its custody
+objects are deleted. A claim that never sent its registration (no dispatch
+marker) also becomes a tombstone once it is older than the window, with the
+class `rejected`, since nothing it sent can run. The retention window must exceed Nomad's job and
 evaluation garbage-collection thresholds, so that no ambiguous claim is
 tombstoned while its job can still be observed. Tombstones are kept for the
 life of the installation and answer `submit_key_expired`. When the tombstone

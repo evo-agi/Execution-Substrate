@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"log"
 	"sync"
+	"time"
 
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"golang.org/x/sys/unix"
@@ -42,6 +44,11 @@ const (
 	operationalPending
 	operationalAmbiguous
 	operationalAccepted
+	// operationalNotAccepted: Nomad refused the registration with 401 or 403
+	// and the refusal record is stored.
+	operationalNotAccepted
+	// operationalExpired: the claim is expired; expired carries its class.
+	operationalExpired
 )
 
 type operationalHandoffResult struct {
@@ -52,6 +59,11 @@ type operationalHandoffResult struct {
 	reason    reliablesubmit.OperationalReason
 	operation reliablesubmit.OperationalOperation
 	write     reliablesubmit.OperationalDisposition
+	expired   reliablesubmit.OperationalExpiredClass
+}
+
+func operationalExpiredResult(class reliablesubmit.OperationalExpiredClass) operationalHandoffResult {
+	return operationalHandoffResult{kind: operationalExpired, expired: class}
 }
 
 func operationalFailure(reason reliablesubmit.OperationalReason) operationalHandoffResult {
@@ -186,22 +198,10 @@ func (s *Service) operatePrivateHandoff(ctx context.Context, d *operationalDomai
 		var original verifiedOperationalOriginal
 		return d.custody.WithOperationalOriginal(ctx, delivery.refs.claimID, d.keys.storage, canonical, read,
 			func(view *reliablesubmit.OperationalOriginalView) (reliablesubmit.OperationalOriginalMatch, error) {
-				fields, err := view.Fields()
-				if err != nil || len(fields) != 11 {
-					return reliablesubmit.OperationalOriginalMatch{}, errPrivateReplayUnavailable
-				}
-				e := privateReplayEncoder{}
-				body := encodeProgressOriginalObject(&e, fields)
-				if e.err != nil {
-					return reliablesubmit.OperationalOriginalMatch{}, errPrivateReplayUnavailable
-				}
-				wire := binary.BigEndian.AppendUint16([]byte("ESRSPAY3"), 3)
-				wire = binary.BigEndian.AppendUint32(wire, uint32(len(body)))
-				original, err = verifyOperationalOriginal(append(wire, body...), d.keys, d.realm)
-				if err != nil {
-					return reliablesubmit.OperationalOriginalMatch{}, err
-				}
-				return reliablesubmit.MatchOperationalOriginal(original.delivery.refs.claimID, original.assessment.boundPlan, original.wire)
+				var match reliablesubmit.OperationalOriginalMatch
+				var err error
+				original, match, err = d.verifyStoredOperationalOriginal(view)
+				return match, err
 			}, func(access *reliablesubmit.OperationalAccess, p reliablesubmit.OperationalProjection) {
 				outcome = s.advanceOperational(ctx, d, access, p, original, advance, observe, confirm)
 			})
@@ -210,6 +210,8 @@ func (s *Service) operatePrivateHandoff(ctx context.Context, d *operationalDomai
 	switch existing.Disposition() {
 	case reliablesubmit.OperationalCurrent:
 		return outcome
+	case reliablesubmit.OperationalExpired:
+		return operationalExpiredResult(existing.ExpiredClass())
 	case reliablesubmit.OperationalConflict:
 		return operationalHandoffResult{kind: operationalConflict, reason: existing.Reason()}
 	case reliablesubmit.OperationalAbsent:
@@ -259,6 +261,8 @@ func (s *Service) operatePrivateHandoff(ctx context.Context, d *operationalDomai
 			}
 		case reliablesubmit.OperationalConflict:
 			outcome = operationalHandoffResult{kind: operationalConflict, reason: winner.Reason()}
+		case reliablesubmit.OperationalExpired:
+			outcome = operationalExpiredResult(winner.ExpiredClass())
 		default:
 			outcome = operationalFailure(winner.Reason())
 		}
@@ -281,7 +285,100 @@ func (s *Service) operatePrivateHandoff(ctx context.Context, d *operationalDomai
 	}
 }
 
+// verifyStoredOperationalOriginal authenticates the original a claim's
+// custody object holds, under this domain's keys and realm, and names the
+// match the store compares with the claim's row.
+func (d *operationalDomain) verifyStoredOperationalOriginal(view *reliablesubmit.OperationalOriginalView) (verifiedOperationalOriginal,
+	reliablesubmit.OperationalOriginalMatch, error) {
+	fields, err := view.Fields()
+	if err != nil || len(fields) != 11 {
+		return verifiedOperationalOriginal{}, reliablesubmit.OperationalOriginalMatch{}, errPrivateReplayUnavailable
+	}
+	e := privateReplayEncoder{}
+	body := encodeProgressOriginalObject(&e, fields)
+	if e.err != nil {
+		return verifiedOperationalOriginal{}, reliablesubmit.OperationalOriginalMatch{}, errPrivateReplayUnavailable
+	}
+	wire := binary.BigEndian.AppendUint16([]byte("ESRSPAY3"), 3)
+	wire = binary.BigEndian.AppendUint32(wire, uint32(len(body)))
+	original, err := verifyOperationalOriginal(append(wire, body...), d.keys, d.realm)
+	if err != nil {
+		return verifiedOperationalOriginal{}, reliablesubmit.OperationalOriginalMatch{}, err
+	}
+	match, err := reliablesubmit.MatchOperationalOriginal(original.delivery.refs.claimID, original.assessment.boundPlan, original.wire)
+	return original, match, err
+}
+
+// operationalJobOf is the job a claim's stored original projects under the
+// run and job ID its row assigned.
+func (d *operationalDomain) operationalJobOf(original verifiedOperationalOriginal, p reliablesubmit.OperationalProjection) (operationalJob, bool) {
+	runID, jobID, ok := p.Locator()
+	if !ok {
+		return operationalJob{}, false
+	}
+	run := newResolvedRunProjection(original.resolved.plan, original.resolved.host, executionLocator{RunID: runID, jobID: jobID})
+	job, err := d.provider.project(run, jobID)
+	return job, err == nil
+}
+
+// operationalRefusalVerifies checks a refused claim's record against the
+// exact registration request its marker sends for job.
+func (d *operationalDomain) operationalRefusalVerifies(a *reliablesubmit.OperationalAccess, p reliablesubmit.OperationalProjection, job operationalJob) bool {
+	_, _, _, marker, _ := p.Bindings()
+	body, err := job.request(job.carrierForMarker(d.keys.key.bytes, p, marker))
+	return err == nil && a.VerifyOperationalRefusal(p, job.project, job.locator, sha256.Sum256(body))
+}
+
+// expireOperational expires, in one store turn, at most limit claims of this
+// domain last written before cutoff (reliablesubmit ExpireOperational). The
+// receipt or refusal record of each candidate is verified first, against the
+// job its stored original projects, as a delivery verifies it before
+// answering. A claim that does not verify is skipped: it is never expired,
+// keeps answering an integrity failure, and the claims behind it still
+// expire. Each skipped claim is logged on its own line, and a call that
+// skips any claim logs their number, so the operator sees it. Nothing calls
+// it yet: running expiry, with the health signal for skipped claims, is the
+// second part of the retention change.
+func (d *operationalDomain) expireOperational(ctx context.Context, cutoff time.Time, limit int) (int, reliablesubmit.OperationalExpirySkips, reliablesubmit.OperationalCheck) {
+	expired, skips, check := d.custody.ExpireOperational(ctx, cutoff, limit, d.keys.storage,
+		func(view *reliablesubmit.OperationalOriginalView) (reliablesubmit.OperationalOriginalMatch,
+			func(*reliablesubmit.OperationalAccess, reliablesubmit.OperationalProjection) bool, error) {
+			original, match, err := d.verifyStoredOperationalOriginal(view)
+			if err != nil {
+				return reliablesubmit.OperationalOriginalMatch{}, nil, err
+			}
+			return match, func(a *reliablesubmit.OperationalAccess, p reliablesubmit.OperationalProjection) bool {
+				job, ok := d.operationalJobOf(original, p)
+				switch {
+				case !ok:
+					return false
+				case p.Refused():
+					return d.operationalRefusalVerifies(a, p, job)
+				default:
+					return p.Receipt().Valid() && a.VerifyOperationalReceipt(p, job.project, job.locator)
+				}
+			}, nil
+		})
+	for _, skipped := range skips.Claims() {
+		log.Printf("es reliable submit expiry skipped claim_rowid=%d run_id=%s: its record could not be verified; the claim stays active",
+			skipped.Rowid(), skipped.Run())
+	}
+	if total := skips.Total(); total > 0 {
+		log.Printf("es reliable submit expiry left %d claims active that it cannot verify (%d under keys it cannot use)",
+			total, skips.Unverifiable())
+	}
+	return expired, skips, check
+}
+
 func operationalReadProjection(p reliablesubmit.OperationalProjection) operationalHandoffResult {
+	if class := p.ExpiredClass(); class != reliablesubmit.OperationalNotExpired {
+		return operationalExpiredResult(class)
+	}
+	if p.Refused() {
+		// The refusal is answered only after its record is verified
+		// (advanceOperational); unverified, it discloses nothing.
+		return operationalFailure(reliablesubmit.OperationalIntegrity)
+	}
 	run, _, _ := p.Locator()
 	_, _, _, marker, _ := p.Bindings()
 	if marker != [32]byte{} {
@@ -373,6 +470,12 @@ func (s *Service) advanceOperational(ctx context.Context, d *operationalDomain, 
 	job, err := d.provider.project(run, jobID)
 	if err != nil {
 		return out.withhold(reliablesubmit.OperationalIntegrity)
+	}
+	if p.Refused() {
+		if d.operationalRefusalVerifies(a, p, job) {
+			return operationalHandoffResult{kind: operationalNotAccepted, reason: reliablesubmit.OperationalRegistrationRefused}
+		}
+		return operationalFailureAt(ctx, reliablesubmit.OperationalIntegrity)
 	}
 	if p.Receipt().Valid() {
 		if d.proof != nil && d.proof.beforeReceipt != nil {
@@ -556,6 +659,9 @@ func stoppedOperational(ctx context.Context, op reliablesubmit.OperationalOperat
 func (d *operationalDomain) reconcileOperational(ctx context.Context, a *reliablesubmit.OperationalAccess, p reliablesubmit.OperationalProjection,
 	job operationalJob, ack operationalAck) operationalHandoffResult {
 	out := operationalReadProjection(p)
+	if ack.nomadRefusal != 0 && ctx.Err() == nil {
+		return d.recordOperationalRefusal(ctx, a, p, job, ack)
+	}
 	if ack.collision || ack.refused || ctx.Err() != nil {
 		if ack.refused && ack.reason == reliablesubmit.OperationalUnavailable {
 			return out.withhold(reliablesubmit.OperationalUnavailable)
@@ -601,6 +707,40 @@ func (d *operationalDomain) reconcileOperational(ctx context.Context, a *reliabl
 		return operationalFailureAt(ctx, reliablesubmit.OperationalIntegrity).withWrite(reliablesubmit.OperationalAccept, status)
 	}
 	return stoppedOperational(ctx, reliablesubmit.OperationalAccept, status, next)
+}
+
+// recordOperationalRefusal stores the refusal record (operation 9) for the one
+// registration of this marker that Nomad answered 401 or 403. It reads
+// nothing from Nomad and never sends the registration again. Any outcome
+// other than a stored record keeps the marker and its ambiguity.
+func (d *operationalDomain) recordOperationalRefusal(ctx context.Context, a *reliablesubmit.OperationalAccess,
+	p reliablesubmit.OperationalProjection, job operationalJob, ack operationalAck) operationalHandoffResult {
+	out := operationalReadProjection(p)
+	out.reason = reliablesubmit.OperationalRegistrationRefused
+	record, err := a.BindOperationalRefusal(p, job.project, job.locator, ack.request, ack.nomadRefusal)
+	if err != nil {
+		if ctx.Err() != nil {
+			out.reason = reliablesubmit.OperationalCanceled
+		}
+		return out
+	}
+	m, err := reliablesubmit.NewOperationalMutation()
+	if err != nil {
+		return out
+	}
+	status, next := a.Apply(ctx, p, m, record, nil)
+	switch status {
+	case reliablesubmit.OperationalApplied, reliablesubmit.OperationalOwnCommitConfirmed,
+		reliablesubmit.OperationalStale, reliablesubmit.OperationalExactReplay:
+		switch {
+		case next.Refused() && a.VerifyOperationalRefusal(next, job.project, job.locator, ack.request):
+			return (operationalHandoffResult{kind: operationalNotAccepted, reason: reliablesubmit.OperationalRegistrationRefused}).withWrite(reliablesubmit.OperationalRefuse, status)
+		case next.ExpiredClass() != reliablesubmit.OperationalNotExpired:
+			return operationalExpiredResult(next.ExpiredClass()).withWrite(reliablesubmit.OperationalRefuse, status)
+		}
+		return operationalFailureAt(ctx, reliablesubmit.OperationalIntegrity).withWrite(reliablesubmit.OperationalRefuse, status)
+	}
+	return stoppedOperational(ctx, reliablesubmit.OperationalRefuse, status, next)
 }
 
 var errOperationalStageOccupied = errors.New("operational stage occupied")
@@ -696,5 +836,9 @@ func (s *liveSender) consume(owner *handoffOwner) operationalAck {
 	if err := prepared.request.Context().Err(); err != nil {
 		return operationalAck{refused: true, reason: operationalExchangeFailure(err)}
 	}
-	return s.issuer.provider.register(prepared)
+	ack := s.issuer.provider.register(prepared)
+	if ack.nomadRefusal != 0 {
+		ack.request = s.binding.request
+	}
+	return ack
 }

@@ -8,10 +8,12 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -73,10 +75,11 @@ type operationalReceiver struct {
 }
 
 // operationalReceivedRequest is what the fake Nomad saw of one request: its
-// method, path and query, and every value of its token header.
+// method, path and query, every value of its token header, and its body.
 type operationalReceivedRequest struct {
 	method, path, query string
 	tokens              []string
+	body                []byte
 }
 
 func (r *operationalReceiver) received() []operationalReceivedRequest {
@@ -92,9 +95,18 @@ func (r *operationalReceiver) counts() (int, int, int) {
 }
 
 func (r *operationalReceiver) handler(w http.ResponseWriter, q *http.Request) {
+	// The fake reads the whole body before it answers anything, as Nomad's
+	// handlers decode the request first. A server that answers while the
+	// client is still writing can close the connection under it, and the
+	// client then sees a broken pipe or a reset instead of the answer.
+	body, err := io.ReadAll(io.LimitReader(q.Body, 8<<20))
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 	r.mu.Lock()
 	r.requests = append(r.requests, operationalReceivedRequest{method: q.Method, path: q.URL.Path, query: q.URL.RawQuery,
-		tokens: append([]string(nil), q.Header.Values(nomadTokenHeader)...)})
+		tokens: append([]string(nil), q.Header.Values(nomadTokenHeader)...), body: body})
 	r.mu.Unlock()
 	if q.URL.Path == "/unexpected" {
 		r.mu.Lock()
@@ -123,6 +135,18 @@ func (r *operationalReceiver) handler(w http.ResponseWriter, q *http.Request) {
 			r.entered <- struct{}{}
 			<-r.release
 		}
+		// post-status-N answers the registration with HTTP N before the job is
+		// stored, as Nomad answers an ACL refusal before its Raft write.
+		if code, ok := strings.CutPrefix(mode, "post-status-"); ok {
+			status, err := strconv.Atoi(code)
+			if err != nil {
+				status = http.StatusInternalServerError
+			}
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte("Permission denied"))
+			return
+		}
 		if mode == "redirect307" || mode == "redirect308" {
 			code := http.StatusTemporaryRedirect
 			if mode == "redirect308" {
@@ -137,7 +161,7 @@ func (r *operationalReceiver) handler(w http.ResponseWriter, q *http.Request) {
 			EnforceIndex   bool
 			JobModifyIndex int
 		}
-		if err := json.NewDecoder(q.Body).Decode(&input); err != nil || !input.EnforceIndex || input.JobModifyIndex != 0 || len(input.Job) == 0 {
+		if err := json.NewDecoder(bytes.NewReader(body)).Decode(&input); err != nil || !input.EnforceIndex || input.JobModifyIndex != 0 || len(input.Job) == 0 {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}

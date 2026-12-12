@@ -1351,13 +1351,16 @@ func operationalAdmissionStoreMembers(admission string) []operationalMemberInven
 // exported functions and methods of the admission state package. No other
 // package can name a field of the state or hold its value, so these calls are
 // all that other packages can do to it. Inspect exists for tests and has no
-// production reference; Installed has none either. Token is read where it is
-// presented to the store: at establishment, and twice inside the qualifier
-// that every first-effect cut calls, which is a function literal.
+// production reference; Installed, Sequence and Release have none either: the
+// release enters a view only through the content the Service builds, and the
+// digest reads it there. Token is read where it is presented to the store: at
+// establishment, and twice inside the qualifier that every first-effect cut
+// calls, which is a function literal.
 func operationalAdmissionStateMembers(admission string, handoff string, stateFile string) []operationalMemberInventory {
 	return []operationalMemberInventory{
 		{"", "New", map[string]int{"es/admission/service.go:NewService": 1}, true},
-		{"", "Digest", map[string]int{admission + "Service.operationalAdmissionContent": 1, stateFile + "State.Install": 1, stateFile + "State.Confirm": 1}, true},
+		{"", "Digest", map[string]int{admission + "sequencedOperationalAdmission": 1, stateFile + "State.Install": 1, stateFile + "State.Confirm": 1}, true},
+		{"", "FloorOf", map[string]int{admission + "sequencedOperationalAdmission": 1}, true},
 		{"State", "Commissioned", map[string]int{"es/admission/service.go:Service.Initialize": 2}, true},
 		{"State", "Installable", map[string]int{admission + "Service.installOperationalAdmission": 1}, true},
 		{"State", "Install", map[string]int{admission + "Service.installOperationalAdmission": 1}, true},
@@ -1371,7 +1374,9 @@ func operationalAdmissionStateMembers(admission string, handoff string, stateFil
 		{"View", "Trust", map[string]int{admission + "Service.qualifyOperationalRetained": 1}, true},
 		{"View", "Verifier", map[string]int{admission + "Service.qualifyOperationalRetained": 1}, true},
 		{"View", "Policies", map[string]int{admission + "Service.qualifyOperationalRetained": 1}, true},
+		{"View", "Sequence", map[string]int{}, true},
 		{"View", "Proof", map[string]int{admission + "operationalProofOf": 1}, true},
+		{"View", "Release", map[string]int{}, true},
 	}
 }
 
@@ -1381,11 +1386,12 @@ func operationalAdmissionStateMembers(admission string, handoff string, stateFil
 // function or method has a call-site inventory above.
 var operationalAdmissionStateSurface = []string{
 	"const ConfirmationLimit",
-	"func Digest", "func New",
+	"func Digest", "func FloorOf", "func New",
 	"method State.Commissioned", "method State.Confirm", "method State.Confirmable", "method State.Current", "method State.Inspect",
 	"method State.Install", "method State.Installable", "method State.Withdraw",
-	"method View.Installed", "method View.Policies", "method View.Proof", "method View.Token", "method View.Trust", "method View.Verifier",
-	"type Content{Policies,Trust,Verifier}", "type Policy{Entries,ID}", "type PolicyEntry{ID,Literal}",
+	"method View.Installed", "method View.Policies", "method View.Proof", "method View.Release", "method View.Sequence", "method View.Token",
+	"method View.Trust", "method View.Verifier",
+	"type Content{Policies,Release,Sequence,Trust,Verifier}", "type Policy{Entries,ID}", "type PolicyEntry{ID,Literal}",
 	"type State{}", "type Status{Confirmed,Superseded,View,Withdrawn}", "type Verifier{Algorithm,KeyID,PublicKey}", "type View{}",
 }
 
@@ -1708,8 +1714,9 @@ func TestOperationalHandoffNoPublicStartupOrdinaryOrFixtureCaller(t *testing.T) 
 		}{
 			{"installOperationalAdmission", map[string]int{
 				admission + "Service.commissionOperationalAdmission": 1, admission + "Service.advanceOperationalAdmission": 1}},
-			{"fetchVerifiedTrustModel", map[string]int{
-				"es/admission/service.go:Service.Initialize": 1, admission + "Service.confirmOperationalAdmission": 1}},
+			{"fetchVerifiedTrustModel", map[string]int{"es/admission/service.go:Service.Initialize": 1}},
+			{"fetchVerifiedNoncedTrustModel", map[string]int{
+				admission + "Service.installOperationalAdmission": 1, admission + "Service.confirmOperationalAdmission": 1}},
 			{"operatePrivateHandoff", map[string]int{
 				handoff + "Service.handoffOperational": 1, handoff + "Service.recoverOperational": 1}},
 		} {
@@ -1725,13 +1732,19 @@ func TestOperationalHandoffNoPublicStartupOrdinaryOrFixtureCaller(t *testing.T) 
 			{"OperationalCustody", "ConfigureOperationalPrestageProofForProof", map[string]int{}, true},
 			{"OperationalCustody", "EstablishOperational", map[string]int{handoff + "Service.operatePrivateHandoff": 1}, true},
 			{"OperationalAccess", "AdmissionHint", map[string]int{handoff + "Service.advanceOperational": 1}, false},
-			{"", "MatchOperationalOriginal", map[string]int{handoff + "Service.operatePrivateHandoff": 1, storage + "MatchAdmittedOperationalOriginal": 1}, false},
+			{"", "MatchOperationalOriginal", map[string]int{handoff + "operationalDomain.verifyStoredOperationalOriginal": 1, storage + "MatchAdmittedOperationalOriginal": 1}, false},
 			{"", "MatchAdmittedOperationalOriginal", map[string]int{handoff + "Service.advanceOperational": 1}, false},
 			{"OperationalAccess", "ApplyFirstMarker", map[string]int{handoff + "Service.advanceOperational": 1}, true},
 			{"OperationalAccess", "BindOperationalIntent", map[string]int{handoff + "Service.advanceOperational": 1}, true},
 			{"OperationalAccess", "BindOperationalStage", map[string]int{handoff + "Service.advanceOperational": 1}, true},
 			{"OperationalAccess", "BindOperationalMarker", map[string]int{handoff + "Service.advanceOperational": 1}, true},
 			{"OperationalAccess", "BindVerifiedOperationalObservation", map[string]int{provider + "verifiedOperationalObservation.bindOperationalObservation": 1}, true},
+			{"OperationalAccess", "BindOperationalRefusal", map[string]int{handoff + "operationalDomain.recordOperationalRefusal": 1}, true},
+			{"OperationalAccess", "VerifyOperationalRefusal", map[string]int{
+				handoff + "operationalDomain.operationalRefusalVerifies": 1, handoff + "operationalDomain.recordOperationalRefusal": 1}, true},
+			// Expiry runs only through the domain's verifier, which nothing
+			// calls until running expiry lands (part 2 of the retention change).
+			{"OperationalCustody", "ExpireOperational", map[string]int{handoff + "operationalDomain.expireOperational": 1}, true},
 			{"OperationalMarkerCandidate", "Ref", map[string]int{handoff + "Service.advanceOperational": 1}, true},
 			{"OperationalStageProof", "Requalify", map[string]int{
 				handoff + "liveSender.consume": 1, storage + "OperationalAccess.BindOperationalMarker": 1,
@@ -1757,6 +1770,8 @@ func TestOperationalHandoffNoPublicStartupOrdinaryOrFixtureCaller(t *testing.T) 
 		}{
 			{"operationalProvider", "observe", map[string]int{handoff + "operationalDomain.reconcileOperational": 1}},
 			{"verifiedOperationalObservation", "bindOperationalObservation", map[string]int{handoff + "operationalDomain.reconcileOperational": 1}},
+			{"operationalDomain", "recordOperationalRefusal", map[string]int{handoff + "operationalDomain.reconcileOperational": 1}},
+			{"operationalDomain", "expireOperational", map[string]int{}},
 			{"operationalProvider", "register", map[string]int{handoff + "liveSender.consume": 1}},
 			{"operationalProvider", "prepareRegister", map[string]int{handoff + "liveSender.consume": 1}},
 			{"operationalProvider", "prepareExchange", map[string]int{provider + "operationalProvider.prepareRegister": 1, provider + "operationalProvider.observe": 2}},
@@ -1781,9 +1796,26 @@ func TestOperationalHandoffNoPublicStartupOrdinaryOrFixtureCaller(t *testing.T) 
 				"OperationalStageProof":      storage + "OperationalAccess.BindOperationalStage",
 				"OperationalMarkerCandidate": storage + "OperationalAccess.BindOperationalMarker",
 				"OperationalPositiveProof":   storage + "OperationalAccess.BindVerifiedOperationalObservation",
+				"OperationalRefusalRecord":   storage + "OperationalAccess.BindOperationalRefusal",
 			}},
 		} {
 			if err := validateOperationalAuthorityConstruction(inventory.pkg, inventory.want); err != nil {
+				return err
+			}
+		}
+		// The stored-evidence checks run inside the store's verification
+		// callbacks, so these two inventories admit a call from a closure.
+		for _, member := range []struct {
+			name string
+			want map[string]int
+		}{
+			{"verifyStoredOperationalOriginal", map[string]int{
+				handoff + "Service.operatePrivateHandoff": 1, handoff + "operationalDomain.expireOperational": 1}},
+			{"operationalRefusalVerifies", map[string]int{
+				handoff + "Service.advanceOperational": 1, handoff + "operationalDomain.expireOperational": 1}},
+		} {
+			method := requirePackageMethod(t, pkg, "operationalDomain", member.name)
+			if err := validateTypedReferenceInventory(member.name, pkg.referencesTo(method), member.want, false); err != nil {
 				return err
 			}
 		}
@@ -1905,20 +1937,23 @@ func TestOperationalHandoffNoPublicStartupOrdinaryOrFixtureCaller(t *testing.T) 
 			for _, probe := range []struct{ member, text, reason string }{
 				{".New", "func zzGuardProbeState(s *Service) admissionstate.State { return admissionstate.New(s) }", "reference inventory changed"},
 				{".Digest", "func zzGuardProbeState(c admissionstate.Content) bool { _, ok := admissionstate.Digest(c); return ok }", "reference inventory changed"},
+				{".FloorOf", "func zzGuardProbeState(c admissionstate.Content) bool { _, ok := admissionstate.FloorOf(c); return ok }", "reference inventory changed"},
 				{"State.Commissioned", "func zzGuardProbeState(s *Service) bool { return s.operational.Commissioned() }", "reference inventory changed"},
 				{"State.Installable", "func zzGuardProbeState(s *Service) bool { return s.operational.Installable(s) }", "reference inventory changed"},
 				{"State.Install", "func zzGuardProbeState(s *Service, token reliablesubmit.OperationalAdmissionToken) bool { return s.operational.Install(s, [32]byte{1}, 1, token, admissionstate.Content{}, nil, nil) }", "reference inventory changed"},
 				{"State.Withdraw", "func zzGuardProbeState(s *Service) bool { _, ok := s.operational.Withdraw(s, [32]byte{1}, 1); return ok }", "reference inventory changed"},
 				{"State.Confirmable", "func zzGuardProbeState(s *Service) bool { _, ok := s.operational.Confirmable(s); return ok }", "reference inventory changed"},
-				{"State.Confirm", "func zzGuardProbeState(s *Service, v admissionstate.View) { s.operational.Confirm(s, v, admissionstate.Content{}.Trust, time.Time{}) }", "reference inventory changed"},
+				{"State.Confirm", "func zzGuardProbeState(s *Service, v admissionstate.View) { s.operational.Confirm(s, v, admissionstate.Content{}.Trust, 0, time.Time{}) }", "reference inventory changed"},
 				{"State.Current", "func zzGuardProbeState(s *Service) bool { _, ok := s.operational.Current(s, [32]byte{1}, 1); return ok }", "reference inventory changed"},
 				{"State.Inspect", "func zzGuardProbeState(s *Service) bool { return s.operational.Inspect(s).Withdrawn }", "reference inventory changed"},
 				{"View.Installed", "func zzGuardProbeState(v admissionstate.View) bool { return v.Installed() }", "reference inventory changed"},
 				{"View.Token", "func zzGuardProbeState(v admissionstate.View) reliablesubmit.OperationalAdmissionToken { return v.Token() }", "reference inventory changed"},
 				{"View.Trust", "func zzGuardProbeState(v admissionstate.View) int { return len(v.Trust().SignerPolicy.AllowedSigners) }", "reference inventory changed"},
+				{"View.Sequence", "func zzGuardProbeState(v admissionstate.View) int64 { return v.Sequence() }", "reference inventory changed"},
 				{"View.Verifier", "func zzGuardProbeState(v admissionstate.View) string { return v.Verifier().KeyID }", "reference inventory changed"},
 				{"View.Policies", "func zzGuardProbeState(v admissionstate.View) int { return len(v.Policies()) }", "reference inventory changed"},
 				{"View.Proof", "func zzGuardProbeState(v admissionstate.View) bool { return v.Proof() != nil }", "reference inventory changed"},
+				{"View.Release", "func zzGuardProbeState(v admissionstate.View) string { return v.Release() }", "reference inventory changed"},
 				// A method reached without a call at the site, which an
 				// inventory cannot list at any count.
 				{"State.Inspect", "func zzGuardProbeState(s *Service) func(any) admissionstate.Status { return s.operational.Inspect }", "indirect reference escape"},

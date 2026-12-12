@@ -461,10 +461,11 @@ func TestWorkloadGrantsLeaveTheOperationalAdmissionContentUnchanged(t *testing.T
 	service, _, _ := workloadGrantsTestService(t, fixture, nil)
 	service.trustModelVerified = true
 	service.trustModelOwner = service
+	service.operationalRelease = testOperationalRelease()
 	content := func() ([32]byte, bool) {
 		service.mu.Lock()
 		defer service.mu.Unlock()
-		_, digest, ok := service.operationalAdmissionContent()
+		_, digest, ok := operationalContentUnder(service, 1)
 		return digest, ok
 	}
 	without, ok := content()

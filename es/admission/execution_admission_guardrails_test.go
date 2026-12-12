@@ -365,7 +365,7 @@ func TestFiniteSemanticShapeGuardrails(t *testing.T) {
 		{label: "host context constructor", name: "newHostMaterializationContext", want: map[string]int{"es/admission/resolved_execution_plan.go:Service.resolveExecutionForSubmit": 1, "es/admission/reliable_submit_replay_hydration.go:privateReplayReader.placement": 1, "es/admission/reliable_submit_operational_format.go:verifyOperationalOriginal": 1}},
 		{label: "semantic plan constructor", name: "newResolvedExecutionPlan", want: map[string]int{"es/admission/resolved_execution_plan.go:Service.resolveExecutionForSubmit": 1, "es/admission/reliable_submit_replay_hydration.go:decodePrivateReplayOriginal": 1, "es/admission/reliable_submit_operational_format.go:verifyOperationalOriginal": 1}},
 		{label: "typed command constructor", name: "newResolvedRuntimeCommand", want: map[string]int{"es/admission/resolved_execution_plan.go:Service.resolveExecutionForSubmit": 1}},
-		{label: "run projection constructor", name: "newResolvedRunProjection", want: map[string]int{"es/admission/submit.go:Service.Submit": 1, "es/admission/reliable_submit_operational_handoff.go:Service.advanceOperational": 1, "es/admission/reliable_submit_operational_provider.go:operationalProvider.fits": 1}},
+		{label: "run projection constructor", name: "newResolvedRunProjection", want: map[string]int{"es/admission/submit.go:Service.Submit": 1, "es/admission/reliable_submit_operational_handoff.go:Service.advanceOperational": 1, "es/admission/reliable_submit_operational_handoff.go:operationalDomain.operationalJobOf": 1, "es/admission/reliable_submit_operational_provider.go:operationalProvider.fits": 1}},
 		{label: "provider projection constructor", method: true, receiver: "resolvedRunProjection", name: "nomadJobProjection", want: map[string]int{"es/admission/submit.go:Service.Submit": 1, "es/admission/reliable_submit_operational_provider.go:operationalProvider.project": 1}},
 		{label: "Nomad job builder", name: "buildNomadJobSpec", want: map[string]int{"es/admission/submit.go:Service.Submit": 1, "es/admission/reliable_submit_operational_provider.go:operationalProvider.project": 1}},
 		{label: "Nomad registration", method: true, receiver: "nomadClient", name: "submitJob", want: map[string]int{"es/admission/submit.go:Service.Submit": 1}},
@@ -2374,6 +2374,8 @@ func TestExecutionSubstrateProductionHasNoA3LeaseRegistryOrPoisonDesign(t *testi
 		"execution-substrate/es/admission/internal/reliablesubmit:OperationalOriginalView.life:*reliablesubmit.progressOriginalLifetime",
 		"execution-substrate/es/admission/internal/reliablesubmit:OperationalPositiveProof.access:*reliablesubmit.OperationalAccess",
 		"execution-substrate/es/admission/internal/reliablesubmit:OperationalPositiveProof.self:*reliablesubmit.OperationalPositiveProof",
+		"execution-substrate/es/admission/internal/reliablesubmit:OperationalRefusalRecord.access:*reliablesubmit.OperationalAccess",
+		"execution-substrate/es/admission/internal/reliablesubmit:OperationalRefusalRecord.self:*reliablesubmit.OperationalRefusalRecord",
 		"execution-substrate/es/admission/internal/reliablesubmit:OperationalStageProof.access:*reliablesubmit.OperationalAccess",
 		"execution-substrate/es/admission/internal/reliablesubmit:OperationalStageProof.self:*reliablesubmit.OperationalStageProof",
 		"execution-substrate/es/admission/internal/reliablesubmit:PrivateReplayProgressCustody.mu:sync.RWMutex",
@@ -2621,6 +2623,7 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalCustody.ConfigureOperationalPrestageProofForProof":  2,
 				"es/admission/internal/reliablesubmit/operational_admission.go:OperationalCustody.operationalAdmissionWrite":                2,
 				"es/admission/internal/reliablesubmit/operational_admission.go:OperationalCustody.ConfigureOperationalReleaseProofForProof": 2,
+				"es/admission/internal/reliablesubmit/operational_retention.go:OperationalCustody.ExpireOperational":                        2,
 			},
 		},
 		{
@@ -2629,12 +2632,15 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			typeName:   "OperationalAccess",
 			fieldName:  "busy",
 			want: map[string]int{
-				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalCustody.WithOperationalOriginal|zero-initializer": 1,
-				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.Prestage":                                  2,
-				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.applyOperational":                          2,
-				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.BindVerifiedOperationalObservation":        2,
-				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.VerifyOperationalReceipt":                  2,
-				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.canBind":                                   2,
+				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalCustody.WithOperationalOriginal|zero-initializer":       1,
+				"es/admission/internal/reliablesubmit/operational_retention.go:OperationalCustody.operationalTerminalVerifies|zero-initializer": 1,
+				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.Prestage":                                        2,
+				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.applyOperational":                                2,
+				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.BindVerifiedOperationalObservation":              2,
+				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.VerifyOperationalReceipt":                        2,
+				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.BindOperationalRefusal":                          2,
+				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.VerifyOperationalRefusal":                        2,
+				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.canBind":                                         2,
 			},
 		},
 		{
@@ -2741,16 +2747,21 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			admission + "Service.confirmOperationalAdmission|read": 2, admission + "Service.currentOperationalAdmission|read": 1,
 		}},
 		{"Service", "operationalProof", map[string]int{service + "NewService|zero-initializer": 1, admission + "Service.installOperationalAdmission|read": 1}},
-		// What a confirmation asks, and with which key it verifies the answer,
-		// and what commissioning reads its content from. Each is set once, by
-		// the literal in NewService.
+		// The release of the build is read once, by the literal in NewService,
+		// and enters only the admission content.
+		{"Service", "operationalRelease", map[string]int{
+			service + "NewService|initializer": 1, admission + "Service.operationalAdmissionContent|read": 1,
+		}},
+		// What a confirmation, a commission and an advance ask, with which key
+		// each verifies the answer, and what commissioning reads its content
+		// from. Each is set once, by the literal in NewService.
 		{"Service", "egsClient", map[string]int{
 			service + "NewService|initializer": 1, service + "Service.fetchVerifiedTrustModel|read": 2,
-			admission + "Service.confirmOperationalAdmission|read": 2,
+			admission + "Service.fetchVerifiedNoncedTrustModel|read": 4, admission + "Service.confirmOperationalAdmission|read": 2,
 		}},
 		{"Service", "trustModelVerifier", map[string]int{
 			service + "NewService|initializer": 1, service + "Service.verifyTrustModelEnvelope|read": 3,
-			admission + "Service.confirmOperationalAdmission|read": 1,
+			admission + "Service.fetchVerifiedNoncedTrustModel|read": 2, admission + "Service.confirmOperationalAdmission|read": 1,
 		}},
 		{"Service", "provenanceVerifier", map[string]int{
 			service + "NewService|initializer": 1, service + "Service.prepareArtifactFromEvidenceRecord|read": 3,
@@ -2818,8 +2829,9 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			state + "State.Install|initializer": 1, state + "State.Withdraw|read": 1, state + "State.Confirm|read": 1, state + "View.Token|read": 1,
 		}},
 		{"view", "content", map[string]int{
-			state + "State.Install|initializer": 1, state + "State.Confirm|read": 2, state + "View.Trust|read": 1,
-			state + "View.Verifier|read": 1, state + "View.Policies|read": 1,
+			state + "State.Install|initializer": 1, state + "State.Confirm|read": 3, state + "View.Trust|read": 1,
+			state + "View.Sequence|read": 1, state + "View.Verifier|read": 1, state + "View.Policies|read": 1,
+			state + "View.Release|read": 1,
 		}},
 		{"view", "proof", map[string]int{state + "State.Install|initializer": 1, state + "View.Proof|read": 1}},
 		{"view", "skew", map[string]int{state + "State.Install|initializer": 1, state + "State.Current|read": 1}},
@@ -5772,7 +5784,7 @@ func slicesContain(values []string, value string) bool {
 // same commit, and a second production file, or a file of another language,
 // is refused. Test files are not held.
 const operationalAdmissionStateDirectory = "es/admission/internal/admissionstate"
-const operationalAdmissionStatePin = "sha256:b1c96f343a0ed5e6c0c977b9d8344bf61b3d37ac1c225d39dd5de8a5e67158c1"
+const operationalAdmissionStatePin = "sha256:07ec85ffc1c0905315f7a9b80b1bdcebfd24ed577b4700bf4da04ad4fbb03537"
 
 func validateOperationalAdmissionStatePackage(listings map[string][]string, sources map[string]string, pin string) error {
 	entries, ok := listings[operationalAdmissionStateDirectory]
@@ -10331,7 +10343,7 @@ func validateResolvedPlanSemanticCallFlow(pkg *typedProductionPackage) error {
 	}{
 		{label: "submit resolver", definition: semanticCallDefinition{receiver: "Service", name: "resolveExecutionForSubmit"}, want: map[string]int{"es/admission/submit.go:Service.Submit": 1, "es/admission/reliable_submit_replay_private.go:Service.composePrivateSyntheticReplay": 1, "es/admission/reliable_submit_operational_handoff.go:Service.composeOperationalOriginal": 1}},
 		{label: "execution locator", definition: semanticCallDefinition{name: "newExecutionLocator"}, want: map[string]int{"es/admission/submit.go:Service.Submit": 1}},
-		{label: "run projection", definition: semanticCallDefinition{name: "newResolvedRunProjection"}, want: map[string]int{"es/admission/submit.go:Service.Submit": 1, "es/admission/reliable_submit_operational_handoff.go:Service.advanceOperational": 1, "es/admission/reliable_submit_operational_provider.go:operationalProvider.fits": 1}},
+		{label: "run projection", definition: semanticCallDefinition{name: "newResolvedRunProjection"}, want: map[string]int{"es/admission/submit.go:Service.Submit": 1, "es/admission/reliable_submit_operational_handoff.go:Service.advanceOperational": 1, "es/admission/reliable_submit_operational_handoff.go:operationalDomain.operationalJobOf": 1, "es/admission/reliable_submit_operational_provider.go:operationalProvider.fits": 1}},
 		{label: "Nomad registration", definition: semanticCallDefinition{receiver: "nomadClient", name: "submitJob"}, want: map[string]int{"es/admission/submit.go:Service.Submit": 1}},
 		{label: "semantic plan freeze", definition: semanticCallDefinition{name: "newResolvedExecutionPlan"}, want: map[string]int{"es/admission/resolved_execution_plan.go:Service.resolveExecutionForSubmit": 1, "es/admission/reliable_submit_replay_hydration.go:decodePrivateReplayOriginal": 1, "es/admission/reliable_submit_operational_format.go:verifyOperationalOriginal": 1}},
 		{label: "material freeze", definition: semanticCallDefinition{name: "newResolvedExecutionMaterial"}, want: map[string]int{"es/admission/resolved_execution_plan.go:Service.resolveExecutionForSubmit": 1, "es/admission/reliable_submit_replay_hydration.go:decodePrivateReplayOriginal": 1, "es/admission/reliable_submit_operational_format.go:verifyOperationalOriginal": 1}},

@@ -39,8 +39,10 @@ For retained unmarked effects, "current admission" has three parts. The
 store holds one durable admission row: installation, epoch, admission
 generation, admission digest and an enabled or withdrawn state. Service owns
 a view installed at most once by commissioning or advancing that row: the
-returned admission token with deep copies of the normalized trust lists, the
-provenance verifier and the supported built-in policy entries. And the
+returned admission token with deep copies of the normalized trust lists and
+their sequence, the provenance verifier, the supported built-in policy
+entries and the release of the ES build, which the admission digest also
+covers. And the
 process must have confirmed that view's trust with EGS within 30 seconds.
 The verified trust owner pointer prevents a copied Service from
 commissioning the same startup proof, and trust JSON remains within the
@@ -52,9 +54,9 @@ replaceable `AdmissionPolicyEvaluator` remains available to ordinary
 admission; the private SQLite writer accepts only an exact inspected
 `admissionPolicySet` of supported built-ins, refusing unknown or nested
 implementations before calling them. Nil uses the validated configuration
-default. Replacing trust, verifier or policy does not change the epoch. A
-restarted process advances the generation; a process holding an older token
-commits no further first-effect write, and in-flight claims are judged again
+default. Replacing trust, verifier, policy or the ES release
+does not change the epoch. A restarted process advances the generation; a
+process holding an older token commits no further first-effect write, and in-flight claims are judged again
 by the new content. Withdrawal is durable and domain-wide. The private path
 confirms trust before first effects; it does not refresh or adopt trust while
 running, and a confirmation that differs latches the process closed. There is
@@ -76,7 +78,7 @@ supersession latches and the confirmation time are one unexported struct of
 cannot open, so naming, copying or restoring that state does not compile
 outside the package, and every exported function of the package has an exact
 call-site inventory. The protected
-Service trust-owner, verified, state-handle and proof fields, all state and
+Service trust-owner, verified, state-handle, release and proof fields, all state and
 view fields inside that package, and handoff-owner
 Service/view links have exact typed read/write/initializer site inventories,
 which also count whole-value construction, assignment, conversion and
@@ -1007,8 +1009,8 @@ whole run-root reclamation, adoption, or alternate claim path is selected.
 ### 7.4 Exact synchronized mutable-state inventory
 
 The non-test production source under `./es/...` and `./cmd/es/...` contains
-55 structurally synchronization-bearing fields: eight direct lock fields,
-four `atomic.Bool` fields, and 43 transitive reference, request or wrapper
+57 structurally synchronization-bearing fields: eight direct lock fields,
+four `atomic.Bool` fields, and 45 transitive reference, request or wrapper
 fields. The private fixture code is included in this source inventory. The
 private replay path remains runtime-unwired.
 `OperationalCustody.prestageProof` and `operationalProvider.exchangeEntry` are
@@ -1024,9 +1026,9 @@ protects proof configuration.
 | Lock | `es/runtimehelper:helperServer.mu:sync.RWMutex` | `token cachedToken` | `helperServer.fetchAndStoreToken` | `helperServer.currentToken` | Runtime-helper process |
 | Lock | `es/admission/internal/reliablesubmit:privateSealPermit.mu:sync.Mutex` | One permit's `used bool` burn latch | `privateSealPermit.consume`, `privateSealPermit.burn` | `privateSealPermit.consume`, `privateSealPermit.matchesAllocation` | One reservation and publication attempt |
 | Lock | `es/admission/internal/reliablesubmit:PrivateReplayProgressCustody.mu:sync.RWMutex` | Scope-2 custody handle, its closed state and coordination with issuer qualification | `OpenPrivateReplayProgressCustody` initializes before publication. `PrivateReplayProgressCustody.Close` clears custody under the write lock. | The read-locked lookup, freeze, reserve, publish, establish, original load, confirmation, progress read and mutation paths qualify through `PrivateReplayProgressCustody.qualified` before using the handle. | One issuing custody handle |
-| Lock | `es/admission/internal/reliablesubmit:OperationalCustody.mu:sync.RWMutex` | Open custody and held original borrows | `OperationalCustody.Close` | `OperationalCustody.WithOperationalOriginal`, `OperationalCustody.EstablishOperational`, `OperationalCustody.operationalAdmissionWrite`, `OperationalCustody.ConfigureOperationalCommitFaultForProof`, `OperationalCustody.ConfigureOperationalPrestageProofForProof`, `OperationalCustody.ConfigureOperationalReleaseProofForProof` | One issuing custody handle. `WithOperationalOriginal`, `EstablishOperational` and `operationalAdmissionWrite` (commission, advance and withdrawal) hold it in read mode; `Close` and the three proof configuration methods hold it in write mode. The lock is not reentrant, so `operationalAdmissionWrite` must not be reached from a callback of a borrow on the same handle. The proof methods configure only nil-default, instance-scoped proof within the test lifetime |
+| Lock | `es/admission/internal/reliablesubmit:OperationalCustody.mu:sync.RWMutex` | Open custody and held original borrows | `OperationalCustody.Close` | `OperationalCustody.WithOperationalOriginal`, `OperationalCustody.EstablishOperational`, `OperationalCustody.ExpireOperational`, `OperationalCustody.operationalAdmissionWrite`, `OperationalCustody.ConfigureOperationalCommitFaultForProof`, `OperationalCustody.ConfigureOperationalPrestageProofForProof`, `OperationalCustody.ConfigureOperationalReleaseProofForProof` | One issuing custody handle. `WithOperationalOriginal`, `EstablishOperational`, `ExpireOperational` and `operationalAdmissionWrite` (commission, advance and withdrawal) hold it in read mode; `Close` and the three proof configuration methods hold it in write mode. The lock is not reentrant, so neither `operationalAdmissionWrite` nor `ExpireOperational` may be reached from a callback of a borrow on the same handle. The proof methods configure only nil-default, instance-scoped proof within the test lifetime |
 | Lock | `es/admission:handoffOwner.mu:sync.Mutex` | One callback's open and marker-to-send decision | `handoffOwner.close`, `liveSender.consume` | `liveSender.consume` before transport entry | One synchronous handoff owner |
-| Atomic | `es/admission/internal/reliablesubmit:OperationalAccess.busy:atomic.Bool` | Exclusive use of one authenticated access during a command | `OperationalAccess.Prestage`, `OperationalAccess.applyOperational`, `OperationalAccess.BindVerifiedOperationalObservation`, `OperationalAccess.canBind`, `OperationalAccess.VerifyOperationalReceipt` | The same compare-and-swap operations | One authenticated original borrow |
+| Atomic | `es/admission/internal/reliablesubmit:OperationalAccess.busy:atomic.Bool` | Exclusive use of one authenticated access during a command | `OperationalAccess.Prestage`, `OperationalAccess.applyOperational`, `OperationalAccess.BindVerifiedOperationalObservation`, `OperationalAccess.BindOperationalRefusal`, `OperationalAccess.canBind`, `OperationalAccess.VerifyOperationalReceipt`, `OperationalAccess.VerifyOperationalRefusal` | The same compare-and-swap operations | One authenticated original borrow |
 | Atomic | `es/admission/internal/reliablesubmit:progressAccessState.used:atomic.Bool` | One authenticated access consumption | `PrivateReplayProgressCustody.consumeProgressAccess` atomically checks and sets | The same compare-and-swap | One callback borrow |
 | Atomic | `es/admission/internal/reliablesubmit:progressAttemptState.used:atomic.Bool` | One establishment confirmation attempt | `PrivateReplayProgressCustody.WithAuthenticatedProgressOriginal` atomically checks and sets | The same compare-and-swap | One establishment invocation |
 | Atomic | `es/admission/internal/reliablesubmit:progressOriginalLifetime.closed:atomic.Bool` | Expiration of one original view or access borrow | Deferred stores in `verifyProgressOriginalMatch` and `PrivateReplayProgressCustody.WithAuthenticatedProgressOriginal` | `progressOriginalLifetime.live` for typed fields and progress use, together with caller-context checks | One verifier or authenticated-use callback |
@@ -1048,6 +1050,8 @@ protects proof configuration.
 | Reference | `es/admission/internal/reliablesubmit:OperationalCustody.self:*reliablesubmit.OperationalCustody` | Binds the open handle identity before issuing access. |
 | Reference | `es/admission/internal/reliablesubmit:OperationalOriginalView.life:*reliablesubmit.progressOriginalLifetime` | Expires the same decoder field borrows when verification returns. |
 | Reference | `es/admission/internal/reliablesubmit:OperationalPositiveProof.access:*reliablesubmit.OperationalAccess` | Binds the observation proof to the callback access and exact marker projection. |
+| Reference | `es/admission/internal/reliablesubmit:OperationalRefusalRecord.self:*reliablesubmit.OperationalRefusalRecord` | Checks the original issued refusal record command. |
+| Reference | `es/admission/internal/reliablesubmit:OperationalRefusalRecord.access:*reliablesubmit.OperationalAccess` | Binds the refusal record to the callback access and exact marker projection. |
 | Reference | `es/admission:liveSender.owner:*admission.handoffOwner` | Binds the single sender to its callback owner. |
 | Reference | `es/admission:liveSender.self:*admission.liveSender` | Rejects a copy of the marker continuation. |
 | Reference | `es/admission:Service.trustModelOwner:*admission.Service` | Binds the verified startup trust publication to its original Service before private commissioning. |

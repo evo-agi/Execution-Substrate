@@ -43,11 +43,12 @@ device/mount and required capabilities at open and at each operation boundary.
 A pathname, copied identity value, stale handle or empty replacement cannot
 establish continuity. Qualify SQLite's local lock and durability semantics,
 including journal/sidecar fidelity, and kernel descriptor-relative semantics by
-behavior. Cooperating instances run one qualified release on that same local
-domain and present the same admission token. The epoch names the deployment
-identity of §3. Replacing trust, the provenance verifier or the built-in
-policy configuration does not change the epoch; it advances the admission
-generation of the admission row below. An epoch change is not implemented:
+behavior. Cooperating instances run one release on that same local domain
+and present the same admission token; the admission digest covers the
+release, so a process of another release cannot present it (§3). The epoch
+names the deployment identity of §3. Replacing trust, the provenance
+verifier, the built-in policy configuration or the ES release does not change
+the epoch; it advances the admission generation of the admission row below. An epoch change is not implemented:
 the stored installation and epoch are immutable, and a procedure for one is
 the prerequisite `CP-EPOCH` of §8. Any such procedure requires withdrawing
 all old effect-enabled processes and requalification before enabling new
@@ -70,10 +71,10 @@ ownership, provider, host, mount or durability claim.
 
 | Schema | Row codec | Scope | Operational read / write / dispatch |
 | --- | --- | --- | --- |
-| Historical 1–4, readable unchanged in 5 | 1/2 | SQL NULL | Occupancy only / refuse / refuse |
-| 3–5 | 3 | `synthetic_nonoperational_v1` / 1 | Occupancy only / refuse / refuse |
-| 4–5 | 4 | `synthetic_progress_nonoperational_v1` / 2 | Occupancy only / refuse / refuse |
-| 5 | 5 | `operational_local_v2` / 3 | Exact verified original / current-admission-governed first effect / live sender only |
+| Historical 1–4, readable unchanged in 5 and 6 | 1/2 | SQL NULL | Occupancy only / refuse / refuse |
+| 3–6 | 3 | `synthetic_nonoperational_v1` / 1 | Occupancy only / refuse / refuse |
+| 4–6 | 4 | `synthetic_progress_nonoperational_v1` / 2 | Occupancy only / refuse / refuse |
+| 5–6 | 5 | `operational_local_v2` / 3 | Exact verified original / current-admission-governed first effect / live sender only |
 | Wrong, partial or unknown tuple, including the removed `operational_local_v1` literal | Any | Any | Fail closed / refuse / refuse |
 
 Legacy and fixture APIs retain their current scopes and refuse codec 5
@@ -96,7 +97,12 @@ and under writer CAS even where SQL constraints enforce shape. Reject partial,
 unsupported, or mixed schema/ledger states without migration guessing, creation
 of replacement state or fallback. Use existing opener disposal and checked
 readback for unknown migration COMMIT. A fresh opener must qualify the exact
-result before any operation.
+result before any operation. Append migration 6, under the same checked
+opening transaction, to add the trust floor to the admission row (below). It
+changes no claim column, index or trigger, and no other table. Append
+migration 7, under the same checked opening transaction, to rebuild claims for
+the codec-5 refusal record and expiry and to add the custody disposal queue
+("Migration 7" below).
 
 Only assignment generates a RunRef. Retain its exact ASCII as a SQLite BLOB.
 Target RunRef generation uses independent
@@ -129,16 +135,17 @@ rules do not change.
 | --- | --- | --- |
 | Claim and PB1 | claim_rowid, caller_ref, submit_key_ref, plan_binding, witness_resolved_mask, witness_inapplicable_mask, created_at_unix_ns, codec_version | Positive rowid and valid disjoint PB1 masks. Immutable from establishment. Codec = 5. |
 | Original | replay_scope, intent_format, intent_commitment, context_commitment, envelope_wrapper_format, envelope_payload_format, envelope_algorithm, envelope_ref, envelope_size, envelope_sha256, binding_key_id, binding_key_fingerprint, envelope_key_id, envelope_key_fingerprint | Immutable non-NULL exact descriptor of §3. Envelope ref is the existing random object-name grammar. Match descriptor, header and qualified physical original. |
-| Phase and run | phase_tag, run_ref, assigned_at_unix_ns | 1 pending, 3 effect-capable assigned, 6 accepted. Establish 1 with run/assigned NULL, assign once to 3 with run/time. Intent, stamp and marker preserve 3. Accepted preserves run/time and changes 3 to 6. |
+| Phase and run | phase_tag, run_ref, assigned_at_unix_ns | 1 pending, 3 effect-capable assigned, 6 accepted, 7 provably not accepted. Establish 1 with run/assigned NULL, assign once to 3 with run/time. Intent, stamp and marker preserve 3. Accepted preserves run/time and changes 3 to 6. The refusal record preserves run/time and changes a marked 3 to 7. Phases 6 and 7 never change. |
 | Progress | effect_intent_ref, effect_intent_at_unix_ns, staging_ref, staging_at_unix_ns, dispatch_ref, dispatch_at_unix_ns | Each pair begins NULL, is set once in this order while phase 3 and stays immutable. Marker is permanent. A later stage ref or marker cannot exist without every preceding pair. |
-| Positive terminal | receipt_ref, provider_observation_kind, provider_observation_ref, provider_observation_at_unix_ns | Kind=0 with NULL receipt/ref/time until phase 6. One atomic acceptance writes receipt and kind=3 positive ref/time. All four then immutable. |
-| No negative history | reconciliation_kind, reconciliation_ref, reconciliation_at_unix_ns | Kind=0 and ref/time NULL. On marker without receipt disclose ambiguity. No durable ambiguous/no-acceptance observation, negative terminal or stage-repair mutation. |
-| Retention | expires_at_unix_ns, retention_state, unavailable_at_unix_ns, unavailable_reason | NULL, 1, NULL, empty text respectively. Always charged and occupied. |
-| Latest operation | revision, updated_at_unix_ns, last_mutation_ref, latest_operation_kind, latest_operation_input_digest | Revision 1 on establish and +1 on each separate applied transition. Exact latest-operation replay preserves the row. Kind codes 1, 2, 3, 4, 5 and 8 across the selected transitions. Reuse existing durable-operation encoding and protected comparisons. |
+| Terminal | receipt_ref, provider_observation_kind, provider_observation_ref, provider_observation_at_unix_ns | Kind=0 with NULL receipt/ref/time until phase 6 or 7. One atomic acceptance writes receipt and kind=3 positive ref/time. One atomic refusal record writes kind=4 ref/time and leaves the receipt NULL. All four then immutable. |
+| No negative history | reconciliation_kind, reconciliation_ref, reconciliation_at_unix_ns | Kind=0 and ref/time NULL. On marker without receipt or refusal record disclose ambiguity. No durable ambiguous observation, reconciliation or stage-repair mutation. The refusal record of §6 is the only negative terminal. |
+| Retention | expires_at_unix_ns, retention_state, unavailable_at_unix_ns, unavailable_reason | NULL, 1, NULL, empty text respectively while active. Expiry sets retention_state 3, unavailable_at_unix_ns and the reason `retention` once; expires_at_unix_ns stays NULL. An expired row is immutable and keeps its caller/key occupied; its original custody file is queued for deletion. |
+| Latest operation | revision, updated_at_unix_ns, last_mutation_ref, latest_operation_kind, latest_operation_input_digest | Revision 1 on establish and +1 on each separate applied transition. Exact latest-operation replay preserves the row. Kind codes 1, 2, 3, 4, 5, 8, 9 and 10 across the selected transitions. Reuse existing durable-operation encoding and protected comparisons. |
 
 For kind 1 use existing establish with immutable descriptor, kind 2 binds run,
-kind 3 binds intent ref, kind 4 stage ref, kind 5 marker ref and kind 8 binds
-receipt then positive observation ref. The existing operation digest uses each
+kind 3 binds intent ref, kind 4 stage ref, kind 5 marker ref, kind 8 binds
+receipt then positive observation ref, kind 9 binds the refusal observation
+ref and kind 10 binds the retention state and reason. The existing operation digest uses each
 existing kind-specific input plus predecessor revision under the durable service
 contract. Every write compares identity, scope, current revision and exact
 expected immutable and predecessor facts, before constructing the expected
@@ -147,7 +154,7 @@ An authenticated winner may supply its current projection, with the attempted
 write disposition kept separately. Unknown outcome recovery compares the full
 expected record, including latest operation and physical rowid. Exact readback
 may classify the command as OwnCommitConfirmed. Advanced or mismatched state
-cannot classify it. No operations 6, 7, 9 or 10 on codec 5. No alternate row
+cannot classify it. No operations 6 or 7 on codec 5. No alternate row
 writer. Migration can rewrite physical table storage only under the existing
 authority. Existing key registry/counter writers and installation commissioning
 own those facts, outside claim progress. Staging custody owns files. No provider
@@ -169,26 +176,92 @@ admission" for this domain.
 | `admission_digest` | 32 bytes. |
 | `state` | 1 enabled, 2 withdrawn. |
 | `updated_at_unix_ns` | Positive, nondecreasing. |
+| `trust_sequence` | Integer from 0 to 2^53-1: the sequence of the v2 trust model (`GET /v2/trust-model`) whose trust the admission content holds. With `trust_digest` it is the row's floor. 0 only on a row that migration 6 carried over. |
+| `trust_digest` | 32 bytes: SHA-256 of that answer's sequenced trust bytes (`.docs/system_overview/contracts.md`, section 8). All zero only with sequence 0. |
 
 Epoch and generation are stored as positive SQLite integers; a value above
 2^63-1 is refused before any write. Its triggers allow no delete; an insert
-only into an empty table with generation 1 and state 1; and an update only as
-a withdrawal (same generation and digest, state 1 to 2) or an advance
-(generation plus one, a different digest, new state 1), with installation and
-epoch unchanged. A withdrawn row cannot return to enabled at the same
-generation.
+only into an empty table with generation 1, state 1, a sequence of at least 1
+and a nonzero trust digest; and an update only as a withdrawal (same
+generation, digest and floor, state 1 to 2) or an advance (generation plus
+one, a different digest, new state 1, a nonzero trust digest, and a sequence
+above the stored one or equal to it with the same trust digest), with
+installation and epoch unchanged. A withdrawn row cannot return to enabled at
+the same generation, and no write lowers the floor.
+
+Migration 6 adds the two floor columns. A row it finds keeps every other
+column, gets sequence 0 and an all-zero trust digest, and is set withdrawn,
+because its admission digest predates the sequence: only an advance to trust
+that carries a sequence enables the domain again, and the row then holds a
+floor.
 
 Two existing claim triggers gain one clause each. A codec-5 insert aborts
 unless an enabled admission row exists. A codec-5 update whose latest
 operation kind is not 8 aborts unless an enabled admission row exists; the
 codec-5 table constraint already limits such an update to kinds 2, 3, 4 and 5.
-Kind 8, accept with receipt, is not affected, and codecs 1–4 are not affected.
-Migration 5 copies the earlier rows before it creates any trigger.
+Kind 8, accept with receipt, is not affected, and codecs 1–4 are not affected;
+migration 7 extends the exception to kinds 9 and 10 (below). Migration 5 copies
+the earlier rows before it creates any trigger.
 
 Because migration 5 was amended before it merged, a database that carries the
 schema-5 shape published at `8058561` is refused on open, without change, by
 the pinned shape digest and by the migration ledger hash. No production opener
 exists, so no such database is expected outside test directories.
+
+### Migration 7
+
+Migration 7 rebuilds `reliable_submit_claims` under the same checked opening
+transaction, as migration 5 did: the same 47 columns, the same constraints for
+codecs 1–4, every row copied with its physical rowid, and both row sets
+compared with explicit BINARY text comparison before the old table is dropped
+and its triggers and run index are created again. SQLite cannot change a table
+constraint in place, and two codec-5 rules change:
+
+- Refusal record (operation 9, `CP-NOMAD-ACL`): from a marked phase-3 row at
+  revision 5 without a receipt, one write sets phase 7 and provider observation
+  kind 4 with its reference and time, leaves the receipt NULL and moves the
+  revision to 6.
+- Expiry (operation 10): an active row moves once to `retention_state` 3 with
+  `unavailable_at_unix_ns` and the fixed reason `retention`. The row keeps
+  every other column, so its caller, key, run, phase, marker and receipt stay
+  readable, and no later write applies to it. Expiry measures a row's age from
+  its last write (`updated_at_unix_ns`). Its operation descriptor binds only the
+  retention state and the reason after the predecessor revision; a reader
+  recomputes it from the row and refuses a row whose descriptor differs.
+
+A row that holds a receipt or a refusal record answers `accepted` or
+`rejected` for the life of the installation once it expires, and its custody
+object may then be gone. So before such a row expires, expiry verifies the
+receipt or the refusal record against the row's authenticated custody
+original, as a resend does. If that evidence does not verify, that row never
+expires: it stays active and keeps answering an integrity failure, while the
+other rows of the batch still expire, so such a row never holds expiry back. A
+row whose evidence was written under a binding or envelope key that the expiry
+was not given, or that is revoked, is counted without being checked and does
+not expire. If the expiry cannot read the key registry, it refuses and expires
+nothing. Expiry reports every claim it skipped and how many it could not
+check, and ES logs one line for each skipped claim and one line with the count.
+A row that gains such evidence after it was checked is left for a later expiry.
+
+An expired claim answers from its row alone and never reads its custody
+object. A resend of the same body gets the class the row records: `accepted`
+for phase 6; `rejected` for phase 7 and for a row without a dispatch marker,
+whose registration was never sent; `unknown` for a marked row with neither a
+receipt nor a refusal record. Another body under the same key is a conflict,
+judged from the intent commitment the row keeps.
+
+The admission clause of the codec-5 update trigger exempts kinds 8, 9 and 10:
+each records an answer to a POST already sent or closes a claim, and none
+sends anything. Inserts and kinds 2 to 5 still need an enabled admission row.
+
+Migration 7 also creates `reliable_submit_custody_disposal`, a STRICT table
+with one row for each original custody object waiting to be deleted: the
+object reference (the expired row's `envelope_ref`), the claim rowid and the
+time it was queued. Only the codec-5 expiry trigger inserts a row, in the
+transaction of the expiry. A row leaves the queue only after its file has been
+unlinked or found absent, and nothing deletes a custody file the queue does
+not name. It adds one partial index on active codec-5 rows by
+`updated_at_unix_ns`, and changes no other table.
 
 ## 3. Original, key cuts and encodings
 
@@ -358,14 +431,26 @@ private builder refuses.
 §2, a process whose installed view carries a token equal to that row, and a
 confirmation of that view's trust with EGS inside the deadline below.
 
-- **Admission content** is the normalized trust model, the provenance
-  verifier (algorithm, key ID, public key) and the built-in policy set a
-  process would use to admit.
-- **Admission digest** is SHA-256 over the label `ESOHADM1` followed by
-  length-framed fields: the trust model's canonical bytes, the verifier
-  algorithm, key ID and public key, the number of built-in policies, and for
-  each policy its identifier and, for the configured literal-deny policy,
-  every configured entry in order.
+- **Admission content** is the normalized trust model, the sequence of the
+  v2 trust model that carried it, the provenance verifier (algorithm, key
+  ID, public key) and the built-in policy set a process would use to admit,
+  and the release of the ES build it runs.
+- **Release** is the build information Go records in the ES binary
+  (`runtime/debug.ReadBuildInfo`, in its text form): the Go version, the main
+  package and module, the dependencies and the build settings, which include
+  the git revision. Only a build of a full git revision without local changes
+  (`vcs=git`, a 40- or 64-character lowercase hexadecimal `vcs.revision`,
+  `vcs.modified=false`) has a release. Any other build has none, and its
+  content has no digest: it cannot commission or advance. `NewService` reads
+  the release once; tests supply a fixed one.
+- **Admission digest** is SHA-256 over the label `ESOHADM3` followed by
+  length-framed fields: the sequenced trust bytes (the v2 trust model's
+  signed bytes without its nonce, `.docs/system_overview/contracts.md`
+  section 8), the verifier algorithm, key ID and public key, the number of
+  built-in policies, for each policy its identifier and, for the configured
+  literal-deny policy, every configured entry in order, and last the release.
+- **Floor** is the sequence of the content's trust and the SHA-256 of its
+  sequenced trust bytes. The admission row stores it beside the digest.
 - **Admission generation** is the store counter that starts at 1 and
   increases by exactly one each time the domain's admission content is
   replaced.
@@ -374,10 +459,15 @@ confirmation of that view's trust with EGS inside the deadline below.
 - **Fence**: a first-effect cut proceeds only if the presented token equals
   the enabled admission row read under the SQLite writer lock.
 
-The digest covers trust, verifier and policy configuration. It does not cover
-the compiled behaviour of the built-in policies: two different ES builds with
-the same configuration present the same digest. One qualified release per
-domain therefore remains a premise, named `CP-RELEASE` in §8.
+The digest covers trust, verifier and policy configuration, and the release
+(`CP-RELEASE` in §8). Two ES builds of different releases present different
+digests for the same configuration. A process of another release finds the
+enabled row's digest different, so Commission refuses it, and only Advance
+enables the domain for it; the advance fences every process of the earlier
+release at its next first-effect cut. The digest still does not read the
+compiled behaviour of the built-in policies: two builds of one release, the
+same revision built with the same Go version, dependencies and settings,
+present one digest.
 
 Three private store operations are the only writers of the admission row.
 Each is one `BEGIN IMMEDIATE` transaction and is idempotent by content, so an
@@ -386,16 +476,37 @@ again.
 
 | Operation | Rule |
 | --- | --- |
-| Commission | Empty table: insert generation 1 with this digest. Enabled row with the same installation, epoch and digest: adopt its generation. Anything else refuses. |
-| Advance (expected generation g) | Row at generation g with a different digest, enabled or withdrawn: write generation g+1 with this digest, enabled. Row already at g+1 with this digest, enabled: success. Anything else refuses. |
+| Commission | Empty table: insert generation 1 with this digest and floor. Enabled row with the same installation, epoch, digest and floor: adopt its generation. Anything else refuses. |
+| Advance (expected generation g) | Row at generation g with a different digest, enabled or withdrawn, whose floor this content's floor covers (a higher sequence, or the same sequence and trust digest): write generation g+1 with this digest and floor, enabled. Row already at g+1 with this digest and floor, enabled: success. Anything else refuses, trust older than the floor included. |
 | Withdraw | Enabled row with the token's installation and epoch: write withdrawn. Already withdrawn: success. The token's generation need not match, so a fenced process can still stop the domain. |
 
 The view of a Service is installed at most once, after startup
 has loaded and verified trust, by Commission or Advance for the domain's
 nonzero installation and epoch. It holds the returned token and deep copies of
-the normalized trust lists, provenance verifier key bytes and validated
-built-in policy entries; the digest is taken over exactly those retained
-lists, so what is hashed is what is enforced. The view, the latches and the
+the normalized trust lists, their sequence, provenance verifier key bytes and
+validated built-in policy entries, and the release; the digest is taken over
+exactly those retained values, so what is hashed is what is enforced.
+
+Commission and Advance take their trust from a v2 trust model the Service
+fetches itself, with a fresh nonce, before it takes `Service.mu`, and only
+when its lists equal the trust `Service.Initialize` loaded from `GET /v1/trust-model`,
+so one process enforces one trust on the ordinary and the private path. The
+floor is written in the same transaction as the digest, before any view is
+installed, so no process uses trust whose floor is not stored. The floor
+refuses trust older than the floor from any source: a stale or restarted EGS,
+a restored configuration or a recorded answer. It is the sequence a domain
+admitted under, not every sequence a process saw: a confirmation that finds a
+higher sequence latches supersession, and the floor rises when a restarted
+process advances to that trust. Writing a seen sequence would need a fourth
+writer of the row, called inside the borrow of an original, which the lock
+rule below forbids. So a higher sequence that a confirmation saw but no
+process advanced to is not a floor: if EGS returns to older trust that the
+floor still allows (the floor's own trust, or trust under a sequence between
+the floor and the seen one) before a restarted process advances, for example
+after its configuration is restored from an older copy, a restarted process
+admits that trust (commissions the floor's own trust, or advances to the
+other) and confirms it. The revocation runbook therefore forbids restoring EGS to an
+older configuration or lowering `publication.update_revision`. The view, the latches and the
 confirmation time are held by the admission state package below, not by
 fields of `Service`. The verified trust publication
 is bound to the original Service instance; a copied precommission Service
@@ -415,8 +526,8 @@ Withdrawal sets the local latch first and then writes the durable row. It
 reports success only when the durable withdrawal is confirmed; a failed or
 unknown write still leaves this process closed. Withdrawal is durable and
 domain-wide, and enabling again requires an advance to new content. Replacing
-trust, verifier or policy advances the generation in the same epoch and does
-not invalidate any original: a claim the new content allows completes, and a
+trust, verifier, policy or the ES release advances the generation in the same
+epoch and does not invalidate any original: a claim the new content allows completes, and a
 claim it denies is refused as denied. None of the three operations may run
 inside a writer turn, and none holds `Service.mu` or the lock of the
 admission state across its store call; the view or latch changes only
@@ -473,12 +584,13 @@ write after it. At the two
 pre-checks it runs inside the borrow of the original, so the custody handle's
 read lock is held across the request and `OperationalCustody.Close` waits for
 a request in flight, bounded by the EGS client timeout. The confirmation of a
-fresh delivery holds no lock. It performs the
-same fetch and signature verification as `Service.Initialize`, computes the
-admission digest with the fetched trust, and compares it with the view.
-Equal: the confirmation time becomes the instant sampled before the request
-was sent. Different: a permanent local superseded latch is set and this
-process admits nothing further, even if EGS later serves the old trust again.
+fresh delivery holds no lock. It fetches a v2
+trust model with a new nonce, verifies it as `.docs/system_overview/contracts.md`
+section 8 says, computes the admission digest with its trust and sequence, and compares it with the view. Equal: the confirmation time becomes
+the instant sampled before the request was sent. Different, including the
+same lists under another sequence: a permanent local superseded latch is set
+and this process admits nothing further, even if EGS later serves the old
+trust again.
 A fetch or verification failure changes nothing. Confirmation is attempted at
 most once per invocation and only at three points: before the first authority
 sample of a fresh delivery, and before each of the two pre-checks that precede
@@ -497,9 +609,17 @@ elapsed time; a negative value refuses, so it cannot lengthen the deadline.
 The process does not adopt new trust while running. It stops, and a restarted
 process advances the generation.
 
-Not solved here: if EGS serves an older validly signed payload, ES cannot
-tell (`CP-ROLLBACK` in §8). Within one domain the generation counter still
-prevents a stale process from joining or silently replacing newer content.
+Rollback and replay (`CP-ROLLBACK` in §8): a recorded v2 trust model answers
+another nonce and is refused, so the confirmation fails and the deadline runs
+out. Trust under a lower sequence, or other lists under the view's sequence,
+latches supersession like any other change, and the floor refuses it at the
+next Commission or Advance. What no answer can show is a publication ES
+never receives: an EGS that keeps serving the floor's trust, signed with its
+key, is confirmed. A higher sequence that a confirmation saw is not a floor
+either: if EGS returns to older trust that the floor still allows before a
+restarted process advances, the older trust is admitted and confirmed
+(operator rule in the revocation runbook). Within one domain the generation counter still prevents a
+stale process from joining or silently replacing newer content.
 Ordinary unkeyed Submit is unchanged and still reads trust only at startup.
 
 #### Admission state package
@@ -527,9 +647,9 @@ confirmation time that only moves forward, and the deadline arithmetic. The
 admission digest is computed there, over the content the view holds.
 
 Admission content crosses the package boundary as plain data: the
-normalized trust lists, the verifier's algorithm, key ID and public key, and
-each selected built-in policy by its identifier with its configured entries
-in order. It is copied on the way in and on every way out, so no caller
+normalized trust lists and their sequence, the verifier's algorithm, key ID
+and public key, each selected built-in policy by its identifier with its
+configured entries in order, and the release. It is copied on the way in and on every way out, so no caller
 holds memory that a view enforces. `es/admission` maps its built-in policy
 set to that form and back, and builds the set from the view for every
 evaluation, so what is evaluated is what the digest names. A policy the
@@ -639,8 +759,10 @@ production code either. The inventories also enforce zero non-test
 configuration of
 `Service.operationalProof` or its hook callbacks, the clock seam included;
 exactly one reference to `Service.confirmOperationalAdmission`, whose
-once-per-invocation closure is invoked at exactly three sites; exactly two
-callers of `Service.fetchVerifiedTrustModel`; exactly one construction of the
+once-per-invocation closure is invoked at exactly three sites; exactly one
+caller of `Service.fetchVerifiedTrustModel`, `Service.Initialize`, and exactly
+two of `Service.fetchVerifiedNoncedTrustModel`, the confirmation and the one
+function that installs the view; exactly one construction of the
 admission state, in its constructor, which `NewService` alone calls; and
 exactly one view construction, in the install method of the state, which
 only the one function that installs the view calls, which only the
@@ -657,7 +779,9 @@ Neither is a direct call, so each is refused as an indirect reference even
 where its site is listed: a gated entry cannot be reached through an
 interface, a constraint or an embedded interface of these packages.
 Exact protected-field reads, assignments and keyed initializers cover verified
-trust ownership, the handle `Service.operational`, and inside the admission
+trust ownership, the handle `Service.operational`, the release
+`Service.operationalRelease` (set once by `NewService`, read only for the
+admission content), and inside the admission
 state package the installed view/withdrawal/supersession/confirmation and
 the view identity/token/content, then the handoff owner links and proof
 hooks; mutex
@@ -1063,7 +1187,7 @@ boolean, raw token or method on a zero value can choose an authority variant.
 | --- | --- | --- |
 | Admission `handoff(ctx, AuthorizedDelivery, QualifiedDomain)` | Exact caller + immutable parsed delivery, qualified composition dependencies | `HandoffResult` below |
 | Admission `recover(ctx, AuthorizedDelivery, QualifiedDomain)` | Same scope, accepted receipt read or bounded positive lookup for a marker | `HandoffResult`, zero senders |
-| Durable service `apply(ctx, OriginalAccess, Revision, MutationRef, ProgressCommand)` | Live invocation-bound access, exact predecessor revision (zero on establish), fresh mutation identity. Closed command variants Establish, Assign, Intent, Stamp, Accept | `WriteOutcome` plus separate eligible projection |
+| Durable service `apply(ctx, OriginalAccess, Revision, MutationRef, ProgressCommand)` | Live invocation-bound access, exact predecessor revision (zero on establish), fresh mutation identity. Closed command variants Establish, Assign, Intent, Stamp, Accept, Refuse, Expire | `WriteOutcome` plus separate eligible projection |
 | Durable service `applyFirstMarker(ctx, OriginalAccess, Revision, MutationRef, MarkerCandidate, OnApplied)` | Exact current live stage/request owner and synchronous private consumer callback | `MarkerOutcome` (WriteOutcome plus optional callback ExchangeResult only for AppliedFirstMarkerDirect). Calls OnApplied once only after directly acknowledged applied COMMIT and revalidation. OnApplied synchronously returns a tagged ExchangeResult or Closed. No sender escapes as a result. |
 | Callback `consume(ctx, *liveSender, *handoffOwner)` | Exact issued pointer and currently active owner, bound stage and request | `ExchangeResult` or closed/refused, consumption before transport |
 | Provider `postOnce(ctx, PreparedRegistration)` | Immutable exact fully formed request, admitted by private consume | `PostObserved(ImmediateAck)` or `PostInconclusive(ExchangeReason)` |
@@ -1119,6 +1243,7 @@ and owner eligibility. Receipt recovery reads may use the exact RETIRED pair.
 | Stage creation, materialization or stamp | Qualified retained collision may return Pending. Integrity failure withholds. Stamp reports its own disposition and only direct applied advances. |
 | Marker | Only direct applied first marker with successful release calls the synchronous consumer. Refusal or unknown withholds. An authenticated applied marker without a send remains ambiguous. |
 | Observation | Qualified evidence is required for receipt CAS. An inconclusive exchange leaves eligible marker ambiguity with the bounded reason. |
+| Refusal record | Only a registration answered 401 or 403 in this invocation (§6) records operation 9. Applied, confirmed or exact replay project the same run as provably not accepted, with no receipt. Refusal or unknown leaves eligible marker ambiguity. |
 | Receipt CAS | Expose the same verified immutable receipt from the authenticated allowed outcomes. Refusal or unknown withholds. |
 | Callback completion or cleanup | Burn the local right, dispose after synchronous use, and withhold on failed cleanup without changing the selected operation or write disposition. |
 
@@ -1294,6 +1419,7 @@ Use SHA-256 unless HMAC is named.
 | C job correlation carrier | HMAC-SHA-256 binding key over `ESOHCOR1`, O, F(run), S, D, P, L. Encode 64 lowercase hex in exactly `Job.Meta["es_operational_correlation_v1"]`. |
 | W durable positive observation ref | HMAC-SHA-256 binding key over `ESOHEVD1`, O, F(run), S, D, P, L, u64 initial index, raw 16-byte evaluation UUID |
 | R durable receipt ref | HMAC-SHA-256 binding key over `ESOHREC1`, O, F(run), S, D, P, L, W |
+| N durable refusal record ref | HMAC-SHA-256 binding key over `ESOHREF1`, O, F(run), S, D, P, L, SHA-256 B32 of the exact registration body sent, u16 HTTP status (401 or 403) |
 
 L is the SHA-256 of its preimage. Stage identity encoding is type u8 (1
 directory, 2 regular), u64 device, u64 inode, u32 uid, u32 gid, u32 POSIX mode
@@ -1406,6 +1532,7 @@ and normalization compatibility.
 | FirstMarkerSender | One synchronous direct bounded POST, consumed before entry | 0 |
 | RedirectOrReplay | Refuse redirect, retry and transport replay, including fallback | 0 |
 | MissingOrRejected | Preserve ambiguity on 404, collision, timeout or other inconclusive response | 0 |
+| RegistrationRefused | Record the refusal (operation 9) when Nomad answers the registration 401 or 403; never send it again | 0 |
 | PositiveAcceptance | Require qualified Job plus unique matching initial registration evaluation before receipt CAS | 0 |
 
 Direct `POST /v1/jobs?region=<region>&namespace=<namespace>` with
@@ -1446,6 +1573,34 @@ and never authorizes a POST. A positive proof requires GETs even after an
 immediate acknowledgement. Compare its UUID and index if authenticated
 immediate ACK is available in the same invocation. No write for storing
 that ACK alone.
+
+A registration that Nomad answers with HTTP 401 or 403 is a definite refusal
+(`CP-NOMAD-ACL`, §8). Only the pinned Nomad answers on the direct connection,
+and in the qualified Nomad version every path that answers 401 or 403 to
+`POST /v1/jobs` ends before the registration's Raft write. In Nomad v2.1.1
+(`d0f21042997689c7690421ede8849be694e2ce46`) the HTTP layer answers 403 only
+for an error that carries its own HTTP code or that ends in
+`Permission denied`, `ACL token not found` or the registration-disabled error
+([errCodeFromHandler](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/command/agent/http.go#L752-L779)).
+On this path the coded errors carry 400 or 405
+([`JobsRequest`](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/command/agent/job_endpoint.go#L28-L37),
+[`jobUpdate`](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/command/agent/job_endpoint.go#L555-L614)),
+and `Job.Register` returns no coded error.
+[`Job.Register`](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/nomad/job_endpoint.go#L93-L111) and
+[`doRegister`](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/nomad/job_endpoint.go#L115-L207) return each of those
+before the [Raft apply](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/nomad/job_endpoint.go#L342-L362), and after it
+only the multiregion steps run, which do nothing in this edition
+([job_endpoint_ce.go](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/nomad/job_endpoint_ce.go#L29-L37)). The only 401
+comes from the
+[task API's authentication](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/command/agent/http.go#L1290-L1295), before
+any handler. ES records operation 9 in the same invocation: phase 7, provider
+observation kind 4 with a reference that binds the run, marker, request digest
+and HTTP status, and no receipt. That registration is never sent again, and
+every resend answers the stored refusal without reading Nomad. If the record
+does not commit, the claim keeps its marker and stays ambiguous, as after any
+other inconclusive answer; ES never infers the refusal later. The argument is
+tied to the qualified Nomad version and is checked again whenever that version
+changes, with the observation template (§8).
 
 Read each once, ordered Job then Evaluations, with same region/namespace and
 peer, `GET /v1/job/<job>` and `GET /v1/job/<job>/evaluations`, using the same
@@ -1533,6 +1688,7 @@ requires the current §4 gate. Prior observed dispositions convey zero authority
 | MarkerDirectOwnerLost | Known marker with canceled, failed or crashed owner before entry | 0 | NeverPost | Possibly indefinite ambiguity |
 | MarkerCASLoser | Two marker commands, only the applied and directly acknowledged command eligible | 0 | NeverPost | Current projection only |
 | Provider404 | Qualified GET absence or any inconclusive evidence | 0 | PositiveObservationOnly | Ambiguous, no negative terminal |
+| RegistrationRefused | Nomad answered the one POST of the applied marker with 401 or 403, recorded by operation 9 | 0 | NeverPost | Same run, provably not accepted, no receipt |
 | AcceptedReplay | Current caller and qualified equivalent retained original with an eligible ACTIVE or RETIRED key pair | 0 | ReceiptOnly | Same immutable run and receipt without mutable admission, resolution, staging or provider |
 | SyntheticAuthority | Synthetic row, object, permit, borrow, marker or receipt | 0 | OccupancyOnly | Unavailable across scope |
 | PublicOrRouteOnly | Public route/startup or route-level permission alone | 0 | Refuse | Public keyed refusal and claim-scoped later gate |
@@ -1620,12 +1776,12 @@ list, so the gate and this document cannot drift apart.
 
 | Identifier | Prerequisite |
 | --- | --- |
-| `CP-ROLLBACK` | The trust publication carries a signed monotonic sequence, or an equivalent the owner accepts, so that an older validly signed payload cannot be confirmed as current. |
+| `CP-ROLLBACK` | The trust publication carries a signed monotonic sequence, or an equivalent the owner accepts, so that an older validly signed payload cannot be confirmed as current. Answered for this path: EGS's v2 trust model (`GET /v2/trust-model`) signs a sequence and the caller's nonce, the admission row keeps the admitted sequence as a floor, and confirmation refuses an answer to another nonce (§3 "Admission content, digest, token and view" and "Freshness"). Limit of this answer: the floor is the admitted sequence, so a higher sequence that a confirmation saw but no process advanced to is lost if EGS returns to trust older than that sequence before a restart; the revocation runbook forbids restoring EGS to an older configuration. Open for the startup reference: ordinary startup still reads `GET /v1/trust-model` and keeps no floor, and the revocation runbook does not yet raise `publication.update_revision`; the change that opens the store at startup moves startup to the v2 route, checks the floor there, and makes the runbook raise the sequence with each change of the lists. |
 | `CP-EPOCH` | An epoch-change procedure exists, with drain or terminal rules for unmarked claims and receipt reads under a historical realm. Until then the stored installation and epoch cannot change. |
 | `CP-POLICY-CUSTODY` | Who may commission, advance and withdraw, and where the installation policy is stored. |
 | `CP-NATIVE` | The native prerequisites of the paragraph above. |
-| `CP-RELEASE` | One qualified release per domain is enforced, or the admission digest covers the release. The digest covers configuration, not the compiled behaviour of the built-in policies. |
-| `CP-NOMAD-ACL` | The provider's Nomad access under access control is settled: the provider's token is the one ES loads from `nomad.token_file` at startup for the current submit client; ES's token holds `submit-job` and `read-job` in the operational namespace and no other policy may write there, set up and checked by the Nomad ACL tool; registration runs the current submit path's access-control check over the provider's own pinned transport before `POST /v1/jobs`; what a 401 or 403 on registration means for the claim is selected; and the provider's endpoint and pin come from the same ES configuration as the current submit client's Nomad identity. |
+| `CP-RELEASE` | One qualified release per domain is enforced, or the admission digest covers the release. Answered for this path: the admission digest covers the release of the ES build, its build information with a clean git revision, and a build without one cannot commission or advance (§3 "Admission content, digest, token and view"). Open for the startup reference: after an ES upgrade the domain stays closed to the new release until the owner advances it; the commissioning change's operator tool and runbook carry that step. |
+| `CP-NOMAD-ACL` | The provider's Nomad access under access control is settled: the provider's token is the one ES loads from `nomad.token_file` at startup for the current submit client; ES's token holds `submit-job` and `read-job` in the operational namespace and no other policy may write there, set up and checked by the Nomad ACL tool; registration runs the current submit path's access-control check over the provider's own pinned transport before `POST /v1/jobs`; what a 401 or 403 on registration means for the claim is selected; and the provider's endpoint and pin come from the same ES configuration as the current submit client's Nomad identity. Answered for this path: a 401 or 403 answer to the registration is recorded as a refusal and never sent again (§6, operation 9). Open for the startup reference: the observation template captured from the qualified Nomad version and the `NomadTokenID` comparison of the selected answers, which the commissioning change carries. |
 | `CP-PUBLIC-MAPPING` | The public mapping of the handoff's results and reasons is selected: what each private reason tells a caller of the public keyed path. It includes what a first delivery that ordinary resolution refuses tells its caller. The private result answers `OperationalUnavailable` there, whatever the cause, while ordinary Submit names a refusal by the rules (`signer_revoked`, `artifact_revoked`). |
 
 Selected answers. The reliable-submit wiring program

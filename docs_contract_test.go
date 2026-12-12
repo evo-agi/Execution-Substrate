@@ -4242,7 +4242,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 
 	sqliteMigrationSource := mustRead(t, "es/admission/internal/reliablesubmit/sqlite_migrations.go")
 	assertContainsAll(t, "current reliable-submit SQLite schema version", sqliteMigrationSource,
-		"sqliteClaimStoreSchemaVersion = 5",
+		"sqliteClaimStoreSchemaVersion = 7",
 	)
 	assertContainsAll(t, "current SQLite schema persists latest operation descriptor", sqliteMigrationSource,
 		"revision INTEGER NOT NULL CHECK (revision > 0)",
@@ -4281,7 +4281,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("glob reliable-submit package files: %v", err)
 	}
-	if got, want := len(reliableSubmitFiles), 40; got != want {
+	if got, want := len(reliableSubmitFiles), 43; got != want {
 		t.Fatalf("reliable-submit package inventory has %d files: %v", got, reliableSubmitFiles)
 	}
 	assertContainsAll(t, "reliable-submit package current file set", strings.Join(reliableSubmitFiles, " "),
@@ -4299,6 +4299,9 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"es/admission/internal/reliablesubmit/operational_handoff_test.go",
 		"es/admission/internal/reliablesubmit/operational_admission.go",
 		"es/admission/internal/reliablesubmit/operational_admission_test.go",
+		"es/admission/internal/reliablesubmit/operational_retention.go",
+		"es/admission/internal/reliablesubmit/operational_retention_test.go",
+		"es/admission/internal/reliablesubmit/sqlite_retention_schema.go",
 		"es/admission/internal/reliablesubmit/sqlite_operational_handoff_schema.go",
 		"es/admission/internal/reliablesubmit/sqlite_store.go",
 		"es/admission/internal/reliablesubmit/durable_record_test.go",
@@ -12780,8 +12783,8 @@ func TestPrivateReplayProgressSynchronizationInventoryDocsContract(t *testing.T)
 			}
 		}
 	}
-	if len(want) != 55 {
-		t.Fatalf("expected 55 exact structural fields, got %d", len(want))
+	if len(want) != 57 {
+		t.Fatalf("expected 57 exact structural fields, got %d", len(want))
 	}
 	admission := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
 	section := docSection(t, admission, "### 7.4 Exact synchronized mutable-state inventory", "### 7.5 Rejected A3 topology inventory")
@@ -12869,7 +12872,7 @@ func checkPrivateReplayProgressSynchronizationInventory(section string, want map
 			return fmt.Errorf("missing exact field %q", field)
 		}
 	}
-	if counts["Lock"] != 8 || counts["Atomic"] != 4 || counts["Reference"] != 43 {
+	if counts["Lock"] != 8 || counts["Atomic"] != 4 || counts["Reference"] != 45 {
 		return fmt.Errorf("synchronization category counts differ: %v", counts)
 	}
 	for field, roles := range permitRoles {
@@ -12880,7 +12883,7 @@ func checkPrivateReplayProgressSynchronizationInventory(section string, want map
 	text := compactText(section)
 	for _, rule := range []string{
 		"non-test production source under `./es/...` and `./cmd/es/...`",
-		"55 structurally synchronization-bearing fields: eight direct lock fields, four `atomic.Bool` fields, and 43 transitive reference, request or wrapper fields",
+		"57 structurally synchronization-bearing fields: eight direct lock fields, four `atomic.Bool` fields, and 45 transitive reference, request or wrapper fields",
 		"private replay path remains runtime-unwired",
 		"SQLite owns committed claim, progress, key and grant/use state",
 		"no package-level synchronization authority",
@@ -14061,6 +14064,7 @@ func operationalHandoffTables() []handoffContractTable {
 				{"MarkerDirectOwnerLost", "Known marker with canceled, failed or crashed owner before entry", "0", "NeverPost", "Possibly indefinite ambiguity"},
 				{"MarkerCASLoser", "Two marker commands, only the applied and directly acknowledged command eligible", "0", "NeverPost", "Current projection only"},
 				{"Provider404", "Qualified GET absence or any inconclusive evidence", "0", "PositiveObservationOnly", "Ambiguous, no negative terminal"},
+				{"RegistrationRefused", "Nomad answered the one POST of the applied marker with 401 or 403, recorded by operation 9", "0", "NeverPost", "Same run, provably not accepted, no receipt"},
 				{"AcceptedReplay", "Current caller and qualified equivalent retained original with an eligible ACTIVE or RETIRED key pair", "0", "ReceiptOnly", "Same immutable run and receipt without mutable admission, resolution, staging or provider"},
 				{"SyntheticAuthority", "Synthetic row, object, permit, borrow, marker or receipt", "0", "OccupancyOnly", "Unavailable across scope"},
 				{"PublicOrRouteOnly", "Public route/startup or route-level permission alone", "0", "Refuse", "Public keyed refusal and claim-scoped later gate"},
@@ -14075,6 +14079,7 @@ func operationalHandoffTables() []handoffContractTable {
 				{key: "FirstMarkerSender", evidence: "One synchronous direct bounded POST, consumed before entry", senders: "0"},
 				{key: "RedirectOrReplay", evidence: "Refuse redirect, retry and transport replay, including fallback", senders: "0"},
 				{key: "MissingOrRejected", evidence: "Preserve ambiguity on 404, collision, timeout or other inconclusive response", senders: "0"},
+				{key: "RegistrationRefused", evidence: "Record the refusal (operation 9) when Nomad answers the registration 401 or 403; never send it again", senders: "0"},
 				{key: "PositiveAcceptance", evidence: "Require qualified Job plus unique matching initial registration evaluation before receipt CAS", senders: "0"},
 			},
 		},
@@ -14177,7 +14182,7 @@ func TestOperationalSubmitHandoffContractSelection(t *testing.T) {
 	assertContainsAll(t, "retained state", state, "`operational_local_v2` / 3",
 		"including the removed `operational_local_v1` literal",
 		"Global caller/key occupation spans the table", "cannot be promoted, relabeled or republished as operational originals",
-		"Copy every field including physical rowid", "Marker is permanent", "No operations 6, 7, 9 or 10 on codec 5",
+		"Copy every field including physical rowid", "Marker is permanent", "No operations 6 or 7 on codec 5",
 		"`reliable_submit_operational_admission`, a STRICT table", "that can hold exactly one row",
 		"A codec-5 insert aborts unless an enabled admission row exists",
 		"operation kind is not 8 aborts unless an enabled admission row exists",
@@ -14630,12 +14635,12 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2Contract(t *testing.T) {
 		"Unknown variants fail closed", "Re-derivation of the reliable-submit Reopened redesign seam",
 		"schema 5 is unmerged, stays on the reopened seam and is not a Current invariant")
 	assertContainsAll(t, "durable admission row and operations", owner,
-		"SHA-256 over the label `ESOHADM1`", "Only the store mints a nonzero token",
-		"| Commission | Empty table: insert generation 1 with this digest.",
+		"SHA-256 over the label `ESOHADM3`", "Only the store mints a nonzero token",
+		"| Commission | Empty table: insert generation 1 with this digest and floor.",
 		"| Advance (expected generation g) | Row at generation g with a different digest, enabled or withdrawn",
 		"| Withdraw | Enabled row with the token's installation and epoch: write withdrawn.",
 		"Withdrawal sets the local latch first and then writes the durable row",
-		"advances the generation in the same epoch and does\nnot invalidate any original",
+		"advances the generation in the same\nepoch and does not invalidate any original",
 		"None of the three operations may run\ninside a writer turn",
 		"The digest covers trust, verifier and policy configuration",
 		"Confirmation is attempted at\nmost once per invocation and only at three points",
@@ -15278,4 +15283,58 @@ func TestARSStorageCheckDocsContract(t *testing.T) {
 		assertContainsAll(t, check.path+" ARS storage check", text, check.required...)
 		assertContainsNone(t, check.path+" stale ARS storage check", text, stale...)
 	}
+}
+
+// The v2 trust model and the trust floor of the reliable-submit admission row
+// (CP-ROLLBACK): the route and its signed shape in the EGS contract, the
+// operator's sequence in the configuration, the decision record, and what the
+// floor answers and leaves open in the owner document.
+func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
+	contracts := compactDocSection(t, mustRead(t, ".docs/system_overview/contracts.md"), "## 8. EGS Policy Contract", "## 9. CGS Authorization Contract")
+	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
+	boundaries := compactDocSection(t, mustRead(t, ".docs/system_overview/boundaries.md"), "## 9. EGS boundary", "## 10. CGS boundary")
+	decisions := compactText(mustRead(t, ".docs/standing_rules/workstream_decisions.md"))
+	owner := compactText(mustRead(t, operationalHandoffOwnerDoc))
+	assertContainsAll(t, "EGS v2 trust model contract", contracts,
+		"`GET /v2/trust-model?nonce=<nonce>`",
+		"It is not the EGS v2 of the Workstream D governance design, and it leaves with the v1 route",
+		"`format`: exactly `execution-substrate.egs-trust-model/v2`",
+		"`sequence`: EGS's `publication.update_revision`, from 1 to 2^53-1",
+		"ES draws a new one for each request.",
+		"EGS answers 400 unless the raw query is exactly `nonce=` and the nonce, compared before anything decodes it",
+		"EGS authorizes the v2 route exactly as it authorizes `GET /v1/trust-model`, signs with the same key",
+		"The sequenced trust bytes of a v2 trust model are its signed bytes without the `nonce` key.",
+		"whose nonce is not the one it sent, whose sequence is out of range",
+		"Decoding is strict: an unknown field is refused.",
+		"Ordinary ES startup still reads `GET /v1/trust-model`.",
+		"The operator raises `publication.update_revision` by one with every change of `runtime_trust`",
+		"the v1 response keeps it unsigned.")
+	assertContainsAll(t, "EGS configuration of the sequence", configuration,
+		"only the v2 trust model signs `publication.update_revision`.")
+	assertContainsAll(t, "EGS boundary of the v2 route", boundaries, "`GET /v2/trust-model`",
+		"when it commissions or advances its admission, where it refuses trust below its stored floor, and at each confirmation, where it compares the answer with its installed view")
+	assertContainsNone(t, "EGS boundary of the v2 route", boundaries,
+		"at each confirmation, and refuses a sequence below its stored floor")
+	assertContainsAll(t, "v2 trust model decision", decisions,
+		"The v2 trust model is a behavior-changing slice on the EGS seam, versioned as D1c requires",
+		"Only ES's private reliable-submit path reads it; ordinary ES startup still reads the v1 route.")
+	assertContainsAll(t, "trust floor in the owner document", owner,
+		"Rollback and replay (`CP-ROLLBACK` in §8): a recorded v2 trust model answers another nonce and is refused",
+		"What no answer can show is a publication ES never receives",
+		"Answered for this path: EGS's v2 trust model (`GET /v2/trust-model`) signs a sequence and the caller's nonce",
+		"Open for the startup reference: ordinary startup still reads `GET /v1/trust-model` and keeps no floor",
+		"The floor refuses trust older than the floor from any source",
+		"So a higher sequence that a confirmation saw but no process advanced to is not a floor: if EGS returns to older trust that the floor still allows (the floor's own trust, or trust under a sequence between the floor and the seen one) before a restarted process advances, for example after its configuration is restored from an older copy, a restarted process admits that trust (commissions the floor's own trust, or advances to the other) and confirms it.",
+		"The revocation runbook therefore forbids restoring EGS to an older configuration or lowering `publication.update_revision`.",
+		"A higher sequence that a confirmation saw is not a floor either: if EGS returns to older trust that the floor still allows before a restarted process advances, the older trust is admitted and confirmed (operator rule in the revocation runbook).",
+		"Limit of this answer: the floor is the admitted sequence, so a higher sequence that a confirmation saw but no process advanced to is lost if EGS returns to trust older than that sequence before a restart")
+	assertContainsNone(t, "trust floor in the owner document", owner,
+		"The floor refuses older trust from any source")
+	runbook := compactText(mustRead(t, ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md"))
+	assertContainsAll(t, "revocation runbook operator rule", runbook,
+		"Never restore EGS to an older configuration and never lower `publication.update_revision`, for example by putting back an `egs.json` copied before a revocation.",
+		"ES's private reliable-submit path keeps as its floor only the sequence it has admitted, not a higher one it has only seen: if EGS serves older lists that ES's floor still allows (the lists it admitted, or lists under a sequence between those and the revocation's) before a restarted ES admits the revocation, that path admits them and treats them as current.",
+		"To undo a revocation, lift it with step 6 instead.")
+	assertContainsAll(t, "revocation runbook sequence note", runbook,
+		"Steps 2 and 6 leave `publication.update_revision` as it is. ES's ordinary path does not read it. ES's private reliable-submit path, which no host runs yet, does: it refuses changed lists under an unchanged value (`.docs/system_overview/configuration.md`, EGS). Before a host runs that path, these steps must raise it by one.")
 }
