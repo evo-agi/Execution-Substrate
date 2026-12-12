@@ -114,10 +114,13 @@ func TestAppliesEveryEGSClientSettingOfES(t *testing.T) {
 // updated for a field ES sets in its literal still fails until the command
 // sets it too. The pins replace a guard over the ways a field can be set
 // after its literal, past which three audits of #122 found more shapes (F2,
-// A02-1, A03-1).
+// A02-1, A03-1). TestServedRevocationsIsTheCommandsOnlyRouteToEGS ties the
+// pinned function to the code that runs, as ES's call of newDependencyClient
+// is tied by TestFollowsEveryPlaceESReadsItsParts (audit 04 of #122, A04-1).
 //
 // Not claimed: process-wide settings the command's binary runs with (a
-// //go:debug line, the GODEBUG variable), and what ES's
+// //go:debug line, the GODEBUG variable), another program the command
+// starts, code inside a package it imports, and what ES's
 // observability.WrapRoundTripper does around its transport.
 func TestBuildsItsEGSClientWithTheFieldsESSets(t *testing.T) {
 	const esRel, commandRel = "es/admission/service.go", "scripts/internal/revocationcarryover/main.go"
@@ -269,6 +272,204 @@ func TestPackagesNamedShapes(t *testing.T) {
 			got, err := packagesNamed("p.go", source, "f")
 			if err != nil || !maps.Equal(got, tc.want) {
 				t.Fatalf("packagesNamed = %v, %v; want %v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// TestServedRevocationsIsTheCommandsOnlyRouteToEGS: the source pin of
+// servedRevocations holds only while it is the function that asks EGS. In
+// the command's own code it is: no other declaration names a package that
+// can open a connection, and servedRevocations is called once, where
+// checkInEffect asks EGS (egsRouteProblems; audit 04 of #122, A04-1).
+func TestServedRevocationsIsTheCommandsOnlyRouteToEGS(t *testing.T) {
+	const dir = "scripts/internal/revocationcarryover"
+	entries, err := os.ReadDir(testutil.Path(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sources := map[string]string{}
+	for _, entry := range entries {
+		if name := entry.Name(); strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") {
+			sources[dir+"/"+name] = testutil.Read(t, dir+"/"+name)
+		}
+	}
+	if _, ok := sources[dir+"/main.go"]; !ok {
+		t.Fatalf("control: the walk did not read %s/main.go", dir)
+	}
+	problems, err := egsRouteProblems(sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(problems) != 0 {
+		t.Fatalf("the command could ask EGS other than through servedRevocations, whose text TestBuildsItsEGSClientWithTheFieldsESSets pins:\n%s\nask EGS only in servedRevocations, called once from checkInEffect", strings.Join(problems, "\n"))
+	}
+}
+
+// networkPackage reports whether a package at path can open a connection:
+// crypto/tls, net and the packages under net/ (net/url, which only parses,
+// aside), and golang.org/x/net.
+func networkPackage(path string) bool {
+	return path == "crypto/tls" || path == "net" || strings.HasPrefix(path, "net/") && path != "net/url" ||
+		path == "golang.org/x/net" || strings.HasPrefix(path, "golang.org/x/net/")
+}
+
+// egsRouteProblems lists, for the non-test Go files of the command's package
+// in sources (by path), each way the command's own code could reach EGS other
+// than through servedRevocations: a declaration other than servedRevocations
+// that names a package networkPackage reports (by import path, so a second
+// import name counts), such a package imported with a dot or a blank name,
+// and each mention of servedRevocations other than its one call in
+// checkInEffect, "served, err := servedRevocations(egs)". It does not claim
+// another program the command starts, code inside a package it imports, or
+// process-wide settings: TestEGSRouteShapes lists one of each.
+func egsRouteProblems(sources map[string]string) ([]string, error) {
+	var problems []string
+	calls := 0
+	for _, rel := range slices.Sorted(maps.Keys(sources)) {
+		files := token.NewFileSet()
+		file, err := parser.ParseFile(files, rel, sources[rel], 0)
+		if err != nil {
+			return nil, err
+		}
+		network := map[string]string{}
+		for _, spec := range file.Imports {
+			importPath, err := strconv.Unquote(spec.Path.Value)
+			if err != nil {
+				return nil, err
+			}
+			if !networkPackage(importPath) {
+				continue
+			}
+			local := importPath[strings.LastIndex(importPath, "/")+1:]
+			if spec.Name != nil {
+				local = spec.Name.Name
+			}
+			if local == "." || local == "_" {
+				problems = append(problems, rel+" imports "+importPath+" as "+local)
+				continue
+			}
+			network[local] = importPath
+		}
+		for _, decl := range file.Decls {
+			name := "(package level)"
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				name = funcDeclName(fn)
+			}
+			var stack []ast.Node
+			ast.Inspect(decl, func(node ast.Node) bool {
+				if node == nil {
+					stack = stack[:len(stack)-1]
+					return true
+				}
+				switch n := node.(type) {
+				case *ast.SelectorExpr:
+					if pkg, ok := n.X.(*ast.Ident); ok && network[pkg.Name] != "" && name != "servedRevocations" {
+						problems = append(problems, rel+" "+name+" names "+network[pkg.Name]+" ("+pkg.Name+"."+n.Sel.Name+")")
+					}
+				case *ast.Ident:
+					if declared, ok := decl.(*ast.FuncDecl); n.Name != "servedRevocations" || ok && declared.Name == n {
+						break
+					}
+					statement := "(not in a statement)"
+					for i := len(stack) - 1; i >= 0; i-- {
+						if stmt, ok := stack[i].(ast.Stmt); ok {
+							var text strings.Builder
+							if err := format.Node(&text, files, stmt); err != nil {
+								statement = err.Error()
+							} else {
+								statement = text.String()
+							}
+							break
+						}
+					}
+					if name == "checkInEffect" && statement == "served, err := servedRevocations(egs)" {
+						calls++
+					} else {
+						problems = append(problems, rel+" "+name+" mentions servedRevocations in: "+statement)
+					}
+				}
+				stack = append(stack, node)
+				return true
+			})
+		}
+	}
+	if calls != 1 {
+		problems = append(problems, fmt.Sprintf("checkInEffect asks EGS with \"served, err := servedRevocations(egs)\" %d times; want once", calls))
+	}
+	return problems, nil
+}
+
+// TestEGSRouteShapes runs egsRouteProblems on a small package shaped like
+// the command's: each rule refuses its shape, and what it does not claim is
+// listed as passing.
+func TestEGSRouteShapes(t *testing.T) {
+	const base = `package main
+
+import (
+	"crypto/tls"
+	"net/http"
+	"net/url"
+	"os/exec"
+)
+
+func checkInEffect(egs Settings) error {
+	served, err := servedRevocations(egs)
+	_ = served
+	return err
+}
+
+func servedRevocations(d Settings) ([]string, error) {
+	base, _ := url.Parse(d.BaseURL)
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{}}}
+	_, err := client.Get(base.String())
+	return nil, err
+}
+`
+	const ask = "\tserved, err := servedRevocations(egs)\n"
+	for _, tc := range []struct {
+		name, old, new string
+		file           string // a second non-test file, when not empty
+		refused        string
+	}{
+		{"the command as it is", "", "", "", ""},
+		{"a second function that names net/http", "", "", "package main\n\nimport \"net/http\"\n\nfunc servedVia() { _ = &http.Client{} }\n", "servedVia names net/http (http.Client)"},
+		{"a copy in the same file, called instead", ask, "\tserved, err := servedRevocationsVia(egs)\n", "", "asks EGS with"},
+		{"net/http under a second import name", "\t\"os/exec\"\n)\n", "\t\"os/exec\"\n\tnethttp \"net/http\"\n)\n\nvar _ = nethttp.ProxyFromEnvironment\n", "", "(package level) names net/http (nethttp.ProxyFromEnvironment)"},
+		{"net/http with a dot", "\t\"os/exec\"\n", "\t. \"net/http\"\n\t\"os/exec\"\n", "", "imports net/http as ."},
+		{"net/http blank", "\t\"os/exec\"\n", "\t_ \"net/http\"\n\t\"os/exec\"\n", "", "imports net/http as _"},
+		{"crypto/tls in another function", "func checkInEffect(", "func dial() { _ = tls.Dial }\n\nfunc checkInEffect(", "", "dial names crypto/tls (tls.Dial)"},
+		{"net in another file", "", "", "package main\n\nimport \"net\"\n\nfunc dial() { _, _ = net.Dial(\"tcp\", \"egs:8443\") }\n", "dial names net (net.Dial)"},
+		{"a package under net/", "", "", "package main\n\nimport \"net/http/httputil\"\n\nvar _ = httputil.DumpRequest\n", "names net/http/httputil"},
+		{"a method of another type", "func checkInEffect(", "func (s source) get() { _ = http.Get }\n\nfunc checkInEffect(", "", "(source).get names net/http"},
+		{"servedRevocations called twice", "\t_ = served\n", "\t_ = served\n\t_, _ = servedRevocations(egs)\n", "", "checkInEffect mentions servedRevocations in: _, _ = servedRevocations(egs)"},
+		{"servedRevocations called from elsewhere", "func checkInEffect(", "func again(egs Settings) { _, _ = servedRevocations(egs) }\n\nfunc checkInEffect(", "", "again mentions servedRevocations"},
+		{"servedRevocations taken as a value", "func checkInEffect(", "var ask = servedRevocations\n\nfunc checkInEffect(", "", "(package level) mentions servedRevocations in: (not in a statement)"},
+		{"another statement asks EGS", ask, "\tserved, err := servedRevocations(egs.Other)\n", "", "asks EGS with"},
+		{"net/url outside servedRevocations", "func checkInEffect(", "func parse() { _, _ = url.Parse(\"x\") }\n\nfunc checkInEffect(", "", ""},
+		{"not claimed: another program", "func checkInEffect(", "func curl() { _ = exec.Command(\"curl\", \"https://egs\").Run() }\n\nfunc checkInEffect(", "", ""},
+		{"not claimed: a package it imports", "", "", "package main\n\nimport \"example.com/egsclient\"\n\nfunc servedVia() { _ = egsclient.Get() }\n", ""},
+		{"not claimed: a process-wide setting", "", "", "//go:debug tlsrsakex=1\n\npackage main\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			main := base
+			if tc.old != "" {
+				if strings.Count(base, tc.old) != 1 {
+					t.Fatalf("control: %q occurs %d times", tc.old, strings.Count(base, tc.old))
+				}
+				main = strings.Replace(base, tc.old, tc.new, 1)
+			}
+			sources := map[string]string{"p/main.go": main}
+			if tc.file != "" {
+				sources["p/via.go"] = tc.file
+			}
+			problems, err := egsRouteProblems(sources)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := strings.Join(problems, "\n")
+			if tc.refused == "" && got != "" || tc.refused != "" && !strings.Contains(got, tc.refused) {
+				t.Fatalf("egsRouteProblems:\n%s\nwant refused %q", got, tc.refused)
 			}
 		})
 	}
@@ -1186,6 +1387,10 @@ func TestRefusesWhatESsLoaderRefusesInItsParts(t *testing.T) {
 			object(doc, "verification")["provenance"] = asText(object(doc, "verification")["provenance"])
 		}), provenancePartOnly, false},
 		{"dependencies an array of one object", reshaped(func(doc map[string]any) { doc["dependencies"] = []any{doc["dependencies"]} }), egsPartOnly, false},
+		{"dependencies a string holding its JSON", reshaped(func(doc map[string]any) { doc["dependencies"] = asText(doc["dependencies"]) }), egsPartOnly, false},
+		{"execution_governance an array of one object", reshaped(func(doc map[string]any) {
+			object(doc, "dependencies")["execution_governance"] = []any{object(doc, "dependencies")["execution_governance"]}
+		}), egsPartOnly, false},
 		{"execution_governance a string holding its JSON", reshaped(func(doc map[string]any) {
 			object(doc, "dependencies")["execution_governance"] = asText(object(doc, "dependencies")["execution_governance"])
 		}), egsPartOnly, false},
