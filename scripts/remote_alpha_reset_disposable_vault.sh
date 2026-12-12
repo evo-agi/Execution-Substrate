@@ -19,6 +19,8 @@ VAULT_RAFT_PATH="${VAULT_RAFT_PATH:-}"
 VAULT_ADDR_OVERRIDE="${VAULT_ADDR:-}"
 VAULT_CACERT_OVERRIDE="${VAULT_CACERT:-}"
 WORKLOAD_AUTH_CHECKER="${REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER:-}"
+# Set once per run by require_safe_workload_auth_checker, before anything changes.
+RESOLVED_WORKLOAD_AUTH_CHECKER=""
 
 # Copy of remote_alpha_prepare_output_dir from scripts/internal/remote_alpha_output_dir.sh,
 # which explains it; TestRemoteAlphaOutputDirCopiesMatch keeps the two identical.
@@ -518,10 +520,11 @@ PY
 # named by --workload-auth-checker (or REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER),
 # else the one in the checkout that holds this helper. It is never looked for
 # anywhere else. A helper staged on its own, or read from standard input, has
-# no checkout and so no default. The path is resolved here, once, to an
-# absolute path with no "..", "." or symbolic link: the check validates that
-# path and sudo runs that path, so no step of the name as given (a folder
-# another account owns, or the working folder) can change what sudo runs.
+# no checkout and so no default. This prints the path resolved to an
+# absolute path with no "..", "." or symbolic link. A run calls it once,
+# through require_safe_workload_auth_checker before anything changes, and
+# sudo runs that resolved path, so no step of the name as given (a folder
+# another account owns, the working folder, a link) can change what sudo runs.
 detect_workload_auth_checker() {
   local source="${BASH_SOURCE[0]:-}" candidate
   if [[ -n "${WORKLOAD_AUTH_CHECKER}" ]]; then
@@ -630,15 +633,25 @@ report_workload_auth_checker() {
   fi
 }
 
-# Print the checker --post-unseal-check may run with sudo, or stop.
-require_safe_workload_auth_checker() {
-  local checker problems
-  checker="$(detect_workload_auth_checker)"
-  [[ -n "${checker}" ]] || die "--post-unseal-check: this helper is not in an ES checkout; pass --workload-auth-checker <checkout>/scripts/remote_alpha_vault_workload_auth_check.sh"
+# Stop unless the resolved checker exists and nobody but root and this user
+# can change it.
+require_workload_auth_checker_custody() {
+  local checker=$1 problems
   [[ -e "${checker}" ]] || die "--post-unseal-check: no workload-auth checker at ${checker}; pass --workload-auth-checker <checkout>/scripts/remote_alpha_vault_workload_auth_check.sh"
   if ! problems="$(workload_auth_checker_problems "${checker}")"; then
     die "--post-unseal-check: refusing to run ${checker} with sudo, someone other than root and $(id -un) can change it ($(printf '%s' "${problems}" | head -n 5 | paste -sd ';' -)); take group and other write off every file and folder in the checkout, and keep it in folders only root and you can change"
   fi
+}
+
+# Resolve the checker --post-unseal-check may run with sudo, check it, keep
+# the resolved path for this run in RESOLVED_WORKLOAD_AUTH_CHECKER and print
+# it; or stop. main calls this once, before anything changes.
+require_safe_workload_auth_checker() {
+  local checker
+  checker="$(detect_workload_auth_checker)"
+  [[ -n "${checker}" ]] || die "--post-unseal-check: this helper is not in an ES checkout; pass --workload-auth-checker <checkout>/scripts/remote_alpha_vault_workload_auth_check.sh"
+  require_workload_auth_checker_custody "${checker}"
+  RESOLVED_WORKLOAD_AUTH_CHECKER="${checker}"
   printf '%s' "${checker}"
 }
 
@@ -797,7 +810,11 @@ wait_for_vault_status() {
 run_post_unseal_check_if_requested() {
   local checker
   if [[ "${POST_UNSEAL_CHECK}" == "true" ]]; then
-    checker="$(require_safe_workload_auth_checker)"
+    # The path main resolved and checked before anything changed, checked
+    # again but never resolved again: sudo runs the file that was validated.
+    checker="${RESOLVED_WORKLOAD_AUTH_CHECKER}"
+    [[ -n "${checker}" ]] || die "--post-unseal-check: the workload-auth checker was not checked before the reset; run the helper itself with --post-unseal-check"
+    require_workload_auth_checker_custody "${checker}"
     info "Running repo-supported workload-auth checker with sudo: ${checker}"
     sudo "${checker}"
   else

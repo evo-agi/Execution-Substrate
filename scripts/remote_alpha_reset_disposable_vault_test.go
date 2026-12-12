@@ -244,6 +244,11 @@ func TestRemoteAlphaResetDisposableVaultTakesTheCheckerFromItsCheckout(t *testin
 	if err := os.Symlink(filepath.Dir(filepath.Dir(given)), givenLink); err != nil {
 		t.Fatal(err)
 	}
+	// The checker's own file name a link (check 03 of PR #121, N03-2).
+	givenFileLink := filepath.Join(t.TempDir(), "checker")
+	if err := os.Symlink(given, givenFileLink); err != nil {
+		t.Fatal(err)
+	}
 
 	const both = "cd \"${WORK:-.}\"; detect_workload_auth_checker; echo; require_safe_workload_auth_checker; echo"
 	cases := []struct {
@@ -261,6 +266,7 @@ func TestRemoteAlphaResetDisposableVaultTakesTheCheckerFromItsCheckout(t *testin
 		{name: "given checker with ..", helper: helper, env: []string{"REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER=" + givenDotDot}, want: given + "\n" + given + "\n"},
 		{name: "given checker relative to the working folder", helper: helper, env: []string{"WORK=" + work, "REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER=" + givenRelative}, want: given + "\n" + given + "\n"},
 		{name: "given checker through a symbolic link", helper: helper, env: []string{"REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER=" + filepath.Join(givenLink, "scripts", "remote_alpha_vault_workload_auth_check.sh")}, want: given + "\n" + given + "\n"},
+		{name: "given checker that is a symbolic link", helper: helper, env: []string{"REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER=" + givenFileLink}, want: given + "\n" + given + "\n"},
 		{name: "staged alone", helper: staged, env: []string{"HOME=" + home}, wantRefusal: "--post-unseal-check: no workload-auth checker at " + filepath.Join(stage, "remote_alpha_vault_workload_auth_check.sh") + "; pass --workload-auth-checker"},
 		{name: "staged alone, home is /.", helper: staged, env: []string{"HOME=/."}, wantRefusal: "--post-unseal-check: no workload-auth checker at "},
 	}
@@ -466,7 +472,14 @@ func TestRemoteAlphaResetDisposableVaultChecksTheCheckerBeforeAnything(t *testin
 			t.Fatalf("%s ran commands before refusing the checker:\n%s", mode, got)
 		}
 	}
-	output, ok, _ := runResetHelperFunctions(t, helper, "POST_UNSEAL_CHECK=true; run_post_unseal_check_if_requested", path)
+	// The post-unseal step runs only the checker this run resolved and
+	// checked before anything changed, never one named in the environment.
+	output, ok, _ := runResetHelperFunctions(t, helper, "POST_UNSEAL_CHECK=true; run_post_unseal_check_if_requested", path, "RESOLVED_WORKLOAD_AUTH_CHECKER="+checker)
+	if got := readCalls(); ok || got != "" || !strings.Contains(output, "--post-unseal-check: the workload-auth checker was not checked before the reset") {
+		t.Fatalf("post-unseal step without the run's check: ok=%v calls %q\n%s", ok, got, output)
+	}
+	const run = "POST_UNSEAL_CHECK=true; require_safe_workload_auth_checker >/dev/null; run_post_unseal_check_if_requested"
+	output, ok, _ = runResetHelperFunctions(t, helper, run, path)
 	if ok || readCalls() != "" {
 		t.Fatalf("post-unseal step with a group-writable checker: ok=%v\n%s", ok, output)
 	}
@@ -474,9 +487,19 @@ func TestRemoteAlphaResetDisposableVaultChecksTheCheckerBeforeAnything(t *testin
 	if err := os.Chmod(checker, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	output, ok, _ = runResetHelperFunctions(t, helper, "POST_UNSEAL_CHECK=true; run_post_unseal_check_if_requested", path)
+	output, ok, _ = runResetHelperFunctions(t, helper, run, path)
 	if got := readCalls(); !ok || got != "sudo "+checker+"\n" {
 		t.Fatalf("post-unseal step with a safe checker: ok=%v calls %q\n%s", ok, got, output)
+	}
+
+	// A checker someone else can change by the post-unseal step is refused
+	// then: the step checks the resolved path again before sudo.
+	output, ok, _ = runResetHelperFunctions(t, helper, "POST_UNSEAL_CHECK=true; require_safe_workload_auth_checker >/dev/null; chmod g+w \"$CHECKER\"; run_post_unseal_check_if_requested", path, "CHECKER="+checker)
+	if got := readCalls(); ok || got != "" || !strings.Contains(output, "--post-unseal-check: refusing to run "+checker+" with sudo") {
+		t.Fatalf("post-unseal step with a checker made group-writable after the run's check: ok=%v calls %q\n%s", ok, got, output)
+	}
+	if err := os.Chmod(checker, 0o755); err != nil {
+		t.Fatal(err)
 	}
 
 	// sudo gets the resolved path, never the name as given.
@@ -486,9 +509,37 @@ func TestRemoteAlphaResetDisposableVaultChecksTheCheckerBeforeAnything(t *testin
 		t.Fatal(err)
 	}
 	for _, given := range []string{scripts + "/internal/../remote_alpha_vault_workload_auth_check.sh", relative} {
-		output, ok, _ = runResetHelperFunctions(t, helper, "cd \"$WORK\"; POST_UNSEAL_CHECK=true; run_post_unseal_check_if_requested", path, "WORK="+work, "REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER="+given)
+		output, ok, _ = runResetHelperFunctions(t, helper, "cd \"$WORK\"; "+run, path, "WORK="+work, "REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER="+given)
 		if got := readCalls(); !ok || got != "sudo "+checker+"\n" {
 			t.Fatalf("post-unseal step with the checker given as %q: ok=%v calls %q\n%s", given, ok, got, output)
+		}
+	}
+
+	// sudo gets the path the run's check validated, even when the name as
+	// given resolves elsewhere afterwards: a link to the checkout moves to
+	// another safe checkout right after the check validates it, or, in a
+	// run of main, between its check and the post-unseal step (check 03 of
+	// PR #121, C03-1: a second resolution ran the other account's file as
+	// root).
+	other := resetHelperCheckout(t)
+	link := filepath.Join(t.TempDir(), "es")
+	linked := []string{path, "LINK=" + link, "FIRST=" + filepath.Dir(scripts), "OTHER=" + filepath.Dir(other),
+		"REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER=" + filepath.Join(link, "scripts", "remote_alpha_vault_workload_auth_check.sh")}
+	for name, program := range map[string]string{
+		"right after the check": `ln -sfn "$FIRST" "$LINK"
+eval "checked_$(declare -f workload_auth_checker_problems)"
+workload_auth_checker_problems() { checked_workload_auth_checker_problems "$@" || return; ln -sfn "$OTHER" "$LINK"; }
+` + run,
+		"between main's check and the post-unseal step": `ln -sfn "$FIRST" "$LINK"
+run_unseal_only() { ln -sfn "$OTHER" "$LINK"; run_post_unseal_check_if_requested; }
+main --unseal-only --post-unseal-check`,
+	} {
+		output, ok, _ = runResetHelperFunctions(t, helper, program, linked...)
+		if got := readCalls(); !ok || got != "sudo "+checker+"\n" {
+			t.Fatalf("link to the checkout moved %s: ok=%v calls %q, want sudo %s\n%s", name, ok, got, checker, output)
+		}
+		if target, err := os.Readlink(link); err != nil || target != filepath.Dir(other) {
+			t.Fatalf("link to the checkout moved %s: the link points at %q (%v), want the other checkout", name, target, err)
 		}
 	}
 }
@@ -499,8 +550,8 @@ func TestRemoteAlphaResetDisposableVaultDocsNameTheCheckerRule(t *testing.T) {
 	section := compactDocSection(t, mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"), "### Disposable Vault reset/rebootstrap helper", "### Remote Vault evidence")
 	assertContainsAll(t, "reset helper docs section", section,
 		"The checker is the one named by `--workload-auth-checker`, else `scripts/remote_alpha_vault_workload_auth_check.sh` in the checkout that holds the helper; it is never searched for.",
-		"The helper resolves that path once to an absolute path with no `..`, `.` or symbolic link, checks the resolved path, and hands `sudo` exactly that path.",
-		"It runs it with `sudo` only when nobody but root and the operator can change the scripts folder that holds it (every folder from `/` down belongs to root or the operator and is writable by neither its group nor others unless it has the sticky bit; everything in it belongs to root or the operator, is a folder or a regular file, and is writable by neither its group nor others; no symbolic link), and it checks that before changing anything",
+		"The helper resolves that path once per run, before changing anything, to an absolute path with no `..`, `.` or symbolic link, and hands `sudo` exactly that path, so a link that moves during the reset does not change what runs.",
+		"It runs it with `sudo` only when nobody but root and the operator can change the scripts folder that holds it (every folder from `/` down belongs to root or the operator and is writable by neither its group nor others unless it has the sticky bit; everything in it belongs to root or the operator, is a folder or a regular file, and is writable by neither its group nor others; no symbolic link), and it checks that before changing anything and again right before running it",
 		`cd "$HOME/Repositories/Infrastructure Manager"`,
 	)
 }

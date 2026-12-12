@@ -7141,14 +7141,16 @@ Required behavior for this helper:
   the operator requests `--post-unseal-check`. The checker is the one named by
   `--workload-auth-checker`, else `scripts/remote_alpha_vault_workload_auth_check.sh`
   in the checkout that holds the helper; it is never searched for. The helper
-  resolves that path once to an absolute path with no `..`, `.` or symbolic
-  link, checks the resolved path, and hands `sudo` exactly that path. It
+  resolves that path once per run, before changing anything, to an absolute
+  path with no `..`, `.` or symbolic link, and hands `sudo` exactly that
+  path, so a link that moves during the reset does not change what runs. It
   runs it with `sudo` only when nobody but root and the operator can change
   the scripts folder that holds it (every folder from `/` down belongs to
   root or the operator and is writable by neither its group nor others unless
   it has the sticky bit; everything in it belongs to root or the operator, is
   a folder or a regular file, and is writable by neither its group nor
-  others; no symbolic link), and it checks that before changing anything
+  others; no symbolic link), and it checks that before changing anything and
+  again right before running it
 - print the Mac-side Infrastructure Manager live-refresh command after
   completion
 
