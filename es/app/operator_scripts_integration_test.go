@@ -348,8 +348,8 @@ advertise {
 		"AGS_RESOLVE="+fixture.agsServerName+":"+itoa(t, agsPort)+":127.0.0.1",
 		"ES_RESOLVE="+fixture.esServerName+":"+itoa(t, esPort)+":127.0.0.1",
 		"CA_CERT="+fixture.runtimeCAPath,
-		"OPERATOR_CERT="+operatorCertPath,
-		"OPERATOR_KEY="+operatorKeyPath,
+		"CALLER_CERT="+operatorCertPath,
+		"CALLER_KEY="+operatorKeyPath,
 		"ARS_READ_CERT="+fixture.executionClientCertPath,
 		"ARS_READ_KEY="+fixture.executionClientKeyPath,
 	)
@@ -610,8 +610,8 @@ func TestHealthCheckScriptPrepareOnlyReportsSubmitSkipped(t *testing.T) {
 		"AGS_RESOLVE="+stack.fixture.agsServerName+":"+agsPort+":"+agsHost,
 		"ES_RESOLVE="+stack.fixture.esServerName+":"+esPort+":"+esHost,
 		"CA_CERT="+stack.fixture.runtimeCAPath,
-		"OPERATOR_CERT="+operatorCertPath,
-		"OPERATOR_KEY="+operatorKeyPath,
+		"CALLER_CERT="+operatorCertPath,
+		"CALLER_KEY="+operatorKeyPath,
 		"ARS_READ_CERT="+stack.fixture.executionClientCertPath,
 		"ARS_READ_KEY="+stack.fixture.executionClientKeyPath,
 	)
@@ -1041,8 +1041,8 @@ func runFullHealthCheckAgainstFakeNomad(t *testing.T, devMode bool, nodeNetworks
 		"AGS_RESOLVE="+stack.fixture.agsServerName+":"+agsPort+":"+agsHost,
 		"ES_RESOLVE="+stack.fixture.esServerName+":"+esPort+":"+esHost,
 		"CA_CERT="+stack.fixture.runtimeCAPath,
-		"OPERATOR_CERT="+operatorCertPath,
-		"OPERATOR_KEY="+operatorKeyPath,
+		"CALLER_CERT="+operatorCertPath,
+		"CALLER_KEY="+operatorKeyPath,
 	)
 
 	output, err := cmd.CombinedOutput()
@@ -1103,7 +1103,7 @@ var bringupMatrixCategories = []string{
 	"service health / readiness failure",
 	"substrate failure (Docker / Nomad / runtime availability)",
 	"execution outcome after successful submit",
-	"operator misuse / invalid input",
+	"invalid input",
 	"admission policy refusal",
 }
 
@@ -1123,7 +1123,7 @@ func TestBringupRunbookTroubleshootingMatrixListsCurrentFailureCategories(t *tes
 	text := string(body)
 	requiredSnippets := []string{
 		"## What do the failures mean?",
-		"This is the operator troubleshooting matrix that the operator-facing scripts point to.",
+		"This is the troubleshooting matrix that the operator-facing scripts point to.",
 		"scripts/01_bringup.sh check",
 		"ars.log",
 		"egs.log",
@@ -1164,7 +1164,7 @@ func TestBringupRunbookTroubleshootingMatrixListsCurrentFailureCategories(t *tes
 	for _, row := range rows {
 		isRow[row] = true
 	}
-	for function, label := range operatorCategoryLabels(t, repoRoot) {
+	for function, label := range clientCategoryLabels(t, repoRoot) {
 		if !isRow[label] && label != bringupLegacyExecutionCategory {
 			t.Errorf("%s prints %q, which names no troubleshooting matrix row", function, label)
 		}
@@ -1198,16 +1198,16 @@ func bringupMatrixRowCategories(t *testing.T, text string) []string {
 	return categories
 }
 
-// operatorCategoryLabels reads the category labels the helpers print, from
-// the label functions of scripts/internal/operator_failures.sh. It fails when
+// clientCategoryLabels reads the category labels the helpers print, from
+// the label functions of scripts/internal/client_failures.sh. It fails when
 // the set of label functions changes, so a new category also needs a row.
-func operatorCategoryLabels(t *testing.T, repoRoot string) map[string]string {
+func clientCategoryLabels(t *testing.T, repoRoot string) map[string]string {
 	t.Helper()
-	body, err := os.ReadFile(filepath.Join(repoRoot, "scripts", "internal", "operator_failures.sh"))
+	body, err := os.ReadFile(filepath.Join(repoRoot, "scripts", "internal", "client_failures.sh"))
 	if err != nil {
-		t.Fatalf("read operator_failures.sh: %v", err)
+		t.Fatalf("read client_failures.sh: %v", err)
 	}
-	labelFunction := regexp.MustCompile(`(?m)^(operator_category_[a-z_]+)\(\) \{\n  printf '%s\\n' "([^"]+)"\n\}$`)
+	labelFunction := regexp.MustCompile(`(?m)^(client_category_[a-z_]+)\(\) \{\n  printf '%s\\n' "([^"]+)"\n\}$`)
 	labels := map[string]string{}
 	var functions []string
 	for _, match := range labelFunction.FindAllStringSubmatch(string(body), -1) {
@@ -1215,17 +1215,17 @@ func operatorCategoryLabels(t *testing.T, repoRoot string) map[string]string {
 		functions = append(functions, match[1])
 	}
 	want := []string{
-		"operator_category_auth",
-		"operator_category_trust",
-		"operator_category_runtime_config",
-		"operator_category_readiness",
-		"operator_category_substrate",
-		"operator_category_execution",
-		"operator_category_input",
-		"operator_category_policy",
+		"client_category_auth",
+		"client_category_trust",
+		"client_category_runtime_config",
+		"client_category_readiness",
+		"client_category_substrate",
+		"client_category_execution",
+		"client_category_input",
+		"client_category_policy",
 	}
 	if strings.Join(functions, " ") != strings.Join(want, " ") {
-		t.Fatalf("operator_failures.sh label functions are %v, want %v", functions, want)
+		t.Fatalf("client_failures.sh label functions are %v, want %v", functions, want)
 	}
 	return labels
 }
@@ -2089,8 +2089,8 @@ func TestLifecycleScriptObservesExecutionViaPublicRunID(t *testing.T) {
 		"ES_URL=https://"+stack.fixture.esServerName+":"+esPort,
 		"ES_RESOLVE="+stack.fixture.esServerName+":"+esPort+":"+esHost,
 		"CA_CERT="+stack.fixture.runtimeCAPath,
-		"OPERATOR_CERT="+operatorCertPath,
-		"OPERATOR_KEY="+operatorKeyPath,
+		"CALLER_CERT="+operatorCertPath,
+		"CALLER_KEY="+operatorKeyPath,
 	)
 
 	output, err := cmd.CombinedOutput()
@@ -2173,8 +2173,8 @@ func TestDiagnosticsScriptRuntimeConfigCategoryBundleAcceptsSurfacedFailureLabel
 		"AGS_RESOLVE="+stack.fixture.agsServerName+":"+agsPort+":"+agsHost,
 		"ES_RESOLVE="+stack.fixture.esServerName+":"+esPort+":"+esHost,
 		"CA_CERT="+stack.fixture.runtimeCAPath,
-		"OPERATOR_CERT="+operatorCertPath,
-		"OPERATOR_KEY="+operatorKeyPath,
+		"CALLER_CERT="+operatorCertPath,
+		"CALLER_KEY="+operatorKeyPath,
 		"ARS_READ_CERT="+stack.fixture.executionClientCertPath,
 		"ARS_READ_KEY="+stack.fixture.executionClientKeyPath,
 		"ES_CONFIG="+esConfigPath,
@@ -2259,8 +2259,8 @@ exit 7
 		"ES_URL=https://"+stack.fixture.esServerName+":"+esPort,
 		"ES_RESOLVE="+stack.fixture.esServerName+":"+esPort+":"+esHost,
 		"CA_CERT="+stack.fixture.runtimeCAPath,
-		"OPERATOR_CERT="+operatorCertPath,
-		"OPERATOR_KEY="+operatorKeyPath,
+		"CALLER_CERT="+operatorCertPath,
+		"CALLER_KEY="+operatorKeyPath,
 		"ES_CONFIG="+esConfigPath,
 	)
 
@@ -2370,8 +2370,8 @@ func TestDiagnosticsSummaryScriptPrintsCompactBundleSummary(t *testing.T) {
 		"AGS_RESOLVE="+stack.fixture.agsServerName+":"+agsPort+":"+agsHost,
 		"ES_RESOLVE="+stack.fixture.esServerName+":"+esPort+":"+esHost,
 		"CA_CERT="+stack.fixture.runtimeCAPath,
-		"OPERATOR_CERT="+operatorCertPath,
-		"OPERATOR_KEY="+operatorKeyPath,
+		"CALLER_CERT="+operatorCertPath,
+		"CALLER_KEY="+operatorKeyPath,
 		"ARS_READ_CERT="+stack.fixture.executionClientCertPath,
 		"ARS_READ_KEY="+stack.fixture.executionClientKeyPath,
 		"ES_CONFIG="+esConfigPath,
@@ -2458,8 +2458,8 @@ func TestPublishScriptCategorizesAuthorizationFailure(t *testing.T) {
 		"AGS_URL=https://"+stack.fixture.agsServerName+":"+agsPort,
 		"AGS_RESOLVE="+stack.fixture.agsServerName+":"+agsPort+":"+agsHost,
 		"CA_CERT="+stack.fixture.runtimeCAPath,
-		"OPERATOR_CERT="+stack.fixture.executionClientCertPath,
-		"OPERATOR_KEY="+stack.fixture.executionClientKeyPath,
+		"CALLER_CERT="+stack.fixture.executionClientCertPath,
+		"CALLER_KEY="+stack.fixture.executionClientKeyPath,
 		"PUBLISH_JSON="+publishJSONPath,
 	)
 
@@ -2510,8 +2510,8 @@ func TestPrepareScriptCategorizesRuntimeConfigFailure(t *testing.T) {
 		"ES_URL=https://"+stack.fixture.esServerName+":"+esPort,
 		"ES_RESOLVE="+stack.fixture.esServerName+":"+esPort+":"+esHost,
 		"CA_CERT="+stack.fixture.runtimeCAPath,
-		"OPERATOR_CERT="+operatorCertPath,
-		"OPERATOR_KEY="+operatorKeyPath,
+		"CALLER_CERT="+operatorCertPath,
+		"CALLER_KEY="+operatorKeyPath,
 		"PREPARE_JSON="+prepareJSONPath,
 	)
 
@@ -2562,8 +2562,8 @@ func TestSubmitScriptCategorizesSubstrateFailure(t *testing.T) {
 		"ES_URL=https://"+stack.fixture.esServerName+":"+esPort,
 		"ES_RESOLVE="+stack.fixture.esServerName+":"+esPort+":"+esHost,
 		"CA_CERT="+stack.fixture.runtimeCAPath,
-		"OPERATOR_CERT="+operatorCertPath,
-		"OPERATOR_KEY="+operatorKeyPath,
+		"CALLER_CERT="+operatorCertPath,
+		"CALLER_KEY="+operatorKeyPath,
 		"SUBMIT_JSON="+submitJSONPath,
 	)
 
@@ -2623,8 +2623,8 @@ exit 7
 		"ES_URL=https://"+stack.fixture.esServerName+":"+esPort,
 		"ES_RESOLVE="+stack.fixture.esServerName+":"+esPort+":"+esHost,
 		"CA_CERT="+stack.fixture.runtimeCAPath,
-		"OPERATOR_CERT="+operatorCertPath,
-		"OPERATOR_KEY="+operatorKeyPath,
+		"CALLER_CERT="+operatorCertPath,
+		"CALLER_KEY="+operatorKeyPath,
 	)
 
 	output, err := cmd.CombinedOutput()
