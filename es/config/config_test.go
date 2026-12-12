@@ -1204,7 +1204,7 @@ func TestNomadConfigRequiresHTTPSOnLoopbackWithAPinnedServerKey(t *testing.T) {
 		{"plain http", func(c *NomadConfig) { c.BaseURL = "http://127.0.0.1:4646" }, "nomad.base_url"},
 		{"host name", func(c *NomadConfig) { c.BaseURL = "https://localhost:4646" }, "nomad.base_url"},
 		{"server name as host", func(c *NomadConfig) { c.BaseURL = "https://server.global.nomad:4646" }, "nomad.base_url"},
-		{"non-loopback address", func(c *NomadConfig) { c.BaseURL = "https://192.168.1.10:4646" }, "nomad.base_url"},
+		{"non-loopback address", func(c *NomadConfig) { c.BaseURL = "https://192.0.2.10:4646" }, "nomad.base_url"},
 		{"unspecified address", func(c *NomadConfig) { c.BaseURL = "https://0.0.0.0:4646" }, "nomad.base_url"},
 		{"no port", func(c *NomadConfig) { c.BaseURL = "https://127.0.0.1" }, "nomad.base_url"},
 		{"port zero", func(c *NomadConfig) { c.BaseURL = "https://127.0.0.1:0" }, "nomad.base_url"},

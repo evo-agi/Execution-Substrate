@@ -31,7 +31,7 @@ remote_alpha_host_firewall_schema_version="execution-substrate.remote-alpha.host
 # settings.env), one NAME="value" line per setting, with the names below
 # without the REMOTE_ALPHA_HOST_FIREWALL_ prefix, for example:
 #
-#   SERVICE_CALLERS="192.168.1.210/32"
+#   SERVICE_CALLERS="10.0.0.20/32"
 #
 # A non-empty environment variable of the full name wins over the file, and
 # the file wins over the defaults. Addresses and networks are separated by
@@ -43,10 +43,12 @@ remote_alpha_host_firewall_schema_version="execution-substrate.remote-alpha.host
 remote_alpha_host_firewall_file_settings="SSH_SOURCES SSH_PASSWORD_SOURCES SSH_PORT SERVICE_CALLERS SERVICE_PORTS VAULT_ADDRESS VAULT_PORT CONTAINER_DNS_SERVERS CONTAINER_INTERFACES ACCEPT_BLOCKED_LISTENERS ROLLBACK_SECONDS PROBE_IMAGE PROBE_LAN_ADDRESS PROBE_LAN_GATEWAY PROBE_DNS_NAME PROBE_INTERNET_PORT"
 
 remote_alpha_host_firewall_defaults() {
-  # Who may open SSH to the box. The whole home LAN by default, so that a new
-  # DHCP address on the Mac never locks the box out. sshd's own key-only
-  # authentication protects the login.
-  : "${REMOTE_ALPHA_HOST_FIREWALL_SSH_SOURCES:=192.168.1.0/24 fe80::/10}"
+  # Who may open SSH to the box. No default: every LAN has its own range, so
+  # set it in the settings file. The whole home LAN subnet (for example
+  # 10.0.0.0/24 fe80::/10) means a new DHCP address on the operator's Mac
+  # never locks the box out, and sshd's own key-only authentication protects
+  # the login; a single address is narrower.
+  : "${REMOTE_ALPHA_HOST_FIREWALL_SSH_SOURCES:=}"
   : "${REMOTE_ALPHA_HOST_FIREWALL_SSH_PORT:=22}"
 
   # Who may log in over SSH with a password (sshd "Match Address"); each
@@ -56,7 +58,7 @@ remote_alpha_host_firewall_defaults() {
 
   # Who may reach the ES (8445) and AGS (8444) listeners from the LAN. No
   # default: set it in the settings file to the operator Mac's address (a
-  # DHCP reservation keeps it fixed), for example 192.168.1.210/32; add a
+  # DHCP reservation keeps it fixed), for example 10.0.0.20/32; add a
   # device by adding its address. Setting the whole LAN subnet is the
   # explicit "mTLS only" fallback.
   : "${REMOTE_ALPHA_HOST_FIREWALL_SERVICE_CALLERS:=}"
@@ -87,10 +89,12 @@ remote_alpha_host_firewall_defaults() {
   : "${REMOTE_ALPHA_HOST_FIREWALL_ROLLBACK_SECONDS:=180}"
 
   # Probe settings (--probe only). PROBE_IMAGE must already exist locally and
-  # contain "sleep"; nothing is pulled. PROBE_LAN_GATEWAY "auto" uses the
-  # default IPv4 gateway; "-" skips that probe.
+  # contain "sleep"; nothing is pulled. PROBE_LAN_ADDRESS "auto" uses the
+  # source address of the default IPv4 route, the box's LAN address on Wi-Fi
+  # or cable alike. PROBE_LAN_GATEWAY "auto" uses the default IPv4 gateway;
+  # "-" skips that probe.
   : "${REMOTE_ALPHA_HOST_FIREWALL_PROBE_IMAGE:=}"
-  : "${REMOTE_ALPHA_HOST_FIREWALL_PROBE_LAN_ADDRESS:=192.168.1.156}"
+  : "${REMOTE_ALPHA_HOST_FIREWALL_PROBE_LAN_ADDRESS:=auto}"
   : "${REMOTE_ALPHA_HOST_FIREWALL_PROBE_LAN_GATEWAY:=auto}"
   : "${REMOTE_ALPHA_HOST_FIREWALL_PROBE_DNS_NAME:=github.com}"
   : "${REMOTE_ALPHA_HOST_FIREWALL_PROBE_INTERNET_PORT:=443}"
@@ -252,10 +256,11 @@ Modes:
               and unchanged, and both host checks pass.
   --probe     Start two short-lived containers from PROBE_IMAGE and check
               from inside one of them that Vault, DNS and the internet work
-              and that the box's LAN services, the LAN gateway and the other
-              container are unreachable; check that Vault sees the box's own
-              connections from the bridge address. Checks the drop counters
-              moved.
+              and that the box's LAN services (at PROBE_LAN_ADDRESS, by
+              default the source address of the default IPv4 route), the LAN
+              gateway and the other container are unreachable; check that
+              Vault sees the box's own connections from the bridge address.
+              Checks the drop counters moved.
   --rollback  Remove both tables, the unit, the sshd drop-in, the
               installed files and the records of an earlier --apply in
               RUN_DIR (the settings file stays).
@@ -267,9 +272,9 @@ Settings:
   block of scripts/internal/remote_alpha_host_firewall.sh, without the
   REMOTE_ALPHA_HOST_FIREWALL_ prefix). A non-empty environment variable
   REMOTE_ALPHA_HOST_FIREWALL_<NAME> wins over the file; the file wins over
-  the built-in defaults. SERVICE_CALLERS has no default and must be set.
-  To let another device reach ES and AGS, add its address to
-  SERVICE_CALLERS in the file, then run --plan, --apply and --confirm.
+  the built-in defaults. SSH_SOURCES and SERVICE_CALLERS have no default
+  and must be set. To let another device reach ES and AGS, add its address
+  to SERVICE_CALLERS in the file, then run --plan, --apply and --confirm.
 
 Scope:
   Changes only the nftables tables inet and bridge es_host_firewall, the
@@ -1068,8 +1073,24 @@ remote_alpha_host_firewall_counter_value() {
     | awk '/packets/{for (i = 1; i <= NF; i++) if ($i == "packets") {print $(i + 1); exit}}'
 }
 
+# Print the box's LAN address for --probe: PROBE_LAN_ADDRESS, or for "auto"
+# the source address the kernel picks for the default IPv4 route (asked for
+# 192.0.2.1, a documentation address; "ip route get" sends nothing). That is
+# the address LAN devices reach the box at, whichever link carries it.
+remote_alpha_host_firewall_probe_lan_address() {
+  local address="${REMOTE_ALPHA_HOST_FIREWALL_PROBE_LAN_ADDRESS}"
+  if [[ "${address}" == "auto" ]]; then
+    address=$(ip -4 route get 192.0.2.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}')
+    if [[ -z "${address}" ]]; then
+      remote_alpha_host_firewall_die "PROBE_LAN_ADDRESS auto: the box has no default IPv4 route; set PROBE_LAN_ADDRESS to the box's LAN address in the settings file"
+      return 1
+    fi
+  fi
+  printf '%s\n' "${address}"
+}
+
 remote_alpha_host_firewall_probe() {
-  local image gateway work label a b pid_a ip_b status=0 before after name family host_source
+  local image lan_address gateway work label a b pid_a ip_b status=0 before after name family host_source
   remote_alpha_host_firewall_require_root || return 1
   remote_alpha_host_firewall_require_commands nft ip docker nsenter python3 || return 1
   image="${REMOTE_ALPHA_HOST_FIREWALL_PROBE_IMAGE}"
@@ -1085,6 +1106,7 @@ remote_alpha_host_firewall_probe() {
     remote_alpha_host_firewall_die "table inet ${remote_alpha_host_firewall_table} is not loaded; nothing to probe"
     return 1
   fi
+  lan_address=$(remote_alpha_host_firewall_probe_lan_address) || return 1
   gateway="${REMOTE_ALPHA_HOST_FIREWALL_PROBE_LAN_GATEWAY}"
   if [[ "${gateway}" == "auto" ]]; then
     gateway=$(ip -4 route show default 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i == "via") {print $(i + 1); exit}}')
@@ -1112,7 +1134,7 @@ remote_alpha_host_firewall_probe() {
     return 1
   fi
 
-  if ! remote_alpha_host_firewall_py probe-plan "${REMOTE_ALPHA_HOST_FIREWALL_PROBE_LAN_ADDRESS}" "${gateway}" "${ip_b}" \
+  if ! remote_alpha_host_firewall_py probe-plan "${lan_address}" "${gateway}" "${ip_b}" \
     "/proc/${pid_a}/root/etc/resolv.conf" "${REMOTE_ALPHA_HOST_FIREWALL_PROBE_DNS_NAME}" \
     "${REMOTE_ALPHA_HOST_FIREWALL_PROBE_INTERNET_PORT}" >"${work}/plan.json"; then
     return 1
@@ -1124,7 +1146,7 @@ remote_alpha_host_firewall_probe() {
   done
   before_counts["bridge:container_to_container"]=$(remote_alpha_host_firewall_counter_value bridge container_to_container)
 
-  printf 'Remote Alpha host firewall: probe from container %s (image %s)\n' "${a}" "${image}"
+  printf 'Remote Alpha host firewall: probe from container %s (image %s), box LAN address %s\n' "${a}" "${image}" "${lan_address}"
   if ! nsenter -t "${pid_a}" -n python3 -I -B "$(remote_alpha_host_firewall_internal_dir)/remote_alpha_host_firewall.py" probe "${work}/plan.json"; then
     status=1
   fi

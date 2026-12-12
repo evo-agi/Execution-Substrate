@@ -1069,7 +1069,7 @@ repo-derived AGS runtime inputs remain:
 - binary path `/usr/local/lib/execution-substrate/bin/ags`
 - config path `/etc/execution-substrate/ags.json`
 - healthcheck env path `/etc/execution-substrate/healthcheck.env`
-- AGS bind `https://192.168.1.156:8444`
+- AGS bind `https://<box LAN address>:8444`
 - AGS server cert `/etc/execution-substrate/tls/ags-server-cert.pem`
 - AGS server key `/etc/execution-substrate/tls/ags-server-key.pem`
 - AGS client CA bundle `/etc/execution-substrate/tls/combined-service-ca-bundle.pem`
@@ -1807,6 +1807,15 @@ The current host-local non-secret apply summary for that deployment step is:
 
 - `/var/tmp/execution-substrate-remote-alpha/es-binary-deployment-summary.json`
 
+That is the default of the helper run on the host itself. When the wrapper
+stages through `--ssh-target`, root writes the summary instead to
+`es-binary-deployment-summary.json` in the run's artifact folder,
+`/tmp/execution-substrate-es-binary-deployment-artifacts-<run-id>/`, unless
+`--remote-summary-path` names another file. The SSH user makes that folder
+`0700`, and root writes the summary as mode `0644` whatever its umask, so
+the SSH user can fetch it (section "Remote ES Binary Deployment Surface" of
+`.docs/system_overview/remote_supported_host_alpha.md`).
+
 Check-only must not create that file; instead it must emit stdout JSON in the
 same schema family with `mode.name=check_only`, `mode.non_mutating=true`,
 `proof.check_only_is_not_proof=true`, `proof.host_mutation_performed=false`,
@@ -1818,7 +1827,11 @@ and a boolean `plan.deployment_needed`. Apply may change only:
 Apply must install both binaries atomically as `root:root` mode `0755`, create
 a pre-mutation backup, restart `es.service` at most once, preserve the
 accepted live `es.service` identity for the current host slice, and validate
-`/health` plus `GET /v1/executions:contract` afterward. Historical earlier
+`/health` plus `GET /v1/executions:contract` afterward. After the restart it
+probes `/health` until ES answers it as ready (HTTP 200 with
+`"status": "healthy"` and `"ready": true`), with no try starting more than
+60 seconds after the first, before it probes the contract; an ES not ready
+in time, or one it can no longer probe, is a blocker. Historical earlier
 apply evidence may still show `root(default)` because that slice ran before
 service-user migration; current post-migration apply evidence must preserve
 `User=es`, `Group=es`, `UMask=0027` instead of treating it as drift. This is

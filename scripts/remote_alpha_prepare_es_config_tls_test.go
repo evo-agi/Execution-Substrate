@@ -200,12 +200,12 @@ for arg in "$@"; do
   esac
 done
 case "$url" in
-  https://192.168.1.156:8445/health)
+  https://10.0.0.10:8445/health)
     cat <<'EOF'
 {"status":"healthy","ready":true,"service":"execution","additional_properties":{"dependencies":{"artifact_registry":"healthy"}}}
 EOF
     ;;
-  https://192.168.1.156:8445/v1/executions:contract)
+  https://10.0.0.10:8445/v1/executions:contract)
     cat <<'EOF'
 {"schema_version":"execution-substrate.producer-contract/v1","service":"execution","governed_execution":{"contract":"governed-execution-producer/v1","enabled":true}}
 EOF
@@ -331,7 +331,7 @@ func TestRemoteAlphaESConfigTLSPrepPassWritesSummaryAndRewritesConfig(t *testing
     "staging_root_dir": "/var/lib/execution-substrate/es-staging"
   },
   "http": {
-    "bind_address": "192.168.1.156",
+    "bind_address": "10.0.0.10",
     "port": 8445
   },
   "nomad": {
@@ -396,7 +396,7 @@ func TestRemoteAlphaESConfigTLSPrepPassWritesSummaryAndRewritesConfig(t *testing
 	agsConfigPath := filepath.Join(tmpDir, "ags.json")
 	if err := os.WriteFile(agsConfigPath, []byte(`{
   "http": {
-    "bind_address": "192.168.1.156",
+    "bind_address": "10.0.0.10",
     "port": 8444
   }
 }
@@ -829,7 +829,7 @@ func TestRemoteAlphaESConfigTLSPrepCreatesBackupBeforeAccountMutations(t *testin
     "staging_root_dir": "/var/lib/execution-substrate/es-staging"
   },
   "http": {
-    "bind_address": "192.168.1.156",
+    "bind_address": "10.0.0.10",
     "port": 8445
   },
   "tls": {
@@ -853,7 +853,7 @@ func TestRemoteAlphaESConfigTLSPrepCreatesBackupBeforeAccountMutations(t *testin
 	}
 
 	agsConfigPath := filepath.Join(tmpDir, "ags.json")
-	if err := os.WriteFile(agsConfigPath, []byte(`{"http":{"bind_address":"192.168.1.156","port":8444}}`), 0o600); err != nil {
+	if err := os.WriteFile(agsConfigPath, []byte(`{"http":{"bind_address":"10.0.0.10","port":8444}}`), 0o600); err != nil {
 		t.Fatalf("write ags config: %v", err)
 	}
 	arsConfigPath := filepath.Join(tmpDir, "ars.json")
@@ -1024,7 +1024,7 @@ func TestRemoteAlphaESConfigTLSPrepCheckOnlyDoesNotMutateOrRestart(t *testing.T)
     "staging_root_dir": "/var/lib/execution-substrate/es-staging"
   },
   "http": {
-    "bind_address": "192.168.1.156",
+    "bind_address": "10.0.0.10",
     "port": 8445
   },
   "tls": {
@@ -1049,7 +1049,7 @@ func TestRemoteAlphaESConfigTLSPrepCheckOnlyDoesNotMutateOrRestart(t *testing.T)
 	}
 
 	agsConfigPath := filepath.Join(tmpDir, "ags.json")
-	if err := os.WriteFile(agsConfigPath, []byte(`{"http":{"bind_address":"192.168.1.156","port":8444}}`), 0o600); err != nil {
+	if err := os.WriteFile(agsConfigPath, []byte(`{"http":{"bind_address":"10.0.0.10","port":8444}}`), 0o600); err != nil {
 		t.Fatalf("write ags config: %v", err)
 	}
 	arsConfigPath := filepath.Join(tmpDir, "ars.json")
@@ -1294,7 +1294,7 @@ func TestRemoteAlphaESConfigTLSPrepRejectsPreexistingBroadPrepAccount(t *testing
     "staging_root_dir": "/var/lib/execution-substrate/es-staging"
   },
   "http": {
-    "bind_address": "192.168.1.156",
+    "bind_address": "10.0.0.10",
     "port": 8445
   },
   "tls": {
@@ -1318,7 +1318,7 @@ func TestRemoteAlphaESConfigTLSPrepRejectsPreexistingBroadPrepAccount(t *testing
 	}
 
 	agsConfigPath := filepath.Join(tmpDir, "ags.json")
-	if err := os.WriteFile(agsConfigPath, []byte(`{"http":{"bind_address":"192.168.1.156","port":8444}}`), 0o600); err != nil {
+	if err := os.WriteFile(agsConfigPath, []byte(`{"http":{"bind_address":"10.0.0.10","port":8444}}`), 0o600); err != nil {
 		t.Fatalf("write ags config: %v", err)
 	}
 	arsConfigPath := filepath.Join(tmpDir, "ars.json")
@@ -1451,7 +1451,7 @@ func TestRemoteAlphaESConfigTLSPrepRecordsDSSecurityWarningsWithoutFailing(t *te
     "staging_root_dir": "/var/lib/execution-substrate/es-staging"
   },
   "http": {
-    "bind_address": "192.168.1.156",
+    "bind_address": "10.0.0.10",
     "port": 8445
   },
   "nomad": {
@@ -1515,7 +1515,7 @@ func TestRemoteAlphaESConfigTLSPrepRecordsDSSecurityWarningsWithoutFailing(t *te
 	agsConfigPath := filepath.Join(tmpDir, "ags.json")
 	if err := os.WriteFile(agsConfigPath, []byte(`{
   "http": {
-    "bind_address": "192.168.1.156",
+    "bind_address": "10.0.0.10",
     "port": 8444
   }
 }
