@@ -45,3 +45,7 @@ func (e ConflictError) Error() string {
 // Merge queue probe, commit 1 of 2: a comment only. This throwaway pull
 // request is never merged; it exists to see what the merge queue does when
 // a queued pull request gets a new commit.
+
+// Merge queue probe, commit 2 of 2: pushed while the pull request is queued.
+// The next line is not gofmt-formatted on purpose, so no run of it passes.
+var  mergeQueueProbe = 2
