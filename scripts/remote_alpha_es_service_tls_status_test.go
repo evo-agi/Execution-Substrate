@@ -125,17 +125,23 @@ func TestRemoteAlphaESServiceTLSStatusWalksTheDocumentedStatusFolder(t *testing.
 import importlib.util,json,sys
 spec=importlib.util.spec_from_file_location("collector",sys.argv[1])
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
-opens=[];anchors=[];checked=[];modes=[];entries=[]
+import os
+opens=[];anchors=[];flags_seen=[];checked=[];modes=[];entries=[];infos=[]
+class Info:
+    def __init__(self,fd): self.fd=fd
 def fake_open(path,flags,dir_fd=None):
-    opens.append(path);anchors.append(dir_fd);return 1000+len(opens)
+    opens.append(path);anchors.append(dir_fd);flags_seen.append(flags);return 1000+len(opens)
 def fake_check(fd,exact_mode=None):
-    checked.append(fd);modes.append(exact_mode);return None
+    checked.append(fd);modes.append(exact_mode);return Info(fd)
+def fake_same_entry(parent,name,info):
+    entries.append("%d/%s"%(parent,name));infos.append(info.fd if isinstance(info,Info) else None)
 m.os.open=fake_open
 m.os.close=lambda fd:None
 m.check_protected_dir=fake_check
-m.same_entry=lambda parent,name,info:entries.append("%d/%s"%(parent,name))
+m.same_entry=fake_same_entry
 fd=m.open_status_dir()
 print(json.dumps({"root":m.STATUS_ROOT,"opens":opens,"anchors":anchors,"checked":checked,"modes":modes,"entries":entries,"fd":fd,
+                  "flags":flags_seen,"want_flags":os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,"infos":infos,
                   "summaries":sorted(scope["canonical"] for scope in m.SCOPES.values())}))
 `
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -155,6 +161,9 @@ print(json.dumps({"root":m.STATUS_ROOT,"opens":opens,"anchors":anchors,"checked"
 		Modes     []*int   `json:"modes"`
 		Entries   []string `json:"entries"`
 		FD        int      `json:"fd"`
+		Flags     []int    `json:"flags"`
+		WantFlags int      `json:"want_flags"`
+		Infos     []*int   `json:"infos"`
 		Summaries []string `json:"summaries"`
 	}
 	if err := json.Unmarshal(output, &got); err != nil {
@@ -187,6 +196,29 @@ print(json.dumps({"root":m.STATUS_ROOT,"opens":opens,"anchors":anchors,"checked"
 	}
 	if want := "1001/var 1002/lib 1003/execution-substrate-remote-alpha 1004/status"; strings.Join(got.Entries, " ") != want {
 		t.Fatalf("status walk confirms entries %q, want %q", strings.Join(got.Entries, " "), want)
+	}
+	// Each entry is compared with what checking the child folder it opened
+	// returned, not with nothing or another folder's result.
+	var infos []string
+	for _, info := range got.Infos {
+		if info == nil {
+			infos = append(infos, "none")
+		} else {
+			infos = append(infos, fmt.Sprint(*info))
+		}
+	}
+	if want := "1002 1003 1004 1005"; strings.Join(infos, " ") != want {
+		t.Fatalf("status walk compares the entries with the checks of folders %q, want %q", strings.Join(infos, " "), want)
+	}
+	// Every open, "/" included, is read-only, of a folder, refuses to follow
+	// a symbolic link, and closes on exec.
+	if len(got.Flags) != len(got.Opens) {
+		t.Fatalf("status walk recorded %d open flags for %d opens", len(got.Flags), len(got.Opens))
+	}
+	for i, flags := range got.Flags {
+		if flags != got.WantFlags {
+			t.Fatalf("status walk opens %q with flags %#x, want O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC (%#x)", got.Opens[i], flags, got.WantFlags)
+		}
 	}
 	var modes []string
 	for _, mode := range got.Modes {
