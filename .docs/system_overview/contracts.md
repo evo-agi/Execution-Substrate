@@ -250,6 +250,11 @@ route, stays with each service and is described in that service's section.
   allowlists, and the full canonical SPIFFE ID where a service compares
   whole identities (AGS publication caller binding, CGS caller/workload
   match). A path that is not in canonical form never reaches authorization.
+- ARS, AGS, and ES read a request body only after they have authenticated the
+  caller and authorized it for the route. A refused caller gets its `401` or
+  `403` with none of its body read by the service, whatever its length, so a
+  caller that may not use a route never learns its size limit (sections 5 and
+  6, and `.docs/execution_lifecycle/contracts.md` for ES).
 - ARS, AGS, and ES check and match their path-prefix allowlists with the one
   shared package `internal/callerallowlist`. A configured prefix must be the
   path of a SPIFFE ID that this section accepts, without its leading slash,
@@ -1072,11 +1077,13 @@ Current successful response shapes:
   provider fields remain accepted. Known oversized bodies are refused before
   reading, unknown/chunked bodies use a limit-plus-one read, exact equality is
   accepted, and non-success bodies are not consumed as diagnostics.
-- Nomad job lookup remains explicitly unbounded but one-document because
-  admitted caller-environment aggregates are currently unbounded and the job
-  summary echoes `Task.Env`. Successful authenticated public Logs likewise
-  remain unbounded byte-identical opaque workload output. B2 does not select a
-  universal control-response or workload-output size policy.
+- Nomad job lookup remains explicitly unbounded but one-document because the
+  job summary echoes `Task.Env` and the rest of the job, and no rule bounds
+  that echo: caller-environment aggregates are bounded by the 256 KiB
+  `:prepare` and `:submit` request body, but the echo also carries ES's own
+  job fields and environment entries. Successful authenticated public Logs
+  likewise remain unbounded byte-identical opaque workload output. B2 does not
+  select a universal control-response or workload-output size policy.
 - `preparedAdmission` is a private fixed-redacted aggregate under ordinary
   formatting and formatted standard-library logging and remains `{}` under
   ordinary JSON. This bounded structural defense does not cover reflection,

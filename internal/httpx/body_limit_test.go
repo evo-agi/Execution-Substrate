@@ -292,10 +292,11 @@ func sendUntilRefused(t *testing.T, addr string, accepted chan *countingConn, si
 // handler's answer rather than an error from a connection the server stopped
 // reading, both for a body that declares its length and for a chunked one.
 // What the server reads of a refused body stays bounded: the handler reads
-// at most one byte past the limit, and net/http (Go 1.26) reads no more of a
-// declared body that has more than 256 KiB left, and otherwise at most
-// 256 KiB and one byte more as it writes the answer and 256 KiB more as it
-// finishes the request, and then closes the connection. The client keeps
+// at most one byte past the limit, and net/http reads no more of a declared
+// body that has more than 256 KiB left, and otherwise at most 256 KiB and one
+// byte more as it writes the answer and, in Go 1.26.5, 256 KiB more as it
+// finishes the request (Go 1.26.12 reads nothing more then), and then closes
+// the connection. The bound is the larger, Go 1.26.5's. The client keeps
 // sending until the server closes the connection, so a server that read on
 // would be counted.
 func TestARefusedBodyGetsItsAnswerAndTheServerReadsABoundedPartOfIt(t *testing.T) {
@@ -303,8 +304,8 @@ func TestARefusedBodyGetsItsAnswerAndTheServerReadsABoundedPartOfIt(t *testing.T
 
 	const (
 		limit = 64 << 10
-		// What net/http reads of a refused chunked body after the handler
-		// (twice its maxPostHandlerReadBytes, and one byte), and room for
+		// The most net/http reads of a refused chunked body after the
+		// handler (twice its maxPostHandlerReadBytes, and one byte), and room for
 		// the request line, headers, chunk framing and the server's 4 KiB
 		// read buffer.
 		afterHandler = 2*(256<<10) + 1

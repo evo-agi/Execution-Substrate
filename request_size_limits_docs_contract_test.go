@@ -2,17 +2,21 @@ package executionsubstrate_test
 
 import (
 	"encoding/base64"
+	"io/fs"
+	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 )
 
-// TestRequestSizeLimitsDocsContract pins what the AGS publication and ARS
-// storage contracts, the execution lifecycle docs, the admission and custody
+// TestRequestSizeLimitsDocsContract pins what the system overview contracts
+// and boundaries, the execution lifecycle docs, the admission and custody
 // standing rules and the Bring-Up runbook say about the largest request AGS,
-// ARS and ES accept and how much of a longer one they read, and about the
-// largest blob ARS stores and AGS uploads, and ties each number they give to
-// the constant it comes from.
+// ARS and ES accept, how much of a longer one they read and that they check
+// the caller first, and about the largest blob ARS stores and AGS uploads,
+// and ties each number they give to the constant it comes from.
 func TestRequestSizeLimitsDocsContract(t *testing.T) {
 	const (
 		maxBlobBytes       = 32 << 20
@@ -43,6 +47,20 @@ func TestRequestSizeLimitsDocsContract(t *testing.T) {
 	)
 	discarded := groupedDigits(2*(256<<10) + 1)
 	goDiscards := "Of a refused body that declares no length, Go's HTTP server may then read and discard up to " + discarded + " more bytes (2 × 256 KiB + 1); it reads no more than that, and closes the connection if the body is longer."
+
+	callerSection := compactText(systemOverviewContractSection(t, "## 3A. Caller Authentication Contract", "## 3B. Known Signing Key Contract"))
+	assertContainsAll(t, "contracts.md section 3A caller check before the body", callerSection,
+		"ARS, AGS, and ES read a request body only after they have authenticated the caller and authorized it for the route. A refused caller gets its `401` or `403` with none of its body read by the service, whatever its length, so a caller that may not use a route never learns its size limit (sections 5 and 6, and `.docs/execution_lifecycle/contracts.md` for ES).",
+	)
+	assertContainsAll(t, "contracts.md job lookup", compactText(mustRead(t, ".docs/system_overview/contracts.md")),
+		"Nomad job lookup remains explicitly unbounded but one-document because the job summary echoes `Task.Env` and the rest of the job, and no rule bounds that echo: caller-environment aggregates are bounded by the 256 KiB `:prepare` and `:submit` request body, but the echo also carries ES's own job fields and environment entries.",
+	)
+	assertContainsAll(t, "boundaries.md job lookup", compactText(mustRead(t, ".docs/system_overview/boundaries.md")),
+		"Job lookup remains explicitly unbounded but one-document because no rule bounds Nomad's echo of the job in the job summary: caller-environment aggregates are bounded by the 256 KiB `:prepare` and `:submit` request body, but the echo also carries ES's own job fields and environment entries.",
+	)
+	assertContainsAll(t, "lifecycle design job lookup", compactText(mustRead(t, ".docs/execution_lifecycle/design.md")),
+		"Job lookup remains unbounded but one-document because no rule bounds Nomad's echo of the job: caller-environment aggregates are bounded by the 256 KiB `:prepare` and `:submit` request body, but the echo also carries ES's own job fields and environment entries.",
+	)
 
 	agsSection := compactText(systemOverviewContractSection(t, "## 5. AGS Publication Contract", "## 6. ARS Storage And Discoverability Contract"))
 	assertContainsAll(t, "contracts.md section 5 AGS request and blob limits", agsSection,
@@ -101,22 +119,6 @@ func TestRequestSizeLimitsDocsContract(t *testing.T) {
 	assertContainsAll(t, "admission model fetchJob", compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")),
 		"`fetchJob` remains explicitly unbounded but one-document because no rule bounds Nomad's echo of the job, which carries ES's own job fields and environment entries besides caller-environment aggregates (those are bounded by the 256 KiB `:prepare` and `:submit` request body);",
 	)
-	// No doc gives the caller environment as unbounded any more.
-	for _, path := range []string{
-		".docs/standing_rules/execution_admission_and_custody.md",
-		".docs/execution_lifecycle/contracts.md",
-		".docs/execution_lifecycle/implementation.md",
-		".docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md",
-		".docs/execution_lifecycle/es_execution_admission_model.md",
-	} {
-		assertContainsNone(t, path+" caller environment unbounded", compactText(mustRead(t, path)),
-			"caller-environment aggregates are unbounded",
-			"caller-environment aggregates are currently unbounded",
-			"caller-environment aggregates remain unbounded",
-			"caller-environment count/value/aggregate budget decision",
-		)
-	}
-
 	runbook := compactText(mustRead(t, ".runbooks/system/Governed Execution ES System Bring-Up.md"))
 	assertContainsAll(t, "Bring-Up runbook request size limits", runbook,
 		"or AGS or ES refused a request as too long with `413 request_too_large`: from AGS, an artifact payload over 32 MiB (the most the artifact registry stores as one blob), a publish request over "+publishRequest+" bytes, or an artifact type, output ID, runtime interface and policy decisions long enough to make a blob AGS builds from them (evidence, manifest, discovery record, descriptor) over 32 MiB; from ES, a `:prepare` or `:submit` request over 256 KiB. |",
@@ -137,4 +139,70 @@ func groupedDigits(n int) string {
 		grouped.WriteRune(digit)
 	}
 	return grouped.String()
+}
+
+// staleCallerEnvironmentClaim matches the wordings that gave the caller
+// environment's totals as unbounded, hyphenated or not and in any letter
+// case, in a document's compacted text. ES's 256 KiB :prepare and :submit
+// request body bounds them.
+var staleCallerEnvironmentClaim = regexp.MustCompile(`(?i)caller[- ]environment (?:aggregates? |totals? )?(?:are|is|remains?|stays?) (?:currently |still )?unbounded|caller[- ]environment count/value/aggregate`)
+
+// TestNoDocGivesCallerEnvironmentTotalsAsUnbounded searches every Markdown
+// file of the repository, so that no copy of the old wording survives
+// anywhere and a new one fails.
+func TestNoDocGivesCallerEnvironmentTotalsAsUnbounded(t *testing.T) {
+	for _, stale := range []string{
+		"caller-environment aggregates are unbounded",
+		"admitted caller-environment aggregates are currently unbounded",
+		"caller environment aggregates are unbounded",
+		"Caller Environment Aggregates Remain Unbounded",
+		"caller-environment aggregates remain\n  unbounded",
+		"a separate caller-environment count/value/aggregate budget decision",
+	} {
+		if !staleCallerEnvironmentClaim.MatchString(compactText(stale)) {
+			t.Errorf("the search misses %q", stale)
+		}
+	}
+	if current := "caller-environment aggregates are bounded by the 256 KiB `:prepare` and `:submit` request body"; staleCallerEnvironmentClaim.MatchString(current) {
+		t.Errorf("the search refuses the current wording %q", current)
+	}
+
+	var searched []string
+	err := filepath.WalkDir(".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if entry.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(entry.Name(), ".md") {
+			return nil
+		}
+		path = filepath.ToSlash(path)
+		searched = append(searched, path)
+		if claim := staleCallerEnvironmentClaim.FindString(compactText(mustRead(t, path))); claim != "" {
+			t.Errorf("%s gives the caller environment's totals as unbounded: %q", path, claim)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk the repository: %v", err)
+	}
+	for _, want := range []string{
+		"AGENTS.md",
+		"PLANS.md",
+		".docs/system_overview/contracts.md",
+		".docs/system_overview/boundaries.md",
+		".docs/execution_lifecycle/design.md",
+		".docs/execution_lifecycle/contracts.md",
+		".docs/standing_rules/execution_admission_and_custody.md",
+		".runbooks/system/Governed Execution ES System Bring-Up.md",
+	} {
+		if !slices.Contains(searched, want) {
+			t.Errorf("the search did not read %s (it read %d files)", want, len(searched))
+		}
+	}
 }
