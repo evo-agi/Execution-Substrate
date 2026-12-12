@@ -33,7 +33,9 @@ func distinctContentConfigure(i int) func(*Service) {
 // ABA: the row goes g1 (A) -> g2 (B) -> g3 (A). A Service still holding the
 // g1 view of content A carries the same digest as the stored row but another
 // generation. It must stay fenced at every cut and at a fresh delivery; only
-// the Service that holds g3 may complete the claim.
+// the Service that holds g3 may complete the claim. Content A returns with its
+// old digest only under the same trust and sequence, since the trust floor
+// refuses a lower sequence, so B differs from A in a policy alone.
 func TestOperationalAdmissionGenerationABAKeepsOldViewFenced(t *testing.T) {
 	ctx := context.Background()
 	for _, fault := range []reliablesubmit.OperationalOperation{reliablesubmit.OperationalEstablish,
@@ -42,7 +44,9 @@ func TestOperationalAdmissionGenerationABAKeepsOldViewFenced(t *testing.T) {
 			reliablesubmit.OperationalAssign: "run assigned", reliablesubmit.OperationalIntent: "intent bound"}[fault], func(t *testing.T) {
 			f, _, seeded := operationalSeedAt(t, fault)
 			old := operationalInstalledView(f.service).Token()
-			b := operationalProofService(t, f, operationalAllowingChange)
+			b := operationalProofService(t, f, func(s *Service) {
+				configureConfiguredStaticScriptLiteralDenyService(s, "aba-policy-only-change")
+			})
 			c := operationalProofService(t, f, nil)
 			row := operationalAdmissionRowAt(t, f)
 			if row.Generation != 3 || row.State != 1 || !old.Names(f.domain.realm.installation, f.domain.realm.epoch, row.Digest) {
@@ -212,9 +216,11 @@ func TestOperationalAdmissionRowTriggersRefuseRawWrites(t *testing.T) {
 		refused(t, "immutable operational admission identity", "UPDATE "+admission+" SET installation=randomblob(32), updated_at_unix_ns=updated_at_unix_ns+1")
 		refused(t, "immutable operational admission identity", "UPDATE "+admission+" SET epoch=epoch+1, updated_at_unix_ns=updated_at_unix_ns+1")
 		refused(t, "operational admission time regression", "UPDATE "+admission+" SET state=2, updated_at_unix_ns=updated_at_unix_ns-1")
+		refused(t, "operational admission trust below floor", "UPDATE "+admission+" SET generation=generation+1, admission_digest=randomblob(32), trust_sequence=trust_sequence-1, updated_at_unix_ns=updated_at_unix_ns+1")
+		refused(t, "operational admission trust below floor", "UPDATE "+admission+" SET generation=generation+1, admission_digest=randomblob(32), trust_digest=randomblob(32), updated_at_unix_ns=updated_at_unix_ns+1")
 		refused(t, "operational admission deletion is forbidden", "DELETE FROM "+admission)
-		refused(t, "invalid operational admission commission", "INSERT INTO "+admission+" VALUES (1, randomblob(32), 1, 1, randomblob(32), 1, 1)")
-		refused(t, "invalid operational admission commission", "INSERT INTO "+admission+" VALUES (2, randomblob(32), 1, 1, randomblob(32), 1, 1)")
+		refused(t, "invalid operational admission commission", "INSERT INTO "+admission+" VALUES (1, randomblob(32), 1, 1, randomblob(32), 1, 1, 1, randomblob(32))")
+		refused(t, "invalid operational admission commission", "INSERT INTO "+admission+" VALUES (2, randomblob(32), 1, 1, randomblob(32), 1, 1, 1, randomblob(32))")
 		if after := operationalAdmissionRowAt(t, f); after != before {
 			t.Fatalf("a refused write changed the row: before=%+v after=%+v", before, after)
 		}

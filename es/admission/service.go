@@ -1362,7 +1362,13 @@ func newDependencyClient(cfg esconfig.DependencyConfig, dependencyName string) (
 }
 
 func (c *dependencyClient) get(ctx context.Context, endpoint string) (*http.Response, error) {
-	requestURL := c.baseURL.ResolveReference(&url.URL{Path: path.Clean(endpoint)})
+	return c.getWithQuery(ctx, endpoint, nil)
+}
+
+// getWithQuery is get with a query string. The values are encoded by
+// url.Values, so no value can add a parameter or change the path.
+func (c *dependencyClient) getWithQuery(ctx context.Context, endpoint string, query url.Values) (*http.Response, error) {
+	requestURL := c.baseURL.ResolveReference(&url.URL{Path: path.Clean(endpoint), RawQuery: query.Encode()})
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL.String(), nil)
 	if err != nil {
 		return nil, err
