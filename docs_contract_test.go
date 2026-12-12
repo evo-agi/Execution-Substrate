@@ -15348,7 +15348,7 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 	readme := compactText(mustRead(t, "README.md"))
 	runbook := compactText(mustRead(t, ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md"))
 	assertContainsAll(t, "ES and EGS boundaries", boundaries,
-		"ES asks EGS for the signed trust model when it starts and again for each admission, so every admission depends on EGS; EGS plays no part in a run after its admission.",
+		"Separate EGS-owned publication metadata remains outside the signed runtime-trust payload. ES asks EGS for the signed trust model when it starts and again for each admission, so every admission depends on EGS; EGS plays no part in a run after its admission.",
 		"- Trust model reading and verification at startup and for each admission",
 		"EGS supplies the signed TrustModel, at startup, for each admission, and again when the private path confirms it before a first effect;",
 		"The v2 trust model's signed `sequence`, EGS's `publication.update_revision`, only orders the trust answers ES accepts (`.docs/system_overview/contracts.md`, section 8); it is not a fact of any run.",
@@ -15366,6 +15366,7 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 	assertContainsAll(t, "ES admission model", admission,
 		"the EGS TrustModel answered for this admission and the ES local policy.",
 		"`trustModel *egscontract.RuntimeTrustPolicy` and `trustSequence int64`, the newest trust model the Service accepted;",
+		"| `Service.acceptTrustModel`, called by `Service.Initialize` and `Service.currentTrustModel` under the lock; `Service.Initialize` | `Service.acceptTrustModel`, `Service.installOperationalAdmission` | Admission service instance |",
 		"The v2 trust model's signed `sequence` only orders the trust answers ES accepts (`.docs/system_overview/contracts.md`, section 8); it is not a fact of any run.")
 	assertContainsNone(t, "ES admission model", admission, "startup-loaded EGS TrustModel")
 	assertContainsAll(t, "operational handoff and live trust", owner,
@@ -15426,8 +15427,7 @@ func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 		"Only ES's private reliable-submit path reads the v2 route")
 	assertContainsAll(t, "EGS configuration of the sequence", configuration,
 		"only the v2 trust model signs `publication.update_revision`.",
-		"A running ES refuses trust whose sequence is lower than the newest it has accepted",
-		"a changed `runtime_trust` under the same value, stops every admission of a running ES until EGS publishes a higher one")
+		"EGS signs it as the `sequence` of its v2 trust model (`.docs/system_overview/contracts.md`, section 8). A running ES refuses trust whose sequence is lower than the newest it has accepted, and ES's private reliable-submit path also refuses trust whose sequence is lower than the one it last admitted under. Raise it by exactly one with every change of `runtime_trust`, and never lower it: a lower value, or a changed `runtime_trust` under the same value, stops every admission of a running ES until EGS publishes a higher one, and a jump cannot be taken back.")
 	assertContainsAll(t, "EGS boundary of the v2 route", boundaries, "`GET /v2/trust-model`",
 		"when it commissions or advances its admission, where it refuses trust below its stored floor, and at each confirmation, where it compares the answer with its installed view")
 	assertContainsNone(t, "EGS boundary of the v2 route", boundaries,
@@ -15435,8 +15435,7 @@ func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 	assertContainsAll(t, "v2 trust model decision", decisions,
 		"The v2 trust model is a behavior-changing slice on the EGS seam, versioned as D1c requires",
 		"ES reads only it: at startup, for each admission and on its private reliable-submit path.",
-		"Live trust (backlog SEC-1): each ES admission asks EGS for the v2 trust model and decides under that answer, so a revocation reaches the next admission without an ES restart.",
-		"EGS is therefore a dependency of every admission. ES keeps no cache and no timer: a time-to-live of a few seconds would save one loopback request per admission and add a window in which a revoked artifact is still admitted, a clock and cache state")
+		"- Live trust (backlog SEC-1): each ES admission asks EGS for the v2 trust model and decides under that answer, so a revocation reaches the next admission without an ES restart. ES keeps the newest sequence it accepted in memory and refuses older trust while it runs; an EGS that does not answer, or an answer ES refuses, refuses the admission with 503 `trust_model_unavailable`. EGS is therefore a dependency of every admission. ES keeps no cache and no timer: a time-to-live of a few seconds would save one loopback request per admission and add a window in which a revoked artifact is still admitted, a clock and cache state (`.docs/system_overview/contracts.md`, section 8).")
 	assertContainsNone(t, "v2 trust model decision", decisions,
 		"Only ES's private reliable-submit path reads it; ordinary ES startup still reads the v1 route.")
 	assertContainsAll(t, "trust floor in the owner document", owner,
@@ -15446,7 +15445,7 @@ func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 		"Open for the startup reference: ordinary startup and each ordinary admission read the v2 route and refuse older trust while ES runs, but keep no durable floor; the change that opens the store at startup checks the floor there. The revocation runbook raises `publication.update_revision` with each change of the lists.",
 		"Ordinary unkeyed Submit reads the trust model for each admission and refuses older trust while ES runs (`.docs/system_overview/contracts.md` section 8); it keeps no durable floor.",
 		"A fresh delivery sends one more trust request, outside the confirmation: its ordinary resolution reads the trust model as every admission does, decides under that answer and never confirms the view with it.",
-		"An admission that accepts newer trust replaces the Service's own trust model, never the view, and an install it races is refused.",
+		"`Service.Initialize` cannot replace trust once a view is installed, including a fetch racing commission. An admission that accepts newer trust replaces the Service's own trust model, never the view, and an install it races is refused.",
 		"The floor refuses trust older than the floor from any source",
 		"So a higher sequence that a confirmation saw but no process advanced to is not a floor: if EGS returns to older trust that the floor still allows (the floor's own trust, or trust under a sequence between the floor and the seen one) before a restarted process advances, for example after its configuration is restored from an older copy, a restarted process admits that trust (commissions the floor's own trust, or advances to the other) and confirms it.",
 		"The revocation runbook therefore forbids restoring EGS to an older configuration or lowering `publication.update_revision`.",
