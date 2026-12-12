@@ -1,0 +1,32 @@
+# Temporary: checks a one-off helper script (not part of ES) on the macOS
+# runner, then this branch is deleted. Runs only on a push to this branch.
+name: rename script macOS check
+on:
+  push:
+    branches:
+      - claude/project-thread-oxasmr
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: versions
+        run: |
+          sw_vers
+          /bin/bash --version | head -1
+          ls -l /usr/bin/sed /usr/bin/grep
+          locale -a | grep -i '^en_US.UTF-8$'
+      - name: tests under /bin/bash
+        working-directory: .rename-script-check
+        run: python3 -I test_rename_script.py /bin/bash rename-caller-credential-vars.sh
+      - name: mutants under /bin/bash
+        working-directory: .rename-script-check
+        run: python3 -I mutants.py rename-caller-credential-vars.sh /bin/bash
+      - name: tests under the bash first on PATH
+        working-directory: .rename-script-check
+        run: |
+          command -v bash; bash --version | head -1
+          python3 -I test_rename_script.py "$(command -v bash)" rename-caller-credential-vars.sh
