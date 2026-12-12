@@ -4,8 +4,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/internal/bringup.sh
 source "${SCRIPT_DIR}/internal/bringup.sh"
-# shellcheck source=scripts/internal/operator_failures.sh
-source "${SCRIPT_DIR}/internal/operator_failures.sh"
+# shellcheck source=scripts/internal/client_failures.sh
+source "${SCRIPT_DIR}/internal/client_failures.sh"
 
 WAIT_FOR_TERMINAL="${WAIT_FOR_TERMINAL:-0}"
 TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-120}"
@@ -16,18 +16,18 @@ required_envs=(
   RUN_ID
   ES_URL
   CA_CERT
-  OPERATOR_CERT
-  OPERATOR_KEY
+  CALLER_CERT
+  CALLER_KEY
 )
 
 for name in "${required_envs[@]}"; do
-  operator_require_env_or_die "lifecycle" "${name}"
+  client_require_env_or_die "lifecycle" "${name}"
 done
 
-operator_require_readable_file_or_die "lifecycle" "CA_CERT" "${CA_CERT}"
-operator_require_readable_file_or_die "lifecycle" "OPERATOR_CERT" "${OPERATOR_CERT}"
-operator_require_readable_file_or_die "lifecycle" "OPERATOR_KEY" "${OPERATOR_KEY}"
-operator_validate_run_id_or_die "lifecycle" "${RUN_ID}"
+client_require_readable_file_or_die "lifecycle" "CA_CERT" "${CA_CERT}"
+client_require_readable_file_or_die "lifecycle" "CALLER_CERT" "${CALLER_CERT}"
+client_require_readable_file_or_die "lifecycle" "CALLER_KEY" "${CALLER_KEY}"
+client_validate_run_id_or_die "lifecycle" "${RUN_ID}"
 
 status_path="$(mktemp)"
 logs_path="$(mktemp)"
@@ -43,23 +43,23 @@ cancel_url="${ES_URL}/v1/executions/${RUN_ID}:cancel"
 
 fetch_status() {
   local status_http
-  if operator_run_request GET "${status_url}" "" "${status_path}" "$(resolve_value ES_RESOLVE)" "${OPERATOR_CERT}" "${OPERATOR_KEY}" "${status_stderr}" status_http; then
+  if client_run_request GET "${status_url}" "" "${status_path}" "$(resolve_value ES_RESOLVE)" "${CALLER_CERT}" "${CALLER_KEY}" "${status_stderr}" status_http; then
     :
   else
     curl_exit=$?
-    operator_report_transport_failure "lifecycle" "${curl_exit}" "${status_stderr}" "${status_url}"
+    client_report_transport_failure "lifecycle" "${curl_exit}" "${status_stderr}" "${status_url}"
     exit "${curl_exit}"
   fi
 
   if [[ "${status_http}" != "200" ]]; then
-    operator_report_http_failure "lifecycle" "${status_http}" "${status_path}"
+    client_report_http_failure "lifecycle" "${status_http}" "${status_path}"
     exit 22
   fi
 }
 
 print_status_json() {
-  operator_print_request_line GET "${status_url}" "" "$(resolve_value ES_RESOLVE)" "${OPERATOR_CERT}" "${OPERATOR_KEY}"
-  operator_print_payload "${status_path}"
+  client_print_request_line GET "${status_url}" "" "$(resolve_value ES_RESOLVE)" "${CALLER_CERT}" "${CALLER_KEY}"
+  client_print_payload "${status_path}"
   printf '\n'
 }
 
@@ -91,7 +91,7 @@ PY
 }
 
 print_logs() {
-  operator_print_request_line GET "${logs_url}" "" "$(resolve_value ES_RESOLVE)" "${OPERATOR_CERT}" "${OPERATOR_KEY}"
+  client_print_request_line GET "${logs_url}" "" "$(resolve_value ES_RESOLVE)" "${CALLER_CERT}" "${CALLER_KEY}"
   cat "${logs_path}"
   printf '\n\n'
 }
@@ -117,7 +117,7 @@ print(payload.get("status", ""))
 PY
 )"
     if ((SECONDS >= deadline)); then
-      operator_report_local_failure "lifecycle" "$(operator_category_execution)" "timed out waiting for execution ${RUN_ID} to become terminal within ${TIMEOUT_SECONDS}s"
+      client_report_local_failure "lifecycle" "$(client_category_execution)" "timed out waiting for execution ${RUN_ID} to become terminal within ${TIMEOUT_SECONDS}s"
       print_status_json
       exit 1
     fi
@@ -135,11 +135,11 @@ exit_code_json="$(printf '%s\n' "${parsed_status}" | sed -n '3p')"
 print_status_json
 
 logs_http=""
-if operator_run_request GET "${logs_url}" "" "${logs_path}" "$(resolve_value ES_RESOLVE)" "${OPERATOR_CERT}" "${OPERATOR_KEY}" "${logs_stderr}" logs_http; then
+if client_run_request GET "${logs_url}" "" "${logs_path}" "$(resolve_value ES_RESOLVE)" "${CALLER_CERT}" "${CALLER_KEY}" "${logs_stderr}" logs_http; then
   :
 else
   curl_exit=$?
-  operator_report_transport_failure "logs" "${curl_exit}" "${logs_stderr}" "${logs_url}"
+  client_report_transport_failure "logs" "${curl_exit}" "${logs_stderr}" "${logs_url}"
   exit "${curl_exit}"
 fi
 
@@ -148,17 +148,17 @@ if [[ "${logs_http}" == "200" ]]; then
 elif [[ "${logs_http}" == "409" && "${terminal_state}" != "true" ]]; then
   echo "logs: not ready yet (current execution status is ${current_status}); retry later or set WAIT_FOR_TERMINAL=1" >&2
 else
-  operator_report_http_failure "logs" "${logs_http}" "${logs_path}"
+  client_report_http_failure "logs" "${logs_http}" "${logs_path}"
   exit 22
 fi
 
 if [[ "${terminal_state}" == "true" ]]; then
   if [[ "${exit_code_json}" == "null" ]]; then
-    operator_report_local_failure "lifecycle" "$(operator_category_execution)" "execution ${RUN_ID} reached terminal state without an exit_code"
+    client_report_local_failure "lifecycle" "$(client_category_execution)" "execution ${RUN_ID} reached terminal state without an exit_code"
     exit 1
   fi
   if [[ "${exit_code_json}" != "0" ]]; then
-    operator_report_local_failure "lifecycle" "$(operator_category_execution)" "execution ${RUN_ID} reached terminal state with exit_code=${exit_code_json}"
+    client_report_local_failure "lifecycle" "$(client_category_execution)" "execution ${RUN_ID} reached terminal state with exit_code=${exit_code_json}"
     exit 1
   fi
   echo "lifecycle: execution completed successfully"
@@ -168,17 +168,17 @@ if [[ "${DO_CANCEL}" == "1" ]]; then
   cancel_path="$(mktemp)"
   cancel_stderr="$(mktemp)"
   cancel_http=""
-  if operator_run_request POST "${cancel_url}" "" "${cancel_path}" "$(resolve_value ES_RESOLVE)" "${OPERATOR_CERT}" "${OPERATOR_KEY}" "${cancel_stderr}" cancel_http; then
+  if client_run_request POST "${cancel_url}" "" "${cancel_path}" "$(resolve_value ES_RESOLVE)" "${CALLER_CERT}" "${CALLER_KEY}" "${cancel_stderr}" cancel_http; then
     :
   else
     curl_exit=$?
-    operator_report_transport_failure "cancel" "${curl_exit}" "${cancel_stderr}" "${cancel_url}"
+    client_report_transport_failure "cancel" "${curl_exit}" "${cancel_stderr}" "${cancel_url}"
     exit "${curl_exit}"
   fi
   if [[ "${cancel_http}" != "200" ]]; then
-    operator_report_http_failure "cancel" "${cancel_http}" "${cancel_path}"
+    client_report_http_failure "cancel" "${cancel_http}" "${cancel_path}"
     exit 22
   fi
-  operator_print_request_line POST "${cancel_url}" "" "$(resolve_value ES_RESOLVE)" "${OPERATOR_CERT}" "${OPERATOR_KEY}"
-  operator_print_payload "${cancel_path}"
+  client_print_request_line POST "${cancel_url}" "" "$(resolve_value ES_RESOLVE)" "${CALLER_CERT}" "${CALLER_KEY}"
+  client_print_payload "${cancel_path}"
 fi
