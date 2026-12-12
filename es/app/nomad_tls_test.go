@@ -334,27 +334,40 @@ func TestNomadHarnessReadsShareConnections(t *testing.T) {
 }
 
 // TestNomadHarnessBuildsNoOtherConnectionPool keeps every connection pool to
-// a test Nomad the one TestNomadHarnessReadsShareConnections measures. In the
-// es/app test files, in function bodies and package-level declarations alike:
-//   - a selector named transport (nomadTLSMaterial's method, called or not,
-//     and nomadHarness's pool field) appears only in nomadHarness's
-//     sharedTransport, which builds the harness's one pool, and in the
-//     function newMountedSourceRegistrationProxy, which builds one
-//     long-lived pool per proxy;
-//   - nomadTLSMaterial's clientTLSConfig (no arguments, or not called; the
-//     TLS fixture's clientTLSConfig always takes three) appears only in
-//     nomadTLSMaterial's transport;
-//   - no nomadHarness method's body names the http.Transport type (in a
-//     composite literal, new, a var or a conversion, under every name the
-//     file imports net/http as), and no package-level type is http.Transport,
-//     or nomadHarness or a pointer to it, under another name.
+// a test Nomad the one TestNomadHarnessReadsShareConnections measures. It
+// reads the syntax of the es/app test files, function bodies and
+// package-level declarations alike, and refuses exactly these spellings:
 //
-// A function is matched by its receiver's type and its name together, so a
-// free function, or another type's method, with an allowed name is refused.
-// Parentheses around a type or a receiver are looked through.
-// It is a syntax check and does not follow types: a pool built from the CA
-// file's bytes outside a harness method, through a type that embeds
-// http.Transport, or cloned from another transport, is not caught.
+//  1. A selector named transport (nomadTLSMaterial's method called, as a
+//     method value or as a method expression, and nomadHarness's pool
+//     field) outside nomadHarness's sharedTransport, which builds the
+//     harness's one pool, and the free function
+//     newMountedSourceRegistrationProxy, which builds one long-lived pool
+//     per proxy.
+//  2. A selector named clientTLSConfig outside nomadTLSMaterial's transport,
+//     unless it is called with exactly three arguments, as the TLS
+//     fixture's clientTLSConfig always is. So the material's method called
+//     with no arguments, as a method value, or as a method expression
+//     (nomadTLSMaterial.clientTLSConfig(m), (*nomadTLSMaterial).
+//     clientTLSConfig(&m), or through an interface type) is refused.
+//  3. In a nomadHarness method's body, a selector Transport on any name the
+//     file imports net/http as, in parentheses or not: a composite literal,
+//     new, a var, a conversion.
+//  4. A package-level type declared as http.Transport, or as nomadHarness or
+//     *nomadHarness, alias or defined type, in parentheses or not.
+//  5. net/http imported as . or _.
+//
+// A method is named by its receiver's base type and its name: the receiver
+// T or *T, in parentheses or not, with or without type arguments (T[P],
+// T[P, Q]). A method whose receiver it cannot name is never the free
+// function. A free function is named by its name alone.
+//
+// It does not follow types, so it does not catch: a pool built outside a
+// nomadHarness method from the material's CA file, or from another pool's
+// TLS config; a pool cloned from another one; a type that embeds
+// http.Transport; a second nomadHarness for the same Nomad (its
+// sharedTransport builds another pool); or newMountedSourceRegistrationProxy
+// called once per request.
 func TestNomadHarnessBuildsNoOtherConnectionPool(t *testing.T) {
 	dir := filepath.Join(repoRootFromTestFile(t), "es", "app")
 	files, err := filepath.Glob(filepath.Join(dir, "*_test.go"))
@@ -403,11 +416,18 @@ func TestNomadHarnessBuildsNoOtherConnectionPool(t *testing.T) {
 			return ok && httpNames[pkg.Name]
 		}
 		// baseTypeName is the name of the type expr denotes, through
-		// parentheses and one pointer ("" if it is not a plain name).
+		// parentheses, one pointer and type arguments ("" if it is not a
+		// plain name).
 		baseTypeName := func(expr ast.Expr) string {
 			expr = ast.Unparen(expr)
 			if star, ok := expr.(*ast.StarExpr); ok {
 				expr = ast.Unparen(star.X)
+			}
+			switch generic := expr.(type) {
+			case *ast.IndexExpr:
+				expr = ast.Unparen(generic.X)
+			case *ast.IndexListExpr:
+				expr = ast.Unparen(generic.X)
 			}
 			if ident, ok := expr.(*ast.Ident); ok {
 				return ident.Name
@@ -425,6 +445,9 @@ func TestNomadHarnessBuildsNoOtherConnectionPool(t *testing.T) {
 				}
 				body, where.name, label = fn.Body, fn.Name.Name, fn.Name.Name
 				if fn.Recv != nil && len(fn.Recv.List) == 1 {
+					// A method is never the free function, even when its
+					// receiver cannot be named.
+					where.receiver = "(unnamed receiver)"
 					if name := baseTypeName(fn.Recv.List[0].Type); name != "" {
 						where.receiver = name
 						label = name + "." + fn.Name.Name
@@ -448,12 +471,14 @@ func TestNomadHarnessBuildsNoOtherConnectionPool(t *testing.T) {
 				}
 			}
 			harnessMethod := where.receiver == "nomadHarness"
-			// The TLS fixture's clientTLSConfig is called with arguments.
-			calledWithArguments := map[*ast.SelectorExpr]bool{}
+			// The TLS fixture's clientTLSConfig is called with its three
+			// arguments. Any other call is the material's: a method
+			// expression passes the receiver as its one argument.
+			calledAsFixture := map[*ast.SelectorExpr]bool{}
 			ast.Inspect(body, func(node ast.Node) bool {
-				if call, ok := node.(*ast.CallExpr); ok && len(call.Args) > 0 {
+				if call, ok := node.(*ast.CallExpr); ok && len(call.Args) == 3 {
 					if selector, ok := call.Fun.(*ast.SelectorExpr); ok {
-						calledWithArguments[selector] = true
+						calledAsFixture[selector] = true
 					}
 				}
 				return true
@@ -464,7 +489,7 @@ func TestNomadHarnessBuildsNoOtherConnectionPool(t *testing.T) {
 					return true
 				}
 				name := selector.Sel.Name
-				if name == "clientTLSConfig" && calledWithArguments[selector] {
+				if name == "clientTLSConfig" && calledAsFixture[selector] {
 					return true
 				}
 				if functions, ok := allowed[name]; ok && !slices.Contains(functions, where) {
