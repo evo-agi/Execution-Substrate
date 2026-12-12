@@ -5,7 +5,9 @@ set +x
 DEFAULT_PROFILE_DIR=".out/remote-alpha-m75q"
 DEFAULT_OUTPUT_ROOT=".out/remote-alpha-m75q/support-bundles"
 DEFAULT_SSH_ALIAS="host_to_remote_linux_m75q"
-IM_REPO="/Users/ds/Repositories/Infrastructure Manager"
+# The Infrastructure Manager checkout on the operator's Mac, as printed in the
+# Mac-side commands. $HOME stays literal here: the Mac's shell expands it.
+IM_REPO='$HOME/Repositories/Infrastructure Manager'
 SCRIPT_DIR=""
 REMOTE_ALPHA_VAULT_RESET_HELPER=""
 REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_PUBLIC_HELPER=""

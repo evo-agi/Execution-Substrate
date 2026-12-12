@@ -7192,7 +7192,19 @@ Required behavior for this helper:
   command-line argument
 - verify the post-unseal state reports `sealed=false`
 - optionally run the repo-supported workload-auth checker after unseal when
-  the operator requests `--post-unseal-check`
+  the operator requests `--post-unseal-check`. The checker is the one named by
+  `--workload-auth-checker`, else `scripts/remote_alpha_vault_workload_auth_check.sh`
+  in the checkout that holds the helper; it is never searched for. The helper
+  resolves that path once per run, before changing anything, to an absolute
+  path with no `..`, `.` or symbolic link, and hands `sudo` exactly that
+  path, so a link that moves during the reset does not change what runs. It
+  runs it with `sudo` only when nobody but root and the operator can change
+  the scripts folder that holds it (every folder from `/` down belongs to
+  root or the operator and is writable by neither its group nor others unless
+  it has the sticky bit; everything in it belongs to root or the operator, is
+  a folder or a regular file, and is writable by neither its group nor
+  others; no symbolic link), and it checks that before changing anything and
+  again right before running it
 - print the Mac-side Infrastructure Manager live-refresh command after
   completion
 
@@ -7218,7 +7230,7 @@ Manager evidence from the Mac side before treating runtime-identity readiness
 as current:
 
 ```bash
-cd "/Users/ds/Repositories/Infrastructure Manager"
+cd "$HOME/Repositories/Infrastructure Manager"
 PYTHONPATH=src python3 -m infra_manager.cli remote-alpha-live-refresh \
   --profile-dir ".out/remote-alpha-m75q" \
   --ssh-alias host_to_remote_linux_m75q
@@ -7903,7 +7915,8 @@ Rules (`execution-substrate.remote-alpha.host-firewall.v1`, golden file
   nomad`): only `VAULT_ADDRESS:VAULT_PORT` (default `172.17.0.1:8200`)
 - from the LAN: needed ICMP and ICMPv6, DHCP replies, SSH from
   `SSH_SOURCES` on `SSH_PORT`, and `SERVICE_PORTS` (default `8444 8445`, AGS
-  and ES) from `SERVICE_CALLERS`; everything else is counted, rate-limited
+  and ES) from `SERVICE_CALLERS` (neither source list has a default: the
+  host's settings file names both); everything else is counted, rate-limited
   logged and dropped. IPv6 is filtered the same way, so the box's public and
   unique-local IPv6 addresses take only what an IPv6 source entry allows
 - forward: containers reach the listed resolvers on port 53 and the
@@ -7928,7 +7941,7 @@ Rules (`execution-substrate.remote-alpha.host-firewall.v1`, golden file
   docker0` for the default bridge), and the box's own connection to the
   bridge address leaves through `lo`; the kernel then picks the first
   interface's global address, which on the box is the LAN address. Without
-  the chain Vault sees the box as `192.168.1.156`, and the workload role's
+  the chain Vault sees the box as its LAN address, and the workload role's
   `token_bound_cidrs` (`172.17.0.0/16`, P0q-R1) refuses the box's own
   workload-auth check with a plain 403. The identity snat binds the
   connection first, so Docker's rule is not consulted for it; an `accept`
@@ -7948,8 +7961,14 @@ Settings:
   run as root) a file not owned by root or writable by group or others
 - a non-empty environment variable `REMOTE_ALPHA_HOST_FIREWALL_<NAME>` wins
   over the file; the file wins over the built-in defaults
-- `SERVICE_CALLERS` has no default. Adding a device that may call ES and AGS
-  is one address added there, then `--plan`, `--apply` and `--confirm`
+- `SSH_SOURCES` and `SERVICE_CALLERS` have no default: every LAN has its own
+  range, so the host's settings file names both, and with either unset
+  `--plan` and `--apply` refuse before any change. Adding a device that may
+  call ES and AGS is one address added to `SERVICE_CALLERS`, then `--plan`,
+  `--apply` and `--confirm`
+- `PROBE_LAN_ADDRESS` defaults to `auto`: `--probe` aims at the source address
+  of the box's default IPv4 route (on Wi-Fi or cable alike) and refuses
+  before starting a container when there is no default route
 - `SSH_PASSWORD_SOURCES` (default empty: keys only) must lie inside
   `SSH_SOURCES`
 - `CONTAINER_DNS_SERVERS=auto` picks the resolvers the way Docker does for
@@ -8014,9 +8033,11 @@ Modes:
   and the counters. Exit 0 only when both tables are loaded, the installed
   ruleset is not empty and is unchanged, and both host checks pass
 - `--probe`: two short-lived containers from `PROBE_IMAGE` (never pulled);
-  Vault, DNS and the internet must work, and the box's LAN services, the LAN
-  gateway and the other container must not; Vault must see the box's own
-  connections from `VAULT_ADDRESS`; the drop counters must move
+  Vault, DNS and the internet must work, and the box's LAN services (at
+  `PROBE_LAN_ADDRESS`, default `auto`: the source address of the default
+  IPv4 route, so Wi-Fi or cable alike), the LAN gateway and the other
+  container must not; Vault must see the box's own connections from
+  `VAULT_ADDRESS`; the drop counters must move
 - `--rollback`: removes both tables, the unit, the installed files, the
   records of an earlier `--apply` under `/var/lib/es-host-firewall` and the
   drop-in (only when it carries the script's marker) and reloads sshd; the
