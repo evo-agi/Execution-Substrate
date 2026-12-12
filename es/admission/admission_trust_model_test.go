@@ -379,6 +379,7 @@ func TestAcceptTrustModelRefusesListsItCannotEncode(t *testing.T) {
 	}{
 		"the lists it holds": {held: duplicated, served: valid},
 		"the lists served":   {held: valid, served: duplicated},
+		"both":               {held: duplicated, served: duplicated},
 	} {
 		t.Run(name, func(t *testing.T) {
 			held := snapshotRuntimeTrustModel(c.held)
