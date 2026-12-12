@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -134,6 +135,77 @@ func TestARSRegistrationRequestIsBoundedByMaxBlobBytes(t *testing.T) {
 		}
 		if declared && counted.read != 0 {
 			t.Fatalf("ARS read %d bytes of a registration it refused by its declared length", counted.read)
+		}
+	}
+}
+
+// repeated is an endless run of one byte, made as it is read.
+type repeated byte
+
+func (b repeated) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = byte(b)
+	}
+	return len(p), nil
+}
+
+// ARS checks the caller before it reads any of a blob upload or a
+// registration request: a refused caller's body one byte over
+// contract.MaxBlobBytes, declared or chunked, gets the caller's 401 or 403,
+// with no byte of it read and nothing reaching the store or the index, not
+// the 413 that would tell it the limit. A reader ARS serves is refused too:
+// only AGS's writer identity uploads or registers.
+func TestARSRefusesTheCallerBeforeItReadsTheBody(t *testing.T) {
+	calls := &counter{}
+	var written []int
+	handler := api.NewServer(recordingStore{countingStore{calls}, &written}, countingIndex{calls}, []string{"operator/local"}, testBootstrapIssuer, func() bool { return true }).Handler()
+	document := `{"discovery_digest":"` + testDigest + `"}`
+	routes := []struct {
+		method, target string
+		body           func() io.Reader
+	}{
+		{http.MethodPut, "/v1/blobs/" + testDigest, func() io.Reader { return io.LimitReader(repeated('x'), contract.MaxBlobBytes+1) }},
+		{http.MethodPost, "/v1/artifacts:register", func() io.Reader {
+			return io.MultiReader(strings.NewReader(document), io.LimitReader(repeated(' '), contract.MaxBlobBytes+1-int64(len(document))))
+		}},
+	}
+	state := func(issuer, path string) *tls.ConnectionState {
+		return callerauthtest.State(callerauthtest.Certificate(t, issuer, callerauthtest.SPIFFEID(path)))
+	}
+	callers := []struct {
+		name       string
+		state      *tls.ConnectionState
+		wantStatus int
+		wantBody   string
+	}{
+		{"no_identity", nil, http.StatusUnauthorized, callerauthtest.UnauthenticatedBody},
+		{"bootstrap_issuer", state(testBootstrapIssuer, "service/artifact-governance"), http.StatusForbidden, callerauthtest.BootstrapIssuerBody},
+		{"allowed_reader", state(callerauthtest.RuntimeIssuer, "operator/local"), http.StatusForbidden, "Caller not authorized for this operation"},
+		{"not_allowed", state(callerauthtest.RuntimeIssuer, "operator/other"), http.StatusForbidden, "Caller not authorized for this operation"},
+	}
+	for _, route := range routes {
+		for _, caller := range callers {
+			for _, declared := range []bool{true, false} {
+				counted := &countedBody{reader: route.body()}
+				request := httptest.NewRequest(route.method, route.target, nil)
+				request.Body = counted
+				request.ContentLength = -1
+				if declared {
+					request.ContentLength = contract.MaxBlobBytes + 1
+				}
+				request.TLS = caller.state
+				response := httptest.NewRecorder()
+				handler.ServeHTTP(response, request)
+				if response.Code != caller.wantStatus || response.Body.String() != caller.wantBody {
+					t.Fatalf("%s %s, %s, declared %v: a body over MaxBlobBytes answered %d %q, want %d %q", route.method, route.target, caller.name, declared, response.Code, response.Body.String(), caller.wantStatus, caller.wantBody)
+				}
+				if counted.read != 0 {
+					t.Fatalf("%s %s, %s, declared %v: ARS read %d bytes of a refused caller's body", route.method, route.target, caller.name, declared, counted.read)
+				}
+				if len(written) != 0 || calls.count() != 0 {
+					t.Fatalf("%s %s, %s, declared %v: a refused caller's body reached the store or the index (wrote %v, %d other calls)", route.method, route.target, caller.name, declared, written, calls.count())
+				}
+			}
 		}
 	}
 }

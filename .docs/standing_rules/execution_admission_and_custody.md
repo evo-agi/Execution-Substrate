@@ -762,8 +762,10 @@ run ID.
 Submit registration, projected-allocation list, and allocation-detail JSON use
 the existing 256 KiB transport boundary and one compatible JSON document;
 unknown provider fields remain accepted. `fetchJob` remains explicitly
-unbounded but one-document because current admitted caller-environment
-aggregates are unbounded and Nomad job summaries echo `Task.Env`. Successful
+unbounded but one-document because Nomad job summaries echo `Task.Env` and the
+rest of the job, and no rule bounds that echo: caller-environment aggregates
+are bounded by the 256 KiB `:prepare` and `:submit` request body, but the echo
+also carries ES's own job fields and environment entries. Successful
 authenticated public Logs remain unbounded opaque workload-output bytes and are
 not structured provider JSON. B2 therefore selects neither a universal
 provider-response limit nor a public Logs byte/oversize policy.

@@ -8,10 +8,11 @@ import (
 )
 
 // TestRequestSizeLimitsDocsContract pins what the AGS publication and ARS
-// storage contracts, the execution lifecycle contracts, the admission and
-// custody standing rules and the Bring-Up runbook say about the largest request AGS, ARS and ES read and the largest
-// blob ARS stores and AGS uploads, and ties each number they give to the
-// constant it comes from.
+// storage contracts, the execution lifecycle docs, the admission and custody
+// standing rules and the Bring-Up runbook say about the largest request AGS,
+// ARS and ES accept and how much of a longer one they read, and about the
+// largest blob ARS stores and AGS uploads, and ties each number they give to
+// the constant it comes from.
 func TestRequestSizeLimitsDocsContract(t *testing.T) {
 	const (
 		maxBlobBytes       = 32 << 20
@@ -34,17 +35,27 @@ func TestRequestSizeLimitsDocsContract(t *testing.T) {
 	blob := groupedDigits(maxBlobBytes)
 	publishRequest := groupedDigits(maxPublishRequestBytes)
 	runRequest := groupedDigits(maxRunRequestBytes)
+	// What net/http may read and discard of a refused body that declares no
+	// length, as TestARefusedBodyGetsItsAnswerAndTheServerReadsABoundedPartOfIt
+	// bounds it over a real connection.
+	assertContainsAll(t, "internal/httpx/body_limit_test.go discarded bytes", compactText(mustRead(t, "internal/httpx/body_limit_test.go")),
+		"afterHandler = 2*(256<<10) + 1",
+	)
+	discarded := groupedDigits(2*(256<<10) + 1)
+	goDiscards := "Of a refused body that declares no length, Go's HTTP server may then read and discard up to " + discarded + " more bytes (2 × 256 KiB + 1); it reads no more than that, and closes the connection if the body is longer."
 
 	agsSection := compactText(systemOverviewContractSection(t, "## 5. AGS Publication Contract", "## 6. ARS Storage And Discoverability Contract"))
 	assertContainsAll(t, "contracts.md section 5 AGS request and blob limits", agsSection,
-		"AGS reads at most "+publishRequest+" bytes of a publish request (`ags/publish.MaxRequestBytes`): room for a payload of 32 MiB in base64 and 32 MiB more for the rest of the request.",
-		"It refuses a longer request with `413` and code `request_too_large` before it decodes it: before it reads any of it when the request declares a longer `Content-Length`, and otherwise as soon as the body passes the limit.",
+		"AGS accepts a publish request of at most "+publishRequest+" bytes (`ags/publish.MaxRequestBytes`): room for a payload of 32 MiB in base64 and 32 MiB more for the rest of the request.",
+		"It refuses a longer request with `413` and code `request_too_large` before it decodes it, having read none of the body when the request declares a longer `Content-Length`, and otherwise at most one byte past the limit.",
+		goDiscards,
 		"AGS uploads no blob longer than "+blob+" bytes (32 MiB, `ars/contract.MaxBlobBytes`), the most ARS stores as one blob (section 6).",
 		"A publish whose payload, or any blob AGS builds from the request's metadata (evidence, manifest, discovery record, descriptor), is longer is refused with `413 request_too_large` before AGS uploads any of its blobs, so it leaves nothing in ARS.",
 	)
 	arsSection := compactText(systemOverviewContractSection(t, "## 6. ARS Storage And Discoverability Contract", "## 7. ES Admission And Execution Contract"))
 	assertContainsAll(t, "contracts.md section 6 ARS request limit", arsSection,
-		"ARS reads at most "+blob+" bytes (32 MiB, `ars/contract.MaxBlobBytes`) of any request body, a blob upload or a registration request, and refuses a longer one with `413` before it stores or registers anything (`error` `blob too large` for an upload, `registration request too large` for a registration): before it reads any of it when the request declares a longer `Content-Length`, and otherwise as soon as the body passes the limit.",
+		"ARS accepts a request body of at most "+blob+" bytes (32 MiB, `ars/contract.MaxBlobBytes`), a blob upload or a registration request, and refuses a longer one with `413` before it stores or registers anything (`error` `blob too large` for an upload, `registration request too large` for a registration), having read none of the body when the request declares a longer `Content-Length`, and otherwise at most one byte past the limit.",
+		"Go's HTTP server may then read and discard more of a refused body that declares no length, up to the bound section 5 gives for AGS.",
 		"32 MiB is the largest primary payload ES runs (`.docs/execution_lifecycle/contracts.md`, \"Tranche A resource and filesystem custody contract\"), so ARS stores no blob that ES could not run as a payload.",
 		"AGS, ARS and ES each hold a whole blob in memory, so a larger limit needs them to stream blobs first.",
 		"ARS serves a blob it stored before this limit whatever its size.",
@@ -53,7 +64,8 @@ func TestRequestSizeLimitsDocsContract(t *testing.T) {
 	lifecycle := mustRead(t, ".docs/execution_lifecycle/contracts.md")
 	prepare := compactText(docSection(t, lifecycle, "## 5. Prepare contract", "## 5A. ARS blob byte verification contract"))
 	assertContainsAll(t, "lifecycle contracts section 5 run request limit", prepare,
-		"ES reads at most "+runRequest+" bytes (256 KiB, `es/admission.MaxRunRequestBytes`) of a `:prepare` or `:submit` request body, the bound it gives each JSON answer from ARS and EGS, and refuses a longer one with `413 request_too_large` before it decodes it: before it reads any of it when the request declares a longer `Content-Length`, and otherwise as soon as the body passes the limit.",
+		"ES accepts a `:prepare` or `:submit` request body of at most "+runRequest+" bytes (256 KiB, `es/admission.MaxRunRequestBytes`), the bound it gives each JSON answer from ARS and EGS, and refuses a longer one with `413 request_too_large` before it decodes it, having read none of the body when the request declares a longer `Content-Length`, and otherwise at most one byte past the limit.",
+		goDiscards,
 		"Large inputs go in the artifact payload or a mount, not in `argv`, `env` or `annotations`.",
 		"| Request body longer than 256 KiB | `413` | `request_too_large` |",
 	)
@@ -63,6 +75,10 @@ func TestRequestSizeLimitsDocsContract(t *testing.T) {
 		"| primary Submit payload | 32 MiB, the most ARS stores as one blob | response bytes before resolved material ownership |",
 		"Per-submission byte limits: 256 KiB for the request body, each dependency JSON body and admission policy payload; 32 MiB for primary Submit payload;",
 		"| Request body longer than 256 KiB | `413` | `request_too_large` |",
+	)
+	status := compactText(docSection(t, lifecycle, "## 7. Status contract", "## 8. Logs contract"))
+	assertContainsAll(t, "lifecycle contracts section 7 job lookup", status,
+		"Job lookup remains explicitly unbounded but exactly one compatible JSON document. The caller environment comes from a `:prepare` or `:submit` request body of at most 256 KiB, but Nomad's job summary echoes `Task.Env` and the rest of the job, including ES's own job fields and environment entries, and no rule bounds that echo. A universal job-summary cap requires a separate decision on that bound.",
 	)
 	matrix := compactText(docSection(t, lifecycle, "## 13. Failure and status-code matrix", "## 14. Runtime identity and lifecycle edge"))
 	assertContainsAll(t, "lifecycle contracts section 13 run request limit", matrix,
@@ -74,13 +90,38 @@ func TestRequestSizeLimitsDocsContract(t *testing.T) {
 		"**Bounded material and custody rules:** `:prepare` and `:submit` request bodies, dependency JSON and admission-policy payloads are each limited to 256 KiB; primary Submit payload to 32 MiB, the most ARS stores as one blob;",
 		"ES bounds each `:prepare` and `:submit` request body to the same 256 KiB before strict decoding and refuses a longer one with `413 request_too_large`.",
 		"the primary Submit payload is bounded to 32 MiB, the most ARS stores as one blob.",
+		"`fetchJob` remains explicitly unbounded but one-document because Nomad job summaries echo `Task.Env` and the rest of the job, and no rule bounds that echo: caller-environment aggregates are bounded by the 256 KiB `:prepare` and `:submit` request body, but the echo also carries ES's own job fields and environment entries.",
 	)
+	assertContainsAll(t, "lifecycle implementation job-summary reads", compactText(mustRead(t, ".docs/execution_lifecycle/implementation.md")),
+		"Job-summary reads remain explicitly unbounded but one-document because Nomad echoes `Task.Env` and the rest of the job, and no rule bounds that echo: caller-environment aggregates are bounded by the 256 KiB `:prepare` and `:submit` request body, but the echo also carries ES's own job fields and environment entries.",
+	)
+	assertContainsAll(t, "submit recovery job summaries", compactText(mustRead(t, ".docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md")),
+		"job summaries remain explicitly unbounded but one-document because no rule bounds Nomad's echo of the job, which carries ES's own job fields and environment entries besides caller-environment aggregates (those are bounded by the 256 KiB `:prepare` and `:submit` request body);",
+	)
+	assertContainsAll(t, "admission model fetchJob", compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")),
+		"`fetchJob` remains explicitly unbounded but one-document because no rule bounds Nomad's echo of the job, which carries ES's own job fields and environment entries besides caller-environment aggregates (those are bounded by the 256 KiB `:prepare` and `:submit` request body);",
+	)
+	// No doc gives the caller environment as unbounded any more.
+	for _, path := range []string{
+		".docs/standing_rules/execution_admission_and_custody.md",
+		".docs/execution_lifecycle/contracts.md",
+		".docs/execution_lifecycle/implementation.md",
+		".docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md",
+		".docs/execution_lifecycle/es_execution_admission_model.md",
+	} {
+		assertContainsNone(t, path+" caller environment unbounded", compactText(mustRead(t, path)),
+			"caller-environment aggregates are unbounded",
+			"caller-environment aggregates are currently unbounded",
+			"caller-environment aggregates remain unbounded",
+			"caller-environment count/value/aggregate budget decision",
+		)
+	}
 
 	runbook := compactText(mustRead(t, ".runbooks/system/Governed Execution ES System Bring-Up.md"))
 	assertContainsAll(t, "Bring-Up runbook request size limits", runbook,
-		"or AGS or ES refused a request as too long with `413 request_too_large`: an artifact payload over 32 MiB, the most the artifact registry stores as one blob, or a `:prepare` or `:submit` request over 256 KiB. |",
-		"For `request_too_large`, publish a smaller payload, or pass large run inputs in the artifact payload or a mount, not in `argv`, `env` or `annotations`. |",
-		"the input row says what `413 request_too_large` means: AGS refuses an artifact payload over 32 MiB, the most the artifact registry stores as one blob, and ES refuses a `:prepare` or `:submit` request over 256 KiB, before either decodes it. No step's commands changed (PR #126).",
+		"or AGS or ES refused a request as too long with `413 request_too_large`: from AGS, an artifact payload over 32 MiB (the most the artifact registry stores as one blob), a publish request over "+publishRequest+" bytes, or an artifact type, output ID, runtime interface and policy decisions long enough to make a blob AGS builds from them (evidence, manifest, discovery record, descriptor) over 32 MiB; from ES, a `:prepare` or `:submit` request over 256 KiB. |",
+		"For `request_too_large`, do what its message says: publish a smaller payload, publish with a shorter artifact type, output ID, runtime interface and policy decisions, or pass large run inputs in the artifact payload or a mount, not in `argv`, `env` or `annotations`. |",
+		"the input row says what `413 request_too_large` means: AGS refuses an artifact payload over 32 MiB, the most the artifact registry stores as one blob, a publish request over "+publishRequest+" bytes, or metadata that would make a blob it builds over 32 MiB, and ES refuses a `:prepare` or `:submit` request over 256 KiB, before either decodes it. No step's commands changed (PR #126).",
 	)
 }
 

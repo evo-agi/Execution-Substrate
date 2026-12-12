@@ -509,7 +509,7 @@ object or scheduler handoff.
 
 **Current contract invariants**
 
-- ES reads at most 262,144 bytes (256 KiB, `es/admission.MaxRunRequestBytes`) of a `:prepare` or `:submit` request body, the bound it gives each JSON answer from ARS and EGS, and refuses a longer one with `413 request_too_large` before it decodes it: before it reads any of it when the request declares a longer `Content-Length`, and otherwise as soon as the body passes the limit. Large inputs go in the artifact payload or a mount, not in `argv`, `env` or `annotations`.
+- ES accepts a `:prepare` or `:submit` request body of at most 262,144 bytes (256 KiB, `es/admission.MaxRunRequestBytes`), the bound it gives each JSON answer from ARS and EGS, and refuses a longer one with `413 request_too_large` before it decodes it, having read none of the body when the request declares a longer `Content-Length`, and otherwise at most one byte past the limit. Of a refused body that declares no length, Go's HTTP server may then read and discard up to 524,289 more bytes (2 × 256 KiB + 1); it reads no more than that, and closes the connection if the body is longer. Large inputs go in the artifact payload or a mount, not in `argv`, `env` or `annotations`.
 - `invocation.artifact_digest` must be a labeled SHA-256 digest.
 - `invocation.derivation_spec_digest` must be a labeled SHA-256 digest.
 - `invocation.output_id` is required.
@@ -1775,10 +1775,11 @@ Current shape:
   one-document compatible JSON boundary. Unknown provider fields remain
   accepted; non-success bodies are not read for diagnostics.
 - Job lookup remains explicitly unbounded but exactly one compatible JSON
-  document. This preserves currently valid submissions whose allowed caller
-  environment makes Nomad's echoed `Task.Env` exceed 256 KiB. A universal job-
-  summary cap requires a separate caller-environment count/value/aggregate
-  budget decision.
+  document. The caller environment comes from a `:prepare` or `:submit`
+  request body of at most 256 KiB, but Nomad's job summary echoes `Task.Env`
+  and the rest of the job, including ES's own job fields and environment
+  entries, and no rule bounds that echo. A universal job-summary cap requires
+  a separate decision on that bound.
 - The contract is built around current Nomad projection rather than a richer ES-owned execution model.
 - The public response no longer carries scheduler job/allocation identifiers or task-state detail.
 - The projection revision is the only current status lifecycle read-coordination fact; it does not imply an ES-owned lifecycle-state store.

@@ -1,15 +1,19 @@
 package httpx
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // countingBody counts what a handler reads of a request body.
@@ -154,36 +158,133 @@ func TestBodyTooLargeIsOnlyTheLimitsRefusal(t *testing.T) {
 	}
 }
 
-// readCountingListener counts the bytes the server reads from its
-// connections.
-type readCountingListener struct {
+// countingListener hands each connection it accepts to the test, which
+// counts the bytes the server reads from it and sees when the server closes
+// it.
+type countingListener struct {
 	net.Listener
-	read *atomic.Int64
+	accepted chan *countingConn
 }
 
-func (l readCountingListener) Accept() (net.Conn, error) {
+func (l countingListener) Accept() (net.Conn, error) {
 	conn, err := l.Listener.Accept()
 	if err != nil {
 		return nil, err
 	}
-	return readCountingConn{Conn: conn, read: l.read}, nil
+	counted := &countingConn{Conn: conn, closed: make(chan struct{})}
+	select {
+	case l.accepted <- counted:
+	default:
+	}
+	return counted, nil
 }
 
-type readCountingConn struct {
+type countingConn struct {
 	net.Conn
-	read *atomic.Int64
+	read   atomic.Int64
+	once   sync.Once
+	closed chan struct{}
 }
 
-func (c readCountingConn) Read(p []byte) (int, error) {
+func (c *countingConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	c.read.Add(int64(n))
 	return n, err
+}
+
+func (c *countingConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// CloseWrite lets net/http half-close the connection before it closes it, as
+// it does on the services' own connections.
+func (c *countingConn) CloseWrite() error {
+	if half, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return half.CloseWrite()
+	}
+	return nil
 }
 
 // wrappedWriter wraps the server's ResponseWriter as the services' request
 // logging does, which hides it from http.MaxBytesReader.
 type wrappedWriter struct {
 	http.ResponseWriter
+}
+
+// sendUntilRefused sends a PUT with a body of size bytes on a new
+// connection to addr, declaring its length or chunked, and keeps sending
+// until the body ends or the server stops taking it. It returns the answer's
+// status and the server's side of the connection, once the server has read
+// all it will: when closes is true, after the server closed the connection
+// on its own while the client was still sending; otherwise after the client
+// closed it.
+func sendUntilRefused(t *testing.T, addr string, accepted chan *countingConn, size int, chunked, closes bool) (int, *countingConn) {
+	t.Helper()
+	for len(accepted) > 0 {
+		<-accepted
+	}
+	client, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	var server *countingConn
+	select {
+	case server = <-accepted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the server did not accept the connection")
+	}
+
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		head := fmt.Sprintf("PUT / HTTP/1.1\r\nHost: test\r\nContent-Length: %d\r\n\r\n", size)
+		if chunked {
+			head = "PUT / HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n"
+		}
+		if _, err := io.WriteString(client, head); err != nil {
+			return
+		}
+		piece := make([]byte, 32<<10)
+		for left := size; left > 0; left -= len(piece) {
+			if left < len(piece) {
+				piece = piece[:left]
+			}
+			out := piece
+			if chunked {
+				out = append([]byte(fmt.Sprintf("%x\r\n", len(piece))), append(piece, "\r\n"...)...)
+			}
+			if _, err := client.Write(out); err != nil {
+				return
+			}
+		}
+		if chunked {
+			_, _ = io.WriteString(client, "0\r\n\r\n")
+		}
+	}()
+
+	response, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatalf("no answer: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, response.Body)
+	response.Body.Close()
+	if closes {
+		select {
+		case <-server.closed:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the server answered %d and kept the connection open while the client was still sending", response.StatusCode)
+		}
+	}
+	client.Close()
+	<-sent
+	select {
+	case <-server.closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the server did not close the connection after the client did")
+	}
+	return response.StatusCode, server
 }
 
 // Over a real connection, as the services serve it (behind a wrapped
@@ -194,7 +295,9 @@ type wrappedWriter struct {
 // at most one byte past the limit, and net/http (Go 1.26) reads no more of a
 // declared body that has more than 256 KiB left, and otherwise at most
 // 256 KiB and one byte more as it writes the answer and 256 KiB more as it
-// finishes the request, and then closes the connection.
+// finishes the request, and then closes the connection. The client keeps
+// sending until the server closes the connection, so a server that read on
+// would be counted.
 func TestARefusedBodyGetsItsAnswerAndTheServerReadsABoundedPartOfIt(t *testing.T) {
 	t.Parallel()
 
@@ -215,8 +318,8 @@ func TestARefusedBodyGetsItsAnswerAndTheServerReadsABoundedPartOfIt(t *testing.T
 		}
 		WriteText(w, http.StatusOK, "read")
 	}))
-	var read atomic.Int64
-	server.Listener = readCountingListener{Listener: server.Listener, read: &read}
+	accepted := make(chan *countingConn, 16)
+	server.Listener = countingListener{Listener: server.Listener, accepted: accepted}
 	server.Start()
 	t.Cleanup(server.Close)
 
@@ -226,14 +329,16 @@ func TestARefusedBodyGetsItsAnswerAndTheServerReadsABoundedPartOfIt(t *testing.T
 		chunked bool
 		status  int
 		maxRead int64
+		closes  bool
 	}{
-		{"declared at the limit", limit, false, http.StatusOK, limit + slack},
-		{"chunked at the limit", limit, true, http.StatusOK, limit + slack},
-		{"declared one byte over the limit", limit + 1, false, http.StatusRequestEntityTooLarge, limit + 1 + slack},
-		{"chunked one byte over the limit", limit + 1, true, http.StatusRequestEntityTooLarge, limit + 1 + slack},
-		{"declared far over the limit", 64 << 20, false, http.StatusRequestEntityTooLarge, slack},
-		{"chunked far over the limit", 64 << 20, true, http.StatusRequestEntityTooLarge, limit + 1 + afterHandler + slack},
+		{"declared at the limit", limit, false, http.StatusOK, limit + slack, false},
+		{"chunked at the limit", limit, true, http.StatusOK, limit + slack, false},
+		{"declared one byte over the limit", limit + 1, false, http.StatusRequestEntityTooLarge, limit + 1 + slack, false},
+		{"chunked one byte over the limit", limit + 1, true, http.StatusRequestEntityTooLarge, limit + 1 + slack, false},
+		{"declared far over the limit", 64 << 20, false, http.StatusRequestEntityTooLarge, slack, true},
+		{"chunked far over the limit", 64 << 20, true, http.StatusRequestEntityTooLarge, limit + 1 + afterHandler + slack, true},
 	} {
+		// Go's own client gets the answer.
 		var body io.Reader = bytes.NewReader(make([]byte, tc.size))
 		if tc.chunked {
 			body = io.MultiReader(body) // hides the length, so the client sends it chunked
@@ -242,7 +347,6 @@ func TestARefusedBodyGetsItsAnswerAndTheServerReadsABoundedPartOfIt(t *testing.T
 		if err != nil {
 			t.Fatal(err)
 		}
-		before := read.Load()
 		response, err := server.Client().Do(request)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
@@ -255,8 +359,16 @@ func TestARefusedBodyGetsItsAnswerAndTheServerReadsABoundedPartOfIt(t *testing.T
 		if tc.chunked != (request.ContentLength <= 0) {
 			t.Fatalf("%s: request sent with length %d", tc.name, request.ContentLength)
 		}
-		if got := read.Load() - before; got > tc.maxRead {
+
+		// A client that keeps sending: what the server reads in all.
+		status, conn := sendUntilRefused(t, server.Listener.Addr().String(), accepted, tc.size, tc.chunked, tc.closes)
+		if status != tc.status {
+			t.Fatalf("%s: a client that keeps sending got %d, want %d", tc.name, status, tc.status)
+		}
+		got := conn.read.Load()
+		if got > tc.maxRead {
 			t.Fatalf("%s: the server read %d bytes of the request, want at most %d", tc.name, got, tc.maxRead)
 		}
+		t.Logf("%s: the server read %d bytes of the request (at most %d)", tc.name, got, tc.maxRead)
 	}
 }

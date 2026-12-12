@@ -2,12 +2,14 @@ package api_test
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"execution-substrate/ags/api"
@@ -98,5 +100,58 @@ func TestAGSPublishRequestIsBoundedByMaxRequestBytes(t *testing.T) {
 	response, _ := send([]byte(`{"artifact_payload_b64":`), true)
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("a malformed request answered %d %q, want 400", response.Code, response.Body.String())
+	}
+}
+
+// spaces is an endless run of white space, made as it is read.
+type spaces struct{}
+
+func (spaces) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = ' '
+	}
+	return len(p), nil
+}
+
+// AGS checks the caller before it reads any of a publish request: a refused
+// caller's request one byte over publish.MaxRequestBytes, declared or
+// chunked, gets the caller's 401 or 403, with no byte of the body read and
+// nothing published, not the 413 that would tell it the limit.
+func TestAGSPublishRefusesTheCallerBeforeItReadsTheBody(t *testing.T) {
+	publisher := &recordingPublisher{}
+	handler := api.NewServer(publisher, testBootstrapIssuer, []string{"operator/local"}, func() bool { return true }).Handler()
+	document := `{"artifact_payload_b64":""}`
+	callers := []struct {
+		name       string
+		state      *tls.ConnectionState
+		wantStatus int
+		wantBody   string
+	}{
+		{"no_identity", nil, http.StatusUnauthorized, callerauthtest.UnauthenticatedBody},
+		{"bootstrap_issuer", callerauthtest.State(callerauthtest.Certificate(t, testBootstrapIssuer, callerauthtest.SPIFFEID("operator/local"))), http.StatusForbidden, callerauthtest.BootstrapIssuerBody},
+		{"not_allowed", callerauthtest.State(callerauthtest.Certificate(t, callerauthtest.RuntimeIssuer, callerauthtest.SPIFFEID("operator/other"))), http.StatusForbidden, "Caller not authorized for this operation"},
+	}
+	for _, caller := range callers {
+		for _, declared := range []bool{true, false} {
+			counted := &countedBody{reader: io.MultiReader(strings.NewReader(document), io.LimitReader(spaces{}, publish.MaxRequestBytes+1-int64(len(document))))}
+			request := httptest.NewRequest(http.MethodPost, "/v1/artifacts:publish", nil)
+			request.Body = counted
+			request.ContentLength = -1
+			if declared {
+				request.ContentLength = publish.MaxRequestBytes + 1
+			}
+			request.TLS = caller.state
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			if response.Code != caller.wantStatus || response.Body.String() != caller.wantBody {
+				t.Fatalf("%s, declared %v: a request over MaxRequestBytes answered %d %q, want %d %q", caller.name, declared, response.Code, response.Body.String(), caller.wantStatus, caller.wantBody)
+			}
+			if counted.read != 0 {
+				t.Fatalf("%s, declared %v: AGS read %d bytes of a refused caller's request", caller.name, declared, counted.read)
+			}
+			if publisher.count() != 0 {
+				t.Fatalf("%s, declared %v: a refused caller's request reached the publish service", caller.name, declared)
+			}
+		}
 	}
 }

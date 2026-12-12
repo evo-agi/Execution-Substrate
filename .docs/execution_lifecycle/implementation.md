@@ -902,8 +902,10 @@ allocation-detail responses use the existing 256 KiB control-JSON boundary
 and exactly one compatible JSON document. Unknown provider fields remain
 accepted, and non-success bodies are neither consumed into public errors nor
 ordinary logs. Job-summary reads remain explicitly unbounded but
-one-document because admitted caller-environment aggregates are currently
-unbounded and Nomad echoes `Task.Env`. Successful authenticated public Logs
+one-document because Nomad echoes `Task.Env` and the rest of the job, and no
+rule bounds that echo: caller-environment aggregates are bounded by the
+256 KiB `:prepare` and `:submit` request body, but the echo also carries ES's
+own job fields and environment entries. Successful authenticated public Logs
 remain unbounded opaque workload-output bytes. B2 selects neither a universal
 provider-response limit nor a workload-output limit. `preparedAdmission`
 ordinary formatting is fixed-redacted and ordinary JSON remains `{}`; this is
