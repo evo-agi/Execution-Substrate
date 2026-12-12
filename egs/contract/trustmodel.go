@@ -20,6 +20,8 @@ type RuntimeTrustPolicy struct {
 
 // PublicationMetadata is EGS-owned control-plane metadata published alongside
 // runtime trust. It is intentionally outside the signed runtime trust payload.
+// The v2 trust model (nonced_trust_model.go) signs UpdateRevision as its
+// sequence; the v1 response serves it unsigned.
 type PublicationMetadata struct {
 	Version        string `json:"version"`
 	UpdateRevision int    `json:"update_revision"`
@@ -103,6 +105,11 @@ func (m PublicationMetadata) Validate() error {
 	}
 	if m.UpdateRevision <= 0 {
 		return fmt.Errorf("publication.update_revision must be greater than 0")
+	}
+	// The v2 trust model signs update_revision as its sequence, so it must
+	// fit that model's range.
+	if int64(m.UpdateRevision) > MaxTrustModelSequence {
+		return fmt.Errorf("publication.update_revision must be at most %d", int64(MaxTrustModelSequence))
 	}
 	return nil
 }

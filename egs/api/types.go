@@ -11,6 +11,15 @@ type SignedRuntimeTrustResponse struct {
 	Publication   contract.PublicationMetadata `json:"publication"`
 }
 
+// SignedNoncedTrustModelResponse is the answer of the v2 trust model route
+// (.docs/system_overview/contracts.md, section 8).
+type SignedNoncedTrustModelResponse struct {
+	TrustModel contract.NoncedTrustModel `json:"trust_model"`
+	Algorithm  string                    `json:"algorithm"`
+	KeyID      string                    `json:"key_id"`
+	Signature  string                    `json:"signature"`
+}
+
 type HealthResponse struct {
 	Status               string                     `json:"status"`
 	Ready                bool                       `json:"ready"`

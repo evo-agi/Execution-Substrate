@@ -10,10 +10,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/types"
 	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,28 +68,67 @@ func operationalSeedIntent(t *testing.T, argv ...string) *operationalFixture {
 }
 
 type operationalAdmissionRowState struct {
-	Present    bool
-	Generation uint64
-	Digest     [32]byte
-	State      int
+	Present     bool
+	Generation  uint64
+	Digest      [32]byte
+	State       int
+	Sequence    int64
+	TrustDigest [32]byte
 }
 
 func operationalAdmissionRowAt(t *testing.T, f *operationalFixture) operationalAdmissionRowState {
 	t.Helper()
 	var row operationalAdmissionRowState
 	var generation int64
-	var digest []byte
-	err := f.db.QueryRow("SELECT generation, admission_digest, state FROM reliable_submit_operational_admission").
-		Scan(&generation, &digest, &row.State)
+	var digest, trustDigest []byte
+	err := f.db.QueryRow("SELECT generation, admission_digest, state, trust_sequence, trust_digest FROM reliable_submit_operational_admission").
+		Scan(&generation, &digest, &row.State, &row.Sequence, &trustDigest)
 	if err == sql.ErrNoRows {
 		return row
 	}
-	if err != nil || len(digest) != 32 || generation <= 0 {
+	if err != nil || len(digest) != 32 || generation <= 0 || len(trustDigest) != 32 {
 		t.Fatalf("admission row: generation=%d digest=%d err=%v", generation, len(digest), err)
 	}
 	row.Present, row.Generation = true, uint64(generation)
 	copy(row.Digest[:], digest)
+	copy(row.TrustDigest[:], trustDigest)
 	return row
+}
+
+// operationalFloorOf is the trust floor of content, which must have one.
+func operationalFloorOf(t *testing.T, content admissionstate.Content) reliablesubmit.OperationalTrustFloor {
+	t.Helper()
+	floor, ok := admissionstate.FloorOf(content)
+	if !ok {
+		t.Fatal("control: the content has no trust floor")
+	}
+	return floor
+}
+
+// operationalContentUnder names the content a Service would commission when
+// EGS serves the Service's own trust lists under sequence.
+func operationalContentUnder(s *Service, sequence int64) (admissionstate.Content, [32]byte, bool) {
+	content, ok := s.operationalAdmissionContent()
+	if !ok {
+		return admissionstate.Content{}, [32]byte{}, false
+	}
+	content, digest, _, ok := sequencedOperationalAdmission(content, content.Trust, sequence)
+	return content, digest, ok
+}
+
+// operationalSequenceAfter is the sequence a careful operator's EGS serves
+// trust under after the domain's stored floor: the floor's own sequence for
+// the floor's trust, one more for other trust, and 1 with no row.
+func operationalSequenceAfter(t *testing.T, f *operationalFixture, trust egscontract.RuntimeTrustPolicy) int64 {
+	t.Helper()
+	row := operationalAdmissionRowAt(t, f)
+	if !row.Present || row.Sequence == 0 {
+		return 1
+	}
+	if same, err := egscontract.SequencedTrustDigest(trust, row.Sequence); err == nil && same == row.TrustDigest {
+		return row.Sequence
+	}
+	return row.Sequence + 1
 }
 
 // operationalResultText prints the value-free parts of a result; the result
@@ -105,7 +147,8 @@ func operationalInstalledView(s *Service) admissionstate.View {
 
 // operationalViewContent returns a copy of the content a view enforces.
 func operationalViewContent(view admissionstate.View) admissionstate.Content {
-	return admissionstate.Content{Trust: view.Trust(), Verifier: view.Verifier(), Policies: view.Policies()}
+	return admissionstate.Content{Trust: view.Trust(), Sequence: view.Sequence(), Verifier: view.Verifier(), Policies: view.Policies(),
+		Release: view.Release()}
 }
 
 // operationalHooks returns the proof hooks the installed view carries: the
@@ -116,7 +159,8 @@ func operationalHooks(s *Service) *operationalAdmissionProofHooks {
 
 // operationalUncommissionedService is a restarted process before it holds a
 // view: the fixture's configuration, a private copy of its trust and verifier,
-// and its own synthetic EGS serving whatever configure left in place.
+// and its own synthetic EGS serving whatever configure left in place, under
+// the sequence a careful operator would give it after the stored floor.
 func operationalUncommissionedService(t *testing.T, f *operationalFixture, configure func(*Service)) (*Service, *operationalTrustAuthority) {
 	t.Helper()
 	trust := snapshotRuntimeTrustModel(*f.service.trustModel)
@@ -126,7 +170,7 @@ func operationalUncommissionedService(t *testing.T, f *operationalFixture, confi
 			publicKey: bytes.Clone(old.publicKey)},
 		// The ordinary resolver's dependencies, so it can also take a fresh delivery.
 		arsClient: f.service.arsClient, nomadClient: f.service.nomadClient,
-		workloadZoneVaultConfigRef: f.service.workloadZoneVaultConfigRef}
+		workloadZoneVaultConfigRef: f.service.workloadZoneVaultConfigRef, operationalRelease: f.service.operationalRelease}
 	service.trustModelOwner = service
 	service.operational = admissionstate.New(service)
 	if configure != nil {
@@ -135,6 +179,7 @@ func operationalUncommissionedService(t *testing.T, f *operationalFixture, confi
 	var egs *operationalTrustAuthority
 	if service.trustModel != nil {
 		egs = attachOperationalTrustAuthority(t, service, *service.trustModel)
+		egs.serveAt(*service.trustModel, operationalSequenceAfter(t, f, *service.trustModel))
 	}
 	return service, egs
 }
@@ -148,7 +193,7 @@ func operationalProofServiceWithEGS(t *testing.T, f *operationalFixture, configu
 	t.Helper()
 	ctx := context.Background()
 	service, egs := operationalUncommissionedService(t, f, configure)
-	_, digest, ok := service.operationalAdmissionContent()
+	_, digest, ok := operationalContentUnder(service, egs.current())
 	if !ok {
 		t.Fatal("proof Service content cannot be commissioned")
 	}
@@ -162,6 +207,9 @@ func operationalProofServiceWithEGS(t *testing.T, f *operationalFixture, configu
 	if err != nil {
 		t.Fatalf("commission selected synthetic policy: %v", err)
 	}
+	// As in the fixture, the count of trust requests starts after the
+	// commission's own fetch.
+	egs.reset()
 	after := operationalAdmissionRowAt(t, f)
 	if after.State != 1 || after.Digest != digest || !operationalInstalledView(service).Token().Names(f.domain.realm.installation, f.domain.realm.epoch, digest) {
 		t.Fatalf("proof Service does not hold the stored admission: row=%+v", after)
@@ -673,7 +721,7 @@ func TestOperationalAdmissionCommissioning(t *testing.T) {
 				"sha256:"+strings.Repeat("c", 64))
 		}
 		other, _ := operationalUncommissionedService(t, f, changed)
-		if _, digest, ok := other.operationalAdmissionContent(); !ok || digest == operationalAdmissionRowAt(t, f).Digest {
+		if _, digest, ok := operationalContentUnder(other, operationalSequenceAfter(t, f, *other.trustModel)); !ok || digest == operationalAdmissionRowAt(t, f).Digest {
 			t.Fatal("control: the changed candidate does not carry content of its own")
 		}
 		copiedOther := new(Service)
@@ -823,8 +871,8 @@ func TestOperationalAdmissionCommissioning(t *testing.T) {
 					operationalProofService(t, f, tc.stored)
 				}
 				row := operationalAdmissionRowAt(t, f)
-				candidate, _ := operationalUncommissionedService(t, f, tc.candidate)
-				_, digest, ok := candidate.operationalAdmissionContent()
+				candidate, candidateEGS := operationalUncommissionedService(t, f, tc.candidate)
+				_, digest, ok := operationalContentUnder(candidate, candidateEGS.current())
 				if !ok {
 					t.Fatal("control: the candidate's content cannot be commissioned at all")
 				}
@@ -944,9 +992,14 @@ func TestOperationalAdmissionCommissioning(t *testing.T) {
 		trust := snapshotRuntimeTrustModel(*s.trustModel)
 		egs.serve(egscontract.RuntimeTrustPolicy{SignerPolicy: egscontract.SignerPolicy{AllowedSigners: []string{"other-signer"}}})
 		entered, release := make(chan struct{}), make(chan struct{})
+		// Only the first request, Initialize's, waits. The synthetic EGS took
+		// its answer before the hook, so it is the other trust.
+		var first atomic.Bool
 		egs.observe(func() {
-			close(entered)
-			<-release
+			if first.CompareAndSwap(false, true) {
+				close(entered)
+				<-release
+			}
 		})
 		result := make(chan error, 1)
 		go func() { result <- s.Initialize(ctx) }()
@@ -955,6 +1008,9 @@ func TestOperationalAdmissionCommissioning(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("Initialize did not enter trust fetch")
 		}
+		// The commission's own v2 fetch must name the trust the Service holds,
+		// under the sequence the stored row carries.
+		egs.serveAt(trust, operationalSequenceAfter(t, f, trust))
 		if err := s.commissionOperationalAdmission(ctx, f.domain); err != nil {
 			t.Fatalf("racing commission: %v", err)
 		}
@@ -974,14 +1030,16 @@ func TestOperationalAdmissionCommissioning(t *testing.T) {
 	t.Run("trust load during the store write leaves the Service closed", func(t *testing.T) {
 		f := makeOperationalFixture(t, "")
 		s, egs := operationalUncommissionedService(t, f, nil)
-		egs.serve(egscontract.RuntimeTrustPolicy{SignerPolicy: egscontract.SignerPolicy{AllowedSigners: []string{"other-signer"}}})
 		loaded := false
-		err := s.installOperationalAdmission(ctx, f.domain, func(digest [32]byte) (reliablesubmit.OperationalAdmissionToken, error) {
+		err := s.installOperationalAdmission(ctx, f.domain, func(digest [32]byte, floor reliablesubmit.OperationalTrustFloor) (reliablesubmit.OperationalAdmissionToken, error) {
+			// EGS changes after the v2 fetch of the commission and before
+			// the trust load.
+			egs.serve(egscontract.RuntimeTrustPolicy{SignerPolicy: egscontract.SignerPolicy{AllowedSigners: []string{"other-signer"}}})
 			if err := s.Initialize(ctx); err != nil {
 				t.Fatalf("trust load before a view exists: %v", err)
 			}
 			loaded = true
-			return f.domain.custody.CommissionOperationalAdmission(ctx, f.domain.realm.installation, f.domain.realm.epoch, digest)
+			return f.domain.custody.CommissionOperationalAdmission(ctx, f.domain.realm.installation, f.domain.realm.epoch, digest, floor)
 		})
 		if !loaded || err == nil || operationalInstalledView(s).Installed() {
 			t.Fatalf("a view was installed over a trust model the store write did not cover: loaded=%t err=%v", loaded, err)
@@ -998,19 +1056,19 @@ func TestOperationalAdmissionCommissioning(t *testing.T) {
 	// without Service.mu, and installs under the lock only what is still true.
 	// Each case changes one sampled fact from inside the store write.
 	t.Run("what changes during the store write is seen before a view is installed", func(t *testing.T) {
-		commission := func(f *operationalFixture, digest [32]byte) (reliablesubmit.OperationalAdmissionToken, error) {
-			return f.domain.custody.CommissionOperationalAdmission(ctx, f.domain.realm.installation, f.domain.realm.epoch, digest)
+		commission := func(f *operationalFixture, digest [32]byte, floor reliablesubmit.OperationalTrustFloor) (reliablesubmit.OperationalAdmissionToken, error) {
+			return f.domain.custody.CommissionOperationalAdmission(ctx, f.domain.realm.installation, f.domain.realm.epoch, digest, floor)
 		}
 		t.Run("the same Service is commissioned by another caller", func(t *testing.T) {
 			f := makeOperationalFixture(t, "")
 			s, _ := operationalUncommissionedService(t, f, nil)
 			var first admissionstate.View
-			err := s.installOperationalAdmission(ctx, f.domain, func(digest [32]byte) (reliablesubmit.OperationalAdmissionToken, error) {
+			err := s.installOperationalAdmission(ctx, f.domain, func(digest [32]byte, floor reliablesubmit.OperationalTrustFloor) (reliablesubmit.OperationalAdmissionToken, error) {
 				if err := s.commissionOperationalAdmission(ctx, f.domain); err != nil {
 					t.Fatalf("commission inside the outer store write: %v", err)
 				}
 				first = operationalInstalledView(s)
-				return commission(f, digest)
+				return commission(f, digest, floor)
 			})
 			if !first.Installed() || err == nil || operationalInstalledView(s) != first {
 				t.Fatalf("an installed view was replaced: first installed=%t same=%t err=%v", first.Installed(),
@@ -1025,12 +1083,12 @@ func TestOperationalAdmissionCommissioning(t *testing.T) {
 				f := makeOperationalFixture(t, "")
 				s, _ := operationalUncommissionedService(t, f, nil)
 				changed := false
-				err := s.installOperationalAdmission(ctx, f.domain, func(digest [32]byte) (reliablesubmit.OperationalAdmissionToken, error) {
+				err := s.installOperationalAdmission(ctx, f.domain, func(digest [32]byte, floor reliablesubmit.OperationalTrustFloor) (reliablesubmit.OperationalAdmissionToken, error) {
 					s.mu.Lock()
 					change(s)
 					s.mu.Unlock()
 					changed = true
-					return commission(f, digest)
+					return commission(f, digest, floor)
 				})
 				if !changed || err == nil || operationalInstalledView(s).Installed() {
 					t.Fatalf("a view was installed over trust the Service no longer holds: changed=%t err=%v", changed, err)
@@ -1048,7 +1106,7 @@ func TestOperationalAdmissionCommissioning(t *testing.T) {
 			row := operationalAdmissionRowAt(t, f)
 			s, _ := operationalUncommissionedService(t, f, nil)
 			asked := false
-			err := s.installOperationalAdmission(ctx, f.domain, func(digest [32]byte) (reliablesubmit.OperationalAdmissionToken, error) {
+			err := s.installOperationalAdmission(ctx, f.domain, func(digest [32]byte, floor reliablesubmit.OperationalTrustFloor) (reliablesubmit.OperationalAdmissionToken, error) {
 				asked = digest != row.Digest
 				return operationalInstalledView(other).Token(), nil
 			})
@@ -3652,6 +3710,311 @@ func TestOperationalAdmissionNewServiceOwnsItsState(t *testing.T) {
 	}
 }
 
+// CP-RELEASE: only the build information of a full git revision without
+// local changes names a release, and the release is the whole text of that
+// build information, so every part of it reaches the admission digest.
+func TestOperationalReleaseOfNamesOnlyACleanGitBuild(t *testing.T) {
+	revision := strings.Repeat("ab", 20)
+	clean := func() *debug.BuildInfo {
+		return &debug.BuildInfo{GoVersion: "go1.26.5", Path: "execution-substrate/cmd/es",
+			Main: debug.Module{Path: "execution-substrate", Version: "(devel)"},
+			Deps: []*debug.Module{{Path: "golang.org/x/sys", Version: "v0.30.0", Sum: "h1:fixture"}},
+			Settings: []debug.BuildSetting{{Key: "-trimpath", Value: "true"}, {Key: "vcs", Value: "git"},
+				{Key: "vcs.revision", Value: revision}, {Key: "vcs.time", Value: "2026-12-11T00:00:00Z"},
+				{Key: "vcs.modified", Value: "false"}}}
+	}
+	setting := func(info *debug.BuildInfo, key, value string) *debug.BuildInfo {
+		for i := range info.Settings {
+			if info.Settings[i].Key == key {
+				info.Settings[i].Value = value
+			}
+		}
+		return info
+	}
+	without := func(info *debug.BuildInfo, key string) *debug.BuildInfo {
+		kept := info.Settings[:0]
+		for _, s := range info.Settings {
+			if s.Key != key {
+				kept = append(kept, s)
+			}
+		}
+		info.Settings = kept
+		return info
+	}
+	if got := operationalReleaseOf(clean(), true); got != clean().String() || got == "" ||
+		!strings.Contains(got, "vcs.revision="+revision) || !strings.Contains(got, "go1.26.5") {
+		t.Fatalf("a clean git build is not named by its build information: %q", got)
+	}
+	sha256Revision := strings.Repeat("cd", 32)
+	if got := operationalReleaseOf(setting(clean(), "vcs.revision", sha256Revision), true); got == "" ||
+		!strings.Contains(got, "vcs.revision="+sha256Revision) {
+		t.Fatalf("a clean build of a 64-character revision has no release: %q", got)
+	}
+	for name, info := range map[string]*debug.BuildInfo{
+		"no build information":      nil,
+		"another VCS":               setting(clean(), "vcs", "hg"),
+		"no VCS setting":            without(clean(), "vcs"),
+		"local changes":             setting(clean(), "vcs.modified", "true"),
+		"no modified setting":       without(clean(), "vcs.modified"),
+		"no revision":               without(clean(), "vcs.revision"),
+		"empty revision":            setting(clean(), "vcs.revision", ""),
+		"short revision":            setting(clean(), "vcs.revision", revision[:39]),
+		"long revision":             setting(clean(), "vcs.revision", revision+"a"),
+		"upper-case revision":       setting(clean(), "vcs.revision", strings.ToUpper(revision)),
+		"revision not hexadecimal":  setting(clean(), "vcs.revision", "g"+revision[1:]),
+		"all-zero revision":         setting(clean(), "vcs.revision", strings.Repeat("0", 40)),
+		"all-zero 64-char revision": setting(clean(), "vcs.revision", strings.Repeat("0", 64)),
+		"a repeated setting": func() *debug.BuildInfo {
+			info := clean()
+			info.Settings = append(info.Settings, debug.BuildSetting{Key: "vcs.modified", Value: "false"})
+			return info
+		}(),
+	} {
+		if got := operationalReleaseOf(info, info != nil); got != "" {
+			t.Errorf("%s: named the release %q", name, got)
+		}
+	}
+	if got := operationalReleaseOf(clean(), false); got != "" {
+		t.Fatalf("build information that was not read named a release: %q", got)
+	}
+	// Two builds that differ in any recorded part are two releases.
+	base := operationalReleaseOf(clean(), true)
+	for name, change := range map[string]func(*debug.BuildInfo){
+		"revision":   func(i *debug.BuildInfo) { setting(i, "vcs.revision", strings.Repeat("ac", 20)) },
+		"Go version": func(i *debug.BuildInfo) { i.GoVersion = "go1.26.6" },
+		"dependency": func(i *debug.BuildInfo) { i.Deps[0].Version = "v0.31.0" },
+		"setting": func(i *debug.BuildInfo) {
+			i.Settings = append(i.Settings, debug.BuildSetting{Key: "GOAMD64", Value: "v3"})
+		},
+		"package": func(i *debug.BuildInfo) { i.Path = "execution-substrate/cmd/other" },
+	} {
+		info := clean()
+		change(info)
+		if got := operationalReleaseOf(info, true); got == "" || got == base {
+			t.Errorf("%s: a change of it alone kept the release: %q", name, got)
+		}
+	}
+}
+
+// NewService names its own build. A default test binary carries no VCS
+// settings, so a Service from NewService in a test has no release: its content
+// has no digest, and the fixtures supply a release. A test binary built with
+// -buildvcs=true in a clean checkout does carry them, and then this test
+// compares the release NewService holds with the binary's own.
+func TestOperationalAdmissionNewServiceReadsTheBuildRelease(t *testing.T) {
+	workspace := physicalTestTempDir(t)
+	cfg := newExecutionRootStartupTestConfig(t, filepath.Join(workspace, "stage"), filepath.Join(workspace, "results"))
+	cfg.Nomad = esconfig.NomadConfig{}
+	cfg.Execution = esconfig.ExecutionConfig{}
+	service, err := NewService(cfg)
+	if err != nil || service == nil {
+		t.Fatalf("control: a prepare-only Service was not constructed: %v", err)
+	}
+	info, ok := debug.ReadBuildInfo()
+	if !ok || info.String() == "" {
+		t.Fatal("control: the test binary has no build information")
+	}
+	if want := operationalReleaseOf(info, ok); service.operationalRelease != want {
+		t.Fatalf("NewService holds the release %q, want %q, the release of this test binary", service.operationalRelease, want)
+	}
+}
+
+// The release NewService holds is the release of the binary's own build
+// information, unchanged: the literal in NewService passes
+// runtime/debug.ReadBuildInfo straight to operationalReleaseOf. A default test
+// binary has no release, so no behavioural test sees a change of this
+// expression that drops the dependencies, the Go version or the build
+// settings before the release is named; this pin does (audit 01 of PR #111,
+// F1). The call targets are resolved through the type checker, so an import
+// alias or a local function of the same name does not satisfy it.
+func TestOperationalAdmissionNewServiceNamesTheReleaseFromItsOwnBuildInformation(t *testing.T) {
+	for _, view := range loadTypedProductionPackages(t, "./es/admission") {
+		pkg := requireTypedProductionPackage(t, view.packages, "execution-substrate/es/admission")
+		releaseOf := requirePackageFunction(t, pkg, "operationalReleaseOf")
+		var sites []string
+		for name, file := range pkg.files {
+			ast.Inspect(file, func(node ast.Node) bool {
+				pair, ok := node.(*ast.KeyValueExpr)
+				if !ok {
+					return true
+				}
+				key, ok := pair.Key.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				field, ok := pkg.info.Uses[key].(*types.Var)
+				if !ok || !field.IsField() || field.Name() != "operationalRelease" {
+					return true
+				}
+				site := filepath.Base(name) + ":" + types.ExprString(pair.Value)
+				call, ok := pair.Value.(*ast.CallExpr)
+				if !ok || len(call.Args) != 1 || call.Ellipsis.IsValid() || typedCallee(pkg.info, call.Fun) != types.Object(releaseOf) {
+					sites = append(sites, site+" (not operationalReleaseOf of one argument)")
+					return true
+				}
+				inner, ok := call.Args[0].(*ast.CallExpr)
+				if !ok || len(inner.Args) != 0 {
+					sites = append(sites, site+" (its argument is not a call without arguments)")
+					return true
+				}
+				read, ok := typedCallee(pkg.info, inner.Fun).(*types.Func)
+				if !ok || read.Pkg() == nil || read.Pkg().Path() != "runtime/debug" || read.Name() != "ReadBuildInfo" {
+					sites = append(sites, site+" (its argument is not runtime/debug.ReadBuildInfo())")
+					return true
+				}
+				sites = append(sites, site)
+				return true
+			})
+		}
+		if want := "service.go:" + "operationalReleaseOf(debug.ReadBuildInfo())"; len(sites) != 1 || sites[0] != want {
+			t.Fatalf("%s/%s: the release initializers are %q, want exactly [%s]", view.target.goos, view.target.goarch, sites, want)
+		}
+	}
+}
+
+// typedCallee is the object a call's function expression names: an
+// identifier or a package-qualified selector, through the type checker.
+func typedCallee(info *types.Info, fun ast.Expr) types.Object {
+	switch fun := ast.Unparen(fun).(type) {
+	case *ast.Ident:
+		return info.Uses[fun]
+	case *ast.SelectorExpr:
+		return info.Uses[fun.Sel]
+	}
+	return nil
+}
+
+// The admission content carries the release the Service holds, byte for
+// byte, so the admission digest covers every part of it: two releases that
+// differ only in a dependency, the Go version, the main package or module, or
+// a build setting other than the revision present different digests. The
+// other behavioural tests' releases differ only in the revision, so this is
+// the test that sees a content step that drops one of those parts (delta
+// audit 02 of PR #111, C02-F1).
+func TestOperationalAdmissionContentCarriesTheWholeRelease(t *testing.T) {
+	f := makeOperationalFixture(t, "")
+	build := func() *debug.BuildInfo {
+		return &debug.BuildInfo{GoVersion: "go1.26.5", Path: "execution-substrate/cmd/es",
+			Main: debug.Module{Path: "execution-substrate", Version: "(devel)"},
+			Deps: []*debug.Module{{Path: "modernc.org/sqlite", Version: "v1.54.0", Sum: "h1:fixture"}},
+			Settings: []debug.BuildSetting{{Key: "-trimpath", Value: "true"}, {Key: "CGO_ENABLED", Value: "0"},
+				{Key: "vcs", Value: "git"}, {Key: "vcs.revision", Value: strings.Repeat("ab", 20)},
+				{Key: "vcs.modified", Value: "false"}}}
+	}
+	digestOf := func(name string, info *debug.BuildInfo) [32]byte {
+		t.Helper()
+		release := operationalReleaseOf(info, true)
+		if release == "" {
+			t.Fatalf("%s: control: the build has no release", name)
+		}
+		s, _ := operationalUncommissionedService(t, f, func(s *Service) { s.operationalRelease = release })
+		content, digest, ok := operationalContentUnder(s, 7)
+		if !ok || content.Release != release {
+			t.Fatalf("%s: the admission content does not carry the Service's release unchanged: ok=%t\n got %q\nwant %q",
+				name, ok, content.Release, release)
+		}
+		return digest
+	}
+	seen := map[[32]byte]string{digestOf("the build", build()): "the build"}
+	for _, change := range []struct {
+		name string
+		edit func(*debug.BuildInfo)
+	}{
+		{"a dependency's version", func(i *debug.BuildInfo) { i.Deps[0].Version = "v1.54.1" }},
+		{"a dependency's checksum", func(i *debug.BuildInfo) { i.Deps[0].Sum = "h1:other" }},
+		{"one more dependency", func(i *debug.BuildInfo) {
+			i.Deps = append(i.Deps, &debug.Module{Path: "golang.org/x/sys", Version: "v0.30.0", Sum: "h1:fixture"})
+		}},
+		{"the Go version", func(i *debug.BuildInfo) { i.GoVersion = "go1.26.6" }},
+		{"the main package", func(i *debug.BuildInfo) { i.Path = "execution-substrate/cmd/es-other" }},
+		{"the main module", func(i *debug.BuildInfo) { i.Main.Version = "v0.0.0-fixture" }},
+		{"a build setting other than the revision", func(i *debug.BuildInfo) { i.Settings[1].Value = "1" }},
+		{"one more build setting", func(i *debug.BuildInfo) {
+			i.Settings = append(i.Settings, debug.BuildSetting{Key: "-tags", Value: "netgo"})
+		}},
+	} {
+		info := build()
+		change.edit(info)
+		digest := digestOf(change.name, info)
+		if earlier, same := seen[digest]; same {
+			t.Errorf("%s: the release presents the admission digest of %s", change.name, earlier)
+			continue
+		}
+		seen[digest] = change.name
+	}
+}
+
+// CP-RELEASE, as answered: the admission digest covers the release, so a
+// process of another release cannot join the stored generation. Commission
+// refuses it and writes nothing. Only an advance enables the domain for it,
+// and the advance fences the earlier release at its next first-effect cut.
+func TestOperationalAdmissionAnotherReleaseCannotJoinAndItsAdvanceFences(t *testing.T) {
+	ctx := context.Background()
+	f, _, _ := operationalSeedAt(t, reliablesubmit.OperationalAssign)
+	before := operationalAdmissionRowAt(t, f)
+	newer, _ := operationalUncommissionedService(t, f, func(s *Service) {
+		s.operationalRelease = testOperationalReleaseAt(strings.Repeat("cd", 20))
+	})
+	same, _ := operationalUncommissionedService(t, f, nil)
+	_, sameDigest, sameOK := operationalContentUnder(same, before.Sequence)
+	_, digest, ok := operationalContentUnder(newer, before.Sequence)
+	if !sameOK || sameDigest != before.Digest || !ok || digest == before.Digest {
+		t.Fatalf("control: equal content of the same release must name the row, and of another release must not: %t %t", sameOK, ok)
+	}
+	if err := newer.commissionOperationalAdmission(ctx, f.domain); err == nil {
+		t.Fatal("a process of another release joined the stored generation")
+	}
+	if row := operationalAdmissionRowAt(t, f); row != before {
+		t.Fatalf("the refused commission changed the row: %+v -> %+v", before, row)
+	}
+	if !newer.operational.Installable(newer) || operationalInstalledView(newer).Installed() {
+		t.Fatal("the refused commission installed a view or closed the state")
+	}
+	pre := operationalPrestageStateAt(t, f)
+	if out := newer.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw); out.kind != operationalUnavailable ||
+		out.run != "" || operationalPrestageStateAt(t, f) != pre {
+		t.Fatalf("a process of another release without a view took an effect: %s", operationalResultText(out))
+	}
+	if err := newer.advanceOperationalAdmission(ctx, f.domain, before.Generation); err != nil {
+		t.Fatalf("the advance to the other release: %v", err)
+	}
+	after := operationalAdmissionRowAt(t, f)
+	if after.Generation != before.Generation+1 || after.Digest != digest || after.State != 1 {
+		t.Fatalf("the advance did not write the other release's digest at the next generation: %+v", after)
+	}
+	pre = operationalPrestageStateAt(t, f)
+	fenced := f.service.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
+	assertOperationalRefusal(t, f, pre, fenced, reliablesubmit.OperationalUnavailable)
+	out := newer.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
+	assertOperationalCompleted(t, f, out, "the other release after its advance")
+}
+
+// A build without a release has no admission content: it neither commissions
+// nor advances, and the row is unchanged.
+func TestOperationalAdmissionBuildWithoutReleaseCannotCommissionOrAdvance(t *testing.T) {
+	ctx := context.Background()
+	f := makeOperationalFixture(t, "")
+	before := operationalAdmissionRowAt(t, f)
+	unreleased, _ := operationalUncommissionedService(t, f, func(s *Service) { s.operationalRelease = "" })
+	if _, ok := unreleased.operationalAdmissionContent(); ok {
+		t.Fatal("a build without a release has admission content")
+	}
+	if err := unreleased.commissionOperationalAdmission(ctx, f.domain); err == nil {
+		t.Fatal("a build without a release commissioned")
+	}
+	if err := unreleased.advanceOperationalAdmission(ctx, f.domain, before.Generation); err == nil {
+		t.Fatal("a build without a release advanced")
+	}
+	if row := operationalAdmissionRowAt(t, f); row != before || operationalInstalledView(unreleased).Installed() {
+		t.Fatalf("a build without a release changed the row or holds a view: %+v -> %+v", before, row)
+	}
+	// Control: the same Service with the fixture's release joins.
+	unreleased.operationalRelease = f.service.operationalRelease
+	if err := unreleased.commissionOperationalAdmission(ctx, f.domain); err != nil {
+		t.Fatalf("control: the same Service with a release did not join: %v", err)
+	}
+}
+
 // A token that names a realm and a digest comes only from the store, so the
 // package admissionstate cannot test its own Install and its confirmation of
 // equal content. This test does, with the token and the content of the
@@ -3833,12 +4196,12 @@ func TestOperationalAdmissionState(t *testing.T) {
 			reordered.SignerPolicy.AllowedSigners[i], reordered.SignerPolicy.AllowedSigners[j] =
 				reordered.SignerPolicy.AllowedSigners[j], reordered.SignerPolicy.AllowedSigners[i]
 		}
-		o.state.Confirm(o.owner, view, reordered, first)
+		o.state.Confirm(o.owner, view, reordered, content.Sequence, first)
 		if got := o.state.Inspect(o.owner); !got.Confirmed.Equal(first) || got.Superseded || !current() {
 			t.Fatalf("equal trust did not confirm the view: %+v", got)
 		}
 		// The time only moves forward.
-		o.state.Confirm(o.owner, view, content.Trust, first.Add(-time.Second))
+		o.state.Confirm(o.owner, view, content.Trust, content.Sequence, first.Add(-time.Second))
 		if got := o.state.Inspect(o.owner); !got.Confirmed.Equal(first) {
 			t.Fatal("an earlier confirmation moved the time back")
 		}
@@ -3846,7 +4209,7 @@ func TestOperationalAdmissionState(t *testing.T) {
 		for !second.After(first) {
 			second = time.Now()
 		}
-		o.state.Confirm(o.owner, view, content.Trust, second)
+		o.state.Confirm(o.owner, view, content.Trust, content.Sequence, second)
 		if got := o.state.Inspect(o.owner); !got.Confirmed.Equal(second) {
 			t.Fatal("a later confirmation did not move the time forward")
 		}
@@ -3862,11 +4225,11 @@ func TestOperationalAdmissionState(t *testing.T) {
 		// Other trust latches, and equal trust does not open the state again.
 		other := operationalViewContent(view).Trust
 		other.SignerPolicy.RevokedSigners = append(other.SignerPolicy.RevokedSigners, "an-unrelated-signer")
-		o.state.Confirm(o.owner, view, other, time.Now())
+		o.state.Confirm(o.owner, view, other, content.Sequence, time.Now())
 		if got := o.state.Inspect(o.owner); !got.Superseded || !got.Confirmed.Equal(second) || current() {
 			t.Fatalf("other trust did not latch supersession: %+v", got)
 		}
-		o.state.Confirm(o.owner, view, content.Trust, time.Now())
+		o.state.Confirm(o.owner, view, content.Trust, content.Sequence, time.Now())
 		if _, ok := o.state.Confirmable(o.owner); ok || current() || !o.state.Inspect(o.owner).Superseded {
 			t.Fatal("equal trust opened a superseded state again")
 		}
@@ -3945,15 +4308,19 @@ func TestOperationalAdmissionState(t *testing.T) {
 					return
 				}
 				// The supersession was this process's own finding and the row is
-				// still enabled, so the new state joins it like a restarted
-				// process. It admits nothing before its confirmation, and the
-				// confirmation finds what the old state found.
-				if err != nil || !operationalInstalledView(g.service).Installed() || current() || operationalAdmissionRowAt(t, g) != row {
-					t.Fatalf("a new state did not join the enabled row like a restarted process: %v", err)
+				// still enabled. The new state is judged like a restarted
+				// process: its commission asks EGS, which now serves lists
+				// other than the ones this Service loaded, so it joins nothing.
+				if err == nil || operationalInstalledView(g.service).Installed() || current() || operationalAdmissionRowAt(t, g) != row {
+					t.Fatalf("a new state joined the enabled row although EGS serves other trust: %v", err)
 				}
-				g.service.confirmOperationalAdmission(ctx)
-				if status := g.service.operational.Inspect(g.service); current() || !status.Superseded {
-					t.Fatalf("a new state was confirmed against trust that differs: %+v", status)
+				// Control: with EGS serving the loaded lists under the row's
+				// sequence again, the same new state joins, and it admits
+				// nothing before its confirmation.
+				g.egs.serveAt(*g.service.trustModel, row.Sequence)
+				if err := g.service.commissionOperationalAdmission(ctx, g.domain); err != nil ||
+					!operationalInstalledView(g.service).Installed() || current() || operationalAdmissionRowAt(t, g) != row {
+					t.Fatalf("control: a new state did not join the enabled row like a restarted process: %v", err)
 				}
 			})
 		}
@@ -3980,7 +4347,7 @@ func operationalServiceWithViewByHand(t *testing.T, realm operationalRealm, toke
 	if !ok {
 		t.Fatal("the installed view cannot be confirmed")
 	}
-	owner.operational.Confirm(owner, view, view.Trust(), time.Now())
+	owner.operational.Confirm(owner, view, view.Trust(), view.Sequence(), time.Now())
 	if current, ok := owner.currentOperationalAdmission(realm); !ok || current != view {
 		t.Fatal("the confirmed view is not current")
 	}
@@ -4054,9 +4421,10 @@ func TestOperationalAdmissionPolicyContent(t *testing.T) {
 			t.Fatal("the built set aliases the entries of the content")
 		}
 	})
-	// The digest of the content is the digest the function before the move
-	// took over the set itself: a database written before is joined after.
-	t.Run("the digest through the mapping is the digest before the move", func(t *testing.T) {
+	// The digest of the content taken through the mapping is the golden digest
+	// of the admission state package for the same set, sequence and release
+	// (ESOHADM3, sequence 7).
+	t.Run("the digest through the mapping is the golden digest", func(t *testing.T) {
 		key := make([]byte, 32)
 		for i := range key {
 			key[i] = byte(i + 1)
@@ -4069,12 +4437,17 @@ func TestOperationalAdmissionPolicyContent(t *testing.T) {
 			set  admissionPolicySet
 			want string
 		}{
-			"selected":                {selected, "04560e9588865c202225325b34080e433ee6c9c840133499d783313c62d57f7d"},
-			"selected and configured": {both, "b6e2de007cf008905d2855b504dd14ba697b300643b0096a966c17c18c9a0c48"},
+			"selected":                {selected, "a0d7ab4aa48e5811bbfa63622455102b7ce6d1d1b1f9addf67dae5acf7417fae"},
+			"selected and configured": {both, "3094d8dbaee0a1c8997ca5c2d451dcab5c72f488c3f5d845d03601bb145e0a53"},
 		} {
 			policies, ok := operationalPolicyContent(tc.set)
-			digest, digestOK := admissionstate.Digest(admissionstate.Content{Trust: trust,
-				Verifier: admissionstate.Verifier{Algorithm: "ed25519", KeyID: "key-1", PublicKey: key}, Policies: policies})
+			// The release of the golden vectors of the admission state package.
+			release := "go\tgo1.26.5\npath\texecution-substrate/cmd/es\nmod\texecution-substrate\t(devel)\t\n" +
+				"dep\tmodernc.org/sqlite\tv1.54.0\th1:0123456789abcdefghijklmnopqrstuvwxyzABCDEFG=\n" +
+				"build\t-trimpath=true\nbuild\tvcs=git\nbuild\tvcs.revision=0123456789abcdef0123456789abcdef01234567\nbuild\tvcs.modified=false\n"
+			digest, digestOK := admissionstate.Digest(admissionstate.Content{Trust: trust, Sequence: 7,
+				Verifier: admissionstate.Verifier{Algorithm: "ed25519", KeyID: "key-1", PublicKey: key}, Policies: policies,
+				Release: release})
 			if !ok || !digestOK || fmt.Sprintf("%x", digest) != tc.want {
 				t.Fatalf("%s: digest=%x, want %s", name, digest, tc.want)
 			}
@@ -4159,7 +4532,7 @@ func TestOperationalAdmissionPolicyContent(t *testing.T) {
 				if !ok {
 					t.Fatal("control: the content has no digest, so no view could hold it")
 				}
-				token, err := f.domain.custody.AdvanceOperationalAdmission(ctx, realm.installation, realm.epoch, digest,
+				token, err := f.domain.custody.AdvanceOperationalAdmission(ctx, realm.installation, realm.epoch, digest, operationalFloorOf(t, content),
 					operationalAdmissionRowAt(t, f).Generation)
 				if err != nil {
 					t.Fatalf("the store did not advance to the content: %v", err)
@@ -4197,7 +4570,7 @@ func TestOperationalAdmissionPolicyContent(t *testing.T) {
 		if !ok {
 			t.Fatal("control: the content has no digest")
 		}
-		token, err := f.domain.custody.AdvanceOperationalAdmission(ctx, realm.installation, realm.epoch, digest,
+		token, err := f.domain.custody.AdvanceOperationalAdmission(ctx, realm.installation, realm.epoch, digest, operationalFloorOf(t, content),
 			operationalAdmissionRowAt(t, f).Generation)
 		if err != nil {
 			t.Fatalf("the store did not advance to the content: %v", err)
@@ -4250,7 +4623,7 @@ func TestOperationalAdmissionPolicyContent(t *testing.T) {
 
 		f := makeOperationalFixture(t, "")
 		service, _ := operationalUncommissionedService(t, f, nil)
-		content, digest, ok := service.operationalAdmissionContent()
+		content, digest, ok := operationalContentUnder(service, 1)
 		if !ok || len(content.Verifier.PublicKey) == 0 || len(content.Trust.SignerPolicy.AllowedSigners) == 0 {
 			t.Fatal("control: the Service has no content with a key and an allowed signer")
 		}
@@ -4262,9 +4635,294 @@ func TestOperationalAdmissionPolicyContent(t *testing.T) {
 			!reflect.DeepEqual(service.trustModel.SignerPolicy.AllowedSigners, signers) {
 			t.Fatal("the content shares memory with the verifier or the trust model of the Service")
 		}
-		if again, sameDigest, ok := service.operationalAdmissionContent(); !ok || sameDigest != digest ||
+		if again, sameDigest, ok := operationalContentUnder(service, 1); !ok || sameDigest != digest ||
 			reflect.DeepEqual(again, content) {
 			t.Fatal("a write to content that was handed out reached what the Service would enforce")
 		}
 	})
+}
+
+// The v2 trust model fetch accepts one shape: an answer to the nonce it sent,
+// in the v2 format, with a sequence and lists inside their rules, signed under
+// the key, key ID and algorithm the Service verifies trust with. Each refused
+// answer is signed over its own fields in the canonical layout, so a fetch
+// that skipped the rule under test would accept it.
+func TestOperationalNoncedTrustModelFetch(t *testing.T) {
+	ctx := context.Background()
+	public, private, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, otherKey, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trust := egscontract.RuntimeTrustPolicy{
+		SignerPolicy:   egscontract.SignerPolicy{AllowedSigners: []string{"signer-b", " signer-a "}},
+		ArtifactPolicy: egscontract.ArtifactPolicy{RevokedArtifacts: []string{"sha256:" + strings.Repeat("d", 64)}},
+	}
+	const sequence = 7
+	otherNonce := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x77}, egscontract.NoncedTrustModelNonceBytes))
+	// layout is the canonical layout of model without its rules: the bytes a
+	// fetch that skipped them would verify.
+	layout := func(t *testing.T, model egscontract.NoncedTrustModel) []byte {
+		t.Helper()
+		lists, err := model.RuntimeTrust.CanonicalBytes()
+		if err != nil {
+			normalized := model.RuntimeTrust.Normalized()
+			lists, err = json.Marshal(struct {
+				ArtifactPolicy egscontract.ArtifactPolicy `json:"artifact_policy"`
+				SignerPolicy   egscontract.SignerPolicy   `json:"signer_policy"`
+			}{normalized.ArtifactPolicy, normalized.SignerPolicy})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		out, err := json.Marshal(struct {
+			Format       string          `json:"format"`
+			Nonce        string          `json:"nonce"`
+			RuntimeTrust json.RawMessage `json:"runtime_trust"`
+			Sequence     int64           `json:"sequence"`
+		}{model.Format, model.Nonce, lists, model.Sequence})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	type answer struct {
+		model                egscontract.NoncedTrustModel
+		key                  ed25519.PrivateKey
+		signed               []byte
+		keyID, algorithm     string
+		before, inModel, end string
+		status               int
+		raw                  []byte
+		// code is the status of an otherwise valid, validly signed answer.
+		code int
+	}
+	encode := func(t *testing.T, a answer) (int, []byte) {
+		t.Helper()
+		if a.status != 0 {
+			return a.status, a.raw
+		}
+		if a.raw != nil {
+			return http.StatusOK, a.raw
+		}
+		signed := a.signed
+		if signed == nil {
+			signed = layout(t, a.model)
+		}
+		body, err := json.Marshal(signedNoncedTrustModelResponse{TrustModel: a.model, Algorithm: a.algorithm, KeyID: a.keyID,
+			Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(a.key, signed))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(body)
+		text = "{" + a.before + text[1:]
+		text = strings.Replace(text, `"trust_model":{`, `"trust_model":{`+a.inModel, 1)
+		if a.code != 0 {
+			return a.code, []byte(text + a.end)
+		}
+		return http.StatusOK, []byte(text + a.end)
+	}
+	fetch := func(t *testing.T, make func(nonce string) answer) (egscontract.RuntimeTrustPolicy, int64, error, []string) {
+		t.Helper()
+		var mu sync.Mutex
+		var nonces []string
+		s := &Service{trustModelVerifier: &ed25519Verifier{algorithm: "ed25519", keyID: "fixture-egs", publicKey: public}}
+		s.egsClient = newResolvedPlanDependencyClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// The raw query, as EGS compares it (contracts.md §8).
+			nonce, exact := strings.CutPrefix(r.URL.RawQuery, egscontract.NoncedTrustModelNonceParameter+"=")
+			if r.Method != http.MethodGet || r.URL.Path != egscontract.NoncedTrustModelPath || !exact ||
+				!egscontract.ValidNoncedTrustModelNonce(nonce) {
+				t.Errorf("request is not one v2 trust model request with exactly nonce= and one valid nonce: %s %s", r.Method, r.URL)
+			}
+			mu.Lock()
+			nonces = append(nonces, nonce)
+			mu.Unlock()
+			status, body := encode(t, make(nonce))
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write(body)
+		}))
+		s.egsClient.client.Timeout = 5 * time.Second
+		lists, got, err := s.fetchVerifiedNoncedTrustModel(ctx)
+		return lists, got, err, nonces
+	}
+	valid := func(nonce string) answer {
+		return answer{model: egscontract.NoncedTrustModel{Format: egscontract.NoncedTrustModelFormat, Nonce: nonce,
+			RuntimeTrust: trust, Sequence: sequence}, key: private, keyID: "fixture-egs", algorithm: "ed25519"}
+	}
+	t.Run("control: a valid answer", func(t *testing.T) {
+		seen := map[string]bool{}
+		for range 2 {
+			lists, got, err, nonces := fetch(t, valid)
+			if err != nil || got != sequence || !reflect.DeepEqual(lists, trust.Normalized()) || len(nonces) != 1 {
+				t.Fatalf("valid answer refused: err=%v sequence=%d lists=%+v requests=%d", err, got, lists, len(nonces))
+			}
+			seen[nonces[0]] = true
+		}
+		if len(seen) != 2 {
+			t.Fatal("two fetches sent the same nonce")
+		}
+	})
+	for name, change := range map[string]func(a *answer, nonce string){
+		"answer to another nonce":  func(a *answer, _ string) { a.model.Nonce = otherNonce },
+		"no nonce":                 func(a *answer, _ string) { a.model.Nonce = "" },
+		"padded nonce":             func(a *answer, nonce string) { a.model.Nonce = nonce + "=" },
+		"v1 format":                func(a *answer, _ string) { a.model.Format = "execution-substrate.egs-trust-model/v1" },
+		"no format":                func(a *answer, _ string) { a.model.Format = "" },
+		"sequence zero":            func(a *answer, _ string) { a.model.Sequence = 0 },
+		"negative sequence":        func(a *answer, _ string) { a.model.Sequence = -1 },
+		"sequence above the limit": func(a *answer, _ string) { a.model.Sequence = egscontract.MaxTrustModelSequence + 1 },
+		"invalid lists": func(a *answer, _ string) {
+			a.model.RuntimeTrust.SignerPolicy.AllowedSigners = []string{"twice", "twice"}
+		},
+		"unknown field":                    func(a *answer, _ string) { a.before = `"extra":1,` },
+		"unknown field in the trust model": func(a *answer, _ string) { a.inModel = `"extra":1,` },
+		"trailing data":                    func(a *answer, _ string) { a.end = "{}" },
+		"signed by another key":            func(a *answer, _ string) { a.key = otherKey },
+		"another key ID":                   func(a *answer, _ string) { a.keyID = "other-egs" },
+		"another algorithm":                func(a *answer, _ string) { a.algorithm = "ed448" },
+		"signature over the bytes without a nonce": func(a *answer, _ string) {
+			signed, err := egscontract.SequencedTrustBytes(trust, sequence)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.signed = signed
+		},
+		"signature for another nonce": func(a *answer, _ string) {
+			other := a.model
+			other.Nonce = otherNonce
+			a.signed = layout(t, other)
+		},
+		"v1 answer": func(a *answer, _ string) {
+			canonical, err := trust.CanonicalBytes()
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.raw, err = json.Marshal(signedRuntimeTrustResponse{RuntimeTrust: trust, Algorithm: "ed25519", KeyID: "fixture-egs",
+				PayloadDigest: digestBytes(canonical), Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(private, canonical))})
+			if err != nil {
+				t.Fatal(err)
+			}
+		},
+		"status 503":   func(a *answer, _ string) { a.status, a.raw = http.StatusServiceUnavailable, []byte("{}") },
+		"empty answer": func(a *answer, _ string) { a.raw = []byte{} },
+		// A validly signed answer counts only under 200 (audit 01 of PR #109, O4).
+		"valid answer under status 500": func(a *answer, _ string) { a.code = http.StatusInternalServerError },
+		"valid answer under status 202": func(a *answer, _ string) { a.code = http.StatusAccepted },
+		"valid answer under status 203": func(a *answer, _ string) { a.code = http.StatusNonAuthoritativeInfo },
+	} {
+		t.Run(name, func(t *testing.T) {
+			lists, got, err, nonces := fetch(t, func(nonce string) answer {
+				a := valid(nonce)
+				change(&a, nonce)
+				return a
+			})
+			if err == nil || got != 0 || !reflect.DeepEqual(lists, egscontract.RuntimeTrustPolicy{}) || len(nonces) != 1 {
+				t.Fatalf("refused answer accepted or partly returned: err=%v sequence=%d lists=%+v requests=%d", err, got, lists, len(nonces))
+			}
+		})
+	}
+	t.Run("a Service without the dependency asks nothing", func(t *testing.T) {
+		for name, s := range map[string]*Service{
+			"no client":   {trustModelVerifier: &ed25519Verifier{algorithm: "ed25519", keyID: "fixture-egs", publicKey: public}},
+			"no verifier": {egsClient: newResolvedPlanDependencyClient(t, http.NotFoundHandler())},
+		} {
+			if _, got, err := s.fetchVerifiedNoncedTrustModel(ctx); err == nil || got != 0 {
+				t.Fatalf("%s: fetch answered: sequence=%d", name, got)
+			}
+		}
+	})
+}
+
+// The trust floor across restarts. Each restarted Service loads its lists at
+// startup and commissions or advances only under the sequence of a v2 trust
+// model with the same lists, and the store refuses a sequence below the
+// floor, or other lists under the floor's sequence. A Service whose EGS
+// serves lists other than the loaded ones writes nothing.
+func TestOperationalAdmissionTrustFloorAcrossRestarts(t *testing.T) {
+	ctx := context.Background()
+	f := makeOperationalFixture(t, "")
+	original := snapshotRuntimeTrustModel(*f.service.trustModel)
+	revoked := snapshotRuntimeTrustModel(original)
+	revoked.ArtifactPolicy.RevokedArtifacts = append(revoked.ArtifactPolicy.RevokedArtifacts, "sha256:"+strings.Repeat("e", 64))
+	if row := operationalAdmissionRowAt(t, f); row.Generation != 1 || row.Sequence != 1 {
+		t.Fatalf("control: the fixture is not at generation 1 under sequence 1: %+v", row)
+	}
+	restart := func(t *testing.T, loaded, served egscontract.RuntimeTrustPolicy, sequence int64) *Service {
+		t.Helper()
+		s, egs := operationalUncommissionedService(t, f, func(s *Service) { *s.trustModel = snapshotRuntimeTrustModel(loaded) })
+		egs.serveAt(served, sequence)
+		return s
+	}
+	unchanged := func(t *testing.T, s *Service, before operationalAdmissionRowState, what string) {
+		t.Helper()
+		if err := s.commissionOperationalAdmission(ctx, f.domain); err == nil {
+			t.Fatalf("%s: commission accepted", what)
+		}
+		if err := s.advanceOperationalAdmission(ctx, f.domain, before.Generation); err == nil {
+			t.Fatalf("%s: advance accepted", what)
+		}
+		if after := operationalAdmissionRowAt(t, f); after != before || operationalInstalledView(s).Installed() {
+			t.Fatalf("%s: the row or the view changed: before=%+v after=%+v", what, before, after)
+		}
+	}
+	// The revocation is published under sequence 2 and taken up.
+	newer := restart(t, revoked, revoked, 2)
+	if err := newer.advanceOperationalAdmission(ctx, f.domain, 1); err != nil {
+		t.Fatalf("control: the revocation under a higher sequence did not advance: %v", err)
+	}
+	raised := operationalAdmissionRowAt(t, f)
+	if raised.Generation != 2 || raised.Sequence != 2 || operationalInstalledView(newer).Sequence() != 2 {
+		t.Fatalf("control: the floor was not raised with the advance: %+v", raised)
+	}
+	// An EGS restarted from the old configuration serves the old lists under
+	// their old sequence, and a Service started against it loaded them.
+	unchanged(t, restart(t, original, original, 1), raised, "old lists under the old sequence")
+	// The same old lists, relabelled with the floor's sequence.
+	unchanged(t, restart(t, original, original, 2), raised, "other lists under the floor's sequence")
+	// A Service that loaded old lists while EGS now serves the current ones.
+	unchanged(t, restart(t, original, revoked, 2), raised, "loaded lists that EGS no longer serves")
+	// A Service that loaded the current lists while EGS serves the old ones.
+	unchanged(t, restart(t, revoked, original, 3), raised, "lists EGS does not serve")
+	// Controls: the current lists under the floor's sequence join, and the
+	// old lists published again under a higher sequence advance.
+	joined := restart(t, revoked, revoked, 2)
+	if err := joined.commissionOperationalAdmission(ctx, f.domain); err != nil || operationalAdmissionRowAt(t, f) != raised {
+		t.Fatalf("control: the current trust under the floor's sequence did not join: %v", err)
+	}
+	again := restart(t, original, original, 3)
+	if err := again.advanceOperationalAdmission(ctx, f.domain, 2); err != nil {
+		t.Fatalf("control: lists published again under a higher sequence did not advance: %v", err)
+	}
+	if row := operationalAdmissionRowAt(t, f); row.Generation != 3 || row.Sequence != 3 {
+		t.Fatalf("control: the floor did not follow the advance: %+v", row)
+	}
+}
+
+// A confirmation compares the sequence with the lists: the same lists under
+// another sequence, higher or lower, latch supersession like other lists do,
+// and the same lists under the view's sequence confirm. Each case holds a
+// view under sequence 2, taken by a Service that advanced the fixture's
+// domain to other lists, so that a lower sequence exists.
+func TestOperationalAdmissionConfirmationComparesTheSequence(t *testing.T) {
+	ctx := context.Background()
+	for name, sequence := range map[string]int64{"control: the view's sequence": 2, "a higher sequence": 3, "a lower sequence": 1} {
+		t.Run(name, func(t *testing.T) {
+			f := makeOperationalFixture(t, "")
+			s, egs := operationalProofServiceWithEGS(t, f, operationalAllowingChange)
+			if held := operationalInstalledView(s).Sequence(); held != 2 {
+				t.Fatalf("control: the view is held under sequence %d, want 2", held)
+			}
+			egs.serveAt(*s.trustModel, sequence)
+			s.confirmOperationalAdmission(ctx)
+			superseded := s.operational.Inspect(s).Superseded
+			_, current := s.currentOperationalAdmission(f.domain.realm)
+			if want := sequence != 2; superseded != want || current == want || egs.count() != 1 {
+				t.Fatalf("the same lists under sequence %d: superseded=%t current=%t trust requests=%d", sequence, superseded, current, egs.count())
+			}
+		})
+	}
 }
