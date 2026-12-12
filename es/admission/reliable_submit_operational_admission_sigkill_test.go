@@ -2,12 +2,15 @@ package admission
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -186,11 +189,12 @@ func TestOperationalAdmissionSIGKILLAtNamedWindows(t *testing.T) {
 			!killed.Materialized || killed.Posts != 0 || killed.Gets != 0 {
 			t.Fatalf("not killed between the stamp and the marker: %+v", killed)
 		}
-		stored := operationalStoredRun(t, f)
+		stored, residue := operationalStoredRun(t, f), operationalStageTree(t, f)
 		// The stamp's owner is gone: the stage is charged residue. A later
 		// owner attempts no cut, so it neither marks nor sends, asks neither
-		// Nomad nor the trust authority, evaluates no policy, keeps the stage
-		// as it is and returns the stored run as pending, with no reason.
+		// Nomad nor the trust authority, evaluates no policy, leaves the stage
+		// exactly as the kill left it (operationalStageTree) and returns the
+		// stored run as pending, with no reason.
 		for i := 0; i < 2; i++ {
 			requests := f.egs.count()
 			f.evaluated.Store(0)
@@ -200,6 +204,9 @@ func TestOperationalAdmissionSIGKILLAtNamedWindows(t *testing.T) {
 				out.operation != 0 || out.write != 0 || after != killed || f.egs.count() != requests || f.evaluated.Load() != 0 {
 				t.Fatalf("survivor %d after a kill before the marker: out=%s killed=%+v after=%+v trust requests=%d evaluated=%d",
 					i, operationalResultText(out), killed, after, f.egs.count()-requests, f.evaluated.Load())
+			}
+			if now := operationalStageTree(t, f); now != residue {
+				t.Fatalf("survivor %d changed the stage residue:\nafter the kill:\n%s\nnow:\n%s", i, residue, now)
 			}
 		}
 	})
@@ -315,4 +322,42 @@ func operationalStoredRun(t *testing.T, f *operationalFixture) string {
 		t.Fatalf("stage inventory after SIGKILL: %d %v", len(entries), err)
 	}
 	return entries[0].Name()
+}
+
+// operationalStageTree describes every entry under the staging folder, the
+// folder included, links not followed: its path, type and permission bits,
+// owner, inode, link count, size and modification time, and a file's SHA-256.
+// Two equal descriptions mean nothing in the stage was added, removed,
+// replaced, rewritten or touched in between.
+func operationalStageTree(t *testing.T, f *operationalFixture) string {
+	t.Helper()
+	var lines []string
+	err := filepath.WalkDir(f.domain.realm.staging, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		sys, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return fmt.Errorf("no stat of %s", path)
+		}
+		line := fmt.Sprintf("%s %v uid=%d gid=%d inode=%d links=%d size=%d modified=%d", path, info.Mode(), sys.Uid, sys.Gid,
+			sys.Ino, sys.Nlink, info.Size(), info.ModTime().UnixNano())
+		if info.Mode().IsRegular() {
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			line += fmt.Sprintf(" sha256=%x", sha256.Sum256(raw))
+		}
+		lines = append(lines, line)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(lines, "\n")
 }
