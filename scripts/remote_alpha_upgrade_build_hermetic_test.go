@@ -343,7 +343,7 @@ func TestAGSAndESUpgradesRefuseAccessControlListsOthersCouldWriteThrough(t *test
 			}, []string{"the temporary folder: %t/tmp: an entry of its access control list lets another account write (group:", ":everyone:12:allow:write,append)"}},
 			{"an entry that lets everyone write a file of GOROOT", func(t *testing.T, r *agsBuildRepo) string {
 				version := filepath.Join(r.state, "goroot", "VERSION")
-				if err := os.WriteFile(version, []byte("go1.26.5\n"), 0o644); err != nil {
+				if err := os.WriteFile(version, []byte("go1.26.12\n"), 0o644); err != nil {
 					t.Fatal(err)
 				}
 				macACL(t, version, "everyone allow write")
@@ -372,7 +372,7 @@ func TestAGSAndESUpgradesRefuseAccessControlListsOthersCouldWriteThrough(t *test
 		for _, tc := range cases {
 			t.Run(filepath.Base(script)+": "+tc.name, func(t *testing.T) {
 				r := newBuildRepo(t, script)
-				goBin := r.fakeGo("go1.26.5", r.commit, "false")
+				goBin := r.fakeGo("go1.26.12", r.commit, "false")
 				out := tc.set(t, r)
 				_, stderr, code := r.build(goBin, out, r.commit)
 				requireNoBuildRoot(t, r.tmp)
@@ -1198,7 +1198,7 @@ func TestAGSUpgradeBuildTakesModulesOnlyAsGoSumPinsThem(t *testing.T) {
 	}
 	repo := filepath.Join(base, "repo")
 	files := map[string]string{
-		"go.mod":          "module execution-substrate\n\ngo 1.26.5\n\nrequire " + dep + " " + version + "\n",
+		"go.mod":          "module execution-substrate\n\ngo 1.26.12\n\nrequire " + dep + " " + version + "\n",
 		"cmd/ags/main.go": "package main\n\nimport \"" + dep + "\"\n\nfunc main() { println(dep.Name) }\n",
 		"scripts/internal/agsconfigcheck/main.go": "package main\n\nfunc main() {}\n",
 		filepath.FromSlash(upgradeAGSPython):      mustRead(t, repoPath(upgradeAGSPython)),
@@ -1371,7 +1371,7 @@ func TestAGSUpgradeBuildTakesAShallowCheckoutWithGoTelemetryOff(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out))
 	}
-	write("go.mod", "module execution-substrate\n\ngo 1.26.5\n")
+	write("go.mod", "module execution-substrate\n\ngo 1.26.12\n")
 	write("cmd/ags/main.go", "package main\n\nfunc main() {}\n")
 	write("scripts/internal/agsconfigcheck/main.go", "package main\n\nfunc main() {}\n")
 	write(upgradeAGSPython, mustRead(t, repoPath(upgradeAGSPython)))

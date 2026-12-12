@@ -839,7 +839,7 @@ PAYLOAD_PACKAGES = {"es": "./cmd/es", "es-runtime-support": "./cmd/es-runtime-su
 # info, not only in provenance.json. esconfigcheck is a checker the upgrade
 # runs, not something it installs.
 STAMPED_PAYLOAD_FILES = ("es", "es-runtime-support")
-SUPPORTED_GO_VERSION = "go1.26.5"
+SUPPORTED_GO_VERSION = "go1.26.12"
 SUMMARY_SCHEMA = "execution-substrate.remote-alpha.es-upgrade-summary.v2"
 LEADER_WAIT_SECONDS = 90
 PLACEMENT_WAIT_SECONDS = 120

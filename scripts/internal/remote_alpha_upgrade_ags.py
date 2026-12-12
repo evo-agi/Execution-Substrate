@@ -113,7 +113,7 @@ CURL = "/usr/bin/curl"
 PROC = "/proc"
 CHILD_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
 
-SUPPORTED_GO_VERSION = "go1.26.5"
+SUPPORTED_GO_VERSION = "go1.26.12"
 # The payload: each file, the package it is built from, and whether apply
 # installs it. provenance.json names them all with their SHA-256. ags must
 # also name the commit in its own Go build info; agsconfigcheck is a checker
