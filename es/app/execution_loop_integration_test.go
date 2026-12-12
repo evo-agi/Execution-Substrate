@@ -41,6 +41,7 @@ type executionLoopResult struct {
 	Stdout   string
 	Stderr   string
 	ExitCode int
+	Workdir  string
 }
 
 func TestExecuteLoopScriptSuccessAndDeterministicDigests(t *testing.T) {
@@ -157,7 +158,114 @@ exit 7
 	}
 }
 
+// Box runs 59 and 60 (2026-12-06, finding F3): the loop could not run an
+// artifact that was already published. With --artifact-digest it runs that
+// artifact through the real AGS-published evidence and ES, publishes
+// nothing, and ES still checks the spec's derivation spec and output ID
+// against the artifact's evidence.
+func TestExecuteLoopScriptRunsAPublishedArtifactByDigest(t *testing.T) {
+	stack := startRuntimeIdentitySubmitStack(t)
+
+	specPath := writeExecutionLoopSpec(
+		t,
+		t.TempDir(),
+		"loop-by-digest",
+		`#!/bin/sh
+set -eu
+echo DIGEST-RUN-BANNER
+echo "APP_MODE=${APP_MODE}"
+echo "{\"artifact_digest\":\"${EXEC_ARTIFACT_DIGEST}\"}"
+`,
+		"build log by digest\n",
+	)
+	published := runExecutionLoopScript(t, stack, specPath, t.TempDir())
+	if published.ExitCode != 0 || !published.Summary.OK {
+		t.Fatalf("expected the publishing run to succeed, got exit=%d summary=%+v output=%s", published.ExitCode, published.Summary, published.Stdout)
+	}
+	digest := published.Summary.ArtifactDigest
+
+	// The spec of a run by digest holds only what that run reads: no
+	// payload, intent, build log or publish request.
+	var full map[string]any
+	if err := json.Unmarshal([]byte(mustReadFile(t, specPath)), &full); err != nil {
+		t.Fatalf("decode spec: %v", err)
+	}
+	digestSpec := func(t *testing.T, derivationSpec any, outputID string) string {
+		t.Helper()
+		spec := map[string]any{
+			"name":            "loop-by-digest",
+			"derivation_spec": derivationSpec,
+			"publish":         map[string]any{"derivation": map[string]any{"output_id": outputID}},
+			"prepare":         full["prepare"],
+			"submit":          full["submit"],
+		}
+		path := filepath.Join(t.TempDir(), "input.json")
+		if err := os.WriteFile(path, mustMarshalJSON(t, spec), 0o600); err != nil {
+			t.Fatalf("write spec: %v", err)
+		}
+		return path
+	}
+
+	byDigest := runExecutionLoopScriptWith(t, stack, t.TempDir(), false, "--artifact-digest", digest, digestSpec(t, full["derivation_spec"], "runtime"))
+	if byDigest.ExitCode != 0 || !byDigest.Summary.OK {
+		t.Fatalf("expected the run by digest to succeed, got exit=%d summary=%+v output=%s", byDigest.ExitCode, byDigest.Summary, byDigest.Stdout)
+	}
+	if byDigest.Summary.ArtifactDigest != digest || byDigest.Summary.DerivationSpecDigest != published.Summary.DerivationSpecDigest {
+		t.Fatalf("run by digest summary %+v, want artifact %s and derivation spec %s", byDigest.Summary, digest, published.Summary.DerivationSpecDigest)
+	}
+	if byDigest.Summary.IntentDigest != "" || byDigest.Summary.BuildLogDigest != "" {
+		t.Fatalf("run by digest summary names publish inputs: %+v", byDigest.Summary)
+	}
+	if !strings.Contains(byDigest.Logs, "DIGEST-RUN-BANNER") || !strings.Contains(byDigest.Logs, `{"artifact_digest":"`+digest+`"}`) {
+		t.Fatalf("run by digest logs lack the workload's output for %s: %q", digest, byDigest.Logs)
+	}
+	if !strings.Contains(byDigest.Stdout, "publish: skipped artifact_digest="+digest) {
+		t.Fatalf("run by digest does not say it skipped publish: %s", byDigest.Stdout)
+	}
+	for _, name := range []string{"publish.json", "publish-response.json"} {
+		if _, err := os.Stat(filepath.Join(byDigest.Workdir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("run by digest wrote %s (err %v)", name, err)
+		}
+	}
+
+	// A spec whose derivation spec or output ID differs from the artifact's
+	// evidence is refused by ES at prepare, before any run.
+	changed := map[string]any{}
+	for key, value := range full["derivation_spec"].(map[string]any) {
+		changed[key] = value
+	}
+	changed["constraints_profile"] = "another-profile"
+	for _, tc := range []struct {
+		name string
+		spec string
+		want string
+	}{
+		{"derivation spec", digestSpec(t, changed, "runtime"), "derivation_spec_digest does not match artifact evidence"},
+		{"output ID", digestSpec(t, full["derivation_spec"], "another-output"), "output_id does not match artifact evidence"},
+	} {
+		mismatch := runExecutionLoopScriptWith(t, stack, t.TempDir(), false, "--artifact-digest", digest, tc.spec)
+		if mismatch.ExitCode == 0 || mismatch.Summary.OK {
+			t.Fatalf("%s: expected ES to refuse what is not the artifact's, got exit=%d summary=%+v", tc.name, mismatch.ExitCode, mismatch.Summary)
+		}
+		if mismatch.Summary.FailedPhase != "prepare" || mismatch.Summary.FailureCategory != "invalid input" ||
+			mismatch.Summary.ErrorCode != "invalid_request" || mismatch.Summary.HTTPStatus == nil || *mismatch.Summary.HTTPStatus != 400 ||
+			mismatch.Summary.RunID != "" {
+			t.Fatalf("%s: expected a 400 invalid_request refusal at prepare filed as invalid input, got %+v", tc.name, mismatch.Summary)
+		}
+		if !strings.Contains(mismatch.Summary.Message, tc.want) {
+			t.Fatalf("%s: expected the refusal to say %q, got %+v", tc.name, tc.want, mismatch.Summary)
+		}
+	}
+}
+
 func runExecutionLoopScript(t *testing.T, stack *submitStack, specPath string, workdirBase string) executionLoopResult {
+	t.Helper()
+	return runExecutionLoopScriptWith(t, stack, workdirBase, true, specPath)
+}
+
+// runExecutionLoopScriptWith runs the loop with the given arguments. Without
+// withAGS it sets no AGS_URL, as a run by digest needs none.
+func runExecutionLoopScriptWith(t *testing.T, stack *submitStack, workdirBase string, withAGS bool, args ...string) executionLoopResult {
 	t.Helper()
 
 	operatorCertPath, operatorKeyPath := writeLeafCertificateFiles(
@@ -182,16 +290,24 @@ func runExecutionLoopScript(t *testing.T, stack *submitStack, specPath string, w
 	repoRoot := executionPlatformRepoRoot(t)
 	scriptPath := filepath.Join(repoRoot, "scripts", "60_execute_loop.sh")
 
-	cmd := exec.Command(scriptPath, specPath)
+	cmd := exec.Command(scriptPath, args...)
 	cmd.Dir = repoRoot
-	cmd.Env = append(os.Environ(),
-		"AGS_URL=https://"+stack.fixture.agsServerName+":"+agsPort,
+	var env []string
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, "AGS_URL=") {
+			env = append(env, entry)
+		}
+	}
+	if withAGS {
+		env = append(env, "AGS_URL=https://"+stack.fixture.agsServerName+":"+agsPort)
+	}
+	cmd.Env = append(env,
 		"ES_URL=https://"+stack.fixture.esServerName+":"+esPort,
 		"AGS_RESOLVE="+stack.fixture.agsServerName+":"+agsPort+":"+agsHost,
 		"ES_RESOLVE="+stack.fixture.esServerName+":"+esPort+":"+esHost,
 		"CA_CERT="+stack.fixture.runtimeCAPath,
-		"OPERATOR_CERT="+operatorCertPath,
-		"OPERATOR_KEY="+operatorKeyPath,
+		"CALLER_CERT="+operatorCertPath,
+		"CALLER_KEY="+operatorKeyPath,
 		"WORKDIR_BASE="+workdirBase,
 	)
 
@@ -226,8 +342,9 @@ func runExecutionLoopScript(t *testing.T, stack *submitStack, specPath string, w
 		t.Fatalf("decode summary: %v body=%s", err, string(summaryBytes))
 	}
 
+	// A run that fails before submit has no logs.
 	logsBytes, err := os.ReadFile(logsPath)
-	if err != nil {
+	if err != nil && !(errors.Is(err, os.ErrNotExist) && !summary.OK && summary.RunID == "") {
 		t.Fatalf("read logs: %v", err)
 	}
 
@@ -237,6 +354,7 @@ func runExecutionLoopScript(t *testing.T, stack *submitStack, specPath string, w
 		Stdout:   string(output),
 		Stderr:   "",
 		ExitCode: exitCode,
+		Workdir:  workdir,
 	}
 }
 
