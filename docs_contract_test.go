@@ -15379,17 +15379,25 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 		"ES asks EGS for that trust at each admission, so a revocation applies to the next request.")
 	assertContainsNone(t, "README", readme, "ES loads that trust once, when it starts.", "(at startup)")
 	assertContainsAll(t, "revocation runbook live trust steps", runbook,
-		"Step 2 also raises `publication.update_revision` by one: a running ES refuses a changed list under a value it has already accepted, and then refuses every request until EGS serves a higher one",
+		"**A revocation takes effect once EGS restarts with the new list; ES needs no restart.** EGS reads its config file when it starts ([cmd/egs/main.go](../../cmd/egs/main.go)). ES asks EGS for its signed list at each prepare and submit and decides under that answer, so the first request after EGS's restart is refused (function `currentTrustModel` in [es/admission/service.go](../../es/admission/service.go)). While EGS is down, ES refuses every request. Step 2 also raises `publication.update_revision` by one: a running ES refuses a changed list under a value it has already accepted, and then refuses every request until EGS serves a higher one ([.docs/system_overview/contracts.md](../../.docs/system_overview/contracts.md), section 8). The private reliable-submit path, which no production caller uses yet, never applies a new list while running: when EGS's list changes, it stops admitting and stays stopped until ES restarts and that path is commissioned or advanced again ([.docs/execution_lifecycle/reliable_submit_operational_handoff.md](../../.docs/execution_lifecycle/reliable_submit_operational_handoff.md), sections \"Admission content, digest, token and view\" and \"Freshness\").",
+		"# A running ES refuses changed lists under a sequence it has already # accepted, so every change raises publication.update_revision by one.",
+		"Expect `active`, and no `decode config` or `runtime_trust` error in the journal lines. The wait matters: a unit that exits on a bad config can still show `active` for a moment.",
 		"Expect `added; the file keeps its owner and mode`, then `publication.update_revision raised from <n> to <n+1>`, then the two lists with your entry at the end.",
 		"Requests that reach ES while EGS restarts fail with HTTP 503 and the code `trust_model_unavailable`, and can be sent again once EGS is up.",
-		"A prepare that still succeeds means EGS did not restart after step 2, the host runs an ES older than the rule in \"What is it?\", or the value in the list is not the artifact digest or the key ID of that artifact's seal (failure table).",
-		"| Step 4 fails with HTTP 503 and `trust_model_unavailable` | ES refuses what EGS serves now.",
+		"Expect the prepare to fail with HTTP 403 and the code `artifact_revoked` (or `signer_revoked` for a revoked key). A prepare that still succeeds means EGS did not restart after step 2, the host runs an ES older than the rule in \"What is it?\", or the value in the list is not the artifact digest or the key ID of that artifact's seal (failure table). A prepare that fails with HTTP 503 and `trust_model_unavailable` means ES refuses what EGS serves now (failure table).",
+		"| Step 2 exits with \"publication.update_revision is not a whole number from 1 to 9007199254740990, so it cannot be raised\" | `publication.update_revision` is missing, not a whole number, or at EGS's largest value. EGS refuses to start with the first two | Repair the file with the tool that wrote it; nothing was changed |",
+		"| Step 4 fails with HTTP 503 and `trust_model_unavailable` | ES refuses what EGS serves now. `journalctl -u es.service` names the reason on a line that starts with `es admission: trust model unavailable:` | If it says EGS serves an older sequence, or other lists under a sequence ES already used, a tool other than steps 2 and 6 changed the file and lowered `publication.update_revision` or did not raise it: repair the file with that tool, with the value above the sequence the line names, not with an editor, and repeat step 3. If it shows `validate trust model v2:` and a revoked digest, ES refuses that spelling although EGS accepted it, as an EGS older than ES does: run the check below, then step 2 with `ACTION=remove` and that entry, and `ACTION=add` with the digest if it must stay revoked, and repeat step 3. If EGS does not answer, check that `egs.service` is `active` |",
 		"If both are right, restart ES with `sudo systemctl restart es.service` and repeat step 4 |",
-		"The command cannot tell which ES the host runs, so it asks `systemctl` whether `egs.service` and `es.service` are active and ES started after EGS")
+		"A digest added to `egs.json` is in effect once EGS restarts (step 3) for an ES that asks EGS at each request, and only once ES restarts after EGS for an older ES, which read the list only when it started. The command cannot tell which ES the host runs, so it asks `systemctl` whether `egs.service` and `es.service` are active and ES started after EGS, and asks the running EGS for the list it serves, with ES's client certificate. Once EGS has answered, it asks `systemctl` again: if EGS or ES restarted or changed state in between, the list it read may not be the one ES holds. It exits 0 only when every revoked digest in `egs.json` is carried over and in effect.",
+		"- `to add: <digest> (carries over <old digest>, publisher <SPIFFE ID>, registry <name>)`: add `<digest>` with step 2 (`ACTION=add`, `KIND=artifact`, `VALUE=<digest>`). Add every such digest, restart EGS as in step 3 and then ES with `sudo systemctl restart es.service`, and run the command again.",
+		"- `not served: <digest> is in egs.json, but the list EGS serves does not hold it`: the digest was added after EGS last started. Restart EGS (step 3) and then ES (`sudo systemctl restart es.service`), and run the block again.",
+		"- This procedure edits the lists the current code reads. It is interim: the planned owner-policy work moves revocations out of `egs.json`.",
+		"- **2026-12-12:** ES asks EGS for the list at each prepare and submit (backlog SEC-1), so a revocation takes effect once EGS restarts and step 3 no longer restarts ES. Step 2 raises `publication.update_revision` by one with every change, because a running ES now refuses changed lists under an unchanged value. Step 7's command still requires ES to have started after EGS, because it cannot tell an older ES from a newer one.")
 	assertContainsNone(t, "revocation runbook live trust steps", runbook,
 		"ES fetches EGS's signed list once, when it starts",
 		"as ES does when it starts.",
-		"Only then restart ES:")
+		"Only then restart ES:",
+		"moves revocations out of `egs.json` and lets ES apply them without a restart.")
 }
 
 // The v2 trust model and the trust floor of the reliable-submit admission row
@@ -15430,8 +15438,7 @@ func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 	assertContainsNone(t, "EGS boundary of the v2 route", boundaries,
 		"at each confirmation, and refuses a sequence below its stored floor")
 	assertContainsAll(t, "v2 trust model decision", decisions,
-		"The v2 trust model is a behavior-changing slice on the EGS seam, versioned as D1c requires",
-		"ES reads only it: at startup, for each admission and on its private reliable-submit path.",
+		"- The v2 trust model is a behavior-changing slice on the EGS seam, versioned as D1c requires: EGS serves `GET /v2/trust-model` beside the unchanged v1 route, signing the v1 signer and artifact lists, a sequence taken from `publication.update_revision`, and the nonce ES sent with the request (`.docs/system_overview/contracts.md`, section 8). It answers the reliable-submit commissioning prerequisite `CP-ROLLBACK` (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, section 8). ES reads only it: at startup, for each admission and on its private reliable-submit path. `publication.update_revision` is signed there as the sequence and stays unsigned metadata in the v1 response. Its `v2` versions the trust-model resource and is not the EGS v2 of the Workstream D design. It carries no authorization, runtime-handoff or admission facts, and it leaves with the v1 route when a versioned Workstream D contract replaces EGS's current trust publication.",
 		"- Live trust (backlog SEC-1): each ES admission asks EGS for the v2 trust model and decides under that answer, so a revocation reaches the next admission without an ES restart. ES keeps the newest sequence it accepted in memory and refuses older trust while it runs; an EGS that does not answer, or an answer ES refuses, refuses the admission with 503 `trust_model_unavailable`. EGS is therefore a dependency of every admission. ES keeps no cache and no timer: a time-to-live of a few seconds would save one loopback request per admission and add a window in which a revoked artifact is still admitted, a clock and cache state (`.docs/system_overview/contracts.md`, section 8).")
 	assertContainsNone(t, "v2 trust model decision", decisions,
 		"Only ES's private reliable-submit path reads it; ordinary ES startup still reads the v1 route.")
@@ -15460,8 +15467,6 @@ func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 	assertContainsAll(t, "revocation runbook sequence note", runbook,
 		"Steps 2 and 6 raise `publication.update_revision` by one whenever they change the file, because ES refuses changed lists under an unchanged value (`.docs/system_overview/configuration.md`, EGS).")
 	assertContainsAll(t, "revocation runbook live trust", runbook,
-		"**A revocation takes effect once EGS restarts with the new list; ES needs no restart.**",
-		"ES asks EGS for its signed list at each prepare and submit and decides under that answer, so the first request after EGS's restart is refused",
 		"### 3. Restart EGS",
 		"ES needs no restart: its next prepare or submit asks EGS for the new list.")
 	assertContainsNone(t, "revocation runbook live trust", runbook,
