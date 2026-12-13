@@ -1469,10 +1469,7 @@ func TestFindMarkdownGoVersionsFindsEachForm(t *testing.T) {
 // markdownGoVersionAllowed lists, so a move of the baseline cannot leave a
 // document naming the old release in those forms.
 func TestMarkdownGoVersionsMatchGoMod(t *testing.T) {
-	goVersion := regexp.MustCompile(`(?m)^go (\d+\.\d+\.\d+)$`).FindStringSubmatch(mustRead(t, "go.mod"))
-	if goVersion == nil {
-		t.Fatal("go.mod has no go line with a full release")
-	}
+	goVersion := goModRelease(t)
 	files, _ := repositoryFiles(t)
 	markdown := map[string]string{}
 	for _, path := range files {
@@ -1483,7 +1480,7 @@ func TestMarkdownGoVersionsMatchGoMod(t *testing.T) {
 	if len(markdown) == 0 {
 		t.Fatal("found no tracked Markdown files")
 	}
-	for _, problem := range markdownGoVersionProblems(markdown, goVersion[1], markdownGoVersionAllowed) {
+	for _, problem := range markdownGoVersionProblems(markdown, goVersion, markdownGoVersionAllowed) {
 		t.Error(problem)
 	}
 }

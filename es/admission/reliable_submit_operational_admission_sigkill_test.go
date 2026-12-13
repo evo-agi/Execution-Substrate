@@ -2,14 +2,18 @@ package admission
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"execution-substrate/es/admission/internal/reliablesubmit"
 )
@@ -119,12 +123,13 @@ func TestOperationalAdmissionSIGKILLAtRandomInstants(t *testing.T) {
 	t.Logf("outcomes: %v", outcomes)
 }
 
-// TestOperationalAdmissionSIGKILLAtNamedWindows kills a child process at the
-// two instants of the dispatch window that the random-instant tests reach only
-// by chance: after the first marker's COMMIT and before the registration POST,
-// and after Nomad stored the job and before the child stored its receipt. Each
-// window has one required outcome, so a change of timing cannot silently stop
-// testing it.
+// TestOperationalAdmissionSIGKILLAtNamedWindows kills a child process at
+// three instants that the random-instant tests reach only by chance: the two
+// of the dispatch window, after the first marker's COMMIT and before the
+// registration POST, and after Nomad stored the job and before the child
+// stored its receipt; and the one that leaves stage residue, after the
+// stamp's COMMIT and before the first marker. Each window has one required
+// outcome, so a change of timing cannot silently stop testing it.
 func TestOperationalAdmissionSIGKILLAtNamedWindows(t *testing.T) {
 	if os.Getenv("ES_OPERATIONAL_CHILD_FIXTURE") != "" {
 		t.Skip("parent only")
@@ -161,6 +166,49 @@ func TestOperationalAdmissionSIGKILLAtNamedWindows(t *testing.T) {
 				t.Fatalf("survivor %d after a kill before the POST: out=%s after=%+v", i, operationalResultText(out), after)
 			}
 			gets = after.Gets
+		}
+	})
+	t.Run("stamp committed before the marker", func(t *testing.T) {
+		f, _, _ := operationalSeedAt(t, reliablesubmit.OperationalEstablish)
+		fixture := f.childFixture()
+		fixture.HoldBeforeMarker = true
+		child, kill := startNamedWindowChild(t, fixture)
+		select {
+		case <-child.held:
+		case logs := <-child.result:
+			t.Fatalf("child stopped before its hold:\n%s", logs)
+		case <-time.After(60 * time.Second):
+			t.Fatal("child hold timeout")
+		}
+		kill() // exec.CommandContext sends SIGKILL
+		logs := <-child.result
+		if strings.Contains(logs, "--- PASS: TestOperationalHandoffChildProcess") {
+			t.Fatalf("child survived its kill:\n%s", logs)
+		}
+		killed := operationalStateAfterKill(t, f)
+		if killed.Claims != 1 || !killed.Stamp || killed.Marker || killed.Receipt || killed.StageEntries != 1 ||
+			!killed.Materialized || killed.Posts != 0 || killed.Gets != 0 {
+			t.Fatalf("not killed between the stamp and the marker: %+v", killed)
+		}
+		stored, residue := operationalStoredRun(t, f), operationalStageTree(t, f)
+		// The stamp's owner is gone: the stage is charged residue. A later
+		// owner attempts no cut, so it neither marks nor sends, asks neither
+		// Nomad nor the trust authority, evaluates no policy, leaves the stage
+		// exactly as the kill left it (operationalStageTree) and returns the
+		// stored run as pending, with no reason.
+		for i := 0; i < 2; i++ {
+			requests := f.egs.count()
+			f.evaluated.Store(0)
+			out := f.service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
+			after := operationalPrestageStateAt(t, f)
+			if out.kind != operationalPending || out.reason != reliablesubmit.OperationalReasonNone || out.run != stored || out.receipt.Valid() ||
+				out.operation != 0 || out.write != 0 || after != killed || f.egs.count() != requests || f.evaluated.Load() != 0 {
+				t.Fatalf("survivor %d after a kill before the marker: out=%s killed=%+v after=%+v trust requests=%d evaluated=%d",
+					i, operationalResultText(out), killed, after, f.egs.count()-requests, f.evaluated.Load())
+			}
+			if now := operationalStageTree(t, f); now != residue {
+				t.Fatalf("survivor %d changed the stage residue:\nafter the kill:\n%s\nnow:\n%s", i, residue, now)
+			}
 		}
 	})
 	t.Run("job registered before the receipt", func(t *testing.T) {
@@ -275,4 +323,40 @@ func operationalStoredRun(t *testing.T, f *operationalFixture) string {
 		t.Fatalf("stage inventory after SIGKILL: %d %v", len(entries), err)
 	}
 	return entries[0].Name()
+}
+
+// operationalStageTree describes every entry under the staging folder, the
+// folder included, links not followed, with the fields the stage custody check
+// compares (platformStatSnapshotStable) and more: path, device, inode, type and
+// permission bits, owner, link count, size, modification and change time, and
+// a file's SHA-256. Any write to an entry's bytes or inode moves its change
+// time, which no system call sets back, so two equal descriptions mean no entry
+// was added, removed, replaced, written or otherwise changed in between.
+func operationalStageTree(t *testing.T, f *operationalFixture) string {
+	t.Helper()
+	var lines []string
+	err := filepath.WalkDir(f.domain.realm.staging, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		var st unix.Stat_t
+		if err := unix.Lstat(path, &st); err != nil {
+			return err
+		}
+		line := fmt.Sprintf("%s dev=%d inode=%d mode=%o uid=%d gid=%d links=%d size=%d modified=%d.%09d changed=%d.%09d",
+			path, st.Dev, st.Ino, st.Mode, st.Uid, st.Gid, st.Nlink, st.Size, st.Mtim.Sec, st.Mtim.Nsec, st.Ctim.Sec, st.Ctim.Nsec)
+		if entry.Type().IsRegular() {
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			line += fmt.Sprintf(" sha256=%x", sha256.Sum256(raw))
+		}
+		lines = append(lines, line)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(lines, "\n")
 }
