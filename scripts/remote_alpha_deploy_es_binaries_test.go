@@ -647,11 +647,12 @@ remote_alpha_deploy_es_binaries_main --apply --summary-path %q
 }
 
 // esBinaryDeploymentApplyRun is what one apply did: its fixture, its summary
-// (nil when it wrote none), the call log of systemctl and curl in order, and
-// the helper's output and error.
+// path and backup root, its summary (nil when it wrote none), the call log of
+// systemctl and curl in order, and the helper's output and error.
 type esBinaryDeploymentApplyRun struct {
 	fixture     esBinaryDeploymentFixture
 	summaryPath string
+	backupRoot  string
 	summary     map[string]any
 	calls       []string
 	output      []byte
@@ -674,6 +675,13 @@ type esBinaryDeploymentApplyOptions struct {
 	prepare     func(f esBinaryDeploymentFixture) []string
 	// beforeRun gets the summary path before apply runs.
 	beforeRun func(summaryPath string)
+	// summaryFolder, when not empty, is the folder under the run's
+	// temporary folder that holds the summary; apply's check makes it. When
+	// empty, the summary sits in the temporary folder itself.
+	summaryFolder string
+	// plant gets the summary's folder and the backup root before apply
+	// runs, before the check makes either.
+	plant func(summaryFolder, backupRoot string)
 }
 
 func runESBinaryDeploymentApplyWith(t *testing.T, o esBinaryDeploymentApplyOptions) esBinaryDeploymentApplyRun {
@@ -687,7 +695,8 @@ func runESBinaryDeploymentApplyWith(t *testing.T, o esBinaryDeploymentApplyOptio
 	fixture := setupESBinaryDeploymentFixture(t, tmpDir)
 	setupFakeESBinaryDeploymentCommands(t, fakeBin, fixture)
 	callLog := filepath.Join(tmpDir, "calls.log")
-	summaryPath := filepath.Join(tmpDir, "apply-summary.json")
+	summaryPath := filepath.Join(tmpDir, o.summaryFolder, "apply-summary.json")
+	backupRoot := filepath.Join(tmpDir, "backup-root")
 	shellBody := o.shell + esBinaryDeploymentExpectedSliceShell(fixture)
 	if waitSeconds != "" {
 		shellBody += "remote_alpha_deploy_es_binaries_health_wait_seconds=" + waitSeconds + "\n"
@@ -695,7 +704,7 @@ func runESBinaryDeploymentApplyWith(t *testing.T, o esBinaryDeploymentApplyOptio
 	shellBody += fmt.Sprintf("remote_alpha_deploy_es_binaries_main --apply --summary-path %q\n", summaryPath)
 	env := []string{
 		"REMOTE_ALPHA_TEST_MUTATION_LOG_PATH=" + fixture.MutationLogPath,
-		"REMOTE_ALPHA_TEST_BACKUP_ROOT=" + filepath.Join(tmpDir, "backup-root"),
+		"REMOTE_ALPHA_TEST_BACKUP_ROOT=" + backupRoot,
 		"REMOTE_ALPHA_TEST_CALL_LOG=" + callLog,
 	}
 	if prepare != nil {
@@ -704,8 +713,11 @@ func runESBinaryDeploymentApplyWith(t *testing.T, o esBinaryDeploymentApplyOptio
 	if o.beforeRun != nil {
 		o.beforeRun(summaryPath)
 	}
+	if o.plant != nil {
+		o.plant(filepath.Dir(summaryPath), backupRoot)
+	}
 	output, err := runSourcedESBinaryDeploymentHelper(t, envWithPath(fakeBin, env...), shellBody)
-	run := esBinaryDeploymentApplyRun{fixture: fixture, summaryPath: summaryPath, output: output, err: err}
+	run := esBinaryDeploymentApplyRun{fixture: fixture, summaryPath: summaryPath, backupRoot: backupRoot, output: output, err: err}
 	if data, readErr := os.ReadFile(callLog); readErr == nil && strings.TrimSpace(string(data)) != "" {
 		run.calls = strings.Split(strings.TrimSpace(string(data)), "\n")
 	}
@@ -1055,6 +1067,71 @@ func TestRemoteAlphaESBinaryDeploymentApplyWritesTheSummaryThroughAHardLink(t *t
 	}
 	if mode := linkedInfo.Mode().Perm(); mode != 0o644 {
 		t.Fatalf("the hard-linked file is mode %04o, want 0644", mode)
+	}
+}
+
+// Apply checks the summary's folder and the backup root with
+// remote_alpha_prepare_output_dir before it runs anything: a folder planted as
+// a symbolic link to another folder is refused before apply reads the unit,
+// so nothing is backed up, installed, restarted or written, in the link's
+// target or anywhere else. TestRemoteAlphaOutputDirCallsCheckTheFoldersTheyWrite
+// pins only each call's text and count; this test fails when a call moves
+// after apply's first write (#120 check 03, mutant K6).
+func TestRemoteAlphaESBinaryDeploymentApplyChecksItsFoldersBeforeItWrites(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		// summaryFolder is the run's summary folder (see
+		// esBinaryDeploymentApplyOptions).
+		summaryFolder string
+		// planted picks the folder that becomes the link.
+		planted func(summaryFolder, backupRoot string) string
+	}{
+		{name: "the summary's folder", summaryFolder: "summary", planted: func(summaryFolder, _ string) string { return summaryFolder }},
+		{name: "the backup root", planted: func(_, backupRoot string) string { return backupRoot }},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			victim := t.TempDir()
+			var link string
+			run := runESBinaryDeploymentApplyWith(t, esBinaryDeploymentApplyOptions{waitSeconds: "5", summaryFolder: tc.summaryFolder, plant: func(summaryFolder, backupRoot string) {
+				link = tc.planted(summaryFolder, backupRoot)
+				if err := os.Symlink(victim, link); err != nil {
+					t.Fatal(err)
+				}
+			}})
+			if run.err == nil {
+				t.Fatalf("apply passed with %s planted as a symbolic link:\n%s", link, run.output)
+			}
+			want := "remote alpha output folder: " + link + " is not a directory or is a symbolic link"
+			if !strings.Contains(string(run.output), want) {
+				t.Fatalf("apply did not refuse the planted folder:\n%s\nwant %q", run.output, want)
+			}
+			requireEmptyDir(t, victim)
+			if len(run.calls) != 0 {
+				t.Fatalf("apply ran before it refused the planted folder: %q", run.calls)
+			}
+			if got := readIfExists(run.fixture.ConfigCheckLog); got != "<missing>" {
+				t.Fatalf("a payload config check ran before apply refused the planted folder: %q", got)
+			}
+			for path, want := range map[string]string{
+				run.fixture.LiveESBinaryPath: "old es live binary\n",
+				run.fixture.LiveRuntimePath:  "old runtime live binary\n",
+			} {
+				if got := readIfExists(path); got != want {
+					t.Fatalf("%s changed: %q, want %q", path, got, want)
+				}
+			}
+			if run.summary != nil {
+				t.Fatalf("apply wrote a summary: %v", run.summary)
+			}
+			if entries, err := os.ReadDir(run.backupRoot); err == nil && len(entries) != 0 {
+				t.Fatalf("apply wrote a backup: %v", entries)
+			} else if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
