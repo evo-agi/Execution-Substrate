@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -110,16 +111,19 @@ func TestSupportedLocalSetupScriptBootstrapsRealSPIREAndVaultDevTarget(t *testin
 	if spireTarball := strings.TrimSpace(os.Getenv("SUPPORTED_LOCAL_TEST_SPIRE_TARBALL")); spireTarball != "" {
 		command.Env = append(command.Env, "SUPPORTED_LOCAL_PREBUILT_SPIRE_TARBALL="+spireTarball)
 	}
-	output, err := command.CombinedOutput()
-	if err != nil {
-		t.Fatalf("run supported-local setup: %v output=%s", err, string(output))
-	}
-
+	// Setup starts SPIRE and Vault in the background and leaves them running.
+	// The cleanup is registered before setup runs, so that a setup that fails
+	// after it started one of them does not leave it holding its port for
+	// the next run. A process that setup never started has no PID file.
 	t.Cleanup(func() {
 		stopProcessFromPIDFile(t, filepath.Join(proofDir, "vault-dev.pid"))
 		stopProcessFromPIDFile(t, filepath.Join(proofDir, "spire-agent.pid"))
 		stopProcessFromPIDFile(t, filepath.Join(proofDir, "spire-server.pid"))
 	})
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("run supported-local setup: %v output=%s", err, string(output))
+	}
 
 	managedSecretsPath := filepath.Join(proofDir, "managed-secrets.conf")
 	info, err := os.Stat(managedSecretsPath)
@@ -565,6 +569,111 @@ func newSupportedLocalProofWorkspace(t *testing.T) string {
 		t.Logf("keeping workspace temp dir: %s", dir)
 	}
 	return dir
+}
+
+// The setup script's wait for a SPIRE socket runs with sleep replaced by a
+// counter, so that each case shows how many pauses of 0.1 seconds the wait
+// made: it waits past the old bound of 50 pauses for a socket that comes
+// late, stops at once and names the exit status when the process it waits
+// for has ended, and gives up after 600 pauses, at least 60 seconds, when
+// the socket never comes. A socket that is there ends the wait even when its
+// process has ended since. The function runs as setup runs it, with errexit
+// on, and the exit status is the one of the shell that called it.
+func TestSupportedLocalSetupWaitsForASPIRESocketUntilItAppearsTheProcessEndsOrTheBound(t *testing.T) {
+	repo := executionPlatformRepoRoot(t)
+	script := filepath.Join(repo, "scripts", "72_supported_local_setup.sh")
+	const body = `
+sleeps=0
+sleep() {
+  sleeps=$((sleeps + 1))
+  if [[ "${sleeps}" == "${SOCKET_AFTER}" ]]; then
+    python3 -I -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${SOCKET}"
+  fi
+}
+if [[ "${PROCESS}" == ended ]]; then
+  (exit 7) &
+  pid=$!
+  for _ in $(seq 1 500); do
+    kill -0 "${pid}" 2>/dev/null || break
+    command sleep 0.01
+  done
+else
+  command sleep 300 &
+  pid=$!
+fi
+trap 'status=$?; kill "${pid}" 2>/dev/null || true; echo "exit=${status} sleeps=${sleeps}"' EXIT
+if [[ "${SOCKET_AFTER}" == 0 ]]; then
+  python3 -I -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${SOCKET}"
+fi
+wait_for_unix_socket "${SOCKET}" "SPIRE server admin socket" "${pid}" "${LOG}"
+echo returned`
+	for _, tc := range []struct {
+		name, process, socketAfter string
+		want                       []string
+	}{
+		{"comes after the old bound", "running", "51", []string{"^returned\nexit=0 sleeps=51\n$"}},
+		{"never comes", "running", "never", []string{
+			"^SPIRE server admin socket did not appear at SOCKET within 60 seconds; see LOG\nexit=1 sleeps=600\n$"}},
+		{"process ended", "ended", "never", []string{
+			"^SPIRE server admin socket did not appear at SOCKET: its process ended with status 7; see LOG\nexit=1 sleeps=0\n$"}},
+		{"there although the process ended", "ended", "0", []string{"^returned\nexit=0 sleeps=0\n$"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A short directory: a socket path has a length limit.
+			dir, err := os.MkdirTemp("", "sock")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			socket := filepath.Join(dir, "api.sock")
+			log := filepath.Join(dir, "spire-server.log")
+			output, err := auditScriptSource(t, script, body,
+				"EXECUTION_SUBSTRATE_REPO_ROOT="+repo, "SOCKET="+socket, "LOG="+log,
+				"PROCESS="+tc.process, "SOCKET_AFTER="+tc.socketAfter)
+			text := strings.ReplaceAll(strings.ReplaceAll(string(output), socket, "SOCKET"), log, "LOG")
+			for _, want := range tc.want {
+				if !regexp.MustCompile(want).MatchString(text) {
+					t.Errorf("output does not match %q: err=%v\n%s", want, err, text)
+				}
+			}
+		})
+	}
+}
+
+// start_spire_server and start_spire_agent hand the wait the process they
+// started and its log: with a SPIRE binary that ends at once, each fails
+// before the bound and names the binary's exit status and its log. Each
+// still writes a process ID to its PID file first.
+func TestSupportedLocalSetupStartsSPIREAndStopsWaitingWhenItEnds(t *testing.T) {
+	repo := executionPlatformRepoRoot(t)
+	script := filepath.Join(repo, "scripts", "72_supported_local_setup.sh")
+	const body = `
+sleeps=0
+sleep() { sleeps=$((sleeps + 1)); command sleep 0.01; }
+mkdir -p "${PROOF}/bin"
+printf '#!/bin/sh\nexit 5\n' > "${PROOF}/bin/spire-${PART}"
+chmod 755 "${PROOF}/bin/spire-${PART}"
+trap 'status=$?; echo "exit=${status} below_bound=$((sleeps < 600)) pid_file=$(cat "${PROOF}/pid")"' EXIT
+if [[ "${PART}" == server ]]; then
+  start_spire_server "${PROOF}" "${PROOF}/server.log" "${PROOF}/pid"
+else
+  start_spire_agent "${PROOF}" token "${PROOF}/agent.log" "${PROOF}/pid"
+fi
+echo returned`
+	for _, tc := range []struct{ part, want string }{
+		{"server", "^==> starting proof-scoped SPIRE server\nSPIRE server admin socket did not appear at PROOF/spire-server/private/api.sock: its process ended with status 5; see PROOF/server.log\nexit=1 below_bound=1 pid_file=[0-9]+\n$"},
+		{"agent", "^==> starting proof-scoped SPIRE agent\nSPIRE Workload API socket did not appear at PROOF/spire-agent/public/api.sock: its process ended with status 5; see PROOF/agent.log\nexit=1 below_bound=1 pid_file=[0-9]+\n$"},
+	} {
+		t.Run(tc.part, func(t *testing.T) {
+			proof := t.TempDir()
+			output, err := auditScriptSource(t, script, body,
+				"EXECUTION_SUBSTRATE_REPO_ROOT="+repo, "PROOF="+proof, "PART="+tc.part)
+			text := strings.ReplaceAll(string(output), proof, "PROOF")
+			if !regexp.MustCompile(tc.want).MatchString(text) {
+				t.Errorf("output does not match %q: err=%v\n%s", tc.want, err, text)
+			}
+		})
+	}
 }
 
 func writeFakeCommand(t *testing.T, path string) {
