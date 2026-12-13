@@ -252,9 +252,11 @@ route, stays with each service and is described in that service's section.
   match). A path that is not in canonical form never reaches authorization.
 - ARS, AGS, and ES read a request body only after they have authenticated the
   caller and authorized it for the route. A refused caller gets its `401` or
-  `403` with none of its body read by the service, whatever its length, so a
-  caller that may not use a route never learns its size limit (sections 5 and
-  6, and `.docs/execution_lifecycle/contracts.md` for ES).
+  `403` before the service reads any of its body, so a caller that may not use
+  a route never learns its size limit (sections 5 and 6, and
+  `.docs/execution_lifecycle/contracts.md` for ES). Go's HTTP server may then
+  read and discard up to 524,289 bytes of the unread body (all of a declared
+  body under 256 KiB), as it does for any refused request.
 - ARS, AGS, and ES check and match their path-prefix allowlists with the one
   shared package `internal/callerallowlist`. A configured prefix must be the
   path of a SPIFFE ID that this section accepts, without its leading slash,

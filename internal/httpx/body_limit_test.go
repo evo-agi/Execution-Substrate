@@ -212,14 +212,19 @@ type wrappedWriter struct {
 	http.ResponseWriter
 }
 
+// refuseHeader makes the test's handler refuse the request before it reads
+// any of the body, as a service refuses a caller it does not allow.
+const refuseHeader = "Refuse-Caller"
+
 // sendUntilRefused sends a PUT with a body of size bytes on a new
-// connection to addr, declaring its length or chunked, and keeps sending
+// connection to addr, declaring its length or chunked, and refused by the
+// handler before it reads the body when refuse is true, and keeps sending
 // until the body ends or the server stops taking it. It returns the answer's
 // status and the server's side of the connection, once the server has read
 // all it will: when closes is true, after the server closed the connection
 // on its own while the client was still sending; otherwise after the client
 // closed it.
-func sendUntilRefused(t *testing.T, addr string, accepted chan *countingConn, size int, chunked, closes bool) (int, *countingConn) {
+func sendUntilRefused(t *testing.T, addr string, accepted chan *countingConn, size int, chunked, refuse, closes bool) (int, *countingConn) {
 	t.Helper()
 	for len(accepted) > 0 {
 		<-accepted
@@ -239,9 +244,14 @@ func sendUntilRefused(t *testing.T, addr string, accepted chan *countingConn, si
 	sent := make(chan struct{})
 	go func() {
 		defer close(sent)
-		head := fmt.Sprintf("PUT / HTTP/1.1\r\nHost: test\r\nContent-Length: %d\r\n\r\n", size)
+		head := "PUT / HTTP/1.1\r\nHost: test\r\n"
+		if refuse {
+			head += refuseHeader + ": yes\r\n"
+		}
 		if chunked {
-			head = "PUT / HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n"
+			head += "Transfer-Encoding: chunked\r\n\r\n"
+		} else {
+			head += fmt.Sprintf("Content-Length: %d\r\n\r\n", size)
 		}
 		if _, err := io.WriteString(client, head); err != nil {
 			return
@@ -296,9 +306,11 @@ func sendUntilRefused(t *testing.T, addr string, accepted chan *countingConn, si
 // body that has more than 256 KiB left, and otherwise at most 256 KiB and one
 // byte more as it writes the answer and, in Go 1.26.5, 256 KiB more as it
 // finishes the request (Go 1.26.12 reads nothing more then), and then closes
-// the connection. The bound is the larger, Go 1.26.5's. The client keeps
-// sending until the server closes the connection, so a server that read on
-// would be counted.
+// the connection. The bound is the larger, Go 1.26.5's. A handler that
+// refuses the request before it reads any of the body, as a service refuses
+// a caller, gets the same bound from net/http, which then also reads all of
+// a declared body under 256 KiB. The client keeps sending until the server
+// closes the connection, so a server that read on would be counted.
 func TestARefusedBodyGetsItsAnswerAndTheServerReadsABoundedPartOfIt(t *testing.T) {
 	t.Parallel()
 
@@ -312,6 +324,10 @@ func TestARefusedBodyGetsItsAnswerAndTheServerReadsABoundedPartOfIt(t *testing.T
 		slack        = 16 << 10
 	)
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(refuseHeader) != "" {
+			WriteText(wrappedWriter{ResponseWriter: w}, http.StatusForbidden, "refused")
+			return
+		}
 		w = wrappedWriter{ResponseWriter: w}
 		if _, err := ReadBody(w, r, limit); BodyTooLarge(err) {
 			WriteText(w, http.StatusRequestEntityTooLarge, "too large")
@@ -330,14 +346,22 @@ func TestARefusedBodyGetsItsAnswerAndTheServerReadsABoundedPartOfIt(t *testing.T
 		chunked bool
 		status  int
 		maxRead int64
+		refuse  bool
 		closes  bool
 	}{
-		{"declared at the limit", limit, false, http.StatusOK, limit + slack, false},
-		{"chunked at the limit", limit, true, http.StatusOK, limit + slack, false},
-		{"declared one byte over the limit", limit + 1, false, http.StatusRequestEntityTooLarge, limit + 1 + slack, false},
-		{"chunked one byte over the limit", limit + 1, true, http.StatusRequestEntityTooLarge, limit + 1 + slack, false},
-		{"declared far over the limit", 64 << 20, false, http.StatusRequestEntityTooLarge, slack, true},
-		{"chunked far over the limit", 64 << 20, true, http.StatusRequestEntityTooLarge, limit + 1 + afterHandler + slack, true},
+		{"declared at the limit", limit, false, http.StatusOK, limit + slack, false, false},
+		{"chunked at the limit", limit, true, http.StatusOK, limit + slack, false, false},
+		{"declared one byte over the limit", limit + 1, false, http.StatusRequestEntityTooLarge, limit + 1 + slack, false, false},
+		{"chunked one byte over the limit", limit + 1, true, http.StatusRequestEntityTooLarge, limit + 1 + slack, false, false},
+		{"declared far over the limit", 64 << 20, false, http.StatusRequestEntityTooLarge, slack, false, true},
+		{"chunked far over the limit", 64 << 20, true, http.StatusRequestEntityTooLarge, limit + 1 + afterHandler + slack, false, true},
+		// A refused caller: the handler reads none of the body, and
+		// net/http reads all of a declared body under 256 KiB, none of a
+		// longer one, and of a chunked one the same as after a size
+		// refusal.
+		{"refused caller, declared under 256 KiB", 100 << 10, false, http.StatusForbidden, 100<<10 + slack, true, false},
+		{"refused caller, declared far over", 64 << 20, false, http.StatusForbidden, slack, true, true},
+		{"refused caller, chunked far over", 64 << 20, true, http.StatusForbidden, afterHandler + slack, true, true},
 	} {
 		// Go's own client gets the answer.
 		var body io.Reader = bytes.NewReader(make([]byte, tc.size))
@@ -347,6 +371,9 @@ func TestARefusedBodyGetsItsAnswerAndTheServerReadsABoundedPartOfIt(t *testing.T
 		request, err := http.NewRequest(http.MethodPut, server.URL, body)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if tc.refuse {
+			request.Header.Set(refuseHeader, "yes")
 		}
 		response, err := server.Client().Do(request)
 		if err != nil {
@@ -362,7 +389,7 @@ func TestARefusedBodyGetsItsAnswerAndTheServerReadsABoundedPartOfIt(t *testing.T
 		}
 
 		// A client that keeps sending: what the server reads in all.
-		status, conn := sendUntilRefused(t, server.Listener.Addr().String(), accepted, tc.size, tc.chunked, tc.closes)
+		status, conn := sendUntilRefused(t, server.Listener.Addr().String(), accepted, tc.size, tc.chunked, tc.refuse, tc.closes)
 		if status != tc.status {
 			t.Fatalf("%s: a client that keeps sending got %d, want %d", tc.name, status, tc.status)
 		}

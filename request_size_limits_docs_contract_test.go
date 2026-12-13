@@ -50,7 +50,8 @@ func TestRequestSizeLimitsDocsContract(t *testing.T) {
 
 	callerSection := compactText(systemOverviewContractSection(t, "## 3A. Caller Authentication Contract", "## 3B. Known Signing Key Contract"))
 	assertContainsAll(t, "contracts.md section 3A caller check before the body", callerSection,
-		"ARS, AGS, and ES read a request body only after they have authenticated the caller and authorized it for the route. A refused caller gets its `401` or `403` with none of its body read by the service, whatever its length, so a caller that may not use a route never learns its size limit (sections 5 and 6, and `.docs/execution_lifecycle/contracts.md` for ES).",
+		"ARS, AGS, and ES read a request body only after they have authenticated the caller and authorized it for the route. A refused caller gets its `401` or `403` before the service reads any of its body, so a caller that may not use a route never learns its size limit (sections 5 and 6, and `.docs/execution_lifecycle/contracts.md` for ES).",
+		"Go's HTTP server may then read and discard up to "+discarded+" bytes of the unread body (all of a declared body under 256 KiB), as it does for any refused request.",
 	)
 	assertContainsAll(t, "contracts.md job lookup", compactText(mustRead(t, ".docs/system_overview/contracts.md")),
 		"Nomad job lookup remains explicitly unbounded but one-document because the job summary echoes `Task.Env` and the rest of the job, and no rule bounds that echo: caller-environment aggregates are bounded by the 256 KiB `:prepare` and `:submit` request body, but the echo also carries ES's own job fields and environment entries.",
@@ -142,14 +143,15 @@ func groupedDigits(n int) string {
 }
 
 // staleCallerEnvironmentClaim matches the wordings that gave the caller
-// environment's totals as unbounded, hyphenated or not and in any letter
-// case, in a document's compacted text. ES's 256 KiB :prepare and :submit
-// request body bounds them.
-var staleCallerEnvironmentClaim = regexp.MustCompile(`(?i)caller[- ]environment (?:aggregates? |totals? )?(?:are|is|remains?|stays?) (?:currently |still )?unbounded|caller[- ]environment count/value/aggregate`)
+// environment's totals as unbounded, in a document's compacted text: with
+// or without the hyphen, in any letter case, and wherever a line breaks,
+// also right after the hyphen or a slash, where compacting leaves a space.
+// ES's 256 KiB :prepare and :submit request body bounds those totals.
+var staleCallerEnvironmentClaim = regexp.MustCompile(`(?i)caller(?:- ?| )environment (?:aggregates? |totals? )?(?:are|is|remains?|stays?) (?:currently |still )?unbounded|caller(?:- ?| )environment count/ ?value/ ?aggregate`)
 
 // TestNoDocGivesCallerEnvironmentTotalsAsUnbounded searches every Markdown
-// file of the repository, so that no copy of the old wording survives
-// anywhere and a new one fails.
+// file of the repository for the old wordings, in every form its rows list,
+// so that a copy of one fails wherever it is and however its lines wrap.
 func TestNoDocGivesCallerEnvironmentTotalsAsUnbounded(t *testing.T) {
 	for _, stale := range []string{
 		"caller-environment aggregates are unbounded",
@@ -158,6 +160,19 @@ func TestNoDocGivesCallerEnvironmentTotalsAsUnbounded(t *testing.T) {
 		"Caller Environment Aggregates Remain Unbounded",
 		"caller-environment aggregates remain\n  unbounded",
 		"a separate caller-environment count/value/aggregate budget decision",
+		// Lines broken right after the hyphen or a slash, as these docs
+		// wrap; the last is the lifecycle contract's sentence at ce7ff80.
+		"admitted caller-\nenvironment aggregates are currently unbounded",
+		"a separate caller-environment count/\nvalue/aggregate budget decision",
+		"A universal job-\n  summary cap requires\n  a separate caller-environment count/value/\n  aggregate budget decision.",
+		"a separate caller-\n  environment count/value/aggregate budget decision",
+		"a separate caller environment count/value/aggregate budget decision",
+		// One row for each other form the pattern names.
+		"caller-environment totals are unbounded",
+		"the caller-environment aggregate is unbounded",
+		"the caller environment remains unbounded",
+		"caller-environment aggregates stay unbounded",
+		"caller-environment aggregates are still unbounded",
 	} {
 		if !staleCallerEnvironmentClaim.MatchString(compactText(stale)) {
 			t.Errorf("the search misses %q", stale)
