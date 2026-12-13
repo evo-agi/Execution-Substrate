@@ -1264,13 +1264,19 @@ Its signed `trust_model` shape:
   When EGS does not answer, or its answer breaks a rule of this section, the
   admission is refused with 503 `trust_model_unavailable` and ES logs the
   reason on one line. ES has no fallback, neither the v1 route nor lists it
-  accepted earlier. ES waits for each such answer at most
+  accepted earlier. ES waits for the trust model of each Prepare, each Submit
+  and each `GET /health` at most
   `dependencies.execution_governance.timeout_seconds` or four fifths of
-  `http.write_timeout_seconds`, whichever is shorter, so the caller receives
-  the 503, or `GET /health` its answer, before the write timeout closes the
-  connection. A hung EGS therefore holds each admission that long (4 s with
-  5 s for both) before it is refused, and a slow EGS adds its delay to each
-  admission.
+  `http.write_timeout_seconds`, whichever is shorter. The write timeout runs
+  from the moment ES has read the request headers, so a caller that sends its
+  whole request at once receives the 503, or `GET /health` its answer, before
+  the write timeout closes the connection. A caller whose request body arrives
+  one fifth of the write timeout or more after its headers gets no answer
+  while EGS hangs. A hung EGS therefore holds each Prepare and Submit that
+  long (4 s with 5 s for both) before it is refused, and a slow EGS adds its
+  delay to each admission. The keyed handoff's own trust reads, the
+  confirmation of a delivery and the read that creates its admission view,
+  wait for the EGS timeout only; that path has no caller yet.
 - Limits of this rule: the newest sequence lives only in memory, so a
   restarted ES accepts whatever sequence EGS signs; and a revocation stops no
   run that ES admitted before it. ES's private reliable-submit path

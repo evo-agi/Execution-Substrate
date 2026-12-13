@@ -399,6 +399,91 @@ func TestAcceptTrustModelRefusesListsItCannotEncode(t *testing.T) {
 	}
 }
 
+// egsAnswer is what a hung EGS sends before it stops answering.
+type egsAnswer int
+
+const (
+	egsSendsNothing egsAnswer = iota
+	egsSendsHeadersOnly
+	egsDripsABody
+)
+
+// hangEGS puts a real HTTP EGS behind the fixture's Service that never
+// finishes its answer until the test ends, with the given client timeout, and
+// returns the record of the deadlines the client's requests carried. The
+// synthetic EGS cannot hang this way: it answers in the caller's goroutine,
+// where no context can end its wait.
+func hangEGS(t *testing.T, f *admissionTrustFixture, clientTimeout time.Duration, answer egsAnswer) *sentDeadlines {
+	t.Helper()
+	release := make(chan struct{})
+	hung := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if answer != egsSendsNothing {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+		}
+		if answer == egsDripsABody {
+			_, _ = w.Write([]byte("{"))
+			w.(http.Flusher).Flush()
+			tick := time.NewTicker(50 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				select {
+				case <-release:
+					return
+				case <-r.Context().Done():
+					return
+				case <-tick.C:
+					if _, err := w.Write([]byte(" ")); err != nil {
+						return
+					}
+					w.(http.Flusher).Flush()
+				}
+			}
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(hung.Close)
+	t.Cleanup(func() { close(release) })
+	base, err := url.Parse(hung.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := &sentDeadlines{next: hung.Client().Transport}
+	f.service.egsClient = &dependencyClient{baseURL: base, client: &http.Client{Timeout: clientTimeout, Transport: sent}}
+	return sent
+}
+
+// sentDeadlines records, for each request the EGS client sends, the time its
+// context had left when it was sent: the limit of that trust read, which
+// http.Client also applies to the request's context when its own timeout is
+// shorter. A request without a deadline is recorded as -1.
+type sentDeadlines struct {
+	next http.RoundTripper
+	mu   sync.Mutex
+	left []time.Duration
+}
+
+func (d *sentDeadlines) RoundTrip(r *http.Request) (*http.Response, error) {
+	left := time.Duration(-1)
+	if deadline, ok := r.Context().Deadline(); ok {
+		left = time.Until(deadline)
+	}
+	d.mu.Lock()
+	d.left = append(d.left, left)
+	d.mu.Unlock()
+	return d.next.RoundTrip(r)
+}
+
+func (d *sentDeadlines) recorded() []time.Duration {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]time.Duration(nil), d.left...)
+}
+
 // A caller that goes away ends the trust read: an admission, a health check
 // and a startup whose context ends while EGS hangs return at once, without
 // waiting for the EGS client's timeout.
@@ -428,23 +513,7 @@ func TestATrustReadEndsWhenItsCallerGoesAway(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newAdmissionTrustFixture(t)
 			_ = captureLog(t)
-			// A real HTTP EGS that answers nothing until the test ends: the
-			// synthetic EGS answers in the caller's goroutine, where no
-			// context can end its wait.
-			release := make(chan struct{})
-			hung := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				select {
-				case <-release:
-				case <-r.Context().Done():
-				}
-			}))
-			t.Cleanup(hung.Close)
-			t.Cleanup(func() { close(release) })
-			base, err := url.Parse(hung.URL)
-			if err != nil {
-				t.Fatal(err)
-			}
-			f.service.egsClient = &dependencyClient{baseURL: base, client: &http.Client{Timeout: 5 * time.Second}}
+			hangEGS(t, f, 5*time.Second, egsSendsNothing)
 			// A write timeout as ES runs with, longer than the EGS timeout, so
 			// only the caller can end the read early.
 			f.service.cfg.HTTP.WriteTimeoutSeconds = 30
@@ -458,6 +527,68 @@ func TestATrustReadEndsWhenItsCallerGoesAway(t *testing.T) {
 				t.Fatalf("returned %v after its caller went away; the trust read did not end with the caller", took)
 			}
 		})
+	}
+}
+
+// The trust read of each Prepare, each Submit and each health check ends at
+// the EGS client timeout or four fifths of http.write_timeout_seconds,
+// whichever is shorter (.docs/system_overview/contracts.md, section 8), for
+// any write timeout, and also while EGS sends a status but no body, or drips
+// a body. Submit shares Prepare's read (prepareAdmission). A write timeout of
+// zero sets no limit. The read timeout differs from the write timeout in
+// every row, so a bound taken from the wrong setting fails. The deadline the
+// EGS request carried pins the bound itself; the time the call took shows
+// that the bound ends it. (From check 02.)
+func TestTheTrustReadEndsAtFourFifthsOfTheWriteTimeout(t *testing.T) {
+	_ = captureLog(t)
+	for _, row := range []struct {
+		name          string
+		writeSeconds  int
+		clientTimeout time.Duration
+		answer        egsAnswer
+		want          time.Duration
+	}{
+		{"write 1 s", 1, 10 * time.Second, egsSendsNothing, 800 * time.Millisecond},
+		{"write 2 s", 2, 10 * time.Second, egsSendsNothing, 1600 * time.Millisecond},
+		{"write 5 s", 5, 10 * time.Second, egsSendsNothing, 4 * time.Second},
+		{"write 5 s, EGS sends headers only", 5, 10 * time.Second, egsSendsHeadersOnly, 4 * time.Second},
+		{"write 5 s, EGS drips a body", 5, 10 * time.Second, egsDripsABody, 4 * time.Second},
+		{"write 30 s, EGS timeout 1 s is shorter", 30, time.Second, egsSendsNothing, time.Second},
+		{"write 1 s, EGS timeout 500 ms is shorter", 1, 500 * time.Millisecond, egsSendsNothing, 500 * time.Millisecond},
+		{"write 0 sets no limit, EGS timeout 1.5 s", 0, 1500 * time.Millisecond, egsSendsNothing, 1500 * time.Millisecond},
+	} {
+		for _, call := range []string{"prepare", "health"} {
+			t.Run(row.name+"/"+call, func(t *testing.T) {
+				t.Parallel()
+				f := newAdmissionTrustFixture(t)
+				sent := hangEGS(t, f, row.clientTimeout, row.answer)
+				f.service.cfg.HTTP.WriteTimeoutSeconds = row.writeSeconds
+				f.service.cfg.HTTP.ReadTimeoutSeconds = row.writeSeconds + 7
+				sequence, lists := f.held()
+				started := time.Now()
+				switch call {
+				case "prepare":
+					assertAdmissionError(t, f.prepare(), http.StatusServiceUnavailable, "trust_model_unavailable")
+				case "health":
+					if f.service.Health(context.Background()).TrustModelLoaded {
+						t.Fatal("health reports a trust model while EGS hangs")
+					}
+				}
+				// The time left when the request was sent is at most the
+				// bound, and less only by the moments the call spent before
+				// sending it.
+				if left := sent.recorded(); len(left) != 1 || left[0] > row.want || left[0] < row.want-100*time.Millisecond {
+					t.Fatalf("the EGS request carried a deadline %v away (one request each), want %v", left, row.want)
+				}
+				// A deadline never fires early; 400 ms covers a loaded runner.
+				if took := time.Since(started); took < row.want-20*time.Millisecond || took > row.want+400*time.Millisecond {
+					t.Fatalf("the trust read ended after %v, want %v", took, row.want)
+				}
+				if heldSequence, heldLists := f.held(); heldSequence != sequence || heldLists != lists {
+					t.Fatal("a trust read that ended at its bound changed what the Service holds")
+				}
+			})
+		}
 	}
 }
 
