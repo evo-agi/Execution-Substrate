@@ -19,7 +19,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -39,6 +38,7 @@ import (
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/contracts/runtimeconfig"
+	"execution-substrate/internal/testports"
 	"execution-substrate/internal/testutil"
 )
 
@@ -140,14 +140,13 @@ type rotationE2EHost struct {
 	ports map[string]int
 }
 
+// rotationE2EPort returns a port from ags/app's own part of the test port
+// range (package testports). Each service keeps its port across the
+// restarts of the rotation, so the port has to stay free while the service
+// is down, and nothing that binds port 0 or connects out can take it there.
 func rotationE2EPort(t *testing.T) int {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
+	return testports.Reserve(t, testports.AGSApp)
 }
 
 // in is the host for a subtest: its helpers fail t, not the parent test.
