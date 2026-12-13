@@ -144,14 +144,16 @@ func groupedDigits(n int) string {
 
 // staleCallerEnvironmentClaim matches the wordings that gave the caller
 // environment's totals as unbounded, in a document's compacted text: with
-// or without the hyphen, in any letter case, and wherever a line breaks,
-// also right after the hyphen or a slash, where compacting leaves a space.
+// or without the hyphen, in any letter case, and with a line break at a
+// space or right after the hyphen or a slash, where compacting leaves a
+// space.
 // ES's 256 KiB :prepare and :submit request body bounds those totals.
 var staleCallerEnvironmentClaim = regexp.MustCompile(`(?i)caller(?:- ?| )environment (?:aggregates? |totals? )?(?:are|is|remains?|stays?) (?:currently |still )?unbounded|caller(?:- ?| )environment count/ ?value/ ?aggregate`)
 
 // TestNoDocGivesCallerEnvironmentTotalsAsUnbounded searches every Markdown
 // file of the repository for the old wordings, in every form its rows list,
-// so that a copy of one fails wherever it is and however its lines wrap.
+// so that a copy of one fails wherever it is, with its lines broken at a
+// space or right after the hyphen or a slash.
 func TestNoDocGivesCallerEnvironmentTotalsAsUnbounded(t *testing.T) {
 	for _, stale := range []string{
 		"caller-environment aggregates are unbounded",
@@ -173,6 +175,8 @@ func TestNoDocGivesCallerEnvironmentTotalsAsUnbounded(t *testing.T) {
 		"the caller environment remains unbounded",
 		"caller-environment aggregates stay unbounded",
 		"caller-environment aggregates are still unbounded",
+		"the caller-environment total is unbounded",
+		"the caller environment stays unbounded",
 	} {
 		if !staleCallerEnvironmentClaim.MatchString(compactText(stale)) {
 			t.Errorf("the search misses %q", stale)
