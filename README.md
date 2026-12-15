@@ -21,7 +21,7 @@ flowchart LR
         ES["ES"]
         ARS[("ARS")]
         EGS["EGS"]
-        Nomad["Nomad<br/>schedules"]
+        Nomad["Nomad"]
         SPIRE["SPIRE"]
         Vault["Vault"]
         Task["Docker container<br/>runs the workload"]
