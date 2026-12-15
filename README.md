@@ -27,8 +27,8 @@ flowchart LR
         Task["Docker container<br/>(workload)"]
     end
 
-    Publisher -->|"sign and publish"| AGS
-    AGS -->|"store"| ARS
+    Publisher -->|"publish"| AGS
+    AGS -->|"sign and store"| ARS
     Caller -->|"prepare<br/>submit<br/>status<br/>cancel"| ES
     ES -->|"read package<br/>read evidence"| ARS
     ES -->|"read trust<br/>(at startup)"| EGS
