@@ -24,7 +24,7 @@ flowchart LR
         Nomad["Nomad"]
         SPIRE["SPIRE"]
         Vault["Vault"]
-        Task["Docker container<br/>runs the workload"]
+        Task["Docker container<br/>(workload)"]
     end
 
     Publisher -->|"publish"| AGS
