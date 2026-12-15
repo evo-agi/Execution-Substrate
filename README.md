@@ -17,13 +17,13 @@ flowchart LR
     Caller(["Caller"])
 
     subgraph Host["Your Linux host or VM"]
-        AGS["AGS<br/>signs evidence"]
-        ES["ES<br/>admits and submits"]
-        ARS[("ARS<br/>stores packages")]
-        EGS["EGS<br/>trusted signers"]
+        AGS["AGS"]
+        ES["ES"]
+        ARS[("ARS")]
+        EGS["EGS"]
         Nomad["Nomad<br/>schedules"]
-        SPIRE["SPIRE<br/>identity"]
-        Vault["Vault<br/>secrets"]
+        SPIRE["SPIRE"]
+        Vault["Vault"]
         Task["Docker container<br/>runs the workload"]
     end
 
