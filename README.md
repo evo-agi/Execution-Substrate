@@ -34,8 +34,8 @@ flowchart LR
     ES -->|"read trust<br/>(at startup)"| EGS
     ES -->|"submit job"| Nomad
     Nomad -->|"schedule"| Task
-    SPIRE -.->|"inject identity"| Task
-    Vault -.->|"inject secrets"| Task
+    SPIRE -.->|"read identity"| Task
+    Vault -.->|"read secrets"| Task
 ```
 
 ARS is the Artifact Registry Service, AGS the Artifact Governance Service, EGS
