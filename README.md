@@ -17,25 +17,25 @@ flowchart LR
     Caller(["Caller"])
 
     subgraph Host["Your Linux host or VM"]
-        AGS["AGS<br/>signs evidence"]
-        ES["ES<br/>admits and submits"]
-        ARS[("ARS<br/>stores packages")]
-        EGS["EGS<br/>trusted signers"]
-        Nomad["Nomad<br/>schedules"]
-        SPIRE["SPIRE<br/>identity"]
-        Vault["Vault<br/>secrets"]
-        Task["Docker container<br/>runs the workload"]
+        AGS["AGS"]
+        ES["ES"]
+        ARS["ARS"]
+        EGS["EGS"]
+        Nomad["Nomad"]
+        SPIRE["SPIRE"]
+        Vault["Vault"]
+        Task["Docker container<br/>(workload)"]
     end
 
-    Publisher -->|"publish"| AGS
+    Publisher -->|"sign and publish"| AGS
     AGS -->|"store"| ARS
     Caller -->|"prepare<br/>submit<br/>status<br/>cancel"| ES
     ES -->|"read package<br/>read evidence"| ARS
     ES -->|"read trust<br/>(at startup)"| EGS
     ES -->|"submit job"| Nomad
-    Nomad --> Task
-    SPIRE -.->|"identity"| Task
-    Vault -.->|"secrets"| Task
+    Nomad -->|"schedule"| Task
+    SPIRE -.->|"inject identity"| Task
+    Vault -.->|"inject secrets"| Task
 ```
 
 ARS is the Artifact Registry Service, AGS the Artifact Governance Service, EGS
