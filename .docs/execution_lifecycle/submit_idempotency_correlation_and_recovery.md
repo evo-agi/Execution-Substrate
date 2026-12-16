@@ -1329,8 +1329,9 @@ The following seams remain open:
 - caller namespace refinement beyond authenticated identity;
 - how the claim and tombstone caps are set, and the default retention window;
 - the rest of the 202 answer: the field that carries the response schema
-  identifier, whether the unkeyed answer's `success`, `submitted`, `status` and
-  `authority_handoff` stay, and the fields of the receipt;
+  identifier, which waits on how ES names its schema fields
+  ([naming rules](../system_overview/naming.md) section 5), and the fields of
+  the receipt;
 - later Coordinator consumer mapping.
 
 ## 18. Selected Public Wiring
@@ -1352,8 +1353,13 @@ schema `execution-substrate.reliable-submit-response/v1`; a refusal keeps ES's
 error body (`success`, `error`, `code`) and adds `submission_outcome`. The one
 exception is the caller-authorization refusal, which comes before the request
 is read and carries no `submission_outcome`. A `run_id` is disclosed only to
-the same authorized caller and only after assignment. The rest of the 202 body
-is still open (section 17).
+the same authorized caller and only after assignment. A 202 answer keeps
+`success: true` and carries no `submitted` or `status` field, because
+`submission_outcome` says the same (owner decisions of 2026-12-16). An
+`accepted` answer gives the caller its receipt in `receipt`, and a 202 answer
+that carries the run's authority handoff names it `run_authority`. The field
+that carries the response schema identifier and the fields of the receipt are
+still open (section 17).
 
 | `submission_outcome` | Meaning for this body and key | Caller action |
 | --- | --- | --- |
