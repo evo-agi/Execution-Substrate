@@ -322,7 +322,8 @@ if [[ -e "$s/slow-es-polls" ]] && (( starts >= 1 )); then
   n=$(cat "$s/slow-es-polls")
   if (( n > 0 )); then echo $(( n - 1 )) > "$s/slow-es-polls"; answer "" 503; fi
 fi
-body="" code=200
+# Another URL (ES's contract) answers with a JSON body, as ES does.
+body='{"contract":"stand-in"}' code=200
 if [[ "$url" == */health ]]; then
   body='{"status":"healthy","ready":true}'
   [[ -e "$s/health-code-$port" ]] && code="$(cat "$s/health-code-$port")"

@@ -79,7 +79,7 @@ var healthRecords = func() []struct{ name, code, body, record string } {
 	}
 }()
 
-// The ES upgrade's check passes ES's ready answer as ES writes it, and
+// The ES upgrade's check passes ES's ready answer laid out over several lines, and
 // refuses, naming what ES answered, every 200 that is not ready.
 func TestRemoteAlphaUpgradeESCheckRequiresAReadyHealthAnswer(t *testing.T) {
 	helper := buildESConfigCheck(t)
@@ -89,7 +89,7 @@ func TestRemoteAlphaUpgradeESCheckRequiresAReadyHealthAnswer(t *testing.T) {
 	h.mark("es-health-body", indentedJSON(t, esHealthBody(true)))
 	report, stderr, code := h.check()
 	if health, _ := report["health"].(map[string]any); code != 0 || health[url] != "ready" {
-		t.Fatalf("ready answer as ES writes it: check exited %d, health %v\n%s", code, report["health"], stderr)
+		t.Fatalf("ES's ready answer over several lines: check exited %d, health %v\n%s", code, report["health"], stderr)
 	}
 
 	for _, answer := range healthNotReadyAnswers {
@@ -130,14 +130,14 @@ func TestRemoteAlphaUpgradeESCheckRequiresAReadyHealthAnswer(t *testing.T) {
 	}
 }
 
-// The signing key rotation's check passes ES's ready answer as ES writes it,
+// The signing key rotation's check passes ES's ready answer laid out over several lines,
 // and refuses every 200 from ES's or AGS's /health that is not ready.
 func TestSigningKeyRotationCheckRequiresAReadyHealthAnswer(t *testing.T) {
 	h := newRotationHost(t)
 	h.markWith("health-body-8445", indentedJSON(t, esHealthBody(true)))
 	stdout, stderr, code := h.run("check")
 	if report := h.report(stdout, stderr, code); code != 0 {
-		t.Fatalf("ready answer as ES writes it: check exited %d, problems %v\n%s", code, report["problems"], stderr)
+		t.Fatalf("ES's ready answer over several lines: check exited %d, problems %v\n%s", code, report["problems"], stderr)
 	}
 
 	for _, port := range []string{"8445", "8444"} {
