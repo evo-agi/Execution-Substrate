@@ -267,9 +267,12 @@ jobs:
       # and tagged with the name that the tests use, so no test pulls a tag.
       # They come from public.ecr.aws/docker/library, the copy of the Docker
       # official images on Amazon ECR Public, which serves them under the same
-      # digests: Docker Hub refused these pulls on the runners with
-      # "unauthorized: incorrect use" (2026-12-16). A pull by digest checks
-      # what it receives against the digest, whichever registry serves it.
+      # digests. From 2026-12-16 Docker Hub refused these pulls on the runners
+      # with "unauthorized: incorrect username or password" or
+      # "toomanyrequests: too many failed login attempts for username or IP
+      # address", although no step of this workflow logs in to it. A pull by
+      # digest checks what it receives against the digest, whichever registry
+      # serves it.
       # ECR Public takes one pull a second from a client that has not signed
       # in, and refused the second pull of a shard with "toomanyrequests:
       # Rate exceeded", so a pull that fails waits and tries again, five
