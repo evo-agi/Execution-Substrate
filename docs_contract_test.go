@@ -935,6 +935,8 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"It type-checks the files that build only on macOS and runs no test",
 		"Another step fails when `gofmt -l .` names a file or exits with an error, so every Go file of the repository, whatever its build constraints, has to be as `gofmt` of that Go version writes it",
 		"Before the tests, the workflow installs Nomad 2.1.1, Vault 2.2.2 and SPIRE 1.14.4 from release downloads that it checks against reviewed SHA-256 values, and pulls the container images that the tests run by reviewed digest",
+		"It pulls them from `public.ecr.aws/docker/library`, the copy of the Docker official images on Amazon ECR Public, which serves them under the same digests, and tags each with the name that the tests use",
+		"ECR Public takes one pull a second from a client that has not signed in, so a pull that fails waits and tries again, five tries in all",
 		"It reads the SPIRE value from `scripts/internal/spire_release.sha256`, the pin file that `scripts/72_supported_local_setup.sh` and `scripts/73_supported_local_proof.sh` check SPIRE against, so CI and those scripts accept the same SPIRE file",
 		"So the `es/app` integration tests that start a Nomad agent with the Docker driver, and the supported-local setup test that runs Vault and SPIRE, run on that runner",
 		"The job sets `AWS_EC2_METADATA_DISABLED=true`: the runner's EC2 metadata endpoint does not answer, and Nomad's AWS fingerprinter would otherwise fail the client of a test agent",
@@ -1032,6 +1034,23 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"source scripts/internal/spire_release.sh\n          spire_sha256=\"$(spire_release_pinned_sha256 spire-1.14.4-linux-amd64-musl.tar.gz)\"\n          fetch https://github.com/spiffe/spire/releases/download/v1.14.4/spire-1.14.4-linux-amd64-musl.tar.gz spire.tar.gz \"$spire_sha256\"\n",
 		"echo \"$3  $tools/download/$2\" | sha256sum --check --strict",
 		"run: nomad version && vault version",
+		// The whole function that pulls each test image: by its digest, from
+		// the registry that the baseline doc names, tagged as the tests name
+		// it, with the five tries that the doc states.
+		"\n          pull() {\n"+
+			"            local image=\"public.ecr.aws/docker/library/$1@$2\" delay\n"+
+			"            for delay in 3 6 12 24 0; do\n"+
+			"              if docker pull --quiet \"$image\"; then\n"+
+			"                docker tag \"$image\" \"$1:$3\"\n"+
+			"                return 0\n"+
+			"              fi\n"+
+			"              if [ \"$delay\" -eq 0 ]; then\n"+
+			"                echo \"::error::could not pull $image in five tries\" >&2\n"+
+			"                return 1\n"+
+			"              fi\n"+
+			"              sleep \"$delay\"\n"+
+			"            done\n"+
+			"          }\n",
 		"run: go mod download",
 		"run: go mod verify",
 		"run: go build ./...",
