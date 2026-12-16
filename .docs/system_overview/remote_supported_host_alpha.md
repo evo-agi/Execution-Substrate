@@ -4355,6 +4355,8 @@ Status behavior:
 - The `/health` probe passes only when ES answers it as ready: HTTP 200 with
   `"status": "healthy"` and `"ready": true`. A 200 alone is not enough,
   since ES answers `/health` with 200 also while it is not ready.
+- The contract probe passes only when ES answers it with HTTP 200. Any other
+  status, another 2xx or a redirect included, fails either probe.
 
 Renew behavior:
 

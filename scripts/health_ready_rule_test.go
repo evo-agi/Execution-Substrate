@@ -280,59 +280,138 @@ func TestAGSUpgradeCheckRequiresAReadyHealthAnswer(t *testing.T) {
 	}
 }
 
+// operatorHealthcheckTLSProbe is what the operator healthcheck certificate
+// status records for one probe: its status and its error.
+type operatorHealthcheckTLSProbe struct{ status, error string }
+
+// runOperatorHealthcheckTLSStatusProbes runs the operator healthcheck
+// certificate status against a curl stand-in that answers ES's /health with
+// healthStatus and body, and ES's contract with contractStatus and "{}". The
+// stand-in writes the answer to the file of --output and prints the format
+// of --write-out with %{http_code} replaced, as curl does, and fails a
+// status of 400 or more as --fail-with-body does; without --output or
+// --write-out it exits 98, so the tool must read the status curl reports.
+// It returns the overall status of the probes and each probe by its label.
+func runOperatorHealthcheckTLSStatusProbes(t *testing.T, body string, healthStatus, contractStatus int) (string, map[string]operatorHealthcheckTLSProbe) {
+	t.Helper()
+	fixture := setupRemoteAlphaOperatorHealthcheckTLSFixture(t, false, "spiffe://execution.internal/operator/local")
+	bodyPath := filepath.Join(fixture.root, "health-body")
+	writeFile(t, bodyPath, []byte(body), 0o644)
+	writeFile(t, filepath.Join(fixture.localBin, "curl"), []byte(fmt.Sprintf(`#!/usr/bin/env bash
+set -u
+echo "curl $*" >> %q
+out="" format="" fail="" url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --silent|--show-error) shift ;;
+    --fail-with-body) fail=1; shift ;;
+    --cacert|--cert|--key) shift 2 ;;
+    --output) out=$2; shift 2 ;;
+    --write-out) format=$2; shift 2 ;;
+    -*) echo "fake curl: unexpected option $1" >&2; exit 97 ;;
+    *) url=$1; shift ;;
+  esac
+done
+case "$url" in
+  https://127.0.0.1:9443/health) status=%d; answer=%q ;;
+  https://127.0.0.1:9443/v1/executions:contract) status=%d; answer=/dev/null ;;
+  *) echo "fake curl: unexpected $url" >&2; exit 2 ;;
+esac
+if [ -z "$out" ] || [ -z "$format" ]; then
+  echo "fake curl: the tool must name --output and --write-out" >&2
+  exit 98
+fi
+if [ "$answer" = /dev/null ]; then printf '{}' > "$out"; else cat "$answer" > "$out"; fi
+printf '%%s' "${format//%%\{http_code\}/$status}"
+if [ -n "$fail" ] && [ "$status" -ge 400 ]; then
+  echo "curl: (22) The requested URL returned error: $status" >&2
+  exit 22
+fi
+`, fixture.curlLog, healthStatus, bodyPath, contractStatus)), 0o755)
+	env := fixture.helperEnv("PATH=" + fixture.localBin + string(os.PathListSeparator) + os.Getenv("PATH"))
+	output, err := runRemoteAlphaOperatorHealthcheckTLSRenew(t, env, "--status", "--summary-path", fixture.summary)
+	if err != nil {
+		t.Fatalf("status: %v\n%s", err, output)
+	}
+	summary := readJSONMap(t, fixture.summary)
+	assertJSONPathEquals(t, summary, "result.status", "pass")
+	probes := summary["probes"].(map[string]any)
+	items := map[string]operatorHealthcheckTLSProbe{}
+	for _, raw := range probes["items"].([]any) {
+		item := raw.(map[string]any)
+		assertJSONProbeUsesRenewedOperatorIdentity(t, item)
+		errorText, _ := item["error"].(string)
+		items[fmt.Sprint(item["label"])] = operatorHealthcheckTLSProbe{fmt.Sprint(item["status"]), errorText}
+	}
+	if calls := strings.Count(readIfExists(fixture.curlLog), "\n"); calls != 2 {
+		t.Fatalf("%d probes, want 2:\n%s", calls, readIfExists(fixture.curlLog))
+	}
+	if raw, _ := os.ReadFile(fixture.summary); len(body) > 40 && strings.Contains(string(raw), body) {
+		t.Fatalf("the summary records ES's answer")
+	}
+	return fmt.Sprint(probes["status"]), items
+}
+
 // The operator healthcheck certificate status probes ES's /health and
 // contract with the operator certificate. Its /health probe passes only a
 // ready answer; ES's answer itself is not recorded.
 func TestRemoteAlphaOperatorHealthcheckTLSStatusProbeRequiresAReadyHealthAnswer(t *testing.T) {
-	type probe struct{ status, error string }
-	run := func(t *testing.T, body string) (string, map[string]probe) {
-		t.Helper()
-		fixture := setupRemoteAlphaOperatorHealthcheckTLSFixture(t, false, "spiffe://execution.internal/operator/local")
-		bodyPath := filepath.Join(fixture.root, "health-body")
-		writeFile(t, bodyPath, []byte(body), 0o644)
-		writeFile(t, filepath.Join(fixture.localBin, "curl"), []byte(fmt.Sprintf(`#!/usr/bin/env bash
-set -u
-url="${@: -1}"
-echo "curl $*" >> %q
-case "$url" in
-  https://127.0.0.1:9443/health) cat %q ;;
-  https://127.0.0.1:9443/v1/executions:contract) printf '{}' ;;
-  *) echo "fake curl: unexpected $url" >&2; exit 2 ;;
-esac
-`, fixture.curlLog, bodyPath)), 0o755)
-		env := fixture.helperEnv("PATH=" + fixture.localBin + string(os.PathListSeparator) + os.Getenv("PATH"))
-		output, err := runRemoteAlphaOperatorHealthcheckTLSRenew(t, env, "--status", "--summary-path", fixture.summary)
-		if err != nil {
-			t.Fatalf("status: %v\n%s", err, output)
+	passed := operatorHealthcheckTLSProbe{"pass", ""}
+	for name, body := range map[string]string{
+		"as ES writes it":             esHealthBody(true),
+		"laid out over several lines": indentedJSON(t, esHealthBody(true)),
+	} {
+		overall, items := runOperatorHealthcheckTLSStatusProbes(t, body, 200, 200)
+		if overall != "pass" || items["health"] != passed || items["contract"] != passed {
+			t.Fatalf("ready answer %s: probes %s %v", name, overall, items)
 		}
-		summary := readJSONMap(t, fixture.summary)
-		assertJSONPathEquals(t, summary, "result.status", "pass")
-		probes := summary["probes"].(map[string]any)
-		items := map[string]probe{}
-		for _, raw := range probes["items"].([]any) {
-			item := raw.(map[string]any)
-			assertJSONProbeUsesRenewedOperatorIdentity(t, item)
-			errorText, _ := item["error"].(string)
-			items[fmt.Sprint(item["label"])] = probe{fmt.Sprint(item["status"]), errorText}
-		}
-		if calls := strings.Count(readIfExists(fixture.curlLog), "\n"); calls != 2 {
-			t.Fatalf("%d probes, want 2:\n%s", calls, readIfExists(fixture.curlLog))
-		}
-		if raw, _ := os.ReadFile(fixture.summary); len(body) > 40 && strings.Contains(string(raw), body) {
-			t.Fatalf("the summary records ES's answer")
-		}
-		return fmt.Sprint(probes["status"]), items
-	}
-
-	overall, items := run(t, esHealthBody(true))
-	if overall != "pass" || items["health"] != (probe{"pass", ""}) || items["contract"] != (probe{"pass", ""}) {
-		t.Fatalf("ready answer as ES writes it: probes %s %v", overall, items)
 	}
 	for _, answer := range healthNotReadyAnswers {
 		t.Run(answer.name, func(t *testing.T) {
-			overall, items := run(t, answer.body)
-			want := probe{"fail", `answered 200 but not as ready: /health needs "status": "healthy" and "ready": true`}
-			if overall != "fail" || items["health"] != want || items["contract"] != (probe{"pass", ""}) {
+			overall, items := runOperatorHealthcheckTLSStatusProbes(t, answer.body, 200, 200)
+			want := operatorHealthcheckTLSProbe{"fail", `answered 200 but not as ready: /health needs "status": "healthy" and "ready": true`}
+			if overall != "fail" || items["health"] != want || items["contract"] != passed {
+				t.Fatalf("probes %s %v", overall, items)
+			}
+		})
+	}
+}
+
+// Both probes pass only on HTTP 200: curl's --fail-with-body fails a status
+// of 400 or more, and the tool fails any other status but 200 itself, so a
+// 2xx other than 200 or a redirect fails /health even with a ready answer,
+// and fails the contract.
+func TestRemoteAlphaOperatorHealthcheckTLSStatusProbeRequiresStatus200(t *testing.T) {
+	passed := operatorHealthcheckTLSProbe{"pass", ""}
+	ready := esHealthBody(true)
+	for _, code := range []int{201, 204, 206, 301, 302, 308} {
+		t.Run(fmt.Sprintf("health %d", code), func(t *testing.T) {
+			overall, items := runOperatorHealthcheckTLSStatusProbes(t, ready, code, 200)
+			want := operatorHealthcheckTLSProbe{"fail", fmt.Sprintf("answered HTTP %d, not 200", code)}
+			if overall != "fail" || items["health"] != want || items["contract"] != passed {
+				t.Fatalf("probes %s %v", overall, items)
+			}
+		})
+		t.Run(fmt.Sprintf("contract %d", code), func(t *testing.T) {
+			overall, items := runOperatorHealthcheckTLSStatusProbes(t, ready, 200, code)
+			want := operatorHealthcheckTLSProbe{"fail", fmt.Sprintf("answered HTTP %d, not 200", code)}
+			if overall != "fail" || items["health"] != passed || items["contract"] != want {
+				t.Fatalf("probes %s %v", overall, items)
+			}
+		})
+	}
+	for _, code := range []int{404, 503} {
+		t.Run(fmt.Sprintf("health %d", code), func(t *testing.T) {
+			overall, items := runOperatorHealthcheckTLSStatusProbes(t, ready, code, 200)
+			want := operatorHealthcheckTLSProbe{"fail", fmt.Sprintf("curl: (22) The requested URL returned error: %d ", code)}
+			if overall != "fail" || items["health"] != want || items["contract"] != passed {
+				t.Fatalf("probes %s %v", overall, items)
+			}
+		})
+		t.Run(fmt.Sprintf("contract %d", code), func(t *testing.T) {
+			overall, items := runOperatorHealthcheckTLSStatusProbes(t, ready, 200, code)
+			want := operatorHealthcheckTLSProbe{"fail", fmt.Sprintf("curl: (22) The requested URL returned error: %d ", code)}
+			if overall != "fail" || items["health"] != passed || items["contract"] != want {
 				t.Fatalf("probes %s %v", overall, items)
 			}
 		})
@@ -345,6 +424,14 @@ esac
 // names one more or fewer times, fails TestEveryHealthProbeInScriptsAppliesTheReadyRule
 // until it is looked at: a probe that judges /health by its HTTP status
 // alone passes a service that is not ready.
+//
+// The pinned text judges the answer's body. How a file judges the HTTP
+// status is not pinned here: the ES upgrade, the rotation, the AGS upgrade
+// and the operator healthcheck status require exactly 200, and their tests
+// above pin that, as the ES deploy tool's own tests do for it. The
+// hardening tools, the ES config TLS preparation, the Vault service-user
+// migration and bringup judge the status by curl's --fail-with-body, which
+// passes any status below 400 that comes with a ready body.
 var healthProbeRule = map[string]struct {
 	references int
 	rule       []string
@@ -365,7 +452,8 @@ var healthProbeRule = map[string]struct {
 	}},
 	"internal/remote_alpha_operator_healthcheck_tls_renew.sh": {7, []string{
 		`sys.exit(0 if isinstance(answer, dict) and answer.get("status") == "healthy" and answer.get("ready") is True else 1)`,
-		`if [[ "${label}" == "health" ]] && ! remote_alpha_operator_healthcheck_tls_answer_is_ready "${tmpdir}/${label}.out"; then`,
+		`--output "${tmpdir}/${label}.out" --write-out '%{http_code}' \` + "\n" + `      "${url}" >"${tmpdir}/${label}.code" 2>"${tmpdir}/${label}.err"; then` + "\n" + `      code="$(cat "${tmpdir}/${label}.code")"` + "\n" + `      if [[ "${code}" != "200" ]]; then`,
+		`elif [[ "${label}" == "health" ]] && ! remote_alpha_operator_healthcheck_tls_answer_is_ready "${tmpdir}/${label}.out"; then`,
 	}},
 	"internal/remote_alpha_deploy_es_binaries.sh": {10, []string{
 		`if not isinstance(answer, dict) or answer.get("status") != "healthy" or answer.get("ready") is not True:`,

@@ -1123,7 +1123,7 @@ PY
 remote_alpha_operator_healthcheck_tls_run_probes() {
   local probe_meta_path=$1
   local tmpdir=$2
-  local line label url safe result status error overall="pass"
+  local line label url safe result status error code overall="pass"
   local -a records=()
 
   if [[ -n "${REMOTE_ALPHA_TEST_SKIP_OPERATOR_HEALTHCHECK_TLS_PROBES:-}" ]]; then
@@ -1153,12 +1153,19 @@ PY
       records+=("${label}|${url}|skipped|unsafe_nonlocal_url")
       continue
     fi
+    # curl fails a status of 400 or more itself; any other status but 200,
+    # such as a 204 or a redirect, fails here.
     if curl --fail-with-body --silent --show-error \
       --cacert "${REMOTE_ALPHA_HEALTHCHECK_SERVER_CA_PATH}" \
       --cert "${REMOTE_ALPHA_OPERATOR_CERT_PATH}" \
       --key "${REMOTE_ALPHA_OPERATOR_KEY_PATH}" \
-      "${url}" >"${tmpdir}/${label}.out" 2>"${tmpdir}/${label}.err"; then
-      if [[ "${label}" == "health" ]] && ! remote_alpha_operator_healthcheck_tls_answer_is_ready "${tmpdir}/${label}.out"; then
+      --output "${tmpdir}/${label}.out" --write-out '%{http_code}' \
+      "${url}" >"${tmpdir}/${label}.code" 2>"${tmpdir}/${label}.err"; then
+      code="$(cat "${tmpdir}/${label}.code")"
+      if [[ "${code}" != "200" ]]; then
+        overall="fail"
+        records+=("${label}|${url}|fail|answered HTTP ${code:-without a status}, not 200")
+      elif [[ "${label}" == "health" ]] && ! remote_alpha_operator_healthcheck_tls_answer_is_ready "${tmpdir}/${label}.out"; then
         overall="fail"
         records+=("${label}|${url}|fail|answered 200 but not as ready: /health needs \"status\": \"healthy\" and \"ready\": true")
       else
