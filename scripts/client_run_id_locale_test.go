@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -21,14 +22,23 @@ import (
 func TestClientHelpersRefuseANonASCIIRunIDCharacterInAUTF8Locale(t *testing.T) {
 	const locale = "en_US.UTF-8"
 	// The rows mean something only if bash really runs in a multibyte locale
-	// here, and only if its ranges there do match the characters below: then
-	// a check outside the C locale accepts them.
+	// here. On Linux, whose C library is glibc, its ranges there must also
+	// match the characters below, so that a check outside the C locale
+	// accepts them; elsewhere (macOS answers no) the rows check only the
+	// refusal.
 	for _, ch := range clientRunIDNonASCIICharacters {
-		probe := exec.Command("bash", "-c", `printf %s "${#1}"; [[ "$1" =~ ^[0-9a-f]$ ]] && printf ' matches'`, "_", ch)
+		probe := exec.Command("bash", "-c", `printf %s "${#1}"; if [[ "$1" =~ ^[0-9a-f]$ ]]; then printf ' matches'; fi`, "_", ch)
 		probe.Dir = t.TempDir()
 		probe.Env = []string{"LC_ALL=" + locale, "PATH=" + os.Getenv("PATH")}
-		if out, err := probe.Output(); err != nil || string(out) != "1 matches" {
-			t.Fatalf("bash in %s does not take %q as one character that [0-9a-f] matches (%q, %v), so these rows would prove nothing here", locale, ch, out, err)
+		out, err := probe.Output()
+		switch {
+		case err != nil || !strings.HasPrefix(string(out), "1"):
+			t.Fatalf("bash does not run in a multibyte %s locale here (length of %q: %q, %v)", locale, ch, out, err)
+		case string(out) == "1 matches":
+		case runtime.GOOS == "linux":
+			t.Fatalf("bash in %s does not take %q as a character that [0-9a-f] matches (%q), so these rows would prove nothing here", locale, ch, out)
+		default:
+			t.Logf("bash in %s on %s does not take %q as a character that [0-9a-f] matches, so its rows check only the refusal", locale, runtime.GOOS, ch)
 		}
 	}
 	for _, variable := range []string{"LC_ALL", "LANG"} {
