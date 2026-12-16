@@ -49,7 +49,10 @@ const (
 // The fake curl refuses to run unless -q comes first, logs the URL, and
 // answers 503 while unhealthy is in the state folder, or while
 // unhealthy-after-restart-<n> is and AGS has been restarted n times; 200
-// otherwise.
+// otherwise. It writes the body, a newline and the status. The body of a
+// 200 is a ready answer, or the content of health-body, or while AGS has
+// been restarted n times that of health-body-after-restart-<n>: AGS
+// answers /health with 200 also while it is not ready.
 const agsUpgradeFakeCurl = `#!/usr/bin/env bash
 set -u
 s=%q
@@ -57,8 +60,12 @@ if [[ "${1:-}" != "-q" ]]; then echo "fake curl: -q is not the first argument" >
 url="${@: -1}"
 echo "curl $url" >> "$s/calls.log"
 n=$(grep -c '^systemctl restart ags$' "$s/calls.log" 2>/dev/null || true)
-if [[ -e "$s/unhealthy" || -e "$s/unhealthy-after-restart-${n:-0}" ]]; then printf 503; exit 0; fi
-printf 200
+if [[ -e "$s/unhealthy" || -e "$s/unhealthy-after-restart-${n:-0}" ]]; then echo; echo -n 503; exit 0; fi
+body='{"status":"healthy","ready":true}'
+[[ -e "$s/health-body" ]] && body="$(cat "$s/health-body")"
+[[ -e "$s/health-body-after-restart-${n:-0}" ]] && body="$(cat "$s/health-body-after-restart-${n:-0}")"
+echo "$body"
+echo -n 200
 `
 
 // agsPayloadSettings are the build settings a real build of cmd/ags at
@@ -1192,7 +1199,10 @@ func TestAGSUpgradeApplyRollsBackOnFailure(t *testing.T) {
 		{"the restart fails", func(h *agsHost) { h.mark("fail-restart-ags-once", "") },
 			"systemctl restart ags failed", "systemctl restart ags | systemctl restart ags"},
 		{"AGS does not answer after the restart", func(h *agsHost) { h.mark("unhealthy-after-restart-1", "") },
-			"AGS does not run and answer 200 on /health after the restart", "systemctl restart ags | systemctl restart ags"},
+			"AGS does not run and answer /health as ready after the restart", "systemctl restart ags | systemctl restart ags"},
+		{"AGS answers /health with 200 but is not ready after the restart", func(h *agsHost) {
+			h.mark("health-body-after-restart-1", `{"status":"unhealthy","ready":false}`)
+		}, "AGS does not run and answer /health as ready after the restart", "systemctl restart ags | systemctl restart ags"},
 		{"ags.json is written again as AGS starts", func(h *agsHost) {
 			h.mark("write-config-once-at-restart-ags", string(h.read(agsUpgradeConfig)))
 		}, "no longer holds what the upgrade wrote after ags restarted", "systemctl restart ags | systemctl restart ags"},
@@ -1739,9 +1749,13 @@ func TestAGSUpgradeCheckRefuses(t *testing.T) {
 			return nil
 		}, "ags.service does not start"},
 		{"AGS does not answer", func(h *agsHost) []string { h.mark("unhealthy", ""); return nil },
-			"AGS must run and answer 200 on /health before the upgrade"},
+			"AGS must run and answer /health as ready before the upgrade"},
+		{"AGS answers /health with 200 but is not ready", func(h *agsHost) []string {
+			h.mark("health-body", `{"status":"unhealthy","ready":false}`)
+			return nil
+		}, "AGS must run and answer /health as ready before the upgrade"},
 		{"AGS is not active", func(h *agsHost) []string { h.mark("inactive-ags", ""); return nil },
-			"AGS must run and answer 200 on /health before the upgrade"},
+			"AGS must run and answer /health as ready before the upgrade"},
 		{"AGS sees another file at the binary's path", func(h *agsHost) []string {
 			other := t.TempDir()
 			for _, dir := range []string{"etc/execution-substrate", "usr/local/lib/execution-substrate/bin"} {

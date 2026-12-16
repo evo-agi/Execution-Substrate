@@ -1,0 +1,354 @@
+package scripts_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"testing"
+
+	esapi "execution-substrate/es/api"
+)
+
+// ES, AGS, ARS and EGS answer /health with HTTP 200 also while they are not
+// ready (handleHealth in each service's api/server.go). A box tool that
+// judges a service by its /health answer therefore needs the answer to be
+// ready: HTTP 200 with "status": "healthy" and "ready": true, the rule ES
+// applies to a dependency's /health itself (checkReady in
+// es/admission/service.go). healthNotReadyAnswers are 200 answers that are
+// not ready; every tool below must refuse each of them.
+var healthNotReadyAnswers = []struct{ name, body string }{
+	{"as ES writes it before it has started", esHealthBody(false)},
+	{"unhealthy and not ready", `{"status":"unhealthy","ready":false}`},
+	{"healthy but not ready", `{"status":"healthy","ready":false}`},
+	{"ready but unhealthy", `{"status":"unhealthy","ready":true}`},
+	{"without ready", `{"status":"healthy"}`},
+	{"without status", `{"ready":true}`},
+	{"ready as a string", `{"status":"healthy","ready":"true"}`},
+	{"ready as a number", `{"status":"healthy","ready":1}`},
+	{"ready as null", `{"status":"healthy","ready":null}`},
+	{"status in capitals", `{"status":"Healthy","ready":true}`},
+	{"status with a space", `{"status":"healthy ","ready":true}`},
+	{"status as a list", `{"status":["healthy"],"ready":true}`},
+	{"not JSON", `ok`},
+	{"a JSON list", `[{"status":"healthy","ready":true}]`},
+	{"JSON null", `null`},
+	{"empty", ``},
+}
+
+// esHealthBody is ES's /health answer as handleHealth in es/api/server.go
+// writes it, ready or not yet started.
+func esHealthBody(ready bool) string {
+	answer := esapi.HealthResponse{Status: "unhealthy", Ready: false, Service: "execution-substrate"}
+	answer.AdditionalProperties.Dependencies.ArtifactRegistry = "healthy"
+	answer.AdditionalProperties.Readiness.ServerStarted = "not_started"
+	answer.AdditionalProperties.Readiness.TrustModel = "loaded"
+	if ready {
+		answer.Status, answer.Ready = "healthy", true
+		answer.AdditionalProperties.Readiness.ServerStarted = "started"
+	}
+	data, err := json.Marshal(answer)
+	if err != nil {
+		panic(err)
+	}
+	return string(data)
+}
+
+// The ES upgrade's check passes ES's ready answer as ES writes it, and
+// refuses, naming what ES answered, every 200 that is not ready.
+func TestRemoteAlphaUpgradeESCheckRequiresAReadyHealthAnswer(t *testing.T) {
+	helper := buildESConfigCheck(t)
+	const url = "https://127.0.0.1:8445/health"
+
+	h := newUpgradeHost(t, helper)
+	h.mark("es-health-body", esHealthBody(true))
+	report, stderr, code := h.check()
+	if health, _ := report["health"].(map[string]any); code != 0 || health[url] != "ready" {
+		t.Fatalf("ready answer as ES writes it: check exited %d, health %v\n%s", code, report["health"], stderr)
+	}
+
+	for _, answer := range healthNotReadyAnswers {
+		t.Run(answer.name, func(t *testing.T) {
+			h := newUpgradeHost(t, helper)
+			h.mark("es-health-body", answer.body)
+			report, stderr, code := h.check()
+			if code != 1 || !strings.Contains(stderr, "blocker(s); nothing was changed") {
+				t.Fatalf("check exited %d: %s", code, stderr)
+			}
+			found := false
+			for _, b := range report["blockers"].([]any) {
+				blocker := b.(map[string]any)
+				if blocker["scope"] == "health" && strings.Contains(blocker["summary"].(string), "do not both answer ready") {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("no health blocker in %v", report["blockers"])
+			}
+			health, _ := report["health"].(map[string]any)
+			if seen, _ := health[url].(string); !strings.HasPrefix(seen, "200, not ready: ") {
+				t.Fatalf("health records %q for %s", seen, url)
+			}
+		})
+	}
+}
+
+// The signing key rotation's check passes ES's ready answer as ES writes it,
+// and refuses every 200 from ES's or AGS's /health that is not ready.
+func TestSigningKeyRotationCheckRequiresAReadyHealthAnswer(t *testing.T) {
+	h := newRotationHost(t)
+	h.markWith("health-body-8445", esHealthBody(true))
+	stdout, stderr, code := h.run("check")
+	if report := h.report(stdout, stderr, code); code != 0 {
+		t.Fatalf("ready answer as ES writes it: check exited %d, problems %v\n%s", code, report["problems"], stderr)
+	}
+
+	for _, port := range []string{"8445", "8444"} {
+		for _, answer := range healthNotReadyAnswers {
+			t.Run(port+"/"+answer.name, func(t *testing.T) {
+				h := newRotationHost(t)
+				h.markWith("health-body-"+port, answer.body)
+				stdout, stderr, code := h.run("check")
+				report := h.report(stdout, stderr, code)
+				if code != 1 || !strings.Contains(fmt.Sprint(report["problems"]), "/health answer ready and ES's contract 200, before the rotation") {
+					t.Fatalf("check exited %d, problems %v\n%s", code, report["problems"], stderr)
+				}
+				before, _ := report["before"].(map[string]any)
+				health, _ := before["health"].(map[string]any)
+				seen, _ := health["https://127.0.0.1:"+port+"/health"].(string)
+				if !strings.HasPrefix(seen, "200, not ready: ") {
+					t.Fatalf("health records %q for port %s: %v", seen, port, health)
+				}
+			})
+		}
+	}
+}
+
+// The AGS upgrade's check passes a ready answer with AGS's fields, and
+// refuses every 200 that is not ready.
+func TestAGSUpgradeCheckRequiresAReadyHealthAnswer(t *testing.T) {
+	checker := buildConfigCheck(t, "agsconfigcheck")
+	h := newAGSHost(t, checker)
+	h.mark("health-body", `{"additional_properties":{"dependencies":{"artifact_registry":"healthy"},"readiness":{"server_started":"started","signer":"initialized"}},"ready":true,"service":"artifact-governance","status":"healthy"}`)
+	report, stderr, code := h.check()
+	if code != 0 {
+		t.Fatalf("ready answer with AGS's fields: check exited %d, problems %v\n%s", code, problemsOf(report), stderr)
+	}
+
+	for _, answer := range healthNotReadyAnswers {
+		t.Run(answer.name, func(t *testing.T) {
+			h := newAGSHost(t, checker)
+			h.mark("health-body", answer.body)
+			report, _, code := h.check()
+			if code != 1 {
+				t.Fatalf("check exited %d", code)
+			}
+			requireProblem(t, report, "AGS must run and answer /health as ready before the upgrade")
+			before, _ := report["before"].(map[string]any)
+			health, _ := before["health"].(map[string]any)
+			if len(health) != 1 {
+				t.Fatalf("health %v", health)
+			}
+			for url, seen := range health {
+				if s, _ := seen.(string); !strings.HasPrefix(s, "200, not ready: ") {
+					t.Fatalf("health records %q for %s", s, url)
+				}
+			}
+		})
+	}
+}
+
+// The operator healthcheck certificate status probes ES's /health and
+// contract with the operator certificate. Its /health probe passes only a
+// ready answer; ES's answer itself is not recorded.
+func TestRemoteAlphaOperatorHealthcheckTLSStatusProbeRequiresAReadyHealthAnswer(t *testing.T) {
+	type probe struct{ status, error string }
+	run := func(t *testing.T, body string) (string, map[string]probe) {
+		t.Helper()
+		fixture := setupRemoteAlphaOperatorHealthcheckTLSFixture(t, false, "spiffe://execution.internal/operator/local")
+		bodyPath := filepath.Join(fixture.root, "health-body")
+		writeFile(t, bodyPath, []byte(body), 0o644)
+		writeFile(t, filepath.Join(fixture.localBin, "curl"), []byte(fmt.Sprintf(`#!/usr/bin/env bash
+set -u
+url="${@: -1}"
+echo "curl $*" >> %q
+case "$url" in
+  https://127.0.0.1:9443/health) cat %q ;;
+  https://127.0.0.1:9443/v1/executions:contract) printf '{}' ;;
+  *) echo "fake curl: unexpected $url" >&2; exit 2 ;;
+esac
+`, fixture.curlLog, bodyPath)), 0o755)
+		env := fixture.helperEnv("PATH=" + fixture.localBin + string(os.PathListSeparator) + os.Getenv("PATH"))
+		output, err := runRemoteAlphaOperatorHealthcheckTLSRenew(t, env, "--status", "--summary-path", fixture.summary)
+		if err != nil {
+			t.Fatalf("status: %v\n%s", err, output)
+		}
+		summary := readJSONMap(t, fixture.summary)
+		assertJSONPathEquals(t, summary, "result.status", "pass")
+		probes := summary["probes"].(map[string]any)
+		items := map[string]probe{}
+		for _, raw := range probes["items"].([]any) {
+			item := raw.(map[string]any)
+			assertJSONProbeUsesRenewedOperatorIdentity(t, item)
+			errorText, _ := item["error"].(string)
+			items[fmt.Sprint(item["label"])] = probe{fmt.Sprint(item["status"]), errorText}
+		}
+		if calls := strings.Count(readIfExists(fixture.curlLog), "\n"); calls != 2 {
+			t.Fatalf("%d probes, want 2:\n%s", calls, readIfExists(fixture.curlLog))
+		}
+		if raw, _ := os.ReadFile(fixture.summary); len(body) > 40 && strings.Contains(string(raw), body) {
+			t.Fatalf("the summary records ES's answer")
+		}
+		return fmt.Sprint(probes["status"]), items
+	}
+
+	overall, items := run(t, esHealthBody(true))
+	if overall != "pass" || items["health"] != (probe{"pass", ""}) || items["contract"] != (probe{"pass", ""}) {
+		t.Fatalf("ready answer as ES writes it: probes %s %v", overall, items)
+	}
+	for _, answer := range healthNotReadyAnswers {
+		t.Run(answer.name, func(t *testing.T) {
+			overall, items := run(t, answer.body)
+			want := probe{"fail", `answered 200 but not as ready: /health needs "status": "healthy" and "ready": true`}
+			if overall != "fail" || items["health"] != want || items["contract"] != (probe{"pass", ""}) {
+				t.Fatalf("probes %s %v", overall, items)
+			}
+		})
+	}
+}
+
+// healthProbeRule names, for every file under scripts/ that names a /health
+// URL, how many times it names one and the source text that applies the
+// ready rule to the answer. A file that starts to name a /health URL, or
+// names one more or fewer times, fails TestEveryHealthProbeInScriptsAppliesTheReadyRule
+// until it is looked at: a probe that judges /health by its HTTP status
+// alone passes a service that is not ready.
+var healthProbeRule = map[string]struct {
+	references int
+	rule       []string
+}{
+	"internal/remote_alpha_upgrade_es.py": {13, []string{
+		`    if doc.get("status") == "healthy" and doc.get("ready") is True:` + "\n        return \"ready\"",
+		`return {url: ready_answer(url, tls) if url.endswith("/health") else curl_status(url, tls) for url in health_urls()}`,
+		`all(answer == ("ready" if url.endswith("/health") else "200") for url, answer in result.items())`,
+	}},
+	"internal/remote_alpha_rotate_signing_keys.py": {10, []string{
+		`    if doc.get("status") == "healthy" and doc.get("ready") is True:` + "\n        return \"ready\"",
+		`result[url] = ready_answer(body, code.strip())`,
+		`and all(answer == ("ready" if url.endswith("/health") else "200") for url, answer in answers.items())`,
+	}},
+	"internal/remote_alpha_upgrade_ags.py": {9, []string{
+		`    if answer.get("status") == "healthy" and answer.get("ready") is True:` + "\n        return url, \"ready\"",
+		`return state == "active" and answer == "ready", {"unit": state, "health": {url: answer}}`,
+	}},
+	"internal/remote_alpha_operator_healthcheck_tls_renew.sh": {7, []string{
+		`sys.exit(0 if isinstance(answer, dict) and answer.get("status") == "healthy" and answer.get("ready") is True else 1)`,
+		`if [[ "${label}" == "health" ]] && ! remote_alpha_operator_healthcheck_tls_answer_is_ready "${tmpdir}/${label}.out"; then`,
+	}},
+	"internal/remote_alpha_deploy_es_binaries.sh": {10, []string{
+		`if not isinstance(answer, dict) or answer.get("status") != "healthy" or answer.get("ready") is not True:`,
+	}},
+	"internal/remote_alpha_harden_ags_service.sh": {1, []string{
+		`ready = payload.get("ready") is True` + "\n" + `status = "pass" if ready and payload.get("status") == "healthy" else "fail"`,
+	}},
+	"internal/remote_alpha_harden_ars_service.sh": {3, []string{
+		`"status": "pass" if payload.get("ready") is True and payload.get("status") == "healthy" else "fail",`,
+	}},
+	"internal/remote_alpha_harden_egs_service.sh": {4, []string{
+		`"status": "pass" if payload.get("ready") is True and payload.get("status") == "healthy" else "fail",`,
+	}},
+	"internal/remote_alpha_prepare_es_config_tls.sh": {2, []string{
+		`"status": "pass" if payload.get("ready") is True and payload.get("status") == "healthy" else "fail",`,
+	}},
+	"internal/remote_alpha_migrate_vault_service_user.sh": {3, []string{
+		`ok = payload.get("ready") is True and payload.get("status") == "healthy"`,
+	}},
+	// bringup judges by "ready" alone. ES, AGS, ARS and EGS answer
+	// "status": "healthy" exactly when "ready" is true (handleHealth), so
+	// that is the same judgment; the supported-local stand-ins in its tests
+	// answer "status": "ok".
+	"internal/bringup.sh": {2, []string{
+		`ready = payload.get("ready") is True` + "\n" + `print(f"{service}: status={status} ready={str(ready).lower()}")` + "\n" + `raise SystemExit(0 if ready else 1)`,
+	}},
+	// Held: its public wrapper exits 2 before any host contact
+	// (scripts/remote_alpha_es_service_tls_renew.sh), so this ARS probe,
+	// which judges by HTTP status alone, never runs. A design that brings
+	// the renewal back must apply the ready rule here.
+	"internal/remote_alpha_es_service_tls_renew.sh": {2, nil},
+}
+
+// healthURLReference is "/health" not followed by a letter, a digit, "_",
+// "-" or ".", so that healthcheck.env and health-meta.json do not count.
+// Vault's sys/health is left out by the caller.
+var healthURLReference = regexp.MustCompile(`(?m)/health(?:[^\w.-]|$)`)
+
+func TestEveryHealthProbeInScriptsAppliesTheReadyRule(t *testing.T) {
+	root := filepath.Join(executionSubstrateRepoRoot, "scripts")
+	found := map[string]int{}
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		// Python leaves its byte code there when a test imports a tool.
+		if entry.IsDir() && entry.Name() == "__pycache__" {
+			return filepath.SkipDir
+		}
+		if !entry.Type().IsRegular() || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		count := 0
+		for _, match := range healthURLReference.FindAllIndex(data, -1) {
+			if !strings.HasSuffix(string(data[:match[0]]), "sys") {
+				count++
+			}
+		}
+		if count > 0 {
+			rel, _ := filepath.Rel(root, path)
+			found[filepath.ToSlash(rel)] = count
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var files []string
+	for file := range found {
+		files = append(files, file)
+	}
+	for file := range healthProbeRule {
+		if _, ok := found[file]; !ok {
+			files = append(files, file)
+		}
+	}
+	sort.Strings(files)
+	for _, file := range files {
+		want, listed := healthProbeRule[file]
+		switch {
+		case !listed:
+			t.Errorf("scripts/%s names a /health URL %d time(s) and is not in healthProbeRule: a probe there must apply the ready rule (HTTP 200, \"status\": \"healthy\" and \"ready\": true); then list it", file, found[file])
+		case found[file] == 0:
+			t.Errorf("scripts/%s no longer names a /health URL: remove it from healthProbeRule", file)
+		case found[file] != want.references:
+			t.Errorf("scripts/%s names a /health URL %d time(s), healthProbeRule says %d: a new probe there must apply the ready rule; then update the count", file, found[file], want.references)
+		default:
+			source, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(file)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, rule := range want.rule {
+				if !strings.Contains(string(source), rule) {
+					t.Errorf("scripts/%s no longer holds its ready rule:\n%s", file, rule)
+				}
+			}
+		}
+	}
+}

@@ -4352,6 +4352,9 @@ Status behavior:
 - It may probe `/health` and `/v1/executions:contract` only with the configured
   healthcheck env and only when the URLs are safe non-mutating local HTTPS
   targets. Probe response bodies are not recorded.
+- The `/health` probe passes only when ES answers it as ready: HTTP 200 with
+  `"status": "healthy"` and `"ready": true`. A 200 alone is not enough,
+  since ES answers `/health` with 200 also while it is not ready.
 
 Renew behavior:
 
@@ -8224,10 +8227,12 @@ binary deployment ("Remote ES Binary Deployment Surface").
   `nomad` and `docker` is not active, or `es.service` does not run
   `/usr/local/lib/execution-substrate/bin/es -config /etc/execution-substrate/es.json`
   as `es`
-- ES's `/health` and `/v1/executions:contract` and AGS's `/health`, at the
-  addresses their configs name and with the operator certificate of
-  `/etc/execution-substrate/healthcheck.env`, do not all answer 200
-  (healthcheck runbook step 4)
+- ES's `/health` and AGS's `/health` do not both answer as ready (HTTP 200
+  with `"status": "healthy"` and `"ready": true`; ES and AGS answer `/health`
+  with 200 also while they are not ready, so a 200 alone is not enough), or
+  ES's `/v1/executions:contract` does not answer 200, at the addresses their
+  configs name and with the operator certificate of
+  `/etc/execution-substrate/healthcheck.env` (healthcheck runbook step 4)
 - `es.json` is not `root:es 0640`, `nomad.hcl` is not `root:root 0640`,
   `/etc/nomad.d` holds another `.hcl` or `.json` file that Nomad would load,
   or `/etc/nomad.d`, `/opt/nomad` (0755) and `/opt/nomad/data` (0700) are not
@@ -8281,8 +8286,9 @@ binary deployment ("Remote ES Binary Deployment Surface").
    `config.Load` accepts it; requires the retained-result key and ES's token
    file to be ES's own; then installs `es` and `es-runtime-support`
    (`root:root 0755`). Every file is replaced by one rename.
-7. starts ES and verifies: within 60 seconds ES is active and the three
-   endpoints answer 200, `nomad_tls_identity.py check` (ES's own checks: TLS
+7. starts ES and verifies: within 60 seconds ES is active, ES's and AGS's
+   `/health` answer as ready and ES's contract answers 200,
+   `nomad_tls_identity.py check` (ES's own checks: TLS
    1.3, the CA, the server name, the pin, and at least 14 days of validity)
    passes with the installed `es.json`, Nomad answers an anonymous job list
    over HTTPS with 403 and a request without a token for its `anonymous`
@@ -8301,8 +8307,9 @@ stopped (if either will not stop, nothing is put back and the result is
 removes `/etc/nomad.d/tls`, starts Nomad and ES, and requires Nomad to name
 a leader within 90 seconds at the address the restored `nomad.hcl` serves
 (plain HTTP after a full restore), because ES's `/health` does not ask
-Nomad. It records `rolled_back`, `rolled_back_unhealthy` when the endpoints
-do not answer 200 within 60 seconds, or `rollback_failed`, with the failure.
+Nomad. It records `rolled_back`, `rolled_back_unhealthy` when ES's and
+AGS's `/health` do not answer as ready, or ES's contract does not answer
+200, within 60 seconds, or `rollback_failed`, with the failure.
 `rollback` does the same from a backup folder, ignoring `SIGHUP`, and exits
 1 on any of those failures. Before it stops anything, `rollback` (and
 `restore`) refuses a backup whose `es.json` would not bind a namespace to a
@@ -8472,9 +8479,12 @@ not do.
   recorded in a backup folder is `rollback_failed`, or a temporary file of
   the rotation is left next to a config or the index (see below);
 - the four units are not active, ARS and EGS do not accept connections on
-  the address their configs name, or ES's `/health` and
-  `/v1/executions:contract` and AGS's `/health` do not answer 200 with the
-  operator certificate of `/etc/execution-substrate/healthcheck.env`.
+  the address their configs name, or, with the operator certificate of
+  `/etc/execution-substrate/healthcheck.env`, ES's `/health` and AGS's
+  `/health` do not both answer as ready (HTTP 200 with `"status":
+  "healthy"` and `"ready": true`; ES and AGS answer `/health` with 200 also
+  while they are not ready) or ES's `/v1/executions:contract` does not
+  answer 200.
 
 The index must be readable as ARS writes it because the rotation reads its
 records again after the restarts (step 8).
@@ -8522,7 +8532,8 @@ records again after the restarts (step 8).
    listens (`es/app/app.go`, `Start`), so ES answering shows that ES and the
    new EGS key agree;
 7. waits up to 60 seconds for the four units to be active, ARS and EGS to
-   accept connections, and the three endpoints to answer 200, and then
+   accept connections, ES's and AGS's `/health` to answer as ready and ES's
+   contract to answer 200, and then
    compares the files each restarted unit's main process sees with the
    host's again, as `check` does, and requires each config to still hold the
    bytes step 3 wrote (a command a unit runs when it starts could have
@@ -9021,8 +9032,10 @@ without the entry is not written at all.
 - AGS's main process does not see, at the binary's path and at the
   config's, the very file the host has there, compared as the rotation
   compares them, or AGS has no main process;
-- AGS is not active or does not answer 200 on `/health`, at the address
-  `ags.json` names, with the operator certificate of `healthcheck.env`;
+- AGS is not active or does not answer `/health` as ready (HTTP 200 with
+  `"status": "healthy"` and `"ready": true`; AGS answers `/health` with 200
+  also while it is not ready), at the address `ags.json` names, with the
+  operator certificate of `healthcheck.env`;
 - the payload or the config check refuses (above);
 - an upgrade or a rollback did not finish, or a temporary file of one is
   left next to the binary or the config, as for the rotation.
@@ -9047,7 +9060,8 @@ without the entry is not written at all.
    `operator/local` too, so a stop between the two writes leaves an AGS
    that starts;
 4. restarts `ags` (a restart, not a start, as for the rotation);
-5. waits up to 60 seconds for AGS to be active and answer 200, then
+5. waits up to 60 seconds for AGS to be active and answer `/health` as
+   ready, then
    compares the files AGS's main process sees with the host's again and
    requires each file step 3 wrote to still hold those bytes; either
    failing fails `apply`, which rolls back;

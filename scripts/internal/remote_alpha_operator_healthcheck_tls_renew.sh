@@ -1100,6 +1100,26 @@ for label, url in (("health", health), ("contract", contract)):
 PY
 }
 
+# ES answers /health with 200 also while it is not ready (handleHealth in
+# es/api/server.go), so a 200 alone is not enough: the answer must hold
+# "status": "healthy" and "ready": true, the rule ES applies to a
+# dependency's /health itself (checkReady in es/admission/service.go).
+remote_alpha_operator_healthcheck_tls_answer_is_ready() {
+  local answer_path=$1
+
+  python3 -I - "${answer_path}" <<'PY'
+import json
+import pathlib
+import sys
+
+try:
+    answer = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    sys.exit(1)
+sys.exit(0 if isinstance(answer, dict) and answer.get("status") == "healthy" and answer.get("ready") is True else 1)
+PY
+}
+
 remote_alpha_operator_healthcheck_tls_run_probes() {
   local probe_meta_path=$1
   local tmpdir=$2
@@ -1138,7 +1158,12 @@ PY
       --cert "${REMOTE_ALPHA_OPERATOR_CERT_PATH}" \
       --key "${REMOTE_ALPHA_OPERATOR_KEY_PATH}" \
       "${url}" >"${tmpdir}/${label}.out" 2>"${tmpdir}/${label}.err"; then
-      records+=("${label}|${url}|pass|")
+      if [[ "${label}" == "health" ]] && ! remote_alpha_operator_healthcheck_tls_answer_is_ready "${tmpdir}/${label}.out"; then
+        overall="fail"
+        records+=("${label}|${url}|fail|answered 200 but not as ready: /health needs \"status\": \"healthy\" and \"ready\": true")
+      else
+        records+=("${label}|${url}|pass|")
+      fi
     else
       overall="fail"
       error="$(tr '\n' ' ' <"${tmpdir}/${label}.err" | cut -c1-300)"
