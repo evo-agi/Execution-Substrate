@@ -124,8 +124,12 @@ esac
 `
 
 // The fake curl stands in for the operator's health requests to ES and AGS.
+// A /health request reads the body, a newline and the status: ES and AGS
+// answer /health with 200 also while they are not ready, so the rotation
+// requires a ready answer.
 const rotationE2ECurl = `#!/usr/bin/env bash
 [[ "${1:-}" == "-q" ]] || exit 99
+[[ "${@: -1}" == */health ]] && printf '{"status":"healthy","ready":true}\n'
 printf 200
 `
 

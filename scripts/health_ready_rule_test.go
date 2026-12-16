@@ -1,7 +1,6 @@
 package scripts_test
 
 import (
-	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -10,8 +9,6 @@ import (
 	"sort"
 	"strings"
 	"testing"
-
-	esapi "execution-substrate/es/api"
 )
 
 // ES, AGS, ARS and EGS answer /health with HTTP 200 also while they are not
@@ -41,21 +38,14 @@ var healthNotReadyAnswers = []struct{ name, body string }{
 }
 
 // esHealthBody is ES's /health answer as handleHealth in es/api/server.go
-// writes it, ready or not yet started.
+// writes it (HealthResponse in es/api/types.go), ready or not yet started.
+// A scripts test reaches ES only through its contract, app or config
+// package (service_layout_test.go), so the answer is written out here.
 func esHealthBody(ready bool) string {
-	answer := esapi.HealthResponse{Status: "unhealthy", Ready: false, Service: "execution-substrate"}
-	answer.AdditionalProperties.Dependencies.ArtifactRegistry = "healthy"
-	answer.AdditionalProperties.Readiness.ServerStarted = "not_started"
-	answer.AdditionalProperties.Readiness.TrustModel = "loaded"
 	if ready {
-		answer.Status, answer.Ready = "healthy", true
-		answer.AdditionalProperties.Readiness.ServerStarted = "started"
+		return `{"status":"healthy","ready":true,"service":"execution-substrate","additional_properties":{"dependencies":{"artifact_registry":"healthy"},"readiness":{"server_started":"started","trust_model":"loaded"}}}`
 	}
-	data, err := json.Marshal(answer)
-	if err != nil {
-		panic(err)
-	}
-	return string(data)
+	return `{"status":"unhealthy","ready":false,"service":"execution-substrate","additional_properties":{"dependencies":{"artifact_registry":"healthy"},"readiness":{"server_started":"not_started","trust_model":"loaded"}}}`
 }
 
 // The ES upgrade's check passes ES's ready answer as ES writes it, and
