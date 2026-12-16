@@ -289,7 +289,8 @@ done
 // answers 503 with unhealthy in the state folder, with
 // unhealthy-after-es-start-1 between the first and the second start of es,
 // and for as many requests after the first start of es as slow-es-polls
-// says; 200 otherwise, or on /health the status in health-code-<port>. It
+// says; 200 otherwise, or on /health the status in health-code-<port>, or
+// on ES's contract the status in contract-code. It
 // writes the body, unless told to send it to /dev/null, and then what -w
 // asks for with %%{http_code} replaced, as curl does. The body on /health is
 // a ready answer, or the content of health-body-<port>, or between the
@@ -330,6 +331,8 @@ if [[ "$url" == */health ]]; then
   [[ -e "$s/health-body-$port" ]] && body="$(cat "$s/health-body-$port")"
   [[ -e "$s/health-body-after-es-start-1-$port" ]] && (( starts == 1 )) && body="$(cat "$s/health-body-after-es-start-1-$port")"
 fi
+# contract-code holds another status for ES's contract alone.
+if [[ "$url" == */v1/executions:contract && -e "$s/contract-code" ]]; then code="$(cat "$s/contract-code")"; fi
 answer "$body" "$code"
 `
 

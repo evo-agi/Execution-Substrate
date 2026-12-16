@@ -284,7 +284,9 @@ case "$url" in
       [[ -e "$s/es-health-code" ]] && code="$(cat "$s/es-health-code")"
       [[ -e "$s/es-health-body" ]] && body="$(cat "$s/es-health-body")"
       [[ -e "$s/es-health-body-over-https" && -e "$s/tls" ]] && body="$(cat "$s/es-health-body-over-https")"
-    fi ;;
+    fi
+    # es-contract-code holds another status for ES's contract alone.
+    if [[ "$url" == */v1/executions:contract && -e "$s/es-contract-code" ]]; then code="$(cat "$s/es-contract-code")"; fi ;;
   https://127.0.0.1:8444/*)
     [[ -e "$s/unhealthy" ]] && refuse
     if [[ "$url" == */health ]]; then

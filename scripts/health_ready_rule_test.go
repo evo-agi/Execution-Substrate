@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -170,6 +171,58 @@ func TestSigningKeyRotationCheckRequiresAReadyHealthAnswer(t *testing.T) {
 			health, _ := before["health"].(map[string]any)
 			if code != 1 || health["https://127.0.0.1:8445/health"] != answer.record {
 				t.Fatalf("check exited %d, health %v, want %q for ES\n%s", code, health, answer.record, stderr)
+			}
+		})
+	}
+}
+
+// contractCodes are answers of ES's contract other than 200, given while
+// ES's and AGS's /health answer ready: each tool must refuse each of them
+// and record it. ES's contract is judged by HTTP 200 alone, not by the
+// ready rule, so a 2xx other than 200 is refused too.
+var contractCodes = []string{"503", "404", "204"}
+
+const esContractURL = "https://127.0.0.1:8445/v1/executions:contract"
+
+// The ES upgrade's check refuses when ES's contract alone does not answer
+// 200, and records what it answered.
+func TestRemoteAlphaUpgradeESCheckRequiresTheContractToAnswer200(t *testing.T) {
+	helper := buildESConfigCheck(t)
+	for _, answer := range contractCodes {
+		t.Run(answer, func(t *testing.T) {
+			h := newUpgradeHost(t, helper)
+			h.mark("es-contract-code", answer)
+			report, stderr, code := h.check()
+			found := false
+			for _, b := range report["blockers"].([]any) {
+				blocker := b.(map[string]any)
+				if blocker["scope"] == "health" && strings.Contains(blocker["summary"].(string), "ES's contract does not answer 200") {
+					found = true
+				}
+			}
+			health, _ := report["health"].(map[string]any)
+			want := map[string]any{"https://127.0.0.1:8445/health": "ready", esContractURL: answer, "https://127.0.0.1:8444/health": "ready"}
+			if code != 1 || !found || !reflect.DeepEqual(health, want) {
+				t.Fatalf("check exited %d, health %v (want %v), blockers %v\n%s", code, health, want, report["blockers"], stderr)
+			}
+		})
+	}
+}
+
+// The signing key rotation's check refuses when ES's contract alone does
+// not answer 200, and records what it answered.
+func TestSigningKeyRotationCheckRequiresTheContractToAnswer200(t *testing.T) {
+	for _, answer := range contractCodes {
+		t.Run(answer, func(t *testing.T) {
+			h := newRotationHost(t)
+			h.markWith("contract-code", answer)
+			stdout, stderr, code := h.run("check")
+			report := h.report(stdout, stderr, code)
+			before, _ := report["before"].(map[string]any)
+			health, _ := before["health"].(map[string]any)
+			want := map[string]any{"https://127.0.0.1:8445/health": "ready", esContractURL: answer, "https://127.0.0.1:8444/health": "ready"}
+			if code != 1 || !strings.Contains(fmt.Sprint(report["problems"]), "ES's contract 200, before the rotation") || !reflect.DeepEqual(health, want) {
+				t.Fatalf("check exited %d, health %v (want %v), problems %v\n%s", code, health, want, report["problems"], stderr)
 			}
 		})
 	}
