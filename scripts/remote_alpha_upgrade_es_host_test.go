@@ -237,6 +237,11 @@ fi
 args=" $* "
 body_wanted=1
 [[ "$args" == *" -o /dev/null "* ]] && body_wanted=0
+# What -w asks for follows the body, with %{http_code} replaced, as curl
+# writes it.
+wformat="" prev=""
+for arg in "$@"; do [[ "$prev" == "-w" ]] && wformat="$arg"; prev="$arg"; done
+[[ -n "$wformat" ]] || { echo "fake curl: no -w" >&2; exit 98; }
 code=200
 body=''
 refuse() { echo "curl: (7) Failed to connect" >&2; exit 7; }
@@ -272,9 +277,11 @@ case "$url" in
     { [[ -e "$s/inactive-es" ]] || [[ -e "$s/unhealthy" ]]; } && refuse
     # ES answers /health with 200 also while it is not ready: es-health-body
     # holds the answer, and es-health-body-over-https the answer while Nomad
-    # serves HTTPS (after apply's start of ES, until a rollback).
+    # serves HTTPS (after apply's start of ES, until a rollback);
+    # es-health-code holds another status to answer it with.
     if [[ "$url" == */health ]]; then
       body='{"status":"healthy","ready":true}'
+      [[ -e "$s/es-health-code" ]] && code="$(cat "$s/es-health-code")"
       [[ -e "$s/es-health-body" ]] && body="$(cat "$s/es-health-body")"
       [[ -e "$s/es-health-body-over-https" && -e "$s/tls" ]] && body="$(cat "$s/es-health-body-over-https")"
     fi ;;
@@ -287,7 +294,9 @@ case "$url" in
   *)
     echo "fake curl: unexpected $url" >&2; exit 2 ;;
 esac
-if [[ $body_wanted == 1 ]]; then printf '%s\n%s' "$body" "$code"; else printf '%s' "$code"; fi
+http_code='%{http_code}'
+if [[ $body_wanted == 1 ]]; then printf '%s' "$body"; fi
+printf '%s' "${wformat//"$http_code"/$code}"
 `
 
 // fakeNomad is nomad config validate as Nomad 2.1 behaves: it exits 0 but

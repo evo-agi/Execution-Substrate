@@ -1,6 +1,8 @@
 package scripts_test
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -38,7 +40,8 @@ var healthNotReadyAnswers = []struct{ name, body string }{
 }
 
 // esHealthBody is ES's /health answer as handleHealth in es/api/server.go
-// writes it (HealthResponse in es/api/types.go), ready or not yet started.
+// writes it (HealthResponse in es/api/types.go), ready or not yet started,
+// without the newline json.Encoder ends it with.
 // A scripts test reaches ES only through its contract, app or config
 // package (service_layout_test.go), so the answer is written out here.
 func esHealthBody(ready bool) string {
@@ -48,6 +51,34 @@ func esHealthBody(ready bool) string {
 	return `{"status":"unhealthy","ready":false,"service":"execution-substrate","additional_properties":{"dependencies":{"artifact_registry":"healthy"},"readiness":{"server_started":"not_started","trust_model":"loaded"}}}`
 }
 
+// indentedJSON is body over several lines: a ready answer is ready however
+// its JSON is laid out, so a tool must find the status after the body's last
+// newline, not its first.
+func indentedJSON(t *testing.T, body string) string {
+	t.Helper()
+	var out bytes.Buffer
+	if err := json.Indent(&out, []byte(body), "", "  "); err != nil {
+		t.Fatal(err)
+	}
+	return out.String()
+}
+
+// healthRecords are answers to /health with what each Python tool must
+// record for them: the HTTP status when it is not 200, whatever the body
+// says; and for a 200 that is not ready, the answer, compact with sorted
+// keys, cut at 400 characters.
+var healthRecords = func() []struct{ name, code, body, record string } {
+	long := strings.Repeat("x", 500)
+	compact := `{"ready":false,"service":"` + long + `","status":"unhealthy"}`
+	return []struct{ name, code, body, record string }{
+		{"503 with a ready body", "503", `{"status":"healthy","ready":true}`, "503"},
+		{"500 with a ready body", "500", `{"status":"healthy","ready":true}`, "500"},
+		{"200 not ready", "200", `{"status":"unhealthy", "ready":false}`, `200, not ready: {"ready":false,"status":"unhealthy"}`},
+		{"200 not JSON", "200", `ok`, "200, not ready: the answer is not a JSON object"},
+		{"200 not ready, longer than 400 characters", "200", `{"status":"unhealthy","ready":false,"service":"` + long + `"}`, "200, not ready: " + compact[:400]},
+	}
+}()
+
 // The ES upgrade's check passes ES's ready answer as ES writes it, and
 // refuses, naming what ES answered, every 200 that is not ready.
 func TestRemoteAlphaUpgradeESCheckRequiresAReadyHealthAnswer(t *testing.T) {
@@ -55,7 +86,7 @@ func TestRemoteAlphaUpgradeESCheckRequiresAReadyHealthAnswer(t *testing.T) {
 	const url = "https://127.0.0.1:8445/health"
 
 	h := newUpgradeHost(t, helper)
-	h.mark("es-health-body", esHealthBody(true))
+	h.mark("es-health-body", indentedJSON(t, esHealthBody(true)))
 	report, stderr, code := h.check()
 	if health, _ := report["health"].(map[string]any); code != 0 || health[url] != "ready" {
 		t.Fatalf("ready answer as ES writes it: check exited %d, health %v\n%s", code, report["health"], stderr)
@@ -85,13 +116,25 @@ func TestRemoteAlphaUpgradeESCheckRequiresAReadyHealthAnswer(t *testing.T) {
 			}
 		})
 	}
+	for _, answer := range healthRecords {
+		t.Run("records/"+answer.name, func(t *testing.T) {
+			h := newUpgradeHost(t, helper)
+			h.mark("es-health-code", answer.code)
+			h.mark("es-health-body", answer.body)
+			report, stderr, code := h.check()
+			health, _ := report["health"].(map[string]any)
+			if code != 1 || health[url] != answer.record {
+				t.Fatalf("check exited %d, health records %q for %s, want %q\n%s", code, health[url], url, answer.record, stderr)
+			}
+		})
+	}
 }
 
 // The signing key rotation's check passes ES's ready answer as ES writes it,
 // and refuses every 200 from ES's or AGS's /health that is not ready.
 func TestSigningKeyRotationCheckRequiresAReadyHealthAnswer(t *testing.T) {
 	h := newRotationHost(t)
-	h.markWith("health-body-8445", esHealthBody(true))
+	h.markWith("health-body-8445", indentedJSON(t, esHealthBody(true)))
 	stdout, stderr, code := h.run("check")
 	if report := h.report(stdout, stderr, code); code != 0 {
 		t.Fatalf("ready answer as ES writes it: check exited %d, problems %v\n%s", code, report["problems"], stderr)
@@ -116,6 +159,20 @@ func TestSigningKeyRotationCheckRequiresAReadyHealthAnswer(t *testing.T) {
 			})
 		}
 	}
+	for _, answer := range healthRecords {
+		t.Run("records/"+answer.name, func(t *testing.T) {
+			h := newRotationHost(t)
+			h.markWith("health-code-8445", answer.code)
+			h.markWith("health-body-8445", answer.body)
+			stdout, stderr, code := h.run("check")
+			report := h.report(stdout, stderr, code)
+			before, _ := report["before"].(map[string]any)
+			health, _ := before["health"].(map[string]any)
+			if code != 1 || health["https://127.0.0.1:8445/health"] != answer.record {
+				t.Fatalf("check exited %d, health %v, want %q for ES\n%s", code, health, answer.record, stderr)
+			}
+		})
+	}
 }
 
 // The AGS upgrade's check passes a ready answer with AGS's fields, and
@@ -123,7 +180,7 @@ func TestSigningKeyRotationCheckRequiresAReadyHealthAnswer(t *testing.T) {
 func TestAGSUpgradeCheckRequiresAReadyHealthAnswer(t *testing.T) {
 	checker := buildConfigCheck(t, "agsconfigcheck")
 	h := newAGSHost(t, checker)
-	h.mark("health-body", `{"additional_properties":{"dependencies":{"artifact_registry":"healthy"},"readiness":{"server_started":"started","signer":"initialized"}},"ready":true,"service":"artifact-governance","status":"healthy"}`)
+	h.mark("health-body", indentedJSON(t, `{"additional_properties":{"dependencies":{"artifact_registry":"healthy"},"readiness":{"server_started":"started","signer":"initialized"}},"ready":true,"service":"artifact-governance","status":"healthy"}`))
 	report, stderr, code := h.check()
 	if code != 0 {
 		t.Fatalf("ready answer with AGS's fields: check exited %d, problems %v\n%s", code, problemsOf(report), stderr)
@@ -146,6 +203,24 @@ func TestAGSUpgradeCheckRequiresAReadyHealthAnswer(t *testing.T) {
 			for url, seen := range health {
 				if s, _ := seen.(string); !strings.HasPrefix(s, "200, not ready: ") {
 					t.Fatalf("health records %q for %s", s, url)
+				}
+			}
+		})
+	}
+	for _, answer := range healthRecords {
+		t.Run("records/"+answer.name, func(t *testing.T) {
+			h := newAGSHost(t, checker)
+			h.mark("health-code", answer.code)
+			h.mark("health-body", answer.body)
+			report, stderr, code := h.check()
+			before, _ := report["before"].(map[string]any)
+			health, _ := before["health"].(map[string]any)
+			if len(health) != 1 {
+				t.Fatalf("health %v", health)
+			}
+			for url, seen := range health {
+				if code != 1 || seen != answer.record {
+					t.Fatalf("check exited %d, health records %q for %s, want %q\n%s", code, seen, url, answer.record, stderr)
 				}
 			}
 		})

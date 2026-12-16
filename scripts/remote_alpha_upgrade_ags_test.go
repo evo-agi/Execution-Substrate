@@ -49,23 +49,35 @@ const (
 // The fake curl refuses to run unless -q comes first, logs the URL, and
 // answers 503 while unhealthy is in the state folder, or while
 // unhealthy-after-restart-<n> is and AGS has been restarted n times; 200
-// otherwise. It writes the body, a newline and the status. The body of a
-// 200 is a ready answer, or the content of health-body, or while AGS has
-// been restarted n times that of health-body-after-restart-<n>: AGS
-// answers /health with 200 also while it is not ready.
+// otherwise, or the status in health-code. It writes the body, unless told
+// to send it to /dev/null, and then what -w asks for with %%{http_code}
+// replaced, as curl does. The body is a ready answer, or the content of
+// health-body, or while AGS has been restarted n times that of
+// health-body-after-restart-<n>: AGS answers /health with 200 also while it
+// is not ready.
 const agsUpgradeFakeCurl = `#!/usr/bin/env bash
 set -u
 s=%q
 if [[ "${1:-}" != "-q" ]]; then echo "fake curl: -q is not the first argument" >&2; exit 99; fi
 url="${@: -1}"
 echo "curl $url" >> "$s/calls.log"
+args=" $* "
+wformat="" prev=""
+for arg in "$@"; do [[ "$prev" == "-w" ]] && wformat="$arg"; prev="$arg"; done
+[[ -n "$wformat" ]] || { echo "fake curl: no -w" >&2; exit 98; }
+http_code='%%{http_code}'
+answer() {
+  [[ "$args" == *" -o /dev/null "* ]] || printf '%%s' "$1"
+  printf '%%s' "${wformat//"$http_code"/$2}"
+  exit 0
+}
 n=$(grep -c '^systemctl restart ags$' "$s/calls.log" 2>/dev/null || true)
-if [[ -e "$s/unhealthy" || -e "$s/unhealthy-after-restart-${n:-0}" ]]; then echo; echo -n 503; exit 0; fi
-body='{"status":"healthy","ready":true}'
+if [[ -e "$s/unhealthy" || -e "$s/unhealthy-after-restart-${n:-0}" ]]; then answer "" 503; fi
+body='{"status":"healthy","ready":true}' code=200
+[[ -e "$s/health-code" ]] && code="$(cat "$s/health-code")"
 [[ -e "$s/health-body" ]] && body="$(cat "$s/health-body")"
 [[ -e "$s/health-body-after-restart-${n:-0}" ]] && body="$(cat "$s/health-body-after-restart-${n:-0}")"
-echo "$body"
-echo -n 200
+answer "$body" "$code"
 `
 
 // agsPayloadSettings are the build settings a real build of cmd/ags at

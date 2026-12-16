@@ -289,8 +289,9 @@ done
 // answers 503 with unhealthy in the state folder, with
 // unhealthy-after-es-start-1 between the first and the second start of es,
 // and for as many requests after the first start of es as slow-es-polls
-// says; 200 otherwise. A request that does not send its body to /dev/null
-// gets the body, a newline and the status. The body of a 200 on /health is
+// says; 200 otherwise, or on /health the status in health-code-<port>. It
+// writes the body, unless told to send it to /dev/null, and then what -w
+// asks for with %%{http_code} replaced, as curl does. The body on /health is
 // a ready answer, or the content of health-body-<port>, or between the
 // first and the second start of es that of
 // health-body-after-es-start-1-<port>: ES and AGS answer /health with 200
@@ -304,8 +305,13 @@ echo "curl $url" >> "$s/calls.log"
 args=" $* "
 IFS=/ read -r _ _ hostport _ <<< "$url"
 port="${hostport##*:}"
+wformat="" prev=""
+for arg in "$@"; do [[ "$prev" == "-w" ]] && wformat="$arg"; prev="$arg"; done
+[[ -n "$wformat" ]] || { echo "fake curl: no -w" >&2; exit 98; }
+http_code='%%{http_code}'
 answer() {
-  if [[ "$args" == *" -o /dev/null "* ]]; then echo -n "$2"; else echo "$1"; echo -n "$2"; fi
+  [[ "$args" == *" -o /dev/null "* ]] || printf '%%s' "$1"
+  printf '%%s' "${wformat//"$http_code"/$2}"
   exit 0
 }
 starts=$(( $(wc -l < "$s/es-starts" 2>/dev/null || echo 0) ))
@@ -316,13 +322,14 @@ if [[ -e "$s/slow-es-polls" ]] && (( starts >= 1 )); then
   n=$(cat "$s/slow-es-polls")
   if (( n > 0 )); then echo $(( n - 1 )) > "$s/slow-es-polls"; answer "" 503; fi
 fi
-body=""
+body="" code=200
 if [[ "$url" == */health ]]; then
   body='{"status":"healthy","ready":true}'
+  [[ -e "$s/health-code-$port" ]] && code="$(cat "$s/health-code-$port")"
   [[ -e "$s/health-body-$port" ]] && body="$(cat "$s/health-body-$port")"
   [[ -e "$s/health-body-after-es-start-1-$port" ]] && (( starts == 1 )) && body="$(cat "$s/health-body-after-es-start-1-$port")"
 fi
-answer "$body" 200
+answer "$body" "$code"
 `
 
 type rotationHost struct {
