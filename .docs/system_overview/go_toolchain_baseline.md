@@ -112,6 +112,9 @@ build constraints, has to be as `gofmt` of that Go version writes it.
 Before the tests, the workflow installs Nomad 2.1.1, Vault 2.2.2 and
 SPIRE 1.14.4 from release downloads that it checks against reviewed SHA-256
 values, and pulls the container images that the tests run by reviewed digest.
+It pulls them from `public.ecr.aws/docker/library`, the copy of the Docker
+official images on Amazon ECR Public, which serves them under the same
+digests, and tags each with the name that the tests use.
 It reads the SPIRE value from `scripts/internal/spire_release.sha256`, the pin
 file that `scripts/72_supported_local_setup.sh` and
 `scripts/73_supported_local_proof.sh` check SPIRE against, so CI and those
