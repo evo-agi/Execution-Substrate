@@ -117,9 +117,10 @@ func TestPrepareAndSubmitRefuseRequestDigestsThatAreNotLabeledSHA256(t *testing.
 
 // Every character other than 0-9 and a-f is refused as a digit of either
 // digest: each ASCII character, and a few others (non-ASCII digits, letters
-// and white space, a byte-order mark), at the first, a middle and the last of
-// the 64 digits. With the rows above, the digit class is pinned at each of
-// its edges, not only by the examples there. validatePrepareRequest is the
+// and white space, a byte-order mark), at every one of the 64 digits. With the
+// rows above, the digit class is pinned at each of its edges and at every
+// position, not only by the examples there, so a check that widens the class
+// at one position alone fails here. validatePrepareRequest is the
 // check behind both prepare and submit: the test above shows each refuses
 // with its messages before asking ARS or Nomad anything.
 func TestValidatePrepareRequestRefusesEveryOtherCharacterAtEachDigitPosition(t *testing.T) {
@@ -148,7 +149,7 @@ func TestValidatePrepareRequestRefusesEveryOtherCharacterAtEachDigitPosition(t *
 	}
 	refused := 0
 	for _, field := range fields {
-		for _, position := range []int{0, 31, 63} {
+		for position := 0; position < 64; position++ {
 			for _, r := range others {
 				value := "sha256:" + hex[:position] + string(r) + hex[position+1:]
 				request := fixture.prepareRequest()
@@ -162,7 +163,7 @@ func TestValidatePrepareRequestRefusesEveryOtherCharacterAtEachDigitPosition(t *
 			}
 		}
 	}
-	if want := 2 * 3 * (112 + 9); refused != want {
+	if want := 2 * 64 * (112 + 9); refused != want {
 		t.Fatalf("%d values refused, want %d", refused, want)
 	}
 }
