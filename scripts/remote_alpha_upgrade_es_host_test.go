@@ -237,6 +237,11 @@ fi
 args=" $* "
 body_wanted=1
 [[ "$args" == *" -o /dev/null "* ]] && body_wanted=0
+# What -w asks for follows the body, with %{http_code} replaced, as curl
+# writes it.
+wformat="" prev=""
+for arg in "$@"; do [[ "$prev" == "-w" ]] && wformat="$arg"; prev="$arg"; done
+[[ -n "$wformat" ]] || { echo "fake curl: no -w" >&2; exit 98; }
 code=200
 body=''
 refuse() { echo "curl: (7) Failed to connect" >&2; exit 7; }
@@ -269,13 +274,31 @@ case "$url" in
     if [[ ! -e "$s/locked" ]]; then code=400; body='ACL support disabled'
     elif [[ ! -e "$s/anonymous-policy" ]]; then code=404; body='ACL policy not found'; fi ;;
   https://127.0.0.1:8445/*)
-    { [[ -e "$s/inactive-es" ]] || [[ -e "$s/unhealthy" ]]; } && refuse ;;
+    { [[ -e "$s/inactive-es" ]] || [[ -e "$s/unhealthy" ]]; } && refuse
+    # ES answers /health with 200 also while it is not ready: es-health-body
+    # holds the answer, and es-health-body-over-https the answer while Nomad
+    # serves HTTPS (after apply's start of ES, until a rollback);
+    # es-health-code holds another status to answer it with.
+    if [[ "$url" == */health ]]; then
+      body='{"status":"healthy","ready":true}'
+      [[ -e "$s/es-health-code" ]] && code="$(cat "$s/es-health-code")"
+      [[ -e "$s/es-health-body" ]] && body="$(cat "$s/es-health-body")"
+      [[ -e "$s/es-health-body-over-https" && -e "$s/tls" ]] && body="$(cat "$s/es-health-body-over-https")"
+    fi
+    # es-contract-code holds another status for ES's contract alone.
+    if [[ "$url" == */v1/executions:contract && -e "$s/es-contract-code" ]]; then code="$(cat "$s/es-contract-code")"; fi ;;
   https://127.0.0.1:8444/*)
-    [[ -e "$s/unhealthy" ]] && refuse ;;
+    [[ -e "$s/unhealthy" ]] && refuse
+    if [[ "$url" == */health ]]; then
+      body='{"status":"healthy","ready":true}'
+      [[ -e "$s/ags-health-body" ]] && body="$(cat "$s/ags-health-body")"
+    fi ;;
   *)
     echo "fake curl: unexpected $url" >&2; exit 2 ;;
 esac
-if [[ $body_wanted == 1 ]]; then printf '%s\n%s' "$body" "$code"; else printf '%s' "$code"; fi
+http_code='%{http_code}'
+if [[ $body_wanted == 1 ]]; then printf '%s' "$body"; fi
+printf '%s' "${wformat//"$http_code"/$code}"
 `
 
 // fakeNomad is nomad config validate as Nomad 2.1 behaves: it exits 0 but
@@ -1019,8 +1042,8 @@ func TestRemoteAlphaUpgradeESCheckChangesNothing(t *testing.T) {
 		t.Fatalf("changes %v", changes)
 	}
 	health := report["health"].(map[string]any)
-	for _, url := range []string{"https://127.0.0.1:8445/health", "https://127.0.0.1:8445/v1/executions:contract", "https://127.0.0.1:8444/health"} {
-		if health[url] != "200" {
+	for url, want := range map[string]string{"https://127.0.0.1:8445/health": "ready", "https://127.0.0.1:8445/v1/executions:contract": "200", "https://127.0.0.1:8444/health": "ready"} {
+		if health[url] != want {
 			t.Fatalf("health %v", health)
 		}
 	}
@@ -1165,7 +1188,11 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 		{"es.service starts another binary", func(h *upgradeHost) {
 			h.mark("es-argv", "/opt/es -config /etc/execution-substrate/es.json")
 		}, "es_unit", "does not start"},
-		{"ES is not healthy", func(h *upgradeHost) { h.mark("unhealthy", "") }, "health", "do not all answer 200"},
+		{"ES is not healthy", func(h *upgradeHost) { h.mark("unhealthy", "") }, "health", "do not both answer ready"},
+		{"ES answers /health with 200 but is not ready", func(h *upgradeHost) { h.mark("es-health-body", `{"status":"unhealthy","ready":false}`) },
+			"health", "do not both answer ready"},
+		{"AGS answers /health with 200 but is not ready", func(h *upgradeHost) { h.mark("ags-health-body", `{"status":"unhealthy","ready":false}`) },
+			"health", "do not both answer ready"},
 		{"Nomad has no leader", func(h *upgradeHost) { h.mark("no-leader", "") }, "nomad", "Nomad has no named leader at http://127.0.0.1:4646"},
 		{"an allocation is running", func(h *upgradeHost) { h.mark("allocs", "3f1c9a\n") },
 			"nomad", "1 container(s) of Nomad allocations are running"},
@@ -1596,12 +1623,17 @@ func TestRemoteAlphaUpgradeESApplyRollsBackOnFailure(t *testing.T) {
 		{"Nomad lists jobs to anyone over HTTPS", "https-jobs-open", "Nomad answers an anonymous job list over HTTPS with 200, not 403"},
 		{"Nomad holds an anonymous policy", "anonymous-policy", "Nomad answers a request without a token for its anonymous ACL policy over HTTPS with 200, not 404"},
 		{"the ACL check fails after ES starts", "acl-check-fails", "nomad_acl_setup.sh check failed"},
+		{"ES answers /health with 200 but is not ready after its start", "es-health-body-over-https", "ES did not come back healthy"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newUpgradeHost(t, helper)
 			before := h.snapshot()
-			h.mark(tc.marker, "")
+			content := ""
+			if tc.marker == "es-health-body-over-https" {
+				content = `{"status":"unhealthy","ready":false}`
+			}
+			h.mark(tc.marker, content)
 			stdout, stderr, code := h.apply()
 			if code != 1 || !strings.Contains(stderr, "apply failed; result rolled_back;") {
 				t.Fatalf("apply exited %d\nstdout %s\nstderr %s", code, stdout, stderr)

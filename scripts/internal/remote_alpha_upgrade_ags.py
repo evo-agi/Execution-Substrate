@@ -20,7 +20,7 @@ its own breaks nothing.
             write; refuse anything this upgrade was not written for
   apply     (root) check; back up the binary and ags.json; write ags.json
             when it changes; install the binary; restart AGS and check that
-            it runs, answers 200 on /health and sees the files written; on
+            it runs, answers /health as ready and sees the files written; on
             any failure or interrupting signal, put the backup back and
             restart AGS again
   rollback  (root) put a backup back and restart AGS, or remove the folder
@@ -748,22 +748,40 @@ def health_url(doc):
 
 
 def health(doc):
-    """AGS's answer to /health: the HTTP status as text, or the error."""
+    """AGS's answer to /health: "ready", or what it answered instead (the
+    HTTP status, a 200 that is not ready, or the error). AGS answers /health
+    with 200 also while it is not ready (handleHealth in ags/api/server.go),
+    so a 200 alone is not enough: ready is HTTP 200 with "status": "healthy"
+    and "ready": true, the rule ES applies to a dependency's /health itself
+    (checkReady in es/admission/service.go)."""
     env = healthcheck_env()
     url = health_url(doc)
     # -q first: root's ~/.curlrc is not read.
     proc = run([program("CURL", CURL), "-q", "--noproxy", "*", "--proto", "=https", "-sS", "-m", "10",
-                "-o", "/dev/null", "-w", "%{http_code}", "--cacert", env["CA_CERT"], "--cert", env["OPERATOR_CERT"],
+                "-w", "\n%{http_code}", "--cacert", env["CA_CERT"], "--cert", env["OPERATOR_CERT"],
                 "--key", env["OPERATOR_KEY"], url], timeout=15)
-    out = proc.stdout.decode(errors="replace").strip()
-    return url, out if proc.returncode == 0 else "error: " + proc.stderr.decode(errors="replace").strip()[:200]
+    if proc.returncode != 0:
+        return url, "error: " + proc.stderr.decode(errors="replace").strip()[:200]
+    body, _, code = proc.stdout.decode(errors="replace").rpartition("\n")
+    if code.strip() != "200":
+        return url, code.strip()
+    try:
+        answer = json.loads(body)
+    except ValueError:
+        answer = None
+    if not isinstance(answer, dict):
+        return url, "200, not ready: the answer is not a JSON object"
+    if answer.get("status") == "healthy" and answer.get("ready") is True:
+        return url, "ready"
+    return url, "200, not ready: " + json.dumps(answer, sort_keys=True, separators=(",", ":"))[:400]
 
 
 def up(doc):
-    """Whether AGS is active and answers 200, and what was seen."""
+    """Whether AGS is active and answers /health as ready, and what was
+    seen."""
     state = unit_active()
     url, answer = health(doc)
-    return state == "active" and answer == "200", {"unit": state, "health": {url: answer}}
+    return state == "active" and answer == "ready", {"unit": state, "health": {url: answer}}
 
 
 def wait_until_up(doc):
@@ -1095,7 +1113,7 @@ def inspect(mode, payload_dir, commit):
             ok = False
             problems.append(str(exc))
         if not ok:
-            problems.append("AGS must run and answer 200 on /health before the upgrade")
+            problems.append("AGS must run and answer /health as ready before the upgrade")
         else:
             problems += view_problems()
     if blobs is not None and AGS_BINARY in state["files"]:
@@ -1726,7 +1744,7 @@ def cmd_apply(args):
         log(f"{UNIT} restarted")
         ok, report["after"] = wait_until_up(doc)
         if not ok:
-            raise Refusal("AGS does not run and answer 200 on /health after the restart")
+            raise Refusal("AGS does not run and answer /health as ready after the restart")
         views = view_problems(new_data)
         if views:
             raise Refusal("; ".join(views))
