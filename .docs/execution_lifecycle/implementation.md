@@ -360,7 +360,8 @@ What `Prepare` reads:
    plan, host context, provider-job projection, and B1 binding.
 8. Return the private resolved execution. This successful return is the
    freeze point: no run ID, filesystem write, ownership mutation, or Nomad
-   registration occurs before it, and no submit decision is re-derived after it.
+   registration occurs before it, and no submit decision is re-derived after it
+   except the trust check of step 13.
 9. Generate the current internal execution locator:
   - public `run_id`
   - internal `nomad_job_id = exec-<run_id>`
@@ -376,9 +377,20 @@ What `Prepare` reads:
 12. Assemble the bounded non-secret `authority_handoff` and one Nomad job spec
     from narrow typed plan/host/run projections. Do not reread request,
     prepared admission, live config/service fields, profile maps, dependency
-    sources, owner state, SPIRE source, or datacenter after freeze.
-13. Submit the job once through `nomadClient.submitJob`.
-14. Return the unchanged bounded `SubmitResult`.
+    sources, owner state, SPIRE source, or datacenter after freeze; step 13's
+    trust read is the one exception.
+13. Read the trust model again through `currentTrustModel`
+    (`Service.recheckTrustBeforeRegister`), after the tree's revalidation and
+    immediately before the register, and judge the frozen main artifact and
+    every mount (artifact digest and seal key ID) under that answer with
+    `enforceTrustModel`. A revocation refuses with the code the first read
+    would have given (403 `artifact_revoked`, `signer_revoked` or
+    `signer_not_allowed`; 409 `mount_artifact_invalid` for a mount), and a
+    failed or refused read with 503 `trust_model_unavailable`. Either way no
+    Nomad request is sent and, as after every post-claim failure, the staged
+    run root stays.
+14. Submit the job once through `nomadClient.submitJob`.
+15. Return the unchanged bounded `SubmitResult`.
 
 The semantic plan is admitted semantic truth only, while host/run projection
 adds additional execution-shaping facts. Tranche B2 now completes its bounded
@@ -401,6 +413,7 @@ Where IDs are created:
 - That locator currently derives Nomad job ID as `exec-<run_id>`.
 - The public `SubmitResult` now returns `run_id` and bounded receipt status only; Nomad IDs remain internal implementation detail.
 - The submitted Nomad job also carries `run_id` metadata so internal tooling and tests can resolve the current slice without treating the naming rule as public contract.
+- Its task meta records `run_id`, `artifact_digest`, `derivation_spec_digest` and `output_id`, and, for a run with mounts, `mount_artifact_digests`: the mounts' artifact digests, sorted, each once, separated by commas. The revocation runbook's step 5 lists runs by these digests.
 - The submitted Nomad job carries narrow ES handoff metadata for `authority_handoff` status recovery. That metadata is an internal evidence carrier for non-secret runtime handoff facts, not a public scheduler identifier surface.
 - `authority_handoff.runtime_config_refs` is non-secret handoff evidence only,
   not runtime-config authority, live credential truth, or token/lease truth.

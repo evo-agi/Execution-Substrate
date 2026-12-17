@@ -160,8 +160,14 @@ func TestAdmissionTreatsPublicationAsSignedButNotESGrammar(t *testing.T) {
 	if preparedWithVariedPublisher.manifest.ArtifactDigest != publisherFixture.discovery.Artifact.ArtifactDigest {
 		t.Fatalf("prepared manifest names %q, want the other publisher's artifact digest %q", preparedWithVariedPublisher.manifest.ArtifactDigest, publisherFixture.discovery.Artifact.ArtifactDigest)
 	}
+	// The artifact digest Submit judges again under its second trust read is
+	// the same digest.
+	if preparedWithVariedPublisher.trustSubject.artifactDigest != publisherFixture.discovery.Artifact.ArtifactDigest {
+		t.Fatalf("prepared trust subject names %q, want the other publisher's artifact digest %q", preparedWithVariedPublisher.trustSubject.artifactDigest, publisherFixture.discovery.Artifact.ArtifactDigest)
+	}
 	preparedWithVariedPublisher.grantFacts.publisherPrincipal = baseline.grantFacts.publisherPrincipal
 	preparedWithVariedPublisher.manifest.ArtifactDigest = baseline.manifest.ArtifactDigest
+	preparedWithVariedPublisher.trustSubject.artifactDigest = baseline.trustSubject.artifactDigest
 	if !reflect.DeepEqual(preparedWithVariedPublisher, baseline) {
 		t.Fatalf("expected the publisher principal to alter only the grant fact and the artifact digest\nbaseline=%+v\nvaried=%+v", baseline, preparedWithVariedPublisher)
 	}

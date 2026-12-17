@@ -507,6 +507,9 @@ type preparedArtifact struct {
 	grantFacts workloadGrantEvidenceFacts
 	// Owned full signed record from the same successful artifact admission.
 	provenanceRecord string
+	// What enforceTrustModel judged this artifact by: Submit judges it again
+	// under a second trust read right before it registers the job.
+	trustSubject admittedTrustSubject
 }
 
 type preparedAdmission struct {
@@ -760,6 +763,56 @@ func (s *Service) acceptTrustModel(served egscontract.RuntimeTrustPolicy, sequen
 	accepted := snapshotRuntimeTrustModel(served)
 	s.trustModel = &accepted
 	s.trustSequence = sequence
+	return nil
+}
+
+// admittedTrustSubject is one artifact an admission judged under the trust
+// model, the main artifact or a mount's, by the digest and the evidence seal's
+// key ID it gave enforceTrustModel.
+type admittedTrustSubject struct {
+	privateExecutionValue
+	artifactDigest string
+	signerKeyID    string
+	mount          bool
+}
+
+// recheckTrustBeforeRegister reads the trust model a second time, the way
+// each admission reads it (currentTrustModel: the same nonce rule, sequence
+// rule and wait), and judges every subject of the admission again under that
+// answer. Submit calls it after it has staged the run and immediately before
+// it registers the job, so a revocation EGS starts serving while the
+// admission still fetches artifacts, asks Nomad or stages files stops the run
+// before Nomad has it. A refused main artifact keeps its own code; a refused
+// mount artifact gets 409 mount_artifact_invalid, as at its first check. An
+// unreadable trust model refuses with 503 trust_model_unavailable. Submit
+// always has the main artifact as a subject: none at all is a defect and
+// refuses.
+func (s *Service) recheckTrustBeforeRegister(ctx context.Context, subjects []admittedTrustSubject) *Error {
+	if len(subjects) == 0 || subjects[0].mount {
+		return &Error{
+			Status:  http.StatusInternalServerError,
+			Code:    codeSubmissionFailed,
+			Message: "execution submission failed",
+		}
+	}
+	trustModel, trustErr := s.currentTrustModel(ctx)
+	if trustErr != nil {
+		log.Printf("es admission: trust model unavailable: %v", trustErr)
+		return &Error{
+			Status:  http.StatusServiceUnavailable,
+			Code:    "trust_model_unavailable",
+			Message: "trust model is unavailable",
+		}
+	}
+	for _, subject := range subjects {
+		err := enforceTrustModel(trustModel, subject.signerKeyID, subject.artifactDigest)
+		if err != nil && subject.mount {
+			return remapMountArtifactPreparationError(err)
+		}
+		if err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -1091,6 +1144,7 @@ func (s *Service) prepareArtifactFromEvidenceRecord(trustModel egscontract.Runti
 		targetPlatform: execution.Workload.TargetPlatform,
 		networkAccess:  execution.Access.NetworkAccess,
 		grantFacts:     workloadGrantEvidenceFactsFrom(artifactEvidence),
+		trustSubject:   admittedTrustSubject{artifactDigest: artifactDigest, signerKeyID: artifactEvidence.Seal.KeyID},
 	}, nil
 }
 

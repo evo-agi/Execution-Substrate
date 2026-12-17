@@ -1255,8 +1255,14 @@ Its signed `trust_model` shape:
   It asks again for each admission: each Prepare, each Submit and the
   resolution of each keyed handoff delivery decide under the answer to their
   own request, so a change of the lists reaches the next admission without an
-  ES restart. `GET /health` asks the same way and reports the trust model
-  loaded only when an admission would have accepted the answer.
+  ES restart. Each Submit asks a second time after it has staged the run and
+  immediately before it sends the job to Nomad, and judges the artifact and
+  every mount again under that answer: a revocation that EGS serves while a
+  Submit is under way refuses it with the code the first read would have
+  given, and an answer ES refuses there refuses it with 503
+  `trust_model_unavailable`; either way ES sends Nomad nothing. `GET /health`
+  asks the same way and reports the trust model loaded only when an admission
+  would have accepted the answer.
 - ES keeps in memory the sequence and the lists of the newest trust model it
   has accepted. An answer under a higher sequence becomes the newest. An
   answer under that sequence must carry the same lists. An answer under a
@@ -1267,20 +1273,29 @@ Its signed `trust_model` shape:
   accepted earlier. ES waits for the trust model of each Prepare, each Submit
   and each `GET /health` at most
   `dependencies.execution_governance.timeout_seconds` or four fifths of
-  `http.write_timeout_seconds`, whichever is shorter. A hung EGS therefore
-  holds each Prepare and Submit for that wait (4 s with 5 s for both) before
-  it is refused, and a slow EGS adds its delay to each admission. The write
-  timeout runs from the moment ES has read the request headers, so a caller
-  that sends its whole request at once receives the 503, or `GET /health` its
+  `http.write_timeout_seconds`, whichever is shorter, at each of a Submit's
+  two reads. A hung EGS therefore holds each Prepare and Submit for that wait
+  (4 s with 5 s for both) before it is refused, and a slow EGS adds its delay
+  to each Prepare and twice to each Submit. The write timeout runs from the
+  moment ES has read the request headers, so a caller that sends its whole
+  request at once receives the 503 of a hung first read, or `GET /health` its
   answer, before the write timeout closes the connection. A caller whose
   request body arrives later than the write timeout minus that wait after its
   headers (1 s with 5 s for both), and within the read timeout, gets no answer
-  while EGS hangs. The keyed handoff's own trust reads, the confirmation of a
+  while EGS hangs. A Submit's second read comes after its calls to ARS and
+  Nomad and its staging, so when those and the wait together pass the write
+  timeout, the caller gets no answer while EGS hangs; ES has then sent Nomad
+  nothing. The keyed handoff's own trust reads, the confirmation of a
   delivery and the read that creates its admission view, wait for the EGS
   timeout only; that path has no caller yet.
 - Limits of this rule: the newest sequence lives only in memory, so a
   restarted ES accepts whatever sequence EGS signs; and a revocation stops no
-  run that ES admitted before it. ES's private reliable-submit path
+  run that ES admitted before it. A Submit whose second read the old EGS
+  answered before its restart can still send its job to Nomad until the EGS
+  timeout plus `nomad.timeout_seconds` (together at most 60 s) after that
+  restart, and Nomad can record the job shortly after ES has stopped waiting,
+  so the revocation runbook waits two minutes after EGS's restart before it
+  lists the runs to cancel. ES's private reliable-submit path
   (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`,
   "Admission content, digest, token and view" and "Freshness") also reads the
   v2 route, and keeps the sequence of the trust it admits under as a durable

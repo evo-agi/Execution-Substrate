@@ -369,6 +369,7 @@ func TestFiniteSemanticShapeGuardrails(t *testing.T) {
 		{label: "provider projection constructor", method: true, receiver: "resolvedRunProjection", name: "nomadJobProjection", want: map[string]int{"es/admission/submit.go:Service.Submit": 1, "es/admission/reliable_submit_operational_provider.go:operationalProvider.project": 1}},
 		{label: "Nomad job builder", name: "buildNomadJobSpec", want: map[string]int{"es/admission/submit.go:Service.Submit": 1, "es/admission/reliable_submit_operational_provider.go:operationalProvider.project": 1}},
 		{label: "Nomad registration", method: true, receiver: "nomadClient", name: "submitJob", want: map[string]int{"es/admission/submit.go:Service.Submit": 1}},
+		{label: "post-freeze trust recheck", method: true, receiver: "Service", name: "recheckTrustBeforeRegister", want: map[string]int{"es/admission/submit.go:Service.Submit": 1}},
 	}
 	for _, inventory := range inventories {
 		references := mergedProductionReferences(t, views, "execution-substrate/es/admission", func(pkg *typedProductionPackage) types.Object {
@@ -388,6 +389,62 @@ func TestFiniteSemanticShapeGuardrails(t *testing.T) {
 		}
 		if err := validatePlanPostFreezeClosure(pkg, planExpectedPostFreezeInventory(view.target)); err != nil {
 			t.Fatalf("%s: %v", view.target, err)
+		}
+	}
+}
+
+// Submit's second trust read is the post-freeze closure's one reviewed read
+// of live Service state (planBuildPostFreezeClosure records the call and does
+// not descend). So this test pins what it may do: take only the request
+// context and the frozen trust subjects, return only a refusal, and call
+// nothing but the ordinary trust read, the trust rule, the mount remapping
+// and the log line.
+func TestPostFreezeTrustRecheckOnlyRefuses(t *testing.T) {
+	views := loadTypedProductionPackages(t, "./es/admission")
+	for _, view := range views {
+		pkg := requireTypedProductionPackage(t, view.packages, "execution-substrate/es/admission")
+		method := requirePackageMethod(t, pkg, "Service", "recheckTrustBeforeRegister")
+		signature := method.Type().(*types.Signature)
+		if got := signature.Params().String() + " " + signature.Results().String(); got != "(ctx context.Context, subjects []execution-substrate/es/admission.admittedTrustSubject) (*execution-substrate/es/admission.Error)" {
+			t.Fatalf("%s: recheckTrustBeforeRegister signature %s", view.target, got)
+		}
+		var declaration *ast.FuncDecl
+		for _, file := range pkg.files {
+			for _, decl := range file.Decls {
+				if function, ok := decl.(*ast.FuncDecl); ok && pkg.info.Defs[function.Name] == method {
+					declaration = function
+				}
+			}
+		}
+		if declaration == nil || declaration.Body == nil {
+			t.Fatalf("%s: recheckTrustBeforeRegister declaration is absent", view.target)
+		}
+		calls := map[string]int{}
+		ast.Inspect(declaration.Body, func(node ast.Node) bool {
+			if _, ok := node.(*ast.FuncLit); ok {
+				t.Fatalf("%s: recheckTrustBeforeRegister holds a function literal", view.target)
+			}
+			if selector, ok := node.(*ast.SelectorExpr); ok {
+				if selection := pkg.info.Selections[selector]; selection != nil && selection.Kind() == types.FieldVal {
+					if receiver := selection.Recv(); receiver.String() == "*execution-substrate/es/admission.Service" || receiver.String() == "execution-substrate/es/admission.Service" {
+						t.Fatalf("%s: recheckTrustBeforeRegister reads Service field %s itself; only currentTrustModel may", view.target, selector.Sel.Name)
+					}
+				}
+			}
+			call, ok := node.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			object := planCallObject(pkg, call)
+			if object == nil {
+				t.Fatalf("%s: recheckTrustBeforeRegister makes a dynamic call", view.target)
+			}
+			calls[object.Name()]++
+			return true
+		})
+		want := map[string]int{"len": 1, "currentTrustModel": 1, "Printf": 1, "enforceTrustModel": 1, "remapMountArtifactPreparationError": 1}
+		if !reflect.DeepEqual(calls, want) {
+			t.Fatalf("%s: recheckTrustBeforeRegister calls %v, want %v", view.target, calls, want)
 		}
 	}
 }
@@ -1163,7 +1220,7 @@ func validatePlanStructInventories(sources map[string]string) error {
 			"privateExecutionValue", "runID:string", "jobID:string", "layout:executionPackageLayout", "runtimeCommand:resolvedRuntimeCommand", "runtimeImage:string", "environment:map[string]string", "mounts:[]resolvedMountPlan", "networkMode:string", "resources:resolvedTaskResources", "runtimeMountInputs:resolvedRuntimeMountInputs", "jobEnvelope:resolvedJobEnvelope", "datacenters:[]string", "artifactDigest:string", "derivationDigest:string", "outputID:string", "authorityHandoff:executionAuthorityHandoffProjection",
 		},
 		"resolvedNomadJobProjection": {
-			"privateExecutionValue", "runID:string", "jobID:string", "layout:executionPackageLayout", "runtimeCommand:resolvedRuntimeCommand", "runtimeImage:string", "environment:map[string]string", "stagedMounts:[]stagedRuntimeMount", "networkMode:string", "resources:resolvedTaskResources", "runtimeMountInputs:resolvedRuntimeMountInputs", "jobEnvelope:resolvedJobEnvelope", "datacenters:[]string", "artifactDigest:string", "derivationDigest:string", "outputID:string", "authorityMetadata:executionAuthorityMetadataProjection",
+			"privateExecutionValue", "runID:string", "jobID:string", "layout:executionPackageLayout", "runtimeCommand:resolvedRuntimeCommand", "runtimeImage:string", "environment:map[string]string", "stagedMounts:[]stagedRuntimeMount", "networkMode:string", "resources:resolvedTaskResources", "runtimeMountInputs:resolvedRuntimeMountInputs", "jobEnvelope:resolvedJobEnvelope", "datacenters:[]string", "artifactDigest:string", "mountArtifactDigests:string", "derivationDigest:string", "outputID:string", "authorityMetadata:executionAuthorityMetadataProjection",
 		},
 	}
 	got := make(map[string][]string, len(want))
@@ -8711,6 +8768,7 @@ es/admission/resolved_execution_plan.go:copyResolvedMountPlans
 es/admission/resolved_execution_plan.go:copyStagedRuntimeMounts
 es/admission/resolved_execution_plan.go:copyStringMap
 es/admission/resolved_execution_plan.go:copyStringSlice
+es/admission/resolved_execution_plan.go:mountArtifactDigestsMeta
 es/admission/resolved_execution_plan.go:newResolvedRunProjection
 es/admission/resolved_execution_plan.go:resolvedRunProjection.nomadJobProjection
 es/admission/resource_limits.go:readBoundedResponseBody
@@ -8763,14 +8821,15 @@ es/admission/staging_custody_darwin.go:platformStatSnapshotStable
 es/admission/submit.go:Service.Submit#post-freeze
 es/admission/submit.go:buildNomadJobSpec
 es/admission/submit.go:nomadClient.submitJob
+es/admission/submit.go:nomadTaskMeta
 es/admission/submit.go:stagingClaimSubmissionError
 `),
 		external: planInventoryOccurrences(`
-builtin.append 16
+builtin.append 17
 builtin.copy 3
 builtin.delete 1
-builtin.len 33
-builtin.make 11
+builtin.len 34
+builtin.make 12
 bytes:bytes.NewReader 1
 crypto/rand:crypto/rand.Read 1
 crypto/subtle:crypto/subtle.ConstantTimeCompare 1
@@ -8815,11 +8874,14 @@ path/filepath:path/filepath.ToSlash 1
 path:path.Clean 1
 path:path.Dir 1
 path:path.Join 3
+slices:slices.Compact 1
+slices:slices.Sort 1
 strconv:strconv.Itoa 2
 strings:strings.Clone 2
 strings:strings.ContainsRune 1
 strings:strings.HasPrefix 4
 strings:strings.IndexByte 1
+strings:strings.Join 1
 strings:strings.LastIndexByte 2
 strings:strings.NewReader 1
 strings:strings.Split 5
@@ -8840,6 +8902,7 @@ es/admission/staging_custody.go:stagingCustody.writeFileWithHookAndParentMode->r
 es/admission/staging_custody.go:validateExpectedDirectoryEntries->call-through-validateExpected 1
 es/admission/staging_custody.go:validateExpectedDirectoryEntries->execution-substrate/es/admission:(execution-substrate/es/admission.directoryEntryReader).ReadDir 1
 es/admission/staging_custody.go:validateExpectedDirectoryEntries->io/fs:(io/fs.DirEntry).Name 1
+es/admission/submit.go:Service.Submit#post-freeze->reviewed-trust-recheck.recheckTrustBeforeRegister 1
 es/admission/submit.go:nomadClient.submitJob->io:(io.Closer).Close 1
 `),
 		closures: planInventoryWords(`
@@ -8883,11 +8946,11 @@ es/admission/execution_roots_linux.go:validateLinuxStatxIdentity
 `)...)
 		inventory.reachable = linuxReachable
 		inventory.external = planInventoryOccurrences(`
-builtin.append 19
+builtin.append 20
 builtin.copy 3
 builtin.delete 1
-builtin.len 56
-builtin.make 13
+builtin.len 57
+builtin.make 14
 bytes:bytes.Equal 1
 bytes:bytes.NewReader 1
 bytes:bytes.Split 1
@@ -8938,6 +9001,8 @@ path:path.Clean 4
 path:path.Dir 1
 path:path.IsAbs 2
 path:path.Join 4
+slices:slices.Compact 1
+slices:slices.Sort 1
 strconv:strconv.Itoa 2
 strconv:strconv.ParseUint 4
 strings:(*strings.Builder).Grow 1
@@ -8948,6 +9013,7 @@ strings:strings.ContainsRune 1
 strings:strings.Fields 1
 strings:strings.HasPrefix 6
 strings:strings.IndexByte 1
+strings:strings.Join 1
 strings:strings.LastIndexByte 2
 strings:strings.NewReader 1
 strings:strings.Split 6
@@ -9617,6 +9683,13 @@ func planBuildPostFreezeClosure(pkg *typedProductionPackage) (planPostFreezeInve
 	if !resolverOK || !submitOK {
 		return planPostFreezeInventory{}, fmt.Errorf("post-freeze Submit/resolver roots are absent")
 	}
+	// Submit's second trust read is the one reviewed post-freeze read of
+	// live Service state: it asks EGS for the trust model and can only refuse
+	// (it returns *Error alone, after the job is assembled). The closure
+	// records each call to it and does not descend into it;
+	// TestPostFreezeTrustRecheckOnlyRefuses pins its signature, its callers
+	// and every call in its body.
+	reviewedTrustRecheck, _ := planLookupMethod(pkg, "Service", "recheckTrustBeforeRegister")
 	explicitRoots := []struct {
 		receiver string
 		name     string
@@ -9685,6 +9758,10 @@ func planBuildPostFreezeClosure(pkg *typedProductionPackage) (planPostFreezeInve
 						}
 					}
 					if callable.Pkg() != nil && callable.Pkg().Path() == pkg.importPath {
+						if reviewedTrustRecheck != nil && callable == reviewedTrustRecheck {
+							inventory.dynamic = append(inventory.dynamic, site+"->reviewed-trust-recheck."+callable.Name())
+							return true
+						}
 						if forbiddenFunctions[callable.Name()] {
 							violations = append(violations, site+" reaches forbidden post-freeze source function "+callable.Name())
 						}
