@@ -772,16 +772,46 @@ def health_urls(docs):
     return urls
 
 
+def ready_answer(body, code):
+    """What an answer to /health means: "ready", or what was answered
+    instead. ES and AGS answer /health with 200 also while they are not
+    ready (handleHealth in es/api/server.go and ags/api/server.go), so a 200
+    alone is not enough: ready is HTTP 200 with "status": "healthy" and
+    "ready": true, the rule ES applies to a dependency's /health itself
+    (checkReady in es/admission/service.go)."""
+    if code != "200":
+        return code
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        doc = None
+    if not isinstance(doc, dict):
+        return "200, not ready: the answer is not a JSON object"
+    if doc.get("status") == "healthy" and doc.get("ready") is True:
+        return "ready"
+    return "200, not ready: " + json.dumps(doc, sort_keys=True, separators=(",", ":"))[:400]
+
+
 def health(docs):
+    """Each endpoint's answer: "ready" or what the /health endpoints answered
+    instead, and the contract's HTTP status."""
     env = healthcheck_env()
     result = {}
     for url in health_urls(docs):
+        is_health = url.endswith("/health")
         # -q first: root's ~/.curlrc is not read.
         proc = run([program("CURL", CURL), "-q", "--noproxy", "*", "--proto", "=https", "-sS", "-m", "10",
-                    "-o", "/dev/null", "-w", "%{http_code}", "--cacert", env["CA_CERT"], "--cert", env["OPERATOR_CERT"],
-                    "--key", env["OPERATOR_KEY"], url], timeout=15)
-        out = proc.stdout.decode(errors="replace").strip()
-        result[url] = out if proc.returncode == 0 else "error: " + proc.stderr.decode(errors="replace").strip()[:200]
+                    *(("-w", "\n%{http_code}") if is_health else ("-o", "/dev/null", "-w", "%{http_code}")),
+                    "--cacert", env["CA_CERT"], "--cert", env["OPERATOR_CERT"], "--key", env["OPERATOR_KEY"], url],
+                   timeout=15)
+        out = proc.stdout.decode(errors="replace")
+        if proc.returncode != 0:
+            result[url] = "error: " + proc.stderr.decode(errors="replace").strip()[:200]
+        elif is_health:
+            body, _, code = out.rpartition("\n")
+            result[url] = ready_answer(body, code.strip())
+        else:
+            result[url] = out.strip()
     return result
 
 
@@ -795,12 +825,13 @@ def listening(address, port):
 
 def all_up(docs):
     """Whether ARS, EGS, AGS and ES are active, ARS and EGS accept
-    connections, and ES and AGS answer 200."""
+    connections, ES's and AGS's /health answer ready and ES's contract
+    200."""
     active = units_active()
     accepting = {name: listening(*http_address(name, docs[name])) for name in ("ars", "egs")}
     answers = health(docs)
     ok = all(state == "active" for state in active.values()) and all(accepting.values()) \
-        and all(code == "200" for code in answers.values())
+        and all(answer == ("ready" if url.endswith("/health") else "200") for url, answer in answers.items())
     return ok, {"units": active, "accepting_connections": accepting, "health": answers}
 
 
@@ -1319,8 +1350,8 @@ def inspect(mode):
             ok = False
             problems.append(str(exc))
         if not ok:
-            problems.append("ARS, EGS, AGS and ES must all run, ARS and EGS accept connections, and ES and AGS "
-                            "answer 200, before the rotation")
+            problems.append("ARS, EGS, AGS and ES must all run, ARS and EGS accept connections, ES's and AGS's "
+                            "/health answer ready and ES's contract 200, before the rotation")
         else:
             problems += services_view_problems(index.get("path"))
     report["problems"] = problems

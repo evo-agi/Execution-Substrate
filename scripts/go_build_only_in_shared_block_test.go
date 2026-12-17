@@ -46,7 +46,7 @@ var goBuildExceptions = map[string]string{
 
 var (
 	// go build, go run or go install as a shell command, in a shell script
-	// or a heredoc in one: go or a versioned go (go1.26.5), a path ending in
+	// or a heredoc in one: go or a versioned go (go1.26.12), a path ending in
 	// /go, a variable whose name is letters and underscores holding go or GO,
 	// such as "${GO}", "$go_program" or "$my_go" (not "$go2" or "$Go"),
 	// or go found by $(command -v go), $(which go) or $(type -P go); with or
@@ -267,7 +267,7 @@ func TestGoBuildGuardPatterns(t *testing.T) {
 		{"x.sh", `"$(command -v go)" build ./cmd/es`, true},
 		{"x.sh", `$(which go) build ./cmd/es`, true},
 		{"x.sh", `$(type -P go) install ./x`, true},
-		{"x.sh", `go1.26.5 build ./cmd/es`, true},
+		{"x.sh", `go1.26.12 build ./cmd/es`, true},
 		{"x.sh", "go \\\n  build ./cmd/es", true},
 		{"x.sh", "env GOTOOLCHAIN=local \\\n  CGO_ENABLED=0 \\\n  go build ./cmd/es", true},
 		{"x.py", `subprocess.run("go build -o out ./cmd/es", shell=True)`, true},
@@ -316,7 +316,7 @@ func TestGoBuildGuardPatterns(t *testing.T) {
 		{"x.py", `os.system(f"{self.go_program} install ./x")`, true},
 		{"x.py", `subprocess.run("$GO build ./cmd/es", shell=True)`, true},
 		{"x.py", `subprocess.run('"${GO}" build ./cmd/es', shell=True)`, true},
-		{"x.py", `os.system("go1.26.5 build ./x")`, true},
+		{"x.py", `os.system("go1.26.12 build ./x")`, true},
 		{"x.py", `os.system("go -C x build ./x")`, true},
 		{"x.py", `os.system ("go build ./cmd/es")`, true},
 		{"x.py", `subprocess.getoutput("go build ./cmd/es")`, true},
