@@ -134,10 +134,6 @@ skips-itself execution-substrate/scripts TestRemoteAlphaOperatorHealthcheckTLSSt
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallHostVaultSource/ipv4
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallHostVaultSource/ipv6
 
-# /proc/self/exe, which macOS does not have: a process cannot hash the file it
-# was started from there, so an ES build there has no release (CP-RELEASE).
-skips-itself execution-substrate/es/admission TestRunningExecutableSHA256ReadsTheStartedFile
-
 # The host firewall's real-kernel and real-sshd tests, for the reason that
 # environment-only-tests.txt gives: the first three build network namespaces
 # and load nftables, the fourth runs sshd -t, and all four need root. The
