@@ -237,6 +237,11 @@ fi
 args=" $* "
 body_wanted=1
 [[ "$args" == *" -o /dev/null "* ]] && body_wanted=0
+# What -w asks for follows the body, with %{http_code} replaced, as curl
+# writes it.
+wformat="" prev=""
+for arg in "$@"; do [[ "$prev" == "-w" ]] && wformat="$arg"; prev="$arg"; done
+[[ -n "$wformat" ]] || { echo "fake curl: no -w" >&2; exit 98; }
 code=200
 body=''
 refuse() { echo "curl: (7) Failed to connect" >&2; exit 7; }
@@ -269,13 +274,31 @@ case "$url" in
     if [[ ! -e "$s/locked" ]]; then code=400; body='ACL support disabled'
     elif [[ ! -e "$s/anonymous-policy" ]]; then code=404; body='ACL policy not found'; fi ;;
   https://127.0.0.1:8445/*)
-    { [[ -e "$s/inactive-es" ]] || [[ -e "$s/unhealthy" ]]; } && refuse ;;
+    { [[ -e "$s/inactive-es" ]] || [[ -e "$s/unhealthy" ]]; } && refuse
+    # ES answers /health with 200 also while it is not ready: es-health-body
+    # holds the answer, and es-health-body-over-https the answer while Nomad
+    # serves HTTPS (after apply's start of ES, until a rollback);
+    # es-health-code holds another status to answer it with.
+    if [[ "$url" == */health ]]; then
+      body='{"status":"healthy","ready":true}'
+      [[ -e "$s/es-health-code" ]] && code="$(cat "$s/es-health-code")"
+      [[ -e "$s/es-health-body" ]] && body="$(cat "$s/es-health-body")"
+      [[ -e "$s/es-health-body-over-https" && -e "$s/tls" ]] && body="$(cat "$s/es-health-body-over-https")"
+    fi
+    # es-contract-code holds another status for ES's contract alone.
+    if [[ "$url" == */v1/executions:contract && -e "$s/es-contract-code" ]]; then code="$(cat "$s/es-contract-code")"; fi ;;
   https://127.0.0.1:8444/*)
-    [[ -e "$s/unhealthy" ]] && refuse ;;
+    [[ -e "$s/unhealthy" ]] && refuse
+    if [[ "$url" == */health ]]; then
+      body='{"status":"healthy","ready":true}'
+      [[ -e "$s/ags-health-body" ]] && body="$(cat "$s/ags-health-body")"
+    fi ;;
   *)
     echo "fake curl: unexpected $url" >&2; exit 2 ;;
 esac
-if [[ $body_wanted == 1 ]]; then printf '%s\n%s' "$body" "$code"; else printf '%s' "$code"; fi
+http_code='%{http_code}'
+if [[ $body_wanted == 1 ]]; then printf '%s' "$body"; fi
+printf '%s' "${wformat//"$http_code"/$code}"
 `
 
 // fakeNomad is nomad config validate as Nomad 2.1 behaves: it exits 0 but
@@ -535,11 +558,14 @@ func stampedBinary(name, goVersion, revision, modified string) []byte {
 }
 
 // newESBuild and newRuntimeSupportBuild are the payload's binaries: clean
-// go1.26.5 builds of upgradeTestCommit by their own build info. boxESBuild
-// and boxRuntimeSupportBuild are the box's: builds of boxESCommit.
+// go1.26.12 builds of upgradeTestCommit by their own build info. boxESBuild
+// and boxRuntimeSupportBuild are the box's: builds of boxESCommit, made with
+// go1.26.5, the Go baseline before go1.26.12, as the box's binaries are after
+// a change of the baseline. The upgrade holds only the payload to its Go
+// version.
 var (
-	newESBuild             = stampedBinary("es", "go1.26.5", upgradeTestCommit, "false")
-	newRuntimeSupportBuild = stampedBinary("es-runtime-support", "go1.26.5", upgradeTestCommit, "false")
+	newESBuild             = stampedBinary("es", "go1.26.12", upgradeTestCommit, "false")
+	newRuntimeSupportBuild = stampedBinary("es-runtime-support", "go1.26.12", upgradeTestCommit, "false")
 	boxESBuild             = stampedBinary("es", "go1.26.5", boxESCommit, "false")
 	boxRuntimeSupportBuild = stampedBinary("es-runtime-support", "go1.26.5", boxESCommit, "false")
 )
@@ -613,7 +639,7 @@ func newUpgradeHost(t *testing.T, helper string) *upgradeHost {
 		sums[name] = sha256Hex(data)
 	}
 	writeJSONFile(t, filepath.Join(h.payload, "provenance.json"), map[string]any{
-		"commit": upgradeTestCommit, "go_version": "go1.26.5", "vcs_modified": false, "sha256": sums,
+		"commit": upgradeTestCommit, "go_version": "go1.26.12", "vcs_modified": false, "sha256": sums,
 	})
 
 	for name, script := range map[string]string{"systemctl": fakeSystemctl, "curl": fakeCurl, "nomad": fakeNomad,
@@ -1016,8 +1042,8 @@ func TestRemoteAlphaUpgradeESCheckChangesNothing(t *testing.T) {
 		t.Fatalf("changes %v", changes)
 	}
 	health := report["health"].(map[string]any)
-	for _, url := range []string{"https://127.0.0.1:8445/health", "https://127.0.0.1:8445/v1/executions:contract", "https://127.0.0.1:8444/health"} {
-		if health[url] != "200" {
+	for url, want := range map[string]string{"https://127.0.0.1:8445/health": "ready", "https://127.0.0.1:8445/v1/executions:contract": "200", "https://127.0.0.1:8444/health": "ready"} {
+		if health[url] != want {
 			t.Fatalf("health %v", health)
 		}
 	}
@@ -1162,7 +1188,11 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 		{"es.service starts another binary", func(h *upgradeHost) {
 			h.mark("es-argv", "/opt/es -config /etc/execution-substrate/es.json")
 		}, "es_unit", "does not start"},
-		{"ES is not healthy", func(h *upgradeHost) { h.mark("unhealthy", "") }, "health", "do not all answer 200"},
+		{"ES is not healthy", func(h *upgradeHost) { h.mark("unhealthy", "") }, "health", "do not both answer ready"},
+		{"ES answers /health with 200 but is not ready", func(h *upgradeHost) { h.mark("es-health-body", `{"status":"unhealthy","ready":false}`) },
+			"health", "do not both answer ready"},
+		{"AGS answers /health with 200 but is not ready", func(h *upgradeHost) { h.mark("ags-health-body", `{"status":"unhealthy","ready":false}`) },
+			"health", "do not both answer ready"},
 		{"Nomad has no leader", func(h *upgradeHost) { h.mark("no-leader", "") }, "nomad", "Nomad has no named leader at http://127.0.0.1:4646"},
 		{"an allocation is running", func(h *upgradeHost) { h.mark("allocs", "3f1c9a\n") },
 			"nomad", "1 container(s) of Nomad allocations are running"},
@@ -1171,7 +1201,7 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 
 		// The payload.
 		{"the payload is from another commit", func(h *upgradeHost) {
-			writeJSONFile(h.t, filepath.Join(h.payload, "provenance.json"), map[string]any{"commit": strings.Repeat("a", 40), "go_version": "go1.26.5", "vcs_modified": false})
+			writeJSONFile(h.t, filepath.Join(h.payload, "provenance.json"), map[string]any{"commit": strings.Repeat("a", 40), "go_version": "go1.26.12", "vcs_modified": false})
 		}, "payload", "not the named commit"},
 		{"a payload binary changed", func(h *upgradeHost) {
 			_ = os.WriteFile(filepath.Join(h.payload, "es"), []byte("tampered\n"), 0o755)
@@ -1192,10 +1222,10 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 			giveAnotherGroup(h.t, filepath.Join(h.payload, "provenance.json"))
 		}, "payload", "provenance.json must be root:root"},
 		{"es names another commit in its own build info", func(h *upgradeHost) {
-			h.replacePayloadFile("es", stampedBinary("es", "go1.26.5", strings.Repeat("a", 40), "false"))
+			h.replacePayloadFile("es", stampedBinary("es", "go1.26.12", strings.Repeat("a", 40), "false"))
 		}, "payload", "vcs.revision '" + strings.Repeat("a", 40) + "'"},
 		{"es-runtime-support is a build of a modified checkout", func(h *upgradeHost) {
-			h.replacePayloadFile("es-runtime-support", stampedBinary("es-runtime-support", "go1.26.5", upgradeTestCommit, "true"))
+			h.replacePayloadFile("es-runtime-support", stampedBinary("es-runtime-support", "go1.26.12", upgradeTestCommit, "true"))
 		}, "payload", "vcs.modified 'true'"},
 		{"es was built with another Go", func(h *upgradeHost) {
 			h.replacePayloadFile("es", stampedBinary("es", "go1.26.1", upgradeTestCommit, "false"))
@@ -1206,13 +1236,13 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 		// Every build setting, not only the commit (R93-3 of the AGS
 		// upgrade's audits).
 		{"es carries a DefaultGODEBUG", func(h *upgradeHost) {
-			h.replacePayloadFile("es", goBinaryWithBuildInfo("go1.26.5", "path\texecution-substrate/cmd/es\nmod\texecution-substrate\t(devel)\t\n"+
+			h.replacePayloadFile("es", goBinaryWithBuildInfo("go1.26.12", "path\texecution-substrate/cmd/es\nmod\texecution-substrate\t(devel)\t\n"+
 				"build\t-buildmode=exe\nbuild\t-compiler=gc\nbuild\t-trimpath=true\nbuild\tCGO_ENABLED=0\nbuild\tGOARCH=amd64\nbuild\tGOOS=linux\n"+
 				"build\tGOAMD64=v1\nbuild\tDefaultGODEBUG=tlsrsakex=1\nbuild\tvcs=git\nbuild\tvcs.revision="+upgradeTestCommit+"\n"+
 				"build\tvcs.time=2026-12-04T00:00:00Z\nbuild\tvcs.modified=false\n"))
 		}, "payload", "the payload file es does not carry exactly the Go build settings the remote alpha build writes: it carries DefaultGODEBUG=tlsrsakex=1"},
 		{"es-runtime-support is a build of another package", func(h *upgradeHost) {
-			h.replacePayloadFile("es-runtime-support", stampedBinary("es", "go1.26.5", upgradeTestCommit, "false"))
+			h.replacePayloadFile("es-runtime-support", stampedBinary("es", "go1.26.12", upgradeTestCommit, "false"))
 		}, "payload", "main 'execution-substrate/cmd/es'"},
 	}
 	for _, tc := range cases {
@@ -1510,7 +1540,7 @@ func TestRemoteAlphaUpgradeESApply(t *testing.T) {
 
 	// A binary that names the commit but is not the payload's build is no
 	// part of the shape this upgrade leaves.
-	other := stampedBinary("es", "go1.26.5", upgradeTestCommit, "false")
+	other := stampedBinary("es", "go1.26.12", upgradeTestCommit, "false")
 	other = bytes.Replace(other, []byte("build\t-compiler=gc\n"), []byte("build\t-compiler=xx\n"), 1)
 	h.write("usr/local/lib/execution-substrate/bin/es", string(other), 0o755)
 	report, _, code = h.check()
@@ -1593,12 +1623,17 @@ func TestRemoteAlphaUpgradeESApplyRollsBackOnFailure(t *testing.T) {
 		{"Nomad lists jobs to anyone over HTTPS", "https-jobs-open", "Nomad answers an anonymous job list over HTTPS with 200, not 403"},
 		{"Nomad holds an anonymous policy", "anonymous-policy", "Nomad answers a request without a token for its anonymous ACL policy over HTTPS with 200, not 404"},
 		{"the ACL check fails after ES starts", "acl-check-fails", "nomad_acl_setup.sh check failed"},
+		{"ES answers /health with 200 but is not ready after its start", "es-health-body-over-https", "ES did not come back healthy"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newUpgradeHost(t, helper)
 			before := h.snapshot()
-			h.mark(tc.marker, "")
+			content := ""
+			if tc.marker == "es-health-body-over-https" {
+				content = `{"status":"unhealthy","ready":false}`
+			}
+			h.mark(tc.marker, content)
 			stdout, stderr, code := h.apply()
 			if code != 1 || !strings.Contains(stderr, "apply failed; result rolled_back;") {
 				t.Fatalf("apply exited %d\nstdout %s\nstderr %s", code, stdout, stderr)
@@ -2155,7 +2190,7 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 	cases := []struct {
 		name     string
 		prepare  func(r *agsBuildRepo)
-		goVer    string // the fake go's version, go1.26.5 when ""
+		goVer    string // the fake go's version, go1.26.12 when ""
 		revision string // the commit its build info names, the fixture's when ""
 		modified string // its vcs.modified, false when ""
 		commit   string // the commit build is given, the fixture's when ""
@@ -2179,7 +2214,7 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 			}
 			dropGroupAndOtherWrite(t, r.repo)
 		}, succeeds: true},
-		{name: "another Go", goVer: "go1.26.1", says: "the build needs go1.26.5, found 'go1.26.1'"},
+		{name: "another Go", goVer: "go1.26.1", says: "the build needs go1.26.12, found 'go1.26.1'"},
 		{name: "the checkout is at another commit", commit: strings.Repeat("b", 40), says: "the checkout is at %s, not " + strings.Repeat("b", 40)},
 		// The checkout's tracked files are compared with the commit by the
 		// block itself, as for the AGS upgrade's build
@@ -2199,8 +2234,8 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 				t.Fatalf("git status shows %q", status)
 			}
 		}, says: "which is what the build builds: scripts/internal/remote_alpha_upgrade_es.py differs from the commit"},
-		{name: "build info names another commit", revision: strings.Repeat("c", 40), says: "the payload file es is not, by its own Go build info, a clean go1.26.5 build"},
-		{name: "build info says modified", modified: "true", says: "the payload file es is not, by its own Go build info, a clean go1.26.5 build"},
+		{name: "build info names another commit", revision: strings.Repeat("c", 40), says: "the payload file es is not, by its own Go build info, a clean go1.26.12 build"},
+		{name: "build info says modified", modified: "true", says: "the payload file es is not, by its own Go build info, a clean go1.26.12 build"},
 		// Every build setting, not only the commit (R93-3 of the AGS
 		// upgrade's audits).
 		{name: "build info carries a DefaultGODEBUG", prepare: func(r *agsBuildRepo) {
@@ -2246,7 +2281,7 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 				tc.prepare(r)
 			}
 			before := treeListing(t, r.repo)
-			goBin := r.fakeGo(or(tc.goVer, "go1.26.5"), or(tc.revision, r.commit), or(tc.modified, "false"))
+			goBin := r.fakeGo(or(tc.goVer, "go1.26.12"), or(tc.revision, r.commit), or(tc.modified, "false"))
 			if tc.afterGo != nil {
 				tc.afterGo(goBin)
 			}
@@ -2289,7 +2324,7 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 				if err := json.Unmarshal([]byte(mustRead(t, filepath.Join(out, "provenance.json"))), &prov); err != nil {
 					t.Fatal(err)
 				}
-				if prov["commit"] != r.commit || prov["go_version"] != "go1.26.5" || prov["vcs_modified"] != false || len(prov) != 5 {
+				if prov["commit"] != r.commit || prov["go_version"] != "go1.26.12" || prov["vcs_modified"] != false || len(prov) != 5 {
 					t.Fatalf("provenance %v", prov)
 				}
 				sums := prov["sha256"].(map[string]any)

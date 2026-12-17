@@ -131,7 +131,7 @@ func TestRemoteAlphaStageESBinariesPayloadIsBuiltFromTheCommitOfHEAD(t *testing.
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, _ := newDeployScriptsRepo(t)
-			r.fakeGo("go1.26.5", r.commit, "false")
+			r.fakeGo("go1.26.12", r.commit, "false")
 			tc.prepare(t, r)
 			before := treeListing(t, r.repo)
 			upload := filepath.Join(t.TempDir(), "upload")
@@ -308,7 +308,7 @@ func TestRemoteAlphaStageESBinariesUploadTreeTakesTheScriptsFromTheBuildsClone(t
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, scripts := newDeployScriptsRepo(t)
-			r.fakeGo("go1.26.5", r.commit, "false")
+			r.fakeGo("go1.26.12", r.commit, "false")
 			bin := filepath.Join(t.TempDir(), "bin")
 			if err := os.Mkdir(bin, 0o755); err != nil {
 				t.Fatal(err)
@@ -376,7 +376,7 @@ if remote_alpha_deploy_es_binaries_stage_make_local_upload_tree %q; then echo "t
 // folder, and builds nothing.
 func TestRemoteAlphaDeployESBinariesBuildRefusesAnExistingScriptsFolder(t *testing.T) {
 	r, _ := newDeployScriptsRepo(t)
-	r.fakeGo("go1.26.5", r.commit, "false")
+	r.fakeGo("go1.26.12", r.commit, "false")
 	upload := filepath.Join(t.TempDir(), "upload")
 	if err := os.MkdirAll(filepath.Join(upload, "scripts"), 0o755); err != nil {
 		t.Fatal(err)
@@ -408,7 +408,7 @@ func TestRemoteAlphaDeployESBinariesBuildRefusesAnExistingScriptsFolder(t *testi
 // and N95-6 of checks 08 and 09: it was named once for each).
 func TestRemoteAlphaDeployESBinariesBuildRefusesStageScriptsOthersCanWrite(t *testing.T) {
 	r, _ := newDeployScriptsRepo(t)
-	r.fakeGo("go1.26.5", r.commit, "false")
+	r.fakeGo("go1.26.12", r.commit, "false")
 	folder := filepath.Join(r.repo, "scripts")
 	wrapper := filepath.Join(folder, "remote_alpha_deploy_es_binaries.sh")
 	internal := filepath.Join(folder, "internal", "remote_alpha_deploy_es_binaries.sh")
@@ -454,7 +454,7 @@ func TestRemoteAlphaDeployESBinariesBuildRefusesStageScriptsOthersCanWrite(t *te
 // and writes its record.
 func TestRemoteAlphaESBinaryDeploymentStageRecordsTheCommitItBuilt(t *testing.T) {
 	r, _ := newDeployScriptsRepo(t)
-	r.fakeGo("go1.26.5", r.commit, "false")
+	r.fakeGo("go1.26.12", r.commit, "false")
 	built := r.commit
 	bin := filepath.Join(t.TempDir(), "bin")
 	if err := os.Mkdir(bin, 0o755); err != nil {
@@ -507,7 +507,7 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target fake-target --run-id hea
 // the worktree's text, and the record's SHA-256s are the commit's.
 func TestRemoteAlphaESBinaryDeploymentStageSendsRootOnlyTheCommitsText(t *testing.T) {
 	r, scripts := newDeployScriptsRepo(t)
-	r.fakeGo("go1.26.5", r.commit, "false")
+	r.fakeGo("go1.26.12", r.commit, "false")
 	tmpDir := t.TempDir()
 	checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
 	applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")

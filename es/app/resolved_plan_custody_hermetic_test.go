@@ -627,8 +627,8 @@ func startResolvedPlanCustodyHermeticStack(t *testing.T, handler http.Handler) *
 
 func buildResolvedPlanCustodyHermeticRuntimeSupport(t *testing.T, rootDir string) string {
 	t.Helper()
-	if runtime.Version() != "go1.26.5" {
-		t.Fatalf("hermetic fixture requires go1.26.5, got %q", runtime.Version())
+	if runtime.Version() != "go1.26.12" {
+		t.Fatalf("hermetic fixture requires go1.26.12, got %q", runtime.Version())
 	}
 	outputPath := filepath.Join(rootDir, "es-runtime-support")
 	goBinary := filepath.Join(runtime.GOROOT(), "bin", "go")

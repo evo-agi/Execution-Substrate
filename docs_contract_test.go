@@ -826,13 +826,13 @@ func TestESExecutionAdmissionModelFinalAuditRepairContract(t *testing.T) {
 	)
 }
 
-func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
+func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	goMod := mustRead(t, "go.mod")
-	assertContainsAll(t, "go.mod Go 1.26.5 baseline", goMod,
-		"\ngo 1.26.5\n",
-		"github.com/go-jose/go-jose/v4 v4.0.4",
-		"github.com/spiffe/go-spiffe/v2 v2.4.0",
-		"google.golang.org/grpc v1.67.1",
+	assertContainsAll(t, "go.mod Go 1.26.12 baseline", goMod,
+		"\ngo 1.26.12\n",
+		"github.com/go-jose/go-jose/v4 v4.1.6",
+		"github.com/spiffe/go-spiffe/v2 v2.7.0",
+		"google.golang.org/grpc v1.83.2",
 		"modernc.org/sqlite v1.54.0",
 		"modernc.org/libc v1.74.1",
 	)
@@ -849,7 +849,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	)
 
 	goSum := mustRead(t, "go.sum")
-	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(goSum))); got != "5c2e536bc93d89ce2a874a5203207b2bee6a859a90471c7abfbe4850fb00970e" {
+	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(goSum))); got != "0b62d094ecc31ea19d607f63b9cbadeba6e08f91112db7abb3b1b1e18253535c" {
 		t.Fatalf("go.sum SHA-256 changed: got %s", got)
 	}
 
@@ -866,21 +866,21 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	continuousIntegration := compactDocSection(t, baselineDoc, "## 10. Continuous Integration", "## 11. Explicit Non-Claims")
 	nonClaims := compactDocSection(t, baselineDoc, "## 11. Explicit Non-Claims", "")
 	assertContainsAll(t, "Go baseline current status", currentStatus,
-		"Go 1.26.5 is the current Execution Substrate minimum Go version",
+		"Go 1.26.12 is the current Execution Substrate minimum Go version",
 		"supported scripted build/proof toolchain",
 		"`modernc.org/sqlite v1.54.0`",
 		"`modernc.org/libc v1.74.1`",
 		"No PostgreSQL dependency",
 	)
 	assertContainsAll(t, "Go baseline module policy", modulePolicy,
-		"go 1.26.5",
+		"go 1.26.12",
 		"no explicit `toolchain` directive",
-		"baseline remains exact Go 1.26.5",
+		"baseline remains exact Go 1.26.12",
 		"Reliable-submit SQLite dependency changes are owned by the reliable-submit persistence tranche",
 	)
 	assertContainsAll(t, "Go baseline toolchain policy", toolchainPolicy,
 		"`GOTOOLCHAIN=local`",
-		"exactly `go1.26.5`",
+		"exactly `go1.26.12`",
 		"must not rely on hidden automatic toolchain download",
 		"older local Go toolchain fails closed",
 		"newer local Go toolchain is not silently treated as the exact supported proof/build toolchain",
@@ -893,10 +893,10 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"`CGO_ENABLED=0 GOOS=linux GOARCH=amd64`",
 	)
 	assertContainsAll(t, "Go baseline setup and Docker", setupDocker,
-		"exact official Go 1.26.5 archives",
+		"exact official Go 1.26.12 archives",
 		"SHA-256 verification",
 		"fails closed for unsupported Linux architectures",
-		"`golang:1.26.5-alpine3.24`",
+		"`golang:1.26.12-alpine3.24`",
 		"`ENV GOTOOLCHAIN=local`",
 		"must not be hand-edited",
 	)
@@ -935,6 +935,8 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"It type-checks the files that build only on macOS and runs no test",
 		"Another step fails when `gofmt -l .` names a file or exits with an error, so every Go file of the repository, whatever its build constraints, has to be as `gofmt` of that Go version writes it",
 		"Before the tests, the workflow installs Nomad 2.1.1, Vault 2.2.2 and SPIRE 1.14.4 from release downloads that it checks against reviewed SHA-256 values, and pulls the container images that the tests run by reviewed digest",
+		"It pulls them from `public.ecr.aws/docker/library`, the copy of the Docker official images on Amazon ECR Public, which serves them under the same digests, and tags each with the name that the tests use",
+		"ECR Public takes one pull a second from a client that has not signed in, so a pull that fails waits and tries again, five tries in all",
 		"It reads the SPIRE value from `scripts/internal/spire_release.sha256`, the pin file that `scripts/72_supported_local_setup.sh` and `scripts/73_supported_local_proof.sh` check SPIRE against, so CI and those scripts accept the same SPIRE file",
 		"So the `es/app` integration tests that start a Nomad agent with the Docker driver, and the supported-local setup test that runs Vault and SPIRE, run on that runner",
 		"The job sets `AWS_EC2_METADATA_DISABLED=true`: the runner's EC2 metadata endpoint does not answer, and Nomad's AWS fingerprinter would otherwise fail the client of a test agent",
@@ -992,7 +994,9 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"does not replace the exact-Go preflights of the supported scripts",
 		"The Nomad, Vault and SPIRE that a test starts there are throwaway test instances, not a deployment",
 		"It does not show that a test named in the list passes: on that runner those tests fail or skip themselves",
-		"A second workflow, `.github/workflows/go-macos.yml`, runs on the same events on a GitHub-hosted `macos-26` runner",
+		"A second workflow, `.github/workflows/go-macos.yml`, runs on every pull request and on every commit that a merge queue of `trunk_dev` tests, on a GitHub-hosted `macos-26` runner",
+		"It has no push run: the queue moves `trunk_dev` only to the very commit on which the required checks passed, so a push run would test that commit again and take macOS runners from the next pull request in the queue",
+		"If `trunk_dev` ever takes merges without the queue again, the push trigger comes back in the same change",
 		"a change that breaks them only on macOS passes the Linux run",
 		"The runner runs the same major version of macOS as the operator's Mac, so the tests meet the tools that this version of macOS ships, such as `/bin/bash`, `stat`, `chmod` and `/usr/bin/openssl`",
 		"runs the units of the gate for the packages that `./scripts/...` names in the shards of `.github/ci/gate-shards-macos.txt`, with a list of its own: `.github/ci/environment-only-tests-macos.txt`, under the same rules",
@@ -1011,6 +1015,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"own limit of 90 minutes",
 		"takes up to 19 minutes on the current tree",
 		"runs the self-check in one job",
+		"runs on the same events",
 	)
 	ciWorkflow := mustRead(t, ".github/workflows/go.yml")
 	assertContainsAll(t, "Go CI workflow matches the documented baseline", ciWorkflow,
@@ -1029,6 +1034,23 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"source scripts/internal/spire_release.sh\n          spire_sha256=\"$(spire_release_pinned_sha256 spire-1.14.4-linux-amd64-musl.tar.gz)\"\n          fetch https://github.com/spiffe/spire/releases/download/v1.14.4/spire-1.14.4-linux-amd64-musl.tar.gz spire.tar.gz \"$spire_sha256\"\n",
 		"echo \"$3  $tools/download/$2\" | sha256sum --check --strict",
 		"run: nomad version && vault version",
+		// The whole function that pulls each test image: by its digest, from
+		// the registry that the baseline doc names, tagged as the tests name
+		// it, with the five tries that the doc states.
+		"\n          pull() {\n"+
+			"            local image=\"public.ecr.aws/docker/library/$1@$2\" delay\n"+
+			"            for delay in 3 6 12 24 0; do\n"+
+			"              if docker pull --quiet \"$image\"; then\n"+
+			"                docker tag \"$image\" \"$1:$3\"\n"+
+			"                return 0\n"+
+			"              fi\n"+
+			"              if [ \"$delay\" -eq 0 ]; then\n"+
+			"                echo \"::error::could not pull $image in five tries\" >&2\n"+
+			"                return 1\n"+
+			"              fi\n"+
+			"              sleep \"$delay\"\n"+
+			"            done\n"+
+			"          }\n",
 		"run: go mod download",
 		"run: go mod verify",
 		"run: go build ./...",
@@ -1045,8 +1067,9 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	)
 	macOSWorkflow := mustRead(t, ".github/workflows/go-macos.yml")
 	assertContainsAll(t, "Go macOS CI workflow matches the documented baseline", macOSWorkflow,
-		"\n  pull_request:\n  merge_group:\n",
-		"\n  push:\n    branches:\n      - trunk_dev\n",
+		// The whole block of events, up to the next top-level key: no push
+		// run, also not after a blank line inside the block.
+		"\non:\n  pull_request:\n  merge_group:\n\npermissions:\n",
 		"runs-on: macos-26",
 		"timeout-minutes: 120\n",
 		"GOTOOLCHAIN: local",
@@ -1109,7 +1132,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	// one file of its standard library. A change of the Go baseline has to
 	// come to this test, and so to these two values.
 	assertContainsAll(t, "Go CI gate observed-run toolchain", mustRead(t, ".github/ci/go_test_gate.py"),
-		"\nOBSERVED_GO_VERSION = \"go1.26.5\"\n",
+		"\nOBSERVED_GO_VERSION = \"go1.26.12\"\n",
 		"\nMATCH_GO_SHA256 = \"f28418759ed48c72821b5ecc3700041b74151108557618f50d355ea98a1bbebe\"\n",
 	)
 	// The time limit of each test binary that the gate starts, which the
@@ -1145,13 +1168,13 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 
 	linuxSetup := mustRead(t, "scripts/70_linux_setup.sh")
 	assertContainsAll(t, "Linux setup exact official Go install", linuxSetup,
-		"GO_REQUIRED_VERSION=\"go1.26.5\"",
+		"GO_REQUIRED_VERSION=\"go1.26.12\"",
 		"GO_DOWNLOAD_BASE_URL=\"https://go.dev/dl\"",
 		"select_go_toolchain_archive()",
-		"go1.26.5.linux-amd64.tar.gz",
-		"5c2c3b16caefa1d968a94c1daca04a7ca301a496d9b086e17ad77bb81393f053",
-		"go1.26.5.linux-arm64.tar.gz",
-		"fe4789e92b1f33358680864bbe8704289e7bb5fc207d80623c308935bd696d49",
+		"go1.26.12.linux-amd64.tar.gz",
+		"625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f",
+		"go1.26.12.linux-arm64.tar.gz",
+		"f9d17b1a3568a74cf5ff519f43de64dd6b90460fb0fc875324b3df8aba991428",
 		"unsupported Linux architecture for Go ${GO_REQUIRED_VERSION}",
 		"require_go_toolchain_archive_cleanup_trap_ownership()",
 		"for signal in EXIT HUP INT TERM",
@@ -1195,7 +1218,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 
 	supportedSetup := mustRead(t, "scripts/72_supported_local_setup.sh")
 	assertContainsAll(t, "supported-local setup Go policy", supportedSetup,
-		"GO_REQUIRED_VERSION=\"go1.26.5\"",
+		"GO_REQUIRED_VERSION=\"go1.26.12\"",
 		"env GOTOOLCHAIN=local go version",
 		"supported_local_setup_requires_local_go()",
 		"prebuilt/no-local-Go: not applicable for this setup entry point.",
@@ -1213,7 +1236,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 
 	supportedProof := mustRead(t, "scripts/73_supported_local_proof.sh")
 	assertContainsAll(t, "supported-local proof Go policy", supportedProof,
-		"GO_REQUIRED_VERSION=\"go1.26.5\"",
+		"GO_REQUIRED_VERSION=\"go1.26.12\"",
 		"env GOTOOLCHAIN=local go version",
 		"supported_local_proof_requires_local_go()",
 		"prebuilt/no-local-Go: not applicable for this proof entry point.",
@@ -1348,7 +1371,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	// target for go.
 	remoteAlphaPayloadBuild := mustRead(t, "scripts/internal/remote_alpha_deploy_es_binaries_build.py")
 	assertContainsAll(t, "Remote Alpha payload build Go policy", remoteAlphaPayloadBuild,
-		"SUPPORTED_GO_VERSION = \"go1.26.5\"",
+		"SUPPORTED_GO_VERSION = \"go1.26.12\"",
 		"BUILD_ENV_FIXED = {\"PATH\": BUILD_PATH, \"GOTOOLCHAIN\": \"local\", \"CGO_ENABLED\": \"0\", \"GOOS\": \"linux\",",
 		"\"GOARCH\": \"amd64\"",
 		"subprocess.Popen([go, \"build\", \"-trimpath\", \"-buildvcs=true\", \"-o\", out, package]",
@@ -1365,7 +1388,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 
 	generator := mustRead(t, "scripts/generate_control_plane_dockerfile.sh")
 	assertContainsAll(t, "control-plane Dockerfile generator Go policy", generator,
-		"FROM golang:1.26.5-alpine3.24 AS build",
+		"FROM golang:1.26.12-alpine3.24 AS build",
 		"ENV GOTOOLCHAIN=local",
 		"CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build",
 	)
@@ -1388,16 +1411,264 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		t.Fatalf("tracked .out/Dockerfile does not match scripts/generate_control_plane_dockerfile.sh")
 	}
 	assertContainsAll(t, "tracked generated Dockerfile", string(trackedDockerfile),
-		"FROM golang:1.26.5-alpine3.24 AS build",
+		"FROM golang:1.26.12-alpine3.24 AS build",
 		"ENV GOTOOLCHAIN=local",
 	)
 
 	dependencyGate := compactDocSection(t, mustRead(t, ".docs/execution_lifecycle/reliable_submit_persistence_and_concurrency.md"), "## 14. Required Dependency-Selection Gate", "## 15. First Concrete Source Tranche")
 	assertContainsAll(t, "reliable-submit dependency gate Go baseline", dependencyGate,
-		"Go 1.26.5 compatibility",
+		"Go 1.26.12 compatibility",
 		"CGO-free builds under `CGO_ENABLED=0`",
 	)
-	assertContainsNone(t, "reliable-submit dependency gate old Go baseline", dependencyGate, "Go 1.22 compatibility")
+	assertContainsNone(t, "reliable-submit dependency gate old Go baseline", dependencyGate, "Go 1.22 compatibility", "Go 1.26.5 compatibility")
+}
+
+// markdownGoVersionPattern finds a Go release named in Markdown: go1.26.12,
+// Go 1.26.12, go 1.26.12 (as in a go.mod), golang:1.26.12 (an image tag),
+// the same with any run of spaces, tabs, line breaks, colons, quote markers
+// and table bars in place of the space, as a hard-wrapped paragraph, a wrapped
+// list item (a line break and the item's indentation), a wrapped quotation (a
+// line break and its ">" marker) or a table cell boundary has it, and the same
+// without the patch number. Other phrasings, such as "Go version 1.26.5" or
+// "Go (1.26.5)", are outside the guard.
+var markdownGoVersionPattern = regexp.MustCompile(`(?i)\b(?:go|golang)[\s:>|]*(1\.\d+(?:\.\d+)?)\b`)
+
+// markdownGoVersionAllowed lists the Markdown mentions of a Go release other
+// than go.mod's that stay when the baseline moves: each records the release a
+// past result was read or computed with. An entry names the file and a
+// passage of it, which must occur once in the file and hold exactly one such
+// mention; an entry that holds none fails, so it goes when its text does.
+var markdownGoVersionAllowed = []struct{ path, passage, reason string }{
+	{
+		path:    ".docs/execution_lifecycle/contracts.md",
+		passage: "every such key `go help environment` lists in Go 1.26.5",
+		reason:  "the release whose `go help environment` the key list was read from",
+	},
+	{
+		path:    ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md",
+		passage: "(the last schema v1 rule, run with Go 1.26.5)",
+		reason:  "the release the reference schema v1 digests were computed with",
+	},
+}
+
+type markdownGoVersionMention struct {
+	offset  int
+	text    string
+	version string
+}
+
+func findMarkdownGoVersions(content string) []markdownGoVersionMention {
+	var mentions []markdownGoVersionMention
+	for _, match := range markdownGoVersionPattern.FindAllStringSubmatchIndex(content, -1) {
+		mentions = append(mentions, markdownGoVersionMention{
+			offset:  match[0],
+			text:    content[match[0]:match[1]],
+			version: content[match[2]:match[3]],
+		})
+	}
+	return mentions
+}
+
+func TestFindMarkdownGoVersionsFindsEachForm(t *testing.T) {
+	for _, text := range []string{"go1.26.5", "Go 1.26.5", "go 1.26.5", "golang:1.26.5", "GO1.26.5", "Go 1.26", "`go1.26.5`", "(Go 1.26.5)", "go1.26.5-alpine", "Go\n1.26.5", "go\t1.26.5", "Go\n  1.26.5", "go\n\t1.26.5", "Go  1.26.5", "Go\n                1.26.5", "Go\n\n1.26.5", "Go\n> 1.26.5", "go\n>> 1.26.5", "| Go | 1.26.5 |", "Go\n   1.26.5", "go\n  > > 1.26.5", "Go\r\n1.26.5", "| Go |\n| 1.26.5 |", "Go::\n1.26.5", "| Go | | 1.26.5 |"} {
+		mentions := findMarkdownGoVersions("before " + text + " after")
+		if len(mentions) != 1 || !strings.HasPrefix(mentions[0].version, "1.26") {
+			t.Errorf("findMarkdownGoVersions(%q) = %+v, want one mention of 1.26", text, mentions)
+		}
+	}
+	for _, text := range []string{"golang.org/x/net v0.64.0", "Cargo 1.75.0", "argo1.2.3", "go version", "go 2 ways", "Google 1.26.5", "gopls 1.26.5"} {
+		if mentions := findMarkdownGoVersions("before " + text + " after"); len(mentions) != 0 {
+			t.Errorf("findMarkdownGoVersions(%q) = %+v, want none", text, mentions)
+		}
+	}
+}
+
+// Every Go release that a tracked Markdown file names, in the forms
+// markdownGoVersionPattern describes, is go.mod's, apart from the passages
+// markdownGoVersionAllowed lists, so a move of the baseline cannot leave a
+// document naming the old release in those forms.
+func TestMarkdownGoVersionsMatchGoMod(t *testing.T) {
+	goVersion := goModRelease(t)
+	files, _ := repositoryFiles(t)
+	markdown := map[string]string{}
+	for _, path := range files {
+		if strings.HasSuffix(path, ".md") {
+			markdown[path] = mustRead(t, path)
+		}
+	}
+	if len(markdown) == 0 {
+		t.Fatal("found no tracked Markdown files")
+	}
+	for _, problem := range markdownGoVersionProblems(markdown, goVersion, markdownGoVersionAllowed) {
+		t.Error(problem)
+	}
+}
+
+// markdownGoVersionProblems checks the Markdown files (path to content)
+// against go.mod's release and the allowed passages.
+func markdownGoVersionProblems(markdown map[string]string, goVersion string, allowedPassages []struct{ path, passage, reason string }) []string {
+	var problems []string
+	covered := make([]int, len(allowedPassages))
+	paths := make([]string, 0, len(markdown))
+	for path := range markdown {
+		paths = append(paths, path)
+	}
+	slices.Sort(paths)
+	for _, path := range paths {
+		content := markdown[path]
+		for _, mention := range findMarkdownGoVersions(content) {
+			if mention.version == goVersion {
+				continue
+			}
+			allowed := false
+			for i, entry := range allowedPassages {
+				if entry.path != path {
+					continue
+				}
+				start := strings.Index(content, entry.passage)
+				if start >= 0 && mention.offset >= start && mention.offset < start+len(entry.passage) {
+					allowed = true
+					covered[i]++
+				}
+			}
+			if !allowed {
+				line := strings.Count(content[:mention.offset], "\n") + 1
+				problems = append(problems, fmt.Sprintf("%s:%d names %q; tracked Markdown names Go %s, go.mod's release, unless markdownGoVersionAllowed lists the passage", path, line, mention.text, goVersion))
+			}
+		}
+	}
+	for i, entry := range allowedPassages {
+		if n := strings.Count(markdown[entry.path], entry.passage); n != 1 {
+			problems = append(problems, fmt.Sprintf("markdownGoVersionAllowed passage %q occurs %d times in %s, want once", entry.passage, n, entry.path))
+		} else if covered[i] != 1 {
+			problems = append(problems, fmt.Sprintf("markdownGoVersionAllowed passage %q in %s holds %d mentions of a release other than go.mod's, want 1; remove the entry if its text is gone or names go.mod's release", entry.passage, entry.path, covered[i]))
+		}
+	}
+	return problems
+}
+
+func TestMarkdownGoVersionProblemsFindsEachKindOfProblem(t *testing.T) {
+	allowed := []struct{ path, passage, reason string }{
+		{path: "a.md", passage: "run with Go 1.26.5)", reason: "test"},
+	}
+	for _, tc := range []struct {
+		name      string
+		goVersion string
+		allowed   []struct{ path, passage, reason string }
+		markdown  map[string]string
+		want      []string
+	}{
+		{
+			name:     "only go.mod's release and the allowed passage",
+			markdown: map[string]string{"a.md": "Use go1.26.12.\n(run with Go 1.26.5)\n", "b.md": "golang:1.26.12\n"},
+		},
+		{
+			name:     "another release outside the allowed passage, in the same file",
+			markdown: map[string]string{"a.md": "(run with Go 1.26.5)\nUse Go 1.26.5.\n"},
+			want:     []string{`a.md:2 names "Go 1.26.5"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`},
+		},
+		{
+			name:     "another release in another file",
+			markdown: map[string]string{"a.md": "(run with Go 1.26.5)\n", "b.md": "x\ngo 1.26\n"},
+			want:     []string{`b.md:2 names "go 1.26"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`},
+		},
+		{
+			name:     "allowed passage gone",
+			markdown: map[string]string{"a.md": "(run with Go 1.26.12)\n"},
+			want:     []string{`markdownGoVersionAllowed passage "run with Go 1.26.5)" occurs 0 times in a.md, want once`},
+		},
+		{
+			name:     "allowed passage in another file",
+			markdown: map[string]string{"a.md": "(run with Go 1.26.5)\n", "b.md": "(run with Go 1.26.5)\n"},
+			want:     []string{`b.md:1 names "Go 1.26.5"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`},
+		},
+		{
+			name:      "allowed passage names go.mod's release",
+			goVersion: "1.26.5",
+			markdown:  map[string]string{"a.md": "(run with Go 1.26.5)\n"},
+			want:      []string{`markdownGoVersionAllowed passage "run with Go 1.26.5)" in a.md holds 0 mentions of a release other than go.mod's, want 1; remove the entry if its text is gone or names go.mod's release`},
+		},
+		{
+			name:     "allowed passage that holds two releases",
+			allowed:  []struct{ path, passage, reason string }{{path: "a.md", passage: "run with Go 1.26.5 and Go 1.26.4)", reason: "test"}},
+			markdown: map[string]string{"a.md": "(run with Go 1.26.5 and Go 1.26.4)\n"},
+			want:     []string{`markdownGoVersionAllowed passage "run with Go 1.26.5 and Go 1.26.4)" in a.md holds 2 mentions of a release other than go.mod's, want 1; remove the entry if its text is gone or names go.mod's release`},
+		},
+		{
+			name:     "another release across a hard wrap",
+			markdown: map[string]string{"a.md": "(run with Go 1.26.5)\nbuilt with Go\n1.26.5 here\n"},
+			want:     []string{`a.md:2 names "Go\n1.26.5"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`},
+		},
+		{
+			name:     "another release across a wrapped list item",
+			markdown: map[string]string{"a.md": "(run with Go 1.26.5)\n- built with Go\n  1.26.5 here\n"},
+			want:     []string{`a.md:2 names "Go\n  1.26.5"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`},
+		},
+		{
+			name:      "another release before the allowed passage, whose own mention is go.mod's release",
+			goVersion: "1.26.5",
+			markdown:  map[string]string{"a.md": "Go 1.26.4\n(run with Go 1.26.5)\n"},
+			want: []string{
+				`a.md:1 names "Go 1.26.4"; tracked Markdown names Go 1.26.5, go.mod's release, unless markdownGoVersionAllowed lists the passage`,
+				`markdownGoVersionAllowed passage "run with Go 1.26.5)" in a.md holds 0 mentions of a release other than go.mod's, want 1; remove the entry if its text is gone or names go.mod's release`,
+			},
+		},
+		{
+			name:      "another release right after the allowed passage, whose own mention is go.mod's release",
+			goVersion: "1.26.5",
+			markdown:  map[string]string{"a.md": "(run with Go 1.26.5)Go 1.26.4\n"},
+			want: []string{
+				`a.md:1 names "Go 1.26.4"; tracked Markdown names Go 1.26.5, go.mod's release, unless markdownGoVersionAllowed lists the passage`,
+				`markdownGoVersionAllowed passage "run with Go 1.26.5)" in a.md holds 0 mentions of a release other than go.mod's, want 1; remove the entry if its text is gone or names go.mod's release`,
+			},
+		},
+		{
+			name:     "allowed passage that starts with its mention, with another release right after it",
+			allowed:  []struct{ path, passage, reason string }{{path: "a.md", passage: "Go 1.26.4 (", reason: "test"}},
+			markdown: map[string]string{"a.md": "Go 1.26.4 (Go 1.26.3)\n"},
+			want:     []string{`a.md:1 names "Go 1.26.3"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`},
+		},
+		{
+			name:     "allowed passage that begins with its mention",
+			allowed:  []struct{ path, passage, reason string }{{path: "a.md", passage: "Go 1.26.5 was read)", reason: "test"}},
+			markdown: map[string]string{"a.md": "Go 1.26.5 was read)\n"},
+		},
+		{
+			name:     "another release near the start of a file whose allowed passage is gone",
+			allowed:  []struct{ path, passage, reason string }{{path: "a.md", passage: "x (run with Go 1.26.5)", reason: "test"}},
+			markdown: map[string]string{"a.md": "Go 1.26.4\n"},
+			want: []string{
+				`a.md:1 names "Go 1.26.4"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`,
+				`markdownGoVersionAllowed passage "x (run with Go 1.26.5)" occurs 0 times in a.md, want once`,
+			},
+		},
+		{
+			name:     "another release across a wrapped quotation",
+			markdown: map[string]string{"a.md": "(run with Go 1.26.5)\n> built with Go\n> 1.26.5 here\n"},
+			want:     []string{`a.md:2 names "Go\n> 1.26.5"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`},
+		},
+		{
+			name:     "allowed passage twice",
+			markdown: map[string]string{"a.md": "(run with Go 1.26.5)\n(run with Go 1.26.5)\n"},
+			want: []string{
+				`a.md:2 names "Go 1.26.5"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`,
+				`markdownGoVersionAllowed passage "run with Go 1.26.5)" occurs 2 times in a.md, want once`,
+			},
+		},
+	} {
+		goVersion := tc.goVersion
+		if goVersion == "" {
+			goVersion = "1.26.12"
+		}
+		caseAllowed := tc.allowed
+		if caseAllowed == nil {
+			caseAllowed = allowed
+		}
+		got := markdownGoVersionProblems(tc.markdown, goVersion, caseAllowed)
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s: problems = %q, want %q", tc.name, got, tc.want)
+		}
+	}
 }
 
 const (
@@ -2831,7 +3102,7 @@ func TestReliableSubmitPublicOptInAndVersioningDocsContract(t *testing.T) {
 		"submit-specific reliable request family distinct from `PrepareRequest`",
 		"execution-substrate.reliable-submit-request/v1",
 		"execution-substrate.reliable-submit/v1",
-		"Section 18 of [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md) selects the public outcome and error vocabulary and the recovery mode (resend, no query route); the rest of the 202 answer, including the receipt's fields, stays open there (section 17); none of them is implemented yet.",
+		"Section 18 of [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md) selects the public outcome and error vocabulary, the recovery mode (resend, no query route) and most of the 202 answer's fields; the field that carries the response schema identifier and the receipt's fields stay open there (section 17); none of them is implemented yet.",
 	)
 	assertContainsNone(t, "reliable submit admission reopened seam stale open wording", admissionSeams,
 		"error vocabulary and recovery route remain open",
@@ -3883,7 +4154,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"Multi-host shared database, high availability, replication, remote database service operation, and active/active ES writers are non-claims",
 	)
 	assertContainsAll(t, "reliable-submit persistence ADR dependency gate", dependencyGate,
-		"Go 1.26.5 compatibility",
+		"Go 1.26.12 compatibility",
 		"CGO-free builds under `CGO_ENABLED=0`",
 		"linux/amd64 and linux/arm64 support",
 		"`database/sql` behavior or a documented replacement API decision",
@@ -3900,7 +4171,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"`SQLITE-LICENSE` states that SQLite deliverable code and documentation are public domain",
 		"`modernc.org/libc v1.74.1` carries a BSD-3-Clause-style module `LICENSE`",
 		"`LICENSE-3RD-PARTY.md` records additional third-party notices",
-		"`golang.org/x/sys v0.46.0` carries the Go Authors BSD-3-Clause-style `LICENSE`",
+		"`golang.org/x/sys v0.50.0` carries the Go Authors BSD-3-Clause-style `LICENSE`",
 		"`PATENTS` additional patent grant terms",
 		"not legal advice or final packaging clearance",
 		"complete transitive notice inventory and assembled distribution notice remain a later release/packaging gate",

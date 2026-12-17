@@ -4352,6 +4352,11 @@ Status behavior:
 - It may probe `/health` and `/v1/executions:contract` only with the configured
   healthcheck env and only when the URLs are safe non-mutating local HTTPS
   targets. Probe response bodies are not recorded.
+- The `/health` probe passes only when ES answers it as ready: HTTP 200 with
+  `"status": "healthy"` and `"ready": true`. A 200 alone is not enough,
+  since ES answers `/health` with 200 also while it is not ready.
+- The contract probe passes only when ES answers it with HTTP 200. Any other
+  status, another 2xx or a redirect included, fails either probe.
 
 Renew behavior:
 
@@ -6334,8 +6339,8 @@ the box builds nothing:
   before go builds, every folder and link on the way to each, and on macOS
   their volumes (section "Remote AGS Upgrade"). It builds `./cmd/es`, `./cmd/es-runtime-support` and
   the three config checks with `go build -trimpath -buildvcs=true` and
-  `go1.26.5`, and each binary's own Go build info must name a clean
-  `go1.26.5` build of its package at the commit with exactly the build's
+  `go1.26.12`, and each binary's own Go build info must name a clean
+  `go1.26.12` build of its package at the commit with exactly the build's
   settings. The clone's tracked files must be the commit's, since what the
   stage step stages is the commit: a changed one is refused. Its untracked
   and ignored files, the default output folder `.out/remote-alpha-m75q`
@@ -6369,7 +6374,7 @@ the box builds nothing:
 - The stage step makes the upload folder, the payload folder's place, `0700`
   whatever the caller's umask, and only looks `go` up on `PATH`: it runs no
   `go` before the build has judged the program, and the build refuses a Go
-  other than `go1.26.5` itself. The staging record names the commit the
+  other than `go1.26.12` itself. The staging record names the commit the
   stage step handed to the build; `HEAD` is read once.
 - The workstation's Go therefore has to pass the same checks as the box's
   Go for the upgrades: a Go installation that a group or others can write
@@ -6437,7 +6442,7 @@ the box builds nothing:
   starts with `#!`, a choice it tests) runs `go build`, `go run` or
   `go install` outside the block in one of these shapes:
   - a shell command: `go build`, also after `env NAME=value`, `;`, `&&`,
-    `||`, `(` or a backquote; `go -C <dir> build`; `go1.26.5 build`;
+    `||`, `(` or a backquote; `go -C <dir> build`; `go1.26.12 build`;
     `/usr/local/go/bin/go build`; `"${GO}" build` or `"$go_program"
     install`; `$(command -v go)`, `$(which go)`, `$(type -P go)` or
     `$(type -p go)` before `build`; continued over lines with a backslash;
@@ -6452,7 +6457,7 @@ the box builds nothing:
     the parenthesis), `os.popen`, `getoutput`, `getstatusoutput`,
     `create_subprocess_shell`, `shlex.split` or `shell=True` (also with
     spaces around `=`), that holds `go build`, also after `env
-    NAME=value`, `GOOS=linux` or `cd dir &&`, or holds `go1.26.5 build`,
+    NAME=value`, `GOOS=linux` or `cd dir &&`, or holds `go1.26.12 build`,
     `go -C x build`, a path ending in `/go`, `f"{go} build"`, `{GO}`,
     `{self.go_program}`, `{toolchain_go}`, `$GO` or `"${GO}"`;
   - the command string of `sh`, `bash`, `dash`, `zsh` or `ksh` in an
@@ -8141,11 +8146,11 @@ Operator interface:
 
 - `scripts/remote_alpha_upgrade_es.sh build --out <dir> --commit <sha>`,
   unprivileged, from a clone whose `HEAD` is `<sha>` and whose tracked files
-  are the commit's. It requires Go `go1.26.5` (`/usr/local/go/bin/go` by
+  are the commit's. It requires Go `go1.26.12` (`/usr/local/go/bin/go` by
   default; `--go` names another) and an output folder outside the clone. It
   builds `es`, `es-runtime-support` and `esconfigcheck` with `go build
   -trimpath -buildvcs=true`, checks that each binary's build info names
-  `<sha>`, its package, `go1.26.5` and `vcs.modified=false` and carries
+  `<sha>`, its package, `go1.26.12` and `vcs.modified=false` and carries
   exactly the build's settings, and writes them, mode `0755`, and
   `provenance.json` with their SHA-256 into the new folder. The build is
   the AGS upgrade's hermetic build (section "Remote AGS Upgrade"), by the
@@ -8211,7 +8216,7 @@ binary deployment ("Remote ES Binary Deployment Surface").
   file does not match the SHA-256 it records
 - `es` or `es-runtime-support` does not name, in its own Go build info (the
   `.go.buildinfo` section that `go version -m` reads, read here without
-  running anything), a clean `go1.26.5` build of its package
+  running anything), a clean `go1.26.12` build of its package
   (`execution-substrate/cmd/es` or `execution-substrate/cmd/es-runtime-support`)
   at the commit (`vcs.revision=<commit>`, `vcs.modified=false`), or does not
   carry exactly the build settings `build` writes, each once: the AGS
@@ -8224,10 +8229,12 @@ binary deployment ("Remote ES Binary Deployment Surface").
   `nomad` and `docker` is not active, or `es.service` does not run
   `/usr/local/lib/execution-substrate/bin/es -config /etc/execution-substrate/es.json`
   as `es`
-- ES's `/health` and `/v1/executions:contract` and AGS's `/health`, at the
-  addresses their configs name and with the operator certificate of
-  `/etc/execution-substrate/healthcheck.env`, do not all answer 200
-  (healthcheck runbook step 4)
+- ES's `/health` and AGS's `/health` do not both answer as ready (HTTP 200
+  with `"status": "healthy"` and `"ready": true`; ES and AGS answer `/health`
+  with 200 also while they are not ready, so a 200 alone is not enough), or
+  ES's `/v1/executions:contract` does not answer 200, at the addresses their
+  configs name and with the operator certificate of
+  `/etc/execution-substrate/healthcheck.env` (healthcheck runbook step 4)
 - `es.json` is not `root:es 0640`, `nomad.hcl` is not `root:root 0640`,
   `/etc/nomad.d` holds another `.hcl` or `.json` file that Nomad would load,
   or `/etc/nomad.d`, `/opt/nomad` (0755) and `/opt/nomad/data` (0700) are not
@@ -8281,8 +8288,9 @@ binary deployment ("Remote ES Binary Deployment Surface").
    `config.Load` accepts it; requires the retained-result key and ES's token
    file to be ES's own; then installs `es` and `es-runtime-support`
    (`root:root 0755`). Every file is replaced by one rename.
-7. starts ES and verifies: within 60 seconds ES is active and the three
-   endpoints answer 200, `nomad_tls_identity.py check` (ES's own checks: TLS
+7. starts ES and verifies: within 60 seconds ES is active, ES's and AGS's
+   `/health` answer as ready and ES's contract answers 200,
+   `nomad_tls_identity.py check` (ES's own checks: TLS
    1.3, the CA, the server name, the pin, and at least 14 days of validity)
    passes with the installed `es.json`, Nomad answers an anonymous job list
    over HTTPS with 403 and a request without a token for its `anonymous`
@@ -8301,8 +8309,9 @@ stopped (if either will not stop, nothing is put back and the result is
 removes `/etc/nomad.d/tls`, starts Nomad and ES, and requires Nomad to name
 a leader within 90 seconds at the address the restored `nomad.hcl` serves
 (plain HTTP after a full restore), because ES's `/health` does not ask
-Nomad. It records `rolled_back`, `rolled_back_unhealthy` when the endpoints
-do not answer 200 within 60 seconds, or `rollback_failed`, with the failure.
+Nomad. It records `rolled_back`, `rolled_back_unhealthy` when ES's and
+AGS's `/health` do not answer as ready, or ES's contract does not answer
+200, within 60 seconds, or `rollback_failed`, with the failure.
 `rollback` does the same from a backup folder, ignoring `SIGHUP`, and exits
 1 on any of those failures. Before it stops anything, `rollback` (and
 `restore`) refuses a backup whose `es.json` would not bind a namespace to a
@@ -8472,9 +8481,12 @@ not do.
   recorded in a backup folder is `rollback_failed`, or a temporary file of
   the rotation is left next to a config or the index (see below);
 - the four units are not active, ARS and EGS do not accept connections on
-  the address their configs name, or ES's `/health` and
-  `/v1/executions:contract` and AGS's `/health` do not answer 200 with the
-  operator certificate of `/etc/execution-substrate/healthcheck.env`.
+  the address their configs name, or, with the operator certificate of
+  `/etc/execution-substrate/healthcheck.env`, ES's `/health` and AGS's
+  `/health` do not both answer as ready (HTTP 200 with `"status":
+  "healthy"` and `"ready": true`; ES and AGS answer `/health` with 200 also
+  while they are not ready) or ES's `/v1/executions:contract` does not
+  answer 200.
 
 The index must be readable as ARS writes it because the rotation reads its
 records again after the restarts (step 8).
@@ -8522,7 +8534,8 @@ records again after the restarts (step 8).
    listens (`es/app/app.go`, `Start`), so ES answering shows that ES and the
    new EGS key agree;
 7. waits up to 60 seconds for the four units to be active, ARS and EGS to
-   accept connections, and the three endpoints to answer 200, and then
+   accept connections, ES's and AGS's `/health` to answer as ready and ES's
+   contract to answer 200, and then
    compares the files each restarted unit's main process sees with the
    host's again, as `check` does, and requires each config to still hold the
    bytes step 3 wrote (a command a unit runs when it starts could have
@@ -8797,11 +8810,11 @@ Operator interface:
   not matter, since they never reach go). It builds `./cmd/ags` and
   `./scripts/internal/agsconfigcheck` with `go build -trimpath
   -buildvcs=true` and the box's Go (`/usr/local/go/bin/go`; `--go` names
-  another), which must be `go1.26.5`, and writes them and `provenance.json`
+  another), which must be `go1.26.12`, and writes them and `provenance.json`
   into a new folder outside the clone (schema
   `execution-substrate.remote-alpha.ags-upgrade-payload.v1`: the commit, the
   Go version, `vcs_modified: false`, each file's SHA-256 and the time). Each
-  binary's own Go build info must name the commit, its package, `go1.26.5`
+  binary's own Go build info must name the commit, its package, `go1.26.12`
   and `vcs.modified=false`, and carry exactly the build settings such a
   build writes (below).
 - The build is hermetic by construction. go and git work only in a new
@@ -8947,10 +8960,10 @@ sticky bit, and the folder root:root, writable by neither group nor others,
 holding exactly `provenance.json`, `ags` and `agsconfigcheck`, each a
 regular file root:root with one link that neither group nor others can
 write. `provenance.json` must have exactly its six fields, the named commit,
-`go1.26.5` and `vcs_modified: false`, and each file's SHA-256 must match it.
+`go1.26.12` and `vcs_modified: false`, and each file's SHA-256 must match it.
 The AGS binary's own Go build info, read from its `.go.buildinfo` section
 without running it as `go version -m` reads it (a test holds the two
-together), must name a clean `go1.26.5` build of
+together), must name a clean `go1.26.12` build of
 `execution-substrate/cmd/ags` at the commit, and carry exactly the build
 settings that `build` writes, each once: `-buildmode=exe`, `-compiler=gc`,
 `-trimpath=true`, `CGO_ENABLED=0`, `GOARCH=amd64`, `GOOS=linux`,
@@ -9021,8 +9034,10 @@ without the entry is not written at all.
 - AGS's main process does not see, at the binary's path and at the
   config's, the very file the host has there, compared as the rotation
   compares them, or AGS has no main process;
-- AGS is not active or does not answer 200 on `/health`, at the address
-  `ags.json` names, with the operator certificate of `healthcheck.env`;
+- AGS is not active or does not answer `/health` as ready (HTTP 200 with
+  `"status": "healthy"` and `"ready": true`; AGS answers `/health` with 200
+  also while it is not ready), at the address `ags.json` names, with the
+  operator certificate of `healthcheck.env`;
 - the payload or the config check refuses (above);
 - an upgrade or a rollback did not finish, or a temporary file of one is
   left next to the binary or the config, as for the rotation.
@@ -9047,7 +9062,8 @@ without the entry is not written at all.
    `operator/local` too, so a stop between the two writes leaves an AGS
    that starts;
 4. restarts `ags` (a restart, not a start, as for the rotation);
-5. waits up to 60 seconds for AGS to be active and answer 200, then
+5. waits up to 60 seconds for AGS to be active and answer `/health` as
+   ready, then
    compares the files AGS's main process sees with the host's again and
    requires each file step 3 wrote to still hold those bytes; either
    failing fails `apply`, which rolls back;
