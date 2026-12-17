@@ -2837,12 +2837,11 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			admission + "Service.operationalAdmissionContent|read": 2,
 		}},
 		// A domain's caller fact is made once, by its constructor, from the
-		// caller it is bound to. A handoff reads it only after it has compared
-		// the authenticated peer with that caller; expiry reads it as the run
-		// submitter of the jobs it projects.
+		// caller it is bound to, and only expiry reads it, as the run
+		// submitter of the jobs it projects. A delivery's caller fact is the
+		// handoff's own, made from the authenticated peer.
 		{"operationalDomain", "callerFact", map[string]int{
-			handoff + "newOperationalDomain|initializer": 1, handoff + "Service.operatePrivateHandoff|read": 1,
-			handoff + "operationalDomain.operationalJobOf|read": 1,
+			handoff + "newOperationalDomain|initializer": 1, handoff + "operationalDomain.operationalJobOf|read": 1,
 		}},
 		{"handoffOwner", "service", map[string]int{handoff + "Service.advanceOperational|initializer": 1, handoff + "liveSender.consume|read": 1}},
 		{"handoffOwner", "admission", map[string]int{handoff + "Service.advanceOperational|initializer": 1, handoff + "liveSender.consume|read": 1}},

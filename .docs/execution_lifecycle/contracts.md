@@ -970,11 +970,11 @@ Grants live in ES deployment configuration at
     check what the compiler cannot see: by type, that only ES's server setup
     accepts connections through caller authentication and hands them to it,
     and only the ES API reads a caller from one; and that admission builds a
-    delivery's caller in one place, once, from the one caller its private
-    reliable submit path accepts, and hands it to a delivery only when that
-    caller is the peer the handoff authenticated. Outside those checks are
-    reflection, unsafe and cgo, whose imports the import inventory pins
-    file by file; edits to caller authentication
+    delivery's caller in one place, from the peer its handoff authenticated,
+    and the run submitter of the jobs reliable submit expiry projects in one
+    other, from the one caller the private path accepts deliveries from.
+    Outside those checks are reflection, unsafe and cgo, whose imports the
+    import inventory pins file by file; edits to caller authentication
     (`internal/callerauth` and the packages below it), to that small
     package and to ES's server setup (which CAs it trusts and which
     listener it serves), which are reviewed as the trust root; and
