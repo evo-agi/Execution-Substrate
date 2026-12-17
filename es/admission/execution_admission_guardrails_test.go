@@ -2836,6 +2836,14 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			service + "NewService|initializer": 1, "es/admission/policy_payload.go:Service.enforceAdmissionPolicy|read": 1,
 			admission + "Service.operationalAdmissionContent|read": 2,
 		}},
+		// A domain's caller fact is made once, by its constructor, from the
+		// caller it is bound to. A handoff reads it only after it has compared
+		// the authenticated peer with that caller; expiry reads it as the run
+		// submitter of the jobs it projects.
+		{"operationalDomain", "callerFact", map[string]int{
+			handoff + "newOperationalDomain|initializer": 1, handoff + "Service.operatePrivateHandoff|read": 1,
+			handoff + "operationalDomain.operationalJobOf|read": 1,
+		}},
 		{"handoffOwner", "service", map[string]int{handoff + "Service.advanceOperational|initializer": 1, handoff + "liveSender.consume|read": 1}},
 		{"handoffOwner", "admission", map[string]int{handoff + "Service.advanceOperational|initializer": 1, handoff + "liveSender.consume|read": 1}},
 		{"operationalAdmissionProofHooks", "required", map[string]int{admission + "Service.qualifyOperationalRetained|read": 2}},
@@ -5854,7 +5862,7 @@ func slicesContain(values []string, value string) bool {
 // same commit, and a second production file, or a file of another language,
 // is refused. Test files are not held.
 const operationalAdmissionStateDirectory = "es/admission/internal/admissionstate"
-const operationalAdmissionStatePin = "sha256:07ec85ffc1c0905315f7a9b80b1bdcebfd24ed577b4700bf4da04ad4fbb03537"
+const operationalAdmissionStatePin = "sha256:3d1f1d987e49b643737748cc4becc0b0d86be551073158f47bbcf4894104c05e"
 
 func validateOperationalAdmissionStatePackage(listings map[string][]string, sources map[string]string, pin string) error {
 	entries, ok := listings[operationalAdmissionStateDirectory]

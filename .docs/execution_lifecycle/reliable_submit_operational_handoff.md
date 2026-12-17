@@ -233,7 +233,10 @@ A row that holds a receipt or a refusal record answers `accepted` or
 `rejected` for the life of the installation once it expires, and its custody
 object may then be gone. So before such a row expires, expiry verifies the
 receipt or the refusal record against the row's authenticated custody
-original, as a resend does. If that evidence does not verify, that row never
+original, as a resend does. The job it checks them against names the same
+run submitter as the resend's: the one caller whose deliveries the private
+path accepts, so the caller of every claim it holds. If that evidence does
+not verify, that row never
 expires: it stays active and keeps answering an integrity failure, while the
 other rows of the batch still expire, so such a row never holds expiry back. A
 row whose evidence was written under a binding or envelope key that the expiry
@@ -779,10 +782,10 @@ production code either. The inventories also enforce zero non-test
 configuration of
 `Service.operationalProof` or its hook callbacks, the clock seam included;
 exactly one reference to `Service.confirmOperationalAdmission`, whose
-once-per-invocation closure is invoked at exactly three sites; exactly one
-caller of `Service.fetchVerifiedTrustModel`, `Service.Initialize`, and exactly
-two of `Service.fetchVerifiedNoncedTrustModel`, the confirmation and the one
-function that installs the view; exactly one construction of the
+once-per-invocation closure is invoked at exactly three sites; exactly four
+callers of `Service.fetchVerifiedNoncedTrustModel`: `Service.Initialize`,
+`Service.currentTrustModel`, the confirmation and the one function that
+installs the view; exactly one construction of the
 admission state, in its constructor, which `NewService` alone calls; and
 exactly one view construction, in the install method of the state, which
 only the one function that installs the view calls, which only the

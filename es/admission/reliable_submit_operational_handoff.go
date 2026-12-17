@@ -124,11 +124,20 @@ type operationalDomain struct {
 	realm    operationalRealm
 	keys     operationalOriginalKeys
 	caller   spiffeid.ID
-	proof    *operationalHandoffProofHooks
+	// callerFact is the caller fact of every delivery the domain hands off
+	// and the run submitter of every job it projects. newOperationalDomain
+	// makes it once, from caller; a handoff refuses any peer other than
+	// caller (operatePrivateHandoff).
+	callerFact syntheticCallerFact
+	proof      *operationalHandoffProofHooks
 }
 
 func newOperationalDomain(c *reliablesubmit.OperationalCustody, p *operationalProvider, keys operationalOriginalKeys, caller spiffeid.ID) (*operationalDomain, error) {
 	if c == nil || p == nil || caller.String() == "" || !keys.key.validated {
+		return nil, errPrivateReplayUnavailable
+	}
+	callerFact, err := newSyntheticCallerFact(caller.String())
+	if err != nil {
 		return nil, errPrivateReplayUnavailable
 	}
 	stage, err := openQualifiedDirectoryExact(p.realm.staging)
@@ -139,7 +148,7 @@ func newOperationalDomain(c *reliablesubmit.OperationalCustody, p *operationalPr
 		_ = stage.close()
 		return nil, errPrivateReplayUnavailable
 	}
-	d := &operationalDomain{custody: c, provider: p, stage: stage, realm: p.realm, keys: keys, caller: caller}
+	d := &operationalDomain{custody: c, provider: p, stage: stage, realm: p.realm, keys: keys, caller: caller, callerFact: callerFact}
 	d.self = d
 	return d, nil
 }
@@ -171,10 +180,9 @@ func (s *Service) operatePrivateHandoff(ctx context.Context, d *operationalDomai
 	if d == nil || d.self != d || peer.String() == "" || peer != d.caller {
 		return operationalHandoffResult{kind: operationalUnauthorized}
 	}
-	parserCaller, err := newSyntheticCallerFact(peer.String())
-	if err != nil {
-		return operationalHandoffResult{kind: operationalUnauthorized}
-	}
+	// The authenticated peer is the domain's caller, so the delivery's
+	// caller fact is the one the domain made from that caller.
+	parserCaller := d.callerFact
 	delivery, err := parsePrivateReplayDelivery(raw, parserCaller)
 	if err != nil {
 		return operationalFailure(reliablesubmit.OperationalMalformed)
@@ -311,21 +319,17 @@ func (d *operationalDomain) verifyStoredOperationalOriginal(view *reliablesubmit
 }
 
 // operationalJobOf is the job a claim's stored original projects under the
-// run and job ID its row assigned. Its run submitter is the domain's caller,
-// derived as a delivery derives it: a domain hands off only its own caller's
-// deliveries (operatePrivateHandoff), so that caller delivered every claim it
-// holds. A claim another caller delivered projects another job, and its
-// receipt or refusal record does not verify.
+// run and job ID its row assigned. Its run submitter is the domain's caller
+// fact, the one every delivery of the domain carries: a domain hands off
+// only its own caller's deliveries (operatePrivateHandoff), so that caller
+// delivered every claim it holds. A claim another caller delivered projects
+// another job, and its receipt or refusal record does not verify.
 func (d *operationalDomain) operationalJobOf(original verifiedOperationalOriginal, p reliablesubmit.OperationalProjection) (operationalJob, bool) {
 	runID, jobID, ok := p.Locator()
 	if !ok {
 		return operationalJob{}, false
 	}
-	submitter, err := newSyntheticCallerFact(d.caller.String())
-	if err != nil {
-		return operationalJob{}, false
-	}
-	run := newResolvedRunProjection(original.resolved.plan, original.resolved.host, submitter.grant, executionLocator{RunID: runID, jobID: jobID})
+	run := newResolvedRunProjection(original.resolved.plan, original.resolved.host, d.callerFact.grant, executionLocator{RunID: runID, jobID: jobID})
 	job, err := d.provider.project(run, jobID)
 	return job, err == nil
 }
