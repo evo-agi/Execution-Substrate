@@ -27,10 +27,10 @@ type Lookup interface {
 
 func ParseKind(value string) (Kind, bool) {
 	switch Kind(value) {
-		case KindDiscovery, KindDescriptor, KindEvidence, KindManifest:
-			return Kind(value), true
-		default:
-			return "", false
+	case KindDiscovery, KindDescriptor, KindEvidence, KindManifest:
+		return Kind(value), true
+	default:
+		return "", false
 	}
 }
 

@@ -171,16 +171,16 @@ func readPrivilegeSnapshot() (privilegeSnapshot, error) {
 	for scanner.Scan() {
 		line := scanner.Text()
 		switch {
-			case strings.HasPrefix(line, "CapEff:"):
-				snapshot.CapEff = strings.TrimSpace(strings.TrimPrefix(line, "CapEff:"))
-			case strings.HasPrefix(line, "CapPrm:"):
-				snapshot.CapPrm = strings.TrimSpace(strings.TrimPrefix(line, "CapPrm:"))
-			case strings.HasPrefix(line, "CapAmb:"):
-				snapshot.CapAmb = strings.TrimSpace(strings.TrimPrefix(line, "CapAmb:"))
-			case strings.HasPrefix(line, "CapBnd:"):
-				snapshot.CapBnd = strings.TrimSpace(strings.TrimPrefix(line, "CapBnd:"))
-			case strings.HasPrefix(line, "NoNewPrivs:"):
-				snapshot.NoNewPrivs = strings.TrimSpace(strings.TrimPrefix(line, "NoNewPrivs:")) == "1"
+		case strings.HasPrefix(line, "CapEff:"):
+			snapshot.CapEff = strings.TrimSpace(strings.TrimPrefix(line, "CapEff:"))
+		case strings.HasPrefix(line, "CapPrm:"):
+			snapshot.CapPrm = strings.TrimSpace(strings.TrimPrefix(line, "CapPrm:"))
+		case strings.HasPrefix(line, "CapAmb:"):
+			snapshot.CapAmb = strings.TrimSpace(strings.TrimPrefix(line, "CapAmb:"))
+		case strings.HasPrefix(line, "CapBnd:"):
+			snapshot.CapBnd = strings.TrimSpace(strings.TrimPrefix(line, "CapBnd:"))
+		case strings.HasPrefix(line, "NoNewPrivs:"):
+			snapshot.NoNewPrivs = strings.TrimSpace(strings.TrimPrefix(line, "NoNewPrivs:")) == "1"
 		}
 	}
 	if err := scanner.Err(); err != nil {

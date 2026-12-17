@@ -31,9 +31,23 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 		return ExecutionResultBundle{}, err
 	}
 
-	if bundle, ok, err := s.readRetainedResultBundle(locator); ok || err != nil {
-		return bundle, err
+	submitter := runSubmitterFrom(ctx)
+	bundle, retained, runPair, retainedErr := s.readRetainedResultPair(locator, submitter)
+	if retained {
+		return bundle, nil
 	}
+	if retainedErr != nil && !runPair {
+		// The results root failed before ES opened this run's folder: every
+		// run_id gets this answer, so it tells no caller anything about this
+		// run, and a topology failure never falls through to Nomad.
+		return ExecutionResultBundle{}, retainedErr
+	}
+	// No retained record shows that the caller submitted the run, so answer
+	// as for a run_id without a retained bundle until the live job shows it:
+	// a caller that is not the run's submitter gets exactly the answer for a
+	// run that does not exist (contracts section 4, run submitter). An
+	// invalid pair of this run is answered only to its submitter, after the
+	// job lookup and nothing else: ES neither retains nor repairs it.
 	if err := s.lifecycleRuntimeUnavailableError(); err != nil {
 		return ExecutionResultBundle{}, err
 	}
@@ -41,6 +55,12 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 	job, err := s.nomadClient.fetchJob(ctx, locator.JobID())
 	if err != nil {
 		return ExecutionResultBundle{}, err
+	}
+	if err := runSubmitterError(ctx, job); err != nil {
+		return ExecutionResultBundle{}, err
+	}
+	if retainedErr != nil {
+		return ExecutionResultBundle{}, retainedErr
 	}
 
 	allocation, err := s.nomadClient.fetchProjectedAllocation(ctx, locator.JobID())
@@ -59,7 +79,7 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 		return ExecutionResultBundle{}, resultUnavailableError("execution is not terminal")
 	}
 
-	if retained, retainErr := s.retainTerminalResult(locator); retainErr != nil {
+	if retained, retainErr := s.retainTerminalResult(locator, submitter); retainErr != nil {
 		log.Printf("es result retention failed run_id=%s", locator.RunID)
 		return ExecutionResultBundle{}, resultUnavailableError("execution result bundle is not available")
 	} else if !retained {
@@ -70,7 +90,7 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 		}
 	}
 
-	bundle, ok, readErr := s.readRetainedResultBundle(locator)
+	bundle, ok, readErr := s.readRetainedResultBundle(locator, submitter)
 	if readErr != nil {
 		return ExecutionResultBundle{}, readErr
 	}
@@ -80,24 +100,30 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 	return bundle, nil
 }
 
-func (s *Service) maybeRetainTerminalResult(locator executionLocator, allocation *nomadAllocationDetail) {
+func (s *Service) maybeRetainTerminalResult(locator executionLocator, submitter runSubmitter, allocation *nomadAllocationDetail) {
 	if !allocationTerminal(allocation) {
 		return
 	}
-	if _, err := s.retainTerminalResult(locator); err != nil {
+	if _, err := s.retainTerminalResult(locator, submitter); err != nil {
 		log.Printf("es result retention failed run_id=%s", locator.RunID)
 	}
 }
 
-func (s *Service) retainTerminalResult(locator executionLocator) (bool, error) {
-	return s.retainTerminalResultWithHooks(locator, retainedResultInstallHooks{})
+// retainTerminalResult retains the run's result for submitter, whom the
+// caller has already checked against the run's job (runSubmitterError): the
+// record it publishes binds the result to that submitter.
+func (s *Service) retainTerminalResult(locator executionLocator, submitter runSubmitter) (bool, error) {
+	return s.retainTerminalResultWithHooks(locator, submitter, retainedResultInstallHooks{})
 }
 
-func (s *Service) retainTerminalResultWithHooks(locator executionLocator, hooks retainedResultInstallHooks) (bool, error) {
+func (s *Service) retainTerminalResultWithHooks(locator executionLocator, submitter runSubmitter, hooks retainedResultInstallHooks) (bool, error) {
 	if s.resultAuth == nil {
 		return false, fmt.Errorf("retained result authentication is unavailable")
 	}
-	if _, complete, readErr := s.readRetainedResultBundle(locator); readErr != nil {
+	if submitter.principal == "" {
+		return false, fmt.Errorf("retained result submitter is unknown")
+	}
+	if _, complete, readErr := s.readRetainedResultBundle(locator, submitter); readErr != nil {
 		return false, fmt.Errorf("pre-existing retained result is not authenticated")
 	} else if complete {
 		return true, nil
@@ -222,14 +248,15 @@ func (s *Service) retainTerminalResultWithHooks(locator executionLocator, hooks 
 			return false, fmt.Errorf("retained result held candidate bytes changed before commitment")
 		}
 		record := retainedResultRecord{
-			storeID: s.resultAuth.storeID,
-			keyID:   s.resultAuth.keyID,
-			runID:   locator.RunID,
-			root:    resultDirectory.rootIdentity,
-			run:     resultDirectory.runIdentity,
-			final:   custodyIdentityFromStat(held),
-			length:  uint64(fingerprint.size),
-			digest:  fingerprint.digest,
+			storeID:   s.resultAuth.storeID,
+			keyID:     s.resultAuth.keyID,
+			runID:     locator.RunID,
+			submitter: submitter.digest(),
+			root:      resultDirectory.rootIdentity,
+			run:       resultDirectory.runIdentity,
+			final:     custodyIdentityFromStat(held),
+			length:    uint64(fingerprint.size),
+			digest:    fingerprint.digest,
 		}
 		if err := resultDirectory.publishRetainedResultRecord(s.resultAuth.encodeRecord(record)); err != nil {
 			return false, err
@@ -242,7 +269,7 @@ func (s *Service) retainTerminalResultWithHooks(locator executionLocator, hooks 
 	} else {
 		// A pre-existing unmarked final is never signed or adopted. A matching
 		// completed pair may be observed by a competing publisher.
-		if _, ok, readErr := s.readRetainedResultBundle(locator); readErr != nil || !ok {
+		if _, ok, readErr := s.readRetainedResultBundle(locator, submitter); readErr != nil || !ok {
 			return false, fmt.Errorf("pre-existing retained result is not authenticated")
 		}
 	}
@@ -252,21 +279,41 @@ func (s *Service) retainTerminalResultWithHooks(locator executionLocator, hooks 
 	return true, nil
 }
 
-func (s *Service) readRetainedResultBundle(locator executionLocator) (ExecutionResultBundle, bool, *Error) {
+// readRetainedResultBundle returns the retained bundle when an authenticated
+// record and its final exist and the record names submitter as the run's
+// submitter. A record for another submitter, or none (the zero
+// runSubmitter), is unavailable, like an invalid pair; no pair at all is
+// (false, nil).
+func (s *Service) readRetainedResultBundle(locator executionLocator, submitter runSubmitter) (ExecutionResultBundle, bool, *Error) {
+	bundle, ok, _, err := s.readRetainedResultPair(locator, submitter)
+	return bundle, ok, err
+}
+
+// readRetainedResultPair is readRetainedResultBundle that also reports
+// whether an error concerns the run's own pair (runPair true), found after
+// ES opened the run's folder, or the results root as a whole, found before
+// any of the run's own files, which every run_id gets alike.
+func (s *Service) readRetainedResultPair(locator executionLocator, submitter runSubmitter) (bundle ExecutionResultBundle, ok bool, runPair bool, readErr *Error) {
 	if strings.TrimSpace(s.cfg.Execution.ResultsRootDir) == "" {
-		return ExecutionResultBundle{}, false, nil
+		return ExecutionResultBundle{}, false, false, nil
 	}
 	if s.resultAuth == nil {
-		return ExecutionResultBundle{}, false, resultUnavailableError("execution result bundle is not readable")
+		return ExecutionResultBundle{}, false, false, resultUnavailableError("execution result bundle is not readable")
 	}
 	roots, rootsErr := qualifyExecutionRoots(s.cfg.Execution.StagingRootDir, s.cfg.Execution.ResultsRootDir, nil)
 	if rootsErr != nil {
-		return ExecutionResultBundle{}, false, resultUnavailableError("execution result bundle is not readable")
+		return ExecutionResultBundle{}, false, false, resultUnavailableError("execution result bundle is not readable")
 	}
 	defer roots.close()
 	if !roots.results.observed() {
-		return ExecutionResultBundle{}, false, nil
+		return ExecutionResultBundle{}, false, false, nil
 	}
+	bundle, ok, readErr = s.readRetainedRunPair(roots, locator, submitter)
+	return bundle, ok, true, readErr
+}
+
+// readRetainedRunPair reads the run's own pair under the qualified roots.
+func (s *Service) readRetainedRunPair(roots *qualifiedExecutionRoots, locator executionLocator, submitter runSubmitter) (ExecutionResultBundle, bool, *Error) {
 	targetOwner := executionPlatformStateOwner{UID: roots.results.existingIdentity.UID, GID: roots.results.existingIdentity.GID}
 	resultDirectory, exists, err := openExistingRetainedResultDirectory(roots, locator.RunID, targetOwner)
 	if err != nil {
@@ -301,6 +348,9 @@ func (s *Service) readRetainedResultBundle(locator executionLocator) (ExecutionR
 	if err != nil || record.runID != locator.RunID ||
 		!sameCustodyObject(record.root, resultDirectory.rootIdentity) ||
 		!sameCustodyObject(record.run, resultDirectory.runIdentity) {
+		return ExecutionResultBundle{}, false, resultUnavailableError("execution result bundle is not readable")
+	}
+	if submitter.principal == "" || record.submitter != submitter.digest() {
 		return ExecutionResultBundle{}, false, resultUnavailableError("execution result bundle is not readable")
 	}
 	payload, exists, err := resultDirectory.readRegularFileExpected(resultBundleFileName, &record)

@@ -1714,8 +1714,8 @@ func TestOperationalHandoffNoPublicStartupOrdinaryOrFixtureCaller(t *testing.T) 
 		}{
 			{"installOperationalAdmission", map[string]int{
 				admission + "Service.commissionOperationalAdmission": 1, admission + "Service.advanceOperationalAdmission": 1}},
-			{"fetchVerifiedTrustModel", map[string]int{"es/admission/service.go:Service.Initialize": 1}},
 			{"fetchVerifiedNoncedTrustModel", map[string]int{
+				"es/admission/service.go:Service.Initialize": 1, "es/admission/service.go:Service.currentTrustModel": 1,
 				admission + "Service.installOperationalAdmission": 1, admission + "Service.confirmOperationalAdmission": 1}},
 			{"operatePrivateHandoff", map[string]int{
 				handoff + "Service.handoffOperational": 1, handoff + "Service.recoverOperational": 1}},

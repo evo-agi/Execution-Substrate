@@ -839,7 +839,7 @@ PAYLOAD_PACKAGES = {"es": "./cmd/es", "es-runtime-support": "./cmd/es-runtime-su
 # info, not only in provenance.json. esconfigcheck is a checker the upgrade
 # runs, not something it installs.
 STAMPED_PAYLOAD_FILES = ("es", "es-runtime-support")
-SUPPORTED_GO_VERSION = "go1.26.5"
+SUPPORTED_GO_VERSION = "go1.26.12"
 SUMMARY_SCHEMA = "execution-substrate.remote-alpha.es-upgrade-summary.v2"
 LEADER_WAIT_SECONDS = 90
 PLACEMENT_WAIT_SECONDS = 120
@@ -1081,14 +1081,34 @@ def health_urls():
     return urls
 
 
+def ready_answer(url, extra=()):
+    """ES's or AGS's answer to /health: "ready", or what it answered
+    instead. ES and AGS answer /health with 200 also while they are not
+    ready (handleHealth in es/api/server.go and ags/api/server.go), so a 200
+    alone is not enough: ready is HTTP 200 with "status": "healthy" and
+    "ready": true, the rule ES applies to a dependency's /health itself
+    (checkReady in es/admission/service.go)."""
+    doc, code = curl_json(url, extra)
+    if code != "200":
+        return code
+    if not isinstance(doc, dict):
+        return "200, not ready: the answer is not a JSON object"
+    if doc.get("status") == "healthy" and doc.get("ready") is True:
+        return "ready"
+    return "200, not ready: " + json.dumps(doc, sort_keys=True, separators=(",", ":"))[:400]
+
+
 def service_health():
+    """Each endpoint's answer: "ready" or what the /health endpoints answered
+    instead, and the contract's HTTP status."""
     env = healthcheck_env()
     tls = ["--cacert", env["CA_CERT"], "--cert", env["OPERATOR_CERT"], "--key", env["OPERATOR_KEY"]]
-    return {url: curl_status(url, tls) for url in health_urls()}
+    return {url: ready_answer(url, tls) if url.endswith("/health") else curl_status(url, tls) for url in health_urls()}
 
 
 def healthy(result):
-    return bool(result) and all(code == "200" for code in result.values())
+    """Whether ES's and AGS's /health answer ready and ES's contract 200."""
+    return bool(result) and all(answer == ("ready" if url.endswith("/health") else "200") for url, answer in result.items())
 
 
 def services_active():
@@ -1444,7 +1464,7 @@ def inspect_host(payload_dir, commit):
     try:
         report["health"] = service_health()
         if not healthy(report["health"]):
-            block("health", "ES and AGS do not all answer 200 (healthcheck runbook step 4)")
+            block("health", "ES's and AGS's /health do not both answer ready, or ES's contract does not answer 200 (healthcheck runbook step 4)")
     except (Refusal, OSError, ValueError) as exc:
         block("health", str(exc))
 
@@ -1742,7 +1762,7 @@ def tls_identity_check():
 def verify_after(log):
     if not wait_for(lambda: services_active().get("es") == "active" and healthy(service_health()), ES_WAIT_SECONDS):
         raise Refusal(f"ES did not come back healthy: {services_active().get('es')}, {service_health()}")
-    log("ES and AGS answer 200")
+    log("ES's and AGS's /health answer ready and ES's contract 200")
     ok, out = tls_identity_check()
     if not ok:
         raise Refusal(f"ES's Nomad TLS settings do not hold against the running Nomad: {out}")
@@ -1945,7 +1965,7 @@ def cmd_rollback(args):
     ok, after = health_after_restore()
     say(json.dumps({"restored": result, "after": after}, indent=2, sort_keys=True))
     if not ok:
-        raise Refusal("ES and AGS do not all answer 200 after the rollback")
+        raise Refusal("ES's and AGS's /health do not both answer ready, or ES's contract does not answer 200, after the rollback")
 
 
 # --- go build info ---

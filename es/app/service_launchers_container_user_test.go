@@ -1171,8 +1171,8 @@ func newTestBringupUp(t *testing.T, withIndex bool, docker testStorageCheckDocke
 		"ARS_URL=https://127.0.0.1:1", "EGS_URL=https://127.0.0.1:2",
 		"AGS_URL=https://127.0.0.1:3", "ES_URL=https://127.0.0.1:4",
 		"CA_CERT=" + filepath.Join(up.proof, "ca.pem"),
-		"OPERATOR_CERT=" + filepath.Join(up.proof, "operator.pem"),
-		"OPERATOR_KEY=" + filepath.Join(up.proof, "operator-key.pem"),
+		"CALLER_CERT=" + filepath.Join(up.proof, "operator.pem"),
+		"CALLER_KEY=" + filepath.Join(up.proof, "operator-key.pem"),
 	}, docker.env...)
 	return up
 }

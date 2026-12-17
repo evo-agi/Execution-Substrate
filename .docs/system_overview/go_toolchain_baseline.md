@@ -2,10 +2,10 @@
 
 ## 1. Current Status
 
-Go 1.26.5 is the current Execution Substrate minimum Go version and the
+Go 1.26.12 is the current Execution Substrate minimum Go version and the
 supported scripted build/proof toolchain. This document describes current
 repository behavior only with the implementation that raises `go.mod` to
-`go 1.26.5`, updates the supported scripts, and regenerates the tracked
+`go 1.26.12`, updates the supported scripts, and regenerates the tracked
 Dockerfile.
 
 The reliable-submit persistence tranche selects one database dependency for
@@ -19,17 +19,17 @@ by this toolchain baseline.
 The module declares:
 
 ```go
-go 1.26.5
+go 1.26.12
 ```
 
 The repository deliberately commits no explicit `toolchain` directive. The Go
-baseline remains exact Go 1.26.5. Reliable-submit SQLite dependency changes are
+baseline remains exact Go 1.26.12. Reliable-submit SQLite dependency changes are
 owned by the reliable-submit persistence tranche, not by a Go-version upgrade.
 
 ## 3. Toolchain-Selection Policy
 
 Supported build-bearing scripts invoke Go with `GOTOOLCHAIN=local` and check
-that `go version` reports exactly `go1.26.5` before compiling repository Go
+that `go version` reports exactly `go1.26.12` before compiling repository Go
 source. The supported scripts must not rely on hidden automatic toolchain
 download.
 
@@ -52,13 +52,13 @@ proof build.
 
 ## 5. Setup And Docker Treatment
 
-The supported Linux setup path installs exact official Go 1.26.5 archives under
+The supported Linux setup path installs exact official Go 1.26.12 archives under
 `/usr/local/go` after SHA-256 verification. It supports only the documented
 Linux amd64/x86_64 and arm64/aarch64 architecture mappings and fails closed for
 unsupported Linux architectures.
 
 The generated Control Plane build Dockerfile uses the exact official build
-image `golang:1.26.5-alpine3.24` with `ENV GOTOOLCHAIN=local`. The tracked
+image `golang:1.26.12-alpine3.24` with `ENV GOTOOLCHAIN=local`. The tracked
 `.out/Dockerfile` is generated output owned by
 `scripts/generate_control_plane_dockerfile.sh`; it must not be hand-edited.
 The Docker image is selected only as a build image. This tranche does not run,
@@ -66,7 +66,7 @@ pull, or deploy Docker images.
 
 ## 6. Offline Behavior
 
-Warm-cache `GOPROXY=off` builds are supported when the exact Go 1.26.5
+Warm-cache `GOPROXY=off` builds are supported when the exact Go 1.26.12
 toolchain and current module dependencies are already available locally. A cold
 cache requires explicit prior dependency and toolchain availability. This
 baseline introduces no vendoring claim.
@@ -80,7 +80,7 @@ runtime behavior still require later Linux runtime evidence.
 
 ## 8. Database Dependency Scope
 
-The exact Go 1.26.5 baseline now supports the private reliable-submit SQLite
+The exact Go 1.26.12 baseline now supports the private reliable-submit SQLite
 source using `modernc.org/sqlite v1.54.0` under the existing CGO-free build
 requirements. The dependency is limited to
 `es/admission/internal/reliablesubmit`; it is not runtime wiring, a public
@@ -97,18 +97,26 @@ migration, or storage repair because the tranche remains unwired.
 
 ## 10. Continuous Integration
 
-`.github/workflows/go.yml` runs on every pull request and on every push to
-`trunk_dev`, on a GitHub-hosted `ubuntu-24.04` runner. It installs the Go
+`.github/workflows/go.yml` runs on every pull request, on every commit that a
+merge queue of `trunk_dev` tests, and on every push to `trunk_dev`, on a
+GitHub-hosted `ubuntu-24.04` runner. It installs the Go
 version that `go.mod` declares, with `GOTOOLCHAIN=local` and
 `GOFLAGS=-mod=readonly`, restores no build or module cache, and runs
 `go mod download`, `go mod verify`, `go build ./...`, `go vet ./...`, and the
 tests of every package of the module. One more step runs
 `GOOS=darwin GOARCH=arm64 go vet ./...`. It type-checks the files that build
-only on macOS and runs no test.
+only on macOS and runs no test. Another step fails when `gofmt -l .` names a
+file or exits with an error, so every Go file of the repository, whatever its
+build constraints, has to be as `gofmt` of that Go version writes it.
 
 Before the tests, the workflow installs Nomad 2.1.1, Vault 2.2.2 and
 SPIRE 1.14.4 from release downloads that it checks against reviewed SHA-256
 values, and pulls the container images that the tests run by reviewed digest.
+It pulls them from `public.ecr.aws/docker/library`, the copy of the Docker
+official images on Amazon ECR Public, which serves them under the same
+digests, and tags each with the name that the tests use.
+ECR Public takes one pull a second from a client that has not signed in, so
+a pull that fails waits and tries again, five tries in all.
 It reads the SPIRE value from `scripts/internal/spire_release.sha256`, the pin
 file that `scripts/72_supported_local_setup.sh` and
 `scripts/73_supported_local_proof.sh` check SPIRE against, so CI and those
@@ -133,6 +141,25 @@ that together the shards ran every unit of the gate exactly once, for the tree
 and the list at hand, and that every unit passed. A unit that no other line
 of the shard file names runs in the shard `rest`, so a package that gains
 entries is never left without a shard.
+
+When `trunk_dev` has a merge queue, the queue tests, and then merges, a commit
+that GitHub makes: `trunk_dev` with the changes of one pull request on top. It
+merges that commit only when the required checks pass on it, in the runs of
+the event `merge_group`. A file that both `trunk_dev` and the pull request
+changed after the pull request's base is merged in that commit from two
+versions, and no review saw what came of it. So the job that builds and vets
+first runs `.github/ci/merged_files_check.py`, which fails unless the commit
+under test holds every file that the pull request changes exactly as it is at
+the head of the pull request, and every other file exactly as it is in the
+commit below it. A pull request that fails it needs a sync with `trunk_dev`,
+and the sync needs a check. In a run for a pull request into `trunk_dev` the
+step checks GitHub's test merge of the pull request the same way, so a pull
+request that is behind `trunk_dev` and changed a file that `trunk_dev` changed
+too fails there, unless its version of that file already holds the change of
+`trunk_dev`. In a push run it has nothing to check, and a merge group for
+any other branch fails it. The job checks out the whole history for it. The
+self-check holds `merged_files_check.py` by its SHA-256, so two changes of it
+cannot merge without a conflict.
 
 `.github/ci/environment-only-tests.txt` is the single statement of what the
 gated runs exclude and of which tests exclude themselves on that runner. The
@@ -181,16 +208,22 @@ it stopped: a test that is not listed, or the time limit of `go test`, stopped
 it. They also fail the run when the run of an entry for a subtest starts
 another test under the path of that entry.
 Every `go test` of the gate that runs tests gives each test binary a time
-limit of 40 minutes instead of the default of 10 of `go test`: the slowest
-package, `execution-substrate/scripts`, takes up to 19 minutes on the current
-tree and once went past an earlier limit of 20 minutes. Comparable runs of one
+limit of 60 minutes instead of the default of 10 of `go test`: the slowest
+package, `execution-substrate/scripts`, took up to 1597 seconds, about
+27 minutes, in its run on macOS with nothing skipped in the runs of 2026-12-11
+after the gate began to run in shards (run 48761307418), and once went past an
+earlier limit of 20 minutes. Comparable runs of one
 tree have differed by up to 1.49 times on a runner that was slower throughout,
 within 1 percent of the 1.5 times the limit assumes, and once by 1.88 times
 from a stall of about 8 minutes inside one run. The limit assumes a runner 50
 percent slower than the slowest run that ended, with one such stall on top;
 `.github/ci/go_test_gate.py` names the runs and says when that holds. A test binary
 that runs longer panics with the stacks of its goroutines inside the shard
-job's own limit of 90 minutes, so the log shows where it hung.
+job's own limit of 120 minutes, so the log shows where it hung. After every
+`go test` that runs tests, the gate names the five slowest top-level tests of
+each package with the seconds that `go test` reported for them, and it warns
+on the page of the run when a test binary ran for more than half of its time
+limit; the warning does not fail the run.
 `.github/ci/go_test_gate_selftest.py` checks these behaviors on every run, in
 the job beside the shards. It also holds the workflow file by its SHA-256, so
 every edit of the workflow has to change that value in the same change.
@@ -203,21 +236,30 @@ Vault and SPIRE that a test starts there are throwaway test instances, not a
 deployment. It does not show that a test named in the list passes: on that
 runner those tests fail or skip themselves.
 
-A second workflow, `.github/workflows/go-macos.yml`, runs on the same events
-on a GitHub-hosted `macos-26` runner, because many tests of the
+A second workflow, `.github/workflows/go-macos.yml`, runs on every pull
+request and on every commit that a merge queue of `trunk_dev` tests, on a
+GitHub-hosted `macos-26` runner, because many tests of the
 `execution-substrate/scripts` package also run on the operator's Mac, and a
-change that breaks them only on macOS passes the Linux run. The runner runs
+change that breaks them only on macOS passes the Linux run. It has no push
+run: the queue moves `trunk_dev` only to the very commit on which the
+required checks passed, so a push run would test that commit again and take
+macOS runners from the next pull request in the queue. If `trunk_dev` ever
+takes merges without the queue again, the push trigger comes back in the same
+change. The runner runs
 the same major version of macOS as the operator's Mac, so the tests meet the
 tools that this version of macOS ships, such as `/bin/bash`, `stat`, `chmod`
 and `/usr/bin/openssl`. It sets up Go the
-same way, runs `go mod download` and `go mod verify`, and then runs the
-self-check in one job, and the units of the gate for the packages that
-`./scripts/...` names in the shards of `.github/ci/gate-shards-macos.txt`, with
-a list of its own: `.github/ci/environment-only-tests-macos.txt`, under the
-same rules. `go_test_gate.py` takes that package pattern as an optional
-third argument; without it the gate covers every package of the module. Each
-macOS shard job has a limit of 90 minutes, so a test binary that hangs there
-also reaches the gate's limit of 40 minutes inside the job. The job
+same way, runs `go mod download` and `go mod verify`, and then runs the units
+of the gate for the packages that `./scripts/...` names in the shards of
+`.github/ci/gate-shards-macos.txt`, with a list of its own:
+`.github/ci/environment-only-tests-macos.txt`, under the same rules. The
+self-check runs in the job of the shard `scripts-gate`, after its units, so
+that a run of the workflow takes three macOS runners and not four: GitHub runs
+only a few macOS jobs of an account at a time. `go_test_gate.py` takes that
+package pattern as an optional third argument; without it the gate covers
+every package of the module. Each
+macOS shard job has a limit of 120 minutes, so a test binary that hangs there
+also reaches the gate's limit of 60 minutes inside the job. The job
 `test on macOS`, the check that the branch rules require, checks the records
 of those shards in the same way; it runs on `ubuntu-24.04`, because it runs no
 test and no `go` command.

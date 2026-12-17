@@ -8,11 +8,15 @@
 #
 # A pull_request run uses this file as it appears in the pull request's merge
 # commit, so a pull request can be checked before this file reaches its base.
-# Push runs cover trunk_dev after a merge.
+# A merge_group run is the run for the merge queue of trunk_dev: it tests the
+# commit that the queue made, trunk_dev with the changes of one pull request
+# on top, and the queue merges that commit only when the required checks pass
+# on it. Push runs cover trunk_dev after a merge.
 name: go
 
 on:
   pull_request:
+  merge_group:
   push:
     branches:
       - trunk_dev
@@ -22,23 +26,25 @@ permissions:
 
 concurrency:
   # A newer push to a pull request replaces that pull request's older run.
-  # Each push to trunk_dev has its own group, so every commit there keeps its
-  # own result.
+  # Each commit that the merge queue tests, and each push to trunk_dev, has
+  # the group of its commit, so every such commit keeps its own result.
   group: go-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Builds and vets the module, proves that the test gate does what it says,
-  # and runs the tests that need root. The tests themselves run in the jobs
-  # of "shard", side by side with this one.
+  # Checks that the commit under test is the pull request's own files on
+  # trunk_dev, builds and vets the module, proves that the test gate does
+  # what it says, and runs the tests that need root. The tests themselves run
+  # in the jobs of "shard", side by side with this one.
   check:
     name: build, vet and check the test gate
     runs-on: ubuntu-24.04
-    # The slowest run of this job so far took 6.0 minutes: the self-check
-    # 3.4, the tests as root 1.2 and the other steps 1.4 (the 3 runs of
-    # 2026-12-11 that ran every job: 48689365268, 48695240719 and
-    # 48699281112), 9.0 on a runner 50 percent slower. The test binary of the
-    # tests as root has a time limit of 10 minutes. 30 leaves room.
+    # The slowest run of this job so far took 8.4 minutes: the self-check
+    # 5.2, the tests as root 1.3 and the other steps 1.9 (run 48813257628, of
+    # the 17 runs of this workflow of 2026-12-11 that ran in shards and
+    # passed, 48689365268 to 48813257628), 12.6 on a runner 50 percent
+    # slower. The test binary of the tests as root has a time limit of 10
+    # minutes. 30 leaves room.
     timeout-minutes: 30
     env:
       # Use exactly the toolchain installed from go.mod and the committed
@@ -58,6 +64,24 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The next step needs the whole history, to find where the pull
+          # request started.
+          fetch-depth: 0
+
+      # A merge queue of trunk_dev tests, and then merges, a commit that
+      # GitHub makes: trunk_dev with the changes of the pull request on top.
+      # A file that both trunk_dev and the pull request changed after the
+      # pull request's base is merged there from two versions, and no review
+      # saw what came of it. This step fails unless the commit under test
+      # holds every file that the pull request changes as it is at the head
+      # of the pull request, and every other file as it is in the commit
+      # below it. A pull request that fails it needs a sync with trunk_dev,
+      # and the sync needs a check. In a run for a pull request into
+      # trunk_dev it checks GitHub's test merge the same way, as an early
+      # warning. It has nothing to check in a push run, and a merge group for
+      # any other branch fails it. merged_files_check.py gives the rule.
+      - name: Merged files are the pull request's own
+        run: python3 -I -B .github/ci/merged_files_check.py "$GITHUB_EVENT_NAME" "$GITHUB_EVENT_PATH" trunk_dev
 
       # No build or module cache is restored. Every run downloads the modules
       # that "go mod verify" then checks, and compiles everything from source.
@@ -90,6 +114,20 @@ jobs:
       - name: Vet for macOS
         run: GOOS=darwin GOARCH=arm64 go vet ./...
 
+      # Every Go file of the repository has to be as gofmt of the installed
+      # toolchain writes it. gofmt -l names each file that it would change,
+      # whatever the build constraints of the file, and exits with an error
+      # when a file does not parse. The step fails in both cases.
+      - name: Check formatting
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            printf '%s\n' "$unformatted"
+            echo "gofmt would change the files above; run gofmt -w on them."
+            exit 1
+          fi
+
       # Proves on throwaway modules that the gate's shards, the check of
       # their records and the step below do what they say. It also holds this
       # file by its SHA-256: an edit of this file fails here until the value
@@ -121,15 +159,14 @@ jobs:
     runs-on: ubuntu-24.04
     # Each shard runs its units one after another. The limit has to leave
     # room for the time limit of each test binary in go_test_gate.py
-    # (TIME_LIMIT, 40 minutes) to stop a hung test inside the job, up to the
+    # (TIME_LIMIT, 60 minutes) to stop a hung test inside the job, up to the
     # last test binary of the shard, so that the log shows where it hung. In
-    # the first two runs of the shards (runs 48689365268 and 48695240719,
-    # 2026-12-11) the last test binary of any shard started at most 22.0
-    # minutes in. Adding up the slowest of 11 runs of each unit, from
-    # 2026-12-08 to 2026-12-10, before the gate ran in shards, gives about 24
-    # minutes, 36 on a runner 50 percent slower, which makes 76 with its 40
-    # minutes. 90 leaves room for the tests to grow.
-    timeout-minutes: 90
+    # the 17 runs of this workflow of 2026-12-11 that ran in shards and
+    # passed (48689365268 to 48813257628) the last test binary of any shard
+    # started at most 22.5 minutes into its job (the shard app-gate of run
+    # 48813257628), 33.8 on a runner 50 percent slower, which makes 93.8
+    # with its 60 minutes. 120 leaves room for the tests to grow.
+    timeout-minutes: 120
     strategy:
       # Every shard runs to its end, so one run of the workflow shows every
       # failure.
@@ -228,16 +265,38 @@ jobs:
 
       # The images that the tests run, pulled by the digest that was reviewed
       # and tagged with the name that the tests use, so no test pulls a tag.
+      # They come from public.ecr.aws/docker/library, the copy of the Docker
+      # official images on Amazon ECR Public, which serves them under the same
+      # digests. From 2026-12-16 Docker Hub refused these pulls on the runners
+      # with "unauthorized: incorrect username or password" or
+      # "toomanyrequests: too many failed login attempts for username or IP
+      # address", although no step of this workflow logs in to it. A pull by
+      # digest checks what it receives against the digest, whichever registry
+      # serves it.
+      # ECR Public takes one pull a second from a client that has not signed
+      # in, and refused the second pull of a shard with "toomanyrequests:
+      # Rate exceeded", so a pull that fails waits and tries again, five
+      # tries in all.
       - name: Pull test images by digest
         run: |
           set -euo pipefail
           pull() {
-            docker pull --quiet "$1@$2"
-            docker tag "$1@$2" "$1:$3"
+            local image="public.ecr.aws/docker/library/$1@$2" delay
+            for delay in 3 6 12 24 0; do
+              if docker pull --quiet "$image"; then
+                docker tag "$image" "$1:$3"
+                return 0
+              fi
+              if [ "$delay" -eq 0 ]; then
+                echo "::error::could not pull $image in five tries" >&2
+                return 1
+              fi
+              sleep "$delay"
+            done
           }
           pull alpine sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc 3.20
           pull python sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e 3.13-alpine
-          pull golang sha256:0178a641fbb4858c5f1b48e34bdaabe0350a330a1b1149aabd498d0699ff5fb2 1.26.5-alpine3.24
+          pull golang sha256:331a6c8bb44067c328e5bf9b1dece056b1583432ece8f14fd160166c12fc98ef 1.26.12-alpine3.24
 
       # Runs the units of the gate that gate-shards.txt gives to this shard.
       # Each does what that part of the gate did when the gate ran in one

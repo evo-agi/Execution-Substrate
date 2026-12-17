@@ -14,15 +14,15 @@ func Main(args []string) int {
 
 	var err error
 	switch args[0] {
-		case "supervisor":
-			err = runSupervisor(args[1:])
-		case "helper":
-			err = runHelper(args[1:])
-		case "exec-workload":
-			err = runExecWorkload(args[1:])
-		default:
-			fmt.Fprintf(os.Stderr, "unknown subcommand: %s\n", args[0])
-			return 2
+	case "supervisor":
+		err = runSupervisor(args[1:])
+	case "helper":
+		err = runHelper(args[1:])
+	case "exec-workload":
+		err = runExecWorkload(args[1:])
+	default:
+		fmt.Fprintf(os.Stderr, "unknown subcommand: %s\n", args[0])
+		return 2
 	}
 
 	if err == nil {

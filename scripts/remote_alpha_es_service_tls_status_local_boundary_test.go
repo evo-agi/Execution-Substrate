@@ -795,15 +795,23 @@ print(repr(module.run_fixed((child,"version"))))
 // the pidfd operations denied, a fixed child still runs and its cleanup
 // returns, for a child that ends by itself, for a child that leaves a
 // process in its group, and for a child that the collector has to stop.
+//
+// The two children that end by themselves run under the collector's own
+// bound, CHILD_TIMEOUT. Each is a Python program, and on a busy host its
+// start alone can take longer than a short bound: then the collector stops
+// it as overdue, and the case fails although the boundary worked. Only the
+// child that has to be stopped gets a short bound, because its case tests
+// that stop and would otherwise wait the whole bound.
 func TestRemoteAlphaESServiceTLSStatusLocalBoundaryNeedsNoTargetFacility(t *testing.T) {
 	const probe = remoteAlphaESStatusLocalBoundaryLoader + `
 LOCAL_FIXTURE_BOUND=60.0
 ` + remoteAlphaESStatusLocalProcessBoundary + `
 deny_target_facilities()
-module.CHILD_GRACE=0.5;module.CHILD_TIMEOUT=1.5
+module.CHILD_GRACE=0.5
+own_bound=module.CHILD_TIMEOUT
 cases={}
-def run(label,child,want):
-    module.OPENSSL=child
+def run(label,child,want,bound=own_bound):
+    module.OPENSSL=child;module.CHILD_TIMEOUT=bound
     began=time.monotonic()
     try:seen=module.run_fixed((child,"version"))
     except BaseException as exc:seen=type(exc).__name__+":"+str(exc)
@@ -813,7 +821,7 @@ run("ends_by_itself",fixed_child("plain","import sys\nsys.stdout.write('fixed')\
 run("leaves_a_group_member",fixed_child("leaves",
     "import os,sys,time\nif os.fork()==0:\n    for fd in (0,1,2):os.close(fd)\n    time.sleep(30);os._exit(0)\nsys.stdout.write('fixed')\n"),
     (0,b"fixed",b""))
-run("has_to_be_stopped",fixed_child("stays","import time\ntime.sleep(30)\n"),"Incomplete:child_timeout")
+run("has_to_be_stopped",fixed_child("stays","import time\ntime.sleep(30)\n"),"Incomplete:child_timeout",1.5)
 print(json.dumps(cases,sort_keys=True))
 `
 	status, output := runRemoteAlphaESStatusLocalBoundaryProbe(t, probe, t.TempDir())

@@ -49,16 +49,35 @@ const (
 // The fake curl refuses to run unless -q comes first, logs the URL, and
 // answers 503 while unhealthy is in the state folder, or while
 // unhealthy-after-restart-<n> is and AGS has been restarted n times; 200
-// otherwise.
+// otherwise, or the status in health-code. It writes the body, unless told
+// to send it to /dev/null, and then what -w asks for with %%{http_code}
+// replaced, as curl does. The body is a ready answer, or the content of
+// health-body, or while AGS has been restarted n times that of
+// health-body-after-restart-<n>: AGS answers /health with 200 also while it
+// is not ready.
 const agsUpgradeFakeCurl = `#!/usr/bin/env bash
 set -u
 s=%q
 if [[ "${1:-}" != "-q" ]]; then echo "fake curl: -q is not the first argument" >&2; exit 99; fi
 url="${@: -1}"
 echo "curl $url" >> "$s/calls.log"
+args=" $* "
+wformat="" prev=""
+for arg in "$@"; do [[ "$prev" == "-w" ]] && wformat="$arg"; prev="$arg"; done
+[[ -n "$wformat" ]] || { echo "fake curl: no -w" >&2; exit 98; }
+http_code='%%{http_code}'
+answer() {
+  [[ "$args" == *" -o /dev/null "* ]] || printf '%%s' "$1"
+  printf '%%s' "${wformat//"$http_code"/$2}"
+  exit 0
+}
 n=$(grep -c '^systemctl restart ags$' "$s/calls.log" 2>/dev/null || true)
-if [[ -e "$s/unhealthy" || -e "$s/unhealthy-after-restart-${n:-0}" ]]; then printf 503; exit 0; fi
-printf 200
+if [[ -e "$s/unhealthy" || -e "$s/unhealthy-after-restart-${n:-0}" ]]; then answer "" 503; fi
+body='{"status":"healthy","ready":true}' code=200
+[[ -e "$s/health-code" ]] && code="$(cat "$s/health-code")"
+[[ -e "$s/health-body" ]] && body="$(cat "$s/health-body")"
+[[ -e "$s/health-body-after-restart-${n:-0}" ]] && body="$(cat "$s/health-body-after-restart-${n:-0}")"
+answer "$body" "$code"
 `
 
 // agsPayloadSettings are the build settings a real build of cmd/ags at
@@ -67,10 +86,10 @@ const agsPayloadSettings = "build\t-buildmode=exe\nbuild\t-compiler=gc\nbuild\t-
 	"build\tGOARCH=amd64\nbuild\tGOOS=linux\nbuild\tGOAMD64=v1\nbuild\tvcs=git\nbuild\tvcs.revision=" + agsUpgradeCommit + "\n" +
 	"build\tvcs.time=2026-12-04T00:00:00Z\nbuild\tvcs.modified=false\n"
 
-// agsPayloadBuild is a go1.26.5 build of cmd/ags, by its build info, with
+// agsPayloadBuild is a go1.26.12 build of cmd/ags, by its build info, with
 // these build settings.
 func agsPayloadBuild(settings string) []byte {
-	return goBinaryWithBuildInfo("go1.26.5", "path\texecution-substrate/cmd/ags\nmod\texecution-substrate\t(devel)\t\n"+settings)
+	return goBinaryWithBuildInfo("go1.26.12", "path\texecution-substrate/cmd/ags\nmod\texecution-substrate\t(devel)\t\n"+settings)
 }
 
 var (
@@ -192,7 +211,7 @@ func (h *agsHost) writePayload(files map[string][]byte, change map[string]any) {
 		sums[name] = sha256Hex(data)
 	}
 	prov := map[string]any{"schema": "execution-substrate.remote-alpha.ags-upgrade-payload.v1", "commit": agsUpgradeCommit,
-		"go_version": "go1.26.5", "vcs_modified": false, "sha256": sums, "built_at": "2026-12-04T23:30:00Z"}
+		"go_version": "go1.26.12", "vcs_modified": false, "sha256": sums, "built_at": "2026-12-04T23:30:00Z"}
 	for key, value := range change {
 		if value == nil {
 			delete(prov, key)
@@ -1192,7 +1211,10 @@ func TestAGSUpgradeApplyRollsBackOnFailure(t *testing.T) {
 		{"the restart fails", func(h *agsHost) { h.mark("fail-restart-ags-once", "") },
 			"systemctl restart ags failed", "systemctl restart ags | systemctl restart ags"},
 		{"AGS does not answer after the restart", func(h *agsHost) { h.mark("unhealthy-after-restart-1", "") },
-			"AGS does not run and answer 200 on /health after the restart", "systemctl restart ags | systemctl restart ags"},
+			"AGS does not run and answer /health as ready after the restart", "systemctl restart ags | systemctl restart ags"},
+		{"AGS answers /health with 200 but is not ready after the restart", func(h *agsHost) {
+			h.mark("health-body-after-restart-1", `{"status":"unhealthy","ready":false}`)
+		}, "AGS does not run and answer /health as ready after the restart", "systemctl restart ags | systemctl restart ags"},
 		{"ags.json is written again as AGS starts", func(h *agsHost) {
 			h.mark("write-config-once-at-restart-ags", string(h.read(agsUpgradeConfig)))
 		}, "no longer holds what the upgrade wrote after ags restarted", "systemctl restart ags | systemctl restart ags"},
@@ -1548,15 +1570,15 @@ func TestAGSUpgradeCheckRefuses(t *testing.T) {
 			return nil
 		}, "the payload file agsconfigcheck does not match its provenance"},
 		{"the payload's ags is a build of a modified checkout", func(h *agsHost) []string {
-			h.payloadFile("ags", stampedBinary("ags", "go1.26.5", agsUpgradeCommit, "true"))
+			h.payloadFile("ags", stampedBinary("ags", "go1.26.12", agsUpgradeCommit, "true"))
 			return nil
-		}, "the payload file ags is not, by its own Go build info, a clean go1.26.5 build of execution-substrate/cmd/ags"},
+		}, "the payload file ags is not, by its own Go build info, a clean go1.26.12 build of execution-substrate/cmd/ags"},
 		{"the payload's ags is another program", func(h *agsHost) []string {
-			h.payloadFile("ags", stampedBinary("es", "go1.26.5", agsUpgradeCommit, "false"))
+			h.payloadFile("ags", stampedBinary("es", "go1.26.12", agsUpgradeCommit, "false"))
 			return nil
 		}, "package 'execution-substrate/cmd/es'"},
 		{"the payload's ags names another commit", func(h *agsHost) []string {
-			h.payloadFile("ags", stampedBinary("ags", "go1.26.5", agsBoxCommit, "false"))
+			h.payloadFile("ags", stampedBinary("ags", "go1.26.12", agsBoxCommit, "false"))
 			return nil
 		}, "vcs.revision '" + agsBoxCommit + "'"},
 		{"the payload's ags is built with another Go", func(h *agsHost) []string {
@@ -1595,11 +1617,11 @@ func TestAGSUpgradeCheckRefuses(t *testing.T) {
 		{"provenance names another Go", func(h *agsHost) []string {
 			h.writePayload(map[string][]byte{"ags": newAGSBuild, "agsconfigcheck": checkerBytes}, map[string]any{"go_version": "go1.26.1"})
 			return nil
-		}, "the payload was not built with go1.26.5 from a clean checkout"},
+		}, "the payload was not built with go1.26.12 from a clean checkout"},
 		{"provenance says the checkout was modified", func(h *agsHost) []string {
 			h.writePayload(map[string][]byte{"ags": newAGSBuild, "agsconfigcheck": h.payloadBytes("agsconfigcheck")}, map[string]any{"vcs_modified": true})
 			return nil
-		}, "the payload was not built with go1.26.5 from a clean checkout"},
+		}, "the payload was not built with go1.26.12 from a clean checkout"},
 		{"provenance has another field", func(h *agsHost) []string {
 			h.writePayload(map[string][]byte{"ags": newAGSBuild, "agsconfigcheck": checkerBytes}, map[string]any{"note": "x"})
 			return nil
@@ -1639,7 +1661,7 @@ func TestAGSUpgradeCheckRefuses(t *testing.T) {
 		{"the commit is not a full SHA-1", func(h *agsHost) []string { return []string{"--commit", "0123456"} },
 			"the commit must be a full lower-case 40-character SHA-1"},
 		{"the installed binary is another program", func(h *agsHost) []string {
-			h.write(agsUpgradeBinary, stampedBinary("es", "go1.26.5", agsBoxCommit, "false"), 0o755)
+			h.write(agsUpgradeBinary, stampedBinary("es", "go1.26.12", agsBoxCommit, "false"), 0o755)
 			return nil
 		}, "is a build of 'execution-substrate/cmd/es', not of execution-substrate/cmd/ags"},
 		{"the installed binary is a build of a modified checkout", func(h *agsHost) []string {
@@ -1739,9 +1761,13 @@ func TestAGSUpgradeCheckRefuses(t *testing.T) {
 			return nil
 		}, "ags.service does not start"},
 		{"AGS does not answer", func(h *agsHost) []string { h.mark("unhealthy", ""); return nil },
-			"AGS must run and answer 200 on /health before the upgrade"},
+			"AGS must run and answer /health as ready before the upgrade"},
+		{"AGS answers /health with 200 but is not ready", func(h *agsHost) []string {
+			h.mark("health-body", `{"status":"unhealthy","ready":false}`)
+			return nil
+		}, "AGS must run and answer /health as ready before the upgrade"},
 		{"AGS is not active", func(h *agsHost) []string { h.mark("inactive-ags", ""); return nil },
-			"AGS must run and answer 200 on /health before the upgrade"},
+			"AGS must run and answer /health as ready before the upgrade"},
 		{"AGS sees another file at the binary's path", func(h *agsHost) []string {
 			other := t.TempDir()
 			for _, dir := range []string{"etc/execution-substrate", "usr/local/lib/execution-substrate/bin"} {
