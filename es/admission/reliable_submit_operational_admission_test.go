@@ -3769,19 +3769,20 @@ func TestOperationalReleaseOfNamesOnlyACleanGitBuild(t *testing.T) {
 		t.Fatalf("a clean build of a 64-character revision has no release: %q", got)
 	}
 	withoutRelease := map[string]*debug.BuildInfo{
-		"no build information":      nil,
-		"another VCS":               setting(clean(), "vcs", "hg"),
-		"no VCS setting":            without(clean(), "vcs"),
-		"local changes":             setting(clean(), "vcs.modified", "true"),
-		"no modified setting":       without(clean(), "vcs.modified"),
-		"no revision":               without(clean(), "vcs.revision"),
-		"empty revision":            setting(clean(), "vcs.revision", ""),
-		"short revision":            setting(clean(), "vcs.revision", revision[:39]),
-		"long revision":             setting(clean(), "vcs.revision", revision+"a"),
-		"upper-case revision":       setting(clean(), "vcs.revision", strings.ToUpper(revision)),
-		"revision not hexadecimal":  setting(clean(), "vcs.revision", "g"+revision[1:]),
-		"all-zero revision":         setting(clean(), "vcs.revision", strings.Repeat("0", 40)),
-		"all-zero 64-char revision": setting(clean(), "vcs.revision", strings.Repeat("0", 64)),
+		"no build information":       nil,
+		"another VCS":                setting(clean(), "vcs", "hg"),
+		"no VCS setting":             without(clean(), "vcs"),
+		"local changes":              setting(clean(), "vcs.modified", "true"),
+		"no modified setting":        without(clean(), "vcs.modified"),
+		"no revision":                without(clean(), "vcs.revision"),
+		"empty revision":             setting(clean(), "vcs.revision", ""),
+		"short revision":             setting(clean(), "vcs.revision", revision[:39]),
+		"long revision":              setting(clean(), "vcs.revision", revision+"a"),
+		"upper-case revision":        setting(clean(), "vcs.revision", strings.ToUpper(revision)),
+		"revision not hexadecimal":   setting(clean(), "vcs.revision", "g"+revision[1:]),
+		"last digit not hexadecimal": setting(clean(), "vcs.revision", revision[:39]+"g"),
+		"all-zero revision":          setting(clean(), "vcs.revision", strings.Repeat("0", 40)),
+		"all-zero 64-char revision":  setting(clean(), "vcs.revision", strings.Repeat("0", 64)),
 		"a repeated setting": func() *debug.BuildInfo {
 			info := clean()
 			info.Settings = append(info.Settings, debug.BuildSetting{Key: "vcs.modified", Value: "false"})
@@ -3829,12 +3830,13 @@ func TestOperationalReleaseOfNamesOnlyACleanGitBuild(t *testing.T) {
 		t.Fatalf("another executable of the same build information: %q after %d reads", got, reads)
 	}
 	for name, hash := range map[string]string{
-		"empty":           "",
-		"63 digits":       other[:63],
-		"65 digits":       other + "0",
-		"upper case":      strings.ToUpper(other),
-		"not hexadecimal": "g" + other[1:],
-		"labelled":        "sha256:" + other[:57],
+		"empty":                "",
+		"63 digits":            other[:63],
+		"65 digits":            other + "0",
+		"upper case":           strings.ToUpper(other),
+		"not hexadecimal":      "g" + other[1:],
+		"last not hexadecimal": other[:63] + "g",
+		"labelled":             "sha256:" + other[:57],
 	} {
 		if got, _ := withHash(clean(), true, hash, nil); got != "" {
 			t.Errorf("an executable hash that is %s named the release %q", name, got)
