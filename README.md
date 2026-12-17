@@ -17,25 +17,25 @@ flowchart LR
     Caller(["Caller"])
 
     subgraph Host["Your Linux host or VM"]
-        AGS["AGS<br/>signs evidence"]
-        ES["ES<br/>admits and submits"]
-        ARS[("ARS<br/>stores packages")]
-        EGS["EGS<br/>trusted signers"]
-        Nomad["Nomad<br/>schedules"]
-        SPIRE["SPIRE<br/>identity"]
-        Vault["Vault<br/>secrets"]
-        Task["Docker container<br/>runs the workload"]
+        AGS["AGS"]
+        ES["ES"]
+        ARS["ARS"]
+        EGS["EGS"]
+        Nomad["Nomad"]
+        SPIRE["SPIRE"]
+        Vault["Vault"]
+        Task["Docker container<br/>(workload)"]
     end
 
     Publisher -->|"publish"| AGS
-    AGS -->|"store"| ARS
+    AGS -->|"sign and store"| ARS
     Caller -->|"prepare<br/>submit<br/>status<br/>cancel"| ES
     ES -->|"read package<br/>read evidence"| ARS
     ES -->|"read trust<br/>(each admission)"| EGS
     ES -->|"submit job"| Nomad
-    Nomad --> Task
-    SPIRE -.->|"identity"| Task
-    Vault -.->|"secrets"| Task
+    Nomad -->|"schedule"| Task
+    Task --> |"read identity"| SPIRE
+    Task --> |"log in<br/>read secrets"| Vault
 ```
 
 ARS is the Artifact Registry Service, AGS the Artifact Governance Service, EGS
@@ -178,7 +178,7 @@ High-level layout:
 
 - `ars/`, `ags/`, `egs/`, `cgs/`, `es/` for the five Go services, one folder each
 - `cmd/` for the programs: one per service, plus `es-runtime-support` and `es-workload-api-mock`
-- `internal/` for code that several services share: the shared contracts in `internal/contracts/`, caller authentication in `internal/callerauth/` and `internal/callerallowlist/`, HTTP and logging helpers in `internal/httpx/` and `internal/observability/`, and test helpers in `internal/testtmpdir/` and `internal/testutil/`
+- `internal/` for code that several services share: the shared contracts in `internal/contracts/`, caller authentication in `internal/callerauth/` and `internal/callerallowlist/`, HTTP and logging helpers in `internal/httpx/` and `internal/observability/`, and test helpers in `internal/testports/`, `internal/testtmpdir/` and `internal/testutil/`
 - `.docs/` for authoritative design, contract, boundary, lifecycle, and governance docs
 - `.runbooks/` for operator-facing bring-up and verification steps
 - `scripts/` and `.examples/` for local verification helpers and inputs

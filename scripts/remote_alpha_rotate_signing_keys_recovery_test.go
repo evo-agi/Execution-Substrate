@@ -452,7 +452,10 @@ print("grows:", os.path.getsize(%q) > first)
 // (Sonnet N20, N21, N22).
 func TestSigningKeyRotationHealthCallsUseTheOperatorCertificate(t *testing.T) {
 	h := newRotationHost(t)
-	script := fmt.Sprintf("#!/usr/bin/env bash\necho \"curl-args $*\" >> %q\nprintf 200\n", filepath.Join(h.state, "calls.log"))
+	// A /health call reads the body: a ready answer, a newline and 200. Its
+	// -w argument holds a newline, which the log shows as \n.
+	script := fmt.Sprintf("#!/usr/bin/env bash\nargs=\"$*\"\necho \"curl-args ${args//$'\\n'/\\\\n}\" >> %q\n"+
+		"[[ \"${@: -1}\" == */health ]] && printf '{\"status\":\"healthy\",\"ready\":true}\\n'\nprintf 200\n", filepath.Join(h.state, "calls.log"))
 	if err := os.WriteFile(filepath.Join(h.bin, "curl"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}

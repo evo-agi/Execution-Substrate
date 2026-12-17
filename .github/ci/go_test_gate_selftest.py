@@ -83,11 +83,11 @@ ROOT_STEP = os.path.join(HERE, "go_test_as_root.py")
 WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go.yml")
 # SHA-256 of that file as it was last reviewed. See
 # test_the_workflow_file_is_the_text_that_was_reviewed.
-WORKFLOW_SHA256 = "b8f37b62a4ff8d004006795fdb1529e2dd65776b08d5248076398c04a66905e4"
+WORKFLOW_SHA256 = "594a878711c539032aa06853c6b7d70a8bb958005c282fa03284fcbf907b3b7e"
 # The workflow that runs the gate on macOS, and its SHA-256 as it was last
 # reviewed. See MacOSWorkflowKeepsWhatTheGateDependsOn.
 MACOS_WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go-macos.yml")
-MACOS_WORKFLOW_SHA256 = "98426fde2b294824179afe55b0221ddb46ba6da265c82339d607211edee2a6f3"
+MACOS_WORKFLOW_SHA256 = "60254e5bd07b81c970cce4fda04539545e6861f179d4f178991b6e03aa965304"
 
 PASS = "pass"
 FAIL = "fail"
@@ -5656,8 +5656,8 @@ def shard_names(path):
 class WorkflowChecks:
     """What both workflows that run the gate share. The classes below set
     the workflow file, its reviewed SHA-256, its shard file, the name of its
-    required check, the shards that its job check runs, if any, and the time
-    limit of each job in minutes."""
+    required check, its events, the shards that its job check runs, if any,
+    and the time limit of each job in minutes."""
 
     @classmethod
     def setUpClass(cls):
@@ -5683,21 +5683,16 @@ class WorkflowChecks:
             % (os.path.normpath(self.path), self.digest_name, os.path.basename(__file__), found),
         )
 
-    def test_the_workflow_runs_for_pull_requests_the_merge_queue_and_trunk_dev(self):
+    def test_the_workflow_runs_on_its_events(self):
         # A merge queue of trunk_dev waits for the required checks of the
         # commit that it made. A workflow without merge_group never reports
         # its check there, and the queue takes every pull request out when
-        # its time is up.
-        self.assertEqual(
-            workflow_triggers(self.raw),
-            ["pull_request:", "merge_group:", "push:", "branches:", "- trunk_dev"],
-        )
+        # its time is up. Each class below names its events.
+        self.assertEqual(workflow_triggers(self.raw), self.triggers)
         # The same block as the file writes it: each event at the level of
-        # the events, and the branch filter under push only.
-        self.assertIn(
-            "\non:\n  pull_request:\n  merge_group:\n  push:\n    branches:\n      - trunk_dev\n\n",
-            self.raw.decode("utf-8"),
-        )
+        # the events, a branch filter under push only, and nothing else
+        # before the blank line that ends the block.
+        self.assertIn("\non:\n" + self.trigger_block + "\n", self.raw.decode("utf-8"))
 
     def test_no_default_shell_or_folder_changes_how_a_run_step_runs(self):
         # "defaults: run: shell:" at the level of the workflow or of a job,
@@ -5904,6 +5899,10 @@ class WorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
     digest_name = "WORKFLOW_SHA256"
     shards = os.path.join(HERE, "gate-shards.txt")
     required = "build, vet and test"
+    # Pull requests, the merge queue, and each push to trunk_dev: on Linux
+    # the push run is a second run of the commit that the queue merged.
+    triggers = ["pull_request:", "merge_group:", "push:", "branches:", "- trunk_dev"]
+    trigger_block = "  pull_request:\n  merge_group:\n  push:\n    branches:\n      - trunk_dev\n"
     check_shards = []
     limits = {"check": 30, "shard": 120, "test": 10}
     environment = ["AWS_EC2_METADATA_DISABLED", "ENVIRONMENT_ONLY_TESTS", "GATE_SHARD", "GATE_SHARDS",
@@ -6124,6 +6123,11 @@ class MacOSWorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
     digest_name = "MACOS_WORKFLOW_SHA256"
     shards = os.path.join(HERE, "gate-shards-macos.txt")
     required = "test on macOS"
+    # Pull requests and the merge queue only. trunk_dev moves only to a
+    # commit on which the queue's run passed, and a push run would test it
+    # again and take macOS runners from the next pull request in the queue.
+    triggers = ["pull_request:", "merge_group:"]
+    trigger_block = "  pull_request:\n  merge_group:\n"
     # The self-check runs in the job of this shard, after it, so that a run
     # takes one macOS runner fewer.
     check_shards = ["scripts-gate"]

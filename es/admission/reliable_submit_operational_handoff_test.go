@@ -1017,6 +1017,10 @@ type operationalChildFixture struct {
 	// registration POST, and wait there. The parent kills it there; a child
 	// that is released instead fails.
 	HoldBeforePost bool
+	// HoldBeforeMarker makes the child report that it is held after the
+	// stamp's COMMIT and before it binds the first marker, and wait there.
+	// The parent kills it there; a child that is released instead fails.
+	HoldBeforeMarker bool
 }
 
 func (f *operationalFixture) childFixture() operationalChildFixture {
@@ -1034,7 +1038,7 @@ func (f *operationalFixture) childFixture() operationalChildFixture {
 func TestOperationalHandoffChildProcess(t *testing.T) {
 	path := os.Getenv("ES_OPERATIONAL_CHILD_FIXTURE")
 	if path == "" {
-		t.Skip("operational child sentinel, executed by TestOperationalHandoffPrestageRecovery")
+		t.Skip("operational child sentinel, run only as the child process that startOperationalChild starts")
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -1105,6 +1109,13 @@ func TestOperationalHandoffChildProcess(t *testing.T) {
 			fmt.Println("ES_OPERATIONAL_CHILD_HELD")
 			_, _ = fmt.Fscanln(os.Stdin, &gate)
 			t.Errorf("child held before its POST was released instead of killed")
+		}}
+	}
+	if f.HoldBeforeMarker {
+		d.proof = &operationalHandoffProofHooks{beforeMarker: func() {
+			fmt.Println("ES_OPERATIONAL_CHILD_HELD")
+			_, _ = fmt.Fscanln(os.Stdin, &gate)
+			t.Errorf("child held before its marker was released instead of killed")
 		}}
 	}
 	result := service.handoffOperational(context.Background(), d, peer, f.Request)
