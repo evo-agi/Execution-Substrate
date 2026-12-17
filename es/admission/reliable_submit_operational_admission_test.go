@@ -3781,6 +3781,9 @@ func TestOperationalReleaseOfNamesOnlyACleanGitBuild(t *testing.T) {
 		"upper-case revision":        setting(clean(), "vcs.revision", strings.ToUpper(revision)),
 		"revision not hexadecimal":   setting(clean(), "vcs.revision", "g"+revision[1:]),
 		"last digit not hexadecimal": setting(clean(), "vcs.revision", revision[:39]+"g"),
+		"last digit just below 0":    setting(clean(), "vcs.revision", revision[:39]+"/"),
+		"last digit just above 9":    setting(clean(), "vcs.revision", revision[:39]+":"),
+		"last digit just below a":    setting(clean(), "vcs.revision", revision[:39]+"`"),
 		"all-zero revision":          setting(clean(), "vcs.revision", strings.Repeat("0", 40)),
 		"all-zero 64-char revision":  setting(clean(), "vcs.revision", strings.Repeat("0", 64)),
 		"a repeated setting": func() *debug.BuildInfo {
@@ -3836,6 +3839,9 @@ func TestOperationalReleaseOfNamesOnlyACleanGitBuild(t *testing.T) {
 		"upper case":           strings.ToUpper(other),
 		"not hexadecimal":      "g" + other[1:],
 		"last not hexadecimal": other[:63] + "g",
+		"last just below 0":    other[:63] + "/",
+		"last just above 9":    other[:63] + ":",
+		"last just below a":    other[:63] + "`",
 		"labelled":             "sha256:" + other[:57],
 	} {
 		if got, _ := withHash(clean(), true, hash, nil); got != "" {
