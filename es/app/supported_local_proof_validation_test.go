@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -110,16 +111,19 @@ func TestSupportedLocalSetupScriptBootstrapsRealSPIREAndVaultDevTarget(t *testin
 	if spireTarball := strings.TrimSpace(os.Getenv("SUPPORTED_LOCAL_TEST_SPIRE_TARBALL")); spireTarball != "" {
 		command.Env = append(command.Env, "SUPPORTED_LOCAL_PREBUILT_SPIRE_TARBALL="+spireTarball)
 	}
-	output, err := command.CombinedOutput()
-	if err != nil {
-		t.Fatalf("run supported-local setup: %v output=%s", err, string(output))
-	}
-
+	// Setup starts SPIRE and Vault in the background and leaves them running.
+	// The cleanup is registered before setup runs, so that a setup that fails
+	// after it started one of them does not leave it holding its port for
+	// the next run. A process that setup never started has no PID file.
 	t.Cleanup(func() {
 		stopProcessFromPIDFile(t, filepath.Join(proofDir, "vault-dev.pid"))
 		stopProcessFromPIDFile(t, filepath.Join(proofDir, "spire-agent.pid"))
 		stopProcessFromPIDFile(t, filepath.Join(proofDir, "spire-server.pid"))
 	})
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("run supported-local setup: %v output=%s", err, string(output))
+	}
 
 	managedSecretsPath := filepath.Join(proofDir, "managed-secrets.conf")
 	info, err := os.Stat(managedSecretsPath)
@@ -288,6 +292,212 @@ func TestSupportedLocalSetupScriptBootstrapsRealSPIREAndVaultDevTarget(t *testin
 	assertSupportedLocalVaultBlobAlignment(t, proofDir, managed)
 	assertSupportedLocalSPIRERuntimeAlignment(t, proofDir, managed)
 	assertSupportedLocalNomadLock(t, proofDir, nomad, nomadACLDir)
+	assertRuntimeHelperFetchesJWTSVIDFromSPIREAgent(t, rootDir, managed)
+}
+
+// runtimeHelperAgentFetchDriver runs as root. It starts "es-runtime-support
+// helper" with the three variables a run's helper gets, waits for the ready
+// line, asks the helper's endpoint for the JWT-SVID as a workload does, stops
+// the helper with SIGTERM (or kills it if anything else fails) and prints
+// one JSON object with what it saw. The helper gives up when its first fetch fails within 5 seconds, and the agent
+// learns of the workload entry only at its next sync with the server, so a
+// helper that exits with "initial jwt-svid fetch failed" is started again
+// until 60 seconds have passed.
+const runtimeHelperAgentFetchDriver = `
+import json, signal, socket, subprocess, sys, time
+
+
+def on_alarm(signum, frame):
+    raise TimeoutError("the runtime helper driver ran out of time")
+
+
+def start_until_ready(binary, endpoint, audience):
+    deadline = time.monotonic() + 60
+    earlier = []
+    while True:
+        helper = subprocess.Popen(
+            [binary, "helper"],
+            env={
+                "EXEC_WORKLOAD_IDENTITY_ENDPOINT": "unix://" + endpoint,
+                "EXEC_WORKLOAD_VAULT_AUTH_MODE": "vault_identity_jwt",
+                "EXEC_WORKLOAD_VAULT_JWT_AUDIENCE": audience,
+            },
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        output = []
+        for line in helper.stdout:
+            output.append(line.rstrip("\n"))
+            if line.startswith("RUNTIME-HELPER-READY "):
+                return helper, earlier, output
+        helper.wait()
+        if "initial jwt-svid fetch failed" not in "\n".join(output) or time.monotonic() >= deadline:
+            return helper, earlier, output
+        earlier.append(output[-1] if output else "")
+        time.sleep(1)
+
+
+def ask_endpoint(endpoint):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(10)
+        connection.connect(endpoint)
+        connection.sendall(b'{"kind":"jwt_svid","target":"workload_vault"}\n')
+        response = b""
+        while not response.endswith(b"\n"):
+            chunk = connection.recv(65536)
+            if not chunk:
+                break
+            response += chunk
+    return json.loads(response.decode())
+
+
+binary, endpoint, audience = sys.argv[1], sys.argv[2], sys.argv[3]
+signal.signal(signal.SIGALRM, on_alarm)
+signal.alarm(120)
+helper = None
+try:
+    helper, earlier, output = start_until_ready(binary, endpoint, audience)
+    result = {"earlier_attempts": earlier, "ready": helper.returncode is None, "output": output}
+    if result["ready"]:
+        result["response"] = ask_endpoint(endpoint)
+        helper.send_signal(signal.SIGTERM)
+        rest, _ = helper.communicate(timeout=15)
+        output.extend(rest.splitlines())
+    result["exit_code"] = helper.returncode
+    print(json.dumps(result))
+finally:
+    if helper is not None and helper.poll() is None:
+        helper.kill()
+        helper.wait()
+`
+
+// The runtime helper of a run gets its JWT-SVID from the SPIRE agent through
+// go-spiffe's Workload API client, which talks gRPC to the agent. This is the
+// one test in which that client talks to a real SPIRE agent, the agent setup
+// started: every other test of the helper serves the Workload API from a mock
+// built with the same gRPC module, so an incompatible change in go-spiffe or
+// grpc could pass them. The helper must start as 0:0, and the workload entry
+// selects uid 0 and gid 0, so it runs as root, through the root access setup
+// used. Its private SPIRE socket path is a symbolic link to the agent's
+// socket, as the supervisor makes it in a run (to the socket in the mounted
+// agent directory). Vault accepting the token shows that it is the
+// workload's, signed by a key in the bundle that Vault was given.
+func assertRuntimeHelperFetchesJWTSVIDFromSPIREAgent(t *testing.T, rootDir string, managed map[string]string) {
+	t.Helper()
+
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatalf("find python3: %v", err)
+	}
+	workspaceRoot := filepath.Join(rootDir, "rh")
+	workspace := filepath.Join(workspaceRoot, "w")
+	if err := os.MkdirAll(filepath.Join(workspace, "internal"), 0o700); err != nil {
+		t.Fatalf("create runtime helper workspace: %v", err)
+	}
+	// The helper makes both directories root's and leaves its endpoint socket
+	// in the workspace, owned by the workload user.
+	t.Cleanup(func() {
+		remove := exec.Command("rm", "-rf", "--", workspaceRoot)
+		if os.Geteuid() != 0 {
+			remove = exec.Command("sudo", "-n", "rm", "-rf", "--", workspaceRoot)
+		}
+		remove.Dir = rootDir
+		if output, err := remove.CombinedOutput(); err != nil {
+			t.Errorf("remove the runtime helper workspace: %v: %s", err, output)
+		}
+	})
+	if err := os.Symlink(managed["PROOF_SPIRE_AGENT_SOCKET_PATH"], filepath.Join(workspace, "internal", "spire-agent.sock")); err != nil {
+		t.Fatalf("link the helper's SPIRE socket path to the agent socket: %v", err)
+	}
+	endpoint := filepath.Join(workspace, "endpoint.sock")
+	audience := managed["PROOF_VAULT_BOUND_AUDIENCE"]
+
+	args := []string{python, "-I", "-c", runtimeHelperAgentFetchDriver, managed["PROOF_RUNTIME_SUPPORT_BINARY"], endpoint, audience}
+	if os.Geteuid() != 0 {
+		args = append([]string{"sudo", "-n"}, args...)
+	}
+	command := exec.Command(args[0], args[1:]...)
+	command.Dir = rootDir
+	var stderr bytes.Buffer
+	command.Stderr = &stderr
+	stdout, err := command.Output()
+	if err != nil {
+		t.Fatalf("run the runtime helper against the SPIRE agent: %v stderr=%s stdout=%s", err, stderr.String(), stdout)
+	}
+	var result struct {
+		EarlierAttempts []string `json:"earlier_attempts"`
+		Ready           bool     `json:"ready"`
+		ExitCode        int      `json:"exit_code"`
+		Output          []string `json:"output"`
+		Response        struct {
+			JWT       string `json:"jwt"`
+			ExpiresAt string `json:"expires_at"`
+			Error     string `json:"error"`
+		} `json:"response"`
+	}
+	if err := json.Unmarshal(stdout, &result); err != nil {
+		t.Fatalf("decode the runtime helper driver's result: %v stdout=%s stderr=%s", err, stdout, stderr.String())
+	}
+	helperOutput := strings.Join(result.Output, "\n")
+	for i, last := range result.EarlierAttempts {
+		t.Logf("runtime helper attempt %d ended with: %s", i+1, last)
+	}
+	if !result.Ready {
+		t.Fatalf("runtime helper did not become ready against the SPIRE agent on attempt %d (exit %d):\n%s", len(result.EarlierAttempts)+1, result.ExitCode, helperOutput)
+	}
+	if result.ExitCode != 0 {
+		t.Fatalf("runtime helper exited %d after SIGTERM, want 0:\n%s", result.ExitCode, helperOutput)
+	}
+	if result.Response.Error != "" || result.Response.JWT == "" {
+		t.Fatalf("runtime helper endpoint answered error=%q jwt-empty=%t:\n%s", result.Response.Error, result.Response.JWT == "", helperOutput)
+	}
+	// go-spiffe refuses a JWT-SVID whose "typ" header is neither JWT nor JOSE
+	// (it checks the header only when it is present), so a token with the
+	// header shows that the check ran on what the agent sent.
+	headerPart, _, _ := strings.Cut(result.Response.JWT, ".")
+	headerJSON, err := base64.RawURLEncoding.DecodeString(headerPart)
+	if err != nil {
+		t.Fatalf("decode the helper's JWT-SVID header: %v", err)
+	}
+	var header struct {
+		Typ string `json:"typ"`
+	}
+	if err := json.Unmarshal(headerJSON, &header); err != nil || header.Typ != "JWT" {
+		t.Fatalf("helper's JWT-SVID header = %s (%v), want typ JWT", headerJSON, err)
+	}
+	claims := decodeJWTClaimsUnverifiedForTest(t, result.Response.JWT)
+	// The endpoint's expires_at is the token's own exp, so a workload that
+	// renews by it never holds the token past its end.
+	exp, err := strconv.ParseFloat(claims["exp"], 64)
+	if err != nil || float64(int64(exp)) != exp {
+		t.Fatalf("helper's JWT-SVID exp claim = %q (%v), want whole seconds", claims["exp"], err)
+	}
+	wantExpiresAt := time.Unix(int64(exp), 0).UTC()
+	expiresAt, err := time.Parse(time.RFC3339, result.Response.ExpiresAt)
+	if err != nil || !expiresAt.Equal(wantExpiresAt) || !expiresAt.After(time.Now()) {
+		t.Fatalf("runtime helper endpoint expires_at = %q (%v), want the token's exp %s, in the future", result.Response.ExpiresAt, err, wantExpiresAt.Format(time.RFC3339))
+	}
+	if got := strings.TrimSpace(claims["iss"]); got != managed["PROOF_VAULT_BOUND_ISSUER"] {
+		t.Fatalf("helper's JWT-SVID issuer = %q, want %q", got, managed["PROOF_VAULT_BOUND_ISSUER"])
+	}
+	if got := strings.TrimSpace(claims["sub"]); got != managed["PROOF_VAULT_BOUND_SUBJECT"] {
+		t.Fatalf("helper's JWT-SVID subject = %q, want %q", got, managed["PROOF_VAULT_BOUND_SUBJECT"])
+	}
+	if !jwtAudienceContains(claims, audience) {
+		t.Fatalf("helper's JWT-SVID audience: want %q in claims %#v", audience, claims)
+	}
+	clientToken := loginToProofVault(
+		t,
+		managed["PROOF_VAULT_LOCAL_ADDR"],
+		managed["PROOF_VAULT_CA_CERT_FILE"],
+		managed["PROOF_VAULT_AUTH_MOUNT"],
+		managed["PROOF_VAULT_AUTH_ROLE"],
+		result.Response.JWT,
+	)
+	if strings.TrimSpace(clientToken) == "" {
+		t.Fatal("expected a Vault client token for the helper's JWT-SVID")
+	}
 }
 
 // Setup bootstrapped the test Nomad, pointed ES at its own token and at the
@@ -359,6 +569,111 @@ func newSupportedLocalProofWorkspace(t *testing.T) string {
 		t.Logf("keeping workspace temp dir: %s", dir)
 	}
 	return dir
+}
+
+// The setup script's wait for a SPIRE socket runs with sleep replaced by a
+// counter, so that each case shows how many pauses of 0.1 seconds the wait
+// made: it waits past the old bound of 50 pauses for a socket that comes
+// late, stops at once and names the exit status when the process it waits
+// for has ended, and gives up after 600 pauses, at least 60 seconds, when
+// the socket never comes. A socket that is there ends the wait even when its
+// process has ended since. The function runs as setup runs it, with errexit
+// on, and the exit status is the one of the shell that called it.
+func TestSupportedLocalSetupWaitsForASPIRESocketUntilItAppearsTheProcessEndsOrTheBound(t *testing.T) {
+	repo := executionPlatformRepoRoot(t)
+	script := filepath.Join(repo, "scripts", "72_supported_local_setup.sh")
+	const body = `
+sleeps=0
+sleep() {
+  sleeps=$((sleeps + 1))
+  if [[ "${sleeps}" == "${SOCKET_AFTER}" ]]; then
+    python3 -I -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${SOCKET}"
+  fi
+}
+if [[ "${PROCESS}" == ended ]]; then
+  (exit 7) &
+  pid=$!
+  for _ in $(seq 1 500); do
+    kill -0 "${pid}" 2>/dev/null || break
+    command sleep 0.01
+  done
+else
+  command sleep 300 &
+  pid=$!
+fi
+trap 'status=$?; kill "${pid}" 2>/dev/null || true; echo "exit=${status} sleeps=${sleeps}"' EXIT
+if [[ "${SOCKET_AFTER}" == 0 ]]; then
+  python3 -I -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${SOCKET}"
+fi
+wait_for_unix_socket "${SOCKET}" "SPIRE server admin socket" "${pid}" "${LOG}"
+echo returned`
+	for _, tc := range []struct {
+		name, process, socketAfter string
+		want                       []string
+	}{
+		{"comes after the old bound", "running", "51", []string{"^returned\nexit=0 sleeps=51\n$"}},
+		{"never comes", "running", "never", []string{
+			"^SPIRE server admin socket did not appear at SOCKET within 60 seconds; see LOG\nexit=1 sleeps=600\n$"}},
+		{"process ended", "ended", "never", []string{
+			"^SPIRE server admin socket did not appear at SOCKET: its process ended with status 7; see LOG\nexit=1 sleeps=0\n$"}},
+		{"there although the process ended", "ended", "0", []string{"^returned\nexit=0 sleeps=0\n$"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A short directory: a socket path has a length limit.
+			dir, err := os.MkdirTemp("", "sock")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			socket := filepath.Join(dir, "api.sock")
+			log := filepath.Join(dir, "spire-server.log")
+			output, err := auditScriptSource(t, script, body,
+				"EXECUTION_SUBSTRATE_REPO_ROOT="+repo, "SOCKET="+socket, "LOG="+log,
+				"PROCESS="+tc.process, "SOCKET_AFTER="+tc.socketAfter)
+			text := strings.ReplaceAll(strings.ReplaceAll(string(output), socket, "SOCKET"), log, "LOG")
+			for _, want := range tc.want {
+				if !regexp.MustCompile(want).MatchString(text) {
+					t.Errorf("output does not match %q: err=%v\n%s", want, err, text)
+				}
+			}
+		})
+	}
+}
+
+// start_spire_server and start_spire_agent hand the wait the process they
+// started and its log: with a SPIRE binary that ends at once, each fails
+// before the bound and names the binary's exit status and its log. Each
+// still writes a process ID to its PID file first.
+func TestSupportedLocalSetupStartsSPIREAndStopsWaitingWhenItEnds(t *testing.T) {
+	repo := executionPlatformRepoRoot(t)
+	script := filepath.Join(repo, "scripts", "72_supported_local_setup.sh")
+	const body = `
+sleeps=0
+sleep() { sleeps=$((sleeps + 1)); command sleep 0.01; }
+mkdir -p "${PROOF}/bin"
+printf '#!/bin/sh\nexit 5\n' > "${PROOF}/bin/spire-${PART}"
+chmod 755 "${PROOF}/bin/spire-${PART}"
+trap 'status=$?; echo "exit=${status} below_bound=$((sleeps < 600)) pid_file=$(cat "${PROOF}/pid")"' EXIT
+if [[ "${PART}" == server ]]; then
+  start_spire_server "${PROOF}" "${PROOF}/server.log" "${PROOF}/pid"
+else
+  start_spire_agent "${PROOF}" token "${PROOF}/agent.log" "${PROOF}/pid"
+fi
+echo returned`
+	for _, tc := range []struct{ part, want string }{
+		{"server", "^==> starting proof-scoped SPIRE server\nSPIRE server admin socket did not appear at PROOF/spire-server/private/api.sock: its process ended with status 5; see PROOF/server.log\nexit=1 below_bound=1 pid_file=[0-9]+\n$"},
+		{"agent", "^==> starting proof-scoped SPIRE agent\nSPIRE Workload API socket did not appear at PROOF/spire-agent/public/api.sock: its process ended with status 5; see PROOF/agent.log\nexit=1 below_bound=1 pid_file=[0-9]+\n$"},
+	} {
+		t.Run(tc.part, func(t *testing.T) {
+			proof := t.TempDir()
+			output, err := auditScriptSource(t, script, body,
+				"EXECUTION_SUBSTRATE_REPO_ROOT="+repo, "PROOF="+proof, "PART="+tc.part)
+			text := strings.ReplaceAll(string(output), proof, "PROOF")
+			if !regexp.MustCompile(tc.want).MatchString(text) {
+				t.Errorf("output does not match %q: err=%v\n%s", tc.want, err, text)
+			}
+		})
+	}
 }
 
 func writeFakeCommand(t *testing.T, path string) {

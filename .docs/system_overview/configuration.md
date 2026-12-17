@@ -222,7 +222,16 @@ AGS no longer exposes a legacy-signing compatibility control. The current publis
 
 - `signer.algorithm` must be `ed25519`
 - the signer key must be this host's own: EGS refuses at startup a key whose private seed is one byte repeated, the keys of the example configurations (see "Signing keys" below)
-- `publication.update_revision` must be greater than `0`
+- `publication.update_revision` must be greater than `0` and at most
+  2^53-1 (9007199254740991). EGS signs it as the `sequence` of its v2 trust
+  model (`.docs/system_overview/contracts.md`, section 8). A running ES
+  refuses trust whose sequence is lower than the newest it has accepted, and
+  ES's private reliable-submit path also refuses trust whose sequence is
+  lower than the one it last admitted under. Raise it by exactly one with
+  every change of `runtime_trust`, and never lower it: a lower value, or a
+  changed `runtime_trust` under the same value, stops every admission of a
+  running ES until EGS publishes a higher one, and a jump cannot be taken
+  back.
 - `runtime_trust.signer_policy.allowed_signers` and `revoked_signers` must not contain duplicates or empty values
 - `runtime_trust.artifact_policy.revoked_artifacts`, if present, must contain labeled SHA-256 digests
   in the one spelling ES admits: `sha256:` and 64 lower-case hex characters.
@@ -240,12 +249,13 @@ AGS no longer exposes a legacy-signing compatibility control. The current publis
   Deployment Surface").
 - `publication.version` and `publication.update_revision` configure
   EGS-owned publication metadata. They are not trust-contract/schema/API
-  versioning for the current EGS v1 surface.
+  versioning for the current EGS v1 surface. The v1 response serves both
+  unsigned; only the v2 trust model signs `publication.update_revision`.
 - `publication` config remains outside the signed `runtime_trust` payload.
   D1c is design-only and docs/tests-only; it does not introduce EGS v2
   config, alter the signed runtime-trust payload shape, or change the current
   `GET /v1/trust-model` route/wrapper/payload compatibility surface.
-- `GET /v1/trust-model` currently accepts only
+- `GET /v1/trust-model` and `GET /v2/trust-model` currently accept only
   `spiffe://execution.internal/service/execution` and the narrow operator
   identity `spiffe://execution.internal/operator/local`; single-segment
   `spiffe://execution.internal/operator` is not an accepted EGS caller.
@@ -368,6 +378,19 @@ only while those keys are secret to the host.
 - verifier key IDs and public keys must match the active EGS and AGS signers
 - ES refuses at startup a verifier public key whose private seed is one byte repeated, the keys of the example configurations (see "Signing keys" above)
 - all dependency base URLs must be absolute `https://` URLs
+- the trust read of each Prepare, each Submit and each `GET /health` waits
+  for EGS at most `dependencies.execution_governance.timeout_seconds` or
+  four fifths of `http.write_timeout_seconds`, whichever is shorter, so a
+  caller that sends its whole request at once gets ES's answer before the
+  write timeout closes the connection (`.docs/system_overview/contracts.md`,
+  section 8)
+- when submit is configured, `dependencies.execution_governance.timeout_seconds`
+  plus `nomad.timeout_seconds` must be at most 60: a Submit judges its
+  artifacts under a second trust read immediately before it sends the job to
+  Nomad, and the revocation runbook's two-minute wait after EGS's restart
+  covers ES's wait for that read and for Nomad plus the time Nomad takes to
+  record a job ES stopped waiting for (`.docs/system_overview/contracts.md`,
+  section 8)
 - `authorization.allowed_spiffe_path_prefixes` must contain the SPIFFE path prefixes allowed to call the ES execution and lifecycle APIs
 - ES validates each allowed SPIFFE path prefix as a relative path prefix with
   at least two non-empty segments, no leading or trailing slash, and no `.`,
@@ -1013,10 +1036,10 @@ For local operator bring-up against this practical minimum:
 - `.out/` is the current repo-local generated-artifact area: `.out/Dockerfile` remains the tracked control-plane image projection, kept integration harness workspaces such as `es-submit-*` are created under `.out/`, and the canonical supported-local proof workspaces on this Mac now live under `.out/es-proof-<id>/`; those host proof workspaces are preserved evidence, not transient scratch
 - top-level `scripts/*.sh` remain the operator-facing entrypoints and manual fallback commands; `scripts/internal/*.sh` is the sourced-only helper layer behind those entrypoints
 - Docker host networking in that path is temporary slice-0 compatibility scaffolding, not the final control-plane network model
-- use an operator SPIFFE client cert/key for AGS and ES operator-facing helpers:
+- the AGS and ES operator-facing helpers call as the caller identity whose SPIFFE client cert/key `CALLER_CERT` and `CALLER_KEY` name (the operator identity on the repo-owned path, or a user caller's own):
   - `CA_CERT`
-  - `OPERATOR_CERT`
-  - `OPERATOR_KEY`
+  - `CALLER_CERT`
+  - `CALLER_KEY`
   - the current repo-owned examples, proofs, and bring-up configs keep `authorization.allowed_spiffe_path_prefixes=["operator/local"]` for AGS and ES, even though caller authorization is now deployment-configured rather than hard-coded in those services
 
 The current unified health check verifies:
@@ -1069,7 +1092,7 @@ repo-derived AGS runtime inputs remain:
 - binary path `/usr/local/lib/execution-substrate/bin/ags`
 - config path `/etc/execution-substrate/ags.json`
 - healthcheck env path `/etc/execution-substrate/healthcheck.env`
-- AGS bind `https://192.168.1.156:8444`
+- AGS bind `https://<box LAN address>:8444`
 - AGS server cert `/etc/execution-substrate/tls/ags-server-cert.pem`
 - AGS server key `/etc/execution-substrate/tls/ags-server-key.pem`
 - AGS client CA bundle `/etc/execution-substrate/tls/combined-service-ca-bundle.pem`
@@ -1807,6 +1830,15 @@ The current host-local non-secret apply summary for that deployment step is:
 
 - `/var/tmp/execution-substrate-remote-alpha/es-binary-deployment-summary.json`
 
+That is the default of the helper run on the host itself. When the wrapper
+stages through `--ssh-target`, root writes the summary instead to
+`es-binary-deployment-summary.json` in the run's artifact folder,
+`/tmp/execution-substrate-es-binary-deployment-artifacts-<run-id>/`, unless
+`--remote-summary-path` names another file. The SSH user makes that folder
+`0700`, and root writes the summary as mode `0644` whatever its umask, so
+the SSH user can fetch it (section "Remote ES Binary Deployment Surface" of
+`.docs/system_overview/remote_supported_host_alpha.md`).
+
 Check-only must not create that file; instead it must emit stdout JSON in the
 same schema family with `mode.name=check_only`, `mode.non_mutating=true`,
 `proof.check_only_is_not_proof=true`, `proof.host_mutation_performed=false`,
@@ -1818,7 +1850,11 @@ and a boolean `plan.deployment_needed`. Apply may change only:
 Apply must install both binaries atomically as `root:root` mode `0755`, create
 a pre-mutation backup, restart `es.service` at most once, preserve the
 accepted live `es.service` identity for the current host slice, and validate
-`/health` plus `GET /v1/executions:contract` afterward. Historical earlier
+`/health` plus `GET /v1/executions:contract` afterward. After the restart it
+probes `/health` until ES answers it as ready (HTTP 200 with
+`"status": "healthy"` and `"ready": true`), with no try starting more than
+60 seconds after the first, before it probes the contract; an ES not ready
+in time, or one it can no longer probe, is a blocker. Historical earlier
 apply evidence may still show `root(default)` because that slice ran before
 service-user migration; current post-migration apply evidence must preserve
 `User=es`, `Group=es`, `UMask=0027` instead of treating it as drift. This is
@@ -2050,6 +2086,6 @@ For operator diagnostics in the current bounded slice:
   - service health / readiness failure
   - substrate failure (Docker / Nomad / runtime availability)
   - execution failure after successful submit
-  - operator misuse / invalid input
+  - invalid input
   - admission policy refusal (ES admission policy reason codes such as `network_access_not_granted`)
-- the compact operator troubleshooting matrix for those classes now lives in `.runbooks/system/Governed Execution ES System Bring-Up.md`; it maps each surfaced category to the authoritative check, the most relevant service logs, when retained staging is actually useful, and the next operator action
+- the compact troubleshooting matrix for those classes now lives in `.runbooks/system/Governed Execution ES System Bring-Up.md`; it maps each surfaced category to the authoritative check, the most relevant service logs, when retained staging is actually useful, and the next operator action

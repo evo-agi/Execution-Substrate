@@ -291,7 +291,7 @@ What `Prepare` reads:
 
 - ARS runtime-facing discovery plus aggregate artifact evidence from ARS
 - the validated workload-zone Vault config reference from ES startup config
-- Runtime-trust state loaded from EGS at startup
+- the v2 trust model from EGS, asked for by this admission
 - bounded static-script payload text from ARS only when an enabled ES
   admission policy requires that input class
 - CGS is not a current read dependency of `Prepare` or `Submit`
@@ -361,7 +361,8 @@ What `Prepare` reads:
    plan, host context, provider-job projection, and B1 binding.
 8. Return the private resolved execution. This successful return is the
    freeze point: no run ID, filesystem write, ownership mutation, or Nomad
-   registration occurs before it, and no submit decision is re-derived after it.
+   registration occurs before it, and no submit decision is re-derived after it
+   except the trust check of step 13.
 9. Generate the current internal execution locator:
   - public `run_id`
   - internal `nomad_job_id = exec-<run_id>`
@@ -377,9 +378,20 @@ What `Prepare` reads:
 12. Assemble the bounded non-secret `authority_handoff` and one Nomad job spec
     from narrow typed plan/host/run projections. Do not reread request,
     prepared admission, live config/service fields, profile maps, dependency
-    sources, owner state, SPIRE source, or datacenter after freeze.
-13. Submit the job once through `nomadClient.submitJob`.
-14. Return the unchanged bounded `SubmitResult`.
+    sources, owner state, SPIRE source, or datacenter after freeze; step 13's
+    trust read is the one exception.
+13. Read the trust model again through `currentTrustModel`
+    (`Service.recheckTrustBeforeRegister`), after the tree's revalidation and
+    immediately before the register, and judge the frozen main artifact and
+    every mount (artifact digest and seal key ID) under that answer with
+    `enforceTrustModel`. A revocation refuses with the code the first read
+    would have given (403 `artifact_revoked`, `signer_revoked` or
+    `signer_not_allowed`; 409 `mount_artifact_invalid` for a mount), and a
+    failed or refused read with 503 `trust_model_unavailable`. Either way no
+    Nomad request is sent and, as after every post-claim failure, the staged
+    run root stays.
+14. Submit the job once through `nomadClient.submitJob`.
+15. Return the unchanged bounded `SubmitResult`.
 
 The semantic plan is admitted semantic truth only, while host/run projection
 adds additional execution-shaping facts. Tranche B2 now completes its bounded
@@ -402,6 +414,7 @@ Where IDs are created:
 - That locator currently derives Nomad job ID as `exec-<run_id>`.
 - The public `SubmitResult` now returns `run_id` and bounded receipt status only; Nomad IDs remain internal implementation detail.
 - The submitted Nomad job also carries `run_id` metadata so internal tooling and tests can resolve the current slice without treating the naming rule as public contract.
+- Its task meta records `run_id`, `artifact_digest`, `derivation_spec_digest` and `output_id`, and, for a run with mounts, `mount_artifact_digests`: the mounts' artifact digests, sorted, each once, separated by commas. The revocation runbook's step 5 lists runs by these digests.
 - The submitted Nomad job carries narrow ES handoff metadata for `authority_handoff` status recovery. That metadata is an internal evidence carrier for non-secret runtime handoff facts, not a public scheduler identifier surface.
 - `authority_handoff.runtime_config_refs` is non-secret handoff evidence only,
   not runtime-config authority, live credential truth, or token/lease truth.
@@ -1138,7 +1151,7 @@ Operator helper ownership in the current slice:
   - service health / readiness failure
   - substrate failure (Docker / Nomad / runtime availability)
   - execution failure after successful submit
-  - operator misuse / invalid input
+  - invalid input
   - admission policy refusal (ES admission policy reason codes such as `network_access_not_granted`)
 - the compact troubleshooting matrix for those categories lives in `.runbooks/system/Governed Execution ES System Bring-Up.md`; later helpers point operators there for the matching logs, readiness checks, staging-inspection guidance, and next action
 - `scripts/50_lifecycle.sh` now observes execution strictly through public ES lifecycle endpoints rather than through Nomad job/eval IDs.
@@ -1157,7 +1170,7 @@ Operator helper ownership in the current slice:
 - There is no retry or reschedule machinery in ES.
 - Runtime identity handling is reservation and path protection, not token ownership or endpoint implementation.
 - Authority handoff reporting is non-secret submit/status read evidence, not a live credential observer.
-- Runtime-trust loading is startup-time initialization rather than a live refresh path in the current slice.
+- Runtime trust is read from EGS at startup and for each admission, with no cache and no timer. The newest sequence ES accepted lives only in memory, so a restarted ES accepts whatever sequence EGS signs.
 - The private operational handoff path, which has no production caller, confirms its commissioned trust with EGS before a retained first effect and refuses unless the last confirmation is less than 30 seconds old. It does not adopt new trust while running, and ordinary Submit does not confirm.
 - Aggregate evidence is the only first-class admission input for the published artifact path.
 

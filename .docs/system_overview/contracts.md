@@ -1206,6 +1206,109 @@ Current `publication` metadata shape:
 - `version`
 - `update_revision`
 
+`Bounded slice rule`
+
+- `GET /v2/trust-model?nonce=<nonce>`
+
+The v2 trust model route is a separately versioned surface beside the
+unchanged v1 route. Its `v2` is the version of the trust-model resource. It
+is not the EGS v2 of the Workstream D governance design, and it leaves with
+the v1 route (below). Its response shape:
+
+- `trust_model`
+- `algorithm`
+- `key_id`
+- `signature`
+
+Its signed `trust_model` shape:
+
+- `format`: exactly `execution-substrate.egs-trust-model/v2`
+- `nonce`: the nonce of the request, echoed
+- `runtime_trust`: the same signer and artifact lists as the v1 payload
+- `sequence`: EGS's `publication.update_revision`, from 1 to 2^53-1
+
+### v2 trust model rules
+
+`Bounded slice rule`
+
+- The nonce is 32 random bytes in unpadded base64url, 43 characters, in its
+  one canonical spelling. ES draws a new one for each request. EGS answers 400
+  unless the raw query is exactly `nonce=` and the nonce, compared before
+  anything decodes it: an escaped character, an empty or second parameter
+  and a repeated nonce are refused.
+- EGS authorizes the v2 route exactly as it authorizes
+  `GET /v1/trust-model`, signs with the same key, and builds the answer
+  from the same configuration at each request.
+- The signed bytes are compact JSON with the keys `format`, `nonce`,
+  `runtime_trust` and `sequence` in that order, where `runtime_trust` is
+  byte for byte the v1 payload's canonical bytes. The signature is Ed25519
+  over those bytes, in standard base64.
+- The sequenced trust bytes of a v2 trust model are its signed bytes without
+  the `nonce` key. Two answers of the same lists at the same sequence have
+  equal sequenced trust bytes, whatever nonce they answer.
+- ES refuses a v2 trust model whose format differs, whose nonce is not the
+  one it sent, whose sequence is out of range, whose lists the v1 payload
+  rules refuse, or whose signature does not verify under
+  `verification.trust_model`.
+  Decoding is strict: an unknown field is refused.
+- ES reads the trust model on the v2 route only, never on the v1 route. It
+  asks when it starts, and does not start without a trust model it verifies.
+  It asks again for each admission: each Prepare, each Submit and the
+  resolution of each keyed handoff delivery decide under the answer to their
+  own request, so a change of the lists reaches the next admission without an
+  ES restart. Each Submit asks a second time after it has staged the run and
+  immediately before it sends the job to Nomad, and judges the artifact and
+  every mount again under that answer: a revocation that EGS serves while a
+  Submit is under way refuses it with the code the first read would have
+  given, and an answer ES refuses there refuses it with 503
+  `trust_model_unavailable`; either way ES sends Nomad nothing. `GET /health`
+  asks the same way and reports the trust model loaded only when an admission
+  would have accepted the answer.
+- ES keeps in memory the sequence and the lists of the newest trust model it
+  has accepted. An answer under a higher sequence becomes the newest. An
+  answer under that sequence must carry the same lists. An answer under a
+  lower sequence is refused: a running ES does not go back to older trust.
+  When EGS does not answer, or its answer breaks a rule of this section, the
+  admission is refused with 503 `trust_model_unavailable` and ES logs the
+  reason on one line. ES has no fallback, neither the v1 route nor lists it
+  accepted earlier. ES waits for the trust model of each Prepare, each Submit
+  and each `GET /health` at most
+  `dependencies.execution_governance.timeout_seconds` or four fifths of
+  `http.write_timeout_seconds`, whichever is shorter, at each of a Submit's
+  two reads. A hung EGS therefore holds each Prepare and Submit for that wait
+  (4 s with 5 s for both) before it is refused, and a slow EGS adds its delay
+  to each Prepare and twice to each Submit. The write timeout runs from the
+  moment ES has read the request headers, so a caller that sends its whole
+  request at once receives the 503 of a hung first read, or `GET /health` its
+  answer, before the write timeout closes the connection. A caller whose
+  request body arrives later than the write timeout minus that wait after its
+  headers (1 s with 5 s for both), and within the read timeout, gets no answer
+  while EGS hangs. A Submit's second read comes after its calls to ARS and
+  Nomad and its staging, so when those and the wait together pass the write
+  timeout, the caller gets no answer while EGS hangs; ES has then sent Nomad
+  nothing. The keyed handoff's own trust reads, the confirmation of a
+  delivery and the read that creates its admission view, wait for the EGS
+  timeout only; that path has no caller yet.
+- Limits of this rule: the newest sequence lives only in memory, so a
+  restarted ES accepts whatever sequence EGS signs; and a revocation stops no
+  run that ES admitted before it. A Submit whose second read the old EGS
+  answered before its restart can still send its job to Nomad until the EGS
+  timeout plus `nomad.timeout_seconds` (together at most 60 s) after that
+  restart, and Nomad can record the job shortly after ES has stopped waiting,
+  so the revocation runbook waits two minutes after EGS's restart before it
+  lists the runs to cancel. ES's private reliable-submit path
+  (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`,
+  "Admission content, digest, token and view" and "Freshness") also reads the
+  v2 route, and keeps the sequence of the trust it admits under as a durable
+  floor.
+- The sequence orders publications; it is not trust-contract, schema or API
+  versioning. The operator raises `publication.update_revision` by one with
+  every change of `runtime_trust` (`.docs/system_overview/configuration.md`).
+- Removal condition: the v2 route is part of EGS's current trust
+  publication, signed with the key ES verifies under
+  `verification.trust_model`. It leaves with the v1 route when a versioned
+  Workstream D contract replaces that publication.
+
 ### Current invariants
 
 `Current invariant`
@@ -1230,7 +1333,9 @@ Current `publication` metadata shape:
 - `payload_digest` and `signature` are the authoritative trust signals in the current contract.
 - EGS publication metadata remains outside the signed `runtime_trust` payload.
   `publication.version` and `publication.update_revision` are EGS-owned
-  metadata, not signed runtime-trust facts.
+  metadata, not signed runtime-trust facts. The v2 trust model signs
+  `publication.update_revision` as its `sequence`, beside the lists and
+  outside them; the v1 response keeps it unsigned.
 - `publication.version` and `publication.update_revision` are EGS-owned
   publication metadata. They are not trust-contract, schema, or API
   versioning for the current EGS surface.

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -268,9 +269,12 @@ type resolvedNomadJobProjection struct {
 	jobEnvelope        resolvedJobEnvelope
 	datacenters        []string
 	artifactDigest     string
-	derivationDigest   string
-	outputID           string
-	authorityMetadata  executionAuthorityMetadataProjection
+	// The mounts' artifact digests, sorted, each once, joined by commas;
+	// empty for a run without mounts (nomadTaskMetaMountArtifactDigestsKey).
+	mountArtifactDigests string
+	derivationDigest     string
+	outputID             string
+	authorityMetadata    executionAuthorityMetadataProjection
 }
 
 type resolvedExecution struct {
@@ -281,6 +285,10 @@ type resolvedExecution struct {
 	custodyPlacement resolvedCustodyPlacement
 	// Separate from the plan, material, host context and PB1 input.
 	provenanceRecord string
+	// What the admission judged under the trust model, the main artifact
+	// first and then each mount's in order, for Submit's second trust check.
+	// Separate from the plan: the private path's stored original holds none.
+	trustSubjects []admittedTrustSubject
 }
 
 func snapshotAdmissionRequest(request PrepareRequest) PrepareRequest {
@@ -504,7 +512,7 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 		}
 	}
 
-	mountPlans, mountMaterial, mountErr := s.resolveRuntimeMounts(ctx, prepared.trustModel, prepared.admittedRequest.Invocation.Mounts)
+	mountPlans, mountMaterial, mountSubjects, mountErr := s.resolveRuntimeMounts(ctx, prepared.trustModel, prepared.admittedRequest.Invocation.Mounts)
 	if mountErr != nil {
 		return resolvedExecution{}, mountErr
 	}
@@ -611,6 +619,7 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 		material:         material,
 		host:             host,
 		provenanceRecord: prepared.artifact.provenanceRecord,
+		trustSubjects:    append([]admittedTrustSubject{prepared.artifact.trustSubject}, mountSubjects...),
 		custodyPlacement: resolvedCustodyPlacement{
 			stagingRootDir: placement.stagingRootDir,
 			resultsRootDir: placement.resultsRootDir,
@@ -775,27 +784,41 @@ func newResolvedRunProjection(plan resolvedExecutionPlan, host hostMaterializati
 
 func (run resolvedRunProjection) nomadJobProjection(stagedMounts []stagedRuntimeMount) resolvedNomadJobProjection {
 	return resolvedNomadJobProjection{
-		runID:              run.runID,
-		jobID:              run.jobID,
-		submitter:          run.submitter,
-		layout:             run.layout,
-		runtimeCommand:     copyResolvedRuntimeCommand(run.runtimeCommand),
-		runtimeImage:       run.runtimeImage,
-		environment:        copyStringMap(run.environment),
-		stagedMounts:       copyStagedRuntimeMounts(stagedMounts),
-		networkMode:        run.networkMode,
-		resources:          run.resources,
-		runtimeMountInputs: run.runtimeMountInputs,
-		jobEnvelope:        copyResolvedJobEnvelope(run.jobEnvelope),
-		datacenters:        copyStringSlice(run.datacenters),
-		artifactDigest:     run.artifactDigest,
-		derivationDigest:   run.derivationDigest,
-		outputID:           run.outputID,
+		runID:                run.runID,
+		jobID:                run.jobID,
+		submitter:            run.submitter,
+		layout:               run.layout,
+		runtimeCommand:       copyResolvedRuntimeCommand(run.runtimeCommand),
+		runtimeImage:         run.runtimeImage,
+		environment:          copyStringMap(run.environment),
+		stagedMounts:         copyStagedRuntimeMounts(stagedMounts),
+		networkMode:          run.networkMode,
+		resources:            run.resources,
+		runtimeMountInputs:   run.runtimeMountInputs,
+		jobEnvelope:          copyResolvedJobEnvelope(run.jobEnvelope),
+		datacenters:          copyStringSlice(run.datacenters),
+		artifactDigest:       run.artifactDigest,
+		mountArtifactDigests: mountArtifactDigestsMeta(run.mounts),
+		derivationDigest:     run.derivationDigest,
+		outputID:             run.outputID,
 		authorityMetadata: executionAuthorityMetadataProjection{
 			runtimeProfileName:            run.authorityHandoff.runtimeProfileName,
 			workloadZoneVaultConfigDigest: run.authorityHandoff.workloadZoneVaultConfigDigest,
 		},
 	}
+}
+
+// mountArtifactDigestsMeta is the task meta value that names a run's mount
+// artifacts: their digests sorted, each once, joined by commas. A run without
+// mounts gets "", and its job has no such key. The revocation runbook's step 5
+// matches a revoked digest against it.
+func mountArtifactDigestsMeta(mounts []resolvedMountPlan) string {
+	digests := make([]string, 0, len(mounts))
+	for _, mount := range mounts {
+		digests = append(digests, mount.artifactDigest)
+	}
+	slices.Sort(digests)
+	return strings.Join(slices.Compact(digests), ",")
 }
 
 func copyResolvedRuntimeProfile(profile resolvedRuntimeProfile) resolvedRuntimeProfile {

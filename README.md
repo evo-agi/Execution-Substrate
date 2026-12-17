@@ -17,25 +17,25 @@ flowchart LR
     Caller(["Caller"])
 
     subgraph Host["Your Linux host or VM"]
-        AGS["AGS<br/>signs evidence"]
-        ES["ES<br/>admits and submits"]
-        ARS[("ARS<br/>stores packages")]
-        EGS["EGS<br/>trusted signers"]
-        Nomad["Nomad<br/>schedules"]
-        SPIRE["SPIRE<br/>identity"]
-        Vault["Vault<br/>secrets"]
-        Task["Docker container<br/>runs the workload"]
+        AGS["AGS"]
+        ES["ES"]
+        ARS["ARS"]
+        EGS["EGS"]
+        Nomad["Nomad"]
+        SPIRE["SPIRE"]
+        Vault["Vault"]
+        Task["Docker container<br/>(workload)"]
     end
 
     Publisher -->|"publish"| AGS
-    AGS -->|"store"| ARS
+    AGS -->|"sign and store"| ARS
     Caller -->|"prepare<br/>submit<br/>status<br/>cancel"| ES
     ES -->|"read package<br/>read evidence"| ARS
-    ES -->|"read trust<br/>(at startup)"| EGS
+    ES -->|"read trust<br/>(each admission)"| EGS
     ES -->|"submit job"| Nomad
-    Nomad --> Task
-    SPIRE -.->|"identity"| Task
-    Vault -.->|"secrets"| Task
+    Nomad -->|"schedule"| Task
+    Task --> |"read identity"| SPIRE
+    Task --> |"log in<br/>read secrets"| Vault
 ```
 
 ARS is the Artifact Registry Service, AGS the Artifact Governance Service, EGS
@@ -49,7 +49,8 @@ itself. [Components](#components) below says what each part does.
    ARS. A caller can set or mount only what the package declares.
 2. **Admit.** A caller asks ES to run that exact package. ES reads the package
    and its evidence from ARS and checks them against the signed runtime trust
-   that EGS publishes. ES loads that trust once, when it starts. Missing or
+   that EGS publishes. ES asks EGS for that trust at each admission, so a
+   revocation applies to the next request. Missing or
    corrupt evidence means the request is refused. `prepare` runs these checks without starting anything; `submit`
    runs them and then hands the run off.
 3. **Run.** ES submits a job to Nomad, which starts the workload in a Docker
@@ -135,7 +136,7 @@ For the current bounded execution slice, the preferred operator path is:
 ### Operator notes
 
 The lower-level readiness helper remains `scripts/10_health_check.sh`. In the current slice, ES `/health` proves only admission-oriented service health; the operator path now layers workload-zone Vault runtime-config validation plus Nomad/Docker checks on top before claiming submit readiness.
-For those operator-facing helpers, the current caller credentials are `OPERATOR_CERT` and `OPERATOR_KEY`; `service/deployment` is no longer a co-equal hot-path caller identity for AGS or ES in this bounded slice.
+For those operator-facing helpers, the caller credentials are `CALLER_CERT` and `CALLER_KEY`, the certificate and key of the caller identity they call AGS and ES as; `service/deployment` is no longer a co-equal hot-path caller identity for AGS or ES in this bounded slice.
 The operator-facing publish / prepare / submit / lifecycle helpers now classify failures into bounded categories and point back to the compact troubleshooting matrix in [.runbooks/system/Governed Execution ES System Bring-Up.md](.runbooks/system/Governed%20Execution%20ES%20System%20Bring-Up.md). That matrix is the current operator reference for:
 
 - which readiness check is authoritative
@@ -177,7 +178,7 @@ High-level layout:
 
 - `ars/`, `ags/`, `egs/`, `cgs/`, `es/` for the five Go services, one folder each
 - `cmd/` for the programs: one per service, plus `es-runtime-support` and `es-workload-api-mock`
-- `internal/` for code that several services share: the shared contracts in `internal/contracts/`, caller authentication in `internal/callerauth/` and `internal/callerallowlist/`, HTTP and logging helpers in `internal/httpx/` and `internal/observability/`, and test helpers in `internal/testtmpdir/` and `internal/testutil/`
+- `internal/` for code that several services share: the shared contracts in `internal/contracts/`, caller authentication in `internal/callerauth/` and `internal/callerallowlist/`, HTTP and logging helpers in `internal/httpx/` and `internal/observability/`, and test helpers in `internal/testports/`, `internal/testtmpdir/` and `internal/testutil/`
 - `.docs/` for authoritative design, contract, boundary, lifecycle, and governance docs
 - `.runbooks/` for operator-facing bring-up and verification steps
 - `scripts/` and `.examples/` for local verification helpers and inputs

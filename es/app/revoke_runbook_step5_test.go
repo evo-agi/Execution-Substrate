@@ -111,15 +111,19 @@ func runStep5Program(t *testing.T, program string, args ...string) (string, int)
 }
 
 // step5Job is a job as ES registers it, for the fields step 5 reads: the job
-// meta run_id and run submitter, and the task meta run_id and
-// artifact_digest. It names a datacenter that no Nomad node is in, so Nomad
+// meta run_id and run submitter, and the task meta run_id, artifact_digest
+// and, for a run with mounts, mount_artifact_digests. It names a datacenter that no Nomad node is in, so Nomad
 // never places it, whichever drivers the test host has: it stays pending
 // until it is stopped, runs nothing and pulls no image.
-func step5Job(t *testing.T, runID string, submitter string, digest string) []byte {
+func step5Job(t *testing.T, runID string, submitter string, digest string, mountDigests string) []byte {
 	t.Helper()
 	jobMeta := map[string]string{"run_id": runID}
 	if submitter != "" {
 		jobMeta[runSubmitterKey] = submitter
+	}
+	taskMeta := map[string]string{"run_id": runID, "artifact_digest": digest}
+	if mountDigests != "" {
+		taskMeta["mount_artifact_digests"] = mountDigests
 	}
 	return mustMarshalJSON(t, map[string]any{
 		"Job": map[string]any{
@@ -136,7 +140,7 @@ func step5Job(t *testing.T, runID string, submitter string, digest string) []byt
 					"Name":   "task",
 					"Driver": "docker",
 					"Config": map[string]any{"image": "alpine:3.20", "command": "/bin/true"},
-					"Meta":   map[string]string{"run_id": runID, "artifact_digest": digest},
+					"Meta":   taskMeta,
 				}},
 			}},
 		},
@@ -151,11 +155,13 @@ func TestRevokeRunbookStep5BlocksListAndStopRunsOnARealNomad(t *testing.T) {
 	const (
 		submitted = "run-1111111111111111"
 		older     = "run-2222222222222222"
+		mounting  = "run-4444444444444444"
 		alice     = "spiffe://execution.internal/user/alice"
 	)
 	digestA := "sha256:" + strings.Repeat("a", 64)
 	digestB := "sha256:" + strings.Repeat("b", 64)
-	for _, job := range [][]byte{step5Job(t, submitted, alice, digestA), step5Job(t, older, "", digestB)} {
+	mountDigests := "sha256:" + strings.Repeat("1", 64) + ",sha256:" + strings.Repeat("f", 64)
+	for _, job := range [][]byte{step5Job(t, submitted, alice, digestA, ""), step5Job(t, older, "", digestB, ""), step5Job(t, mounting, alice, digestB, mountDigests)} {
 		if status, body := nomadRawRequest(t, http.MethodPost, harness.addr+"/v1/jobs?namespace="+nomadACLNamespace, esToken, job); status != http.StatusOK {
 			t.Fatalf("register a job with ES's token: HTTP %d %s", status, body)
 		}
@@ -182,13 +188,14 @@ func TestRevokeRunbookStep5BlocksListAndStopRunsOnARealNomad(t *testing.T) {
 		}
 	}
 	output := list()
-	for _, runID := range []string{submitted, older} {
+	for _, runID := range []string{submitted, older, mounting} {
 		requireNoAllocation(runID)
 	}
 	for _, want := range []string{
 		"pending " + submitted + " " + digestA + " " + alice + "\n",
 		"pending " + older + " " + digestB + " no-submitter\n",
-		"ES jobs in Nomad: 2\n",
+		"pending " + mounting + " " + digestB + " " + mountDigests + " " + alice + "\n",
+		"ES jobs in Nomad: 3\n",
 	} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("listing block printed\n%s\nwant a line %q", output, strings.TrimSpace(want))
@@ -217,7 +224,7 @@ func TestRevokeRunbookStep5BlocksListAndStopRunsOnARealNomad(t *testing.T) {
 	for _, sentence := range []string{
 		"Expect one line, the ID of the evaluation Nomad made for the stop",
 		"Then run the listing block again until the run's line shows `dead`.",
-		"Expect one line for each ES job Nomad still holds: its status (`pending`, `running` or `dead`), its run ID, its artifact digest and its run submitter (`no-submitter` for a job an ES build from before run submitters submitted, during a rollback to one included), and then `ES jobs in Nomad:` with their number.",
+		"Expect one line for each ES job Nomad still holds: its status (`pending`, `running` or `dead`), its run ID, its artifact digest, for a run with mounts its mount artifact digests separated by commas, and its run submitter (`no-submitter` for a job an ES build from before run submitters submitted, during a rollback to one included), and then `ES jobs in Nomad:` with their number.",
 	} {
 		if !strings.Contains(prose, sentence) {
 			t.Fatalf("step 5 does not say %q", sentence)
@@ -242,10 +249,10 @@ func TestRevokeRunbookStep5BlocksListAndStopRunsOnARealNomad(t *testing.T) {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	if !strings.Contains(output, "pending "+older+" ") {
+	if !strings.Contains(output, "pending "+older+" ") || !strings.Contains(output, "pending "+mounting+" ") {
 		t.Fatalf("stopping one run changed another:\n%s", output)
 	}
-	for _, runID := range []string{submitted, older} {
+	for _, runID := range []string{submitted, older, mounting} {
 		requireNoAllocation(runID)
 	}
 }

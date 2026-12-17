@@ -59,7 +59,7 @@ NOMAD_ACL_DIR="${SUPPORTED_LOCAL_NOMAD_ACL_DIR:-/etc/execution-substrate/nomad-a
 # The user Nomad runs as (root for nomad.service): tokens go only to a
 # listener that user owns.
 NOMAD_USER="${SUPPORTED_LOCAL_NOMAD_USER:-root}"
-GO_REQUIRED_VERSION="go1.26.5"
+GO_REQUIRED_VERSION="go1.26.12"
 
 ARS_PORT=$((PORT_BASE + 2))
 EGS_PORT=$((PORT_BASE + 3))
@@ -612,18 +612,34 @@ detect_docker_bridge_gateway() {
   printf '%s\n' "${gateway}"
 }
 
+# wait_for_unix_socket waits until the process pid, which this shell started
+# in the background, has opened its socket at socket_path. A SPIRE server
+# opens its data store and makes its keys before it opens its socket, and a
+# SPIRE agent attests to the server first; on a busy CI host the server's
+# socket has taken more than 5 seconds to appear. The wait ends when the
+# socket is there, at once when the process has ended, since no further
+# waiting can bring the socket then, and otherwise after 600 pauses of 0.1
+# seconds, at least 60 seconds.
 wait_for_unix_socket() {
   local socket_path=$1
   local description=$2
+  local pid=$3
+  local log_path=$4
+  local status=0
 
-  for _ in $(seq 1 50); do
+  for _ in $(seq 1 600); do
     if [[ -S "${socket_path}" ]]; then
       return 0
+    fi
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      wait "${pid}" 2>/dev/null || status=$?
+      echo "${description} did not appear at ${socket_path}: its process ended with status ${status}; see ${log_path}" >&2
+      return 1
     fi
     sleep 0.1
   done
 
-  echo "${description} did not appear at ${socket_path}" >&2
+  echo "${description} did not appear at ${socket_path} within 60 seconds; see ${log_path}" >&2
   return 1
 }
 
@@ -766,7 +782,7 @@ start_spire_server() {
   nohup "${proof_dir}/bin/spire-server" run -config "${server_config}" >"${log_path}" 2>&1 &
   echo "$!" > "${pid_path}"
 
-  wait_for_unix_socket "${server_socket}" "SPIRE server admin socket"
+  wait_for_unix_socket "${server_socket}" "SPIRE server admin socket" "$!" "${log_path}"
   "${proof_dir}/bin/spire-server" healthcheck -socketPath "${server_socket}" > "${proof_dir}/spire-server-health.txt"
 }
 
@@ -801,7 +817,7 @@ start_spire_agent() {
   nohup "${proof_dir}/bin/spire-agent" run -config "${agent_config}" -joinToken "${join_token}" >"${log_path}" 2>&1 &
   echo "$!" > "${pid_path}"
 
-  wait_for_unix_socket "${agent_socket}" "SPIRE Workload API socket"
+  wait_for_unix_socket "${agent_socket}" "SPIRE Workload API socket" "$!" "${log_path}"
   "${proof_dir}/bin/spire-agent" healthcheck -socketPath "${agent_socket}" > "${proof_dir}/spire-agent-health.txt"
 }
 
@@ -1593,8 +1609,8 @@ export EGS_RESOLVE="${EGS_HOST}:${EGS_PORT}:127.0.0.1"
 export AGS_RESOLVE="${AGS_HOST}:${AGS_PORT}:127.0.0.1"
 export ES_RESOLVE="${ES_HOST}:${ES_PORT}:127.0.0.1"
 export CA_CERT="${PROOF_DIR}/tls/runtime-ca.pem"
-export OPERATOR_CERT="${PROOF_DIR}/tls/operator-client-cert.pem"
-export OPERATOR_KEY="${PROOF_DIR}/tls/operator-client-key.pem"
+export CALLER_CERT="${PROOF_DIR}/tls/operator-client-cert.pem"
+export CALLER_KEY="${PROOF_DIR}/tls/operator-client-key.pem"
 export ARS_READ_CERT="${PROOF_DIR}/tls/execution-client-cert.pem"
 export ARS_READ_KEY="${PROOF_DIR}/tls/execution-client-key.pem"
 export WORKDIR_BASE="${PROOF_DIR}/workdirs"

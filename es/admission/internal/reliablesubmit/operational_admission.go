@@ -36,16 +36,48 @@ func (t OperationalAdmissionToken) storable() bool {
 	return t.Valid() && t.epoch <= math.MaxInt64 && t.generation <= math.MaxInt64
 }
 
+// MaxOperationalTrustSequence is the largest trust sequence the admission
+// row holds: the largest sequence an EGS v2 trust model may carry.
+const MaxOperationalTrustSequence int64 = 1<<53 - 1
+
+// OperationalTrustFloor is the trust an admission row was written under: the
+// sequence of the EGS v2 trust model and the SHA-256 of its sequenced trust
+// bytes. The store refuses a later commission or advance under trust the
+// floor does not allow. The zero value is the floor of a row that migration 6
+// carried over; no write can store it.
+type OperationalTrustFloor struct {
+	Sequence int64
+	Digest   [32]byte
+}
+
+// Valid reports whether the floor can be written: a sequence from 1 to
+// MaxOperationalTrustSequence and a nonzero digest.
+func (f OperationalTrustFloor) Valid() bool {
+	return f.Sequence >= 1 && f.Sequence <= MaxOperationalTrustSequence && f.Digest != [32]byte{}
+}
+
+// covers reports whether trust under floor f may replace trust under the
+// stored floor: a higher sequence, or the same sequence with the same digest,
+// which is the same trust. Equal trust can come with other admission content,
+// a changed verifier or policy entry, so an advance may keep the floor.
+func (f OperationalTrustFloor) covers(stored OperationalTrustFloor) bool {
+	return f.Sequence > stored.Sequence || (f.Sequence == stored.Sequence && f.Digest == stored.Digest)
+}
+
 const (
 	operationalAdmissionEnabled   int64 = 1
 	operationalAdmissionWithdrawn int64 = 2
 )
 
-var errOperationalAdmissionRefused = errors.New("operational handoff: admission refused")
+var (
+	errOperationalAdmissionRefused    = errors.New("operational handoff: admission refused")
+	errOperationalAdmissionBelowFloor = errors.New("operational handoff: admission trust is older than the stored floor")
+)
 
 type operationalAdmissionRow struct {
 	present   bool
 	token     OperationalAdmissionToken
+	floor     OperationalTrustFloor
 	state     int64
 	updatedAt int64
 }
@@ -59,14 +91,15 @@ func (r operationalAdmissionRow) enabled() OperationalAdmissionToken {
 	return r.token
 }
 
-const sqliteSelectOperationalAdmissionSQL = `SELECT installation, epoch, generation, admission_digest, state, updated_at_unix_ns
+const sqliteSelectOperationalAdmissionSQL = `SELECT installation, epoch, generation, admission_digest, state, updated_at_unix_ns,
+trust_sequence, trust_digest
 FROM reliable_submit_operational_admission WHERE singleton=1`
 
 func selectOperationalAdmission(ctx context.Context, conn *sql.Conn) (operationalAdmissionRow, error) {
-	var installation, digest []byte
-	var epoch, generation, state, updated int64
+	var installation, digest, trustDigest []byte
+	var epoch, generation, state, updated, sequence int64
 	err := conn.QueryRowContext(ctx, sqliteSelectOperationalAdmissionSQL).Scan(
-		&installation, &epoch, &generation, &digest, &state, &updated)
+		&installation, &epoch, &generation, &digest, &state, &updated, &sequence, &trustDigest)
 	if errors.Is(err, sql.ErrNoRows) {
 		return operationalAdmissionRow{}, nil
 	}
@@ -74,14 +107,19 @@ func selectOperationalAdmission(ctx context.Context, conn *sql.Conn) (operationa
 		return operationalAdmissionRow{}, mapSQLiteError(err)
 	}
 	if len(installation) != 32 || len(digest) != 32 || epoch <= 0 || generation <= 0 || updated <= 0 ||
-		(state != operationalAdmissionEnabled && state != operationalAdmissionWithdrawn) {
+		(state != operationalAdmissionEnabled && state != operationalAdmissionWithdrawn) ||
+		len(trustDigest) != 32 || sequence < 0 || sequence > MaxOperationalTrustSequence {
 		return operationalAdmissionRow{}, errClaimStoreCorrupt
 	}
 	row := operationalAdmissionRow{present: true, state: state, updatedAt: updated}
 	copy(row.token.installation[:], installation)
 	copy(row.token.digest[:], digest)
 	row.token.epoch, row.token.generation = uint64(epoch), uint64(generation)
-	if !row.token.Valid() {
+	row.floor.Sequence = sequence
+	copy(row.floor.Digest[:], trustDigest)
+	// Only a row that migration 6 carried over has no floor, and it is
+	// withdrawn until an advance writes one.
+	if !row.token.Valid() || (!row.floor.Valid() && (row.floor != OperationalTrustFloor{} || state != operationalAdmissionWithdrawn)) {
 		return operationalAdmissionRow{}, errClaimStoreCorrupt
 	}
 	return row, nil
@@ -205,28 +243,28 @@ func (c *OperationalCustody) operationalAdmissionWrite(ctx context.Context,
 
 // CommissionOperationalAdmission creates generation 1 on an empty domain, or
 // adopts the stored generation when the enabled row already carries the same
-// installation, epoch and digest. Anything else is refused. It has no
-// production caller.
+// installation, epoch, digest and trust floor. Anything else is refused. It
+// has no production caller.
 func (c *OperationalCustody) CommissionOperationalAdmission(ctx context.Context, installation [32]byte, epoch uint64,
-	digest [32]byte) (OperationalAdmissionToken, error) {
+	digest [32]byte, floor OperationalTrustFloor) (OperationalAdmissionToken, error) {
 	first := OperationalAdmissionToken{installation: installation, epoch: epoch, generation: 1, digest: digest}
-	if !first.storable() {
+	if !first.storable() || !floor.Valid() {
 		return OperationalAdmissionToken{}, errOperationalAdmissionRefused
 	}
 	row, err := c.operationalAdmissionWrite(ctx, func(conn *sql.Conn, row operationalAdmissionRow, now int64) (operationalAdmissionRow, bool, error) {
 		if row.present {
 			if row.state != operationalAdmissionEnabled || row.token.installation != installation ||
-				row.token.epoch != epoch || row.token.digest != digest {
+				row.token.epoch != epoch || row.token.digest != digest || row.floor != floor {
 				return operationalAdmissionRow{}, false, errOperationalAdmissionRefused
 			}
 			return row, false, nil
 		}
 		if _, err := conn.ExecContext(ctx, `INSERT INTO reliable_submit_operational_admission
-(singleton, installation, epoch, generation, admission_digest, state, updated_at_unix_ns)
-VALUES (1, ?, ?, 1, ?, 1, ?)`, installation[:], int64(epoch), digest[:], now); err != nil {
+(singleton, installation, epoch, generation, admission_digest, state, updated_at_unix_ns, trust_sequence, trust_digest)
+VALUES (1, ?, ?, 1, ?, 1, ?, ?, ?)`, installation[:], int64(epoch), digest[:], now, floor.Sequence, floor.Digest[:]); err != nil {
 			return operationalAdmissionRow{}, false, mapSQLiteError(err)
 		}
-		return operationalAdmissionRow{present: true, token: first, state: operationalAdmissionEnabled, updatedAt: now}, true, nil
+		return operationalAdmissionRow{present: true, token: first, floor: floor, state: operationalAdmissionEnabled, updatedAt: now}, true, nil
 	})
 	if err != nil {
 		return OperationalAdmissionToken{}, err
@@ -236,12 +274,14 @@ VALUES (1, ?, ?, 1, ?, 1, ?)`, installation[:], int64(epoch), digest[:], now); e
 
 // AdvanceOperationalAdmission replaces the domain's admission content. The
 // row must be at the expected generation with a different digest, enabled or
-// withdrawn; it becomes the next generation, enabled. A row already at the
-// next generation with this digest and enabled is success. Anything else is
-// refused. It has no production caller.
+// withdrawn, and the new trust floor must cover the stored one; the row
+// becomes the next generation, enabled, under the new floor. A row already at
+// the next generation with this digest and floor and enabled is success.
+// Trust older than the stored floor is refused with its own error, and
+// anything else is refused. It has no production caller.
 func (c *OperationalCustody) AdvanceOperationalAdmission(ctx context.Context, installation [32]byte, epoch uint64,
-	digest [32]byte, expectedGeneration uint64) (OperationalAdmissionToken, error) {
-	if expectedGeneration == 0 || expectedGeneration >= math.MaxInt64 {
+	digest [32]byte, floor OperationalTrustFloor, expectedGeneration uint64) (OperationalAdmissionToken, error) {
+	if expectedGeneration == 0 || expectedGeneration >= math.MaxInt64 || !floor.Valid() {
 		return OperationalAdmissionToken{}, errOperationalAdmissionRefused
 	}
 	next := OperationalAdmissionToken{installation: installation, epoch: epoch, generation: expectedGeneration + 1, digest: digest}
@@ -252,22 +292,25 @@ func (c *OperationalCustody) AdvanceOperationalAdmission(ctx context.Context, in
 		if !row.present || row.token.installation != installation || row.token.epoch != epoch {
 			return operationalAdmissionRow{}, false, errOperationalAdmissionRefused
 		}
-		if row.token == next && row.state == operationalAdmissionEnabled {
+		if row.token == next && row.floor == floor && row.state == operationalAdmissionEnabled {
 			return row, false, nil
 		}
 		if row.token.generation != expectedGeneration || row.token.digest == digest {
 			return operationalAdmissionRow{}, false, errOperationalAdmissionRefused
 		}
+		if !floor.covers(row.floor) {
+			return operationalAdmissionRow{}, false, errOperationalAdmissionBelowFloor
+		}
 		result, err := conn.ExecContext(ctx, `UPDATE reliable_submit_operational_admission
-SET generation=?, admission_digest=?, state=1, updated_at_unix_ns=?
-WHERE singleton=1 AND generation=?`, int64(next.generation), digest[:], now, int64(expectedGeneration))
+SET generation=?, admission_digest=?, state=1, updated_at_unix_ns=?, trust_sequence=?, trust_digest=?
+WHERE singleton=1 AND generation=?`, int64(next.generation), digest[:], now, floor.Sequence, floor.Digest[:], int64(expectedGeneration))
 		if err != nil {
 			return operationalAdmissionRow{}, false, mapSQLiteError(err)
 		}
 		if affected, err := result.RowsAffected(); err != nil || affected != 1 {
 			return operationalAdmissionRow{}, false, errClaimStoreUnavailable
 		}
-		return operationalAdmissionRow{present: true, token: next, state: operationalAdmissionEnabled, updatedAt: now}, true, nil
+		return operationalAdmissionRow{present: true, token: next, floor: floor, state: operationalAdmissionEnabled, updatedAt: now}, true, nil
 	})
 	if err != nil {
 		return OperationalAdmissionToken{}, err

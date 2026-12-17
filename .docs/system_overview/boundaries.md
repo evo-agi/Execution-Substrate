@@ -38,8 +38,9 @@ Those absences are current facts, not design commitments.
 - AGS depends on ARS as the publication sink. AGS publishes through ARS rather than owning artifact storage or discoverability itself.
 - EGS publishes signed signer/artifact trust policy; ES consumes that policy.
   Separate EGS-owned publication metadata remains outside the signed
-  runtime-trust payload. EGS does not sit in the runtime execution path after
-  ES has loaded and verified the trust model.
+  runtime-trust payload. ES asks EGS for the signed trust model when it
+  starts and again for each admission, so every admission depends on EGS; EGS
+  plays no part in a run after its admission.
 - CGS is a direct authorize-only boundary. It is active today, but it is not
   part of the current ES hot path.
 - ARS is the storage and discoverability authority, not the governance or execution authority. Other services must not rely on ARS to make trust or policy decisions for them.
@@ -480,7 +481,7 @@ a temporary compatibility edge; whole-root reclamation remains reopened.
 - Current runtime-config consumer and lookup orchestration during prepare and
   submit; the workload-zone Vault runtime-config semantics themselves live in
   `internal/contracts/runtimeconfig`
-- Startup-time trust model loading and verification
+- Trust model reading and verification at startup and for each admission
 - Nomad job submission and bounded runtime mount/environment assembly
 - Projection of lifecycle and logs from Nomad without synthesizing independent ES lifecycle state, including the bounded status `lifecycle_projection` read-coordination fact
 - Bounded retained-result storage for opaque tar.gz bundles captured from `/execution/run/result` in the current `static-script` slice
@@ -725,7 +726,10 @@ temporary compatibility edge continue.
   facts, or Control Plane review/approval/checkpoint/finalization semantics.
 - D1c keeps ES consuming EGS only for signed signer/artifact runtime trust.
   EGS publication metadata remains outside the signed payload and outside ES
-  hot-path admission facts.
+  hot-path admission facts. The v2 trust model's signed `sequence`, EGS's
+  `publication.update_revision`, only orders the trust answers ES accepts
+  (`.docs/system_overview/contracts.md`, section 8); it is not a fact of any
+  run.
 - D1c keeps any future EGS versioned runtime-trust wrapper design-only and
   requires explicit wrapper/payload/versioning before implementation.
 - D1c does not change the Workstream B AGS/ARS artifact
@@ -803,8 +807,8 @@ production caller and no public route.
   of that row, and the confirmation deadline.
 - Explicit non-ownership: ARS supplies artifact discovery, payload and signed
   evidence to the one ordinary fresh resolution. EGS supplies the signed
-  TrustModel, at startup and again when the private path confirms it before a
-  first effect; EGS does not decide a claim and is not told about one. A
+  TrustModel, at startup, for each admission, and again when the private path
+  confirms it before a first effect; EGS does not decide a claim and is not told about one. A
   separate owned full-evidence carrier inside ES transports the successful
   record to a new authenticated v2 operational original. It does not move admission authority into the shared evidence contract, ARS, EGS, Nomad, Control Plane or
   the durable store: the store records which admission content is current and
@@ -832,6 +836,7 @@ Publish a signed trust model that downstream execution logic can verify and enfo
 **Current ownership**
 
 - `GET /v1/trust-model`
+- `GET /v2/trust-model`, the v2 trust model: the same lists, the publication's sequence and the caller's nonce, signed together; its `v2` versions the trust-model resource and is not Workstream D's EGS v2 (`.docs/system_overview/contracts.md`, section 8)
 - Signed signer/artifact runtime-trust publication plus separate EGS-owned publication metadata
 - Current runtime-trust and publication-metadata shape in `egs/contract/trustmodel.go`
 - Signing the runtime-trust payload returned to consumers, with publication metadata remaining separate and outside the signed payload
@@ -850,7 +855,8 @@ Publish a signed trust model that downstream execution logic can verify and enfo
 
 **Current consumers / collaborators**
 
-- ES loads and verifies the trust model on startup, then uses it during artifact admission
+- ES reads and verifies the v2 trust model when it starts and for each admission, and each admission enforces the answer to its own request; ES keeps the newest sequence it accepted and refuses older trust while it runs
+- ES's private reliable-submit path reads the v2 trust model when it commissions or advances its admission, where it refuses trust below its stored floor, and at each confirmation, where it compares the answer with its installed view
 
 **Boundary pressure points**
 

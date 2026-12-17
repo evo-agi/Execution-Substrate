@@ -806,6 +806,40 @@ func TestConfigValidateRequiresExecutionWhenSubmitConfigured(t *testing.T) {
 	}
 }
 
+// When ES submits, the EGS timeout plus the Nomad timeout is at most
+// MaxEGSAndNomadTimeoutSeconds: the revocation runbook's two-minute wait
+// covers Submit's last trust read and the Nomad request after it
+// (es/admission recheckTrustBeforeRegister). A prepare-only ES sends Nomad
+// nothing, so its EGS timeout alone is not bounded by this rule.
+func TestEGSAndNomadTimeoutsTogetherAreAtMostTheRevocationWaitAllows(t *testing.T) {
+	if MaxEGSAndNomadTimeoutSeconds != 60 {
+		t.Fatalf("MaxEGSAndNomadTimeoutSeconds = %d; the revocation runbook's two-minute wait is sized for 60", MaxEGSAndNomadTimeoutSeconds)
+	}
+	const refusal = "dependencies.execution_governance.timeout_seconds plus nomad.timeout_seconds must be at most 60: the revocation runbook's two-minute wait relies on it"
+	for _, pair := range [][2]int{{5, 5}, {1, 59}, {30, 30}, {59, 1}} {
+		cfg := validSubmitTestConfig()
+		cfg.Dependencies.ExecutionGovernance.TimeoutSeconds, cfg.Nomad.TimeoutSeconds = pair[0], pair[1]
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("EGS timeout %d and Nomad timeout %d refused: %v", pair[0], pair[1], err)
+		}
+	}
+	for _, pair := range [][2]int{{30, 31}, {31, 30}, {1, 60}, {60, 1}, {5, 1 << 31}, {1 << 31, 5}} {
+		cfg := validSubmitTestConfig()
+		cfg.Dependencies.ExecutionGovernance.TimeoutSeconds, cfg.Nomad.TimeoutSeconds = pair[0], pair[1]
+		if err := cfg.Validate(); err == nil || err.Error() != refusal {
+			t.Fatalf("EGS timeout %d and Nomad timeout %d: got %v, want %q", pair[0], pair[1], err, refusal)
+		}
+	}
+	prepareOnly := validTestConfig()
+	if prepareOnly.SubmitConfigured() {
+		t.Fatal("control: the base test configuration must not submit")
+	}
+	prepareOnly.Dependencies.ExecutionGovernance.TimeoutSeconds = 120
+	if err := prepareOnly.Validate(); err != nil {
+		t.Fatalf("a prepare-only ES with a 120 s EGS timeout refused: %v", err)
+	}
+}
+
 func TestLoadRejectsTrailingDataAfterFirstDocument(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "es.json")
 	if err := os.WriteFile(configPath, []byte(validTestConfigJSON()+"\n{}"), 0o600); err != nil {
@@ -1204,7 +1238,7 @@ func TestNomadConfigRequiresHTTPSOnLoopbackWithAPinnedServerKey(t *testing.T) {
 		{"plain http", func(c *NomadConfig) { c.BaseURL = "http://127.0.0.1:4646" }, "nomad.base_url"},
 		{"host name", func(c *NomadConfig) { c.BaseURL = "https://localhost:4646" }, "nomad.base_url"},
 		{"server name as host", func(c *NomadConfig) { c.BaseURL = "https://server.global.nomad:4646" }, "nomad.base_url"},
-		{"non-loopback address", func(c *NomadConfig) { c.BaseURL = "https://192.168.1.10:4646" }, "nomad.base_url"},
+		{"non-loopback address", func(c *NomadConfig) { c.BaseURL = "https://192.0.2.10:4646" }, "nomad.base_url"},
 		{"unspecified address", func(c *NomadConfig) { c.BaseURL = "https://0.0.0.0:4646" }, "nomad.base_url"},
 		{"no port", func(c *NomadConfig) { c.BaseURL = "https://127.0.0.1" }, "nomad.base_url"},
 		{"port zero", func(c *NomadConfig) { c.BaseURL = "https://127.0.0.1:0" }, "nomad.base_url"},

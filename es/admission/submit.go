@@ -114,6 +114,11 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (SubmitResult,
 			Message: "stage artifact payload failed",
 		}
 	}
+	// The last step before the register: a revocation EGS started serving
+	// since the admission's first trust read stops the run here.
+	if trustErr := s.recheckTrustBeforeRegister(ctx, resolved.trustSubjects); trustErr != nil {
+		return SubmitResult{}, trustErr
+	}
 
 	_, submitErr := s.nomadClient.submitJob(ctx, jobSpec)
 	if submitErr != nil {
@@ -230,18 +235,35 @@ func buildNomadJobSpec(projection resolvedNomadJobProjection) map[string]any {
 								"CPU":      projection.resources.cpu,
 								"MemoryMB": projection.resources.memoryMB,
 							},
-							"Meta": map[string]any{
-								"run_id":                 projection.runID,
-								"artifact_digest":        projection.artifactDigest,
-								"derivation_spec_digest": projection.derivationDigest,
-								"output_id":              projection.outputID,
-							},
+							"Meta": nomadTaskMeta(projection),
 						},
 					},
 				},
 			},
 		},
 	}
+}
+
+// nomadTaskMetaMountArtifactDigestsKey names the task meta key that holds a
+// run's mount artifact digests (mountArtifactDigestsMeta). Only a run with
+// mounts has it.
+const nomadTaskMetaMountArtifactDigestsKey = "mount_artifact_digests"
+
+// nomadTaskMeta is the task meta of a run's job: the run ID and the main
+// artifact digest, which the revocation runbook's step 5 lists, the
+// derivation spec digest and the output ID, and, for a run with mounts, the
+// mounts' artifact digests.
+func nomadTaskMeta(projection resolvedNomadJobProjection) map[string]any {
+	meta := map[string]any{
+		"run_id":                 projection.runID,
+		"artifact_digest":        projection.artifactDigest,
+		"derivation_spec_digest": projection.derivationDigest,
+		"output_id":              projection.outputID,
+	}
+	if projection.mountArtifactDigests != "" {
+		meta[nomadTaskMetaMountArtifactDigestsKey] = projection.mountArtifactDigests
+	}
+	return meta
 }
 
 func newNomadClient(cfg esconfig.NomadConfig) (*nomadClient, error) {

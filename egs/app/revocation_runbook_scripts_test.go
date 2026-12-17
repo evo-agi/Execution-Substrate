@@ -271,6 +271,22 @@ func revokedListsOf(t *testing.T, path string) [2]any {
 	return [2]any{field("signer_policy", "revoked_signers"), field("artifact_policy", "revoked_artifacts")}
 }
 
+// updateRevisionOf is publication.update_revision in the file as JSON decodes
+// it, or nil when the file, its publication or the field cannot be read.
+func updateRevisionOf(path string) any {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var doc struct {
+		Publication map[string]any `json:"publication"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil
+	}
+	return doc.Publication["update_revision"]
+}
+
 func allowedSignersOf(t *testing.T, path string) any {
 	t.Helper()
 	raw, err := os.ReadFile(path)
@@ -340,6 +356,7 @@ func runbookRevoked(signers, artifacts any) *[2]any { return &[2]any{signers, ar
 func (r *revocationRunbookRig) step2(t *testing.T, path string, run step2Run) string {
 	t.Helper()
 	before := stateOf(t, path)
+	revisionBefore := updateRevisionOf(path)
 	output, code := r.run(t, r.programs.step2, path, run.action, run.kind, run.value)
 	if code != run.wantExit || !strings.Contains(output, run.wantOutput) {
 		t.Fatalf("step 2 %s %s %q: exit %d, output\n%s\nwant exit %d and output containing %q", run.action, run.kind, run.value, code, output, run.wantExit, run.wantOutput)
@@ -372,6 +389,17 @@ func (r *revocationRunbookRig) step2(t *testing.T, path string, run step2Run) st
 	}
 	if run.unchanged && string(after.content) != string(before.content) {
 		t.Fatalf("step 2 changed the file; want it unchanged")
+	}
+	// "Step 2 also raises publication.update_revision by one": every run that
+	// changes the file raises it by one and says so; a run that leaves the
+	// file unchanged leaves it as it is.
+	if string(after.content) != string(before.content) {
+		was, ok := revisionBefore.(float64)
+		raised := fmt.Sprintf("publication.update_revision raised from %d to %d", int64(was), int64(was)+1)
+		if got := updateRevisionOf(path); !ok || got != was+1 || !strings.Contains(output, raised+"\n") {
+			t.Fatalf("step 2 %s %s %q changed the file with publication.update_revision %v -> %v, want it raised by one and %q in the output:\n%s",
+				run.action, run.kind, run.value, revisionBefore, got, raised, output)
+		}
 	}
 	if run.wantLists != nil {
 		if got := revokedListsOf(t, path); !reflect.DeepEqual(got, *run.wantLists) {
@@ -658,10 +686,51 @@ func TestRevocationRunbookStep2KeepsItsPromises(t *testing.T) {
 			t.Fatalf("decode config: %v", err)
 		}
 		docAfter["runtime_trust"].(map[string]any)["artifact_policy"].(map[string]any)["revoked_artifacts"] = []any{runbookDigestB}
+		// step2 checks that the run raised publication.update_revision by one.
+		docAfter["publication"].(map[string]any)["update_revision"] = docBefore["publication"].(map[string]any)["update_revision"]
 		if !reflect.DeepEqual(docBefore, docAfter) {
 			t.Fatalf("step 2 changed a field other than the list:\nbefore %v\nafter  %v", docBefore, docAfter)
 		}
 		rig.step2(t, path, step2Run{action: "add", kind: "signer", value: "k1", wantOutput: "added", wantLists: runbookRevoked([]any{"k2", "k1"}, []any{runbookDigestB, runbookDigestA})})
+	})
+
+	t.Run("a publication.update_revision that cannot be raised refuses before anything changes", func(t *testing.T) {
+		t.Parallel()
+		for name, revision := range map[string]any{
+			"missing": nil, "zero": 0, "negative": -1, "a string": "7", "a fraction": 1.5, "true": true,
+			"EGS's largest value": int64(1)<<53 - 1,
+		} {
+			doc := rig.doc(runbookLists([]any{}, []any{}))
+			publication := map[string]any{}
+			for key, value := range doc["publication"].(map[string]any) {
+				publication[key] = value
+			}
+			if revision == nil {
+				delete(publication, "update_revision")
+			} else {
+				publication["update_revision"] = revision
+			}
+			doc["publication"] = publication
+			path := rig.write(t, doc)
+			before := stateOf(t, path)
+			output, code := rig.run(t, rig.programs.step2, path, "add", "artifact", runbookDigestA)
+			if code != 1 || !strings.Contains(output, "publication.update_revision is not a whole number from 1 to 9007199254740990, so it cannot be raised; repair the file with the tool that wrote it; nothing changed") {
+				t.Fatalf("%s: step 2 exit %d, output\n%s", name, code, output)
+			}
+			if after := stateOf(t, path); string(after.content) != string(before.content) {
+				t.Fatalf("%s: step 2 changed the file", name)
+			}
+		}
+		// Control: the largest value it can raise.
+		doc := rig.doc(runbookLists([]any{}, []any{}))
+		publication := map[string]any{}
+		for key, value := range doc["publication"].(map[string]any) {
+			publication[key] = value
+		}
+		publication["update_revision"] = int64(1)<<53 - 2
+		doc["publication"] = publication
+		rig.step2(t, rig.write(t, doc), step2Run{action: "add", kind: "artifact", value: runbookDigestA, wantOutput: "added; the file keeps its owner and mode",
+			wantLists: runbookRevoked([]any{}, []any{runbookDigestA})})
 	})
 
 	t.Run("a symbolic link is refused", func(t *testing.T) {

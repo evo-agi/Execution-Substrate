@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	egscontract "execution-substrate/egs/contract"
 	"execution-substrate/es/admission/internal/admissionstate"
 	"execution-substrate/es/admission/internal/reliablesubmit"
 	"execution-substrate/internal/contracts/evidence"
@@ -152,36 +153,39 @@ func operationalPolicySet(policies []admissionstate.Policy) (admissionPolicySet,
 	return out, true
 }
 
-// operationalAdmissionContent copies what this Service would enforce and
-// names it. The caller holds Service.mu.
-func (s *Service) operationalAdmissionContent() (content admissionstate.Content, digest [32]byte, ok bool) {
+// operationalAdmissionContent copies what this Service would enforce: the
+// newest trust lists it accepted, the verifier and the policies. The copy
+// carries no sequence yet; sequencedOperationalAdmission adds it. The caller
+// holds Service.mu.
+func (s *Service) operationalAdmissionContent() (admissionstate.Content, bool) {
 	if !s.trustModelVerified || s.trustModelOwner != s || s.trustModel == nil || s.provenanceVerifier == nil ||
 		s.trustModel.Validate() != nil {
-		return admissionstate.Content{}, [32]byte{}, false
+		return admissionstate.Content{}, false
 	}
 	trustBytes, err := json.Marshal(s.trustModel)
 	if err != nil || int64(len(trustBytes)) > maxDependencyJSONResponseBytes {
-		return admissionstate.Content{}, [32]byte{}, false
+		return admissionstate.Content{}, false
 	}
 	configured := s.provenanceVerifier
 	if configured.algorithm != "ed25519" || strings.TrimSpace(configured.keyID) == "" ||
 		len(configured.publicKey) != ed25519.PublicKeySize {
-		return admissionstate.Content{}, [32]byte{}, false
+		return admissionstate.Content{}, false
 	}
 	if cfg := s.cfg.AdmissionPolicy; cfg != nil && cfg.Validate() != nil {
-		return admissionstate.Content{}, [32]byte{}, false
+		return admissionstate.Content{}, false
 	}
 	expected, typeOK := admissionPolicyEvaluatorFromConfig(s.cfg.AdmissionPolicy).(admissionPolicySet)
 	if !typeOK {
-		return admissionstate.Content{}, [32]byte{}, false
+		return admissionstate.Content{}, false
 	}
 	var selected admissionPolicySet
+	var ok bool
 	if s.admissionPolicyEvaluator == nil {
 		selected, ok = copyOperationalPolicySet(expected)
 	} else {
 		actual, isSet := s.admissionPolicyEvaluator.(admissionPolicySet)
 		if !isSet {
-			return admissionstate.Content{}, [32]byte{}, false
+			return admissionstate.Content{}, false
 		}
 		selected, ok = copyOperationalPolicySet(actual)
 		if ok && !operationalPolicyEquals(selected, expected) {
@@ -189,17 +193,17 @@ func (s *Service) operationalAdmissionContent() (content admissionstate.Content,
 		}
 	}
 	if !ok {
-		return admissionstate.Content{}, [32]byte{}, false
+		return admissionstate.Content{}, false
 	}
 	policies, ok := operationalPolicyContent(selected)
 	if !ok {
-		return admissionstate.Content{}, [32]byte{}, false
+		return admissionstate.Content{}, false
 	}
 	// The view enforces the normalized lists, and the digest is taken over
 	// exactly these values. Normalized returns newly allocated lists, and the
 	// state copies the content again when it installs it, so the view shares
 	// no backing array with the Service's own trust model.
-	content = admissionstate.Content{
+	return admissionstate.Content{
 		Trust: s.trustModel.Normalized(),
 		Verifier: admissionstate.Verifier{
 			Algorithm: configured.algorithm,
@@ -207,24 +211,45 @@ func (s *Service) operationalAdmissionContent() (content admissionstate.Content,
 			PublicKey: append([]byte(nil), configured.publicKey...),
 		},
 		Policies: policies,
-	}
-	digest, ok = admissionstate.Digest(content)
-	if !ok {
-		return admissionstate.Content{}, [32]byte{}, false
-	}
-	return content, digest, true
+	}, true
 }
 
-// installOperationalAdmission is the one place a view is created. The store
-// write runs without Service.mu, and the view is installed only after that
+// sequencedOperationalAdmission names the content under the sequence of a
+// verified v2 trust model whose lists are the content's own, so one process
+// enforces one trust on the ordinary and the private path. It returns the
+// content with that sequence, its admission digest and its trust floor.
+func sequencedOperationalAdmission(content admissionstate.Content, served egscontract.RuntimeTrustPolicy,
+	sequence int64) (admissionstate.Content, [32]byte, reliablesubmit.OperationalTrustFloor, bool) {
+	held, heldErr := content.Trust.CanonicalBytes()
+	fetched, fetchedErr := served.CanonicalBytes()
+	if heldErr != nil || fetchedErr != nil || !bytes.Equal(held, fetched) {
+		return admissionstate.Content{}, [32]byte{}, reliablesubmit.OperationalTrustFloor{}, false
+	}
+	content.Sequence = sequence
+	digest, ok := admissionstate.Digest(content)
+	if !ok {
+		return admissionstate.Content{}, [32]byte{}, reliablesubmit.OperationalTrustFloor{}, false
+	}
+	floor, ok := admissionstate.FloorOf(content)
+	if !ok {
+		return admissionstate.Content{}, [32]byte{}, reliablesubmit.OperationalTrustFloor{}, false
+	}
+	return content, digest, floor, true
+}
+
+// installOperationalAdmission is the one place a view is created. It copies
+// the Service's content under Service.mu, then fetches a v2 trust model from
+// EGS holding no lock, and takes its sequence only when its lists equal the
+// copied ones. The store write runs without Service.mu and stores the digest
+// with the content's trust floor; the view is installed only after that
 // transaction has ended, with the token the store returned for exactly the
 // content this Service copied. The state refuses a token that does not name
 // this realm and this content, and a second view. Service.mu is held across
-// the install, before the state's own lock, so a trust load cannot run
-// between the comparison of the trust model and the install. It must not be
-// called inside a writer turn.
+// the install, before the state's own lock, and the install is refused when
+// a trust load or an admission that accepted newer trust replaced the copied
+// trust model in the meantime. It must not be called inside a writer turn.
 func (s *Service) installOperationalAdmission(ctx context.Context, d *operationalDomain,
-	write func(digest [32]byte) (reliablesubmit.OperationalAdmissionToken, error)) error {
+	write func(digest [32]byte, floor reliablesubmit.OperationalTrustFloor) (reliablesubmit.OperationalAdmissionToken, error)) error {
 	if s == nil || d == nil || d.self != d || d.custody == nil || write == nil ||
 		d.realm.installation == [32]byte{} || d.realm.epoch == 0 || ctx.Err() != nil {
 		return errOperationalAdmissionCommission
@@ -232,19 +257,28 @@ func (s *Service) installOperationalAdmission(ctx context.Context, d *operationa
 	s.mu.RLock()
 	sampled := s.trustModel
 	installable := s.operational.Installable(s)
-	content, digest, ok := s.operationalAdmissionContent()
+	content, ok := s.operationalAdmissionContent()
 	s.mu.RUnlock()
 	if !installable || !ok {
 		return errOperationalAdmissionCommission
 	}
-	token, err := write(digest)
+	served, sequence, err := s.fetchVerifiedNoncedTrustModel(ctx)
+	if err != nil {
+		return errOperationalAdmissionCommission
+	}
+	content, digest, floor, ok := sequencedOperationalAdmission(content, served, sequence)
+	if !ok {
+		return errOperationalAdmissionCommission
+	}
+	token, err := write(digest, floor)
 	if err != nil || !token.Names(d.realm.installation, d.realm.epoch, digest) {
 		return errOperationalAdmissionCommission
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// A trust load that raced the store write leaves the row in place and this
-	// Service without a view: it stays closed.
+	// A trust load or an admission that accepted newer trust while the store
+	// wrote leaves the row in place and this Service without a view: it stays
+	// closed.
 	if s.trustModel != sampled || s.trustModelOwner != s || !s.trustModelVerified {
 		return errOperationalAdmissionCommission
 	}
@@ -268,18 +302,19 @@ func (s *Service) installOperationalAdmission(ctx context.Context, d *operationa
 // creates generation 1 on an empty domain, or joins the stored generation
 // when the domain already holds exactly this Service's content.
 func (s *Service) commissionOperationalAdmission(ctx context.Context, d *operationalDomain) error {
-	return s.installOperationalAdmission(ctx, d, func(digest [32]byte) (reliablesubmit.OperationalAdmissionToken, error) {
-		return d.custody.CommissionOperationalAdmission(ctx, d.realm.installation, d.realm.epoch, digest)
+	return s.installOperationalAdmission(ctx, d, func(digest [32]byte, floor reliablesubmit.OperationalTrustFloor) (reliablesubmit.OperationalAdmissionToken, error) {
+		return d.custody.CommissionOperationalAdmission(ctx, d.realm.installation, d.realm.epoch, digest, floor)
 	})
 }
 
 // advanceOperationalAdmission is private and has no production caller. A
 // fresh Service whose content differs from the stored row replaces it at the
 // next generation; every process holding the old token is fenced at its next
-// first-effect write. A Service that already holds a view cannot advance.
+// first-effect write. The store refuses content whose trust is older than
+// the row's floor. A Service that already holds a view cannot advance.
 func (s *Service) advanceOperationalAdmission(ctx context.Context, d *operationalDomain, expectedGeneration uint64) error {
-	return s.installOperationalAdmission(ctx, d, func(digest [32]byte) (reliablesubmit.OperationalAdmissionToken, error) {
-		return d.custody.AdvanceOperationalAdmission(ctx, d.realm.installation, d.realm.epoch, digest, expectedGeneration)
+	return s.installOperationalAdmission(ctx, d, func(digest [32]byte, floor reliablesubmit.OperationalTrustFloor) (reliablesubmit.OperationalAdmissionToken, error) {
+		return d.custody.AdvanceOperationalAdmission(ctx, d.realm.installation, d.realm.epoch, digest, floor, expectedGeneration)
 	})
 }
 
@@ -299,11 +334,13 @@ func (s *Service) withdrawOperationalEffects(ctx context.Context, d *operational
 	return d.custody.WithdrawOperationalAdmission(ctx, token) == nil
 }
 
-// confirmOperationalAdmission asks EGS for the signed trust model and
-// compares it, through the admission digest, with the content this process
-// holds. Equal content records the time sampled before the request was sent.
-// Different content latches supersession for the life of the process. A
-// failed request changes nothing, so the deadline keeps running. It performs
+// confirmOperationalAdmission asks EGS for a v2 trust model with a new nonce
+// and compares its trust and sequence, through the admission digest, with
+// the content this process holds. Equal content records the time sampled
+// before the request was sent. Different content, the same lists under
+// another sequence included, latches supersession for the life of the
+// process. A failed request, a replayed answer among them, changes nothing,
+// so the deadline keeps running. It performs
 // network I/O and is called outside every writer turn, Service.mu, the lock
 // of the admission state and the owner mutex. At the two pre-checks the
 // caller holds the custody read lock of the borrow across it.
@@ -317,11 +354,11 @@ func (s *Service) confirmOperationalAdmission(ctx context.Context) {
 		return
 	}
 	started := time.Now()
-	trust, err := s.fetchVerifiedTrustModel(ctx)
+	trust, sequence, err := s.fetchVerifiedNoncedTrustModel(ctx)
 	if err != nil {
 		return
 	}
-	s.operational.Confirm(s, view, trust, started)
+	s.operational.Confirm(s, view, trust, sequence, started)
 }
 
 // currentOperationalAdmission returns the view only while it may be used: it

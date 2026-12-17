@@ -7,12 +7,16 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -220,9 +224,11 @@ func writeUnusedNomadCACertFile(dir string) string {
 // 100. When each harness read built its own transport, every poll left one
 // idle connection open, and a wait for an allocation that took longer than
 // about 23 seconds stopped seeing Nomad and timed out on a finished
-// allocation (CI, 2026-12-09). Here a stand-in Nomad counts connections: ten
-// allocation polls and three leader waits use at most two, and each
-// nomadRawRequest closes its own.
+// allocation (CI, 2026-12-09). Here a stand-in Nomad tracks each connection:
+// ten allocation polls and three leader waits open at most two and leave at
+// most one open, and each nomadRawRequest closes the one it opened.
+// TestNomadHarnessBuildsNoOtherConnectionPool keeps a later harness read on
+// the shared pool too.
 func TestNomadHarnessReadsShareConnections(t *testing.T) {
 	material, err := issueNomadTLSMaterial(t.TempDir())
 	if err != nil {
@@ -232,7 +238,32 @@ func TestNomadHarnessReadsShareConnections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var opened, closed, fetches atomic.Int64
+	var fetches atomic.Int64
+	// connections holds every connection the stand-in accepted, in order,
+	// and whether it has closed; rawPhase marks those nomadRawRequest opens.
+	type connection struct{ raw, closed bool }
+	var mu sync.Mutex
+	var connections []*connection
+	byConn := map[net.Conn]*connection{}
+	rawPhase := false
+	count := func(raw bool) (opened, open int) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range connections {
+			if c.raw == raw {
+				opened++
+				if !c.closed {
+					open++
+				}
+			}
+		}
+		return opened, open
+	}
+	waitUntil := func(done func() bool) {
+		for deadline := time.Now().Add(5 * time.Second); !done() && time.Now().Before(deadline); {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
 		case "/v1/job/job-1/allocations":
@@ -250,12 +281,18 @@ func TestNomadHarnessReadsShareConnections(t *testing.T) {
 		}
 	}))
 	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}}
-	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+	server.Config.ConnState = func(conn net.Conn, state http.ConnState) {
+		mu.Lock()
+		defer mu.Unlock()
 		switch state {
 		case http.StateNew:
-			opened.Add(1)
+			c := &connection{raw: rawPhase}
+			connections = append(connections, c)
+			byConn[conn] = c
 		case http.StateClosed, http.StateHijacked:
-			closed.Add(1)
+			if c := byConn[conn]; c != nil {
+				c.closed = true
+			}
 		}
 	}
 	server.StartTLS()
@@ -271,24 +308,205 @@ func TestNomadHarnessReadsShareConnections(t *testing.T) {
 			t.Fatalf("leader wait: %s", reason)
 		}
 	}
-	if got := opened.Load(); got > 2 {
-		t.Fatalf("10 allocation reads and 3 leader waits opened %d connections, want at most 2", got)
+	// A connection Go chose not to reuse may still be closing: wait for it.
+	// A second pool's idle connection never closes, so the wait ends at its
+	// deadline and the check below fails.
+	waitUntil(func() bool { _, open := count(false); return open <= 1 })
+	if opened, open := count(false); opened > 2 || open > 1 {
+		t.Fatalf("10 allocation reads and 3 leader waits opened %d connections and left %d open, want at most 2 and at most 1", opened, open)
 	}
 
 	if err := registerTestNomadCA(material.caFile); err != nil {
 		t.Fatal(err)
 	}
-	harnessOpened := opened.Load()
+	mu.Lock()
+	rawPhase = true
+	mu.Unlock()
 	for range 3 {
 		if status, body := nomadRawRequest(t, http.MethodGet, server.URL+"/v1/status/leader", "", nil); status != http.StatusOK {
 			t.Fatalf("raw request: %d %s", status, body)
 		}
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for closed.Load() < opened.Load()-harnessOpened && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	waitUntil(func() bool { _, open := count(true); return open == 0 })
+	if opened, open := count(true); opened != 3 || open != 0 {
+		t.Fatalf("3 raw requests opened %d connections and left %d of them open, want 3 and 0", opened, open)
 	}
-	if raw, gone := opened.Load()-harnessOpened, closed.Load(); raw != 3 || gone != raw {
-		t.Fatalf("3 raw requests opened %d connections and closed %d, want 3 and 3", raw, gone)
+}
+
+// TestNomadHarnessBuildsNoOtherConnectionPool keeps every connection pool to
+// a test Nomad the one TestNomadHarnessReadsShareConnections measures. It
+// reads the syntax of the es/app test files, function bodies and
+// package-level declarations alike, and refuses exactly these spellings:
+//
+//  1. A selector named transport (nomadTLSMaterial's method called, as a
+//     method value or as a method expression, and nomadHarness's pool
+//     field) outside nomadHarness's sharedTransport, which builds the
+//     harness's one pool, and the free function
+//     newMountedSourceRegistrationProxy, which builds one long-lived pool
+//     per proxy.
+//  2. A selector named clientTLSConfig outside nomadTLSMaterial's transport,
+//     unless it is called with exactly three arguments, as the TLS
+//     fixture's clientTLSConfig always is. So the material's method called
+//     with no arguments, as a method value, or as a method expression
+//     (nomadTLSMaterial.clientTLSConfig(m), (*nomadTLSMaterial).
+//     clientTLSConfig(&m), or through an interface type) is refused.
+//  3. In a nomadHarness method's body, a selector Transport on any name the
+//     file imports net/http as, in parentheses or not: a composite literal,
+//     new, a var, a conversion.
+//  4. A package-level type declared as http.Transport, or as nomadHarness or
+//     *nomadHarness, alias or defined type, in parentheses or not.
+//  5. net/http imported as . or _.
+//
+// A method is named by its receiver's base type and its name: the receiver
+// T or *T, in parentheses or not, with or without type arguments (T[P],
+// T[P, Q]). A method whose receiver it cannot name is never the free
+// function. A free function is named by its name alone.
+//
+// It refuses nothing beyond these five spellings. It does not follow types or
+// values, so any other way to make a second pool passes it; for example: a pool
+// built outside a nomadHarness method, with any TLS config (the material's CA
+// file, another pool's TLS config, or one that skips verification); a pool
+// cloned or copied from another one; a pool made by reflection or by a generic
+// helper's new(T); a type that holds an http.Transport, embedded or as a field;
+// a pool maker that sharedTransport or newMountedSourceRegistrationProxy hands
+// out (the guard trusts those two bodies); a second nomadHarness for the same
+// Nomad (its sharedTransport builds another pool); or
+// newMountedSourceRegistrationProxy called once per request.
+func TestNomadHarnessBuildsNoOtherConnectionPool(t *testing.T) {
+	dir := filepath.Join(repoRootFromTestFile(t), "es", "app")
+	files, err := filepath.Glob(filepath.Join(dir, "*_test.go"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("list es/app test files: %v (%d files)", err, len(files))
+	}
+	// function names a function by its receiver's type ("" for a free
+	// function) and its name. A package-level declaration that is not a
+	// function is function{}, which no row allows.
+	type function struct{ receiver, name string }
+	allowed := map[string][]function{
+		"transport":       {{"nomadHarness", "sharedTransport"}, {"", "newMountedSourceRegistrationProxy"}},
+		"clientTLSConfig": {{"nomadTLSMaterial", "transport"}},
+	}
+	var found []string
+	fset := token.NewFileSet()
+	for _, path := range files {
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// httpNames holds every name this file imports net/http as (a file
+		// may import it more than once).
+		httpNames := map[string]bool{}
+		for _, spec := range file.Imports {
+			if spec.Path.Value != `"net/http"` {
+				continue
+			}
+			httpName := "http"
+			if spec.Name != nil {
+				httpName = spec.Name.Name
+			}
+			httpNames[httpName] = true
+			if httpName == "." || httpName == "_" {
+				found = append(found, fset.PositionFor(spec.Pos(), false).String()+": net/http imported as "+httpName)
+			}
+		}
+		// isHTTPTransport reports whether expr is net/http's Transport type
+		// under one of the names this file gives net/http.
+		isHTTPTransport := func(expr ast.Expr) bool {
+			selector, ok := ast.Unparen(expr).(*ast.SelectorExpr)
+			if !ok || selector.Sel.Name != "Transport" {
+				return false
+			}
+			pkg, ok := selector.X.(*ast.Ident)
+			return ok && httpNames[pkg.Name]
+		}
+		// baseTypeName is the name of the type expr denotes, through
+		// parentheses, one pointer and type arguments ("" if it is not a
+		// plain name).
+		baseTypeName := func(expr ast.Expr) string {
+			expr = ast.Unparen(expr)
+			if star, ok := expr.(*ast.StarExpr); ok {
+				expr = ast.Unparen(star.X)
+			}
+			switch generic := expr.(type) {
+			case *ast.IndexExpr:
+				expr = ast.Unparen(generic.X)
+			case *ast.IndexListExpr:
+				expr = ast.Unparen(generic.X)
+			}
+			if ident, ok := expr.(*ast.Ident); ok {
+				return ident.Name
+			}
+			return ""
+		}
+		for _, decl := range file.Decls {
+			// A function's body, or a whole package-level declaration (a
+			// var's initializer can hold a function literal).
+			var body ast.Node = decl
+			where, label := function{}, "a package-level declaration"
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				if fn.Body == nil {
+					continue
+				}
+				body, where.name, label = fn.Body, fn.Name.Name, fn.Name.Name
+				if fn.Recv != nil && len(fn.Recv.List) == 1 {
+					// A method is never the free function, even when its
+					// receiver cannot be named.
+					where.receiver = "(unnamed receiver)"
+					if name := baseTypeName(fn.Recv.List[0].Type); name != "" {
+						where.receiver = name
+						label = name + "." + fn.Name.Name
+					}
+				}
+			}
+			if general, ok := decl.(*ast.GenDecl); ok && general.Tok == token.TYPE {
+				for _, spec := range general.Specs {
+					typeSpec, ok := spec.(*ast.TypeSpec)
+					if !ok {
+						continue
+					}
+					if isHTTPTransport(typeSpec.Type) {
+						found = append(found, fmt.Sprintf("%s: type %s is http.Transport under another name", fset.PositionFor(typeSpec.Pos(), false), typeSpec.Name.Name))
+					}
+					// A method declared on such a name is a nomadHarness
+					// method that the rows above would not see as one.
+					if baseTypeName(typeSpec.Type) == "nomadHarness" {
+						found = append(found, fmt.Sprintf("%s: type %s is nomadHarness under another name", fset.PositionFor(typeSpec.Pos(), false), typeSpec.Name.Name))
+					}
+				}
+			}
+			harnessMethod := where.receiver == "nomadHarness"
+			// The TLS fixture's clientTLSConfig is called with its three
+			// arguments. Any other call is the material's: a method
+			// expression passes the receiver as its one argument.
+			calledAsFixture := map[*ast.SelectorExpr]bool{}
+			ast.Inspect(body, func(node ast.Node) bool {
+				if call, ok := node.(*ast.CallExpr); ok && len(call.Args) == 3 {
+					if selector, ok := call.Fun.(*ast.SelectorExpr); ok {
+						calledAsFixture[selector] = true
+					}
+				}
+				return true
+			})
+			ast.Inspect(body, func(node ast.Node) bool {
+				selector, ok := node.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				name := selector.Sel.Name
+				if name == "clientTLSConfig" && calledAsFixture[selector] {
+					return true
+				}
+				if functions, ok := allowed[name]; ok && !slices.Contains(functions, where) {
+					found = append(found, fmt.Sprintf("%s: %s in %s", fset.PositionFor(selector.Pos(), false), name, label))
+				}
+				if harnessMethod && isHTTPTransport(selector) {
+					found = append(found, fmt.Sprintf("%s: http.Transport in nomadHarness method %s", fset.PositionFor(selector.Pos(), false), where.name))
+				}
+				return true
+			})
+		}
+	}
+	if len(found) > 0 {
+		t.Fatalf("a Nomad connection pool outside the harness's shared one (use sharedTransport):\n%s", strings.Join(found, "\n"))
 	}
 }

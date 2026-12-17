@@ -826,13 +826,13 @@ func TestESExecutionAdmissionModelFinalAuditRepairContract(t *testing.T) {
 	)
 }
 
-func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
+func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	goMod := mustRead(t, "go.mod")
-	assertContainsAll(t, "go.mod Go 1.26.5 baseline", goMod,
-		"\ngo 1.26.5\n",
-		"github.com/go-jose/go-jose/v4 v4.0.4",
-		"github.com/spiffe/go-spiffe/v2 v2.4.0",
-		"google.golang.org/grpc v1.67.1",
+	assertContainsAll(t, "go.mod Go 1.26.12 baseline", goMod,
+		"\ngo 1.26.12\n",
+		"github.com/go-jose/go-jose/v4 v4.1.6",
+		"github.com/spiffe/go-spiffe/v2 v2.7.0",
+		"google.golang.org/grpc v1.83.2",
 		"modernc.org/sqlite v1.54.0",
 		"modernc.org/libc v1.74.1",
 	)
@@ -849,7 +849,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	)
 
 	goSum := mustRead(t, "go.sum")
-	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(goSum))); got != "5c2e536bc93d89ce2a874a5203207b2bee6a859a90471c7abfbe4850fb00970e" {
+	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(goSum))); got != "0b62d094ecc31ea19d607f63b9cbadeba6e08f91112db7abb3b1b1e18253535c" {
 		t.Fatalf("go.sum SHA-256 changed: got %s", got)
 	}
 
@@ -866,21 +866,21 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	continuousIntegration := compactDocSection(t, baselineDoc, "## 10. Continuous Integration", "## 11. Explicit Non-Claims")
 	nonClaims := compactDocSection(t, baselineDoc, "## 11. Explicit Non-Claims", "")
 	assertContainsAll(t, "Go baseline current status", currentStatus,
-		"Go 1.26.5 is the current Execution Substrate minimum Go version",
+		"Go 1.26.12 is the current Execution Substrate minimum Go version",
 		"supported scripted build/proof toolchain",
 		"`modernc.org/sqlite v1.54.0`",
 		"`modernc.org/libc v1.74.1`",
 		"No PostgreSQL dependency",
 	)
 	assertContainsAll(t, "Go baseline module policy", modulePolicy,
-		"go 1.26.5",
+		"go 1.26.12",
 		"no explicit `toolchain` directive",
-		"baseline remains exact Go 1.26.5",
+		"baseline remains exact Go 1.26.12",
 		"Reliable-submit SQLite dependency changes are owned by the reliable-submit persistence tranche",
 	)
 	assertContainsAll(t, "Go baseline toolchain policy", toolchainPolicy,
 		"`GOTOOLCHAIN=local`",
-		"exactly `go1.26.5`",
+		"exactly `go1.26.12`",
 		"must not rely on hidden automatic toolchain download",
 		"older local Go toolchain fails closed",
 		"newer local Go toolchain is not silently treated as the exact supported proof/build toolchain",
@@ -893,10 +893,10 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"`CGO_ENABLED=0 GOOS=linux GOARCH=amd64`",
 	)
 	assertContainsAll(t, "Go baseline setup and Docker", setupDocker,
-		"exact official Go 1.26.5 archives",
+		"exact official Go 1.26.12 archives",
 		"SHA-256 verification",
 		"fails closed for unsupported Linux architectures",
-		"`golang:1.26.5-alpine3.24`",
+		"`golang:1.26.12-alpine3.24`",
 		"`ENV GOTOOLCHAIN=local`",
 		"must not be hand-edited",
 	)
@@ -926,7 +926,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"runtime-state migration",
 	)
 	assertContainsAll(t, "Go baseline continuous integration", continuousIntegration,
-		"`.github/workflows/go.yml` runs on every pull request and on every push to `trunk_dev`",
+		"`.github/workflows/go.yml` runs on every pull request, on every commit that a merge queue of `trunk_dev` tests, and on every push to `trunk_dev`",
 		"GitHub-hosted `ubuntu-24.04` runner",
 		"`GOTOOLCHAIN=local` and `GOFLAGS=-mod=readonly`",
 		"restores no build or module cache",
@@ -935,6 +935,8 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"It type-checks the files that build only on macOS and runs no test",
 		"Another step fails when `gofmt -l .` names a file or exits with an error, so every Go file of the repository, whatever its build constraints, has to be as `gofmt` of that Go version writes it",
 		"Before the tests, the workflow installs Nomad 2.1.1, Vault 2.2.2 and SPIRE 1.14.4 from release downloads that it checks against reviewed SHA-256 values, and pulls the container images that the tests run by reviewed digest",
+		"It pulls them from `public.ecr.aws/docker/library`, the copy of the Docker official images on Amazon ECR Public, which serves them under the same digests, and tags each with the name that the tests use",
+		"ECR Public takes one pull a second from a client that has not signed in, so a pull that fails waits and tries again, five tries in all",
 		"It reads the SPIRE value from `scripts/internal/spire_release.sha256`, the pin file that `scripts/72_supported_local_setup.sh` and `scripts/73_supported_local_proof.sh` check SPIRE against, so CI and those scripts accept the same SPIRE file",
 		"So the `es/app` integration tests that start a Nomad agent with the Docker driver, and the supported-local setup test that runs Vault and SPIRE, run on that runner",
 		"The job sets `AWS_EC2_METADATA_DISABLED=true`: the runner's EC2 metadata endpoint does not answer, and Nomad's AWS fingerprinter would otherwise fail the client of a test agent",
@@ -944,6 +946,15 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"The job `build, vet and test`, the check that the branch rules require, runs after every other job whatever happened to them, because a job that a workflow skips counts as passed for a required check",
 		"It fails unless every other job succeeded and the records show that together the shards ran every unit of the gate exactly once, for the tree and the list at hand, and that every unit passed",
 		"A unit that no other line of the shard file names runs in the shard `rest`, so a package that gains entries is never left without a shard",
+		"When `trunk_dev` has a merge queue, the queue tests, and then merges, a commit that GitHub makes: `trunk_dev` with the changes of one pull request on top",
+		"It merges that commit only when the required checks pass on it, in the runs of the event `merge_group`",
+		"A file that both `trunk_dev` and the pull request changed after the pull request's base is merged in that commit from two versions, and no review saw what came of it",
+		"So the job that builds and vets first runs `.github/ci/merged_files_check.py`, which fails unless the commit under test holds every file that the pull request changes exactly as it is at the head of the pull request, and every other file exactly as it is in the commit below it",
+		"A pull request that fails it needs a sync with `trunk_dev`, and the sync needs a check",
+		"In a run for a pull request into `trunk_dev` the step checks GitHub's test merge of the pull request the same way, so a pull request that is behind `trunk_dev` and changed a file that `trunk_dev` changed too fails there, unless its version of that file already holds the change of `trunk_dev`",
+		"In a push run it has nothing to check, and a merge group for any other branch fails it",
+		"The job checks out the whole history for it",
+		"The self-check holds `merged_files_check.py` by its SHA-256, so two changes of it cannot merge without a conflict",
 		"`.github/ci/environment-only-tests.txt` is the single statement of what the gated runs exclude and of which tests exclude themselves on that runner",
 		"The gated runs are two of the three kinds of units of the mode `gate` of the gate: the run of each package that has entries, with its entries skipped (`gate:P`), and the run of the other packages (`others`)",
 		"The third kind, the observed run (`observed:P`), is described below",
@@ -983,7 +994,9 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"does not replace the exact-Go preflights of the supported scripts",
 		"The Nomad, Vault and SPIRE that a test starts there are throwaway test instances, not a deployment",
 		"It does not show that a test named in the list passes: on that runner those tests fail or skip themselves",
-		"A second workflow, `.github/workflows/go-macos.yml`, runs on the same events on a GitHub-hosted `macos-26` runner",
+		"A second workflow, `.github/workflows/go-macos.yml`, runs on every pull request and on every commit that a merge queue of `trunk_dev` tests, on a GitHub-hosted `macos-26` runner",
+		"It has no push run: the queue moves `trunk_dev` only to the very commit on which the required checks passed, so a push run would test that commit again and take macOS runners from the next pull request in the queue",
+		"If `trunk_dev` ever takes merges without the queue again, the push trigger comes back in the same change",
 		"a change that breaks them only on macOS passes the Linux run",
 		"The runner runs the same major version of macOS as the operator's Mac, so the tests meet the tools that this version of macOS ships, such as `/bin/bash`, `stat`, `chmod` and `/usr/bin/openssl`",
 		"runs the units of the gate for the packages that `./scripts/...` names in the shards of `.github/ci/gate-shards-macos.txt`, with a list of its own: `.github/ci/environment-only-tests-macos.txt`, under the same rules",
@@ -1002,10 +1015,11 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"own limit of 90 minutes",
 		"takes up to 19 minutes on the current tree",
 		"runs the self-check in one job",
+		"runs on the same events",
 	)
 	ciWorkflow := mustRead(t, ".github/workflows/go.yml")
 	assertContainsAll(t, "Go CI workflow matches the documented baseline", ciWorkflow,
-		"\n  pull_request:\n",
+		"\n  pull_request:\n  merge_group:\n",
 		"\n  push:\n    branches:\n      - trunk_dev\n",
 		"runs-on: ubuntu-24.04",
 		"timeout-minutes: 120\n",
@@ -1020,6 +1034,23 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"source scripts/internal/spire_release.sh\n          spire_sha256=\"$(spire_release_pinned_sha256 spire-1.14.4-linux-amd64-musl.tar.gz)\"\n          fetch https://github.com/spiffe/spire/releases/download/v1.14.4/spire-1.14.4-linux-amd64-musl.tar.gz spire.tar.gz \"$spire_sha256\"\n",
 		"echo \"$3  $tools/download/$2\" | sha256sum --check --strict",
 		"run: nomad version && vault version",
+		// The whole function that pulls each test image: by its digest, from
+		// the registry that the baseline doc names, tagged as the tests name
+		// it, with the five tries that the doc states.
+		"\n          pull() {\n"+
+			"            local image=\"public.ecr.aws/docker/library/$1@$2\" delay\n"+
+			"            for delay in 3 6 12 24 0; do\n"+
+			"              if docker pull --quiet \"$image\"; then\n"+
+			"                docker tag \"$image\" \"$1:$3\"\n"+
+			"                return 0\n"+
+			"              fi\n"+
+			"              if [ \"$delay\" -eq 0 ]; then\n"+
+			"                echo \"::error::could not pull $image in five tries\" >&2\n"+
+			"                return 1\n"+
+			"              fi\n"+
+			"              sleep \"$delay\"\n"+
+			"            done\n"+
+			"          }\n",
 		"run: go mod download",
 		"run: go mod verify",
 		"run: go build ./...",
@@ -1027,6 +1058,8 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"run: GOOS=darwin GOARCH=arm64 go vet ./...",
 		"- name: Check formatting\n        run: |\n          set -euo pipefail\n          unformatted=\"$(gofmt -l .)\"\n",
 		"run: python3 -I -B .github/ci/go_test_gate_selftest.py",
+		"fetch-depth: 0\n",
+		"run: python3 -I -B .github/ci/merged_files_check.py \"$GITHUB_EVENT_NAME\" \"$GITHUB_EVENT_PATH\" trunk_dev",
 		"GATE_SHARDS: .github/ci/gate-shards.txt",
 		"run: python3 -I -B .github/ci/go_test_gate.py shard \"$ENVIRONMENT_ONLY_TESTS\" ./... \"$GATE_SHARDS\" \"$GATE_SHARD\" \"$RUNNER_TEMP/gate-record\"",
 		"\n  test:\n    name: build, vet and test\n    needs: [check, shard]\n    if: always()\n",
@@ -1034,8 +1067,9 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	)
 	macOSWorkflow := mustRead(t, ".github/workflows/go-macos.yml")
 	assertContainsAll(t, "Go macOS CI workflow matches the documented baseline", macOSWorkflow,
-		"\n  pull_request:\n",
-		"\n  push:\n    branches:\n      - trunk_dev\n",
+		// The whole block of events, up to the next top-level key: no push
+		// run, also not after a blank line inside the block.
+		"\non:\n  pull_request:\n  merge_group:\n\npermissions:\n",
 		"runs-on: macos-26",
 		"timeout-minutes: 120\n",
 		"GOTOOLCHAIN: local",
@@ -1090,11 +1124,15 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	if !strings.Contains(mustRead(t, ".github/ci/go_test_gate_selftest.py"), "\n"+macOSWorkflowHold) {
 		t.Fatalf("the CI self-check does not hold .github/workflows/go-macos.yml as it is; review the whole workflow, then set %s", strings.TrimSpace(macOSWorkflowHold))
 	}
+	mergedFilesHold := fmt.Sprintf("MERGED_FILES_SHA256 = \"%x\"\n", sha256.Sum256([]byte(mustRead(t, ".github/ci/merged_files_check.py"))))
+	if !strings.Contains(mustRead(t, ".github/ci/go_test_gate_selftest.py"), "\n"+mergedFilesHold) {
+		t.Fatalf("the CI self-check does not hold .github/ci/merged_files_check.py as it is; review the whole file, then set %s", strings.TrimSpace(mergedFilesHold))
+	}
 	// The observed run of the CI gate is written against one Go version and
 	// one file of its standard library. A change of the Go baseline has to
 	// come to this test, and so to these two values.
 	assertContainsAll(t, "Go CI gate observed-run toolchain", mustRead(t, ".github/ci/go_test_gate.py"),
-		"\nOBSERVED_GO_VERSION = \"go1.26.5\"\n",
+		"\nOBSERVED_GO_VERSION = \"go1.26.12\"\n",
 		"\nMATCH_GO_SHA256 = \"f28418759ed48c72821b5ecc3700041b74151108557618f50d355ea98a1bbebe\"\n",
 	)
 	// The time limit of each test binary that the gate starts, which the
@@ -1130,13 +1168,13 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 
 	linuxSetup := mustRead(t, "scripts/70_linux_setup.sh")
 	assertContainsAll(t, "Linux setup exact official Go install", linuxSetup,
-		"GO_REQUIRED_VERSION=\"go1.26.5\"",
+		"GO_REQUIRED_VERSION=\"go1.26.12\"",
 		"GO_DOWNLOAD_BASE_URL=\"https://go.dev/dl\"",
 		"select_go_toolchain_archive()",
-		"go1.26.5.linux-amd64.tar.gz",
-		"5c2c3b16caefa1d968a94c1daca04a7ca301a496d9b086e17ad77bb81393f053",
-		"go1.26.5.linux-arm64.tar.gz",
-		"fe4789e92b1f33358680864bbe8704289e7bb5fc207d80623c308935bd696d49",
+		"go1.26.12.linux-amd64.tar.gz",
+		"625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f",
+		"go1.26.12.linux-arm64.tar.gz",
+		"f9d17b1a3568a74cf5ff519f43de64dd6b90460fb0fc875324b3df8aba991428",
 		"unsupported Linux architecture for Go ${GO_REQUIRED_VERSION}",
 		"require_go_toolchain_archive_cleanup_trap_ownership()",
 		"for signal in EXIT HUP INT TERM",
@@ -1180,7 +1218,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 
 	supportedSetup := mustRead(t, "scripts/72_supported_local_setup.sh")
 	assertContainsAll(t, "supported-local setup Go policy", supportedSetup,
-		"GO_REQUIRED_VERSION=\"go1.26.5\"",
+		"GO_REQUIRED_VERSION=\"go1.26.12\"",
 		"env GOTOOLCHAIN=local go version",
 		"supported_local_setup_requires_local_go()",
 		"prebuilt/no-local-Go: not applicable for this setup entry point.",
@@ -1198,7 +1236,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 
 	supportedProof := mustRead(t, "scripts/73_supported_local_proof.sh")
 	assertContainsAll(t, "supported-local proof Go policy", supportedProof,
-		"GO_REQUIRED_VERSION=\"go1.26.5\"",
+		"GO_REQUIRED_VERSION=\"go1.26.12\"",
 		"env GOTOOLCHAIN=local go version",
 		"supported_local_proof_requires_local_go()",
 		"prebuilt/no-local-Go: not applicable for this proof entry point.",
@@ -1333,7 +1371,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	// target for go.
 	remoteAlphaPayloadBuild := mustRead(t, "scripts/internal/remote_alpha_deploy_es_binaries_build.py")
 	assertContainsAll(t, "Remote Alpha payload build Go policy", remoteAlphaPayloadBuild,
-		"SUPPORTED_GO_VERSION = \"go1.26.5\"",
+		"SUPPORTED_GO_VERSION = \"go1.26.12\"",
 		"BUILD_ENV_FIXED = {\"PATH\": BUILD_PATH, \"GOTOOLCHAIN\": \"local\", \"CGO_ENABLED\": \"0\", \"GOOS\": \"linux\",",
 		"\"GOARCH\": \"amd64\"",
 		"subprocess.Popen([go, \"build\", \"-trimpath\", \"-buildvcs=true\", \"-o\", out, package]",
@@ -1350,7 +1388,7 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 
 	generator := mustRead(t, "scripts/generate_control_plane_dockerfile.sh")
 	assertContainsAll(t, "control-plane Dockerfile generator Go policy", generator,
-		"FROM golang:1.26.5-alpine3.24 AS build",
+		"FROM golang:1.26.12-alpine3.24 AS build",
 		"ENV GOTOOLCHAIN=local",
 		"CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build",
 	)
@@ -1373,16 +1411,264 @@ func TestGo1265ToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		t.Fatalf("tracked .out/Dockerfile does not match scripts/generate_control_plane_dockerfile.sh")
 	}
 	assertContainsAll(t, "tracked generated Dockerfile", string(trackedDockerfile),
-		"FROM golang:1.26.5-alpine3.24 AS build",
+		"FROM golang:1.26.12-alpine3.24 AS build",
 		"ENV GOTOOLCHAIN=local",
 	)
 
 	dependencyGate := compactDocSection(t, mustRead(t, ".docs/execution_lifecycle/reliable_submit_persistence_and_concurrency.md"), "## 14. Required Dependency-Selection Gate", "## 15. First Concrete Source Tranche")
 	assertContainsAll(t, "reliable-submit dependency gate Go baseline", dependencyGate,
-		"Go 1.26.5 compatibility",
+		"Go 1.26.12 compatibility",
 		"CGO-free builds under `CGO_ENABLED=0`",
 	)
-	assertContainsNone(t, "reliable-submit dependency gate old Go baseline", dependencyGate, "Go 1.22 compatibility")
+	assertContainsNone(t, "reliable-submit dependency gate old Go baseline", dependencyGate, "Go 1.22 compatibility", "Go 1.26.5 compatibility")
+}
+
+// markdownGoVersionPattern finds a Go release named in Markdown: go1.26.12,
+// Go 1.26.12, go 1.26.12 (as in a go.mod), golang:1.26.12 (an image tag),
+// the same with any run of spaces, tabs, line breaks, colons, quote markers
+// and table bars in place of the space, as a hard-wrapped paragraph, a wrapped
+// list item (a line break and the item's indentation), a wrapped quotation (a
+// line break and its ">" marker) or a table cell boundary has it, and the same
+// without the patch number. Other phrasings, such as "Go version 1.26.5" or
+// "Go (1.26.5)", are outside the guard.
+var markdownGoVersionPattern = regexp.MustCompile(`(?i)\b(?:go|golang)[\s:>|]*(1\.\d+(?:\.\d+)?)\b`)
+
+// markdownGoVersionAllowed lists the Markdown mentions of a Go release other
+// than go.mod's that stay when the baseline moves: each records the release a
+// past result was read or computed with. An entry names the file and a
+// passage of it, which must occur once in the file and hold exactly one such
+// mention; an entry that holds none fails, so it goes when its text does.
+var markdownGoVersionAllowed = []struct{ path, passage, reason string }{
+	{
+		path:    ".docs/execution_lifecycle/contracts.md",
+		passage: "every such key `go help environment` lists in Go 1.26.5",
+		reason:  "the release whose `go help environment` the key list was read from",
+	},
+	{
+		path:    ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md",
+		passage: "(the last schema v1 rule, run with Go 1.26.5)",
+		reason:  "the release the reference schema v1 digests were computed with",
+	},
+}
+
+type markdownGoVersionMention struct {
+	offset  int
+	text    string
+	version string
+}
+
+func findMarkdownGoVersions(content string) []markdownGoVersionMention {
+	var mentions []markdownGoVersionMention
+	for _, match := range markdownGoVersionPattern.FindAllStringSubmatchIndex(content, -1) {
+		mentions = append(mentions, markdownGoVersionMention{
+			offset:  match[0],
+			text:    content[match[0]:match[1]],
+			version: content[match[2]:match[3]],
+		})
+	}
+	return mentions
+}
+
+func TestFindMarkdownGoVersionsFindsEachForm(t *testing.T) {
+	for _, text := range []string{"go1.26.5", "Go 1.26.5", "go 1.26.5", "golang:1.26.5", "GO1.26.5", "Go 1.26", "`go1.26.5`", "(Go 1.26.5)", "go1.26.5-alpine", "Go\n1.26.5", "go\t1.26.5", "Go\n  1.26.5", "go\n\t1.26.5", "Go  1.26.5", "Go\n                1.26.5", "Go\n\n1.26.5", "Go\n> 1.26.5", "go\n>> 1.26.5", "| Go | 1.26.5 |", "Go\n   1.26.5", "go\n  > > 1.26.5", "Go\r\n1.26.5", "| Go |\n| 1.26.5 |", "Go::\n1.26.5", "| Go | | 1.26.5 |"} {
+		mentions := findMarkdownGoVersions("before " + text + " after")
+		if len(mentions) != 1 || !strings.HasPrefix(mentions[0].version, "1.26") {
+			t.Errorf("findMarkdownGoVersions(%q) = %+v, want one mention of 1.26", text, mentions)
+		}
+	}
+	for _, text := range []string{"golang.org/x/net v0.64.0", "Cargo 1.75.0", "argo1.2.3", "go version", "go 2 ways", "Google 1.26.5", "gopls 1.26.5"} {
+		if mentions := findMarkdownGoVersions("before " + text + " after"); len(mentions) != 0 {
+			t.Errorf("findMarkdownGoVersions(%q) = %+v, want none", text, mentions)
+		}
+	}
+}
+
+// Every Go release that a tracked Markdown file names, in the forms
+// markdownGoVersionPattern describes, is go.mod's, apart from the passages
+// markdownGoVersionAllowed lists, so a move of the baseline cannot leave a
+// document naming the old release in those forms.
+func TestMarkdownGoVersionsMatchGoMod(t *testing.T) {
+	goVersion := goModRelease(t)
+	files, _ := repositoryFiles(t)
+	markdown := map[string]string{}
+	for _, path := range files {
+		if strings.HasSuffix(path, ".md") {
+			markdown[path] = mustRead(t, path)
+		}
+	}
+	if len(markdown) == 0 {
+		t.Fatal("found no tracked Markdown files")
+	}
+	for _, problem := range markdownGoVersionProblems(markdown, goVersion, markdownGoVersionAllowed) {
+		t.Error(problem)
+	}
+}
+
+// markdownGoVersionProblems checks the Markdown files (path to content)
+// against go.mod's release and the allowed passages.
+func markdownGoVersionProblems(markdown map[string]string, goVersion string, allowedPassages []struct{ path, passage, reason string }) []string {
+	var problems []string
+	covered := make([]int, len(allowedPassages))
+	paths := make([]string, 0, len(markdown))
+	for path := range markdown {
+		paths = append(paths, path)
+	}
+	slices.Sort(paths)
+	for _, path := range paths {
+		content := markdown[path]
+		for _, mention := range findMarkdownGoVersions(content) {
+			if mention.version == goVersion {
+				continue
+			}
+			allowed := false
+			for i, entry := range allowedPassages {
+				if entry.path != path {
+					continue
+				}
+				start := strings.Index(content, entry.passage)
+				if start >= 0 && mention.offset >= start && mention.offset < start+len(entry.passage) {
+					allowed = true
+					covered[i]++
+				}
+			}
+			if !allowed {
+				line := strings.Count(content[:mention.offset], "\n") + 1
+				problems = append(problems, fmt.Sprintf("%s:%d names %q; tracked Markdown names Go %s, go.mod's release, unless markdownGoVersionAllowed lists the passage", path, line, mention.text, goVersion))
+			}
+		}
+	}
+	for i, entry := range allowedPassages {
+		if n := strings.Count(markdown[entry.path], entry.passage); n != 1 {
+			problems = append(problems, fmt.Sprintf("markdownGoVersionAllowed passage %q occurs %d times in %s, want once", entry.passage, n, entry.path))
+		} else if covered[i] != 1 {
+			problems = append(problems, fmt.Sprintf("markdownGoVersionAllowed passage %q in %s holds %d mentions of a release other than go.mod's, want 1; remove the entry if its text is gone or names go.mod's release", entry.passage, entry.path, covered[i]))
+		}
+	}
+	return problems
+}
+
+func TestMarkdownGoVersionProblemsFindsEachKindOfProblem(t *testing.T) {
+	allowed := []struct{ path, passage, reason string }{
+		{path: "a.md", passage: "run with Go 1.26.5)", reason: "test"},
+	}
+	for _, tc := range []struct {
+		name      string
+		goVersion string
+		allowed   []struct{ path, passage, reason string }
+		markdown  map[string]string
+		want      []string
+	}{
+		{
+			name:     "only go.mod's release and the allowed passage",
+			markdown: map[string]string{"a.md": "Use go1.26.12.\n(run with Go 1.26.5)\n", "b.md": "golang:1.26.12\n"},
+		},
+		{
+			name:     "another release outside the allowed passage, in the same file",
+			markdown: map[string]string{"a.md": "(run with Go 1.26.5)\nUse Go 1.26.5.\n"},
+			want:     []string{`a.md:2 names "Go 1.26.5"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`},
+		},
+		{
+			name:     "another release in another file",
+			markdown: map[string]string{"a.md": "(run with Go 1.26.5)\n", "b.md": "x\ngo 1.26\n"},
+			want:     []string{`b.md:2 names "go 1.26"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`},
+		},
+		{
+			name:     "allowed passage gone",
+			markdown: map[string]string{"a.md": "(run with Go 1.26.12)\n"},
+			want:     []string{`markdownGoVersionAllowed passage "run with Go 1.26.5)" occurs 0 times in a.md, want once`},
+		},
+		{
+			name:     "allowed passage in another file",
+			markdown: map[string]string{"a.md": "(run with Go 1.26.5)\n", "b.md": "(run with Go 1.26.5)\n"},
+			want:     []string{`b.md:1 names "Go 1.26.5"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`},
+		},
+		{
+			name:      "allowed passage names go.mod's release",
+			goVersion: "1.26.5",
+			markdown:  map[string]string{"a.md": "(run with Go 1.26.5)\n"},
+			want:      []string{`markdownGoVersionAllowed passage "run with Go 1.26.5)" in a.md holds 0 mentions of a release other than go.mod's, want 1; remove the entry if its text is gone or names go.mod's release`},
+		},
+		{
+			name:     "allowed passage that holds two releases",
+			allowed:  []struct{ path, passage, reason string }{{path: "a.md", passage: "run with Go 1.26.5 and Go 1.26.4)", reason: "test"}},
+			markdown: map[string]string{"a.md": "(run with Go 1.26.5 and Go 1.26.4)\n"},
+			want:     []string{`markdownGoVersionAllowed passage "run with Go 1.26.5 and Go 1.26.4)" in a.md holds 2 mentions of a release other than go.mod's, want 1; remove the entry if its text is gone or names go.mod's release`},
+		},
+		{
+			name:     "another release across a hard wrap",
+			markdown: map[string]string{"a.md": "(run with Go 1.26.5)\nbuilt with Go\n1.26.5 here\n"},
+			want:     []string{`a.md:2 names "Go\n1.26.5"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`},
+		},
+		{
+			name:     "another release across a wrapped list item",
+			markdown: map[string]string{"a.md": "(run with Go 1.26.5)\n- built with Go\n  1.26.5 here\n"},
+			want:     []string{`a.md:2 names "Go\n  1.26.5"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`},
+		},
+		{
+			name:      "another release before the allowed passage, whose own mention is go.mod's release",
+			goVersion: "1.26.5",
+			markdown:  map[string]string{"a.md": "Go 1.26.4\n(run with Go 1.26.5)\n"},
+			want: []string{
+				`a.md:1 names "Go 1.26.4"; tracked Markdown names Go 1.26.5, go.mod's release, unless markdownGoVersionAllowed lists the passage`,
+				`markdownGoVersionAllowed passage "run with Go 1.26.5)" in a.md holds 0 mentions of a release other than go.mod's, want 1; remove the entry if its text is gone or names go.mod's release`,
+			},
+		},
+		{
+			name:      "another release right after the allowed passage, whose own mention is go.mod's release",
+			goVersion: "1.26.5",
+			markdown:  map[string]string{"a.md": "(run with Go 1.26.5)Go 1.26.4\n"},
+			want: []string{
+				`a.md:1 names "Go 1.26.4"; tracked Markdown names Go 1.26.5, go.mod's release, unless markdownGoVersionAllowed lists the passage`,
+				`markdownGoVersionAllowed passage "run with Go 1.26.5)" in a.md holds 0 mentions of a release other than go.mod's, want 1; remove the entry if its text is gone or names go.mod's release`,
+			},
+		},
+		{
+			name:     "allowed passage that starts with its mention, with another release right after it",
+			allowed:  []struct{ path, passage, reason string }{{path: "a.md", passage: "Go 1.26.4 (", reason: "test"}},
+			markdown: map[string]string{"a.md": "Go 1.26.4 (Go 1.26.3)\n"},
+			want:     []string{`a.md:1 names "Go 1.26.3"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`},
+		},
+		{
+			name:     "allowed passage that begins with its mention",
+			allowed:  []struct{ path, passage, reason string }{{path: "a.md", passage: "Go 1.26.5 was read)", reason: "test"}},
+			markdown: map[string]string{"a.md": "Go 1.26.5 was read)\n"},
+		},
+		{
+			name:     "another release near the start of a file whose allowed passage is gone",
+			allowed:  []struct{ path, passage, reason string }{{path: "a.md", passage: "x (run with Go 1.26.5)", reason: "test"}},
+			markdown: map[string]string{"a.md": "Go 1.26.4\n"},
+			want: []string{
+				`a.md:1 names "Go 1.26.4"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`,
+				`markdownGoVersionAllowed passage "x (run with Go 1.26.5)" occurs 0 times in a.md, want once`,
+			},
+		},
+		{
+			name:     "another release across a wrapped quotation",
+			markdown: map[string]string{"a.md": "(run with Go 1.26.5)\n> built with Go\n> 1.26.5 here\n"},
+			want:     []string{`a.md:2 names "Go\n> 1.26.5"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`},
+		},
+		{
+			name:     "allowed passage twice",
+			markdown: map[string]string{"a.md": "(run with Go 1.26.5)\n(run with Go 1.26.5)\n"},
+			want: []string{
+				`a.md:2 names "Go 1.26.5"; tracked Markdown names Go 1.26.12, go.mod's release, unless markdownGoVersionAllowed lists the passage`,
+				`markdownGoVersionAllowed passage "run with Go 1.26.5)" occurs 2 times in a.md, want once`,
+			},
+		},
+	} {
+		goVersion := tc.goVersion
+		if goVersion == "" {
+			goVersion = "1.26.12"
+		}
+		caseAllowed := tc.allowed
+		if caseAllowed == nil {
+			caseAllowed = allowed
+		}
+		got := markdownGoVersionProblems(tc.markdown, goVersion, caseAllowed)
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s: problems = %q, want %q", tc.name, got, tc.want)
+		}
+	}
 }
 
 const (
@@ -2816,7 +3102,7 @@ func TestReliableSubmitPublicOptInAndVersioningDocsContract(t *testing.T) {
 		"submit-specific reliable request family distinct from `PrepareRequest`",
 		"execution-substrate.reliable-submit-request/v1",
 		"execution-substrate.reliable-submit/v1",
-		"Section 18 of [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md) selects the public outcome and error vocabulary and the recovery mode (resend, no query route); the rest of the 202 answer, including the receipt's fields, stays open there (section 17); none of them is implemented yet.",
+		"Section 18 of [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md) selects the public outcome and error vocabulary, the recovery mode (resend, no query route) and most of the 202 answer's fields; the field that carries the response schema identifier and the receipt's fields stay open there (section 17); none of them is implemented yet.",
 	)
 	assertContainsNone(t, "reliable submit admission reopened seam stale open wording", admissionSeams,
 		"error vocabulary and recovery route remain open",
@@ -3868,7 +4154,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"Multi-host shared database, high availability, replication, remote database service operation, and active/active ES writers are non-claims",
 	)
 	assertContainsAll(t, "reliable-submit persistence ADR dependency gate", dependencyGate,
-		"Go 1.26.5 compatibility",
+		"Go 1.26.12 compatibility",
 		"CGO-free builds under `CGO_ENABLED=0`",
 		"linux/amd64 and linux/arm64 support",
 		"`database/sql` behavior or a documented replacement API decision",
@@ -3885,7 +4171,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"`SQLITE-LICENSE` states that SQLite deliverable code and documentation are public domain",
 		"`modernc.org/libc v1.74.1` carries a BSD-3-Clause-style module `LICENSE`",
 		"`LICENSE-3RD-PARTY.md` records additional third-party notices",
-		"`golang.org/x/sys v0.46.0` carries the Go Authors BSD-3-Clause-style `LICENSE`",
+		"`golang.org/x/sys v0.50.0` carries the Go Authors BSD-3-Clause-style `LICENSE`",
 		"`PATENTS` additional patent grant terms",
 		"not legal advice or final packaging clearance",
 		"complete transitive notice inventory and assembled distribution notice remain a later release/packaging gate",
@@ -4242,7 +4528,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 
 	sqliteMigrationSource := mustRead(t, "es/admission/internal/reliablesubmit/sqlite_migrations.go")
 	assertContainsAll(t, "current reliable-submit SQLite schema version", sqliteMigrationSource,
-		"sqliteClaimStoreSchemaVersion = 5",
+		"sqliteClaimStoreSchemaVersion = 6",
 	)
 	assertContainsAll(t, "current SQLite schema persists latest operation descriptor", sqliteMigrationSource,
 		"revision INTEGER NOT NULL CHECK (revision > 0)",
@@ -12160,6 +12446,7 @@ func TestRemoteSupportedHostAlphaAGSServiceHardeningSliceIsDocumented(t *testing
 		"`not_claimed.new_remote_happy_path_proof`",
 		"`/usr/local/lib/execution-substrate/bin/ags`",
 		"`/etc/execution-substrate/ags.json`",
+		"AGS bind `https://<box LAN address>:8444`",
 		"`/etc/execution-substrate/tls/ags-server-cert.pem`",
 		"`/etc/execution-substrate/tls/ags-server-key.pem`",
 		"`/etc/execution-substrate/tls/combined-service-ca-bundle.pem`",
@@ -12647,6 +12934,47 @@ func TestRemoteSupportedHostAlphaESBinaryDeploymentOperatorFlowIsDocumented(t *t
 	} {
 		if !strings.Contains(remote, required) && !strings.Contains(configuration, required) {
 			t.Fatalf("remote ES binary deployment docs missing %q", required)
+		}
+	}
+
+	// The health wait after the restart, the summary root writes for the
+	// staged wrapper, and the artifact folder kept for an unfetched summary,
+	// each sentence in its own document.
+	for _, required := range []string{
+		"`systemctl restart` returns before ES listens, so after the restart apply probes `/health` once a second until ES answers it as ready: HTTP 200 with `\"status\": \"healthy\"` and `\"ready\": true`, the rule ES applies to a dependency's `/health` itself.",
+		"A 200 alone is not enough, since ES answers `/health` with 200 also while it is not ready.",
+		"No try starts more than 60 seconds after the first, and each has a 10-second limit, so the wait ends within 60 seconds plus one try.",
+		"Only once ES is ready does apply probe the contract, once.",
+		"Apply reads the unit's posture last, whether or not ES got ready.",
+		"The summary's `post_apply_validation.health` records the tries, the seconds waited and the limit.",
+		"When ES is not ready in time, `health` is a blocker that gives ES's last answer, `contract` is a blocker that says the probe was skipped, and apply exits 1.",
+		"When `healthcheck.env` or the address in `es.json` no longer lets apply probe the restarted ES, both are blockers too, never a pass that was not observed.",
+		"Either way the installed binaries stay in place, and the summary holds the backup path and rollback notes.",
+		"`scripts/remote_alpha_deploy_es_binaries_test.go` holds the wait, the tool's own 60-second limit, each kind of answer ES's rule refuses, the order of the calls, the blockers, and the refusal of a test's wait over 60 seconds before anything is installed.",
+		"Root writes the apply summary as mode `0644`, whatever its umask, to `es-binary-deployment-summary.json` in the run's artifact folder, `/tmp/execution-substrate-es-binary-deployment-artifacts-<run-id>/`, which the SSH user makes `0700`, so the SSH user can read it, unless `--remote-summary-path` names another file; the wrapper then fetches it to `es-binary-deployment-apply-summary.json`.",
+		"Root refuses to write the summary through a symbolic link, and then names the backup path in its error instead.",
+		"A hard link at that path is not refused: root writes the summary into the file it links to and makes that file mode `0644`.",
+		"The summary's folder must first pass `remote_alpha_prepare_output_dir`, so only root and the user who ran sudo can make such a link, and that user already chooses what root runs.",
+		"The host-local default, `/var/tmp/execution-substrate-remote-alpha/es-binary-deployment-summary.json`, is only the summary path of the helper run on the host itself: the SSH user cannot fetch it where that folder is `0750` and the user is not in its group, as on the Remote Alpha box.",
+		"The one exception is an apply summary in the artifact root that could not be fetched.",
+		"The wrapper then asks the host, as the SSH user, whether the summary is there.",
+		"If it is, or the host cannot tell, the cleanup keeps the artifact root, which may hold the summary's only copy, and the wrapper names the summary's path; if the host shows that apply wrote no summary, the wrapper says so and the cleanup removes the artifact root as always.",
+		"Either way the wrapper fails as `wrapper_tooling_error`, and when it keeps the artifact root the staging record says transient staging was not removed.",
+		"A kept summary is in `/tmp`, so copy it before the host restarts.",
+		"`scripts/remote_alpha_stage_es_binaries_test.go` holds the summary paths, the fetch, the host's three answers and the kept artifact root, with and without `--interactive-sudo`.",
+	} {
+		if !strings.Contains(remote, required) {
+			t.Fatalf("remote_supported_host_alpha.md is missing %q", required)
+		}
+	}
+	for _, required := range []string{
+		"That is the default of the helper run on the host itself.",
+		"When the wrapper stages through `--ssh-target`, root writes the summary instead to `es-binary-deployment-summary.json` in the run's artifact folder, `/tmp/execution-substrate-es-binary-deployment-artifacts-<run-id>/`, unless `--remote-summary-path` names another file.",
+		"The SSH user makes that folder `0700`, and root writes the summary as mode `0644` whatever its umask, so the SSH user can fetch it (section \"Remote ES Binary Deployment Surface\" of `.docs/system_overview/remote_supported_host_alpha.md`).",
+		"After the restart it probes `/health` until ES answers it as ready (HTTP 200 with `\"status\": \"healthy\"` and `\"ready\": true`), with no try starting more than 60 seconds after the first, before it probes the contract; an ES not ready in time, or one it can no longer probe, is a blocker.",
+	} {
+		if !strings.Contains(configuration, required) {
+			t.Fatalf("configuration.md is missing %q", required)
 		}
 	}
 }
@@ -13684,9 +14012,9 @@ func TestRunSubmitterDocsSentences(t *testing.T) {
 		},
 		".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md": {
 			"To find and stop the runs in step 5: the `nomad` command on the box.",
-			"ES has no route that lists runs, but each job it submits to Nomad records the run ID and the artifact digest (task meta `run_id` and `artifact_digest`) and the caller that submitted it, its run submitter (job meta `execution_substrate.run_submitter`; [es/admission/submit.go](../../es/admission/submit.go), function `buildNomadJobSpec`).",
+			"ES has no route that lists runs, but each job it submits to Nomad records the run ID, the artifact digest and, for a run with mounts, the artifact digests of its mounts (task meta `run_id`, `artifact_digest` and `mount_artifact_digests`, the last one sorted and separated by commas) and the caller that submitted it, its run submitter (job meta `execution_substrate.run_submitter`; [es/admission/submit.go](../../es/admission/submit.go), functions `buildNomadJobSpec` and `nomadTaskMeta`).",
 			"ES answers a run's status, logs, result and cancel only to its run submitter, so a run that another caller submitted cannot be cancelled from the Mac: it is stopped on the box, below.",
-			"```bash sudo bash -s <<'SH' export NOMAD_ADDR=https://127.0.0.1:4646 NOMAD_CACERT=/etc/nomad.d/tls/ca.pem IFS= read -r NOMAD_TOKEN < /etc/execution-substrate/nomad-acl/observer-token [ -n \"$NOMAD_TOKEN\" ] || { echo \"no observer token\" >&2; exit 1; } export NOMAD_TOKEN NOMAD_NAMESPACE=es-submit-v1 listing=$(nomad job status) || { echo \"Nomad did not list the jobs\" >&2; exit 1; } count=0 rc=0 for job in $(printf '%s\\n' \"$listing\" | grep -oE '^exec-run-[0-9a-f]{16}'); do count=$((count + 1)) nomad job inspect -t '{{.Status}}{{range .TaskGroups}}{{range .Tasks}} {{index .Meta \"run_id\"}} {{index .Meta \"artifact_digest\"}}{{end}}{{end}} {{with index .Meta \"execution_substrate.run_submitter\"}}{{.}}{{else}}no-submitter{{end}}' \"$job\" || { echo \"could not read $job\" >&2; rc=1; } done echo \"ES jobs in Nomad: $count\" exit \"$rc\" SH ```",
+			"```bash sudo bash -s <<'SH' export NOMAD_ADDR=https://127.0.0.1:4646 NOMAD_CACERT=/etc/nomad.d/tls/ca.pem IFS= read -r NOMAD_TOKEN < /etc/execution-substrate/nomad-acl/observer-token [ -n \"$NOMAD_TOKEN\" ] || { echo \"no observer token\" >&2; exit 1; } export NOMAD_TOKEN NOMAD_NAMESPACE=es-submit-v1 listing=$(nomad job status) || { echo \"Nomad did not list the jobs\" >&2; exit 1; } count=0 rc=0 for job in $(printf '%s\\n' \"$listing\" | grep -oE '^exec-run-[0-9a-f]{16}'); do count=$((count + 1)) nomad job inspect -t '{{.Status}}{{range .TaskGroups}}{{range .Tasks}} {{index .Meta \"run_id\"}} {{index .Meta \"artifact_digest\"}}{{with index .Meta \"mount_artifact_digests\"}} {{.}}{{end}}{{end}}{{end}} {{with index .Meta \"execution_substrate.run_submitter\"}}{{.}}{{else}}no-submitter{{end}}' \"$job\" || { echo \"could not read $job\" >&2; rc=1; } done echo \"ES jobs in Nomad: $count\" exit \"$rc\" SH ```",
 			"A run whose submitter is the operator's own identity, `spiffe://execution.internal/operator/local`, can be cancelled through ES, from the Mac.",
 			"Stop every other run on the box, as shown after the Mac command.",
 			"From the Mac, with the variables from \"What do I need?\" exported, cancel each run the operator submitted:",
@@ -14792,8 +15120,8 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2Contract(t *testing.T) {
 		"Unknown variants fail closed", "Re-derivation of the reliable-submit Reopened redesign seam",
 		"schema 5 is unmerged, stays on the reopened seam and is not a Current invariant")
 	assertContainsAll(t, "durable admission row and operations", owner,
-		"SHA-256 over the label `ESOHADM1`", "Only the store mints a nonzero token",
-		"| Commission | Empty table: insert generation 1 with this digest.",
+		"SHA-256 over the label `ESOHADM2`", "Only the store mints a nonzero token",
+		"| Commission | Empty table: insert generation 1 with this digest and floor.",
 		"| Advance (expected generation g) | Row at generation g with a different digest, enabled or withdrawn",
 		"| Withdraw | Enabled row with the token's installation and epoch: write withdrawn.",
 		"Withdrawal sets the local latch first and then writes the durable row",
@@ -15440,4 +15768,182 @@ func TestARSStorageCheckDocsContract(t *testing.T) {
 		assertContainsAll(t, check.path+" ARS storage check", text, check.required...)
 		assertContainsNone(t, check.path+" stale ARS storage check", text, stale...)
 	}
+}
+
+// Live trust (backlog SEC-1): ES asks EGS for the trust model at each
+// admission, so the documents that described a trust model loaded once at
+// startup say so, and none says the old rule.
+func TestLiveTrustIsDocumented(t *testing.T) {
+	boundaries := compactText(mustRead(t, ".docs/system_overview/boundaries.md"))
+	implementation := compactText(mustRead(t, ".docs/execution_lifecycle/implementation.md"))
+	admission := compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md"))
+	owner := compactText(mustRead(t, operationalHandoffOwnerDoc))
+	readme := compactText(mustRead(t, "README.md"))
+	runbook := compactText(mustRead(t, ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md"))
+	assertContainsAll(t, "ES and EGS boundaries", boundaries,
+		"Separate EGS-owned publication metadata remains outside the signed runtime-trust payload. ES asks EGS for the signed trust model when it starts and again for each admission, so every admission depends on EGS; EGS plays no part in a run after its admission.",
+		"- Trust model reading and verification at startup and for each admission",
+		"EGS supplies the signed TrustModel, at startup, for each admission, and again when the private path confirms it before a first effect;",
+		"The v2 trust model's signed `sequence`, EGS's `publication.update_revision`, only orders the trust answers ES accepts (`.docs/system_overview/contracts.md`, section 8); it is not a fact of any run.",
+		"- ES reads and verifies the v2 trust model when it starts and for each admission, and each admission enforces the answer to its own request; ES keeps the newest sequence it accepted and refuses older trust while it runs")
+	assertContainsNone(t, "ES and EGS boundaries", boundaries,
+		"EGS does not sit in the runtime execution path after ES has loaded and verified the trust model.",
+		"Startup-time trust model loading and verification",
+		"ES loads and verifies the trust model on startup")
+	assertContainsAll(t, "ES implementation", implementation,
+		"- the v2 trust model from EGS, asked for by this admission",
+		"- Runtime trust is read from EGS at startup and for each admission, with no cache and no timer. The newest sequence ES accepted lives only in memory, so a restarted ES accepts whatever sequence EGS signs.",
+		"no submit decision is re-derived after it except the trust check of step 13.",
+		"step 13's trust read is the one exception. 13. Read the trust model again through `currentTrustModel` (`Service.recheckTrustBeforeRegister`), after the tree's revalidation and immediately before the register, and judge the frozen main artifact and every mount (artifact digest and seal key ID) under that answer with `enforceTrustModel`. A revocation refuses with the code the first read would have given (403 `artifact_revoked`, `signer_revoked` or `signer_not_allowed`; 409 `mount_artifact_invalid` for a mount), and a failed or refused read with 503 `trust_model_unavailable`. Either way no Nomad request is sent and, as after every post-claim failure, the staged run root stays. 14. Submit the job once through `nomadClient.submitJob`.",
+		"- Its task meta records `run_id`, `artifact_digest`, `derivation_spec_digest` and `output_id`, and, for a run with mounts, `mount_artifact_digests`: the mounts' artifact digests, sorted, each once, separated by commas. The revocation runbook's step 5 lists runs by these digests.")
+	assertContainsNone(t, "ES implementation", implementation,
+		"13. Submit the job once through `nomadClient.submitJob`.",
+		"Runtime-trust state loaded from EGS at startup",
+		"Runtime-trust loading is startup-time initialization")
+	assertContainsAll(t, "ES admission model", admission,
+		"the EGS TrustModel answered for this admission and the ES local policy.",
+		"`trustModel *egscontract.RuntimeTrustPolicy` and `trustSequence int64`, the newest trust model the Service accepted;",
+		"| `Service.acceptTrustModel`, called by `Service.Initialize` and `Service.currentTrustModel` under the lock; `Service.Initialize` | `Service.acceptTrustModel`, `Service.installOperationalAdmission` | Admission service instance |",
+		"The v2 trust model's signed `sequence` only orders the trust answers ES accepts (`.docs/system_overview/contracts.md`, section 8); it is not a fact of any run.")
+	assertContainsNone(t, "ES admission model", admission, "startup-loaded EGS TrustModel")
+	assertContainsAll(t, "operational handoff and live trust", owner,
+		"and only when its lists equal the newest trust the Service has accepted on the ordinary path (`Service.Initialize` and each admission read the v2 route, `.docs/system_overview/contracts.md` section 8), so the view starts from the trust the ordinary path enforces.",
+		"When EGS's lists change later, the ordinary path enforces them at its next admission and the private path's next confirmation latches supersession.")
+	assertContainsNone(t, "operational handoff and live trust", owner,
+		"the trust `Service.Initialize` loaded from `GET /v1/trust-model`")
+	assertContainsAll(t, "README", readme,
+		`ES -->|"read trust<br/>(each admission)"| EGS`,
+		"checks them against the signed runtime trust that EGS publishes. ES asks EGS for that trust at each admission, so a revocation applies to the next request. Missing or corrupt evidence means the request is refused.")
+	assertContainsNone(t, "README", readme, "ES loads that trust once, when it starts.", "(at startup)")
+	assertContainsAll(t, "revocation runbook live trust steps", runbook,
+		"**A revocation takes effect once EGS restarts with the new list; ES needs no restart.** EGS reads its config file when it starts ([cmd/egs/main.go](../../cmd/egs/main.go)). ES asks EGS for its signed list at each prepare and submit and decides under that answer, and each submit asks EGS once more right before it hands its run to Nomad, so a request that the restarted EGS answers is refused (functions `currentTrustModel` and `recheckTrustBeforeRegister` in [es/admission/service.go](../../es/admission/service.go)). While EGS is down, ES refuses every request. Step 2 also raises `publication.update_revision` by one: a running ES refuses a changed list under a value it has already accepted, and then refuses every request until EGS serves a higher one ([.docs/system_overview/contracts.md](../../.docs/system_overview/contracts.md), section 8). The private reliable-submit path, which no production caller uses yet, never applies a new list while running: when EGS's list changes, it stops admitting and stays stopped until ES restarts and that path is commissioned or advanced again ([.docs/execution_lifecycle/reliable_submit_operational_handoff.md](../../.docs/execution_lifecycle/reliable_submit_operational_handoff.md), sections \"Admission content, digest, token and view\" and \"Freshness\").",
+		"# A running ES refuses changed lists under a sequence it has already # accepted, so every change raises publication.update_revision by one.",
+		"Expect `active`, and no `decode config` or `runtime_trust` error in the journal lines. The wait matters: a unit that exits on a bad config can still show `active` for a moment.",
+		"Expect `added; the file keeps its owner and mode`, then `publication.update_revision raised from <n> to <n+1>`, then the two lists with your entry at the end.",
+		"Requests that reach ES while EGS restarts fail with HTTP 503 and the code `trust_model_unavailable`, and can be sent again once EGS is up.",
+		"Expect the prepare to fail with HTTP 403 and the code `artifact_revoked` (or `signer_revoked` for a revoked key). A prepare that still succeeds means EGS did not restart after step 2, the host runs an ES older than the rule in \"What is it?\", or the value in the list is not the artifact digest or the key ID of that artifact's seal (failure table). A prepare that fails with HTTP 503 and `trust_model_unavailable` means ES refuses what EGS serves now (failure table).",
+		"| Step 2 exits with \"publication.update_revision is not a whole number from 1 to 9007199254740990, so it cannot be raised\" | `publication.update_revision` is missing, not a whole number, or at EGS's largest value. EGS refuses to start with the first two | Repair the file with the tool that wrote it; nothing was changed |",
+		"| Step 4 fails with HTTP 503 and `trust_model_unavailable` | ES refuses what EGS serves now. `journalctl -u es.service` names the reason on a line that starts with `es admission: trust model unavailable:` | If it says EGS serves an older sequence, or other lists under a sequence ES already used, a tool other than steps 2 and 6 changed the file and lowered `publication.update_revision` or did not raise it: repair the file with that tool, with the value above the sequence the line names, not with an editor, and repeat step 3. If EGS does not answer, check that `egs.service` is `active` |",
+		"If both are right, restart ES with `sudo systemctl restart es.service` and repeat step 4 |",
+		"A digest added to `egs.json` is in effect once EGS restarts (step 3) for an ES that asks EGS at each request, and only once ES restarts after EGS for an older ES, which read the list only when it started. The command cannot tell which ES the host runs, so it asks `systemctl` whether `egs.service` and `es.service` are active and ES started after EGS, and asks the running EGS for the list it serves, with ES's client certificate. Once EGS has answered, it asks `systemctl` again: if EGS or ES restarted or changed state in between, the list it read may not be the one ES holds. It exits 0 only when every revoked digest in `egs.json` is carried over and in effect.",
+		"- `to add: <digest> (carries over <old digest>, publisher <SPIFFE ID>, registry <name>)`: add `<digest>` with step 2 (`ACTION=add`, `KIND=artifact`, `VALUE=<digest>`). Add every such digest, restart EGS as in step 3 and then ES with `sudo systemctl restart es.service`, and run the command again.",
+		"- `not served: <digest> is in egs.json, but the list EGS serves does not hold it`: the digest was added after EGS last started. Restart EGS (step 3) and then ES (`sudo systemctl restart es.service`), and run the block again.",
+		"- This procedure edits the lists the current code reads. It is interim: the planned owner-policy work moves revocations out of `egs.json`.",
+		"- **2026-12-12:** ES asks EGS for the list at each prepare and submit (backlog SEC-1), so a revocation takes effect once EGS restarts and step 3 no longer restarts ES. Step 2 raises `publication.update_revision` by one with every change, because a running ES now refuses changed lists under an unchanged value. Step 7's command still requires ES to have started after EGS, because it cannot tell an older ES from a newer one.",
+		// Revocations in flight (backlog SEC1-i, SEC1-l): a submit's second
+		// trust read, the two-minute wait before step 5, and the mount digests
+		// step 5 lists.
+		"**A revocation is complete for new runs two minutes after EGS is active again with the new list.** A submit that the old EGS answered just before its restart can still be handing its run to Nomad: ES waits for that answer and then for Nomad at most `dependencies.execution_governance.timeout_seconds` plus `nomad.timeout_seconds`, which ES refuses to set above 60 seconds together, and Nomad can still record a run shortly after ES has stopped waiting. From two minutes after step 3, ES sends Nomad no new run of the revoked artifact or signer. So step 5 starts only then, and runs again if Nomad restarted during those two minutes.",
+		"Note the time this block finished: step 5 starts two minutes later, once no submit that the old EGS answered can still reach Nomad (\"What is it?\"). Step 4 needs no wait.",
+		"Start this step two minutes after step 3, not earlier: until then a submit that the old EGS answered can still hand Nomad a run of the revoked artifact (\"What is it?\"). If Nomad restarted during those two minutes, run this step again once it is up.",
+		"each job it submits to Nomad records the run ID, the artifact digest and, for a run with mounts, the artifact digests of its mounts (task meta `run_id`, `artifact_digest` and `mount_artifact_digests`, the last one sorted and separated by commas) and the caller that submitted it, its run submitter (job meta `execution_substrate.run_submitter`; [es/admission/submit.go](../../es/admission/submit.go), functions `buildNomadJobSpec` and `nomadTaskMeta`).",
+		"Expect one line for each ES job Nomad still holds: its status (`pending`, `running` or `dead`), its run ID, its artifact digest, for a run with mounts its mount artifact digests separated by commas, and its run submitter (`no-submitter` for a job an ES build from before run submitters submitted, during a rollback to one included), and then `ES jobs in Nomad:` with their number.",
+		"`TestSubmitRecordsTheMountArtifactDigestsInTaskMeta` in `es/admission/submit_trust_recheck_test.go` checks that a run with mounts also records its mount artifact digests, sorted and each once, and a run without mounts no such key, and `TestRevocationRunbookStep5PrintsTheArtifactKeysSubmitWrites` that step 5's block prints all three keys.",
+		"- The other tests in `es/admission/submit_trust_recheck_test.go` hold a submit at one of its calls to ARS or Nomad, serve a revocation of its artifact, one of its mounts or its signer, and then let it go on: ES refuses it with the code \"What is it?\" names and registers nothing with Nomad, after exactly two trust reads. A failed or older answer at the second read refuses it with HTTP 503, and the second read comes after the payload is staged and before the register.",
+		"- `TestEGSAndNomadTimeoutsTogetherAreAtMostTheRevocationWaitAllows` in `es/config/config_test.go` checks that an ES that submits refuses a `dependencies.execution_governance.timeout_seconds` plus `nomad.timeout_seconds` above 60, which the two-minute wait relies on.",
+		"- **Run outside the box, on 2026-12-17:** step 5's `nomad job inspect` template, cut from this runbook, ran against Nomad 2.1.1 (a server only, over plain HTTP, without ACLs) holding two jobs shaped like ES's: for a job without mounts it printed the run submitter right after the artifact digest, and for a job with two mounts it printed both mount artifact digests, separated by a comma, between the artifact digest and the run submitter. The rest of the block did not change and did not run again. `TestRevokeRunbookStep5BlocksListAndStopRunsOnARealNomad` in `es/app/revoke_runbook_step5_test.go` runs the whole listing block on a real Nomad with ACLs, a job with mounts included.",
+		"Cancel every `pending` or `running` run whose artifact digest or one of whose mount artifact digests is the revoked one. A run that an ES older than this rule submitted lists no mount artifact digests even when it has mounts: while such runs may still be `pending` or `running`, take their mounts from the callers' records, or also cancel every `pending` or `running` run that lists none.",
+		"- **2026-12-17:** each submit asks EGS for the list once more right before it hands its run to Nomad, so a revocation served while a submit is under way stops that submit; a submit that the old EGS answered can still reach Nomad for up to two minutes, so step 5 starts two minutes after step 3 (Duet's wave-4 report on revocations in flight, backlog SEC1-i). Step 5 also lists the artifact digests of a run's mounts, which ES now records in the task meta, because it could not find a run that mounts a revoked artifact (SEC1-l).")
+	assertContainsNone(t, "revocation runbook live trust steps", runbook,
+		"so the first request after EGS's restart is refused",
+		"Cancel every `pending` or `running` run whose digest is the revoked one.",
+		"records the run ID and the artifact digest (task meta `run_id` and `artifact_digest`;",
+		"ES fetches EGS's signed list once, when it starts",
+		"as ES does when it starts.",
+		"Only then restart ES:",
+		"moves revocations out of `egs.json` and lets ES apply them without a restart.",
+		"ES refuses that spelling although EGS accepted it",
+		"on the box `egs.service` can be `active` after step 3 while ES refuses every request")
+}
+
+// The v2 trust model and the trust floor of the reliable-submit admission row
+// (CP-ROLLBACK): the route and its signed shape in the EGS contract, the
+// operator's sequence in the configuration, the decision record, and what the
+// floor answers and leaves open in the owner document. Since backlog SEC-1 ES
+// reads the v2 route for each admission and refuses older trust while it runs.
+func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
+	contracts := compactDocSection(t, mustRead(t, ".docs/system_overview/contracts.md"), "## 8. EGS Policy Contract", "## 9. CGS Authorization Contract")
+	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
+	boundaries := compactDocSection(t, mustRead(t, ".docs/system_overview/boundaries.md"), "## 9. EGS boundary", "## 10. CGS boundary")
+	decisions := compactText(mustRead(t, ".docs/standing_rules/workstream_decisions.md"))
+	owner := compactText(mustRead(t, operationalHandoffOwnerDoc))
+	assertContainsAll(t, "EGS v2 trust model contract", contracts,
+		"`GET /v2/trust-model?nonce=<nonce>`",
+		"It is not the EGS v2 of the Workstream D governance design, and it leaves with the v1 route",
+		"`format`: exactly `execution-substrate.egs-trust-model/v2`",
+		"`sequence`: EGS's `publication.update_revision`, from 1 to 2^53-1",
+		"ES draws a new one for each request.",
+		"EGS answers 400 unless the raw query is exactly `nonce=` and the nonce, compared before anything decodes it",
+		"EGS authorizes the v2 route exactly as it authorizes `GET /v1/trust-model`, signs with the same key",
+		"The sequenced trust bytes of a v2 trust model are its signed bytes without the `nonce` key.",
+		"whose nonce is not the one it sent, whose sequence is out of range",
+		"Decoding is strict: an unknown field is refused.",
+		"- ES reads the trust model on the v2 route only, never on the v1 route. It asks when it starts, and does not start without a trust model it verifies. It asks again for each admission: each Prepare, each Submit and the resolution of each keyed handoff delivery decide under the answer to their own request, so a change of the lists reaches the next admission without an ES restart. Each Submit asks a second time after it has staged the run and immediately before it sends the job to Nomad, and judges the artifact and every mount again under that answer: a revocation that EGS serves while a Submit is under way refuses it with the code the first read would have given, and an answer ES refuses there refuses it with 503 `trust_model_unavailable`; either way ES sends Nomad nothing. `GET /health` asks the same way and reports the trust model loaded only when an admission would have accepted the answer. -",
+		"- ES keeps in memory the sequence and the lists of the newest trust model it has accepted. An answer under a higher sequence becomes the newest. An answer under that sequence must carry the same lists. An answer under a lower sequence is refused: a running ES does not go back to older trust. When EGS does not answer, or its answer breaks a rule of this section, the admission is refused with 503 `trust_model_unavailable` and ES logs the reason on one line. ES has no fallback, neither the v1 route nor lists it accepted earlier. ES waits for the trust model of each Prepare, each Submit and each `GET /health` at most `dependencies.execution_governance.timeout_seconds` or four fifths of `http.write_timeout_seconds`, whichever is shorter, at each of a Submit's two reads. A hung EGS therefore holds each Prepare and Submit for that wait (4 s with 5 s for both) before it is refused, and a slow EGS adds its delay to each Prepare and twice to each Submit. The write timeout runs from the moment ES has read the request headers, so a caller that sends its whole request at once receives the 503 of a hung first read, or `GET /health` its answer, before the write timeout closes the connection. A caller whose request body arrives later than the write timeout minus that wait after its headers (1 s with 5 s for both), and within the read timeout, gets no answer while EGS hangs. A Submit's second read comes after its calls to ARS and Nomad and its staging, so when those and the wait together pass the write timeout, the caller gets no answer while EGS hangs; ES has then sent Nomad nothing. The keyed handoff's own trust reads, the confirmation of a delivery and the read that creates its admission view, wait for the EGS timeout only; that path has no caller yet. -",
+		"- Limits of this rule: the newest sequence lives only in memory, so a restarted ES accepts whatever sequence EGS signs; and a revocation stops no run that ES admitted before it. A Submit whose second read the old EGS answered before its restart can still send its job to Nomad until the EGS timeout plus `nomad.timeout_seconds` (together at most 60 s) after that restart, and Nomad can record the job shortly after ES has stopped waiting, so the revocation runbook waits two minutes after EGS's restart before it lists the runs to cancel. ES's private reliable-submit path (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, \"Admission content, digest, token and view\" and \"Freshness\") also reads the v2 route, and keeps the sequence of the trust it admits under as a durable floor. -",
+		"The operator raises `publication.update_revision` by one with every change of `runtime_trust`",
+		"the v1 response keeps it unsigned.")
+	assertContainsNone(t, "EGS v2 trust model contract", contracts,
+		"Ordinary ES startup still reads `GET /v1/trust-model`.",
+		"Only ES's private reliable-submit path reads the v2 route")
+	assertContainsAll(t, "ES's wait for the trust model", configuration,
+		"- the trust read of each Prepare, each Submit and each `GET /health` waits for EGS at most `dependencies.execution_governance.timeout_seconds` or four fifths of `http.write_timeout_seconds`, whichever is shorter, so a caller that sends its whole request at once gets ES's answer before the write timeout closes the connection (`.docs/system_overview/contracts.md`, section 8) -")
+	// From check 02: the wait holds once the request has arrived, and the
+	// keyed handoff's own trust reads have no such limit.
+	assertContainsNone(t, "ES's wait for the trust model", configuration+" "+contracts,
+		"so the caller gets ES's answer before the write timeout closes the connection",
+		"so the caller receives the 503, or `GET /health` its answer, before the write timeout closes the connection",
+		// From the revocation-in-flight repair: a Submit reads twice, and
+		// only a hung first read is answered within the write timeout.
+		"a slow EGS adds its delay to each admission.",
+		"receives the 503, or `GET /health` its answer,",
+		"- each admission and each `GET /health` waits for EGS's trust model",
+		"ES waits for each such answer at most",
+		// From check 03: one fifth of the write timeout is the limit only
+		// when the EGS timeout is at least four fifths of it.
+		"one fifth of the write timeout or more after its headers")
+	assertContainsAll(t, "EGS configuration of the sequence", configuration,
+		"only the v2 trust model signs `publication.update_revision`.",
+		"- when submit is configured, `dependencies.execution_governance.timeout_seconds` plus `nomad.timeout_seconds` must be at most 60: a Submit judges its artifacts under a second trust read immediately before it sends the job to Nomad, and the revocation runbook's two-minute wait after EGS's restart covers ES's wait for that read and for Nomad plus the time Nomad takes to record a job ES stopped waiting for (`.docs/system_overview/contracts.md`, section 8) -",
+		"EGS signs it as the `sequence` of its v2 trust model (`.docs/system_overview/contracts.md`, section 8). A running ES refuses trust whose sequence is lower than the newest it has accepted, and ES's private reliable-submit path also refuses trust whose sequence is lower than the one it last admitted under. Raise it by exactly one with every change of `runtime_trust`, and never lower it: a lower value, or a changed `runtime_trust` under the same value, stops every admission of a running ES until EGS publishes a higher one, and a jump cannot be taken back.")
+	assertContainsAll(t, "EGS boundary of the v2 route", boundaries, "`GET /v2/trust-model`",
+		"when it commissions or advances its admission, where it refuses trust below its stored floor, and at each confirmation, where it compares the answer with its installed view")
+	assertContainsNone(t, "EGS boundary of the v2 route", boundaries,
+		"at each confirmation, and refuses a sequence below its stored floor")
+	assertContainsAll(t, "v2 trust model decision", decisions,
+		"- The v2 trust model is a behavior-changing slice on the EGS seam, versioned as D1c requires: EGS serves `GET /v2/trust-model` beside the unchanged v1 route, signing the v1 signer and artifact lists, a sequence taken from `publication.update_revision`, and the nonce ES sent with the request (`.docs/system_overview/contracts.md`, section 8). It answers the reliable-submit commissioning prerequisite `CP-ROLLBACK` (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, section 8). ES reads only it: at startup, for each admission and on its private reliable-submit path. `publication.update_revision` is signed there as the sequence and stays unsigned metadata in the v1 response. Its `v2` versions the trust-model resource and is not the EGS v2 of the Workstream D design. It carries no authorization, runtime-handoff or admission facts, and it leaves with the v1 route when a versioned Workstream D contract replaces EGS's current trust publication.",
+		"- Live trust (backlog SEC-1): each ES admission asks EGS for the v2 trust model and decides under that answer, so a revocation reaches the next admission without an ES restart. ES keeps the newest sequence it accepted in memory and refuses older trust while it runs; an EGS that does not answer, or an answer ES refuses, refuses the admission with 503 `trust_model_unavailable`. EGS is therefore a dependency of every admission. ES keeps no cache and no timer: a time-to-live of a few seconds would save one loopback request per admission and add a window in which a revoked artifact is still admitted, a clock and cache state (`.docs/system_overview/contracts.md`, section 8).")
+	assertContainsNone(t, "v2 trust model decision", decisions,
+		"Only ES's private reliable-submit path reads it; ordinary ES startup still reads the v1 route.")
+	assertContainsAll(t, "trust floor in the owner document", owner,
+		"Rollback and replay (`CP-ROLLBACK` in §8): a recorded v2 trust model answers another nonce and is refused",
+		"What no answer can show is a publication ES never receives",
+		"Answered for this path: EGS's v2 trust model (`GET /v2/trust-model`) signs a sequence and the caller's nonce",
+		"Open for the startup reference: ordinary startup and each ordinary admission read the v2 route and refuse older trust while ES runs, but keep no durable floor; the change that opens the store at startup checks the floor there. The revocation runbook raises `publication.update_revision` with each change of the lists.",
+		"Ordinary unkeyed Submit reads the trust model for each admission and refuses older trust while ES runs (`.docs/system_overview/contracts.md` section 8); it keeps no durable floor.",
+		"A fresh delivery sends one more trust request, outside the confirmation: its ordinary resolution reads the trust model as every admission does, decides under that answer and never confirms the view with it.",
+		"`Service.Initialize` cannot replace trust once a view is installed, including a fetch racing commission. An admission that accepts newer trust replaces the Service's own trust model, never the view, and an install it races is refused.",
+		"The floor refuses trust older than the floor from any source",
+		"So a higher sequence that a confirmation saw but no process advanced to is not a floor: if EGS returns to older trust that the floor still allows (the floor's own trust, or trust under a sequence between the floor and the seen one) before a restarted process advances, for example after its configuration is restored from an older copy, a restarted process admits that trust (commissions the floor's own trust, or advances to the other) and confirms it.",
+		"The revocation runbook therefore forbids restoring EGS to an older configuration or lowering `publication.update_revision`.",
+		"A higher sequence that a confirmation saw is not a floor either: if EGS returns to older trust that the floor still allows before a restarted process advances, the older trust is admitted and confirmed (operator rule in the revocation runbook).",
+		"Limit of this answer: the floor is the admitted sequence, so a higher sequence that a confirmation saw but no process advanced to is lost if EGS returns to trust older than that sequence before a restart")
+	assertContainsNone(t, "trust floor in the owner document", owner,
+		"The floor refuses older trust from any source",
+		"Ordinary unkeyed Submit is unchanged and still reads trust only at startup.",
+		"ordinary startup still reads `GET /v1/trust-model`")
+	runbook := compactText(mustRead(t, ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md"))
+	assertContainsAll(t, "revocation runbook operator rule", runbook,
+		"Never restore EGS to an older configuration and never lower `publication.update_revision`, for example by putting back an `egs.json` copied before a revocation.",
+		"ES's private reliable-submit path keeps as its floor only the sequence it has admitted, not a higher one it has only seen: if EGS serves older lists that ES's floor still allows (the lists it admitted, or lists under a sequence between those and the revocation's) before a restarted ES admits the revocation, that path admits them and treats them as current.",
+		"To undo a revocation, lift it with step 6 instead.")
+	assertContainsAll(t, "revocation runbook sequence note", runbook,
+		"Steps 2 and 6 raise `publication.update_revision` by one whenever they change the file, because ES refuses changed lists under an unchanged value (`.docs/system_overview/configuration.md`, EGS).")
+	assertContainsAll(t, "revocation runbook live trust", runbook,
+		"### 3. Restart EGS",
+		"ES needs no restart: its next prepare or submit asks EGS for the new list.")
+	assertContainsNone(t, "revocation runbook live trust", runbook,
+		"### 3. Restart EGS, then ES",
+		"A revocation takes effect only after EGS restarts and then ES restarts.",
+		"Steps 2 and 6 leave `publication.update_revision` as it is.")
 }
