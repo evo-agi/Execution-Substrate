@@ -15,6 +15,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -25,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	egscontract "execution-substrate/egs/contract"
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/internal/testutil"
@@ -141,8 +143,9 @@ func TestBuildsItsEGSClientWithTheFieldsESSets(t *testing.T) {
 			"os": "os", "strings": "strings", "time": "time", "tls": "crypto/tls", "url": "net/url", "x509": "crypto/x509",
 		}},
 		{commandRel, "servedRevocations", map[string]string{
-			"egscontract": "execution-substrate/egs/contract", "esconfig": "execution-substrate/es/config", "fmt": "fmt", "http": "net/http", "io": "io",
-			"json": "encoding/json", "os": "os", "time": "time", "tls": "crypto/tls", "url": "net/url", "x509": "crypto/x509",
+			"base64": "encoding/base64", "egscontract": "execution-substrate/egs/contract", "errors": "errors", "esconfig": "execution-substrate/es/config",
+			"fmt": "fmt", "http": "net/http", "io": "io", "os": "os", "rand": "crypto/rand", "time": "time", "tls": "crypto/tls", "url": "net/url",
+			"x509": "crypto/x509",
 		}},
 	} {
 		got, err := packagesNamed(pin.rel, testutil.Read(t, pin.rel), pin.fn)
@@ -713,11 +716,20 @@ const wantServedRevocations = `func servedRevocations(d esconfig.DependencyConfi
 			return http.ErrUseLastResponse
 		},
 	}
-	response, err := client.Get(base.ResolveReference(&url.URL{Path: "/v1/trust-model"}).String())
+	var drawn [egscontract.NoncedTrustModelNonceBytes]byte
+	if _, err := rand.Read(drawn[:]); err != nil {
+		return nil, fmt.Errorf("ask EGS for its list: draw a nonce: %v", err)
+	}
+	nonce := base64.RawURLEncoding.EncodeToString(drawn[:])
+	query := url.Values{egscontract.NoncedTrustModelNonceParameter: {nonce}}
+	response, err := client.Get(base.ResolveReference(&url.URL{Path: egscontract.NoncedTrustModelPath, RawQuery: query.Encode()}).String())
 	if err != nil {
 		return nil, fmt.Errorf("ask EGS for its list: %v", err)
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("ask EGS for its list: EGS does not serve GET %s (it answered 404); upgrade EGS to a build that serves it, then run the command again", egscontract.NoncedTrustModelPath)
+	}
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("ask EGS for its list: EGS answered %d", response.StatusCode)
 	}
@@ -729,20 +741,21 @@ const wantServedRevocations = `func servedRevocations(d esconfig.DependencyConfi
 		return nil, fmt.Errorf("ask EGS for its list: the answer is larger than %d bytes", maxTrustModelBytes)
 	}
 	var answer struct {
-		RuntimeTrust  egscontract.RuntimeTrustPolicy ` + "`" + `json:"runtime_trust"` + "`" + `
-		Algorithm     string                         ` + "`" + `json:"algorithm"` + "`" + `
-		KeyID         string                         ` + "`" + `json:"key_id"` + "`" + `
-		PayloadDigest string                         ` + "`" + `json:"payload_digest"` + "`" + `
-		Signature     string                         ` + "`" + `json:"signature"` + "`" + `
-		Publication   json.RawMessage                ` + "`" + `json:"publication,omitempty"` + "`" + `
+		TrustModel egscontract.NoncedTrustModel ` + "`" + `json:"trust_model"` + "`" + `
+		Algorithm  string                       ` + "`" + `json:"algorithm"` + "`" + `
+		KeyID      string                       ` + "`" + `json:"key_id"` + "`" + `
+		Signature  string                       ` + "`" + `json:"signature"` + "`" + `
 	}
 	if err := decodeStrict(body, &answer); err != nil {
 		return nil, fmt.Errorf("ask EGS for its list: decode the answer: %v", err)
 	}
-	if err := answer.RuntimeTrust.Validate(); err != nil {
+	if answer.TrustModel.Nonce != nonce {
+		return nil, errors.New("ask EGS for its list: EGS answered another nonce")
+	}
+	if _, err := answer.TrustModel.CanonicalBytes(); err != nil {
 		return nil, fmt.Errorf("ask EGS for its list: %v", err)
 	}
-	return answer.RuntimeTrust.Normalized().ArtifactPolicy.RevokedArtifacts, nil
+	return answer.TrustModel.RuntimeTrust.Normalized().ArtifactPolicy.RevokedArtifacts, nil
 }`
 
 // TestLiteralFieldsShapes runs literalFields on small sources: it lists the
@@ -866,8 +879,10 @@ func TestFollowsEveryPlaceESReadsItsParts(t *testing.T) {
 		"es/admission/reliable_submit_operational_admission.go (*Service).confirmOperationalAdmission uses .egsClient in: s.egsClient.client",
 		"es/admission/reliable_submit_operational_admission.go (*Service).operationalAdmissionContent uses .provenanceVerifier in: s.provenanceVerifier",
 		"es/admission/reliable_submit_operational_admission.go (*Service).operationalAdmissionContent uses .provenanceVerifier in: s.provenanceVerifier",
-		"es/admission/service.go (*Service).fetchVerifiedTrustModel uses .egsClient in: s.egsClient.client.Timeout",
-		"es/admission/service.go (*Service).fetchVerifiedTrustModel uses .egsClient in: s.egsClient.get(requestCtx, \"/v1/trust-model\")",
+		"es/admission/service.go (*Service).fetchVerifiedNoncedTrustModel uses .egsClient in: s.egsClient",
+		"es/admission/service.go (*Service).fetchVerifiedNoncedTrustModel uses .egsClient in: s.egsClient.client",
+		"es/admission/service.go (*Service).fetchVerifiedNoncedTrustModel uses .egsClient in: s.egsClient.client.Timeout",
+		"es/admission/service.go (*Service).fetchVerifiedNoncedTrustModel uses .egsClient in: s.egsClient.getWithQuery(requestCtx, egscontract.NoncedTrustModelPath, url.Values{…})",
 		"es/admission/service.go (*Service).prepareArtifactFromEvidenceRecord uses .provenanceVerifier in: s.provenanceVerifier.algorithm",
 		"es/admission/service.go (*Service).prepareArtifactFromEvidenceRecord uses .provenanceVerifier in: s.provenanceVerifier.keyID",
 		"es/admission/service.go (*Service).prepareArtifactFromEvidenceRecord uses .provenanceVerifier in: s.provenanceVerifier.publicKey",
@@ -876,6 +891,12 @@ func TestFollowsEveryPlaceESReadsItsParts(t *testing.T) {
 		"es/admission/service.go NewService uses egsClient in: Service{egsClient: egsClient}",
 		"es/admission/service.go NewService uses provenanceVerifier in: Service{provenanceVerifier: provenanceVerifier}",
 		"es/config/config.go (Config).Validate reads c.Dependencies.ExecutionGovernance in: err := c.Dependencies.ExecutionGovernance.Validate(\"dependencies.execution_governance\")",
+		// The limit on the EGS timeout plus nomad.timeout_seconds (SEC-1,
+		// the revocation runbook's two-minute wait): an es.json above it has
+		// no running ES, which checkInEffect reports. The command reads no
+		// Nomad setting and asks EGS once, so the limit changes nothing it
+		// reads.
+		"es/config/config.go (Config).Validate reads c.Dependencies.ExecutionGovernance in: if c.Dependencies.ExecutionGovernance.TimeoutSeconds+c.Nomad.TimeoutSeconds > MaxEGSAndNomadTimeoutSeconds {",
 		"es/config/config.go (Config).Validate reads c.Verification.Provenance in: err := c.AdmissionPolicy.WorkloadGrants.validateAgainstConfig(\"admission_policy.workload_grants\", c.Verification.Provenance.KeyID, c.Authorization.AllowedSPIFFEPathPrefixes)",
 		"es/config/config.go (Config).Validate reads c.Verification.Provenance in: err := c.Verification.Provenance.Validate(\"verification.provenance\")",
 		"es/config/config.go (package level) tags Dependencies DependenciesConfig `json:\"dependencies\"`",
@@ -1269,8 +1290,8 @@ func partReadSites(sources map[string]string) ([]string, error) {
 // TestBuildsItsVerifierAndReadsEGSsAnswerAsESDoes pins the two other places
 // the command follows ES's code: ES's verifier is built from es/config's
 // Ed25519Key, which provenanceKey also uses, with nothing changed on the
-// way; and the command decodes EGS's answer into the same fields as ES's
-// signedRuntimeTrustResponse (es/admission/service.go). A change on ES's
+// way; and the command decodes EGS's v2 answer into the same fields as ES's
+// signedNoncedTrustModelResponse (es/admission/service.go). A change on ES's
 // side fails here until the command follows it.
 func TestBuildsItsVerifierAndReadsEGSsAnswerAsESDoes(t *testing.T) {
 	const esRel, commandRel = "es/admission/service.go", "scripts/internal/revocationcarryover/main.go"
@@ -1293,7 +1314,7 @@ func TestBuildsItsVerifierAndReadsEGSsAnswerAsESDoes(t *testing.T) {
 			}
 		case *ast.GenDecl:
 			for _, spec := range d.Specs {
-				if typeSpec, ok := spec.(*ast.TypeSpec); ok && typeSpec.Name.Name == "signedRuntimeTrustResponse" {
+				if typeSpec, ok := spec.(*ast.TypeSpec); ok && typeSpec.Name.Name == "signedNoncedTrustModelResponse" {
 					esAnswer, _ = typeSpec.Type.(*ast.StructType)
 				}
 			}
@@ -1329,7 +1350,7 @@ func TestBuildsItsVerifierAndReadsEGSsAnswerAsESDoes(t *testing.T) {
 		return true
 	})
 	if esAnswer == nil || commandAnswer == nil {
-		t.Fatalf("found ES's signedRuntimeTrustResponse: %t, the command's answer struct: %t", esAnswer != nil, commandAnswer != nil)
+		t.Fatalf("found ES's signedNoncedTrustModelResponse: %t, the command's answer struct: %t", esAnswer != nil, commandAnswer != nil)
 	}
 	fields := func(st *ast.StructType) []string {
 		var out []string
@@ -1696,12 +1717,18 @@ func TestReadsEGSsListExactlyWhenESDoes(t *testing.T) {
 	setEGS := func(key string, value any) func(f *fixture) {
 		return func(f *fixture) { f.changeESConfig(func(egs map[string]any) { egs[key] = value }) }
 	}
+	// signed is the running EGS's own answer to a request, signed for that
+	// request's nonce: a v2 answer cannot be replayed under another nonce, so
+	// each stand-in asks EGS again for each request it answers.
+	type signed func(r *http.Request) []byte
 	// standIn answers EGS's address with handler, beside the running EGS, and
 	// points es.json at it with the given timeout.
-	standIn := func(timeoutSeconds int, handler func(f *fixture, signed []byte) http.HandlerFunc) func(f *fixture) {
+	standIn := func(timeoutSeconds int, handler func(f *fixture, answer signed) http.HandlerFunc) func(f *fixture) {
 		return func(f *fixture) {
-			signed := f.signedEGSAnswer()
-			url := f.serveBesideEGS(handler(f, signed), tls.VersionTLS12, 0)
+			answer := func(r *http.Request) []byte {
+				return f.signedEGSAnswer(r.URL.Query().Get(egscontract.NoncedTrustModelNonceParameter))
+			}
+			url := f.serveBesideEGS(handler(f, answer), tls.VersionTLS12, 0)
 			f.changeESConfig(func(egs map[string]any) { egs["base_url"], egs["timeout_seconds"] = url, timeoutSeconds })
 		}
 	}
@@ -1709,20 +1736,20 @@ func TestReadsEGSsListExactlyWhenESDoes(t *testing.T) {
 	// versions from minVersion to maxVersion.
 	speaking := func(minVersion, maxVersion uint16) func(f *fixture) {
 		return func(f *fixture) {
-			signed := f.signedEGSAnswer()
 			url := f.serveBesideEGS(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write(signed)
+				_, _ = w.Write(f.signedEGSAnswer(r.URL.Query().Get(egscontract.NoncedTrustModelNonceParameter)))
 			}, minVersion, maxVersion)
 			f.changeESConfig(func(egs map[string]any) { egs["base_url"] = url })
 		}
 	}
-	serve := func(body []byte, contentLength bool) http.HandlerFunc {
+	serve := func(answer signed, contentLength bool) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/v1/trust-model" {
+			if r.URL.Path != egscontract.NoncedTrustModelPath {
 				http.NotFound(w, r)
 				return
 			}
+			body := answer(r)
 			w.Header().Set("Content-Type", "application/json")
 			if contentLength {
 				w.Header().Set("Content-Length", strconv.Itoa(len(body)))
@@ -1735,14 +1762,17 @@ func TestReadsEGSsListExactlyWhenESDoes(t *testing.T) {
 			_, _ = w.Write(body[1:])
 		}
 	}
-	padded := func(signed []byte, size int) []byte {
-		return append(append([]byte{}, signed...), strings.Repeat(" ", size-len(signed))...)
+	padded := func(answer signed, size int) signed {
+		return func(r *http.Request) []byte {
+			body := answer(r)
+			return append(body, strings.Repeat(" ", size-len(body))...)
+		}
 	}
-	slow := func(delay time.Duration) func(f *fixture, signed []byte) http.HandlerFunc {
-		return func(f *fixture, signed []byte) http.HandlerFunc {
+	slow := func(delay time.Duration) func(f *fixture, answer signed) http.HandlerFunc {
+		return func(f *fixture, answer signed) http.HandlerFunc {
 			return func(w http.ResponseWriter, r *http.Request) {
 				time.Sleep(delay)
-				serve(signed, true)(w, r)
+				serve(answer, true)(w, r)
 			}
 		}
 	}
@@ -1769,35 +1799,39 @@ func TestReadsEGSsListExactlyWhenESDoes(t *testing.T) {
 		{"an EGS that speaks only TLS 1.1", speaking(tls.VersionTLS10, tls.VersionTLS11), false},
 		{"an answer within the timeout", standIn(4, slow(2500*time.Millisecond)), true},
 		{"an answer slower than the timeout", standIn(1, slow(1500*time.Millisecond)), false},
-		{"a redirect to EGS", standIn(5, func(f *fixture, _ []byte) http.HandlerFunc {
-			target := "https://" + f.egs.Addr() + "/v1/trust-model"
+		{"a redirect to EGS", standIn(5, func(f *fixture, _ signed) http.HandlerFunc {
 			return func(w http.ResponseWriter, r *http.Request) {
-				http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+				http.Redirect(w, r, "https://"+f.egs.Addr()+egscontract.NoncedTrustModelPath+"?"+r.URL.RawQuery, http.StatusTemporaryRedirect)
 			}
 		}), false},
-		{"an answer with another status", standIn(5, func(f *fixture, signed []byte) http.HandlerFunc {
+		{"an answer with another status", standIn(5, func(f *fixture, answer signed) http.HandlerFunc {
 			return func(w http.ResponseWriter, r *http.Request) {
+				body := answer(r)
 				w.WriteHeader(http.StatusNonAuthoritativeInfo)
-				_, _ = w.Write(signed)
+				_, _ = w.Write(body)
 			}
 		}), false},
-		{"an answer of exactly 256 KiB", standIn(5, func(f *fixture, signed []byte) http.HandlerFunc {
-			return serve(padded(signed, maxTrustModelBytes), true)
+		{"an answer of exactly 256 KiB", standIn(5, func(f *fixture, answer signed) http.HandlerFunc {
+			return serve(padded(answer, maxTrustModelBytes), true)
 		}), true},
-		{"an answer of exactly 256 KiB, chunked", standIn(5, func(f *fixture, signed []byte) http.HandlerFunc {
-			return serve(padded(signed, maxTrustModelBytes), false)
+		{"an answer of exactly 256 KiB, chunked", standIn(5, func(f *fixture, answer signed) http.HandlerFunc {
+			return serve(padded(answer, maxTrustModelBytes), false)
 		}), true},
-		{"an answer one byte over 256 KiB", standIn(5, func(f *fixture, signed []byte) http.HandlerFunc {
-			return serve(padded(signed, maxTrustModelBytes+1), true)
+		{"an answer one byte over 256 KiB", standIn(5, func(f *fixture, answer signed) http.HandlerFunc {
+			return serve(padded(answer, maxTrustModelBytes+1), true)
 		}), false},
-		{"an answer one byte over 256 KiB, chunked", standIn(5, func(f *fixture, signed []byte) http.HandlerFunc {
-			return serve(padded(signed, maxTrustModelBytes+1), false)
+		{"an answer one byte over 256 KiB, chunked", standIn(5, func(f *fixture, answer signed) http.HandlerFunc {
+			return serve(padded(answer, maxTrustModelBytes+1), false)
 		}), false},
-		{"an answer with a field ES does not read", standIn(5, func(f *fixture, signed []byte) http.HandlerFunc {
-			return serve(append([]byte(`{"revoked_artifacts":[],`), signed[1:]...), true)
+		{"an answer with a field ES does not read", standIn(5, func(f *fixture, answer signed) http.HandlerFunc {
+			return serve(func(r *http.Request) []byte { return append([]byte(`{"revoked_artifacts":[],`), answer(r)[1:]...) }, true)
 		}), false},
-		{"an answer with trailing data", standIn(5, func(f *fixture, signed []byte) http.HandlerFunc {
-			return serve(append(append([]byte{}, signed...), []byte("{}")...), true)
+		{"an answer with trailing data", standIn(5, func(f *fixture, answer signed) http.HandlerFunc {
+			return serve(func(r *http.Request) []byte { return append(answer(r), []byte("{}")...) }, true)
+		}), false},
+		// EGS's own signed answer, to a nonce the request did not send.
+		{"an answer to another nonce", standIn(5, func(f *fixture, _ signed) http.HandlerFunc {
+			return serve(func(*http.Request) []byte { return f.signedEGSAnswer(strings.Repeat("A", 43)) }, true)
 		}), false},
 	}
 	for _, tc := range cases {
@@ -1851,8 +1885,9 @@ func esStartsFrom(t *testing.T, path string) error {
 	return nil
 }
 
-// signedEGSAnswer is the running EGS's answer to ES, as EGS signed it.
-func (f *fixture) signedEGSAnswer() []byte {
+// signedEGSAnswer is the running EGS's v2 answer to a request with nonce, as
+// EGS signed it.
+func (f *fixture) signedEGSAnswer(nonce string) []byte {
 	f.t.Helper()
 	certificate, err := tls.LoadX509KeyPair(f.pki.esCertPath, f.pki.esKeyPath)
 	if err != nil {
@@ -1864,7 +1899,8 @@ func (f *fixture) signedEGSAnswer() []byte {
 	}
 	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: egsServerName, Certificates: []tls.Certificate{certificate}}}
 	defer transport.CloseIdleConnections()
-	response, err := (&http.Client{Transport: transport, Timeout: 5 * time.Second}).Get("https://" + f.egs.Addr() + "/v1/trust-model")
+	response, err := (&http.Client{Transport: transport, Timeout: 5 * time.Second}).Get("https://" + f.egs.Addr() + egscontract.NoncedTrustModelPath + "?" +
+		url.Values{egscontract.NoncedTrustModelNonceParameter: {nonce}}.Encode())
 	if err != nil {
 		f.t.Fatal(err)
 	}

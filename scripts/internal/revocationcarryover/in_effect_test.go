@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	egscontract "execution-substrate/egs/contract"
 )
 
 // carriedOverRevocations is the list of a host whose two schema v1
@@ -278,21 +280,25 @@ func TestIsNotInEffectWhileEGSOrESIsNotActive(t *testing.T) {
 	requireLines(t, out, notInEffectVerdict)
 }
 
-// egsAnswer is a trust-model answer in EGS's shape, holding the fixture's
-// egs.json list.
-func (f *fixture) egsAnswer(extra map[string]any) map[string]any {
+// egsAnswer is a v2 trust-model answer in EGS's shape to a request with
+// nonce, holding the fixture's egs.json list under its update_revision. Its
+// signature is not EGS's: the command does not check it (servedRevocations).
+func (f *fixture) egsAnswer(nonce string, extra map[string]any) map[string]any {
 	f.t.Helper()
 	var config map[string]any
 	if err := json.Unmarshal(mustRead(f.t, f.egsPath), &config); err != nil {
 		f.t.Fatal(err)
 	}
 	answer := map[string]any{
-		"runtime_trust":  config["runtime_trust"],
-		"algorithm":      "ed25519",
-		"key_id":         egsSignerKeyID,
-		"payload_digest": "sha256:" + strings.Repeat("ab", 32),
-		"signature":      "c2lnbmF0dXJl",
-		"publication":    config["publication"],
+		"trust_model": map[string]any{
+			"format":        egscontract.NoncedTrustModelFormat,
+			"nonce":         nonce,
+			"runtime_trust": config["runtime_trust"],
+			"sequence":      config["publication"].(map[string]any)["update_revision"],
+		},
+		"algorithm": "ed25519",
+		"key_id":    egsSignerKeyID,
+		"signature": "c2lnbmF0dXJl",
 	}
 	for key, value := range extra {
 		answer[key] = value
@@ -301,14 +307,26 @@ func (f *fixture) egsAnswer(extra map[string]any) map[string]any {
 }
 
 func TestRefusesUnitStatesAndEGSAnswersItCannotRead(t *testing.T) {
-	answer := func(f *fixture, body []byte) http.HandlerFunc {
+	// answer serves body(nonce) for each request, nonce being the one the
+	// request sent.
+	answer := func(f *fixture, body func(nonce string) []byte) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/v1/trust-model" || len(r.TLS.PeerCertificates) == 0 || r.TLS.PeerCertificates[0].URIs[0].String() != esCallerID {
+			if r.URL.Path != egscontract.NoncedTrustModelPath || len(r.TLS.PeerCertificates) == 0 || r.TLS.PeerCertificates[0].URIs[0].String() != esCallerID {
 				http.Error(w, "unexpected request", http.StatusTeapot)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write(body)
+			_, _ = w.Write(body(r.URL.Query().Get(egscontract.NoncedTrustModelNonceParameter)))
+		}
+	}
+	// shaped is the fake answer to each nonce, changed by change.
+	shaped := func(f *fixture, change func(nonce string, answer map[string]any)) func(string) []byte {
+		return func(nonce string) []byte {
+			body := f.egsAnswer(nonce, nil)
+			if change != nil {
+				change(nonce, body)
+			}
+			return mustMarshal(t, body)
 		}
 	}
 	cases := []struct {
@@ -339,21 +357,42 @@ func TestRefusesUnitStatesAndEGSAnswersItCannotRead(t *testing.T) {
 		}, "ask EGS for its list: "},
 		{"EGS not listening", func(f *fixture) { f.stopEGS() }, "ask EGS for its list: "},
 		{"an answer with a field ES does not read", func(f *fixture) {
-			f.serveAsEGS(answer(f, mustMarshal(t, f.egsAnswer(map[string]any{"revoked_artifacts": []string{}}))))
+			f.serveAsEGS(answer(f, shaped(f, func(_ string, a map[string]any) { a["revoked_artifacts"] = []string{} })))
 		}, `ask EGS for its list: decode the answer: json: unknown field "revoked_artifacts"`},
 		{"an answer with trailing data", func(f *fixture) {
-			f.serveAsEGS(answer(f, append(mustMarshal(t, f.egsAnswer(nil)), []byte("{}")...)))
+			f.serveAsEGS(answer(f, func(nonce string) []byte { return append(shaped(f, nil)(nonce), []byte("{}")...) }))
 		}, "ask EGS for its list: decode the answer: trailing data"},
 		{"an answer larger than ES reads", func(f *fixture) {
-			body := mustMarshal(t, f.egsAnswer(nil))
-			body = append(body, []byte(strings.Repeat(" ", maxTrustModelBytes+1-len(body)))...)
-			f.serveAsEGS(answer(f, body))
+			f.serveAsEGS(answer(f, func(nonce string) []byte {
+				body := shaped(f, nil)(nonce)
+				return append(body, []byte(strings.Repeat(" ", maxTrustModelBytes+1-len(body)))...)
+			}))
 		}, "ask EGS for its list: the answer is larger than 262144 bytes"},
 		{"an answer whose list EGS would refuse", func(f *fixture) {
-			bad := f.egsAnswer(nil)
-			bad["runtime_trust"].(map[string]any)["artifact_policy"] = map[string]any{"revoked_artifacts": []string{strings.ToUpper(operatorV1Digest)}}
-			f.serveAsEGS(answer(f, mustMarshal(t, bad)))
+			f.serveAsEGS(answer(f, shaped(f, func(_ string, a map[string]any) {
+				a["trust_model"].(map[string]any)["runtime_trust"].(map[string]any)["artifact_policy"] = map[string]any{"revoked_artifacts": []string{strings.ToUpper(operatorV1Digest)}}
+			})))
 		}, "ask EGS for its list: "},
+		{"an answer to another nonce", func(f *fixture) {
+			f.serveAsEGS(answer(f, shaped(f, func(_ string, a map[string]any) { a["trust_model"].(map[string]any)["nonce"] = strings.Repeat("A", 43) })))
+		}, "ask EGS for its list: EGS answered another nonce"},
+		{"an answer in another format", func(f *fixture) {
+			f.serveAsEGS(answer(f, shaped(f, func(_ string, a map[string]any) {
+				a["trust_model"].(map[string]any)["format"] = "execution-substrate.egs-trust-model/v1"
+			})))
+		}, "ask EGS for its list: trust model format must be"},
+		{"an answer under sequence 0", func(f *fixture) {
+			f.serveAsEGS(answer(f, shaped(f, func(_ string, a map[string]any) { a["trust_model"].(map[string]any)["sequence"] = 0 })))
+		}, "ask EGS for its list: trust model sequence must be between 1 and"},
+		{"a v1 answer", func(f *fixture) {
+			f.serveAsEGS(answer(f, shaped(f, func(_ string, a map[string]any) {
+				a["runtime_trust"] = a["trust_model"].(map[string]any)["runtime_trust"]
+				delete(a, "trust_model")
+			})))
+		}, `ask EGS for its list: decode the answer: json: unknown field "runtime_trust"`},
+		{"an EGS without the v2 trust route", func(f *fixture) {
+			f.serveAsEGS(func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
+		}, "ask EGS for its list: EGS does not serve GET /v2/trust-model (it answered 404); upgrade EGS to a build that serves it, then run the command again"},
 		{"a redirect", func(f *fixture) {
 			f.serveAsEGS(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/elsewhere", http.StatusFound) })
 		}, "ask EGS for its list: EGS answered 302"},
@@ -390,13 +429,9 @@ func TestRefusesUnitStatesAndEGSAnswersItCannotRead(t *testing.T) {
 	// for its one change.
 	f := newFixture(t)
 	f.revoke(carriedOverRevocations...)
-	f.serveAsEGS(answer(f, mustMarshal(t, f.egsAnswer(nil))))
+	f.serveAsEGS(answer(f, shaped(f, nil)))
 	if code, out, errOut := f.run(); code != 0 {
 		t.Fatalf("the stand-in EGS's own answer: exit %d, stderr %q:\n%s", code, errOut, out)
-	}
-	f.serveAsEGS(answer(f, mustMarshal(t, f.egsAnswer(map[string]any{"publication": nil}))))
-	if code, out, errOut := f.run(); code != 0 {
-		t.Fatalf("an answer without publication: exit %d, stderr %q:\n%s", code, errOut, out)
 	}
 }
 

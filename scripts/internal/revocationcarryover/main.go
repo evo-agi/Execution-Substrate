@@ -24,14 +24,16 @@
 // applies, Go's encoding/json included (it escapes &, <, > and other
 // characters that a hand-written JSON text would not).
 //
-// A revocation is in effect only once EGS serves it and ES has fetched it:
-// EGS reads egs.json only when it starts, and ES fetches EGS's list only when
-// it starts (Revoke runbook, step 3). So the command also asks systemd whether
-// EGS and ES run and ES started after EGS, and asks the running EGS for the
-// list it serves, with the EGS client settings of es.json, as ES does when it
-// starts. It asks systemd again once EGS has answered: an EGS or ES that
-// restarted or changed state while it ran is reported, since the list it read
-// may then not be the one ES holds.
+// A revocation is in effect only once EGS serves it and ES has fetched it.
+// EGS reads egs.json only when it starts. An ES that asks EGS at each request
+// fetches the list at its next request; an older ES fetched it only when it
+// started (Revoke runbook, "What is it?" and step 7), and the command cannot
+// tell which ES the host runs. So it also asks systemd whether EGS and ES run
+// and ES started after EGS, and asks the running EGS for the list it serves,
+// with the EGS client settings of es.json, on the route ES reads: the v2
+// trust model, with a fresh nonce. It asks systemd again once EGS has
+// answered: an EGS or ES that restarted or changed state while it ran is
+// reported, since the list it read may then not be the one ES holds.
 //
 // It reads ARS's current index and every AGS signing key backup the rotation
 // tool left (each holds the ARS index and the ES config it retired, and the
@@ -57,6 +59,7 @@ package main
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -514,14 +517,21 @@ func loadHostESConfig(path string) (verifier, esconfig.DependencyConfig, error) 
 	return key, egs, nil
 }
 
-// servedRevocations asks the running EGS for the runtime trust it serves,
-// with the client ES builds from the same settings when it starts
-// (es/admission/service.go, newDependencyClient and fetchVerifiedTrustModel),
-// and returns its revoked artifact digests. TestReadsEGSsListExactlyWhenESDoes
-// runs ES's own start beside it on the same es.json,
-// TestAppliesEveryEGSClientSettingOfES fails when ES's settings gain a field,
-// and TestBuildsItsEGSClientWithTheFieldsESSets fails when ES's client, its
-// transport or its TLS config sets a field this one does not, or the reverse.
+// servedRevocations asks the running EGS for the runtime trust it serves, on
+// EGS's v2 trust model route with a nonce drawn for this request, with the
+// client ES builds from the same settings (es/admission/service.go,
+// newDependencyClient and fetchVerifiedNoncedTrustModel), and returns its
+// revoked artifact digests. Like ES, it refuses an answer that is not
+// strictly the v2 shape, that answers another nonce, or whose format,
+// sequence or lists are outside their rules. Unlike ES, it does not check
+// EGS's signature, for it reads no verification.trust_model: it relies on
+// EGS's TLS identity, as it did on the v1 route. An EGS that answers 404
+// predates the v2 route, and the command says to upgrade it.
+// TestReadsEGSsListExactlyWhenESDoes runs ES's own start beside it on the
+// same es.json, TestAppliesEveryEGSClientSettingOfES fails when ES's settings
+// gain a field, and TestBuildsItsEGSClientWithTheFieldsESSets fails when ES's
+// client, its transport or its TLS config sets a field this one does not, or
+// the reverse.
 func servedRevocations(d esconfig.DependencyConfig) ([]string, error) {
 	certificate, err := tls.LoadX509KeyPair(d.ClientCertFile, d.ClientKeyFile)
 	if err != nil {
@@ -553,11 +563,20 @@ func servedRevocations(d esconfig.DependencyConfig) ([]string, error) {
 			return http.ErrUseLastResponse
 		},
 	}
-	response, err := client.Get(base.ResolveReference(&url.URL{Path: "/v1/trust-model"}).String())
+	var drawn [egscontract.NoncedTrustModelNonceBytes]byte
+	if _, err := rand.Read(drawn[:]); err != nil {
+		return nil, fmt.Errorf("ask EGS for its list: draw a nonce: %v", err)
+	}
+	nonce := base64.RawURLEncoding.EncodeToString(drawn[:])
+	query := url.Values{egscontract.NoncedTrustModelNonceParameter: {nonce}}
+	response, err := client.Get(base.ResolveReference(&url.URL{Path: egscontract.NoncedTrustModelPath, RawQuery: query.Encode()}).String())
 	if err != nil {
 		return nil, fmt.Errorf("ask EGS for its list: %v", err)
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("ask EGS for its list: EGS does not serve GET %s (it answered 404); upgrade EGS to a build that serves it, then run the command again", egscontract.NoncedTrustModelPath)
+	}
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("ask EGS for its list: EGS answered %d", response.StatusCode)
 	}
@@ -569,20 +588,21 @@ func servedRevocations(d esconfig.DependencyConfig) ([]string, error) {
 		return nil, fmt.Errorf("ask EGS for its list: the answer is larger than %d bytes", maxTrustModelBytes)
 	}
 	var answer struct {
-		RuntimeTrust  egscontract.RuntimeTrustPolicy `json:"runtime_trust"`
-		Algorithm     string                         `json:"algorithm"`
-		KeyID         string                         `json:"key_id"`
-		PayloadDigest string                         `json:"payload_digest"`
-		Signature     string                         `json:"signature"`
-		Publication   json.RawMessage                `json:"publication,omitempty"`
+		TrustModel egscontract.NoncedTrustModel `json:"trust_model"`
+		Algorithm  string                       `json:"algorithm"`
+		KeyID      string                       `json:"key_id"`
+		Signature  string                       `json:"signature"`
 	}
 	if err := decodeStrict(body, &answer); err != nil {
 		return nil, fmt.Errorf("ask EGS for its list: decode the answer: %v", err)
 	}
-	if err := answer.RuntimeTrust.Validate(); err != nil {
+	if answer.TrustModel.Nonce != nonce {
+		return nil, errors.New("ask EGS for its list: EGS answered another nonce")
+	}
+	if _, err := answer.TrustModel.CanonicalBytes(); err != nil {
 		return nil, fmt.Errorf("ask EGS for its list: %v", err)
 	}
-	return answer.RuntimeTrust.Normalized().ArtifactPolicy.RevokedArtifacts, nil
+	return answer.TrustModel.RuntimeTrust.Normalized().ArtifactPolicy.RevokedArtifacts, nil
 }
 
 func loadRevokedArtifacts(path string) ([]string, error) {
