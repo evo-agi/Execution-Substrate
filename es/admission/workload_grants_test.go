@@ -798,10 +798,12 @@ func TestARunNoGrantNamesReachesNoContentPolicyWhateverItsRuntimeProfile(t *test
 //   - in es/admission, FromDelivery is used once: called by
 //     newSyntheticCallerFact with its own parameter, which it never changes;
 //   - outside tests, newSyntheticCallerFact is used once: called by
-//     operatePrivateHandoff with peer.String() for its spiffeid.ID
-//     parameter peer, which the function never assigns, redeclares or takes
-//     the address of. Synthetic replays get their caller fact from their own
-//     caller, which today is only tests;
+//     newOperationalDomain with caller.String() for its spiffeid.ID
+//     parameter caller, which the function never assigns, redeclares or
+//     takes the address of. The domain keeps that fact, and
+//     operatePrivateHandoff hands it to a delivery only when the
+//     authenticated peer is that caller. Synthetic replays get their caller
+//     fact from their own caller, which today is only tests;
 //   - no non-test Go file outside es/admission names
 //     AuthenticatedCallerPrincipal, which reads the grant caller back.
 //
@@ -1015,19 +1017,19 @@ func TestOnlyAConnectionOrADeliveryMakesAGrantCaller(t *testing.T) {
 					case "newSyntheticCallerFact":
 						factUses++
 						args, called := callArgs[node]
-						ok := called && function.Name.Name == "operatePrivateHandoff" && len(args) == 1 && function.Body != nil
+						ok := called && function.Recv == nil && function.Name.Name == "newOperationalDomain" && len(args) == 1 && function.Body != nil
 						if ok {
 							ok = false
 							if inner, isCall := args[0].(*ast.CallExpr); isCall && len(inner.Args) == 0 {
 								if selector, isSelector := inner.Fun.(*ast.SelectorExpr); isSelector && selector.Sel.Name == "String" {
-									if peer, isIdent := selector.X.(*ast.Ident); isIdent {
-										ok = params[peer.Name] == "spiffeid.ID" && !assigned(function.Body, peer.Name)
+									if caller, isIdent := selector.X.(*ast.Ident); isIdent {
+										ok = caller.Name == "caller" && params[caller.Name] == "spiffeid.ID" && !assigned(function.Body, caller.Name)
 									}
 								}
 							}
 						}
 						if !ok {
-							t.Errorf("%s makes a delivery caller fact other than from operatePrivateHandoff's unchanged authenticated peer", function.Name.Name)
+							t.Errorf("%s makes a delivery caller fact other than from newOperationalDomain's unchanged caller", function.Name.Name)
 						}
 					}
 				}

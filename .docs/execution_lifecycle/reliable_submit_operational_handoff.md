@@ -233,7 +233,10 @@ A row that holds a receipt or a refusal record answers `accepted` or
 `rejected` for the life of the installation once it expires, and its custody
 object may then be gone. So before such a row expires, expiry verifies the
 receipt or the refusal record against the row's authenticated custody
-original, as a resend does. If that evidence does not verify, that row never
+original, as a resend does. The job it checks them against names the same
+run submitter as the resend's: the one caller whose deliveries the private
+path accepts, so the caller of every claim it holds. If that evidence does
+not verify, that row never
 expires: it stays active and keeps answering an integrity failure, while the
 other rows of the batch still expire, so such a row never holds expiry back. A
 row whose evidence was written under a binding or envelope key that the expiry
