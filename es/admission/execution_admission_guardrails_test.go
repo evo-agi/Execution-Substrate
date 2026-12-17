@@ -2,7 +2,6 @@ package admission
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -365,10 +364,11 @@ func TestFiniteSemanticShapeGuardrails(t *testing.T) {
 		{label: "host context constructor", name: "newHostMaterializationContext", want: map[string]int{"es/admission/resolved_execution_plan.go:Service.resolveExecutionForSubmit": 1, "es/admission/reliable_submit_replay_hydration.go:privateReplayReader.placement": 1, "es/admission/reliable_submit_operational_format.go:verifyOperationalOriginal": 1}},
 		{label: "semantic plan constructor", name: "newResolvedExecutionPlan", want: map[string]int{"es/admission/resolved_execution_plan.go:Service.resolveExecutionForSubmit": 1, "es/admission/reliable_submit_replay_hydration.go:decodePrivateReplayOriginal": 1, "es/admission/reliable_submit_operational_format.go:verifyOperationalOriginal": 1}},
 		{label: "typed command constructor", name: "newResolvedRuntimeCommand", want: map[string]int{"es/admission/resolved_execution_plan.go:Service.resolveExecutionForSubmit": 1}},
-		{label: "run projection constructor", name: "newResolvedRunProjection", want: map[string]int{"es/admission/submit.go:Service.Submit": 1, "es/admission/reliable_submit_operational_handoff.go:Service.advanceOperational": 1, "es/admission/reliable_submit_operational_provider.go:operationalProvider.fits": 1}},
+		{label: "run projection constructor", name: "newResolvedRunProjection", want: map[string]int{"es/admission/submit.go:Service.Submit": 1, "es/admission/reliable_submit_operational_handoff.go:Service.advanceOperational": 1, "es/admission/reliable_submit_operational_handoff.go:operationalDomain.operationalJobOf": 1, "es/admission/reliable_submit_operational_provider.go:operationalProvider.fits": 1}},
 		{label: "provider projection constructor", method: true, receiver: "resolvedRunProjection", name: "nomadJobProjection", want: map[string]int{"es/admission/submit.go:Service.Submit": 1, "es/admission/reliable_submit_operational_provider.go:operationalProvider.project": 1}},
 		{label: "Nomad job builder", name: "buildNomadJobSpec", want: map[string]int{"es/admission/submit.go:Service.Submit": 1, "es/admission/reliable_submit_operational_provider.go:operationalProvider.project": 1}},
 		{label: "Nomad registration", method: true, receiver: "nomadClient", name: "submitJob", want: map[string]int{"es/admission/submit.go:Service.Submit": 1}},
+		{label: "post-freeze trust recheck", method: true, receiver: "Service", name: "recheckTrustBeforeRegister", want: map[string]int{"es/admission/submit.go:Service.Submit": 1}},
 	}
 	for _, inventory := range inventories {
 		references := mergedProductionReferences(t, views, "execution-substrate/es/admission", func(pkg *typedProductionPackage) types.Object {
@@ -388,6 +388,62 @@ func TestFiniteSemanticShapeGuardrails(t *testing.T) {
 		}
 		if err := validatePlanPostFreezeClosure(pkg, planExpectedPostFreezeInventory(view.target)); err != nil {
 			t.Fatalf("%s: %v", view.target, err)
+		}
+	}
+}
+
+// Submit's second trust read is the post-freeze closure's one reviewed read
+// of live Service state (planBuildPostFreezeClosure records the call and does
+// not descend). So this test pins what it may do: take only the request
+// context and the frozen trust subjects, return only a refusal, and call
+// nothing but the ordinary trust read, the trust rule, the mount remapping
+// and the log line.
+func TestPostFreezeTrustRecheckOnlyRefuses(t *testing.T) {
+	views := loadTypedProductionPackages(t, "./es/admission")
+	for _, view := range views {
+		pkg := requireTypedProductionPackage(t, view.packages, "execution-substrate/es/admission")
+		method := requirePackageMethod(t, pkg, "Service", "recheckTrustBeforeRegister")
+		signature := method.Type().(*types.Signature)
+		if got := signature.Params().String() + " " + signature.Results().String(); got != "(ctx context.Context, subjects []execution-substrate/es/admission.admittedTrustSubject) (*execution-substrate/es/admission.Error)" {
+			t.Fatalf("%s: recheckTrustBeforeRegister signature %s", view.target, got)
+		}
+		var declaration *ast.FuncDecl
+		for _, file := range pkg.files {
+			for _, decl := range file.Decls {
+				if function, ok := decl.(*ast.FuncDecl); ok && pkg.info.Defs[function.Name] == method {
+					declaration = function
+				}
+			}
+		}
+		if declaration == nil || declaration.Body == nil {
+			t.Fatalf("%s: recheckTrustBeforeRegister declaration is absent", view.target)
+		}
+		calls := map[string]int{}
+		ast.Inspect(declaration.Body, func(node ast.Node) bool {
+			if _, ok := node.(*ast.FuncLit); ok {
+				t.Fatalf("%s: recheckTrustBeforeRegister holds a function literal", view.target)
+			}
+			if selector, ok := node.(*ast.SelectorExpr); ok {
+				if selection := pkg.info.Selections[selector]; selection != nil && selection.Kind() == types.FieldVal {
+					if receiver := selection.Recv(); receiver.String() == "*execution-substrate/es/admission.Service" || receiver.String() == "execution-substrate/es/admission.Service" {
+						t.Fatalf("%s: recheckTrustBeforeRegister reads Service field %s itself; only currentTrustModel may", view.target, selector.Sel.Name)
+					}
+				}
+			}
+			call, ok := node.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			object := planCallObject(pkg, call)
+			if object == nil {
+				t.Fatalf("%s: recheckTrustBeforeRegister makes a dynamic call", view.target)
+			}
+			calls[object.Name()]++
+			return true
+		})
+		want := map[string]int{"len": 1, "currentTrustModel": 1, "Printf": 1, "enforceTrustModel": 1, "remapMountArtifactPreparationError": 1}
+		if !reflect.DeepEqual(calls, want) {
+			t.Fatalf("%s: recheckTrustBeforeRegister calls %v, want %v", view.target, calls, want)
 		}
 	}
 }
@@ -1160,10 +1216,10 @@ func validatePlanStructInventories(sources map[string]string) error {
 			"privateExecutionValue", "stagingRootDir:string", "resultsRootDir:string", "spireSourceDir:string", "datacenter:string",
 		},
 		"resolvedRunProjection": {
-			"privateExecutionValue", "runID:string", "jobID:string", "layout:executionPackageLayout", "runtimeCommand:resolvedRuntimeCommand", "runtimeImage:string", "environment:map[string]string", "mounts:[]resolvedMountPlan", "networkMode:string", "resources:resolvedTaskResources", "runtimeMountInputs:resolvedRuntimeMountInputs", "jobEnvelope:resolvedJobEnvelope", "datacenters:[]string", "artifactDigest:string", "derivationDigest:string", "outputID:string", "authorityHandoff:executionAuthorityHandoffProjection",
+			"privateExecutionValue", "runID:string", "jobID:string", "submitter:grantcaller.Caller", "layout:executionPackageLayout", "runtimeCommand:resolvedRuntimeCommand", "runtimeImage:string", "environment:map[string]string", "mounts:[]resolvedMountPlan", "networkMode:string", "resources:resolvedTaskResources", "runtimeMountInputs:resolvedRuntimeMountInputs", "jobEnvelope:resolvedJobEnvelope", "datacenters:[]string", "artifactDigest:string", "derivationDigest:string", "outputID:string", "authorityHandoff:executionAuthorityHandoffProjection",
 		},
 		"resolvedNomadJobProjection": {
-			"privateExecutionValue", "runID:string", "jobID:string", "layout:executionPackageLayout", "runtimeCommand:resolvedRuntimeCommand", "runtimeImage:string", "environment:map[string]string", "stagedMounts:[]stagedRuntimeMount", "networkMode:string", "resources:resolvedTaskResources", "runtimeMountInputs:resolvedRuntimeMountInputs", "jobEnvelope:resolvedJobEnvelope", "datacenters:[]string", "artifactDigest:string", "derivationDigest:string", "outputID:string", "authorityMetadata:executionAuthorityMetadataProjection",
+			"privateExecutionValue", "runID:string", "jobID:string", "submitter:grantcaller.Caller", "layout:executionPackageLayout", "runtimeCommand:resolvedRuntimeCommand", "runtimeImage:string", "environment:map[string]string", "stagedMounts:[]stagedRuntimeMount", "networkMode:string", "resources:resolvedTaskResources", "runtimeMountInputs:resolvedRuntimeMountInputs", "jobEnvelope:resolvedJobEnvelope", "datacenters:[]string", "artifactDigest:string", "mountArtifactDigests:string", "derivationDigest:string", "outputID:string", "authorityMetadata:executionAuthorityMetadataProjection",
 		},
 	}
 	got := make(map[string][]string, len(want))
@@ -1740,7 +1796,7 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			functionName: "qualifyExecutionRoots",
 			want: map[string]int{
 				"es/admission/execution_roots.go:provisionExecutionRoots":          3,
-				"es/admission/results.go:Service.readRetainedResultBundle":         1,
+				"es/admission/results.go:Service.readRetainedResultPair":           1,
 				"es/admission/results.go:Service.reconcileRetainedResultArtifacts": 1,
 				"es/admission/results.go:Service.retainTerminalResultWithHooks":    1,
 				"es/admission/submit.go:Service.Submit":                            1,
@@ -1787,7 +1843,7 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 		{
 			label:        "existing retained-result opener",
 			functionName: "openExistingRetainedResultDirectory",
-			want:         map[string]int{"es/admission/results.go:Service.readRetainedResultBundle": 1},
+			want:         map[string]int{"es/admission/results.go:Service.readRetainedRunPair": 1},
 		},
 		{
 			label:        "create-capable retained-result opener",
@@ -2374,6 +2430,8 @@ func TestExecutionSubstrateProductionHasNoA3LeaseRegistryOrPoisonDesign(t *testi
 		"execution-substrate/es/admission/internal/reliablesubmit:OperationalOriginalView.life:*reliablesubmit.progressOriginalLifetime",
 		"execution-substrate/es/admission/internal/reliablesubmit:OperationalPositiveProof.access:*reliablesubmit.OperationalAccess",
 		"execution-substrate/es/admission/internal/reliablesubmit:OperationalPositiveProof.self:*reliablesubmit.OperationalPositiveProof",
+		"execution-substrate/es/admission/internal/reliablesubmit:OperationalRefusalRecord.access:*reliablesubmit.OperationalAccess",
+		"execution-substrate/es/admission/internal/reliablesubmit:OperationalRefusalRecord.self:*reliablesubmit.OperationalRefusalRecord",
 		"execution-substrate/es/admission/internal/reliablesubmit:OperationalStageProof.access:*reliablesubmit.OperationalAccess",
 		"execution-substrate/es/admission/internal/reliablesubmit:OperationalStageProof.self:*reliablesubmit.OperationalStageProof",
 		"execution-substrate/es/admission/internal/reliablesubmit:PrivateReplayProgressCustody.mu:sync.RWMutex",
@@ -2510,8 +2568,7 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			fieldName:  "mu",
 			want: map[string]int{
 				"es/admission/service.go:NewService|zero-initializer":                                       1,
-				"es/admission/service.go:Service.Health":                                                    2,
-				"es/admission/service.go:Service.Initialize":                                                3,
+				"es/admission/service.go:Service.Initialize":                                                4,
 				"es/admission/service.go:Service.currentTrustModel":                                         2,
 				"es/admission/reliable_submit_operational_admission.go:Service.installOperationalAdmission": 4,
 			},
@@ -2542,11 +2599,21 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			fieldName:  "trustModel",
 			want: map[string]int{
 				"es/admission/service.go:NewService|zero-initializer":                                       1,
-				"es/admission/service.go:Service.Health":                                                    1,
-				"es/admission/service.go:Service.Initialize":                                                1,
-				"es/admission/service.go:Service.currentTrustModel":                                         2,
+				"es/admission/service.go:Service.acceptTrustModel":                                          2,
 				"es/admission/reliable_submit_operational_admission.go:Service.installOperationalAdmission": 2,
 				"es/admission/reliable_submit_operational_admission.go:Service.operationalAdmissionContent": 4,
+			},
+		},
+		{
+			// Only acceptTrustModel compares and moves the sequence of the
+			// newest trust model, together with its lists.
+			label:      "admission protected trust sequence",
+			importPath: "execution-substrate/es/admission",
+			typeName:   "Service",
+			fieldName:  "trustSequence",
+			want: map[string]int{
+				"es/admission/service.go:NewService|zero-initializer": 1,
+				"es/admission/service.go:Service.acceptTrustModel":    5,
 			},
 		},
 		{
@@ -2621,6 +2688,7 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalCustody.ConfigureOperationalPrestageProofForProof":  2,
 				"es/admission/internal/reliablesubmit/operational_admission.go:OperationalCustody.operationalAdmissionWrite":                2,
 				"es/admission/internal/reliablesubmit/operational_admission.go:OperationalCustody.ConfigureOperationalReleaseProofForProof": 2,
+				"es/admission/internal/reliablesubmit/operational_retention.go:OperationalCustody.ExpireOperational":                        2,
 			},
 		},
 		{
@@ -2629,12 +2697,15 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			typeName:   "OperationalAccess",
 			fieldName:  "busy",
 			want: map[string]int{
-				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalCustody.WithOperationalOriginal|zero-initializer": 1,
-				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.Prestage":                                  2,
-				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.applyOperational":                          2,
-				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.BindVerifiedOperationalObservation":        2,
-				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.VerifyOperationalReceipt":                  2,
-				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.canBind":                                   2,
+				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalCustody.WithOperationalOriginal|zero-initializer":       1,
+				"es/admission/internal/reliablesubmit/operational_retention.go:OperationalCustody.operationalTerminalVerifies|zero-initializer": 1,
+				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.Prestage":                                        2,
+				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.applyOperational":                                2,
+				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.BindVerifiedOperationalObservation":              2,
+				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.VerifyOperationalReceipt":                        2,
+				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.BindOperationalRefusal":                          2,
+				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.VerifyOperationalRefusal":                        2,
+				"es/admission/internal/reliablesubmit/operational_handoff.go:OperationalAccess.canBind":                                         2,
 			},
 		},
 		{
@@ -2741,15 +2812,20 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			admission + "Service.confirmOperationalAdmission|read": 2, admission + "Service.currentOperationalAdmission|read": 1,
 		}},
 		{"Service", "operationalProof", map[string]int{service + "NewService|zero-initializer": 1, admission + "Service.installOperationalAdmission|read": 1}},
-		// What a confirmation asks, and with which key it verifies the answer,
-		// and what commissioning reads its content from. Each is set once, by
-		// the literal in NewService.
+		// The release of the build is read once, by the literal in NewService,
+		// and enters only the admission content.
+		{"Service", "operationalRelease", map[string]int{
+			service + "NewService|initializer": 1, admission + "Service.operationalAdmissionContent|read": 1,
+		}},
+		// What a confirmation, a commission and an advance ask, with which key
+		// each verifies the answer, and what commissioning reads its content
+		// from. Each is set once, by the literal in NewService.
 		{"Service", "egsClient", map[string]int{
-			service + "NewService|initializer": 1, service + "Service.fetchVerifiedTrustModel|read": 2,
+			service + "NewService|initializer": 1, service + "Service.fetchVerifiedNoncedTrustModel|read": 4,
 			admission + "Service.confirmOperationalAdmission|read": 2,
 		}},
 		{"Service", "trustModelVerifier", map[string]int{
-			service + "NewService|initializer": 1, service + "Service.verifyTrustModelEnvelope|read": 3,
+			service + "NewService|initializer": 1, service + "Service.fetchVerifiedNoncedTrustModel|read": 2,
 			admission + "Service.confirmOperationalAdmission|read": 1,
 		}},
 		{"Service", "provenanceVerifier", map[string]int{
@@ -2818,8 +2894,9 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			state + "State.Install|initializer": 1, state + "State.Withdraw|read": 1, state + "State.Confirm|read": 1, state + "View.Token|read": 1,
 		}},
 		{"view", "content", map[string]int{
-			state + "State.Install|initializer": 1, state + "State.Confirm|read": 2, state + "View.Trust|read": 1,
-			state + "View.Verifier|read": 1, state + "View.Policies|read": 1,
+			state + "State.Install|initializer": 1, state + "State.Confirm|read": 3, state + "View.Trust|read": 1,
+			state + "View.Sequence|read": 1, state + "View.Verifier|read": 1, state + "View.Policies|read": 1,
+			state + "View.Release|read": 1,
 		}},
 		{"view", "proof", map[string]int{state + "State.Install|initializer": 1, state + "View.Proof|read": 1}},
 		{"view", "skew", map[string]int{state + "State.Install|initializer": 1, state + "State.Current|read": 1}},
@@ -4126,18 +4203,18 @@ func repositoryProductionListings(t *testing.T, root string) (map[string][]strin
 // version is held against what the go command selects, so a new version of a
 // listed package is a reviewed change as well.
 var operationalGuardReviewedDependencyPackages = map[string]string{
-	"github.com/go-jose/go-jose/v4":                        "github.com/go-jose/go-jose/v4@v4.0.4",
-	"github.com/go-jose/go-jose/v4/jwt":                    "github.com/go-jose/go-jose/v4@v4.0.4",
-	"github.com/spiffe/go-spiffe/v2/proto/spiffe/workload": "github.com/spiffe/go-spiffe/v2@v2.4.0",
-	"github.com/spiffe/go-spiffe/v2/spiffeid":              "github.com/spiffe/go-spiffe/v2@v2.4.0",
-	"github.com/spiffe/go-spiffe/v2/svid/jwtsvid":          "github.com/spiffe/go-spiffe/v2@v2.4.0",
-	"github.com/spiffe/go-spiffe/v2/workloadapi":           "github.com/spiffe/go-spiffe/v2@v2.4.0",
-	"golang.org/x/sys/unix":                                "golang.org/x/sys@v0.46.0",
-	"golang.org/x/text/unicode/norm":                       "golang.org/x/text@v0.17.0",
-	"golang.org/x/text/unicode/rangetable":                 "golang.org/x/text@v0.17.0",
-	"google.golang.org/grpc":                               "google.golang.org/grpc@v1.67.1",
-	"google.golang.org/grpc/codes":                         "google.golang.org/grpc@v1.67.1",
-	"google.golang.org/grpc/status":                        "google.golang.org/grpc@v1.67.1",
+	"github.com/go-jose/go-jose/v4":                        "github.com/go-jose/go-jose/v4@v4.1.6",
+	"github.com/go-jose/go-jose/v4/jwt":                    "github.com/go-jose/go-jose/v4@v4.1.6",
+	"github.com/spiffe/go-spiffe/v2/proto/spiffe/workload": "github.com/spiffe/go-spiffe/v2@v2.7.0",
+	"github.com/spiffe/go-spiffe/v2/spiffeid":              "github.com/spiffe/go-spiffe/v2@v2.7.0",
+	"github.com/spiffe/go-spiffe/v2/svid/jwtsvid":          "github.com/spiffe/go-spiffe/v2@v2.7.0",
+	"github.com/spiffe/go-spiffe/v2/workloadapi":           "github.com/spiffe/go-spiffe/v2@v2.7.0",
+	"golang.org/x/sys/unix":                                "golang.org/x/sys@v0.50.0",
+	"golang.org/x/text/unicode/norm":                       "golang.org/x/text@v0.44.0",
+	"golang.org/x/text/unicode/rangetable":                 "golang.org/x/text@v0.44.0",
+	"google.golang.org/grpc":                               "google.golang.org/grpc@v1.83.2",
+	"google.golang.org/grpc/codes":                         "google.golang.org/grpc@v1.83.2",
+	"google.golang.org/grpc/status":                        "google.golang.org/grpc@v1.83.2",
 	"modernc.org/sqlite":                                   "modernc.org/sqlite@v1.54.0",
 }
 
@@ -4528,13 +4605,13 @@ func TestOperationalGuardReviewedDependencyPackagesAreExact(t *testing.T) {
 	}{
 		{"a new version of a reviewed module", func(closure map[string]goListProductionPackage, _ map[string]string) {
 			closure["golang.org/x/sys/unix"].Module.Version = "v0.99.0"
-		}, "is provided by golang.org/x/sys@v0.99.0 and the reviewed module is golang.org/x/sys@v0.46.0"},
+		}, "is provided by golang.org/x/sys@v0.99.0 and the reviewed module is golang.org/x/sys@v0.50.0"},
 		{"a replaced reviewed module", func(closure map[string]goListProductionPackage, _ map[string]string) {
 			closure["modernc.org/sqlite"].Module.Replace = &goListModule{Path: "example.com/zzfork", Version: "v1.0.0"}
 		}, "which is replaced by example.com/zzfork v1.0.0"},
 		{"a reviewed package from another module", func(closure map[string]goListProductionPackage, _ map[string]string) {
 			closure["google.golang.org/grpc"].Module.Path = "example.com/zzgrpc"
-		}, "is provided by example.com/zzgrpc@v1.67.1"},
+		}, "is provided by example.com/zzgrpc@v1.83.2"},
 		{"a dependency package taken off the list", func(_ map[string]goListProductionPackage, reviewed map[string]string) {
 			delete(reviewed, "golang.org/x/sys/unix")
 		}, "imports golang.org/x/sys/unix, which is not a reviewed dependency package"},
@@ -5777,7 +5854,7 @@ func slicesContain(values []string, value string) bool {
 // same commit, and a second production file, or a file of another language,
 // is refused. Test files are not held.
 const operationalAdmissionStateDirectory = "es/admission/internal/admissionstate"
-const operationalAdmissionStatePin = "sha256:b1c96f343a0ed5e6c0c977b9d8344bf61b3d37ac1c225d39dd5de8a5e67158c1"
+const operationalAdmissionStatePin = "sha256:07ec85ffc1c0905315f7a9b80b1bdcebfd24ed577b4700bf4da04ad4fbb03537"
 
 func validateOperationalAdmissionStatePackage(listings map[string][]string, sources map[string]string, pin string) error {
 	entries, ok := listings[operationalAdmissionStateDirectory]
@@ -8707,6 +8784,7 @@ es/admission/resolved_execution_plan.go:copyResolvedMountPlans
 es/admission/resolved_execution_plan.go:copyStagedRuntimeMounts
 es/admission/resolved_execution_plan.go:copyStringMap
 es/admission/resolved_execution_plan.go:copyStringSlice
+es/admission/resolved_execution_plan.go:mountArtifactDigestsMeta
 es/admission/resolved_execution_plan.go:newResolvedRunProjection
 es/admission/resolved_execution_plan.go:resolvedRunProjection.nomadJobProjection
 es/admission/resource_limits.go:readBoundedResponseBody
@@ -8759,14 +8837,15 @@ es/admission/staging_custody_darwin.go:platformStatSnapshotStable
 es/admission/submit.go:Service.Submit#post-freeze
 es/admission/submit.go:buildNomadJobSpec
 es/admission/submit.go:nomadClient.submitJob
+es/admission/submit.go:nomadTaskMeta
 es/admission/submit.go:stagingClaimSubmissionError
 `),
 		external: planInventoryOccurrences(`
-builtin.append 16
+builtin.append 17
 builtin.copy 3
 builtin.delete 1
-builtin.len 33
-builtin.make 11
+builtin.len 34
+builtin.make 12
 bytes:bytes.NewReader 1
 crypto/rand:crypto/rand.Read 1
 crypto/subtle:crypto/subtle.ConstantTimeCompare 1
@@ -8776,6 +8855,7 @@ encoding/json:encoding/json.Marshal 1
 encoding/json:encoding/json.NewDecoder 1
 errors:errors.Is 8
 errors:errors.Join 4
+execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
 fmt:fmt.Errorf 115
 fmt:fmt.Sprintf 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Close 57
@@ -8811,11 +8891,14 @@ path/filepath:path/filepath.ToSlash 1
 path:path.Clean 1
 path:path.Dir 1
 path:path.Join 3
+slices:slices.Compact 1
+slices:slices.Sort 1
 strconv:strconv.Itoa 2
 strings:strings.Clone 2
 strings:strings.ContainsRune 1
 strings:strings.HasPrefix 4
 strings:strings.IndexByte 1
+strings:strings.Join 1
 strings:strings.LastIndexByte 2
 strings:strings.NewReader 1
 strings:strings.Split 5
@@ -8836,6 +8919,7 @@ es/admission/staging_custody.go:stagingCustody.writeFileWithHookAndParentMode->r
 es/admission/staging_custody.go:validateExpectedDirectoryEntries->call-through-validateExpected 1
 es/admission/staging_custody.go:validateExpectedDirectoryEntries->execution-substrate/es/admission:(execution-substrate/es/admission.directoryEntryReader).ReadDir 1
 es/admission/staging_custody.go:validateExpectedDirectoryEntries->io/fs:(io/fs.DirEntry).Name 1
+es/admission/submit.go:Service.Submit#post-freeze->reviewed-trust-recheck.recheckTrustBeforeRegister 1
 es/admission/submit.go:nomadClient.submitJob->io:(io.Closer).Close 1
 `),
 		closures: planInventoryWords(`
@@ -8879,11 +8963,11 @@ es/admission/execution_roots_linux.go:validateLinuxStatxIdentity
 `)...)
 		inventory.reachable = linuxReachable
 		inventory.external = planInventoryOccurrences(`
-builtin.append 19
+builtin.append 20
 builtin.copy 3
 builtin.delete 1
-builtin.len 56
-builtin.make 13
+builtin.len 57
+builtin.make 14
 bytes:bytes.Equal 1
 bytes:bytes.NewReader 1
 bytes:bytes.Split 1
@@ -8895,6 +8979,7 @@ encoding/json:encoding/json.Marshal 1
 encoding/json:encoding/json.NewDecoder 1
 errors:errors.Is 8
 errors:errors.Join 4
+execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
 fmt:fmt.Errorf 139
 fmt:fmt.Sprintf 4
 golang.org/x/sys/unix:golang.org/x/sys/unix.Close 57
@@ -8934,6 +9019,8 @@ path:path.Clean 4
 path:path.Dir 1
 path:path.IsAbs 2
 path:path.Join 4
+slices:slices.Compact 1
+slices:slices.Sort 1
 strconv:strconv.Itoa 2
 strconv:strconv.ParseUint 4
 strings:(*strings.Builder).Grow 1
@@ -8944,6 +9031,7 @@ strings:strings.ContainsRune 1
 strings:strings.Fields 1
 strings:strings.HasPrefix 6
 strings:strings.IndexByte 1
+strings:strings.Join 1
 strings:strings.LastIndexByte 2
 strings:strings.NewReader 1
 strings:strings.Split 6
@@ -9613,6 +9701,13 @@ func planBuildPostFreezeClosure(pkg *typedProductionPackage) (planPostFreezeInve
 	if !resolverOK || !submitOK {
 		return planPostFreezeInventory{}, fmt.Errorf("post-freeze Submit/resolver roots are absent")
 	}
+	// Submit's second trust read is the one reviewed post-freeze read of
+	// live Service state: it asks EGS for the trust model and can only refuse
+	// (it returns *Error alone, after the job is assembled). The closure
+	// records each call to it and does not descend into it;
+	// TestPostFreezeTrustRecheckOnlyRefuses pins its signature, its callers
+	// and every call in its body.
+	reviewedTrustRecheck, _ := planLookupMethod(pkg, "Service", "recheckTrustBeforeRegister")
 	explicitRoots := []struct {
 		receiver string
 		name     string
@@ -9681,6 +9776,10 @@ func planBuildPostFreezeClosure(pkg *typedProductionPackage) (planPostFreezeInve
 						}
 					}
 					if callable.Pkg() != nil && callable.Pkg().Path() == pkg.importPath {
+						if reviewedTrustRecheck != nil && callable == reviewedTrustRecheck {
+							inventory.dynamic = append(inventory.dynamic, site+"->reviewed-trust-recheck."+callable.Name())
+							return true
+						}
 						if forbiddenFunctions[callable.Name()] {
 							violations = append(violations, site+" reaches forbidden post-freeze source function "+callable.Name())
 						}
@@ -10336,7 +10435,7 @@ func validateResolvedPlanSemanticCallFlow(pkg *typedProductionPackage) error {
 	}{
 		{label: "submit resolver", definition: semanticCallDefinition{receiver: "Service", name: "resolveExecutionForSubmit"}, want: map[string]int{"es/admission/submit.go:Service.Submit": 1, "es/admission/reliable_submit_replay_private.go:Service.composePrivateSyntheticReplay": 1, "es/admission/reliable_submit_operational_handoff.go:Service.composeOperationalOriginal": 1}},
 		{label: "execution locator", definition: semanticCallDefinition{name: "newExecutionLocator"}, want: map[string]int{"es/admission/submit.go:Service.Submit": 1}},
-		{label: "run projection", definition: semanticCallDefinition{name: "newResolvedRunProjection"}, want: map[string]int{"es/admission/submit.go:Service.Submit": 1, "es/admission/reliable_submit_operational_handoff.go:Service.advanceOperational": 1, "es/admission/reliable_submit_operational_provider.go:operationalProvider.fits": 1}},
+		{label: "run projection", definition: semanticCallDefinition{name: "newResolvedRunProjection"}, want: map[string]int{"es/admission/submit.go:Service.Submit": 1, "es/admission/reliable_submit_operational_handoff.go:Service.advanceOperational": 1, "es/admission/reliable_submit_operational_handoff.go:operationalDomain.operationalJobOf": 1, "es/admission/reliable_submit_operational_provider.go:operationalProvider.fits": 1}},
 		{label: "Nomad registration", definition: semanticCallDefinition{receiver: "nomadClient", name: "submitJob"}, want: map[string]int{"es/admission/submit.go:Service.Submit": 1}},
 		{label: "semantic plan freeze", definition: semanticCallDefinition{name: "newResolvedExecutionPlan"}, want: map[string]int{"es/admission/resolved_execution_plan.go:Service.resolveExecutionForSubmit": 1, "es/admission/reliable_submit_replay_hydration.go:decodePrivateReplayOriginal": 1, "es/admission/reliable_submit_operational_format.go:verifyOperationalOriginal": 1}},
 		{label: "material freeze", definition: semanticCallDefinition{name: "newResolvedExecutionMaterial"}, want: map[string]int{"es/admission/resolved_execution_plan.go:Service.resolveExecutionForSubmit": 1, "es/admission/reliable_submit_replay_hydration.go:decodePrivateReplayOriginal": 1, "es/admission/reliable_submit_operational_format.go:verifyOperationalOriginal": 1}},
@@ -10843,7 +10942,7 @@ func TestResourceAndFilesystemCustodySourceGuardrails(t *testing.T) {
 	)
 	lifecycleSource := mustReadAdmissionSource(t, "lifecycle.go")
 	assertAdmissionFoundationContainsAll(t, "terminal result attempt remains independent", lifecycleSource,
-		"s.maybeRetainTerminalResult(locator, allocation)",
+		"s.maybeRetainTerminalResult(locator, submitter, allocation)",
 	)
 	assertAdmissionFoundationOmitsAll(t, "lifecycle cannot mutate staging", lifecycleSource,
 		"maybeCleanupSuccessfulStageRoot", "representsUnambiguousSuccessfulCompletion", "openClaimedStagingCustody", "custody.cleanup()", "StagingRootDir",
@@ -11578,7 +11677,7 @@ func TestLifecycleProjectionAndCancelReceiptsHideNomadIdentifiers(t *testing.T) 
 		nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/job/exec-run-0123456789abcdef":
-				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":10,"Meta":{"execution_substrate.authority_handoff.schema":"v1","execution_substrate.authority_handoff.runtime_profile":"static-script/default","execution_substrate.authority_handoff.workload_zone_vault_config_digest":"` + testWorkloadZoneVaultConfigDigest + `"},"TaskGroups":[{"Tasks":[{"Name":"task","Env":{"EXEC_WORKLOAD_IDENTITY_ENDPOINT":"unix:///run/es-runtime-identity/run-0123456789abcdef/endpoint","VAULT_ADDR":"https://vault.internal:8200","EXEC_WORKLOAD_VAULT_AUTH_MODE":"vault_identity_jwt","EXEC_WORKLOAD_VAULT_AUTH_MOUNT":"jwt","EXEC_WORKLOAD_VAULT_AUTH_ROLE":"execution","EXEC_WORKLOAD_VAULT_JWT_AUDIENCE":"vault"}}]}]}`))
+				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":10,"Meta":{"` + runSubmitterMetaKey + `":"` + testGrantCaller + `","execution_substrate.authority_handoff.schema":"v1","execution_substrate.authority_handoff.runtime_profile":"static-script/default","execution_substrate.authority_handoff.workload_zone_vault_config_digest":"` + testWorkloadZoneVaultConfigDigest + `"},"TaskGroups":[{"Tasks":[{"Name":"task","Env":{"EXEC_WORKLOAD_IDENTITY_ENDPOINT":"unix:///run/es-runtime-identity/run-0123456789abcdef/endpoint","VAULT_ADDR":"https://vault.internal:8200","EXEC_WORKLOAD_VAULT_AUTH_MODE":"vault_identity_jwt","EXEC_WORKLOAD_VAULT_AUTH_MOUNT":"jwt","EXEC_WORKLOAD_VAULT_AUTH_ROLE":"execution","EXEC_WORKLOAD_VAULT_JWT_AUDIENCE":"vault"}}]}]}`))
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/job/exec-run-0123456789abcdef/allocations":
 				_, _ = w.Write([]byte(`[{"ID":"alloc-new","ModifyIndex":20}]`))
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/allocation/alloc-new":
@@ -11591,7 +11690,7 @@ func TestLifecycleProjectionAndCancelReceiptsHideNomadIdentifiers(t *testing.T) 
 		})),
 	}
 
-	statusResult, err := service.Status(context.Background(), "run-0123456789abcdef")
+	statusResult, err := service.Status(testCallerContext(), "run-0123456789abcdef")
 	if err != nil {
 		t.Fatalf("status: %+v", err)
 	}
@@ -11617,7 +11716,7 @@ func TestLifecycleProjectionAndCancelReceiptsHideNomadIdentifiers(t *testing.T) 
 		"alloc-new",
 	)
 
-	cancelResult, err := service.Cancel(context.Background(), "run-0123456789abcdef")
+	cancelResult, err := service.Cancel(testCallerContext(), "run-0123456789abcdef")
 	if err != nil {
 		t.Fatalf("cancel: %+v", err)
 	}
@@ -11646,7 +11745,7 @@ func TestLifecycleProjectionRevisionIsOpaqueNomadReadCoordinationOnly(t *testing
 		nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/job/exec-run-0123456789abcdef":
-				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":42}`))
+				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":42,` + testSubmitterJobMeta + `}`))
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/job/exec-run-0123456789abcdef/allocations":
 				_, _ = w.Write([]byte(`[{"ID":"alloc-c2-latest","ModifyIndex":314}]`))
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/allocation/alloc-c2-latest":
@@ -11657,7 +11756,7 @@ func TestLifecycleProjectionRevisionIsOpaqueNomadReadCoordinationOnly(t *testing
 		})),
 	}
 
-	result, err := service.Status(context.Background(), "run-0123456789abcdef")
+	result, err := service.Status(testCallerContext(), "run-0123456789abcdef")
 	if err != nil {
 		t.Fatalf("status: %+v", err)
 	}
@@ -12331,7 +12430,11 @@ func newAdmissionTestService(t *testing.T, fixture preparedArtifactFixture) (*Se
 	}
 	grantFixtureNetwork(&service.cfg, fixture)
 	service.workloadZoneVaultConfigRef = service.cfg.RuntimeConfig.WorkloadZoneVaultConfigRef
-	service.trustModel = &fixture.trustModel
+	// Each admission asks EGS for the trust model; this synthetic EGS serves
+	// the fixture's. The Service holds it as startup would have accepted it.
+	egs := attachOperationalTrustAuthority(t, &service, fixture.trustModel)
+	accepted := snapshotRuntimeTrustModel(fixture.trustModel)
+	service.trustModel, service.trustSequence = &accepted, egs.current()
 
 	return &service, stagingRoot, resultsRoot
 }

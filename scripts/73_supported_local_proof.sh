@@ -9,7 +9,9 @@ source "${SCRIPT_DIR}/internal/spire_release.sh"
 
 ACTION="${1:-run}"
 SUPPORTED_LOCAL_INSTANCE="${SUPPORTED_LOCAL_INSTANCE:-es-lima-qemu-arm64}"
-SUPPORTED_LOCAL_REPO_ROOT_IN_GUEST="${SUPPORTED_LOCAL_REPO_ROOT_IN_GUEST:-/Users/ds/Repositories/Execution Substrate}"
+# Lima mounts the Mac's home at the same path in the guest, so by default the
+# guest sees this checkout where the Mac does.
+SUPPORTED_LOCAL_REPO_ROOT_IN_GUEST="${SUPPORTED_LOCAL_REPO_ROOT_IN_GUEST:-${REPO_ROOT}}"
 SUPPORTED_LOCAL_PROOF_ID="${SUPPORTED_LOCAL_PROOF_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 SUPPORTED_LOCAL_HOST_PROOF_DIR="${SUPPORTED_LOCAL_HOST_PROOF_DIR:-${REPO_ROOT}/.out/es-proof-${SUPPORTED_LOCAL_PROOF_ID}}"
 SUPPORTED_LOCAL_HOST_BOOTSTRAP_DIR="${PARENT_ROOT}/es-proof-bootstrap-${SUPPORTED_LOCAL_PROOF_ID}"
@@ -25,7 +27,7 @@ SUPPORTED_LOCAL_SPIRE_VERSION="${SUPPORTED_LOCAL_SPIRE_VERSION:-1.14.4}"
 SUPPORTED_LOCAL_SPIRE_ASSET="${SUPPORTED_LOCAL_SPIRE_ASSET:-spire-${SUPPORTED_LOCAL_SPIRE_VERSION}-linux-arm64-musl.tar.gz}"
 SUPPORTED_LOCAL_SPIRE_URL="${SUPPORTED_LOCAL_SPIRE_URL:-https://github.com/spiffe/spire/releases/download/v${SUPPORTED_LOCAL_SPIRE_VERSION}/${SUPPORTED_LOCAL_SPIRE_ASSET}}"
 SUPPORTED_LOCAL_PREBUILT_SPIRE_TARBALL="${SUPPORTED_LOCAL_PREBUILT_SPIRE_TARBALL:-}"
-GO_REQUIRED_VERSION="go1.26.5"
+GO_REQUIRED_VERSION="go1.26.12"
 
 CONTROL_PLANE_STARTED="false"
 GUEST_COLLECTION_READY="false"
@@ -62,7 +64,7 @@ creates anything.
 
 Optional environment variables:
   SUPPORTED_LOCAL_INSTANCE=es-lima-qemu-arm64
-  SUPPORTED_LOCAL_REPO_ROOT_IN_GUEST=/Users/ds/Repositories/Execution Substrate
+  SUPPORTED_LOCAL_REPO_ROOT_IN_GUEST=/abs/path/of/this/checkout   (in the guest; default: its path on the Mac)
   SUPPORTED_LOCAL_PROOF_ID=<proof-id>
   SUPPORTED_LOCAL_HOST_PROOF_DIR=/abs/path/.out/es-proof-<id>
   SUPPORTED_LOCAL_GUEST_PROOF_DIR=/tmp/es-proof-<id>

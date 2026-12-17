@@ -538,7 +538,10 @@ shared kernel is introduced. Three store functions write it (commission,
 advance, withdraw), each in one `BEGIN IMMEDIATE` transaction, so each is
 strictly ordered against every claim write. The claim triggers refuse a
 codec-5 insert, and a codec-5 update of any kind except accept with receipt,
-unless an enabled row exists; codecs 1–4 are unaffected.
+unless an enabled row exists; codecs 1–4 are unaffected. Migration 7 extends
+that exception to the refusal record and expiry, which send nothing
+([Operational Handoff](reliable_submit_operational_handoff.md) §2, "Migration
+7").
 
 For an unmarked first effect, the existing checked writer rehydrates the
 same original and key state, reads the admission row through the same
@@ -975,6 +978,12 @@ Archival behavior, compaction, and operator repair remain open.
 Tombstones remain bounded submit-correlation facts. They do not retain lifecycle
 timelines, logs, result contents, cancellation completion, or provider history.
 
+For codec 5, expiry is operation 10 on the claim row itself: the row moves once
+to the tombstoned retention state and keeps its caller, key, run, phase and
+effect facts, and its original custody file is queued for deletion in the same
+transaction ([Operational Handoff](reliable_submit_operational_handoff.md) §2,
+"Migration 7"). No claim row is deleted.
+
 ## 12. Security, Permissions, And Corruption
 
 Raw submit keys, raw request bodies, raw effective-plan material, raw argv
@@ -1020,7 +1029,7 @@ reliable-submit store path.
 Before adding a SQLite driver or concrete store source, the dependency-selection
 tranche must verify from primary sources:
 
-- Go 1.26.5 compatibility;
+- Go 1.26.12 compatibility;
 - CGO-free builds under `CGO_ENABLED=0`;
 - linux/amd64 and linux/arm64 support;
 - `database/sql` behavior or a documented replacement API decision;
@@ -1050,7 +1059,7 @@ modules:
   the same source and binary notice-retention posture, and its local
   `LICENSE-3RD-PARTY.md` records additional third-party notices that must
   accompany applicable source or binary redistribution.
-- `golang.org/x/sys v0.46.0` carries the Go Authors BSD-3-Clause-style `LICENSE`
+- `golang.org/x/sys v0.50.0` carries the Go Authors BSD-3-Clause-style `LICENSE`
   notice posture plus the Go `PATENTS` additional patent grant terms.
 
 This is dependency-governance evidence for the private SQLite store tranche, not

@@ -770,5 +770,5 @@ func newRuntimeEnvironmentTestRun(invocationEnvironment map[string]string, runti
 		},
 	})
 	host := newHostMaterializationContext("/tmp/es-stage", "/tmp/es-results", owner, "/run/spire/sockets", "dc1")
-	return newResolvedRunProjection(plan, host, newExecutionLocatorFromRunID("run-0123456789abcdef"))
+	return newResolvedRunProjection(plan, host, grantCaller(testGrantCaller), newExecutionLocatorFromRunID("run-0123456789abcdef"))
 }

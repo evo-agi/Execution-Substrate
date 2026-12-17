@@ -122,7 +122,8 @@ func (d durableLatestOperationDescriptor) validForCodec(codecVersion uint16, las
 	case durableClaimCodecVersionOperational:
 		switch d.kind {
 		case durableOperationEstablishClaim, durableOperationAssignRun, durableOperationRecordProviderEffectIntent,
-			durableOperationRecordStagingEvidence, durableOperationRecordProviderDispatchAttempt, durableOperationAcceptWithReceipt:
+			durableOperationRecordStagingEvidence, durableOperationRecordProviderDispatchAttempt, durableOperationAcceptWithReceipt,
+			durableOperationRecordProvablyNotAccepted, durableOperationTombstoneOrExpire:
 			return d.complete()
 		}
 		return false

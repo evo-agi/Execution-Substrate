@@ -1048,15 +1048,16 @@ func TestPrivateReplayProgressHasNoEffectPaths(t *testing.T) {
 	assertPrivateReplayProgressCallers(t)
 	ctx := testCallerContext()
 	s, raw, caller, keys, image := privateReplayServiceFixture(t)
-	var providerCalls, stagingCalls, liveDependencyCalls atomic.Int64
+	var providerCalls, stagingCalls atomic.Int64
 	s.nomadClient = newResolvedPlanNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		providerCalls.Add(1)
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
-	s.egsClient = newResolvedPlanDependencyClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		liveDependencyCalls.Add(1)
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
+	// EGS stays the synthetic trust authority of the test Service: ordinary
+	// resolution reads the trust model at each admission
+	// (.docs/system_overview/contracts.md, "v2 trust model rules"). That is a
+	// read, not an effect, and the synthetic EGS fails the test on any request
+	// other than GET /v2/trust-model.
 	beforeStagingChildRegistrationStatForTest = func(string, int, bool) { stagingCalls.Add(1) }
 	beforeStagingHandoffValidationForTest = func(*stagingCustody) { stagingCalls.Add(1) }
 	defer func() {
@@ -1137,8 +1138,8 @@ func TestPrivateReplayProgressHasNoEffectPaths(t *testing.T) {
 	if err == nil || state != reliablesubmit.FixtureProgressRefused || p.Revision() != 0 {
 		t.Fatal("canceled entry disclosed progress")
 	}
-	if providerCalls.Load() != 0 || stagingCalls.Load() != 0 || liveDependencyCalls.Load() != 0 {
-		t.Fatalf("fixture crossed an effect boundary: provider=%d staging=%d live=%d", providerCalls.Load(), stagingCalls.Load(), liveDependencyCalls.Load())
+	if providerCalls.Load() != 0 || stagingCalls.Load() != 0 {
+		t.Fatalf("fixture crossed an effect boundary: provider=%d staging=%d", providerCalls.Load(), stagingCalls.Load())
 	}
 	for _, effectRoot := range []string{s.cfg.Execution.StagingRootDir, s.cfg.Execution.ResultsRootDir} {
 		entries, err := os.ReadDir(effectRoot)

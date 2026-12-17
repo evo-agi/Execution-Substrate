@@ -526,7 +526,10 @@ client_validate_run_id_or_die() {
   local phase=$1
   local run_id=$2
 
-  if [[ ! "${run_id}" =~ ^run-[0-9a-f]{16}$ ]]; then
+  # In the C locale, where [0-9a-f] is ASCII only, as in ES: under a locale
+  # such as en_US.UTF-8 the C library's ranges follow collation order and
+  # also match letters such as "á" and digits such as "٣".
+  if ! (LC_ALL=C; [[ "${run_id}" =~ ^run-[0-9a-f]{16}$ ]]); then
     client_report_local_failure "${phase}" "$(client_category_input)" "RUN_ID must match run-<16 hex characters>: ${run_id}"
     exit 1
   fi

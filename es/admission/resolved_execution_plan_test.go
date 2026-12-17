@@ -87,9 +87,10 @@ func TestResolvedExecutionAdmissionSnapshotDeepCopiesAndPreservesCollectionPrese
 		t.Fatal("owned admitted request did not retain the single normalized mount target")
 	}
 	service := &Service{}
-	nilPlans, nilMaterial, nilErr := service.resolveRuntimeMounts(context.Background(), egscontract.RuntimeTrustPolicy{}, nil)
-	emptyPlans, emptyMaterial, emptyErr := service.resolveRuntimeMounts(context.Background(), egscontract.RuntimeTrustPolicy{}, []RuntimeMount{})
-	if nilErr != nil || emptyErr != nil || nilPlans != nil || nilMaterial != nil || emptyPlans == nil || emptyMaterial == nil {
+	nilPlans, nilMaterial, nilSubjects, nilErr := service.resolveRuntimeMounts(context.Background(), egscontract.RuntimeTrustPolicy{}, nil)
+	emptyPlans, emptyMaterial, emptySubjects, emptyErr := service.resolveRuntimeMounts(context.Background(), egscontract.RuntimeTrustPolicy{}, []RuntimeMount{})
+	if nilErr != nil || emptyErr != nil || nilPlans != nil || nilMaterial != nil || nilSubjects != nil ||
+		emptyPlans == nil || emptyMaterial == nil || emptySubjects == nil || len(emptySubjects) != 0 {
 		t.Fatal("resolved mount inputs did not preserve nil versus concrete-empty presence")
 	}
 }
@@ -164,7 +165,7 @@ func TestResolvedExecutionPlanAndRunProjectionOwnMutableFacts(t *testing.T) {
 	}
 
 	host := newHostMaterializationContext(t.TempDir(), t.TempDir(), executionPlatformStateOwner{UID: os.Getuid(), GID: os.Getgid()}, "/run/spire/sockets", "dc1")
-	run := newResolvedRunProjection(plan, host, newExecutionLocatorFromRunID("run-0123456789abcdef"))
+	run := newResolvedRunProjection(plan, host, grantCaller(testGrantCaller), newExecutionLocatorFromRunID("run-0123456789abcdef"))
 	run.runtimeCommand.arguments[2] = "projection-mutation"
 	run.environment["APP_MODE"] = "projection-mutation"
 	if plan.runtimeCommand.arguments[2] != "first" || plan.semanticEnvironment["APP_MODE"] != "test" {
@@ -381,7 +382,7 @@ func TestResolvedExecutionMaterialOwnsBytesBeforeHostMaterialization(t *testing.
 	host := newHostMaterializationContext(stagingRoot, resultsRoot, executionPlatformStateOwner{UID: os.Getuid(), GID: os.Getgid()}, "/run/spire/sockets", "dc1")
 	run := newResolvedRunProjection(newResolvedExecutionPlan(resolvedPlanFacts{
 		mounts: []resolvedMountPlan{{targetPath: "/execution/mounts/config", readOnly: true}},
-	}), host, newExecutionLocatorFromRunID("run-0123456789abcdef"))
+	}), host, grantCaller(testGrantCaller), newExecutionLocatorFromRunID("run-0123456789abcdef"))
 	custody, claimErr := claimStagingCustody(stagingRoot, run.runID, host.owner)
 	if claimErr != nil {
 		t.Fatal("claim staging custody failed")
@@ -627,7 +628,7 @@ func TestResolvedSubmitLegacyEquivalenceEnvironmentPrecedence(t *testing.T) {
 	)
 	plan := newResolvedExecutionPlan(resolvedPlanFacts{semanticEnvironment: semanticEnvironment})
 	host := newHostMaterializationContext("/stage", "/results", owner, "/spire", "dc1")
-	environment := newResolvedRunProjection(plan, host, newExecutionLocatorFromRunID("run-0123456789abcdef")).environment
+	environment := newResolvedRunProjection(plan, host, grantCaller(testGrantCaller), newExecutionLocatorFromRunID("run-0123456789abcdef")).environment
 	if environment["SHARED"] != "profile" || environment["SERVICE_ID"] != "execution" {
 		t.Fatal("resolved environment changed invocation, profile, and platform precedence")
 	}
@@ -653,7 +654,7 @@ func TestRuntimeSupportMaterialIdentityMatchesCapturedBytes(t *testing.T) {
 		t.Fatal("runtime-support capture changed after source mutation and removal")
 	}
 	host := newHostMaterializationContext(physicalTestTempDir(t), physicalTestTempDir(t), executionPlatformStateOwner{UID: os.Getuid(), GID: os.Getgid()}, "/run/spire/sockets", "dc1")
-	run := newResolvedRunProjection(newResolvedExecutionPlan(resolvedPlanFacts{}), host, newExecutionLocatorFromRunID("run-0123456789abcdef"))
+	run := newResolvedRunProjection(newResolvedExecutionPlan(resolvedPlanFacts{}), host, grantCaller(testGrantCaller), newExecutionLocatorFromRunID("run-0123456789abcdef"))
 	materialFacts := resolvedMaterialFacts{
 		payloadBytes:        []byte("payload"),
 		runtimeSupportBytes: captured,
@@ -717,7 +718,7 @@ func TestSemanticPlanIsHostInvariantAndHostProjectionIsFinite(t *testing.T) {
 	locator := newExecutionLocatorFromRunID("run-0123456789abcdef")
 	providerJob := func(host hostMaterializationContext) any {
 		t.Helper()
-		run := newResolvedRunProjection(plan, host, locator)
+		run := newResolvedRunProjection(plan, host, grantCaller(testGrantCaller), locator)
 		stagedMounts := []stagedRuntimeMount{{sourceDir: run.layout.mountContentsDir(0), targetPath: "/workspace/config", readOnly: true}}
 		return planGenericJSON(t, buildNomadJobSpec(run.nomadJobProjection(stagedMounts)))
 	}
@@ -867,8 +868,8 @@ func TestQualifiedHostCaptureNormalizesEquivalentConfiguration(t *testing.T) {
 		t.Fatalf("equivalent host configuration produced distinct contexts: canonical=%+v normalized=%+v", canonical.host, normalized.host)
 	}
 	locator := newExecutionLocatorFromRunID("run-0123456789abcdef")
-	canonicalJob := planGenericJSON(t, buildNomadJobSpec(newResolvedRunProjection(canonical.plan, canonical.host, locator).nomadJobProjection(nil)))
-	normalizedJob := planGenericJSON(t, buildNomadJobSpec(newResolvedRunProjection(normalized.plan, normalized.host, locator).nomadJobProjection(nil)))
+	canonicalJob := planGenericJSON(t, buildNomadJobSpec(newResolvedRunProjection(canonical.plan, canonical.host, grantCaller(testGrantCaller), locator).nomadJobProjection(nil)))
+	normalizedJob := planGenericJSON(t, buildNomadJobSpec(newResolvedRunProjection(normalized.plan, normalized.host, grantCaller(testGrantCaller), locator).nomadJobProjection(nil)))
 	if !reflect.DeepEqual(canonicalJob, normalizedJob) {
 		t.Fatal("equivalent host configuration changed provider values")
 	}
@@ -935,7 +936,7 @@ func TestPayloadDigestLineageIsDistinctPrivateAndPreEffect(t *testing.T) {
 	if resolved.plan.payloadDigest != frozenPayloadDigest {
 		t.Fatal("raw material mutation changed the frozen payload identity")
 	}
-	run := newResolvedRunProjection(resolved.plan, resolved.host, newExecutionLocatorFromRunID("run-0123456789abcdef"))
+	run := newResolvedRunProjection(resolved.plan, resolved.host, grantCaller(testGrantCaller), newExecutionLocatorFromRunID("run-0123456789abcdef"))
 	jobBytes, jobErr := json.Marshal(buildNomadJobSpec(run.nomadJobProjection(nil)))
 	if jobErr != nil {
 		t.Fatal(jobErr)
@@ -1068,7 +1069,7 @@ func TestPayloadDigestIsAbsentFromEveryCurrentProfileProjection(t *testing.T) {
 				jobEnvelope:              defaultResolvedJobEnvelope(),
 			})
 			host := newHostMaterializationContext("/stage", "/results", executionPlatformStateOwner{UID: 1, GID: 2}, "/run/spire", "dc1")
-			run := newResolvedRunProjection(plan, host, newExecutionLocatorFromRunID("run-0123456789abcdef"))
+			run := newResolvedRunProjection(plan, host, grantCaller(testGrantCaller), newExecutionLocatorFromRunID("run-0123456789abcdef"))
 			job := buildNomadJobSpec(run.nomadJobProjection(nil))
 			handoff := buildResolvedExecutionAuthorityHandoff(run.authorityHandoff)
 			receipt := SubmitResult{Success: true, Submitted: true, RunID: run.runID, Status: executionLifecycleStatusSubmitted, AuthorityHandoff: &handoff}
@@ -1210,7 +1211,7 @@ func TestAuthorityApplicabilityIsStructuralForCurrentProfiles(t *testing.T) {
 			}
 			plan := newResolvedExecutionPlan(resolvedPlanFacts{runtimeProfile: test.profile, authority: authority})
 			host := newHostMaterializationContext("/stage", "/results", executionPlatformStateOwner{UID: 1, GID: 2}, "/spire", "dc1")
-			run := newResolvedRunProjection(plan, host, newExecutionLocatorFromRunID("run-0123456789abcdef"))
+			run := newResolvedRunProjection(plan, host, grantCaller(testGrantCaller), newExecutionLocatorFromRunID("run-0123456789abcdef"))
 			handoff := buildResolvedExecutionAuthorityHandoff(run.authorityHandoff)
 			if handoff.AuthorityPath == "" || handoff.RuntimeProfile.Name != test.profile.name || handoff.IdentityHandoff.EndpointURI == "" {
 				t.Fatal("currently admitted profile did not produce an authority handoff")
@@ -2202,6 +2203,7 @@ const planDefaultNomadJobGolden = `{
       "execution_substrate.authority_handoff.runtime_profile": "static-script/default",
       "execution_substrate.authority_handoff.schema": "v1",
       "execution_substrate.authority_handoff.workload_zone_vault_config_digest": "sha256:5b095c7783ea05fa76caada31d6d2cb1206319b8e25df18da447e455a98c0ff4",
+      "execution_substrate.run_submitter": "spiffe://execution.internal/operator/local",
       "run_id": "<RUN_ID>"
     },
     "Name": "<JOB_ID>",
@@ -2354,6 +2356,7 @@ const controlPlaneNormalShellNomadJobGolden = `{
       "execution_substrate.authority_handoff.runtime_profile": "control-plane-normal-shell/v1",
       "execution_substrate.authority_handoff.schema": "v1",
       "execution_substrate.authority_handoff.workload_zone_vault_config_digest": "sha256:5b095c7783ea05fa76caada31d6d2cb1206319b8e25df18da447e455a98c0ff4",
+      "execution_substrate.run_submitter": "spiffe://execution.internal/operator/local",
       "run_id": "<RUN_ID>"
     },
     "Name": "<JOB_ID>",
@@ -2460,6 +2463,7 @@ const controlPlaneNormalShellNomadJobGolden = `{
             "Meta": {
               "artifact_digest": "sha256:b554ce19bbdfe2eb13af4d3abc3835e2dbccd0a88a88bc955389cda952c70776",
               "derivation_spec_digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+              "mount_artifact_digests": "sha256:b554ce19bbdfe2eb13af4d3abc3835e2dbccd0a88a88bc955389cda952c70776",
               "output_id": "runtime",
               "run_id": "<RUN_ID>"
             },

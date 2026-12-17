@@ -385,7 +385,13 @@ func TestNetworkRunWithoutAGrantIsRefusedOnPrepareAndSubmitBeforeAnyEffect(t *te
 						t.Fatalf("a refused run prepared: %+v", result)
 					}
 				}
-				assertNetworkAccessNotGranted(t, err)
+				if operation == "submit" && grantcaller.From(test.ctx).Principal() == "" {
+					// Submit records its caller as the run submitter, so it
+					// refuses a context without a usable caller first.
+					assertSubmitHasNoCaller(t, err)
+				} else {
+					assertNetworkAccessNotGranted(t, err)
+				}
 				// The grant policies run before the content policies, so a
 				// refused run fetches no payload.
 				if reads := handler.log.count("/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes"); reads != 0 {
@@ -461,10 +467,11 @@ func TestWorkloadGrantsLeaveTheOperationalAdmissionContentUnchanged(t *testing.T
 	service, _, _ := workloadGrantsTestService(t, fixture, nil)
 	service.trustModelVerified = true
 	service.trustModelOwner = service
+	service.operationalRelease = testOperationalRelease()
 	content := func() ([32]byte, bool) {
 		service.mu.Lock()
 		defer service.mu.Unlock()
-		_, digest, ok := service.operationalAdmissionContent()
+		_, digest, ok := operationalContentUnder(service, 1)
 		return digest, ok
 	}
 	without, ok := content()
@@ -499,7 +506,10 @@ func TestWorkloadGrantCodeNamesNoSchedulerOrContainerTerm(t *testing.T) {
 // signed canonical claims trim the principal, and the verifier compares the
 // trimmed key ID, so evidence with surrounding white space on either value
 // is the same signed statement and matches the grant for the trimmed values
-// (audit 10, F7).
+// (audit 10, F7). A padded principal is admitted end to end. A padded seal key
+// ID is checked where the grant facts are read: through admission it meets
+// the TrustModel's signer list first, which compares the key ID as written,
+// and EGS serves that list trimmed.
 func TestPaddedPublisherPrincipalAndSealKeyMatchTheGrantForTheTrimmedValues(t *testing.T) {
 	fixture, payload := signedStaticScriptFixture(t)
 	granted := esconfig.Config{}
@@ -507,18 +517,18 @@ func TestPaddedPublisherPrincipalAndSealKeyMatchTheGrantForTheTrimmedValues(t *t
 	principal := fixture.evidence.Claims.Package.Publication.Invoker.Principal
 	fixture.evidence.Claims.Package.Publication.Invoker.Principal = " \t" + principal + "\n "
 	fixture = fixture.resealed(t)
-	fixture.evidence.Seal.KeyID = "  " + fixture.keyID + "\t"
-	fixture.discovery.Evidence.Digest = digestBytes(servedJSONDocument(t, fixture.evidence))
-	if fixture.evidence.Claims.Package.Publication.Invoker.Principal == principal || fixture.evidence.Seal.KeyID == fixture.keyID {
+	if fixture.evidence.Claims.Package.Publication.Invoker.Principal == principal {
 		t.Fatal("control: the served evidence is not padded")
+	}
+	padded := fixture.evidence
+	padded.Seal.KeyID = "  " + fixture.keyID + "\t"
+	if facts := workloadGrantEvidenceFactsFrom(padded); facts.publisherPrincipal != principal || facts.signerKeyID != fixture.keyID {
+		t.Fatalf("grant facts of evidence with a padded principal and seal key ID: %+v", facts)
 	}
 
 	for _, operation := range []string{"prepare", "submit"} {
 		t.Run(operation, func(t *testing.T) {
 			service, _, _ := workloadGrantsTestService(t, fixture, granted.AdmissionPolicy.WorkloadGrants)
-			// The TrustModel's signer list compares the seal's key ID as
-			// written, so this TrustModel names the padded form too.
-			service.trustModel.SignerPolicy.AllowedSigners = append(service.trustModel.SignerPolicy.AllowedSigners, fixture.evidence.Seal.KeyID)
 			service.arsClient = newResolvedPlanDependencyClient(t, newSignedPayloadHandler(t, fixture, payload))
 			nomad := &nomadRegistrationLog{}
 			service.nomadClient = newCountingNomadClient(t, nomad)

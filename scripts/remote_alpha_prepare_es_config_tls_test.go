@@ -6,12 +6,21 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
 
+// runSourcedESConfigTLSPrepHelper sources the prep helper and runs
+// shellBody. The helper writes its pre-apply backups under
+// /var/tmp/execution-substrate-remote-alpha unless REMOTE_ALPHA_TEST_BACKUP_ROOT
+// names another folder, so a run that does not name one gets a folder under
+// t.TempDir(): no test writes into the host's real backup folder.
 func runSourcedESConfigTLSPrepHelper(t *testing.T, env []string, shellBody string) ([]byte, error) {
 	t.Helper()
+	if !slices.ContainsFunc(env, func(entry string) bool { return strings.HasPrefix(entry, "REMOTE_ALPHA_TEST_BACKUP_ROOT=") }) {
+		env = append(slices.Clip(env), "REMOTE_ALPHA_TEST_BACKUP_ROOT="+filepath.Join(t.TempDir(), "backup-root"))
+	}
 	helperPath := filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_prepare_es_config_tls.sh")
 	script := fmt.Sprintf("set -euo pipefail\nsource %q\n%s\n", helperPath, shellBody)
 	cmd := exec.Command("/bin/bash", "-c", script)
@@ -191,12 +200,12 @@ for arg in "$@"; do
   esac
 done
 case "$url" in
-  https://192.168.1.156:8445/health)
+  https://10.0.0.10:8445/health)
     cat <<'EOF'
 {"status":"healthy","ready":true,"service":"execution","additional_properties":{"dependencies":{"artifact_registry":"healthy"}}}
 EOF
     ;;
-  https://192.168.1.156:8445/v1/executions:contract)
+  https://10.0.0.10:8445/v1/executions:contract)
     cat <<'EOF'
 {"schema_version":"execution-substrate.producer-contract/v1","service":"execution","governed_execution":{"contract":"governed-execution-producer/v1","enabled":true}}
 EOF
@@ -322,7 +331,7 @@ func TestRemoteAlphaESConfigTLSPrepPassWritesSummaryAndRewritesConfig(t *testing
     "staging_root_dir": "/var/lib/execution-substrate/es-staging"
   },
   "http": {
-    "bind_address": "192.168.1.156",
+    "bind_address": "10.0.0.10",
     "port": 8445
   },
   "nomad": {
@@ -387,7 +396,7 @@ func TestRemoteAlphaESConfigTLSPrepPassWritesSummaryAndRewritesConfig(t *testing
 	agsConfigPath := filepath.Join(tmpDir, "ags.json")
 	if err := os.WriteFile(agsConfigPath, []byte(`{
   "http": {
-    "bind_address": "192.168.1.156",
+    "bind_address": "10.0.0.10",
     "port": 8444
   }
 }
@@ -820,7 +829,7 @@ func TestRemoteAlphaESConfigTLSPrepCreatesBackupBeforeAccountMutations(t *testin
     "staging_root_dir": "/var/lib/execution-substrate/es-staging"
   },
   "http": {
-    "bind_address": "192.168.1.156",
+    "bind_address": "10.0.0.10",
     "port": 8445
   },
   "tls": {
@@ -844,7 +853,7 @@ func TestRemoteAlphaESConfigTLSPrepCreatesBackupBeforeAccountMutations(t *testin
 	}
 
 	agsConfigPath := filepath.Join(tmpDir, "ags.json")
-	if err := os.WriteFile(agsConfigPath, []byte(`{"http":{"bind_address":"192.168.1.156","port":8444}}`), 0o600); err != nil {
+	if err := os.WriteFile(agsConfigPath, []byte(`{"http":{"bind_address":"10.0.0.10","port":8444}}`), 0o600); err != nil {
 		t.Fatalf("write ags config: %v", err)
 	}
 	arsConfigPath := filepath.Join(tmpDir, "ars.json")
@@ -1015,7 +1024,7 @@ func TestRemoteAlphaESConfigTLSPrepCheckOnlyDoesNotMutateOrRestart(t *testing.T)
     "staging_root_dir": "/var/lib/execution-substrate/es-staging"
   },
   "http": {
-    "bind_address": "192.168.1.156",
+    "bind_address": "10.0.0.10",
     "port": 8445
   },
   "tls": {
@@ -1040,7 +1049,7 @@ func TestRemoteAlphaESConfigTLSPrepCheckOnlyDoesNotMutateOrRestart(t *testing.T)
 	}
 
 	agsConfigPath := filepath.Join(tmpDir, "ags.json")
-	if err := os.WriteFile(agsConfigPath, []byte(`{"http":{"bind_address":"192.168.1.156","port":8444}}`), 0o600); err != nil {
+	if err := os.WriteFile(agsConfigPath, []byte(`{"http":{"bind_address":"10.0.0.10","port":8444}}`), 0o600); err != nil {
 		t.Fatalf("write ags config: %v", err)
 	}
 	arsConfigPath := filepath.Join(tmpDir, "ars.json")
@@ -1285,7 +1294,7 @@ func TestRemoteAlphaESConfigTLSPrepRejectsPreexistingBroadPrepAccount(t *testing
     "staging_root_dir": "/var/lib/execution-substrate/es-staging"
   },
   "http": {
-    "bind_address": "192.168.1.156",
+    "bind_address": "10.0.0.10",
     "port": 8445
   },
   "tls": {
@@ -1309,7 +1318,7 @@ func TestRemoteAlphaESConfigTLSPrepRejectsPreexistingBroadPrepAccount(t *testing
 	}
 
 	agsConfigPath := filepath.Join(tmpDir, "ags.json")
-	if err := os.WriteFile(agsConfigPath, []byte(`{"http":{"bind_address":"192.168.1.156","port":8444}}`), 0o600); err != nil {
+	if err := os.WriteFile(agsConfigPath, []byte(`{"http":{"bind_address":"10.0.0.10","port":8444}}`), 0o600); err != nil {
 		t.Fatalf("write ags config: %v", err)
 	}
 	arsConfigPath := filepath.Join(tmpDir, "ars.json")
@@ -1442,7 +1451,7 @@ func TestRemoteAlphaESConfigTLSPrepRecordsDSSecurityWarningsWithoutFailing(t *te
     "staging_root_dir": "/var/lib/execution-substrate/es-staging"
   },
   "http": {
-    "bind_address": "192.168.1.156",
+    "bind_address": "10.0.0.10",
     "port": 8445
   },
   "nomad": {
@@ -1506,7 +1515,7 @@ func TestRemoteAlphaESConfigTLSPrepRecordsDSSecurityWarningsWithoutFailing(t *te
 	agsConfigPath := filepath.Join(tmpDir, "ags.json")
 	if err := os.WriteFile(agsConfigPath, []byte(`{
   "http": {
-    "bind_address": "192.168.1.156",
+    "bind_address": "10.0.0.10",
     "port": 8444
   }
 }
@@ -1575,12 +1584,28 @@ ExecStart=%s -config %s
 
 	setupFakeESConfigTLSPrepCommands(t, fakeBin, unitPath, esConfigPath, esBinaryPath, agsBinaryPath, agsConfigPath, arsBinaryPath, arsConfigPath, egsBinaryPath, egsConfigPath, "es", "ds adm wheel docker", ownerships)
 
+	backupRoot := filepath.Join(tmpDir, "backup-root")
 	output, err := runSourcedESConfigTLSPrepHelper(t, envWithPath(fakeBin,
 		"REMOTE_ALPHA_SUMMARY_PATH="+summaryPath,
 		"REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=true",
+		"REMOTE_ALPHA_TEST_BACKUP_ROOT="+backupRoot,
 	), esConfigTLSPrepExpectedSliceShell(esBinaryPath, esConfigPath, healthcheckEnvPath, unitPath, dedicatedTLSDir)+"remote_alpha_es_config_tls_prep_main")
 	if err != nil {
 		t.Fatalf("ES config/TLS prep helper should record ds security warnings without failing: %v\n%s", err, output)
+	}
+	// The apply's one pre-apply backup lands in the test's own folder, not in
+	// the host's /var/tmp/execution-substrate-remote-alpha.
+	backups, err := os.ReadDir(backupRoot)
+	if err != nil {
+		t.Fatalf("read backup root: %v", err)
+	}
+	if len(backups) != 1 || !backups[0].IsDir() || !strings.HasPrefix(backups[0].Name(), "es-config-tls-prep-") {
+		t.Fatalf("backup root %s holds %v, want one es-config-tls-prep-* folder", backupRoot, backups)
+	}
+	for _, name := range []string{"es.json", "pre-apply-snapshot.json"} {
+		if _, err := os.Stat(filepath.Join(backupRoot, backups[0].Name(), name)); err != nil {
+			t.Fatalf("backup folder lacks %s: %v", name, err)
+		}
 	}
 
 	if got := strings.TrimSpace(string(output)); got != summaryPath {
@@ -1605,6 +1630,59 @@ ExecStart=%s -config %s
 	}
 	if got := jsonMap(t, validation["es_service_posture"])["effective_user"]; got != "root(default)" {
 		t.Fatalf("unexpected es posture %v", got)
+	}
+}
+
+// Every run through runSourcedESConfigTLSPrepHelper backs up into a folder
+// of the test's own: a run that names no backup root gets one under
+// t.TempDir(), and a run that names one keeps it.
+func TestRemoteAlphaESConfigTLSPrepTestRunsKeepBackupsOutOfTheHostFolder(t *testing.T) {
+	t.Parallel()
+
+	const printBackupRoot = `remote_alpha_es_config_tls_prep_defaults
+printf '%s\n%s' "${remote_alpha_es_config_tls_prep_backup_root_dir_default}" "${remote_alpha_es_config_tls_prep_backup_root_dir}"`
+	tmpDir := t.TempDir()
+	env := slices.DeleteFunc(envWithPath(tmpDir), func(entry string) bool {
+		return strings.HasPrefix(entry, "REMOTE_ALPHA_TEST_BACKUP_ROOT=")
+	})
+	output, err := runSourcedESConfigTLSPrepHelper(t, env, printBackupRoot)
+	if err != nil {
+		t.Fatalf("print the backup root: %v\n%s", err, output)
+	}
+	hostDefault, root, ok := strings.Cut(string(output), "\n")
+	if !ok || hostDefault != "/var/tmp/execution-substrate-remote-alpha" {
+		t.Fatalf("helper output %q, want the host default /var/tmp/execution-substrate-remote-alpha on its first line", output)
+	}
+	if !filepath.IsAbs(root) || filepath.Base(root) != "backup-root" || !strings.HasPrefix(root, os.TempDir()+string(os.PathSeparator)) {
+		t.Fatalf("a run that names no backup root backs up into %q, want a backup-root folder under %s", root, os.TempDir())
+	}
+	if info, err := os.Stat(filepath.Dir(root)); err != nil || !info.IsDir() {
+		t.Fatalf("the backup root's parent %s is not a folder of the test: %v", filepath.Dir(root), err)
+	}
+	// The default is the running test's own folder, not one that tests
+	// share: it is gone once the test that ran the helper has ended.
+	var subtestRoot string
+	t.Run("default root goes with its test", func(t *testing.T) {
+		output, err := runSourcedESConfigTLSPrepHelper(t, env, printBackupRoot)
+		if err != nil {
+			t.Fatalf("print the backup root: %v\n%s", err, output)
+		}
+		_, subtestRoot, _ = strings.Cut(string(output), "\n")
+	})
+	if !filepath.IsAbs(subtestRoot) {
+		t.Fatalf("the subtest's run printed backup root %q, want an absolute folder", subtestRoot)
+	}
+	if _, err := os.Lstat(filepath.Dir(subtestRoot)); !os.IsNotExist(err) {
+		t.Fatalf("a run that names no backup root backs up under %s, which outlives the test that ran it (%v)", filepath.Dir(subtestRoot), err)
+	}
+
+	named := filepath.Join(tmpDir, "named-backup-root")
+	output, err = runSourcedESConfigTLSPrepHelper(t, append(env, "REMOTE_ALPHA_TEST_BACKUP_ROOT="+named), printBackupRoot)
+	if err != nil {
+		t.Fatalf("print the named backup root: %v\n%s", err, output)
+	}
+	if _, root, _ := strings.Cut(string(output), "\n"); root != named {
+		t.Fatalf("a run that names backup root %s backs up into %q", named, root)
 	}
 }
 

@@ -183,6 +183,9 @@ type ErrorResponse struct {
 	Code    string `json:"code,omitempty"`
 }
 
+// HealthSnapshot is what Service.Health found while answering one request.
+// TrustModelLoaded is true when EGS answered with a trust model that an
+// admission would have accepted at that moment.
 type HealthSnapshot struct {
 	ArtifactRegistryHealthy bool
 	TrustModelLoaded        bool
