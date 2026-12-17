@@ -370,7 +370,7 @@ func (n *recordingNomad) ServeHTTP(w http.ResponseWriter, request *http.Request)
 		_, _ = io.Copy(io.Discard, request.Body)
 		_, _ = w.Write([]byte(`{"EvalID":"eval-1"}`))
 	case request.Method == http.MethodGet && request.URL.Path == "/v1/job/exec-run-0123456789abcdef":
-		_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":3}`))
+		_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":3,` + testSubmitterJobMeta + `}`))
 	case request.Method == http.MethodGet && request.URL.Path == "/v1/job/exec-run-0123456789abcdef/allocations":
 		_, _ = w.Write([]byte(`[{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":4}]`))
 	case request.Method == http.MethodGet && request.URL.Path == "/v1/allocation/alloc-1":

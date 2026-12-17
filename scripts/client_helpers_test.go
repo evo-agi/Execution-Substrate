@@ -1,0 +1,365 @@
+package scripts_test
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"testing"
+)
+
+// macOS ships GNU bash 3.2 as /bin/bash, and a caller's Mac runs the client
+// helpers with it (backlog QA-5: scripts/internal/bringup.sh did not parse
+// there, so every helper that sources it failed before doing anything).
+// checkClientScriptsUnderBash parses every script a caller may run on a Mac
+// and runs the client helpers against stand-in services, with a given bash.
+// TestClientHelpersRunAgainstStandInServices runs it with the bash on PATH,
+// on every runner; TestClientScriptsRunUnderTheBashOfMacOS, in
+// client_scripts_macos_bash_darwin_test.go, which builds only on macOS, runs
+// it with /bin/bash on the macOS runner of .github/workflows/go-macos.yml.
+
+// macOSBashOnlyScripts are numbered scripts that run only on Linux, so bash
+// 3.2 need not parse them.
+var macOSBashOnlyScripts = map[string]string{
+	"scripts/70_linux_setup.sh": "sets up a Linux host",
+}
+
+var sourcedInternalScript = regexp.MustCompile(`(?m)^\s*(?:source|\.) "(?:\$\{SCRIPT_DIR\}/internal|\$\(dirname "\$\{BASH_SOURCE\[0\]\}"\))/([a-z0-9_]+\.sh)"`)
+
+// clientScriptsForMacOSBash lists, relative to the repository root, every
+// numbered script that a caller may run on a Mac and every internal script
+// that one of them sources, directly or through another internal script.
+func clientScriptsForMacOSBash(t *testing.T) []string {
+	t.Helper()
+	numbered, err := filepath.Glob(repoPath("scripts/[0-9][0-9]_*.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	var queue []string
+	for _, path := range numbered {
+		rel := "scripts/" + filepath.Base(path)
+		if _, linuxOnly := macOSBashOnlyScripts[rel]; linuxOnly {
+			continue
+		}
+		seen[rel] = true
+		queue = append(queue, rel)
+	}
+	for len(queue) > 0 {
+		rel := queue[0]
+		queue = queue[1:]
+		body, err := os.ReadFile(repoPath(rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, match := range sourcedInternalScript.FindAllStringSubmatch(string(body), -1) {
+			internal := "scripts/internal/" + match[1]
+			if !seen[internal] {
+				seen[internal] = true
+				queue = append(queue, internal)
+			}
+		}
+	}
+	var scripts []string
+	for rel := range seen {
+		scripts = append(scripts, rel)
+	}
+	sort.Strings(scripts)
+	// The list must not pass by finding too little: these are the helpers
+	// that QA-5 found broken and the files they source.
+	for _, want := range []string{
+		"scripts/10_health_check.sh", "scripts/20_publish.sh", "scripts/60_execute_loop.sh", "scripts/70_diagnostics.sh",
+		"scripts/internal/bringup.sh", "scripts/internal/client_failures.sh", "scripts/internal/control_plane.sh", "scripts/internal/nomad_acl.sh",
+	} {
+		if !seen[want] {
+			t.Fatalf("client scripts %v lack %s", scripts, want)
+		}
+	}
+	return scripts
+}
+
+func writeClientRequest(t *testing.T, ws clientStubWorkspace, name string, body string) string {
+	t.Helper()
+	path := filepath.Join(ws.dir, name)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// wantRequests checks the requests a helper made, in order, and that each
+// one presented the caller's certificate and key from CALLER_CERT and
+// CALLER_KEY, as does every request line the helper printed.
+func (ws clientStubWorkspace) wantRequests(t *testing.T, run clientScriptRun, want ...string) {
+	t.Helper()
+	if run.exitCode != 0 {
+		t.Fatalf("exit code %d, want 0:\n%s", run.exitCode, run.output)
+	}
+	if got := stubCallPaths(run.calls); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("made requests\n  %s\nwant\n  %s\noutput:\n%s", strings.Join(got, "\n  "), strings.Join(want, "\n  "), run.output)
+	}
+	ws.wantCallerCredential(t, run.calls)
+	credential := "--cert " + filepath.Join(ws.dir, "caller-cert.pem") + " --key " + filepath.Join(ws.dir, "caller-key.pem") + " "
+	for _, line := range strings.Split(run.output, "\n") {
+		if strings.HasPrefix(line, "+ curl ") && !strings.Contains(line, credential) {
+			t.Errorf("printed request line does not name CALLER_CERT and CALLER_KEY: %s", line)
+		}
+	}
+}
+
+// printedRequestLines counts the request lines a helper printed.
+func printedRequestLines(run clientScriptRun) int {
+	count := 0
+	for _, line := range strings.Split(run.output, "\n") {
+		if strings.HasPrefix(line, "+ curl ") {
+			count++
+		}
+	}
+	return count
+}
+
+func (ws clientStubWorkspace) wantCallerCredential(t *testing.T, calls []stubCurlCall) {
+	t.Helper()
+	cert, key := filepath.Join(ws.dir, "caller-cert.pem"), filepath.Join(ws.dir, "caller-key.pem")
+	for _, call := range calls {
+		if call.Cert != cert || call.Key != key {
+			t.Errorf("%s %s presented certificate %q and key %q, want CALLER_CERT %q and CALLER_KEY %q", call.Method, call.Path, call.Cert, call.Key, cert, key)
+		}
+	}
+}
+
+func wantOutput(t *testing.T, run clientScriptRun, want ...string) {
+	t.Helper()
+	for _, text := range want {
+		if !strings.Contains(run.output, text) {
+			t.Errorf("output lacks %q:\n%s", text, run.output)
+		}
+	}
+}
+
+// runClientHelpers runs each client helper with the given bash against the
+// stand-in curl and checks what it asked and said.
+func runClientHelpers(t *testing.T, bash string) {
+	healthEnv := map[string]string{
+		"BRINGUP_PROFILE":       "prepare-only",
+		"VERIFY_RUNTIME_CONFIG": "0",
+		"ARS_URL":               "https://ars.stub.test:8443",
+		"EGS_URL":               "https://egs.stub.test:8446",
+	}
+	t.Run("10_health_check", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		run := ws.run(t, bash, "scripts/10_health_check.sh", nil, healthEnv)
+		ws.wantRequests(t, run, "GET /health", "GET /health", "GET /health", "GET /health")
+		wantOutput(t, run, "execution: status=ok ready=true", "submit-ready: skipped (BRINGUP_PROFILE=prepare-only)")
+	})
+	t.Run("10_health_check_refuses_the_retired_names", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		env := map[string]string{
+			"CALLER_CERT":   "",
+			"CALLER_KEY":    "",
+			"OPERATOR_CERT": filepath.Join(ws.dir, "caller-cert.pem"),
+			"OPERATOR_KEY":  filepath.Join(ws.dir, "caller-key.pem"),
+		}
+		for name, value := range healthEnv {
+			env[name] = value
+		}
+		run := ws.run(t, bash, "scripts/10_health_check.sh", nil, env)
+		if run.exitCode == 0 || len(run.calls) != 0 {
+			t.Fatalf("exit code %d after requests %v, want a refusal before any request:\n%s", run.exitCode, stubCallPaths(run.calls), run.output)
+		}
+		wantOutput(t, run, "service health verification requires CALLER_CERT/CALLER_KEY or ARS_READ_CERT/ARS_READ_KEY")
+	})
+	t.Run("20_publish", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		run := ws.run(t, bash, "scripts/20_publish.sh", nil, map[string]string{"PUBLISH_JSON": writeClientRequest(t, ws, "publish.json", `{"artifact_type":"static-script"}`)})
+		ws.wantRequests(t, run, "POST /v1/artifacts:publish")
+		wantOutput(t, run, "ARTIFACT_DIGEST="+stubPublishedDigest)
+		if got := printedRequestLines(run); got != 1 {
+			t.Errorf("printed %d request lines, want 1:\n%s", got, run.output)
+		}
+	})
+	t.Run("20_publish_without_its_settings", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		run := ws.run(t, bash, "scripts/20_publish.sh", nil, map[string]string{"AGS_URL": "", "CALLER_CERT": "", "CALLER_KEY": ""})
+		if run.exitCode == 0 || len(run.calls) != 0 {
+			t.Fatalf("exit code %d after requests %v, want a refusal before any request:\n%s", run.exitCode, stubCallPaths(run.calls), run.output)
+		}
+		wantOutput(t, run, "publish: failed", "failure category: invalid input", "message: AGS_URL is required")
+	})
+	t.Run("30_prepare", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		run := ws.run(t, bash, "scripts/30_prepare.sh", nil, map[string]string{"PREPARE_JSON": writeClientRequest(t, ws, "prepare.json", `{"invocation":{}}`)})
+		ws.wantRequests(t, run, "POST /v1/executions:prepare")
+		wantOutput(t, run, "prepare: success")
+		if got := printedRequestLines(run); got != 1 {
+			t.Errorf("printed %d request lines, want 1:\n%s", got, run.output)
+		}
+	})
+	t.Run("30_prepare_without_the_caller_key", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		run := ws.run(t, bash, "scripts/30_prepare.sh", nil, map[string]string{"PREPARE_JSON": writeClientRequest(t, ws, "prepare.json", `{"invocation":{}}`), "CALLER_KEY": ""})
+		if run.exitCode == 0 || len(run.calls) != 0 {
+			t.Fatalf("exit code %d after requests %v, want a refusal before any request:\n%s", run.exitCode, stubCallPaths(run.calls), run.output)
+		}
+		wantOutput(t, run, "prepare: failed", "message: CALLER_KEY is required")
+	})
+	t.Run("40_submit", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		run := ws.run(t, bash, "scripts/40_submit.sh", nil, map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{},"mode":"async"}`)})
+		ws.wantRequests(t, run, "POST /v1/executions:submit")
+		wantOutput(t, run, "RUN_ID=run-0123456789abcdef")
+		if got := printedRequestLines(run); got != 1 {
+			t.Errorf("printed %d request lines, want 1:\n%s", got, run.output)
+		}
+	})
+	t.Run("50_lifecycle", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		run := ws.run(t, bash, "scripts/50_lifecycle.sh", nil, map[string]string{"RUN_ID": "run-0123456789abcdef"})
+		ws.wantRequests(t, run, "GET /v1/executions/run-0123456789abcdef/status", "GET /v1/executions/run-0123456789abcdef/logs")
+		wantOutput(t, run, "STUB-WORKLOAD-LOG", "lifecycle: execution completed successfully")
+		if got := printedRequestLines(run); got != 2 {
+			t.Errorf("printed %d request lines, want 2:\n%s", got, run.output)
+		}
+	})
+	t.Run("50_lifecycle_with_cancel", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		run := ws.run(t, bash, "scripts/50_lifecycle.sh", nil, map[string]string{"RUN_ID": "run-0123456789abcdef", "DO_CANCEL": "1"})
+		ws.wantRequests(t, run, "GET /v1/executions/run-0123456789abcdef/status", "GET /v1/executions/run-0123456789abcdef/logs", "POST /v1/executions/run-0123456789abcdef:cancel")
+		wantOutput(t, run, "cancel_requested")
+		if got := printedRequestLines(run); got != 3 {
+			t.Errorf("printed %d request lines, want 3:\n%s", got, run.output)
+		}
+	})
+	t.Run("bringup_credential_fallbacks", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		caller := filepath.Join(ws.dir, "caller-cert.pem") + "\n" + filepath.Join(ws.dir, "caller-key.pem")
+		ars := filepath.Join(ws.dir, "ars-cert.pem") + "\n" + filepath.Join(ws.dir, "ars-key.pem")
+		for _, name := range []string{"ars-cert.pem", "ars-key.pem"} {
+			if err := os.WriteFile(filepath.Join(ws.dir, name), []byte("stand-in\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		arsEnv := map[string]string{"ARS_READ_CERT": filepath.Join(ws.dir, "ars-cert.pem"), "ARS_READ_KEY": filepath.Join(ws.dir, "ars-key.pem")}
+		noCaller := map[string]string{"CALLER_CERT": "", "CALLER_KEY": ""}
+		retiredOnly := map[string]string{"CALLER_CERT": "", "CALLER_KEY": "", "OPERATOR_CERT": filepath.Join(ws.dir, "caller-cert.pem"), "OPERATOR_KEY": filepath.Join(ws.dir, "caller-key.pem")}
+		both := map[string]string{}
+		for name, value := range arsEnv {
+			both[name] = value
+		}
+		arsOnly := map[string]string{"CALLER_CERT": "", "CALLER_KEY": ""}
+		for name, value := range arsEnv {
+			arsOnly[name] = value
+		}
+		for _, tc := range []struct {
+			function string
+			env      map[string]string
+			want     string
+			refusal  string
+		}{
+			// Health checks prefer the caller's pair; ARS blob reads prefer the ARS read pair.
+			{"resolve_health_check_credentials", nil, caller, ""},
+			{"resolve_health_check_credentials", both, caller, ""},
+			{"resolve_health_check_credentials", arsOnly, ars, ""},
+			{"resolve_health_check_credentials", noCaller, "", "service health verification requires CALLER_CERT/CALLER_KEY or ARS_READ_CERT/ARS_READ_KEY"},
+			{"resolve_health_check_credentials", retiredOnly, "", "service health verification requires CALLER_CERT/CALLER_KEY or ARS_READ_CERT/ARS_READ_KEY"},
+			{"resolve_ars_read_credentials", nil, caller, ""},
+			{"resolve_ars_read_credentials", both, ars, ""},
+			{"resolve_ars_read_credentials", noCaller, "", "ARS blob readiness verification requires ARS_READ_CERT/ARS_READ_KEY or CALLER_CERT/CALLER_KEY"},
+			{"resolve_ars_read_credentials", retiredOnly, "", "ARS blob readiness verification requires ARS_READ_CERT/ARS_READ_KEY or CALLER_CERT/CALLER_KEY"},
+		} {
+			cmd := exec.Command(bash, "-c", `source scripts/internal/bringup.sh && "$1"`, "bringup-test", tc.function)
+			cmd.Dir = executionSubstrateRepoRoot
+			cmd.Env = ws.env(tc.env)
+			output, err := cmd.CombinedOutput()
+			got := strings.TrimSpace(string(output))
+			if tc.refusal == "" && (err != nil || got != tc.want) {
+				t.Errorf("%s with %v: %q (err %v), want %q", tc.function, tc.env, got, err, tc.want)
+			}
+			if tc.refusal != "" && (err == nil || !strings.Contains(got, tc.refusal)) {
+				t.Errorf("%s with %v: %q (err %v), want the refusal %q", tc.function, tc.env, got, err, tc.refusal)
+			}
+		}
+	})
+	t.Run("60_execute_loop", func(t *testing.T) {
+		published, byDigest := runExecuteLoopPublishThenByDigest(t, bash, func(spec string) []string {
+			return []string{"--artifact-digest", stubRunDigest, spec}
+		})
+		for _, run := range []clientScriptRun{published, byDigest} {
+			for _, call := range run.calls {
+				if !strings.HasSuffix(call.Cert, "caller-cert.pem") || !strings.HasSuffix(call.Key, "caller-key.pem") {
+					t.Errorf("%s %s presented certificate %q and key %q, want CALLER_CERT and CALLER_KEY", call.Method, call.Path, call.Cert, call.Key)
+				}
+			}
+		}
+	})
+	t.Run("70_diagnostics_and_71_summary", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		output := filepath.Join(ws.dir, "bundles")
+		run := ws.run(t, bash, "scripts/70_diagnostics.sh", []string{"--category", "input", "--output-dir", output}, nil)
+		if run.exitCode != 0 {
+			t.Fatalf("exit code %d, want 0:\n%s", run.exitCode, run.output)
+		}
+		wantOutput(t, run, "diagnostics bundle ready", "bundle_status=complete")
+		bundles, err := filepath.Glob(filepath.Join(output, "input-*"))
+		if err != nil || len(bundles) != 1 {
+			t.Fatalf("bundles %v (err %v), want one:\n%s", bundles, err, run.output)
+		}
+		summary := ws.run(t, bash, "scripts/71_diagnostics_summary.sh", []string{bundles[0]}, nil)
+		if summary.exitCode != 0 || len(summary.calls) != 0 {
+			t.Fatalf("summary exit code %d after requests %v:\n%s", summary.exitCode, stubCallPaths(summary.calls), summary.output)
+		}
+		wantOutput(t, summary, "invalid input")
+	})
+	t.Run("70_diagnostics_for_a_run", func(t *testing.T) {
+		// Without --output-dir the bundle goes under $TMPDIR/client-diagnostics.
+		ws := newClientStubWorkspace(t)
+		run := ws.run(t, bash, "scripts/70_diagnostics.sh", []string{"--run-id", "run-0123456789abcdef"}, nil)
+		ws.wantRequests(t, run, "GET /v1/executions/run-0123456789abcdef/status", "GET /v1/executions/run-0123456789abcdef/logs")
+		wantOutput(t, run, "diagnostics bundle ready", "bundle_status=complete", "bundle_dir="+filepath.Join(ws.dir, "client-diagnostics", "run-0123456789abcdef-"))
+	})
+}
+
+// checkClientScriptsUnderBash parses, with bash, every script that
+// clientScriptsForMacOSBash lists, then runs the client helpers with it.
+func checkClientScriptsUnderBash(t *testing.T, bash string) {
+	t.Run("parse", func(t *testing.T) {
+		for _, rel := range clientScriptsForMacOSBash(t) {
+			parse := exec.Command(bash, "-n", repoPath(rel))
+			parse.Dir = executionSubstrateRepoRoot
+			if output, err := parse.CombinedOutput(); err != nil {
+				t.Errorf("%s -n %s: %v\n%s", bash, rel, err, output)
+			}
+		}
+	})
+	t.Run("run", func(t *testing.T) {
+		runClientHelpers(t, bash)
+	})
+}
+
+func TestClientHelpersRunAgainstStandInServices(t *testing.T) {
+	checkClientScriptsUnderBash(t, "bash")
+}
+
+// The source lines that clientScriptsForMacOSBash follows, and the ones it
+// does not.
+func TestClientScriptListFollowsEachSourceForm(t *testing.T) {
+	text := strings.Join([]string{
+		`source "${SCRIPT_DIR}/internal/a.sh"`,
+		`. "${SCRIPT_DIR}/internal/b_2.sh"`,
+		`source "$(dirname "${BASH_SOURCE[0]}")/c.sh"`,
+		`  source "${SCRIPT_DIR}/internal/d.sh"`,
+		`# source "${SCRIPT_DIR}/internal/comment.sh"`,
+		`source "$GUEST_REPO_ROOT/scripts/internal/guest.sh"`,
+		`source "${PROOF_DIR}/env.sh"`,
+		`echo source "${SCRIPT_DIR}/internal/echo.sh"`,
+	}, "\n")
+	var got []string
+	for _, match := range sourcedInternalScript.FindAllStringSubmatch(text, -1) {
+		got = append(got, match[1])
+	}
+	if want := "a.sh b_2.sh c.sh d.sh"; strings.Join(got, " ") != want {
+		t.Fatalf("followed %v, want %s", got, want)
+	}
+}

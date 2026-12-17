@@ -289,23 +289,51 @@ done
 // answers 503 with unhealthy in the state folder, with
 // unhealthy-after-es-start-1 between the first and the second start of es,
 // and for as many requests after the first start of es as slow-es-polls
-// says; 200 otherwise.
+// says; 200 otherwise, or on /health the status in health-code-<port>, or
+// on ES's contract the status in contract-code. It
+// writes the body, unless told to send it to /dev/null, and then what -w
+// asks for with %%{http_code} replaced, as curl does. The body on /health is
+// a ready answer, or the content of health-body-<port>, or between the
+// first and the second start of es that of
+// health-body-after-es-start-1-<port>: ES and AGS answer /health with 200
+// also while they are not ready.
 const rotationFakeCurl = `#!/usr/bin/env bash
 set -u
 s=%q
 if [[ "${1:-}" != "-q" ]]; then echo "fake curl: -q is not the first argument" >&2; exit 99; fi
 url="${@: -1}"
 echo "curl $url" >> "$s/calls.log"
+args=" $* "
+IFS=/ read -r _ _ hostport _ <<< "$url"
+port="${hostport##*:}"
+wformat="" prev=""
+for arg in "$@"; do [[ "$prev" == "-w" ]] && wformat="$arg"; prev="$arg"; done
+[[ -n "$wformat" ]] || { echo "fake curl: no -w" >&2; exit 98; }
+http_code='%%{http_code}'
+answer() {
+  [[ "$args" == *" -o /dev/null "* ]] || printf '%%s' "$1"
+  printf '%%s' "${wformat//"$http_code"/$2}"
+  exit 0
+}
 starts=$(( $(wc -l < "$s/es-starts" 2>/dev/null || echo 0) ))
 if [[ -e "$s/unhealthy" ]] || { [[ -e "$s/unhealthy-after-es-start-1" ]] && (( starts == 1 )); }; then
-  printf 503
-  exit 0
+  answer "" 503
 fi
 if [[ -e "$s/slow-es-polls" ]] && (( starts >= 1 )); then
   n=$(cat "$s/slow-es-polls")
-  if (( n > 0 )); then echo $(( n - 1 )) > "$s/slow-es-polls"; printf 503; exit 0; fi
+  if (( n > 0 )); then echo $(( n - 1 )) > "$s/slow-es-polls"; answer "" 503; fi
 fi
-printf 200
+# Another URL (ES's contract) answers with a JSON body, as ES does.
+body='{"contract":"stand-in"}' code=200
+if [[ "$url" == */health ]]; then
+  body='{"status":"healthy","ready":true}'
+  [[ -e "$s/health-code-$port" ]] && code="$(cat "$s/health-code-$port")"
+  [[ -e "$s/health-body-$port" ]] && body="$(cat "$s/health-body-$port")"
+  [[ -e "$s/health-body-after-es-start-1-$port" ]] && (( starts == 1 )) && body="$(cat "$s/health-body-after-es-start-1-$port")"
+fi
+# contract-code holds another status for ES's contract alone.
+if [[ "$url" == */v1/executions:contract && -e "$s/contract-code" ]]; then code="$(cat "$s/contract-code")"; fi
+answer "$body" "$code"
 `
 
 type rotationHost struct {
@@ -984,6 +1012,7 @@ func TestSigningKeyRotationApplyRotatesAllThreeConfigs(t *testing.T) {
 func TestSigningKeyRotationRollsBack(t *testing.T) {
 	for _, tc := range []struct{ name, marker, failure string }{
 		{"ES does not answer after the restart", "unhealthy-after-es-start-1", "do not all run and answer"},
+		{"ES answers /health with 200 but is not ready after the restart", "health-body-after-es-start-1-8445", "do not all run and answer"},
 		{"AGS does not start", "fail-restart-ags-once", "systemctl restart ags failed"},
 		{"EGS does not restart", "fail-restart-egs-once", "systemctl restart egs failed"},
 		{"ES does not start", "fail-restart-es-once", "systemctl restart es failed"},
@@ -998,7 +1027,11 @@ func TestSigningKeyRotationRollsBack(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newRotationHost(t)
 			before := h.snapshot()
-			h.mark(tc.marker)
+			if strings.HasPrefix(tc.marker, "health-body") {
+				h.markWith(tc.marker, `{"status":"unhealthy","ready":false}`)
+			} else {
+				h.mark(tc.marker)
+			}
 			stdout, stderr, code := h.run("apply")
 			report := h.report(stdout, stderr, code)
 			if code != 1 || report["result"] != "rolled_back" {

@@ -22,7 +22,7 @@ func TestStatusReturnsSubmittedWhenNoAllocationExistsYet(t *testing.T) {
 		nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/v1/job/exec-run-0123456789abcdef":
-				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":11}`))
+				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":11,` + testSubmitterJobMeta + `}`))
 			case "/v1/job/exec-run-0123456789abcdef/allocations":
 				_, _ = w.Write([]byte(`[]`))
 			default:
@@ -31,7 +31,7 @@ func TestStatusReturnsSubmittedWhenNoAllocationExistsYet(t *testing.T) {
 		})),
 	}
 
-	result, err := service.Status(context.Background(), "run-0123456789abcdef")
+	result, err := service.Status(testCallerContext(), "run-0123456789abcdef")
 	if err != nil {
 		t.Fatalf("status: %+v", err)
 	}
@@ -59,7 +59,7 @@ func TestStatusReturnsTerminalWithExitCodeFromProjectedAllocation(t *testing.T) 
 		nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/v1/job/exec-run-0123456789abcdef":
-				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":10}`))
+				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":10,` + testSubmitterJobMeta + `}`))
 			case "/v1/job/exec-run-0123456789abcdef/allocations":
 				_, _ = w.Write([]byte(`[{"ID":"alloc-old","ModifyIndex":1},{"ID":"alloc-new","ModifyIndex":20}]`))
 			case "/v1/allocation/alloc-new":
@@ -70,7 +70,7 @@ func TestStatusReturnsTerminalWithExitCodeFromProjectedAllocation(t *testing.T) 
 		})),
 	}
 
-	result, err := service.Status(context.Background(), "run-0123456789abcdef")
+	result, err := service.Status(testCallerContext(), "run-0123456789abcdef")
 	if err != nil {
 		t.Fatalf("status: %+v", err)
 	}
@@ -116,7 +116,7 @@ func TestLogsReturnsTaskStdoutFromNomad(t *testing.T) {
 		nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/v1/job/exec-run-0123456789abcdef":
-				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running"}`))
+				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running",` + testSubmitterJobMeta + `}`))
 			case "/v1/job/exec-run-0123456789abcdef/allocations":
 				_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":4}]`))
 			case "/v1/allocation/alloc-1":
@@ -135,7 +135,7 @@ func TestLogsReturnsTaskStdoutFromNomad(t *testing.T) {
 		})),
 	}
 
-	result, err := service.Logs(context.Background(), "run-0123456789abcdef")
+	result, err := service.Logs(testCallerContext(), "run-0123456789abcdef")
 	if err != nil {
 		t.Fatalf("logs: %+v", err)
 	}
@@ -157,7 +157,7 @@ func TestCancelStopsNomadJobWithoutPurge(t *testing.T) {
 		nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/job/exec-run-0123456789abcdef":
-				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running"}`))
+				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running",` + testSubmitterJobMeta + `}`))
 			case r.Method == http.MethodDelete && r.URL.Path == "/v1/job/exec-run-0123456789abcdef":
 				if got := r.URL.Query().Get("purge"); got != "false" {
 					t.Fatalf("expected purge=false on cancel, got %q", got)
@@ -169,7 +169,7 @@ func TestCancelStopsNomadJobWithoutPurge(t *testing.T) {
 		})),
 	}
 
-	result, err := service.Cancel(context.Background(), "run-0123456789abcdef")
+	result, err := service.Cancel(testCallerContext(), "run-0123456789abcdef")
 	if err != nil {
 		t.Fatalf("cancel: %+v", err)
 	}
@@ -561,7 +561,7 @@ func TestSuccessfulPublicTaskLogsRemainOpaqueAndUnbounded(t *testing.T) {
 		nomadClient: newTestNomadClient(t, http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 			switch request.URL.Path {
 			case "/v1/job/exec-run-0123456789abcdef":
-				_, _ = response.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running"}`))
+				_, _ = response.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running",` + testSubmitterJobMeta + `}`))
 			case "/v1/job/exec-run-0123456789abcdef/allocations":
 				_, _ = response.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1}]`))
 			case "/v1/allocation/alloc-1":
@@ -573,7 +573,7 @@ func TestSuccessfulPublicTaskLogsRemainOpaqueAndUnbounded(t *testing.T) {
 			}
 		})),
 	}
-	result, serviceErr := service.Logs(context.Background(), "run-0123456789abcdef")
+	result, serviceErr := service.Logs(testCallerContext(), "run-0123456789abcdef")
 	if serviceErr != nil {
 		t.Fatalf("oversized successful public Logs service path failed: %+v", serviceErr)
 	}

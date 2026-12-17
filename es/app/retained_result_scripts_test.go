@@ -97,7 +97,7 @@ func TestRetainedResultSetupAndWrapperRefuseUnsafeMetadataBeforeEffects(t *testi
 	if err := os.Mkdir(fakeBin, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(fakeBin, "go"), []byte("#!/bin/sh\n[ \"$1\" = version ] || exit 97\nprintf 'go version go1.26.5 darwin/arm64\\n'\n"), 0o700); err != nil {
+	if err := os.WriteFile(filepath.Join(fakeBin, "go"), []byte("#!/bin/sh\n[ \"$1\" = version ] || exit 97\nprintf 'go version go1.26.12 darwin/arm64\\n'\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	unsafeSetup := append(append([]string{}, base...), "SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_STORE_ID=",
@@ -221,7 +221,7 @@ func newRetainedResultSetupFixture(t *testing.T) review04ScriptFixture {
 		"go": `#!/bin/sh
 printf 'go\n' >> "$REVIEW04_PRECHECK_LOG"
 if [ "${1-}" = version ]; then
-  printf 'go version go1.26.5 darwin/arm64\n'
+  printf 'go version go1.26.12 darwin/arm64\n'
   exit 0
 fi
 printf 'go-operation\n' >> "$REVIEW04_EFFECT_LOG"

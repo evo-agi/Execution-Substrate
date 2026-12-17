@@ -4,8 +4,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/internal/bringup.sh
 source "${SCRIPT_DIR}/internal/bringup.sh"
-# shellcheck source=scripts/internal/operator_failures.sh
-source "${SCRIPT_DIR}/internal/operator_failures.sh"
+# shellcheck source=scripts/internal/client_failures.sh
+source "${SCRIPT_DIR}/internal/client_failures.sh"
 
 PHASE="submit"
 SUBMIT_URL="${ES_URL:-}/v1/executions:submit"
@@ -13,35 +13,35 @@ SUBMIT_URL="${ES_URL:-}/v1/executions:submit"
 required_envs=(
   ES_URL
   CA_CERT
-  OPERATOR_CERT
-  OPERATOR_KEY
+  CALLER_CERT
+  CALLER_KEY
   SUBMIT_JSON
 )
 
 for name in "${required_envs[@]}"; do
-  operator_require_env_or_die "${PHASE}" "${name}"
+  client_require_env_or_die "${PHASE}" "${name}"
 done
 
-operator_require_readable_file_or_die "${PHASE}" "CA_CERT" "${CA_CERT}"
-operator_require_readable_file_or_die "${PHASE}" "OPERATOR_CERT" "${OPERATOR_CERT}"
-operator_require_readable_file_or_die "${PHASE}" "OPERATOR_KEY" "${OPERATOR_KEY}"
-operator_require_json_file_or_die "${PHASE}" "SUBMIT_JSON" "${SUBMIT_JSON}"
+client_require_readable_file_or_die "${PHASE}" "CA_CERT" "${CA_CERT}"
+client_require_readable_file_or_die "${PHASE}" "CALLER_CERT" "${CALLER_CERT}"
+client_require_readable_file_or_die "${PHASE}" "CALLER_KEY" "${CALLER_KEY}"
+client_require_json_file_or_die "${PHASE}" "SUBMIT_JSON" "${SUBMIT_JSON}"
 
 tmp_response="$(mktemp)"
 tmp_stderr="$(mktemp)"
 trap 'rm -f "${tmp_response}" "${tmp_stderr}"' EXIT
 
-operator_print_request_line POST "${SUBMIT_URL}" "${SUBMIT_JSON}" "${ES_RESOLVE:-}" "${OPERATOR_CERT}" "${OPERATOR_KEY}"
+client_print_request_line POST "${SUBMIT_URL}" "${SUBMIT_JSON}" "${ES_RESOLVE:-}" "${CALLER_CERT}" "${CALLER_KEY}"
 
 submit_status=""
-if operator_run_request POST "${SUBMIT_URL}" "${SUBMIT_JSON}" "${tmp_response}" "${ES_RESOLVE:-}" "${OPERATOR_CERT}" "${OPERATOR_KEY}" "${tmp_stderr}" submit_status; then
+if client_run_request POST "${SUBMIT_URL}" "${SUBMIT_JSON}" "${tmp_response}" "${ES_RESOLVE:-}" "${CALLER_CERT}" "${CALLER_KEY}" "${tmp_stderr}" submit_status; then
   :
 else
   curl_exit=$?
   if [[ -n "${SUBMIT_RESPONSE:-}" ]]; then
     cp "${tmp_response}" "${SUBMIT_RESPONSE}" 2>/dev/null || true
   fi
-  operator_report_transport_failure "${PHASE}" "${curl_exit}" "${tmp_stderr}" "${SUBMIT_URL}"
+  client_report_transport_failure "${PHASE}" "${curl_exit}" "${tmp_stderr}" "${SUBMIT_URL}"
   exit "${curl_exit}"
 fi
 
@@ -51,12 +51,12 @@ if [[ -n "${SUBMIT_RESPONSE:-}" ]]; then
 fi
 
 if [[ "${submit_status}" != "202" ]]; then
-  operator_report_http_failure "${PHASE}" "${submit_status}" "${tmp_response}"
+  client_report_http_failure "${PHASE}" "${submit_status}" "${tmp_response}"
   exit 22
 fi
 
 echo "submit: accepted"
-operator_print_payload "${tmp_response}"
+client_print_payload "${tmp_response}"
 printf '\n'
 
 python3 -I - <<'PY' "${tmp_response}"

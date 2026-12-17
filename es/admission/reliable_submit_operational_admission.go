@@ -4,14 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
-	"encoding/base64"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"net/http"
-	"net/url"
+	"os"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -161,13 +159,21 @@ func operationalPolicySet(policies []admissionstate.Policy) (admissionPolicySet,
 
 // operationalReleaseOf names an ES build in the admission digest
 // (CP-RELEASE): the text form of the build information Go records in the
-// binary, which carries the Go version, the main package and module, the
-// dependencies and the build settings with the git revision. Only a build of
-// a full git revision without local changes has a release: vcs=git, a 40- or
-// 64-character lowercase hexadecimal vcs.revision that is not all zero, and
-// vcs.modified=false, each setting present once. Any other build, a test
-// binary included, gets "", and its admission content has no digest.
-func operationalReleaseOf(info *debug.BuildInfo, ok bool) string {
+// binary, followed by the SHA-256 of the executable this process runs. The
+// build information carries the Go version, the main package and module, the
+// dependencies and the build settings with the git revision, but only what Go
+// reports: Go reads vcs.modified from git status, which does not show ignored,
+// excluded, assume-unchanged or skip-worktree files, and Go does not record
+// -overlay, -toolexec, or -ldflags under -trimpath. The executable's hash is
+// what tells two such builds apart. A build has a release only when its build
+// information names a git revision Go saw as clean (vcs=git, a 40- or
+// 64-character lowercase hexadecimal vcs.revision that is not all zero,
+// vcs.modified=false, each setting present once) and its executable could be
+// read. Any other build, a test binary included, gets "", and its admission
+// content has no digest. It reads the executable only for a build whose build
+// information passes, so a test binary does not hash itself.
+func operationalReleaseOf(readBuildInfo func() (*debug.BuildInfo, bool), executableSHA256 func() (string, error)) string {
+	info, ok := readBuildInfo()
 	if !ok || info == nil {
 		return ""
 	}
@@ -180,74 +186,47 @@ func operationalReleaseOf(info *debug.BuildInfo, ok bool) string {
 	}
 	revision := settings["vcs.revision"]
 	if settings["vcs"] != "git" || settings["vcs.modified"] != "false" ||
-		(len(revision) != 40 && len(revision) != 64) || strings.Trim(revision, "0") == "" {
+		(len(revision) != 40 && len(revision) != 64) || strings.Trim(revision, "0") == "" || !lowerHex(revision) {
 		return ""
 	}
-	for _, ch := range revision {
+	executable, err := executableSHA256()
+	if err != nil || len(executable) != 2*sha256.Size || !lowerHex(executable) {
+		return ""
+	}
+	return info.String() + "exe\tsha256:" + executable + "\n"
+}
+
+// lowerHex reports whether s is made of lowercase hexadecimal digits only.
+func lowerHex(s string) bool {
+	for _, ch := range s {
 		if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') {
-			return ""
+			return false
 		}
 	}
-	return info.String()
+	return true
 }
 
-// signedNoncedTrustModelResponse is EGS's answer on its v2 trust model route
-// (.docs/system_overview/contracts.md, section 8).
-type signedNoncedTrustModelResponse struct {
-	TrustModel egscontract.NoncedTrustModel `json:"trust_model"`
-	Algorithm  string                       `json:"algorithm"`
-	KeyID      string                       `json:"key_id"`
-	Signature  string                       `json:"signature"`
-}
-
-// fetchVerifiedNoncedTrustModel asks EGS for the v2 trust model with a nonce
-// drawn for this request alone, and returns its normalized trust lists and
-// their sequence. It refuses an answer that is not strictly the v2 shape,
-// that answers another nonce, whose sequence or lists are outside their
-// rules, or whose signature does not verify under verification.trust_model.
-// It reads and changes no Service state but the dependency and the key, and
-// it holds no lock. Commission, advance and the confirmation are its callers.
-func (s *Service) fetchVerifiedNoncedTrustModel(ctx context.Context) (egscontract.RuntimeTrustPolicy, int64, error) {
-	if s.egsClient == nil || s.egsClient.client == nil || s.trustModelVerifier == nil {
-		return egscontract.RuntimeTrustPolicy{}, 0, errors.New("trust model v2: no EGS client")
-	}
-	var drawn [egscontract.NoncedTrustModelNonceBytes]byte
-	if _, err := rand.Read(drawn[:]); err != nil {
-		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("trust model v2: draw nonce: %w", err)
-	}
-	nonce := base64.RawURLEncoding.EncodeToString(drawn[:])
-	requestCtx, cancel := context.WithTimeout(ctx, s.egsClient.client.Timeout)
-	defer cancel()
-	response, err := s.egsClient.getWithQuery(requestCtx, egscontract.NoncedTrustModelPath,
-		url.Values{egscontract.NoncedTrustModelNonceParameter: {nonce}})
+// runningExecutableSHA256 returns the SHA-256, in lowercase hexadecimal, of
+// the executable this process runs, read through /proc/self/exe. On Linux
+// that is the file the process was started from, even after another file is
+// renamed over its path or the file is removed. Where there is no
+// /proc/self/exe, macOS included, it returns an error, and the build has no
+// release.
+func runningExecutableSHA256() (string, error) {
+	file, err := os.Open("/proc/self/exe")
 	if err != nil {
-		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("fetch trust model v2: %w", err)
+		return "", err
 	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("fetch trust model v2: unexpected status %d", response.StatusCode)
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return "", err
 	}
-	var payload signedNoncedTrustModelResponse
-	if err := decodeBoundedJSONResponse(response, &payload); err != nil {
-		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("decode trust model v2: %w", err)
-	}
-	if payload.TrustModel.Nonce != nonce {
-		return egscontract.RuntimeTrustPolicy{}, 0, errors.New("trust model v2 answers another nonce")
-	}
-	// CanonicalBytes validates the format, the nonce's spelling, the
-	// sequence's range and the lists before it encodes them.
-	canonical, err := payload.TrustModel.CanonicalBytes()
-	if err != nil {
-		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("validate trust model v2: %w", err)
-	}
-	if err := s.trustModelVerifier.verifyDetached(canonical, payload.KeyID, payload.Algorithm, payload.Signature); err != nil {
-		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("verify trust model v2: %w", err)
-	}
-	return payload.TrustModel.RuntimeTrust.Normalized(), payload.TrustModel.Sequence, nil
+	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 // operationalAdmissionContent copies what this Service would enforce: the
-// trust lists it loaded at startup, the verifier, the policies and the release
+// newest trust lists it accepted, the verifier, the policies and the release
 // of its build. A build without a release has no admission content, so it
 // asks EGS nothing. The copy carries no sequence yet;
 // sequencedOperationalAdmission adds it. The caller holds Service.mu.
@@ -345,8 +324,8 @@ func sequencedOperationalAdmission(content admissionstate.Content, served egscon
 // content this Service copied. The state refuses a token that does not name
 // this realm and this content, and a second view. Service.mu is held across
 // the install, before the state's own lock, and the install is refused when
-// a trust load replaced the copied trust model in the meantime. It must not
-// be called inside a writer turn.
+// a trust load or an admission that accepted newer trust replaced the copied
+// trust model in the meantime. It must not be called inside a writer turn.
 func (s *Service) installOperationalAdmission(ctx context.Context, d *operationalDomain,
 	write func(digest [32]byte, floor reliablesubmit.OperationalTrustFloor) (reliablesubmit.OperationalAdmissionToken, error)) error {
 	if s == nil || d == nil || d.self != d || d.custody == nil || write == nil ||
@@ -375,8 +354,9 @@ func (s *Service) installOperationalAdmission(ctx context.Context, d *operationa
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// A trust load that raced the store write leaves the row in place and this
-	// Service without a view: it stays closed.
+	// A trust load or an admission that accepted newer trust while the store
+	// wrote leaves the row in place and this Service without a view: it stays
+	// closed.
 	if s.trustModel != sampled || s.trustModelOwner != s || !s.trustModelVerified {
 		return errOperationalAdmissionCommission
 	}

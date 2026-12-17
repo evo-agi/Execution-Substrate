@@ -401,6 +401,10 @@ func TestRealNomadRefusesJobsWithoutTheESToken(t *testing.T) {
 	} {
 		status, body := nomadRawRequest(t, request.method, harness.addr+request.path, esToken, request.body)
 		if status != http.StatusForbidden {
+			// A token Nomad created comes back with its secret.
+			if request.path == "/v1/acl/token" {
+				body = "(body left out: it holds the new token's secret)"
+			}
 			t.Errorf("ES token could %s: HTTP %d %s", request.name, status, body)
 		}
 	}

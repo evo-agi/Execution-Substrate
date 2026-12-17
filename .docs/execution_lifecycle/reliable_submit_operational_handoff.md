@@ -438,11 +438,18 @@ confirmation of that view's trust with EGS inside the deadline below.
 - **Release** is the build information Go records in the ES binary
   (`runtime/debug.ReadBuildInfo`, in its text form): the Go version, the main
   package and module, the dependencies and the build settings, which include
-  the git revision. Only a build of a full git revision without local changes
-  (`vcs=git`, a 40- or 64-character lowercase hexadecimal `vcs.revision`,
-  `vcs.modified=false`) has a release. Any other build has none, and its
-  content has no digest: it cannot commission or advance. `NewService` reads
-  the release once; tests supply a fixed one.
+  the git revision. It ends with the SHA-256 of the executable the process
+  runs, read from `/proc/self/exe`. The build information is only what Go
+  reports: Go reads `vcs.modified` from `git status`, which does not show
+  ignored, excluded, assume-unchanged or skip-worktree files, and Go does not
+  record `-overlay`, `-toolexec`, or `-ldflags` under `-trimpath`. The
+  executable's hash is what tells two such builds apart. Only a build of a
+  full git revision without local changes (`vcs=git`, a 40- or 64-character
+  lowercase hexadecimal `vcs.revision`, `vcs.modified=false`) whose
+  executable could be read has a release. Any other build has none, and its
+  content has no digest: it cannot commission or advance. A host without
+  `/proc/self/exe`, macOS included, gives no build a release. `NewService`
+  reads the release once, at start-up; tests supply a fixed one.
 - **Admission digest** is SHA-256 over the label `ESOHADM3` followed by
   length-framed fields: the sequenced trust bytes (the v2 trust model's
   signed bytes without its nonce, `.docs/system_overview/contracts.md`
@@ -464,10 +471,12 @@ The digest covers trust, verifier and policy configuration, and the release
 digests for the same configuration. A process of another release finds the
 enabled row's digest different, so Commission refuses it, and only Advance
 enables the domain for it; the advance fences every process of the earlier
-release at its next first-effect cut. The digest still does not read the
-compiled behaviour of the built-in policies: two builds of one release, the
-same revision built with the same Go version, dependencies and settings,
-present one digest.
+release at its next first-effect cut. Through the executable's hash the
+digest covers the compiled behaviour of the built-in policies: two builds
+present one digest only when their executables are byte for byte the same.
+It does not cover what the executable reads when it runs and is not ES's
+configuration: a process of the same executable started with another
+`GODEBUG` setting presents the same digest.
 
 Three private store operations are the only writers of the admission row.
 Each is one `BEGIN IMMEDIATE` transaction and is idempotent by content, so an
@@ -489,8 +498,12 @@ exactly those retained values, so what is hashed is what is enforced.
 
 Commission and Advance take their trust from a v2 trust model the Service
 fetches itself, with a fresh nonce, before it takes `Service.mu`, and only
-when its lists equal the trust `Service.Initialize` loaded from `GET /v1/trust-model`,
-so one process enforces one trust on the ordinary and the private path. The
+when its lists equal the newest trust the Service has accepted on the ordinary
+path (`Service.Initialize` and each admission read the v2 route,
+`.docs/system_overview/contracts.md` section 8), so the view starts from the
+trust the ordinary path enforces. When EGS's lists change later, the ordinary
+path enforces them at its next admission and the private path's next
+confirmation latches supersession. The
 floor is written in the same transaction as the digest, before any view is
 installed, so no process uses trust whose floor is not stored. The floor
 refuses trust older than the floor from any source: a stale or restarted EGS,
@@ -517,7 +530,9 @@ validated configured default. A nonnil evaluator must be an exact supported
 unknown, nested or arbitrary interface implementations cannot run under a
 writer. One Service cannot commission or advance twice, change realm or
 reenable after its local latch. `Service.Initialize` cannot replace trust once
-a view is installed, including a fetch racing commission. A process whose view
+a view is installed, including a fetch racing commission. An admission that
+accepts newer trust replaces the Service's own trust model, never the view,
+and an install it races is refused. A process whose view
 no longer equals the row is finished for first effects until it is restarted
 and commissioned or advanced again; it does not adopt new content while
 running. No production caller commissions, advances or withdraws.
@@ -596,7 +611,10 @@ most once per invocation and only at three points: before the first authority
 sample of a fresh delivery, and before each of the two pre-checks that precede
 run assignment and intent. Recovery, accepted replay, stamped retries,
 receipt reads and marked reconciliation never confirm and send no trust
-request.
+request. A fresh delivery sends one more trust request, outside the
+confirmation: its ordinary resolution reads the trust model as every
+admission does, decides under that answer and never confirms the view with
+it.
 
 Every use of the view requires: installed for this Service, installation and
 epoch equal to the domain's, not withdrawn, not superseded, a confirmation
@@ -620,7 +638,9 @@ either: if EGS returns to older trust that the floor still allows before a
 restarted process advances, the older trust is admitted and confirmed
 (operator rule in the revocation runbook). Within one domain the generation counter still prevents a
 stale process from joining or silently replacing newer content.
-Ordinary unkeyed Submit is unchanged and still reads trust only at startup.
+Ordinary unkeyed Submit reads the trust model for each admission and refuses
+older trust while ES runs (`.docs/system_overview/contracts.md` section 8); it
+keeps no durable floor.
 
 #### Admission state package
 
@@ -1757,7 +1777,11 @@ SPIFFE workload identity, no route-level substitution), default-off startup,
 es:es owner-only state/store/custody keys, domain/epoch commissioning, exact
 provider build/pin and writer exclusivity, direct transport and read provenance,
 native stage/mount identity and integrity, finite retained storage, and
-caller-scoped lifecycle access with claim ownership. Current unkeyed Submit
+caller-scoped lifecycle access with claim ownership. The last item is in
+place for every run: the job the handoff projects names the delivery's bound
+claim caller as its run submitter, as an unkeyed Submit's job names its
+caller, and the lifecycle routes answer only that submitter (contracts.md
+section 4, run submitter). Current unkeyed Submit
 and its builder, public structural keyed refusal, handlers, startup and
 fixture composition have zero callers of the target entry. This document selects no public HTTP status, DTO field, producer
 declaration or configuration spelling. Section 18 of
@@ -1776,11 +1800,11 @@ list, so the gate and this document cannot drift apart.
 
 | Identifier | Prerequisite |
 | --- | --- |
-| `CP-ROLLBACK` | The trust publication carries a signed monotonic sequence, or an equivalent the owner accepts, so that an older validly signed payload cannot be confirmed as current. Answered for this path: EGS's v2 trust model (`GET /v2/trust-model`) signs a sequence and the caller's nonce, the admission row keeps the admitted sequence as a floor, and confirmation refuses an answer to another nonce (§3 "Admission content, digest, token and view" and "Freshness"). Limit of this answer: the floor is the admitted sequence, so a higher sequence that a confirmation saw but no process advanced to is lost if EGS returns to trust older than that sequence before a restart; the revocation runbook forbids restoring EGS to an older configuration. Open for the startup reference: ordinary startup still reads `GET /v1/trust-model` and keeps no floor, and the revocation runbook does not yet raise `publication.update_revision`; the change that opens the store at startup moves startup to the v2 route, checks the floor there, and makes the runbook raise the sequence with each change of the lists. |
+| `CP-ROLLBACK` | The trust publication carries a signed monotonic sequence, or an equivalent the owner accepts, so that an older validly signed payload cannot be confirmed as current. Answered for this path: EGS's v2 trust model (`GET /v2/trust-model`) signs a sequence and the caller's nonce, the admission row keeps the admitted sequence as a floor, and confirmation refuses an answer to another nonce (§3 "Admission content, digest, token and view" and "Freshness"). Limit of this answer: the floor is the admitted sequence, so a higher sequence that a confirmation saw but no process advanced to is lost if EGS returns to trust older than that sequence before a restart; the revocation runbook forbids restoring EGS to an older configuration. Open for the startup reference: ordinary startup and each ordinary admission read the v2 route and refuse older trust while ES runs, but keep no durable floor; the change that opens the store at startup checks the floor there. The revocation runbook raises `publication.update_revision` with each change of the lists. |
 | `CP-EPOCH` | An epoch-change procedure exists, with drain or terminal rules for unmarked claims and receipt reads under a historical realm. Until then the stored installation and epoch cannot change. |
 | `CP-POLICY-CUSTODY` | Who may commission, advance and withdraw, and where the installation policy is stored. |
 | `CP-NATIVE` | The native prerequisites of the paragraph above. |
-| `CP-RELEASE` | One qualified release per domain is enforced, or the admission digest covers the release. Answered for this path: the admission digest covers the release of the ES build, its build information with a clean git revision, and a build without one cannot commission or advance (§3 "Admission content, digest, token and view"). Open for the startup reference: after an ES upgrade the domain stays closed to the new release until the owner advances it; the commissioning change's operator tool and runbook carry that step. |
+| `CP-RELEASE` | One qualified release per domain is enforced, or the admission digest covers the release. Answered for this path: the admission digest covers the release of the ES build, its build information with a clean git revision and the SHA-256 of its executable, and a build without one cannot commission or advance (§3 "Admission content, digest, token and view"). Open for the startup reference: after an ES upgrade the domain stays closed to the new release until the owner advances it; the commissioning change's operator tool and runbook carry that step. |
 | `CP-NOMAD-ACL` | The provider's Nomad access under access control is settled: the provider's token is the one ES loads from `nomad.token_file` at startup for the current submit client; ES's token holds `submit-job` and `read-job` in the operational namespace and no other policy may write there, set up and checked by the Nomad ACL tool; registration runs the current submit path's access-control check over the provider's own pinned transport before `POST /v1/jobs`; what a 401 or 403 on registration means for the claim is selected; and the provider's endpoint and pin come from the same ES configuration as the current submit client's Nomad identity. Answered for this path: a 401 or 403 answer to the registration is recorded as a refusal and never sent again (§6, operation 9). Open for the startup reference: the observation template captured from the qualified Nomad version and the `NomadTokenID` comparison of the selected answers, which the commissioning change carries. |
 | `CP-PUBLIC-MAPPING` | The public mapping of the handoff's results and reasons is selected: what each private reason tells a caller of the public keyed path. It includes what a first delivery that ordinary resolution refuses tells its caller. The private result answers `OperationalUnavailable` there, whatever the cause, while ordinary Submit names a refusal by the rules (`signer_revoked`, `artifact_revoked`). |
 
@@ -1809,7 +1833,8 @@ unchanged.
   `reliable_submit_unavailable`, and no enable configuration key exists.
   Caller-scoped lifecycle access is the run-submitter rule, owned by its own
   change. Finite retained storage is the retention rule of section 18 there.
-- `CP-RELEASE`: the admission digest covers the ES build's VCS revision.
+- `CP-RELEASE`: the admission digest covers the ES build's build information,
+  VCS revision included, and the SHA-256 of its executable.
 - `CP-NOMAD-ACL`: a 401 or 403 answer to the registration is a definite
   refusal. The claim records that Nomad did not accept it, which is positive
   evidence of no effect, and answers `rejected`; that registration is never

@@ -86,8 +86,10 @@ func requireNomadManagementToken(t *testing.T, label string, harness *nomadHarne
 	var self struct {
 		Type string `json:"Type"`
 	}
+	// The message gives the type, not the body: on a 200 the body holds the
+	// secret.
 	if status != http.StatusOK || json.Unmarshal([]byte(body), &self) != nil || self.Type != "management" {
-		t.Fatalf("%s: the saved secret is not Nomad's management token: HTTP %d %s", label, status, body)
+		t.Fatalf("%s: the saved secret is not Nomad's management token: HTTP %d, type %q", label, status, self.Type)
 	}
 }
 

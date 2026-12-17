@@ -1,5 +1,7 @@
 // Package grantcaller holds the caller that ES admission's workload grants
-// match on (.docs/execution_lifecycle/contracts.md, section 5B).
+// match on (.docs/execution_lifecycle/contracts.md, section 5B). The same
+// caller is the run submitter that a :submit records in the run's job and
+// that the lifecycle routes compare it with (section 4, run submitter).
 //
 // A Caller has no exported field, so no code outside this package can write
 // a caller into one, and the context key that carries it is unexported, so
@@ -15,7 +17,8 @@
 //     from: ES admission calls it in one place, when it builds a delivery's
 //     caller fact, and a guard test in es/admission pins that call site.
 //
-// The zero Caller is no caller: it matches no grant.
+// The zero Caller is no caller: it matches no grant, submits no run and is
+// the submitter of none.
 //
 // The package has no reflection, no unsafe and no cgo, and performs no I/O.
 package grantcaller
@@ -26,7 +29,8 @@ import (
 	"execution-substrate/internal/callerauth"
 )
 
-// Caller is the caller that workload grants match on.
+// Caller is the caller that workload grants match on, and a run's
+// submitter.
 type Caller struct {
 	id callerauth.SPIFFEID
 }

@@ -14,6 +14,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"execution-substrate/es/admission/internal/admissionstate"
+	"execution-substrate/es/admission/internal/grantcaller"
 	"execution-substrate/es/admission/internal/reliablesubmit"
 )
 
@@ -238,7 +239,7 @@ func (s *Service) operatePrivateHandoff(ctx context.Context, d *operationalDomai
 	// The job is first projected for real after the run is assigned. A request
 	// whose job could not be sent then would hold its claim slot and its
 	// reservation for good, so it is refused here, before anything is stored.
-	if !d.provider.fits(original.resolved) {
+	if !d.provider.fits(original.resolved, grantcaller.From(ctx)) {
 		return operationalFailure(reliablesubmit.OperationalMalformed)
 	}
 	view, ok := s.currentOperationalAdmission(d.realm)
@@ -310,13 +311,21 @@ func (d *operationalDomain) verifyStoredOperationalOriginal(view *reliablesubmit
 }
 
 // operationalJobOf is the job a claim's stored original projects under the
-// run and job ID its row assigned.
+// run and job ID its row assigned. Its run submitter is the domain's caller,
+// derived as a delivery derives it: a domain hands off only its own caller's
+// deliveries (operatePrivateHandoff), so that caller delivered every claim it
+// holds. A claim another caller delivered projects another job, and its
+// receipt or refusal record does not verify.
 func (d *operationalDomain) operationalJobOf(original verifiedOperationalOriginal, p reliablesubmit.OperationalProjection) (operationalJob, bool) {
 	runID, jobID, ok := p.Locator()
 	if !ok {
 		return operationalJob{}, false
 	}
-	run := newResolvedRunProjection(original.resolved.plan, original.resolved.host, executionLocator{RunID: runID, jobID: jobID})
+	submitter, err := newSyntheticCallerFact(d.caller.String())
+	if err != nil {
+		return operationalJob{}, false
+	}
+	run := newResolvedRunProjection(original.resolved.plan, original.resolved.host, submitter.grant, executionLocator{RunID: runID, jobID: jobID})
 	job, err := d.provider.project(run, jobID)
 	return job, err == nil
 }
@@ -466,7 +475,7 @@ func (s *Service) advanceOperational(ctx context.Context, d *operationalDomain, 
 	if !ok {
 		return out
 	}
-	run := newResolvedRunProjection(original.resolved.plan, original.resolved.host, executionLocator{RunID: runID, jobID: jobID})
+	run := newResolvedRunProjection(original.resolved.plan, original.resolved.host, grantcaller.From(ctx), executionLocator{RunID: runID, jobID: jobID})
 	job, err := d.provider.project(run, jobID)
 	if err != nil {
 		return out.withhold(reliablesubmit.OperationalIntegrity)

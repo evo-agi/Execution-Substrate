@@ -4,17 +4,19 @@ package admission
 // red-team of the combined change of PR #12 and its fix PR #13 (report
 // 13-red-team.md, section 5, L1 to L3) and adopted unchanged in substance.
 // Each pins the behaviour the owner document names in its limits (§8:
-// CP-RELEASE, and ordinary Submit reading trust only at startup). Each passes
-// because the limit exists and fails with "LIMIT CHANGED" when a change
-// closes or moves it. Such a change must update the owner document's limits
-// and this test in the same commit, so a limit cannot close or widen without
-// the documents saying so. L2 (CP-ROLLBACK) was closed
-// for this path by the v2 trust model; its test now pins the refusal. L4, from
-// audit 01 of PR #109 (F1), is the part of CP-ROLLBACK the floor leaves open:
-// a sequence that a confirmation saw but no process advanced to is not a
-// floor. CP-RELEASE is answered now: L3 pins what is left of it, two builds of
-// one release, and TestOperationalAdmissionAnotherReleaseCannotJoinAndItsAdvanceFences
-// pins the answer.
+// CP-RELEASE). Each passes because the limit exists and fails with "LIMIT
+// CHANGED" when a change closes or moves it. Such a change must update the
+// owner document's limits and this test in the same commit, so a limit cannot
+// close or widen without the documents saying so. L2 (CP-ROLLBACK) was closed
+// for this path by the v2 trust model, and L1 (ordinary Submit reading trust
+// only at startup) by each admission asking EGS; their tests now pin the
+// refusals. L4, from audit 01 of PR #109
+// (F1), is the part of CP-ROLLBACK the floor leaves open: a sequence that a
+// confirmation saw but no process advanced to is not a floor. CP-RELEASE is
+// answered now: L3 pins what is left of it, one executable started with
+// another runtime setting, and
+// TestOperationalAdmissionAnotherReleaseCannotJoinAndItsAdvanceFences pins the
+// answer.
 
 import (
 	"bytes"
@@ -44,18 +46,28 @@ func operationalLimitPrepareRequest(t *testing.T, f *operationalFixture) Prepare
 	return PrepareRequest{SchemaVersion: "v1", Invocation: request.Invocation}
 }
 
-// Startup-only trust (L1). In ONE process the private
-// path learns of an EGS revocation within one confirmation and stops, while
-// ordinary Prepare keeps admitting the revoked artifact, and Initialize
-// refuses to reload trust because the private state is commissioned. A
-// never-commissioned process admits the revoked artifact until Initialize is
-// called again, which production does only at startup (es/app/app.go).
-func TestOperationalLimitStartupOnlyTrustOnTheOrdinaryPath(t *testing.T) {
+// Startup-only trust, closed (formerly limit L1). Each admission asks EGS for
+// the trust model (.docs/system_overview/contracts.md, "v2 trust model
+// rules"), so in ONE process the ordinary path refuses an artifact EGS revoked
+// at its next admission, beside the private path's supersession, and nothing
+// reloads: Initialize still refuses to run in a commissioned process. A
+// process that never commissioned the private path refuses the same way
+// without calling Initialize again.
+func TestOperationalOrdinaryPathRefusesARevocationWithoutAReload(t *testing.T) {
 	ctx := context.Background()
 	f := makeOperationalFixture(t, "")
 	request := operationalLimitPrepareRequest(t, f)
 	if _, err := f.service.Prepare(ctx, request); err != nil {
 		t.Fatalf("baseline ordinary Prepare refused: %+v", err)
+	}
+	// A process that never commissioned the private path, started before the
+	// revocation from the same trust.
+	plain, egs := operationalUncommissionedService(t, f, nil)
+	if err := plain.Initialize(ctx); err != nil {
+		t.Fatalf("plain Initialize: %v", err)
+	}
+	if _, perr := plain.Prepare(ctx, request); perr != nil {
+		t.Fatalf("plain baseline Prepare refused: %+v", perr)
 	}
 	artifact := operationalFixtureEvidence(t, f).Claims.Package.Identity.ArtifactDigest
 	revoked := snapshotRuntimeTrustModel(*f.service.trustModel)
@@ -69,41 +81,16 @@ func TestOperationalLimitStartupOnlyTrustOnTheOrdinaryPath(t *testing.T) {
 	if out := f.submit(); out.kind != operationalUnavailable {
 		t.Fatalf("private path admitted after the revocation: %s", operationalResultText(out))
 	}
-	result, perr := f.service.Prepare(ctx, request)
-	t.Logf("same process, ordinary Prepare after EGS revoked %s: error=%v admitted=%t", artifact, perr, perr == nil)
-	if perr != nil {
-		t.Fatalf("LIMIT CHANGED (update the owner document §8 and this test): ordinary Prepare now refuses: %+v", perr)
+	if _, perr := f.service.Prepare(ctx, request); perr == nil || perr.Code != codeArtifactRevoked {
+		t.Fatalf("same process, ordinary Prepare after EGS revoked %s: %+v, want %s", artifact, perr, codeArtifactRevoked)
 	}
-	_ = result
 	if err := f.service.Initialize(ctx); err == nil {
 		t.Fatal("Initialize reloaded trust in a commissioned process")
-	} else {
-		t.Logf("Initialize in the commissioned process: %v", err)
-	}
-	if _, perr := f.service.Prepare(ctx, request); perr != nil {
-		t.Fatalf("ordinary Prepare refused after the refused Initialize: %+v", perr)
 	}
 
-	// A process that never commissioned the private path.
-	plain, egs := operationalUncommissionedService(t, f, nil)
-	if err := plain.Initialize(ctx); err != nil {
-		t.Fatalf("plain Initialize: %v", err)
-	}
-	if _, perr := plain.Prepare(ctx, request); perr != nil {
-		t.Fatalf("plain baseline Prepare refused: %+v", perr)
-	}
 	egs.serve(revoked)
-	if _, perr := plain.Prepare(ctx, request); perr != nil {
-		t.Fatalf("LIMIT CHANGED (update the owner document §8 and this test): plain Prepare refuses without a reload: %+v", perr)
-	}
-	t.Log("plain process admits the artifact EGS revoked, until Initialize runs again")
-	if err := plain.Initialize(ctx); err != nil {
-		t.Fatalf("plain re-Initialize: %v", err)
-	}
 	if _, perr := plain.Prepare(ctx, request); perr == nil || perr.Code != codeArtifactRevoked {
-		t.Fatalf("after re-Initialize the revocation should apply: %+v", perr)
-	} else {
-		t.Logf("after re-Initialize: %s", perr.Code)
+		t.Fatalf("plain Prepare after EGS revoked %s, with no reload: %+v, want %s", artifact, perr, codeArtifactRevoked)
 	}
 }
 
@@ -137,7 +124,7 @@ func TestOperationalRollbackReplayConfirmsNothing(t *testing.T) {
 		seeded := age(t, f)
 		out := f.service.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
 		assertOperationalCompleted(t, f, out, "a live confirmation of the commissioned trust")
-		if confirmed := f.service.operational.Inspect(f.service).Confirmed; !confirmed.After(seeded) || f.egs.count() != 2 {
+		if confirmed := f.service.operational.Inspect(f.service).Confirmed; !confirmed.After(seeded) || f.egs.count() != 3 {
 			t.Fatalf("control: the run did not confirm again: confirmed=%v seeded=%v trust requests=%d", confirmed, seeded, f.egs.count())
 		}
 	})
@@ -262,13 +249,14 @@ func (operationalLimitRefuseAll) Evaluate(context.Context, AdmissionPolicyContex
 }
 
 // CP-RELEASE (L3), what the answer leaves. The digest covers the release, the
-// build information of the ES binary, and not the compiled behaviour itself.
-// A build of the same release whose compiled policy refuses what the old
-// build allows presents the same digest, joins the old generation and fences
-// nobody. The stricter proof evaluator stands in for the changed compiled
-// behaviour: like it, it is outside the digest. Such a build has build
-// information equal to the old one, which a build from one clean revision
-// with the same Go version, dependencies and settings has.
+// build information of the ES binary and the SHA-256 of its executable, and
+// not what the executable reads when it runs outside ES's configuration. A
+// process of the same executable whose policy refuses what the old process
+// allows, because it was started with another runtime setting such as
+// GODEBUG, presents the same digest, joins the old generation and fences
+// nobody. The stricter proof evaluator stands in for the changed behaviour:
+// like such a setting, it is outside the digest. Such a process runs the same
+// executable, so it presents the release of the first.
 func TestOperationalLimitSameReleaseJoinsAndDoesNotFence(t *testing.T) {
 	ctx := context.Background()
 	f, _, _ := operationalSeedAt(t, reliablesubmit.OperationalAssign)
@@ -276,17 +264,17 @@ func TestOperationalLimitSameReleaseJoinsAndDoesNotFence(t *testing.T) {
 	newer := operationalProofService(t, f, func(s *Service) {
 		s.operationalProof = &operationalAdmissionProofHooks{stricter: operationalLimitRefuseAll{}}
 		if s.operationalRelease != f.service.operationalRelease || s.operationalRelease == "" {
-			t.Fatal("control: the second build does not present the release of the first")
+			t.Fatal("control: the second process does not present the release of the first")
 		}
 	})
 	if row := operationalAdmissionRowAt(t, f); row != before {
-		t.Fatalf("the new build changed the row: %+v -> %+v", before, row)
+		t.Fatalf("the second process changed the row: %+v -> %+v", before, row)
 	}
 	refused := newer.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
 	if refused.reason != reliablesubmit.OperationalDenied {
-		t.Fatalf("new build did not deny: %s", operationalResultText(refused))
+		t.Fatalf("the second process did not deny: %s", operationalResultText(refused))
 	}
 	out := f.service.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
-	assertOperationalCompleted(t, f, out, "old build after the new build joined")
-	t.Logf("new build denied (%s); old build on the same generation sent the job (%s)", operationalResultText(refused), operationalResultText(out))
+	assertOperationalCompleted(t, f, out, "first process after the second joined")
+	t.Logf("second process denied (%s); first process on the same generation sent the job (%s)", operationalResultText(refused), operationalResultText(out))
 }
