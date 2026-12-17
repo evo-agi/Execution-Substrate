@@ -390,7 +390,7 @@ An empty argument-addition list, environment-addition map, or mount list is a co
 | Environment additions | ES runtime boundary | Caller intent, model planning, Coordinator derivation, ES defaults, runtime profile, or policy | Before effect | Explicitly empty is allowed; forbidden for rejected or secret-leaking entries | Bound before the claim becomes effect-capable | Included as concrete map, including empty map; mutable environment defaults cannot drift | Private unless selected bounded handoff evidence exists | ES | Raw environment values and credentials are redacted from public recovery |
 | Mounts | ES execution-package/runtime boundary | Caller intent, Coordinator derivation, artifact/package metadata, policy, or ES defaults | Before effect | Explicitly empty is allowed; forbidden when invalid or policy-rejected | Bound before the claim becomes effect-capable | Included as concrete list, including empty list | Private unless selected bounded projection exists | ES | No local absolute paths or sensitive mount material in public recovery |
 | Network posture | ES admission/runtime policy | Artifact/package metadata, caller intent, policy, runtime profile, or ES default | Before effect | Forbidden when unsupported or policy-rejected | Bound before the claim becomes effect-capable | Included as effective resolved posture | Public only if selected as bounded evidence | ES | Do not expose hidden endpoints or credentials |
-| Authority-handoff applicability | ES runtime authority boundary | Runtime profile, policy, artifact/package metadata, or ES default | Before effect | Explicitly inapplicable when no handoff applies; unresolved is forbidden | Bound before the claim becomes effect-capable | Included as applicable or explicitly inapplicable | Public only through bounded `authority_handoff` when selected | ES | No live credentials, leases, trust material, or secret payloads |
+| Authority-handoff applicability | ES runtime authority boundary | Runtime profile, policy, artifact/package metadata, or ES default | Before effect | Explicitly inapplicable when no handoff applies; unresolved is forbidden | Bound before the claim becomes effect-capable | Included as applicable or explicitly inapplicable | Public only through bounded `run.authority` in the keyed 202 answer (section 18) or `authority_handoff` in the unkeyed submit and status answers, when selected | ES | No live credentials, leases, trust material, or secret payloads |
 | Submit idempotency key | Authenticated caller namespace and ES reliable-submit protocol | Caller or Coordinator-owned opaque dispatch mapping | Before establishing a reliable claim | Forbidden for current unkeyed compatibility submit unless a future opt-in selects it | Bound at reliable-claim establishment | Identifies the claim with caller namespace; raw key need not be stored or disclosed | Private or safe representation only | ES authentication/authorization and reliable-submit protocol | Raw key is redacted from logs, reports, receipts, and errors |
 | Private request/effective-plan binding | ES reliable-submit protocol | Canonical effective values or immutable/versioned references | Before the claim becomes effect-capable | Not public recovery authority | Bound before effect and immutable for the claim | Exact retry and conflict detection compare against it | Private | ES | Raw requests, environment values, credentials, and sensitive material are not exposed |
 | Assigned `run_id` | ES reliable-submit protocol | ES assignment algorithm, deterministic or random still open | Follows the `run_id` phase table; required before effect-capable operations | Not created before assignment; disclosure forbidden for unauthorized and conflicting requests | Assigned exactly once before first execution-producing effect | Same claim always reuses the same `run_id`; no second assignment | Public only where the phase table requires or later shape allows | ES | Safe external reference, not lifecycle truth or Coordinator identity |
@@ -1098,7 +1098,7 @@ Provably not accepted after assignment retains the assigned `RunRef`
 internally. The private foundation encodes its same-caller public disclosure
 as `open_for_later_transport_contract` and records no receipt, no
 accepted-reference availability, and no public-transport decision for that
-outcome; section 18 selects no public `run_id` for it (not implemented yet). Conflict and unauthorized outcomes disclose no existing claim run or
+outcome; section 18 selects no public run ID (`run.id`) for it (not implemented yet). Conflict and unauthorized outcomes disclose no existing claim run or
 receipt. Section 18 selects the public outcome and error vocabulary and the HTTP/public outcome mapping.
 
 ## 11. Replay, Authorization, And Admission
@@ -1332,8 +1332,10 @@ The following seams remain open:
 - caller namespace refinement beyond authenticated identity;
 - how the claim and tombstone caps are set, and the default retention window;
 - the rest of the 202 answer: the field that carries the response schema
-  identifier, whether the unkeyed answer's `success`, `submitted`, `status` and
-  `authority_handoff` stay, and the fields of the receipt;
+  identifier, which waits on how ES names its schema fields
+  ([naming rules](../system_overview/naming.md) section 7), and the fields of
+  the receipt;
+- whether the keyed 202 answer carries the run's authority handoff;
 - later Coordinator consumer mapping.
 
 ## 18. Selected Public Wiring
@@ -1354,9 +1356,15 @@ error code does; a 202 answer has no `code`. A 202 answer uses the response
 schema `execution-substrate.reliable-submit-response/v1`; a refusal keeps ES's
 error body (`success`, `error`, `code`) and adds `submission_outcome`. The one
 exception is the caller-authorization refusal, which comes before the request
-is read and carries no `submission_outcome`. A `run_id` is disclosed only to
-the same authorized caller and only after assignment. The rest of the 202 body
-is still open (section 17).
+is read and carries no `submission_outcome`. A 202 answer keeps
+`success: true` and carries no `submitted` or `status` field, because
+`submission_outcome` says the same (owner decisions of 2026-12-16). An
+`accepted` answer gives the caller its receipt in `receipt`. A 202 answer
+names its run in a `run` object: `run.id` is the run's ID, and `run.authority`
+holds the run's authority handoff where the answer carries one. `run.id` is
+disclosed only to the same authorized caller and only after assignment. The
+field that carries the response schema identifier and the fields of the
+receipt are still open (section 17).
 
 | `submission_outcome` | Meaning for this body and key | Caller action |
 | --- | --- | --- |
@@ -1367,7 +1375,7 @@ is still open (section 17).
 
 The section 10 classes map as follows.
 
-| Section 10 class | HTTP | `submission_outcome` | `code` | `run_id` |
+| Section 10 class | HTTP | `submission_outcome` | `code` | `run.id` |
 | --- | --- | --- | --- | --- |
 | accepted, exact replay | 202 | `accepted`, with the receipt | none | yes |
 | pending | 202 | `pending` | none | after assignment |

@@ -30,7 +30,8 @@ import (
 // replayStateOpeners are the functions that create or read state naming
 // objects/v1/: the custody openers, which open a custody root, the two
 // SQLite claim store openers, whose schema checks envelope refs against
-// objects/v1/, and openGate, the store method that runs those migrations.
+// objects/v1/, openGate, the store method that runs those migrations, and
+// migrateSQLite, the method that applies them, which openGate calls.
 var replayStateOpeners = map[string]bool{
 	"openReplayCustody":                 true,
 	"OpenPrivateReplayCustody":          true,
@@ -39,6 +40,7 @@ var replayStateOpeners = map[string]bool{
 	"openSQLiteClaimStore":              true,
 	"openProvisionedOperationalSQLite":  true,
 	"openGate":                          true,
+	"migrateSQLite":                     true,
 }
 
 // allowedReplayStateOpenerUses are the uses outside tests today: the openers
@@ -49,6 +51,7 @@ var allowedReplayStateOpenerUses = []string{
 	"es/admission/internal/reliablesubmit/replay_custody_file.go:OpenPrivateReplayProgressCustody uses OpenPrivateReplayCustody",
 	"es/admission/internal/reliablesubmit/replay_custody_file.go:openReplayCustody uses openProvisionedOperationalSQLite",
 	"es/admission/internal/reliablesubmit/replay_custody_file.go:openReplayCustody uses openSQLiteClaimStore",
+	"es/admission/internal/reliablesubmit/sqlite_store.go:openGate uses migrateSQLite",
 	"es/admission/internal/reliablesubmit/sqlite_store.go:openSQLiteClaimStore uses openGate",
 }
 
@@ -163,6 +166,8 @@ func TestCheckReplayObjectFolderFailsOnEachProblem(t *testing.T) {
 			"replay custody or its claim store gets a caller while its objects still live in objects/v1/ (es/app/wiring.go:start uses OpenPrivateReplayCustody): move them to objects/<64 hex> with a migration in the same change"},
 		{"a new claim store caller", map[string]string{custody: versioned + "func OpenAdmissionClaimStore() { openSQLiteClaimStore() }\n"}, allowed,
 			"replay custody or its claim store gets a caller while its objects still live in objects/v1/ (" + custody + ":OpenAdmissionClaimStore uses openSQLiteClaimStore): move them to objects/<64 hex> with a migration in the same change"},
+		{"a new caller of the migrations past openGate", map[string]string{custody: versioned + "func (s *sqliteClaimStore) MigrateAgain() { _ = s.migrateSQLite(nil, nil, nil) }\n"}, allowed,
+			"replay custody or its claim store gets a caller while its objects still live in objects/v1/ (" + custody + ":MigrateAgain uses migrateSQLite): move them to objects/<64 hex> with a migration in the same change"},
 		{"an allowed use gone", map[string]string{custody: versioned}, append([]string{custody + ":gone uses openReplayCustody"}, allowed...),
 			"allowed replay state opener use no longer found (" + custody + ":gone uses openReplayCustody): update allowedReplayStateOpenerUses"},
 		{"objects moved", map[string]string{custody: moved}, allowed,
@@ -198,7 +203,9 @@ func TestReplayObjectFolderGuardSeesEveryUse(t *testing.T) {
 			"func openSQLiteClaimStore() {}\n" +
 			"func openProvisionedOperationalSQLite() {}\n" +
 			"func OpenAdmissionClaimStore() { openSQLiteClaimStore() }\n" +
-			"var openOperational = openProvisionedOperationalSQLite\n"),
+			"var openOperational = openProvisionedOperationalSQLite\n" +
+			"func (s *store) migrateSQLite() error { return nil }\n" +
+			"func (s *store) Recover() error { return s.migrateSQLite() }\n"),
 	}
 	uses, err := replayStateOpenerUses(sources)
 	if err != nil {
@@ -207,6 +214,7 @@ func TestReplayObjectFolderGuardSeesEveryUse(t *testing.T) {
 	want := []string{
 		"es/admission/internal/reliablesubmit/decl.go:OpenAdmissionClaimStore uses openSQLiteClaimStore",
 		"es/admission/internal/reliablesubmit/decl.go:OpenPrivateReplayCustody uses openReplayCustody",
+		"es/admission/internal/reliablesubmit/decl.go:Recover uses migrateSQLite",
 		"es/admission/internal/reliablesubmit/decl.go:openOperational uses openProvisionedOperationalSQLite",
 		"es/app/wiring.go:open uses OpenPrivateReplayProgressCustody",
 		"es/app/wiring.go:start uses OpenProvisionedOperationalCustody",
