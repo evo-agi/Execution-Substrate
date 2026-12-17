@@ -14742,6 +14742,7 @@ func operationalV2AssuranceOwnerRule(owner string) bool {
 	return strings.Contains(owner, "zero non-test references") &&
 		strings.Contains(owner, "exactly one view construction, in the install method of the state") &&
 		strings.Contains(owner, "exactly one construction of the\nadmission state, in its constructor, which `NewService` alone calls") &&
+		strings.Contains(owner, "exactly four\ncallers of `Service.fetchVerifiedNoncedTrustModel`: `Service.Initialize`,\n`Service.currentTrustModel`, the confirmation and the one function that\ninstalls the view") &&
 		strings.Contains(owner, "`es/admission/internal/admissionstate`, under that package's own read-write\nlock. `Service.mu` does not cover them.") &&
 		strings.Contains(owner, "It imports neither `reflect`, `unsafe` nor `C` and performs no I/O") &&
 		strings.Contains(owner, "Each is a struct whose only field is an unexported pointer\nto an unexported struct") &&
@@ -15363,6 +15364,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 		{"MissingNestedModuleRefusal", "a `go.mod` below the repository root"},
 		{"MissingBuildInputLimit", "the flags `-modfile` and `-overlay`"},
 		{"MissingConfirmationInventory", "exactly one reference to `Service.confirmOperationalAdmission`"},
+		{"MissingTrustFetchInventory", "callers of `Service.fetchVerifiedNoncedTrustModel`"},
 		{"MissingAdmissionTableWriterInventory", "Exactly three store functions contain a statement that"},
 		{"MissingFiniteGuardLimit", "not a general proof of aliases or"},
 	} {
@@ -15416,6 +15418,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 		{"PluginNotInventoried", "`unsafe`, `C` or `plugin` import in any production package fails a test", "`unsafe` or `C` import in any production package fails a test"},
 		{"NewVersionPasses", "a new version and a replacement each fail until the list is\nupdated", "a new version and a replacement pass without a change of the\nlist"},
 		{"RawPointerWithoutUnsafePasses", "does not import `unsafe` fails it", "does not import `unsafe` passes it"},
+		{"TrustFetchTwoCallers", "exactly four\ncallers of `Service.fetchVerifiedNoncedTrustModel`: `Service.Initialize`,\n`Service.currentTrustModel`, the", "exactly two\ncallers of `Service.fetchVerifiedNoncedTrustModel`:"},
 		{"RawPointerPlacedByDirective", "by the value's real position, not by the file and line that a\n`//line` or `/*line` directive names", "by the file and line that a\n`//line` or `/*line` directive names"},
 		{"AdjustedPositionReadsAllowed", "a test refuses the calls that read an adjusted position", "a test allows the calls that read an adjusted position"},
 		{"LineDirectivesAllowed", "another test refuses such a directive in every\nnon-test Go file", "such a directive is allowed in every\nnon-test Go file"},

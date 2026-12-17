@@ -695,10 +695,10 @@ production code either. The inventories also enforce zero non-test
 configuration of
 `Service.operationalProof` or its hook callbacks, the clock seam included;
 exactly one reference to `Service.confirmOperationalAdmission`, whose
-once-per-invocation closure is invoked at exactly three sites; exactly one
-caller of `Service.fetchVerifiedTrustModel`, `Service.Initialize`, and exactly
-two of `Service.fetchVerifiedNoncedTrustModel`, the confirmation and the one
-function that installs the view; exactly one construction of the
+once-per-invocation closure is invoked at exactly three sites; exactly four
+callers of `Service.fetchVerifiedNoncedTrustModel`: `Service.Initialize`,
+`Service.currentTrustModel`, the confirmation and the one function that
+installs the view; exactly one construction of the
 admission state, in its constructor, which `NewService` alone calls; and
 exactly one view construction, in the install method of the state, which
 only the one function that installs the view calls, which only the
