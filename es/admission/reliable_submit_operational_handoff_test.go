@@ -63,11 +63,22 @@ func testOperationalRelease() string {
 // testOperationalReleaseAt is the release of a clean build of revision. It
 // names a dependency, as the build information of a real ES binary does.
 func testOperationalReleaseAt(revision string) string {
-	return operationalReleaseOf(&debug.BuildInfo{GoVersion: "go1.26.5", Path: "execution-substrate/cmd/es",
+	return testReleaseOf(&debug.BuildInfo{GoVersion: "go1.26.5", Path: "execution-substrate/cmd/es",
 		Main: debug.Module{Path: "execution-substrate", Version: "(devel)"},
 		Deps: []*debug.Module{{Path: "modernc.org/sqlite", Version: "v1.54.0", Sum: "h1:fixture"}},
 		Settings: []debug.BuildSetting{{Key: "-trimpath", Value: "true"}, {Key: "vcs", Value: "git"},
 			{Key: "vcs.revision", Value: revision}, {Key: "vcs.modified", Value: "false"}}}, true)
+}
+
+// testExecutableSHA256 stands in for the SHA-256 of the running executable in
+// the releases the tests name.
+var testExecutableSHA256 = strings.Repeat("e5", 32)
+
+// testReleaseOf is the release operationalReleaseOf names for the given build
+// information and the stand-in executable hash.
+func testReleaseOf(info *debug.BuildInfo, ok bool) string {
+	return operationalReleaseOf(func() (*debug.BuildInfo, bool) { return info, ok },
+		func() (string, error) { return testExecutableSHA256, nil })
 }
 
 func makeOperationalFixture(t *testing.T, mode string, argv ...string) *operationalFixture {

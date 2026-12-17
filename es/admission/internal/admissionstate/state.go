@@ -57,7 +57,8 @@ type Content struct {
 	Verifier Verifier
 	Policies []Policy
 	// Release names the ES build: the text form of the build information Go
-	// records in the binary. Content without one has no digest.
+	// records in the binary, followed by the SHA-256 of the executable.
+	// Content without one has no digest.
 	Release string
 }
 
@@ -101,8 +102,8 @@ func frame(b, value []byte) []byte {
 // so what is hashed is what is enforced. The trust enters as its sequenced
 // trust bytes, so one set of lists under two sequences is two contents. It
 // covers the release, so two releases with equal configuration present two
-// digests. It does not read the compiled behaviour of a built-in policy: two
-// builds of one release present one digest.
+// digests. The release ends with the SHA-256 of the executable, so two builds
+// present one digest only when their executables are byte for byte the same.
 func Digest(content Content) ([32]byte, bool) {
 	sequenced, err := egscontract.SequencedTrustBytes(content.Trust, content.Sequence)
 	if err != nil || len(content.Policies) == 0 || content.Release == "" {

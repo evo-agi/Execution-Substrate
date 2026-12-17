@@ -436,7 +436,8 @@ type Service struct {
 	nomadClient              *nomadClient
 	admissionPolicyEvaluator AdmissionPolicyEvaluator
 	// operationalRelease names this ES build in the admission digest
-	// (operationalReleaseOf). NewService sets it once. Empty means the build
+	// (operationalReleaseOf): its build information and the SHA-256 of its
+	// executable. NewService sets it once, at start-up. Empty means the build
 	// has no release, and its admission content has no digest.
 	operationalRelease string
 
@@ -615,7 +616,7 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 		provenanceVerifier:         provenanceVerifier,
 		nomadClient:                nomadClient,
 		admissionPolicyEvaluator:   admissionPolicyEvaluatorFromConfig(cfg.AdmissionPolicy),
-		operationalRelease:         operationalReleaseOf(debug.ReadBuildInfo()),
+		operationalRelease:         operationalReleaseOf(debug.ReadBuildInfo, runningExecutableSHA256),
 	}
 	service.operational = admissionstate.New(service)
 	return service, nil

@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -156,13 +159,21 @@ func operationalPolicySet(policies []admissionstate.Policy) (admissionPolicySet,
 
 // operationalReleaseOf names an ES build in the admission digest
 // (CP-RELEASE): the text form of the build information Go records in the
-// binary, which carries the Go version, the main package and module, the
-// dependencies and the build settings with the git revision. Only a build of
-// a full git revision without local changes has a release: vcs=git, a 40- or
-// 64-character lowercase hexadecimal vcs.revision that is not all zero, and
-// vcs.modified=false, each setting present once. Any other build, a test
-// binary included, gets "", and its admission content has no digest.
-func operationalReleaseOf(info *debug.BuildInfo, ok bool) string {
+// binary, followed by the SHA-256 of the executable this process runs. The
+// build information carries the Go version, the main package and module, the
+// dependencies and the build settings with the git revision, but only what Go
+// reports: Go reads vcs.modified from git status, which does not show ignored,
+// excluded, assume-unchanged or skip-worktree files, and Go does not record
+// -overlay, -toolexec, or -ldflags under -trimpath. The executable's hash is
+// what tells two such builds apart. A build has a release only when its build
+// information names a git revision Go saw as clean (vcs=git, a 40- or
+// 64-character lowercase hexadecimal vcs.revision that is not all zero,
+// vcs.modified=false, each setting present once) and its executable could be
+// read. Any other build, a test binary included, gets "", and its admission
+// content has no digest. It reads the executable only for a build whose build
+// information passes, so a test binary does not hash itself.
+func operationalReleaseOf(readBuildInfo func() (*debug.BuildInfo, bool), executableSHA256 func() (string, error)) string {
+	info, ok := readBuildInfo()
 	if !ok || info == nil {
 		return ""
 	}
@@ -175,15 +186,43 @@ func operationalReleaseOf(info *debug.BuildInfo, ok bool) string {
 	}
 	revision := settings["vcs.revision"]
 	if settings["vcs"] != "git" || settings["vcs.modified"] != "false" ||
-		(len(revision) != 40 && len(revision) != 64) || strings.Trim(revision, "0") == "" {
+		(len(revision) != 40 && len(revision) != 64) || strings.Trim(revision, "0") == "" || !lowerHex(revision) {
 		return ""
 	}
-	for _, ch := range revision {
+	executable, err := executableSHA256()
+	if err != nil || len(executable) != 2*sha256.Size || !lowerHex(executable) {
+		return ""
+	}
+	return info.String() + "exe\tsha256:" + executable + "\n"
+}
+
+// lowerHex reports whether s is made of lowercase hexadecimal digits only.
+func lowerHex(s string) bool {
+	for _, ch := range s {
 		if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') {
-			return ""
+			return false
 		}
 	}
-	return info.String()
+	return true
+}
+
+// runningExecutableSHA256 returns the SHA-256, in lowercase hexadecimal, of
+// the executable this process runs, read through /proc/self/exe. On Linux
+// that is the file the process was started from, even after another file is
+// renamed over its path or the file is removed. Where there is no
+// /proc/self/exe, macOS included, it returns an error, and the build has no
+// release.
+func runningExecutableSHA256() (string, error) {
+	file, err := os.Open("/proc/self/exe")
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 // operationalAdmissionContent copies what this Service would enforce: the

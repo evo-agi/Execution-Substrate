@@ -3729,7 +3729,8 @@ func TestOperationalAdmissionNewServiceOwnsItsState(t *testing.T) {
 
 // CP-RELEASE: only the build information of a full git revision without
 // local changes names a release, and the release is the whole text of that
-// build information, so every part of it reaches the admission digest.
+// build information followed by the executable's SHA-256, so every part of
+// both reaches the admission digest.
 func TestOperationalReleaseOfNamesOnlyACleanGitBuild(t *testing.T) {
 	revision := strings.Repeat("ab", 20)
 	clean := func() *debug.BuildInfo {
@@ -3758,16 +3759,16 @@ func TestOperationalReleaseOfNamesOnlyACleanGitBuild(t *testing.T) {
 		info.Settings = kept
 		return info
 	}
-	if got := operationalReleaseOf(clean(), true); got != clean().String() || got == "" ||
+	if got := testReleaseOf(clean(), true); got != clean().String()+"exe\tsha256:"+testExecutableSHA256+"\n" || got == "" ||
 		!strings.Contains(got, "vcs.revision="+revision) || !strings.Contains(got, "go1.26.5") {
 		t.Fatalf("a clean git build is not named by its build information: %q", got)
 	}
 	sha256Revision := strings.Repeat("cd", 32)
-	if got := operationalReleaseOf(setting(clean(), "vcs.revision", sha256Revision), true); got == "" ||
+	if got := testReleaseOf(setting(clean(), "vcs.revision", sha256Revision), true); got == "" ||
 		!strings.Contains(got, "vcs.revision="+sha256Revision) {
 		t.Fatalf("a clean build of a 64-character revision has no release: %q", got)
 	}
-	for name, info := range map[string]*debug.BuildInfo{
+	withoutRelease := map[string]*debug.BuildInfo{
 		"no build information":      nil,
 		"another VCS":               setting(clean(), "vcs", "hg"),
 		"no VCS setting":            without(clean(), "vcs"),
@@ -3786,16 +3787,17 @@ func TestOperationalReleaseOfNamesOnlyACleanGitBuild(t *testing.T) {
 			info.Settings = append(info.Settings, debug.BuildSetting{Key: "vcs.modified", Value: "false"})
 			return info
 		}(),
-	} {
-		if got := operationalReleaseOf(info, info != nil); got != "" {
+	}
+	for name, info := range withoutRelease {
+		if got := testReleaseOf(info, info != nil); got != "" {
 			t.Errorf("%s: named the release %q", name, got)
 		}
 	}
-	if got := operationalReleaseOf(clean(), false); got != "" {
+	if got := testReleaseOf(clean(), false); got != "" {
 		t.Fatalf("build information that was not read named a release: %q", got)
 	}
 	// Two builds that differ in any recorded part are two releases.
-	base := operationalReleaseOf(clean(), true)
+	base := testReleaseOf(clean(), true)
 	for name, change := range map[string]func(*debug.BuildInfo){
 		"revision":   func(i *debug.BuildInfo) { setting(i, "vcs.revision", strings.Repeat("ac", 20)) },
 		"Go version": func(i *debug.BuildInfo) { i.GoVersion = "go1.26.6" },
@@ -3807,9 +3809,47 @@ func TestOperationalReleaseOfNamesOnlyACleanGitBuild(t *testing.T) {
 	} {
 		info := clean()
 		change(info)
-		if got := operationalReleaseOf(info, true); got == "" || got == base {
+		if got := testReleaseOf(info, true); got == "" || got == base {
 			t.Errorf("%s: a change of it alone kept the release: %q", name, got)
 		}
+	}
+
+	// The executable's hash ends the release: build information that is equal
+	// with another executable is another release. A hash that could not be
+	// read, or is not 64 lowercase hexadecimal digits, leaves the build without
+	// a release. The hash is read only for build information that passes.
+	withHash := func(info *debug.BuildInfo, ok bool, hash string, err error) (string, int) {
+		reads := 0
+		got := operationalReleaseOf(func() (*debug.BuildInfo, bool) { return info, ok },
+			func() (string, error) { reads++; return hash, err })
+		return got, reads
+	}
+	other := strings.Repeat("0f", 32)
+	if got, reads := withHash(clean(), true, other, nil); got != clean().String()+"exe\tsha256:"+other+"\n" || got == base || reads != 1 {
+		t.Fatalf("another executable of the same build information: %q after %d reads", got, reads)
+	}
+	for name, hash := range map[string]string{
+		"empty":           "",
+		"63 digits":       other[:63],
+		"65 digits":       other + "0",
+		"upper case":      strings.ToUpper(other),
+		"not hexadecimal": "g" + other[1:],
+		"labelled":        "sha256:" + other[:57],
+	} {
+		if got, _ := withHash(clean(), true, hash, nil); got != "" {
+			t.Errorf("an executable hash that is %s named the release %q", name, got)
+		}
+	}
+	if got, reads := withHash(clean(), true, other, errors.New("no /proc/self/exe")); got != "" || reads != 1 {
+		t.Fatalf("an executable that could not be read named the release %q after %d reads", got, reads)
+	}
+	for name, info := range withoutRelease {
+		if _, reads := withHash(info, info != nil, other, nil); reads != 0 {
+			t.Errorf("%s: read the executable %d times", name, reads)
+		}
+	}
+	if _, reads := withHash(clean(), false, other, nil); reads != 0 {
+		t.Fatalf("build information that was not read: read the executable %d times", reads)
 	}
 }
 
@@ -3831,23 +3871,25 @@ func TestOperationalAdmissionNewServiceReadsTheBuildRelease(t *testing.T) {
 	if !ok || info.String() == "" {
 		t.Fatal("control: the test binary has no build information")
 	}
-	if want := operationalReleaseOf(info, ok); service.operationalRelease != want {
+	if want := operationalReleaseOf(debug.ReadBuildInfo, runningExecutableSHA256); service.operationalRelease != want {
 		t.Fatalf("NewService holds the release %q, want %q, the release of this test binary", service.operationalRelease, want)
 	}
 }
 
 // The release NewService holds is the release of the binary's own build
-// information, unchanged: the literal in NewService passes
-// runtime/debug.ReadBuildInfo straight to operationalReleaseOf. A default test
-// binary has no release, so no behavioural test sees a change of this
-// expression that drops the dependencies, the Go version or the build
-// settings before the release is named; this pin does (audit 01 of PR #111,
-// F1). The call targets are resolved through the type checker, so an import
-// alias or a local function of the same name does not satisfy it.
+// information and its own executable, unchanged: the literal in NewService
+// passes runtime/debug.ReadBuildInfo and runningExecutableSHA256 straight to
+// operationalReleaseOf. A default test binary has no release, so no
+// behavioural test sees a change of this expression that drops the
+// dependencies, the Go version, the build settings or the executable's hash
+// before the release is named; this pin does (audit 01 of PR #111, F1). The
+// references are resolved through the type checker, so an import alias or a
+// local function of the same name does not satisfy it.
 func TestOperationalAdmissionNewServiceNamesTheReleaseFromItsOwnBuildInformation(t *testing.T) {
 	for _, view := range loadTypedProductionPackages(t, "./es/admission") {
 		pkg := requireTypedProductionPackage(t, view.packages, "execution-substrate/es/admission")
 		releaseOf := requirePackageFunction(t, pkg, "operationalReleaseOf")
+		executable := requirePackageFunction(t, pkg, "runningExecutableSHA256")
 		var sites []string
 		for name, file := range pkg.files {
 			ast.Inspect(file, func(node ast.Node) bool {
@@ -3865,25 +3907,24 @@ func TestOperationalAdmissionNewServiceNamesTheReleaseFromItsOwnBuildInformation
 				}
 				site := filepath.Base(name) + ":" + types.ExprString(pair.Value)
 				call, ok := pair.Value.(*ast.CallExpr)
-				if !ok || len(call.Args) != 1 || call.Ellipsis.IsValid() || typedCallee(pkg.info, call.Fun) != types.Object(releaseOf) {
-					sites = append(sites, site+" (not operationalReleaseOf of one argument)")
+				if !ok || len(call.Args) != 2 || call.Ellipsis.IsValid() || typedCallee(pkg.info, call.Fun) != types.Object(releaseOf) {
+					sites = append(sites, site+" (not operationalReleaseOf of two arguments)")
 					return true
 				}
-				inner, ok := call.Args[0].(*ast.CallExpr)
-				if !ok || len(inner.Args) != 0 {
-					sites = append(sites, site+" (its argument is not a call without arguments)")
-					return true
-				}
-				read, ok := typedCallee(pkg.info, inner.Fun).(*types.Func)
+				read, ok := typedCallee(pkg.info, call.Args[0]).(*types.Func)
 				if !ok || read.Pkg() == nil || read.Pkg().Path() != "runtime/debug" || read.Name() != "ReadBuildInfo" {
-					sites = append(sites, site+" (its argument is not runtime/debug.ReadBuildInfo())")
+					sites = append(sites, site+" (its first argument is not runtime/debug.ReadBuildInfo)")
+					return true
+				}
+				if typedCallee(pkg.info, call.Args[1]) != types.Object(executable) {
+					sites = append(sites, site+" (its second argument is not runningExecutableSHA256)")
 					return true
 				}
 				sites = append(sites, site)
 				return true
 			})
 		}
-		if want := "service.go:" + "operationalReleaseOf(debug.ReadBuildInfo())"; len(sites) != 1 || sites[0] != want {
+		if want := "service.go:" + "operationalReleaseOf(debug.ReadBuildInfo, runningExecutableSHA256)"; len(sites) != 1 || sites[0] != want {
 			t.Fatalf("%s/%s: the release initializers are %q, want exactly [%s]", view.target.goos, view.target.goarch, sites, want)
 		}
 	}
@@ -3920,7 +3961,7 @@ func TestOperationalAdmissionContentCarriesTheWholeRelease(t *testing.T) {
 	}
 	digestOf := func(name string, info *debug.BuildInfo) [32]byte {
 		t.Helper()
-		release := operationalReleaseOf(info, true)
+		release := testReleaseOf(info, true)
 		if release == "" {
 			t.Fatalf("%s: control: the build has no release", name)
 		}

@@ -378,11 +378,18 @@ confirmation of that view's trust with EGS inside the deadline below.
 - **Release** is the build information Go records in the ES binary
   (`runtime/debug.ReadBuildInfo`, in its text form): the Go version, the main
   package and module, the dependencies and the build settings, which include
-  the git revision. Only a build of a full git revision without local changes
-  (`vcs=git`, a 40- or 64-character lowercase hexadecimal `vcs.revision`,
-  `vcs.modified=false`) has a release. Any other build has none, and its
-  content has no digest: it cannot commission or advance. `NewService` reads
-  the release once; tests supply a fixed one.
+  the git revision. It ends with the SHA-256 of the executable the process
+  runs, read from `/proc/self/exe`. The build information is only what Go
+  reports: Go reads `vcs.modified` from `git status`, which does not show
+  ignored, excluded, assume-unchanged or skip-worktree files, and Go does not
+  record `-overlay`, `-toolexec`, or `-ldflags` under `-trimpath`. The
+  executable's hash is what tells two such builds apart. Only a build of a
+  full git revision without local changes (`vcs=git`, a 40- or 64-character
+  lowercase hexadecimal `vcs.revision`, `vcs.modified=false`) whose
+  executable could be read has a release. Any other build has none, and its
+  content has no digest: it cannot commission or advance. A host without
+  `/proc/self/exe`, macOS included, gives no build a release. `NewService`
+  reads the release once, at start-up; tests supply a fixed one.
 - **Admission digest** is SHA-256 over the label `ESOHADM3` followed by
   length-framed fields: the sequenced trust bytes (the v2 trust model's
   signed bytes without its nonce, `.docs/system_overview/contracts.md`
@@ -404,10 +411,12 @@ The digest covers trust, verifier and policy configuration, and the release
 digests for the same configuration. A process of another release finds the
 enabled row's digest different, so Commission refuses it, and only Advance
 enables the domain for it; the advance fences every process of the earlier
-release at its next first-effect cut. The digest still does not read the
-compiled behaviour of the built-in policies: two builds of one release, the
-same revision built with the same Go version, dependencies and settings,
-present one digest.
+release at its next first-effect cut. Through the executable's hash the
+digest covers the compiled behaviour of the built-in policies: two builds
+present one digest only when their executables are byte for byte the same.
+It does not cover what the executable reads when it runs and is not ES's
+configuration: a process of the same executable started with another
+`GODEBUG` setting presents the same digest.
 
 Three private store operations are the only writers of the admission row.
 Each is one `BEGIN IMMEDIATE` transaction and is idempotent by content, so an
@@ -1703,7 +1712,7 @@ list, so the gate and this document cannot drift apart.
 | `CP-EPOCH` | An epoch-change procedure exists, with drain or terminal rules for unmarked claims and receipt reads under a historical realm. Until then the stored installation and epoch cannot change. |
 | `CP-POLICY-CUSTODY` | Who may commission, advance and withdraw, and where the installation policy is stored. |
 | `CP-NATIVE` | The native prerequisites of the paragraph above. |
-| `CP-RELEASE` | One qualified release per domain is enforced, or the admission digest covers the release. Answered for this path: the admission digest covers the release of the ES build, its build information with a clean git revision, and a build without one cannot commission or advance (§3 "Admission content, digest, token and view"). Open for the startup reference: after an ES upgrade the domain stays closed to the new release until the owner advances it; the commissioning change's operator tool and runbook carry that step. |
+| `CP-RELEASE` | One qualified release per domain is enforced, or the admission digest covers the release. Answered for this path: the admission digest covers the release of the ES build, its build information with a clean git revision and the SHA-256 of its executable, and a build without one cannot commission or advance (§3 "Admission content, digest, token and view"). Open for the startup reference: after an ES upgrade the domain stays closed to the new release until the owner advances it; the commissioning change's operator tool and runbook carry that step. |
 | `CP-NOMAD-ACL` | The provider's Nomad access under access control is settled: the provider's token is the one ES loads from `nomad.token_file` at startup for the current submit client; ES's token holds `submit-job` and `read-job` in the operational namespace and no other policy may write there, set up and checked by the Nomad ACL tool; registration runs the current submit path's access-control check over the provider's own pinned transport before `POST /v1/jobs`; what a 401 or 403 on registration means for the claim is selected; and the provider's endpoint and pin come from the same ES configuration as the current submit client's Nomad identity. |
 | `CP-PUBLIC-MAPPING` | The public mapping of the handoff's results and reasons is selected: what each private reason tells a caller of the public keyed path. It includes what a first delivery that ordinary resolution refuses tells its caller. The private result answers `OperationalUnavailable` there, whatever the cause, while ordinary Submit names a refusal by the rules (`signer_revoked`, `artifact_revoked`). |
 
@@ -1732,7 +1741,8 @@ unchanged.
   `reliable_submit_unavailable`, and no enable configuration key exists.
   Caller-scoped lifecycle access is the run-submitter rule, owned by its own
   change. Finite retained storage is the retention rule of section 18 there.
-- `CP-RELEASE`: the admission digest covers the ES build's VCS revision.
+- `CP-RELEASE`: the admission digest covers the ES build's build information,
+  VCS revision included, and the SHA-256 of its executable.
 - `CP-NOMAD-ACL`: a 401 or 403 answer to the registration is a definite
   refusal. The claim records that Nomad did not accept it, which is positive
   evidence of no effect, and answers `rejected`; that registration is never
