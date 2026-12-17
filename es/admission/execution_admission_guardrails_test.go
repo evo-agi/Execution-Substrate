@@ -5857,7 +5857,7 @@ func slicesContain(values []string, value string) bool {
 // same commit, and a second production file, or a file of another language,
 // is refused. Test files are not held.
 const operationalAdmissionStateDirectory = "es/admission/internal/admissionstate"
-const operationalAdmissionStatePin = "sha256:07ec85ffc1c0905315f7a9b80b1bdcebfd24ed577b4700bf4da04ad4fbb03537"
+const operationalAdmissionStatePin = "sha256:3d1f1d987e49b643737748cc4becc0b0d86be551073158f47bbcf4894104c05e"
 
 func validateOperationalAdmissionStatePackage(listings map[string][]string, sources map[string]string, pin string) error {
 	entries, ok := listings[operationalAdmissionStateDirectory]
