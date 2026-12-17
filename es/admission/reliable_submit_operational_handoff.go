@@ -124,10 +124,11 @@ type operationalDomain struct {
 	realm    operationalRealm
 	keys     operationalOriginalKeys
 	caller   spiffeid.ID
-	// callerFact is the caller fact of every delivery the domain hands off
-	// and the run submitter of every job it projects. newOperationalDomain
-	// makes it once, from caller; a handoff refuses any peer other than
-	// caller (operatePrivateHandoff).
+	// callerFact is the run submitter of the jobs expiry projects
+	// (operationalJobOf), made once by newOperationalDomain from caller. A
+	// delivery does not use it: operatePrivateHandoff makes each delivery's
+	// caller fact from the peer it authenticated, which it first requires to
+	// be caller.
 	callerFact syntheticCallerFact
 	proof      *operationalHandoffProofHooks
 }
@@ -180,9 +181,10 @@ func (s *Service) operatePrivateHandoff(ctx context.Context, d *operationalDomai
 	if d == nil || d.self != d || peer.String() == "" || peer != d.caller {
 		return operationalHandoffResult{kind: operationalUnauthorized}
 	}
-	// The authenticated peer is the domain's caller, so the delivery's
-	// caller fact is the one the domain made from that caller.
-	parserCaller := d.callerFact
+	parserCaller, err := newSyntheticCallerFact(peer.String())
+	if err != nil {
+		return operationalHandoffResult{kind: operationalUnauthorized}
+	}
 	delivery, err := parsePrivateReplayDelivery(raw, parserCaller)
 	if err != nil {
 		return operationalFailure(reliablesubmit.OperationalMalformed)
@@ -320,10 +322,11 @@ func (d *operationalDomain) verifyStoredOperationalOriginal(view *reliablesubmit
 
 // operationalJobOf is the job a claim's stored original projects under the
 // run and job ID its row assigned. Its run submitter is the domain's caller
-// fact, the one every delivery of the domain carries: a domain hands off
-// only its own caller's deliveries (operatePrivateHandoff), so that caller
-// delivered every claim it holds. A claim another caller delivered projects
-// another job, and its receipt or refusal record does not verify.
+// fact, made from the caller the domain is bound to: a domain hands off only
+// that caller's deliveries (operatePrivateHandoff), so every claim it holds
+// was delivered under a fact made from the same URI. A claim another caller
+// delivered projects another job, and its receipt or refusal record does not
+// verify.
 func (d *operationalDomain) operationalJobOf(original verifiedOperationalOriginal, p reliablesubmit.OperationalProjection) (operationalJob, bool) {
 	runID, jobID, ok := p.Locator()
 	if !ok {

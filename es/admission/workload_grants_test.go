@@ -797,13 +797,15 @@ func TestARunNoGrantNamesReachesNoContentPolicyWhateverItsRuntimeProfile(t *test
 //   - no Go package but es/admission imports grantcaller;
 //   - in es/admission, FromDelivery is used once: called by
 //     newSyntheticCallerFact with its own parameter, which it never changes;
-//   - outside tests, newSyntheticCallerFact is used once: called by
-//     newOperationalDomain with caller.String() for its spiffeid.ID
-//     parameter caller, which the function never assigns, redeclares or
-//     takes the address of. The domain keeps that fact, and
-//     operatePrivateHandoff hands it to a delivery only when the
-//     authenticated peer is that caller. Synthetic replays get their caller
-//     fact from their own caller, which today is only tests;
+//   - outside tests, newSyntheticCallerFact is used twice: called by
+//     operatePrivateHandoff with peer.String() for its spiffeid.ID
+//     parameter peer, the delivery's caller, and by newOperationalDomain
+//     with caller.String() for its spiffeid.ID parameter caller, the run
+//     submitter of the jobs expiry projects; neither function assigns,
+//     redeclares or takes the address of that parameter. A delivery's
+//     caller therefore comes only from the peer its handoff authenticated.
+//     Synthetic replays get their caller fact from their own caller, which
+//     today is only tests;
 //   - no non-test Go file outside es/admission names
 //     AuthenticatedCallerPrincipal, which reads the grant caller back.
 //
@@ -966,6 +968,7 @@ func TestOnlyAConnectionOrADeliveryMakesAGrantCaller(t *testing.T) {
 		return found
 	}
 	var fromDeliveryUses, factUses int
+	makerUses := map[string]int{}
 	for _, parsed := range parseNonTestGoFiles(t, ".") {
 		for _, decl := range parsed.Decls {
 			function, ok := decl.(*ast.FuncDecl)
@@ -1017,28 +1020,37 @@ func TestOnlyAConnectionOrADeliveryMakesAGrantCaller(t *testing.T) {
 					case "newSyntheticCallerFact":
 						factUses++
 						args, called := callArgs[node]
-						ok := called && function.Recv == nil && function.Name.Name == "newOperationalDomain" && len(args) == 1 && function.Body != nil
+						// The one parameter each maker may use: the
+						// handoff's authenticated peer and the domain's
+						// bound caller.
+						makers := map[string]string{"operatePrivateHandoff": "peer", "newOperationalDomain": "caller"}
+						source, isMaker := makers[function.Name.Name]
+						ok := called && isMaker && len(args) == 1 && function.Body != nil
 						if ok {
 							ok = false
 							if inner, isCall := args[0].(*ast.CallExpr); isCall && len(inner.Args) == 0 {
 								if selector, isSelector := inner.Fun.(*ast.SelectorExpr); isSelector && selector.Sel.Name == "String" {
-									if caller, isIdent := selector.X.(*ast.Ident); isIdent {
-										ok = caller.Name == "caller" && params[caller.Name] == "spiffeid.ID" && !assigned(function.Body, caller.Name)
+									if param, isIdent := selector.X.(*ast.Ident); isIdent {
+										ok = param.Name == source && params[param.Name] == "spiffeid.ID" && !assigned(function.Body, param.Name)
 									}
 								}
 							}
 						}
 						if !ok {
-							t.Errorf("%s makes a delivery caller fact other than from newOperationalDomain's unchanged caller", function.Name.Name)
+							t.Errorf("%s makes a caller fact other than from operatePrivateHandoff's unchanged authenticated peer or newOperationalDomain's unchanged caller", function.Name.Name)
 						}
+						makerUses[function.Name.Name]++
 					}
 				}
 				return true
 			})
 		}
 	}
-	if fromDeliveryUses != 1 || factUses != 1 {
-		t.Fatalf("control: grantcaller.FromDelivery used %d times and newSyntheticCallerFact %d times outside tests, want 1 each; the scan no longer reads the package", fromDeliveryUses, factUses)
+	if fromDeliveryUses != 1 || factUses != 2 {
+		t.Fatalf("control: grantcaller.FromDelivery used %d times and newSyntheticCallerFact %d times outside tests, want 1 and 2; the scan no longer reads the package", fromDeliveryUses, factUses)
+	}
+	if want := map[string]int{"operatePrivateHandoff": 1, "newOperationalDomain": 1}; !reflect.DeepEqual(makerUses, want) {
+		t.Errorf("newSyntheticCallerFact used by %v outside tests, want %v", makerUses, want)
 	}
 }
 
