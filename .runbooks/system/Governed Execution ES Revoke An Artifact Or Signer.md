@@ -242,7 +242,7 @@ listing=$(nomad job status) || { echo "Nomad did not list the jobs" >&2; exit 1;
 count=0 rc=0
 for job in $(printf '%s\n' "$listing" | grep -oE '^exec-run-[0-9a-f]{16}'); do
   count=$((count + 1))
-  nomad job inspect -t '{{.Status}}{{range .TaskGroups}}{{range .Tasks}} {{index .Meta "run_id"}} {{index .Meta "artifact_digest"}} {{index .Meta "mount_artifact_digests"}}{{end}}{{end}}' "$job" || { echo "could not read $job" >&2; rc=1; }
+  nomad job inspect -t '{{.Status}}{{range .TaskGroups}}{{range .Tasks}} {{index .Meta "run_id"}} {{index .Meta "artifact_digest"}}{{with index .Meta "mount_artifact_digests"}} {{.}}{{end}}{{end}}{{end}}' "$job" || { echo "could not read $job" >&2; rc=1; }
 done
 echo "ES jobs in Nomad: $count"
 exit "$rc"

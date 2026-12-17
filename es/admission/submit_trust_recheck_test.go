@@ -511,7 +511,7 @@ func TestRevocationRunbookStep5PrintsTheArtifactKeysSubmitWrites(t *testing.T) {
 		t.Fatal("revocation runbook has no step 5 before step 6")
 	}
 	for _, key := range []string{"run_id", "artifact_digest", nomadTaskMetaMountArtifactDigestsKey} {
-		if !strings.Contains(step, `{{index .Meta "`+key+`"}}`) {
+		if !strings.Contains(step, `index .Meta "`+key+`"`) {
 			t.Fatalf("revocation runbook step 5 does not print task meta %q", key)
 		}
 	}
@@ -523,9 +523,6 @@ func TestRevocationRunbookStep5PrintsTheArtifactKeysSubmitWrites(t *testing.T) {
 	}
 }
 
-// The second check refuses when it has nothing to check, or when its first
-// subject is not the main artifact: Submit always passes the main artifact
-// first, so either is a defect.
 // The tests the revocation runbook's Test Evidence names for the second trust
 // read, the mount digests and the Nomad timeout limit exist where it says.
 func TestRevocationRunbookNamesTrustRecheckTestsThatExist(t *testing.T) {
@@ -549,6 +546,9 @@ func TestRevocationRunbookNamesTrustRecheckTestsThatExist(t *testing.T) {
 	}
 }
 
+// The second check refuses when it has nothing to check, or when its first
+// subject is not the main artifact: Submit always passes the main artifact
+// first, so either is a defect.
 func TestTrustRecheckRefusesWithoutTheMainArtifact(t *testing.T) {
 	f := newTrustRecheckFixture(t)
 	main := admittedTrustSubject{artifactDigest: f.artifact.discovery.Artifact.ArtifactDigest, signerKeyID: f.artifact.evidence.Seal.KeyID}
