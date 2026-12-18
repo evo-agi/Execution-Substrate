@@ -1294,9 +1294,11 @@ Its signed `trust_model` shape:
   run that ES admitted before it. A Submit whose second read the old EGS
   answered before its restart can still send its job to Nomad until the EGS
   timeout plus `nomad.timeout_seconds` (together at most 60 s) after that
-  restart, and Nomad can record the job shortly after ES has stopped waiting,
-  so the revocation runbook waits two minutes after EGS's restart before it
-  lists the runs to cancel. ES's private reliable-submit path
+  restart, and Nomad can record the job after ES has stopped waiting, for as
+  long as Nomad was slow or did not answer, with no limit of its own. So the
+  revocation runbook waits two minutes after EGS's restart before it lists
+  the runs to cancel, and lists them again after Nomad was slow, restarted or
+  did not answer. ES's private reliable-submit path
   (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`,
   "Admission content, digest, token and view" and "Freshness") also reads the
   v2 route, and keeps the sequence of the trust it admits under as a durable
