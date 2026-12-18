@@ -388,9 +388,10 @@ only while those keys are secret to the host.
   plus `nomad.timeout_seconds` must be at most 60: a Submit judges its
   artifacts under a second trust read immediately before it sends the job to
   Nomad, and the revocation runbook's two-minute wait after EGS's restart
-  covers ES's wait for that read and for Nomad plus the time Nomad takes to
-  record a job ES stopped waiting for (`.docs/system_overview/contracts.md`,
-  section 8)
+  covers ES's wait for that read and for Nomad. Nomad sets no limit of its
+  own on recording a job ES stopped waiting for, so the runbook lists the
+  runs again after Nomad was slow or did not answer
+  (`.docs/system_overview/contracts.md`, section 8)
 - `authorization.allowed_spiffe_path_prefixes` must contain the SPIFFE path prefixes allowed to call the ES execution and lifecycle APIs
 - ES validates each allowed SPIFFE path prefix as a relative path prefix with
   at least two non-empty segments, no leading or trailing slash, and no `.`,

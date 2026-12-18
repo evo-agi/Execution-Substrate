@@ -468,9 +468,9 @@ confirmation of that view's trust with EGS inside the deadline below.
   the git revision. It ends with the SHA-256 of the executable the process
   runs, read from `/proc/self/exe`. That hash names the bytes the process
   started from only if nothing changed the file after the start: Linux refuses
-  to open a running executable for writing through the mount it was started
-  from, but below an overlay mount, such as a container's root file system, a
-  write to the file in the lower directory goes through and is in the hash.
+  to open a running executable for writing, but below an overlay mount, such as
+  a container's root file system, a write to its file in the overlay's lower or
+  upper directory goes through and is in the hash.
   Network and FUSE file systems were not tested. The build information is only
   what Go reports: Go reads `vcs.modified` from `git status`, which does not
   show ignored, excluded, assume-unchanged or skip-worktree files, and Go does
@@ -1846,7 +1846,7 @@ list, so the gate and this document cannot drift apart.
 | `CP-EPOCH` | An epoch-change procedure exists, with drain or terminal rules for unmarked claims and receipt reads under a historical realm. Until then the stored installation and epoch cannot change. |
 | `CP-POLICY-CUSTODY` | Who may commission, advance and withdraw, and where the installation policy is stored. |
 | `CP-NATIVE` | The native prerequisites of the paragraph above. |
-| `CP-RELEASE` | One qualified release per domain is enforced, or the admission digest covers the release. Answered for this path: the admission digest covers the release of the ES build, its build information with a clean git revision and the SHA-256 of its executable, and a build without one cannot commission or advance (§3 "Admission content, digest, token and view"). Open for the startup reference: after an ES upgrade the domain stays closed to the new release until the owner advances it; the commissioning change's operator tool and runbook carry that step. |
+| `CP-RELEASE` | One qualified release per domain is enforced, or the admission digest covers the release. Answered for this path: the admission digest covers the release of the ES build, its build information with a clean git revision and the SHA-256 of its executable, and a build without one cannot commission or advance (§3 "Admission content, digest, token and view"). Open for the startup reference: after an ES upgrade the domain stays closed to the new release until the owner advances it; the commissioning change's operator tool and runbook carry that step. Also open: on an overlay, FUSE or network file system the executable's hash can name bytes the process did not start from, so before the startup reference ES names no release when `/proc/self/exe` is on one, or records the file system in the release (red-team C of PR #111, RT111-1). |
 | `CP-NOMAD-ACL` | The provider's Nomad access under access control is settled: the provider's token is the one ES loads from `nomad.token_file` at startup for the current submit client; ES's token holds `submit-job` and `read-job` in the operational namespace and no other policy may write there, set up and checked by the Nomad ACL tool; registration runs the current submit path's access-control check over the provider's own pinned transport before `POST /v1/jobs`; what a 401 or 403 on registration means for the claim is selected; and the provider's endpoint and pin come from the same ES configuration as the current submit client's Nomad identity. Answered for this path: a 401 or 403 answer to the registration is recorded as a refusal and never sent again (§6, operation 9). Open for the startup reference: the observation template captured from the qualified Nomad version and the `NomadTokenID` comparison of the selected answers, which the commissioning change carries. |
 | `CP-PUBLIC-MAPPING` | The public mapping of the handoff's results and reasons is selected: what each private reason tells a caller of the public keyed path. It includes what a first delivery that ordinary resolution refuses tells its caller. The private result answers `OperationalUnavailable` there, whatever the cause, while ordinary Submit names a refusal by the rules (`signer_revoked`, `artifact_revoked`). |
 

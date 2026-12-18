@@ -414,6 +414,11 @@ func TestRevokeRunbookStep5WaitsForTheWorkloadNotTheJobStatus(t *testing.T) {
 			t.Fatalf("the listing says the workload ended while its container still runs:\n%s", output)
 		}
 		if status == "dead" && running && deadWhileRunning == 0 {
+			// The client still runs the workload, so it still reports both
+			// allocations running: the line must say so.
+			if got := strings.Join(allocations, " "); got != "running running" {
+				t.Fatalf("the listing first showed the job dead while Docker still ran its containers with allocations %q, want running running:\n%s", got, output)
+			}
 			deadWhileRunning = time.Since(stopped)
 		}
 		if ended {
@@ -433,6 +438,9 @@ func TestRevokeRunbookStep5WaitsForTheWorkloadNotTheJobStatus(t *testing.T) {
 	for _, sentence := range []string{
 		"A job shows `dead` as soon as Nomad accepts a stop, while its workload can still run:",
 		"A run's workload has ended only once each status after `allocations:` on its line is `complete` or `failed`.",
+		"A `dead` job whose line shows `allocations: none` was stopped before Nomad placed it, so it never ran: list once more a few seconds later to see that it stays so.",
+		"`lost` or `unknown` means Nomad has lost touch with the client that runs it: do not count that run as stopped until a later listing shows `complete` or `failed` for it.",
+		"ES counts an allocation that Nomad reports `lost` as terminal too, so check the run's line in the listing block as after a stop on the box.",
 	} {
 		if !strings.Contains(prose, sentence) {
 			t.Fatalf("step 5 does not say %q", sentence)
