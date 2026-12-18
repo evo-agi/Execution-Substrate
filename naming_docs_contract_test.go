@@ -21,9 +21,9 @@ var namingRulesText = []string{
 	"## 2. Name a thing after what it does",
 	"A test, test helper or test file is named after what it checks, and other code after what it does or holds, never after the ticket, task, tranche, workstream, review round, red-team pass, finding or pull request it came from: `TestServiceFolderStepsChangeOwnersOnlyThroughDescriptors`, not `TestRedTeamFixedStepsChangeOwnersOnlyThroughDescriptors`. A comment may still cite the finding or pull request that a check came from.",
 	"## 3. Plain words",
-	"A product-facing name says plainly what it names. Do not use a catch-all word such as `details`, which could mean a status, a timing, an image or anything else.",
+	"A product-facing name says plainly what it names. Do not use a catch-all word such as `details`, which could mean a status, a timing, an image or anything else. A name may lean on the endpoint it appears in and on well-known conventions instead of spelling everything out: in the answer of ES's `GET /health`, the names `status` and `ready` are enough.",
 	"## 4. Fields of an answer",
-	"One fact goes in one field: an answer does not carry two fields that say the same thing. The keyed submit answer carries `submission_outcome` and no `submitted` or `status` field.",
+	"One fact goes in one field: an answer does not carry two fields that say the same thing. The keyed submit answer carries `submission_outcome` and no `submitted` or `status` field. This rule is about real duplicates, not about a pair of fields that a well-known convention expects: the answer of ES's `GET /health` keeps both `status` and `ready`, although `status` is `healthy` exactly when `ready` is true. Do not add a field, or split one into several, only to make an answer more explicit.",
 	"A field lives inside the thing it describes. When the payload is that thing, its parts sit at the payload's top level. When the thing is only one part of the payload, it becomes a named object that holds its parts, even when it has only one or two of them, instead of fields that share a prefix: `\"run\": {\"id\": …, \"authority\": {…}}`, not `\"run_id\"` and `\"run_authority\"`.",
 	"Every ES answer about a run is to carry the run as a `run` object. The keyed submit answer is the first to do so; the existing answers keep their shape until they are migrated (section 8).",
 	"## 5. Versions in names",
@@ -47,8 +47,9 @@ var namingRulesText = []string{
 
 // TestNamingRulesDocsContract holds the naming rules page to the rules the
 // owner agreed, keeps AGENTS.md pointing at it, and keeps the page's examples
-// real: its good test name is a real test, and the names, folder and files its
-// Go section uses as examples exist as it describes them.
+// real: its good test name is a real test, ES's /health answer is the pair
+// sections 3 and 4 describe, and the names, folder and files its Go section
+// uses as examples exist as it describes them.
 func TestNamingRulesDocsContract(t *testing.T) {
 	got := compactText(mustRead(t, namingRulesDoc))
 	want := strings.Join(namingRulesText, " ")
@@ -63,6 +64,13 @@ func TestNamingRulesDocsContract(t *testing.T) {
 		"- follow the naming rules in `.docs/system_overview/naming.md` when you choose a name")
 	assertContainsAll(t, "example test", mustRead(t, "scripts/remote_alpha_root_service_paths_test.go"),
 		"func TestServiceFolderStepsChangeOwnersOnlyThroughDescriptors(t *testing.T) {")
+	assertContainsAll(t, "example health answer fields", compactText(mustRead(t, "es/api/types.go")),
+		"Status string `json:\"status\"`",
+		"Ready bool `json:\"ready\"`")
+	assertContainsAll(t, "example health answer", compactText(mustRead(t, "es/api/server.go")),
+		`mux.HandleFunc("GET /health", s.handleHealth)`,
+		`status := "unhealthy" if ready { status = "healthy" }`,
+		"Status: status, Ready: ready,")
 	assertContainsAll(t, "example exported and package-private names", mustRead(t, "es/config/config.go"),
 		"package config\n",
 		"func Load(path string) (Config, error) {",

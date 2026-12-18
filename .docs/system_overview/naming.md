@@ -34,13 +34,19 @@ cite the finding or pull request that a check came from.
 
 A product-facing name says plainly what it names. Do not use a catch-all word
 such as `details`, which could mean a status, a timing, an image or anything
-else.
+else. A name may lean on the endpoint it appears in and on well-known
+conventions instead of spelling everything out: in the answer of ES's
+`GET /health`, the names `status` and `ready` are enough.
 
 ## 4. Fields of an answer
 
 One fact goes in one field: an answer does not carry two fields that say the
 same thing. The keyed submit answer carries `submission_outcome` and no
-`submitted` or `status` field.
+`submitted` or `status` field. This rule is about real duplicates, not about a
+pair of fields that a well-known convention expects: the answer of ES's
+`GET /health` keeps both `status` and `ready`, although `status` is `healthy`
+exactly when `ready` is true. Do not add a field, or split one into several,
+only to make an answer more explicit.
 
 A field lives inside the thing it describes. When the payload is that thing,
 its parts sit at the payload's top level. When the thing is only one part of
