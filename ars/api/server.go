@@ -34,6 +34,7 @@ type Server struct {
 	allowedPathPrefixes []string
 	callers             callerauth.Authenticator
 	isStarted           func() bool
+	syncFailure         func() error
 }
 
 func NewServer(blobStore store.BlobStore, artifactIndex index.Lookup, allowedPathPrefixes []string, bootstrapIssuerCN string, isStarted func() bool) *Server {
@@ -43,6 +44,7 @@ func NewServer(blobStore store.BlobStore, artifactIndex index.Lookup, allowedPat
 		allowedPathPrefixes: append([]string(nil), allowedPathPrefixes...),
 		callers:             callerauth.NewAuthenticator(bootstrapIssuerCN),
 		isStarted:           isStarted,
+		syncFailure:         store.SyncFailure,
 	}
 }
 
@@ -95,6 +97,23 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		indexHealthy = true
 	}
 
+	// After a failed sync ARS refuses every upload and registration until the
+	// host has rebooted and ARS started again (ars/store/durable.go), so
+	// neither its storage nor its index is ready. Their readiness says
+	// stopped rather than missing while they are still there to read.
+	storageReadiness := readyLabel(storageHealthy)
+	indexReadiness := readyLabel(indexHealthy)
+	if s.syncFailure() != nil {
+		if storageHealthy {
+			storageReadiness = writesStoppedLabel
+		}
+		if indexHealthy {
+			indexReadiness = writesStoppedLabel
+		}
+		storageHealthy = false
+		indexHealthy = false
+	}
+
 	started := false
 	if s.isStarted != nil {
 		started = s.isStarted()
@@ -116,8 +135,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 				Index:   healthLabel(indexHealthy),
 			},
 			Readiness: contract.HealthReadiness{
-				Storage:       readyLabel(storageHealthy),
-				Index:         readyLabel(indexHealthy),
+				Storage:       storageReadiness,
+				Index:         indexReadiness,
 				ServerStarted: readyLabel(started),
 			},
 		},
@@ -591,6 +610,10 @@ func healthLabel(healthy bool) string {
 	}
 	return "unhealthy"
 }
+
+// writesStoppedLabel is the readiness of storage and index that are in
+// place while ARS's writes are stopped after a failed sync.
+const writesStoppedLabel = "stopped"
 
 func readyLabel(ready bool) string {
 	if ready {
