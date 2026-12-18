@@ -101,6 +101,7 @@ func TestBashRegexLocaleScanJudgesItsShapes(t *testing.T) {
 		{"local LC_ALL=C.UTF-8", "f() {\n  local LC_ALL=C.UTF-8\n  [[ $v =~ ^[0-9]+$ ]]\n}", 1, []string{bashRegexOutsideCLocale}},
 		{"a function declared with the function keyword", "function f {\n  local LC_ALL=C\n  [[ $v =~ ^[0-9]+$ ]]\n}", 1, nil},
 		{"a function whose name holds -, . and :", "a-b.c:d() {\n  local LC_ALL=C\n  [[ $v =~ ^[0-9]+$ ]]\n}", 1, nil},
+		{"a function opened at the start of a line inside another", "f() {\n  local LC_ALL=C\ng() {\n  [[ $v =~ ^[0-9]+$ ]]\n}\n}", 1, []string{bashRegexOutsideCLocale}},
 		{"an inner function does not end the local's reach", "f() {\n  local LC_ALL=C\n  inner() {\n    :\n  }\n  [[ $v =~ ^[0-9]+$ ]]\n}", 1, nil},
 		{"a top-level match after a function with local LC_ALL=C", "f() {\n  local LC_ALL=C\n}\n[[ $v =~ ^[0-9]+$ ]]", 1, []string{bashRegexOutsideCLocale}},
 		{"a top-level match after a function closed with a redirection", "f() {\n  local LC_ALL=C\n} >/dev/null 2>&1\n[[ $v =~ ^[0-9]+$ ]]", 1, []string{bashRegexOutsideCLocale}},
