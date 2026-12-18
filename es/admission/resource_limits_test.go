@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	arscontract "execution-substrate/ars/contract"
 	"execution-substrate/internal/contracts/runtimeconfig"
 	"golang.org/x/sys/unix"
 )
@@ -100,6 +101,17 @@ func TestResourceLimitLedgerConstantsAndAggregateCeiling(t *testing.T) {
 				t.Fatalf("got %d, want %d", test.got, test.want)
 			}
 		})
+	}
+}
+
+// ES reads an artifact's evidence and discovery record up to
+// maxDependencyJSONResponseBytes (TestARSBlobReadsKeepTheirOwnReadLimits),
+// and AGS publishes none longer than arscontract.MaxJSONBlobBytes, so ES
+// can read every record AGS publishes. A lower ES bound would let AGS
+// publish artifacts that ES refuses at prepare with 503.
+func TestESReadsTheLongestJSONBlobAGSPublishes(t *testing.T) {
+	if maxDependencyJSONResponseBytes < arscontract.MaxJSONBlobBytes {
+		t.Fatalf("ES reads %d bytes of an artifact's evidence, less than the %d AGS may publish", maxDependencyJSONResponseBytes, arscontract.MaxJSONBlobBytes)
 	}
 }
 

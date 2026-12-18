@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -40,13 +41,17 @@ func paddedPublishRequest(size int64) []byte {
 }
 
 // AGS reads a publish request of up to publish.MaxRequestBytes, room for a
-// payload of arscontract.MaxBlobBytes in base64 and as much again for the
-// rest, and refuses a longer one with 413 request_too_large before the
+// payload of arscontract.MaxBlobBytes in base64, publish.MaxMetadataBytes of
+// artifact, publication and admission and 4 KiB for their keys and white
+// space, and refuses a longer one with 413 request_too_large before the
 // publish service sees it: a declared longer body before AGS reads any of it,
 // a chunked one as soon as it passes the limit.
 func TestAGSPublishRequestIsBoundedByMaxRequestBytes(t *testing.T) {
-	if want := int64(base64.StdEncoding.EncodedLen(int(arscontract.MaxBlobBytes))) + arscontract.MaxBlobBytes; publish.MaxRequestBytes != want {
-		t.Fatalf("MaxRequestBytes = %d, want the base64 length of MaxBlobBytes plus MaxBlobBytes, %d", publish.MaxRequestBytes, want)
+	if publish.MaxMetadataBytes != arscontract.MaxJSONBlobBytes {
+		t.Fatalf("MaxMetadataBytes = %d, want MaxJSONBlobBytes, %d", publish.MaxMetadataBytes, arscontract.MaxJSONBlobBytes)
+	}
+	if want := int64(base64.StdEncoding.EncodedLen(int(arscontract.MaxBlobBytes))) + publish.MaxMetadataBytes + 4<<10; publish.MaxRequestBytes != want {
+		t.Fatalf("MaxRequestBytes = %d, want the base64 length of MaxBlobBytes plus MaxMetadataBytes plus 4 KiB, %d", publish.MaxRequestBytes, want)
 	}
 
 	publisher := &recordingPublisher{}
@@ -74,7 +79,7 @@ func TestAGSPublishRequestIsBoundedByMaxRequestBytes(t *testing.T) {
 		}
 	}
 
-	wantMessage := fmt.Sprintf("the publish request is longer than the %d bytes AGS reads of one, which leave room for an artifact payload of at most %d bytes; publish a smaller payload", publish.MaxRequestBytes, arscontract.MaxBlobBytes)
+	wantMessage := fmt.Sprintf("the publish request is longer than the %d bytes AGS reads of one, which leave room for an artifact payload of at most %d bytes and %d bytes of artifact, publication and admission; publish a smaller payload or a shorter artifact type, output ID, runtime interface and policy decisions", publish.MaxRequestBytes, arscontract.MaxBlobBytes, publish.MaxMetadataBytes)
 	for _, declared := range []bool{true, false} {
 		before := publisher.count()
 		response, counted := send(paddedPublishRequest(publish.MaxRequestBytes+1), declared)
@@ -151,6 +156,70 @@ func TestAGSPublishRefusesTheCallerBeforeItReadsTheBody(t *testing.T) {
 			}
 			if publisher.count() != 0 {
 				t.Fatalf("%s, declared %v: a refused caller's request reached the publish service", caller.name, declared)
+			}
+		}
+	}
+}
+
+// A publish request within publish.MaxRequestBytes whose artifact,
+// publication and admission are longer than publish.MaxMetadataBytes is
+// refused with 413 request_too_large before the publish service sees it,
+// and before AGS decodes or copies the long part: what AGS allocates for the
+// request is the JSON decoder's buffer, which grows by doubling to take
+// about three times the request's length, whatever the part holds. Decoded,
+// the empty policy decisions here would take about twenty times their
+// length, the empty environment variable names about ten, and a copy of the
+// long part one more.
+func TestAGSRefusesLongMetadataBeforeItDecodesIt(t *testing.T) {
+	publisher := &recordingPublisher{}
+	handler := api.NewServer(publisher, testBootstrapIssuer, []string{"operator/local"}, func() bool { return true }).Handler()
+	state := callerauthtest.State(callerauthtest.Certificate(t, callerauthtest.RuntimeIssuer, callerauthtest.SPIFFEID("operator/local")))
+	wantMessage := fmt.Sprintf("the artifact, publication and admission of the publish request are longer than the %d bytes AGS reads of them; publish with a shorter artifact type, output ID, runtime interface and policy decisions", publish.MaxMetadataBytes)
+
+	fill := func(open string, element string, close string) []byte {
+		room := int(publish.MaxRequestBytes) - len(open) - len(close)
+		count := (room + 1) / (len(element) + 1)
+		body := open + strings.Repeat(element+",", count-1) + element + close
+		return []byte(body)
+	}
+	for name, body := range map[string][]byte{
+		"empty policy decisions":         fill(`{"artifact_payload_b64":"","publication":{"policy_decisions":[`, `{}`, `]}}`),
+		"empty environment variables":    fill(`{"artifact_payload_b64":"","admission":{"runtime":{"environment_variables":[`, `""`, `]}}}`),
+		"a long part before a short one": fill(`{"publication":{"policy_decisions":[`, `{}`, `]},"publication":{}}`),
+	} {
+		if int64(len(body)) > publish.MaxRequestBytes || int64(len(body)) < publish.MaxRequestBytes-8 {
+			t.Fatalf("%s: built a request of %d bytes", name, len(body))
+		}
+		for _, declared := range []bool{true, false} {
+			request := httptest.NewRequest(http.MethodPost, "/v1/artifacts:publish", nil)
+			request.Body = &countedBody{reader: bytes.NewReader(body)}
+			request.ContentLength = -1
+			if declared {
+				request.ContentLength = int64(len(body))
+			}
+			request.TLS = state
+			response := httptest.NewRecorder()
+
+			runtime.GC()
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			handler.ServeHTTP(response, request)
+			runtime.ReadMemStats(&after)
+			allocated := after.TotalAlloc - before.TotalAlloc
+
+			var answer api.ErrorResponse
+			if err := json.Unmarshal(response.Body.Bytes(), &answer); err != nil {
+				t.Fatalf("%s, declared %v: answer %q: %v", name, declared, response.Body.String(), err)
+			}
+			if response.Code != http.StatusRequestEntityTooLarge || answer != (api.ErrorResponse{Success: false, Error: wantMessage, Code: "request_too_large"}) {
+				t.Fatalf("%s, declared %v: answered %d %+v", name, declared, response.Code, answer)
+			}
+			if publisher.count() != 0 {
+				t.Fatalf("%s, declared %v: the request reached the publish service", name, declared)
+			}
+			t.Logf("%s, declared %v: %d request bytes, %d allocated (%.1f per byte)", name, declared, len(body), allocated, float64(allocated)/float64(len(body)))
+			if allocated > 7*uint64(len(body))/2 {
+				t.Fatalf("%s, declared %v: AGS allocated %d bytes for a request of %d, more than three and a half times its length", name, declared, allocated, len(body))
 			}
 		}
 	}

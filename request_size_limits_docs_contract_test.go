@@ -22,13 +22,17 @@ func TestRequestSizeLimitsDocsContract(t *testing.T) {
 		maxBlobBytes       = 32 << 20
 		maxRunRequestBytes = 256 << 10
 	)
-	maxPublishRequestBytes := base64.StdEncoding.EncodedLen(maxBlobBytes) + maxBlobBytes
+	const maxMetadataBytes = 256 << 10
+	maxPublishRequestBytes := base64.StdEncoding.EncodedLen(maxBlobBytes) + maxMetadataBytes + 4<<10
 
 	assertContainsAll(t, "ars/contract/types.go blob limit", compactText(mustRead(t, "ars/contract/types.go")),
 		"const MaxBlobBytes int64 = 32 << 20",
+		"const MaxJSONBlobBytes int64 = 256 << 10",
 	)
 	assertContainsAll(t, "ags/publish/service.go publish request limit", compactText(mustRead(t, "ags/publish/service.go")),
-		"MaxRequestBytes = (arscontract.MaxBlobBytes+2)/3*4 + arscontract.MaxBlobBytes",
+		"MaxMetadataBytes = arscontract.MaxJSONBlobBytes",
+		"maxRequestFramingBytes = 4 << 10",
+		"MaxRequestBytes = (arscontract.MaxBlobBytes+2)/3*4 + MaxMetadataBytes + maxRequestFramingBytes",
 	)
 	assertContainsAll(t, "es/admission/resource_limits.go run request and payload limits", compactText(mustRead(t, "es/admission/resource_limits.go")),
 		"const MaxRunRequestBytes = maxDependencyJSONResponseBytes",
@@ -37,6 +41,7 @@ func TestRequestSizeLimitsDocsContract(t *testing.T) {
 	)
 
 	blob := groupedDigits(maxBlobBytes)
+	metadata := groupedDigits(maxMetadataBytes)
 	publishRequest := groupedDigits(maxPublishRequestBytes)
 	runRequest := groupedDigits(maxRunRequestBytes)
 	// What net/http may read and discard of a refused body that declares no
@@ -65,11 +70,16 @@ func TestRequestSizeLimitsDocsContract(t *testing.T) {
 
 	agsSection := compactText(systemOverviewContractSection(t, "## 5. AGS Publication Contract", "## 6. ARS Storage And Discoverability Contract"))
 	assertContainsAll(t, "contracts.md section 5 AGS request and blob limits", agsSection,
-		"AGS accepts a publish request of at most "+publishRequest+" bytes (`ags/publish.MaxRequestBytes`): room for a payload of 32 MiB in base64 and 32 MiB more for the rest of the request.",
+		"AGS accepts a publish request of at most "+publishRequest+" bytes (`ags/publish.MaxRequestBytes`): room for a payload of 32 MiB in base64, 256 KiB for its `artifact`, `publication` and `admission`, and 4 KiB for their keys and the white space around them.",
 		"It refuses a longer request with `413` and code `request_too_large` before it decodes it, having read none of the body when the request declares a longer `Content-Length`, and otherwise at most one byte past the limit.",
 		goDiscards,
-		"AGS uploads no blob longer than "+blob+" bytes (32 MiB, `ars/contract.MaxBlobBytes`), the most ARS stores as one blob (section 6).",
-		"A publish whose payload, or any blob AGS builds from the request's metadata (evidence, manifest, discovery record, descriptor), is longer is refused with `413 request_too_large` before AGS uploads any of its blobs, so it leaves nothing in ARS.",
+		"AGS refuses a publish request whose `artifact`, `publication` and `admission` are together longer than "+metadata+" bytes (256 KiB, `ags/publish.MaxMetadataBytes`) as sent, white space inside them included, with `413 request_too_large`, before it decodes any of them, so it builds no list in them (policy decisions, environment variables, capabilities, mount targets) from more than 256 KiB.",
+		"It decodes the three parts as strictly as the request: it refuses an unknown field, anything after the request's one JSON document, and a request that names one of its four parts twice.",
+		"What one request makes AGS allocate is then a small multiple of the request limit, whatever the request holds; a test holds it to six times the limit for the largest payload and for a request filled with empty policy decisions or empty environment variable names.",
+		"AGS does not bound how many requests it serves at once, and their costs add up.",
+		"AGS uploads no payload longer than "+blob+" bytes (32 MiB, `ars/contract.MaxBlobBytes`), the most ARS stores as one blob (section 6), and no JSON blob it builds from the request's metadata (evidence, manifest, discovery record, descriptor) longer than "+metadata+" bytes (256 KiB, `ars/contract.MaxJSONBlobBytes`), the most ES reads of an artifact's evidence and discovery record, so it publishes no artifact whose records ES cannot read.",
+		"A publish with a longer one is refused with `413 request_too_large` before AGS uploads any of its blobs, so it leaves nothing in ARS.",
+		"A policy decision takes more room in the evidence than in the request: an empty one, `{}`, becomes 24 bytes.",
 	)
 	arsSection := compactText(systemOverviewContractSection(t, "## 6. ARS Storage And Discoverability Contract", "## 7. ES Admission And Execution Contract"))
 	assertContainsAll(t, "contracts.md section 6 ARS request limit", arsSection,
@@ -122,9 +132,9 @@ func TestRequestSizeLimitsDocsContract(t *testing.T) {
 	)
 	runbook := compactText(mustRead(t, ".runbooks/system/Governed Execution ES System Bring-Up.md"))
 	assertContainsAll(t, "Bring-Up runbook request size limits", runbook,
-		"or AGS or ES refused a request as too long with `413 request_too_large`: from AGS, an artifact payload over 32 MiB (the most the artifact registry stores as one blob), a publish request over "+publishRequest+" bytes, or an artifact type, output ID, runtime interface and policy decisions long enough to make a blob AGS builds from them (evidence, manifest, discovery record, descriptor) over 32 MiB; from ES, a `:prepare` or `:submit` request over 256 KiB. |",
+		"or AGS or ES refused a request as too long with `413 request_too_large`: from AGS, an artifact payload over 32 MiB (the most the artifact registry stores as one blob), a publish request over "+publishRequest+" bytes, an artifact, publication and admission over 256 KiB together, or an artifact type, output ID, runtime interface and policy decisions long enough to make a blob AGS builds from them (evidence, manifest, discovery record, descriptor) over 256 KiB, the most ES reads of one; from ES, a `:prepare` or `:submit` request over 256 KiB. |",
 		"For `request_too_large`, do what its message says: publish a smaller payload, publish with a shorter artifact type, output ID, runtime interface and policy decisions, or pass large run inputs in the artifact payload or a mount, not in `argv`, `env` or `annotations`. |",
-		"the input row says what `413 request_too_large` means: AGS refuses an artifact payload over 32 MiB, the most the artifact registry stores as one blob, a publish request over "+publishRequest+" bytes, or metadata that would make a blob it builds over 32 MiB, and ES refuses a `:prepare` or `:submit` request over 256 KiB, before either decodes it. No step's commands changed (PR #126).",
+		"the input row says what `413 request_too_large` means: AGS refuses an artifact payload over 32 MiB, the most the artifact registry stores as one blob, a publish request over "+publishRequest+" bytes or one whose artifact, publication and admission are over 256 KiB together, both before it decodes them, or metadata that would make a blob it builds over 256 KiB, the most ES reads of one, and ES refuses a `:prepare` or `:submit` request over 256 KiB before it decodes it. No step's commands changed (PR #126).",
 	)
 }
 

@@ -89,21 +89,19 @@ func (s *Server) handlePublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	body, limitErr := httpx.LimitBody(w, r, publish.MaxRequestBytes)
 	var request publish.PublishRequest
-	if err := httpx.DecodeStrictJSONBody(w, r, publish.MaxRequestBytes, &request); err != nil {
-		if httpx.BodyTooLarge(err) {
-			tooLarge := publish.RequestTooLarge()
-			httpx.WriteJSON(w, tooLarge.Status, ErrorResponse{
-				Success: false,
-				Error:   tooLarge.Message,
-				Code:    tooLarge.Code,
-			})
-			return
-		}
-		httpx.WriteJSON(w, http.StatusBadRequest, ErrorResponse{
+	var decodeErr *publish.Error
+	if limitErr != nil {
+		decodeErr = publish.RequestTooLarge()
+	} else {
+		request, decodeErr = publish.DecodeRequest(body)
+	}
+	if decodeErr != nil {
+		httpx.WriteJSON(w, decodeErr.Status, ErrorResponse{
 			Success: false,
-			Error:   "invalid request body",
-			Code:    "invalid_request",
+			Error:   decodeErr.Message,
+			Code:    decodeErr.Code,
 		})
 		return
 	}

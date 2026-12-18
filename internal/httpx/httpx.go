@@ -37,7 +37,7 @@ func DecodeStrictJSONAndClose(body io.ReadCloser, target any) error {
 // request declares a longer body (Content-Length), and otherwise as soon as
 // the body passes maxBytes, so it reads at most one byte past maxBytes.
 func ReadBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, error) {
-	body, err := limitBody(w, r, maxBytes)
+	body, err := LimitBody(w, r, maxBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -47,7 +47,7 @@ func ReadBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, e
 // DecodeStrictJSONBody is DecodeStrictJSON on the body of r, which it bounds
 // as ReadBody does.
 func DecodeStrictJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, target any) error {
-	body, err := limitBody(w, r, maxBytes)
+	body, err := LimitBody(w, r, maxBytes)
 	if err != nil {
 		return err
 	}
@@ -61,7 +61,11 @@ func BodyTooLarge(err error) bool {
 	return errors.As(err, &tooLarge)
 }
 
-func limitBody(w http.ResponseWriter, r *http.Request, maxBytes int64) (io.Reader, error) {
+// LimitBody returns the body of r bounded as ReadBody bounds it, for a caller
+// that decodes the body itself: an *http.MaxBytesError before anything is read
+// when the request declares a body longer than maxBytes, and otherwise a
+// reader that returns one as soon as the body passes maxBytes.
+func LimitBody(w http.ResponseWriter, r *http.Request, maxBytes int64) (io.Reader, error) {
 	if r.ContentLength > maxBytes {
 		return nil, &http.MaxBytesError{Limit: maxBytes}
 	}

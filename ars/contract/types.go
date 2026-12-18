@@ -26,6 +26,13 @@ const ArtifactAlreadyRegisteredError = "artifact already registered with differe
 // blob in memory, so a larger limit needs them to stream blobs first.
 const MaxBlobBytes int64 = 32 << 20
 
+// MaxJSONBlobBytes is the largest JSON blob AGS uploads: 256 KiB for each of
+// the evidence, manifest, discovery record and descriptor it builds for an
+// artifact. ES reads an artifact's evidence and discovery record up to this
+// size, so AGS publishes no artifact whose records ES cannot read. ARS stores
+// a JSON blob up to MaxBlobBytes like any other.
+const MaxJSONBlobBytes int64 = 256 << 10
+
 const (
 	ArtifactDiscoverySchemaVersion  = "v1"
 	ArtifactDescriptorSchemaVersion = "v1"
