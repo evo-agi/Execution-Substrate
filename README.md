@@ -93,7 +93,7 @@ ES is a working, bounded platform. It is not a finished product.
 | ARS (Artifact Registry Service) | Artifact storage. Keeps published packages and their evidence, checks their integrity, and lets ES find them. |
 | AGS (Artifact Governance Service) | Publication. Accepts a package, records signed evidence of exactly what it is, and writes both to ARS. |
 | EGS (Execution Governance Service) | Runtime trust. Publishes the signed statement of which signers and artifacts ES may trust. |
-| CGS (credential governance) | A separate, authorize-only policy service. It is not on the path ES uses to run work today. |
+| CGS (Credential Governance Service) | A separate, authorize-only policy service. It is not on the path ES uses to run work today. Its removal was decided on 2026-11-27 and has not been done yet. |
 | ES (Execution Substrate) | Admission and execution. Checks a request, submits the run to Nomad, and reports status, logs, results and cancellation. |
 | Nomad | Schedules runs. Once a run is submitted, Nomad is the source of truth for its lifecycle. |
 | Docker | Runs the workload's container under Nomad. |
