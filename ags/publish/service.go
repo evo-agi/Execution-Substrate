@@ -270,7 +270,7 @@ func registryUnavailable(ctx context.Context, err error) *Error {
 		event.AnswerBytes = &refused.bodyBytes
 		event.AnswerTruncated = refused.truncated
 		var answer arscontract.ArtifactErrorResponse
-		if json.Unmarshal([]byte(refused.body), &answer) == nil {
+		if !refused.truncated && json.Unmarshal([]byte(refused.body), &answer) == nil {
 			event.RegistryError = cutLogField(answer.Error)
 			if isLabeledSHA256Digest(answer.Digest) {
 				event.RegistryDigest = answer.Digest
@@ -483,9 +483,19 @@ func (c *dependencyClient) checkReady(ctx context.Context) bool {
 	if response.StatusCode != http.StatusOK {
 		return false
 	}
+	// One byte past the bound tells a longer answer, which is not healthy
+	// whatever it starts with; so is anything after the one JSON document.
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxRegistryAnswerBytes+1))
+	if err != nil || len(body) > maxRegistryAnswerBytes {
+		return false
+	}
 	var payload dependencyHealthResponse
-	decoder := json.NewDecoder(io.LimitReader(response.Body, maxRegistryAnswerBytes))
+	decoder := json.NewDecoder(bytes.NewReader(body))
 	if err := decoder.Decode(&payload); err != nil {
+		return false
+	}
+	var trailing json.RawMessage
+	if err := decoder.Decode(&trailing); err != io.EOF {
 		return false
 	}
 	return payload.Status == "healthy" && payload.Ready
@@ -585,9 +595,9 @@ func (e *registryRequestError) Unwrap() error {
 // alreadyRegistered reports whether the registry answered that its index
 // already holds artifactDigest with other digests: status 409 and a body
 // whose error is arscontract.ArtifactAlreadyRegisteredError and whose
-// artifact digest is artifactDigest.
+// artifact digest is artifactDigest. AGS reads no field of a body it cut.
 func (e *registryStatusError) alreadyRegistered(artifactDigest string) bool {
-	if e.status != http.StatusConflict {
+	if e.status != http.StatusConflict || e.truncated {
 		return false
 	}
 	var answer arscontract.ArtifactErrorResponse

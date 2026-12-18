@@ -2,6 +2,7 @@ package index
 
 import (
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -24,6 +25,8 @@ type indexSyncCall struct {
 type indexWriteCall struct {
 	indexSyncCall
 	data string
+	// registration is the artifact digest the write says its index adds.
+	registration string
 }
 
 func writeEmptyIndex(t *testing.T) string {
@@ -42,12 +45,12 @@ func replaceIndexWrite(t *testing.T, fail bool) *[]indexWriteCall {
 	var calls []indexWriteCall
 	previous := writeIndexFile
 	t.Cleanup(func() { writeIndexFile = previous })
-	writeIndexFile = func(path string, data []byte, prefix, root string) error {
-		calls = append(calls, indexWriteCall{indexSyncCall: indexSyncCall{path: path, prefix: prefix, root: root}, data: string(data)})
+	writeIndexFile = func(path string, data []byte, prefix, root, registration string) error {
+		calls = append(calls, indexWriteCall{indexSyncCall: indexSyncCall{path: path, prefix: prefix, root: root}, data: string(data), registration: registration})
 		if fail {
 			return errors.New("synthetic write failure")
 		}
-		return previous(path, data, prefix, root)
+		return previous(path, data, prefix, root, registration)
 	}
 	return &calls
 }
@@ -131,8 +134,8 @@ func TestRegisterWritesTheIndexDurably(t *testing.T) {
 		t.Fatalf("Register = %v, %v", created, err)
 	}
 	want := indexSyncCall{path: path, prefix: ".artifact-index-", root: filepath.Dir(path)}
-	if len(*calls) != 1 || (*calls)[0].indexSyncCall != want {
-		t.Fatalf("writes = %+v, want %+v", *calls, want)
+	if len(*calls) != 1 || (*calls)[0].indexSyncCall != want || (*calls)[0].registration != testArtifactDigest {
+		t.Fatalf("writes = %+v, want %+v adding the registration of %s", *calls, want, testArtifactDigest)
 	}
 	reloaded, err := Load(path)
 	if err != nil {
@@ -205,5 +208,84 @@ func TestTheIndexWritesNothingOnceWritesStopped(t *testing.T) {
 	}
 	if len(*calls) != 0 {
 		t.Fatalf("writes = %+v with writes stopped, want none", *calls)
+	}
+}
+
+// withholdRegistrations makes the index see digests as the registrations that
+// the records of the failed sync name, for the rest of the test.
+func withholdRegistrations(t *testing.T, digests ...string) {
+	t.Helper()
+	previous := withheldRegistrations
+	t.Cleanup(func() { withheldRegistrations = previous })
+	withheldRegistrations = func() []string { return digests }
+}
+
+// An ARS process whose sync failed while it wrote the index for a
+// registration answered that registration with a failure, but the index it
+// renamed into place may hold it. An ARS started with its writes stopped
+// cannot write the index again, so it serves the index without the
+// registrations the records name, and keeps every other one; it logs each
+// one it withholds. The index reads ars/store's own list.
+func TestAStoppedIndexDoesNotServeARegistrationAnsweredWithAFailure(t *testing.T) {
+	if reflect.ValueOf(withheldRegistrations).Pointer() != reflect.ValueOf(store.WithheldRegistrations).Pointer() {
+		t.Fatal("the index does not read store.WithheldRegistrations")
+	}
+	path := writeEmptyIndex(t)
+	first, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, digest := range []string{testArtifactDigest, testOtherDigest} {
+		if _, err := first.Register(Entry{ArtifactDigest: digest, DiscoveryDigest: testDiscoveryDigest}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stored, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var logged strings.Builder
+	previousWriter, previousFlags := log.Writer(), log.Flags()
+	log.SetOutput(&logged)
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		log.SetOutput(previousWriter)
+		log.SetFlags(previousFlags)
+	})
+	stopWrites(t)
+	notHeld := "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+	withholdRegistrations(t, testArtifactDigest, notHeld)
+	calls := replaceIndexWrite(t, false)
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load with writes stopped = %v", err)
+	}
+	if _, found, err := loaded.Lookup(testArtifactDigest); err != nil || found {
+		t.Fatalf("Lookup of the withheld registration = %v, %v, want none", found, err)
+	}
+	if _, found, err := loaded.Lookup(testOtherDigest); err != nil || !found {
+		t.Fatalf("Lookup of another registration = %v, %v, want it served", found, err)
+	}
+	if loaded.Count() != 1 {
+		t.Fatalf("Count = %d, want 1", loaded.Count())
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("writes = %+v with writes stopped, want none", *calls)
+	}
+	if now, err := os.ReadFile(path); err != nil || string(now) != string(stored) {
+		t.Fatalf("index after Load = %q, %v, want it untouched", now, err)
+	}
+	want := "ARS does not serve the registration of " + testArtifactDigest + ", which it answered with a failure when a sync failed; publish it again once the host rebooted\n"
+	if logged.String() != want {
+		t.Fatalf("log = %q, want only %q", logged.String(), want)
+	}
+
+	// With writes not stopped the list is empty in ars/store; the index
+	// writes what it read again and serves every entry it holds.
+	syncFailure = store.SyncFailure
+	withholdRegistrations(t)
+	if again, err := Load(path); err != nil || again.Count() != 2 {
+		t.Fatalf("Load with writes not stopped = %v, %v, want both entries", again, err)
 	}
 }

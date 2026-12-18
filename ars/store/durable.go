@@ -56,12 +56,23 @@ var syncFile = (*os.File).Sync
 // run at once. runtimeRecord and markerDirs, also under syncLock, are where a
 // failed sync is recorded: the runtime record, opened at startup, and the
 // storage directories that get a marker file.
+//
+// pendingRegistration, also under syncLock, is the artifact digest whose
+// registration an index write is putting on the disk (WriteIndexAtomically),
+// from before that write syncs its new index until its last directory sync
+// has succeeded. A sync that fails in between, in that write or in any other,
+// records the digest with the failure: the index on disk may then hold the
+// registration although ARS answers it with a failure. withheldRegistrations
+// are the digests that the records which stopped this process's writes at
+// startup name (WithheldRegistrations).
 var (
-	syncLock          sync.Mutex
-	firstSyncFailure  atomic.Pointer[failedSync]
-	runtimeRecord     *os.File
-	runtimeRecordPath string
-	markerDirs        []string
+	syncLock              sync.Mutex
+	firstSyncFailure      atomic.Pointer[failedSync]
+	runtimeRecord         *os.File
+	runtimeRecordPath     string
+	markerDirs            []string
+	pendingRegistration   string
+	withheldRegistrations []string
 )
 
 type failedSync struct {
@@ -101,10 +112,25 @@ func SyncFailure() error {
 	return nil
 }
 
+// WithheldRegistrations returns the artifact digests that the records which
+// keep this process's writes stopped name: an earlier ARS process in this
+// boot was putting their registration on the disk when its sync failed, and
+// answered it with a failure, but the index it renamed into place may hold
+// it. An ARS whose writes are stopped cannot write that index again, so it
+// serves the index without them. Empty while writes are not stopped.
+func WithheldRegistrations() []string {
+	syncLock.Lock()
+	defer syncLock.Unlock()
+	return append([]string(nil), withheldRegistrations...)
+}
+
 // syncOne syncs one open file or directory under syncLock, or refuses to once
 // a sync has failed. The first failure is recorded and logged once, with the
-// one thing the operator has to do (stopWrites).
-func syncOne(file *os.File) error {
+// one thing the operator has to do (stopWrites). confirmsRegistration marks
+// the last sync of an index write: once it succeeds the registration is on
+// the disk, so it clears pendingRegistration in the same hold of the lock,
+// before any later failure could record it.
+func syncOne(file *os.File, confirmsRegistration bool) error {
 	syncLock.Lock()
 	defer syncLock.Unlock()
 	if err := SyncFailure(); err != nil {
@@ -114,7 +140,17 @@ func syncOne(file *os.File) error {
 		stopWrites(err)
 		return err
 	}
+	if confirmsRegistration {
+		pendingRegistration = ""
+	}
 	return nil
+}
+
+// setPendingRegistration sets pendingRegistration under syncLock.
+func setPendingRegistration(artifactDigest string) {
+	syncLock.Lock()
+	defer syncLock.Unlock()
+	pendingRegistration = artifactDigest
 }
 
 // runtimeRecordName is the file in the runtime directory (storage.runtime_dir)
@@ -160,9 +196,13 @@ func currentBootID() string {
 	return id
 }
 
+// syncFailureMarker is what each record of a failed sync holds: the boot,
+// the error and, when an index write was under way, the artifact digest
+// whose registration it was putting on the disk.
 type syncFailureMarker struct {
-	BootID string `json:"boot_id"`
-	Error  string `json:"error"`
+	BootID             string `json:"boot_id"`
+	Error              string `json:"error"`
+	FailedRegistration string `json:"failed_registration,omitempty"`
 }
 
 // stopWrites records the first failed sync, with syncLock held: every later
@@ -174,7 +214,7 @@ type syncFailureMarker struct {
 // keeps its writes stopped whatever was recorded.
 func stopWrites(err error) {
 	bootID := currentBootID()
-	marker := syncFailureMarker{BootID: bootID, Error: err.Error()}
+	marker := syncFailureMarker{BootID: bootID, Error: err.Error(), FailedRegistration: pendingRegistration}
 	failed := &failedSync{err: err}
 	var unrecorded []string
 	recorded := func(path string, writeErr error) {
@@ -206,15 +246,16 @@ func stopWrites(err error) {
 
 // runtimeRecordPage returns the runtime record that holds marker: its JSON
 // padded with spaces to runtimeRecordSize. Where the whole would not fit, the
-// error is cut to its longest start, at a character boundary, that does. A
-// record of spaces only holds no failure; any marker, even one whose error
-// was cut to nothing, holds one.
+// error is cut to its longest start, at a character boundary, that does; the
+// boot ID and the failed registration are kept whole. A record of spaces
+// only holds no failure; any marker, even one whose error was cut to
+// nothing, holds one.
 func runtimeRecordPage(marker syncFailureMarker) []byte {
 	encode := func(errorLength int) []byte {
 		for errorLength > 0 && errorLength < len(marker.Error) && !utf8.RuneStart(marker.Error[errorLength]) {
 			errorLength--
 		}
-		payload, _ := json.Marshal(syncFailureMarker{BootID: marker.BootID, Error: marker.Error[:errorLength]})
+		payload, _ := json.Marshal(syncFailureMarker{BootID: marker.BootID, Error: marker.Error[:errorLength], FailedRegistration: marker.FailedRegistration})
 		return payload
 	}
 	payload := encode(len(marker.Error))
@@ -313,6 +354,9 @@ func decodeMarker(path string, data []byte) syncFailureMarker {
 // write, so ARS clears it and writes again. A record without a readable boot
 // ID, or a host without one, keeps writes stopped until the operator removes
 // the record after a reboot. The stop is in place before any error returns.
+// The failed registrations that the stopping records name are withheld from
+// reads (WithheldRegistrations); after a reboot ARS serves what the disk
+// holds, since what a failed sync did not write is unknown.
 func OpenSyncFailureRecords(runtimeDir string, storageDirs ...string) error {
 	syncLock.Lock()
 	defer syncLock.Unlock()
@@ -322,6 +366,7 @@ func OpenSyncFailureRecords(runtimeDir string, storageDirs ...string) error {
 		runtimeRecord, runtimeRecordPath = nil, ""
 	}
 	markerDirs = nil
+	withheldRegistrations = nil
 	seen := map[string]bool{}
 	for _, dir := range storageDirs {
 		dir = filepath.Clean(dir)
@@ -340,11 +385,15 @@ func OpenSyncFailureRecords(runtimeDir string, storageDirs ...string) error {
 		switch {
 		case bootID != "" && bootIDPattern.MatchString(marker.BootID) && marker.BootID != bootID:
 			stale = append(stale, path)
+			return
 		case bootID != "" && marker.BootID == bootID:
 			stoppedBy = appendOnce(stoppedBy, marker.Error)
 		default:
 			stoppedBy = appendOnce(stoppedBy, marker.Error)
 			remove = append(remove, path)
+		}
+		if marker.FailedRegistration != "" {
+			withheldRegistrations = appendOnce(withheldRegistrations, marker.FailedRegistration)
 		}
 	}
 
@@ -442,12 +491,34 @@ func OpenSyncFailureRecords(runtimeDir string, storageDirs ...string) error {
 // process succeeds. Once a sync of this process has failed it refuses to
 // write at all.
 func WriteFileAtomically(path string, data []byte, tempPrefix string, syncRoot string) error {
+	return writeFileAtomically(path, data, tempPrefix, syncRoot, "")
+}
+
+// WriteIndexAtomically is WriteFileAtomically for the artifact index, whose
+// new content adds the registration of artifactDigest ("" for none). From
+// before the new index is synced until its last directory sync succeeds, a
+// failed sync records artifactDigest with the failure (pendingRegistration),
+// because once the new index is renamed into place, a failure leaves on the
+// disk a registration that ARS answers with a failure. Only one index write
+// runs at a time: the index holds its lock across this call.
+func WriteIndexAtomically(path string, data []byte, tempPrefix string, syncRoot string, artifactDigest string) error {
+	return writeFileAtomically(path, data, tempPrefix, syncRoot, artifactDigest)
+}
+
+func writeFileAtomically(path string, data []byte, tempPrefix string, syncRoot string, registration string) error {
 	if err := SyncFailure(); err != nil {
 		return err
 	}
 	dir := filepath.Dir(path)
 	if err := checkSyncRoot(dir, syncRoot); err != nil {
 		return err
+	}
+	if registration != "" {
+		// A write that ends before the rename leaves no registration on the
+		// disk, and one that ends after it has had its last sync clear this
+		// or a failed sync record it, so clearing it again is safe.
+		setPendingRegistration(registration)
+		defer setPendingRegistration("")
 	}
 
 	tempFile, err := os.CreateTemp(dir, tempPrefix+"*")
@@ -469,7 +540,7 @@ func WriteFileAtomically(path string, data []byte, tempPrefix string, syncRoot s
 	if err := tempFile.Chmod(0o600); err != nil {
 		return fmt.Errorf("chmod temporary file: %w", err)
 	}
-	if err := syncOne(tempFile); err != nil {
+	if err := syncOne(tempFile, false); err != nil {
 		return fmt.Errorf("sync temporary file: %w", err)
 	}
 	if err := tempFile.Close(); err != nil {
@@ -480,18 +551,19 @@ func WriteFileAtomically(path string, data []byte, tempPrefix string, syncRoot s
 	}
 	committed = true
 
-	return syncDirectoriesUpTo(dir, syncRoot)
+	return syncDirectoriesUpTo(dir, syncRoot, registration != "")
 }
 
 // syncDirectoriesUpTo syncs dir and then each parent of dir up to and
 // including root, so that every directory entry on the way from root to dir
 // is on stable storage. A directory is opened for reading to be synced, so
-// ARS needs read permission on each of them.
-func syncDirectoriesUpTo(dir string, root string) error {
+// ARS needs read permission on each of them. confirmsRegistration marks the
+// sync of root as the last sync of an index write (syncOne).
+func syncDirectoriesUpTo(dir string, root string, confirmsRegistration bool) error {
 	dir = filepath.Clean(dir)
 	root = filepath.Clean(root)
 	for {
-		if err := syncDirectory(dir); err != nil {
+		if err := syncDirectory(dir, confirmsRegistration && dir == root); err != nil {
 			return err
 		}
 		if dir == root {
@@ -505,12 +577,12 @@ func syncDirectoriesUpTo(dir string, root string) error {
 	}
 }
 
-func syncDirectory(dir string) error {
+func syncDirectory(dir string, confirmsRegistration bool) error {
 	directory, err := os.Open(dir)
 	if err != nil {
 		return fmt.Errorf("open directory %s to sync it: %w", dir, err)
 	}
-	syncErr := syncOne(directory)
+	syncErr := syncOne(directory, confirmsRegistration)
 	closeErr := directory.Close()
 	if syncErr != nil {
 		return fmt.Errorf("sync directory %s: %w", dir, syncErr)
