@@ -1260,9 +1260,9 @@ Its signed `trust_model` shape:
   every mount again under that answer: a revocation that EGS serves while a
   Submit is under way refuses it with the code the first read would have
   given, and an answer ES refuses there refuses it with 503
-  `trust_model_unavailable`; either way ES sends Nomad nothing. `GET /health`
-  asks the same way and reports the trust model loaded only when an admission
-  would have accepted the answer.
+  `trust_model_unavailable`; either way ES registers no job with Nomad.
+  `GET /health` asks the same way and reports the trust model loaded only
+  when an admission would have accepted the answer.
 - ES keeps in memory the sequence and the lists of the newest trust model it
   has accepted. An answer under a higher sequence becomes the newest. An
   answer under that sequence must carry the same lists. An answer under a
@@ -1285,7 +1285,7 @@ Its signed `trust_model` shape:
   while EGS hangs. A Submit's second read comes after its calls to ARS and
   Nomad and its staging, so when those and the wait together pass the write
   timeout, the caller gets no answer while EGS hangs; ES has then sent Nomad
-  nothing. The keyed handoff's own trust reads, the confirmation of a
+  no job. The keyed handoff's own trust reads, the confirmation of a
   delivery and the read that creates its admission view, wait for the EGS
   timeout only; that path has no caller yet.
 - Limits of this rule: the newest sequence lives only in memory, so a
