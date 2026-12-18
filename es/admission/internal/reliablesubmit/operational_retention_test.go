@@ -1285,6 +1285,9 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 			columns []string
 			from    int
 			shift   int64
+			// flip: each value is the claim's own with its last byte
+			// changed (check 03 of PR #149).
+			flip bool
 			// verifiesAfter: the rewritten claim's evidence still verifies,
 			// so the next expiry expires it.
 			verifiesAfter bool
@@ -1300,6 +1303,16 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 			// The accepted claim's assignment moves one nanosecond earlier:
 			// no evidence, effect, operation or phase changes.
 			{name: "AssignmentTimeChanged", columns: []string{"assigned_at_unix_ns"}, from: -1, shift: -1, verifiesAfter: true},
+			// Check 03 of PR #149: one row for each other part of the row
+			// the turn compares, so that a turn that compares all of the
+			// row but that part fails.
+			{name: "RowIDChanged", columns: []string{"claim_rowid"}, from: -1, shift: 1000},
+			{name: "PlanBindingChanged", columns: []string{"plan_binding"}, from: -1, flip: true},
+			{name: "ReceiptChanged", columns: []string{"receipt_ref"}, from: -1, flip: true},
+			{name: "OperationDigestChanged", columns: []string{"latest_operation_input_digest"}, from: -1, flip: true, verifiesAfter: true},
+			{name: "CustodyDigestChanged", columns: []string{"envelope_sha256"}, from: -1, flip: true},
+			{name: "EffectIntentTimeChanged", columns: []string{"effect_intent_at_unix_ns"}, from: -1, shift: -1, verifiesAfter: true},
+			{name: "CreationTimeChanged", columns: []string{"created_at_unix_ns"}, from: -1, shift: -1},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				f, bases := setup(t, 0, 1)
@@ -1315,7 +1328,11 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 				}
 				values := make([]any, len(tc.columns))
 				for i, column := range tc.columns {
-					if tc.from < 0 {
+					if tc.flip {
+						v := bytes.Clone(target[column].([]byte))
+						v[len(v)-1] ^= 0x01
+						values[i] = v
+					} else if tc.from < 0 {
 						values[i] = target[column].(int64) + tc.shift
 					} else {
 						values[i] = f.row(bases[tc.from])[column]
@@ -1354,7 +1371,7 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 				case tc.verifiesAfter && (count != 1 || check.Disposition() != OperationalApplied || skips.Total() != 0 || state != int64(3)):
 					t.Fatalf("the next expiry: count=%d disposition=%d skipped=%d state=%v", count, check.Disposition(), skips.Total(), state)
 				case !tc.verifiesAfter && (count != 0 || check.Disposition() != OperationalNoChange || len(skips.Claims()) != 1 ||
-					skips.Claims()[0].Rowid() != target["claim_rowid"].(int64) || state != int64(1)):
+					skips.Claims()[0].Rowid() != after["claim_rowid"].(int64) || state != int64(1)):
 					t.Fatalf("the next expiry: count=%d disposition=%d skipped=%d state=%v", count, check.Disposition(), len(skips.Claims()), state)
 				}
 			})

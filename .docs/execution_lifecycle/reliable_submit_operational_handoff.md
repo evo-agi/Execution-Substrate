@@ -254,6 +254,9 @@ other rows of the batch still expire, so such a row never holds expiry back. A
 row written under a binding or envelope key that the expiry was not given, or
 that is revoked, is counted without being checked and does not expire, whether
 it holds such evidence or not: expiry computes X under the row's binding key.
+A key revoked after expiry checked a row does not stop that expiry: the row
+expires and then answers an integrity failure, as every row under a revoked
+key does.
 If the expiry cannot read the key registry, it refuses and expires nothing.
 Expiry reports every claim it skipped and how many it could not
 check, and ES logs one line for each skipped claim and one line with the count.
