@@ -13,7 +13,6 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -22,7 +21,6 @@ import (
 
 	"execution-substrate/ags/publish"
 	arscontract "execution-substrate/ars/contract"
-	arsstore "execution-substrate/ars/store"
 )
 
 // publishRequestAround is a publish request whose payload is payloadB64 and
@@ -152,16 +150,8 @@ func TestESPreparesTheLongestEvidenceAGSPublishes(t *testing.T) {
 		if err := json.Unmarshal([]byte(answer), &published); err != nil {
 			t.Fatalf("decode publish answer %q: %v", answer, err)
 		}
-		path, err := arsstore.ResolvePath(stack.rootDir, published.EvidenceDigest)
-		if err != nil {
-			t.Fatal(err)
-		}
-		info, err := os.Stat(path)
-		if err != nil {
-			t.Fatal(err)
-		}
 		stack.publishResponse = published
-		return info.Size()
+		return blobSize(t, stack.rootDir, published.EvidenceDigest)
 	}
 
 	status, answer := publishWithName("a", "N")
@@ -194,18 +184,46 @@ func TestESPreparesTheLongestEvidenceAGSPublishes(t *testing.T) {
 // countBlobs counts the blobs in ARS's storage root.
 func countBlobs(t *testing.T, rootDir string) int {
 	t.Helper()
-	count := 0
+	return len(storedBlobs(t, rootDir))
+}
+
+// blobSize is the length of the one blob named digest in ARS's storage
+// root.
+func blobSize(t *testing.T, rootDir string, digest string) int64 {
+	t.Helper()
+	size, ok := storedBlobs(t, rootDir)[digest]
+	if !ok {
+		t.Fatalf("ARS stores no blob %s", digest)
+	}
+	return size
+}
+
+// storedBlobs are the blobs in ARS's storage root, each named by its digest,
+// with their lengths. It reads the files as they lie on disk rather than
+// through ARS's store package, which only ARS and the tests the layout rules
+// name may import.
+func storedBlobs(t *testing.T, rootDir string) map[string]int64 {
+	t.Helper()
+	blobs := make(map[string]int64)
 	err := filepath.WalkDir(filepath.Join(rootDir, "sha256"), func(_ string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if !entry.IsDir() && strings.HasPrefix(entry.Name(), "sha256:") {
-			count++
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), "sha256:") {
+			return nil
 		}
+		if _, seen := blobs[entry.Name()]; seen {
+			return fmt.Errorf("ARS stores blob %s twice", entry.Name())
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		blobs[entry.Name()] = info.Size()
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return count
+	return blobs
 }

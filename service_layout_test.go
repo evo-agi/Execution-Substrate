@@ -75,7 +75,7 @@ type layoutImport struct {
 var layoutCrossServiceExceptions = map[layoutImport]string{
 	{"ags/app/app_integration_test.go", "ars/index"}:                   "reads ARS's on-disk index of an in-process ARS",
 	{"ags/app/app_integration_test.go", "ars/store"}:                   "reads ARS's on-disk blob store of an in-process ARS",
-	{"ags/app/app_integration_test.go", "es/admission"}:                "builds ES prepare requests, whose types live in es/admission",
+	{"ags/app/app_integration_test.go", "es/admission"}:                "builds ES prepare requests, whose types live in es/admission, and names ES's run request limit for the wire limit test",
 	{"es/app/app_integration_test.go", "ars/index"}:                    "writes ARS's on-disk index for an in-process ARS",
 	{"es/app/app_integration_test.go", "ars/store"}:                    "writes ARS's on-disk blob store for an in-process ARS",
 	{"es/app/submit_integration_test.go", "ars/index"}:                 "reads ARS's on-disk index of an in-process ARS",

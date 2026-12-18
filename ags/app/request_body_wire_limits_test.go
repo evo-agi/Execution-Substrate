@@ -19,7 +19,6 @@ import (
 
 	"execution-substrate/ags/publish"
 	arscontract "execution-substrate/ars/contract"
-	"execution-substrate/es/admission"
 )
 
 type wireAnswer struct {
@@ -158,9 +157,9 @@ func TestNoWayOnTheWireTakesABodyPastItsLimit(t *testing.T) {
 			valid: padJSON(mustMarshalJSON(t, arscontract.RegisterArtifactRequest{DiscoveryDigest: stack.publishResponse.DiscoveryDigest, DescriptorDigest: stack.publishResponse.DescriptorDigest}))},
 		{name: "AGS POST publish", addr: stack.ags.Addr(), tls: agsTLS, method: "POST", path: func([]byte) string { return "/v1/artifacts:publish" }, limit: publish.MaxRequestBytes,
 			valid: padJSON(mustMarshalJSON(t, buildPublishRequestBody(t, stack)))},
-		{name: "ES POST prepare", addr: stack.es.Addr(), tls: esTLS, method: "POST", path: func([]byte) string { return "/v1/executions:prepare" }, limit: admission.MaxRunRequestBytes,
+		{name: "ES POST prepare", addr: stack.es.Addr(), tls: esTLS, method: "POST", path: func([]byte) string { return "/v1/executions:prepare" }, limit: esMaxRunRequestBytes,
 			valid: padJSON(buildPrepareRequestBody(t, stack))},
-		{name: "ES POST submit", addr: stack.es.Addr(), tls: esTLS, method: "POST", path: func([]byte) string { return "/v1/executions:submit" }, limit: admission.MaxRunRequestBytes,
+		{name: "ES POST submit", addr: stack.es.Addr(), tls: esTLS, method: "POST", path: func([]byte) string { return "/v1/executions:submit" }, limit: esMaxRunRequestBytes,
 			valid: padJSON(buildPrepareRequestBody(t, stack))},
 	}
 

@@ -40,6 +40,12 @@ func TestDecodeRequestDecodesWhatDecodingItWholeDecodes(t *testing.T) {
 		validRequest("ZWNobyBvawo="),
 		validRequest(""),
 		" \n\t" + validRequest("ZWNobyBvawo=") + " \n\t",
+		// So much white space after the document that the decoder, as it
+		// checks that nothing follows, slides it over the start of its
+		// buffer, where the parts lie: each part must keep its own copy
+		// (check 01 of #145, C01-N1).
+		validRequest("") + strings.Repeat(" ", 64),
+		validRequest("ZWNobyBvawo=") + strings.Repeat(" \n", 2048),
 		`{"ARTIFACT_PAYLOAD_B64":"ZWNobyBvawo=","Artifact":` + validArtifact + `,"PUBLICATION":` + validPublication + `,"Admission":` + validAdmission + `}`,
 		`{"artifact":` + validArtifact + `}`,
 		`{"artifact_payload_b64":null,"artifact":null,"publication":null,"admission":null}`,

@@ -1586,3 +1586,8 @@ func TestPrepareRefusesARunRequestLongerThanMaxRunRequestBytes(t *testing.T) {
 
 	assertPrepareSuccess(t, stack)
 }
+
+// esMaxRunRequestBytes is the longest run request body ES reads. The wire
+// limit test sends ES bodies of exactly it and one byte longer; it is named
+// here because only this file may import es/admission.
+const esMaxRunRequestBytes = admission.MaxRunRequestBytes
