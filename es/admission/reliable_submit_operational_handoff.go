@@ -137,8 +137,11 @@ func newOperationalDomain(c *reliablesubmit.OperationalCustody, p *operationalPr
 	if c == nil || p == nil || caller.String() == "" || !keys.key.validated {
 		return nil, errPrivateReplayUnavailable
 	}
+	// A caller that callerauth would not accept, such as one of another
+	// trust domain or a workload identity, has no grant caller: its domain
+	// could deliver nothing and expire nothing, so it is refused here.
 	callerFact, err := newSyntheticCallerFact(caller.String())
-	if err != nil {
+	if err != nil || callerFact.grant.Principal() == "" {
 		return nil, errPrivateReplayUnavailable
 	}
 	stage, err := openQualifiedDirectoryExact(p.realm.staging)
