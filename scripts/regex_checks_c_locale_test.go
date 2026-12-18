@@ -152,6 +152,10 @@ func TestBashRegexLocaleScanJudgesItsShapes(t *testing.T) {
 		{"a function reads BASH_REMATCH, its heredoc matches in a subshell", "f() {\n  ssh host bash <<'EOF'\n(LC_ALL=C; [[ $v =~ ^[0-9]+$ ]])\nEOF\n  echo \"${BASH_REMATCH[1]}\"\n}", 1, nil},
 		{"a function closed with a redirection ends what it reads", "f() {\n  (LC_ALL=C; [[ $v =~ ^[0-9]+$ ]])\n} >/dev/null\necho \"${BASH_REMATCH[1]}\"", 1, nil},
 		{"a function opened inside another starts a new scope", "f() {\n  (LC_ALL=C; [[ $v =~ ^[0-9]+$ ]])\ng() {\n  echo \"${BASH_REMATCH[1]}\"\n}\n}", 1, nil},
+		{"a subshell match in one heredoc, a BASH_REMATCH read in the next", "cat <<A\n(LC_ALL=C; [[ $v =~ ^[0-9]+$ ]])\nA\ncat <<B\necho \"${BASH_REMATCH[1]}\"\nB", 1, nil},
+		{"a function that the source does not close", "f() {\n  (LC_ALL=C; [[ $v =~ ^([0-9]+)$ ]])\n  echo \"${BASH_REMATCH[1]}\"", 1, []string{bashRegexSubshellRematch}},
+		{"a heredoc that the source does not close", "cat <<EOF\n(LC_ALL=C; [[ $v =~ ^([0-9]+)$ ]])\necho \"${BASH_REMATCH[1]}\"", 1, []string{bashRegexSubshellRematch}},
+		{"problems in line order across scopes", "(LC_ALL=C; [[ $v =~ ^([0-9]+)$ ]])\necho \"${BASH_REMATCH[1]}\"\n[[ $w =~ ^[0-9]+$ ]]", 2, []string{bashRegexSubshellRematch, bashRegexOutsideCLocale}},
 		// What the scan does not see: a read of BASH_REMATCH inside the same
 		// subshell is refused although it works, and a read in another scope
 		// after a call is not seen.
