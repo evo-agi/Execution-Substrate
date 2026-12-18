@@ -591,7 +591,7 @@ var reliableSubmitReleaseAnswer = []struct {
 		"process would use to admit, and the release of the ES build it runs.",
 		"**Release** is the build information Go records in the ES binary (`runtime/debug.ReadBuildInfo`, in its text form): the Go version, the main package and module, the dependencies and the build settings, which include the git revision.",
 		"It ends with the SHA-256 of the executable the process runs, read from `/proc/self/exe`.",
-		"That hash names the bytes the process started from only if nothing changed the file after the start: Linux refuses to open a running executable for writing through the mount it was started from, but below an overlay mount, such as a container's root file system, a write to the file in the lower directory goes through and is in the hash.",
+		"That hash names the bytes the process started from only if nothing changed the file after the start: Linux refuses to open a running executable for writing, but below an overlay mount, such as a container's root file system, a write to its file in the overlay's lower or upper directory goes through and is in the hash.",
 		"Network and FUSE file systems were not tested.",
 		"The build information is only what Go reports: Go reads `vcs.modified` from `git status`, which does not show ignored, excluded, assume-unchanged or skip-worktree files, and Go does not record `-overlay`, `-toolexec`, or `-ldflags` under `-trimpath`.",
 		"Nor does it show a dependency edited in the module cache, or code that a `-toolexec` build left in the build cache for later builds.",
@@ -612,7 +612,10 @@ var reliableSubmitReleaseAnswer = []struct {
 		"Replacing trust, verifier, policy or the ES release advances the generation in the same epoch and does not invalidate any original:",
 		"Admission content crosses the package boundary as plain data: the normalized trust lists and their sequence, the verifier's algorithm, key ID and public key, each selected built-in policy by its identifier with its configured entries in order, and the release.",
 		"| `CP-RELEASE` | One qualified release per domain is enforced, or the admission digest covers the release. Answered for this path: the admission digest covers the release of the ES build, its build information with a clean git revision and the SHA-256 of its executable, and a build without one cannot commission or advance (§3 \"Admission content, digest, token and view\").",
-		"Open for the startup reference: after an ES upgrade the domain stays closed to the new release until the owner advances it; the commissioning change's operator tool and runbook carry that step. |",
+		"Open for the startup reference: after an ES upgrade the domain stays closed to the new release until the owner advances it; the commissioning change's operator tool and runbook carry that step.",
+		// Check 01 of PR #148 (O3): the gate the first production caller
+		// trips names RT111-1's hardening.
+		"Also open: on an overlay, FUSE or network file system the executable's hash can name bytes the process did not start from, so before the startup reference ES names no release when `/proc/self/exe` is on one, or records the file system in the release (red-team C of PR #111, RT111-1). |",
 		"the release `Service.operationalRelease` (set once by `NewService`, read only for the admission content),",
 	}, []string{
 		"One qualified release per domain therefore remains a premise",
@@ -693,6 +696,7 @@ func TestReliableSubmitReleaseAnswerRejectsUnsafeMutants(t *testing.T) {
 		{"RuntimeSettingClaimed", "a process of the same executable started with another `GODEBUG` setting presents the same digest", "a process of the same executable presents the same digest whatever its environment"},
 		{"PremiseBack", "The digest covers trust, verifier and policy configuration, and the release", "One qualified release per domain therefore remains a premise. The digest covers trust, verifier and policy configuration, and the release"},
 		{"GateRowUnanswered", "Answered for this path: the admission digest covers the release of the ES build", "Open: the admission digest covers configuration only"},
+		{"OverlayHardeningDropped", "Also open: on an overlay, FUSE or network file system", "Answered: on any file system"},
 		{"UpgradeStepDropped", "Open for the startup reference: after an ES upgrade the domain stays closed to the new release until the owner advances it", "After an ES upgrade the new release joins"},
 		{"ReleaseNotInView", "built-in policy entries, and the release; the digest is taken over", "built-in policy entries; the digest is taken over"},
 		{"ReleaseNotAcrossBoundary", "configured entries in order, and the release.", "configured entries in order."},
