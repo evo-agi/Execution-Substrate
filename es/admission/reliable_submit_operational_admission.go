@@ -209,9 +209,13 @@ func lowerHex(s string) bool {
 // runningExecutableSHA256 returns the SHA-256, in lowercase hexadecimal, of
 // the executable this process runs, read through /proc/self/exe. On Linux
 // that is the file the process was started from, even after another file is
-// renamed over its path or the file is removed. Where there is no
-// /proc/self/exe, macOS included, it returns an error, and the build has no
-// release.
+// renamed over its path or the file is removed. Its bytes are the ones the
+// process started from only if nothing changed them since: Linux refuses to
+// open a running executable for writing through the mount it was started
+// from, but below an overlay mount, such as a container's root file system, a
+// write to the file in the lower directory goes through and is in the hash.
+// Where there is no /proc/self/exe, macOS included, it returns an error, and
+// the build has no release.
 func runningExecutableSHA256() (string, error) {
 	return sha256OfFile("/proc/self/exe")
 }

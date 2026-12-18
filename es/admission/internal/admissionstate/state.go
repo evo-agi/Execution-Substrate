@@ -102,8 +102,9 @@ func frame(b, value []byte) []byte {
 // so what is hashed is what is enforced. The trust enters as its sequenced
 // trust bytes, so one set of lists under two sequences is two contents. It
 // covers the release, so two releases with equal configuration present two
-// digests. The release ends with the SHA-256 of the executable, so two builds
-// present one digest only when their executables are byte for byte the same.
+// digests. The release ends with the SHA-256 of the executable as read at
+// start-up, so two processes present one digest only when the executables
+// they read are byte for byte the same.
 func Digest(content Content) ([32]byte, bool) {
 	sequenced, err := egscontract.SequencedTrustBytes(content.Trust, content.Sequence)
 	if err != nil || len(content.Policies) == 0 || content.Release == "" {

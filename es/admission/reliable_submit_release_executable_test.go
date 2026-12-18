@@ -1,7 +1,9 @@
 package admission
 
 import (
+	"archive/zip"
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"debug/buildinfo"
 	"encoding/hex"
@@ -166,12 +168,16 @@ func TestRunningExecutableSHA256ReadsTheStartedFile(t *testing.T) {
 
 // Go's build information does not tell apart builds that differ only in what
 // git status does not show (an ignored, an excluded, an assume-unchanged or a
-// skip-worktree file), in an -overlay, or in -ldflags under -trimpath; and it
-// does not record -toolexec. Each such build of a small program from one
-// clean commit has build information equal to the plain build's, and, but for
-// the -toolexec build, whose tool changes nothing, an executable whose hash
-// differs, so its release differs (Duet's wave-4 report on release identity,
-// Q5; first run with Go 1.26.12 on 2026-12-17).
+// skip-worktree file, or a tree or an edited git worktree inside an ignored
+// folder, which Go stamps with the checkout's revision), in an -overlay, or in
+// -ldflags under -trimpath; it does not record -toolexec, and it does not show
+// a dependency edited in the module cache or code that a -toolexec build left
+// in the build cache. Each such build of a small program from one clean commit
+// has build information equal to the plain build's, and, but for the -toolexec
+// build whose tool changes nothing, an executable whose hash differs, so its
+// release differs (Duet's wave-4 report on release
+// identity, Q5; first run with Go 1.26.12 on 2026-12-17; red-team C added the
+// module cache, build cache, -s -w and ignored-folder rows on 2026-12-18).
 func TestReleaseTellsApartBuildsGoBuildInformationDoesNot(t *testing.T) {
 	gitPath, err := exec.LookPath("git")
 	if err != nil {
@@ -179,40 +185,73 @@ func TestReleaseTellsApartBuildsGoBuildInformationDoesNot(t *testing.T) {
 	}
 	goPath := filepath.Join(runtime.GOROOT(), "bin", "go")
 	root := t.TempDir()
-	src, out := filepath.Join(root, "src"), filepath.Join(root, "out")
-	for _, dir := range []string{src, out, filepath.Join(root, "home")} {
+	src, out, proxy, modcache := filepath.Join(root, "src"), filepath.Join(root, "out"), filepath.Join(root, "proxy"), filepath.Join(root, "modcache")
+	dep := filepath.Join(proxy, "example.com", "dep", "@v")
+	for _, dir := range []string{src, out, dep, filepath.Join(root, "home")} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	env := append(os.Environ(), "GOFLAGS=-buildvcs=true", "GOWORK=off", "GOTOOLCHAIN=local", "GOPROXY=off",
+	// The program has a dependency, served from a file proxy into a module
+	// cache of its own, so a row can edit that dependency in the cache.
+	env := append(os.Environ(), "GOFLAGS=-buildvcs=true", "GOWORK=off", "GOTOOLCHAIN=local", "GOPROXY=file://"+filepath.ToSlash(proxy),
+		"GOSUMDB=off", "GOMODCACHE="+modcache, "CGO_ENABLED=0",
 		"GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1", "HOME="+filepath.Join(root, "home"))
-	run := func(name string, args ...string) {
+	run := func(dir string, extra []string, name string, args ...string) {
 		t.Helper()
 		command := exec.Command(name, args...)
-		command.Dir, command.Env = src, env
+		command.Dir, command.Env = dir, append(append([]string(nil), env...), extra...)
 		if output, err := command.CombinedOutput(); err != nil {
 			t.Fatalf("%s %s: %v\n%s", name, strings.Join(args, " "), err, output)
 		}
 	}
+	// The module cache is read-only; go clean removes it before TempDir does.
+	t.Cleanup(func() { run(root, nil, goPath, "clean", "-modcache") })
 	write := func(path, text string) {
 		t.Helper()
 		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	const mainSource = "package main\n\nvar v = \"a\"\n\nfunc main() { println(v) }\n"
-	write(filepath.Join(src, "go.mod"), "module example.com/release\n\ngo 1.26\n")
+	const depModule = "module example.com/dep\n\ngo 1.26\n"
+	const depSource = "package dep\n\nfunc V() string { return \"dep-a\" }\n"
+	var archive bytes.Buffer
+	zipped := zip.NewWriter(&archive)
+	for name, text := range map[string]string{"go.mod": depModule, "dep.go": depSource} {
+		file, err := zipped.Create("example.com/dep@v1.0.0/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(file, text); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zipped.Close(); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(dep, "v1.0.0.zip"), archive.String())
+	write(filepath.Join(dep, "v1.0.0.mod"), depModule)
+	write(filepath.Join(dep, "v1.0.0.info"), `{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}`)
+	write(filepath.Join(dep, "list"), "v1.0.0\n")
+
+	// main indexes a slice, so turning off bounds checks changes its code.
+	const mainSource = "package main\n\nimport \"example.com/dep\"\n\nvar v = \"a\"\n\nfunc at(s []int, i int) int { return s[i] }\n\nfunc main() { println(v, dep.V(), at(make([]int, 1), len(v)-1)) }\n"
+	write(filepath.Join(src, "go.mod"), "module example.com/release\n\ngo 1.26\n\nrequire example.com/dep v1.0.0\n")
 	write(filepath.Join(src, "main.go"), mainSource)
-	write(filepath.Join(src, ".gitignore"), "ignored.go\n")
-	run(gitPath, "init", "-q", ".")
-	run(gitPath, "add", ".")
-	run(gitPath, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
-		"-c", "maintenance.auto=false", "-c", "gc.auto=0", "commit", "-q", "-m", "base")
-	build := func(name string, flags ...string) (string, string) {
+	write(filepath.Join(src, ".gitignore"), "ignored.go\nignored/\n")
+	run(src, nil, goPath, "mod", "tidy")
+	git := func(dir string, args ...string) {
+		t.Helper()
+		run(dir, nil, gitPath, append([]string{"-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+			"-c", "maintenance.auto=false", "-c", "gc.auto=0"}, args...)...)
+	}
+	git(src, "init", "-q", ".")
+	git(src, "add", ".")
+	git(src, "commit", "-q", "-m", "base")
+	build := func(name, dir string, extra []string, flags ...string) (string, string) {
 		t.Helper()
 		binary := filepath.Join(out, name)
-		run(goPath, append(append([]string{"build", "-trimpath", "-o", binary}, flags...), ".")...)
+		run(dir, extra, goPath, append(append([]string{"build", "-trimpath", "-o", binary}, flags...), ".")...)
 		info, err := buildinfo.ReadFile(binary)
 		if err != nil {
 			t.Fatal(err)
@@ -225,16 +264,27 @@ func TestReleaseTellsApartBuildsGoBuildInformationDoesNot(t *testing.T) {
 		}
 		return info.String(), release
 	}
-	baseInfo, baseRelease := build("base")
+	baseInfo, baseRelease := build("base", src, nil)
 	changeMain := func(text string) func() func() {
 		return func() func() {
 			write(filepath.Join(src, "main.go"), text)
 			return func() { write(filepath.Join(src, "main.go"), mainSource) }
 		}
 	}
+	// A compiler run through this tool compiles package main without bounds
+	// checks (-B); every other tool runs as it is. It runs only on a build
+	// cache of its own: the cache it fills holds the changed code.
+	write(filepath.Join(out, "toolexec-B.sh"), "#!/bin/sh\ntool=$1; shift\ncase \"$tool\" in */compile) case \" $* \" in *\" -p main \"*) exec \"$tool\" -B \"$@\";; esac;; esac\nexec \"$tool\" \"$@\"\n")
+	if err := os.Chmod(filepath.Join(out, "toolexec-B.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ownCache := "GOCACHE=" + filepath.Join(root, "toolexec-cache")
+	cached := filepath.Join(modcache, "example.com", "dep@v1.0.0")
 	for _, variant := range []struct {
 		name    string
 		prepare func() (undo func())
+		dir     string // relative to src
+		env     []string
 		flags   []string
 		same    bool
 	}{
@@ -251,15 +301,16 @@ func TestReleaseTellsApartBuildsGoBuildInformationDoesNot(t *testing.T) {
 		}},
 		{name: "an assume-unchanged change", prepare: func() func() {
 			undo := changeMain(strings.Replace(mainSource, `"a"`, `"d"`, 1))()
-			run(gitPath, "update-index", "--assume-unchanged", "main.go")
-			return func() { run(gitPath, "update-index", "--no-assume-unchanged", "main.go"); undo() }
+			git(src, "update-index", "--assume-unchanged", "main.go")
+			return func() { git(src, "update-index", "--no-assume-unchanged", "main.go"); undo() }
 		}},
 		{name: "a skip-worktree change", prepare: func() func() {
 			undo := changeMain(strings.Replace(mainSource, `"a"`, `"e"`, 1))()
-			run(gitPath, "update-index", "--skip-worktree", "main.go")
-			return func() { run(gitPath, "update-index", "--no-skip-worktree", "main.go"); undo() }
+			git(src, "update-index", "--skip-worktree", "main.go")
+			return func() { git(src, "update-index", "--no-skip-worktree", "main.go"); undo() }
 		}},
 		{name: "-ldflags -X under -trimpath", flags: []string{"-ldflags=-X=main.v=f"}},
+		{name: "-ldflags -s -w", flags: []string{"-ldflags=-s -w"}},
 		{name: "an -overlay", prepare: func() func() {
 			replacement := filepath.Join(out, "overlay-main.go")
 			write(replacement, strings.Replace(mainSource, `"a"`, `"g"`, 1))
@@ -273,12 +324,43 @@ func TestReleaseTellsApartBuildsGoBuildInformationDoesNot(t *testing.T) {
 			}
 			return func() {}
 		}, flags: []string{"-toolexec=" + filepath.Join(out, "toolexec.sh")}, same: true},
+		{name: "a -toolexec that changes the code, on an empty build cache", env: []string{ownCache},
+			flags: []string{"-toolexec=" + filepath.Join(out, "toolexec-B.sh")}},
+		{name: "a plain build on the build cache that -toolexec build filled", env: []string{ownCache}},
+		{name: "a dependency edited in the module cache", prepare: func() func() {
+			file := filepath.Join(cached, "dep.go")
+			if err := os.Chmod(file, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			write(file, strings.Replace(depSource, "dep-a", "dep-h", 1))
+			return func() { write(file, depSource) }
+		}},
+		{name: "a tree inside an ignored folder", prepare: func() func() {
+			tree := filepath.Join(src, "ignored", "tree")
+			if err := os.MkdirAll(tree, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"go.mod", "go.sum"} {
+				text, err := os.ReadFile(filepath.Join(src, name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				write(filepath.Join(tree, name), string(text))
+			}
+			write(filepath.Join(tree, "main.go"), strings.Replace(mainSource, `"a"`, `"i"`, 1))
+			return func() { os.RemoveAll(tree) }
+		}, dir: filepath.Join("ignored", "tree")},
+		{name: "an edited git worktree inside an ignored folder", prepare: func() func() {
+			git(src, "worktree", "add", "-q", "--detach", filepath.Join("ignored", "wt"), "HEAD")
+			write(filepath.Join(src, "ignored", "wt", "main.go"), strings.Replace(mainSource, `"a"`, `"j"`, 1))
+			return func() { git(src, "worktree", "remove", "--force", filepath.Join("ignored", "wt")) }
+		}, dir: filepath.Join("ignored", "wt")},
 	} {
 		undo := func() {}
 		if variant.prepare != nil {
 			undo = variant.prepare()
 		}
-		info, release := build(strings.NewReplacer(" ", "-", "/", "-").Replace(variant.name), variant.flags...)
+		info, release := build(strings.NewReplacer(" ", "-", "/", "-", ",", "", "'", "").Replace(variant.name), filepath.Join(src, variant.dir), variant.env, variant.flags...)
 		undo()
 		if info != baseInfo {
 			t.Errorf("%s: Go's build information tells it apart now:\n%s\nbase:\n%s\nThe release comment and the handoff document say it does not; update them.", variant.name, info, baseInfo)
