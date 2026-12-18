@@ -51,7 +51,7 @@ only one or two of them, instead of fields that share a prefix:
 
 Every ES answer about a run is to carry the run as a `run` object. The keyed
 submit answer is the first to do so; the existing answers keep their shape
-until they are migrated (section 7).
+until they are migrated (section 8).
 
 ## 5. Versions in names
 
@@ -68,7 +68,61 @@ owns its contract, not on this page. The names of the reliable keyed submit
 keys) are in section 18 of
 [submit and recovery](../execution_lifecycle/submit_idempotency_correlation_and_recovery.md).
 
-## 7. Open naming questions
+## 7. Rules set by the programming languages
+
+The rules in this section are not ours: each comes with a programming language
+that ES uses, or with that language's standard tools, and we cannot change it.
+Code that breaks one of them either does not build, or builds and does
+something other than its names suggest. We adopted these rules as rules of this
+repository instead of ignoring them or working around them. Where we add a
+practice of our own on top of one, the text says so.
+
+### Go
+
+The first character of a name decides who can use it. A name declared at the
+top level of a package, or the name of a field or method, is exported when it
+starts with an upper-case letter, and then other packages can use it: the ES
+program in `cmd/es` calls `config.Load` from the `es/config` package. Any other
+name, such as `validateNomadBaseURL` in the same package, can be used only
+inside its own package. Go has no `public` or `private` keyword, so the case of
+the first letter shows at every use of a name whether it is public. Our own
+practice on top of this rule: a name starts with a lower-case letter unless
+another package needs it, which keeps each package's public surface small and
+lets private code change without breaking other code. Some older names start
+with an upper-case letter although only their own package uses them.
+
+Go's standard JSON package reads and writes only exported fields, so a Go field
+that it maps to a JSON field starts with an upper-case letter. The name in the
+JSON comes from the field's `json` tag when it has one, and is the Go field
+name otherwise: a Go field `SubmissionOutcome` with the tag
+`json:"submission_outcome"` appears in JSON as `submission_outcome`. For a
+request or response field, the JSON name is the product-facing name
+(section 1), and the Go field name is an internal Go name.
+
+A folder named `internal` limits who can import the code in it. Code in or
+below a folder named `internal` can be imported only by code in the folder that
+holds `internal`, or below that folder: code under `es/` can use
+`es/internal/ownershipnorm`, and code under `scripts/` cannot.
+
+`go test`, Go's test tool, runs a function as a test only when the function is
+in a file whose name ends in `_test.go` and its name is `Test` followed by
+anything but a lower-case letter, such as
+`TestServiceFolderStepsChangeOwnersOnlyThroughDescriptors`. A function named
+any other way, such as `testFolderSteps`, is never run as a test. So test
+function names start with an upper-case letter, although no other package calls
+them. Files whose names end in `_test.go` are left out of the regular build and
+built only by `go test`.
+
+A file name can limit where the file builds. A Go file whose name, before `.go`
+or `_test.go`, ends in `_` followed by the name of an operating system, a
+processor or both, is built only for that system or processor, even when
+nothing inside the file says so:
+`es/app/nomad_setup_acl_linux_test.go` is built only on Linux, and
+`scripts/remote_alpha_build_volume_ownership_darwin_test.go` only on macOS,
+which Go calls `darwin`. Giving a file such an ending by accident limits where
+it builds, and renaming such a file can widen where it builds.
+
+## 8. Open naming questions
 
 - How ES names the JSON fields that carry a schema name. Today they are spelled
   `schema_version`, `schema` or `version`. Most of their values are full schema
