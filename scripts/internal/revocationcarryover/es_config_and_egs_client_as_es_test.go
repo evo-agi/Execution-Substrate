@@ -1514,6 +1514,11 @@ func TestRefusesWhatESsLoaderRefusesInItsParts(t *testing.T) {
 		}
 	}
 	object := func(doc map[string]any, key string) map[string]any { return doc[key].(map[string]any) }
+	// knownWith makes the provenance key a known key and changes old to new
+	// in the same part.
+	knownWith := func(old, new string) func(string) string {
+		return replace(provenance, strings.Replace(strings.Replace(provenance, f.keyHex, knownAGSKeyHex, 1), old, new, 1))
+	}
 	unchanged := filepath.Join(t.TempDir(), "es.json")
 	writeFile(t, unchanged, []byte(reshaped(func(map[string]any) {})(base)+"\n"))
 	if _, err := esconfig.Load(unchanged); err != nil {
@@ -1592,6 +1597,10 @@ func TestRefusesWhatESsLoaderRefusesInItsParts(t *testing.T) {
 		// Values inside a part.
 		{"a known provenance key", inProvenance(f.keyHex, knownAGSKeyHex), knownKeyOnly, true},
 		{"a known provenance key in upper case", inProvenance(f.keyHex, strings.ToUpper(knownAGSKeyHex)), knownKeyOnly, true},
+		// A backup's known key is accepted only once ES's other checks pass:
+		// Validate checks a known key last (RT122-1).
+		{"a known provenance key with algorithm Ed25519", knownWith(`"ed25519"`, `"Ed25519"`), provenancePartOnly, true},
+		{"a known provenance key with a blank key ID", knownWith(`"key_id":"`+f.keyID+`"`, `"key_id":" "`), provenancePartOnly, true},
 		{"a small-order provenance key", inProvenance(f.keyHex, strings.Repeat("00", 32)), provenancePartOnly, true},
 		{"a 31-byte provenance key", inProvenance(f.keyHex, f.keyHex[:62]), provenancePartOnly, true},
 		{"provenance algorithm Ed25519", inProvenance(`"ed25519"`, `"Ed25519"`), provenancePartOnly, true},

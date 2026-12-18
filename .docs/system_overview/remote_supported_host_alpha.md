@@ -8684,14 +8684,14 @@ Once the rotated host has run its smoke test, delete the backup's copies of
 any later copy of `/etc/execution-substrate` as secret. Keep the rest of the
 folder: the Revoke runbook's step 7 reads its `ars-index.json` and its
 `es.json`, which hold no private key, to carry over the revocations of the
-records this rotation retired. Without those two copies a revocation of
-such a record lapses at the move to claims schema v2. With the copies gone,
-the folder can no longer be rolled back, and `check` and `apply` do not read
-a finished rotation's folder. Roll back only while the box runs
-binaries that accept the old keys: after binaries that refuse them are
-installed, a rollback puts back configs those binaries refuse and ends
-`rolled_back_unhealthy` with the services down, so put the old binaries
-back first.
+records this rotation retired. Without that `ars-index.json` and `es.json`,
+a revocation of such a record lapses at the move to claims schema v2. Once
+`ags.json` and `egs.json` are deleted, the folder can no longer be rolled
+back, and `check` and `apply` do not read a finished rotation's folder. Roll
+back only while the box runs binaries that accept the old keys: after
+binaries that refuse them are installed, a rollback puts back configs those
+binaries refuse and ends `rolled_back_unhealthy` with the services down, so
+put the old binaries back first.
 
 The tests (`scripts/remote_alpha_rotate_signing_keys_test.go`) run `check`,
 `apply` and `rollback` on a host-shaped folder holding the example

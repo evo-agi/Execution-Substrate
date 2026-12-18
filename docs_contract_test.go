@@ -15788,6 +15788,21 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 	owner := compactText(mustRead(t, operationalHandoffOwnerDoc))
 	readme := compactText(mustRead(t, "README.md"))
 	runbook := compactText(mustRead(t, ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md"))
+	// Red-team pass D of PR #122 (RT122-1): the carry-over command reads a
+	// backup's es.json that trusts a known key, so the rotation keeps that
+	// backup's es.json and ARS index.
+	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
+	remote := compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"))
+	assertContainsAll(t, "carry-over reads a backup that trusts a known key", configuration,
+		"One exception, on purpose: in a signing key backup's `es.json` it accepts a known key (`internal/knownkeys`; a key of small order stays refused), because every host trusted the published AGS key until its first key rotation, which moves the records sealed under it into that backup.",
+		"It still checks those records' seals and digests, and marks that registry and its lines `publisher not authenticated`, since anyone could have sealed a record under such a key (red-team D of PR #122, RT122-1).")
+	assertContainsAll(t, "a rotation keeps what the carry-over reads", remote,
+		"Once the rotated host has run its smoke test, delete the backup's copies of `ags.json` and `egs.json`, since they hold the old private keys, and treat any later copy of `/etc/execution-substrate` as secret.",
+		"Keep the rest of the folder: the Revoke runbook's step 7 reads its `ars-index.json` and its `es.json`, which hold no private key, to carry over the revocations of the records this rotation retired.",
+		"Without that `ars-index.json` and `es.json`, a revocation of such a record lapses at the move to claims schema v2.",
+		"Once `ags.json` and `egs.json` are deleted, the folder can no longer be rolled back, and `check` and `apply` do not read a finished rotation's folder.")
+	assertContainsNone(t, "a rotation keeps what the carry-over reads", remote,
+		"delete the rotation's backup folder, since it holds the old private keys")
 	assertContainsAll(t, "ES and EGS boundaries", boundaries,
 		"Separate EGS-owned publication metadata remains outside the signed runtime-trust payload. ES asks EGS for the signed trust model when it starts and again for each admission, so every admission depends on EGS; EGS plays no part in a run after its admission.",
 		"- Trust model reading and verification at startup and for each admission",
@@ -15838,7 +15853,13 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 		// Red-team pass D of PR #122 (RT122-1): a backup that trusts a known key.
 		"- `registry <name>: ..., publisher not authenticated: its es.json trusts a known key, so anyone could have sealed its records`: that backup's `es.json` trusts a known key, such as the AGS key the repository's example configurations published, which a host trusted until its first key rotation.",
 		"ES refuses to start with such a key; the command accepts it only in a backup's `es.json`.",
+		"It still checks each record's seal, and that its digest is the schema v1 digest of its payload digest, artifact type and intent digest, but anyone could have sealed a record under that key, so the publisher a record names is not authenticated, and each `to add` or `carried over` line of that registry says so, such as `to add: <digest> (carries over <old digest>, publisher <SPIFFE ID>, registry <name>, publisher not authenticated)`.",
 		"Add those digests as any other: only someone who can write the backup, which is root's, could have changed a record's publisher there.",
+		"- `scripts/internal/revocationcarryover/published_key_backup_test.go` seals the operator's schema v1 record again with the published AGS key, in a rotation's backup whose `es.json` trusts that key, as a host's first rotation leaves it (red-team pass D of PR #122): the command reads that backup, marks its registry line and its `to add` and `carried over` lines `publisher not authenticated`, and exits 0 once the digest it prints is added; when the host's own `es.json` trusts that key, it exits 2.",
+		"`TestRefusesWhatESsLoaderRefusesInItsParts` checks that the command reads a backup's `es.json` otherwise as ES does: it refuses a key of small order there, and everything else ES refuses.",
+		"with another SHA-256, one changed hex character, an empty value, the placeholder left in, two lines whose first is a true line for another file, or no staged file, it runs nothing and exits 3;",
+		"a stand-in runs `shasum -a 256`, which checks the same lines and also has `--strict`.",
+		"- **2026-12-18:** red-team pass D of PR #122: step 7's command reads a key rotation's backup whose `es.json` trusts a known key, such as the published AGS key that a host's first rotation retires, instead of stopping, and marks that registry's lines `publisher not authenticated` (RT122-1). The root block checks `EXPECTED_SHA256` with `sha256sum --strict` (RT122-4).",
 		"- `to add: <digest> (carries over <old digest>, publisher <SPIFFE ID>, registry <name>)`: add `<digest>` with step 2 (`ACTION=add`, `KIND=artifact`, `VALUE=<digest>`). Add every such digest, restart EGS as in step 3 and then ES with `sudo systemctl restart es.service`, and run the command again.",
 		"- `not served: <digest> is in egs.json, but the list EGS serves does not hold it`: the digest was added after EGS last started. Restart EGS (step 3) and then ES (`sudo systemctl restart es.service`), and run the block again.",
 		"- This procedure edits the lists the current code reads. It is interim: the planned owner-policy work moves revocations out of `egs.json`.",
