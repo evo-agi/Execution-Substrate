@@ -497,7 +497,7 @@ func TestSQLiteV4MigrationPreservesFullState(t *testing.T) {
 					t.Fatal(err)
 				}
 				after := replayLogicalWitness(t, path, starting)
-				if after.version != sqliteClaimStoreSchemaVersion || after.appID != sqliteClaimStoreApplicationID || after.digest != sqliteSchema6SHA256 {
+				if after.version != sqliteClaimStoreSchemaVersion || after.appID != sqliteClaimStoreApplicationID || after.digest != sqliteSchema7SHA256 {
 					t.Fatal("upgrade did not reach exactly the current schema")
 				}
 				if starting > 0 && !reflect.DeepEqual(before.claims, after.claims) {
@@ -562,7 +562,7 @@ func TestSQLiteV4MigrationPreservesFullState(t *testing.T) {
 			t.Fatalf("canceled recovery acquired store: %v", err)
 		}
 		after := replayLogicalWitness(t, path, 3)
-		if after.version != sqliteClaimStoreSchemaVersion || after.digest != sqliteSchema6SHA256 ||
+		if after.version != sqliteClaimStoreSchemaVersion || after.digest != sqliteSchema7SHA256 ||
 			!reflect.DeepEqual(before.claims, after.claims) || !reflect.DeepEqual(before.keys, after.keys) ||
 			!reflect.DeepEqual(before.grants, after.grants) || !reflect.DeepEqual(before.ledger, after.ledger) {
 			t.Fatal("canceled recovery changed the actual migrated state")
@@ -879,7 +879,7 @@ func TestOperationalHandoffSchema4MigrationPreservesCompleteState(t *testing.T) 
 					t.Fatal(err)
 				}
 				after := replayLogicalWitness(t, path, 0)
-				if after.version != sqliteClaimStoreSchemaVersion || after.digest != sqliteSchema6SHA256 || len(after.ledger) != sqliteClaimStoreSchemaVersion ||
+				if after.version != sqliteClaimStoreSchemaVersion || after.digest != sqliteSchema7SHA256 || len(after.ledger) != sqliteClaimStoreSchemaVersion ||
 					!reflect.DeepEqual(before.ledger, after.ledger[:4]) || before.appID != after.appID ||
 					!reflect.DeepEqual(before.claims, after.claims) || !reflect.DeepEqual(before.keys, after.keys) ||
 					!reflect.DeepEqual(before.grants, after.grants) {

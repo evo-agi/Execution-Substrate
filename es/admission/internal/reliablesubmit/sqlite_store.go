@@ -41,6 +41,7 @@ type sqliteClaimStore struct {
 	a1ReadDiscardAttempt    func(*sql.Conn) error                  // A1 test-only first-discard response seam.
 	pooledReadTest          *sqlitePooledReadTestHooks             // Nil outside pooled-reader tests.
 	progressBeforeCASTest   func()                                 // Nil outside progress concurrency tests.
+	expiryKeysReadTest      func() error                           // Test-only expiry key-classification read response seam; nil in production.
 }
 
 type sqliteClaimStoreOptions struct {

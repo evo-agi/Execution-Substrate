@@ -4528,7 +4528,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 
 	sqliteMigrationSource := mustRead(t, "es/admission/internal/reliablesubmit/sqlite_migrations.go")
 	assertContainsAll(t, "current reliable-submit SQLite schema version", sqliteMigrationSource,
-		"sqliteClaimStoreSchemaVersion = 6",
+		"sqliteClaimStoreSchemaVersion = 7",
 	)
 	assertContainsAll(t, "current SQLite schema persists latest operation descriptor", sqliteMigrationSource,
 		"revision INTEGER NOT NULL CHECK (revision > 0)",
@@ -4567,7 +4567,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("glob reliable-submit package files: %v", err)
 	}
-	if got, want := len(reliableSubmitFiles), 40; got != want {
+	if got, want := len(reliableSubmitFiles), 43; got != want {
 		t.Fatalf("reliable-submit package inventory has %d files: %v", got, reliableSubmitFiles)
 	}
 	assertContainsAll(t, "reliable-submit package current file set", strings.Join(reliableSubmitFiles, " "),
@@ -4585,6 +4585,9 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"es/admission/internal/reliablesubmit/operational_handoff_test.go",
 		"es/admission/internal/reliablesubmit/operational_admission.go",
 		"es/admission/internal/reliablesubmit/operational_admission_test.go",
+		"es/admission/internal/reliablesubmit/operational_retention.go",
+		"es/admission/internal/reliablesubmit/operational_retention_test.go",
+		"es/admission/internal/reliablesubmit/sqlite_retention_schema.go",
 		"es/admission/internal/reliablesubmit/sqlite_operational_handoff_schema.go",
 		"es/admission/internal/reliablesubmit/sqlite_store.go",
 		"es/admission/internal/reliablesubmit/durable_record_test.go",
@@ -13108,8 +13111,8 @@ func TestPrivateReplayProgressSynchronizationInventoryDocsContract(t *testing.T)
 			}
 		}
 	}
-	if len(want) != 55 {
-		t.Fatalf("expected 55 exact structural fields, got %d", len(want))
+	if len(want) != 57 {
+		t.Fatalf("expected 57 exact structural fields, got %d", len(want))
 	}
 	admission := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
 	section := docSection(t, admission, "### 7.4 Exact synchronized mutable-state inventory", "### 7.5 Rejected A3 topology inventory")
@@ -13197,7 +13200,7 @@ func checkPrivateReplayProgressSynchronizationInventory(section string, want map
 			return fmt.Errorf("missing exact field %q", field)
 		}
 	}
-	if counts["Lock"] != 8 || counts["Atomic"] != 4 || counts["Reference"] != 43 {
+	if counts["Lock"] != 8 || counts["Atomic"] != 4 || counts["Reference"] != 45 {
 		return fmt.Errorf("synchronization category counts differ: %v", counts)
 	}
 	for field, roles := range permitRoles {
@@ -13208,7 +13211,7 @@ func checkPrivateReplayProgressSynchronizationInventory(section string, want map
 	text := compactText(section)
 	for _, rule := range []string{
 		"non-test production source under `./es/...` and `./cmd/es/...`",
-		"55 structurally synchronization-bearing fields: eight direct lock fields, four `atomic.Bool` fields, and 43 transitive reference, request or wrapper fields",
+		"57 structurally synchronization-bearing fields: eight direct lock fields, four `atomic.Bool` fields, and 45 transitive reference, request or wrapper fields",
 		"private replay path remains runtime-unwired",
 		"SQLite owns committed claim, progress, key and grant/use state",
 		"no package-level synchronization authority",
@@ -14551,6 +14554,7 @@ func operationalHandoffTables() []handoffContractTable {
 				{"MarkerDirectOwnerLost", "Known marker with canceled, failed or crashed owner before entry", "0", "NeverPost", "Possibly indefinite ambiguity"},
 				{"MarkerCASLoser", "Two marker commands, only the applied and directly acknowledged command eligible", "0", "NeverPost", "Current projection only"},
 				{"Provider404", "Qualified GET absence or any inconclusive evidence", "0", "PositiveObservationOnly", "Ambiguous, no negative terminal"},
+				{"RegistrationRefused", "Nomad answered the one POST of the applied marker with 401 or 403, recorded by operation 9", "0", "NeverPost", "Same run, provably not accepted, no receipt"},
 				{"AcceptedReplay", "Current caller and qualified equivalent retained original with an eligible ACTIVE or RETIRED key pair", "0", "ReceiptOnly", "Same immutable run and receipt without mutable admission, resolution, staging or provider"},
 				{"SyntheticAuthority", "Synthetic row, object, permit, borrow, marker or receipt", "0", "OccupancyOnly", "Unavailable across scope"},
 				{"PublicOrRouteOnly", "Public route/startup or route-level permission alone", "0", "Refuse", "Public keyed refusal and claim-scoped later gate"},
@@ -14565,6 +14569,7 @@ func operationalHandoffTables() []handoffContractTable {
 				{key: "FirstMarkerSender", evidence: "One synchronous direct bounded POST, consumed before entry", senders: "0"},
 				{key: "RedirectOrReplay", evidence: "Refuse redirect, retry and transport replay, including fallback", senders: "0"},
 				{key: "MissingOrRejected", evidence: "Preserve ambiguity on 404, collision, timeout or other inconclusive response", senders: "0"},
+				{key: "RegistrationRefused", evidence: "Record the refusal (operation 9) when Nomad answers the registration 401 or 403; never send it again", senders: "0"},
 				{key: "PositiveAcceptance", evidence: "Require qualified Job plus unique matching initial registration evaluation before receipt CAS", senders: "0"},
 			},
 		},
@@ -14667,7 +14672,7 @@ func TestOperationalSubmitHandoffContractSelection(t *testing.T) {
 	assertContainsAll(t, "retained state", state, "`operational_local_v2` / 3",
 		"including the removed `operational_local_v1` literal",
 		"Global caller/key occupation spans the table", "cannot be promoted, relabeled or republished as operational originals",
-		"Copy every field including physical rowid", "Marker is permanent", "No operations 6, 7, 9 or 10 on codec 5",
+		"Copy every field including physical rowid", "Marker is permanent", "No operations 6 or 7 on codec 5",
 		"`reliable_submit_operational_admission`, a STRICT table", "that can hold exactly one row",
 		"A codec-5 insert aborts unless an enabled admission row exists",
 		"operation kind is not 8 aborts unless an enabled admission row exists",
