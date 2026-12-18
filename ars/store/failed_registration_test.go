@@ -269,3 +269,33 @@ func TestABlobWriteLeavesTheRegistrationUnderWayAlone(t *testing.T) {
 	}
 	requireFailedRegistration(t, registrationA, runtimeDir, storageRoot)
 }
+
+// The last sync of an index write clears the registration in the same hold
+// of syncLock in which it succeeds: a sync of another write that fails right
+// after it, before the index write has returned and cleared the registration
+// again, does not record a registration that is already on the disk and that
+// ARS answers as registered.
+func TestTheLastSyncOfAnIndexWriteClearsTheRegistration(t *testing.T) {
+	useBootID(t, bootA)
+	runtimeDir, storageRoot := t.TempDir(), t.TempDir()
+	failing := false
+	recordSyncs(t, filepath.Join(storageRoot, "watched"), func(string, bool) bool { return failing })
+	if err := OpenSyncFailureRecords(runtimeDir, storageRoot); err != nil {
+		t.Fatal(err)
+	}
+	setPendingRegistration(registrationA)
+	directory, err := os.Open(storageRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer directory.Close()
+	if err := syncOne(directory, true); err != nil {
+		t.Fatal(err)
+	}
+
+	failing = true
+	if err := WriteFileAtomically(filepath.Join(storageRoot, "blob"), []byte("blob\n"), ".ars-upload-", storageRoot); err == nil {
+		t.Fatal("the blob write with a failed sync succeeded")
+	}
+	requireFailedRegistration(t, "", runtimeDir, storageRoot)
+}

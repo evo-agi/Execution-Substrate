@@ -463,3 +463,49 @@ func TestAGSReadsNoFieldOfALongerRegistryAnswer(t *testing.T) {
 		}
 	}
 }
+
+// cutAnswer is a response body that ends with err after content, as an
+// answer does whose connection is cut before its declared length.
+type cutAnswer struct {
+	content *strings.Reader
+	err     error
+}
+
+func (a *cutAnswer) Read(p []byte) (int, error) {
+	if a.content.Len() == 0 {
+		return 0, a.err
+	}
+	return a.content.Read(p)
+}
+
+func (a *cutAnswer) Close() error { return nil }
+
+// cutTransport answers GET /health with 200 and body.
+type cutTransport struct{ body io.ReadCloser }
+
+func (c *cutTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK, Body: c.body, ContentLength: -1, Header: http.Header{}, Request: request}, nil
+}
+
+// A health answer that AGS could not read to its end does not count as
+// healthy, even when what arrived is a whole healthy document: the registry
+// did not finish its answer. The same document read to its end is healthy.
+func TestAHealthAnswerCutShortIsNotHealthy(t *testing.T) {
+	healthy := `{"status":"healthy","ready":true}`
+	for _, c := range []struct {
+		err     error
+		healthy bool
+	}{
+		{io.ErrUnexpectedEOF, false},
+		{errors.New("connection reset by peer"), false},
+		{io.EOF, true},
+	} {
+		client := &dependencyClient{
+			baseURL: mustParseURL(t, "https://registry.invalid"),
+			client:  &http.Client{Timeout: time.Minute, Transport: &cutTransport{body: &cutAnswer{content: strings.NewReader(healthy), err: c.err}}},
+		}
+		if got := client.checkReady(context.Background()); got != c.healthy {
+			t.Fatalf("a healthy document followed by %v: healthy = %v, want %v", c.err, got, c.healthy)
+		}
+	}
+}
