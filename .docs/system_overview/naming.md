@@ -11,8 +11,7 @@ The owner agrees to each product-facing name before it is adopted. A
 product-facing name is one that a user of ES or a reader of its docs meets,
 such as an API route, a request or response field, an error code, a schema or
 contract identifier, a configuration key, a Nomad job metadata key or a docs
-term; the owner has not yet confirmed which kinds of name this covers. The
-author of the change brings the candidates, what each one costs and a
+term. The author of the change brings the candidates, what each one costs and a
 recommendation, explained in plain words, and waits for agreement; answering an
 objection does not settle a new name. Work may go on in the meantime with the
 name kept easy to change.
