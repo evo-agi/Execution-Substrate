@@ -112,9 +112,10 @@ func runStep5Program(t *testing.T, program string, args ...string) (string, int)
 
 // step5Job is a job as ES registers it, for the fields step 5 reads: the job
 // meta run_id and run submitter, and the task meta run_id, artifact_digest
-// and, for a run with mounts, mount_artifact_digests. It names a datacenter that no Nomad node is in, so Nomad
-// never places it, whichever drivers the test host has: it stays pending
-// until it is stopped, runs nothing and pulls no image.
+// and, for a run with mounts, mount_artifact_digests. It names a datacenter
+// that no Nomad node is in, so Nomad never places it, whichever drivers the
+// test host has: it stays pending until it is stopped, runs nothing and
+// pulls no image.
 func step5Job(t *testing.T, runID string, submitter string, digest string, mountDigests string) []byte {
 	t.Helper()
 	jobMeta := map[string]string{"run_id": runID}

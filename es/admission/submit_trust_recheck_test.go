@@ -611,7 +611,8 @@ func TestSubmitRegistersRightAfterTheTrustRecheck(t *testing.T) {
 }
 
 // The tests the revocation runbook's Test Evidence names for the second trust
-// read, the mount digests and the Nomad timeout limit exist where it says.
+// read, the mount digests, step 5's listing and the Nomad timeout limit exist
+// where it says.
 func TestRevocationRunbookNamesTrustRecheckTestsThatExist(t *testing.T) {
 	root := admissionRepoRoot(t)
 	runbook := string(mustReadAdmissionRepoSource(t, root, ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md"))
@@ -619,6 +620,7 @@ func TestRevocationRunbookNamesTrustRecheckTestsThatExist(t *testing.T) {
 		{"TestSubmitRecordsTheMountArtifactDigestsInTaskMeta", "es/admission/submit_trust_recheck_test.go"},
 		{"TestRevocationRunbookStep5PrintsTheArtifactKeysSubmitWrites", "es/admission/submit_trust_recheck_test.go"},
 		{"TestSubmitRegistersRightAfterTheTrustRecheck", "es/admission/submit_trust_recheck_test.go"},
+		{"TestRevokeRunbookStep5BlocksListAndStopRunsOnARealNomad", "es/app/revoke_runbook_step5_test.go"},
 		{"TestEGSAndNomadTimeoutsTogetherAreAtMostTheRevocationWaitAllows", "es/config/config_test.go"},
 	} {
 		if !strings.Contains(runbook, "`"+named.test+"`") {
