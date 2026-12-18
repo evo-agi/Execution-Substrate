@@ -299,7 +299,7 @@ remote_alpha_deploy_es_binaries_parse_host_args() {
       --help|-h)
         REMOTE_ALPHA_DEPLOY_ES_BINARIES_SHOW_HELP="true"
         remote_alpha_deploy_es_binaries_usage
-        return 1
+        return 0
         ;;
       *)
         echo "unknown argument: $1" >&2
