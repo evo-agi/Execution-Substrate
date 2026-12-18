@@ -99,7 +99,10 @@ of replacement state or fallback. Use existing opener disposal and checked
 readback for unknown migration COMMIT. A fresh opener must qualify the exact
 result before any operation. Append migration 6, under the same checked
 opening transaction, to add the trust floor to the admission row (below). It
-changes no claim column, index or trigger, and no other table.
+changes no claim column, index or trigger, and no other table. Append
+migration 7, under the same checked opening transaction, to rebuild claims for
+the codec-5 refusal record and expiry and to add the custody disposal queue
+("Migration 7" below).
 
 Only assignment generates a RunRef. Retain its exact ASCII as a SQLite BLOB.
 Target RunRef generation uses independent
@@ -132,16 +135,18 @@ rules do not change.
 | --- | --- | --- |
 | Claim and PB1 | claim_rowid, caller_ref, submit_key_ref, plan_binding, witness_resolved_mask, witness_inapplicable_mask, created_at_unix_ns, codec_version | Positive rowid and valid disjoint PB1 masks. Immutable from establishment. Codec = 5. |
 | Original | replay_scope, intent_format, intent_commitment, context_commitment, envelope_wrapper_format, envelope_payload_format, envelope_algorithm, envelope_ref, envelope_size, envelope_sha256, binding_key_id, binding_key_fingerprint, envelope_key_id, envelope_key_fingerprint | Immutable non-NULL exact descriptor of §3. Envelope ref is the existing random object-name grammar. Match descriptor, header and qualified physical original. |
-| Phase and run | phase_tag, run_ref, assigned_at_unix_ns | 1 pending, 3 effect-capable assigned, 6 accepted. Establish 1 with run/assigned NULL, assign once to 3 with run/time. Intent, stamp and marker preserve 3. Accepted preserves run/time and changes 3 to 6. |
+| Phase and run | phase_tag, run_ref, assigned_at_unix_ns | 1 pending, 3 effect-capable assigned, 6 accepted, 7 provably not accepted. Establish 1 with run/assigned NULL, assign once to 3 with run/time. Intent, stamp and marker preserve 3. Accepted preserves run/time and changes 3 to 6. The refusal record preserves run/time and changes a marked 3 to 7. Phases 6 and 7 never change. |
 | Progress | effect_intent_ref, effect_intent_at_unix_ns, staging_ref, staging_at_unix_ns, dispatch_ref, dispatch_at_unix_ns | Each pair begins NULL, is set once in this order while phase 3 and stays immutable. Marker is permanent. A later stage ref or marker cannot exist without every preceding pair. |
-| Positive terminal | receipt_ref, provider_observation_kind, provider_observation_ref, provider_observation_at_unix_ns | Kind=0 with NULL receipt/ref/time until phase 6. One atomic acceptance writes receipt and kind=3 positive ref/time. All four then immutable. |
-| No negative history | reconciliation_kind, reconciliation_ref, reconciliation_at_unix_ns | Kind=0 and ref/time NULL. On marker without receipt disclose ambiguity. No durable ambiguous/no-acceptance observation, negative terminal or stage-repair mutation. |
-| Retention | expires_at_unix_ns, retention_state, unavailable_at_unix_ns, unavailable_reason | NULL, 1, NULL, empty text respectively. Always charged and occupied. |
-| Latest operation | revision, updated_at_unix_ns, last_mutation_ref, latest_operation_kind, latest_operation_input_digest | Revision 1 on establish and +1 on each separate applied transition. Exact latest-operation replay preserves the row. Kind codes 1, 2, 3, 4, 5 and 8 across the selected transitions. Reuse existing durable-operation encoding and protected comparisons. |
+| Terminal | receipt_ref, provider_observation_kind, provider_observation_ref, provider_observation_at_unix_ns | Kind=0 with NULL receipt/ref/time until phase 6 or 7. One atomic acceptance writes receipt and kind=3 positive ref/time. One atomic refusal record writes kind=4 ref/time and leaves the receipt NULL. All four then immutable. |
+| No negative history | reconciliation_kind, reconciliation_ref, reconciliation_at_unix_ns | Kind=0 and ref/time NULL. On marker without receipt or refusal record disclose ambiguity. No durable ambiguous observation, reconciliation or stage-repair mutation. The refusal record of §6 is the only negative terminal. |
+| Retention | expires_at_unix_ns, retention_state, unavailable_at_unix_ns, unavailable_reason | NULL, 1, NULL, empty text respectively while active. Expiry sets retention_state 3, unavailable_at_unix_ns and the reason `retention` once; expires_at_unix_ns stays NULL. An expired row is immutable and keeps its caller/key occupied; its original custody file is queued for deletion. |
+| Latest operation | revision, updated_at_unix_ns, last_mutation_ref, latest_operation_kind, latest_operation_input_digest | Revision 1 on establish and +1 on each separate applied transition. Exact latest-operation replay preserves the row. Kind codes 1, 2, 3, 4, 5, 8, 9 and 10 across the selected transitions. Reuse existing durable-operation encoding and protected comparisons. |
 
 For kind 1 use existing establish with immutable descriptor, kind 2 binds run,
-kind 3 binds intent ref, kind 4 stage ref, kind 5 marker ref and kind 8 binds
-receipt then positive observation ref. The existing operation digest uses each
+kind 3 binds intent ref, kind 4 stage ref, kind 5 marker ref, kind 8 binds
+receipt then positive observation ref, kind 9 binds the refusal observation
+ref and kind 10 binds the retention state, the reason and the expiry HMAC X
+(§5). The existing operation digest uses each
 existing kind-specific input plus predecessor revision under the durable service
 contract. Every write compares identity, scope, current revision and exact
 expected immutable and predecessor facts, before constructing the expected
@@ -150,7 +155,7 @@ An authenticated winner may supply its current projection, with the attempted
 write disposition kept separately. Unknown outcome recovery compares the full
 expected record, including latest operation and physical rowid. Exact readback
 may classify the command as OwnCommitConfirmed. Advanced or mismatched state
-cannot classify it. No operations 6, 7, 9 or 10 on codec 5. No alternate row
+cannot classify it. No operations 6 or 7 on codec 5. No alternate row
 writer. Migration can rewrite physical table storage only under the existing
 authority. Existing key registry/counter writers and installation commissioning
 own those facts, outside claim progress. Staging custody owns files. No provider
@@ -195,13 +200,101 @@ Two existing claim triggers gain one clause each. A codec-5 insert aborts
 unless an enabled admission row exists. A codec-5 update whose latest
 operation kind is not 8 aborts unless an enabled admission row exists; the
 codec-5 table constraint already limits such an update to kinds 2, 3, 4 and 5.
-Kind 8, accept with receipt, is not affected, and codecs 1–4 are not affected.
-Migration 5 copies the earlier rows before it creates any trigger.
+Kind 8, accept with receipt, is not affected, and codecs 1–4 are not affected;
+migration 7 extends the exception to kinds 9 and 10 (below). Migration 5 copies
+the earlier rows before it creates any trigger.
 
 Because migration 5 was amended before it merged, a database that carries the
 schema-5 shape published at `8058561` is refused on open, without change, by
 the pinned shape digest and by the migration ledger hash. No production opener
 exists, so no such database is expected outside test directories.
+
+### Migration 7
+
+Migration 7 rebuilds `reliable_submit_claims` under the same checked opening
+transaction, as migration 5 did: the same 47 columns, the same constraints for
+codecs 1–4, every row copied with its physical rowid, and both row sets
+compared with explicit BINARY text comparison before the old table is dropped
+and its triggers and run index are created again. SQLite cannot change a table
+constraint in place, and two codec-5 rules change:
+
+- Refusal record (operation 9, `CP-NOMAD-ACL`): from a marked phase-3 row at
+  revision 5 without a receipt, one write sets phase 7 and provider observation
+  kind 4 with its reference and time, leaves the receipt NULL and moves the
+  revision to 6.
+- Expiry (operation 10): an active row moves once to `retention_state` 3 with
+  `unavailable_at_unix_ns` and the fixed reason `retention`. The row keeps
+  every other column, so its caller, key, run, phase, marker and receipt stay
+  readable, and no later write applies to it. Expiry measures a row's age from
+  its last write (`updated_at_unix_ns`). Its operation descriptor binds the
+  retention state, the reason and X after the predecessor revision. X is an
+  HMAC under the row's binding key over the row's identity, its predecessor
+  revision, its expiry time and every column whose value the store's own check
+  does not fix (§5, Preimages). The store's own check holds no key: it requires
+  only a complete descriptor of the row's own mutation. Every answer read from
+  an expired row first recomputes the descriptor with the binding key the
+  resend presents, and a row whose descriptor differs answers an integrity
+  failure. So a writer of the database file who holds no key cannot make a row
+  answer as expired, nor make an expired row answer from other columns. Such a
+  writer can still roll a live row back to an earlier shape before it expires,
+  and expiry then seals that shape; so an expired row answers `accepted` or
+  `rejected` only from a receipt or a refusal record that expiry verified
+  under the row's keys (below), never from a missing marker.
+
+A row that holds a receipt or a refusal record answers `accepted` or
+`rejected` for the life of the installation once it expires, and its custody
+object may then be gone. So before such a row expires, expiry verifies the
+receipt or the refusal record against the row's authenticated custody
+original, as a resend does. The job it checks them against names the same
+run submitter as the resend's: the one caller whose deliveries the private
+path accepts, so the caller of every claim it holds. If that evidence does
+not verify, that row never
+expires: it stays active and keeps answering an integrity failure, while the
+other rows of the batch still expire, so such a row never holds expiry back. A
+row written under a binding or envelope key that the expiry was not given, or
+that is revoked, is counted without being checked and does not expire, whether
+it holds such evidence or not: expiry computes X under the row's binding key.
+A key revoked after expiry checked a row does not stop that expiry: the row
+expires and then answers an integrity failure, as every row under a revoked
+key does.
+If the expiry cannot read the key registry, it refuses and expires nothing.
+Expiry reports every claim it skipped and how many it could not
+check, and ES logs one line for each skipped claim and one line with the count.
+Expiry seals only the row it checked: a row written since it was read for
+the check, by a delivery, by another expiry or by a writer of the database
+file who holds no key, even at the same revision, is left for a later
+expiry, which checks it again.
+
+An expired claim answers from its row alone and never reads its custody
+object. It answers only once X verifies under the binding key the resend
+presents; otherwise it answers an integrity failure. A delivery whose receipt
+or refusal record finds its row expired by a concurrent expiry answers the
+class that row records, after the same check. A resend of the same body gets
+the class the row records: `accepted`
+for phase 6; `rejected` for phase 7; `unknown` for every other row, a marked
+row with neither a receipt nor a refusal record and a row without a dispatch
+marker alike. A missing marker is no evidence that a registration was never
+sent: a writer of the database file who holds no key can roll a marked or
+accepted row back to the staged shape before expiry, even by writing back a
+staged row that ES itself wrote. The cost: a claim that ES staged and then
+stopped before it wrote the marker never sent its registration, yet answers
+`unknown` once it expires. Another body under the same key is a conflict,
+judged from the intent commitment the row keeps.
+
+The admission clause of the codec-5 update trigger exempts kinds 8, 9 and 10:
+each records an answer to a POST already sent or closes a claim, and none
+sends anything. Inserts and kinds 2 to 5 still need an enabled admission row.
+
+Migration 7 also creates `reliable_submit_custody_disposal`, a STRICT table
+with one row for each original custody object waiting to be deleted: the
+object reference (the expired row's `envelope_ref`), the claim rowid and the
+time it was queued. Only the codec-5 expiry trigger inserts a row, in the
+transaction of the expiry. A row leaves the queue only after its file has been
+unlinked or found absent, and nothing deletes a custody file the queue does
+not name. Nothing deletes custody files yet: a trigger refuses every DELETE
+from the queue, as another refuses every UPDATE, and the change that adds the
+deleter replaces it. It adds one partial index on active codec-5 rows by
+`updated_at_unix_ns`, and changes no other table.
 
 ## 3. Original, key cuts and encodings
 
@@ -1158,7 +1251,7 @@ boolean, raw token or method on a zero value can choose an authority variant.
 | --- | --- | --- |
 | Admission `handoff(ctx, AuthorizedDelivery, QualifiedDomain)` | Exact caller + immutable parsed delivery, qualified composition dependencies | `HandoffResult` below |
 | Admission `recover(ctx, AuthorizedDelivery, QualifiedDomain)` | Same scope, accepted receipt read or bounded positive lookup for a marker | `HandoffResult`, zero senders |
-| Durable service `apply(ctx, OriginalAccess, Revision, MutationRef, ProgressCommand)` | Live invocation-bound access, exact predecessor revision (zero on establish), fresh mutation identity. Closed command variants Establish, Assign, Intent, Stamp, Accept | `WriteOutcome` plus separate eligible projection |
+| Durable service `apply(ctx, OriginalAccess, Revision, MutationRef, ProgressCommand)` | Live invocation-bound access, exact predecessor revision (zero on establish), fresh mutation identity. Closed command variants Establish, Assign, Intent, Stamp, Accept, Refuse, Expire | `WriteOutcome` plus separate eligible projection |
 | Durable service `applyFirstMarker(ctx, OriginalAccess, Revision, MutationRef, MarkerCandidate, OnApplied)` | Exact current live stage/request owner and synchronous private consumer callback | `MarkerOutcome` (WriteOutcome plus optional callback ExchangeResult only for AppliedFirstMarkerDirect). Calls OnApplied once only after directly acknowledged applied COMMIT and revalidation. OnApplied synchronously returns a tagged ExchangeResult or Closed. No sender escapes as a result. |
 | Callback `consume(ctx, *liveSender, *handoffOwner)` | Exact issued pointer and currently active owner, bound stage and request | `ExchangeResult` or closed/refused, consumption before transport |
 | Provider `postOnce(ctx, PreparedRegistration)` | Immutable exact fully formed request, admitted by private consume | `PostObserved(ImmediateAck)` or `PostInconclusive(ExchangeReason)` |
@@ -1214,6 +1307,7 @@ and owner eligibility. Receipt recovery reads may use the exact RETIRED pair.
 | Stage creation, materialization or stamp | Qualified retained collision may return Pending. Integrity failure withholds. Stamp reports its own disposition and only direct applied advances. |
 | Marker | Only direct applied first marker with successful release calls the synchronous consumer. Refusal or unknown withholds. An authenticated applied marker without a send remains ambiguous. |
 | Observation | Qualified evidence is required for receipt CAS. An inconclusive exchange leaves eligible marker ambiguity with the bounded reason. |
+| Refusal record | Only a registration answered 401 or 403 in this invocation (§6) records operation 9. Applied, confirmed or exact replay project the same run as provably not accepted, with no receipt. Refusal or unknown leaves eligible marker ambiguity. |
 | Receipt CAS | Expose the same verified immutable receipt from the authenticated allowed outcomes. Refusal or unknown withholds. |
 | Callback completion or cleanup | Burn the local right, dispose after synchronous use, and withhold on failed cleanup without changing the selected operation or write disposition. |
 
@@ -1389,7 +1483,12 @@ Use SHA-256 unless HMAC is named.
 | C job correlation carrier | HMAC-SHA-256 binding key over `ESOHCOR1`, O, F(run), S, D, P, L. Encode 64 lowercase hex in exactly `Job.Meta["es_operational_correlation_v1"]`. |
 | W durable positive observation ref | HMAC-SHA-256 binding key over `ESOHEVD1`, O, F(run), S, D, P, L, u64 initial index, raw 16-byte evaluation UUID |
 | R durable receipt ref | HMAC-SHA-256 binding key over `ESOHREC1`, O, F(run), S, D, P, L, W |
+| N durable refusal record ref | HMAC-SHA-256 binding key over `ESOHREF1`, O, F(run), S, D, P, L, SHA-256 B32 of the exact registration body sent, u16 HTTP status (401 or 403) |
+| X expiry authenticator | HMAC-SHA-256 binding key over `ESOHEXP1`, u64 physical positive rowid, caller B32, key ref B32, F(PB1), u16 resolved mask, u16 inapplicable mask, u64 creation ns, T(assignment), u64 predecessor revision, u64 expiry ns, u16 phase tag, F(run), F(receipt ref), F(I ref), T(intent), F(S ref), T(stage), F(D ref), T(marker), u16 provider observation kind, F(observation ref), T(observation), u16 reconciliation kind, F(reconciliation ref), T(reconciliation), F(canonical envelope ref), u64 envelope size, file digest B32, F(binding key ID), binding FP B32, F(envelope key ID), envelope FP B32, intent commitment B32, context commitment B32 |
 
+X reads the expired row's columns; an absent reference is F of no bytes, and
+T(t) is u8 0 for an absent time, else u8 1 and u64 ns. Operation 10's
+descriptor binds, after the retention state and the reason, X as part tag 11.
 L is the SHA-256 of its preimage. Stage identity encoding is type u8 (1
 directory, 2 regular), u64 device, u64 inode, u32 uid, u32 gid, u32 POSIX mode
 bits 07777, u64 link count. Compare against both held and visible descriptor
@@ -1501,6 +1600,7 @@ and normalization compatibility.
 | FirstMarkerSender | One synchronous direct bounded POST, consumed before entry | 0 |
 | RedirectOrReplay | Refuse redirect, retry and transport replay, including fallback | 0 |
 | MissingOrRejected | Preserve ambiguity on 404, collision, timeout or other inconclusive response | 0 |
+| RegistrationRefused | Record the refusal (operation 9) when Nomad answers the registration 401 or 403; never send it again | 0 |
 | PositiveAcceptance | Require qualified Job plus unique matching initial registration evaluation before receipt CAS | 0 |
 
 Direct `POST /v1/jobs?region=<region>&namespace=<namespace>` with
@@ -1541,6 +1641,34 @@ and never authorizes a POST. A positive proof requires GETs even after an
 immediate acknowledgement. Compare its UUID and index if authenticated
 immediate ACK is available in the same invocation. No write for storing
 that ACK alone.
+
+A registration that Nomad answers with HTTP 401 or 403 is a definite refusal
+(`CP-NOMAD-ACL`, §8). Only the pinned Nomad answers on the direct connection,
+and in the qualified Nomad version every path that answers 401 or 403 to
+`POST /v1/jobs` ends before the registration's Raft write. In Nomad v2.1.1
+(`d0f21042997689c7690421ede8849be694e2ce46`) the HTTP layer answers 403 only
+for an error that carries its own HTTP code or that ends in
+`Permission denied`, `ACL token not found` or the registration-disabled error
+([errCodeFromHandler](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/command/agent/http.go#L752-L779)).
+On this path the coded errors carry 400 or 405
+([`JobsRequest`](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/command/agent/job_endpoint.go#L28-L37),
+[`jobUpdate`](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/command/agent/job_endpoint.go#L555-L614)),
+and `Job.Register` returns no coded error.
+[`Job.Register`](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/nomad/job_endpoint.go#L93-L111) and
+[`doRegister`](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/nomad/job_endpoint.go#L115-L207) return each of those
+before the [Raft apply](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/nomad/job_endpoint.go#L342-L362), and after it
+only the multiregion steps run, which do nothing in this edition
+([job_endpoint_ce.go](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/nomad/job_endpoint_ce.go#L29-L37)). The only 401
+comes from the
+[task API's authentication](https://github.com/hashicorp/nomad/blob/d0f21042997689c7690421ede8849be694e2ce46/command/agent/http.go#L1290-L1295), before
+any handler. ES records operation 9 in the same invocation: phase 7, provider
+observation kind 4 with a reference that binds the run, marker, request digest
+and HTTP status, and no receipt. That registration is never sent again, and
+every resend answers the stored refusal without reading Nomad. If the record
+does not commit, the claim keeps its marker and stays ambiguous, as after any
+other inconclusive answer; ES never infers the refusal later. The argument is
+tied to the qualified Nomad version and is checked again whenever that version
+changes, with the observation template (§8).
 
 Read each once, ordered Job then Evaluations, with same region/namespace and
 peer, `GET /v1/job/<job>` and `GET /v1/job/<job>/evaluations`, using the same
@@ -1628,6 +1756,7 @@ requires the current §4 gate. Prior observed dispositions convey zero authority
 | MarkerDirectOwnerLost | Known marker with canceled, failed or crashed owner before entry | 0 | NeverPost | Possibly indefinite ambiguity |
 | MarkerCASLoser | Two marker commands, only the applied and directly acknowledged command eligible | 0 | NeverPost | Current projection only |
 | Provider404 | Qualified GET absence or any inconclusive evidence | 0 | PositiveObservationOnly | Ambiguous, no negative terminal |
+| RegistrationRefused | Nomad answered the one POST of the applied marker with 401 or 403, recorded by operation 9 | 0 | NeverPost | Same run, provably not accepted, no receipt |
 | AcceptedReplay | Current caller and qualified equivalent retained original with an eligible ACTIVE or RETIRED key pair | 0 | ReceiptOnly | Same immutable run and receipt without mutable admission, resolution, staging or provider |
 | SyntheticAuthority | Synthetic row, object, permit, borrow, marker or receipt | 0 | OccupancyOnly | Unavailable across scope |
 | PublicOrRouteOnly | Public route/startup or route-level permission alone | 0 | Refuse | Public keyed refusal and claim-scoped later gate |
@@ -1724,7 +1853,7 @@ list, so the gate and this document cannot drift apart.
 | `CP-POLICY-CUSTODY` | Who may commission, advance and withdraw, and where the installation policy is stored. |
 | `CP-NATIVE` | The native prerequisites of the paragraph above. |
 | `CP-RELEASE` | One qualified release per domain is enforced, or the admission digest covers the release. Answered for this path: the admission digest covers the release of the ES build, its build information with a clean git revision and the SHA-256 of its executable, and a build without one cannot commission or advance (§3 "Admission content, digest, token and view"). Open for the startup reference: after an ES upgrade the domain stays closed to the new release until the owner advances it; the commissioning change's operator tool and runbook carry that step. Also open: on an overlay, FUSE or network file system the executable's hash can name bytes the process did not start from, so before the startup reference ES names no release when `/proc/self/exe` is on one, or records the file system in the release (red-team C of PR #111, RT111-1). |
-| `CP-NOMAD-ACL` | The provider's Nomad access under access control is settled: the provider's token is the one ES loads from `nomad.token_file` at startup for the current submit client; ES's token holds `submit-job` and `read-job` in the operational namespace and no other policy may write there, set up and checked by the Nomad ACL tool; registration runs the current submit path's access-control check over the provider's own pinned transport before `POST /v1/jobs`; what a 401 or 403 on registration means for the claim is selected; and the provider's endpoint and pin come from the same ES configuration as the current submit client's Nomad identity. |
+| `CP-NOMAD-ACL` | The provider's Nomad access under access control is settled: the provider's token is the one ES loads from `nomad.token_file` at startup for the current submit client; ES's token holds `submit-job` and `read-job` in the operational namespace and no other policy may write there, set up and checked by the Nomad ACL tool; registration runs the current submit path's access-control check over the provider's own pinned transport before `POST /v1/jobs`; what a 401 or 403 on registration means for the claim is selected; and the provider's endpoint and pin come from the same ES configuration as the current submit client's Nomad identity. Answered for this path: a 401 or 403 answer to the registration is recorded as a refusal and never sent again (§6, operation 9). Open for the startup reference: the observation template captured from the qualified Nomad version and the `NomadTokenID` comparison of the selected answers, which the commissioning change carries. |
 | `CP-PUBLIC-MAPPING` | The public mapping of the handoff's results and reasons is selected: what each private reason tells a caller of the public keyed path. It includes what a first delivery that ordinary resolution refuses tells its caller. The private result answers `OperationalUnavailable` there, whatever the cause, while ordinary Submit names a refusal by the rules (`signer_revoked`, `artifact_revoked`). |
 
 Selected answers. The reliable-submit wiring program

@@ -14,8 +14,12 @@
 //   - FromDelivery, which takes the caller URI that a private reliable
 //     submit delivery's claim is bound to. It is the only constructor that
 //     takes a string, so the compiler cannot tell where that string came
-//     from: ES admission calls it in one place, when it builds a delivery's
-//     caller fact, and a guard test in es/admission pins that call site.
+//     from: ES admission calls it in one place, the function that builds a
+//     caller fact. That function makes a delivery's caller fact from the
+//     peer its handoff authenticated and, once per private path domain, the
+//     run submitter of the jobs reliable submit expiry projects, from the one
+//     caller the domain is bound to. A guard test in es/admission pins that
+//     call site and both of its callers.
 //
 // The zero Caller is no caller: it matches no grant, submits no run and is
 // the submitter of none.

@@ -1329,6 +1329,19 @@ func operationalAdmissionWriterViolations(statements []operationalAdmissionState
 		case s.owner == "sqliteMigration6SQL":
 			// The schema text: the floor columns, the replaced triggers and
 			// the one withdrawal of a row that predates the floor.
+		case s.owner == "sqliteMigration7SQL":
+			// The claims rebuild only reads the admission row (its snapshot
+			// and the after-copy comparison, and the triggers' admission
+			// checks): every mention follows FROM, and none is DELETE FROM.
+			for i, word := range words {
+				if word != "RELIABLE_SUBMIT_OPERATIONAL_ADMISSION" {
+					continue
+				}
+				if i == 0 || words[i-1] != "FROM" || (i >= 2 && words[i-2] == "DELETE") {
+					violations = append(violations, "migration 7 writes the admission table: "+s.text)
+					break
+				}
+			}
 		case s.owner == "sqliteSelectOperationalAdmissionSQL":
 			if s.verb != "SELECT" || has("INSERT", "UPDATE", "DELETE", "REPLACE", "DROP", "ALTER") {
 				violations = append(violations, "the read statement writes: "+s.text)
@@ -1400,10 +1413,13 @@ func TestOperationalAdmissionTableWriters(t *testing.T) {
 		"FourthWriter": "package reliablesubmit\nfunc reenable(db interface{ Exec(string) }) {\n\tdb.Exec(`UPDATE reliable_submit_operational_admission SET state=1`)\n}\n",
 		"IdentityUpdate": "package reliablesubmit\nfunc WithdrawOperationalAdmission(db interface{ Exec(string) }) {\n" +
 			"\tdb.Exec(`UPDATE reliable_submit_operational_admission SET epoch=epoch+1, state=2 WHERE singleton=1`)\n}\n",
-		"DeleteStatement":  "package reliablesubmit\nconst forget = `DELETE FROM reliable_submit_operational_admission`\n",
-		"ReadThatWrites":   "package reliablesubmit\nconst sqliteSelectOperationalAdmissionSQL = `SELECT 1; UPDATE reliable_submit_operational_admission SET state=1`\n",
-		"ReplacingInsert":  "package reliablesubmit\nfunc CommissionOperationalAdmission(db interface{ Exec(string) }) {\n\tdb.Exec(`INSERT OR REPLACE INTO reliable_submit_operational_admission VALUES (1)`)\n}\n",
-		"UppercaseMention": "package reliablesubmit\nvar other = \"update RELIABLE_SUBMIT_OPERATIONAL_ADMISSION set state=1\"\n",
+		"DeleteStatement":   "package reliablesubmit\nconst forget = `DELETE FROM reliable_submit_operational_admission`\n",
+		"ReadThatWrites":    "package reliablesubmit\nconst sqliteSelectOperationalAdmissionSQL = `SELECT 1; UPDATE reliable_submit_operational_admission SET state=1`\n",
+		"ReplacingInsert":   "package reliablesubmit\nfunc CommissionOperationalAdmission(db interface{ Exec(string) }) {\n\tdb.Exec(`INSERT OR REPLACE INTO reliable_submit_operational_admission VALUES (1)`)\n}\n",
+		"UppercaseMention":  "package reliablesubmit\nvar other = \"update RELIABLE_SUBMIT_OPERATIONAL_ADMISSION set state=1\"\n",
+		"Migration7Updates": "package reliablesubmit\nconst sqliteMigration7SQL = `SELECT 1 FROM reliable_submit_operational_admission; UPDATE reliable_submit_operational_admission SET state=1`\n",
+		"Migration7Deletes": "package reliablesubmit\nconst sqliteMigration7SQL = `SELECT 1 FROM reliable_submit_operational_admission; DELETE FROM reliable_submit_operational_admission`\n",
+		"Migration7Drops":   "package reliablesubmit\nconst sqliteMigration7SQL = `DROP TABLE reliable_submit_operational_admission`\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			mutated := map[string]string{"zz_control.go": extra}
@@ -1563,7 +1579,7 @@ func TestOperationalAdmissionPublishedSchema5ShapeRefused(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the migrating opener refused the merged schema 5: %v", err)
 	}
-	if current := replayLogicalWitness(t, path, 0); current.version != sqliteClaimStoreSchemaVersion || current.digest != sqliteSchema6SHA256 {
+	if current := replayLogicalWitness(t, path, 0); current.version != sqliteClaimStoreSchemaVersion || current.digest != sqliteSchema7SHA256 {
 		t.Fatalf("the migrating opener did not reach the current schema: %d %s", current.version, current.digest)
 	}
 	if err := store.close(); err != nil {
@@ -2047,8 +2063,8 @@ SET generation=2, admission_digest=?, updated_at_unix_ns=7 WHERE singleton=1`, o
 		t.Fatal(err)
 	}
 	f := newUncommissionedOperationalStoreFixture(t, root)
-	if current := replayLogicalWitness(t, path, 0); current.version != 6 || current.digest != sqliteSchema6SHA256 {
-		t.Fatalf("the fixture did not reach schema 6: %d %s", current.version, current.digest)
+	if current := replayLogicalWitness(t, path, 0); current.version != sqliteClaimStoreSchemaVersion || current.digest != sqliteSchema7SHA256 {
+		t.Fatalf("the fixture did not reach the current schema: %d %s", current.version, current.digest)
 	}
 	carried := fmt.Sprintf("singleton=1 installation=%x epoch=1 generation=2 digest=%x state=2 updated=7 sequence=0 trust=%x",
 		inst, operationalStoreFixtureDigestB, make([]byte, 32))
