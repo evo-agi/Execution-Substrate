@@ -570,6 +570,8 @@ func TestRefusesUsageAndInputsItCannotRead(t *testing.T) {
 		// SignerVerifierConfig.Validate); the command's own copy of the
 		// check, before it used ES's, accepted both.
 		{"a known provenance key", func() { f.writeESConfig(f.esPath, f.keyID, knownAGSKeyHex) }, nil, "/es.json: verification.provenance.public_key_hex is a known key"},
+		// In a backup's es.json, the refusal says what to do with the backup
+		// (red-team D of PR #122, RT122-1).
 		{"a small-order provenance key in a backup", func() {
 			backup := filepath.Join(f.backups, "20261120T120000Z-ags-new")
 			if err := os.MkdirAll(backup, 0o700); err != nil {
@@ -577,7 +579,7 @@ func TestRefusesUsageAndInputsItCannotRead(t *testing.T) {
 			}
 			writeFile(t, filepath.Join(backup, backupIndexName), []byte("{}\n"))
 			f.writeESConfig(filepath.Join(backup, backupESConfigName), f.keyID, strings.Repeat("00", 32))
-		}, nil, "/20261120T120000Z-ags-new/es.json: verification.provenance.public_key_hex is a key anyone can sign for"},
+		}, nil, "/20261120T120000Z-ags-new: its es.json trusts a key anyone can sign with, so no record in it can be checked; move that folder out of "},
 		{"a backup without its ES config", func() {
 			backup := filepath.Join(f.backups, "20261120T120000Z-ags-new")
 			if err := os.MkdirAll(backup, 0o700); err != nil {

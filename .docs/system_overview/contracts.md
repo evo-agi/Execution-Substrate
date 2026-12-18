@@ -364,9 +364,7 @@ whose private half is public, or that needs none, proves nothing.
   `verification.workload_identity_binding`.
 - The check is part of each service's configuration loading, so every tool
   that loads a configuration the way the service does refuses the same keys;
-  `scripts/internal/esconfigcheck` is one. The one exception is the
-  revocation carry-over command, for a signing key backup's `es.json` only
-  (Temporary compatibility edges, below). A host still on known keys is
+  `scripts/internal/esconfigcheck` is one. A host still on known keys is
   stopped by AGS, EGS and ES refusing to start on binaries that have the
   check, whichever path installed them.
 - Outside Go test files, every value given to a signer or verification key
@@ -388,27 +386,7 @@ whose private half is public, or that needs none, proves nothing.
 
 ### Temporary compatibility edges
 
-`Temporary compatibility edge`
-
-- Scope: the revocation carry-over command (`scripts/internal/revocationcarryover`,
-  step 7 of `.runbooks/system/Governed Execution ES Revoke An Artifact Or
-  Signer.md`) verifies the records of a signing key backup with the key that
-  backup's `es.json` trusts even when it is a known key. It reads that
-  `es.json` with ES's own checks and accepts only `Check`'s known-key error
-  (`KnownKeyError`): a point of small order stays refused, and so does a
-  known key in the host's own `es.json` and in every service. It still checks
-  each record's seal and digest, and it marks each line from that backup
-  `publisher not authenticated`, because anyone could have sealed its records.
-  Reason: a host's first signing key rotation moved the records sealed under
-  the published AGS key into such a backup, and their revocations must carry
-  over at the Claims Schema v2 Move (red-team D of PR #122, RT122-1).
-  Removal condition: the command is retired once every host that keeps such
-  a backup has finished the Claims Schema v2 Move and no longer needs its
-  rollback (`remote_supported_host_alpha.md`, "Claims Schema v2 Move"), and
-  `KnownKeyError` goes with it. `TestKnownKeyErrorServesOnlyTheCarryOverCommand`
-  in `internal/knownkeys` fails if code outside that package and the command
-  uses `KnownKeyError`, and fails once the command is gone while
-  `KnownKeyError` remains.
+- None. The rule refuses; it keeps no old key working.
 
 ### Reopened seams
 

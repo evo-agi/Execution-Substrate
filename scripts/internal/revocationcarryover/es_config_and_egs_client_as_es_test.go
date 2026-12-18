@@ -1531,7 +1531,7 @@ func TestRefusesWhatESsLoaderRefusesInItsParts(t *testing.T) {
 	type part int
 	const (
 		provenancePartOnly part = iota // refused by both, for the host and a backup
-		knownKeyOnly                   // refused by both for the host; read for a backup, as a known key (RT122-1)
+		anyoneCanSign                  // refused by both; a backup's refusal names the backup and says to move it out (RT122-1)
 		egsPartOnly                    // refused by both for the host; elsewhere for a backup
 		elsewhere                      // refused by today's loader only
 		accepted                       // accepted by both
@@ -1595,13 +1595,13 @@ func TestRefusesWhatESsLoaderRefusesInItsParts(t *testing.T) {
 			return regexp.MustCompile(`("execution_governance":\{[^}]*"timeout_seconds":)(\d+)`).ReplaceAllString(doc, `$1"$2"`)
 		}, egsPartOnly, false},
 		// Values inside a part.
-		{"a known provenance key", inProvenance(f.keyHex, knownAGSKeyHex), knownKeyOnly, true},
-		{"a known provenance key in upper case", inProvenance(f.keyHex, strings.ToUpper(knownAGSKeyHex)), knownKeyOnly, true},
-		// A backup's known key is accepted only once ES's other checks pass:
-		// Validate checks a known key last (RT122-1).
-		{"a known provenance key with algorithm Ed25519", knownWith(`"ed25519"`, `"Ed25519"`), provenancePartOnly, true},
-		{"a known provenance key with a blank key ID", knownWith(`"key_id":"`+f.keyID+`"`, `"key_id":" "`), provenancePartOnly, true},
-		{"a small-order provenance key", inProvenance(f.keyHex, strings.Repeat("00", 32)), provenancePartOnly, true},
+		// A key anyone can sign with: a backup's refusal says what to do with
+		// the backup, whatever else ES refuses in it (RT122-1).
+		{"a known provenance key", inProvenance(f.keyHex, knownAGSKeyHex), anyoneCanSign, true},
+		{"a known provenance key in upper case", inProvenance(f.keyHex, strings.ToUpper(knownAGSKeyHex)), anyoneCanSign, true},
+		{"a known provenance key with algorithm Ed25519", knownWith(`"ed25519"`, `"Ed25519"`), anyoneCanSign, true},
+		{"a known provenance key with a blank key ID", knownWith(`"key_id":"`+f.keyID+`"`, `"key_id":" "`), anyoneCanSign, true},
+		{"a small-order provenance key", inProvenance(f.keyHex, strings.Repeat("00", 32)), anyoneCanSign, true},
 		{"a 31-byte provenance key", inProvenance(f.keyHex, f.keyHex[:62]), provenancePartOnly, true},
 		{"provenance algorithm Ed25519", inProvenance(`"ed25519"`, `"Ed25519"`), provenancePartOnly, true},
 		{"a blank provenance key ID", inProvenance(`"key_id":"`+f.keyID+`"`, `"key_id":" "`), provenancePartOnly, true},
@@ -1634,25 +1634,29 @@ func TestRefusesWhatESsLoaderRefusesInItsParts(t *testing.T) {
 				t.Fatalf("control: ES's loader: %v", loadErr)
 			}
 			_, _, hostErr := loadHostESConfig(path)
-			backupKey, backupErr := loadProvenanceKey(path)
+			_, backupErr := loadProvenanceKey(path)
 			for _, read := range []struct {
 				name    string
 				err     error
 				refused bool
 			}{
-				{"the host's es.json", hostErr, tc.where == provenancePartOnly || tc.where == knownKeyOnly || tc.where == egsPartOnly},
-				{"a backup's es.json", backupErr, tc.where == provenancePartOnly},
+				{"the host's es.json", hostErr, tc.where == provenancePartOnly || tc.where == anyoneCanSign || tc.where == egsPartOnly},
+				{"a backup's es.json", backupErr, tc.where == provenancePartOnly || tc.where == anyoneCanSign},
 			} {
 				if (read.err != nil) != read.refused {
 					t.Errorf("%s: the command's reader: %v; ES's loader: %v", read.name, read.err, loadErr)
 					continue
 				}
+				if read.refused && tc.where == anyoneCanSign && read.name == "a backup's es.json" {
+					folder := filepath.Dir(path)
+					if want := "signing key backup " + folder + ": its es.json trusts a key anyone can sign with, so no record in it can be checked; move that folder out of " + filepath.Dir(folder) + " and run this again"; read.err.Error() != want {
+						t.Errorf("%s: the command refuses with %q, want %q", read.name, read.err, want)
+					}
+					continue
+				}
 				if read.refused && tc.sameMessage && read.err.Error() != path+": "+loadErr.Error() {
 					t.Errorf("%s: the command refuses with %q, ES with %q", read.name, read.err, loadErr)
 				}
-			}
-			if backupErr == nil && backupKey.known != (tc.where == knownKeyOnly) {
-				t.Errorf("a backup's es.json: the command's reader marks the key known: %t", backupKey.known)
 			}
 		})
 	}

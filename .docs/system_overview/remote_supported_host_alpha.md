@@ -8685,10 +8685,14 @@ any later copy of `/etc/execution-substrate` as secret. Keep the rest of the
 folder: the Revoke runbook's step 7 reads its `ars-index.json` and its
 `es.json`, which hold no private key, to carry over the revocations of the
 records this rotation retired. Without that `ars-index.json` and `es.json`,
-a revocation of such a record lapses at the move to claims schema v2. Once
-`ags.json` and `egs.json` are deleted, the folder can no longer be rolled
-back, and `check` and `apply` read only a finished rotation's records
-(`summary.json`, `rollback-started.json`, `rollback.json`), not its copies.
+a revocation of such a record lapses at the move to claims schema v2. A
+backup whose `es.json` trusts the AGS key the repository's example
+configurations published, as a host's first rotation leaves it, is the
+exception: anyone could have sealed its records, so step 7 refuses it;
+delete that folder whole. Once `ags.json` and `egs.json` are deleted, the
+folder can no longer be rolled back, and `check` and `apply` read only a
+finished rotation's records (`summary.json`, `rollback-started.json`,
+`rollback.json`), not its copies.
 Roll back only while the box runs binaries that accept the old keys: after
 binaries that refuse them are installed, a rollback puts back configs those
 binaries refuse and ends `rolled_back_unhealthy` with the services down, so

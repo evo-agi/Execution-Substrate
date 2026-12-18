@@ -447,22 +447,35 @@ func TestRevokeRunbookStep7NamesTheLinesTheCommandPrints(t *testing.T) {
 	collect(f, "-rollback")
 
 	// A rotation's backup that trusts the published AGS key (red-team D of
-	// PR #122, RT122-1).
+	// PR #122, RT122-1): the command stops, with one line on stderr.
 	f = newFixture(t)
 	f.rotateFromThePublishedKey(t)
 	f.revoke(operatorV1Digest)
-	collect(f)
-	f.revoke(operatorV1Digest, operatorV2Digest)
-	collect(f)
+	_, _, refusal := f.run()
 
 	section, _ := step7(t)
 	section = testutil.Compact(section)
 	placeholder := regexp.MustCompile(`<[^>]+>`)
+	matcherOf := func(line string) *regexp.Regexp {
+		pattern := regexp.QuoteMeta(line)
+		pattern = strings.Replace(pattern, regexp.QuoteMeta("..."), ".*", 1)
+		pattern = placeholder.ReplaceAllStringFunc(pattern, func(string) string { return `\S+` })
+		return regexp.MustCompile("(?m)^" + pattern + "$")
+	}
+	for _, line := range []string{
+		"revocationcarryover: signing key backup <folder>: its es.json trusts a key anyone can sign with, so no record in it can be checked; move that folder out of <backups folder> and run this again",
+	} {
+		if !strings.Contains(section, "`"+line+"`") {
+			t.Errorf("step 7 does not name the line `%s`", line)
+			continue
+		}
+		if matcher := matcherOf(line); !matcher.MatchString(refusal) {
+			t.Errorf("the command printed no line on stderr that step 7's `%s` names (pattern %s); stderr %q", line, matcher, refusal)
+		}
+	}
 	for _, line := range []string{
 		"to add: <digest> (carries over <old digest>, publisher <SPIFFE ID>, registry <name>)",
 		"carried over: <old digest> -> <digest> ...",
-		"registry <name>: ..., publisher not authenticated: its es.json trusts a known key, so anyone could have sealed its records",
-		"to add: <digest> (carries over <old digest>, publisher <SPIFFE ID>, registry <name>, publisher not authenticated)",
 		"already claims schema v2: <digest>",
 		"not found: <digest> ...",
 		"refused: -allow-lapse <digest>: not a revoked artifact digest that no registry holds",
@@ -480,10 +493,7 @@ func TestRevokeRunbookStep7NamesTheLinesTheCommandPrints(t *testing.T) {
 			t.Errorf("step 7 does not name the line `%s`", line)
 			continue
 		}
-		pattern := regexp.QuoteMeta(line)
-		pattern = strings.Replace(pattern, regexp.QuoteMeta("..."), ".*", 1)
-		pattern = placeholder.ReplaceAllStringFunc(pattern, func(string) string { return `\S+` })
-		matcher := regexp.MustCompile("(?m)^" + pattern + "$")
+		matcher := matcherOf(line)
 		printed := false
 		for _, out := range outputs {
 			printed = printed || matcher.MatchString(out)
