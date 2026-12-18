@@ -213,7 +213,13 @@ func lowerHex(s string) bool {
 // /proc/self/exe, macOS included, it returns an error, and the build has no
 // release.
 func runningExecutableSHA256() (string, error) {
-	file, err := os.Open("/proc/self/exe")
+	return sha256OfFile("/proc/self/exe")
+}
+
+// sha256OfFile returns the SHA-256, in lowercase hexadecimal, of the file at
+// path. An error from opening or from reading is returned with no hash.
+func sha256OfFile(path string) (string, error) {
+	file, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}

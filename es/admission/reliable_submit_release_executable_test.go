@@ -37,8 +37,9 @@ func procSelfExe() bool {
 	return err == nil
 }
 
-// runningExecutableSHA256 hashes the file this test process runs. Where there
-// is no /proc/self/exe it fails, so a build there has no release.
+// The executable hash is the SHA-256 of the file this test process runs.
+// Where there is no /proc/self/exe the reader fails, so a build there has no
+// release.
 func TestRunningExecutableSHA256IsTheFileThisProcessRuns(t *testing.T) {
 	got, err := runningExecutableSHA256()
 	if !procSelfExe() {
@@ -56,6 +57,28 @@ func TestRunningExecutableSHA256IsTheFileThisProcessRuns(t *testing.T) {
 	}
 	if want := fileSHA256(t, path); got != want {
 		t.Fatalf("runningExecutableSHA256 = %s, want the SHA-256 of %s, %s", got, path, want)
+	}
+}
+
+// sha256OfFile returns no hash for a file it cannot read as a whole: a
+// directory opens and fails on its first read, and a missing file does not
+// open. A partial read must not name a release (the SHA-256 of nothing is a
+// well-formed hash).
+func TestSHA256OfFileReturnsNoHashWhenTheFileCannotBeRead(t *testing.T) {
+	dir := t.TempDir()
+	if got, err := sha256OfFile(dir); err == nil || got != "" {
+		t.Fatalf("a directory gave the hash %q and the error %v", got, err)
+	}
+	if got, err := sha256OfFile(filepath.Join(dir, "missing")); err == nil || got != "" {
+		t.Fatalf("a missing file gave the hash %q and the error %v", got, err)
+	}
+	path := filepath.Join(dir, "file")
+	if err := os.WriteFile(path, []byte("abc"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := sha256OfFile(path); err != nil ||
+		got != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
+		t.Fatalf("sha256OfFile of abc = %q, %v", got, err)
 	}
 }
 
@@ -184,7 +207,8 @@ func TestReleaseTellsApartBuildsGoBuildInformationDoesNot(t *testing.T) {
 	write(filepath.Join(src, ".gitignore"), "ignored.go\n")
 	run(gitPath, "init", "-q", ".")
 	run(gitPath, "add", ".")
-	run(gitPath, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "base")
+	run(gitPath, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+		"-c", "maintenance.auto=false", "-c", "gc.auto=0", "commit", "-q", "-m", "base")
 	build := func(name string, flags ...string) (string, string) {
 		t.Helper()
 		binary := filepath.Join(out, name)
