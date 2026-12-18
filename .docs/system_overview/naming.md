@@ -125,8 +125,9 @@ inputs saved with it. So these names start with an upper-case letter, although
 no other package calls them. One such name is reserved:
 `TestMain(m *testing.M)` is not a test. `go test` calls it instead of running a
 package's tests directly, and the tests run when it calls `m.Run`. Every ES
-test package has one (see `internal/testtmpdir`). A function named otherwise, such as
-`testFolderSteps`, is not a test. Go's rules, also for benchmarks and examples:
+test package has one (see `internal/testtmpdir`). A function whose name starts
+with a lower-case letter, such as `testFolderSteps`, is not a test. Go's rules,
+also for benchmarks and examples:
 [testing functions](https://pkg.go.dev/cmd/go#hdr-Testing_functions).
 
 A file name can limit where the file builds.
