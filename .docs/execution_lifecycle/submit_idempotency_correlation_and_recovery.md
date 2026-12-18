@@ -967,8 +967,8 @@ PR #12's current-admission repair makes operational originals
 resolution; `operational_local_v1` is removed and refused. Only an unmarked
 claim presented by a process whose admission token equals the enabled durable
 admission row, and whose trust was confirmed with EGS inside the deadline,
-can progress toward its first effect. Replacing trust, verifier or policy
-advances the admission generation in the same epoch: a retained claim is
+can progress toward its first effect. Replacing trust, verifier, policy or
+the ES release advances the admission generation in the same epoch: a retained claim is
 judged again by the new content, and one it denies is refused as denied until
 a later generation allows it. For every original, a committed accepted receipt is verified from the authenticated historical original and
 exact current caller/eligible ACTIVE or RETIRED original key pair, independently

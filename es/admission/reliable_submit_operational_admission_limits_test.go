@@ -12,7 +12,11 @@ package admission
 // only at startup) by each admission asking EGS; their tests now pin the
 // refusals. L4, from audit 01 of PR #109
 // (F1), is the part of CP-ROLLBACK the floor leaves open: a sequence that a
-// confirmation saw but no process advanced to is not a floor.
+// confirmation saw but no process advanced to is not a floor. CP-RELEASE is
+// answered now: L3 pins what is left of it, one executable started with
+// another runtime setting, and
+// TestOperationalAdmissionAnotherReleaseCannotJoinAndItsAdvanceFences pins the
+// answer.
 
 import (
 	"bytes"
@@ -244,26 +248,33 @@ func (operationalLimitRefuseAll) Evaluate(context.Context, AdmissionPolicyContex
 	return AdmissionPolicyDecision{Allow: false, PolicyID: "red-team-new-release", ReasonCode: "denied"}
 }
 
-// CP-RELEASE (L3). A build whose compiled policy refuses what
-// the old build allows presents the same digest (the configuration is the
-// same), joins the old generation and fences nobody. The stricter proof
-// evaluator stands in for the changed compiled behaviour: like it, it is
-// outside the digest.
-func TestOperationalLimitNewReleaseJoinsAndDoesNotFence(t *testing.T) {
+// CP-RELEASE (L3), what the answer leaves. The digest covers the release, the
+// build information of the ES binary and the SHA-256 of its executable, and
+// not what the executable reads when it runs outside ES's configuration. A
+// process of the same executable whose policy refuses what the old process
+// allows, because it was started with another runtime setting such as
+// GODEBUG, presents the same digest, joins the old generation and fences
+// nobody. The stricter proof evaluator stands in for the changed behaviour:
+// like such a setting, it is outside the digest. Such a process runs the same
+// executable, so it presents the release of the first.
+func TestOperationalLimitSameReleaseJoinsAndDoesNotFence(t *testing.T) {
 	ctx := context.Background()
 	f, _, _ := operationalSeedAt(t, reliablesubmit.OperationalAssign)
 	before := operationalAdmissionRowAt(t, f)
 	newer := operationalProofService(t, f, func(s *Service) {
 		s.operationalProof = &operationalAdmissionProofHooks{stricter: operationalLimitRefuseAll{}}
+		if s.operationalRelease != f.service.operationalRelease || s.operationalRelease == "" {
+			t.Fatal("control: the second process does not present the release of the first")
+		}
 	})
 	if row := operationalAdmissionRowAt(t, f); row != before {
-		t.Fatalf("the new build changed the row: %+v -> %+v", before, row)
+		t.Fatalf("the second process changed the row: %+v -> %+v", before, row)
 	}
 	refused := newer.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
 	if refused.reason != reliablesubmit.OperationalDenied {
-		t.Fatalf("new build did not deny: %s", operationalResultText(refused))
+		t.Fatalf("the second process did not deny: %s", operationalResultText(refused))
 	}
 	out := f.service.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
-	assertOperationalCompleted(t, f, out, "old build after the new build joined")
-	t.Logf("new build denied (%s); old build on the same generation sent the job (%s)", operationalResultText(refused), operationalResultText(out))
+	assertOperationalCompleted(t, f, out, "first process after the second joined")
+	t.Logf("second process denied (%s); first process on the same generation sent the job (%s)", operationalResultText(refused), operationalResultText(out))
 }
