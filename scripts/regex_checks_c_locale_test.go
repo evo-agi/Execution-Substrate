@@ -95,6 +95,17 @@ func TestBashRegexLocaleScanJudgesItsShapes(t *testing.T) {
 		{"a negated match in a C-locale subshell", `if ! (LC_ALL=C; [[ $v =~ ^[0-9]+$ ]]); then exit 1; fi`, 1, nil},
 		{"two matches in one C-locale subshell", `(LC_ALL=C; [[ ! $a =~ ^[0-9]+$ || ! $b =~ ^[0-9]+$ ]])`, 2, nil},
 		{"a second match after the subshell closes", `(LC_ALL=C; [[ $a =~ ^[0-9]+$ ]]) && [[ $b =~ ^[0-9]+$ ]]`, 2, []string{bashRegexOutsideCLocale}},
+		{"a second match after a subshell closed with a blank before the parenthesis", `(LC_ALL=C; [[ $a =~ ^x$ ]] ) && [[ $b =~ ^[0-9]+$ ]]`, 2, []string{bashRegexOutsideCLocale}},
+		{"a second match after a subshell closed with a tab before the parenthesis", "(LC_ALL=C; [[ $a =~ ^x$ ]]\t) && [[ $b =~ ^[0-9]+$ ]]", 2, []string{bashRegexOutsideCLocale}},
+		{"a second match after a subshell that runs a command after its test", `(LC_ALL=C; [[ $a =~ ^x$ ]] || exit 1) && [[ $b =~ ^[0-9]+$ ]]`, 2, []string{bashRegexOutsideCLocale}},
+		{"a match in the first test of a subshell closed with a blank", `(LC_ALL=C; [[ $a =~ ^x$ ]] ) || exit 1`, 1, nil},
+		{"two subshells on one line", `(LC_ALL=C; [[ $a =~ ^x$ ]]) && (LC_ALL=C; [[ $b =~ ^[0-9]+$ ]])`, 2, nil},
+		// The subshell's C locale reaches the rest of it too, but the scan
+		// takes only the first test as proven: a later test, or a match after
+		// a bracket expression that ends in ]], is refused. Such a match is
+		// written as a test of its own.
+		{"a match in a second test of the same subshell", `(LC_ALL=C; [[ -n $a ]] && [[ $b =~ ^[0-9]+$ ]])`, 1, []string{bashRegexOutsideCLocale}},
+		{"a match after a bracket expression in the same test", `(LC_ALL=C; [[ $a =~ [[:space:]] || $b =~ ^x$ ]])`, 2, []string{bashRegexOutsideCLocale}},
 		{"another locale in the subshell", `(LC_ALL=C.UTF-8; [[ $v =~ ^[0-9]+$ ]])`, 1, []string{bashRegexOutsideCLocale}},
 		{"LC_ALL=C only as a command prefix", `LC_ALL=C [[ $v =~ ^[0-9]+$ ]]`, 1, []string{bashRegexOutsideCLocale}},
 		// A plain assignment would change the locale for the rest of the
@@ -197,7 +208,9 @@ var (
 
 // bashRegexLocaleProblems returns how many =~ the source holds outside
 // comments and what is wrong with them. A =~ is in the C locale when, on its
-// own line, it follows a "(LC_ALL=C; [[" that no "]])" has closed yet; or,
+// own line, it stands in the first test of a "(LC_ALL=C; [[" opening, that
+// is, no "]]" comes between that opening and it (the subshell cannot close
+// inside its first test, however the line goes on after it); or,
 // outside a heredoc, when an earlier line of the same function (opened at
 // the start of a line, closed by a line that starts with "}") is a local
 // that sets LC_ALL=C; or, inside a heredoc, when an earlier line of the same
@@ -303,7 +316,7 @@ func bashRegexLocaleProblems(source string) (int, []bashRegexLocaleProblem) {
 			sites++
 			before := line[:offset+at]
 			open := strings.LastIndex(before, bashCLocaleOpening)
-			inSubshell := open >= 0 && !strings.Contains(before[open:], "]])")
+			inSubshell := open >= 0 && !strings.Contains(before[open:], "]]")
 			if !scopeCLocale && !inSubshell {
 				outside = true
 			}
