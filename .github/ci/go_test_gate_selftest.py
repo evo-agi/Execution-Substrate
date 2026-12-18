@@ -4542,7 +4542,9 @@ class CombinePassesADraftOnlyWhenItsGateWasSkipped(unittest.TestCase):
                           event=event)
 
     def test_a_draft_whose_jobs_were_all_skipped_passes(self):
-        result = self.combined(JOBS_SKIPPED, DRAFT)
+        # The jobs in the other order than the message names them: the
+        # message sorts them, whatever order GitHub writes them in.
+        result = self.combined(dict(reversed(list(JOBS_SKIPPED.items()))), DRAFT)
         self.assertEqual(result.combined, 0, result.combine_output)
         self.assertEqual(
             result.combine_output,
@@ -4595,6 +4597,17 @@ class CombinePassesADraftOnlyWhenItsGateWasSkipped(unittest.TestCase):
                 result = self.combined(jobs, DRAFT)
                 self.assertEqual(result.combined, 1, result.combine_output)
                 self.assertIn("::error::test gate shards: " + problem, result.combine_output)
+                self.assertNotIn("a draft pull request", result.combine_output)
+
+    def test_a_draft_is_refused_a_wrong_shard_file_as_any_run(self):
+        # combine reads the list and the shard file before it looks at the
+        # draft, so a draft whose shard file is wrong ends with status 2 too.
+        for shards, reason in (("rest *\nrest gate:synth/a\n", "repeats the shard rest"),
+                               ("one gate:synth/a\n", "has no line whose unit is '*'")):
+            with self.subTest(shards=shards):
+                result = run_shards(SHARDED, SHARDED_LIST, shards, names=[], jobs=JOBS_SKIPPED, event=DRAFT)
+                self.assertEqual(result.combined, 2, result.combine_output)
+                self.assertRegex(result.combine_output, r"(?m)^::error::test gate list: .*" + re.escape(reason))
                 self.assertNotIn("a draft pull request", result.combine_output)
 
     def test_a_draft_whose_gate_ran_and_passed_passes_on_its_records(self):
