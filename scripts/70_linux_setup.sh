@@ -443,7 +443,7 @@ nomad_gossip_issue() {
   fi
   nomad_gossip_folder_ok "${dir}" || return 1
   key="$(openssl rand -base64 32)" || return 1
-  [[ "${key}" =~ ^[A-Za-z0-9+/]{43}=$ ]] || return 1
+  (LC_ALL=C; [[ "${key}" =~ ^[A-Za-z0-9+/]{43}=$ ]]) || return 1
   # The temporary file is in the keyring's folder, so the key never leaves it
   # and the rename below is atomic. mktemp -u only chooses its name; the file
   # is created below, after the traps that remove it.
@@ -820,6 +820,8 @@ nomad_curl() {
 # It reads the kernel's TCP tables, whose addresses are hex words in host byte
 # order; the supported hosts (x86_64, aarch64) are little-endian.
 require_nomad_listener() {
+  # The address check below matches in the C locale, where [0-9] is ASCII.
+  local LC_ALL=C
   local port
   local -a tables=()
   local table
@@ -874,7 +876,7 @@ bootstrap_nomad_acl() {
   local waited=0
 
   # Nomad answers "" while it elects a leader; only a named leader counts.
-  while ! { leader="$(nomad_curl --fail --silent "${NOMAD_HTTP_ADDR}/v1/status/leader" 2>/dev/null)" && [[ "${leader}" =~ ^\"[^\"]+\"$ ]]; }; do
+  while ! { leader="$(nomad_curl --fail --silent "${NOMAD_HTTP_ADDR}/v1/status/leader" 2>/dev/null)" && (LC_ALL=C; [[ "${leader}" =~ ^\"[^\"]+\"$ ]]); }; do
     if (( waited >= NOMAD_LEADER_WAIT_SECONDS )); then
       echo "nomad: no leader within ${NOMAD_LEADER_WAIT_SECONDS}s, so ACLs cannot be bootstrapped" >&2
       return 1
@@ -894,7 +896,7 @@ bootstrap_nomad_acl() {
     printf '%s\n' "${secret}" | sudo sh -c 'umask 077 && cat > "$1"' sh "${NOMAD_ACL_MANAGEMENT_TOKEN_FILE}"
     created=1
   fi
-  if [[ ! "${secret}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+  if (LC_ALL=C; [[ ! "${secret}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]); then
     echo "nomad acl: ${NOMAD_ACL_MANAGEMENT_TOKEN_FILE} does not hold one Nomad token" >&2
     return 1
   fi

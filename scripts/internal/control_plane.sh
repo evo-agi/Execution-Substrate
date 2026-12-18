@@ -163,7 +163,7 @@ control_plane_operator_user() {
 
   uid="$(id -u)" || return 1
   gid="$(id -g)" || return 1
-  if [[ ! "${uid}" =~ ^[0-9]+$ || ! "${gid}" =~ ^[0-9]+$ ]]; then
+  if (LC_ALL=C; [[ ! "${uid}" =~ ^[0-9]+$ || ! "${gid}" =~ ^[0-9]+$ ]]); then
     printf 'cannot run %s as the operator: id -u and id -g must print numeric IDs, got %q and %q\n' "${service}" "${uid}" "${gid}" >&2
     return 1
   fi

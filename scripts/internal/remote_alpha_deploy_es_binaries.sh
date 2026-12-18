@@ -134,7 +134,9 @@ remote_alpha_deploy_es_binaries_defaults() {
 
 remote_alpha_deploy_es_binaries_require_health_wait() {
   local seconds="${remote_alpha_deploy_es_binaries_health_wait_seconds}"
-  if [[ ! "${seconds}" =~ ^[0-9]{1,3}$ ]] || (( 10#${seconds} > remote_alpha_deploy_es_binaries_health_wait_seconds_limit )); then
+  # Taken only when the arithmetic says it is in range, so an arithmetic
+  # error refuses it; the C locale keeps [0-9] to ASCII digits.
+  if ! { (LC_ALL=C; [[ "${seconds}" =~ ^[0-9]{1,3}$ ]]) && (( 10#${seconds} <= remote_alpha_deploy_es_binaries_health_wait_seconds_limit )); }; then
     printf 'remote alpha ES binary deployment: the health wait must be a whole number of seconds from 0 to %s, not %q\n' \
       "${remote_alpha_deploy_es_binaries_health_wait_seconds_limit}" "${seconds}" >&2
     return 1
@@ -1308,7 +1310,7 @@ remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() {
   local go_program commit
   go_program="$(command -v go)" || return 1
   commit="$(remote_alpha_deploy_es_binaries_stage_git_commit)" || return 1
-  if [[ ! "${commit}" =~ ^[0-9a-f]{40}$ ]]; then
+  if (LC_ALL=C; [[ ! "${commit}" =~ ^[0-9a-f]{40}$ ]]); then
     echo "remote alpha ES binary deployment refused: ${REPO_ROOT} is not a git clone with a commit to deploy" >&2
     return 1
   fi

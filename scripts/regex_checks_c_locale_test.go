@@ -1,0 +1,386 @@
+package scripts_test
+
+import (
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// A bash regular expression (=~) is matched by the C library, where a range
+// such as [0-9] or [A-Za-z] follows the locale's collation order: under
+// en_US.UTF-8 on glibc, [0-9] also matches digits such as "٣" and "²", and
+// [A-Za-z] letters such as "á". Every =~ in the repository's bash therefore
+// runs in the C locale, in one of the shapes bashRegexLocaleProblems accepts.
+//
+// A check that refuses a value when the match fails OR an arithmetic test
+// says so ([[ ! $v =~ re ]] || (( v > max ))) lets the value through when the
+// arithmetic fails: (( 08 > 9 )) is an error, not true, and so is
+// [[ 08 -gt 9 ]], because bash reads a leading 0 as octal. A range check is
+// therefore written with the arithmetic as the condition that takes the
+// value, ! { (LC_ALL=C; [[ $v =~ re ]]) && (( 10#$v <= max )); }, so that an
+// arithmetic error refuses it, and with 10#, so that a leading 0 is decimal.
+// (backlog SCRIPT-LOCALE-2; strategy/duet-wave5-6-reports-triage.md §3.2.)
+func TestEveryBashRegexMatchRunsInTheCLocale(t *testing.T) {
+	sitesByFile := map[string]int{}
+	err := filepath.WalkDir(executionSubstrateRepoRoot, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if name := entry.Name(); name == ".git" || name == "testdata" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".sh") || !entry.Type().IsRegular() {
+			return nil
+		}
+		source, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(executionSubstrateRepoRoot, path)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		sites, problems := bashRegexLocaleProblems(string(source))
+		sitesByFile[rel] = sites
+		for _, problem := range problems {
+			t.Errorf("%s:%d: %s: %s", rel, problem.line, problem.why, problem.text)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The scan sees the checks this rule was written for, so it does not pass
+	// by reading nothing.
+	for _, rel := range []string{
+		"scripts/06_start_nomad.sh",
+		"scripts/72_supported_local_setup.sh",
+		"scripts/internal/remote_alpha_host_firewall.sh",
+		"scripts/internal/remote_alpha_deploy_es_binaries.sh",
+		"scripts/remote_alpha_operator.sh",
+	} {
+		if sitesByFile[rel] == 0 {
+			t.Errorf("the scan found no =~ in %s, which has range checks", rel)
+		}
+	}
+}
+
+// The shapes the scan claims to judge, each with the verdict it gives. It is
+// a text scan, not a bash parser: a =~ inside a quoted string or an eval is
+// judged as code, and a variable that holds an operator is not seen.
+func TestBashRegexLocaleScanJudgesItsShapes(t *testing.T) {
+	for _, tc := range []struct {
+		name, source string
+		sites        int
+		problems     []string // the why of each problem, in line order
+	}{
+		{"a bare match at the top level", `[[ $v =~ ^[0-9]+$ ]] || exit 1`, 1, []string{bashRegexOutsideCLocale}},
+		{"a bare match in a function", "f() {\n  [[ $v =~ ^[0-9]+$ ]]\n}", 1, []string{bashRegexOutsideCLocale}},
+		{"a match in a C-locale subshell", `(LC_ALL=C; [[ $v =~ ^[0-9]+$ ]]) || exit 1`, 1, nil},
+		{"a negated match in a C-locale subshell", `if ! (LC_ALL=C; [[ $v =~ ^[0-9]+$ ]]); then exit 1; fi`, 1, nil},
+		{"two matches in one C-locale subshell", `(LC_ALL=C; [[ ! $a =~ ^[0-9]+$ || ! $b =~ ^[0-9]+$ ]])`, 2, nil},
+		{"a second match after the subshell closes", `(LC_ALL=C; [[ $a =~ ^[0-9]+$ ]]) && [[ $b =~ ^[0-9]+$ ]]`, 2, []string{bashRegexOutsideCLocale}},
+		{"another locale in the subshell", `(LC_ALL=C.UTF-8; [[ $v =~ ^[0-9]+$ ]])`, 1, []string{bashRegexOutsideCLocale}},
+		{"LC_ALL=C only as a command prefix", `LC_ALL=C [[ $v =~ ^[0-9]+$ ]]`, 1, []string{bashRegexOutsideCLocale}},
+		{"a function with local LC_ALL=C first", "f() {\n  local LC_ALL=C\n  [[ $v =~ ^([0-9]+)$ ]] && echo \"${BASH_REMATCH[1]}\"\n}", 1, nil},
+		{"local LC_ALL=C among other locals", "f() {\n  local a LC_ALL=C b\n  [[ $v =~ ^[0-9]+$ ]]\n}", 1, nil},
+		{"local LC_ALL=C after the match", "f() {\n  [[ $v =~ ^[0-9]+$ ]]\n  local LC_ALL=C\n}", 1, []string{bashRegexOutsideCLocale}},
+		{"local LC_ALL=C in an earlier function", "f() {\n  local LC_ALL=C\n}\ng() {\n  [[ $v =~ ^[0-9]+$ ]]\n}", 1, []string{bashRegexOutsideCLocale}},
+		{"local LC_ALL=C in a comment", "f() {\n  # local LC_ALL=C\n  [[ $v =~ ^[0-9]+$ ]]\n}", 1, []string{bashRegexOutsideCLocale}},
+		{"a match in a heredoc under the function's local", "f() {\n  local LC_ALL=C\n  ssh host bash <<'EOF'\n[[ $v =~ ^[0-9]+$ ]]\nEOF\n}", 1, []string{bashRegexOutsideCLocale}},
+		{"a match in a heredoc in a C-locale subshell", "f() {\n  ssh host bash <<'EOF'\n(LC_ALL=C; [[ $v =~ ^[0-9]+$ ]])\nEOF\n}", 1, nil},
+		{"a match in a heredoc after export LC_ALL=C", "cat <<EOF\nexport LC_ALL=C\n[[ $v =~ ^[0-9]+$ ]]\nEOF", 1, nil},
+		{"a match after a tab-stripped heredoc ends", "f() {\n  local LC_ALL=C\n  cat <<-EOF\n\tx\n\tEOF\n  [[ $v =~ ^[0-9]+$ ]]\n}", 1, nil},
+		{"a comment that shows a match", `# [[ $v =~ ^[0-9]+$ ]] || (( v > 9 ))`, 0, nil},
+		{"OR joined to (( ))", `(LC_ALL=C; [[ ! $v =~ ^[0-9]+$ ]]) || (( v > 9 ))`, 1, []string{bashRegexOrArithmetic}},
+		{"OR joined to (( )) on the next line", "(LC_ALL=C; [[ ! $v =~ ^[0-9]+$ ]]) \\\n  || (( v > 9 ))", 1, []string{bashRegexOrArithmetic}},
+		{"OR joined to -gt inside the brackets", `(LC_ALL=C; [[ ! $v =~ ^[0-9]+$ || $v -gt 9 ]])`, 1, []string{bashRegexOrArithmetic}},
+		{"OR joined to -le in another test", `(LC_ALL=C; [[ ! $v =~ ^[0-9]+$ ]]) || [[ $v -le 9 ]]`, 1, []string{bashRegexOrArithmetic}},
+		{"a bare match OR joined to (( ))", `[[ ! $v =~ ^[0-9]+$ ]] || (( v > 9 ))`, 1, []string{bashRegexOutsideCLocale, bashRegexOrArithmetic}},
+		{"arithmetic that takes the value", `if ! { (LC_ALL=C; [[ $v =~ ^[0-9]{1,3}$ ]]) && (( 10#$v <= 9 )); }; then exit 1; fi`, 1, nil},
+		{"a match AND an arithmetic test", `(LC_ALL=C; [[ $v =~ ^[0-9]+$ && $v -gt 0 ]])`, 1, nil},
+		{"OR joined to a string test", `(LC_ALL=C; [[ ! $p =~ ^/[a-z]+$ || $p == */.. ]])`, 1, nil},
+		{"OR joined to a refusal", `(LC_ALL=C; [[ $v =~ ^[0-9]+$ ]]) || die "bad"`, 1, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sites, problems := bashRegexLocaleProblems(tc.source)
+			var whys []string
+			for _, problem := range problems {
+				whys = append(whys, problem.why)
+			}
+			if sites != tc.sites || !slices.Equal(whys, tc.problems) {
+				t.Fatalf("got %d sites and problems %q, want %d and %q", sites, whys, tc.sites, tc.problems)
+			}
+		})
+	}
+}
+
+const (
+	bashRegexOutsideCLocale = "=~ outside the C locale"
+	bashRegexOrArithmetic   = "a =~ check OR-joined to an arithmetic test, which an arithmetic error lets through"
+)
+
+type bashRegexLocaleProblem struct {
+	line      int
+	text, why string
+}
+
+var (
+	bashFunctionStart  = regexp.MustCompile(`^(function\s+)?[A-Za-z_][A-Za-z0-9_:.-]*\s*(\(\))?\s*\{\s*$`)
+	bashLocalCLocale   = regexp.MustCompile(`^\s*local(\s+[A-Za-z_][A-Za-z0-9_]*(=\S*)?)*\s+LC_ALL=C(\s|$)`)
+	bashExportCLocale  = regexp.MustCompile(`^\s*(export\s+)?LC_ALL=C\s*$`)
+	bashHeredocStart   = regexp.MustCompile(`<<(-?)\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?`)
+	bashOrArithmetic   = regexp.MustCompile(`\|\|[^|&;]*?(\(\(|\s-(eq|ne|lt|le|gt|ge)\s)`)
+	bashCLocaleOpening = "(LC_ALL=C; [["
+)
+
+// bashRegexLocaleProblems returns how many =~ the source holds outside
+// comments and what is wrong with them. A =~ is in the C locale when, on its
+// own line, it follows a "(LC_ALL=C; [[" that no "]])" has closed yet; or,
+// outside a heredoc, when an earlier line of the same function (opened at
+// the start of a line, closed by a "}" there) is a local that sets
+// LC_ALL=C; or, inside a heredoc, when an earlier line of the same heredoc
+// is "LC_ALL=C" or "export LC_ALL=C". A heredoc's body is a script of its
+// own, often run on another host, so the function's local does not reach
+// it.
+func bashRegexLocaleProblems(source string) (int, []bashRegexLocaleProblem) {
+	lines := strings.Split(source, "\n")
+	var problems []bashRegexLocaleProblem
+	sites := 0
+	inFunction, functionCLocale := false, false
+	var heredocs []struct {
+		tag   string
+		strip bool
+	}
+	heredocCLocale := false
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		inHeredoc := len(heredocs) > 0
+		if inHeredoc {
+			end := line
+			if heredocs[0].strip {
+				end = strings.TrimLeft(end, "\t")
+			}
+			if end == heredocs[0].tag {
+				heredocs = heredocs[1:]
+				heredocCLocale = false
+				continue
+			}
+			if bashExportCLocale.MatchString(line) {
+				heredocCLocale = true
+			}
+		} else {
+			switch {
+			case bashFunctionStart.MatchString(line):
+				inFunction, functionCLocale = true, false
+			case line == "}":
+				inFunction, functionCLocale = false, false
+			case inFunction && bashLocalCLocale.MatchString(line):
+				functionCLocale = true
+			}
+			for _, match := range bashHeredocStart.FindAllStringSubmatchIndex(line, -1) {
+				if match[0] > 0 && line[match[0]-1] == '<' {
+					continue // a here-string, <<<
+				}
+				heredocs = append(heredocs, struct {
+					tag   string
+					strip bool
+				}{line[match[4]:match[5]], match[3] > match[2]})
+			}
+		}
+		if strings.HasPrefix(strings.TrimSpace(line), "#") || !strings.Contains(line, "=~") {
+			continue
+		}
+		logical := line
+		for j := i; strings.HasSuffix(lines[j], "\\") && j+1 < len(lines); j++ {
+			logical = strings.TrimSuffix(logical, "\\") + lines[j+1]
+		}
+		scopeCLocale := functionCLocale && inFunction
+		if inHeredoc {
+			scopeCLocale = heredocCLocale
+		}
+		outside := false
+		for rest, offset := line, 0; ; {
+			at := strings.Index(rest, "=~")
+			if at < 0 {
+				break
+			}
+			sites++
+			before := line[:offset+at]
+			open := strings.LastIndex(before, bashCLocaleOpening)
+			if !scopeCLocale && (open < 0 || strings.Contains(before[open:], "]])")) {
+				outside = true
+			}
+			offset += at + 2
+			rest = line[offset:]
+		}
+		if outside {
+			problems = append(problems, bashRegexLocaleProblem{i + 1, strings.TrimSpace(line), bashRegexOutsideCLocale})
+		}
+		if first := strings.Index(logical, "=~"); bashOrArithmetic.MatchString(logical[first:]) {
+			problems = append(problems, bashRegexLocaleProblem{i + 1, strings.TrimSpace(logical), bashRegexOrArithmetic})
+		}
+	}
+	return sites, problems
+}
+
+// The four range checks that took a value when their arithmetic failed now
+// refuse a value with a non-ASCII digit, in the C locale and in a UTF-8
+// one, read a leading 0 as decimal, and hand later steps a plain decimal
+// number where they used the value as written. Before, under LC_ALL=C,
+// 0009, 059 and 08 passed the host firewall's 60-1800 s rollback check and
+// 08 passed the Nomad CPU override; under en_US.UTF-8, "١٢٠" passed the
+// rollback check and "²" the supported-local Nomad port.
+func TestRangeChecksRefuseNonASCIIDigitsAndReadLeadingZerosAsDecimal(t *testing.T) {
+	const utf8Locale = "en_US.UTF-8"
+	// The UTF-8 rows mean something only where bash's =~ outside the C locale
+	// takes these digits for [0-9]: on Linux, whose C library is glibc, that
+	// must hold; elsewhere (macOS answers no) the rows check only the
+	// refusal.
+	for _, digits := range []string{"١٢٠", "²", "٣", "０"} {
+		probe := exec.Command("bash", "-c", `if [[ "$1" =~ ^[0-9]{1,4}$ ]]; then printf matches; fi`, "_", digits)
+		probe.Dir = t.TempDir()
+		probe.Env = []string{"LC_ALL=" + utf8Locale, "PATH=" + os.Getenv("PATH")}
+		out, err := probe.Output()
+		switch {
+		case err != nil:
+			t.Fatalf("bash probe in %s: %v", utf8Locale, err)
+		case string(out) == "matches":
+		case runtime.GOOS == "linux":
+			t.Fatalf("bash in %s does not take %q for [0-9] here (is the locale installed?), so the UTF-8 rows would prove nothing", utf8Locale, digits)
+		default:
+			t.Logf("bash in %s on %s does not take %q for [0-9]; its rows check only the refusal", utf8Locale, runtime.GOOS, digits)
+		}
+	}
+
+	nomadConfig := filepath.Join(t.TempDir(), "nomad.hcl")
+	if err := os.WriteFile(nomadConfig, []byte("# test\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fakeBin, "nomad"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	type check struct {
+		name string
+		// run returns what the check took (the value later steps use) and
+		// whether it took it at all.
+		run      func(t *testing.T, locale, value string) (string, bool)
+		accepted map[string]string // value -> what later steps get
+		refused  []string
+	}
+	sourced := func(script string, extraEnv ...string) func(t *testing.T, locale, value string) (string, bool) {
+		return func(t *testing.T, locale, value string) (string, bool) {
+			t.Helper()
+			cmd := exec.Command("bash", "-c", script, "_", value)
+			cmd.Dir = t.TempDir()
+			cmd.Env = append([]string{"LC_ALL=" + locale, "PATH=" + os.Getenv("PATH"), "REPO_ROOT=" + executionSubstrateRepoRoot,
+				"HOME=" + cmd.Dir}, extraEnv...)
+			out, err := cmd.CombinedOutput()
+			// Only the script's last printf writes "took "; bash's own error
+			// messages may come before it.
+			if at := strings.LastIndex(string(out), "took "); err == nil && at >= 0 {
+				return string(out)[at+len("took "):], true
+			}
+			if _, exited := err.(*exec.ExitError); !exited {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			return string(out), false
+		}
+	}
+	checks := []check{
+		{
+			name: "host firewall rollback seconds",
+			run: sourced(`set -euo pipefail
+source "${REPO_ROOT}/scripts/internal/remote_alpha_host_firewall.sh"
+remote_alpha_host_firewall_defaults
+REMOTE_ALPHA_HOST_FIREWALL_ROLLBACK_SECONDS=$1
+remote_alpha_host_firewall_validate_numbers || exit 3
+printf 'took %s' "${REMOTE_ALPHA_HOST_FIREWALL_ROLLBACK_SECONDS}"`),
+			accepted: map[string]string{"60": "60", "0060": "60", "0180": "180", "180": "180", "1800": "1800"},
+			refused:  []string{"0009", "059", "08", "0059", "59", "1801", "18000", "", "١٢٠", "١٢٠٠", "٦٠", "６０"},
+		},
+		{
+			name: "ES binary deployment health wait",
+			run: sourced(`set -euo pipefail
+source "${REPO_ROOT}/scripts/internal/remote_alpha_deploy_es_binaries.sh"
+remote_alpha_deploy_es_binaries_health_wait_seconds=$1
+remote_alpha_deploy_es_binaries_require_health_wait || exit 3
+printf 'took %s' "$1"`),
+			accepted: map[string]string{"0": "0", "00": "00", "059": "059", "60": "60"},
+			refused:  []string{"61", "061", "0061", "", "١٢", "٣", "０", "²"},
+		},
+		{
+			name: "supported-local Nomad port",
+			run: sourced(`set -euo pipefail
+source "${REPO_ROOT}/scripts/72_supported_local_setup.sh"
+SUPPORTED_LOCAL_NOMAD_PORT=$1
+SUPPORTED_LOCAL_NOMAD_CACERT=relative
+preflight_supported_local_setup_nomad_acl "$PWD" 2>err || true
+if grep -q 'must be a TCP port number' err; then exit 3; fi
+printf 'took %s' "$1"`),
+			accepted: map[string]string{"4646": "4646", "65535": "65535", "1": "1"},
+			refused:  []string{"0", "08", "65536", "", "²", "٣٣", "٤٦٤٦", "０"},
+		},
+		{
+			name: "Nomad client CPU override",
+			run: func(t *testing.T, locale, value string) (string, bool) {
+				t.Helper()
+				dir := t.TempDir()
+				cmd := exec.Command("bash", repoPath("scripts/06_start_nomad.sh"))
+				cmd.Dir = dir
+				cmd.Env = []string{"LC_ALL=" + locale, "PATH=" + fakeBin + ":" + os.Getenv("PATH"), "NOMAD_CONFIG=" + nomadConfig,
+					"NOMAD_CLIENT_CPU_TOTAL_COMPUTE=" + value, "BRINGUP_DIR=" + dir}
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					if _, exited := err.(*exec.ExitError); !exited {
+						t.Fatalf("%v\n%s", err, out)
+					}
+					if !strings.Contains(string(out), "NOMAD_CLIENT_CPU_TOTAL_COMPUTE must be a positive integer when set") {
+						t.Fatalf("refused for another reason:\n%s", out)
+					}
+					return string(out), false
+				}
+				override, err := os.ReadFile(filepath.Join(dir, "nomad-client-overrides.hcl"))
+				if err != nil {
+					t.Fatalf("no override written: %v\n%s", err, out)
+				}
+				got, ok := strings.CutPrefix(string(override), "client {\n  cpu_total_compute = ")
+				got, ok2 := strings.CutSuffix(got, "\n}\n")
+				if !ok || !ok2 {
+					t.Fatalf("override %q", override)
+				}
+				return got, true
+			},
+			accepted: map[string]string{"8": "8", "08": "8", "010": "10", "2000": "2000", "999999999": "999999999"},
+			refused:  []string{"0", "00", "-1", "1e3", "1234567890", "٣", "٣٠٠٠", "²", "０"},
+		},
+	}
+	for _, c := range checks {
+		for _, locale := range []string{"C", utf8Locale} {
+			t.Run(c.name+"/"+locale, func(t *testing.T) {
+				t.Parallel()
+				for value, want := range c.accepted {
+					if got, ok := c.run(t, locale, value); !ok || got != want {
+						t.Errorf("%q: took=%v, later steps get %q; want it taken as %q", value, ok, got, want)
+					}
+				}
+				for _, value := range c.refused {
+					if got, ok := c.run(t, locale, value); ok {
+						t.Errorf("%q was taken (later steps get %q); want it refused", value, got)
+					}
+				}
+			})
+		}
+	}
+}
