@@ -9,12 +9,14 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 
 	"execution-substrate/egs/app"
 	"execution-substrate/egs/config"
+	"execution-substrate/egs/contract"
 )
 
 // The revocation runbook (.runbooks/system/Governed Execution ES Revoke An
@@ -315,6 +317,18 @@ type (
 	noRuntimeTrust struct{}
 	// rawFile is the whole file.
 	rawFile string
+	// topLevel adds one field at the top of the file, beside a runtime_trust
+	// with empty revoked lists.
+	topLevel struct {
+		name  string
+		value any
+	}
+	// publicationField adds one field under publication, beside a
+	// runtime_trust with empty revoked lists.
+	publicationField struct {
+		name  string
+		value any
+	}
 )
 
 func (r *revocationRunbookRig) file(t *testing.T, file any) string {
@@ -330,6 +344,19 @@ func (r *revocationRunbookRig) file(t *testing.T, file any) string {
 		return r.write(t, r.doc(nil))
 	case rawFile:
 		return r.writeRaw(t, string(file))
+	case topLevel:
+		doc := r.doc(runbookLists([]any{}, []any{}))
+		doc[file.name] = file.value
+		return r.write(t, doc)
+	case publicationField:
+		doc := r.doc(runbookLists([]any{}, []any{}))
+		publication := map[string]any{}
+		for key, value := range doc["publication"].(map[string]any) {
+			publication[key] = value
+		}
+		publication[file.name] = file.value
+		doc["publication"] = publication
+		return r.write(t, doc)
 	default:
 		t.Fatalf("a case's file has type %T", file)
 		return ""
@@ -925,6 +952,16 @@ func TestRevocationRunbookCheckReportsTheListProblems(t *testing.T) {
 		{"unknown field", map[string]any{"signer_policy": map[string]any{"allowed_signers": []any{runbookAGSKeyID}, "revoked_signers": []any{}}, "artifact_policy": map[string]any{"revoked_artifacts": []any{}}, "extra": 1}, []string{"unknown field in runtime_trust: extra", "check finished"}, 0, egsRefuses},
 		{"unknown field in signer_policy", map[string]any{"signer_policy": map[string]any{"allowed_signers": []any{runbookAGSKeyID}, "revoked_signers": []any{}, "extra": 1}, "artifact_policy": map[string]any{"revoked_artifacts": []any{}}}, []string{"unknown field in runtime_trust.signer_policy: extra", "check finished"}, 0, egsRefuses},
 		{"unknown field in artifact_policy", map[string]any{"signer_policy": map[string]any{"allowed_signers": []any{runbookAGSKeyID}, "revoked_signers": []any{}}, "artifact_policy": map[string]any{"revoked_artifacts": []any{}, "extra": 1}}, []string{"unknown field in runtime_trust.artifact_policy: extra", "check finished"}, 0, egsRefuses},
+		// Fields at the top of the file and under publication (red-team A of
+		// PR #127, RT127-3). A name that differs from a real one only in
+		// letter case is one EGS starts with: it reads it as that field.
+		{"unknown field at the top", topLevel{"extra", 1}, []string{"unknown field: extra", "check finished"}, 0, egsRefuses},
+		{"unknown field in publication", publicationField{"extra", 1}, []string{"unknown field in publication: extra", "check finished"}, 0, egsRefuses},
+		{"runtime_trust in another letter case", topLevel{"Runtime_Trust", runbookLists([]any{}, []any{})}, []string{"unknown field: Runtime_Trust", "check finished"}, 0, egsStarts},
+		{"publication in another letter case", topLevel{"Publication", rig.base["publication"]}, []string{"unknown field: Publication", "check finished"}, 0, egsStarts},
+		{"update_revision in another letter case", publicationField{"Update_Revision", 9}, []string{"unknown field in publication: Update_Revision", "check finished"}, 0, egsStarts},
+		{"a policy in another letter case", map[string]any{"signer_policy": map[string]any{"allowed_signers": []any{runbookAGSKeyID}, "revoked_signers": []any{}}, "artifact_policy": map[string]any{"revoked_artifacts": []any{}}, "Artifact_Policy": map[string]any{"revoked_artifacts": []any{}}}, []string{"unknown field in runtime_trust: Artifact_Policy", "check finished"}, 0, egsStarts},
+		{"a list in another letter case", map[string]any{"signer_policy": map[string]any{"allowed_signers": []any{runbookAGSKeyID}, "revoked_signers": []any{}}, "artifact_policy": map[string]any{"revoked_artifacts": []any{}, "Revoked_Artifacts": []any{}}}, []string{"unknown field in runtime_trust.artifact_policy: Revoked_Artifacts", "check finished"}, 0, egsStarts},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -953,4 +990,38 @@ func TestRevocationRunbookCheckReportsTheListProblems(t *testing.T) {
 			t.Fatalf("check on invalid JSON: exit %d, output %q", code, output)
 		}
 	})
+}
+
+// The check names as unknown every field at the top of egs.json and under
+// publication that EGS's config does not decode by its exact name, so its
+// two lists of names must be the ones EGS decodes. A field EGS gains, or
+// one the check misses, fails here (red-team A of PR #127, RT127-3).
+func TestRevocationRunbookCheckKnowsEGSsFieldNames(t *testing.T) {
+	t.Parallel()
+	check := loadRevocationRunbookPrograms(t).check
+	for _, tc := range []struct {
+		pattern string
+		decoded reflect.Type
+	}{
+		{`set\(doc\) - \{([^}]*)\}`, reflect.TypeOf(config.Config{})},
+		{`set\(publication\) - \{([^}]*)\}`, reflect.TypeOf(contract.PublicationMetadata{})},
+	} {
+		match := regexp.MustCompile(tc.pattern).FindAllStringSubmatch(check, -1)
+		if len(match) != 1 {
+			t.Fatalf("the check has %d sets matching %s, want 1", len(match), tc.pattern)
+		}
+		var named []string
+		for _, quoted := range strings.Split(match[0][1], ", ") {
+			named = append(named, strings.Trim(quoted, `"`))
+		}
+		var decoded []string
+		for i := 0; i < tc.decoded.NumField(); i++ {
+			decoded = append(decoded, strings.Split(tc.decoded.Field(i).Tag.Get("json"), ",")[0])
+		}
+		slices.Sort(named)
+		slices.Sort(decoded)
+		if !reflect.DeepEqual(named, decoded) {
+			t.Fatalf("the check knows %q for %s, EGS decodes %q", named, tc.decoded, decoded)
+		}
+	}
 }
