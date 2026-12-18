@@ -315,8 +315,8 @@ func TestRegistryAnswersAreReadWithinTheBound(t *testing.T) {
 	if client.checkReady(context.Background()) {
 		t.Fatal("a health answer longer than the bound counts as healthy")
 	}
-	if padded.read > maxRegistryAnswerBytes {
-		t.Fatalf("AGS read %d bytes of the health answer, want at most %d", padded.read, maxRegistryAnswerBytes)
+	if padded.read > maxRegistryAnswerBytes+1 {
+		t.Fatalf("AGS read %d bytes of the health answer, want at most %d", padded.read, maxRegistryAnswerBytes+1)
 	}
 	// The same answer within the bound is healthy, so the check above has
 	// power.
@@ -386,6 +386,80 @@ func TestTheLogFieldCutIsExact(t *testing.T) {
 		events := registryFailureEvents(t, buffer)
 		if len(events) != 1 || events[0]["error"] != value[:maxLogFieldBytes] {
 			t.Fatalf("field of %d bytes: logged %v, want it whole up to %d bytes and cut there", len(value), events, maxLogFieldBytes)
+		}
+	}
+}
+
+// contracts.md section 5: AGS does not read the fields of a refusal longer
+// than maxRegistryAnswerBytes, and a health answer counts as healthy only when
+// it is no longer and holds one JSON document with nothing after it but white
+// space. Red-team E on #117 (RT117-3) found both read from the first part of
+// a longer answer: ARS's conflict document followed by padding was answered
+// 409, and its error and digest were logged; a healthy document followed by
+// padding counted as healthy.
+func TestAGSReadsNoFieldOfALongerRegistryAnswer(t *testing.T) {
+	artifactDigest := registrationTestArtifactDigest(t)
+	conflict := alreadyRegisteredAnswer(artifactDigest)
+	for _, extra := range []int{0, 1} {
+		answer := conflict + strings.Repeat(" ", maxRegistryAnswerBytes-len(conflict)+extra)
+		buffer := captureLog(t)
+		publishErr, _ := publishAgainstRegistry(t, http.StatusCreated, http.StatusConflict, answer)
+		events := registryFailureEvents(t, buffer)
+		if extra == 0 {
+			if publishErr == nil || publishErr.Status != http.StatusConflict || publishErr.Code != codeArtifactConflict {
+				t.Fatalf("conflict answer of exactly %d bytes: got %+v, want 409 %s", len(answer), publishErr, codeArtifactConflict)
+			}
+			continue
+		}
+		if publishErr == nil || publishErr.Status != http.StatusServiceUnavailable || publishErr.Code != codeDependencyError {
+			t.Fatalf("conflict answer of %d bytes: got %+v, want 503 %s", len(answer), publishErr, codeDependencyError)
+		}
+		if len(events) != 1 || events[0]["answer_truncated"] != true || events[0]["registry_error"] != nil || events[0]["registry_digest"] != nil {
+			t.Fatalf("conflict answer of %d bytes: logged %v, want it cut and no field read", len(answer), events)
+		}
+	}
+
+	// An upload refusal whose error and digest come first, then padding past
+	// the bound: neither is logged. The same refusal within the bound logs
+	// both, so the check has power.
+	refusal := `{"error":"` + registryInternalDetail + `","digest":"` + registryAnswerDigest + `"}`
+	for _, extra := range []int{0, 1} {
+		buffer := captureLog(t)
+		transport := &answeringTransport{
+			statuses: map[string]int{"PUT /v1/blobs/": http.StatusInternalServerError, "POST /v1/artifacts:register": http.StatusCreated},
+			answered: "PUT /v1/blobs/",
+			body:     newEndlessAnswer(refusal, maxRegistryAnswerBytes+extra),
+		}
+		if publishErr, _ := publishToRegistryURL(t, "https://registry.invalid", &http.Client{Transport: transport}); publishErr == nil || publishErr.Status != http.StatusServiceUnavailable {
+			t.Fatalf("upload refusal of %d bytes: got %+v, want 503", maxRegistryAnswerBytes+extra, publishErr)
+		}
+		events := registryFailureEvents(t, buffer)
+		read := events[0]["registry_error"] == registryInternalDetail && events[0]["registry_digest"] == registryAnswerDigest
+		if len(events) != 1 || read != (extra == 0) {
+			t.Fatalf("upload refusal of %d bytes: logged %v, want its fields only when it is not longer than %d bytes", maxRegistryAnswerBytes+extra, events, maxRegistryAnswerBytes)
+		}
+	}
+
+	healthy := `{"status":"healthy","ready":true}`
+	for name, c := range map[string]struct {
+		body    string
+		healthy bool
+	}{
+		"healthy document, white space up to the bound":     {healthy + strings.Repeat(" ", maxRegistryAnswerBytes-len(healthy)), true},
+		"healthy document, white space past the bound":      {healthy + strings.Repeat(" ", maxRegistryAnswerBytes-len(healthy)+1), false},
+		"healthy document, then text that is not JSON":      {healthy + " not json", false},
+		"healthy document, then a second document":          {healthy + healthy, false},
+		"healthy document, then a newline":                  {healthy + "\n", true},
+		"healthy document, padding, then text past bound":   {healthy + strings.Repeat(" ", 70<<10) + "not json", false},
+		"healthy document, padding, then text within bound": {healthy + strings.Repeat(" ", 1<<10) + "not json", false},
+		"healthy fields, then a ready of the wrong type":    {`{"status":"healthy","ready":true,"ready":"yes"}`, false},
+	} {
+		client := &dependencyClient{
+			baseURL: mustParseURL(t, "https://registry.invalid"),
+			client:  &http.Client{Timeout: time.Minute, Transport: &answeringTransport{statuses: map[string]int{"GET /health": http.StatusOK}, answered: "GET /health", body: newEndlessAnswer(c.body, len(c.body))}},
+		}
+		if got := client.checkReady(context.Background()); got != c.healthy {
+			t.Fatalf("%s (%d bytes): healthy = %v, want %v", name, len(c.body), got, c.healthy)
 		}
 	}
 }

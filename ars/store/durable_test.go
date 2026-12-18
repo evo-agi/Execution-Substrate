@@ -71,6 +71,7 @@ func clearSyncFailure(t *testing.T) {
 	forgetRecords := func() {
 		firstSyncFailure.Store(nil)
 		markerDirs = nil
+		pendingRegistration, withheldRegistrations = "", nil
 		if runtimeRecord != nil {
 			_ = runtimeRecord.Close()
 		}
@@ -444,11 +445,11 @@ func TestASyncThatStartsAfterAFailureIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer directory.Close()
-	if err := syncOne(directory); err == nil || err.Error() != "synthetic sync failure" {
+	if err := syncOne(directory, false); err == nil || err.Error() != "synthetic sync failure" {
 		t.Fatalf("first sync = %v, want the synthetic failure", err)
 	}
 	var refusal EarlierSyncFailedError
-	if err := syncOne(directory); !errors.As(err, &refusal) {
+	if err := syncOne(directory, false); !errors.As(err, &refusal) {
 		t.Fatalf("sync after the failure = %v, want the refusal", err)
 	}
 	if len(*records) != 1 {

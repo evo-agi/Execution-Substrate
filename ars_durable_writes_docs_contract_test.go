@@ -47,10 +47,15 @@ func TestARSDurableWritesDocsContract(t *testing.T) {
 		"Only ARS's identity may be able to write the runtime directory and the runtime record: ARS does not start when group or others can write either of them, because another account could then clear a failure ARS recorded there, and an ARS restarted in the same boot would write again.",
 		"ARS checks only their mode bits. On Linux an access ACL that grants write shows in them, through the ACL's mask; whether a macOS ACL on a directory that Docker Desktop shares does is not tested. ARS checks neither who owns the directory or the record nor the directories above the runtime directory, although an account that owns either could change its mode while ARS starts.",
 		"The bring-up storage check, which runs on the host and sees the real owner, refuses a runtime directory that is a symbolic link or that an account other than ARS's identity or root owns, and a runtime record that an account other than ARS's identity owns. ARS's own owner check waits for a run on Docker Desktop that shows which owner ARS sees for these files in its container.",
-		"An ARS started while any of these records names the current boot keeps its writes stopped and serves reads; one started after a reboot finds an earlier boot's ID in them, or a runtime record the reboot cleared, removes the marker files, empties the runtime record and writes again, with no step from the operator.",
+		"An ARS started while any of these records names the current boot keeps its writes stopped and serves reads, except a registration it answered with `500`; one started after a reboot finds an earlier boot's ID in them, or a runtime record the reboot cleared, removes the marker files, empties the runtime record and writes again, with no step from the operator.",
+		"A failed sync can leave on the disk a registration ARS answered with `500`: once ARS renamed a new index into place, the sync of the index directory, or another write's sync before that one succeeded, can still fail.",
+		"Each record therefore also names the artifact digest of a registration whose index write was under way when the sync failed (`failed_registration`), and an ARS started with its writes stopped serves the index without that registration and logs `ARS does not serve the registration of <digest>, which it answered with a failure when a sync failed; publish it again once the host rebooted`.",
+		"After a reboot ARS serves what the disk holds, that registration included when its index reached the disk: what a failed sync did not write is unknown.",
+		"The publisher, whom AGS answered `503`, publishes again; ARS answers that as registered when the registration that reached the disk has the same digests, and as a conflict (`409`) when it has others.",
+		"Artifact reads become visible only after successful registration, or, for a registration ARS answered with `500` after a failed sync, after a reboot of the host when its index reached the disk (the sync rule above).",
 		"Where ARS cannot read a boot ID in the kernel's form (a host without that file, such as macOS for an ARS that runs there directly), or a record names none, ARS cannot see a reboot: its log line then ends `reboot the host, then remove <files> and restart ARS`, and its writes stay stopped until the operator has removed the files it names.",
 		"For each record ARS could not write, it logs `ARS could not record its stopped writes in <file> (<error>); reboot the host before ARS restarts`, and it keeps its writes stopped while it runs.",
-		"When it could write none of them, nothing carries the stop over a restart: an ARS restarted in the same boot then writes again, and only a reboot before that restart prevents it.",
+		"When it could write none of them, nothing carries the stop over a restart: an ARS restarted in the same boot then writes again, and serves the index it finds, and only a reboot before that restart prevents it.",
 		"That takes the runtime record being lost, its directory removed while ARS runs, at the same time as both storage directories refusing their marker.",
 		"ARS opens a directory for reading to sync it, so it needs read permission on the index directory and on every directory under `storage.root_dir`; the bring-up storage check lists both",
 	)
@@ -197,6 +202,8 @@ if not stat.S_ISDIR(runtime_info.st_mode):`,
 	recordPath := filepath.Join(runtimeDir, runtimeRecordName)
 	record, err := os.OpenFile(recordPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)`,
 		`if _, err := record.WriteAt(page, 0); err != nil {`,
+		`marker := syncFailureMarker{BootID: bootID, Error: err.Error(), FailedRegistration: pendingRegistration}`,
+		"FailedRegistration string `json:\"failed_registration,omitempty\"`",
 		`	if runtimeRecord != nil {
 		recorded(runtimeRecordPath, writeRuntimeRecord(runtimeRecord, runtimeRecordPath, runtimeRecordPage(marker)))
 	}
@@ -216,8 +223,15 @@ if not stat.S_ISDIR(runtime_info.st_mode):`,
 	)
 	assertContainsAll(t, "ars/index/fileindex.go index written again at startup", mustRead(t, "ars/index/fileindex.go"),
 		`if syncFailure() == nil {
-		if err := writeIndexFile(path, data, ".artifact-index-", filepath.Dir(path)); err != nil {
-			return nil, fmt.Errorf("write artifact index again: %w", err)`,
+		if err := writeIndexFile(path, data, ".artifact-index-", filepath.Dir(path), ""); err != nil {
+			return nil, fmt.Errorf("write artifact index again: %w", err)
+		}
+	} else {
+		for _, artifactDigest := range withheldRegistrations() {
+			if _, held := entries[artifactDigest]; held {
+				delete(entries, artifactDigest)
+				log.Printf("ARS does not serve the registration of %s, which it answered with a failure when a sync failed; publish it again once the host rebooted", artifactDigest)`,
+		`if err := writeIndexFile(path, payload, ".artifact-index-", filepath.Dir(path), artifactDigest); err != nil {`,
 		`if err := syncFailure(); err != nil {
 		return false, err
 	}`,

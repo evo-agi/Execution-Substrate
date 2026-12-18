@@ -50,6 +50,10 @@ type syncMarkerCase struct {
 	// needs says what the case cannot run without: "boot ID", or "boot ID,
 	// not root" for a directory that a root process could still write in.
 	needs string
+	// withheld says that the records name the seeded artifact as the
+	// registration the failed process was writing, so a stopped ARS must not
+	// serve it; every other ARS that starts serves it.
+	withheld bool
 }
 
 // syncMarkerLayout is the box's: the index in the state root and the blobs
@@ -116,6 +120,39 @@ var syncMarkerCases = map[string]syncMarkerCase{
 		t.Cleanup(func() { _ = os.Chmod(l.seeded.RootDir, 0o755) })
 		return []string{current, older}, nil
 	}},
+	// This boot's runtime record names the seeded artifact as the
+	// registration the failed process was writing: a stopped ARS does not
+	// serve it.
+	"failed-registration": {needs: "boot ID", want: "stopped", withheld: true, place: func(t *testing.T, l syncMarkerLayout, bootID string) ([]string, []string) {
+		path := filepath.Join(l.runtimeDir, "ars-sync-state")
+		payload, err := json.Marshal(map[string]string{"boot_id": bootID, "error": "sync " + l.indexDir + ": input/output error", "failed_registration": l.seeded.ArtifactDigest})
+		if err != nil {
+			t.Fatal(err)
+		}
+		record := []byte(strings.Repeat(" ", 4096))
+		copy(record, payload)
+		if err := os.WriteFile(path, record, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return []string{path}, nil
+	}},
+	// An earlier boot's markers name it: after the reboot ARS writes again
+	// and serves what the disk holds.
+	"failed-registration-earlier-boot": {needs: "boot ID", want: "writes", place: func(t *testing.T, l syncMarkerLayout, bootID string) ([]string, []string) {
+		var removed []string
+		for _, dir := range []string{l.seeded.RootDir, l.indexDir} {
+			path := filepath.Join(dir, ".ars-sync-failed")
+			payload, err := json.Marshal(map[string]string{"boot_id": earlierBootID, "error": "sync " + l.indexDir + ": input/output error", "failed_registration": l.seeded.ArtifactDigest})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, payload, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			removed = append(removed, path)
+		}
+		return nil, removed
+	}},
 	// A runtime directory that is missing: ARS does not start.
 	"no-runtime-directory": {want: "refused", place: func(t *testing.T, l syncMarkerLayout, bootID string) ([]string, []string) {
 		if err := os.Remove(l.runtimeDir); err != nil {
@@ -129,8 +166,10 @@ var syncMarkerCases = map[string]syncMarkerCase{
 // in a marker in the storage root and in the index directory. An ARS started
 // in the same boot with any one of them keeps its writes stopped: health
 // unhealthy, an upload answered 500, and the index not written again, while
-// it still serves reads. An ARS started after a reboot (another boot ID in
-// the markers) removes them and writes again. ARS does not start when it
+// it still serves reads, except a registration the records name as the one
+// the failed process was writing. An ARS started after a reboot (another
+// boot ID in the markers) removes them, writes again and serves what the
+// disk holds. ARS does not start when it
 // cannot remove an earlier boot's marker or open its runtime record. Each
 // case runs in a process of its own, because a stop is process-wide.
 func TestARSStartsWithItsWritesStoppedUntilTheHostRebooted(t *testing.T) {
@@ -231,6 +270,11 @@ func runSyncMarkerChild(t *testing.T, c syncMarkerCase) {
 	read.Body.Close()
 	if read.StatusCode != http.StatusOK {
 		t.Fatalf("read of a stored blob answered %d, want 200 either way", read.StatusCode)
+	}
+	discovery := doRequest(t, service.Addr(), http.MethodGet, "/v1/artifacts/"+seeded.ArtifactDigest+"/discovery", reader)
+	discovery.Body.Close()
+	if wantDiscovery := map[bool]int{false: http.StatusOK, true: http.StatusNotFound}[c.withheld]; discovery.StatusCode != wantDiscovery {
+		t.Fatalf("discovery of the seeded artifact answered %d, want %d", discovery.StatusCode, wantDiscovery)
 	}
 	indexAfter, err := os.Stat(seeded.IndexPath)
 	if err != nil {
