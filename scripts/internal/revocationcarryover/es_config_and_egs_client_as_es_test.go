@@ -896,7 +896,7 @@ func TestFollowsEveryPlaceESReadsItsParts(t *testing.T) {
 		// no running ES, which checkInEffect reports. The command reads no
 		// Nomad setting and asks EGS once, so the limit changes nothing it
 		// reads.
-		"es/config/config.go (Config).Validate reads c.Dependencies.ExecutionGovernance in: if c.Dependencies.ExecutionGovernance.TimeoutSeconds+c.Nomad.TimeoutSeconds > MaxEGSAndNomadTimeoutSeconds {",
+		"es/config/config.go (Config).Validate reads c.Dependencies.ExecutionGovernance in: if c.Nomad.TimeoutSeconds > MaxEGSAndNomadTimeoutSeconds-c.Dependencies.ExecutionGovernance.TimeoutSeconds {",
 		"es/config/config.go (Config).Validate reads c.Verification.Provenance in: err := c.AdmissionPolicy.WorkloadGrants.validateAgainstConfig(\"admission_policy.workload_grants\", c.Verification.Provenance.KeyID, c.Authorization.AllowedSPIFFEPathPrefixes)",
 		"es/config/config.go (Config).Validate reads c.Verification.Provenance in: err := c.Verification.Provenance.Validate(\"verification.provenance\")",
 		"es/config/config.go (package level) tags Dependencies DependenciesConfig `json:\"dependencies\"`",
