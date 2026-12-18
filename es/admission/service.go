@@ -756,8 +756,11 @@ func (s *Service) currentTrustModel(ctx context.Context) (egscontract.RuntimeTru
 func (s *Service) acceptTrustModel(served egscontract.RuntimeTrustPolicy, sequence int64) error {
 	switch {
 	case sequence < s.trustSequence:
-		return fmt.Errorf("EGS serves trust sequence %d, older than sequence %d, which this ES already used: "+
-			"set EGS's update_revision above %d and restart EGS", sequence, s.trustSequence, s.trustSequence)
+		// A request whose answer EGS signed just before an update can reach
+		// this line after another request adopted the update: once is that
+		// race, and the request can be sent again. A repeat is EGS itself.
+		return fmt.Errorf("EGS served trust sequence %d, older than sequence %d, which this ES already used; "+
+			"if this line repeats, set EGS's update_revision above %d and restart EGS", sequence, s.trustSequence, s.trustSequence)
 	case sequence == s.trustSequence:
 		held, heldErr := s.trustModel.CanonicalBytes()
 		next, nextErr := served.CanonicalBytes()

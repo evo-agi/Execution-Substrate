@@ -191,6 +191,7 @@ const (
 	durableOperationPartRetentionState
 	durableOperationPartRetentionReason
 	durableOperationPartSyntheticDescriptor
+	durableOperationPartExpiryAuthenticator
 )
 
 func deriveDurableOperationDescriptor(mutation durableMutationRef, kind durableOperationKind, predecessor claimRevision, parts ...durableOperationInputPart) (durableLatestOperationDescriptor, error) {

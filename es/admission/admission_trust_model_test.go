@@ -215,8 +215,8 @@ func TestAdmissionNeverGoesBackToAnOlderTrustSequence(t *testing.T) {
 			t.Fatalf("%s under sequence 4 moved the newest to sequence %d", name, sequence)
 		}
 	}
-	want := "es admission: trust model unavailable: EGS serves trust sequence 4, older than sequence 5, which this ES already used: " +
-		"set EGS's update_revision above 5 and restart EGS\n"
+	want := "es admission: trust model unavailable: EGS served trust sequence 4, older than sequence 5, which this ES already used; " +
+		"if this line repeats, set EGS's update_revision above 5 and restart EGS\n"
 	if !strings.Contains(logs.String(), want) {
 		t.Fatalf("log %q does not hold %q", logs.String(), want)
 	}

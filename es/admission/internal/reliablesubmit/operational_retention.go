@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"time"
 
@@ -81,8 +82,11 @@ func (s OperationalExpirySkips) Total() int { return len(s.claims) + s.unverifia
 // row also fails the store's own check, which every writer turn runs: a call
 // that selects any other claim refuses and expires nothing until the row is
 // repaired, and a call whose only candidate is that row answers that nothing
-// changed. Claims holding evidence under keys the call cannot use (revoked,
-// or not registered as given) are not candidates at all; skips counts them.
+// changed. Claims under keys the call cannot use (other keys than the call's,
+// revoked, or not registered as given) are not candidates at all, whether
+// they hold evidence or not; skips counts them. Expiry binds into each row an
+// HMAC under the row's binding key (operationalExpiryAuthenticator), which
+// every expired answer checks, so it needs the row's keys.
 // A failed read of the key registry is a failure of the store and refuses the
 // call. A refused call still reports the claims it skipped before it refused.
 // A claim the turn finds changed since it was checked is left for a later
@@ -130,7 +134,7 @@ func (c *OperationalCustody) ExpireOperational(ctx context.Context, cutoff time.
 				!r.updatedAt.Before(cutoff) || r.revision != candidate.revision {
 				continue
 			}
-			next, err := expiredOperationalRecord(r, now)
+			next, err := expiredOperationalRecord(r, now, keys)
 			if err != nil {
 				return operationalTurnResult{kind: OperationalRefused, reason: operationalFailureReason(ctx, OperationalIntegrity)}
 			}
@@ -275,7 +279,7 @@ func (c *OperationalCustody) operationalTerminalVerifies(ctx context.Context, re
 	if err != nil || check == nil || !a.matchesOriginal(m) {
 		return false, nil
 	}
-	p, err := projectOperational(record, header)
+	p, err := projectOperational(record, header, keys)
 	if err != nil || ctx.Err() != nil {
 		return false, nil
 	}
@@ -329,9 +333,8 @@ func operationalExpiryKeysUsable(ctx context.Context, s *sqliteClaimStore, keys 
 	}
 }
 
-// operationalExpiryKeyFilter admits, among the claims holding a receipt or a
-// refusal record, only those written under the given keys, and only when the
-// registry holds those keys as active or retired.
+// operationalExpiryKeyFilter admits only the claims written under the given
+// keys, and only when the registry holds those keys as active or retired.
 type operationalExpiryKeyFilter struct {
 	usable bool
 	keys   PrivateReplayKeys
@@ -362,12 +365,12 @@ const sqliteSelectOperationalExpirySQL = `
 SELECT caller_ref, submit_key_ref, updated_at_unix_ns, claim_rowid FROM reliable_submit_claims
 WHERE codec_version=5 AND retention_state=1 AND updated_at_unix_ns < ?
   AND (updated_at_unix_ns > ? OR (updated_at_unix_ns = ? AND claim_rowid > ?))
-  AND (phase_tag NOT IN (6, 7) OR ` + sqliteOperationalExpiryKeyClause + `)
+  AND ` + sqliteOperationalExpiryKeyClause + `
 ORDER BY updated_at_unix_ns, claim_rowid LIMIT ?`
 
 const sqliteCountOperationalExpiryUnverifiableSQL = `
 SELECT count(*) FROM reliable_submit_claims
-WHERE codec_version=5 AND retention_state=1 AND updated_at_unix_ns < ? AND phase_tag IN (6, 7)
+WHERE codec_version=5 AND retention_state=1 AND updated_at_unix_ns < ?
   AND NOT ` + sqliteOperationalExpiryKeyClause
 
 func operationalExpiryUnverifiable(ctx context.Context, s *sqliteClaimStore, cutoff time.Time, filter operationalExpiryKeyFilter) (int, error) {
@@ -435,10 +438,12 @@ func operationalExpiryCandidates(ctx context.Context, s *sqliteClaimStore, cutof
 	return out, nil
 }
 
-// expiredOperationalRecord is operation 10 on an active codec-5 row: the next
-// revision, a fresh mutation, the retention state and reason, and nothing else.
-func expiredOperationalRecord(r durableClaimRecord, now time.Time) (durableClaimRecord, error) {
-	if r.codecVersion != durableClaimCodecVersionOperational || r.retention.state != durableRetentionActive {
+// expiredOperationalRecord is operation 10 on an active codec-5 row written
+// under keys: the next revision, a fresh mutation, the retention state and
+// reason, a descriptor binding the expiry HMAC X under keys, and nothing else.
+func expiredOperationalRecord(r durableClaimRecord, now time.Time, keys PrivateReplayKeys) (durableClaimRecord, error) {
+	if r.codecVersion != durableClaimCodecVersionOperational || r.retention.state != durableRetentionActive ||
+		!keys.valid || !progressKeysMatch(r.replay, keys) {
 		return durableClaimRecord{}, errInvalidDurableRecord
 	}
 	at := normalizeClaimTime(now)
@@ -449,16 +454,20 @@ func expiredOperationalRecord(r durableClaimRecord, now time.Time) (durableClaim
 	if err != nil {
 		return durableClaimRecord{}, err
 	}
-	latest, err := operationalExpiryDescriptor(mutation, r.revision)
-	if err != nil {
-		return durableClaimRecord{}, err
-	}
 	next := r.clone()
 	next.revision++
 	next.updatedAt = at
+	next.retention = durableRetentionFact{state: durableRetentionTombstoned, unavailableAt: someClaimTime(at), reason: operationalRetentionReason}
+	authenticator, err := operationalExpiryAuthenticator(keys, next)
+	if err != nil {
+		return durableClaimRecord{}, err
+	}
+	latest, err := operationalExpiryDescriptor(mutation, r.revision, authenticator)
+	if err != nil {
+		return durableClaimRecord{}, err
+	}
 	next.latestOperation = latest.clone()
 	next.lastMutation = latest.mutation.clone()
-	next.retention = durableRetentionFact{state: durableRetentionTombstoned, unavailableAt: someClaimTime(at), reason: operationalRetentionReason}
 	if err := next.validate(); err != nil {
 		return durableClaimRecord{}, err
 	}
@@ -466,12 +475,92 @@ func expiredOperationalRecord(r durableClaimRecord, now time.Time) (durableClaim
 }
 
 // operationalExpiryDescriptor is the latest-operation descriptor of
-// operation 10 after the predecessor revision: its only inputs are the
-// retention state and the reason. The reader recomputes it from the row.
-func operationalExpiryDescriptor(mutation durableMutationRef, predecessor claimRevision) (durableLatestOperationDescriptor, error) {
+// operation 10 after the predecessor revision: its inputs are the retention
+// state, the reason and the expiry HMAC X. Only a holder of the binding key
+// recomputes it (operationalExpiryAuthentic).
+func operationalExpiryDescriptor(mutation durableMutationRef, predecessor claimRevision,
+	authenticator [32]byte) (durableLatestOperationDescriptor, error) {
 	return deriveDurableOperationDescriptor(mutation, durableOperationTombstoneOrExpire, predecessor,
 		operationPartUint16(durableOperationPartRetentionState, uint16(durableRetentionTombstoned)),
-		operationPartString(durableOperationPartRetentionReason, operationalRetentionReason))
+		operationPartString(durableOperationPartRetentionReason, operationalRetentionReason),
+		operationPartBytes(durableOperationPartExpiryAuthenticator, authenticator[:]))
+}
+
+// operationalExpiryDomain labels the expiry HMAC X.
+const operationalExpiryDomain = "ESOHEXP1"
+
+// operationalExpiryAuthenticator is X of the expired row r: the HMAC-SHA-256
+// under the binding key over ESOHEXP1 and the preimage the handoff document
+// gives (§5, Preimages): the row's identity, its predecessor revision and
+// expiry time, and every column whose value the store's own check does not
+// fix. An expired row answers from its columns alone, and its evidence is not
+// checked again, so without X a writer of the database file who holds no key
+// could make a row answer as expired with any class (red-team C, RT112-1).
+func operationalExpiryAuthenticator(keys PrivateReplayKeys, r durableClaimRecord) ([32]byte, error) {
+	resolved, inapplicable, err := sqliteWitnessMasks(r.plan.Witness())
+	if err != nil || !keys.valid || r.progressRowID <= 0 || r.revision < 2 {
+		return [32]byte{}, errInvalidDurableRecord
+	}
+	d := r.replay
+	buf := binary.BigEndian.AppendUint64(nil, uint64(r.progressRowID))
+	buf = append(buf, r.claim.caller.ref.value...)
+	buf = append(buf, r.claim.submitKey.ref.value...)
+	buf = operationalAppendFrame(buf, r.plan.binding.ref.value)
+	buf = binary.BigEndian.AppendUint16(buf, uint16(resolved))
+	buf = binary.BigEndian.AppendUint16(buf, uint16(inapplicable))
+	buf = binary.BigEndian.AppendUint64(buf, uint64(r.createdAt.UnixNano()))
+	buf = operationalAppendTime(buf, r.assignedAt)
+	buf = binary.BigEndian.AppendUint64(buf, uint64(r.revision-1))
+	buf = binary.BigEndian.AppendUint64(buf, uint64(r.updatedAt.UnixNano()))
+	buf = binary.BigEndian.AppendUint16(buf, uint16(r.phase.tag))
+	buf = operationalAppendFrame(buf, r.phase.run.ref.value)
+	buf = operationalAppendFrame(buf, r.phase.receipt.ref.value)
+	for _, fact := range []durableEffectRefTime{r.effects.intent, r.effects.staging, r.effects.dispatch} {
+		buf = operationalAppendFrame(buf, fact.ref.ref.value)
+		buf = operationalAppendTime(buf, fact.at)
+	}
+	buf = binary.BigEndian.AppendUint16(buf, uint16(r.effects.provider.kind))
+	buf = operationalAppendFrame(buf, r.effects.provider.fact.ref.ref.value)
+	buf = operationalAppendTime(buf, r.effects.provider.fact.at)
+	buf = binary.BigEndian.AppendUint16(buf, uint16(r.effects.reconciliation.kind))
+	buf = operationalAppendFrame(buf, r.effects.reconciliation.fact.ref.ref.value)
+	buf = operationalAppendTime(buf, r.effects.reconciliation.fact.at)
+	buf = operationalAppendFrame(buf, []byte(d.ref))
+	buf = binary.BigEndian.AppendUint64(buf, uint64(d.size))
+	buf = append(buf, d.fileSHA[:]...)
+	buf = operationalAppendFrame(buf, []byte(d.bindingKeyID))
+	buf = append(buf, d.bindingKeyFP[:]...)
+	buf = operationalAppendFrame(buf, []byte(d.envelopeKeyID))
+	buf = append(buf, d.envelopeKeyFP[:]...)
+	buf = append(buf, d.intentMAC[:]...)
+	buf = append(buf, d.contextMAC[:]...)
+	return replayHMAC(keys.binding, operationalExpiryDomain, buf), nil
+}
+
+// operationalAppendTime appends T(t): u8 0 for an absent time, else u8 1 and
+// the u64 nanoseconds.
+func operationalAppendTime(buf []byte, t optionalClaimTime) []byte {
+	if !t.valid {
+		return append(buf, 0)
+	}
+	return binary.BigEndian.AppendUint64(append(buf, 1), uint64(t.unixNano()))
+}
+
+// operationalExpiryAuthentic reports whether the expired row r was expired by
+// a holder of its binding key: keys are the row's, and its descriptor is
+// operation 10 of its own mutation after the predecessor revision, binding
+// the retention state, the reason and X recomputed from the row under keys.
+// Every answer read from an expired row checks it first.
+func operationalExpiryAuthentic(keys PrivateReplayKeys, r durableClaimRecord) bool {
+	if r.retention.state == durableRetentionActive || !keys.valid || !progressKeysMatch(r.replay, keys) {
+		return false
+	}
+	authenticator, err := operationalExpiryAuthenticator(keys, r)
+	if err != nil {
+		return false
+	}
+	want, err := operationalExpiryDescriptor(r.lastMutation, r.revision-1, authenticator)
+	return err == nil && compareDurableLatestOperation(r.latestOperation, want) == durableOperationReplayExact
 }
 
 func (s *sqliteClaimStore) expireOperationalRow(ctx context.Context, conn *sql.Conn, before, next durableClaimRecord) (durableClaimRecord, error) {

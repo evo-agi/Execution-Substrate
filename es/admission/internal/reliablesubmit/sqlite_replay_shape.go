@@ -19,7 +19,7 @@ const (
 	sqliteSchema4SHA256 = "2ae4721c8526ed9b8de35fd3acdfa31448eae9b547ba8662a22ed130035f7c15"
 	sqliteSchema5SHA256 = "7d545c736a508293321e1f757c402144b05a7b194153226053717768960eae27"
 	sqliteSchema6SHA256 = "58fa2f65105d38e6b638619e67adf14c442b65cb0154865c30cc172cdb04bd06"
-	sqliteSchema7SHA256 = "f1865f1b5208fd236fa4b567f1c44ccd6e735013458738aa122d899b02d039e8"
+	sqliteSchema7SHA256 = "fa3e3f0ae8e4b3002ae83bdef26b0bbd787588df0e82fa718bfc36c86d2da5fb"
 )
 
 // SQLite reserves the literal ASCII prefix sqlite_ for internal objects.
