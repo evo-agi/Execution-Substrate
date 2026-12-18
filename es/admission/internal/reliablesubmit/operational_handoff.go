@@ -556,15 +556,19 @@ const (
 // OperationalExpiredClass is the outcome class an expired claim records.
 type OperationalExpiredClass uint8
 
+// Only evidence that expiry verified under the row's keys before it sealed the
+// row gives a definite class: a receipt or a refusal record. A row without a
+// dispatch marker carries no such evidence, and a writer of the database file
+// who holds no key can roll a live row back to that shape before expiry
+// (check 01 of PR #149), so it expires unknown.
 const (
 	OperationalNotExpired OperationalExpiredClass = iota
 	// OperationalExpiredAccepted: the row holds a receipt (phase 6).
 	OperationalExpiredAccepted
-	// OperationalExpiredNotAccepted: the row holds the refusal record (phase 7),
-	// or no dispatch marker, so its registration was never sent.
+	// OperationalExpiredNotAccepted: the row holds the refusal record (phase 7).
 	OperationalExpiredNotAccepted
-	// OperationalExpiredUnknown: the row holds a dispatch marker and neither
-	// a receipt nor a refusal record.
+	// OperationalExpiredUnknown: the row holds neither a receipt nor a
+	// refusal record, whether or not it holds a dispatch marker.
 	OperationalExpiredUnknown
 )
 
@@ -574,7 +578,7 @@ func operationalExpiredClass(r durableClaimRecord) OperationalExpiredClass {
 		return OperationalNotExpired
 	case r.phase.tag == durablePhaseAccepted:
 		return OperationalExpiredAccepted
-	case r.phase.tag == durablePhaseProvablyNotAcceptedAfterAssignment, !r.effects.dispatch.present():
+	case r.phase.tag == durablePhaseProvablyNotAcceptedAfterAssignment:
 		return OperationalExpiredNotAccepted
 	default:
 		return OperationalExpiredUnknown

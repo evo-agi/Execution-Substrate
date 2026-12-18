@@ -440,7 +440,10 @@ func TestOperationalHandoffExpiredClaimAnswersItsClass(t *testing.T) {
 		{"Accepted", "", reliablesubmit.OperationalExpiredAccepted, 6, 6},
 		{"Refused", "post-status-403", reliablesubmit.OperationalExpiredNotAccepted, 7, 6},
 		{"Unknown", "inconclusive", reliablesubmit.OperationalExpiredUnknown, 3, 5},
-		{"NeverSent", "", reliablesubmit.OperationalExpiredNotAccepted, 3, 3},
+		// A claim stopped before its marker never sent its registration, but
+		// holds no evidence of that which expiry could verify, so it
+		// expires unknown (check 01 of PR #149).
+		{"NeverSent", "", reliablesubmit.OperationalExpiredUnknown, 3, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := makeOperationalFixture(t, tc.mode)
@@ -621,7 +624,8 @@ func TestOperationalHandoffRefusalRaces(t *testing.T) {
 	t.Run("MarkerAfterExpiry", func(t *testing.T) {
 		// A staged claim expires before its marker is written. The marker
 		// write finds the expired row, nothing is sent, and the delivery
-		// answers the class of a claim that never sent its registration.
+		// answers the class that row records: unknown, as for every row
+		// without a receipt or a refusal record (check 01 of PR #149).
 		f := makeOperationalFixture(t, "")
 		posts, gets := f.countExchanges()
 		expired, expiry := 0, reliablesubmit.OperationalCheck{}
@@ -639,7 +643,7 @@ func TestOperationalHandoffRefusalRaces(t *testing.T) {
 		if expired != 1 || expiry.Disposition() != reliablesubmit.OperationalApplied {
 			t.Fatalf("expiry before the marker: count=%d disposition=%d reason=%d", expired, expiry.Disposition(), expiry.Reason())
 		}
-		if out.kind != operationalExpired || out.expired != reliablesubmit.OperationalExpiredNotAccepted || out.run != "" ||
+		if out.kind != operationalExpired || out.expired != reliablesubmit.OperationalExpiredUnknown || out.run != "" ||
 			out.operation != reliablesubmit.OperationalMark || out.write != reliablesubmit.OperationalStale || posts.Load() != 0 || gets.Load() != 0 {
 			t.Fatalf("marker after expiry: kind=%d class=%d operation=%d write=%d posts=%d", out.kind, out.expired, out.operation, out.write, posts.Load())
 		}
@@ -651,7 +655,7 @@ func TestOperationalHandoffRefusalRaces(t *testing.T) {
 			t.Fatalf("stored claim: %+v", state)
 		}
 		f.domain.proof = nil
-		if again := f.submit(); again.kind != operationalExpired || again.expired != reliablesubmit.OperationalExpiredNotAccepted || posts.Load() != 0 {
+		if again := f.submit(); again.kind != operationalExpired || again.expired != reliablesubmit.OperationalExpiredUnknown || posts.Load() != 0 {
 			t.Fatalf("resend: kind=%d class=%d posts=%d", again.kind, again.expired, posts.Load())
 		}
 		if posts, _, _ := f.receiver.counts(); posts != 0 {

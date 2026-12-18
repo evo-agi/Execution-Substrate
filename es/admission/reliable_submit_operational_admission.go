@@ -164,10 +164,14 @@ func operationalPolicySet(policies []admissionstate.Policy) (admissionPolicySet,
 // dependencies and the build settings with the git revision, but only what Go
 // reports: Go reads vcs.modified from git status, which does not show ignored,
 // excluded, assume-unchanged or skip-worktree files, and Go does not record
-// -overlay, -toolexec, or -ldflags under -trimpath. The executable's hash is
-// what tells two such builds apart. A build has a release only when its build
-// information names a git revision Go saw as clean (vcs=git, a 40- or
-// 64-character lowercase hexadecimal vcs.revision that is not all zero,
+// -overlay, -toolexec, or -ldflags under -trimpath. Nor does it show a
+// dependency edited in the module cache, or code that a -toolexec build left
+// in the build cache for later builds, and Go stamps a tree inside a
+// git-ignored folder of another checkout, a git worktree there with an
+// uncommitted edit included, with that checkout's revision. The executable's
+// hash is what tells two such builds apart. A build has a release only when
+// its build information names a git revision Go saw as clean (vcs=git, a 40-
+// or 64-character lowercase hexadecimal vcs.revision that is not all zero,
 // vcs.modified=false, each setting present once) and its executable could be
 // read. Any other build, a test binary included, gets "", and its admission
 // content has no digest. It reads the executable only for a build whose build
@@ -211,9 +215,9 @@ func lowerHex(s string) bool {
 // that is the file the process was started from, even after another file is
 // renamed over its path or the file is removed. Its bytes are the ones the
 // process started from only if nothing changed them since: Linux refuses to
-// open a running executable for writing through the mount it was started
-// from, but below an overlay mount, such as a container's root file system, a
-// write to the file in the lower directory goes through and is in the hash.
+// open a running executable for writing, but below an overlay mount, such as a
+// container's root file system, a write to its file in the overlay's lower or
+// upper directory goes through and is in the hash.
 // Where there is no /proc/self/exe, macOS included, it returns an error, and
 // the build has no release.
 func runningExecutableSHA256() (string, error) {

@@ -79,6 +79,38 @@ func TestOperationalExpiryDuringAnAcceptedRegistration(t *testing.T) {
 		}
 	})
 
+	t.Run("RefusalRecordedThenExpiredBeforeTheReceipt", func(t *testing.T) {
+		// Check 01 of PR #149 (C01-N1): the receipt write finds a row that
+		// another delivery's refusal record for the same marker closed and
+		// that expiry then expired as "rejected". It answers that class, not
+		// a fixed "unknown". (Nomad holds the job: the refusal record is
+		// the race the handoff document names for two answers to one
+		// marker.)
+		f := makeOperationalFixture(t, "")
+		var binding operationalDispatchBinding
+		f.domain.proof = &operationalHandoffProofHooks{beforeConsume: func(s *liveSender, _ *handoffOwner) { binding = s.binding }}
+		done, release := f.holdRegistration(ctx)
+		var refused operationalHandoffResult
+		check, err := f.borrowOperationalClaim(ctx, func(a *reliablesubmit.OperationalAccess, p reliablesubmit.OperationalProjection, job operationalJob) {
+			refused = f.domain.recordOperationalRefusal(ctx, a, p, job, operationalAck{nomadRefusal: 403, request: binding.request})
+		})
+		if err != nil || check.Disposition() != reliablesubmit.OperationalCurrent || refused.kind != operationalNotAccepted ||
+			refused.write != reliablesubmit.OperationalApplied {
+			t.Fatalf("control: the refusal record: err=%v disposition=%d kind=%d write=%d", err, check.Disposition(), refused.kind, refused.write)
+		}
+		if n, skips, check := f.domain.expireOperational(ctx, time.Now().Add(time.Hour), 8); n != 1 || skips.Total() != 0 ||
+			check.Disposition() != reliablesubmit.OperationalApplied || f.claimState() != (operationalClaimState{7, 7, 4, 10, 3}) {
+			t.Fatalf("expiry of the refused row: n=%d skips=%d disposition=%d state=%+v", n, skips.Total(), check.Disposition(), f.claimState())
+		}
+		release()
+		out := awaitOperationalDelivery(t, done)
+		if out.kind != operationalExpired || out.expired != reliablesubmit.OperationalExpiredNotAccepted || out.run != "" ||
+			out.receipt.Valid() || out.operation != reliablesubmit.OperationalAccept || out.write != reliablesubmit.OperationalStale {
+			t.Fatalf("the 200 delivery that found the expired refused row: %s class=%d operation=%d write=%d",
+				operationalResultText(out), out.expired, out.operation, out.write)
+		}
+	})
+
 	f := makeOperationalFixture(t, "")
 	done, release := f.holdRegistration(ctx)
 	if state := f.claimState(); state != (operationalClaimState{3, 5, 0, 5, 1}) {

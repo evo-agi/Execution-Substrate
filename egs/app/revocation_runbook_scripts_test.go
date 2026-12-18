@@ -329,6 +329,9 @@ type (
 		name  string
 		value any
 	}
+	// edited changes a file with empty revoked lists: it gets the whole
+	// document and its own copy of publication, already in the document.
+	edited func(doc, publication map[string]any)
 )
 
 func (r *revocationRunbookRig) file(t *testing.T, file any) string {
@@ -347,6 +350,15 @@ func (r *revocationRunbookRig) file(t *testing.T, file any) string {
 	case topLevel:
 		doc := r.doc(runbookLists([]any{}, []any{}))
 		doc[file.name] = file.value
+		return r.write(t, doc)
+	case edited:
+		doc := r.doc(runbookLists([]any{}, []any{}))
+		publication := map[string]any{}
+		for key, value := range doc["publication"].(map[string]any) {
+			publication[key] = value
+		}
+		doc["publication"] = publication
+		file(doc, publication)
 		return r.write(t, doc)
 	case publicationField:
 		doc := r.doc(runbookLists([]any{}, []any{}))
@@ -961,6 +973,30 @@ func TestRevocationRunbookCheckReportsTheListProblems(t *testing.T) {
 		{"publication in another letter case", topLevel{"Publication", rig.base["publication"]}, []string{"unknown field: Publication", "check finished"}, 0, egsStarts},
 		{"update_revision in another letter case", publicationField{"Update_Revision", 9}, []string{"unknown field in publication: Update_Revision", "check finished"}, 0, egsStarts},
 		{"a policy in another letter case", map[string]any{"signer_policy": map[string]any{"allowed_signers": []any{runbookAGSKeyID}, "revoked_signers": []any{}}, "artifact_policy": map[string]any{"revoked_artifacts": []any{}}, "Artifact_Policy": map[string]any{"revoked_artifacts": []any{}}}, []string{"unknown field in runtime_trust: Artifact_Policy", "check finished"}, 0, egsStarts},
+		// Check 01 of PR #146 (C01-F2): every unknown field at one level,
+		// a publication that is not an object, and an update_revision
+		// spelled only in another letter case, which EGS reads as the real
+		// one.
+		{"two unknown fields at the top", edited(func(doc, _ map[string]any) {
+			doc["Runtime_Trust"] = runbookLists([]any{}, []any{})
+			doc["Publication"] = rig.base["publication"]
+		}), []string{"unknown field: Publication", "unknown field: Runtime_Trust", "check finished"}, 0, egsStarts},
+		{"two unknown fields in publication", edited(func(_, publication map[string]any) {
+			publication["extra"] = 1
+			publication["Update_Revision"] = 9
+		}), []string{"unknown field in publication: Update_Revision", "unknown field in publication: extra", "check finished"}, 0, egsRefuses},
+		{"publication a number beside a list problem", edited(func(doc, _ map[string]any) {
+			doc["publication"] = 1
+			doc["runtime_trust"] = runbookLists([]any{}, []any{runbookDigestA, runbookDigestA})
+		}), []string{"revoked_artifacts: duplicate: '" + runbookDigestA + "'", "check finished"}, 0, egsRefuses},
+		{"publication a string beside a list problem", edited(func(doc, _ map[string]any) {
+			doc["publication"] = "x"
+			doc["runtime_trust"] = runbookLists([]any{}, []any{runbookDigestA, runbookDigestA})
+		}), []string{"revoked_artifacts: duplicate: '" + runbookDigestA + "'", "check finished"}, 0, egsRefuses},
+		{"update_revision only in another letter case", edited(func(_, publication map[string]any) {
+			publication["Update_Revision"] = publication["update_revision"]
+			delete(publication, "update_revision")
+		}), []string{"unknown field in publication: Update_Revision", "check finished"}, 0, egsStarts},
 		{"a list in another letter case", map[string]any{"signer_policy": map[string]any{"allowed_signers": []any{runbookAGSKeyID}, "revoked_signers": []any{}}, "artifact_policy": map[string]any{"revoked_artifacts": []any{}, "Revoked_Artifacts": []any{}}}, []string{"unknown field in runtime_trust.artifact_policy: Revoked_Artifacts", "check finished"}, 0, egsStarts},
 	}
 	for _, tc := range cases {

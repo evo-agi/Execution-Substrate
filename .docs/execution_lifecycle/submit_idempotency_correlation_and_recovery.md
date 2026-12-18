@@ -1437,7 +1437,9 @@ caller and key references, the intent commitment, the `run_id` and the
 outcome class; its custody
 objects are deleted. A claim that never sent its registration (no dispatch
 marker) also becomes a tombstone once it is older than the window, with the
-class `rejected`, since nothing it sent can run. The retention window must exceed Nomad's job and
+class `unknown`: only a receipt or a refusal record, checked under the claim's
+keys before it expires, gives a tombstone the class `accepted` or `rejected`,
+and a missing marker is no such evidence. The retention window must exceed Nomad's job and
 evaluation garbage-collection thresholds, so that no ambiguous claim is
 tombstoned while its job can still be observed. Tombstones are kept for the
 life of the installation and answer `submit_key_expired`. When the tombstone

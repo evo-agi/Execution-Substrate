@@ -69,6 +69,9 @@ var reliableSubmitRefusalAndExpiry = []struct {
 		"The store's own check holds no key: it requires only a complete descriptor of the row's own mutation.",
 		"Every answer read from an expired row first recomputes the descriptor with the binding key the resend presents, and a row whose descriptor differs answers an integrity failure.",
 		"So a writer of the database file who holds no key cannot make a row answer as expired, nor make an expired row answer from other columns.",
+		// Check 01 of PR #149 (C01-F1): what X does not stop, and why only
+		// verified evidence gives a definite class.
+		"Such a writer can still roll a live row back to an earlier shape before it expires, and expiry then seals that shape; so an expired row answers `accepted` or `rejected` only from a receipt or a refusal record that expiry verified under the row's keys (below), never from a missing marker.",
 		"A row that holds a receipt or a refusal record answers `accepted` or `rejected` for the life of the installation once it expires, and its custody object may then be gone.",
 		"So before such a row expires, expiry verifies the receipt or the refusal record against the row's authenticated custody original, as a resend does.",
 		"The job it checks them against names the same run submitter as the resend's: the one caller whose deliveries the private path accepts, so the caller of every claim it holds.",
@@ -85,9 +88,12 @@ var reliableSubmitRefusalAndExpiry = []struct {
 		"X reads the expired row's columns; an absent reference is F of no bytes, and T(t) is u8 0 for an absent time, else u8 1 and u64 ns.",
 		"Operation 10's descriptor binds, after the retention state and the reason, X as part tag 11.",
 		"| N durable refusal record ref | HMAC-SHA-256 binding key over `ESOHREF1`, O, F(run), S, D, P, L, SHA-256 B32 of the exact registration body sent, u16 HTTP status (401 or 403) |",
-		"A resend of the same body gets the class the row records: `accepted` for phase 6; `rejected` for phase 7 and for a row without a dispatch marker, whose registration was never sent; `unknown` for a marked row with neither a receipt nor a refusal record.",
+		"A resend of the same body gets the class the row records: `accepted` for phase 6; `rejected` for phase 7; `unknown` for every other row, a marked row with neither a receipt nor a refusal record and a row without a dispatch marker alike.",
+		"A missing marker is no evidence that a registration was never sent: a writer of the database file who holds no key can roll a marked or accepted row back to the staged shape before expiry, even by writing back a staged row that ES itself wrote.",
+		"The cost: a claim that ES staged and then stopped before it wrote the marker never sent its registration, yet answers `unknown` once it expires.",
 		"Another body under the same key is a conflict, judged from the intent commitment the row keeps.",
 	}, []string{
+		"`rejected` for phase 7 and for a row without a dispatch marker",
 		"no row of the batch expires",
 		"No operations 6, 7, 9 or 10 on codec 5",
 		"Always charged and occupied",
@@ -111,8 +117,10 @@ var reliableSubmitRefusalAndExpiry = []struct {
 	}},
 	{submitRecoveryDoc, []string{
 		"Another body under an expired key answers 409 `submit_key_conflict`, judged from the intent commitment the expired claim keeps.",
-		"A claim that never sent its registration (no dispatch marker) also becomes a tombstone once it is older than the window, with the class `rejected`, since nothing it sent can run.",
-	}, nil},
+		"A claim that never sent its registration (no dispatch marker) also becomes a tombstone once it is older than the window, with the class `unknown`: only a receipt or a refusal record, checked under the claim's keys before it expires, gives a tombstone the class `accepted` or `rejected`, and a missing marker is no such evidence.",
+	}, []string{
+		"with the class `rejected`, since nothing it sent can run",
+	}},
 }
 
 func reliableSubmitRefusalAndExpiryRule(path, text string) bool {
@@ -182,8 +190,12 @@ func TestReliableSubmitRefusalAndExpiryRejectsUnsafeMutants(t *testing.T) {
 		{"DisposalQueueUnindexed", operationalHandoffOwnerDoc, "It adds one partial index on active codec-5 rows by `updated_at_unix_ns`, and changes no other table.", "It changes the key registry."},
 		{"ExpiryDeletesRow", reliableSubmitPersistenceDoc, "No claim row is deleted.", "The claim row is deleted."},
 		{"ExpiredReadsCustody", operationalHandoffOwnerDoc, "An expired claim answers from its row alone and never reads its custody object.", "An expired claim reads its custody object first."},
-		{"MarkedExpiresRejected", operationalHandoffOwnerDoc, "`unknown` for a marked row with neither a receipt nor a refusal record", "`rejected` for a marked row with neither a receipt nor a refusal record"},
-		{"NeverSentExpiresUnknown", operationalHandoffOwnerDoc, "`rejected` for phase 7 and for a row without a dispatch marker, whose registration was never sent;", "`rejected` for phase 7 only;"},
+		{"MarkedExpiresRejected", operationalHandoffOwnerDoc, "`rejected` for phase 7; `unknown` for every other row, a marked row", "`rejected` for phase 7 and for a marked row; `unknown` for every other row, a marked row"},
+		{"NeverSentExpiresRejected", operationalHandoffOwnerDoc, "`rejected` for phase 7; `unknown`", "`rejected` for phase 7 and for a row without a dispatch marker; `unknown`"},
+		{"MissingMarkerIsEvidence", operationalHandoffOwnerDoc, "A missing marker is no evidence that a registration was never sent:", "A missing marker shows that a registration was never sent:"},
+		{"StagedReplayUnstated", operationalHandoffOwnerDoc, ", even by writing back a staged row that ES itself wrote.", "."},
+		{"CrashBeforeMarkerCostHidden", operationalHandoffOwnerDoc, " The cost: a claim that ES staged and then stopped before it wrote the marker never sent its registration, yet answers `unknown` once it expires.", ""},
+		{"RollbackBeforeExpiryUnstated", operationalHandoffOwnerDoc, "Such a writer can still roll a live row back to an earlier shape before it expires, and expiry then seals that shape;", "Such a writer cannot change a live row;"},
 		{"ExpiredOtherBodyTakesClass", operationalHandoffOwnerDoc, "Another body under the same key is a conflict", "Another body under the same key gets the recorded class"},
 		{"AgeFromCreation", operationalHandoffOwnerDoc, "Expiry measures a row's age from its last write (`updated_at_unix_ns`).", "Expiry measures a row's age from its creation."},
 		{"DescriptorUnchecked", operationalHandoffOwnerDoc, "Every answer read from an expired row first recomputes the descriptor with the binding key the resend presents, and a row whose descriptor differs answers an integrity failure.", "Every answer read from an expired row trusts the stored descriptor."},
@@ -219,7 +231,8 @@ func TestReliableSubmitRefusalAndExpiryRejectsUnsafeMutants(t *testing.T) {
 		{"Migration7ColumnsChange", operationalHandoffOwnerDoc, "as migration 5 did: the same 47 columns, the same constraints for codecs 1–4,", "with 48 columns and new constraints for codecs 1–4,"},
 		{"RefusalReplayAccepted", operationalHandoffOwnerDoc, "project the same run as provably not accepted, with no receipt.", "project the same run as accepted, with a receipt."},
 		{"ExpiryReentrant", reliableSubmitAdmissionModelDoc, "so neither `operationalAdmissionWrite` nor `ExpireOperational` may be reached", "so `ExpireOperational` may be reached, but not `operationalAdmissionWrite`,"},
-		{"NeverSentStaysActive", submitRecoveryDoc, "also becomes a tombstone once it is older than the window, with the class `rejected`", "stays active for good"},
+		{"NeverSentStaysActive", submitRecoveryDoc, "also becomes a tombstone once it is older than the window, with the class `unknown`", "stays active for good"},
+		{"NeverSentTombstoneRejected", submitRecoveryDoc, "with the class `unknown`: only a receipt", "with the class `rejected`: only a receipt"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			text := docs[tc.path]
