@@ -802,8 +802,11 @@ func TestARunNoGrantNamesReachesNoContentPolicyWhateverItsRuntimeProfile(t *test
 //     parameter peer, the delivery's caller, and by newOperationalDomain
 //     with caller.String() for its spiffeid.ID parameter caller, the run
 //     submitter of the jobs expiry projects; neither function assigns,
-//     redeclares or takes the address of that parameter. A delivery's
-//     caller therefore comes only from the peer its handoff authenticated.
+//     redeclares or takes the address of that parameter. operatePrivateHandoff
+//     therefore makes a delivery's caller fact only from the peer it
+//     authenticated; handing a delivery any other fact, such as a copy of
+//     the domain's, is moving one real caller to where another belongs
+//     (below).
 //     Synthetic replays get their caller fact from their own caller, which
 //     today is only tests;
 //   - no non-test Go file outside es/admission names

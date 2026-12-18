@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spiffe/go-spiffe/v2/spiffeid"
+
 	"execution-substrate/es/admission/internal/reliablesubmit"
 )
 
@@ -699,4 +701,78 @@ func captureOperationalLog(t *testing.T) *bytes.Buffer {
 		log.SetPrefix(previousPrefix)
 	})
 	return &captured
+}
+
+// reopenAs opens the fixture's custody again under a domain bound to caller.
+func (f *operationalFixture) reopenAs(caller spiffeid.ID) (*operationalDomain, error) {
+	f.t.Helper()
+	c, err := reliablesubmit.OpenProvisionedOperationalCustody(context.Background(), f.root)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(func() { _ = c.Close() })
+	d, err := newOperationalDomain(c, f.domain.provider, f.domain.keys, caller)
+	if err == nil {
+		f.t.Cleanup(func() { _ = d.close() })
+	}
+	return d, err
+}
+
+// A terminal claim that one caller delivered is never expired by a domain
+// bound to another caller: expiry projects the job with the domain's caller
+// as run submitter, so the claim's receipt or refusal record does not verify
+// and the claim stays active, counted as skipped. The claim's own caller's
+// domain expires it (check 01 of PR #140, Sonnet S140-2).
+func TestOperationalHandoffExpiryLeavesAnotherCallersClaimActive(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, mode string
+		answer     operationalResultKind
+	}{
+		{"RefusalRecord", "post-status-403", operationalNotAccepted},
+		{"Receipt", "", operationalAccepted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := makeOperationalFixture(t, tc.mode)
+			if first := f.submit(); first.kind != tc.answer {
+				t.Fatalf("control: the terminal answer: %s", operationalResultText(first))
+			}
+			state := f.claimState()
+			other := "spiffe://execution.internal/operator/other"
+			d, err := f.reopenAs(spiffeid.RequireFromString(other))
+			if err != nil {
+				t.Fatalf("a domain bound to %s: %v", other, err)
+			}
+			count, skips, check := d.expireOperational(ctx, time.Now().Add(time.Hour), 8)
+			if count != 0 || skips.Total() != 1 || len(skips.Claims()) != 1 || skips.Unverifiable() != 0 ||
+				check.Disposition() != reliablesubmit.OperationalNoChange || f.claimState() != state {
+				t.Fatalf("a domain bound to %s: count=%d skips=%d disposition=%d state=%+v, want the claim left active and counted as skipped",
+					other, count, skips.Total(), check.Disposition(), f.claimState())
+			}
+			own := f.reopen()
+			if count, skips, _ := own.expireOperational(ctx, time.Now().Add(time.Hour), 8); count != 1 || skips.Total() != 0 {
+				t.Fatalf("control: the claim's own caller's domain: count=%d skips=%d", count, skips.Total())
+			}
+		})
+	}
+}
+
+// A domain is not built for a caller that callerauth would not accept, so it
+// has no grant caller: one of another trust domain, or a workload identity in
+// any letter case (check 01 of PR #140, Sonnet S140-3). The fixture's own
+// caller is the control.
+func TestOperationalDomainRefusesACallerWithoutAGrantCaller(t *testing.T) {
+	f := makeOperationalFixture(t, "")
+	for _, caller := range []string{
+		"spiffe://synthetic.test/ns/other",
+		"spiffe://execution.internal/workload/other",
+		"spiffe://execution.internal/Workload/other",
+	} {
+		if d, err := f.reopenAs(spiffeid.RequireFromString(caller)); err != errPrivateReplayUnavailable || d != nil {
+			t.Fatalf("a domain bound to %s: domain=%v err=%v, want errPrivateReplayUnavailable", caller, d, err)
+		}
+	}
+	if _, err := f.reopenAs(f.domain.caller); err != nil {
+		t.Fatalf("control: a domain bound to the fixture's caller: %v", err)
+	}
 }
