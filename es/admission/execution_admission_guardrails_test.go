@@ -2741,16 +2741,16 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			admission + "Service.confirmOperationalAdmission|read": 2, admission + "Service.currentOperationalAdmission|read": 1,
 		}},
 		{"Service", "operationalProof", map[string]int{service + "NewService|zero-initializer": 1, admission + "Service.installOperationalAdmission|read": 1}},
-		// What a confirmation asks, and with which key it verifies the answer,
-		// and what commissioning reads its content from. Each is set once, by
-		// the literal in NewService.
+		// What a confirmation, a commission and an advance ask, with which key
+		// each verifies the answer, and what commissioning reads its content
+		// from. Each is set once, by the literal in NewService.
 		{"Service", "egsClient", map[string]int{
 			service + "NewService|initializer": 1, service + "Service.fetchVerifiedTrustModel|read": 2,
-			admission + "Service.confirmOperationalAdmission|read": 2,
+			admission + "Service.fetchVerifiedNoncedTrustModel|read": 4, admission + "Service.confirmOperationalAdmission|read": 2,
 		}},
 		{"Service", "trustModelVerifier", map[string]int{
 			service + "NewService|initializer": 1, service + "Service.verifyTrustModelEnvelope|read": 3,
-			admission + "Service.confirmOperationalAdmission|read": 1,
+			admission + "Service.fetchVerifiedNoncedTrustModel|read": 2, admission + "Service.confirmOperationalAdmission|read": 1,
 		}},
 		{"Service", "provenanceVerifier", map[string]int{
 			service + "NewService|initializer": 1, service + "Service.prepareArtifactFromEvidenceRecord|read": 3,
@@ -2819,7 +2819,7 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 		}},
 		{"view", "content", map[string]int{
 			state + "State.Install|initializer": 1, state + "State.Confirm|read": 2, state + "View.Trust|read": 1,
-			state + "View.Verifier|read": 1, state + "View.Policies|read": 1,
+			state + "View.Sequence|read": 1, state + "View.Verifier|read": 1, state + "View.Policies|read": 1,
 		}},
 		{"view", "proof", map[string]int{state + "State.Install|initializer": 1, state + "View.Proof|read": 1}},
 		{"view", "skew", map[string]int{state + "State.Install|initializer": 1, state + "State.Current|read": 1}},
@@ -5772,7 +5772,7 @@ func slicesContain(values []string, value string) bool {
 // same commit, and a second production file, or a file of another language,
 // is refused. Test files are not held.
 const operationalAdmissionStateDirectory = "es/admission/internal/admissionstate"
-const operationalAdmissionStatePin = "sha256:b1c96f343a0ed5e6c0c977b9d8344bf61b3d37ac1c225d39dd5de8a5e67158c1"
+const operationalAdmissionStatePin = "sha256:1da9520aa5fdda1e37fb8bba9fe20aa64f2e645b828d46d0123bb00bb6643b7f"
 
 func validateOperationalAdmissionStatePackage(listings map[string][]string, sources map[string]string, pin string) error {
 	entries, ok := listings[operationalAdmissionStateDirectory]

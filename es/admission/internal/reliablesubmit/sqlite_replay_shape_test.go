@@ -201,7 +201,7 @@ func TestSQLiteV3ReopenRejectsMixedSchemaLedger(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		expected := []string{sqliteSchema1SHA256, sqliteSchema2SHA256, sqliteSchema3SHA256, sqliteSchema4SHA256, sqliteSchema5SHA256}[migration.version-1]
+		expected := []string{sqliteSchema1SHA256, sqliteSchema2SHA256, sqliteSchema3SHA256, sqliteSchema4SHA256, sqliteSchema5SHA256, sqliteSchema6SHA256}[migration.version-1]
 		if digest != expected {
 			t.Fatalf("version %d source shape changed", migration.version)
 		}
