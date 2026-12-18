@@ -18,6 +18,7 @@ const (
 	sqliteSchema3SHA256 = "15ab48bde4d53bb252dc954a2aa3b1db12de7295111f23bb0264f74f153dba92"
 	sqliteSchema4SHA256 = "2ae4721c8526ed9b8de35fd3acdfa31448eae9b547ba8662a22ed130035f7c15"
 	sqliteSchema5SHA256 = "7d545c736a508293321e1f757c402144b05a7b194153226053717768960eae27"
+	sqliteSchema6SHA256 = "58fa2f65105d38e6b638619e67adf14c442b65cb0154865c30cc172cdb04bd06"
 )
 
 // SQLite reserves the literal ASCII prefix sqlite_ for internal objects.
@@ -71,6 +72,8 @@ func verifySQLiteSchemaShape(ctx context.Context, conn *sql.Conn, version int) e
 		expected = sqliteSchema4SHA256
 	case 5:
 		expected = sqliteSchema5SHA256
+	case 6:
+		expected = sqliteSchema6SHA256
 	default:
 		return errClaimStoreUnsupported
 	}

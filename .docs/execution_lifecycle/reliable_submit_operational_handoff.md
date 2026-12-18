@@ -70,10 +70,10 @@ ownership, provider, host, mount or durability claim.
 
 | Schema | Row codec | Scope | Operational read / write / dispatch |
 | --- | --- | --- | --- |
-| Historical 1–4, readable unchanged in 5 | 1/2 | SQL NULL | Occupancy only / refuse / refuse |
-| 3–5 | 3 | `synthetic_nonoperational_v1` / 1 | Occupancy only / refuse / refuse |
-| 4–5 | 4 | `synthetic_progress_nonoperational_v1` / 2 | Occupancy only / refuse / refuse |
-| 5 | 5 | `operational_local_v2` / 3 | Exact verified original / current-admission-governed first effect / live sender only |
+| Historical 1–4, readable unchanged in 5 and 6 | 1/2 | SQL NULL | Occupancy only / refuse / refuse |
+| 3–6 | 3 | `synthetic_nonoperational_v1` / 1 | Occupancy only / refuse / refuse |
+| 4–6 | 4 | `synthetic_progress_nonoperational_v1` / 2 | Occupancy only / refuse / refuse |
+| 5–6 | 5 | `operational_local_v2` / 3 | Exact verified original / current-admission-governed first effect / live sender only |
 | Wrong, partial or unknown tuple, including the removed `operational_local_v1` literal | Any | Any | Fail closed / refuse / refuse |
 
 Legacy and fixture APIs retain their current scopes and refuse codec 5
@@ -96,7 +96,9 @@ and under writer CAS even where SQL constraints enforce shape. Reject partial,
 unsupported, or mixed schema/ledger states without migration guessing, creation
 of replacement state or fallback. Use existing opener disposal and checked
 readback for unknown migration COMMIT. A fresh opener must qualify the exact
-result before any operation.
+result before any operation. Append migration 6, under the same checked
+opening transaction, to add the trust floor to the admission row (below). It
+changes no claim column, index or trigger, and no other table.
 
 Only assignment generates a RunRef. Retain its exact ASCII as a SQLite BLOB.
 Target RunRef generation uses independent
@@ -169,14 +171,24 @@ admission" for this domain.
 | `admission_digest` | 32 bytes. |
 | `state` | 1 enabled, 2 withdrawn. |
 | `updated_at_unix_ns` | Positive, nondecreasing. |
+| `trust_sequence` | Integer from 0 to 2^53-1: the sequence of the v2 trust model (`GET /v2/trust-model`) whose trust the admission content holds. With `trust_digest` it is the row's floor. 0 only on a row that migration 6 carried over. |
+| `trust_digest` | 32 bytes: SHA-256 of that answer's sequenced trust bytes (`.docs/system_overview/contracts.md`, section 8). All zero only with sequence 0. |
 
 Epoch and generation are stored as positive SQLite integers; a value above
 2^63-1 is refused before any write. Its triggers allow no delete; an insert
-only into an empty table with generation 1 and state 1; and an update only as
-a withdrawal (same generation and digest, state 1 to 2) or an advance
-(generation plus one, a different digest, new state 1), with installation and
-epoch unchanged. A withdrawn row cannot return to enabled at the same
-generation.
+only into an empty table with generation 1, state 1, a sequence of at least 1
+and a nonzero trust digest; and an update only as a withdrawal (same
+generation, digest and floor, state 1 to 2) or an advance (generation plus
+one, a different digest, new state 1, a nonzero trust digest, and a sequence
+above the stored one or equal to it with the same trust digest), with
+installation and epoch unchanged. A withdrawn row cannot return to enabled at
+the same generation, and no write lowers the floor.
+
+Migration 6 adds the two floor columns. A row it finds keeps every other
+column, gets sequence 0 and an all-zero trust digest, and is set withdrawn,
+because its admission digest predates the sequence: only an advance to trust
+that carries a sequence enables the domain again, and the row then holds a
+floor.
 
 Two existing claim triggers gain one clause each. A codec-5 insert aborts
 unless an enabled admission row exists. A codec-5 update whose latest
@@ -358,14 +370,17 @@ private builder refuses.
 §2, a process whose installed view carries a token equal to that row, and a
 confirmation of that view's trust with EGS inside the deadline below.
 
-- **Admission content** is the normalized trust model, the provenance
-  verifier (algorithm, key ID, public key) and the built-in policy set a
-  process would use to admit.
-- **Admission digest** is SHA-256 over the label `ESOHADM1` followed by
-  length-framed fields: the trust model's canonical bytes, the verifier
-  algorithm, key ID and public key, the number of built-in policies, and for
-  each policy its identifier and, for the configured literal-deny policy,
-  every configured entry in order.
+- **Admission content** is the normalized trust model, the sequence of the
+  v2 trust model that carried it, the provenance verifier (algorithm, key
+  ID, public key) and the built-in policy set a process would use to admit.
+- **Admission digest** is SHA-256 over the label `ESOHADM2` followed by
+  length-framed fields: the sequenced trust bytes (the v2 trust model's
+  signed bytes without its nonce, `.docs/system_overview/contracts.md`
+  section 8), the verifier algorithm, key ID and public key, the number of
+  built-in policies, and for each policy its identifier and, for the
+  configured literal-deny policy, every configured entry in order.
+- **Floor** is the sequence of the content's trust and the SHA-256 of its
+  sequenced trust bytes. The admission row stores it beside the digest.
 - **Admission generation** is the store counter that starts at 1 and
   increases by exactly one each time the domain's admission content is
   replaced.
@@ -386,16 +401,37 @@ again.
 
 | Operation | Rule |
 | --- | --- |
-| Commission | Empty table: insert generation 1 with this digest. Enabled row with the same installation, epoch and digest: adopt its generation. Anything else refuses. |
-| Advance (expected generation g) | Row at generation g with a different digest, enabled or withdrawn: write generation g+1 with this digest, enabled. Row already at g+1 with this digest, enabled: success. Anything else refuses. |
+| Commission | Empty table: insert generation 1 with this digest and floor. Enabled row with the same installation, epoch, digest and floor: adopt its generation. Anything else refuses. |
+| Advance (expected generation g) | Row at generation g with a different digest, enabled or withdrawn, whose floor this content's floor covers (a higher sequence, or the same sequence and trust digest): write generation g+1 with this digest and floor, enabled. Row already at g+1 with this digest and floor, enabled: success. Anything else refuses, trust older than the floor included. |
 | Withdraw | Enabled row with the token's installation and epoch: write withdrawn. Already withdrawn: success. The token's generation need not match, so a fenced process can still stop the domain. |
 
 The view of a Service is installed at most once, after startup
 has loaded and verified trust, by Commission or Advance for the domain's
 nonzero installation and epoch. It holds the returned token and deep copies of
-the normalized trust lists, provenance verifier key bytes and validated
-built-in policy entries; the digest is taken over exactly those retained
-lists, so what is hashed is what is enforced. The view, the latches and the
+the normalized trust lists, their sequence, provenance verifier key bytes and
+validated built-in policy entries; the digest is taken over exactly those
+retained values, so what is hashed is what is enforced.
+
+Commission and Advance take their trust from a v2 trust model the Service
+fetches itself, with a fresh nonce, before it takes `Service.mu`, and only
+when its lists equal the trust `Service.Initialize` loaded from `GET /v1/trust-model`,
+so one process enforces one trust on the ordinary and the private path. The
+floor is written in the same transaction as the digest, before any view is
+installed, so no process uses trust whose floor is not stored. The floor
+refuses trust older than the floor from any source: a stale or restarted EGS,
+a restored configuration or a recorded answer. It is the sequence a domain
+admitted under, not every sequence a process saw: a confirmation that finds a
+higher sequence latches supersession, and the floor rises when a restarted
+process advances to that trust. Writing a seen sequence would need a fourth
+writer of the row, called inside the borrow of an original, which the lock
+rule below forbids. So a higher sequence that a confirmation saw but no
+process advanced to is not a floor: if EGS returns to older trust that the
+floor still allows (the floor's own trust, or trust under a sequence between
+the floor and the seen one) before a restarted process advances, for example
+after its configuration is restored from an older copy, a restarted process
+admits that trust (commissions the floor's own trust, or advances to the
+other) and confirms it. The revocation runbook therefore forbids restoring EGS to an
+older configuration or lowering `publication.update_revision`. The view, the latches and the
 confirmation time are held by the admission state package below, not by
 fields of `Service`. The verified trust publication
 is bound to the original Service instance; a copied precommission Service
@@ -473,12 +509,13 @@ write after it. At the two
 pre-checks it runs inside the borrow of the original, so the custody handle's
 read lock is held across the request and `OperationalCustody.Close` waits for
 a request in flight, bounded by the EGS client timeout. The confirmation of a
-fresh delivery holds no lock. It performs the
-same fetch and signature verification as `Service.Initialize`, computes the
-admission digest with the fetched trust, and compares it with the view.
-Equal: the confirmation time becomes the instant sampled before the request
-was sent. Different: a permanent local superseded latch is set and this
-process admits nothing further, even if EGS later serves the old trust again.
+fresh delivery holds no lock. It fetches a v2
+trust model with a new nonce, verifies it as `.docs/system_overview/contracts.md`
+section 8 says, computes the admission digest with its trust and sequence, and compares it with the view. Equal: the confirmation time becomes
+the instant sampled before the request was sent. Different, including the
+same lists under another sequence: a permanent local superseded latch is set
+and this process admits nothing further, even if EGS later serves the old
+trust again.
 A fetch or verification failure changes nothing. Confirmation is attempted at
 most once per invocation and only at three points: before the first authority
 sample of a fresh delivery, and before each of the two pre-checks that precede
@@ -497,9 +534,17 @@ elapsed time; a negative value refuses, so it cannot lengthen the deadline.
 The process does not adopt new trust while running. It stops, and a restarted
 process advances the generation.
 
-Not solved here: if EGS serves an older validly signed payload, ES cannot
-tell (`CP-ROLLBACK` in §8). Within one domain the generation counter still
-prevents a stale process from joining or silently replacing newer content.
+Rollback and replay (`CP-ROLLBACK` in §8): a recorded v2 trust model answers
+another nonce and is refused, so the confirmation fails and the deadline runs
+out. Trust under a lower sequence, or other lists under the view's sequence,
+latches supersession like any other change, and the floor refuses it at the
+next Commission or Advance. What no answer can show is a publication ES
+never receives: an EGS that keeps serving the floor's trust, signed with its
+key, is confirmed. A higher sequence that a confirmation saw is not a floor
+either: if EGS returns to older trust that the floor still allows before a
+restarted process advances, the older trust is admitted and confirmed
+(operator rule in the revocation runbook). Within one domain the generation counter still prevents a
+stale process from joining or silently replacing newer content.
 Ordinary unkeyed Submit is unchanged and still reads trust only at startup.
 
 #### Admission state package
@@ -639,8 +684,10 @@ production code either. The inventories also enforce zero non-test
 configuration of
 `Service.operationalProof` or its hook callbacks, the clock seam included;
 exactly one reference to `Service.confirmOperationalAdmission`, whose
-once-per-invocation closure is invoked at exactly three sites; exactly two
-callers of `Service.fetchVerifiedTrustModel`; exactly one construction of the
+once-per-invocation closure is invoked at exactly three sites; exactly one
+caller of `Service.fetchVerifiedTrustModel`, `Service.Initialize`, and exactly
+two of `Service.fetchVerifiedNoncedTrustModel`, the confirmation and the one
+function that installs the view; exactly one construction of the
 admission state, in its constructor, which `NewService` alone calls; and
 exactly one view construction, in the install method of the state, which
 only the one function that installs the view calls, which only the
@@ -1620,7 +1667,7 @@ list, so the gate and this document cannot drift apart.
 
 | Identifier | Prerequisite |
 | --- | --- |
-| `CP-ROLLBACK` | The trust publication carries a signed monotonic sequence, or an equivalent the owner accepts, so that an older validly signed payload cannot be confirmed as current. |
+| `CP-ROLLBACK` | The trust publication carries a signed monotonic sequence, or an equivalent the owner accepts, so that an older validly signed payload cannot be confirmed as current. Answered for this path: EGS's v2 trust model (`GET /v2/trust-model`) signs a sequence and the caller's nonce, the admission row keeps the admitted sequence as a floor, and confirmation refuses an answer to another nonce (§3 "Admission content, digest, token and view" and "Freshness"). Limit of this answer: the floor is the admitted sequence, so a higher sequence that a confirmation saw but no process advanced to is lost if EGS returns to trust older than that sequence before a restart; the revocation runbook forbids restoring EGS to an older configuration. Open for the startup reference: ordinary startup still reads `GET /v1/trust-model` and keeps no floor, and the revocation runbook does not yet raise `publication.update_revision`; the change that opens the store at startup moves startup to the v2 route, checks the floor there, and makes the runbook raise the sequence with each change of the lists. |
 | `CP-EPOCH` | An epoch-change procedure exists, with drain or terminal rules for unmarked claims and receipt reads under a historical realm. Until then the stored installation and epoch cannot change. |
 | `CP-POLICY-CUSTODY` | Who may commission, advance and withdraw, and where the installation policy is stored. |
 | `CP-NATIVE` | The native prerequisites of the paragraph above. |

@@ -26,6 +26,11 @@ import (
 var (
 	operationalStoreFixtureDigestB = [32]byte(bytes.Repeat([]byte{42}, 32))
 	operationalStoreFixtureDigestC = [32]byte(bytes.Repeat([]byte{43}, 32))
+	// operationalStoreFixtureFloor is the trust floor the fixture's writes
+	// carry unless a test is about the floor: one trust under one sequence.
+	operationalStoreFixtureFloor = OperationalTrustFloor{Sequence: 1, Digest: [32]byte(bytes.Repeat([]byte{51}, 32))}
+	// operationalStoreRaisedFloor is newer trust: a higher sequence.
+	operationalStoreRaisedFloor = OperationalTrustFloor{Sequence: 2, Digest: [32]byte(bytes.Repeat([]byte{52}, 32))}
 )
 
 // second opens another custody handle on the fixture's domain. It stands for
@@ -42,7 +47,7 @@ func (f *operationalStoreFixture) second() *OperationalCustody {
 
 func (f *operationalStoreFixture) advance(c *OperationalCustody, digest [32]byte, expected uint64) (OperationalAdmissionToken, error) {
 	return c.AdvanceOperationalAdmission(context.Background(), operationalStoreFixtureInstallation,
-		operationalStoreFixtureEpoch, digest, expected)
+		operationalStoreFixtureEpoch, digest, operationalStoreFixtureFloor, expected)
 }
 
 // admissionSnapshot renders every column of the stored admission row, or
@@ -57,14 +62,15 @@ func (f *operationalStoreFixture) admissionSnapshot() string {
 	if count == 0 {
 		return "absent"
 	}
-	var singleton, epoch, generation, state, updated int64
-	var installation, digest []byte
-	if err := db.QueryRow(`SELECT singleton, installation, epoch, generation, admission_digest, state, updated_at_unix_ns
-FROM reliable_submit_operational_admission`).Scan(&singleton, &installation, &epoch, &generation, &digest, &state, &updated); err != nil {
+	var singleton, epoch, generation, state, updated, sequence int64
+	var installation, digest, trustDigest []byte
+	if err := db.QueryRow(`SELECT singleton, installation, epoch, generation, admission_digest, state, updated_at_unix_ns,
+trust_sequence, trust_digest FROM reliable_submit_operational_admission`).Scan(&singleton, &installation, &epoch,
+		&generation, &digest, &state, &updated, &sequence, &trustDigest); err != nil {
 		f.t.Fatal(err)
 	}
-	return fmt.Sprintf("singleton=%d installation=%x epoch=%d generation=%d digest=%x state=%d updated=%d",
-		singleton, installation, epoch, generation, digest, state, updated)
+	return fmt.Sprintf("singleton=%d installation=%x epoch=%d generation=%d digest=%x state=%d updated=%d sequence=%d trust=%x",
+		singleton, installation, epoch, generation, digest, state, updated, sequence, trustDigest)
 }
 
 func (f *operationalStoreFixture) count(query string) int {
@@ -288,19 +294,19 @@ func TestOperationalAdmissionLifecycle(t *testing.T) {
 			{"zero digest", inst, epoch, [32]byte{}},
 			{"epoch above the stored range", inst, math.MaxInt64 + 1, digestA},
 		} {
-			got, err := f.c.CommissionOperationalAdmission(ctx, c.installation, c.epoch, c.digest)
+			got, err := f.c.CommissionOperationalAdmission(ctx, c.installation, c.epoch, c.digest, operationalStoreFixtureFloor)
 			requireOperationalAdmissionRefused(t, c.name, got, err)
 			if f.admissionSnapshot() != "absent" {
 				t.Fatalf("%s wrote a row", c.name)
 			}
 		}
-		first, err := f.c.CommissionOperationalAdmission(ctx, inst, epoch, digestA)
+		first, err := f.c.CommissionOperationalAdmission(ctx, inst, epoch, digestA, operationalStoreFixtureFloor)
 		if err != nil || first != token(1, digestA) {
 			t.Fatalf("commission: %v", err)
 		}
 		created := f.admissionSnapshot()
 		other := f.second()
-		if adopted, err := other.CommissionOperationalAdmission(ctx, inst, epoch, digestA); err != nil || adopted != first ||
+		if adopted, err := other.CommissionOperationalAdmission(ctx, inst, epoch, digestA, operationalStoreFixtureFloor); err != nil || adopted != first ||
 			f.admissionSnapshot() != created {
 			t.Fatalf("a second process did not adopt the stored generation unchanged: %v", err)
 		}
@@ -314,7 +320,7 @@ func TestOperationalAdmissionLifecycle(t *testing.T) {
 			{"other installation", otherInst, epoch, digestA},
 			{"other epoch", inst, epoch + 1, digestA},
 		} {
-			got, err := other.CommissionOperationalAdmission(ctx, c.installation, c.epoch, c.digest)
+			got, err := other.CommissionOperationalAdmission(ctx, c.installation, c.epoch, c.digest, operationalStoreFixtureFloor)
 			requireOperationalAdmissionRefused(t, c.name, got, err)
 			if f.admissionSnapshot() != created {
 				t.Fatalf("%s changed the row", c.name)
@@ -327,17 +333,17 @@ func TestOperationalAdmissionLifecycle(t *testing.T) {
 			t.Fatalf("advance: %v", err)
 		}
 		advanced := f.admissionSnapshot()
-		if adopted, err := f.c.CommissionOperationalAdmission(ctx, inst, epoch, digestB); err != nil || adopted != second ||
+		if adopted, err := f.c.CommissionOperationalAdmission(ctx, inst, epoch, digestB, operationalStoreFixtureFloor); err != nil || adopted != second ||
 			f.admissionSnapshot() != advanced {
 			t.Fatalf("commission did not adopt the advanced generation unchanged: %v", err)
 		}
-		got, err := f.c.CommissionOperationalAdmission(ctx, inst, epoch, digestA)
+		got, err := f.c.CommissionOperationalAdmission(ctx, inst, epoch, digestA, operationalStoreFixtureFloor)
 		requireOperationalAdmissionRefused(t, "superseded content", got, err)
 		if err := other.WithdrawOperationalAdmission(ctx, second); err != nil {
 			t.Fatal(err)
 		}
 		withdrawn := f.admissionSnapshot()
-		got, err = f.c.CommissionOperationalAdmission(ctx, inst, epoch, digestB)
+		got, err = f.c.CommissionOperationalAdmission(ctx, inst, epoch, digestB, operationalStoreFixtureFloor)
 		requireOperationalAdmissionRefused(t, "commission of a withdrawn domain", got, err)
 		if f.admissionSnapshot() != withdrawn {
 			t.Fatal("a refused commission changed a withdrawn row")
@@ -363,7 +369,7 @@ func TestOperationalAdmissionLifecycle(t *testing.T) {
 			{"other installation", otherInst, epoch, digestB, 1},
 			{"other epoch", inst, epoch + 1, digestB, 1},
 		} {
-			got, err := f.c.AdvanceOperationalAdmission(ctx, c.installation, c.epoch, c.digest, c.expected)
+			got, err := f.c.AdvanceOperationalAdmission(ctx, c.installation, c.epoch, c.digest, operationalStoreFixtureFloor, c.expected)
 			requireOperationalAdmissionRefused(t, c.name, got, err)
 			if f.admissionSnapshot() != start {
 				t.Fatalf("%s changed the row", c.name)
@@ -454,7 +460,7 @@ func TestOperationalAdmissionLifecycle(t *testing.T) {
 		start := f.admissionSnapshot()
 		canceled, cancel := context.WithCancel(ctx)
 		cancel()
-		if got, err := f.c.AdvanceOperationalAdmission(canceled, inst, epoch, digestB, 1); err == nil || got.Valid() {
+		if got, err := f.c.AdvanceOperationalAdmission(canceled, inst, epoch, digestB, operationalStoreFixtureFloor, 1); err == nil || got.Valid() {
 			t.Fatal("a canceled advance returned a token")
 		}
 		if err := f.c.WithdrawOperationalAdmission(canceled, f.token); err == nil {
@@ -466,10 +472,10 @@ func TestOperationalAdmissionLifecycle(t *testing.T) {
 		if err := other.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if got, err := other.CommissionOperationalAdmission(ctx, inst, epoch, digestA); !errors.Is(err, errClaimStoreUnavailable) || got.Valid() {
+		if got, err := other.CommissionOperationalAdmission(ctx, inst, epoch, digestA, operationalStoreFixtureFloor); !errors.Is(err, errClaimStoreUnavailable) || got.Valid() {
 			t.Fatalf("a closed handle commissioned: %v", err)
 		}
-		if got, err := other.AdvanceOperationalAdmission(ctx, inst, epoch, digestB, 1); !errors.Is(err, errClaimStoreUnavailable) || got.Valid() {
+		if got, err := other.AdvanceOperationalAdmission(ctx, inst, epoch, digestB, operationalStoreFixtureFloor, 1); !errors.Is(err, errClaimStoreUnavailable) || got.Valid() {
 			t.Fatalf("a closed handle advanced: %v", err)
 		}
 		if err := other.WithdrawOperationalAdmission(ctx, f.token); !errors.Is(err, errClaimStoreUnavailable) {
@@ -527,7 +533,7 @@ func TestOperationalAdmissionSerializedWriters(t *testing.T) {
 	t.Run("CommissionSameContent", func(t *testing.T) {
 		f := newUncommissionedOperationalStoreFixture(t, fixtureReplayRoot(t))
 		tokens, errs := race(t, f, func(c *OperationalCustody, _ int) (OperationalAdmissionToken, error) {
-			return c.CommissionOperationalAdmission(ctx, inst, epoch, digests[0])
+			return c.CommissionOperationalAdmission(ctx, inst, epoch, digests[0], operationalStoreFixtureFloor)
 		})
 		if won := winners(t, tokens, errs); len(won) != len(digests) {
 			t.Fatalf("%d of %d equal commissions succeeded", len(won), len(digests))
@@ -541,7 +547,7 @@ func TestOperationalAdmissionSerializedWriters(t *testing.T) {
 	t.Run("CommissionDifferentContent", func(t *testing.T) {
 		f := newUncommissionedOperationalStoreFixture(t, fixtureReplayRoot(t))
 		tokens, errs := race(t, f, func(c *OperationalCustody, i int) (OperationalAdmissionToken, error) {
-			return c.CommissionOperationalAdmission(ctx, inst, epoch, digests[i])
+			return c.CommissionOperationalAdmission(ctx, inst, epoch, digests[i], operationalStoreFixtureFloor)
 		})
 		won := winners(t, tokens, errs)
 		if len(won) != 1 || tokens[won[0]].generation != 1 || tokens[won[0]].digest != digests[won[0]] {
@@ -602,7 +608,7 @@ SET state=2, updated_at_unix_ns=updated_at_unix_ns+1 WHERE singleton=1 AND state
 			run  func(c *OperationalCustody) (OperationalAdmissionToken, error)
 		}{
 			{"a commission that would adopt the stored row", func(c *OperationalCustody) (OperationalAdmissionToken, error) {
-				return c.CommissionOperationalAdmission(ctx, inst, epoch, operationalStoreFixtureDigest)
+				return c.CommissionOperationalAdmission(ctx, inst, epoch, operationalStoreFixtureDigest, operationalStoreFixtureFloor)
 			}},
 			{"an advance from a generation that is not stored", func(c *OperationalCustody) (OperationalAdmissionToken, error) {
 				return f.advance(c, digests[0], 7)
@@ -658,10 +664,19 @@ SET state=2, updated_at_unix_ns=updated_at_unix_ns+1 WHERE singleton=1 AND state
 func TestOperationalAdmissionTriggers(t *testing.T) {
 	inst, digestA := operationalStoreFixtureInstallation[:], operationalStoreFixtureDigest[:]
 	otherInst := bytes.Repeat([]byte{99}, 32)
+	floorDigest := operationalStoreFixtureFloor.Digest[:]
+	higherDigest := bytes.Repeat([]byte{52}, 32)
 	const (
+		// insert writes the fixture's floor, sequence 1 and digest 0x33...;
+		// insertFloor takes the floor as its last two arguments.
 		insert = `INSERT INTO reliable_submit_operational_admission
-(singleton, installation, epoch, generation, admission_digest, state, updated_at_unix_ns) VALUES (?,?,?,?,?,?,?)`
+(singleton, installation, epoch, generation, admission_digest, state, updated_at_unix_ns, trust_sequence, trust_digest)
+VALUES (?,?,?,?,?,?,?,1,X'3333333333333333333333333333333333333333333333333333333333333333')`
+		insertFloor = `INSERT INTO reliable_submit_operational_admission
+(singleton, installation, epoch, generation, admission_digest, state, updated_at_unix_ns, trust_sequence, trust_digest)
+VALUES (?,?,?,?,?,?,?,?,?)`
 		commission = "invalid operational admission commission"
+		floor      = "operational admission trust below floor"
 		identity   = "immutable operational admission identity"
 		transition = "invalid operational admission transition"
 		regression = "operational admission time regression"
@@ -699,7 +714,16 @@ func TestOperationalAdmissionTriggers(t *testing.T) {
 			{"short digest", insert, []any{1, inst, 1, 1, digestA[:31], 1, 5}, check},
 			{"zero time", insert, []any{1, inst, 1, 1, digestA, 1, 0}, check},
 			{"text digest", insert, []any{1, inst, 1, 1, "digest", 1, 5}, "cannot store TEXT value in BLOB column"},
+			{"sequence zero at birth", insertFloor, []any{1, inst, 1, 1, digestA, 1, 5, 0, make([]byte, 32)}, commission},
+			{"negative sequence at birth", insertFloor, []any{1, inst, 1, 1, digestA, 1, 5, -1, floorDigest}, commission},
+			{"zero trust digest at birth", insertFloor, []any{1, inst, 1, 1, digestA, 1, 5, 1, make([]byte, 32)}, check},
+			{"short trust digest", insertFloor, []any{1, inst, 1, 1, digestA, 1, 5, 1, floorDigest[:31]}, check},
+			{"sequence above the range", insertFloor, []any{1, inst, 1, 1, digestA, 1, 5, int64(1) << 53, floorDigest}, check},
+			{"text trust digest", insertFloor, []any{1, inst, 1, 1, digestA, 1, 5, 1, "digest"}, "cannot store TEXT value in BLOB column"},
 		})
+		if got := MaxOperationalTrustSequence; got != 9007199254740991 {
+			t.Fatalf("the stored range ends at %d, not at the trigger's 2^53-1", got)
+		}
 		// Control: the one valid first row is accepted by the same statement.
 		if _, err := f.c.base.store.db.Exec(insert, 1, inst, 1, 1, digestA, 1, 5); err != nil || f.admissionSnapshot() == "absent" {
 			t.Fatalf("the valid first row was refused: %v", err)
@@ -735,6 +759,15 @@ func TestOperationalAdmissionTriggers(t *testing.T) {
 			{"installation inside a valid withdrawal", "UPDATE reliable_submit_operational_admission SET installation=?, state=2" + where, []any{otherInst}, identity},
 			{"epoch inside a valid withdrawal", "UPDATE reliable_submit_operational_admission SET epoch=epoch+1, state=2" + where, nil, identity},
 			{"time back inside a valid advance", "UPDATE reliable_submit_operational_admission SET generation=generation+1, admission_digest=?, state=1, updated_at_unix_ns=updated_at_unix_ns-1" + where, []any{digestA}, regression},
+			// The floor: no write lowers it, other trust under the same
+			// sequence is lower, and only an advance raises it.
+			{"advance below the floor", "UPDATE reliable_submit_operational_admission SET generation=generation+1, admission_digest=?, trust_sequence=0, trust_digest=zeroblob(32)" + where, []any{digestA}, floor},
+			{"advance to other trust under the floor's sequence", "UPDATE reliable_submit_operational_admission SET generation=generation+1, admission_digest=?, trust_digest=?" + where, []any{digestA, higherDigest}, floor},
+			{"withdraw while lowering the floor", "UPDATE reliable_submit_operational_admission SET state=2, trust_sequence=0, trust_digest=zeroblob(32)" + where, nil, floor},
+			{"raise the floor alone", "UPDATE reliable_submit_operational_admission SET trust_sequence=2, trust_digest=?" + where, []any{higherDigest}, transition},
+			{"withdraw while raising the floor", "UPDATE reliable_submit_operational_admission SET state=2, trust_sequence=2, trust_digest=?" + where, []any{higherDigest}, transition},
+			{"advance to a higher sequence with a zero trust digest", "UPDATE reliable_submit_operational_admission SET generation=generation+1, admission_digest=?, trust_sequence=2, trust_digest=zeroblob(32)" + where, []any{digestA}, check},
+			{"advance above the range", "UPDATE reliable_submit_operational_admission SET generation=generation+1, admission_digest=?, trust_sequence=9007199254740992, trust_digest=?" + where, []any{digestA, higherDigest}, check},
 		})
 		// A connection that has turned recursive triggers off. REPLACE then
 		// removes the conflicting row without firing the delete trigger, so the
@@ -785,9 +818,22 @@ func TestOperationalAdmissionTriggers(t *testing.T) {
 			t.Fatalf("advance transition refused: %v", err)
 		}
 		if got := f.admissionSnapshot(); !strings.Contains(got, "generation=3") || !strings.Contains(got, "state=1") ||
-			!strings.Contains(got, fmt.Sprintf("digest=%x", digestA)) {
+			!strings.Contains(got, fmt.Sprintf("digest=%x", digestA)) || !strings.Contains(got, "sequence=1 ") {
 			t.Fatalf("row after the control transitions: %s", got)
 		}
+		// Control: an advance raises the floor, and afterwards the old floor
+		// is below it, for an advance and for a withdrawal alike.
+		if _, err := db.Exec("UPDATE reliable_submit_operational_admission SET generation=generation+1, admission_digest=?, trust_sequence=2, trust_digest=?"+where,
+			operationalStoreFixtureDigestB[:], higherDigest); err != nil {
+			t.Fatalf("advance to a higher sequence refused: %v", err)
+		}
+		if got := f.admissionSnapshot(); !strings.Contains(got, "generation=4") || !strings.Contains(got, fmt.Sprintf("sequence=2 trust=%x", higherDigest)) {
+			t.Fatalf("row after the raised floor: %s", got)
+		}
+		run(t, f, []statement{
+			{"advance back to the old floor", "UPDATE reliable_submit_operational_admission SET generation=generation+1, admission_digest=?, trust_sequence=1, trust_digest=?" + where, []any{digestA, floorDigest}, floor},
+			{"withdraw back to the old floor", "UPDATE reliable_submit_operational_admission SET state=2, trust_sequence=1, trust_digest=?" + where, []any{floorDigest}, floor},
+		})
 	})
 }
 
@@ -1280,6 +1326,9 @@ func operationalAdmissionWriterViolations(statements []operationalAdmissionState
 		switch {
 		case s.owner == "sqliteMigration5SQL":
 			// The schema text: the table, its triggers and the two claim clauses.
+		case s.owner == "sqliteMigration6SQL":
+			// The schema text: the floor columns, the replaced triggers and
+			// the one withdrawal of a row that predates the floor.
 		case s.owner == "sqliteSelectOperationalAdmissionSQL":
 			if s.verb != "SELECT" || has("INSERT", "UPDATE", "DELETE", "REPLACE", "DROP", "ALTER") {
 				violations = append(violations, "the read statement writes: "+s.text)
@@ -1503,15 +1552,19 @@ func TestOperationalAdmissionPublishedSchema5ShapeRefused(t *testing.T) {
 		t.Fatal("a refused open changed the schema, ledger or rows")
 	}
 
-	// Control: the same construction with the amended text is the current
-	// schema, and every opener accepts it.
+	// Control: the same construction with the amended text is the merged
+	// schema 5, and every opener accepts it. The migrating opener, which runs
+	// first, carries it to the current schema.
 	root, path = build(t, sqliteMigration5SQL)
-	if current := replayLogicalWitness(t, path, 0); current.digest != sqliteSchema5SHA256 {
-		t.Fatalf("the control fixture is not the current schema 5: %s", current.digest)
+	if merged := replayLogicalWitness(t, path, 0); merged.digest != sqliteSchema5SHA256 {
+		t.Fatalf("the control fixture is not the merged schema 5: %s", merged.digest)
 	}
 	store, err := openSQLiteClaimStore(ctx, sqliteClaimStoreOptions{path: path})
 	if err != nil {
-		t.Fatalf("the migrating opener refused the current shape: %v", err)
+		t.Fatalf("the migrating opener refused the merged schema 5: %v", err)
+	}
+	if current := replayLogicalWitness(t, path, 0); current.version != sqliteClaimStoreSchemaVersion || current.digest != sqliteSchema6SHA256 {
+		t.Fatalf("the migrating opener did not reach the current schema: %d %s", current.version, current.digest)
 	}
 	if err := store.close(); err != nil {
 		t.Fatal(err)
@@ -1553,12 +1606,16 @@ type operationalAdmissionWriteCase struct {
 func operationalAdmissionWriteCases() []operationalAdmissionWriteCase {
 	return []operationalAdmissionWriteCase{
 		{"commission", true, func(ctx context.Context, f *operationalStoreFixture) (OperationalAdmissionToken, error) {
-			return f.c.CommissionOperationalAdmission(ctx, operationalStoreFixtureInstallation, operationalStoreFixtureEpoch, operationalStoreFixtureDigest)
+			return f.c.CommissionOperationalAdmission(ctx, operationalStoreFixtureInstallation, operationalStoreFixtureEpoch, operationalStoreFixtureDigest, operationalStoreFixtureFloor)
 		}, 1, fmt.Sprintf("generation=1 digest=%x state=1 ", operationalStoreFixtureDigest)},
 		{"advance", false, func(ctx context.Context, f *operationalStoreFixture) (OperationalAdmissionToken, error) {
 			return f.c.AdvanceOperationalAdmission(ctx, operationalStoreFixtureInstallation, operationalStoreFixtureEpoch,
-				operationalStoreFixtureDigestB, 1)
+				operationalStoreFixtureDigestB, operationalStoreFixtureFloor, 1)
 		}, 2, fmt.Sprintf("generation=2 digest=%x state=1 ", operationalStoreFixtureDigestB)},
+		{"advance raising the floor", false, func(ctx context.Context, f *operationalStoreFixture) (OperationalAdmissionToken, error) {
+			return f.c.AdvanceOperationalAdmission(ctx, operationalStoreFixtureInstallation, operationalStoreFixtureEpoch,
+				operationalStoreFixtureDigestB, operationalStoreRaisedFloor, 1)
+		}, 2, fmt.Sprintf("generation=2 digest=%x state=1 updated=", operationalStoreFixtureDigestB)},
 		{"withdrawal", false, func(ctx context.Context, f *operationalStoreFixture) (OperationalAdmissionToken, error) {
 			return OperationalAdmissionToken{}, f.c.WithdrawOperationalAdmission(ctx, f.token)
 		}, 0, fmt.Sprintf("generation=1 digest=%x state=2 ", operationalStoreFixtureDigest)},
@@ -1753,18 +1810,19 @@ func TestOperationalAdmissionStoredTimeAheadOfTheClock(t *testing.T) {
 	f := newUncommissionedOperationalStoreFixture(t, fixtureReplayRoot(t))
 	ahead := time.Now().Add(24 * time.Hour).UnixNano()
 	if _, err := f.c.base.store.db.Exec(`INSERT INTO reliable_submit_operational_admission
-(singleton, installation, epoch, generation, admission_digest, state, updated_at_unix_ns)
-VALUES (1, ?, ?, 1, ?, 1, ?)`, operationalStoreFixtureInstallation[:], int64(operationalStoreFixtureEpoch), operationalStoreFixtureDigest[:], ahead); err != nil {
+(singleton, installation, epoch, generation, admission_digest, state, updated_at_unix_ns, trust_sequence, trust_digest)
+VALUES (1, ?, ?, 1, ?, 1, ?, ?, ?)`, operationalStoreFixtureInstallation[:], int64(operationalStoreFixtureEpoch), operationalStoreFixtureDigest[:], ahead,
+		operationalStoreFixtureFloor.Sequence, operationalStoreFixtureFloor.Digest[:]); err != nil {
 		t.Fatal(err)
 	}
 	want := func(label string, generation int, state int) {
 		t.Helper()
 		if got := f.admissionSnapshot(); !strings.Contains(got, fmt.Sprintf("generation=%d ", generation)) ||
-			!strings.HasSuffix(got, fmt.Sprintf(" state=%d updated=%d", state, ahead)) {
+			!strings.Contains(got, fmt.Sprintf(" state=%d updated=%d ", state, ahead)) {
 			t.Fatalf("%s: stored row %s, want generation %d, state %d and the stored time %d", label, got, generation, state, ahead)
 		}
 	}
-	token, err := f.c.CommissionOperationalAdmission(ctx, operationalStoreFixtureInstallation, operationalStoreFixtureEpoch, operationalStoreFixtureDigest)
+	token, err := f.c.CommissionOperationalAdmission(ctx, operationalStoreFixtureInstallation, operationalStoreFixtureEpoch, operationalStoreFixtureDigest, operationalStoreFixtureFloor)
 	if err != nil || token.generation != 1 {
 		t.Fatalf("adopting the seeded row: generation=%d error=%v", token.generation, err)
 	}
@@ -1843,5 +1901,247 @@ SET state=2, updated_at_unix_ns=? WHERE singleton=1 AND state=1`, now)
 	row, err := withdraw(true)
 	if err != nil || row.state != operationalAdmissionWithdrawn || !strings.Contains(f.admissionSnapshot(), " state=2 ") {
 		t.Fatalf("control: state=%d error=%v stored=%s", row.state, err, f.admissionSnapshot())
+	}
+}
+
+func operationalFloorSnapshot(floor OperationalTrustFloor) string {
+	return fmt.Sprintf(" sequence=%d trust=%x", floor.Sequence, floor.Digest)
+}
+
+// The store keeps the trust floor beside the admission digest. A commission
+// writes it and adopts only the same floor; an advance keeps or raises it and
+// refuses trust below it with its own error, from an enabled or a withdrawn
+// row; no refused call writes anything.
+func TestOperationalAdmissionTrustFloor(t *testing.T) {
+	ctx := context.Background()
+	inst, epoch := operationalStoreFixtureInstallation, operationalStoreFixtureEpoch
+	digestA, digestB, digestC := operationalStoreFixtureDigest, operationalStoreFixtureDigestB, operationalStoreFixtureDigestC
+	low, high := operationalStoreFixtureFloor, operationalStoreRaisedFloor
+	otherTrust := OperationalTrustFloor{Sequence: high.Sequence, Digest: [32]byte(bytes.Repeat([]byte{53}, 32))}
+	requireUnchanged := func(t *testing.T, f *operationalStoreFixture, label, before string) {
+		t.Helper()
+		if after := f.admissionSnapshot(); after != before {
+			t.Fatalf("%s changed the row: %s", label, after)
+		}
+	}
+	requireBelowFloor := func(t *testing.T, label string, token OperationalAdmissionToken, err error) {
+		t.Helper()
+		if !errors.Is(err, errOperationalAdmissionBelowFloor) || token.Valid() {
+			t.Fatalf("%s: want the floor refusal and no token, got valid=%t error=%v", label, token.Valid(), err)
+		}
+	}
+
+	t.Run("InvalidFloorsAreRefusedBeforeAnyWrite", func(t *testing.T) {
+		invalid := map[string]OperationalTrustFloor{
+			"zero floor":           {},
+			"sequence zero":        {Sequence: 0, Digest: low.Digest},
+			"negative sequence":    {Sequence: -1, Digest: low.Digest},
+			"sequence above range": {Sequence: MaxOperationalTrustSequence + 1, Digest: low.Digest},
+			"zero digest":          {Sequence: 1},
+		}
+		empty := newUncommissionedOperationalStoreFixture(t, fixtureReplayRoot(t))
+		enabled := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+		before := enabled.admissionSnapshot()
+		for name, floor := range invalid {
+			got, err := empty.c.CommissionOperationalAdmission(ctx, inst, epoch, digestA, floor)
+			requireOperationalAdmissionRefused(t, "commission with "+name, got, err)
+			if empty.admissionSnapshot() != "absent" {
+				t.Fatalf("commission with %s wrote a row", name)
+			}
+			got, err = enabled.c.AdvanceOperationalAdmission(ctx, inst, epoch, digestB, floor, 1)
+			requireOperationalAdmissionRefused(t, "advance with "+name, got, err)
+			requireUnchanged(t, enabled, "advance with "+name, before)
+		}
+		if top := (OperationalTrustFloor{Sequence: MaxOperationalTrustSequence, Digest: high.Digest}); !top.Valid() {
+			t.Fatal("the top of the range is refused")
+		}
+	})
+
+	t.Run("CommissionWritesAndAdoptsOnlyItsFloor", func(t *testing.T) {
+		f := newUncommissionedOperationalStoreFixture(t, fixtureReplayRoot(t))
+		first, err := f.c.CommissionOperationalAdmission(ctx, inst, epoch, digestA, high)
+		if err != nil || first.generation != 1 || !strings.HasSuffix(f.admissionSnapshot(), operationalFloorSnapshot(high)) {
+			t.Fatalf("commission: %v %s", err, f.admissionSnapshot())
+		}
+		created := f.admissionSnapshot()
+		for name, floor := range map[string]OperationalTrustFloor{"a lower floor": low, "other trust at the same sequence": otherTrust} {
+			got, err := f.second().CommissionOperationalAdmission(ctx, inst, epoch, digestA, floor)
+			requireOperationalAdmissionRefused(t, "adopting under "+name, got, err)
+			requireUnchanged(t, f, "adopting under "+name, created)
+		}
+		if adopted, err := f.second().CommissionOperationalAdmission(ctx, inst, epoch, digestA, high); err != nil || adopted != first {
+			t.Fatalf("the same content and floor were not adopted: %v", err)
+		}
+		requireUnchanged(t, f, "adoption", created)
+	})
+
+	t.Run("AdvanceKeepsOrRaisesTheFloor", func(t *testing.T) {
+		f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+		// Equal trust with other admission content keeps the floor.
+		kept, err := f.advance(f.c, digestB, 1)
+		if err != nil || kept.generation != 2 || !strings.HasSuffix(f.admissionSnapshot(), operationalFloorSnapshot(low)) {
+			t.Fatalf("advance under the same trust: %v %s", err, f.admissionSnapshot())
+		}
+		raised, err := f.c.AdvanceOperationalAdmission(ctx, inst, epoch, digestC, high, 2)
+		if err != nil || raised.generation != 3 || !strings.HasSuffix(f.admissionSnapshot(), operationalFloorSnapshot(high)) {
+			t.Fatalf("advance to a higher sequence: %v %s", err, f.admissionSnapshot())
+		}
+		stored := f.admissionSnapshot()
+		// A retry of the same call converges on the row; the same digest
+		// under another floor does not.
+		if again, err := f.c.AdvanceOperationalAdmission(ctx, inst, epoch, digestC, high, 2); err != nil || again != raised {
+			t.Fatalf("the retried advance did not converge: %v", err)
+		}
+		got, err := f.c.AdvanceOperationalAdmission(ctx, inst, epoch, digestC, otherTrust, 2)
+		requireOperationalAdmissionRefused(t, "retry under another floor", got, err)
+		requireUnchanged(t, f, "the retries", stored)
+		for name, floor := range map[string]OperationalTrustFloor{"a lower sequence": low, "other trust at the floor's sequence": otherTrust} {
+			got, err := f.c.AdvanceOperationalAdmission(ctx, inst, epoch, digestA, floor, 3)
+			requireBelowFloor(t, "advance to "+name, got, err)
+			requireUnchanged(t, f, "advance to "+name, stored)
+		}
+		// Withdrawal keeps the floor, and an advance from the withdrawn row
+		// is held to it.
+		if err := f.c.WithdrawOperationalAdmission(ctx, raised); err != nil {
+			t.Fatal(err)
+		}
+		withdrawn := f.admissionSnapshot()
+		if !strings.Contains(withdrawn, "state=2 ") || !strings.HasSuffix(withdrawn, operationalFloorSnapshot(high)) {
+			t.Fatalf("the withdrawal did not keep the floor: %s", withdrawn)
+		}
+		got, err = f.c.AdvanceOperationalAdmission(ctx, inst, epoch, digestA, low, 3)
+		requireBelowFloor(t, "advance of the withdrawn row to a lower sequence", got, err)
+		requireUnchanged(t, f, "advance of the withdrawn row to a lower sequence", withdrawn)
+		if back, err := f.c.AdvanceOperationalAdmission(ctx, inst, epoch, digestA, high, 3); err != nil || back.generation != 4 {
+			t.Fatalf("advance of the withdrawn row under its own floor: %v", err)
+		}
+	})
+}
+
+// Migration 6 keeps an admission row it finds column for column, withdraws
+// it, and gives it no floor. Nothing joins it, and an advance under trust
+// with a sequence enables the domain again with a floor.
+func TestOperationalAdmissionMigration6WithdrawsTheRowWithoutFloor(t *testing.T) {
+	ctx := context.Background()
+	root := fixtureReplayRoot(t)
+	path := filepath.Join(root, "reliable-submit.sqlite3")
+	fixtureSchemaVersion(t, path, 5)
+	inst, epoch, digestA := operationalStoreFixtureInstallation, operationalStoreFixtureEpoch, operationalStoreFixtureDigest
+	db, err := sql.Open("sqlite", sqliteClaimStoreDSN(path, sqliteDefaultBusyTimeoutMS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO reliable_submit_operational_admission
+(singleton, installation, epoch, generation, admission_digest, state, updated_at_unix_ns) VALUES (1, ?, ?, 1, ?, 1, 5)`,
+		inst[:], int64(epoch), digestA[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE reliable_submit_operational_admission
+SET generation=2, admission_digest=?, updated_at_unix_ns=7 WHERE singleton=1`, operationalStoreFixtureDigestB[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := newUncommissionedOperationalStoreFixture(t, root)
+	if current := replayLogicalWitness(t, path, 0); current.version != 6 || current.digest != sqliteSchema6SHA256 {
+		t.Fatalf("the fixture did not reach schema 6: %d %s", current.version, current.digest)
+	}
+	carried := fmt.Sprintf("singleton=1 installation=%x epoch=1 generation=2 digest=%x state=2 updated=7 sequence=0 trust=%x",
+		inst, operationalStoreFixtureDigestB, make([]byte, 32))
+	if got := f.admissionSnapshot(); got != carried {
+		t.Fatalf("carried row\n got %s\nwant %s", got, carried)
+	}
+	if hint, ok := f.c.base.store.pooledOperationalAdmission(ctx); !ok || hint.Valid() {
+		t.Fatalf("the carried row presented an enabled token: ok=%t valid=%t", ok, hint.Valid())
+	}
+	got, err := f.c.CommissionOperationalAdmission(ctx, inst, epoch, operationalStoreFixtureDigestB, operationalStoreFixtureFloor)
+	requireOperationalAdmissionRefused(t, "commission onto the carried row", got, err)
+	if f.admissionSnapshot() != carried {
+		t.Fatal("the refused commission changed the carried row")
+	}
+	// The trigger refuses a raw advance that keeps the carried row's missing
+	// floor, before the table's CHECK would.
+	raw, err := sql.Open("sqlite", sqliteClaimStoreDSN(path, sqliteDefaultBusyTimeoutMS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = raw.ExecContext(ctx, `UPDATE reliable_submit_operational_admission
+SET generation=3, admission_digest=?, state=1, updated_at_unix_ns=8 WHERE singleton=1`, operationalStoreFixtureDigestC[:])
+	if closeErr := raw.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if err == nil || !strings.Contains(err.Error(), "invalid operational admission transition") || f.admissionSnapshot() != carried {
+		t.Fatalf("raw advance without a floor: %v", err)
+	}
+	next, err := f.c.AdvanceOperationalAdmission(ctx, inst, epoch, operationalStoreFixtureDigestC, operationalStoreFixtureFloor, 2)
+	if err != nil || next.generation != 3 {
+		t.Fatalf("advance from the carried row: %v", err)
+	}
+	if got := f.admissionSnapshot(); !strings.Contains(got, "generation=3 ") || !strings.Contains(got, "state=1 ") ||
+		!strings.HasSuffix(got, operationalFloorSnapshot(operationalStoreFixtureFloor)) {
+		t.Fatalf("row after the advance: %s", got)
+	}
+}
+
+// The reader refuses a row whose floor the table cannot hold: the checks run
+// in Go as well, on a database whose constraints were set aside.
+func TestOperationalAdmissionReaderRefusesAnImpossibleFloor(t *testing.T) {
+	ctx := context.Background()
+	inst, digestA := operationalStoreFixtureInstallation[:], operationalStoreFixtureDigest[:]
+	for name, row := range map[string]struct {
+		state    int64
+		sequence int64
+		trust    []byte
+	}{
+		"enabled without a floor":         {1, 0, make([]byte, 32)},
+		"sequence without a trust digest": {1, 1, make([]byte, 32)},
+		"trust digest without a sequence": {2, 0, operationalStoreFixtureFloor.Digest[:]},
+		"negative sequence":               {2, -1, make([]byte, 32)},
+		"sequence above the range":        {1, MaxOperationalTrustSequence + 1, operationalStoreFixtureFloor.Digest[:]},
+		"short trust digest":              {1, 1, operationalStoreFixtureFloor.Digest[:31]},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(fixtureReplayRoot(t), "reliable-submit.sqlite3")
+			fixtureSchemaVersion(t, path, 6)
+			db, err := sql.Open("sqlite", sqliteClaimStoreDSN(path, sqliteDefaultBusyTimeoutMS))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			conn, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			for _, statement := range []string{
+				"DROP TRIGGER reliable_submit_operational_admission_guard_insert",
+				"DROP TRIGGER reliable_submit_operational_admission_guard_update",
+				"PRAGMA ignore_check_constraints=ON",
+			} {
+				if _, err := conn.ExecContext(ctx, statement); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := conn.ExecContext(ctx, `INSERT INTO reliable_submit_operational_admission
+(singleton, installation, epoch, generation, admission_digest, state, updated_at_unix_ns, trust_sequence, trust_digest)
+VALUES (1, ?, 1, 1, ?, ?, 5, ?, ?)`, inst, digestA, row.state, row.sequence, row.trust); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := selectOperationalAdmission(ctx, conn); !errors.Is(err, errClaimStoreCorrupt) || got.present {
+				t.Fatalf("the reader accepted the row: %+v %v", got, err)
+			}
+			// Control: the same insertion of a valid floor is read.
+			if _, err := conn.ExecContext(ctx, `UPDATE reliable_submit_operational_admission SET state=1, trust_sequence=1, trust_digest=?`,
+				operationalStoreFixtureFloor.Digest[:]); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := selectOperationalAdmission(ctx, conn); err != nil || got.floor != operationalStoreFixtureFloor {
+				t.Fatalf("the reader refused a valid floor: %+v %v", got, err)
+			}
+		})
 	}
 }
