@@ -59,7 +59,7 @@ func TestARSDurableWritesDocsContract(t *testing.T) {
 		"When it could write none of them, nothing carries the stop over a restart: an ARS restarted in the same boot then writes again, and serves the index it finds, and only a reboot before that restart prevents it.",
 		"That takes the runtime record being lost, its directory removed while ARS runs, at the same time as both storage directories refusing their marker.",
 		"ARS opens a directory for reading to sync it, so it needs read permission on the index directory and on every directory under `storage.root_dir`; the bring-up storage check lists both",
-		"A directory ARS cannot open to sync it after a write, because it lost that permission or ARS ran out of file descriptors, counts as a failed sync, since what the write renamed into place may then not survive a crash.",
+		"A directory ARS cannot open to sync it after a write, for example because it lost that permission or ARS ran out of file descriptors, counts as a failed sync, since what the write renamed into place may then not survive a crash.",
 	)
 
 	const listingClause = "finds its file again by listing each storage directory and the index directory (ARS opens each of them for reading to sync it after a write)"

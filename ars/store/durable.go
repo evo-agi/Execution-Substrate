@@ -579,13 +579,14 @@ func syncDirectoriesUpTo(dir string, root string, confirmsRegistration bool) err
 	}
 }
 
-// syncDirectory syncs dir. A directory it cannot open, because the process
-// is out of file descriptors or dir lost its read permission, cannot be
-// synced, and what a write renamed into it may not survive a crash, so the
-// failure stops writes as a failed sync does (cannotSync). Closing the
-// directory cannot undo its sync and releases the descriptor even when it
-// reports an error, so that error fails nothing: before, a registration
-// whose sync succeeded was answered with a failure, and a restart served it.
+// syncDirectory syncs dir. A directory it cannot open, for example because
+// the process is out of file descriptors or dir lost its read permission,
+// cannot be synced, and what a write renamed into it may not survive a
+// crash, so the failure stops writes as a failed sync does (cannotSync).
+// Closing the directory cannot undo its sync and releases the descriptor
+// even when it reports an error, so that error fails nothing: before, a
+// registration whose sync succeeded was answered with a failure, and a
+// restart served it.
 func syncDirectory(dir string, confirmsRegistration bool) error {
 	directory, err := os.Open(dir)
 	if err != nil {
