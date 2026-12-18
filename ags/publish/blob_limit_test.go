@@ -153,3 +153,49 @@ func TestPublishRefusesEvidenceThatEmptyPolicyDecisionsMakeLong(t *testing.T) {
 		t.Fatalf("a refused publish uploaded %d blobs", len(uploads))
 	}
 }
+
+// Every JSON blob AGS builds is shorter than the evidence it builds with it,
+// whatever request field is long: each field in the manifest, discovery
+// record or descriptor (artifact type, runtime interface) is in the evidence
+// too, escaped the same way, and the evidence's fixed part is the longest.
+// So the check of the evidence against arscontract.MaxJSONBlobBytes is the
+// one that refuses; the check of the other three holds the rule for a
+// future field that is in them and not in the evidence.
+func TestNoOtherJSONBlobIsLongerThanTheEvidence(t *testing.T) {
+	long := strings.Repeat(`a<"\é`, 6<<10)
+	base := func() PublishRequest {
+		return PublishRequest{
+			ArtifactPayloadB64: base64.StdEncoding.EncodeToString([]byte("echo ok\n")),
+			Artifact:           ArtifactInput{ArtifactType: "static-script", IntentDigest: testLabeledDigest("aa")},
+			Publication:        PublicationInput{PolicyDecisions: []PolicyDecision{{Rule: "allow", Result: "applied"}}, BuildLogDigest: testLabeledDigest("bb")},
+			Admission: AdmissionInput{
+				Runtime:    RuntimeInterface{EnvironmentVariables: []string{"APP_MODE"}, RequiredCapabilities: []string{}},
+				Derivation: DerivationInput{DerivationSpecDigest: testLabeledDigest("cc"), OutputID: "runtime"},
+				Workload:   WorkloadInput{TargetPlatform: "docker"},
+			},
+		}
+	}
+	for name, lengthen := range map[string]func(*PublishRequest){
+		"artifact type":         func(r *PublishRequest) { r.Artifact.ArtifactType = long },
+		"environment variables": func(r *PublishRequest) { r.Admission.Runtime.EnvironmentVariables = []string{long} },
+		"capabilities":          func(r *PublishRequest) { r.Admission.Runtime.RequiredCapabilities = []string{long} },
+		"mount targets":         func(r *PublishRequest) { r.Admission.Runtime.MountTargets = []string{long} },
+		"output ID":             func(r *PublishRequest) { r.Admission.Derivation.OutputID = long },
+		"policy decisions":      func(r *PublishRequest) { r.Publication.PolicyDecisions = []PolicyDecision{{Rule: long, Result: long}} },
+	} {
+		request := base()
+		lengthen(&request)
+		publishErr, uploads := publishRequest(t, request)
+		if publishErr != nil || len(uploads) != 5 {
+			t.Fatalf("long %s: %+v, uploads %v", name, publishErr, uploads)
+		}
+		for i, size := range uploads[2:] {
+			if size >= uploads[1] {
+				t.Fatalf("long %s: JSON blob %d is %d bytes, not shorter than the evidence's %d", name, i+2, size, uploads[1])
+			}
+		}
+		if uploads[1] < 64<<10 {
+			t.Fatalf("long %s: the evidence is only %d bytes; the case shows nothing", name, uploads[1])
+		}
+	}
+}
