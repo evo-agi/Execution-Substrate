@@ -235,7 +235,11 @@ constraint in place, and two codec-5 rules change:
   an expired row first recomputes the descriptor with the binding key the
   resend presents, and a row whose descriptor differs answers an integrity
   failure. So a writer of the database file who holds no key cannot make a row
-  answer as expired, nor make an expired row answer from other columns.
+  answer as expired, nor make an expired row answer from other columns. Such a
+  writer can still roll a live row back to an earlier shape before it expires,
+  and expiry then seals that shape; so an expired row answers `accepted` or
+  `rejected` only from a receipt or a refusal record that expiry verified
+  under the row's keys (below), never from a missing marker.
 
 A row that holds a receipt or a refusal record answers `accepted` or
 `rejected` for the life of the installation once it expires, and its custody
@@ -261,9 +265,14 @@ presents; otherwise it answers an integrity failure. A delivery whose receipt
 or refusal record finds its row expired by a concurrent expiry answers the
 class that row records, after the same check. A resend of the same body gets
 the class the row records: `accepted`
-for phase 6; `rejected` for phase 7 and for a row without a dispatch marker,
-whose registration was never sent; `unknown` for a marked row with neither a
-receipt nor a refusal record. Another body under the same key is a conflict,
+for phase 6; `rejected` for phase 7; `unknown` for every other row, a marked
+row with neither a receipt nor a refusal record and a row without a dispatch
+marker alike. A missing marker is no evidence that a registration was never
+sent: a writer of the database file who holds no key can roll a marked or
+accepted row back to the staged shape before expiry, even by writing back a
+staged row that ES itself wrote. The cost: a claim that ES staged and then
+stopped before it wrote the marker never sent its registration, yet answers
+`unknown` once it expires. Another body under the same key is a conflict,
 judged from the intent commitment the row keeps.
 
 The admission clause of the codec-5 update trigger exempts kinds 8, 9 and 10:

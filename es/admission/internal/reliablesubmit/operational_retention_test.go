@@ -441,10 +441,10 @@ func TestOperationalExpiryAtEveryRevision(t *testing.T) {
 		terminal string
 		class    OperationalExpiredClass
 	}{
-		{"Established", 1, "", OperationalExpiredNotAccepted},
-		{"Assigned", 2, "", OperationalExpiredNotAccepted},
-		{"IntentRecorded", 3, "", OperationalExpiredNotAccepted},
-		{"Staged", 4, "", OperationalExpiredNotAccepted},
+		{"Established", 1, "", OperationalExpiredUnknown},
+		{"Assigned", 2, "", OperationalExpiredUnknown},
+		{"IntentRecorded", 3, "", OperationalExpiredUnknown},
+		{"Staged", 4, "", OperationalExpiredUnknown},
 		{"Marked", 5, "", OperationalExpiredUnknown},
 		{"Accepted", 5, "accept", OperationalExpiredAccepted},
 		{"Refused", 5, "refuse", OperationalExpiredNotAccepted},
@@ -761,7 +761,7 @@ func TestOperationalExpiryFencesTheMarkerCut(t *testing.T) {
 			row["latest_operation_kind"] != int64(10) || row["revision"] != int64(5) {
 			t.Fatalf("a marker after expiry: disposition=%d row revision=%v kind=%v", status, row["revision"], row["latest_operation_kind"])
 		}
-		if status == OperationalStale && next.ExpiredClass() != OperationalExpiredNotAccepted {
+		if status == OperationalStale && next.ExpiredClass() != OperationalExpiredUnknown {
 			t.Fatalf("stale projection of the expired staged row: class=%d", next.ExpiredClass())
 		}
 	}) != OperationalCurrent {
@@ -773,8 +773,9 @@ func TestOperationalExpiryFencesTheMarkerCut(t *testing.T) {
 // when the row's X verifies (red-team C, RT112-1). An expiry written by a
 // database writer without the binding key, with any digest, passes the
 // store's own check, which holds no key, and the marker cut under the borrow
-// finds the row stale; its projection is then refused, not answered as
-// "expired, rejected". ES's own expiry, the control, projects its class.
+// finds the row stale; its projection is then refused, not answered as an
+// expired class. ES's own expiry, the control, projects its class: unknown,
+// since the staged row holds neither a receipt nor a refusal record.
 func TestOperationalForgedExpiryUnderABorrowProjectsNothing(t *testing.T) {
 	ctx := context.Background()
 	for _, forged := range []bool{false, true} {
@@ -805,7 +806,7 @@ last_mutation_ref=randomblob(32), latest_operation_kind=10, latest_operation_inp
 				if status != OperationalStale {
 					t.Fatalf("a marker after expiry: disposition=%d", status)
 				}
-				want := OperationalExpiredNotAccepted
+				want := OperationalExpiredUnknown
 				if forged {
 					want = OperationalNotExpired
 				}
@@ -2242,5 +2243,110 @@ func TestOperationalExpiryAlteredCustodyObjectIsSkippedNotAStall(t *testing.T) {
 	claims := skips.Claims()
 	if count != 2 || check.Disposition() != OperationalApplied || len(claims) != 1 || claims[0].Rowid() != rowid {
 		t.Fatalf("count=%d disposition=%d reason=%d claims=%+v", count, check.Disposition(), check.Reason(), claims)
+	}
+}
+
+// A forged expiry of a marked, an accepted or a refused row, written while a
+// borrow holds the row, projects no class to the stale write that finds it;
+// ES's own expiry, the control, projects the class the row records. The
+// staged row of TestOperationalForgedExpiryUnderABorrowProjectsNothing covers
+// only one class (check 01 of PR #149, C01-F2: X checked for one class only
+// survived it). Adopted from the checker's candidate test.
+func TestOperationalForgedExpiryOfEveryClassUnderABorrowProjectsNothing(t *testing.T) {
+	ctx := context.Background()
+	for _, terminal := range []string{"", "accept", "refuse"} {
+		for _, forged := range []bool{false, true} {
+			name := map[string]string{"": "Marked", "accept": "Accepted", "refuse": "Refused"}[terminal] +
+				map[bool]string{false: "ESsOwnExpiry", true: "ForgedExpiry"}[forged]
+			t.Run(name, func(t *testing.T) {
+				f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+				if f.establish(f.base) != OperationalApplied {
+					t.Fatal("establish")
+				}
+				if f.borrow(f.c, f.base, func(a *OperationalAccess, p OperationalProjection) {
+					marked := operationalDriveTo(t, a, p, 5, f.token)
+					// The stale write is bound while the row is still marked.
+					late := operationalTestAcceptance(t, a, marked)
+					want := OperationalExpiredUnknown
+					switch terminal {
+					case "accept":
+						if status, _ := a.Apply(ctx, marked, operationalTestMutation(t), operationalTestAcceptance(t, a, marked), nil); status != OperationalApplied {
+							t.Fatalf("accept: %d", status)
+						}
+						want = OperationalExpiredAccepted
+					case "refuse":
+						if status, _ := a.Apply(ctx, marked, operationalTestMutation(t), operationalTestRefusal(t, a, marked, 403), nil); status != OperationalApplied {
+							t.Fatalf("refuse: %d", status)
+						}
+						want = OperationalExpiredNotAccepted
+					}
+					if forged {
+						if _, err := f.c.base.store.db.ExecContext(ctx, `UPDATE reliable_submit_claims SET revision=revision+1,
+updated_at_unix_ns=updated_at_unix_ns+1, retention_state=3, unavailable_at_unix_ns=updated_at_unix_ns+1, unavailable_reason='retention',
+last_mutation_ref=randomblob(32), latest_operation_kind=10, latest_operation_input_digest=randomblob(32) WHERE codec_version=5`); err != nil {
+							t.Fatalf("forged expiry: %v", err)
+						}
+						want = OperationalNotExpired
+					} else if count, _, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck()); count != 1 ||
+						check.Disposition() != OperationalApplied {
+						t.Fatalf("expiry under a borrow: count=%d disposition=%d", count, check.Disposition())
+					}
+					// An acceptance bound from the marked projection finds the row
+					// moved on: the write is stale and carries the row's projection.
+					status, next := a.Apply(ctx, marked, operationalTestMutation(t), late, nil)
+					if status != OperationalStale {
+						t.Fatalf("a write after expiry: disposition=%d", status)
+					}
+					if next.ExpiredClass() != want || (next.Revision() == 0) != forged {
+						t.Fatalf("stale projection of the expired row: class=%d revision=%d, want class %d", next.ExpiredClass(), next.Revision(), want)
+					}
+				}) != OperationalCurrent {
+					t.Fatal("borrow")
+				}
+			})
+		}
+	}
+}
+
+// Expiry under a registered key pair whose binding or envelope key is not the
+// claims' own expires nothing and counts the claims as unverifiable; it does
+// not refuse the turn. The other key rows use keys the registry check already
+// refuses, so neither half of the expiry's key clause was pinned (check 01 of
+// PR #149, C01-F3). Adopted from the checker's candidate test.
+func TestOperationalExpiryUnderAnotherRegisteredKeyCountsTheClaims(t *testing.T) {
+	ctx := context.Background()
+	future := time.Now().Add(time.Hour)
+	for _, which := range []string{"OtherRegisteredEnvelopeKey", "OtherRegisteredBindingKey"} {
+		t.Run(which, func(t *testing.T) {
+			f, bases := expiryFailureSetup(t)
+			other := fixtureReplayKeys(t, 241)
+			var keys PrivateReplayKeys
+			var err error
+			switch which {
+			case "OtherRegisteredEnvelopeKey":
+				if _, err := f.c.base.store.db.Exec("INSERT INTO reliable_submit_key_registry VALUES (?,?,?,1)", other.envelopeID, 2, other.envelopeFP[:]); err != nil {
+					t.Fatal(err)
+				}
+				keys, err = NewPrivateReplayKeys(f.keys.bindingID, f.keys.binding[:], other.envelopeID, other.envelope[:])
+			case "OtherRegisteredBindingKey":
+				if _, err := f.c.base.store.db.Exec("INSERT INTO reliable_submit_key_registry VALUES (?,?,?,1)", other.bindingID, 1, other.bindingFP[:]); err != nil {
+					t.Fatal(err)
+				}
+				keys, err = NewPrivateReplayKeys(other.bindingID, other.binding[:], f.keys.envelopeID, f.keys.envelope[:])
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := expiryFailureSnapshot(f, bases)
+			count, skips, check := f.c.ExpireOperational(ctx, future, 8, keys, f.expiryCheck())
+			if count != 0 || check.Disposition() != OperationalNoChange || len(skips.Claims()) != 0 || skips.Unverifiable() != 3 {
+				t.Fatalf("%s: count=%d disposition=%d reason=%d claims=%d unverifiable=%d", which, count, check.Disposition(), check.Reason(), len(skips.Claims()), skips.Unverifiable())
+			}
+			expiryFailureUnchanged(t, f, bases, before)
+			if count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck()); count != 3 ||
+				check.Disposition() != OperationalApplied || skips.Total() != 0 {
+				t.Fatalf("%s, then under the claims' keys: count=%d disposition=%d skips=%+v", which, count, check.Disposition(), skips)
+			}
+		})
 	}
 }
