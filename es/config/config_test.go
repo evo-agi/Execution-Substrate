@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -823,12 +824,31 @@ func TestEGSAndNomadTimeoutsTogetherAreAtMostTheRevocationWaitAllows(t *testing.
 			t.Fatalf("EGS timeout %d and Nomad timeout %d refused: %v", pair[0], pair[1], err)
 		}
 	}
-	for _, pair := range [][2]int{{30, 31}, {31, 30}, {1, 60}, {60, 1}, {5, 1 << 31}, {1 << 31, 5}} {
+	// The last rows are pairs whose int sum wraps around to a negative
+	// number (check 01 of the revocation-in-flight repair). A Nomad timeout
+	// of math.MaxInt64 seconds would also give the Nomad client no timeout
+	// at all: as a time.Duration it is below 0.
+	for _, pair := range [][2]int{{30, 31}, {31, 30}, {1, 60}, {60, 1}, {5, 1 << 31}, {1 << 31, 5},
+		{1, math.MaxInt64}, {math.MaxInt64, 1}, {5, math.MaxInt64 - 4}, {math.MaxInt64 / 2, math.MaxInt64/2 + 2}, {1 << 62, 1 << 62}, {math.MaxInt64, math.MaxInt64}} {
 		cfg := validSubmitTestConfig()
 		cfg.Dependencies.ExecutionGovernance.TimeoutSeconds, cfg.Nomad.TimeoutSeconds = pair[0], pair[1]
 		if err := cfg.Validate(); err == nil || err.Error() != refusal {
 			t.Fatalf("EGS timeout %d and Nomad timeout %d: got %v, want %q", pair[0], pair[1], err, refusal)
 		}
+	}
+	// The same refusal when ES starts from an es.json on disk.
+	wraps := validSubmitTestConfig()
+	wraps.Dependencies.ExecutionGovernance.TimeoutSeconds, wraps.Nomad.TimeoutSeconds = 1, math.MaxInt64
+	raw, err := json.Marshal(wraps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(t.TempDir(), "es.json")
+	if err := os.WriteFile(configPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(configPath); err == nil || err.Error() != refusal {
+		t.Fatalf("Load of EGS timeout 1 and Nomad timeout %d: got %v, want %q", math.MaxInt64, err, refusal)
 	}
 	prepareOnly := validTestConfig()
 	if prepareOnly.SubmitConfigured() {
