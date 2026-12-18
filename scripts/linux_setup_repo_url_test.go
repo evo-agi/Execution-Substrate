@@ -38,7 +38,9 @@ func TestLinuxSetupClonesThePublicRepositoryOverHTTPSAndHandsOverAKeyOnlyForSSH(
 		"ssh+git://git@github.com/evo-agi/Execution-Substrate":    true,
 		"git@github.com:evo-agi/Execution-Substrate:main.git":     true,
 	} {
-		err := exec.Command("bash", "-c", function+`repo_url_is_ssh "$1"`, "_", url).Run()
+		cmd := exec.Command("bash", "-c", function+`repo_url_is_ssh "$1"`, "_", url)
+		cmd.Dir = t.TempDir()
+		err := cmd.Run()
 		if _, exited := err.(*exec.ExitError); err != nil && !exited {
 			t.Fatal(err)
 		}
