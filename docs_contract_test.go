@@ -938,6 +938,7 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"It pulls them from `public.ecr.aws/docker/library`, the copy of the Docker official images on Amazon ECR Public, which serves them under the same digests, and tags each with the name that the tests use",
 		"ECR Public takes one pull a second from a client that has not signed in, so a pull that fails waits and tries again, five tries in all",
 		"It reads the SPIRE value from `scripts/internal/spire_release.sha256`, the pin file that `scripts/72_supported_local_setup.sh` and `scripts/73_supported_local_proof.sh` check SPIRE against, so CI and those scripts accept the same SPIRE file",
+		"The step reads the one line of that file for the SPIRE file as text and sources no script, because it also writes `GITHUB_PATH` and `GITHUB_ENV`: it runs nothing that the self-check does not hold",
 		"So the `es/app` integration tests that start a Nomad agent with the Docker driver, and the supported-local setup test that runs Vault and SPIRE, run on that runner",
 		"The job sets `AWS_EC2_METADATA_DISABLED=true`: the runner's EC2 metadata endpoint does not answer, and Nomad's AWS fingerprinter would otherwise fail the client of a test agent",
 		"The tests run in shards, so that the workflow takes about as long as its slowest shard and not as long as all of them together",
@@ -994,7 +995,11 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"does not replace the exact-Go preflights of the supported scripts",
 		"The Nomad, Vault and SPIRE that a test starts there are throwaway test instances, not a deployment",
 		"It does not show that a test named in the list passes: on that runner those tests fail or skip themselves",
-		"A second workflow, `.github/workflows/go-macos.yml`, runs on every pull request and on every commit that a merge queue of `trunk_dev` tests, on a GitHub-hosted `macos-26` runner",
+		"A second workflow, `.github/workflows/go-macos.yml`, runs on every commit that a merge queue of `trunk_dev` tests and on every pull request that is not a draft, on a GitHub-hosted `macos-26` runner",
+		"On a draft pull request the jobs that run the gate are skipped, and the job `test on macOS` passes without records: `go_test_gate.py combine` passes a run whose jobs before it were all skipped only when GitHub Actions says that the run is for a draft pull request, that is, the event is `pull_request` and its payload marks the pull request as a draft",
+		"Marking the pull request ready for review starts a run that runs the gate, and so does every push after that; the merge queue runs the gate on the commit that it makes in any case",
+		"So drafts take no macOS runner, of which GitHub gives an account only a few at a time",
+		"The Linux workflow runs on drafts as on every other pull request",
 		"It has no push run: the queue moves `trunk_dev` only to the very commit on which the required checks passed, so a push run would test that commit again and take macOS runners from the next pull request in the queue",
 		"If `trunk_dev` ever takes merges without the queue again, the push trigger comes back in the same change",
 		"a change that breaks them only on macOS passes the Linux run",
@@ -1031,7 +1036,7 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"AWS_EC2_METADATA_DISABLED: \"true\"",
 		"fetch https://releases.hashicorp.com/nomad/2.1.1/nomad_2.1.1_linux_amd64.zip nomad.zip 073084f7690fdaea756ff1eff8b669b25c3a6c17778f19ae0c47606973ed3f39",
 		"fetch https://releases.hashicorp.com/vault/2.2.2/vault_2.2.2_linux_amd64.zip vault.zip 5700edf139113609962fe371af7d2a53de8ecb720d545dc39b43de204515d3c4",
-		"source scripts/internal/spire_release.sh\n          spire_sha256=\"$(spire_release_pinned_sha256 spire-1.14.4-linux-amd64-musl.tar.gz)\"\n          fetch https://github.com/spiffe/spire/releases/download/v1.14.4/spire-1.14.4-linux-amd64-musl.tar.gz spire.tar.gz \"$spire_sha256\"\n",
+		"\n          spire_pin=\"$(LC_ALL=C grep -E -x '[0-9a-f]{64}  spire-1\\.14\\.4-linux-amd64-musl\\.tar\\.gz' scripts/internal/spire_release.sha256)\"\n          case \"$spire_pin\" in *$'\\n'*) echo \"::error::scripts/internal/spire_release.sha256 pins spire-1.14.4-linux-amd64-musl.tar.gz more than once\" >&2; exit 1 ;; esac\n          fetch https://github.com/spiffe/spire/releases/download/v1.14.4/spire-1.14.4-linux-amd64-musl.tar.gz spire.tar.gz \"${spire_pin%%  *}\"\n",
 		"echo \"$3  $tools/download/$2\" | sha256sum --check --strict",
 		"run: nomad version && vault version",
 		// The whole function that pulls each test image: by its digest, from
@@ -1069,7 +1074,11 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	assertContainsAll(t, "Go macOS CI workflow matches the documented baseline", macOSWorkflow,
 		// The whole block of events, up to the next top-level key: no push
 		// run, also not after a blank line inside the block.
-		"\non:\n  pull_request:\n  merge_group:\n\npermissions:\n",
+		"\non:\n  pull_request:\n    types: [opened, synchronize, reopened, ready_for_review]\n  merge_group:\n\npermissions:\n",
+		// The jobs that run the gate are skipped for a draft only, and the
+		// required check runs whatever happened.
+		"\n  check:\n    name: test on macOS, shard scripts-gate, and check the test gate\n    # Skipped only for a draft pull request; a merge queue run has no pull\n    # request in its event, so it runs. The same in \"shard\".\n    if: github.event.pull_request.draft != true\n",
+		"\n  shard:\n    name: test on macOS, shard ${{ matrix.shard }}\n    if: github.event.pull_request.draft != true\n",
 		"runs-on: macos-26",
 		"timeout-minutes: 120\n",
 		"GOTOOLCHAIN: local",
