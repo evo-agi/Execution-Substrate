@@ -28,7 +28,8 @@ func systemOverviewContractSection(t *testing.T, heading string, next string) st
 // Bring-Up runbook say about ARS syncing what it writes before it answers,
 // writing a stored blob and the index again instead of syncing them, stopping
 // every write after a failed sync and recording that stop in its runtime
-// record and markers, what remains when nothing can be recorded, and the
+// record and markers, withholding until a reboot the registration a failed
+// sync left on the disk, what remains when nothing can be recorded, and the
 // storage check listing the index directory that ARS syncs and opening the
 // runtime record, against the code that does each.
 func TestARSDurableWritesDocsContract(t *testing.T) {
@@ -58,6 +59,7 @@ func TestARSDurableWritesDocsContract(t *testing.T) {
 		"When it could write none of them, nothing carries the stop over a restart: an ARS restarted in the same boot then writes again, and serves the index it finds, and only a reboot before that restart prevents it.",
 		"That takes the runtime record being lost, its directory removed while ARS runs, at the same time as both storage directories refusing their marker.",
 		"ARS opens a directory for reading to sync it, so it needs read permission on the index directory and on every directory under `storage.root_dir`; the bring-up storage check lists both",
+		"A directory ARS cannot open to sync it after a write, because it lost that permission or ARS ran out of file descriptors, counts as a failed sync, since what the write renamed into place may then not survive a crash.",
 	)
 
 	const listingClause = "finds its file again by listing each storage directory and the index directory (ARS opens each of them for reading to sync it after a write)"
@@ -101,12 +103,13 @@ func TestARSDurableWritesDocsContract(t *testing.T) {
 		"ARS logs one plain line outside this event model when a sync of a file or directory it wrote fails and it starts refusing every upload and registration, and when it starts with its writes still stopped by such a failure in the same boot of the host",
 		"`ARS stopped writing after a sync of its storage failed (<error>); reboot the host, then restart ARS`, or, where ARS cannot see a reboot (it cannot read the host's boot ID, or a record names none), `ARS stopped writing after a sync of its storage failed (<error>); reboot the host, then remove <files> and restart ARS`.",
 		"For each file it could not record the failure in, it logs `ARS could not record its stopped writes in <file> (<error>); reboot the host before ARS restarts`.",
-		"In the line of the process whose sync failed, `<error>` is the operating system's error for that sync, which names the synced path.",
+		"In the line of the process whose sync failed, `<error>` is the operating system's error for that sync, or for opening the directory it was to sync, which names the path.",
 		"In the line of a process that starts with its writes stopped, it is `recorded by an earlier ARS process since the host started: <errors>`, or `recorded by an earlier ARS process: <errors>` where ARS cannot see a reboot, and each of `<errors>` is the error a record holds or ARS's own reason that a record stops writes (`cannot read <file>: <error>`, `<file> is not a marker ARS wrote`, `<file> is not a record ARS wrote`).",
 		"The lines carry nothing else.",
 	)
 	assertContainsNone(t, "observability.md stale ARS line wording", compactText(mustRead(t, ".docs/system_overview/observability.md")),
-		"The error is the operating system's, which names the synced path;", "or, where ARS cannot read the host's boot ID, `ARS stopped")
+		"The error is the operating system's, which names the synced path;", "or, where ARS cannot read the host's boot ID, `ARS stopped",
+		"for that sync, which names the synced path.")
 
 	const runbookPath = ".runbooks/system/Governed Execution ES System Bring-Up.md"
 	assertContainsAll(t, runbookPath+" stopped ARS writes", compactText(mustRead(t, runbookPath)),
@@ -115,7 +118,9 @@ func TestARSDurableWritesDocsContract(t *testing.T) {
 		"If `ars.log` also says `ARS could not record its stopped writes in` for all three, reboot before you restart ARS, because nothing else stops a restarted ARS from writing.",
 		"- `storage.runtime_dir` is an absolute path in normal form too; a missing one is created as you with mode `0700`. The check refuses it, or a runtime record `ars-sync-state` in it, when group or others can write it, because ARS does not start then. It also refuses a runtime directory that an account other than you or root owns, and a record that another account owns, because that account could change their mode while ARS starts. It refuses a runtime directory that is a symbolic link as well, because whoever owns the link could point it elsewhere before ARS starts; write the directory's own path. ARS records a failed sync there first (see the readiness row in the failure table below) - ARS itself could use the storage:",
 		"refuses any symbolic link or special file below the storage root (ARS never creates one), refuses a runtime record that is a symbolic link or not a regular file, opens ARS's runtime record `ars-sync-state` in the runtime directory for reading and writing, creating it empty with mode `0600` when it is missing, and last",
+		"A registration ARS was writing when the sync failed was answered `500`, and AGS answered its publisher `503`; until the reboot a restarted ARS does not serve it and says so in `ars.log` (`ARS does not serve the registration of <digest>`). Publish that artifact again after the reboot.",
 		"- **2026-12-11:** the readiness row says where AGS's `503 artifact_registry_unavailable` details are: AGS no longer puts ARS's answer in that message, only the step and ARS's status, and logs the error and digest of ARS's answer as an `artifact_registry_failure` line in `ags.log`. The row also says what ARS's unhealthy storage and index mean after a failed sync, which now stops every ARS write until ARS starts again after a reboot of the host. Step 4's storage check also lists the index directory, because ARS now opens it to sync the index after every write, and checks ARS's new required `storage.runtime_dir`, where ARS records a failed sync first. No step's commands changed (PR #117).",
+		"- **2026-12-18:** the readiness row says that after a failed sync ARS does not serve, until the host rebooted, the registration it was writing and answered with `500`, and that its publisher publishes that artifact again after the reboot. No step's commands changed (PR #117).",
 	)
 
 	// The code the docs describe: the probe lists the index directory, and

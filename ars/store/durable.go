@@ -486,10 +486,10 @@ func OpenSyncFailureRecords(runtimeDir string, storageDirs ...string) error {
 // must be path's directory or one of its ancestors. Once it returns nil, the
 // content and every name on the way to it survive a crash. When the file
 // cannot be written or synced it removes the new file and leaves path as it
-// was. When a directory cannot be synced, path already holds data but may not
-// survive a crash; the caller reports a failure, and no later write of this
-// process succeeds. Once a sync of this process has failed it refuses to
-// write at all.
+// was. When a directory cannot be opened or synced, path already holds data
+// but may not survive a crash; that counts as a failed sync: the caller
+// reports a failure, and no later write of this process succeeds. Once a
+// sync of this process has failed it refuses to write at all.
 func WriteFileAtomically(path string, data []byte, tempPrefix string, syncRoot string) error {
 	return writeFileAtomically(path, data, tempPrefix, syncRoot, "")
 }
@@ -515,8 +515,9 @@ func writeFileAtomically(path string, data []byte, tempPrefix string, syncRoot s
 	}
 	if registration != "" {
 		// A write that ends before the rename leaves no registration on the
-		// disk, and one that ends after it has had its last sync clear this
-		// or a failed sync record it, so clearing it again is safe.
+		// disk, and one that ends after it has had its last sync clear this,
+		// or a failed sync or a directory it could not open to sync record
+		// it, so clearing it again is safe.
 		setPendingRegistration(registration)
 		defer setPendingRegistration("")
 	}
@@ -557,8 +558,9 @@ func writeFileAtomically(path string, data []byte, tempPrefix string, syncRoot s
 // syncDirectoriesUpTo syncs dir and then each parent of dir up to and
 // including root, so that every directory entry on the way from root to dir
 // is on stable storage. A directory is opened for reading to be synced, so
-// ARS needs read permission on each of them. confirmsRegistration marks the
-// sync of root as the last sync of an index write (syncOne).
+// ARS needs read permission on each of them, and one it cannot open counts
+// as a failed sync. confirmsRegistration marks the sync of root as the last
+// sync of an index write (syncOne).
 func syncDirectoriesUpTo(dir string, root string, confirmsRegistration bool) error {
 	dir = filepath.Clean(dir)
 	root = filepath.Clean(root)
@@ -577,20 +579,38 @@ func syncDirectoriesUpTo(dir string, root string, confirmsRegistration bool) err
 	}
 }
 
+// syncDirectory syncs dir. A directory it cannot open, because the process
+// is out of file descriptors or dir lost its read permission, cannot be
+// synced, and what a write renamed into it may not survive a crash, so the
+// failure stops writes as a failed sync does (cannotSync). Closing the
+// directory cannot undo its sync and releases the descriptor even when it
+// reports an error, so that error fails nothing: before, a registration
+// whose sync succeeded was answered with a failure, and a restart served it.
 func syncDirectory(dir string, confirmsRegistration bool) error {
 	directory, err := os.Open(dir)
 	if err != nil {
-		return fmt.Errorf("open directory %s to sync it: %w", dir, err)
+		return cannotSync(dir, err)
 	}
 	syncErr := syncOne(directory, confirmsRegistration)
-	closeErr := directory.Close()
+	_ = directory.Close()
 	if syncErr != nil {
 		return fmt.Errorf("sync directory %s: %w", dir, syncErr)
 	}
-	if closeErr != nil {
-		return fmt.Errorf("close directory %s: %w", dir, closeErr)
-	}
 	return nil
+}
+
+// cannotSync stops writes for openErr, the failure to open dir to sync it,
+// as syncOne does for a failed sync, and returns it. Once a sync of this
+// process has failed it returns that failure and records nothing, so the
+// records keep the first failure and the registration it found under way.
+func cannotSync(dir string, openErr error) error {
+	syncLock.Lock()
+	defer syncLock.Unlock()
+	if earlier := SyncFailure(); earlier != nil {
+		return earlier
+	}
+	stopWrites(openErr)
+	return fmt.Errorf("open directory %s to sync it: %w", dir, openErr)
 }
 
 // checkSyncRoot refuses a syncRoot that is neither dir nor one of its

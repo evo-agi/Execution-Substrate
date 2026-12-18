@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -298,4 +299,194 @@ func TestTheLastSyncOfAnIndexWriteClearsTheRegistration(t *testing.T) {
 		t.Fatal("the blob write with a failed sync succeeded")
 	}
 	requireFailedRegistration(t, "", runtimeDir, storageRoot)
+}
+
+// A directory that ARS cannot open to sync it after a write renamed a new
+// file into place, here because it lost its read permission (the temporary
+// file and the rename need only write and search permission), cannot be
+// synced: what the rename did may not survive a crash. ARS treats that as a
+// failed sync. It stops writes, records the registration under way, and logs
+// the operating system's error for the open, so that an ARS restarted in the
+// same boot withholds a registration the disk holds and ARS answered with a
+// failure, even once the directory is readable again. Before, the write only
+// failed: writes went on, nothing was recorded, and a restarted ARS served
+// that registration (check 01 of ES #144, F1).
+func TestADirectoryARSCannotOpenToSyncStopsWrites(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root opens a directory without read permission anyway")
+	}
+	for _, test := range []struct {
+		name             string
+		underWay         string // a registration another index write has under way
+		write            func(storageRoot, indexDir string) error
+		unreadable       func(storageRoot, indexDir string) string
+		wantRegistration string
+		wantRenamed      func(storageRoot, indexDir string) string
+	}{
+		{
+			name: "the index directory, after the new index was renamed into place",
+			write: func(_, indexDir string) error {
+				return WriteIndexAtomically(filepath.Join(indexDir, "index.json"), []byte("{\"new\": true}\n"), ".artifact-index-", indexDir, registrationA)
+			},
+			unreadable:       func(_, indexDir string) string { return indexDir },
+			wantRegistration: registrationA,
+			wantRenamed:      func(_, indexDir string) string { return filepath.Join(indexDir, "index.json") },
+		},
+		{
+			name: "a storage directory, with no index write under way",
+			write: func(storageRoot, _ string) error {
+				return WriteFileAtomically(filepath.Join(storageRoot, "blob"), []byte("{\"new\": true}\n"), ".ars-upload-", storageRoot)
+			},
+			unreadable:       func(storageRoot, _ string) string { return storageRoot },
+			wantRegistration: "",
+			wantRenamed:      func(storageRoot, _ string) string { return filepath.Join(storageRoot, "blob") },
+		},
+		{
+			name:     "a storage directory, while an index write is under way",
+			underWay: registrationB,
+			write: func(storageRoot, _ string) error {
+				return WriteFileAtomically(filepath.Join(storageRoot, "blob"), []byte("{\"new\": true}\n"), ".ars-upload-", storageRoot)
+			},
+			unreadable:       func(storageRoot, _ string) string { return storageRoot },
+			wantRegistration: registrationB,
+			wantRenamed:      func(storageRoot, _ string) string { return filepath.Join(storageRoot, "blob") },
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			useBootID(t, bootA)
+			clearSyncFailure(t)
+			logged := captureLog(t)
+			runtimeDir, storageRoot, indexDir := indexWriteLayout(t)
+			if err := OpenSyncFailureRecords(runtimeDir, storageRoot, indexDir); err != nil {
+				t.Fatal(err)
+			}
+			if test.underWay != "" {
+				setPendingRegistration(test.underWay)
+			}
+			unreadable := test.unreadable(storageRoot, indexDir)
+			if err := os.Chmod(unreadable, 0o300); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(unreadable, 0o700) })
+			err := test.write(storageRoot, indexDir)
+			if chmodErr := os.Chmod(unreadable, 0o700); chmodErr != nil {
+				t.Fatal(chmodErr)
+			}
+			if err == nil || !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), "open directory "+unreadable+" to sync it") {
+				t.Fatalf("the write = %v, want the failure to open %s to sync it", err, unreadable)
+			}
+			if got := readOrAbsent(t, test.wantRenamed(storageRoot, indexDir)); got != "{\"new\": true}\n" {
+				t.Fatalf("the new file is not in place (%q): the directory sync is not what failed", got)
+			}
+			if SyncFailure() == nil {
+				t.Fatal("ARS writes on after a directory it could not open to sync it")
+			}
+			if again := WriteFileAtomically(filepath.Join(storageRoot, "later"), []byte("later\n"), ".ars-upload-", storageRoot); again == nil {
+				t.Fatal("a later write succeeded")
+			}
+			requireFailedRegistration(t, test.wantRegistration, runtimeDir, storageRoot, indexDir)
+			if want := "ARS stopped writing after a sync of its storage failed (open " + unreadable + ": permission denied); reboot the host, then restart ARS"; !strings.Contains(logged.String(), want) {
+				t.Fatalf("log = %q, want %q", logged.String(), want)
+			}
+
+			setPendingRegistration("")
+			if err := restartARS(t, runtimeDir, storageRoot, indexDir); err != nil {
+				t.Fatal(err)
+			}
+			var wantWithheld []string
+			if test.wantRegistration != "" {
+				wantWithheld = []string{test.wantRegistration}
+			}
+			if SyncFailure() == nil || !reflect.DeepEqual(WithheldRegistrations(), wantWithheld) {
+				t.Fatalf("after a restart in the same boot: SyncFailure() = %v, withheld %v, want stopped and %v withheld", SyncFailure(), WithheldRegistrations(), wantWithheld)
+			}
+		})
+	}
+}
+
+// A directory ARS cannot open once its writes stopped records nothing: the
+// records keep the first failure and the registration it found under way,
+// although another registration is under way by then.
+func TestADirectoryARSCannotOpenAfterWritesStoppedRecordsNothing(t *testing.T) {
+	useBootID(t, bootA)
+	runtimeDir, storageRoot, indexDir := indexWriteLayout(t)
+	indexPath := filepath.Join(indexDir, "index.json")
+	recordSyncs(t, indexPath, func(_ string, isDir bool) bool { return isDir })
+	if err := OpenSyncFailureRecords(runtimeDir, storageRoot, indexDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteIndexAtomically(indexPath, []byte("{\"new\": true}\n"), ".artifact-index-", indexDir, registrationA); err == nil {
+		t.Fatal("the index write with a failed sync succeeded")
+	}
+	first := SyncFailure()
+	before, _ := readRuntimeRecord(t, runtimeDir)
+
+	setPendingRegistration(registrationB)
+	defer setPendingRegistration("")
+	missing := filepath.Join(storageRoot, "missing")
+	if err := syncDirectory(missing, false); err == nil || err.Error() != first.Error() {
+		t.Fatalf("syncDirectory of a directory that cannot be opened after writes stopped = %v, want the first failure %v", err, first)
+	}
+	if after, _ := readRuntimeRecord(t, runtimeDir); after != before {
+		t.Fatalf("runtime record = %+v, want it unchanged: %+v", after, before)
+	}
+	requireFailedRegistration(t, registrationA, runtimeDir, storageRoot, indexDir)
+}
+
+// A directory ARS cannot open is recorded under syncLock, as a failed sync
+// is: while another write's sync holds the lock it waits, and when that sync
+// fails it returns that failure and records nothing of its own, so the
+// records name one failure and the registration that failure found.
+func TestADirectoryARSCannotOpenWaitsForASyncUnderWay(t *testing.T) {
+	useBootID(t, bootA)
+	runtimeDir, storageRoot, indexDir := indexWriteLayout(t)
+	missing := filepath.Join(storageRoot, "missing")
+	var opened error
+	done := make(chan struct{})
+	recordSyncs(t, filepath.Join(storageRoot, "blob"), func(_ string, isDir bool) bool {
+		if isDir {
+			return false
+		}
+		go func() {
+			opened = syncDirectory(missing, false)
+			close(done)
+		}()
+		select {
+		case <-done:
+			t.Error("a directory ARS could not open was recorded while another write's sync held syncLock")
+		case <-time.After(200 * time.Millisecond):
+		}
+		return true
+	})
+	if err := OpenSyncFailureRecords(runtimeDir, storageRoot, indexDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomically(filepath.Join(storageRoot, "blob"), []byte("blob\n"), ".ars-upload-", storageRoot); err == nil {
+		t.Fatal("the blob write with a failed sync succeeded")
+	}
+	<-done
+	var earlier EarlierSyncFailedError
+	if !errors.As(opened, &earlier) || !strings.Contains(earlier.Error(), "synthetic sync failure") {
+		t.Fatalf("the directory ARS could not open = %v, want the blob's failed sync", opened)
+	}
+	if marker, found := readRuntimeRecord(t, runtimeDir); !found || marker.Error != "synthetic sync failure" {
+		t.Fatalf("runtime record = %+v, %v, want only the blob's failed sync", marker, found)
+	}
+}
+
+// On a host whose boot ID ARS cannot read (macOS for an ARS run there
+// directly), a record keeps writes stopped and the registration it names is
+// withheld too (check 01 of ES #144, N1).
+func TestAHostWithoutABootIDWithholdsTheFailedRegistration(t *testing.T) {
+	useBootID(t, "")
+	runtimeDir, storageRoot, indexDir := t.TempDir(), t.TempDir(), t.TempDir()
+	captureLog(t)
+	clearSyncFailure(t)
+	writeRuntimeRecordAt(t, runtimeDir, runtimeRecordPage(syncFailureMarker{BootID: bootA, Error: "e", FailedRegistration: registrationA}))
+	if err := restartARS(t, runtimeDir, storageRoot, indexDir); err != nil {
+		t.Fatal(err)
+	}
+	if SyncFailure() == nil || !reflect.DeepEqual(WithheldRegistrations(), []string{registrationA}) {
+		t.Fatalf("host without a boot ID: SyncFailure() = %v, withheld %v, want stopped and [%s]", SyncFailure(), WithheldRegistrations(), registrationA)
+	}
 }
