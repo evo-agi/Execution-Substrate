@@ -8687,8 +8687,9 @@ folder: the Revoke runbook's step 7 reads its `ars-index.json` and its
 records this rotation retired. Without that `ars-index.json` and `es.json`,
 a revocation of such a record lapses at the move to claims schema v2. Once
 `ags.json` and `egs.json` are deleted, the folder can no longer be rolled
-back, and `check` and `apply` do not read a finished rotation's folder. Roll
-back only while the box runs binaries that accept the old keys: after
+back, and `check` and `apply` read only a finished rotation's records
+(`summary.json`, `rollback-started.json`, `rollback.json`), not its copies.
+Roll back only while the box runs binaries that accept the old keys: after
 binaries that refuse them are installed, a rollback puts back configs those
 binaries refuse and ends `rolled_back_unhealthy` with the services down, so
 put the old binaries back first.

@@ -15800,7 +15800,7 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 		"Once the rotated host has run its smoke test, delete the backup's copies of `ags.json` and `egs.json`, since they hold the old private keys, and treat any later copy of `/etc/execution-substrate` as secret.",
 		"Keep the rest of the folder: the Revoke runbook's step 7 reads its `ars-index.json` and its `es.json`, which hold no private key, to carry over the revocations of the records this rotation retired.",
 		"Without that `ars-index.json` and `es.json`, a revocation of such a record lapses at the move to claims schema v2.",
-		"Once `ags.json` and `egs.json` are deleted, the folder can no longer be rolled back, and `check` and `apply` do not read a finished rotation's folder.")
+		"Once `ags.json` and `egs.json` are deleted, the folder can no longer be rolled back, and `check` and `apply` read only a finished rotation's records (`summary.json`, `rollback-started.json`, `rollback.json`), not its copies.")
 	assertContainsNone(t, "a rotation keeps what the carry-over reads", remote,
 		"delete the rotation's backup folder, since it holds the old private keys")
 	assertContainsAll(t, "ES and EGS boundaries", boundaries,

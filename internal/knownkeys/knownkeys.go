@@ -20,7 +20,9 @@
 // Each service owns which keys it configures. This package owns only the
 // definition of a known key and the check, so that the three services refuse
 // the same keys. The rule is in .docs/system_overview/contracts.md, section
-// 3B.
+// 3B. One tool keeps a narrow, temporary exception that section names: the
+// revocation carry-over command accepts a known key, never a point of small
+// order, in a signing key backup's es.json (KnownKeyError).
 package knownkeys
 
 import (
