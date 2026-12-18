@@ -1112,6 +1112,21 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 			t.Fatalf("%s has %d jobs with a limit of 120 minutes, want %d: each job that runs units of the gate needs room for the gate's limit of 60 minutes", workflow.name, got, workflow.jobs)
 		}
 	}
+	// No line of either workflow sources a file with source or ".": a
+	// sourced script runs inside its step, also in a step that writes
+	// GITHUB_PATH or GITHUB_ENV, and the self-check holds only the workflow
+	// files themselves (backlog CI-SPIRE-SOURCE). The command has to stand
+	// where a command starts: at the start of the line or after "run:", a
+	// control operator, an opening bracket, then, do or else. Comment lines
+	// do not count. It is a text check: the hash of each file holds the rest.
+	sourcing := regexp.MustCompile(`(^|run:\s+|[;&|({]\s*|\b(then|do|else)\s+)(source|\.)\s+\S`)
+	for _, workflow := range []struct{ name, text string }{{".github/workflows/go.yml", ciWorkflow}, {".github/workflows/go-macos.yml", macOSWorkflow}} {
+		for number, line := range strings.Split(workflow.text, "\n") {
+			if trimmed := strings.TrimSpace(line); !strings.HasPrefix(trimmed, "#") && sourcing.MatchString(trimmed) {
+				t.Fatalf("%s:%d sources a file (%q); read what the step needs as text instead, so that the step runs only what the self-check holds", workflow.name, number+1, trimmed)
+			}
+		}
+	}
 	// The SPIRE release files that CI and the supported-local scripts accept.
 	// Each line is the line of the release's own checksum file, checked by
 	// downloading the file and hashing it. A change of a pin, or a new version
