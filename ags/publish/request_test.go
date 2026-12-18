@@ -134,22 +134,30 @@ const publicationHead, publicationTail = `{"policy_decisions":[`, `],"build_log_
 // padded to the byte.
 func filledRequest(t *testing.T, payload string, publicationSize int) string {
 	t.Helper()
-	room := publicationSize - len(publicationHead) - len(publicationTail) - len(`{"rule":""}`)
+	return `{"artifact_payload_b64":"` + payload + `","artifact":` + validArtifact + `,"publication":` + filledPublication(t, publicationSize) + `,"admission":` + validAdmission + `}`
+}
+
+// filledPublication is a publication of exactly size bytes, as
+// filledRequest sends it.
+func filledPublication(t *testing.T, size int) string {
+	t.Helper()
+	room := size - len(publicationHead) - len(publicationTail) - len(`{"rule":""}`)
 	if room < 0 {
-		t.Fatalf("a publication of %d bytes is too short", publicationSize)
+		t.Fatalf("a publication of %d bytes is too short", size)
 	}
 	empties := room / 3
 	publication := publicationHead + strings.Repeat(`{},`, empties) + `{"rule":"` + strings.Repeat("r", room-3*empties) + `"}` + publicationTail
-	if len(publication) != publicationSize {
-		t.Fatalf("built a publication of %d bytes, want %d", len(publication), publicationSize)
+	if len(publication) != size {
+		t.Fatalf("built a publication of %d bytes, want %d", len(publication), size)
 	}
-	return `{"artifact_payload_b64":"` + payload + `","artifact":` + validArtifact + `,"publication":` + publication + `,"admission":` + validAdmission + `}`
+	return publication
 }
 
 // DecodeRequest accepts a request whose artifact, publication and admission
-// are together MaxMetadataBytes long, and refuses one a byte longer, as
-// sent, before it decodes them, with 413 request_too_large. The payload does
-// not count, and neither does white space between the parts.
+// are together MaxMetadataBytes long, or one part alone that long, and
+// refuses one a byte longer, as sent, before it decodes them, with 413
+// request_too_large. The payload does not count, and neither does white
+// space between the parts.
 func TestDecodeRequestBoundsTheMetadataBeforeItDecodesIt(t *testing.T) {
 	others := len(validArtifact) + len(validAdmission)
 	atBound := int(MaxMetadataBytes) - others
@@ -160,6 +168,9 @@ func TestDecodeRequestBoundsTheMetadataBeforeItDecodesIt(t *testing.T) {
 	}
 	if got := len(request.Publication.PolicyDecisions); got != (atBound-len(publicationHead)-len(publicationTail)-len(`{"rule":""}`))/3+1 {
 		t.Fatalf("decoded %d policy decisions", got)
+	}
+	if _, err := DecodeRequest(strings.NewReader(`{"publication":` + filledPublication(t, int(MaxMetadataBytes)) + `}`)); err != nil {
+		t.Fatalf("one part alone of exactly MaxMetadataBytes: %+v", err)
 	}
 	spaced := strings.ReplaceAll(filledRequest(t, "", atBound), `,"publication":`, ` ,  "publication" :  `)
 	if _, err := DecodeRequest(strings.NewReader(spaced)); err != nil {
