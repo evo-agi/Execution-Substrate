@@ -17,20 +17,16 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"execution-substrate/internal/contracts/evidence"
 )
 
-// TestRefusesABackupThatTrustsAKeyAnyoneCanSignWith: an artifact published
-// and revoked while AGS signed with the published key, then a rotation that
-// moved the index and the es.json trusting that key into its backup.
+// TestRefusesABackupThatTrustsAKeyAnyoneCanSignWith: a revoked artifact
+// whose record a rotation moved into its backup, beside an es.json that
+// trusts a key anyone can sign with.
 func TestRefusesABackupThatTrustsAKeyAnyoneCanSignWith(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -81,86 +77,34 @@ func TestRefusesABackupThatTrustsAKeyAnyoneCanSignWith(t *testing.T) {
 }
 
 // rotateFromThePublishedKey makes f the host a first signing key rotation
-// leaves: the operator's schema v1 record sealed again with the published
-// AGS key, in the backup 20261120T120000Z-ags-host with an es.json that
-// trusts that key, and the host with an empty index and its own key. It
-// returns the backup folder and the published key in hex.
+// leaves: the host's index in the backup 20261120T120000Z-ags-host with an
+// es.json that trusts the published AGS key, and the host with an empty
+// index and its own key. The command refuses that backup before it reads a
+// record in it, so the records are the fixture's as they are. It returns
+// the backup folder and the published key in hex.
 func (f *fixture) rotateFromThePublishedKey(t *testing.T) (string, string) {
 	t.Helper()
 	publishedHex := knownKeyHex(0x11)
 	if publishedHex != knownAGSKeyHex {
 		t.Fatalf("control: the published AGS key is %s", publishedHex)
 	}
-	return f.sealV1InKnownKeyBackup(t), publishedHex
-}
-
-// knownKey is the Ed25519 key of the seed made of b repeated: each of the
-// 256 is a key internal/knownkeys refuses.
-func knownKey(b byte) ed25519.PrivateKey {
-	return ed25519.NewKeyFromSeed(bytes.Repeat([]byte{b}, ed25519.SeedSize))
-}
-
-func knownKeyHex(b byte) string {
-	return hex.EncodeToString(knownKey(b).Public().(ed25519.PublicKey))
-}
-
-// sealV1InKnownKeyBackup seals the operator's schema v1 record again with the
-// published AGS key, as AGS sealed it under claims schema v1, and does a first
-// rotation's step 5 on f: the index goes into the backup
-// 20261120T120000Z-ags-host with an es.json that trusts that key, and the host
-// gets an empty index and its own key. It returns the backup folder.
-func (f *fixture) sealV1InKnownKeyBackup(t *testing.T) string {
-	t.Helper()
-	entries := f.index()
-	discovery := f.readJSONBlob(entries[operatorV1Digest].DiscoveryDigest)
-	evidenceMap := f.readJSONBlob(discovery["evidence"].(map[string]any)["digest"].(string))
-	var claims evidence.Claims
-	if err := json.Unmarshal(mustMarshal(t, evidenceMap["claims"]), &claims); err != nil {
-		t.Fatal(err)
-	}
-	// The bytes AGS sealed under claims schema v1, built as the package's own
-	// two-publisher test builds them: the v2 bytes with the three v2 changes undone.
-	v2claims := claims
-	v2claims.SchemaVersion = "v2"
-	v2claims.Package.Identity.ArtifactDigest = operatorV2Digest
-	v2claims.Package.Identity.PublisherPrincipal = operatorPrincipal
-	v2bytes, err := v2claims.CanonicalBytes()
-	if err != nil {
-		t.Fatal(err)
-	}
-	canonical := string(v2bytes)
-	for _, c := range [][2]string{
-		{`{"schema_version":"v2",`, `{"schema_version":"v1",`},
-		{`"artifact_digest":"` + operatorV2Digest + `"`, `"artifact_digest":"` + operatorV1Digest + `"`},
-		{`,"publisher_principal":"` + operatorPrincipal + `"`, ``},
-	} {
-		if strings.Count(canonical, c[0]) != 1 {
-			t.Fatalf("control: canonical bytes lack %s", c[0])
-		}
-		canonical = strings.Replace(canonical, c[0], c[1], 1)
-	}
-	seal := evidence.NewSeal([]byte(canonical), "ags-published", "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(knownKey(0x11), []byte(canonical))))
-	var sealMap map[string]any
-	if err := json.Unmarshal(mustMarshal(t, seal), &sealMap); err != nil {
-		t.Fatal(err)
-	}
-	evidenceMap["seal"] = sealMap
-	discovery["evidence"].(map[string]any)["digest"] = f.writeBlob(mustMarshal(t, evidenceMap))
-	entry := entries[operatorV1Digest]
-	entry.DiscoveryDigest = f.writeBlob(mustMarshal(t, discovery))
-	f.writeIndex(map[string]indexEntry{operatorV1Digest: entry})
-
 	backup := filepath.Join(f.backups, "20261120T120000Z-ags-host")
 	if err := os.MkdirAll(backup, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(backup, backupIndexName), mustRead(t, f.indexPath))
-	f.writeESConfig(filepath.Join(backup, backupESConfigName), "ags-published", knownKeyHex(0x11))
+	f.writeESConfig(filepath.Join(backup, backupESConfigName), "ags-published", publishedHex)
 	hostPublic, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.writeESConfig(f.esPath, "ags-host", hex.EncodeToString(hostPublic))
 	f.writeIndex(map[string]indexEntry{})
-	return backup
+	return backup, publishedHex
+}
+
+// knownKeyHex is the public key, in hex, of the Ed25519 key whose seed is b
+// repeated: each of the 256 is a key internal/knownkeys refuses.
+func knownKeyHex(b byte) string {
+	return hex.EncodeToString(ed25519.NewKeyFromSeed(bytes.Repeat([]byte{b}, ed25519.SeedSize)).Public().(ed25519.PublicKey))
 }
