@@ -25,6 +25,11 @@ import (
 // therefore written with the arithmetic as the condition that takes the
 // value, ! { (LC_ALL=C; [[ $v =~ re ]]) && (( 10#$v <= max )); }, so that an
 // arithmetic error refuses it, and with 10#, so that a leading 0 is decimal.
+//
+// A match in a subshell sets BASH_REMATCH only in that subshell. So where a
+// function, a heredoc or the top level reads BASH_REMATCH, its matches run
+// under its own C locale (local LC_ALL=C in a function) and not in the
+// subshell form.
 // (backlog SCRIPT-LOCALE-2; strategy/duet-wave5-6-reports-triage.md §3.2.)
 func TestEveryBashRegexMatchRunsInTheCLocale(t *testing.T) {
 	sitesByFile := map[string]int{}
@@ -135,6 +140,23 @@ func TestBashRegexLocaleScanJudgesItsShapes(t *testing.T) {
 		{"arithmetic in the next command", `(LC_ALL=C; [[ $v =~ ^[0-9]+$ ]]) || die "bad"; (( n += 1 ))`, 1, nil},
 		{"arithmetic after && in the same list", `(LC_ALL=C; [[ $v =~ ^[0-9]+$ ]]) || die "bad" && (( n += 1 ))`, 1, nil},
 		{"an OR-joined arithmetic test before the match", `[[ -n $a ]] || (( n = 1 )); (LC_ALL=C; [[ $v =~ ^[0-9]+$ ]])`, 1, nil},
+		{"a subshell match whose BASH_REMATCH its function reads", "f() {\n  if (LC_ALL=C; [[ ! $v =~ ^([0-9]+)$ ]]); then return 1; fi\n  echo \"${BASH_REMATCH[1]}\"\n}", 1, []string{bashRegexSubshellRematch}},
+		{"a subshell match whose BASH_REMATCH the top level reads", "(LC_ALL=C; [[ $v =~ ^([0-9]+)$ ]]) || exit 1\necho \"${BASH_REMATCH[1]}\"", 1, []string{bashRegexSubshellRematch}},
+		{"a subshell match under local LC_ALL=C whose BASH_REMATCH is read", "f() {\n  local LC_ALL=C\n  (LC_ALL=C; [[ $v =~ ^([0-9]+)$ ]]) || return 1\n  echo \"${BASH_REMATCH[1]}\"\n}", 1, []string{bashRegexSubshellRematch}},
+		{"BASH_REMATCH read above the subshell match in a loop", "while read -r v; do\n  echo \"${BASH_REMATCH[1]}\"\n  (LC_ALL=C; [[ $v =~ ^([0-9]+)$ ]]) || exit 1\ndone", 1, []string{bashRegexSubshellRematch}},
+		{"a subshell match and a BASH_REMATCH read in one heredoc", "cat <<EOF\n(LC_ALL=C; [[ $v =~ ^([0-9]+)$ ]])\necho \"${BASH_REMATCH[1]}\"\nEOF", 1, []string{bashRegexSubshellRematch}},
+		{"two subshell matches in a function that reads BASH_REMATCH", "f() {\n  (LC_ALL=C; [[ $a =~ ^[0-9]+$ ]]) || return 1\n  (LC_ALL=C; [[ $b =~ ^([0-9]+)$ ]]) || return 1\n  echo \"${BASH_REMATCH[1]}\"\n}", 2, []string{bashRegexSubshellRematch, bashRegexSubshellRematch}},
+		{"BASH_REMATCH read in another function", "f() {\n  (LC_ALL=C; [[ $v =~ ^[0-9]+$ ]])\n}\ng() {\n  echo \"${BASH_REMATCH[1]}\"\n}", 1, nil},
+		{"BASH_REMATCH read in a comment", "f() {\n  (LC_ALL=C; [[ $v =~ ^[0-9]+$ ]])\n  # BASH_REMATCH is not read here\n}", 1, nil},
+		{"a heredoc reads BASH_REMATCH, its function matches in a subshell", "f() {\n  (LC_ALL=C; [[ $v =~ ^[0-9]+$ ]])\n  ssh host bash <<'EOF'\necho \"${BASH_REMATCH[1]}\"\nEOF\n}", 1, nil},
+		{"a function reads BASH_REMATCH, its heredoc matches in a subshell", "f() {\n  ssh host bash <<'EOF'\n(LC_ALL=C; [[ $v =~ ^[0-9]+$ ]])\nEOF\n  echo \"${BASH_REMATCH[1]}\"\n}", 1, nil},
+		{"a function closed with a redirection ends what it reads", "f() {\n  (LC_ALL=C; [[ $v =~ ^[0-9]+$ ]])\n} >/dev/null\necho \"${BASH_REMATCH[1]}\"", 1, nil},
+		{"a function opened inside another starts a new scope", "f() {\n  (LC_ALL=C; [[ $v =~ ^[0-9]+$ ]])\ng() {\n  echo \"${BASH_REMATCH[1]}\"\n}\n}", 1, nil},
+		// What the scan does not see: a read of BASH_REMATCH inside the same
+		// subshell is refused although it works, and a read in another scope
+		// after a call is not seen.
+		{"BASH_REMATCH read inside the same subshell", "(LC_ALL=C; [[ $v =~ ^([0-9]+)$ ]] && echo \"${BASH_REMATCH[1]}\")", 1, []string{bashRegexSubshellRematch}},
+		{"BASH_REMATCH read at the top level after a call", "f() {\n  (LC_ALL=C; [[ $v =~ ^([0-9]+)$ ]])\n}\nf\necho \"${BASH_REMATCH[1]}\"", 1, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sites, problems := bashRegexLocaleProblems(tc.source)
@@ -150,8 +172,9 @@ func TestBashRegexLocaleScanJudgesItsShapes(t *testing.T) {
 }
 
 const (
-	bashRegexOutsideCLocale = "=~ outside the C locale"
-	bashRegexOrArithmetic   = "a =~ check OR-joined to an arithmetic test, which an arithmetic error lets through"
+	bashRegexOutsideCLocale  = "=~ outside the C locale"
+	bashRegexOrArithmetic    = "a =~ check OR-joined to an arithmetic test, which an arithmetic error lets through"
+	bashRegexSubshellRematch = "a =~ in a C-locale subshell where the same function, heredoc or top level reads BASH_REMATCH, which the subshell sets only for itself: use local LC_ALL=C"
 )
 
 type bashRegexLocaleProblem struct {
@@ -177,10 +200,28 @@ var (
 // heredoc is "LC_ALL=C" or "export LC_ALL=C". A heredoc's body is a script of its
 // own, often run on another host, so the function's local does not reach
 // it.
+//
+// A line with a =~ in the subshell form is also a problem when the scope it
+// is in reads BASH_REMATCH on any line that is not a comment, before or
+// after it. A scope is a function (as above), the body of one heredoc, or
+// the top level outside both; the problems come back in line order.
 func bashRegexLocaleProblems(source string) (int, []bashRegexLocaleProblem) {
 	lines := strings.Split(source, "\n")
 	var problems []bashRegexLocaleProblem
 	sites := 0
+	// For each scope: the lines whose =~ is in the subshell form, and
+	// whether the scope reads BASH_REMATCH.
+	type rematchScope struct {
+		subshell []bashRegexLocaleProblem
+		reads    bool
+	}
+	var topScope, functionScope, heredocScope rematchScope
+	endScope := func(scope *rematchScope) {
+		if scope.reads {
+			problems = append(problems, scope.subshell...)
+		}
+		*scope = rematchScope{}
+	}
 	inFunction, functionCLocale := false, false
 	var heredocs []struct {
 		tag   string
@@ -198,6 +239,7 @@ func bashRegexLocaleProblems(source string) (int, []bashRegexLocaleProblem) {
 			if end == heredocs[0].tag {
 				heredocs = heredocs[1:]
 				heredocCLocale = false
+				endScope(&heredocScope)
 				continue
 			}
 			if bashExportCLocale.MatchString(line) {
@@ -206,8 +248,10 @@ func bashRegexLocaleProblems(source string) (int, []bashRegexLocaleProblem) {
 		} else {
 			switch {
 			case bashFunctionStart.MatchString(line):
+				endScope(&functionScope)
 				inFunction, functionCLocale = true, false
 			case strings.HasPrefix(line, "}"):
+				endScope(&functionScope)
 				inFunction, functionCLocale = false, false
 			case inFunction && bashLocalCLocale.MatchString(line):
 				functionCLocale = true
@@ -222,7 +266,20 @@ func bashRegexLocaleProblems(source string) (int, []bashRegexLocaleProblem) {
 				}{line[match[4]:match[5]], match[3] > match[2]})
 			}
 		}
-		if strings.HasPrefix(strings.TrimSpace(line), "#") || !strings.Contains(line, "=~") {
+		scope := &topScope
+		switch {
+		case inHeredoc:
+			scope = &heredocScope
+		case inFunction:
+			scope = &functionScope
+		}
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		if strings.Contains(line, "BASH_REMATCH") {
+			scope.reads = true
+		}
+		if !strings.Contains(line, "=~") {
 			continue
 		}
 		logical := line
@@ -233,7 +290,7 @@ func bashRegexLocaleProblems(source string) (int, []bashRegexLocaleProblem) {
 		if inHeredoc {
 			scopeCLocale = heredocCLocale
 		}
-		outside := false
+		outside, subshell := false, false
 		for rest, offset := line, 0; ; {
 			at := strings.Index(rest, "=~")
 			if at < 0 {
@@ -242,8 +299,12 @@ func bashRegexLocaleProblems(source string) (int, []bashRegexLocaleProblem) {
 			sites++
 			before := line[:offset+at]
 			open := strings.LastIndex(before, bashCLocaleOpening)
-			if !scopeCLocale && (open < 0 || strings.Contains(before[open:], "]])")) {
+			inSubshell := open >= 0 && !strings.Contains(before[open:], "]])")
+			if !scopeCLocale && !inSubshell {
 				outside = true
+			}
+			if inSubshell {
+				subshell = true
 			}
 			offset += at + 2
 			rest = line[offset:]
@@ -251,10 +312,17 @@ func bashRegexLocaleProblems(source string) (int, []bashRegexLocaleProblem) {
 		if outside {
 			problems = append(problems, bashRegexLocaleProblem{i + 1, strings.TrimSpace(line), bashRegexOutsideCLocale})
 		}
+		if subshell {
+			scope.subshell = append(scope.subshell, bashRegexLocaleProblem{i + 1, strings.TrimSpace(line), bashRegexSubshellRematch})
+		}
 		if first := strings.Index(logical, "=~"); bashOrArithmetic.MatchString(logical[first:]) {
 			problems = append(problems, bashRegexLocaleProblem{i + 1, strings.TrimSpace(logical), bashRegexOrArithmetic})
 		}
 	}
+	endScope(&functionScope)
+	endScope(&heredocScope)
+	endScope(&topScope)
+	slices.SortStableFunc(problems, func(a, b bashRegexLocaleProblem) int { return a.line - b.line })
 	return sites, problems
 }
 

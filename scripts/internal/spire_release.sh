@@ -22,13 +22,16 @@ SPIRE_RELEASE_PIN_FILE="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &&
 # spire-1.14.4-linux-arm64-musl.tar.gz. Fails, with the reason on stderr, when
 # the pin file has no line or more than one line for it, or a malformed line.
 spire_release_pinned_sha256() {
+  # The C locale for every =~ below, for this function only: the loop reads
+  # BASH_REMATCH, which a match in a subshell would not set here.
+  local LC_ALL=C
   local asset=$1
   local line
   local found=""
   local count=0
   local pattern='^([0-9a-f]{64})  ([^[:space:]/]+)$'
 
-  if (LC_ALL=C; [[ -z "${asset}" || "${asset}" == */* || "${asset}" =~ [[:space:]] ]]); then
+  if [[ -z "${asset}" || "${asset}" == */* || "${asset}" =~ [[:space:]] ]]; then
     echo "invalid SPIRE release file name: ${asset}" >&2
     return 1
   fi
@@ -37,7 +40,7 @@ spire_release_pinned_sha256() {
     return 1
   fi
   while IFS= read -r line || [[ -n "${line}" ]]; do
-    if (LC_ALL=C; [[ ! "${line}" =~ ${pattern} ]]); then
+    if [[ ! "${line}" =~ ${pattern} ]]; then
       echo "malformed line in ${SPIRE_RELEASE_PIN_FILE}: each line must be a SHA-256, two spaces and a file name" >&2
       return 1
     fi
