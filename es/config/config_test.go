@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -803,6 +804,59 @@ func TestConfigValidateRequiresExecutionWhenSubmitConfigured(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "execution.runtime_support_binary") {
 		t.Fatalf("expected execution validation error, got %v", err)
+	}
+}
+
+// When ES submits, the EGS timeout plus the Nomad timeout is at most
+// MaxEGSAndNomadTimeoutSeconds: the revocation runbook's two-minute wait
+// covers Submit's last trust read and the Nomad request after it
+// (es/admission recheckTrustBeforeRegister). A prepare-only ES sends Nomad
+// nothing, so its EGS timeout alone is not bounded by this rule.
+func TestEGSAndNomadTimeoutsTogetherAreAtMostTheRevocationWaitAllows(t *testing.T) {
+	if MaxEGSAndNomadTimeoutSeconds != 60 {
+		t.Fatalf("MaxEGSAndNomadTimeoutSeconds = %d; the revocation runbook's two-minute wait is sized for 60", MaxEGSAndNomadTimeoutSeconds)
+	}
+	const refusal = "dependencies.execution_governance.timeout_seconds plus nomad.timeout_seconds must be at most 60: the revocation runbook's two-minute wait relies on it"
+	for _, pair := range [][2]int{{5, 5}, {1, 59}, {30, 30}, {59, 1}} {
+		cfg := validSubmitTestConfig()
+		cfg.Dependencies.ExecutionGovernance.TimeoutSeconds, cfg.Nomad.TimeoutSeconds = pair[0], pair[1]
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("EGS timeout %d and Nomad timeout %d refused: %v", pair[0], pair[1], err)
+		}
+	}
+	// The last rows are pairs whose int sum wraps around to a negative
+	// number (check 01 of the revocation-in-flight repair). A Nomad timeout
+	// of math.MaxInt64 seconds would also give the Nomad client no timeout
+	// at all: as a time.Duration it is below 0.
+	for _, pair := range [][2]int{{30, 31}, {31, 30}, {1, 60}, {60, 1}, {5, 1 << 31}, {1 << 31, 5},
+		{1, math.MaxInt64}, {math.MaxInt64, 1}, {5, math.MaxInt64 - 4}, {math.MaxInt64 / 2, math.MaxInt64/2 + 2}, {1 << 62, 1 << 62}, {math.MaxInt64, math.MaxInt64}} {
+		cfg := validSubmitTestConfig()
+		cfg.Dependencies.ExecutionGovernance.TimeoutSeconds, cfg.Nomad.TimeoutSeconds = pair[0], pair[1]
+		if err := cfg.Validate(); err == nil || err.Error() != refusal {
+			t.Fatalf("EGS timeout %d and Nomad timeout %d: got %v, want %q", pair[0], pair[1], err, refusal)
+		}
+	}
+	// The same refusal when ES starts from an es.json on disk.
+	wraps := validSubmitTestConfig()
+	wraps.Dependencies.ExecutionGovernance.TimeoutSeconds, wraps.Nomad.TimeoutSeconds = 1, math.MaxInt64
+	raw, err := json.Marshal(wraps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(t.TempDir(), "es.json")
+	if err := os.WriteFile(configPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(configPath); err == nil || err.Error() != refusal {
+		t.Fatalf("Load of EGS timeout 1 and Nomad timeout %d: got %v, want %q", math.MaxInt64, err, refusal)
+	}
+	prepareOnly := validTestConfig()
+	if prepareOnly.SubmitConfigured() {
+		t.Fatal("control: the base test configuration must not submit")
+	}
+	prepareOnly.Dependencies.ExecutionGovernance.TimeoutSeconds = 120
+	if err := prepareOnly.Validate(); err != nil {
+		t.Fatalf("a prepare-only ES with a 120 s EGS timeout refused: %v", err)
 	}
 }
 

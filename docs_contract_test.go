@@ -14742,6 +14742,7 @@ func operationalV2AssuranceOwnerRule(owner string) bool {
 	return strings.Contains(owner, "zero non-test references") &&
 		strings.Contains(owner, "exactly one view construction, in the install method of the state") &&
 		strings.Contains(owner, "exactly one construction of the\nadmission state, in its constructor, which `NewService` alone calls") &&
+		strings.Contains(owner, "exactly four\ncallers of `Service.fetchVerifiedNoncedTrustModel`: `Service.Initialize`,\n`Service.currentTrustModel`, the confirmation and the one function that\ninstalls the view") &&
 		strings.Contains(owner, "`es/admission/internal/admissionstate`, under that package's own read-write\nlock. `Service.mu` does not cover them.") &&
 		strings.Contains(owner, "It imports neither `reflect`, `unsafe` nor `C` and performs no I/O") &&
 		strings.Contains(owner, "Each is a struct whose only field is an unexported pointer\nto an unexported struct") &&
@@ -15363,6 +15364,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 		{"MissingNestedModuleRefusal", "a `go.mod` below the repository root"},
 		{"MissingBuildInputLimit", "the flags `-modfile` and `-overlay`"},
 		{"MissingConfirmationInventory", "exactly one reference to `Service.confirmOperationalAdmission`"},
+		{"MissingTrustFetchInventory", "callers of `Service.fetchVerifiedNoncedTrustModel`"},
 		{"MissingAdmissionTableWriterInventory", "Exactly three store functions contain a statement that"},
 		{"MissingFiniteGuardLimit", "not a general proof of aliases or"},
 	} {
@@ -15416,6 +15418,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 		{"PluginNotInventoried", "`unsafe`, `C` or `plugin` import in any production package fails a test", "`unsafe` or `C` import in any production package fails a test"},
 		{"NewVersionPasses", "a new version and a replacement each fail until the list is\nupdated", "a new version and a replacement pass without a change of the\nlist"},
 		{"RawPointerWithoutUnsafePasses", "does not import `unsafe` fails it", "does not import `unsafe` passes it"},
+		{"TrustFetchTwoCallers", "exactly four\ncallers of `Service.fetchVerifiedNoncedTrustModel`: `Service.Initialize`,\n`Service.currentTrustModel`, the", "exactly two\ncallers of `Service.fetchVerifiedNoncedTrustModel`:"},
 		{"RawPointerPlacedByDirective", "by the value's real position, not by the file and line that a\n`//line` or `/*line` directive names", "by the file and line that a\n`//line` or `/*line` directive names"},
 		{"AdjustedPositionReadsAllowed", "a test refuses the calls that read an adjusted position", "a test allows the calls that read an adjusted position"},
 		{"LineDirectivesAllowed", "another test refuses such a directive in every\nnon-test Go file", "such a directive is allowed in every\nnon-test Go file"},
@@ -15608,10 +15611,115 @@ func TestARSStorageCheckDocsContract(t *testing.T) {
 	}
 }
 
+// Live trust (backlog SEC-1): ES asks EGS for the trust model at each
+// admission, so the documents that described a trust model loaded once at
+// startup say so, and none says the old rule.
+func TestLiveTrustIsDocumented(t *testing.T) {
+	boundaries := compactText(mustRead(t, ".docs/system_overview/boundaries.md"))
+	implementation := compactText(mustRead(t, ".docs/execution_lifecycle/implementation.md"))
+	admission := compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md"))
+	owner := compactText(mustRead(t, operationalHandoffOwnerDoc))
+	readme := compactText(mustRead(t, "README.md"))
+	runbook := compactText(mustRead(t, ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md"))
+	assertContainsAll(t, "ES and EGS boundaries", boundaries,
+		"Separate EGS-owned publication metadata remains outside the signed runtime-trust payload. ES asks EGS for the signed trust model when it starts and again for each admission, so every admission depends on EGS; EGS plays no part in a run after its admission.",
+		"- Trust model reading and verification at startup and for each admission",
+		"EGS supplies the signed TrustModel, at startup, for each admission, and again when the private path confirms it before a first effect;",
+		"The v2 trust model's signed `sequence`, EGS's `publication.update_revision`, only orders the trust answers ES accepts (`.docs/system_overview/contracts.md`, section 8); it is not a fact of any run.",
+		"- ES reads and verifies the v2 trust model when it starts and for each admission, and each admission enforces the answer to its own request; ES keeps the newest sequence it accepted and refuses older trust while it runs")
+	assertContainsNone(t, "ES and EGS boundaries", boundaries,
+		"EGS does not sit in the runtime execution path after ES has loaded and verified the trust model.",
+		"Startup-time trust model loading and verification",
+		"ES loads and verifies the trust model on startup")
+	assertContainsAll(t, "ES implementation", implementation,
+		"- the v2 trust model from EGS, asked for by this admission",
+		"- Runtime trust is read from EGS at startup and for each admission, with no cache and no timer. The newest sequence ES accepted lives only in memory, so a restarted ES accepts whatever sequence EGS signs.",
+		"no submit decision is re-derived after it except the trust check of step 13.",
+		"step 13's trust read is the one exception. 13. Read the trust model again through `currentTrustModel` (`Service.recheckTrustBeforeRegister`), after the tree's revalidation and immediately before the register, and judge the frozen main artifact and every mount (artifact digest and seal key ID) under that answer with `enforceTrustModel`. A revocation refuses with the code the first read would have given (403 `artifact_revoked`, `signer_revoked` or `signer_not_allowed`; 409 `mount_artifact_invalid` for a mount), and a failed or refused read with 503 `trust_model_unavailable`. Either way no job reaches Nomad and, as after every post-claim failure, the staged run root stays. 14. Submit the job once through `nomadClient.submitJob`.",
+		"- Its task meta records `run_id`, `artifact_digest`, `derivation_spec_digest` and `output_id`, and, for a run with mounts, `mount_artifact_digests`: the mounts' artifact digests, sorted, each once, separated by commas. The revocation runbook's step 5 lists runs by these digests.")
+	assertContainsNone(t, "ES implementation", implementation,
+		"13. Submit the job once through `nomadClient.submitJob`.",
+		"Runtime-trust state loaded from EGS at startup",
+		"Runtime-trust loading is startup-time initialization")
+	assertContainsAll(t, "ES admission model", admission,
+		"the EGS TrustModel answered for this admission and the ES local policy.",
+		"`trustModel *egscontract.RuntimeTrustPolicy` and `trustSequence int64`, the newest trust model the Service accepted;",
+		"| `Service.acceptTrustModel`, called by `Service.Initialize` and `Service.currentTrustModel` under the lock; `Service.Initialize` | `Service.acceptTrustModel`, `Service.installOperationalAdmission` | Admission service instance |",
+		"The v2 trust model's signed `sequence` only orders the trust answers ES accepts (`.docs/system_overview/contracts.md`, section 8); it is not a fact of any run.")
+	assertContainsNone(t, "ES admission model", admission, "startup-loaded EGS TrustModel")
+	assertContainsAll(t, "operational handoff and live trust", owner,
+		"and only when its lists equal the newest trust the Service has accepted on the ordinary path (`Service.Initialize` and each admission read the v2 route, `.docs/system_overview/contracts.md` section 8), so the view starts from the trust the ordinary path enforces.",
+		"When EGS's lists change later, the ordinary path enforces them at its next admission and the private path's next confirmation latches supersession.")
+	assertContainsNone(t, "operational handoff and live trust", owner,
+		"the trust `Service.Initialize` loaded from `GET /v1/trust-model`")
+	assertContainsAll(t, "README", readme,
+		`ES -->|"read trust<br/>(each admission)"| EGS`,
+		"checks them against the signed runtime trust that EGS publishes. ES asks EGS for that trust at each admission, so a revocation applies to the next request. Missing or corrupt evidence means the request is refused.")
+	assertContainsNone(t, "README", readme, "ES loads that trust once, when it starts.", "(at startup)")
+	assertContainsAll(t, "revocation runbook live trust steps", runbook,
+		"**A revocation takes effect once EGS restarts with the new list; ES needs no restart.** EGS reads its config file when it starts ([cmd/egs/main.go](../../cmd/egs/main.go)). ES asks EGS for its signed list at each prepare and submit and decides under that answer, and each submit asks EGS once more right before it hands its run to Nomad, so a request that the restarted EGS answers is refused (functions `currentTrustModel` and `recheckTrustBeforeRegister` in [es/admission/service.go](../../es/admission/service.go)). While EGS is down, ES refuses every request. Step 2 also raises `publication.update_revision` by one: a running ES refuses a changed list under a value it has already accepted, and then refuses every request until EGS serves a higher one ([.docs/system_overview/contracts.md](../../.docs/system_overview/contracts.md), section 8). The private reliable-submit path, which no production caller uses yet, never applies a new list while running: when EGS's list changes, it stops admitting and stays stopped until ES restarts and that path is commissioned or advanced again ([.docs/execution_lifecycle/reliable_submit_operational_handoff.md](../../.docs/execution_lifecycle/reliable_submit_operational_handoff.md), sections \"Admission content, digest, token and view\" and \"Freshness\").",
+		"# A running ES refuses changed lists under a sequence it has already # accepted, so every change raises publication.update_revision by one.",
+		"Expect `active`, and no `decode config` or `runtime_trust` error in the journal lines. The wait matters: a unit that exits on a bad config can still show `active` for a moment.",
+		"Expect `added; the file keeps its owner and mode`, then `publication.update_revision raised from <n> to <n+1>`, then the two lists with your entry at the end.",
+		"Requests that reach ES while EGS restarts fail with HTTP 503 and the code `trust_model_unavailable`, and can be sent again once EGS is up.",
+		"Expect the prepare to fail with HTTP 403 and the code `artifact_revoked` (or `signer_revoked` for a revoked key). A prepare that still succeeds means EGS did not restart after step 2, the host runs an ES older than the rule in \"What is it?\", or the value in the list is not the artifact digest or the key ID of that artifact's seal (failure table). A prepare that fails with HTTP 503 and `trust_model_unavailable` means ES refuses what EGS serves now (failure table).",
+		"| Step 2 exits with \"publication.update_revision is not a whole number from 1 to 9007199254740990, so it cannot be raised\" | `publication.update_revision` is missing, not a whole number, or at EGS's largest value. EGS refuses to start with the first two | Repair the file with the tool that wrote it; nothing was changed |",
+		"| Step 4 fails with HTTP 503 and `trust_model_unavailable` | ES refuses what EGS serves now. `journalctl -u es.service` names the reason on a line that starts with `es admission: trust model unavailable:` | If it says EGS served an older sequence once, while EGS restarted, a request read EGS just before the change: repeat step 4. If that line repeats, or it says other lists under a sequence ES already used, a tool other than steps 2 and 6 changed the file and lowered `publication.update_revision` or did not raise it, or the file holds a field such as `Publication` or `Update_Revision` whose name differs from a real one only in letter case, which EGS reads in its place, so raising the value again changes nothing: run the check below, which names such a field, then repair the file with the tool that wrote it, with the value above the sequence the line names, not with an editor, and repeat step 3. If EGS does not answer, check that `egs.service` is `active` |",
+		"If both are right, restart ES with `sudo systemctl restart es.service` and repeat step 4 |",
+		"| Step 4 still succeeds | EGS did not restart after the change, the value does not match, `egs.json` holds a field whose name differs from a real one only in letter case (EGS reads it as that field, and for each value both of them hold, the later one wins, so it can hide the revocation from EGS while steps 1 and 2 show it), or the host runs an ES older than the rule in \"What is it?\", which reads the list only when it starts | Run the check below: an `unknown field` line names such a field; repair the file with the tool that wrote it, not with an editor, and repeat step 3.",
+		"A digest added to `egs.json` is in effect once EGS restarts (step 3) for an ES that asks EGS at each request, and only once ES restarts after EGS for an older ES, which read the list only when it started. The command cannot tell which ES the host runs, so it asks `systemctl` whether `egs.service` and `es.service` are active and ES started after EGS, and asks the running EGS for the list it serves, with ES's client certificate. Once EGS has answered, it asks `systemctl` again: if EGS or ES restarted or changed state in between, the list it read may not be the one ES holds. It exits 0 only when every revoked digest in `egs.json` is carried over and in effect.",
+		"- `to add: <digest> (carries over <old digest>, publisher <SPIFFE ID>, registry <name>)`: add `<digest>` with step 2 (`ACTION=add`, `KIND=artifact`, `VALUE=<digest>`). Add every such digest, restart EGS as in step 3 and then ES with `sudo systemctl restart es.service`, and run the command again.",
+		"- `not served: <digest> is in egs.json, but the list EGS serves does not hold it`: the digest was added after EGS last started. Restart EGS (step 3) and then ES (`sudo systemctl restart es.service`), and run the block again.",
+		"- This procedure edits the lists the current code reads. It is interim: the planned owner-policy work moves revocations out of `egs.json`.",
+		"- **2026-12-12:** ES asks EGS for the list at each prepare and submit (backlog SEC-1), so a revocation takes effect once EGS restarts and step 3 no longer restarts ES. Step 2 raises `publication.update_revision` by one with every change, because a running ES now refuses changed lists under an unchanged value. Step 7's command still requires ES to have started after EGS, because it cannot tell an older ES from a newer one.",
+		// Revocations in flight (backlog SEC1-i, SEC1-l): a submit's second
+		// trust read, the two-minute wait before step 5, and the mount digests
+		// step 5 lists.
+		"**From two minutes after EGS is active again with the new list, ES sends Nomad no new run of the revoked artifact or signer, but a Nomad that was slow or did not answer can still record a run ES sent it before.** A submit that the old EGS answered just before its restart can still be handing its run to Nomad: ES waits for that answer and then for Nomad at most `dependencies.execution_governance.timeout_seconds` plus `nomad.timeout_seconds`, which ES refuses to set above 60 seconds together, and Nomad can still record a run after ES has stopped waiting, for as long as Nomad was slow or did not answer: Nomad sets no limit of its own (in a test, a Nomad stopped while ES sent it a run recorded that run 2 minutes 10 seconds after ES had answered 503). So step 5 starts two minutes after step 3, and runs again if Nomad was slow, restarted or did not answer at any time since step 2.",
+		"Note the time this block finished: step 5 starts two minutes later, once ES sends Nomad no run that the old EGS answered (\"What is it?\"). Step 4 needs no wait.",
+		"Start this step two minutes after step 3, not earlier: until then a submit that the old EGS answered can still hand Nomad a run of the revoked artifact (\"What is it?\"). If Nomad was slow, restarted or did not answer at any time since step 2, run this step again two minutes after Nomad answers normally again: until then it can still record a run that ES sent it before. For a revoked signer, or an artifact whose runs must not finish, run it once more an hour later as well: a Nomad that answers reads while it commits slowly does not look slow.",
+		"- **Run outside the box, on 2026-12-18 (red-team pass A of PR #127):** a real Nomad 2.1.1 server, stopped with `SIGSTOP` while ES sent it a run, recorded that run 2 minutes 10 seconds after ES had answered 503 (ES's Nomad timeout was 3 seconds). That is why step 5 runs again after Nomad was slow or did not answer, not only after a restart.",
+		"`TestRevocationRunbookCheckKnowsEGSsFieldNames` checks that the check's names for the top of the file and for `publication` are exactly the fields EGS's config decodes.",
+		// Check 01 of PR #146 (C01-N2): the two sentences red-team A's
+		// repair reworded.
+		"Otherwise repeat step 3 and compare the value with the artifact digest or the evidence seal's key ID.",
+		"For step 1 it checks the four lines, and for the check every line it prints: an unknown field in each policy, at the top of the file and under `publication`, two at one level, names that differ from real ones only in letter case, with which EGS still starts, and a `publication` that is not an object, beside which the check still checks the lists.",
+		"It prints one line for each problem in the lists and each unknown field name at the top of the file, under `publication` or under `runtime_trust`, then `check finished`. An unknown field whose name differs from a real one only in letter case, such as `Runtime_Trust` or `Revoked_Artifacts`, is the dangerous one: EGS starts with it and reads it as that field, so it can hide a revocation or keep the old `update_revision`.",
+		"- **2026-12-18:** red-team pass A of PR #127: Nomad can record a run for as long as it was slow or did not answer, not only shortly after ES stops waiting, so step 5 runs again after Nomad was slow, restarted or unreachable, and once more an hour later for a revoked signer or an artifact whose runs must not finish (RT127-2). The check names unknown fields at the top of the file and under `publication`, and the row \"Step 4 still succeeds\" names a field that differs from a real one only in letter case, which EGS reads in place of it (RT127-3). The row for HTTP 503 says that one older-sequence line while EGS restarts is a request that read EGS just before the change (RT127-5).",
+		"each job it submits to Nomad records the run ID, the artifact digest and, for a run with mounts, the artifact digests of its mounts (task meta `run_id`, `artifact_digest` and `mount_artifact_digests`, the last one sorted and separated by commas; [es/admission/submit.go](../../es/admission/submit.go), functions `buildNomadJobSpec` and `nomadTaskMeta`).",
+		"Expect one line for each ES job Nomad still holds: its status (`pending`, `running` or `dead`), its run ID, its artifact digest and, for a run with mounts, its mount artifact digests separated by commas, and then `ES jobs in Nomad:` with their number.",
+		"`TestSubmitRecordsTheMountArtifactDigestsInTaskMeta` in `es/admission/submit_trust_recheck_test.go` checks that a run with mounts also records its mount artifact digests, sorted and each once, and a run without mounts no such key, and `TestRevocationRunbookStep5PrintsTheArtifactKeysSubmitWrites` that step 5's block prints all three keys.",
+		"- The other tests in `es/admission/submit_trust_recheck_test.go` hold a submit at one of its calls to ARS or Nomad, serve a revocation of its artifact, one of its mounts or its signer, and then let it go on: ES refuses it with the code \"What is it?\" names and registers nothing with Nomad, after exactly two trust reads. A failed or older answer at the second read refuses it with HTTP 503, and the second read comes after the payload is staged and before the register. `TestSubmitRegistersRightAfterTheTrustRecheck` reads `Submit`'s source: the statement before the second read is the staged tree's revalidation and the one after it the register, so ES waits for nothing else between them.",
+		"- `TestEGSAndNomadTimeoutsTogetherAreAtMostTheRevocationWaitAllows` in `es/config/config_test.go` checks that an ES that submits refuses a `dependencies.execution_governance.timeout_seconds` plus `nomad.timeout_seconds` above 60, which the two-minute wait relies on.",
+		"- **Run outside the box, on 2026-12-17:** step 5's `nomad job inspect` template, cut from this runbook, ran against Nomad 2.1.1 (a server only, over plain HTTP, without ACLs) holding two jobs shaped like ES's: for a job without mounts it printed nothing after the artifact digest, and for a job with two mounts it printed both mount artifact digests separated by a comma. The rest of the block did not change and did not run again.",
+		"Cancel every `pending` or `running` run whose artifact digest or one of whose mount artifact digests is the revoked one. A run that an ES older than this rule submitted lists no mount artifact digests even when it has mounts: while such runs may still be `pending` or `running`, take their mounts from the callers' records, or also cancel every `pending` or `running` run that lists none.",
+		"- **2026-12-17:** each submit asks EGS for the list once more right before it hands its run to Nomad, so a revocation served while a submit is under way stops that submit; a submit that the old EGS answered can still reach Nomad for up to two minutes, so step 5 starts two minutes after step 3 (Duet's wave-4 report on revocations in flight, backlog SEC1-i). Step 5 also lists the artifact digests of a run's mounts, which ES now records in the task meta, because it could not find a run that mounts a revoked artifact (SEC1-l).")
+	assertContainsNone(t, "revocation runbook live trust steps", runbook,
+		// Check 01 of PR #146 (C01-F1, C01-N1): a Nomad that was slow or
+		// did not answer can record a run later than two minutes, and EGS
+		// merges a case-variant object field by field.
+		"**A revocation is complete for new runs two minutes after EGS is active again with the new list.**",
+		"once no submit that the old EGS answered can still reach Nomad",
+		"the later of the two wins",
+		"so the first request after EGS's restart is refused",
+		"Cancel every `pending` or `running` run whose digest is the revoked one.",
+		"records the run ID and the artifact digest (task meta `run_id` and `artifact_digest`;",
+		"ES fetches EGS's signed list once, when it starts",
+		"as ES does when it starts.",
+		"Only then restart ES:",
+		"moves revocations out of `egs.json` and lets ES apply them without a restart.",
+		"ES refuses that spelling although EGS accepted it",
+		"on the box `egs.service` can be `active` after step 3 while ES refuses every request",
+		"can still record a run shortly after ES has stopped waiting",
+		"If Nomad restarted during those two minutes",
+		"If it says EGS serves an older sequence, or other lists")
+}
+
 // The v2 trust model and the trust floor of the reliable-submit admission row
 // (CP-ROLLBACK): the route and its signed shape in the EGS contract, the
 // operator's sequence in the configuration, the decision record, and what the
-// floor answers and leaves open in the owner document.
+// floor answers and leaves open in the owner document. Since backlog SEC-1 ES
+// reads the v2 route for each admission and refuses older trust while it runs.
 func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 	contracts := compactDocSection(t, mustRead(t, ".docs/system_overview/contracts.md"), "## 8. EGS Policy Contract", "## 9. CGS Authorization Contract")
 	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
@@ -15629,35 +15737,80 @@ func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 		"The sequenced trust bytes of a v2 trust model are its signed bytes without the `nonce` key.",
 		"whose nonce is not the one it sent, whose sequence is out of range",
 		"Decoding is strict: an unknown field is refused.",
-		"Ordinary ES startup still reads `GET /v1/trust-model`.",
+		"- ES reads the trust model on the v2 route only, never on the v1 route. It asks when it starts, and does not start without a trust model it verifies. It asks again for each admission: each Prepare, each Submit and the resolution of each keyed handoff delivery decide under the answer to their own request, so a change of the lists reaches the next admission without an ES restart. Each Submit asks a second time after it has staged the run and immediately before it sends the job to Nomad, and judges the artifact and every mount again under that answer: a revocation that EGS serves while a Submit is under way refuses it with the code the first read would have given, and an answer ES refuses there refuses it with 503 `trust_model_unavailable`; either way ES registers no job with Nomad. `GET /health` asks the same way and reports the trust model loaded only when an admission would have accepted the answer. -",
+		"- ES keeps in memory the sequence and the lists of the newest trust model it has accepted. An answer under a higher sequence becomes the newest. An answer under that sequence must carry the same lists. An answer under a lower sequence is refused: a running ES does not go back to older trust. When EGS does not answer, or its answer breaks a rule of this section, the admission is refused with 503 `trust_model_unavailable` and ES logs the reason on one line. ES has no fallback, neither the v1 route nor lists it accepted earlier. ES waits for the trust model of each Prepare, each Submit and each `GET /health` at most `dependencies.execution_governance.timeout_seconds` or four fifths of `http.write_timeout_seconds`, whichever is shorter, at each of a Submit's two reads. A hung EGS therefore holds each Prepare and Submit for that wait (4 s with 5 s for both) before it is refused, and a slow EGS adds its delay to each Prepare and twice to each Submit. The write timeout runs from the moment ES has read the request headers, so a caller that sends its whole request at once receives the 503 of a hung first read, or `GET /health` its answer, before the write timeout closes the connection. A caller whose request body arrives later than the write timeout minus that wait after its headers (1 s with 5 s for both), and within the read timeout, gets no answer while EGS hangs. A Submit's second read comes after its calls to ARS and Nomad and its staging, so when those and the wait together pass the write timeout, the caller gets no answer while EGS hangs; ES has then sent Nomad no job. The keyed handoff's own trust reads, the confirmation of a delivery and the read that creates its admission view, wait for the EGS timeout only; that path has no caller yet. -",
+		"- Limits of this rule: the newest sequence lives only in memory, so a restarted ES accepts whatever sequence EGS signs; and a revocation stops no run that ES admitted before it. A Submit whose second read the old EGS answered before its restart can still send its job to Nomad until the EGS timeout plus `nomad.timeout_seconds` (together at most 60 s) after that restart, and Nomad can record the job after ES has stopped waiting, for as long as Nomad was slow or did not answer, with no limit of its own. So the revocation runbook waits two minutes after EGS's restart before it lists the runs to cancel, and lists them again after Nomad was slow, restarted or did not answer. ES's private reliable-submit path (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, \"Admission content, digest, token and view\" and \"Freshness\") also reads the v2 route, and keeps the sequence of the trust it admits under as a durable floor. -",
 		"The operator raises `publication.update_revision` by one with every change of `runtime_trust`",
 		"the v1 response keeps it unsigned.")
+	assertContainsNone(t, "EGS v2 trust model contract", contracts,
+		"Ordinary ES startup still reads `GET /v1/trust-model`.",
+		"Only ES's private reliable-submit path reads the v2 route",
+		"Nomad can record the job shortly after ES has stopped waiting")
+	assertContainsAll(t, "ES's wait for the trust model", configuration,
+		"- the trust read of each Prepare, each Submit and each `GET /health` waits for EGS at most `dependencies.execution_governance.timeout_seconds` or four fifths of `http.write_timeout_seconds`, whichever is shorter, so a caller that sends its whole request at once gets ES's answer before the write timeout closes the connection (`.docs/system_overview/contracts.md`, section 8) -")
+	// From check 02: the wait holds once the request has arrived, and the
+	// keyed handoff's own trust reads have no such limit.
+	assertContainsNone(t, "ES's wait for the trust model", configuration+" "+contracts,
+		"so the caller gets ES's answer before the write timeout closes the connection",
+		"so the caller receives the 503, or `GET /health` its answer, before the write timeout closes the connection",
+		// From the revocation-in-flight repair: a Submit reads twice, and
+		// only a hung first read is answered within the write timeout.
+		"a slow EGS adds its delay to each admission.",
+		"receives the 503, or `GET /health` its answer,",
+		"- each admission and each `GET /health` waits for EGS's trust model",
+		"ES waits for each such answer at most",
+		// From check 03: one fifth of the write timeout is the limit only
+		// when the EGS timeout is at least four fifths of it.
+		"one fifth of the write timeout or more after its headers",
+		// From check 01 of the revocation-in-flight repair: a Submit has
+		// already asked Nomad about its token when its second read
+		// refuses; what it never sends then is the job.
+		"sends Nomad nothing",
+		"sent Nomad nothing")
+	assertContainsNone(t, "EGS configuration of the sequence", configuration,
+		"plus the time Nomad takes to record a job ES stopped waiting for")
 	assertContainsAll(t, "EGS configuration of the sequence", configuration,
-		"only the v2 trust model signs `publication.update_revision`.")
+		"only the v2 trust model signs `publication.update_revision`.",
+		"- when submit is configured, `dependencies.execution_governance.timeout_seconds` plus `nomad.timeout_seconds` must be at most 60: a Submit judges its artifacts under a second trust read immediately before it sends the job to Nomad, and the revocation runbook's two-minute wait after EGS's restart covers ES's wait for that read and for Nomad. Nomad sets no limit of its own on recording a job ES stopped waiting for, so the runbook lists the runs again after Nomad was slow or did not answer (`.docs/system_overview/contracts.md`, section 8) -",
+		"EGS signs it as the `sequence` of its v2 trust model (`.docs/system_overview/contracts.md`, section 8). A running ES refuses trust whose sequence is lower than the newest it has accepted, and ES's private reliable-submit path also refuses trust whose sequence is lower than the one it last admitted under. Raise it by exactly one with every change of `runtime_trust`, and never lower it: a lower value, or a changed `runtime_trust` under the same value, stops every admission of a running ES until EGS publishes a higher one, and a jump cannot be taken back.")
 	assertContainsAll(t, "EGS boundary of the v2 route", boundaries, "`GET /v2/trust-model`",
 		"when it commissions or advances its admission, where it refuses trust below its stored floor, and at each confirmation, where it compares the answer with its installed view")
 	assertContainsNone(t, "EGS boundary of the v2 route", boundaries,
 		"at each confirmation, and refuses a sequence below its stored floor")
 	assertContainsAll(t, "v2 trust model decision", decisions,
-		"The v2 trust model is a behavior-changing slice on the EGS seam, versioned as D1c requires",
+		"- The v2 trust model is a behavior-changing slice on the EGS seam, versioned as D1c requires: EGS serves `GET /v2/trust-model` beside the unchanged v1 route, signing the v1 signer and artifact lists, a sequence taken from `publication.update_revision`, and the nonce ES sent with the request (`.docs/system_overview/contracts.md`, section 8). It answers the reliable-submit commissioning prerequisite `CP-ROLLBACK` (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, section 8). ES reads only it: at startup, for each admission and on its private reliable-submit path. `publication.update_revision` is signed there as the sequence and stays unsigned metadata in the v1 response. Its `v2` versions the trust-model resource and is not the EGS v2 of the Workstream D design. It carries no authorization, runtime-handoff or admission facts, and it leaves with the v1 route when a versioned Workstream D contract replaces EGS's current trust publication.",
+		"- Live trust (backlog SEC-1): each ES admission asks EGS for the v2 trust model and decides under that answer, so a revocation reaches the next admission without an ES restart. ES keeps the newest sequence it accepted in memory and refuses older trust while it runs; an EGS that does not answer, or an answer ES refuses, refuses the admission with 503 `trust_model_unavailable`. EGS is therefore a dependency of every admission. ES keeps no cache and no timer: a time-to-live of a few seconds would save one loopback request per admission and add a window in which a revoked artifact is still admitted, a clock and cache state (`.docs/system_overview/contracts.md`, section 8).")
+	assertContainsNone(t, "v2 trust model decision", decisions,
 		"Only ES's private reliable-submit path reads it; ordinary ES startup still reads the v1 route.")
 	assertContainsAll(t, "trust floor in the owner document", owner,
 		"Rollback and replay (`CP-ROLLBACK` in §8): a recorded v2 trust model answers another nonce and is refused",
 		"What no answer can show is a publication ES never receives",
 		"Answered for this path: EGS's v2 trust model (`GET /v2/trust-model`) signs a sequence and the caller's nonce",
-		"Open for the startup reference: ordinary startup still reads `GET /v1/trust-model` and keeps no floor",
+		"Open for the startup reference: ordinary startup and each ordinary admission read the v2 route and refuse older trust while ES runs, but keep no durable floor; the change that opens the store at startup checks the floor there. The revocation runbook raises `publication.update_revision` with each change of the lists.",
+		"Ordinary unkeyed Submit reads the trust model for each admission and refuses older trust while ES runs (`.docs/system_overview/contracts.md` section 8); it keeps no durable floor.",
+		"A fresh delivery sends one more trust request, outside the confirmation: its ordinary resolution reads the trust model as every admission does, decides under that answer and never confirms the view with it.",
+		"`Service.Initialize` cannot replace trust once a view is installed, including a fetch racing commission. An admission that accepts newer trust replaces the Service's own trust model, never the view, and an install it races is refused.",
 		"The floor refuses trust older than the floor from any source",
 		"So a higher sequence that a confirmation saw but no process advanced to is not a floor: if EGS returns to older trust that the floor still allows (the floor's own trust, or trust under a sequence between the floor and the seen one) before a restarted process advances, for example after its configuration is restored from an older copy, a restarted process admits that trust (commissions the floor's own trust, or advances to the other) and confirms it.",
 		"The revocation runbook therefore forbids restoring EGS to an older configuration or lowering `publication.update_revision`.",
 		"A higher sequence that a confirmation saw is not a floor either: if EGS returns to older trust that the floor still allows before a restarted process advances, the older trust is admitted and confirmed (operator rule in the revocation runbook).",
 		"Limit of this answer: the floor is the admitted sequence, so a higher sequence that a confirmation saw but no process advanced to is lost if EGS returns to trust older than that sequence before a restart")
 	assertContainsNone(t, "trust floor in the owner document", owner,
-		"The floor refuses older trust from any source")
+		"The floor refuses older trust from any source",
+		"Ordinary unkeyed Submit is unchanged and still reads trust only at startup.",
+		"ordinary startup still reads `GET /v1/trust-model`")
 	runbook := compactText(mustRead(t, ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md"))
 	assertContainsAll(t, "revocation runbook operator rule", runbook,
 		"Never restore EGS to an older configuration and never lower `publication.update_revision`, for example by putting back an `egs.json` copied before a revocation.",
 		"ES's private reliable-submit path keeps as its floor only the sequence it has admitted, not a higher one it has only seen: if EGS serves older lists that ES's floor still allows (the lists it admitted, or lists under a sequence between those and the revocation's) before a restarted ES admits the revocation, that path admits them and treats them as current.",
 		"To undo a revocation, lift it with step 6 instead.")
 	assertContainsAll(t, "revocation runbook sequence note", runbook,
-		"Steps 2 and 6 leave `publication.update_revision` as it is. ES's ordinary path does not read it. ES's private reliable-submit path, which no host runs yet, does: it refuses changed lists under an unchanged value (`.docs/system_overview/configuration.md`, EGS). Before a host runs that path, these steps must raise it by one.")
+		"Steps 2 and 6 raise `publication.update_revision` by one whenever they change the file, because ES refuses changed lists under an unchanged value (`.docs/system_overview/configuration.md`, EGS).")
+	assertContainsAll(t, "revocation runbook live trust", runbook,
+		"### 3. Restart EGS",
+		"ES needs no restart: its next prepare or submit asks EGS for the new list.")
+	assertContainsNone(t, "revocation runbook live trust", runbook,
+		"### 3. Restart EGS, then ES",
+		"A revocation takes effect only after EGS restarts and then ES restarts.",
+		"Steps 2 and 6 leave `publication.update_revision` as it is.")
 }

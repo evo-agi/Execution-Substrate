@@ -4,14 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -158,63 +153,8 @@ func operationalPolicySet(policies []admissionstate.Policy) (admissionPolicySet,
 	return out, true
 }
 
-// signedNoncedTrustModelResponse is EGS's answer on its v2 trust model route
-// (.docs/system_overview/contracts.md, section 8).
-type signedNoncedTrustModelResponse struct {
-	TrustModel egscontract.NoncedTrustModel `json:"trust_model"`
-	Algorithm  string                       `json:"algorithm"`
-	KeyID      string                       `json:"key_id"`
-	Signature  string                       `json:"signature"`
-}
-
-// fetchVerifiedNoncedTrustModel asks EGS for the v2 trust model with a nonce
-// drawn for this request alone, and returns its normalized trust lists and
-// their sequence. It refuses an answer that is not strictly the v2 shape,
-// that answers another nonce, whose sequence or lists are outside their
-// rules, or whose signature does not verify under verification.trust_model.
-// It reads and changes no Service state but the dependency and the key, and
-// it holds no lock. Commission, advance and the confirmation are its callers.
-func (s *Service) fetchVerifiedNoncedTrustModel(ctx context.Context) (egscontract.RuntimeTrustPolicy, int64, error) {
-	if s.egsClient == nil || s.egsClient.client == nil || s.trustModelVerifier == nil {
-		return egscontract.RuntimeTrustPolicy{}, 0, errors.New("trust model v2: no EGS client")
-	}
-	var drawn [egscontract.NoncedTrustModelNonceBytes]byte
-	if _, err := rand.Read(drawn[:]); err != nil {
-		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("trust model v2: draw nonce: %w", err)
-	}
-	nonce := base64.RawURLEncoding.EncodeToString(drawn[:])
-	requestCtx, cancel := context.WithTimeout(ctx, s.egsClient.client.Timeout)
-	defer cancel()
-	response, err := s.egsClient.getWithQuery(requestCtx, egscontract.NoncedTrustModelPath,
-		url.Values{egscontract.NoncedTrustModelNonceParameter: {nonce}})
-	if err != nil {
-		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("fetch trust model v2: %w", err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("fetch trust model v2: unexpected status %d", response.StatusCode)
-	}
-	var payload signedNoncedTrustModelResponse
-	if err := decodeBoundedJSONResponse(response, &payload); err != nil {
-		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("decode trust model v2: %w", err)
-	}
-	if payload.TrustModel.Nonce != nonce {
-		return egscontract.RuntimeTrustPolicy{}, 0, errors.New("trust model v2 answers another nonce")
-	}
-	// CanonicalBytes validates the format, the nonce's spelling, the
-	// sequence's range and the lists before it encodes them.
-	canonical, err := payload.TrustModel.CanonicalBytes()
-	if err != nil {
-		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("validate trust model v2: %w", err)
-	}
-	if err := s.trustModelVerifier.verifyDetached(canonical, payload.KeyID, payload.Algorithm, payload.Signature); err != nil {
-		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("verify trust model v2: %w", err)
-	}
-	return payload.TrustModel.RuntimeTrust.Normalized(), payload.TrustModel.Sequence, nil
-}
-
 // operationalAdmissionContent copies what this Service would enforce: the
-// trust lists it loaded at startup, the verifier and the policies. The copy
+// newest trust lists it accepted, the verifier and the policies. The copy
 // carries no sequence yet; sequencedOperationalAdmission adds it. The caller
 // holds Service.mu.
 func (s *Service) operationalAdmissionContent() (admissionstate.Content, bool) {
@@ -306,8 +246,8 @@ func sequencedOperationalAdmission(content admissionstate.Content, served egscon
 // content this Service copied. The state refuses a token that does not name
 // this realm and this content, and a second view. Service.mu is held across
 // the install, before the state's own lock, and the install is refused when
-// a trust load replaced the copied trust model in the meantime. It must not
-// be called inside a writer turn.
+// a trust load or an admission that accepted newer trust replaced the copied
+// trust model in the meantime. It must not be called inside a writer turn.
 func (s *Service) installOperationalAdmission(ctx context.Context, d *operationalDomain,
 	write func(digest [32]byte, floor reliablesubmit.OperationalTrustFloor) (reliablesubmit.OperationalAdmissionToken, error)) error {
 	if s == nil || d == nil || d.self != d || d.custody == nil || write == nil ||
@@ -336,8 +276,9 @@ func (s *Service) installOperationalAdmission(ctx context.Context, d *operationa
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// A trust load that raced the store write leaves the row in place and this
-	// Service without a view: it stays closed.
+	// A trust load or an admission that accepted newer trust while the store
+	// wrote leaves the row in place and this Service without a view: it stays
+	// closed.
 	if s.trustModel != sampled || s.trustModelOwner != s || !s.trustModelVerified {
 		return errOperationalAdmissionCommission
 	}
