@@ -77,6 +77,8 @@ var reliableSubmitRefusalAndExpiry = []struct {
 		"The job it checks them against names the same run submitter as the resend's: the one caller whose deliveries the private path accepts, so the caller of every claim it holds.",
 		"If that evidence does not verify, that row never expires: it stays active and keeps answering an integrity failure, while the other rows of the batch still expire, so such a row never holds expiry back.",
 		"A row written under a binding or envelope key that the expiry was not given, or that is revoked, is counted without being checked and does not expire, whether it holds such evidence or not: expiry computes X under the row's binding key.",
+		// Check 03 of PR #149 (C03-N1): the window red-team C held.
+		"A key revoked after expiry checked a row does not stop that expiry: the row expires and then answers an integrity failure, as every row under a revoked key does.",
 		"If the expiry cannot read the key registry, it refuses and expires nothing.",
 		"Expiry reports every claim it skipped and how many it could not check, and ES logs one line for each skipped claim and one line with the count.",
 		// Check 02 of PR #149 (C02-F1): expiry seals only the row it checked.
@@ -220,6 +222,8 @@ func TestReliableSubmitRefusalAndExpiryRejectsUnsafeMutants(t *testing.T) {
 		{"UnverifiedEvidenceStallsTheBatch", operationalHandoffOwnerDoc, "while the other rows of the batch still expire, so such a row never holds expiry back", "and no other row of the batch expires"},
 		{"UnusableKeyEvidenceExpires", operationalHandoffOwnerDoc, "is counted without being checked and does not expire", "expires without being checked"},
 		{"RevokedKeyEvidenceChecked", operationalHandoffOwnerDoc, "that the expiry was not given, or that is revoked,", "that the expiry was not given,"},
+		{"RevokedAfterCheckStopsExpiry", operationalHandoffOwnerDoc, "A key revoked after expiry checked a row does not stop that expiry: the row expires", "A key revoked after expiry checked a row stops that expiry: the row stays active"},
+		{"RevokedAfterCheckAnswersClass", operationalHandoffOwnerDoc, "the row expires and then answers an integrity failure, as every row under a revoked key does.", "the row expires and then answers the class it records."},
 		{"RegistryReadFailureCountsKeysUnusable", operationalHandoffOwnerDoc, "If the expiry cannot read the key registry, it refuses and expires nothing.", "If the expiry cannot read the key registry, it counts the keys as unusable."},
 		{"WholeBatchRuleBack", operationalHandoffOwnerDoc, "so such a row never holds expiry back.", "so such a row never holds expiry back. If that evidence does not verify, no row of the batch expires."},
 		{"SkipsUnreported", operationalHandoffOwnerDoc, "Expiry reports every claim it skipped and how many it could not check, and ES logs one line for each skipped claim and one line with the count.", "Expiry skips such claims silently."},
