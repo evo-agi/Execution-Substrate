@@ -760,10 +760,11 @@ func TestOperationalHandoffExpiryLeavesAnotherCallersClaimActive(t *testing.T) {
 // A domain is not built for a caller that callerauth would not accept, so it
 // has no grant caller: one of another trust domain, the trust domain's own ID
 // with no path, or a workload identity in any letter case (check 01 of PR
-// #140, Sonnet S140-3). A domain is built for every caller callerauth
-// accepts: the fixture's own operator caller, a user caller, and a first
-// segment "workloads", which callerauth accepts on purpose as a different
-// word from "workload" (check 02 of PR #140, C02-N1).
+// #140, Sonnet S140-3). A domain is built for every caller class callerauth
+// accepts and the docs name: the fixture's own operator caller, a user
+// caller and a service caller (Control Plane's ID), and for a first segment
+// "workloads", which callerauth accepts on purpose as a different word from
+// "workload" (checks 02 and 03 of PR #140, C02-N1, C03-N1).
 func TestOperationalDomainRefusesACallerWithoutAGrantCaller(t *testing.T) {
 	f := makeOperationalFixture(t, "")
 	for _, caller := range []string{
@@ -780,6 +781,7 @@ func TestOperationalDomainRefusesACallerWithoutAGrantCaller(t *testing.T) {
 		f.domain.caller,
 		spiffeid.RequireFromString("spiffe://execution.internal/user/alice"),
 		spiffeid.RequireFromString("spiffe://execution.internal/workloads/other"),
+		spiffeid.RequireFromString("spiffe://execution.internal/service/control-plane"),
 	} {
 		if _, err := f.reopenAs(caller); err != nil {
 			t.Fatalf("control: a domain bound to %s: %v", caller, err)
