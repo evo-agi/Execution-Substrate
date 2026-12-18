@@ -566,10 +566,12 @@ func TestRevocationRunbookStep5PrintsTheArtifactKeysSubmitWrites(t *testing.T) {
 // The revocation runbook's two minutes rest on the second trust read being the
 // last wait before the register: after it ES waits only for the register
 // itself (nomad.timeout_seconds). In Submit's source, the statement before
-// the recheck is the staged tree's revalidation and the statement after it
-// is the register. Another dependency call or wait inserted between them
-// would add its own timeout to that window, and no behaviour test sees it
-// (check 01 of the revocation-in-flight repair, Sonnet).
+// the recheck is the staged tree's revalidation, the recheck statement is
+// the read and its refusal alone, and the statement after it is the
+// register. Another dependency call or wait inserted between them, or folded
+// into the recheck statement's init or condition, would add its own timeout
+// to that window, and no behaviour test sees it (check 01 of the
+// revocation-in-flight repair, Sonnet; check 02 of PR #137, C02-F1).
 func TestSubmitRegistersRightAfterTheTrustRecheck(t *testing.T) {
 	text := mustReadAdmissionSource(t, "submit.go")
 	fset := token.NewFileSet()
@@ -604,6 +606,16 @@ func TestSubmitRegistersRightAfterTheTrustRecheck(t *testing.T) {
 	}
 	if before := source(body.List[at-1]); !strings.HasPrefix(before, "if err := custody.revalidateBeforeHandoff(); err != nil {") {
 		t.Fatalf("the statement before the trust recheck is %q, want the staged tree's revalidation", before)
+	}
+	recheck := body.List[at].(*ast.IfStmt)
+	if got := source(recheck.Init); got != "trustErr := s.recheckTrustBeforeRegister(ctx, resolved.trustSubjects)" {
+		t.Fatalf("the trust recheck statement's init is %q, want the read alone", got)
+	}
+	if got := source(recheck.Cond); got != "trustErr != nil" {
+		t.Fatalf("the trust recheck statement's condition is %q, want trustErr != nil", got)
+	}
+	if recheck.Else != nil || len(recheck.Body.List) != 1 || source(recheck.Body.List[0]) != "return SubmitResult{}, trustErr" {
+		t.Fatalf("the trust recheck statement's refusal is %q, want return SubmitResult{}, trustErr", source(recheck.Body))
 	}
 	if after := source(body.List[at+1]); after != "_, submitErr := s.nomadClient.submitJob(ctx, jobSpec)" {
 		t.Fatalf("the statement after the trust recheck is %q, want the Nomad register", after)
