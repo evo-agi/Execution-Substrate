@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"time"
@@ -153,11 +157,98 @@ func operationalPolicySet(policies []admissionstate.Policy) (admissionPolicySet,
 	return out, true
 }
 
+// operationalReleaseOf names an ES build in the admission digest
+// (CP-RELEASE): the text form of the build information Go records in the
+// binary, followed by the SHA-256 of the executable this process runs. The
+// build information carries the Go version, the main package and module, the
+// dependencies and the build settings with the git revision, but only what Go
+// reports: Go reads vcs.modified from git status, which does not show ignored,
+// excluded, assume-unchanged or skip-worktree files, and Go does not record
+// -overlay, -toolexec, or -ldflags under -trimpath. Nor does it show a
+// dependency edited in the module cache, or code that a -toolexec build left
+// in the build cache for later builds, and Go stamps a tree inside a
+// git-ignored folder of another checkout, a git worktree there with an
+// uncommitted edit included, with that checkout's revision. The executable's
+// hash is what tells two such builds apart. A build has a release only when
+// its build information names a git revision Go saw as clean (vcs=git, a 40-
+// or 64-character lowercase hexadecimal vcs.revision that is not all zero,
+// vcs.modified=false, each setting present once) and its executable could be
+// read. Any other build, a test binary included, gets "", and its admission
+// content has no digest. It reads the executable only for a build whose build
+// information passes, so a test binary does not hash itself.
+func operationalReleaseOf(readBuildInfo func() (*debug.BuildInfo, bool), executableSHA256 func() (string, error)) string {
+	info, ok := readBuildInfo()
+	if !ok || info == nil {
+		return ""
+	}
+	settings := make(map[string]string, len(info.Settings))
+	for _, setting := range info.Settings {
+		if _, repeated := settings[setting.Key]; repeated {
+			return ""
+		}
+		settings[setting.Key] = setting.Value
+	}
+	revision := settings["vcs.revision"]
+	if settings["vcs"] != "git" || settings["vcs.modified"] != "false" ||
+		(len(revision) != 40 && len(revision) != 64) || strings.Trim(revision, "0") == "" || !lowerHex(revision) {
+		return ""
+	}
+	executable, err := executableSHA256()
+	if err != nil || len(executable) != 2*sha256.Size || !lowerHex(executable) {
+		return ""
+	}
+	return info.String() + "exe\tsha256:" + executable + "\n"
+}
+
+// lowerHex reports whether s is made of lowercase hexadecimal digits only.
+func lowerHex(s string) bool {
+	for _, ch := range s {
+		if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// runningExecutableSHA256 returns the SHA-256, in lowercase hexadecimal, of
+// the executable this process runs, read through /proc/self/exe. On Linux
+// that is the file the process was started from, even after another file is
+// renamed over its path or the file is removed. Its bytes are the ones the
+// process started from only if nothing changed them since: Linux refuses to
+// open a running executable for writing, but below an overlay mount, such as a
+// container's root file system, a write to its file in the overlay's lower or
+// upper directory goes through and is in the hash.
+// Where there is no /proc/self/exe, macOS included, it returns an error, and
+// the build has no release.
+func runningExecutableSHA256() (string, error) {
+	return sha256OfFile("/proc/self/exe")
+}
+
+// sha256OfFile returns the SHA-256, in lowercase hexadecimal, of the file at
+// path. An error from opening or from reading is returned with no hash.
+func sha256OfFile(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
 // operationalAdmissionContent copies what this Service would enforce: the
-// newest trust lists it accepted, the verifier and the policies. The copy
-// carries no sequence yet; sequencedOperationalAdmission adds it. The caller
-// holds Service.mu.
+// newest trust lists it accepted, the verifier, the policies and the release
+// of its build. A build without a release has no admission content, so it
+// asks EGS nothing. The copy carries no sequence yet;
+// sequencedOperationalAdmission adds it. The caller holds Service.mu.
 func (s *Service) operationalAdmissionContent() (admissionstate.Content, bool) {
+	release := s.operationalRelease
+	if release == "" {
+		return admissionstate.Content{}, false
+	}
 	if !s.trustModelVerified || s.trustModelOwner != s || s.trustModel == nil || s.provenanceVerifier == nil ||
 		s.trustModel.Validate() != nil {
 		return admissionstate.Content{}, false
@@ -211,6 +302,7 @@ func (s *Service) operationalAdmissionContent() (admissionstate.Content, bool) {
 			PublicKey: append([]byte(nil), configured.publicKey...),
 		},
 		Policies: policies,
+		Release:  release,
 	}, true
 }
 

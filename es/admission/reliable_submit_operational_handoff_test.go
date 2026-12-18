@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,6 +52,35 @@ type operationalFixture struct {
 	evaluated        atomic.Int32
 }
 
+// testOperationalRelease is the release every proof Service presents unless a
+// test gives one another. A test binary has no release of its own (Go records
+// no VCS settings in it), so the fixtures supply the release of a clean build
+// of revision ab...ab, named by the production function.
+func testOperationalRelease() string {
+	return testOperationalReleaseAt(strings.Repeat("ab", 20))
+}
+
+// testOperationalReleaseAt is the release of a clean build of revision. It
+// names a dependency, as the build information of a real ES binary does.
+func testOperationalReleaseAt(revision string) string {
+	return testReleaseOf(&debug.BuildInfo{GoVersion: "go1.26.5", Path: "execution-substrate/cmd/es",
+		Main: debug.Module{Path: "execution-substrate", Version: "(devel)"},
+		Deps: []*debug.Module{{Path: "modernc.org/sqlite", Version: "v1.54.0", Sum: "h1:fixture"}},
+		Settings: []debug.BuildSetting{{Key: "-trimpath", Value: "true"}, {Key: "vcs", Value: "git"},
+			{Key: "vcs.revision", Value: revision}, {Key: "vcs.modified", Value: "false"}}}, true)
+}
+
+// testExecutableSHA256 stands in for the SHA-256 of the running executable in
+// the releases the tests name.
+var testExecutableSHA256 = strings.Repeat("e5", 32)
+
+// testReleaseOf is the release operationalReleaseOf names for the given build
+// information and the stand-in executable hash.
+func testReleaseOf(info *debug.BuildInfo, ok bool) string {
+	return operationalReleaseOf(func() (*debug.BuildInfo, bool) { return info, ok },
+		func() (string, error) { return testExecutableSHA256, nil })
+}
+
 func makeOperationalFixture(t *testing.T, mode string, argv ...string) *operationalFixture {
 	t.Helper()
 	ctx := context.Background()
@@ -69,6 +99,7 @@ func makeOperationalFixture(t *testing.T, mode string, argv ...string) *operatio
 	// NewService makes this handle. The fixture builds its Service from a
 	// literal, so the fixture makes the handle itself.
 	service.operational = admissionstate.New(service)
+	service.operationalRelease = testOperationalRelease()
 	service.operationalProof = &operationalAdmissionProofHooks{
 		required:  func([]AdmissionPolicyInputClass) { fixture.required.Add(1) },
 		evaluated: func(bool) { fixture.evaluated.Add(1) },
@@ -1085,7 +1116,8 @@ func TestOperationalHandoffChildProcess(t *testing.T) {
 		t.Fatalf("missing process barrier: %v", err)
 	}
 	service := &Service{trustModel: &f.Trust, provenanceVerifier: &ed25519Verifier{
-		algorithm: f.VerifierAlgorithm, keyID: f.VerifierKeyID, publicKey: f.VerifierKey}, trustModelVerified: true}
+		algorithm: f.VerifierAlgorithm, keyID: f.VerifierKeyID, publicKey: f.VerifierKey}, trustModelVerified: true,
+		operationalRelease: testOperationalRelease()}
 	service.trustModelOwner = service
 	service.operational = admissionstate.New(service)
 	attachOperationalTrustAuthority(t, service, f.Trust)
