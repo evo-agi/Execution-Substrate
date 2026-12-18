@@ -312,6 +312,25 @@ only while those keys are secret to the host.
   supported-local proof root made before setup generated keys keeps the old
   keys, so its services no longer start; running setup again makes a new
   proof root with its own keys.
+- `scripts/internal/revocationcarryover` (Revoke runbook, step 7) reads
+  only `verification.provenance` and `dependencies.execution_governance` of
+  an `es.json`, which can belong to another ES than the command's: a signing
+  key backup's copy, or the host's before the ES upgrade and after an ES
+  rollback. It reads each part with `es/config`'s `DecodePart`, which applies
+  `config.Load`'s key rules to the part and to the keys that lead to it
+  (every key spelled exactly as ES spells it and given once, and no field
+  the part's type does not have) and reads nothing else, then checks it with
+  the part's own `Validate`, and builds its provenance key with the same
+  `SignerVerifierConfig.Ed25519Key` ES builds its verifiers with. So it
+  refuses a part that ES refuses at startup, and reads the parts of an
+  `es.json` that this ES's `config.Load` refuses for keys elsewhere. A
+  signing key backup's `es.json` that trusts a key anyone can sign with
+  (`internal/knownkeys`), such as the AGS key the repository's example
+  configurations published, which a host's first key rotation from it
+  leaves in its backup, is refused too, since anyone could have sealed
+  that backup's records; the command's refusal names the backup and says
+  to move it out of the backups folder, not ES's step of giving the host
+  its own key (red-team D of PR #122, RT122-1).
 - AGS and EGS refuse a 64-byte private key whose second half is not the
   public key of its first half; `signingkeygen` writes 32-byte seeds.
 - `scripts/remote_alpha_rotate_signing_keys.sh` gives the Remote Alpha box
