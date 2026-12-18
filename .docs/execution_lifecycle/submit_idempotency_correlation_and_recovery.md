@@ -1330,7 +1330,7 @@ The following seams remain open:
 - how the claim and tombstone caps are set, and the default retention window;
 - the rest of the 202 answer: the field that carries the response schema
   identifier, which waits on how ES names its schema fields
-  ([naming rules](../system_overview/naming.md) section 7), and the fields of
+  ([naming rules](../system_overview/naming.md) section 8), and the fields of
   the receipt;
 - whether the keyed 202 answer carries the run's authority handoff;
 - later Coordinator consumer mapping.

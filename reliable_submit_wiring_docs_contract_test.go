@@ -260,7 +260,7 @@ var reliableSubmitWiringAlignment = []struct {
 			"Section 18 selects recovery by resending the same body and key; there is no query route.",
 			"section 18 adds `installation`, the installation identifier the producer declaration publishes (not implemented yet).",
 			"- how the claim and tombstone caps are set, and the default retention window;",
-			"- the rest of the 202 answer: the field that carries the response schema identifier, which waits on how ES names its schema fields ([naming rules](../system_overview/naming.md) section 7), and the fields of the receipt;",
+			"- the rest of the 202 answer: the field that carries the response schema identifier, which waits on how ES names its schema fields ([naming rules](../system_overview/naming.md) section 8), and the fields of the receipt;",
 			"- whether the keyed 202 answer carries the run's authority handoff;",
 			"| Public only through bounded `run.authority` in the keyed 202 answer (section 18) or `authority_handoff` in the unkeyed submit and status answers, when selected |",
 			"section 18 selects the HTTP status codes, the error codes and some of the public JSON field names, and keeps the existing route.",
