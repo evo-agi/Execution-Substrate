@@ -4,7 +4,7 @@ import "crypto/sha256"
 
 const (
 	sqliteClaimStoreApplicationID = 1163088467
-	sqliteClaimStoreSchemaVersion = 5
+	sqliteClaimStoreSchemaVersion = 7
 	sqliteDefaultBusyTimeoutMS    = 5000
 	sqliteDefaultMaxOpenConns     = 4
 )
@@ -361,6 +361,16 @@ END;
 		version: 5,
 		name:    "private operational submit handoff",
 		sql:     sqliteMigration5SQL,
+	},
+	{
+		version: 6,
+		name:    "operational admission trust floor",
+		sql:     sqliteMigration6SQL,
+	},
+	{
+		version: 7,
+		name:    "operational refusal record and expiry",
+		sql:     sqliteMigration7SQL,
 	},
 }
 

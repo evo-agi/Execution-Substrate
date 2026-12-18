@@ -225,7 +225,16 @@ AGS no longer exposes a legacy-signing compatibility control. The current publis
 
 - `signer.algorithm` must be `ed25519`
 - the signer key must be this host's own: EGS refuses at startup a key whose private seed is one byte repeated, the keys of the example configurations (see "Signing keys" below)
-- `publication.update_revision` must be greater than `0`
+- `publication.update_revision` must be greater than `0` and at most
+  2^53-1 (9007199254740991). EGS signs it as the `sequence` of its v2 trust
+  model (`.docs/system_overview/contracts.md`, section 8). A running ES
+  refuses trust whose sequence is lower than the newest it has accepted, and
+  ES's private reliable-submit path also refuses trust whose sequence is
+  lower than the one it last admitted under. Raise it by exactly one with
+  every change of `runtime_trust`, and never lower it: a lower value, or a
+  changed `runtime_trust` under the same value, stops every admission of a
+  running ES until EGS publishes a higher one, and a jump cannot be taken
+  back.
 - `runtime_trust.signer_policy.allowed_signers` and `revoked_signers` must not contain duplicates or empty values
 - `runtime_trust.artifact_policy.revoked_artifacts`, if present, must contain labeled SHA-256 digests
   in the one spelling ES admits: `sha256:` and 64 lower-case hex characters.
@@ -243,12 +252,13 @@ AGS no longer exposes a legacy-signing compatibility control. The current publis
   Deployment Surface").
 - `publication.version` and `publication.update_revision` configure
   EGS-owned publication metadata. They are not trust-contract/schema/API
-  versioning for the current EGS v1 surface.
+  versioning for the current EGS v1 surface. The v1 response serves both
+  unsigned; only the v2 trust model signs `publication.update_revision`.
 - `publication` config remains outside the signed `runtime_trust` payload.
   D1c is design-only and docs/tests-only; it does not introduce EGS v2
   config, alter the signed runtime-trust payload shape, or change the current
   `GET /v1/trust-model` route/wrapper/payload compatibility surface.
-- `GET /v1/trust-model` currently accepts only
+- `GET /v1/trust-model` and `GET /v2/trust-model` currently accept only
   `spiffe://execution.internal/service/execution` and the narrow operator
   identity `spiffe://execution.internal/operator/local`; single-segment
   `spiffe://execution.internal/operator` is not an accepted EGS caller.
@@ -305,6 +315,25 @@ only while those keys are secret to the host.
   supported-local proof root made before setup generated keys keeps the old
   keys, so its services no longer start; running setup again makes a new
   proof root with its own keys.
+- `scripts/internal/revocationcarryover` (Revoke runbook, step 7) reads
+  only `verification.provenance` and `dependencies.execution_governance` of
+  an `es.json`, which can belong to another ES than the command's: a signing
+  key backup's copy, or the host's before the ES upgrade and after an ES
+  rollback. It reads each part with `es/config`'s `DecodePart`, which applies
+  `config.Load`'s key rules to the part and to the keys that lead to it
+  (every key spelled exactly as ES spells it and given once, and no field
+  the part's type does not have) and reads nothing else, then checks it with
+  the part's own `Validate`, and builds its provenance key with the same
+  `SignerVerifierConfig.Ed25519Key` ES builds its verifiers with. So it
+  refuses a part that ES refuses at startup, and reads the parts of an
+  `es.json` that this ES's `config.Load` refuses for keys elsewhere. A
+  signing key backup's `es.json` that trusts a key anyone can sign with
+  (`internal/knownkeys`), such as the AGS key the repository's example
+  configurations published, which a host's first key rotation from it
+  leaves in its backup, is refused too, since anyone could have sealed
+  that backup's records; the command's refusal names the backup and says
+  to move it out of the backups folder, not ES's step of giving the host
+  its own key (red-team D of PR #122, RT122-1).
 - AGS and EGS refuse a 64-byte private key whose second half is not the
   public key of its first half; `signingkeygen` writes 32-byte seeds.
 - `scripts/remote_alpha_rotate_signing_keys.sh` gives the Remote Alpha box
@@ -371,6 +400,20 @@ only while those keys are secret to the host.
 - verifier key IDs and public keys must match the active EGS and AGS signers
 - ES refuses at startup a verifier public key whose private seed is one byte repeated, the keys of the example configurations (see "Signing keys" above)
 - all dependency base URLs must be absolute `https://` URLs
+- the trust read of each Prepare, each Submit and each `GET /health` waits
+  for EGS at most `dependencies.execution_governance.timeout_seconds` or
+  four fifths of `http.write_timeout_seconds`, whichever is shorter, so a
+  caller that sends its whole request at once gets ES's answer before the
+  write timeout closes the connection (`.docs/system_overview/contracts.md`,
+  section 8)
+- when submit is configured, `dependencies.execution_governance.timeout_seconds`
+  plus `nomad.timeout_seconds` must be at most 60: a Submit judges its
+  artifacts under a second trust read immediately before it sends the job to
+  Nomad, and the revocation runbook's two-minute wait after EGS's restart
+  covers ES's wait for that read and for Nomad. Nomad sets no limit of its
+  own on recording a job ES stopped waiting for, so the runbook lists the
+  runs again after Nomad was slow or did not answer
+  (`.docs/system_overview/contracts.md`, section 8)
 - `authorization.allowed_spiffe_path_prefixes` must contain the SPIFFE path prefixes allowed to call the ES execution and lifecycle APIs
 - ES validates each allowed SPIFFE path prefix as a relative path prefix with
   at least two non-empty segments, no leading or trailing slash, and no `.`,
@@ -580,7 +623,7 @@ they were not passed or waived.
   - the file and its parent are opened without symlink traversal and checked for owner/access/identity and stable 32-byte content; failure stops configured Submit without repair or key-path/value diagnostics
   - trusted operator inputs and generated ES configuration may carry only the identifiers and key-file reference; raw key bytes are forbidden from environment variables, argv, logs, generated proof assets, manifests and archives. Neither key bytes nor the key path enters workload environment, execution plan, captured material, Nomad, runtime mount, authority handoff or public diagnostic
   - static key-file checks and separate storage do not prove isolation from an arbitrary same-UID process or physical alias; actual deployment isolation/exposure, key loss and rotation remain environment-bound operational/rollout acceptance gates, not facts established or requirements removed by development-source acceptance; no recovery or rotation behavior is selected here
-  - authenticated `result.commit.v1` is private result-byte eligibility evidence, not execution success, lifecycle truth, caller authorization or reliable-submit state; legacy unmarked finals stay unavailable
+  - authenticated `result.commit.v2` is private result-byte eligibility evidence plus the binding of the result to its run submitter, which `result` checks against the caller; it is not execution success, lifecycle truth or reliable-submit state; legacy unmarked finals, and finals with only a `result.commit.v1` record, stay unavailable
 - The bounded private codec-3 synthetic replay fixture injects a separate
   32-byte PB1 binding key and a separate 32-byte envelope key in tests only.
   They are not retained-result authentication keys and are not read from or

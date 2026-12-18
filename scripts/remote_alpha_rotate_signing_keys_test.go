@@ -1194,6 +1194,50 @@ func TestSigningKeyRotationRollbackCommand(t *testing.T) {
 	}
 }
 
+// TestSigningKeyRotationBackupWithoutItsPrivateKeys: once the rotated host
+// has run its smoke test, the rotation section has the operator delete the
+// backup's copies of ags.json and egs.json, which hold the old private keys,
+// and keep its ars-index.json and es.json, which the Revoke runbook's step 7
+// reads to carry over the revocations of the records the rotation retired
+// (red-team D of PR #122). check then finds nothing to refuse, a second
+// rotation runs, and a rollback of that folder is refused with nothing
+// changed.
+func TestSigningKeyRotationBackupWithoutItsPrivateKeys(t *testing.T) {
+	h := newRotationHost(t)
+	backup := h.apply()["backup_dir"].(string)
+	for _, name := range []string{"ags.json", "egs.json"} {
+		data, err := os.ReadFile(filepath.Join(backup, name))
+		if err != nil || !strings.Contains(string(data), "private_key_hex") {
+			t.Fatalf("control: the backup's %s holds no private key: %v", name, err)
+		}
+		if err := os.Remove(filepath.Join(backup, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"es.json", "ars-index.json"} {
+		data, err := os.ReadFile(filepath.Join(backup, name))
+		if err != nil || strings.Contains(string(data), "private_key_hex") {
+			t.Fatalf("the backup's %s, which step 7 reads: %v, or it holds a private key", name, err)
+		}
+	}
+	h.requireReady()
+	before := h.snapshot()
+	// The refusal is the rotation tool's own, naming a copy that is gone,
+	// not a crash that also exits 1 (check 01 of PR #150, N2).
+	_, stderr, code := h.runChangingNothing("rollback", "--backup-dir", backup)
+	refused := false
+	for _, name := range []string{"ags.json", "egs.json"} {
+		refused = refused || stderr == "remote alpha signing key rotation refused: cannot open "+filepath.Join(backup, name)+": No such file or directory\n"
+	}
+	if code != 1 || !refused {
+		t.Fatalf("rollback of a backup without its private keys exited %d with stderr %q, want 1 and one refused line naming its missing ags.json or egs.json", code, stderr)
+	}
+	if !reflect.DeepEqual(h.snapshot(), before) {
+		t.Fatal("a refused rollback changed a file")
+	}
+	h.apply()
+}
+
 // TestSigningKeyRotationRollbackRefusesABackupThatIsNotTheLatest: a rollback
 // puts a backup back only over the configs its own rotation wrote (or over
 // its own copies), so a backup from two rotations ago, or one older than a

@@ -24,21 +24,24 @@
 // applies, Go's encoding/json included (it escapes &, <, > and other
 // characters that a hand-written JSON text would not).
 //
-// A revocation is in effect only once EGS serves it and ES has fetched it:
-// EGS reads egs.json only when it starts, and ES fetches EGS's list only when
-// it starts (Revoke runbook, step 3). So the command also asks systemd whether
-// EGS and ES run and ES started after EGS, and asks the running EGS for the
-// list it serves, with the EGS client settings of es.json, as ES does when it
-// starts. It asks systemd again once EGS has answered: an EGS or ES that
-// restarted or changed state while it ran is reported, since the list it read
-// may then not be the one ES holds.
+// A revocation is in effect only once EGS serves it and ES has fetched it.
+// EGS reads egs.json only when it starts. An ES that asks EGS at each request
+// fetches the list at its next request; an older ES fetched it only when it
+// started (Revoke runbook, "What is it?" and step 7), and the command cannot
+// tell which ES the host runs. So it also asks systemd whether EGS and ES run
+// and ES started after EGS, and asks the running EGS for the list it serves,
+// with the EGS client settings of es.json, on the route ES reads: the v2
+// trust model, with a fresh nonce. It asks systemd again once EGS has
+// answered: an EGS or ES that restarted or changed state while it ran is
+// reported, since the list it read may then not be the one ES holds.
 //
 // It reads ARS's current index and every AGS signing key backup the rotation
 // tool left (each holds the ARS index and the ES config it retired, and the
 // blobs stay in ARS's blob store), so a record retired by a key rotation is
 // found and checked with the key that signed it. It reads only
 // runtime_trust from egs.json, and only verification.provenance and
-// dependencies.execution_governance from es.json, and prints no other field.
+// dependencies.execution_governance from es.json, decoded and checked by ES's
+// own config package (es/config), and prints no other field.
 //
 // Usage: revocationcarryover [-rollback] [-egs-config path] [-ars-config path]
 // [-es-config path] [-signing-key-backups dir] [-allow-lapse digest]...
@@ -56,10 +59,10 @@ package main
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -79,7 +82,9 @@ import (
 	arsindex "execution-substrate/ars/index"
 	arsstore "execution-substrate/ars/store"
 	egscontract "execution-substrate/egs/contract"
+	esconfig "execution-substrate/es/config"
 	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/knownkeys"
 )
 
 const (
@@ -264,11 +269,7 @@ func carryOver(egsPath, arsPath, esPath, backupsDir string, lapses []string, rol
 	if err != nil {
 		return report{}, fmt.Errorf("%s: %w", arsPath, err)
 	}
-	currentKey, err := loadProvenanceKey(esPath)
-	if err != nil {
-		return report{}, err
-	}
-	egs, err := loadEGSDependency(esPath)
+	currentKey, egs, err := loadHostESConfig(esPath)
 	if err != nil {
 		return report{}, err
 	}
@@ -370,7 +371,7 @@ func carryOver(egsPath, arsPath, esPath, backupsDir string, lapses []string, rol
 // the list read came from an EGS that ES may never have asked. EGS's
 // signature over the list is not checked here: the ES that started after EGS
 // checked it, or it would not be active.
-func checkInEffect(out *report, revoked []string, egs egsDependency) error {
+func checkInEffect(out *report, revoked []string, egs esconfig.DependencyConfig) error {
 	egsState, err := unitState(egsUnit)
 	if err != nil {
 		return err
@@ -394,7 +395,7 @@ func checkInEffect(out *report, revoked []string, egs egsDependency) error {
 	if esState.activeState == "active" && esState.started <= egsState.started {
 		out.notInEffect = append(out.notInEffect, fmt.Sprintf("%s started before %s, so ES may hold an older list than EGS serves", esUnit, egsUnit))
 	}
-	served, err := egs.servedRevocations()
+	served, err := servedRevocations(egs)
 	if err != nil {
 		return err
 	}
@@ -468,53 +469,71 @@ func unitState(unit string) (unitStart, error) {
 	return unitStart{activeState: activeState, started: started}, nil
 }
 
-// egsDependency is dependencies.execution_governance of es.json: how ES
-// reaches EGS.
-type egsDependency struct {
-	BaseURL        string `json:"base_url"`
-	ServerName     string `json:"server_name"`
-	ClientCertFile string `json:"client_cert_file"`
-	ClientKeyFile  string `json:"client_key_file"`
-	RootCAFile     string `json:"root_ca_file"`
-	TimeoutSeconds int    `json:"timeout_seconds"`
-}
+// The two parts of es.json the command reads, by their keys from the top.
+// es/config's DecodePart decodes each into the type ES's Config gives it, with
+// the key rules ES's config loader applies to it (every key on the way to the
+// part and inside it spelled exactly as ES spells it and given once, and no
+// field inside it that the type does not have), and each is then checked with
+// its own type's Validate, the check ES makes when it starts. So a part that
+// today's ES refuses at start is refused here too. Only these parts are read,
+// not the whole file with config.Load: a signing key backup holds the es.json
+// of an earlier ES, and in the runs before the ES upgrade and after an ES
+// rollback the host's es.json is the file of an ES other than the one this
+// command is built from. config.Load can refuse such a file for a key outside
+// the two parts that another ES requires or no longer knows, although the
+// parts mean the same to both. Of a backup's es.json only the provenance key
+// is read.
+var (
+	egsSettingsPart = []string{"dependencies", "execution_governance"}
+	provenancePart  = []string{"verification", "provenance"}
+)
 
-// loadEGSDependency reads dependencies.execution_governance from es.json and
-// checks it as ES's config loader does.
-func loadEGSDependency(path string) (egsDependency, error) {
+func readESConfig(path string) ([]byte, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return egsDependency{}, fmt.Errorf("read ES config: %w", err)
+		return nil, fmt.Errorf("read ES config: %w", err)
 	}
-	var doc struct {
-		Dependencies struct {
-			ExecutionGovernance egsDependency `json:"execution_governance"`
-		} `json:"dependencies"`
-	}
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return egsDependency{}, fmt.Errorf("decode %s: %v", path, err)
-	}
-	d := doc.Dependencies.ExecutionGovernance
-	const field = "dependencies.execution_governance"
-	if base, err := url.Parse(d.BaseURL); err != nil || base.Scheme != "https" || base.Host == "" {
-		return egsDependency{}, fmt.Errorf("%s: %s.base_url must be an absolute https URL", path, field)
-	}
-	for name, value := range map[string]string{"server_name": d.ServerName, "client_cert_file": d.ClientCertFile, "client_key_file": d.ClientKeyFile, "root_ca_file": d.RootCAFile} {
-		if strings.TrimSpace(value) == "" {
-			return egsDependency{}, fmt.Errorf("%s: %s.%s is required", path, field, name)
-		}
-	}
-	if d.TimeoutSeconds <= 0 {
-		return egsDependency{}, fmt.Errorf("%s: %s.timeout_seconds must be greater than 0", path, field)
-	}
-	return d, nil
+	return data, nil
 }
 
-// servedRevocations asks the running EGS for the runtime trust it serves,
-// with ES's client certificate, as ES does when it starts
-// (es/admission/service.go, fetchVerifiedTrustModel), and returns its revoked
-// artifact digests.
-func (d egsDependency) servedRevocations() ([]string, error) {
+// loadHostESConfig reads the host's es.json once: the AGS provenance key and
+// dependencies.execution_governance, how ES reaches EGS, each read and
+// checked as ES reads and checks it when it starts.
+func loadHostESConfig(path string) (verifier, esconfig.DependencyConfig, error) {
+	data, err := readESConfig(path)
+	if err != nil {
+		return verifier{}, esconfig.DependencyConfig{}, err
+	}
+	key, _, err := provenanceKey(path, data)
+	if err != nil {
+		return verifier{}, esconfig.DependencyConfig{}, err
+	}
+	egs, err := esconfig.DecodePart[esconfig.DependencyConfig](data, egsSettingsPart...)
+	if err != nil {
+		return verifier{}, esconfig.DependencyConfig{}, fmt.Errorf("%s: %w", path, err)
+	}
+	if err := egs.Validate(strings.Join(egsSettingsPart, ".")); err != nil {
+		return verifier{}, esconfig.DependencyConfig{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return key, egs, nil
+}
+
+// servedRevocations asks the running EGS for the runtime trust it serves, on
+// EGS's v2 trust model route with a nonce drawn for this request, with the
+// client ES builds from the same settings (es/admission/service.go,
+// newDependencyClient and fetchVerifiedNoncedTrustModel), and returns its
+// revoked artifact digests. Like ES, it refuses an answer that is not
+// strictly the v2 shape, that answers another nonce, or whose format,
+// sequence or lists are outside their rules. Unlike ES, it does not check
+// EGS's signature, for it reads no verification.trust_model: it relies on
+// EGS's TLS identity, as it did on the v1 route. An EGS that answers 404
+// predates the v2 route, and the command says to upgrade it.
+// TestReadsEGSsListExactlyWhenESDoes runs ES's own start beside it on the
+// same es.json, TestAppliesEveryEGSClientSettingOfES fails when ES's settings
+// gain a field, and TestBuildsItsEGSClientWithTheFieldsESSets fails when ES's
+// client, its transport or its TLS config sets a field this one does not, or
+// the reverse.
+func servedRevocations(d esconfig.DependencyConfig) ([]string, error) {
 	certificate, err := tls.LoadX509KeyPair(d.ClientCertFile, d.ClientKeyFile)
 	if err != nil {
 		return nil, fmt.Errorf("ask EGS for its list: load ES's client certificate: %v", err)
@@ -545,11 +564,20 @@ func (d egsDependency) servedRevocations() ([]string, error) {
 			return http.ErrUseLastResponse
 		},
 	}
-	response, err := client.Get(base.ResolveReference(&url.URL{Path: "/v1/trust-model"}).String())
+	var drawn [egscontract.NoncedTrustModelNonceBytes]byte
+	if _, err := rand.Read(drawn[:]); err != nil {
+		return nil, fmt.Errorf("ask EGS for its list: draw a nonce: %v", err)
+	}
+	nonce := base64.RawURLEncoding.EncodeToString(drawn[:])
+	query := url.Values{egscontract.NoncedTrustModelNonceParameter: {nonce}}
+	response, err := client.Get(base.ResolveReference(&url.URL{Path: egscontract.NoncedTrustModelPath, RawQuery: query.Encode()}).String())
 	if err != nil {
 		return nil, fmt.Errorf("ask EGS for its list: %v", err)
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("ask EGS for its list: EGS does not serve GET %s (it answered 404); upgrade EGS to a build that serves it, then run the command again", egscontract.NoncedTrustModelPath)
+	}
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("ask EGS for its list: EGS answered %d", response.StatusCode)
 	}
@@ -561,20 +589,21 @@ func (d egsDependency) servedRevocations() ([]string, error) {
 		return nil, fmt.Errorf("ask EGS for its list: the answer is larger than %d bytes", maxTrustModelBytes)
 	}
 	var answer struct {
-		RuntimeTrust  egscontract.RuntimeTrustPolicy `json:"runtime_trust"`
-		Algorithm     string                         `json:"algorithm"`
-		KeyID         string                         `json:"key_id"`
-		PayloadDigest string                         `json:"payload_digest"`
-		Signature     string                         `json:"signature"`
-		Publication   json.RawMessage                `json:"publication,omitempty"`
+		TrustModel egscontract.NoncedTrustModel `json:"trust_model"`
+		Algorithm  string                       `json:"algorithm"`
+		KeyID      string                       `json:"key_id"`
+		Signature  string                       `json:"signature"`
 	}
 	if err := decodeStrict(body, &answer); err != nil {
 		return nil, fmt.Errorf("ask EGS for its list: decode the answer: %v", err)
 	}
-	if err := answer.RuntimeTrust.Validate(); err != nil {
+	if answer.TrustModel.Nonce != nonce {
+		return nil, errors.New("ask EGS for its list: EGS answered another nonce")
+	}
+	if _, err := answer.TrustModel.CanonicalBytes(); err != nil {
 		return nil, fmt.Errorf("ask EGS for its list: %v", err)
 	}
-	return answer.RuntimeTrust.Normalized().ArtifactPolicy.RevokedArtifacts, nil
+	return answer.TrustModel.RuntimeTrust.Normalized().ArtifactPolicy.RevokedArtifacts, nil
 }
 
 func loadRevokedArtifacts(path string) ([]string, error) {
@@ -615,35 +644,49 @@ func loadARSStorage(path string) (string, string, error) {
 	return doc.Storage.RootDir, doc.Storage.IndexFile, nil
 }
 
+// loadProvenanceKey reads the AGS provenance key from the es.json at path, a
+// signing key backup's copy, read and checked as ES reads and checks it when
+// it starts. The backup's other parts are not read. A copy that trusts a key
+// anyone can sign with (internal/knownkeys), such as the AGS key the
+// repository's example configurations published, which a host trusted until
+// its first key rotation, is refused as ES refuses it. But ES's refusal says
+// to give the host its own key, which is no step for a backup: anyone could
+// have sealed the backup's records, so none of them can be checked, and the
+// refusal names the backup and says to move it out (red-team D of PR #122,
+// RT122-1).
 func loadProvenanceKey(path string) (verifier, error) {
-	data, err := os.ReadFile(path)
+	data, err := readESConfig(path)
 	if err != nil {
-		return verifier{}, fmt.Errorf("read ES config: %w", err)
+		return verifier{}, err
 	}
-	var doc struct {
-		Verification struct {
-			Provenance struct {
-				Algorithm    string `json:"algorithm"`
-				KeyID        string `json:"key_id"`
-				PublicKeyHex string `json:"public_key_hex"`
-			} `json:"provenance"`
-		} `json:"verification"`
+	key, anyoneCanSign, err := provenanceKey(path, data)
+	if err != nil && anyoneCanSign {
+		folder := filepath.Dir(path)
+		return verifier{}, fmt.Errorf("signing key backup %s: its %s trusts a key anyone can sign with, so no record in it can be checked; move that folder out of %s and run this again", folder, backupESConfigName, filepath.Dir(folder))
 	}
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return verifier{}, fmt.Errorf("decode %s: %v", path, err)
+	return key, err
+}
+
+// provenanceKey is verification.provenance of an es.json, decoded and checked
+// as ES decodes and checks it, known keys refused included, and made into a
+// verifier from the key ES makes its own from (es/config, Ed25519Key). With
+// ES's refusal it also reports whether the part's key is one anyone can sign
+// with (internal/knownkeys: a known key or a point of small order), so that a
+// backup's refusal can say what to do with the backup.
+func provenanceKey(path string, data []byte) (key verifier, anyoneCanSign bool, err error) {
+	p, err := esconfig.DecodePart[esconfig.SignerVerifierConfig](data, provenancePart...)
+	if err != nil {
+		return verifier{}, false, fmt.Errorf("%s: %w", path, err)
 	}
-	p := doc.Verification.Provenance
-	if strings.TrimSpace(p.Algorithm) != "ed25519" {
-		return verifier{}, fmt.Errorf("%s: verification.provenance.algorithm must be ed25519", path)
+	keyID, publicKey, keyErr := p.Ed25519Key()
+	anyoneCanSign = keyErr == nil && knownkeys.Check(strings.Join(provenancePart, "."), publicKey) != nil
+	if err := p.Validate(strings.Join(provenancePart, ".")); err != nil {
+		return verifier{}, anyoneCanSign, fmt.Errorf("%s: %w", path, err)
 	}
-	if strings.TrimSpace(p.KeyID) == "" {
-		return verifier{}, fmt.Errorf("%s: verification.provenance.key_id is required", path)
+	if keyErr != nil {
+		return verifier{}, false, fmt.Errorf("%s: %w", path, keyErr)
 	}
-	key, err := hex.DecodeString(strings.TrimSpace(p.PublicKeyHex))
-	if err != nil || len(key) != ed25519.PublicKeySize {
-		return verifier{}, fmt.Errorf("%s: verification.provenance.public_key_hex must be a hex Ed25519 public key", path)
-	}
-	return verifier{keyID: strings.TrimSpace(p.KeyID), algorithm: "ed25519", publicKey: ed25519.PublicKey(key)}, nil
+	return verifier{keyID: keyID, algorithm: "ed25519", publicKey: publicKey}, false, nil
 }
 
 func loadRegistries(indexPath string, currentKey verifier, backupsDir string) ([]registry, report, error) {
