@@ -526,8 +526,11 @@ result read must authenticate that record and the exact buffered response
 bytes before success. A pre-existing unmarked final, including a legacy or
 crash-interrupted final, remains unavailable and is never adopted by a later
 publisher. This is an explicit compatibility change, not a migration policy.
-The record is result-byte eligibility only; it has no lifecycle, Coordinator,
-caller-authorization or reliable-submit authority. The selected protocol and
+The record is result-byte eligibility plus the binding of the result to its
+run submitter, which a public result read checks against the caller
+(lifecycle contracts section 4, run submitter); it has no lifecycle,
+Coordinator or
+reliable-submit authority. The selected protocol and
 synthetic validation do not accept deployment key isolation, native Linux or
 mounted topology, power-loss durability, operational recovery, consumer
 acceptance, independent audit, commit, merge or rollout. R1 closure remains

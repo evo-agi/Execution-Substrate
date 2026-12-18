@@ -385,7 +385,13 @@ func TestNetworkRunWithoutAGrantIsRefusedOnPrepareAndSubmitBeforeAnyEffect(t *te
 						t.Fatalf("a refused run prepared: %+v", result)
 					}
 				}
-				assertNetworkAccessNotGranted(t, err)
+				if operation == "submit" && grantcaller.From(test.ctx).Principal() == "" {
+					// Submit records its caller as the run submitter, so it
+					// refuses a context without a usable caller first.
+					assertSubmitHasNoCaller(t, err)
+				} else {
+					assertNetworkAccessNotGranted(t, err)
+				}
 				// The grant policies run before the content policies, so a
 				// refused run fetches no payload.
 				if reads := handler.log.count("/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes"); reads != 0 {

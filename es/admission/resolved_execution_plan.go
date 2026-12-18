@@ -12,6 +12,7 @@ import (
 	"time"
 
 	egscontract "execution-substrate/egs/contract"
+	"execution-substrate/es/admission/internal/grantcaller"
 	esconfig "execution-substrate/es/config"
 )
 
@@ -230,8 +231,12 @@ type resolvedCustodyPlacement struct {
 
 type resolvedRunProjection struct {
 	privateExecutionValue
-	runID              string
-	jobID              string
+	runID string
+	jobID string
+	// submitter is the run's submitter: the caller of the Submit, or the
+	// bound caller of a private delivery (contracts section 4, run
+	// submitter).
+	submitter          grantcaller.Caller
 	layout             executionPackageLayout
 	runtimeCommand     resolvedRuntimeCommand
 	runtimeImage       string
@@ -252,6 +257,7 @@ type resolvedNomadJobProjection struct {
 	privateExecutionValue
 	runID              string
 	jobID              string
+	submitter          grantcaller.Caller
 	layout             executionPackageLayout
 	runtimeCommand     resolvedRuntimeCommand
 	runtimeImage       string
@@ -732,7 +738,11 @@ func defaultResolvedJobEnvelope() resolvedJobEnvelope {
 	}
 }
 
-func newResolvedRunProjection(plan resolvedExecutionPlan, host hostMaterializationContext, locator executionLocator) resolvedRunProjection {
+// newResolvedRunProjection projects the run of plan for submitter, the
+// caller that submits it. Every path that builds a Nomad job passes one:
+// Submit the caller its request came from, the private handoff its
+// delivery's bound caller.
+func newResolvedRunProjection(plan resolvedExecutionPlan, host hostMaterializationContext, submitter grantcaller.Caller, locator executionLocator) resolvedRunProjection {
 	layout := newExecutionPackageLayoutFromHost(host, locator)
 	environment := copyStringMap(plan.semanticEnvironment)
 	if environment == nil {
@@ -751,6 +761,7 @@ func newResolvedRunProjection(plan resolvedExecutionPlan, host hostMaterializati
 	return resolvedRunProjection{
 		runID:          locator.RunID,
 		jobID:          locator.JobID(),
+		submitter:      submitter,
 		layout:         layout,
 		runtimeCommand: copyResolvedRuntimeCommand(plan.runtimeCommand),
 		runtimeImage:   plan.runtimeProfile.image,
@@ -775,6 +786,7 @@ func (run resolvedRunProjection) nomadJobProjection(stagedMounts []stagedRuntime
 	return resolvedNomadJobProjection{
 		runID:                run.runID,
 		jobID:                run.jobID,
+		submitter:            run.submitter,
 		layout:               run.layout,
 		runtimeCommand:       copyResolvedRuntimeCommand(run.runtimeCommand),
 		runtimeImage:         run.runtimeImage,
