@@ -168,12 +168,10 @@ func (r durableClaimRecord) validateExpiredOperationalProgress() error {
 		return errInvalidDurableRecord
 	}
 	// Operation 10's descriptor binds the expiry HMAC X under the binding
-	// key, which this check, holding no key, cannot recompute: it requires a
-	// complete descriptor of the row's own mutation, and every answer read
-	// from an expired row checks X first (operationalExpiryAuthentic).
-	if !r.latestOperation.complete() || !r.latestOperation.mutation.equal(r.lastMutation) {
-		return errInvalidDurableRecord
-	}
+	// key, which this check, holding no key, cannot recompute. validate has
+	// already required a complete descriptor of the row's own mutation
+	// (validForCodec), and every answer read from an expired row checks X
+	// first (operationalExpiryAuthentic).
 	prior := r.clone()
 	prior.revision = r.revision - 1
 	prior.retention = activeDurableRetention()
