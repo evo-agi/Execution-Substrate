@@ -337,6 +337,12 @@ func TestRevokeRunbookStep7RunsOnlyARootCopyWithTheMacSHA256(t *testing.T) {
 
 	staged, sum := r.fakeCommand("0")
 	other := sha256.Sum256([]byte("another build"))
+	// A file whose true SHA-256 line EXPECTED_SHA256 holds above a line of
+	// its own: without --strict, sha256sum checks that file, warns about the
+	// line it cannot read, and exits 0 (red-team D of PR #122, RT122-4).
+	otherFile := filepath.Join(t.TempDir(), "another-file")
+	writeFile(t, otherFile, []byte("another file\n"))
+	otherFileSum := sha256.Sum256([]byte("another file\n"))
 	// A mktemp that fails, as the box's would when /tmp is full or read-only.
 	// (A missing TMPDIR does not make it fail everywhere: macOS's mktemp then
 	// uses the user's own temporary folder.)
@@ -351,6 +357,7 @@ func TestRevokeRunbookStep7RunsOnlyARootCopyWithTheMacSHA256(t *testing.T) {
 		{"its last hex character changed", staged, sum[:63] + otherHexCharacter(sum[63]), "not run: the installed copy's SHA-256 is not EXPECTED_SHA256", nil},
 		{"EXPECTED_SHA256 empty", staged, "", "not run: the installed copy's SHA-256 is not EXPECTED_SHA256", nil},
 		{"the placeholder left in", staged, "<the SHA-256 that shasum printed on the Mac>", "not run: the installed copy's SHA-256 is not EXPECTED_SHA256", nil},
+		{"two lines, the first a true line for another file", staged, hex.EncodeToString(otherFileSum[:]) + "  " + otherFile + "\nx", "not run: the installed copy's SHA-256 is not EXPECTED_SHA256", nil},
 		{"no staged file", filepath.Join(t.TempDir(), "revocationcarryover"), sum, "not run: the staged file could not be installed", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -439,12 +446,23 @@ func TestRevokeRunbookStep7NamesTheLinesTheCommandPrints(t *testing.T) {
 	f.revoke(operatorV1Digest, identity.ArtifactDigest, deriveV1ArtifactDigest(rollbackPayloadDigest, "data&x", rollbackIntentDigest))
 	collect(f, "-rollback")
 
+	// A rotation's backup that trusts the published AGS key (red-team D of
+	// PR #122, RT122-1).
+	f = newFixture(t)
+	f.rotateFromThePublishedKey(t)
+	f.revoke(operatorV1Digest)
+	collect(f)
+	f.revoke(operatorV1Digest, operatorV2Digest)
+	collect(f)
+
 	section, _ := step7(t)
 	section = testutil.Compact(section)
 	placeholder := regexp.MustCompile(`<[^>]+>`)
 	for _, line := range []string{
 		"to add: <digest> (carries over <old digest>, publisher <SPIFFE ID>, registry <name>)",
 		"carried over: <old digest> -> <digest> ...",
+		"registry <name>: ..., publisher not authenticated: its es.json trusts a known key, so anyone could have sealed its records",
+		"to add: <digest> (carries over <old digest>, publisher <SPIFFE ID>, registry <name>, publisher not authenticated)",
 		"already claims schema v2: <digest>",
 		"not found: <digest> ...",
 		"refused: -allow-lapse <digest>: not a revoked artifact digest that no registry holds",

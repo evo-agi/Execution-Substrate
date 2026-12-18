@@ -323,7 +323,14 @@ only while those keys are secret to the host.
   the part's own `Validate`, and builds its provenance key with the same
   `SignerVerifierConfig.Ed25519Key` ES builds its verifiers with. So it
   refuses a part that ES refuses at startup, and reads the parts of an
-  `es.json` that this ES's `config.Load` refuses for keys elsewhere.
+  `es.json` that this ES's `config.Load` refuses for keys elsewhere. One
+  exception, on purpose: in a signing key backup's `es.json` it accepts a
+  known key (`internal/knownkeys`; a key of small order stays refused),
+  because every host trusted the published AGS key until its first key
+  rotation, which moves the records sealed under it into that backup. It
+  still checks those records' seals and digests, and marks that registry and
+  its lines `publisher not authenticated`, since anyone could have sealed a
+  record under such a key (red-team D of PR #122, RT122-1).
 - AGS and EGS refuse a 64-byte private key whose second half is not the
   public key of its first half; `signingkeygen` writes 32-byte seeds.
 - `scripts/remote_alpha_rotate_signing_keys.sh` gives the Remote Alpha box

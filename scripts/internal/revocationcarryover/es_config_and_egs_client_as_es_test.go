@@ -1526,6 +1526,7 @@ func TestRefusesWhatESsLoaderRefusesInItsParts(t *testing.T) {
 	type part int
 	const (
 		provenancePartOnly part = iota // refused by both, for the host and a backup
+		knownKeyOnly                   // refused by both for the host; read for a backup, as a known key (RT122-1)
 		egsPartOnly                    // refused by both for the host; elsewhere for a backup
 		elsewhere                      // refused by today's loader only
 		accepted                       // accepted by both
@@ -1589,7 +1590,8 @@ func TestRefusesWhatESsLoaderRefusesInItsParts(t *testing.T) {
 			return regexp.MustCompile(`("execution_governance":\{[^}]*"timeout_seconds":)(\d+)`).ReplaceAllString(doc, `$1"$2"`)
 		}, egsPartOnly, false},
 		// Values inside a part.
-		{"a known provenance key", inProvenance(f.keyHex, knownAGSKeyHex), provenancePartOnly, true},
+		{"a known provenance key", inProvenance(f.keyHex, knownAGSKeyHex), knownKeyOnly, true},
+		{"a known provenance key in upper case", inProvenance(f.keyHex, strings.ToUpper(knownAGSKeyHex)), knownKeyOnly, true},
 		{"a small-order provenance key", inProvenance(f.keyHex, strings.Repeat("00", 32)), provenancePartOnly, true},
 		{"a 31-byte provenance key", inProvenance(f.keyHex, f.keyHex[:62]), provenancePartOnly, true},
 		{"provenance algorithm Ed25519", inProvenance(`"ed25519"`, `"Ed25519"`), provenancePartOnly, true},
@@ -1623,13 +1625,13 @@ func TestRefusesWhatESsLoaderRefusesInItsParts(t *testing.T) {
 				t.Fatalf("control: ES's loader: %v", loadErr)
 			}
 			_, _, hostErr := loadHostESConfig(path)
-			_, backupErr := loadProvenanceKey(path)
+			backupKey, backupErr := loadProvenanceKey(path)
 			for _, read := range []struct {
 				name    string
 				err     error
 				refused bool
 			}{
-				{"the host's es.json", hostErr, tc.where == provenancePartOnly || tc.where == egsPartOnly},
+				{"the host's es.json", hostErr, tc.where == provenancePartOnly || tc.where == knownKeyOnly || tc.where == egsPartOnly},
 				{"a backup's es.json", backupErr, tc.where == provenancePartOnly},
 			} {
 				if (read.err != nil) != read.refused {
@@ -1639,6 +1641,9 @@ func TestRefusesWhatESsLoaderRefusesInItsParts(t *testing.T) {
 				if read.refused && tc.sameMessage && read.err.Error() != path+": "+loadErr.Error() {
 					t.Errorf("%s: the command refuses with %q, ES with %q", read.name, read.err, loadErr)
 				}
+			}
+			if backupErr == nil && backupKey.known != (tc.where == knownKeyOnly) {
+				t.Errorf("a backup's es.json: the command's reader marks the key known: %t", backupKey.known)
 			}
 		})
 	}

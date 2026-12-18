@@ -81,13 +81,28 @@ var smallOrder = sync.OnceValue(func() map[string]bool {
 	return keys
 })
 
+// KnownKeyError is Check's error for the public key of a known key: Field
+// names the configuration field, and Seed is the byte the key's private seed
+// repeats. A tool that reads a copy of a configuration from before a host's
+// first key rotation can tell it from Check's other refusal, a point of small
+// order, for which no private key is needed at all (the revocation
+// carry-over command, for a signing key backup's es.json).
+type KnownKeyError struct {
+	Field string
+	Seed  byte
+}
+
+func (e *KnownKeyError) Error() string {
+	return fmt.Sprintf("%s is a known key: its private seed is the byte 0x%02x repeated, like the keys in the repository's example configurations, so anyone can sign with it; give this host its own key (.docs/system_overview/configuration.md, \"Signing keys\")", e.Field, e.Seed)
+}
+
 // Check returns an error naming field when publicKey is the public key of a
-// known key or a point of small order, and nil otherwise. It does not check
-// that publicKey is a valid Ed25519 public key; the caller's own
-// configuration check does that.
+// known key (a *KnownKeyError) or a point of small order, and nil otherwise.
+// It does not check that publicKey is a valid Ed25519 public key; the
+// caller's own configuration check does that.
 func Check(field string, publicKey []byte) error {
 	if b, ok := known()[string(publicKey)]; ok {
-		return fmt.Errorf("%s is a known key: its private seed is the byte 0x%02x repeated, like the keys in the repository's example configurations, so anyone can sign with it; give this host its own key (.docs/system_overview/configuration.md, \"Signing keys\")", field, b)
+		return &KnownKeyError{Field: field, Seed: b}
 	}
 	if smallOrder()[string(publicKey)] {
 		return fmt.Errorf("%s is a key anyone can sign for: it is a point of small order (32 zero bytes is one), so a signature under it needs no private key; give this host its own key (.docs/system_overview/configuration.md, \"Signing keys\")", field)

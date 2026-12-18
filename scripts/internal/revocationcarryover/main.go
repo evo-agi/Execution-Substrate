@@ -41,7 +41,10 @@
 // found and checked with the key that signed it. It reads only
 // runtime_trust from egs.json, and only verification.provenance and
 // dependencies.execution_governance from es.json, decoded and checked by ES's
-// own config package (es/config), and prints no other field.
+// own config package (es/config), and prints no other field. A backup's
+// es.json may name a known key, which ES refuses: the records it sealed are
+// carried over with their publisher marked not authenticated
+// (provenanceKey).
 //
 // Usage: revocationcarryover [-rollback] [-egs-config path] [-ars-config path]
 // [-es-config path] [-signing-key-backups dir] [-allow-lapse digest]...
@@ -84,6 +87,7 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/knownkeys"
 )
 
 const (
@@ -166,6 +170,10 @@ type verifier struct {
 	keyID     string
 	algorithm string
 	publicKey ed25519.PublicKey
+	// known is true for a known key (internal/knownkeys), which only a
+	// signing key backup's es.json may name: anyone can seal a record under
+	// it, so the publisher of such a record is not authenticated.
+	known bool
 }
 
 // registry is one ARS index with the AGS key that sealed its records.
@@ -177,12 +185,25 @@ type registry struct {
 }
 
 // carried is one revoked artifact digest carried over, or back, for one
-// publisher.
+// publisher. unauthenticated is true for a record of a registry whose key is
+// a known key: its digest is checked, its publisher is not.
 type carried struct {
-	from      string
-	to        string
-	publisher string
-	registry  string
+	from            string
+	to              string
+	publisher       string
+	registry        string
+	unauthenticated bool
+}
+
+// publisherNotAuthenticated ends each line of a registry whose key is a known
+// key.
+const publisherNotAuthenticated = "publisher not authenticated"
+
+func (c carried) registryNote() string {
+	if c.unauthenticated {
+		return c.registry + ", " + publisherNotAuthenticated
+	}
+	return c.registry
 }
 
 type report struct {
@@ -218,13 +239,13 @@ func (r report) write(w io.Writer) {
 		fmt.Fprintln(w, line)
 	}
 	for _, c := range r.carried {
-		fmt.Fprintf(w, "%s: %s -> %s (publisher %s, registry %s)\n", verb, c.from, c.to, c.publisher, c.registry)
+		fmt.Fprintf(w, "%s: %s -> %s (publisher %s, registry %s)\n", verb, c.from, c.to, c.publisher, c.registryNote())
 	}
 	for _, d := range r.already {
 		fmt.Fprintf(w, "already %s: %s\n", schema, d)
 	}
 	for _, c := range r.toAdd {
-		fmt.Fprintf(w, "to add: %s (%s %s, publisher %s, registry %s)\n", c.to, carries, c.from, c.publisher, c.registry)
+		fmt.Fprintf(w, "to add: %s (%s %s, publisher %s, registry %s)\n", c.to, carries, c.from, c.publisher, c.registryNote())
 	}
 	for _, d := range r.notFound {
 		fmt.Fprintf(w, "not found: %s is in no registry index read, so no %s digest can be derived for it\n", d, schema)
@@ -322,7 +343,7 @@ func carryOver(egsPath, arsPath, esPath, backupsDir string, lapses []string, rol
 				continue
 			}
 			seen[[2]string{digest, result.other}] = true
-			c := carried{from: digest, to: result.other, publisher: result.publisher, registry: reg.label}
+			c := carried{from: digest, to: result.other, publisher: result.publisher, registry: reg.label, unauthenticated: reg.key.known}
 			if revokedSet[result.other] {
 				out.carried = append(out.carried, c)
 			} else {
@@ -503,7 +524,7 @@ func loadHostESConfig(path string) (verifier, esconfig.DependencyConfig, error) 
 	if err != nil {
 		return verifier{}, esconfig.DependencyConfig{}, err
 	}
-	key, err := provenanceKey(path, data)
+	key, err := provenanceKey(path, data, false)
 	if err != nil {
 		return verifier{}, esconfig.DependencyConfig{}, err
 	}
@@ -645,31 +666,49 @@ func loadARSStorage(path string) (string, string, error) {
 
 // loadProvenanceKey reads the AGS provenance key from the es.json at path, a
 // signing key backup's copy, read and checked as ES reads and checks it when
-// it starts. The backup's other parts are not read.
+// it starts, with one exception: it accepts a known key (provenanceKey). The
+// backup's other parts are not read.
 func loadProvenanceKey(path string) (verifier, error) {
 	data, err := readESConfig(path)
 	if err != nil {
 		return verifier{}, err
 	}
-	return provenanceKey(path, data)
+	return provenanceKey(path, data, true)
 }
 
 // provenanceKey is verification.provenance of an es.json, decoded and checked
 // as ES decodes and checks it, known keys refused included, and made into a
 // verifier from the key ES makes its own from (es/config, Ed25519Key).
-func provenanceKey(path string, data []byte) (verifier, error) {
+//
+// For a signing key backup's copy (backup) it accepts a known key, the only
+// difference from ES's checks, and marks the verifier known. Every host
+// trusted the AGS key the repository's example configurations published
+// until its first key rotation, which retires the records sealed under it
+// into the backup this copy belongs to. A record's artifact digest is still
+// derived and checked, so under such a key only its publisher is
+// unauthenticated, and changing that needs write access to the backup,
+// which is root's; refusing the backup would leave its revocations no way to
+// carry over but a lapse (red-team D of PR #122, RT122-1). A key of small
+// order, for which no private key is needed, stays refused, as does every
+// other key ES refuses.
+func provenanceKey(path string, data []byte, backup bool) (verifier, error) {
 	p, err := esconfig.DecodePart[esconfig.SignerVerifierConfig](data, provenancePart...)
 	if err != nil {
 		return verifier{}, fmt.Errorf("%s: %w", path, err)
 	}
+	known := false
 	if err := p.Validate(strings.Join(provenancePart, ".")); err != nil {
-		return verifier{}, fmt.Errorf("%s: %w", path, err)
+		var knownKey *knownkeys.KnownKeyError
+		if !backup || !errors.As(err, &knownKey) {
+			return verifier{}, fmt.Errorf("%s: %w", path, err)
+		}
+		known = true
 	}
 	keyID, publicKey, err := p.Ed25519Key()
 	if err != nil {
 		return verifier{}, fmt.Errorf("%s: %w", path, err)
 	}
-	return verifier{keyID: keyID, algorithm: "ed25519", publicKey: publicKey}, nil
+	return verifier{keyID: keyID, algorithm: "ed25519", publicKey: publicKey, known: known}, nil
 }
 
 func loadRegistries(indexPath string, currentKey verifier, backupsDir string) ([]registry, report, error) {
@@ -725,7 +764,11 @@ func loadRegistries(indexPath string, currentKey verifier, backupsDir string) ([
 			return nil, out, err
 		}
 		registries = append(registries, registry{label: name, records: index.Count(), index: index, key: key})
-		out.registries = append(out.registries, fmt.Sprintf("registry %s: %s, %d records, AGS key %s", name, backupIndex, index.Count(), key.keyID))
+		line := fmt.Sprintf("registry %s: %s, %d records, AGS key %s", name, backupIndex, index.Count(), key.keyID)
+		if key.known {
+			line += ", " + publisherNotAuthenticated + ": its es.json trusts a known key, so anyone could have sealed its records"
+		}
+		out.registries = append(out.registries, line)
 	}
 	return registries, out, nil
 }
