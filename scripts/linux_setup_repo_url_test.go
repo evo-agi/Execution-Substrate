@@ -35,6 +35,8 @@ func TestLinuxSetupClonesThePublicRepositoryOverHTTPSAndHandsOverAKeyOnlyForSSH(
 		"github.com:evo-agi/Execution-Substrate.git":              true,
 		"ssh://git@github.com/evo-agi/Execution-Substrate.git":    true,
 		"git+ssh://git@github.com/evo-agi/Execution-Substrate":    true,
+		"ssh+git://git@github.com/evo-agi/Execution-Substrate":    true,
+		"git@github.com:evo-agi/Execution-Substrate:main.git":     true,
 	} {
 		err := exec.Command("bash", "-c", function+`repo_url_is_ssh "$1"`, "_", url).Run()
 		if _, exited := err.(*exec.ExitError); err != nil && !exited {
@@ -63,5 +65,19 @@ func TestLinuxSetupClonesThePublicRepositoryOverHTTPSAndHandsOverAKeyOnlyForSSH(
 	}
 	if !strings.Contains(after, `git clone "$REPO_URL" "$CLONE_DIR"`) {
 		t.Error("the clone does not come after the key handoff")
+	}
+	// A failed clone points at SSH access only for an SSH URL.
+	if advice := `  if [[ "$REPO_URL_NEEDS_SSH_KEY" == true ]]; then
+    echo "Check GitHub SSH access for $REPO_URL and rerun this script." >&2
+  else
+    echo "Check that $REPO_URL can be reached and rerun this script." >&2
+  fi
+`; strings.Count(after, advice) != 1 {
+		t.Error("the clone failure advice does not depend on the SSH answer")
+	}
+	// The runbook that sends the user to this helper says the same.
+	runbook := mustRead(t, repoPath(".runbooks/execution/Governed Execution ES Local Runtime Identity Validation.md"))
+	if !strings.Contains(runbook, "clones the repository once (over HTTPS by default; it pauses for GitHub SSH-key setup only when `REPO_URL` is an SSH URL)") {
+		t.Error("the local runtime identity runbook does not say the helper clones over HTTPS and asks for a key only for an SSH URL")
 	}
 }

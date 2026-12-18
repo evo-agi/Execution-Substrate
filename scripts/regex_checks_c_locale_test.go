@@ -92,25 +92,48 @@ func TestBashRegexLocaleScanJudgesItsShapes(t *testing.T) {
 		{"a second match after the subshell closes", `(LC_ALL=C; [[ $a =~ ^[0-9]+$ ]]) && [[ $b =~ ^[0-9]+$ ]]`, 2, []string{bashRegexOutsideCLocale}},
 		{"another locale in the subshell", `(LC_ALL=C.UTF-8; [[ $v =~ ^[0-9]+$ ]])`, 1, []string{bashRegexOutsideCLocale}},
 		{"LC_ALL=C only as a command prefix", `LC_ALL=C [[ $v =~ ^[0-9]+$ ]]`, 1, []string{bashRegexOutsideCLocale}},
+		// A plain assignment would change the locale for the rest of the
+		// script, so the scan wants the subshell.
+		{"LC_ALL=C set without a subshell", `LC_ALL=C; [[ $v =~ ^[0-9]+$ ]]`, 1, []string{bashRegexOutsideCLocale}},
+		{"a comment after a bare match", `[[ $v =~ ^[0-9]+$ ]] # checked`, 1, []string{bashRegexOutsideCLocale}},
 		{"a function with local LC_ALL=C first", "f() {\n  local LC_ALL=C\n  [[ $v =~ ^([0-9]+)$ ]] && echo \"${BASH_REMATCH[1]}\"\n}", 1, nil},
-		{"local LC_ALL=C among other locals", "f() {\n  local a LC_ALL=C b\n  [[ $v =~ ^[0-9]+$ ]]\n}", 1, nil},
+		{"local LC_ALL=C among other locals", "f() {\n  local a=1 LC_ALL=C b\n  [[ $v =~ ^[0-9]+$ ]]\n}", 1, nil},
+		{"local LC_ALL=C.UTF-8", "f() {\n  local LC_ALL=C.UTF-8\n  [[ $v =~ ^[0-9]+$ ]]\n}", 1, []string{bashRegexOutsideCLocale}},
+		{"a function declared with the function keyword", "function f {\n  local LC_ALL=C\n  [[ $v =~ ^[0-9]+$ ]]\n}", 1, nil},
+		{"a function whose name holds -, . and :", "a-b.c:d() {\n  local LC_ALL=C\n  [[ $v =~ ^[0-9]+$ ]]\n}", 1, nil},
+		{"an inner function does not end the local's reach", "f() {\n  local LC_ALL=C\n  inner() {\n    :\n  }\n  [[ $v =~ ^[0-9]+$ ]]\n}", 1, nil},
+		{"a top-level match after a function with local LC_ALL=C", "f() {\n  local LC_ALL=C\n}\n[[ $v =~ ^[0-9]+$ ]]", 1, []string{bashRegexOutsideCLocale}},
+		{"a top-level match after a function closed with a redirection", "f() {\n  local LC_ALL=C\n} >/dev/null 2>&1\n[[ $v =~ ^[0-9]+$ ]]", 1, []string{bashRegexOutsideCLocale}},
 		{"local LC_ALL=C after the match", "f() {\n  [[ $v =~ ^[0-9]+$ ]]\n  local LC_ALL=C\n}", 1, []string{bashRegexOutsideCLocale}},
 		{"local LC_ALL=C in an earlier function", "f() {\n  local LC_ALL=C\n}\ng() {\n  [[ $v =~ ^[0-9]+$ ]]\n}", 1, []string{bashRegexOutsideCLocale}},
 		{"local LC_ALL=C in a comment", "f() {\n  # local LC_ALL=C\n  [[ $v =~ ^[0-9]+$ ]]\n}", 1, []string{bashRegexOutsideCLocale}},
 		{"a match in a heredoc under the function's local", "f() {\n  local LC_ALL=C\n  ssh host bash <<'EOF'\n[[ $v =~ ^[0-9]+$ ]]\nEOF\n}", 1, []string{bashRegexOutsideCLocale}},
 		{"a match in a heredoc in a C-locale subshell", "f() {\n  ssh host bash <<'EOF'\n(LC_ALL=C; [[ $v =~ ^[0-9]+$ ]])\nEOF\n}", 1, nil},
 		{"a match in a heredoc after export LC_ALL=C", "cat <<EOF\nexport LC_ALL=C\n[[ $v =~ ^[0-9]+$ ]]\nEOF", 1, nil},
+		{"a match in a heredoc after LC_ALL=C", "cat <<EOF\nLC_ALL=C\n[[ $v =~ ^[0-9]+$ ]]\nEOF", 1, nil},
+		{"a match in a heredoc after an indented export LC_ALL=C", "cat <<EOF\n  export LC_ALL=C\n  [[ $v =~ ^[0-9]+$ ]]\nEOF", 1, nil},
+		{"a match in a heredoc after export LC_ALL=C.UTF-8", "cat <<EOF\nexport LC_ALL=C.UTF-8\n[[ $v =~ ^[0-9]+$ ]]\nEOF", 1, []string{bashRegexOutsideCLocale}},
+		{"a heredoc's export LC_ALL=C ends with it", "cat <<A\nexport LC_ALL=C\nA\ncat <<B\n[[ $v =~ ^[0-9]+$ ]]\nB", 1, []string{bashRegexOutsideCLocale}},
+		{"a tab-indented tag does not end a plain heredoc", "f() {\n  local LC_ALL=C\n  cat <<EOF\n\tEOF\n[[ $v =~ ^[0-9]+$ ]]\nEOF\n}", 1, []string{bashRegexOutsideCLocale}},
+		{"a here-string is not a heredoc", "f() {\n  local LC_ALL=C\n  grep -q x <<<word\n  [[ $v =~ ^[0-9]+$ ]]\n}", 1, nil},
 		{"a match after a tab-stripped heredoc ends", "f() {\n  local LC_ALL=C\n  cat <<-EOF\n\tx\n\tEOF\n  [[ $v =~ ^[0-9]+$ ]]\n}", 1, nil},
 		{"a comment that shows a match", `# [[ $v =~ ^[0-9]+$ ]] || (( v > 9 ))`, 0, nil},
 		{"OR joined to (( ))", `(LC_ALL=C; [[ ! $v =~ ^[0-9]+$ ]]) || (( v > 9 ))`, 1, []string{bashRegexOrArithmetic}},
 		{"OR joined to (( )) on the next line", "(LC_ALL=C; [[ ! $v =~ ^[0-9]+$ ]]) \\\n  || (( v > 9 ))", 1, []string{bashRegexOrArithmetic}},
 		{"OR joined to -gt inside the brackets", `(LC_ALL=C; [[ ! $v =~ ^[0-9]+$ || $v -gt 9 ]])`, 1, []string{bashRegexOrArithmetic}},
 		{"OR joined to -le in another test", `(LC_ALL=C; [[ ! $v =~ ^[0-9]+$ ]]) || [[ $v -le 9 ]]`, 1, []string{bashRegexOrArithmetic}},
+		{"OR joined to -eq", `(LC_ALL=C; [[ ! $v =~ ^[0-9]+$ ]]) || [[ $v -eq 9 ]]`, 1, []string{bashRegexOrArithmetic}},
+		{"OR joined to -ne", `(LC_ALL=C; [[ ! $v =~ ^[0-9]+$ ]]) || [[ $v -ne 9 ]]`, 1, []string{bashRegexOrArithmetic}},
+		{"OR joined to -lt", `(LC_ALL=C; [[ ! $v =~ ^[0-9]+$ ]]) || [[ $v -lt 9 ]]`, 1, []string{bashRegexOrArithmetic}},
+		{"OR joined to -ge", `(LC_ALL=C; [[ ! $v =~ ^[0-9]+$ ]]) || [[ $v -ge 9 ]]`, 1, []string{bashRegexOrArithmetic}},
 		{"a bare match OR joined to (( ))", `[[ ! $v =~ ^[0-9]+$ ]] || (( v > 9 ))`, 1, []string{bashRegexOutsideCLocale, bashRegexOrArithmetic}},
 		{"arithmetic that takes the value", `if ! { (LC_ALL=C; [[ $v =~ ^[0-9]{1,3}$ ]]) && (( 10#$v <= 9 )); }; then exit 1; fi`, 1, nil},
 		{"a match AND an arithmetic test", `(LC_ALL=C; [[ $v =~ ^[0-9]+$ && $v -gt 0 ]])`, 1, nil},
 		{"OR joined to a string test", `(LC_ALL=C; [[ ! $p =~ ^/[a-z]+$ || $p == */.. ]])`, 1, nil},
 		{"OR joined to a refusal", `(LC_ALL=C; [[ $v =~ ^[0-9]+$ ]]) || die "bad"`, 1, nil},
+		{"arithmetic in the next command", `(LC_ALL=C; [[ $v =~ ^[0-9]+$ ]]) || die "bad"; (( n += 1 ))`, 1, nil},
+		{"arithmetic after && in the same list", `(LC_ALL=C; [[ $v =~ ^[0-9]+$ ]]) || die "bad" && (( n += 1 ))`, 1, nil},
+		{"an OR-joined arithmetic test before the match", `[[ -n $a ]] || (( n = 1 )); (LC_ALL=C; [[ $v =~ ^[0-9]+$ ]])`, 1, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sites, problems := bashRegexLocaleProblems(tc.source)
@@ -148,9 +171,9 @@ var (
 // comments and what is wrong with them. A =~ is in the C locale when, on its
 // own line, it follows a "(LC_ALL=C; [[" that no "]])" has closed yet; or,
 // outside a heredoc, when an earlier line of the same function (opened at
-// the start of a line, closed by a "}" there) is a local that sets
-// LC_ALL=C; or, inside a heredoc, when an earlier line of the same heredoc
-// is "LC_ALL=C" or "export LC_ALL=C". A heredoc's body is a script of its
+// the start of a line, closed by a line that starts with "}") is a local
+// that sets LC_ALL=C; or, inside a heredoc, when an earlier line of the same
+// heredoc is "LC_ALL=C" or "export LC_ALL=C". A heredoc's body is a script of its
 // own, often run on another host, so the function's local does not reach
 // it.
 func bashRegexLocaleProblems(source string) (int, []bashRegexLocaleProblem) {
@@ -183,7 +206,7 @@ func bashRegexLocaleProblems(source string) (int, []bashRegexLocaleProblem) {
 			switch {
 			case bashFunctionStart.MatchString(line):
 				inFunction, functionCLocale = true, false
-			case line == "}":
+			case strings.HasPrefix(line, "}"):
 				inFunction, functionCLocale = false, false
 			case inFunction && bashLocalCLocale.MatchString(line):
 				functionCLocale = true
@@ -205,7 +228,7 @@ func bashRegexLocaleProblems(source string) (int, []bashRegexLocaleProblem) {
 		for j := i; strings.HasSuffix(lines[j], "\\") && j+1 < len(lines); j++ {
 			logical = strings.TrimSuffix(logical, "\\") + lines[j+1]
 		}
-		scopeCLocale := functionCLocale && inFunction
+		scopeCLocale := functionCLocale
 		if inHeredoc {
 			scopeCLocale = heredocCLocale
 		}
@@ -308,7 +331,7 @@ REMOTE_ALPHA_HOST_FIREWALL_ROLLBACK_SECONDS=$1
 remote_alpha_host_firewall_validate_numbers || exit 3
 printf 'took %s' "${REMOTE_ALPHA_HOST_FIREWALL_ROLLBACK_SECONDS}"`),
 			accepted: map[string]string{"60": "60", "0060": "60", "0180": "180", "180": "180", "1800": "1800"},
-			refused:  []string{"0009", "059", "08", "0059", "59", "1801", "18000", "", "١٢٠", "١٢٠٠", "٦٠", "６０"},
+			refused:  []string{"0009", "059", "08", "0059", "59", "1801", "18000", "00060", "", "١٢٠", "١٢٠٠", "٦٠", "６０"},
 		},
 		{
 			name: "ES binary deployment health wait",
@@ -318,7 +341,7 @@ remote_alpha_deploy_es_binaries_health_wait_seconds=$1
 remote_alpha_deploy_es_binaries_require_health_wait || exit 3
 printf 'took %s' "$1"`),
 			accepted: map[string]string{"0": "0", "00": "00", "059": "059", "60": "60"},
-			refused:  []string{"61", "061", "0061", "", "١٢", "٣", "０", "²"},
+			refused:  []string{"61", "061", "0061", "0060", "", "١٢", "٣", "０", "²"},
 		},
 		{
 			name: "supported-local Nomad port",

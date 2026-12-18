@@ -75,6 +75,33 @@ func TestRemoteAlphaToolsHelpExitsZeroForANormalUser(t *testing.T) {
 			}
 		})
 	}
+	// Each parser starts its help flag at false, so a flag of that name in
+	// the caller's environment does not turn a real run into a help request.
+	for _, parser := range []struct{ file, function, flag string }{
+		{"remote_alpha_harden_ags_service.sh", "remote_alpha_ags_hardening_parse_args", "REMOTE_ALPHA_AGS_HARDENING_SHOW_HELP"},
+		{"remote_alpha_harden_ars_service.sh", "remote_alpha_ars_hardening_parse_args", "REMOTE_ALPHA_ARS_HARDENING_SHOW_HELP"},
+		{"remote_alpha_harden_egs_service.sh", "remote_alpha_egs_hardening_parse_args", "REMOTE_ALPHA_EGS_HARDENING_SHOW_HELP"},
+		{"remote_alpha_prepare_es_config_tls.sh", "remote_alpha_es_config_tls_prep_parse_args", "REMOTE_ALPHA_ES_CONFIG_TLS_PREP_SHOW_HELP"},
+		{"remote_alpha_migrate_vault_service_user.sh", "remote_alpha_migrate_vault_service_user_parse_args", "REMOTE_ALPHA_MIGRATE_VAULT_SERVICE_USER_SHOW_HELP"},
+		{"remote_alpha_runtime_security_boundary_check.sh", "remote_alpha_runtime_security_boundary_parse_args", "REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SHOW_HELP"},
+		{"remote_alpha_normal_shell_runtime_image_check.sh", "remote_alpha_runtime_image_parse_args", "REMOTE_ALPHA_RUNTIME_IMAGE_SHOW_HELP"},
+		{"remote_alpha_vault_workload_auth_check.sh", "remote_alpha_vault_workload_auth_parse_args", "REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_SHOW_HELP"},
+	} {
+		t.Run(parser.function+" clears an inherited help flag", func(t *testing.T) {
+			t.Parallel()
+			script := `set -euo pipefail
+source "$1"
+"$2"
+printf '%s' "${!3}"`
+			cmd := exec.Command("bash", "-c", script, "_", repoPath("scripts/internal/"+parser.file), parser.function, parser.flag)
+			cmd.Dir = t.TempDir()
+			cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + cmd.Dir, "LC_ALL=C", "REPO_ROOT=" + executionSubstrateRepoRoot, parser.flag + "=true"}
+			out, err := cmd.CombinedOutput()
+			if err != nil || string(out) != "false" {
+				t.Errorf("after parsing no arguments with %s=true in the environment: %v, %q; want the flag false", parser.flag, err, out)
+			}
+		})
+	}
 	// The ES binary deployment's host route, which its stage step runs on
 	// the host: its own help check after the arguments is now reached.
 	t.Run("ES binary deployment host route", func(t *testing.T) {

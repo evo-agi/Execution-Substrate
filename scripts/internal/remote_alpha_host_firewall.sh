@@ -147,7 +147,7 @@ remote_alpha_host_firewall_load_settings_file() {
   : "${REMOTE_ALPHA_HOST_FIREWALL_SETTINGS_FILE:=${REMOTE_ALPHA_HOST_FIREWALL_STATE_DIR:-/etc/execution-substrate/host-firewall}/settings.env}"
   export REMOTE_ALPHA_HOST_FIREWALL_SETTINGS_FILE
   path="${REMOTE_ALPHA_HOST_FIREWALL_SETTINGS_FILE}"
-  if (LC_ALL=C; [[ ! "${path}" =~ ^/[A-Za-z0-9_./-]+$ || "${path}" == *"/../"* || "${path}" == */.. ]]); then
+  if [[ ! "${path}" =~ ^/[A-Za-z0-9_./-]+$ || "${path}" == *"/../"* || "${path}" == */.. ]]; then
     remote_alpha_host_firewall_die "${path} is not a plain absolute path"
     return 1
   fi

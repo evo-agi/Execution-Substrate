@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -19,6 +20,23 @@ import (
 // test holds it to that, real go builds, so that a go that starts to record
 // them, or a check that starts to see them, shows up here.
 func TestBuildSettingsCheckSeesOnlyWhatTheBuildInfoRecords(t *testing.T) {
+	// Each copy of the block says what the check does not see, and names
+	// this test.
+	for _, carrier := range sharedBuildBlockCarriers {
+		text := mustRead(t, repoPath(carrier))
+		end := strings.Index(text, "\nPAYLOAD_BUILD_SETTINGS = ")
+		if end < 0 {
+			t.Fatalf("%s: no PAYLOAD_BUILD_SETTINGS", carrier)
+		}
+		var comment []string
+		lines := strings.Split(text[:end], "\n")
+		for i := len(lines) - 1; i >= 0 && strings.HasPrefix(lines[i], "#"); i-- {
+			comment = append([]string{strings.TrimSpace(strings.TrimPrefix(lines[i], "#"))}, comment...)
+		}
+		assertContainsAll(t, carrier+" PAYLOAD_BUILD_SETTINGS comment", strings.Join(comment, " "),
+			"Only what the build info records is seen: under -trimpath go leaves -ldflags out of it, and it never records -overlay or -toolexec, so a binary made elsewhere with any of those passes (TestBuildSettingsCheckSeesOnlyWhatTheBuildInfoRecords shows it).",
+			"The builds keep them out of their own binaries by running go with a fixed command line and environment.")
+	}
 	work := t.TempDir()
 	module := filepath.Join(work, "module")
 	write := func(path, text string, mode os.FileMode) {
