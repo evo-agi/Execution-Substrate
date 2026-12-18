@@ -10,7 +10,9 @@ package reliablesubmit
 // dropped. The admission clause exempts kinds 8, 9 and 10, which send
 // nothing. Expiry queues the claim's original custody object in
 // reliable_submit_custody_disposal in the same transaction; nothing else
-// inserts into that queue.
+// inserts into that queue, and no statement updates or deletes a queue row:
+// nothing deletes custody objects yet, and the change that adds that deleter
+// replaces the no-delete trigger.
 const sqliteMigration7SQL = `
 CREATE TEMP TABLE replay_m7_key_before AS SELECT rowid, key_id, purpose, material_fingerprint, state FROM reliable_submit_key_registry;
 CREATE TEMP TABLE replay_m7_grant_before AS SELECT rowid, envelope_key_id, granted_count FROM reliable_submit_seal_use;
@@ -318,6 +320,9 @@ END;
 CREATE TRIGGER reliable_submit_custody_disposal_no_update
 BEFORE UPDATE ON reliable_submit_custody_disposal
 BEGIN SELECT RAISE(ABORT, 'custody disposal is immutable'); END;
+CREATE TRIGGER reliable_submit_custody_disposal_no_delete
+BEFORE DELETE ON reliable_submit_custody_disposal
+BEGIN SELECT RAISE(ABORT, 'custody disposal deletion is forbidden'); END;
 CREATE TRIGGER reliable_submit_claims_no_delete
 BEFORE DELETE ON reliable_submit_claims
 BEGIN SELECT RAISE(ABORT, 'reliable submit claim deletion is forbidden'); END;

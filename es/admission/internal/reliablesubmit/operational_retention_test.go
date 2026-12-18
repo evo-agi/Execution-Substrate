@@ -3,6 +3,8 @@ package reliablesubmit
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
 	"errors"
@@ -338,6 +340,95 @@ func TestOperationalRefusalRecordCommitFault(t *testing.T) {
 	}
 }
 
+// documentedExpiryDigest computes, from the stored columns of an expired
+// row, the input digest of its operation 10 descriptor as the handoff
+// document gives it (§5, Preimages, X): SHA-256 over the durable-operation
+// input label, a zero byte, u16 kind 10, u64 predecessor revision, then the
+// parts as u16 tag, u32 length and bytes: tag 8 the u16 retention state 3,
+// tag 9 the reason "retention", tag 11 X, the HMAC-SHA-256 under the binding
+// key over ESOHEXP1 and the row's columns in the documented order.
+func documentedExpiryDigest(t *testing.T, binding [32]byte, row map[string]any) []byte {
+	t.Helper()
+	raw := func(column string) []byte {
+		switch v := row[column].(type) {
+		case nil:
+			return nil
+		case []byte:
+			return v
+		case string:
+			return []byte(v)
+		default:
+			t.Fatalf("column %s holds %T", column, v)
+			return nil
+		}
+	}
+	integer := func(column string) int64 {
+		v, ok := row[column].(int64)
+		if !ok {
+			t.Fatalf("column %s holds %T", column, row[column])
+		}
+		return v
+	}
+	u16 := func(b []byte, column string) []byte { return binary.BigEndian.AppendUint16(b, uint16(integer(column))) }
+	u64 := func(b []byte, v int64) []byte { return binary.BigEndian.AppendUint64(b, uint64(v)) }
+	frame := func(b, v []byte) []byte { return append(binary.BigEndian.AppendUint32(b, uint32(len(v))), v...) }
+	at := func(b []byte, column string) []byte {
+		if row[column] == nil {
+			return append(b, 0)
+		}
+		return u64(append(b, 1), integer(column))
+	}
+	b := u64(nil, integer("claim_rowid"))
+	b = append(b, raw("caller_ref")...)
+	b = append(b, raw("submit_key_ref")...)
+	b = frame(b, raw("plan_binding"))
+	b = u16(b, "witness_resolved_mask")
+	b = u16(b, "witness_inapplicable_mask")
+	b = u64(b, integer("created_at_unix_ns"))
+	b = at(b, "assigned_at_unix_ns")
+	b = u64(b, integer("revision")-1)
+	b = u64(b, integer("updated_at_unix_ns"))
+	b = u16(b, "phase_tag")
+	b = frame(b, raw("run_ref"))
+	b = frame(b, raw("receipt_ref"))
+	for _, fact := range []string{"effect_intent", "staging", "dispatch"} {
+		b = frame(b, raw(fact+"_ref"))
+		b = at(b, fact+"_at_unix_ns")
+	}
+	b = u16(b, "provider_observation_kind")
+	b = frame(b, raw("provider_observation_ref"))
+	b = at(b, "provider_observation_at_unix_ns")
+	b = u16(b, "reconciliation_kind")
+	b = frame(b, raw("reconciliation_ref"))
+	b = at(b, "reconciliation_at_unix_ns")
+	b = frame(b, raw("envelope_ref"))
+	b = u64(b, integer("envelope_size"))
+	b = append(b, raw("envelope_sha256")...)
+	b = frame(b, raw("binding_key_id"))
+	b = append(b, raw("binding_key_fingerprint")...)
+	b = frame(b, raw("envelope_key_id"))
+	b = append(b, raw("envelope_key_fingerprint")...)
+	b = append(b, raw("intent_commitment")...)
+	b = append(b, raw("context_commitment")...)
+	mac := hmac.New(sha256.New, binding[:])
+	mac.Write([]byte("ESOHEXP1"))
+	mac.Write(b)
+	x := mac.Sum(nil)
+
+	d := append([]byte("es/reliable-submit/durable-operation-input/v1"), 0)
+	d = binary.BigEndian.AppendUint16(d, 10)
+	d = u64(d, integer("revision")-1)
+	for _, part := range []struct {
+		tag   uint16
+		value []byte
+	}{{8, []byte{0, 3}}, {9, []byte("retention")}, {11, x}} {
+		d = binary.BigEndian.AppendUint16(d, part.tag)
+		d = frame(d, part.value)
+	}
+	sum := sha256.Sum256(d)
+	return sum[:]
+}
+
 // Expiry from every revision keeps every column but the five it writes,
 // queues the custody object and answers the class the row records.
 func TestOperationalExpiryAtEveryRevision(t *testing.T) {
@@ -383,16 +474,11 @@ func TestOperationalExpiryAtEveryRevision(t *testing.T) {
 				t.Fatalf("expired row: %v", after)
 			}
 			// The stored descriptor is operation 10 after the predecessor
-			// revision, binding retention state 3 and the reason "retention".
-			mutation, err := newDurableMutationRef(after["last_mutation_ref"].([]byte))
-			if err != nil {
-				t.Fatal(err)
-			}
-			descriptor, err := deriveDurableOperationDescriptor(mutation, durableOperationTombstoneOrExpire, claimRevision(before["revision"].(int64)),
-				operationPartUint16(durableOperationPartRetentionState, 3), operationPartString(durableOperationPartRetentionReason, "retention"))
-			if binding, ok := operationInputBindingSQL(descriptor).([]byte); err != nil || !ok ||
-				!bytes.Equal(binding, after["latest_operation_input_digest"].([]byte)) {
-				t.Fatalf("the stored operation 10 descriptor is not the documented one: %v", err)
+			// revision, binding retention state 3, the reason "retention" and
+			// X, each computed from the stored columns as the handoff document
+			// gives them.
+			if want := documentedExpiryDigest(t, f.keys.binding, after); !bytes.Equal(want, after["latest_operation_input_digest"].([]byte)) {
+				t.Fatal("the stored operation 10 descriptor is not the documented one")
 			}
 			var object string
 			var queued int64
@@ -606,11 +692,13 @@ func TestOperationalExpiryRegistryReadFailureRefusesTheCall(t *testing.T) {
 	}
 }
 
-// Keys the registry refuses are unusable, not a read failure: the claims
-// holding evidence are counted, the claim without evidence expires, and the
-// read registers nothing. That covers keys the registry has never seen, and
-// a registered key id given with other material (another fingerprint).
-func TestOperationalExpiryCountsEvidenceUnderKeysTheRegistryRefuses(t *testing.T) {
+// Keys the registry refuses are unusable, not a read failure: every claim is
+// counted, the claim without evidence too, since expiry binds its HMAC X
+// under the row's binding key, nothing expires, and the read registers
+// nothing. Under its own keys each claim then expires. That covers keys the
+// registry has never seen, and a registered key id given with other material
+// (another fingerprint).
+func TestOperationalExpiryCountsClaimsUnderKeysTheRegistryRefuses(t *testing.T) {
 	ctx := context.Background()
 	for _, mode := range []string{"Unregistered", "OtherBindingMaterial", "OtherEnvelopeMaterial"} {
 		t.Run(mode, func(t *testing.T) {
@@ -636,9 +724,13 @@ func TestOperationalExpiryCountsEvidenceUnderKeysTheRegistryRefuses(t *testing.T
 			}
 			registered := f.count("SELECT count(*) FROM reliable_submit_key_registry")
 			count, skips, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, keys, f.expiryCheck())
-			if count != 1 || check.Disposition() != OperationalApplied || len(skips.Claims()) != 0 || skips.Unverifiable() != 2 ||
-				f.row(bases[2])["retention_state"] != int64(3) || f.count("SELECT count(*) FROM reliable_submit_key_registry") != registered {
+			if count != 0 || check.Disposition() != OperationalNoChange || len(skips.Claims()) != 0 || skips.Unverifiable() != 3 ||
+				f.row(bases[2])["retention_state"] != int64(1) || f.count("SELECT count(*) FROM reliable_submit_key_registry") != registered {
 				t.Fatalf("%s: count=%d disposition=%d reason=%d skips=%+v", mode, count, check.Disposition(), check.Reason(), skips)
+			}
+			if count, skips, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck()); count != 3 ||
+				check.Disposition() != OperationalApplied || skips.Total() != 0 {
+				t.Fatalf("%s, then under the claims' keys: count=%d disposition=%d skips=%+v", mode, count, check.Disposition(), skips)
 			}
 		})
 	}
@@ -674,6 +766,56 @@ func TestOperationalExpiryFencesTheMarkerCut(t *testing.T) {
 		}
 	}) != OperationalCurrent {
 		t.Fatal("borrow")
+	}
+}
+
+// A write that finds its row expired answers the class that row records only
+// when the row's X verifies (red-team C, RT112-1). An expiry written by a
+// database writer without the binding key, with any digest, passes the
+// store's own check, which holds no key, and the marker cut under the borrow
+// finds the row stale; its projection is then refused, not answered as
+// "expired, rejected". ES's own expiry, the control, projects its class.
+func TestOperationalForgedExpiryUnderABorrowProjectsNothing(t *testing.T) {
+	ctx := context.Background()
+	for _, forged := range []bool{false, true} {
+		t.Run(map[bool]string{false: "ESsOwnExpiry", true: "ForgedExpiry"}[forged], func(t *testing.T) {
+			f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+			if f.establish(f.base) != OperationalApplied {
+				t.Fatal("establish")
+			}
+			if f.borrow(f.c, f.base, func(a *OperationalAccess, p OperationalProjection) {
+				staged := operationalDriveTo(t, a, p, 4, f.token)
+				if forged {
+					if _, err := f.c.base.store.db.ExecContext(ctx, `UPDATE reliable_submit_claims SET revision=revision+1,
+updated_at_unix_ns=updated_at_unix_ns+1, retention_state=3, unavailable_at_unix_ns=updated_at_unix_ns+1, unavailable_reason='retention',
+last_mutation_ref=randomblob(32), latest_operation_kind=10, latest_operation_input_digest=randomblob(32) WHERE codec_version=5`); err != nil {
+						t.Fatalf("forged expiry: %v", err)
+					}
+				} else if count, _, check := f.c.ExpireOperational(ctx, time.Now().Add(time.Hour), 8, f.keys, f.expiryCheck()); count != 1 ||
+					check.Disposition() != OperationalApplied {
+					t.Fatalf("expiry under a borrow: count=%d disposition=%d", count, check.Disposition())
+				}
+				if r, err := f.c.base.store.loadClaim(ctx, loadClaimQuery{claim: f.base.claim}); err != nil ||
+					r.retention.state != durableRetentionTombstoned || operationalExpiryAuthentic(f.keys, r) == forged {
+					t.Fatalf("control: the expired row passes the keyless check and X verifies %t: %v", !forged, err)
+				}
+				mark := operationalCuts[len(operationalCuts)-1]
+				unused := 0
+				status, next := mark.attempt(t, a, staged, testOperationalQualificationWith(a, f.token), &unused)
+				if status != OperationalStale {
+					t.Fatalf("a marker after expiry: disposition=%d", status)
+				}
+				want := OperationalExpiredNotAccepted
+				if forged {
+					want = OperationalNotExpired
+				}
+				if next.ExpiredClass() != want || (next.Revision() == 0) != forged {
+					t.Fatalf("stale projection of the expired row: class=%d revision=%d", next.ExpiredClass(), next.Revision())
+				}
+			}) != OperationalCurrent {
+				t.Fatal("borrow")
+			}
+		})
 	}
 }
 
@@ -983,10 +1125,10 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 		}
 	})
 	t.Run("KeysItCannotUse", func(t *testing.T) {
-		// Claims holding evidence under keys the call cannot use (a revoked
-		// binding or envelope key, or another key pair) are counted and never
-		// expired; the marked claim, which holds no evidence, still expires.
-		// Retired keys are still usable.
+		// Claims under keys the call cannot use (a revoked binding or
+		// envelope key, or another key pair) are counted and never expired,
+		// the marked claim, which holds no evidence, too: expiry binds its
+		// HMAC X under the row's binding key. Retired keys are still usable.
 		for _, mode := range []string{"RevokedBindingKey", "RevokedEnvelopeKey", "OtherKeyPair", "RetiredKeys"} {
 			t.Run(mode, func(t *testing.T) {
 				f, bases := setup(t)
@@ -1026,20 +1168,13 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 					}
 					return
 				}
-				if count != 1 || check.Disposition() != OperationalApplied || len(skips.Claims()) != 0 || skips.Unverifiable() != 2 ||
-					skips.Total() != 2 || f.row(bases[2])["retention_state"] != int64(3) {
+				if count != 0 || check.Disposition() != OperationalNoChange || len(skips.Claims()) != 0 || skips.Unverifiable() != 3 ||
+					skips.Total() != 3 {
 					t.Fatalf("count=%d disposition=%d skipped=%d unverifiable=%d", count, check.Disposition(), len(skips.Claims()), skips.Unverifiable())
 				}
-				for i := range bases[:2] {
-					if !reflect.DeepEqual(f.row(bases[i]), before[i]) {
-						t.Fatalf("claim %d under keys expiry cannot use changed", i)
-					}
-				}
-				if n := f.count("SELECT count(*) FROM reliable_submit_custody_disposal"); n != 1 {
-					t.Fatalf("%d custody files queued", n)
-				}
+				unchanged(t, f, bases, before)
 				if count, skips, check := f.c.ExpireOperational(ctx, future, 8, keys, f.expiryCheck()); count != 0 ||
-					check.Disposition() != OperationalNoChange || skips.Unverifiable() != 2 {
+					check.Disposition() != OperationalNoChange || skips.Unverifiable() != 3 {
 					t.Fatalf("second call: count=%d disposition=%d unverifiable=%d", count, check.Disposition(), skips.Unverifiable())
 				}
 			})
@@ -1388,13 +1523,75 @@ func TestOperationalRetentionRecordValidation(t *testing.T) {
 		}
 	}
 	now := time.Now()
+	other := fixtureReplayKeys(t, 90)
 	for _, base := range []durableClaimRecord{marked, accepted, refused} {
-		expired, err := expiredOperationalRecord(load(base), now)
-		if err != nil || expired.validate() != nil {
+		if _, err := expiredOperationalRecord(load(base), now, other); err == nil {
+			t.Fatal("a record expired under keys other than its own")
+		}
+		expired, err := expiredOperationalRecord(load(base), now, f.keys)
+		if err != nil || expired.validate() != nil || !operationalExpiryAuthentic(f.keys, expired) {
 			t.Fatalf("expired record: %v", err)
 		}
-		if _, err := expiredOperationalRecord(expired, now); err == nil {
+		if operationalExpiryAuthentic(other, expired) {
+			t.Fatal("an expired record is authentic under other keys")
+		}
+		if _, err := expiredOperationalRecord(expired, now, f.keys); err == nil {
 			t.Fatal("an expired record expired again")
+		}
+		// The store's own check holds no key: a descriptor that binds other
+		// inputs passes it, and only the keyed check refuses it.
+		for name, mutate := range map[string]func(*durableClaimRecord){
+			"a descriptor without X": func(r *durableClaimRecord) {
+				d, err := deriveDurableOperationDescriptor(r.lastMutation, durableOperationTombstoneOrExpire, r.revision-1,
+					operationPartUint16(durableOperationPartRetentionState, 3), operationPartString(durableOperationPartRetentionReason, "retention"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.latestOperation = d
+			},
+			"a descriptor with another reason": func(r *durableClaimRecord) {
+				x, err := operationalExpiryAuthenticator(f.keys, *r)
+				d, derr := deriveDurableOperationDescriptor(r.lastMutation, durableOperationTombstoneOrExpire, r.revision-1,
+					operationPartUint16(durableOperationPartRetentionState, 3), operationPartString(durableOperationPartRetentionReason, "operator"),
+					operationPartBytes(durableOperationPartExpiryAuthenticator, x[:]))
+				if err != nil || derr != nil {
+					t.Fatal(err, derr)
+				}
+				r.latestOperation = d
+			},
+			"a descriptor after another revision": func(r *durableClaimRecord) {
+				x, err := operationalExpiryAuthenticator(f.keys, *r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				d, err := operationalExpiryDescriptor(r.lastMutation, r.revision, x)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.latestOperation = d
+			},
+			"X under the envelope key": func(r *durableClaimRecord) {
+				swapped := f.keys
+				swapped.binding = f.keys.envelope
+				x, err := operationalExpiryAuthenticator(swapped, *r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				d, err := operationalExpiryDescriptor(r.lastMutation, r.revision-1, x)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.latestOperation = d
+			},
+			"a column changed after expiry": func(r *durableClaimRecord) {
+				r.effects.dispatch = durableEffectRefTime{}
+			},
+		} {
+			r := expired.clone()
+			mutate(&r)
+			if operationalExpiryAuthentic(f.keys, r) {
+				t.Fatalf("an expired record with %s is authentic", name)
+			}
 		}
 		for name, mutate := range map[string]func(*durableClaimRecord){
 			"another reason":      func(r *durableClaimRecord) { r.retention.reason = "operator" },
@@ -1412,24 +1609,6 @@ func TestOperationalRetentionRecordValidation(t *testing.T) {
 			},
 			"an expiry time":  func(r *durableClaimRecord) { r.expiresAt = someClaimTime(r.updatedAt) },
 			"a changed phase": func(r *durableClaimRecord) { r.phase.tag = durablePhasePendingBeforeAssignment },
-			// The descriptor of operation 10 binds the retention state and
-			// reason after the predecessor revision.
-			"a descriptor with another reason": func(r *durableClaimRecord) {
-				d, err := deriveDurableOperationDescriptor(r.lastMutation, durableOperationTombstoneOrExpire, r.revision-1,
-					operationPartUint16(durableOperationPartRetentionState, 3), operationPartString(durableOperationPartRetentionReason, "operator"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				r.latestOperation = d
-			},
-			"a descriptor after another revision": func(r *durableClaimRecord) {
-				d, err := deriveDurableOperationDescriptor(r.lastMutation, durableOperationTombstoneOrExpire, r.revision,
-					operationPartUint16(durableOperationPartRetentionState, 3), operationPartString(durableOperationPartRetentionReason, "retention"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				r.latestOperation = d
-			},
 			"a descriptor of another mutation": func(r *durableClaimRecord) {
 				m, err := randomOperationalMutation()
 				if err != nil {
@@ -1494,6 +1673,7 @@ provider_observation_at_unix_ns=updated_at_unix_ns+1, latest_operation_kind=9`
 		{"a disposal for an active row", "INSERT INTO reliable_submit_custody_disposal SELECT envelope_ref, claim_rowid, updated_at_unix_ns FROM reliable_submit_claims WHERE claim_rowid=?", "custody disposal names no expired claim", marked},
 		{"a second disposal for an expired row", "INSERT INTO reliable_submit_custody_disposal SELECT 'objects/v1/' || hex(randomblob(32)), claim_rowid, updated_at_unix_ns FROM reliable_submit_claims WHERE claim_rowid=?", "custody disposal names no expired claim", expired},
 		{"a disposal change", "UPDATE reliable_submit_custody_disposal SET queued_at_unix_ns=queued_at_unix_ns+1 WHERE claim_rowid=?", "custody disposal is immutable", expired},
+		{"a disposal deletion", "DELETE FROM reliable_submit_custody_disposal WHERE claim_rowid=?", "custody disposal deletion is forbidden", expired},
 		{"a claim deletion", "DELETE FROM reliable_submit_claims WHERE claim_rowid=?", "reliable submit claim deletion is forbidden", expired},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1917,7 +2097,7 @@ func TestOperationalExpiryRetiredKeysAndAFailedFirstLookRefuse(t *testing.T) {
 }
 
 // A registered key given in the slot of the other purpose is a key the
-// registry refuses: the claims holding evidence are counted, not refused.
+// registry refuses: every claim is counted, not refused, and none expires.
 func TestOperationalExpiryKeyInTheWrongPurposeSlotIsCounted(t *testing.T) {
 	ctx := context.Background()
 	future := time.Now().Add(time.Hour)
@@ -1943,8 +2123,8 @@ func TestOperationalExpiryKeyInTheWrongPurposeSlotIsCounted(t *testing.T) {
 				t.Fatal(err)
 			}
 			count, skips, check := f.c.ExpireOperational(ctx, future, 8, keys, f.expiryCheck())
-			if count != 1 || check.Disposition() != OperationalApplied || len(skips.Claims()) != 0 || skips.Unverifiable() != 2 ||
-				f.row(bases[2])["retention_state"] != int64(3) {
+			if count != 0 || check.Disposition() != OperationalNoChange || len(skips.Claims()) != 0 || skips.Unverifiable() != 3 ||
+				f.row(bases[2])["retention_state"] != int64(1) {
 				t.Fatalf("%s: count=%d disposition=%d reason=%d claims=%d unverifiable=%d", slot, count, check.Disposition(), check.Reason(), len(skips.Claims()), skips.Unverifiable())
 			}
 		})
@@ -1980,7 +2160,7 @@ func TestOperationalExpiryPartialRegistryReadRefuses(t *testing.T) {
 
 // The binding key is usable, the envelope key revoked, and the first look
 // fails on its read. The second look reads the registry and refuses the keys,
-// so the evidence is counted (correct: the envelope key really is revoked).
+// so every claim is counted (correct: the envelope key really is revoked).
 func TestOperationalExpiryFailedFirstLookOverAReallyRevokedKeyCounts(t *testing.T) {
 	ctx := context.Background()
 	future := time.Now().Add(time.Hour)
@@ -1998,7 +2178,7 @@ func TestOperationalExpiryFailedFirstLookOverAReallyRevokedKeyCounts(t *testing.
 	}
 	count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
 	f.c.base.store.a1ReadBeginAttempt = nil
-	if count != 1 || check.Disposition() != OperationalApplied || skips.Unverifiable() != 2 || f.row(bases[2])["retention_state"] != int64(3) {
+	if count != 0 || check.Disposition() != OperationalNoChange || skips.Unverifiable() != 3 || f.row(bases[2])["retention_state"] != int64(1) {
 		t.Fatalf("count=%d disposition=%d reason=%d skips=%+v", count, check.Disposition(), check.Reason(), skips)
 	}
 }

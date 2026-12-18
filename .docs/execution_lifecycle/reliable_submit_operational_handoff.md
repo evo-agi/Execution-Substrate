@@ -145,7 +145,8 @@ rules do not change.
 For kind 1 use existing establish with immutable descriptor, kind 2 binds run,
 kind 3 binds intent ref, kind 4 stage ref, kind 5 marker ref, kind 8 binds
 receipt then positive observation ref, kind 9 binds the refusal observation
-ref and kind 10 binds the retention state and reason. The existing operation digest uses each
+ref and kind 10 binds the retention state, the reason and the expiry HMAC X
+(§5). The existing operation digest uses each
 existing kind-specific input plus predecessor revision under the durable service
 contract. Every write compares identity, scope, current revision and exact
 expected immutable and predecessor facts, before constructing the expected
@@ -225,9 +226,16 @@ constraint in place, and two codec-5 rules change:
   `unavailable_at_unix_ns` and the fixed reason `retention`. The row keeps
   every other column, so its caller, key, run, phase, marker and receipt stay
   readable, and no later write applies to it. Expiry measures a row's age from
-  its last write (`updated_at_unix_ns`). Its operation descriptor binds only the
-  retention state and the reason after the predecessor revision; a reader
-  recomputes it from the row and refuses a row whose descriptor differs.
+  its last write (`updated_at_unix_ns`). Its operation descriptor binds the
+  retention state, the reason and X after the predecessor revision. X is an
+  HMAC under the row's binding key over the row's identity, its predecessor
+  revision, its expiry time and every column whose value the store's own check
+  does not fix (§5, Preimages). The store's own check holds no key: it requires
+  only a complete descriptor of the row's own mutation. Every answer read from
+  an expired row first recomputes the descriptor with the binding key the
+  resend presents, and a row whose descriptor differs answers an integrity
+  failure. So a writer of the database file who holds no key cannot make a row
+  answer as expired, nor make an expired row answer from other columns.
 
 A row that holds a receipt or a refusal record answers `accepted` or
 `rejected` for the life of the installation once it expires, and its custody
@@ -239,15 +247,19 @@ path accepts, so the caller of every claim it holds. If that evidence does
 not verify, that row never
 expires: it stays active and keeps answering an integrity failure, while the
 other rows of the batch still expire, so such a row never holds expiry back. A
-row whose evidence was written under a binding or envelope key that the expiry
+row written under a binding or envelope key that the expiry
 was not given, or that is revoked, is counted without being checked and does
-not expire. If the expiry cannot read the key registry, it refuses and expires
+not expire, whether it holds such evidence or not: expiry computes X under the
+row's binding key. If the expiry cannot read the key registry, it refuses and expires
 nothing. Expiry reports every claim it skipped and how many it could not
 check, and ES logs one line for each skipped claim and one line with the count.
 A row that gains such evidence after it was checked is left for a later expiry.
 
 An expired claim answers from its row alone and never reads its custody
-object. A resend of the same body gets the class the row records: `accepted`
+object. It answers only once X verifies under the binding key the resend
+presents; otherwise it answers an integrity failure. A delivery whose receipt
+or refusal record finds its row expired by a concurrent expiry answers the
+class that row records, after the same check. A resend of the same body gets the class the row records: `accepted`
 for phase 6; `rejected` for phase 7 and for a row without a dispatch marker,
 whose registration was never sent; `unknown` for a marked row with neither a
 receipt nor a refusal record. Another body under the same key is a conflict,
@@ -263,7 +275,9 @@ object reference (the expired row's `envelope_ref`), the claim rowid and the
 time it was queued. Only the codec-5 expiry trigger inserts a row, in the
 transaction of the expiry. A row leaves the queue only after its file has been
 unlinked or found absent, and nothing deletes a custody file the queue does
-not name. It adds one partial index on active codec-5 rows by
+not name. Nothing deletes custody files yet: a trigger refuses every DELETE
+from the queue, as another refuses every UPDATE, and the change that adds the
+deleter replaces it. It adds one partial index on active codec-5 rows by
 `updated_at_unix_ns`, and changes no other table.
 
 ## 3. Original, key cuts and encodings
@@ -1454,7 +1468,11 @@ Use SHA-256 unless HMAC is named.
 | W durable positive observation ref | HMAC-SHA-256 binding key over `ESOHEVD1`, O, F(run), S, D, P, L, u64 initial index, raw 16-byte evaluation UUID |
 | R durable receipt ref | HMAC-SHA-256 binding key over `ESOHREC1`, O, F(run), S, D, P, L, W |
 | N durable refusal record ref | HMAC-SHA-256 binding key over `ESOHREF1`, O, F(run), S, D, P, L, SHA-256 B32 of the exact registration body sent, u16 HTTP status (401 or 403) |
+| X expiry authenticator | HMAC-SHA-256 binding key over `ESOHEXP1`, u64 physical positive rowid, caller B32, key ref B32, F(PB1), u16 resolved mask, u16 inapplicable mask, u64 creation ns, T(assignment), u64 predecessor revision, u64 expiry ns, u16 phase tag, F(run), F(receipt ref), F(I ref), T(intent), F(S ref), T(stage), F(D ref), T(marker), u16 provider observation kind, F(observation ref), T(observation), u16 reconciliation kind, F(reconciliation ref), T(reconciliation), F(canonical envelope ref), u64 envelope size, file digest B32, F(binding key ID), binding FP B32, F(envelope key ID), envelope FP B32, intent commitment B32, context commitment B32 |
 
+X reads the expired row's columns; an absent reference is F of no bytes, and
+T(t) is u8 0 for an absent time, else u8 1 and u64 ns. Operation 10's
+descriptor binds, after the retention state and the reason, X as part tag 11.
 L is the SHA-256 of its preimage. Stage identity encoding is type u8 (1
 directory, 2 regular), u64 device, u64 inode, u32 uid, u32 gid, u32 POSIX mode
 bits 07777, u64 link count. Compare against both held and visible descriptor

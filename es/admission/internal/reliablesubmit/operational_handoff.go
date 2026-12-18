@@ -167,10 +167,11 @@ func (r durableClaimRecord) validateExpiredOperationalProgress() error {
 		r.latestOperation.kind != durableOperationTombstoneOrExpire || r.revision < 2 || r.revision > 7 {
 		return errInvalidDurableRecord
 	}
-	// Operation 10 has no input but its retention state and reason, so its
-	// descriptor is recomputed from the row's own mutation and revision.
-	if want, err := operationalExpiryDescriptor(r.lastMutation, r.revision-1); err != nil ||
-		compareDurableLatestOperation(r.latestOperation, want) != durableOperationReplayExact {
+	// Operation 10's descriptor binds the expiry HMAC X under the binding
+	// key, which this check, holding no key, cannot recompute: it requires a
+	// complete descriptor of the row's own mutation, and every answer read
+	// from an expired row checks X first (operationalExpiryAuthentic).
+	if !r.latestOperation.complete() || !r.latestOperation.mutation.equal(r.lastMutation) {
 		return errInvalidDurableRecord
 	}
 	prior := r.clone()
@@ -707,10 +708,16 @@ func operationalAppendFrame(buf, value []byte) []byte {
 	return append(binary.BigEndian.AppendUint32(buf, uint32(len(value))), value...)
 }
 
-func projectOperational(record durableClaimRecord, header []byte) (OperationalProjection, error) {
+// projectOperational is the projection of record under keys. An expired row
+// projects only if its expiry HMAC verifies under keys: its class is read
+// from its columns alone.
+func projectOperational(record durableClaimRecord, header []byte, keys PrivateReplayKeys) (OperationalProjection, error) {
 	identity, err := operationalIdentity(record, header)
 	if err != nil {
 		return OperationalProjection{}, err
+	}
+	if operationalExpiredClass(record) != OperationalNotExpired && !operationalExpiryAuthentic(keys, record) {
+		return OperationalProjection{}, errClaimStoreCorrupt
 	}
 	out := OperationalProjection{revision: int64(record.revision), run: string(record.phase.run.ref.value),
 		receipt: record.phase.receipt.clone(), original: identity,
@@ -847,9 +854,10 @@ func (c *OperationalCustody) WithOperationalOriginal(ctx context.Context, claim 
 	}
 	if class := operationalExpiredClass(record); class != OperationalNotExpired {
 		// An expired row answers from the row alone: its custody object may
-		// already be deleted. The intent commitment it keeps still tells the
-		// same body from another one.
-		if read != OperationalRetainedRead || ctx.Err() != nil {
+		// already be deleted. Its expiry HMAC binds every column it answers
+		// from to the binding key, and the intent commitment it keeps still
+		// tells the same body from another one.
+		if read != OperationalRetainedRead || ctx.Err() != nil || !operationalExpiryAuthentic(keys, record) {
 			return operationalRefusal(operationalFailureReason(ctx, OperationalIntegrity))
 		}
 		if !operationalIntentMatches(keys, record, exactIntent) {
@@ -882,7 +890,7 @@ func (c *OperationalCustody) WithOperationalOriginal(ctx context.Context, claim 
 	if err != nil || !a.matchesOriginal(m) {
 		return operationalRefusal(operationalFailureReason(ctx, OperationalIntegrity))
 	}
-	p, err := projectOperational(record, header)
+	p, err := projectOperational(record, header, keys)
 	if err != nil || ctx.Err() != nil {
 		return operationalRefusal(operationalFailureReason(ctx, OperationalIntegrity))
 	}
@@ -1451,7 +1459,7 @@ func (a *OperationalAccess) canBind(p OperationalProjection, revision int64) boo
 		return false
 	}
 	defer a.busy.Store(false)
-	actual, err := projectOperational(a.record, a.header)
+	actual, err := projectOperational(a.record, a.header, a.keys)
 	return err == nil && p.revision == revision && operationalProjectionEqual(actual, p)
 }
 
@@ -1490,7 +1498,7 @@ func (a *OperationalAccess) BindVerifiedOperationalObservation(p OperationalProj
 		return nil, errClaimStoreUnavailable
 	}
 	defer a.busy.Store(false)
-	actual, err := projectOperational(a.record, a.header)
+	actual, err := projectOperational(a.record, a.header, a.keys)
 	if err != nil || !operationalProjectionEqual(actual, p) || project == [32]byte{} || realm == [32]byte{} || p.intent != operationalIntentRef(p, realm) {
 		return nil, errClaimStoreUnavailable
 	}
@@ -1522,7 +1530,7 @@ func (a *OperationalAccess) VerifyOperationalReceipt(p OperationalProjection, pr
 		return false
 	}
 	defer a.busy.Store(false)
-	actual, err := projectOperational(a.record, a.header)
+	actual, err := projectOperational(a.record, a.header, a.keys)
 	if err != nil || !operationalProjectionEqual(actual, p) {
 		return false
 	}
@@ -1558,7 +1566,7 @@ func (a *OperationalAccess) BindOperationalRefusal(p OperationalProjection, proj
 		return nil, errClaimStoreUnavailable
 	}
 	defer a.busy.Store(false)
-	actual, err := projectOperational(a.record, a.header)
+	actual, err := projectOperational(a.record, a.header, a.keys)
 	if err != nil || !operationalProjectionEqual(actual, p) || project == [32]byte{} || locator == [32]byte{} ||
 		request == [32]byte{} || p.dispatch == [32]byte{} || p.intent != operationalIntentRef(p, locator) {
 		return nil, errClaimStoreUnavailable
@@ -1581,7 +1589,7 @@ func (a *OperationalAccess) VerifyOperationalRefusal(p OperationalProjection, pr
 		return false
 	}
 	defer a.busy.Store(false)
-	actual, err := projectOperational(a.record, a.header)
+	actual, err := projectOperational(a.record, a.header, a.keys)
 	if err != nil || !operationalProjectionEqual(actual, p) {
 		return false
 	}
@@ -1618,7 +1626,7 @@ func (a *OperationalAccess) Prestage(ctx context.Context, projection Operational
 		if k != OperationalCurrent {
 			return operationalTurnResult{kind: k, reason: operationalFailureReason(ctx, OperationalIntegrity)}
 		}
-		p, err := projectOperational(r, a.header)
+		p, err := projectOperational(r, a.header, a.keys)
 		if err != nil || !operationalProjectionEqual(p, projection) || r.revision != 3 {
 			return operationalTurnResult{kind: OperationalRefused, reason: operationalFailureReason(ctx, OperationalIntegrity)}
 		}
@@ -1675,7 +1683,7 @@ func (a *OperationalAccess) applyOperational(ctx context.Context, p OperationalP
 		if k != OperationalCurrent {
 			return operationalTurnResult{kind: k, record: r}
 		}
-		actual, err := projectOperational(r, a.header)
+		actual, err := projectOperational(r, a.header, a.keys)
 		if err != nil || !operationalProjectionEqual(actual, p) {
 			return operationalTurnResult{kind: OperationalRefused}
 		}
@@ -1715,7 +1723,7 @@ func (a *OperationalAccess) applyOperational(ctx context.Context, p OperationalP
 		if result.reason != OperationalReasonNone || !a.operationalReleaseQualified(ctx, shape.op, qualify, nil) {
 			return result.kind, OperationalProjection{}
 		}
-		project, err := projectOperational(result.record, a.header)
+		project, err := projectOperational(result.record, a.header, a.keys)
 		if err != nil {
 			return result.kind, OperationalProjection{}
 		}
@@ -1724,7 +1732,7 @@ func (a *OperationalAccess) applyOperational(ctx context.Context, p OperationalP
 	case OperationalDefinitelyNotApplied:
 		row, err := a.issuer.base.store.loadClaim(ctx, loadClaimQuery{claim: a.record.claim})
 		if err == nil && row.equal(a.record) && a.operationalReleaseQualified(ctx, shape.op, qualify, shape.stage) {
-			projection, err := projectOperational(row, a.header)
+			projection, err := projectOperational(row, a.header, a.keys)
 			if err == nil {
 				return result.kind, projection
 			}
@@ -1740,7 +1748,7 @@ func (a *OperationalAccess) applyOperational(ctx context.Context, p OperationalP
 			}
 			return OperationalAppliedReleaseFailed, OperationalProjection{}
 		}
-		out, err := projectOperational(result.record, a.header)
+		out, err := projectOperational(result.record, a.header, a.keys)
 		if err != nil {
 			return OperationalAppliedReleaseFailed, OperationalProjection{}
 		}
@@ -1827,7 +1835,7 @@ func (a *OperationalAccess) operationalCommandShape(p OperationalProjection, m O
 		shape.op = OperationalAccept
 		shape.parts = []durableOperationInputPart{operationPartReceiptRef(proof.receipt), operationPartFactRef(proof.observation)}
 		shape.transition = func(r durableClaimRecord, at time.Time) (ClaimPhase, durableEffectFacts, optionalClaimTime, error) {
-			actual, err := projectOperational(r, a.header)
+			actual, err := projectOperational(r, a.header, a.keys)
 			if err != nil || !operationalProjectionEqual(actual, proof.projection) || r.revision != 5 {
 				return nil, durableEffectFacts{}, noClaimTime(), errInvalidDurableRecord
 			}
@@ -1850,7 +1858,7 @@ func (a *OperationalAccess) operationalCommandShape(p OperationalProjection, m O
 		shape.op = OperationalRefuse
 		shape.parts = []durableOperationInputPart{operationPartFactRef(record.observation)}
 		shape.transition = func(r durableClaimRecord, at time.Time) (ClaimPhase, durableEffectFacts, optionalClaimTime, error) {
-			actual, err := projectOperational(r, a.header)
+			actual, err := projectOperational(r, a.header, a.keys)
 			if err != nil || !operationalProjectionEqual(actual, record.projection) || r.revision != 5 ||
 				!r.effects.dispatch.present() || r.effects.provider.present() {
 				return nil, durableEffectFacts{}, noClaimTime(), errInvalidDurableRecord

@@ -717,11 +717,18 @@ func (d *operationalDomain) reconcileOperational(ctx context.Context, a *reliabl
 		return out.withhold(reliablesubmit.OperationalIntegrity)
 	}
 	status, next := a.Apply(ctx, p, m, proof, nil)
-	if status == reliablesubmit.OperationalApplied || status == reliablesubmit.OperationalOwnCommitConfirmed ||
-		status == reliablesubmit.OperationalStale || status == reliablesubmit.OperationalExactReplay {
-		if a.VerifyOperationalReceipt(next, job.project, job.locator) {
+	switch status {
+	case reliablesubmit.OperationalApplied, reliablesubmit.OperationalOwnCommitConfirmed,
+		reliablesubmit.OperationalStale, reliablesubmit.OperationalExactReplay:
+		// As for the refusal record below, a race ends in an answer read
+		// from the row the write found: an expiry that won it answers its
+		// class (red-team C, RT112-2).
+		switch {
+		case a.VerifyOperationalReceipt(next, job.project, job.locator):
 			run, _, _ := next.Locator()
 			return (operationalHandoffResult{kind: operationalAccepted, run: run, receipt: next.Receipt()}).withWrite(reliablesubmit.OperationalAccept, status)
+		case next.ExpiredClass() != reliablesubmit.OperationalNotExpired:
+			return operationalExpiredResult(next.ExpiredClass()).withWrite(reliablesubmit.OperationalAccept, status)
 		}
 		return operationalFailureAt(ctx, reliablesubmit.OperationalIntegrity).withWrite(reliablesubmit.OperationalAccept, status)
 	}
