@@ -758,13 +758,17 @@ func TestOperationalHandoffExpiryLeavesAnotherCallersClaimActive(t *testing.T) {
 }
 
 // A domain is not built for a caller that callerauth would not accept, so it
-// has no grant caller: one of another trust domain, or a workload identity in
-// any letter case (check 01 of PR #140, Sonnet S140-3). The fixture's own
-// caller is the control.
+// has no grant caller: one of another trust domain, the trust domain's own ID
+// with no path, or a workload identity in any letter case (check 01 of PR
+// #140, Sonnet S140-3). A domain is built for every caller callerauth
+// accepts: the fixture's own operator caller, a user caller, and a first
+// segment "workloads", which callerauth accepts on purpose as a different
+// word from "workload" (check 02 of PR #140, C02-N1).
 func TestOperationalDomainRefusesACallerWithoutAGrantCaller(t *testing.T) {
 	f := makeOperationalFixture(t, "")
 	for _, caller := range []string{
 		"spiffe://synthetic.test/ns/other",
+		"spiffe://execution.internal",
 		"spiffe://execution.internal/workload/other",
 		"spiffe://execution.internal/Workload/other",
 	} {
@@ -772,7 +776,13 @@ func TestOperationalDomainRefusesACallerWithoutAGrantCaller(t *testing.T) {
 			t.Fatalf("a domain bound to %s: domain=%v err=%v, want errPrivateReplayUnavailable", caller, d, err)
 		}
 	}
-	if _, err := f.reopenAs(f.domain.caller); err != nil {
-		t.Fatalf("control: a domain bound to the fixture's caller: %v", err)
+	for _, caller := range []spiffeid.ID{
+		f.domain.caller,
+		spiffeid.RequireFromString("spiffe://execution.internal/user/alice"),
+		spiffeid.RequireFromString("spiffe://execution.internal/workloads/other"),
+	} {
+		if _, err := f.reopenAs(caller); err != nil {
+			t.Fatalf("control: a domain bound to %s: %v", caller, err)
+		}
 	}
 }
