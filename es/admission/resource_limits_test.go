@@ -196,7 +196,7 @@ func TestMountTransportLimitUsesPublicMountError(t *testing.T) {
 	if err := validateRuntimeMounts(mounts); err != nil {
 		t.Fatal(err)
 	}
-	_, _, got := service.resolveRuntimeMounts(t.Context(), fixture.trustModel, mounts)
+	_, _, _, got := service.resolveRuntimeMounts(t.Context(), fixture.trustModel, mounts)
 	if got == nil || got.Status != http.StatusConflict || got.Code != codeMountArtifactInvalid || got.Message != "mount payload exceeds the per-mount size limit" {
 		t.Fatalf("unexpected mount transport limit mapping: %+v", got)
 	}

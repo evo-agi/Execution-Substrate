@@ -224,12 +224,14 @@ AGS no longer exposes a legacy-signing compatibility control. The current publis
 - the signer key must be this host's own: EGS refuses at startup a key whose private seed is one byte repeated, the keys of the example configurations (see "Signing keys" below)
 - `publication.update_revision` must be greater than `0` and at most
   2^53-1 (9007199254740991). EGS signs it as the `sequence` of its v2 trust
-  model (`.docs/system_overview/contracts.md`, section 8), and ES's
-  private reliable-submit path refuses trust whose sequence is lower than the
-  one it last admitted under. Raise it by exactly one with every change of
-  `runtime_trust`, and never lower it: a lower value, or a changed
-  `runtime_trust` under the same value, stops that path until EGS publishes
-  a higher one, and a jump cannot be taken back.
+  model (`.docs/system_overview/contracts.md`, section 8). A running ES
+  refuses trust whose sequence is lower than the newest it has accepted, and
+  ES's private reliable-submit path also refuses trust whose sequence is
+  lower than the one it last admitted under. Raise it by exactly one with
+  every change of `runtime_trust`, and never lower it: a lower value, or a
+  changed `runtime_trust` under the same value, stops every admission of a
+  running ES until EGS publishes a higher one, and a jump cannot be taken
+  back.
 - `runtime_trust.signer_policy.allowed_signers` and `revoked_signers` must not contain duplicates or empty values
 - `runtime_trust.artifact_policy.revoked_artifacts`, if present, must contain labeled SHA-256 digests
   in the one spelling ES admits: `sha256:` and 64 lower-case hex characters.
@@ -376,6 +378,20 @@ only while those keys are secret to the host.
 - verifier key IDs and public keys must match the active EGS and AGS signers
 - ES refuses at startup a verifier public key whose private seed is one byte repeated, the keys of the example configurations (see "Signing keys" above)
 - all dependency base URLs must be absolute `https://` URLs
+- the trust read of each Prepare, each Submit and each `GET /health` waits
+  for EGS at most `dependencies.execution_governance.timeout_seconds` or
+  four fifths of `http.write_timeout_seconds`, whichever is shorter, so a
+  caller that sends its whole request at once gets ES's answer before the
+  write timeout closes the connection (`.docs/system_overview/contracts.md`,
+  section 8)
+- when submit is configured, `dependencies.execution_governance.timeout_seconds`
+  plus `nomad.timeout_seconds` must be at most 60: a Submit judges its
+  artifacts under a second trust read immediately before it sends the job to
+  Nomad, and the revocation runbook's two-minute wait after EGS's restart
+  covers ES's wait for that read and for Nomad. Nomad sets no limit of its
+  own on recording a job ES stopped waiting for, so the runbook lists the
+  runs again after Nomad was slow or did not answer
+  (`.docs/system_overview/contracts.md`, section 8)
 - `authorization.allowed_spiffe_path_prefixes` must contain the SPIFFE path prefixes allowed to call the ES execution and lifecycle APIs
 - ES validates each allowed SPIFFE path prefix as a relative path prefix with
   at least two non-empty segments, no leading or trailing slash, and no `.`,

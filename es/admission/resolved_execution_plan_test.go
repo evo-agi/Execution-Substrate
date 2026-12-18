@@ -87,9 +87,10 @@ func TestResolvedExecutionAdmissionSnapshotDeepCopiesAndPreservesCollectionPrese
 		t.Fatal("owned admitted request did not retain the single normalized mount target")
 	}
 	service := &Service{}
-	nilPlans, nilMaterial, nilErr := service.resolveRuntimeMounts(context.Background(), egscontract.RuntimeTrustPolicy{}, nil)
-	emptyPlans, emptyMaterial, emptyErr := service.resolveRuntimeMounts(context.Background(), egscontract.RuntimeTrustPolicy{}, []RuntimeMount{})
-	if nilErr != nil || emptyErr != nil || nilPlans != nil || nilMaterial != nil || emptyPlans == nil || emptyMaterial == nil {
+	nilPlans, nilMaterial, nilSubjects, nilErr := service.resolveRuntimeMounts(context.Background(), egscontract.RuntimeTrustPolicy{}, nil)
+	emptyPlans, emptyMaterial, emptySubjects, emptyErr := service.resolveRuntimeMounts(context.Background(), egscontract.RuntimeTrustPolicy{}, []RuntimeMount{})
+	if nilErr != nil || emptyErr != nil || nilPlans != nil || nilMaterial != nil || nilSubjects != nil ||
+		emptyPlans == nil || emptyMaterial == nil || emptySubjects == nil || len(emptySubjects) != 0 {
 		t.Fatal("resolved mount inputs did not preserve nil versus concrete-empty presence")
 	}
 }
@@ -2460,6 +2461,7 @@ const controlPlaneNormalShellNomadJobGolden = `{
             "Meta": {
               "artifact_digest": "sha256:b554ce19bbdfe2eb13af4d3abc3835e2dbccd0a88a88bc955389cda952c70776",
               "derivation_spec_digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+              "mount_artifact_digests": "sha256:b554ce19bbdfe2eb13af4d3abc3835e2dbccd0a88a88bc955389cda952c70776",
               "output_id": "runtime",
               "run_id": "<RUN_ID>"
             },

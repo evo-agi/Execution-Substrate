@@ -677,8 +677,9 @@ func TestOperationalAdmissionCommissioning(t *testing.T) {
 		if _, ok := f.service.currentOperationalAdmission(otherInstallation); ok {
 			t.Fatal("authority crossed installation")
 		}
-		if err := f.service.Initialize(ctx); err == nil || f.egs.count() != 1 {
-			t.Fatalf("Initialize replaced commissioned trust: err=%v trust requests=%d", err, f.egs.count())
+		requests := f.egs.count()
+		if err := f.service.Initialize(ctx); err == nil || f.egs.count() != requests {
+			t.Fatalf("Initialize replaced commissioned trust: err=%v trust requests=%d", err, f.egs.count()-requests)
 		}
 	})
 	t.Run("the view enforces normalized lists", func(t *testing.T) {
@@ -1680,8 +1681,10 @@ func operationalSeedAt(t *testing.T, fault reliablesubmit.OperationalOperation) 
 	state := operationalPrestageStateAt(t, f)
 	want := map[reliablesubmit.OperationalOperation]int{reliablesubmit.OperationalEstablish: 1, reliablesubmit.OperationalAssign: 2,
 		reliablesubmit.OperationalIntent: 3, reliablesubmit.OperationalStamp: 4}[fault]
+	// A fresh delivery asks EGS twice: its one confirmation, and the trust
+	// read of its ordinary resolution, which every admission makes.
 	if want == 0 || first.operation != fault || first.write != reliablesubmit.OperationalOwnCommitConfirmed ||
-		state.Claims != 1 || state.Revision != want || state.Marker || state.Posts != 0 || f.egs.count() != 1 {
+		state.Claims != 1 || state.Revision != want || state.Marker || state.Posts != 0 || f.egs.count() != 2 {
 		t.Fatalf("seed after writer %d: %s state=%+v trust requests=%d", fault, operationalResultText(first), state, f.egs.count())
 	}
 	f.required.Store(0)
@@ -2183,18 +2186,20 @@ func TestOperationalAdmissionFreshness(t *testing.T) {
 		trust.ArtifactPolicy.RevokedArtifacts = append(trust.ArtifactPolicy.RevokedArtifacts, "sha256:"+strings.Repeat("d", 64))
 		return trust
 	}
-	t.Run("one trust request per effect-capable invocation and none otherwise", func(t *testing.T) {
+	t.Run("one confirmation per effect-capable invocation and none otherwise", func(t *testing.T) {
 		f := makeOperationalFixture(t, "")
-		// A fresh delivery passes all three confirmation points.
+		// A fresh delivery passes all three confirmation points and confirms
+		// once. Its ordinary resolution reads the trust model too, as every
+		// admission does, so it asks EGS twice.
 		first := f.submit()
 		assertOperationalCompleted(t, f, first, "fresh delivery")
-		if f.egs.count() != 1 {
-			t.Fatalf("fresh delivery made %d trust requests, want one", f.egs.count())
+		if f.egs.count() != 2 {
+			t.Fatalf("fresh delivery made %d trust requests, want two", f.egs.count())
 		}
 		replay := f.service.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
 		recovered := f.service.recoverOperational(ctx, f.reopen(), f.domain.caller, f.raw)
 		if replay.kind != operationalAccepted || recovered.kind != operationalAccepted || replay.run != first.run ||
-			recovered.run != first.run || f.egs.count() != 1 {
+			recovered.run != first.run || f.egs.count() != 2 {
 			t.Fatalf("accepted replay or recovery asked EGS: replay=%s recovered=%s requests=%d", operationalResultText(replay),
 				operationalResultText(recovered), f.egs.count())
 		}
@@ -2202,24 +2207,24 @@ func TestOperationalAdmissionFreshness(t *testing.T) {
 			reliablesubmit.OperationalAssign, reliablesubmit.OperationalIntent} {
 			retained, _, _ := operationalSeedAt(t, fault)
 			recovery := retained.service.recoverOperational(ctx, retained.reopen(), retained.domain.caller, retained.raw)
-			if recovery.kind == operationalAccepted || retained.egs.count() != 1 {
+			if recovery.kind == operationalAccepted || retained.egs.count() != 2 {
 				t.Fatalf("recovery of an unfinished claim asked EGS or completed it: %s requests=%d", operationalResultText(recovery), retained.egs.count())
 			}
 			assertOperationalCompleted(t, retained, retained.service.handoffOperational(ctx, retained.reopen(), retained.domain.caller, retained.raw),
 				"retained continuation")
-			if retained.egs.count() != 2 {
-				t.Fatalf("continuation after writer %d made %d trust requests, want one", fault, retained.egs.count()-1)
+			if retained.egs.count() != 3 {
+				t.Fatalf("continuation after writer %d made %d trust requests, want one", fault, retained.egs.count()-2)
 			}
 		}
 		marked := makeOperationalFixture(t, "")
 		if err := marked.domain.custody.ConfigureOperationalCommitFaultForProof(reliablesubmit.OperationalAccept, true); err != nil {
 			t.Fatal(err)
 		}
-		if seed := marked.submit(); seed.kind != operationalAmbiguous || marked.egs.count() != 1 {
+		if seed := marked.submit(); seed.kind != operationalAmbiguous || marked.egs.count() != 2 {
 			t.Fatalf("marked seed: %s requests=%d", operationalResultText(seed), marked.egs.count())
 		}
 		reconciled := marked.service.handoffOperational(ctx, marked.reopen(), marked.domain.caller, marked.raw)
-		if reconciled.kind != operationalAccepted || marked.egs.count() != 1 || operationalPrestageStateAt(t, marked).Posts != 1 {
+		if reconciled.kind != operationalAccepted || marked.egs.count() != 2 || operationalPrestageStateAt(t, marked).Posts != 1 {
 			t.Fatalf("marked reconciliation asked EGS or sent again: %s requests=%d", operationalResultText(reconciled), marked.egs.count())
 		}
 	})
@@ -2278,7 +2283,7 @@ func TestOperationalAdmissionFreshness(t *testing.T) {
 					f.service.trustModelVerifier.keyID = "another-egs-key"
 				}
 				f.service.confirmOperationalAdmission(ctx)
-				if f.service.operational.Inspect(f.service).Confirmed != held || f.service.operational.Inspect(f.service).Superseded || f.egs.count() != 2 {
+				if f.service.operational.Inspect(f.service).Confirmed != held || f.service.operational.Inspect(f.service).Superseded || f.egs.count() != 3 {
 					t.Fatalf("a failed confirmation changed the Service: confirmed moved=%t superseded=%t requests=%d",
 						f.service.operational.Inspect(f.service).Confirmed != held, f.service.operational.Inspect(f.service).Superseded, f.egs.count())
 				}
@@ -2288,7 +2293,7 @@ func TestOperationalAdmissionFreshness(t *testing.T) {
 				late.Store(true)
 				out := f.service.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
 				assertOperationalRefusal(t, f, seeded, out, reliablesubmit.OperationalUnavailable)
-				if after := operationalPrestageStateAt(t, f); after != seeded || f.evaluated.Load() != 0 || f.egs.count() != 3 {
+				if after := operationalPrestageStateAt(t, f); after != seeded || f.evaluated.Load() != 0 || f.egs.count() != 4 {
 					t.Fatalf("an unconfirmed Service reached a cut: after=%+v evaluated=%d requests=%d", after, f.evaluated.Load(), f.egs.count())
 				}
 				// Inside the deadline the earlier confirmation still serves.
@@ -2412,7 +2417,12 @@ func TestOperationalAdmissionFreshness(t *testing.T) {
 				}
 			})
 			assertOperationalCompleted(t, f, f.service.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw), "probed invocation")
-			if probes != 1 || busy != 0 {
+			// A fresh delivery's ordinary resolution reads the trust model too.
+			want := 1
+			if seed == 0 {
+				want = 2
+			}
+			if probes != want || busy != 0 {
 				t.Fatalf("seed %d: probes=%d busy=%d", seed, probes, busy)
 			}
 		}
@@ -3188,8 +3198,15 @@ func TestOperationalAdmissionCancelledCallAnswersCanceled(t *testing.T) {
 				c.f.egs.observe(c.cancel)
 				out := c.run()
 				c.assertCanceled(t, out)
-				if c.f.egs.count() != before+1 {
-					t.Fatalf("cancelled confirmation: trust requests=%d, want %d", c.f.egs.count(), before+1)
+				// A first delivery's ordinary resolution reads the trust model
+				// too: the in-process test transports go on after the context
+				// ends, and the delivery answers canceled at its next check.
+				want := before + 1
+				if start.seed == 0 {
+					want++
+				}
+				if c.f.egs.count() != want {
+					t.Fatalf("cancelled confirmation: trust requests=%d, want %d", c.f.egs.count(), want)
 				}
 				// A retry refuses at its pre-check, before any writer turn.
 				if start.seed != 0 && (out.operation != 0 || out.write != 0) {
@@ -4488,8 +4505,9 @@ func TestOperationalNoncedTrustModelFetch(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			a.raw, err = json.Marshal(signedRuntimeTrustResponse{RuntimeTrust: trust, Algorithm: "ed25519", KeyID: "fixture-egs",
-				PayloadDigest: digestBytes(canonical), Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(private, canonical))})
+			// The shape of EGS's v1 answer, which ES no longer reads.
+			a.raw, err = json.Marshal(map[string]any{"runtime_trust": trust, "algorithm": "ed25519", "key_id": "fixture-egs",
+				"payload_digest": digestBytes(canonical), "signature": base64.StdEncoding.EncodeToString(ed25519.Sign(private, canonical))})
 			if err != nil {
 				t.Fatal(err)
 			}
