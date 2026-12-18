@@ -92,9 +92,15 @@ func step5Program(t *testing.T, block string, firstLine string, replacements map
 // none of the test's Nomad settings.
 func runStep5Program(t *testing.T, program string, args ...string) (string, int) {
 	t.Helper()
+	return runStep5ProgramOnPath(t, program, os.Getenv("PATH"), args...)
+}
+
+// runStep5ProgramOnPath is runStep5Program with the given PATH.
+func runStep5ProgramOnPath(t *testing.T, program string, path string, args ...string) (string, int) {
+	t.Helper()
 	command := exec.Command("bash", append([]string{"-s", "--"}, args...)...)
 	command.Dir = t.TempDir()
-	command.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir()}
+	command.Env = []string{"PATH=" + path, "HOME=" + t.TempDir()}
 	command.Stdin = strings.NewReader(program)
 	var output bytes.Buffer
 	command.Stdout = &output
@@ -118,6 +124,11 @@ func runStep5Program(t *testing.T, program string, args ...string) (string, int)
 // pulls no image.
 func step5Job(t *testing.T, runID string, submitter string, digest string, mountDigests string) []byte {
 	t.Helper()
+	return mustMarshalJSON(t, map[string]any{"Job": step5JobSpec(runID, submitter, digest, mountDigests)})
+}
+
+// step5JobSpec is the job step5Job registers, for a test that changes it.
+func step5JobSpec(runID string, submitter string, digest string, mountDigests string) map[string]any {
 	jobMeta := map[string]string{"run_id": runID}
 	if submitter != "" {
 		jobMeta[runSubmitterKey] = submitter
@@ -126,26 +137,24 @@ func step5Job(t *testing.T, runID string, submitter string, digest string, mount
 	if mountDigests != "" {
 		taskMeta["mount_artifact_digests"] = mountDigests
 	}
-	return mustMarshalJSON(t, map[string]any{
-		"Job": map[string]any{
-			"ID":          "exec-" + runID,
-			"Name":        "exec-" + runID,
-			"Type":        "batch",
-			"Namespace":   nomadACLNamespace,
-			"Datacenters": []string{step5NoNodeDatacenter},
-			"Meta":        jobMeta,
-			"TaskGroups": []map[string]any{{
-				"Name":  "group",
-				"Count": 1,
-				"Tasks": []map[string]any{{
-					"Name":   "task",
-					"Driver": "docker",
-					"Config": map[string]any{"image": "alpine:3.20", "command": "/bin/true"},
-					"Meta":   taskMeta,
-				}},
+	return map[string]any{
+		"ID":          "exec-" + runID,
+		"Name":        "exec-" + runID,
+		"Type":        "batch",
+		"Namespace":   nomadACLNamespace,
+		"Datacenters": []string{step5NoNodeDatacenter},
+		"Meta":        jobMeta,
+		"TaskGroups": []map[string]any{{
+			"Name":  "group",
+			"Count": 1,
+			"Tasks": []map[string]any{{
+				"Name":   "task",
+				"Driver": "docker",
+				"Config": map[string]any{"image": "alpine:3.20", "command": "/bin/true"},
+				"Meta":   taskMeta,
 			}},
-		},
-	})
+		}},
+	}
 }
 
 func TestRevokeRunbookStep5BlocksListAndStopRunsOnARealNomad(t *testing.T) {
@@ -193,13 +202,37 @@ func TestRevokeRunbookStep5BlocksListAndStopRunsOnARealNomad(t *testing.T) {
 		requireNoAllocation(runID)
 	}
 	for _, want := range []string{
-		"pending " + submitted + " " + digestA + " " + alice + "\n",
-		"pending " + older + " " + digestB + " no-submitter\n",
-		"pending " + mounting + " " + digestB + " " + mountDigests + " " + alice + "\n",
+		"pending " + submitted + " " + digestA + " " + alice + " allocations: none\n",
+		"pending " + older + " " + digestB + " no-submitter allocations: none\n",
+		"pending " + mounting + " " + digestB + " " + mountDigests + " " + alice + " allocations: none\n",
 		"ES jobs in Nomad: 3\n",
 	} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("listing block printed\n%s\nwant a line %q", output, strings.TrimSpace(want))
+		}
+	}
+	// A job whose status or allocations Nomad does not answer gets no line:
+	// the block says it could not read the job and exits 1. A stand-in for
+	// nomad, first on PATH, refuses one of the two reads and passes every
+	// other call to the real one.
+	realNomad, err := exec.LookPath("nomad")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, read := range []string{"inspect", "allocs"} {
+		bin := t.TempDir()
+		standIn := "#!/bin/sh\nif [ \"$1 $2\" = \"job " + read + "\" ]; then echo \"stand-in: Nomad refused job " + read + "\" >&2; exit 1; fi\nexec '" + realNomad + "' \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(bin, "nomad"), []byte(standIn), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		output, code := runStep5ProgramOnPath(t, listing, bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		if code != 1 || strings.Contains(output, "allocations:") || !strings.Contains(output, "ES jobs in Nomad: 3\n") {
+			t.Fatalf("listing block with job %s refused exited %d:\n%s\nwant exit 1, no job line and the count", read, code, output)
+		}
+		for _, runID := range []string{submitted, older, mounting} {
+			if !strings.Contains(output, "stand-in: Nomad refused job "+read+"\n") || !strings.Contains(output, "could not read exec-"+runID+"\n") {
+				t.Fatalf("listing block with job %s refused printed\n%s\nwant Nomad's error and could not read exec-%s", read, output, runID)
+			}
 		}
 	}
 
@@ -224,8 +257,8 @@ func TestRevokeRunbookStep5BlocksListAndStopRunsOnARealNomad(t *testing.T) {
 	prose := strings.Join(strings.Fields(revokeRunbookStep5(t)), " ")
 	for _, sentence := range []string{
 		"Expect one line, the ID of the evaluation Nomad made for the stop",
-		"Then run the listing block again until the run's line shows `dead`.",
-		"Expect one line for each ES job Nomad still holds: its status (`pending`, `running` or `dead`), its run ID, its artifact digest, for a run with mounts its mount artifact digests separated by commas, and its run submitter (`no-submitter` for a job an ES build from before run submitters submitted, during a rollback to one included), and then `ES jobs in Nomad:` with their number.",
+		"Then run the listing block again until the run's line shows `dead` and each status after `allocations:` is `complete` or `failed`; `dead` alone shows only that Nomad accepted the stop.",
+		"Expect one line for each ES job Nomad still holds: its status (`pending`, `running` or `dead`), its run ID, its artifact digest, for a run with mounts its mount artifact digests separated by commas, its run submitter (`no-submitter` for a job an ES build from before run submitters submitted, during a rollback to one included), and `allocations:` with the client status of each of the job's allocations (`none` while Nomad has placed none), and then `ES jobs in Nomad:` with their number.",
 	} {
 		if !strings.Contains(prose, sentence) {
 			t.Fatalf("step 5 does not say %q", sentence)
@@ -242,7 +275,7 @@ func TestRevokeRunbookStep5BlocksListAndStopRunsOnARealNomad(t *testing.T) {
 	deadline := time.Now().Add(30 * time.Second)
 	for {
 		output = list()
-		if strings.Contains(output, "dead "+submitted+" ") {
+		if strings.Contains(output, "dead "+submitted+" "+digestA+" "+alice+" allocations: none\n") {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -255,5 +288,154 @@ func TestRevokeRunbookStep5BlocksListAndStopRunsOnARealNomad(t *testing.T) {
 	}
 	for _, runID := range []string{submitted, older, mounting} {
 		requireNoAllocation(runID)
+	}
+}
+
+// step5RunLine returns the listing's line for runID: its job status and the
+// client statuses after `allocations:`.
+func step5RunLine(t *testing.T, output string, runID string) (string, []string) {
+	t.Helper()
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[1] != runID {
+			continue
+		}
+		for i, field := range fields {
+			if field == "allocations:" && i+1 < len(fields) {
+				return fields[0], fields[i+1:]
+			}
+		}
+		t.Fatalf("the listing's line for %s has no allocation status:\n%s", runID, output)
+	}
+	t.Fatalf("the listing has no line for %s:\n%s", runID, output)
+	return "", nil
+}
+
+// Red-team pass B of PR #107 (RT107-1): Nomad shows a job `dead` as soon as
+// it accepts the stop, while the workload still runs until it ends or its kill
+// timeout passes. Step 5 therefore waits until each allocation's client
+// status is `complete` or `failed`. This test runs one job shaped like ES's
+// on a real Nomad with ACLs and a Docker client, as a workload that ignores
+// the stop signal, with a kill timeout of 10 s instead of Nomad's 5 s so that
+// the gap does not depend on the speed of the host, and with two allocations,
+// as a job has after Nomad replaced a failed one. It stops the job with
+// step 5's box block and runs the listing block until the line says the
+// workload has ended, asking Docker after each listing whether the container
+// still runs: the line must never say so while it runs, and it must show
+// `dead` with a running allocation first, which the old wait took as done.
+func TestRevokeRunbookStep5WaitsForTheWorkloadNotTheJobStatus(t *testing.T) {
+	blocks := step5Blocks(t)
+	requireNomadBinary(t)
+	harness := startNomadHarnessWithOptions(t, newExecutionWorkspaceTempDir(t, "revoke-step5-"), nomadHarnessOptions{})
+	t.Cleanup(harness.stop)
+	esToken := readNomadTokenFile(t, harness.esTokenFile)
+
+	const runID = "run-5555555555555555"
+	digest := "sha256:" + strings.Repeat("c", 64)
+	spec := step5JobSpec(runID, "spiffe://execution.internal/user/alice", digest, "")
+	spec["Datacenters"] = []string{"dc1"}
+	task := spec["TaskGroups"].([]map[string]any)[0]["Tasks"].([]map[string]any)[0]
+	task["Config"] = map[string]any{"image": "alpine:3.20", "command": "/bin/sh", "args": []string{"-c", "trap '' TERM; while :; do sleep 1; done"}}
+	task["KillTimeout"] = int64(10 * time.Second)
+	spec["TaskGroups"].([]map[string]any)[0]["Count"] = 2
+	if status, body := nomadRawRequest(t, http.MethodPost, harness.addr+"/v1/jobs?namespace="+nomadACLNamespace, esToken, mustMarshalJSON(t, map[string]any{"Job": spec})); status != http.StatusOK {
+		t.Fatalf("register a job with ES's token: HTTP %d %s", status, body)
+	}
+
+	boxEnv := "export NOMAD_ADDR=" + harness.addr + " NOMAD_CACERT=" + harness.tls.caFile
+	listing := step5Program(t, blocks[0], step5ListFirstLine, map[string]string{
+		boxNomadEnvLine: boxEnv,
+		"/etc/execution-substrate/nomad-acl/observer-token": harness.observerTokenFile,
+	})
+	list := func() string {
+		t.Helper()
+		output, code := runStep5Program(t, listing)
+		if code != 0 {
+			t.Fatalf("listing block exited %d:\n%s", code, output)
+		}
+		return output
+	}
+	for deadline := time.Now().Add(60 * time.Second); ; {
+		output := list()
+		if status, allocations := step5RunLine(t, output, runID); status == "running" && strings.Join(allocations, " ") == "running running" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the workload never ran:\n%s", output)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	status, body := nomadRawRequest(t, http.MethodGet, harness.addr+"/v1/job/exec-"+runID+"/allocations?namespace="+nomadACLNamespace, harness.managementToken, nil)
+	var allocationIDs []struct{ ID string }
+	if status != http.StatusOK || json.Unmarshal([]byte(body), &allocationIDs) != nil || len(allocationIDs) != 2 {
+		t.Fatalf("allocations of exec-%s: HTTP %d %s, want two", runID, status, body)
+	}
+	containersRunning := func() int {
+		t.Helper()
+		running := 0
+		for _, allocation := range allocationIDs {
+			out, err := exec.Command("docker", "ps", "-q", "--filter", "label=com.hashicorp.nomad.alloc_id="+allocation.ID).Output()
+			if err != nil {
+				t.Fatalf("docker ps: %v", err)
+			}
+			if strings.TrimSpace(string(out)) != "" {
+				running++
+			}
+		}
+		return running
+	}
+	if running := containersRunning(); running != 2 {
+		t.Fatalf("Docker runs %d of the job's two containers before the stop, want both", running)
+	}
+
+	stop := step5Program(t, blocks[2], step5StopFirstLine, map[string]string{
+		boxNomadEnvLine: boxEnv,
+		"/etc/execution-substrate/nomad-acl/es-token": harness.esTokenFile,
+	})
+	stopped := time.Now()
+	if output, code := runStep5Program(t, stop, runID); code != 0 {
+		t.Fatalf("stop block exited %d:\n%s", code, output)
+	}
+	var deadWhileRunning time.Duration
+	for deadline := time.Now().Add(60 * time.Second); ; {
+		output := list()
+		status, allocations := step5RunLine(t, output, runID)
+		if len(allocations) != 2 {
+			t.Fatalf("the listing's line for %s names %d allocations, want both:\n%s", runID, len(allocations), output)
+		}
+		ended := status == "dead"
+		for _, allocationStatus := range allocations {
+			ended = ended && (allocationStatus == "complete" || allocationStatus == "failed")
+		}
+		// Docker is asked after the listing, so a container that still runs
+		// now also ran when Nomad answered the listing.
+		running := containersRunning() > 0
+		if ended && running {
+			t.Fatalf("the listing says the workload ended while its container still runs:\n%s", output)
+		}
+		if status == "dead" && running && deadWhileRunning == 0 {
+			deadWhileRunning = time.Since(stopped)
+		}
+		if ended {
+			t.Logf("the listing showed the job dead while its container ran %v after the stop, and the workload ended %v after the stop",
+				deadWhileRunning.Round(time.Millisecond), time.Since(stopped).Round(time.Millisecond))
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the listing never said the stopped workload ended:\n%s", output)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if deadWhileRunning == 0 {
+		t.Fatal("the listing never showed the job dead while its container still ran: the test no longer shows why step 5 waits for the allocations")
+	}
+	prose := strings.Join(strings.Fields(revokeRunbookStep5(t)), " ")
+	for _, sentence := range []string{
+		"A job shows `dead` as soon as Nomad accepts a stop, while its workload can still run:",
+		"A run's workload has ended only once each status after `allocations:` on its line is `complete` or `failed`.",
+	} {
+		if !strings.Contains(prose, sentence) {
+			t.Fatalf("step 5 does not say %q", sentence)
+		}
 	}
 }
