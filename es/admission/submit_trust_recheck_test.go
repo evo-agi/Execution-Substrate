@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net/http"
 	"os"
@@ -350,6 +353,43 @@ func TestSubmitRefusesWhenEGSFailsAtTheSecondTrustRead(t *testing.T) {
 	f.assertRefusedBeforeNomad(result, err, http.StatusServiceUnavailable, "trust_model_unavailable", "trust model is unavailable")
 }
 
+// The same two refusals for a Submit without mounts, the common case (check
+// 01 of the revocation-in-flight repair): the second read is not tied to the
+// mounts, and its refusal stops a run that has none.
+func TestSubmitWithoutMountsRefusesAnArtifactRevokedWhileNomadIsAskedAboutTheToken(t *testing.T) {
+	f := newTrustRecheckFixture(t)
+	f.request.Invocation.Mounts = nil
+	held := holdRequest(t, f.service.nomadClient.client, "/v1/acl/token/self")
+	result, err := f.submitWhileHeld(held, func() {
+		f.egs.serve(f.revoking(func(trust *egscontract.RuntimeTrustPolicy) {
+			trust.ArtifactPolicy.RevokedArtifacts = []string{f.artifact.discovery.Artifact.ArtifactDigest}
+		}))
+	})
+	f.assertRefusedBeforeNomad(result, err, http.StatusForbidden, codeArtifactRevoked, "artifact is revoked by the TrustModel")
+}
+
+func TestSubmitWithoutMountsRefusesWhenEGSFailsAtTheSecondTrustRead(t *testing.T) {
+	f := newTrustRecheckFixture(t)
+	f.request.Invocation.Mounts = nil
+	held := holdRequest(t, f.service.nomadClient.client, "/v1/acl/token/self")
+	result, err := f.submitWhileHeld(held, func() { f.egs.failing(true) })
+	f.assertRefusedBeforeNomad(result, err, http.StatusServiceUnavailable, "trust_model_unavailable", "trust model is unavailable")
+}
+
+// Control: with nothing changed, a Submit without mounts registers once,
+// after exactly two trust reads, and its task meta has no mount digests.
+func TestSubmitWithoutMountsReadsTrustTwiceAndRegisters(t *testing.T) {
+	f := newTrustRecheckFixture(t)
+	f.request.Invocation.Mounts = nil
+	result, err := f.service.Submit(testCallerContext(), f.request)
+	if err != nil || !result.Submitted || f.nomad.count() != 1 || f.egs.count() != 2 || f.nomad.trustReads[0] != 2 {
+		t.Fatalf("submit without mounts: result=%+v err=%+v registrations=%d trust reads=%d", result, err, f.nomad.count(), f.egs.count())
+	}
+	if _, present := f.nomad.metas[0][nomadTaskMetaMountArtifactDigestsKey]; present {
+		t.Fatal("a run without mounts has the mount digests key in its task meta")
+	}
+}
+
 // EGS goes back to an older sequence after the first trust read: the second
 // read goes through the Service's sequence rule, which refuses older trust.
 func TestSubmitRefusesOlderTrustAtTheSecondTrustRead(t *testing.T) {
@@ -523,6 +563,53 @@ func TestRevocationRunbookStep5PrintsTheArtifactKeysSubmitWrites(t *testing.T) {
 	}
 }
 
+// The revocation runbook's two minutes rest on the second trust read being the
+// last wait before the register: after it ES waits only for the register
+// itself (nomad.timeout_seconds). In Submit's source, the statement before
+// the recheck is the staged tree's revalidation and the statement after it
+// is the register. Another dependency call or wait inserted between them
+// would add its own timeout to that window, and no behaviour test sees it
+// (check 01 of the revocation-in-flight repair, Sonnet).
+func TestSubmitRegistersRightAfterTheTrustRecheck(t *testing.T) {
+	text := mustReadAdmissionSource(t, "submit.go")
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "submit.go", text, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body *ast.BlockStmt
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "Submit" && fn.Recv != nil {
+			body = fn.Body
+		}
+	}
+	if body == nil {
+		t.Fatal("submit.go has no Service.Submit")
+	}
+	source := func(node ast.Node) string {
+		return text[fset.PositionFor(node.Pos(), false).Offset:fset.PositionFor(node.End(), false).Offset]
+	}
+	at := -1
+	for i, statement := range body.List {
+		if ifStatement, ok := statement.(*ast.IfStmt); ok && ifStatement.Init != nil &&
+			strings.Contains(source(ifStatement.Init), "s.recheckTrustBeforeRegister(") {
+			if at != -1 {
+				t.Fatal("Submit holds more than one trust recheck")
+			}
+			at = i
+		}
+	}
+	if at < 1 || at+1 >= len(body.List) {
+		t.Fatalf("Submit's trust recheck is at statement %d of %d", at, len(body.List))
+	}
+	if before := source(body.List[at-1]); !strings.HasPrefix(before, "if err := custody.revalidateBeforeHandoff(); err != nil {") {
+		t.Fatalf("the statement before the trust recheck is %q, want the staged tree's revalidation", before)
+	}
+	if after := source(body.List[at+1]); after != "_, submitErr := s.nomadClient.submitJob(ctx, jobSpec)" {
+		t.Fatalf("the statement after the trust recheck is %q, want the Nomad register", after)
+	}
+}
+
 // The tests the revocation runbook's Test Evidence names for the second trust
 // read, the mount digests and the Nomad timeout limit exist where it says.
 func TestRevocationRunbookNamesTrustRecheckTestsThatExist(t *testing.T) {
@@ -531,6 +618,7 @@ func TestRevocationRunbookNamesTrustRecheckTestsThatExist(t *testing.T) {
 	for _, named := range []struct{ test, file string }{
 		{"TestSubmitRecordsTheMountArtifactDigestsInTaskMeta", "es/admission/submit_trust_recheck_test.go"},
 		{"TestRevocationRunbookStep5PrintsTheArtifactKeysSubmitWrites", "es/admission/submit_trust_recheck_test.go"},
+		{"TestSubmitRegistersRightAfterTheTrustRecheck", "es/admission/submit_trust_recheck_test.go"},
 		{"TestEGSAndNomadTimeoutsTogetherAreAtMostTheRevocationWaitAllows", "es/config/config_test.go"},
 	} {
 		if !strings.Contains(runbook, "`"+named.test+"`") {

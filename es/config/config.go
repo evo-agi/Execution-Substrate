@@ -332,7 +332,9 @@ func (c Config) Validate() error {
 		if err := c.Nomad.Validate("nomad"); err != nil {
 			return err
 		}
-		if c.Dependencies.ExecutionGovernance.TimeoutSeconds+c.Nomad.TimeoutSeconds > MaxEGSAndNomadTimeoutSeconds {
+		// Both timeouts are above 0 here, so the cap minus the EGS timeout
+		// cannot wrap around an int, where their sum can.
+		if c.Nomad.TimeoutSeconds > MaxEGSAndNomadTimeoutSeconds-c.Dependencies.ExecutionGovernance.TimeoutSeconds {
 			return fmt.Errorf("dependencies.execution_governance.timeout_seconds plus nomad.timeout_seconds must be at most %d: the revocation runbook's two-minute wait relies on it", MaxEGSAndNomadTimeoutSeconds)
 		}
 		if err := c.Execution.Validate("execution"); err != nil {
