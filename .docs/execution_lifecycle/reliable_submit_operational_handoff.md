@@ -257,7 +257,10 @@ it holds such evidence or not: expiry computes X under the row's binding key.
 If the expiry cannot read the key registry, it refuses and expires nothing.
 Expiry reports every claim it skipped and how many it could not
 check, and ES logs one line for each skipped claim and one line with the count.
-A row that gains such evidence after it was checked is left for a later expiry.
+Expiry seals only the row it checked: a row written since it was read for
+the check, by a delivery, by another expiry or by a writer of the database
+file who holds no key, even at the same revision, is left for a later
+expiry, which checks it again.
 
 An expired claim answers from its row alone and never reads its custody
 object. It answers only once X verifies under the binding key the resend

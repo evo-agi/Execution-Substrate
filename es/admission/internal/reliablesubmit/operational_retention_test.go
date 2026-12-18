@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1263,6 +1264,102 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 			t.Fatalf("second turn: count=%d disposition=%d", count, check.Disposition())
 		}
 	})
+	t.Run("RowRewrittenAfterTheCheckAtTheSameRevision", func(t *testing.T) {
+		// Check 02 of PR #149 (C02-F1): between a claim's check and the
+		// turn, a writer of the database file who holds no key rewrites the
+		// claim at the same revision, past the store's triggers, in a shape
+		// the store's keyless checks accept, and keeps the claim's own
+		// mutation. A turn that compared only the revision sealed the
+		// rewritten row; one that compared only part of it sealed the
+		// rewrites outside that part. The turn seals only the row it
+		// checked, so the claim stays active, and the next expiry checks it
+		// again: it skips evidence that does not verify for the claim and
+		// expires the claim whose evidence still verifies.
+		for _, tc := range []struct {
+			name string
+			// refused: the claim rewritten is the refused one, else the
+			// accepted one.
+			refused bool
+			// columns and values give the rewrite; from names the claim
+			// whose columns are copied (-1: the values are computed).
+			columns []string
+			from    int
+			shift   int64
+			// verifiesAfter: the rewritten claim's evidence still verifies,
+			// so the next expiry expires it.
+			verifiesAfter bool
+		}{
+			// The accepted claim takes the refused claim's refusal record
+			// and operation: a turn that compared only the revision or
+			// the mutation sealed it as rejected.
+			{name: "ClassSwapped", columns: []string{"phase_tag", "receipt_ref", "provider_observation_kind", "provider_observation_ref",
+				"latest_operation_kind", "latest_operation_input_digest"}, from: 1},
+			// The refused claim takes another refused claim's refusal
+			// record and operation, and keeps its phase.
+			{name: "RefusalRecordReplaced", refused: true, columns: []string{"provider_observation_ref", "latest_operation_input_digest"}, from: 3},
+			// The accepted claim's assignment moves one nanosecond earlier:
+			// no evidence, effect, operation or phase changes.
+			{name: "AssignmentTimeChanged", columns: []string{"assigned_at_unix_ns"}, from: -1, shift: -1, verifiesAfter: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f, bases := setup(t, 0, 1)
+				extra := operationalTestClaim(t, f, 214)
+				if f.establish(extra) != OperationalApplied {
+					t.Fatal("establish")
+				}
+				f.driveOperational(extra, 5, "refuse")
+				bases = append(bases, extra)
+				target := f.row(bases[0])
+				if tc.refused {
+					target = f.row(bases[1])
+				}
+				values := make([]any, len(tc.columns))
+				for i, column := range tc.columns {
+					if tc.from < 0 {
+						values[i] = target[column].(int64) + tc.shift
+					} else {
+						values[i] = f.row(bases[tc.from])[column]
+					}
+				}
+				rewritten := false
+				verify := func(view *OperationalOriginalView) (OperationalOriginalMatch, func(*OperationalAccess, OperationalProjection) bool, error) {
+					match, check, err := f.expiryCheck()(view)
+					return match, func(a *OperationalAccess, p OperationalProjection) bool {
+						verified := check(a, p)
+						// Claims are checked oldest first, so the first
+						// refused claim checked is bases[1].
+						if verified && !rewritten && (tc.refused && p.Refused() || !tc.refused && p.Receipt().Valid()) {
+							rewritten = true
+							forgeStoreClaimValues(t, f.c.base.store.db, target["claim_rowid"].(int64), tc.columns, values, false)
+						}
+						return verified
+					}, err
+				}
+				count, skips, check := f.c.ExpireOperational(ctx, future, 8, f.keys, verify)
+				after := f.row(bases[0])
+				if tc.refused {
+					after = f.row(bases[1])
+				}
+				if !rewritten || count != len(bases)-1 || check.Disposition() != OperationalApplied || skips.Total() != 0 ||
+					after["retention_state"] != int64(1) || after["revision"] != target["revision"] || reflect.DeepEqual(after, target) {
+					t.Fatalf("the turn after the rewrite: rewritten=%t count=%d disposition=%d skipped=%d state=%v",
+						rewritten, count, check.Disposition(), skips.Total(), after["retention_state"])
+				}
+				count, skips, check = f.c.ExpireOperational(ctx, future, 8, f.keys, f.expiryCheck())
+				state := f.row(bases[0])["retention_state"]
+				if tc.refused {
+					state = f.row(bases[1])["retention_state"]
+				}
+				switch {
+				case tc.verifiesAfter && (count != 1 || check.Disposition() != OperationalApplied || skips.Total() != 0 || state != int64(3)):
+					t.Fatalf("the next expiry: count=%d disposition=%d skipped=%d state=%v", count, check.Disposition(), skips.Total(), state)
+				case !tc.verifiesAfter && (count != 0 || check.Disposition() != OperationalNoChange || len(skips.Claims()) != 1 ||
+					skips.Claims()[0].Rowid() != target["claim_rowid"].(int64) || state != int64(1)):
+					t.Fatalf("the next expiry: count=%d disposition=%d skipped=%d state=%v", count, check.Disposition(), len(skips.Claims()), state)
+				}
+			})
+		}
+	})
 }
 
 // forgeStoreClaimColumn rewrites one column of a claim row past the store's
@@ -1279,6 +1376,16 @@ func forgeStoreClaimColumn(t *testing.T, db *sql.DB, rowid int64, column string)
 // the reader then enforces.
 func forgeStoreClaimValue(t *testing.T, db *sql.DB, rowid int64, column string, value any, ignoreChecks bool) {
 	t.Helper()
+	forgeStoreClaimValues(t, db, rowid, []string{column}, []any{value}, ignoreChecks)
+}
+
+// forgeStoreClaimValues is forgeStoreClaimValue for several columns of one
+// row, written in one UPDATE.
+func forgeStoreClaimValues(t *testing.T, db *sql.DB, rowid int64, columns []string, values []any, ignoreChecks bool) {
+	t.Helper()
+	if len(columns) == 0 || len(columns) != len(values) {
+		t.Fatalf("control: %d columns, %d values", len(columns), len(values))
+	}
 	ctx := context.Background()
 	conn, err := db.Conn(ctx)
 	if err != nil {
@@ -1320,7 +1427,7 @@ func forgeStoreClaimValue(t *testing.T, db *sql.DB, rowid int64, column string, 
 			t.Fatal(err)
 		}
 	}
-	if result, err := tx.Exec(`UPDATE reliable_submit_claims SET `+column+`=? WHERE claim_rowid=?`, value, rowid); err != nil {
+	if result, err := tx.Exec(`UPDATE reliable_submit_claims SET `+strings.Join(columns, `=?, `)+`=? WHERE claim_rowid=?`, append(slices.Clone(values), rowid)...); err != nil {
 		t.Fatal(err)
 	} else if n, err := result.RowsAffected(); err != nil || n != 1 {
 		t.Fatalf("control: forged rows %d %v", n, err)

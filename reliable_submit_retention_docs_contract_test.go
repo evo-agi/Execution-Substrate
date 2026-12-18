@@ -79,7 +79,8 @@ var reliableSubmitRefusalAndExpiry = []struct {
 		"A row written under a binding or envelope key that the expiry was not given, or that is revoked, is counted without being checked and does not expire, whether it holds such evidence or not: expiry computes X under the row's binding key.",
 		"If the expiry cannot read the key registry, it refuses and expires nothing.",
 		"Expiry reports every claim it skipped and how many it could not check, and ES logs one line for each skipped claim and one line with the count.",
-		"A row that gains such evidence after it was checked is left for a later expiry.",
+		// Check 02 of PR #149 (C02-F1): expiry seals only the row it checked.
+		"Expiry seals only the row it checked: a row written since it was read for the check, by a delivery, by another expiry or by a writer of the database file who holds no key, even at the same revision, is left for a later expiry, which checks it again.",
 		"An expired claim answers from its row alone and never reads its custody object.",
 		"It answers only once X verifies under the binding key the resend presents; otherwise it answers an integrity failure.",
 		"A delivery whose receipt or refusal record finds its row expired by a concurrent expiry answers the class that row records, after the same check.",
@@ -104,6 +105,7 @@ var reliableSubmitRefusalAndExpiry = []struct {
 		"a reader recomputes it from the row and refuses a row whose descriptor differs",
 		"kind 10 binds the retention state and reason.",
 		"A row whose evidence was written under a binding or envelope key",
+		"A row that gains such evidence after it was checked is left for a later expiry.",
 	}},
 	{reliableSubmitPersistenceDoc, []string{
 		"Migration 7 extends that exception to the refusal record and expiry, which send nothing",
@@ -223,6 +225,10 @@ func TestReliableSubmitRefusalAndExpiryRejectsUnsafeMutants(t *testing.T) {
 		{"SkipsUnreported", operationalHandoffOwnerDoc, "Expiry reports every claim it skipped and how many it could not check, and ES logs one line for each skipped claim and one line with the count.", "Expiry skips such claims silently."},
 		{"SkipsLoggedOnlyInTotal", operationalHandoffOwnerDoc, "ES logs one line for each skipped claim and one line with the count", "ES logs one line with the count"},
 		{"LateEvidenceExpires", operationalHandoffOwnerDoc, "is left for a later expiry", "expires with the class its row holds"},
+		{"ExpirySealsByRevision", operationalHandoffOwnerDoc, "Expiry seals only the row it checked:", "Expiry seals a row whose revision is unchanged since its check:"},
+		{"SameRevisionRewriteExpires", operationalHandoffOwnerDoc, ", even at the same revision, is left", ", at another revision, is left"},
+		{"KeylessRewriteAfterCheckUnstated", operationalHandoffOwnerDoc, ", by another expiry or by a writer of the database file who holds no key, even", " or by another expiry, even"},
+		{"RewrittenRowNotCheckedAgain", operationalHandoffOwnerDoc, "is left for a later expiry, which checks it again.", "is left for a later expiry, which seals it."},
 		{"TerminalClassTemporary", operationalHandoffOwnerDoc, "for the life of the installation once it expires", "until the window ends again once it expires"},
 		{"TerminalKindOnlyOnAcceptance", operationalHandoffOwnerDoc, "Kind=0 with NULL receipt/ref/time until phase 6 or 7.", "Kind=0 with NULL receipt/ref/time until phase 6."},
 		{"AmbiguousObservationDurable", operationalHandoffOwnerDoc, "No durable ambiguous observation, reconciliation or stage-repair mutation.", "A durable ambiguous observation may be recorded."},

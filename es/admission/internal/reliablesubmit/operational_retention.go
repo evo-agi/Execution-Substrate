@@ -128,10 +128,12 @@ func (c *OperationalCustody) ExpireOperational(ctx context.Context, cutoff time.
 			if err != nil {
 				return operationalTurnResult{kind: OperationalRefused, reason: operationalStorageReason(ctx, err)}
 			}
-			// A claim written since it was checked, by a delivery or by
-			// another expiry, is left for a later turn.
+			// Only the row that was checked is sealed. A claim written since,
+			// by a delivery, by another expiry or by a writer of the file who
+			// holds no key and keeps its revision (check 02 of PR #149,
+			// C02-F1), is left for a later turn, which checks it again.
 			if r.codecVersion != durableClaimCodecVersionOperational || r.retention.state != durableRetentionActive ||
-				!r.updatedAt.Before(cutoff) || r.revision != candidate.revision {
+				!r.updatedAt.Before(cutoff) || r.revision != candidate.revision || !r.equal(candidate.record) {
 				continue
 			}
 			next, err := expiredOperationalRecord(r, now, keys)
@@ -166,10 +168,11 @@ func operationalHoldsTerminalEvidence(r durableClaimRecord) bool {
 }
 
 // operationalExpiryCandidate is a claim selected for the turn, with the
-// revision it was checked at.
+// revision it was checked at and the row that was checked.
 type operationalExpiryCandidate struct {
 	claim    ClaimID
 	revision claimRevision
+	record   durableClaimRecord
 }
 
 // selectOperationalExpiry reads the candidates outside the writer, oldest
@@ -228,7 +231,7 @@ func (c *OperationalCustody) selectOperationalExpiry(ctx context.Context, cutoff
 					continue
 				}
 			}
-			selected = append(selected, operationalExpiryCandidate{claim: record.claim, revision: record.revision})
+			selected = append(selected, operationalExpiryCandidate{claim: record.claim, revision: record.revision, record: record.clone()})
 			if len(selected) == limit {
 				break
 			}
