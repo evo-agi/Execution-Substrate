@@ -632,6 +632,7 @@ func TestRevocationRunbookNamesTrustRecheckTestsThatExist(t *testing.T) {
 		{"TestRevocationRunbookStep5PrintsTheArtifactKeysSubmitWrites", "es/admission/submit_trust_recheck_test.go"},
 		{"TestSubmitRegistersRightAfterTheTrustRecheck", "es/admission/submit_trust_recheck_test.go"},
 		{"TestEGSAndNomadTimeoutsTogetherAreAtMostTheRevocationWaitAllows", "es/config/config_test.go"},
+		{"TestRevocationRunbookCheckKnowsEGSsFieldNames", "egs/app/revocation_runbook_scripts_test.go"},
 	} {
 		if !strings.Contains(runbook, "`"+named.test+"`") {
 			t.Fatalf("the runbook does not name %s", named.test)
