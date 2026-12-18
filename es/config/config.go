@@ -131,9 +131,10 @@ type ConfiguredStaticScriptLiteralDenyEntryConfig struct {
 // that read started before the restart and ends within the EGS timeout, and
 // the Nomad request after it within the Nomad timeout: a run admitted under a
 // revoked list reaches Nomad at most this long after EGS is active again with
-// the new list, plus the time Nomad takes to commit a request ES gave up on.
-// The revocation runbook waits two minutes for both before it lists the runs
-// to cancel.
+// the new list. Nomad can still commit a request ES gave up on for as long as
+// it is slow, with no limit of its own. The revocation runbook waits two
+// minutes for ES's waits before it lists the runs to cancel, and lists them
+// again after Nomad was slow or did not answer.
 const MaxEGSAndNomadTimeoutSeconds = 60
 
 type NomadConfig struct {
