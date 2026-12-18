@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -401,6 +402,82 @@ func TestADirectoryARSCannotOpenToSyncStopsWrites(t *testing.T) {
 				t.Fatalf("after a restart in the same boot: SyncFailure() = %v, withheld %v, want stopped and %v withheld", SyncFailure(), WithheldRegistrations(), wantWithheld)
 			}
 		})
+	}
+}
+
+// The second cause contracts.md section 6 names for a directory ARS cannot
+// open to sync it: the process ran out of file descriptors. The test lowers
+// the soft descriptor limit, takes every free descriptor, and syncs the index
+// directory as the last sync of an index write would after the rename. That
+// stops writes like a failed sync, records the registration under way in
+// the runtime record, and a restart in the same boot withholds it. Under
+// real exhaustion ARS cannot read the boot ID or write the markers either,
+// so the record names no boot and the restart stays stopped until the
+// operator removes it, which is the form for a host whose boot ARS cannot
+// see. Adopted from check 02 of ES #144 (C02-N1). It needs no root and no
+// /proc, so it runs on macOS too.
+func TestADirectoryARSCannotOpenForWantOfDescriptorsStopsWrites(t *testing.T) {
+	useBootID(t, bootA)
+	clearSyncFailure(t)
+	captureLog(t)
+	runtimeDir, storageRoot, indexDir := indexWriteLayout(t)
+	if err := OpenSyncFailureRecords(runtimeDir, storageRoot, indexDir); err != nil {
+		t.Fatal(err)
+	}
+	setPendingRegistration(registrationA)
+	defer setPendingRegistration("")
+
+	var saved syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &saved); err != nil {
+		t.Fatal(err)
+	}
+	// A low soft limit, then every free descriptor below it taken, so that
+	// the next open fails whatever this process already holds.
+	lowered := saved
+	if lowered.Cur > 256 {
+		lowered.Cur = 256
+	}
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &lowered); err != nil {
+		t.Fatal(err)
+	}
+	var fillers []*os.File
+	release := func() {
+		for _, f := range fillers {
+			_ = f.Close()
+		}
+		fillers = nil
+		_ = syscall.Setrlimit(syscall.RLIMIT_NOFILE, &saved)
+	}
+	defer release()
+	for {
+		f, err := os.Open(os.DevNull)
+		if err != nil {
+			if !errors.Is(err, syscall.EMFILE) {
+				t.Fatalf("filling descriptors: %v", err)
+			}
+			break
+		}
+		fillers = append(fillers, f)
+	}
+	syncErr := syncDirectory(indexDir, true)
+	release()
+
+	if !errors.Is(syncErr, syscall.EMFILE) {
+		t.Fatalf("syncDirectory = %v, want the failure to open it for want of descriptors", syncErr)
+	}
+	if SyncFailure() == nil {
+		t.Fatal("ARS writes on after a directory it could not open for want of descriptors")
+	}
+	if marker, found := readRuntimeRecord(t, runtimeDir); !found || marker.FailedRegistration != registrationA {
+		t.Fatalf("runtime record = %+v, %v, want a failure naming registration %s", marker, found, registrationA)
+	}
+
+	setPendingRegistration("")
+	if err := restartARS(t, runtimeDir, storageRoot, indexDir); err != nil {
+		t.Fatal(err)
+	}
+	if SyncFailure() == nil || !reflect.DeepEqual(WithheldRegistrations(), []string{registrationA}) {
+		t.Fatalf("after a restart in the same boot: SyncFailure() = %v, withheld %v, want stopped and [%s]", SyncFailure(), WithheldRegistrations(), registrationA)
 	}
 }
 
