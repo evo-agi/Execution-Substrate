@@ -77,11 +77,11 @@ keys) are in section 18 of
 
 The rules in this section are not ours: each comes with a programming language
 that ES uses, or with that language's standard library or tools, and we cannot
-change it.
-Code that breaks one of them either does not build, or builds and does
-something other than its names suggest. We adopted these rules as rules of this
-repository instead of ignoring them or working around them. Where we add a
-practice of our own on top of one, the text says so.
+change it. We adopted them as rules of this repository instead of ignoring them
+or working around them. Each paragraph describes only the part of a rule that
+ES meets, which may not be the whole rule, and links the language's own
+documentation for the rest. Where we add a practice of our own on top of a
+rule, the text says so.
 
 ### Go
 
@@ -95,47 +95,50 @@ the first letter shows at every use of a name whether it is public. Our own
 practice on top of this rule: a name starts with a lower-case letter unless
 another package needs it, which keeps each package's public surface small and
 lets private code change without breaking other code. Some older names start
-with an upper-case letter although only their own package uses them.
+with an upper-case letter although only their own package uses them. Go's rule:
+[exported identifiers](https://go.dev/ref/spec#Exported_identifiers).
 
-Go's standard JSON package reads and writes only exported fields, so a Go field
-that it maps to a JSON field starts with an upper-case letter. The key in the
-JSON is the name that the field's `json` tag gives, or the Go field name when
-the tag gives none, and a tag of `-` leaves the field out: the Go field `Ready`
-with the tag `json:"ready"` in ES's `GET /health` answer is `ready` in JSON.
-When it reads JSON, the package also accepts a key in any letter case, so
-`READY` fills `Ready` too; this is why ES's configuration loader (`es/config`)
-refuses a key whose letter case differs from the way ES spells it. Under our
-section 1 rule, the JSON name of a request or response field is its
-product-facing name, and its Go field name is an internal Go name.
+The same rule shapes ES's JSON. `Ready`, the Go field behind `ready` in ES's
+`GET /health` answer, starts with an upper-case letter because Go's standard
+JSON package leaves out a field such as `ready`, whose name starts with a
+lower-case letter. The field's tag, `json:"ready"`, sets its JSON key. When it
+reads JSON, the package also matches a key whose letter case differs, so
+`{"READY": true}` sets `Ready` too; this is why ES's configuration loader
+(`es/config`) refuses a key whose letter case differs from the way ES spells it.
+Under our section 1 rule, the JSON name of a request or response field is its
+product-facing name, and its Go field name is an internal Go name. Go's rules:
+[`json.Marshal`](https://pkg.go.dev/encoding/json#Marshal) and
+[`json.Unmarshal`](https://pkg.go.dev/encoding/json#Unmarshal).
 
-A folder named `internal` limits who can import the code in it. Code in or
-below a folder named `internal` can be imported only by code in the folder that
-holds `internal`, or below that folder: code under `es/` can use
-`es/internal/ownershipnorm`, and code under `scripts/` cannot.
+A folder named `internal` limits which code can import the code in it: code
+under `es/` can import `es/internal/ownershipnorm`, and code under `scripts/`
+cannot. Go's rule:
+[internal packages](https://pkg.go.dev/cmd/go#hdr-Internal_packages).
 
-`go test`, Go's test tool, looks for the functions it runs only in files whose
-names end in `_test.go`, and picks them by name. A function named `Test`
-followed by anything but a lower-case letter, such as
-`TestServiceFolderStepsChangeOwnersOnlyThroughDescriptors`, is run as a test.
-The same rule names two other kinds that plain `go test` runs: `Fuzz`, a fuzz
-test such as `FuzzPrefixRule`, which runs on the inputs saved with it, and
-`Example`, an example, which runs when its last comment starts with `Output:`
-or `Unordered output:`. Plain `go test` runs nothing else: a benchmark, named
-`Benchmark` in the same way, runs only when asked for with `-bench`, and a
-function such as `testFolderSteps` never runs. So these function names start
-with an upper-case letter, although no other package calls them. Files whose
-names end in `_test.go` are left out of the regular build.
+`go test`, Go's test tool, finds the tests it runs by their names, in files
+whose names end in `_test.go`, and leaves those files out of the regular build.
+In ES, a test is a function such as
+`TestServiceFolderStepsChangeOwnersOnlyThroughDescriptors`, whose name is
+`Test` followed by an upper-case letter, or a fuzz test such as
+`FuzzPrefixRule`, named the same way with `Fuzz`, which `go test` runs on the
+inputs saved with it. So these names start with an upper-case letter, although
+no other package calls them. One such name is reserved:
+`TestMain(m *testing.M)` is not a test. `go test` calls it instead of running a
+package's tests directly, and the tests run when it calls `m.Run`. Every ES
+test package has one (see `internal/testtmpdir`). A function named otherwise, such as
+`testFolderSteps`, is not a test. Go's rules, also for benchmarks and examples:
+[testing functions](https://pkg.go.dev/cmd/go#hdr-Testing_functions).
 
-A file name can limit where the file builds. When the part of a Go file's name
-before its first dot, less a final `_test`, ends in `_` and the name of an
-operating system, a processor or both, the file is built only for that system
-or processor, even when nothing inside the file says so. Go counts some systems
-as others here: for example, a `_linux` file also builds for Android, and a
-`_darwin` file for iOS (`darwin` is Go's name for macOS). So
-`es/app/nomad_setup_acl_linux_test.go` builds only for Linux and Android, and
-`scripts/remote_alpha_build_volume_ownership_darwin_test.go` only for macOS and
-iOS. Giving a file such an ending by accident limits where it builds, and
-renaming such a file can widen where it builds.
+A file name can limit where the file builds.
+`es/app/nomad_setup_acl_linux_test.go` holds nothing that limits where it
+builds, but its name ends in `_linux` before `_test.go`, which works like a
+`//go:build linux` line in the file. So by default Go builds it for Linux, and
+for Android, which Go counts as Linux, but not for macOS. Likewise, by default
+`scripts/remote_alpha_build_volume_ownership_darwin_test.go` builds for macOS,
+which Go calls `darwin`, and not for Linux. Giving a file such an ending by
+accident can limit where it builds, and renaming such a file can widen where it
+builds. Go's rule:
+[build constraints](https://pkg.go.dev/cmd/go#hdr-Build_constraints).
 
 ## 8. Open naming questions
 
