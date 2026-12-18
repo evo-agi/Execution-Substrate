@@ -379,15 +379,25 @@ confirmation of that view's trust with EGS inside the deadline below.
   (`runtime/debug.ReadBuildInfo`, in its text form): the Go version, the main
   package and module, the dependencies and the build settings, which include
   the git revision. It ends with the SHA-256 of the executable the process
-  runs, read from `/proc/self/exe`. The build information is only what Go
-  reports: Go reads `vcs.modified` from `git status`, which does not show
-  ignored, excluded, assume-unchanged or skip-worktree files, and Go does not
-  record `-overlay`, `-toolexec`, or `-ldflags` under `-trimpath`. The
-  executable's hash is what tells two such builds apart. Only a build of a
-  full git revision without local changes (`vcs=git`, a 40- or 64-character
-  lowercase hexadecimal `vcs.revision`, `vcs.modified=false`) whose
-  executable could be read has a release. Any other build has none, and its
-  content has no digest: it cannot commission or advance. A host without
+  runs, read from `/proc/self/exe`. That hash names the bytes the process
+  started from only if nothing changed the file after the start: Linux refuses
+  to open a running executable for writing through the mount it was started
+  from, but below an overlay mount, such as a container's root file system, a
+  write to the file in the lower directory goes through and is in the hash.
+  Network and FUSE file systems were not tested. The build information is only
+  what Go reports: Go reads `vcs.modified` from `git status`, which does not
+  show ignored, excluded, assume-unchanged or skip-worktree files, and Go does
+  not record `-overlay`, `-toolexec`, or `-ldflags` under `-trimpath`. Nor
+  does it show a dependency edited in the module cache, or code that a
+  `-toolexec` build left in the build cache for later builds. The executable's
+  hash is what tells two such builds apart. Go also stamps a tree inside a
+  git-ignored folder of another checkout, a git worktree there with an
+  uncommitted edit included, with that checkout's revision and
+  `vcs.modified=false`, so the revision in a release is not provenance. Only a
+  build of a full git revision without local changes (`vcs=git`, a 40- or
+  64-character lowercase hexadecimal `vcs.revision`, `vcs.modified=false`)
+  whose executable could be read has a release. Any other build has none, and
+  its content has no digest: it cannot commission or advance. A host without
   `/proc/self/exe`, macOS included, gives no build a release. `NewService`
   reads the release once, at start-up; tests supply a fixed one.
 - **Admission digest** is SHA-256 over the label `ESOHADM3` followed by
@@ -412,8 +422,9 @@ digests for the same configuration. A process of another release finds the
 enabled row's digest different, so Commission refuses it, and only Advance
 enables the domain for it; the advance fences every process of the earlier
 release at its next first-effect cut. Through the executable's hash the
-digest covers the compiled behaviour of the built-in policies: two builds
-present one digest only when their executables are byte for byte the same.
+digest covers the compiled behaviour of the built-in policies: two
+processes present one digest only when the executables they read at start-up
+are byte for byte the same.
 It does not cover what the executable reads when it runs and is not ES's
 configuration: a process of the same executable started with another
 `GODEBUG` setting presents the same digest.
