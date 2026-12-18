@@ -15851,6 +15851,9 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 		"The job's status is what Nomad has been asked to do; an allocation's client status is what the Nomad client that runs it reports.",
 		"A job shows `dead` as soon as Nomad accepts a stop, while its workload can still run: Nomad gives it five seconds after the stop signal by default (ES sets no other kill timeout), and longer if the client cannot act on the stop.",
 		"A run's workload has ended only once each status after `allocations:` on its line is `complete` or `failed`.",
+		// Check 01 of PR #147 (C01-N2): `dead` with `allocations: none` has no
+		// statuses to wait for.
+		"A `dead` job whose line shows `allocations: none` was stopped before Nomad placed it, so it never ran: list once more a few seconds later to see that it stays so.",
 		"`lost` or `unknown` means Nomad has lost touch with the client that runs it: do not count that run as stopped until a later listing shows `complete` or `failed` for it.",
 		"Then run the listing block again until the run's line shows `dead` and each status after `allocations:` is `complete` or `failed`; `dead` alone shows only that Nomad accepted the stop.",
 		"ES counts an allocation that Nomad reports `lost` as terminal too, so check the run's line in the listing block as after a stop on the box.",
