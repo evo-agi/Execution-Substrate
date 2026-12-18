@@ -247,11 +247,11 @@ path accepts, so the caller of every claim it holds. If that evidence does
 not verify, that row never
 expires: it stays active and keeps answering an integrity failure, while the
 other rows of the batch still expire, so such a row never holds expiry back. A
-row written under a binding or envelope key that the expiry
-was not given, or that is revoked, is counted without being checked and does
-not expire, whether it holds such evidence or not: expiry computes X under the
-row's binding key. If the expiry cannot read the key registry, it refuses and expires
-nothing. Expiry reports every claim it skipped and how many it could not
+row written under a binding or envelope key that the expiry was not given, or
+that is revoked, is counted without being checked and does not expire, whether
+it holds such evidence or not: expiry computes X under the row's binding key.
+If the expiry cannot read the key registry, it refuses and expires nothing.
+Expiry reports every claim it skipped and how many it could not
 check, and ES logs one line for each skipped claim and one line with the count.
 A row that gains such evidence after it was checked is left for a later expiry.
 
@@ -259,7 +259,8 @@ An expired claim answers from its row alone and never reads its custody
 object. It answers only once X verifies under the binding key the resend
 presents; otherwise it answers an integrity failure. A delivery whose receipt
 or refusal record finds its row expired by a concurrent expiry answers the
-class that row records, after the same check. A resend of the same body gets the class the row records: `accepted`
+class that row records, after the same check. A resend of the same body gets
+the class the row records: `accepted`
 for phase 6; `rejected` for phase 7 and for a row without a dispatch marker,
 whose registration was never sent; `unknown` for a marked row with neither a
 receipt nor a refusal record. Another body under the same key is a conflict,

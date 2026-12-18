@@ -1535,6 +1535,10 @@ func TestOperationalRetentionRecordValidation(t *testing.T) {
 		if operationalExpiryAuthentic(other, expired) {
 			t.Fatal("an expired record is authentic under other keys")
 		}
+		sameBinding, err := NewPrivateReplayKeys(f.keys.bindingID, f.keys.binding[:], other.envelopeID, other.envelope[:])
+		if err != nil || operationalExpiryAuthentic(sameBinding, expired) {
+			t.Fatalf("an expired record is authentic under its binding key with another envelope key: %v", err)
+		}
 		if _, err := expiredOperationalRecord(expired, now, f.keys); err == nil {
 			t.Fatal("an expired record expired again")
 		}
