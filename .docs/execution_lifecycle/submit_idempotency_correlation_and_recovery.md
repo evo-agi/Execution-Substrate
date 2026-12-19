@@ -1230,7 +1230,10 @@ bounded privacy and independent-assurance refinement: three governed retention
 logs contain only `es result retention failed run_id=%s` and the validated run
 ID; selected structured Nomad control JSON is bounded to 256 KiB and one
 compatible document; job summaries remain explicitly unbounded but
-one-document because caller-environment aggregates remain unbounded; and
+one-document because no rule bounds Nomad's echo of the job, which carries
+ES's own job fields and environment entries besides caller-environment
+aggregates (those are bounded by the 256 KiB `:prepare` and `:submit` request
+body); and
 successful authenticated public Logs remain unbounded opaque workload output.
 Non-success Nomad bodies are not public or ordinary-log diagnostics. B2 does
 not select a universal provider-response or workload-output limit.

@@ -34,6 +34,7 @@ const (
 	codeDependencyError  = "artifact_registry_unavailable"
 	codePublishForbidden = "publish_forbidden"
 	codeArtifactConflict = "artifact_fact_conflict"
+	codeRequestTooLarge  = "request_too_large"
 	builderServiceName   = "artifact-governance"
 
 	// maxRegistryAnswerBytes is the most AGS reads of any answer body from
@@ -42,6 +43,26 @@ const (
 	// is cut there, so a registry that answers without end cannot make AGS
 	// buffer it.
 	maxRegistryAnswerBytes = 64 << 10
+
+	// MaxMetadataBytes is the most AGS accepts of a publish request's parts
+	// other than its payload, its artifact, publication and admission,
+	// together and as sent, white space included. AGS signs all of them into
+	// the artifact's evidence, which may be no longer than
+	// arscontract.MaxJSONBlobBytes. DecodeRequest refuses longer parts before
+	// it decodes them, so what AGS builds from them stays a small multiple of
+	// this bound.
+	MaxMetadataBytes = arscontract.MaxJSONBlobBytes
+
+	// maxRequestFramingBytes is the room a publish request has besides its
+	// payload's base64 and its other parts: their four keys, the punctuation
+	// between them and white space around them.
+	maxRequestFramingBytes = 4 << 10
+
+	// MaxRequestBytes is the most AGS reads of a publish request: room for a
+	// payload of arscontract.MaxBlobBytes in base64 (padded, four bytes for
+	// every three), MaxMetadataBytes for the other parts, and
+	// maxRequestFramingBytes for the rest.
+	MaxRequestBytes = (arscontract.MaxBlobBytes+2)/3*4 + MaxMetadataBytes + maxRequestFramingBytes
 )
 
 var labeledSHA256DigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
@@ -63,6 +84,7 @@ type dependencyHealthResponse struct {
 }
 
 type blobUpload struct {
+	name   string
 	digest string
 	data   []byte
 }
@@ -185,12 +207,25 @@ func (s *Service) Publish(ctx context.Context, caller CallerIdentity, req Publis
 	}
 	descriptorDigest := digestBytes(descriptorBytes)
 
-	uploads := []blobUpload{
-		{digest: payloadDigest, data: validation.payloadBytes},
-		{digest: evidenceDigest, data: evidenceBytes},
-		{digest: manifestDigest, data: manifestBytes},
-		{digest: discoveryDigest, data: discoveryBytes},
-		{digest: descriptorDigest, data: descriptorBytes},
+	jsonBlobs := []blobUpload{
+		{name: "evidence", digest: evidenceDigest, data: evidenceBytes},
+		{name: "manifest", digest: manifestDigest, data: manifestBytes},
+		{name: "discovery record", digest: discoveryDigest, data: discoveryBytes},
+		{name: "descriptor", digest: descriptorDigest, data: descriptorBytes},
+	}
+	uploads := append([]blobUpload{{name: "payload", digest: payloadDigest, data: validation.payloadBytes}}, jsonBlobs...)
+
+	// The artifact registry stores no blob longer than
+	// arscontract.MaxBlobBytes, and ES reads no evidence or discovery record
+	// longer than arscontract.MaxJSONBlobBytes, so AGS uploads nothing of a
+	// publish with a longer payload or a longer JSON blob.
+	if int64(len(validation.payloadBytes)) > arscontract.MaxBlobBytes {
+		return PublishResult{}, payloadTooLarge(len(validation.payloadBytes))
+	}
+	for _, blob := range jsonBlobs {
+		if int64(len(blob.data)) > arscontract.MaxJSONBlobBytes {
+			return PublishResult{}, jsonBlobTooLarge(blob)
+		}
 	}
 
 	for _, upload := range uploads {
@@ -215,6 +250,48 @@ func (s *Service) Publish(ctx context.Context, caller CallerIdentity, req Publis
 		ManifestDigest:   manifestDigest,
 		PayloadDigest:    payloadDigest,
 	}, nil
+}
+
+// RequestTooLarge is the publish error for a request longer than
+// MaxRequestBytes, which AGS refuses before it decodes it.
+func RequestTooLarge() *Error {
+	return &Error{
+		Status:  http.StatusRequestEntityTooLarge,
+		Code:    codeRequestTooLarge,
+		Message: fmt.Sprintf("the publish request is longer than the %d bytes AGS reads of one, which leave room for an artifact payload of at most %d bytes and %d bytes of artifact, publication and admission; publish a smaller payload or a shorter artifact type, output ID, runtime interface and policy decisions", MaxRequestBytes, arscontract.MaxBlobBytes, MaxMetadataBytes),
+	}
+}
+
+// metadataTooLarge is the publish error for a request whose parts other
+// than its payload are longer than MaxMetadataBytes, which AGS refuses
+// before it decodes them.
+func metadataTooLarge() *Error {
+	return &Error{
+		Status:  http.StatusRequestEntityTooLarge,
+		Code:    codeRequestTooLarge,
+		Message: fmt.Sprintf("the artifact, publication and admission of the publish request are longer than the %d bytes AGS reads of them; publish with a shorter artifact type, output ID, runtime interface and policy decisions", MaxMetadataBytes),
+	}
+}
+
+// payloadTooLarge is the publish error for a payload of size bytes, longer
+// than the artifact registry stores as one blob.
+func payloadTooLarge(size int) *Error {
+	return &Error{
+		Status:  http.StatusRequestEntityTooLarge,
+		Code:    codeRequestTooLarge,
+		Message: fmt.Sprintf("the artifact payload is %d bytes, more than the %d bytes the artifact registry stores as one blob; publish a smaller payload", size, arscontract.MaxBlobBytes),
+	}
+}
+
+// jsonBlobTooLarge is the publish error for a publish one of whose JSON
+// blobs, which AGS builds from the request's metadata, is longer than
+// arscontract.MaxJSONBlobBytes.
+func jsonBlobTooLarge(upload blobUpload) *Error {
+	return &Error{
+		Status:  http.StatusRequestEntityTooLarge,
+		Code:    codeRequestTooLarge,
+		Message: fmt.Sprintf("the artifact %s AGS builds from this request is %d bytes, more than the %d bytes AGS publishes of it, the most ES reads of an artifact's evidence or discovery record; publish with a shorter artifact type, output ID, runtime interface and policy decisions", upload.name, len(upload.data), arscontract.MaxJSONBlobBytes),
+	}
 }
 
 // registrationError is the publish error for a registration the artifact
