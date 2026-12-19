@@ -181,14 +181,9 @@ func TestTheFileSystemCheckReadsTheRealFileSystem(t *testing.T) {
 		t.Fatal("statFileSystem is not fileSystemOf")
 	}
 	dir := newFolder(t)
+	// The package builds only for Linux and macOS: fileSystemOf has no
+	// other implementation.
 	refused := map[string]string{"linux": "/proc", "darwin": "/dev"}[runtime.GOOS]
-	if refused == "" {
-		// fileSystemOf reads no type on other systems, so it refuses all.
-		if err := checkFileSystem(dir, "x"); !errors.Is(err, ErrUnsafe) {
-			t.Fatalf("on %s the test folder was accepted: %v", runtime.GOOS, err)
-		}
-		return
-	}
 	if err := checkFileSystem(dir, "x"); err != nil {
 		t.Fatalf("the test folder %s: %v", dir, err)
 	}
