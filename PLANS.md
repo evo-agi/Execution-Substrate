@@ -113,7 +113,7 @@ The current reopened-seam plan is complete only when all of the following are tr
 - The new shared kernel or contract layer is settled and explicitly documented.
 - AGS and ARS no longer force the old artifact publication and retrieval choreography by default.
 - ES no longer depends on the current inherited core grammar for its public admission and execution model.
-- EGS and CGS have clearly defined policy and authorization ownership.
+- Policy and authorization ownership is clearly defined, and CGS, which is retired, has been removed.
 - The workload-zone Vault runtime-config reference and blob surface has a clearly justified long-term owner.
 - Runtime identity and execution handoff have explicit ownership and no unresolved dependency on current incidental path conventions.
 - Any retained compatibility edges are documented as temporary, with removal conditions.
@@ -481,25 +481,22 @@ slices and the compatibility edges they keep, is in
 
 Purpose:
 
-- Re-derive policy ownership across EGS and CGS.
+- Re-derive policy ownership across EGS and the services that remain. CGS is retired (Workstream D decision record), so no duty goes to it and its code is removed.
 - Decide what belongs to trust publication, what belongs to authorization, and what belongs nowhere in the long-term architecture.
-- Reassess the current `id.conf` policy model, authorize DTO, and remaining policy/trust ownership seams.
+- Reassess the remaining policy/trust ownership seams. The current `id.conf` policy model and authorize DTO are CGS's and go with it.
 
 Target files and packages:
 
 - `egs/api/`
 - `egs/contract/`
 - `egs/sign/`
-- `cgs/api/`
-- `cgs/policy/`
-- `cgs/config/`
-- `cgs/app/`
+- `cgs/api/`, `cgs/policy/`, `cgs/config/`, `cgs/app/` and `cmd/cgs`, to remove them
 
 Success condition:
 
 - Policy publication and authorization ownership are explicit.
-- EGS and CGS no longer carry accidental compatibility behavior without documented ownership.
-- The current `id.conf` and authorize shape are either intentionally retained, replaced, or explicitly downgraded to temporary compatibility edges.
+- EGS no longer carries accidental compatibility behavior without documented ownership, and CGS is removed.
+- The current `id.conf` and authorize shape are removed with CGS. Until then they stay CGS v1 compatibility, as D1b and D1d keep them.
 - ES can consume policy and authorization outputs through designed contracts rather than through legacy compatibility DTOs.
 
 Dependencies:
@@ -558,8 +555,6 @@ Target files and packages:
 - `es/admission/runtimeidentity.go`
 - `es/admission/submit.go`
 - `es/config/`
-- `cgs/api/types.go`
-- `cgs/config/`
 - `.docs/system_overview/capability_probing.md`
 - `.docs/execution_lifecycle/`
 

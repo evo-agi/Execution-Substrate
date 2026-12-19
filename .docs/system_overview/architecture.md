@@ -274,7 +274,6 @@ These are current architectural absences, not omissions to fill automatically.
 - AGS currently owns publication plus evidence and fact assembly for the active artifact model, which makes its publish surface a high-pressure architectural seam.
 - ES currently carries the main request and runtime handoff composition burden, though its submit-side package resolution and staging conventions now live behind one explicit internal execution-package layout instead of drifting across helpers.
 - EGS currently publishes a specific runtime-trust form that directly shapes execution-time enforcement.
-- CGS currently exposes an authorize and policy-input shape closely tied to explicit `id.conf` subject records and caller/workload identity interpretation.
 - Runtime identity handoff currently depends on reserved runtime workspace and path conventions that are active but not settled.
 
 ## 9. Temporary compatibility-heavy conventions
@@ -322,7 +321,6 @@ This file should stay architectural and top-level. It should not absorb detailed
 - The publication and fact-assembly shape of AGS
 - The admission, package-resolution, and runtime-handoff shape of ES
 - The policy-publication shape of EGS
-- The authorize and policy-input shape of CGS
 - The current runtime identity handoff conventions
 - The long-term runtime-identity owner, helper/root/task-user model, SPIRE
   selector posture, Vault posture, and reserved-path architecture
