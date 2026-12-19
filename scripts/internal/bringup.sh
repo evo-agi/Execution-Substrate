@@ -479,7 +479,7 @@ wait_for_nomad_leader() {
   local leader=""
 
   while ((SECONDS < deadline)); do
-    if leader="$(nomad_curl --fail --silent "${NOMAD_ADDR}/v1/status/leader" 2>/dev/null)" && [[ "${leader}" =~ ^\"[^\"]+\"$ ]]; then
+    if leader="$(nomad_curl --fail --silent "${NOMAD_ADDR}/v1/status/leader" 2>/dev/null)" && (LC_ALL=C; [[ "${leader}" =~ ^\"[^\"]+\"$ ]]); then
       return 0
     fi
     sleep 1
