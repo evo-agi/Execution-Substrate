@@ -83,11 +83,11 @@ ROOT_STEP = os.path.join(HERE, "go_test_as_root.py")
 WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go.yml")
 # SHA-256 of that file as it was last reviewed. See
 # test_the_workflow_file_is_the_text_that_was_reviewed.
-WORKFLOW_SHA256 = "e65dd2a2f44b0c760a2805b5d54539f385e2431531dbd6efb73feac307238ba7"
+WORKFLOW_SHA256 = "cba100a31578675c012ea79083937d42da4cb6617d80dc561f0a739bba5ecc0f"
 # The workflow that runs the gate on macOS, and its SHA-256 as it was last
 # reviewed. See MacOSWorkflowKeepsWhatTheGateDependsOn.
 MACOS_WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go-macos.yml")
-MACOS_WORKFLOW_SHA256 = "60254e5bd07b81c970cce4fda04539545e6861f179d4f178991b6e03aa965304"
+MACOS_WORKFLOW_SHA256 = "cd6f92b62c04781a520e6ef7598fab139cb165a94da922ad3012fee9ea9e1c15"
 
 PASS = "pass"
 FAIL = "fail"
@@ -4227,14 +4227,19 @@ class Sharded:
 
 
 def run_shards(packages, listing, shards, names=None, jobs=JOBS_PASSED, tamper=None,
-               pattern="./...", gate=None, go=None):
+               pattern="./...", gate=None, go=None, event=None):
     """Run each named shard of the shard file text in a new module that is a
     git repository with one commit, then combine. names defaults to every
     shard of the file. jobs is what GO_TEST_GATE_JOBS holds, None for no
     such variable. tamper, when given, is called with the directory of the
     records, the module and the list file before combine runs. go, as for
     run_gate, is the text of a script that stands in for the go command in
-    the shards. Returns a Sharded."""
+    the shards. event is what GitHub Actions says of the run for combine: a
+    pair of GITHUB_EVENT_NAME and the payload, a dict written as JSON, a
+    str written as it is, None for no file at GITHUB_EVENT_PATH, or
+    NO_EVENT_PATH for no such variable. Without
+    event, combine sees neither variable, also when this self-check itself
+    runs in a workflow. Returns a Sharded."""
     result = Sharded()
     with tempfile.TemporaryDirectory() as root:
         module = os.path.join(root, "module")
@@ -4300,6 +4305,17 @@ def run_shards(packages, listing, shards, names=None, jobs=JOBS_PASSED, tamper=N
         environment.pop("GO_TEST_GATE_JOBS", None)
         if jobs is not None:
             environment["GO_TEST_GATE_JOBS"] = jobs if isinstance(jobs, str) else json.dumps(jobs)
+        environment.pop("GITHUB_EVENT_NAME", None)
+        environment.pop("GITHUB_EVENT_PATH", None)
+        if event is not None:
+            name, payload = event
+            if name is not None:
+                environment["GITHUB_EVENT_NAME"] = name
+            if payload is not NO_EVENT_PATH:
+                environment["GITHUB_EVENT_PATH"] = os.path.join(root, "event.json")
+            if payload is not None and payload is not NO_EVENT_PATH:
+                with open(environment["GITHUB_EVENT_PATH"], "w") as handle:
+                    handle.write(payload if isinstance(payload, str) else json.dumps(payload))
         done = subprocess.run(
             [sys.executable, "-I", "-B", program, "combine", list_path, pattern, shards_path,
              records],
@@ -4507,6 +4523,109 @@ class ShardFileIsTakenLiterally(unittest.TestCase):
         for name in ("other", "Rest", "*"):
             with self.subTest(name=name):
                 self.refused("rest *\n", "has no shard %r" % name, name=name)
+
+
+# For run_shards: a run whose GITHUB_EVENT_PATH is not set.
+NO_EVENT_PATH = object()
+JOBS_SKIPPED = {"check": {"result": "skipped", "outputs": {}},
+                "shard": {"result": "skipped", "outputs": {}}}
+DRAFT = ("pull_request", {"action": "synchronize", "pull_request": {"number": 1, "draft": True}})
+
+
+class CombinePassesADraftOnlyWhenItsGateWasSkipped(unittest.TestCase):
+    """combine passes a run with no records only when every job before it
+    was skipped and the event is a pull request that GitHub marks as a
+    draft. Everything else takes the usual checks."""
+
+    def combined(self, jobs, event, names=()):
+        return run_shards(SHARDED, SHARDED_LIST, SHARDED_SHARDS, names=list(names), jobs=jobs,
+                          event=event)
+
+    def test_a_draft_whose_jobs_were_all_skipped_passes(self):
+        # The jobs in the other order than the message names them: the
+        # message sorts them, whatever order GitHub writes them in.
+        result = self.combined(dict(reversed(list(JOBS_SKIPPED.items()))), DRAFT)
+        self.assertEqual(result.combined, 0, result.combine_output)
+        self.assertEqual(
+            result.combine_output,
+            "test gate shards: a draft pull request, so the jobs check, shard were skipped on "
+            "purpose; the gate runs when the pull request is marked ready for review\n",
+        )
+
+    def test_skipped_jobs_of_any_other_run_are_refused(self):
+        ready = {"pull_request": {"number": 1, "draft": False}}
+        for label, event in (
+            ("not a draft", ("pull_request", ready)),
+            ("no draft key", ("pull_request", {"pull_request": {"number": 1}})),
+            ("draft as a string", ("pull_request", {"pull_request": {"draft": "true"}})),
+            ("draft as a number", ("pull_request", {"pull_request": {"draft": 1}})),
+            ("draft outside pull_request", ("pull_request", {"draft": True})),
+            ("pull_request not an object", ("pull_request", {"pull_request": True})),
+            ("payload not an object", ("pull_request", "[true]")),
+            ("payload not JSON", ("pull_request", "{")),
+            ("no payload file", ("pull_request", None)),
+            ("no payload path", ("pull_request", NO_EVENT_PATH)),
+            ("merge queue", ("merge_group", {"merge_group": {"head_sha": "0" * 40}})),
+            ("a draft's payload under another event", ("push", DRAFT[1])),
+            ("pull_request_target", ("pull_request_target", DRAFT[1])),
+            ("no event name", (None, DRAFT[1])),
+            ("no event at all", None),
+        ):
+            with self.subTest(label=label):
+                result = self.combined(JOBS_SKIPPED, event)
+                self.assertEqual(result.combined, 1, result.combine_output)
+                found = re.findall(r"(?m)^::error::test gate shards: (.*)$", result.combine_output)
+                self.assertIn("the job check ended with skipped, not success", found)
+                self.assertIn("the job shard ended with skipped, not success", found)
+                self.assertNotIn("a draft pull request", result.combine_output)
+
+    def test_a_draft_whose_jobs_did_not_all_skip_takes_the_usual_checks(self):
+        for state in ("success", "failure", "cancelled", None):
+            with self.subTest(state=state):
+                jobs = dict(JOBS_SKIPPED, shard={"result": state, "outputs": {}})
+                result = self.combined(jobs, DRAFT)
+                self.assertEqual(result.combined, 1, result.combine_output)
+                self.assertIn("::error::test gate shards: the job check ended with skipped, not success",
+                              result.combine_output)
+                self.assertNotIn("a draft pull request", result.combine_output)
+        for jobs, problem in (
+            ({}, "GO_TEST_GATE_JOBS does not hold what the workflow says of the jobs before this one"),
+            ({"check": "skipped"}, "the job check ended with None, not success"),
+            ({"check": {"result": "skipped"}, "shard": "skipped"}, "the job shard ended with None, not success"),
+        ):
+            with self.subTest(jobs=jobs):
+                result = self.combined(jobs, DRAFT)
+                self.assertEqual(result.combined, 1, result.combine_output)
+                self.assertIn("::error::test gate shards: " + problem, result.combine_output)
+                self.assertNotIn("a draft pull request", result.combine_output)
+
+    def test_a_draft_is_refused_a_wrong_shard_file_as_any_run(self):
+        # combine reads the list and the shard file before it looks at the
+        # draft, so a draft whose shard file is wrong ends with status 2 too.
+        for shards, reason in (("rest *\nrest gate:synth/a\n", "repeats the shard rest"),
+                               ("one gate:synth/a\n", "has no line whose unit is '*'")):
+            with self.subTest(shards=shards):
+                result = run_shards(SHARDED, SHARDED_LIST, shards, names=[], jobs=JOBS_SKIPPED, event=DRAFT)
+                self.assertEqual(result.combined, 2, result.combine_output)
+                self.assertRegex(result.combine_output, r"(?m)^::error::test gate list: .*" + re.escape(reason))
+                self.assertNotIn("a draft pull request", result.combine_output)
+
+    def test_a_draft_is_refused_a_wrong_list_as_any_run(self):
+        # The same holds for the list: a draft whose list is wrong ends with
+        # status 2, and combine names the list's problem, not the draft.
+        for listing, why in (("synth/a Test.*\n", "a pattern in place of a test name"),
+                             ("synth/a TestListed\nsynth/a TestListed\n", "a repeated entry")):
+            with self.subTest(why=why):
+                result = run_shards(SHARDED, listing, SHARDED_SHARDS, names=[], jobs=JOBS_SKIPPED, event=DRAFT)
+                self.assertEqual(result.combined, 2, result.combine_output)
+                self.assertRegex(result.combine_output, r"(?m)^::error::test gate list: ")
+                self.assertNotIn("a draft pull request", result.combine_output)
+
+    def test_a_draft_whose_gate_ran_and_passed_passes_on_its_records(self):
+        result = run_shards(SHARDED, SHARDED_LIST, SHARDED_SHARDS, event=DRAFT)
+        self.assertEqual(result.combined, 0, result.combine_output)
+        self.assertIn("test gate shards passed", result.combine_output)
+        self.assertNotIn("a draft pull request", result.combine_output)
 
 
 class CombineChecksThatEveryUnitRanOnce(unittest.TestCase):
@@ -5690,8 +5809,9 @@ class WorkflowChecks:
         # its time is up. Each class below names its events.
         self.assertEqual(workflow_triggers(self.raw), self.triggers)
         # The same block as the file writes it: each event at the level of
-        # the events, a branch filter under push only, and nothing else
-        # before the blank line that ends the block.
+        # the events, only the filters that the class names under them (a
+        # branch filter under push, the types of pull_request), and nothing
+        # else before the blank line that ends the block.
         self.assertIn("\non:\n" + self.trigger_block + "\n", self.raw.decode("utf-8"))
 
     def test_no_default_shell_or_folder_changes_how_a_run_step_runs(self):
@@ -5758,20 +5878,23 @@ class WorkflowChecks:
     def test_the_jobs_are_the_check_the_shards_and_the_required_check(self):
         self.assertEqual([job for job, _ in self.jobs], ["check", "shard", "test"])
 
-    def test_no_step_may_fail_and_only_the_required_check_is_conditional(self):
-        # No line in the plain style allows a step to fail or makes one
-        # conditional, but the one that makes the required check run
-        # whatever happened before it. Other spellings are caught by the hash.
+    def test_no_step_may_fail_and_only_the_named_jobs_are_conditional(self):
+        # No line in the plain style allows a step to fail or makes a step
+        # conditional. A job is conditional only as the class names it, as a
+        # key of the job itself: the required check runs whatever happened
+        # before it, and the jobs of a workflow that skips its gate on a
+        # draft carry exactly that condition. Other spellings are caught by
+        # the hash.
+        keys = dict(workflow_jobs(self.raw, keys_only=True))
         for job, lines in self.jobs:
             for line in lines:
                 with self.subTest(job=job, line=line):
                     self.assertFalse(line.startswith(("continue-on-error:", "- continue-on-error:")), line)
-                    if job != "test":
-                        self.assertFalse(line.startswith(("if:", "- if:")), line)
-        self.assertEqual(
-            [line for line in self.job["test"] if line.startswith(("if:", "- if:"))],
-            ["if: always()"],
-        )
+            with self.subTest(job=job):
+                conditions = self.conditions.get(job, [])
+                self.assertEqual([line for line in lines if line.startswith(("if:", "- if:"))], conditions)
+                self.assertEqual([line for line in keys[job] if line.startswith("if:")], conditions)
+        self.assertEqual(self.conditions["test"], ["if: always()"])
 
     def test_the_required_check_needs_every_other_job_and_runs_whatever_happened(self):
         # A job that a workflow skips counts as passed for a required check.
@@ -5903,6 +6026,8 @@ class WorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
     # the push run is a second run of the commit that the queue merged.
     triggers = ["pull_request:", "merge_group:", "push:", "branches:", "- trunk_dev"]
     trigger_block = "  pull_request:\n  merge_group:\n  push:\n    branches:\n      - trunk_dev\n"
+    # Every job but the required check runs on every event, drafts included.
+    conditions = {"test": ["if: always()"]}
     check_shards = []
     limits = {"check": 30, "shard": 120, "test": 10}
     environment = ["AWS_EC2_METADATA_DISABLED", "ENVIRONMENT_ONLY_TESTS", "GATE_SHARD", "GATE_SHARDS",
@@ -6129,8 +6254,15 @@ class MacOSWorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
     # Pull requests and the merge queue only. trunk_dev moves only to a
     # commit on which the queue's run passed, and a push run would test it
     # again and take macOS runners from the next pull request in the queue.
-    triggers = ["pull_request:", "merge_group:"]
-    trigger_block = "  pull_request:\n  merge_group:\n"
+    # A pull request runs also when it is marked ready for review, on top of
+    # GitHub's default types, so that a draft's skipped gate runs then.
+    triggers = ["pull_request:", "types: [opened, synchronize, reopened, ready_for_review]", "merge_group:"]
+    trigger_block = "  pull_request:\n    types: [opened, synchronize, reopened, ready_for_review]\n  merge_group:\n"
+    # The gate's jobs are skipped for a draft pull request only, and the
+    # required check runs whatever happened.
+    conditions = {"check": ["if: github.event.pull_request.draft != true"],
+                  "shard": ["if: github.event.pull_request.draft != true"],
+                  "test": ["if: always()"]}
     # The self-check runs in the job of this shard, after it, so that a run
     # takes one macOS runner fewer.
     check_shards = ["scripts-gate"]

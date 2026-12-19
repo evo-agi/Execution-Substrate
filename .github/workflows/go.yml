@@ -247,7 +247,14 @@ jobs:
       # SPIRE file against the unsigned checksum file of its GitHub release.
       # The SPIRE value comes from scripts/internal/spire_release.sha256, the
       # pin file that the supported-local setup scripts check SPIRE against,
-      # so CI and those scripts accept the same file.
+      # so CI and those scripts accept the same file. The step reads that
+      # file as text and sources no script: it writes GITHUB_PATH and
+      # GITHUB_ENV, so it runs nothing that the self-check does not hold
+      # (backlog CI-SPIRE-SOURCE). Like the scripts' reader, it refuses the
+      # file when any line is not a SHA-256, two spaces and a file name, and
+      # wants exactly one line for the file; es/app's
+      # TestCIReadsTheSPIREPinFileAsTheScriptsDo runs these lines next to
+      # that reader.
       - name: Install Nomad, Vault and SPIRE
         run: |
           set -euo pipefail
@@ -259,9 +266,10 @@ jobs:
           }
           fetch https://releases.hashicorp.com/nomad/2.1.1/nomad_2.1.1_linux_amd64.zip nomad.zip 073084f7690fdaea756ff1eff8b669b25c3a6c17778f19ae0c47606973ed3f39
           fetch https://releases.hashicorp.com/vault/2.2.2/vault_2.2.2_linux_amd64.zip vault.zip 5700edf139113609962fe371af7d2a53de8ecb720d545dc39b43de204515d3c4
-          source scripts/internal/spire_release.sh
-          spire_sha256="$(spire_release_pinned_sha256 spire-1.14.4-linux-amd64-musl.tar.gz)"
-          fetch https://github.com/spiffe/spire/releases/download/v1.14.4/spire-1.14.4-linux-amd64-musl.tar.gz spire.tar.gz "$spire_sha256"
+          if LC_ALL=C grep -E -v -x '[0-9a-f]{64}  [^[:space:]/]+' scripts/internal/spire_release.sha256 >/dev/null; then echo "::error::scripts/internal/spire_release.sha256 has a line that is not a SHA-256, two spaces and a file name" >&2; exit 1; fi
+          spire_pin="$(LC_ALL=C grep -E -x '[0-9a-f]{64}  spire-1\.14\.4-linux-amd64-musl\.tar\.gz' scripts/internal/spire_release.sha256)" || { echo "::error::scripts/internal/spire_release.sha256 has no line for spire-1.14.4-linux-amd64-musl.tar.gz" >&2; exit 1; }
+          case "$spire_pin" in *$'\n'*) echo "::error::scripts/internal/spire_release.sha256 pins spire-1.14.4-linux-amd64-musl.tar.gz more than once" >&2; exit 1 ;; esac
+          fetch https://github.com/spiffe/spire/releases/download/v1.14.4/spire-1.14.4-linux-amd64-musl.tar.gz spire.tar.gz "${spire_pin%%  *}"
           unzip -q "$tools/download/nomad.zip" nomad -d "$tools/bin"
           unzip -q "$tools/download/vault.zip" vault -d "$tools/bin"
           echo "$tools/bin" >> "$GITHUB_PATH"

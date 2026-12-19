@@ -141,6 +141,9 @@ remote_alpha_host_firewall_settings_file_state="not read"
 # must belong to root and not be writable by group or others.
 remote_alpha_host_firewall_load_settings_file() {
   local path line name value var lineno=0 count=0 overridden="" seen=" " owner_mode
+  # Every regular expression below matches in the C locale, where [A-Z_] is
+  # ASCII only; elsewhere the C library's collation lets other letters in.
+  local LC_ALL=C
   : "${REMOTE_ALPHA_HOST_FIREWALL_SETTINGS_FILE:=${REMOTE_ALPHA_HOST_FIREWALL_STATE_DIR:-/etc/execution-substrate/host-firewall}/settings.env}"
   export REMOTE_ALPHA_HOST_FIREWALL_SETTINGS_FILE
   path="${REMOTE_ALPHA_HOST_FIREWALL_SETTINGS_FILE}"
@@ -332,15 +335,20 @@ remote_alpha_host_firewall_require_commands() {
 }
 
 remote_alpha_host_firewall_validate_numbers() {
-  if [[ ! "${REMOTE_ALPHA_HOST_FIREWALL_ROLLBACK_SECONDS}" =~ ^[0-9]{2,4}$ ]] \
-    || (( REMOTE_ALPHA_HOST_FIREWALL_ROLLBACK_SECONDS < 60 || REMOTE_ALPHA_HOST_FIREWALL_ROLLBACK_SECONDS > 1800 )); then
+  # The value is taken only when the arithmetic says it is in range, so an
+  # arithmetic error refuses it. 10# reads a leading 0 as decimal, not octal,
+  # and the C locale keeps [0-9] to ASCII digits. Later steps get the value
+  # as a plain decimal number.
+  if ! { (LC_ALL=C; [[ "${REMOTE_ALPHA_HOST_FIREWALL_ROLLBACK_SECONDS}" =~ ^[0-9]{2,4}$ ]]) \
+    && (( 10#${REMOTE_ALPHA_HOST_FIREWALL_ROLLBACK_SECONDS} >= 60 && 10#${REMOTE_ALPHA_HOST_FIREWALL_ROLLBACK_SECONDS} <= 1800 )); }; then
     remote_alpha_host_firewall_die "REMOTE_ALPHA_HOST_FIREWALL_ROLLBACK_SECONDS must be 60 to 1800"
     return 1
   fi
+  REMOTE_ALPHA_HOST_FIREWALL_ROLLBACK_SECONDS=$((10#${REMOTE_ALPHA_HOST_FIREWALL_ROLLBACK_SECONDS}))
   local path
   for path in "${REMOTE_ALPHA_HOST_FIREWALL_STATE_DIR}" "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}" "${REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR}" \
     "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_CONFIG}" "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_DROP_IN}"; do
-    if [[ ! "${path}" =~ ^/[A-Za-z0-9_./-]+$ || "${path}" == *"/../"* || "${path}" == */.. ]]; then
+    if (LC_ALL=C; [[ ! "${path}" =~ ^/[A-Za-z0-9_./-]+$ || "${path}" == *"/../"* || "${path}" == */.. ]]); then
       remote_alpha_host_firewall_die "${path} is not a plain absolute path"
       return 1
     fi
@@ -349,7 +357,7 @@ remote_alpha_host_firewall_validate_numbers() {
     remote_alpha_host_firewall_die "REMOTE_ALPHA_HOST_FIREWALL_SSHD_DROP_IN must end in .conf"
     return 1
   fi
-  if [[ ! "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_SERVICE}" =~ ^[A-Za-z0-9@_.-]+\.service$ ]]; then
+  if (LC_ALL=C; [[ ! "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_SERVICE}" =~ ^[A-Za-z0-9@_.-]+\.service$ ]]); then
     remote_alpha_host_firewall_die "REMOTE_ALPHA_HOST_FIREWALL_SSHD_SERVICE must be a unit name ending in .service"
     return 1
   fi
@@ -1094,7 +1102,7 @@ remote_alpha_host_firewall_probe() {
   remote_alpha_host_firewall_require_root || return 1
   remote_alpha_host_firewall_require_commands nft ip docker nsenter python3 || return 1
   image="${REMOTE_ALPHA_HOST_FIREWALL_PROBE_IMAGE}"
-  if [[ -z "${image}" || ! "${image}" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]]; then
+  if (LC_ALL=C; [[ -z "${image}" || ! "${image}" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]]); then
     remote_alpha_host_firewall_die "REMOTE_ALPHA_HOST_FIREWALL_PROBE_IMAGE must name a local image that contains sleep"
     return 1
   fi
@@ -1129,7 +1137,7 @@ remote_alpha_host_firewall_probe() {
   done
   pid_a=$(docker inspect -f '{{.State.Pid}}' "${a}")
   ip_b=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${b}")
-  if [[ ! "${pid_a}" =~ ^[0-9]+$ || "${pid_a}" == "0" || -z "${ip_b}" ]]; then
+  if (LC_ALL=C; [[ ! "${pid_a}" =~ ^[0-9]+$ || "${pid_a}" == "0" || -z "${ip_b}" ]]); then
     remote_alpha_host_firewall_die "could not read the probe containers' PID and address"
     return 1
   fi
@@ -1168,7 +1176,7 @@ remote_alpha_host_firewall_probe() {
     fi
     before=${before_counts[${key}]:-0}
     after=$(remote_alpha_host_firewall_counter_value "${family}" "${name}")
-    if [[ -n "${after}" && "${after}" =~ ^[0-9]+$ && "${after}" -gt "${before:-0}" ]]; then
+    if (LC_ALL=C; [[ -n "${after}" && "${after}" =~ ^[0-9]+$ && "${after}" -gt "${before:-0}" ]]); then
       printf '  PASS %s %s: %s -> %s\n' "${family}" "${name}" "${before}" "${after}"
     else
       printf '  FAIL %s %s: %s -> %s\n' "${family}" "${name}" "${before}" "${after:-?}"

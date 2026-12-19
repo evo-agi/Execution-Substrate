@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 
 # The SPIRE release files that this repository may unpack, and the check that
-# a file is one of them. scripts/72_supported_local_setup.sh,
-# scripts/73_supported_local_proof.sh and the CI workflow source this file. It
-# has no top-level effects besides setting SPIRE_RELEASE_PIN_FILE.
+# a file is one of them. scripts/72_supported_local_setup.sh and
+# scripts/73_supported_local_proof.sh source this file; the CI workflow reads
+# spire_release.sha256 as text (.github/workflows/go.yml). It has no
+# top-level effects besides setting SPIRE_RELEASE_PIN_FILE.
 #
 # spire_release.sha256, next to this file, holds one line per release file, in
 # the form of the release's own checksum file
@@ -22,6 +23,9 @@ SPIRE_RELEASE_PIN_FILE="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &&
 # spire-1.14.4-linux-arm64-musl.tar.gz. Fails, with the reason on stderr, when
 # the pin file has no line or more than one line for it, or a malformed line.
 spire_release_pinned_sha256() {
+  # The C locale for every =~ below, for this function only: the loop reads
+  # BASH_REMATCH, which a match in a subshell would not set here.
+  local LC_ALL=C
   local asset=$1
   local line
   local found=""

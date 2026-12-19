@@ -18,10 +18,21 @@
 # push run: it would test the same commit again, and take macOS runners from
 # the next pull request in the queue. If trunk_dev ever takes merges without
 # the queue again, the push trigger has to come back in the same change.
+#
+# A draft pull request does not run the gate: the jobs "check" and "shard"
+# are skipped, and the job "test on macOS" passes only because combine sees
+# that every job before it was skipped and that the event is a pull request
+# that GitHub marks as a draft. Marking the pull request ready for review
+# starts a run (the event ready_for_review) that runs the gate on its head,
+# and so does every push to it after that; the merge queue runs it on the
+# commit that it makes, whatever the pull request was. Drafts get no macOS
+# runner, which GitHub gives an account only a few of at a time (backlog
+# CI-MACOS-1). The Linux workflow go.yml still runs on every pull request.
 name: go-macos
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
 
 permissions:
@@ -54,6 +65,9 @@ jobs:
   # either fails this job, and so the job "test on macOS".
   check:
     name: test on macOS, shard scripts-gate, and check the test gate
+    # Skipped only for a draft pull request; a merge queue run has no pull
+    # request in its event, so it runs. The same in "shard".
+    if: github.event.pull_request.draft != true
     # The same major version of macOS as the operator's Mac, so the tests
     # meet the tools that this version of macOS ships, such as /bin/bash,
     # stat, chmod and /usr/bin/openssl. The same in "shard".
@@ -141,6 +155,7 @@ jobs:
   # units it ran.
   shard:
     name: test on macOS, shard ${{ matrix.shard }}
+    if: github.event.pull_request.draft != true
     runs-on: macos-26
     # Each shard runs its units one after another. The limit has to leave
     # room for the time limit of each test binary in go_test_gate.py
@@ -224,6 +239,9 @@ jobs:
   # check. It fails unless every job before it succeeded, and unless the
   # records of the shards show that together they ran every unit of the gate
   # exactly once, for this commit and this list, and that every unit passed.
+  # The one exception is a draft pull request, for which every job before it
+  # was skipped: combine passes it, reading the draft from the event that
+  # GitHub Actions gives the run, and the records step downloads nothing.
   # It runs no test and no go command, so it needs no macOS runner.
   test:
     name: test on macOS

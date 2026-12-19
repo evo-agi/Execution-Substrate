@@ -3085,6 +3085,36 @@ func TestRemoteAlphaOperatorRecoverySessionESTLSStatusRejectsHostileTransportInp
 	}
 }
 
+// The SSH target is at most 255 characters, counted over the whole target
+// (user, @ and host): a longer one is refused as not a single SSH target
+// before any transport, and one of exactly 255 passes that check and stops at
+// the next one, the missing --interactive-tty, also before any contact.
+func TestRemoteAlphaOperatorRecoverySessionESTLSStatusLimitsTheSSHTargetTo255Characters(t *testing.T) {
+	for _, route := range []string{"es-service-tls-status", "es-governance-tls-status"} {
+		for _, tc := range []struct {
+			name, target, want, notWant string
+		}{
+			{"a host of 255 characters", strings.Repeat("h", 255), "requires --interactive-tty", "single SSH target"},
+			{"a user and host of 255 characters", "u@" + strings.Repeat("h", 253), "requires --interactive-tty", "single SSH target"},
+			{"a host of 256 characters", strings.Repeat("h", 256), "single SSH target", "requires --interactive-tty"},
+			{"a user and host of 256 characters", "u@" + strings.Repeat("h", 254), "single SSH target", "requires --interactive-tty"},
+		} {
+			t.Run(route+"/"+tc.name, func(t *testing.T) {
+				h := setupFakeRemoteAlphaESTLSStatusHarness(t)
+				output, err := runRemoteAlphaOperatorWithEnv(h.env(), "recovery-session", route, "--ssh-target", tc.target)
+				if err == nil || !strings.Contains(output, tc.want) || strings.Contains(output, tc.notWant) {
+					t.Fatalf("target of %d characters: err=%v, output %q, want it to stop at %q", len(tc.target), err, output, tc.want)
+				}
+				for _, path := range []string{h.sshLog, h.scpLog, h.sshArgv} {
+					if _, err := os.Lstat(path); !os.IsNotExist(err) {
+						t.Fatal("the target check let the fake transport be contacted")
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestRemoteAlphaOperatorRecoverySessionESTLSStatusInteractivePromptAndFailureResidue(t *testing.T) {
 	for _, route := range []string{"es-service-tls-status", "es-governance-tls-status"} {
 		for _, tc := range []struct {

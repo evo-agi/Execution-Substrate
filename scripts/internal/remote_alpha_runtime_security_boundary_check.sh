@@ -32,6 +32,7 @@ EOF
 }
 
 remote_alpha_runtime_security_boundary_parse_args() {
+  REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SHOW_HELP="false"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --config-path)
@@ -52,7 +53,8 @@ remote_alpha_runtime_security_boundary_parse_args() {
         ;;
       --help|-h)
         remote_alpha_runtime_security_boundary_usage
-        return 1
+        REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SHOW_HELP="true"
+        return 0
         ;;
       *)
         echo "unknown argument: $1" >&2
@@ -116,6 +118,9 @@ remote_alpha_runtime_security_boundary_main() {
 
   remote_alpha_runtime_security_boundary_defaults
   remote_alpha_runtime_security_boundary_parse_args "$@" || return $?
+  if [[ "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SHOW_HELP}" == "true" ]]; then
+    return 0
+  fi
   remote_alpha_runtime_security_boundary_require_command python3 || return 1
 
   summary_tmp_path="${TMPDIR:-/tmp}/remote-alpha-runtime-security-boundary.${PPID:-0}.$$.$RANDOM.json"
