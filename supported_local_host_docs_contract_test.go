@@ -268,6 +268,7 @@ func TestDocsClaimNoSupportedLocalHost(t *testing.T) {
 		{"README.md", "The agent host VM on this Mac ships its logs.", 1, "names a Mac as \"this\" or \"the current\" one"},
 		{"README.md", "On the current supported\nlocal reference host, run the proof.", 1, "presents the retired Mac VM as a current ES host"},
 		{"README.md", "the canonical supported-\nlocal proof wrapper: `scripts/73_supported_local_proof.sh run`", 1, "presents the retired Mac VM as a current ES host"},
+		{"README.md", "Use linux/\narm64 for the supported-local profile.", 1, "presents the retired Mac VM as a current ES host"},
 		{supportedLocalHostDecisionRecord, macHostDecisionEntries[0], 1, "carries its dated Mac entry"},
 		{supportedLocalHostDecisionRecord, macHostDecisionEntries[1], 1, "carries its dated Mac entry"},
 		{supportedLocalHostDecisionRecord, macHostDecisionEntries[0] + " " + macHostDecisionEntries[1] + " " + macHostDecisionEntries[1], 2, "carries its dated Mac entry"},
