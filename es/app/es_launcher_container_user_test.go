@@ -36,7 +36,11 @@ func TestESLauncherContainerUser(t *testing.T) {
 	// The generic path asks id for the effective UID, then the primary GID,
 	// before the image check, root creation and container calls.
 	const idCalls = "id -u\nid -g\n"
-	const genericEvents = idCalls + "docker image\ndocker rm\ndocker run\n"
+	// The host check of state.dir gets the UID ES runs as: the caller's on
+	// the generic path, root's under the profile.
+	genericEvents := func(uid string) string {
+		return idCalls + "docker image\nstate-check " + uid + "\ndocker rm\ndocker run\n"
+	}
 
 	for _, test := range []struct {
 		name    string
@@ -52,9 +56,9 @@ func TestESLauncherContainerUser(t *testing.T) {
 		// root or container effect, with this text in its output.
 		refusal string
 	}{
-		{name: "generic path with the caller's IDs", idMode: "real", wantUser: callerUser, wantEvents: genericEvents},
-		{name: "generic path with a UID different from the GID", idMode: "fake", fakeUID: "4242", fakeGID: "4343", wantUser: "4242:4343", wantEvents: genericEvents},
-		{name: "service-root-v1 profile", profile: true, idMode: "fake", fakeUID: "4242", fakeGID: "4343", wantEvents: "docker image\nroot-check check\ndocker rm\ndocker run\n"},
+		{name: "generic path with the caller's IDs", idMode: "real", wantUser: callerUser, wantEvents: genericEvents(strconv.Itoa(os.Getuid()))},
+		{name: "generic path with a UID different from the GID", idMode: "fake", fakeUID: "4242", fakeGID: "4343", wantUser: "4242:4343", wantEvents: genericEvents("4242")},
+		{name: "service-root-v1 profile", profile: true, idMode: "fake", fakeUID: "4242", fakeGID: "4343", wantEvents: "docker image\nroot-check check\nstate-check 0\ndocker rm\ndocker run\n"},
 		{name: "empty UID refused", idMode: "fake", fakeGID: "4343", wantEvents: idCalls, refusal: "id -u and id -g must print numeric IDs, got '' and 4343"},
 		{name: "user name with a digit refused", idMode: "fake", fakeUID: "staff1", fakeGID: "4343", wantEvents: idCalls, refusal: "id -u and id -g must print numeric IDs, got staff1 and 4343"},
 		{name: "group name with a digit refused", idMode: "fake", fakeUID: "4242", fakeGID: "staff1", wantEvents: idCalls, refusal: "id -u and id -g must print numeric IDs, got 4242 and staff1"},
@@ -97,8 +101,10 @@ func TestESLauncherContainerUser(t *testing.T) {
 			// to make; anything else fails the run with exit 97. The fake id
 			// answers only -u and -g; anything else fails with exit 96. The
 			// fake Python passes the profile's static root check, which needs
-			// 0:0 roots that a non-root test cannot create, and runs
-			// everything else with the real interpreter.
+			// 0:0 roots that a non-root test cannot create, and the host check
+			// of state.dir, which TestESLauncherChecksStateDirOnTheHost runs
+			// for real, recording the UID it gets; it runs everything else
+			// with the real interpreter.
 			for name, body := range map[string]string{
 				"id": `#!/bin/sh
 printf 'id %s\n' "$*" >> "$LAUNCHER_EVENTS"
@@ -124,6 +130,11 @@ exit 97
 				"python3": `#!/bin/sh
 if [ "${1:-}" = -I ] && [ "${2:-}" = "$LAUNCHER_REPO/scripts/internal/supported_local_execution_roots.py" ]; then
   printf 'root-check %s\n' "$3" >> "$LAUNCHER_EVENTS"
+  exit 0
+fi
+if [ "${1:-}" = -I ] && [ "${2:-}" = "$LAUNCHER_REPO/scripts/internal/es_state_dir_host_check.py" ]; then
+  [ "$#" -eq 4 ] && [ "$3" = "$ES_CONFIG" ] || exit 95
+  printf 'state-check %s\n' "$4" >> "$LAUNCHER_EVENTS"
   exit 0
 fi
 exec "$LAUNCHER_REAL_PYTHON" "$@"

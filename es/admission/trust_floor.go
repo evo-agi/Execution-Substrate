@@ -19,6 +19,10 @@ var (
 	// errTrustFloorUnreadable marks an answer that could not be judged,
 	// because the stored floor could not be read again after a failed raise.
 	errTrustFloorUnreadable = errors.New("the trust floor could not be read")
+	// errTrustFloorUnconfirmed marks an answer under the floor's own sequence
+	// while the floor is one ES only read back after a write whose outcome is
+	// unknown: the disk may not hold it.
+	errTrustFloorUnconfirmed = errors.New("the trust floor is not confirmed on disk")
 )
 
 // trustFloorRefusal is a refusal of the trust floor: its text is the one
@@ -62,6 +66,8 @@ func openTrustFloor(cfg esconfig.StateConfig) (controlstate.Store, controlstate.
 }
 
 // setTrustFloor makes floor the Service's copy of the stored trust floor.
+// It leaves trustFloorUnconfirmed as it is: only a raise that commits
+// clears it.
 func (s *Service) setTrustFloor(floor controlstate.Floor) {
 	s.trustSequence = floor.Value
 	s.trustLists = floor.Digest
@@ -97,7 +103,11 @@ func (s *Service) holdTrustFloorOf(ctx context.Context, served egscontract.Runti
 // accepted only once the installation database has stored it, with its
 // lists, as the new floor. When that write fails, or its outcome is unknown,
 // the answer is refused and the stored floor is read again before the next
-// answer is judged. The caller holds Service.mu.
+// answer is judged. After an unknown outcome the floor read again is only
+// what this process can see, which a disk error can leave apart from what
+// the disk holds: until a later raise commits, no answer under that floor's
+// own sequence is accepted, and only a higher sequence, once stored, is. The
+// caller holds Service.mu.
 func (s *Service) holdTrustFloor(ctx context.Context, sequence int64, lists [32]byte) error {
 	if s.trustFloorStale {
 		floor, err := s.trustFloor.Floor(ctx, controlstate.FloorTrustSequence)
@@ -113,6 +123,9 @@ func (s *Service) holdTrustFloor(ctx context.Context, sequence int64, lists [32]
 		// race, and the request can be sent again. A repeat is EGS itself.
 		return trustFloorRefusal{errTrustOlderThanFloor, fmt.Sprintf("EGS served trust sequence %d, older than sequence %d, ES's trust floor; "+
 			"if this line repeats, EGS runs an older egs.json: put its newest lists back, set update_revision above %d and restart EGS", sequence, s.trustSequence, s.trustSequence)}
+	case sequence == s.trustSequence && s.trustFloorUnconfirmed:
+		return trustFloorRefusal{errTrustFloorUnconfirmed, fmt.Sprintf("ES's trust floor, sequence %d, is not confirmed on disk since a write to the installation database in state.dir %s ended with an unknown outcome; "+
+			"check that disk, then set EGS's update_revision above %d and restart EGS", sequence, s.cfg.State.Dir, sequence)}
 	case sequence == s.trustSequence && !s.trustListsKnown:
 		return fmt.Errorf("EGS served trust sequence %d, the sequence of ES's trust floor, which names no lists since the floor was set by hand: "+
 			"set EGS's update_revision above %d and restart EGS", sequence, sequence)
@@ -127,9 +140,15 @@ func (s *Service) holdTrustFloor(ctx context.Context, sequence int64, lists [32]
 		floor, err := s.trustFloor.RaiseFloor(ctx, controlstate.FloorTrustSequence, s.trustFloorRevision, sequence, lists)
 		if err != nil {
 			s.trustFloorStale = true
+			if errors.Is(err, controlstate.ErrCommitUnknown) {
+				s.trustFloorUnconfirmed = true
+				return fmt.Errorf("store trust sequence %d as ES's trust floor: %w; the disk under state.dir %s may not have stored it: "+
+					"check that disk, then set EGS's update_revision above %d and restart EGS", sequence, err, s.cfg.State.Dir, sequence)
+			}
 			return fmt.Errorf("store trust sequence %d as ES's trust floor: %w", sequence, err)
 		}
 		s.setTrustFloor(floor)
+		s.trustFloorUnconfirmed = false
 		return nil
 	}
 	s.trustSequence = sequence

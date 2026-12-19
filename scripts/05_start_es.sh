@@ -34,13 +34,19 @@ MOUNT_SPECS=()
 # rootless Docker is untested and unsupported for bring-up. The service-root-v1
 # profile keeps the default user because its roots are 0:0.
 USER_SPECS=()
+ES_CONTAINER_UID=0
 if [[ -z "${SUPPORTED_LOCAL_ES_ROOTS_PROFILE:-}" ]]; then
   ES_CONTAINER_USER="$(control_plane_operator_user ES)"
   USER_SPECS=(--user "${ES_CONTAINER_USER}")
+  ES_CONTAINER_UID="${ES_CONTAINER_USER%%:*}"
 fi
 
 ensure_control_plane_image "${BRINGUP_DIR:-${REPO_ROOT}/.tmp/bringup}/logs/control-plane-image-build.log"
 verify_es_staging_invariant "${ES_CONFIG}"
+# In the container ES sees only the folders bound into it, so the host's
+# folders above state.dir are checked here, at every start, with the UID ES
+# runs as (verify_es_state_dir_on_host).
+verify_es_state_dir_on_host "${ES_CONFIG}" "${ES_CONTAINER_UID}"
 docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 
 while IFS= read -r spec; do

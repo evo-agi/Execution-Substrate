@@ -1294,8 +1294,10 @@ Its signed `trust_model` shape:
   accepts no answer under its own sequence. An answer under a higher
   sequence is stored as the new floor, with its lists, before anything uses
   it; when the write fails, or its outcome is unknown, the answer is refused
-  and ES reads the stored floor again before it judges the next answer. ES
-  does not start under trust older than its floor, so neither a running nor
+  and ES reads the stored floor again before it judges the next answer.
+  After an unknown outcome the floor read again may not be on the disk, so
+  until a higher sequence is stored ES accepts no answer under that floor's
+  own sequence. ES does not start under trust older than its floor, so neither a running nor
   a restarted ES goes back to older trust. Each admission decides under the
   lists of its own answer; startup and the keyed handoff's view keep the
   lists they accepted.
@@ -1330,10 +1332,11 @@ Its signed `trust_model` shape:
   before it uses it, a crash can leave a write that only the
   `es-state.sqlite3-journal` beside it undoes, and ES refuses a folder
   that someone other than root or its own user could replace, through the
-  folder or any folder above it. And a revocation
-  stops no run that ES admitted before it. A Submit whose second read the old EGS
-  answered before its restart can still send its job to Nomad until the EGS
-  timeout plus `nomad.timeout_seconds` (together at most 60 s) after that
+  folder or any folder above it; for ES in a container,
+  `scripts/05_start_es.sh` checks the host's folders before every start.
+  And a revocation stops no run that ES admitted before it. A Submit whose
+  second read the old EGS answered before its restart can still send its
+  job to Nomad until the EGS timeout plus `nomad.timeout_seconds` (together at most 60 s) after that
   restart, and Nomad can record the job after ES has stopped waiting, for as
   long as Nomad was slow or did not answer, with no limit of its own. So the
   revocation runbook waits two minutes after EGS's restart before it lists

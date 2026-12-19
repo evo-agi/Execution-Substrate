@@ -767,12 +767,25 @@ database rather than a second store.
   cannot write unless it has the sticky bit, as `/tmp` has: anyone else who
   could write one could put an older copy of the database in the folder's
   place. Name `state.dir` by a path with no link in it. ES,
-  `es state init` and `es state restore` refuse anything else.
+  `es state init` and `es state restore` refuse anything else among the
+  folders they can see. ES in a container sees only the folders bound into
+  it, so `scripts/05_start_es.sh` checks `state.dir` and the host's folders
+  above it by the same rule, for the user ES runs as, before every start,
+  and does not start ES otherwise.
+- When `state.dir` lies on a volume of its own, start ES only after that
+  volume is mounted, and keep no database under its mount point: ES would
+  open that one instead, and no check of ES can tell.
 - The database is the whole folder, not one file. ES writes each new floor
   into `es-state.sqlite3` itself before it uses it; while it writes,
   `es-state.sqlite3-journal` holds what the next open needs to undo a write
   that a crash cut short. Copy or move the folder only while ES is stopped,
   and after a crash leave `es-state.sqlite3-journal` where it is.
+- When ES cannot tell whether a new floor reached the disk, as after a disk
+  error at the last sync of a write, it refuses every EGS answer under the
+  floor it then reads back until it has stored a higher one: check the disk
+  that holds `state.dir`, then set `publication.update_revision` above the
+  floor that the refusal names and restart EGS, before you restart ES,
+  which keeps that refusal in memory only.
 - ES never creates the database itself: a database made again after a loss
   would start at the lowest floor and accept trust ES had already left
   behind. On a new host, run once, before ES first starts:

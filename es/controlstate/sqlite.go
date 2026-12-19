@@ -248,10 +248,11 @@ func Restore(ctx context.Context, dir string, trustFloor int64) (before, after F
 }
 
 // checkTrustFloor accepts a trust sequence floor that Init or Restore may
-// set: from 0 to maxTrustFloor.
+// set: from 0 to maxTrustFloor. Its refusal has none of this package's
+// kinds: the caller gave a value out of range, and no database is damaged.
 func checkTrustFloor(trustFloor int64) error {
 	if trustFloor < 0 || trustFloor > maxTrustFloor {
-		return fmt.Errorf("%w: the trust floor must be from 0 to %d, one below the highest sequence EGS can sign", ErrCorrupt, int64(maxTrustFloor))
+		return fmt.Errorf("the trust floor must be from 0 to %d, one below the highest sequence EGS can sign", int64(maxTrustFloor))
 	}
 	return nil
 }
@@ -400,8 +401,8 @@ func dsn(path string) string {
 }
 
 // settle checks the connection's settings and takes the lock with an
-// immediate transaction; another process that holds the database makes it
-// fail at once with ErrHeld.
+// immediate transaction; another process that holds the database, or only
+// reads it, makes it fail at once with ErrHeld.
 func (s *sqliteStore) settle(ctx context.Context) error {
 	for name, want := range map[string]string{"locking_mode": "exclusive", "journal_mode": "delete", "synchronous": "2", "trusted_schema": "0"} {
 		var got string
@@ -412,7 +413,21 @@ func (s *sqliteStore) settle(ctx context.Context) error {
 			return fmt.Errorf("%w: PRAGMA %s is %q, not %q", ErrUnavailable, name, got, want)
 		}
 	}
-	return s.transaction(ctx, func(context.Context, *sql.Tx) error { return nil })
+	ctx, err := uncancelable(ctx)
+	if err != nil {
+		return err
+	}
+	tx, err := s.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return mapError(err)
+	}
+	// The transaction writes nothing, so a commit that fails has a known
+	// outcome: a busy one is the lock that a reader in another process
+	// holds, ErrHeld, not a write of unknown outcome.
+	if err := tx.Commit(); err != nil {
+		return mapError(err)
+	}
+	return nil
 }
 
 // verify checks a whole database: its kind and format, SQLite's quick

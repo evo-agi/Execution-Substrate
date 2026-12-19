@@ -103,12 +103,15 @@ bootstrap_dir_for() {
 }
 
 # The ES state folder's parent for the proof in es-proof-<id>, or nothing
-# when the name holds no proof id.
+# when the folder's last name is not es-proof- and a proof id. The name is
+# taken as it is: $(basename) would drop a trailing line break, and so give
+# the id of another proof.
 es_state_dir_for() {
+  local name="${1##*/}"
   local id
 
-  id="$(basename "$1")"
-  id="${id#es-proof-}"
+  [[ "${name}" == es-proof-* ]] || return 0
+  id="${name#es-proof-}"
   if (LC_ALL=C; [[ "${id}" =~ ^[A-Za-z0-9_-]{1,80}$ ]]); then
     printf '%s/%s\n' "${ES_STATE_PARENT}" "${id}"
   fi

@@ -131,6 +131,43 @@ exit 92
 	}
 }
 
+// RT2-4 (red-team 02 of ES #160): the cleanup names a proof's ES state
+// folder only from the proof folder's own last name, es-proof-<id>. A name
+// with a trailing line break, or without the prefix, names none, so the
+// cleanup cannot take another proof's state folder with it.
+func TestSupportedLocalProofCleanupNamesTheStateFolderOnlyFromTheProofFolder(t *testing.T) {
+	helperPath := filepath.Join(executionPlatformRepoRoot(t), "scripts", "internal", "supported_local_proof_cleanup.sh")
+	for dir, want := range map[string]string{
+		"/tmp/es-proof-a":                          "/run/es-state-parent/a",
+		"es-proof-a":                               "/run/es-state-parent/a",
+		"/tmp/es-proof-Proof_1-x":                  "/run/es-state-parent/Proof_1-x",
+		"/tmp/es-proof-a\n":                        "",
+		"/tmp/es-proof-a\n\n":                      "",
+		"/tmp/es-proof-a/":                         "",
+		"/tmp/a":                                   "",
+		"/tmp/x-es-proof-a":                        "",
+		"/tmp/es-proof-a/es-state":                 "",
+		"/tmp/es-proof-":                           "",
+		"/tmp/es-proof-..":                         "",
+		"/tmp/es-proof-a b":                        "",
+		"/tmp/es-proof-" + strings.Repeat("a", 80): "/run/es-state-parent/" + strings.Repeat("a", 80),
+		"/tmp/es-proof-" + strings.Repeat("a", 81): "",
+	} {
+		command := exec.Command("bash", "-c", `source "$1" help >/dev/null; es_state_dir_for "$2"; printf end`, "bash", helperPath, dir)
+		command.Env = auditControlledScriptEnv(t, "PATH="+auditSafeScriptPath(t), "SUPPORTED_LOCAL_ES_STATE_PARENT=/run/es-state-parent")
+		output, err := command.CombinedOutput()
+		if err != nil {
+			t.Fatalf("es_state_dir_for %q: %v %q", dir, err, output)
+		}
+		if want != "" {
+			want += "\n"
+		}
+		if string(output) != want+"end" {
+			t.Fatalf("es_state_dir_for %q printed %q, want %q", dir, output, want)
+		}
+	}
+}
+
 func writeOwnedProofScratch(t *testing.T, dir string) {
 	t.Helper()
 

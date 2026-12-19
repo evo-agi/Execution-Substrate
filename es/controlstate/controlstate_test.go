@@ -586,6 +586,34 @@ func TestOpenRefusesADatabaseTheQuickCheckFindsDamaged(t *testing.T) {
 	}
 }
 
+// RT2-2 (red-team 02 of ES #160): a program of another process that only
+// reads the database holds a lock that Open and Restore cannot take. They
+// say so with ErrHeld, not with a write of unknown outcome, since neither
+// has written anything, and the database is unchanged afterwards.
+func TestAReaderInAnotherProcessMakesOpenAndRestoreReportTheDatabaseHeld(t *testing.T) {
+	ctx := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 5)
+	before, _ := fileAlone(t, dir)
+	reader := startChild(t, "read", dir)
+	_, err := Open(ctx, dir)
+	_, _, _, restoreErr := Restore(ctx, dir, 9)
+	_, lines := reader.kill(t)
+	for name, err := range map[string]error{"open": err, "restore": restoreErr} {
+		if !errors.Is(err, ErrHeld) || errors.Is(err, ErrCommitUnknown) {
+			t.Fatalf("%s beside a reader in another process: %v, want ErrHeld (the reader wrote %q)", name, err, lines)
+		}
+	}
+	store := openAt(t, dir)
+	floor, err := store.Floor(ctx, FloorTrustSequence)
+	if err != nil || floor != before {
+		t.Fatalf("after the reader left the floor is %+v (%v), want %+v", floor, err, before)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestASecondProcessCannotOpenAHeldDatabase(t *testing.T) {
 	ctx := context.Background()
 	dir := newFolder(t)
@@ -913,10 +941,32 @@ func TestControlStateChildProcess(t *testing.T) {
 // opens dir, writes "start", and raises the trust floor by one again and
 // again, writing "ok <value>" after each raise that RaiseFloor reported
 // stored. "init" writes "start" and makes the installation database in dir
-// with the trust floor at 7.
+// with the trust floor at 7. "read" opens the database file with SQLite
+// itself, as another program would, reads the floor in a transaction it
+// keeps open, writes "start", and holds that read until it is killed.
 func runChild(mode, dir string) int {
 	ctx := context.Background()
 	switch mode {
+	case "read":
+		db, err := sql.Open("sqlite", filepath.Join(dir, FileName))
+		if err != nil {
+			fmt.Printf("open: %v\n", err)
+			return 3
+		}
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			fmt.Printf("begin: %v\n", err)
+			return 3
+		}
+		var value int64
+		if err := tx.QueryRowContext(ctx, "SELECT value FROM es_floor").Scan(&value); err != nil {
+			fmt.Printf("read: %v\n", err)
+			return 3
+		}
+		fmt.Println("start")
+		for {
+			time.Sleep(time.Hour)
+		}
 	case "raise":
 		store, err := Open(ctx, dir)
 		if err != nil {
@@ -1330,24 +1380,28 @@ func TestOpenInitAndRestoreRefuseAParentOfAnotherUser(t *testing.T) {
 // RT160-4. Init and Restore set a trust floor from 0 to one below the
 // highest sequence EGS can sign, and refuse a higher one before they write:
 // at the highest sequence no EGS answer could pass, and no tool lowers a
-// floor.
+// floor. RT2-3 (red-team 02): the refusal says the value is out of range,
+// with none of the package's kinds, never that a database is damaged.
 func TestInitAndRestoreRefuseAFloorWithNoSequenceAboveIt(t *testing.T) {
 	ctx := context.Background()
 	if maxTrustFloor != egscontract.MaxTrustModelSequence-1 {
 		t.Fatalf("maxTrustFloor is %d", int64(maxTrustFloor))
 	}
 	want := fmt.Sprintf("the trust floor must be from 0 to %d, one below the highest sequence EGS can sign", int64(maxTrustFloor))
+	outOfRange := func(err error) bool {
+		return err != nil && err.Error() == want && !isOwnError(err)
+	}
 	dir := newFolder(t)
 	for _, value := range []int64{-1, maxTrustFloor + 1, math.MaxInt64} {
-		if _, _, err := Init(ctx, dir, value); !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), want) {
-			t.Fatalf("init at %d: %v", value, err)
+		if _, _, err := Init(ctx, dir, value); !outOfRange(err) {
+			t.Fatalf("init at %d: %v, want only %q", value, err, want)
 		}
 		requireAbsent(t, dir, "", "-journal")
 	}
 	_, floor := initAt(t, dir, 5)
 	for _, value := range []int64{-1, maxTrustFloor + 1} {
-		if _, _, _, err := Restore(ctx, dir, value); !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), want) {
-			t.Fatalf("restore at %d: %v", value, err)
+		if _, _, _, err := Restore(ctx, dir, value); !outOfRange(err) {
+			t.Fatalf("restore at %d: %v, want only %q", value, err, want)
 		}
 	}
 	if got := floorOf(t, openAt(t, dir)); got != floor {

@@ -805,6 +805,16 @@ verify_supported_local_es_root_profile() {
   fi
 }
 
+# verify_es_state_dir_on_host applies ES's rule for state.dir and the folders
+# above it (.docs/system_overview/configuration.md, "state") to the host's
+# folders, before ES starts in a container: there ES sees only the folders
+# bound into it, which Docker makes, and a link in the host path is followed
+# before ES starts. The second argument is the UID ES runs as in the
+# container.
+verify_es_state_dir_on_host() {
+  python3 -I "$(bringup_repo_root)/scripts/internal/es_state_dir_host_check.py" "$1" "$2"
+}
+
 verify_es_staging_invariant() {
   local config_path=$1
   local proof_path

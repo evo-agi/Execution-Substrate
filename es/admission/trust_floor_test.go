@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -50,6 +51,7 @@ func holdAcceptedTrust(t *testing.T, s *Service, trust egscontract.RuntimeTrustP
 func startFresh(s *Service) {
 	s.trustModel, s.trustModelSequence = nil, 0
 	s.trustSequence, s.trustLists, s.trustListsKnown, s.trustFloorRevision, s.trustFloorStale = 0, [32]byte{}, false, 0, false
+	s.trustFloorUnconfirmed = false
 }
 
 // stopped closes s as an ES that stops closes its Service, so that the next
@@ -162,7 +164,7 @@ func TestTrustFloorStoresAHigherSequenceBeforeUseAndRereadsAfterAFault(t *testin
 		if err == nil || !strings.Contains(err.Error(), text) || (kind != nil && !errors.Is(err, kind)) {
 			t.Fatalf("got %v, want a refusal with %q", err, text)
 		}
-		for _, other := range []error{errTrustOlderThanFloor, errTrustFloorUnreadable} {
+		for _, other := range []error{errTrustOlderThanFloor, errTrustFloorUnreadable, errTrustFloorUnconfirmed} {
 			if other != kind && errors.Is(err, other) {
 				t.Fatalf("%v is also %v", err, other)
 			}
@@ -203,7 +205,6 @@ func TestTrustFloorStoresAHigherSequenceBeforeUseAndRereadsAfterAFault(t *testin
 	}{
 		{"a refused write", controlstate.ErrUnavailable, false, true},
 		{"a write whose commit is unknown and was not stored", controlstate.ErrCommitUnknown, false, true},
-		{"a write whose commit is unknown and was stored", controlstate.ErrCommitUnknown, true, true},
 		{"a refused write and an unreadable floor", controlstate.ErrUnavailable, false, false},
 	} {
 		t.Run(fault.name, func(t *testing.T) {
@@ -237,6 +238,111 @@ func TestTrustFloorStoresAHigherSequenceBeforeUseAndRereadsAfterAFault(t *testin
 			}
 		})
 	}
+}
+
+// RT2-5 (red-team 02 of ES #160): after a raise whose commit is unknown, the
+// floor read back is what this process can see, which a disk error can
+// leave apart from what the disk holds. Until a later raise commits, no
+// answer under that floor's own sequence is accepted, however often it is
+// sent, whether the unknown raise was stored or not; an older one is refused
+// as before, and a higher one is stored and then accepted, which ends it. A
+// write that failed with a known outcome leaves the floor confirmed.
+func TestTrustFloorAfterAWriteOfUnknownOutcomeAcceptsNothingUnderTheFloorReadBack(t *testing.T) {
+	ctx := context.Background()
+	lists := func(name string) [32]byte { return sha256.Sum256([]byte(name)) }
+	start := controlstate.Floor{Value: 3, Digest: lists("three"), DigestKnown: true, Revision: 5, Epoch: 1}
+	service := func(t *testing.T, raiseErr error, stored bool) (*Service, *faultyTrustFloor) {
+		t.Helper()
+		port := &faultyTrustFloor{stored: start, raiseErr: raiseErr, storeAnyway: stored}
+		s := &Service{trustFloor: port}
+		s.cfg.State.Dir = "/srv/es-state"
+		s.setTrustFloor(start)
+		return s, port
+	}
+	refusedAs := func(t *testing.T, err error, kind error, texts ...string) {
+		t.Helper()
+		if err == nil || (kind != nil && !errors.Is(err, kind)) {
+			t.Fatalf("got %v, want a refusal of kind %v", err, kind)
+		}
+		for _, text := range texts {
+			if !strings.Contains(err.Error(), text) {
+				t.Fatalf("%q does not say %q", err.Error(), text)
+			}
+		}
+		for _, other := range []error{errTrustOlderThanFloor, errTrustFloorUnreadable, errTrustFloorUnconfirmed} {
+			if other != kind && errors.Is(err, other) {
+				t.Fatalf("%v is also %v", err, other)
+			}
+		}
+	}
+	unknownRaise := func(t *testing.T, s *Service) {
+		t.Helper()
+		refusedAs(t, s.holdTrustFloor(ctx, 4, lists("four")), nil, "store trust sequence 4 as ES's trust floor",
+			"the outcome of the write is unknown", "the disk under state.dir /srv/es-state may not have stored it",
+			"check that disk, then set EGS's update_revision above 4 and restart EGS")
+		if !s.trustFloorStale || !s.trustFloorUnconfirmed {
+			t.Fatalf("stale %t unconfirmed %t after a raise whose commit is unknown", s.trustFloorStale, s.trustFloorUnconfirmed)
+		}
+	}
+	unconfirmed := func(t *testing.T, s *Service, sequence int64, digest [32]byte) {
+		t.Helper()
+		refusedAs(t, s.holdTrustFloor(ctx, sequence, digest), errTrustFloorUnconfirmed,
+			fmt.Sprintf("ES's trust floor, sequence %d, is not confirmed on disk since a write to the installation database in state.dir /srv/es-state ended with an unknown outcome", sequence),
+			fmt.Sprintf("check that disk, then set EGS's update_revision above %d and restart EGS", sequence))
+	}
+
+	t.Run("stored: the floor read back refuses its own sequence until a higher one is stored", func(t *testing.T) {
+		s, port := service(t, controlstate.ErrCommitUnknown, true)
+		unknownRaise(t, s)
+		for range 3 {
+			unconfirmed(t, s, 4, lists("four"))
+		}
+		if port.reads != 1 || len(port.raises) != 1 || s.trustSequence != 4 || s.trustFloorRevision != 6 || !s.trustFloorUnconfirmed {
+			t.Fatalf("reads %d raises %d floor %d revision %d unconfirmed %t", port.reads, len(port.raises), s.trustSequence, s.trustFloorRevision, s.trustFloorUnconfirmed)
+		}
+		refusedAs(t, s.holdTrustFloor(ctx, 3, lists("three")), errTrustOlderThanFloor, "older than sequence 4, ES's trust floor")
+		if err := s.holdTrustFloor(ctx, 5, lists("five")); err != nil {
+			t.Fatalf("a higher sequence after the unknown raise: %v", err)
+		}
+		if len(port.raises) != 2 || port.raises[1].Revision != 6 || s.trustSequence != 5 || s.trustFloorUnconfirmed {
+			t.Fatalf("raises %+v floor %d unconfirmed %t", port.raises, s.trustSequence, s.trustFloorUnconfirmed)
+		}
+		if err := s.holdTrustFloor(ctx, 5, lists("five")); err != nil || len(port.raises) != 2 {
+			t.Fatalf("control: the stored floor's own sequence after the raise committed: %v, raises %d", err, len(port.raises))
+		}
+	})
+	t.Run("not stored: the older floor read back refuses its own sequence too", func(t *testing.T) {
+		s, port := service(t, controlstate.ErrCommitUnknown, false)
+		unknownRaise(t, s)
+		unconfirmed(t, s, 3, lists("three"))
+		if port.reads != 1 || s.trustSequence != 3 || s.trustFloorRevision != 5 {
+			t.Fatalf("reads %d floor %d revision %d", port.reads, s.trustSequence, s.trustFloorRevision)
+		}
+		if err := s.holdTrustFloor(ctx, 4, lists("four")); err != nil || s.trustFloorUnconfirmed {
+			t.Fatalf("sequence 4 stored again under the revision read back: %v, unconfirmed %t", err, s.trustFloorUnconfirmed)
+		}
+		if len(port.raises) != 2 || port.raises[1].Revision != 5 {
+			t.Fatalf("raises %+v", port.raises)
+		}
+	})
+	t.Run("a higher sequence whose raise fails again keeps the floor unconfirmed", func(t *testing.T) {
+		s, port := service(t, controlstate.ErrCommitUnknown, true)
+		unknownRaise(t, s)
+		port.raiseErr, port.storeAnyway = controlstate.ErrUnavailable, false
+		refusedAs(t, s.holdTrustFloor(ctx, 5, lists("five")), nil, "store trust sequence 5 as ES's trust floor")
+		unconfirmed(t, s, 4, lists("four"))
+	})
+	t.Run("a write that failed with a known outcome leaves the floor confirmed", func(t *testing.T) {
+		s, port := service(t, controlstate.ErrUnavailable, false)
+		err := s.holdTrustFloor(ctx, 4, lists("four"))
+		refusedAs(t, err, nil, "store trust sequence 4 as ES's trust floor")
+		if strings.Contains(err.Error(), "check that disk") || s.trustFloorUnconfirmed {
+			t.Fatalf("a refused write reads as one of unknown outcome: %v, unconfirmed %t", err, s.trustFloorUnconfirmed)
+		}
+		if err := s.holdTrustFloor(ctx, 3, lists("three")); err != nil || port.reads != 1 {
+			t.Fatalf("the floor's own sequence after a refused write: %v, reads %d", err, port.reads)
+		}
+	})
 }
 
 // acceptTrustModel uses no lists whose sequence the floor has not stored:
@@ -366,6 +472,54 @@ func TestOperationalAdmissionConfirmationWithAnUnreadableFloorConfirmsNothing(t 
 	s.confirmOperationalAdmission(ctx)
 	if _, current := s.currentOperationalAdmission(f.domain.realm); !current || s.operational.Inspect(s).Confirmed.IsZero() {
 		t.Fatal("control: the view's own trust did not confirm once the floor read again")
+	}
+}
+
+// RT2-5: a confirmation whose answer is under the view's own sequence,
+// while the floor at that sequence is one ES only read back after a write
+// whose outcome is unknown, confirms nothing and supersedes nothing. An
+// answer under a higher sequence, at which the floor was read back, still
+// latches supersession, as any newer trust does.
+func TestOperationalAdmissionConfirmationUnderAnUnconfirmedFloorConfirmsNothing(t *testing.T) {
+	ctx := context.Background()
+	for _, ahead := range []bool{false, true} {
+		f := makeOperationalFixture(t, "")
+		s, egs := operationalProofServiceWithEGS(t, f, operationalAllowingChange)
+		view := operationalInstalledView(s)
+		lists, err := trustListsDigest(view.Trust())
+		if err != nil {
+			t.Fatal(err)
+		}
+		floor := controlstate.Floor{Value: view.Sequence(), Digest: lists, DigestKnown: true, Revision: 1, Epoch: 1}
+		if ahead {
+			floor.Value++
+		}
+		port := &faultyTrustFloor{stored: floor}
+		s.mu.Lock()
+		s.trustFloor = port
+		s.setTrustFloor(floor)
+		s.trustFloorStale, s.trustFloorUnconfirmed = true, true
+		s.mu.Unlock()
+		egs.serveAt(view.Trust(), floor.Value)
+		s.confirmOperationalAdmission(ctx)
+		status := s.operational.Inspect(s)
+		if !ahead {
+			if status.Superseded || !status.Confirmed.IsZero() || port.reads != 1 || len(port.raises) != 0 {
+				t.Fatalf("an unconfirmed floor at the view's sequence: superseded=%t confirmed %v reads %d raises %d",
+					status.Superseded, status.Confirmed, port.reads, len(port.raises))
+			}
+			s.mu.Lock()
+			s.trustFloorUnconfirmed = false
+			s.mu.Unlock()
+			s.confirmOperationalAdmission(ctx)
+			if _, current := s.currentOperationalAdmission(f.domain.realm); !current || s.operational.Inspect(s).Confirmed.IsZero() {
+				t.Fatal("control: the view's own trust did not confirm under a confirmed floor")
+			}
+			continue
+		}
+		if !status.Superseded {
+			t.Fatal("an unconfirmed floor above the view's sequence: newer trust did not supersede the view")
+		}
 	}
 }
 

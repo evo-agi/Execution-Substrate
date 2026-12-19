@@ -464,12 +464,16 @@ type Service struct {
 	// trustFloorRevision is the stored floor's revision, which the next raise
 	// compares; trustFloorStale says that a raise failed or its commit is
 	// unknown, so the stored floor is read again before the next answer is
-	// judged.
-	trustSequence      int64
-	trustLists         [32]byte
-	trustListsKnown    bool
-	trustFloorRevision int64
-	trustFloorStale    bool
+	// judged. trustFloorUnconfirmed says that a raise's commit is unknown
+	// and no raise has committed since, so the floor read again may not be on
+	// disk: no answer under its own sequence is accepted. It lives in this
+	// process only.
+	trustSequence         int64
+	trustLists            [32]byte
+	trustListsKnown       bool
+	trustFloorRevision    int64
+	trustFloorStale       bool
+	trustFloorUnconfirmed bool
 	// Private operational authority is commissioned only by the unwired handoff.
 	// trustModelVerified and trustModelOwner say that this Service loaded and
 	// verified its trust model itself; Service.mu protects them.
