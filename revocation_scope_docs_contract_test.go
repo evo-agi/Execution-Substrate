@@ -34,16 +34,22 @@ var revocationScopeSentences = []string{
 	"This is the command of step 6 of the User Identity runbook (\"Network access\"), which says what `umask 077` and `-o` do: it opens a shell that holds the lock until you leave it.",
 	"If the command returns at once with exit status 1, one of those tools is running: wait for it to finish and try again.",
 	"While the shell is open, those tools refuse to run and name a shell opened at step 6 of the User Identity runbook as a possible holder: this shell is one too.",
-	"Set `CALLER` to the caller's SPIFFE path without `spiffe://execution.internal/`, then keep a copy of `ags.json` and remove every entry that lets the caller publish:",
+	"Set `CALLER` to the caller's SPIFFE path without `spiffe://execution.internal/`, then remove every entry that lets the caller publish:",
 	"Expect a line `removed '<entry>'` for each entry, then `the file keeps its owner and mode`, then the allowlist without them.",
-	"An entry that is a prefix of the caller's path also lets every other caller below it publish, so removing it stops them too, and the block says so for each such entry.",
+	"An entry that is a prefix of the caller's path also lets every other caller below it publish, so each of them loses that entry too, and the block says so for each such entry; a caller below it that has an entry of its own can still publish.",
 	"When no entry lets the caller publish, the block says so and changes nothing.",
-	"It refuses, and changes nothing, when the removal would leave the allowlist empty, because AGS refuses to start with an empty allowlist: to stop every publisher, revoke the AGS signer with step 2 instead.",
-	"Still in that shell, restart AGS:",
+	"It refuses, and changes nothing, for a `user/<name>` caller, which step 9 of the User Identity runbook revokes (above), and when the removal would leave the allowlist empty, because AGS refuses to start with an empty allowlist: to stop every publisher, revoke the AGS signer with step 2 instead.",
+	"Still in that shell, restart AGS with this restart block:",
 	"Expect `active`. The wait matters, as in step 3.",
-	"If it prints anything else, `journalctl -u ags.service --since \"-1 min\" --no-pager` names what AGS refused: put the copy back with `cp -p /root/ags.json.before-publisher-stop /etc/execution-substrate/ags.json`, run the block again and check that it prints `active`.",
-	"Then delete the copy with `rm /root/ags.json.before-publisher-stop`: it holds the signing key too, and it is no way to undo this step later, since putting it back would also undo every later change to `ags.json`, a user `revoke` among them.",
+	"If it prints anything else, do not put an older `ags.json` back: it would let the caller publish again.",
+	"Stop AGS instead with `systemctl stop ags.service`.",
+	"While AGS is stopped, no caller can publish, and ES goes on admitting what is already published, because ES depends only on ARS and EGS.",
+	"`journalctl -u ags.service --since \"-10 min\" --no-pager` names what AGS refused.",
+	"Fix that, then run the restart block again and check that it prints `active`.",
+	"If the fix needs one of the tools that hold the lock, leave the shell first: AGS stays stopped until the restart block starts it.",
 	"Leave the locked shell with `exit`.",
+	"After this step, the `rollback` of the AGS upgrade and of the signing key rotation refuse a backup made before it, because `ags.json` is neither what their apply wrote nor what it replaced.",
+	"Putting back any older `ags.json` by hand, such as one from a backup, lets the caller publish again.",
 	"Then revoke with step 2 each copy the caller published whose artifact digest you know (\"What is it?\" says where to find them).",
 	"This runbook gives no command to let the caller publish again.",
 }
@@ -54,7 +60,6 @@ var revocationScopeSentences = []string{
 var revocationStep8Lines = []string{
 	"(umask 077 && exec flock -n -o /run/execution-substrate-remote-alpha-user-identity.lock bash)",
 	"CALLER='<caller path, such as service/control-plane>'",
-	"cp -p /etc/execution-substrate/ags.json /root/ags.json.before-publisher-stop",
 	`python3 -I - /etc/execution-substrate/ags.json "$CALLER" <<'PY'`,
 	"systemctl restart ags.service",
 	"sleep 5",
@@ -68,6 +73,12 @@ var revocationScopeRefused = []string{
 	"remove its entry from AGS's",
 	"each copy it already published",
 	"and ES admits it. ",
+	// Step 8 fails closed: no step puts a copy of ags.json back, and a
+	// removed prefix does not stop a caller with its own entry.
+	"before-publisher-stop",
+	"put the copy back",
+	"so removing it stops them too",
+	"cannot publish either",
 }
 
 // TestRevocationRunbookSaysWhatARevocationDoesNotCover keeps the revocation
@@ -124,6 +135,18 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 		"(umask 077 && exec flock -n -o /run/execution-substrate-remote-alpha-user-identity.lock bash)",
 		"the hand edit in step 6 and the removal of a publisher in step 8 of [Governed Execution ES Revoke An Artifact Or Signer](Governed%20Execution%20ES%20Revoke%20An%20Artifact%20Or%20Signer.md#8-stop-a-publisher), which opens a locked shell the same way.",
 		"no locked shell from step 6 or from that runbook's step 8 is open")
+
+	// Step 8's failure path stops AGS: ES goes on admitting what is already
+	// published, because its config names ARS and EGS as its only
+	// dependencies. After step 8, the AGS upgrade's and the signing key
+	// rotation's rollback refuse a backup made before it, because each
+	// restores only over the file its apply wrote or replaced.
+	assertContainsAll(t, "ES dependencies", compactText(mustRead(t, "es/config/config.go")),
+		"type DependenciesConfig struct { ArtifactRegistry DependencyConfig `json:\"artifact_registry\"` ExecutionGovernance DependencyConfig `json:\"execution_governance\"` }")
+	assertContainsAll(t, "AGS upgrade rollback", mustRead(t, "scripts/internal/remote_alpha_upgrade_ags.py"),
+		`if sha256_hex(now) not in (entry["sha256"], entry["new_sha256"]):`)
+	assertContainsAll(t, "signing key rotation rollback", mustRead(t, "scripts/internal/remote_alpha_rotate_signing_keys.py"),
+		`if sha256_hex(now) not in (entry["sha256"], entry["rotated_sha256"]):`)
 
 	// AGS loads its config once, when it starts, and handles no signal that
 	// would load it again, so a removed entry takes effect only at a restart.

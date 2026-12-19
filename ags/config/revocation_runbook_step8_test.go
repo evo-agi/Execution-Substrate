@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -84,13 +85,27 @@ func (r *step8Rig) config(t *testing.T, entries ...any) []byte {
 
 func (r *step8Rig) write(t *testing.T, payload []byte) string {
 	t.Helper()
+	return r.writeMode(t, payload, 0o640)
+}
+
+// writeMode writes the config with the given permission bits, setgid
+// included, and fails the test when the file does not get them.
+func (r *step8Rig) writeMode(t *testing.T, payload []byte, mode os.FileMode) string {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "ags.json")
-	if err := os.WriteFile(path, payload, 0o640); err != nil {
+	if err := os.WriteFile(path, payload, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// WriteFile's mode is cut by the umask.
-	if err := os.Chmod(path, 0o640); err != nil {
+	if err := os.Chmod(path, mode); err != nil {
 		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode() != mode {
+		t.Fatalf("setup: config is %v, want %v", info.Mode(), mode)
 	}
 	return path
 }
@@ -100,7 +115,15 @@ func (r *step8Rig) write(t *testing.T, payload []byte) string {
 // AGS's private key.
 func (r *step8Rig) run(t *testing.T, path, caller string) (string, string, int) {
 	t.Helper()
-	cmd := exec.Command(r.python, "-I", "-", path, caller)
+	return r.runVia(t, nil, path, caller)
+}
+
+// runVia runs the program as run does, through the command line prefix when
+// one is given; prefix must end by running its arguments.
+func (r *step8Rig) runVia(t *testing.T, prefix []string, path, caller string) (string, string, int) {
+	t.Helper()
+	args := append(append([]string{}, prefix...), r.python, "-I", "-", path, caller)
+	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Stdin = strings.NewReader(r.program)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -164,6 +187,10 @@ func requireOnlyTheConfig(t *testing.T, path string) {
 func (r *step8Rig) requireRemoved(t *testing.T, path, caller string, wantLines []string, after []string) {
 	t.Helper()
 	before := step8StateOf(t, path)
+	beforeInfo, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	stdout, stderr, status := r.run(t, path, caller)
 	if status != 0 || stderr != "" {
 		t.Fatalf("step 8 exited %d with\n%s%s", status, stdout, stderr)
@@ -184,6 +211,13 @@ func (r *step8Rig) requireRemoved(t *testing.T, path, caller string, wantLines [
 		t.Fatalf("step 8 did not write two-space indentation and a final line break:\n%.80s", now.bytes)
 	}
 	requireOnlyTheConfig(t, path)
+	nowInfo, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(beforeInfo, nowInfo) {
+		t.Fatalf("step 8 wrote into the config instead of replacing it with a new file")
+	}
 	loaded, err := Load(path)
 	if err != nil {
 		t.Fatalf("AGS refuses the config step 8 wrote: %v", err)
@@ -213,12 +247,19 @@ func (r *step8Rig) requireRemoved(t *testing.T, path, caller string, wantLines [
 func (r *step8Rig) requireUnchanged(t *testing.T, path, caller string, wantStatus int, wantStdout, wantStderr string) {
 	t.Helper()
 	before := step8StateOf(t, path)
+	beforeInfo, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	stdout, stderr, status := r.run(t, path, caller)
 	if status != wantStatus || stdout != wantStdout || stderr != wantStderr {
 		t.Fatalf("step 8 exited %d with\nstdout %q\nstderr %q\nwant %d with\nstdout %q\nstderr %q", status, stdout, stderr, wantStatus, wantStdout, wantStderr)
 	}
 	if now := step8StateOf(t, path); !reflect.DeepEqual(now, before) {
 		t.Fatalf("step 8 changed the config:\n%s", now.bytes)
+	}
+	if nowInfo, err := os.Lstat(path); err != nil || !os.SameFile(beforeInfo, nowInfo) {
+		t.Fatalf("step 8 replaced the config (%v)", err)
 	}
 	requireOnlyTheConfig(t, path)
 }
@@ -234,12 +275,22 @@ func TestRevocationRunbookStep8RemovesEveryEntryThatLetsTheCallerPublish(t *test
 		rig.requireRemoved(t, path, "service/ci", []string{"removed 'service/ci'", "removed 'service/ci'"}, []string{"operator/local"})
 	})
 	t.Run("prefix entry", func(t *testing.T) {
-		path := rig.write(t, rig.config(t, "operator/local", "service/ci", "service/ci/runner-1", "service/ci-other"))
+		// service/ci/runner-2 has an entry of its own, so it can still
+		// publish, as the line for the prefix says.
+		path := rig.write(t, rig.config(t, "operator/local", "service/ci", "service/ci/runner-1", "service/ci-other", "service/ci/runner-2"))
 		rig.requireRemoved(t, path, "service/ci/runner-1", []string{
-			"removed 'service/ci', a prefix of 'service/ci/runner-1': every other caller whose path starts with 'service/ci/' cannot publish either",
+			"removed 'service/ci', a prefix of 'service/ci/runner-1': every other caller whose path starts with 'service/ci/' loses that entry too, and one with an entry of its own can still publish",
 			"removed 'service/ci/runner-1'",
-		}, []string{"operator/local", "service/ci-other"})
+		}, []string{"operator/local", "service/ci-other", "service/ci/runner-2"})
 	})
+	// AGS accepts a path segment of letters in either case, digits, "_",
+	// "." and "-" (internal/callerauth), so step 8 must accept each.
+	for _, caller := range []string{"service/my_app", "service/ci.v2", "service/CI", "Service/ci-2"} {
+		t.Run("caller "+caller, func(t *testing.T) {
+			path := rig.write(t, rig.config(t, "operator/local", caller))
+			rig.requireRemoved(t, path, caller, []string{"removed '" + caller + "'"}, []string{"operator/local"})
+		})
+	}
 	t.Run("no entry", func(t *testing.T) {
 		// An entry that only begins like the caller's path, and one below
 		// it, do not let it publish (internal/callerallowlist.Matches).
@@ -257,6 +308,13 @@ func TestRevocationRunbookStep8RefusesAndChangesNothing(t *testing.T) {
 		rig.requireUnchanged(t, path, "service/ci/runner-1", 1, "",
 			"removing 'service/ci', 'service/ci/runner-1' would leave the allowlist empty, and AGS refuses to start with an empty allowlist; to stop every publisher, revoke the AGS signer with step 2; nothing changed\n")
 	})
+	for _, caller := range []string{"user/alice", "user"} {
+		t.Run("caller "+caller, func(t *testing.T) {
+			path := rig.write(t, rig.config(t, "operator/local", "user/alice"))
+			rig.requireUnchanged(t, path, caller, 1, "",
+				"revoke a user/<name> caller with step 9 of the User Identity runbook, which removes it from both allowlists; nothing changed\n")
+		})
+	}
 	for _, caller := range []string{"", "spiffe://execution.internal/service/ci", "/service/ci", "service/ci/", "service//ci", "service/./ci", "service/../ci", "service/c i", "service/ci\n"} {
 		t.Run("caller "+caller, func(t *testing.T) {
 			path := rig.write(t, rig.config(t, "operator/local", "service/ci"))
@@ -283,6 +341,8 @@ func TestRevocationRunbookStep8RefusesAndChangesNothing(t *testing.T) {
 		{"a spelling Go folds", strings.Replace(config, `"signer":`, `"ſigner":{},"signer":`, 1), "the file names 'signer' twice at one level, in some letter case" + repair},
 		{"the same name twice", strings.Replace(config, `"key_id":`, `"key_id":"other","key_id":`, 1), "the file names 'key_id' twice at one level, in some letter case" + repair},
 		{"NaN", strings.Replace(config, `"port":8444`, `"port":NaN`, 1), "the file holds NaN, which AGS refuses" + repair},
+		{"Infinity", strings.Replace(config, `"port":8444`, `"port":Infinity`, 1), "the file holds Infinity, which AGS refuses" + repair},
+		{"-Infinity", strings.Replace(config, `"port":8444`, `"port":-Infinity`, 1), "the file holds -Infinity, which AGS refuses" + repair},
 		{"only another spelling", strings.Replace(config, `"authorization":`, `"Authorization":`, 1), "the file has no authorization.allowed_spiffe_path_prefixes list of strings" + repair},
 		{"not a list", strings.Replace(config, `["operator/local","service/ci"]`, `"service/ci"`, 1), "the file has no authorization.allowed_spiffe_path_prefixes list of strings" + repair},
 		{"not strings", strings.Replace(config, `["operator/local","service/ci"]`, `["operator/local",7]`, 1), "the file has no authorization.allowed_spiffe_path_prefixes list of strings" + repair},
@@ -333,4 +393,71 @@ func TestRevocationRunbookStep8KeepsAnotherOwner(t *testing.T) {
 	}
 	// requireRemoved fails when the owner, group or mode changed.
 	rig.requireRemoved(t, path, "service/ci", []string{"removed 'service/ci'"}, []string{"operator/local"})
+}
+
+// TestRevocationRunbookStep8KeepsTheMode runs the program on configs whose
+// permission bits differ from 0640, setgid included.
+func TestRevocationRunbookStep8KeepsTheMode(t *testing.T) {
+	rig := newStep8Rig(t)
+	for _, mode := range []os.FileMode{0o600, 0o640 | os.ModeSetgid} {
+		t.Run(mode.String(), func(t *testing.T) {
+			path := rig.writeMode(t, rig.config(t, "operator/local", "service/ci"), mode)
+			// requireRemoved fails when the mode changed.
+			rig.requireRemoved(t, path, "service/ci", []string{"removed 'service/ci'"}, []string{"operator/local"})
+		})
+	}
+}
+
+// TestRevocationRunbookStep8ChangesNothingWhenTheWriteFails makes the write
+// of the new config fail, with a file size limit (Python ignores SIGXFSZ, so
+// the write raises), and requires the config byte for byte as it was, the
+// same file, and no temporary file beside it.
+func TestRevocationRunbookStep8ChangesNothingWhenTheWriteFails(t *testing.T) {
+	rig := newStep8Rig(t)
+	entries := []any{"operator/local", "service/ci"}
+	for i := 0; i < 400; i++ {
+		entries = append(entries, fmt.Sprintf("service/padding-%03d", i))
+	}
+	path := rig.write(t, rig.config(t, entries...))
+	before := step8StateOf(t, path)
+	// ulimit -f counts blocks of 512 or 1024 bytes, depending on the shell.
+	if len(before.bytes) < 4096 {
+		t.Fatalf("setup: config is %d bytes, want well over one block", len(before.bytes))
+	}
+	beforeInfo, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, status := rig.runVia(t, []string{"/bin/sh", "-c", `ulimit -f 1 && exec "$@"`, "sh"}, path, "service/ci")
+	if status == 0 || stdout != "" || !strings.Contains(stderr, "File too large") {
+		t.Fatalf("step 8 exited %d with\nstdout %q\nstderr %q\nwant a failed write", status, stdout, stderr)
+	}
+	if now := step8StateOf(t, path); !reflect.DeepEqual(now, before) {
+		t.Fatalf("a failed write changed the config")
+	}
+	if nowInfo, err := os.Lstat(path); err != nil || !os.SameFile(beforeInfo, nowInfo) {
+		t.Fatalf("a failed write replaced the config (%v)", err)
+	}
+	requireOnlyTheConfig(t, path)
+}
+
+// TestRevocationRunbookStep8WritesDurably pins the lines that make the new
+// config survive a power cut: the temporary file is made beside the config,
+// so that the rename replaces it on the same file system, and the file and
+// its folder are synced. No test short of a power cut can tell a change to
+// them, so the lines themselves are pinned.
+func TestRevocationRunbookStep8WritesDurably(t *testing.T) {
+	program := step8Program(t)
+	for _, line := range []string{
+		`    folder = os.path.dirname(path)`,
+		`    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".ags.json.")`,
+		`            os.fsync(out.fileno())`,
+		`        os.replace(tmp, path)`,
+		`    dfd = os.open(folder, os.O_RDONLY)`,
+		`        os.fsync(dfd)`,
+	} {
+		if strings.Count(program, line+"\n") != 1 {
+			t.Errorf("step 8's program does not hold once the line\n%s", line)
+		}
+	}
 }
