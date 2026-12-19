@@ -27,6 +27,8 @@ func TestDurableTrustFloorIsDocumented(t *testing.T) {
 		"ES never creates the database itself: `es state init` makes it once, and `es state restore` applies the restore rule after a loss or a restore, a new epoch and the floor raised to the higher of the restored floor and the operator's record kept off the host.",
 		"ES reaches the database only through the Go port `es/controlstate`, whose SQLite backend passes the port's shared conformance tests",
 		"Today it holds the installation, a random ID and an epoch, and the floor; further control state of the installation joins it rather than a second store.")
+	assertContainsNone(t, "durable trust floor decision", decisions,
+		"ES keeps the newest sequence it accepted in memory and refuses older trust while it runs")
 
 	implementation := compactText(mustRead(t, ".docs/execution_lifecycle/implementation.md"))
 	assertContainsAll(t, "implementation choice of the trust floor", implementation,

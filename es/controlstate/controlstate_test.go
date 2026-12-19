@@ -235,6 +235,42 @@ func TestInitRefusesAFolderThatHoldsADatabaseOrOneOfItsFiles(t *testing.T) {
 	}
 }
 
+// A failed Init leaves no file behind, so the next es state init can run:
+// here the schema write fails because the context is already cancelled.
+func TestAFailedInitLeavesNoDatabaseFile(t *testing.T) {
+	dir := newFolder(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := Init(ctx, dir, 0); err == nil {
+		t.Fatal("init with a cancelled context succeeded")
+	}
+	for _, name := range databaseFiles(filepath.Join(dir, FileName)) {
+		if _, err := os.Lstat(name); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("a failed init left %s: %v", name, err)
+		}
+	}
+	initAt(t, dir, 0)
+}
+
+// The connection Open gives runs with the settings the floor's rules rest
+// on, read here from outside the code that sets them: an exclusive lock, so
+// one ES at a time; WAL with synchronous FULL, so a floor stored before use
+// survives a power loss; and no trusted schema.
+func TestOpenRunsWithTheDurableExclusiveSettings(t *testing.T) {
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	store := openAt(t, dir).(*sqliteStore)
+	for name, want := range map[string]string{"locking_mode": "exclusive", "journal_mode": "wal", "synchronous": "2", "trusted_schema": "0"} {
+		var got string
+		if err := store.conn.QueryRowContext(context.Background(), "PRAGMA "+name).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if strings.ToLower(got) != want {
+			t.Fatalf("PRAGMA %s = %q, want %q", name, got, want)
+		}
+	}
+}
+
 func TestOpenRefusesAMissingDatabase(t *testing.T) {
 	if _, err := Open(context.Background(), newFolder(t)); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("open of an empty folder: %v", err)
