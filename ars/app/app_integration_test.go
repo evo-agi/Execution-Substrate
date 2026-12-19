@@ -67,7 +67,7 @@ func TestLoadConfigRejectsTrailingData(t *testing.T) {
 		t.Fatalf("write empty index: %v", err)
 	}
 
-	cfg := buildConfig(fixture, rootDir, indexPath)
+	cfg := buildConfig(fixture, rootDir, indexPath, t.TempDir())
 	payload, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		t.Fatalf("marshal config: %v", err)
@@ -82,6 +82,27 @@ func TestLoadConfigRejectsTrailingData(t *testing.T) {
 	_, err = config.Load(path)
 	if err == nil || !strings.Contains(err.Error(), "trailing data after first JSON document") {
 		t.Fatalf("expected trailing-data error, got %v", err)
+	}
+}
+
+// ARS does not start without a runtime directory, where it records a failed
+// sync first (.docs/system_overview/contracts.md, section 6).
+func TestLoadConfigRequiresARuntimeDirectory(t *testing.T) {
+	t.Parallel()
+
+	fixture := newTLSFixture(t)
+	for _, runtimeDir := range []string{"", "  "} {
+		payload, err := json.Marshal(buildConfig(fixture, t.TempDir(), filepath.Join(t.TempDir(), "index.json"), runtimeDir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "ars.json")
+		if err := os.WriteFile(path, payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.Load(path); err == nil || err.Error() != "storage.runtime_dir is required" {
+			t.Fatalf("runtime_dir %q: config.Load = %v, want storage.runtime_dir is required", runtimeDir, err)
+		}
 	}
 }
 
@@ -1795,7 +1816,7 @@ func makeClient(tlsConfig *tls.Config) *http.Client {
 	}
 }
 
-func buildConfig(fixture tlsFixture, rootDir string, indexPath string) config.Config {
+func buildConfig(fixture tlsFixture, rootDir string, indexPath string, runtimeDir string) config.Config {
 	return config.Config{
 		HTTP: config.HTTPConfig{
 			BindAddress:            "127.0.0.1",
@@ -1821,16 +1842,24 @@ func buildConfig(fixture tlsFixture, rootDir string, indexPath string) config.Co
 			},
 		},
 		Storage: config.StorageConfig{
-			RootDir:   rootDir,
-			IndexFile: indexPath,
+			RootDir:    rootDir,
+			IndexFile:  indexPath,
+			RuntimeDir: runtimeDir,
 		},
 	}
 }
 
+// writeConfig writes an ARS config whose runtime directory is a new, empty
+// one.
 func writeConfig(t *testing.T, fixture tlsFixture, rootDir string, indexPath string) string {
 	t.Helper()
+	return writeConfigWithRuntimeDir(t, fixture, rootDir, indexPath, t.TempDir())
+}
 
-	payload, err := json.MarshalIndent(buildConfig(fixture, rootDir, indexPath), "", "  ")
+func writeConfigWithRuntimeDir(t *testing.T, fixture tlsFixture, rootDir string, indexPath string, runtimeDir string) string {
+	t.Helper()
+
+	payload, err := json.MarshalIndent(buildConfig(fixture, rootDir, indexPath, runtimeDir), "", "  ")
 	if err != nil {
 		t.Fatalf("marshal config: %v", err)
 	}

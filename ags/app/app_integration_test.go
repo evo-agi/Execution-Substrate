@@ -508,6 +508,9 @@ type publishedStack struct {
 
 	rootDir   string
 	indexPath string
+	// runtimeDir is ARS's runtime directory, kept over a restart of ARS
+	// as the host keeps it.
+	runtimeDir string
 
 	ars *arsapp.App
 	egs *egsapp.App
@@ -601,6 +604,7 @@ func startDependencyStackWithTrust(t *testing.T, allowedPrefixes []string, names
 		fixture:                 fixture,
 		rootDir:                 rootDir,
 		indexPath:               indexPath,
+		runtimeDir:              t.TempDir(),
 		intentDigest:            labeledDigest("aa"),
 		derivationSpecDigest:    labeledDigest("bb"),
 		outputID:                "runtime",
@@ -903,8 +907,9 @@ func buildARSConfig(stack *publishedStack) arsconfig.Config {
 			AllowedSPIFFEPathPrefixes: []string{"service/execution"},
 		},
 		Storage: arsconfig.StorageConfig{
-			RootDir:   stack.rootDir,
-			IndexFile: stack.indexPath,
+			RootDir:    stack.rootDir,
+			IndexFile:  stack.indexPath,
+			RuntimeDir: stack.runtimeDir,
 		},
 	}
 }
