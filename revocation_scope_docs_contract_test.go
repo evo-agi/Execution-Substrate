@@ -3,7 +3,6 @@ package executionsubstrate_test
 import (
 	"io/fs"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -26,6 +25,7 @@ var revocationScopeSentences = []string{
 	"Each command below prints only the revocation lists, the allowed signers, a key ID, the problems it finds in those lists, a run's status, run ID and artifact digest, or AGS's publish allowlist.",
 	"### 8. Stop a publisher",
 	"A revoked artifact's publisher can publish the same bytes again as a new artifact (\"What is it?\").",
+	"To stop it, take away its right to publish.",
 	"AGS lets a caller publish when an entry of `authorization.allowed_spiffe_path_prefixes` in `/etc/execution-substrate/ags.json` is the caller's SPIFFE path, or a prefix of that path that ends where a `/` follows ([.docs/system_overview/contracts.md](../../.docs/system_overview/contracts.md), section 3A).",
 	"For a `user/<name>` caller, revoke the name with step 9 of [.runbooks/system/Governed Execution ES Remote Alpha User Identity.md](Governed%20Execution%20ES%20Remote%20Alpha%20User%20Identity.md) instead of this step: it removes every entry for the name from both allowlists and restarts AGS and ES.",
 	"For any other caller, remove its entries with the blocks below.",
@@ -34,6 +34,7 @@ var revocationScopeSentences = []string{
 	"The blocks print only the allowlist.",
 	"From the Mac, open a root shell on the box with `ssh -t <box> sudo -i`, and in it hold the lock that every tool which writes `ags.json` holds, so that none of them changes the file until you are done:",
 	"This is the command of step 6 of the User Identity runbook (\"Network access\"), which says what `umask 077` and `-o` do: it opens a shell that holds the lock until you leave it.",
+	"Run the next two blocks in that shell.",
 	"If the command returns at once with exit status 1, one of those tools is running: wait for it to finish and try again.",
 	"While the shell is open, those tools refuse to run and name a shell opened at step 6 of the User Identity runbook as a possible holder: this shell is one too.",
 	"Set `CALLER` to the caller's SPIFFE path without `spiffe://execution.internal/`, then remove every entry that lets the caller publish:",
@@ -41,6 +42,7 @@ var revocationScopeSentences = []string{
 	"An entry that is a prefix of the caller's path also lets every other caller below it publish, so each of them loses that entry too, and the block says so for each such entry; a caller below it that has an entry of its own can still publish.",
 	"When no entry lets the caller publish, the block says so and changes nothing.",
 	"It refuses, and changes nothing, for a `user/<name>` caller, which step 9 of the User Identity runbook revokes (above), and when the removal would leave the allowlist empty, because AGS refuses to start with an empty allowlist: to stop every publisher, revoke the AGS signer with step 2 instead.",
+	"The file is rewritten with two-space indentation; its content is otherwise the same but for the removed entries.",
 	"Still in that shell, restart AGS with this restart block:",
 	"Expect `active`. The wait matters, as in step 3.",
 	"If it prints anything else, do not put an older `ags.json` back: it would let the caller publish again.",
@@ -153,6 +155,24 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 	if paragraphs != 1 {
 		t.Errorf("the runbook has %d paragraphs that begin %q, want 1", paragraphs, revocationStep8FailureStart)
 	}
+	// Every prose paragraph of step 8 is made of pinned sentences only, so no
+	// sentence can be added to step 8, such as one that puts an older ags.json
+	// back. The failure paragraph is also held to its order above.
+	for _, rest := range step8UnpinnedSentences(raw) {
+		t.Errorf("step 8 says %q, which is none of its pinned sentences (revocationScopeSentences)", rest)
+	}
+	failureAt := strings.Index(raw, revocationStep8FailureStart)
+	failureEnd := failureAt + strings.Index(raw[failureAt:], "\n")
+	for name, edited := range map[string]string{
+		"a paragraph of its own":       raw[:failureEnd] + "\n\nIf AGS still fails, put back the helper's backup of `ags.json`." + raw[failureEnd:],
+		"a sentence after a paragraph": raw[:failureEnd] + " If AGS still does not start, put back the newest backup of `ags.json`." + raw[failureEnd:],
+		"half of a pinned sentence":    raw[:failureEnd] + " Expect `active`." + raw[failureEnd:],
+		"a line of a paragraph":        raw[:failureEnd] + "\nIf AGS still does not start, restore `ags.json` from a backup." + raw[failureEnd:],
+	} {
+		if len(step8UnpinnedSentences(edited)) == 0 {
+			t.Errorf("the check of step 8's paragraphs misses %s added to step 8", name)
+		}
+	}
 	if !strings.Contains(step8, "with `sudo -e` or with `cat`") {
 		t.Errorf("step 8 lost its warning about ags.json")
 	}
@@ -199,12 +219,31 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 		"    result = restore_host(args.backup_dir, say)\n    ok, after = health_after_restore()",
 		`raise Refusal("ES's and AGS's /health do not both answer ready, or ES's contract does not answer 200, after the rollback")`,
 		"    except Refusal as exc:\n        say(f\"remote alpha ES upgrade refused: {exc}\", sys.stderr)\n        return 1\n")
-	// Each start names its unit as a literal, so a unit chosen at run time
-	// fails here too.
-	for _, started := range regexp.MustCompile(`"systemctl",\s*"(?:re)?start",\s*([^,\]]+)`).FindAllStringSubmatch(upgradeES, -1) {
-		if started[1] != `"nomad"` && started[1] != `"es"` {
-			t.Errorf("the ES upgrade starts %s; the revocation runbook's step 8 says its rollback starts only ES and Nomad", started[1])
+	// Every line of the ES upgrade that names systemctl is on this exact list,
+	// so any other start (another unit, a flag before the verb, several units,
+	// enable --now, a full path) fails here until step 8's sentence is checked
+	// again. A start that never names systemctl would still pass.
+	esUpgradeSystemctlLines := []string{
+		`"""systemctl stop, then proof that the unit is no longer running."""`,
+		`run(["systemctl", "stop", name], timeout=120, check=True)`,
+		`state = run(["systemctl", "is-active", name]).stdout.strip()`,
+		`raise Refusal(f"{name} is {state!r} after systemctl stop")`,
+		`proc = run(["systemctl", "is-active", *SERVICES])`,
+		`proc = run(["systemctl", "show", "es.service", "-p", "User", "-p", "ExecStart"])`,
+		`run(["systemctl", "start", "nomad"], timeout=120, check=True)`,
+		`run(["systemctl", "start", "nomad"], timeout=120, check=True)`,
+		`run(["systemctl", "start", "es"], timeout=120, check=True)`,
+		`run(["systemctl", "start", "es"], timeout=120, check=True)`,
+	}
+	var systemctlLines []string
+	for _, line := range strings.Split(upgradeES, "\n") {
+		if strings.Contains(line, "systemctl") {
+			systemctlLines = append(systemctlLines, strings.TrimSpace(line))
 		}
+	}
+	if !slices.Equal(systemctlLines, esUpgradeSystemctlLines) {
+		t.Errorf("the ES upgrade names systemctl on\n%s\nwant\n%s\nThe revocation runbook's step 8 says the ES upgrade's rollback starts only ES and Nomad: check that sentence, then update this list.",
+			strings.Join(systemctlLines, "\n"), strings.Join(esUpgradeSystemctlLines, "\n"))
 	}
 	assertContainsAll(t, "User Identity helper restarts AGS", mustRead(t, "scripts/internal/remote_alpha_user_identity.py"),
 		"if self.files[\"ags_config\"].changed or self.files[\"ags_ca\"].changed:\n            units.append(self.L.ags_unit)",
@@ -228,4 +267,64 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 	if err != nil {
 		t.Fatalf("walk ags: %v", err)
 	}
+}
+
+// step8ProseParagraphs returns the paragraphs of the revocation runbook's
+// step 8 that are neither code blocks nor headings.
+func step8ProseParagraphs(raw string) []string {
+	section := raw[strings.Index(raw, "### 8. Stop a publisher"):strings.Index(raw, "## What do the failures mean?")]
+	var paragraphs, current []string
+	inBlock := false
+	flush := func() {
+		if len(current) != 0 {
+			paragraphs = append(paragraphs, strings.Join(current, "\n"))
+			current = nil
+		}
+	}
+	for _, line := range strings.Split(section, "\n") {
+		switch {
+		case strings.HasPrefix(line, "```"):
+			flush()
+			inBlock = !inBlock
+		case inBlock:
+		case strings.TrimSpace(line) == "" || strings.HasPrefix(line, "#"):
+			flush()
+		default:
+			current = append(current, line)
+		}
+	}
+	flush()
+	return paragraphs
+}
+
+// step8UnpinnedSentences returns, for each prose paragraph of the
+// revocation runbook's step 8 that is not made of pinned sentences only, what
+// is left once they are taken off.
+func step8UnpinnedSentences(raw string) []string {
+	var rests []string
+	for _, paragraph := range step8ProseParagraphs(raw) {
+		if rest := unpinnedRest(compactText(paragraph), revocationScopeSentences); rest != "" {
+			rests = append(rests, rest)
+		}
+	}
+	return rests
+}
+
+// unpinnedRest takes pinned sentences off the front of text, the longest
+// that fits each time, and returns what is left: empty when text is pinned
+// sentences only.
+func unpinnedRest(text string, sentences []string) string {
+	for text != "" {
+		best := ""
+		for _, sentence := range sentences {
+			if len(sentence) > len(best) && (text == sentence || strings.HasPrefix(text, sentence+" ")) {
+				best = sentence
+			}
+		}
+		if best == "" {
+			return text
+		}
+		text = strings.TrimPrefix(strings.TrimPrefix(text, best), " ")
+	}
+	return ""
 }

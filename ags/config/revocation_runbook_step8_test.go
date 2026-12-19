@@ -629,7 +629,10 @@ func TestRevocationRunbookStep8WritesDurably(t *testing.T) {
 // TestRevocationRunbookStep8LeavesNothingInTheTemporaryFolder runs step 8
 // with TMPDIR set to an empty folder and requires the folder to stay empty:
 // a copy of the new ags.json, which holds AGS's private key, made with
-// tempfile's default folder and left there, fails it.
+// tempfile's default folder and left there, fails it. A control program run
+// the same way must leave its file there, so the test fails if the rig stops
+// passing TMPDIR on. TestRevocationRunbookStep8WritesNoOtherFile covers every
+// other place.
 func TestRevocationRunbookStep8LeavesNothingInTheTemporaryFolder(t *testing.T) {
 	rig := newStep8Rig(t)
 	path := rig.write(t, rig.config(t, "operator/local", "service/ci"))
@@ -644,5 +647,211 @@ func TestRevocationRunbookStep8LeavesNothingInTheTemporaryFolder(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Errorf("step 8 left %d file(s) in the temporary folder", len(entries))
+	}
+
+	control := *rig
+	control.program = "import os, tempfile\nos.close(tempfile.mkstemp()[0])\n"
+	if _, stderr, status := control.run(t, path, "service/ci"); status != 0 {
+		t.Fatalf("the control program exited %d: %s", status, stderr)
+	}
+	if entries, err := os.ReadDir(tmp); err != nil || len(entries) != 1 {
+		t.Fatalf("a program that leaves a file in tempfile's default folder left %d there (%v): the rig does not pass TMPDIR on", len(entries), err)
+	}
+}
+
+// step8WritesHarness runs step 8's program, read from standard input, with a
+// Python audit hook (sys.addaudithook) that records every file the program
+// opens to write or create, every rename, link, copy, new folder, fifo or
+// truncation, and every process or socket it starts. After the hook stops
+// recording, it writes the record as JSON to the file named first.
+const step8WritesHarness = `
+import json, os, sys
+log_path, path, caller = sys.argv[1:4]
+program = sys.stdin.read()
+events, done = [], [False]
+WRITE = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+WATCH = ("os.rename", "os.link", "os.symlink", "os.mkdir", "os.mkfifo", "os.mknod", "os.truncate",
+         "shutil.copyfile", "shutil.copymode", "shutil.copystat", "shutil.copytree", "shutil.move",
+         "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork", "os.forkpty", "subprocess.Popen",
+         "socket.__new__")
+def hook(event, args):
+    if done[0]:
+        return
+    if event == "open":
+        name, mode, flags = args
+        if isinstance(name, int):
+            return
+        if (mode is not None and any(c in mode for c in "wax+")) or (flags or 0) & WRITE:
+            events.append({"op": "write", "path": os.path.abspath(os.fsdecode(name))})
+    elif event in WATCH:
+        events.append({"op": event, "args": [os.path.abspath(os.fsdecode(a)) if isinstance(a, (str, bytes)) else str(a) for a in args[:2]]})
+sys.addaudithook(hook)
+sys.argv = ["-", path, caller]
+try:
+    exec(compile(program, "<stdin>", "exec"), {"__name__": "__main__"})
+finally:
+    done[0] = True
+    with open(log_path, "w") as out:
+        json.dump(events, out)
+`
+
+// step8Write is one record of step8WritesHarness.
+type step8Write struct {
+	Op   string   `json:"op"`
+	Path string   `json:"path,omitempty"`
+	Args []string `json:"args,omitempty"`
+}
+
+// recordWrites runs the program under step8WritesHarness, through the
+// command line prefix when one is given, with the environment env (nil: the
+// test's own), and returns the record, the exit status and the output. It
+// fails the test if the output holds AGS's private key.
+func (r *step8Rig) recordWrites(t *testing.T, prefix, env []string, path, caller string) ([]step8Write, int, string) {
+	t.Helper()
+	logPath := filepath.Join(t.TempDir(), "writes.json")
+	args := append(append([]string{}, prefix...), r.python, "-I", "-B", "-c", step8WritesHarness, logPath, path, caller)
+	cmd := exec.Command(args[0], args[1:]...)
+	cmd.Env = env
+	cmd.Stdin = strings.NewReader(r.program)
+	output, err := cmd.CombinedOutput()
+	status := 0
+	if err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) {
+			t.Fatalf("run step 8 in the harness: %v", err)
+		}
+		status = exit.ExitCode()
+	}
+	if strings.Contains(strings.ToLower(string(output)), strings.ToLower(r.privateKey)) {
+		t.Fatalf("step 8 printed AGS's private key")
+	}
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("the harness wrote no record: %v\n%s", err, output)
+	}
+	var events []step8Write
+	if err := json.Unmarshal(raw, &events); err != nil {
+		t.Fatalf("read the harness record: %v", err)
+	}
+	return events, status, string(output)
+}
+
+// step8WritesProblems says how a record of step8WritesHarness differs from
+// the only writes step 8 may make: its temporary file in the config's folder
+// and, unless the write failed, one rename of that file onto the config. Any
+// other write, rename, link, copy, folder, process or socket could leave a
+// copy of ags.json, and with it AGS's private key, wherever it goes, so each
+// is a problem.
+func step8WritesProblems(events []step8Write, path string, failed bool) []string {
+	if len(events) == 0 || events[0].Op != "write" || filepath.Dir(events[0].Path) != filepath.Dir(path) || events[0].Path == path {
+		return []string{fmt.Sprintf("step 8 did not first write a temporary file beside the config: %+v", events)}
+	}
+	rest := events[1:]
+	if !failed {
+		if len(rest) == 0 || rest[0].Op != "os.rename" || !slices.Equal(rest[0].Args, []string{events[0].Path, path}) {
+			return []string{fmt.Sprintf("step 8 did not next rename its temporary file onto the config: %+v", rest)}
+		}
+		rest = rest[1:]
+	}
+	var problems []string
+	for _, event := range rest {
+		problems = append(problems, fmt.Sprintf("step 8 also did %s %s%v, which could leave a copy of ags.json and its private key", event.Op, event.Path, event.Args))
+	}
+	return problems
+}
+
+// TestRevocationRunbookStep8WritesNoOtherFile runs step 8's program under
+// step8WritesHarness, once with a write that succeeds and once with one that
+// fails, each with the test's environment and with an empty one, and
+// requires each record to hold only what step8WritesProblems allows. Where a
+// copy would go does not matter: the temporary folder, /var/tmp, the working
+// folder or the home folder alike. It also checks the check on records that
+// break each rule.
+func TestRevocationRunbookStep8WritesNoOtherFile(t *testing.T) {
+	rig := newStep8Rig(t)
+	entries := []any{"operator/local", "service/ci"}
+	for i := 0; i < 400; i++ {
+		entries = append(entries, fmt.Sprintf("service/padding-%03d", i))
+	}
+	for _, env := range []struct {
+		name string
+		env  []string
+	}{{"the test's environment", nil}, {"an empty environment", []string{}}} {
+		path := rig.write(t, rig.config(t, "operator/local", "service/ci"))
+		events, status, output := rig.recordWrites(t, nil, env.env, path, "service/ci")
+		if status != 0 {
+			t.Fatalf("%s: step 8 exited %d: %s", env.name, status, output)
+		}
+		for _, problem := range step8WritesProblems(events, path, false) {
+			t.Errorf("%s: %s", env.name, problem)
+		}
+		big := rig.write(t, rig.config(t, entries...))
+		events, status, output = rig.recordWrites(t, []string{"/bin/sh", "-c", `ulimit -f 1 && exec "$@"`, "sh"}, env.env, big, "service/ci")
+		if status == 0 || !strings.Contains(output, "File too large") {
+			t.Fatalf("%s: step 8 exited %d with %q, want a failed write", env.name, status, output)
+		}
+		for _, problem := range step8WritesProblems(events, big, true) {
+			t.Errorf("%s, failed write: %s", env.name, problem)
+		}
+	}
+
+	// The check refuses a record that breaks each rule.
+	const config, temporary = "/etc/x/ags.json", "/etc/x/.ags.json.1"
+	good := []step8Write{{Op: "write", Path: temporary}, {Op: "os.rename", Args: []string{temporary, config}}}
+	if problems := step8WritesProblems(slices.Clone(good), config, false); len(problems) != 0 {
+		t.Fatalf("the check refuses a good record: %q", problems)
+	}
+	if problems := step8WritesProblems(good[:1], config, true); len(problems) != 0 {
+		t.Fatalf("the check refuses a good record of a failed write: %q", problems)
+	}
+	for name, edit := range map[string]func([]step8Write) []step8Write{
+		"a second write beside the config": func(e []step8Write) []step8Write {
+			return append(e, step8Write{Op: "write", Path: "/etc/x/.ags.json.2"})
+		},
+		"a write elsewhere": func(e []step8Write) []step8Write {
+			return append(e, step8Write{Op: "write", Path: "/var/tmp/ags.json"})
+		},
+		"a write elsewhere first": func(e []step8Write) []step8Write {
+			return append([]step8Write{{Op: "write", Path: "/root/ags.json.copy"}}, e...)
+		},
+		"the config written in place": func(e []step8Write) []step8Write {
+			e[0].Path, e[1].Args = config, []string{config, config}
+			return e
+		},
+		"a link": func(e []step8Write) []step8Write {
+			return append(e, step8Write{Op: "os.link", Args: []string{config, "/tmp/x"}})
+		},
+		"a rename of another file": func(e []step8Write) []step8Write { e[1].Args = []string{"/etc/x/other", config}; return e },
+		"a temporary file elsewhere renamed onto the config": func(e []step8Write) []step8Write {
+			e[0].Path, e[1].Args = "/var/tmp/.ags.json.1", []string{"/var/tmp/.ags.json.1", config}
+			return e
+		},
+		"a rename onto another file": func(e []step8Write) []step8Write { e[1].Args = []string{temporary, "/etc/x/ags.json.bak"}; return e },
+		"no rename":                  func(e []step8Write) []step8Write { return e[:1] },
+		"a copy": func(e []step8Write) []step8Write {
+			return append(e, step8Write{Op: "shutil.copyfile", Args: []string{config, "/tmp/x"}})
+		},
+		"a new folder": func(e []step8Write) []step8Write {
+			return append(e, step8Write{Op: "os.mkdir", Args: []string{"/tmp/x"}})
+		},
+		"a process": func(e []step8Write) []step8Write {
+			return append(e, step8Write{Op: "subprocess.Popen", Args: []string{"cp"}})
+		},
+		"a socket":                  func(e []step8Write) []step8Write { return append(e, step8Write{Op: "socket.__new__"}) },
+		"nothing written":           func(e []step8Write) []step8Write { return nil },
+		"a rename before the write": func(e []step8Write) []step8Write { return []step8Write{e[1], e[0]} },
+	} {
+		if problems := step8WritesProblems(edit(slices.Clone(good)), config, false); len(problems) == 0 {
+			t.Errorf("the check accepts a record with %s", name)
+		}
+	}
+	for name, record := range map[string][]step8Write{
+		"a rename after a failed write":        good,
+		"a write elsewhere after a failed one": {good[0], {Op: "write", Path: "/tmp/ags.json"}},
+		"nothing written":                      nil,
+	} {
+		if problems := step8WritesProblems(slices.Clone(record), config, true); len(problems) == 0 {
+			t.Errorf("the check accepts a failed write's record with %s", name)
+		}
 	}
 }
