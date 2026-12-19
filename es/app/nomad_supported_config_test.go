@@ -25,6 +25,17 @@ const supportedNomadClientOptions = `  options = {
 // no pin leaves Nomad unable to start without a default route.
 const supportedNomadClientNetworkInterface = `  network_interface = "lo"`
 
+// supportedNomadServerJobGCThreshold is the server block's job
+// garbage-collection line in the supported Nomad configuration: Nomad keeps
+// a finished job, with the caller's env and argv, for 24 hours. The docs
+// test TestNomadJobGCThresholdIsTheRetentionFloorEverywhere at the
+// repository root ties the docs to the setup's value.
+const supportedNomadServerJobGCThreshold = `  job_gc_threshold = "` + supportedNomadJobGCThreshold + `"`
+
+// supportedNomadJobGCThreshold is the value of that line, as a Nomad agent
+// reports it.
+const supportedNomadJobGCThreshold = "24h"
+
 // nomadNetworkInterfaceSetting matches every network_interface setting in a
 // Nomad config, wherever it stands.
 var nomadNetworkInterfaceSetting = regexp.MustCompile(`(?m)^\s*network_interface\s*=`)
@@ -129,6 +140,9 @@ func TestSupportedNomadDockerLimitsMatchSetupExampleAndTests(t *testing.T) {
 		if got := extractNomadBlock(t, text, "tls"); got != supportedNomadTLSBlock(tlsDir) {
 			t.Fatalf("%s tls block differs from the tested one:\n%s", rel, got)
 		}
+		if server := extractNomadBlock(t, text, "server"); !strings.Contains(server, "\n"+supportedNomadServerJobGCThreshold+"\n") {
+			t.Fatalf("%s server block does not keep finished jobs for the tested threshold:\n%s", rel, server)
+		}
 		client := extractNomadBlock(t, text, "client")
 		if !strings.Contains(client, supportedNomadClientOptions+"\n") {
 			t.Fatalf("%s client block does not enable only the Docker driver:\n%s", rel, client)
@@ -148,6 +162,29 @@ func TestSupportedNomadDockerLimitsMatchSetupExampleAndTests(t *testing.T) {
 	witness := supportedNomadDockerPluginBlockWithTaskNameLabel()
 	if strings.Count(witness, `extra_labels = ["task_name"]`) != 1 || strings.Replace(witness, "    extra_labels = [\"task_name\"]\n", "", 1) != supportedNomadDockerPluginBlock {
 		t.Fatal("the witness profile changes more than the task-name label")
+	}
+}
+
+// A real Nomad started with the supported server line accepts it and keeps
+// finished jobs for that threshold, as its agent reports.
+func TestRealNomadKeepsFinishedJobsForTheSupportedThreshold(t *testing.T) {
+	harness := startACLTestNomad(t, nomadHarnessOptions{})
+	status, body := nomadRawRequest(t, http.MethodGet, harness.addr+"/v1/agent/self", harness.managementToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("agent self: HTTP %d %s", status, body)
+	}
+	var self struct {
+		Config struct {
+			Server struct {
+				JobGCThreshold string `json:"JobGCThreshold"`
+			} `json:"Server"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal([]byte(body), &self); err != nil {
+		t.Fatal(err)
+	}
+	if self.Config.Server.JobGCThreshold != supportedNomadJobGCThreshold {
+		t.Fatalf("the harness Nomad reports job_gc_threshold %q, want %q", self.Config.Server.JobGCThreshold, supportedNomadJobGCThreshold)
 	}
 }
 

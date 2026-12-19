@@ -1327,7 +1327,10 @@ The following seams remain open:
 - deterministic versus random assigned `run_id`;
 - bootstrap exception;
 - caller namespace refinement beyond authenticated identity;
-- how the claim and tombstone caps are set, and the default retention window;
+- how the claim and tombstone caps are set, and the default retention window,
+  whose floor is not open: the window must be longer than 24 hours, the
+  `job_gc_threshold` of the supported Nomad configuration (section 18,
+  Retention);
 - the rest of the 202 answer: the field that carries the response schema
   identifier, which waits on how ES names its schema fields
   ([naming rules](../system_overview/naming.md) section 8), and the fields of

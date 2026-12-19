@@ -2858,8 +2858,9 @@ func startNomadHarnessForCapabilityProbeWithOptions(rootDir string, opts nomadHa
 	if err := registerTestNomadCA(tlsMaterial.caFile); err != nil {
 		return nil, fmt.Sprintf("register nomad test CA: %v", err)
 	}
-	// Every real Nomad these tests start enables only the Docker driver and
-	// carries the supported Docker plugin limits, so ES jobs run under them.
+	// Every real Nomad these tests start enables only the Docker driver,
+	// carries the supported Docker plugin limits and keeps finished jobs for
+	// the supported threshold, so ES jobs run under them.
 	clientDockerConfig := supportedNomadClientOptions
 	dockerPluginConfig := supportedNomadDockerPluginBlock
 	if opts.dockerTaskNameLabel {
@@ -2874,6 +2875,7 @@ bind_addr = "127.0.0.1"
 %sserver {
   enabled = true
   bootstrap_expect = 1
+%s
 }
 client {
   enabled = true
@@ -2891,7 +2893,7 @@ advertise {
   rpc  = "127.0.0.1:%d"
   serf = "127.0.0.1:%d"
 }
-%s`, dataDir, aclConfig, clientCPUOverride, supportedNomadClientNetworkInterface, clientDockerConfig, dockerPluginConfig, httpPort, rpcPort, serfPort, httpPort, rpcPort, serfPort, supportedNomadTLSBlock(tlsMaterial.dir))
+%s`, dataDir, aclConfig, supportedNomadServerJobGCThreshold, clientCPUOverride, supportedNomadClientNetworkInterface, clientDockerConfig, dockerPluginConfig, httpPort, rpcPort, serfPort, httpPort, rpcPort, serfPort, supportedNomadTLSBlock(tlsMaterial.dir))
 	if err := os.WriteFile(configPath, []byte(config), 0o600); err != nil {
 		return nil, fmt.Sprintf("write nomad config: %v", err)
 	}

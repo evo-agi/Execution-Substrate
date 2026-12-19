@@ -17,6 +17,11 @@ server {
   # then, so no key appears here. scripts/70_linux_setup.sh writes it for its
   # own data_dir (/opt/nomad/data); for another data_dir, see the bring-up
   # runbook.
+  # Nomad keeps a finished job for 24 hours (its default is 4): status and
+  # cancel answer from the job, and the reliable-submit retention window must
+  # be longer. The job holds the caller's env and argv, so neither may carry
+  # a secret (.docs/execution_lifecycle/contracts.md section 5).
+  job_gc_threshold = "24h"
 }
 
 client {
