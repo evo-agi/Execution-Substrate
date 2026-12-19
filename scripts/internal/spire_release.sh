@@ -22,6 +22,9 @@ SPIRE_RELEASE_PIN_FILE="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &&
 # spire-1.14.4-linux-arm64-musl.tar.gz. Fails, with the reason on stderr, when
 # the pin file has no line or more than one line for it, or a malformed line.
 spire_release_pinned_sha256() {
+  # The C locale for every =~ below, for this function only: the loop reads
+  # BASH_REMATCH, which a match in a subshell would not set here.
+  local LC_ALL=C
   local asset=$1
   local line
   local found=""

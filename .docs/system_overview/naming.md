@@ -30,6 +30,16 @@ review round, red-team pass, finding or pull request it came from:
 `TestRedTeamFixedStepsChangeOwnersOnlyThroughDescriptors`. A comment may still
 cite the finding or pull request that a check came from.
 
+Docs follow the same rule. A section heading, a docs term or a contract
+identifier says what the text governs, not the tranche, workstream, slice or
+route ID it was written in: "Resource and filesystem custody contract", not
+"Tranche A resource and filesystem custody contract". A sentence that records
+what happened when may still name them, and so may the title of a dated
+decision record, such as a workstream's decision record. A schema identifier
+keeps its name until its schema gets a new version for another reason, because
+renaming it changes the format. Some older docs terms do not follow this rule
+yet.
+
 ## 3. Plain words
 
 A product-facing name says plainly what it names. Do not use a catch-all word
@@ -61,9 +71,24 @@ until they are migrated (section 8).
 ## 5. Versions in names
 
 [`AGENTS.md`](../../AGENTS.md) section 8 states where a version may appear in
-a name and what the guards in `artifact_hygiene_test.go` check. A message of
-the outside-observer protocol carries its version in its `version` field, not
-in its name ([outside-observer protocol](../execution_lifecycle/outside_observer_protocol.md)).
+a name and what the guards in `artifact_hygiene_test.go` check.
+
+A payload names its format in a `schema` object that holds the format's `name`
+and its `version`:
+`"schema": {"name": "execution-substrate.reliable-submit-response", "version": "v1"}`.
+The name holds no version. The version is `v` followed by the version number,
+such as `v1`. A reader keeps one decoder for each version it knows, compares
+the version for equality only, and refuses any other version or spelling. The
+same object serves a document that defines a format and a payload that uses or
+selects one, and it also replaces the other fields that name a versioned
+format or contract, such as `contract` and `format`. In prose, a format is
+written as its name, `/` and its version:
+`execution-substrate.reliable-submit-response/v1`.
+Existing formats still name their format in other fields, such as
+`schema_version`, `schema`, `version`, `contract`, `collector_contract`,
+`protocol_version` or `format`, mostly with the version inside the name. They
+move to the `schema` object as section 8 says, and a field inside signed or
+digested bytes moves only with a new version of its format.
 
 ## 6. Where decided names are recorded
 
@@ -143,23 +168,16 @@ builds. Go's rule:
 
 ## 8. Open naming questions
 
-- How ES names the JSON fields that carry a schema name. Today they are spelled
-  `schema_version`, `schema` or `version`. Most of their values are full schema
-  names such as `execution-substrate.reliable-submit-response/v1`; the
-  outside-observer protocol puts a short message name in `schema` and a number
-  in `version`. The candidates are `schema` with the full name, or `schema`
-  with a separate `version` number, and none is chosen yet. Some of these
-  fields sit inside signed or digested bytes, so a rename changes digests and
-  needs a migration plan. The field that carries the keyed submit answer's
-  schema waits on this choice.
-- Which existing names and answers must change to follow sections 3 and 4, and
+- Which existing names and answers must change to follow sections 3 to 5, and
   how. The unkeyed submit answer and the status answer, for example, carry
   `run_id` and `authority_handoff` at their top level instead of a `run`
-  object. A review will list what moves.
-- Docs terms and identifiers named after a tranche, workstream or route ID:
-  "Tranche", "Workstream", the Remote Alpha route IDs `P0c` to `P0v`, the
-  status token `A2_AND_COMPOSITION_SOURCE_ACCEPTED_RUNTIME_GATES_OPEN`, and
-  "slice 0" and "slice 1". These terms are product-facing, so they keep their
-  names until the owner answers.
+  object, and most existing payloads name their format in a `schema_version`
+  field. A review will list what moves and, for a field inside signed or
+  digested bytes, how its format changes version. The keyed submit request is
+  already decided: its schema identifier, its contract and its invocation's
+  version move into `schema` objects when its public route is wired, and only
+  the name of the invocation's format is still open
+  ([submit and recovery](../execution_lifecycle/submit_idempotency_correlation_and_recovery.md)
+  sections 17 and 18).
 - Whether some API routes should be a newer version of an existing resource
   rather than a route of their own, such as `/v1/executions:submit`.

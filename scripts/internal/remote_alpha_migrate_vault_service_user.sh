@@ -139,6 +139,7 @@ EOF
 }
 
 remote_alpha_migrate_vault_service_user_parse_args() {
+  REMOTE_ALPHA_MIGRATE_VAULT_SERVICE_USER_SHOW_HELP="false"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --check-only|--dry-run)
@@ -219,7 +220,8 @@ remote_alpha_migrate_vault_service_user_parse_args() {
         ;;
       --help|-h)
         remote_alpha_migrate_vault_service_user_usage
-        return 1
+        REMOTE_ALPHA_MIGRATE_VAULT_SERVICE_USER_SHOW_HELP="true"
+        return 0
         ;;
       *)
         echo "unknown argument: $1" >&2
@@ -333,6 +335,9 @@ remote_alpha_migrate_vault_service_user_main() {
 
   remote_alpha_migrate_vault_service_user_defaults
   remote_alpha_migrate_vault_service_user_parse_args "$@" || return $?
+  if [[ "${REMOTE_ALPHA_MIGRATE_VAULT_SERVICE_USER_SHOW_HELP}" == "true" ]]; then
+    return 0
+  fi
   remote_alpha_migrate_vault_service_user_finalize_paths
   remote_alpha_migrate_vault_service_user_prepare_check_only_root_context "${original_args[@]}"
   if [[ "${REMOTE_ALPHA_OPERATION_MODE}" == "apply" ]]; then
