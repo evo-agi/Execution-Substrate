@@ -273,24 +273,49 @@ func TestStartupAcceptsWhatEGSServesAndAdmissionsMoveOnFromIt(t *testing.T) {
 	})
 }
 
-// The newest sequence lives in memory. A restarted ES accepts whatever
-// sequence EGS serves first, an older one too, because no floor is kept
-// across restarts on this path yet (backlog RS-2: the floor comes when the
-// store opens at startup). This test pins that limit: when a restarted ES
-// starts refusing here, it fails with LIMIT CHANGED, and the docs that name
-// the limit must change with it.
-func TestTrustSequenceLimitARestartedESAcceptsAnOlderSequence(t *testing.T) {
+// A restarted ES of the same installation does not go back to older
+// trust: the installation database keeps the highest sequence the first
+// process saw, so a startup under an older sequence is refused, the floor's
+// own sequence needs the lists stored with it, and only a higher sequence
+// starts. (This replaces the limit test of the in-memory floor; backlog
+// RS-2, reliable-submit wiring PR 7a.)
+func TestARestartedESStartsOnlyAtOrAboveItsTrustFloor(t *testing.T) {
+	ctx := context.Background()
+	dir := newTestStateDir(t)
 	f := newAdmissionTrustFixture(t)
+	attachTrustFloor(t, f.service, dir)
 	f.egs.serveAt(f.revokingArtifact(), 6)
 	f.refused(http.StatusForbidden, "artifact_revoked")
+	stopped(t, f.service)
 
 	restarted := newAdmissionTrustFixture(t)
-	restarted.egs.serveAt(restarted.trust, 5)
-	if err := restarted.service.Initialize(context.Background()); err != nil {
-		t.Fatalf("LIMIT CHANGED: a restarted ES refused an older sequence at startup: %v", err)
+	startFresh(restarted.service)
+	attachTrustFloor(t, restarted.service, dir)
+	for _, step := range []struct {
+		trust egscontract.RuntimeTrustPolicy
+		seq   int64
+		want  string
+	}{
+		{restarted.trust, 5, "EGS served trust sequence 5, older than sequence 6, ES's trust floor"},
+		{restarted.trust, 6, "EGS serves other trust lists under sequence 6, the sequence of ES's trust floor"},
+	} {
+		restarted.egs.serveAt(step.trust, step.seq)
+		if err := restarted.service.Initialize(ctx); err == nil || !strings.Contains(err.Error(), step.want) {
+			t.Fatalf("a restarted ES under sequence %d: %v, want %q", step.seq, err, step.want)
+		}
+		if restarted.service.trustModelVerified || restarted.service.trustModel != nil {
+			t.Fatalf("a refused startup under sequence %d left trust verified", step.seq)
+		}
+	}
+	restarted.egs.serveAt(restarted.trust, 7)
+	if err := restarted.service.Initialize(ctx); err != nil {
+		t.Fatalf("control: a restarted ES under a higher sequence: %v", err)
+	}
+	if sequence, lists := restarted.held(); sequence != 7 || lists != canonicalTrust(t, restarted.trust) || !restarted.service.trustModelVerified {
+		t.Fatalf("a restarted ES under sequence 7 holds sequence %d", sequence)
 	}
 	if err := restarted.prepare(); err != nil {
-		t.Fatalf("LIMIT CHANGED: a restarted ES refused an admission under an older sequence: %+v", err)
+		t.Fatalf("control: an admission after the restart: %+v", err)
 	}
 }
 

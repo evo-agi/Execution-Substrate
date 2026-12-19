@@ -298,6 +298,14 @@ func TestOpenRefusesAnUnsafeDatabaseFile(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
+		"of another user": func(t *testing.T, dir string) {
+			if os.Geteuid() != 0 {
+				t.Skip("only root can give the file to another user")
+			}
+			if err := os.Chown(filepath.Join(dir, FileName), 65534, 65534); err != nil {
+				t.Fatal(err)
+			}
+		},
 		"beside a WAL file others can read": func(t *testing.T, dir string) {
 			if err := os.WriteFile(filepath.Join(dir, FileName+"-wal"), nil, 0o644); err != nil {
 				t.Fatal(err)
@@ -358,18 +366,25 @@ func TestTheDatabaseRefusesWritesThatBreakItsRules(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// A restore moves the installation to epoch 2, so that a lower epoch is
+	// one the epoch's own CHECK allows.
+	if _, _, _, err := Restore(context.Background(), dir, 0); err != nil {
+		t.Fatal(err)
+	}
 	for name, statement := range map[string]string{
 		"a lower floor":                    `UPDATE es_floor SET value = 4, revision = revision + 1`,
 		"another digest at the same value": `UPDATE es_floor SET digest = zeroblob(32), revision = revision + 1`,
 		"a revision that does not rise":    `UPDATE es_floor SET value = 6`,
 		"a revision that jumps":            `UPDATE es_floor SET value = 6, revision = revision + 2`,
-		"a floor of another epoch":         `UPDATE es_floor SET value = 6, revision = revision + 1, epoch = 2`,
+		"a floor of an earlier epoch":      `UPDATE es_floor SET value = 6, revision = revision + 1, epoch = 1`,
+		"a floor of a later epoch":         `UPDATE es_floor SET value = 6, revision = revision + 1, epoch = 3`,
 		"a deleted floor":                  `DELETE FROM es_floor`,
-		"a second floor row":               `INSERT INTO es_floor (name, value, digest, revision, epoch) VALUES ('other', 0, NULL, 1, 1)`,
-		"a lower epoch":                    `UPDATE es_installation SET epoch = 0`,
+		"a second floor row":               `INSERT INTO es_floor (name, value, digest, revision, epoch) VALUES ('other', 0, NULL, 1, 2)`,
+		"a lower epoch":                    `UPDATE es_installation SET epoch = 1`,
+		"an epoch below one":               `UPDATE es_installation SET epoch = 0`,
 		"another installation ID":          `UPDATE es_installation SET installation_id = randomblob(32)`,
 		"a deleted installation":           `DELETE FROM es_installation`,
-		"a second installation":            `INSERT INTO es_installation (singleton, installation_id, epoch) VALUES (2, randomblob(32), 1)`,
+		"a second installation":            `INSERT INTO es_installation (singleton, installation_id, epoch) VALUES (2, randomblob(32), 2)`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := rawExec(t, dir, statement); err == nil {
@@ -377,8 +392,17 @@ func TestTheDatabaseRefusesWritesThatBreakItsRules(t *testing.T) {
 			}
 		})
 	}
-	if got := floorOf(t, openAt(t, dir)); got.Value != 5 || got.Revision != 2 {
+	reopened := openAt(t, dir)
+	if got := floorOf(t, reopened); got.Value != 5 || got.Revision != 3 || got.Epoch != 2 || got.DigestKnown {
 		t.Fatalf("refused writes left the floor %+v", got)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Control: a direct write that keeps the rules is accepted, so each
+	// refusal above is the rules'.
+	if err := rawExec(t, dir, `UPDATE es_floor SET value = 6, digest = zeroblob(32), revision = revision + 1`); err != nil {
+		t.Fatalf("control: a raise that keeps the rules: %v", err)
 	}
 }
 
