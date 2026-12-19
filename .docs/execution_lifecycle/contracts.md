@@ -481,9 +481,10 @@ the request body discriminator remains an independent fail-closed gate.
 Section 18 of
 [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md)
 selects the public response schema identifier and the `schema` object that
-carries it, the `schema` objects of the keyed request, the public error
-vocabulary, the recovery mode (resend, no query route) and the enablement
-behavior (commissioning is the switch); none of them is implemented yet.
+carries it, the `schema` objects of the keyed request (all but the name of its
+invocation's format), the public error vocabulary, the recovery mode (resend,
+no query route) and the enablement behavior (commissioning is the switch); none
+of them is implemented yet.
 The current producer declaration has no implemented reliable-submit
 sub-contract.
 
@@ -1634,9 +1635,9 @@ schema `execution-substrate.reliable-submit-request/v1`, distinct from
 `PrepareRequest`. It carries the mandatory top-level structural discriminator
 `reliable_submit`, which names the reliable contract
 `execution-substrate.reliable-submit/v1` and whose nested `submit_key` field
-carries the caller-provided reliable submit key. The request and its
-`reliable_submit` object each name their format or contract in a `schema`
-object (section 18 of
+carries the caller-provided reliable submit key. The request, its
+`reliable_submit` object and its `invocation` each name their format or
+contract in a `schema` object (section 18 of
 [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md)). Current strict
 `PrepareRequest` decoding rejects that discriminator before current `Submit`
 behavior can run. A changed value in the current `schema_version` field alone is

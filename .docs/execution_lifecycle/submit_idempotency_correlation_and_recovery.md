@@ -1173,8 +1173,9 @@ structural discriminator is `reliable_submit`. The nested reliable object
 requires `contract = "execution-substrate.reliable-submit/v1"` and
 `submit_key`; section 18 adds `installation`, the installation identifier the
 producer declaration publishes (not implemented yet). Section 18 also moves the
-request schema identifier and the nested contract into `schema` objects, in the
-change that wires the keyed path into the public route (not implemented yet).
+request schema identifier, the nested contract and the invocation's
+`schema_version` into `schema` objects, in the change that wires the keyed path
+into the public route (not implemented yet).
 The private admission-local request shape contains
 `schema_version`, `reliable_submit`, `invocation`, optional `mode`, optional
 `timeout_seconds`, and optional `resources`; it reuses lower-level
@@ -1336,6 +1337,7 @@ The following seams remain open:
 - caller namespace refinement beyond authenticated identity;
 - how the claim and tombstone caps are set, and the default retention window;
 - the fields of the 202 answer's receipt;
+- the name of the keyed request's invocation format (section 18);
 - whether the keyed 202 answer carries the run's authority handoff;
 - later Coordinator consumer mapping.
 
@@ -1432,9 +1434,13 @@ key.
   at its top level and
   `"schema": {"name": "execution-substrate.reliable-submit", "version": "v1"}`
   inside `reliable_submit`; the declaration's sub-contract names the same
-  contract the same way. Section 13's private request shape names the two in
+  contract the same way. The request's `invocation` names its own format in a
+  `schema` object too, whose `version` is `"v1"`; the name of that format is
+  still open (section 17). Section 13's private request shape names the three in
   other fields. The change that wires the keyed path into the public route moves
-  them into these objects, so the public route never accepts those fields.
+  all three into these objects, so the public route never accepts those fields.
+  The unkeyed request keeps its own fields until the review of
+  [naming rules](../system_overview/naming.md) section 8.
 - Configuration keys: `reliable_submit.state_dir`, the separate ES-owned state
   path of the persistence ADR section 12, and `reliable_submit.retention_days`.
 - Every new run records its submitter, and status, logs, result and cancel

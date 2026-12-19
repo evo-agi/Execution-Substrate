@@ -84,11 +84,11 @@ selects one, and it also replaces the other fields that name a versioned
 format or contract, such as `contract` and `format`. In prose, a format is
 written as its name, `/` and its version:
 `execution-substrate.reliable-submit-response/v1`.
-Existing formats still name their format in a field called `schema_version`,
-`schema`, `version`, `contract`, `collector_contract` or `format`, mostly with
-the version inside the name. They move to the `schema` object as section 8
-says, and a field inside signed or digested bytes moves only with a new
-version of its format.
+Existing formats still name their format in other fields, such as
+`schema_version`, `schema`, `version`, `contract`, `collector_contract`,
+`protocol_version` or `format`, mostly with the version inside the name. They
+move to the `schema` object as section 8 says, and a field inside signed or
+digested bytes moves only with a new version of its format.
 
 ## 6. Where decided names are recorded
 
@@ -174,8 +174,10 @@ builds. Go's rule:
   object, and most existing payloads name their format in a `schema_version`
   field. A review will list what moves and, for a field inside signed or
   digested bytes, how its format changes version. The keyed submit request is
-  already decided: it moves when its public route is wired
+  already decided: its schema identifier, its contract and its invocation's
+  version move into `schema` objects when its public route is wired, and only
+  the name of the invocation's format is still open
   ([submit and recovery](../execution_lifecycle/submit_idempotency_correlation_and_recovery.md)
-  section 18).
+  sections 17 and 18).
 - Whether some API routes should be a newer version of an existing resource
   rather than a route of their own, such as `/v1/executions:submit`.
