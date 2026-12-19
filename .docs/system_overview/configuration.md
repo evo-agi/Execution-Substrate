@@ -184,13 +184,12 @@ until then this section describes current behavior.
 - AGS validates each allowed SPIFFE path prefix at startup with the same rule as ARS and ES (see the ES section below and `contracts.md` section 3A)
 - signer key material must match the public key ES verifies and the signer key ID EGS allows
 - the signer key must be this host's own: AGS refuses at startup a key whose private seed is one byte repeated, the keys of the example configurations (see "Signing keys" below)
-- the current repo-owned runbooks, proofs, and generated helper configs keep this allowlist operator-only, but the caller allowlist is now deployment-configured rather than hard-coded in AGS
+- the caller allowlist is deployment-configured rather than hard-coded in AGS; section "Callers the repository's configs allow" below lists the callers each repo-owned config, script and runbook puts in it
 - the first repo-owned non-operator caller activation path uses `service/control-plane`; prefer a narrow allowlist such as `["operator/local", "service/control-plane"]` over a broad `service/` prefix
 - a named person or agent gets an exact `user/<name>` entry, never a bare `user` prefix; on the Remote Alpha box only `scripts/remote_alpha_user_identity.sh` adds and removes these entries (`.docs/system_overview/remote_supported_host_alpha.md`, section "Remote Alpha User Caller Identities")
 - optional `security.namespace_issuers`: a list of `{"path_prefix": "<namespace>", "issuer_certificate_sha256": "<64 lower-case hex>"}` bindings that tie a caller namespace and one client CA to each other, so that CA vouches for no path outside the namespace and no other CA vouches for a path in it (`contracts.md` section 3A); startup refuses a malformed entry, a `workload` namespace, one CA bound twice, and equal or nested namespaces; on the Remote Alpha box the user identity helper writes `user` bound to the user CA with every `allow` and removes it with `revoke --remove-ca`
 - the current repo-owned activation path for that caller is the direct API example at `.examples/control_plane_static_script/run.sh`
 - the companion example templates for that path are `.examples/config/ags.operator_and_control_plane.json` and `.examples/config/es.operator_and_control_plane.json`
-- the default templates `ags.json` and `es.json`, plus the operator runbooks, remain operator-only by default
 - the three Submit-enabled `.examples/config/es*.json` templates use a syntactically valid all-zero runtime-config digest only as an inert placeholder; replace it with the actual ARS blob digest, along with the retained-result auth placeholders, before real startup
 
 AGS no longer exposes a legacy-signing compatibility control. The current publish path is evidence-native only.
@@ -354,6 +353,50 @@ only while those keys are secret to the host.
   key, so re-signing it would vouch for evidence the host cannot tell from a
   forgery.
 
+## Callers the repository's configs allow
+
+AGS and ES each read the callers they allow from
+`authorization.allowed_spiffe_path_prefixes` (the AGS section above, the ES
+section below). This list is the one place that says which callers each
+repo-owned config, script and runbook puts in those two allowlists; the other
+docs point here. `callers_allowlist_docs_contract_test.go` ties it to the
+example configs and to the scripts' defaults.
+
+- `["operator/local"]`, the operator alone:
+  - the default example configs `.examples/config/ags.json`,
+    `.examples/config/es.json` and
+    `.examples/config/es.configured_literal_policy_demo.json`, and the
+    bring-up configs an operator copies from them;
+  - the AGS and ES configs that `scripts/72_supported_local_setup.sh setup`
+    writes when `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE` is unset or `0`.
+- `["operator/local", "service/control-plane"]`, the operator and the Control
+  Plane caller:
+  - the Control Plane example configs
+    `.examples/config/ags.operator_and_control_plane.json` and
+    `.examples/config/es.operator_and_control_plane.json`, which
+    `.examples/control_plane_static_script/run.sh` is paired with;
+  - the AGS and ES configs of each supported-local proof that
+    `scripts/73_supported_local_proof.sh` runs: it hands the setup
+    `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1` when that variable is unset or
+    empty, and passes your value on otherwise, so `0` keeps a proof to the
+    operator alone;
+  - the configs that `scripts/72_supported_local_setup.sh setup` writes with
+    `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1`. With `1` the setup also writes
+    the ES workload grants for `service/control-plane`
+    (`.docs/execution_lifecycle/contracts.md` section 5B) and makes that
+    caller's client certificate (Submit Static Script Workload runbook,
+    "Notes").
+- `user/<name>`, one entry more on the Remote Alpha box: step 6 of the Remote
+  Alpha User Identity runbook (`scripts/remote_alpha_user_identity.sh allow`)
+  adds it to the box's AGS and ES allowlists, and its step 9
+  (`scripts/remote_alpha_user_identity.sh revoke`) removes it. It never adds a
+  bare `user` prefix.
+
+No other repo-owned script or runbook adds a caller to either allowlist. The
+Remote Alpha ES upgrade does not write the allowlist, and the AGS upgrade
+changes only a single-segment `operator` entry, which it turns into
+`operator/local`.
+
 ## ES
 
 ### Required config groups
@@ -384,7 +427,7 @@ only while those keys are secret to the host.
 - `workload_vault_auth.default_mode`
 - `state.dir`: ES loads a config without it, and does not start without it (see "state" below)
 - `nomad.base_url`, `nomad.server_name`, `nomad.root_ca_file`, `nomad.server_spki_sha256`, `nomad.datacenter`, `nomad.timeout_seconds`, `nomad.token_file` when submit is enabled (see [Nomad HTTPS](#nomad-https))
-- `execution.staging_root_dir`, `execution.results_root_dir`, `execution.base_image` when submit is enabled
+- `execution.staging_root_dir`, `execution.results_root_dir`, `execution.base_image`, `execution.runtime_support_binary`, `execution.spire_workload_api_socket_path` and `execution.retained_result_auth.*` when submit is enabled (each is listed for full execution under this section's Minimal valid configuration below); ES refuses to start if any of them is missing
 - `execution.runtime_profiles.control_plane_normal_shell.*` only when the bounded Control Plane normal-shell runtime profile is enabled
 
 ### Required external dependencies
@@ -511,13 +554,12 @@ only while those keys are secret to the host.
 - those two verifier config groups are current configuration/startup-verifier residue, not active shared-kernel authorization meaning, not CGS policy truth, and not a settlement of Workstream E runtime-config ownership or Workstream F runtime-identity handoff
 - `runtime_config.workload_zone_vault_config_ref.digest` must point at the current workload-zone Vault config blob in ARS
 - if `nomad` and `execution` are omitted, ES can still support `:prepare` but not `:submit`
-- the current repo-owned runbooks, proofs, and generated helper configs keep this allowlist operator-only, but the caller allowlist is now deployment-configured rather than hard-coded in ES
+- the caller allowlist is deployment-configured rather than hard-coded in ES; section "Callers the repository's configs allow" above lists the callers each repo-owned config, script and runbook puts in it
 - the first repo-owned non-operator caller activation path uses `service/control-plane`; prefer a narrow allowlist such as `["operator/local", "service/control-plane"]` over a broad `service/` prefix
 - a named person or agent gets an exact `user/<name>` entry, never a bare `user` prefix; on the Remote Alpha box only `scripts/remote_alpha_user_identity.sh` adds and removes these entries (`.docs/system_overview/remote_supported_host_alpha.md`, section "Remote Alpha User Caller Identities")
 - optional `security.namespace_issuers`: a list of `{"path_prefix": "<namespace>", "issuer_certificate_sha256": "<64 lower-case hex>"}` bindings that tie a caller namespace and one client CA to each other, so that CA vouches for no path outside the namespace and no other CA vouches for a path in it (`contracts.md` section 3A); startup refuses a malformed entry, a `workload` namespace, one CA bound twice, and equal or nested namespaces; on the Remote Alpha box the user identity helper writes `user` bound to the user CA with every `allow` and removes it with `revoke --remove-ca`
 - the current repo-owned activation path for that caller is the direct API example at `.examples/control_plane_static_script/run.sh`
 - the companion example templates for that path are `.examples/config/ags.operator_and_control_plane.json` and `.examples/config/es.operator_and_control_plane.json`
-- the default templates `ags.json` and `es.json`, plus the operator runbooks, remain operator-only by default
 - `.examples/config/es.configured_literal_policy_demo.json` is a separate
   non-default full ES config template for the harmless configured-literal
   prepare-denial demo. Its configured literal is a public inert replace-me
@@ -616,7 +658,7 @@ audit complete. Those gates were deferred until after local implementation;
 they were not passed or waived.
 - `execution.retained_result_auth` is a configured-Submit prerequisite for the isolated R1 candidate
   - `store_id` and `key_id` are stable non-secret 1–32 byte ASCII identifiers matching `[a-z][a-z0-9_-]{0,31}`
-  - `key_file` is a clean absolute path with a non-root parent directory, outside the staging/results roots, to an externally provisioned regular file containing exactly 32 raw HMAC-SHA-256 key bytes; `/key` and `/` are outside the supported placement contract; no default, generator, fallback, reuse of an existing service key, or automatic rotation exists
+  - `key_file` is a clean absolute path with a non-root parent directory, outside the staging/results roots, to an externally provisioned regular file containing exactly 32 raw HMAC-SHA-256 key bytes; `/key` and `/` are outside the supported placement contract; ES itself has no default, generator, fallback, reuse of an existing service key, or automatic rotation for it. On the Remote Alpha box, the `provision-key` command of the ES upgrade script (`scripts/internal/remote_alpha_upgrade_es.py`) writes such a file from 32 random bytes, or accepts an existing one when it is a regular file with one link, owned by ES's user, with mode `0400` or `0600` and exactly 32 bytes, in a parent directory that is no symbolic link, is owned by ES's user or root and is not writable by group or others; it does not check that the file is outside the staging and results roots, which ES checks when it starts. The box's first ES upgrade made its key that way, and each later upgrade only checks that the key is still there. Elsewhere the operator provisions it
   - exclusion compares the key path with the effective `Clean(TrimSpace(root))` staging/results roots; no-follow key lookup preserves every component of the canonical configured key path, including a space in a parent component
   - supported-local setup requires the two stable non-secret identifiers and the key-file reference through trusted operator inputs `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_STORE_ID`, `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_ID`, and `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_FILE`; the proof wrapper forwards these as guest-local metadata and never transfers a Mac key file
   - the key reference must be lexically outside the setup proof workspace and, through the wrapper, outside guest proof/bootstrap/repository and `/tmp/es-proof-*` cleanup scopes; this lexical check does not prove physical alias isolation or safety against a same-UID process
@@ -1117,7 +1159,7 @@ For local operator bring-up against this practical minimum:
 - use `BRINGUP_PROFILE=prepare-only` only when you intentionally want ARS + EGS + AGS + ES preflight without Nomad submit
 - the current slice-0 bootstrap path targets one Linux host/VM and fails fast unless Docker host networking can actually reach host loopback from a container
 - that bounded path has now been functionally proved on Linux through the real ES -> Nomad -> Docker flow, also on the Mac VM (Lima `qemu` + Ubuntu 24.04 arm64 with pre-managed non-dev Nomad and positive natural `cpu.totalcompute`), the supported local reference host until 2026-12-18
-- `scripts/01_bringup.sh up` regenerates `.out/Dockerfile` through `scripts/generate_control_plane_dockerfile.sh`, then rebuilds the shared service image used by the current bring-up path (currently bundling `ars`, `ags`, `egs`, `es`, and `cgs`) and records the ES same-path staging proof at `${BRINGUP_DIR}/staging-invariant.json`
+- `scripts/01_bringup.sh up` regenerates `.out/Dockerfile` through `scripts/generate_control_plane_dockerfile.sh`, then rebuilds the shared service image used by the current bring-up path (currently bundling `ars`, `ags`, `egs`, `es`, `es-runtime-support`, and `cgs`) and records the ES same-path staging proof at `${BRINGUP_DIR}/staging-invariant.json`
 - `CONTROL_PLANE_DOCKERFILE` remains an explicit operator override, but the default bring-up Dockerfile authority is `scripts/generate_control_plane_dockerfile.sh`; `.out/Dockerfile` is its checked-in generated projection and build input
 - `.out/` is the current repo-local generated-artifact area: `.out/Dockerfile` remains the tracked control-plane image projection, kept integration harness workspaces such as `es-submit-*` are created under `.out/`, and the supported-local proof workspaces that `scripts/73_supported_local_proof.sh` writes live under `.out/es-proof-<id>/`; those host proof workspaces are preserved evidence, not transient scratch
 - top-level `scripts/*.sh` remain the operator-facing entrypoints and manual fallback commands; `scripts/internal/*.sh` is the sourced-only helper layer behind those entrypoints
@@ -1126,7 +1168,7 @@ For local operator bring-up against this practical minimum:
   - `CA_CERT`
   - `CALLER_CERT`
   - `CALLER_KEY`
-  - the current repo-owned examples, proofs, and bring-up configs keep `authorization.allowed_spiffe_path_prefixes=["operator/local"]` for AGS and ES, even though caller authorization is now deployment-configured rather than hard-coded in those services
+  - the default example configs (`.examples/config/ags.json` and `es.json`) and the bring-up configs copied from them keep `authorization.allowed_spiffe_path_prefixes=["operator/local"]` for AGS and ES, even though caller authorization is now deployment-configured rather than hard-coded in those services; section "Callers the repository's configs allow" above lists the configs, scripts and runbooks that add callers
 
 The current unified health check verifies:
 

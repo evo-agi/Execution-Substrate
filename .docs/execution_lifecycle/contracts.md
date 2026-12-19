@@ -281,8 +281,9 @@ These labels are intentionally different. A contract may be live today, relied o
 - Single-segment prefixes such as `service` or `operator`, root-like prefixes
   such as `/`, and traversal-like prefixes are rejected because exact-or-subpath
   matching would make them broad namespace grants.
-- The current repo-owned runbooks, proofs, and generated helper configs keep that allowlist operator-only:
+- The default example configs keep that allowlist operator-only:
   - `spiffe://execution.internal/operator/local`
+- `.docs/system_overview/configuration.md`, section "Callers the repository's configs allow", lists every repo-owned config, script and runbook that adds a caller to the AGS and ES allowlists, and the callers each adds
 - The first repo-owned non-operator caller activation path is Control Plane at:
   - `spiffe://execution.internal/service/control-plane`
 - The current prefix-based allowlist model is sufficient for that activation when configured narrowly with `service/control-plane`; a broad `service/` allowlist is not required
@@ -292,7 +293,6 @@ These labels are intentionally different. A contract may be live today, relied o
 - When that direct example waits for terminal status outside explicit cancel mode, it now fails fast if ES reports a terminal nonzero workload exit instead of printing a false success marker
 - The supported-local guest path on the Mac VM, which is no longer an ES host, was the grounded positive verification path for that bounded `logs` step
 - The focused app integration harness at `es/app/control_plane_integration_path_test.go` remains the repo-owned verification layer for the same direct API path, including disallowed-caller failures, while staying bounded to publish, submit, status, and cancel coverage in the host-local harness
-- The runbooks, proofs, and helper scripts remain operator-only by default
 - These caller rules apply to:
   - `:contract`
   - `:prepare`
@@ -2022,8 +2022,10 @@ Successful response is:
 The first two are stable, non-secret identifiers of 1–32 ASCII bytes matching
 `[a-z][a-z0-9_-]{0,31}`. `key_file` is an explicitly configured, clean absolute
 path with a non-root parent directory, outside staging/results storage, to exactly 32 raw bytes of independent
-HMAC-SHA-256 key material. There is no default, generator, fallback, keyring,
-rotation or automatic recovery. ES reads the key once into private service
+HMAC-SHA-256 key material. ES itself has no default, generator, fallback,
+keyring, rotation or automatic recovery for it; on the Remote Alpha box the
+first ES upgrade made the file once, with the code of its `provision-key`
+command (configuration.md, `execution.retained_result_auth`). ES reads the key once into private service
 memory at configured-Submit initialization. A genuinely Submit-disabled
 service does not require or read it; `BRINGUP_PROFILE=prepare-only` does not
 remove the canonical supported-local Submit configuration or its startup key
