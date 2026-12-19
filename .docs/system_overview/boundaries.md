@@ -857,7 +857,7 @@ Publish a signed trust model that downstream execution logic can verify and enfo
 
 **Current consumers / collaborators**
 
-- ES reads and verifies the v2 trust model when it starts and for each admission, and each admission enforces the answer to its own request; ES keeps the newest sequence it accepted and refuses older trust while it runs
+- ES reads and verifies the v2 trust model when it starts and for each admission, and each admission enforces the answer to its own request; ES keeps the highest sequence it has seen as its trust floor, in its installation database, and refuses older trust, after a restart too
 - ES's private reliable-submit path reads the v2 trust model when it commissions or advances its admission, where it refuses trust below its stored floor, and at each confirmation, where it compares the answer with its installed view
 
 **Boundary pressure points**

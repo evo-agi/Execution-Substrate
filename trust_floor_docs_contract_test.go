@@ -53,5 +53,6 @@ func TestDurableTrustFloorIsDocumented(t *testing.T) {
 		"Put back the newest lists, the ones EGS served under `<m>` and every revocation added since, with the tool that wrote the file, set `publication.update_revision` above `<m>`, restart EGS, then start ES with `sudo systemctl start es.service`. Never raise the value over the older lists alone: that lifts every revocation they lack |",
 		"If that line repeats, or it says other lists under the sequence of ES's trust floor,")
 	assertContainsNone(t, "revocation runbook and the trust floor", runbook,
-		"or it says other lists under a sequence ES already used")
+		"or it says other lists under a sequence ES already used",
+		"Step 2 also raises `publication.update_revision` by one: a running ES refuses a changed list")
 }
