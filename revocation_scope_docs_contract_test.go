@@ -3,6 +3,8 @@ package executionsubstrate_test
 import (
 	"io/fs"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -47,7 +49,10 @@ var revocationScopeSentences = []string{
 	"If ES does not print `active`, it stopped too, and ES admits nothing until it runs again.",
 	"`journalctl -u ags.service --since \"-10 min\" --no-pager` names what AGS refused.",
 	"Fix that by hand in this shell, then run the restart block again and check that it prints `active`; if ES stopped, start it with `systemctl start es.service` after that.",
-	"The tools that hold the lock do not help here: the AGS upgrade, the signing key rotation and the ES upgrade refuse to run while AGS is stopped, and the User Identity helper, when it changes AGS's files, restarts AGS itself on `ags.json` as step 8 left it, so the caller stays stopped.",
+	"The tools that hold the lock do not help here.",
+	"The AGS upgrade, the signing key rotation and the ES upgrade refuse to check or apply while AGS is stopped.",
+	"The ES upgrade's `rollback` still runs: it restarts ES and Nomad, never AGS, and exits 1 because AGS does not answer.",
+	"The User Identity helper, when it changes AGS's files, restarts AGS itself on `ags.json` as step 8 left it, so the caller stays stopped.",
 	"Leave the locked shell with `exit`.",
 	"After this step, the `rollback` of the AGS upgrade and of the signing key rotation refuse a backup made before it, because `ags.json` is neither what their apply wrote nor what it replaced.",
 	"Putting back any older `ags.json` by hand, such as one from a backup, lets the caller publish again.",
@@ -82,7 +87,17 @@ var revocationScopeRefused = []string{
 	"cannot publish either",
 	"AGS stays stopped until the restart block starts it",
 	"because ES depends only on ARS and EGS",
+	"the ES upgrade refuse to run while AGS is stopped",
 }
+
+// revocationStep8FailureStart and revocationStep8FailureEnd are the first
+// and last of revocationScopeSentences in step 8's failure paragraph. The
+// paragraph is exactly the sentences between them, so no sentence can be
+// added to it, such as one that puts an older ags.json back.
+const (
+	revocationStep8FailureStart = "Expect `active`. The wait matters, as in step 3."
+	revocationStep8FailureEnd   = "Leave the locked shell with `exit`."
+)
 
 // TestRevocationRunbookSaysWhatARevocationDoesNotCover keeps the revocation
 // runbook's limit true: the runbook says a revocation does not cover the same
@@ -120,6 +135,24 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 	if strings.Join(lines, "\n") != strings.Join(revocationStep8Lines, "\n") {
 		t.Errorf("step 8's shell lines are\n%s\nwant\n%s", strings.Join(lines, "\n"), strings.Join(revocationStep8Lines, "\n"))
 	}
+	start := slices.Index(revocationScopeSentences, revocationStep8FailureStart)
+	end := slices.Index(revocationScopeSentences, revocationStep8FailureEnd)
+	if start < 0 || end < start {
+		t.Fatalf("revocationScopeSentences lost step 8's failure paragraph")
+	}
+	failure := strings.Join(revocationScopeSentences[start:end+1], " ")
+	paragraphs := 0
+	for _, paragraph := range strings.Split(raw, "\n\n") {
+		if strings.HasPrefix(paragraph, revocationStep8FailureStart) {
+			paragraphs++
+			if paragraph != failure {
+				t.Errorf("step 8's failure paragraph is\n%s\nwant\n%s", paragraph, failure)
+			}
+		}
+	}
+	if paragraphs != 1 {
+		t.Errorf("the runbook has %d paragraphs that begin %q, want 1", paragraphs, revocationStep8FailureStart)
+	}
 	if !strings.Contains(step8, "with `sudo -e` or with `cat`") {
 		t.Errorf("step 8 lost its warning about ags.json")
 	}
@@ -150,9 +183,10 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 		`if sha256_hex(now) not in (entry["sha256"], entry["new_sha256"]):`)
 	assertContainsAll(t, "signing key rotation rollback", mustRead(t, "scripts/internal/remote_alpha_rotate_signing_keys.py"),
 		`if sha256_hex(now) not in (entry["sha256"], entry["rotated_sha256"]):`)
-	// While AGS is stopped, three of the tools that hold the lock refuse to
-	// run, and the User Identity helper restarts AGS when it changes AGS's
-	// files.
+	// While AGS is stopped, the AGS upgrade, the key rotation and the ES
+	// upgrade refuse to check or apply, the ES upgrade's rollback starts only
+	// Nomad and ES and then refuses because AGS does not answer, and the User
+	// Identity helper restarts AGS when it changes AGS's files.
 	assertContainsAll(t, "AGS upgrade needs AGS", mustRead(t, "scripts/internal/remote_alpha_upgrade_ags.py"),
 		`problems.append("AGS must run and answer /health as ready before the upgrade")`)
 	assertContainsAll(t, "key rotation needs AGS", mustRead(t, "scripts/internal/remote_alpha_rotate_signing_keys.py"),
@@ -160,6 +194,18 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 	assertContainsAll(t, "ES upgrade needs AGS", mustRead(t, "scripts/internal/remote_alpha_upgrade_es.py"),
 		`SERVICES = ("ars", "ags", "egs", "es",`,
 		`block("services", "not every service is active")`)
+	upgradeES := mustRead(t, "scripts/internal/remote_alpha_upgrade_es.py")
+	assertContainsAll(t, "ES upgrade rollback without AGS", upgradeES,
+		"    result = restore_host(args.backup_dir, say)\n    ok, after = health_after_restore()",
+		`raise Refusal("ES's and AGS's /health do not both answer ready, or ES's contract does not answer 200, after the rollback")`,
+		"    except Refusal as exc:\n        say(f\"remote alpha ES upgrade refused: {exc}\", sys.stderr)\n        return 1\n")
+	// Each start names its unit as a literal, so a unit chosen at run time
+	// fails here too.
+	for _, started := range regexp.MustCompile(`"systemctl",\s*"(?:re)?start",\s*([^,\]]+)`).FindAllStringSubmatch(upgradeES, -1) {
+		if started[1] != `"nomad"` && started[1] != `"es"` {
+			t.Errorf("the ES upgrade starts %s; the revocation runbook's step 8 says its rollback starts only ES and Nomad", started[1])
+		}
+	}
 	assertContainsAll(t, "User Identity helper restarts AGS", mustRead(t, "scripts/internal/remote_alpha_user_identity.py"),
 		"if self.files[\"ags_config\"].changed or self.files[\"ags_ca\"].changed:\n            units.append(self.L.ags_unit)",
 		"pid = restart_and_confirm(r, unit)")

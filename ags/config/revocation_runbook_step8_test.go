@@ -295,7 +295,13 @@ func TestRevocationRunbookStep8RemovesEveryEntryThatLetsTheCallerPublish(t *test
 	// AGS matches caller paths and the "user" namespace in exact case
 	// (internal/callerallowlist.Matches, internal/callerauth), so step 8 does
 	// too: User/alice is not a user/<name> caller, and an entry in another
-	// case names another caller.
+	// case names another caller. The namespace is the whole first segment
+	// (callerauth's NamespaceIssuer.within), so users/alice is not a
+	// user/<name> caller either.
+	t.Run("users/alice is not a user/<name> caller", func(t *testing.T) {
+		path := rig.write(t, rig.config(t, "operator/local", "users/alice"))
+		rig.requireRemoved(t, path, "users/alice", []string{"removed 'users/alice'"}, []string{"operator/local"})
+	})
 	t.Run("User/alice is not a user/<name> caller", func(t *testing.T) {
 		path := rig.write(t, rig.config(t, "operator/local", "User/alice"))
 		rig.requireRemoved(t, path, "User/alice", []string{"removed 'User/alice'"}, []string{"operator/local"})
@@ -593,19 +599,50 @@ func TestRevocationRunbookStep8WritesDurably(t *testing.T) {
 		t.Fatalf("the check refuses a good record: %q", problems)
 	}
 	for name, edit := range map[string]func([]step8Event) []step8Event{
-		"temporary file elsewhere": func(e []step8Event) []step8Event { e[0].Path = "/tmp"; return e },
-		"no file fsync":            func(e []step8Event) []step8Event { return slices.Delete(e, 1, 2) },
-		"file fsync too early":     func(e []step8Event) []step8Event { e[1].Size = 0; return e },
-		"file fsync after replace": func(e []step8Event) []step8Event { e[1], e[2] = e[2], e[1]; return e },
-		"fsync of another file":    func(e []step8Event) []step8Event { e[1].Ino = 9; return e },
-		"no replace":               func(e []step8Event) []step8Event { return slices.Delete(e, 2, 3) },
-		"two replaces":             func(e []step8Event) []step8Event { return slices.Insert(e, 2, e[2]) },
-		"no folder fsync":          func(e []step8Event) []step8Event { return e[:3] },
-		"folder fsync on the file": func(e []step8Event) []step8Event { e[3] = step8Event{Op: "fsync", Ino: 3, Size: 10}; return e },
-		"folder fsync before":      func(e []step8Event) []step8Event { return append([]step8Event{e[3]}, e[:3]...) },
+		"temporary file elsewhere":       func(e []step8Event) []step8Event { e[0].Path = "/tmp"; return e },
+		"no file fsync":                  func(e []step8Event) []step8Event { return slices.Delete(e, 1, 2) },
+		"file fsync too early":           func(e []step8Event) []step8Event { e[1].Size = 0; return e },
+		"file fsync after replace":       func(e []step8Event) []step8Event { e[1], e[2] = e[2], e[1]; return e },
+		"fsync of another file":          func(e []step8Event) []step8Event { e[1].Ino = 9; return e },
+		"no replace":                     func(e []step8Event) []step8Event { return slices.Delete(e, 2, 3) },
+		"two replaces":                   func(e []step8Event) []step8Event { return slices.Insert(e, 2, e[2]) },
+		"no folder fsync":                func(e []step8Event) []step8Event { return e[:3] },
+		"folder fsync on the file":       func(e []step8Event) []step8Event { e[3] = step8Event{Op: "fsync", Ino: 3, Size: 10}; return e },
+		"folder fsync before":            func(e []step8Event) []step8Event { return append([]step8Event{e[3]}, e[:3]...) },
+		"a second temporary file":        func(e []step8Event) []step8Event { return slices.Insert(e, 1, step8Event{Op: "mkstemp", Path: "/tmp"}) },
+		"a replace of another file":      func(e []step8Event) []step8Event { e[2].Ino = 9; return e },
+		"file fsync on a folder":         func(e []step8Event) []step8Event { e[1].Dir = true; return e },
+		"folder fsync not a folder":      func(e []step8Event) []step8Event { e[3].Dir = false; return e },
+		"folder fsync on another device": func(e []step8Event) []step8Event { e[3].Dev = 7; return e },
 	} {
 		if problems := step8DurabilityProblems(append(edit(slices.Clone(good)), config, folder)); len(problems) == 0 {
 			t.Errorf("the check accepts a record with %s", name)
 		}
+	}
+	notEnd := folder
+	notEnd.Op = "fsync"
+	if problems := step8DurabilityProblems(append(slices.Clone(good), config, notEnd)); len(problems) == 0 {
+		t.Errorf("the check accepts a record whose end state is missing")
+	}
+}
+
+// TestRevocationRunbookStep8LeavesNothingInTheTemporaryFolder runs step 8
+// with TMPDIR set to an empty folder and requires the folder to stay empty:
+// a copy of the new ags.json, which holds AGS's private key, made with
+// tempfile's default folder and left there, fails it.
+func TestRevocationRunbookStep8LeavesNothingInTheTemporaryFolder(t *testing.T) {
+	rig := newStep8Rig(t)
+	path := rig.write(t, rig.config(t, "operator/local", "service/ci"))
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	if _, stderr, status := rig.run(t, path, "service/ci"); status != 0 {
+		t.Fatalf("step 8 exited %d: %s", status, stderr)
+	}
+	entries, err := os.ReadDir(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("step 8 left %d file(s) in the temporary folder", len(entries))
 	}
 }
