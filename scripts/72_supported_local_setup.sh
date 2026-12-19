@@ -1594,7 +1594,10 @@ PY
 # does not start without it (.docs/system_overview/configuration.md,
 # "state"). A new proof is a new installation, so its floor starts at 0. ES
 # runs as root in this profile, so the folder and the database belong to
-# root; es state init refuses a folder that already holds a database.
+# root. mkdir makes the folder new, as root and 0700 from the start, inside
+# the operator's proof folder: it follows no link and re-owns nothing that is
+# already there. es state init refuses a folder that already holds a
+# database.
 create_supported_local_es_state() {
   local proof_dir=$1
   local tool="${proof_dir}/bin/es"
@@ -1610,7 +1613,7 @@ create_supported_local_es_state() {
     require_command sudo
     as_root=(sudo -n)
   fi
-  if ! ${as_root[@]+"${as_root[@]}"} install -d -m 0700 -o 0 -g 0 "${proof_dir}/es-state" ||
+  if ! ${as_root[@]+"${as_root[@]}"} mkdir -m 0700 -- "${proof_dir}/es-state" ||
      ! ${as_root[@]+"${as_root[@]}"} "${tool}" state init -config "${proof_dir}/es.json" -trust-floor 0; then
     echo "supported-local ES installation database could not be created" >&2
     return 1

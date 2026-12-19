@@ -2575,6 +2575,8 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 				// The confirmation holds it only while the trust floor judges its
 				// answer.
 				"es/admission/reliable_submit_operational_admission.go:Service.confirmOperationalAdmission": 2,
+				// Close holds it while it marks the floor to be read again.
+				"es/admission/service.go:Service.Close": 2,
 			},
 		},
 		// The admission state lives in a package of its own behind its own
@@ -2676,6 +2678,7 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 				"es/admission/service.go:NewService|zero-initializer": 1,
 				"es/admission/trust_floor.go:Service.holdTrustFloor":  2,
 				"es/admission/trust_floor.go:Service.setTrustFloor":   1,
+				"es/admission/service.go:Service.Close":               1,
 			},
 		},
 		{

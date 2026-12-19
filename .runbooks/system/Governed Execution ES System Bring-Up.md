@@ -117,6 +117,15 @@ go run ./scripts/internal/signingkeygen egs /abs/path/private/egs-signer.json
 
 Each command prints the key's public part. Put the AGS one into the ES `verification` entries `provenance`, `derivation_attestation` and `workload_identity_binding`, the EGS one into `verification.trust_model`, and the AGS `key_id` into the EGS `runtime_trust.signer_policy.allowed_signers`. `ags.json` and `egs.json` now hold private keys: make each readable only by the account that runs its service (for example `chmod 0600`), since AGS and EGS refuse to start on a config other users can read. Remove the two key files once the configs hold the keys. `scripts/72_supported_local_setup.sh` does all of this itself.
 
+ES keeps its trust floor, the highest EGS `publication.update_revision` it has seen, in an installation database in the folder that `state.dir` in `es.json` names, and does not start without it. Make that folder once, outside the staging and results roots, owned by you with mode `0700`, set `state.dir` to it, and make the database there before ES first starts:
+
+```bash
+mkdir -m 0700 /abs/path/es-state
+go run ./cmd/es state init -config "${ES_CONFIG}" -trust-floor 0
+```
+
+Expect `es state init: installation <id>, epoch 1, trust floor sequence 0; ES accepts only EGS trust under a sequence above 0`. Use `0` only for a new host; on a host where ES ran before without this database, give the highest `publication.update_revision` EGS ever published there ([configuration.md](../../.docs/system_overview/configuration.md), ES, "state").
+
 For the clean supported-host path, use `BRINGUP_PROFILE=prepare-only scripts/01_bringup.sh up` for the control plane and `BRINGUP_PROFILE=full scripts/01_bringup.sh check` against the already-running pre-managed Nomad endpoint.
 
 Before a configured Submit setup or supported-local proof, provide stable
@@ -564,3 +573,4 @@ failed executions retain staging.
 - **2026-12-11:** the readiness row says where AGS's `503 artifact_registry_unavailable` details are: AGS no longer puts ARS's answer in that message, only the step and ARS's status, and logs the error and digest of ARS's answer as an `artifact_registry_failure` line in `ags.log`. The row also says what ARS's unhealthy storage and index mean after a failed sync, which now stops every ARS write until ARS starts again after a reboot of the host. Step 4's storage check also lists the index directory, because ARS now opens it to sync the index after every write, and checks ARS's new required `storage.runtime_dir`, where ARS records a failed sync first. No step's commands changed (PR #117).
 - **2026-12-12:** the input row says what `413 request_too_large` means: AGS refuses an artifact payload over 32 MiB, the most the artifact registry stores as one blob, a publish request over 45,005,484 bytes or one whose artifact, publication and admission are over 256 KiB together, both before it decodes them, or metadata that would make a blob it builds over 256 KiB, the most ES reads of one, and ES refuses a `:prepare` or `:submit` request over 256 KiB before it decodes it. No step's commands changed (PR #126).
 - **2026-12-18:** the readiness row says that after a failed sync ARS does not serve, until the host rebooted, the registration it was writing and answered with `500`, and that its publisher publishes that artifact again after the reboot. No step's commands changed (PR #117).
+- **2026-12-19:** step 1 makes ES's installation database: `state.dir` in `es.json` and `es state init`, which ES needs before it starts (reliable-submit wiring PR 7a, backlog RS-2). Not run end to end; `scripts/72_supported_local_setup.sh` does the same for its proofs and is tested (`TestSupportedLocalSetupCreatesTheInstallationDatabase`).

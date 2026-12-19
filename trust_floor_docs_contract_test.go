@@ -52,6 +52,13 @@ func TestDurableTrustFloorIsDocumented(t *testing.T) {
 	assertContainsNone(t, "signing key rotation rollback and the trust floor", rotation,
 		"the rollback reads the file again and requires the backup's bytes.")
 
+	bringUp := compactText(mustRead(t, ".runbooks/system/Governed Execution ES System Bring-Up.md"))
+	assertContainsAll(t, "bring-up runbook and the installation database", bringUp,
+		"ES keeps its trust floor, the highest EGS `publication.update_revision` it has seen, in an installation database in the folder that `state.dir` in `es.json` names, and does not start without it. Make that folder once, outside the staging and results roots, owned by you with mode `0700`, set `state.dir` to it, and make the database there before ES first starts:",
+		"mkdir -m 0700 /abs/path/es-state go run ./cmd/es state init -config \"${ES_CONFIG}\" -trust-floor 0",
+		"Expect `es state init: installation <id>, epoch 1, trust floor sequence 0; ES accepts only EGS trust under a sequence above 0`. Use `0` only for a new host; on a host where ES ran before without this database, give the highest `publication.update_revision` EGS ever published there ([configuration.md](../../.docs/system_overview/configuration.md), ES, \"state\").",
+		"- **2026-12-19:** step 1 makes ES's installation database: `state.dir` in `es.json` and `es state init`, which ES needs before it starts (reliable-submit wiring PR 7a, backlog RS-2).")
+
 	runbook := compactText(mustRead(t, ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md"))
 	assertContainsAll(t, "revocation runbook and the trust floor", runbook,
 		"ES keeps the highest value it has seen in its installation database, so an ES restarted meanwhile does not start until then either.",

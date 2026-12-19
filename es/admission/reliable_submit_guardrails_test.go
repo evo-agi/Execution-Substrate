@@ -1351,9 +1351,11 @@ func operationalAdmissionStoreMembers(admission string) []operationalMemberInven
 // exported functions and methods of the admission state package. No other
 // package can name a field of the state or hold its value, so these calls are
 // all that other packages can do to it. Inspect exists for tests and has no
-// production reference; Installed, Sequence and Release have none either: the
+// production reference; Installed and Release have none either: the
 // release enters a view only through the content the Service builds, and the
-// digest reads it there. Token is read where it is presented to the store: at
+// digest reads it there. Sequence is read once, by the confirmation, which
+// confirms nothing for an answer under the view's own sequence that is older
+// than the trust floor. Token is read where it is presented to the store: at
 // establishment, and twice inside the qualifier that every first-effect cut
 // calls, which is a function literal.
 func operationalAdmissionStateMembers(admission string, handoff string, stateFile string) []operationalMemberInventory {
@@ -1374,7 +1376,7 @@ func operationalAdmissionStateMembers(admission string, handoff string, stateFil
 		{"View", "Trust", map[string]int{admission + "Service.qualifyOperationalRetained": 1}, true},
 		{"View", "Verifier", map[string]int{admission + "Service.qualifyOperationalRetained": 1}, true},
 		{"View", "Policies", map[string]int{admission + "Service.qualifyOperationalRetained": 1}, true},
-		{"View", "Sequence", map[string]int{}, true},
+		{"View", "Sequence", map[string]int{admission + "Service.confirmOperationalAdmission": 1}, true},
 		{"View", "Proof", map[string]int{admission + "operationalProofOf": 1}, true},
 		{"View", "Release", map[string]int{}, true},
 	}
