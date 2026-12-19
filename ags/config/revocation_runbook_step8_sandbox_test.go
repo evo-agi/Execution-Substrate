@@ -119,21 +119,37 @@ with open("/proc/self/status") as status:
 os.execv(argv[0], argv)
 `
 
-// sandboxed returns a copy of the rig whose runs go through step8Sandbox
-// with folder writable. It skips the test where the sandbox exits 77, and
-// says the gap that leaves: there, only the audit hook of
+// requireSandbox skips the test where step8Sandbox exits 77, and says the
+// gap that leaves: there, only the audit hook of
 // TestRevocationRunbookStep8WritesNoOtherFile checks where step 8 writes,
-// and it misses what step8WritesHarness says it does not see.
+// and it misses what step8WritesHarness says it does not see. It fails the
+// test when the sandbox fails in any other way. It is called once, at the
+// top of the test, so that the whole test skips itself or none of it does.
+func (r *step8Rig) requireSandbox(t *testing.T) {
+	t.Helper()
+	folder := t.TempDir()
+	probe := *r
+	probe.sandbox = []string{r.python, "-I", "-B", "-c", step8Sandbox, folder, "--"}
+	probe.program = "pass\n"
+	if _, stderr, status := probe.run(t, filepath.Join(folder, "ags.json"), "-"); status == 77 {
+		t.Skipf("no kernel sandbox here, as uid %d (%s), so only the audit hook of TestRevocationRunbookStep8WritesNoOtherFile checks where step 8 writes, and it misses native code, child processes' writes and anything after the program's last line", os.Geteuid(), strings.TrimSpace(stderr))
+	} else if status != 0 {
+		t.Fatalf("the sandbox does not start: exit %d: %s", status, stderr)
+	}
+}
+
+// sandboxed returns a copy of the rig whose runs go through step8Sandbox
+// with folder writable. It first runs an empty program there and fails the
+// test unless it exits 0, so that an escape cannot look refused because the
+// sandbox did not start.
 func (r *step8Rig) sandboxed(t *testing.T, folder string) *step8Rig {
 	t.Helper()
 	sandboxed := *r
 	sandboxed.sandbox = []string{r.python, "-I", "-B", "-c", step8Sandbox, folder, "--"}
 	probe := sandboxed
 	probe.program = "pass\n"
-	if _, stderr, status := probe.run(t, filepath.Join(folder, "ags.json"), "-"); status == 77 {
-		t.Skipf("no kernel sandbox here, as uid %d (%s), so only the audit hook of TestRevocationRunbookStep8WritesNoOtherFile checks where step 8 writes, and it misses native code, child processes' writes and anything after the program's last line", os.Geteuid(), strings.TrimSpace(stderr))
-	} else if status != 0 {
-		t.Fatalf("the sandbox does not start: exit %d: %s", status, stderr)
+	if _, stderr, status := probe.run(t, filepath.Join(folder, "ags.json"), "-"); status != 0 {
+		t.Fatalf("the sandbox does not start in %s: exit %d: %s", folder, status, stderr)
 	}
 	return &sandboxed
 }
@@ -276,6 +292,7 @@ if libc.shmget(ctypes.c_int(key), ctypes.c_size_t(4096), ctypes.c_int(0o1000 | 0
 // fails if the sandbox stops refusing one.
 func TestRevocationRunbookStep8CanWriteOnlyItsFolder(t *testing.T) {
 	rig := newStep8Rig(t)
+	rig.requireSandbox(t)
 
 	t.Run("a removal", func(t *testing.T) {
 		path := rig.write(t, rig.config(t, "operator/local", "service/ci"))
