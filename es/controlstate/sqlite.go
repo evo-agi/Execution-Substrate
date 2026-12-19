@@ -442,20 +442,22 @@ func dsn(path string) string {
 
 // durableSettings are the connection settings dsn asks for, as PRAGMA
 // reads them back; settle refuses a connection without any of them.
-var durableSettings = map[string]string{
-	"locking_mode":         "exclusive",
-	"journal_mode":         "delete",
-	"synchronous":          "2",
-	"fullfsync":            "1",
-	"checkpoint_fullfsync": "1",
-	"trusted_schema":       "0",
+func durableSettings() map[string]string {
+	return map[string]string{
+		"locking_mode":         "exclusive",
+		"journal_mode":         "delete",
+		"synchronous":          "2",
+		"fullfsync":            "1",
+		"checkpoint_fullfsync": "1",
+		"trusted_schema":       "0",
+	}
 }
 
 // settle checks the connection's settings and takes the lock with an
 // immediate transaction; another process that holds the database, or only
 // reads it, makes it fail at once with ErrHeld.
 func (s *sqliteStore) settle(ctx context.Context) error {
-	for name, want := range durableSettings {
+	for name, want := range durableSettings() {
 		var got string
 		if err := s.conn.QueryRowContext(ctx, "PRAGMA "+name).Scan(&got); err != nil {
 			return mapError(err)
