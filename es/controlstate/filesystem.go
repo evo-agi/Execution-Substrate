@@ -72,7 +72,7 @@ func checkFileSystem(path, action string) error {
 		return fmt.Errorf("%w: read the file system of %s: %v", ErrUnavailable, path, err)
 	}
 	if !fileSystem.allowed {
-		return fmt.Errorf("%w: %s is on %s; ES keeps its installation database only on %s, file systems local to the host it runs on, since the lock that keeps one ES at a time holds only among one kernel's processes: %s", ErrUnsafe, path, fileSystem.name, localFileSystems, action)
+		return fmt.Errorf("%w: %s is on %s; ES keeps its installation database only on a file system local to its host, %s: %s", ErrUnsafe, path, fileSystem.name, localFileSystems, action)
 	}
 	return nil
 }

@@ -85,8 +85,7 @@ func fakeFileSystems(t *testing.T, fake map[string]fileSystem, fail map[string]e
 
 func refusalOffLocal(path, fileSystem, action string) string {
 	return "the installation database's folder or file is not safe to use: " + path + " is on " + fileSystem +
-		"; ES keeps its installation database only on ext4, xfs, btrfs or tmpfs (APFS on macOS), file systems local to the host it runs on, " +
-		"since the lock that keeps one ES at a time holds only among one kernel's processes: " + action
+		"; ES keeps its installation database only on a file system local to its host, ext4, xfs, btrfs or tmpfs (APFS on macOS): " + action
 }
 
 // RT4-1. Init, Open and Restore refuse a state folder, the database file, or
@@ -192,7 +191,7 @@ func TestTheFileSystemCheckReadsTheRealFileSystem(t *testing.T) {
 		t.Fatalf("%s reads as %+v (%v)", refused, read, err)
 	}
 	if err := checkFileSystem(refused, "x"); !errors.Is(err, ErrUnsafe) || !strings.HasSuffix(err.Error(), refused+" is on "+read.name+
-		"; ES keeps its installation database only on ext4, xfs, btrfs or tmpfs (APFS on macOS), file systems local to the host it runs on, since the lock that keeps one ES at a time holds only among one kernel's processes: x") {
+		"; ES keeps its installation database only on a file system local to its host, ext4, xfs, btrfs or tmpfs (APFS on macOS): x") {
 		t.Fatalf("%s, on %s: %v", refused, read.name, err)
 	}
 }
