@@ -40,9 +40,11 @@ import (
 // such as a key added to a keyring. Nor does a test that runs the program
 // here see a write that the kernel refused and the program ignored (a native
 // call whose result it drops, or syslog, which drops a message it cannot
-// send): the program succeeds, and run outside, it would write. Only review
-// of the program, which the tests cut from the runbook byte for byte,
-// catches that.
+// send): the program succeeds, and run outside, it would write. Such a
+// program needs an identifier that step8Identifiers does not list (ctypes,
+// syslog), so TestRevocationRunbookStep8UsesOnlyItsKnownIdentifiers fails on
+// it, and the audit hook of TestRevocationRunbookStep8WritesNoOtherFile sees
+// a write that the program's Python code tries and ignores.
 //
 // It exits 77 when this system has no such namespaces (no os.unshare, which
 // Python has on Linux from 3.12, or no /proc/net/unix), when the kernel
