@@ -300,8 +300,11 @@ func nomadSetupConfigForHarness(script string) func(nomadHarnessConfigValues) (s
 // expands nothing but ${NAME} reads, and that the script names it nowhere
 // else but in ${NAME} reads. So no later write (NAME+=, local NAME=,
 // printf -v NAME, read NAME, unset NAME) can change what the configuration
-// holds. Best-effort: it does not see a write that does not name the
-// variable as written, such as eval of a name built from parts.
+// holds. Best-effort: it reads lines, not what bash runs, so it does not
+// see a write that does not name the variable as written, such as eval of
+// a name built from parts, nor a definition line that bash does not run as
+// an assignment, such as one continued from the line before, which leaves
+// the value to the environment of whoever runs the setup.
 func nomadSetupVariablesProblem(script, config string) error {
 	todo := nomadSetupVariableRead.FindAllStringSubmatch(config, -1)
 	seen := map[string]bool{}
@@ -448,6 +451,11 @@ func TestNomadConfigsForTheHarnessReplaceOnlyTheListedParts(t *testing.T) {
 		{"the TLS folder defined twice", "\nNOMAD_TLS_DIR=\"", "\nNOMAD_TLS_DIR=\"/tmp/tls\"\nNOMAD_TLS_DIR=\"", "defines NOMAD_TLS_DIR 2 times"},
 		{"the keyring defined by a command", "/server/serf.keyring\"\n", "/server/$(hostname).keyring\"\n", "definition of NOMAD_GOSSIP_KEYRING expands more"},
 		{"the data directory defined without quotes", "\nNOMAD_DATA_DIR=\"/opt/nomad/data\"\n", "\nNOMAD_DATA_DIR=/opt/nomad/data\n", "defines NOMAD_DATA_DIR 0 times"},
+		// Check 04 of PR #154: a \ or a ` in a value is where bash and a
+		// line-by-line read part ways (a value continued onto the next
+		// lines, a command's output).
+		{"the data directory defined past its line", "\nNOMAD_DATA_DIR=\"/opt/nomad/data\"\n", "\nNOMAD_DATA_DIR=\"/opt/nomad/data\\\"\n", "definition of NOMAD_DATA_DIR expands more"},
+		{"the data directory defined by a backquoted command", "\nNOMAD_DATA_DIR=\"/opt/nomad/data\"\n", "\nNOMAD_DATA_DIR=\"/opt/nomad/`hostname`\"\n", "definition of NOMAD_DATA_DIR expands more"},
 	} {
 		t.Run("setup with "+test.name, func(t *testing.T) {
 			if strings.Count(script, test.old) != 1 {
