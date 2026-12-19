@@ -240,6 +240,16 @@ combine
     the job that runs combine has to run whatever happened to the jobs
     before it, and it is the one that a branch rule requires.
 
+    One case passes without records: a run for a draft pull request whose
+    jobs before this one were all skipped. A workflow may skip its gate on
+    a draft, as go-macos.yml does, and run it when the pull request is
+    marked ready for review. combine takes the draft only from what GitHub
+    Actions says of the run: GITHUB_EVENT_NAME is pull_request, and the
+    event payload at GITHUB_EVENT_PATH holds a pull_request whose draft is
+    true. A merge queue run, a pull request that is not a draft, a payload
+    that cannot be read, or a job that ran or ended otherwise than skipped
+    takes the checks above, which then fail where a job did not succeed.
+
 Exit status: 0 on success, 1 when a Go command or a check of a run fails, 2
 when the list, SHARDS or the command line is wrong. No test has run when
 the status is 2.
@@ -1353,6 +1363,29 @@ RECORD_KIND = "go_test_gate shard record"
 # The environment variable that holds, for combine, what the workflow says
 # of the jobs before it.
 JOBS = "GO_TEST_GATE_JOBS"
+# What GitHub Actions says of the run: the name of the event that started it,
+# and the file that holds the event's payload.
+EVENT_NAME = "GITHUB_EVENT_NAME"
+EVENT_PATH = "GITHUB_EVENT_PATH"
+
+
+def draft_pull_request():
+    """Whether the run is for a draft pull request, by the event that started
+    it: a pull_request event whose payload says that the pull request is a
+    draft. Anything else, a payload that is missing or cannot be read among
+    them, is not."""
+    if os.environ.get(EVENT_NAME) != "pull_request":
+        return False
+    path = os.environ.get(EVENT_PATH)
+    if not path:
+        return False
+    try:
+        with open(path, "rb") as handle:
+            event = json.loads(handle.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return False
+    pull = event.get("pull_request") if isinstance(event, dict) else None
+    return isinstance(pull, dict) and pull.get("draft") is True
 
 
 def unit_plan(grouped, others):
@@ -1587,6 +1620,23 @@ def combine(list_path, pattern, shards_path, records):
     read_entries(list_path)
     shards = read_shards(shards_path)
     names = [name for name, _ in shards]
+
+    raw = os.environ.get(JOBS)
+    try:
+        jobs = json.loads(raw) if raw is not None else None
+    except ValueError:
+        jobs = None
+    # A draft whose gate the workflow skipped on purpose: every job before
+    # this one was skipped, and the event says the pull request is a draft.
+    if (isinstance(jobs, dict) and jobs
+            and all(isinstance(job, dict) and job.get("result") == "skipped" for job in jobs.values())
+            and draft_pull_request()):
+        emit(
+            "test gate shards: a draft pull request, so the jobs %s were skipped on purpose; "
+            "the gate runs when the pull request is marked ready for review" % ", ".join(sorted(jobs))
+        )
+        return 0
+
     problems = []
     # The download of the records makes no directory when no shard uploaded
     # one, as when every shard failed or the run was cancelled. That is one
@@ -1598,11 +1648,6 @@ def combine(list_path, pattern, shards_path, records):
         problems.append("the directory of the records does not exist: %s" % records)
         entries = []
 
-    raw = os.environ.get(JOBS)
-    try:
-        jobs = json.loads(raw) if raw is not None else None
-    except ValueError:
-        jobs = None
     if not isinstance(jobs, dict) or not jobs:
         problems.append(
             "%s does not hold what the workflow says of the jobs before this one" % JOBS
