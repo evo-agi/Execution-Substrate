@@ -337,6 +337,12 @@ func TestRevokeRunbookStep7RunsOnlyARootCopyWithTheMacSHA256(t *testing.T) {
 
 	staged, sum := r.fakeCommand("0")
 	other := sha256.Sum256([]byte("another build"))
+	// A file whose true SHA-256 line EXPECTED_SHA256 holds above a line of
+	// its own: without --strict, sha256sum checks that file, warns about the
+	// line it cannot read, and exits 0 (red-team D of PR #122, RT122-4).
+	otherFile := filepath.Join(t.TempDir(), "another-file")
+	writeFile(t, otherFile, []byte("another file\n"))
+	otherFileSum := sha256.Sum256([]byte("another file\n"))
 	// A mktemp that fails, as the box's would when /tmp is full or read-only.
 	// (A missing TMPDIR does not make it fail everywhere: macOS's mktemp then
 	// uses the user's own temporary folder.)
@@ -351,6 +357,7 @@ func TestRevokeRunbookStep7RunsOnlyARootCopyWithTheMacSHA256(t *testing.T) {
 		{"its last hex character changed", staged, sum[:63] + otherHexCharacter(sum[63]), "not run: the installed copy's SHA-256 is not EXPECTED_SHA256", nil},
 		{"EXPECTED_SHA256 empty", staged, "", "not run: the installed copy's SHA-256 is not EXPECTED_SHA256", nil},
 		{"the placeholder left in", staged, "<the SHA-256 that shasum printed on the Mac>", "not run: the installed copy's SHA-256 is not EXPECTED_SHA256", nil},
+		{"two lines, the first a true line for another file", staged, hex.EncodeToString(otherFileSum[:]) + "  " + otherFile + "\nx", "not run: the installed copy's SHA-256 is not EXPECTED_SHA256", nil},
 		{"no staged file", filepath.Join(t.TempDir(), "revocationcarryover"), sum, "not run: the staged file could not be installed", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -439,9 +446,33 @@ func TestRevokeRunbookStep7NamesTheLinesTheCommandPrints(t *testing.T) {
 	f.revoke(operatorV1Digest, identity.ArtifactDigest, deriveV1ArtifactDigest(rollbackPayloadDigest, "data&x", rollbackIntentDigest))
 	collect(f, "-rollback")
 
+	// A rotation's backup that trusts the published AGS key (red-team D of
+	// PR #122, RT122-1): the command stops, with one line on stderr.
+	f = newFixture(t)
+	f.rotateFromThePublishedKey(t)
+	f.revoke(operatorV1Digest)
+	_, _, refusal := f.run()
+
 	section, _ := step7(t)
 	section = testutil.Compact(section)
 	placeholder := regexp.MustCompile(`<[^>]+>`)
+	matcherOf := func(line string) *regexp.Regexp {
+		pattern := regexp.QuoteMeta(line)
+		pattern = strings.Replace(pattern, regexp.QuoteMeta("..."), ".*", 1)
+		pattern = placeholder.ReplaceAllStringFunc(pattern, func(string) string { return `\S+` })
+		return regexp.MustCompile("(?m)^" + pattern + "$")
+	}
+	for _, line := range []string{
+		"revocationcarryover: signing key backup <folder>: its es.json trusts a key anyone can sign with, so no record in it can be checked; move that folder out of <backups folder> and run this again",
+	} {
+		if !strings.Contains(section, "`"+line+"`") {
+			t.Errorf("step 7 does not name the line `%s`", line)
+			continue
+		}
+		if matcher := matcherOf(line); !matcher.MatchString(refusal) {
+			t.Errorf("the command printed no line on stderr that step 7's `%s` names (pattern %s); stderr %q", line, matcher, refusal)
+		}
+	}
 	for _, line := range []string{
 		"to add: <digest> (carries over <old digest>, publisher <SPIFFE ID>, registry <name>)",
 		"carried over: <old digest> -> <digest> ...",
@@ -462,10 +493,7 @@ func TestRevokeRunbookStep7NamesTheLinesTheCommandPrints(t *testing.T) {
 			t.Errorf("step 7 does not name the line `%s`", line)
 			continue
 		}
-		pattern := regexp.QuoteMeta(line)
-		pattern = strings.Replace(pattern, regexp.QuoteMeta("..."), ".*", 1)
-		pattern = placeholder.ReplaceAllStringFunc(pattern, func(string) string { return `\S+` })
-		matcher := regexp.MustCompile("(?m)^" + pattern + "$")
+		matcher := matcherOf(line)
 		printed := false
 		for _, out := range outputs {
 			printed = printed || matcher.MatchString(out)

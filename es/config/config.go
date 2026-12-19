@@ -123,6 +123,20 @@ type ConfiguredStaticScriptLiteralDenyEntryConfig struct {
 	Literal    string                                      `json:"literal"`
 }
 
+// MaxEGSAndNomadTimeoutSeconds bounds
+// dependencies.execution_governance.timeout_seconds plus
+// nomad.timeout_seconds when ES submits. A Submit judges its artifacts a last
+// time under a fresh trust read immediately before it sends the job to Nomad.
+// An answer under the old lists comes from the EGS process a restart ends, so
+// that read started before the restart and ends within the EGS timeout, and
+// the Nomad request after it within the Nomad timeout: a run admitted under a
+// revoked list reaches Nomad at most this long after EGS is active again with
+// the new list. Nomad can still commit a request ES gave up on for as long as
+// it is slow, with no limit of its own. The revocation runbook waits two
+// minutes for ES's waits before it lists the runs to cancel, and lists them
+// again after Nomad was slow or did not answer.
+const MaxEGSAndNomadTimeoutSeconds = 60
+
 type NomadConfig struct {
 	// BaseURL is Nomad's HTTPS API on loopback: https://<loopback IP>:<port>.
 	// ES dials exactly this address and uses no proxy.
@@ -318,6 +332,11 @@ func (c Config) Validate() error {
 	if c.SubmitConfigured() {
 		if err := c.Nomad.Validate("nomad"); err != nil {
 			return err
+		}
+		// Both timeouts are above 0 here, so the cap minus the EGS timeout
+		// cannot wrap around an int, where their sum can.
+		if c.Nomad.TimeoutSeconds > MaxEGSAndNomadTimeoutSeconds-c.Dependencies.ExecutionGovernance.TimeoutSeconds {
+			return fmt.Errorf("dependencies.execution_governance.timeout_seconds plus nomad.timeout_seconds must be at most %d: the revocation runbook's two-minute wait relies on it", MaxEGSAndNomadTimeoutSeconds)
 		}
 		if err := c.Execution.Validate("execution"); err != nil {
 			return err
@@ -741,6 +760,20 @@ func (s SignerVerifierConfig) Validate(field string) error {
 	// ES trusting a known key would admit evidence or a trust policy that
 	// anyone signed (.docs/system_overview/contracts.md, section 3B).
 	return knownkeys.Check(field+".public_key_hex", decoded)
+}
+
+// Ed25519Key returns the key ID and the public key ES verifies with for this
+// signer: the key ID with white space trimmed, and the public key decoded
+// from its trimmed hex. ES builds its verifiers from it
+// (es/admission, newEd25519Verifier), and so does a tool that must verify
+// what ES verifies, such as the revocation carry-over command. Call Validate
+// first: Ed25519Key does not check the key.
+func (s SignerVerifierConfig) Ed25519Key() (string, ed25519.PublicKey, error) {
+	publicKey, err := hex.DecodeString(strings.TrimSpace(s.PublicKeyHex))
+	if err != nil {
+		return "", nil, fmt.Errorf("decode %s public key: %w", s.KeyID, err)
+	}
+	return strings.TrimSpace(s.KeyID), ed25519.PublicKey(publicKey), nil
 }
 
 func (c WorkloadVaultAuthConfig) Validate() error {
