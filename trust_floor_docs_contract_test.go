@@ -25,7 +25,8 @@ func TestDurableTrustFloorIsDocumented(t *testing.T) {
 		"- Durable trust floor (reliable-submit wiring PR 7a, backlog RS-2): ES keeps its trust floor in its installation database, `es-state.sqlite3` in `state.dir`, the installation's one control-state database.",
 		"Every trust read of ES is judged against the floor, and a higher sequence is stored before anything uses it, so a restarted ES does not go back to trust older than any sequence it has seen, and does not start under it.",
 		"ES never creates the database itself: `es state init` makes it once, and `es state restore` applies the restore rule after a loss or a restore, a new epoch and the floor raised to the higher of the restored floor and the operator's record kept off the host.",
-		"ES reaches the database only through the Go port `es/controlstate`, whose SQLite backend passes the port's shared conformance tests")
+		"ES reaches the database only through the Go port `es/controlstate`, whose SQLite backend passes the port's shared conformance tests",
+		"Today it holds the installation, a random ID and an epoch, and the floor; further control state of the installation joins it rather than a second store.")
 
 	implementation := compactText(mustRead(t, ".docs/execution_lifecycle/implementation.md"))
 	assertContainsAll(t, "implementation choice of the trust floor", implementation,
@@ -37,7 +38,11 @@ func TestDurableTrustFloorIsDocumented(t *testing.T) {
 	assertContainsAll(t, "trust floor in the owner document", owner,
 		"The trust floor holds only while the installation database holds it: after a loss or a restore of that database the operator follows its restore rule",
 		"an answer under the view's own sequence older than the trust floor confirms nothing, so the view is used for at most the confirmation limit more, and a restarted ES does not start.",
-		"so ES does not start under trust older than any sequence it has seen.")
+		"so ES does not start under trust older than any sequence it has seen.",
+		"The row's floor is the sequence a domain admitted under, not every sequence a process saw: a confirmation that finds a higher sequence latches supersession, and the row's floor rises when a restarted process advances to that trust.",
+		"Writing a seen sequence into the row would need a fourth writer of the row, called inside the borrow of an original, which the lock rule below forbids.")
+	assertContainsNone(t, "trust floor in the owner document", owner,
+		"On the confirmation, an answer older than the trust floor, or one the floor")
 
 	rotation := compactDocSection(t, mustRead(t, remoteAlphaDoc), "## Remote Signing Key Rotation", "## Remote AGS Upgrade")
 	assertContainsAll(t, "signing key rotation rollback and the trust floor", rotation,
@@ -51,7 +56,9 @@ func TestDurableTrustFloorIsDocumented(t *testing.T) {
 		"ES keeps the highest value it has seen in its installation database, so an ES restarted meanwhile does not start until then either.",
 		"| After a restart, `es.service` does not stay active, and `journalctl -u es.service` shows `start app: EGS served trust sequence <n>, older than sequence <m>, ES's trust floor` |",
 		"Put back the newest lists, the ones EGS served under `<m>` and every revocation added since, with the tool that wrote the file, set `publication.update_revision` above `<m>`, restart EGS, then start ES with `sudo systemctl start es.service`. Never raise the value over the older lists alone: that lifts every revocation they lack |",
-		"If that line repeats, or it says other lists under the sequence of ES's trust floor,")
+		"If that line repeats, or it says other lists under the sequence of ES's trust floor,",
+		"- After steps 2 and 6, write the new `publication.update_revision` down somewhere off the box. If ES's installation database is ever restored from a copy, or lost, its restore rule needs that value ([.docs/system_overview/configuration.md](../../.docs/system_overview/configuration.md), ES, \"state\").",
+		"- **2026-12-19:** ES keeps its trust floor, the highest `publication.update_revision` it has seen, in its installation database (reliable-submit wiring PR 7a, backlog RS-2), so a restarted ES refuses an EGS put back to older lists and does not start: the note forbids getting out of that by raising the value over the older lists, and asks for an off-box record of the value, which the database's restore rule needs; a failure row names the refusal; the row for HTTP 503 uses ES's new wording.")
 	assertContainsNone(t, "revocation runbook and the trust floor", runbook,
 		"or it says other lists under a sequence ES already used",
 		"Step 2 also raises `publication.update_revision` by one: a running ES refuses a changed list")

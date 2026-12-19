@@ -564,11 +564,13 @@ ES, and which stores a higher sequence before the answer is used. So if EGS
 returns to older trust after a confirmation saw a higher sequence, for
 example after its configuration is restored from an older copy, the running
 process refuses it, a restarted process of the same installation does not
-start, and no process commissions it. On the confirmation, an answer older
-than the trust floor, or one the floor could not judge because it could not
-be read, confirms nothing; an answer under the floor's sequence with other
-lists, or under a higher sequence the floor could not store, goes on to the
-comparison and latches supersession, which admits nothing. The trust floor
+start, and no process commissions it. On the confirmation, an answer
+under the view's own sequence that is older than the trust floor, or one the
+floor could not judge because it could not be read, confirms nothing. Every
+other answer the floor refuses goes on to the comparison and latches
+supersession, which admits nothing: one under a sequence other than the
+view's, one under the floor's sequence with other lists, and one under a
+higher sequence the floor could not store. The trust floor
 holds only while the installation database holds it: after a loss or a
 restore of that database the operator follows its restore rule
 (`.docs/system_overview/configuration.md`, ES, "state"). The revocation runbook still
