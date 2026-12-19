@@ -10,17 +10,18 @@ import (
 
 // step8Identifiers are the only identifiers step 8's program may use: every
 // name, attribute, argument, keyword, import and other identifier of its
-// syntax tree, with a dotted import name cut at its dots. Python reaches
-// native code, another module or another kind of output only through an
-// identifier (ctypes, syslog, getattr, __import__, exec, os.system) or an
-// import (step8Imports), so a step 8 that tried one of those, even one whose
-// failure it ignores, fails TestRevocationRunbookStep8UsesOnlyItsKnownIdentifiers
-// until this list is changed with it. A change of this list is a change of
-// what step 8 may do: check it as one. The list says nothing of what the
-// program does with the identifiers it has (a write it tries and ignores
-// with open or os.chmod, a module attribute it rebinds); the other tests
-// check that, and TestRevocationRunbookStep8HarnessesSeeAProgramThatTampersWithThem
-// runs such programs.
+// syntax tree, with a dotted import name cut at its dots, and "**" if it
+// unpacks keywords into a call. Python reaches native code, another module
+// or another kind of output only through an identifier (ctypes, syslog,
+// getattr, __import__, exec, os.system) or an import (step8Imports), so a
+// step 8 that tried one of those, even one whose failure it ignores, fails
+// TestRevocationRunbookStep8UsesOnlyItsKnownIdentifiers until this list is
+// changed with it. A change of this list is a change of what step 8 may do:
+// check it as one. The list says nothing of what the program does with the
+// identifiers it has (a write it tries and ignores with open or os.chmod, a
+// module attribute it rebinds); the other tests check that, and
+// TestRevocationRunbookStep8HarnessesSeeAProgramThatTampersWithThem runs
+// such programs.
 var step8Identifiers = []string{
 	"BaseException", "O_RDONLY", "_", "add", "all", "any", "argv", "auth",
 	"caller", "casefold", "chmod", "chown", "close", "dfd", "dict", "dir",
@@ -43,10 +44,12 @@ var step8Imports = []string{"json", "os", "re", "sys", "tempfile"}
 // step8IdentifierLister prints, as JSON, every identifier of the Python
 // program on its standard input, sorted: each string field of each node of
 // its syntax tree but a constant's value, a type comment and a string's
-// kind, with a dotted name cut at its dots. It also prints the modules the
-// program imports, sorted: each import's whole name, and a from import's
-// module, with a dot for each level of a relative one. A program that
-// Python cannot parse makes it fail.
+// kind, with a dotted name cut at its dots, and "**" for a call's keyword
+// unpacking (f(**d)), whose keywords are a dict's keys, so constants: it
+// would reach any keyword, such as dir_fd or print's file, without naming
+// it. It also prints the modules the program imports, sorted: each import's
+// whole name, and a from import's module, with a dot for each level of a
+// relative one. A program that Python cannot parse makes it fail.
 const step8IdentifierLister = `
 import ast, json, sys
 names, imports = set(), set()
@@ -57,6 +60,8 @@ for node in ast.walk(ast.parse(sys.stdin.read())):
         imports.update(alias.name for alias in node.names)
     if isinstance(node, ast.ImportFrom):
         imports.add("." * node.level + (node.module or ""))
+    if isinstance(node, ast.keyword) and node.arg is None:
+        names.add("**")
     for field, value in ast.iter_fields(node):
         if field in ("type_comment", "kind"):
             continue
@@ -167,6 +172,7 @@ func TestRevocationRunbookStep8UsesOnlyItsKnownIdentifiers(t *testing.T) {
 		"exec":                            "exec('import ctypes')",
 		"eval":                            "eval('1')",
 		"a new keyword argument":          "print('x', file=sys.stderr)",
+		"keyword unpacking":               "print('x', **{'end': ''})",
 		"a new function":                  "def late():\n    pass",
 		"a new exception name":            "try:\n    pass\nexcept OSError:\n    pass",
 		"a lambda argument":               "(lambda key: key)(1)",

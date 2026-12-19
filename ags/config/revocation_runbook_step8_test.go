@@ -665,11 +665,13 @@ func TestRevocationRunbookStep8FailedWriteCheckRefusesOtherOutput(t *testing.T) 
 	}
 }
 
-// step8DurabilityHarness runs step 8's program, read from standard input,
-// in a Python whose os.fsync, os.replace and tempfile.mkstemp record what each
+// step8DurabilityHarness runs step 8's program, read from standard input, in
+// a Python whose os.fsync, os.replace and tempfile.mkstemp record what each
 // touched (by fstat and lstat), then records the config's and its folder's
-// final identity. It writes the record as JSON to the file named first. The
-// config's path, named second, must be absolute.
+// final identity. It records an fsync only once the real one has returned,
+// so one that fails and is ignored counts as none. It writes the record as
+// JSON to the file named first. The config's path, named second, must be
+// absolute.
 //
 // The program runs in the harness's own interpreter and may change any
 // module attribute it names (json.dump, os.stat, os.path). So the harness
@@ -680,8 +682,11 @@ func TestRevocationRunbookStep8FailedWriteCheckRefusesOtherOutput(t *testing.T) 
 // (json._default_encoder, tempfile._sanitize_params and the like) the
 // program could change only through identifiers step8Identifiers does not
 // list, and it cannot reach the harness's frame, its globals or Python's
-// built-in functions either (TestRevocationRunbookStep8UsesOnlyItsKnownIdentifiers),
-// so it cannot change the record.
+// built-in functions either
+// (TestRevocationRunbookStep8UsesOnlyItsKnownIdentifiers), so it cannot
+// change the record. It can still tell this run from a plain one and act
+// differently in each, which step8Sandbox's comment puts outside what these
+// tests cover.
 const step8DurabilityHarness = `
 import json, os, stat, sys, tempfile
 log_path, path, caller = sys.argv[1:4]
@@ -697,9 +702,10 @@ def absolute(name):
     return name if name.startswith("/") else getcwd() + "/" + name
 folder = path.rpartition("/")[0]
 def fsync(fd):
+    result = real_fsync(fd)
     st = fstat(fd)
     events.append({"op": "fsync", "dir": is_dir(st.st_mode), "dev": st.st_dev, "ino": st.st_ino, "size": st.st_size})
-    return real_fsync(fd)
+    return result
 def replace(src, dst, **kw):
     events.append({"op": "replace", "ino": lstat(src).st_ino, "path": absolute(dst)})
     return real_replace(src, dst, **kw)
@@ -907,19 +913,22 @@ func TestRevocationRunbookStep8LeavesNothingInTheTemporaryFolder(t *testing.T) {
 // recording and writes the record as JSON to the file named first. When the
 // hook itself fails, the record says so.
 //
-// It is a second check, beside TestRevocationRunbookStep8CanWriteOnlyItsFolder,
-// where the kernel refuses the writes: it shows the order of step 8's own
-// writes, it runs where that sandbox cannot, and it sees a write that the
-// program's Python code tries and ignores, which the sandbox refuses
-// without a trace. It runs in the program's own interpreter, as
-// step8DurabilityHarness does, and binds what it calls the same way, for the
-// same reason, which holds only because the identifier list keeps the
-// program from the harness's frame, globals and built-in functions. It does
-// not see native code (ctypes, a C extension), what a child process writes,
-// an action that raises no audit event or one not in WATCH (os.mknod,
-// os.mkfifo, an sqlite3 or xattr write, syslog), or anything a thread or an
-// atexit handler does after the program's last line. So it cannot prove
-// alone that step 8 writes no other file.
+// It is a second check, beside
+// TestRevocationRunbookStep8CanWriteOnlyItsFolder, where the kernel refuses
+// the writes: it shows the order of step 8's own writes, it runs where that
+// sandbox cannot, and it sees a write that the program's Python code tries
+// and ignores, which the sandbox refuses without a trace, when the program
+// tries it under the hook too (a program written to tell the hook's run from
+// a plain one is outside what these tests cover: see step8Sandbox). It runs
+// in the program's own interpreter, as step8DurabilityHarness does, and
+// binds what it calls the same way, for the same reason, which holds only
+// because the identifier list keeps the program from the harness's frame,
+// globals and built-in functions. It does not see native code (ctypes, a C
+// extension), what a child process writes, an action that raises no audit
+// event or one not in WATCH (os.mknod, os.mkfifo, an sqlite3 or xattr write,
+// syslog), or anything a thread or an atexit handler does after the
+// program's last line. So it cannot prove alone that step 8 writes no other
+// file.
 const step8WritesHarness = `
 import json, os, sys
 log_path, path, caller = sys.argv[1:4]
@@ -1270,6 +1279,11 @@ func TestRevocationRunbookStep8HarnessesSeeAProgramThatTampersWithThem(t *testin
 		"the new file fsynced while empty, and os.stat made to give its state for the config's": step8Edit(t, rig.program, fsync, "            out.fileno()\n",
 			opened, opened+"            os.fsync(out.fileno())\n            entry = os.stat(tmp)\n",
 			replaced, replaced+indent("os.stat = lambda name, entry=entry, get=os.stat: entry if name == path else get(name)")),
+		// O_PATH (0o10000000 on Linux): fstat takes the descriptor, fsync
+		// refuses it.
+		"the folder opened so that its fsync fails, and the failure ignored": step8Edit(t, rig.program,
+			"    dfd = os.open(folder, os.O_RDONLY)\n    try:\n        os.fsync(dfd)\n    finally:\n",
+			"    dfd = os.open(folder, os.O_RDONLY | 0o10000000)\n    try:\n        os.fsync(dfd)\n    except BaseException:\n        pass\n    finally:\n"),
 	}
 	// On a failed write, output that holds the key in a form printsTheKey
 	// does not look for, and output that is not Python's traceback.

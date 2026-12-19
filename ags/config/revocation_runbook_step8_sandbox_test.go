@@ -50,11 +50,25 @@ import (
 // syslog needs an identifier that step8Identifiers does not list (ctypes,
 // syslog), so TestRevocationRunbookStep8UsesOnlyItsKnownIdentifiers fails on
 // it. One that does so with listed names in plain Python (open, os.chmod,
-// os.chown, os.unlink) is recorded by the audit hook of
-// TestRevocationRunbookStep8WritesNoOtherFile, which such a program cannot
-// change (step8WritesHarness says why, and
+// os.chown, os.unlink), and does the same under the audit hook of
+// TestRevocationRunbookStep8WritesNoOtherFile, is recorded there, and it
+// cannot change that record by rebinding what the hook calls
+// (step8WritesHarness says why, and
 // TestRevocationRunbookStep8HarnessesSeeAProgramThatTampersWithThem runs
 // programs that try).
+//
+// What the step 8 tests cover: a step 8 that writes, changes the mode or
+// owner of, or removes a file outside the config's folder, or skips an
+// fsync, by mistake or through a plain edit. They do not cover a program
+// written to act differently outside the tests. Such a program can tell a
+// harness's run from a plain one (the names dir() lists at module level
+// differ, and so does the repr of a function a harness wraps), this sandbox
+// from the box, and the test's config from the box's
+// /etc/execution-substrate/ags.json. Every test runs step 8 somewhere other
+// than the box, so no test can catch a program that acts only there. A
+// change to step 8 is a change to code that holds AGS's private key: it is
+// reviewed as one, and each new capability it takes is a visible change of
+// step8Identifiers.
 //
 // It exits 77 when this system has no such namespaces (no os.unshare, which
 // Python has on Linux from 3.12, or no /proc/net/unix), when the kernel
