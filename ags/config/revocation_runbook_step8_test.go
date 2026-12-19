@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -291,6 +292,18 @@ func TestRevocationRunbookStep8RemovesEveryEntryThatLetsTheCallerPublish(t *test
 			rig.requireRemoved(t, path, caller, []string{"removed '" + caller + "'"}, []string{"operator/local"})
 		})
 	}
+	// AGS matches caller paths and the "user" namespace in exact case
+	// (internal/callerallowlist.Matches, internal/callerauth), so step 8 does
+	// too: User/alice is not a user/<name> caller, and an entry in another
+	// case names another caller.
+	t.Run("User/alice is not a user/<name> caller", func(t *testing.T) {
+		path := rig.write(t, rig.config(t, "operator/local", "User/alice"))
+		rig.requireRemoved(t, path, "User/alice", []string{"removed 'User/alice'"}, []string{"operator/local"})
+	})
+	t.Run("an entry in another case is another caller", func(t *testing.T) {
+		path := rig.write(t, rig.config(t, "operator/local", "Service/control-plane", "service/control-plane"))
+		rig.requireRemoved(t, path, "service/control-plane", []string{"removed 'service/control-plane'"}, []string{"operator/local", "Service/control-plane"})
+	})
 	t.Run("no entry", func(t *testing.T) {
 		// An entry that only begins like the caller's path, and one below
 		// it, do not let it publish (internal/callerallowlist.Matches).
@@ -441,23 +454,158 @@ func TestRevocationRunbookStep8ChangesNothingWhenTheWriteFails(t *testing.T) {
 	requireOnlyTheConfig(t, path)
 }
 
-// TestRevocationRunbookStep8WritesDurably pins the lines that make the new
-// config survive a power cut: the temporary file is made beside the config,
-// so that the rename replaces it on the same file system, and the file and
-// its folder are synced. No test short of a power cut can tell a change to
-// them, so the lines themselves are pinned.
+// step8DurabilityHarness runs step 8's program, read from standard input,
+// in a Python whose os.fsync, os.replace and tempfile.mkstemp record what each
+// touched (by fstat and lstat), then records the config's and its folder's
+// final identity. It writes the record as JSON to the file named first.
+const step8DurabilityHarness = `
+import json, os, stat, sys, tempfile
+log_path, path, caller = sys.argv[1:4]
+program = sys.stdin.read()
+events = []
+real_fsync, real_replace, real_mkstemp = os.fsync, os.replace, tempfile.mkstemp
+def fsync(fd):
+    st = os.fstat(fd)
+    events.append({"op": "fsync", "dir": stat.S_ISDIR(st.st_mode), "dev": st.st_dev, "ino": st.st_ino, "size": st.st_size})
+    return real_fsync(fd)
+def replace(src, dst, **kw):
+    events.append({"op": "replace", "ino": os.lstat(src).st_ino, "path": os.path.abspath(dst)})
+    return real_replace(src, dst, **kw)
+def mkstemp(*a, **kw):
+    fd, name = real_mkstemp(*a, **kw)
+    events.append({"op": "mkstemp", "path": os.path.dirname(os.path.abspath(name))})
+    return fd, name
+os.fsync, os.replace, tempfile.mkstemp = fsync, replace, mkstemp
+sys.argv = ["-", path, caller]
+try:
+    exec(compile(program, "<stdin>", "exec"), {"__name__": "__main__"})
+finally:
+    config, folder = os.stat(path), os.stat(os.path.dirname(os.path.abspath(path)))
+    events.append({"op": "end", "path": os.path.abspath(path), "ino": config.st_ino, "size": config.st_size})
+    events.append({"op": "end", "path": os.path.dirname(os.path.abspath(path)), "dir": True, "dev": folder.st_dev, "ino": folder.st_ino})
+    with open(log_path, "w") as out:
+        json.dump(events, out)
+`
+
+type step8Event struct {
+	Op   string `json:"op"`
+	Dir  bool   `json:"dir"`
+	Dev  int64  `json:"dev"`
+	Ino  uint64 `json:"ino"`
+	Size int64  `json:"size"`
+	Path string `json:"path"`
+}
+
+// step8DurabilityProblems says what keeps the program's new config from
+// surviving a power cut, from the harness's record: the temporary file must be
+// made once, in the config's folder, so that the rename replaces the config on
+// the same file system; the file that ends up at the config's path must be
+// fsynced with all its bytes before the one os.replace puts it there; and the
+// config's folder must be fsynced after it.
+func step8DurabilityProblems(events []step8Event) []string {
+	var problems []string
+	if len(events) < 2 || events[len(events)-2].Op != "end" || events[len(events)-1].Op != "end" {
+		return []string{"the harness did not record the end state"}
+	}
+	config, folder := events[len(events)-2], events[len(events)-1]
+	events = events[:len(events)-2]
+	var made []string
+	for _, event := range events {
+		if event.Op == "mkstemp" {
+			made = append(made, event.Path)
+		}
+	}
+	if len(made) != 1 || made[0] != folder.Path {
+		problems = append(problems, fmt.Sprintf("the temporary file was made in %q, want once in the config's folder %q", made, folder.Path))
+	}
+	replaced := -1
+	for i, event := range events {
+		if event.Op == "replace" && event.Path == config.Path {
+			if replaced >= 0 {
+				replaced = -2
+				break
+			}
+			replaced = i
+		}
+	}
+	if replaced < 0 || events[replaced].Ino != config.Ino {
+		return append(problems, "the new config did not reach the config's path by one os.replace")
+	}
+	synced := false
+	for _, event := range events[:replaced] {
+		synced = synced || (event.Op == "fsync" && !event.Dir && event.Ino == config.Ino && event.Size == config.Size)
+	}
+	if !synced {
+		problems = append(problems, "the new config was not fsynced with all its bytes before os.replace put it in place")
+	}
+	synced = false
+	for _, event := range events[replaced+1:] {
+		synced = synced || (event.Op == "fsync" && event.Dir && event.Ino == folder.Ino && event.Dev == folder.Dev)
+	}
+	if !synced {
+		problems = append(problems, "the config's folder was not fsynced after os.replace")
+	}
+	return problems
+}
+
+// TestRevocationRunbookStep8WritesDurably runs step 8's program in the
+// harness and requires a write that survives a power cut (see
+// step8DurabilityProblems). It also checks the check on records that break
+// each rule.
 func TestRevocationRunbookStep8WritesDurably(t *testing.T) {
-	program := step8Program(t)
-	for _, line := range []string{
-		`    folder = os.path.dirname(path)`,
-		`    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".ags.json.")`,
-		`            os.fsync(out.fileno())`,
-		`        os.replace(tmp, path)`,
-		`    dfd = os.open(folder, os.O_RDONLY)`,
-		`        os.fsync(dfd)`,
+	rig := newStep8Rig(t)
+	path := rig.write(t, rig.config(t, "operator/local", "service/ci"))
+	logPath := filepath.Join(t.TempDir(), "events.json")
+	cmd := exec.Command(rig.python, "-I", "-c", step8DurabilityHarness, logPath, path, "service/ci")
+	cmd.Stdin = strings.NewReader(rig.program)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("run step 8 in the harness: %v\n%s", err, output)
+	}
+	if strings.Contains(strings.ToLower(string(output)), strings.ToLower(rig.privateKey)) {
+		t.Fatalf("step 8 printed AGS's private key")
+	}
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events []step8Event
+	if err := json.Unmarshal(raw, &events); err != nil {
+		t.Fatalf("read the harness record: %v", err)
+	}
+	if problems := step8DurabilityProblems(events); len(problems) != 0 {
+		t.Fatalf("step 8's write would not survive a power cut:\n%s", strings.Join(problems, "\n"))
+	}
+	if loaded, err := Load(path); err != nil || !reflect.DeepEqual(loaded.Authorization.AllowedSPIFFEPathPrefixes, []string{"operator/local"}) {
+		t.Fatalf("after the harness run, AGS loads %v (%v)", loaded, err)
+	}
+
+	// The check refuses a record that breaks each rule.
+	folder := step8Event{Op: "end", Path: "/etc/x", Dir: true, Dev: 1, Ino: 2}
+	config := step8Event{Op: "end", Path: "/etc/x/ags.json", Ino: 3, Size: 10}
+	good := []step8Event{
+		{Op: "mkstemp", Path: "/etc/x"},
+		{Op: "fsync", Ino: 3, Size: 10},
+		{Op: "replace", Ino: 3, Path: "/etc/x/ags.json"},
+		{Op: "fsync", Dir: true, Dev: 1, Ino: 2},
+	}
+	if problems := step8DurabilityProblems(append(slices.Clone(good), config, folder)); len(problems) != 0 {
+		t.Fatalf("the check refuses a good record: %q", problems)
+	}
+	for name, edit := range map[string]func([]step8Event) []step8Event{
+		"temporary file elsewhere": func(e []step8Event) []step8Event { e[0].Path = "/tmp"; return e },
+		"no file fsync":            func(e []step8Event) []step8Event { return slices.Delete(e, 1, 2) },
+		"file fsync too early":     func(e []step8Event) []step8Event { e[1].Size = 0; return e },
+		"file fsync after replace": func(e []step8Event) []step8Event { e[1], e[2] = e[2], e[1]; return e },
+		"fsync of another file":    func(e []step8Event) []step8Event { e[1].Ino = 9; return e },
+		"no replace":               func(e []step8Event) []step8Event { return slices.Delete(e, 2, 3) },
+		"two replaces":             func(e []step8Event) []step8Event { return slices.Insert(e, 2, e[2]) },
+		"no folder fsync":          func(e []step8Event) []step8Event { return e[:3] },
+		"folder fsync on the file": func(e []step8Event) []step8Event { e[3] = step8Event{Op: "fsync", Ino: 3, Size: 10}; return e },
+		"folder fsync before":      func(e []step8Event) []step8Event { return append([]step8Event{e[3]}, e[:3]...) },
 	} {
-		if strings.Count(program, line+"\n") != 1 {
-			t.Errorf("step 8's program does not hold once the line\n%s", line)
+		if problems := step8DurabilityProblems(append(edit(slices.Clone(good)), config, folder)); len(problems) == 0 {
+			t.Errorf("the check accepts a record with %s", name)
 		}
 	}
 }

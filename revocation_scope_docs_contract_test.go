@@ -42,11 +42,12 @@ var revocationScopeSentences = []string{
 	"Still in that shell, restart AGS with this restart block:",
 	"Expect `active`. The wait matters, as in step 3.",
 	"If it prints anything else, do not put an older `ags.json` back: it would let the caller publish again.",
-	"Stop AGS instead with `systemctl stop ags.service`.",
-	"While AGS is stopped, no caller can publish, and ES goes on admitting what is already published, because ES depends only on ARS and EGS.",
+	"Stop AGS instead with `systemctl stop ags.service`, and check that `systemctl is-active es.service` still prints `active`.",
+	"While AGS is stopped, no caller can publish, and ES goes on admitting what is already published, because ES never calls AGS: it reads artifacts from ARS and trust from EGS.",
+	"If ES does not print `active`, it stopped too, and ES admits nothing until it runs again.",
 	"`journalctl -u ags.service --since \"-10 min\" --no-pager` names what AGS refused.",
-	"Fix that, then run the restart block again and check that it prints `active`.",
-	"If the fix needs one of the tools that hold the lock, leave the shell first: AGS stays stopped until the restart block starts it.",
+	"Fix that by hand in this shell, then run the restart block again and check that it prints `active`; if ES stopped, start it with `systemctl start es.service` after that.",
+	"The tools that hold the lock do not help here: the AGS upgrade, the signing key rotation and the ES upgrade refuse to run while AGS is stopped, and the User Identity helper, when it changes AGS's files, restarts AGS itself on `ags.json` as step 8 left it, so the caller stays stopped.",
 	"Leave the locked shell with `exit`.",
 	"After this step, the `rollback` of the AGS upgrade and of the signing key rotation refuse a backup made before it, because `ags.json` is neither what their apply wrote nor what it replaced.",
 	"Putting back any older `ags.json` by hand, such as one from a backup, lets the caller publish again.",
@@ -79,6 +80,8 @@ var revocationScopeRefused = []string{
 	"put the copy back",
 	"so removing it stops them too",
 	"cannot publish either",
+	"AGS stays stopped until the restart block starts it",
+	"because ES depends only on ARS and EGS",
 }
 
 // TestRevocationRunbookSaysWhatARevocationDoesNotCover keeps the revocation
@@ -147,6 +150,19 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 		`if sha256_hex(now) not in (entry["sha256"], entry["new_sha256"]):`)
 	assertContainsAll(t, "signing key rotation rollback", mustRead(t, "scripts/internal/remote_alpha_rotate_signing_keys.py"),
 		`if sha256_hex(now) not in (entry["sha256"], entry["rotated_sha256"]):`)
+	// While AGS is stopped, three of the tools that hold the lock refuse to
+	// run, and the User Identity helper restarts AGS when it changes AGS's
+	// files.
+	assertContainsAll(t, "AGS upgrade needs AGS", mustRead(t, "scripts/internal/remote_alpha_upgrade_ags.py"),
+		`problems.append("AGS must run and answer /health as ready before the upgrade")`)
+	assertContainsAll(t, "key rotation needs AGS", mustRead(t, "scripts/internal/remote_alpha_rotate_signing_keys.py"),
+		`problems.append("ARS, EGS, AGS and ES must all run,`)
+	assertContainsAll(t, "ES upgrade needs AGS", mustRead(t, "scripts/internal/remote_alpha_upgrade_es.py"),
+		`SERVICES = ("ars", "ags", "egs", "es",`,
+		`block("services", "not every service is active")`)
+	assertContainsAll(t, "User Identity helper restarts AGS", mustRead(t, "scripts/internal/remote_alpha_user_identity.py"),
+		"if self.files[\"ags_config\"].changed or self.files[\"ags_ca\"].changed:\n            units.append(self.L.ags_unit)",
+		"pid = restart_and_confirm(r, unit)")
 
 	// AGS loads its config once, when it starts, and handles no signal that
 	// would load it again, so a removed entry takes effect only at a restart.
