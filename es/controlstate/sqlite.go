@@ -42,6 +42,11 @@ var schema = []schemaObject{
 ) STRICT`},
 	{"trigger", "es_installation_kept", `CREATE TRIGGER es_installation_kept BEFORE DELETE ON es_installation
 BEGIN SELECT RAISE(ABORT, 'the installation is never deleted'); END`},
+	// An INSERT OR REPLACE removes the row it replaces without firing the
+	// DELETE triggers, so each table refuses a second insert itself.
+	{"trigger", "es_installation_first", `CREATE TRIGGER es_installation_first BEFORE INSERT ON es_installation
+WHEN EXISTS (SELECT 1 FROM es_installation)
+BEGIN SELECT RAISE(ABORT, 'the installation is made once'); END`},
 	{"trigger", "es_installation_forward", `CREATE TRIGGER es_installation_forward BEFORE UPDATE ON es_installation
 WHEN NEW.singleton IS NOT OLD.singleton OR NEW.installation_id IS NOT OLD.installation_id OR NEW.epoch < OLD.epoch
 BEGIN SELECT RAISE(ABORT, 'the installation ID never changes and the epoch never goes down'); END`},
@@ -49,7 +54,8 @@ BEGIN SELECT RAISE(ABORT, 'the installation ID never changes and the epoch never
 BEGIN SELECT RAISE(ABORT, 'a floor is never deleted'); END`},
 	{"trigger", "es_floor_first", `CREATE TRIGGER es_floor_first BEFORE INSERT ON es_floor
 WHEN NEW.revision IS NOT 1 OR NEW.digest IS NOT NULL OR NEW.epoch IS NOT (SELECT epoch FROM es_installation)
-BEGIN SELECT RAISE(ABORT, 'a floor starts at revision 1 with no digest in the current epoch'); END`},
+    OR EXISTS (SELECT 1 FROM es_floor WHERE name = NEW.name)
+BEGIN SELECT RAISE(ABORT, 'a floor is made once, at revision 1 with no digest in the current epoch'); END`},
 	{"trigger", "es_floor_forward", `CREATE TRIGGER es_floor_forward BEFORE UPDATE ON es_floor
 WHEN NEW.name IS NOT OLD.name OR NEW.value < OLD.value OR NEW.revision IS NOT OLD.revision + 1
     OR NEW.epoch IS NOT (SELECT epoch FROM es_installation)

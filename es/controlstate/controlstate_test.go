@@ -372,19 +372,21 @@ func TestTheDatabaseRefusesWritesThatBreakItsRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, statement := range map[string]string{
-		"a lower floor":                    `UPDATE es_floor SET value = 4, revision = revision + 1`,
-		"another digest at the same value": `UPDATE es_floor SET digest = zeroblob(32), revision = revision + 1`,
-		"a revision that does not rise":    `UPDATE es_floor SET value = 6`,
-		"a revision that jumps":            `UPDATE es_floor SET value = 6, revision = revision + 2`,
-		"a floor of an earlier epoch":      `UPDATE es_floor SET value = 6, revision = revision + 1, epoch = 1`,
-		"a floor of a later epoch":         `UPDATE es_floor SET value = 6, revision = revision + 1, epoch = 3`,
-		"a deleted floor":                  `DELETE FROM es_floor`,
-		"a second floor row":               `INSERT INTO es_floor (name, value, digest, revision, epoch) VALUES ('other', 0, NULL, 1, 2)`,
-		"a lower epoch":                    `UPDATE es_installation SET epoch = 1`,
-		"an epoch below one":               `UPDATE es_installation SET epoch = 0`,
-		"another installation ID":          `UPDATE es_installation SET installation_id = randomblob(32)`,
-		"a deleted installation":           `DELETE FROM es_installation`,
-		"a second installation":            `INSERT INTO es_installation (singleton, installation_id, epoch) VALUES (2, randomblob(32), 2)`,
+		"a lower floor":                           `UPDATE es_floor SET value = 4, revision = revision + 1`,
+		"another digest at the same value":        `UPDATE es_floor SET digest = zeroblob(32), revision = revision + 1`,
+		"a revision that does not rise":           `UPDATE es_floor SET value = 6`,
+		"a revision that jumps":                   `UPDATE es_floor SET value = 6, revision = revision + 2`,
+		"a floor of an earlier epoch":             `UPDATE es_floor SET value = 6, revision = revision + 1, epoch = 1`,
+		"a floor of a later epoch":                `UPDATE es_floor SET value = 6, revision = revision + 1, epoch = 3`,
+		"a deleted floor":                         `DELETE FROM es_floor`,
+		"a second floor row":                      `INSERT INTO es_floor (name, value, digest, revision, epoch) VALUES ('other', 0, NULL, 1, 2)`,
+		"a lower epoch":                           `UPDATE es_installation SET epoch = 1`,
+		"an epoch below one":                      `UPDATE es_installation SET epoch = 0`,
+		"another installation ID":                 `UPDATE es_installation SET installation_id = randomblob(32)`,
+		"a deleted installation":                  `DELETE FROM es_installation`,
+		"a second installation":                   `INSERT INTO es_installation (singleton, installation_id, epoch) VALUES (2, randomblob(32), 2)`,
+		"a floor made again by a replace":         `INSERT OR REPLACE INTO es_floor (name, value, digest, revision, epoch) VALUES ('egs_trust_sequence', 0, NULL, 1, 2)`,
+		"an installation made again by a replace": `INSERT OR REPLACE INTO es_installation (singleton, installation_id, epoch) VALUES (1, randomblob(32), 2)`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := rawExec(t, dir, statement); err == nil {
