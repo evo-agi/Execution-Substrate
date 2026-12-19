@@ -16073,9 +16073,10 @@ func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 // start of the line, after "run:" (also with the value in quotes), after a
 // control operator, an opening bracket (; & | ( { and so $( too) or the ")"
 // that ends a case pattern, or after one of the words then, do, else, if,
-// elif, while, until, time or "!"; and there also after any assignments
-// (NAME=value) and redirections (2>/dev/null, >out, 2>&1) that come before
-// the command.
+// elif, while, until, time or "!"; and there also after assignments
+// (NAME=value) and redirections with an optional descriptor number
+// (2>/dev/null, <in, >out, 2>&1) that come before the command, each
+// written with no space in it.
 var workflowSourcing = regexp.MustCompile(`(^|run:\s+["']?|[;&|({!)]\s*|(^|[\s;&|({])(then|do|else|if|elif|while|until|time)\s+)((\w+=\S*|[0-9]*[<>]+&?\S*)\s+)*(source|\.)\s+\S`)
 
 // workflowLineSources reports whether one line of a workflow file sources a
@@ -16083,9 +16084,10 @@ var workflowSourcing = regexp.MustCompile(`(^|run:\s+["']?|[;&|({!)]\s*|(^|[\s;&
 // step that writes GITHUB_PATH or GITHUB_ENV, and the self-check holds only
 // the workflow files themselves (backlog CI-SPIRE-SOURCE). Comment lines do
 // not count. It is a best-effort text check (review rule T4): the hash of
-// each workflow file holds every byte, and
-// TestWorkflowSourcingGuardJudgesItsShapes lists the shapes it catches and
-// those it leaves to the hash.
+// each workflow file holds every byte.
+// TestWorkflowSourcingGuardJudgesItsShapes lists the shapes it claims to
+// catch; every other way to source a file is left to the hash, and the
+// test's rows show some of them.
 func workflowLineSources(line string) bool {
 	trimmed := strings.TrimSpace(line)
 	return !strings.HasPrefix(trimmed, "#") && workflowSourcing.MatchString(trimmed)
@@ -16123,9 +16125,13 @@ func TestWorkflowSourcingGuardJudgesItsShapes(t *testing.T) {
 		"X=1 %s x",
 		"LC_ALL=C %s x",
 		"A=1 B=2 %s x",
+		"x=1 %s x",
+		"X= %s x",
+		"X=1\t%s x",
 		"a; X=1 %s x",
 		"2>/dev/null %s x",
 		">out %s x",
+		"<in %s x",
 		"a && 2>&1 %s x",
 		"a) %s x ;;",
 		"*) %s x",
@@ -16154,8 +16160,9 @@ func TestWorkflowSourcingGuardJudgesItsShapes(t *testing.T) {
 		{"a;./x.sh", "a script run after ;, not sourced", false},
 		{"# run: source x", "a comment line", false},
 		{"  # a; . x", "an indented comment line", false},
-		// Shapes left to the workflow's hash: they reach source through
-		// another command or a string, which a line check cannot follow.
+		// Shapes left to the workflow's hash, which the guard does not claim:
+		// some reach source through another command or a string, which a line
+		// check cannot follow; the others are past the edge of what it claims.
 		{"command source x", "through command", false},
 		{"builtin source x", "through builtin", false},
 		{"y=`source x`", "in backticks", false},
@@ -16165,6 +16172,14 @@ func TestWorkflowSourcingGuardJudgesItsShapes(t *testing.T) {
 		{"\\source x", "a quoted command name", false},
 		{"\"source\" x", "a quoted command name", false},
 		{"'.' x", "a quoted command name", false},
+		{"X=\"a b\" source x", "an assignment with a space in its value", false},
+		{"2> /dev/null source x", "a redirection with a space before its word", false},
+		{"{fd}>out source x", "a redirection to a named descriptor", false},
+		{"X+=1 source x", "an appending assignment", false},
+		{"time -p source x", "time with its option", false},
+		{"coproc source x", "through coproc", false},
+		{"run: \" source x\"", "a quoted run: value that starts with a space", false},
+		{"\"run\": source x", "a quoted YAML key", false},
 		// Text the guard refuses though it sources nothing, so it fails
 		// closed: a trailing comment, or a control word inside a string.
 		{"echo hi # ; source x", "a trailing comment", true},
