@@ -83,7 +83,7 @@ ROOT_STEP = os.path.join(HERE, "go_test_as_root.py")
 WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go.yml")
 # SHA-256 of that file as it was last reviewed. See
 # test_the_workflow_file_is_the_text_that_was_reviewed.
-WORKFLOW_SHA256 = "8e29b4c3ff757923532c92ff51391ef2b5b4200296aaecb23e73b84a4baf2ad9"
+WORKFLOW_SHA256 = "cba100a31578675c012ea79083937d42da4cb6617d80dc561f0a739bba5ecc0f"
 # The workflow that runs the gate on macOS, and its SHA-256 as it was last
 # reviewed. See MacOSWorkflowKeepsWhatTheGateDependsOn.
 MACOS_WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go-macos.yml")
@@ -6122,12 +6122,15 @@ class WorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
 
     def test_the_tests_as_root_follow_the_self_check_and_no_test_step_calls_sudo(self):
         commands = commands_of(self.job["check"])
-        as_root = 'python3 -I -B .github/ci/go_test_as_root.py "$ENVIRONMENT_ONLY_TESTS" execution-substrate/scripts'
+        as_root = [
+            'python3 -I -B .github/ci/go_test_as_root.py "$ENVIRONMENT_ONLY_TESTS" execution-substrate/' + package
+            for package in ("scripts", "ags/config")
+        ]
         self.assertEqual(
             [command for command in commands_of(self.lines) if "go_test_as_root" in command],
-            [as_root],
+            as_root,
         )
-        self.assertEqual(commands[-2:], ["python3 -I -B .github/ci/go_test_gate_selftest.py", as_root])
+        self.assertEqual(commands[-3:], ["python3 -I -B .github/ci/go_test_gate_selftest.py"] + as_root)
         # go_test_as_root.py calls sudo for one command. The only step that
         # calls sudo itself installs the pinned bindfs package.
         bindfs = ("sudo apt-get update && sudo apt-get install -y --no-install-recommends "
