@@ -720,6 +720,17 @@ database rather than a second store.
   other permission bits (mode `0700`). The database and its `-wal`, `-shm`
   and `-journal` files must be regular files of that user with one link and
   no group or other bits. ES refuses to start on anything else.
+- Every folder above it, up to `/`, must be a folder, not a symbolic link,
+  that belongs to root or to the user ES runs as, and that group and others
+  cannot write unless it has the sticky bit, as `/tmp` has: anyone else who
+  could write one could put an older copy of the database in the folder's
+  place. Name `state.dir` by a path with no link in it. ES,
+  `es state init` and `es state restore` refuse anything else.
+- The database is the whole folder, not one file. ES writes each new floor
+  into `es-state.sqlite3` itself before it uses it; while it writes,
+  `es-state.sqlite3-journal` holds what the next open needs to undo a write
+  that a crash cut short. Copy or move the folder only while ES is stopped,
+  and after a crash leave `es-state.sqlite3-journal` where it is.
 - ES never creates the database itself: a database made again after a loss
   would start at the lowest floor and accept trust ES had already left
   behind. On a new host, run once, before ES first starts:
@@ -728,7 +739,9 @@ database rather than a second store.
   `publication.update_revision` EGS ever published there. The new floor
   names no lists, so ES accepts EGS trust only under a higher sequence: set
   `publication.update_revision` above that value and restart EGS before you
-  start ES.
+  start ES. `-trust-floor` takes a whole number from 0 to 9007199254740990,
+  one below the highest sequence EGS can sign, so that EGS can always
+  publish above the floor.
 - One ES at a time: ES holds the database's lock while it runs, and a second
   ES, `es state init` or `es state restore` on the same folder is refused.
 - Keep a record of the highest `publication.update_revision` off the host,
@@ -743,6 +756,12 @@ database rather than a second store.
   that `es state restore` prints and restart EGS before you start ES. When
   the database is lost with no copy, run `es state init` with `<n>` instead,
   and raise EGS the same way.
+- No tool lowers the floor. When `es state init` or `es state restore` was
+  given too high a value, raise EGS's `publication.update_revision` above
+  it, or stop ES, remove the files in `state.dir` and run `es state init`
+  with the right value, which makes a new installation. An `es state init`
+  stopped part-way can leave a file that ES and `es state init` both
+  refuse; remove the files in `state.dir` and run `es state init` again.
 
 ### Retired Remote Alpha existing-host ES helpers
 

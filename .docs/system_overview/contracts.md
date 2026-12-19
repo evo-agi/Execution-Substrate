@@ -1322,7 +1322,12 @@ Its signed `trust_model` shape:
   and a new one starts from the floor it is given, so after a loss or a
   restore the operator runs `es state restore` with the highest
   `publication.update_revision` from a record kept off the host
-  (`.docs/system_overview/configuration.md`, ES, "state"). And a revocation
+  (`.docs/system_overview/configuration.md`, ES, "state"). The database is
+  the whole of `state.dir`: ES writes each floor into `es-state.sqlite3`
+  before it uses it, a crash can leave a write that only the
+  `es-state.sqlite3-journal` beside it undoes, and ES refuses a folder
+  that someone other than root or its own user could replace, through the
+  folder or any folder above it. And a revocation
   stops no run that ES admitted before it. A Submit whose second read the old EGS
   answered before its restart can still send its job to Nomad until the EGS
   timeout plus `nomad.timeout_seconds` (together at most 60 s) after that

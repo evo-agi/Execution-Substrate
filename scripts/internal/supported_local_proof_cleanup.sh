@@ -13,6 +13,9 @@ PROOF_PARENT="${SUPPORTED_LOCAL_PROOF_PARENT:-/tmp}"
 PROOF_GLOB="${SUPPORTED_LOCAL_PROOF_GLOB:-es-proof-*}"
 CURRENT_PROOF_DIR="${SUPPORTED_LOCAL_PROOF_DIR:-}"
 RUN_BRINGUP_DOWN="${SUPPORTED_LOCAL_CLEANUP_RUN_BRINGUP_DOWN:-1}"
+# Setup keeps each proof's ES state folder outside the proof folder, at
+# <ES_STATE_PARENT>/<proof-id>/es-state (scripts/72_supported_local_setup.sh).
+ES_STATE_PARENT="${SUPPORTED_LOCAL_ES_STATE_PARENT:-/run/execution-substrate/supported-local}"
 
 usage() {
   cat <<'EOF'
@@ -24,6 +27,7 @@ Environment:
   SUPPORTED_LOCAL_PROOF_GLOB=es-proof-*
   SUPPORTED_LOCAL_PROOF_DIR=/tmp/es-proof-current   optional current proof dir to preserve
   SUPPORTED_LOCAL_CLEANUP_RUN_BRINGUP_DOWN=1        set to 0 to skip scripts/01_bringup.sh down
+  SUPPORTED_LOCAL_ES_STATE_PARENT=/run/execution-substrate/supported-local   holds <proof-id>/es-state
 
 This helper removes only proof-owned supported-local guest scratch. It does not
 touch host .out evidence, the pre-managed Nomad service, unrelated Nomad jobs,
@@ -96,6 +100,18 @@ proof_dir_is_owned() {
 
 bootstrap_dir_for() {
   printf '%s.bootstrap\n' "$1"
+}
+
+# The ES state folder's parent for the proof in es-proof-<id>, or nothing
+# when the name holds no proof id.
+es_state_dir_for() {
+  local id
+
+  id="$(basename "$1")"
+  id="${id#es-proof-}"
+  if (LC_ALL=C; [[ "${id}" =~ ^[A-Za-z0-9_-]{1,80}$ ]]); then
+    printf '%s/%s\n' "${ES_STATE_PARENT}" "${id}"
+  fi
 }
 
 signal_pid_if_matches() {
@@ -207,14 +223,23 @@ bringup_down_for_dir() {
 cleanup_owned_dir() {
   local dir=$1
   local bootstrap_dir
+  local es_state_dir
 
   bootstrap_dir="$(bootstrap_dir_for "${dir}")"
+  es_state_dir="$(es_state_dir_for "${dir}")"
 
   bringup_down_for_dir "${dir}"
   signal_pid_if_matches "${dir}/spire-agent.pid" "proof-owned SPIRE agent" "spire-agent"
   signal_pid_if_matches "${dir}/spire-server.pid" "proof-owned SPIRE server" "spire-server"
   signal_pid_if_matches "${dir}/vault-dev.pid" "proof-owned Vault dev server" "vault server -dev"
   stop_vault_dev_listener_from_dir "${dir}"
+
+  # Before the proof folder, so that a failed removal leaves the proof
+  # folder that finds this one again.
+  if [[ -n "${es_state_dir}" ]] && [[ -e "${es_state_dir}" || -L "${es_state_dir}" ]]; then
+    log "cleanup: removing proof-owned ES state ${es_state_dir}"
+    remove_path_owned "${es_state_dir}" "proof-owned ES state"
+  fi
 
   log "cleanup: removing proof-owned guest scratch ${dir}"
   remove_path_owned "${dir}" "proof-owned guest scratch"

@@ -15,6 +15,8 @@ import (
 	"syscall"
 
 	_ "modernc.org/sqlite"
+
+	egscontract "execution-substrate/egs/contract"
 )
 
 const (
@@ -22,6 +24,10 @@ const (
 	applicationID = 0x45535354
 	// schemaVersion is the one format this ES reads and writes.
 	schemaVersion = 1
+	// maxTrustFloor is the highest trust sequence floor Init and Restore
+	// set: one below the highest sequence EGS can sign, so that EGS can
+	// still publish above it. A floor is never lowered.
+	maxTrustFloor = egscontract.MaxTrustModelSequence - 1
 )
 
 // schema is the whole schema of format 1, statement by statement. Open
@@ -116,8 +122,8 @@ func Open(ctx context.Context, dir string) (Store, error) {
 // sequence floor at trustFloor with no digest. It refuses when dir already
 // holds the database or one of its files.
 func Init(ctx context.Context, dir string, trustFloor int64) (Installation, Floor, error) {
-	if trustFloor < 0 {
-		return Installation{}, Floor{}, fmt.Errorf("%w: the trust floor must not be negative", ErrCorrupt)
+	if err := checkTrustFloor(trustFloor); err != nil {
+		return Installation{}, Floor{}, err
 	}
 	path, err := databasePath(dir)
 	if err != nil {
@@ -162,7 +168,7 @@ func initSchema(ctx context.Context, path string, id [32]byte, trustFloor int64)
 		return Installation{}, Floor{}, err
 	}
 	defer store.Close()
-	err = store.transaction(ctx, func(tx *sql.Tx) error {
+	err = store.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		for _, object := range schema {
 			if _, err := tx.ExecContext(ctx, object.sql); err != nil {
 				return err
@@ -207,8 +213,8 @@ func initSchema(ctx context.Context, path string, id [32]byte, trustFloor int64)
 // returns the installation and the trust sequence floor as stored before
 // and after.
 func Restore(ctx context.Context, dir string, trustFloor int64) (before, after Floor, installation Installation, err error) {
-	if trustFloor < 0 {
-		return Floor{}, Floor{}, Installation{}, fmt.Errorf("%w: the trust floor must not be negative", ErrCorrupt)
+	if err := checkTrustFloor(trustFloor); err != nil {
+		return Floor{}, Floor{}, Installation{}, err
 	}
 	opened, err := Open(ctx, dir)
 	if err != nil {
@@ -220,7 +226,7 @@ func Restore(ctx context.Context, dir string, trustFloor int64) (before, after F
 	if err != nil {
 		return Floor{}, Floor{}, Installation{}, err
 	}
-	err = store.transaction(ctx, func(tx *sql.Tx) error {
+	err = store.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if err := execOne(ctx, tx, restoreEpochSQL); err != nil {
 			return err
 		}
@@ -239,6 +245,15 @@ func Restore(ctx context.Context, dir string, trustFloor int64) (before, after F
 		return Floor{}, Floor{}, Installation{}, err
 	}
 	return before, after, installation, nil
+}
+
+// checkTrustFloor accepts a trust sequence floor that Init or Restore may
+// set: from 0 to maxTrustFloor.
+func checkTrustFloor(trustFloor int64) error {
+	if trustFloor < 0 || trustFloor > maxTrustFloor {
+		return fmt.Errorf("%w: the trust floor must be from 0 to %d, one below the highest sequence EGS can sign", ErrCorrupt, int64(maxTrustFloor))
+	}
+	return nil
 }
 
 func execOne(ctx context.Context, tx *sql.Tx, query string, args ...any) error {
@@ -279,6 +294,10 @@ func (s *sqliteStore) RaiseFloor(ctx context.Context, name FloorName, expectedRe
 	defer s.mu.Unlock()
 	if s.closed {
 		return Floor{}, ErrClosed
+	}
+	ctx, err := uncancelable(ctx)
+	if err != nil {
+		return Floor{}, err
 	}
 	tx, err := s.conn.BeginTx(ctx, nil)
 	if err != nil {
@@ -362,11 +381,16 @@ func openSQLite(ctx context.Context, path string) (*sqliteStore, error) {
 func dsn(path string) string {
 	uri := url.URL{Scheme: "file", Path: path}
 	query := uri.Query()
-	// The locking mode comes first: in exclusive mode SQLite keeps the WAL
-	// index in the process's memory and the lock until the connection
-	// closes.
+	// A rollback journal, not a write-ahead log: each commit writes the
+	// database file itself and syncs it, so es-state.sqlite3 alone holds
+	// every floor stored (a WAL holds them in the -wal file until a
+	// checkpoint). In exclusive locking mode the connection keeps the lock
+	// from its first transaction until it closes, and SQLite keeps the
+	// -journal file between transactions and deletes it at Close. The
+	// driver runs these pragmas in its own order; with a rollback journal
+	// the order does not matter.
 	query.Add("_pragma", "locking_mode(EXCLUSIVE)")
-	query.Add("_pragma", "journal_mode(WAL)")
+	query.Add("_pragma", "journal_mode(DELETE)")
 	query.Add("_pragma", "synchronous(FULL)")
 	query.Add("_pragma", "trusted_schema(OFF)")
 	query.Add("_pragma", "busy_timeout(0)")
@@ -379,7 +403,7 @@ func dsn(path string) string {
 // immediate transaction; another process that holds the database makes it
 // fail at once with ErrHeld.
 func (s *sqliteStore) settle(ctx context.Context) error {
-	for name, want := range map[string]string{"locking_mode": "exclusive", "journal_mode": "wal", "synchronous": "2", "trusted_schema": "0"} {
+	for name, want := range map[string]string{"locking_mode": "exclusive", "journal_mode": "delete", "synchronous": "2", "trusted_schema": "0"} {
 		var got string
 		if err := s.conn.QueryRowContext(ctx, "PRAGMA "+name).Scan(&got); err != nil {
 			return mapError(err)
@@ -388,7 +412,7 @@ func (s *sqliteStore) settle(ctx context.Context) error {
 			return fmt.Errorf("%w: PRAGMA %s is %q, not %q", ErrUnavailable, name, got, want)
 		}
 	}
-	return s.transaction(ctx, func(*sql.Tx) error { return nil })
+	return s.transaction(ctx, func(context.Context, *sql.Tx) error { return nil })
 }
 
 // verify checks a whole database: its kind and format, SQLite's quick
@@ -400,6 +424,10 @@ func (s *sqliteStore) verify(ctx context.Context) error {
 	var id, version int64
 	if err := s.conn.QueryRowContext(ctx, "PRAGMA application_id").Scan(&id); err != nil {
 		return mapError(err)
+	}
+	if id == 0 {
+		// An es state init that did not finish leaves such a file.
+		return fmt.Errorf("%w: it holds no installation (application ID 0), as an interrupted es state init leaves it: remove the files in the state folder and run es state init again", ErrUnsupported)
 	}
 	if id != applicationID {
 		return fmt.Errorf("%w: it is not an installation database (application ID %d)", ErrUnsupported, id)
@@ -465,12 +493,16 @@ func (s *sqliteStore) verify(ctx context.Context) error {
 	return nil
 }
 
-func (s *sqliteStore) transaction(ctx context.Context, body func(*sql.Tx) error) error {
+func (s *sqliteStore) transaction(ctx context.Context, body func(context.Context, *sql.Tx) error) error {
+	ctx, err := uncancelable(ctx)
+	if err != nil {
+		return err
+	}
 	tx, err := s.conn.BeginTx(ctx, nil)
 	if err != nil {
 		return mapError(err)
 	}
-	if err := body(tx); err != nil {
+	if err := body(ctx, tx); err != nil {
 		_ = tx.Rollback()
 		if isOwnError(err) {
 			return err
@@ -481,6 +513,20 @@ func (s *sqliteStore) transaction(ctx context.Context, body func(*sql.Tx) error)
 		return fmt.Errorf("%w: %v", ErrCommitUnknown, err)
 	}
 	return nil
+}
+
+// uncancelable refuses a context that has already ended and returns one
+// that its end does not reach, for a transaction. database/sql rolls back a
+// transaction whose context ends from a goroutine of its own, and Rollback
+// does not wait for it: a read on the connection right after could still
+// see the rows of a write that is never stored. A transaction on this
+// context ends only by its own Commit or Rollback, before the call that
+// ran it returns.
+func uncancelable(ctx context.Context) (context.Context, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	return context.WithoutCancel(ctx), nil
 }
 
 type queryer interface {
@@ -565,7 +611,44 @@ func checkFolder(dir string) error {
 	if !info.IsDir() {
 		return fmt.Errorf("%w: %s is not a folder", ErrUnsafe, dir)
 	}
-	return checkOwnerAndMode(dir, info)
+	if err := checkOwnerAndMode(dir, info); err != nil {
+		return err
+	}
+	return checkParents(dir)
+}
+
+// checkParents accepts the folders above dir, up to the root folder, when
+// each is a folder, not a link, that belongs to root or to this process's
+// effective user, and that its group and others cannot write unless the
+// sticky bit is set, as on /tmp, so that they cannot rename what they do not
+// own. Whoever could write one of them could put an older copy of the
+// installation database in dir's place.
+func checkParents(dir string) error {
+	for parent := filepath.Dir(dir); ; parent = filepath.Dir(parent) {
+		info, err := os.Lstat(parent)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrUnavailable, err)
+		}
+		switch {
+		case info.Mode()&fs.ModeSymlink != 0:
+			return fmt.Errorf("%w: %s, above the state folder, is a link: name the state folder by a path with no link", ErrUnsafe, parent)
+		case !info.IsDir():
+			return fmt.Errorf("%w: %s, above the state folder, is not a folder", ErrUnsafe, parent)
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return fmt.Errorf("%w: cannot read the owner of %s", ErrUnsafe, parent)
+		}
+		if stat.Uid != 0 && int(stat.Uid) != os.Geteuid() {
+			return fmt.Errorf("%w: %s, above the state folder, belongs to user %d: every folder above it must belong to root or to ES's user %d", ErrUnsafe, parent, stat.Uid, os.Geteuid())
+		}
+		if info.Mode().Perm()&0o022 != 0 && info.Mode()&fs.ModeSticky == 0 {
+			return fmt.Errorf("%w: %s, above the state folder, has mode %04o: its group and others must not write it", ErrUnsafe, parent, info.Mode().Perm())
+		}
+		if parent == filepath.Dir(parent) {
+			return nil
+		}
+	}
 }
 
 // checkFile accepts a regular file with one link, owned by this process's

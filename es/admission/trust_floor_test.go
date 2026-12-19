@@ -4,10 +4,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
@@ -407,4 +410,132 @@ func TestARestoredESRefusesTheBackupsListsUnderTheRestoredFloor(t *testing.T) {
 	if sequence, lists := restored.held(); sequence != 10 || lists != canonicalTrust(t, f.trust) {
 		t.Fatalf("a restored ES under sequence 10 holds sequence %d", sequence)
 	}
+}
+
+// copyDatabaseFileAlone copies dir's es-state.sqlite3, and nothing beside
+// it, into a new state folder, as a backup or a move of that one file
+// would, and returns the new folder.
+func copyDatabaseFileAlone(t *testing.T, dir string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, controlstate.FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	to := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(to, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(to, controlstate.FileName), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return to
+}
+
+// storedFloor reads the trust floor in a copy of dir's database file alone,
+// which holds only what was committed.
+func storedFloor(t *testing.T, dir string) controlstate.Floor {
+	t.Helper()
+	ctx := context.Background()
+	store, err := controlstate.Open(ctx, copyDatabaseFileAlone(t, dir))
+	if err != nil {
+		t.Fatalf("open a copy of the database file alone: %v", err)
+	}
+	defer store.Close()
+	floor, err := store.Floor(ctx, controlstate.FloorTrustSequence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return floor
+}
+
+// RT160-1 of red-team 01 of ES #160, end to end. ES refuses an artifact
+// that EGS revoked under sequence 6, and stores floor 6. A new ES on a copy
+// of the database file alone, taken while the first ES still runs, holds
+// floor 6 too: it refuses EGS's older trust under sequence 5, and with it
+// the revoked artifact.
+func TestARevokedArtifactStaysRefusedOnACopyOfTheDatabaseFileAlone(t *testing.T) {
+	ctx := context.Background()
+	dir := newTestStateDir(t)
+	f := newAdmissionTrustFixture(t)
+	startFresh(f.service)
+	attachTrustFloor(t, f.service, dir)
+	f.egs.serveAt(f.trust, 5)
+	if err := f.service.Initialize(ctx); err != nil {
+		t.Fatalf("start under sequence 5: %v", err)
+	}
+	f.admitted()
+	f.egs.serveAt(f.revokingArtifact(), 6)
+	if err := f.prepare(); err == nil || err.Code != "artifact_revoked" {
+		t.Fatalf("under sequence 6 the revoked artifact: %+v", err)
+	}
+
+	alone := copyDatabaseFileAlone(t, dir)
+	startFresh(f.service)
+	f.service.trustFloor = nil
+	attachTrustFloor(t, f.service, alone)
+	if f.service.trustSequence != 6 {
+		t.Fatalf("an ES on the database file alone reads floor %d, want 6", f.service.trustSequence)
+	}
+	f.egs.serveAt(f.trust, 5)
+	if err := f.service.Initialize(ctx); err == nil || !strings.Contains(err.Error(), "older than sequence 6") {
+		t.Fatalf("an ES on the database file alone under EGS's older sequence 5: %v", err)
+	}
+	if err := f.prepare(); err == nil {
+		t.Fatal("an ES on the database file alone admitted the revoked artifact under EGS's older trust")
+	}
+}
+
+// RT160-2, through Service.Prepare. Each time EGS publishes a higher
+// sequence, one caller leaves at a random moment while ES stores it, beside
+// a caller that stays. ES never holds a floor it did not store: whenever
+// its floor is not marked stale, its sequence is the one committed in the
+// installation database.
+func TestACallerThatLeavesDuringTheFloorWriteNeverLeavesESAboveTheStoredFloor(t *testing.T) {
+	ctx := context.Background()
+	dir := newTestStateDir(t)
+	f := newAdmissionTrustFixture(t)
+	startFresh(f.service)
+	attachTrustFloor(t, f.service, dir)
+	request := f.artifact.prepareRequest()
+	f.egs.serveAt(f.trust, 5)
+	if err := f.service.Initialize(ctx); err != nil {
+		t.Fatalf("start under sequence 5: %v", err)
+	}
+	f.admitted()
+
+	rng := rand.New(rand.NewSource(1612))
+	left := map[string]int{}
+	for sequence := int64(6); sequence < 6+2*300; sequence += 2 {
+		f.egs.serveAt(f.revokingArtifact(), sequence)
+		leaving, leave := context.WithCancel(testCallerContext())
+		timer := time.AfterFunc(time.Duration(rng.Intn(2500))*time.Microsecond, leave)
+		var wg sync.WaitGroup
+		var first, second *Error
+		wg.Add(2)
+		go func() { defer wg.Done(); _, first = f.service.Prepare(leaving, request) }()
+		go func() { defer wg.Done(); _, second = f.service.Prepare(testCallerContext(), request) }()
+		wg.Wait()
+		timer.Stop()
+		leave()
+		if first != nil {
+			left[first.Code]++
+		}
+		f.service.mu.RLock()
+		held, stale := f.service.trustSequence, f.service.trustFloorStale
+		f.service.mu.RUnlock()
+		if stored := storedFloor(t, dir); !stale && held != stored.Value {
+			t.Fatalf("EGS sequence %d: ES holds floor %d, not marked stale, while the database holds %d (the caller that left got %+v, the other %+v)",
+				sequence, held, stored.Value, first, second)
+		}
+		// The next round starts from a stored sequence that admits.
+		f.egs.serveAt(f.trust, sequence+1)
+		for try := 0; ; try++ {
+			if err := f.prepare(); err == nil {
+				break
+			} else if try > 5 {
+				t.Fatalf("sequence %d is not admitted: %+v", sequence+1, err)
+			}
+		}
+	}
+	t.Logf("what the callers that left got: %v", left)
 }

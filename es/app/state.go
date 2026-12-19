@@ -15,14 +15,15 @@ import (
 )
 
 // ParseTrustFloor reads the value of `es state`'s -trust-floor: a whole
-// number from 0, which means none, to the highest sequence EGS can sign.
+// number from 0, which means none, to one below the highest sequence EGS
+// can sign, so that EGS can still publish above it.
 func ParseTrustFloor(text string) (int64, error) {
 	if text == "" {
 		return 0, errors.New("-trust-floor is required: give the highest EGS update_revision ever published for this host, from your record kept off it, or 0 on a new host")
 	}
 	value, err := strconv.ParseInt(text, 10, 64)
-	if err != nil || value < 0 || value > egscontract.MaxTrustModelSequence || strconv.FormatInt(value, 10) != text {
-		return 0, fmt.Errorf("-trust-floor %q is not a whole number from 0 to %d", text, int64(egscontract.MaxTrustModelSequence))
+	if err != nil || value < 0 || value >= egscontract.MaxTrustModelSequence || strconv.FormatInt(value, 10) != text {
+		return 0, fmt.Errorf("-trust-floor %q is not a whole number from 0 to %d, one below the highest sequence EGS can sign", text, int64(egscontract.MaxTrustModelSequence-1))
 	}
 	return value, nil
 }
@@ -34,6 +35,10 @@ func InitState(ctx context.Context, cfg config.Config, trustFloor int64) (string
 		return "", errors.New("state.dir is not set in the config: set it to a folder that ES's user owns with mode 0700 (.docs/system_overview/configuration.md, \"state\")")
 	}
 	installation, floor, err := controlstate.Init(ctx, cfg.State.Dir, trustFloor)
+	if errors.Is(err, controlstate.ErrExists) {
+		return "", fmt.Errorf("make the installation database in %s: %w: ES uses it as it is, and es state restore applies the restore rule to it; "+
+			"if an es state init was interrupted, remove the files in %s and run es state init again", cfg.State.Dir, err, cfg.State.Dir)
+	}
 	if err != nil {
 		return "", fmt.Errorf("make the installation database in %s: %w", cfg.State.Dir, err)
 	}

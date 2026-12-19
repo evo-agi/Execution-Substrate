@@ -1,19 +1,25 @@
 package controlstate
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
+	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	egscontract "execution-substrate/egs/contract"
 )
 
 // newFolder makes a folder ES's user owns with mode 0700, as state.dir
@@ -254,13 +260,14 @@ func TestAFailedInitLeavesNoDatabaseFile(t *testing.T) {
 
 // The connection Open gives runs with the settings the floor's rules rest
 // on, read here from outside the code that sets them: an exclusive lock, so
-// one ES at a time; WAL with synchronous FULL, so a floor stored before use
-// survives a power loss; and no trusted schema.
+// one ES at a time; a rollback journal (DELETE) with synchronous FULL, so a
+// floor stored before use is in the database file itself and survives a
+// power loss; and no trusted schema.
 func TestOpenRunsWithTheDurableExclusiveSettings(t *testing.T) {
 	dir := newFolder(t)
 	initAt(t, dir, 0)
 	store := openAt(t, dir).(*sqliteStore)
-	for name, want := range map[string]string{"locking_mode": "exclusive", "journal_mode": "wal", "synchronous": "2", "trusted_schema": "0"} {
+	for name, want := range map[string]string{"locking_mode": "exclusive", "journal_mode": "delete", "synchronous": "2", "trusted_schema": "0"} {
 		var got string
 		if err := store.conn.QueryRowContext(context.Background(), "PRAGMA "+name).Scan(&got); err != nil {
 			t.Fatal(err)
@@ -397,6 +404,14 @@ func TestOpenRefusesAnUnsafeDatabaseFile(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := os.Chmod(filepath.Join(dir, FileName+"-wal"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"beside a rollback journal others can read": func(t *testing.T, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, FileName+"-journal"), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(filepath.Join(dir, FileName+"-journal"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		},
@@ -784,5 +799,586 @@ func TestRestoreStartsANewEpochAndNeverLowersTheFloor(t *testing.T) {
 	}
 	if _, _, _, err := Restore(ctx, dir, -1); err == nil {
 		t.Fatal("a restore accepted a negative floor")
+	}
+}
+
+// Red-team 01 of ES #160 (RT160-1 to RT160-6): each test below is one of
+// that report's attacks, inverted.
+
+// copyFileAlone copies dir's es-state.sqlite3, and nothing beside it, into a
+// new state folder, as a backup or a move of that one file would, and
+// returns the new folder.
+func copyFileAlone(t *testing.T, dir string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	to := newFolder(t)
+	if err := os.WriteFile(filepath.Join(to, FileName), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return to
+}
+
+// fileAlone opens a copy of dir's database file alone with every check
+// Open makes, and returns its trust floor and installation.
+func fileAlone(t *testing.T, dir string) (Floor, Installation) {
+	t.Helper()
+	ctx := context.Background()
+	store, err := Open(ctx, copyFileAlone(t, dir))
+	if err != nil {
+		t.Fatalf("open a copy of the database file alone: %v", err)
+	}
+	defer store.Close()
+	installation, err := store.Installation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return floorOf(t, store), installation
+}
+
+func digestOf(value int64) [32]byte {
+	return [32]byte{byte(value), byte(value >> 8), 0xd1}
+}
+
+func requireAbsent(t *testing.T, dir string, suffixes ...string) {
+	t.Helper()
+	for _, suffix := range suffixes {
+		if _, err := os.Lstat(filepath.Join(dir, FileName+suffix)); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("the state folder holds %s%s: %v", FileName, suffix, err)
+		}
+	}
+}
+
+// RT160-1 and RT160-5. Every floor that Init, RaiseFloor and Restore report
+// stored is in es-state.sqlite3 itself: a copy of that file alone opens,
+// with every check, at the floor stored last, while the database is open
+// and after it is closed. While it is open the folder holds no write-ahead
+// log and no shared-memory file; the -journal file that SQLite keeps
+// between transactions in exclusive mode is gone after Close.
+func TestTheDatabaseFileAloneHoldsEveryStoredFloor(t *testing.T) {
+	ctx := context.Background()
+	dir := newFolder(t)
+	installation, floor := initAt(t, dir, 3)
+	if got, gotInstallation := fileAlone(t, dir); got != floor || gotInstallation != installation {
+		t.Fatalf("after init the file alone holds %+v %+v, want %+v %+v", got, gotInstallation, floor, installation)
+	}
+	store := openAt(t, dir)
+	for value := int64(4); value <= 40; value++ {
+		raised, err := store.RaiseFloor(ctx, FloorTrustSequence, floor.Revision, value, digestOf(value))
+		if err != nil {
+			t.Fatalf("raise to %d: %v", value, err)
+		}
+		if got, _ := fileAlone(t, dir); got != raised {
+			t.Fatalf("after the raise to %d the file alone holds %+v, want %+v", value, got, raised)
+		}
+		requireAbsent(t, dir, "-wal", "-shm")
+		floor = raised
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	requireAbsent(t, dir, "-wal", "-shm", "-journal")
+	_, after, restored, err := Restore(ctx, dir, 45)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Value != 45 || after.DigestKnown || restored.Epoch != installation.Epoch+1 {
+		t.Fatalf("restore: %+v %+v", after, restored)
+	}
+	if got, gotInstallation := fileAlone(t, dir); got != after || gotInstallation != restored {
+		t.Fatalf("after the restore the file alone holds %+v %+v, want %+v %+v", got, gotInstallation, after, restored)
+	}
+}
+
+const (
+	childModeEnv = "CONTROLSTATE_TEST_CHILD"
+	childDirEnv  = "CONTROLSTATE_TEST_CHILD_DIR"
+)
+
+// runChild is a child process of the crash tests, run by TestMain. "raise"
+// opens dir, writes "start", and raises the trust floor by one again and
+// again, writing "ok <value>" after each raise that RaiseFloor reported
+// stored. "init" writes "start" and makes the installation database in dir
+// with the trust floor at 7.
+func runChild(mode, dir string) int {
+	ctx := context.Background()
+	switch mode {
+	case "raise":
+		store, err := Open(ctx, dir)
+		if err != nil {
+			fmt.Printf("open: %v\n", err)
+			return 3
+		}
+		floor, err := store.Floor(ctx, FloorTrustSequence)
+		if err != nil {
+			fmt.Printf("floor: %v\n", err)
+			return 3
+		}
+		fmt.Println("start")
+		for {
+			floor, err = store.RaiseFloor(ctx, FloorTrustSequence, floor.Revision, floor.Value+1, digestOf(floor.Value+1))
+			if err != nil {
+				fmt.Printf("raise: %v\n", err)
+				return 4
+			}
+			fmt.Printf("ok %d\n", floor.Value)
+		}
+	case "init":
+		fmt.Println("start")
+		if _, _, err := Init(ctx, dir, 7); err != nil {
+			fmt.Printf("init: %v\n", err)
+			return 3
+		}
+		fmt.Println("done")
+		return 0
+	}
+	fmt.Printf("unknown child mode %q\n", mode)
+	return 2
+}
+
+// child is a running child process and the lines it writes.
+type child struct {
+	cmd   *exec.Cmd
+	lines chan string
+}
+
+func startChild(t *testing.T, mode, dir string) *child {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(self)
+	cmd.Env = append(os.Environ(), childModeEnv+"="+mode, childDirEnv+"="+dir)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	c := &child{cmd: cmd, lines: make(chan string, 1<<16)}
+	go func() {
+		scanner := bufio.NewScanner(out)
+		for scanner.Scan() {
+			c.lines <- scanner.Text()
+		}
+		close(c.lines)
+	}()
+	select {
+	case line := <-c.lines:
+		if line != "start" {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			t.Fatalf("the child did not start: %q", line)
+		}
+	case <-time.After(30 * time.Second):
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatal("the child did not start within 30s")
+	}
+	return c
+}
+
+// kill kills the child with SIGKILL, as a crash or the OOM killer does, and
+// returns the lines it wrote and the last value it reported stored, or -1.
+func (c *child) kill(t *testing.T) (last int64, lines []string) {
+	t.Helper()
+	_ = c.cmd.Process.Signal(syscall.SIGKILL)
+	_ = c.cmd.Wait()
+	last = -1
+	for line := range c.lines {
+		lines = append(lines, line)
+		if value, ok := strings.CutPrefix(line, "ok "); ok {
+			parsed, err := strconv.ParseInt(value, 10, 64)
+			if err != nil {
+				t.Fatalf("child line %q", line)
+			}
+			last = parsed
+		}
+	}
+	return last, lines
+}
+
+// RT160-1 after a crash. ES is killed at a random moment while it raises
+// the floor. The database file alone, and then the whole folder, opens with
+// every check at the last floor reported stored, or at the one being
+// written when the process died, never lower.
+func TestAfterACrashTheDatabaseFileAloneHoldsTheLastStoredFloor(t *testing.T) {
+	ctx := context.Background()
+	rng := rand.New(rand.NewSource(1601))
+	for round := 0; round < 12; round++ {
+		dir := newFolder(t)
+		initAt(t, dir, 3)
+		running := startChild(t, "raise", dir)
+		time.Sleep(time.Duration(rng.Intn(40_000)) * time.Microsecond)
+		last, lines := running.kill(t)
+		if last < 0 {
+			last = 3
+		}
+		alone, _ := fileAlone(t, dir)
+		store, err := Open(ctx, dir)
+		if err != nil {
+			t.Fatalf("round %d: open the whole folder after the crash: %v (child: %v)", round, err, lines)
+		}
+		whole := floorOf(t, store)
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for name, got := range map[string]Floor{"the file alone": alone, "the whole folder": whole} {
+			if got.Value < last || got.Value > last+1 {
+				t.Fatalf("round %d: %s holds floor %d after the child reported %d stored", round, name, got.Value, last)
+			}
+		}
+	}
+}
+
+// RT160-6. es state init killed at a random moment leaves nothing, a
+// complete database, or a file that holds no installation. Open of that
+// file says how to go on.
+func TestAnInterruptedInitLeavesADatabaseOrARefusalThatNamesTheNextAction(t *testing.T) {
+	ctx := context.Background()
+	rng := rand.New(rand.NewSource(1606))
+	seen := map[string]int{}
+	for round := 0; round < 30; round++ {
+		dir := newFolder(t)
+		running := startChild(t, "init", dir)
+		time.Sleep(time.Duration(rng.Intn(6_000)) * time.Microsecond)
+		_, lines := running.kill(t)
+		store, err := Open(ctx, dir)
+		switch {
+		case err == nil:
+			if floor := floorOf(t, store); floor.Value != 7 {
+				t.Fatalf("round %d: a database an interrupted init left holds floor %d", round, floor.Value)
+			}
+			_ = store.Close()
+			seen["complete"]++
+		case errors.Is(err, ErrNotFound):
+			seen["nothing"]++
+		case errors.Is(err, ErrUnsupported) && strings.Contains(err.Error(), interruptedInitAdvice):
+			seen["no installation"]++
+		default:
+			t.Fatalf("round %d: open after an interrupted init: %v (child: %v)", round, err, lines)
+		}
+	}
+	t.Logf("what an interrupted init left: %v", seen)
+}
+
+const interruptedInitAdvice = "as an interrupted es state init leaves it: remove the files in the state folder and run es state init again"
+
+// RT160-6. Open and Restore of a file with no installation in it, what an
+// interrupted es state init leaves, say what to do next; a database of
+// another kind is refused as such.
+func TestOpenOfAFileWithNoInstallationNamesTheNextAction(t *testing.T) {
+	ctx := context.Background()
+	for _, test := range []struct {
+		name, statement string
+		advice          bool
+	}{
+		{"an empty file", "", true},
+		{"a database with no application ID", "CREATE TABLE half (a)", true},
+		{"a database of another kind", "PRAGMA application_id = 42", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := newFolder(t)
+			if err := os.WriteFile(filepath.Join(dir, FileName), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if test.statement != "" {
+				if err := rawExec(t, dir, test.statement); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, openErr := Open(ctx, dir)
+			_, _, _, restoreErr := Restore(ctx, dir, 5)
+			for name, err := range map[string]error{"open": openErr, "restore": restoreErr} {
+				if !errors.Is(err, ErrUnsupported) || strings.Contains(err.Error(), interruptedInitAdvice) != test.advice {
+					t.Fatalf("%s: %v (advice wanted: %t)", name, err, test.advice)
+				}
+			}
+		})
+	}
+}
+
+// RT160-2. A raise whose context ends at a random moment never leaves the
+// store answering with a floor that is not stored: after each raise, the
+// floor Floor reads on the open store is the floor in a copy of the
+// database file alone, which holds only committed writes. A context that
+// has already ended is refused before anything is written.
+func TestARaiseWhoseContextEndsNeverLeavesAFloorThatIsNotStored(t *testing.T) {
+	background := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	store := openAt(t, dir)
+	floor := floorOf(t, store)
+
+	ended, cancel := context.WithCancel(background)
+	cancel()
+	if _, err := store.RaiseFloor(ended, FloorTrustSequence, floor.Revision, floor.Value+1, digestOf(1)); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("a raise with an ended context: %v", err)
+	}
+	if got := floorOf(t, store); got != floor {
+		t.Fatalf("a raise with an ended context changed the floor: %+v", got)
+	}
+
+	// Time a raise here, so that the cancels below land inside one.
+	started := time.Now()
+	for i := 0; i < 20; i++ {
+		raised, err := store.RaiseFloor(background, FloorTrustSequence, floor.Revision, floor.Value+1, digestOf(floor.Value+1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		floor = raised
+	}
+	window := int(2*time.Since(started)/20/time.Microsecond) + 1
+
+	rng := rand.New(rand.NewSource(1602))
+	counts := map[string]int{}
+	for round := 0; round < 1500; round++ {
+		ctx, cancel := context.WithCancel(background)
+		timer := time.AfterFunc(time.Duration(rng.Intn(window))*time.Microsecond, cancel)
+		next := floor.Value + 1
+		raised, raiseErr := store.RaiseFloor(ctx, FloorTrustSequence, floor.Revision, next, digestOf(next))
+		read, readErr := store.Floor(background, FloorTrustSequence)
+		timer.Stop()
+		cancel()
+		if readErr != nil {
+			t.Fatalf("round %d: the store is unusable after a raise that ended with %v: %v", round, raiseErr, readErr)
+		}
+		stored, _ := fileAlone(t, dir)
+		if read != stored {
+			t.Fatalf("round %d: after a raise that ended with %v, Floor reads %+v and the database holds %+v", round, raiseErr, read, stored)
+		}
+		if raiseErr == nil {
+			if raised != stored || stored.Value != next {
+				t.Fatalf("round %d: RaiseFloor reported %+v stored, the database holds %+v", round, raised, stored)
+			}
+			counts["stored"]++
+		} else {
+			counts["refused or ended"]++
+		}
+		floor = stored
+	}
+	t.Logf("raises in a %dµs window: %v", window, counts)
+	if _, err := Open(background, dir); !errors.Is(err, ErrHeld) {
+		t.Fatalf("a second open after the ended raises: %v", err)
+	}
+}
+
+// RT160-3. Open, Init and Restore refuse a state folder below a folder that
+// its group or others may write, or below a link: whoever can write a
+// folder above state.dir can rename an older copy of the state folder into
+// its place. The sticky bit, as on /tmp, keeps others from renaming what
+// they do not own, so a folder with it passes.
+func TestOpenInitAndRestoreRefuseAParentOthersCanWriteOrALink(t *testing.T) {
+	ctx := context.Background()
+	for _, test := range []struct {
+		name string
+		mode fs.FileMode
+	}{
+		{"its group can write", 0o775},
+		{"others can write", 0o757},
+		{"anyone can write", 0o777},
+	} {
+		for _, depth := range []string{"the parent", "a folder two levels up"} {
+			t.Run(depth+" "+test.name, func(t *testing.T) {
+				open := filepath.Join(t.TempDir(), "open")
+				parent := open
+				if depth != "the parent" {
+					parent = filepath.Join(open, "middle")
+				}
+				if err := os.MkdirAll(parent, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				dir := filepath.Join(parent, "state")
+				fresh := filepath.Join(parent, "fresh")
+				for _, folder := range []string{dir, fresh} {
+					if err := os.Mkdir(folder, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				initAt(t, dir, 5)
+				if err := os.Chmod(open, test.mode); err != nil {
+					t.Fatal(err)
+				}
+				want := fmt.Sprintf("%s, above the state folder, has mode %04o", open, test.mode)
+				_, openErr := Open(ctx, dir)
+				_, _, initErr := Init(ctx, fresh, 0)
+				_, _, _, restoreErr := Restore(ctx, dir, 6)
+				for name, err := range map[string]error{"open": openErr, "init": initErr, "restore": restoreErr} {
+					if !errors.Is(err, ErrUnsafe) || !strings.Contains(err.Error(), want) {
+						t.Fatalf("%s: %v, want ErrUnsafe naming %q", name, err, want)
+					}
+				}
+				requireAbsent(t, fresh, "")
+				if err := os.Chmod(open, test.mode|fs.ModeSticky); err != nil {
+					t.Fatal(err)
+				}
+				if floor := floorOf(t, openAt(t, dir)); floor.Value != 5 {
+					t.Fatalf("with the sticky bit: floor %d", floor.Value)
+				}
+			})
+		}
+	}
+	t.Run("a link above the state folder", func(t *testing.T) {
+		real := filepath.Join(t.TempDir(), "real")
+		dir := filepath.Join(real, "state")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		initAt(t, dir, 5)
+		link := filepath.Join(t.TempDir(), "link")
+		if err := os.Symlink(real, link); err != nil {
+			t.Fatal(err)
+		}
+		want := link + ", above the state folder, is a link: name the state folder by a path with no link"
+		_, openErr := Open(ctx, filepath.Join(link, "state"))
+		_, _, _, restoreErr := Restore(ctx, filepath.Join(link, "state"), 6)
+		for name, err := range map[string]error{"open": openErr, "restore": restoreErr} {
+			if !errors.Is(err, ErrUnsafe) || !strings.Contains(err.Error(), want) {
+				t.Fatalf("%s: %v, want ErrUnsafe naming %q", name, err, want)
+			}
+		}
+		openAt(t, dir)
+	})
+}
+
+// RT160-3, the swap itself: a folder above the state folder belongs to
+// another user, who renames an older copy of the state folder into its
+// place. Open, Init and Restore refuse while any folder above belongs to
+// someone other than root or ES's user. Giving a folder away needs root, so
+// the test runs as root, through sudo where it was started without root.
+func TestOpenInitAndRestoreRefuseAParentOfAnotherUser(t *testing.T) {
+	if !continueAsRoot(t) {
+		return
+	}
+	ctx := context.Background()
+	const nobody = 65534
+	base := t.TempDir()
+	parent := filepath.Join(base, "parent")
+	dir := filepath.Join(parent, "es-state")
+	older := filepath.Join(parent, "es-state.before-upgrade")
+	fresh := filepath.Join(parent, "fresh")
+	for _, folder := range []string{parent, dir, older, fresh} {
+		if err := os.Mkdir(folder, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	initAt(t, dir, 7)
+	data, err := os.ReadFile(filepath.Join(dir, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(older, FileName), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := openAt(t, dir)
+	if _, err := store.RaiseFloor(ctx, FloorTrustSequence, floorOf(t, store).Revision, 9, digestOf(9)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The other user's swap.
+	if err := os.Rename(dir, dir+".x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(older, dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, owned := range []string{parent, base} {
+		if err := os.Chown(owned, nobody, nobody); err != nil {
+			t.Fatal(err)
+		}
+		want := fmt.Sprintf("%s, above the state folder, belongs to user %d: every folder above it must belong to root or to ES's user", owned, nobody)
+		_, openErr := Open(ctx, dir)
+		_, _, initErr := Init(ctx, fresh, 0)
+		_, _, _, restoreErr := Restore(ctx, dir, 0)
+		for name, err := range map[string]error{"open": openErr, "init": initErr, "restore": restoreErr} {
+			if !errors.Is(err, ErrUnsafe) || !strings.Contains(err.Error(), want) {
+				t.Fatalf("%s with %s given away: %v, want ErrUnsafe naming %q", name, owned, err, want)
+			}
+		}
+		if err := os.Chown(owned, 0, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// What the refusal stops: with the folders above back to root, the
+	// swapped-in copy opens at its older floor.
+	if floor := floorOf(t, openAt(t, dir)); floor.Value != 7 {
+		t.Fatalf("the older copy holds floor %d, want 7", floor.Value)
+	}
+}
+
+// RT160-4. Init and Restore set a trust floor from 0 to one below the
+// highest sequence EGS can sign, and refuse a higher one before they write:
+// at the highest sequence no EGS answer could pass, and no tool lowers a
+// floor.
+func TestInitAndRestoreRefuseAFloorWithNoSequenceAboveIt(t *testing.T) {
+	ctx := context.Background()
+	if maxTrustFloor != egscontract.MaxTrustModelSequence-1 {
+		t.Fatalf("maxTrustFloor is %d", int64(maxTrustFloor))
+	}
+	want := fmt.Sprintf("the trust floor must be from 0 to %d, one below the highest sequence EGS can sign", int64(maxTrustFloor))
+	dir := newFolder(t)
+	for _, value := range []int64{-1, maxTrustFloor + 1, math.MaxInt64} {
+		if _, _, err := Init(ctx, dir, value); !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), want) {
+			t.Fatalf("init at %d: %v", value, err)
+		}
+		requireAbsent(t, dir, "", "-journal")
+	}
+	_, floor := initAt(t, dir, 5)
+	for _, value := range []int64{-1, maxTrustFloor + 1} {
+		if _, _, _, err := Restore(ctx, dir, value); !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), want) {
+			t.Fatalf("restore at %d: %v", value, err)
+		}
+	}
+	if got := floorOf(t, openAt(t, dir)); got != floor {
+		t.Fatalf("a refused restore changed the floor: %+v", got)
+	}
+	highest := newFolder(t)
+	if _, got := initAt(t, highest, maxTrustFloor); got.Value != maxTrustFloor {
+		t.Fatalf("init at the highest floor: %+v", got)
+	}
+}
+
+// RT160-2, the transaction helper that Open, Init and Restore use: like
+// RaiseFloor, it never returns while a rollback of its transaction is
+// pending, so a read right after it sees only what is stored.
+func TestATransactionWhoseContextEndsNeverLeavesARowThatIsNotStored(t *testing.T) {
+	background := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	store := openAt(t, dir).(*sqliteStore)
+	raise := func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE es_floor SET value = value + 1, revision = revision + 1 WHERE name = ?`, string(FloorTrustSequence))
+		return err
+	}
+	started := time.Now()
+	for i := 0; i < 20; i++ {
+		if err := store.transaction(background, raise); err != nil {
+			t.Fatal(err)
+		}
+	}
+	window := int(2*time.Since(started)/20/time.Microsecond) + 1
+	rng := rand.New(rand.NewSource(1603))
+	for round := 0; round < 1500; round++ {
+		ctx, cancel := context.WithCancel(background)
+		timer := time.AfterFunc(time.Duration(rng.Intn(window))*time.Microsecond, cancel)
+		txErr := store.transaction(ctx, raise)
+		read, err := store.Floor(background, FloorTrustSequence)
+		timer.Stop()
+		cancel()
+		if err != nil {
+			t.Fatalf("round %d: the store is unusable after a transaction that ended with %v: %v", round, txErr, err)
+		}
+		if stored, _ := fileAlone(t, dir); read != stored {
+			t.Fatalf("round %d: after a transaction that ended with %v, Floor reads %+v and the database holds %+v", round, txErr, read, stored)
+		}
 	}
 }

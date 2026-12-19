@@ -171,6 +171,7 @@ func TestRetainedResultRenderedConfigConstructsConfiguredService(t *testing.T) {
 	proofDir := filepath.Join(workspace, "proof")
 	stage := filepath.Join(proofDir, "es-staging")
 	results := filepath.Join(proofDir, "es-results")
+	stateParent := filepath.Join(workspace, "es-state-parent")
 	fixture := newExecutionRootStartupTestConfig(t, stage, results)
 	keyParent := filepath.Join(workspace, "external auth ", "keys")
 	if err := os.MkdirAll(keyParent, 0o700); err != nil {
@@ -256,6 +257,8 @@ write_env_file "$SUPPORTED_LOCAL_PROOF_DIR/env.sh"`, "bash", script)
 			"SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_FILE="+keyPath,
 			"SUPPORTED_LOCAL_NOMAD_ACL_DIR="+nomadACLDir,
 			"SUPPORTED_LOCAL_NOMAD_CACERT="+nomadPKI.caFile,
+			"SUPPORTED_LOCAL_PROOF_ID=rendered-proof",
+			"SUPPORTED_LOCAL_ES_STATE_PARENT="+stateParent,
 			"TEST_NOMAD_PIN="+pin,
 		)
 		return command.CombinedOutput()
@@ -333,10 +336,14 @@ write_env_file "$SUPPORTED_LOCAL_PROOF_DIR/env.sh"`, "bash", script)
 	rendered.TLS = fixture.TLS
 	rendered.Dependencies = fixture.Dependencies
 	// Setup creates the installation database in the folder the renderer
-	// names (create_supported_local_es_state); the test creates it the same
-	// way, as the user that runs the test.
-	if want := filepath.Join(proofDir, "es-state"); rendered.State.Dir != want {
+	// names, <SUPPORTED_LOCAL_ES_STATE_PARENT>/<proof-id>/es-state outside
+	// the proof folder (create_supported_local_es_state); the test creates
+	// it the same way, as the user that runs the test.
+	if want := filepath.Join(stateParent, "rendered-proof", "es-state"); rendered.State.Dir != want {
 		t.Fatalf("renderer names state.dir %q, want %q", rendered.State.Dir, want)
+	}
+	if err := os.MkdirAll(filepath.Dir(rendered.State.Dir), 0o755); err != nil {
+		t.Fatal(err)
 	}
 	if err := os.Mkdir(rendered.State.Dir, 0o700); err != nil {
 		t.Fatal(err)

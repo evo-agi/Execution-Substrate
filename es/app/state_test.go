@@ -34,11 +34,12 @@ func newESStateFolder(t *testing.T) string {
 	return dir
 }
 
-// -trust-floor takes one canonical whole number from 0 to the highest
-// sequence EGS can sign, and nothing else.
+// -trust-floor takes one canonical whole number from 0 to one below the
+// highest sequence EGS can sign, and nothing else: a floor at the highest
+// sequence would leave EGS no sequence above it, and no tool lowers a floor.
 func TestParseTrustFloorTakesOnlyACanonicalSequence(t *testing.T) {
-	high := strconv.FormatInt(egscontract.MaxTrustModelSequence, 10)
-	for text, want := range map[string]int64{"0": 0, "1": 1, "17": 17, high: egscontract.MaxTrustModelSequence} {
+	high := strconv.FormatInt(egscontract.MaxTrustModelSequence-1, 10)
+	for text, want := range map[string]int64{"0": 0, "1": 1, "17": 17, high: egscontract.MaxTrustModelSequence - 1} {
 		if got, err := esapp.ParseTrustFloor(text); err != nil || got != want {
 			t.Fatalf("-trust-floor %q: %d %v, want %d", text, got, err, want)
 		}
@@ -46,9 +47,10 @@ func TestParseTrustFloorTakesOnlyACanonicalSequence(t *testing.T) {
 	if _, err := esapp.ParseTrustFloor(""); err == nil || !strings.Contains(err.Error(), "-trust-floor is required") {
 		t.Fatalf("no -trust-floor: %v", err)
 	}
+	highest := strconv.FormatInt(egscontract.MaxTrustModelSequence, 10)
 	over := strconv.FormatInt(egscontract.MaxTrustModelSequence+1, 10)
-	for _, text := range []string{"-1", "+1", "01", "00", " 1", "1 ", "1.0", "1e3", "0x10", "abc", over, "9223372036854775808"} {
-		if _, err := esapp.ParseTrustFloor(text); err == nil || !strings.Contains(err.Error(), "is not a whole number from 0 to "+high) {
+	for _, text := range []string{"-1", "+1", "01", "00", " 1", "1 ", "1.0", "1e3", "0x10", "abc", highest, over, "9223372036854775808"} {
+		if _, err := esapp.ParseTrustFloor(text); err == nil || !strings.Contains(err.Error(), "is not a whole number from 0 to "+high+", one below the highest sequence EGS can sign") {
 			t.Fatalf("-trust-floor %q: %v", text, err)
 		}
 	}
@@ -188,5 +190,19 @@ func TestRunStateInitsAndRestoresTheConfigsInstallationDatabase(t *testing.T) {
 	}
 	if got := floor(); got.Value != 7 || got.DigestKnown || got.Epoch != 2 {
 		t.Fatalf("after restore the floor is %d (lists known %t) in epoch %d", got.Value, got.DigestKnown, got.Epoch)
+	}
+}
+
+// RT160-6 of red-team 01 of ES #160. es state init in a folder that already
+// holds the database refuses, and says what to do next: ES uses the
+// database as it is, and an interrupted init is cleared by removing the
+// files and running init again.
+func TestStateInitOnAnExistingDatabaseNamesTheNextAction(t *testing.T) {
+	dir := newESStateFolder(t)
+	cfg := esconfig.Config{State: esconfig.StateConfig{Dir: dir}, AdmissionPolicy: nil}
+	_, err := esapp.InitState(context.Background(), cfg, 5)
+	if !errors.Is(err, controlstate.ErrExists) || !strings.Contains(err.Error(),
+		"ES uses it as it is, and es state restore applies the restore rule to it; if an es state init was interrupted, remove the files in "+dir+" and run es state init again") {
+		t.Fatalf("es state init over an existing database: %v", err)
 	}
 }
