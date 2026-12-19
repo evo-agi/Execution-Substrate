@@ -2797,6 +2797,24 @@ type nomadHarnessOptions struct {
 	// leaderOnly skips the wait for a schedulable Docker client node, for
 	// tests that only register, plan or read jobs.
 	leaderOnly bool
+	// config, when set, builds the whole configuration Nomad starts with,
+	// in place of the harness's own, from the values a host and the harness
+	// must differ in: such as the supported setup's own configuration with
+	// only those values replaced.
+	config func(nomadHarnessConfigValues) (string, error)
+}
+
+// nomadHarnessConfigValues are the parts of a Nomad configuration that the
+// harness chooses for each agent it starts: its data directory (which holds
+// the gossip keyring), its ports, its TLS files and the optional client CPU
+// line.
+type nomadHarnessConfigValues struct {
+	dataDir                     string
+	httpPort, rpcPort, serfPort int
+	tlsDir                      string
+	// clientCPUOverride is "" or a newline and a cpu_total_compute line,
+	// from NOMAD_CLIENT_CPU_TOTAL_COMPUTE.
+	clientCPUOverride string
 }
 
 func startNomadHarness(t *testing.T, rootDir string) *nomadHarness {
@@ -2858,8 +2876,9 @@ func startNomadHarnessForCapabilityProbeWithOptions(rootDir string, opts nomadHa
 	if err := registerTestNomadCA(tlsMaterial.caFile); err != nil {
 		return nil, fmt.Sprintf("register nomad test CA: %v", err)
 	}
-	// Every real Nomad these tests start enables only the Docker driver and
-	// carries the supported Docker plugin limits, so ES jobs run under them.
+	// Every real Nomad these tests start enables only the Docker driver,
+	// carries the supported Docker plugin limits and keeps finished jobs for
+	// the supported threshold, so ES jobs run under them.
 	clientDockerConfig := supportedNomadClientOptions
 	dockerPluginConfig := supportedNomadDockerPluginBlock
 	if opts.dockerTaskNameLabel {
@@ -2874,6 +2893,7 @@ bind_addr = "127.0.0.1"
 %sserver {
   enabled = true
   bootstrap_expect = 1
+%s
 }
 client {
   enabled = true
@@ -2891,7 +2911,20 @@ advertise {
   rpc  = "127.0.0.1:%d"
   serf = "127.0.0.1:%d"
 }
-%s`, dataDir, aclConfig, clientCPUOverride, supportedNomadClientNetworkInterface, clientDockerConfig, dockerPluginConfig, httpPort, rpcPort, serfPort, httpPort, rpcPort, serfPort, supportedNomadTLSBlock(tlsMaterial.dir))
+%s`, dataDir, aclConfig, supportedNomadServerJobGCThreshold, clientCPUOverride, supportedNomadClientNetworkInterface, clientDockerConfig, dockerPluginConfig, httpPort, rpcPort, serfPort, httpPort, rpcPort, serfPort, supportedNomadTLSBlock(tlsMaterial.dir))
+	if opts.config != nil {
+		config, err = opts.config(nomadHarnessConfigValues{
+			dataDir:           dataDir,
+			httpPort:          httpPort,
+			rpcPort:           rpcPort,
+			serfPort:          serfPort,
+			tlsDir:            tlsMaterial.dir,
+			clientCPUOverride: clientCPUOverride,
+		})
+		if err != nil {
+			return nil, fmt.Sprintf("build nomad config: %v", err)
+		}
+	}
 	if err := os.WriteFile(configPath, []byte(config), 0o600); err != nil {
 		return nil, fmt.Sprintf("write nomad config: %v", err)
 	}

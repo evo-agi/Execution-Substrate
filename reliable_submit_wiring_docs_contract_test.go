@@ -301,7 +301,7 @@ var reliableSubmitWiringAlignment = []struct {
 			"section 18 adds `installation`, the installation identifier the producer declaration publishes (not implemented yet).",
 			"Section 18 also moves the request schema identifier, the nested contract and the invocation's `schema_version` into `schema` objects, in the change that wires the keyed path into the public route (not implemented yet).",
 			"The later declaration should use a `schema` object that names the reliable-submit contract (section 18), `enabled`, `disabled_reason` when disabled, request and response schema identifiers in that object's form, required discriminator,",
-			"- how the claim and tombstone caps are set, and the default retention window;",
+			"- how the claim and tombstone caps are set, and the default retention window, whose floor is not open:",
 			"- the fields of the 202 answer's receipt;",
 			"- the name of the keyed request's invocation format (section 18);",
 			"- whether the keyed 202 answer carries the run's authority handoff;",

@@ -753,6 +753,11 @@ server {
   bootstrap_expect = 1
   # Gossip is encrypted with the key in ${NOMAD_GOSSIP_KEYRING}, which this
   # script writes (root, 0600) and Nomad reads when it starts.
+  # Nomad keeps a finished job for 24 hours (its default is 4): status and
+  # cancel answer from the job, and the reliable-submit retention window must
+  # be longer. The job holds the caller's env and argv, so neither may carry
+  # a secret (.docs/execution_lifecycle/contracts.md section 5).
+  job_gc_threshold = "24h"
 }
 
 client {
