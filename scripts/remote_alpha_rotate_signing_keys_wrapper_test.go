@@ -469,7 +469,7 @@ func TestSigningKeyRotationWrapperRefusesACloneOthersCanChange(t *testing.T) {
 // owns: code of any other account, an ordinary user's clone included, is
 // refused before it runs. Giving files to other accounts needs root, so
 // the test skips itself without root; go.yml runs it as root in the step
-// "Listed tests pass as root", the only step of the job that uses sudo.
+// "Listed tests pass as root".
 func TestSigningKeyRotationWrapperRefusesCodeOfAnotherOwnerAsRoot(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root to give files to other accounts")

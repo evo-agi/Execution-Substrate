@@ -20,21 +20,24 @@ import (
 )
 
 // The revocation runbook (.runbooks/system/Governed Execution ES Revoke An
-// Artifact Or Signer.md) carries three Python programs: step 1 lists the
-// entries, step 2 changes one list, and the check reports problems in the
-// lists. The tests below cut them out of the runbook byte for byte, run them
+// Artifact Or Signer.md) carries four Python programs: step 1 lists the
+// entries, step 2 changes one list, step 8 removes a publisher from AGS's
+// allowlist, and the check reports problems in the lists. The tests below cut
+// the three that read egs.json out of the runbook byte for byte, run them
 // the way the runbook does (python3 -I, the program on standard input, the
 // same arguments), and load every result with EGS's own start path
 // (config.Load, then app.New), so a change to the runbook's code that breaks
-// a promise the runbook makes fails here.
+// a promise the runbook makes fails here. Step 8's program reads ags.json, so
+// ags/config/revocation_runbook_step8_test.go runs it with AGS's start path.
 
 const revocationRunbookPath = "../../.runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md"
 
 // The command line of each program, as the runbook gives it. The tests pass
 // the arguments in this order.
-var revocationRunbookCommands = [3]string{
+var revocationRunbookCommands = [4]string{
 	`sudo python3 -I - /etc/execution-substrate/egs.json /etc/execution-substrate/ags.json <<'PY'`,
 	`sudo python3 -I - /etc/execution-substrate/egs.json "$ACTION" "$KIND" "$VALUE" <<'PY'`,
+	`python3 -I - /etc/execution-substrate/ags.json "$CALLER" <<'PY'`,
 	`sudo python3 -I - /etc/execution-substrate/egs.json <<'PY'`,
 }
 
@@ -56,8 +59,8 @@ func loadRevocationRunbookPrograms(t *testing.T) revocationRunbookPrograms {
 		t.Fatalf("read runbook: %v", err)
 	}
 	blocks := regexp.MustCompile("(?ms)^```bash\n(?:[^\n]*\n)*?([^\n]*<<'PY')\n(.*?)\nPY\n```$").FindAllStringSubmatch(string(raw), -1)
-	if len(blocks) != 3 {
-		t.Fatalf("runbook has %d Python blocks, want 3 (step 1, step 2, the check)", len(blocks))
+	if len(blocks) != 4 {
+		t.Fatalf("runbook has %d Python blocks, want 4 (step 1, step 2, step 8, the check)", len(blocks))
 	}
 	for i, block := range blocks {
 		if block[1] != revocationRunbookCommands[i] {
@@ -67,7 +70,7 @@ func loadRevocationRunbookPrograms(t *testing.T) revocationRunbookPrograms {
 	// A program in another style (another fence language, a ~~~ fence,
 	// another heredoc word, python3 -c) is not cut out above. Every command
 	// line of a fenced code block that names Python has to be one of the
-	// three above, so such a
+	// four above, so such a
 	// program fails here instead of going untested. The lines of a heredoc
 	// are the program, not command lines.
 	var pythonLines []string
@@ -91,9 +94,9 @@ func loadRevocationRunbookPrograms(t *testing.T) revocationRunbookPrograms {
 		}
 	}
 	if !reflect.DeepEqual(pythonLines, revocationRunbookCommands[:]) {
-		t.Fatalf("the runbook's code blocks name Python on these lines:\n%s\nwant exactly the three command lines\n%s\nUpdate this test with the runbook.", strings.Join(pythonLines, "\n"), strings.Join(revocationRunbookCommands[:], "\n"))
+		t.Fatalf("the runbook's code blocks name Python on these lines:\n%s\nwant exactly the four command lines\n%s\nUpdate this test with the runbook.", strings.Join(pythonLines, "\n"), strings.Join(revocationRunbookCommands[:], "\n"))
 	}
-	return revocationRunbookPrograms{step1: blocks[0][2] + "\n", step2: blocks[1][2] + "\n", check: blocks[2][2] + "\n"}
+	return revocationRunbookPrograms{step1: blocks[0][2] + "\n", step2: blocks[1][2] + "\n", check: blocks[3][2] + "\n"}
 }
 
 type revocationRunbookRig struct {
