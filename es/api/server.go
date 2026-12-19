@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -150,7 +151,8 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLifecycleGet(w http.ResponseWriter, r *http.Request) {
-	if !s.authorizeExecutionCaller(w, r) {
+	ctx, ok := s.authorizedLifecycleContext(w, r)
+	if !ok {
 		return
 	}
 
@@ -162,7 +164,7 @@ func (s *Server) handleLifecycleGet(w http.ResponseWriter, r *http.Request) {
 
 	switch action {
 	case "status":
-		result, err := s.service.Status(r.Context(), runID)
+		result, err := s.service.Status(ctx, runID)
 		if err != nil {
 			httpx.WriteJSON(w, err.Status, admission.ErrorResponse{
 				Success: false,
@@ -173,7 +175,7 @@ func (s *Server) handleLifecycleGet(w http.ResponseWriter, r *http.Request) {
 		}
 		httpx.WriteJSON(w, http.StatusOK, result)
 	case "logs":
-		result, err := s.service.Logs(r.Context(), runID)
+		result, err := s.service.Logs(ctx, runID)
 		if err != nil {
 			httpx.WriteJSON(w, err.Status, admission.ErrorResponse{
 				Success: false,
@@ -187,7 +189,7 @@ func (s *Server) handleLifecycleGet(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(result.Payload)
 	case "result":
-		bundle, err := s.service.Result(r.Context(), runID)
+		bundle, err := s.service.Result(ctx, runID)
 		if err != nil {
 			httpx.WriteJSON(w, err.Status, admission.ErrorResponse{
 				Success: false,
@@ -227,7 +229,8 @@ func writeOutcomeEvidenceHeaders(header http.Header, evidence admission.Executio
 }
 
 func (s *Server) handleLifecyclePost(w http.ResponseWriter, r *http.Request) {
-	if !s.authorizeExecutionCaller(w, r) {
+	ctx, ok := s.authorizedLifecycleContext(w, r)
+	if !ok {
 		return
 	}
 
@@ -237,7 +240,7 @@ func (s *Server) handleLifecyclePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := s.service.Cancel(r.Context(), runID)
+	result, err := s.service.Cancel(ctx, runID)
 	if err != nil {
 		httpx.WriteJSON(w, err.Status, admission.ErrorResponse{
 			Success: false,
@@ -261,7 +264,15 @@ func (s *Server) decodeAuthorizedExecutionRequest(w http.ResponseWriter, r *http
 	}
 
 	var request admission.PrepareRequest
-	if err := httpx.DecodeStrictJSONAndClose(r.Body, &request); err != nil {
+	if err := httpx.DecodeStrictJSONBody(w, r, admission.MaxRunRequestBytes, &request); err != nil {
+		if httpx.BodyTooLarge(err) {
+			httpx.WriteJSON(w, http.StatusRequestEntityTooLarge, admission.ErrorResponse{
+				Success: false,
+				Error:   fmt.Sprintf("the run request is longer than the %d bytes ES reads of one; pass large inputs in the artifact payload or a mount, not in argv, env or annotations", admission.MaxRunRequestBytes),
+				Code:    "request_too_large",
+			})
+			return nil, admission.PrepareRequest{}, false
+		}
 		httpx.WriteJSON(w, http.StatusBadRequest, admission.ErrorResponse{
 			Success: false,
 			Error:   "invalid request body",
@@ -270,6 +281,19 @@ func (s *Server) decodeAuthorizedExecutionRequest(w http.ResponseWriter, r *http
 		return nil, admission.PrepareRequest{}, false
 	}
 	return admission.WithAuthenticatedCaller(r.Context(), caller), request, true
+}
+
+// authorizedLifecycleContext authorizes the caller of a status, logs,
+// result or cancel request and returns the request context carrying that
+// caller, so ES admission answers only the run's submitter (contracts section
+// 4, run submitter). Like decodeAuthorizedExecutionRequest, it takes the
+// caller from the mTLS connection only.
+func (s *Server) authorizedLifecycleContext(w http.ResponseWriter, r *http.Request) (context.Context, bool) {
+	caller, ok := s.authorizedExecutionCaller(w, r)
+	if !ok {
+		return nil, false
+	}
+	return admission.WithAuthenticatedCaller(r.Context(), caller), true
 }
 
 func (s *Server) authorizeExecutionCaller(w http.ResponseWriter, r *http.Request) bool {

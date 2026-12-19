@@ -14,7 +14,10 @@ var errPrivateReplayInvalidDelivery = errors.New("private replay: invalid synthe
 // syntheticCallerFact is the caller a private reliable submit delivery is
 // bound to. canonicalURI keys the delivery's claim refs; grant is the
 // caller its workload grants match on, built from the same URI when the
-// fact is made (withDeliveryCaller).
+// fact is made (withDeliveryCaller). newOperationalDomain also makes one,
+// from the caller its domain is bound to, as the run submitter of the jobs
+// expiry projects (operationalDomain.callerFact); that fact keys no claim
+// and matches no grant.
 type syntheticCallerFact struct {
 	privateExecutionValue
 	canonicalURI string

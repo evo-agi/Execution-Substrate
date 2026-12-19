@@ -66,7 +66,7 @@ func (s *Service) stageExecutionInputs(locator executionLocator, payloadBytes []
 		path.Dir(s.cfg.Execution.SPIREWorkloadAPISocketPath),
 		s.cfg.Nomad.Datacenter,
 	)
-	run := newResolvedRunProjection(newResolvedExecutionPlan(resolvedPlanFacts{}), host, locator)
+	run := newResolvedRunProjection(newResolvedExecutionPlan(resolvedPlanFacts{}), host, grantCaller(testGrantCaller), locator)
 	runtimeSupportBytes, _, err := captureRuntimeSupport(s.cfg.Execution.RuntimeSupportBinary)
 	if err != nil {
 		return stagedExecutionInputs{}, err

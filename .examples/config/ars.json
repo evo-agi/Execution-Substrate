@@ -23,6 +23,7 @@
   },
   "storage": {
     "root_dir": "/abs/path/ars-data/blobs",
-    "index_file": "/abs/path/ars-data/index.json"
+    "index_file": "/abs/path/ars-data/index.json",
+    "runtime_dir": "/run/ars"
   }
 }

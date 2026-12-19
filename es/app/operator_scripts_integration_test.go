@@ -107,8 +107,9 @@ func TestBringupScriptUpCheckDownFullProfile(t *testing.T) {
 			AllowedSPIFFEPathPrefixes: []string{"service/execution", "operator/local"},
 		},
 		Storage: arsconfig.StorageConfig{
-			RootDir:   arsRootDir,
-			IndexFile: indexPath,
+			RootDir:    arsRootDir,
+			IndexFile:  indexPath,
+			RuntimeDir: t.TempDir(),
 		},
 	}
 

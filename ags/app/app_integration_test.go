@@ -1,6 +1,7 @@
 package app_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -14,6 +15,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"io"
+	"io/fs"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -25,6 +27,7 @@ import (
 
 	agsapp "execution-substrate/ags/app"
 	agsconfig "execution-substrate/ags/config"
+	"execution-substrate/ags/publish"
 	arsapp "execution-substrate/ars/app"
 	arsconfig "execution-substrate/ars/config"
 	arscontract "execution-substrate/ars/contract"
@@ -508,6 +511,9 @@ type publishedStack struct {
 
 	rootDir   string
 	indexPath string
+	// runtimeDir is ARS's runtime directory, kept over a restart of ARS
+	// as the host keeps it.
+	runtimeDir string
 
 	ars *arsapp.App
 	egs *egsapp.App
@@ -601,6 +607,7 @@ func startDependencyStackWithTrust(t *testing.T, allowedPrefixes []string, names
 		fixture:                 fixture,
 		rootDir:                 rootDir,
 		indexPath:               indexPath,
+		runtimeDir:              t.TempDir(),
 		intentDigest:            labeledDigest("aa"),
 		derivationSpecDigest:    labeledDigest("bb"),
 		outputID:                "runtime",
@@ -903,8 +910,9 @@ func buildARSConfig(stack *publishedStack) arsconfig.Config {
 			AllowedSPIFFEPathPrefixes: []string{"service/execution"},
 		},
 		Storage: arsconfig.StorageConfig{
-			RootDir:   stack.rootDir,
-			IndexFile: stack.indexPath,
+			RootDir:    stack.rootDir,
+			IndexFile:  stack.indexPath,
+			RuntimeDir: stack.runtimeDir,
 		},
 	}
 }
@@ -1504,3 +1512,82 @@ func mustSPIFFEURL(t *testing.T, raw string) *url.URL {
 	}
 	return parsed
 }
+
+// storedBlobCount counts the blob files under ARS's storage root.
+func storedBlobCount(t *testing.T, rootDir string) int {
+	t.Helper()
+	count := 0
+	err := filepath.WalkDir(rootDir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.Type().IsRegular() && strings.HasPrefix(entry.Name(), "sha256:") {
+			count++
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk ARS storage: %v", err)
+	}
+	return count
+}
+
+// Through real AGS and ARS servers: a payload of arscontract.MaxBlobBytes is
+// published and stored whole, one byte more is refused with 413
+// request_too_large and leaves ARS's storage as it was, and so is a publish
+// request longer than publish.MaxRequestBytes.
+func TestPublishStoresAPayloadUpToMaxBlobBytesAndRefusesALongerOne(t *testing.T) {
+	stack := startDependencyStack(t)
+	defer stack.shutdownAll(t)
+
+	payload := bytes.Repeat([]byte{'p'}, int(arscontract.MaxBlobBytes))
+	response := publishArtifactRequest(t, stack, operatorCallerPath, false, func(body map[string]any) {
+		body["artifact_payload_b64"] = base64.StdEncoding.EncodeToString(payload)
+	})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("a payload of exactly MaxBlobBytes: %d %s", response.StatusCode, mustReadBody(t, response.Body))
+	}
+	response.Body.Close()
+	blobPath, err := arsstore.ResolvePath(stack.rootDir, arsstore.DigestBytes(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(blobPath); err != nil || info.Size() != arscontract.MaxBlobBytes {
+		t.Fatalf("stored payload: %v, %v", info, err)
+	}
+	stored := storedBlobCount(t, stack.rootDir)
+
+	response = publishArtifactRequest(t, stack, operatorCallerPath, false, func(body map[string]any) {
+		body["artifact_payload_b64"] = base64.StdEncoding.EncodeToString(append(payload, 'p'))
+	})
+	assertPublishError(t, response, http.StatusRequestEntityTooLarge, "request_too_large")
+	response.Body.Close()
+
+	padded := append(mustMarshalJSON(t, buildPublishRequestBody(t, stack)), bytes.Repeat([]byte{' '}, int(publish.MaxRequestBytes))...)
+	response = doJSONRequest(t, stack.ags.Addr(), http.MethodPost, "/v1/artifacts:publish", stack.fixture.clientTLSConfigForServer(t, stack.fixture.agsServerName, operatorCallerPath, false), padded)
+	assertPublishError(t, response, http.StatusRequestEntityTooLarge, "request_too_large")
+	response.Body.Close()
+
+	if got := storedBlobCount(t, stack.rootDir); got != stored {
+		t.Fatalf("refused publishes changed ARS's storage from %d to %d blobs", stored, got)
+	}
+}
+
+// Through a real ES server: a run request longer than
+// admission.MaxRunRequestBytes is refused with 413 request_too_large.
+func TestPrepareRefusesARunRequestLongerThanMaxRunRequestBytes(t *testing.T) {
+	stack := startPublishedStack(t)
+	defer stack.shutdownAll(t)
+
+	padded := append(buildPrepareRequestBody(t, stack), bytes.Repeat([]byte{' '}, int(admission.MaxRunRequestBytes))...)
+	response := doJSONRequest(t, stack.es.Addr(), http.MethodPost, "/v1/executions:prepare", stack.fixture.clientTLSConfigForServer(t, stack.fixture.esServerName, operatorCallerPath, false), padded)
+	assertPublishError(t, response, http.StatusRequestEntityTooLarge, "request_too_large")
+	response.Body.Close()
+
+	assertPrepareSuccess(t, stack)
+}
+
+// esMaxRunRequestBytes is the longest run request body ES reads. The wire
+// limit test sends ES bodies of exactly it and one byte longer; it is named
+// here because only this file may import es/admission.
+const esMaxRunRequestBytes = admission.MaxRunRequestBytes

@@ -1339,6 +1339,57 @@ func TestPrepareAndSubmitHandAdmissionTheCallerOfTheConnection(t *testing.T) {
 	}
 }
 
+// The four lifecycle routes hand admission the caller that the request's
+// connection authenticated, which admission compares with the run's
+// submitter (contracts.md, section 4, run submitter): the connection's own
+// SPIFFE ID, never a caller named in a header or the request's TLS state.
+// A request the API refuses reaches no route.
+func TestLifecycleRoutesHandAdmissionTheCallerOfTheConnection(t *testing.T) {
+	const otherCaller = "spiffe://execution.internal/service/control-plane"
+	routes := []struct{ name, method, target string }{
+		{"status", http.MethodGet, "/v1/executions/run-0123456789abcdef/status"},
+		{"logs", http.MethodGet, "/v1/executions/run-0123456789abcdef/logs"},
+		{"result", http.MethodGet, "/v1/executions/run-0123456789abcdef/result"},
+		{"cancel", http.MethodPost, "/v1/executions/run-0123456789abcdef:cancel"},
+	}
+	for _, route := range routes {
+		for _, callerPath := range []string{"operator/local", "operator/local/x"} {
+			t.Run(route.name+" as "+callerPath, func(t *testing.T) {
+				var captured context.Context
+				service := fakeLifecycleService{
+					statusResult:         admission.ExecutionStatusResult{Success: true, RunID: "run-0123456789abcdef", Status: "submitted"},
+					resultBundle:         admission.ExecutionResultBundle{MediaType: "application/gzip", Payload: []byte("bundle")},
+					cancelResult:         admission.ExecutionCancelResult{Success: true, RunID: "run-0123456789abcdef", Status: "cancel_requested"},
+					lifecycleContextSink: &captured,
+				}
+				server := NewServer(service, "bootstrap", []string{"operator/local", "service/control-plane"}, func() bool { return true })
+				request := lifecycleRequestWithCaller(route.method, route.target, callerPath)
+				for _, header := range []string{"X-Caller", "X-Caller-Principal", "X-Forwarded-Client-Cert", "X-SPIFFE-ID"} {
+					request.Header.Set(header, otherCaller)
+				}
+				recorder := httptest.NewRecorder()
+				server.Handler().ServeHTTP(recorder, request)
+				if captured == nil {
+					t.Fatalf("%s: the service was not called: status %d, body %s", route.name, recorder.Code, recorder.Body.String())
+				}
+				want := "spiffe://execution.internal/" + callerPath
+				if got := admission.AuthenticatedCallerPrincipal(captured); got != want {
+					t.Fatalf("%s: admission got caller %q, want the connection's caller %q", route.name, got, want)
+				}
+			})
+		}
+		t.Run(route.name+" refused", func(t *testing.T) {
+			var captured context.Context
+			server := NewServer(fakeLifecycleService{lifecycleContextSink: &captured}, "bootstrap", []string{"operator/local"}, func() bool { return true })
+			recorder := httptest.NewRecorder()
+			server.Handler().ServeHTTP(recorder, lifecycleRequestWithCaller(route.method, route.target, "service/control-plane"))
+			if recorder.Code != http.StatusForbidden || captured != nil {
+				t.Fatalf("%s: a caller outside the allowlist got status %d and reached the service: %t", route.name, recorder.Code, captured != nil)
+			}
+		})
+	}
+}
+
 type fakeLifecycleService struct {
 	logsResult            admission.ExecutionLogsResult
 	resultBundle          admission.ExecutionResultBundle
@@ -1354,6 +1405,7 @@ type fakeLifecycleService struct {
 	submitRequestSink     *admission.PrepareRequest
 	prepareContextSink    *context.Context
 	submitContextSink     *context.Context
+	lifecycleContextSink  *context.Context
 	healthCalls           *int
 	producerContractCalls *int
 	prepareCalls          *int
@@ -1410,28 +1462,40 @@ func (f fakeLifecycleService) Submit(ctx context.Context, request admission.Prep
 	return f.submitResult, nil
 }
 
-func (f fakeLifecycleService) Status(context.Context, string) (admission.ExecutionStatusResult, *admission.Error) {
+func (f fakeLifecycleService) Status(ctx context.Context, _ string) (admission.ExecutionStatusResult, *admission.Error) {
+	if f.lifecycleContextSink != nil {
+		*f.lifecycleContextSink = ctx
+	}
 	if f.statusCalls != nil {
 		*f.statusCalls = *f.statusCalls + 1
 	}
 	return f.statusResult, nil
 }
 
-func (f fakeLifecycleService) Logs(context.Context, string) (admission.ExecutionLogsResult, *admission.Error) {
+func (f fakeLifecycleService) Logs(ctx context.Context, _ string) (admission.ExecutionLogsResult, *admission.Error) {
+	if f.lifecycleContextSink != nil {
+		*f.lifecycleContextSink = ctx
+	}
 	if f.logsCalls != nil {
 		*f.logsCalls = *f.logsCalls + 1
 	}
 	return f.logsResult, nil
 }
 
-func (f fakeLifecycleService) Result(context.Context, string) (admission.ExecutionResultBundle, *admission.Error) {
+func (f fakeLifecycleService) Result(ctx context.Context, _ string) (admission.ExecutionResultBundle, *admission.Error) {
+	if f.lifecycleContextSink != nil {
+		*f.lifecycleContextSink = ctx
+	}
 	if f.resultCalls != nil {
 		*f.resultCalls = *f.resultCalls + 1
 	}
 	return f.resultBundle, f.resultErr
 }
 
-func (f fakeLifecycleService) Cancel(context.Context, string) (admission.ExecutionCancelResult, *admission.Error) {
+func (f fakeLifecycleService) Cancel(ctx context.Context, _ string) (admission.ExecutionCancelResult, *admission.Error) {
+	if f.lifecycleContextSink != nil {
+		*f.lifecycleContextSink = ctx
+	}
 	if f.cancelCalls != nil {
 		*f.cancelCalls = *f.cancelCalls + 1
 	}

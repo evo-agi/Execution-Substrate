@@ -44,6 +44,11 @@ type AuthorizationConfig struct {
 type StorageConfig struct {
 	RootDir   string `json:"root_dir"`
 	IndexFile string `json:"index_file"`
+	// RuntimeDir is where ARS records a failed sync first, so that a restart
+	// before the host reboots keeps its writes stopped: a directory for ARS
+	// alone on a file system that only a reboot clears, such as one under
+	// /run on Linux.
+	RuntimeDir string `json:"runtime_dir"`
 }
 
 func Load(path string) (Config, error) {
@@ -115,6 +120,9 @@ func (c Config) Validate() error {
 	}
 	if strings.TrimSpace(c.Storage.IndexFile) == "" {
 		return fmt.Errorf("storage.index_file is required")
+	}
+	if strings.TrimSpace(c.Storage.RuntimeDir) == "" {
+		return fmt.Errorf("storage.runtime_dir is required")
 	}
 
 	return nil
