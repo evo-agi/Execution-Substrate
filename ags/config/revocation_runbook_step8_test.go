@@ -2,6 +2,9 @@ package config
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,6 +51,9 @@ func step8Program(t *testing.T) string {
 type step8Rig struct {
 	python, program, privateKey string
 	base                        map[string]any
+	// sandbox, when set, is the command line prefix that runs the program
+	// in step8Sandbox (TestRevocationRunbookStep8CanWriteOnlyItsFolder).
+	sandbox []string
 }
 
 func newStep8Rig(t *testing.T) *step8Rig {
@@ -66,6 +72,40 @@ func newStep8Rig(t *testing.T) *step8Rig {
 		t.Fatal(err)
 	}
 	return &step8Rig{python: python, program: step8Program(t), privateKey: cfg.Signer.PrivateKeyHex, base: base}
+}
+
+// printsTheKey reports whether output holds AGS's private key: its hex in
+// either case, its raw bytes, or its base64 in any of the four encodings,
+// each for the 32-byte seed and for the 64-byte key. It does not see a key
+// cut into pieces or encoded some other way.
+func (r *step8Rig) printsTheKey(output string) bool {
+	if strings.Contains(strings.ToLower(output), strings.ToLower(r.privateKey)) {
+		return true
+	}
+	key, err := hex.DecodeString(r.privateKey)
+	if err != nil {
+		panic(fmt.Sprintf("the test's private key is not hex: %v", err))
+	}
+	forms := [][]byte{key}
+	if len(key) == ed25519.SeedSize {
+		forms = append(forms, ed25519.NewKeyFromSeed(key))
+	} else {
+		forms = append(forms, key[:ed25519.SeedSize])
+	}
+	for _, form := range forms {
+		if strings.Contains(output, string(form)) {
+			return true
+		}
+		for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.RawURLEncoding} {
+			// The last characters of an encoding depend on what follows,
+			// so look for the part that does not.
+			text := encoding.EncodeToString(form)
+			if strings.Contains(output, text[:len(form)/3*4]) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // config is the test's valid ags.json with the given allowlist, as Go writes
@@ -123,7 +163,7 @@ func (r *step8Rig) run(t *testing.T, path, caller string) (string, string, int) 
 // one is given; prefix must end by running its arguments.
 func (r *step8Rig) runVia(t *testing.T, prefix []string, path, caller string) (string, string, int) {
 	t.Helper()
-	args := append(append([]string{}, prefix...), r.python, "-I", "-", path, caller)
+	args := append(append(append([]string{}, prefix...), r.sandbox...), r.python, "-I", "-", path, caller)
 	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Stdin = strings.NewReader(r.program)
 	var stdout, stderr bytes.Buffer
@@ -137,7 +177,7 @@ func (r *step8Rig) runVia(t *testing.T, prefix []string, path, caller string) (s
 		status = exit.ExitCode()
 	}
 	for _, out := range []string{stdout.String(), stderr.String()} {
-		if strings.Contains(strings.ToLower(out), strings.ToLower(r.privateKey)) {
+		if r.printsTheKey(out) {
 			t.Fatalf("step 8 printed AGS's private key:\n%s", out)
 		}
 	}
@@ -568,7 +608,7 @@ func TestRevocationRunbookStep8WritesDurably(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run step 8 in the harness: %v\n%s", err, output)
 	}
-	if strings.Contains(strings.ToLower(string(output)), strings.ToLower(rig.privateKey)) {
+	if rig.printsTheKey(string(output)) {
 		t.Fatalf("step 8 printed AGS's private key")
 	}
 	raw, err := os.ReadFile(logPath)
@@ -660,19 +700,30 @@ func TestRevocationRunbookStep8LeavesNothingInTheTemporaryFolder(t *testing.T) {
 }
 
 // step8WritesHarness runs step 8's program, read from standard input, with a
-// Python audit hook (sys.addaudithook) that records every file the program
-// opens to write or create, every rename, link, copy, new folder, fifo or
-// truncation, and every process or socket it starts. After the hook stops
-// recording, it writes the record as JSON to the file named first.
+// Python audit hook (sys.addaudithook) that records the files the program's
+// Python code opens to write or create, its renames, links, copies, new
+// folders and truncations, and the processes and sockets it starts. After
+// the program's last line it stops recording and writes the record as JSON
+// to the file named first.
+//
+// It is a second check, beside TestRevocationRunbookStep8CanWriteOnlyItsFolder,
+// where the kernel refuses the writes: it shows the order of step 8's own
+// writes, and it runs where that sandbox cannot. It does not see native
+// code (ctypes, a C extension), what a child process writes, an action that
+// raises no audit event or one not in WATCH (os.mknod, os.mkfifo, an
+// sqlite3 or xattr write, syslog), anything a thread or an atexit handler
+// does after the program's last line, or a program that changes the
+// harness's own state. So it cannot prove alone that step 8 writes no other
+// file.
 const step8WritesHarness = `
 import json, os, sys
 log_path, path, caller = sys.argv[1:4]
 program = sys.stdin.read()
 events, done = [], [False]
 WRITE = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
-WATCH = ("os.rename", "os.link", "os.symlink", "os.mkdir", "os.mkfifo", "os.mknod", "os.truncate",
+WATCH = ("os.rename", "os.link", "os.symlink", "os.mkdir", "os.truncate",
          "shutil.copyfile", "shutil.copymode", "shutil.copystat", "shutil.copytree", "shutil.move",
-         "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork", "os.forkpty", "subprocess.Popen",
+         "os.system", "os.exec", "os.posix_spawn", "os.fork", "os.forkpty", "subprocess.Popen",
          "socket.__new__")
 def hook(event, args):
     if done[0]:
@@ -722,7 +773,7 @@ func (r *step8Rig) recordWrites(t *testing.T, prefix, env []string, path, caller
 		}
 		status = exit.ExitCode()
 	}
-	if strings.Contains(strings.ToLower(string(output)), strings.ToLower(r.privateKey)) {
+	if r.printsTheKey(string(output)) {
 		t.Fatalf("step 8 printed AGS's private key")
 	}
 	raw, err := os.ReadFile(logPath)
@@ -763,10 +814,12 @@ func step8WritesProblems(events []step8Write, path string, failed bool) []string
 // TestRevocationRunbookStep8WritesNoOtherFile runs step 8's program under
 // step8WritesHarness, once with a write that succeeds and once with one that
 // fails, each with the test's environment and with an empty one, and
-// requires each record to hold only what step8WritesProblems allows. Where a
-// copy would go does not matter: the temporary folder, /var/tmp, the working
-// folder or the home folder alike. It also checks the check on records that
-// break each rule.
+// requires each record to hold only what step8WritesProblems allows: one
+// temporary file beside the config, then its rename onto the config. It
+// also checks the check on records that break each rule. What the harness
+// does not see is said there; TestRevocationRunbookStep8CanWriteOnlyItsFolder
+// is the check that the kernel refuses every write outside the config's
+// folder.
 func TestRevocationRunbookStep8WritesNoOtherFile(t *testing.T) {
 	rig := newStep8Rig(t)
 	entries := []any{"operator/local", "service/ci"}
@@ -852,6 +905,37 @@ func TestRevocationRunbookStep8WritesNoOtherFile(t *testing.T) {
 	} {
 		if problems := step8WritesProblems(slices.Clone(record), config, true); len(problems) == 0 {
 			t.Errorf("the check accepts a failed write's record with %s", name)
+		}
+	}
+}
+
+// TestRevocationRunbookStep8KeyCheckSeesEachForm checks printsTheKey on
+// output that holds the test's private key in each form it looks for, and
+// on output that does not.
+func TestRevocationRunbookStep8KeyCheckSeesEachForm(t *testing.T) {
+	rig := newStep8Rig(t)
+	key, err := hex.DecodeString(rig.privateKey)
+	if err != nil || len(key) != ed25519.SeedSize {
+		t.Fatalf("setup: the test's private key is %d bytes (%v), want a %d-byte seed", len(key), err, ed25519.SeedSize)
+	}
+	full := ed25519.NewKeyFromSeed(key)
+	for name, output := range map[string]string{
+		"hex":                          "x " + rig.privateKey + "\n",
+		"hex in capitals":              strings.ToUpper(rig.privateKey),
+		"raw bytes":                    "a" + string(key) + "b",
+		"base64 of the seed":           base64.StdEncoding.EncodeToString(key),
+		"unpadded base64 of the seed":  "key=" + base64.RawStdEncoding.EncodeToString(key) + ".",
+		"URL base64 of the key":        base64.URLEncoding.EncodeToString(full),
+		"hex of the 64-byte key":       hex.EncodeToString(full),
+		"raw bytes of the 64-byte key": string(full),
+	} {
+		if !rig.printsTheKey(output) {
+			t.Errorf("the key check misses the key as %s", name)
+		}
+	}
+	for _, output := range []string{"", "removed 'service/ci'\n", rig.privateKey[:40], base64.StdEncoding.EncodeToString(key)[:30]} {
+		if rig.printsTheKey(output) {
+			t.Errorf("the key check sees the key in %q", output)
 		}
 	}
 }

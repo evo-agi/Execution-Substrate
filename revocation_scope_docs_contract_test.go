@@ -1,6 +1,7 @@
 package executionsubstrate_test
 
 import (
+	"fmt"
 	"io/fs"
 	"path/filepath"
 	"slices"
@@ -155,11 +156,12 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 	if paragraphs != 1 {
 		t.Errorf("the runbook has %d paragraphs that begin %q, want 1", paragraphs, revocationStep8FailureStart)
 	}
-	// Every prose paragraph of step 8 is made of pinned sentences only, so no
-	// sentence can be added to step 8, such as one that puts an older ags.json
-	// back. The failure paragraph is also held to its order above.
-	for _, rest := range step8UnpinnedSentences(raw) {
-		t.Errorf("step 8 says %q, which is none of its pinned sentences (revocationScopeSentences)", rest)
+	// Every prose paragraph of step 8 is made of pinned sentences only, and
+	// its headings are exactly step8Headings, so no sentence or heading can be
+	// added to step 8, such as one that puts an older ags.json back. The
+	// failure paragraph is also held to its order above.
+	for _, problem := range step8TextProblems(raw) {
+		t.Error(problem)
 	}
 	failureAt := strings.Index(raw, revocationStep8FailureStart)
 	failureEnd := failureAt + strings.Index(raw[failureAt:], "\n")
@@ -168,8 +170,11 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 		"a sentence after a paragraph": raw[:failureEnd] + " If AGS still does not start, put back the newest backup of `ags.json`." + raw[failureEnd:],
 		"half of a pinned sentence":    raw[:failureEnd] + " Expect `active`." + raw[failureEnd:],
 		"a line of a paragraph":        raw[:failureEnd] + "\nIf AGS still does not start, restore `ags.json` from a backup." + raw[failureEnd:],
+		"a heading":                    raw[:failureEnd] + "\n\n#### If AGS still fails, put back the helper's backup of `ags.json`" + raw[failureEnd:],
+		"a heading in a paragraph":     raw[:failureEnd] + "\n# Put back the helper's backup of `ags.json`" + raw[failureEnd:],
+		"no heading":                   strings.Replace(raw, "### 8. Stop a publisher\n", "**8. Stop a publisher**\n", 1),
 	} {
-		if len(step8UnpinnedSentences(edited)) == 0 {
+		if len(step8TextProblems(edited)) == 0 {
 			t.Errorf("the check of step 8's paragraphs misses %s added to step 8", name)
 		}
 	}
@@ -269,11 +274,21 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 	}
 }
 
-// step8ProseParagraphs returns the paragraphs of the revocation runbook's
-// step 8 that are neither code blocks nor headings.
-func step8ProseParagraphs(raw string) []string {
-	section := raw[strings.Index(raw, "### 8. Stop a publisher"):strings.Index(raw, "## What do the failures mean?")]
-	var paragraphs, current []string
+// step8Headings are the only headings of the revocation runbook's step 8,
+// from its own heading to the next section's, "## What do the failures
+// mean?".
+var step8Headings = []string{"### 8. Stop a publisher"}
+
+// step8Text returns the paragraphs of the revocation runbook's step 8 that
+// are neither code blocks nor headings, and its headings, from the line that
+// begins "### 8. " to "## What do the failures mean?".
+func step8Text(raw string) (paragraphs, headings []string) {
+	start, end := strings.Index(raw, "\n### 8. "), strings.Index(raw, "\n## What do the failures mean?\n")
+	if start < 0 || end < start {
+		return nil, nil
+	}
+	section := raw[start+1 : end]
+	var current []string
 	inBlock := false
 	flush := func() {
 		if len(current) != 0 {
@@ -287,27 +302,35 @@ func step8ProseParagraphs(raw string) []string {
 			flush()
 			inBlock = !inBlock
 		case inBlock:
-		case strings.TrimSpace(line) == "" || strings.HasPrefix(line, "#"):
+		case strings.HasPrefix(strings.TrimSpace(line), "#"):
+			flush()
+			headings = append(headings, strings.TrimSpace(line))
+		case strings.TrimSpace(line) == "":
 			flush()
 		default:
 			current = append(current, line)
 		}
 	}
 	flush()
-	return paragraphs
+	return paragraphs, headings
 }
 
-// step8UnpinnedSentences returns, for each prose paragraph of the
-// revocation runbook's step 8 that is not made of pinned sentences only, what
-// is left once they are taken off.
-func step8UnpinnedSentences(raw string) []string {
-	var rests []string
-	for _, paragraph := range step8ProseParagraphs(raw) {
+// step8TextProblems says how the revocation runbook's step 8 differs from
+// pinned text: for each prose paragraph that is not made of pinned
+// sentences only, what is left once they are taken off, and any heading
+// list other than step8Headings.
+func step8TextProblems(raw string) []string {
+	paragraphs, headings := step8Text(raw)
+	var problems []string
+	if !slices.Equal(headings, step8Headings) {
+		problems = append(problems, fmt.Sprintf("step 8 has the headings %q, want exactly %q", headings, step8Headings))
+	}
+	for _, paragraph := range paragraphs {
 		if rest := unpinnedRest(compactText(paragraph), revocationScopeSentences); rest != "" {
-			rests = append(rests, rest)
+			problems = append(problems, fmt.Sprintf("step 8 says %q, which is none of its pinned sentences (revocationScopeSentences)", rest))
 		}
 	}
-	return rests
+	return problems
 }
 
 // unpinnedRest takes pinned sentences off the front of text, the longest
