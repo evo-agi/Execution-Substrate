@@ -409,6 +409,10 @@ func TestNomadJobGCThresholdCheckRefusesEachDrift(t *testing.T) {
 		exampleEnd  = "  tls_min_version        = \"tls13\"\n}\n"
 		outside     = nomadJobGCSetupPath + ": names a garbage-collection threshold outside its Nomad configuration"
 		boot        = "  bootstrap_expect = 1\n"
+		// The reader's own problems, for rows that the threshold count
+		// would also refuse.
+		oneThreshold = ": want exactly one garbage-collection threshold"
+		blockComment = ": the Nomad configuration holds a /* */ comment"
 	)
 	twice := func(path string) string {
 		return path + ": names a garbage-collection threshold 2 times in its Nomad configuration"
@@ -437,9 +441,9 @@ func TestNomadJobGCThresholdCheckRefusesEachDrift(t *testing.T) {
 		{name: "setup line dropped", edits: []edit{{nomadJobGCSetupPath, setting, ""}}},
 		{name: "example line dropped", edits: []edit{{nomadJobGCExamplePath, setting, ""}}},
 		{name: "setup line commented out", edits: []edit{{nomadJobGCSetupPath, setting, "  # job_gc_threshold = \"24h\"\n"}}},
-		{name: "setup set twice", edits: []edit{{nomadJobGCSetupPath, setting, setting + setting}}},
-		{name: "setup batch evaluation threshold", edits: []edit{{nomadJobGCSetupPath, setting, setting + `  batch_eval_gc_threshold = "72h"` + "\n"}}},
-		{name: "example evaluation threshold", edits: []edit{{nomadJobGCExamplePath, setting, setting + `  eval_gc_threshold = "72h"` + "\n"}}},
+		{name: "setup set twice", edits: []edit{{nomadJobGCSetupPath, setting, setting + setting}}, want: nomadJobGCSetupPath + oneThreshold},
+		{name: "setup batch evaluation threshold", edits: []edit{{nomadJobGCSetupPath, setting, setting + `  batch_eval_gc_threshold = "72h"` + "\n"}}, want: nomadJobGCSetupPath + oneThreshold},
+		{name: "example evaluation threshold", edits: []edit{{nomadJobGCExamplePath, setting, setting + `  eval_gc_threshold = "72h"` + "\n"}}, want: nomadJobGCExamplePath + oneThreshold},
 		{name: "setup line in the client block", edits: []edit{{nomadJobGCSetupPath, setting, ""}, {nomadJobGCSetupPath, client, client + setting}}},
 		{name: "example line in the client block", edits: []edit{{nomadJobGCExamplePath, setting, ""}, {nomadJobGCExamplePath, client, client + setting}}},
 		{name: "setup comment alone", edits: []edit{{nomadJobGCSetupPath, "finished job for 24 hours", "finished job for 48 hours"}}},
@@ -461,12 +465,12 @@ func TestNomadJobGCThresholdCheckRefusesEachDrift(t *testing.T) {
 		// Check 01 of PR #154: shapes Nomad honours that the old match
 		// missed, and clauses no pin held.
 		{name: "setup line in upper case", edits: []edit{{nomadJobGCSetupPath, setting, `  JOB_GC_THRESHOLD = "24h"` + "\n"}}},
-		{name: "setup batch evaluation threshold in mixed case", edits: []edit{{nomadJobGCSetupPath, setting, setting + `  Batch_Eval_GC_Threshold = "72h"` + "\n"}}},
-		{name: "example evaluation threshold in upper case", edits: []edit{{nomadJobGCExamplePath, setting, setting + `  EVAL_GC_THRESHOLD = "72h"` + "\n"}}},
-		{name: "setup evaluation threshold with a quoted name", edits: []edit{{nomadJobGCSetupPath, setting, setting + `  "eval_gc_threshold" = "1h"` + "\n"}}},
-		{name: "setup line in a block comment", edits: []edit{{nomadJobGCSetupPath, setting, "  /*\n" + setting + "  */\n"}}},
-		{name: "example line in a one-line block comment", edits: []edit{{nomadJobGCExamplePath, setting, `  /* job_gc_threshold = "24h" */` + "\n" + setting}}},
-		{name: "setup comment and setting twice", edits: []edit{{nomadJobGCSetupPath, "  # Nomad keeps a finished job for 24 hours", "  # Nomad keeps a finished job for 24 hours (its default is 4): status and\n  # cancel answer from the job, and the reliable-submit retention window must\n  # be longer. The job holds the caller's env and argv, so neither may carry\n  # a secret (.docs/execution_lifecycle/contracts.md section 5).\n  job_gc_threshold = \"24h\"\n  # Nomad keeps a finished job for 24 hours"}}},
+		{name: "setup batch evaluation threshold in mixed case", edits: []edit{{nomadJobGCSetupPath, setting, setting + `  Batch_Eval_GC_Threshold = "72h"` + "\n"}}, want: nomadJobGCSetupPath + oneThreshold},
+		{name: "example evaluation threshold in upper case", edits: []edit{{nomadJobGCExamplePath, setting, setting + `  EVAL_GC_THRESHOLD = "72h"` + "\n"}}, want: nomadJobGCExamplePath + oneThreshold},
+		{name: "setup evaluation threshold with a quoted name", edits: []edit{{nomadJobGCSetupPath, setting, setting + `  "eval_gc_threshold" = "1h"` + "\n"}}, want: nomadJobGCSetupPath + oneThreshold},
+		{name: "setup line in a block comment", edits: []edit{{nomadJobGCSetupPath, setting, "  /*\n" + setting + "  */\n"}}, want: nomadJobGCSetupPath + blockComment},
+		{name: "example line in a one-line block comment", edits: []edit{{nomadJobGCExamplePath, setting, `  /* job_gc_threshold = "24h" */` + "\n" + setting}}, want: nomadJobGCExamplePath + blockComment},
+		{name: "setup comment and setting twice", edits: []edit{{nomadJobGCSetupPath, "  # Nomad keeps a finished job for 24 hours", "  # Nomad keeps a finished job for 24 hours (its default is 4): status and\n  # cancel answer from the job, and the reliable-submit retention window must\n  # be longer. The job holds the caller's env and argv, so neither may carry\n  # a secret (.docs/execution_lifecycle/contracts.md section 5).\n  job_gc_threshold = \"24h\"\n  # Nomad keeps a finished job for 24 hours"}}, want: nomadJobGCSetupPath + oneThreshold},
 		{name: "setup comment and setting again outside its configuration", edits: []edit{{nomadJobGCSetupPath, "config=\"$(cat <<EOF\n", "  # Nomad keeps a finished job for 24 hours (its default is 4): status and\n  # cancel answer from the job, and the reliable-submit retention window must\n  # be longer. The job holds the caller's env and argv, so neither may carry\n  # a secret (.docs/execution_lifecycle/contracts.md section 5).\n  job_gc_threshold = \"24h\"\nconfig=\"$(cat <<EOF\n"}}, want: nomadJobGCSetupPath + ": want once the comment and setting"},
 		{name: "setup comment: the window may be shorter", edits: []edit{{nomadJobGCSetupPath, "retention window must\n  # be longer.", "retention window may\n  # be shorter."}}},
 		{name: "example comment: either may carry a secret", edits: []edit{{nomadJobGCExamplePath, "so neither may carry", "so either may carry"}}},
