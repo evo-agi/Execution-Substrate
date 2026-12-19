@@ -5,11 +5,18 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+
+	arscontract "execution-substrate/ars/contract"
 )
+
+// MaxRunRequestBytes is the most ES reads of a caller's run request (prepare
+// and submit): the bound it gives each JSON answer from the artifact registry
+// and EGS, 256 KiB.
+const MaxRunRequestBytes = maxDependencyJSONResponseBytes
 
 const (
 	maxDependencyJSONResponseBytes int64 = 256 << 10
-	maxPrimaryPayloadBytes         int64 = 32 << 20
+	maxPrimaryPayloadBytes         int64 = arscontract.MaxBlobBytes // one registry blob, the largest the registry stores
 	maxRuntimeSupportBytes         int64 = 32 << 20
 	maxWorkloadVaultCABytes        int64 = 256 << 10
 	maxSystemCABundleBytes         int64 = 256 << 10

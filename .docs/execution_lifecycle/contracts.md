@@ -565,6 +565,7 @@ object or scheduler handoff.
 
 **Current contract invariants**
 
+- ES accepts a `:prepare` or `:submit` request body of at most 262,144 bytes (256 KiB, `es/admission.MaxRunRequestBytes`), the bound it gives each JSON answer from ARS and EGS, and refuses a longer one with `413 request_too_large` before it decodes it, having read none of the body when the request declares a longer `Content-Length`, and otherwise at most one byte past the limit. Of a refused body that declares no length, Go's HTTP server may then read and discard up to 524,289 more bytes (2 × 256 KiB + 1); it reads no more than that, and closes the connection if the body is longer. Large inputs go in the artifact payload or a mount, not in `argv`, `env` or `annotations`.
 - `invocation.artifact_digest` must be a labeled SHA-256 digest.
 - `invocation.derivation_spec_digest` must be a labeled SHA-256 digest.
 - `invocation.output_id` is required.
@@ -729,6 +730,7 @@ Successful response is `200` JSON with these contract fields:
 | Outcome | HTTP | Current code / class |
 | --- | --- | --- |
 | Malformed request body, invalid request fields, or request/fact mismatch | `400` | `invalid_request` |
+| Request body longer than 256 KiB | `413` | `request_too_large` |
 | Missing authenticated caller | `401` | plain text |
 | Disallowed or bootstrap caller | `403` | plain text |
 | Aggregate artifact evidence is structurally invalid or fails signature verification | `403` | `artifact_evidence_invalid` |
@@ -1255,7 +1257,8 @@ requirements for current Submit:
 | --- | ---: | --- |
 | discovery, evidence, workload-zone runtime-config, and trust-model JSON | 256 KiB each | response bytes before strict JSON decode |
 | admission-policy payload | 256 KiB | response bytes before archive inspection |
-| primary Submit payload | 32 MiB | response bytes before resolved material ownership |
+| `:prepare` and `:submit` request body | 256 KiB | request bytes before strict JSON decode |
+| primary Submit payload | 32 MiB, the most ARS stores as one blob | response bytes before resolved material ownership |
 | governed mount transport | 8 MiB per mount; 32 MiB aggregate | response bytes, including unknown/chunked bodies |
 | complete decompressed mount stream | 16 MiB per mount; 64 MiB aggregate | bytes between gzip and tar, including metadata, headers, padding, bodies, end records, and trailing bytes |
 | extracted regular-file bodies | 8 MiB per mount; 32 MiB aggregate | declared and consumed regular body bytes before allocation |
@@ -1330,8 +1333,8 @@ private host context owns qualified host facts, and a separate custody-placement
 value owns both staging and results roots from the same snapshot. The results
 root is absent from the semantic plan, host context, job and private v1 binding.
 
-Per-submission byte limits: 256 KiB for each dependency JSON body and admission
-policy payload; 32 MiB for primary Submit payload; 8 MiB per governed mount and
+Per-submission byte limits: 256 KiB for the request body, each dependency JSON
+body and admission policy payload; 32 MiB for primary Submit payload; 8 MiB per governed mount and
 32 MiB aggregate compressed transport; 8 MiB per mount and 32 MiB aggregate
 extracted regular-file bodies; 16 MiB per mount and 64 MiB aggregate for the
 complete decompressed tar stream, including headers and trailing bytes; 32 MiB
@@ -1516,6 +1519,7 @@ Successful response is `202` JSON with these fields:
 | Outcome | HTTP | Current code / class |
 | --- | --- | --- |
 | Malformed or invalid request body | `400` | `invalid_request` |
+| Request body longer than 256 KiB | `413` | `request_too_large` |
 | Missing authenticated caller | `401` | plain text |
 | Disallowed or bootstrap caller | `403` | plain text |
 | Prepare-time validation or trust errors | same as `:prepare` | propagated |
@@ -1836,10 +1840,11 @@ Current shape:
   one-document compatible JSON boundary. Unknown provider fields remain
   accepted; non-success bodies are not read for diagnostics.
 - Job lookup remains explicitly unbounded but exactly one compatible JSON
-  document. This preserves currently valid submissions whose allowed caller
-  environment makes Nomad's echoed `Task.Env` exceed 256 KiB. A universal job-
-  summary cap requires a separate caller-environment count/value/aggregate
-  budget decision.
+  document. The caller environment comes from a `:prepare` or `:submit`
+  request body of at most 256 KiB, but Nomad's job summary echoes `Task.Env`
+  and the rest of the job, including ES's own job fields and environment
+  entries, and no rule bounds that echo. A universal job-summary cap requires
+  a separate decision on that bound.
 - The contract is built around current Nomad projection rather than a richer ES-owned execution model.
 - The public response no longer carries scheduler job/allocation identifiers or task-state detail.
 - The projection revision is the only current status lifecycle read-coordination fact; it does not imply an ES-owned lifecycle-state store.
@@ -2326,6 +2331,7 @@ Successful response is `200` JSON with these fields:
 | Successful result | `result` | `200` | `application/gzip` | retained opaque tar.gz result bundle |
 | Successful cancel | `cancel` | `200` | JSON | `ExecutionCancelResult` |
 | Invalid request body, request validation failure, or request/fact mismatch | `:prepare`, `:submit` | `400` | JSON | `invalid_request` |
+| Request body longer than 256 KiB | `:prepare`, `:submit` | `413` | JSON | `request_too_large` |
 | Unsupported, disabled, or invalid runtime profile selection | `:prepare`, `:submit` | `400` | JSON | `unsupported_runtime_profile` |
 | Unauthorized caller | all lifecycle/execution endpoints | `401` | plain text | authenticated caller identity required |
 | Forbidden caller | all lifecycle/execution endpoints | `403` | plain text | bootstrap or disallowed identity |

@@ -634,8 +634,11 @@ ES does not own:
    validated run ID. Registration, projected-allocation-list, and
    allocation-detail JSON use a 256 KiB one-document boundary with unknown
    fields allowed and non-success bodies suppressed. `fetchJob` remains
-   explicitly unbounded but one-document because caller-environment aggregates
-   remain unbounded; successful authenticated public Logs remain unbounded
+   explicitly unbounded but one-document because no rule bounds Nomad's echo
+   of the job, which carries ES's own job fields and environment entries
+   besides caller-environment aggregates (those are bounded by the 256 KiB
+   `:prepare` and `:submit` request body); successful authenticated public Logs
+   remain unbounded
    opaque bytes. This is not a universal provider-response or workload-output
    limit. `preparedAdmission` ordinary formatting is fixed-redacted and its
    ordinary JSON is `{}`; the protection does not claim reflection, `unsafe`,

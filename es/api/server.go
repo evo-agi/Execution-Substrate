@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -263,7 +264,15 @@ func (s *Server) decodeAuthorizedExecutionRequest(w http.ResponseWriter, r *http
 	}
 
 	var request admission.PrepareRequest
-	if err := httpx.DecodeStrictJSONAndClose(r.Body, &request); err != nil {
+	if err := httpx.DecodeStrictJSONBody(w, r, admission.MaxRunRequestBytes, &request); err != nil {
+		if httpx.BodyTooLarge(err) {
+			httpx.WriteJSON(w, http.StatusRequestEntityTooLarge, admission.ErrorResponse{
+				Success: false,
+				Error:   fmt.Sprintf("the run request is longer than the %d bytes ES reads of one; pass large inputs in the artifact payload or a mount, not in argv, env or annotations", admission.MaxRunRequestBytes),
+				Code:    "request_too_large",
+			})
+			return nil, admission.PrepareRequest{}, false
+		}
 		httpx.WriteJSON(w, http.StatusBadRequest, admission.ErrorResponse{
 			Success: false,
 			Error:   "invalid request body",

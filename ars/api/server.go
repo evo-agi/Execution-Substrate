@@ -3,7 +3,6 @@ package api
 import (
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -254,8 +253,15 @@ func (s *Server) handleBlobUpload(w http.ResponseWriter, r *http.Request, rawDig
 		return
 	}
 
-	data, err := io.ReadAll(r.Body)
+	data, err := httpx.ReadBody(w, r, contract.MaxBlobBytes)
 	if err != nil {
+		if httpx.BodyTooLarge(err) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, contract.BlobErrorResponse{
+				Error:  "blob too large",
+				Digest: digest,
+			})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, contract.BlobErrorResponse{
 			Error:  "internal server error",
 			Digest: digest,
@@ -455,7 +461,13 @@ func (s *Server) handleArtifactRead(w http.ResponseWriter, rawArtifactDigest str
 
 func (s *Server) handleArtifactRegister(w http.ResponseWriter, r *http.Request) {
 	var request contract.RegisterArtifactRequest
-	if err := decodeStrictJSONBody(r.Body, &request); err != nil {
+	if err := httpx.DecodeStrictJSONBody(w, r, contract.MaxBlobBytes, &request); err != nil {
+		if httpx.BodyTooLarge(err) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, contract.ArtifactErrorResponse{
+				Error: "registration request too large",
+			})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, contract.ArtifactErrorResponse{
 			Error: "invalid registration request",
 		})
@@ -636,10 +648,6 @@ func writeText(w http.ResponseWriter, status int, value string) {
 
 func writeMethodNotAllowed(w http.ResponseWriter, methods ...string) {
 	httpx.WriteMethodNotAllowed(w, methods...)
-}
-
-func decodeStrictJSONBody(body io.Reader, target any) error {
-	return httpx.DecodeStrictJSON(body, target)
 }
 
 func (s *Server) loadDiscoveryForRegistration(discoveryDigest string) (contract.ArtifactDiscovery, []byte, contract.ArtifactErrorResponse, int, bool) {

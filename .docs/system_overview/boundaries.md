@@ -205,11 +205,13 @@ Those absences are current facts, not design commitments.
 - Submit registration, projected-allocation list, and allocation-detail
   responses use a 256 KiB one-document compatible JSON boundary. Unknown Nomad
   fields remain accepted and non-success bodies are not read for diagnostics.
-  Job lookup remains explicitly unbounded but one-document because admitted
-  caller-environment aggregates are currently unbounded and are echoed in the
-  job summary. Successful authenticated public Logs remain unbounded opaque
-  workload output. ES selects no universal provider-response or workload-output
-  limit in B2.
+  Job lookup remains explicitly unbounded but one-document because no rule
+  bounds Nomad's echo of the job in the job summary: caller-environment
+  aggregates are bounded by the 256 KiB `:prepare` and `:submit` request body,
+  but the echo also carries ES's own job fields and environment entries.
+  Successful authenticated public Logs remain unbounded opaque workload
+  output. ES selects no universal provider-response or workload-output limit
+  in B2.
 - `preparedAdmission` embeds the existing private formatter marker first. Its
   ordinary formatting and formatted standard-library logging are fixed to
   `<private execution value redacted>`, and ordinary JSON is `{}`. This does
