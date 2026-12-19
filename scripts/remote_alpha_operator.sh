@@ -1945,10 +1945,10 @@ collector_digest=$4
 diagnostic_mode=${5:-status}
 collector="${stage_dir}/remote_alpha_es_tls_status.py"
 
-[[ "${stage_dir}" =~ ^/tmp/\.es-tls-status-[0-9a-f]{32}$ ]]
-[[ "${stage_identity}" =~ ^[0-9]+:[0-9]+$ ]]
+(LC_ALL=C; [[ "${stage_dir}" =~ ^/tmp/\.es-tls-status-[0-9a-f]{32}$ ]])
+(LC_ALL=C; [[ "${stage_identity}" =~ ^[0-9]+:[0-9]+$ ]])
 case "${scope}" in artifact-registry|execution-governance) ;; *) exit 2 ;; esac
-[[ "${collector_digest}" =~ ^[0-9a-f]{64}$ ]]
+(LC_ALL=C; [[ "${collector_digest}" =~ ^[0-9a-f]{64}$ ]])
 case "${diagnostic_mode}" in
   status) ;;
   grammar-diagnostic) [[ "${scope}" == execution-governance ]] ;;
@@ -2394,7 +2394,7 @@ recovery_session_es_tls_status() {
     [[ -r "${REMOTE_ALPHA_ES_TLS_STATUS_COLLECTOR}" && -f "${REMOTE_ALPHA_ES_TLS_STATUS_COLLECTOR}" && ! -L "${REMOTE_ALPHA_ES_TLS_STATUS_COLLECTOR}" ]] || recovery_die "diagnostic collector source is not a regular readable file"
     local verify_digest verify_command
     verify_digest="$(/usr/bin/shasum -a 256 "${REMOTE_ALPHA_ES_TLS_STATUS_COLLECTOR}" | /usr/bin/cut -d ' ' -f 1)" || recovery_die "diagnostic collector digest derivation failed"
-    [[ "${verify_digest}" =~ ^[0-9a-f]{64}$ ]] || recovery_die "diagnostic collector digest derivation failed"
+    (LC_ALL=C; [[ "${verify_digest}" =~ ^[0-9a-f]{64}$ ]]) || recovery_die "diagnostic collector digest derivation failed"
     verify_command="$(remote_alpha_es_tls_status_remote_wrapper "/tmp/.es-tls-status-00000000000000000000000000000000" "18446744073709551615:18446744073709551615" "execution-governance" "${verify_digest}" grammar-diagnostic)" || recovery_die "diagnostic fixed command construction failed"
     [[ ${#verify_command} -le 32768 ]] || recovery_die "diagnostic fixed command too large"
     unset verify_command
@@ -2402,7 +2402,7 @@ recovery_session_es_tls_status() {
     return 0
   fi
   [[ "${ssh_target_seen}" == true ]] || recovery_die "${route} requires --ssh-target <target>"
-  if [[ ! "${ssh_target}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(@[A-Za-z0-9][A-Za-z0-9._-]*)?$ || ${#ssh_target} -gt 255 ]]; then
+  if ! (LC_ALL=C; [[ "${ssh_target}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(@[A-Za-z0-9][A-Za-z0-9._-]*)?$ && ${#ssh_target} -le 255 ]]); then
     recovery_die "${route} --ssh-target must be a single SSH target"
   fi
   [[ "${interactive_tty_seen}" == true ]] || recovery_die "${route} requires --interactive-tty"
@@ -2414,9 +2414,9 @@ recovery_session_es_tls_status() {
   local run_id remote_stage_dir remote_collector stage_identity collector_digest remote_command preflight_command
   [[ -f "${REMOTE_ALPHA_ES_TLS_STATUS_COLLECTOR}" && ! -L "${REMOTE_ALPHA_ES_TLS_STATUS_COLLECTOR}" ]] || recovery_die "status collector source is not a regular file"
   collector_digest="$(/usr/bin/shasum -a 256 "${REMOTE_ALPHA_ES_TLS_STATUS_COLLECTOR}" | /usr/bin/cut -d ' ' -f 1)" || recovery_die "status collector digest derivation failed"
-  [[ "${collector_digest}" =~ ^[0-9a-f]{64}$ ]] || recovery_die "status collector digest derivation failed"
+  (LC_ALL=C; [[ "${collector_digest}" =~ ^[0-9a-f]{64}$ ]]) || recovery_die "status collector digest derivation failed"
   run_id="$(/usr/bin/uuidgen | /usr/bin/tr -d '-' | /usr/bin/tr '[:upper:]' '[:lower:]')"
-  [[ "${run_id}" =~ ^[0-9a-f]{32}$ ]] || recovery_die "status stage identifier generation failed"
+  (LC_ALL=C; [[ "${run_id}" =~ ^[0-9a-f]{32}$ ]]) || recovery_die "status stage identifier generation failed"
   remote_stage_dir="/tmp/.es-tls-status-${run_id}"
   remote_collector="${remote_stage_dir}/remote_alpha_es_tls_status.py"
   if [[ "${diagnostic}" == true ]]; then
@@ -2440,7 +2440,7 @@ sys.stdout.write(raw[:-1].decode("ascii"))
 '
 set -euo pipefail
 stage_dir=$1
-[[ "${stage_dir}" =~ ^/tmp/\.es-tls-status-[0-9a-f]{32}$ ]]
+(LC_ALL=C; [[ "${stage_dir}" =~ ^/tmp/\.es-tls-status-[0-9a-f]{32}$ ]])
 /usr/bin/python3 -I -B - "${stage_dir}" <<'REMOTE_ALPHA_ES_TLS_STATUS_CREATE'
 import os
 import re

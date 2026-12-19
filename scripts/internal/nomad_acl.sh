@@ -28,7 +28,7 @@ nomad_token_from_file() {
     return 1
   fi
   IFS= read -r token <"${path}" || true
-  if [[ ! "${token}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+  if (LC_ALL=C; [[ ! "${token}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]); then
     echo "nomad: token file does not hold one Nomad token: ${path}" >&2
     return 1
   fi

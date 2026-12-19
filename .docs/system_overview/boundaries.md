@@ -114,7 +114,10 @@ Those absences are current facts, not design commitments.
   private admission-local source. That foundation selects the reliable request
   schema `execution-substrate.reliable-submit-request/v1`, reliable contract
   `execution-substrate.reliable-submit/v1`, top-level discriminator
-  `reliable_submit`, nested `contract`, nested `submit_key`, caller/key
+  `reliable_submit`, nested `contract` (the public keyed request names the
+  schema and the contract in `schema` objects instead,
+  [submit and recovery](../execution_lifecycle/submit_idempotency_correlation_and_recovery.md)
+  section 18), nested `submit_key`, caller/key
   safe-reference derivation from the exact authenticated SPIFFE URI, composite
   `ClaimID` construction through the committed pure-model constructor, and
   ES-neutral outcome semantics. That adapter foundation does not construct a

@@ -3103,7 +3103,7 @@ func TestReliableSubmitPublicOptInAndVersioningDocsContract(t *testing.T) {
 		"submit-specific reliable request family distinct from `PrepareRequest`",
 		"execution-substrate.reliable-submit-request/v1",
 		"execution-substrate.reliable-submit/v1",
-		"Section 18 of [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md) selects the public outcome and error vocabulary, the recovery mode (resend, no query route) and most of the 202 answer's fields; the field that carries the response schema identifier and the receipt's fields stay open there (section 17); none of them is implemented yet.",
+		"Section 18 of [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md) selects the public outcome and error vocabulary, the recovery mode (resend, no query route) and most of the 202 answer's fields; the receipt's fields stay open there (section 17); none of them is implemented yet.",
 	)
 	assertContainsNone(t, "reliable submit admission reopened seam stale open wording", admissionSeams,
 		"error vocabulary and recovery route remain open",

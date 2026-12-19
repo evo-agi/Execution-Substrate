@@ -90,7 +90,9 @@ private reliable request-family vocabulary for later runtime use:
 `schema_version = "execution-substrate.reliable-submit-request/v1"`, mandatory
 top-level discriminator `reliable_submit`, nested
 `contract = "execution-substrate.reliable-submit/v1"`, and nested `submit_key`.
-It adds admission-local private validation for that reliable request shape,
+The public keyed request names the schema and the contract in `schema` objects
+instead (`.docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md`
+section 18). The foundation adds admission-local private validation for that reliable request shape,
 cryptographic submit-key syntax, caller/key safe-reference derivation,
 composite `ClaimID` construction through the committed pure-model constructor,
 and an ES-neutral submission-outcome projection. The raw submit key exists only
