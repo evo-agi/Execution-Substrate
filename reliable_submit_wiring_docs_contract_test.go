@@ -109,9 +109,12 @@ var reliableSubmitWiringSelectionForbidden = []string{
 	"run_owner",
 	"trust-model:statement",
 	"submission_ambiguous",
-	// The 202 answer names its format in the `schema` object (naming rules
-	// section 5), not in a `schema_version` field. The receipt is `receipt`
-	// and the run is the `run` object, not the candidates below.
+	// The 202 answer, the keyed request and its invocation name their
+	// formats in `schema` objects (naming rules section 5), so section 18
+	// names no `schema_version` field, in backticks or dotted after another
+	// name, such as the private shape's `invocation.schema_version`. The
+	// receipt is `receipt` and the run is the `run` object, not the
+	// candidates below.
 	"schema_version",
 	"field that carries the response schema identifier",
 	// The keyed request and the declaration name the reliable-submit
@@ -572,6 +575,9 @@ func TestReliableSubmitWiringSelectionRejectsUnsafeMutants(t *testing.T) {
 		{"InvocationNameTaken", "the name of that format is still open (section 17)", "its name is the request's name"},
 		{"InvocationFieldNamed", "Section 13's private request shape names the three in other fields.", "The invocation keeps `schema_version` meanwhile."},
 		{"UnkeyedMovesToo", "The unkeyed request keeps its own fields until the review", "The unkeyed request moves its fields in the same change, before the review"},
+		// Adds the private field's dotted name and changes no required
+		// sentence, so only the forbidden "schema_version" refuses it.
+		{"InvocationOldFieldNamed", "naming.md) section 8.", "naming.md) section 8. Until then the invocation keeps `invocation.schema_version`."},
 		{"RequestNotCovered", "The keyed request and the producer declaration's `reliable_submit` sub-contract name", "The producer declaration's `reliable_submit` sub-contract names"},
 		{"SchemaReopened", "The fields of the receipt are still open (section 17).", "The field that carries the response schema identifier is open too. The fields of the receipt are still open (section 17)."},
 		{"ConfigKeysDropped", "and `reliable_submit.retention_days`.", "and no retention key."},
