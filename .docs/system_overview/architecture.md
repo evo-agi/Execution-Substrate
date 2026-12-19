@@ -322,7 +322,6 @@ This file should stay architectural and top-level. It should not absorb detailed
 - The publication and fact-assembly shape of AGS
 - The admission, package-resolution, and runtime-handoff shape of ES
 - The policy-publication shape of EGS
-- The authorize and policy-input shape of CGS
 - The current runtime identity handoff conventions
 - The long-term runtime-identity owner, helper/root/task-user model, SPIRE
   selector posture, Vault posture, and reserved-path architecture

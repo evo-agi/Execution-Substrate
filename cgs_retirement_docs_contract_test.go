@@ -22,13 +22,20 @@ var cgsCodePaths = []string{"cgs", "cmd/cgs"}
 
 // TestReadmeCGSRowHoldsWhileCGSCodeIsHere pins the README's CGS row, and
 // ties its "has not been done yet" to the code: the row is true only while
-// cgs/ and cmd/cgs are still here.
+// cgs/ and cmd/cgs are still here. A line of the Components section with a
+// "|" is a table row, with or without a leading "|", and it is a CGS row
+// when its first cell names CGS, by its abbreviation or by its name, in any
+// letter case.
 func TestReadmeCGSRowHoldsWhileCGSCodeIsHere(t *testing.T) {
 	components := docSection(t, mustRead(t, "README.md"), "\n## Components\n", "\n## Operator Quick Start\n")
 	var rows []string
 	for _, line := range strings.Split(components, "\n") {
-		firstCell := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "|"))
-		if strings.HasPrefix(firstCell, "CGS") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.Contains(trimmed, "|") {
+			continue
+		}
+		firstCell := strings.ToLower(strings.SplitN(strings.TrimPrefix(trimmed, "|"), "|", 2)[0])
+		if strings.Contains(firstCell, "cgs") || strings.Contains(firstCell, "credential governance") {
 			rows = append(rows, line)
 		}
 	}
@@ -80,10 +87,58 @@ func TestCGSRetirementIsRecordedInPlansAndTheDecisionRecord(t *testing.T) {
 		"re-derive policy ownership across egs and cgs.",
 		"egs and cgs no longer carry accidental compatibility behavior",
 		"are either intentionally retained, replaced, or explicitly downgraded",
+		"reassess the current `id.conf` policy model, authorize dto",
 	)
+	// Workstream F no longer lists CGS code among its targets: no work on
+	// CGS is planned but its removal (Workstream D).
+	workstreamF := compactDocSection(t, plansRaw, "### Workstream F - Runtime Identity Handoff Reset", "## Host And Runtime Boundary Rules")
+	assertContainsNone(t, "PLANS Workstream F", workstreamF, "cgs/")
 	assertContainsNone(t, "Workstream D decision record", strings.ToLower(recordD),
 		"long-term cgs authorize dto",
 		"future cgs/egs versioned contracts",
 		"long-term `id.conf`/policy-input model",
 	)
+}
+
+// TestSystemOverviewKeepsNoCGSSeamOpen pins the system overview's side of
+// the CGS retirement: the CGS sections of contracts.md and boundaries.md
+// say CGS has no reopened seam and point to the Workstream D decision
+// record, and no reopened-seam list or seam statement in contracts.md,
+// boundaries.md or architecture.md names the CGS authorize DTO, its
+// policy-input shape or `id.conf` as open. The entries these lines replaced
+// must not come back as they were, in any letter case.
+func TestSystemOverviewKeepsNoCGSSeamOpen(t *testing.T) {
+	contractsRaw := mustRead(t, ".docs/system_overview/contracts.md")
+	boundariesRaw := mustRead(t, ".docs/system_overview/boundaries.md")
+	architectureRaw := mustRead(t, ".docs/system_overview/architecture.md")
+	cgsContract := compactDocSection(t, contractsRaw, "## 9. CGS Authorization Contract", "## 10. Runtime Identity Handoff Contract")
+	cgsBoundary := compactDocSection(t, boundariesRaw, "## 10. CGS boundary", "## 11. Cross-cutting packages that are not service boundaries")
+	const record = "[Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)"
+
+	assertContainsAll(t, "contracts.md CGS reopened seams", compactDocSection(t, cgsContract, "### Reopened seams", ""),
+		"### Reopened seams - None. CGS is retired ("+record+"), so its authorize DTO and `id.conf` policy-input model are not reopened: they go with CGS.",
+	)
+	assertContainsAll(t, "boundaries.md CGS temporary compatibility edges", cgsBoundary,
+		"- `id.conf` remains active as the current explicit subject-policy grammar until it is removed with CGS, which is retired.",
+	)
+	assertContainsAll(t, "boundaries.md CGS reopened seams", compactDocSection(t, cgsBoundary, "**Reopened seams**", ""),
+		"**Reopened seams** - None. CGS is retired ("+record+"): it is removed, not kept as a narrow compatibility boundary or made part of a redesigned policy/runtime identity split, and its authorize DTO and `id.conf` go with it.",
+	)
+
+	for _, doc := range []struct{ name, text string }{
+		{"contracts.md", compactText(contractsRaw)},
+		{"boundaries.md", compactText(boundariesRaw)},
+		{"architecture.md", compactText(architectureRaw)},
+	} {
+		assertContainsNone(t, doc.name+" CGS seams", strings.ToLower(doc.text),
+			"the cgs authorize dto and `id.conf` policy-input model are explicitly reopened",
+			"- the cgs authorize dto and `id.conf` policy-input model.",
+			"- the long-term authorize dto and policy-input model",
+			"- the role of `id.conf` as a continuing architecture-defining contract",
+			"whether cgs remains a narrow compatibility boundary or becomes part of",
+			"- cgs authorize and policy-input shape",
+			"- the authorize and policy-input shape of cgs",
+			"even though its long-term role is reopened",
+		)
+	}
 }

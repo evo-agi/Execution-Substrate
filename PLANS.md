@@ -555,8 +555,6 @@ Target files and packages:
 - `es/admission/runtimeidentity.go`
 - `es/admission/submit.go`
 - `es/config/`
-- `cgs/api/types.go`
-- `cgs/config/`
 - `.docs/system_overview/capability_probing.md`
 - `.docs/execution_lifecycle/`
 

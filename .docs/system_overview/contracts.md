@@ -1561,9 +1561,7 @@ Current response shape:
 
 ### Reopened seams
 
-`Reopened redesign seam`
-
-- The CGS authorize DTO and `id.conf` policy-input model are explicitly reopened in `PLANS.md`.
+- None. CGS is retired ([Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)), so its authorize DTO and `id.conf` policy-input model are not reopened: they go with CGS.
 - CGS remains live today, but its current wire and policy-input shape must not
   be treated as the final core authorization contract or final policy
   architecture.
@@ -1770,7 +1768,6 @@ The following cross-service seams are active today and explicitly not fixed arch
 - The AGS publish grammar and fact-assembly model.
 - The ES request model, payload-resolution path, and scheduler handoff shape.
 - The EGS runtime-trust form and response wrapper.
-- The CGS authorize DTO and `id.conf` policy-input model.
 - The ES/runtime identity handoff surface, including reserved path conventions.
 - The runtime-profile selection vocabulary and whether it remains annotation based.
 - Signing-key custody: AGS and EGS hold their private keys inline in their configuration files, and rotating a key is a configuration change (section 3B).
