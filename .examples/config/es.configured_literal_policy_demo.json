@@ -116,6 +116,9 @@
     "timeout_seconds": 5,
     "token_file": "/external/private/nomad-acl/es-token"
   },
+  "state": {
+    "dir": "/abs/path/es-state"
+  },
   "execution": {
     "staging_root_dir": "/abs/path/es-staging",
     "results_root_dir": "/abs/path/es-results",

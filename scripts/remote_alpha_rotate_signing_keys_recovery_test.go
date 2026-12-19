@@ -92,7 +92,7 @@ func TestSigningKeyRotationNamesARollbackThatDidNotFinish(t *testing.T) {
 			if report := h.report(stdout, stderr, code); code != 0 || report["result"] != "rolled_back" {
 				t.Fatalf("second rollback: exit %d result %v steps %v\n%s", code, report["result"], report["rollback_steps"], stderr)
 			}
-			if !reflect.DeepEqual(h.snapshot(), before) {
+			if !sameAfterRollback(t, h.snapshot(), before) {
 				t.Fatal("the second rollback did not put the configs and the index back")
 			}
 			h.requireReady()
@@ -126,7 +126,7 @@ func TestSigningKeyRotationRollbackSaysWhenItCouldNotPutEverythingBack(t *testin
 	if r := h.report(stdout, stderr, code); code != 0 || r["result"] != "rolled_back" {
 		t.Fatalf("second rollback: exit %d result %v\n%s", code, r["result"], stderr)
 	}
-	if !reflect.DeepEqual(h.snapshot(), before) {
+	if !sameAfterRollback(t, h.snapshot(), before) {
 		t.Fatal("the second rollback did not put the configs and the index back")
 	}
 	h.requireReady()
@@ -205,7 +205,7 @@ func TestSigningKeyRotationRollbackCommandHoldsSignals(t *testing.T) {
 			if code != 0 || report["result"] != "rolled_back" || fmt.Sprint(report["signals_received"]) != "[SIG"+sig+"]" {
 				t.Fatalf("rollback with SIG%s at %s: exit %d result %v signals %v\n%s", sig, step, code, report["result"], report["signals_received"], stderr)
 			}
-			if !reflect.DeepEqual(h.snapshot(), before) {
+			if !sameAfterRollback(t, h.snapshot(), before) {
 				t.Fatal("the rollback did not put the configs and the index back")
 			}
 		})
@@ -228,7 +228,7 @@ func TestSigningKeyRotationRollsBackAtTheStepAfterASignal(t *testing.T) {
 	if calls := h.serviceCalls(); len(calls) < len(want) || !reflect.DeepEqual(calls[:len(want)], want) {
 		t.Fatalf("the forward run went on after the signal: %v", calls)
 	}
-	if !reflect.DeepEqual(h.snapshot(), before) {
+	if !sameAfterRollback(t, h.snapshot(), before) {
 		t.Fatal("not restored")
 	}
 }
@@ -672,7 +672,7 @@ func TestSigningKeyRotationLeavesAFolderNamedLikeATemporaryFile(t *testing.T) {
 	if _, err := os.Lstat(planted + "-file"); !os.IsNotExist(err) {
 		t.Fatalf("the temporary file beside it is still there: %v", err)
 	}
-	if !reflect.DeepEqual(h.snapshot(), before) {
+	if !sameAfterRollback(t, h.snapshot(), before) {
 		t.Fatal("the rollback did not put the configs and the index back")
 	}
 	stdout, stderr, code = h.run("check")
@@ -749,7 +749,7 @@ func TestSigningKeyRotationRollsBackWhenAnEarlyARSWritesTheRetiredIndexBack(t *t
 		!strings.Contains(fmt.Sprint(report["failure"]), "holds 3 record(s) of the retired index again after the restart") {
 		t.Fatalf("apply with the retired index written back: exit %d result %v failure %v\n%s", code, report["result"], report["failure"], stderr)
 	}
-	if !reflect.DeepEqual(h.snapshot(), before) {
+	if !sameAfterRollback(t, h.snapshot(), before) {
 		t.Fatal("the rollback did not put the configs and the index back")
 	}
 	kept := filepath.Join(fmt.Sprint(report["backup_dir"]), "ars-index.replaced-apply.json")
@@ -774,7 +774,7 @@ func TestSigningKeyRotationRollsBackWhenAnEarlyARSWritesTheRetiredIndexBack(t *t
 		if code != 1 || report["result"] != "rolled_back" || !strings.Contains(fmt.Sprint(report["failure"]), "index.json is not a JSON object of records") {
 			t.Fatalf("apply with an index ARS does not write: exit %d result %v failure %v\n%s", code, report["result"], report["failure"], stderr)
 		}
-		if !reflect.DeepEqual(h.snapshot(), before) {
+		if !sameAfterRollback(t, h.snapshot(), before) {
 			t.Fatal("the rollback did not put the configs and the index back")
 		}
 	})
@@ -811,7 +811,7 @@ func TestSigningKeyRotationRollbackFailsWhenAnEarlyARSWritesOverTheIndexPutBack(
 	if code != 0 || report["result"] != "rolled_back" {
 		t.Fatalf("the second rollback: exit %d result %v\n%s", code, report["result"], stderr)
 	}
-	if !reflect.DeepEqual(h.snapshot(), before) {
+	if !sameAfterRollback(t, h.snapshot(), before) {
 		t.Fatal("the second rollback did not put the configs and the index back")
 	}
 	if data, err := os.ReadFile(fmt.Sprint(report["replaced_index_kept"])); err != nil || string(data) != writtenOver {
@@ -832,7 +832,7 @@ func TestSigningKeyRotationRollbackFailsWhenAnEarlyARSWritesOverTheIndexPutBack(
 			t.Fatalf("rollback with an index ARS does not write: exit %d result %v failure %s\n%s", code, report["result"], failure, stderr)
 		}
 		stdout, stderr, code = h.run("rollback", "--backup-dir", backup)
-		if r := h.report(stdout, stderr, code); code != 0 || r["result"] != "rolled_back" || !reflect.DeepEqual(h.snapshot(), before) {
+		if r := h.report(stdout, stderr, code); code != 0 || r["result"] != "rolled_back" || !sameAfterRollback(t, h.snapshot(), before) {
 			t.Fatalf("the second rollback: exit %d result %v\n%s", code, r["result"], stderr)
 		}
 	})
@@ -866,7 +866,7 @@ func TestSigningKeyRotationApplyOwnRollbackFailedIsRecordedAndNamed(t *testing.T
 	if r := h.report(stdout, stderr, code); code != 0 || r["result"] != "rolled_back" {
 		t.Fatalf("rollback after apply's failed rollback: exit %d result %v steps %v\n%s", code, r["result"], r["rollback_steps"], stderr)
 	}
-	if !reflect.DeepEqual(h.snapshot(), before) {
+	if !sameAfterRollback(t, h.snapshot(), before) {
 		t.Fatal("the rollback did not put the configs and the index back")
 	}
 	h.requireReady()
@@ -883,7 +883,7 @@ func TestSigningKeyRotationApplyOwnRollbackFailedIsRecordedAndNamed(t *testing.T
 		}
 		h.env = nil
 		stdout, stderr, code = h.run("rollback", "--backup-dir", report["backup_dir"].(string))
-		if r := h.report(stdout, stderr, code); code != 0 || r["result"] != "rolled_back" || !reflect.DeepEqual(h.snapshot(), before) {
+		if r := h.report(stdout, stderr, code); code != 0 || r["result"] != "rolled_back" || !sameAfterRollback(t, h.snapshot(), before) {
 			t.Fatalf("rollback after apply's failed rollback: exit %d result %v\n%s", code, r["result"], stderr)
 		}
 	})

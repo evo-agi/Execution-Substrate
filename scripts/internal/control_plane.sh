@@ -711,6 +711,9 @@ elif service == "es":
     staging_root = get_path("execution", "staging_root_dir")
     results_root = get_path("execution", "results_root_dir")
     spire_socket = get_path("execution", "spire_workload_api_socket_path")
+    state_dir = get_path("state", "dir")
+    if state_dir and os.path.isabs(state_dir):
+        rw_dirs.add(os.path.normpath(state_dir))
     if staging_root and os.path.isabs(staging_root):
         rw_dirs.add(os.path.normpath(staging_root))
     if results_root and os.path.isabs(results_root):

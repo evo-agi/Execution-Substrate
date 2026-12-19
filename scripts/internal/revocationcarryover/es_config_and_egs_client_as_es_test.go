@@ -1885,10 +1885,16 @@ func esStartsFrom(t *testing.T, path string) error {
 	if err != nil {
 		return fmt.Errorf("es.json refused: %w", err)
 	}
+	// Each start is that of a new host: a new installation database whose
+	// trust floor is 0.
+	if cfg.State.Dir == "" {
+		cfg.State.Dir = newESStateFolder(t)
+	}
 	app, err := esapp.New(cfg)
 	if err != nil {
 		return fmt.Errorf("ES not built: %w", err)
 	}
+	defer app.Close()
 	if _, err := app.Start(context.Background()); err != nil {
 		if strings.Contains(err.Error(), "listen") || strings.Contains(err.Error(), "tls key pair") {
 			t.Fatalf("ES did not start after it read EGS's list: %v", err)

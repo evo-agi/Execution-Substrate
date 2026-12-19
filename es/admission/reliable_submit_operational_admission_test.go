@@ -28,6 +28,7 @@ import (
 	"execution-substrate/es/admission/internal/admissionstate"
 	"execution-substrate/es/admission/internal/reliablesubmit"
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/es/controlstate"
 	"execution-substrate/internal/contracts/evidence"
 )
 
@@ -339,8 +340,12 @@ func TestOperationalRetainedAdmissionCuts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		f.service.trustModel.ArtifactPolicy.RevokedArtifacts = append(f.service.trustModel.ArtifactPolicy.RevokedArtifacts,
+		// EGS starts serving lists that revoke the artifact, under a higher
+		// sequence, before the first delivery.
+		revoking := snapshotRuntimeTrustModel(*f.service.trustModel)
+		revoking.ArtifactPolicy.RevokedArtifacts = append(revoking.ArtifactPolicy.RevokedArtifacts,
 			delivery.originalIntent.artifactDigest)
+		f.egs.serve(revoking)
 		out := f.submit()
 		if state := operationalPrestageStateAt(t, f); out.kind != operationalUnavailable ||
 			out.reason != reliablesubmit.OperationalUnavailable || out.run != "" || out.receipt.Valid() ||
@@ -3712,15 +3717,23 @@ func TestOperationalAdmissionNewServiceOwnsItsState(t *testing.T) {
 		t.Fatal("NewService did not give its Service an open admission state of its own")
 	}
 	// Another Service that holds the same handle is not its owner, and a
-	// second Service gets a state of its own.
+	// second Service gets a state of its own. The installation database
+	// admits one ES at a time, so the second starts once the first closed.
 	other := &Service{operational: service.operational}
 	if other.operational.Installable(other) {
 		t.Fatal("the state of one Service is open to another that holds its handle")
+	}
+	if _, err := NewService(cfg); !errors.Is(err, controlstate.ErrHeld) {
+		t.Fatalf("a second Service on an open installation database: %v, want %v", err, controlstate.ErrHeld)
+	}
+	if err := service.Close(); err != nil {
+		t.Fatal(err)
 	}
 	second, err := NewService(cfg)
 	if err != nil || second == nil {
 		t.Fatalf("control: a second Service was not constructed: %v", err)
 	}
+	t.Cleanup(func() { _ = second.Close() })
 	if second.operational == service.operational || !second.operational.Installable(second) ||
 		second.operational.Installable(service) || service.operational.Installable(second) {
 		t.Fatal("two Services from NewService do not each own a state")
@@ -4380,10 +4393,20 @@ func TestOperationalAdmissionState(t *testing.T) {
 				if err == nil || operationalInstalledView(g.service).Installed() || current() || operationalAdmissionRowAt(t, g) != row {
 					t.Fatalf("a new state joined the enabled row although EGS serves other trust: %v", err)
 				}
-				// Control: with EGS serving the loaded lists under the row's
-				// sequence again, the same new state joins, and it admits
-				// nothing before its confirmation.
-				g.egs.serveAt(*g.service.trustModel, row.Sequence)
+				// The confirmation stored the higher sequence it saw as the
+				// trust floor, which a restarted process reads back too: EGS
+				// serving the loaded lists under the row's sequence again is
+				// older than the floor, and the new state joins nothing.
+				loaded := *g.service.trustModel
+				g.egs.serveAt(loaded, row.Sequence)
+				if err := g.service.commissionOperationalAdmission(ctx, g.domain); err == nil ||
+					operationalInstalledView(g.service).Installed() || current() || operationalAdmissionRowAt(t, g) != row {
+					t.Fatalf("a new state joined the enabled row under trust older than the floor: %v", err)
+				}
+				// Control: with the floor put back by hand to the row's sequence
+				// and the loaded lists, which no ES does, the same new state
+				// joins, and it admits nothing before its confirmation.
+				holdAcceptedTrust(t, g.service, loaded, row.Sequence)
 				if err := g.service.commissionOperationalAdmission(ctx, g.domain); err != nil ||
 					!operationalInstalledView(g.service).Installed() || current() || operationalAdmissionRowAt(t, g) != row {
 					t.Fatalf("control: a new state did not join the enabled row like a restarted process: %v", err)
@@ -4973,7 +4996,9 @@ func TestOperationalAdmissionTrustFloorAcrossRestarts(t *testing.T) {
 // another sequence, higher or lower, latch supersession like other lists do,
 // and the same lists under the view's sequence confirm. Each case holds a
 // view under sequence 2, taken by a Service that advanced the fixture's
-// domain to other lists, so that a lower sequence exists.
+// domain to other lists, so that a lower sequence exists. A lower sequence
+// is also older than the trust floor, which refuses it, and it still goes on
+// to the comparison: an answer the floor refuses confirms nothing.
 func TestOperationalAdmissionConfirmationComparesTheSequence(t *testing.T) {
 	ctx := context.Background()
 	for name, sequence := range map[string]int64{"control: the view's sequence": 2, "a higher sequence": 3, "a lower sequence": 1} {
@@ -4991,5 +5016,50 @@ func TestOperationalAdmissionConfirmationComparesTheSequence(t *testing.T) {
 				t.Fatalf("the same lists under sequence %d: superseded=%t current=%t trust requests=%d", sequence, superseded, current, egs.count())
 			}
 		})
+	}
+}
+
+// After another trust read of the Service raised the trust floor above the
+// view's sequence, an answer under the view's own sequence is older than the
+// floor: the confirmation neither confirms the view nor latches
+// supersession, and the view's last confirmation stands, so it is used for
+// at most admissionstate.ConfirmationLimit more. The next answer under the
+// floor's sequence latches supersession.
+func TestOperationalAdmissionConfirmationOlderThanTheFloorConfirmsNothing(t *testing.T) {
+	ctx := context.Background()
+	f := makeOperationalFixture(t, "")
+	s, egs := operationalProofServiceWithEGS(t, f, operationalAllowingChange)
+	view := operationalInstalledView(s)
+	if view.Sequence() != 2 {
+		t.Fatalf("control: the view is held under sequence %d, want 2", view.Sequence())
+	}
+	egs.serveAt(view.Trust(), 2)
+	s.confirmOperationalAdmission(ctx)
+	before := s.operational.Inspect(s).Confirmed
+	if _, current := s.currentOperationalAdmission(f.domain.realm); !current {
+		t.Fatal("control: the view is not current after its confirmation")
+	}
+	newer := view.Trust()
+	newer.SignerPolicy.RevokedSigners = append(newer.SignerPolicy.RevokedSigners, "an-unrelated-signer")
+	s.mu.Lock()
+	err := s.holdTrustFloorOf(ctx, newer, 3)
+	s.mu.Unlock()
+	if err != nil || s.trustSequence != 3 {
+		t.Fatalf("control: an ordinary read did not raise the floor to 3: %v", err)
+	}
+	egs.serveAt(view.Trust(), 2)
+	s.confirmOperationalAdmission(ctx)
+	status := s.operational.Inspect(s)
+	if _, current := s.currentOperationalAdmission(f.domain.realm); status.Superseded || !status.Confirmed.Equal(before) || !current {
+		t.Fatalf("an answer older than the floor under the view's sequence: superseded=%t confirmed %v, was %v, current=%t",
+			status.Superseded, status.Confirmed, before, current)
+	}
+	egs.serveAt(newer, 3)
+	s.confirmOperationalAdmission(ctx)
+	if _, current := s.currentOperationalAdmission(f.domain.realm); !s.operational.Inspect(s).Superseded || current {
+		t.Fatal("control: the floor's own answer did not latch supersession")
+	}
+	if egs.count() != 3 {
+		t.Fatalf("the confirmations asked EGS %d times", egs.count())
 	}
 }

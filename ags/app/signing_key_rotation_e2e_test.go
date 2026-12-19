@@ -280,6 +280,7 @@ func newRotationE2EHost(t *testing.T) *rotationE2EHost {
 	}
 	var esDoc map[string]any
 	if err := json.Unmarshal(mustMarshalJSON(t, esconfig.Config{
+		State:         esconfig.StateConfig{Dir: newESStateFolder(t)},
 		HTTP:          esconfig.HTTPConfig{BindAddress: "127.0.0.1", Port: h.ports["es"], ReadTimeoutSeconds: 5, WriteTimeoutSeconds: 5, ShutdownTimeoutSeconds: 5},
 		TLS:           esconfig.TLSConfig{CertFile: fixture.esServerCertPath, KeyFile: fixture.esServerKeyPath, ClientCAFile: fixture.clientCAPath},
 		Security:      esconfig.SecurityConfig{BootstrapIssuerCommonName: fixture.bootstrapCACN},
@@ -435,6 +436,8 @@ func (h *rotationE2EHost) startAll() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if _, err := esService.Start(ctx); err != nil {
+		// ES exits then, and its installation database closes with it.
+		_ = esService.Close()
 		return err
 	}
 	s.es = esService
@@ -657,6 +660,22 @@ func TestSigningKeyRotationEndToEnd(t *testing.T) {
 		}
 		if got := h.read(h.path(rotationE2EIndex)); !bytes.Equal(got, indexWithX) {
 			t.Fatal("rollback did not put back ARS's index")
+		}
+		// The old lists go back two above their own revision, one above the
+		// rotation's, which ES's trust floor holds: ES refuses a lower one.
+		revision := func(data []byte) int64 {
+			var doc struct {
+				Publication struct {
+					UpdateRevision int64 `json:"update_revision"`
+				} `json:"publication"`
+			}
+			if err := json.Unmarshal(data, &doc); err != nil {
+				t.Fatal(err)
+			}
+			return doc.Publication.UpdateRevision
+		}
+		if got, want := revision(h.read(h.config("egs"))), revision(oldEGS)+2; got != want {
+			t.Fatalf("rollback put egs.json back under update_revision %d, want %d", got, want)
 		}
 		h.restartAll()
 		if id, key := h.signer("ags"); id != oldAGSKeyID || !key.Equal(oldAGSKey) {

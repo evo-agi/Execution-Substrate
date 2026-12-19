@@ -56,6 +56,10 @@ SUPPORTED_LOCAL_NOMAD_CACERT="${SUPPORTED_LOCAL_NOMAD_CACERT:-/etc/nomad.d/tls/c
 SUPPORTED_LOCAL_NOMAD_SERVER_NAME="server.global.nomad"
 SUPPORTED_LOCAL_NOMAD_SERVER_SPKI_SHA256=""
 NOMAD_ACL_DIR="${SUPPORTED_LOCAL_NOMAD_ACL_DIR:-/etc/execution-substrate/nomad-acl}"
+# ES's state folder is outside the proof folder: every folder above it must
+# belong to root or to ES's user (create_supported_local_es_state). /run is
+# emptied at boot, as /tmp is, so the folder lasts as long as the proof.
+ES_STATE_PARENT="${SUPPORTED_LOCAL_ES_STATE_PARENT:-/run/execution-substrate/supported-local}"
 # The user Nomad runs as (root for nomad.service): tokens go only to a
 # listener that user owns.
 NOMAD_USER="${SUPPORTED_LOCAL_NOMAD_USER:-root}"
@@ -93,6 +97,10 @@ What it writes under /tmp/execution-substrate-supported-local-proof by default:
   - operator env.sh for scripts/01_bringup.sh and scripts/60_execute_loop.sh
   - a proof-scoped real SPIRE Workload API Unix socket
   - a proof-scoped real Vault dev/test target for credential-flow and Codex proof material
+
+ES's state folder, with its installation database, is not in the proof
+folder: setup makes it as root at
+/run/execution-substrate/supported-local/<proof-id>/es-state.
 
 This helper is the guest-side setup layer for the supported-local proof path.
 On the current Apple Silicon Mac, the canonical proof record lives on the host
@@ -132,6 +140,7 @@ Optional environment variables:
   SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_ID=<stable non-secret identifier>
   SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_FILE=/external/private/keys/key
   SUPPORTED_LOCAL_NOMAD_ACL_DIR=/etc/execution-substrate/nomad-acl
+  SUPPORTED_LOCAL_ES_STATE_PARENT=/run/execution-substrate/supported-local   holds <proof-id>/es-state
   SUPPORTED_LOCAL_NOMAD_PORT=4646   Nomad HTTPS port on 127.0.0.1
   SUPPORTED_LOCAL_NOMAD_CACERT=/etc/nomad.d/tls/ca.pem   Nomad's CA certificate
   SUPPORTED_LOCAL_NOMAD_USER=root   user Nomad runs as
@@ -1311,7 +1320,8 @@ write_runtime_blob_and_configs() {
     "${SUPPORTED_LOCAL_NOMAD_ADDR}" \
     "${SUPPORTED_LOCAL_NOMAD_SERVER_NAME}" \
     "${SUPPORTED_LOCAL_NOMAD_CACERT}" \
-    "${SUPPORTED_LOCAL_NOMAD_SERVER_SPKI_SHA256}"
+    "${SUPPORTED_LOCAL_NOMAD_SERVER_SPKI_SHA256}" \
+    "${ES_STATE_PARENT}/${PROOF_ID}/es-state"
 import hashlib
 import json
 import os
@@ -1353,6 +1363,7 @@ nomad_base_url = sys.argv[30]
 nomad_server_name = sys.argv[31]
 nomad_root_ca_file = sys.argv[32]
 nomad_server_spki_sha256 = sys.argv[33]
+es_state_dir = sys.argv[34]
 # The pin comes from the running Nomad (observe_supported_local_nomad_server_key
 # in the preflight); es.json is never written without it.
 if len(nomad_server_spki_sha256) != 64 or any(c not in "0123456789abcdef" for c in nomad_server_spki_sha256):
@@ -1545,6 +1556,9 @@ es_cfg = {
         "timeout_seconds": 5,
         "token_file": nomad_token_file,
     },
+    # ES keeps its trust floor in this folder's installation database,
+    # which setup creates once (create_supported_local_es_state).
+    "state": {"dir": es_state_dir},
     "execution": {
         "staging_root_dir": str(staging_root),
         "results_root_dir": str(results_root),
@@ -1587,6 +1601,55 @@ for role in ("ags", "egs"):
     (signing_dir / f"{role}-signer.json").unlink()
 signing_dir.rmdir()
 PY
+}
+
+# ES keeps its trust floor in the installation database in state.dir and
+# does not start without it (.docs/system_overview/configuration.md,
+# "state"). A new proof is a new installation, so its floor starts at 0. ES
+# runs as root in this profile, so the folder and the database belong to
+# root. Every folder above state.dir must belong to root or to ES's user,
+# which the operator's proof folder does not, so the folder is
+# <ES_STATE_PARENT>/<proof-id>/es-state: root makes its parents with mode
+# 0755, and then the folder itself new, 0700 from the start; it follows no
+# link and re-owns nothing that is already there. A folder left by an
+# earlier proof with the same id stops setup: es state init would refuse it,
+# and its floor is not this proof's. The proof wrapper's cleanup removes
+# <ES_STATE_PARENT>/<proof-id> with the proof folder.
+create_supported_local_es_state() {
+  local proof_dir=$1
+  local state_dir=$2
+  local tool="${proof_dir}/bin/es"
+  local -a as_root=()
+  local state_ok=false
+
+  case "${state_dir}" in
+    *//*|*/./*|*/../*) ;;
+    /?*/?*/es-state) state_ok=true ;;
+  esac
+  if [[ "${state_ok}" != true ]]; then
+    echo "supported-local ES state folder ${state_dir} is not <parent>/<proof-id>/es-state under an absolute parent: set SUPPORTED_LOCAL_ES_STATE_PARENT to an absolute folder with no //, . or .." >&2
+    return 1
+  fi
+  if [[ -e "${state_dir}" || -L "${state_dir}" ]]; then
+    echo "supported-local ES state folder ${state_dir} is left from an earlier proof with id ${PROOF_ID}: remove it as root, or choose another SUPPORTED_LOCAL_PROOF_ID" >&2
+    return 1
+  fi
+  require_supported_go_toolchain
+  mkdir -p "$(dirname "${tool}")"
+  (
+    cd "${REPO_ROOT}"
+    env GOTOOLCHAIN=local go build -o "${tool}" ./cmd/es
+  )
+  if (( EUID != 0 )); then
+    require_command sudo
+    as_root=(sudo -n)
+  fi
+  if ! ${as_root[@]+"${as_root[@]}"} sh -c 'umask 022 && mkdir -p -- "$1"' sh "$(dirname "${state_dir}")" ||
+     ! ${as_root[@]+"${as_root[@]}"} mkdir -m 0700 -- "${state_dir}" ||
+     ! ${as_root[@]+"${as_root[@]}"} "${tool}" state init -config "${proof_dir}/es.json" -trust-floor 0; then
+    echo "supported-local ES installation database could not be created" >&2
+    return 1
+  fi
 }
 
 write_env_file() {
@@ -1781,6 +1844,8 @@ setup() {
     return 1
   fi
   write_supported_local_execution_root_evidence "${PROOF_DIR}"
+  echo "==> creating ES's installation database"
+  create_supported_local_es_state "${PROOF_DIR}" "${ES_STATE_PARENT}/${PROOF_ID}/es-state"
   write_env_file "${PROOF_DIR}/env.sh"
 
   cat <<EOF

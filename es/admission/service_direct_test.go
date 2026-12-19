@@ -24,6 +24,7 @@ import (
 
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/es/controlstate"
 	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/knownkeys"
 )
@@ -121,9 +122,11 @@ func TestRetainedResultAuthRequiredStartupFailsWithoutKeyAndPrepareOnlySkipsIt(t
 	if err := os.WriteFile(keyPath, keyBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if service, err := NewService(cfg); err != nil || service == nil || service.resultAuth == nil {
-		t.Fatalf("configured Submit with its key did not start: service=%v err=%v", service != nil, err)
+	started, err := NewService(cfg)
+	if err != nil || started == nil || started.resultAuth == nil {
+		t.Fatalf("configured Submit with its key did not start: service=%v err=%v", started != nil, err)
 	}
+	stopped(t, started)
 	if info, err := os.Lstat(results); err != nil || !info.IsDir() {
 		t.Fatalf("configured Submit with its key did not provision %s: %v", results, err)
 	}
@@ -168,6 +171,7 @@ func TestRetainedResultRenderedConfigConstructsConfiguredService(t *testing.T) {
 	proofDir := filepath.Join(workspace, "proof")
 	stage := filepath.Join(proofDir, "es-staging")
 	results := filepath.Join(proofDir, "es-results")
+	stateParent := filepath.Join(workspace, "es-state-parent")
 	fixture := newExecutionRootStartupTestConfig(t, stage, results)
 	keyParent := filepath.Join(workspace, "external auth ", "keys")
 	if err := os.MkdirAll(keyParent, 0o700); err != nil {
@@ -253,6 +257,8 @@ write_env_file "$SUPPORTED_LOCAL_PROOF_DIR/env.sh"`, "bash", script)
 			"SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_FILE="+keyPath,
 			"SUPPORTED_LOCAL_NOMAD_ACL_DIR="+nomadACLDir,
 			"SUPPORTED_LOCAL_NOMAD_CACERT="+nomadPKI.caFile,
+			"SUPPORTED_LOCAL_PROOF_ID=rendered-proof",
+			"SUPPORTED_LOCAL_ES_STATE_PARENT="+stateParent,
 			"TEST_NOMAD_PIN="+pin,
 		)
 		return command.CombinedOutput()
@@ -329,6 +335,22 @@ write_env_file "$SUPPORTED_LOCAL_PROOF_DIR/env.sh"`, "bash", script)
 	// unrelated external files before real service construction.
 	rendered.TLS = fixture.TLS
 	rendered.Dependencies = fixture.Dependencies
+	// Setup creates the installation database in the folder the renderer
+	// names, <SUPPORTED_LOCAL_ES_STATE_PARENT>/<proof-id>/es-state outside
+	// the proof folder (create_supported_local_es_state); the test creates
+	// it the same way, as the user that runs the test.
+	if want := filepath.Join(stateParent, "rendered-proof", "es-state"); rendered.State.Dir != want {
+		t.Fatalf("renderer names state.dir %q, want %q", rendered.State.Dir, want)
+	}
+	if err := os.MkdirAll(filepath.Dir(rendered.State.Dir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(rendered.State.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := controlstate.Init(context.Background(), rendered.State.Dir, 0); err != nil {
+		t.Fatalf("create the installation database: %v", err)
+	}
 	service, err := NewService(rendered)
 	if err != nil || service == nil || service.resultAuth == nil ||
 		service.resultAuth.storeID != auth.StoreID || service.resultAuth.keyID != auth.KeyID ||
@@ -532,6 +554,7 @@ func TestRetainedResultReviewStartupPreservesSpaceBearingKeyAncestor(t *testing.
 	if err := os.WriteFile(exactPath, secondKey, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	stopped(t, first)
 	second, err := NewService(cfg)
 	if err != nil || second == nil || second.resultAuth == nil ||
 		!bytes.Equal(second.resultAuth.key[:], secondKey) || !bytes.Equal(first.resultAuth.key[:], firstKey) {
@@ -575,6 +598,7 @@ func TestRetainedResultReviewFreshServiceReopensPersistedResultWithReloadedKey(t
 	if err != nil {
 		t.Fatal(err)
 	}
+	stopped(t, first)
 	second, err := NewService(cfg)
 	if err != nil || second == nil {
 		t.Fatalf("fresh same-key service startup: %v", err)
@@ -593,6 +617,7 @@ func TestRetainedResultReviewFreshServiceReopensPersistedResultWithReloadedKey(t
 	if err := os.WriteFile(keyPath, bytes.Repeat([]byte{0x67}, 32), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	stopped(t, second)
 	third, err := NewService(cfg)
 	if err != nil || third == nil {
 		t.Fatalf("fresh different-key service startup: %v", err)
@@ -706,6 +731,7 @@ func newExecutionRootStartupTestConfig(t *testing.T, stagingRoot string, results
 			RuntimeSupportBinary:       runtimeSupportPath,
 			SPIREWorkloadAPISocketPath: filepath.Join(configDir, "spire", "spire-agent.sock"),
 		},
+		State: esconfig.StateConfig{Dir: newTestStateDir(t)},
 	}
 }
 

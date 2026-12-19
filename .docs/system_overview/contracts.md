@@ -1283,10 +1283,22 @@ Its signed `trust_model` shape:
   `trust_model_unavailable`; either way ES registers no job with Nomad.
   `GET /health` asks the same way and reports the trust model loaded only
   when an admission would have accepted the answer.
-- ES keeps in memory the sequence and the lists of the newest trust model it
-  has accepted. An answer under a higher sequence becomes the newest. An
-  answer under that sequence must carry the same lists. An answer under a
-  lower sequence is refused: a running ES does not go back to older trust.
+- Trust floor: ES keeps its trust floor in its installation database
+  (`.docs/system_overview/configuration.md`, ES, "state"): the highest
+  sequence it has seen, with the digest of the lists it saw under it. Every
+  trust read of ES is judged against the floor: the read at startup, each
+  Prepare, both reads of each Submit, each `GET /health`, and the keyed
+  handoff's reads. An answer under a lower sequence is refused. An answer
+  under the floor's sequence must carry the floor's lists, and a floor that
+  names no lists, as `es state init` and `es state restore` leave it,
+  accepts no answer under its own sequence. An answer under a higher
+  sequence is stored as the new floor, with its lists, before anything uses
+  it; when the write fails, or its outcome is unknown, the answer is refused
+  and ES reads the stored floor again before it judges the next answer. ES
+  does not start under trust older than its floor, so neither a running nor
+  a restarted ES goes back to older trust. Each admission decides under the
+  lists of its own answer; startup and the keyed handoff's view keep the
+  lists they accepted.
   When EGS does not answer, or its answer breaks a rule of this section, the
   admission is refused with 503 `trust_model_unavailable` and ES logs the
   reason on one line. ES has no fallback, neither the v1 route nor lists it
@@ -1308,9 +1320,18 @@ Its signed `trust_model` shape:
   no job. The keyed handoff's own trust reads, the confirmation of a
   delivery and the read that creates its admission view, wait for the EGS
   timeout only; that path has no caller yet.
-- Limits of this rule: the newest sequence lives only in memory, so a
-  restarted ES accepts whatever sequence EGS signs; and a revocation stops no
-  run that ES admitted before it. A Submit whose second read the old EGS
+- Limits of this rule: the floor holds only while the installation database
+  holds it. A database restored from a copy holds the floor of that copy,
+  and a new one starts from the floor it is given, so after a loss or a
+  restore the operator runs `es state restore` with the highest
+  `publication.update_revision` from a record kept off the host
+  (`.docs/system_overview/configuration.md`, ES, "state"). The database is
+  the whole of `state.dir`: ES writes each floor into `es-state.sqlite3`
+  before it uses it, a crash can leave a write that only the
+  `es-state.sqlite3-journal` beside it undoes, and ES refuses a folder
+  that someone other than root or its own user could replace, through the
+  folder or any folder above it. And a revocation
+  stops no run that ES admitted before it. A Submit whose second read the old EGS
   answered before its restart can still send its job to Nomad until the EGS
   timeout plus `nomad.timeout_seconds` (together at most 60 s) after that
   restart, and Nomad can record the job after ES has stopped waiting, for as

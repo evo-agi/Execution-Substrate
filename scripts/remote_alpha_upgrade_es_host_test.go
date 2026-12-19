@@ -440,9 +440,9 @@ func (h *upgradeHost) marked(name string) bool {
 
 // boxStartESConfig is the box's es.json where this upgrade starts: the
 // operator and control-plane example with Nomad at baseURL over plain HTTP,
-// none of the Nomad TLS keys, no workload grants (the box's build predates
-// them), and the Nomad token file and retained-result auth that ES PR #54's
-// upgrade set.
+// none of the Nomad TLS keys, no workload grants and no state folder (the
+// box's build predates both), and the Nomad token file and retained-result
+// auth that ES PR #54's upgrade set.
 func boxStartESConfig(t *testing.T, baseURL string) []byte {
 	t.Helper()
 	data, err := os.ReadFile(repoPath(".examples/config/es.operator_and_control_plane.json"))
@@ -457,6 +457,7 @@ func boxStartESConfig(t *testing.T, baseURL string) []byte {
 	// which ES refuses (contracts.md section 3B).
 	testutil.WithFreshSigningKeys(t, doc)
 	delete(doc, "admission_policy")
+	delete(doc, "state")
 	nomad := doc["nomad"].(map[string]any)
 	nomad["base_url"] = baseURL
 	for _, key := range []string{"server_name", "root_ca_file", "server_spki_sha256"} {

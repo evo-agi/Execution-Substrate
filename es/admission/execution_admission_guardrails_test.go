@@ -2471,6 +2471,7 @@ func TestExecutionSubstrateProductionHasNoA3LeaseRegistryOrPoisonDesign(t *testi
 		"execution-substrate/es/admission:liveSender.owner:*admission.handoffOwner",
 		"execution-substrate/es/admission:liveSender.self:*admission.liveSender",
 		"execution-substrate/es/app:App.mu:sync.RWMutex",
+		"execution-substrate/es/controlstate:sqliteStore.mu:sync.Mutex",
 		"execution-substrate/es/runtimehelper:helperServer.mu:sync.RWMutex",
 	}
 	packageStateSet := make(map[string]bool)
@@ -2570,7 +2571,12 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 				"es/admission/service.go:NewService|zero-initializer":                                       1,
 				"es/admission/service.go:Service.Initialize":                                                4,
 				"es/admission/service.go:Service.currentTrustModel":                                         2,
-				"es/admission/reliable_submit_operational_admission.go:Service.installOperationalAdmission": 4,
+				"es/admission/reliable_submit_operational_admission.go:Service.installOperationalAdmission": 6,
+				// The confirmation holds it only while the trust floor judges its
+				// answer.
+				"es/admission/reliable_submit_operational_admission.go:Service.confirmOperationalAdmission": 2,
+				// Close holds it while it marks the floor to be read again.
+				"es/admission/service.go:Service.Close": 2,
 			},
 		},
 		// The admission state lives in a package of its own behind its own
@@ -2606,14 +2612,73 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 		},
 		{
 			// Only acceptTrustModel compares and moves the sequence of the
-			// newest trust model, together with its lists.
-			label:      "admission protected trust sequence",
+			// newest lists it accepted, together with those lists.
+			label:      "admission protected trust model sequence",
+			importPath: "execution-substrate/es/admission",
+			typeName:   "Service",
+			fieldName:  "trustModelSequence",
+			want: map[string]int{
+				"es/admission/service.go:NewService|zero-initializer": 1,
+				"es/admission/service.go:Service.acceptTrustModel":    2,
+			},
+		},
+		// The trust floor's copy: only holdTrustFloor judges an answer by it
+		// and moves it in memory, and only setTrustFloor replaces it with the
+		// stored floor.
+		{
+			label:      "admission protected trust floor sequence",
 			importPath: "execution-substrate/es/admission",
 			typeName:   "Service",
 			fieldName:  "trustSequence",
 			want: map[string]int{
 				"es/admission/service.go:NewService|zero-initializer": 1,
-				"es/admission/service.go:Service.acceptTrustModel":    5,
+				"es/admission/trust_floor.go:Service.holdTrustFloor":  6,
+				"es/admission/trust_floor.go:Service.setTrustFloor":   1,
+			},
+		},
+		{
+			label:      "admission protected trust floor lists",
+			importPath: "execution-substrate/es/admission",
+			typeName:   "Service",
+			fieldName:  "trustLists",
+			want: map[string]int{
+				"es/admission/service.go:NewService|zero-initializer": 1,
+				"es/admission/trust_floor.go:Service.holdTrustFloor":  2,
+				"es/admission/trust_floor.go:Service.setTrustFloor":   1,
+			},
+		},
+		{
+			label:      "admission protected trust floor lists known",
+			importPath: "execution-substrate/es/admission",
+			typeName:   "Service",
+			fieldName:  "trustListsKnown",
+			want: map[string]int{
+				"es/admission/service.go:NewService|zero-initializer": 1,
+				"es/admission/trust_floor.go:Service.holdTrustFloor":  2,
+				"es/admission/trust_floor.go:Service.setTrustFloor":   1,
+			},
+		},
+		{
+			label:      "admission protected trust floor revision",
+			importPath: "execution-substrate/es/admission",
+			typeName:   "Service",
+			fieldName:  "trustFloorRevision",
+			want: map[string]int{
+				"es/admission/service.go:NewService|zero-initializer": 1,
+				"es/admission/trust_floor.go:Service.holdTrustFloor":  1,
+				"es/admission/trust_floor.go:Service.setTrustFloor":   1,
+			},
+		},
+		{
+			label:      "admission protected trust floor reread",
+			importPath: "execution-substrate/es/admission",
+			typeName:   "Service",
+			fieldName:  "trustFloorStale",
+			want: map[string]int{
+				"es/admission/service.go:NewService|zero-initializer": 1,
+				"es/admission/trust_floor.go:Service.holdTrustFloor":  2,
+				"es/admission/trust_floor.go:Service.setTrustFloor":   1,
+				"es/admission/service.go:Service.Close":               1,
 			},
 		},
 		{
@@ -2812,6 +2877,13 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			admission + "Service.confirmOperationalAdmission|read": 2, admission + "Service.currentOperationalAdmission|read": 1,
 		}},
 		{"Service", "operationalProof", map[string]int{service + "NewService|zero-initializer": 1, admission + "Service.installOperationalAdmission|read": 1}},
+		// The port to the installation database is set once, by the literal
+		// in NewService. Only the trust floor reads and raises the floor
+		// through it, and Close closes it.
+		{"Service", "trustFloor", map[string]int{
+			service + "NewService|initializer": 1, service + "Service.Close|read": 2,
+			"es/admission/trust_floor.go:Service.holdTrustFloor|read": 3,
+		}},
 		// The release of the build is read once, by the literal in NewService,
 		// and enters only the admission content.
 		{"Service", "operationalRelease", map[string]int{
@@ -12440,8 +12512,7 @@ func newAdmissionTestService(t *testing.T, fixture preparedArtifactFixture) (*Se
 	// Each admission asks EGS for the trust model; this synthetic EGS serves
 	// the fixture's. The Service holds it as startup would have accepted it.
 	egs := attachOperationalTrustAuthority(t, &service, fixture.trustModel)
-	accepted := snapshotRuntimeTrustModel(fixture.trustModel)
-	service.trustModel, service.trustSequence = &accepted, egs.current()
+	holdAcceptedTrust(t, &service, fixture.trustModel, egs.current())
 
 	return &service, stagingRoot, resultsRoot
 }

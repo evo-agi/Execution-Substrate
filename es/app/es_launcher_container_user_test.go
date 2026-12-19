@@ -74,10 +74,11 @@ func TestESLauncherContainerUser(t *testing.T) {
 			config := filepath.Join(proof, "es.json")
 			staging := filepath.Join(proof, "es-staging")
 			results := filepath.Join(proof, "es-results")
+			state := filepath.Join(proof, "es-state")
 			data, err := json.Marshal(map[string]any{"execution": map[string]any{
 				"staging_root_dir": staging,
 				"results_root_dir": results,
-			}})
+			}, "state": map[string]any{"dir": state}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -195,6 +196,8 @@ exec "$LAUNCHER_REAL_PYTHON" "$@"
 				// The launcher lists read-write mounts in sorted order.
 				"-v", results+":"+results+":rw",
 				"-v", staging+":"+staging+":rw",
+				// The installation database's folder (state.dir).
+				"-v", state+":"+state+":rw",
 				"-v", config+":"+config+":ro",
 				"execution-substrate/control-plane:supported-local",
 				"/usr/local/bin/es", "-config", config,

@@ -1464,3 +1464,53 @@ var testVerificationPublicKeyHex = func() string {
 	}
 	return hex.EncodeToString(public)
 }()
+
+// state.dir is optional when the config is loaded, and ES refuses to start
+// without it (admission.NewService). When it is given, it is an absolute,
+// clean path, neither inside nor around an execution root.
+func TestStateDirIsOptionalAndOutsideTheExecutionRoots(t *testing.T) {
+	if err := validTestConfig().Validate(); err != nil {
+		t.Fatalf("a config without state.dir: %v", err)
+	}
+	// The values come as es.json gives them.
+	withState := func(t *testing.T, cfg Config, state string) Config {
+		t.Helper()
+		if err := json.Unmarshal([]byte(state), &cfg.State); err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	for _, state := range []string{`{"dir": "relative/es-state"}`, `{"dir": " /abs/path/es-state"}`, `{"dir": "/abs/path/es-state/"}`,
+		`{"dir": "/abs/path/./es-state"}`, `{"dir": "/abs/path/../es-state"}`} {
+		if err := withState(t, validTestConfig(), state).Validate(); err == nil || !strings.Contains(err.Error(), "state.dir must be an absolute path") {
+			t.Fatalf("state %s: %v", state, err)
+		}
+	}
+	data, err := os.ReadFile(testutil.Path(filepath.Join(".examples", "config", "es.json")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if data, err = json.Marshal(testutil.WithFreshSigningKeys(t, doc)); err != nil {
+		t.Fatal(err)
+	}
+	var submit Config
+	if err := json.Unmarshal(data, &submit); err != nil {
+		t.Fatal(err)
+	}
+	if !submit.SubmitConfigured() || submit.State.Dir != "/abs/path/es-state" || submit.Validate() != nil {
+		t.Fatalf("control: the example is not a valid Submit config with state.dir: %q %v", submit.State.Dir, submit.Validate())
+	}
+	for _, state := range []string{`{"dir": "/abs/path/es-staging"}`, `{"dir": "/abs/path/es-staging/state"}`, `{"dir": "/abs/path/es-results/state"}`,
+		`{"dir": "/abs/path"}`, `{"dir": "/"}`} {
+		if err := withState(t, submit, state).Validate(); err == nil || !strings.Contains(err.Error(), "state.dir must be outside execution.") {
+			t.Fatalf("state %s with the execution roots: %v", state, err)
+		}
+	}
+	if err := withState(t, submit, `{"dir": "/abs/path/es-staging-state"}`).Validate(); err != nil {
+		t.Fatalf("control: a sibling whose name starts with a root's name: %v", err)
+	}
+}
