@@ -938,7 +938,8 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"It pulls them from `public.ecr.aws/docker/library`, the copy of the Docker official images on Amazon ECR Public, which serves them under the same digests, and tags each with the name that the tests use",
 		"ECR Public takes one pull a second from a client that has not signed in, so a pull that fails waits and tries again, five tries in all",
 		"It reads the SPIRE value from `scripts/internal/spire_release.sha256`, the pin file that `scripts/72_supported_local_setup.sh` and `scripts/73_supported_local_proof.sh` check SPIRE against, so CI and those scripts accept the same SPIRE file",
-		"The step reads the one line of that file for the SPIRE file as text and sources no script, because it also writes `GITHUB_PATH` and `GITHUB_ENV`: it runs nothing that the self-check does not hold",
+		"The step reads that file as text and sources no script, because it also writes `GITHUB_PATH` and `GITHUB_ENV`: it runs nothing that the self-check does not hold",
+		"Like the scripts' reader, it refuses the file when any line is not a SHA-256, two spaces and a file name, and wants exactly one line for the SPIRE file; an `es/app` test runs the step's lines next to the scripts' reader on the same pin files and wants the same answer",
 		"So the `es/app` integration tests that start a Nomad agent with the Docker driver, and the supported-local setup test that runs Vault and SPIRE, run on that runner",
 		"The job sets `AWS_EC2_METADATA_DISABLED=true`: the runner's EC2 metadata endpoint does not answer, and Nomad's AWS fingerprinter would otherwise fail the client of a test agent",
 		"The tests run in shards, so that the workflow takes about as long as its slowest shard and not as long as all of them together",
@@ -1036,7 +1037,7 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"AWS_EC2_METADATA_DISABLED: \"true\"",
 		"fetch https://releases.hashicorp.com/nomad/2.1.1/nomad_2.1.1_linux_amd64.zip nomad.zip 073084f7690fdaea756ff1eff8b669b25c3a6c17778f19ae0c47606973ed3f39",
 		"fetch https://releases.hashicorp.com/vault/2.2.2/vault_2.2.2_linux_amd64.zip vault.zip 5700edf139113609962fe371af7d2a53de8ecb720d545dc39b43de204515d3c4",
-		"\n          spire_pin=\"$(LC_ALL=C grep -E -x '[0-9a-f]{64}  spire-1\\.14\\.4-linux-amd64-musl\\.tar\\.gz' scripts/internal/spire_release.sha256)\"\n          case \"$spire_pin\" in *$'\\n'*) echo \"::error::scripts/internal/spire_release.sha256 pins spire-1.14.4-linux-amd64-musl.tar.gz more than once\" >&2; exit 1 ;; esac\n          fetch https://github.com/spiffe/spire/releases/download/v1.14.4/spire-1.14.4-linux-amd64-musl.tar.gz spire.tar.gz \"${spire_pin%%  *}\"\n",
+		"\n          if LC_ALL=C grep -E -v -x '[0-9a-f]{64}  [^[:space:]/]+' scripts/internal/spire_release.sha256 >/dev/null; then echo \"::error::scripts/internal/spire_release.sha256 has a line that is not a SHA-256, two spaces and a file name\" >&2; exit 1; fi\n          spire_pin=\"$(LC_ALL=C grep -E -x '[0-9a-f]{64}  spire-1\\.14\\.4-linux-amd64-musl\\.tar\\.gz' scripts/internal/spire_release.sha256)\" || { echo \"::error::scripts/internal/spire_release.sha256 has no line for spire-1.14.4-linux-amd64-musl.tar.gz\" >&2; exit 1; }\n          case \"$spire_pin\" in *$'\\n'*) echo \"::error::scripts/internal/spire_release.sha256 pins spire-1.14.4-linux-amd64-musl.tar.gz more than once\" >&2; exit 1 ;; esac\n          fetch https://github.com/spiffe/spire/releases/download/v1.14.4/spire-1.14.4-linux-amd64-musl.tar.gz spire.tar.gz \"${spire_pin%%  *}\"\n",
 		"echo \"$3  $tools/download/$2\" | sha256sum --check --strict",
 		"run: nomad version && vault version",
 		// The whole function that pulls each test image: by its digest, from
@@ -1112,18 +1113,11 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 			t.Fatalf("%s has %d jobs with a limit of 120 minutes, want %d: each job that runs units of the gate needs room for the gate's limit of 60 minutes", workflow.name, got, workflow.jobs)
 		}
 	}
-	// No line of either workflow sources a file with source or ".": a
-	// sourced script runs inside its step, also in a step that writes
-	// GITHUB_PATH or GITHUB_ENV, and the self-check holds only the workflow
-	// files themselves (backlog CI-SPIRE-SOURCE). The command has to stand
-	// where a command starts: at the start of the line or after "run:", a
-	// control operator, an opening bracket, then, do or else. Comment lines
-	// do not count. It is a text check: the hash of each file holds the rest.
-	sourcing := regexp.MustCompile(`(^|run:\s+|[;&|({]\s*|\b(then|do|else)\s+)(source|\.)\s+\S`)
+	// No line of either workflow sources a file (workflowLineSources).
 	for _, workflow := range []struct{ name, text string }{{".github/workflows/go.yml", ciWorkflow}, {".github/workflows/go-macos.yml", macOSWorkflow}} {
 		for number, line := range strings.Split(workflow.text, "\n") {
-			if trimmed := strings.TrimSpace(line); !strings.HasPrefix(trimmed, "#") && sourcing.MatchString(trimmed) {
-				t.Fatalf("%s:%d sources a file (%q); read what the step needs as text instead, so that the step runs only what the self-check holds", workflow.name, number+1, trimmed)
+			if workflowLineSources(line) {
+				t.Fatalf("%s:%d sources a file (%q); read what the step needs as text instead, so that the step runs only what the self-check holds", workflow.name, number+1, strings.TrimSpace(line))
 			}
 		}
 	}
@@ -16073,4 +16067,93 @@ func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 		"### 3. Restart EGS, then ES",
 		"A revocation takes effect only after EGS restarts and then ES restarts.",
 		"Steps 2 and 6 leave `publication.update_revision` as it is.")
+}
+
+// workflowSourcing finds source or "." where a shell command starts: at the
+// start of the line, after "run:", after a control operator or an opening
+// bracket (; & | ( { and so $( too), or after one of the words then, do,
+// else, if, elif, while, until, time or "!".
+var workflowSourcing = regexp.MustCompile(`(^|run:\s+|[;&|({!]\s*|(^|[\s;&|({])(then|do|else|if|elif|while|until|time)\s+)(source|\.)\s+\S`)
+
+// workflowLineSources reports whether one line of a workflow file sources a
+// file with source or ".". A sourced script runs inside its step, also in a
+// step that writes GITHUB_PATH or GITHUB_ENV, and the self-check holds only
+// the workflow files themselves (backlog CI-SPIRE-SOURCE). Comment lines do
+// not count. It is a best-effort text check (review rule T4): the hash of
+// each workflow file holds every byte, and
+// TestWorkflowSourcingGuardJudgesItsShapes lists the shapes it catches and
+// those it leaves to the hash.
+func workflowLineSources(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	return !strings.HasPrefix(trimmed, "#") && workflowSourcing.MatchString(trimmed)
+}
+
+func TestWorkflowSourcingGuardJudgesItsShapes(t *testing.T) {
+	// Each shape the guard claims, in both forms: source and ".".
+	for _, shape := range []string{
+		"%s x",
+		"  %s x",
+		"run: %s x",
+		"run:   %s x",
+		"a; %s x",
+		"a;%s x",
+		"a & %s x",
+		"a && %s x",
+		"a || %s x",
+		"a | %s x",
+		"(%s x)",
+		"( %s x )",
+		"y=$(%s x)",
+		"{ %s x; }",
+		"if a; then %s x; fi",
+		"for f in a b; do %s x; done",
+		"else %s x",
+		"if %s x; then :; fi",
+		"elif %s x; then :",
+		"while %s x; do :; done",
+		"until %s x; do :; done",
+		"! %s x",
+		"!%s x",
+		"time %s x",
+		"%s\tx",
+		"%s \"$f\"",
+	} {
+		for _, form := range []string{"source", "."} {
+			line := fmt.Sprintf(shape, form)
+			if !workflowLineSources(line) {
+				t.Errorf("the guard misses %q, a shape it claims", line)
+			}
+		}
+	}
+	for _, test := range []struct {
+		line, why string
+		sources   bool
+	}{
+		// Lines that source nothing.
+		{"run: go test ./...", "a path that starts with a dot", false},
+		{"python3 -I -B .github/ci/go_test_gate.py combine", "an argument that starts with a dot", false},
+		{"run: ./scripts/x.sh", "a script run, not sourced", false},
+		{"echo source", "the word source as an argument", false},
+		{"cd .", "a lone dot as an argument", false},
+		{"x.source y", "source inside a word", false},
+		{"a;./x.sh", "a script run after ;, not sourced", false},
+		{"# run: source x", "a comment line", false},
+		{"  # a; . x", "an indented comment line", false},
+		// Shapes left to the workflow's hash: they reach source through
+		// another command or a string, which a line check cannot follow.
+		{"command source x", "through command", false},
+		{"builtin source x", "through builtin", false},
+		{"y=`source x`", "in backticks", false},
+		{"eval 'source x'", "in eval's string", false},
+		{"bash -c 'source x'", "in another shell's string", false},
+		{"BASH_ENV=x bash y", "through BASH_ENV", false},
+		// Text the guard refuses though it sources nothing, so it fails
+		// closed: a trailing comment, or a control word inside a string.
+		{"echo hi # ; source x", "a trailing comment", true},
+		{"echo \"and do . this\"", "a control word in a string", true},
+	} {
+		if got := workflowLineSources(test.line); got != test.sources {
+			t.Errorf("workflowLineSources(%q) = %v, want %v (%s)", test.line, got, test.sources, test.why)
+		}
+	}
 }

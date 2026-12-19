@@ -83,7 +83,7 @@ ROOT_STEP = os.path.join(HERE, "go_test_as_root.py")
 WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go.yml")
 # SHA-256 of that file as it was last reviewed. See
 # test_the_workflow_file_is_the_text_that_was_reviewed.
-WORKFLOW_SHA256 = "dbaa7247871d0f9ac0dab471f09262c987668de63169a9f77e37bac7f2c38701"
+WORKFLOW_SHA256 = "8e29b4c3ff757923532c92ff51391ef2b5b4200296aaecb23e73b84a4baf2ad9"
 # The workflow that runs the gate on macOS, and its SHA-256 as it was last
 # reviewed. See MacOSWorkflowKeepsWhatTheGateDependsOn.
 MACOS_WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go-macos.yml")
@@ -4608,6 +4608,17 @@ class CombinePassesADraftOnlyWhenItsGateWasSkipped(unittest.TestCase):
                 result = run_shards(SHARDED, SHARDED_LIST, shards, names=[], jobs=JOBS_SKIPPED, event=DRAFT)
                 self.assertEqual(result.combined, 2, result.combine_output)
                 self.assertRegex(result.combine_output, r"(?m)^::error::test gate list: .*" + re.escape(reason))
+                self.assertNotIn("a draft pull request", result.combine_output)
+
+    def test_a_draft_is_refused_a_wrong_list_as_any_run(self):
+        # The same holds for the list: a draft whose list is wrong ends with
+        # status 2, and combine names the list's problem, not the draft.
+        for listing, why in (("synth/a Test.*\n", "a pattern in place of a test name"),
+                             ("synth/a TestListed\nsynth/a TestListed\n", "a repeated entry")):
+            with self.subTest(why=why):
+                result = run_shards(SHARDED, listing, SHARDED_SHARDS, names=[], jobs=JOBS_SKIPPED, event=DRAFT)
+                self.assertEqual(result.combined, 2, result.combine_output)
+                self.assertRegex(result.combine_output, r"(?m)^::error::test gate list: ")
                 self.assertNotIn("a draft pull request", result.combine_output)
 
     def test_a_draft_whose_gate_ran_and_passed_passes_on_its_records(self):

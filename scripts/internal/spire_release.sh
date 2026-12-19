@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 
 # The SPIRE release files that this repository may unpack, and the check that
-# a file is one of them. scripts/72_supported_local_setup.sh,
-# scripts/73_supported_local_proof.sh and the CI workflow source this file. It
-# has no top-level effects besides setting SPIRE_RELEASE_PIN_FILE.
+# a file is one of them. scripts/72_supported_local_setup.sh and
+# scripts/73_supported_local_proof.sh source this file; the CI workflow reads
+# spire_release.sha256 as text (.github/workflows/go.yml). It has no
+# top-level effects besides setting SPIRE_RELEASE_PIN_FILE.
 #
 # spire_release.sha256, next to this file, holds one line per release file, in
 # the form of the release's own checksum file
