@@ -1331,10 +1331,7 @@ The following seams remain open:
 - bootstrap exception;
 - caller namespace refinement beyond authenticated identity;
 - how the claim and tombstone caps are set, and the default retention window;
-- the rest of the 202 answer: the field that carries the response schema
-  identifier, which waits on how ES names its schema fields
-  ([naming rules](../system_overview/naming.md) section 8), and the fields of
-  the receipt;
+- the fields of the 202 answer's receipt;
 - whether the keyed 202 answer carries the run's authority handoff;
 - later Coordinator consumer mapping.
 
@@ -1352,8 +1349,10 @@ guards every production reference.
 Every answer to a keyed submit has two levels. `submission_outcome` is the
 class the caller acts on and takes `accepted`, `pending`, `unknown` or
 `rejected`. `code` names the specific cause of every refusal, as every ES
-error code does; a 202 answer has no `code`. A 202 answer uses the response
-schema `execution-substrate.reliable-submit-response/v1`; a refusal keeps ES's
+error code does; a 202 answer has no `code`. A 202 answer names its format in
+a `schema` object,
+`"schema": {"name": "execution-substrate.reliable-submit-response", "version": "v1"}`
+([naming rules](../system_overview/naming.md) section 5); a refusal keeps ES's
 error body (`success`, `error`, `code`) and adds `submission_outcome`. The one
 exception is the caller-authorization refusal, which comes before the request
 is read and carries no `submission_outcome`. A 202 answer keeps
@@ -1363,8 +1362,7 @@ is read and carries no `submission_outcome`. A 202 answer keeps
 names its run in a `run` object: `run.id` is the run's ID, and `run.authority`
 holds the run's authority handoff where the answer carries one. `run.id` is
 disclosed only to the same authorized caller and only after assignment. The
-field that carries the response schema identifier and the fields of the
-receipt are still open (section 17).
+fields of the receipt are still open (section 17).
 
 | `submission_outcome` | Meaning for this body and key | Caller action |
 | --- | --- | --- |

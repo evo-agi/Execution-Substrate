@@ -1649,9 +1649,9 @@ assignment, before execution-package staging, before Nomad registration, and
 before fallback to current unkeyed submit.
 
 Section 18 of that target contract selects some public response field names
-(the response schema identifier, `submission_outcome`, the 202 answer's
-`success`, `receipt` and `run` object, and the refusal body; the field that
-carries the schema identifier and the receipt's fields stay open), recovery by
+(the response schema identifier and the `schema` object that carries it,
+`submission_outcome`, the 202 answer's `success`, `receipt` and `run` object,
+and the refusal body; the receipt's fields stay open), recovery by
 resend with no recovery route, the state-path configuration key,
 TTL and tombstone handling (how the caps are set and the default retention
 window stay open), the HTTP status mapping, the public error codes and
