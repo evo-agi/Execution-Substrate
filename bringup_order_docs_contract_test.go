@@ -258,16 +258,23 @@ func bringUpOrderProblems(script, runbook string) []string {
 }
 
 // bringUpListItem reports whether text starts with a Markdown list item:
-// "-", "*" or "+", or one to nine digits and "." or ")", then a space.
+// "-", "*" or "+", or one to nine digits and "." or ")", then a space, a tab
+// or the end of the line (CommonMark lets an item start on its next line).
 func bringUpListItem(text string) bool {
-	if len(text) > 1 && strings.ContainsRune("-*+", rune(text[0])) && text[1] == ' ' {
-		return true
+	if len(text) > 0 && strings.ContainsRune("-*+", rune(text[0])) {
+		return bringUpListMarkerEnds(text, 1)
 	}
 	digits := 0
 	for digits < len(text) && digits < 10 && text[digits] >= '0' && text[digits] <= '9' {
 		digits++
 	}
-	return digits >= 1 && digits <= 9 && len(text) > digits+1 && (text[digits] == '.' || text[digits] == ')') && text[digits+1] == ' '
+	return digits >= 1 && digits <= 9 && len(text) > digits && (text[digits] == '.' || text[digits] == ')') && bringUpListMarkerEnds(text, digits+1)
+}
+
+// bringUpListMarkerEnds reports whether the list marker that ends before
+// text[end] is followed by a space, a tab or the end of its line.
+func bringUpListMarkerEnds(text string, end int) bool {
+	return end == len(text) || text[end] == ' ' || text[end] == '\t' || text[end] == '\n'
 }
 
 func containsString(list []string, s string) bool {
@@ -392,6 +399,14 @@ func TestBringUpOrderCheckRefusesEachDrift(t *testing.T) {
 		{"runbook adds a numbered item inside the list", script, strings.Replace(runbook, "- verifies Docker readiness (`docker info`)\n", "- verifies Docker readiness (`docker info`)\n1. starts CGS and waits for it\n", 1), "neither a \"- \" bullet nor indented under one"},
 		{"runbook adds a '*' bullet after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n* starts CGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
 		{"runbook adds a numbered item after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n10) starts CGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
+		{"runbook adds a '+' bullet after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n+ starts CGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
+		{"runbook adds a '1.' item after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n1. starts CGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
+		{"runbook adds a '-' and a tab after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n-\tstarts CGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
+		{"runbook adds an item that starts on its next line after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n-\n  starts CGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
+		{"runbook adds a tab-indented line after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n\tstarts CGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
+		{"runbook adds a space-indented line after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n   starts CGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
+		{"runbook ends with an empty item after a blank line", script, runbook[:strings.Index(runbook, "submit-ready\n\nNote:")+len("submit-ready\n")] + "\n-", "goes on after a blank line"},
+		{"runbook adds a '*' item one space in, inside the list", script, strings.Replace(runbook, "- verifies Docker readiness (`docker info`)\n", "- verifies Docker readiness (`docker info`)\n * starts CGS and waits for it\n", 1), "neither a \"- \" bullet nor indented under one"},
 		{"a fi outside the profile switch", insertBefore(script, esStart, "  fi\n"), runbook, "a fi outside the profile switch"},
 		{"a second cmd_up", script + "\ncmd_up() {\n  check_docker_ready\n}\n", runbook, "want one cmd_up"},
 	} {

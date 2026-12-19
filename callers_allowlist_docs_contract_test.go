@@ -519,6 +519,7 @@ func TestCallersListCheckRefusesEachDrift(t *testing.T) {
 		{"the setup gives AGS a second authorization key", doc, examples, withScript("scripts/72_supported_local_setup.sh", "    \"signer\": ags_signer,\n}\n", "    \"signer\": ags_signer,\n    \"authorization\": dict(ars_cfg[\"authorization\"]),\n}\n"), "is there 1 times, want 0"},
 		{"the setup replaces ES's authorization before it writes the configs", doc, examples, withScript("scripts/72_supported_local_setup.sh", "# ags.json and egs.json hold this install's private signing keys, so every\n", "es_cfg[\"authorization\"] = ars_cfg[\"authorization\"]\n# ags.json and egs.json hold this install's private signing keys, so every\n"), "is there 1 times, want 0"},
 		{"the operator bullet names the proof too", replaced(doc, "  - the default example configs `.examples/config/ags.json`,\n", "  - the configs of each proof that `scripts/73_supported_local_proof.sh` runs;\n  - the default example configs `.examples/config/ags.json`,\n"), examples, scripts, "names scripts/73_supported_local_proof.sh under [\"operator/local\"]"},
+		{"the user bullet names the setup", replaced(doc, "- `user/<name>`, ", "- `user/<name>`, as `scripts/72_supported_local_setup.sh setup` writes it, "), examples, scripts, "names scripts/72_supported_local_setup.sh under user/<name>"},
 		{"a bullet without its closing backtick", replaced(doc, "- `user/<name>`, one entry more", "- `user/<name>, one entry more"), examples, scripts, "has no closing backtick"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
