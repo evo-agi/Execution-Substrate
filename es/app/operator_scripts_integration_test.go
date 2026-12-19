@@ -295,6 +295,7 @@ acl {
 server {
   enabled = true
   bootstrap_expect = 1
+`+supportedNomadServerJobGCThreshold+`
 }
 client {
   enabled = true
