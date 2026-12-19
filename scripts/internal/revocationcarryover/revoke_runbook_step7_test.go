@@ -34,9 +34,14 @@ const (
 )
 
 // step7 returns step 7 of the Revoke runbook and its fenced code blocks.
+// Step 7 ends at the next step's heading or the next section, whichever
+// comes first.
 func step7(t *testing.T) (string, []string) {
 	t.Helper()
 	section := testutil.Section(t, testutil.Read(t, revokeRunbookPath), step7Start, "\n## ")
+	if next := strings.Index(section, "\n### "); next >= 0 {
+		section = section[:next]
+	}
 	var blocks []string
 	for _, m := range regexp.MustCompile("(?ms)^```bash\n(.*?)\n```$").FindAllStringSubmatch(section, -1) {
 		blocks = append(blocks, m[1])

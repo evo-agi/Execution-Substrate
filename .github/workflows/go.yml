@@ -141,11 +141,18 @@ jobs:
       # and the list names them with "skips-itself". This step builds the
       # test binary of that package as the user of this job, runs exactly
       # those tests once through "sudo -n" with an emptied environment, and
-      # fails unless each of them passes. It is the only use of sudo in this
-      # job, and the only step of the workflow in which a test runs as root.
-      # Only the test binary runs as root. go_test_as_root.py gives the rules.
+      # fails unless each of them passes. It and the next step are the only
+      # uses of sudo in this job, and the only steps of the workflow in which
+      # a test runs as root. Only the test binary runs as root.
+      # go_test_as_root.py gives the rules.
       - name: Listed tests pass as root
         run: python3 -I -B .github/ci/go_test_as_root.py "$ENVIRONMENT_ONLY_TESTS" execution-substrate/scripts
+
+      # The same for the package execution-substrate/ags/config: its test of
+      # the revocation runbook's step 8 in a kernel sandbox needs mounts in a
+      # new mount namespace, which the runner refuses its user.
+      - name: Listed tests of ags/config pass as root
+        run: python3 -I -B .github/ci/go_test_as_root.py "$ENVIRONMENT_ONLY_TESTS" execution-substrate/ags/config
 
   # The test gate, in shards. Each shard is one job that runs some units of
   # the gate one after another: a run of one package, or the runs and checks
