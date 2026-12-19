@@ -373,7 +373,7 @@ func (c StateConfig) Validate(field string, cfg Config) error {
 	if strings.ContainsRune(c.Dir, 0) {
 		return fmt.Errorf("%s.dir must not contain a NUL character", field)
 	}
-	if strings.ContainsFunc(c.Dir, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+	if strings.ContainsFunc(c.Dir, unicode.IsControl) {
 		return fmt.Errorf("%s.dir must not contain a control character, such as a line break or a tab", field)
 	}
 	// encoding/json reads bytes that are not UTF-8, and an escaped lone

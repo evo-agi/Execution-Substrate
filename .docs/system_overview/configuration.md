@@ -818,8 +818,13 @@ database rather than a second store.
   between hosts: each is an allowed file system to ES, two ES could then write
   their floors over each other, and a sync could put an older floor back.
   Never keep `state.dir` there. In a VM, keep `state.dir` on the VM's own
-  disk, never on a folder shared with its host. On tmpfs, which a reboot
-  empties, ES then finds no database and refuses to start.
+  disk, never on a folder shared with its host. For the same reason ES refuses
+  to start in a container on Docker Desktop for macOS, which is not a
+  supported host: Docker Desktop runs the container in a Linux VM, which sees
+  a `state.dir` on the Mac through a folder shared with the Mac (virtiofs or
+  gRPC FUSE), so the Mac's processes and the VM's could both open the
+  database. On tmpfs, which a reboot empties, ES then finds no database and
+  refuses to start.
 - Keep a record of the highest `publication.update_revision` off the host,
   with each change of EGS's `runtime_trust`: the restore rule below needs it.
 - Restore rule: after the database is restored from a copy, or the host is

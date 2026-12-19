@@ -60,6 +60,15 @@ func TestESLauncherChecksStateDirOnTheHost(t *testing.T) {
 		{name: "a state.dir with a tab is refused", arrange: func(t *testing.T, l esLauncherStateLayout) string {
 			return l.parent + "/es\tstate"
 		}, refusal: "contains a control character, such as a line break or a tab: name the folder of ES's installation database by a path without one"},
+		// Check 07 of ES #160: a C1 control character, here NEL (U+0085),
+		// is a control character too.
+		{name: "a state.dir with a C1 control character is refused", arrange: func(t *testing.T, l esLauncherStateLayout) string {
+			nel := l.parent + "/es-\u0085state"
+			if err := os.Mkdir(nel, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return nel
+		}, refusal: "ES start refused: state.dir in {proof}/es.json contains a control character, such as a line break or a tab: name the folder of ES's installation database by a path without one"},
 		{name: "a state.dir with a colon is refused", arrange: func(t *testing.T, l esLauncherStateLayout) string {
 			colon := filepath.Join(l.parent, "es:state")
 			if err := os.Mkdir(colon, 0o700); err != nil {

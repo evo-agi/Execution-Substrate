@@ -1496,9 +1496,12 @@ func TestStateDirIsOptionalAndOutsideTheExecutionRoots(t *testing.T) {
 	}
 	// RT4-N2 (red-team 04 of ES #160): a control character is refused too,
 	// a line break above all, which would end the launcher's mount line
-	// (scripts/05_start_es.sh); a space or a colon is not one.
+	// (scripts/05_start_es.sh); a space or a colon is not one. Check 07 of
+	// ES #160: the C1 controls, U+0080 to U+009F, are control characters
+	// too.
 	for _, state := range []string{`{"dir": "/abs/path/es-state\n"}`, `{"dir": "/abs/path/es\tstate"}`, `{"dir": "/abs/path/es-state\r"}`,
-		`{"dir": "/abs/\u001b/es-state"}`, `{"dir": "/abs/path/es-state\u007f"}`, `{"dir": "/abs/\u0001/es-state"}`} {
+		`{"dir": "/abs/\u001b/es-state"}`, `{"dir": "/abs/path/es-state\u007f"}`, `{"dir": "/abs/\u0001/es-state"}`, `{"dir": "/abs/\u001f/es-state"}`,
+		`{"dir": "/abs/path/es-state\u0085"}`, `{"dir": "/abs/\u0080/es-state"}`, `{"dir": "/abs/\u009f/es-state"}`} {
 		if err := withState(t, validTestConfig(), state).Validate(); err == nil || err.Error() != "state.dir must not contain a control character, such as a line break or a tab" {
 			t.Fatalf("state %s: %v", state, err)
 		}

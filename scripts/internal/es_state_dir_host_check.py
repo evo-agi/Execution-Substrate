@@ -22,6 +22,7 @@ import os
 import re
 import stat
 import sys
+import unicodedata
 
 GUIDE = '.docs/system_overview/configuration.md, "state"'
 UID = re.compile(r"[0-9]{1,10}\Z", re.ASCII)
@@ -45,7 +46,7 @@ def state_dir_of(config_path: str) -> str:
         raise Refusal(f"state.dir is not set in {config_path}: ES keeps its trust floor there; set it and run `es state init` once ({GUIDE})")
     if "\x00" in state_dir:
         raise Refusal(f"state.dir in {config_path} contains a NUL character, which no path on this host can hold: name the folder of ES's installation database ({GUIDE})")
-    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in state_dir):
+    if any(unicodedata.category(char) == "Cc" for char in state_dir):
         raise Refusal(f"state.dir in {config_path} contains a control character, such as a line break or a tab: name the folder of ES's installation database by a path without one ({GUIDE})")
     # ES (Go) reads an escaped lone surrogate such as \udc80 as U+FFFD, the
     # host check would read it as a byte that is not UTF-8, and Docker as
