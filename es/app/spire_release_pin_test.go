@@ -777,6 +777,8 @@ func TestCIReadsTheSPIREPinFileAsTheScriptsDo(t *testing.T) {
 		{"the other order", arm64 + "\n" + amd64 + "\n", true},
 		{"only the amd64 line", amd64 + "\n", true},
 		{"no final newline", amd64 + "\n" + arm64, true},
+		{"another file whose name starts with the amd64 name", amd64 + "\n" + pins[spireTestARM64Asset] + "  " + spireTestAMD64Asset + ".sig\n", true},
+		{"only that other file", pins[spireTestARM64Asset] + "  " + spireTestAMD64Asset + ".sig\n", false},
 		{"a comment line", amd64 + "\n" + arm64 + "\n# pins\n", false},
 		{"another line with a bad hash", amd64 + "\nZZZZ  " + spireTestARM64Asset + "\n", false},
 		{"a blank line", amd64 + "\n\n" + arm64 + "\n", false},

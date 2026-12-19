@@ -52,7 +52,12 @@ func TestClientHelpersDocsSentences(t *testing.T) {
 			"The macOS workflow `go-macos.yml`, whose required check is \"test on macOS\", runs only in the merge queue and on pull requests that are not drafts; on a draft that check passes without running a test.",
 			"It runs `TestClientScriptsRunUnderTheBashOfMacOS`, which parses every numbered script a caller may run on a Mac, and every file one of them sources, with that runner's `/bin/bash` (bash 3.2), and runs the client helpers with it against a stand-in `curl`;",
 			"`TestClientHelpersRunAgainstStandInServices` runs the same helper checks with the runner's `bash` on both workflows.",
+			"**2026-12-19:** Test Evidence says that the macOS workflow runs only in the merge queue and on pull requests that are not drafts, where a draft's \"test on macOS\" passes without running a test (PR #153).",
 			"**2026-12-11:** the helpers and the bring-up health checks read the caller's certificate and key from `CALLER_CERT` and `CALLER_KEY`, which replace `OPERATOR_CERT` and `OPERATOR_KEY`, so step 2 exports the new names; the input category's label is now `invalid input`, the policy row says that the operator adds or changes a workload grant, and the auth row no longer assumes the operator identity; the helpers parse and run under the `/bin/bash` that macOS ships, bash 3.2, which `scripts/internal/bringup.sh` failed to parse before (PR #119).",
+		},
+		".runbooks/system/Governed Execution ES Remote Alpha User Identity.md": {
+			"The macOS workflow `go-macos.yml`, whose required check is \"test on macOS\", runs only in the merge queue and on pull requests that are not drafts; on a draft that check passes without running a test.",
+			"**2026-12-19:** Test Evidence says that the macOS workflow runs only in the merge queue and on pull requests that are not drafts, where a draft's \"test on macOS\" passes without running a test (PR #153).",
 		},
 		"README.md": {
 			"For those operator-facing helpers, the caller credentials are `CALLER_CERT` and `CALLER_KEY`, the certificate and key of the caller identity they call AGS and ES as;",

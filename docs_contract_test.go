@@ -16070,10 +16070,13 @@ func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 }
 
 // workflowSourcing finds source or "." where a shell command starts: at the
-// start of the line, after "run:", after a control operator or an opening
-// bracket (; & | ( { and so $( too), or after one of the words then, do,
-// else, if, elif, while, until, time or "!".
-var workflowSourcing = regexp.MustCompile(`(^|run:\s+|[;&|({!]\s*|(^|[\s;&|({])(then|do|else|if|elif|while|until|time)\s+)(source|\.)\s+\S`)
+// start of the line, after "run:" (also with the value in quotes), after a
+// control operator, an opening bracket (; & | ( { and so $( too) or the ")"
+// that ends a case pattern, or after one of the words then, do, else, if,
+// elif, while, until, time or "!"; and there also after any assignments
+// (NAME=value) and redirections (2>/dev/null, >out, 2>&1) that come before
+// the command.
+var workflowSourcing = regexp.MustCompile(`(^|run:\s+["']?|[;&|({!)]\s*|(^|[\s;&|({])(then|do|else|if|elif|while|until|time)\s+)((\w+=\S*|[0-9]*[<>]+&?\S*)\s+)*(source|\.)\s+\S`)
 
 // workflowLineSources reports whether one line of a workflow file sources a
 // file with source or ".". A sourced script runs inside its step, also in a
@@ -16117,6 +16120,18 @@ func TestWorkflowSourcingGuardJudgesItsShapes(t *testing.T) {
 		"time %s x",
 		"%s\tx",
 		"%s \"$f\"",
+		"X=1 %s x",
+		"LC_ALL=C %s x",
+		"A=1 B=2 %s x",
+		"a; X=1 %s x",
+		"2>/dev/null %s x",
+		">out %s x",
+		"a && 2>&1 %s x",
+		"a) %s x ;;",
+		"*) %s x",
+		"case $v in a) %s x;; esac",
+		"run: \"%s x\"",
+		"run: '%s x'",
 	} {
 		for _, form := range []string{"source", "."} {
 			line := fmt.Sprintf(shape, form)
@@ -16147,10 +16162,14 @@ func TestWorkflowSourcingGuardJudgesItsShapes(t *testing.T) {
 		{"eval 'source x'", "in eval's string", false},
 		{"bash -c 'source x'", "in another shell's string", false},
 		{"BASH_ENV=x bash y", "through BASH_ENV", false},
+		{"\\source x", "a quoted command name", false},
+		{"\"source\" x", "a quoted command name", false},
+		{"'.' x", "a quoted command name", false},
 		// Text the guard refuses though it sources nothing, so it fails
 		// closed: a trailing comment, or a control word inside a string.
 		{"echo hi # ; source x", "a trailing comment", true},
 		{"echo \"and do . this\"", "a control word in a string", true},
+		{"echo $(pwd) . x", "a closing bracket before a dot argument", true},
 	} {
 		if got := workflowLineSources(test.line); got != test.sources {
 			t.Errorf("workflowLineSources(%q) = %v, want %v (%s)", test.line, got, test.sources, test.why)
