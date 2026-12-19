@@ -584,6 +584,47 @@ func (h *rotationHost) snapshot() map[string][]byte {
 	return out
 }
 
+// sameAfterRollback reports whether got, the files after a rollback that
+// put egs.json back, are before, the files before the rotation: each byte
+// for byte, except that egs.json holds the document before the rotation
+// with publication.update_revision two above it, one above the rotation's.
+// ES refuses trust under a revision it has seen
+// (.docs/system_overview/contracts.md, section 8, "Trust floor"), so a
+// rollback puts the old lists back under a revision ES has not seen.
+func sameAfterRollback(t *testing.T, got, before map[string][]byte) bool {
+	t.Helper()
+	if len(got) != len(before) {
+		return false
+	}
+	for name, want := range before {
+		if name != "egs" && !bytes.Equal(got[name], want) {
+			return false
+		}
+	}
+	decode := func(data []byte) (map[string]any, int64, bool) {
+		var doc map[string]any
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.UseNumber()
+		if decoder.Decode(&doc) != nil {
+			return nil, 0, false
+		}
+		publication, _ := doc["publication"].(map[string]any)
+		number, _ := publication["update_revision"].(json.Number)
+		revision, err := number.Int64()
+		if err != nil {
+			return nil, 0, false
+		}
+		delete(publication, "update_revision")
+		return doc, revision, true
+	}
+	wantDoc, wantRevision, ok := decode(before["egs"])
+	if !ok {
+		t.Fatal("control: egs.json before the rotation has no publication.update_revision")
+	}
+	gotDoc, gotRevision, ok := decode(got["egs"])
+	return ok && gotRevision == wantRevision+2 && reflect.DeepEqual(gotDoc, wantDoc)
+}
+
 func (h *rotationHost) calls(prefix string) []string {
 	data, err := os.ReadFile(filepath.Join(h.state, "calls.log"))
 	if err != nil && !os.IsNotExist(err) {
@@ -1043,7 +1084,7 @@ func TestSigningKeyRotationRollsBack(t *testing.T) {
 			if failure, _ := report["failure"].(string); !strings.Contains(failure, tc.failure) {
 				t.Fatalf("apply failed with %q, want it to name %q", failure, tc.failure)
 			}
-			if !reflect.DeepEqual(h.snapshot(), before) {
+			if !sameAfterRollback(t, h.snapshot(), before) {
 				t.Fatal("the configs or the index are not the ones before the rotation after the rollback")
 			}
 			for name, rel := range map[string]string{"ags": rotationConfigPaths["ags"], "index": rotationIndex} {
@@ -1144,7 +1185,7 @@ func TestSigningKeyRotationRechecksEachConfigBeforeWritingIt(t *testing.T) {
 		t.Fatal("apply wrote over the es.json someone changed while it ran")
 	}
 	after["es"] = before["es"]
-	if !reflect.DeepEqual(after, before) {
+	if !sameAfterRollback(t, after, before) {
 		t.Fatal("the rollback did not put egs.json, ags.json and the index back")
 	}
 	if left := h.tempFiles(); len(left) != 0 {
@@ -1166,7 +1207,7 @@ func TestSigningKeyRotationRollbackCommand(t *testing.T) {
 	if code != 0 || result["result"] != "rolled_back" {
 		t.Fatalf("rollback exit %d result %v steps %v\nstderr %s", code, result["result"], result["rollback_steps"], stderr)
 	}
-	if !reflect.DeepEqual(h.snapshot(), before) {
+	if !sameAfterRollback(t, h.snapshot(), before) {
 		t.Fatal("rollback did not put the configs and the index back")
 	}
 	for _, rel := range rotationConfigPaths {
@@ -1814,7 +1855,7 @@ func TestSigningKeyRotationSignalsRollBack(t *testing.T) {
 			if code != 1 || report["result"] != "rolled_back" || !strings.Contains(fmt.Sprint(report["failure"]), "SIG"+sig) {
 				t.Fatalf("apply exit %d result %v failure %v\nstderr %s", code, report["result"], report["failure"], stderr)
 			}
-			if !reflect.DeepEqual(h.snapshot(), before) {
+			if !sameAfterRollback(t, h.snapshot(), before) {
 				t.Fatal("the signal did not put the configs and the index back")
 			}
 			h.requireReady()
@@ -1878,7 +1919,7 @@ func TestSigningKeyRotationAfterAKill(t *testing.T) {
 			if got := h.tempFiles(); len(got) != 0 {
 				t.Fatalf("rollback left %v", got)
 			}
-			if !reflect.DeepEqual(h.snapshot(), before) {
+			if !sameAfterRollback(t, h.snapshot(), before) {
 				t.Fatal("rollback after the kill did not put the configs and the index back")
 			}
 			h.requireReady()
@@ -1941,7 +1982,7 @@ func TestSigningKeyRotationRollbackTriesEveryStep(t *testing.T) {
 	if code != 1 || report["result"] != "rolled_back_unhealthy" {
 		t.Fatalf("apply exit %d result %v steps %v\nstderr %s", code, report["result"], report["rollback_steps"], stderr)
 	}
-	if !reflect.DeepEqual(h.snapshot(), before) {
+	if !sameAfterRollback(t, h.snapshot(), before) {
 		t.Fatal("the rollback did not put the configs and the index back")
 	}
 	calls := h.serviceCalls()
@@ -1977,7 +2018,7 @@ func TestSigningKeyRotationRollbackNamesAFailedStepEvenWhenTheServicesAnswer(t *
 	if after, ok := report["after_rollback"].(map[string]any); !ok || len(after) == 0 {
 		t.Fatalf("the rollback did not record that the services answer: %v", report["after_rollback"])
 	}
-	if !reflect.DeepEqual(h.snapshot(), before) {
+	if !sameAfterRollback(t, h.snapshot(), before) {
 		t.Fatal("the rollback did not put the configs and the index back")
 	}
 }
@@ -2071,7 +2112,7 @@ func TestSigningKeyRotationTempFileRefusesAPlantedLink(t *testing.T) {
 	if got, _ := os.ReadFile(target); string(got) != "untouched" {
 		t.Fatal("apply wrote the empty index through the planted link")
 	}
-	if !reflect.DeepEqual(h.snapshot(), before) {
+	if !sameAfterRollback(t, h.snapshot(), before) {
 		t.Fatal("the rollback did not put the configs and the index back")
 	}
 	if left := h.tempFiles(); len(left) != 0 {
