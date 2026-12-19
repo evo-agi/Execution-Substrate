@@ -8,10 +8,12 @@ Bring up the current bounded governed system through one operator path and verif
 
 `AGS publish -> ARS -> ES prepare -> ES submit -> Nomad -> Docker -> ES lifecycle`
 
-The preferred operator path is now:
+The owner retired the Mac VM as an ES host on 2026-12-18, and no host is qualified for the supported-local path below now; its steps stay here while its scripts are in the repository ([host qualification](../../.docs/system_overview/supported_linux_host_qualification.md) section 5). The Remote Alpha host has its own runbooks.
+
+The preferred operator path on the Mac VM was:
 
 - repo-owned supported-local proof environment setup inside the guest: `scripts/72_supported_local_setup.sh setup`
-- canonical supported-local proof wrapper on this Mac: `scripts/73_supported_local_proof.sh run`
+- supported-local proof wrapper for the Mac VM: `scripts/73_supported_local_proof.sh run`
 - inside that wrapper, clean supported-host qualification still happens first: `BRINGUP_PROFILE=prepare-only scripts/01_bringup.sh up`, then `BRINGUP_PROFILE=full scripts/01_bringup.sh check`
 - inside that wrapper, the canonical higher-value proof workload is now the bounded runtime-identity Vault-login path through `scripts/60_execute_loop.sh`
 - bounded local fallback bootstrap when the repo must manage Nomad itself: `BRINGUP_PROFILE=full scripts/01_bringup.sh up`
@@ -72,7 +74,7 @@ That helper does **not** override host-admin reality:
 - if it had to add the current user to the `docker` group, log out and back in before treating the host as ready for repo scripts
 - if `nomad.service` still cannot start cleanly or natural `cpu.totalcompute` remains `0`, treat the VM as not yet supported and investigate at the host/service layer before using the main operator path
 - if the root-managed non-`-dev` service is up but the node still reports `cpu.totalcompute=0`, inspect host capability by behavior: no readable `cpufreq` sysfs files, no `/proc/cpuinfo` `cpu MHz`, and SMBIOS processor `Current Speed: Unknown` means the guest is not exposing the CPU-frequency data Nomad needs for natural schedulability
-- on the current Apple Silicon Mac, Lima `qemu` + Ubuntu 24.04 arm64 now qualifies under the real `nomad.service` path without override, while the investigated Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles remain unsupported because natural `cpu.totalcompute` stays `0`
+- on the Apple Silicon Mac that was the supported local reference host until 2026-12-18, Lima `qemu` + Ubuntu 24.04 arm64 qualified under the real `nomad.service` path without override, while the investigated Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles did not, because natural `cpu.totalcompute` stayed `0`
 
 ### Required data assumptions
 
@@ -115,7 +117,7 @@ go run ./scripts/internal/signingkeygen ags /abs/path/private/ags-signer.json
 go run ./scripts/internal/signingkeygen egs /abs/path/private/egs-signer.json
 ```
 
-Each command prints the key's public part. Put the AGS one into the ES `verification` entries `provenance`, `derivation_attestation` and `workload_identity_binding`, the EGS one into `verification.trust_model`, and the AGS `key_id` into the EGS `runtime_trust.signer_policy.allowed_signers`. `ags.json` and `egs.json` now hold private keys: make each readable only by the account that runs its service (for example `chmod 0600`), since AGS and EGS refuse to start on a config other users can read. Remove the two key files once the configs hold the keys. `scripts/72_supported_local_setup.sh` does all of this itself.
+Each command prints the key's public part. Put the AGS one into the ES `verification` entries `provenance`, `derivation_attestation` and `workload_identity_binding`, the EGS one into `verification.trust_model`, the AGS `key_id` into the EGS `runtime_trust.signer_policy.allowed_signers`, and the same AGS `key_id` into the `signer_key_id` of every rule in the ES `admission_policy.workload_grants.rules`: ES refuses at startup a rule whose `signer_key_id` is not `verification.provenance.key_id`, and the template's rules name the template key `ags-key-1`. `ags.json` and `egs.json` now hold private keys: make each readable only by the account that runs its service (for example `chmod 0600`), since AGS and EGS refuse to start on a config other users can read. Remove the two key files once the configs hold the keys. `scripts/72_supported_local_setup.sh` does all of this itself.
 
 For the clean supported-host path, use `BRINGUP_PROFILE=prepare-only scripts/01_bringup.sh up` for the control plane and `BRINGUP_PROFILE=full scripts/01_bringup.sh check` against the already-running pre-managed Nomad endpoint.
 
@@ -156,7 +158,7 @@ export ARS_READ_KEY="/abs/path/execution-client-key.pem"
 
 `scripts/01_bringup.sh` and `scripts/10_health_check.sh` use a runtime-issued client certificate for all service health checks because `/health` is now behind strict mTLS. They use the ARS read client only for the workload-zone Vault blob read when the operator identity is not sufficient. If `ARS_READ_CERT` and `ARS_READ_KEY` are omitted, those checks fall back to `CALLER_CERT` and `CALLER_KEY`.
 
-The current repo-owned AGS and ES configs keep `authorization.allowed_spiffe_path_prefixes=["operator/local"]`, so the operator identity above remains the right credential for the documented helper path even though those services now authorize callers from configured SPIFFE path prefixes rather than from hard-coded caller checks.
+The default AGS and ES example configs (`.examples/config/ags.json` and `es.json`) keep `authorization.allowed_spiffe_path_prefixes=["operator/local"]`, so the operator identity above remains the right credential for the documented helper path even though those services now authorize callers from configured SPIFFE path prefixes rather than from hard-coded caller checks.
 
 ### 3. Export the service URLs
 
@@ -189,11 +191,11 @@ export ES_RESOLVE="server.execution.internal:8445:127.0.0.1"
 
 ### 4. Bring up the stack
 
-Use one of the paths below: the proof wrapper on the supported local reference host, the supported-host qualification path where Nomad already runs as a pre-managed service, the full execution profile when the repo is to start Nomad itself, or the prepare-only profile.
+Use one of the paths below: the proof wrapper for the Mac VM, the supported-host qualification path where Nomad already runs as a pre-managed service, the full execution profile when the repo is to start Nomad itself, or the prepare-only profile.
 
-#### On the supported local reference host: the proof wrapper
+#### On the Mac VM: the proof wrapper
 
-On the current supported local reference host on this Mac, you do not need the earlier out-of-repo `/tmp` harnesses. The canonical supported-local proof path is now:
+The Mac VM was the supported local reference host until the owner retired it as an ES host on 2026-12-18, and no host is qualified for this wrapper now ([host qualification](../../.docs/system_overview/supported_linux_host_qualification.md) section 5). On that VM, you did not need the earlier out-of-repo `/tmp` harnesses. The supported-local proof path was:
 
 ```bash
 scripts/73_supported_local_proof.sh run
@@ -201,9 +203,9 @@ scripts/73_supported_local_proof.sh run
 
 That repo-owned wrapper creates the canonical proof workspace under `.out/es-proof-<id>/`, packages the bounded runtime-identity Vault-login workload, removes stale proof-owned guest `/tmp/es-proof-*` scratch from earlier wrapper runs, stages a fresh snapshot of the current host worktree into guest proof bootstrap scratch, invokes the guest-side `scripts/72_supported_local_setup.sh setup` from that staged snapshot, runs the supported-host qualification sequence, runs the higher-value useful credential-flow proof, and collects the resulting guest evidence back into that canonical workspace.
 
-On this Mac, the wrapper still uses guest `/tmp/es-proof-<id>` plus `/tmp/es-proof-<id>.bootstrap` internally because Lima mounts the repo tree read-only inside the current `qemu` guest and that mounted view is not the repo-owned proof source of truth. Those guest paths are proof-owned transient implementation detail: the wrapper stages a fresh repo snapshot into the bootstrap scratch before the run, cleans stale proof-owned guest scratch before a new run, and removes the current guest scratch after a successful host evidence copy. The canonical proof workspace is the host-side `.out/es-proof-<id>/`.
+The wrapper uses guest `/tmp/es-proof-<id>` plus `/tmp/es-proof-<id>.bootstrap` internally because Lima mounts the repo tree read-only inside the `qemu` guest and that mounted view is not the repo-owned proof source of truth. Those guest paths are proof-owned transient implementation detail: the wrapper stages a fresh repo snapshot into the bootstrap scratch before the run, cleans stale proof-owned guest scratch before a new run, and removes the current guest scratch after a successful host evidence copy. The canonical proof workspace is the host-side `.out/es-proof-<id>/`.
 
-The repo also carries a native-Linux bootstrap validation at `go test ./es/app -run TestSupportedLocalSetupScriptBootstrapsRealSPIREAndVaultDevTarget -count=1`, but that test is not the canonical supported-local validation path on this Mac. The supported-local closure proof here is the wrapper run above because it stages and exercises a fresh host-worktree snapshot inside the guest and records the canonical evidence under `.out/es-proof-<id>/`.
+The repo also carries a native-Linux bootstrap validation at `go test ./es/app -run TestSupportedLocalSetupScriptBootstrapsRealSPIREAndVaultDevTarget -count=1`, but on the Mac VM that test was not the canonical supported-local validation path. The supported-local closure proof there was the wrapper run above because it stages and exercises a fresh host-worktree snapshot inside the guest and records the canonical evidence under `.out/es-proof-<id>/`.
 
 #### Supported-host qualification path
 
@@ -226,7 +228,7 @@ Pass only if the check reports:
 - `runtime profile image durability: nomad docker plugin gc.image=false`
 - `submit-ready: true`
 
-On the current Apple Silicon Mac, Lima `qemu` + Ubuntu 24.04 arm64 is the known supported local reference profile for this path. The previously investigated Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles remain unsupported on this Mac because natural `cpu.totalcompute` stays `0`.
+Lima `qemu` + Ubuntu 24.04 arm64 on an Apple Silicon Mac was the supported local reference profile for this path until 2026-12-18; no host is qualified for it now. The Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles investigated on that Mac did not qualify, because natural `cpu.totalcompute` stayed `0`.
 
 The current guest-side helper is intentionally narrow:
 
@@ -248,8 +250,10 @@ scripts/01_bringup.sh up
 
 What this does:
 
+- verifies Docker readiness (`docker info`)
 - regenerates `.out/Dockerfile` through `scripts/generate_control_plane_dockerfile.sh`, then rebuilds the shared service image used by the current bring-up path; that image currently bundles `ars`, `ags`, `egs`, `es`, `es-runtime-support`, and `cgs` even though the minimal operator path starts only ARS, EGS, AGS, and ES
 - proves that Docker host networking can actually reach host loopback from a container before continuing; on a user-namespace-remapped Docker daemon, Docker refuses host networking (`cannot share the host's network namespace when user namespaces are enabled`), so bring-up stops here before starting any service. Rootless Docker is untested and unsupported for bring-up
+- records the ES same-path staging proof at `${BRINGUP_DIR}/staging-invariant.json`
 - starts ARS, verifies ARS health, and verifies the configured workload-zone Vault blob through ARS; ARS runs in its container as your numeric UID and primary GID, with no supplementary groups. Before any service starts, bring-up checks ARS's storage and refuses unless:
   - `storage.root_dir` and `storage.index_file` are absolute paths written in normal form: no `.` or `..` component, no repeated or trailing slash, no leading or trailing whitespace (the form Python's `os.path.normpath` writes). ARS opens both exactly as written while its mounts use the normal form, so the refusal prints the form to write instead. A missing storage root is created as you
   - the index file already exists as a regular file, not a symbolic link
@@ -259,15 +263,13 @@ What this does:
   - storage that an earlier bring-up wrote as root, or that is shared through another group, fails this check, and the refusal prints the `sudo chown` command that hands it back to you; a storage root or index file that you cannot reach at all, or a directory above the storage that ARS cannot search, is refused with its path
 - starts EGS and AGS and waits for their public health surfaces to report `"ready": true`; both run as your numeric UID and primary GID too
 - ARS, EGS and AGS read their config file and every file it names in a `*_file` setting (TLS certificate, key and client CA, and for AGS its ARS client certificate, key and root CA) as you, so each must be readable by your UID or your primary group; and because no service runs as root, every configured port must be 1024 or higher (the defaults are 8442 to 8445) unless your host allows unprivileged processes to bind lower ports
+- starts Nomad from `NOMAD_CONFIG` as a bounded local fallback/troubleshooting path and provisions its access control, which writes the token file ES reads (`nomad.token_file`); this comes before ES because ES refuses to start without that token. It then waits for a leader plus at least one ready node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
+  - readiness refuses that Nomad unless it encrypts its gossip (`gossip=encrypted`). Before Nomad starts, put a keyring at `server/serf.keyring` in the `data_dir` that `NOMAD_CONFIG` names: mode `0600`, holding a JSON list with one key from `nomad operator gossip keyring generate`, for example `["<key>"]`. Nomad reads the keyring when it starts
 - starts ES and waits for its admission-oriented health surface to report `"ready": true`; without a supported-local roots profile, ES runs in its container as your numeric UID and primary GID (what `id -u` and `id -g` print), with no supplementary groups. ES refuses to start unless:
   - the configured staging and results roots are owned by your UID and your primary group; ES refuses to start with roots that have another group, whether the group was set directly, for example to a shared project group, or inherited from a setgid parent directory; the inherited case is reported as `nested staging directory ownership is unavailable`. Keep the bring-up workspace out of setgid directories whose group is not your primary group
   - the file system under the roots stores the modes ES gives files and directories, gives regular files the same device as directories, and supports the no-replace rename. ES refuses to start otherwise, with a message that names what failed, for example `staged files report another device than the staging root` (an overlay whose layers are on different file systems, without `xino`), `staged 0755 directory mode is unavailable` (a share that fixes modes), or `no-replace rename to a free result name is unavailable` (a file system whose rename accepts no flags, as some FUSE and network file systems do). ES refuses such a file system even if your submissions never use governed mounts, because staging a governed mount needs `0755` directories and `0644` and `0755` files
   - the retained-result key file is owned by you, has mode `0400` or `0600` and sits outside both roots
   - the ES config file and every other file it names in a `*_file` setting (TLS certificate, key and client CA, the ARS and EGS client certificates, keys and root CA) are readable by your UID or your primary group; a file readable only by root, or only through another group you belong to, stops ES when it loads that file
-- records the ES same-path staging proof at `${BRINGUP_DIR}/staging-invariant.json`
-- verifies Docker readiness
-- starts Nomad from `NOMAD_CONFIG` as a bounded local fallback/troubleshooting path, then waits for a leader plus at least one ready node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
-  - readiness refuses that Nomad unless it encrypts its gossip (`gossip=encrypted`). Before Nomad starts, put a keyring at `server/serf.keyring` in the `data_dir` that `NOMAD_CONFIG` names: mode `0600`, holding a JSON list with one key from `nomad operator gossip keyring generate`, for example `["<key>"]`. Nomad reads the keyring when it starts
 - runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready
 
 Note:
@@ -315,9 +317,9 @@ export BRINGUP_PROFILE="prepare-only"
 scripts/01_bringup.sh up
 ```
 
-This still starts ARS, EGS, AGS, and ES, and it still verifies the workload-zone Vault blob. It intentionally skips Nomad and Docker readiness.
+This still starts ARS, EGS, AGS, and ES, and it still verifies the workload-zone Vault blob. It intentionally skips Nomad and the submit-readiness checks.
 
-Prepare-only still requires Docker because the hot-path control plane now runs in containers.
+Prepare-only still requires Docker because the hot-path control plane now runs in containers, so it still checks first that Docker answers (`docker info`).
 
 In this profile, successful bring-up proves `prepare-ready` only. `submit-ready` is intentionally skipped because `:submit` and lifecycle are out of scope for `prepare-only`.
 
@@ -369,7 +371,7 @@ Current limitation:
 - if the host requires `NOMAD_CLIENT_CPU_TOTAL_COMPUTE` to become schedulable, that remains bounded fallback rather than clean evidence of natural substrate support
 - the current script-managed local Nomad path also remains bounded fallback/troubleshooting even when Nomad is schedulable; the supported-environment story for this slice is still a pre-managed non-`-dev` Nomad service on the Linux host/VM plus natural schedulability
 - a pre-managed `nomad agent -dev` environment is unsupported for that support claim even if it looks healthy and exposes positive compute
-- on the current Apple Silicon Mac, the investigated Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles remain ruled out for the supported-profile claim because the real root-managed non-`-dev` service still reports `cpu.totalcompute=0`
+- on the Apple Silicon Mac, the investigated Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles were ruled out for the supported-profile claim because the real root-managed non-`-dev` service reported `cpu.totalcompute=0`
 
 For ES specifically, `/health` still confirms:
 
@@ -387,7 +389,7 @@ For `prepare-only`, success still means:
 
 ### 6. Run a first execution
 
-After bring-up succeeds, the preferred bounded end-to-end proof on the current supported local reference host on this Mac is:
+After bring-up succeeds, the preferred bounded end-to-end proof on the Mac VM, the supported local reference host until 2026-12-18, was:
 
 ```bash
 scripts/73_supported_local_proof.sh run
@@ -397,13 +399,13 @@ This path still proves the one-host Linux substrate and same-path staging contra
 
 For the underlying credential-flow details, use [.runbooks/execution/Governed Execution ES Submit Runtime Identity Vault Login Workload.md](../execution/Governed%20Execution%20ES%20Submit%20Runtime%20Identity%20Vault%20Login%20Workload.md).
 
-That bounded proof has now also been exercised on a supported local host on the current Apple Silicon Mac through Lima `qemu` + Ubuntu 24.04 arm64 under a pre-managed non-`-dev` Nomad service with natural `cpu.totalcompute`. The previously investigated Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles remain unsupported on this Mac because the real service path still leaves natural `cpu.totalcompute=0`.
+That bounded proof was also exercised on a supported local host on an Apple Silicon Mac through Lima `qemu` + Ubuntu 24.04 arm64 under a pre-managed non-`-dev` Nomad service with natural `cpu.totalcompute`, before the owner retired the Mac VM as an ES host. The Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles investigated on that Mac did not qualify, because the real service path left natural `cpu.totalcompute=0`.
 
 On Linux, keep the supported-environment story narrow and explicit:
 
-- `supported`: pre-managed non-`-dev` Nomad already running on the host/VM, Docker healthy, and at least one ready node exposes positive `cpu.totalcompute` without override; on this Mac, Lima `qemu` + Ubuntu 24.04 arm64 is the known supported local reference profile
+- `supported`: pre-managed non-`-dev` Nomad already running on the host/VM, Docker healthy, and at least one ready node exposes positive `cpu.totalcompute` without override; Lima `qemu` + Ubuntu 24.04 arm64 on the Mac VM was the supported local reference profile until 2026-12-18
 - `bounded-fallback`: the current script-managed local Nomad path, or any run that needs `NOMAD_CLIENT_CPU_TOTAL_COMPUTE`
-- `unsupported`: Docker unhealthy, Nomad `DevMode=true`, no Nomad leader, no ready Docker-capable node, or `cpu.totalcompute=0` without explicit bounded override; on this Mac, the investigated Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles are currently in this bucket
+- `unsupported`: Docker unhealthy, Nomad `DevMode=true`, no Nomad leader, no ready Docker-capable node, or `cpu.totalcompute=0` without explicit bounded override; the Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles investigated on the Mac were in this bucket
 
 The wrapper runs that workload through `scripts/60_execute_loop.sh`, the operator's one-command smoke path, which `scripts/01_bringup.sh up` also suggests after a full-profile bring-up.
 
@@ -433,7 +435,7 @@ Keep host qualification and smoke proof distinct:
 
 - if `scripts/60_execute_loop.sh` fails but `BRINGUP_PROFILE=full scripts/01_bringup.sh check` still reports `supported-environment: supported`, treat that first as workload/runtime troubleshooting rather than as proof that the host lost qualification
 - only relabel the host itself if the supported-host checks regress
-- the current supported local proof path is repo-owned; no out-of-repo `/tmp` harness is required for the qualification or the canonical useful credential-flow proof sequence
+- the supported-local proof path is repo-owned; no out-of-repo `/tmp` harness is required for the qualification or the canonical useful credential-flow proof sequence
 
 If you want the manual publish/prepare/submit breakdown instead, use:
 
@@ -565,3 +567,4 @@ failed executions retain staging.
 - **2026-12-12:** the input row says what `413 request_too_large` means: AGS refuses an artifact payload over 32 MiB, the most the artifact registry stores as one blob, a publish request over 45,005,484 bytes or one whose artifact, publication and admission are over 256 KiB together, both before it decodes them, or metadata that would make a blob it builds over 256 KiB, the most ES reads of one, and ES refuses a `:prepare` or `:submit` request over 256 KiB before it decodes it. No step's commands changed (PR #126).
 - **2026-12-18:** the readiness row says that after a failed sync ARS does not serve, until the host rebooted, the registration it was writing and answered with `500`, and that its publisher publishes that artifact again after the reboot. No step's commands changed (PR #117).
 - **2026-12-19:** Test Evidence says that the macOS workflow runs only in the merge queue and on pull requests that are not drafts, where a draft's "test on macOS" passes without running a test (PR #153).
+- **2026-12-19:** the full-profile list of step 4 follows the order in which `scripts/01_bringup.sh up` runs its steps: Docker readiness first, the ES staging proof before ARS starts, and Nomad with its access control before ES, which needs Nomad's token; the prepare-only profile says that it still checks Docker and skips Nomad and the submit-readiness checks; step 1 says that the AGS `key_id` also goes into the `signer_key_id` of each ES workload grant rule, and step 2 that the default example configs, not every repo-owned config, allow only `operator/local`. No step's commands changed (PR #159).

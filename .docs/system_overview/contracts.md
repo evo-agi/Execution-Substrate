@@ -519,8 +519,9 @@ Current response shape:
 
 - AGS requires authenticated SPIFFE caller identity and rejects bootstrap-PKI callers under the caller authentication contract in section 3A.
 - AGS authorizes publish callers by configured SPIFFE path prefixes from `authorization.allowed_spiffe_path_prefixes`, checked at startup and matched under the allowlist-prefix rule in section 3A.
-- The current repo-owned runbooks, proofs, and generated helper configs keep that AGS caller allowlist operator-only:
+- The default example configs keep that AGS caller allowlist operator-only:
   - `spiffe://execution.internal/operator/local`
+- `.docs/system_overview/configuration.md`, section "Callers the repository's configs allow", lists every repo-owned config, script and runbook that adds a caller to the AGS and ES allowlists, and the callers each adds
 - The first repo-owned non-operator AGS caller activation path is Control Plane at:
   - `spiffe://execution.internal/service/control-plane`
 - AGS computes `payload_digest` from payload bytes.
@@ -878,8 +879,9 @@ Implementation details and current slice constraints must not be promoted into s
 - A future infra manager may satisfy those internal attachment needs with named volumes or other managed attachment semantics without changing the current HTTPS API, `run_id` lifecycle lookup contract, or workload-visible endpoint discovery contract.
 - The current client-authorization shape is still operator-centric:
   - AGS publish and ES execution/lifecycle authorization now come from configured SPIFFE path-prefix allowlists
-  - the current repo-owned runbooks, proofs, and generated helper configs still keep those allowlists operator-only:
+  - the default example configs still keep those allowlists operator-only:
     - `spiffe://execution.internal/operator/local`
+  - `.docs/system_overview/configuration.md`, section "Callers the repository's configs allow", lists every repo-owned config, script and runbook that adds a caller to the AGS and ES allowlists, and the callers each adds
   - the first repo-owned non-operator governed-execution caller activation path is Control Plane at:
     - `spiffe://execution.internal/service/control-plane`
   - the current prefix-based allowlist model is sufficient for that activation when configured narrowly with `service/control-plane`; a broad `service/` allowlist is not required
@@ -887,7 +889,7 @@ Implementation details and current slice constraints must not be promoted into s
   - the current governed sequencing for that caller is producer contract compatibility check, AGS publish, ES `:prepare`, ES `:submit`, and then status/logs/result/cancel only for submitted runs
   - the current direct API helper remains a lower-level compatibility helper: it still performs publish and submit directly by default, and submit reuses ES admission internally. The helper does not define CP policy ownership and does not imply submit can bypass prepare/admission.
   - when that direct API example waits for terminal status outside explicit cancel mode, it now fails fast if ES reports a terminal nonzero workload exit instead of printing a false success marker
-  - on this Mac, the supported-local guest path is the grounded positive verification path for that bounded `logs` step
+  - the supported-local guest path on the Mac VM, which is no longer an ES host, was the grounded positive verification path for that bounded `logs` step
   - `es/app/control_plane_integration_path_test.go` remains the repo-owned verification layer for that same direct API path, including disallowed-caller failures, while staying bounded to publish, submit, status, and cancel coverage in the host-local harness
   - the focused AGS/ES app integration harness still exists as verification for that path, but it is no longer the only repo-owned activation surface
 
@@ -985,8 +987,9 @@ Current successful response shapes:
   `service` or `operator` is invalid, and so is a workload prefix such as
   `workload/codex-agent`.
 - `GET /v1/executions:contract` uses that same caller authorization and returns only non-secret, non-run-specific producer compatibility metadata.
-- The current repo-owned runbooks, proofs, and generated helper configs keep that ES caller allowlist operator-only:
+- The default example configs keep that ES caller allowlist operator-only:
   - `spiffe://execution.internal/operator/local`
+- `.docs/system_overview/configuration.md`, section "Callers the repository's configs allow", lists every repo-owned config, script and runbook that adds a caller to the AGS and ES allowlists, and the callers each adds
 - The first repo-owned non-operator ES caller activation path is Control Plane at:
   - `spiffe://execution.internal/service/control-plane`
 - `:prepare` validates request shape, fetches the artifact discovery record from ARS, follows that record to aggregate evidence and payload references, verifies the evidence record with `internal/contracts/evidence`, enforces the current EGS runtime-trust payload against the evidence signer key, reads the configured workload-zone Vault blob from ARS through `internal/contracts/runtimeconfig`, derives the bounded workload-vault handoff directly from that runtime config plus ES `workload_vault_auth.default_mode` and optional Vault CA trust material, and returns bounded preflight success only.
