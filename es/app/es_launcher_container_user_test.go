@@ -132,9 +132,9 @@ if [ "${1:-}" = -I ] && [ "${2:-}" = "$LAUNCHER_REPO/scripts/internal/supported_
   printf 'root-check %s\n' "$3" >> "$LAUNCHER_EVENTS"
   exit 0
 fi
-if [ "${1:-}" = -I ] && [ "${2:-}" = "$LAUNCHER_REPO/scripts/internal/es_state_dir_host_check.py" ]; then
-  [ "$#" -eq 4 ] && [ "$3" = "$ES_CONFIG" ] || exit 95
-  printf 'state-check %s\n' "$4" >> "$LAUNCHER_EVENTS"
+if [ "${1:-}" = -I ] && [ "${2:-}" = -X ] && [ "${3:-}" = utf8 ] && [ "${4:-}" = "$LAUNCHER_REPO/scripts/internal/es_state_dir_host_check.py" ]; then
+  [ "$#" -eq 6 ] && [ "$5" = "$ES_CONFIG" ] || exit 95
+  printf 'state-check %s\n' "$6" >> "$LAUNCHER_EVENTS"
   exit 0
 fi
 exec "$LAUNCHER_REAL_PYTHON" "$@"

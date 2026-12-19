@@ -808,23 +808,24 @@ database rather than a second store.
   ES, `es state init` or `es state restore` on the same folder is refused.
 - That lock holds only among the processes of one kernel, so keep `state.dir`
   on storage that only the host ES runs on writes, and that no sync tool
-  copies. ES checks only the type of file system: ES, `es state init` and
-  `es state restore` accept ext4, xfs, btrfs and tmpfs, and APFS on macOS, and
-  refuse any other, and a database file mounted from one. That refuses the
-  common shared file systems, NFS, SMB, sshfs, 9p, virtiofs and other FUSE
-  file systems, and overlay. No check of ES can see a disk that two hosts or
-  VMs mount at once, a disk image kept on a shared folder, or a folder that a
-  sync tool such as iCloud Drive, Dropbox, OneDrive or Syncthing copies
-  between hosts: each is an allowed file system to ES, two ES could then write
-  their floors over each other, and a sync could put an older floor back.
-  Never keep `state.dir` there. In a VM, keep `state.dir` on the VM's own
-  disk, never on a folder shared with its host. For the same reason ES refuses
-  to start in a container on Docker Desktop for macOS, which is not a
-  supported host: Docker Desktop runs the container in a Linux VM, which sees
-  a `state.dir` on the Mac through a folder shared with the Mac (virtiofs or
-  gRPC FUSE), so the Mac's processes and the VM's could both open the
-  database. On tmpfs, which a reboot empties, ES then finds no database and
-  refuses to start.
+  copies. To tell local storage from shared storage, ES checks only the type
+  of file system: ES, `es state init` and `es state restore` accept ext4,
+  xfs, btrfs and tmpfs, and APFS on macOS, and refuse any other, and a
+  database file mounted from one. That refuses the common shared file
+  systems, NFS, SMB, sshfs, 9p, virtiofs and other FUSE file systems, and
+  overlay. No check of ES can see a disk that two hosts or VMs mount at once,
+  a disk image kept on a shared folder, or a folder that a sync tool such as
+  iCloud Drive, Dropbox, OneDrive or Syncthing copies between hosts: each is
+  an allowed file system to ES, two ES could then write their floors over
+  each other, and a sync could put an older floor back. Never keep
+  `state.dir` there. In a VM, keep `state.dir` on the VM's own disk, never on
+  a folder shared with its host. Docker Desktop for macOS, which is not a
+  supported host, runs ES's container in a Linux VM: ES refuses a
+  `state.dir` that Docker Desktop shares from the Mac through virtiofs or
+  gRPC FUSE, which reaches ES as a FUSE file system, but a share that Docker
+  Desktop keeps as a copy inside the VM, synced with the Mac, is a sync tool
+  that ES cannot see, so never keep `state.dir` on one. On tmpfs, which a
+  reboot empties, ES then finds no database and refuses to start.
 - Keep a record of the highest `publication.update_revision` off the host,
   with each change of EGS's `runtime_trust`: the restore rule below needs it.
 - Restore rule: after the database is restored from a copy, or the host is

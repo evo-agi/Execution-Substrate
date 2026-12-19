@@ -424,10 +424,12 @@ func dsn(path string) string {
 	// -journal file between transactions and deletes it at Close. The
 	// driver runs these pragmas in its own order; with a rollback journal
 	// the order does not matter. fullfsync and checkpoint_fullfsync make
-	// each sync on macOS F_FULLFSYNC, as ARS's are (Go's File.Sync): a plain
-	// fsync there can leave a commit in the drive's cache, so a power loss
-	// could take away a floor ES already used. SQLite elsewhere ignores
-	// them and syncs with fsync.
+	// SQLite sync the database and its journal with F_FULLFSYNC on macOS,
+	// as ARS syncs its files (Go's File.Sync): a plain fsync there can leave
+	// a commit in the drive's cache, so a power loss could take away a floor
+	// ES already used. SQLite's one sync of the folder after it creates the
+	// journal stays a plain fsync. SQLite elsewhere ignores them and syncs
+	// with fsync.
 	query.Add("_pragma", "locking_mode(EXCLUSIVE)")
 	query.Add("_pragma", "journal_mode(DELETE)")
 	query.Add("_pragma", "synchronous(FULL)")

@@ -378,9 +378,11 @@ func (c StateConfig) Validate(field string, cfg Config) error {
 	}
 	// encoding/json reads bytes that are not UTF-8, and an escaped lone
 	// surrogate such as \udc80, as U+FFFD, while the launcher's host check
-	// and Docker would name another folder by them.
+	// and Docker would name another folder by them. So U+FFFD is refused,
+	// also where the config holds it as itself: ES cannot tell the two
+	// apart.
 	if strings.ContainsRune(c.Dir, utf8.RuneError) {
-		return fmt.Errorf("%s.dir must be valid UTF-8, with no U+FFFD, which stands in for bytes that are not UTF-8 and for an escaped lone surrogate such as \\udc80", field)
+		return fmt.Errorf("%s.dir must be valid UTF-8 and must not contain U+FFFD", field)
 	}
 	if !filepath.IsAbs(c.Dir) || filepath.Clean(c.Dir) != c.Dir {
 		return fmt.Errorf("%s.dir must be an absolute path without a trailing slash, \".\" or \"..\"", field)

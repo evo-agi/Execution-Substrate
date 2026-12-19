@@ -50,9 +50,11 @@ def state_dir_of(config_path: str) -> str:
         raise Refusal(f"state.dir in {config_path} contains a control character, such as a line break or a tab: name the folder of ES's installation database by a path without one ({GUIDE})")
     # ES (Go) reads an escaped lone surrogate such as \udc80 as U+FFFD, the
     # host check would read it as a byte that is not UTF-8, and Docker as
-    # U+FFFD again: three names for one state.dir.
+    # U+FFFD again: three names for one state.dir. A U+FFFD that the config
+    # holds as itself is refused too: ES cannot tell it from one that stands
+    # in for something else.
     if any(0xD800 <= ord(char) <= 0xDFFF or char == "\ufffd" for char in state_dir):
-        raise Refusal(f"state.dir in {config_path} is not valid UTF-8: it holds an escaped lone surrogate such as \\udc80, or U+FFFD, which ES reads in their place; name the folder of ES's installation database by a path in UTF-8 ({GUIDE})")
+        raise Refusal(f"state.dir in {config_path} holds U+FFFD or an escaped lone surrogate such as \\udc80: name the folder of ES's installation database by a path in valid UTF-8 without U+FFFD ({GUIDE})")
     if ":" in state_dir:
         raise Refusal(f"state.dir {state_dir} in {config_path} contains a colon, which `docker run -v` reads as a separator: name the folder of ES's installation database by a path without one ({GUIDE})")
     if not state_dir.startswith("/") or "//" in state_dir or os.path.normpath(state_dir) != state_dir or state_dir == "/":

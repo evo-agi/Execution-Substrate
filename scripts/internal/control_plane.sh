@@ -663,7 +663,10 @@ control_plane_mount_specs() {
   local service=$1
   local config_path=$2
 
-  python3 -I - <<'PY' "${service}" "${config_path}"
+  # -X utf8: Python then reads and prints every path in UTF-8, as ES (Go)
+  # reads es.json, whatever the host's locale. Under a locale that is not
+  # UTF-8 it would mount another folder than the one ES opens.
+  python3 -I -X utf8 - <<'PY' "${service}" "${config_path}"
 import json
 import os
 import pathlib
@@ -723,6 +726,11 @@ elif service == "es":
     results_root = get_path("execution", "results_root_dir")
     spire_socket = get_path("execution", "spire_workload_api_socket_path")
     state_dir = get_exact_path("state", "dir")
+    # A lone surrogate or U+FFFD in state.dir is es_state_dir_host_check.py's
+    # to refuse, in one line, before any container starts; printed here, a
+    # lone high surrogate would stop this step with a traceback instead.
+    if any(0xD800 <= ord(char) <= 0xDFFF or char == "\ufffd" for char in state_dir):
+        state_dir = ""
     if state_dir and os.path.isabs(state_dir):
         rw_dirs.add(os.path.normpath(state_dir))
     if staging_root and os.path.isabs(staging_root):
@@ -821,9 +829,10 @@ verify_supported_local_es_root_profile() {
 # folders, before ES starts in a container: there ES sees only the folders
 # bound into it, which Docker makes, and a link in the host path is followed
 # before ES starts. The second argument is the UID ES runs as in the
-# container.
+# container. -X utf8, as in control_plane_mount_specs: the check names the
+# folder that ES opens, whatever the host's locale.
 verify_es_state_dir_on_host() {
-  python3 -I "$(bringup_repo_root)/scripts/internal/es_state_dir_host_check.py" "$1" "$2"
+  python3 -I -X utf8 "$(bringup_repo_root)/scripts/internal/es_state_dir_host_check.py" "$1" "$2"
 }
 
 verify_es_staging_invariant() {

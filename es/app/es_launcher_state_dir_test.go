@@ -88,14 +88,19 @@ func TestESLauncherChecksStateDirOnTheHost(t *testing.T) {
 				}
 			}
 			return l.parent + "/es-surr" + rawJSONLoneSurrogate
-		}, refusal: "ES start refused: state.dir in {proof}/es.json is not valid UTF-8: it holds an escaped lone surrogate such as \\udc80, or U+FFFD, which ES reads in their place; name the folder of ES's installation database by a path in UTF-8"},
+		}, refusal: "ES start refused: state.dir in {proof}/es.json holds U+FFFD or an escaped lone surrogate such as \\udc80: name the folder of ES's installation database by a path in valid UTF-8 without U+FFFD"},
+		// Check 08 of ES #160: a lone high surrogate, which no byte stands
+		// for, is refused by the same line.
+		{name: "a state.dir with an escaped lone high surrogate is refused", arrange: func(t *testing.T, l esLauncherStateLayout) string {
+			return l.parent + "/es-surr" + rawJSONLoneHighSurrogate
+		}, refusal: "ES start refused: state.dir in {proof}/es.json holds U+FFFD or an escaped lone surrogate such as \\udc80: name the folder of ES's installation database by a path in valid UTF-8 without U+FFFD"},
 		{name: "a state.dir with U+FFFD is refused", arrange: func(t *testing.T, l esLauncherStateLayout) string {
 			replaced := l.parent + "/es-\ufffd"
 			if err := os.Mkdir(replaced, 0o700); err != nil {
 				t.Fatal(err)
 			}
 			return replaced
-		}, refusal: "ES start refused: state.dir in {proof}/es.json is not valid UTF-8: it holds an escaped lone surrogate such as \\udc80, or U+FFFD"},
+		}, refusal: "ES start refused: state.dir in {proof}/es.json holds U+FFFD or an escaped lone surrogate such as \\udc80: name the folder of ES's installation database by a path in valid UTF-8 without U+FFFD"},
 		{name: "a parent that anyone can write with the sticky bit starts ES", arrange: func(t *testing.T, l esLauncherStateLayout) string {
 			chmodStateFixture(t, l.parent, 0o777|os.ModeSticky)
 			return l.state
@@ -224,12 +229,80 @@ func TestESLauncherRefusesAConfigThatIsNotUTF8(t *testing.T) {
 	if offset < 0 {
 		t.Fatalf("es.json holds no byte 0xff: %q", data)
 	}
-	check := exec.Command("python3", "-I", filepath.Join(executionPlatformRepoRoot(t), "scripts", "internal", "es_state_dir_host_check.py"), config, strconv.Itoa(os.Getuid()))
+	check := exec.Command("python3", "-I", "-X", "utf8", filepath.Join(executionPlatformRepoRoot(t), "scripts", "internal", "es_state_dir_host_check.py"), config, strconv.Itoa(os.Getuid()))
 	out, err := check.CombinedOutput()
 	want := fmt.Sprintf("ES start refused: the ES config %s is not valid UTF-8 (byte %d: invalid start byte): write it in UTF-8 (.docs/system_overview/configuration.md, \"state\")\n", config, offset)
 	if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || string(out) != want {
 		t.Fatalf("the host check: err=%v output=%q, want exit 1 and %q", err, out, want)
 	}
+}
+
+// RT6-N1 (red-team 06 of ES #160, C08-N3 of check 08): Python in isolated
+// mode encodes a path in the locale's encoding, while ES reads es.json in
+// UTF-8. The launcher runs its Python steps with -X utf8, so under a Latin-1
+// locale the host check finds the folder that ES opens, and docker run
+// mounts it by the same bytes. The locale is the system's where it has one,
+// or one made here with localedef; with neither, the test skips itself.
+func TestESLauncherReadsStateDirInUTF8UnderALatin1Locale(t *testing.T) {
+	locale := latin1LocaleEnv(t)
+	var stateDir string
+	l, output, events, err := runESLauncherOverStateDir(t, func(t *testing.T, l esLauncherStateLayout) string {
+		stateDir = l.parent + "/es-\u00e9"
+		if err := os.Mkdir(stateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return stateDir
+	}, "", locale...)
+	if err != nil || events != "docker image\ndocker rm\ndocker run\n" {
+		t.Fatalf("the launcher did not start ES under %q: err=%v events=%q output=%q", locale, err, events, output)
+	}
+	run, err := os.ReadFile(filepath.Join(l.workspace, "events.run"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := strings.Split(strings.TrimSuffix(string(run), "\x00"), "\x00")
+	want := stateDir + ":" + stateDir + ":rw"
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "-v" && args[i+1] == want {
+			return
+		}
+	}
+	t.Fatalf("docker run did not get -v %q in UTF-8: %q", want, args)
+}
+
+// latin1LocaleEnv returns the environment of a Latin-1 locale in which
+// python3 -I prints in Latin-1: the system's own, or one that localedef
+// makes in a temporary folder that LOCPATH names.
+func latin1LocaleEnv(t *testing.T) []string {
+	t.Helper()
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	latin1 := func(env []string) bool {
+		probe := exec.Command(python, "-I", "-c", "import sys; print(sys.stdout.encoding)")
+		probe.Env = auditControlledScriptEnv(t, env...)
+		out, err := probe.Output()
+		name := strings.NewReplacer("-", "", "_", "").Replace(strings.ToLower(strings.TrimSpace(string(out))))
+		return err == nil && (name == "iso88591" || name == "latin1")
+	}
+	for _, name := range []string{"en_US.ISO8859-1", "en_US.ISO-8859-1", "en_US.iso88591"} {
+		if env := []string{"LC_ALL=" + name}; latin1(env) {
+			return env
+		}
+	}
+	var made []byte
+	if localedef, err := exec.LookPath("localedef"); err == nil {
+		folder := t.TempDir()
+		build := exec.Command(localedef, "-i", "en_US", "-f", "ISO-8859-1", filepath.Join(folder, "en_US.ISO-8859-1"))
+		build.Env = auditControlledScriptEnv(t)
+		made, _ = build.CombinedOutput()
+		if env := []string{"LC_ALL=en_US.ISO-8859-1", "LOCPATH=" + folder}; latin1(env) {
+			return env
+		}
+	}
+	t.Skipf("no Latin-1 locale on this host, and localedef made none: %s", made)
+	return nil
 }
 
 // TestESLauncherStateDirCheckAcceptsFoldersOfESsUserAsRoot: a folder above
@@ -250,10 +323,12 @@ func TestESLauncherStateDirCheckAcceptsFoldersOfESsUserAsRoot(t *testing.T) {
 
 // A state.dir that a case returns may hold these markers, which
 // runESLauncherOverStateDir writes into es.json as what json.Marshal cannot
-// write: an escaped lone surrogate, and a byte that is not UTF-8.
+// write: an escaped lone surrogate, low or high, and a byte that is not
+// UTF-8.
 const (
-	rawJSONLoneSurrogate = "{json-escape-udc80}"
-	rawJSONInvalidByte   = "{json-byte-ff}"
+	rawJSONLoneSurrogate     = "{json-escape-udc80}"
+	rawJSONLoneHighSurrogate = "{json-escape-ud800}"
+	rawJSONInvalidByte       = "{json-byte-ff}"
 )
 
 // esLauncherStateLayout is the host layout of runESLauncherOverStateDir:
@@ -264,7 +339,7 @@ type esLauncherStateLayout struct{ workspace, host, parent, state string }
 // runESLauncherOverStateDir runs scripts/05_start_es.sh on the generic path
 // over the layout, changed by arrange, with the real host check of state.dir
 // and a fake docker that records its calls; a fakeUID makes id -u print it.
-func runESLauncherOverStateDir(t *testing.T, arrange func(*testing.T, esLauncherStateLayout) string, fakeUID string) (esLauncherStateLayout, string, string, error) {
+func runESLauncherOverStateDir(t *testing.T, arrange func(*testing.T, esLauncherStateLayout) string, fakeUID string, env ...string) (esLauncherStateLayout, string, string, error) {
 	t.Helper()
 	repo := executionPlatformRepoRoot(t)
 	realID, err := exec.LookPath("id")
@@ -305,7 +380,7 @@ func runESLauncherOverStateDir(t *testing.T, arrange func(*testing.T, esLauncher
 	if err != nil {
 		t.Fatal(err)
 	}
-	data = []byte(strings.NewReplacer(rawJSONLoneSurrogate, `\udc80`, rawJSONInvalidByte, "\xff").Replace(string(data)))
+	data = []byte(strings.NewReplacer(rawJSONLoneSurrogate, `\udc80`, rawJSONLoneHighSurrogate, `\ud800`, rawJSONInvalidByte, "\xff").Replace(string(data)))
 	if err := os.WriteFile(config, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -338,15 +413,15 @@ exit 97
 	}
 	events := filepath.Join(workspace, "events")
 	command := exec.Command("/bin/bash", filepath.Join(repo, "scripts", "05_start_es.sh"))
-	command.Env = auditControlledScriptEnv(t,
-		"PATH="+bin+string(os.PathListSeparator)+auditSafeScriptPath(t),
-		"LAUNCHER_EVENTS="+events, "LAUNCHER_REAL_ID="+realID, "LAUNCHER_FAKE_UID="+fakeUID,
-		"ES_CONFIG="+config,
-		"BRINGUP_DIR="+filepath.Join(workspace, "bringup"),
+	command.Env = auditControlledScriptEnv(t, append([]string{
+		"PATH=" + bin + string(os.PathListSeparator) + auditSafeScriptPath(t),
+		"LAUNCHER_EVENTS=" + events, "LAUNCHER_REAL_ID=" + realID, "LAUNCHER_FAKE_UID=" + fakeUID,
+		"ES_CONFIG=" + config,
+		"BRINGUP_DIR=" + filepath.Join(workspace, "bringup"),
 		"CONTROL_PLANE_IMAGE=execution-substrate/control-plane:supported-local",
 		"CONTROL_PLANE_IMAGE_BUILD=never", "CONTROL_PLANE_TARGETARCH=amd64",
-		"CONTROL_PLANE_DOCKERFILE="+dockerfile,
-	)
+		"CONTROL_PLANE_DOCKERFILE=" + dockerfile,
+	}, env...)...)
 	output, err := command.CombinedOutput()
 	eventBytes, _ := os.ReadFile(events)
 	return l, string(output), string(eventBytes), err
