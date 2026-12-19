@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -37,14 +38,27 @@ var nomadJobGCFiles = []string{
 	nomadJobGCConfigDoc,
 }
 
-// nomadGCThresholdSetting matches every Nomad setting whose name ends in
-// _gc_threshold, in any letter case and with or without double quotes
-// around the name, as Nomad reads its keys, wherever it stands; a # or //
-// comment does not match. A /* */ comment would hide a line from Nomad but
-// not from this match, so nomadJobGCHours refuses one. This is a text
-// match and best-effort: TestRealNomadKeepsFinishedJobsForTheSupportedThreshold
-// in es/app has a real Nomad read both configurations.
+// nomadGCThresholdSetting matches a Nomad setting whose name ends in
+// _gc_threshold and that starts its line, in any letter case and with or
+// without double quotes around the name, as Nomad reads its keys; a # or
+// // comment does not match. A /* */ comment would hide a line from Nomad
+// but not from this match, so nomadJobGCHours refuses one. This is a text
+// match and best-effort: it does not see a setting after another key or
+// after a block's opening brace on the same line, such as
+// `bootstrap_expect = 1  eval_gc_threshold = "1h"`. The check that sees
+// every shape is TestRealNomadKeepsFinishedJobsForTheSupportedThreshold in
+// es/app, which starts a real Nomad from each whole configuration.
 var nomadGCThresholdSetting = regexp.MustCompile(`(?mi)^[ \t]*"?([a-z_]*_gc_threshold)"?[ \t]*=[ \t]*(.*?)[ \t]*$`)
+
+// nomadServerOpening matches the start of a server block in the shapes
+// Nomad reads (probed in check 02 of PR #154 and its repair): in any
+// letter case, the name quoted or not, with or without =, with blanks or
+// line ends before the brace or none, at the start of the text or after a
+// blank, a closing brace or a comma, such as `acl { enabled = true }server {`.
+// Nomad merges every server block, and a later one wins, so a second one
+// could set another threshold that no line-start match sees. Best-effort
+// too: it also matches inside a comment, which only refuses more.
+var nomadServerOpening = regexp.MustCompile(`(?i)(?:^|[\s},])"?server"?\s*=?\s*\{`)
 
 // nomadSetupConfigOpener and nomadSetupConfigCloser bound the Nomad
 // configuration that the setup script writes, a heredoc.
@@ -81,7 +95,8 @@ type nomadJobGCInputs struct {
 }
 
 // nomadServerBlock returns the top-level server block of a Nomad
-// configuration, or "" when there is not exactly one.
+// configuration that opens with a line "server {", or "" when there is not
+// exactly one such line (nomadServerOpening counts the other shapes).
 func nomadServerBlock(text string) string {
 	const opener = "\nserver {\n"
 	if strings.Count(text, opener) != 1 {
@@ -103,6 +118,9 @@ func nomadJobGCHours(path, text string) (string, string) {
 	}
 	if strings.Contains(text, "/*") || strings.Contains(text, "*/") {
 		return "", path + ": the Nomad configuration holds a /* */ comment, which hides a line from Nomad but not from this check; write # comments"
+	}
+	if n := len(nomadServerOpening.FindAllStringIndex(text, -1)); n != 1 {
+		return "", path + ": want one server block, not " + strconv.Itoa(n) + ": Nomad merges every server block, and a later one wins"
 	}
 	settings := nomadGCThresholdSetting.FindAllStringSubmatch(text, -1)
 	if len(settings) != 1 || settings[0][1] != "job_gc_threshold" {
@@ -140,9 +158,14 @@ func nomadJobGCProblems(in nomadJobGCInputs) []string {
 		"  # be longer. The job holds the caller's env and argv, so neither may carry\n" +
 		"  # a secret (.docs/execution_lifecycle/contracts.md section 5).\n" +
 		"  job_gc_threshold = \"" + hours + "h\"\n"
-	for _, path := range []string{nomadJobGCSetupPath, nomadJobGCExamplePath} {
-		if strings.Count(in.files[path], comment) != 1 {
-			problems = append(problems, path+": want once the comment and setting\n"+comment)
+	// Once in the file and once in the Nomad configuration it holds, so the
+	// copy is the one Nomad reads.
+	for _, config := range []struct{ path, text string }{
+		{nomadJobGCSetupPath, nomadSetupConfig(in.files[nomadJobGCSetupPath])},
+		{nomadJobGCExamplePath, in.files[nomadJobGCExamplePath]},
+	} {
+		if strings.Count(in.files[config.path], comment) != 1 || strings.Count(config.text, comment) != 1 {
+			problems = append(problems, config.path+": want once the comment and setting, in its Nomad configuration\n"+comment)
 		}
 	}
 
@@ -261,9 +284,10 @@ func TestNomadJobGCThresholdCheckRefusesEachDrift(t *testing.T) {
 	}
 	type edit struct{ path, from, to string }
 	const (
-		setting = `  job_gc_threshold = "24h"` + "\n"
-		client  = "\nclient {\n  enabled = true\n"
-		rule    = "- Every `invocation.env` key and value and every `invocation.argv` element goes into the job that `:submit` registers with Nomad."
+		setting   = `  job_gc_threshold = "24h"` + "\n"
+		serverEnd = setting + "}\n"
+		client    = "\nclient {\n  enabled = true\n"
+		rule      = "- Every `invocation.env` key and value and every `invocation.argv` element goes into the job that `:submit` registers with Nomad."
 	)
 	value := func(to string) []edit {
 		return []edit{
@@ -332,6 +356,25 @@ func TestNomadJobGCThresholdCheckRefusesEachDrift(t *testing.T) {
 		{name: "configuration bullet gains a clause", edits: []edit{{nomadJobGCConfigDoc, "until its upgrade adds the line\n", "until its upgrade adds the line, or never\n"}}},
 		{name: "contracts bullet gains a clause", edits: []edit{{nomadJobGCContractsPath, "with its own identity (section 14).\n", "with its own identity (section 14), or from env.\n"}}},
 		{name: "setup config no longer one heredoc", edits: []edit{{nomadJobGCSetupPath, "config=\"$(cat <<EOF\n", "config=\"$(cat <<'EOF'\n"}}, want: nomadJobGCSetupPath + ": want one Nomad configuration"},
+		{name: "setup config twice", edits: []edit{{nomadJobGCSetupPath, "config=\"$(cat <<EOF\n", "config=\"$(cat <<EOF\nEOF\n)\"\n  config=\"$(cat <<EOF\n"}}, want: nomadJobGCSetupPath + ": want one Nomad configuration"},
+		{name: "setup comment kept only outside its configuration", edits: []edit{
+			{nomadJobGCSetupPath, "  # Nomad keeps a finished job for 24 hours (its default is 4): status and\n  # cancel answer from the job, and the reliable-submit retention window must\n  # be longer. The job holds the caller's env and argv, so neither may carry\n  # a secret (.docs/execution_lifecycle/contracts.md section 5).\n  job_gc_threshold", "  job_gc_threshold"},
+			{nomadJobGCSetupPath, "config=\"$(cat <<EOF\n", "  # Nomad keeps a finished job for 24 hours (its default is 4): status and\n  # cancel answer from the job, and the reliable-submit retention window must\n  # be longer. The job holds the caller's env and argv, so neither may carry\n  # a secret (.docs/execution_lifecycle/contracts.md section 5).\n  job_gc_threshold = \"24h\"\nconfig=\"$(cat <<EOF\n"},
+		}, want: nomadJobGCSetupPath + ": want once the comment and setting, in its Nomad configuration"},
+		// Check 02 of PR #154: Nomad merges every server block, and a later
+		// one wins, whatever shape it opens with.
+		{name: "setup second server block on one line", edits: []edit{{nomadJobGCSetupPath, serverEnd, serverEnd + `server { job_gc_threshold = "1h" }` + "\n"}}, want: nomadJobGCSetupPath + ": want one server block"},
+		{name: "example second server block with a batch evaluation threshold", edits: []edit{{nomadJobGCExamplePath, serverEnd, serverEnd + `server { batch_eval_gc_threshold = "1h" }` + "\n"}}, want: nomadJobGCExamplePath + ": want one server block"},
+		{name: "setup server assignment", edits: []edit{{nomadJobGCSetupPath, serverEnd, serverEnd + `server = { eval_gc_threshold = "1h" }` + "\n"}}, want: nomadJobGCSetupPath + ": want one server block"},
+		{name: "example server assignment over lines", edits: []edit{{nomadJobGCExamplePath, serverEnd, serverEnd + "server = {\n  job_gc_threshold = \"1h\"\n}\n"}}, want: nomadJobGCExamplePath + ": want one server block"},
+		{name: "setup server block with no space and two keys on a line", edits: []edit{{nomadJobGCSetupPath, serverEnd, serverEnd + "server{\n  enabled = true  job_gc_threshold = \"1h\"\n}\n"}}, want: nomadJobGCSetupPath + ": want one server block"},
+		{name: "example server block with its brace on the next line", edits: []edit{{nomadJobGCExamplePath, serverEnd, serverEnd + "server\n{ job_gc_threshold = \"1h\" }\n"}}, want: nomadJobGCExamplePath + ": want one server block"},
+		{name: "setup server block in upper case", edits: []edit{{nomadJobGCSetupPath, serverEnd, serverEnd + `SERVER { job_gc_threshold = "1h" }` + "\n"}}, want: nomadJobGCSetupPath + ": want one server block"},
+		{name: "example server block with a quoted name", edits: []edit{{nomadJobGCExamplePath, serverEnd, serverEnd + `"server" { job_gc_threshold = "1h" }` + "\n"}}, want: nomadJobGCExamplePath + ": want one server block"},
+		{name: "setup server block after a tab", edits: []edit{{nomadJobGCSetupPath, serverEnd, serverEnd + "server\t{ job_gc_threshold = \"1h\" }\n"}}, want: nomadJobGCSetupPath + ": want one server block"},
+		{name: "example server block after another block on its line", edits: []edit{{nomadJobGCExamplePath, serverEnd, serverEnd + `acl { enabled = true } server { job_gc_threshold = "1h" }` + "\n"}}, want: nomadJobGCExamplePath + ": want one server block"},
+		{name: "setup server block right after another block's brace", edits: []edit{{nomadJobGCSetupPath, serverEnd, serverEnd + `acl { enabled = true }server { job_gc_threshold = "1h" }` + "\n"}}, want: nomadJobGCSetupPath + ": want one server block"},
+		{name: "example server block right after a comma", edits: []edit{{nomadJobGCExamplePath, serverEnd, serverEnd + `acl { enabled = true },server { job_gc_threshold = "1h" }` + "\n"}}, want: nomadJobGCExamplePath + ": want one server block"},
 		{name: "a new mention", mentions: []string{"README.md"}},
 		{name: "retention_days in the code", code: []string{"es/config/config.go"}},
 	} {
@@ -394,6 +437,12 @@ func TestNomadJobGCHoursReadsOnlyWholeHoursInTheServerBlock(t *testing.T) {
 		{"after a // comment", config("  // job_gc_threshold = \"12h\"\n  job_gc_threshold = \"24h\"\n", ""), "24"},
 		{"a quoted name", config("  \"job_gc_threshold\" = \"24h\"\n", ""), "24"},
 		{"with a quoted evaluation threshold", config("  job_gc_threshold = \"24h\"\n  \"eval_gc_threshold\" = \"1h\"\n", ""), ""},
+		{"a second server block on one line", config("  job_gc_threshold = \"24h\"\n", "") + "server { job_gc_threshold = \"1h\" }\n", ""},
+		{"a server assignment", config("  job_gc_threshold = \"24h\"\n", "") + "server = { eval_gc_threshold = \"1h\" }\n", ""},
+		{"a second server block with no space", config("  job_gc_threshold = \"24h\"\n", "") + "server{\n}\n", ""},
+		{"a server block after another on its line", config("  job_gc_threshold = \"24h\"\n", "") + "acl { enabled = true } Server { }\n", ""},
+		{"a server_join block in the client block", config("  job_gc_threshold = \"24h\"\n", "  server_join {\n  }\n"), "24"},
+		{"a client's servers list", config("  job_gc_threshold = \"24h\"\n", "  servers = [\"127.0.0.1\"]\n"), "24"},
 		{"empty configuration", "", ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {

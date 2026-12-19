@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -208,11 +209,12 @@ func nomadServerGCThresholds(t *testing.T, body string) map[string]string {
 	return thresholds
 }
 
-// nomadThresholdsOfServerBlock starts a real Nomad whose server block is
-// block and returns the garbage-collection thresholds its agent reports.
-func nomadThresholdsOfServerBlock(t *testing.T, block string) map[string]string {
+// nomadThresholdsOfConfig starts a real Nomad from the whole configuration
+// that config builds and returns the garbage-collection thresholds its
+// agent reports.
+func nomadThresholdsOfConfig(t *testing.T, config func(nomadHarnessConfigValues) (string, error)) map[string]string {
 	t.Helper()
-	harness := startACLTestNomad(t, nomadHarnessOptions{serverBlock: block})
+	harness := startACLTestNomad(t, nomadHarnessOptions{config: config})
 	status, body := nomadRawRequest(t, http.MethodGet, harness.addr+"/v1/agent/self", harness.managementToken, nil)
 	if status != http.StatusOK {
 		t.Fatalf("agent self: HTTP %d %s", status, body)
@@ -220,11 +222,210 @@ func nomadThresholdsOfServerBlock(t *testing.T, block string) map[string]string 
 	return nomadServerGCThresholds(t, body)
 }
 
-// A real Nomad started with the server block of the supported setup, and
-// with that of the example configuration, keeps finished jobs for the
+// nomadHarnessPorts returns the ports block a harness agent listens on.
+func nomadHarnessPorts(v nomadHarnessConfigValues) string {
+	return fmt.Sprintf("ports {\n  http = %d\n  rpc  = %d\n  serf = %d\n}\n", v.httpPort, v.rpcPort, v.serfPort)
+}
+
+// nomadHarnessAdvertise returns the advertise block of a harness agent.
+func nomadHarnessAdvertise(v nomadHarnessConfigValues) string {
+	return fmt.Sprintf("advertise {\n  http = \"127.0.0.1:%d\"\n  rpc  = \"127.0.0.1:%d\"\n  serf = \"127.0.0.1:%d\"\n}\n", v.httpPort, v.rpcPort, v.serfPort)
+}
+
+// The ports and advertise blocks of the supported setup's configuration
+// and the advertise block of the example (which leaves the ports at
+// Nomad's defaults, the same ones).
+const (
+	supportedNomadPorts     = "ports {\n  http = 4646\n  rpc  = 4647\n  serf = 4648\n}\n"
+	supportedNomadAdvertise = "advertise {\n  http = \"127.0.0.1:4646\"\n  rpc  = \"127.0.0.1:4647\"\n  serf = \"127.0.0.1:4648\"\n}\n"
+)
+
+// nomadReplacement is one exact edit that turns a supported configuration
+// into one a harness agent can start from.
+type nomadReplacement struct{ old, new string }
+
+// nomadSetupConfigForHarness returns the configuration the setup script
+// writes, as a harness agent starts it. Every byte stays as the setup
+// writes it except an explicit list, each replaced by exact match: the
+// four shell variables of the heredoc (the marker by the value the script
+// gives it, the data directory, the keyring path in a comment, the TLS
+// directory in the tls block that TestSupportedNomadDockerLimitsMatchSetupExampleAndTests
+// pins), the ports and advertise blocks, the client's server address (the
+// harness's RPC port) and the optional client CPU line. The heredoc is
+// unquoted, so the shell expands $, ` and \ wherever they stand, comments
+// included: once the four variables are replaced, none may be left, or this
+// text would not be what the setup writes.
+func nomadSetupConfigForHarness(script string) func(nomadHarnessConfigValues) (string, error) {
+	return func(v nomadHarnessConfigValues) (string, error) {
+		const opener, closer = "config=\"$(cat <<EOF\n", "\nEOF\n"
+		if n := strings.Count(script, opener); n != 1 {
+			return "", fmt.Errorf("70_linux_setup.sh holds %d Nomad configurations, want 1", n)
+		}
+		text := script[strings.Index(script, opener)+len(opener):]
+		end := strings.Index(text, closer)
+		if end < 0 {
+			return "", fmt.Errorf("the setup's Nomad configuration does not end")
+		}
+		text = text[:end+1]
+		markers := nomadManagedMarkerDefinition.FindAllStringSubmatch(script, -1)
+		if len(markers) != 1 {
+			return "", fmt.Errorf("70_linux_setup.sh defines NOMAD_MANAGED_MARKER %d times, want once, as a # comment in double quotes with no $, ` or \\", len(markers))
+		}
+		return nomadApplyReplacements("the setup's Nomad configuration", text, []nomadReplacement{
+			{"${NOMAD_MANAGED_MARKER}\n", markers[0][1] + "\n"},
+			{"data_dir = \"${NOMAD_DATA_DIR}\"\n", fmt.Sprintf("data_dir = %q\n", v.dataDir)},
+			{"${NOMAD_GOSSIP_KEYRING}", "the gossip keyring"},
+			{"client {\n  enabled = true\n", "client {\n  enabled = true" + v.clientCPUOverride + "\n"},
+			{"  servers = [\"127.0.0.1\"]\n", fmt.Sprintf("  servers = [\"127.0.0.1:%d\"]\n", v.rpcPort)},
+			{supportedNomadPorts, nomadHarnessPorts(v)},
+			{supportedNomadAdvertise, nomadHarnessAdvertise(v)},
+			{supportedNomadTLSBlock("${NOMAD_TLS_DIR}"), supportedNomadTLSBlock(v.tlsDir)},
+		}, true)
+	}
+}
+
+// nomadManagedMarkerDefinition matches the setup script's definition of
+// the marker its Nomad configuration starts with: a # comment.
+var nomadManagedMarkerDefinition = regexp.MustCompile("(?m)^NOMAD_MANAGED_MARKER=\"(#[^\"$`\\\\\n]*)\"$")
+
+// nomadExampleConfigForHarness returns the example configuration as a
+// harness agent starts it: every byte as written except, each by exact
+// match, the data directory, the client CPU line, the advertise block
+// (with the harness's ports block before it, since the example leaves the
+// ports at Nomad's defaults) and the TLS directory.
+func nomadExampleConfigForHarness(text string) func(nomadHarnessConfigValues) (string, error) {
+	return func(v nomadHarnessConfigValues) (string, error) {
+		return nomadApplyReplacements("the example configuration", text, []nomadReplacement{
+			{"data_dir = \"/abs/path/nomad-data\"\n", fmt.Sprintf("data_dir = %q\n", v.dataDir)},
+			{"client {\n  enabled = true\n", "client {\n  enabled = true" + v.clientCPUOverride + "\n"},
+			{supportedNomadAdvertise, nomadHarnessPorts(v) + "\n" + nomadHarnessAdvertise(v)},
+			{supportedNomadTLSBlock("/etc/nomad.d/tls"), supportedNomadTLSBlock(v.tlsDir)},
+		}, false)
+	}
+}
+
+// nomadApplyReplacements applies each replacement, whose old text must
+// stand exactly once, and, for text a shell expands, refuses any $, ` or \
+// left.
+func nomadApplyReplacements(name, text string, replacements []nomadReplacement, shellExpanded bool) (string, error) {
+	for _, r := range replacements {
+		if n := strings.Count(text, r.old); n != 1 {
+			return "", fmt.Errorf("%s holds %q %d times, want once: the test replaces it with the harness's own", name, r.old, n)
+		}
+		text = strings.Replace(text, r.old, r.new, 1)
+	}
+	if shellExpanded && strings.ContainsAny(text, "$`\\") {
+		return "", fmt.Errorf("%s holds $, ` or \\ beyond the variables the test replaces; the shell would change it, so Nomad would not read what this test starts it with", name)
+	}
+	return text, nil
+}
+
+// The builders hand Nomad every byte of each configuration but the listed
+// parts, and refuse a configuration they cannot build that way.
+func TestNomadConfigsForTheHarnessReplaceOnlyTheListedParts(t *testing.T) {
+	repoRoot := executionPlatformRepoRoot(t)
+	read := func(rel string) string {
+		body, err := os.ReadFile(filepath.Join(repoRoot, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+	script := read(filepath.Join("scripts", "70_linux_setup.sh"))
+	example := read(filepath.Join(".examples", "config", "nomad.hcl"))
+	values := nomadHarnessConfigValues{dataDir: "/h/data", httpPort: 101, rpcPort: 102, serfPort: 103, tlsDir: "/h/tls", clientCPUOverride: "\n  cpu_total_compute = 7"}
+	setup, err := nomadSetupConfigForHarness(script)(values)
+	if err != nil {
+		t.Fatal(err)
+	}
+	built, err := nomadExampleConfigForHarness(example)(values)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Undo each listed replacement; what is left must be the file's own
+	// text, byte for byte.
+	undo := func(text string, pairs ...string) string {
+		for i := 0; i < len(pairs); i += 2 {
+			if strings.Count(text, pairs[i]) != 1 {
+				t.Fatalf("the built configuration holds %q %d times, want once", pairs[i], strings.Count(text, pairs[i]))
+			}
+			text = strings.Replace(text, pairs[i], pairs[i+1], 1)
+		}
+		return text
+	}
+	// The marker as the script defines it, read here by plain text.
+	const definition = "\nNOMAD_MANAGED_MARKER=\""
+	if strings.Count(script, definition) != 1 {
+		t.Fatalf("70_linux_setup.sh defines NOMAD_MANAGED_MARKER %d times, want once", strings.Count(script, definition))
+	}
+	marker, _, _ := strings.Cut(script[strings.Index(script, definition)+len(definition):], "\"\n")
+	marker += "\n"
+	if got, want := undo(setup,
+		marker, "${NOMAD_MANAGED_MARKER}\n",
+		"data_dir = \"/h/data\"\n", "data_dir = \"${NOMAD_DATA_DIR}\"\n",
+		"the gossip keyring", "${NOMAD_GOSSIP_KEYRING}",
+		"client {\n  enabled = true\n  cpu_total_compute = 7\n", "client {\n  enabled = true\n",
+		"  servers = [\"127.0.0.1:102\"]\n", "  servers = [\"127.0.0.1\"]\n",
+		nomadHarnessPorts(values), supportedNomadPorts,
+		nomadHarnessAdvertise(values), supportedNomadAdvertise,
+		supportedNomadTLSBlock("/h/tls"), supportedNomadTLSBlock("${NOMAD_TLS_DIR}"),
+	), nomadSetupConfigText(t, script); got != want {
+		t.Fatalf("the setup configuration as built differs from the setup's beyond the listed parts:\n%s", got)
+	}
+	if got := undo(built,
+		"data_dir = \"/h/data\"\n", "data_dir = \"/abs/path/nomad-data\"\n",
+		"client {\n  enabled = true\n  cpu_total_compute = 7\n", "client {\n  enabled = true\n",
+		nomadHarnessPorts(values)+"\n"+nomadHarnessAdvertise(values), supportedNomadAdvertise,
+		supportedNomadTLSBlock("/h/tls"), supportedNomadTLSBlock("/etc/nomad.d/tls"),
+	); got != example {
+		t.Fatalf("the example configuration as built differs from the example beyond the listed parts:\n%s", got)
+	}
+
+	heredocLine := "  job_gc_threshold = \"24h\"\n}\n\nclient {\n"
+	for _, test := range []struct{ name, old, new, want string }{
+		{"a command substitution in a comment", heredocLine, "  job_gc_threshold = \"24h\"\n  # $(date)\n}\n\nclient {\n", "holds $, ` or \\"},
+		{"a backquote in a comment", heredocLine, "  job_gc_threshold = \"24h\"\n  # `date`\n}\n\nclient {\n", "holds $, ` or \\"},
+		{"a backslash", heredocLine, "  job_gc_threshold = \"24h\"\n  # a \\ b\n}\n\nclient {\n", "holds $, ` or \\"},
+		{"another variable", heredocLine, "  job_gc_threshold = \"${NOMAD_JOB_GC}\"\n}\n\nclient {\n", "holds $, ` or \\"},
+		{"a second ports block", heredocLine, "  job_gc_threshold = \"24h\"\n}\n\n" + supportedNomadPorts + "\nclient {\n", "holds \"ports {"},
+		{"no advertise block", supportedNomadAdvertise, "", "holds \"advertise {"},
+		{"the marker defined twice", "\nNOMAD_MANAGED_MARKER=", "\nNOMAD_MANAGED_MARKER=\"# x\"\nNOMAD_MANAGED_MARKER=", "defines NOMAD_MANAGED_MARKER 2 times"},
+		{"the marker not a comment", "\nNOMAD_MANAGED_MARKER=\"#", "\nNOMAD_MANAGED_MARKER=\"x", "defines NOMAD_MANAGED_MARKER 0 times"},
+		{"a second configuration", "config=\"$(cat <<EOF\n", "config=\"$(cat <<EOF\nEOF\n)\"\n  config=\"$(cat <<EOF\n", "holds 2 Nomad configurations"},
+	} {
+		t.Run("setup with "+test.name, func(t *testing.T) {
+			if strings.Count(script, test.old) != 1 {
+				t.Fatalf("70_linux_setup.sh holds %q %d times, want once", test.old, strings.Count(script, test.old))
+			}
+			_, err := nomadSetupConfigForHarness(strings.Replace(script, test.old, test.new, 1))(values)
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("error %v, want one that says %q", err, test.want)
+			}
+		})
+	}
+	for _, test := range []struct{ name, old, new, want string }{
+		{"its TLS directory moved", "/etc/nomad.d/tls/ca.pem", "/etc/nomad/tls/ca.pem", "holds \"tls {"},
+		{"a second advertise block", supportedNomadAdvertise, supportedNomadAdvertise + "\n" + supportedNomadAdvertise, "holds \"advertise {"},
+		{"another data_dir", "data_dir = \"/abs/path/nomad-data\"\n", "data_dir = \"/var/nomad\"\n", "holds \"data_dir"},
+	} {
+		t.Run("example with "+test.name, func(t *testing.T) {
+			if strings.Count(example, test.old) != 1 {
+				t.Fatalf("the example holds %q %d times, want once", test.old, strings.Count(example, test.old))
+			}
+			_, err := nomadExampleConfigForHarness(strings.Replace(example, test.old, test.new, 1))(values)
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("error %v, want one that says %q", err, test.want)
+			}
+		})
+	}
+}
+
+// A real Nomad started from the whole configuration of the supported setup,
+// and from the whole example configuration, keeps finished jobs for the
 // supported threshold and sets no other garbage-collection threshold, as
-// Nomad itself reads the block: a setting in another letter case counts, a
-// setting inside a comment does not.
+// Nomad itself reads the configuration: every server block counts (Nomad
+// merges them, and a later one wins), a setting in another letter case
+// counts, a setting inside a comment does not.
 func TestRealNomadKeepsFinishedJobsForTheSupportedThreshold(t *testing.T) {
 	repoRoot := executionPlatformRepoRoot(t)
 	read := func(rel string) string {
@@ -234,23 +435,21 @@ func TestRealNomadKeepsFinishedJobsForTheSupportedThreshold(t *testing.T) {
 		}
 		return string(body)
 	}
-	setupBlock := extractNomadBlock(t, nomadSetupConfigText(t, read(filepath.Join("scripts", "70_linux_setup.sh"))), "server")
-	for _, source := range []struct{ name, block string }{
-		{"setup", setupBlock},
-		{"example", extractNomadBlock(t, read(filepath.Join(".examples", "config", "nomad.hcl")), "server")},
+	script := read(filepath.Join("scripts", "70_linux_setup.sh"))
+	for _, source := range []struct {
+		name   string
+		config func(nomadHarnessConfigValues) (string, error)
+	}{
+		{"setup", nomadSetupConfigForHarness(script)},
+		{"example", nomadExampleConfigForHarness(read(filepath.Join(".examples", "config", "nomad.hcl")))},
 	} {
 		t.Run(source.name, func(t *testing.T) {
-			// The setup writes its configuration through an unquoted
-			// heredoc, so the shell expands $, ` and \. This block goes to
-			// Nomad as written, so it may hold them only in # comments.
-			for _, line := range strings.Split(source.block, "\n") {
-				if !strings.HasPrefix(strings.TrimSpace(line), "#") && strings.ContainsAny(line, "$`\\") {
-					t.Fatalf("the %s server block line %q holds $, ` or \\ outside a # comment, which the shell would change", source.name, line)
-				}
+			if _, err := source.config(nomadHarnessConfigValues{dataDir: "/x", httpPort: 1, rpcPort: 2, serfPort: 3, tlsDir: "/t"}); err != nil {
+				t.Fatal(err)
 			}
-			thresholds := nomadThresholdsOfServerBlock(t, source.block)
+			thresholds := nomadThresholdsOfConfig(t, source.config)
 			if thresholds["JobGCThreshold"] != supportedNomadJobGCThreshold {
-				t.Fatalf("Nomad started with the %s server block reports JobGCThreshold %q, want %q", source.name, thresholds["JobGCThreshold"], supportedNomadJobGCThreshold)
+				t.Fatalf("Nomad started from the %s configuration reports JobGCThreshold %q, want %q", source.name, thresholds["JobGCThreshold"], supportedNomadJobGCThreshold)
 			}
 			others := 0
 			for name, value := range thresholds {
@@ -259,7 +458,7 @@ func TestRealNomadKeepsFinishedJobsForTheSupportedThreshold(t *testing.T) {
 				}
 				others++
 				if value != "" {
-					t.Errorf("Nomad started with the %s server block reports %s %q; the supported configuration sets no garbage-collection threshold but job_gc_threshold", source.name, name, value)
+					t.Errorf("Nomad started from the %s configuration reports %s %q; the supported configuration sets no garbage-collection threshold but job_gc_threshold", source.name, name, value)
 				}
 			}
 			if others < 3 {
@@ -268,20 +467,31 @@ func TestRealNomadKeepsFinishedJobsForTheSupportedThreshold(t *testing.T) {
 		})
 	}
 
-	// The two shapes check 01 of PR #154 found Nomad reads otherwise than
-	// a text match: the check above sees each through Nomad's own report.
+	// Shapes Nomad reads otherwise than a text match (checks 01 and 02 of
+	// PR #154): the check above sees each through Nomad's own report.
 	line := "  " + `job_gc_threshold = "` + supportedNomadJobGCThreshold + `"` + "\n"
-	if strings.Count(setupBlock, line) != 1 {
-		t.Fatalf("the setup server block holds %q %d times, want once", line, strings.Count(setupBlock, line))
+	if strings.Count(script, line) != 1 {
+		t.Fatalf("70_linux_setup.sh holds %q %d times, want once", line, strings.Count(script, line))
+	}
+	edited := func(old, new string) func(nomadHarnessConfigValues) (string, error) {
+		if strings.Count(script, old) != 1 {
+			t.Fatalf("70_linux_setup.sh holds %q %d times, want once", old, strings.Count(script, old))
+		}
+		return nomadSetupConfigForHarness(strings.Replace(script, old, new, 1))
 	}
 	t.Run("Nomad skips a line in a block comment", func(t *testing.T) {
-		if got := nomadThresholdsOfServerBlock(t, strings.Replace(setupBlock, line, "  /*\n"+line+"  */\n", 1))["JobGCThreshold"]; got != "" {
+		if got := nomadThresholdsOfConfig(t, edited(line, "  /*\n"+line+"  */\n"))["JobGCThreshold"]; got != "" {
 			t.Fatalf("JobGCThreshold %q, want none", got)
 		}
 	})
 	t.Run("Nomad reads a key in mixed case", func(t *testing.T) {
-		if got := nomadThresholdsOfServerBlock(t, strings.Replace(setupBlock, line, line+"  Batch_Eval_GC_Threshold = \"72h\"\n", 1))["BatchEvalGCThreshold"]; got != "72h" {
+		if got := nomadThresholdsOfConfig(t, edited(line, line+"  Batch_Eval_GC_Threshold = \"72h\"\n"))["BatchEvalGCThreshold"]; got != "72h" {
 			t.Fatalf("BatchEvalGCThreshold %q, want \"72h\"", got)
+		}
+	})
+	t.Run("Nomad merges a later server block, which wins", func(t *testing.T) {
+		if got := nomadThresholdsOfConfig(t, edited(line+"}\n", line+"}\nserver { job_gc_threshold = \"1h\" }\n"))["JobGCThreshold"]; got != "1h" {
+			t.Fatalf("JobGCThreshold %q, want \"1h\"", got)
 		}
 	})
 }
