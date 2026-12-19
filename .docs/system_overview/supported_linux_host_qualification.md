@@ -175,8 +175,10 @@ For the current slice, package installation alone is not qualification. A host t
 
 ## 5. The Former Local Reference Host On The Mac
 
-The owner retired the Mac VM as an ES host on 2026-12-18. ES has no supported
-local host now. Its one supported host is the Remote Alpha host (Ubuntu 24.04,
+The owner retired the Mac VM as an ES host on 2026-12-18. The Mac VM is the
+Lima `qemu` Ubuntu 24.04 arm64 guest on the owner's Apple Silicon Mac; another
+VM on that Mac is not the Mac VM. ES has no supported local host now. Its one
+supported host is the Remote Alpha host (Ubuntu 24.04,
 linux/amd64), whose acceptance is in
 [Remote Supported-Host Alpha](remote_supported_host_alpha.md), not in this
 spec. The supported-local setup and proof scripts,

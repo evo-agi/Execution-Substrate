@@ -1,6 +1,7 @@
 package executionsubstrate_test
 
 import (
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -15,6 +16,7 @@ const supportedLocalHostDecisionRecord = ".docs/standing_rules/workstream_decisi
 var supportedLocalHostRetirement = []string{
 	"## 5. The Former Local Reference Host On The Mac",
 	"The owner retired the Mac VM as an ES host on 2026-12-18.",
+	"The Mac VM is the Lima `qemu` Ubuntu 24.04 arm64 guest on the owner's Apple Silicon Mac; another VM on that Mac is not the Mac VM.",
 	"ES has no supported local host now.",
 	"Its one supported host is the Remote Alpha host (Ubuntu 24.04, linux/amd64), whose acceptance is in [Remote Supported-Host Alpha](remote_supported_host_alpha.md), not in this spec.",
 	"are still in the repository, and the proof script still drives that VM; no host is qualified to run them.",
@@ -42,6 +44,10 @@ var macHostRetirementNotes = []struct {
 	{".docs/system_overview/configuration.md", []string{
 		"- the supported-local setup and proof scripts below ran on the Mac VM, which is no longer an ES host, and no host is qualified to run them now ([host qualification](supported_linux_host_qualification.md) section 5)",
 		"No host is qualified for that path now.",
+		"and the supported-local proof workspaces that `scripts/73_supported_local_proof.sh` writes live under `.out/es-proof-<id>/`;",
+	}},
+	{".docs/system_overview/capability_probing.md", []string{
+		"ES makes no operational supported-local linux/arm64 claim since the owner retired the Mac VM as an ES host on 2026-12-18. These tests are not an automatic local source-preservation or integration pre-commit gate.",
 	}},
 	{"PLANS.md", []string{
 		"The owner retired that Mac VM as an ES host on 2026-12-18 ([host qualification](.docs/system_overview/supported_linux_host_qualification.md) section 5): ES has no supported local host now, and its one supported host is the Remote Alpha host.",
@@ -59,11 +65,10 @@ var macHostRetirementNotes = []struct {
 
 // currentMacHostClaims are wordings that present the Mac VM, or a profile on
 // it, as a current ES host, a qualified profile or a claimed operating
-// environment. No Markdown file may use them, except the entry of the dated
-// workstream decision record that names itself superseded.
+// environment. No Markdown file may use them, in any letter case, except the
+// two entries of the dated workstream decision record below.
 var currentMacHostClaims = []string{
 	"current supported local reference",
-	"on the current Apple Silicon Mac",
 	"supported-local proof wrapper on this Mac",
 	"supported-local guest path is the grounded positive verification path",
 	"Lima `qemu` + Ubuntu 24.04 arm64 now qualifies",
@@ -73,21 +78,48 @@ var currentMacHostClaims = []string{
 	"linux/arm64 for the supported-local profile",
 	"Linux arm64 supported-local,",
 	"On a Mac, the supported local setup runs",
+	"on the supported local reference host",
+	"supported local profiles on this Mac",
 }
 
-// supersededMacHostDecision is the decision record's entry for the Mac VM,
-// which keeps its original wording and names itself superseded.
-const supersededMacHostDecision = "- use Lima `qemu` + Ubuntu 24.04 arm64 as the current supported local reference host on this Mac (superseded on 2026-12-18, when the owner retired the Mac VM as an ES host; [host qualification](../system_overview/supported_linux_host_qualification.md) section 5)"
+// deicticMacNames name a Mac as "this" or "the current" one. They claim no
+// ES host: a doc that names the owner's Mac this way, such as one for an
+// agent host VM, is refused only because ES docs stand alone, and the
+// message says so.
+var deicticMacNames = []string{
+	"on this Mac",
+	"on the current Apple Silicon Mac",
+}
 
-func currentMacHostClaimsIn(text string) []string {
+// macHostDecisionEntries are the decision record's two entries for the local
+// profiles on the Mac. They keep their original, dated wording: the first
+// names itself superseded, and the second records profiles that were never
+// supported.
+var macHostDecisionEntries = []string{
+	"- use Lima `qemu` + Ubuntu 24.04 arm64 as the current supported local reference host on this Mac (superseded on 2026-12-18, when the owner retired the Mac VM as an ES host; [host qualification](../system_overview/supported_linux_host_qualification.md) section 5)",
+	"- keep the previously investigated VMware/aarch64 and Lima `vz` local profiles explicit as unsupported on this Mac because natural `cpu.totalcompute` stays `0`",
+}
+
+// wordingsIn returns the wordings found in text, in any letter case. A
+// wording that ends in a letter must be followed by a character that is not
+// one, so that "on this Mac" does not match "on this Machine".
+func wordingsIn(text string, wordings []string) []string {
 	var found []string
-	for _, claim := range currentMacHostClaims {
-		if strings.Contains(text, claim) {
-			found = append(found, claim)
+	for _, wording := range wordings {
+		pattern := "(?i)" + regexp.QuoteMeta(wording)
+		if last := wording[len(wording)-1]; last >= 'a' && last <= 'z' || last >= 'A' && last <= 'Z' {
+			pattern += "(?:[^A-Za-z]|$)"
+		}
+		if regexp.MustCompile(pattern).MatchString(text) {
+			found = append(found, wording)
 		}
 	}
 	return found
 }
+
+func currentMacHostClaimsIn(text string) []string { return wordingsIn(text, currentMacHostClaims) }
+
+func deicticMacNamesIn(text string) []string { return wordingsIn(text, deicticMacNames) }
 
 // TestDocsClaimNoSupportedLocalHost keeps the docs from presenting the
 // retired Mac VM as a current ES host: the host qualification spec records
@@ -116,16 +148,35 @@ func TestDocsClaimNoSupportedLocalHost(t *testing.T) {
 		"For an actual claimed operating environment and architecture, governed Ubuntu 24.04 linux/amd64 for Remote Alpha and governed Ubuntu 24.04 linux/arm64 for supported-local must supply real filesystem-custody syscall and mount-crossing observations.",
 		"| Native prerequisite | Governed Ubuntu 24.04 Linux arm64 supported-local, one ES installation",
 		"On this Mac, the supported-local guest path is the grounded positive verification path for the logs step.",
+		"Current known unsupported local profiles on this Mac:",
+		"On the supported local reference host, the preferred command path there is now:",
+		"ON THE CURRENT SUPPORTED LOCAL REFERENCE HOST",
 	} {
 		if len(currentMacHostClaimsIn(stale)) == 0 {
 			t.Errorf("the search misses %q", stale)
 		}
 	}
+	for _, deictic := range []string{
+		"the canonical host wrapper on this Mac.",
+		"On the current Apple Silicon Mac, the agent host VM runs under vfkit.",
+		"The agent host VM on this Mac ships its logs",
+	} {
+		if len(deicticMacNamesIn(deictic)) == 0 || len(currentMacHostClaimsIn(deictic)) != 0 {
+			t.Errorf("the search does not read %q as a Mac named by \"this\" or \"current\" alone", deictic)
+		}
+	}
 	for _, current := range []string{
 		supportedLocalHostRetirement[1],
+		supportedLocalHostRetirement[2],
 		"Lima `qemu` + Ubuntu 24.04 arm64 on an Apple Silicon Mac was the supported local reference profile for this path until 2026-12-18; no host is qualified for it now.",
+		// Sentences a doc for an agent host VM on the owner's Mac could hold.
+		"The agent host is a Linux VM on the owner's Mac; it is not an ES host.",
+		"Lima `vz` + Ubuntu 24.04 arm64 is the agent host profile on the owner's Apple Silicon Mac.",
+		"The agent host VM is linux/arm64; ES admits its runs on linux/amd64.",
+		"A Mac VM can host the agent; it does not host ES.",
+		"The bring-up runs on this machine.",
 	} {
-		if found := currentMacHostClaimsIn(current); len(found) != 0 {
+		if found := append(currentMacHostClaimsIn(current), deicticMacNamesIn(current)...); len(found) != 0 {
 			t.Errorf("the search refuses the current wording %q: %q", current, found)
 		}
 	}
@@ -142,15 +193,29 @@ func TestDocsClaimNoSupportedLocalHost(t *testing.T) {
 	for _, name := range names {
 		text := compactText(string(files[name]))
 		if name == supportedLocalHostDecisionRecord {
-			if count := strings.Count(text, supersededMacHostDecision); count != 1 {
-				t.Errorf("%s carries its superseded Mac VM entry %d times, want once", name, count)
+			for _, entry := range macHostDecisionEntries {
+				if count := strings.Count(text, entry); count != 1 {
+					t.Errorf("%s carries its dated Mac entry %q %d times, want once", name, entry, count)
+				}
+				text = strings.Replace(text, entry, "", 1)
 			}
-			text = strings.Replace(text, supersededMacHostDecision, "", 1)
 		}
 		searched[name] = true
 		if found := currentMacHostClaimsIn(text); len(found) != 0 {
-			t.Errorf("%s presents the retired Mac VM as current: %q", name, found)
+			t.Errorf("%s presents the retired Mac VM as a current ES host: %q; say it was the supported local reference host until 2026-12-18 (host qualification section 5)", name, found)
 		}
+		if found := deicticMacNamesIn(text); len(found) != 0 {
+			t.Errorf("%s names a Mac as \"this\" or \"the current\" one: %q; docs stand alone, so say \"the Mac VM\" (no longer an ES host) or \"the owner's Mac\"", name, found)
+		}
+	}
+	markdown := 0
+	for name := range files {
+		if strings.HasSuffix(name, ".md") {
+			markdown++
+		}
+	}
+	if len(searched) != markdown {
+		t.Errorf("the search read %d Markdown files of %d", len(searched), markdown)
 	}
 	for _, want := range []string{
 		"README.md",
@@ -158,6 +223,8 @@ func TestDocsClaimNoSupportedLocalHost(t *testing.T) {
 		supportedLocalHostDecisionRecord,
 		".docs/system_overview/supported_linux_host_qualification.md",
 		".runbooks/system/Governed Execution ES System Bring-Up.md",
+		".runbooks/execution/Governed Execution ES Submit Runtime Identity Vault Login Workload.md",
+		".examples/control_plane_static_script/README.md",
 	} {
 		if !searched[want] {
 			t.Errorf("the search did not read %s", want)

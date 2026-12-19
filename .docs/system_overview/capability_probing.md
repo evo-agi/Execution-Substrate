@@ -366,7 +366,7 @@ Darwin syscall tests are current local runtime evidence. Linux cross-compilation
 is compile evidence only. Actual Linux syscall and mount-crossing tests remain
 necessary on governed Ubuntu 24.04 linux/amd64 for an operational Remote Alpha
 claim. ES makes no operational supported-local linux/arm64 claim since the
-owner retired the Mac VM as an ES host on 2026-12-18. They are not an
+owner retired the Mac VM as an ES host on 2026-12-18. These tests are not an
 automatic local source-preservation or integration pre-commit gate. The selected
 C native programme retains only its original exact-source identity; no
 integrated native qualification or narrower architecture claim is inferred.
