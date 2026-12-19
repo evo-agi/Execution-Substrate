@@ -122,8 +122,9 @@ Words used here:
 
 You need one Linux host or VM with Docker and Nomad, plus `curl`, `python3`,
 `tar` and `gzip`, and the TLS material and service config described in the
-bring-up runbook. On a Mac, the supported local setup runs inside an Ubuntu VM;
-the runbook covers it.
+bring-up runbook. A Mac is not a supported ES host: the owner retired the
+Ubuntu VM on a Mac that ran the supported local setup as an ES host on
+2026-12-18.
 
 For the current bounded execution slice, the preferred operator path is:
 

@@ -887,7 +887,7 @@ Implementation details and current slice constraints must not be promoted into s
   - the current governed sequencing for that caller is producer contract compatibility check, AGS publish, ES `:prepare`, ES `:submit`, and then status/logs/result/cancel only for submitted runs
   - the current direct API helper remains a lower-level compatibility helper: it still performs publish and submit directly by default, and submit reuses ES admission internally. The helper does not define CP policy ownership and does not imply submit can bypass prepare/admission.
   - when that direct API example waits for terminal status outside explicit cancel mode, it now fails fast if ES reports a terminal nonzero workload exit instead of printing a false success marker
-  - on this Mac, the supported-local guest path is the grounded positive verification path for that bounded `logs` step
+  - the supported-local guest path on the Mac VM, which is no longer an ES host, was the grounded positive verification path for that bounded `logs` step
   - `es/app/control_plane_integration_path_test.go` remains the repo-owned verification layer for that same direct API path, including disallowed-caller failures, while staying bounded to publish, submit, status, and cancel coverage in the host-local harness
   - the focused AGS/ES app integration harness still exists as verification for that path, but it is no longer the only repo-owned activation surface
 
