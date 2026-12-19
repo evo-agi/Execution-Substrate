@@ -4,11 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // newFolder makes a folder ES's user owns with mode 0700, as state.dir
@@ -271,6 +274,52 @@ func TestOpenAndInitRefuseAnUnsafeFolder(t *testing.T) {
 			}
 			if _, err := Open(ctx, dir); !errors.Is(err, ErrUnsafe) {
 				t.Fatalf("open: %v", err)
+			}
+		})
+	}
+}
+
+// statInfo is what Lstat gives for a file with these owner and mode bits.
+type statInfo struct {
+	mode fs.FileMode
+	sys  any
+}
+
+func (i statInfo) Name() string       { return FileName }
+func (i statInfo) Size() int64        { return 0 }
+func (i statInfo) Mode() fs.FileMode  { return i.mode }
+func (i statInfo) ModTime() time.Time { return time.Time{} }
+func (i statInfo) IsDir() bool        { return i.mode.IsDir() }
+func (i statInfo) Sys() any           { return i.sys }
+
+// The owner rule, without root: a file or folder of another user is refused
+// whatever its mode. "of another user" in
+// TestOpenRefusesAnUnsafeDatabaseFile checks the same through Open, but only
+// root can give a file away, so it skips itself on a host without root.
+func TestOwnerAndModeRefuseAnotherUser(t *testing.T) {
+	me := uint32(os.Geteuid())
+	for _, test := range []struct {
+		name string
+		info statInfo
+		want string
+	}{
+		{"ES's user, mode 0600", statInfo{0o600, &syscall.Stat_t{Uid: me}}, ""},
+		{"ES's user, a folder with mode 0700", statInfo{fs.ModeDir | 0o700, &syscall.Stat_t{Uid: me}}, ""},
+		{"another user, mode 0600", statInfo{0o600, &syscall.Stat_t{Uid: me + 1}}, "belongs to user"},
+		{"another user, a folder with mode 0700", statInfo{fs.ModeDir | 0o700, &syscall.Stat_t{Uid: me + 1}}, "belongs to user"},
+		{"no owner to read", statInfo{0o600, nil}, "cannot read the owner"},
+		{"ES's user, mode 0640", statInfo{0o640, &syscall.Stat_t{Uid: me}}, "its group and others must have no access"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := checkOwnerAndMode("/state/"+FileName, test.info)
+			if test.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrUnsafe) || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("got %v, want ErrUnsafe saying %q", err, test.want)
 			}
 		})
 	}

@@ -207,6 +207,12 @@ skips-itself execution-substrate/scripts TestAGSUpgradeRunsTheCheckerAsAGSWithNo
 # it as root.
 skips-itself execution-substrate/scripts TestAGSUpgradeBuildRefusesGoFoldersOfAnotherAccountAsRoot
 
+# The installation database test that gives the file to another user needs
+# root. The macOS runner runs the tests without root, so the subtest skips
+# itself. TestOwnerAndModeRefuseAnotherUser checks the same owner rule
+# without root and runs in the gate.
+skips-itself execution-substrate/es/controlstate TestOpenRefusesAnUnsafeDatabaseFile/of_another_user
+
 # The supported-local renderer's signing key tests source
 # scripts/72_supported_local_setup.sh, which runs on Linux; a Mac runs it in
 # its Lima guest. Both tests skip themselves on any other system. go.yml runs

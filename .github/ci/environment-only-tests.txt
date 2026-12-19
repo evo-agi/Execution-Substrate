@@ -181,6 +181,13 @@ skips-itself execution-substrate/es/admission TestOperationalHandoffChildProcess
 skips-itself execution-substrate/es/admission/internal/reliablesubmit TestPrivateReplayObjectAllocatorHelperProcess
 skips-itself execution-substrate/es/admission/internal/reliablesubmit TestSQLiteClaimStoreLockHelperProcess
 
+# es/controlstate: Open must refuse an installation database that another
+# user owns (es/controlstate/sqlite.go, checkOwnerAndMode). Giving the file
+# to another user needs root, and the runner runs the tests without root, so
+# the subtest skips itself there. TestOwnerAndModeRefuseAnotherUser checks
+# the same owner rule without root and runs in the gate.
+skips-itself execution-substrate/es/controlstate TestOpenRefusesAnUnsafeDatabaseFile/of_another_user
+
 # Scripts package: the Remote Alpha host firewall's real-kernel and real-sshd
 # tests (scripts/remote_alpha_host_firewall.sh). The first three build
 # network namespaces, load the rendered nftables ruleset and check real
