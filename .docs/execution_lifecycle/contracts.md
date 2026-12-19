@@ -281,9 +281,9 @@ These labels are intentionally different. A contract may be live today, relied o
 - Single-segment prefixes such as `service` or `operator`, root-like prefixes
   such as `/`, and traversal-like prefixes are rejected because exact-or-subpath
   matching would make them broad namespace grants.
-- The repo-owned proofs, generated helper configs and default example configs keep that allowlist operator-only:
+- The default example configs keep that allowlist operator-only:
   - `spiffe://execution.internal/operator/local`
-- One repo-owned runbook widens it on purpose: step 6 of the Remote Alpha User Identity runbook (`.runbooks/system/Governed Execution ES Remote Alpha User Identity.md`) adds one named caller, `spiffe://execution.internal/user/<name>`, to the AGS and ES allowlists of the Remote Alpha box, and its step 9 removes it
+- The Control Plane example configs, `scripts/72_supported_local_setup.sh` run with `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1`, and so by default each proof that `scripts/73_supported_local_proof.sh` runs, add `spiffe://execution.internal/service/control-plane` to the AGS and ES allowlists; step 6 of the Remote Alpha User Identity runbook (`.runbooks/system/Governed Execution ES Remote Alpha User Identity.md`) adds one named caller, `spiffe://execution.internal/user/<name>`, to the AGS and ES allowlists of the Remote Alpha box, and its step 9 removes it. `.docs/system_overview/configuration.md`, section "Callers the repository's configs allow", lists every repo-owned config, script and runbook with the callers it allows
 - The first repo-owned non-operator caller activation path is Control Plane at:
   - `spiffe://execution.internal/service/control-plane`
 - The current prefix-based allowlist model is sufficient for that activation when configured narrowly with `service/control-plane`; a broad `service/` allowlist is not required
@@ -293,7 +293,6 @@ These labels are intentionally different. A contract may be live today, relied o
 - When that direct example waits for terminal status outside explicit cancel mode, it now fails fast if ES reports a terminal nonzero workload exit instead of printing a false success marker
 - On this Mac, the supported-local guest path is the grounded positive verification path for that bounded `logs` step
 - The focused app integration harness at `es/app/control_plane_integration_path_test.go` remains the repo-owned verification layer for the same direct API path, including disallowed-caller failures, while staying bounded to publish, submit, status, and cancel coverage in the host-local harness
-- The proofs and helper scripts remain operator-only by default, and so do the runbooks, except the User Identity runbook's step 6 above
 - These caller rules apply to:
   - `:contract`
   - `:prepare`
@@ -2016,8 +2015,8 @@ The first two are stable, non-secret identifiers of 1–32 ASCII bytes matching
 path with a non-root parent directory, outside staging/results storage, to exactly 32 raw bytes of independent
 HMAC-SHA-256 key material. ES itself has no default, generator, fallback,
 keyring, rotation or automatic recovery for it; on the Remote Alpha box the
-ES upgrade script's `provision-key` command made the file once
-(configuration.md, `execution.retained_result_auth`). ES reads the key once into private service
+first ES upgrade made the file once, with the code of its `provision-key`
+command (configuration.md, `execution.retained_result_auth`). ES reads the key once into private service
 memory at configured-Submit initialization. A genuinely Submit-disabled
 service does not require or read it; `BRINGUP_PROFILE=prepare-only` does not
 remove the canonical supported-local Submit configuration or its startup key

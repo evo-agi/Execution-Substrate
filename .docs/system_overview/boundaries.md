@@ -414,7 +414,7 @@ Assemble the publish-time aggregate evidence record, bind publication to the aut
 - Construction of the aggregate `internal/contracts/evidence` publication record, with package identity/publication claims kept separate from narrow shared derivation request-binding authorization claims and execution/runtime claims
 - Construction of manifest as supporting publication data
 - Signing of the aggregate artifact-evidence record using `internal/contracts/evidence`
-- Bounded publish caller authorization through configured SPIFFE path-prefix allowlists, with the current repo-owned configs remaining operator-only
+- Bounded publish caller authorization through configured SPIFFE path-prefix allowlists; `configuration.md`, section "Callers the repository's configs allow", lists the callers each repo-owned config, script and runbook puts in them
 - Uploading blobs to ARS and registering the evidence-centered artifact record with ARS
 
 **Explicit non-ownership**

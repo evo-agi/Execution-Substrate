@@ -519,9 +519,9 @@ Current response shape:
 
 - AGS requires authenticated SPIFFE caller identity and rejects bootstrap-PKI callers under the caller authentication contract in section 3A.
 - AGS authorizes publish callers by configured SPIFFE path prefixes from `authorization.allowed_spiffe_path_prefixes`, checked at startup and matched under the allowlist-prefix rule in section 3A.
-- The repo-owned proofs, generated helper configs and default example configs keep that AGS caller allowlist operator-only:
+- The default example configs keep that AGS caller allowlist operator-only:
   - `spiffe://execution.internal/operator/local`
-- One repo-owned runbook widens it on purpose: step 6 of the Remote Alpha User Identity runbook (`.runbooks/system/Governed Execution ES Remote Alpha User Identity.md`) adds one named caller, `spiffe://execution.internal/user/<name>`, to the AGS and ES allowlists of the Remote Alpha box, and its step 9 removes it
+- The Control Plane example configs, `scripts/72_supported_local_setup.sh` run with `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1`, and so by default each proof that `scripts/73_supported_local_proof.sh` runs, add `spiffe://execution.internal/service/control-plane` to the AGS and ES allowlists; step 6 of the Remote Alpha User Identity runbook (`.runbooks/system/Governed Execution ES Remote Alpha User Identity.md`) adds one named caller, `spiffe://execution.internal/user/<name>`, to the AGS and ES allowlists of the Remote Alpha box, and its step 9 removes it. `.docs/system_overview/configuration.md`, section "Callers the repository's configs allow", lists every repo-owned config, script and runbook with the callers it allows
 - The first repo-owned non-operator AGS caller activation path is Control Plane at:
   - `spiffe://execution.internal/service/control-plane`
 - AGS computes `payload_digest` from payload bytes.
@@ -879,9 +879,9 @@ Implementation details and current slice constraints must not be promoted into s
 - A future infra manager may satisfy those internal attachment needs with named volumes or other managed attachment semantics without changing the current HTTPS API, `run_id` lifecycle lookup contract, or workload-visible endpoint discovery contract.
 - The current client-authorization shape is still operator-centric:
   - AGS publish and ES execution/lifecycle authorization now come from configured SPIFFE path-prefix allowlists
-  - the repo-owned proofs, generated helper configs and default example configs still keep those allowlists operator-only:
+  - the default example configs still keep those allowlists operator-only:
     - `spiffe://execution.internal/operator/local`
-  - One repo-owned runbook widens it on purpose: step 6 of the Remote Alpha User Identity runbook (`.runbooks/system/Governed Execution ES Remote Alpha User Identity.md`) adds one named caller, `spiffe://execution.internal/user/<name>`, to the AGS and ES allowlists of the Remote Alpha box, and its step 9 removes it
+  - The Control Plane example configs, `scripts/72_supported_local_setup.sh` run with `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1`, and so by default each proof that `scripts/73_supported_local_proof.sh` runs, add `spiffe://execution.internal/service/control-plane` to the AGS and ES allowlists; step 6 of the Remote Alpha User Identity runbook (`.runbooks/system/Governed Execution ES Remote Alpha User Identity.md`) adds one named caller, `spiffe://execution.internal/user/<name>`, to the AGS and ES allowlists of the Remote Alpha box, and its step 9 removes it. `.docs/system_overview/configuration.md`, section "Callers the repository's configs allow", lists every repo-owned config, script and runbook with the callers it allows
   - the first repo-owned non-operator governed-execution caller activation path is Control Plane at:
     - `spiffe://execution.internal/service/control-plane`
   - the current prefix-based allowlist model is sufficient for that activation when configured narrowly with `service/control-plane`; a broad `service/` allowlist is not required
@@ -987,9 +987,9 @@ Current successful response shapes:
   `service` or `operator` is invalid, and so is a workload prefix such as
   `workload/codex-agent`.
 - `GET /v1/executions:contract` uses that same caller authorization and returns only non-secret, non-run-specific producer compatibility metadata.
-- The repo-owned proofs, generated helper configs and default example configs keep that ES caller allowlist operator-only:
+- The default example configs keep that ES caller allowlist operator-only:
   - `spiffe://execution.internal/operator/local`
-- One repo-owned runbook widens it on purpose: step 6 of the Remote Alpha User Identity runbook (`.runbooks/system/Governed Execution ES Remote Alpha User Identity.md`) adds one named caller, `spiffe://execution.internal/user/<name>`, to the AGS and ES allowlists of the Remote Alpha box, and its step 9 removes it
+- The Control Plane example configs, `scripts/72_supported_local_setup.sh` run with `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1`, and so by default each proof that `scripts/73_supported_local_proof.sh` runs, add `spiffe://execution.internal/service/control-plane` to the AGS and ES allowlists; step 6 of the Remote Alpha User Identity runbook (`.runbooks/system/Governed Execution ES Remote Alpha User Identity.md`) adds one named caller, `spiffe://execution.internal/user/<name>`, to the AGS and ES allowlists of the Remote Alpha box, and its step 9 removes it. `.docs/system_overview/configuration.md`, section "Callers the repository's configs allow", lists every repo-owned config, script and runbook with the callers it allows
 - The first repo-owned non-operator ES caller activation path is Control Plane at:
   - `spiffe://execution.internal/service/control-plane`
 - `:prepare` validates request shape, fetches the artifact discovery record from ARS, follows that record to aggregate evidence and payload references, verifies the evidence record with `internal/contracts/evidence`, enforces the current EGS runtime-trust payload against the evidence signer key, reads the configured workload-zone Vault blob from ARS through `internal/contracts/runtimeconfig`, derives the bounded workload-vault handoff directly from that runtime config plus ES `workload_vault_auth.default_mode` and optional Vault CA trust material, and returns bounded preflight success only.
