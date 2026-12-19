@@ -420,6 +420,8 @@ func TestOpenRefusesADatabaseOfAnotherKindFormatOrSchema(t *testing.T) {
 		"a dropped trigger":      {`DROP TRIGGER es_floor_forward`, ErrCorrupt},
 		"an added table":         {`CREATE TABLE extra (x INTEGER)`, ErrCorrupt},
 		"an added trigger":       {`CREATE TRIGGER extra AFTER UPDATE ON es_floor BEGIN SELECT 1; END`, ErrCorrupt},
+		"a trigger with another rule under its name": {`DROP TRIGGER es_floor_forward; ` +
+			`CREATE TRIGGER es_floor_forward BEFORE UPDATE ON es_floor WHEN 0 BEGIN SELECT RAISE(ABORT, 'never'); END`, ErrCorrupt},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := newFolder(t)
