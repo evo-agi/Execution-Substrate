@@ -254,7 +254,10 @@ type nomadReplacement struct{ old, new string }
 // harness's RPC port) and the optional client CPU line. The heredoc is
 // unquoted, so the shell expands $, ` and \ wherever they stand, comments
 // included: once the four variables are replaced, none may be left, or this
-// text would not be what the setup writes.
+// text would not be what the setup writes. And each variable must hold the
+// one value the script defines for it (nomadSetupVariablesProblem), or a
+// later assignment, such as NOMAD_MANAGED_MARKER+=, could carry a block
+// into what the setup writes but not into what this builds.
 func nomadSetupConfigForHarness(script string) func(nomadHarnessConfigValues) (string, error) {
 	return func(v nomadHarnessConfigValues) (string, error) {
 		const opener, closer = "config=\"$(cat <<EOF\n", "\nEOF\n"
@@ -271,7 +274,7 @@ func nomadSetupConfigForHarness(script string) func(nomadHarnessConfigValues) (s
 		if len(markers) != 1 {
 			return "", fmt.Errorf("70_linux_setup.sh defines NOMAD_MANAGED_MARKER %d times, want once, as a # comment in double quotes with no $, ` or \\", len(markers))
 		}
-		return nomadApplyReplacements("the setup's Nomad configuration", text, []nomadReplacement{
+		built, err := nomadApplyReplacements("the setup's Nomad configuration", text, []nomadReplacement{
 			{"${NOMAD_MANAGED_MARKER}\n", markers[0][1] + "\n"},
 			{"data_dir = \"${NOMAD_DATA_DIR}\"\n", fmt.Sprintf("data_dir = %q\n", v.dataDir)},
 			{"${NOMAD_GOSSIP_KEYRING}", "the gossip keyring"},
@@ -281,8 +284,53 @@ func nomadSetupConfigForHarness(script string) func(nomadHarnessConfigValues) (s
 			{supportedNomadAdvertise, nomadHarnessAdvertise(v)},
 			{supportedNomadTLSBlock("${NOMAD_TLS_DIR}"), supportedNomadTLSBlock(v.tlsDir)},
 		}, true)
+		if err != nil {
+			return "", err
+		}
+		if err := nomadSetupVariablesProblem(script, text); err != nil {
+			return "", err
+		}
+		return built, nil
 	}
 }
+
+// nomadSetupVariablesProblem checks that each variable the configuration
+// expands, and each variable their definitions read, in turn, is defined
+// once in the script, on a line of its own, NAME="value", whose value
+// expands nothing but ${NAME} reads, and that the script names it nowhere
+// else but in ${NAME} reads. So no later write (NAME+=, local NAME=,
+// printf -v NAME, read NAME, unset NAME) can change what the configuration
+// holds. Best-effort: it does not see a write that does not name the
+// variable as written, such as eval of a name built from parts.
+func nomadSetupVariablesProblem(script, config string) error {
+	todo := nomadSetupVariableRead.FindAllStringSubmatch(config, -1)
+	seen := map[string]bool{}
+	for len(todo) > 0 {
+		name := todo[0][1]
+		todo = todo[1:]
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		definitions := regexp.MustCompile(`(?m)^`+name+`="([^"\n]*)"$`).FindAllStringSubmatch(script, -1)
+		if len(definitions) != 1 {
+			return fmt.Errorf("70_linux_setup.sh defines %s %d times, want once, on a line of its own: %s=\"value\"", name, len(definitions), name)
+		}
+		reads := strings.Count(script, "${"+name+"}")
+		if mentions := len(regexp.MustCompile(`\b`+name+`\b`).FindAllStringIndex(script, -1)); mentions != 1+reads {
+			return fmt.Errorf("70_linux_setup.sh names %s outside its one definition and its ${%s} reads (%d more times); the Nomad configuration expands it, so nothing else may write it", name, name, mentions-1-reads)
+		}
+		value := definitions[0][1]
+		if strings.ContainsAny(nomadSetupVariableRead.ReplaceAllString(value, ""), "$`\\") {
+			return fmt.Errorf("70_linux_setup.sh's definition of %s expands more than ${NAME} reads; the Nomad configuration expands it, so its value must be fixed text", name)
+		}
+		todo = append(todo, nomadSetupVariableRead.FindAllStringSubmatch(value, -1)...)
+	}
+	return nil
+}
+
+// nomadSetupVariableRead matches a shell variable read as ${NAME}.
+var nomadSetupVariableRead = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
 // nomadManagedMarkerDefinition matches the setup script's definition of
 // the marker its Nomad configuration starts with: a # comment.
@@ -392,6 +440,14 @@ func TestNomadConfigsForTheHarnessReplaceOnlyTheListedParts(t *testing.T) {
 		{"the marker defined twice", "\nNOMAD_MANAGED_MARKER=", "\nNOMAD_MANAGED_MARKER=\"# x\"\nNOMAD_MANAGED_MARKER=", "defines NOMAD_MANAGED_MARKER 2 times"},
 		{"the marker not a comment", "\nNOMAD_MANAGED_MARKER=\"#", "\nNOMAD_MANAGED_MARKER=\"x", "defines NOMAD_MANAGED_MARKER 0 times"},
 		{"a second configuration", "config=\"$(cat <<EOF\n", "config=\"$(cat <<EOF\nEOF\n)\"\n  config=\"$(cat <<EOF\n", "holds 2 Nomad configurations"},
+		// Check 03 of PR #154: a later write to a variable the configuration
+		// expands would reach what the setup writes but not what this builds.
+		{"the marker appended to", "\nNOMAD_MANAGED_MARKER=\"", "\nNOMAD_MANAGED_MARKER+=$'\\nserver { batch_eval_gc_threshold = \"1h\" }'\nNOMAD_MANAGED_MARKER=\"", "names NOMAD_MANAGED_MARKER outside its one definition"},
+		{"the data directory defined again in a function", "install_nomad_service_config() {\n", "install_nomad_service_config() {\n  local NOMAD_DATA_DIR=\"/tmp/nomad\"\n", "names NOMAD_DATA_DIR outside its one definition"},
+		{"the config folder written by printf", "install_nomad_service_config() {\n", "install_nomad_service_config() {\n  printf -v NOMAD_CONFIG_DIR '%s' /tmp\n", "names NOMAD_CONFIG_DIR outside its one definition"},
+		{"the TLS folder defined twice", "\nNOMAD_TLS_DIR=\"", "\nNOMAD_TLS_DIR=\"/tmp/tls\"\nNOMAD_TLS_DIR=\"", "defines NOMAD_TLS_DIR 2 times"},
+		{"the keyring defined by a command", "/server/serf.keyring\"\n", "/server/$(hostname).keyring\"\n", "definition of NOMAD_GOSSIP_KEYRING expands more"},
+		{"the data directory defined without quotes", "\nNOMAD_DATA_DIR=\"/opt/nomad/data\"\n", "\nNOMAD_DATA_DIR=/opt/nomad/data\n", "defines NOMAD_DATA_DIR 0 times"},
 	} {
 		t.Run("setup with "+test.name, func(t *testing.T) {
 			if strings.Count(script, test.old) != 1 {
@@ -402,6 +458,11 @@ func TestNomadConfigsForTheHarnessReplaceOnlyTheListedParts(t *testing.T) {
 				t.Fatalf("error %v, want one that says %q", err, test.want)
 			}
 		})
+	}
+	// A name that only starts with one the configuration expands is
+	// another variable.
+	if _, err := nomadSetupConfigForHarness(strings.Replace(script, "\nNOMAD_DATA_DIR=\"", "\nNOMAD_DATA_DIR_BEFORE=\"/var/nomad\"\nNOMAD_DATA_DIR=\"", 1))(values); err != nil {
+		t.Fatalf("setup with NOMAD_DATA_DIR_BEFORE defined: %v, want no error", err)
 	}
 	for _, test := range []struct{ name, old, new, want string }{
 		{"its TLS directory moved", "/etc/nomad.d/tls/ca.pem", "/etc/nomad/tls/ca.pem", "holds \"tls {"},

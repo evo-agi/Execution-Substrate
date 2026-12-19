@@ -2,12 +2,13 @@ package executionsubstrate_test
 
 import (
 	"io/fs"
-	"path/filepath"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/fstest"
 )
 
 // The supported Nomad configuration keeps a finished job for
@@ -18,8 +19,18 @@ import (
 // retention window; configuration.md lists it. The setup script and the
 // example configuration set it once, in their server block, and set no
 // other garbage-collection threshold, so that no other threshold (such as
-// an evaluation threshold) moves the floor. A change of the value in one
-// place fails this test until every place agrees.
+// an evaluation threshold) moves the floor; and the setup script names no
+// threshold outside its Nomad configuration, since Nomad reads every *.hcl
+// and *.json file in its folder, and a later one wins. A change of the
+// value in one place fails this test until every place agrees.
+//
+// These checks read text and are best-effort: each match below says what
+// it does not see. TestRealNomadKeepsFinishedJobsForTheSupportedThreshold
+// in es/app starts a real Nomad from each whole configuration. No check
+// reads what a running Nomad was handed from elsewhere, such as a file an
+// operator or a script adds to /etc/nomad.d under a name built or escaped
+// so no match sees it (backlog NOMAD-GC-LIVE-READ: the setup's
+// qualification would read the running agent's thresholds).
 
 const (
 	nomadJobGCSetupPath     = "scripts/70_linux_setup.sh"
@@ -28,8 +39,15 @@ const (
 	nomadJobGCConfigDoc     = ".docs/system_overview/configuration.md"
 )
 
-// nomadJobGCFiles are the only files outside tests that may name
-// job_gc_threshold. A new mention gets its check here first.
+// nomadJobGCFiles are the only files outside tests that may name a
+// garbage-collection threshold (nomadGCThresholdName). A file that starts
+// to name one fails the check until it is listed here with its own check.
+// A second mention inside a listed file is not a new file: the setup
+// script's is refused by the whole-script count in nomadJobGCProblems, the
+// example's by nomadJobGCHours (the example is all configuration), and a
+// second mention in a listed doc is not checked. The walk sees a name only
+// as written, not one that Nomad unescapes (`"job_gc_thr\u0065shold"`) or
+// that a script builds from parts.
 var nomadJobGCFiles = []string{
 	nomadJobGCSetupPath,
 	nomadJobGCExamplePath,
@@ -45,20 +63,33 @@ var nomadJobGCFiles = []string{
 // but not from this match, so nomadJobGCHours refuses one. This is a text
 // match and best-effort: it does not see a setting after another key or
 // after a block's opening brace on the same line, such as
-// `bootstrap_expect = 1  eval_gc_threshold = "1h"`. The check that sees
+// `bootstrap_expect = 1  eval_gc_threshold = "1h"`, nor a name that Nomad
+// unescapes, such as `"eval_gc_thr\u0065shold"`. The check that sees
 // every shape is TestRealNomadKeepsFinishedJobsForTheSupportedThreshold in
 // es/app, which starts a real Nomad from each whole configuration.
 var nomadGCThresholdSetting = regexp.MustCompile(`(?mi)^[ \t]*"?([a-z_]*_gc_threshold)"?[ \t]*=[ \t]*(.*?)[ \t]*$`)
 
+// nomadGCThresholdName matches the name of any Nomad garbage-collection
+// threshold (job_gc_threshold, eval_gc_threshold and the others), in any
+// letter case, wherever it stands, comments included.
+var nomadGCThresholdName = regexp.MustCompile(`(?i)_gc_threshold`)
+
 // nomadServerOpening matches the start of a server block in the shapes
-// Nomad reads (probed in check 02 of PR #154 and its repair): in any
-// letter case, the name quoted or not, with or without =, with blanks or
-// line ends before the brace or none, at the start of the text or after a
-// blank, a closing brace or a comma, such as `acl { enabled = true }server {`.
-// Nomad merges every server block, and a later one wins, so a second one
-// could set another threshold that no line-start match sees. Best-effort
-// too: it also matches inside a comment, which only refuses more.
-var nomadServerOpening = regexp.MustCompile(`(?i)(?:^|[\s},])"?server"?\s*=?\s*\{`)
+// Nomad 2.1.1 reads (probed in checks 02 and 03 of PR #154 and their
+// repairs): in any letter case, the name quoted or not, with or without =,
+// with blanks or line ends before the brace or none, at the start of the
+// text or after any character but a letter or _, which would make server
+// part of a longer name. So it sees a block after a blank, a brace or a
+// comma (`acl { enabled = true }server {`), after a string's closing quote
+// (`name = "es"server {`) and after a digit (Nomad reads
+// `log_rotate_max_files = 1server {` as the number 1 and a block). Nomad
+// merges every server block, and a later one wins, so a second one could
+// set another threshold that no line-start match sees. Best-effort too: it
+// also matches where Nomad reads no block (`x-server {`, `x1server {`, a
+// comment), which only refuses more, and it does not see a name that
+// Nomad unescapes, such as `"serv\u0065r" {`. Under (?i), [^a-z_] leaves
+// out capital letters too.
+var nomadServerOpening = regexp.MustCompile(`(?i)(?:^|[^a-z_])"?server"?\s*=?\s*\{`)
 
 // nomadSetupConfigOpener and nomadSetupConfigCloser bound the Nomad
 // configuration that the setup script writes, a heredoc.
@@ -151,6 +182,13 @@ func nomadJobGCProblems(in nomadJobGCInputs) []string {
 	if exampleHours != hours {
 		problems = append(problems, nomadJobGCExamplePath+": job_gc_threshold is "+exampleHours+"h, the setup's is "+hours+"h")
 	}
+	// The setup hands Nomad no threshold but its configuration's: a second
+	// file it writes to /etc/nomad.d, or a value its configuration expands
+	// (such as NOMAD_MANAGED_MARKER+=), would also set one.
+	script := in.files[nomadJobGCSetupPath]
+	if outside := len(nomadGCThresholdName.FindAllStringIndex(script, -1)) - len(nomadGCThresholdName.FindAllStringIndex(nomadSetupConfig(script), -1)); outside != 0 {
+		problems = append(problems, nomadJobGCSetupPath+": names a garbage-collection threshold outside its Nomad configuration ("+strconv.Itoa(outside)+" more times); want none, since Nomad reads every file in /etc/nomad.d, and a later one wins")
+	}
 
 	// The comment and the setting, whole, in both configurations.
 	comment := "  # Nomad keeps a finished job for " + hours + " hours (its default is 4): status and\n" +
@@ -215,7 +253,7 @@ func nomadJobGCProblems(in nomadJobGCInputs) []string {
 	expected := slices.Clone(nomadJobGCFiles)
 	slices.Sort(expected)
 	if !slices.Equal(mentions, expected) {
-		problems = append(problems, "job_gc_threshold is named in "+strings.Join(mentions, ", ")+"; want only "+strings.Join(expected, ", ")+": check a new mention here")
+		problems = append(problems, "a garbage-collection threshold is named in "+strings.Join(mentions, ", ")+"; want only "+strings.Join(expected, ", ")+": check a new mention here")
 	}
 
 	// Trigger: the retention window's least value is not configurable yet.
@@ -235,14 +273,28 @@ func nomadJobGCRepositoryInputs(t *testing.T) nomadJobGCInputs {
 	for _, path := range nomadJobGCFiles {
 		in.files[path] = mustRead(t, path)
 	}
-	scanned := 0
-	err := filepath.WalkDir(".", func(path string, entry fs.DirEntry, err error) error {
+	mentions, retentionDaysCode, scanned, err := nomadJobGCMentions(os.DirFS("."))
+	if err != nil {
+		t.Fatalf("walk the repository: %v", err)
+	}
+	if scanned < 100 {
+		t.Fatalf("scanned %d files, want the whole repository", scanned)
+	}
+	in.mentions, in.retentionDaysCode = mentions, retentionDaysCode
+	return in
+}
+
+// nomadJobGCMentions walks fsys, .git aside, and returns the files outside
+// tests that name a garbage-collection threshold, the Go files outside
+// tests that name retention_days, and how many files it read.
+func nomadJobGCMentions(fsys fs.FS) (mentions, retentionDaysCode []string, scanned int, err error) {
+	err = fs.WalkDir(fsys, ".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if entry.IsDir() {
 			if entry.Name() == ".git" {
-				return filepath.SkipDir
+				return fs.SkipDir
 			}
 			return nil
 		}
@@ -250,28 +302,54 @@ func nomadJobGCRepositoryInputs(t *testing.T) nomadJobGCInputs {
 			return nil
 		}
 		scanned++
-		text := mustRead(t, path)
-		slash := filepath.ToSlash(path)
-		if strings.Contains(text, "job_gc_threshold") {
-			in.mentions = append(in.mentions, slash)
+		body, err := fs.ReadFile(fsys, path)
+		if err != nil {
+			return err
+		}
+		text := string(body)
+		if nomadGCThresholdName.MatchString(text) {
+			mentions = append(mentions, path)
 		}
 		if strings.HasSuffix(path, ".go") && strings.Contains(text, "retention_days") {
-			in.retentionDaysCode = append(in.retentionDaysCode, slash)
+			retentionDaysCode = append(retentionDaysCode, path)
 		}
 		return nil
 	})
-	if err != nil {
-		t.Fatalf("walk the repository: %v", err)
-	}
-	if scanned < 100 {
-		t.Fatalf("scanned %d files, want the whole repository", scanned)
-	}
-	return in
+	return mentions, retentionDaysCode, scanned, err
 }
 
 func TestNomadJobGCThresholdIsTheRetentionFloorEverywhere(t *testing.T) {
 	for _, problem := range nomadJobGCProblems(nomadJobGCRepositoryInputs(t)) {
 		t.Error(problem)
+	}
+}
+
+// TestNomadJobGCMentionsFindEveryThresholdName runs the walk on a small
+// tree: any garbage-collection threshold's name counts, in any letter
+// case; test files and .git do not.
+func TestNomadJobGCMentionsFindEveryThresholdName(t *testing.T) {
+	fsys := fstest.MapFS{
+		"scripts/a.sh":        {Data: []byte("job_gc_threshold = \"24h\"\n")},
+		"scripts/b.sh":        {Data: []byte("EVAL_GC_THRESHOLD = \"1h\"\n")},
+		"docs/c.md":           {Data: []byte("the Batch_Eval_GC_Threshold\n")},
+		"docs/d.md":           {Data: []byte("a garbage-collection threshold\n")},
+		"x_test.go":           {Data: []byte("job_gc_threshold retention_days\n")},
+		".git/config":         {Data: []byte("job_gc_threshold\n")},
+		"es/config/config.go": {Data: []byte("retention_days\n")},
+		"es/config/x.md":      {Data: []byte("retention_days\n")},
+	}
+	mentions, code, scanned, err := nomadJobGCMentions(fsys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"docs/c.md", "scripts/a.sh", "scripts/b.sh"}; !slices.Equal(mentions, want) {
+		t.Errorf("mentions %v, want %v", mentions, want)
+	}
+	if want := []string{"es/config/config.go"}; !slices.Equal(code, want) {
+		t.Errorf("retention_days code %v, want %v", code, want)
+	}
+	if scanned != 6 {
+		t.Errorf("scanned %d files, want 6", scanned)
 	}
 }
 
@@ -288,6 +366,11 @@ func TestNomadJobGCThresholdCheckRefusesEachDrift(t *testing.T) {
 		serverEnd = setting + "}\n"
 		client    = "\nclient {\n  enabled = true\n"
 		rule      = "- Every `invocation.env` key and value and every `invocation.argv` element goes into the job that `:submit` registers with Nomad."
+		// The setup's main flow, where a later file could be written.
+		mainInstall = "ensure_user_in_docker_group\ninstall_nomad_service_config\n"
+		setupEnd    = "  tls_min_version        = \"tls13\"\n}\nEOF\n"
+		exampleEnd  = "  tls_min_version        = \"tls13\"\n}\n"
+		outside     = nomadJobGCSetupPath + ": names a garbage-collection threshold outside its Nomad configuration"
 	)
 	value := func(to string) []edit {
 		return []edit{
@@ -375,6 +458,15 @@ func TestNomadJobGCThresholdCheckRefusesEachDrift(t *testing.T) {
 		{name: "example server block after another block on its line", edits: []edit{{nomadJobGCExamplePath, serverEnd, serverEnd + `acl { enabled = true } server { job_gc_threshold = "1h" }` + "\n"}}, want: nomadJobGCExamplePath + ": want one server block"},
 		{name: "setup server block right after another block's brace", edits: []edit{{nomadJobGCSetupPath, serverEnd, serverEnd + `acl { enabled = true }server { job_gc_threshold = "1h" }` + "\n"}}, want: nomadJobGCSetupPath + ": want one server block"},
 		{name: "example server block right after a comma", edits: []edit{{nomadJobGCExamplePath, serverEnd, serverEnd + `acl { enabled = true },server { job_gc_threshold = "1h" }` + "\n"}}, want: nomadJobGCExamplePath + ": want one server block"},
+		// Check 03 of PR #154: the setup hands Nomad a threshold from outside
+		// its configuration, and server blocks after a string or a number.
+		{name: "setup writes a later file with a server block", edits: []edit{{nomadJobGCSetupPath, mainInstall, "ensure_user_in_docker_group\nprintf 'server {\\n  job_gc_threshold = \"1h\"\\n}\\n' | nomad_config_write \"${NOMAD_CONFIG_DIR}/zz-gc.hcl\"\ninstall_nomad_service_config\n"}}, want: outside},
+		{name: "setup writes a later JSON file", edits: []edit{{nomadJobGCSetupPath, mainInstall, "ensure_user_in_docker_group\nprintf '{\"server\": {\"job_gc_threshold\": \"1h\"}}\\n' | nomad_config_write \"${NOMAD_CONFIG_DIR}/server.json\"\ninstall_nomad_service_config\n"}}, want: outside},
+		{name: "setup writes a later file in upper case", edits: []edit{{nomadJobGCSetupPath, mainInstall, "ensure_user_in_docker_group\nprintf 'SERVER { JOB_GC_THRESHOLD = \"1h\" }\\n' | nomad_config_write \"${NOMAD_CONFIG_DIR}/zz-gc.hcl\"\ninstall_nomad_service_config\n"}}, want: outside},
+		{name: "setup's marker carries a server block", edits: []edit{{nomadJobGCSetupPath, "\nNOMAD_MANAGED_MARKER=\"", "\nNOMAD_MANAGED_MARKER+=$'\\nserver { batch_eval_gc_threshold = \"1h\" }'\nNOMAD_MANAGED_MARKER=\""}}, want: outside},
+		{name: "setup server block right after a string", edits: []edit{{nomadJobGCSetupPath, setupEnd, "  tls_min_version        = \"tls13\"\n}\nname = \"es\"server { job_gc_threshold = \"1h\" }\nEOF\n"}}, want: nomadJobGCSetupPath + ": want one server block"},
+		{name: "example server block right after a number", edits: []edit{{nomadJobGCExamplePath, exampleEnd, exampleEnd + "log_rotate_max_files = 1server { job_gc_threshold = \"1h\" }\n"}}, want: nomadJobGCExamplePath + ": want one server block"},
+		{name: "example quoted server block right after a string", edits: []edit{{nomadJobGCExamplePath, exampleEnd, exampleEnd + "name = \"es\"\"server\" { eval_gc_threshold = \"1h\" }\n"}}, want: nomadJobGCExamplePath + ": want one server block"},
 		{name: "a new mention", mentions: []string{"README.md"}},
 		{name: "retention_days in the code", code: []string{"es/config/config.go"}},
 	} {
@@ -442,6 +534,11 @@ func TestNomadJobGCHoursReadsOnlyWholeHoursInTheServerBlock(t *testing.T) {
 		{"a second server block with no space", config("  job_gc_threshold = \"24h\"\n", "") + "server{\n}\n", ""},
 		{"a server block after another on its line", config("  job_gc_threshold = \"24h\"\n", "") + "acl { enabled = true } Server { }\n", ""},
 		{"a server_join block in the client block", config("  job_gc_threshold = \"24h\"\n", "  server_join {\n  }\n"), "24"},
+		{"a server block at the start of the text", "server { }\n" + config("  job_gc_threshold = \"24h\"\n", ""), ""},
+		{"a server block right after a string", config("  job_gc_threshold = \"24h\"\n", "") + "name = \"es\"server { }\n", ""},
+		{"a server block right after a number", config("  job_gc_threshold = \"24h\"\n", "") + "log_rotate_max_files = 1server { }\n", ""},
+		{"a block whose name ends in server", config("  job_gc_threshold = \"24h\"\n", "  observer {\n  }\n"), "24"},
+		{"a block whose name ends in _server", config("  job_gc_threshold = \"24h\"\n", "  my_server {\n  }\n"), "24"},
 		{"a client's servers list", config("  job_gc_threshold = \"24h\"\n", "  servers = [\"127.0.0.1\"]\n"), "24"},
 		{"empty configuration", "", ""},
 	} {
