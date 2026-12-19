@@ -65,9 +65,9 @@ The operator execute-loop input for this workload is:
 
 Run command examples from the repository root unless a step says otherwise. The output to expect is taken from the scripts in this repository; Test Evidence says what has been run.
 
-### 1. On the supported local reference host: run the canonical wrapper
+### 1. On the Mac VM: run the wrapper
 
-On the current supported local reference host on this Mac, the canonical repo-owned path for this proof is now:
+The Mac VM was the supported local reference host until the owner retired it as an ES host on 2026-12-18, and no host is qualified for this wrapper now ([host qualification](../../.docs/system_overview/supported_linux_host_qualification.md) section 5). On that VM, the repo-owned path for this proof was:
 
 ```bash
 scripts/73_supported_local_proof.sh run
@@ -81,7 +81,7 @@ With the wrapper, you are done. Steps 2 to 6 remain the lower-level breakdown fo
 
 ### 2. Bring up the stack
 
-For the current supported local reference host on this Mac, prefer the canonical wrapper in step 1 instead of this lower-level sequence.
+On the Mac VM, step 1's wrapper replaced this lower-level sequence.
 
 For lower-level debugging or non-wrapper environments, use the normal bring-up/readiness path that preserves the supported-host truth:
 
@@ -97,7 +97,7 @@ Expect `bring-up complete` from `up`, then the readiness report from `check`. Do
 
 ### 3. Start the proof-scoped Vault dev/test target
 
-On the current supported local reference host on this Mac, the canonical wrapper already starts and configures the proof-scoped Vault dev/test target through `scripts/72_supported_local_setup.sh setup`, writes the generated bootstrap material to `managed-secrets.conf`, aligns the workload-zone Vault blob for this proof, and treats guest `/tmp/es-proof-*` as transient proof-owned scratch rather than as canonical evidence.
+On the Mac VM, the wrapper already starts and configures the proof-scoped Vault dev/test target through `scripts/72_supported_local_setup.sh setup`, writes the generated bootstrap material to `managed-secrets.conf`, aligns the workload-zone Vault blob for this proof, and treats guest `/tmp/es-proof-*` as transient proof-owned scratch rather than as canonical evidence.
 
 For lower-level debugging or non-wrapper environments, use that same repo-owned bootstrap layer rather than an ad hoc mock:
 
@@ -186,8 +186,8 @@ The final log line is a JSON status object containing:
 ## Notes
 
 - The workload archive is a generated local proof artifact, not tracked repo authority. Rebuild it with `package.sh` when needed.
-- The repo also carries a native-Linux bootstrap validation at `go test ./es/app -run TestSupportedLocalSetupScriptBootstrapsRealSPIREAndVaultDevTarget -count=1`, but on this Mac the wrapper remains the canonical supported-local validation path because it stages and exercises a fresh host-worktree snapshot inside the guest and records the proof evidence under `.out/es-proof-<id>/`.
-- For the canonical wrapper on this Mac:
+- The repo also carries a native-Linux bootstrap validation at `go test ./es/app -run TestSupportedLocalSetupScriptBootstrapsRealSPIREAndVaultDevTarget -count=1`, but on the Mac VM the wrapper was the canonical supported-local validation path because it stages and exercises a fresh host-worktree snapshot inside the guest and records the proof evidence under `.out/es-proof-<id>/`.
+- For the wrapper:
   - stale proof-owned guest `/tmp/es-proof-*` scratch from earlier wrapper runs is cleaned automatically before a new proof starts
   - the current run's guest `/tmp/es-proof-*` scratch is removed after a successful host evidence copy
   - host `.out/es-proof-<id>/` remains the preserved canonical proof record and is not auto-deleted
