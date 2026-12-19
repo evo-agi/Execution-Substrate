@@ -143,6 +143,7 @@ EOF
 }
 
 remote_alpha_es_config_tls_prep_parse_args() {
+  REMOTE_ALPHA_ES_CONFIG_TLS_PREP_SHOW_HELP="false"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --service-name)
@@ -184,7 +185,8 @@ remote_alpha_es_config_tls_prep_parse_args() {
         ;;
       --help|-h)
         remote_alpha_es_config_tls_prep_usage
-        return 1
+        REMOTE_ALPHA_ES_CONFIG_TLS_PREP_SHOW_HELP="true"
+        return 0
         ;;
       *)
         echo "unknown argument: $1" >&2
@@ -1930,6 +1932,9 @@ remote_alpha_es_config_tls_prep_main() {
   remote_alpha_es_config_tls_prep_require_pinned_slice_inputs || return 1
   remote_alpha_es_config_tls_prep_defaults
   remote_alpha_es_config_tls_prep_parse_args "$@" || return $?
+  if [[ "${REMOTE_ALPHA_ES_CONFIG_TLS_PREP_SHOW_HELP}" == "true" ]]; then
+    return 0
+  fi
   remote_alpha_es_config_tls_prep_require_root || return 1
 
   remote_alpha_es_config_tls_prep_require_command python3 || return 1

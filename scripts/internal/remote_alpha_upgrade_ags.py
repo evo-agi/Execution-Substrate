@@ -1947,10 +1947,15 @@ def build_stamp(blob, what):
 # build's fixed environment, writes into each binary's build info: every one
 # of them, each with this value (None: any value; vcs.revision is held to the
 # commit by the stamp), and no other. Any other setting or value, among them
-# DefaultGODEBUG, GOEXPERIMENT, -tags, -ldflags, -gcflags or another GOAMD64,
-# would change what runs while the stamp still named a clean build of the
-# commit, so the builds refuse it, and the upgrades' check and apply refuse
-# it however the binary was made.
+# DefaultGODEBUG, GOEXPERIMENT, -tags, -gcflags or another GOAMD64, would
+# change what runs while the stamp still named a clean build of the commit,
+# so the builds refuse it, and the upgrades' check and apply refuse a binary
+# whose build info records it. Only what the build info records is seen:
+# under -trimpath go leaves -ldflags out of it, and it never records
+# -overlay or -toolexec, so a binary made elsewhere with any of those passes
+# (TestBuildSettingsCheckSeesOnlyWhatTheBuildInfoRecords shows it). The
+# builds keep them out of their own binaries by running go with a fixed
+# command line and environment.
 PAYLOAD_BUILD_SETTINGS = {"-buildmode": "exe", "-compiler": "gc", "-trimpath": "true", "CGO_ENABLED": "0",
                           "GOARCH": "amd64", "GOOS": "linux", "GOAMD64": "v1", "vcs": "git", "vcs.revision": None,
                           "vcs.time": None, "vcs.modified": "false"}
