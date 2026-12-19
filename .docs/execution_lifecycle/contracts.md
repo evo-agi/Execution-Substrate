@@ -291,7 +291,7 @@ These labels are intentionally different. A contract may be live today, relied o
 - The current governed sequencing for that caller is producer contract compatibility check, AGS publish, ES `:prepare`, ES `:submit`, and then status/logs/result/cancel only for submitted runs.
 - The current direct helper remains a lower-level compatibility helper: it still performs publish and submit directly by default, and submit reuses ES admission internally. The helper does not define CP policy ownership and does not imply submit can bypass prepare/admission.
 - When that direct example waits for terminal status outside explicit cancel mode, it now fails fast if ES reports a terminal nonzero workload exit instead of printing a false success marker
-- On this Mac, the supported-local guest path is the grounded positive verification path for that bounded `logs` step
+- The supported-local guest path on the Mac VM, which is no longer an ES host, was the grounded positive verification path for that bounded `logs` step
 - The focused app integration harness at `es/app/control_plane_integration_path_test.go` remains the repo-owned verification layer for the same direct API path, including disallowed-caller failures, while staying bounded to publish, submit, status, and cancel coverage in the host-local harness
 - These caller rules apply to:
   - `:contract`
