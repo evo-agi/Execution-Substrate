@@ -210,16 +210,22 @@ func bringUpOrderProblems(script, runbook string) []string {
 	}
 	list := section[i+len(listOpener):]
 	if j := strings.Index(list, "\n\n"); j >= 0 {
-		// Markdown keeps a bullet after a blank line in the same list.
-		if next := strings.TrimLeft(list[j:], "\n"); strings.HasPrefix(next, "- ") || strings.HasPrefix(next, "  ") {
+		// Markdown keeps a bullet after a blank line in the same list, and
+		// renders an item with another marker as a list of its own.
+		if next := strings.TrimLeft(list[j:], "\n"); bringUpListItem(next) || strings.HasPrefix(next, " ") || strings.HasPrefix(next, "\t") {
 			problems = append(problems, bringUpRunbookPath+": the full-profile list goes on after a blank line; keep its bullets together")
 		}
 		list = list[:j]
 	}
+	// Each line of the list is a "- " bullet or a line indented under one;
+	// any other line, such as an item with another marker, is refused.
 	var bullets []string
 	for _, line := range strings.Split(list, "\n") {
-		if strings.HasPrefix(line, "- ") {
+		switch {
+		case strings.HasPrefix(line, "- "):
 			bullets = append(bullets, line)
+		case !strings.HasPrefix(line, "  "):
+			problems = append(problems, bringUpRunbookPath+": the full-profile list has a line that is neither a \"- \" bullet nor indented under one: "+clipBullet(line))
 		}
 	}
 	// The list must be the step bullets, each once and in order, and the
@@ -249,6 +255,19 @@ func bringUpOrderProblems(script, runbook string) []string {
 		problems = append(problems, bringUpRunbookPath+": the full-profile steps are listed as\n  "+strings.Join(got, "\n  ")+"\nwant the order of cmd_up:\n  "+strings.Join(want, "\n  "))
 	}
 	return problems
+}
+
+// bringUpListItem reports whether text starts with a Markdown list item:
+// "-", "*" or "+", or one to nine digits and "." or ")", then a space.
+func bringUpListItem(text string) bool {
+	if len(text) > 1 && strings.ContainsRune("-*+", rune(text[0])) && text[1] == ' ' {
+		return true
+	}
+	digits := 0
+	for digits < len(text) && digits < 10 && text[digits] >= '0' && text[digits] <= '9' {
+		digits++
+	}
+	return digits >= 1 && digits <= 9 && len(text) > digits+1 && (text[digits] == '.' || text[digits] == ')') && text[digits+1] == ' '
 }
 
 func containsString(list []string, s string) bool {
@@ -368,6 +387,11 @@ func TestBringUpOrderCheckRefusesEachDrift(t *testing.T) {
 		{"a word that runs into a semicolon", insertBefore(script, esStart, "  echo hi;\n"), runbook, "has a shape the check does not read"},
 		{"H1a: the note bullet with other text before it", script, strings.Replace(runbook, "- ARS, EGS and AGS read their config file", "- Files - ARS, EGS and AGS read their config file", 1), "a bullet no step or note names"},
 		{"runbook adds a bullet after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n- starts CGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
+		{"runbook adds a '*' bullet inside the list", script, strings.Replace(runbook, "- verifies Docker readiness (`docker info`)\n", "- verifies Docker readiness (`docker info`)\n* starts CGS and waits for it\n", 1), "neither a \"- \" bullet nor indented under one"},
+		{"runbook adds a '+' bullet inside the list", script, strings.Replace(runbook, "- verifies Docker readiness (`docker info`)\n", "- verifies Docker readiness (`docker info`)\n+ starts CGS and waits for it\n", 1), "neither a \"- \" bullet nor indented under one"},
+		{"runbook adds a numbered item inside the list", script, strings.Replace(runbook, "- verifies Docker readiness (`docker info`)\n", "- verifies Docker readiness (`docker info`)\n1. starts CGS and waits for it\n", 1), "neither a \"- \" bullet nor indented under one"},
+		{"runbook adds a '*' bullet after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n* starts CGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
+		{"runbook adds a numbered item after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n10) starts CGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
 		{"a fi outside the profile switch", insertBefore(script, esStart, "  fi\n"), runbook, "a fi outside the profile switch"},
 		{"a second cmd_up", script + "\ncmd_up() {\n  check_docker_ready\n}\n", runbook, "want one cmd_up"},
 	} {

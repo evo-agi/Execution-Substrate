@@ -79,11 +79,15 @@ var callersScriptDefaults = []struct {
 }
 
 // callersDecidingNames are the names whose lines decide which callers a
-// supported-local setup or proof allows. Every line of the scripts in
-// callersDecidingLines that holds one of them must be one of that script's
-// lines there, as often as listed, so a new or changed line that could add a
-// caller fails until the list in configuration.md says what it does.
-var callersDecidingNames = []string{"allowed_spiffe_path_prefixes", "operator_and_maybe_control_plane", "allow_control_plane", "ALLOW_CONTROL_PLANE_CALLER", "SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE"}
+// supported-local setup or proof allows: the config key that holds the
+// allowlist and the key above it, the setup's two variables and the
+// environment variable. Every line of the scripts in callersDecidingLines
+// that holds one of them must be one of that script's lines there, as often
+// as listed, so a new or changed line that names one of them fails until the
+// list in configuration.md says what it does. A line that adds a caller
+// without naming any of them, such as a key built from parts or keys copied
+// from another config by a filter, is not caught.
+var callersDecidingNames = []string{"authorization", "allowed_spiffe_path_prefixes", "operator_and_maybe_control_plane", "allow_control_plane", "ALLOW_CONTROL_PLANE_CALLER", "SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE"}
 
 var callersDecidingLines = map[string]map[string]int{
 	"scripts/72_supported_local_setup.sh": {
@@ -267,6 +271,35 @@ func callersListProblems(doc string, examples, scripts map[string]string) []stri
 		if isCallersExampleConfig(named) {
 			if _, ok := examples[named]; !ok {
 				problems = append(problems, fmt.Sprintf("%s: the callers list names %s, which is no AGS or ES example config", configurationDocPath, named))
+			}
+		}
+	}
+	// A script is named only under the bullets its lines decide, as each
+	// example config is named only under its own: naming it under another
+	// bullet too would say that it also keeps or adds other callers.
+	scriptBullets := map[string]map[string]bool{}
+	for _, want := range callersScriptDefaults {
+		if want.bullet != "" {
+			if scriptBullets[want.path] == nil {
+				scriptBullets[want.path] = map[string]bool{}
+			}
+			scriptBullets[want.path][want.bullet] = true
+		}
+	}
+	var keys []string
+	for key := range bullets {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var scriptPaths []string
+	for path := range scriptBullets {
+		scriptPaths = append(scriptPaths, path)
+	}
+	sort.Strings(scriptPaths)
+	for _, path := range scriptPaths {
+		for _, key := range keys {
+			if strings.Contains(bullets[key], "`"+path) && !scriptBullets[path][key] {
+				problems = append(problems, fmt.Sprintf("%s: the callers list names %s under %s, which none of its deciding lines writes", configurationDocPath, path, key))
 			}
 		}
 	}
@@ -483,6 +516,9 @@ func TestCallersListCheckRefusesEachDrift(t *testing.T) {
 		{"the setup writes one more caller into ES's allowlist", doc, examples, withScript("scripts/72_supported_local_setup.sh", "    \"authorization\": {\"allowed_spiffe_path_prefixes\": operator_and_maybe_control_plane},\n    \"dependencies\": {\n        \"artifact_registry\": {\n            \"base_url\": f\"https://127.0.0.1:{ars_port}\",\n            \"server_name\": ars_host,\n            \"client_cert_file\": str(tls_dir / \"execution-client-cert.pem\"),\n", "    \"authorization\": {\"allowed_spiffe_path_prefixes\": operator_and_maybe_control_plane + [\"user/demo\"]},\n    \"dependencies\": {\n        \"artifact_registry\": {\n            \"base_url\": f\"https://127.0.0.1:{ars_port}\",\n            \"server_name\": ars_host,\n            \"client_cert_file\": str(tls_dir / \"execution-client-cert.pem\"),\n"), "is there 1 times, want 2"},
 		{"the proof sets the variable again after the operator's value", doc, examples, withScript("scripts/73_supported_local_proof.sh", "  cmd+=(bash -s -- setup)\n", "  cmd+=(\"SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1\")\n  cmd+=(bash -s -- setup)\n"), "is there 1 times, want 0"},
 		{"the certificate's condition changes", doc, examples, withScript("scripts/72_supported_local_setup.sh", "  if [[ \"${ALLOW_CONTROL_PLANE_CALLER}\" == \"1\" ]]; then\n    make_leaf_certificate", "  if [[ \"${ALLOW_CONTROL_PLANE_CALLER}\" != \"0\" ]]; then\n    make_leaf_certificate"), "is there 1 times, want 2"},
+		{"the setup gives AGS a second authorization key", doc, examples, withScript("scripts/72_supported_local_setup.sh", "    \"signer\": ags_signer,\n}\n", "    \"signer\": ags_signer,\n    \"authorization\": dict(ars_cfg[\"authorization\"]),\n}\n"), "is there 1 times, want 0"},
+		{"the setup replaces ES's authorization before it writes the configs", doc, examples, withScript("scripts/72_supported_local_setup.sh", "# ags.json and egs.json hold this install's private signing keys, so every\n", "es_cfg[\"authorization\"] = ars_cfg[\"authorization\"]\n# ags.json and egs.json hold this install's private signing keys, so every\n"), "is there 1 times, want 0"},
+		{"the operator bullet names the proof too", replaced(doc, "  - the default example configs `.examples/config/ags.json`,\n", "  - the configs of each proof that `scripts/73_supported_local_proof.sh` runs;\n  - the default example configs `.examples/config/ags.json`,\n"), examples, scripts, "names scripts/73_supported_local_proof.sh under [\"operator/local\"]"},
 		{"a bullet without its closing backtick", replaced(doc, "- `user/<name>`, one entry more", "- `user/<name>, one entry more"), examples, scripts, "has no closing backtick"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
