@@ -8,7 +8,8 @@ set -euo pipefail
 # - no polling, except one bounded wait (up to 30 s) for Nomad's leader,
 #   which the ACL bootstrap needs
 # - no background waiting
-# - one SSH key handoff for cloning
+# - one SSH key handoff for cloning, only when REPO_URL is an SSH URL (the
+#   default clones the public repository over HTTPS and needs no key)
 # - one Nomad service qualification attempt
 #
 # Supported host target:
@@ -80,7 +81,23 @@ if ! command -v systemctl >/dev/null 2>&1; then
   exit 1
 fi
 
-REPO_URL="${REPO_URL:-git@github.com:SeritArbores/Execution-Substrate.git}"
+# The public repository, over HTTPS: cloning it needs no key. An SSH URL
+# (git@host:path or ssh://...), say for a fork, makes the setup hand over
+# an SSH key first.
+REPO_URL="${REPO_URL:-https://github.com/evo-agi/Execution-Substrate.git}"
+
+# Whether git clones the URL over SSH: an ssh:// URL, or git's scp-like
+# form, [user@]host:path, which has no :// and no / before its first colon.
+repo_url_is_ssh() {
+  local url=$1
+  case "${url}" in
+    ssh://*|git+ssh://*|ssh+git://*) return 0 ;;
+    *://*) return 1 ;;
+    *:*) [[ "${url%%:*}" != */* ]] ;;
+    *) return 1 ;;
+  esac
+}
+
 CLONE_PARENT="${CLONE_PARENT:-$HOME/Repositories}"
 CLONE_DIR="${CLONE_DIR:-$CLONE_PARENT/Execution Substrate}"
 HASHICORP_KEYRING="/usr/share/keyrings/hashicorp-archive-keyring.gpg"
@@ -443,7 +460,7 @@ nomad_gossip_issue() {
   fi
   nomad_gossip_folder_ok "${dir}" || return 1
   key="$(openssl rand -base64 32)" || return 1
-  [[ "${key}" =~ ^[A-Za-z0-9+/]{43}=$ ]] || return 1
+  (LC_ALL=C; [[ "${key}" =~ ^[A-Za-z0-9+/]{43}=$ ]]) || return 1
   # The temporary file is in the keyring's folder, so the key never leaves it
   # and the rename below is atomic. mktemp -u only chooses its name; the file
   # is created below, after the traps that remove it.
@@ -825,6 +842,8 @@ nomad_curl() {
 # It reads the kernel's TCP tables, whose addresses are hex words in host byte
 # order; the supported hosts (x86_64, aarch64) are little-endian.
 require_nomad_listener() {
+  # The address check below matches in the C locale, where [0-9] is ASCII.
+  local LC_ALL=C
   local port
   local -a tables=()
   local table
@@ -879,7 +898,7 @@ bootstrap_nomad_acl() {
   local waited=0
 
   # Nomad answers "" while it elects a leader; only a named leader counts.
-  while ! { leader="$(nomad_curl --fail --silent "${NOMAD_HTTP_ADDR}/v1/status/leader" 2>/dev/null)" && [[ "${leader}" =~ ^\"[^\"]+\"$ ]]; }; do
+  while ! { leader="$(nomad_curl --fail --silent "${NOMAD_HTTP_ADDR}/v1/status/leader" 2>/dev/null)" && (LC_ALL=C; [[ "${leader}" =~ ^\"[^\"]+\"$ ]]); }; do
     if (( waited >= NOMAD_LEADER_WAIT_SECONDS )); then
       echo "nomad: no leader within ${NOMAD_LEADER_WAIT_SECONDS}s, so ACLs cannot be bootstrapped" >&2
       return 1
@@ -899,7 +918,7 @@ bootstrap_nomad_acl() {
     printf '%s\n' "${secret}" | sudo sh -c 'umask 077 && cat > "$1"' sh "${NOMAD_ACL_MANAGEMENT_TOKEN_FILE}"
     created=1
   fi
-  if [[ ! "${secret}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+  if (LC_ALL=C; [[ ! "${secret}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]); then
     echo "nomad acl: ${NOMAD_ACL_MANAGEMENT_TOKEN_FILE} does not hold one Nomad token" >&2
     return 1
   fi
@@ -1262,38 +1281,44 @@ if ! qualify_supported_substrate; then
   echo "Check nomad.service, stop leftover user-started Nomad agents, inspect 'sudo journalctl -u nomad --no-pager', and rerun this script." >&2
 fi
 
-# The current runtime identity validation flow uses SSH cloning. Generate the default
-# key only if the user does not already have one.
+# Cloning over SSH needs a key GitHub knows. Generate the default key only
+# if the user does not already have one, and only for an SSH URL.
 SSH_KEY_PATH="$HOME/.ssh/id_ed25519"
 SSH_PUB_PATH="$SSH_KEY_PATH.pub"
-
-if [[ ! -f "$SSH_KEY_PATH" ]]; then
-  echo "==> Generating SSH key at $SSH_KEY_PATH"
-  mkdir -p "$HOME/.ssh"
-  chmod 700 "$HOME/.ssh"
-  ssh-keygen -t ed25519 -f "$SSH_KEY_PATH" -N "" -C "${USER}@$(hostname)"
-else
-  echo "==> Reusing existing SSH key at $SSH_KEY_PATH"
+REPO_URL_NEEDS_SSH_KEY=false
+if repo_url_is_ssh "$REPO_URL"; then
+  REPO_URL_NEEDS_SSH_KEY=true
 fi
 
-if [[ ! -f "$SSH_PUB_PATH" ]]; then
-  echo "SSH public key is missing: $SSH_PUB_PATH" >&2
-  exit 1
-fi
+if [[ "$REPO_URL_NEEDS_SSH_KEY" == true ]]; then
+  if [[ ! -f "$SSH_KEY_PATH" ]]; then
+    echo "==> Generating SSH key at $SSH_KEY_PATH"
+    mkdir -p "$HOME/.ssh"
+    chmod 700 "$HOME/.ssh"
+    ssh-keygen -t ed25519 -f "$SSH_KEY_PATH" -N "" -C "${USER}@$(hostname)"
+  else
+    echo "==> Reusing existing SSH key at $SSH_KEY_PATH"
+  fi
 
-echo
-echo "================================================================"
-echo "Add this SSH public key to GitHub before cloning the repository:"
-echo "================================================================"
-cat "$SSH_PUB_PATH"
-echo "================================================================"
-echo
-echo "After adding the key in GitHub:"
-echo "1. Open GitHub -> Settings -> SSH and GPG keys"
-echo "2. Add the public key shown above"
-echo "3. Return here"
-echo
-read -r -p "Press Enter after adding the key to GitHub..."
+  if [[ ! -f "$SSH_PUB_PATH" ]]; then
+    echo "SSH public key is missing: $SSH_PUB_PATH" >&2
+    exit 1
+  fi
+
+  echo
+  echo "================================================================"
+  echo "Add this SSH public key to GitHub before cloning the repository:"
+  echo "================================================================"
+  cat "$SSH_PUB_PATH"
+  echo "================================================================"
+  echo
+  echo "After adding the key in GitHub:"
+  echo "1. Open GitHub -> Settings -> SSH and GPG keys"
+  echo "2. Add the public key shown above"
+  echo "3. Return here"
+  echo
+  read -r -p "Press Enter after adding the key to GitHub..."
+fi
 
 mkdir -p "$CLONE_PARENT"
 
@@ -1306,7 +1331,11 @@ fi
 echo "==> Cloning repository"
 if ! git clone "$REPO_URL" "$CLONE_DIR"; then
   echo "Repository clone failed." >&2
-  echo "Check GitHub SSH access and rerun this script." >&2
+  if [[ "$REPO_URL_NEEDS_SSH_KEY" == true ]]; then
+    echo "Check GitHub SSH access for $REPO_URL and rerun this script." >&2
+  else
+    echo "Check that $REPO_URL can be reached and rerun this script." >&2
+  fi
   exit 1
 fi
 
