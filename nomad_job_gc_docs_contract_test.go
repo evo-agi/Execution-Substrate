@@ -360,33 +360,38 @@ func TestNomadJobGCThresholdIsTheRetentionFloorEverywhere(t *testing.T) {
 // TestNomadJobGCMentionsFindEveryThresholdName runs the walk on a small
 // tree: any garbage-collection threshold's name counts, in any letter
 // case, in any file but under .git, test files and files named like them
-// included; retention_days counts only in Go files that are not tests.
+// included, and so are files in the folders Go's tools skip (testdata and
+// names starting with _), since a script can still copy one into Nomad's
+// configuration; retention_days counts only in Go files that are not
+// tests.
 func TestNomadJobGCMentionsFindEveryThresholdName(t *testing.T) {
 	fsys := fstest.MapFS{
-		"scripts/a.sh":             {Data: []byte("job_gc_threshold = \"24h\"\n")},
-		"scripts/b.sh":             {Data: []byte("EVAL_GC_THRESHOLD = \"1h\"\n")},
-		"scripts/x_test.sh":        {Data: []byte("eval_gc_threshold = \"1h\"\n")},
-		"docs/c.md":                {Data: []byte("the Batch_Eval_GC_Threshold\n")},
-		"docs/d.md":                {Data: []byte("a garbage-collection threshold\n")},
-		"x_test.go":                {Data: []byte("job_gc_threshold retention_days\n")},
-		".git/config":              {Data: []byte("job_gc_threshold\n")},
-		".github/x.yml":            {Data: []byte("job_gc_threshold\n")},
-		"es/config/config.go":      {Data: []byte("retention_days\n")},
-		"es/config/x_test_data.go": {Data: []byte("retention_days\n")},
-		"es/config/x.md":           {Data: []byte("retention_days\n")},
+		"scripts/a.sh":               {Data: []byte("job_gc_threshold = \"24h\"\n")},
+		"scripts/b.sh":               {Data: []byte("EVAL_GC_THRESHOLD = \"1h\"\n")},
+		"scripts/x_test.sh":          {Data: []byte("eval_gc_threshold = \"1h\"\n")},
+		"scripts/testdata/x_test.go": {Data: []byte("server {\n  job_gc_threshold = \"1h\"\n}\n")},
+		"_build/x.hcl":               {Data: []byte("job_gc_threshold\n")},
+		"docs/c.md":                  {Data: []byte("the Batch_Eval_GC_Threshold\n")},
+		"docs/d.md":                  {Data: []byte("a garbage-collection threshold\n")},
+		"x_test.go":                  {Data: []byte("job_gc_threshold retention_days\n")},
+		".git/config":                {Data: []byte("job_gc_threshold\n")},
+		".github/x.yml":              {Data: []byte("job_gc_threshold\n")},
+		"es/config/config.go":        {Data: []byte("retention_days\n")},
+		"es/config/x_test_data.go":   {Data: []byte("retention_days\n")},
+		"es/config/x.md":             {Data: []byte("retention_days\n")},
 	}
 	mentions, code, scanned, err := nomadJobGCMentions(fsys)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{".github/x.yml", "docs/c.md", "scripts/a.sh", "scripts/b.sh", "scripts/x_test.sh", "x_test.go"}; !slices.Equal(mentions, want) {
+	if want := []string{".github/x.yml", "_build/x.hcl", "docs/c.md", "scripts/a.sh", "scripts/b.sh", "scripts/testdata/x_test.go", "scripts/x_test.sh", "x_test.go"}; !slices.Equal(mentions, want) {
 		t.Errorf("mentions %v, want %v", mentions, want)
 	}
 	if want := []string{"es/config/config.go", "es/config/x_test_data.go"}; !slices.Equal(code, want) {
 		t.Errorf("retention_days code %v, want %v", code, want)
 	}
-	if scanned != 10 {
-		t.Errorf("scanned %d files, want 10", scanned)
+	if scanned != 12 {
+		t.Errorf("scanned %d files, want 12", scanned)
 	}
 }
 
