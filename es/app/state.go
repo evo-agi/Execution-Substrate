@@ -28,7 +28,7 @@ func ParseTrustFloor(text string) (int64, error) {
 // trust floor at trustFloor, and returns the line `es state init` prints.
 func InitState(ctx context.Context, cfg config.Config, trustFloor int64) (string, error) {
 	if cfg.State.Dir == "" {
-		return "", errors.New("state.dir is not set in the config: set it to a folder ES's user owns with mode 0700, outside the config folder and every backup")
+		return "", errors.New("state.dir is not set in the config: set it to a folder that ES's user owns with mode 0700 (.docs/system_overview/configuration.md, \"state\")")
 	}
 	installation, floor, err := controlstate.Init(ctx, cfg.State.Dir, trustFloor)
 	if err != nil {

@@ -574,7 +574,7 @@ func startDependencyStack(t *testing.T, opts stackOptions) *testStack {
 
 	stack := &testStack{
 		stateDir: newESStateFolder(t),
-		fixture: fixture,
+		fixture:  fixture,
 	}
 
 	intentDigest := labeledDigest("bb")

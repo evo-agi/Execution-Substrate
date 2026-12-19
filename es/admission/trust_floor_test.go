@@ -2,11 +2,15 @@ package admission
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	egscontract "execution-substrate/egs/contract"
+	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
 )
 
@@ -43,4 +47,286 @@ func holdAcceptedTrust(t *testing.T, s *Service, trust egscontract.RuntimeTrustP
 func startFresh(s *Service) {
 	s.trustModel, s.trustModelSequence = nil, 0
 	s.trustSequence, s.trustLists, s.trustListsKnown, s.trustFloorRevision, s.trustFloorStale = 0, [32]byte{}, false, 0, false
+}
+
+// stopped closes s as an ES that stops closes its Service, so that the next
+// NewService on the same installation database starts like a restarted ES:
+// the database admits one ES at a time.
+func stopped(t *testing.T, s *Service) {
+	t.Helper()
+	if err := s.Close(); err != nil {
+		t.Fatalf("close the Service: %v", err)
+	}
+}
+
+// attachTrustFloor gives a Service made by hand the installation database in
+// dir as its trust floor, as NewService does. Trust the Service already holds
+// under a sequence above the stored floor is stored first, as startup would
+// have stored it; otherwise the Service takes the stored floor, as a
+// restarted process reads it.
+func attachTrustFloor(t *testing.T, s *Service, dir string) {
+	t.Helper()
+	ctx := context.Background()
+	store, err := controlstate.Open(ctx, dir)
+	if err != nil {
+		t.Fatalf("open the test installation database: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	floor, err := store.Floor(ctx, controlstate.FloorTrustSequence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.trustListsKnown && s.trustSequence > floor.Value {
+		if floor, err = store.RaiseFloor(ctx, controlstate.FloorTrustSequence, floor.Revision, s.trustSequence, s.trustLists); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.trustFloor = store
+	s.setTrustFloor(floor)
+}
+
+// faultyTrustFloor is a trust floor port whose writes and reads can fail.
+// stored is the floor as stored; raiseErr fails the next raise, and with
+// storeAnyway the raise is stored all the same (a commit whose outcome ES
+// cannot know); floorErr fails reads.
+type faultyTrustFloor struct {
+	stored      controlstate.Floor
+	raiseErr    error
+	storeAnyway bool
+	floorErr    error
+	raises      []controlstate.Floor
+	reads       int
+}
+
+func (f *faultyTrustFloor) Installation(context.Context) (controlstate.Installation, error) {
+	return controlstate.Installation{Epoch: 1}, nil
+}
+
+func (f *faultyTrustFloor) Floor(context.Context, controlstate.FloorName) (controlstate.Floor, error) {
+	f.reads++
+	if f.floorErr != nil {
+		return controlstate.Floor{}, f.floorErr
+	}
+	return f.stored, nil
+}
+
+func (f *faultyTrustFloor) RaiseFloor(_ context.Context, _ controlstate.FloorName, expectedRevision, value int64, digest [32]byte) (controlstate.Floor, error) {
+	next := controlstate.Floor{Value: value, Digest: digest, DigestKnown: true, Revision: f.stored.Revision + 1, Epoch: f.stored.Epoch}
+	f.raises = append(f.raises, controlstate.Floor{Value: value, Digest: digest, DigestKnown: true, Revision: expectedRevision})
+	switch {
+	case expectedRevision != f.stored.Revision:
+		return controlstate.Floor{}, controlstate.ErrStale
+	case value <= f.stored.Value:
+		return controlstate.Floor{}, controlstate.ErrNotHigher
+	case f.raiseErr != nil:
+		err := f.raiseErr
+		f.raiseErr = nil
+		if f.storeAnyway {
+			f.stored = next
+		}
+		return controlstate.Floor{}, err
+	}
+	f.stored = next
+	return next, nil
+}
+
+func (f *faultyTrustFloor) Close() error { return nil }
+
+// The trust floor's one rule, with a port whose writes fail: an answer is
+// used only once its sequence is stored, a failed or unknown write refuses
+// and makes the Service read the stored floor again before it judges the
+// next answer, and an unreadable floor refuses every answer.
+func TestTrustFloorStoresAHigherSequenceBeforeUseAndRereadsAfterAFault(t *testing.T) {
+	ctx := context.Background()
+	lists := func(name string) [32]byte { return sha256.Sum256([]byte(name)) }
+	start := controlstate.Floor{Value: 3, Digest: lists("three"), DigestKnown: true, Revision: 5, Epoch: 1}
+	service := func(t *testing.T) (*Service, *faultyTrustFloor) {
+		t.Helper()
+		port := &faultyTrustFloor{stored: start}
+		s := &Service{trustFloor: port}
+		s.setTrustFloor(start)
+		return s, port
+	}
+	held := func(t *testing.T, s *Service, value int64, digest [32]byte, known bool, revision int64) {
+		t.Helper()
+		if s.trustSequence != value || s.trustLists != digest || s.trustListsKnown != known || s.trustFloorRevision != revision {
+			t.Fatalf("the Service holds floor %d lists %x known %t revision %d, want %d %x %t %d",
+				s.trustSequence, s.trustLists[:4], s.trustListsKnown, s.trustFloorRevision, value, digest[:4], known, revision)
+		}
+	}
+	refused := func(t *testing.T, err error, kind error, text string) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), text) || (kind != nil && !errors.Is(err, kind)) {
+			t.Fatalf("got %v, want a refusal with %q", err, text)
+		}
+		for _, other := range []error{errTrustOlderThanFloor, errTrustFloorUnreadable} {
+			if other != kind && errors.Is(err, other) {
+				t.Fatalf("%v is also %v", err, other)
+			}
+		}
+	}
+
+	t.Run("the floor's own sequence and lists pass without a write", func(t *testing.T) {
+		s, port := service(t)
+		if err := s.holdTrustFloor(ctx, 3, lists("three")); err != nil || len(port.raises) != 0 {
+			t.Fatalf("err %v, raises %d", err, len(port.raises))
+		}
+	})
+	t.Run("lower, other lists and a floor without lists refuse without a write", func(t *testing.T) {
+		s, port := service(t)
+		refused(t, s.holdTrustFloor(ctx, 2, lists("three")), errTrustOlderThanFloor, "older than sequence 3, ES's trust floor")
+		refused(t, s.holdTrustFloor(ctx, 3, lists("other")), nil, "other trust lists under sequence 3")
+		s.trustListsKnown = false
+		refused(t, s.holdTrustFloor(ctx, 3, lists("three")), nil, "names no lists")
+		if len(port.raises) != 0 || port.reads != 0 {
+			t.Fatalf("refusals wrote %d times and read %d times", len(port.raises), port.reads)
+		}
+	})
+	t.Run("a higher sequence is stored under the held revision first", func(t *testing.T) {
+		s, port := service(t)
+		if err := s.holdTrustFloor(ctx, 4, lists("four")); err != nil {
+			t.Fatal(err)
+		}
+		if len(port.raises) != 1 || port.raises[0] != (controlstate.Floor{Value: 4, Digest: lists("four"), DigestKnown: true, Revision: 5}) {
+			t.Fatalf("raises %+v", port.raises)
+		}
+		held(t, s, 4, lists("four"), true, 6)
+	})
+	for _, fault := range []struct {
+		name     string
+		err      error
+		stored   bool
+		rereadOK bool
+	}{
+		{"a refused write", controlstate.ErrUnavailable, false, true},
+		{"a write whose commit is unknown and was not stored", controlstate.ErrCommitUnknown, false, true},
+		{"a write whose commit is unknown and was stored", controlstate.ErrCommitUnknown, true, true},
+		{"a refused write and an unreadable floor", controlstate.ErrUnavailable, false, false},
+	} {
+		t.Run(fault.name, func(t *testing.T) {
+			s, port := service(t)
+			port.raiseErr, port.storeAnyway = fault.err, fault.stored
+			refused(t, s.holdTrustFloor(ctx, 4, lists("four")), nil, "store trust sequence 4 as ES's trust floor")
+			held(t, s, 3, lists("three"), true, 5)
+			if !s.trustFloorStale || port.reads != 0 {
+				t.Fatalf("stale %t reads %d after the fault", s.trustFloorStale, port.reads)
+			}
+			if !fault.rereadOK {
+				port.floorErr = controlstate.ErrUnavailable
+				refused(t, s.holdTrustFloor(ctx, 3, lists("three")), errTrustFloorUnreadable, "read ES's trust floor again")
+				if !s.trustFloorStale || len(port.raises) != 1 {
+					t.Fatalf("stale %t raises %d with an unreadable floor", s.trustFloorStale, len(port.raises))
+				}
+				port.floorErr = nil
+			}
+			// The next answer under sequence 4 is judged against the floor
+			// read again: stored before, it passes without a write; not
+			// stored, it is stored now under the revision read again.
+			if err := s.holdTrustFloor(ctx, 4, lists("four")); err != nil {
+				t.Fatal(err)
+			}
+			held(t, s, 4, lists("four"), true, 6)
+			if s.trustFloorStale {
+				t.Fatal("the Service stays stale after it read the floor again")
+			}
+			if want := map[bool]int{true: 1, false: 2}[fault.stored]; len(port.raises) != want {
+				t.Fatalf("raises %d, want %d", len(port.raises), want)
+			}
+		})
+	}
+}
+
+// acceptTrustModel uses no lists whose sequence the floor has not stored:
+// when the write fails, the newest lists the Service accepted stay as they
+// were.
+func TestAcceptTrustModelKeepsTheHeldListsWhenTheFloorWriteFails(t *testing.T) {
+	ctx := context.Background()
+	old := egscontract.RuntimeTrustPolicy{SignerPolicy: egscontract.SignerPolicy{AllowedSigners: []string{"signer-a"}}}
+	next := snapshotRuntimeTrustModel(old)
+	next.ArtifactPolicy.RevokedArtifacts = []string{"sha256:" + strings.Repeat("ab", 32)}
+	oldLists, err := trustListsDigest(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := &faultyTrustFloor{stored: controlstate.Floor{Value: 7, Digest: oldLists, DigestKnown: true, Revision: 1, Epoch: 1}, raiseErr: controlstate.ErrUnavailable}
+	s := &Service{trustFloor: port}
+	s.setTrustFloor(port.stored)
+	accepted := snapshotRuntimeTrustModel(old)
+	s.trustModel, s.trustModelSequence = &accepted, 7
+	if err := s.acceptTrustModel(ctx, next, 8); err == nil {
+		t.Fatal("lists under sequence 8 were accepted although the floor did not store it")
+	}
+	if s.trustModelSequence != 7 || len(s.trustModel.ArtifactPolicy.RevokedArtifacts) != 0 {
+		t.Fatalf("the held lists moved to sequence %d", s.trustModelSequence)
+	}
+	if err := s.acceptTrustModel(ctx, next, 8); err != nil || s.trustModelSequence != 8 || len(s.trustModel.ArtifactPolicy.RevokedArtifacts) != 1 {
+		t.Fatalf("control: the stored sequence 8 was not accepted: %v", err)
+	}
+}
+
+// ES does not start without its installation database, and a new Service
+// starts from the floor the database stores: without lists after init or a
+// restore, so only a higher sequence passes.
+func TestNewServiceStartsOnlyOverItsInstallationDatabase(t *testing.T) {
+	workspace := physicalTestTempDir(t)
+	cfg := newExecutionRootStartupTestConfig(t, filepath.Join(workspace, "stage"), filepath.Join(workspace, "results"))
+	cfg.Nomad = esconfig.NomadConfig{}
+	cfg.Execution = esconfig.ExecutionConfig{}
+	refused := func(t *testing.T, dir, want string) {
+		t.Helper()
+		cfg := cfg
+		cfg.State.Dir = dir
+		if service, err := NewService(cfg); err == nil || service != nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("state.dir %q: %v, want a refusal with %q", dir, err, want)
+		}
+	}
+	refused(t, "", "state.dir is not set: ES keeps its trust floor there; set it and run `es state init` once")
+	empty := filepath.Join(workspace, "empty")
+	if err := os.Mkdir(empty, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	refused(t, empty, "has no installation database: on a new host run `es state init`")
+	open := filepath.Join(workspace, "open")
+	if err := os.Mkdir(open, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	refused(t, open, "open the installation database in state.dir "+open)
+
+	dir := filepath.Join(workspace, "state")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := controlstate.Init(context.Background(), dir, 12); err != nil {
+		t.Fatal(err)
+	}
+	cfg.State.Dir = dir
+	service, err := NewService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = service.Close() })
+	if service.trustFloor == nil || service.trustSequence != 12 || service.trustListsKnown || service.trustFloorRevision != 1 {
+		t.Fatalf("the new Service holds floor %d, lists known %t, revision %d", service.trustSequence, service.trustListsKnown, service.trustFloorRevision)
+	}
+	lists, err := trustListsDigest(egscontract.RuntimeTrustPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := service.holdTrustFloor(ctx, 12, lists); err == nil || !strings.Contains(err.Error(), "names no lists") {
+		t.Fatalf("the floor's own sequence after init: %v", err)
+	}
+	if err := service.holdTrustFloor(ctx, 13, lists); err != nil {
+		t.Fatalf("a higher sequence after init: %v", err)
+	}
+	refused(t, dir, "open the installation database in state.dir "+dir)
+	stopped(t, service)
+	again, err := NewService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = again.Close() })
+	if again.trustSequence != 13 || !again.trustListsKnown || again.trustLists != lists {
+		t.Fatalf("a restarted Service holds floor %d, lists known %t", again.trustSequence, again.trustListsKnown)
+	}
 }

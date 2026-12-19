@@ -1543,6 +1543,9 @@ es_cfg = {
         "timeout_seconds": 5,
         "token_file": nomad_token_file,
     },
+    # ES keeps its trust floor in this folder's installation database,
+    # which setup creates once (create_supported_local_es_state).
+    "state": {"dir": str(proof_dir / "es-state")},
     "execution": {
         "staging_root_dir": str(staging_root),
         "results_root_dir": str(results_root),
@@ -1585,6 +1588,33 @@ for role in ("ags", "egs"):
     (signing_dir / f"{role}-signer.json").unlink()
 signing_dir.rmdir()
 PY
+}
+
+# ES keeps its trust floor in the installation database in state.dir and
+# does not start without it (.docs/system_overview/configuration.md,
+# "state"). A new proof is a new installation, so its floor starts at 0. ES
+# runs as root in this profile, so the folder and the database belong to
+# root; es state init refuses a folder that already holds a database.
+create_supported_local_es_state() {
+  local proof_dir=$1
+  local tool="${proof_dir}/bin/es"
+  local -a as_root=()
+
+  require_supported_go_toolchain
+  mkdir -p "$(dirname "${tool}")"
+  (
+    cd "${REPO_ROOT}"
+    env GOTOOLCHAIN=local go build -o "${tool}" ./cmd/es
+  )
+  if (( EUID != 0 )); then
+    require_command sudo
+    as_root=(sudo -n)
+  fi
+  if ! ${as_root[@]+"${as_root[@]}"} install -d -m 0700 -o 0 -g 0 "${proof_dir}/es-state" ||
+     ! ${as_root[@]+"${as_root[@]}"} "${tool}" state init -config "${proof_dir}/es.json" -trust-floor 0; then
+    echo "supported-local ES installation database could not be created" >&2
+    return 1
+  fi
 }
 
 write_env_file() {
@@ -1779,6 +1809,8 @@ setup() {
     return 1
   fi
   write_supported_local_execution_root_evidence "${PROOF_DIR}"
+  echo "==> creating ES's installation database"
+  create_supported_local_es_state "${PROOF_DIR}"
   write_env_file "${PROOF_DIR}/env.sh"
 
   cat <<EOF

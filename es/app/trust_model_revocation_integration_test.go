@@ -4,15 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	egsapp "execution-substrate/egs/app"
 	egsconfig "execution-substrate/egs/config"
+	esapp "execution-substrate/es/app"
 )
 
 // ES asks EGS for the trust model at each admission, so a revocation an
@@ -67,6 +70,59 @@ func TestPrepareAppliesAnEGSRevocationWithoutAnESRestart(t *testing.T) {
 	if stack.es != es || !es.Started() {
 		t.Fatal("the test restarted ES")
 	}
+}
+
+// RS-2, from red-team probe A-10 (ES #127): EGS restored to the
+// configuration it had before a revocation, lists and update_revision as
+// they were. The running ES refuses it, and so does an ES restarted after
+// that, because the sequence of the revocation is ES's trust floor in the
+// installation database (.docs/system_overview/contracts.md, section 8,
+// "Trust floor"). ES starts again once EGS serves a sequence above the
+// floor, and the revocation still applies.
+func TestARestartedESRefusesAnEGSRolledBackBelowItsTrustFloor(t *testing.T) {
+	stack := startStack(t, stackOptions{EGSPort: reserveTCPPort(t)})
+	assertPrepareSuccess(t, stack)
+	stack.restartEGS(t, func(cfg *egsconfig.Config) {
+		cfg.RuntimeTrust.ArtifactPolicy.RevokedArtifacts = []string{stack.artifactDigest}
+		cfg.Publication.UpdateRevision++
+	})
+	assertPrepareError(t, stack, http.StatusForbidden, codeArtifactRevoked)
+	revoked := stack.egsConfig.Publication.UpdateRevision
+
+	// The older egs.json is put back.
+	stack.restartEGS(t, func(cfg *egsconfig.Config) {
+		cfg.RuntimeTrust.ArtifactPolicy.RevokedArtifacts = []string{}
+		cfg.Publication.UpdateRevision--
+	})
+	assertPrepareError(t, stack, http.StatusServiceUnavailable, codeTrustModelUnavailable)
+	if esReady(t, stack) {
+		t.Fatal("the running ES is ready under the older sequence")
+	}
+
+	// ES restarts (an upgrade, a reboot, a crash) and does not start.
+	stack.stopES(t)
+	es, err := esapp.New(stack.esConfig)
+	if err != nil {
+		t.Fatalf("build es app: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	want := fmt.Sprintf("EGS served trust sequence %d, older than sequence %d, ES's trust floor", revoked-1, revoked)
+	if _, err := es.Start(ctx); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("the restarted ES under the rolled-back EGS: %v, want a refusal with %q", err, want)
+	}
+	if err := es.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Control: EGS serves the revocation under a sequence above the floor,
+	// and the restarted ES starts and still refuses the revoked artifact.
+	stack.restartEGS(t, func(cfg *egsconfig.Config) {
+		cfg.RuntimeTrust.ArtifactPolicy.RevokedArtifacts = []string{stack.artifactDigest}
+		cfg.Publication.UpdateRevision = revoked + 1
+	})
+	stack.startES(t)
+	assertPrepareError(t, stack, http.StatusForbidden, codeArtifactRevoked)
 }
 
 const codeTrustModelUnavailable = "trust_model_unavailable"
@@ -207,6 +263,39 @@ func (s *testStack) stopEGS(t *testing.T) {
 		t.Fatalf("shutdown egs: %v", err)
 	}
 	s.egsRunning = false
+}
+
+// stopES shuts the stack's ES down, as an ES that stops does: its
+// installation database stays in the stack's state folder.
+func (s *testStack) stopES(t *testing.T) {
+	t.Helper()
+	if !s.esRunning {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.es.Shutdown(ctx); err != nil {
+		t.Fatalf("shutdown es: %v", err)
+	}
+	s.esRunning = false
+}
+
+// startES starts a new ES with the stack's ES configuration, as ES starts
+// again after a stop, over the same installation database.
+func (s *testStack) startES(t *testing.T) {
+	t.Helper()
+	es, err := esapp.New(s.esConfig)
+	if err != nil {
+		t.Fatalf("build es app: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := es.Start(ctx); err != nil {
+		_ = es.Close()
+		t.Fatalf("start es app: %v", err)
+	}
+	s.es, s.esRunning = es, true
+	waitForHealthy(t, es.Addr(), s.fixture.clientTLSConfig(t, "operator/local", false))
 }
 
 // restartEGS stops the stack's EGS and starts a new one at the same address

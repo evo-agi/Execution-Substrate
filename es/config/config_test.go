@@ -1464,3 +1464,49 @@ var testVerificationPublicKeyHex = func() string {
 	}
 	return hex.EncodeToString(public)
 }()
+
+// state.dir is optional when the config is loaded, and ES refuses to start
+// without it (admission.NewService). When it is given, it is an absolute,
+// clean path, neither inside nor around an execution root.
+func TestStateDirIsOptionalAndOutsideTheExecutionRoots(t *testing.T) {
+	if err := validTestConfig().Validate(); err != nil {
+		t.Fatalf("a config without state.dir: %v", err)
+	}
+	for _, dir := range []string{"relative/es-state", " /abs/path/es-state", "/abs/path/es-state/", "/abs/path/./es-state", "/abs/path/../es-state"} {
+		cfg := validTestConfig()
+		cfg.State.Dir = dir
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "state.dir must be an absolute path") {
+			t.Fatalf("state.dir %q: %v", dir, err)
+		}
+	}
+	data, err := os.ReadFile(testutil.Path(filepath.Join(".examples", "config", "es.json")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if data, err = json.Marshal(testutil.WithFreshSigningKeys(t, doc)); err != nil {
+		t.Fatal(err)
+	}
+	var submit Config
+	if err := json.Unmarshal(data, &submit); err != nil {
+		t.Fatal(err)
+	}
+	if !submit.SubmitConfigured() || submit.State.Dir != "/abs/path/es-state" || submit.Validate() != nil {
+		t.Fatalf("control: the example is not a valid Submit config with state.dir: %q %v", submit.State.Dir, submit.Validate())
+	}
+	for _, dir := range []string{"/abs/path/es-staging", "/abs/path/es-staging/state", "/abs/path/es-results/state", "/abs/path", "/"} {
+		cfg := submit
+		cfg.State.Dir = dir
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "state.dir must be outside execution.") {
+			t.Fatalf("state.dir %q with the execution roots: %v", dir, err)
+		}
+	}
+	cfg := submit
+	cfg.State.Dir = "/abs/path/es-staging-state"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("control: a sibling whose name starts with a root's name: %v", err)
+	}
+}

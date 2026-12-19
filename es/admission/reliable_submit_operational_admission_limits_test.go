@@ -10,10 +10,10 @@ package admission
 // close or widen without the documents saying so. L2 (CP-ROLLBACK) was closed
 // for this path by the v2 trust model, and L1 (ordinary Submit reading trust
 // only at startup) by each admission asking EGS; their tests now pin the
-// refusals. L4, from audit 01 of PR #109
-// (F1), is the part of CP-ROLLBACK the floor leaves open: a sequence that a
-// confirmation saw but no process advanced to is not a floor. CP-RELEASE is
-// answered now: L3 pins what is left of it, one executable started with
+// refusals. L4, from audit 01 of PR #109 (F1), a sequence that a
+// confirmation saw but no process advanced to, was closed by the trust floor
+// of the installation database, and its test now pins the refusal too.
+// CP-RELEASE is answered now: L3 pins what is left of it, one executable started with
 // another runtime setting, and
 // TestOperationalAdmissionAnotherReleaseCannotJoinAndItsAdvanceFences pins the
 // answer.
@@ -181,21 +181,20 @@ func TestOperationalRollbackReplayConfirmsNothing(t *testing.T) {
 	}
 }
 
-// A seen sequence is not a floor (L4; audit 01 of PR #109, F1). The floor is
-// the sequence the domain admitted under, not every sequence a process saw.
-// A confirmation that finds a revocation under a higher sequence latches
-// supersession in its own process and leaves the row as it was. If EGS then
-// serves the floor's trust again (its configuration restored from an older
-// copy) before a restarted process advances to the revocation, a restarted
-// process that loaded the old lists commissions them, confirms them and sends
-// the revoked artifact's claim. The owner document names this limit (§3
-// "Admission content, digest, token and view", "Rollback and replay" and the
-// §8 CP-ROLLBACK row) and the revocation runbook forbids the restore. The
-// contrast is TestOperationalAdmissionTrustFloorAcrossRestarts: once a
-// process has advanced to the revocation, the same restore is refused.
-func TestOperationalLimitSeenSequenceIsNotAFloor(t *testing.T) {
+// A seen sequence is a floor, closed (formerly limit L4; audit 01 of PR #109,
+// F1). A confirmation that finds a revocation under a higher sequence latches
+// supersession in its own process and leaves the domain's row as it was, and
+// it stores that sequence as the trust floor of the installation database
+// before it judges the answer (.docs/system_overview/contracts.md, section 8,
+// "Trust floor"). If EGS then serves the row's trust again, its configuration
+// restored from an older copy, a restarted process of the same installation
+// refuses it: it commissions nothing, so no claim is sent. ES itself does not
+// start then (TestARestartedESRefusesAnEGSRolledBackBelowItsTrustFloor, es/app).
+func TestOperationalSeenSequenceIsAFloorAcrossRestarts(t *testing.T) {
 	ctx := context.Background()
 	f, _, seeded := operationalSeedAt(t, reliablesubmit.OperationalAssign)
+	installation := newTestStateDir(t)
+	attachTrustFloor(t, f.service, installation)
 	before := operationalAdmissionRowAt(t, f)
 	if !before.Present || before.Generation != 1 || before.Sequence != 1 || before.State != 1 {
 		t.Fatalf("control: the seed is not enabled at generation 1 under sequence 1: %+v", before)
@@ -214,29 +213,40 @@ func TestOperationalLimitSeenSequenceIsNotAFloor(t *testing.T) {
 	out := f.service.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
 	assertOperationalRefusal(t, f, seeded, out, reliablesubmit.OperationalUnavailable)
 	if row := operationalAdmissionRowAt(t, f); row != before {
-		t.Fatalf("LIMIT CHANGED (update the owner document §3 and §8, the revocation runbook and this test): the seen sequence moved the row: %+v -> %+v", before, row)
+		t.Fatalf("the seen sequence moved the row: %+v -> %+v", before, row)
 	}
+	stopped(t, f.service)
+
 	// EGS is restored from an older configuration and serves the old lists
-	// under the old sequence; a restarted process loaded them.
-	restarted, egs := operationalUncommissionedService(t, f, func(s *Service) { *s.trustModel = snapshotRuntimeTrustModel(original) })
-	egs.serveAt(original, 1)
-	if err := restarted.commissionOperationalAdmission(ctx, f.domain); err != nil {
-		t.Fatalf("LIMIT CHANGED (update the owner document §3 and §8, the revocation runbook and this test): the restored trust under the floor is refused: %v", err)
+	// under the old sequence; a restarted process of the same installation
+	// loaded them.
+	restore := func(t *testing.T, installation string) (*Service, error) {
+		t.Helper()
+		restarted, egs := operationalUncommissionedService(t, f, func(s *Service) { *s.trustModel = snapshotRuntimeTrustModel(original) })
+		attachTrustFloor(t, restarted, installation)
+		egs.serveAt(original, 1)
+		return restarted, restarted.commissionOperationalAdmission(ctx, f.domain)
+	}
+	restarted, err := restore(t, installation)
+	if restarted.trustSequence != 2 {
+		t.Fatalf("the restarted process read the trust floor at sequence %d, want 2", restarted.trustSequence)
+	}
+	if err == nil || operationalInstalledView(restarted).Installed() {
+		t.Fatal("a restarted process commissioned the restored trust under the trust floor")
 	}
 	if row := operationalAdmissionRowAt(t, f); row != before {
-		t.Fatalf("control: joining the stored generation changed the row: %+v -> %+v", before, row)
-	}
-	restarted.confirmOperationalAdmission(ctx)
-	if _, current := restarted.currentOperationalAdmission(f.domain.realm); !current || restarted.operational.Inspect(restarted).Superseded {
-		t.Fatalf("LIMIT CHANGED (update the owner document §3 and §8, the revocation runbook and this test): the restored trust is not confirmed as current: current=%t", current)
+		t.Fatalf("the refused commission changed the row: %+v -> %+v", before, row)
 	}
 	sent := restarted.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
-	if sent.kind != operationalAccepted {
-		t.Fatalf("LIMIT CHANGED (update the owner document §3 and §8, the revocation runbook and this test): the restarted process refused the revoked artifact's claim: %s", operationalResultText(sent))
+	assertOperationalRefusal(t, f, seeded, sent, reliablesubmit.OperationalUnavailable)
+	stopped(t, restarted)
+
+	// Control: over the database of a new installation, which never saw
+	// sequence 2, the same restored trust commissions, as the restarted
+	// process of limit L4 did.
+	if other, err := restore(t, newTestStateDir(t)); err != nil || !operationalInstalledView(other).Installed() {
+		t.Fatalf("control: the restored trust did not commission over a floor that never saw sequence 2: %v", err)
 	}
-	assertOperationalCompleted(t, f, sent, "the restarted process under the restored trust")
-	t.Logf("revocation seen under sequence 2, row kept %d; restored EGS at sequence 1: the restarted process sent the revoked artifact's claim (%s)",
-		before.Sequence, operationalResultText(sent))
 }
 
 type operationalLimitRefuseAll struct{}

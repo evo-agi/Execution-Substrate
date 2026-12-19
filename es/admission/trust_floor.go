@@ -44,7 +44,7 @@ func openTrustFloor(cfg esconfig.StateConfig) (controlstate.Store, controlstate.
 	ctx := context.Background()
 	store, err := controlstate.Open(ctx, cfg.Dir)
 	if errors.Is(err, controlstate.ErrNotFound) {
-		return nil, controlstate.Floor{}, fmt.Errorf("state.dir %s holds no installation database: on a new host run `es state init`; after a loss or a restore follow the restore rule (.docs/system_overview/configuration.md, \"state\")", cfg.Dir)
+		return nil, controlstate.Floor{}, fmt.Errorf("state.dir %s has no installation database: on a new host run `es state init`; after a loss or a restore follow the restore rule (.docs/system_overview/configuration.md, \"state\")", cfg.Dir)
 	}
 	if err != nil {
 		return nil, controlstate.Floor{}, fmt.Errorf("open the installation database in state.dir %s: %w", cfg.Dir, err)
