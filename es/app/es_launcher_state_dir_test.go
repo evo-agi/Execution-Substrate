@@ -31,8 +31,40 @@ func TestESLauncherChecksStateDirOnTheHost(t *testing.T) {
 		// refusal, when set, is the text the refusal must hold, with
 		// {parent}, {host} and {state} replaced by the layout's paths.
 		refusal string
+		// mount, when set, is the state folder's mount that docker run must
+		// get, with the same replacements; by default {state}:{state}:rw.
+		mount string
 	}{
 		{name: "a folder of ES's user under folders of root or that user starts ES"},
+		// RT4-N2 (red-team 04 of ES #160): the launcher mounts state.dir
+		// exactly as ES and the host check read it, so a name that ends in
+		// white space is checked and mounted as the same folder; a line
+		// break or another control character, which would end the mount's
+		// line, and a colon, which docker run -v reads as a separator, are
+		// refused.
+		{name: "a state.dir that ends in a space is checked and mounted as it is", arrange: func(t *testing.T, l esLauncherStateLayout) string {
+			spaced := l.state + " "
+			if err := os.Mkdir(spaced, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(l.state); err != nil {
+				t.Fatal(err)
+			}
+			return spaced
+		}, mount: "{state} :{state} :rw"},
+		{name: "a state.dir with a line break is refused", arrange: func(t *testing.T, l esLauncherStateLayout) string {
+			return l.state + "\n"
+		}, refusal: "ES start refused: state.dir in {proof}/es.json contains a control character, such as a line break or a tab: name the folder of ES's installation database by a path without one"},
+		{name: "a state.dir with a tab is refused", arrange: func(t *testing.T, l esLauncherStateLayout) string {
+			return l.parent + "/es\tstate"
+		}, refusal: "contains a control character, such as a line break or a tab: name the folder of ES's installation database by a path without one"},
+		{name: "a state.dir with a colon is refused", arrange: func(t *testing.T, l esLauncherStateLayout) string {
+			colon := filepath.Join(l.parent, "es:state")
+			if err := os.Mkdir(colon, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return colon
+		}, refusal: "ES start refused: state.dir {parent}/es:state in {proof}/es.json contains a colon, which `docker run -v` reads as a separator: name the folder of ES's installation database by a path without one"},
 		{name: "a parent that anyone can write with the sticky bit starts ES", arrange: func(t *testing.T, l esLauncherStateLayout) string {
 			chmodStateFixture(t, l.parent, 0o777|os.ModeSticky)
 			return l.state
@@ -99,13 +131,30 @@ func TestESLauncherChecksStateDirOnTheHost(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			l, output, events, err := runESLauncherOverStateDir(t, test.arrange, test.fakeUID)
+			replace := strings.NewReplacer("{parent}", l.parent, "{host}", l.host, "{state}", l.state, "{proof}", filepath.Join(l.workspace, "proof")).Replace
 			if test.refusal == "" {
 				if err != nil || events != "docker image\ndocker rm\ndocker run\n" {
 					t.Fatalf("the launcher did not start ES: err=%v events=%q output=%q", err, events, output)
 				}
+				mount := "{state}:{state}:rw"
+				if test.mount != "" {
+					mount = test.mount
+				}
+				run, err := os.ReadFile(filepath.Join(l.workspace, "events.run"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				args := strings.Split(strings.TrimSuffix(string(run), "\x00"), "\x00")
+				mounted := false
+				for i := 0; i+1 < len(args); i++ {
+					mounted = mounted || (args[i] == "-v" && args[i+1] == replace(mount))
+				}
+				if !mounted {
+					t.Fatalf("docker run did not get -v %q: %q", replace(mount), args)
+				}
 				return
 			}
-			want := strings.NewReplacer("{parent}", l.parent, "{host}", l.host, "{state}", l.state).Replace(test.refusal)
+			want := replace(test.refusal)
 			if err == nil || !strings.Contains(output, want) {
 				t.Fatalf("the launcher: err=%v output=%q, want a refusal with %q", err, output, want)
 			}
@@ -209,6 +258,7 @@ exec "$LAUNCHER_REAL_ID" "$1"
 `,
 		"docker": `#!/bin/sh
 printf 'docker %s\n' "$1" >> "$LAUNCHER_EVENTS"
+[ "$1" != run ] || printf '%s\0' "$@" > "$LAUNCHER_EVENTS.run"
 case "$1 $2" in
   "image inspect"|"rm -f"|"run --rm") exit 0 ;;
 esac

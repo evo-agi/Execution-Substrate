@@ -755,9 +755,12 @@ an epoch) and ES's trust floor (`.docs/system_overview/contracts.md`, section
 database rather than a second store.
 
 - `state.dir` must be an absolute path without a trailing slash, `.` or `..`,
-  and, when submit is configured, neither inside nor around
-  `execution.staging_root_dir` or `execution.results_root_dir`. ES loads a
-  config without it and refuses to start without it.
+  with no control character such as a line break or a tab, and, when submit
+  is configured, neither inside nor around `execution.staging_root_dir` or
+  `execution.results_root_dir`. ES loads a config without it and refuses to
+  start without it. `scripts/05_start_es.sh` mounts it into ES's container
+  exactly as written, and refuses a colon in it, which `docker run -v` reads
+  as a separator.
 - The folder must exist, belong to the user ES runs as, and have no group or
   other permission bits (mode `0700`). The database and its `-wal`, `-shm`
   and `-journal` files must be regular files of that user with one link and
@@ -802,18 +805,29 @@ database rather than a second store.
   publish above the floor.
 - One ES at a time: ES holds the database's lock while it runs, and a second
   ES, `es state init` or `es state restore` on the same folder is refused.
+- That lock holds only among the processes of one kernel, so `state.dir`
+  must be on a file system local to the host ES runs on: ext4, xfs, btrfs
+  or tmpfs, or APFS on macOS. ES, `es state init` and `es state restore`
+  refuse any other, and a database file mounted from one. NFS, SMB, sshfs,
+  9p, virtiofs and every folder shared between hosts, or between a VM and
+  its host, are among those refused. In a VM, keep `state.dir` on the VM's
+  own disk, never on a folder shared with its host. On tmpfs, which a reboot
+  empties, ES then finds no database and refuses to start.
 - Keep a record of the highest `publication.update_revision` off the host,
   with each change of EGS's `runtime_trust`: the restore rule below needs it.
 - Restore rule: after the database is restored from a copy, or the host is
-  rebuilt with one, stop ES and run
+  rebuilt with one, or a snapshot of the host or of its VM is reverted, stop
+  ES and run
   `es state restore -config <es.json> -trust-floor <n>`, where `<n>` is the
   highest `publication.update_revision` from that record. It raises the
   installation's epoch by one and sets the trust floor to the higher of the
   restored floor and `<n>`, with no lists, so ES then accepts EGS trust only
   under a higher sequence: set `publication.update_revision` above the floor
   that `es state restore` prints and restart EGS before you start ES. When
-  the database is lost with no copy, run `es state init` with `<n>` instead,
-  and raise EGS the same way.
+  `es state restore` fails, it names the cause on one line: fix it and run
+  `es state restore` again before you start ES, which would otherwise run
+  on the restored floor. When the database is lost with no copy, run
+  `es state init` with `<n>` instead, and raise EGS the same way.
 - No tool lowers the floor. When `es state init` or `es state restore` was
   given too high a value, raise EGS's `publication.update_revision` above
   it, or stop ES, remove the files in `state.dir` and run `es state init`

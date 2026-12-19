@@ -43,6 +43,10 @@ def state_dir_of(config_path: str) -> str:
         raise Refusal(f"state.dir is not set in {config_path}: ES keeps its trust floor there; set it and run `es state init` once ({GUIDE})")
     if "\x00" in state_dir:
         raise Refusal(f"state.dir in {config_path} contains a NUL character, which no path on this host can hold: name the folder of ES's installation database ({GUIDE})")
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in state_dir):
+        raise Refusal(f"state.dir in {config_path} contains a control character, such as a line break or a tab: name the folder of ES's installation database by a path without one ({GUIDE})")
+    if ":" in state_dir:
+        raise Refusal(f"state.dir {state_dir} in {config_path} contains a colon, which `docker run -v` reads as a separator: name the folder of ES's installation database by a path without one ({GUIDE})")
     if not state_dir.startswith("/") or "//" in state_dir or os.path.normpath(state_dir) != state_dir or state_dir == "/":
         raise Refusal(f"state.dir {state_dir} in {config_path} must be an absolute path without a trailing slash, . or .. ({GUIDE})")
     return state_dir

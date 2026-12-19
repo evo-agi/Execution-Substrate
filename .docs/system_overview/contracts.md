@@ -1337,6 +1337,10 @@ Its signed `trust_model` shape:
   that someone other than root or its own user could replace, through the
   folder or any folder above it; for ES in a container,
   `scripts/05_start_es.sh` checks the host's folders before every start.
+  One ES at a time writes the database, under a lock that holds only among
+  one kernel's processes, so ES refuses a `state.dir`, or a database file,
+  on a file system that is not local to its host: it accepts only ext4,
+  xfs, btrfs and tmpfs, and APFS on macOS.
   And a revocation stops no run that ES admitted before it. A Submit whose
   second read the old EGS answered before its restart can still send its
   job to Nomad until the EGS timeout plus `nomad.timeout_seconds` (together at most 60 s) after that

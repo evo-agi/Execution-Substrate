@@ -55,7 +55,7 @@ func RestoreState(ctx context.Context, cfg config.Config, trustFloor int64) (str
 	}
 	before, after, installation, err := controlstate.Restore(ctx, cfg.State.Dir, trustFloor)
 	if err != nil {
-		return "", fmt.Errorf("restore the installation database in %s: %w", cfg.State.Dir, err)
+		return "", fmt.Errorf("restore the installation database in %s: %w; fix this and run es state restore again before you start ES", cfg.State.Dir, err)
 	}
 	return fmt.Sprintf("es state restore: installation %x, epoch %d to %d, trust floor sequence %d (restored %d, given %d); "+
 		"ES accepts only EGS trust under a sequence above %d: set EGS's update_revision above it and restart EGS before you start ES",

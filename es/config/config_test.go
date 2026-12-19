@@ -1494,6 +1494,20 @@ func TestStateDirIsOptionalAndOutsideTheExecutionRoots(t *testing.T) {
 			t.Fatalf("state %s: %v", state, err)
 		}
 	}
+	// RT4-N2 (red-team 04 of ES #160): a control character is refused too,
+	// a line break above all, which would end the launcher's mount line
+	// (scripts/05_start_es.sh); a space or a colon is not one.
+	for _, state := range []string{`{"dir": "/abs/path/es-state\n"}`, `{"dir": "/abs/path/es\tstate"}`, `{"dir": "/abs/path/es-state\r"}`,
+		`{"dir": "/abs/\u001b/es-state"}`, `{"dir": "/abs/path/es-state\u007f"}`, `{"dir": "/abs/\u0001/es-state"}`} {
+		if err := withState(t, validTestConfig(), state).Validate(); err == nil || err.Error() != "state.dir must not contain a control character, such as a line break or a tab" {
+			t.Fatalf("state %s: %v", state, err)
+		}
+	}
+	for _, state := range []string{`{"dir": "/abs/path/es-state "}`, `{"dir": "/abs/path/es:state"}`, `{"dir": "/abs/path/\u00fc-state"}`} {
+		if err := withState(t, validTestConfig(), state).Validate(); err != nil {
+			t.Fatalf("state %s: %v", state, err)
+		}
+	}
 	data, err := os.ReadFile(testutil.Path(filepath.Join(".examples", "config", "es.json")))
 	if err != nil {
 		t.Fatal(err)

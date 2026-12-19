@@ -695,6 +695,17 @@ def get_path(*segments):
         current = current[segment]
     return current.strip() if isinstance(current, str) else ""
 
+def get_exact_path(*segments):
+    # state.dir is mounted exactly as ES and es_state_dir_host_check.py read
+    # it: stripped, a name ending in white space would check one folder on
+    # the host and mount another.
+    current = cfg
+    for segment in segments:
+        if not isinstance(current, dict) or segment not in current:
+            return ""
+        current = current[segment]
+    return current if isinstance(current, str) else ""
+
 walk(cfg)
 
 if service == "ars":
@@ -711,7 +722,7 @@ elif service == "es":
     staging_root = get_path("execution", "staging_root_dir")
     results_root = get_path("execution", "results_root_dir")
     spire_socket = get_path("execution", "spire_workload_api_socket_path")
-    state_dir = get_path("state", "dir")
+    state_dir = get_exact_path("state", "dir")
     if state_dir and os.path.isabs(state_dir):
         rw_dirs.add(os.path.normpath(state_dir))
     if staging_root and os.path.isabs(staging_root):

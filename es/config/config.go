@@ -373,6 +373,9 @@ func (c StateConfig) Validate(field string, cfg Config) error {
 	if strings.ContainsRune(c.Dir, 0) {
 		return fmt.Errorf("%s.dir must not contain a NUL character", field)
 	}
+	if strings.ContainsFunc(c.Dir, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		return fmt.Errorf("%s.dir must not contain a control character, such as a line break or a tab", field)
+	}
 	if !filepath.IsAbs(c.Dir) || filepath.Clean(c.Dir) != c.Dir {
 		return fmt.Errorf("%s.dir must be an absolute path without a trailing slash, \".\" or \"..\"", field)
 	}

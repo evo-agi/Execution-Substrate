@@ -168,7 +168,8 @@ func TestRunStateInitsAndRestoresTheConfigsInstallationDatabase(t *testing.T) {
 	if code, _, stderr := run("init", "-config", filepath.Join(t.TempDir(), "missing.json"), "-trust-floor", "4"); code != 1 || !strings.Contains(stderr, "es state init: load config: ") {
 		t.Fatalf("init with a missing config: exit %d, %q", code, stderr)
 	}
-	if code, _, stderr := run("restore", "-config", configPath, "-trust-floor", "4"); code != 1 || !strings.Contains(stderr, "es state restore: restore the installation database in "+dir) {
+	if code, _, stderr := run("restore", "-config", configPath, "-trust-floor", "4"); code != 1 ||
+		stderr != "es state restore: restore the installation database in "+dir+": the installation database does not exist; fix this and run es state restore again before you start ES\n" {
 		t.Fatalf("restore before init: exit %d, %q", code, stderr)
 	}
 	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
@@ -190,6 +191,26 @@ func TestRunStateInitsAndRestoresTheConfigsInstallationDatabase(t *testing.T) {
 	}
 	if got := floor(); got.Value != 7 || got.DigestKnown || got.Epoch != 2 {
 		t.Fatalf("after restore the floor is %d (lists known %t) in epoch %d", got.Value, got.DigestKnown, got.Epoch)
+	}
+}
+
+// RT4-N1 of red-team 04 of ES #160. es state restore that fails names the
+// next action: ES must not start before the restore rule has been applied,
+// or it would run on the restored floor, and running es state restore again
+// is always safe. Here the restore fails because another process holds the
+// database, as a running ES does.
+func TestStateRestoreThatFailsNamesTheNextAction(t *testing.T) {
+	ctx := context.Background()
+	dir := newESStateFolder(t)
+	store, err := controlstate.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	_, err = esapp.RestoreState(ctx, esconfig.Config{State: esconfig.StateConfig{Dir: dir}, AdmissionPolicy: nil}, 5)
+	if !errors.Is(err, controlstate.ErrHeld) || !strings.HasPrefix(err.Error(), "restore the installation database in "+dir+": another process has the installation database open") ||
+		!strings.HasSuffix(err.Error(), "; fix this and run es state restore again before you start ES") {
+		t.Fatalf("es state restore while the database is held: %v", err)
 	}
 }
 

@@ -463,8 +463,8 @@ type Service struct {
 	// stored floor names no lists, and only a higher sequence is accepted.
 	// trustFloorRevision is the stored floor's revision, which the next raise
 	// compares; trustFloorStale says that a raise failed or its commit is
-	// unknown, so the stored floor is read again before the next answer is
-	// judged. trustFloorUnconfirmed says that no write of the floor has
+	// unknown, or that the start's confirm failed, so the stored floor is
+	// read again before the next answer is judged. trustFloorUnconfirmed says that no write of the floor has
 	// committed in this process since it read the floor at start
 	// (confirmTrustFloor) or since a raise's commit was unknown, so the floor
 	// may not be on disk: no answer under its own sequence is accepted.

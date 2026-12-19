@@ -645,7 +645,8 @@ func removeDatabaseFiles(path string) {
 
 // checkFolder accepts an absolute, clean path to a folder, not a link,
 // owned by this process's effective user, that neither its group nor others
-// can read, write or enter.
+// can read, write or enter, below folders that checkParents accepts, on a
+// file system that checkFileSystem accepts.
 func checkFolder(dir string) error {
 	if dir == "" || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
 		return fmt.Errorf("%w: %q is not an absolute, clean path", ErrUnsafe, dir)
@@ -663,7 +664,10 @@ func checkFolder(dir string) error {
 	if err := checkOwnerAndMode(dir, info); err != nil {
 		return err
 	}
-	return checkParents(dir)
+	if err := checkParents(dir); err != nil {
+		return err
+	}
+	return checkFileSystem(dir, "put state.dir on one of them")
 }
 
 // checkParents accepts the folders above dir, up to the root folder, when
@@ -701,9 +705,9 @@ func checkParents(dir string) error {
 }
 
 // checkFile accepts a regular file with one link, owned by this process's
-// effective user, that neither its group nor others can read or write. The
-// files SQLite keeps beside the database are held to the same rules when
-// they exist.
+// effective user, that neither its group nor others can read or write, on a
+// file system that checkFileSystem accepts. The files SQLite keeps beside
+// the database are held to the same rules when they exist.
 func checkFile(path string, required bool) error {
 	for i, name := range databaseFiles(path) {
 		info, err := os.Lstat(name)
@@ -723,6 +727,11 @@ func checkFile(path string, required bool) error {
 			return fmt.Errorf("%w: %s has more than one name", ErrUnsafe, name)
 		}
 		if err := checkOwnerAndMode(name, info); err != nil {
+			return err
+		}
+		// A file mounted over its name in the folder is on its own file
+		// system, whatever the folder's is.
+		if err := checkFileSystem(name, "mount nothing over the files in state.dir"); err != nil {
 			return err
 		}
 	}
