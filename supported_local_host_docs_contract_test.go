@@ -1,6 +1,7 @@
 package executionsubstrate_test
 
 import (
+	"fmt"
 	"regexp"
 	"sort"
 	"strings"
@@ -121,6 +122,29 @@ func currentMacHostClaimsIn(text string) []string { return wordingsIn(text, curr
 
 func deicticMacNamesIn(text string) []string { return wordingsIn(text, deicticMacNames) }
 
+// macHostDocProblems returns what the Markdown file name, with compacted text,
+// gets wrong about the Mac: a dated decision entry that is missing or repeated,
+// a retired Mac VM presented as a current ES host, or a Mac named as "this" or
+// "the current" one.
+func macHostDocProblems(name, text string) []string {
+	var problems []string
+	if name == supportedLocalHostDecisionRecord {
+		for _, entry := range macHostDecisionEntries {
+			if count := strings.Count(text, entry); count != 1 {
+				problems = append(problems, fmt.Sprintf("%s carries its dated Mac entry %q %d times, want once", name, entry, count))
+			}
+			text = strings.Replace(text, entry, "", 1)
+		}
+	}
+	if found := currentMacHostClaimsIn(text); len(found) != 0 {
+		problems = append(problems, fmt.Sprintf("%s presents the retired Mac VM as a current ES host: %q; say it was the supported local reference host until 2026-12-18 (host qualification section 5)", name, found))
+	}
+	if found := deicticMacNamesIn(text); len(found) != 0 {
+		problems = append(problems, fmt.Sprintf("%s names a Mac as \"this\" or \"the current\" one: %q; docs stand alone, so say \"the Mac VM\" (no longer an ES host) or \"the owner's Mac\"", name, found))
+	}
+	return problems
+}
+
 // TestDocsClaimNoSupportedLocalHost keeps the docs from presenting the
 // retired Mac VM as a current ES host: the host qualification spec records
 // the retirement, the decision record marks its entry superseded, and no
@@ -181,6 +205,28 @@ func TestDocsClaimNoSupportedLocalHost(t *testing.T) {
 		}
 	}
 
+	// The per-file check refuses each kind of problem on its own and passes
+	// the decision record's dated entries. A repeated entry is refused, and
+	// its second copy is then searched like any other text.
+	for _, tc := range []struct {
+		name, text string
+		problems   int
+		want       string
+	}{
+		{"README.md", "On the current supported local reference host, run the proof.", 1, "presents the retired Mac VM as a current ES host"},
+		{"README.md", "The agent host VM on this Mac ships its logs.", 1, "names a Mac as \"this\" or \"the current\" one"},
+		{supportedLocalHostDecisionRecord, macHostDecisionEntries[0], 1, "carries its dated Mac entry"},
+		{supportedLocalHostDecisionRecord, macHostDecisionEntries[1], 1, "carries its dated Mac entry"},
+		{supportedLocalHostDecisionRecord, macHostDecisionEntries[0] + " " + macHostDecisionEntries[1] + " " + macHostDecisionEntries[1], 2, "carries its dated Mac entry"},
+	} {
+		if problems := macHostDocProblems(tc.name, tc.text); len(problems) != tc.problems || !strings.Contains(problems[0], tc.want) {
+			t.Errorf("the check of %s for %q gives %q, want %d problems, the first saying %q", tc.name, tc.text, problems, tc.problems, tc.want)
+		}
+	}
+	if problems := macHostDocProblems(supportedLocalHostDecisionRecord, macHostDecisionEntries[0]+" "+macHostDecisionEntries[1]); len(problems) != 0 {
+		t.Errorf("the check refuses the decision record's dated entries: %q", problems)
+	}
+
 	files := repositoryTextFiles(t)
 	names := make([]string, 0, len(files))
 	for name := range files {
@@ -191,21 +237,9 @@ func TestDocsClaimNoSupportedLocalHost(t *testing.T) {
 	sort.Strings(names)
 	searched := map[string]bool{}
 	for _, name := range names {
-		text := compactText(string(files[name]))
-		if name == supportedLocalHostDecisionRecord {
-			for _, entry := range macHostDecisionEntries {
-				if count := strings.Count(text, entry); count != 1 {
-					t.Errorf("%s carries its dated Mac entry %q %d times, want once", name, entry, count)
-				}
-				text = strings.Replace(text, entry, "", 1)
-			}
-		}
 		searched[name] = true
-		if found := currentMacHostClaimsIn(text); len(found) != 0 {
-			t.Errorf("%s presents the retired Mac VM as a current ES host: %q; say it was the supported local reference host until 2026-12-18 (host qualification section 5)", name, found)
-		}
-		if found := deicticMacNamesIn(text); len(found) != 0 {
-			t.Errorf("%s names a Mac as \"this\" or \"the current\" one: %q; docs stand alone, so say \"the Mac VM\" (no longer an ES host) or \"the owner's Mac\"", name, found)
+		for _, problem := range macHostDocProblems(name, compactText(string(files[name]))) {
+			t.Error(problem)
 		}
 	}
 	markdown := 0
