@@ -54,14 +54,14 @@ Optional:
 - `FETCH_RESULT=1`
 
 By default the helper proves publish, submit, status, and logs over the real HTTPS+mTLS API.
-The supported-local guest path is the grounded positive verification path for that logs step on this Mac.
+The supported-local guest path on the Mac VM, which is no longer an ES host, was the grounded positive verification path for that logs step.
 When the example waits for terminal status without `CANCEL_AFTER_SUBMIT=1`, it now exits nonzero if ES reports a terminal nonzero workload exit.
 
 Set `GENERATE_RESULT_PAYLOAD=1 FETCH_RESULT=1 WAIT_FOR_TERMINAL=1` to generate a compact static-script payload that writes files under `/execution/run/result` and then fetches the retained `GET /v1/executions/{run_id}/result` bundle into the example work directory after submit reaches terminal status. That mode proves the bounded terminal-result contract without requiring Control Plane to scrape stdout or know host staging paths.
 
 Set `CANCEL_AFTER_SUBMIT=1` only when `PAYLOAD_PATH` points to a long-running static-script payload. In that bounded cancel mode, also set `FETCH_LOGS=0`; the same direct API helper then proves publish, submit, status, and `POST /v1/executions/{run_id}:cancel`, then polls bounded ES status until terminal if `WAIT_FOR_TERMINAL=1`.
 
-The focused AGS/ES app integration harness at [es/app/control_plane_integration_path_test.go](../../es/app/control_plane_integration_path_test.go) remains the repo-owned verification layer for the same direct API path, including retained result fetch and disallowed-caller failures. On this Mac, positive logs activation is still grounded through the supported-local guest path above.
+The focused AGS/ES app integration harness at [es/app/control_plane_integration_path_test.go](../../es/app/control_plane_integration_path_test.go) remains the repo-owned verification layer for the same direct API path, including retained result fetch and disallowed-caller failures. Positive logs activation was grounded through the supported-local guest path above.
 
 For the supported-local guest path, `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1 scripts/72_supported_local_setup.sh setup` now generates the matching Control Plane client cert/key and proof-scoped AGS/ES allowlist entries without changing the default operator-only setup.
 

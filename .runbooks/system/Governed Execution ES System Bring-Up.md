@@ -8,10 +8,12 @@ Bring up the current bounded governed system through one operator path and verif
 
 `AGS publish -> ARS -> ES prepare -> ES submit -> Nomad -> Docker -> ES lifecycle`
 
-The preferred operator path is now:
+The owner retired the Mac VM as an ES host on 2026-12-18, and no host is qualified for the supported-local path below now; its steps stay here while its scripts are in the repository ([host qualification](../../.docs/system_overview/supported_linux_host_qualification.md) section 5). The Remote Alpha host has its own runbooks.
+
+The preferred operator path on the Mac VM was:
 
 - repo-owned supported-local proof environment setup inside the guest: `scripts/72_supported_local_setup.sh setup`
-- canonical supported-local proof wrapper on this Mac: `scripts/73_supported_local_proof.sh run`
+- supported-local proof wrapper for the Mac VM: `scripts/73_supported_local_proof.sh run`
 - inside that wrapper, clean supported-host qualification still happens first: `BRINGUP_PROFILE=prepare-only scripts/01_bringup.sh up`, then `BRINGUP_PROFILE=full scripts/01_bringup.sh check`
 - inside that wrapper, the canonical higher-value proof workload is now the bounded runtime-identity Vault-login path through `scripts/60_execute_loop.sh`
 - bounded local fallback bootstrap when the repo must manage Nomad itself: `BRINGUP_PROFILE=full scripts/01_bringup.sh up`
@@ -72,7 +74,7 @@ That helper does **not** override host-admin reality:
 - if it had to add the current user to the `docker` group, log out and back in before treating the host as ready for repo scripts
 - if `nomad.service` still cannot start cleanly or natural `cpu.totalcompute` remains `0`, treat the VM as not yet supported and investigate at the host/service layer before using the main operator path
 - if the root-managed non-`-dev` service is up but the node still reports `cpu.totalcompute=0`, inspect host capability by behavior: no readable `cpufreq` sysfs files, no `/proc/cpuinfo` `cpu MHz`, and SMBIOS processor `Current Speed: Unknown` means the guest is not exposing the CPU-frequency data Nomad needs for natural schedulability
-- on the current Apple Silicon Mac, Lima `qemu` + Ubuntu 24.04 arm64 now qualifies under the real `nomad.service` path without override, while the investigated Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles remain unsupported because natural `cpu.totalcompute` stays `0`
+- on the Apple Silicon Mac that was the supported local reference host until 2026-12-18, Lima `qemu` + Ubuntu 24.04 arm64 qualified under the real `nomad.service` path without override, while the investigated Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles did not, because natural `cpu.totalcompute` stayed `0`
 
 ### Required data assumptions
 
@@ -198,11 +200,11 @@ export ES_RESOLVE="server.execution.internal:8445:127.0.0.1"
 
 ### 4. Bring up the stack
 
-Use one of the paths below: the proof wrapper on the supported local reference host, the supported-host qualification path where Nomad already runs as a pre-managed service, the full execution profile when the repo is to start Nomad itself, or the prepare-only profile.
+Use one of the paths below: the proof wrapper for the Mac VM, the supported-host qualification path where Nomad already runs as a pre-managed service, the full execution profile when the repo is to start Nomad itself, or the prepare-only profile.
 
-#### On the supported local reference host: the proof wrapper
+#### On the Mac VM: the proof wrapper
 
-On the current supported local reference host on this Mac, you do not need the earlier out-of-repo `/tmp` harnesses. The canonical supported-local proof path is now:
+The Mac VM was the supported local reference host until the owner retired it as an ES host on 2026-12-18, and no host is qualified for this wrapper now ([host qualification](../../.docs/system_overview/supported_linux_host_qualification.md) section 5). On that VM, you did not need the earlier out-of-repo `/tmp` harnesses. The supported-local proof path was:
 
 ```bash
 scripts/73_supported_local_proof.sh run
@@ -210,9 +212,9 @@ scripts/73_supported_local_proof.sh run
 
 That repo-owned wrapper creates the canonical proof workspace under `.out/es-proof-<id>/`, packages the bounded runtime-identity Vault-login workload, removes stale proof-owned guest `/tmp/es-proof-*` scratch from earlier wrapper runs, stages a fresh snapshot of the current host worktree into guest proof bootstrap scratch, invokes the guest-side `scripts/72_supported_local_setup.sh setup` from that staged snapshot, runs the supported-host qualification sequence, runs the higher-value useful credential-flow proof, and collects the resulting guest evidence back into that canonical workspace.
 
-On this Mac, the wrapper still uses guest `/tmp/es-proof-<id>` plus `/tmp/es-proof-<id>.bootstrap` internally because Lima mounts the repo tree read-only inside the current `qemu` guest and that mounted view is not the repo-owned proof source of truth. Those guest paths are proof-owned transient implementation detail: the wrapper stages a fresh repo snapshot into the bootstrap scratch before the run, cleans stale proof-owned guest scratch before a new run, and removes the current guest scratch after a successful host evidence copy. The canonical proof workspace is the host-side `.out/es-proof-<id>/`.
+The wrapper uses guest `/tmp/es-proof-<id>` plus `/tmp/es-proof-<id>.bootstrap` internally because Lima mounts the repo tree read-only inside the `qemu` guest and that mounted view is not the repo-owned proof source of truth. Those guest paths are proof-owned transient implementation detail: the wrapper stages a fresh repo snapshot into the bootstrap scratch before the run, cleans stale proof-owned guest scratch before a new run, and removes the current guest scratch after a successful host evidence copy. The canonical proof workspace is the host-side `.out/es-proof-<id>/`.
 
-The repo also carries a native-Linux bootstrap validation at `go test ./es/app -run TestSupportedLocalSetupScriptBootstrapsRealSPIREAndVaultDevTarget -count=1`, but that test is not the canonical supported-local validation path on this Mac. The supported-local closure proof here is the wrapper run above because it stages and exercises a fresh host-worktree snapshot inside the guest and records the canonical evidence under `.out/es-proof-<id>/`.
+The repo also carries a native-Linux bootstrap validation at `go test ./es/app -run TestSupportedLocalSetupScriptBootstrapsRealSPIREAndVaultDevTarget -count=1`, but on the Mac VM that test was not the canonical supported-local validation path. The supported-local closure proof there was the wrapper run above because it stages and exercises a fresh host-worktree snapshot inside the guest and records the canonical evidence under `.out/es-proof-<id>/`.
 
 #### Supported-host qualification path
 
@@ -235,7 +237,7 @@ Pass only if the check reports:
 - `runtime profile image durability: nomad docker plugin gc.image=false`
 - `submit-ready: true`
 
-On the current Apple Silicon Mac, Lima `qemu` + Ubuntu 24.04 arm64 is the known supported local reference profile for this path. The previously investigated Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles remain unsupported on this Mac because natural `cpu.totalcompute` stays `0`.
+Lima `qemu` + Ubuntu 24.04 arm64 on an Apple Silicon Mac was the supported local reference profile for this path until 2026-12-18; no host is qualified for it now. The Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles investigated on that Mac did not qualify, because natural `cpu.totalcompute` stayed `0`.
 
 The current guest-side helper is intentionally narrow:
 
@@ -378,7 +380,7 @@ Current limitation:
 - if the host requires `NOMAD_CLIENT_CPU_TOTAL_COMPUTE` to become schedulable, that remains bounded fallback rather than clean evidence of natural substrate support
 - the current script-managed local Nomad path also remains bounded fallback/troubleshooting even when Nomad is schedulable; the supported-environment story for this slice is still a pre-managed non-`-dev` Nomad service on the Linux host/VM plus natural schedulability
 - a pre-managed `nomad agent -dev` environment is unsupported for that support claim even if it looks healthy and exposes positive compute
-- on the current Apple Silicon Mac, the investigated Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles remain ruled out for the supported-profile claim because the real root-managed non-`-dev` service still reports `cpu.totalcompute=0`
+- on the Apple Silicon Mac, the investigated Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles were ruled out for the supported-profile claim because the real root-managed non-`-dev` service reported `cpu.totalcompute=0`
 
 For ES specifically, `/health` still confirms:
 
@@ -396,7 +398,7 @@ For `prepare-only`, success still means:
 
 ### 6. Run a first execution
 
-After bring-up succeeds, the preferred bounded end-to-end proof on the current supported local reference host on this Mac is:
+After bring-up succeeds, the preferred bounded end-to-end proof on the Mac VM, the supported local reference host until 2026-12-18, was:
 
 ```bash
 scripts/73_supported_local_proof.sh run
@@ -406,13 +408,13 @@ This path still proves the one-host Linux substrate and same-path staging contra
 
 For the underlying credential-flow details, use [.runbooks/execution/Governed Execution ES Submit Runtime Identity Vault Login Workload.md](../execution/Governed%20Execution%20ES%20Submit%20Runtime%20Identity%20Vault%20Login%20Workload.md).
 
-That bounded proof has now also been exercised on a supported local host on the current Apple Silicon Mac through Lima `qemu` + Ubuntu 24.04 arm64 under a pre-managed non-`-dev` Nomad service with natural `cpu.totalcompute`. The previously investigated Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles remain unsupported on this Mac because the real service path still leaves natural `cpu.totalcompute=0`.
+That bounded proof was also exercised on a supported local host on an Apple Silicon Mac through Lima `qemu` + Ubuntu 24.04 arm64 under a pre-managed non-`-dev` Nomad service with natural `cpu.totalcompute`, before the owner retired the Mac VM as an ES host. The Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles investigated on that Mac did not qualify, because the real service path left natural `cpu.totalcompute=0`.
 
 On Linux, keep the supported-environment story narrow and explicit:
 
-- `supported`: pre-managed non-`-dev` Nomad already running on the host/VM, Docker healthy, and at least one ready node exposes positive `cpu.totalcompute` without override; on this Mac, Lima `qemu` + Ubuntu 24.04 arm64 is the known supported local reference profile
+- `supported`: pre-managed non-`-dev` Nomad already running on the host/VM, Docker healthy, and at least one ready node exposes positive `cpu.totalcompute` without override; Lima `qemu` + Ubuntu 24.04 arm64 on the Mac VM was the supported local reference profile until 2026-12-18
 - `bounded-fallback`: the current script-managed local Nomad path, or any run that needs `NOMAD_CLIENT_CPU_TOTAL_COMPUTE`
-- `unsupported`: Docker unhealthy, Nomad `DevMode=true`, no Nomad leader, no ready Docker-capable node, or `cpu.totalcompute=0` without explicit bounded override; on this Mac, the investigated Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles are currently in this bucket
+- `unsupported`: Docker unhealthy, Nomad `DevMode=true`, no Nomad leader, no ready Docker-capable node, or `cpu.totalcompute=0` without explicit bounded override; the Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles investigated on the Mac were in this bucket
 
 The wrapper runs that workload through `scripts/60_execute_loop.sh`, the operator's one-command smoke path, which `scripts/01_bringup.sh up` also suggests after a full-profile bring-up.
 
@@ -442,7 +444,7 @@ Keep host qualification and smoke proof distinct:
 
 - if `scripts/60_execute_loop.sh` fails but `BRINGUP_PROFILE=full scripts/01_bringup.sh check` still reports `supported-environment: supported`, treat that first as workload/runtime troubleshooting rather than as proof that the host lost qualification
 - only relabel the host itself if the supported-host checks regress
-- the current supported local proof path is repo-owned; no out-of-repo `/tmp` harness is required for the qualification or the canonical useful credential-flow proof sequence
+- the supported-local proof path is repo-owned; no out-of-repo `/tmp` harness is required for the qualification or the canonical useful credential-flow proof sequence
 
 If you want the manual publish/prepare/submit breakdown instead, use:
 

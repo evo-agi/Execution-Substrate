@@ -363,7 +363,7 @@ Current bounded planning direction:
 - The supported-host follow-through after that credential-flow proof is now landed in bounded form:
   - keep the current script-managed local Nomad path explicit as bounded fallback/troubleshooting
   - distinguish supported, bounded-fallback, and unsupported substrate states in operator output and runbooks
-  - use Lima `qemu` + Ubuntu 24.04 arm64 as the current supported local reference host on this Mac
+  - use Lima `qemu` + Ubuntu 24.04 arm64 as the current supported local reference host on this Mac (superseded on 2026-12-18, when the owner retired the Mac VM as an ES host; [host qualification](../system_overview/supported_linux_host_qualification.md) section 5)
   - keep the previously investigated VMware/aarch64 and Lima `vz` local profiles explicit as unsupported on this Mac because natural `cpu.totalcompute` stays `0`
   - use the repo-owned `scripts/72_supported_local_setup.sh` helper plus `scripts/73_supported_local_proof.sh run` for the current supported local proof path instead of the earlier out-of-repo `/tmp` harnesses
   - keep canonical supported-local host evidence under `.out/es-proof-<id>/`, private host bootstrap scratch outside the repository and evidence directory, and guest `/tmp` as internal Lima scratch when the repo mount is read-only

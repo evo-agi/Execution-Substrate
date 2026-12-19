@@ -293,10 +293,10 @@ A failing helper prints `<phase>: failed`, a `failure category:`, a `message:` a
   - `true` -> Docker `network_mode = bridge`
 - Runtime mounts remain bounded to governed artifact digests mounted read-only under `/execution/mounts/...`
 - **The direct API example.** `".examples/control_plane_static_script/run.sh"` drives the AGS and ES HTTPS+mTLS APIs directly as `spiffe://execution.internal/service/control-plane` for publish, submit, status, and logs; it does not use the operator helper wrappers above.
-  On this Mac, the supported-local guest path is the grounded positive verification path for the logs step.
+  The supported-local guest path on the Mac VM, which is no longer an ES host, was the grounded positive verification path for the logs step.
   When that direct example waits for terminal status without `CANCEL_AFTER_SUBMIT=1`, it now exits nonzero if ES reports a terminal nonzero workload exit.
   When you supply a long-running static-script payload and set `CANCEL_AFTER_SUBMIT=1 FETCH_LOGS=0`, the same direct API example instead exercises the bounded ES `cancel` surface and then waits for terminal status if requested.
-  The focused app integration harness at [es/app/control_plane_integration_path_test.go](../../es/app/control_plane_integration_path_test.go) remains the repo-owned verification layer for the same direct API path and for disallowed-caller failures. On this Mac, that harness remains bounded to publish, submit, status, cancel, and disallowed-caller coverage rather than positive logs retrieval.
+  The focused app integration harness at [es/app/control_plane_integration_path_test.go](../../es/app/control_plane_integration_path_test.go) remains the repo-owned verification layer for the same direct API path and for disallowed-caller failures. That harness remains bounded to publish, submit, status, cancel, and disallowed-caller coverage rather than positive logs retrieval.
   On the supported-local guest path, `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1 scripts/72_supported_local_setup.sh setup` now generates the matching Control Plane client cert/key and includes `service/control-plane` in the proof-scoped AGS/ES allowlists without changing the default operator-only helper path.
 
 ## Test Evidence
