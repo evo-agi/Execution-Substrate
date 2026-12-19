@@ -121,6 +121,13 @@ It reads the SPIRE value from `scripts/internal/spire_release.sha256`, the pin
 file that `scripts/72_supported_local_setup.sh` and
 `scripts/73_supported_local_proof.sh` check SPIRE against, so CI and those
 scripts accept the same SPIRE file.
+The step reads that file as text and sources no script, because it also
+writes `GITHUB_PATH` and `GITHUB_ENV`: it runs nothing that the self-check
+does not hold.
+Like the scripts' reader, it refuses the file when any line is not a SHA-256,
+two spaces and a file name, and wants exactly one line for the SPIRE file; an
+`es/app` test runs the step's lines next to the scripts' reader on the same
+pin files and wants the same answer.
 So the `es/app` integration tests that start a Nomad agent with the Docker
 driver, and the supported-local setup test that runs Vault and SPIRE, run on
 that runner. The job sets `AWS_EC2_METADATA_DISABLED=true`: the runner's EC2
@@ -236,9 +243,9 @@ Vault and SPIRE that a test starts there are throwaway test instances, not a
 deployment. It does not show that a test named in the list passes: on that
 runner those tests fail or skip themselves.
 
-A second workflow, `.github/workflows/go-macos.yml`, runs on every pull
-request and on every commit that a merge queue of `trunk_dev` tests, on a
-GitHub-hosted `macos-26` runner, because many tests of the
+A second workflow, `.github/workflows/go-macos.yml`, runs on every commit
+that a merge queue of `trunk_dev` tests and on every pull request that is not
+a draft, on a GitHub-hosted `macos-26` runner, because many tests of the
 `execution-substrate/scripts` package also run on the operator's Mac, and a
 change that breaks them only on macOS passes the Linux run. It has no push
 run: the queue moves `trunk_dev` only to the very commit on which the
@@ -263,6 +270,15 @@ also reaches the gate's limit of 60 minutes inside the job. The job
 `test on macOS`, the check that the branch rules require, checks the records
 of those shards in the same way; it runs on `ubuntu-24.04`, because it runs no
 test and no `go` command.
+On a draft pull request the jobs that run the gate are skipped, and the job
+`test on macOS` passes without records: `go_test_gate.py combine` passes a
+run whose jobs before it were all skipped only when GitHub Actions says that
+the run is for a draft pull request, that is, the event is `pull_request` and
+its payload marks the pull request as a draft. Marking the pull request ready
+for review starts a run that runs the gate, and so does every push after
+that; the merge queue runs the gate on the commit that it makes in any case.
+So drafts take no macOS runner, of which GitHub gives an account only a few
+at a time. The Linux workflow runs on drafts as on every other pull request.
 The self-check holds that workflow file by its SHA-256 as well. A green macOS run
 is validation evidence that the tests of those packages that its list does not
 name pass on that runner image. It is not a run of the other packages on
