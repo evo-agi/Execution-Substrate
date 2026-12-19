@@ -181,6 +181,12 @@ skips-itself execution-substrate/es/admission TestOperationalHandoffChildProcess
 skips-itself execution-substrate/es/admission/internal/reliablesubmit TestPrivateReplayObjectAllocatorHelperProcess
 skips-itself execution-substrate/es/admission/internal/reliablesubmit TestSQLiteClaimStoreLockHelperProcess
 
+# es/controlstate: the child process of the crash tests. They start the test
+# binary a second time with CONTROLSTATE_TEST_CHILD set, and only that
+# process runs the body, which the tests kill with SIGKILL. Run as a test, it
+# has nothing to do. It skips itself on every host.
+skips-itself execution-substrate/es/controlstate TestControlStateChildProcess
+
 # Scripts package: the Remote Alpha host firewall's real-kernel and real-sshd
 # tests (scripts/remote_alpha_host_firewall.sh). The first three build
 # network namespaces, load the rendered nftables ruleset and check real

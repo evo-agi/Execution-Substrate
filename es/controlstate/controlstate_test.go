@@ -897,7 +897,19 @@ const (
 	childDirEnv  = "CONTROLSTATE_TEST_CHILD_DIR"
 )
 
-// runChild is a child process of the crash tests, run by TestMain. "raise"
+// TestControlStateChildProcess is the child process of the crash tests:
+// startChild runs the test binary again with only this test and with
+// childModeEnv set, and only that process runs the body, runChild. Run as a
+// test, it has nothing to do and skips itself on every host.
+func TestControlStateChildProcess(t *testing.T) {
+	mode := os.Getenv(childModeEnv)
+	if mode == "" {
+		t.Skip("child process of the crash tests, run only as the process that startChild starts")
+	}
+	os.Exit(runChild(mode, os.Getenv(childDirEnv)))
+}
+
+// runChild is a child process of the crash tests. "raise"
 // opens dir, writes "start", and raises the trust floor by one again and
 // again, writing "ok <value>" after each raise that RaiseFloor reported
 // stored. "init" writes "start" and makes the installation database in dir
@@ -950,7 +962,7 @@ func startChild(t *testing.T, mode, dir string) *child {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(self)
+	cmd := exec.Command(self, "-test.run=^TestControlStateChildProcess$")
 	cmd.Env = append(os.Environ(), childModeEnv+"="+mode, childDirEnv+"="+dir)
 	out, err := cmd.StdoutPipe()
 	if err != nil {
