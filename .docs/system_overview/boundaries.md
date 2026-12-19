@@ -948,7 +948,7 @@ Provide a separate authorize-only decision surface for workload credential acces
 - The current request/response shape is the live CGS v1 compatibility surface.
 - `audit.policy_version` is CGS audit/evaluation metadata, not transport/schema/API versioning.
 - `id.conf` remains current-CGS-v1 compatibility/config residue even while it is active today.
-- `id.conf` remains active as the current explicit subject-policy grammar even though its long-term role is reopened.
+- `id.conf` remains active as the current explicit subject-policy grammar until it is removed with CGS, which is retired.
 - The repo ships a minimal checked-in baseline at `cgs/policy/id.conf`.
   - It exists to make the current `id.conf` dependency explicit and testable.
   - It does not expand `id.conf` into a declared complete production policy grammar or final policy architecture.
@@ -972,9 +972,7 @@ Provide a separate authorize-only decision surface for workload credential acces
 
 **Reopened seams**
 
-- The long-term authorize DTO and policy-input model
-- The role of `id.conf` as a continuing architecture-defining contract
-- Whether CGS remains a narrow compatibility boundary or becomes part of a redesigned policy/runtime identity split
+- None. CGS is retired ([Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)): it is removed, not kept as a narrow compatibility boundary or made part of a redesigned policy/runtime identity split, and its authorize DTO and `id.conf` go with it.
 
 ## 11. Cross-cutting packages that are not service boundaries
 
@@ -1013,7 +1011,6 @@ These layers can create coupling pressure without owning domain responsibilities
 - AGS publication responsibility shape and its relationship to shared signed fact assembly
 - ES admission surface and runtime package boundary, including prepare/submit partitioning and package-resolution assumptions
 - EGS policy-publication shape, especially the current trust model form
-- CGS authorize and policy-input shape, especially the role of `id.conf`
 - ES runtime identity handoff surface, including reserved runtime workspace conventions
 - The role of `internal/contracts/evidence` in cross-boundary coupling
 
