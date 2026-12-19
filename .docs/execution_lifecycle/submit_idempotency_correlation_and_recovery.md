@@ -1335,7 +1335,10 @@ The following seams remain open:
 - deterministic versus random assigned `run_id`;
 - bootstrap exception;
 - caller namespace refinement beyond authenticated identity;
-- how the claim and tombstone caps are set, and the default retention window;
+- how the claim and tombstone caps are set, and the default retention window,
+  whose floor is not open: the window must be longer than 24 hours, the
+  `job_gc_threshold` of the supported Nomad configuration (section 18,
+  Retention);
 - the fields of the 202 answer's receipt;
 - the name of the keyed request's invocation format (section 18);
 - whether the keyed 202 answer carries the run's authority handoff;
