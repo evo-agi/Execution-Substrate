@@ -1147,9 +1147,10 @@ required by a reliable client, supported recovery modes, the installation
 identifier that keyed requests name (selected in section 18), and
 non-authority labels. It is not a generic `capabilities` map, feature registry, plugin
 registry, or cross-service probing framework. The later declaration should use
-`contract`, `enabled`, `disabled_reason` when disabled, request and response
-schema identifiers, required discriminator, supported recovery modes, the
-installation identifier, and non-authority labels. It must not freeze a redundant enabled/status/reason
+a `schema` object that names the reliable-submit contract (section 18),
+`enabled`, `disabled_reason` when disabled, request and response schema
+identifiers in that object's form, required discriminator, supported recovery
+modes, the installation identifier, and non-authority labels. It must not freeze a redundant enabled/status/reason
 triple, and transient store health is not producer-contract truth.
 
 A future reliable client must use two independent fail-closed gates:
@@ -1171,7 +1172,10 @@ The reliable request schema identifier is
 structural discriminator is `reliable_submit`. The nested reliable object
 requires `contract = "execution-substrate.reliable-submit/v1"` and
 `submit_key`; section 18 adds `installation`, the installation identifier the
-producer declaration publishes (not implemented yet). The private admission-local request shape contains
+producer declaration publishes (not implemented yet). Section 18 also moves the
+request schema identifier and the nested contract into `schema` objects, in the
+change that wires the keyed path into the public route (not implemented yet).
+The private admission-local request shape contains
 `schema_version`, `reliable_submit`, `invocation`, optional `mode`, optional
 `timeout_seconds`, and optional `resources`; it reuses lower-level
 `ArtifactInvocation`, `ExecutionMode`, and `ExecutionResources` values without
@@ -1421,6 +1425,16 @@ key.
   the identifier the producer declaration publishes. A key that names another
   installation answers `submit_key_expired`, so a key sent before a store loss
   or restore cannot run again after it.
+- The keyed request and the producer declaration's `reliable_submit`
+  sub-contract name their format and contract in `schema` objects
+  ([naming rules](../system_overview/naming.md) section 5). The request carries
+  `"schema": {"name": "execution-substrate.reliable-submit-request", "version": "v1"}`
+  at its top level and
+  `"schema": {"name": "execution-substrate.reliable-submit", "version": "v1"}`
+  inside `reliable_submit`; the declaration's sub-contract names the same
+  contract the same way. Section 13's private request shape names the two in
+  other fields. The change that wires the keyed path into the public route moves
+  them into these objects, so the public route never accepts those fields.
 - Configuration keys: `reliable_submit.state_dir`, the separate ES-owned state
   path of the persistence ADR section 12, and `reliable_submit.retention_days`.
 - Every new run records its submitter, and status, logs, result and cancel

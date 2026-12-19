@@ -458,9 +458,11 @@ The reliable contract identifier is
 `execution-substrate.reliable-submit/v1`. The reliable request schema
 identifier is `execution-substrate.reliable-submit-request/v1`. The mandatory
 request-body discriminator is the top-level `reliable_submit` object. The
-later producer declaration should follow the current narrow style with fields
-for `contract`, `enabled`, `disabled_reason` when disabled, request and
-response schema identifiers, required discriminator, supported recovery modes,
+later producer declaration should follow the current narrow style: a `schema`
+object that names the reliable-submit contract
+([naming rules](../system_overview/naming.md) section 5), `enabled`,
+`disabled_reason` when disabled, request and response schema identifiers in
+that object's form, required discriminator, supported recovery modes,
 the installation identifier, and non-authority labels. It must not freeze a redundant
 enabled/status/reason triple, and transient store health must not become
 producer-contract truth.
@@ -478,9 +480,10 @@ the request body discriminator remains an independent fail-closed gate.
 
 Section 18 of
 [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md)
-selects the public response schema string, the public error vocabulary, the
-recovery mode (resend, no query route) and the enablement behavior
-(commissioning is the switch); none of them is implemented yet.
+selects the public response schema identifier and the `schema` object that
+carries it, the `schema` objects of the keyed request, the public error
+vocabulary, the recovery mode (resend, no query route) and the enablement
+behavior (commissioning is the switch); none of them is implemented yet.
 The current producer declaration has no implemented reliable-submit
 sub-contract.
 
@@ -1483,8 +1486,10 @@ admission (section 5) and caller/profile/platform precedence are those of the
 shared admission path; the foundation adds no rule of its own. Structural
 `reliable_submit` bodies remain strictly rejected. The selected private schema
 is `execution-substrate.reliable-submit-request/v1` with nested
-`reliable_submit.contract = execution-substrate.reliable-submit/v1`; reliable
-runtime and producer remain unavailable.
+`reliable_submit.contract = execution-substrate.reliable-submit/v1` (the public
+keyed request names both in `schema` objects instead,
+[the submit and recovery contract](submit_idempotency_correlation_and_recovery.md)
+section 18); reliable runtime and producer remain unavailable.
 
 ### Response contract
 
@@ -1627,9 +1632,12 @@ The target public opt-in/versioning selection uses the existing
 future reliable variant. The reliable variant uses the submit-specific request
 schema `execution-substrate.reliable-submit-request/v1`, distinct from
 `PrepareRequest`. It carries the mandatory top-level structural discriminator
-`reliable_submit`, whose nested `contract` field must equal
+`reliable_submit`, which names the reliable contract
 `execution-substrate.reliable-submit/v1` and whose nested `submit_key` field
-carries the caller-provided reliable submit key. Current strict
+carries the caller-provided reliable submit key. The request and its
+`reliable_submit` object each name their format or contract in a `schema`
+object (section 18 of
+[the submit and recovery contract](submit_idempotency_correlation_and_recovery.md)). Current strict
 `PrepareRequest` decoding rejects that discriminator before current `Submit`
 behavior can run. A changed value in the current `schema_version` field alone is
 not the selected discriminator.

@@ -56,6 +56,10 @@ var reliableSubmitWiringSelectionRequired = []string{
 	"There is no enable configuration key: commissioning is the switch, and an uncommissioned ES answers `reliable_submit_unavailable`.",
 	"The keyed request names its installation in `reliable_submit.installation`, the identifier the producer declaration publishes.",
 	"A key that names another installation answers `submit_key_expired`, so a key sent before a store loss or restore cannot run again after it.",
+	"The keyed request and the producer declaration's `reliable_submit` sub-contract name their format and contract in `schema` objects ([naming rules](../system_overview/naming.md) section 5).",
+	"The request carries `\"schema\": {\"name\": \"execution-substrate.reliable-submit-request\", \"version\": \"v1\"}` at its top level and `\"schema\": {\"name\": \"execution-substrate.reliable-submit\", \"version\": \"v1\"}` inside `reliable_submit`; the declaration's sub-contract names the same contract the same way.",
+	"Section 13's private request shape names the two in other fields.",
+	"The change that wires the keyed path into the public route moves them into these objects, so the public route never accepts those fields.",
 	"Configuration keys: `reliable_submit.state_dir`, the separate ES-owned state path of the persistence ADR section 12, and `reliable_submit.retention_days`.",
 	"Every new run records its submitter, and status, logs, result and cancel answer only that caller.",
 	"The run-submitter change owns that contract.",
@@ -108,6 +112,12 @@ var reliableSubmitWiringSelectionForbidden = []string{
 	// and the run is the `run` object, not the candidates below.
 	"`schema_version`",
 	"field that carries the response schema identifier",
+	// The keyed request and the declaration name the reliable-submit
+	// contract in a `schema` object, not in a `contract` field.
+	"`contract`",
+	"`reliable_submit.contract`",
+	"in the cleanup",
+	"naming cleanup",
 	"`run_authority`",
 	"`submission_receipt`",
 	"`receipt_ref`",
@@ -234,6 +244,19 @@ var reliableSubmitWiringAlignment = []struct {
 			"Selected for the reliable keyed path, not implemented yet ([submit and recovery](submit_idempotency_correlation_and_recovery.md) section 18): one ES-owned, observe-only reconciler that records the registration receipts of ES's own keyed claims, and a new dispatch of a keyed claim only where ES proves that no request byte reached Nomad.",
 			"Neither is retry or reschedule orchestration: ES never sends a registration again after an uncertain answer, and status, logs and results stay derived from Nomad.",
 			"The list above describes current behavior until those changes land.",
+			"`reliable_submit`, nested `contract`, and nested `submit_key` (the public keyed request names the schema and the contract in `schema` objects instead, [submit and recovery](submit_idempotency_correlation_and_recovery.md) section 18).",
+		},
+	},
+	{
+		path: ".docs/system_overview/boundaries.md",
+		required: []string{
+			"`reliable_submit`, nested `contract` (the public keyed request names the schema and the contract in `schema` objects instead, [submit and recovery](../execution_lifecycle/submit_idempotency_correlation_and_recovery.md) section 18), nested `submit_key`,",
+		},
+	},
+	{
+		path: standingAdmissionRulesPath,
+		required: []string{
+			"The public keyed request names the schema and the contract in `schema` objects instead (`.docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md` section 18).",
 		},
 	},
 	{
@@ -241,7 +264,11 @@ var reliableSubmitWiringAlignment = []struct {
 		required: []string{
 			"supported recovery modes, the installation identifier that keyed requests name (selected in section 18 of [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md)), and non-authority labels.",
 			"required discriminator, supported recovery modes, the installation identifier, and non-authority labels.",
-			"selects the public response schema string, the public error vocabulary, the recovery mode (resend, no query route) and the enablement behavior (commissioning is the switch); none of them is implemented yet.",
+			"selects the public response schema identifier and the `schema` object that carries it, the `schema` objects of the keyed request, the public error vocabulary, the recovery mode (resend, no query route) and the enablement behavior (commissioning is the switch); none of them is implemented yet.",
+			"The later producer declaration should follow the current narrow style: a `schema` object that names the reliable-submit contract ([naming rules](../system_overview/naming.md) section 5), `enabled`, `disabled_reason` when disabled, request and response schema identifiers in that object's form, required discriminator,",
+			"`reliable_submit.contract = execution-substrate.reliable-submit/v1` (the public keyed request names both in `schema` objects instead, [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md) section 18); reliable runtime and producer remain unavailable.",
+			"`reliable_submit`, which names the reliable contract `execution-substrate.reliable-submit/v1` and whose nested `submit_key` field carries the caller-provided reliable submit key.",
+			"The request and its `reliable_submit` object each name their format or contract in a `schema` object (section 18 of [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md)).",
 			"Section 18 of that target contract selects some public response field names (the response schema identifier and the `schema` object that carries it, `submission_outcome`, the 202 answer's `success`, `receipt` and `run` object, and the refusal body; the receipt's fields stay open), recovery by resend with no recovery route,",
 			"TTL and tombstone handling (how the caps are set and the default retention window stay open),",
 		},
@@ -251,6 +278,9 @@ var reliableSubmitWiringAlignment = []struct {
 			"selects the public response field names",
 			"TTL and tombstone handling, the HTTP",
 			"field that carries the schema identifier",
+			"public response schema string",
+			"with fields for `contract`",
+			"whose nested `contract` field must equal",
 		},
 	},
 	{
@@ -260,6 +290,8 @@ var reliableSubmitWiringAlignment = []struct {
 			"required discriminator, supported recovery modes, the installation identifier, and non-authority labels.",
 			"Section 18 selects recovery by resending the same body and key; there is no query route.",
 			"section 18 adds `installation`, the installation identifier the producer declaration publishes (not implemented yet).",
+			"Section 18 also moves the request schema identifier and the nested contract into `schema` objects, in the change that wires the keyed path into the public route (not implemented yet).",
+			"The later declaration should use a `schema` object that names the reliable-submit contract (section 18), `enabled`, `disabled_reason` when disabled, request and response schema identifiers in that object's form, required discriminator,",
 			"- how the claim and tombstone caps are set, and the default retention window;",
 			"- the fields of the 202 answer's receipt;",
 			"- whether the keyed 202 answer carries the run's authority handoff;",
@@ -284,11 +316,13 @@ var reliableSubmitWiringAlignment = []struct {
 			"- retention and expiry decision (made: section 18);",
 			"field that carries the response schema identifier",
 			"how ES names its schema fields",
+			"The later declaration should use `contract`,",
 		},
 	},
 	{
 		path: ".docs/execution_lifecycle/es_execution_admission_model.md",
 		required: []string{
+			"and nested `reliable_submit.contract = execution-substrate.reliable-submit/v1` are selected for the private request shape; the public keyed request names both in `schema` objects instead.",
 			"Section 18 of [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md) selects the public outcome and error vocabulary, the recovery mode (resend, no query route) and most of the 202 answer's fields; the receipt's fields stay open there (section 17); none of them is implemented yet.",
 		},
 		forbidden: []string{
@@ -516,8 +550,16 @@ func TestReliableSubmitWiringSelectionRejectsUnsafeMutants(t *testing.T) {
 		{"TombstoneCapRunsUnclaimed", "new keys are refused with `reliable_submit_capacity_exhausted`", "new keys run without a stored claim"},
 		{"SchemaFlattened", "`\"schema\": {\"name\": \"execution-substrate.reliable-submit-response\", \"version\": \"v1\"}`", "`\"schema_version\": \"execution-substrate.reliable-submit-response/v1\"`"},
 		{"SchemaFullNameString", "`\"schema\": {\"name\": \"execution-substrate.reliable-submit-response\", \"version\": \"v1\"}`", "`\"schema\": \"execution-substrate.reliable-submit-response/v1\"`"},
-		{"SchemaVersionNumber", "\"version\": \"v1\"}`", "\"version\": 1}`"},
-		{"SchemaVersionBare", "\"version\": \"v1\"}`", "\"version\": \"1\"}`"},
+		{"SchemaVersionNumber", "reliable-submit-response\", \"version\": \"v1\"}`", "reliable-submit-response\", \"version\": 1}`"},
+		{"SchemaVersionBare", "reliable-submit-response\", \"version\": \"v1\"}`", "reliable-submit-response\", \"version\": \"1\"}`"},
+		{"RequestSchemaFlattened", "`\"schema\": {\"name\": \"execution-substrate.reliable-submit-request\", \"version\": \"v1\"}`", "`\"schema_version\": \"execution-substrate.reliable-submit-request/v1\"`"},
+		{"RequestVersionNumber", "reliable-submit-request\", \"version\": \"v1\"}`", "reliable-submit-request\", \"version\": 1}`"},
+		{"ContractKept", "`\"schema\": {\"name\": \"execution-substrate.reliable-submit\", \"version\": \"v1\"}` inside `reliable_submit`", "`\"contract\": \"execution-substrate.reliable-submit/v1\"` inside `reliable_submit`"},
+		{"ContractVersionBare", "reliable-submit\", \"version\": \"v1\"}` inside", "reliable-submit\", \"version\": \"1\"}` inside"},
+		{"DeclarationKeepsContract", "the declaration's sub-contract names the same contract the same way", "the declaration's sub-contract keeps its contract string"},
+		{"MoveInCleanup", "The change that wires the keyed path into the public route moves them into these objects", "The naming cleanup moves them into these objects later"},
+		{"OldFieldsPublic", "so the public route never accepts those fields", "and the public route accepts both forms meanwhile"},
+		{"RequestNotCovered", "The keyed request and the producer declaration's `reliable_submit` sub-contract name", "The producer declaration's `reliable_submit` sub-contract names"},
 		{"SchemaReopened", "The fields of the receipt are still open (section 17).", "The field that carries the response schema identifier is open too. The fields of the receipt are still open (section 17)."},
 		{"ConfigKeysDropped", "and `reliable_submit.retention_days`.", "and no retention key."},
 		{"ReobserveOnlyAfterACL", "After a lost, failed or inconclusive registration answer", "After a Nomad 401 or 403 answer"},
