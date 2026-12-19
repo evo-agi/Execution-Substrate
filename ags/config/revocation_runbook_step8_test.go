@@ -877,8 +877,9 @@ func TestRevocationRunbookStep8WritesDurably(t *testing.T) {
 // a copy of the new ags.json, which holds AGS's private key, made with
 // tempfile's default folder and left there, fails it. A control program run
 // the same way must leave its file there, so the test fails if the rig stops
-// passing TMPDIR on. TestRevocationRunbookStep8WritesNoOtherFile covers every
-// other place.
+// passing TMPDIR on. TestRevocationRunbookStep8CanWriteOnlyItsFolder and
+// TestRevocationRunbookStep8WritesNoOtherFile check the other places, within
+// what step8Sandbox's comment says these tests cover.
 func TestRevocationRunbookStep8LeavesNothingInTheTemporaryFolder(t *testing.T) {
 	rig := newStep8Rig(t)
 	path := rig.write(t, rig.config(t, "operator/local", "service/ci"))

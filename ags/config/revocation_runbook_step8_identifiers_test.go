@@ -19,9 +19,11 @@ import (
 // changed with it. A change of this list is a change of what step 8 may do:
 // check it as one. The list says nothing of what the program does with the
 // identifiers it has (a write it tries and ignores with open or os.chmod, a
-// module attribute it rebinds); the other tests check that, and
+// module attribute it rebinds); for a mistake or a plain edit the other
+// tests check that, and
 // TestRevocationRunbookStep8HarnessesSeeAProgramThatTampersWithThem runs
-// such programs.
+// such programs. A program written to act differently outside the tests is
+// outside what they cover (step8Sandbox says why).
 var step8Identifiers = []string{
 	"BaseException", "O_RDONLY", "_", "add", "all", "any", "argv", "auth",
 	"caller", "casefold", "chmod", "chown", "close", "dfd", "dict", "dir",
