@@ -151,6 +151,66 @@ func (c conformance) run(t *testing.T) {
 		}
 	})
 
+	t.Run("a confirm writes the floor again with only its revision raised and keeps it across a reopen", func(t *testing.T) {
+		store, reopen := c.open(t)
+		if _, err := store.RaiseFloor(ctx, FloorTrustSequence, 1, 5, digest(1)); err != nil {
+			t.Fatal(err)
+		}
+		confirmed, err := store.ConfirmFloor(ctx, FloorTrustSequence, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := Floor{Value: 5, Digest: digest(1), DigestKnown: true, Revision: 3, Epoch: 1}
+		if confirmed != want || floorOf(t, store) != want {
+			t.Fatalf("the confirm returned %+v and left %+v, want %+v", confirmed, floorOf(t, store), want)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got := floorOf(t, reopen(t)); got != want {
+			t.Fatalf("after a reopen the floor is %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("a confirm of a floor that names no digest leaves it naming none", func(t *testing.T) {
+		store, _ := c.open(t)
+		confirmed, err := store.ConfirmFloor(ctx, FloorTrustSequence, 1)
+		if want := (Floor{Value: 0, Revision: 2, Epoch: 1}); err != nil || confirmed != want || floorOf(t, store) != want {
+			t.Fatalf("the confirm returned %+v, %v and left %+v, want %+v", confirmed, err, floorOf(t, store), want)
+		}
+		if _, err := store.RaiseFloor(ctx, FloorTrustSequence, 2, 1, digest(4)); err != nil {
+			t.Fatalf("a raise after the confirm: %v", err)
+		}
+	})
+
+	t.Run("a confirm at a stale revision is refused and changes nothing", func(t *testing.T) {
+		store, _ := c.open(t)
+		if _, err := store.RaiseFloor(ctx, FloorTrustSequence, 1, 5, digest(1)); err != nil {
+			t.Fatal(err)
+		}
+		want := Floor{Value: 5, Digest: digest(1), DigestKnown: true, Revision: 2, Epoch: 1}
+		for _, revision := range []int64{1, 3} {
+			if _, err := store.ConfirmFloor(ctx, FloorTrustSequence, revision); !errors.Is(err, ErrStale) {
+				t.Fatalf("a confirm at revision %d of a floor at revision 2: %v", revision, err)
+			}
+		}
+		if got := floorOf(t, store); got != want {
+			t.Fatalf("refused confirms left %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("a confirm whose context has ended writes nothing", func(t *testing.T) {
+		store, _ := c.open(t)
+		ended, cancel := context.WithCancel(ctx)
+		cancel()
+		if _, err := store.ConfirmFloor(ended, FloorTrustSequence, 1); err == nil {
+			t.Fatal("a confirm on an ended context was stored")
+		}
+		if got := floorOf(t, store); got.Revision != 1 {
+			t.Fatalf("a refused confirm left revision %d", got.Revision)
+		}
+	})
+
 	t.Run("a closed store answers nothing", func(t *testing.T) {
 		store, _ := c.open(t)
 		if err := store.Close(); err != nil {
@@ -167,6 +227,9 @@ func (c conformance) run(t *testing.T) {
 		}
 		if _, err := store.Installation(ctx); !errors.Is(err, ErrClosed) {
 			t.Fatalf("installation after close: %v", err)
+		}
+		if _, err := store.ConfirmFloor(ctx, FloorTrustSequence, 1); !errors.Is(err, ErrClosed) {
+			t.Fatalf("confirm after close: %v", err)
 		}
 	})
 }
@@ -694,6 +757,26 @@ func TestTheDatabaseRefusesWritesThatBreakItsRules(t *testing.T) {
 	if err := rawExec(t, dir, `UPDATE es_floor SET value = 6, digest = zeroblob(32), revision = revision + 1`); err != nil {
 		t.Fatalf("control: a raise that keeps the rules: %v", err)
 	}
+	// At the same value a floor that names a digest keeps it, as a confirm
+	// writes it, or loses it, as a restore does; it never takes another.
+	if err := rawExec(t, dir, `UPDATE es_floor SET digest = randomblob(32), revision = revision + 1`); err == nil {
+		t.Fatal("the database accepted another digest at the same value over a stored one")
+	}
+	for name, statement := range map[string]string{
+		"the same value and digest, as a confirm writes them": `UPDATE es_floor SET revision = revision + 1`,
+		"the same value with no digest, as a restore leaves":  `UPDATE es_floor SET digest = NULL, revision = revision + 1`,
+	} {
+		if err := rawExec(t, dir, statement); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	if err := rawExec(t, dir, `UPDATE es_floor SET digest = zeroblob(32), revision = revision + 1`); err == nil {
+		t.Fatal("the database accepted a digest at the same value over a floor that names none")
+	}
+	reopened = openAt(t, dir)
+	if got := floorOf(t, reopened); got.Value != 6 || got.Revision != 6 || got.DigestKnown {
+		t.Fatalf("the writes at the same value left the floor %+v", got)
+	}
 }
 
 func TestOpenRefusesADatabaseOfAnotherKindFormatOrSchema(t *testing.T) {
@@ -940,7 +1023,8 @@ func TestControlStateChildProcess(t *testing.T) {
 // runChild is a child process of the crash tests. "raise"
 // opens dir, writes "start", and raises the trust floor by one again and
 // again, writing "ok <value>" after each raise that RaiseFloor reported
-// stored. "init" writes "start" and makes the installation database in dir
+// stored. "confirm" does the same with ConfirmFloor, writing "ok
+// <revision>". "init" writes "start" and makes the installation database in dir
 // with the trust floor at 7. "read" opens the database file with SQLite
 // itself, as another program would, reads the floor in a transaction it
 // keeps open, writes "start", and holds that read until it is killed.
@@ -986,6 +1070,26 @@ func runChild(mode, dir string) int {
 				return 4
 			}
 			fmt.Printf("ok %d\n", floor.Value)
+		}
+	case "confirm":
+		store, err := Open(ctx, dir)
+		if err != nil {
+			fmt.Printf("open: %v\n", err)
+			return 3
+		}
+		floor, err := store.Floor(ctx, FloorTrustSequence)
+		if err != nil {
+			fmt.Printf("floor: %v\n", err)
+			return 3
+		}
+		fmt.Println("start")
+		for {
+			floor, err = store.ConfirmFloor(ctx, FloorTrustSequence, floor.Revision)
+			if err != nil {
+				fmt.Printf("confirm: %v\n", err)
+				return 4
+			}
+			fmt.Printf("ok %d\n", floor.Revision)
 		}
 	case "init":
 		fmt.Println("start")
@@ -1092,6 +1196,46 @@ func TestAfterACrashTheDatabaseFileAloneHoldsTheLastStoredFloor(t *testing.T) {
 		for name, got := range map[string]Floor{"the file alone": alone, "the whole folder": whole} {
 			if got.Value < last || got.Value > last+1 {
 				t.Fatalf("round %d: %s holds floor %d after the child reported %d stored", round, name, got.Value, last)
+			}
+		}
+	}
+}
+
+// RT3-1 and RT3-2. ES confirms its floor at every start, so a confirm can be
+// cut short by a crash at any moment. The database file alone, and then the
+// whole folder, opens with every check at the value and digest that were
+// confirmed, at the revision last reported stored or the one being written.
+func TestAConfirmKilledAtAnyMomentLeavesTheFloorItConfirmed(t *testing.T) {
+	ctx := context.Background()
+	rng := rand.New(rand.NewSource(3301))
+	for round := 0; round < 12; round++ {
+		dir := newFolder(t)
+		initAt(t, dir, 3)
+		store := openAt(t, dir)
+		if _, err := store.RaiseFloor(ctx, FloorTrustSequence, 1, 4, digestOf(4)); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		running := startChild(t, "confirm", dir)
+		time.Sleep(time.Duration(rng.Intn(40_000)) * time.Microsecond)
+		last, lines := running.kill(t)
+		if last < 0 {
+			last = 2
+		}
+		alone, _ := fileAlone(t, dir)
+		reopened, err := Open(ctx, dir)
+		if err != nil {
+			t.Fatalf("round %d: open the whole folder after the crash: %v (child: %v)", round, err, lines)
+		}
+		whole := floorOf(t, reopened)
+		if err := reopened.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for name, got := range map[string]Floor{"the file alone": alone, "the whole folder": whole} {
+			if got.Value != 4 || got.Digest != digestOf(4) || !got.DigestKnown || got.Revision < last || got.Revision > last+1 {
+				t.Fatalf("round %d: %s holds %+v after the child reported revision %d stored", round, name, got, last)
 			}
 		}
 	}

@@ -16,13 +16,12 @@ import (
 // state.dir must belong to root or to ES's user, so the folder is not in
 // the operator's proof folder: it is <SUPPORTED_LOCAL_ES_STATE_PARENT>/
 // <proof-id>/es-state, /run/execution-substrate/supported-local by default,
-// with ES's runtime folder <proof-id>/es-runtime beside it, and the proof
-// wrapper names the same parent to setup and to both of its cleanups. The function runs here with stand-ins for go, sudo and the es
+// and the proof wrapper names the same parent to setup and to both of its
+// cleanups. The function runs here with stand-ins for go, sudo and the es
 // tool it builds, and a mkdir that records its arguments before it runs the
 // real one. Root makes the parents 0755 whatever the caller's umask, and the
-// two folders new, 0700: a folder or a link already at either name, or a
-// parent that is not a clean absolute path, stops setup before anything is
-// made.
+// folder itself new: a folder or a link already at its name, or a parent
+// that is not a clean absolute path, stops setup before anything is made.
 func TestSupportedLocalSetupCreatesTheInstallationDatabase(t *testing.T) {
 	repo := executionPlatformRepoRoot(t)
 	script := filepath.Join(repo, "scripts", "72_supported_local_setup.sh")
@@ -36,8 +35,7 @@ func TestSupportedLocalSetupCreatesTheInstallationDatabase(t *testing.T) {
 		`ES_STATE_PARENT="${SUPPORTED_LOCAL_ES_STATE_PARENT:-` + parentDefault + `}"` + "\n",
 		"    \"${SUPPORTED_LOCAL_NOMAD_SERVER_SPKI_SHA256}\" \\\n    \"${ES_STATE_PARENT}/${PROOF_ID}/es-state\"\nimport hashlib\n",
 		"es_state_dir = sys.argv[34]\n",
-		"es_runtime_dir = os.path.join(os.path.dirname(es_state_dir), \"es-runtime\")\n",
-		`    "state": {"dir": es_state_dir, "runtime_dir": es_runtime_dir},` + "\n",
+		`    "state": {"dir": es_state_dir},` + "\n",
 	} {
 		if strings.Count(setup, pin) != 1 {
 			t.Fatalf("setup does not hold %q once", pin)
@@ -100,8 +98,6 @@ func TestSupportedLocalSetupCreatesTheInstallationDatabase(t *testing.T) {
 		{name: "the tool refuses", toolExit: "1", wantExit: 1, refusal: "supported-local ES installation database could not be created"},
 		{name: "a link is already at the folder's name", toolExit: "0", left: "link", wantExit: 1, refusal: "is left from an earlier proof with id proof-1: remove it as root, or choose another SUPPORTED_LOCAL_PROOF_ID"},
 		{name: "a folder is left from an earlier proof", toolExit: "0", left: "folder", wantExit: 1, refusal: "is left from an earlier proof with id proof-1: remove it as root, or choose another SUPPORTED_LOCAL_PROOF_ID"},
-		{name: "a runtime folder is left from an earlier proof", toolExit: "0", left: "runtime folder", wantExit: 1, refusal: "supported-local ES runtime folder BASE/run/supported-local/proof-1/es-runtime is left from an earlier proof with id proof-1: remove it as root, or choose another SUPPORTED_LOCAL_PROOF_ID"},
-		{name: "a link is already at the runtime folder's name", toolExit: "0", left: "runtime link", wantExit: 1, refusal: "supported-local ES runtime folder BASE/run/supported-local/proof-1/es-runtime is left from an earlier proof"},
 		{name: "a relative parent", toolExit: "0", parent: "relative/supported-local", wantExit: 1, refusal: "set SUPPORTED_LOCAL_ES_STATE_PARENT to an absolute folder with no //, . or .."},
 		{name: "a parent with ..", toolExit: "0", parent: "BASE/run/../tmp", wantExit: 1, refusal: "set SUPPORTED_LOCAL_ES_STATE_PARENT to an absolute folder with no //, . or .."},
 		{name: "a parent with .", toolExit: "0", parent: "BASE/run/./x", wantExit: 1, refusal: "set SUPPORTED_LOCAL_ES_STATE_PARENT to an absolute folder with no //, . or .."},
@@ -119,7 +115,6 @@ func TestSupportedLocalSetupCreatesTheInstallationDatabase(t *testing.T) {
 				parent = strings.ReplaceAll(test.parent, "BASE", base)
 			}
 			state := parent + "/proof-1/es-state"
-			runtime := parent + "/proof-1/es-runtime"
 			log := filepath.Join(t.TempDir(), "calls")
 			stub := func(name, body string) {
 				if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/bash\n"+body), 0o755); err != nil {
@@ -156,17 +151,6 @@ exec `+realMkdir+` "$@"
 				if err := os.WriteFile(filepath.Join(state, "es-state.sqlite3"), []byte("earlier proof\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-			case "runtime folder":
-				if err := os.MkdirAll(runtime, 0o700); err != nil {
-					t.Fatal(err)
-				}
-			case "runtime link":
-				if err := os.MkdirAll(filepath.Dir(runtime), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Symlink(elsewhere, runtime); err != nil {
-					t.Fatal(err)
-				}
 			}
 			stub("sudo", `echo "sudo $*" >> "$CALLS"
 shift; exec "$@"
@@ -189,7 +173,7 @@ shift; exec "$@"
 			if exit != test.wantExit {
 				t.Fatalf("exit %d, want %d: %s", exit, test.wantExit, output)
 			}
-			if test.refusal != "" && !strings.Contains(string(output), strings.ReplaceAll(test.refusal, "BASE", base)) {
+			if test.refusal != "" && !strings.Contains(string(output), test.refusal) {
 				t.Fatalf("a refused setup says %q, want %q", output, test.refusal)
 			}
 			calls, err := os.ReadFile(log)
@@ -212,10 +196,6 @@ shift; exec "$@"
 				}
 				want += "mkdir -m 0700 -- " + state + "\n"
 				if asRoot != "" {
-					want += asRoot + "mkdir -m 0700 -- " + runtime + "\n"
-				}
-				want += "mkdir -m 0700 -- " + runtime + "\n"
-				if asRoot != "" {
 					want += asRoot + proof + "/bin/es state init -config " + proof + "/es.json -trust-floor 0\n"
 				}
 				want += "es state init -config " + proof + "/es.json -trust-floor 0\n"
@@ -235,13 +215,6 @@ shift; exec "$@"
 				if left, err := os.ReadFile(filepath.Join(state, "es-state.sqlite3")); err != nil || string(left) != "earlier proof\n" {
 					t.Fatalf("the earlier proof's database changed: %q %v", left, err)
 				}
-			case test.left == "runtime folder" || test.left == "runtime link":
-				if _, err := os.Lstat(state); !os.IsNotExist(err) {
-					t.Fatalf("a refused setup made the state folder: %v", err)
-				}
-				if info, err := os.Lstat(runtime); err != nil || (test.left == "runtime link") != (info.Mode()&os.ModeSymlink != 0) {
-					t.Fatalf("what was at the runtime folder's name changed: %v %v", info, err)
-				}
 			case test.parent != "":
 				for _, made := range []string{"relative", "run"} {
 					if _, err := os.Lstat(filepath.Join(base, made)); !os.IsNotExist(err) {
@@ -249,10 +222,8 @@ shift; exec "$@"
 					}
 				}
 			default:
-				for _, folder := range []string{state, runtime} {
-					if info, err := os.Lstat(folder); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
-						t.Fatalf("%s is not a new 0700 folder: %v %v", folder, info, err)
-					}
+				if info, err := os.Lstat(state); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+					t.Fatalf("the state folder is not a new 0700 folder: %v %v", info, err)
 				}
 				for _, made := range []string{filepath.Join(base, "run"), parent, parent + "/proof-1"} {
 					if info, err := os.Lstat(made); err != nil || !info.IsDir() || info.Mode().Perm() != 0o755 {

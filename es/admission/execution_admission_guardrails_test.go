@@ -2631,9 +2631,10 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			typeName:   "Service",
 			fieldName:  "trustSequence",
 			want: map[string]int{
-				"es/admission/service.go:NewService|zero-initializer": 1,
-				"es/admission/trust_floor.go:Service.holdTrustFloor":  7,
-				"es/admission/trust_floor.go:Service.setTrustFloor":   1,
+				"es/admission/service.go:NewService|zero-initializer":   1,
+				"es/admission/trust_floor.go:Service.confirmTrustFloor": 2,
+				"es/admission/trust_floor.go:Service.holdTrustFloor":    7,
+				"es/admission/trust_floor.go:Service.setTrustFloor":     1,
 			},
 		},
 		{
@@ -2664,9 +2665,10 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			typeName:   "Service",
 			fieldName:  "trustFloorRevision",
 			want: map[string]int{
-				"es/admission/service.go:NewService|zero-initializer": 1,
-				"es/admission/trust_floor.go:Service.holdTrustFloor":  1,
-				"es/admission/trust_floor.go:Service.setTrustFloor":   1,
+				"es/admission/service.go:NewService|zero-initializer":   1,
+				"es/admission/trust_floor.go:Service.confirmTrustFloor": 1,
+				"es/admission/trust_floor.go:Service.holdTrustFloor":    1,
+				"es/admission/trust_floor.go:Service.setTrustFloor":     1,
 			},
 		},
 		{
@@ -2675,37 +2677,24 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			typeName:   "Service",
 			fieldName:  "trustFloorStale",
 			want: map[string]int{
-				"es/admission/service.go:NewService|zero-initializer": 1,
-				"es/admission/trust_floor.go:Service.holdTrustFloor":  2,
-				"es/admission/trust_floor.go:Service.setTrustFloor":   1,
-				"es/admission/service.go:Service.Close":               1,
+				"es/admission/service.go:NewService|zero-initializer":   1,
+				"es/admission/trust_floor.go:Service.confirmTrustFloor": 1,
+				"es/admission/trust_floor.go:Service.holdTrustFloor":    2,
+				"es/admission/trust_floor.go:Service.setTrustFloor":     1,
+				"es/admission/service.go:Service.Close":                 1,
 			},
 		},
 		{
-			// NewService sets it from the runtime record, a raise whose
-			// commit is unknown sets it, and only a raise that commits
-			// clears it.
+			// NewService sets it and only the start's confirm or a raise that
+			// commits clears it; a raise whose commit is unknown sets it again.
 			label:      "admission protected trust floor unconfirmed",
 			importPath: "execution-substrate/es/admission",
 			typeName:   "Service",
 			fieldName:  "trustFloorUnconfirmed",
 			want: map[string]int{
-				"es/admission/service.go:NewService":                 1,
-				"es/admission/trust_floor.go:Service.holdTrustFloor": 3,
-			},
-		},
-		{
-			// trustFloorRecord, set once by NewService from the runtime
-			// record it opens, is marked and cleared only by holdTrustFloor
-			// under mu, and closed by Close under mu.
-			label:      "admission protected trust floor runtime record",
-			importPath: "execution-substrate/es/admission",
-			typeName:   "Service",
-			fieldName:  "trustFloorRecord",
-			want: map[string]int{
-				"es/admission/service.go:NewService":                 1,
-				"es/admission/service.go:Service.Close":              1,
-				"es/admission/trust_floor.go:Service.holdTrustFloor": 6,
+				"es/admission/service.go:NewService":                    1,
+				"es/admission/trust_floor.go:Service.confirmTrustFloor": 2,
+				"es/admission/trust_floor.go:Service.holdTrustFloor":    3,
 			},
 		},
 		{
@@ -2905,11 +2894,12 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 		}},
 		{"Service", "operationalProof", map[string]int{service + "NewService|zero-initializer": 1, admission + "Service.installOperationalAdmission|read": 1}},
 		// The port to the installation database is set once, by the literal
-		// in NewService. Only the trust floor reads and raises the floor
-		// through it, and Close closes it.
+		// in NewService. Only the trust floor reads, confirms and raises the
+		// floor through it, and Close closes it.
 		{"Service", "trustFloor", map[string]int{
 			service + "NewService|initializer": 1, service + "Service.Close|read": 2,
-			"es/admission/trust_floor.go:Service.holdTrustFloor|read": 3,
+			"es/admission/trust_floor.go:Service.holdTrustFloor|read":    3,
+			"es/admission/trust_floor.go:Service.confirmTrustFloor|read": 1,
 		}},
 		// The release of the build is read once, by the literal in NewService,
 		// and enters only the admission content.

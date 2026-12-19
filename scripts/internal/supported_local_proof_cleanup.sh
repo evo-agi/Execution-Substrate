@@ -14,9 +14,7 @@ PROOF_GLOB="${SUPPORTED_LOCAL_PROOF_GLOB:-es-proof-*}"
 CURRENT_PROOF_DIR="${SUPPORTED_LOCAL_PROOF_DIR:-}"
 RUN_BRINGUP_DOWN="${SUPPORTED_LOCAL_CLEANUP_RUN_BRINGUP_DOWN:-1}"
 # Setup keeps each proof's ES state folder outside the proof folder, at
-# <ES_STATE_PARENT>/<proof-id>/es-state, with ES's runtime folder beside it
-# at <proof-id>/es-runtime (scripts/72_supported_local_setup.sh); cleanup
-# removes <ES_STATE_PARENT>/<proof-id>, both with it.
+# <ES_STATE_PARENT>/<proof-id>/es-state (scripts/72_supported_local_setup.sh).
 ES_STATE_PARENT="${SUPPORTED_LOCAL_ES_STATE_PARENT:-/run/execution-substrate/supported-local}"
 
 usage() {

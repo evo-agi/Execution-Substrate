@@ -32,24 +32,6 @@ func newTestStateDir(t *testing.T) string {
 	return dir
 }
 
-// newTestRuntimeDir makes a runtime folder for one Service: ES's user's,
-// with no access for group and others.
-func newTestRuntimeDir(t *testing.T) string {
-	t.Helper()
-	dir := filepath.Join(t.TempDir(), "runtime")
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	return dir
-}
-
-// newTestState is the state section of one Service's config: a new
-// installation database, its floor at 0, and a runtime folder.
-func newTestState(t *testing.T) esconfig.StateConfig {
-	t.Helper()
-	return esconfig.StateConfig{Dir: newTestStateDir(t), RuntimeDir: newTestRuntimeDir(t)}
-}
-
 // holdAcceptedTrust gives a Service made by hand the state that startup
 // leaves when it accepts trust under sequence: those lists, and a floor at
 // that sequence naming them.
@@ -119,6 +101,11 @@ type faultyTrustFloor struct {
 	floorErr    error
 	raises      []controlstate.Floor
 	reads       int
+	// confirmErr fails the next confirm, which with confirmStoreAnyway is
+	// stored all the same; confirms holds the revision of each confirm.
+	confirmErr         error
+	confirmStoreAnyway bool
+	confirms           []int64
 }
 
 func (f *faultyTrustFloor) Installation(context.Context) (controlstate.Installation, error) {
@@ -145,6 +132,25 @@ func (f *faultyTrustFloor) RaiseFloor(_ context.Context, _ controlstate.FloorNam
 		err := f.raiseErr
 		f.raiseErr = nil
 		if f.storeAnyway {
+			f.stored = next
+		}
+		return controlstate.Floor{}, err
+	}
+	f.stored = next
+	return next, nil
+}
+
+func (f *faultyTrustFloor) ConfirmFloor(_ context.Context, _ controlstate.FloorName, expectedRevision int64) (controlstate.Floor, error) {
+	f.confirms = append(f.confirms, expectedRevision)
+	if expectedRevision != f.stored.Revision {
+		return controlstate.Floor{}, controlstate.ErrStale
+	}
+	next := f.stored
+	next.Revision++
+	if f.confirmErr != nil {
+		err := f.confirmErr
+		f.confirmErr = nil
+		if f.confirmStoreAnyway {
 			f.stored = next
 		}
 		return controlstate.Floor{}, err
@@ -297,7 +303,7 @@ func TestTrustFloorAfterAWriteOfUnknownOutcomeAcceptsNothingUnderTheFloorReadBac
 		t.Helper()
 		refusedAs(t, s.holdTrustFloor(ctx, 4, lists("four")), nil, "store trust sequence 4 as ES's trust floor",
 			"the outcome of the write is unknown", "the disk under state.dir /srv/es-state may not have stored it",
-			"check that disk, then set EGS's update_revision above 4 and restart EGS")
+			"check that disk, then restart ES")
 		if !s.trustFloorStale || !s.trustFloorUnconfirmed {
 			t.Fatalf("stale %t unconfirmed %t after a raise whose commit is unknown", s.trustFloorStale, s.trustFloorUnconfirmed)
 		}
@@ -305,8 +311,8 @@ func TestTrustFloorAfterAWriteOfUnknownOutcomeAcceptsNothingUnderTheFloorReadBac
 	unconfirmed := func(t *testing.T, s *Service, sequence int64, digest [32]byte) {
 		t.Helper()
 		refusedAs(t, s.holdTrustFloor(ctx, sequence, digest), errTrustFloorUnconfirmed,
-			fmt.Sprintf("ES's trust floor, sequence %d, is not confirmed on disk since a write to the installation database in state.dir /srv/es-state ended with an unknown outcome", sequence),
-			fmt.Sprintf("check that disk, then set EGS's update_revision above %d and restart EGS", sequence))
+			fmt.Sprintf("ES's trust floor, sequence %d, is not confirmed on disk since a write to the installation database in state.dir /srv/es-state failed or ended with an unknown outcome", sequence),
+			"check that disk, then restart ES")
 	}
 
 	t.Run("stored: the floor read back refuses its own sequence until a higher one is stored", func(t *testing.T) {
@@ -363,6 +369,171 @@ func TestTrustFloorAfterAWriteOfUnknownOutcomeAcceptsNothingUnderTheFloorReadBac
 	})
 }
 
+// RT3-1 and RT3-2 of red-team 03 of ES #160. At start ES writes the floor it
+// read again before it trusts it. A confirm that commits makes the floor
+// trusted at its own sequence. A confirm that fails, whatever its outcome,
+// leaves the floor read back unconfirmed: no answer under its own sequence
+// is accepted until a higher one is stored, and the floor is read again
+// before the next answer is judged.
+func TestAStartWhoseConfirmFailsAcceptsNothingUnderTheFloorReadBack(t *testing.T) {
+	ctx := context.Background()
+	lists := func(name string) [32]byte { return sha256.Sum256([]byte(name)) }
+	start := controlstate.Floor{Value: 3, Digest: lists("three"), DigestKnown: true, Revision: 5, Epoch: 1}
+	// confirmTrustFloor sets the floor's state itself, whatever the Service
+	// held before: a Service that held its floor confirmed starts a failed
+	// confirm, and one that held it unconfirmed, as NewService makes it,
+	// starts one that commits.
+	started := func(t *testing.T, confirmErr error, stored bool) (*Service, *faultyTrustFloor) {
+		t.Helper()
+		port := &faultyTrustFloor{stored: start, confirmErr: confirmErr, confirmStoreAnyway: stored}
+		s := &Service{trustFloor: port, trustFloorUnconfirmed: confirmErr == nil}
+		s.cfg.State.Dir = "/srv/es-state"
+		s.setTrustFloor(start)
+		s.confirmTrustFloor(ctx)
+		if len(port.confirms) != 1 || port.confirms[0] != 5 {
+			t.Fatalf("the start confirmed at revisions %v, want [5]", port.confirms)
+		}
+		return s, port
+	}
+
+	t.Run("a confirm that commits trusts the floor at its own sequence", func(t *testing.T) {
+		logs := captureLog(t)
+		s, port := started(t, nil, false)
+		if strings.Contains(logs.String(), "could not write its trust floor") {
+			t.Fatalf("a confirm that committed logged %q", logs.String())
+		}
+		if s.trustFloorUnconfirmed || s.trustFloorStale || s.trustFloorRevision != 6 || s.trustSequence != 3 {
+			t.Fatalf("unconfirmed %t stale %t revision %d floor %d", s.trustFloorUnconfirmed, s.trustFloorStale, s.trustFloorRevision, s.trustSequence)
+		}
+		if err := s.holdTrustFloor(ctx, 3, lists("three")); err != nil || port.reads != 0 || len(port.raises) != 0 {
+			t.Fatalf("the floor's own sequence after a confirm: %v, reads %d, raises %d", err, port.reads, len(port.raises))
+		}
+	})
+	for _, c := range []struct {
+		name     string
+		err      error
+		stored   bool
+		revision int64
+	}{
+		{"a confirm of unknown outcome that was stored", controlstate.ErrCommitUnknown, true, 6},
+		{"a confirm of unknown outcome that was not stored", controlstate.ErrCommitUnknown, false, 5},
+		{"a confirm that failed with a known outcome", controlstate.ErrUnavailable, false, 5},
+	} {
+		t.Run(c.name+" leaves the floor read back unconfirmed", func(t *testing.T) {
+			logs := captureLog(t)
+			s, port := started(t, c.err, c.stored)
+			if !s.trustFloorUnconfirmed || !s.trustFloorStale {
+				t.Fatalf("unconfirmed %t stale %t after a failed confirm", s.trustFloorUnconfirmed, s.trustFloorStale)
+			}
+			// The line configuration.md (ES, "state") tells the operator to
+			// look for.
+			want := fmt.Sprintf("es state: ES could not write its trust floor, sequence 3, again at start: %v; "+
+				"it accepts EGS trust only above sequence 3 until it stores a higher one: check the disk under state.dir /srv/es-state, then restart ES\n", c.err)
+			if logs.String() != want {
+				t.Fatalf("the start logged %q, want %q", logs.String(), want)
+			}
+			for range 2 {
+				err := s.holdTrustFloor(ctx, 3, lists("three"))
+				if !errors.Is(err, errTrustFloorUnconfirmed) || !strings.Contains(err.Error(), "check that disk, then restart ES") {
+					t.Fatalf("the floor's own sequence and lists after a failed confirm: %v", err)
+				}
+			}
+			if port.reads != 1 || s.trustFloorRevision != c.revision {
+				t.Fatalf("reads %d revision %d, want 1 and %d", port.reads, s.trustFloorRevision, c.revision)
+			}
+			if err := s.holdTrustFloor(ctx, 2, lists("two")); !errors.Is(err, errTrustOlderThanFloor) {
+				t.Fatalf("a lower sequence: %v", err)
+			}
+			if err := s.holdTrustFloor(ctx, 4, lists("four")); err != nil || s.trustFloorUnconfirmed {
+				t.Fatalf("a higher sequence: %v, unconfirmed %t", err, s.trustFloorUnconfirmed)
+			}
+			if len(port.raises) != 1 || port.raises[0].Revision != c.revision {
+				t.Fatalf("raises %+v, want one at revision %d", port.raises, c.revision)
+			}
+			if err := s.holdTrustFloor(ctx, 4, lists("four")); err != nil {
+				t.Fatalf("control: the stored floor's own sequence after the raise committed: %v", err)
+			}
+		})
+	}
+}
+
+// RT3-1 and RT3-2 of red-team 03 of ES #160, through NewService. After a
+// raise of unknown outcome, an ES started again in the same boot reads back
+// the floor that the kernel holds, which the disk may not, and nothing
+// outside the database says so: the ES that wrote it can die before it
+// records anything, and a record kept outside the database can be lost.
+// So every start writes the floor it reads again before it trusts it:
+// whenever NewService returns a Service that trusts its floor, a copy of
+// the database file alone holds that floor at the confirm's revision.
+func TestARestartedESWritesItsFloorAgainBeforeItTrustsIt(t *testing.T) {
+	ctx := context.Background()
+	workspace := physicalTestTempDir(t)
+	cfg := newExecutionRootStartupTestConfig(t, filepath.Join(workspace, "stage"), filepath.Join(workspace, "results"))
+	cfg.Nomad = esconfig.NomadConfig{}
+	cfg.Execution = esconfig.ExecutionConfig{}
+	cfg.State.Dir = newTestStateDir(t)
+	lists, err := trustListsDigest(egscontract.RuntimeTrustPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := func(t *testing.T, want controlstate.Floor) *Service {
+		t.Helper()
+		service, err := NewService(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = service.Close() })
+		if got := storedFloor(t, cfg.State.Dir); got != want {
+			t.Fatalf("after the start the database file alone holds %+v, want %+v", got, want)
+		}
+		if service.trustFloorUnconfirmed || service.trustFloorStale || service.trustFloorRevision != want.Revision || service.trustSequence != want.Value {
+			t.Fatalf("the started Service holds floor %d at revision %d, unconfirmed %t, stale %t", service.trustSequence, service.trustFloorRevision, service.trustFloorUnconfirmed, service.trustFloorStale)
+		}
+		return service
+	}
+
+	first := start(t, controlstate.Floor{Value: 0, Revision: 2, Epoch: 1})
+	if err := first.holdTrustFloor(ctx, 5, lists); err != nil {
+		t.Fatalf("control: sequence 5: %v", err)
+	}
+	first.trustFloor = unknownAfterStore{first.trustFloor}
+	if err := first.holdTrustFloor(ctx, 7, lists); !errors.Is(err, controlstate.ErrCommitUnknown) {
+		t.Fatalf("a raise of unknown outcome: %v", err)
+	}
+	if err := first.holdTrustFloor(ctx, 7, lists); !errors.Is(err, errTrustFloorUnconfirmed) {
+		t.Fatalf("the floor read back in the same process: %v", err)
+	}
+	stopped(t, first)
+
+	// The process that wrote 7 left nothing outside the database; the next
+	// start trusts 7 only once it has written it again.
+	seven := controlstate.Floor{Value: 7, Digest: lists, DigestKnown: true, Revision: 5, Epoch: 1}
+	second := start(t, seven)
+	if err := second.holdTrustFloor(ctx, 7, lists); err != nil {
+		t.Fatalf("the confirmed floor's own sequence and lists: %v", err)
+	}
+	if err := second.holdTrustFloor(ctx, 6, lists); !errors.Is(err, errTrustOlderThanFloor) {
+		t.Fatalf("a lower sequence after the restart: %v", err)
+	}
+	stopped(t, second)
+	seven.Revision++
+	third := start(t, seven)
+	stopped(t, third)
+}
+
+// unknownAfterStore is an installation database whose raises are stored
+// but answer ErrCommitUnknown, as after a disk error at the sync of a write
+// that reached the kernel: a later read, by this process or by a later one
+// in the same boot, returns the raised floor, which the disk may not hold.
+type unknownAfterStore struct{ controlstate.Store }
+
+func (u unknownAfterStore) RaiseFloor(ctx context.Context, name controlstate.FloorName, expectedRevision, value int64, digest [32]byte) (controlstate.Floor, error) {
+	if _, err := u.Store.RaiseFloor(ctx, name, expectedRevision, value, digest); err != nil {
+		return controlstate.Floor{}, err
+	}
+	return controlstate.Floor{}, fmt.Errorf("%w: disk I/O error", controlstate.ErrCommitUnknown)
+}
+
 // acceptTrustModel uses no lists whose sequence the floor has not stored:
 // when the write fails, the newest lists the Service accepted stay as they
 // were.
@@ -399,10 +570,6 @@ func TestNewServiceStartsOnlyOverItsInstallationDatabase(t *testing.T) {
 	cfg := newExecutionRootStartupTestConfig(t, filepath.Join(workspace, "stage"), filepath.Join(workspace, "results"))
 	cfg.Nomad = esconfig.NomadConfig{}
 	cfg.Execution = esconfig.ExecutionConfig{}
-	cfg.State.RuntimeDir = filepath.Join(workspace, "runtime")
-	if err := os.Mkdir(cfg.State.RuntimeDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	refused := func(t *testing.T, dir, want string) {
 		t.Helper()
 		cfg := cfg
@@ -412,28 +579,6 @@ func TestNewServiceStartsOnlyOverItsInstallationDatabase(t *testing.T) {
 		}
 	}
 	refused(t, "", "state.dir is not set: ES keeps its trust floor there; set it and run `es state init` once")
-	withoutRuntime := cfg
-	withoutRuntime.State.Dir, withoutRuntime.State.RuntimeDir = newTestStateDir(t), ""
-	if service, err := NewService(withoutRuntime); err == nil || service != nil ||
-		err.Error() != "state.runtime_dir is not set: ES records there a write of its trust floor whose outcome is unknown; set it to a folder of ES's user that only a reboot clears (.docs/system_overview/configuration.md, \"state\")" {
-		t.Fatalf("no state.runtime_dir: %v", err)
-	}
-	unsafeRuntime := withoutRuntime
-	unsafeRuntime.State.RuntimeDir = filepath.Join(workspace, "runtime-open")
-	if err := os.Mkdir(unsafeRuntime.State.RuntimeDir, 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if service, err := NewService(unsafeRuntime); err == nil || service != nil || !errors.Is(err, controlstate.ErrUnsafe) ||
-		!strings.Contains(err.Error(), "open ES's runtime record in state.runtime_dir "+unsafeRuntime.State.RuntimeDir+": ") ||
-		!strings.HasSuffix(err.Error(), "; give ES's user a folder there that only a reboot clears (.docs/system_overview/configuration.md, \"state\")") {
-		t.Fatalf("a runtime folder that its group can enter: %v", err)
-	}
-	// Neither refusal leaves the installation database open.
-	if store, err := controlstate.Open(context.Background(), withoutRuntime.State.Dir); err != nil {
-		t.Fatalf("the installation database after the refusals: %v", err)
-	} else if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
 	empty := filepath.Join(workspace, "empty")
 	if err := os.Mkdir(empty, 0o700); err != nil {
 		t.Fatal(err)
@@ -458,8 +603,8 @@ func TestNewServiceStartsOnlyOverItsInstallationDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = service.Close() })
-	if service.trustFloor == nil || service.trustSequence != 12 || service.trustListsKnown || service.trustFloorRevision != 1 {
-		t.Fatalf("the new Service holds floor %d, lists known %t, revision %d", service.trustSequence, service.trustListsKnown, service.trustFloorRevision)
+	if service.trustFloor == nil || service.trustSequence != 12 || service.trustListsKnown || service.trustFloorRevision != 2 || service.trustFloorUnconfirmed {
+		t.Fatalf("the new Service holds floor %d, lists known %t, revision %d, unconfirmed %t", service.trustSequence, service.trustListsKnown, service.trustFloorRevision, service.trustFloorUnconfirmed)
 	}
 	lists, err := trustListsDigest(egscontract.RuntimeTrustPolicy{})
 	if err != nil {
@@ -484,197 +629,6 @@ func TestNewServiceStartsOnlyOverItsInstallationDatabase(t *testing.T) {
 	t.Cleanup(func() { _ = again.Close() })
 	if again.trustSequence != 13 || !again.trustListsKnown || again.trustLists != lists {
 		t.Fatalf("a restarted Service holds floor %d, lists known %t", again.trustSequence, again.trustListsKnown)
-	}
-}
-
-// unknownAfterStore is an installation database whose raises are stored
-// but answer ErrCommitUnknown, as after a disk error at the sync of a write
-// that reached the kernel: a later read, by this process or by a later one
-// in the same boot, returns the raised floor, which the disk may not hold.
-type unknownAfterStore struct{ controlstate.Store }
-
-func (u unknownAfterStore) RaiseFloor(ctx context.Context, name controlstate.FloorName, expectedRevision, value int64, digest [32]byte) (controlstate.Floor, error) {
-	if _, err := u.Store.RaiseFloor(ctx, name, expectedRevision, value, digest); err != nil {
-		return controlstate.Floor{}, err
-	}
-	return controlstate.Floor{}, fmt.Errorf("%w: disk I/O error", controlstate.ErrCommitUnknown)
-}
-
-// testBootID is the host's boot ID, or "" where the kernel offers none.
-func testBootID(t *testing.T) string {
-	t.Helper()
-	data, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(data))
-}
-
-// RS7A-SYNC-ERROR-RESTART: after a write of unknown outcome, an ES started
-// again before the host reboots reads the floor back from what the kernel
-// holds, which the disk may not. Its runtime record in state.runtime_dir
-// keeps that floor unconfirmed over the restart, so no answer under the
-// floor's own sequence is accepted until a higher one is stored, by that ES
-// or a later one; refusals leave the record as it is. A mark of another
-// boot is cleared at start, and a record that holds no mark ES wrote keeps
-// the floor unconfirmed until a raise commits.
-func TestARestartedESKeepsAFloorOfUnknownOutcomeUnconfirmedUntilTheHostReboots(t *testing.T) {
-	ctx := context.Background()
-	workspace := physicalTestTempDir(t)
-	cfg := newExecutionRootStartupTestConfig(t, filepath.Join(workspace, "stage"), filepath.Join(workspace, "results"))
-	cfg.Nomad = esconfig.NomadConfig{}
-	cfg.Execution = esconfig.ExecutionConfig{}
-	cfg.State = newTestState(t)
-	lists, err := trustListsDigest(egscontract.RuntimeTrustPolicy{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	store, err := controlstate.Open(ctx, cfg.State.Dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	installation, err := store.Installation(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
-	recordPath := filepath.Join(cfg.State.RuntimeDir, "es-write-outcome-"+fmt.Sprintf("%x", installation.ID[:]))
-	blank := strings.Repeat(" ", 4096)
-	record := func(t *testing.T) string {
-		t.Helper()
-		data, err := os.ReadFile(recordPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(data)
-	}
-	writeRecord := func(t *testing.T, content string) {
-		t.Helper()
-		if err := os.WriteFile(recordPath, []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	markOf := func(boot string, value int64) string {
-		mark := fmt.Sprintf(`{"boot_id":%q,"floor":"egs_trust_sequence","value":%d,"error":"the outcome of the write is unknown: disk I/O error"}`, boot, value)
-		return mark + strings.Repeat(" ", 4096-len(mark))
-	}
-	start := func(t *testing.T) *Service {
-		t.Helper()
-		service, err := NewService(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = service.Close() })
-		return service
-	}
-	boot := testBootID(t)
-
-	first := start(t)
-	if got := record(t); got != blank || first.trustFloorUnconfirmed {
-		t.Fatalf("a new installation's runtime record holds %q, unconfirmed %t", strings.TrimSpace(got), first.trustFloorUnconfirmed)
-	}
-	if err := first.holdTrustFloor(ctx, 5, lists); err != nil {
-		t.Fatalf("control: sequence 5: %v", err)
-	}
-	first.trustFloor = unknownAfterStore{first.trustFloor}
-	if err := first.holdTrustFloor(ctx, 7, lists); !errors.Is(err, controlstate.ErrCommitUnknown) {
-		t.Fatalf("a raise of unknown outcome: %v", err)
-	}
-	if got := record(t); got != markOf(boot, 7) {
-		t.Fatalf("the runtime record after a raise of unknown outcome holds %q, want %q", strings.TrimSpace(got), strings.TrimSpace(markOf(boot, 7)))
-	}
-	stopped(t, first)
-
-	second := start(t)
-	if second.trustSequence != 7 || !second.trustFloorUnconfirmed {
-		t.Fatalf("an ES started again in the same boot holds floor %d, unconfirmed %t; want 7, unconfirmed", second.trustSequence, second.trustFloorUnconfirmed)
-	}
-	if err := second.holdTrustFloor(ctx, 7, lists); !errors.Is(err, errTrustFloorUnconfirmed) {
-		t.Fatalf("the floor's own sequence and lists after a restart in the same boot: %v, want the unconfirmed-floor refusal", err)
-	}
-	if err := second.holdTrustFloor(ctx, 6, lists); !errors.Is(err, errTrustOlderThanFloor) {
-		t.Fatalf("a lower sequence after the restart: %v", err)
-	}
-	stopped(t, second)
-	third := start(t)
-	if !third.trustFloorUnconfirmed || record(t) != markOf(boot, 7) {
-		t.Fatalf("refusals changed the runtime record: unconfirmed %t, record %q", third.trustFloorUnconfirmed, strings.TrimSpace(record(t)))
-	}
-	if err := third.holdTrustFloor(ctx, 8, lists); err != nil {
-		t.Fatalf("a higher sequence after the restart: %v", err)
-	}
-	if third.trustFloorUnconfirmed || record(t) != blank {
-		t.Fatalf("a raise that committed left unconfirmed %t, record %q", third.trustFloorUnconfirmed, strings.TrimSpace(record(t)))
-	}
-	stopped(t, third)
-	fourth := start(t)
-	if fourth.trustFloorUnconfirmed {
-		t.Fatal("an ES started after a raise that committed holds its floor unconfirmed")
-	}
-	if err := fourth.holdTrustFloor(ctx, 8, lists); err != nil {
-		t.Fatalf("the stored floor's own sequence and lists, once a raise committed: %v", err)
-	}
-	stopped(t, fourth)
-
-	t.Run("a mark of this boot written by an earlier ES", func(t *testing.T) {
-		writeRecord(t, markOf(boot, 8))
-		service := start(t)
-		if !service.trustFloorUnconfirmed {
-			t.Fatal("a mark of this boot left the floor confirmed")
-		}
-		if err := service.holdTrustFloor(ctx, 8, lists); !errors.Is(err, errTrustFloorUnconfirmed) {
-			t.Fatalf("the floor's own sequence under a mark of this boot: %v", err)
-		}
-		if err := service.holdTrustFloor(ctx, 9, lists); err != nil || record(t) != blank {
-			t.Fatalf("a higher sequence: %v, record %q", err, strings.TrimSpace(record(t)))
-		}
-		stopped(t, service)
-	})
-	t.Run("a mark of another boot", func(t *testing.T) {
-		other := "00000000-0000-4000-8000-000000000000"
-		if other == boot {
-			other = "00000000-0000-4000-8000-000000000001"
-		}
-		writeRecord(t, markOf(other, 9))
-		service := start(t)
-		if boot == "" {
-			// Without a boot ID a reboot cannot be told, and the mark stays
-			// until a raise commits.
-			if !service.trustFloorUnconfirmed || record(t) != markOf(other, 9) {
-				t.Fatalf("no boot ID: unconfirmed %t, record %q", service.trustFloorUnconfirmed, strings.TrimSpace(record(t)))
-			}
-		} else if service.trustFloorUnconfirmed || record(t) != blank {
-			t.Fatalf("a mark of another boot: unconfirmed %t, record %q; want it cleared", service.trustFloorUnconfirmed, strings.TrimSpace(record(t)))
-		} else if err := service.holdTrustFloor(ctx, 9, lists); err != nil {
-			t.Fatalf("the floor's own sequence after a reboot: %v", err)
-		}
-		stopped(t, service)
-	})
-	for _, held := range []struct{ name, content string }{
-		{"one byte", "x"},
-		{"4095 spaces", strings.Repeat(" ", 4095)},
-		{"4097 spaces", blank + " "},
-		{"a mark without a boot ID", markOf("", 9)},
-		{"an empty object", "{}" + blank[2:]},
-		{"a mark with more after it", markOf(boot, 9)[:4095] + "}"},
-	} {
-		t.Run("a record of "+held.name, func(t *testing.T) {
-			writeRecord(t, held.content)
-			service := start(t)
-			if !service.trustFloorUnconfirmed {
-				t.Fatal("the floor is confirmed")
-			}
-			sequence := service.trustSequence
-			if err := service.holdTrustFloor(ctx, sequence, lists); !errors.Is(err, errTrustFloorUnconfirmed) {
-				t.Fatalf("the floor's own sequence: %v", err)
-			}
-			if err := service.holdTrustFloor(ctx, sequence+1, lists); err != nil || record(t) != blank {
-				t.Fatalf("a higher sequence: %v, record %q", err, strings.TrimSpace(record(t)))
-			}
-			stopped(t, service)
-		})
 	}
 }
 

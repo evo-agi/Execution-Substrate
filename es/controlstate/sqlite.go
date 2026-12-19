@@ -65,8 +65,8 @@ BEGIN SELECT RAISE(ABORT, 'a floor is made once, at revision 1 with no digest in
 	{"trigger", "es_floor_forward", `CREATE TRIGGER es_floor_forward BEFORE UPDATE ON es_floor
 WHEN NEW.name IS NOT OLD.name OR NEW.value < OLD.value OR NEW.revision IS NOT OLD.revision + 1
     OR NEW.epoch IS NOT (SELECT epoch FROM es_installation)
-    OR (NEW.value = OLD.value AND NEW.digest IS NOT NULL)
-BEGIN SELECT RAISE(ABORT, 'a floor only rises; at the same value it can only lose its digest'); END`},
+    OR (NEW.value = OLD.value AND NEW.digest IS NOT NULL AND NEW.digest IS NOT OLD.digest)
+BEGIN SELECT RAISE(ABORT, 'a floor only rises; at the same value it keeps its digest or loses it'); END`},
 }
 
 type schemaObject struct {
@@ -78,6 +78,8 @@ const (
 	loadFloorSQL        = `SELECT value, digest, revision, epoch FROM es_floor WHERE name = ?`
 	raiseFloorSQL       = `UPDATE es_floor SET value = ?, digest = ?, revision = revision + 1,
     epoch = (SELECT epoch FROM es_installation) WHERE name = ? AND revision = ? AND value < ?`
+	confirmFloorSQL = `UPDATE es_floor SET revision = revision + 1,
+    epoch = (SELECT epoch FROM es_installation) WHERE name = ? AND revision = ?`
 	restoreEpochSQL = `UPDATE es_installation SET epoch = epoch + 1 WHERE singleton = 1`
 	restoreFloorSQL = `UPDATE es_floor SET value = max(value, ?), digest = NULL, revision = revision + 1,
     epoch = (SELECT epoch FROM es_installation) WHERE name = ?`
@@ -339,6 +341,38 @@ func (s *sqliteStore) RaiseFloor(ctx context.Context, name FloorName, expectedRe
 	return stored, nil
 }
 
+// ConfirmFloor writes the floor's row again in one transaction of its own.
+// SQLite writes the whole page that holds the row, and the commit syncs the
+// journal and the database file, so a nil return means the disk holds the
+// value and digest that this connection reads.
+func (s *sqliteStore) ConfirmFloor(ctx context.Context, name FloorName, expectedRevision int64) (Floor, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return Floor{}, ErrClosed
+	}
+	var stored Floor
+	err := s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, confirmFloorSQL, string(name), expectedRevision)
+		if err != nil {
+			return err
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected != 1 {
+			return ErrStale
+		}
+		stored, err = loadFloorTx(ctx, tx, name)
+		return err
+	})
+	if err != nil {
+		return Floor{}, err
+	}
+	return stored, nil
+}
+
 func (s *sqliteStore) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -592,7 +626,7 @@ func loadFloorTx(ctx context.Context, tx *sql.Tx, name FloorName) (Floor, error)
 
 // databasePath checks dir and names the database in it.
 func databasePath(dir string) (string, error) {
-	if err := checkFolder(dir, "the state folder"); err != nil {
+	if err := checkFolder(dir); err != nil {
 		return "", err
 	}
 	return filepath.Join(dir, FileName), nil
@@ -611,9 +645,8 @@ func removeDatabaseFiles(path string) {
 
 // checkFolder accepts an absolute, clean path to a folder, not a link,
 // owned by this process's effective user, that neither its group nor others
-// can read, write or enter, below folders that checkParents accepts. role
-// names the folder in a refusal: the state folder or the runtime folder.
-func checkFolder(dir, role string) error {
+// can read, write or enter.
+func checkFolder(dir string) error {
 	if dir == "" || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
 		return fmt.Errorf("%w: %q is not an absolute, clean path", ErrUnsafe, dir)
 	}
@@ -630,7 +663,7 @@ func checkFolder(dir, role string) error {
 	if err := checkOwnerAndMode(dir, info); err != nil {
 		return err
 	}
-	return checkParents(dir, role)
+	return checkParents(dir)
 }
 
 // checkParents accepts the folders above dir, up to the root folder, when
@@ -638,9 +671,8 @@ func checkFolder(dir, role string) error {
 // effective user, and that its group and others cannot write unless the
 // sticky bit is set, as on /tmp, so that they cannot rename what they do not
 // own. Whoever could write one of them could put an older copy of the
-// installation database in dir's place, or an empty runtime record in the
-// place of one that holds a write of unknown outcome.
-func checkParents(dir, role string) error {
+// installation database in dir's place.
+func checkParents(dir string) error {
 	for parent := filepath.Dir(dir); ; parent = filepath.Dir(parent) {
 		info, err := os.Lstat(parent)
 		if err != nil {
@@ -648,19 +680,19 @@ func checkParents(dir, role string) error {
 		}
 		switch {
 		case info.Mode()&fs.ModeSymlink != 0:
-			return fmt.Errorf("%w: %s, above %s, is a link: name %s by a path with no link", ErrUnsafe, parent, role, role)
+			return fmt.Errorf("%w: %s, above the state folder, is a link: name the state folder by a path with no link", ErrUnsafe, parent)
 		case !info.IsDir():
-			return fmt.Errorf("%w: %s, above %s, is not a folder", ErrUnsafe, parent, role)
+			return fmt.Errorf("%w: %s, above the state folder, is not a folder", ErrUnsafe, parent)
 		}
 		stat, ok := info.Sys().(*syscall.Stat_t)
 		if !ok {
 			return fmt.Errorf("%w: cannot read the owner of %s", ErrUnsafe, parent)
 		}
 		if stat.Uid != 0 && int(stat.Uid) != os.Geteuid() {
-			return fmt.Errorf("%w: %s, above %s, belongs to user %d: every folder above it must belong to root or to ES's user %d", ErrUnsafe, parent, role, stat.Uid, os.Geteuid())
+			return fmt.Errorf("%w: %s, above the state folder, belongs to user %d: every folder above it must belong to root or to ES's user %d", ErrUnsafe, parent, stat.Uid, os.Geteuid())
 		}
 		if info.Mode().Perm()&0o022 != 0 && info.Mode()&fs.ModeSticky == 0 {
-			return fmt.Errorf("%w: %s, above %s, has mode %04o: its group and others must not write it", ErrUnsafe, parent, role, info.Mode().Perm())
+			return fmt.Errorf("%w: %s, above the state folder, has mode %04o: its group and others must not write it", ErrUnsafe, parent, info.Mode().Perm())
 		}
 		if parent == filepath.Dir(parent) {
 			return nil

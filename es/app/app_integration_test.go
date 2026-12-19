@@ -524,9 +524,9 @@ type testStack struct {
 	// the one ES started with.
 	egsConfig egsconfig.Config
 	esConfig  esconfig.Config
-	// state holds the stack's installation database and runtime folder,
-	// which every ES of the stack opens in turn.
-	state esconfig.StateConfig
+	// stateDir holds the stack's installation database, which every ES of
+	// the stack opens in turn.
+	stateDir string
 
 	artifactDigest          string
 	intentDigest            string
@@ -590,8 +590,8 @@ func startDependencyStack(t *testing.T, opts stackOptions) *testStack {
 	}
 
 	stack := &testStack{
-		state:   newESState(t),
-		fixture: fixture,
+		stateDir: newESStateFolder(t),
+		fixture:  fixture,
 	}
 
 	intentDigest := labeledDigest("bb")
@@ -782,7 +782,7 @@ func buildESConfig(stack *testStack, mutate func(*esconfig.Config)) esconfig.Con
 	}
 
 	cfg := esconfig.Config{
-		State: stack.state,
+		State: esconfig.StateConfig{Dir: stack.stateDir},
 		HTTP: esconfig.HTTPConfig{
 			BindAddress:            "127.0.0.1",
 			Port:                   0,

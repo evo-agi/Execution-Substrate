@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -1487,6 +1486,14 @@ func TestStateDirIsOptionalAndOutsideTheExecutionRoots(t *testing.T) {
 			t.Fatalf("state %s: %v", state, err)
 		}
 	}
+	// RT3-N2 (red-team 03 of ES #160): a NUL character, which no path on
+	// the host can hold, is refused at load, in a path that is otherwise
+	// absolute and clean too.
+	for _, state := range []string{`{"dir": "/abs/path/es-state\u0000"}`, `{"dir": "/abs/\u0000/es-state"}`} {
+		if err := withState(t, validTestConfig(), state).Validate(); err == nil || err.Error() != "state.dir must not contain a NUL character" {
+			t.Fatalf("state %s: %v", state, err)
+		}
+	}
 	data, err := os.ReadFile(testutil.Path(filepath.Join(".examples", "config", "es.json")))
 	if err != nil {
 		t.Fatal(err)
@@ -1513,67 +1520,5 @@ func TestStateDirIsOptionalAndOutsideTheExecutionRoots(t *testing.T) {
 	}
 	if err := withState(t, submit, `{"dir": "/abs/path/es-staging-state"}`).Validate(); err != nil {
 		t.Fatalf("control: a sibling whose name starts with a root's name: %v", err)
-	}
-}
-
-// state.runtime_dir is optional when the config is loaded too, and ES
-// refuses to start without it. When it is given, it is an absolute, clean
-// path, neither inside nor around an execution root or state.dir: the
-// runtime record must not be on the disk whose write it records.
-func TestStateRuntimeDirIsOptionalAndApartFromTheStateAndExecutionRoots(t *testing.T) {
-	withState := func(t *testing.T, cfg Config, state string) Config {
-		t.Helper()
-		cfg.State = StateConfig{}
-		if err := json.Unmarshal([]byte(state), &cfg.State); err != nil {
-			t.Fatal(err)
-		}
-		return cfg
-	}
-	if err := withState(t, validTestConfig(), `{"dir": "/abs/path/es-state"}`).Validate(); err != nil {
-		t.Fatalf("a config without state.runtime_dir: %v", err)
-	}
-	if err := withState(t, validTestConfig(), `{"runtime_dir": "/run/es"}`).Validate(); err != nil {
-		t.Fatalf("a config with state.runtime_dir alone: %v", err)
-	}
-	for _, runtime := range []string{"relative/es", " /run/es", "/run/es/", "/run/./es", "/run/../es"} {
-		state := fmt.Sprintf(`{"dir": "/abs/path/es-state", "runtime_dir": %q}`, runtime)
-		if err := withState(t, validTestConfig(), state).Validate(); err == nil ||
-			err.Error() != `state.runtime_dir must be an absolute path without a trailing slash, "." or ".."` {
-			t.Fatalf("state %s: %v", state, err)
-		}
-	}
-	for _, runtime := range []string{"/abs/path/es-state", "/abs/path/es-state/runtime", "/abs/path", "/"} {
-		state := fmt.Sprintf(`{"dir": "/abs/path/es-state", "runtime_dir": %q}`, runtime)
-		if err := withState(t, validTestConfig(), state).Validate(); err == nil ||
-			err.Error() != "state.runtime_dir must be outside state.dir, and state.dir outside it: the runtime record must not be on the disk whose write it records" {
-			t.Fatalf("state %s: %v", state, err)
-		}
-	}
-	if err := withState(t, validTestConfig(), `{"dir": "/abs/path/es-state", "runtime_dir": "/abs/path/es-state-runtime"}`).Validate(); err != nil {
-		t.Fatalf("control: a sibling whose name starts with state.dir's name: %v", err)
-	}
-	data, err := os.ReadFile(testutil.Path(filepath.Join(".examples", "config", "es.json")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var doc map[string]any
-	if err := json.Unmarshal(data, &doc); err != nil {
-		t.Fatal(err)
-	}
-	if data, err = json.Marshal(testutil.WithFreshSigningKeys(t, doc)); err != nil {
-		t.Fatal(err)
-	}
-	var submit Config
-	if err := json.Unmarshal(data, &submit); err != nil {
-		t.Fatal(err)
-	}
-	if !submit.SubmitConfigured() || submit.State.RuntimeDir != "/run/es" || submit.Validate() != nil {
-		t.Fatalf("control: the example is not a valid Submit config with state.runtime_dir: %q %v", submit.State.RuntimeDir, submit.Validate())
-	}
-	for _, runtime := range []string{"/abs/path/es-staging", "/abs/path/es-staging/runtime", "/abs/path/es-results/runtime"} {
-		state := fmt.Sprintf(`{"dir": "/abs/path/es-state", "runtime_dir": %q}`, runtime)
-		if err := withState(t, submit, state).Validate(); err == nil || !strings.HasPrefix(err.Error(), "state.runtime_dir must be outside execution.") {
-			t.Fatalf("state %s with the execution roots: %v", state, err)
-		}
 	}
 }

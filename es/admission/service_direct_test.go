@@ -351,13 +351,6 @@ write_env_file "$SUPPORTED_LOCAL_PROOF_DIR/env.sh"`, "bash", script)
 	if _, _, err := controlstate.Init(context.Background(), rendered.State.Dir, 0); err != nil {
 		t.Fatalf("create the installation database: %v", err)
 	}
-	// and the runtime folder beside it, <proof-id>/es-runtime.
-	if want := filepath.Join(stateParent, "rendered-proof", "es-runtime"); rendered.State.RuntimeDir != want {
-		t.Fatalf("renderer names state.runtime_dir %q, want %q", rendered.State.RuntimeDir, want)
-	}
-	if err := os.Mkdir(rendered.State.RuntimeDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	service, err := NewService(rendered)
 	if err != nil || service == nil || service.resultAuth == nil ||
 		service.resultAuth.storeID != auth.StoreID || service.resultAuth.keyID != auth.KeyID ||
@@ -738,7 +731,7 @@ func newExecutionRootStartupTestConfig(t *testing.T, stagingRoot string, results
 			RuntimeSupportBinary:       runtimeSupportPath,
 			SPIREWorkloadAPISocketPath: filepath.Join(configDir, "spire", "spire-agent.sock"),
 		},
-		State: newTestState(t),
+		State: esconfig.StateConfig{Dir: newTestStateDir(t)},
 	}
 }
 

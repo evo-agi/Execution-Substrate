@@ -24,16 +24,3 @@ func newESStateFolder(t *testing.T) string {
 	}
 	return dir
 }
-
-// newESState is the state section of an ES config: a new installation
-// database (newESStateFolder) and a runtime folder of ES's user beside it,
-// with no access for group and others.
-func newESState(t *testing.T) esconfig.StateConfig {
-	t.Helper()
-	dir := newESStateFolder(t)
-	runtime := filepath.Join(filepath.Dir(dir), "es-runtime")
-	if err := os.Mkdir(runtime, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	return esconfig.StateConfig{Dir: dir, RuntimeDir: runtime}
-}

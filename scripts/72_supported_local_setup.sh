@@ -100,8 +100,7 @@ What it writes under /tmp/execution-substrate-supported-local-proof by default:
 
 ES's state folder, with its installation database, is not in the proof
 folder: setup makes it as root at
-/run/execution-substrate/supported-local/<proof-id>/es-state, and ES's
-runtime folder beside it at <proof-id>/es-runtime.
+/run/execution-substrate/supported-local/<proof-id>/es-state.
 
 This helper is the guest-side setup layer for the supported-local proof path.
 On the current Apple Silicon Mac, the canonical proof record lives on the host
@@ -1365,9 +1364,6 @@ nomad_server_name = sys.argv[31]
 nomad_root_ca_file = sys.argv[32]
 nomad_server_spki_sha256 = sys.argv[33]
 es_state_dir = sys.argv[34]
-# ES's runtime folder sits beside its state folder, in the same
-# <ES_STATE_PARENT>/<proof-id> on /run (create_supported_local_es_state).
-es_runtime_dir = os.path.join(os.path.dirname(es_state_dir), "es-runtime")
 # The pin comes from the running Nomad (observe_supported_local_nomad_server_key
 # in the preflight); es.json is never written without it.
 if len(nomad_server_spki_sha256) != 64 or any(c not in "0123456789abcdef" for c in nomad_server_spki_sha256):
@@ -1561,9 +1557,8 @@ es_cfg = {
         "token_file": nomad_token_file,
     },
     # ES keeps its trust floor in this folder's installation database,
-    # which setup creates once, and records a write of unknown outcome in
-    # the runtime folder (create_supported_local_es_state).
-    "state": {"dir": es_state_dir, "runtime_dir": es_runtime_dir},
+    # which setup creates once (create_supported_local_es_state).
+    "state": {"dir": es_state_dir},
     "execution": {
         "staging_root_dir": str(staging_root),
         "results_root_dir": str(results_root),
@@ -1618,16 +1613,12 @@ PY
 # 0755, and then the folder itself new, 0700 from the start; it follows no
 # link and re-owns nothing that is already there. A folder left by an
 # earlier proof with the same id stops setup: es state init would refuse it,
-# and its floor is not this proof's. ES's runtime folder,
-# <ES_STATE_PARENT>/<proof-id>/es-runtime, is made beside it the same way:
-# /run is a memory file system that only a reboot clears, so the runtime
-# record there outlives an ES restart and not a reboot. The proof wrapper's
-# cleanup removes <ES_STATE_PARENT>/<proof-id> with the proof folder.
+# and its floor is not this proof's. The proof wrapper's cleanup removes
+# <ES_STATE_PARENT>/<proof-id> with the proof folder.
 create_supported_local_es_state() {
   local proof_dir=$1
   local state_dir=$2
   local tool="${proof_dir}/bin/es"
-  local runtime_dir
   local -a as_root=()
   local state_ok=false
 
@@ -1643,11 +1634,6 @@ create_supported_local_es_state() {
     echo "supported-local ES state folder ${state_dir} is left from an earlier proof with id ${PROOF_ID}: remove it as root, or choose another SUPPORTED_LOCAL_PROOF_ID" >&2
     return 1
   fi
-  runtime_dir="$(dirname "${state_dir}")/es-runtime"
-  if [[ -e "${runtime_dir}" || -L "${runtime_dir}" ]]; then
-    echo "supported-local ES runtime folder ${runtime_dir} is left from an earlier proof with id ${PROOF_ID}: remove it as root, or choose another SUPPORTED_LOCAL_PROOF_ID" >&2
-    return 1
-  fi
   require_supported_go_toolchain
   mkdir -p "$(dirname "${tool}")"
   (
@@ -1660,7 +1646,6 @@ create_supported_local_es_state() {
   fi
   if ! ${as_root[@]+"${as_root[@]}"} sh -c 'umask 022 && mkdir -p -- "$1"' sh "$(dirname "${state_dir}")" ||
      ! ${as_root[@]+"${as_root[@]}"} mkdir -m 0700 -- "${state_dir}" ||
-     ! ${as_root[@]+"${as_root[@]}"} mkdir -m 0700 -- "${runtime_dir}" ||
      ! ${as_root[@]+"${as_root[@]}"} "${tool}" state init -config "${proof_dir}/es.json" -trust-floor 0; then
     echo "supported-local ES installation database could not be created" >&2
     return 1

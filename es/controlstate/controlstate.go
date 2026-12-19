@@ -2,8 +2,9 @@
 // one installation, which every ES process of that installation reads and
 // only one writes at a time. It holds the installation (a random ID and the
 // epoch) and the floors, each a register that only rises and that ES writes
-// before it first uses the value it raised it to. Today the one floor is the
-// sequence of EGS's trust model (FloorTrustSequence).
+// before it first uses the value it raised it to, and writes again at each
+// start before it trusts what it read (ConfirmFloor). Today the one floor is
+// the sequence of EGS's trust model (FloorTrustSequence).
 //
 // Store is the port: ES reads and raises a floor only through it. SQLite,
 // one file in the folder state.dir names, is its one backend
@@ -62,6 +63,15 @@ type Store interface {
 	// ErrCommitUnknown that the write may or may not have been stored: the
 	// caller reads the floor again before it trusts any copy of it.
 	RaiseFloor(ctx context.Context, name FloorName, expectedRevision, value int64, digest [32]byte) (Floor, error)
+	// ConfirmFloor writes the stored floor of that name again, with its
+	// value and digest unchanged and its revision one higher, only if the
+	// revision is still expectedRevision, and returns the floor as stored.
+	// Once it returns nil, the value and digest this process read are on the
+	// disk, whatever an earlier write of unknown outcome left there: ES
+	// confirms the floor this way at start, before it trusts it. ErrStale
+	// says the revision moved, and ErrCommitUnknown that the write may or may
+	// not have been stored.
+	ConfirmFloor(ctx context.Context, name FloorName, expectedRevision int64) (Floor, error)
 	// Close releases the database and its lock.
 	Close() error
 }

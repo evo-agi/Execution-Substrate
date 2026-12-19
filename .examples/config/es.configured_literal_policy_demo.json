@@ -117,8 +117,7 @@
     "token_file": "/external/private/nomad-acl/es-token"
   },
   "state": {
-    "dir": "/abs/path/es-state",
-    "runtime_dir": "/run/es"
+    "dir": "/abs/path/es-state"
   },
   "execution": {
     "staging_root_dir": "/abs/path/es-staging",

@@ -196,7 +196,7 @@ func TestBringupScriptUpCheckDownFullProfile(t *testing.T) {
 	nomadAddr := "https://127.0.0.1:" + itoa(t, nomadHTTPPort)
 
 	esCfg := esconfig.Config{
-		State: newESState(t),
+		State: esconfig.StateConfig{Dir: newESStateFolder(t)},
 		HTTP: esconfig.HTTPConfig{
 			BindAddress:            "127.0.0.1",
 			Port:                   esPort,
