@@ -130,6 +130,14 @@ Expect `es state init: installation <id>, epoch 1, trust floor sequence 0; ES ac
 
 The database is the whole folder: copy or move it only while ES is stopped, and after a crash leave `es-state.sqlite3-journal` where it is. If `state.dir` lies on a volume of its own, start ES only after that volume is mounted, and keep no database under its mount point.
 
+ES also needs its runtime folder, `state.runtime_dir` in `es.json` (`/run/es` in the template), where it records a write to the database whose outcome is unknown, so that an ES restarted before the host reboots still refuses EGS trust under a floor the disk may not hold. Make it owned by you with mode `0700`, outside `state.dir`, on a file system that only a reboot clears, with the same rule for the folders above it as for `state.dir`. `/run` is emptied at every boot, so make the folder after every boot, before ES starts, or have a `tmpfiles.d` rule such as `d /run/es 0700 <user> <group> -` make it at boot:
+
+```bash
+sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /run/es
+```
+
+ES and `scripts/05_start_es.sh` refuse to start while it is missing ([configuration.md](../../.docs/system_overview/configuration.md), ES, "state").
+
 For the clean supported-host path, use `BRINGUP_PROFILE=prepare-only scripts/01_bringup.sh up` for the control plane and `BRINGUP_PROFILE=full scripts/01_bringup.sh check` against the already-running pre-managed Nomad endpoint.
 
 Before a configured Submit setup or supported-local proof, provide stable
@@ -582,3 +590,4 @@ failed executions retain staging.
 - **2026-12-19:** step 1 makes ES's installation database: `state.dir` in `es.json` and `es state init`, which ES needs before it starts (reliable-submit wiring PR 7a, backlog RS-2). Not run end to end; `scripts/72_supported_local_setup.sh` does the same for its proofs and is tested (`TestSupportedLocalSetupCreatesTheInstallationDatabase`).
 - **2026-12-19:** step 1 says where ES's state folder may be and how to copy it (red-team 01 of ES #160): every folder above `state.dir` belongs to root or you, with no write for group or others unless it has the sticky bit and no symbolic link, or ES refuses it; the database is the whole folder, copied only while ES is stopped, with `es-state.sqlite3-journal` left in place after a crash. `scripts/72_supported_local_setup.sh` now keeps its proofs' folder at `/run/execution-substrate/supported-local/<proof-id>/es-state`, outside the proof folder. Not run end to end.
 - **2026-12-19:** step 1 says who checks the folders above `state.dir` (red-team 02 of ES #160): `scripts/05_start_es.sh` checks the host's before each start of ES's container, which sees only the folders bound into it; and it asks to start ES only after a volume that holds `state.dir` is mounted. The launcher's check is tested (`TestESLauncherChecksStateDirOnTheHost`); not run end to end.
+- **2026-12-19:** step 1 makes ES's runtime folder, `state.runtime_dir`, after every boot (the restart repair after red-team 02 of ES #160): ES records there a write of its trust floor whose outcome is unknown, so that a restart in the same boot keeps refusing trust under that floor. Not run end to end; `scripts/72_supported_local_setup.sh` makes it for its proofs beside the state folder (`TestSupportedLocalSetupCreatesTheInstallationDatabase`), and the launcher's check of it is tested (`TestESLauncherChecksStateDirOnTheHost`).

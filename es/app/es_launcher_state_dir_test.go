@@ -12,11 +12,12 @@ import (
 
 // TestESLauncherChecksStateDirOnTheHost pins RT2-1 (red-team 02 of ES #160):
 // in a container ES sees only the folders bound into it, so
-// scripts/05_start_es.sh applies ES's rule for state.dir to the host's
-// folders before every start (.docs/system_overview/configuration.md,
-// "state"). state.dir must be a folder, not a link, and every folder above
-// it, up to /, a folder, not a link, of root or of the UID ES runs as, that
-// group and others cannot write unless it has the sticky bit. Otherwise the
+// scripts/05_start_es.sh applies ES's rule for state.dir, and for
+// state.runtime_dir, to the host's folders before every start
+// (.docs/system_overview/configuration.md, "state"). Each must be a folder,
+// not a link, and every folder above it, up to /, a folder, not a link, of
+// root or of the UID ES runs as, that group and others cannot write unless
+// it has the sticky bit. Otherwise the
 // launcher refuses before it removes or starts any container. The check runs
 // for real here; docker and, where a case needs another UID, id are faked.
 func TestESLauncherChecksStateDirOnTheHost(t *testing.T) {
@@ -25,11 +26,13 @@ func TestESLauncherChecksStateDirOnTheHost(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		// arrange changes the layout and returns the state.dir the config
-		// names; fakeUID, when set, is the UID id gives the launcher.
-		arrange func(t *testing.T, l esLauncherStateLayout) string
-		fakeUID string
+		// names, and arrangeRuntime its state.runtime_dir; fakeUID, when
+		// set, is the UID id gives the launcher.
+		arrange, arrangeRuntime func(t *testing.T, l esLauncherStateLayout) string
+		fakeUID                 string
 		// refusal, when set, is the text the refusal must hold, with
-		// {parent}, {host} and {state} replaced by the layout's paths.
+		// {parent}, {host}, {state}, {rparent} and {runtime} replaced by the
+		// layout's paths.
 		refusal string
 	}{
 		{name: "a folder of ES's user under folders of root or that user starts ES"},
@@ -82,6 +85,44 @@ func TestESLauncherChecksStateDirOnTheHost(t *testing.T) {
 		{name: "a config without state.dir is refused", arrange: func(*testing.T, esLauncherStateLayout) string {
 			return ""
 		}, refusal: "ES start refused: state.dir is not set in "},
+		{name: "a runtime parent that anyone can write with the sticky bit starts ES", arrangeRuntime: func(t *testing.T, l esLauncherStateLayout) string {
+			chmodStateFixture(t, l.runtimeParent, 0o777|os.ModeSticky)
+			return l.runtime
+		}},
+		{name: "a runtime parent that its group can write is refused", arrangeRuntime: func(t *testing.T, l esLauncherStateLayout) string {
+			chmodStateFixture(t, l.runtimeParent, 0o775)
+			return l.runtime
+		}, refusal: "ES start refused: {rparent}, above state.runtime_dir {runtime} on this host, has mode 0775: remove its group and other write permission, or move state.runtime_dir"},
+		{name: "a runtime parent that is a link is refused", arrangeRuntime: func(t *testing.T, l esLauncherStateLayout) string {
+			link := filepath.Join(l.host, "run-link")
+			if err := os.Symlink(l.runtimeParent, link); err != nil {
+				t.Fatal(err)
+			}
+			return filepath.Join(link, "es-runtime")
+		}, refusal: "ES start refused: {host}/run-link, above state.runtime_dir {host}/run-link/es-runtime on this host, is a symbolic link: name state.runtime_dir by a path with no link in it"},
+		{name: "a state.runtime_dir that is a link is refused", arrangeRuntime: func(t *testing.T, l esLauncherStateLayout) string {
+			link := filepath.Join(l.runtimeParent, "es-runtime-link")
+			if err := os.Symlink(l.runtime, link); err != nil {
+				t.Fatal(err)
+			}
+			return link
+		}, refusal: "ES start refused: state.runtime_dir {rparent}/es-runtime-link is a symbolic link on this host: name state.runtime_dir by a path with no link in it"},
+		{name: "a state.runtime_dir that is a file is refused", arrangeRuntime: func(t *testing.T, l esLauncherStateLayout) string {
+			file := filepath.Join(l.runtimeParent, "es-runtime-file")
+			if err := os.WriteFile(file, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return file
+		}, refusal: "ES start refused: state.runtime_dir {rparent}/es-runtime-file is not a folder on this host"},
+		{name: "a missing state.runtime_dir is refused", arrangeRuntime: func(t *testing.T, l esLauncherStateLayout) string {
+			return filepath.Join(l.runtimeParent, "missing")
+		}, refusal: "ES start refused: state.runtime_dir {rparent}/missing does not exist on this host: make it as the user ES runs as, with mode 0700, after every boot, before ES starts"},
+		{name: "a state.runtime_dir with a trailing slash is refused", arrangeRuntime: func(t *testing.T, l esLauncherStateLayout) string {
+			return l.runtime + "/"
+		}, refusal: "ES start refused: state.runtime_dir {runtime}/ in "},
+		{name: "a config without state.runtime_dir is refused", arrangeRuntime: func(*testing.T, esLauncherStateLayout) string {
+			return ""
+		}, refusal: "ES start refused: state.runtime_dir is not set in "},
 		// The UID ES runs as decides: folders of the caller are refused for
 		// an ES that runs as another user, and a folder of that user passes.
 		{name: "folders of another user than ES's are refused", fakeUID: "4242", arrange: func(t *testing.T, l esLauncherStateLayout) string {
@@ -93,16 +134,33 @@ func TestESLauncherChecksStateDirOnTheHost(t *testing.T) {
 			true:  "ES start refused: {parent}, above state.dir {state} on this host, belongs to user 4343: give it to root or to user 4242, the user ES runs as",
 			false: "ES start refused: {parent}, above state.dir {state} on this host, belongs to user " + caller + ": give it to root or to user 4242, the user ES runs as",
 		}[root]},
+		{name: "runtime folders of another user than ES's are refused", fakeUID: "4242", arrange: func(t *testing.T, l esLauncherStateLayout) string {
+			chownStateFixture(t, l.parent, 4242)
+			return l.state
+		}, arrangeRuntime: func(t *testing.T, l esLauncherStateLayout) string {
+			if root {
+				chownStateFixture(t, l.runtimeParent, 4343)
+			}
+			return l.runtime
+		}, refusal: map[bool]string{
+			true:  "ES start refused: {rparent}, above state.runtime_dir {runtime} on this host, belongs to user 4343: give it to root or to user 4242, the user ES runs as",
+			false: "ES start refused: {parent}, above state.dir {state} on this host, belongs to user " + caller + ": give it to root or to user 4242",
+		}[root]},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			l, output, events, err := runESLauncherOverStateDir(t, test.arrange, test.fakeUID)
+			if test.name == "runtime folders of another user than ES's are refused" && !root {
+				// Giving state.dir's parent to user 4242 needs root, so the
+				// check stops at state.dir, before the runtime folder.
+				test.arrange = nil
+			}
+			l, output, events, err := runESLauncherOverStateDir(t, test.arrange, test.arrangeRuntime, test.fakeUID)
 			if test.refusal == "" {
 				if err != nil || events != "docker image\ndocker rm\ndocker run\n" {
 					t.Fatalf("the launcher did not start ES: err=%v events=%q output=%q", err, events, output)
 				}
 				return
 			}
-			want := strings.NewReplacer("{parent}", l.parent, "{host}", l.host, "{state}", l.state).Replace(test.refusal)
+			want := strings.NewReplacer("{parent}", l.parent, "{host}", l.host, "{state}", l.state, "{rparent}", l.runtimeParent, "{runtime}", l.runtime).Replace(test.refusal)
 			if err == nil || !strings.Contains(output, want) {
 				t.Fatalf("the launcher: err=%v output=%q, want a refusal with %q", err, output, want)
 			}
@@ -132,6 +190,9 @@ func TestESLauncherStateDirCheckAcceptsFoldersOfESsUserAsRoot(t *testing.T) {
 	_, output, events, err := runESLauncherOverStateDir(t, func(t *testing.T, l esLauncherStateLayout) string {
 		chownStateFixture(t, l.parent, 4242)
 		return l.state
+	}, func(t *testing.T, l esLauncherStateLayout) string {
+		chownStateFixture(t, l.runtimeParent, 4242)
+		return l.runtime
 	}, "4242")
 	if err != nil || events != "docker image\ndocker rm\ndocker run\n" {
 		t.Fatalf("the launcher did not start ES over a parent of its user 4242: err=%v events=%q output=%q", err, events, output)
@@ -139,14 +200,15 @@ func TestESLauncherStateDirCheckAcceptsFoldersOfESsUserAsRoot(t *testing.T) {
 }
 
 // esLauncherStateLayout is the host layout of runESLauncherOverStateDir:
-// host and parent are 0755 folders of the caller, and state, inside parent,
-// a 0700 one.
-type esLauncherStateLayout struct{ workspace, host, parent, state string }
+// host, parent and runtimeParent are 0755 folders of the caller, and state,
+// inside parent, and runtime, inside runtimeParent, 0700 ones.
+type esLauncherStateLayout struct{ workspace, host, parent, state, runtimeParent, runtime string }
 
 // runESLauncherOverStateDir runs scripts/05_start_es.sh on the generic path
-// over the layout, changed by arrange, with the real host check of state.dir
-// and a fake docker that records its calls; a fakeUID makes id -u print it.
-func runESLauncherOverStateDir(t *testing.T, arrange func(*testing.T, esLauncherStateLayout) string, fakeUID string) (esLauncherStateLayout, string, string, error) {
+// over the layout, changed by arrange and arrangeRuntime, with the real host
+// check of state.dir and state.runtime_dir and a fake docker that records
+// its calls; a fakeUID makes id -u print it.
+func runESLauncherOverStateDir(t *testing.T, arrange, arrangeRuntime func(*testing.T, esLauncherStateLayout) string, fakeUID string) (esLauncherStateLayout, string, string, error) {
 	t.Helper()
 	repo := executionPlatformRepoRoot(t)
 	realID, err := exec.LookPath("id")
@@ -160,16 +222,22 @@ func runESLauncherOverStateDir(t *testing.T, arrange func(*testing.T, esLauncher
 	l := esLauncherStateLayout{workspace: workspace, host: filepath.Join(workspace, "host")}
 	l.parent = filepath.Join(l.host, "parent")
 	l.state = filepath.Join(l.parent, "es-state")
-	for _, dir := range []string{l.host, l.parent, l.state} {
+	l.runtimeParent = filepath.Join(l.host, "run")
+	l.runtime = filepath.Join(l.runtimeParent, "es-runtime")
+	for _, dir := range []string{l.host, l.parent, l.state, l.runtimeParent, l.runtime} {
 		if err := os.Mkdir(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
 	chmodStateFixture(t, l.host, 0o755)
 	chmodStateFixture(t, l.parent, 0o755)
-	stateDir := l.state
+	chmodStateFixture(t, l.runtimeParent, 0o755)
+	stateDir, runtimeDir := l.state, l.runtime
 	if arrange != nil {
 		stateDir = arrange(t, l)
+	}
+	if arrangeRuntime != nil {
+		runtimeDir = arrangeRuntime(t, l)
 	}
 	proof := filepath.Join(workspace, "proof")
 	if err := os.Mkdir(proof, 0o755); err != nil {
@@ -180,8 +248,15 @@ func runESLauncherOverStateDir(t *testing.T, arrange func(*testing.T, esLauncher
 		"staging_root_dir": filepath.Join(proof, "es-staging"),
 		"results_root_dir": filepath.Join(proof, "es-results"),
 	}}
+	state := map[string]any{}
 	if stateDir != "" {
-		cfg["state"] = map[string]any{"dir": stateDir}
+		state["dir"] = stateDir
+	}
+	if runtimeDir != "" {
+		state["runtime_dir"] = runtimeDir
+	}
+	if len(state) > 0 {
+		cfg["state"] = state
 	}
 	data, err := json.Marshal(cfg)
 	if err != nil {

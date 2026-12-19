@@ -18,8 +18,9 @@ SUPPORTED_LOCAL_HOST_BOOTSTRAP_DIR="${PARENT_ROOT}/es-proof-bootstrap-${SUPPORTE
 SUPPORTED_LOCAL_GUEST_PROOF_DIR="${SUPPORTED_LOCAL_GUEST_PROOF_DIR:-/tmp/es-proof-${SUPPORTED_LOCAL_PROOF_ID}}"
 SUPPORTED_LOCAL_GUEST_BOOTSTRAP_DIR="${SUPPORTED_LOCAL_GUEST_BOOTSTRAP_DIR:-${SUPPORTED_LOCAL_GUEST_PROOF_DIR}.bootstrap}"
 # Guest setup keeps the proof's ES state folder outside the proof folder, at
-# <parent>/<proof-id>/es-state; the wrapper names the parent to the setup and
-# to both cleanups, so all three remove and make the same folder.
+# <parent>/<proof-id>/es-state, and ES's runtime folder at
+# <parent>/<proof-id>/es-runtime; the wrapper names the parent to the setup
+# and to both cleanups, so all three remove and make the same folders.
 SUPPORTED_LOCAL_GUEST_ES_STATE_PARENT="/run/execution-substrate/supported-local"
 SUPPORTED_LOCAL_GUEST_REPO_ROOT="${SUPPORTED_LOCAL_GUEST_REPO_ROOT:-${SUPPORTED_LOCAL_GUEST_BOOTSTRAP_DIR}/repo}"
 SUPPORTED_LOCAL_PORT_BASE="${SUPPORTED_LOCAL_PORT_BASE:-18440}"

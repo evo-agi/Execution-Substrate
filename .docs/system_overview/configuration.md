@@ -426,6 +426,7 @@ changes only a single-segment `operator` entry, which it turns into
 - `verification.workload_identity_binding.*`
 - `workload_vault_auth.default_mode`
 - `state.dir`: ES loads a config without it, and does not start without it (see "state" below)
+- `state.runtime_dir`: ES loads a config without it, and does not start without it (see "state" below)
 - `nomad.base_url`, `nomad.server_name`, `nomad.root_ca_file`, `nomad.server_spki_sha256`, `nomad.datacenter`, `nomad.timeout_seconds`, `nomad.token_file` when submit is enabled (see [Nomad HTTPS](#nomad-https))
 - `execution.staging_root_dir`, `execution.results_root_dir`, `execution.base_image`, `execution.runtime_support_binary`, `execution.spire_workload_api_socket_path` and `execution.retained_result_auth.*` when submit is enabled (each is listed for full execution under this section's Minimal valid configuration below); ES refuses to start if any of them is missing
 - `execution.runtime_profiles.control_plane_normal_shell.*` only when the bounded Control Plane normal-shell runtime profile is enabled
@@ -752,7 +753,9 @@ Minimal vault-auth example:
 `es-state.sqlite3`. Today it holds the installation (a random 32-byte ID and
 an epoch) and ES's trust floor (`.docs/system_overview/contracts.md`, section
 8, "Trust floor"); further control state of the installation is to join this
-database rather than a second store.
+database rather than a second store. `state.runtime_dir` names ES's runtime
+folder, where ES records a write to the database whose outcome is unknown,
+so that a restart before the host reboots still knows of it.
 
 - `state.dir` must be an absolute path without a trailing slash, `.` or `..`,
   and, when submit is configured, neither inside nor around
@@ -782,10 +785,46 @@ database rather than a second store.
   and after a crash leave `es-state.sqlite3-journal` where it is.
 - When ES cannot tell whether a new floor reached the disk, as after a disk
   error at the last sync of a write, it refuses every EGS answer under the
-  floor it then reads back until it has stored a higher one: check the disk
-  that holds `state.dir`, then set `publication.update_revision` above the
-  floor that the refusal names and restart EGS, before you restart ES,
-  which keeps that refusal in memory only.
+  floor it then reads back until it has stored a higher one, and records
+  that in its runtime record, so that an ES started again before the host
+  reboots refuses the same: check the disk that holds `state.dir`, then set
+  `publication.update_revision` above the floor that the refusal names and
+  restart EGS.
+- `state.runtime_dir` must be an absolute path without a trailing slash, `.`
+  or `..`, outside `state.dir`, with `state.dir` outside it, and, when submit
+  is configured, neither inside nor around `execution.staging_root_dir` or
+  `execution.results_root_dir`. ES loads a config without it and refuses to
+  start without it. The folder is held to `state.dir`'s rules above: it
+  must exist, belong to the user ES runs as with mode `0700`, and have only
+  folders above it that belong to root or to that user and that group and
+  others cannot write unless it has the sticky bit; ES checks it at start,
+  and `scripts/05_start_es.sh` checks the host's folders before every start.
+  It is meant to be on a file system that only a reboot clears, apart from
+  the disk that holds `state.dir`: on Linux a folder under `/run`, such as
+  `/run/es` in the examples. `/run` is emptied at every boot, so make the
+  folder after every boot, before ES starts: under systemd with
+  `RuntimeDirectory=es`, `RuntimeDirectoryMode=0700` and
+  `RuntimeDirectoryPreserve=yes` in ES's unit, or with a `tmpfiles.d` rule
+  such as `d /run/es 0700 <user> <group> -`. A folder removed while ES is
+  stopped loses the record.
+- In it ES keeps one runtime record for each installation,
+  `es-write-outcome-<installation ID in hex>`: a regular file of mode `0600`
+  that ES opens without following a link, fills with 4096 spaces and keeps
+  open. After a write of unknown outcome ES overwrites it in place with the
+  host's boot ID (`/proc/sys/kernel/random/boot_id`), the floor's value and
+  the error, and after the next write that commits, with spaces again, so
+  that recording needs no new name in the folder. An ES started while the
+  record names the current boot accepts no EGS answer under the floor it
+  reads until it has stored a higher one. One started after a reboot finds
+  another boot's ID there and empties the record, since the floor it reads
+  is then what the disk holds. A record that holds anything else, or a mark
+  or a host without a boot ID, as on macOS, keeps that refusal until a
+  write commits. ES refuses to start when it cannot open, read or write the
+  record, or when the record is a link, is not a regular file, has a second
+  name, or gives its group or others any permission. When ES logs
+  `ES could not record in <record> that its trust floor is not confirmed on
+  disk`, nothing carries the refusal over a restart: restart ES only after
+  it has stored a higher floor or after a reboot of the host.
 - ES never creates the database itself: a database made again after a loss
   would start at the lowest floor and accept trust ES had already left
   behind. On a new host, run once, before ES first starts:

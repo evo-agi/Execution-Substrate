@@ -1297,8 +1297,10 @@ Its signed `trust_model` shape:
   and ES reads the stored floor again before it judges the next answer.
   After an unknown outcome the floor read again may not be on the disk, so
   until a higher sequence is stored ES accepts no answer under that floor's
-  own sequence. ES does not start under trust older than its floor, so neither a running nor
-  a restarted ES goes back to older trust. Each admission decides under the
+  own sequence, and its runtime record in `state.runtime_dir` carries that
+  over a restart of ES until the host reboots. ES does not start under
+  trust older than its floor, so neither a running nor a restarted ES goes
+  back to older trust. Each admission decides under the
   lists of its own answer; startup and the keyed handoff's view keep the
   lists they accepted.
   When EGS does not answer, or its answer breaks a rule of this section, the

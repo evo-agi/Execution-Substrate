@@ -1888,7 +1888,7 @@ func esStartsFrom(t *testing.T, path string) error {
 	// Each start is that of a new host: a new installation database whose
 	// trust floor is 0.
 	if cfg.State.Dir == "" {
-		cfg.State.Dir = newESStateFolder(t)
+		cfg.State = newESState(t)
 	}
 	app, err := esapp.New(cfg)
 	if err != nil {

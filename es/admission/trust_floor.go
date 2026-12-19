@@ -36,38 +36,52 @@ func (r trustFloorRefusal) Error() string { return r.text }
 
 func (r trustFloorRefusal) Is(target error) bool { return r.kind != nil && target == r.kind }
 
-// openTrustFloor opens the installation database that state.dir names and
-// reads its trust floor. ES does not start without it: a database that ES
+// openTrustFloor opens the installation database that state.dir names,
+// reads its trust floor, and opens the installation's runtime record in
+// state.runtime_dir. ES does not start without either: a database that ES
 // made again by itself after a loss would start at the lowest floor and
-// accept trust it had already left behind
+// accept trust it had already left behind, and without the record a
+// restart in the same boot would forget a write of unknown outcome and
+// accept trust under a floor the disk may not hold
 // (.docs/system_overview/contracts.md, section 8, "Trust floor").
-func openTrustFloor(cfg esconfig.StateConfig) (controlstate.Store, controlstate.Floor, error) {
+func openTrustFloor(cfg esconfig.StateConfig) (controlstate.Store, *controlstate.RuntimeRecord, controlstate.Floor, error) {
 	if cfg.Dir == "" {
-		return nil, controlstate.Floor{}, errors.New("state.dir is not set: ES keeps its trust floor there; set it and run `es state init` once (.docs/system_overview/configuration.md, \"state\")")
+		return nil, nil, controlstate.Floor{}, errors.New("state.dir is not set: ES keeps its trust floor there; set it and run `es state init` once (.docs/system_overview/configuration.md, \"state\")")
+	}
+	if cfg.RuntimeDir == "" {
+		return nil, nil, controlstate.Floor{}, errors.New("state.runtime_dir is not set: ES records there a write of its trust floor whose outcome is unknown; set it to a folder of ES's user that only a reboot clears (.docs/system_overview/configuration.md, \"state\")")
 	}
 	ctx := context.Background()
 	store, err := controlstate.Open(ctx, cfg.Dir)
 	if errors.Is(err, controlstate.ErrNotFound) {
-		return nil, controlstate.Floor{}, fmt.Errorf("state.dir %s has no installation database: on a new host run `es state init`; after a loss or a restore follow the restore rule (.docs/system_overview/configuration.md, \"state\")", cfg.Dir)
+		return nil, nil, controlstate.Floor{}, fmt.Errorf("state.dir %s has no installation database: on a new host run `es state init`; after a loss or a restore follow the restore rule (.docs/system_overview/configuration.md, \"state\")", cfg.Dir)
 	}
 	if err != nil {
-		return nil, controlstate.Floor{}, fmt.Errorf("open the installation database in state.dir %s: %w", cfg.Dir, err)
+		return nil, nil, controlstate.Floor{}, fmt.Errorf("open the installation database in state.dir %s: %w", cfg.Dir, err)
 	}
 	installation, err := store.Installation(ctx)
 	if err == nil {
 		var floor controlstate.Floor
 		if floor, err = store.Floor(ctx, controlstate.FloorTrustSequence); err == nil {
+			record, recordErr := controlstate.OpenRuntimeRecord(cfg.RuntimeDir, installation)
+			if recordErr != nil {
+				_ = store.Close()
+				return nil, nil, controlstate.Floor{}, fmt.Errorf("open ES's runtime record in state.runtime_dir %s: %w; give ES's user a folder there that only a reboot clears (.docs/system_overview/configuration.md, \"state\")", cfg.RuntimeDir, recordErr)
+			}
 			log.Printf("es state: installation %x, epoch %d, trust floor sequence %d", installation.ID[:8], installation.Epoch, floor.Value)
-			return store, floor, nil
+			if record.Unconfirmed() {
+				log.Printf("es state: the trust floor, sequence %d, is not confirmed on disk: %s records that, since the host started, %s; ES accepts EGS trust only above sequence %d until it stores a higher one", floor.Value, record.Path(), record.Recorded(), floor.Value)
+			}
+			return store, record, floor, nil
 		}
 	}
 	_ = store.Close()
-	return nil, controlstate.Floor{}, fmt.Errorf("read the installation database in state.dir %s: %w", cfg.Dir, err)
+	return nil, nil, controlstate.Floor{}, fmt.Errorf("read the installation database in state.dir %s: %w", cfg.Dir, err)
 }
 
 // setTrustFloor makes floor the Service's copy of the stored trust floor.
-// It leaves trustFloorUnconfirmed as it is: only a raise that commits
-// clears it.
+// It leaves trustFloorUnconfirmed and the runtime record as they are: only
+// a raise that commits clears them.
 func (s *Service) setTrustFloor(floor controlstate.Floor) {
 	s.trustSequence = floor.Value
 	s.trustLists = floor.Digest
@@ -107,7 +121,8 @@ func (s *Service) holdTrustFloorOf(ctx context.Context, served egscontract.Runti
 // what this process can see, which a disk error can leave apart from what
 // the disk holds: until a later raise commits, no answer under that floor's
 // own sequence is accepted, and only a higher sequence, once stored, is. The
-// caller holds Service.mu.
+// runtime record in state.runtime_dir carries that over a restart of ES
+// until the host reboots. The caller holds Service.mu.
 func (s *Service) holdTrustFloor(ctx context.Context, sequence int64, lists [32]byte) error {
 	if s.trustFloorStale {
 		floor, err := s.trustFloor.Floor(ctx, controlstate.FloorTrustSequence)
@@ -142,6 +157,11 @@ func (s *Service) holdTrustFloor(ctx context.Context, sequence int64, lists [32]
 			s.trustFloorStale = true
 			if errors.Is(err, controlstate.ErrCommitUnknown) {
 				s.trustFloorUnconfirmed = true
+				if s.trustFloorRecord != nil {
+					if markErr := s.trustFloorRecord.Mark(controlstate.FloorTrustSequence, sequence, err); markErr != nil {
+						log.Printf("ES could not record in %s that its trust floor is not confirmed on disk (%v): until EGS's update_revision is set above %d and ES has stored it, restart ES only after a reboot of the host", s.trustFloorRecord.Path(), markErr, sequence)
+					}
+				}
 				return fmt.Errorf("store trust sequence %d as ES's trust floor: %w; the disk under state.dir %s may not have stored it: "+
 					"check that disk, then set EGS's update_revision above %d and restart EGS", sequence, err, s.cfg.State.Dir, sequence)
 			}
@@ -149,6 +169,11 @@ func (s *Service) holdTrustFloor(ctx context.Context, sequence int64, lists [32]
 		}
 		s.setTrustFloor(floor)
 		s.trustFloorUnconfirmed = false
+		if s.trustFloorRecord != nil {
+			if clearErr := s.trustFloorRecord.Clear(); clearErr != nil {
+				log.Printf("ES could not clear %s after storing trust floor sequence %d (%v): an ES started again before a reboot accepts no EGS trust under sequence %d until it stores a higher one", s.trustFloorRecord.Path(), sequence, clearErr, sequence)
+			}
+		}
 		return nil
 	}
 	s.trustSequence = sequence

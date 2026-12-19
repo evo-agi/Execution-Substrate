@@ -712,8 +712,11 @@ elif service == "es":
     results_root = get_path("execution", "results_root_dir")
     spire_socket = get_path("execution", "spire_workload_api_socket_path")
     state_dir = get_path("state", "dir")
+    runtime_dir = get_path("state", "runtime_dir")
     if state_dir and os.path.isabs(state_dir):
         rw_dirs.add(os.path.normpath(state_dir))
+    if runtime_dir and os.path.isabs(runtime_dir):
+        rw_dirs.add(os.path.normpath(runtime_dir))
     if staging_root and os.path.isabs(staging_root):
         rw_dirs.add(os.path.normpath(staging_root))
     if results_root and os.path.isabs(results_root):
@@ -805,9 +808,9 @@ verify_supported_local_es_root_profile() {
   fi
 }
 
-# verify_es_state_dir_on_host applies ES's rule for state.dir and the folders
-# above it (.docs/system_overview/configuration.md, "state") to the host's
-# folders, before ES starts in a container: there ES sees only the folders
+# verify_es_state_dir_on_host applies ES's rule for state.dir, state.runtime_dir
+# and the folders above them (.docs/system_overview/configuration.md, "state")
+# to the host's folders, before ES starts in a container: there ES sees only the folders
 # bound into it, which Docker makes, and a link in the host path is followed
 # before ES starts. The second argument is the UID ES runs as in the
 # container.

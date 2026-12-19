@@ -79,10 +79,11 @@ func TestESLauncherContainerUser(t *testing.T) {
 			staging := filepath.Join(proof, "es-staging")
 			results := filepath.Join(proof, "es-results")
 			state := filepath.Join(proof, "es-state")
+			runtime := filepath.Join(proof, "es-runtime")
 			data, err := json.Marshal(map[string]any{"execution": map[string]any{
 				"staging_root_dir": staging,
 				"results_root_dir": results,
-			}, "state": map[string]any{"dir": state}})
+			}, "state": map[string]any{"dir": state, "runtime_dir": runtime}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -206,6 +207,8 @@ exec "$LAUNCHER_REAL_PYTHON" "$@"
 			want = append(want,
 				// The launcher lists read-write mounts in sorted order.
 				"-v", results+":"+results+":rw",
+				// ES's runtime folder (state.runtime_dir).
+				"-v", runtime+":"+runtime+":rw",
 				"-v", staging+":"+staging+":rw",
 				// The installation database's folder (state.dir).
 				"-v", state+":"+state+":rw",

@@ -447,6 +447,12 @@ type Service struct {
 	// Service made without NewService, as tests make them, has none and
 	// keeps its floor in memory only.
 	trustFloor controlstate.Store
+	// trustFloorRecord is the installation's runtime record in
+	// state.runtime_dir (controlstate.RuntimeRecord), which carries
+	// trustFloorUnconfirmed over a restart of ES until the host reboots.
+	// NewService opens it and sets it once, with trustFloor; holdTrustFloor
+	// marks and clears it under mu.
+	trustFloorRecord *controlstate.RuntimeRecord
 
 	mu sync.RWMutex
 	// trustModel and trustModelSequence are the trust lists and the sequence
@@ -466,8 +472,8 @@ type Service struct {
 	// unknown, so the stored floor is read again before the next answer is
 	// judged. trustFloorUnconfirmed says that a raise's commit is unknown
 	// and no raise has committed since, so the floor read again may not be on
-	// disk: no answer under its own sequence is accepted. It lives in this
-	// process only.
+	// disk: no answer under its own sequence is accepted. NewService sets it
+	// from the runtime record, and holdTrustFloor keeps the record in step.
 	trustSequence         int64
 	trustLists            [32]byte
 	trustListsKnown       bool
@@ -634,7 +640,7 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 
 	// The installation database is opened last, so that a refusal above
 	// never leaves its lock held.
-	trustFloor, floor, err := openTrustFloor(cfg.State)
+	trustFloor, trustFloorRecord, floor, err := openTrustFloor(cfg.State)
 	if err != nil {
 		return nil, err
 	}
@@ -651,13 +657,16 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 		admissionPolicyEvaluator:   admissionPolicyEvaluatorFromConfig(cfg.AdmissionPolicy),
 		operationalRelease:         operationalReleaseOf(debug.ReadBuildInfo, runningExecutableSHA256),
 		trustFloor:                 trustFloor,
+		trustFloorRecord:           trustFloorRecord,
+		trustFloorUnconfirmed:      trustFloorRecord.Unconfirmed(),
 	}
 	service.setTrustFloor(floor)
 	service.operational = admissionstate.New(service)
 	return service, nil
 }
 
-// Close releases the installation database. The Service refuses every
+// Close releases the installation database and closes the runtime record,
+// which keeps what it holds. The Service refuses every
 // admission afterwards: its next trust read reads the floor again, which a
 // closed database refuses.
 func (s *Service) Close() error {
@@ -667,7 +676,11 @@ func (s *Service) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.trustFloorStale = true
-	return s.trustFloor.Close()
+	recordErr := s.trustFloorRecord.Close()
+	if err := s.trustFloor.Close(); err != nil {
+		return err
+	}
+	return recordErr
 }
 
 func validateExecutionRuntimeInputs(cfg esconfig.ExecutionConfig) error {

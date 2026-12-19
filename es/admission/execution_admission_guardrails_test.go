@@ -2682,15 +2682,30 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			},
 		},
 		{
-			// Only a raise whose commit is unknown sets it, and only a raise
-			// that commits clears it.
+			// NewService sets it from the runtime record, a raise whose
+			// commit is unknown sets it, and only a raise that commits
+			// clears it.
 			label:      "admission protected trust floor unconfirmed",
 			importPath: "execution-substrate/es/admission",
 			typeName:   "Service",
 			fieldName:  "trustFloorUnconfirmed",
 			want: map[string]int{
-				"es/admission/service.go:NewService|zero-initializer": 1,
-				"es/admission/trust_floor.go:Service.holdTrustFloor":  3,
+				"es/admission/service.go:NewService":                 1,
+				"es/admission/trust_floor.go:Service.holdTrustFloor": 3,
+			},
+		},
+		{
+			// trustFloorRecord, set once by NewService from the runtime
+			// record it opens, is marked and cleared only by holdTrustFloor
+			// under mu, and closed by Close under mu.
+			label:      "admission protected trust floor runtime record",
+			importPath: "execution-substrate/es/admission",
+			typeName:   "Service",
+			fieldName:  "trustFloorRecord",
+			want: map[string]int{
+				"es/admission/service.go:NewService":                 1,
+				"es/admission/service.go:Service.Close":              1,
+				"es/admission/trust_floor.go:Service.holdTrustFloor": 6,
 			},
 		},
 		{

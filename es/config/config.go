@@ -37,8 +37,9 @@ type Config struct {
 	Nomad             NomadConfig             `json:"nomad,omitempty"`
 	Execution         ExecutionConfig         `json:"execution,omitempty"`
 	// State names the folder of ES's installation database, which holds the
-	// trust floor (.docs/system_overview/configuration.md, "state"). The
-	// loader accepts a config without it; ES does not start without it.
+	// trust floor, and ES's runtime folder
+	// (.docs/system_overview/configuration.md, "state"). The loader accepts
+	// a config without them; ES does not start without them.
 	State StateConfig `json:"state,omitempty"`
 }
 
@@ -47,6 +48,13 @@ type StateConfig struct {
 	// neither its group nor others can enter. `es state init` makes the
 	// installation database in it.
 	Dir string `json:"dir"`
+	// RuntimeDir is the absolute path of a folder that ES's user owns, that
+	// neither its group nor others can enter, and that only a reboot clears,
+	// such as one under /run on Linux, apart from Dir's disk. ES records
+	// there a write to the installation database whose outcome is unknown,
+	// so that a restart before the host reboots still refuses trust under a
+	// floor the disk may not hold.
+	RuntimeDir string `json:"runtime_dir"`
 }
 
 type HTTPConfig struct {
@@ -363,25 +371,31 @@ func (c Config) Validate() error {
 	return nil
 }
 
-// Validate accepts an empty dir, which the loader allows and ES refuses at
-// start (admission.NewService), and otherwise an absolute, clean path that
-// is neither inside nor around an execution root.
+// Validate accepts an empty dir or runtime_dir, which the loader allows and
+// ES refuses at start (admission.NewService), and otherwise for each an
+// absolute, clean path that is neither inside nor around an execution root,
+// nor the other folder.
 func (c StateConfig) Validate(field string, cfg Config) error {
-	if c.Dir == "" {
-		return nil
-	}
-	if !filepath.IsAbs(c.Dir) || filepath.Clean(c.Dir) != c.Dir {
-		return fmt.Errorf("%s.dir must be an absolute path without a trailing slash, \".\" or \"..\"", field)
-	}
-	if cfg.SubmitConfigured() {
-		for _, root := range []struct{ name, path string }{
-			{"execution.staging_root_dir", cfg.Execution.StagingRootDir},
-			{"execution.results_root_dir", cfg.Execution.ResultsRootDir},
-		} {
-			if pathWithin(c.Dir, root.path) || pathWithin(root.path, c.Dir) {
-				return fmt.Errorf("%s.dir must be outside %s, and %s outside it", field, root.name, root.name)
+	for _, folder := range []struct{ key, path string }{{"dir", c.Dir}, {"runtime_dir", c.RuntimeDir}} {
+		if folder.path == "" {
+			continue
+		}
+		if !filepath.IsAbs(folder.path) || filepath.Clean(folder.path) != folder.path {
+			return fmt.Errorf("%s.%s must be an absolute path without a trailing slash, \".\" or \"..\"", field, folder.key)
+		}
+		if cfg.SubmitConfigured() {
+			for _, root := range []struct{ name, path string }{
+				{"execution.staging_root_dir", cfg.Execution.StagingRootDir},
+				{"execution.results_root_dir", cfg.Execution.ResultsRootDir},
+			} {
+				if pathWithin(folder.path, root.path) || pathWithin(root.path, folder.path) {
+					return fmt.Errorf("%s.%s must be outside %s, and %s outside it", field, folder.key, root.name, root.name)
+				}
 			}
 		}
+	}
+	if c.Dir != "" && c.RuntimeDir != "" && (pathWithin(c.Dir, c.RuntimeDir) || pathWithin(c.RuntimeDir, c.Dir)) {
+		return fmt.Errorf("%s.runtime_dir must be outside %s.dir, and %s.dir outside it: the runtime record must not be on the disk whose write it records", field, field, field)
 	}
 	return nil
 }

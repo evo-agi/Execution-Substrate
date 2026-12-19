@@ -569,7 +569,7 @@ func startResolvedPlanCustodyHermeticStack(t *testing.T, handler http.Handler) *
 	stack.agsRunning = true
 
 	esCfg := esconfig.Config{
-		State: esconfig.StateConfig{Dir: newESStateFolder(t)},
+		State: newESState(t),
 		HTTP: esconfig.HTTPConfig{
 			BindAddress:            "127.0.0.1",
 			Port:                   0,
