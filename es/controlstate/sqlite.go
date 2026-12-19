@@ -68,7 +68,7 @@ const (
     epoch = (SELECT epoch FROM es_installation) WHERE name = ? AND revision = ? AND value < ?`
 	restoreEpochSQL = `UPDATE es_installation SET epoch = epoch + 1 WHERE singleton = 1`
 	restoreFloorSQL = `UPDATE es_floor SET value = max(value, ?), digest = NULL, revision = revision + 1,
-    epoch = (SELECT epoch FROM es_installation)`
+    epoch = (SELECT epoch FROM es_installation) WHERE name = ?`
 )
 
 // sqliteStore is the SQLite backend of Store. It keeps one connection,
@@ -194,9 +194,10 @@ func initSchema(ctx context.Context, path string, id [32]byte, trustFloor int64)
 
 // Restore applies the restore rule to the installation database in dir
 // after a restore of the host or of the database: it starts a new epoch,
-// and sets every floor to the higher of its stored value and the value
-// proven outside the restored state (trustFloor for the trust sequence),
-// with no digest, so that only a higher value is accepted afterwards. It
+// and sets the trust sequence floor to the higher of its stored value and
+// trustFloor, the value proven outside the restored state, with no digest,
+// so that only a higher value is accepted afterwards. A floor added later
+// brings its own value proven outside the restored state. It
 // returns the installation and the trust sequence floor as stored before
 // and after.
 func Restore(ctx context.Context, dir string, trustFloor int64) (before, after Floor, installation Installation, err error) {
@@ -217,7 +218,7 @@ func Restore(ctx context.Context, dir string, trustFloor int64) (before, after F
 		if err := execOne(ctx, tx, restoreEpochSQL); err != nil {
 			return err
 		}
-		return execOne(ctx, tx, restoreFloorSQL, trustFloor)
+		return execOne(ctx, tx, restoreFloorSQL, trustFloor, string(FloorTrustSequence))
 	})
 	if err != nil {
 		return Floor{}, Floor{}, Installation{}, err

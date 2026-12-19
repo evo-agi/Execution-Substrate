@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"log"
 	"math/big"
@@ -36,6 +37,7 @@ import (
 	"execution-substrate/es/admission"
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/es/controlstate"
 	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/contracts/runtimeconfig"
@@ -161,6 +163,21 @@ func TestStartFailsWhenTrustModelVerificationIsInvalid(t *testing.T) {
 
 	if _, err := service.Start(ctx); err == nil || !strings.Contains(err.Error(), "verify trust model") {
 		t.Fatalf("expected trust-model verification startup failure, got %v", err)
+	}
+	// The App whose Start failed still holds the installation database,
+	// which admits one ES at a time, until it is closed.
+	if again, err := esapp.New(cfg); err == nil || again != nil || !errors.Is(err, controlstate.ErrHeld) {
+		t.Fatalf("a second App while the first is open: %v, want %v", err, controlstate.ErrHeld)
+	}
+	if err := service.Close(); err != nil {
+		t.Fatalf("close the App whose Start failed: %v", err)
+	}
+	again, err := esapp.New(cfg)
+	if err != nil {
+		t.Fatalf("an App after the failed one was closed: %v", err)
+	}
+	if err := again.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
