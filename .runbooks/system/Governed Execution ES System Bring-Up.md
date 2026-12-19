@@ -117,7 +117,7 @@ go run ./scripts/internal/signingkeygen ags /abs/path/private/ags-signer.json
 go run ./scripts/internal/signingkeygen egs /abs/path/private/egs-signer.json
 ```
 
-Each command prints the key's public part. Put the AGS one into the ES `verification` entries `provenance`, `derivation_attestation` and `workload_identity_binding`, the EGS one into `verification.trust_model`, and the AGS `key_id` into the EGS `runtime_trust.signer_policy.allowed_signers`. `ags.json` and `egs.json` now hold private keys: make each readable only by the account that runs its service (for example `chmod 0600`), since AGS and EGS refuse to start on a config other users can read. Remove the two key files once the configs hold the keys. `scripts/72_supported_local_setup.sh` does all of this itself.
+Each command prints the key's public part. Put the AGS one into the ES `verification` entries `provenance`, `derivation_attestation` and `workload_identity_binding`, the EGS one into `verification.trust_model`, the AGS `key_id` into the EGS `runtime_trust.signer_policy.allowed_signers`, and the same AGS `key_id` into the `signer_key_id` of every rule in the ES `admission_policy.workload_grants.rules`: ES refuses at startup a rule whose `signer_key_id` is not `verification.provenance.key_id`, and the template's rules name the template key `ags-key-1`. `ags.json` and `egs.json` now hold private keys: make each readable only by the account that runs its service (for example `chmod 0600`), since AGS and EGS refuse to start on a config other users can read. Remove the two key files once the configs hold the keys. `scripts/72_supported_local_setup.sh` does all of this itself.
 
 For the clean supported-host path, use `BRINGUP_PROFILE=prepare-only scripts/01_bringup.sh up` for the control plane and `BRINGUP_PROFILE=full scripts/01_bringup.sh check` against the already-running pre-managed Nomad endpoint.
 
@@ -158,7 +158,7 @@ export ARS_READ_KEY="/abs/path/execution-client-key.pem"
 
 `scripts/01_bringup.sh` and `scripts/10_health_check.sh` use a runtime-issued client certificate for all service health checks because `/health` is now behind strict mTLS. They use the ARS read client only for the workload-zone Vault blob read when the operator identity is not sufficient. If `ARS_READ_CERT` and `ARS_READ_KEY` are omitted, those checks fall back to `CALLER_CERT` and `CALLER_KEY`.
 
-The current repo-owned AGS and ES configs keep `authorization.allowed_spiffe_path_prefixes=["operator/local"]`, so the operator identity above remains the right credential for the documented helper path even though those services now authorize callers from configured SPIFFE path prefixes rather than from hard-coded caller checks.
+The default AGS and ES example configs (`.examples/config/ags.json` and `es.json`) keep `authorization.allowed_spiffe_path_prefixes=["operator/local"]`, so the operator identity above remains the right credential for the documented helper path even though those services now authorize callers from configured SPIFFE path prefixes rather than from hard-coded caller checks.
 
 ### 3. Export the service URLs
 
@@ -250,8 +250,10 @@ scripts/01_bringup.sh up
 
 What this does:
 
+- verifies Docker readiness (`docker info`)
 - regenerates `.out/Dockerfile` through `scripts/generate_control_plane_dockerfile.sh`, then rebuilds the shared service image used by the current bring-up path; that image currently bundles `ars`, `ags`, `egs`, `es`, `es-runtime-support`, and `cgs` even though the minimal operator path starts only ARS, EGS, AGS, and ES
 - proves that Docker host networking can actually reach host loopback from a container before continuing; on a user-namespace-remapped Docker daemon, Docker refuses host networking (`cannot share the host's network namespace when user namespaces are enabled`), so bring-up stops here before starting any service. Rootless Docker is untested and unsupported for bring-up
+- records the ES same-path staging proof at `${BRINGUP_DIR}/staging-invariant.json`
 - starts ARS, verifies ARS health, and verifies the configured workload-zone Vault blob through ARS; ARS runs in its container as your numeric UID and primary GID, with no supplementary groups. Before any service starts, bring-up checks ARS's storage and refuses unless:
   - `storage.root_dir` and `storage.index_file` are absolute paths written in normal form: no `.` or `..` component, no repeated or trailing slash, no leading or trailing whitespace (the form Python's `os.path.normpath` writes). ARS opens both exactly as written while its mounts use the normal form, so the refusal prints the form to write instead. A missing storage root is created as you
   - the index file already exists as a regular file, not a symbolic link
@@ -261,15 +263,13 @@ What this does:
   - storage that an earlier bring-up wrote as root, or that is shared through another group, fails this check, and the refusal prints the `sudo chown` command that hands it back to you; a storage root or index file that you cannot reach at all, or a directory above the storage that ARS cannot search, is refused with its path
 - starts EGS and AGS and waits for their public health surfaces to report `"ready": true`; both run as your numeric UID and primary GID too
 - ARS, EGS and AGS read their config file and every file it names in a `*_file` setting (TLS certificate, key and client CA, and for AGS its ARS client certificate, key and root CA) as you, so each must be readable by your UID or your primary group; and because no service runs as root, every configured port must be 1024 or higher (the defaults are 8442 to 8445) unless your host allows unprivileged processes to bind lower ports
+- starts Nomad from `NOMAD_CONFIG` as a bounded local fallback/troubleshooting path and provisions its access control, which writes the token file ES reads (`nomad.token_file`); this comes before ES because ES refuses to start without that token. It then waits for a leader plus at least one ready node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
+  - readiness refuses that Nomad unless it encrypts its gossip (`gossip=encrypted`). Before Nomad starts, put a keyring at `server/serf.keyring` in the `data_dir` that `NOMAD_CONFIG` names: mode `0600`, holding a JSON list with one key from `nomad operator gossip keyring generate`, for example `["<key>"]`. Nomad reads the keyring when it starts
 - starts ES and waits for its admission-oriented health surface to report `"ready": true`; without a supported-local roots profile, ES runs in its container as your numeric UID and primary GID (what `id -u` and `id -g` print), with no supplementary groups. ES refuses to start unless:
   - the configured staging and results roots are owned by your UID and your primary group; ES refuses to start with roots that have another group, whether the group was set directly, for example to a shared project group, or inherited from a setgid parent directory; the inherited case is reported as `nested staging directory ownership is unavailable`. Keep the bring-up workspace out of setgid directories whose group is not your primary group
   - the file system under the roots stores the modes ES gives files and directories, gives regular files the same device as directories, and supports the no-replace rename. ES refuses to start otherwise, with a message that names what failed, for example `staged files report another device than the staging root` (an overlay whose layers are on different file systems, without `xino`), `staged 0755 directory mode is unavailable` (a share that fixes modes), or `no-replace rename to a free result name is unavailable` (a file system whose rename accepts no flags, as some FUSE and network file systems do). ES refuses such a file system even if your submissions never use governed mounts, because staging a governed mount needs `0755` directories and `0644` and `0755` files
   - the retained-result key file is owned by you, has mode `0400` or `0600` and sits outside both roots
   - the ES config file and every other file it names in a `*_file` setting (TLS certificate, key and client CA, the ARS and EGS client certificates, keys and root CA) are readable by your UID or your primary group; a file readable only by root, or only through another group you belong to, stops ES when it loads that file
-- records the ES same-path staging proof at `${BRINGUP_DIR}/staging-invariant.json`
-- verifies Docker readiness
-- starts Nomad from `NOMAD_CONFIG` as a bounded local fallback/troubleshooting path, then waits for a leader plus at least one ready node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
-  - readiness refuses that Nomad unless it encrypts its gossip (`gossip=encrypted`). Before Nomad starts, put a keyring at `server/serf.keyring` in the `data_dir` that `NOMAD_CONFIG` names: mode `0600`, holding a JSON list with one key from `nomad operator gossip keyring generate`, for example `["<key>"]`. Nomad reads the keyring when it starts
 - runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready
 
 Note:
@@ -317,9 +317,9 @@ export BRINGUP_PROFILE="prepare-only"
 scripts/01_bringup.sh up
 ```
 
-This still starts ARS, EGS, AGS, and ES, and it still verifies the workload-zone Vault blob. It intentionally skips Nomad and Docker readiness.
+This still starts ARS, EGS, AGS, and ES, and it still verifies the workload-zone Vault blob. It intentionally skips Nomad and the submit-readiness checks.
 
-Prepare-only still requires Docker because the hot-path control plane now runs in containers.
+Prepare-only still requires Docker because the hot-path control plane now runs in containers, so it still checks first that Docker answers (`docker info`).
 
 In this profile, successful bring-up proves `prepare-ready` only. `submit-ready` is intentionally skipped because `:submit` and lifecycle are out of scope for `prepare-only`.
 
@@ -567,3 +567,4 @@ failed executions retain staging.
 - **2026-12-12:** the input row says what `413 request_too_large` means: AGS refuses an artifact payload over 32 MiB, the most the artifact registry stores as one blob, a publish request over 45,005,484 bytes or one whose artifact, publication and admission are over 256 KiB together, both before it decodes them, or metadata that would make a blob it builds over 256 KiB, the most ES reads of one, and ES refuses a `:prepare` or `:submit` request over 256 KiB before it decodes it. No step's commands changed (PR #126).
 - **2026-12-18:** the readiness row says that after a failed sync ARS does not serve, until the host rebooted, the registration it was writing and answered with `500`, and that its publisher publishes that artifact again after the reboot. No step's commands changed (PR #117).
 - **2026-12-19:** Test Evidence says that the macOS workflow runs only in the merge queue and on pull requests that are not drafts, where a draft's "test on macOS" passes without running a test (PR #153).
+- **2026-12-19:** the full-profile list of step 4 follows the order in which `scripts/01_bringup.sh up` runs its steps: Docker readiness first, the ES staging proof before ARS starts, and Nomad with its access control before ES, which needs Nomad's token; the prepare-only profile says that it still checks Docker and skips Nomad and the submit-readiness checks; step 1 says that the AGS `key_id` also goes into the `signer_key_id` of each ES workload grant rule, and step 2 that the default example configs, not every repo-owned config, allow only `operator/local`. No step's commands changed (PR #159).
