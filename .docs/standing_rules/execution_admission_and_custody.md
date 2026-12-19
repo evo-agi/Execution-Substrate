@@ -894,8 +894,9 @@ repair must receive a fresh targeted independent audit with no repair defect
 before the later Tranche B semantic/docs/assurance repair may begin. Native
 Linux validation was not inherited as a pre-B gate. Governed native Linux
 observation remains necessary for an operational claim about a deployment
-architecture: linux/amd64 for Remote Alpha and linux/arm64 for the
-supported-local profile. Cross-compilation is compile evidence only. These
+architecture: linux/amd64 for Remote Alpha. ES makes no operational
+supported-local linux/arm64 claim since the owner retired the Mac VM as an ES
+host on 2026-12-18. Cross-compilation is compile evidence only. These
 environment-bound lanes are not an automatic pre-commit condition for local
 source preservation or integration; a new bounded witness for this candidate
 requires a concrete changed-interaction selection.

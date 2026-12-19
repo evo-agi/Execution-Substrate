@@ -131,10 +131,10 @@ sequence does not impose a blanket native pre-commit gate on local source
 preservation or integration. The owning acceptance and local-commit split is in
 `.docs/standing_rules/execution_admission_and_custody.md` and `.docs/execution_lifecycle/contracts.md`.
 
-For an actual claimed operating environment and architecture, governed Ubuntu
-24.04 linux/amd64 for Remote Alpha and governed Ubuntu 24.04 linux/arm64 for
-supported-local must supply real filesystem-custody syscall and mount-crossing
-observations. The relevant admission test must exercise:
+For the claimed operating environment and architecture, governed Ubuntu 24.04
+linux/amd64 for Remote Alpha must supply real filesystem-custody syscall and
+mount-crossing observations. Supported-local on governed Ubuntu 24.04
+linux/arm64 is no longer a claimed environment (section 5). The relevant admission test must exercise:
 
 - `openat2` with beneath, no-magic-link, no-symlink, and no-cross-device
   resolution;
@@ -152,8 +152,8 @@ Evidence reuse or a new bounded witness depends on the concrete changed
 interaction and operating claim; merge ancestry alone does not require a
 blanket native campaign. Until the relevant claimed-architecture behavior is
 qualified, report that operating claim as pending rather than supported by
-inference. Neither the Remote Alpha amd64 nor supported-local arm64 claim is
-narrowed, and no universal platform guarantee is inferred. These operating
+inference. The Remote Alpha amd64 claim is not narrowed, and no universal
+platform guarantee is inferred. These operating
 requirements are not an automatic prerequisite to a separately authorized
 local source-preservation or integration commit.
 
@@ -173,13 +173,19 @@ The following conditions disqualify a host from `supported`.
 
 For the current slice, package installation alone is not qualification. A host that has Docker and Nomad installed but still cannot expose positive natural `cpu.totalcompute` remains unsupported.
 
-## 5. Known Local Qualification Results On This Mac
+## 5. The Former Local Reference Host On The Mac
 
-These observed qualification results are for the current Apple Silicon Mac and the specific local guest profiles investigated here. They are host/profile-specific facts, not global platform claims.
+The owner retired the Mac VM as an ES host on 2026-12-18. ES has no supported
+local host now. Its one supported host is the Remote Alpha host (Ubuntu 24.04,
+linux/amd64), whose acceptance is in
+[Remote Supported-Host Alpha](remote_supported_host_alpha.md), not in this
+spec. The supported-local setup and proof scripts,
+`scripts/72_supported_local_setup.sh` and `scripts/73_supported_local_proof.sh`,
+are still in the repository, and the proof script still drives that VM; no host
+is qualified to run them. The procedure in sections 6 to 8 stays here while
+they are.
 
-### Current supported local reference profile on this Mac
-
-The current supported local reference profile on this Mac is:
+Until then, the local reference profile on that Apple Silicon Mac was:
 
 - Lima `qemu`
 - Ubuntu 24.04 arm64
@@ -189,14 +195,18 @@ The current supported local reference profile on this Mac is:
 - no `NOMAD_CLIENT_CPU_TOTAL_COMPUTE`
 - operator/readiness reports `nomad-startup-mode: pre-managed`, `submit-ready-mode: natural`, and `supported-environment: supported`
 
-### Current known unsupported local profiles on this Mac
+These results were for that Mac and the specific local guest profiles
+investigated there. They are host/profile-specific facts, not global platform
+claims.
 
-The following investigated local guest profiles are currently unsupported for the natural `supported` claim on this Mac.
+### Local profiles that did not qualify on the Mac
+
+The following investigated local guest profiles did not qualify for the natural `supported` claim on that Mac.
 
 - Ubuntu 24.04 VMware/aarch64 guest
 - Lima `vz` guest running Ubuntu 24.04 arm64
 
-Observed facts from the real root-managed path for those unsupported local profiles:
+Observed facts from the real root-managed path for those profiles:
 
 - packaged `nomad.service` was enabled and started successfully
 - the active Nomad endpoint was root-managed and non-`-dev`
@@ -208,11 +218,7 @@ Observed facts from the real root-managed path for those unsupported local profi
 - SMBIOS processor information reported unusable or unknown processor speed
 - installing `dmidecode` or `cpufrequtils` confirmed the missing inputs but did not make natural Nomad CPU fingerprinting succeed
 
-The narrow current conclusions are:
-
-- on this Mac, Lima `qemu` + Ubuntu 24.04 arm64 currently qualifies as the real supported local profile
-- on this Mac, the investigated VMware/aarch64 and Lima `vz` local guest profiles are unsupported for the natural supported-host claim today because the real service path still leaves natural `cpu.totalcompute=0`
-
+The real service path left natural `cpu.totalcompute=0` for those profiles.
 This does not prove:
 
 - Ubuntu is unsupported in general
@@ -338,6 +344,9 @@ Installing `dmidecode` or `cpufrequtils` is diagnostic only. Those packages do n
 
 ### Step 5: verify the operator labels
 
+No host is qualified to run the supported-local setup script that this step
+uses (section 5).
+
 After the control plane is started with the normal repo configs and TLS material, use the repo-owned path that preserves pre-managed Nomad truth:
 
 ```bash
@@ -361,9 +370,9 @@ If the output instead shows `managed-local`, `bounded-override`, or a failed sub
 
 Do not use `BRINGUP_PROFILE=full scripts/01_bringup.sh up` as the supported proof path. That path manages Nomad locally and remains `bounded-fallback` by definition.
 
-On the current supported local reference host on this Mac, `scripts/72_supported_local_setup.sh setup` is the guest-side repo-owned replacement for the earlier out-of-repo experiment harnesses. It prepares the bounded supported-local proof environment, including the proof-scoped real SPIRE server/agent path and the proof-scoped real Vault dev/test target used by the higher-value runtime-identity credential-flow proof, but it still does not qualify the host by itself.
+On the Mac VM (section 5), `scripts/72_supported_local_setup.sh setup` was the guest-side repo-owned replacement for the earlier out-of-repo experiment harnesses. It prepares the bounded supported-local proof environment, including the proof-scoped real SPIRE server/agent path and the proof-scoped real Vault dev/test target used by the higher-value runtime-identity credential-flow proof, but it still does not qualify the host by itself.
 
-Because Lima mounts the host repo tree read-only inside the current `qemu` guest on this Mac, the canonical supported-local proof wrapper now stages a fresh host-worktree snapshot into guest bootstrap scratch and executes the proof from that staged snapshot rather than from the mounted repo view. The canonical proof record still lives on the host under `.out/es-proof-<id>/`. Any guest `/tmp/es-proof-<id>` or `/tmp/es-proof-<id>.bootstrap` workspace used by the repo-owned supported-local wrapper is proof-owned transient scratch, not the canonical proof workspace: stale proof-owned guest scratch is cleaned before a new wrapper run and successful current-run guest scratch is removed after the host evidence copy.
+Because Lima mounts the host repo tree read-only inside the `qemu` guest, the supported-local proof wrapper stages a fresh host-worktree snapshot into guest bootstrap scratch and executes the proof from that staged snapshot rather than from the mounted repo view. The canonical proof record still lives on the host under `.out/es-proof-<id>/`. Any guest `/tmp/es-proof-<id>` or `/tmp/es-proof-<id>.bootstrap` workspace used by the repo-owned supported-local wrapper is proof-owned transient scratch, not the canonical proof workspace: stale proof-owned guest scratch is cleaned before a new wrapper run and successful current-run guest scratch is removed after the host evidence copy.
 
 ## 7. Evidence Collection Checklist
 
@@ -406,7 +415,7 @@ The current primary proof path is documented in:
 
 - [.runbooks/system/Governed Execution ES System Bring-Up.md](../../.runbooks/system/Governed%20Execution%20ES%20System%20Bring-Up.md)
 
-The preferred command path there is now:
+On the Mac VM (section 5), the command path there was:
 
 ```bash
 scripts/73_supported_local_proof.sh run
@@ -418,7 +427,7 @@ That order keeps host qualification and smoke execution separate:
 - inside that wrapper, the `prepare-only` bring-up plus full-profile `check` still proves the supported host boundary before any workload proof is accepted
 - the later execute-loop runs use the bounded runtime-identity Vault-login workload and the bounded Control Plane normal-shell runtime-contract workload as the canonical higher-value governed execution proofs on that already-qualified host
 - the Control Plane normal-shell proof fetches the retained result bundle and validates the expected proof Codex stdout/stderr, final message, workspace diff, and workspace archive artifacts
-- the wrapper may still use guest `/tmp/es-proof-<id>` plus `/tmp/es-proof-<id>.bootstrap` internally on this Mac because the Lima-mounted repo tree is read-only inside the guest, but those scratch paths are proof-owned transient implementation detail rather than the canonical proof workspace
+- the wrapper uses guest `/tmp/es-proof-<id>` plus `/tmp/es-proof-<id>.bootstrap` internally because the Lima-mounted repo tree is read-only inside the guest, but those scratch paths are proof-owned transient implementation detail rather than the canonical proof workspace
 
 The bounded useful credential flow runbook remains the higher-value proof on top of that qualified host, not a replacement for host qualification.
 
