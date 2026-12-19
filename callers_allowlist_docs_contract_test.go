@@ -157,14 +157,15 @@ var callersAllowlistMentions = map[string]struct {
 	count int
 	why   string
 }{
-	"scripts/72_supported_local_setup.sh":                                  {3, "listed: the supported-local setup"},
-	"scripts/internal/client_failures.sh":                                  {1, "an error message that names the setting"},
-	"scripts/internal/remote_alpha_upgrade_ags.py":                         {5, "listed: moves `operator` to `operator/local` (ALLOWLIST_MOVES)"},
-	"scripts/internal/remote_alpha_upgrade_es.py":                          {5, "listed: reads the allowlist for today's workload grants and checks its keys; writes no entry"},
-	"scripts/internal/remote_alpha_user_identity.py":                       {4, "listed: adds and removes one user/<name>"},
-	".examples/config/ars.json":                                            {1, "ARS's own allowlist, of the callers of ARS, which the list does not cover"},
-	".runbooks/system/Governed Execution ES Remote Alpha User Identity.md": {1, "listed: \"Revoke by hand\" takes a user/<name> out of both allowlists"},
-	".runbooks/system/Governed Execution ES System Bring-Up.md":            {2, "says the default configs keep operator/local (callersDefaultClaims), and a failure row that names the setting; adds no caller"},
+	"scripts/72_supported_local_setup.sh":                                    {3, "listed: the supported-local setup"},
+	"scripts/internal/client_failures.sh":                                    {1, "an error message that names the setting"},
+	"scripts/internal/remote_alpha_upgrade_ags.py":                           {5, "listed: moves `operator` to `operator/local` (ALLOWLIST_MOVES)"},
+	"scripts/internal/remote_alpha_upgrade_es.py":                            {5, "listed: reads the allowlist for today's workload grants and checks its keys; writes no entry"},
+	"scripts/internal/remote_alpha_user_identity.py":                         {4, "listed: adds and removes one user/<name>"},
+	".examples/config/ars.json":                                              {1, "ARS's own allowlist, of the callers of ARS, which the list does not cover"},
+	".runbooks/system/Governed Execution ES Remote Alpha User Identity.md":   {1, "listed: \"Revoke by hand\" takes a user/<name> out of both allowlists"},
+	".runbooks/system/Governed Execution ES System Bring-Up.md":              {2, "says the default configs keep operator/local (callersDefaultClaims), and a failure row that names the setting; adds no caller"},
+	".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md": {5, "step 8 removes the entries that let one caller publish; adds no caller"},
 }
 
 // callersSection returns the list's bullets: each top-level bullet's
