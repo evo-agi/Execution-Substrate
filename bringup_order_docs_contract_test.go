@@ -210,6 +210,10 @@ func bringUpOrderProblems(script, runbook string) []string {
 	}
 	list := section[i+len(listOpener):]
 	if j := strings.Index(list, "\n\n"); j >= 0 {
+		// Markdown keeps a bullet after a blank line in the same list.
+		if next := strings.TrimLeft(list[j:], "\n"); strings.HasPrefix(next, "- ") || strings.HasPrefix(next, "  ") {
+			problems = append(problems, bringUpRunbookPath+": the full-profile list goes on after a blank line; keep its bullets together")
+		}
 		list = list[:j]
 	}
 	var bullets []string
@@ -363,6 +367,9 @@ func TestBringUpOrderCheckRefusesEachDrift(t *testing.T) {
 		{"a profile switch that does not close", strings.Replace(script, "    echo \"  scripts/30_prepare.sh   # after exporting PREPARE_JSON and the usual TLS/URL env\"\n  fi\n", "    echo \"  scripts/30_prepare.sh   # after exporting PREPARE_JSON and the usual TLS/URL env\"\n", 1), runbook, "does not close the profile switch"},
 		{"a word that runs into a semicolon", insertBefore(script, esStart, "  echo hi;\n"), runbook, "has a shape the check does not read"},
 		{"H1a: the note bullet with other text before it", script, strings.Replace(runbook, "- ARS, EGS and AGS read their config file", "- Files - ARS, EGS and AGS read their config file", 1), "a bullet no step or note names"},
+		{"runbook adds a bullet after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n- starts CGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
+		{"a fi outside the profile switch", insertBefore(script, esStart, "  fi\n"), runbook, "a fi outside the profile switch"},
+		{"a second cmd_up", script + "\ncmd_up() {\n  check_docker_ready\n}\n", runbook, "want one cmd_up"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if test.script == script && test.runbook == runbook {

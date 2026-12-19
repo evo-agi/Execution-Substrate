@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
+	"testing/fstest"
 )
 
 // callersSectionHeading opens the one list, in configuration.md, of the
@@ -16,11 +19,10 @@ import (
 const callersSectionHeading = "## Callers the repository's configs allow\n"
 
 // callersPointer is the sentence that the contracts docs carry, word for
-// word, where they say which callers the repo's configs allow, so the list
-// itself lives in one place.
-const callersPointer = "The Control Plane example configs, `scripts/72_supported_local_setup.sh` run with `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1`, and so by default each proof that `scripts/73_supported_local_proof.sh` runs, add `spiffe://execution.internal/service/control-plane` to the AGS and ES allowlists; " +
-	"step 6 of the Remote Alpha User Identity runbook (`.runbooks/system/Governed Execution ES Remote Alpha User Identity.md`) adds one named caller, `spiffe://execution.internal/user/<name>`, to the AGS and ES allowlists of the Remote Alpha box, and its step 9 removes it. " +
-	"`.docs/system_overview/configuration.md`, section \"Callers the repository's configs allow\", lists every repo-owned config, script and runbook with the callers it allows"
+// word, where they say which callers the repo's configs allow. It only
+// points: it names no script and no caller, so the list's facts live in one
+// place (check 02 of PR #159, N1).
+const callersPointer = "`.docs/system_overview/configuration.md`, section \"Callers the repository's configs allow\", lists every repo-owned config, script and runbook that adds a caller to the AGS and ES allowlists, and the callers each adds"
 
 // callersPointerPlaces says how often each doc carries callersPointer: once
 // for each place that says which callers the default example configs allow.
@@ -41,6 +43,23 @@ var callersPointerLines = []struct{ path, line string }{
 	{configurationDocPath, "  - the default example configs (`.examples/config/ags.json` and `es.json`) and the bring-up configs copied from them keep `authorization.allowed_spiffe_path_prefixes=[\"operator/local\"]` for AGS and ES, even though caller authorization is now deployment-configured rather than hard-coded in those services; section \"Callers the repository's configs allow\" above lists the configs, scripts and runbooks that add callers"},
 }
 
+// callersDefaultExamples are the default example configs: the list's
+// ["operator/local"] bullet names them so.
+var callersDefaultExamples = []string{".examples/config/ags.json", ".examples/config/es.json", ".examples/config/es.configured_literal_policy_demo.json"}
+
+// callersDefaultClaims are the places outside the list that say the default
+// example configs allow only operator/local, each pinned whole. The check
+// refuses a default example config that allows another caller, so a change
+// there also brings these places back to a reader.
+var callersDefaultClaims = []struct{ path, text string }{
+	{".docs/execution_lifecycle/contracts.md", "- The default example configs keep that allowlist operator-only:\n  - `spiffe://execution.internal/operator/local`\n"},
+	{".docs/system_overview/contracts.md", "- The default example configs keep that AGS caller allowlist operator-only:\n  - `spiffe://execution.internal/operator/local`\n"},
+	{".docs/system_overview/contracts.md", "  - the default example configs still keep those allowlists operator-only:\n    - `spiffe://execution.internal/operator/local`\n"},
+	{".docs/system_overview/contracts.md", "- The default example configs keep that ES caller allowlist operator-only:\n  - `spiffe://execution.internal/operator/local`\n"},
+	{configurationDocPath, "  - the default example configs (`.examples/config/ags.json` and `es.json`) and the bring-up configs copied from them keep `authorization.allowed_spiffe_path_prefixes=[\"operator/local\"]` for AGS and ES"},
+	{".runbooks/system/Governed Execution ES System Bring-Up.md", "The default AGS and ES example configs (`.examples/config/ags.json` and `es.json`) keep `authorization.allowed_spiffe_path_prefixes=[\"operator/local\"]`"},
+}
+
 // callersScriptDefaults are the lines of the scripts that decide which
 // callers a supported-local setup or proof allows, each with the bullet of
 // the list (its allowlist, as written there) that must name the script and
@@ -59,20 +78,89 @@ var callersScriptDefaults = []struct {
 	{"scripts/internal/remote_alpha_upgrade_ags.py", `ALLOWLIST_MOVES = {"operator": "operator/local"}`, "", "the AGS upgrade\nchanges only a single-segment `operator` entry, which it turns into\n`operator/local`"},
 }
 
+// callersDecidingNames are the names whose lines decide which callers a
+// supported-local setup or proof allows. Every line of the scripts in
+// callersDecidingLines that holds one of them must be one of that script's
+// lines there, as often as listed, so a new or changed line that could add a
+// caller fails until the list in configuration.md says what it does.
+var callersDecidingNames = []string{"allowed_spiffe_path_prefixes", "operator_and_maybe_control_plane", "allow_control_plane", "ALLOW_CONTROL_PLANE_CALLER", "SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE"}
+
+var callersDecidingLines = map[string]map[string]int{
+	"scripts/72_supported_local_setup.sh": {
+		`ALLOW_CONTROL_PLANE_CALLER="${SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE:-0}"`:                                                   1,
+		`  SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1`:                                                                                  1, // the usage text
+		`allow_control_plane = os.environ.get("SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE", "0").strip().lower() in {"1", "true", "yes"}`: 1,
+		`operator_and_maybe_control_plane = ["operator/local"]`:                                                                    1,
+		`if allow_control_plane:`: 1,
+		`    operator_and_maybe_control_plane.append("service/control-plane")`:                                                           1,
+		`    "authorization": {"allowed_spiffe_path_prefixes": ["service/execution", "service/artifact-governance", "operator/local"]},`: 1, // ARS's own allowlist
+		`    "authorization": {"allowed_spiffe_path_prefixes": operator_and_maybe_control_plane},`:                                       2, // AGS and ES
+		`        for prefix in operator_and_maybe_control_plane`:                                                                         1,
+		`  if [[ "${ALLOW_CONTROL_PLANE_CALLER}" == "1" ]]; then`:                                                                        2, // env file, certificate
+	},
+	"scripts/73_supported_local_proof.sh": {
+		`    "SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=${SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE:-1}"`: 1,
+	},
+}
+
+// callersDecidingLineProblems checks every line of the scripts that names one
+// of callersDecidingNames against callersDecidingLines.
+func callersDecidingLineProblems(scripts map[string]string) []string {
+	var problems []string
+	var paths []string
+	for path := range callersDecidingLines {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	for _, path := range paths {
+		want := callersDecidingLines[path]
+		got := map[string]int{}
+		for _, line := range strings.Split(scripts[path], "\n") {
+			for _, name := range callersDecidingNames {
+				if strings.Contains(line, name) {
+					got[line]++
+					break
+				}
+			}
+		}
+		var lines []string
+		for line := range got {
+			lines = append(lines, line)
+		}
+		for line := range want {
+			if _, ok := got[line]; !ok {
+				lines = append(lines, line)
+			}
+		}
+		sort.Strings(lines)
+		for _, line := range lines {
+			if got[line] != want[line] {
+				problems = append(problems, fmt.Sprintf("%s: the line %q, which decides which callers it allows, is there %d times, want %d; say in %s, section %q, what the script does now", path, line, got[line], want[line], configurationDocPath, strings.TrimSpace(strings.TrimPrefix(callersSectionHeading, "## "))))
+			}
+		}
+	}
+	return problems
+}
+
 // callersAllowlistMentions are the files outside tests and test data, under
-// scripts/, that name allowed_spiffe_path_prefixes, with how often each does
-// and why the list in configuration.md covers it. A new file, or a new
+// scripts/, .examples/ and .runbooks/, that name allowed_spiffe_path_prefixes,
+// with how often each does and why the list in configuration.md covers it.
+// The AGS and ES example configs are not here: the list names each of them
+// under its allowlist. A new file, or a new
 // mention in one of these, fails the test until someone has checked whether
 // it adds a caller and, if it does, put it in the list.
 var callersAllowlistMentions = map[string]struct {
 	count int
 	why   string
 }{
-	"scripts/72_supported_local_setup.sh":            {3, "listed: the supported-local setup"},
-	"scripts/internal/client_failures.sh":            {1, "an error message that names the setting"},
-	"scripts/internal/remote_alpha_upgrade_ags.py":   {5, "listed: moves `operator` to `operator/local` (ALLOWLIST_MOVES)"},
-	"scripts/internal/remote_alpha_upgrade_es.py":    {5, "listed: reads the allowlist for today's workload grants and checks its keys; writes no entry"},
-	"scripts/internal/remote_alpha_user_identity.py": {4, "listed: adds and removes one user/<name>"},
+	"scripts/72_supported_local_setup.sh":                                  {3, "listed: the supported-local setup"},
+	"scripts/internal/client_failures.sh":                                  {1, "an error message that names the setting"},
+	"scripts/internal/remote_alpha_upgrade_ags.py":                         {5, "listed: moves `operator` to `operator/local` (ALLOWLIST_MOVES)"},
+	"scripts/internal/remote_alpha_upgrade_es.py":                          {5, "listed: reads the allowlist for today's workload grants and checks its keys; writes no entry"},
+	"scripts/internal/remote_alpha_user_identity.py":                       {4, "listed: adds and removes one user/<name>"},
+	".examples/config/ars.json":                                            {1, "ARS's own allowlist, of the callers of ARS, which the list does not cover"},
+	".runbooks/system/Governed Execution ES Remote Alpha User Identity.md": {1, "listed: \"Revoke by hand\" takes a user/<name> out of both allowlists"},
+	".runbooks/system/Governed Execution ES System Bring-Up.md":            {2, "says the default configs keep operator/local (callersDefaultClaims), and a failure row that names the setting; adds no caller"},
 }
 
 // callersSection returns the list's bullets: each top-level bullet's
@@ -165,8 +253,18 @@ func callersListProblems(doc string, examples, scripts map[string]string) []stri
 			problems = append(problems, fmt.Sprintf("%s: the callers list names %s under another allowlist; it allows %s", configurationDocPath, path, allowlist))
 		}
 	}
+	for _, path := range callersDefaultExamples {
+		text, ok := examples[path]
+		if !ok {
+			problems = append(problems, fmt.Sprintf("%s: no such default example config", path))
+			continue
+		}
+		if allowlist, err := exampleAllowlist([]byte(text)); err == nil && allowlist != `["operator/local"]` {
+			problems = append(problems, fmt.Sprintf("%s allows %s, but %d places say the default example configs allow only operator/local (callersDefaultClaims): change them and the list", path, allowlist, len(callersDefaultClaims)))
+		}
+	}
 	for _, named := range strings.Split(section, "`")[1:] {
-		if strings.HasPrefix(named, ".examples/config/") && (strings.HasPrefix(named, ".examples/config/ags") || strings.HasPrefix(named, ".examples/config/es")) {
+		if isCallersExampleConfig(named) {
 			if _, ok := examples[named]; !ok {
 				problems = append(problems, fmt.Sprintf("%s: the callers list names %s, which is no AGS or ES example config", configurationDocPath, named))
 			}
@@ -191,20 +289,116 @@ func callersListProblems(doc string, examples, scripts map[string]string) []stri
 			problems = append(problems, fmt.Sprintf("%s: the callers list does not say, under %q, %q, which %s does", configurationDocPath, want.bullet, want.says, want.path))
 		}
 	}
-	return problems
+	return append(problems, callersDecidingLineProblems(scripts)...)
+}
+
+// isCallersExampleConfig reports whether path, anywhere under .examples/,
+// is an AGS or ES example config: the list names each of them.
+func isCallersExampleConfig(file string) bool {
+	name := path.Base(file)
+	return strings.HasPrefix(file, ".examples/") && strings.HasSuffix(name, ".json") && (strings.HasPrefix(name, "ags") || strings.HasPrefix(name, "es"))
+}
+
+// callersExampleConfigs reads every AGS and ES example config under
+// .examples/ in fsys.
+func callersExampleConfigs(fsys fs.FS) (map[string]string, error) {
+	examples := map[string]string{}
+	err := fs.WalkDir(fsys, ".examples", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || !isCallersExampleConfig(path) {
+			return err
+		}
+		body, err := fs.ReadFile(fsys, path)
+		examples[path] = string(body)
+		return err
+	})
+	return examples, err
+}
+
+// callersAllowlistMentionCounts counts, in each file under scripts/,
+// .examples/ and .runbooks/ of fsys, the mentions of
+// allowed_spiffe_path_prefixes. Tests, test data and the AGS and ES example
+// configs, which the list names, are left out.
+func callersAllowlistMentionCounts(fsys fs.FS) (map[string]int, error) {
+	found := map[string]int{}
+	for _, root := range []string{"scripts", ".examples", ".runbooks"} {
+		err := fs.WalkDir(fsys, root, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if entry.IsDir() {
+				if entry.Name() == "testdata" {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			name := entry.Name()
+			if strings.HasSuffix(name, "_test.go") || strings.HasPrefix(name, "test_") || isCallersExampleConfig(path) {
+				return nil
+			}
+			body, err := fs.ReadFile(fsys, path)
+			if err != nil {
+				return err
+			}
+			if n := strings.Count(string(body), "allowed_spiffe_path_prefixes"); n > 0 {
+				found[path] = n
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return found, nil
+}
+
+// TestCallersReadersFindEveryExampleConfigAndMention runs the two readers
+// on a small tree: an example config outside .examples/config/, a script
+// under .examples/ and a runbook count, and tests, test data and the AGS
+// and ES example configs do not.
+func TestCallersReadersFindEveryExampleConfigAndMention(t *testing.T) {
+	key := `{"authorization": {"allowed_spiffe_path_prefixes": ["operator/local"]}}`
+	// Built from parts, so TestRunbookPathMentionsExist does not read it as
+	// a runbook that must exist.
+	runbook := ".runbooks/system/" + "a.md"
+	fsys := fstest.MapFS{
+		".examples/config/es.json":       {Data: []byte(key)},
+		".examples/other/ags.extra.json": {Data: []byte(key)},
+		".examples/config/ars.json":      {Data: []byte(key)},
+		".examples/control/run.sh":       {Data: []byte("jq .authorization.allowed_spiffe_path_prefixes\n")},
+		".examples/config/notes.md":      {Data: []byte("no key here\n")},
+		runbook:                          {Data: []byte("add it to allowed_spiffe_path_prefixes and allowed_spiffe_path_prefixes\n")},
+		"scripts/x.sh":                   {Data: []byte("allowed_spiffe_path_prefixes\n")},
+		"scripts/x_test.go":              {Data: []byte("allowed_spiffe_path_prefixes\n")},
+		"scripts/test_x.py":              {Data: []byte("allowed_spiffe_path_prefixes\n")},
+		"scripts/testdata/x.json":        {Data: []byte(key)},
+		"docs/es.json":                   {Data: []byte(key)},
+	}
+	examples, err := callersExampleConfigs(fsys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for path := range examples {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	if got, want := strings.Join(paths, " "), ".examples/config/es.json .examples/other/ags.extra.json"; got != want {
+		t.Errorf("example configs %q, want %q", got, want)
+	}
+	found, err := callersAllowlistMentionCounts(fsys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := fmt.Sprint(found), "map[.examples/config/ars.json:1 .examples/control/run.sh:1 "+runbook+":2 scripts/x.sh:1]"; got != want {
+		t.Errorf("mentions %s, want %s", got, want)
+	}
 }
 
 func readCallersInputs(t *testing.T) (string, map[string]string, map[string]string) {
 	t.Helper()
-	examples := map[string]string{}
-	for _, pattern := range []string{".examples/config/ags*.json", ".examples/config/es*.json"} {
-		matches, err := filepath.Glob(pattern)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, path := range matches {
-			examples[filepath.ToSlash(path)] = mustRead(t, path)
-		}
+	examples, err := callersExampleConfigs(os.DirFS("."))
+	if err != nil {
+		t.Fatal(err)
 	}
 	if len(examples) == 0 {
 		t.Fatal("no AGS or ES example configs found")
@@ -212,6 +406,9 @@ func readCallersInputs(t *testing.T) (string, map[string]string, map[string]stri
 	scripts := map[string]string{}
 	for _, want := range callersScriptDefaults {
 		scripts[want.path] = mustRead(t, want.path)
+	}
+	for path := range callersDecidingLines {
+		scripts[path] = mustRead(t, path)
 	}
 	return mustRead(t, configurationDocPath), examples, scripts
 }
@@ -263,6 +460,7 @@ func TestCallersListCheckRefusesEachDrift(t *testing.T) {
 		want     string
 	}{
 		{"a default example config gains the Control Plane caller", doc, withExample(".examples/config/es.json", esWidened), scripts, "names .examples/config/es.json under another allowlist"},
+		{"the policy demo config gains a caller, the list follows, the default claims do not", replaced(replaced(doc, "    `.examples/config/es.json` and\n    `.examples/config/es.configured_literal_policy_demo.json`, and the\n", "    `.examples/config/es.json`, and the\n"), "    `.examples/config/es.operator_and_control_plane.json`, which\n", "    `.examples/config/es.operator_and_control_plane.json` and\n    `.examples/config/es.configured_literal_policy_demo.json`, which\n"), withExample(".examples/config/es.configured_literal_policy_demo.json", strings.Replace(examples[".examples/config/es.configured_literal_policy_demo.json"], `"operator/local"`, `"operator/local", "service/control-plane"`, 1)), scripts, "say the default example configs allow only operator/local"},
 		{"a new example config the list does not name", doc, withExample(".examples/config/es.user_demo.json", `{"authorization": {`+widened+`}}`), scripts, "names .examples/config/es.user_demo.json 0 times"},
 		{"an example config with an allowlist no bullet holds", doc, withExample(".examples/config/ags.json", `{"authorization": {"allowed_spiffe_path_prefixes": ["operator/local", "user/alice"]}}`), scripts, "has no bullet for that allowlist"},
 		{"the list names an example config that does not exist", replaced(doc, "`.examples/config/es.json` and", "`.examples/config/es.json`, `.examples/config/es.gone.json` and"), examples, scripts, "es.gone.json, which is no AGS or ES example config"},
@@ -281,6 +479,11 @@ func TestCallersListCheckRefusesEachDrift(t *testing.T) {
 		{"two bullets for one allowlist", replaced(doc, "- `user/<name>`, one entry more on the Remote Alpha box", "- `[\"operator/local\"]`, one entry more on the Remote Alpha box"), examples, scripts, "two bullets for [\"operator/local\"]"},
 		{"a bullet that names no allowlist", replaced(doc, "- `user/<name>`, one entry more on the Remote Alpha box", "- On the Remote Alpha box, one `user/<name>`"), examples, scripts, "does not start with its allowlist in backticks"},
 		{"no section", replaced(doc, callersSectionHeading, "## Callers\n"), examples, scripts, "want one"},
+		{"the setup appends the Control Plane caller whatever the variable says", doc, examples, withScript("scripts/72_supported_local_setup.sh", "if allow_control_plane:\n", "if True:\n"), "\"if allow_control_plane:\", which decides which callers it allows, is there 0 times"},
+		{"the setup writes one more caller into ES's allowlist", doc, examples, withScript("scripts/72_supported_local_setup.sh", "    \"authorization\": {\"allowed_spiffe_path_prefixes\": operator_and_maybe_control_plane},\n    \"dependencies\": {\n        \"artifact_registry\": {\n            \"base_url\": f\"https://127.0.0.1:{ars_port}\",\n            \"server_name\": ars_host,\n            \"client_cert_file\": str(tls_dir / \"execution-client-cert.pem\"),\n", "    \"authorization\": {\"allowed_spiffe_path_prefixes\": operator_and_maybe_control_plane + [\"user/demo\"]},\n    \"dependencies\": {\n        \"artifact_registry\": {\n            \"base_url\": f\"https://127.0.0.1:{ars_port}\",\n            \"server_name\": ars_host,\n            \"client_cert_file\": str(tls_dir / \"execution-client-cert.pem\"),\n"), "is there 1 times, want 2"},
+		{"the proof sets the variable again after the operator's value", doc, examples, withScript("scripts/73_supported_local_proof.sh", "  cmd+=(bash -s -- setup)\n", "  cmd+=(\"SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1\")\n  cmd+=(bash -s -- setup)\n"), "is there 1 times, want 0"},
+		{"the certificate's condition changes", doc, examples, withScript("scripts/72_supported_local_setup.sh", "  if [[ \"${ALLOW_CONTROL_PLANE_CALLER}\" == \"1\" ]]; then\n    make_leaf_certificate", "  if [[ \"${ALLOW_CONTROL_PLANE_CALLER}\" != \"0\" ]]; then\n    make_leaf_certificate"), "is there 1 times, want 2"},
+		{"a bullet without its closing backtick", replaced(doc, "- `user/<name>`, one entry more", "- `user/<name>, one entry more"), examples, scripts, "has no closing backtick"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if test.doc == doc && fmt.Sprint(test.examples) == fmt.Sprint(examples) && fmt.Sprint(test.scripts) == fmt.Sprint(scripts) {
@@ -303,8 +506,16 @@ func TestCallersListCheckRefusesEachDrift(t *testing.T) {
 // proofs or the generated helper configs allow only the operator.
 func TestDocsPointToTheCallersList(t *testing.T) {
 	for _, place := range callersPointerPlaces {
-		if n := strings.Count(mustRead(t, place.path), callersPointer); n != place.count {
-			t.Errorf("%s: carries the callers-list pointer %d times, want %d", place.path, n, place.count)
+		// Each copy is a whole bullet, so no fact can come back next to it.
+		text := mustRead(t, place.path)
+		lines := 0
+		for _, line := range strings.Split(text, "\n") {
+			if strings.TrimLeft(line, " ") == "- "+callersPointer {
+				lines++
+			}
+		}
+		if n := strings.Count(text, callersPointer); n != place.count || lines != place.count {
+			t.Errorf("%s: carries the callers-list pointer %d times, %d of them as a bullet of its own, want %d, each a bullet of its own", place.path, n, lines, place.count)
 		}
 	}
 	for _, place := range callersPointerLines {
@@ -318,9 +529,17 @@ func TestDocsPointToTheCallersList(t *testing.T) {
 			t.Errorf("%s: holds the line %q %d times, want once", place.path, place.line, n)
 		}
 	}
+	for _, claim := range callersDefaultClaims {
+		if n := strings.Count(mustRead(t, claim.path), claim.text); n != 1 {
+			t.Errorf("%s: holds %q %d times, want once", claim.path, claim.text, n)
+		}
+	}
 	// The sentences check 01 of PR #159 found false: the supported-local
-	// proof adds service/control-plane by default.
+	// proof adds service/control-plane by default. And the old pointer's
+	// copies of the list's facts (check 02, N1).
 	retired := []string{
+		"and so by default each proof that",
+		"adds one named caller, `spiffe://execution.internal/user/<name>`, to the AGS and ES allowlists",
 		"proofs, generated helper configs and default example configs",
 		"The proofs and helper scripts remain operator-only",
 		"with the current repo-owned configs remaining operator-only",
@@ -357,27 +576,8 @@ func TestDocsPointToTheCallersList(t *testing.T) {
 // to name allowed_spiffe_path_prefixes, or names it more often, so someone
 // checks whether it now adds a caller the list in configuration.md does not
 // name.
-func TestScriptsThatNameTheCallerAllowlistAreKnown(t *testing.T) {
-	found := map[string]int{}
-	err := filepath.WalkDir("scripts", func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.IsDir() {
-			if entry.Name() == "testdata" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		name := entry.Name()
-		if strings.HasSuffix(name, "_test.go") || strings.HasPrefix(name, "test_") {
-			return nil
-		}
-		if n := strings.Count(mustRead(t, path), "allowed_spiffe_path_prefixes"); n > 0 {
-			found[filepath.ToSlash(path)] = n
-		}
-		return nil
-	})
+func TestFilesThatNameTheCallerAllowlistAreKnown(t *testing.T) {
+	found, err := callersAllowlistMentionCounts(os.DirFS("."))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -283,7 +283,7 @@ These labels are intentionally different. A contract may be live today, relied o
   matching would make them broad namespace grants.
 - The default example configs keep that allowlist operator-only:
   - `spiffe://execution.internal/operator/local`
-- The Control Plane example configs, `scripts/72_supported_local_setup.sh` run with `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1`, and so by default each proof that `scripts/73_supported_local_proof.sh` runs, add `spiffe://execution.internal/service/control-plane` to the AGS and ES allowlists; step 6 of the Remote Alpha User Identity runbook (`.runbooks/system/Governed Execution ES Remote Alpha User Identity.md`) adds one named caller, `spiffe://execution.internal/user/<name>`, to the AGS and ES allowlists of the Remote Alpha box, and its step 9 removes it. `.docs/system_overview/configuration.md`, section "Callers the repository's configs allow", lists every repo-owned config, script and runbook with the callers it allows
+- `.docs/system_overview/configuration.md`, section "Callers the repository's configs allow", lists every repo-owned config, script and runbook that adds a caller to the AGS and ES allowlists, and the callers each adds
 - The first repo-owned non-operator caller activation path is Control Plane at:
   - `spiffe://execution.internal/service/control-plane`
 - The current prefix-based allowlist model is sufficient for that activation when configured narrowly with `service/control-plane`; a broad `service/` allowlist is not required
