@@ -38,8 +38,34 @@ var nomadJobGCFiles = []string{
 }
 
 // nomadGCThresholdSetting matches every Nomad setting whose name ends in
-// _gc_threshold, wherever it stands; a comment does not match.
-var nomadGCThresholdSetting = regexp.MustCompile(`(?m)^[ \t]*([a-z_]*_gc_threshold)[ \t]*=[ \t]*(.*?)[ \t]*$`)
+// _gc_threshold, in any letter case and with or without double quotes
+// around the name, as Nomad reads its keys, wherever it stands; a # or //
+// comment does not match. A /* */ comment would hide a line from Nomad but
+// not from this match, so nomadJobGCHours refuses one. This is a text
+// match and best-effort: TestRealNomadKeepsFinishedJobsForTheSupportedThreshold
+// in es/app has a real Nomad read both configurations.
+var nomadGCThresholdSetting = regexp.MustCompile(`(?mi)^[ \t]*"?([a-z_]*_gc_threshold)"?[ \t]*=[ \t]*(.*?)[ \t]*$`)
+
+// nomadSetupConfigOpener and nomadSetupConfigCloser bound the Nomad
+// configuration that the setup script writes, a heredoc.
+const (
+	nomadSetupConfigOpener = "config=\"$(cat <<EOF\n"
+	nomadSetupConfigCloser = "\nEOF\n"
+)
+
+// nomadSetupConfig returns the Nomad configuration in the setup script, or
+// "" when there is not exactly one.
+func nomadSetupConfig(script string) string {
+	if strings.Count(script, nomadSetupConfigOpener) != 1 {
+		return ""
+	}
+	text := script[strings.Index(script, nomadSetupConfigOpener)+len(nomadSetupConfigOpener):]
+	end := strings.Index(text, nomadSetupConfigCloser)
+	if end < 0 {
+		return ""
+	}
+	return text[:end+1]
+}
 
 // nomadJobGCValue is the only value form the docs can name: whole hours.
 var nomadJobGCValue = regexp.MustCompile(`^"([1-9][0-9]*)h"$`)
@@ -72,9 +98,15 @@ func nomadServerBlock(text string) string {
 // nomadJobGCHours returns the hours a Nomad configuration keeps a finished
 // job for, or a problem.
 func nomadJobGCHours(path, text string) (string, string) {
+	if text == "" {
+		return "", path + ": want one Nomad configuration"
+	}
+	if strings.Contains(text, "/*") || strings.Contains(text, "*/") {
+		return "", path + ": the Nomad configuration holds a /* */ comment, which hides a line from Nomad but not from this check; write # comments"
+	}
 	settings := nomadGCThresholdSetting.FindAllStringSubmatch(text, -1)
 	if len(settings) != 1 || settings[0][1] != "job_gc_threshold" {
-		return "", path + ": want exactly one garbage-collection threshold, job_gc_threshold, and no other (an evaluation threshold would move the retention floor)"
+		return "", path + ": want exactly one garbage-collection threshold, job_gc_threshold in lower case, and no other in any letter case (an evaluation threshold would move the retention floor)"
 	}
 	if !nomadGCThresholdSetting.MatchString(nomadServerBlock(text)) {
 		return "", path + ": job_gc_threshold must stand in the one server block"
@@ -90,7 +122,7 @@ func nomadJobGCHours(path, text string) (string, string) {
 // the docs name the same job_gc_threshold.
 func nomadJobGCProblems(in nomadJobGCInputs) []string {
 	var problems []string
-	hours, problem := nomadJobGCHours(nomadJobGCSetupPath, in.files[nomadJobGCSetupPath])
+	hours, problem := nomadJobGCHours(nomadJobGCSetupPath, nomadSetupConfig(in.files[nomadJobGCSetupPath]))
 	if problem != "" {
 		return []string{problem}
 	}
@@ -102,10 +134,15 @@ func nomadJobGCProblems(in nomadJobGCInputs) []string {
 		problems = append(problems, nomadJobGCExamplePath+": job_gc_threshold is "+exampleHours+"h, the setup's is "+hours+"h")
 	}
 
-	comment := "# Nomad keeps a finished job for " + hours + " hours (its default is 4)"
+	// The comment and the setting, whole, in both configurations.
+	comment := "  # Nomad keeps a finished job for " + hours + " hours (its default is 4): status and\n" +
+		"  # cancel answer from the job, and the reliable-submit retention window must\n" +
+		"  # be longer. The job holds the caller's env and argv, so neither may carry\n" +
+		"  # a secret (.docs/execution_lifecycle/contracts.md section 5).\n" +
+		"  job_gc_threshold = \"" + hours + "h\"\n"
 	for _, path := range []string{nomadJobGCSetupPath, nomadJobGCExamplePath} {
 		if strings.Count(in.files[path], comment) != 1 {
-			problems = append(problems, path+": want the comment "+comment)
+			problems = append(problems, path+": want once the comment and setting\n"+comment)
 		}
 	}
 
@@ -125,20 +162,21 @@ func nomadJobGCProblems(in nomadJobGCInputs) []string {
 		path, start, end string
 		sentences        []string
 	}{
+		// Each bullet whole, so no clause of it can change alone.
 		{nomadJobGCContractsPath, "## 5. Prepare contract", "## 5A.", []string{
-			"- Every `invocation.env` key and value and every `invocation.argv` element goes into the job that `:submit` registers with Nomad.",
-			"Nomad keeps that job, and shows it to every Nomad token that may read ES's jobs, until it collects the job: in the supported Nomad configuration, at least " + hours + " hours after the job ends (`job_gc_threshold`, [configuration](../system_overview/configuration.md#nomad-requirements)).",
-			"Nomad's data directory on the host can keep them longer, in its Raft log and snapshots, which Nomad trims by count, not by age.",
-			"So a secret never goes in `env` or `argv`: the workload reads it from Vault with its own identity (section 14).",
+			"- Every `invocation.env` key and value and every `invocation.argv` element goes into the job that `:submit` registers with Nomad. " +
+				"Nomad keeps that job, and shows it to every Nomad token that may read ES's jobs, until it collects the job: in the supported Nomad configuration, at least " + hours + " hours after the job ends (`job_gc_threshold`, [configuration](../system_overview/configuration.md#nomad-requirements)). " +
+				"Nomad's data directory on the host can keep them longer, in its Raft log and snapshots, which Nomad trims by count, not by age. " +
+				"So a secret never goes in `env` or `argv`: the workload reads it from Vault with its own identity (section 14). - ",
 		}},
 		{submitRecoveryDoc, "## 17. Open Seams", "## 18. Selected Public Wiring", []string{
 			"- how the claim and tombstone caps are set, and the default retention window, whose floor is not open: the window must be longer than " + hours + " hours, the `job_gc_threshold` of the supported Nomad configuration (section 18, Retention);",
 		}},
 		{nomadJobGCConfigDoc, "### Nomad requirements", "### Nomad HTTPS", []string{
-			"- finished jobs kept for " + hours + " hours: `server { job_gc_threshold = \"" + hours + "h\" }` (`scripts/70_linux_setup.sh` and `.examples/config/nomad.hcl` write it; Nomad's default is 4 hours).",
-			"Nomad collects a job at least that long after it ends, and status and cancel answer from the job until then;",
-			"because the job holds the caller's `env` and `argv`, neither may carry a secret ([contracts](../execution_lifecycle/contracts.md) section 5).",
-			"Readiness does not check the setting. Remote Supported-Host Alpha's box does not run this setup: its `nomad.hcl` keeps Nomad's default until its upgrade adds the line",
+			"- finished jobs kept for " + hours + " hours: `server { job_gc_threshold = \"" + hours + "h\" }` (`scripts/70_linux_setup.sh` and `.examples/config/nomad.hcl` set it; Nomad's default is 4 hours). " +
+				"Nomad collects a job at least that long after it ends, and status and cancel answer from the job until then; logs can go sooner, when the Nomad client collects older allocations. " +
+				"The reliable-submit retention window must be longer ([submit and recovery](../execution_lifecycle/submit_idempotency_correlation_and_recovery.md) section 17), and because the job holds the caller's `env` and `argv`, neither may carry a secret ([contracts](../execution_lifecycle/contracts.md) section 5). " +
+				"Readiness does not check the setting. Remote Supported-Host Alpha's box does not run this setup: its `nomad.hcl` keeps Nomad's default until its upgrade adds the line - ",
 		}},
 	} {
 		text := section(want.path, want.start, want.end)
@@ -233,11 +271,14 @@ func TestNomadJobGCThresholdCheckRefusesEachDrift(t *testing.T) {
 			{nomadJobGCExamplePath, `job_gc_threshold = "24h"`, `job_gc_threshold = ` + to},
 		}
 	}
+	// want, when set, is text the check's problems must hold: the row
+	// targets one check that another would otherwise hide.
 	for _, test := range []struct {
 		name     string
 		edits    []edit
 		mentions []string
 		code     []string
+		want     string
 	}{
 		{name: "setup value alone", edits: value(`"48h"`)[:1]},
 		{name: "example value alone", edits: value(`"48h"`)[1:]},
@@ -269,6 +310,28 @@ func TestNomadJobGCThresholdCheckRefusesEachDrift(t *testing.T) {
 		{name: "configuration hours alone", edits: []edit{{nomadJobGCConfigDoc, "finished jobs kept for 24 hours", "finished jobs kept for 48 hours"}}},
 		{name: "configuration value alone", edits: []edit{{nomadJobGCConfigDoc, "`server { job_gc_threshold = \"24h\" }`", "`server { job_gc_threshold = \"48h\" }`"}}},
 		{name: "configuration box caveat dropped", edits: []edit{{nomadJobGCConfigDoc, " Remote Supported-Host Alpha's box does not run this setup: its `nomad.hcl` keeps Nomad's default until its upgrade adds the line", ""}}},
+		// Check 01 of PR #154: shapes Nomad honours that the old match
+		// missed, and clauses no pin held.
+		{name: "setup line in upper case", edits: []edit{{nomadJobGCSetupPath, setting, `  JOB_GC_THRESHOLD = "24h"` + "\n"}}},
+		{name: "setup batch evaluation threshold in mixed case", edits: []edit{{nomadJobGCSetupPath, setting, setting + `  Batch_Eval_GC_Threshold = "72h"` + "\n"}}},
+		{name: "example evaluation threshold in upper case", edits: []edit{{nomadJobGCExamplePath, setting, setting + `  EVAL_GC_THRESHOLD = "72h"` + "\n"}}},
+		{name: "setup evaluation threshold with a quoted name", edits: []edit{{nomadJobGCSetupPath, setting, setting + `  "eval_gc_threshold" = "1h"` + "\n"}}},
+		{name: "setup line in a block comment", edits: []edit{{nomadJobGCSetupPath, setting, "  /*\n" + setting + "  */\n"}}},
+		{name: "example line in a one-line block comment", edits: []edit{{nomadJobGCExamplePath, setting, `  /* job_gc_threshold = "24h" */` + "\n" + setting}}},
+		{name: "setup comment and setting twice", edits: []edit{{nomadJobGCSetupPath, "  # Nomad keeps a finished job for 24 hours", "  # Nomad keeps a finished job for 24 hours (its default is 4): status and\n  # cancel answer from the job, and the reliable-submit retention window must\n  # be longer. The job holds the caller's env and argv, so neither may carry\n  # a secret (.docs/execution_lifecycle/contracts.md section 5).\n  job_gc_threshold = \"24h\"\n  # Nomad keeps a finished job for 24 hours"}}},
+		{name: "setup comment and setting again outside its configuration", edits: []edit{{nomadJobGCSetupPath, "config=\"$(cat <<EOF\n", "  # Nomad keeps a finished job for 24 hours (its default is 4): status and\n  # cancel answer from the job, and the reliable-submit retention window must\n  # be longer. The job holds the caller's env and argv, so neither may carry\n  # a secret (.docs/execution_lifecycle/contracts.md section 5).\n  job_gc_threshold = \"24h\"\nconfig=\"$(cat <<EOF\n"}}, want: nomadJobGCSetupPath + ": want once the comment and setting"},
+		{name: "setup comment: the window may be shorter", edits: []edit{{nomadJobGCSetupPath, "retention window must\n  # be longer.", "retention window may\n  # be shorter."}}},
+		{name: "example comment: either may carry a secret", edits: []edit{{nomadJobGCExamplePath, "so neither may carry", "so either may carry"}}},
+		{name: "setup comment lines 2 to 4 dropped", edits: []edit{{nomadJobGCSetupPath, "  # cancel answer from the job, and the reliable-submit retention window must\n  # be longer. The job holds the caller's env and argv, so neither may carry\n  # a secret (.docs/execution_lifecycle/contracts.md section 5).\n  job_gc_threshold", "  job_gc_threshold"}}},
+		{name: "example comment lines 2 to 4 dropped", edits: []edit{{nomadJobGCExamplePath, "  # cancel answer from the job, and the reliable-submit retention window must\n  # be longer. The job holds the caller's env and argv, so neither may carry\n  # a secret (.docs/execution_lifecycle/contracts.md section 5).\n  job_gc_threshold", "  job_gc_threshold"}}},
+		{name: "configuration logs clause dropped", edits: []edit{{nomadJobGCConfigDoc, " logs can go sooner, when the Nomad client collects older allocations.", ""}}},
+		{name: "configuration logs clause reversed", edits: []edit{{nomadJobGCConfigDoc, "logs can go sooner, when the Nomad client collects older allocations", "logs stay as long, because the Nomad client keeps every allocation"}}},
+		{name: "configuration floor clause reversed", edits: []edit{{nomadJobGCConfigDoc, "The reliable-submit retention window must be longer", "The reliable-submit retention window may be shorter"}}},
+		{name: "configuration floor link to section 18", edits: []edit{{nomadJobGCConfigDoc, "submit_idempotency_correlation_and_recovery.md) section 17), and because", "submit_idempotency_correlation_and_recovery.md) section 18), and because"}}},
+		{name: "configuration says the example writes it", edits: []edit{{nomadJobGCConfigDoc, "`.examples/config/nomad.hcl` set it; Nomad's default is 4 hours", "`.examples/config/nomad.hcl` write it; Nomad's default is 4 hours"}}},
+		{name: "configuration bullet gains a clause", edits: []edit{{nomadJobGCConfigDoc, "until its upgrade adds the line\n", "until its upgrade adds the line, or never\n"}}},
+		{name: "contracts bullet gains a clause", edits: []edit{{nomadJobGCContractsPath, "with its own identity (section 14).\n", "with its own identity (section 14), or from env.\n"}}},
+		{name: "setup config no longer one heredoc", edits: []edit{{nomadJobGCSetupPath, "config=\"$(cat <<EOF\n", "config=\"$(cat <<'EOF'\n"}}, want: nomadJobGCSetupPath + ": want one Nomad configuration"},
 		{name: "a new mention", mentions: []string{"README.md"}},
 		{name: "retention_days in the code", code: []string{"es/config/config.go"}},
 	} {
@@ -285,8 +348,12 @@ func TestNomadJobGCThresholdCheckRefusesEachDrift(t *testing.T) {
 			}
 			in.mentions = append(in.mentions, test.mentions...)
 			in.retentionDaysCode = append(in.retentionDaysCode, test.code...)
-			if problems := nomadJobGCProblems(in); len(problems) == 0 {
+			problems := nomadJobGCProblems(in)
+			if len(problems) == 0 {
 				t.Fatal("the check accepts the change")
+			}
+			if !strings.Contains(strings.Join(problems, "\n"), test.want) {
+				t.Fatalf("the check refuses the change for another reason; want %q in %v", test.want, problems)
 			}
 		})
 	}
@@ -319,6 +386,15 @@ func TestNomadJobGCHoursReadsOnlyWholeHoursInTheServerBlock(t *testing.T) {
 		{"with a batch evaluation threshold", config("  job_gc_threshold = \"24h\"\n  batch_eval_gc_threshold = \"24h\"\n", ""), ""},
 		{"in the client block", config("", "  job_gc_threshold = \"24h\"\n"), ""},
 		{"no server block", "client {\n  job_gc_threshold = \"24h\"\n}\n", ""},
+		{"upper-case name", config("  JOB_GC_THRESHOLD = \"24h\"\n", ""), ""},
+		{"with a mixed-case batch evaluation threshold", config("  job_gc_threshold = \"24h\"\n  Batch_Eval_GC_Threshold = \"72h\"\n", ""), ""},
+		{"with an upper-case evaluation threshold in the client block", config("  job_gc_threshold = \"24h\"\n", "  EVAL_GC_THRESHOLD = \"1h\"\n"), ""},
+		{"in a block comment", config("  /*\n  job_gc_threshold = \"24h\"\n  */\n", ""), ""},
+		{"a block comment elsewhere", config("  job_gc_threshold = \"24h\"\n", "  /* note */\n"), ""},
+		{"after a // comment", config("  // job_gc_threshold = \"12h\"\n  job_gc_threshold = \"24h\"\n", ""), "24"},
+		{"a quoted name", config("  \"job_gc_threshold\" = \"24h\"\n", ""), "24"},
+		{"with a quoted evaluation threshold", config("  job_gc_threshold = \"24h\"\n  \"eval_gc_threshold\" = \"1h\"\n", ""), ""},
+		{"empty configuration", "", ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			hours, problem := nomadJobGCHours("nomad.hcl", test.text)

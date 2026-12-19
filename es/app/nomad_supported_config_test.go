@@ -165,27 +165,125 @@ func TestSupportedNomadDockerLimitsMatchSetupExampleAndTests(t *testing.T) {
 	}
 }
 
-// A real Nomad started with the supported server line accepts it and keeps
-// finished jobs for that threshold, as its agent reports.
-func TestRealNomadKeepsFinishedJobsForTheSupportedThreshold(t *testing.T) {
-	harness := startACLTestNomad(t, nomadHarnessOptions{})
-	status, body := nomadRawRequest(t, http.MethodGet, harness.addr+"/v1/agent/self", harness.managementToken, nil)
-	if status != http.StatusOK {
-		t.Fatalf("agent self: HTTP %d %s", status, body)
+// nomadSetupConfigText returns the Nomad configuration the setup script
+// writes: its one heredoc config="$(cat <<EOF ... EOF.
+func nomadSetupConfigText(t *testing.T, script string) string {
+	t.Helper()
+	const opener, closer = "config=\"$(cat <<EOF\n", "\nEOF\n"
+	if strings.Count(script, opener) != 1 {
+		t.Fatalf("70_linux_setup.sh holds %d Nomad configurations, want 1", strings.Count(script, opener))
 	}
+	text := script[strings.Index(script, opener)+len(opener):]
+	end := strings.Index(text, closer)
+	if end < 0 {
+		t.Fatal("the setup's Nomad configuration does not end")
+	}
+	return text[:end+1]
+}
+
+// nomadServerGCThresholds returns every garbage-collection threshold of
+// the server configuration a Nomad agent reports in /v1/agent/self: each
+// field of config.Server whose name ends in GCThreshold.
+func nomadServerGCThresholds(t *testing.T, body string) map[string]string {
+	t.Helper()
 	var self struct {
 		Config struct {
-			Server struct {
-				JobGCThreshold string `json:"JobGCThreshold"`
-			} `json:"Server"`
+			Server map[string]any `json:"Server"`
 		} `json:"config"`
 	}
 	if err := json.Unmarshal([]byte(body), &self); err != nil {
 		t.Fatal(err)
 	}
-	if self.Config.Server.JobGCThreshold != supportedNomadJobGCThreshold {
-		t.Fatalf("the harness Nomad reports job_gc_threshold %q, want %q", self.Config.Server.JobGCThreshold, supportedNomadJobGCThreshold)
+	thresholds := map[string]string{}
+	for name, value := range self.Config.Server {
+		if !strings.HasSuffix(name, "GCThreshold") {
+			continue
+		}
+		text, ok := value.(string)
+		if !ok {
+			t.Fatalf("the agent reports %s as %T, want a string", name, value)
+		}
+		thresholds[name] = text
 	}
+	return thresholds
+}
+
+// nomadThresholdsOfServerBlock starts a real Nomad whose server block is
+// block and returns the garbage-collection thresholds its agent reports.
+func nomadThresholdsOfServerBlock(t *testing.T, block string) map[string]string {
+	t.Helper()
+	harness := startACLTestNomad(t, nomadHarnessOptions{serverBlock: block})
+	status, body := nomadRawRequest(t, http.MethodGet, harness.addr+"/v1/agent/self", harness.managementToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("agent self: HTTP %d %s", status, body)
+	}
+	return nomadServerGCThresholds(t, body)
+}
+
+// A real Nomad started with the server block of the supported setup, and
+// with that of the example configuration, keeps finished jobs for the
+// supported threshold and sets no other garbage-collection threshold, as
+// Nomad itself reads the block: a setting in another letter case counts, a
+// setting inside a comment does not.
+func TestRealNomadKeepsFinishedJobsForTheSupportedThreshold(t *testing.T) {
+	repoRoot := executionPlatformRepoRoot(t)
+	read := func(rel string) string {
+		body, err := os.ReadFile(filepath.Join(repoRoot, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+	setupBlock := extractNomadBlock(t, nomadSetupConfigText(t, read(filepath.Join("scripts", "70_linux_setup.sh"))), "server")
+	for _, source := range []struct{ name, block string }{
+		{"setup", setupBlock},
+		{"example", extractNomadBlock(t, read(filepath.Join(".examples", "config", "nomad.hcl")), "server")},
+	} {
+		t.Run(source.name, func(t *testing.T) {
+			// The setup writes its configuration through an unquoted
+			// heredoc, so the shell expands $, ` and \. This block goes to
+			// Nomad as written, so it may hold them only in # comments.
+			for _, line := range strings.Split(source.block, "\n") {
+				if !strings.HasPrefix(strings.TrimSpace(line), "#") && strings.ContainsAny(line, "$`\\") {
+					t.Fatalf("the %s server block line %q holds $, ` or \\ outside a # comment, which the shell would change", source.name, line)
+				}
+			}
+			thresholds := nomadThresholdsOfServerBlock(t, source.block)
+			if thresholds["JobGCThreshold"] != supportedNomadJobGCThreshold {
+				t.Fatalf("Nomad started with the %s server block reports JobGCThreshold %q, want %q", source.name, thresholds["JobGCThreshold"], supportedNomadJobGCThreshold)
+			}
+			others := 0
+			for name, value := range thresholds {
+				if name == "JobGCThreshold" {
+					continue
+				}
+				others++
+				if value != "" {
+					t.Errorf("Nomad started with the %s server block reports %s %q; the supported configuration sets no garbage-collection threshold but job_gc_threshold", source.name, name, value)
+				}
+			}
+			if others < 3 {
+				t.Fatalf("the agent reports %d other garbage-collection thresholds (%v), want the evaluation, batch evaluation and deployment ones at least", others, thresholds)
+			}
+		})
+	}
+
+	// The two shapes check 01 of PR #154 found Nomad reads otherwise than
+	// a text match: the check above sees each through Nomad's own report.
+	line := "  " + `job_gc_threshold = "` + supportedNomadJobGCThreshold + `"` + "\n"
+	if strings.Count(setupBlock, line) != 1 {
+		t.Fatalf("the setup server block holds %q %d times, want once", line, strings.Count(setupBlock, line))
+	}
+	t.Run("Nomad skips a line in a block comment", func(t *testing.T) {
+		if got := nomadThresholdsOfServerBlock(t, strings.Replace(setupBlock, line, "  /*\n"+line+"  */\n", 1))["JobGCThreshold"]; got != "" {
+			t.Fatalf("JobGCThreshold %q, want none", got)
+		}
+	})
+	t.Run("Nomad reads a key in mixed case", func(t *testing.T) {
+		if got := nomadThresholdsOfServerBlock(t, strings.Replace(setupBlock, line, line+"  Batch_Eval_GC_Threshold = \"72h\"\n", 1))["BatchEvalGCThreshold"]; got != "72h" {
+			t.Fatalf("BatchEvalGCThreshold %q, want \"72h\"", got)
+		}
+	})
 }
 
 // The setup script's qualify step reads each ready node's detail with the

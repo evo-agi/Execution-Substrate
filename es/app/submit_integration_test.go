@@ -2797,6 +2797,9 @@ type nomadHarnessOptions struct {
 	// leaderOnly skips the wait for a schedulable Docker client node, for
 	// tests that only register, plan or read jobs.
 	leaderOnly bool
+	// serverBlock, when set, is the whole server block Nomad starts with in
+	// place of the harness's own, such as the supported setup's.
+	serverBlock string
 }
 
 func startNomadHarness(t *testing.T, rootDir string) *nomadHarness {
@@ -2870,14 +2873,13 @@ func startNomadHarnessForCapabilityProbeWithOptions(rootDir string, opts nomadHa
 	if opts.aclDisabled {
 		aclConfig = ""
 	}
+	serverConfig := "server {\n  enabled = true\n  bootstrap_expect = 1\n" + supportedNomadServerJobGCThreshold + "\n}\n"
+	if opts.serverBlock != "" {
+		serverConfig = opts.serverBlock
+	}
 	config := fmt.Sprintf(`data_dir = %q
 bind_addr = "127.0.0.1"
-%sserver {
-  enabled = true
-  bootstrap_expect = 1
-%s
-}
-client {
+%s%sclient {
   enabled = true
 %s
 %s
@@ -2893,7 +2895,7 @@ advertise {
   rpc  = "127.0.0.1:%d"
   serf = "127.0.0.1:%d"
 }
-%s`, dataDir, aclConfig, supportedNomadServerJobGCThreshold, clientCPUOverride, supportedNomadClientNetworkInterface, clientDockerConfig, dockerPluginConfig, httpPort, rpcPort, serfPort, httpPort, rpcPort, serfPort, supportedNomadTLSBlock(tlsMaterial.dir))
+%s`, dataDir, aclConfig, serverConfig, clientCPUOverride, supportedNomadClientNetworkInterface, clientDockerConfig, dockerPluginConfig, httpPort, rpcPort, serfPort, httpPort, rpcPort, serfPort, supportedNomadTLSBlock(tlsMaterial.dir))
 	if err := os.WriteFile(configPath, []byte(config), 0o600); err != nil {
 		return nil, fmt.Sprintf("write nomad config: %v", err)
 	}
