@@ -85,7 +85,7 @@ if (( EUID != 0 )); then
   echo "nomad acl setup: run as root (sudo), because the management token file is root-only" >&2
   exit 1
 fi
-if [[ ! "${NOMAD_ACL_DIR}" =~ ^/[^[:space:]]+$ || "${NOMAD_ACL_DIR}" == "/" ]]; then
+if (LC_ALL=C; [[ ! "${NOMAD_ACL_DIR}" =~ ^/[^[:space:]]+$ || "${NOMAD_ACL_DIR}" == "/" ]]); then
   echo "nomad acl setup: NOMAD_ACL_DIR must be an absolute path" >&2
   exit 1
 fi

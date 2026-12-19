@@ -13,10 +13,15 @@ fi
 NOMAD_ARGS=(agent "-config=${NOMAD_CONFIG}")
 
 if [[ -n "${NOMAD_CLIENT_CPU_TOTAL_COMPUTE:-}" ]]; then
-  if ! [[ "${NOMAD_CLIENT_CPU_TOTAL_COMPUTE}" =~ ^[0-9]+$ ]] || (( NOMAD_CLIENT_CPU_TOTAL_COMPUTE <= 0 )); then
+  # Taken only when the arithmetic says it is positive, so an arithmetic error
+  # refuses it. 10# reads a leading 0 as decimal, not octal, the C locale
+  # keeps [0-9] to ASCII digits, and nine digits keep the arithmetic from
+  # overflowing. Nomad gets the value as a plain decimal number.
+  if ! { (LC_ALL=C; [[ "${NOMAD_CLIENT_CPU_TOTAL_COMPUTE}" =~ ^[0-9]{1,9}$ ]]) && (( 10#${NOMAD_CLIENT_CPU_TOTAL_COMPUTE} > 0 )); }; then
     echo "NOMAD_CLIENT_CPU_TOTAL_COMPUTE must be a positive integer when set" >&2
     exit 1
   fi
+  NOMAD_CLIENT_CPU_TOTAL_COMPUTE=$((10#${NOMAD_CLIENT_CPU_TOTAL_COMPUTE}))
 
   override_dir="${BRINGUP_DIR:-$(pwd)/.tmp/bringup}"
   override_path="${override_dir}/nomad-client-overrides.hcl"
