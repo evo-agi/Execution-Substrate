@@ -89,10 +89,10 @@ func TestCGSRetirementIsRecordedInPlansAndTheDecisionRecord(t *testing.T) {
 		"are either intentionally retained, replaced, or explicitly downgraded",
 		"reassess the current `id.conf` policy model, authorize dto",
 	)
-	// Workstream F no longer lists CGS code among its targets: no work on
-	// CGS is planned but its removal (Workstream D).
+	// Workstream F names no CGS code among its targets, neither `cgs/` nor
+	// `cmd/cgs`: no work on CGS is planned but its removal (Workstream D).
 	workstreamF := compactDocSection(t, plansRaw, "### Workstream F - Runtime Identity Handoff Reset", "## Host And Runtime Boundary Rules")
-	assertContainsNone(t, "PLANS Workstream F", workstreamF, "cgs/")
+	assertContainsNone(t, "PLANS Workstream F", workstreamF, "cgs/", "cmd/cgs")
 	assertContainsNone(t, "Workstream D decision record", strings.ToLower(recordD),
 		"long-term cgs authorize dto",
 		"future cgs/egs versioned contracts",
@@ -101,12 +101,14 @@ func TestCGSRetirementIsRecordedInPlansAndTheDecisionRecord(t *testing.T) {
 }
 
 // TestSystemOverviewKeepsNoCGSSeamOpen pins the system overview's side of
-// the CGS retirement: the CGS sections of contracts.md and boundaries.md
+// the CGS retirement. The CGS sections of contracts.md and boundaries.md
 // say CGS has no reopened seam and point to the Workstream D decision
-// record, and no reopened-seam list or seam statement in contracts.md,
-// boundaries.md or architecture.md names the CGS authorize DTO, its
-// policy-input shape or `id.conf` as open. The entries these lines replaced
-// must not come back as they were, in any letter case.
+// record. The reopened-seam entries that named the CGS authorize DTO, its
+// policy-input shape or `id.conf` (contracts.md sections 9 and 12,
+// boundaries.md sections 10 and 14, architecture.md sections 8 and 11) and
+// boundaries.md's line that called `id.conf`'s long-term role reopened must
+// not come back anywhere in those three files as they were, in any letter
+// case or bullet style. Review catches a reworded copy.
 func TestSystemOverviewKeepsNoCGSSeamOpen(t *testing.T) {
 	contractsRaw := mustRead(t, ".docs/system_overview/contracts.md")
 	boundariesRaw := mustRead(t, ".docs/system_overview/boundaries.md")
@@ -132,12 +134,13 @@ func TestSystemOverviewKeepsNoCGSSeamOpen(t *testing.T) {
 	} {
 		assertContainsNone(t, doc.name+" CGS seams", strings.ToLower(doc.text),
 			"the cgs authorize dto and `id.conf` policy-input model are explicitly reopened",
-			"- the cgs authorize dto and `id.conf` policy-input model.",
-			"- the long-term authorize dto and policy-input model",
-			"- the role of `id.conf` as a continuing architecture-defining contract",
+			"the cgs authorize dto and `id.conf` policy-input model.",
+			"the long-term authorize dto and policy-input model",
+			"the role of `id.conf` as a continuing architecture-defining contract",
 			"whether cgs remains a narrow compatibility boundary or becomes part of",
-			"- cgs authorize and policy-input shape",
-			"- the authorize and policy-input shape of cgs",
+			"cgs authorize and policy-input shape",
+			"the authorize and policy-input shape of cgs",
+			"cgs currently exposes an authorize and policy-input shape",
 			"even though its long-term role is reopened",
 		)
 	}
