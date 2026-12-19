@@ -4993,13 +4993,12 @@ func TestOperationalAdmissionTrustFloorAcrossRestarts(t *testing.T) {
 }
 
 // A confirmation compares the sequence with the lists: the same lists under
-// a higher sequence latch supersession like other lists do, and the same
-// lists under the view's sequence confirm. The same lists under a lower
-// sequence are older than the trust floor, which the view's own sequence
-// set: that answer confirms nothing and latches nothing, and the
-// confirmation time stays where it was, so the view runs out at its limit.
-// Each case holds a view under sequence 2, taken by a Service that advanced
-// the fixture's domain to other lists, so that a lower sequence exists.
+// another sequence, higher or lower, latch supersession like other lists do,
+// and the same lists under the view's sequence confirm. Each case holds a
+// view under sequence 2, taken by a Service that advanced the fixture's
+// domain to other lists, so that a lower sequence exists. A lower sequence
+// is also older than the trust floor, which refuses it, and it still goes on
+// to the comparison: an answer the floor refuses confirms nothing.
 func TestOperationalAdmissionConfirmationComparesTheSequence(t *testing.T) {
 	ctx := context.Background()
 	for name, sequence := range map[string]int64{"control: the view's sequence": 2, "a higher sequence": 3, "a lower sequence": 1} {
@@ -5009,28 +5008,58 @@ func TestOperationalAdmissionConfirmationComparesTheSequence(t *testing.T) {
 			if held := operationalInstalledView(s).Sequence(); held != 2 {
 				t.Fatalf("control: the view is held under sequence %d, want 2", held)
 			}
-			before := s.operational.Inspect(s).Confirmed
 			egs.serveAt(*s.trustModel, sequence)
 			s.confirmOperationalAdmission(ctx)
-			status := s.operational.Inspect(s)
+			superseded := s.operational.Inspect(s).Superseded
 			_, current := s.currentOperationalAdmission(f.domain.realm)
-			switch sequence {
-			case 2:
-				if status.Superseded || !current || !status.Confirmed.After(before) {
-					t.Fatalf("the same lists under the view's sequence: superseded=%t current=%t confirmed %v after %v", status.Superseded, current, status.Confirmed, before)
-				}
-			case 3:
-				if !status.Superseded || current {
-					t.Fatalf("the same lists under a higher sequence: superseded=%t current=%t", status.Superseded, current)
-				}
-			default:
-				if status.Superseded || !status.Confirmed.Equal(before) {
-					t.Fatalf("the same lists under a lower sequence: superseded=%t confirmed %v, was %v", status.Superseded, status.Confirmed, before)
-				}
-			}
-			if egs.count() != 1 {
-				t.Fatalf("the confirmation asked EGS %d times", egs.count())
+			if want := sequence != 2; superseded != want || current == want || egs.count() != 1 {
+				t.Fatalf("the same lists under sequence %d: superseded=%t current=%t trust requests=%d", sequence, superseded, current, egs.count())
 			}
 		})
+	}
+}
+
+// After another trust read of the Service raised the trust floor above the
+// view's sequence, an answer under the view's own sequence is older than the
+// floor: the confirmation neither confirms the view nor latches
+// supersession, and the view's last confirmation stands, so it is used for
+// at most admissionstate.ConfirmationLimit more. The next answer under the
+// floor's sequence latches supersession.
+func TestOperationalAdmissionConfirmationOlderThanTheFloorConfirmsNothing(t *testing.T) {
+	ctx := context.Background()
+	f := makeOperationalFixture(t, "")
+	s, egs := operationalProofServiceWithEGS(t, f, operationalAllowingChange)
+	view := operationalInstalledView(s)
+	if view.Sequence() != 2 {
+		t.Fatalf("control: the view is held under sequence %d, want 2", view.Sequence())
+	}
+	egs.serveAt(view.Trust(), 2)
+	s.confirmOperationalAdmission(ctx)
+	before := s.operational.Inspect(s).Confirmed
+	if _, current := s.currentOperationalAdmission(f.domain.realm); !current {
+		t.Fatal("control: the view is not current after its confirmation")
+	}
+	newer := view.Trust()
+	newer.SignerPolicy.RevokedSigners = append(newer.SignerPolicy.RevokedSigners, "an-unrelated-signer")
+	s.mu.Lock()
+	err := s.holdTrustFloorOf(ctx, newer, 3)
+	s.mu.Unlock()
+	if err != nil || s.trustSequence != 3 {
+		t.Fatalf("control: an ordinary read did not raise the floor to 3: %v", err)
+	}
+	egs.serveAt(view.Trust(), 2)
+	s.confirmOperationalAdmission(ctx)
+	status := s.operational.Inspect(s)
+	if _, current := s.currentOperationalAdmission(f.domain.realm); status.Superseded || !status.Confirmed.Equal(before) || !current {
+		t.Fatalf("an answer older than the floor under the view's sequence: superseded=%t confirmed %v, was %v, current=%t",
+			status.Superseded, status.Confirmed, before, current)
+	}
+	egs.serveAt(newer, 3)
+	s.confirmOperationalAdmission(ctx)
+	if _, current := s.currentOperationalAdmission(f.domain.realm); !s.operational.Inspect(s).Superseded || current {
+		t.Fatal("control: the floor's own answer did not latch supersession")
+	}
+	if egs.count() != 3 {
+		t.Fatalf("the confirmations asked EGS %d times", egs.count())
 	}
 }

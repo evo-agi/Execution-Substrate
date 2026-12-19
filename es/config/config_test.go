@@ -1472,11 +1472,18 @@ func TestStateDirIsOptionalAndOutsideTheExecutionRoots(t *testing.T) {
 	if err := validTestConfig().Validate(); err != nil {
 		t.Fatalf("a config without state.dir: %v", err)
 	}
-	for _, dir := range []string{"relative/es-state", " /abs/path/es-state", "/abs/path/es-state/", "/abs/path/./es-state", "/abs/path/../es-state"} {
-		cfg := validTestConfig()
-		cfg.State.Dir = dir
-		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "state.dir must be an absolute path") {
-			t.Fatalf("state.dir %q: %v", dir, err)
+	// The values come as es.json gives them.
+	withState := func(t *testing.T, cfg Config, state string) Config {
+		t.Helper()
+		if err := json.Unmarshal([]byte(state), &cfg.State); err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	for _, state := range []string{`{"dir": "relative/es-state"}`, `{"dir": " /abs/path/es-state"}`, `{"dir": "/abs/path/es-state/"}`,
+		`{"dir": "/abs/path/./es-state"}`, `{"dir": "/abs/path/../es-state"}`} {
+		if err := withState(t, validTestConfig(), state).Validate(); err == nil || !strings.Contains(err.Error(), "state.dir must be an absolute path") {
+			t.Fatalf("state %s: %v", state, err)
 		}
 	}
 	data, err := os.ReadFile(testutil.Path(filepath.Join(".examples", "config", "es.json")))
@@ -1497,16 +1504,13 @@ func TestStateDirIsOptionalAndOutsideTheExecutionRoots(t *testing.T) {
 	if !submit.SubmitConfigured() || submit.State.Dir != "/abs/path/es-state" || submit.Validate() != nil {
 		t.Fatalf("control: the example is not a valid Submit config with state.dir: %q %v", submit.State.Dir, submit.Validate())
 	}
-	for _, dir := range []string{"/abs/path/es-staging", "/abs/path/es-staging/state", "/abs/path/es-results/state", "/abs/path", "/"} {
-		cfg := submit
-		cfg.State.Dir = dir
-		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "state.dir must be outside execution.") {
-			t.Fatalf("state.dir %q with the execution roots: %v", dir, err)
+	for _, state := range []string{`{"dir": "/abs/path/es-staging"}`, `{"dir": "/abs/path/es-staging/state"}`, `{"dir": "/abs/path/es-results/state"}`,
+		`{"dir": "/abs/path"}`, `{"dir": "/"}`} {
+		if err := withState(t, submit, state).Validate(); err == nil || !strings.Contains(err.Error(), "state.dir must be outside execution.") {
+			t.Fatalf("state %s with the execution roots: %v", state, err)
 		}
 	}
-	cfg := submit
-	cfg.State.Dir = "/abs/path/es-staging-state"
-	if err := cfg.Validate(); err != nil {
+	if err := withState(t, submit, `{"dir": "/abs/path/es-staging-state"}`).Validate(); err != nil {
 		t.Fatalf("control: a sibling whose name starts with a root's name: %v", err)
 	}
 }

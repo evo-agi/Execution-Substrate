@@ -459,15 +459,19 @@ func (s *Service) confirmOperationalAdmission(ctx context.Context) {
 		return
 	}
 	// The answer passes the trust floor, which stores a higher sequence. An
-	// answer older than the floor confirms nothing: it is not the newest
-	// trust this installation has seen. Nor does one the floor could not
-	// judge. Any other answer goes on to the comparison, so other lists
-	// under the floor's sequence, or a higher sequence the floor could not
-	// store, latch supersession as before.
+	// answer the floor refuses confirms nothing. One the floor could not
+	// judge, because it could not read the floor, goes no further. An
+	// answer older than the floor under the view's own sequence goes no
+	// further either: the comparison would confirm it, and this
+	// installation has seen newer trust. Every other answer goes on to the
+	// comparison, which latches supersession for it: other lists under the
+	// floor's sequence, a higher sequence the floor could not store, and an
+	// older sequence than the view's.
 	s.mu.Lock()
 	floorErr := s.holdTrustFloorOf(ctx, trust, sequence)
 	s.mu.Unlock()
-	if errors.Is(floorErr, errTrustOlderThanFloor) || errors.Is(floorErr, errTrustFloorUnreadable) {
+	if errors.Is(floorErr, errTrustFloorUnreadable) ||
+		(errors.Is(floorErr, errTrustOlderThanFloor) && sequence == view.Sequence()) {
 		return
 	}
 	s.operational.Confirm(s, view, trust, sequence, started)

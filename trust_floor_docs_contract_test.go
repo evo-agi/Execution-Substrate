@@ -1,0 +1,57 @@
+package executionsubstrate_test
+
+import "testing"
+
+// RS PR 7a: ES keeps its trust floor in the installation database in
+// state.dir. These pins hold the rule, the operator's commands and the
+// restore rule where the documents state them, and keep out the sentences
+// of the in-memory floor they replace.
+func TestDurableTrustFloorIsDocumented(t *testing.T) {
+	configuration := compactDocSection(t, mustRead(t, ".docs/system_overview/configuration.md"), "## ES", "## CGS")
+	assertContainsAll(t, "ES configuration of the installation database", configuration,
+		"- `state`",
+		"- `state.dir`: ES loads a config without it, and does not start without it (see \"state\" below)",
+		"`state.dir` names the folder of ES's installation database, `es-state.sqlite3`. Today it holds the installation (a random 32-byte ID and an epoch) and ES's trust floor",
+		"further control state of the installation is to join this database rather than a second store.",
+		"- `state.dir` must be an absolute path without a trailing slash, `.` or `..`, and, when submit is configured, neither inside nor around `execution.staging_root_dir` or `execution.results_root_dir`. ES loads a config without it and refuses to start without it.",
+		"- The folder must exist, belong to the user ES runs as, and have no group or other permission bits (mode `0700`). The database and its `-wal`, `-shm` and `-journal` files must be regular files of that user with one link and no group or other bits. ES refuses to start on anything else.",
+		"- ES never creates the database itself: a database made again after a loss would start at the lowest floor and accept trust ES had already left behind. On a new host, run once, before ES first starts: `es state init -config <es.json> -trust-floor 0`. On a host where ES ran before without this database, give `-trust-floor` the highest `publication.update_revision` EGS ever published there.",
+		"- One ES at a time: ES holds the database's lock while it runs, and a second ES, `es state init` or `es state restore` on the same folder is refused.",
+		"- Keep a record of the highest `publication.update_revision` off the host, with each change of EGS's `runtime_trust`: the restore rule below needs it.",
+		"- Restore rule: after the database is restored from a copy, or the host is rebuilt with one, stop ES and run `es state restore -config <es.json> -trust-floor <n>`, where `<n>` is the highest `publication.update_revision` from that record. It raises the installation's epoch by one and sets the trust floor to the higher of the restored floor and `<n>`, with no lists, so ES then accepts EGS trust only under a higher sequence: set `publication.update_revision` above the floor that `es state restore` prints and restart EGS before you start ES. When the database is lost with no copy, run `es state init` with `<n>` instead.")
+
+	decisions := compactText(mustRead(t, ".docs/standing_rules/workstream_decisions.md"))
+	assertContainsAll(t, "durable trust floor decision", decisions,
+		"- Durable trust floor (reliable-submit wiring PR 7a, backlog RS-2): ES keeps its trust floor in its installation database, `es-state.sqlite3` in `state.dir`, the installation's one control-state database.",
+		"Every trust read of ES is judged against the floor, and a higher sequence is stored before anything uses it, so a restarted ES does not go back to trust older than any sequence it has seen, and does not start under it.",
+		"ES never creates the database itself: `es state init` makes it once, and `es state restore` applies the restore rule after a loss or a restore, a new epoch and the floor raised to the higher of the restored floor and the operator's record kept off the host.",
+		"ES reaches the database only through the Go port `es/controlstate`, whose SQLite backend passes the port's shared conformance tests")
+
+	implementation := compactText(mustRead(t, ".docs/execution_lifecycle/implementation.md"))
+	assertContainsAll(t, "implementation choice of the trust floor", implementation,
+		"Every read is judged against ES's trust floor, the highest sequence it has seen, which the installation database in `state.dir` keeps across restarts, so neither a running nor a restarted ES accepts older trust")
+	assertContainsNone(t, "implementation choice of the trust floor", implementation,
+		"The newest sequence ES accepted lives only in memory")
+
+	owner := compactText(mustRead(t, operationalHandoffOwnerDoc))
+	assertContainsAll(t, "trust floor in the owner document", owner,
+		"The trust floor holds only while the installation database holds it: after a loss or a restore of that database the operator follows its restore rule",
+		"an answer under the view's own sequence older than the trust floor confirms nothing, so the view is used for at most the confirmation limit more, and a restarted ES does not start.",
+		"so ES does not start under trust older than any sequence it has seen.")
+
+	rotation := compactDocSection(t, mustRead(t, remoteAlphaDoc), "## Remote Signing Key Rotation", "## Remote AGS Upgrade")
+	assertContainsAll(t, "signing key rotation rollback and the trust floor", rotation,
+		"After each file it puts back, the rollback reads the file again and requires the bytes it wrote: the backup's copy, except that `egs.json` goes back with `publication.update_revision` two above the copy's, one above the rotation's.",
+		"so the old lists go back under a revision ES has not seen. A config that holds what a rollback wrote counts as the one the rotation replaced.")
+	assertContainsNone(t, "signing key rotation rollback and the trust floor", rotation,
+		"the rollback reads the file again and requires the backup's bytes.")
+
+	runbook := compactText(mustRead(t, ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md"))
+	assertContainsAll(t, "revocation runbook and the trust floor", runbook,
+		"ES keeps the highest value it has seen in its installation database, so an ES restarted meanwhile does not start until then either.",
+		"| After a restart, `es.service` does not stay active, and `journalctl -u es.service` shows `start app: EGS served trust sequence <n>, older than sequence <m>, ES's trust floor` |",
+		"Put back the newest lists, the ones EGS served under `<m>` and every revocation added since, with the tool that wrote the file, set `publication.update_revision` above `<m>`, restart EGS, then start ES with `sudo systemctl start es.service`. Never raise the value over the older lists alone: that lifts every revocation they lack |",
+		"If that line repeats, or it says other lists under the sequence of ES's trust floor,")
+	assertContainsNone(t, "revocation runbook and the trust floor", runbook,
+		"or it says other lists under a sequence ES already used")
+}

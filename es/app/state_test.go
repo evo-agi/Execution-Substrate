@@ -1,7 +1,12 @@
 package app_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -58,7 +63,9 @@ func TestStateInitAndRestoreLines(t *testing.T) {
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	cfg := esconfig.Config{State: esconfig.StateConfig{Dir: dir}}
+	// The state commands read only state.dir, so the test names no
+	// admission policy.
+	cfg := esconfig.Config{State: esconfig.StateConfig{Dir: dir}, AdmissionPolicy: nil}
 	line, err := esapp.InitState(ctx, cfg, 5)
 	if err != nil || !strings.HasPrefix(line, "es state init: installation ") ||
 		!strings.HasSuffix(line, ", epoch 1, trust floor sequence 5; ES accepts only EGS trust under a sequence above 5") {
@@ -83,8 +90,103 @@ func TestStateInitAndRestoreLines(t *testing.T) {
 	for name, run := range map[string]func(context.Context, esconfig.Config, int64) (string, error){
 		"init": esapp.InitState, "restore": esapp.RestoreState,
 	} {
-		if _, err := run(ctx, esconfig.Config{}, 0); err == nil || !strings.Contains(err.Error(), "state.dir is not set in the config") {
+		if _, err := run(ctx, esconfig.Config{AdmissionPolicy: nil}, 0); err == nil || !strings.Contains(err.Error(), "state.dir is not set in the config") {
 			t.Fatalf("%s without state.dir: %v", name, err)
 		}
+	}
+}
+
+// `es state` runs init or restore against the config's state.dir, prints
+// its one line and exits 0; a usage error exits 2 and a refusal 1, and
+// neither changes the database.
+func TestRunStateInitsAndRestoresTheConfigsInstallationDatabase(t *testing.T) {
+	example, err := os.ReadFile(filepath.Join(executionPlatformRepoRoot(t), ".examples", "config", "es.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(example, &doc); err != nil {
+		t.Fatal(err)
+	}
+	// ES refuses the example's published keys, so the file gets keys of its
+	// own, one per key ID.
+	fresh := map[string]string{}
+	for name, entry := range doc["verification"].(map[string]any) {
+		entry := entry.(map[string]any)
+		id, _ := entry["key_id"].(string)
+		if fresh[id] == "" {
+			public, _, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatalf("verification.%s: %v", name, err)
+			}
+			fresh[id] = hex.EncodeToString(public)
+		}
+		entry["public_key_hex"] = fresh[id]
+	}
+	dir := filepath.Join(t.TempDir(), "es-state")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	doc["state"] = map[string]any{"dir": dir}
+	encoded, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(t.TempDir(), "es.json")
+	if err := os.WriteFile(configPath, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) (int, string, string) {
+		var stdout, stderr bytes.Buffer
+		code := esapp.RunState(args, &stdout, &stderr)
+		return code, stdout.String(), stderr.String()
+	}
+	floor := func() controlstate.Floor {
+		t.Helper()
+		store, err := controlstate.Open(context.Background(), dir)
+		if err != nil {
+			t.Fatalf("open the installation database: %v", err)
+		}
+		defer store.Close()
+		floor, err := store.Floor(context.Background(), controlstate.FloorTrustSequence)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return floor
+	}
+	usage := "usage: es state init|restore -config <es.json> -trust-floor <n>"
+	for _, args := range [][]string{nil, {"start"}, {"init", "-config", configPath, "-trust-floor", "4", "extra"}} {
+		if code, stdout, stderr := run(args...); code != 2 || stdout != "" || !strings.Contains(stderr, usage) {
+			t.Fatalf("es state %q: exit %d, stdout %q, stderr %q", args, code, stdout, stderr)
+		}
+	}
+	if code, _, stderr := run("init", "-config", configPath); code != 2 || !strings.Contains(stderr, "es state init: -trust-floor is required") {
+		t.Fatalf("init without -trust-floor: exit %d, %q", code, stderr)
+	}
+	if code, _, stderr := run("init", "-config", filepath.Join(t.TempDir(), "missing.json"), "-trust-floor", "4"); code != 1 || !strings.Contains(stderr, "es state init: load config: ") {
+		t.Fatalf("init with a missing config: exit %d, %q", code, stderr)
+	}
+	if code, _, stderr := run("restore", "-config", configPath, "-trust-floor", "4"); code != 1 || !strings.Contains(stderr, "es state restore: restore the installation database in "+dir) {
+		t.Fatalf("restore before init: exit %d, %q", code, stderr)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("the refusals left %d files in state.dir (%v)", len(entries), err)
+	}
+	if code, stdout, stderr := run("init", "-config", configPath, "-trust-floor", "4"); code != 0 || stderr != "" ||
+		!strings.HasPrefix(stdout, "es state init: installation ") || !strings.HasSuffix(stdout, "trust floor sequence 4; ES accepts only EGS trust under a sequence above 4\n") {
+		t.Fatalf("init: exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	if got := floor(); got.Value != 4 || got.DigestKnown || got.Epoch != 1 {
+		t.Fatalf("after init the floor is %d (lists known %t) in epoch %d", got.Value, got.DigestKnown, got.Epoch)
+	}
+	if code, _, stderr := run("init", "-config", configPath, "-trust-floor", "9"); code != 1 || !strings.Contains(stderr, "es state init: make the installation database in "+dir) {
+		t.Fatalf("a second init: exit %d, %q", code, stderr)
+	}
+	if code, stdout, stderr := run("restore", "-config", configPath, "-trust-floor", "7"); code != 0 || stderr != "" ||
+		!strings.Contains(stdout, ", epoch 1 to 2, trust floor sequence 7 (restored 4, given 7); ") {
+		t.Fatalf("restore: exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	if got := floor(); got.Value != 7 || got.DigestKnown || got.Epoch != 2 {
+		t.Fatalf("after restore the floor is %d (lists known %t) in epoch %d", got.Value, got.DigestKnown, got.Epoch)
 	}
 }

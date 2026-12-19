@@ -321,6 +321,9 @@ func TestNewServiceStartsOnlyOverItsInstallationDatabase(t *testing.T) {
 	}
 	refused(t, dir, "open the installation database in state.dir "+dir)
 	stopped(t, service)
+	if err := service.holdTrustFloor(ctx, 13, lists); !errors.Is(err, errTrustFloorUnreadable) {
+		t.Fatalf("the floor's own sequence and lists after Close: %v, want the unreadable-floor refusal", err)
+	}
 	again, err := NewService(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -328,5 +331,37 @@ func TestNewServiceStartsOnlyOverItsInstallationDatabase(t *testing.T) {
 	t.Cleanup(func() { _ = again.Close() })
 	if again.trustSequence != 13 || !again.trustListsKnown || again.trustLists != lists {
 		t.Fatalf("a restarted Service holds floor %d, lists known %t", again.trustSequence, again.trustListsKnown)
+	}
+}
+
+// A confirmation whose answer the trust floor cannot judge, because the
+// floor cannot be read again after a failed write, confirms nothing, even
+// the view's own trust; once the floor reads again, the same answer
+// confirms.
+func TestOperationalAdmissionConfirmationWithAnUnreadableFloorConfirmsNothing(t *testing.T) {
+	ctx := context.Background()
+	f := makeOperationalFixture(t, "")
+	s, egs := operationalProofServiceWithEGS(t, f, operationalAllowingChange)
+	view := operationalInstalledView(s)
+	lists, err := trustListsDigest(view.Trust())
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := &faultyTrustFloor{stored: controlstate.Floor{Value: view.Sequence(), Digest: lists, DigestKnown: true, Revision: 1, Epoch: 1},
+		floorErr: controlstate.ErrUnavailable}
+	s.mu.Lock()
+	s.trustFloor = port
+	s.setTrustFloor(port.stored)
+	s.trustFloorStale = true
+	s.mu.Unlock()
+	egs.serveAt(view.Trust(), view.Sequence())
+	s.confirmOperationalAdmission(ctx)
+	if status := s.operational.Inspect(s); status.Superseded || !status.Confirmed.IsZero() {
+		t.Fatalf("an unreadable floor: superseded=%t confirmed %v", status.Superseded, status.Confirmed)
+	}
+	port.floorErr = nil
+	s.confirmOperationalAdmission(ctx)
+	if _, current := s.currentOperationalAdmission(f.domain.realm); !current || s.operational.Inspect(s).Confirmed.IsZero() {
+		t.Fatal("control: the view's own trust did not confirm once the floor read again")
 	}
 }

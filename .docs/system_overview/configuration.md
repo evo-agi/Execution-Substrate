@@ -227,14 +227,15 @@ AGS no longer exposes a legacy-signing compatibility control. The current publis
 - the signer key must be this host's own: EGS refuses at startup a key whose private seed is one byte repeated, the keys of the example configurations (see "Signing keys" below)
 - `publication.update_revision` must be greater than `0` and at most
   2^53-1 (9007199254740991). EGS signs it as the `sequence` of its v2 trust
-  model (`.docs/system_overview/contracts.md`, section 8). A running ES
-  refuses trust whose sequence is lower than the newest it has accepted, and
-  ES's private reliable-submit path also refuses trust whose sequence is
-  lower than the one it last admitted under. Raise it by exactly one with
-  every change of `runtime_trust`, and never lower it: a lower value, or a
-  changed `runtime_trust` under the same value, stops every admission of a
-  running ES until EGS publishes a higher one, and a jump cannot be taken
-  back.
+  model (`.docs/system_overview/contracts.md`, section 8). ES refuses trust
+  whose sequence is lower than its trust floor, the highest sequence it has
+  seen, which it keeps in its installation database across restarts (ES,
+  "state"), and ES's private reliable-submit path also refuses trust whose
+  sequence is lower than the one it last admitted under. Raise it by exactly
+  one with every change of `runtime_trust`, record it off the host, and
+  never lower it: a lower value, or a changed `runtime_trust` under the same
+  value, stops every admission of ES, and keeps a restarted ES from starting,
+  until EGS publishes a higher one, and a jump cannot be taken back.
 - `runtime_trust.signer_policy.allowed_signers` and `revoked_signers` must not contain duplicates or empty values
 - `runtime_trust.artifact_policy.revoked_artifacts`, if present, must contain labeled SHA-256 digests
   in the one spelling ES admits: `sha256:` and 64 lower-case hex characters.
@@ -365,6 +366,7 @@ only while those keys are secret to the host.
 - optional `admission_policy`
 - `verification`
 - `workload_vault_auth`
+- `state`
 - `nomad` for `:submit`
 - `execution` for `:submit`
 
@@ -380,6 +382,7 @@ only while those keys are secret to the host.
 - `verification.derivation_attestation.*`
 - `verification.workload_identity_binding.*`
 - `workload_vault_auth.default_mode`
+- `state.dir`: ES loads a config without it, and does not start without it (see "state" below)
 - `nomad.base_url`, `nomad.server_name`, `nomad.root_ca_file`, `nomad.server_spki_sha256`, `nomad.datacenter`, `nomad.timeout_seconds`, `nomad.token_file` when submit is enabled (see [Nomad HTTPS](#nomad-https))
 - `execution.staging_root_dir`, `execution.results_root_dir`, `execution.base_image` when submit is enabled
 - `execution.runtime_profiles.control_plane_normal_shell.*` only when the bounded Control Plane normal-shell runtime profile is enabled
@@ -700,6 +703,42 @@ Minimal vault-auth example:
   }
 }
 ```
+
+### state
+
+`state.dir` names the folder of ES's installation database,
+`es-state.sqlite3`. Today it holds the installation (a random 32-byte ID and
+an epoch) and ES's trust floor (`.docs/system_overview/contracts.md`, section
+8, "Trust floor"); further control state of the installation is to join this
+database rather than a second store.
+
+- `state.dir` must be an absolute path without a trailing slash, `.` or `..`,
+  and, when submit is configured, neither inside nor around
+  `execution.staging_root_dir` or `execution.results_root_dir`. ES loads a
+  config without it and refuses to start without it.
+- The folder must exist, belong to the user ES runs as, and have no group or
+  other permission bits (mode `0700`). The database and its `-wal`, `-shm`
+  and `-journal` files must be regular files of that user with one link and
+  no group or other bits. ES refuses to start on anything else.
+- ES never creates the database itself: a database made again after a loss
+  would start at the lowest floor and accept trust ES had already left
+  behind. On a new host, run once, before ES first starts:
+  `es state init -config <es.json> -trust-floor 0`. On a host where ES ran
+  before without this database, give `-trust-floor` the highest
+  `publication.update_revision` EGS ever published there.
+- One ES at a time: ES holds the database's lock while it runs, and a second
+  ES, `es state init` or `es state restore` on the same folder is refused.
+- Keep a record of the highest `publication.update_revision` off the host,
+  with each change of EGS's `runtime_trust`: the restore rule below needs it.
+- Restore rule: after the database is restored from a copy, or the host is
+  rebuilt with one, stop ES and run
+  `es state restore -config <es.json> -trust-floor <n>`, where `<n>` is the
+  highest `publication.update_revision` from that record. It raises the
+  installation's epoch by one and sets the trust floor to the higher of the
+  restored floor and `<n>`, with no lists, so ES then accepts EGS trust only
+  under a higher sequence: set `publication.update_revision` above the floor
+  that `es state restore` prints and restart EGS before you start ES. When
+  the database is lost with no copy, run `es state init` with `<n>` instead.
 
 ### Retired Remote Alpha existing-host ES helpers
 

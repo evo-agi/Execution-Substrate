@@ -112,7 +112,7 @@ func (s *Service) holdTrustFloor(ctx context.Context, sequence int64, lists [32]
 		// this line after another request adopted the update: once is that
 		// race, and the request can be sent again. A repeat is EGS itself.
 		return trustFloorRefusal{errTrustOlderThanFloor, fmt.Sprintf("EGS served trust sequence %d, older than sequence %d, ES's trust floor; "+
-			"if this line repeats, set EGS's update_revision above %d and restart EGS", sequence, s.trustSequence, s.trustSequence)}
+			"if this line repeats, EGS runs an older egs.json: put its newest lists back, set update_revision above %d and restart EGS", sequence, s.trustSequence, s.trustSequence)}
 	case sequence == s.trustSequence && !s.trustListsKnown:
 		return fmt.Errorf("EGS served trust sequence %d, the sequence of ES's trust floor, which names no lists since the floor was set by hand: "+
 			"set EGS's update_revision above %d and restart EGS", sequence, sequence)

@@ -551,19 +551,30 @@ confirmation latches supersession. The
 floor is written in the same transaction as the digest, before any view is
 installed, so no process uses trust whose floor is not stored. The floor
 refuses trust older than the floor from any source: a stale or restarted EGS,
-a restored configuration or a recorded answer. It is the sequence a domain
-admitted under, not every sequence a process saw: a confirmation that finds a
-higher sequence latches supersession, and the floor rises when a restarted
-process advances to that trust. Writing a seen sequence would need a fourth
-writer of the row, called inside the borrow of an original, which the lock
-rule below forbids. So a higher sequence that a confirmation saw but no
-process advanced to is not a floor: if EGS returns to older trust that the
-floor still allows (the floor's own trust, or trust under a sequence between
-the floor and the seen one) before a restarted process advances, for example
-after its configuration is restored from an older copy, a restarted process
-admits that trust (commissions the floor's own trust, or advances to the
-other) and confirms it. The revocation runbook therefore forbids restoring EGS to an
-older configuration or lowering `publication.update_revision`. The view, the latches and the
+a restored configuration or a recorded answer. The row's floor is the
+sequence a domain admitted under, not every sequence a process saw: a
+confirmation that finds a higher sequence latches supersession, and the row's
+floor rises when a restarted process advances to that trust. Writing a seen
+sequence into the row would need a fourth writer of the row, called inside
+the borrow of an original, which the lock rule below forbids. The seen
+sequence is held instead by the trust floor of the installation database
+(`.docs/system_overview/contracts.md`, section 8, "Trust floor"), which
+commission, advance and the confirmation read like every other trust read of
+ES, and which stores a higher sequence before the answer is used. So if EGS
+returns to older trust after a confirmation saw a higher sequence, for
+example after its configuration is restored from an older copy, the running
+process refuses it, a restarted process of the same installation does not
+start, and no process commissions it. On the confirmation, an answer older
+than the trust floor, or one the floor could not judge because it could not
+be read, confirms nothing; an answer under the floor's sequence with other
+lists, or under a higher sequence the floor could not store, goes on to the
+comparison and latches supersession, which admits nothing. The trust floor
+holds only while the installation database holds it: after a loss or a
+restore of that database the operator follows its restore rule
+(`.docs/system_overview/configuration.md`, ES, "state"). The revocation runbook still
+forbids restoring EGS to an older configuration or lowering
+`publication.update_revision`: ES refuses such trust, and its admissions stop
+until EGS publishes a sequence above the floor. The view, the latches and the
 confirmation time are held by the admission state package below, not by
 fields of `Service`. The verified trust publication
 is bound to the original Service instance; a copied precommission Service
@@ -677,14 +688,17 @@ out. Trust under a lower sequence, or other lists under the view's sequence,
 latches supersession like any other change, and the floor refuses it at the
 next Commission or Advance. What no answer can show is a publication ES
 never receives: an EGS that keeps serving the floor's trust, signed with its
-key, is confirmed. A higher sequence that a confirmation saw is not a floor
-either: if EGS returns to older trust that the floor still allows before a
-restarted process advances, the older trust is admitted and confirmed
-(operator rule in the revocation runbook). Within one domain the generation counter still prevents a
+key, is confirmed. A higher sequence that a confirmation saw is held by the
+installation's trust floor (`.docs/system_overview/contracts.md`, section 8,
+"Trust floor"): if EGS returns to older trust before a restarted process
+advances, the confirmation and every Commission or Advance refuse it, an
+answer under the view's own sequence older than the trust floor confirms
+nothing, so the view is used for at most the confirmation limit more, and a
+restarted ES does not start. Within one domain the generation counter still prevents a
 stale process from joining or silently replacing newer content.
-Ordinary unkeyed Submit reads the trust model for each admission and refuses
-older trust while ES runs (`.docs/system_overview/contracts.md` section 8); it
-keeps no durable floor.
+Ordinary unkeyed Submit reads the trust model for each admission and judges
+it against the same trust floor (`.docs/system_overview/contracts.md`
+section 8).
 
 #### Admission state package
 
@@ -1848,7 +1862,7 @@ list, so the gate and this document cannot drift apart.
 
 | Identifier | Prerequisite |
 | --- | --- |
-| `CP-ROLLBACK` | The trust publication carries a signed monotonic sequence, or an equivalent the owner accepts, so that an older validly signed payload cannot be confirmed as current. Answered for this path: EGS's v2 trust model (`GET /v2/trust-model`) signs a sequence and the caller's nonce, the admission row keeps the admitted sequence as a floor, and confirmation refuses an answer to another nonce (§3 "Admission content, digest, token and view" and "Freshness"). Limit of this answer: the floor is the admitted sequence, so a higher sequence that a confirmation saw but no process advanced to is lost if EGS returns to trust older than that sequence before a restart; the revocation runbook forbids restoring EGS to an older configuration. Open for the startup reference: ordinary startup and each ordinary admission read the v2 route and refuse older trust while ES runs, but keep no durable floor; the change that opens the store at startup checks the floor there. The revocation runbook raises `publication.update_revision` with each change of the lists. |
+| `CP-ROLLBACK` | The trust publication carries a signed monotonic sequence, or an equivalent the owner accepts, so that an older validly signed payload cannot be confirmed as current. Answered for this path: EGS's v2 trust model (`GET /v2/trust-model`) signs a sequence and the caller's nonce, the admission row keeps the admitted sequence as a floor, and confirmation refuses an answer to another nonce (§3 "Admission content, digest, token and view" and "Freshness"). The row's floor is the admitted sequence; a higher sequence that a confirmation saw is held by the trust floor of the installation database, which ES opens at startup and which judges every trust read: startup, each ordinary admission, Commission, Advance and the confirmation (`.docs/system_overview/contracts.md`, section 8, "Trust floor"), so ES does not start under trust older than any sequence it has seen. Limit of this answer: the trust floor holds only while the installation database holds it, so after a loss or a restore of that database the operator follows its restore rule with a record of `publication.update_revision` kept off the host (`.docs/system_overview/configuration.md`, ES, "state"). Open for the startup reference: binding this path's installation ID and epoch to that database's installation, which the commissioning change carries. The revocation runbook raises `publication.update_revision` with each change of the lists. |
 | `CP-EPOCH` | An epoch-change procedure exists, with drain or terminal rules for unmarked claims and receipt reads under a historical realm. Until then the stored installation and epoch cannot change. |
 | `CP-POLICY-CUSTODY` | Who may commission, advance and withdraw, and where the installation policy is stored. |
 | `CP-NATIVE` | The native prerequisites of the paragraph above. |

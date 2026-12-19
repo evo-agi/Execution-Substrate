@@ -654,12 +654,15 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 }
 
 // Close releases the installation database. The Service refuses every
-// admission afterwards, since it can no longer store a raised floor or read
-// it again.
+// admission afterwards: its next trust read reads the floor again, which a
+// closed database refuses.
 func (s *Service) Close() error {
 	if s == nil || s.trustFloor == nil {
 		return nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.trustFloorStale = true
 	return s.trustFloor.Close()
 }
 

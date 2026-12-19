@@ -3,8 +3,11 @@ package app
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"strconv"
+	"time"
 
 	egscontract "execution-substrate/egs/contract"
 	"execution-substrate/es/config"
@@ -52,4 +55,52 @@ func RestoreState(ctx context.Context, cfg config.Config, trustFloor int64) (str
 	return fmt.Sprintf("es state restore: installation %x, epoch %d to %d, trust floor sequence %d (restored %d, given %d); "+
 		"ES accepts only EGS trust under a sequence above %d: set EGS's update_revision above it and restart EGS before you start ES",
 		installation.ID[:8], before.Epoch, installation.Epoch, after.Value, before.Value, trustFloor, after.Value), nil
+}
+
+// RunState runs `es state init` or `es state restore` with the arguments
+// after `es state`, and returns the process's exit code: 0 done, 1 refused,
+// 2 a usage error (.docs/system_overview/configuration.md, "state"). ES
+// must not be running: the installation database is open to one process at
+// a time.
+func RunState(args []string, stdout, stderr io.Writer) int {
+	usage := "usage: es state init|restore -config <es.json> -trust-floor <n>"
+	if len(args) == 0 || (args[0] != "init" && args[0] != "restore") {
+		fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	command := args[0]
+	flags := flag.NewFlagSet("es state "+command, flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	configPath := flags.String("config", "", "absolute path to ES config JSON")
+	trustFloorText := flags.String("trust-floor", "", "the highest EGS update_revision ever published for this host, from a record kept off it; 0 on a new host")
+	if err := flags.Parse(args[1:]); err != nil {
+		return 2
+	}
+	if flags.NArg() != 0 {
+		fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	trustFloor, err := ParseTrustFloor(*trustFloorText)
+	if err != nil {
+		fmt.Fprintf(stderr, "es state %s: %v\n", command, err)
+		return 2
+	}
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "es state %s: load config: %v\n", command, err)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	run := InitState
+	if command == "restore" {
+		run = RestoreState
+	}
+	line, err := run(ctx, cfg, trustFloor)
+	if err != nil {
+		fmt.Fprintf(stderr, "es state %s: %v\n", command, err)
+		return 1
+	}
+	fmt.Fprintln(stdout, line)
+	return 0
 }

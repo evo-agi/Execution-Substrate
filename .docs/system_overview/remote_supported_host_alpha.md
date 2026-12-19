@@ -8669,8 +8669,14 @@ by hand first, the refusal naming the run that did not finish as `check`
 does (the rotation, even when a rollback of it was stopped too, or else the
 rollback), or else the rollback that failed; a folder a rollback cannot read
 is named as such, with no rollback offered. After each file
-it puts back, the rollback reads the file again and requires the backup's
-bytes.
+it puts back, the rollback reads the file again and requires the bytes it
+wrote: the backup's copy, except that `egs.json` goes back with
+`publication.update_revision` two above the copy's, one above the
+rotation's. ES keeps the highest revision it has seen as its trust floor
+and refuses trust under a lower one (`.docs/system_overview/contracts.md`,
+section 8, "Trust floor"), so the old lists go back under a revision ES has
+not seen. A config that holds what a rollback wrote counts as the one the
+rotation replaced.
 
 After the rotation ES refuses evidence sealed with the old AGS key. The
 rotation does not re-sign it: anyone could seal evidence with a known key,
