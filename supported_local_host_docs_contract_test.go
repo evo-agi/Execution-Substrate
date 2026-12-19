@@ -70,7 +70,7 @@ var macHostRetirementNotes = []struct {
 // two entries of the dated workstream decision record below.
 var currentMacHostClaims = []string{
 	"current supported local reference",
-	"supported-local proof wrapper on this Mac",
+	"canonical host-side supported-local proof wrapper",
 	"supported-local guest path is the grounded positive verification path",
 	"Lima `qemu` + Ubuntu 24.04 arm64 now qualifies under the real `nomad.service` path",
 	"is the known supported local reference profile",
@@ -82,10 +82,10 @@ var currentMacHostClaims = []string{
 	"on the supported local reference host",
 	"supported local profiles on this Mac",
 	"currently qualifies as the real supported local profile",
-	"canonical supported-local proof wrapper on",
-	"as the canonical higher-value proof on",
+	"canonical supported-local proof wrapper",
+	"supported-local qualification path as the canonical higher-value proof",
 	"remains the canonical supported-local validation path",
-	"positive logs activation is still grounded through",
+	"positive logs activation is still grounded through the supported-local",
 }
 
 // deicticMacNames name a Mac as "this" or "the current" one. They claim no
@@ -108,11 +108,12 @@ var macHostDecisionEntries = []string{
 
 // wordingsIn returns the wordings found in text, in any letter case. A
 // wording that ends in a letter must be followed by a character that is not
-// one, so that "on this Mac" does not match "on this Machine".
+// one, so that "on this Mac" does not match "on this Machine". A hyphen or slash
+// may be followed by one space, where a hard-wrapped doc breaks the line after it.
 func wordingsIn(text string, wordings []string) []string {
 	var found []string
 	for _, wording := range wordings {
-		pattern := "(?i)" + regexp.QuoteMeta(wording)
+		pattern := "(?i)" + strings.NewReplacer("-", "- ?", "/", "/ ?").Replace(regexp.QuoteMeta(wording))
 		if last := wording[len(wording)-1]; last >= 'a' && last <= 'z' || last >= 'A' && last <= 'Z' {
 			pattern += "(?:[^A-Za-z]|$)"
 		}
@@ -195,6 +196,11 @@ func TestDocsClaimNoSupportedLocalHost(t *testing.T) {
 		"the secret-read proof now sits directly on top of the supported-local qualification path as the canonical higher-value proof on the Mac VM.",
 		"but on the Mac VM the wrapper remains the canonical supported-local validation path because it stages a fresh host-worktree snapshot",
 		"On the Mac VM, positive logs activation is still grounded through the supported-local guest path above.",
+		// The same old sentences with the place renamed or dropped, as the deictic message invites.
+		"`scripts/73_supported_local_proof.sh run` is the canonical host-side supported-local proof wrapper on the owner's Mac;",
+		"`scripts/73_supported_local_proof.sh run` is the canonical host-side supported-local proof wrapper;",
+		"- canonical supported-local proof wrapper: `scripts/73_supported_local_proof.sh run`",
+		"the secret-read proof now sits directly on top of the supported-local qualification path as the canonical higher-value proof.",
 	} {
 		found := currentMacHostClaimsIn(stale)
 		if len(found) == 0 {
@@ -237,8 +243,13 @@ func TestDocsClaimNoSupportedLocalHost(t *testing.T) {
 		"Lima `vz` + Ubuntu 24.04 arm64 is the agent host profile on the owner's Apple Silicon Mac.",
 		"The agent host VM is linux/arm64; ES admits its runs on linux/amd64.",
 		"A Mac VM can host the agent; it does not host ES.",
-		"The bring-up runs on this machine.",
+		"The agent host VM runs Linux arm64; ES runs on the Remote Alpha host (linux/amd64).",
 		"Lima `qemu` + Ubuntu 24.04 arm64 now qualifies as the agent host profile on the owner's Apple Silicon Mac; it is not an ES host.",
+		// "This machine" is not "this Mac".
+		"The bring-up runs on this machine.",
+		// Sentences a doc for the Remote Alpha host could hold.
+		"On the Remote Alpha host, positive logs activation is still grounded through the remote supported-host path.",
+		"The secret-read proof sits on top of the Remote Alpha qualification path as the canonical higher-value proof on the Remote Alpha host.",
 	} {
 		if found := append(currentMacHostClaimsIn(current), deicticMacNamesIn(current)...); len(found) != 0 {
 			t.Errorf("the search refuses the current wording %q: %q", current, found)
@@ -256,6 +267,7 @@ func TestDocsClaimNoSupportedLocalHost(t *testing.T) {
 		{"README.md", "On the current supported local reference host, run the proof.", 1, "presents the retired Mac VM as a current ES host"},
 		{"README.md", "The agent host VM on this Mac ships its logs.", 1, "names a Mac as \"this\" or \"the current\" one"},
 		{"README.md", "On the current supported\nlocal reference host, run the proof.", 1, "presents the retired Mac VM as a current ES host"},
+		{"README.md", "the canonical supported-\nlocal proof wrapper: `scripts/73_supported_local_proof.sh run`", 1, "presents the retired Mac VM as a current ES host"},
 		{supportedLocalHostDecisionRecord, macHostDecisionEntries[0], 1, "carries its dated Mac entry"},
 		{supportedLocalHostDecisionRecord, macHostDecisionEntries[1], 1, "carries its dated Mac entry"},
 		{supportedLocalHostDecisionRecord, macHostDecisionEntries[0] + " " + macHostDecisionEntries[1] + " " + macHostDecisionEntries[1], 2, "carries its dated Mac entry"},
