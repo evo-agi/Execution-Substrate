@@ -250,6 +250,13 @@ route, stays with each service and is described in that service's section.
   allowlists, and the full canonical SPIFFE ID where a service compares
   whole identities (AGS publication caller binding, CGS caller/workload
   match). A path that is not in canonical form never reaches authorization.
+- ARS, AGS, and ES read a request body only after they have authenticated the
+  caller and authorized it for the route. A refused caller gets its `401` or
+  `403` before the service reads any of its body, so a caller that may not use
+  a route never learns its size limit (sections 5 and 6, and
+  `.docs/execution_lifecycle/contracts.md` for ES). Go's HTTP server may then
+  read and discard up to 524,289 bytes of the unread body (all of a declared
+  body under 256 KiB), as it does for any refused request.
 - ARS, AGS, and ES check and match their path-prefix allowlists with the one
   shared package `internal/callerallowlist`. A configured prefix must be the
   path of a SPIFFE ID that this section accepts, without its leading slash,
@@ -545,6 +552,11 @@ Current response shape:
   - `POST /v1/artifacts:register`
   - registration is now discovery-centered rather than tuple-centered, with optional secondary descriptor support
 - When ARS refuses the registration because its index already holds the same `artifact_digest` with a different discovery or descriptor record (`409` with `error` `artifact already registered with different digests` and that `artifact_digest`; the one definition is `ars/contract.ArtifactAlreadyRegisteredError`), AGS answers `409` with code `artifact_fact_conflict` and a message naming the artifact digest. Because the digest names the publisher, only the same publisher's earlier publication of the same payload, artifact type and intent can conflict; a variant needs its own intent digest. ARS's other `409` answers to the registration (a referenced blob missing, not matching its digest, or not JSON) are storage failures, and they and every other registration or upload failure answer `503` with code `artifact_registry_unavailable`. AGS uploads the five blobs before it registers, so after a refused registration the blobs it uploaded stay in ARS unregistered: ARS serves no artifact route for them, and blob routes serve them by digest as for any blob.
+- The `503` `artifact_registry_unavailable` message names the step that failed (the upload of blob `<digest>`, or the registration of discovery record `<digest>`) and either ARS's HTTP status or that ARS did not answer, and tells the caller to publish again once ARS is healthy or reachable. It never carries ARS's answer body or the transport error, which can name ARS's address and its internals. For the operator, AGS logs one JSON event `artifact_registry_failure` with the inbound request's `trace_id` and `request_id` and the step, and either ARS's status, the `error` and `digest` fields of ARS's JSON answer and the answer's size, or the transport error (`.docs/system_overview/observability.md`, section 3). It never logs the answer itself.
+- AGS reads at most 64 KiB of any ARS answer body, and one byte more to tell whether the answer is longer. It does not read the fields of a refusal that is longer, so it neither answers `409` for one nor logs its `error` and `digest`, and ARS's health answer counts as healthy only when it is no longer and holds one JSON document with nothing after it but white space.
+- AGS accepts a publish request of at most 45,005,484 bytes (`ags/publish.MaxRequestBytes`): room for a payload of 32 MiB in base64, 256 KiB for its `artifact`, `publication` and `admission`, and 4 KiB for their keys and the white space around them. It refuses a longer request with `413` and code `request_too_large` before it decodes it, having read none of the body when the request declares a longer `Content-Length`, and otherwise at most one byte past the limit. Of a refused body that declares no length, Go's HTTP server may then read and discard up to 524,289 more bytes (2 × 256 KiB + 1); it reads no more than that, and closes the connection if the body is longer.
+- AGS refuses a publish request whose `artifact`, `publication` and `admission` are together longer than 262,144 bytes (256 KiB, `ags/publish.MaxMetadataBytes`) as sent, white space inside them included, with `413 request_too_large`, before it decodes any of them, so it builds no list in them (policy decisions, environment variables, capabilities, mount targets) from more than 256 KiB. It decodes the three parts as strictly as the request: it refuses an unknown field, anything after the request's one JSON document, and a request that names one of its four parts twice. What one request makes AGS allocate is then a small multiple of the request limit, whatever the request holds; a test holds it to six times the limit for the largest payload and for a request filled with empty policy decisions or empty environment variable names. AGS does not bound how many requests it serves at once, and their costs add up.
+- AGS uploads no payload longer than 33,554,432 bytes (32 MiB, `ars/contract.MaxBlobBytes`), the most ARS stores as one blob (section 6), and no JSON blob it builds from the request's metadata (evidence, manifest, discovery record, descriptor) longer than 262,144 bytes (256 KiB, `ars/contract.MaxJSONBlobBytes`), the most ES reads of an artifact's evidence and discovery record, so it publishes no artifact whose records ES cannot read. A publish with a longer one is refused with `413 request_too_large` before AGS uploads any of its blobs, so it leaves nothing in ARS. A policy decision takes more room in the evidence than in the request: an empty one, `{}`, becomes 24 bytes.
 
 ### Ownership boundary
 
@@ -616,11 +628,13 @@ Current registration record is discovery-centered:
 - ARS authenticates every read and write caller under the caller authentication contract in section 3A, including the bootstrap-issuer refusal on both paths.
 - Write access is limited to SPIFFE caller path `service/artifact-governance`.
 - `PUT /v1/blobs/{digest}` recomputes the digest from received bytes.
+- ARS accepts a request body of at most 33,554,432 bytes (32 MiB, `ars/contract.MaxBlobBytes`), a blob upload or a registration request, and refuses a longer one with `413` before it stores or registers anything (`error` `blob too large` for an upload, `registration request too large` for a registration), having read none of the body when the request declares a longer `Content-Length`, and otherwise at most one byte past the limit. Go's HTTP server may then read and discard more of a refused body that declares no length, up to the bound section 5 gives for AGS. 32 MiB is the largest primary payload ES runs (`.docs/execution_lifecycle/contracts.md`, "Tranche A resource and filesystem custody contract"), so ARS stores no blob that ES could not run as a payload. AGS, ARS and ES each hold a whole blob in memory, so a larger limit needs them to stream blobs first. ARS serves a blob it stored before this limit whatever its size.
 - Upload is idempotent for identical content.
+- ARS answers an upload with success (`201` or `200`) only once the blob's bytes, and every directory entry from its shard directory up to `storage.root_dir`, are synced to stable storage (`fsync`, which Go runs as `F_FULLFSYNC` on macOS), whether this upload or an earlier one stored the blob. When the blob is already stored, ARS writes it again from the uploaded bytes as a new file renamed into place, rather than syncing the stored file: after a failed sync Linux may drop what it could not write and report the error only once, so a later sync of the same file can succeed although its bytes never reached the disk. It answers a registration with success only once the new index is synced, renamed over the old one, and the index directory is synced, and at startup it writes the index it read again the same way before it serves. A crash or power loss after a success answer therefore takes away neither the blob nor the registration. A failed sync is a `500`. After it ARS answers every upload and registration with `500`, even one it already holds, and its health reports storage and index unhealthy (readiness `stopped`), until it is started again after a reboot of the host: a restart alone leaves the kernel's copy of what the failed sync did not write in place, and a sync of a directory that no later write renames into, such as one above a blob's shard directory, could then succeed without writing it. ARS logs `ARS stopped writing after a sync of its storage failed (<error>); reboot the host, then restart ARS` once, and records the failure with the host's boot ID (`/proc/sys/kernel/random/boot_id`) first in its runtime record, the file `ars-sync-state` in `storage.runtime_dir`, and then in a file `.ars-sync-failed` in `storage.root_dir` and in the index directory. `storage.runtime_dir` is a directory for this ARS alone, meant to be on a file system that only a reboot clears, such as one under `/run` on Linux, so that the record does not depend on the storage whose sync failed. ARS fills the runtime record with 4096 spaces when it starts and keeps it open, and after a failed sync overwrites it in place with the failure, so that recording it needs no new directory entry and no permission on the directory, and on a memory file system such as tmpfs no new block; ARS does not start when it cannot open, read or write that record. The runtime record must be a regular file, and ARS opens it without following a symbolic link: ARS does not start when it is a link, wherever it points, or anything but a regular file, because a record written through a link to `/dev/null`, or into a device, would hold nothing for a later start while ARS took the failure as recorded. Only ARS's identity may be able to write the runtime directory and the runtime record: ARS does not start when group or others can write either of them, because another account could then clear a failure ARS recorded there, and an ARS restarted in the same boot would write again. ARS checks only their mode bits. On Linux an access ACL that grants write shows in them, through the ACL's mask; whether a macOS ACL on a directory that Docker Desktop shares does is not tested. ARS checks neither who owns the directory or the record nor the directories above the runtime directory, although an account that owns either could change its mode while ARS starts. The bring-up storage check, which runs on the host and sees the real owner, refuses a runtime directory that is a symbolic link or that an account other than ARS's identity or root owns, and a runtime record that an account other than ARS's identity owns. ARS's own owner check waits for a run on Docker Desktop that shows which owner ARS sees for these files in its container. An ARS started while any of these records names the current boot keeps its writes stopped and serves reads, except a registration it answered with `500`; one started after a reboot finds an earlier boot's ID in them, or a runtime record the reboot cleared, removes the marker files, empties the runtime record and writes again, with no step from the operator. A failed sync can leave on the disk a registration ARS answered with `500`: once ARS renamed a new index into place, the sync of the index directory, or another write's sync before that one succeeded, can still fail. Each record therefore also names the artifact digest of a registration whose index write was under way when the sync failed (`failed_registration`), and an ARS started with its writes stopped serves the index without that registration and logs `ARS does not serve the registration of <digest>, which it answered with a failure when a sync failed; publish it again once the host rebooted`. After a reboot ARS serves what the disk holds, that registration included when its index reached the disk: what a failed sync did not write is unknown. The publisher, whom AGS answered `503`, publishes again; ARS answers that as registered when the registration that reached the disk has the same digests, and as a conflict (`409`) when it has others. Where ARS cannot read a boot ID in the kernel's form (a host without that file, such as macOS for an ARS that runs there directly), or a record names none, ARS cannot see a reboot: its log line then ends `reboot the host, then remove <files> and restart ARS`, and its writes stay stopped until the operator has removed the files it names. For each record ARS could not write, it logs `ARS could not record its stopped writes in <file> (<error>); reboot the host before ARS restarts`, and it keeps its writes stopped while it runs. When it could write none of them, nothing carries the stop over a restart: an ARS restarted in the same boot then writes again, and serves the index it finds, and only a reboot before that restart prevents it. That takes the runtime record being lost, its directory removed while ARS runs, at the same time as both storage directories refusing their marker. ARS opens a directory for reading to sync it, so it needs read permission on the index directory and on every directory under `storage.root_dir`; the bring-up storage check lists both. A directory ARS cannot open to sync it after a write, for example because it lost that permission or ARS ran out of file descriptors, counts as a failed sync, since what the write renamed into place may then not survive a crash.
 - `HEAD /v1/blobs/{digest}` is an integrity check, not a mere presence check.
 - `GET /v1/blobs/{digest}:bytes` and `GET /v1/blobs/{digest}:json` both re-read and re-verify blob integrity on the read path.
 - `GET /v1/blobs/{digest}:json` additionally requires the blob bytes to be valid JSON.
-- Artifact reads become visible only after successful registration.
+- Artifact reads become visible only after successful registration, or, for a registration ARS answered with `500` after a failed sync, after a reboot of the host when its index reached the disk (the sync rule above).
 - ARS serves the registered discovery record as the first-class artifact discoverability surface at `/v1/artifacts/{artifact_digest}/discovery`.
 - ARS requires `discovery_digest` for artifact registration.
 - `descriptor_digest` is optional secondary support data for descriptor and manifest reads.
@@ -1066,11 +1080,13 @@ Current successful response shapes:
   provider fields remain accepted. Known oversized bodies are refused before
   reading, unknown/chunked bodies use a limit-plus-one read, exact equality is
   accepted, and non-success bodies are not consumed as diagnostics.
-- Nomad job lookup remains explicitly unbounded but one-document because
-  admitted caller-environment aggregates are currently unbounded and the job
-  summary echoes `Task.Env`. Successful authenticated public Logs likewise
-  remain unbounded byte-identical opaque workload output. B2 does not select a
-  universal control-response or workload-output size policy.
+- Nomad job lookup remains explicitly unbounded but one-document because the
+  job summary echoes `Task.Env` and the rest of the job, and no rule bounds
+  that echo: caller-environment aggregates are bounded by the 256 KiB
+  `:prepare` and `:submit` request body, but the echo also carries ES's own
+  job fields and environment entries. Successful authenticated public Logs
+  likewise remain unbounded byte-identical opaque workload output. B2 does not
+  select a universal control-response or workload-output size policy.
 - `preparedAdmission` is a private fixed-redacted aggregate under ordinary
   formatting and formatted standard-library logging and remains `{}` under
   ordinary JSON. This bounded structural defense does not cover reflection,
@@ -1122,6 +1138,7 @@ Current successful response shapes:
 - Lifecycle is Nomad-backed only:
   - ES does not persist run state
   - ES resolves status, logs, result readiness when no retained bundle exists, and cancel through Nomad
+  - ES answers status, logs, result and cancel only for the run's submitter, the caller that submitted it; any other caller gets the `execution_not_found` answer of a run that does not exist. The submitter is recorded in the Nomad job's meta and in the retained-result record, not in an ES run store (`.docs/execution_lifecycle/contracts.md` section 4, run submitter)
   - ES derives the minimal public lifecycle `status` value from Nomad-backed state as `submitted`, `running`, or `terminal`
   - ES includes `lifecycle_projection.source = "nomad"` and an opaque `lifecycle_projection.revision` in status responses so consumers can compare status observations without inferring Nomad IDs or ES-owned run persistence
   - ES includes additive `outcome_evidence` on status and cancel JSON responses and successful logs/result headers to label the bounded observation or retained output source without exposing scheduler IDs, staging paths, or payload contents
@@ -1205,6 +1222,111 @@ Current `publication` metadata shape:
 - `version`
 - `update_revision`
 
+`Bounded slice rule`
+
+- `GET /v2/trust-model?nonce=<nonce>`
+
+The v2 trust model route is a separately versioned surface beside the
+unchanged v1 route. Its `v2` is the version of the trust-model resource. It
+is not the EGS v2 of the Workstream D governance design, and it leaves with
+the v1 route (below). Its response shape:
+
+- `trust_model`
+- `algorithm`
+- `key_id`
+- `signature`
+
+Its signed `trust_model` shape:
+
+- `format`: exactly `execution-substrate.egs-trust-model/v2`
+- `nonce`: the nonce of the request, echoed
+- `runtime_trust`: the same signer and artifact lists as the v1 payload
+- `sequence`: EGS's `publication.update_revision`, from 1 to 2^53-1
+
+### v2 trust model rules
+
+`Bounded slice rule`
+
+- The nonce is 32 random bytes in unpadded base64url, 43 characters, in its
+  one canonical spelling. ES draws a new one for each request. EGS answers 400
+  unless the raw query is exactly `nonce=` and the nonce, compared before
+  anything decodes it: an escaped character, an empty or second parameter
+  and a repeated nonce are refused.
+- EGS authorizes the v2 route exactly as it authorizes
+  `GET /v1/trust-model`, signs with the same key, and builds the answer
+  from the same configuration at each request.
+- The signed bytes are compact JSON with the keys `format`, `nonce`,
+  `runtime_trust` and `sequence` in that order, where `runtime_trust` is
+  byte for byte the v1 payload's canonical bytes. The signature is Ed25519
+  over those bytes, in standard base64.
+- The sequenced trust bytes of a v2 trust model are its signed bytes without
+  the `nonce` key. Two answers of the same lists at the same sequence have
+  equal sequenced trust bytes, whatever nonce they answer.
+- ES refuses a v2 trust model whose format differs, whose nonce is not the
+  one it sent, whose sequence is out of range, whose lists the v1 payload
+  rules refuse, or whose signature does not verify under
+  `verification.trust_model`.
+  Decoding is strict: an unknown field is refused.
+- ES reads the trust model on the v2 route only, never on the v1 route. It
+  asks when it starts, and does not start without a trust model it verifies.
+  It asks again for each admission: each Prepare, each Submit and the
+  resolution of each keyed handoff delivery decide under the answer to their
+  own request, so a change of the lists reaches the next admission without an
+  ES restart. Each Submit asks a second time after it has staged the run and
+  immediately before it sends the job to Nomad, and judges the artifact and
+  every mount again under that answer: a revocation that EGS serves while a
+  Submit is under way refuses it with the code the first read would have
+  given, and an answer ES refuses there refuses it with 503
+  `trust_model_unavailable`; either way ES registers no job with Nomad.
+  `GET /health` asks the same way and reports the trust model loaded only
+  when an admission would have accepted the answer.
+- ES keeps in memory the sequence and the lists of the newest trust model it
+  has accepted. An answer under a higher sequence becomes the newest. An
+  answer under that sequence must carry the same lists. An answer under a
+  lower sequence is refused: a running ES does not go back to older trust.
+  When EGS does not answer, or its answer breaks a rule of this section, the
+  admission is refused with 503 `trust_model_unavailable` and ES logs the
+  reason on one line. ES has no fallback, neither the v1 route nor lists it
+  accepted earlier. ES waits for the trust model of each Prepare, each Submit
+  and each `GET /health` at most
+  `dependencies.execution_governance.timeout_seconds` or four fifths of
+  `http.write_timeout_seconds`, whichever is shorter, at each of a Submit's
+  two reads. A hung EGS therefore holds each Prepare and Submit for that wait
+  (4 s with 5 s for both) before it is refused, and a slow EGS adds its delay
+  to each Prepare and twice to each Submit. The write timeout runs from the
+  moment ES has read the request headers, so a caller that sends its whole
+  request at once receives the 503 of a hung first read, or `GET /health` its
+  answer, before the write timeout closes the connection. A caller whose
+  request body arrives later than the write timeout minus that wait after its
+  headers (1 s with 5 s for both), and within the read timeout, gets no answer
+  while EGS hangs. A Submit's second read comes after its calls to ARS and
+  Nomad and its staging, so when those and the wait together pass the write
+  timeout, the caller gets no answer while EGS hangs; ES has then sent Nomad
+  no job. The keyed handoff's own trust reads, the confirmation of a
+  delivery and the read that creates its admission view, wait for the EGS
+  timeout only; that path has no caller yet.
+- Limits of this rule: the newest sequence lives only in memory, so a
+  restarted ES accepts whatever sequence EGS signs; and a revocation stops no
+  run that ES admitted before it. A Submit whose second read the old EGS
+  answered before its restart can still send its job to Nomad until the EGS
+  timeout plus `nomad.timeout_seconds` (together at most 60 s) after that
+  restart, and Nomad can record the job after ES has stopped waiting, for as
+  long as Nomad was slow or did not answer, with no limit of its own. So the
+  revocation runbook waits two minutes after EGS's restart before it lists
+  the runs to cancel, and lists them again after Nomad was slow, restarted or
+  did not answer. ES's private reliable-submit path
+  (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`,
+  "Admission content, digest, token and view" and "Freshness") also reads the
+  v2 route, and keeps the sequence of the trust it admits under as a durable
+  floor.
+- The sequence orders publications; it is not trust-contract, schema or API
+  versioning. The operator raises `publication.update_revision` by one with
+  every change of `runtime_trust` (`.docs/system_overview/configuration.md`).
+- Removal condition: the v2 route is part of EGS's current trust
+  publication, signed with the key ES verifies under
+  `verification.trust_model`. It leaves with the v1 route when a versioned
+  Workstream D contract replaces that publication.
+
 ### Current invariants
 
 `Current invariant`
@@ -1229,7 +1351,9 @@ Current `publication` metadata shape:
 - `payload_digest` and `signature` are the authoritative trust signals in the current contract.
 - EGS publication metadata remains outside the signed `runtime_trust` payload.
   `publication.version` and `publication.update_revision` are EGS-owned
-  metadata, not signed runtime-trust facts.
+  metadata, not signed runtime-trust facts. The v2 trust model signs
+  `publication.update_revision` as its `sequence`, beside the lists and
+  outside them; the v1 response keeps it unsigned.
 - `publication.version` and `publication.update_revision` are EGS-owned
   publication metadata. They are not trust-contract, schema, or API
   versioning for the current EGS surface.

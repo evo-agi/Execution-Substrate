@@ -483,9 +483,11 @@ validated public run ID.
 The B2 control-response policy is deliberately non-universal. Submit
 registration, projected-allocation list, and allocation detail use the existing
 256 KiB acquisition boundary and exactly one unknown-field-compatible JSON
-document. Job lookup remains unbounded but one-document because admitted caller
-environment aggregates are unbounded and are echoed by Nomad. Successful
-authenticated public Logs remain unbounded opaque workload bytes. The private
+document. Job lookup remains unbounded but one-document because no rule bounds
+Nomad's echo of the job: caller-environment aggregates are bounded by the
+256 KiB `:prepare` and `:submit` request body, but the echo also carries ES's
+own job fields and environment entries. Successful authenticated public Logs
+remain unbounded opaque workload bytes. The private
 `preparedAdmission` aggregate gains fixed ordinary-formatting redaction and
 ordinary `{}` JSON, and a second complete source-distinct direct literal golden
 covers the `control-plane-normal-shell/v1` provider job and handoff as ES

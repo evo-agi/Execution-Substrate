@@ -3,7 +3,6 @@ package api
 import (
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -34,6 +33,7 @@ type Server struct {
 	allowedPathPrefixes []string
 	callers             callerauth.Authenticator
 	isStarted           func() bool
+	syncFailure         func() error
 }
 
 func NewServer(blobStore store.BlobStore, artifactIndex index.Lookup, allowedPathPrefixes []string, bootstrapIssuerCN string, isStarted func() bool) *Server {
@@ -43,6 +43,7 @@ func NewServer(blobStore store.BlobStore, artifactIndex index.Lookup, allowedPat
 		allowedPathPrefixes: append([]string(nil), allowedPathPrefixes...),
 		callers:             callerauth.NewAuthenticator(bootstrapIssuerCN),
 		isStarted:           isStarted,
+		syncFailure:         store.SyncFailure,
 	}
 }
 
@@ -95,6 +96,23 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		indexHealthy = true
 	}
 
+	// After a failed sync ARS refuses every upload and registration until the
+	// host has rebooted and ARS started again (ars/store/durable.go), so
+	// neither its storage nor its index is ready. Their readiness says
+	// stopped rather than missing while they are still there to read.
+	storageReadiness := readyLabel(storageHealthy)
+	indexReadiness := readyLabel(indexHealthy)
+	if s.syncFailure() != nil {
+		if storageHealthy {
+			storageReadiness = writesStoppedLabel
+		}
+		if indexHealthy {
+			indexReadiness = writesStoppedLabel
+		}
+		storageHealthy = false
+		indexHealthy = false
+	}
+
 	started := false
 	if s.isStarted != nil {
 		started = s.isStarted()
@@ -116,8 +134,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 				Index:   healthLabel(indexHealthy),
 			},
 			Readiness: contract.HealthReadiness{
-				Storage:       readyLabel(storageHealthy),
-				Index:         readyLabel(indexHealthy),
+				Storage:       storageReadiness,
+				Index:         indexReadiness,
 				ServerStarted: readyLabel(started),
 			},
 		},
@@ -235,8 +253,15 @@ func (s *Server) handleBlobUpload(w http.ResponseWriter, r *http.Request, rawDig
 		return
 	}
 
-	data, err := io.ReadAll(r.Body)
+	data, err := httpx.ReadBody(w, r, contract.MaxBlobBytes)
 	if err != nil {
+		if httpx.BodyTooLarge(err) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, contract.BlobErrorResponse{
+				Error:  "blob too large",
+				Digest: digest,
+			})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, contract.BlobErrorResponse{
 			Error:  "internal server error",
 			Digest: digest,
@@ -436,7 +461,13 @@ func (s *Server) handleArtifactRead(w http.ResponseWriter, rawArtifactDigest str
 
 func (s *Server) handleArtifactRegister(w http.ResponseWriter, r *http.Request) {
 	var request contract.RegisterArtifactRequest
-	if err := decodeStrictJSONBody(r.Body, &request); err != nil {
+	if err := httpx.DecodeStrictJSONBody(w, r, contract.MaxBlobBytes, &request); err != nil {
+		if httpx.BodyTooLarge(err) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, contract.ArtifactErrorResponse{
+				Error: "registration request too large",
+			})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, contract.ArtifactErrorResponse{
 			Error: "invalid registration request",
 		})
@@ -592,6 +623,10 @@ func healthLabel(healthy bool) string {
 	return "unhealthy"
 }
 
+// writesStoppedLabel is the readiness of storage and index that are in
+// place while ARS's writes are stopped after a failed sync.
+const writesStoppedLabel = "stopped"
+
 func readyLabel(ready bool) string {
 	if ready {
 		return "ready"
@@ -613,10 +648,6 @@ func writeText(w http.ResponseWriter, status int, value string) {
 
 func writeMethodNotAllowed(w http.ResponseWriter, methods ...string) {
 	httpx.WriteMethodNotAllowed(w, methods...)
-}
-
-func decodeStrictJSONBody(body io.Reader, target any) error {
-	return httpx.DecodeStrictJSON(body, target)
 }
 
 func (s *Server) loadDiscoveryForRegistration(discoveryDigest string) (contract.ArtifactDiscovery, []byte, contract.ArtifactErrorResponse, int, bool) {

@@ -53,36 +53,42 @@ type runningEGS interface {
 }
 
 // pki is the fixture's TLS material: a CA, EGS's server certificate, ES's
-// client certificate and the client certificate of a caller EGS refuses.
+// client certificate, the client certificate of a caller EGS refuses, and a
+// second CA, which issued none of them.
 type pki struct {
-	caPath, egsCertPath, egsKeyPath, esCertPath, esKeyPath, otherCertPath, otherKeyPath string
+	caPath, egsCertPath, egsKeyPath, esCertPath, esKeyPath, otherCertPath, otherKeyPath, otherCAPath string
 }
 
 func writePKI(t *testing.T, dir string) pki {
 	t.Helper()
-	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
+	newCA := func(name string, path string) (*x509.Certificate, *ecdsa.PrivateKey) {
+		caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		caTemplate := &x509.Certificate{
+			SerialNumber:          big.NewInt(1),
+			Subject:               pkix.Name{CommonName: name},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              time.Now().Add(24 * time.Hour),
+			KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+		}
+		caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ca, err := x509.ParseCertificate(caDER)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}))
+		return ca, caKey
 	}
-	caTemplate := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: runtimeCAName},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(24 * time.Hour),
-		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-	}
-	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ca, err := x509.ParseCertificate(caDER)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := pki{caPath: filepath.Join(dir, "ca.pem")}
-	writeFile(t, p.caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}))
+	p := pki{caPath: filepath.Join(dir, "ca.pem"), otherCAPath: filepath.Join(dir, "other-ca.pem")}
+	ca, caKey := newCA(runtimeCAName, p.caPath)
+	newCA(runtimeCAName, p.otherCAPath)
 	leaf := func(name string, serial int64, template *x509.Certificate) (string, string) {
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
@@ -123,22 +129,27 @@ func writePKI(t *testing.T, dir string) pki {
 // restartEGS.
 func (f *fixture) writeRevoked(digests ...string) {
 	f.t.Helper()
-	seed, err := hex.DecodeString(egsPrivateKeyMarker)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	public := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
 	writeJSON(f.t, f.egsPath, map[string]any{
 		"http":     map[string]any{"bind_address": "127.0.0.1", "port": 0, "read_timeout_seconds": 5, "write_timeout_seconds": 5, "shutdown_timeout_seconds": 5},
 		"tls":      map[string]any{"cert_file": f.pki.egsCertPath, "key_file": f.pki.egsKeyPath, "client_ca_file": f.pki.caPath},
 		"security": map[string]any{"bootstrap_issuer_common_name": bootstrapIssuerCN},
-		"signer":   map[string]any{"algorithm": "ed25519", "key_id": egsSignerKeyID, "private_key_hex": egsPrivateKeyMarker, "public_key_hex": hex.EncodeToString(public)},
+		"signer":   map[string]any{"algorithm": "ed25519", "key_id": egsSignerKeyID, "private_key_hex": egsPrivateKeyMarker, "public_key_hex": egsPublicKeyHex(f.t)},
 		"runtime_trust": map[string]any{
 			"signer_policy":   map[string]any{"allowed_signers": []string{f.keyID}, "revoked_signers": []string{}},
 			"artifact_policy": map[string]any{"revoked_artifacts": append([]string{}, digests...)},
 		},
 		"publication": map[string]any{"version": "1.0.0", "update_revision": egsPublicationRevs},
 	})
+}
+
+// egsPublicKeyHex is the public key of EGS's signing key in egs.json.
+func egsPublicKeyHex(t *testing.T) string {
+	t.Helper()
+	seed, err := hex.DecodeString(egsPrivateKeyMarker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey))
 }
 
 // revoke is steps 2 and 3 of the Revoke runbook: it writes the revoked

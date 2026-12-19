@@ -1750,8 +1750,9 @@ func startSubmitStackWithOptions(t *testing.T, opts submitStackOptions) *submitS
 			AllowedSPIFFEPathPrefixes: []string{"service/execution"},
 		},
 		Storage: arsconfig.StorageConfig{
-			RootDir:   arsRootDir,
-			IndexFile: indexPath,
+			RootDir:    arsRootDir,
+			IndexFile:  indexPath,
+			RuntimeDir: t.TempDir(),
 		},
 	}
 	arsService, err := arsapp.New(arsCfg)

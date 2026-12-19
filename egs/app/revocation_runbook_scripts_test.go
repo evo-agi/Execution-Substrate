@@ -9,12 +9,14 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 
 	"execution-substrate/egs/app"
 	"execution-substrate/egs/config"
+	"execution-substrate/egs/contract"
 )
 
 // The revocation runbook (.runbooks/system/Governed Execution ES Revoke An
@@ -271,6 +273,22 @@ func revokedListsOf(t *testing.T, path string) [2]any {
 	return [2]any{field("signer_policy", "revoked_signers"), field("artifact_policy", "revoked_artifacts")}
 }
 
+// updateRevisionOf is publication.update_revision in the file as JSON decodes
+// it, or nil when the file, its publication or the field cannot be read.
+func updateRevisionOf(path string) any {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var doc struct {
+		Publication map[string]any `json:"publication"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil
+	}
+	return doc.Publication["update_revision"]
+}
+
 func allowedSignersOf(t *testing.T, path string) any {
 	t.Helper()
 	raw, err := os.ReadFile(path)
@@ -299,6 +317,21 @@ type (
 	noRuntimeTrust struct{}
 	// rawFile is the whole file.
 	rawFile string
+	// topLevel adds one field at the top of the file, beside a runtime_trust
+	// with empty revoked lists.
+	topLevel struct {
+		name  string
+		value any
+	}
+	// publicationField adds one field under publication, beside a
+	// runtime_trust with empty revoked lists.
+	publicationField struct {
+		name  string
+		value any
+	}
+	// edited changes a file with empty revoked lists: it gets the whole
+	// document and its own copy of publication, already in the document.
+	edited func(doc, publication map[string]any)
 )
 
 func (r *revocationRunbookRig) file(t *testing.T, file any) string {
@@ -314,6 +347,28 @@ func (r *revocationRunbookRig) file(t *testing.T, file any) string {
 		return r.write(t, r.doc(nil))
 	case rawFile:
 		return r.writeRaw(t, string(file))
+	case topLevel:
+		doc := r.doc(runbookLists([]any{}, []any{}))
+		doc[file.name] = file.value
+		return r.write(t, doc)
+	case edited:
+		doc := r.doc(runbookLists([]any{}, []any{}))
+		publication := map[string]any{}
+		for key, value := range doc["publication"].(map[string]any) {
+			publication[key] = value
+		}
+		doc["publication"] = publication
+		file(doc, publication)
+		return r.write(t, doc)
+	case publicationField:
+		doc := r.doc(runbookLists([]any{}, []any{}))
+		publication := map[string]any{}
+		for key, value := range doc["publication"].(map[string]any) {
+			publication[key] = value
+		}
+		publication[file.name] = file.value
+		doc["publication"] = publication
+		return r.write(t, doc)
 	default:
 		t.Fatalf("a case's file has type %T", file)
 		return ""
@@ -340,6 +395,7 @@ func runbookRevoked(signers, artifacts any) *[2]any { return &[2]any{signers, ar
 func (r *revocationRunbookRig) step2(t *testing.T, path string, run step2Run) string {
 	t.Helper()
 	before := stateOf(t, path)
+	revisionBefore := updateRevisionOf(path)
 	output, code := r.run(t, r.programs.step2, path, run.action, run.kind, run.value)
 	if code != run.wantExit || !strings.Contains(output, run.wantOutput) {
 		t.Fatalf("step 2 %s %s %q: exit %d, output\n%s\nwant exit %d and output containing %q", run.action, run.kind, run.value, code, output, run.wantExit, run.wantOutput)
@@ -372,6 +428,17 @@ func (r *revocationRunbookRig) step2(t *testing.T, path string, run step2Run) st
 	}
 	if run.unchanged && string(after.content) != string(before.content) {
 		t.Fatalf("step 2 changed the file; want it unchanged")
+	}
+	// "Step 2 also raises publication.update_revision by one": every run that
+	// changes the file raises it by one and says so; a run that leaves the
+	// file unchanged leaves it as it is.
+	if string(after.content) != string(before.content) {
+		was, ok := revisionBefore.(float64)
+		raised := fmt.Sprintf("publication.update_revision raised from %d to %d", int64(was), int64(was)+1)
+		if got := updateRevisionOf(path); !ok || got != was+1 || !strings.Contains(output, raised+"\n") {
+			t.Fatalf("step 2 %s %s %q changed the file with publication.update_revision %v -> %v, want it raised by one and %q in the output:\n%s",
+				run.action, run.kind, run.value, revisionBefore, got, raised, output)
+		}
 	}
 	if run.wantLists != nil {
 		if got := revokedListsOf(t, path); !reflect.DeepEqual(got, *run.wantLists) {
@@ -658,10 +725,51 @@ func TestRevocationRunbookStep2KeepsItsPromises(t *testing.T) {
 			t.Fatalf("decode config: %v", err)
 		}
 		docAfter["runtime_trust"].(map[string]any)["artifact_policy"].(map[string]any)["revoked_artifacts"] = []any{runbookDigestB}
+		// step2 checks that the run raised publication.update_revision by one.
+		docAfter["publication"].(map[string]any)["update_revision"] = docBefore["publication"].(map[string]any)["update_revision"]
 		if !reflect.DeepEqual(docBefore, docAfter) {
 			t.Fatalf("step 2 changed a field other than the list:\nbefore %v\nafter  %v", docBefore, docAfter)
 		}
 		rig.step2(t, path, step2Run{action: "add", kind: "signer", value: "k1", wantOutput: "added", wantLists: runbookRevoked([]any{"k2", "k1"}, []any{runbookDigestB, runbookDigestA})})
+	})
+
+	t.Run("a publication.update_revision that cannot be raised refuses before anything changes", func(t *testing.T) {
+		t.Parallel()
+		for name, revision := range map[string]any{
+			"missing": nil, "zero": 0, "negative": -1, "a string": "7", "a fraction": 1.5, "true": true,
+			"EGS's largest value": int64(1)<<53 - 1,
+		} {
+			doc := rig.doc(runbookLists([]any{}, []any{}))
+			publication := map[string]any{}
+			for key, value := range doc["publication"].(map[string]any) {
+				publication[key] = value
+			}
+			if revision == nil {
+				delete(publication, "update_revision")
+			} else {
+				publication["update_revision"] = revision
+			}
+			doc["publication"] = publication
+			path := rig.write(t, doc)
+			before := stateOf(t, path)
+			output, code := rig.run(t, rig.programs.step2, path, "add", "artifact", runbookDigestA)
+			if code != 1 || !strings.Contains(output, "publication.update_revision is not a whole number from 1 to 9007199254740990, so it cannot be raised; repair the file with the tool that wrote it; nothing changed") {
+				t.Fatalf("%s: step 2 exit %d, output\n%s", name, code, output)
+			}
+			if after := stateOf(t, path); string(after.content) != string(before.content) {
+				t.Fatalf("%s: step 2 changed the file", name)
+			}
+		}
+		// Control: the largest value it can raise.
+		doc := rig.doc(runbookLists([]any{}, []any{}))
+		publication := map[string]any{}
+		for key, value := range doc["publication"].(map[string]any) {
+			publication[key] = value
+		}
+		publication["update_revision"] = int64(1)<<53 - 2
+		doc["publication"] = publication
+		rig.step2(t, rig.write(t, doc), step2Run{action: "add", kind: "artifact", value: runbookDigestA, wantOutput: "added; the file keeps its owner and mode",
+			wantLists: runbookRevoked([]any{}, []any{runbookDigestA})})
 	})
 
 	t.Run("a symbolic link is refused", func(t *testing.T) {
@@ -856,6 +964,40 @@ func TestRevocationRunbookCheckReportsTheListProblems(t *testing.T) {
 		{"unknown field", map[string]any{"signer_policy": map[string]any{"allowed_signers": []any{runbookAGSKeyID}, "revoked_signers": []any{}}, "artifact_policy": map[string]any{"revoked_artifacts": []any{}}, "extra": 1}, []string{"unknown field in runtime_trust: extra", "check finished"}, 0, egsRefuses},
 		{"unknown field in signer_policy", map[string]any{"signer_policy": map[string]any{"allowed_signers": []any{runbookAGSKeyID}, "revoked_signers": []any{}, "extra": 1}, "artifact_policy": map[string]any{"revoked_artifacts": []any{}}}, []string{"unknown field in runtime_trust.signer_policy: extra", "check finished"}, 0, egsRefuses},
 		{"unknown field in artifact_policy", map[string]any{"signer_policy": map[string]any{"allowed_signers": []any{runbookAGSKeyID}, "revoked_signers": []any{}}, "artifact_policy": map[string]any{"revoked_artifacts": []any{}, "extra": 1}}, []string{"unknown field in runtime_trust.artifact_policy: extra", "check finished"}, 0, egsRefuses},
+		// Fields at the top of the file and under publication (red-team A of
+		// PR #127, RT127-3). A name that differs from a real one only in
+		// letter case is one EGS starts with: it reads it as that field.
+		{"unknown field at the top", topLevel{"extra", 1}, []string{"unknown field: extra", "check finished"}, 0, egsRefuses},
+		{"unknown field in publication", publicationField{"extra", 1}, []string{"unknown field in publication: extra", "check finished"}, 0, egsRefuses},
+		{"runtime_trust in another letter case", topLevel{"Runtime_Trust", runbookLists([]any{}, []any{})}, []string{"unknown field: Runtime_Trust", "check finished"}, 0, egsStarts},
+		{"publication in another letter case", topLevel{"Publication", rig.base["publication"]}, []string{"unknown field: Publication", "check finished"}, 0, egsStarts},
+		{"update_revision in another letter case", publicationField{"Update_Revision", 9}, []string{"unknown field in publication: Update_Revision", "check finished"}, 0, egsStarts},
+		{"a policy in another letter case", map[string]any{"signer_policy": map[string]any{"allowed_signers": []any{runbookAGSKeyID}, "revoked_signers": []any{}}, "artifact_policy": map[string]any{"revoked_artifacts": []any{}}, "Artifact_Policy": map[string]any{"revoked_artifacts": []any{}}}, []string{"unknown field in runtime_trust: Artifact_Policy", "check finished"}, 0, egsStarts},
+		// Check 01 of PR #146 (C01-F2): every unknown field at one level,
+		// a publication that is not an object, and an update_revision
+		// spelled only in another letter case, which EGS reads as the real
+		// one.
+		{"two unknown fields at the top", edited(func(doc, _ map[string]any) {
+			doc["Runtime_Trust"] = runbookLists([]any{}, []any{})
+			doc["Publication"] = rig.base["publication"]
+		}), []string{"unknown field: Publication", "unknown field: Runtime_Trust", "check finished"}, 0, egsStarts},
+		{"two unknown fields in publication", edited(func(_, publication map[string]any) {
+			publication["extra"] = 1
+			publication["Update_Revision"] = 9
+		}), []string{"unknown field in publication: Update_Revision", "unknown field in publication: extra", "check finished"}, 0, egsRefuses},
+		{"publication a number beside a list problem", edited(func(doc, _ map[string]any) {
+			doc["publication"] = 1
+			doc["runtime_trust"] = runbookLists([]any{}, []any{runbookDigestA, runbookDigestA})
+		}), []string{"revoked_artifacts: duplicate: '" + runbookDigestA + "'", "check finished"}, 0, egsRefuses},
+		{"publication a string beside a list problem", edited(func(doc, _ map[string]any) {
+			doc["publication"] = "x"
+			doc["runtime_trust"] = runbookLists([]any{}, []any{runbookDigestA, runbookDigestA})
+		}), []string{"revoked_artifacts: duplicate: '" + runbookDigestA + "'", "check finished"}, 0, egsRefuses},
+		{"update_revision only in another letter case", edited(func(_, publication map[string]any) {
+			publication["Update_Revision"] = publication["update_revision"]
+			delete(publication, "update_revision")
+		}), []string{"unknown field in publication: Update_Revision", "check finished"}, 0, egsStarts},
+		{"a list in another letter case", map[string]any{"signer_policy": map[string]any{"allowed_signers": []any{runbookAGSKeyID}, "revoked_signers": []any{}}, "artifact_policy": map[string]any{"revoked_artifacts": []any{}, "Revoked_Artifacts": []any{}}}, []string{"unknown field in runtime_trust.artifact_policy: Revoked_Artifacts", "check finished"}, 0, egsStarts},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -884,4 +1026,38 @@ func TestRevocationRunbookCheckReportsTheListProblems(t *testing.T) {
 			t.Fatalf("check on invalid JSON: exit %d, output %q", code, output)
 		}
 	})
+}
+
+// The check names as unknown every field at the top of egs.json and under
+// publication that EGS's config does not decode by its exact name, so its
+// two lists of names must be the ones EGS decodes. A field EGS gains, or
+// one the check misses, fails here (red-team A of PR #127, RT127-3).
+func TestRevocationRunbookCheckKnowsEGSsFieldNames(t *testing.T) {
+	t.Parallel()
+	check := loadRevocationRunbookPrograms(t).check
+	for _, tc := range []struct {
+		pattern string
+		decoded reflect.Type
+	}{
+		{`set\(doc\) - \{([^}]*)\}`, reflect.TypeOf(config.Config{})},
+		{`set\(publication\) - \{([^}]*)\}`, reflect.TypeOf(contract.PublicationMetadata{})},
+	} {
+		match := regexp.MustCompile(tc.pattern).FindAllStringSubmatch(check, -1)
+		if len(match) != 1 {
+			t.Fatalf("the check has %d sets matching %s, want 1", len(match), tc.pattern)
+		}
+		var named []string
+		for _, quoted := range strings.Split(match[0][1], ", ") {
+			named = append(named, strings.Trim(quoted, `"`))
+		}
+		var decoded []string
+		for i := 0; i < tc.decoded.NumField(); i++ {
+			decoded = append(decoded, strings.Split(tc.decoded.Field(i).Tag.Get("json"), ",")[0])
+		}
+		slices.Sort(named)
+		slices.Sort(decoded)
+		if !reflect.DeepEqual(named, decoded) {
+			t.Fatalf("the check knows %q for %s, EGS decodes %q", named, tc.decoded, decoded)
+		}
+	}
 }

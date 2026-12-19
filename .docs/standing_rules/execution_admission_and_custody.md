@@ -335,8 +335,9 @@ observation. Later source and native evidence has its own scope; neither proof
 inheritance nor a repeat follows automatically without a concrete unaccepted
 interaction for a selected operational claim.
 
-**Bounded material and custody rules:** dependency JSON and admission-policy
-payloads are each limited to 256 KiB; primary Submit payload to 32 MiB;
+**Bounded material and custody rules:** `:prepare` and `:submit` request
+bodies, dependency JSON and admission-policy payloads are each limited to
+256 KiB; primary Submit payload to 32 MiB, the most ARS stores as one blob;
 per-mount compressed transport and extracted regular-file bodies to 8 MiB,
 with 32 MiB aggregate limits for each; complete decompressed tar streams to
 16 MiB per mount and 64 MiB aggregate, including headers and trailing bytes;
@@ -526,8 +527,11 @@ result read must authenticate that record and the exact buffered response
 bytes before success. A pre-existing unmarked final, including a legacy or
 crash-interrupted final, remains unavailable and is never adopted by a later
 publisher. This is an explicit compatibility change, not a migration policy.
-The record is result-byte eligibility only; it has no lifecycle, Coordinator,
-caller-authorization or reliable-submit authority. The selected protocol and
+The record is result-byte eligibility plus the binding of the result to its
+run submitter, which a public result read checks against the caller
+(lifecycle contracts section 4, run submitter); it has no lifecycle,
+Coordinator or
+reliable-submit authority. The selected protocol and
 synthetic validation do not accept deployment key isolation, native Linux or
 mounted topology, power-loss durability, operational recovery, consumer
 acceptance, independent audit, commit, merge or rollout. R1 closure remains
@@ -761,8 +765,10 @@ run ID.
 Submit registration, projected-allocation list, and allocation-detail JSON use
 the existing 256 KiB transport boundary and one compatible JSON document;
 unknown provider fields remain accepted. `fetchJob` remains explicitly
-unbounded but one-document because current admitted caller-environment
-aggregates are unbounded and Nomad job summaries echo `Task.Env`. Successful
+unbounded but one-document because Nomad job summaries echo `Task.Env` and the
+rest of the job, and no rule bounds that echo: caller-environment aggregates
+are bounded by the 256 KiB `:prepare` and `:submit` request body, but the echo
+also carries ES's own job fields and environment entries. Successful
 authenticated public Logs remain unbounded opaque workload-output bytes and are
 not structured provider JSON. B2 therefore selects neither a universal
 provider-response limit nor a public Logs byte/oversize policy.
@@ -830,8 +836,10 @@ following bounded slice rules without beginning the later semantic-plan repair:
 
 - ES bounds discovery, evidence, workload-zone runtime-config, and trust-model
   dependency JSON bodies to 256 KiB each before strict decoding.
+- ES bounds each `:prepare` and `:submit` request body to the same 256 KiB
+  before strict decoding and refuses a longer one with `413 request_too_large`.
 - The Admission Policy Layer payload remains bounded to 256 KiB; the primary
-  Submit payload is bounded to 32 MiB.
+  Submit payload is bounded to 32 MiB, the most ARS stores as one blob.
 - Governed mount transport remains 8 MiB per mount and 32 MiB aggregate.
   Extracted regular-file bodies remain 8 MiB per mount and 32 MiB aggregate.
   The complete decompressed tar stream is additionally bounded to 16 MiB per

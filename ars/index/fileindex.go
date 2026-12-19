@@ -1,9 +1,11 @@
 package index
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +13,17 @@ import (
 	"time"
 
 	"execution-substrate/ars/store"
+)
+
+// writeIndexFile is how the index reaches the disk, through ars/store's
+// durable writes, syncFailure says whether those writes have stopped after a
+// failed sync, and withheldRegistrations names the registrations that the
+// ARS process whose sync failed answered with a failure. Tests replace them
+// to see that the index uses them.
+var (
+	writeIndexFile        = store.WriteIndexAtomically
+	syncFailure           = store.SyncFailure
+	withheldRegistrations = store.WithheldRegistrations
 )
 
 type FileIndex struct {
@@ -24,14 +37,13 @@ func Load(path string) (*FileIndex, error) {
 		return nil, fmt.Errorf("storage.index_file is required")
 	}
 
-	file, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("open artifact index: %w", err)
 	}
-	defer file.Close()
 
 	var entries map[string]Entry
-	decoder := json.NewDecoder(file)
+	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&entries); err != nil {
 		return nil, fmt.Errorf("decode artifact index: %w", err)
@@ -48,6 +60,32 @@ func Load(path string) (*FileIndex, error) {
 	for artifactDigest, entry := range entries {
 		if err := validateEntry(artifactDigest, entry); err != nil {
 			return nil, err
+		}
+	}
+
+	// An earlier ARS process may have renamed a new index into place and
+	// stopped before syncing it, or its sync may have failed. This process
+	// serves that index, and answers a registration it already holds as
+	// registered, so the index must be on stable storage first. Syncing the
+	// file found could succeed without writing it (see ars/store/durable.go),
+	// so ARS writes the same bytes again as a new index and renames it into
+	// place. That also proves at startup that ARS can write and open the index
+	// directory, which every registration does. When ARS starts with its
+	// writes stopped by an earlier failed sync, it writes nothing: it serves
+	// the index for reading and refuses every registration. It does not serve
+	// a registration that the process whose sync failed was writing: that
+	// process answered it with a failure, but its rename may have put it in
+	// the index found.
+	if syncFailure() == nil {
+		if err := writeIndexFile(path, data, ".artifact-index-", filepath.Dir(path), ""); err != nil {
+			return nil, fmt.Errorf("write artifact index again: %w", err)
+		}
+	} else {
+		for _, artifactDigest := range withheldRegistrations() {
+			if _, held := entries[artifactDigest]; held {
+				delete(entries, artifactDigest)
+				log.Printf("ARS does not serve the registration of %s, which it answered with a failure when a sync failed; publish it again once the host rebooted", artifactDigest)
+			}
 		}
 	}
 
@@ -86,6 +124,13 @@ func (f *FileIndex) Register(entry Entry) (bool, error) {
 		return false, err
 	}
 
+	// Once a sync has failed, ARS answers no registration with success, not
+	// even one it already holds: that entry may come from an index whose
+	// rename never reached the disk (see ars/store/durable.go).
+	if err := syncFailure(); err != nil {
+		return false, err
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -103,7 +148,7 @@ func (f *FileIndex) Register(entry Entry) (bool, error) {
 	}
 	next[entry.ArtifactDigest] = entry
 
-	if err := persistEntries(f.path, next); err != nil {
+	if err := persistEntries(f.path, next, entry.ArtifactDigest); err != nil {
 		return false, err
 	}
 
@@ -148,46 +193,17 @@ func sameDigestTuple(left Entry, right Entry) bool {
 		left.DescriptorDigest == right.DescriptorDigest
 }
 
-func persistEntries(path string, entries map[string]Entry) error {
+// persistEntries writes entries as the new index, which adds the registration
+// of artifactDigest.
+func persistEntries(path string, entries map[string]Entry, artifactDigest string) error {
 	payload, err := json.MarshalIndent(entries, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal artifact index: %w", err)
 	}
 	payload = append(payload, '\n')
 
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("create artifact index directory: %w", err)
-	}
-
-	tempFile, err := os.CreateTemp(filepath.Dir(path), ".artifact-index-*")
-	if err != nil {
-		return fmt.Errorf("create temp artifact index: %w", err)
-	}
-
-	tempPath := tempFile.Name()
-	cleanupTemp := true
-	defer func() {
-		if cleanupTemp {
-			_ = os.Remove(tempPath)
-		}
-	}()
-
-	if _, err := tempFile.Write(payload); err != nil {
-		tempFile.Close()
-		return fmt.Errorf("write temp artifact index: %w", err)
-	}
-	if err := tempFile.Chmod(0o600); err != nil {
-		tempFile.Close()
-		return fmt.Errorf("chmod temp artifact index: %w", err)
-	}
-	if err := tempFile.Close(); err != nil {
-		return fmt.Errorf("close temp artifact index: %w", err)
-	}
-
-	if err := os.Rename(tempPath, path); err != nil {
+	if err := writeIndexFile(path, payload, ".artifact-index-", filepath.Dir(path), artifactDigest); err != nil {
 		return fmt.Errorf("commit artifact index: %w", err)
 	}
-
-	cleanupTemp = false
 	return nil
 }
