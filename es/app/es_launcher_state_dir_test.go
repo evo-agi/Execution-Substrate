@@ -2,9 +2,11 @@ package app_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -65,6 +67,26 @@ func TestESLauncherChecksStateDirOnTheHost(t *testing.T) {
 			}
 			return colon
 		}, refusal: "ES start refused: state.dir {parent}/es:state in {proof}/es.json contains a colon, which `docker run -v` reads as a separator: name the folder of ES's installation database by a path without one"},
+		// RT5-N1 (red-team 05 of ES #160): ES reads an escaped lone
+		// surrogate as U+FFFD, Python as a byte that is not UTF-8, so the
+		// host check would check one folder and Docker mount another. The
+		// folder named by the byte is made where the file system allows it
+		// (not APFS), so that only the refusal stops the launcher there.
+		{name: "a state.dir with an escaped lone surrogate is refused", arrange: func(t *testing.T, l esLauncherStateLayout) string {
+			if runtime.GOOS == "linux" {
+				if err := os.Mkdir(l.parent+"/es-surr\x80", 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return l.parent + "/es-surr" + rawJSONLoneSurrogate
+		}, refusal: "ES start refused: state.dir in {proof}/es.json is not valid UTF-8: it holds an escaped lone surrogate such as \\udc80, or U+FFFD, which ES reads in their place; name the folder of ES's installation database by a path in UTF-8"},
+		{name: "a state.dir with U+FFFD is refused", arrange: func(t *testing.T, l esLauncherStateLayout) string {
+			replaced := l.parent + "/es-\ufffd"
+			if err := os.Mkdir(replaced, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return replaced
+		}, refusal: "ES start refused: state.dir in {proof}/es.json is not valid UTF-8: it holds an escaped lone surrogate such as \\udc80, or U+FFFD"},
 		{name: "a parent that anyone can write with the sticky bit starts ES", arrange: func(t *testing.T, l esLauncherStateLayout) string {
 			chmodStateFixture(t, l.parent, 0o777|os.ModeSticky)
 			return l.state
@@ -174,6 +196,33 @@ func TestESLauncherChecksStateDirOnTheHost(t *testing.T) {
 	}
 }
 
+// RT5-N1: a config that is not UTF-8 never reaches docker. The launcher's
+// staging check, which runs first, refuses it, and the host check of
+// state.dir refuses it on its own too, with one line.
+func TestESLauncherRefusesAConfigThatIsNotUTF8(t *testing.T) {
+	l, output, events, err := runESLauncherOverStateDir(t, func(t *testing.T, l esLauncherStateLayout) string {
+		return l.parent + "/es-" + rawJSONInvalidByte
+	}, "")
+	if err == nil || events != "docker image\n" || !strings.Contains(output, "ES staging invariant failed: execution roots config is invalid") {
+		t.Fatalf("the launcher: err=%v events=%q output=%q", err, events, output)
+	}
+	config := filepath.Join(l.workspace, "proof", "es.json")
+	data, err := os.ReadFile(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offset := strings.IndexByte(string(data), 0xff)
+	if offset < 0 {
+		t.Fatalf("es.json holds no byte 0xff: %q", data)
+	}
+	check := exec.Command("python3", "-I", filepath.Join(executionPlatformRepoRoot(t), "scripts", "internal", "es_state_dir_host_check.py"), config, strconv.Itoa(os.Getuid()))
+	out, err := check.CombinedOutput()
+	want := fmt.Sprintf("ES start refused: the ES config %s is not valid UTF-8 (byte %d: invalid start byte): write it in UTF-8 (.docs/system_overview/configuration.md, \"state\")\n", config, offset)
+	if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || string(out) != want {
+		t.Fatalf("the host check: err=%v output=%q, want exit 1 and %q", err, out, want)
+	}
+}
+
 // TestESLauncherStateDirCheckAcceptsFoldersOfESsUserAsRoot: a folder above
 // state.dir of the UID ES runs as passes the launcher's host check also when
 // that UID is not the caller's. Giving a folder to another user needs root.
@@ -189,6 +238,14 @@ func TestESLauncherStateDirCheckAcceptsFoldersOfESsUserAsRoot(t *testing.T) {
 		t.Fatalf("the launcher did not start ES over a parent of its user 4242: err=%v events=%q output=%q", err, events, output)
 	}
 }
+
+// A state.dir that a case returns may hold these markers, which
+// runESLauncherOverStateDir writes into es.json as what json.Marshal cannot
+// write: an escaped lone surrogate, and a byte that is not UTF-8.
+const (
+	rawJSONLoneSurrogate = "{json-escape-udc80}"
+	rawJSONInvalidByte   = "{json-byte-ff}"
+)
 
 // esLauncherStateLayout is the host layout of runESLauncherOverStateDir:
 // host and parent are 0755 folders of the caller, and state, inside parent,
@@ -239,6 +296,7 @@ func runESLauncherOverStateDir(t *testing.T, arrange func(*testing.T, esLauncher
 	if err != nil {
 		t.Fatal(err)
 	}
+	data = []byte(strings.NewReplacer(rawJSONLoneSurrogate, `\udc80`, rawJSONInvalidByte, "\xff").Replace(string(data)))
 	if err := os.WriteFile(config, data, 0o600); err != nil {
 		t.Fatal(err)
 	}

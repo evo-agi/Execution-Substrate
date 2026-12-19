@@ -33,8 +33,10 @@ class Refusal(Exception):
 
 def state_dir_of(config_path: str) -> str:
     try:
-        with open(config_path, encoding="utf-8") as config_file:
-            config = json.load(config_file)
+        with open(config_path, "rb") as config_file:
+            config = json.loads(config_file.read().decode("utf-8"))
+    except UnicodeDecodeError as err:
+        raise Refusal(f"the ES config {config_path} is not valid UTF-8 (byte {err.start}: {err.reason}): write it in UTF-8 ({GUIDE})") from None
     except (OSError, ValueError) as err:
         raise Refusal(f"cannot read the ES config {config_path}: {err}") from None
     state = config.get("state") if isinstance(config, dict) else None
@@ -45,6 +47,11 @@ def state_dir_of(config_path: str) -> str:
         raise Refusal(f"state.dir in {config_path} contains a NUL character, which no path on this host can hold: name the folder of ES's installation database ({GUIDE})")
     if any(ord(char) < 0x20 or ord(char) == 0x7F for char in state_dir):
         raise Refusal(f"state.dir in {config_path} contains a control character, such as a line break or a tab: name the folder of ES's installation database by a path without one ({GUIDE})")
+    # ES (Go) reads an escaped lone surrogate such as \udc80 as U+FFFD, the
+    # host check would read it as a byte that is not UTF-8, and Docker as
+    # U+FFFD again: three names for one state.dir.
+    if any(0xD800 <= ord(char) <= 0xDFFF or char == "\ufffd" for char in state_dir):
+        raise Refusal(f"state.dir in {config_path} is not valid UTF-8: it holds an escaped lone surrogate such as \\udc80, or U+FFFD, which ES reads in their place; name the folder of ES's installation database by a path in UTF-8 ({GUIDE})")
     if ":" in state_dir:
         raise Refusal(f"state.dir {state_dir} in {config_path} contains a colon, which `docker run -v` reads as a separator: name the folder of ES's installation database by a path without one ({GUIDE})")
     if not state_dir.startswith("/") or "//" in state_dir or os.path.normpath(state_dir) != state_dir or state_dir == "/":

@@ -423,10 +423,16 @@ func dsn(path string) string {
 	// from its first transaction until it closes, and SQLite keeps the
 	// -journal file between transactions and deletes it at Close. The
 	// driver runs these pragmas in its own order; with a rollback journal
-	// the order does not matter.
+	// the order does not matter. fullfsync and checkpoint_fullfsync make
+	// each sync on macOS F_FULLFSYNC, as ARS's are (Go's File.Sync): a plain
+	// fsync there can leave a commit in the drive's cache, so a power loss
+	// could take away a floor ES already used. SQLite elsewhere ignores
+	// them and syncs with fsync.
 	query.Add("_pragma", "locking_mode(EXCLUSIVE)")
 	query.Add("_pragma", "journal_mode(DELETE)")
 	query.Add("_pragma", "synchronous(FULL)")
+	query.Add("_pragma", "fullfsync(ON)")
+	query.Add("_pragma", "checkpoint_fullfsync(ON)")
 	query.Add("_pragma", "trusted_schema(OFF)")
 	query.Add("_pragma", "busy_timeout(0)")
 	query.Set("_txlock", "immediate")
@@ -434,11 +440,22 @@ func dsn(path string) string {
 	return uri.String()
 }
 
+// durableSettings are the connection settings dsn asks for, as PRAGMA
+// reads them back; settle refuses a connection without any of them.
+var durableSettings = map[string]string{
+	"locking_mode":         "exclusive",
+	"journal_mode":         "delete",
+	"synchronous":          "2",
+	"fullfsync":            "1",
+	"checkpoint_fullfsync": "1",
+	"trusted_schema":       "0",
+}
+
 // settle checks the connection's settings and takes the lock with an
 // immediate transaction; another process that holds the database, or only
 // reads it, makes it fail at once with ErrHeld.
 func (s *sqliteStore) settle(ctx context.Context) error {
-	for name, want := range map[string]string{"locking_mode": "exclusive", "journal_mode": "delete", "synchronous": "2", "trusted_schema": "0"} {
+	for name, want := range durableSettings {
 		var got string
 		if err := s.conn.QueryRowContext(ctx, "PRAGMA "+name).Scan(&got); err != nil {
 			return mapError(err)

@@ -1331,16 +1331,19 @@ Its signed `trust_model` shape:
   restore the operator runs `es state restore` with the highest
   `publication.update_revision` from a record kept off the host
   (`.docs/system_overview/configuration.md`, ES, "state"). The database is
-  the whole of `state.dir`: ES writes each floor into `es-state.sqlite3`
-  before it uses it, a crash can leave a write that only the
-  `es-state.sqlite3-journal` beside it undoes, and ES refuses a folder
-  that someone other than root or its own user could replace, through the
-  folder or any folder above it; for ES in a container,
-  `scripts/05_start_es.sh` checks the host's folders before every start.
-  One ES at a time writes the database, under a lock that holds only among
-  one kernel's processes, so ES refuses a `state.dir`, or a database file,
-  on a file system that is not local to its host: it accepts only ext4,
-  xfs, btrfs and tmpfs, and APFS on macOS.
+  the whole of `state.dir`: ES writes each floor into `es-state.sqlite3`,
+  and syncs it (on macOS with `F_FULLFSYNC`), before it uses it, a crash can
+  leave a write that only the `es-state.sqlite3-journal` beside it undoes,
+  and ES refuses a folder that someone other than root or its own user could
+  replace, through the folder or any folder above it; for ES in a container,
+  `scripts/05_start_es.sh` checks the host's folders before every start. One
+  ES at a time writes the database, under a lock that holds only among one
+  kernel's processes, so `state.dir` must be on storage that only ES's host
+  writes and that no sync tool copies. ES checks only the type of file
+  system, of `state.dir` and of each database file, and accepts only ext4,
+  xfs, btrfs and tmpfs, and APFS on macOS: that refuses the common shared
+  file systems, but not a disk that two hosts mount at once or a folder that
+  a sync tool copies between hosts, which the operator must not use.
   And a revocation stops no run that ES admitted before it. A Submit whose
   second read the old EGS answered before its restart can still send its
   job to Nomad until the EGS timeout plus `nomad.timeout_seconds` (together at most 60 s) after that

@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"math"
 	"math/rand"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -325,12 +326,15 @@ func TestAFailedInitLeavesNoDatabaseFile(t *testing.T) {
 // on, read here from outside the code that sets them: an exclusive lock, so
 // one ES at a time; a rollback journal (DELETE) with synchronous FULL, so a
 // floor stored before use is in the database file itself and survives a
-// power loss; and no trusted schema.
+// power loss; fullfsync and checkpoint_fullfsync, so that on macOS each
+// sync is F_FULLFSYNC (RT5-2, red-team 05 of ES #160); and no trusted
+// schema.
 func TestOpenRunsWithTheDurableExclusiveSettings(t *testing.T) {
 	dir := newFolder(t)
 	initAt(t, dir, 0)
 	store := openAt(t, dir).(*sqliteStore)
-	for name, want := range map[string]string{"locking_mode": "exclusive", "journal_mode": "delete", "synchronous": "2", "trusted_schema": "0"} {
+	for name, want := range map[string]string{"locking_mode": "exclusive", "journal_mode": "delete", "synchronous": "2",
+		"fullfsync": "1", "checkpoint_fullfsync": "1", "trusted_schema": "0"} {
 		var got string
 		if err := store.conn.QueryRowContext(context.Background(), "PRAGMA "+name).Scan(&got); err != nil {
 			t.Fatal(err)
@@ -338,6 +342,53 @@ func TestOpenRunsWithTheDurableExclusiveSettings(t *testing.T) {
 		if strings.ToLower(got) != want {
 			t.Fatalf("PRAGMA %s = %q, want %q", name, got, want)
 		}
+	}
+}
+
+// RT5-2: settle refuses a connection that lacks any one of those settings,
+// so a driver that drops one of dsn's pragmas cannot open the database.
+// Each case opens the database with dsn's pragmas but one of them set the
+// other way, and settle must answer ErrUnavailable naming that setting.
+func TestSettleRefusesAConnectionWithoutADurableSetting(t *testing.T) {
+	for _, test := range []struct{ pragma, other, refusal string }{
+		{"locking_mode(EXCLUSIVE)", "locking_mode(NORMAL)", `PRAGMA locking_mode is "normal", not "exclusive"`},
+		{"journal_mode(DELETE)", "journal_mode(TRUNCATE)", `PRAGMA journal_mode is "truncate", not "delete"`},
+		{"synchronous(FULL)", "synchronous(NORMAL)", `PRAGMA synchronous is "1", not "2"`},
+		{"fullfsync(ON)", "fullfsync(OFF)", `PRAGMA fullfsync is "0", not "1"`},
+		{"checkpoint_fullfsync(ON)", "checkpoint_fullfsync(OFF)", `PRAGMA checkpoint_fullfsync is "0", not "1"`},
+		{"trusted_schema(OFF)", "trusted_schema(ON)", `PRAGMA trusted_schema is "1", not "0"`},
+	} {
+		t.Run(test.pragma, func(t *testing.T) {
+			ctx := context.Background()
+			uri, err := url.Parse(dsn(filepath.Join(newFolder(t), FileName)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			query := uri.Query()
+			pragmas, found := query["_pragma"], false
+			for i, pragma := range pragmas {
+				if pragma == test.pragma {
+					pragmas[i], found = test.other, true
+				}
+			}
+			if !found {
+				t.Fatalf("dsn has no pragma %s: %v", test.pragma, pragmas)
+			}
+			uri.RawQuery = query.Encode()
+			db, err := sql.Open("sqlite", uri.String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := &sqliteStore{db: db, conn: conn}
+			defer store.Close()
+			if err := store.settle(ctx); !errors.Is(err, ErrUnavailable) || !strings.HasSuffix(err.Error(), ": "+test.refusal) {
+				t.Fatalf("settle with %s: %v, want ErrUnavailable with %q", test.other, err, test.refusal)
+			}
+		})
 	}
 }
 

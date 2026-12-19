@@ -755,12 +755,12 @@ an epoch) and ES's trust floor (`.docs/system_overview/contracts.md`, section
 database rather than a second store.
 
 - `state.dir` must be an absolute path without a trailing slash, `.` or `..`,
-  with no control character such as a line break or a tab, and, when submit
-  is configured, neither inside nor around `execution.staging_root_dir` or
-  `execution.results_root_dir`. ES loads a config without it and refuses to
-  start without it. `scripts/05_start_es.sh` mounts it into ES's container
-  exactly as written, and refuses a colon in it, which `docker run -v` reads
-  as a separator.
+  in valid UTF-8, with no control character such as a line break or a tab and
+  no U+FFFD, and, when submit is configured, neither inside nor around
+  `execution.staging_root_dir` or `execution.results_root_dir`. ES loads a
+  config without it and refuses to start without it. `scripts/05_start_es.sh`
+  mounts it into ES's container exactly as written, and refuses a colon in it,
+  which `docker run -v` reads as a separator.
 - The folder must exist, belong to the user ES runs as, and have no group or
   other permission bits (mode `0700`). The database and its `-wal`, `-shm`
   and `-journal` files must be regular files of that user with one link and
@@ -779,10 +779,11 @@ database rather than a second store.
   volume is mounted, and keep no database under its mount point: ES would
   open that one instead, and no check of ES can tell.
 - The database is the whole folder, not one file. ES writes each new floor
-  into `es-state.sqlite3` itself before it uses it; while it writes,
-  `es-state.sqlite3-journal` holds what the next open needs to undo a write
-  that a crash cut short. Copy or move the folder only while ES is stopped,
-  and after a crash leave `es-state.sqlite3-journal` where it is.
+  into `es-state.sqlite3` itself and syncs it, on macOS with `F_FULLFSYNC` as
+  ARS does, before it uses it; while it writes, `es-state.sqlite3-journal`
+  holds what the next open needs to undo a write that a crash cut short. Copy
+  or move the folder only while ES is stopped, and after a crash leave
+  `es-state.sqlite3-journal` where it is.
 - When ES cannot tell whether a new floor reached the disk, as after a disk
   error at the last sync of a write, it refuses every EGS answer under the
   floor it then reads back until it has stored a higher one: check the disk
@@ -805,13 +806,19 @@ database rather than a second store.
   publish above the floor.
 - One ES at a time: ES holds the database's lock while it runs, and a second
   ES, `es state init` or `es state restore` on the same folder is refused.
-- That lock holds only among the processes of one kernel, so `state.dir`
-  must be on a file system local to the host ES runs on: ext4, xfs, btrfs
-  or tmpfs, or APFS on macOS. ES, `es state init` and `es state restore`
-  refuse any other, and a database file mounted from one. NFS, SMB, sshfs,
-  9p, virtiofs and every folder shared between hosts, or between a VM and
-  its host, are among those refused. In a VM, keep `state.dir` on the VM's
-  own disk, never on a folder shared with its host. On tmpfs, which a reboot
+- That lock holds only among the processes of one kernel, so keep `state.dir`
+  on storage that only the host ES runs on writes, and that no sync tool
+  copies. ES checks only the type of file system: ES, `es state init` and
+  `es state restore` accept ext4, xfs, btrfs and tmpfs, and APFS on macOS, and
+  refuse any other, and a database file mounted from one. That refuses the
+  common shared file systems, NFS, SMB, sshfs, 9p, virtiofs and other FUSE
+  file systems, and overlay. No check of ES can see a disk that two hosts or
+  VMs mount at once, a disk image kept on a shared folder, or a folder that a
+  sync tool such as iCloud Drive, Dropbox, OneDrive or Syncthing copies
+  between hosts: each is an allowed file system to ES, two ES could then write
+  their floors over each other, and a sync could put an older floor back.
+  Never keep `state.dir` there. In a VM, keep `state.dir` on the VM's own
+  disk, never on a folder shared with its host. On tmpfs, which a reboot
   empties, ES then finds no database and refuses to start.
 - Keep a record of the highest `publication.update_revision` off the host,
   with each change of EGS's `runtime_trust`: the restore rule below needs it.

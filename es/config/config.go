@@ -376,6 +376,12 @@ func (c StateConfig) Validate(field string, cfg Config) error {
 	if strings.ContainsFunc(c.Dir, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
 		return fmt.Errorf("%s.dir must not contain a control character, such as a line break or a tab", field)
 	}
+	// encoding/json reads bytes that are not UTF-8, and an escaped lone
+	// surrogate such as \udc80, as U+FFFD, while the launcher's host check
+	// and Docker would name another folder by them.
+	if strings.ContainsRune(c.Dir, utf8.RuneError) {
+		return fmt.Errorf("%s.dir must be valid UTF-8, with no U+FFFD, which stands in for bytes that are not UTF-8 and for an escaped lone surrogate such as \\udc80", field)
+	}
 	if !filepath.IsAbs(c.Dir) || filepath.Clean(c.Dir) != c.Dir {
 		return fmt.Errorf("%s.dir must be an absolute path without a trailing slash, \".\" or \"..\"", field)
 	}

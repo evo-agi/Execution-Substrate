@@ -1503,7 +1503,16 @@ func TestStateDirIsOptionalAndOutsideTheExecutionRoots(t *testing.T) {
 			t.Fatalf("state %s: %v", state, err)
 		}
 	}
-	for _, state := range []string{`{"dir": "/abs/path/es-state "}`, `{"dir": "/abs/path/es:state"}`, `{"dir": "/abs/path/\u00fc-state"}`} {
+	// RT5-N1 (red-team 05 of ES #160): encoding/json reads bytes that are
+	// not UTF-8, and an escaped lone surrogate, as U+FFFD, which is refused,
+	// written as itself too; a pair of surrogates is one valid character.
+	for _, state := range []string{`{"dir": "/abs/path/es-\udc80"}`, `{"dir": "/abs/path/es-\ud800"}`, "{\"dir\": \"/abs/path/es-\xff\"}",
+		"{\"dir\": \"/abs/\x80/es-state\"}", `{"dir": "/abs/path/es-\ufffd"}`} {
+		if err := withState(t, validTestConfig(), state).Validate(); err == nil || err.Error() != "state.dir must be valid UTF-8, with no U+FFFD, which stands in for bytes that are not UTF-8 and for an escaped lone surrogate such as \\udc80" {
+			t.Fatalf("state %q: %v", state, err)
+		}
+	}
+	for _, state := range []string{`{"dir": "/abs/path/es-state "}`, `{"dir": "/abs/path/es:state"}`, `{"dir": "/abs/path/\u00fc-state"}`, `{"dir": "/abs/path/es-\ud83d\ude00"}`} {
 		if err := withState(t, validTestConfig(), state).Validate(); err != nil {
 			t.Fatalf("state %s: %v", state, err)
 		}
