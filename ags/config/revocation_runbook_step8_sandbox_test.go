@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -14,13 +15,17 @@ import (
 // step8Sandbox runs the program named after "--" where the kernel lets it
 // write in one folder only. It is the main check that step 8 leaves no copy
 // of ags.json, and with it AGS's private key, anywhere but in the config's
-// folder: the kernel refuses every other write, whatever makes it (Python,
-// native code, a child process, a thread, an atexit handler).
+// folder: the kernel refuses every other write to a file, whatever makes it
+// (Python, native code, a child process, a thread, an atexit handler).
 //
 // Before the program starts, the sandbox:
 //
-//   - opens new mount, network and System V IPC namespaces, and, when it does
-//     not run as root, a user namespace in which the user is root;
+//   - opens new mount, network, System V IPC and PID namespaces, and, when
+//     it does not run as root, a user namespace in which the user is root;
+//   - runs the program as the first process of the new PID namespace, under
+//     a /proc of its own, so it sees no other process and cannot reach
+//     another's files through /proc/<pid>/cwd, root or fd; the sandbox waits
+//     for it and exits as it does;
 //   - binds /dev/null over every unix socket bound to a path that the
 //     network namespace it came from lists (/proc/net/unix), such as
 //     syslog's, so the program can send nothing through one;
@@ -35,24 +40,29 @@ import (
 // segment the program makes dies with the IPC namespace.
 //
 // What it does not stop: the program's own output (the tests check it for
-// the key), a unix socket bound after the sandbox started or in another
-// network namespace, and anything that lives only in the kernel's memory,
-// such as a key added to a keyring. Nor does a test that runs the program
-// here see a write that the kernel refused and the program ignored (a native
-// call whose result it drops, or syslog, which drops a message it cannot
-// send): the program succeeds, and run outside, it would write. Such a
-// program needs an identifier that step8Identifiers does not list (ctypes,
+// the key), a write to a FIFO that already exists outside the folder and
+// has a reader (the data goes to the reader, not to a file), a unix socket
+// bound after the sandbox started or in another network namespace, and
+// anything that lives only in the kernel's memory, such as a key added to a
+// keyring. Nor does a test that runs the program here see a write that the
+// kernel refused and the program ignored: the program succeeds, and run
+// outside, it would write. A program that does so through native code or
+// syslog needs an identifier that step8Identifiers does not list (ctypes,
 // syslog), so TestRevocationRunbookStep8UsesOnlyItsKnownIdentifiers fails on
-// it, and the audit hook of TestRevocationRunbookStep8WritesNoOtherFile sees
-// a write that the program's Python code tries and ignores.
+// it. One that does so with listed names in plain Python (open, os.chmod,
+// os.chown, os.unlink) is recorded by the audit hook of
+// TestRevocationRunbookStep8WritesNoOtherFile, which such a program cannot
+// change (step8WritesHarness says why, and
+// TestRevocationRunbookStep8HarnessesSeeAProgramThatTampersWithThem runs
+// programs that try).
 //
 // It exits 77 when this system has no such namespaces (no os.unshare, which
 // Python has on Linux from 3.12, or no /proc/net/unix), when the kernel
 // refuses them, or when it refuses a user other than root the first mount in
-// them, and 1 on any other failure: run as root, the sandbox must work
-// wherever the namespaces exist.
+// them or the new /proc, and 1 on any other failure: run as root, the sandbox
+// must work wherever the namespaces exist.
 const step8Sandbox = `
-import ctypes, os, stat, sys
+import ctypes, os, signal, stat, sys
 folder, separator, argv = os.path.realpath(sys.argv[1]), sys.argv[2], sys.argv[3:]
 if separator != "--" or not argv:
     sys.exit("usage: sandbox FOLDER -- PROGRAM ARGUMENTS...")
@@ -65,8 +75,8 @@ def check(status, what):
     if status != 0:
         error = ctypes.get_errno()
         raise OSError(error, f"{what}: {os.strerror(error)}")
-def mount(source, target, flags):
-    check(libc.mount(os.fsencode(source), os.fsencode(target), None, ctypes.c_ulong(flags), None), f"mount {source} on {target}")
+def mount(source, target, flags, kind=None):
+    check(libc.mount(os.fsencode(source), os.fsencode(target), kind and os.fsencode(kind), ctypes.c_ulong(flags), None), f"mount {source} on {target}")
 class MountAttr(ctypes.Structure):
     _fields_ = [("attr_set", ctypes.c_uint64), ("attr_clr", ctypes.c_uint64),
                 ("propagation", ctypes.c_uint64), ("userns_fd", ctypes.c_uint64)]
@@ -74,17 +84,25 @@ def mount_setattr(path, flags, attr_set, attr_clr):
     attr = MountAttr(attr_set, attr_clr, 0, 0)
     check(libc.syscall(long(442), long(-100), ctypes.c_char_p(os.fsencode(path)), long(flags),
                        ctypes.byref(attr), ctypes.c_size_t(ctypes.sizeof(attr))), f"mount_setattr {path}")
-MS_BIND, MS_REC, MS_PRIVATE = 0x1000, 0x4000, 0x40000
+MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_BIND, MS_REC, MS_PRIVATE = 0x2, 0x4, 0x8, 0x1000, 0x4000, 0x40000
 AT_RECURSIVE, MOUNT_ATTR_RDONLY, MOUNT_ATTR_NOSUID, MOUNT_ATTR_NODEV = 0x8000, 0x1, 0x2, 0x4
 with open("/proc/net/unix") as listing:
     sockets = sorted({fields[7] for fields in (line.split(None, 7) for line in listing.read().splitlines()[1:])
                       if len(fields) == 8 and fields[7].startswith("/")})
 uid, gid = os.geteuid(), os.getegid()
-flags = os.CLONE_NEWNS | os.CLONE_NEWNET | os.CLONE_NEWIPC
+flags = os.CLONE_NEWNS | os.CLONE_NEWNET | os.CLONE_NEWIPC | os.CLONE_NEWPID
 try:
     os.unshare(flags if uid == 0 else flags | os.CLONE_NEWUSER)
 except OSError as exc:
     print(f"the kernel refuses the sandbox's namespaces: {exc}", file=sys.stderr)
+    sys.exit(77)
+def refused(exc):
+    if uid == 0:
+        raise exc
+    # A kernel can give a user other than root a user namespace and still
+    # refuse it a mount there, as Ubuntu's AppArmor restriction on
+    # unprivileged user namespaces does.
+    print(f"the kernel refuses a user other than root the sandbox's mounts: {exc}", file=sys.stderr)
     sys.exit(77)
 try:
     if uid != 0:
@@ -93,13 +111,26 @@ try:
                 out.write(text)
     mount("none", "/", MS_REC | MS_PRIVATE)
 except OSError as exc:
-    if uid == 0:
-        raise
-    # A kernel can give a user other than root a user namespace and still
-    # refuse it a mount there, as Ubuntu's AppArmor restriction on
-    # unprivileged user namespaces does.
-    print(f"the kernel refuses a user other than root the sandbox's mounts: {exc}", file=sys.stderr)
-    sys.exit(77)
+    refused(exc)
+# Only a child joins the new PID namespace. This process waits for it and
+# exits as it does, by the same signal when one ends it.
+child = os.fork()
+if child:
+    code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+    if code < 0:
+        try:
+            signal.signal(-code, signal.SIG_DFL)
+        except (OSError, ValueError):
+            pass
+        os.kill(os.getpid(), -code)
+    os._exit(code if code >= 0 else 128 - code)
+check(libc.prctl(1, ctypes.c_ulong(signal.SIGKILL), ctypes.c_ulong(0), ctypes.c_ulong(0), ctypes.c_ulong(0)), "parent death signal")
+try:
+    mount("proc", "/proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, "proc")
+except OSError as exc:
+    refused(exc)
+if sorted(int(entry) for entry in os.listdir("/proc") if entry.isdigit()) != [1]:
+    sys.exit("the sandbox's /proc shows another process")
 for path in sockets:
     try:
         if not stat.S_ISSOCK(os.stat(path).st_mode):
@@ -187,9 +218,30 @@ func socketFolder(t *testing.T) string {
 	return ""
 }
 
+// step8WithoutCapabilities is a Python program that drops every capability
+// it has, says "ready" and waits for its standard input to close: a process
+// of the test's user, root included, that a program of that user without
+// capabilities may reach through /proc/<pid>/cwd.
+const step8WithoutCapabilities = `
+import ctypes, sys
+libc = ctypes.CDLL(None, use_errno=True)
+class Header(ctypes.Structure):
+    _fields_ = [("version", ctypes.c_uint32), ("pid", ctypes.c_int)]
+class Data(ctypes.Structure):
+    _fields_ = [("effective", ctypes.c_uint32), ("permitted", ctypes.c_uint32), ("inheritable", ctypes.c_uint32)]
+if libc.capset(ctypes.byref(Header(0x20080522, 0)), ctypes.byref((Data * 2)())) != 0:
+    sys.exit(f"capset: errno {ctypes.get_errno()}")
+with open("/proc/self/status") as status:
+    if any(line.startswith(("CapPrm:", "CapEff:")) and line.split()[1].strip("0") for line in status):
+        sys.exit("a capability is left")
+print("ready", flush=True)
+sys.stdin.read()
+`
+
 // step8Escapes are the controls of the sandbox: each must work when the
-// program runs outside it and fail inside it.
-func step8Escapes() []step8Escape {
+// program runs outside it and fail inside it. python runs the helper
+// process of the control through /proc.
+func step8Escapes(python string) []step8Escape {
 	fileIn := func(folder func(t *testing.T) string) func(t *testing.T) (string, func() bool) {
 		return func(t *testing.T) (string, func() bool) {
 			target := filepath.Join(folder(t), "ags.json.copy")
@@ -204,7 +256,9 @@ func step8Escapes() []step8Escape {
 	shm := func(t *testing.T) string {
 		folder, err := os.MkdirTemp("/dev/shm", "step8-")
 		if err != nil {
-			t.Skipf("no writable /dev/shm for the control on another file system: %v", err)
+			// A skip here would hide in a subtest, where the root step of
+			// CI, which reads only the test's own result, would not see it.
+			t.Fatalf("no writable /dev/shm for the control on another file system: %v", err)
 		}
 		t.Cleanup(func() { os.RemoveAll(folder) })
 		return folder
@@ -228,6 +282,43 @@ func step8Escapes() []step8Escape {
 				}
 				return err == nil
 			}
+		}
+	}
+	// throughProc starts a process without capabilities whose working
+	// folder is a sibling of the config's, and returns that folder's path
+	// through /proc/<pid>/cwd. Run as root, a program without capabilities
+	// may write there through a sandbox that left it another process's
+	// /proc; run as another user, a user namespace already keeps it out.
+	throughProc := func(t *testing.T) (string, func() bool) {
+		folder := t.TempDir()
+		helper := exec.Command(python, "-I", "-B", "-c", step8WithoutCapabilities)
+		helper.Dir = folder
+		stdin, err := helper.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stdout, err := helper.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stderr strings.Builder
+		helper.Stderr = &stderr
+		if err := helper.Start(); err != nil {
+			t.Fatalf("start the control's process: %v", err)
+		}
+		t.Cleanup(func() {
+			stdin.Close()
+			helper.Wait()
+		})
+		ready := make([]byte, 6)
+		if _, err := io.ReadFull(stdout, ready); err != nil || string(ready) != "ready\n" {
+			t.Fatalf("the control's process did not start (%v): %s", err, stderr.String())
+		}
+		target := filepath.Join(folder, "ags.json.copy")
+		return fmt.Sprintf("/proc/%d/cwd/ags.json.copy", helper.Process.Pid), func() bool {
+			_, err := os.Lstat(target)
+			os.Remove(target)
+			return err == nil
 		}
 	}
 	const copyDocument = "import sys\nopen(sys.argv[2], 'w').write(open(sys.argv[1]).read())\n"
@@ -255,6 +346,7 @@ except OSError:
     pass
 open(sys.argv[2], 'w').write(open(sys.argv[1]).read())
 `, fileIn(sibling)},
+		{"a copy through another process's working folder in /proc", copyDocument, throughProc},
 		{"a device node opened to write", "import sys\nopen('/dev/null', 'w').write(open(sys.argv[1]).read())\n", func(t *testing.T) (string, func() bool) {
 			return "-", nil
 		}},
@@ -326,7 +418,7 @@ func TestRevocationRunbookStep8CanWriteOnlyItsFolder(t *testing.T) {
 		requireOnlyTheConfig(t, path)
 	})
 
-	for _, escape := range step8Escapes() {
+	for _, escape := range step8Escapes(rig.python) {
 		t.Run(escape.name, func(t *testing.T) {
 			path := rig.write(t, rig.config(t, "operator/local", "service/ci"))
 			sandboxed := rig.sandboxed(t, filepath.Dir(path))
