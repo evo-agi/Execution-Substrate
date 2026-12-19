@@ -4528,7 +4528,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 
 	sqliteMigrationSource := mustRead(t, "es/admission/internal/reliablesubmit/sqlite_migrations.go")
 	assertContainsAll(t, "current reliable-submit SQLite schema version", sqliteMigrationSource,
-		"sqliteClaimStoreSchemaVersion = 5",
+		"sqliteClaimStoreSchemaVersion = 7",
 	)
 	assertContainsAll(t, "current SQLite schema persists latest operation descriptor", sqliteMigrationSource,
 		"revision INTEGER NOT NULL CHECK (revision > 0)",
@@ -4567,7 +4567,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("glob reliable-submit package files: %v", err)
 	}
-	if got, want := len(reliableSubmitFiles), 40; got != want {
+	if got, want := len(reliableSubmitFiles), 43; got != want {
 		t.Fatalf("reliable-submit package inventory has %d files: %v", got, reliableSubmitFiles)
 	}
 	assertContainsAll(t, "reliable-submit package current file set", strings.Join(reliableSubmitFiles, " "),
@@ -4585,6 +4585,9 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"es/admission/internal/reliablesubmit/operational_handoff_test.go",
 		"es/admission/internal/reliablesubmit/operational_admission.go",
 		"es/admission/internal/reliablesubmit/operational_admission_test.go",
+		"es/admission/internal/reliablesubmit/operational_retention.go",
+		"es/admission/internal/reliablesubmit/operational_retention_test.go",
+		"es/admission/internal/reliablesubmit/sqlite_retention_schema.go",
 		"es/admission/internal/reliablesubmit/sqlite_operational_handoff_schema.go",
 		"es/admission/internal/reliablesubmit/sqlite_store.go",
 		"es/admission/internal/reliablesubmit/durable_record_test.go",
@@ -13108,8 +13111,8 @@ func TestPrivateReplayProgressSynchronizationInventoryDocsContract(t *testing.T)
 			}
 		}
 	}
-	if len(want) != 55 {
-		t.Fatalf("expected 55 exact structural fields, got %d", len(want))
+	if len(want) != 57 {
+		t.Fatalf("expected 57 exact structural fields, got %d", len(want))
 	}
 	admission := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
 	section := docSection(t, admission, "### 7.4 Exact synchronized mutable-state inventory", "### 7.5 Rejected A3 topology inventory")
@@ -13197,7 +13200,7 @@ func checkPrivateReplayProgressSynchronizationInventory(section string, want map
 			return fmt.Errorf("missing exact field %q", field)
 		}
 	}
-	if counts["Lock"] != 8 || counts["Atomic"] != 4 || counts["Reference"] != 43 {
+	if counts["Lock"] != 8 || counts["Atomic"] != 4 || counts["Reference"] != 45 {
 		return fmt.Errorf("synchronization category counts differ: %v", counts)
 	}
 	for field, roles := range permitRoles {
@@ -13208,7 +13211,7 @@ func checkPrivateReplayProgressSynchronizationInventory(section string, want map
 	text := compactText(section)
 	for _, rule := range []string{
 		"non-test production source under `./es/...` and `./cmd/es/...`",
-		"55 structurally synchronization-bearing fields: eight direct lock fields, four `atomic.Bool` fields, and 43 transitive reference, request or wrapper fields",
+		"57 structurally synchronization-bearing fields: eight direct lock fields, four `atomic.Bool` fields, and 45 transitive reference, request or wrapper fields",
 		"private replay path remains runtime-unwired",
 		"SQLite owns committed claim, progress, key and grant/use state",
 		"no package-level synchronization authority",
@@ -13865,9 +13868,10 @@ func TestRetainedResultAuthProtocolDocsContract(t *testing.T) {
 	for _, required := range []string{
 		"execution.retained_result_auth.store_id",
 		"exactly 32 raw bytes",
-		"es-retained-result-commit-v1",
-		"result.commit.v1",
-		"at most 512 bytes",
+		"es-retained-result-commit-v2",
+		"result.commit.v2",
+		"at most 1024 bytes",
+		"submitter_sha256=<64 lowercase hex digits>",
 		"crypto/hmac.Equal",
 		"buffered response bytes",
 		"never signed or adopted",
@@ -13883,6 +13887,167 @@ func TestRetainedResultAuthProtocolDocsContract(t *testing.T) {
 		!strings.Contains(configuration, "execution.retained_result_auth") ||
 		!strings.Contains(capabilities, "behavior rather than OS label") {
 		t.Fatal("implementation, configuration, or capability protocol rule missing")
+	}
+}
+
+// The run submitter rule (reliable-submit wiring PR 6) is stated in the
+// lifecycle contract, the system overview, PLANS.md and the implementation
+// guide, with the meta key the code writes.
+func TestRunSubmitterDocsContract(t *testing.T) {
+	contract := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
+	for _, required := range []string{
+		"**Run submitter (current contract invariant)**",
+		"`status`, `logs`, `result` and `cancel` answer only the run's submitter. Any other allowed caller gets exactly the answer for a `run_id` that names no run: `404 execution_not_found` with the message `execution was not found`.",
+		"its job meta under `execution_substrate.run_submitter`.",
+		"`:submit` refuses, before any staging or Nomad effect, a request whose context carries no authenticated caller.",
+		"A job without that meta belongs to a run that an ES from before this rule submitted, before the rule took effect or during a rollback to such an ES (see the bullet on rolling ES back, below). It has no recorded submitter and answers `execution_not_found` to every caller, the caller that submitted it included. A result with only a `result.commit.v1` record was retained by such an ES and is never served: while Nomad holds a job that names the caller as its submitter, that caller gets `result_unavailable` (section 9), and every other answer is `execution_not_found`. ES migrates, repairs and deletes nothing: the operator can still read them on the host.",
+		"No caller may act on every run, the operator's identity included.",
+		"The term is run submitter, not run owner, so that a later rule can add a run owner distinct from the submitter",
+		"| Execution not found, or the caller is not the run's submitter | `status`, `logs`, `result`, `cancel` | `404` | JSON | `execution_not_found` |",
+		"a topology failure never falls through to Nomad.",
+		"`submitter_sha256` is the SHA-256 of the run submitter's canonical SPIFFE ID",
+		"Rolling ES back to a build from before this rule undoes it until ES is upgraded again: the older ES answers every run to every allowed caller, and it reads only `result.commit.v1` records, so a result retained under `result.commit.v2` answers `result_unavailable` on it. The older ES neither changes nor replaces a v2 record, so after the upgrade those results answer their submitters again. What the older ES did stays after the upgrade: the runs it submitted have no run submitter, and the results it retained have only a `result.commit.v1` record, so they answer as the bullet on a job without that meta says, to their submitter too.",
+		"Only ES's Nomad token, and the host's root-only Nomad management token, may write jobs in ES's Nomad namespace, so that value is ES's own record; the workload can read it, as it can the rest of its job meta (`NOMAD_META_` environment variables).",
+		"For that caller ES reads no allocation, logs or result bytes, retains nothing and sends no stop request.",
+		"For `result`, ES does open the run's retained folder and authenticate its record, when one exists, before that answer.",
+	} {
+		if !strings.Contains(contract, required) {
+			t.Errorf("lifecycle contract missing run submitter rule %q", required)
+		}
+	}
+	for path, required := range map[string]string{
+		".docs/system_overview/contracts.md":                                   "ES answers status, logs, result and cancel only for the run's submitter, the caller that submitted it;",
+		".docs/system_overview/remote_supported_host_alpha.md":                 "A rollback, or any redeploy, to an ES build from before the run submitter rule (`.docs/execution_lifecycle/contracts.md` section 4, run submitter) undoes that rule until ES is upgraded again: the older ES answers every run to every allowed caller, and a result retained under `result.commit.v2` answers `result_unavailable` on it. After the upgrade, a run the older ES submitted answers `execution_not_found` to every caller, its submitter included, and a result the older ES retained is never served through ES (`result_unavailable` while Nomad holds a job that names the caller as its submitter, `execution_not_found` otherwise); the operator can still read both on the host.",
+		".docs/supported_local_cp_consumer_runbook.md":                         "| `status`, `logs`, `result`, or `cancel` returns `execution_not_found` for a syntactically valid `run_id` | ES has no lifecycle observation of that `run_id` for this caller: the caller is not the run's submitter, or the current Nomad-backed lookup finds no run. ES answers a run only to the caller identity that submitted it, and every other caller exactly as for a run that does not exist (`.docs/execution_lifecycle/contracts.md` section 4, run submitter). This is run lifecycle observation absence, not producer declaration incompatibility or submit readiness. | The client first: poll with the identity that submitted the run. Then ES/Nomad lifecycle observation; CP if the `run_id` was never submitted to this ES instance |",
+		".runbooks/system/Governed Execution ES Remote Alpha User Identity.md": "`revoke` does not stop runs the caller already submitted, and ES answers a run's lifecycle routes only to the caller that submitted it, so neither that caller nor the operator can cancel them through ES: stop any that must not finish on the box, as step 5 of [Governed Execution ES Revoke An Artifact Or Signer](Governed%20Execution%20ES%20Revoke%20An%20Artifact%20Or%20Signer.md#5-cancel-runs-that-must-not-finish) shows (its listing prints each run's submitter).",
+		"PLANS.md": "ES answers a run's status, logs, result and cancel only to the caller that submitted it, its run submitter,",
+		".docs/execution_lifecycle/implementation.md": "`runSubmitterError` (`es/admission/run_submitter.go`) compares the job's `execution_substrate.run_submitter` meta with the caller in the request context, byte for byte, right after `fetchJob`.",
+	} {
+		if !strings.Contains(compactText(mustRead(t, path)), required) {
+			t.Errorf("%s missing run submitter rule %q", path, required)
+		}
+	}
+	code := mustRead(t, "es/admission/run_submitter.go")
+	if !strings.Contains(code, `const runSubmitterMetaKey = "execution_substrate.run_submitter"`) {
+		t.Error("es/admission/run_submitter.go does not write the meta key the docs name")
+	}
+}
+
+// TestRunSubmitterDocsSentences pins, in full, every sentence, table row
+// and code block that the run submitter rule added to or reworded in the
+// docs and runbooks and that TestRunSubmitterDocsContract or the step 5
+// test does not already pin in full. A sentence listed n times must appear
+// exactly n times in its document, so a row each lifecycle route's table
+// repeats is pinned once for each route.
+func TestRunSubmitterDocsSentences(t *testing.T) {
+	for path, sentences := range map[string][]string{
+		".docs/execution_lifecycle/contracts.md": {
+			"Every run ES submits records its run submitter: the authenticated caller of the `:submit` that created it, as its canonical SPIFFE ID.",
+			"A keyed run's submitter is the caller its claim is bound to.",
+			"ES keeps no run store for this.",
+			"It records the submitter in the two places the lifecycle routes already read.",
+			"The Nomad job ES registers carries the submitter's SPIFFE ID in its job meta under `execution_substrate.run_submitter`.",
+			"The retained-result record `result.commit.v2` carries the SHA-256 of the submitter's SPIFFE ID under its HMAC (section 9), so `result` keeps answering the submitter, and only the submitter, after Nomad has removed the job.",
+			"Through the API that cannot happen.",
+			"To stop another caller's run, such as a revoked caller's, the operator stops its Nomad job on the host (runbook \"Governed Execution ES Revoke An Artifact Or Signer\", step 5).",
+			"The term is run submitter, not run owner, so that a later rule can add a run owner distinct from the submitter, for example when a proxy submits for someone else.",
+			"No such owner exists today: access follows the submitter only.",
+			"Limits: the answers are the same, their timing is not claimed to be.",
+			"A name issued again to another holder would get the name's earlier runs, so a revoked name is never issued again.",
+			"The same caller is the run submitter of the run a `:submit` creates (section 4, run submitter).",
+			"Right after the job lookup, ES compares the job's run submitter with the authenticated caller (section 4, run submitter).",
+			"A run the caller did not submit answers `execution_not_found`, before any allocation read.",
+			"| Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |",
+			"| Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |",
+			"| Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |",
+			"| Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |",
+			"`run_id` validation, internal execution-locator resolution and the run submitter check follow the same rules as `status`.",
+			"`run_id` validation, internal execution-locator resolution and the run submitter check follow the same rules as `status`.",
+			"`result` answers only the run's submitter (section 4, run submitter).",
+			"ES serves a retained bundle when its authenticated record names the caller as submitter, without asking Nomad.",
+			"Otherwise it answers as it would for a `run_id` with no retained bundle: it needs the runtime, looks the job up and checks the job's run submitter, so a caller that is not the submitter gets `execution_not_found`, or `execution_runtime_unavailable` while Nomad cannot answer, exactly as for a `run_id` that names no run.",
+			"Only a caller that the record or the live job shows to be the submitter ever gets `result_unavailable` or `result_not_found`.",
+			"A record that is invalid, or a final with only a `result.commit.v1` record, therefore answers `result_unavailable` only while Nomad still holds the job and the job names the caller, and `execution_not_found` once Nomad has removed it.",
+			"For such a pair ES asks Nomad only for the job: it reads no allocation and neither retains nor repairs the pair.",
+			"A results root that fails its checks before ES opens the run's own folder answers `result_unavailable` at once and without Nomad, alike for every caller and every `run_id`, so a topology failure never falls through to Nomad.",
+			"The private record is `<results_root>/<run_id>/result.commit.v2`, mode `0600`, separate from `ownership-normalization.json`.",
+			"It is at most 1024 bytes (513 with the longest identifiers) and has exactly eleven LF-terminated ASCII lines, with no extra bytes:",
+			"```text es-retained-result-commit-v2 store_id=<identifier> key_id=<identifier> run_id=run-<16 lowercase hex digits> submitter_sha256=<64 lowercase hex digits> root=<16 lowercase hex device>:<16 lowercase hex inode>:d run_dir=<16 lowercase hex device>:<16 lowercase hex inode>:d final=<16 lowercase hex device>:<16 lowercase hex inode>:f length=<16 lowercase hex digits> sha256=<64 lowercase hex digits> mac=<64 lowercase hex digits> ```",
+			"`submitter_sha256` is the SHA-256 of the run submitter's canonical SPIFFE ID (section 4, run submitter), taken from the job's run submitter after the caller was checked against it; retention happens only after that check.",
+			"Version 1 of the record, `result.commit.v1` with first line `es-retained-result-commit-v1`, at most 512 bytes, had no submitter line.",
+			"ES no longer reads or writes it: a final with only a v1 record is a final without a valid record.",
+			"ES confirms the job exists and that the caller submitted it, then issues a stop request to Nomad.",
+			"The run submitter check (section 4) reads the job this lookup names;",
+			"ES keeps no other record of who submitted a run while it runs.",
+			"`execution_not_found` is a lifecycle observation absence on the current Nomad-backed lookup for the supplied `run_id`, or the same answer to a caller that is not the run's submitter (section 4, run submitter).",
+		},
+		".docs/execution_lifecycle/implementation.md": {
+			"| `es/admission/submit.go` | Post-freeze `Submit` orchestration, execution-locator creation, run projection, retained staging custody, typed Nomad job assembly (including the run submitter's job meta), one Nomad submission, and unchanged receipt construction | Pre-freeze source resolution, lifecycle projection after submission, an ES run store | This is where ES crosses from the frozen private plan into the current real execution handoff |",
+			"| `es/admission/lifecycle.go` | `Status`, `Logs`, `Cancel`, internal execution-locator resolution, Nomad lookup helpers, the run submitter check, projected-allocation policy use, and terminal-result retention triggers | Any ES-owned lifecycle store, retry orchestration, allocation aggregation | This is the post-submit lifecycle projection path |",
+			"The lifecycle handlers, like `decodeAuthorizedExecutionRequest`, put the caller the connection authenticated in the request context (`admission.WithAuthenticatedCaller`), so the service checks it against the run's submitter.",
+			"A missing or different submitter returns the same `404 execution_not_found` error `fetchJob` returns for a job Nomad does not hold, so no allocation, log, stop or retention call follows for a caller that is not the run's submitter.",
+			"Fetch job summary and check the run submitter.",
+			"Fetch job summary and check the run submitter.",
+			"Fetch job summary and check the run submitter.",
+			"The selected R1 refinement hashes the compressed writer output, keeps and rechecks the candidate descriptor, verifies the installed winner, and exclusively publishes a bounded authenticated `result.commit.v2` record, which also binds the SHA-256 of the run submitter's SPIFFE ID and which a reader serves only to that submitter.",
+		},
+		".docs/execution_lifecycle/reliable_submit_operational_handoff.md": {
+			"The last item is in place for every run: the job the handoff projects names the delivery's bound claim caller as its run submitter, as an unkeyed Submit's job names its caller, and the lifecycle routes answer only that submitter (contracts.md section 4, run submitter).",
+		},
+		".docs/standing_rules/execution_admission_and_custody.md": {
+			"The record is result-byte eligibility plus the binding of the result to its run submitter, which a public result read checks against the caller (lifecycle contracts section 4, run submitter); it has no lifecycle, Coordinator or reliable-submit authority.",
+		},
+		".docs/system_overview/configuration.md": {
+			"authenticated `result.commit.v2` is private result-byte eligibility evidence plus the binding of the result to its run submitter, which `result` checks against the caller; it is not execution success, lifecycle truth or reliable-submit state; legacy unmarked finals, and finals with only a `result.commit.v1` record, stay unavailable",
+		},
+		".docs/system_overview/contracts.md": {
+			"ES answers status, logs, result and cancel only for the run's submitter, the caller that submitted it; any other caller gets the `execution_not_found` answer of a run that does not exist.",
+			"The submitter is recorded in the Nomad job's meta and in the retained-result record, not in an ES run store (`.docs/execution_lifecycle/contracts.md` section 4, run submitter)",
+		},
+		".docs/system_overview/remote_supported_host_alpha.md": {
+			"`revoke` does not stop or list the runs the caller already submitted.",
+			"ES answers the lifecycle routes of a run only to the caller that submitted it, so neither the revoked caller nor the operator's identity can cancel those runs through ES: the operator finds them by their run submitter in Nomad and stops the ones that must not finish there, as root on the host (runbook \"Governed Execution ES Revoke An Artifact Or Signer\", step 5).",
+			"This slice adds no quotas, run listing, CRL, OCSP, CA renewal in place (`init-ca --replace` needs every name revoked first), reload without restart, or user role beyond the existing allowlists: a `user/<name>` caller can do everything the AGS and ES allowlists permit any allowed caller to do.",
+			"Like every ES caller, it reads and cancels only the runs it submitted (`.docs/execution_lifecycle/contracts.md` section 4, run submitter).",
+		},
+		".runbooks/system/Governed Execution ES Remote Alpha User Identity.md": {
+			"**2026-12-10:** the revoke step says how to stop a revoked caller's runs, because ES now answers a run's lifecycle routes only to the caller that submitted it (reliable-submit wiring PR 6).",
+		},
+		".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md": {
+			"To find and stop the runs in step 5: the `nomad` command on the box.",
+			"ES has no route that lists runs, but each job it submits to Nomad records the run ID, the artifact digest and, for a run with mounts, the artifact digests of its mounts (task meta `run_id`, `artifact_digest` and `mount_artifact_digests`, the last one sorted and separated by commas) and the caller that submitted it, its run submitter (job meta `execution_substrate.run_submitter`; [es/admission/submit.go](../../es/admission/submit.go), functions `buildNomadJobSpec` and `nomadTaskMeta`).",
+			"ES answers a run's status, logs, result and cancel only to its run submitter, so a run that another caller submitted cannot be cancelled from the Mac: it is stopped on the box, below.",
+			"```bash sudo bash -s <<'SH' export NOMAD_ADDR=https://127.0.0.1:4646 NOMAD_CACERT=/etc/nomad.d/tls/ca.pem IFS= read -r NOMAD_TOKEN < /etc/execution-substrate/nomad-acl/observer-token [ -n \"$NOMAD_TOKEN\" ] || { echo \"no observer token\" >&2; exit 1; } export NOMAD_TOKEN NOMAD_NAMESPACE=es-submit-v1 listing=$(nomad job status) || { echo \"Nomad did not list the jobs\" >&2; exit 1; } count=0 rc=0 for job in $(printf '%s\\n' \"$listing\" | grep -oE '^exec-run-[0-9a-f]{16}'); do count=$((count + 1)) line=$(nomad job inspect -t '{{.Status}}{{range .TaskGroups}}{{range .Tasks}} {{index .Meta \"run_id\"}} {{index .Meta \"artifact_digest\"}}{{with index .Meta \"mount_artifact_digests\"}} {{.}}{{end}}{{end}}{{end}} {{with index .Meta \"execution_substrate.run_submitter\"}}{{.}}{{else}}no-submitter{{end}}' \"$job\") && allocations=$(nomad job allocs -t '{{range .}} {{.ClientStatus}}{{end}}' \"$job\") || { echo \"could not read $job\" >&2; rc=1; continue; } echo \"$line allocations:${allocations:- none}\" done echo \"ES jobs in Nomad: $count\" exit \"$rc\" SH ```",
+			"A run whose submitter is the operator's own identity, `spiffe://execution.internal/operator/local`, can be cancelled through ES, from the Mac.",
+			"Stop every other run on the box, as shown after the Mac command.",
+			"From the Mac, with the variables from \"What do I need?\" exported, cancel each run the operator submitted:",
+			"If the script stops with `execution_not_found` for a run the block above listed, the operator did not submit it: stop it on the box instead.",
+			"On the box, stop a run that another caller submitted, one run ID at a time (replace `<run id>`):",
+			"```bash sudo bash -s -- '<run id>' <<'SH' run_id=$1 [[ $run_id =~ ^run-[0-9a-f]{16}$ ]] || { echo \"not a run ID: $run_id\" >&2; exit 1; } export NOMAD_ADDR=https://127.0.0.1:4646 NOMAD_CACERT=/etc/nomad.d/tls/ca.pem IFS= read -r NOMAD_TOKEN < /etc/execution-substrate/nomad-acl/es-token [ -n \"$NOMAD_TOKEN\" ] || { echo \"no ES token\" >&2; exit 1; } export NOMAD_TOKEN NOMAD_NAMESPACE=es-submit-v1 nomad job stop -detach -yes \"exec-$run_id\" || { echo \"Nomad did not stop exec-$run_id\" >&2; exit 1; } SH ```",
+			"It uses ES's own Nomad token, which may write ES's jobs and nothing else, and stops the job the way an ES cancel does (Nomad keeps the stopped job; nothing is purged).",
+			"Expect one line, the ID of the evaluation Nomad made for the stop (a UUID such as `4e013278-eb8b-2dbf-f039-dc0a3301922d`), and exit 0:",
+			"Nomad has accepted the stop.",
+			"If it prints `not a run ID`, check the value; if it prints Nomad's error and `Nomad did not stop`, nothing was stopped: fix the error and run it again.",
+			"A cancel or a stop is a request to stop, not proof that the workload has stopped.",
+			"For a run cancelled from the Mac, run the same command with `DO_CANCEL=0 WAIT_FOR_TERMINAL=1` to wait until the status is terminal.",
+			"**2026-12-10:** step 5 for the run submitter rule (reliable-submit wiring PR 6):",
+			"ES now answers a run's lifecycle routes only to the caller that submitted it, so the operator can cancel through ES only the runs it submitted.",
+			"The listing prints each job's run submitter, and a new block stops any other caller's run on the box with ES's own Nomad token.",
+		},
+		"PLANS.md": {
+			"ES answers a run's status, logs, result and cancel only to the caller that submitted it, its run submitter, and every other caller as for a run that does not exist (`.docs/execution_lifecycle/contracts.md` section 4, run submitter).",
+		},
+	} {
+		document := compactText(mustRead(t, path))
+		listed := map[string]int{}
+		for _, sentence := range sentences {
+			listed[sentence]++
+		}
+		for sentence, want := range listed {
+			if got := strings.Count(document, sentence); got != want {
+				t.Errorf("%s says %q %d times, want %d", path, sentence, got, want)
+			}
+		}
 	}
 }
 
@@ -14389,6 +14554,7 @@ func operationalHandoffTables() []handoffContractTable {
 				{"MarkerDirectOwnerLost", "Known marker with canceled, failed or crashed owner before entry", "0", "NeverPost", "Possibly indefinite ambiguity"},
 				{"MarkerCASLoser", "Two marker commands, only the applied and directly acknowledged command eligible", "0", "NeverPost", "Current projection only"},
 				{"Provider404", "Qualified GET absence or any inconclusive evidence", "0", "PositiveObservationOnly", "Ambiguous, no negative terminal"},
+				{"RegistrationRefused", "Nomad answered the one POST of the applied marker with 401 or 403, recorded by operation 9", "0", "NeverPost", "Same run, provably not accepted, no receipt"},
 				{"AcceptedReplay", "Current caller and qualified equivalent retained original with an eligible ACTIVE or RETIRED key pair", "0", "ReceiptOnly", "Same immutable run and receipt without mutable admission, resolution, staging or provider"},
 				{"SyntheticAuthority", "Synthetic row, object, permit, borrow, marker or receipt", "0", "OccupancyOnly", "Unavailable across scope"},
 				{"PublicOrRouteOnly", "Public route/startup or route-level permission alone", "0", "Refuse", "Public keyed refusal and claim-scoped later gate"},
@@ -14403,6 +14569,7 @@ func operationalHandoffTables() []handoffContractTable {
 				{key: "FirstMarkerSender", evidence: "One synchronous direct bounded POST, consumed before entry", senders: "0"},
 				{key: "RedirectOrReplay", evidence: "Refuse redirect, retry and transport replay, including fallback", senders: "0"},
 				{key: "MissingOrRejected", evidence: "Preserve ambiguity on 404, collision, timeout or other inconclusive response", senders: "0"},
+				{key: "RegistrationRefused", evidence: "Record the refusal (operation 9) when Nomad answers the registration 401 or 403; never send it again", senders: "0"},
 				{key: "PositiveAcceptance", evidence: "Require qualified Job plus unique matching initial registration evaluation before receipt CAS", senders: "0"},
 			},
 		},
@@ -14505,7 +14672,7 @@ func TestOperationalSubmitHandoffContractSelection(t *testing.T) {
 	assertContainsAll(t, "retained state", state, "`operational_local_v2` / 3",
 		"including the removed `operational_local_v1` literal",
 		"Global caller/key occupation spans the table", "cannot be promoted, relabeled or republished as operational originals",
-		"Copy every field including physical rowid", "Marker is permanent", "No operations 6, 7, 9 or 10 on codec 5",
+		"Copy every field including physical rowid", "Marker is permanent", "No operations 6 or 7 on codec 5",
 		"`reliable_submit_operational_admission`, a STRICT table", "that can hold exactly one row",
 		"A codec-5 insert aborts unless an enabled admission row exists",
 		"operation kind is not 8 aborts unless an enabled admission row exists",
@@ -14742,6 +14909,7 @@ func operationalV2AssuranceOwnerRule(owner string) bool {
 	return strings.Contains(owner, "zero non-test references") &&
 		strings.Contains(owner, "exactly one view construction, in the install method of the state") &&
 		strings.Contains(owner, "exactly one construction of the\nadmission state, in its constructor, which `NewService` alone calls") &&
+		strings.Contains(owner, "exactly four\ncallers of `Service.fetchVerifiedNoncedTrustModel`: `Service.Initialize`,\n`Service.currentTrustModel`, the confirmation and the one function that\ninstalls the view") &&
 		strings.Contains(owner, "`es/admission/internal/admissionstate`, under that package's own read-write\nlock. `Service.mu` does not cover them.") &&
 		strings.Contains(owner, "It imports neither `reflect`, `unsafe` nor `C` and performs no I/O") &&
 		strings.Contains(owner, "Each is a struct whose only field is an unexported pointer\nto an unexported struct") &&
@@ -14958,12 +15126,12 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2Contract(t *testing.T) {
 		"Unknown variants fail closed", "Re-derivation of the reliable-submit Reopened redesign seam",
 		"schema 5 is unmerged, stays on the reopened seam and is not a Current invariant")
 	assertContainsAll(t, "durable admission row and operations", owner,
-		"SHA-256 over the label `ESOHADM1`", "Only the store mints a nonzero token",
-		"| Commission | Empty table: insert generation 1 with this digest.",
+		"SHA-256 over the label `ESOHADM3`", "Only the store mints a nonzero token",
+		"| Commission | Empty table: insert generation 1 with this digest and floor.",
 		"| Advance (expected generation g) | Row at generation g with a different digest, enabled or withdrawn",
 		"| Withdraw | Enabled row with the token's installation and epoch: write withdrawn.",
 		"Withdrawal sets the local latch first and then writes the durable row",
-		"advances the generation in the same epoch and does\nnot invalidate any original",
+		"advances the generation in the same\nepoch and does not invalidate any original",
 		"None of the three operations may run\ninside a writer turn",
 		"The digest covers trust, verifier and policy configuration",
 		"Confirmation is attempted at\nmost once per invocation and only at three points",
@@ -15363,6 +15531,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 		{"MissingNestedModuleRefusal", "a `go.mod` below the repository root"},
 		{"MissingBuildInputLimit", "the flags `-modfile` and `-overlay`"},
 		{"MissingConfirmationInventory", "exactly one reference to `Service.confirmOperationalAdmission`"},
+		{"MissingTrustFetchInventory", "callers of `Service.fetchVerifiedNoncedTrustModel`"},
 		{"MissingAdmissionTableWriterInventory", "Exactly three store functions contain a statement that"},
 		{"MissingFiniteGuardLimit", "not a general proof of aliases or"},
 	} {
@@ -15416,6 +15585,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 		{"PluginNotInventoried", "`unsafe`, `C` or `plugin` import in any production package fails a test", "`unsafe` or `C` import in any production package fails a test"},
 		{"NewVersionPasses", "a new version and a replacement each fail until the list is\nupdated", "a new version and a replacement pass without a change of the\nlist"},
 		{"RawPointerWithoutUnsafePasses", "does not import `unsafe` fails it", "does not import `unsafe` passes it"},
+		{"TrustFetchTwoCallers", "exactly four\ncallers of `Service.fetchVerifiedNoncedTrustModel`: `Service.Initialize`,\n`Service.currentTrustModel`, the", "exactly two\ncallers of `Service.fetchVerifiedNoncedTrustModel`:"},
 		{"RawPointerPlacedByDirective", "by the value's real position, not by the file and line that a\n`//line` or `/*line` directive names", "by the file and line that a\n`//line` or `/*line` directive names"},
 		{"AdjustedPositionReadsAllowed", "a test refuses the calls that read an adjusted position", "a test allows the calls that read an adjusted position"},
 		{"LineDirectivesAllowed", "another test refuses such a directive in every\nnon-test Go file", "such a directive is allowed in every\nnon-test Go file"},
@@ -15606,4 +15776,277 @@ func TestARSStorageCheckDocsContract(t *testing.T) {
 		assertContainsAll(t, check.path+" ARS storage check", text, check.required...)
 		assertContainsNone(t, check.path+" stale ARS storage check", text, stale...)
 	}
+}
+
+// Live trust (backlog SEC-1): ES asks EGS for the trust model at each
+// admission, so the documents that described a trust model loaded once at
+// startup say so, and none says the old rule.
+func TestLiveTrustIsDocumented(t *testing.T) {
+	boundaries := compactText(mustRead(t, ".docs/system_overview/boundaries.md"))
+	implementation := compactText(mustRead(t, ".docs/execution_lifecycle/implementation.md"))
+	admission := compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md"))
+	owner := compactText(mustRead(t, operationalHandoffOwnerDoc))
+	readme := compactText(mustRead(t, "README.md"))
+	runbook := compactText(mustRead(t, ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md"))
+	// Red-team pass D of PR #122 (RT122-1): the carry-over command refuses a
+	// backup's es.json that trusts a key anyone can sign with, with a refusal
+	// that says to move the backup out. Check 02 of PR #150 dropped the
+	// exception that read such a backup: no known host keeps one.
+	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
+	remote := compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"))
+	assertContainsAll(t, "carry-over refuses a backup that trusts a key anyone can sign with", configuration,
+		"A signing key backup's `es.json` that trusts a key anyone can sign with (`internal/knownkeys`), such as the AGS key the repository's example configurations published, which a host's first key rotation from it leaves in its backup, is refused too, since anyone could have sealed that backup's records; the command's refusal names the backup and says to move it out of the backups folder, not ES's step of giving the host its own key (red-team D of PR #122, RT122-1).")
+	assertContainsNone(t, "carry-over refuses a backup that trusts a key anyone can sign with", configuration,
+		"One exception, on purpose",
+		"publisher not authenticated",
+		"it accepts a known key")
+	// Check 02 of PR #150: the known-key rule keeps no temporary
+	// compatibility edge; one added later must change this pinned line.
+	knownKeyRule := compactDocSection(t, mustRead(t, ".docs/system_overview/contracts.md"),
+		"- `internal/knownkeys` owns only the definition of a known key", "### Reopened seams")
+	if _, edges, ok := strings.Cut(knownKeyRule, "### Temporary compatibility edges"); !ok ||
+		strings.TrimSpace(edges) != "- None. The rule refuses; it keeps no old key working." {
+		t.Fatalf("contracts.md section 3B's temporary compatibility edges are %q, want only \"- None. The rule refuses; it keeps no old key working.\"", edges)
+	}
+	assertContainsAll(t, "a rotation keeps what the carry-over reads", remote,
+		"Once the rotated host has run its smoke test, delete the backup's copies of `ags.json` and `egs.json`, since they hold the old private keys, and treat any later copy of `/etc/execution-substrate` as secret.",
+		"Keep the rest of the folder: the Revoke runbook's step 7 reads its `ars-index.json` and its `es.json`, which hold no private key, to carry over the revocations of the records this rotation retired.",
+		"Without that `ars-index.json` and `es.json`, a revocation of such a record lapses at the move to claims schema v2.",
+		"A backup whose `es.json` trusts the AGS key the repository's example configurations published, as a host's first rotation leaves it, is the exception: anyone could have sealed its records, so step 7 refuses it; delete that folder whole.",
+		"Once `ags.json` and `egs.json` are deleted, the folder can no longer be rolled back, and `check` and `apply` read only a finished rotation's records (`summary.json`, `rollback-started.json`, `rollback.json`), not its copies.")
+	assertContainsNone(t, "a rotation keeps what the carry-over reads", remote,
+		"delete the rotation's backup folder, since it holds the old private keys")
+	assertContainsAll(t, "ES and EGS boundaries", boundaries,
+		"Separate EGS-owned publication metadata remains outside the signed runtime-trust payload. ES asks EGS for the signed trust model when it starts and again for each admission, so every admission depends on EGS; EGS plays no part in a run after its admission.",
+		"- Trust model reading and verification at startup and for each admission",
+		"EGS supplies the signed TrustModel, at startup, for each admission, and again when the private path confirms it before a first effect;",
+		"The v2 trust model's signed `sequence`, EGS's `publication.update_revision`, only orders the trust answers ES accepts (`.docs/system_overview/contracts.md`, section 8); it is not a fact of any run.",
+		"- ES reads and verifies the v2 trust model when it starts and for each admission, and each admission enforces the answer to its own request; ES keeps the newest sequence it accepted and refuses older trust while it runs")
+	assertContainsNone(t, "ES and EGS boundaries", boundaries,
+		"EGS does not sit in the runtime execution path after ES has loaded and verified the trust model.",
+		"Startup-time trust model loading and verification",
+		"ES loads and verifies the trust model on startup")
+	assertContainsAll(t, "ES implementation", implementation,
+		"- the v2 trust model from EGS, asked for by this admission",
+		"- Runtime trust is read from EGS at startup and for each admission, with no cache and no timer. The newest sequence ES accepted lives only in memory, so a restarted ES accepts whatever sequence EGS signs.",
+		"no submit decision is re-derived after it except the trust check of step 13.",
+		"step 13's trust read is the one exception. 13. Read the trust model again through `currentTrustModel` (`Service.recheckTrustBeforeRegister`), after the tree's revalidation and immediately before the register, and judge the frozen main artifact and every mount (artifact digest and seal key ID) under that answer with `enforceTrustModel`. A revocation refuses with the code the first read would have given (403 `artifact_revoked`, `signer_revoked` or `signer_not_allowed`; 409 `mount_artifact_invalid` for a mount), and a failed or refused read with 503 `trust_model_unavailable`. Either way no job reaches Nomad and, as after every post-claim failure, the staged run root stays. 14. Submit the job once through `nomadClient.submitJob`.",
+		"- Its task meta records `run_id`, `artifact_digest`, `derivation_spec_digest` and `output_id`, and, for a run with mounts, `mount_artifact_digests`: the mounts' artifact digests, sorted, each once, separated by commas. The revocation runbook's step 5 lists runs by these digests.")
+	assertContainsNone(t, "ES implementation", implementation,
+		"13. Submit the job once through `nomadClient.submitJob`.",
+		"Runtime-trust state loaded from EGS at startup",
+		"Runtime-trust loading is startup-time initialization")
+	assertContainsAll(t, "ES admission model", admission,
+		"the EGS TrustModel answered for this admission and the ES local policy.",
+		"`trustModel *egscontract.RuntimeTrustPolicy` and `trustSequence int64`, the newest trust model the Service accepted;",
+		"| `Service.acceptTrustModel`, called by `Service.Initialize` and `Service.currentTrustModel` under the lock; `Service.Initialize` | `Service.acceptTrustModel`, `Service.installOperationalAdmission` | Admission service instance |",
+		"The v2 trust model's signed `sequence` only orders the trust answers ES accepts (`.docs/system_overview/contracts.md`, section 8); it is not a fact of any run.")
+	assertContainsNone(t, "ES admission model", admission, "startup-loaded EGS TrustModel")
+	assertContainsAll(t, "operational handoff and live trust", owner,
+		"and only when its lists equal the newest trust the Service has accepted on the ordinary path (`Service.Initialize` and each admission read the v2 route, `.docs/system_overview/contracts.md` section 8), so the view starts from the trust the ordinary path enforces.",
+		"When EGS's lists change later, the ordinary path enforces them at its next admission and the private path's next confirmation latches supersession.")
+	assertContainsNone(t, "operational handoff and live trust", owner,
+		"the trust `Service.Initialize` loaded from `GET /v1/trust-model`")
+	assertContainsAll(t, "README", readme,
+		`ES -->|"read trust<br/>(each admission)"| EGS`,
+		"checks them against the signed runtime trust that EGS publishes. ES asks EGS for that trust at each admission, so a revocation applies to the next request. Missing or corrupt evidence means the request is refused.")
+	assertContainsNone(t, "README", readme, "ES loads that trust once, when it starts.", "(at startup)")
+	assertContainsAll(t, "revocation runbook live trust steps", runbook,
+		"**A revocation takes effect once EGS restarts with the new list; ES needs no restart.** EGS reads its config file when it starts ([cmd/egs/main.go](../../cmd/egs/main.go)). ES asks EGS for its signed list at each prepare and submit and decides under that answer, and each submit asks EGS once more right before it hands its run to Nomad, so a request that the restarted EGS answers is refused (functions `currentTrustModel` and `recheckTrustBeforeRegister` in [es/admission/service.go](../../es/admission/service.go)). While EGS is down, ES refuses every request. Step 2 also raises `publication.update_revision` by one: a running ES refuses a changed list under a value it has already accepted, and then refuses every request until EGS serves a higher one ([.docs/system_overview/contracts.md](../../.docs/system_overview/contracts.md), section 8). The private reliable-submit path, which no production caller uses yet, never applies a new list while running: when EGS's list changes, it stops admitting and stays stopped until ES restarts and that path is commissioned or advanced again ([.docs/execution_lifecycle/reliable_submit_operational_handoff.md](../../.docs/execution_lifecycle/reliable_submit_operational_handoff.md), sections \"Admission content, digest, token and view\" and \"Freshness\").",
+		"# A running ES refuses changed lists under a sequence it has already # accepted, so every change raises publication.update_revision by one.",
+		"Expect `active`, and no `decode config` or `runtime_trust` error in the journal lines. The wait matters: a unit that exits on a bad config can still show `active` for a moment.",
+		"Expect `added; the file keeps its owner and mode`, then `publication.update_revision raised from <n> to <n+1>`, then the two lists with your entry at the end.",
+		"Requests that reach ES while EGS restarts fail with HTTP 503 and the code `trust_model_unavailable`, and can be sent again once EGS is up.",
+		"Expect the prepare to fail with HTTP 403 and the code `artifact_revoked` (or `signer_revoked` for a revoked key). A prepare that still succeeds means EGS did not restart after step 2, the host runs an ES older than the rule in \"What is it?\", or the value in the list is not the artifact digest or the key ID of that artifact's seal (failure table). A prepare that fails with HTTP 503 and `trust_model_unavailable` means ES refuses what EGS serves now (failure table).",
+		"| Step 2 exits with \"publication.update_revision is not a whole number from 1 to 9007199254740990, so it cannot be raised\" | `publication.update_revision` is missing, not a whole number, or at EGS's largest value. EGS refuses to start with the first two | Repair the file with the tool that wrote it; nothing was changed |",
+		"| Step 4 fails with HTTP 503 and `trust_model_unavailable` | ES refuses what EGS serves now. `journalctl -u es.service` names the reason on a line that starts with `es admission: trust model unavailable:` | If it says EGS served an older sequence once, while EGS restarted, a request read EGS just before the change: repeat step 4. If that line repeats, or it says other lists under a sequence ES already used, a tool other than steps 2 and 6 changed the file and lowered `publication.update_revision` or did not raise it, or the file holds a field such as `Publication` or `Update_Revision` whose name differs from a real one only in letter case, which EGS reads in its place, so raising the value again changes nothing: run the check below, which names such a field, then repair the file with the tool that wrote it, with the value above the sequence the line names, not with an editor, and repeat step 3. If EGS does not answer, check that `egs.service` is `active` |",
+		"If both are right, restart ES with `sudo systemctl restart es.service` and repeat step 4 |",
+		"| Step 4 still succeeds | EGS did not restart after the change, the value does not match, `egs.json` holds a field whose name differs from a real one only in letter case (EGS reads it as that field, and for each value both of them hold, the later one wins, so it can hide the revocation from EGS while steps 1 and 2 show it), or the host runs an ES older than the rule in \"What is it?\", which reads the list only when it starts | Run the check below: an `unknown field` line names such a field; repair the file with the tool that wrote it, not with an editor, and repeat step 3.",
+		"A digest added to `egs.json` is in effect once EGS restarts (step 3) for an ES that asks EGS at each request, and only once ES restarts after EGS for an older ES, which read the list only when it started. The command cannot tell which ES the host runs, so it asks `systemctl` whether `egs.service` and `es.service` are active and ES started after EGS, and asks the running EGS for the list it serves, with ES's client certificate, on the route ES reads (`GET /v2/trust-model`, with a fresh nonce). An EGS too old to serve that route answers 404; the command then exits 2 and says to upgrade EGS first. Once EGS has answered, it asks `systemctl` again: if EGS or ES restarted or changed state in between, the list it read may not be the one ES holds. It exits 0 only when every revoked digest in `egs.json` is carried over and in effect.",
+		// Red-team pass D of PR #122 (RT122-1): a backup that trusts a key
+		// anyone can sign with is refused, with one next action (check 02 of
+		// PR #150 dropped the exception that read it).
+		"If the `es.json` of a key rotation's backup trusts a key anyone can sign with, the command prints none of these lines: it prints `revocationcarryover: signing key backup <folder>: its es.json trusts a key anyone can sign with, so no record in it can be checked; move that folder out of <backups folder> and run this again` on standard error and exits 2.",
+		"A host's first key rotation leaves such a backup when the host trusted the AGS key the repository's example configurations published (`internal/knownkeys`; ES refuses to start with such a key): anyone could have sealed that backup's records, so the publisher a record names cannot be checked, and neither can the claims schema v2 digest that the command would derive from it.",
+		"Move that folder out of `/var/backups/execution-substrate-signing-keys`, or delete it whole ([.docs/system_overview/remote_supported_host_alpha.md](../../.docs/system_overview/remote_supported_host_alpha.md), section \"Remote Signing Key Rotation\"), and run the block again; a revoked digest whose record only that backup held is then `not found`.",
+		"If a key rotation backup that the command does not refuse (below) is kept elsewhere, put it back under `/var/backups/execution-substrate-signing-keys` (or pass its parent folder with `-signing-key-backups`) and run again. If no record exists anywhere, or only in a backup the command refuses, the revocation lapses at the upgrade:",
+		"2 when a config, the index, a backup, a unit's state or EGS's answer cannot be read, or a backup trusts a key anyone can sign with,",
+		"- `scripts/internal/revocationcarryover/published_key_backup_test.go` puts beside the host a key rotation's backup whose `es.json` trusts the published AGS key, as a host's first rotation leaves it (red-team pass D of PR #122), with the host's index retired into it: `TestRefusesABackupThatTrustsAKeyAnyoneCanSignWith` checks that, for that key, another known key, the published key in upper case and a key of small order, the command prints nothing on standard output and step 7's refusal on standard error, and exits 2, with and without `-rollback`; that once the folder is moved out, the revoked digest only it held is `not found` (exit 1), and `-allow-lapse` accepts its lapse (exit 0); and that when the host's own `es.json` trusts the published key, it exits 2 with ES's own refusal.",
+		"`TestRefusesWhatESsLoaderRefusesInItsParts` checks that the command refuses everything ES refuses in a backup's `es.json`, a key anyone can sign with with step 7's refusal and everything else with ES's words.",
+		"with another SHA-256, one changed hex character, an empty value, the placeholder left in, two lines whose first is a true line for another file, or no staged file, it runs nothing and exits 3;",
+		"a stand-in runs `shasum -a 256`, which checks the same lines and also has `--strict`.",
+		"- **2026-12-18:** red-team pass D of PR #122: step 7's command stopped on a key rotation's backup whose `es.json` trusts a key anyone can sign with, such as the published AGS key that a host's first rotation retires, with ES's refusal, which says to give the host its own key; it now names the backup and says to move it out, and step 7 says what follows (RT122-1). The root block checks `EXPECTED_SHA256` with `sha256sum --strict` (RT122-4).",
+		"- `to add: <digest> (carries over <old digest>, publisher <SPIFFE ID>, registry <name>)`: add `<digest>` with step 2 (`ACTION=add`, `KIND=artifact`, `VALUE=<digest>`). Add every such digest, restart EGS as in step 3 and then ES with `sudo systemctl restart es.service`, and run the command again.",
+		"- `not served: <digest> is in egs.json, but the list EGS serves does not hold it`: the digest was added after EGS last started. Restart EGS (step 3) and then ES (`sudo systemctl restart es.service`), and run the block again.",
+		"- This procedure edits the lists the current code reads. It is interim: the planned owner-policy work moves revocations out of `egs.json`.",
+		"- **2026-12-12:** ES asks EGS for the list at each prepare and submit (backlog SEC-1), so a revocation takes effect once EGS restarts and step 3 no longer restarts ES. Step 2 raises `publication.update_revision` by one with every change, because a running ES now refuses changed lists under an unchanged value. Step 7's command still requires ES to have started after EGS, because it cannot tell an older ES from a newer one.",
+		// Revocations in flight (backlog SEC1-i, SEC1-l): a submit's second
+		// trust read, the two-minute wait before step 5, and the mount digests
+		// step 5 lists.
+		"**From two minutes after EGS is active again with the new list, ES sends Nomad no new run of the revoked artifact or signer, but a Nomad that was slow or did not answer can still record a run ES sent it before.** A submit that the old EGS answered just before its restart can still be handing its run to Nomad: ES waits for that answer and then for Nomad at most `dependencies.execution_governance.timeout_seconds` plus `nomad.timeout_seconds`, which ES refuses to set above 60 seconds together, and Nomad can still record a run after ES has stopped waiting, for as long as Nomad was slow or did not answer: Nomad sets no limit of its own (in a test, a Nomad stopped while ES sent it a run recorded that run 2 minutes 10 seconds after ES had answered 503). So step 5 starts two minutes after step 3, and runs again if Nomad was slow, restarted or did not answer at any time since step 2.",
+		"Note the time this block finished: step 5 starts two minutes later, once ES sends Nomad no run that the old EGS answered (\"What is it?\"). Step 4 needs no wait.",
+		"Start this step two minutes after step 3, not earlier: until then a submit that the old EGS answered can still hand Nomad a run of the revoked artifact (\"What is it?\"). If Nomad was slow, restarted or did not answer at any time since step 2, run this step again two minutes after Nomad answers normally again: until then it can still record a run that ES sent it before. For a revoked signer, or an artifact whose runs must not finish, run it once more an hour later as well: a Nomad that answers reads while it commits slowly does not look slow.",
+		"- **Run outside the box, on 2026-12-18 (red-team pass A of PR #127):** a real Nomad 2.1.1 server, stopped with `SIGSTOP` while ES sent it a run, recorded that run 2 minutes 10 seconds after ES had answered 503 (ES's Nomad timeout was 3 seconds). That is why step 5 runs again after Nomad was slow or did not answer, not only after a restart.",
+		"`TestRevocationRunbookCheckKnowsEGSsFieldNames` checks that the check's names for the top of the file and for `publication` are exactly the fields EGS's config decodes.",
+		// Check 01 of PR #146 (C01-N2): the two sentences red-team A's
+		// repair reworded.
+		"Otherwise repeat step 3 and compare the value with the artifact digest or the evidence seal's key ID.",
+		"For step 1 it checks the four lines, and for the check every line it prints: an unknown field in each policy, at the top of the file and under `publication`, two at one level, names that differ from real ones only in letter case, with which EGS still starts, and a `publication` that is not an object, beside which the check still checks the lists.",
+		"It prints one line for each problem in the lists and each unknown field name at the top of the file, under `publication` or under `runtime_trust`, then `check finished`. An unknown field whose name differs from a real one only in letter case, such as `Runtime_Trust` or `Revoked_Artifacts`, is the dangerous one: EGS starts with it and reads it as that field, so it can hide a revocation or keep the old `update_revision`.",
+		"- **2026-12-18:** red-team pass A of PR #127: Nomad can record a run for as long as it was slow or did not answer, not only shortly after ES stops waiting, so step 5 runs again after Nomad was slow, restarted or unreachable, and once more an hour later for a revoked signer or an artifact whose runs must not finish (RT127-2). The check names unknown fields at the top of the file and under `publication`, and the row \"Step 4 still succeeds\" names a field that differs from a real one only in letter case, which EGS reads in place of it (RT127-3). The row for HTTP 503 says that one older-sequence line while EGS restarts is a request that read EGS just before the change (RT127-5).",
+		"each job it submits to Nomad records the run ID, the artifact digest and, for a run with mounts, the artifact digests of its mounts (task meta `run_id`, `artifact_digest` and `mount_artifact_digests`, the last one sorted and separated by commas) and the caller that submitted it, its run submitter (job meta `execution_substrate.run_submitter`; [es/admission/submit.go](../../es/admission/submit.go), functions `buildNomadJobSpec` and `nomadTaskMeta`).",
+		"Expect one line for each ES job Nomad still holds: its status (`pending`, `running` or `dead`), its run ID, its artifact digest, for a run with mounts its mount artifact digests separated by commas, its run submitter (`no-submitter` for a job an ES build from before run submitters submitted, during a rollback to one included), and `allocations:` with the client status of each of the job's allocations (`none` while Nomad has placed none), and then `ES jobs in Nomad:` with their number.",
+		// Red-team pass B of PR #107 (RT107-1): a stopped job shows `dead`
+		// while its workload still runs, so step 5 waits for the allocations.
+		"The job's status is what Nomad has been asked to do; an allocation's client status is what the Nomad client that runs it reports.",
+		"A job shows `dead` as soon as Nomad accepts a stop, while its workload can still run: Nomad gives it five seconds after the stop signal by default (ES sets no other kill timeout), and longer if the client cannot act on the stop.",
+		"A run's workload has ended only once each status after `allocations:` on its line is `complete` or `failed`.",
+		// Check 01 of PR #147 (C01-N2): `dead` with `allocations: none` has no
+		// statuses to wait for.
+		"A `dead` job whose line shows `allocations: none` was stopped before Nomad placed it, so it never ran: list once more a few seconds later to see that it stays so.",
+		"`lost` or `unknown` means Nomad has lost touch with the client that runs it: do not count that run as stopped until a later listing shows `complete` or `failed` for it.",
+		"Then run the listing block again until the run's line shows `dead` and each status after `allocations:` is `complete` or `failed`; `dead` alone shows only that Nomad accepted the stop.",
+		"ES counts an allocation that Nomad reports `lost` as terminal too, so check the run's line in the listing block as after a stop on the box.",
+		"- `TestRevokeRunbookStep5WaitsForTheWorkloadNotTheJobStatus` in the same file runs one job shaped like ES's, with two allocations, on a real Nomad 2.1.1 with ACLs and a Docker client, as a workload that ignores the stop signal, stops it with the box stop block and runs the listing block until the run's line says the workload has ended: the line never says so while Docker still runs the container, and it first shows the job `dead` with its allocations `running`, which is why step 5 waits for the allocations.",
+		"- **2026-12-18:** red-team pass B of PR #107: Nomad showed a stopped job `dead` about five seconds before its workload ended, so the listing prints each allocation's client status, and step 5 waits for `complete` or `failed` instead of `dead` (RT107-1); a `dead` job whose line shows `allocations: none` never ran (check 01 of PR #147).",
+		"`TestSubmitRecordsTheMountArtifactDigestsInTaskMeta` in `es/admission/submit_trust_recheck_test.go` checks that a run with mounts also records its mount artifact digests, sorted and each once, and a run without mounts no such key, and `TestRevocationRunbookStep5PrintsTheArtifactKeysSubmitWrites` that step 5's block prints all three keys.",
+		"- The other tests in `es/admission/submit_trust_recheck_test.go` hold a submit at one of its calls to ARS or Nomad, serve a revocation of its artifact, one of its mounts or its signer, and then let it go on: ES refuses it with the code \"What is it?\" names and registers nothing with Nomad, after exactly two trust reads. A failed or older answer at the second read refuses it with HTTP 503, and the second read comes after the payload is staged and before the register. `TestSubmitRegistersRightAfterTheTrustRecheck` reads `Submit`'s source: the statement before the second read is the staged tree's revalidation and the one after it the register, so ES waits for nothing else between them.",
+		"- `TestEGSAndNomadTimeoutsTogetherAreAtMostTheRevocationWaitAllows` in `es/config/config_test.go` checks that an ES that submits refuses a `dependencies.execution_governance.timeout_seconds` plus `nomad.timeout_seconds` above 60, which the two-minute wait relies on.",
+		"- `TestRevokeRunbookStep5BlocksListAndStopRunsOnARealNomad` in `es/app/revoke_runbook_step5_test.go` runs step 5's listing block, cut from this runbook, on a real Nomad 2.1.1 with ACLs holding three jobs shaped like ES's, and checks each line: a job with a run submitter and no mounts, one without a run submitter (`no-submitter`), and one with two mounts, whose mount artifact digests come, separated by a comma, between its artifact digest and its run submitter, and each line ends with `allocations: none`, as Nomad places none of them. With a stand-in for `nomad` first on `PATH` that refuses `job inspect` or `job allocs`, the block prints Nomad's error and `could not read` for each job, prints no line for it, and exits 1. It also runs the box stop block: it refuses the run IDs it must refuse and stops one run, which Nomad then keeps as stopped.",
+		"- **Run outside the box, on 2026-12-17:** step 5's `nomad job inspect` template, cut from this runbook before the mount digests met the run submitter in it, ran against Nomad 2.1.1 (a server only, over plain HTTP, without ACLs) holding two jobs shaped like ES's: for a job without mounts it printed nothing after the artifact digest, and for a job with two mounts it printed both mount artifact digests separated by a comma. The rest of the block did not change and did not run again. The template as it stands now, with the run submitter, was not run by hand; it runs in CI (above).",
+		"Cancel every `pending` or `running` run whose artifact digest or one of whose mount artifact digests is the revoked one. A run that an ES older than this rule submitted lists no mount artifact digests even when it has mounts: while such runs may still be `pending` or `running`, take their mounts from the callers' records, or also cancel every `pending` or `running` run that lists none.",
+		"- **2026-12-17:** each submit asks EGS for the list once more right before it hands its run to Nomad, so a revocation served while a submit is under way stops that submit; a submit that the old EGS answered can still reach Nomad for up to two minutes, so step 5 starts two minutes after step 3 (Duet's wave-4 report on revocations in flight, backlog SEC1-i). Step 5 also lists the artifact digests of a run's mounts, which ES now records in the task meta, because it could not find a run that mounts a revoked artifact (SEC1-l).",
+		// Step 7's command reads the v2 route, as ES does since SEC-1.
+		"Step 7's command asks EGS for the list on the v2 trust route, with a fresh nonce, as ES has done since SEC-1, which removed ES's reader of the v1 route; an EGS without that route answers 404, and the command says to upgrade EGS.",
+		"for each of 26 inputs it cannot read: missing or wrong EGS client settings in `es.json`, ES's missing client key, a root CA file without a certificate, a caller EGS refuses (403), a server name EGS's certificate does not hold, an EGS that does not listen, an EGS without the v2 trust route (404), an answer with a field ES does not read, trailing data, more than 256 KiB, a list EGS would refuse, an answer to another nonce, in another format or under sequence 0, a v1 answer, a redirect,")
+	assertContainsNone(t, "revocation runbook live trust steps", runbook,
+		"for each of 21 inputs it cannot read",
+		// Check 02 of PR #150: the exception that read a backup trusting a
+		// known key is gone.
+		"publisher not authenticated",
+		"the command accepts it only in a backup's `es.json`",
+		"If a key rotation backup is kept elsewhere,",
+		// From check 01 of PR #138: the 2026-12-17 run printed nothing after the
+		// artifact digest; the run submitter in the template is checked in CI only.
+		"for a job without mounts it printed the run submitter",
+		// Check 01 of PR #146 (C01-F1, C01-N1): a Nomad that was slow or
+		// did not answer can record a run later than two minutes, and EGS
+		// merges a case-variant object field by field.
+		"**A revocation is complete for new runs two minutes after EGS is active again with the new list.**",
+		"once no submit that the old EGS answered can still reach Nomad",
+		"the later of the two wins",
+		"so the first request after EGS's restart is refused",
+		"Cancel every `pending` or `running` run whose digest is the revoked one.",
+		"records the run ID and the artifact digest (task meta `run_id` and `artifact_digest`;",
+		"ES fetches EGS's signed list once, when it starts",
+		"as ES does when it starts.",
+		"Only then restart ES:",
+		"moves revocations out of `egs.json` and lets ES apply them without a restart.",
+		"ES refuses that spelling although EGS accepted it",
+		"on the box `egs.service` can be `active` after step 3 while ES refuses every request",
+		"can still record a run shortly after ES has stopped waiting",
+		"If Nomad restarted during those two minutes",
+		"Then run the listing block again until the run's line shows `dead`.",
+		"The Nomad block above then shows the job as `dead`.",
+		"If it says EGS serves an older sequence, or other lists")
+}
+
+// The v2 trust model and the trust floor of the reliable-submit admission row
+// (CP-ROLLBACK): the route and its signed shape in the EGS contract, the
+// operator's sequence in the configuration, the decision record, and what the
+// floor answers and leaves open in the owner document. Since backlog SEC-1 ES
+// reads the v2 route for each admission and refuses older trust while it runs.
+func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
+	contracts := compactDocSection(t, mustRead(t, ".docs/system_overview/contracts.md"), "## 8. EGS Policy Contract", "## 9. CGS Authorization Contract")
+	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
+	boundaries := compactDocSection(t, mustRead(t, ".docs/system_overview/boundaries.md"), "## 9. EGS boundary", "## 10. CGS boundary")
+	decisions := compactText(mustRead(t, ".docs/standing_rules/workstream_decisions.md"))
+	owner := compactText(mustRead(t, operationalHandoffOwnerDoc))
+	assertContainsAll(t, "EGS v2 trust model contract", contracts,
+		"`GET /v2/trust-model?nonce=<nonce>`",
+		"It is not the EGS v2 of the Workstream D governance design, and it leaves with the v1 route",
+		"`format`: exactly `execution-substrate.egs-trust-model/v2`",
+		"`sequence`: EGS's `publication.update_revision`, from 1 to 2^53-1",
+		"ES draws a new one for each request.",
+		"EGS answers 400 unless the raw query is exactly `nonce=` and the nonce, compared before anything decodes it",
+		"EGS authorizes the v2 route exactly as it authorizes `GET /v1/trust-model`, signs with the same key",
+		"The sequenced trust bytes of a v2 trust model are its signed bytes without the `nonce` key.",
+		"whose nonce is not the one it sent, whose sequence is out of range",
+		"Decoding is strict: an unknown field is refused.",
+		"- ES reads the trust model on the v2 route only, never on the v1 route. It asks when it starts, and does not start without a trust model it verifies. It asks again for each admission: each Prepare, each Submit and the resolution of each keyed handoff delivery decide under the answer to their own request, so a change of the lists reaches the next admission without an ES restart. Each Submit asks a second time after it has staged the run and immediately before it sends the job to Nomad, and judges the artifact and every mount again under that answer: a revocation that EGS serves while a Submit is under way refuses it with the code the first read would have given, and an answer ES refuses there refuses it with 503 `trust_model_unavailable`; either way ES registers no job with Nomad. `GET /health` asks the same way and reports the trust model loaded only when an admission would have accepted the answer. -",
+		"- ES keeps in memory the sequence and the lists of the newest trust model it has accepted. An answer under a higher sequence becomes the newest. An answer under that sequence must carry the same lists. An answer under a lower sequence is refused: a running ES does not go back to older trust. When EGS does not answer, or its answer breaks a rule of this section, the admission is refused with 503 `trust_model_unavailable` and ES logs the reason on one line. ES has no fallback, neither the v1 route nor lists it accepted earlier. ES waits for the trust model of each Prepare, each Submit and each `GET /health` at most `dependencies.execution_governance.timeout_seconds` or four fifths of `http.write_timeout_seconds`, whichever is shorter, at each of a Submit's two reads. A hung EGS therefore holds each Prepare and Submit for that wait (4 s with 5 s for both) before it is refused, and a slow EGS adds its delay to each Prepare and twice to each Submit. The write timeout runs from the moment ES has read the request headers, so a caller that sends its whole request at once receives the 503 of a hung first read, or `GET /health` its answer, before the write timeout closes the connection. A caller whose request body arrives later than the write timeout minus that wait after its headers (1 s with 5 s for both), and within the read timeout, gets no answer while EGS hangs. A Submit's second read comes after its calls to ARS and Nomad and its staging, so when those and the wait together pass the write timeout, the caller gets no answer while EGS hangs; ES has then sent Nomad no job. The keyed handoff's own trust reads, the confirmation of a delivery and the read that creates its admission view, wait for the EGS timeout only; that path has no caller yet. -",
+		"- Limits of this rule: the newest sequence lives only in memory, so a restarted ES accepts whatever sequence EGS signs; and a revocation stops no run that ES admitted before it. A Submit whose second read the old EGS answered before its restart can still send its job to Nomad until the EGS timeout plus `nomad.timeout_seconds` (together at most 60 s) after that restart, and Nomad can record the job after ES has stopped waiting, for as long as Nomad was slow or did not answer, with no limit of its own. So the revocation runbook waits two minutes after EGS's restart before it lists the runs to cancel, and lists them again after Nomad was slow, restarted or did not answer. ES's private reliable-submit path (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, \"Admission content, digest, token and view\" and \"Freshness\") also reads the v2 route, and keeps the sequence of the trust it admits under as a durable floor. -",
+		"The operator raises `publication.update_revision` by one with every change of `runtime_trust`",
+		"the v1 response keeps it unsigned.")
+	assertContainsNone(t, "EGS v2 trust model contract", contracts,
+		"Ordinary ES startup still reads `GET /v1/trust-model`.",
+		"Only ES's private reliable-submit path reads the v2 route",
+		"Nomad can record the job shortly after ES has stopped waiting")
+	assertContainsAll(t, "ES's wait for the trust model", configuration,
+		"- the trust read of each Prepare, each Submit and each `GET /health` waits for EGS at most `dependencies.execution_governance.timeout_seconds` or four fifths of `http.write_timeout_seconds`, whichever is shorter, so a caller that sends its whole request at once gets ES's answer before the write timeout closes the connection (`.docs/system_overview/contracts.md`, section 8) -")
+	// From check 02: the wait holds once the request has arrived, and the
+	// keyed handoff's own trust reads have no such limit.
+	assertContainsNone(t, "ES's wait for the trust model", configuration+" "+contracts,
+		"so the caller gets ES's answer before the write timeout closes the connection",
+		"so the caller receives the 503, or `GET /health` its answer, before the write timeout closes the connection",
+		// From the revocation-in-flight repair: a Submit reads twice, and
+		// only a hung first read is answered within the write timeout.
+		"a slow EGS adds its delay to each admission.",
+		"receives the 503, or `GET /health` its answer,",
+		"- each admission and each `GET /health` waits for EGS's trust model",
+		"ES waits for each such answer at most",
+		// From check 03: one fifth of the write timeout is the limit only
+		// when the EGS timeout is at least four fifths of it.
+		"one fifth of the write timeout or more after its headers",
+		// From check 01 of the revocation-in-flight repair: a Submit has
+		// already asked Nomad about its token when its second read
+		// refuses; what it never sends then is the job.
+		"sends Nomad nothing",
+		"sent Nomad nothing")
+	assertContainsNone(t, "EGS configuration of the sequence", configuration,
+		"plus the time Nomad takes to record a job ES stopped waiting for")
+	assertContainsAll(t, "EGS configuration of the sequence", configuration,
+		"only the v2 trust model signs `publication.update_revision`.",
+		"- when submit is configured, `dependencies.execution_governance.timeout_seconds` plus `nomad.timeout_seconds` must be at most 60: a Submit judges its artifacts under a second trust read immediately before it sends the job to Nomad, and the revocation runbook's two-minute wait after EGS's restart covers ES's wait for that read and for Nomad. Nomad sets no limit of its own on recording a job ES stopped waiting for, so the runbook lists the runs again after Nomad was slow or did not answer (`.docs/system_overview/contracts.md`, section 8) -",
+		"EGS signs it as the `sequence` of its v2 trust model (`.docs/system_overview/contracts.md`, section 8). A running ES refuses trust whose sequence is lower than the newest it has accepted, and ES's private reliable-submit path also refuses trust whose sequence is lower than the one it last admitted under. Raise it by exactly one with every change of `runtime_trust`, and never lower it: a lower value, or a changed `runtime_trust` under the same value, stops every admission of a running ES until EGS publishes a higher one, and a jump cannot be taken back.")
+	assertContainsAll(t, "EGS boundary of the v2 route", boundaries, "`GET /v2/trust-model`",
+		"when it commissions or advances its admission, where it refuses trust below its stored floor, and at each confirmation, where it compares the answer with its installed view")
+	assertContainsNone(t, "EGS boundary of the v2 route", boundaries,
+		"at each confirmation, and refuses a sequence below its stored floor")
+	assertContainsAll(t, "v2 trust model decision", decisions,
+		"- The v2 trust model is a behavior-changing slice on the EGS seam, versioned as D1c requires: EGS serves `GET /v2/trust-model` beside the unchanged v1 route, signing the v1 signer and artifact lists, a sequence taken from `publication.update_revision`, and the nonce ES sent with the request (`.docs/system_overview/contracts.md`, section 8). It answers the reliable-submit commissioning prerequisite `CP-ROLLBACK` (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, section 8). ES reads only it: at startup, for each admission and on its private reliable-submit path. `publication.update_revision` is signed there as the sequence and stays unsigned metadata in the v1 response. Its `v2` versions the trust-model resource and is not the EGS v2 of the Workstream D design. It carries no authorization, runtime-handoff or admission facts, and it leaves with the v1 route when a versioned Workstream D contract replaces EGS's current trust publication.",
+		"- Live trust (backlog SEC-1): each ES admission asks EGS for the v2 trust model and decides under that answer, so a revocation reaches the next admission without an ES restart. ES keeps the newest sequence it accepted in memory and refuses older trust while it runs; an EGS that does not answer, or an answer ES refuses, refuses the admission with 503 `trust_model_unavailable`. EGS is therefore a dependency of every admission. ES keeps no cache and no timer: a time-to-live of a few seconds would save one loopback request per admission and add a window in which a revoked artifact is still admitted, a clock and cache state (`.docs/system_overview/contracts.md`, section 8).")
+	assertContainsNone(t, "v2 trust model decision", decisions,
+		"Only ES's private reliable-submit path reads it; ordinary ES startup still reads the v1 route.")
+	assertContainsAll(t, "trust floor in the owner document", owner,
+		"Rollback and replay (`CP-ROLLBACK` in §8): a recorded v2 trust model answers another nonce and is refused",
+		"What no answer can show is a publication ES never receives",
+		"Answered for this path: EGS's v2 trust model (`GET /v2/trust-model`) signs a sequence and the caller's nonce",
+		"Open for the startup reference: ordinary startup and each ordinary admission read the v2 route and refuse older trust while ES runs, but keep no durable floor; the change that opens the store at startup checks the floor there. The revocation runbook raises `publication.update_revision` with each change of the lists.",
+		"Ordinary unkeyed Submit reads the trust model for each admission and refuses older trust while ES runs (`.docs/system_overview/contracts.md` section 8); it keeps no durable floor.",
+		"A fresh delivery sends one more trust request, outside the confirmation: its ordinary resolution reads the trust model as every admission does, decides under that answer and never confirms the view with it.",
+		"`Service.Initialize` cannot replace trust once a view is installed, including a fetch racing commission. An admission that accepts newer trust replaces the Service's own trust model, never the view, and an install it races is refused.",
+		"The floor refuses trust older than the floor from any source",
+		"So a higher sequence that a confirmation saw but no process advanced to is not a floor: if EGS returns to older trust that the floor still allows (the floor's own trust, or trust under a sequence between the floor and the seen one) before a restarted process advances, for example after its configuration is restored from an older copy, a restarted process admits that trust (commissions the floor's own trust, or advances to the other) and confirms it.",
+		"The revocation runbook therefore forbids restoring EGS to an older configuration or lowering `publication.update_revision`.",
+		"A higher sequence that a confirmation saw is not a floor either: if EGS returns to older trust that the floor still allows before a restarted process advances, the older trust is admitted and confirmed (operator rule in the revocation runbook).",
+		"Limit of this answer: the floor is the admitted sequence, so a higher sequence that a confirmation saw but no process advanced to is lost if EGS returns to trust older than that sequence before a restart")
+	assertContainsNone(t, "trust floor in the owner document", owner,
+		"The floor refuses older trust from any source",
+		"Ordinary unkeyed Submit is unchanged and still reads trust only at startup.",
+		"ordinary startup still reads `GET /v1/trust-model`")
+	runbook := compactText(mustRead(t, ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md"))
+	assertContainsAll(t, "revocation runbook operator rule", runbook,
+		"Never restore EGS to an older configuration and never lower `publication.update_revision`, for example by putting back an `egs.json` copied before a revocation.",
+		"ES's private reliable-submit path keeps as its floor only the sequence it has admitted, not a higher one it has only seen: if EGS serves older lists that ES's floor still allows (the lists it admitted, or lists under a sequence between those and the revocation's) before a restarted ES admits the revocation, that path admits them and treats them as current.",
+		"To undo a revocation, lift it with step 6 instead.")
+	assertContainsAll(t, "revocation runbook sequence note", runbook,
+		"Steps 2 and 6 raise `publication.update_revision` by one whenever they change the file, because ES refuses changed lists under an unchanged value (`.docs/system_overview/configuration.md`, EGS).")
+	assertContainsAll(t, "revocation runbook live trust", runbook,
+		"### 3. Restart EGS",
+		"ES needs no restart: its next prepare or submit asks EGS for the new list.")
+	assertContainsNone(t, "revocation runbook live trust", runbook,
+		"### 3. Restart EGS, then ES",
+		"A revocation takes effect only after EGS restarts and then ES restarts.",
+		"Steps 2 and 6 leave `publication.update_revision` as it is.")
 }

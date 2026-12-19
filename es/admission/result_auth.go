@@ -18,9 +18,9 @@ import (
 )
 
 const (
-	retainedResultRecordFileName = "result.commit.v1"
-	retainedResultRecordMaxBytes = 512
-	retainedResultRecordDomain   = "es-retained-result-commit-v1"
+	retainedResultRecordFileName = "result.commit.v2"
+	retainedResultRecordMaxBytes = 1024
+	retainedResultRecordDomain   = "es-retained-result-commit-v2"
 )
 
 // The key is service-private. The data/record subtree may be interfered with;
@@ -35,11 +35,14 @@ type retainedResultRecord struct {
 	storeID string
 	keyID   string
 	runID   string
-	root    custodyIdentity
-	run     custodyIdentity
-	final   custodyIdentity
-	length  uint64
-	digest  [sha256.Size]byte
+	// submitter is the SHA-256 of the run submitter's canonical SPIFFE ID
+	// (runSubmitter.digest).
+	submitter [sha256.Size]byte
+	root      custodyIdentity
+	run       custodyIdentity
+	final     custodyIdentity
+	length    uint64
+	digest    [sha256.Size]byte
 }
 
 func loadRetainedResultAuthenticator(cfg esconfig.ExecutionConfig) (*retainedResultAuthenticator, error) {
@@ -114,8 +117,8 @@ func validateRetainedResultKeyStat(st unix.Stat_t) error {
 }
 
 func (auth *retainedResultAuthenticator) encodeRecord(record retainedResultRecord) []byte {
-	payload := fmt.Sprintf("%s\nstore_id=%s\nkey_id=%s\nrun_id=%s\nroot=%s\nrun_dir=%s\nfinal=%s\nlength=%016x\nsha256=%x\n",
-		retainedResultRecordDomain, record.storeID, record.keyID, record.runID,
+	payload := fmt.Sprintf("%s\nstore_id=%s\nkey_id=%s\nrun_id=%s\nsubmitter_sha256=%x\nroot=%s\nrun_dir=%s\nfinal=%s\nlength=%016x\nsha256=%x\n",
+		retainedResultRecordDomain, record.storeID, record.keyID, record.runID, record.submitter,
 		formatRetainedResultIdentity(record.root), formatRetainedResultIdentity(record.run), formatRetainedResultIdentity(record.final),
 		record.length, record.digest)
 	mac := hmac.New(sha256.New, auth.key[:])
@@ -155,7 +158,7 @@ func (auth *retainedResultAuthenticator) verifyRecord(data []byte) (retainedResu
 	}
 	// Parse only after authentication; the record is already bounded above.
 	lines := strings.Split(string(payload), "\n")
-	if len(lines) != 10 || lines[9] != "" || lines[0] != retainedResultRecordDomain {
+	if len(lines) != 11 || lines[10] != "" || lines[0] != retainedResultRecordDomain {
 		return retainedResultRecord{}, errors.New("retained result commitment encoding is invalid")
 	}
 	storeID, err := retainedResultLine(lines[1], "store_id=")
@@ -170,23 +173,27 @@ func (auth *retainedResultAuthenticator) verifyRecord(data []byte) (retainedResu
 	if err != nil {
 		return retainedResultRecord{}, err
 	}
-	rootText, err := retainedResultLine(lines[4], "root=")
+	submitterText, err := retainedResultLine(lines[4], "submitter_sha256=")
 	if err != nil {
 		return retainedResultRecord{}, err
 	}
-	runText, err := retainedResultLine(lines[5], "run_dir=")
+	rootText, err := retainedResultLine(lines[5], "root=")
 	if err != nil {
 		return retainedResultRecord{}, err
 	}
-	finalText, err := retainedResultLine(lines[6], "final=")
+	runText, err := retainedResultLine(lines[6], "run_dir=")
 	if err != nil {
 		return retainedResultRecord{}, err
 	}
-	lengthText, err := retainedResultLine(lines[7], "length=")
+	finalText, err := retainedResultLine(lines[7], "final=")
 	if err != nil {
 		return retainedResultRecord{}, err
 	}
-	digestText, err := retainedResultLine(lines[8], "sha256=")
+	lengthText, err := retainedResultLine(lines[8], "length=")
+	if err != nil {
+		return retainedResultRecord{}, err
+	}
+	digestText, err := retainedResultLine(lines[9], "sha256=")
 	if err != nil {
 		return retainedResultRecord{}, err
 	}
@@ -205,7 +212,8 @@ func (auth *retainedResultAuthenticator) verifyRecord(data []byte) (retainedResu
 	if err != nil {
 		return retainedResultRecord{}, err
 	}
-	if len(lengthText) != 16 || !isLowerHex(lengthText) || len(digestText) != sha256.Size*2 || !isLowerHex(digestText) {
+	if len(lengthText) != 16 || !isLowerHex(lengthText) || len(digestText) != sha256.Size*2 || !isLowerHex(digestText) ||
+		len(submitterText) != sha256.Size*2 || !isLowerHex(submitterText) {
 		return retainedResultRecord{}, errors.New("retained result commitment values are invalid")
 	}
 	length, err := strconv.ParseUint(lengthText, 16, 64)
@@ -218,7 +226,13 @@ func (auth *retainedResultAuthenticator) verifyRecord(data []byte) (retainedResu
 	}
 	var digest [sha256.Size]byte
 	copy(digest[:], digestBytes)
-	record := retainedResultRecord{storeID: storeID, keyID: keyID, runID: runID, root: root, run: run, final: final, length: length, digest: digest}
+	submitterBytes, err := hex.DecodeString(submitterText)
+	if err != nil {
+		return retainedResultRecord{}, errors.New("retained result commitment submitter is invalid")
+	}
+	var submitter [sha256.Size]byte
+	copy(submitter[:], submitterBytes)
+	record := retainedResultRecord{storeID: storeID, keyID: keyID, runID: runID, submitter: submitter, root: root, run: run, final: final, length: length, digest: digest}
 	if !bytes.Equal(auth.encodeRecord(record), data) {
 		return retainedResultRecord{}, errors.New("retained result commitment is noncanonical")
 	}
