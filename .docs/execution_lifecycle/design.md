@@ -395,7 +395,10 @@ The unavailable contract-adapter foundation now selects the private request
 family identifiers for that future path: request schema
 `execution-substrate.reliable-submit-request/v1`, reliable contract
 `execution-substrate.reliable-submit/v1`, top-level discriminator
-`reliable_submit`, nested `contract`, and nested `submit_key`. It also selects
+`reliable_submit`, nested `contract`, and nested `submit_key` (the public keyed
+request names the schema and the contract in `schema` objects instead,
+[submit and recovery](submit_idempotency_correlation_and_recovery.md) section
+18). It also selects
 base64url-no-padding 32-byte submit-key syntax, domain-separated SHA-256
 caller/key safe-reference derivation from the exact authenticated SPIFFE URI,
 composite `ClaimID` construction through the committed pure-model constructor,
