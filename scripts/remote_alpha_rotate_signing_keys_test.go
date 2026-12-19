@@ -1542,6 +1542,11 @@ func TestSigningKeyRotationRefuses(t *testing.T) {
 		applyOnly bool
 		noReport  bool
 	}{
+		{"EGS's update_revision leaves no room for a rollback", func(h *rotationHost) {
+			h.edit("egs", func(d map[string]any) {
+				d["publication"].(map[string]any)["update_revision"] = egscontract.MaxTrustModelSequence - 1
+			})
+		}, "egs.json publication.update_revision is above 9007199254740989, so the rotation and a rollback of it have no higher value EGS signs", false, false},
 		{"ES trusts another provenance key", func(h *rotationHost) {
 			h.edit("es", func(d map[string]any) {
 				d["verification"].(map[string]any)["provenance"].(map[string]any)["key_id"] = "ags-other"

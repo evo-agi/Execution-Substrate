@@ -974,6 +974,11 @@ def consistency_problems(docs):
     if not isinstance(publication, dict) or not isinstance(publication.get("update_revision"), int) \
             or isinstance(publication.get("update_revision"), bool) or publication["update_revision"] < 1:
         problems.append("egs.json has no positive publication.update_revision")
+    elif publication["update_revision"] > MAX_UPDATE_REVISION - 2:
+        # The rotation writes one above it and a rollback two above it
+        # (egs_rollback_copy), each a value EGS must still sign.
+        problems.append(f"egs.json publication.update_revision is above {MAX_UPDATE_REVISION - 2}, "
+                        "so the rotation and a rollback of it have no higher value EGS signs")
     try:
         rules = grant_rules(docs["es"])
     except Refusal as exc:

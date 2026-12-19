@@ -8489,7 +8489,9 @@ not do.
   `workload_identity_binding` is not exactly AGS's;
 - EGS's `runtime_trust.signer_policy` has a field other than
   `allowed_signers` and `revoked_signers`, does not allow AGS's key ID, or
-  EGS has no positive `publication.update_revision`;
+  EGS has no positive `publication.update_revision` or one above
+  9007199254740989, which leaves no two higher values EGS signs for the
+  rotation and a rollback of it;
 - a rule of ES's `admission_policy.workload_grants` names a
   `signer_key_id` other than AGS's key ID;
 - ARS's index (`storage.index_file` of `ars.json`) is not a regular file
