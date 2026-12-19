@@ -280,6 +280,7 @@ func newRotationE2EHost(t *testing.T) *rotationE2EHost {
 	}
 	var esDoc map[string]any
 	if err := json.Unmarshal(mustMarshalJSON(t, esconfig.Config{
+		State:         esconfig.StateConfig{Dir: newESStateFolder(t)},
 		HTTP:          esconfig.HTTPConfig{BindAddress: "127.0.0.1", Port: h.ports["es"], ReadTimeoutSeconds: 5, WriteTimeoutSeconds: 5, ShutdownTimeoutSeconds: 5},
 		TLS:           esconfig.TLSConfig{CertFile: fixture.esServerCertPath, KeyFile: fixture.esServerKeyPath, ClientCAFile: fixture.clientCAPath},
 		Security:      esconfig.SecurityConfig{BootstrapIssuerCommonName: fixture.bootstrapCACN},

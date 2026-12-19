@@ -358,6 +358,14 @@ func (s *Service) installOperationalAdmission(ctx context.Context, d *operationa
 	if err != nil {
 		return errOperationalAdmissionCommission
 	}
+	// The answer passes the trust floor first, which stores a higher
+	// sequence before the row below can name it.
+	s.mu.Lock()
+	floorErr := s.holdTrustFloorOf(ctx, served, sequence)
+	s.mu.Unlock()
+	if floorErr != nil {
+		return errOperationalAdmissionCommission
+	}
 	content, digest, floor, ok := sequencedOperationalAdmission(content, served, sequence)
 	if !ok {
 		return errOperationalAdmissionCommission
@@ -448,6 +456,18 @@ func (s *Service) confirmOperationalAdmission(ctx context.Context) {
 	started := time.Now()
 	trust, sequence, err := s.fetchVerifiedNoncedTrustModel(ctx)
 	if err != nil {
+		return
+	}
+	// The answer passes the trust floor, which stores a higher sequence. An
+	// answer older than the floor confirms nothing: it is not the newest
+	// trust this installation has seen. Nor does one the floor could not
+	// judge. Any other answer goes on to the comparison, so other lists
+	// under the floor's sequence, or a higher sequence the floor could not
+	// store, latch supersession as before.
+	s.mu.Lock()
+	floorErr := s.holdTrustFloorOf(ctx, trust, sequence)
+	s.mu.Unlock()
+	if errors.Is(floorErr, errTrustOlderThanFloor) || errors.Is(floorErr, errTrustFloorUnreadable) {
 		return
 	}
 	s.operational.Confirm(s, view, trust, sequence, started)

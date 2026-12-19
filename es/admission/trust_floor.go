@@ -1,0 +1,139 @@
+package admission
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"log"
+
+	egscontract "execution-substrate/egs/contract"
+	esconfig "execution-substrate/es/config"
+	"execution-substrate/es/controlstate"
+)
+
+var (
+	// errTrustOlderThanFloor marks a verified trust answer under a sequence
+	// lower than the trust floor.
+	errTrustOlderThanFloor = errors.New("trust older than the floor")
+	// errTrustFloorUnreadable marks an answer that could not be judged,
+	// because the stored floor could not be read again after a failed raise.
+	errTrustFloorUnreadable = errors.New("the trust floor could not be read")
+)
+
+// trustFloorRefusal is a refusal of the trust floor: its text is the one
+// line ES logs, and kind, when set, is what errors.Is matches.
+type trustFloorRefusal struct {
+	kind error
+	text string
+}
+
+func (r trustFloorRefusal) Error() string { return r.text }
+
+func (r trustFloorRefusal) Is(target error) bool { return r.kind != nil && target == r.kind }
+
+// openTrustFloor opens the installation database that state.dir names and
+// reads its trust floor. ES does not start without it: a database that ES
+// made again by itself after a loss would start at the lowest floor and
+// accept trust it had already left behind
+// (.docs/system_overview/contracts.md, section 8, "Trust floor").
+func openTrustFloor(cfg esconfig.StateConfig) (controlstate.Store, controlstate.Floor, error) {
+	if cfg.Dir == "" {
+		return nil, controlstate.Floor{}, errors.New("state.dir is not set: ES keeps its trust floor there; set it and run `es state init` once (.docs/system_overview/configuration.md, \"state\")")
+	}
+	ctx := context.Background()
+	store, err := controlstate.Open(ctx, cfg.Dir)
+	if errors.Is(err, controlstate.ErrNotFound) {
+		return nil, controlstate.Floor{}, fmt.Errorf("state.dir %s holds no installation database: on a new host run `es state init`; after a loss or a restore follow the restore rule (.docs/system_overview/configuration.md, \"state\")", cfg.Dir)
+	}
+	if err != nil {
+		return nil, controlstate.Floor{}, fmt.Errorf("open the installation database in state.dir %s: %w", cfg.Dir, err)
+	}
+	installation, err := store.Installation(ctx)
+	if err == nil {
+		var floor controlstate.Floor
+		if floor, err = store.Floor(ctx, controlstate.FloorTrustSequence); err == nil {
+			log.Printf("es state: installation %x, epoch %d, trust floor sequence %d", installation.ID[:8], installation.Epoch, floor.Value)
+			return store, floor, nil
+		}
+	}
+	_ = store.Close()
+	return nil, controlstate.Floor{}, fmt.Errorf("read the installation database in state.dir %s: %w", cfg.Dir, err)
+}
+
+// setTrustFloor makes floor the Service's copy of the stored trust floor.
+func (s *Service) setTrustFloor(floor controlstate.Floor) {
+	s.trustSequence = floor.Value
+	s.trustLists = floor.Digest
+	s.trustListsKnown = floor.DigestKnown
+	s.trustFloorRevision = floor.Revision
+	s.trustFloorStale = false
+}
+
+// trustListsDigest is the SHA-256 of the canonical bytes of trust lists, as
+// the trust floor stores them.
+func trustListsDigest(trust egscontract.RuntimeTrustPolicy) ([32]byte, error) {
+	canonical, err := trust.CanonicalBytes()
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return sha256.Sum256(canonical), nil
+}
+
+// holdTrustFloorOf is holdTrustFloor for an answer's lists.
+func (s *Service) holdTrustFloorOf(ctx context.Context, served egscontract.RuntimeTrustPolicy, sequence int64) error {
+	lists, err := trustListsDigest(served)
+	if err != nil {
+		return fmt.Errorf("EGS served trust lists ES cannot encode: %w", err)
+	}
+	return s.holdTrustFloor(ctx, sequence, lists)
+}
+
+// holdTrustFloor is the one rule of the trust floor, for every trust read
+// of this Service. An answer under a sequence lower than the floor is
+// refused. An answer under the floor's sequence is accepted only with the
+// lists the floor names; a floor that names none, after a restore, accepts
+// no answer under its own sequence. An answer under a higher sequence is
+// accepted only once the installation database has stored it, with its
+// lists, as the new floor. When that write fails, or its outcome is unknown,
+// the answer is refused and the stored floor is read again before the next
+// answer is judged. The caller holds Service.mu.
+func (s *Service) holdTrustFloor(ctx context.Context, sequence int64, lists [32]byte) error {
+	if s.trustFloorStale {
+		floor, err := s.trustFloor.Floor(ctx, controlstate.FloorTrustSequence)
+		if err != nil {
+			return trustFloorRefusal{errTrustFloorUnreadable, fmt.Sprintf("read ES's trust floor again after a failed write: %v; if this line repeats, restart ES", err)}
+		}
+		s.setTrustFloor(floor)
+	}
+	switch {
+	case sequence < s.trustSequence:
+		// A request whose answer EGS signed just before an update can reach
+		// this line after another request adopted the update: once is that
+		// race, and the request can be sent again. A repeat is EGS itself.
+		return trustFloorRefusal{errTrustOlderThanFloor, fmt.Sprintf("EGS served trust sequence %d, older than sequence %d, ES's trust floor; "+
+			"if this line repeats, set EGS's update_revision above %d and restart EGS", sequence, s.trustSequence, s.trustSequence)}
+	case sequence == s.trustSequence && !s.trustListsKnown:
+		return fmt.Errorf("EGS served trust sequence %d, the sequence of ES's trust floor, which names no lists since the floor was set by hand: "+
+			"set EGS's update_revision above %d and restart EGS", sequence, sequence)
+	case sequence == s.trustSequence:
+		if lists != s.trustLists {
+			return fmt.Errorf("EGS serves other trust lists under sequence %d, the sequence of ES's trust floor, which ES accepted with other lists: "+
+				"raise EGS's update_revision and restart EGS", sequence)
+		}
+		return nil
+	}
+	if s.trustFloor != nil {
+		floor, err := s.trustFloor.RaiseFloor(ctx, controlstate.FloorTrustSequence, s.trustFloorRevision, sequence, lists)
+		if err != nil {
+			s.trustFloorStale = true
+			return fmt.Errorf("store trust sequence %d as ES's trust floor: %w", sequence, err)
+		}
+		s.setTrustFloor(floor)
+		return nil
+	}
+	s.trustSequence = sequence
+	s.trustLists = lists
+	s.trustListsKnown = true
+	return nil
+}

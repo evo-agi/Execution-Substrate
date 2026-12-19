@@ -249,7 +249,7 @@ func TestAdmissionNeverGoesBackToAnOlderTrustSequence(t *testing.T) {
 
 func TestStartupAcceptsWhatEGSServesAndAdmissionsMoveOnFromIt(t *testing.T) {
 	f := newAdmissionTrustFixture(t)
-	f.service.trustModel, f.service.trustSequence = nil, 0
+	startFresh(f.service)
 	f.egs.serveAt(f.trust, 9)
 	if err := f.service.Initialize(context.Background()); err != nil {
 		t.Fatal(err)
@@ -262,7 +262,7 @@ func TestStartupAcceptsWhatEGSServesAndAdmissionsMoveOnFromIt(t *testing.T) {
 
 	t.Run("a startup EGS cannot serve fails", func(t *testing.T) {
 		g := newAdmissionTrustFixture(t)
-		g.service.trustModel, g.service.trustSequence = nil, 0
+		startFresh(g.service)
 		g.egs.failing(true)
 		if err := g.service.Initialize(context.Background()); err == nil {
 			t.Fatal("startup succeeded without a trust model")
@@ -388,8 +388,10 @@ func TestAcceptTrustModelRefusesListsItCannotEncode(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			held := snapshotRuntimeTrustModel(c.held)
-			s := &Service{trustModel: &held, trustSequence: 4}
-			if err := s.acceptTrustModel(c.served, 4); err == nil {
+			// The floor names lists by their digest, so held lists that cannot
+			// be encoded stand for a floor that names other lists.
+			s := &Service{trustModel: &held, trustModelSequence: 4, trustSequence: 4, trustListsKnown: true}
+			if err := s.acceptTrustModel(context.Background(), c.served, 4); err == nil {
 				t.Fatal("accepted lists it cannot encode under the sequence it holds")
 			}
 			if s.trustModel != &held || s.trustSequence != 4 {
@@ -503,7 +505,7 @@ func TestATrustReadEndsWhenItsCallerGoesAway(t *testing.T) {
 			return nil
 		},
 		"startup": func(f *admissionTrustFixture, ctx context.Context) error {
-			f.service.trustModel, f.service.trustSequence = nil, 0
+			startFresh(f.service)
 			if err := f.service.Initialize(ctx); err == nil {
 				return errors.New("startup succeeded while EGS hangs")
 			}

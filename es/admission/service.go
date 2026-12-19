@@ -33,6 +33,7 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	"execution-substrate/es/admission/internal/admissionstate"
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/es/controlstate"
 	"execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/observability"
@@ -441,13 +442,34 @@ type Service struct {
 	// has no release, and its admission content has no digest.
 	operationalRelease string
 
+	// trustFloor is the port to the trust floor in the installation
+	// database (es/controlstate). NewService opens it and sets it once. A
+	// Service made without NewService, as tests make them, has none and
+	// keeps its floor in memory only.
+	trustFloor controlstate.Store
+
 	mu sync.RWMutex
-	// trustModel and trustSequence are the trust lists and the sequence of
-	// the newest trust model this Service has accepted from EGS: a later
-	// answer must carry a higher sequence, or this sequence with these lists
-	// (currentTrustModel). They live as long as the process.
-	trustModel    *egscontract.RuntimeTrustPolicy
-	trustSequence int64
+	// trustModel and trustModelSequence are the trust lists and the sequence
+	// of the newest trust model an admission, Initialize or GET /health
+	// accepted (acceptTrustModel); the keyed handoff's admission content is
+	// made from the lists. The floor below can be higher: the keyed handoff's
+	// own reads raise it without replacing these lists.
+	trustModel         *egscontract.RuntimeTrustPolicy
+	trustModelSequence int64
+	// trustSequence, trustLists and trustListsKnown are the trust floor as
+	// this Service last read or stored it (holdTrustFloor): the highest
+	// sequence any of its trust reads accepted, and the SHA-256 of the
+	// canonical bytes of the lists that came with it. After a restore the
+	// stored floor names no lists, and only a higher sequence is accepted.
+	// trustFloorRevision is the stored floor's revision, which the next raise
+	// compares; trustFloorStale says that a raise failed or its commit is
+	// unknown, so the stored floor is read again before the next answer is
+	// judged.
+	trustSequence      int64
+	trustLists         [32]byte
+	trustListsKnown    bool
+	trustFloorRevision int64
+	trustFloorStale    bool
 	// Private operational authority is commissioned only by the unwired handoff.
 	// trustModelVerified and trustModelOwner say that this Service loaded and
 	// verified its trust model itself; Service.mu protects them.
@@ -606,6 +628,13 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 		}
 	}
 
+	// The installation database is opened last, so that a refusal above
+	// never leaves its lock held.
+	trustFloor, floor, err := openTrustFloor(cfg.State)
+	if err != nil {
+		return nil, err
+	}
+
 	service := &Service{
 		cfg:                        cfg,
 		resultAuth:                 resultAuth,
@@ -617,9 +646,21 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 		nomadClient:                nomadClient,
 		admissionPolicyEvaluator:   admissionPolicyEvaluatorFromConfig(cfg.AdmissionPolicy),
 		operationalRelease:         operationalReleaseOf(debug.ReadBuildInfo, runningExecutableSHA256),
+		trustFloor:                 trustFloor,
 	}
+	service.setTrustFloor(floor)
 	service.operational = admissionstate.New(service)
 	return service, nil
+}
+
+// Close releases the installation database. The Service refuses every
+// admission afterwards, since it can no longer store a raised floor or read
+// it again.
+func (s *Service) Close() error {
+	if s == nil || s.trustFloor == nil {
+		return nil
+	}
+	return s.trustFloor.Close()
 }
 
 func validateExecutionRuntimeInputs(cfg esconfig.ExecutionConfig) error {
@@ -661,9 +702,10 @@ func (s *Service) Initialize(ctx context.Context) error {
 		s.mu.Unlock()
 		return fmt.Errorf("private operational authority was commissioned during trust load")
 	}
-	// On the fresh Service that Initialize expects, no verified answer is
-	// refused here: every sequence EGS signs is at least 1.
-	if err := s.acceptTrustModel(served, sequence); err != nil {
+	// An answer under a sequence lower than the stored floor, or under the
+	// floor's sequence with other lists, is refused here, and ES does not
+	// start.
+	if err := s.acceptTrustModel(ctx, served, sequence); err != nil {
 		s.mu.Unlock()
 		return err
 	}
@@ -742,37 +784,32 @@ func (s *Service) currentTrustModel(ctx context.Context) (egscontract.RuntimeTru
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.acceptTrustModel(served, sequence); err != nil {
+	if err := s.acceptTrustModel(ctx, served, sequence); err != nil {
 		return egscontract.RuntimeTrustPolicy{}, err
 	}
 	return snapshotRuntimeTrustModel(served), nil
 }
 
-// acceptTrustModel compares a verified answer with the newest trust model
-// this Service has accepted. An answer under a higher sequence becomes the
-// newest. An answer under the newest sequence must carry the same lists. An
-// answer under a lower sequence is refused: ES does not go back to older
-// trust while it runs. The caller holds Service.mu.
-func (s *Service) acceptTrustModel(served egscontract.RuntimeTrustPolicy, sequence int64) error {
-	switch {
-	case sequence < s.trustSequence:
-		// A request whose answer EGS signed just before an update can reach
-		// this line after another request adopted the update: once is that
-		// race, and the request can be sent again. A repeat is EGS itself.
-		return fmt.Errorf("EGS served trust sequence %d, older than sequence %d, which this ES already used; "+
-			"if this line repeats, set EGS's update_revision above %d and restart EGS", sequence, s.trustSequence, s.trustSequence)
-	case sequence == s.trustSequence:
-		held, heldErr := s.trustModel.CanonicalBytes()
-		next, nextErr := served.CanonicalBytes()
-		if heldErr != nil || nextErr != nil || !bytes.Equal(held, next) {
-			return fmt.Errorf("EGS serves other trust lists under sequence %d, which this ES already used with its own lists: "+
-				"raise EGS's update_revision and restart EGS", sequence)
-		}
+// acceptTrustModel judges a verified answer against the trust floor
+// (holdTrustFloor), which stores a higher sequence before anything uses it,
+// and then makes its lists the newest ones this Service accepted. The
+// caller holds Service.mu.
+func (s *Service) acceptTrustModel(ctx context.Context, served egscontract.RuntimeTrustPolicy, sequence int64) error {
+	lists, err := trustListsDigest(served)
+	if err != nil {
+		return fmt.Errorf("EGS served trust lists ES cannot encode: %w", err)
+	}
+	if err := s.holdTrustFloor(ctx, sequence, lists); err != nil {
+		return err
+	}
+	// The floor passed, so an answer under the sequence of the held lists
+	// carries those lists, and the held lists stay as they are.
+	if s.trustModel != nil && sequence <= s.trustModelSequence {
 		return nil
 	}
 	accepted := snapshotRuntimeTrustModel(served)
 	s.trustModel = &accepted
-	s.trustSequence = sequence
+	s.trustModelSequence = sequence
 	return nil
 }
 

@@ -706,6 +706,7 @@ func newExecutionRootStartupTestConfig(t *testing.T, stagingRoot string, results
 			RuntimeSupportBinary:       runtimeSupportPath,
 			SPIREWorkloadAPISocketPath: filepath.Join(configDir, "spire", "spire-agent.sock"),
 		},
+		State: esconfig.StateConfig{Dir: newTestStateDir(t)},
 	}
 }
 

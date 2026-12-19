@@ -36,6 +36,17 @@ type Config struct {
 	WorkloadVaultAuth WorkloadVaultAuthConfig `json:"workload_vault_auth"`
 	Nomad             NomadConfig             `json:"nomad,omitempty"`
 	Execution         ExecutionConfig         `json:"execution,omitempty"`
+	// State names the folder of ES's installation database, which holds the
+	// trust floor (.docs/system_overview/configuration.md, "state"). The
+	// loader accepts a config without it; ES does not start without it.
+	State StateConfig `json:"state,omitempty"`
+}
+
+type StateConfig struct {
+	// Dir is the absolute path of a folder that ES's user owns and that
+	// neither its group nor others can enter. `es state init` makes the
+	// installation database in it.
+	Dir string `json:"dir"`
 }
 
 type HTTPConfig struct {
@@ -345,8 +356,44 @@ func (c Config) Validate() error {
 			return err
 		}
 	}
+	if err := c.State.Validate("state", c); err != nil {
+		return err
+	}
 
 	return nil
+}
+
+// Validate accepts an empty dir, which the loader allows and ES refuses at
+// start (admission.NewService), and otherwise an absolute, clean path that
+// is neither inside nor around an execution root.
+func (c StateConfig) Validate(field string, cfg Config) error {
+	if c.Dir == "" {
+		return nil
+	}
+	if !filepath.IsAbs(c.Dir) || filepath.Clean(c.Dir) != c.Dir {
+		return fmt.Errorf("%s.dir must be an absolute path without a trailing slash, \".\" or \"..\"", field)
+	}
+	if cfg.SubmitConfigured() {
+		for _, root := range []struct{ name, path string }{
+			{"execution.staging_root_dir", cfg.Execution.StagingRootDir},
+			{"execution.results_root_dir", cfg.Execution.ResultsRootDir},
+		} {
+			if pathWithin(c.Dir, root.path) || pathWithin(root.path, c.Dir) {
+				return fmt.Errorf("%s.dir must be outside %s, and %s outside it", field, root.name, root.name)
+			}
+		}
+	}
+	return nil
+}
+
+// pathWithin reports whether path is base or a path below it, by name.
+func pathWithin(path, base string) bool {
+	base = filepath.Clean(strings.TrimSpace(base))
+	if base == "." || base == "" {
+		return false
+	}
+	rel, err := filepath.Rel(base, filepath.Clean(path))
+	return err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))))
 }
 
 func (c AuthorizationConfig) Validate(field string) error {
