@@ -4,6 +4,7 @@ import (
 	"encoding"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"os"
 	"reflect"
@@ -102,41 +103,12 @@ func jsonFieldPaths(prefix string, t reflect.Type) []string {
 // payload digests, changes what a revocation covers, and the revocation
 // runbook ("What is it?") must say so before this list is updated.
 func TestSignedTrustModelHoldsOnlyTheListsTheRevocationRunbookCovers(t *testing.T) {
-	model := reflect.TypeOf(contract.NoncedTrustModel{})
-	if writesItsOwnJSON(model) {
-		t.Fatalf("the signed trust model writes or reads its own JSON, so its fields no longer say what it holds; check what a revocation covers in the revocation runbook (%s, \"What is it?\") and this test", revocationRunbookPath)
-	}
-	got := jsonFieldPaths("", model)
-	slices.Sort(got)
-	if !slices.Equal(got, trustModelFields) {
-		t.Errorf("the signed trust model has the fields\n%s\nwant\n%s\nA new field may change what a revocation covers: say in the revocation runbook (%s, \"What is it?\") what it covers, then update this list.",
-			strings.Join(got, "\n"), strings.Join(trustModelFields, "\n"), revocationRunbookPath)
-	}
-	// The bytes EGS signs are built by their own structs (CanonicalBytes),
-	// not by marshaling these types, so they are checked too: a model with
-	// every list filled signs exactly these field paths.
-	digest := "sha256:" + strings.Repeat("0", 64)
-	signed, err := contract.NoncedTrustModel{
-		Format:   contract.NoncedTrustModelFormat,
-		Nonce:    base64.RawURLEncoding.EncodeToString(make([]byte, contract.NoncedTrustModelNonceBytes)),
-		Sequence: 1,
-		RuntimeTrust: contract.RuntimeTrustPolicy{
-			SignerPolicy:   contract.SignerPolicy{AllowedSigners: []string{"signer-a"}, RevokedSigners: []string{"signer-b"}},
-			ArtifactPolicy: contract.ArtifactPolicy{RevokedArtifacts: []string{digest}},
-		},
-	}.CanonicalBytes()
+	signed, err := signedTrustModelWithEveryList()
 	if err != nil {
 		t.Fatalf("canonical bytes: %v", err)
 	}
-	var decoded any
-	if err := json.Unmarshal(signed, &decoded); err != nil {
-		t.Fatalf("decode the signed bytes: %v", err)
-	}
-	signedPaths := jsonValuePaths("", decoded)
-	slices.Sort(signedPaths)
-	if !slices.Equal(signedPaths, trustModelFields) {
-		t.Errorf("the signed bytes hold the field paths\n%s\nwant\n%s\nA new signed field may change what a revocation covers: say in the revocation runbook (%s, \"What is it?\") what it covers, then update this list.",
-			strings.Join(signedPaths, "\n"), strings.Join(trustModelFields, "\n"), revocationRunbookPath)
+	for _, problem := range trustModelShapeProblems(reflect.TypeOf(contract.NoncedTrustModel{}), signed) {
+		t.Error(problem)
 	}
 
 	raw, err := os.ReadFile(revocationRunbookPath)
@@ -151,6 +123,105 @@ func TestSignedTrustModelHoldsOnlyTheListsTheRevocationRunbookCovers(t *testing.
 	} {
 		if strings.Count(runbook, sentence) != 1 {
 			t.Errorf("the revocation runbook does not say once %q", sentence)
+		}
+	}
+}
+
+// signedTrustModelWithEveryList returns the bytes EGS signs for a v2 trust
+// model with every list filled. Those bytes are built by their own structs
+// (CanonicalBytes), not by marshaling the model's types, so they are checked
+// apart from the types' fields.
+func signedTrustModelWithEveryList() ([]byte, error) {
+	digest := "sha256:" + strings.Repeat("0", 64)
+	return contract.NoncedTrustModel{
+		Format:   contract.NoncedTrustModelFormat,
+		Nonce:    base64.RawURLEncoding.EncodeToString(make([]byte, contract.NoncedTrustModelNonceBytes)),
+		Sequence: 1,
+		RuntimeTrust: contract.RuntimeTrustPolicy{
+			SignerPolicy:   contract.SignerPolicy{AllowedSigners: []string{"signer-a"}, RevokedSigners: []string{"signer-b"}},
+			ArtifactPolicy: contract.ArtifactPolicy{RevokedArtifacts: []string{digest}},
+		},
+	}.CanonicalBytes()
+}
+
+// trustModelShapeProblems says how a trust model of type model, whose signed
+// bytes are signed, differs from trustModelFields: the model writes or reads
+// its own JSON (its fields then say nothing about what it holds), its fields
+// have other JSON paths, or its signed bytes hold other field paths.
+func trustModelShapeProblems(model reflect.Type, signed []byte) []string {
+	if writesItsOwnJSON(model) {
+		return []string{fmt.Sprintf("the signed trust model writes or reads its own JSON, so its fields no longer say what it holds; check what a revocation covers in the revocation runbook (%s, \"What is it?\") and this test", revocationRunbookPath)}
+	}
+	var problems []string
+	got := jsonFieldPaths("", model)
+	slices.Sort(got)
+	if !slices.Equal(got, trustModelFields) {
+		problems = append(problems, fmt.Sprintf("the signed trust model has the fields\n%s\nwant\n%s\nA new field may change what a revocation covers: say in the revocation runbook (%s, \"What is it?\") what it covers, then update this list.",
+			strings.Join(got, "\n"), strings.Join(trustModelFields, "\n"), revocationRunbookPath))
+	}
+	var decoded any
+	if err := json.Unmarshal(signed, &decoded); err != nil {
+		return append(problems, fmt.Sprintf("decode the signed bytes: %v", err))
+	}
+	signedPaths := jsonValuePaths("", decoded)
+	slices.Sort(signedPaths)
+	if !slices.Equal(signedPaths, trustModelFields) {
+		problems = append(problems, fmt.Sprintf("the signed bytes hold the field paths\n%s\nwant\n%s\nA new signed field may change what a revocation covers: say in the revocation runbook (%s, \"What is it?\") what it covers, then update this list.",
+			strings.Join(signedPaths, "\n"), strings.Join(trustModelFields, "\n"), revocationRunbookPath))
+	}
+	return problems
+}
+
+// ownJSONTrustModel is the trust model with a MarshalJSON of its own.
+type ownJSONTrustModel contract.NoncedTrustModel
+
+func (ownJSONTrustModel) MarshalJSON() ([]byte, error) { return []byte(`{}`), nil }
+
+// trustModelWithNotBefore is the trust model with one field more.
+type trustModelWithNotBefore struct {
+	contract.NoncedTrustModel
+	NotBefore string `json:"not_before"`
+}
+
+// TestTrustModelShapeProblemsFindsEachChange checks the check itself: the
+// trust model as it is gives no problem, and each way it can change gives
+// the problem that names that change.
+func TestTrustModelShapeProblemsFindsEachChange(t *testing.T) {
+	signed, err := signedTrustModelWithEveryList()
+	if err != nil {
+		t.Fatalf("canonical bytes: %v", err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(signed, &fields); err != nil {
+		t.Fatalf("decode the signed bytes: %v", err)
+	}
+	fields["not_before"] = "x"
+	signedWithNotBefore, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	model := reflect.TypeOf(contract.NoncedTrustModel{})
+	for _, c := range []struct {
+		name   string
+		model  reflect.Type
+		signed []byte
+		want   []string
+	}{
+		{"as it is", model, signed, nil},
+		{"the model writes its own JSON", reflect.TypeFor[ownJSONTrustModel](), signed, []string{"writes or reads its own JSON"}},
+		{"the model has a new field", reflect.TypeFor[trustModelWithNotBefore](), signed, []string{"has the fields\nformat\nnonce\nnot_before\nruntime_trust."}},
+		{"the signed bytes hold a new field", model, signedWithNotBefore, []string{"hold the field paths\nformat\nnonce\nnot_before\nruntime_trust."}},
+		{"the signed bytes are not JSON", model, []byte("{"), []string{"decode the signed bytes: "}},
+	} {
+		got := trustModelShapeProblems(c.model, c.signed)
+		if len(got) != len(c.want) {
+			t.Errorf("%s: got %d problems, want %d: %q", c.name, len(got), len(c.want), got)
+			continue
+		}
+		for i, want := range c.want {
+			if !strings.Contains(got[i], want) {
+				t.Errorf("%s: problem %q does not say %q", c.name, got[i], want)
+			}
 		}
 	}
 }
