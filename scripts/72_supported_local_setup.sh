@@ -199,7 +199,9 @@ preflight_supported_local_setup_retained_result_auth() {
 # enforces ACLs with no anonymous policy.
 preflight_supported_local_setup_nomad_acl() {
   local proof_dir="${1:-${PROOF_DIR}}"
-  if [[ ! "${SUPPORTED_LOCAL_NOMAD_PORT}" =~ ^[1-9][0-9]{0,4}$ ]] || (( SUPPORTED_LOCAL_NOMAD_PORT > 65535 )); then
+  # Taken only when the arithmetic says it is a port, so an arithmetic error
+  # refuses it; the C locale keeps [0-9] to ASCII digits.
+  if ! { (LC_ALL=C; [[ "${SUPPORTED_LOCAL_NOMAD_PORT}" =~ ^[1-9][0-9]{0,4}$ ]]) && (( 10#${SUPPORTED_LOCAL_NOMAD_PORT} <= 65535 )); }; then
     echo "supported-local Nomad port must be a TCP port number" >&2
     return 1
   fi

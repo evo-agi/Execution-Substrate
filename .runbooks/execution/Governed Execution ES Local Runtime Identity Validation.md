@@ -49,7 +49,7 @@ For a fresh Linux VM, an optional explicit bootstrap helper is available at:
 
 - `scripts/70_linux_setup.sh`
 
-That helper installs dependencies, pauses for GitHub SSH-key setup, clones the repository once, verifies the required tools, and then hands control back to this runbook.
+That helper installs dependencies, clones the repository once (over HTTPS by default; it pauses for GitHub SSH-key setup only when `REPO_URL` is an SSH URL), verifies the required tools, and then hands control back to this runbook.
 
 It now also writes the current single-node `nomad.service` config baseline and tries to qualify the narrow supported Linux substrate profile before finishing. If it exits nonzero, treat the VM as not yet supported rather than as a clean Linux proof host.
 
