@@ -365,3 +365,46 @@ func TestOperationalAdmissionConfirmationWithAnUnreadableFloorConfirmsNothing(t 
 		t.Fatal("control: the view's own trust did not confirm once the floor read again")
 	}
 }
+
+// After es state restore -trust-floor n over a backup whose floor named
+// lists, an EGS that serves those lists under exactly n is refused: the
+// restored floor names no lists, so an EGS put back with the backup's
+// egs.json and update_revision n starts nothing, and only a higher sequence
+// does (.docs/system_overview/configuration.md, ES, "state").
+func TestARestoredESRefusesTheBackupsListsUnderTheRestoredFloor(t *testing.T) {
+	ctx := context.Background()
+	dir := newTestStateDir(t)
+	f := newAdmissionTrustFixture(t)
+	attachTrustFloor(t, f.service, dir)
+	f.egs.serveAt(f.trust, 6)
+	if err := f.prepare(); err != nil {
+		t.Fatalf("control: an admission under sequence 6: %+v", err)
+	}
+	stopped(t, f.service)
+	before, after, _, err := controlstate.Restore(ctx, dir, 9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Value != 6 || !before.DigestKnown || after.Value != 9 || after.DigestKnown {
+		t.Fatalf("the restore went from %+v to %+v, want 6 with lists to 9 with none", before, after)
+	}
+
+	restored := newAdmissionTrustFixture(t)
+	startFresh(restored.service)
+	attachTrustFloor(t, restored.service, dir)
+	restored.egs.serveAt(f.trust, 9)
+	want := "EGS served trust sequence 9, the sequence of ES's trust floor, which names no lists since the floor was set by hand"
+	if err := restored.service.Initialize(ctx); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("a restored ES under the backup's lists at sequence 9: %v, want %q", err, want)
+	}
+	if restored.service.trustModelVerified || restored.service.trustModel != nil {
+		t.Fatal("a refused startup left trust verified")
+	}
+	restored.egs.serveAt(f.trust, 10)
+	if err := restored.service.Initialize(ctx); err != nil {
+		t.Fatalf("control: a restored ES under a higher sequence: %v", err)
+	}
+	if sequence, lists := restored.held(); sequence != 10 || lists != canonicalTrust(t, f.trust) {
+		t.Fatalf("a restored ES under sequence 10 holds sequence %d", sequence)
+	}
+}

@@ -725,7 +725,10 @@ database rather than a second store.
   behind. On a new host, run once, before ES first starts:
   `es state init -config <es.json> -trust-floor 0`. On a host where ES ran
   before without this database, give `-trust-floor` the highest
-  `publication.update_revision` EGS ever published there.
+  `publication.update_revision` EGS ever published there. The new floor
+  names no lists, so ES accepts EGS trust only under a higher sequence: set
+  `publication.update_revision` above that value and restart EGS before you
+  start ES.
 - One ES at a time: ES holds the database's lock while it runs, and a second
   ES, `es state init` or `es state restore` on the same folder is refused.
 - Keep a record of the highest `publication.update_revision` off the host,
@@ -738,7 +741,8 @@ database rather than a second store.
   restored floor and `<n>`, with no lists, so ES then accepts EGS trust only
   under a higher sequence: set `publication.update_revision` above the floor
   that `es state restore` prints and restart EGS before you start ES. When
-  the database is lost with no copy, run `es state init` with `<n>` instead.
+  the database is lost with no copy, run `es state init` with `<n>` instead,
+  and raise EGS the same way.
 
 ### Retired Remote Alpha existing-host ES helpers
 

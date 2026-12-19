@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -292,10 +294,9 @@ func (i statInfo) ModTime() time.Time { return time.Time{} }
 func (i statInfo) IsDir() bool        { return i.mode.IsDir() }
 func (i statInfo) Sys() any           { return i.sys }
 
-// The owner rule, without root: a file or folder of another user is refused
-// whatever its mode. "of another user" in
-// TestOpenRefusesAnUnsafeDatabaseFile checks the same through Open, but only
-// root can give a file away, so it skips itself on a host without root.
+// The owner rule itself, without root: a file or folder of another user is
+// refused whatever its mode. TestOpenInitAndRestoreRefuseAFolderOrFileOfAnotherUser
+// checks that Open, Init and Restore apply it, as root.
 func TestOwnerAndModeRefuseAnotherUser(t *testing.T) {
 	me := uint32(os.Geteuid())
 	for _, test := range []struct {
@@ -326,7 +327,6 @@ func TestOwnerAndModeRefuseAnotherUser(t *testing.T) {
 }
 
 func TestOpenRefusesAnUnsafeDatabaseFile(t *testing.T) {
-	ctx := context.Background()
 	for name, spoil := range map[string]func(t *testing.T, dir string){
 		"readable by its group": func(t *testing.T, dir string) {
 			if err := os.Chmod(filepath.Join(dir, FileName), 0o640); err != nil {
@@ -347,11 +347,12 @@ func TestOpenRefusesAnUnsafeDatabaseFile(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
-		"of another user": func(t *testing.T, dir string) {
-			if os.Geteuid() != 0 {
-				t.Skip("only root can give the file to another user")
+		"a FIFO": func(t *testing.T, dir string) {
+			path := filepath.Join(dir, FileName)
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
 			}
-			if err := os.Chown(filepath.Join(dir, FileName), 65534, 65534); err != nil {
+			if err := syscall.Mkfifo(path, 0o600); err != nil {
 				t.Fatal(err)
 			}
 		},
@@ -368,10 +369,169 @@ func TestOpenRefusesAnUnsafeDatabaseFile(t *testing.T) {
 			dir := newFolder(t)
 			initAt(t, dir, 0)
 			spoil(t, dir)
-			if _, err := Open(ctx, dir); !errors.Is(err, ErrUnsafe) {
+			if err := openWithin(t, dir, 30*time.Second); !errors.Is(err, ErrUnsafe) {
 				t.Fatalf("open: %v", err)
 			}
 		})
+	}
+}
+
+// openWithin opens the database in dir and closes it again, and fails the
+// test when Open does not return within limit: a FIFO or a device that got
+// past the file checks could block the open.
+func openWithin(t *testing.T, dir string, limit time.Duration) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		store, err := Open(context.Background(), dir)
+		if err == nil {
+			_ = store.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(limit):
+		t.Fatalf("Open did not return within %s", limit)
+		return nil
+	}
+}
+
+// continueAsRoot reports whether the calling test may go on in this
+// process. As root it may. Otherwise the same test runs again as root
+// through passwordless sudo, as on the CI runner, and this run reports that
+// result; without passwordless sudo the test skips itself.
+func continueAsRoot(t *testing.T) bool {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		return true
+	}
+	if output, err := exec.Command("sudo", "-n", "true").CombinedOutput(); err != nil {
+		t.Skipf("needs root or passwordless sudo to give a file or folder another owner: %v: %s", err, strings.TrimSpace(string(output)))
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := exec.Command("sudo", "-n", self, "-test.run", "^"+t.Name()+"$", "-test.v", "-test.count=1").CombinedOutput()
+	t.Logf("the same test as root:\n%s", output)
+	if err != nil {
+		t.Fatalf("the test failed as root: %v", err)
+	}
+	if !strings.Contains(string(output), "--- PASS: "+t.Name()) {
+		t.Fatal("the test did not run as root")
+	}
+	return false
+}
+
+// Open, Init and Restore refuse a state folder or a database file of
+// another user, whatever its mode: the owner rule as they apply it
+// (checkFolder, checkFile). Giving a file or folder away needs root, so the
+// test runs as root, through sudo where it was started without root.
+func TestOpenInitAndRestoreRefuseAFolderOrFileOfAnotherUser(t *testing.T) {
+	if !continueAsRoot(t) {
+		return
+	}
+	ctx := context.Background()
+	const nobody = 65534
+	refused := func(t *testing.T, what string, err error) {
+		t.Helper()
+		if !errors.Is(err, ErrUnsafe) || !strings.Contains(err.Error(), fmt.Sprintf("belongs to user %d", nobody)) {
+			t.Fatalf("%s: %v, want ErrUnsafe naming user %d", what, err, nobody)
+		}
+	}
+	t.Run("the database file", func(t *testing.T) {
+		dir := newFolder(t)
+		initAt(t, dir, 0)
+		if err := os.Chown(filepath.Join(dir, FileName), nobody, nobody); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Open(ctx, dir)
+		refused(t, "open", err)
+		_, _, _, err = Restore(ctx, dir, 5)
+		refused(t, "restore", err)
+	})
+	t.Run("a file beside the database", func(t *testing.T) {
+		dir := newFolder(t)
+		initAt(t, dir, 0)
+		wal := filepath.Join(dir, FileName+"-wal")
+		if err := os.WriteFile(wal, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chown(wal, nobody, nobody); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Open(ctx, dir)
+		refused(t, "open", err)
+	})
+	t.Run("the state folder", func(t *testing.T) {
+		empty := newFolder(t)
+		if err := os.Chown(empty, nobody, nobody); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := Init(ctx, empty, 0)
+		refused(t, "init", err)
+		if _, err := os.Lstat(filepath.Join(empty, FileName)); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("a refused init left a database: %v", err)
+		}
+		held := newFolder(t)
+		initAt(t, held, 0)
+		if err := os.Chown(held, nobody, nobody); err != nil {
+			t.Fatal(err)
+		}
+		_, err = Open(ctx, held)
+		refused(t, "open", err)
+		_, _, _, err = Restore(ctx, held, 5)
+		refused(t, "restore", err)
+	})
+}
+
+// Open refuses a database that SQLite's quick check finds damaged. Here the
+// count of fragmented bytes in the header of the floor table's page is
+// wrong: the database still reads, and its kind, format, schema and rows
+// are as they should be, so only the quick check refuses it.
+func TestOpenRefusesADatabaseTheQuickCheckFindsDamaged(t *testing.T) {
+	dir := newFolder(t)
+	initAt(t, dir, 7)
+	db, err := sql.Open("sqlite", filepath.Join(dir, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pageSize, root int64
+	if err := db.QueryRow(`PRAGMA page_size`).Scan(&pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT rootpage FROM sqlite_schema WHERE name = 'es_floor'`).Scan(&root); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if root < 2 {
+		t.Fatalf("the floor table's page is %d", root)
+	}
+	file, err := os.OpenFile(filepath.Join(dir, FileName), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Byte 7 of a b-tree page's header counts its fragmented free bytes.
+	header := make([]byte, 8)
+	if _, err := file.ReadAt(header, (root-1)*pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if header[0] != 0x0d || header[7] != 0 {
+		t.Fatalf("the floor table's page header is %x, not a table leaf with no fragments", header)
+	}
+	if _, err := file.WriteAt([]byte{9}, (root-1)*pageSize+7); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	err = openWithin(t, dir, 30*time.Second)
+	if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "quick check: ") {
+		t.Fatalf("open of a damaged database: %v, want ErrCorrupt from the quick check", err)
 	}
 }
 
@@ -557,6 +717,30 @@ func TestRestoreStartsANewEpochAndNeverLowersTheFloor(t *testing.T) {
 	raised, err := store.RaiseFloor(ctx, FloorTrustSequence, 4, 10, [32]byte{2})
 	if err != nil || raised != (Floor{Value: 10, Digest: [32]byte{2}, DigestKnown: true, Revision: 5, Epoch: 3}) {
 		t.Fatalf("a raise above the restored value: %+v %v", raised, err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The off-host value is higher than a floor that names lists: the
+	// floor takes the value and loses the lists, so the lists it named are
+	// not accepted under the new value either.
+	before, after, restored, err = Restore(ctx, dir, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (Floor{Value: 10, Digest: [32]byte{2}, DigestKnown: true, Revision: 5, Epoch: 3}); before != want {
+		t.Fatalf("before the third restore: %+v, want %+v", before, want)
+	}
+	if want := (Floor{Value: 20, Revision: 6, Epoch: 4}); after != want || restored.Epoch != 4 {
+		t.Fatalf("after the third restore: %+v epoch %d, want %+v epoch 4", after, restored.Epoch, want)
+	}
+	store = openAt(t, dir)
+	if floor := floorOf(t, store); floor != after {
+		t.Fatalf("the reopened floor is %+v, want %+v", floor, after)
+	}
+	if _, err := store.RaiseFloor(ctx, FloorTrustSequence, 6, 20, [32]byte{2}); !errors.Is(err, ErrNotHigher) {
+		t.Fatalf("a raise to the restored value with the old lists: %v", err)
 	}
 
 	if _, _, _, err := Restore(ctx, newFolder(t), 0); !errors.Is(err, ErrNotFound) {
