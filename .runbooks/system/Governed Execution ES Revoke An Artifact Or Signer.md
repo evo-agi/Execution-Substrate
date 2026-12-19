@@ -17,6 +17,8 @@ Both lists live in EGS's config file, `/etc/execution-substrate/egs.json` on the
 
 A revocation does not stop runs that ES already admitted. Step 5 cancels those.
 
+A revocation names one artifact digest, not the payload bytes, and ES has no revocation by payload digest. AGS derives the artifact digest from the payload digest, the artifact type, the intent digest and the publisher ([.docs/system_overview/contracts.md](../../.docs/system_overview/contracts.md), section 3), so the same bytes published again under another intent digest or artifact type, by the same publisher or another one, are a new artifact that this revocation does not name, and ES admits it. To stop a publisher from doing that, take away its right to publish: remove its entry from AGS's `authorization.allowed_spiffe_path_prefixes`, or for a `user/<name>` caller revoke the name with step 9 of [.runbooks/system/Governed Execution ES Remote Alpha User Identity.md](Governed%20Execution%20ES%20Remote%20Alpha%20User%20Identity.md). Then revoke with step 2 each copy it already published. Revoking the AGS signer stops every artifact at once.
+
 Revoking a signer revokes every artifact that key signed. ES checks every evidence seal against the one AGS key in its own `verification.provenance` before it reads these lists, so revoking that key stops every admission until AGS signs with a new key that both EGS's `allowed_signers` and ES's `verification.provenance` name. Use it as an emergency stop, not to remove one artifact.
 
 ## What do I need?
