@@ -191,6 +191,20 @@ skips-itself execution-substrate/es/admission TestOperationalHandoffChildProcess
 skips-itself execution-substrate/es/admission/internal/reliablesubmit TestPrivateReplayObjectAllocatorHelperProcess
 skips-itself execution-substrate/es/admission/internal/reliablesubmit TestSQLiteClaimStoreLockHelperProcess
 
+# es/controlstate: the child process of the crash tests. They start the test
+# binary a second time with CONTROLSTATE_TEST_CHILD set, and only that
+# process runs the body, which the tests kill with SIGKILL. Run as a test, it
+# has nothing to do. It skips itself on every host.
+skips-itself execution-substrate/es/controlstate TestControlStateChildProcess
+
+# es/app: the ES launcher's host check of state.dir must accept a folder
+# above state.dir of the UID ES runs as when that UID is not the caller's
+# (scripts/internal/es_state_dir_host_check.py). Giving a folder to another
+# user needs root, and the runner runs the tests without root, so the test
+# skips itself there. TestESLauncherChecksStateDirOnTheHost runs the check's
+# refusals, the UID's among them, in the gate without root.
+skips-itself execution-substrate/es/app TestESLauncherStateDirCheckAcceptsFoldersOfESsUserAsRoot
+
 # Scripts package: the Remote Alpha host firewall's real-kernel and real-sshd
 # tests (scripts/remote_alpha_host_firewall.sh). The first three build
 # network namespaces, load the rendered nftables ruleset and check real

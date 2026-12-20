@@ -106,6 +106,8 @@ CONFIGS = (
 )
 # ARS's config, read for its index and its address, never written.
 ARS_CONFIG = CONFIG_DIR + "/ars.json"
+# The highest publication.update_revision EGS signs (2^53-1).
+MAX_UPDATE_REVISION = 9007199254740991
 CONFIG_MODE = 0o640
 CONFIG_MAX_BYTES = 1 << 20
 INDEX_MAX_BYTES = 64 << 20
@@ -972,6 +974,11 @@ def consistency_problems(docs):
     if not isinstance(publication, dict) or not isinstance(publication.get("update_revision"), int) \
             or isinstance(publication.get("update_revision"), bool) or publication["update_revision"] < 1:
         problems.append("egs.json has no positive publication.update_revision")
+    elif publication["update_revision"] > MAX_UPDATE_REVISION - 2:
+        # The rotation writes one above it and a rollback two above it
+        # (egs_rollback_copy), each a value EGS must still sign.
+        problems.append(f"egs.json publication.update_revision is above {MAX_UPDATE_REVISION - 2}, "
+                        "so the rotation and a rollback of it have no higher value EGS signs")
     try:
         rules = grant_rules(docs["es"])
     except Refusal as exc:
@@ -1569,7 +1576,11 @@ def read_backup(backup_dir):
         copy, _ = read_regular_file(os.path.join(backup_dir, entry["copy"]))
         if sha256_hex(copy) != entry["sha256"] or len(copy) != entry["size"]:
             raise Refusal(f"the backup copy of {path} does not match its manifest")
-        entries.append((entry, copy, parse_strict(copy, f"the backup copy of {path}")))
+        if config == "egs":
+            copy, doc = egs_rollback_copy(copy, f"the backup copy of {path}")
+        else:
+            doc = parse_strict(copy, f"the backup copy of {path}")
+        entries.append((entry, copy, doc))
     index = None
     if os.path.lexists(os.path.join(backup_dir, INDEX_MANIFEST)):
         data, _ = read_regular_file(os.path.join(backup_dir, INDEX_MANIFEST))
@@ -1591,18 +1602,36 @@ def read_backup(backup_dir):
     return entries, index
 
 
+def egs_rollback_copy(copy, shown):
+    """The egs.json a rollback puts back, and its document: the backup's
+    copy with publication.update_revision two above the copy's, one above
+    the revision the rotation wrote. ES keeps the highest revision it has
+    seen as its trust floor, in its installation database, and refuses
+    trust under a lower one and does not start under it
+    (.docs/system_overview/contracts.md, section 8, "Trust floor"), so the
+    old keys and lists go back under a revision ES has not seen."""
+    doc = parse_strict(copy, shown)
+    publication = doc.get("publication")
+    revision = publication.get("update_revision") if isinstance(publication, dict) else None
+    if not isinstance(revision, int) or isinstance(revision, bool) or not 1 <= revision <= MAX_UPDATE_REVISION - 2:
+        raise Refusal(f"{shown} has no publication.update_revision from 1 to {MAX_UPDATE_REVISION - 2}, "
+                      "so a rollback cannot put its lists back above the revision the rotation wrote")
+    publication["update_revision"] = revision + 2
+    return render_json(doc), doc
+
+
 def stale_problems(entries):
     """Configs that changed since the rotation that made the backup: a
     rollback restores a backup only over the configs it replaced, or over
-    its own copies."""
+    its own copies, egs.json's under its raised revision."""
     problems = []
-    for entry, _, _ in entries:
+    for entry, copy, _ in entries:
         try:
             now, _ = read_regular_file(host(entry["path"]), shown=entry["path"])
         except Refusal as exc:
             problems.append(str(exc))
             continue
-        if sha256_hex(now) not in (entry["sha256"], entry["rotated_sha256"]):
+        if sha256_hex(now) not in (entry["sha256"], entry["rotated_sha256"], sha256_hex(copy)):
             problems.append(f"{entry['path']} is neither the config this backup's rotation wrote nor the one it replaced")
     return problems
 
@@ -1839,7 +1868,7 @@ def restore_config(entry, copy):
     replace_config(entry["path"], copy, entry["uid"], entry["gid"], int(entry["mode"], 8))
     test_point("restored-" + os.path.basename(entry["path"]))
     after, _ = read_regular_file(host(entry["path"]), shown=entry["path"])
-    if sha256_hex(after) != entry["sha256"]:
+    if sha256_hex(after) != sha256_hex(copy):
         raise Failed(f"{entry['path']} does not match its backup after the restore")
 
 
@@ -2047,8 +2076,10 @@ def cmd_apply(_args):
             configs = []
             for name, path, group in CONFIGS:
                 if name in written:
-                    copy = state["data"][name]
-                    configs.append((dict(state["files"][name], rotated_sha256=sha256_hex(data[name])), copy, docs[name]))
+                    copy, doc = state["data"][name], docs[name]
+                    if name == "egs":
+                        copy, doc = egs_rollback_copy(copy, path)
+                    configs.append((dict(state["files"][name], rotated_sha256=sha256_hex(data[name])), copy, doc))
             index = None
             if "record" in index_backup:
                 record = index_backup["record"]

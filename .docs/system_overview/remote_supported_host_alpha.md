@@ -8489,7 +8489,9 @@ not do.
   `workload_identity_binding` is not exactly AGS's;
 - EGS's `runtime_trust.signer_policy` has a field other than
   `allowed_signers` and `revoked_signers`, does not allow AGS's key ID, or
-  EGS has no positive `publication.update_revision`;
+  EGS has no positive `publication.update_revision` or one above
+  9007199254740989, which leaves no two higher values EGS signs for the
+  rotation and a rollback of it;
 - a rule of ES's `admission_policy.workload_grants` names a
   `signer_key_id` other than AGS's key ID;
 - ARS's index (`storage.index_file` of `ars.json`) is not a regular file
@@ -8669,8 +8671,14 @@ by hand first, the refusal naming the run that did not finish as `check`
 does (the rotation, even when a rollback of it was stopped too, or else the
 rollback), or else the rollback that failed; a folder a rollback cannot read
 is named as such, with no rollback offered. After each file
-it puts back, the rollback reads the file again and requires the backup's
-bytes.
+it puts back, the rollback reads the file again and requires the bytes it
+wrote: the backup's copy, except that `egs.json` goes back with
+`publication.update_revision` two above the copy's, one above the
+rotation's. ES keeps the highest revision it has seen as its trust floor
+and refuses trust under a lower one (`.docs/system_overview/contracts.md`,
+section 8, "Trust floor"), so the old lists go back under a revision ES has
+not seen. A config that holds what a rollback wrote counts as the one the
+rotation replaced.
 
 After the rotation ES refuses evidence sealed with the old AGS key. The
 rotation does not re-sign it: anyone could seal evidence with a known key,

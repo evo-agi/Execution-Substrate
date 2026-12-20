@@ -1172,7 +1172,7 @@ Operator helper ownership in the current slice:
 - There is no retry or reschedule machinery in ES.
 - Runtime identity handling is reservation and path protection, not token ownership or endpoint implementation.
 - Authority handoff reporting is non-secret submit/status read evidence, not a live credential observer.
-- Runtime trust is read from EGS at startup and for each admission, with no cache and no timer. The newest sequence ES accepted lives only in memory, so a restarted ES accepts whatever sequence EGS signs.
+- Runtime trust is read from EGS at startup and for each admission, with no cache and no timer. Every read is judged against ES's trust floor, the highest sequence it has seen, which the installation database in `state.dir` keeps across restarts, so neither a running nor a restarted ES accepts older trust (`.docs/system_overview/contracts.md`, section 8, "Trust floor").
 - The private operational handoff path, which has no production caller, confirms its commissioned trust with EGS before a retained first effect and refuses unless the last confirmation is less than 30 seconds old. It does not adopt new trust while running, and ordinary Submit does not confirm.
 - Aggregate evidence is the only first-class admission input for the published artifact path.
 

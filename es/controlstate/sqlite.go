@@ -1,0 +1,821 @@
+package controlstate
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+
+	_ "modernc.org/sqlite"
+
+	egscontract "execution-substrate/egs/contract"
+)
+
+const (
+	// applicationID marks an installation database ("ESST").
+	applicationID = 0x45535354
+	// schemaVersion is the one format this ES reads and writes.
+	schemaVersion = 1
+	// maxTrustFloor is the highest trust sequence floor Init and Restore
+	// set: one below the highest sequence EGS can sign, so that EGS can
+	// still publish above it. A floor is never lowered.
+	maxTrustFloor = egscontract.MaxTrustModelSequence - 1
+)
+
+// schema is the whole schema of format 1, statement by statement. Open
+// compares the stored schema with it, so a database whose rules were
+// changed, a dropped trigger among them, is refused.
+var schema = []schemaObject{
+	{"table", "es_installation", `CREATE TABLE es_installation (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    installation_id BLOB NOT NULL CHECK (length(installation_id) = 32 AND installation_id <> zeroblob(32)),
+    epoch INTEGER NOT NULL CHECK (epoch >= 1)
+) STRICT`},
+	{"table", "es_floor", `CREATE TABLE es_floor (
+    name TEXT PRIMARY KEY CHECK (name IN ('egs_trust_sequence')),
+    value INTEGER NOT NULL CHECK (value >= 0),
+    digest BLOB CHECK (digest IS NULL OR length(digest) = 32),
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    epoch INTEGER NOT NULL CHECK (epoch >= 1)
+) STRICT`},
+	{"trigger", "es_installation_kept", `CREATE TRIGGER es_installation_kept BEFORE DELETE ON es_installation
+BEGIN SELECT RAISE(ABORT, 'the installation is never deleted'); END`},
+	// An INSERT OR REPLACE removes the row it replaces without firing the
+	// DELETE triggers, so each table refuses a second insert itself.
+	{"trigger", "es_installation_first", `CREATE TRIGGER es_installation_first BEFORE INSERT ON es_installation
+WHEN EXISTS (SELECT 1 FROM es_installation)
+BEGIN SELECT RAISE(ABORT, 'the installation is made once'); END`},
+	{"trigger", "es_installation_forward", `CREATE TRIGGER es_installation_forward BEFORE UPDATE ON es_installation
+WHEN NEW.singleton IS NOT OLD.singleton OR NEW.installation_id IS NOT OLD.installation_id OR NEW.epoch < OLD.epoch
+BEGIN SELECT RAISE(ABORT, 'the installation ID never changes and the epoch never goes down'); END`},
+	{"trigger", "es_floor_kept", `CREATE TRIGGER es_floor_kept BEFORE DELETE ON es_floor
+BEGIN SELECT RAISE(ABORT, 'a floor is never deleted'); END`},
+	{"trigger", "es_floor_first", `CREATE TRIGGER es_floor_first BEFORE INSERT ON es_floor
+WHEN NEW.revision IS NOT 1 OR NEW.digest IS NOT NULL OR NEW.epoch IS NOT (SELECT epoch FROM es_installation)
+    OR EXISTS (SELECT 1 FROM es_floor WHERE name = NEW.name)
+BEGIN SELECT RAISE(ABORT, 'a floor is made once, at revision 1 with no digest in the current epoch'); END`},
+	{"trigger", "es_floor_forward", `CREATE TRIGGER es_floor_forward BEFORE UPDATE ON es_floor
+WHEN NEW.name IS NOT OLD.name OR NEW.value < OLD.value OR NEW.revision IS NOT OLD.revision + 1
+    OR NEW.epoch IS NOT (SELECT epoch FROM es_installation)
+    OR (NEW.value = OLD.value AND NEW.digest IS NOT NULL AND NEW.digest IS NOT OLD.digest)
+BEGIN SELECT RAISE(ABORT, 'a floor only rises; at the same value it keeps its digest or loses it'); END`},
+}
+
+type schemaObject struct {
+	kind, name, sql string
+}
+
+const (
+	loadInstallationSQL = `SELECT installation_id, epoch FROM es_installation WHERE singleton = 1`
+	loadFloorSQL        = `SELECT value, digest, revision, epoch FROM es_floor WHERE name = ?`
+	raiseFloorSQL       = `UPDATE es_floor SET value = ?, digest = ?, revision = revision + 1,
+    epoch = (SELECT epoch FROM es_installation) WHERE name = ? AND revision = ? AND value < ?`
+	confirmFloorSQL = `UPDATE es_floor SET revision = revision + 1,
+    epoch = (SELECT epoch FROM es_installation) WHERE name = ? AND revision = ?`
+	restoreEpochSQL = `UPDATE es_installation SET epoch = epoch + 1 WHERE singleton = 1`
+	restoreFloorSQL = `UPDATE es_floor SET value = max(value, ?), digest = NULL, revision = revision + 1,
+    epoch = (SELECT epoch FROM es_installation) WHERE name = ?`
+)
+
+// sqliteStore is the SQLite backend of Store. It keeps one connection,
+// which holds the database's lock in SQLite's exclusive locking mode from
+// Open to Close, so no other process can read or write the database
+// meanwhile. mu orders the calls on that connection.
+type sqliteStore struct {
+	mu     sync.Mutex
+	db     *sql.DB
+	conn   *sql.Conn
+	closed bool
+}
+
+// Open opens the installation database in dir, which must exist. It refuses
+// a folder or file that is not safe (checkFolder, checkFile), a database of
+// another kind or format, one that fails SQLite's quick check or this
+// package's rules, and one that another process holds.
+func Open(ctx context.Context, dir string) (Store, error) {
+	path, err := databasePath(dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkFile(path, true); err != nil {
+		return nil, err
+	}
+	store, err := openSQLite(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	if err := store.verify(ctx); err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+	return store, nil
+}
+
+// Init makes a new installation database in dir: a new installation ID
+// from the operating system's random source, epoch 1, and the trust
+// sequence floor at trustFloor with no digest. It refuses when dir already
+// holds the database or one of its files.
+func Init(ctx context.Context, dir string, trustFloor int64) (Installation, Floor, error) {
+	if err := checkTrustFloor(trustFloor); err != nil {
+		return Installation{}, Floor{}, err
+	}
+	path, err := databasePath(dir)
+	if err != nil {
+		return Installation{}, Floor{}, err
+	}
+	for _, name := range databaseFiles(path) {
+		if _, err := os.Lstat(name); err == nil {
+			return Installation{}, Floor{}, fmt.Errorf("%w: %s", ErrExists, name)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return Installation{}, Floor{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		}
+	}
+	var id [32]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return Installation{}, Floor{}, fmt.Errorf("%w: draw the installation ID: %v", ErrUnavailable, err)
+	}
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return Installation{}, Floor{}, fmt.Errorf("%w: %s", ErrExists, path)
+		}
+		return Installation{}, Floor{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	if err := file.Close(); err != nil {
+		removeDatabaseFiles(path)
+		return Installation{}, Floor{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	installation, floor, err := initSchema(ctx, path, id, trustFloor)
+	if err != nil {
+		removeDatabaseFiles(path)
+		return Installation{}, Floor{}, err
+	}
+	if err := syncFolder(dir); err != nil {
+		return Installation{}, Floor{}, err
+	}
+	return installation, floor, nil
+}
+
+func initSchema(ctx context.Context, path string, id [32]byte, trustFloor int64) (Installation, Floor, error) {
+	store, err := openSQLite(ctx, path)
+	if err != nil {
+		return Installation{}, Floor{}, err
+	}
+	defer store.Close()
+	err = store.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		for _, object := range schema {
+			if _, err := tx.ExecContext(ctx, object.sql); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO es_installation (singleton, installation_id, epoch) VALUES (1, ?, 1)`, id[:]); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO es_floor (name, value, digest, revision, epoch) VALUES (?, ?, NULL, 1, 1)`,
+			string(FloorTrustSequence), trustFloor); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA application_id = %d", applicationID)); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion))
+		return err
+	})
+	if err != nil {
+		return Installation{}, Floor{}, err
+	}
+	if err := store.verify(ctx); err != nil {
+		return Installation{}, Floor{}, err
+	}
+	installation, err := store.Installation(ctx)
+	if err != nil {
+		return Installation{}, Floor{}, err
+	}
+	floor, err := store.Floor(ctx, FloorTrustSequence)
+	if err != nil {
+		return Installation{}, Floor{}, err
+	}
+	return installation, floor, nil
+}
+
+// Restore applies the restore rule to the installation database in dir
+// after a restore of the host or of the database: it starts a new epoch,
+// and sets the trust sequence floor to the higher of its stored value and
+// trustFloor, the value proven outside the restored state, with no digest,
+// so that only a higher value is accepted afterwards. A floor added later
+// brings its own value proven outside the restored state. It
+// returns the installation and the trust sequence floor as stored before
+// and after.
+func Restore(ctx context.Context, dir string, trustFloor int64) (before, after Floor, installation Installation, err error) {
+	if err := checkTrustFloor(trustFloor); err != nil {
+		return Floor{}, Floor{}, Installation{}, err
+	}
+	opened, err := Open(ctx, dir)
+	if err != nil {
+		return Floor{}, Floor{}, Installation{}, err
+	}
+	store := opened.(*sqliteStore)
+	defer store.Close()
+	before, err = store.Floor(ctx, FloorTrustSequence)
+	if err != nil {
+		return Floor{}, Floor{}, Installation{}, err
+	}
+	err = store.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if err := execOne(ctx, tx, restoreEpochSQL); err != nil {
+			return err
+		}
+		return execOne(ctx, tx, restoreFloorSQL, trustFloor, string(FloorTrustSequence))
+	})
+	if err != nil {
+		return Floor{}, Floor{}, Installation{}, err
+	}
+	if err := store.verify(ctx); err != nil {
+		return Floor{}, Floor{}, Installation{}, err
+	}
+	if installation, err = store.Installation(ctx); err != nil {
+		return Floor{}, Floor{}, Installation{}, err
+	}
+	if after, err = store.Floor(ctx, FloorTrustSequence); err != nil {
+		return Floor{}, Floor{}, Installation{}, err
+	}
+	return before, after, installation, nil
+}
+
+// checkTrustFloor accepts a trust sequence floor that Init or Restore may
+// set: from 0 to maxTrustFloor. Its refusal has none of this package's
+// kinds: the caller gave a value out of range, and no database is damaged.
+func checkTrustFloor(trustFloor int64) error {
+	if trustFloor < 0 || trustFloor > maxTrustFloor {
+		return fmt.Errorf("the trust floor must be from 0 to %d, one below the highest sequence EGS can sign", int64(maxTrustFloor))
+	}
+	return nil
+}
+
+func execOne(ctx context.Context, tx *sql.Tx, query string, args ...any) error {
+	result, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 1 {
+		return fmt.Errorf("%w: a restore changed %d rows where it expected one", ErrCorrupt, affected)
+	}
+	return nil
+}
+
+func (s *sqliteStore) Installation(ctx context.Context) (Installation, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return Installation{}, ErrClosed
+	}
+	return loadInstallation(ctx, s.conn)
+}
+
+func (s *sqliteStore) Floor(ctx context.Context, name FloorName) (Floor, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return Floor{}, ErrClosed
+	}
+	return loadFloor(ctx, s.conn, name)
+}
+
+func (s *sqliteStore) RaiseFloor(ctx context.Context, name FloorName, expectedRevision, value int64, digest [32]byte) (Floor, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return Floor{}, ErrClosed
+	}
+	ctx, err := uncancelable(ctx)
+	if err != nil {
+		return Floor{}, err
+	}
+	tx, err := s.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return Floor{}, mapError(err)
+	}
+	result, err := tx.ExecContext(ctx, raiseFloorSQL, value, digest[:], string(name), expectedRevision, value)
+	if err != nil {
+		_ = tx.Rollback()
+		return Floor{}, mapError(err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		_ = tx.Rollback()
+		return Floor{}, mapError(err)
+	}
+	if affected != 1 {
+		stored, loadErr := loadFloorTx(ctx, tx, name)
+		_ = tx.Rollback()
+		switch {
+		case loadErr != nil:
+			return Floor{}, loadErr
+		case stored.Revision != expectedRevision:
+			return stored, ErrStale
+		default:
+			return stored, ErrNotHigher
+		}
+	}
+	stored, err := loadFloorTx(ctx, tx, name)
+	if err != nil {
+		_ = tx.Rollback()
+		return Floor{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		// SQLite may or may not have made the transaction durable; only a
+		// new read of the floor says which.
+		return Floor{}, fmt.Errorf("%w: %v", ErrCommitUnknown, err)
+	}
+	return stored, nil
+}
+
+// ConfirmFloor writes the floor's row again in one transaction of its own.
+// SQLite writes the whole page that holds the row, and the commit syncs the
+// journal and the database file, so a nil return means the disk holds the
+// value and digest that this connection reads.
+func (s *sqliteStore) ConfirmFloor(ctx context.Context, name FloorName, expectedRevision int64) (Floor, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return Floor{}, ErrClosed
+	}
+	var stored Floor
+	err := s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, confirmFloorSQL, string(name), expectedRevision)
+		if err != nil {
+			return err
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected != 1 {
+			return ErrStale
+		}
+		stored, err = loadFloorTx(ctx, tx, name)
+		return err
+	})
+	if err != nil {
+		return Floor{}, err
+	}
+	return stored, nil
+}
+
+func (s *sqliteStore) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	connErr := s.conn.Close()
+	dbErr := s.db.Close()
+	if connErr != nil {
+		return mapError(connErr)
+	}
+	return mapError(dbErr)
+}
+
+// openSQLite opens path on one connection, sets and checks the
+// connection's settings, and takes the database's lock, which the
+// connection keeps until Close.
+func openSQLite(ctx context.Context, path string) (*sqliteStore, error) {
+	db, err := sql.Open("sqlite", dsn(path))
+	if err != nil {
+		return nil, mapError(err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(0)
+	db.SetConnMaxIdleTime(0)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		_ = db.Close()
+		return nil, mapError(err)
+	}
+	store := &sqliteStore{db: db, conn: conn}
+	if err := store.settle(ctx); err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+	return store, nil
+}
+
+func dsn(path string) string {
+	uri := url.URL{Scheme: "file", Path: path}
+	query := uri.Query()
+	// A rollback journal, not a write-ahead log: each commit writes the
+	// database file itself and syncs it, so es-state.sqlite3 alone holds
+	// every floor stored (a WAL holds them in the -wal file until a
+	// checkpoint). In exclusive locking mode the connection keeps the lock
+	// from its first transaction until it closes, and SQLite keeps the
+	// -journal file between transactions and deletes it at Close. The
+	// driver runs these pragmas in its own order; with a rollback journal
+	// the order does not matter. fullfsync and checkpoint_fullfsync make
+	// SQLite sync the database and its journal with F_FULLFSYNC on macOS,
+	// as ARS syncs its files (Go's File.Sync): a plain fsync there can leave
+	// a commit in the drive's cache, so a power loss could take away a floor
+	// ES already used. SQLite's one sync of the folder after it creates the
+	// journal stays a plain fsync. SQLite elsewhere ignores them and syncs
+	// with fsync.
+	query.Add("_pragma", "locking_mode(EXCLUSIVE)")
+	query.Add("_pragma", "journal_mode(DELETE)")
+	query.Add("_pragma", "synchronous(FULL)")
+	query.Add("_pragma", "fullfsync(ON)")
+	query.Add("_pragma", "checkpoint_fullfsync(ON)")
+	query.Add("_pragma", "trusted_schema(OFF)")
+	query.Add("_pragma", "busy_timeout(0)")
+	query.Set("_txlock", "immediate")
+	uri.RawQuery = query.Encode()
+	return uri.String()
+}
+
+// durableSettings are the connection settings dsn asks for, as PRAGMA
+// reads them back; settle refuses a connection without any of them.
+func durableSettings() map[string]string {
+	return map[string]string{
+		"locking_mode":         "exclusive",
+		"journal_mode":         "delete",
+		"synchronous":          "2",
+		"fullfsync":            "1",
+		"checkpoint_fullfsync": "1",
+		"trusted_schema":       "0",
+	}
+}
+
+// settle checks the connection's settings and takes the lock with an
+// immediate transaction; another process that holds the database, or only
+// reads it, makes it fail at once with ErrHeld.
+func (s *sqliteStore) settle(ctx context.Context) error {
+	for name, want := range durableSettings() {
+		var got string
+		if err := s.conn.QueryRowContext(ctx, "PRAGMA "+name).Scan(&got); err != nil {
+			return mapError(err)
+		}
+		if strings.ToLower(got) != want {
+			return fmt.Errorf("%w: PRAGMA %s is %q, not %q", ErrUnavailable, name, got, want)
+		}
+	}
+	ctx, err := uncancelable(ctx)
+	if err != nil {
+		return err
+	}
+	tx, err := s.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return mapError(err)
+	}
+	// The transaction writes nothing, so a commit that fails has a known
+	// outcome: a busy one is the lock that a reader in another process
+	// holds, ErrHeld, not a write of unknown outcome.
+	if err := tx.Commit(); err != nil {
+		return mapError(err)
+	}
+	return nil
+}
+
+// verify checks a whole database: its kind and format, SQLite's quick
+// check, the schema object by object, and the stored rows against this
+// package's rules.
+func (s *sqliteStore) verify(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var id, version int64
+	if err := s.conn.QueryRowContext(ctx, "PRAGMA application_id").Scan(&id); err != nil {
+		return mapError(err)
+	}
+	if id == 0 {
+		// An es state init that did not finish leaves such a file.
+		return fmt.Errorf("%w: it holds no installation (application ID 0), as an interrupted es state init leaves it: remove the files in the state folder and run es state init again", ErrUnsupported)
+	}
+	if id != applicationID {
+		return fmt.Errorf("%w: it is not an installation database (application ID %d)", ErrUnsupported, id)
+	}
+	if err := s.conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return mapError(err)
+	}
+	if version != schemaVersion {
+		return fmt.Errorf("%w: format %d, and this ES reads format %d only", ErrUnsupported, version, schemaVersion)
+	}
+	var check string
+	if err := s.conn.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&check); err != nil {
+		return mapError(err)
+	}
+	if check != "ok" {
+		return fmt.Errorf("%w: quick check: %s", ErrCorrupt, check)
+	}
+	rows, err := s.conn.QueryContext(ctx, `SELECT type, name, sql FROM sqlite_schema ORDER BY name`)
+	if err != nil {
+		return mapError(err)
+	}
+	stored := map[string]schemaObject{}
+	for rows.Next() {
+		var object schemaObject
+		var text sql.NullString
+		if err := rows.Scan(&object.kind, &object.name, &text); err != nil {
+			rows.Close()
+			return mapError(err)
+		}
+		object.sql = text.String
+		stored[object.name] = object
+	}
+	if err := rows.Close(); err != nil {
+		return mapError(err)
+	}
+	if err := rows.Err(); err != nil {
+		return mapError(err)
+	}
+	// SQLite adds an automatic index for each TEXT primary key.
+	expected := map[string]schemaObject{"sqlite_autoindex_es_floor_1": {kind: "index", name: "sqlite_autoindex_es_floor_1"}}
+	for _, object := range schema {
+		expected[object.name] = object
+	}
+	if len(stored) != len(expected) {
+		return fmt.Errorf("%w: the schema has %d objects, not %d", ErrCorrupt, len(stored), len(expected))
+	}
+	for name, want := range expected {
+		if got, ok := stored[name]; !ok || got != want {
+			return fmt.Errorf("%w: schema object %s differs", ErrCorrupt, name)
+		}
+	}
+	installation, err := loadInstallation(ctx, s.conn)
+	if err != nil {
+		return err
+	}
+	floor, err := loadFloor(ctx, s.conn, FloorTrustSequence)
+	if err != nil {
+		return err
+	}
+	if floor.Epoch > installation.Epoch {
+		return fmt.Errorf("%w: the trust floor names epoch %d, after the installation's %d", ErrCorrupt, floor.Epoch, installation.Epoch)
+	}
+	return nil
+}
+
+func (s *sqliteStore) transaction(ctx context.Context, body func(context.Context, *sql.Tx) error) error {
+	ctx, err := uncancelable(ctx)
+	if err != nil {
+		return err
+	}
+	tx, err := s.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return mapError(err)
+	}
+	if err := body(ctx, tx); err != nil {
+		_ = tx.Rollback()
+		if isOwnError(err) {
+			return err
+		}
+		return mapError(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("%w: %v", ErrCommitUnknown, err)
+	}
+	return nil
+}
+
+// uncancelable refuses a context that has already ended and returns one
+// that its end does not reach, for a transaction. database/sql rolls back a
+// transaction whose context ends from a goroutine of its own, and Rollback
+// does not wait for it: a read on the connection right after could still
+// see the rows of a write that is never stored. A transaction on this
+// context ends only by its own Commit or Rollback, before the call that
+// ran it returns.
+func uncancelable(ctx context.Context) (context.Context, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	return context.WithoutCancel(ctx), nil
+}
+
+type queryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func loadInstallation(ctx context.Context, q queryer) (Installation, error) {
+	var id []byte
+	var installation Installation
+	if err := q.QueryRowContext(ctx, loadInstallationSQL).Scan(&id, &installation.Epoch); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Installation{}, fmt.Errorf("%w: no installation row", ErrCorrupt)
+		}
+		return Installation{}, mapError(err)
+	}
+	if len(id) != len(installation.ID) || installation.Epoch < 1 {
+		return Installation{}, fmt.Errorf("%w: the installation row breaks its rules", ErrCorrupt)
+	}
+	copy(installation.ID[:], id)
+	if installation.ID == [32]byte{} {
+		return Installation{}, fmt.Errorf("%w: the installation ID is zero", ErrCorrupt)
+	}
+	return installation, nil
+}
+
+func loadFloor(ctx context.Context, q queryer, name FloorName) (Floor, error) {
+	var digest []byte
+	var floor Floor
+	if err := q.QueryRowContext(ctx, loadFloorSQL, string(name)).Scan(&floor.Value, &digest, &floor.Revision, &floor.Epoch); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Floor{}, fmt.Errorf("%w: no %s floor", ErrCorrupt, name)
+		}
+		return Floor{}, mapError(err)
+	}
+	if floor.Value < 0 || floor.Revision < 1 || floor.Epoch < 1 || (digest != nil && len(digest) != len(floor.Digest)) {
+		return Floor{}, fmt.Errorf("%w: the %s floor breaks its rules", ErrCorrupt, name)
+	}
+	if digest != nil {
+		copy(floor.Digest[:], digest)
+		floor.DigestKnown = true
+	}
+	return floor, nil
+}
+
+func loadFloorTx(ctx context.Context, tx *sql.Tx, name FloorName) (Floor, error) {
+	return loadFloor(ctx, tx, name)
+}
+
+// databasePath checks dir and names the database in it.
+func databasePath(dir string) (string, error) {
+	if err := checkFolder(dir); err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, FileName), nil
+}
+
+// databaseFiles are the database and the files SQLite may keep beside it.
+func databaseFiles(path string) []string {
+	return []string{path, path + "-wal", path + "-shm", path + "-journal"}
+}
+
+func removeDatabaseFiles(path string) {
+	for _, name := range databaseFiles(path) {
+		_ = os.Remove(name)
+	}
+}
+
+// checkFolder accepts an absolute, clean path to a folder, not a link,
+// owned by this process's effective user, that neither its group nor others
+// can read, write or enter, below folders that checkParents accepts, on a
+// file system that checkFileSystem accepts.
+func checkFolder(dir string) error {
+	if dir == "" || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+		return fmt.Errorf("%w: %q is not an absolute, clean path", ErrUnsafe, dir)
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%w: the folder %s does not exist", ErrUnsafe, dir)
+		}
+		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%w: %s is not a folder", ErrUnsafe, dir)
+	}
+	if err := checkOwnerAndMode(dir, info); err != nil {
+		return err
+	}
+	if err := checkParents(dir); err != nil {
+		return err
+	}
+	return checkFileSystem(dir, "put state.dir on one of them")
+}
+
+// checkParents accepts the folders above dir, up to the root folder, when
+// each is a folder, not a link, that belongs to root or to this process's
+// effective user, and that its group and others cannot write unless the
+// sticky bit is set, as on /tmp, so that they cannot rename what they do not
+// own. Whoever could write one of them could put an older copy of the
+// installation database in dir's place.
+func checkParents(dir string) error {
+	for parent := filepath.Dir(dir); ; parent = filepath.Dir(parent) {
+		info, err := os.Lstat(parent)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrUnavailable, err)
+		}
+		switch {
+		case info.Mode()&fs.ModeSymlink != 0:
+			return fmt.Errorf("%w: %s, above the state folder, is a link: name the state folder by a path with no link", ErrUnsafe, parent)
+		case !info.IsDir():
+			return fmt.Errorf("%w: %s, above the state folder, is not a folder", ErrUnsafe, parent)
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return fmt.Errorf("%w: cannot read the owner of %s", ErrUnsafe, parent)
+		}
+		if stat.Uid != 0 && int(stat.Uid) != os.Geteuid() {
+			return fmt.Errorf("%w: %s, above the state folder, belongs to user %d: every folder above it must belong to root or to ES's user %d", ErrUnsafe, parent, stat.Uid, os.Geteuid())
+		}
+		if info.Mode().Perm()&0o022 != 0 && info.Mode()&fs.ModeSticky == 0 {
+			return fmt.Errorf("%w: %s, above the state folder, has mode %04o: its group and others must not write it", ErrUnsafe, parent, info.Mode().Perm())
+		}
+		if parent == filepath.Dir(parent) {
+			return nil
+		}
+	}
+}
+
+// checkFile accepts a regular file with one link, owned by this process's
+// effective user, that neither its group nor others can read or write, on a
+// file system that checkFileSystem accepts. The files SQLite keeps beside
+// the database are held to the same rules when they exist.
+func checkFile(path string, required bool) error {
+	for i, name := range databaseFiles(path) {
+		info, err := os.Lstat(name)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				if i == 0 && required {
+					return ErrNotFound
+				}
+				continue
+			}
+			return fmt.Errorf("%w: %v", ErrUnavailable, err)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s is not a regular file", ErrUnsafe, name)
+		}
+		if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Nlink != 1 {
+			return fmt.Errorf("%w: %s has more than one name", ErrUnsafe, name)
+		}
+		if err := checkOwnerAndMode(name, info); err != nil {
+			return err
+		}
+		// A file mounted over its name in the folder is on its own file
+		// system, whatever the folder's is.
+		if err := checkFileSystem(name, "mount nothing over the files in state.dir"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkOwnerAndMode(name string, info fs.FileInfo) error {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Errorf("%w: cannot read the owner of %s", ErrUnsafe, name)
+	}
+	if int(stat.Uid) != os.Geteuid() {
+		return fmt.Errorf("%w: %s belongs to user %d, not to ES's user %d", ErrUnsafe, name, stat.Uid, os.Geteuid())
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("%w: %s has mode %04o; its group and others must have no access", ErrUnsafe, name, info.Mode().Perm())
+	}
+	return nil
+}
+
+func syncFolder(dir string) error {
+	folder, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	syncErr := folder.Sync()
+	closeErr := folder.Close()
+	if syncErr != nil {
+		return fmt.Errorf("%w: %v", ErrUnavailable, syncErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("%w: %v", ErrUnavailable, closeErr)
+	}
+	return nil
+}
+
+func isOwnError(err error) bool {
+	for _, own := range []error{ErrNotFound, ErrExists, ErrHeld, ErrStale, ErrNotHigher, ErrCommitUnknown, ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed} {
+		if errors.Is(err, own) {
+			return true
+		}
+	}
+	return false
+}
+
+// mapError gives a SQLite error one of this package's errors, keeping its
+// text.
+func mapError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if isOwnError(err) {
+		return err
+	}
+	lower := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lower, "database is locked"), strings.Contains(lower, "sqlite_busy"), strings.Contains(lower, "sqlite_locked"):
+		return fmt.Errorf("%w: %v", ErrHeld, err)
+	case strings.Contains(lower, "not a database"), strings.Contains(lower, "malformed"), strings.Contains(lower, "corrupt"),
+		strings.Contains(lower, "constraint"), strings.Contains(lower, "trigger"), strings.Contains(lower, "check failed"),
+		strings.Contains(lower, "no such table"), strings.Contains(lower, "no such column"):
+		return fmt.Errorf("%w: %v", ErrCorrupt, err)
+	default:
+		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+}

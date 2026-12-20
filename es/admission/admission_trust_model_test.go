@@ -215,8 +215,8 @@ func TestAdmissionNeverGoesBackToAnOlderTrustSequence(t *testing.T) {
 			t.Fatalf("%s under sequence 4 moved the newest to sequence %d", name, sequence)
 		}
 	}
-	want := "es admission: trust model unavailable: EGS served trust sequence 4, older than sequence 5, which this ES already used; " +
-		"if this line repeats, set EGS's update_revision above 5 and restart EGS\n"
+	want := "es admission: trust model unavailable: EGS served trust sequence 4, older than sequence 5, ES's trust floor; " +
+		"if this line repeats, EGS runs an older egs.json: put its newest lists back, set update_revision above 5 and restart EGS\n"
 	if !strings.Contains(logs.String(), want) {
 		t.Fatalf("log %q does not hold %q", logs.String(), want)
 	}
@@ -227,7 +227,7 @@ func TestAdmissionNeverGoesBackToAnOlderTrustSequence(t *testing.T) {
 	logs.Reset()
 	f.egs.serveAt(f.revokingSigner(), 5)
 	f.refused(http.StatusServiceUnavailable, "trust_model_unavailable")
-	want = "es admission: trust model unavailable: EGS serves other trust lists under sequence 5, which this ES already used with its own lists: " +
+	want = "es admission: trust model unavailable: EGS serves other trust lists under sequence 5, the sequence of ES's trust floor, which ES accepted with other lists: " +
 		"raise EGS's update_revision and restart EGS\n"
 	if logs.String() != want {
 		t.Fatalf("log %q, want %q", logs.String(), want)
@@ -249,7 +249,7 @@ func TestAdmissionNeverGoesBackToAnOlderTrustSequence(t *testing.T) {
 
 func TestStartupAcceptsWhatEGSServesAndAdmissionsMoveOnFromIt(t *testing.T) {
 	f := newAdmissionTrustFixture(t)
-	f.service.trustModel, f.service.trustSequence = nil, 0
+	startFresh(f.service)
 	f.egs.serveAt(f.trust, 9)
 	if err := f.service.Initialize(context.Background()); err != nil {
 		t.Fatal(err)
@@ -262,7 +262,7 @@ func TestStartupAcceptsWhatEGSServesAndAdmissionsMoveOnFromIt(t *testing.T) {
 
 	t.Run("a startup EGS cannot serve fails", func(t *testing.T) {
 		g := newAdmissionTrustFixture(t)
-		g.service.trustModel, g.service.trustSequence = nil, 0
+		startFresh(g.service)
 		g.egs.failing(true)
 		if err := g.service.Initialize(context.Background()); err == nil {
 			t.Fatal("startup succeeded without a trust model")
@@ -273,24 +273,49 @@ func TestStartupAcceptsWhatEGSServesAndAdmissionsMoveOnFromIt(t *testing.T) {
 	})
 }
 
-// The newest sequence lives in memory. A restarted ES accepts whatever
-// sequence EGS serves first, an older one too, because no floor is kept
-// across restarts on this path yet (backlog RS-2: the floor comes when the
-// store opens at startup). This test pins that limit: when a restarted ES
-// starts refusing here, it fails with LIMIT CHANGED, and the docs that name
-// the limit must change with it.
-func TestTrustSequenceLimitARestartedESAcceptsAnOlderSequence(t *testing.T) {
+// A restarted ES of the same installation does not go back to older
+// trust: the installation database keeps the highest sequence the first
+// process saw, so a startup under an older sequence is refused, the floor's
+// own sequence needs the lists stored with it, and only a higher sequence
+// starts. (This replaces the limit test of the in-memory floor; backlog
+// RS-2, reliable-submit wiring PR 7a.)
+func TestARestartedESStartsOnlyAtOrAboveItsTrustFloor(t *testing.T) {
+	ctx := context.Background()
+	dir := newTestStateDir(t)
 	f := newAdmissionTrustFixture(t)
+	attachTrustFloor(t, f.service, dir)
 	f.egs.serveAt(f.revokingArtifact(), 6)
 	f.refused(http.StatusForbidden, "artifact_revoked")
+	stopped(t, f.service)
 
 	restarted := newAdmissionTrustFixture(t)
-	restarted.egs.serveAt(restarted.trust, 5)
-	if err := restarted.service.Initialize(context.Background()); err != nil {
-		t.Fatalf("LIMIT CHANGED: a restarted ES refused an older sequence at startup: %v", err)
+	startFresh(restarted.service)
+	attachTrustFloor(t, restarted.service, dir)
+	for _, step := range []struct {
+		trust egscontract.RuntimeTrustPolicy
+		seq   int64
+		want  string
+	}{
+		{restarted.trust, 5, "EGS served trust sequence 5, older than sequence 6, ES's trust floor"},
+		{restarted.trust, 6, "EGS serves other trust lists under sequence 6, the sequence of ES's trust floor"},
+	} {
+		restarted.egs.serveAt(step.trust, step.seq)
+		if err := restarted.service.Initialize(ctx); err == nil || !strings.Contains(err.Error(), step.want) {
+			t.Fatalf("a restarted ES under sequence %d: %v, want %q", step.seq, err, step.want)
+		}
+		if restarted.service.trustModelVerified || restarted.service.trustModel != nil {
+			t.Fatalf("a refused startup under sequence %d left trust verified", step.seq)
+		}
+	}
+	restarted.egs.serveAt(restarted.trust, 7)
+	if err := restarted.service.Initialize(ctx); err != nil {
+		t.Fatalf("control: a restarted ES under a higher sequence: %v", err)
+	}
+	if sequence, lists := restarted.held(); sequence != 7 || lists != canonicalTrust(t, restarted.trust) || !restarted.service.trustModelVerified {
+		t.Fatalf("a restarted ES under sequence 7 holds sequence %d", sequence)
 	}
 	if err := restarted.prepare(); err != nil {
-		t.Fatalf("LIMIT CHANGED: a restarted ES refused an admission under an older sequence: %+v", err)
+		t.Fatalf("control: an admission after the restart: %+v", err)
 	}
 }
 
@@ -388,8 +413,10 @@ func TestAcceptTrustModelRefusesListsItCannotEncode(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			held := snapshotRuntimeTrustModel(c.held)
-			s := &Service{trustModel: &held, trustSequence: 4}
-			if err := s.acceptTrustModel(c.served, 4); err == nil {
+			// The floor names lists by their digest, so held lists that cannot
+			// be encoded stand for a floor that names other lists.
+			s := &Service{trustModel: &held, trustModelSequence: 4, trustSequence: 4, trustListsKnown: true}
+			if err := s.acceptTrustModel(context.Background(), c.served, 4); err == nil {
 				t.Fatal("accepted lists it cannot encode under the sequence it holds")
 			}
 			if s.trustModel != &held || s.trustSequence != 4 {
@@ -503,7 +530,7 @@ func TestATrustReadEndsWhenItsCallerGoesAway(t *testing.T) {
 			return nil
 		},
 		"startup": func(f *admissionTrustFixture, ctx context.Context) error {
-			f.service.trustModel, f.service.trustSequence = nil, 0
+			startFresh(f.service)
 			if err := f.service.Initialize(ctx); err == nil {
 				return errors.New("startup succeeded while EGS hangs")
 			}

@@ -201,13 +201,19 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 	// published, because its config names ARS and EGS as its only
 	// dependencies. After step 8, the AGS upgrade's and the signing key
 	// rotation's rollback refuse a backup made before it, because each
-	// restores only over the file its apply wrote or replaced.
+	// restores only over the file its apply wrote or replaced. The rotation's
+	// rollback also restores over its own copy, which for egs.json carries a
+	// raised update_revision and for every other file, ags.json among them,
+	// is the file the rotation replaced (read_backup checks its SHA-256).
 	assertContainsAll(t, "ES dependencies", compactText(mustRead(t, "es/config/config.go")),
 		"type DependenciesConfig struct { ArtifactRegistry DependencyConfig `json:\"artifact_registry\"` ExecutionGovernance DependencyConfig `json:\"execution_governance\"` }")
 	assertContainsAll(t, "AGS upgrade rollback", mustRead(t, "scripts/internal/remote_alpha_upgrade_ags.py"),
 		`if sha256_hex(now) not in (entry["sha256"], entry["new_sha256"]):`)
 	assertContainsAll(t, "signing key rotation rollback", mustRead(t, "scripts/internal/remote_alpha_rotate_signing_keys.py"),
-		`if sha256_hex(now) not in (entry["sha256"], entry["rotated_sha256"]):`)
+		`if sha256_hex(now) not in (entry["sha256"], entry["rotated_sha256"], sha256_hex(copy)):`,
+		`if sha256_hex(copy) != entry["sha256"] or len(copy) != entry["size"]:`,
+		`if config == "egs":
+            copy, doc = egs_rollback_copy(copy, f"the backup copy of {path}")`)
 	// While AGS is stopped, the AGS upgrade, the key rotation and the ES
 	// upgrade refuse to check or apply, the ES upgrade's rollback starts only
 	// Nomad and ES and then refuses because AGS does not answer, and the User

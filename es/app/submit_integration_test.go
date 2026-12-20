@@ -1852,6 +1852,7 @@ func startSubmitStackWithOptions(t *testing.T, opts submitStackOptions) *submitS
 	stack.agsRunning = true
 
 	esCfg := esconfig.Config{
+		State: esconfig.StateConfig{Dir: newESStateFolder(t)},
 		HTTP: esconfig.HTTPConfig{
 			BindAddress:            "127.0.0.1",
 			Port:                   0,

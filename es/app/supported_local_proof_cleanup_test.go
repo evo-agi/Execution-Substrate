@@ -39,6 +39,21 @@ func TestSupportedLocalProofCleanupRemovesOnlyOwnedScratch(t *testing.T) {
 	if err := os.MkdirAll(orphanBootstrap, 0o755); err != nil {
 		t.Fatalf("mkdir orphan bootstrap dir: %v", err)
 	}
+	// Setup keeps each proof's ES state folder at
+	// <SUPPORTED_LOCAL_ES_STATE_PARENT>/<proof-id>/es-state, outside the
+	// proof folder: it goes with its stale proof folder, before it, and
+	// stays for the current proof and for a folder that is not a proof's.
+	stateParent := filepath.Join(t.TempDir(), "es-state-parent")
+	for _, id := range []string{"stale-owned", "current-owned", "foreign"} {
+		if err := os.MkdirAll(filepath.Join(stateParent, id, "es-state"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A stale proof folder whose name holds no proof id, here "..", names
+	// no ES state folder: the cleanup removes it and nothing at
+	// <SUPPORTED_LOCAL_ES_STATE_PARENT>/.., the parent's own parent.
+	staleNoID := filepath.Join(parentDir, "es-proof-..")
+	writeOwnedProofScratch(t, staleNoID)
 	fakeBin := filepath.Join(t.TempDir(), "bin")
 	if err := os.Mkdir(fakeBin, 0o700); err != nil {
 		t.Fatal(err)
@@ -51,7 +66,7 @@ shift
 if [ "$1" = true ]; then exit 0; fi
 if [ "$1" = rm ] && [ "$2" = -rf ] && [ "$#" = 3 ]; then
   case "$3" in
-    "$FAKE_PROOF_PARENT"/es-proof-stale-owned|"$FAKE_PROOF_PARENT"/es-proof-stale-owned.bootstrap|"$FAKE_PROOF_PARENT"/es-proof-orphan.bootstrap)
+    "$FAKE_PROOF_PARENT"/es-proof-stale-owned|"$FAKE_PROOF_PARENT"/es-proof-stale-owned.bootstrap|"$FAKE_PROOF_PARENT"/es-proof-orphan.bootstrap|"$FAKE_STATE_PARENT"/stale-owned|"$FAKE_PROOF_PARENT"/es-proof-..)
       exec /bin/rm -rf "$3" ;;
   esac
 fi
@@ -71,7 +86,9 @@ exit 92
 		"PATH="+fakeBin+string(os.PathListSeparator)+auditSafeScriptPath(t),
 		"FAKE_SUDO_LOG="+sudoLog,
 		"FAKE_PROOF_PARENT="+parentDir,
+		"FAKE_STATE_PARENT="+stateParent,
 		"SUPPORTED_LOCAL_PROOF_PARENT="+parentDir,
+		"SUPPORTED_LOCAL_ES_STATE_PARENT="+stateParent,
 		"SUPPORTED_LOCAL_PROOF_DIR="+currentOwned,
 		"SUPPORTED_LOCAL_CLEANUP_RUN_BRINGUP_DOWN=0",
 	)
@@ -96,11 +113,58 @@ exit 92
 	assertPathPresent(t, currentOwned+".bootstrap")
 	assertPathPresent(t, foreignNamed)
 	assertPathRemoved(t, orphanBootstrap)
+	assertPathRemoved(t, filepath.Join(stateParent, "stale-owned"))
+	assertPathRemoved(t, staleNoID)
+	assertPathPresent(t, filepath.Join(stateParent, "current-owned", "es-state"))
+	assertPathPresent(t, filepath.Join(stateParent, "foreign", "es-state"))
 	transport, err := os.ReadFile(sudoLog)
-	if err != nil || strings.Count(string(transport), "-n true\n") != 3 ||
-		strings.Count(string(transport), "-n rm -rf ") != 3 ||
-		strings.Contains(string(transport), currentOwned) || strings.Contains(string(transport), foreignNamed) {
+	if err != nil || strings.Count(string(transport), "-n true\n") != 5 ||
+		strings.Count(string(transport), "-n rm -rf ") != 5 ||
+		strings.Contains(string(transport), currentOwned) || strings.Contains(string(transport), foreignNamed) ||
+		strings.Contains(string(transport), "current-owned") || strings.Contains(string(transport), filepath.Join(stateParent, "foreign")) {
 		t.Fatalf("cleanup privilege fixture exceeded exact owned paths: err=%v calls=%q", err, transport)
+	}
+	stateRemoved := strings.Index(string(transport), "-n rm -rf "+filepath.Join(stateParent, "stale-owned")+"\n")
+	proofRemoved := strings.Index(string(transport), "-n rm -rf "+staleOwned+"\n")
+	if stateRemoved < 0 || proofRemoved < stateRemoved {
+		t.Fatalf("the stale proof's ES state is not removed before its proof folder: %q", transport)
+	}
+}
+
+// RT2-4 (red-team 02 of ES #160): the cleanup names a proof's ES state
+// folder only from the proof folder's own last name, es-proof-<id>. A name
+// with a trailing line break, or without the prefix, names none, so the
+// cleanup cannot take another proof's state folder with it.
+func TestSupportedLocalProofCleanupNamesTheStateFolderOnlyFromTheProofFolder(t *testing.T) {
+	helperPath := filepath.Join(executionPlatformRepoRoot(t), "scripts", "internal", "supported_local_proof_cleanup.sh")
+	for dir, want := range map[string]string{
+		"/tmp/es-proof-a":                          "/run/es-state-parent/a",
+		"es-proof-a":                               "/run/es-state-parent/a",
+		"/tmp/es-proof-Proof_1-x":                  "/run/es-state-parent/Proof_1-x",
+		"/tmp/es-proof-a\n":                        "",
+		"/tmp/es-proof-a\n\n":                      "",
+		"/tmp/es-proof-a/":                         "",
+		"/tmp/a":                                   "",
+		"/tmp/x-es-proof-a":                        "",
+		"/tmp/es-proof-a/es-state":                 "",
+		"/tmp/es-proof-":                           "",
+		"/tmp/es-proof-..":                         "",
+		"/tmp/es-proof-a b":                        "",
+		"/tmp/es-proof-" + strings.Repeat("a", 80): "/run/es-state-parent/" + strings.Repeat("a", 80),
+		"/tmp/es-proof-" + strings.Repeat("a", 81): "",
+	} {
+		command := exec.Command("bash", "-c", `source "$1" help >/dev/null; es_state_dir_for "$2"; printf end`, "bash", helperPath, dir)
+		command.Env = auditControlledScriptEnv(t, "PATH="+auditSafeScriptPath(t), "SUPPORTED_LOCAL_ES_STATE_PARENT=/run/es-state-parent")
+		output, err := command.CombinedOutput()
+		if err != nil {
+			t.Fatalf("es_state_dir_for %q: %v %q", dir, err, output)
+		}
+		if want != "" {
+			want += "\n"
+		}
+		if string(output) != want+"end" {
+			t.Fatalf("es_state_dir_for %q printed %q, want %q", dir, output, want)
+		}
 	}
 }
 

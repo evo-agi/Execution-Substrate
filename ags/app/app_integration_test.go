@@ -720,6 +720,7 @@ func startES(t *testing.T, stack *publishedStack) {
 	t.Helper()
 
 	cfg := esconfig.Config{
+		State: esconfig.StateConfig{Dir: newESStateFolder(t)},
 		HTTP: esconfig.HTTPConfig{
 			BindAddress:            "127.0.0.1",
 			Port:                   0,

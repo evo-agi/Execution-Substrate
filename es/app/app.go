@@ -45,6 +45,7 @@ func New(cfg config.Config) (*App, error) {
 
 	namespaceIssuers, err := cfg.Security.ParsedNamespaceIssuers()
 	if err != nil {
+		_ = service.Close()
 		return nil, err
 	}
 	server := api.NewServer(service, cfg.Security.BootstrapIssuerCommonName, cfg.Authorization.AllowedSPIFFEPathPrefixes, app.Started, namespaceIssuers...)
@@ -122,11 +123,24 @@ func (a *App) Start(ctx context.Context) (string, error) {
 	return listener.Addr().String(), nil
 }
 
+// Shutdown stops the HTTP server and then releases the installation
+// database, so that another ES process can open it.
 func (a *App) Shutdown(ctx context.Context) error {
 	a.mu.Lock()
 	a.started = false
 	a.mu.Unlock()
-	return a.httpServer.Shutdown(ctx)
+	shutdownErr := a.httpServer.Shutdown(ctx)
+	closeErr := a.service.Close()
+	if shutdownErr != nil {
+		return shutdownErr
+	}
+	return closeErr
+}
+
+// Close releases the installation database of an App that was built but
+// never started, or whose Start failed.
+func (a *App) Close() error {
+	return a.service.Close()
 }
 
 func (a *App) loadTLSConfig() (*tls.Config, error) {

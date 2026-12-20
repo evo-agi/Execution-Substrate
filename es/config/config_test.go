@@ -1464,3 +1464,87 @@ var testVerificationPublicKeyHex = func() string {
 	}
 	return hex.EncodeToString(public)
 }()
+
+// state.dir is optional when the config is loaded, and ES refuses to start
+// without it (admission.NewService). When it is given, it is an absolute,
+// clean path, neither inside nor around an execution root.
+func TestStateDirIsOptionalAndOutsideTheExecutionRoots(t *testing.T) {
+	if err := validTestConfig().Validate(); err != nil {
+		t.Fatalf("a config without state.dir: %v", err)
+	}
+	// The values come as es.json gives them.
+	withState := func(t *testing.T, cfg Config, state string) Config {
+		t.Helper()
+		if err := json.Unmarshal([]byte(state), &cfg.State); err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	for _, state := range []string{`{"dir": "relative/es-state"}`, `{"dir": " /abs/path/es-state"}`, `{"dir": "/abs/path/es-state/"}`,
+		`{"dir": "/abs/path/./es-state"}`, `{"dir": "/abs/path/../es-state"}`} {
+		if err := withState(t, validTestConfig(), state).Validate(); err == nil || !strings.Contains(err.Error(), "state.dir must be an absolute path") {
+			t.Fatalf("state %s: %v", state, err)
+		}
+	}
+	// RT3-N2 (red-team 03 of ES #160): a NUL character, which no path on
+	// the host can hold, is refused at load, in a path that is otherwise
+	// absolute and clean too.
+	for _, state := range []string{`{"dir": "/abs/path/es-state\u0000"}`, `{"dir": "/abs/\u0000/es-state"}`} {
+		if err := withState(t, validTestConfig(), state).Validate(); err == nil || err.Error() != "state.dir must not contain a NUL character" {
+			t.Fatalf("state %s: %v", state, err)
+		}
+	}
+	// RT4-N2 (red-team 04 of ES #160): a control character is refused too,
+	// a line break above all, which would end the launcher's mount line
+	// (scripts/05_start_es.sh); a space or a colon is not one. Check 07 of
+	// ES #160: the C1 controls, U+0080 to U+009F, are control characters
+	// too.
+	for _, state := range []string{`{"dir": "/abs/path/es-state\n"}`, `{"dir": "/abs/path/es\tstate"}`, `{"dir": "/abs/path/es-state\r"}`,
+		`{"dir": "/abs/\u001b/es-state"}`, `{"dir": "/abs/path/es-state\u007f"}`, `{"dir": "/abs/\u0001/es-state"}`, `{"dir": "/abs/\u001f/es-state"}`,
+		`{"dir": "/abs/path/es-state\u0085"}`, `{"dir": "/abs/\u0080/es-state"}`, `{"dir": "/abs/\u009f/es-state"}`} {
+		if err := withState(t, validTestConfig(), state).Validate(); err == nil || err.Error() != "state.dir must not contain a control character, such as a line break or a tab" {
+			t.Fatalf("state %s: %v", state, err)
+		}
+	}
+	// RT5-N1 (red-team 05 of ES #160): encoding/json reads bytes that are
+	// not UTF-8, and an escaped lone surrogate, as U+FFFD, which is refused,
+	// written as itself too; a pair of surrogates is one valid character.
+	for _, state := range []string{`{"dir": "/abs/path/es-\udc80"}`, `{"dir": "/abs/path/es-\ud800"}`, "{\"dir\": \"/abs/path/es-\xff\"}",
+		"{\"dir\": \"/abs/\x80/es-state\"}", `{"dir": "/abs/path/es-\ufffd"}`} {
+		if err := withState(t, validTestConfig(), state).Validate(); err == nil || err.Error() != "state.dir must be valid UTF-8 and must not contain U+FFFD" {
+			t.Fatalf("state %q: %v", state, err)
+		}
+	}
+	for _, state := range []string{`{"dir": "/abs/path/es-state "}`, `{"dir": "/abs/path/es:state"}`, `{"dir": "/abs/path/\u00fc-state"}`, `{"dir": "/abs/path/es-\ud83d\ude00"}`} {
+		if err := withState(t, validTestConfig(), state).Validate(); err != nil {
+			t.Fatalf("state %s: %v", state, err)
+		}
+	}
+	data, err := os.ReadFile(testutil.Path(filepath.Join(".examples", "config", "es.json")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if data, err = json.Marshal(testutil.WithFreshSigningKeys(t, doc)); err != nil {
+		t.Fatal(err)
+	}
+	var submit Config
+	if err := json.Unmarshal(data, &submit); err != nil {
+		t.Fatal(err)
+	}
+	if !submit.SubmitConfigured() || submit.State.Dir != "/abs/path/es-state" || submit.Validate() != nil {
+		t.Fatalf("control: the example is not a valid Submit config with state.dir: %q %v", submit.State.Dir, submit.Validate())
+	}
+	for _, state := range []string{`{"dir": "/abs/path/es-staging"}`, `{"dir": "/abs/path/es-staging/state"}`, `{"dir": "/abs/path/es-results/state"}`,
+		`{"dir": "/abs/path"}`, `{"dir": "/"}`} {
+		if err := withState(t, submit, state).Validate(); err == nil || !strings.Contains(err.Error(), "state.dir must be outside execution.") {
+			t.Fatalf("state %s with the execution roots: %v", state, err)
+		}
+	}
+	if err := withState(t, submit, `{"dir": "/abs/path/es-staging-state"}`).Validate(); err != nil {
+		t.Fatalf("control: a sibling whose name starts with a root's name: %v", err)
+	}
+}
