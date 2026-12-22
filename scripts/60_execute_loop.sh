@@ -272,7 +272,7 @@ write_phase_http_error() {
   fi
 
   category="$(client_category_for_http_failure "${phase}" "${status}" "${code}" "${body}")"
-  next_step="$(client_next_step_for_category "${category}" "${phase}")"
+  next_step="$(client_next_step_for_http_failure "${phase}" "${status}" "${code}" "${category}")"
   client_print_failure_report "${phase}" "${category}" "${message}" "${next_step}" "${status}" "${code}"
   printf 'response:\n' >&2
   client_print_payload "${response_path}" >&2
@@ -289,11 +289,11 @@ write_phase_transport_error() {
   local detail
 
   category="$(client_category_for_transport_failure "${curl_exit}" "${stderr_path}")"
-  next_step="$(client_next_step_for_category "${category}" "${phase}")"
   detail="$(client_trimmed_file "${stderr_path}")"
   if [[ -z "${detail}" ]]; then
     detail="curl failed for ${url}"
   fi
+  next_step="$(client_next_step_for_transport_failure "${phase}" "${curl_exit}" "${detail}" "${category}")"
 
   client_print_failure_report "${phase}" "${category}" "${detail}" "${next_step}"
   if [[ -s "${stderr_path}" ]]; then
@@ -310,8 +310,11 @@ fail_local_phase() {
   local error_code=${4:-}
   local http_status=${5:-}
   local next_step
+  next_step=${6:-}
 
-  next_step="$(client_next_step_for_category "${category}" "${phase}")"
+  if [[ -z "${next_step}" ]]; then
+    next_step="$(client_next_step_for_category "${category}" "${phase}")"
+  fi
   client_print_failure_report "${phase}" "${category}" "${message}" "${next_step}" "${http_status}" "${error_code}"
   fail_phase "${phase}" "${message}" "${error_code}" "${http_status}" "${category}" "${next_step}"
 }
@@ -754,7 +757,8 @@ fi
 RUN_ID="$(json_get "${SUBMIT_RESPONSE_PATH}" 'payload.get("run_id", "")')"
 
 if [[ -z "${RUN_ID}" ]]; then
-  fail_local_phase "submit" "$(client_category_readiness)" "submit response omitted run_id" "invalid_submit_response" "${submit_status}"
+  submit_ambiguity_next_step="$(client_next_step_for_submit_ambiguity "$(client_category_readiness)")"
+  fail_local_phase "submit" "$(client_category_readiness)" "submit response omitted run_id" "invalid_submit_response" "${submit_status}" "${submit_ambiguity_next_step}"
 fi
 echo "submit: accepted run_id=${RUN_ID}"
 

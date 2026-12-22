@@ -174,6 +174,21 @@ client_next_step_for_category() {
   esac
 }
 
+client_submit_ambiguity_next_step() {
+  local category=$1
+  local lead=$2
+  local reference
+  local diagnostics
+
+  reference="$(client_troubleshooting_reference)"
+  diagnostics="$(client_diagnostics_instruction_for_category "${category}" 2>/dev/null || true)"
+  printf '%s\n' "${lead} Do not submit again yet: that can start a second run. Ask the operator to check Nomad for a new exec-run-... job first. ${diagnostics} ${reference}"
+}
+
+client_next_step_for_submit_ambiguity() {
+  client_submit_ambiguity_next_step "$1" "ES may have started this run, because it could not confirm whether Nomad took the job."
+}
+
 client_trimmed_file() {
   local path=$1
   python3 -I - <<'PY' "$path"
@@ -403,6 +418,94 @@ client_category_for_http_failure() {
   esac
 }
 
+client_http_failure_may_have_started_submit() {
+  local phase=$1
+  local status=$2
+  local code=$3
+
+  if [[ "${phase}" != "submit" ]]; then
+    return 1
+  fi
+  if [[ "${status}" == "503" && "${code}" == "submission_failed" ]]; then
+    return 0
+  fi
+  if [[ -z "${code}" ]]; then
+    case "${status}" in
+      5[0-9][0-9])
+        return 0
+        ;;
+    esac
+  fi
+  return 1
+}
+
+client_transport_failure_has_certificate_tls_alert() {
+  local curl_exit=$1
+  local detail=$2
+  local normalized
+
+  case "${curl_exit}" in
+    55|56) ;;
+    *) return 1 ;;
+  esac
+  normalized="$(printf '%s' "${detail}" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+  case "${normalized}" in
+    *alert*)
+      case "${normalized}" in
+        *certificate*|*"unknown ca"*|*unknown_ca*)
+          return 0
+          ;;
+      esac
+      ;;
+  esac
+  return 1
+}
+
+client_transport_failure_may_have_started_submit() {
+  local phase=$1
+  local curl_exit=$2
+  local detail=$3
+
+  if [[ "${phase}" != "submit" ]]; then
+    return 1
+  fi
+  case "${curl_exit}" in
+    5|6|7|35|51|58|60|77)
+      return 1
+      ;;
+  esac
+  if client_transport_failure_has_certificate_tls_alert "${curl_exit}" "${detail}"; then
+    return 1
+  fi
+  return 0
+}
+
+client_next_step_for_http_failure() {
+  local phase=$1
+  local status=$2
+  local code=$3
+  local category=$4
+
+  if client_http_failure_may_have_started_submit "${phase}" "${status}" "${code}"; then
+    client_next_step_for_submit_ambiguity "${category}"
+    return 0
+  fi
+  client_next_step_for_category "${category}" "${phase}"
+}
+
+client_next_step_for_transport_failure() {
+  local phase=$1
+  local curl_exit=$2
+  local detail=$3
+  local category=$4
+
+  if client_transport_failure_may_have_started_submit "${phase}" "${curl_exit}" "${detail}"; then
+    client_submit_ambiguity_next_step "${category}" "The answer to submit was lost, so ES may have started this run: it could not confirm whether Nomad took the job."
+    return 0
+  fi
+  client_next_step_for_category "${category}" "${phase}"
+}
+
 client_print_failure_report() {
   local phase=$1
   local category=$2
@@ -437,7 +540,7 @@ client_report_transport_failure() {
     detail="curl failed for ${url}"
   fi
   category="$(client_category_for_transport_failure "${curl_exit}" "${stderr_path}")"
-  next_step="$(client_next_step_for_category "${category}" "${phase}")"
+  next_step="$(client_next_step_for_transport_failure "${phase}" "${curl_exit}" "${detail}" "${category}")"
   client_print_failure_report "${phase}" "${category}" "${detail}" "${next_step}"
   if [[ -s "${stderr_path}" ]]; then
     printf 'curl stderr:\n' >&2
@@ -463,7 +566,7 @@ client_report_http_failure() {
   fi
 
   category="$(client_category_for_http_failure "${phase}" "${status}" "${code}" "${body}")"
-  next_step="$(client_next_step_for_category "${category}" "${phase}")"
+  next_step="$(client_next_step_for_http_failure "${phase}" "${status}" "${code}" "${category}")"
   client_print_failure_report "${phase}" "${category}" "${message}" "${next_step}" "${status}" "${code}"
   printf 'response:\n' >&2
   client_print_payload "${response_path}" >&2
