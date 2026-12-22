@@ -589,8 +589,10 @@ func TestSubmitTransportFailureAdviceSaysWhenTheRunMayHaveStarted(t *testing.T) 
 	}
 }
 
-// Every curl exit that is not on the list of "the request was never sent"
-// says that the run may have started, also one that the client does not know.
+// A curl exit that is not on the list of "the request was never sent" says
+// that the run may have started, also one that the client does not know. The
+// exits here are a sample of those: curl's own, and the shell's for a curl
+// that is missing or was stopped by a signal.
 func TestSubmitTransportFailureMayHaveStartedUnlessTheRequestWasNeverSent(t *testing.T) {
 	never := map[int]bool{5: true, 6: true, 7: true, 35: true, 51: true, 58: true, 60: true, 77: true}
 	for _, exit := range []int{1, 2, 3, 4, 5, 6, 7, 8, 16, 18, 22, 23, 27, 28, 34, 35, 36, 43, 47, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 65, 77, 78, 80, 82, 83, 90, 91, 92, 95, 96, 126, 127, 130, 137, 143} {
@@ -837,11 +839,11 @@ func TestExecuteLoopSubmitTransportErrorSaysWhenTheRunMayHaveStarted(t *testing.
 // The helpers' advice after a submit that may have started a run comes with
 // three categories, whose matrix rows say to retry. The runbook says before
 // the matrix that this advice comes first, which job in Nomad is the run, and
-// from when on a missing job counts. The substrate row, which holds
-// 503 submission_failed, points there.
+// from when and for how long a missing job counts. The substrate row, which
+// holds 503 submission_failed, points there.
 func TestBringUpRunbookPutsTheMayHaveStartedAdviceBeforeTheMatrix(t *testing.T) {
 	const whenItApplies = "If the `next:` line of `scripts/40_submit.sh` or `scripts/60_execute_loop.sh` says that ES may have started the run, follow it before the row of its category: do not submit again yet, because that can start a second run. As the operator, first look in Nomad, in the namespace `es-submit-v1`, for a new `exec-run-...` job. Both scripts say so after a `503 submission_failed`, after a `5xx` without a service code, and when no answer to the submit arrived, unless curl's error shows that the request was not sent or that the service refused the certificate; `scripts/60_execute_loop.sh` also says so after a `202` without a `run_id`."
-	const whatToLookFor = "A new job there with the artifact digest of the failed submit, and with its caller as the run submitter, is the run. Do not submit again then: the run ID is the job's name without `exec-`, and only the caller that submitted the run can follow it, with `scripts/50_lifecycle.sh`. If there is no such job, do not submit again at once: ES can still hand the run to Nomad, and Nomad can still record it, after the submit failed. Look again two minutes after the submit failed and, if ES or Nomad was slow, restarted or did not answer at any time since the submit, two minutes after both answer normally again. Submit again only if there is still no such job. If a second run must not happen, look once more an hour later first: a Nomad that answers reads while it commits slowly does not look slow. Look within 24 hours of the submit, because after that Nomad can have dropped a job that has finished. Step 5 of [Governed Execution ES Revoke An Artifact Or Signer](Governed%20Execution%20ES%20Revoke%20An%20Artifact%20Or%20Signer.md#5-cancel-runs-that-must-not-finish) has a command that lists these jobs with their run ID, artifact digest and run submitter."
+	const whatToLookFor = "The run is the job there that was submitted after the failed submit began, with that submit's artifact digest and with its caller as the run submitter. If you find it, do not submit again: the run ID is the job's name without `exec-`, and only the caller that submitted the run can follow it, with `scripts/50_lifecycle.sh`. If there is no such job, do not submit again at once: ES can still hand the run to Nomad, and Nomad can still record it, after the submit failed. Look again two minutes after the submit failed and, if ES or Nomad was slow, restarted or did not answer at any time since the submit, two minutes after both answer normally again. Submit again only if there is still no such job. If a second run must not happen, look once more an hour later first: a Nomad that answers reads while it commits slowly does not look slow. Look within 4 hours of the submit: after that Nomad can have dropped a run that has finished, so a missing job is no longer a reason to submit again. A host set up by `scripts/70_linux_setup.sh` keeps a finished run for 24 hours. Step 5 of [Governed Execution ES Revoke An Artifact Or Signer](Governed%20Execution%20ES%20Revoke%20An%20Artifact%20Or%20Signer.md#5-cancel-runs-that-must-not-finish) has a command that lists these jobs with their run ID, artifact digest and run submitter, but not when they were submitted: `nomad job status`, run with the same settings as that command, shows each job's submit date."
 	runbook, err := os.ReadFile(repoPath(".runbooks/system/Governed Execution ES System Bring-Up.md"))
 	if err != nil {
 		t.Fatalf("read runbook: %v", err)

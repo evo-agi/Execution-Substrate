@@ -16,13 +16,15 @@ import (
 // lifecycle contracts says how long a caller's env and argv stay in Nomad,
 // and so why neither may carry a secret; section 17 of the submit and
 // recovery document makes the value the floor of the reliable-submit
-// retention window; configuration.md lists it. The setup script and the
-// example configuration set it once, in their server block, and each
-// Nomad configuration names a garbage-collection threshold exactly once,
-// that line, so that no other threshold (such as an evaluation threshold)
-// moves the floor, whatever HCL shape it is written in; and the setup
-// script names no threshold outside its Nomad configuration, since Nomad
-// reads every *.hcl and *.json file in its folder, and a later one wins.
+// retention window; configuration.md lists it; and the Bring-Up runbook
+// says until when a run that is missing in Nomad can count as not started.
+// The setup script and the example configuration set it once, in their
+// server block, and each Nomad configuration names a garbage-collection
+// threshold exactly once, that line, so that no other threshold (such as
+// an evaluation threshold) moves the floor, whatever HCL shape it is
+// written in; and the setup script names no threshold outside its Nomad
+// configuration, since Nomad reads every *.hcl and *.json file in its
+// folder, and a later one wins.
 // A change of the value in one place fails this test until every place
 // agrees.
 //
@@ -39,6 +41,9 @@ const (
 	nomadJobGCExamplePath   = ".examples/config/nomad.hcl"
 	nomadJobGCContractsPath = ".docs/execution_lifecycle/contracts.md"
 	nomadJobGCConfigDoc     = ".docs/system_overview/configuration.md"
+	// nomadJobGCRunbook says the hours without naming the setting, so it is
+	// not one of nomadJobGCFiles.
+	nomadJobGCRunbook = ".runbooks/system/Governed Execution ES System Bring-Up.md"
 )
 
 // nomadJobGCFiles are the only files, nomadJobGCTestFiles aside, that may
@@ -134,7 +139,8 @@ func nomadSetupConfig(script string) string {
 var nomadJobGCValue = regexp.MustCompile(`^"([1-9][0-9]*)h"$`)
 
 type nomadJobGCInputs struct {
-	// files holds the content of each of nomadJobGCFiles.
+	// files holds the content of each of nomadJobGCFiles and of
+	// nomadJobGCRunbook.
 	files map[string]string
 	// mentions are the files that name a garbage-collection threshold,
 	// test files included.
@@ -269,6 +275,12 @@ func nomadJobGCProblems(in nomadJobGCInputs) []string {
 				"The reliable-submit retention window must be longer ([submit and recovery](../execution_lifecycle/submit_idempotency_correlation_and_recovery.md) section 17), and because the job holds the caller's `env` and `argv`, neither may carry a secret ([contracts](../execution_lifecycle/contracts.md) section 5). " +
 				"Readiness does not check the setting. Remote Supported-Host Alpha's box does not run this setup: its `nomad.hcl` keeps Nomad's default until its upgrade adds the line - ",
 		}},
+		// The shorter time holds on every host: Remote Supported-Host
+		// Alpha's box keeps Nomad's default of 4 hours.
+		{nomadJobGCRunbook, "## What do the failures mean?", "| Failure class |", []string{
+			"Look within 4 hours of the submit: after that Nomad can have dropped a run that has finished, so a missing job is no longer a reason to submit again. " +
+				"A host set up by `scripts/70_linux_setup.sh` keeps a finished run for " + hours + " hours. ",
+		}},
 	} {
 		text := section(want.path, want.start, want.end)
 		for _, sentence := range want.sentences {
@@ -300,7 +312,7 @@ func nomadJobGCProblems(in nomadJobGCInputs) []string {
 func nomadJobGCRepositoryInputs(t *testing.T) nomadJobGCInputs {
 	t.Helper()
 	in := nomadJobGCInputs{files: map[string]string{}}
-	for _, path := range nomadJobGCFiles {
+	for _, path := range slices.Concat(nomadJobGCFiles, []string{nomadJobGCRunbook}) {
 		in.files[path] = mustRead(t, path)
 	}
 	mentions, retentionDaysCode, scanned, err := nomadJobGCMentions(os.DirFS("."))
@@ -467,6 +479,10 @@ func TestNomadJobGCThresholdCheckRefusesEachDrift(t *testing.T) {
 		{name: "configuration hours alone", edits: []edit{{nomadJobGCConfigDoc, "finished jobs kept for 24 hours", "finished jobs kept for 48 hours"}}},
 		{name: "configuration value alone", edits: []edit{{nomadJobGCConfigDoc, "`server { job_gc_threshold = \"24h\" }`", "`server { job_gc_threshold = \"48h\" }`"}}},
 		{name: "configuration box caveat dropped", edits: []edit{{nomadJobGCConfigDoc, " Remote Supported-Host Alpha's box does not run this setup: its `nomad.hcl` keeps Nomad's default until its upgrade adds the line", ""}}},
+		{name: "bring-up runbook hours alone", edits: []edit{{nomadJobGCRunbook, "keeps a finished run for 24 hours", "keeps a finished run for 48 hours"}}, want: nomadJobGCRunbook},
+		{name: "both values, bring-up runbook left behind", edits: value(`"48h"`), want: nomadJobGCRunbook},
+		{name: "bring-up runbook: the setup's hours for every host", edits: []edit{{nomadJobGCRunbook, "Look within 4 hours of the submit", "Look within 24 hours of the submit"}}, want: nomadJobGCRunbook},
+		{name: "bring-up runbook: a missing job still counts later", edits: []edit{{nomadJobGCRunbook, "so a missing job is no longer a reason", "but a missing job is still a reason"}}, want: nomadJobGCRunbook},
 		// Check 01 of PR #154: shapes Nomad honours that the old match
 		// missed, and clauses no pin held.
 		{name: "setup line in upper case", edits: []edit{{nomadJobGCSetupPath, setting, `  JOB_GC_THRESHOLD = "24h"` + "\n"}}},
