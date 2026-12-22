@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -588,6 +589,39 @@ func TestSubmitTransportFailureAdviceSaysWhenTheRunMayHaveStarted(t *testing.T) 
 	}
 }
 
+// Every curl exit that is not on the list of "the request was never sent"
+// says that the run may have started, also one that the client does not know.
+func TestSubmitTransportFailureMayHaveStartedUnlessTheRequestWasNeverSent(t *testing.T) {
+	never := map[int]bool{5: true, 6: true, 7: true, 35: true, 51: true, 58: true, 60: true, 77: true}
+	for _, exit := range []int{1, 2, 3, 4, 5, 6, 7, 8, 16, 18, 22, 23, 27, 28, 34, 35, 36, 43, 47, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 65, 77, 78, 80, 82, 83, 90, 91, 92, 95, 96, 126, 127, 130, 137, 143} {
+		t.Run(strconv.Itoa(exit), func(t *testing.T) {
+			stderrPath := writeClientFailureTextFile(t, "curl.stderr", "curl: failed\n")
+			output, err := runClientFailuresFunction(t, "client_report_transport_failure", "submit", strconv.Itoa(exit), stderrPath, "https://es.stub.test:8445/v1/executions:submit")
+			if err != nil {
+				t.Fatalf("report: %v\n%s", err, output)
+			}
+			if got := strings.HasPrefix(clientFailureNextStep(t, output), submitLostAnswerAdvice); got == never[exit] {
+				t.Errorf("curl exit %d: may have started = %t:\n%s", exit, got, output)
+			}
+		})
+	}
+}
+
+func TestEveryUncodedServerErrorOnSubmitMayHaveStartedTheRun(t *testing.T) {
+	for _, status := range []string{"500", "501", "502", "503", "504", "511", "530", "599"} {
+		t.Run(status, func(t *testing.T) {
+			responsePath := writeClientFailureTextFile(t, "response", "upstream error")
+			output, err := runClientFailuresFunction(t, "client_report_http_failure", "submit", status, responsePath)
+			if err != nil {
+				t.Fatalf("report: %v\n%s", err, output)
+			}
+			if next := clientFailureNextStep(t, output); !strings.HasPrefix(next, submitMayHaveStartedAdvice) {
+				t.Errorf("status %s: %s", status, next)
+			}
+		})
+	}
+}
+
 func TestPhasesOtherThanSubmitKeepTheirFailureAdvice(t *testing.T) {
 	for _, phase := range []string{"prepare", "publish", "status", "logs", "cancel", "lifecycle", "execution"} {
 		t.Run(phase, func(t *testing.T) {
@@ -664,6 +698,28 @@ func TestSubmitScriptReportsAnUnconfirmedSubmissionMayHaveStartedARun(t *testing
 			}
 			if strings.Contains(run.output, "before retrying submit") {
 				t.Errorf("output still offers an ordinary submit retry:\n%s", run.output)
+			}
+		})
+	}
+}
+
+func TestSubmitScriptReportsALostAnswerMayHaveStartedARun(t *testing.T) {
+	for _, tc := range []struct{ name, exit, stderr, wantAdvice string }{
+		{"timeout", "28", "curl: (28) Operation timed out", submitLostAnswerAdvice},
+		{"certificate alert", "56", "curl: (56) OpenSSL SSL_read: error:0A000412:SSL routines::sslv3 alert bad certificate", "then retry submit."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			run := ws.run(t, "bash", "scripts/40_submit.sh", nil, map[string]string{
+				"SUBMIT_JSON":           writeClientFailureTextFile(t, "submit.json", `{"invocation":{}}`),
+				"STUB_SUBMIT_CURL_EXIT": tc.exit,
+				"STUB_SUBMIT_STDERR":    tc.stderr + "\n",
+			})
+			if strconv.Itoa(run.exitCode) != tc.exit {
+				t.Errorf("exit code %d, want %s", run.exitCode, tc.exit)
+			}
+			if next := clientFailureNextStep(t, run.output); !strings.Contains(next, tc.wantAdvice) {
+				t.Errorf("next step lacks %q: %s", tc.wantAdvice, next)
 			}
 		})
 	}
@@ -780,18 +836,20 @@ func TestExecuteLoopSubmitTransportErrorSaysWhenTheRunMayHaveStarted(t *testing.
 
 // The helpers' advice after a submit that may have started a run comes with
 // three categories, whose matrix rows say to retry. The runbook says before
-// the matrix that this advice comes first, and the substrate row, which holds
+// the matrix that this advice comes first, which job in Nomad is the run, and
+// from when on a missing job counts. The substrate row, which holds
 // 503 submission_failed, points there.
 func TestBringUpRunbookPutsTheMayHaveStartedAdviceBeforeTheMatrix(t *testing.T) {
-	const paragraph = "If the `next:` line of `scripts/40_submit.sh` or `scripts/60_execute_loop.sh` says that ES may have started the run, follow it before the row of its category: do not submit again yet, because that can start a second run. As the operator, first look in Nomad, in the namespace `es-submit-v1`, for a new `exec-run-...` job. Both scripts say so after a `503 submission_failed`, after a `5xx` without a service code, and when no answer to the submit arrived, unless curl's error shows that the request was not sent or that the service refused the certificate; `scripts/60_execute_loop.sh` also says so after a `202` without a `run_id`."
+	const whenItApplies = "If the `next:` line of `scripts/40_submit.sh` or `scripts/60_execute_loop.sh` says that ES may have started the run, follow it before the row of its category: do not submit again yet, because that can start a second run. As the operator, first look in Nomad, in the namespace `es-submit-v1`, for a new `exec-run-...` job. Both scripts say so after a `503 submission_failed`, after a `5xx` without a service code, and when no answer to the submit arrived, unless curl's error shows that the request was not sent or that the service refused the certificate; `scripts/60_execute_loop.sh` also says so after a `202` without a `run_id`."
+	const whatToLookFor = "A new job there with the artifact digest of the failed submit, and with its caller as the run submitter, is the run. Do not submit again then: the run ID is the job's name without `exec-`, and only the caller that submitted the run can follow it, with `scripts/50_lifecycle.sh`. If there is no such job, do not submit again at once: ES can still hand the run to Nomad, and Nomad can still record it, after the submit failed. Look again two minutes after the submit failed and, if ES or Nomad was slow, restarted or did not answer at any time since the submit, two minutes after both answer normally again. Submit again only if there is still no such job. If a second run must not happen, look once more an hour later first: a Nomad that answers reads while it commits slowly does not look slow. Look within 24 hours of the submit, because after that Nomad can have dropped a job that has finished. Step 5 of [Governed Execution ES Revoke An Artifact Or Signer](Governed%20Execution%20ES%20Revoke%20An%20Artifact%20Or%20Signer.md#5-cancel-runs-that-must-not-finish) has a command that lists these jobs with their run ID, artifact digest and run submitter."
 	runbook, err := os.ReadFile(repoPath(".runbooks/system/Governed Execution ES System Bring-Up.md"))
 	if err != nil {
 		t.Fatalf("read runbook: %v", err)
 	}
-	if !strings.Contains(string(runbook), "\n\n"+paragraph+"\n\n| Failure class |") {
-		t.Errorf("the Bring-Up runbook does not say this right before its matrix:\n%s", paragraph)
+	if advice := whenItApplies + "\n\n" + whatToLookFor; !strings.Contains(string(runbook), "\n\n"+advice+"\n\n| Failure class |") {
+		t.Errorf("the Bring-Up runbook does not say this right before its matrix:\n%s", advice)
 	}
-	const wantRow = "and ES submit config before retrying. If the helper says that ES may have started the run, do not submit again yet: the paragraph above this table says what to do first."
+	const wantRow = "and ES submit config before retrying. If the helper says that ES may have started the run, do not submit again yet: the two paragraphs above this table say what to do first."
 	if row := bringupMatrixRow(t, substrateCategory); !strings.Contains(row, wantRow) {
 		t.Errorf("Bring-Up matrix row %q lacks %q", substrateCategory, wantRow)
 	}
