@@ -754,7 +754,9 @@ if [[ "${submit_status}" != "202" ]]; then
   write_phase_http_error "submit" "${submit_status}" "${SUBMIT_RESPONSE_PATH}" "submit request failed"
 fi
 
-RUN_ID="$(json_get "${SUBMIT_RESPONSE_PATH}" 'payload.get("run_id", "")')"
+# ES answered 202, so a body that json_get cannot read is a missing run_id:
+# the run may have started, and the loop must say so instead of stopping here.
+RUN_ID="$(json_get "${SUBMIT_RESPONSE_PATH}" 'payload.get("run_id", "")' 2>/dev/null)" || RUN_ID=""
 
 if [[ -z "${RUN_ID}" ]]; then
   submit_ambiguity_next_step="$(client_next_step_for_submit_ambiguity "$(client_category_readiness)")"

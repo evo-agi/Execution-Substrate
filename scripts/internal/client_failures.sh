@@ -223,7 +223,8 @@ except Exception:
     print("")
     raise SystemExit(0)
 
-print(str(payload.get("code", "")).strip())
+code = payload.get("code") if isinstance(payload, dict) else None
+print("" if code is None else str(code).strip())
 PY
 }
 
@@ -243,6 +244,8 @@ text = path.read_text(encoding="utf-8", errors="replace")
 try:
     payload = json.loads(text)
 except Exception:
+    payload = None
+if not isinstance(payload, dict):
     print(text.strip())
     raise SystemExit(0)
 
@@ -500,7 +503,7 @@ client_next_step_for_transport_failure() {
   local category=$4
 
   if client_transport_failure_may_have_started_submit "${phase}" "${curl_exit}" "${detail}"; then
-    client_submit_ambiguity_next_step "${category}" "The answer to submit was lost, so ES may have started this run: it could not confirm whether Nomad took the job."
+    client_submit_ambiguity_next_step "${category}" "No answer to submit arrived, so ES may have started this run."
     return 0
   fi
   client_next_step_for_category "${category}" "${phase}"
