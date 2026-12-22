@@ -68,6 +68,12 @@ path = "/" + url.split("://", 1)[1].split("/", 1)[1]
 with open(os.environ["STUB_CURL_LOG"], "a", encoding="utf-8") as log:
     log.write(json.dumps({"method": method, "path": path, "body": body, "cert": cert, "key": key}) + "\n")
 
+if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_CURL_EXIT"):
+    detail = os.environ.get("STUB_SUBMIT_STDERR", "")
+    if detail:
+        sys.stderr.write(detail)
+    raise SystemExit(int(os.environ["STUB_SUBMIT_CURL_EXIT"]))
+
 status, answer = 404, {"code": "not_found"}
 if path == "/health":
     status, answer = 200, {"status": "ok", "ready": True}
@@ -76,7 +82,11 @@ elif path == "/v1/artifacts:publish":
 elif path == "/v1/executions:prepare":
     status, answer = 200, {"success": True}
 elif path == "/v1/executions:submit":
-    status, answer = 202, {"run_id": "run-0123456789abcdef", "status": "submitted"}
+    if os.environ.get("STUB_SUBMIT_STATUS"):
+        status = int(os.environ["STUB_SUBMIT_STATUS"])
+        answer = os.environ.get("STUB_SUBMIT_BODY", "")
+    else:
+        status, answer = 202, {"run_id": "run-0123456789abcdef", "status": "submitted"}
 elif path.endswith("/status"):
     status, answer = 200, {"status": "terminal", "terminal": True, "exit_code": 0}
 elif path.endswith("/logs"):
@@ -287,6 +297,9 @@ func executeLoopSpec(t *testing.T, dir string, full bool) string {
 type executeLoopSummary struct {
 	OK                   bool   `json:"ok"`
 	FailedPhase          string `json:"failed_phase"`
+	FailureCategory      string `json:"failure_category"`
+	ErrorCode            string `json:"error_code"`
+	NextStep             string `json:"next_step"`
 	ArtifactDigest       string `json:"artifact_digest"`
 	IntentDigest         string `json:"intent_digest"`
 	DerivationSpecDigest string `json:"derivation_spec_digest"`

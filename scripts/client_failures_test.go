@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -30,7 +31,34 @@ const (
 	inputCategory         = "invalid input"
 	readinessCategory     = "service health / readiness failure"
 	trustCategory         = "trust / evidence / admission failure"
+	substrateCategory     = "substrate failure (Docker / Nomad / runtime availability)"
+	authCategory          = "caller authorization / credential failure"
 )
+
+const (
+	submitMayHaveStartedAdvice = "ES may have started this run, because it could not confirm whether Nomad took the job. Do not submit again yet: that can start a second run. Ask the operator to check Nomad for a new exec-run-... job first."
+	submitLostAnswerAdvice     = "No answer to submit arrived, so ES may have started this run. Do not submit again yet: that can start a second run. Ask the operator to check Nomad for a new exec-run-... job first."
+)
+
+func writeClientFailureTextFile(t *testing.T, name string, text string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func clientFailureNextStep(t *testing.T, output string) string {
+	t.Helper()
+	for _, line := range strings.Split(output, "\n") {
+		if strings.HasPrefix(line, "next: ") {
+			return strings.TrimPrefix(line, "next: ")
+		}
+	}
+	t.Fatalf("no next line in output:\n%s", output)
+	return ""
+}
 
 // Box run 60 (2026-12-06): ES refused a run that asked for the network
 // with 403 network_access_not_granted, and the client filed it under the
@@ -374,5 +402,457 @@ func TestEveryESAdmissionPolicyReasonCodeIsAnAdmissionPolicyRefusal(t *testing.T
 				t.Errorf("%s 403 %s: client files it under %q (%v), want %q", phase, code, got, err, want)
 			}
 		}
+	}
+}
+
+func TestSubmitHTTPFailureAdviceSaysWhenTheRunMayHaveStarted(t *testing.T) {
+	const genericSubstrateAdvice = "Re-run scripts/01_bringup.sh check, then verify Docker, required runtime-profile images, Nomad leader/client readiness, and ES submit config before retrying"
+
+	for _, tc := range []struct {
+		name         string
+		phase        string
+		status       string
+		body         string
+		wantCategory string
+		wantAdvice   string
+		mayStarted   bool
+	}{
+		{
+			name:         "503 submission_failed",
+			phase:        "submit",
+			status:       "503",
+			body:         `{"success":false,"error":"execution submission failed","code":"submission_failed"}`,
+			wantCategory: substrateCategory,
+			wantAdvice:   submitMayHaveStartedAdvice,
+			mayStarted:   true,
+		},
+		{
+			name:         "500 submission_failed",
+			phase:        "submit",
+			status:       "500",
+			body:         `{"success":false,"error":"derive execution host context failed","code":"submission_failed"}`,
+			wantCategory: substrateCategory,
+			wantAdvice:   genericSubstrateAdvice + " submit.",
+		},
+		{
+			name:         "uncoded 502",
+			phase:        "submit",
+			status:       "502",
+			body:         "<html>bad gateway</html>",
+			wantCategory: substrateCategory,
+			wantAdvice:   submitMayHaveStartedAdvice,
+			mayStarted:   true,
+		},
+		{
+			name:         "uncoded 500",
+			phase:        "submit",
+			status:       "500",
+			body:         `{"success":false,"error":"no code"}`,
+			wantCategory: substrateCategory,
+			wantAdvice:   submitMayHaveStartedAdvice,
+			mayStarted:   true,
+		},
+		{
+			name:         "uncoded 520 from a proxy",
+			phase:        "submit",
+			status:       "520",
+			body:         "",
+			wantCategory: substrateCategory,
+			wantAdvice:   submitMayHaveStartedAdvice,
+			mayStarted:   true,
+		},
+		{
+			name:         "502 with a JSON body that is no object",
+			phase:        "submit",
+			status:       "502",
+			body:         `"bad gateway"`,
+			wantCategory: substrateCategory,
+			wantAdvice:   submitMayHaveStartedAdvice,
+			mayStarted:   true,
+		},
+		{
+			name:         "502 with a null code",
+			phase:        "submit",
+			status:       "502",
+			body:         `{"code":null,"message":"bad gateway"}`,
+			wantCategory: substrateCategory,
+			wantAdvice:   submitMayHaveStartedAdvice,
+			mayStarted:   true,
+		},
+		{
+			name:         "uncoded 404",
+			phase:        "submit",
+			status:       "404",
+			body:         "<html>not found</html>",
+			wantCategory: inputCategory,
+			wantAdvice:   "before retrying submit.",
+		},
+		{
+			name:         "503 with another code",
+			phase:        "submit",
+			status:       "503",
+			body:         `{"code":"execution_runtime_unavailable","error":"execution runtime unavailable"}`,
+			wantCategory: substrateCategory,
+			wantAdvice:   genericSubstrateAdvice + " submit.",
+		},
+		{
+			name:         "prepare 503 submission_failed",
+			phase:        "prepare",
+			status:       "503",
+			body:         `{"code":"submission_failed","error":"execution submission failed"}`,
+			wantCategory: substrateCategory,
+			wantAdvice:   genericSubstrateAdvice + " prepare.",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			responsePath := writeClientFailureTextFile(t, "response.json", tc.body)
+			output, err := runClientFailuresFunction(t, "client_report_http_failure", tc.phase, tc.status, responsePath)
+			if err != nil {
+				t.Fatalf("report: %v\n%s", err, output)
+			}
+			if !strings.Contains(output, "failure category: "+tc.wantCategory) {
+				t.Errorf("output does not name category %q:\n%s", tc.wantCategory, output)
+			}
+			next := clientFailureNextStep(t, output)
+			if !strings.Contains(next, tc.wantAdvice) {
+				t.Errorf("next step lacks %q: %s", tc.wantAdvice, next)
+			}
+			if tc.mayStarted {
+				if strings.Contains(next, "before retrying submit") {
+					t.Errorf("next step still offers an ordinary retry: %s", next)
+				}
+			} else if strings.Contains(next, "may have started this run") {
+				t.Errorf("next step says the run may have started: %s", next)
+			}
+		})
+	}
+}
+
+func TestSubmitTransportFailureAdviceSaysWhenTheRunMayHaveStarted(t *testing.T) {
+	const (
+		authRetryAdvice      = "Verify CALLER_CERT and CALLER_KEY are your caller identity's certificate and key, and that AGS or ES allows that identity (authorization.allowed_spiffe_path_prefixes), then retry submit."
+		readinessRetryAdvice = "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying submit."
+	)
+
+	for _, tc := range []struct {
+		name         string
+		phase        string
+		curlExit     string
+		detail       string
+		wantCategory string
+		wantAdvice   string
+		mayStarted   bool
+	}{
+		{"never sent 5", "submit", "5", "curl: (5) Could not resolve proxy: proxy.stub.test", readinessCategory, readinessRetryAdvice, false},
+		{"never sent 6", "submit", "6", "curl: (6) Could not resolve host: es.stub.test", readinessCategory, readinessRetryAdvice, false},
+		{"never sent 7", "submit", "7", "curl: (7) Failed to connect to es.stub.test port 8445: Connection refused", readinessCategory, readinessRetryAdvice, false},
+		{"never sent 35", "submit", "35", "curl: (35) SSL connect error", authCategory, authRetryAdvice, false},
+		{"never sent 51", "submit", "51", "curl: (51) SSL: no alternative certificate subject name matches target hostname", authCategory, authRetryAdvice, false},
+		{"never sent 58", "submit", "58", "curl: (58) could not load PEM client certificate", authCategory, authRetryAdvice, false},
+		{"never sent 60", "submit", "60", "curl: (60) SSL certificate problem: unable to get local issuer certificate", authCategory, authRetryAdvice, false},
+		{"never sent 77", "submit", "77", "curl: (77) error setting certificate verify locations", authCategory, authRetryAdvice, false},
+		{"certificate alert on read", "submit", "56", "curl: (56) OpenSSL SSL_read: OpenSSL/3.0.2: error:0A000418:SSL routines::tlsv1 alert unknown ca", authCategory, authRetryAdvice, false},
+		{"certificate alert on write", "submit", "55", "curl: (55) OpenSSL SSL_write: OpenSSL/3.0.2: error:0A000418:SSL routines::tlsv1 alert unknown ca", authCategory, authRetryAdvice, false},
+		{"certificate unknown alert", "submit", "56", "curl: (56) OpenSSL SSL_read: error:0A000418:SSL routines::tlsv1 alert certificate unknown", authCategory, authRetryAdvice, false},
+		{"certificate alert in BoringSSL's spelling", "submit", "56", "curl: (56) BoringSSL SSL_read: error:10000418:SSL routines:OPENSSL_internal:TLSV1_ALERT_UNKNOWN_CA", authCategory, authRetryAdvice, false},
+		{"alert that is not about the certificate", "submit", "56", "curl: (56) OpenSSL SSL_read: OpenSSL/3.0.2: error:0A000438:SSL routines::tlsv1 alert internal error", authCategory, submitLostAnswerAdvice, true},
+		{"certificate named without an alert", "submit", "56", "curl: (56) SSL read failed after the certificate was accepted", authCategory, submitLostAnswerAdvice, true},
+		{"certificate alert text with another exit code", "submit", "52", "curl: (52) Empty reply after tlsv1 alert certificate unknown", authCategory, submitLostAnswerAdvice, true},
+		{"timeout", "submit", "28", "curl: (28) Operation timed out after 10000 milliseconds with 0 bytes received", readinessCategory, submitLostAnswerAdvice, true},
+		{"empty reply", "submit", "52", "curl: (52) Empty reply from server", readinessCategory, submitLostAnswerAdvice, true},
+		{"write failure", "submit", "55", "curl: (55) Failed sending HTTP request", readinessCategory, submitLostAnswerAdvice, true},
+		{"read failure without a certificate alert", "submit", "56", "curl: (56) OpenSSL SSL_read: SSL_ERROR_SYSCALL, errno 0", authCategory, submitLostAnswerAdvice, true},
+		{"connection reset", "submit", "56", "curl: (56) Recv failure: Connection reset by peer", readinessCategory, submitLostAnswerAdvice, true},
+		{"prepare timeout", "prepare", "28", "curl: (28) Operation timed out after 10000 milliseconds with 0 bytes received", readinessCategory, "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying prepare.", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stderrPath := writeClientFailureTextFile(t, "curl.stderr", tc.detail+"\n")
+			output, err := runClientFailuresFunction(t, "client_report_transport_failure", tc.phase, tc.curlExit, stderrPath, "https://es.stub.test:8445/v1/executions:submit")
+			if err != nil {
+				t.Fatalf("report: %v\n%s", err, output)
+			}
+			if !strings.Contains(output, "failure category: "+tc.wantCategory) {
+				t.Errorf("output does not name category %q:\n%s", tc.wantCategory, output)
+			}
+			next := clientFailureNextStep(t, output)
+			if !strings.Contains(next, tc.wantAdvice) {
+				t.Errorf("next step lacks %q: %s", tc.wantAdvice, next)
+			}
+			if tc.mayStarted {
+				if strings.Contains(next, "before retrying submit") || strings.Contains(next, "then retry submit") {
+					t.Errorf("next step still offers an ordinary retry: %s", next)
+				}
+			} else if strings.Contains(next, "may have started this run") {
+				t.Errorf("next step says the run may have started: %s", next)
+			}
+		})
+	}
+}
+
+// A curl exit that is not on the list of "the request was never sent" says
+// that the run may have started, also one that the client does not know. The
+// exits here are a sample of those: curl's own, and the shell's for a curl
+// that is missing or was stopped by a signal.
+func TestSubmitTransportFailureMayHaveStartedUnlessTheRequestWasNeverSent(t *testing.T) {
+	never := map[int]bool{5: true, 6: true, 7: true, 35: true, 51: true, 58: true, 60: true, 77: true}
+	for _, exit := range []int{1, 2, 3, 4, 5, 6, 7, 8, 16, 18, 22, 23, 27, 28, 34, 35, 36, 43, 47, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 65, 77, 78, 80, 82, 83, 90, 91, 92, 95, 96, 126, 127, 130, 137, 143} {
+		t.Run(strconv.Itoa(exit), func(t *testing.T) {
+			stderrPath := writeClientFailureTextFile(t, "curl.stderr", "curl: failed\n")
+			output, err := runClientFailuresFunction(t, "client_report_transport_failure", "submit", strconv.Itoa(exit), stderrPath, "https://es.stub.test:8445/v1/executions:submit")
+			if err != nil {
+				t.Fatalf("report: %v\n%s", err, output)
+			}
+			if got := strings.HasPrefix(clientFailureNextStep(t, output), submitLostAnswerAdvice); got == never[exit] {
+				t.Errorf("curl exit %d: may have started = %t:\n%s", exit, got, output)
+			}
+		})
+	}
+}
+
+func TestEveryUncodedServerErrorOnSubmitMayHaveStartedTheRun(t *testing.T) {
+	for _, status := range []string{"500", "501", "502", "503", "504", "511", "530", "599"} {
+		t.Run(status, func(t *testing.T) {
+			responsePath := writeClientFailureTextFile(t, "response", "upstream error")
+			output, err := runClientFailuresFunction(t, "client_report_http_failure", "submit", status, responsePath)
+			if err != nil {
+				t.Fatalf("report: %v\n%s", err, output)
+			}
+			if next := clientFailureNextStep(t, output); !strings.HasPrefix(next, submitMayHaveStartedAdvice) {
+				t.Errorf("status %s: %s", status, next)
+			}
+		})
+	}
+}
+
+func TestPhasesOtherThanSubmitKeepTheirFailureAdvice(t *testing.T) {
+	for _, phase := range []string{"prepare", "publish", "status", "logs", "cancel", "lifecycle", "execution"} {
+		t.Run(phase, func(t *testing.T) {
+			responsePath := writeClientFailureTextFile(t, "response.json", `{"success":false,"error":"execution submission failed","code":"submission_failed"}`)
+			output, err := runClientFailuresFunction(t, "client_report_http_failure", phase, "503", responsePath)
+			if err != nil {
+				t.Fatalf("http report: %v\n%s", err, output)
+			}
+			next := clientFailureNextStep(t, output)
+			if strings.Contains(next, "may have started this run") {
+				t.Errorf("http advice says the run may have started: %s", next)
+			}
+			if !strings.Contains(next, "before retrying "+phase+".") {
+				t.Errorf("http advice no longer offers an ordinary retry: %s", next)
+			}
+
+			stderrPath := writeClientFailureTextFile(t, "curl.stderr", "curl: (28) Operation timed out after 1000 milliseconds\n")
+			output, err = runClientFailuresFunction(t, "client_report_transport_failure", phase, "28", stderrPath, "https://es.stub.test:8445")
+			if err != nil {
+				t.Fatalf("transport report: %v\n%s", err, output)
+			}
+			next = clientFailureNextStep(t, output)
+			if strings.Contains(next, "may have started this run") {
+				t.Errorf("transport advice says the run may have started: %s", next)
+			}
+			if !strings.Contains(next, "before retrying "+phase+".") {
+				t.Errorf("transport advice no longer offers an ordinary retry: %s", next)
+			}
+		})
+	}
+}
+
+func TestSubmitScriptReportsAnUnconfirmedSubmissionMayHaveStartedARun(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		submitStatus string
+		submitBody   string
+		wantLines    []string
+	}{
+		{
+			name:         "503 submission_failed",
+			submitStatus: "503",
+			submitBody:   `{"success":false,"error":"execution submission failed","code":"submission_failed"}`,
+			wantLines:    []string{"http status: 503", "service code: submission_failed", "message: execution submission failed"},
+		},
+		{
+			// The script stops at the first command that fails, so an
+			// answer it cannot read must not make it stop before its advice.
+			name:         "502 with a JSON body that is no object",
+			submitStatus: "502",
+			submitBody:   `"bad gateway"`,
+			wantLines:    []string{"http status: 502", `message: "bad gateway"`},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			submitJSON := writeClientFailureTextFile(t, "submit.json", `{"invocation":{},"mode":"async"}`)
+			run := ws.run(t, "bash", "scripts/40_submit.sh", nil, map[string]string{
+				"SUBMIT_JSON":        submitJSON,
+				"STUB_SUBMIT_STATUS": tc.submitStatus,
+				"STUB_SUBMIT_BODY":   tc.submitBody,
+			})
+			if run.exitCode != 22 {
+				t.Fatalf("exit code %d, want 22:\n%s", run.exitCode, run.output)
+			}
+			for _, want := range append([]string{
+				"submit: failed",
+				"failure category: " + substrateCategory,
+				"next: " + submitMayHaveStartedAdvice + " Run scripts/70_diagnostics.sh --category substrate to collect the bounded diagnostics bundle. See \"" + repoPath(".runbooks/system/Governed Execution ES System Bring-Up.md") + "\" for the troubleshooting matrix.",
+			}, tc.wantLines...) {
+				if !strings.Contains(run.output, want+"\n") {
+					t.Errorf("output lacks the line %q:\n%s", want, run.output)
+				}
+			}
+			if strings.Contains(run.output, "before retrying submit") {
+				t.Errorf("output still offers an ordinary submit retry:\n%s", run.output)
+			}
+		})
+	}
+}
+
+func TestSubmitScriptReportsALostAnswerMayHaveStartedARun(t *testing.T) {
+	for _, tc := range []struct{ name, exit, stderr, wantAdvice string }{
+		{"timeout", "28", "curl: (28) Operation timed out", submitLostAnswerAdvice},
+		{"certificate alert", "56", "curl: (56) OpenSSL SSL_read: error:0A000412:SSL routines::sslv3 alert bad certificate", "then retry submit."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			run := ws.run(t, "bash", "scripts/40_submit.sh", nil, map[string]string{
+				"SUBMIT_JSON":           writeClientFailureTextFile(t, "submit.json", `{"invocation":{}}`),
+				"STUB_SUBMIT_CURL_EXIT": tc.exit,
+				"STUB_SUBMIT_STDERR":    tc.stderr + "\n",
+			})
+			if strconv.Itoa(run.exitCode) != tc.exit {
+				t.Errorf("exit code %d, want %s", run.exitCode, tc.exit)
+			}
+			if next := clientFailureNextStep(t, run.output); !strings.Contains(next, tc.wantAdvice) {
+				t.Errorf("next step lacks %q: %s", tc.wantAdvice, next)
+			}
+		})
+	}
+}
+
+func TestExecuteLoopReportsAnUnconfirmedSubmissionMayHaveStartedARun(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		submitStatus  string
+		submitBody    string
+		wantCategory  string
+		wantErrorCode string
+	}{
+		{
+			name:          "http 503 submission_failed",
+			submitStatus:  "503",
+			submitBody:    `{"success":false,"error":"execution submission failed","code":"submission_failed"}`,
+			wantCategory:  substrateCategory,
+			wantErrorCode: "submission_failed",
+		},
+		{
+			name:          "202 without a run_id",
+			submitStatus:  "202",
+			submitBody:    `{"status":"submitted"}`,
+			wantCategory:  readinessCategory,
+			wantErrorCode: "invalid_submit_response",
+		},
+		{
+			name:          "202 with an empty body",
+			submitStatus:  "202",
+			submitBody:    "",
+			wantCategory:  readinessCategory,
+			wantErrorCode: "invalid_submit_response",
+		},
+		{
+			name:          "202 with a JSON body that is no object",
+			submitStatus:  "202",
+			submitBody:    "[]",
+			wantCategory:  readinessCategory,
+			wantErrorCode: "invalid_submit_response",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			spec := executeLoopSpec(t, t.TempDir(), false)
+			run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+				[]string{"--artifact-digest", stubRunDigest, spec},
+				map[string]string{
+					"WORKDIR_BASE":       filepath.Join(ws.dir, "workdirs"),
+					"AGS_URL":            "",
+					"STUB_SUBMIT_STATUS": tc.submitStatus,
+					"STUB_SUBMIT_BODY":   tc.submitBody,
+				})
+			if run.exitCode != 1 {
+				t.Fatalf("exit code %d, want 1:\n%s", run.exitCode, run.output)
+			}
+			if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "POST /v1/executions:prepare\nPOST /v1/executions:submit"; got != want {
+				t.Fatalf("requests\n  %s\nwant\n  %s", got, want)
+			}
+			wantNext, err := runClientFailuresFunction(t, "client_next_step_for_submit_ambiguity", tc.wantCategory)
+			if err != nil {
+				t.Fatalf("expected next step: %v %s", err, wantNext)
+			}
+			if !strings.Contains(run.output, "next: "+wantNext+"\n") {
+				t.Errorf("output lacks the next step %q:\n%s", wantNext, run.output)
+			}
+			summary := readExecuteLoopSummary(t, run)
+			if summary.FailedPhase != "submit" || summary.FailureCategory != tc.wantCategory || summary.ErrorCode != tc.wantErrorCode || summary.NextStep != wantNext {
+				t.Fatalf("summary %+v, want failed phase submit, category %q, code %q, next step %q", summary, tc.wantCategory, tc.wantErrorCode, wantNext)
+			}
+		})
+	}
+}
+
+func TestExecuteLoopSubmitTransportErrorSaysWhenTheRunMayHaveStarted(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		curlExit     string
+		stderr       string
+		wantCategory string
+		wantAdvice   string
+	}{
+		{"timeout", "28", "curl: (28) Operation timed out after 10000 milliseconds with 0 bytes received", readinessCategory, submitLostAnswerAdvice},
+		{"certificate alert", "56", "curl: (56) OpenSSL SSL_read: error:0A000412:SSL routines::sslv3 alert bad certificate", authCategory, "then retry submit."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			spec := executeLoopSpec(t, t.TempDir(), false)
+			run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+				[]string{"--artifact-digest", stubRunDigest, spec},
+				map[string]string{
+					"WORKDIR_BASE":          filepath.Join(ws.dir, "workdirs"),
+					"AGS_URL":               "",
+					"STUB_SUBMIT_CURL_EXIT": tc.curlExit,
+					"STUB_SUBMIT_STDERR":    tc.stderr + "\n",
+				})
+			if run.exitCode != 1 {
+				t.Fatalf("exit code %d, want 1:\n%s", run.exitCode, run.output)
+			}
+			if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "POST /v1/executions:prepare\nPOST /v1/executions:submit"; got != want {
+				t.Fatalf("requests\n  %s\nwant\n  %s", got, want)
+			}
+			next := clientFailureNextStep(t, run.output)
+			if !strings.Contains(next, tc.wantAdvice) {
+				t.Errorf("next step lacks %q: %s", tc.wantAdvice, next)
+			}
+			summary := readExecuteLoopSummary(t, run)
+			if summary.FailedPhase != "submit" || summary.FailureCategory != tc.wantCategory || summary.ErrorCode != "curl_error" || summary.NextStep != next {
+				t.Fatalf("summary %+v, want failed phase submit, category %q, code curl_error, next step %q", summary, tc.wantCategory, next)
+			}
+		})
+	}
+}
+
+// The helpers' advice after a submit that may have started a run comes with
+// three categories, whose matrix rows say to retry. The runbook says before
+// the matrix that this advice comes first, which job in Nomad is the run, and
+// from when and for how long a missing job counts. The substrate row, which
+// holds 503 submission_failed, points there.
+func TestBringUpRunbookPutsTheMayHaveStartedAdviceBeforeTheMatrix(t *testing.T) {
+	const whenItApplies = "If the `next:` line of `scripts/40_submit.sh` or `scripts/60_execute_loop.sh` says that ES may have started the run, follow it before the row of its category: do not submit again yet, because that can start a second run. As the operator, first look in Nomad, in the namespace `es-submit-v1`, for a new `exec-run-...` job. Both scripts say so after a `503 submission_failed`, after a `5xx` without a service code, and when no answer to the submit arrived, unless curl's error shows that the request was not sent or that the service refused the certificate; `scripts/60_execute_loop.sh` also says so after a `202` without a `run_id`."
+	const whatToLookFor = "The run is the job there that was submitted after the failed submit began, with that submit's artifact digest and with its caller as the run submitter. If you find it, do not submit again: the run ID is the job's name without `exec-`, and only the caller that submitted the run can follow it, with `scripts/50_lifecycle.sh`. If there is no such job, do not submit again at once: ES can still hand the run to Nomad, and Nomad can still record it, after the submit failed. Look again two minutes after the submit failed and, if ES or Nomad was slow, restarted or did not answer at any time since the submit, two minutes after both answer normally again. Submit again only if there is still no such job. If a second run must not happen, look once more an hour later first: a Nomad that answers reads while it commits slowly does not look slow. Look within 4 hours of the submit: after that Nomad can have dropped a run that has finished, so a missing job is no longer a reason to submit again. A host set up by `scripts/70_linux_setup.sh` keeps a finished run for 24 hours. Step 5 of [Governed Execution ES Revoke An Artifact Or Signer](Governed%20Execution%20ES%20Revoke%20An%20Artifact%20Or%20Signer.md#5-cancel-runs-that-must-not-finish) has a command that lists these jobs with their run ID, artifact digest and run submitter, but not when they were submitted: `nomad job status`, run with the same settings as that command, shows each job's submit date."
+	runbook, err := os.ReadFile(repoPath(".runbooks/system/Governed Execution ES System Bring-Up.md"))
+	if err != nil {
+		t.Fatalf("read runbook: %v", err)
+	}
+	if advice := whenItApplies + "\n\n" + whatToLookFor; !strings.Contains(string(runbook), "\n\n"+advice+"\n\n| Failure class |") {
+		t.Errorf("the Bring-Up runbook does not say this right before its matrix:\n%s", advice)
+	}
+	const wantRow = "and ES submit config before retrying. If the helper says that ES may have started the run, do not submit again yet: the two paragraphs above this table say what to do first."
+	if row := bringupMatrixRow(t, substrateCategory); !strings.Contains(row, wantRow) {
+		t.Errorf("Bring-Up matrix row %q lacks %q", substrateCategory, wantRow)
 	}
 }
