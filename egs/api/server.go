@@ -41,7 +41,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("GET /v1/trust-model", s.handleTrustModel)
-	mux.HandleFunc("GET "+contract.NoncedTrustModelPath, s.handleNoncedTrustModel)
+	mux.HandleFunc("GET /v2/trust-model", s.handleNoncedTrustModel)
 	return observability.WrapHandler(serviceName, mux)
 }
 
