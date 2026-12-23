@@ -916,11 +916,10 @@ direct-construction defect in another app test.
 
 The corresponding external validation runner must use short, unique,
 mode-`0700` lane scratch roots under `/private/tmp` and preserve the inherited
-umask. This removes runner-created Unix-socket pathname inflation without
-changing `TestProofCodexShimAcquiresCredentialAndMutatesWorkspace` or widening
-its capability skip. Passing local app, admission, default, physical-temp, and race lanes does not
-qualify an operational deployment or turn C's historical native observations
-into integrated-source execution. Running-deployment topology, key exposure,
+umask. This removes runner-created Unix-socket pathname inflation. Passing
+local app, admission, default, physical-temp, and race lanes does not qualify
+an operational deployment or turn C's historical native observations into
+integrated-source execution. Running-deployment topology, key exposure,
 capacity, residence, reclamation, publication, and claimed-architecture native
 witnesses remain operational gates. A new integrated-source bounded witness is
 selected only for a concrete changed interaction; these gates do not
@@ -928,22 +927,18 @@ collectively become a blanket local pre-commit requirement.
 
 **CUST-2 nsfs assurance continuation.** The current continuation is a bounded
 test-assurance refinement only: it may align the explicit Linux post-freeze
-semantic-call ledger with the already documented nsfs implementation and may
-replace the proof-Codex test's caller-temp-derived Unix-socket path with a
-unique, owner-only, test-owned short physical fixture beneath `/tmp`.
+semantic-call ledger with the already documented nsfs implementation.
 Production nsfs behavior, capability policy, lifecycle contracts, credential
-flow assertions, and all external gates remain unchanged. Allocation and
-listener failures in that required local test fail rather than masquerade as a
-capability skip. After a single freeze, validation remains ordered local
-default, local physical-temp, local race, native linux/amd64, then native
-linux/arm64. One distinct successor generation is allowed only after closing
-and preserving a causally demonstrated defect confined to the authorized test
-expectation, socket fixture, or minimal validation plumbing; at most two final
-generations may run, unchanged failures are never retried, and no earlier pass
-is credited to changed bytes. This continuation does not pass or waive the
-running-deployment observation, mounted-topology fixtures, supported-local
-consumer/operator proof, fresh independent audit, or exact-byte publication
-authority.
+flow assertions, and all external gates remain unchanged. After a single
+freeze, validation remains ordered local default, local physical-temp, local
+race, native linux/amd64, then native linux/arm64. One distinct successor
+generation is allowed only after closing and preserving a causally demonstrated
+defect confined to the authorized test expectation or minimal validation
+plumbing; at most two final generations may run, unchanged failures are never
+retried, and no earlier pass is credited to changed bytes. This continuation
+does not pass or waive the running-deployment observation, mounted-topology
+fixtures, supported-local consumer/operator proof, fresh independent audit, or
+exact-byte publication authority.
 
 This foundation does not select or implement canonical effective-plan
 encoding, `PlanBinding`, a complete effective-plan witness, durable material or
