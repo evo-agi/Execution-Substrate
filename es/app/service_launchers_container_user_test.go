@@ -81,7 +81,8 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 		// for a recursive chown of the storage root, "index", "index
 		// directory" or "runtime directory" for a non-recursive chown of that
 		// one path, because the index may share its directory with other
-		// state.
+		// state, and "runtime record" for the chown that hands the record over
+		// with the mark it may hold.
 		fix string
 		// hintUser is the UID:GID the hint must name; empty means the caller's.
 		hintUser string
@@ -560,7 +561,7 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 				t.Cleanup(func() { giveTestRuntimeDir(t, docker, testRuntimeDir(index), callerUser) })
 			},
 			refusalTailFor: func(storage, index string) string {
-				return testRuntimeDir(index) + "; use a directory that ARS's identity " + callerUser + " owns"
+				return testRuntimeDir(index) + "; if an ARS ran since the host started, reboot the host first; use a directory that ARS's identity " + callerUser + " owns"
 			},
 			after: requireTestIndexUntouched,
 		},
@@ -584,10 +585,7 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 					"--entrypoint", "/bin/chown", testStorageCheckImage, "4242:4343", "/runtime/ars-sync-state")
 				t.Cleanup(func() { giveTestRuntimeDir(t, docker, testRuntimeDir(index), callerUser) })
 			},
-			refusalTailFor: func(storage, index string) string {
-				return filepath.Join(testRuntimeDir(index), "ars-sync-state") + "; remove it, and the check creates the record"
-			},
-			after: requireTestRuntimeRecordUntouched(0o644),
+			fix: "runtime record", after: requireTestRuntimeRecordUntouched(0o644),
 		},
 		{
 			// Root may own the runtime directory, but not the record, which
@@ -602,10 +600,7 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 					"--entrypoint", "/bin/chown", testStorageCheckImage, "0:0", "/runtime/ars-sync-state")
 				t.Cleanup(func() { giveTestRuntimeDir(t, docker, testRuntimeDir(index), callerUser) })
 			},
-			refusalTailFor: func(storage, index string) string {
-				return filepath.Join(testRuntimeDir(index), "ars-sync-state") + "; remove it, and the check creates the record"
-			},
-			after: requireTestRuntimeRecordUntouched(0o644),
+			fix: "runtime record", after: requireTestRuntimeRecordUntouched(0o644),
 		},
 		{
 			// The owner rule binds only a regular record: a link that another
@@ -655,7 +650,7 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 				}
 			},
 			refusalTailFor: func(storage, index string) string {
-				return filepath.Join(testRuntimeDir(index), "ars-sync-state") + ". ARS's identity created it a moment ago and owns it, so ownership is not the cause; use a runtime directory where the owner of a file may set its mode"
+				return filepath.Join(testRuntimeDir(index), "ars-sync-state") + ". ARS's identity created it a moment ago and owns it, so ownership is not the cause; if an ARS ran since the host started, reboot the host first; use a runtime directory where the owner of a file may set its mode"
 			},
 			after: requireTestIndexUntouched,
 		},
@@ -713,7 +708,7 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			refusal: "ARS storage check failed: ARS cannot lock its runtime record (flock: Operation not permitted) as " + callerUser + ": ",
 			arrange: writeTestRuntimeRecord(0o600),
 			refusalTailFor: func(storage, index string) string {
-				return filepath.Join(testRuntimeDir(index), "ars-sync-state") + "; use a runtime directory on a file system with file locks (flock)\n"
+				return filepath.Join(testRuntimeDir(index), "ars-sync-state") + "; if an ARS ran since the host started, reboot the host first; use a runtime directory on a file system with file locks (flock)\n"
 			},
 			after: requireTestRuntimeRecordUntouched(0o600),
 		},
@@ -1242,7 +1237,7 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 				arrange:        linkTestRuntimeDir(link.targetSuffix, link.owner, link.elsewhereOwner, link.relative),
 				runtimeSetting: func(runtime string) string { return runtime + "-link" },
 				refusalTailFor: func(storage, index string) string {
-					return testRuntimeDir(index) + "-link; write the path of a directory that ARS's identity owns"
+					return testRuntimeDir(index) + "-link; if an ARS ran since the host started, reboot the host first; write the path of a directory that ARS's identity owns"
 				},
 				after: requireTestRuntimeDirLinkKept(link.targetSuffix, link.owner, link.elsewhereOwner, link.relative),
 			})
@@ -1568,6 +1563,9 @@ exit 97
 						wantFix = chownHint + "chown " + hintUser + " " + indexDir + "\n"
 					case "runtime directory":
 						wantFix = chownHint + "chown " + hintUser + " " + testRuntimeDir(index) + "\n"
+					case "runtime record":
+						record := filepath.Join(testRuntimeDir(index), "ars-sync-state")
+						wantFix = record + "; do not remove it, because it may hold a failed or interrupted sync; hand it over with: sudo chown " + hintUser + " " + record + "\n"
 					}
 					if wantFix != "" && !strings.Contains(string(output), wantFix) {
 						t.Fatalf("launcher output = %q, want the ownership hint %q", output, wantFix)
@@ -2378,6 +2376,65 @@ func TestARSStorageCheckKeepsTheLockUntilItWroteTheIndex(t *testing.T) {
 	requireTestIndexRewrittenLikeARS(t, check.storage, check.index, check.before)
 }
 
+// TestARSStorageCheckHandsOverARecordWithItsMark follows the storage check's
+// advice for a runtime record that another account owns and that holds the mark
+// of a sync ARS was killed in: root runs the chown that the refusal gives, and
+// the next check passes and leaves the record and the index as they were, so
+// that the ARS it is for still starts with its writes stopped.
+func TestARSStorageCheckHandsOverARecordWithItsMark(t *testing.T) {
+	docker := requireTestStorageCheckDocker(t)
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The space shows that the chown quotes the path.
+	workspace := filepath.Join(parent, "work space")
+	storage, runtime := filepath.Join(workspace, "ars-storage"), filepath.Join(workspace, "ars-runtime")
+	index, record := filepath.Join(workspace, "ars-index", "index.json"), filepath.Join(runtime, "ars-sync-state")
+	for _, dir := range []string{storage, filepath.Dir(index)} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(runtime, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(index, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mark := fmt.Sprintf("%-4096s", `{"boot_id":"x","error":"","sync_under_way":"/x"}`)
+	if err := os.WriteFile(record, []byte(mark), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	asRoot := func(command string) {
+		t.Helper()
+		docker.run(t, "run", "--rm", "--network", "none", "--user", "0:0", "-v", runtime+":"+runtime,
+			"--entrypoint", "/bin/sh", testStorageCheckImage, "-c", command)
+	}
+	asRoot("chown 4242:4343 '" + record + "'")
+	identity := strconv.Itoa(os.Getuid()) + ":" + strconv.Itoa(os.Getgid())
+	t.Cleanup(func() { giveTestRuntimeDir(t, docker, runtime, identity) })
+	before := snapshotTestIndex(t, index)
+	check := func() (string, error) {
+		output, err := testARSStorageCheckCommand(t, docker, executionPlatformRepoRoot(t), workspace, storage, index).CombinedOutput()
+		return string(output), err
+	}
+
+	output, err := check()
+	advice, handOver, found := strings.Cut(output, "; hand it over with: sudo ")
+	if err == nil || !found || !strings.HasSuffix(advice, "; do not remove it, because it may hold a failed or interrupted sync") {
+		t.Fatalf("storage check of a record that another account owns: %v: %s", err, output)
+	}
+	asRoot(handOver)
+	if output, err := check(); err != nil {
+		t.Fatalf("storage check after %q: %v: %s", handOver, err, output)
+	}
+	if got, err := os.ReadFile(record); err != nil || string(got) != mark {
+		t.Fatalf("runtime record after the check = %q (%v), want the mark kept", got, err)
+	}
+	requireTestIndexUntouched(t, storage, index, before)
+}
+
 // TestARSStorageCheckInterruptedRepeatedlyStillWaitsForItsProbe interrupts the
 // ARS storage check five times in quick succession, with SIGINT to its whole
 // process group, as pressing Ctrl-C again and again does. The docker client
@@ -3109,7 +3166,7 @@ func requireTestRuntimeRecordUntouched(mode os.FileMode) func(t *testing.T, stor
 // ends of the storage check's refusals of a runtime directory and of a runtime
 // record that group or others can write.
 func testRuntimeDirModeRefusalTail(storage, index string) string {
-	return testRuntimeDir(index) + "; use a directory that only you can write"
+	return testRuntimeDir(index) + "; if an ARS ran since the host started, reboot the host first; use a directory that only you can write"
 }
 
 func testRuntimeRecordModeRefusalTail(storage, index string) string {

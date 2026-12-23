@@ -286,6 +286,11 @@ root_dir = storage.get("root_dir") if isinstance(storage.get("root_dir"), str) e
 index_file = storage.get("index_file") if isinstance(storage.get("index_file"), str) else ""
 runtime_dir = storage.get("runtime_dir") if isinstance(storage.get("runtime_dir"), str) else ""
 
+# Advice to use another runtime directory starts with this. An earlier ARS may
+# have been killed in a sync, and only its runtime record says so: with another
+# directory, ARS would write again before the host rebooted.
+REBOOT_FIRST = "if an ARS ran since the host started, reboot the host first; "
+
 
 def refuse(message, path=None, fix=None, recursive=False):
     if path is not None:
@@ -363,14 +368,14 @@ except NotADirectoryError:
 except OSError as error:
     refuse(f"cannot reach storage.runtime_dir as you: {runtime} ({error.strerror}); you need search permission on every directory above it")
 if stat.S_ISLNK(runtime_info.st_mode):
-    refuse(f"storage.runtime_dir must be a directory, not a symbolic link, because whoever owns the link can point it elsewhere before ARS starts: {runtime}; write the path of a directory that ARS's identity owns")
+    refuse(f"storage.runtime_dir must be a directory, not a symbolic link, because whoever owns the link can point it elsewhere before ARS starts: {runtime}; {REBOOT_FIRST}write the path of a directory that ARS's identity owns")
 if not stat.S_ISDIR(runtime_info.st_mode):
     refuse(f"storage.runtime_dir is not a directory: {runtime}")
 # ARS refuses a runtime directory or runtime record that group or others can
 # write, because another account could then clear a failed sync it recorded
 # there. The probe judges a record the caller cannot see, and a link.
 if runtime_info.st_mode & 0o022:
-    refuse("ARS cannot use storage.runtime_dir, which group or others can write", f"{runtime}; use a directory that only you can write")
+    refuse("ARS cannot use storage.runtime_dir, which group or others can write", f"{runtime}; {REBOOT_FIRST}use a directory that only you can write")
 record = runtime / "ars-sync-state"
 try:
     record_info = os.lstat(record)
@@ -384,9 +389,9 @@ if record_info is not None and stat.S_ISREG(record_info.st_mode) and record_info
 # it to ARS's identity. The host sees the real owner, also where Docker
 # Desktop shares the directory, which ARS in its container may not.
 if runtime_info.st_uid not in (IDENTITY_UID, 0):
-    refuse("ARS cannot use storage.runtime_dir, which another account owns", f"{runtime}; use a directory that ARS's identity {IDENTITY} owns")
+    refuse("ARS cannot use storage.runtime_dir, which another account owns", f"{runtime}; {REBOOT_FIRST}use a directory that ARS's identity {IDENTITY} owns")
 if record_info is not None and stat.S_ISREG(record_info.st_mode) and record_info.st_uid != IDENTITY_UID:
-    refuse("ARS cannot use its runtime record, which another account owns", f"{record}; remove it, and the check creates the record")
+    refuse("ARS cannot use its runtime record, which another account owns", f"{record}; do not remove it, because it may hold a failed or interrupted sync; hand it over with: sudo chown {IDENTITY} {shlex.quote(str(record))}")
 
 # A refusal of the probe is one record, the only thing it prints on stdout:
 # REFUSE, the kind, the message and the path, separated by tabs. The path
@@ -643,7 +648,7 @@ if result.returncode == 42 and record.startswith("REFUSE\t"):
             refuse(message, path + "; stop that ARS, or wait for that check to end, and start ARS again")
         message += f" as {IDENTITY}"
         if kind == "runtime lock":
-            refuse(message, path + "; use a runtime directory on a file system with file locks (flock)")
+            refuse(message, path + f"; {REBOOT_FIRST}use a runtime directory on a file system with file locks (flock)")
         if kind == "storage":
             refuse(message, path, fix=root, recursive=True)
         if kind == "index directory":
@@ -657,7 +662,7 @@ if result.returncode == 42 and record.startswith("REFUSE\t"):
             # no chown can help.
             refuse(
                 message, path + ". ARS's identity created it a moment ago and owns it, so ownership is not the"
-                " cause; use a runtime directory where the owner of a file may set its mode"
+                f" cause; {REBOOT_FIRST}use a runtime directory where the owner of a file may set its mode"
             )
         if kind == "remove":
             # It created the file a moment ago, so ownership and modes are not

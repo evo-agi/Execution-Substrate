@@ -38,6 +38,10 @@ func run() int {
 	// not write until the host rebooted (ars/store/durable.go). SIGHUP comes
 	// when the terminal ARS runs in closes; an ARS started to outlive its
 	// terminal (nohup) ignores it, and still does.
+	//
+	// SIGPIPE would end ARS too, when it logs to a pipe that nobody reads any
+	// more (ars 2>&1 | tee): that log line is lost, and ARS goes on.
+	signal.Ignore(syscall.SIGPIPE)
 	endSignals := []os.Signal{os.Interrupt, syscall.SIGTERM}
 	if !signal.Ignored(syscall.SIGHUP) {
 		endSignals = append(endSignals, syscall.SIGHUP)

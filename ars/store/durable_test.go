@@ -1039,7 +1039,7 @@ func TestARSDoesNotStartWithoutItsRuntimeRecord(t *testing.T) {
 		if err == nil || !strings.HasPrefix(err.Error(), c.want) {
 			t.Fatalf("%s: OpenSyncFailureRecords = %v, want it to start %q", name, err, c.want)
 		}
-		if name != "not configured" && !strings.HasSuffix(err.Error(), "); give ARS's identity a directory there that only a reboot clears") {
+		if name != "not configured" && !strings.HasSuffix(err.Error(), "); if an ARS ran since the host started, reboot the host first; give ARS's identity a directory there that only a reboot clears") {
 			t.Fatalf("%s: OpenSyncFailureRecords = %v, want the one next action", name, err)
 		}
 		if runtimeRecord != nil || SyncFailure() != nil {
@@ -1075,7 +1075,7 @@ func TestARuntimeRecordThatIsALinkStopsStartup(t *testing.T) {
 		}
 		err := OpenSyncFailureRecords(runtimeDir, storageRoot)
 		want := "ARS cannot open its runtime record " + recordPath + " ("
-		if err == nil || !strings.HasPrefix(err.Error(), want) || !strings.HasSuffix(err.Error(), "); give ARS's identity a directory there that only a reboot clears") {
+		if err == nil || !strings.HasPrefix(err.Error(), want) || !strings.HasSuffix(err.Error(), "); if an ARS ran since the host started, reboot the host first; give ARS's identity a directory there that only a reboot clears") {
 			t.Fatalf("%s: OpenSyncFailureRecords = %v, want it to start %q and end with the one next action", name, err, want)
 		}
 		if runtimeRecord != nil || SyncFailure() != nil {
@@ -1122,7 +1122,7 @@ func TestARSDoesNotStartWhenGroupOrOthersCanWriteItsRuntimeRecord(t *testing.T) 
 		}
 		for _, configured := range []string{dir, link} {
 			err := OpenSyncFailureRecords(configured, storageRoot)
-			want := "ARS cannot use its runtime directory " + configured + " (group or others can write it); give ARS's identity a directory there that only it can write and only a reboot clears"
+			want := "ARS cannot use its runtime directory " + configured + " (group or others can write it); if an ARS ran since the host started, reboot the host first; give ARS's identity a directory there that only it can write and only a reboot clears"
 			if err == nil || err.Error() != want {
 				t.Fatalf("directory %v: OpenSyncFailureRecords(%s) = %v, want %q", mode, configured, err, want)
 			}
@@ -1200,7 +1200,7 @@ func TestARSDoesNotStartWhenAnACLLetsAnotherAccountWriteItsRuntimeDirectory(t *t
 			t.Skipf("setfacl -m %s: %v: %s", entry, err, output)
 		}
 		err := OpenSyncFailureRecords(dir, storageRoot)
-		want := "ARS cannot use its runtime directory " + dir + " (group or others can write it); give ARS's identity a directory there that only it can write and only a reboot clears"
+		want := "ARS cannot use its runtime directory " + dir + " (group or others can write it); if an ARS ran since the host started, reboot the host first; give ARS's identity a directory there that only it can write and only a reboot clears"
 		if refused && (err == nil || err.Error() != want) {
 			t.Fatalf("ACL %s: OpenSyncFailureRecords = %v, want %q", entry, err, want)
 		}
@@ -1222,7 +1222,7 @@ func TestARSDoesNotStartWhenItCannotStatItsRuntimeRecord(t *testing.T) {
 	runtimeDir := t.TempDir()
 	recordPath := filepath.Join(runtimeDir, runtimeRecordName)
 	err := OpenSyncFailureRecords(runtimeDir, t.TempDir())
-	want := "ARS cannot read its runtime record " + recordPath + " (input/output error); give ARS's identity a directory there that only a reboot clears"
+	want := "ARS cannot read its runtime record " + recordPath + " (input/output error); if an ARS ran since the host started, reboot the host first; give ARS's identity a directory there that only a reboot clears"
 	if err == nil || err.Error() != want {
 		t.Fatalf("OpenSyncFailureRecords = %v, want %q", err, want)
 	}
@@ -1241,7 +1241,7 @@ func TestARSDoesNotStartWhenItCannotReadItsRuntimeRecord(t *testing.T) {
 	runtimeDir := t.TempDir()
 	recordPath := filepath.Join(runtimeDir, runtimeRecordName)
 	err := OpenSyncFailureRecords(runtimeDir, t.TempDir())
-	want := "ARS cannot read its runtime record " + recordPath + " (input/output error); give ARS's identity a directory there that only a reboot clears"
+	want := "ARS cannot read its runtime record " + recordPath + " (input/output error); if an ARS ran since the host started, reboot the host first; give ARS's identity a directory there that only a reboot clears"
 	if err == nil || err.Error() != want {
 		t.Fatalf("OpenSyncFailureRecords = %v, want %q", err, want)
 	}
@@ -1273,7 +1273,7 @@ func TestARSDoesNotStartWhenItCannotWriteItsRuntimeRecord(t *testing.T) {
 		recordPath := filepath.Join(runtimeDir, runtimeRecordName)
 		err := OpenSyncFailureRecords(runtimeDir, t.TempDir())
 		want := "ARS cannot write its runtime record " + recordPath + " ("
-		if err == nil || !strings.HasPrefix(err.Error(), want) || !strings.HasSuffix(err.Error(), "); give ARS's identity a directory there that only a reboot clears") {
+		if err == nil || !strings.HasPrefix(err.Error(), want) || !strings.HasSuffix(err.Error(), "); if an ARS ran since the host started, reboot the host first; give ARS's identity a directory there that only a reboot clears") {
 			t.Fatalf("OpenSyncFailureRecords = %v, want it to start %q and end with the one next action", err, want)
 		}
 		if runtimeRecord != nil || SyncFailure() != nil {

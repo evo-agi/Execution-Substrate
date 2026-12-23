@@ -151,11 +151,19 @@ func (l arsProcessLayout) start(t *testing.T) *arsProcess {
 // startAs starts the ARS through the command line given.
 func (l arsProcessLayout) startAs(t *testing.T, name string, arguments ...string) *arsProcess {
 	t.Helper()
-	process := &arsProcess{log: &syncedBuffer{}, exited: make(chan struct{})}
+	log := &syncedBuffer{}
+	return l.startLoggingTo(t, log, log, name, arguments...)
+}
+
+// startLoggingTo starts the ARS through the command line given, with output as
+// its standard output and error. log is what the test reads of that output.
+func (l arsProcessLayout) startLoggingTo(t *testing.T, output io.Writer, log *syncedBuffer, name string, arguments ...string) *arsProcess {
+	t.Helper()
+	process := &arsProcess{log: log, exited: make(chan struct{})}
 	process.command = exec.Command(name, arguments...)
 	process.command.Dir = t.TempDir()
 	process.command.Env = append(os.Environ(), holdSyncsVariable+"="+l.hold)
-	process.command.Stdout, process.command.Stderr = process.log, process.log
+	process.command.Stdout, process.command.Stderr = output, output
 	if err := process.command.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -301,9 +309,11 @@ func (l arsProcessLayout) startUpload(t *testing.T, address string, content stri
 // signal does not cut that short. An upload whose syncs end within that
 // timeout is still stored and answered. Past it ARS starts no other sync, also
 // none that already waited. An ARS started with SIGHUP ignored, as nohup does,
-// still ignores it. SIGKILL does leave the mark, and the next ARS in the same
-// boot starts with its writes stopped and says that the sync was interrupted.
-// While one ARS runs, another does not start on its runtime record.
+// still ignores it. An ARS whose log goes to a pipe that nobody reads any more
+// goes on, also when it logs during a sync. SIGKILL does leave the mark, and
+// the next ARS in the same boot starts with its writes stopped and says that
+// the sync was interrupted. While one ARS runs, another does not start on its
+// runtime record.
 func TestHowTheARSProgramEndsDecidesWhetherItsMarkStays(t *testing.T) {
 	binary := buildARSWithHeldSyncs(t)
 
@@ -418,6 +428,64 @@ func TestHowTheARSProgramEndsDecidesWhetherItsMarkStays(t *testing.T) {
 		}
 		process.signal(t, syscall.SIGTERM)
 		process.requireExit(t, 0)
+	})
+
+	t.Run("a log line to a pipe that nobody reads any more, during the sync of an upload", func(t *testing.T) {
+		l := newARSProcessLayout(t, binary, 30)
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		log := &syncedBuffer{}
+		process := l.startLoggingTo(t, writer, log, l.binary, "-config", l.configPath)
+		// Only ARS holds the pipe's other end now.
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		copied := make(chan struct{})
+		go func() { _, _ = io.Copy(log, reader); close(copied) }()
+		address := process.address(t)
+
+		// ARS logs a line for each connection that speaks no TLS.
+		speakNoTLS := func() {
+			t.Helper()
+			response, err := http.Get("http://" + address + "/health")
+			if err != nil {
+				t.Fatal(err)
+			}
+			response.Body.Close()
+			if response.StatusCode != http.StatusBadRequest {
+				t.Fatalf("a request without TLS was answered %d, want 400", response.StatusCode)
+			}
+		}
+		speakNoTLS()
+		waitFor(t, "the log line of a request without TLS", process, func() bool {
+			return strings.Contains(log.String(), "client sent an HTTP request to an HTTPS server")
+		})
+
+		release := l.holdSyncs(t)
+		upload := l.startUpload(t, address, "an upload while nobody reads the log")
+		l.waitForHeldSync(t, process)
+		if err := reader.Close(); err != nil {
+			t.Fatal(err)
+		}
+		<-copied
+		speakNoTLS()
+		process.requireRunning(t, 300*time.Millisecond)
+		release()
+		if status := <-upload; status != http.StatusCreated {
+			t.Fatalf("the upload was answered %d, want 201", status)
+		}
+		// ARS did not begin to end either.
+		if status := <-l.startUpload(t, address, "an upload after the log lost its reader"); status != http.StatusCreated {
+			t.Fatalf("the next upload was answered %d, want 201", status)
+		}
+		process.signal(t, syscall.SIGTERM)
+		process.requireExit(t, 0)
+		if record := l.record(t); record != "" {
+			t.Fatalf("runtime record after an orderly end = %q, want it empty", record)
+		}
 	})
 
 	t.Run("SIGKILL during the sync of an upload", func(t *testing.T) {

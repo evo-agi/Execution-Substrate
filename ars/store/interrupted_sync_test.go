@@ -774,7 +774,7 @@ func TestARSDoesNotStartWhenItCannotLockItsRuntimeRecord(t *testing.T) {
 	lockRuntimeRecord = func(*os.File) error { return syscall.ENOLCK }
 	t.Cleanup(func() { lockRuntimeRecord = original })
 	runtimeDir := t.TempDir()
-	want := fmt.Sprintf("ARS cannot lock its runtime record %s (%v); give ARS's identity a directory there that only a reboot clears", filepath.Join(runtimeDir, runtimeRecordName), syscall.ENOLCK)
+	want := fmt.Sprintf("ARS cannot lock its runtime record %s (%v); if an ARS ran since the host started, reboot the host first; give ARS's identity a directory there that only a reboot clears", filepath.Join(runtimeDir, runtimeRecordName), syscall.ENOLCK)
 	if err := OpenSyncFailureRecords(runtimeDir, t.TempDir()); err == nil || err.Error() != want {
 		t.Fatalf("OpenSyncFailureRecords = %v, want %q", err, want)
 	}
