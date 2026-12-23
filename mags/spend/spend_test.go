@@ -461,7 +461,7 @@ func TestADamagedLedgerRefusesItsRun(t *testing.T) {
 		"a gap in the numbers":      strings.Replace(whole, `"request":2`, `"request":3`, 1),
 		"a changed amount form":     strings.Replace(whole, `"1.000000000"`, `"1.0"`, 1),
 		"a negative amount":         strings.Replace(whole, `"charged_usd":"1`, `"charged_usd":"-1`, 1),
-		"no reserved amount":        strings.Replace(whole, `,"reserved_usd":"1.000000000"`, ``, 1),
+		"no reserved amount":        lines[0] + lines[1] + lines[2] + strings.Replace(lines[3], `,"reserved_usd":"1.000000000"`, ``, 1),
 		"no charge":                 strings.Replace(whole, `,"charged_usd":"1.000000000"`, ``, 1),
 		"an unknown event":          strings.Replace(whole, `"ended"`, `"other"`, 1),
 		"an unknown field":          strings.Replace(whole, `"request":2`, `"request":2,"x":1`, 1),
