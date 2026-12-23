@@ -893,7 +893,11 @@ func TestHostUpdatesUpgradeEndsAtAnInterruptOfTheDownload(t *testing.T) {
 	t.Parallel()
 	h := newUpdatesHost(t)
 	h.write("/fake/on/curl", "#!/bin/bash\nwhile [[ ! -s '"+h.path("/fake/tool-pid")+"' ]]; do sleep 0.05; done\nkill -INT \"$(cat '"+h.path("/fake/tool-pid")+"')\"\nsleep 0.2\n", 0o755)
-	cmd := h.command("upgrade-nomad")
+	// A shell starts its background jobs, a test run among them, with SIGINT
+	// ignored, and the tool would inherit that.
+	direct := h.command("upgrade-nomad")
+	cmd := exec.Command("python3", append([]string{"-I", "-c", "import os, signal, sys\nsignal.signal(signal.SIGINT, signal.SIG_DFL)\nos.execvp(sys.argv[1], sys.argv[1:])"}, direct.Args...)...)
+	cmd.Dir = direct.Dir
 	var output bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &output, &output
 	if err := cmd.Start(); err != nil {
