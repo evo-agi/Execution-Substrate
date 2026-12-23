@@ -31,7 +31,7 @@ import (
 	"time"
 )
 
-const spireAgentGuardDriver = `import fcntl, importlib.util, json, os, stat, sys
+const spireAgentGuardDriver = `import base64, contextlib, dataclasses, fcntl, importlib.util, io, json, os, socket, stat, sys, time
 spec = importlib.util.spec_from_file_location("ra_spire_agent_guard", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = mod
@@ -81,6 +81,153 @@ try:
         sys.exit(mod.main(["--json", "refresh", "--apply"], L))
     elif case == "status":
         sys.exit(mod.main(["--json", "status"], L))
+    elif case == "rules":
+        root, results = sys.argv[3], {}
+        L = dataclasses.replace(L, agent_data_dir=root + "/agent-data", runtime_dirs=tuple(root + "/run/spire" + s for s in ("", "/server", "/server/private", "/sockets")), tmpfiles_root=root + "/tmpfiles", tmpfiles_path=root + "/tmpfiles/etc/tmpfiles.d/spire.conf", scratch_parent=root + "/scratch")
+        os.makedirs(root + "/scratch", exist_ok=True)
+        def rec(name, cond, detail=""): results[name] = {"ok": bool(cond), "detail": str(detail)}
+        def put(path, data, mode=0o644):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            open(path, "wb").write(data.encode() if isinstance(data, str) else data)
+            os.chmod(path, mode)
+        erase = lambda p: os.unlink(p) if os.path.lexists(p) else None
+        td, user, group = "execution.internal", L.file_owner, L.file_group
+        def reset():
+            os.umask(0o022)
+            for n in ("tmpfiles-ignore", "token-value", "agent-list.json", "entry-show.json"): erase(os.path.join(root, n))
+            put(os.path.join(root, "healthcheck-rc"), "0"); put(os.path.join(root, "tmpfiles-create-control.json"), "{}"); put(os.path.join(root, "fixtures/fake-agent"), "valid")
+            json.dump({"units": {}}, open(os.path.join(root, "systemd.json"), "w"))
+        agent_list = lambda banned=False: json.dumps({"agents": [{"id": {"trust_domain": td, "path": "/spire/agent/join_token/0123"}, "x509svid_expires_at": "4102444800", "banned": banned, "can_reattest": True, "attestation_type": "join_token"}]})
+        entries_json = lambda: json.dumps({"entries": [{"id": "entry-child", "spiffe_id": {"trust_domain": td, "path": "/workload"}, "parent_id": {"trust_domain": td, "path": "/spire-agent"}}]})
+        def healthy():
+            reset()
+            put(os.path.join(L.agent_data_dir, "agent-data.json"), open(os.path.join(root, "fixtures/valid.json"), "rb").read())
+            for d, mode in zip(L.runtime_dirs, (0o755, 0o755, 0o700, 0o750)): os.makedirs(d, exist_ok=True); os.chmod(d, mode)
+            put(L.agent_config, 'agent {\n    data_dir = "' + L.agent_data_dir + '"\n    trust_domain = "' + td + '"\n    trust_bundle_path = "' + L.bundle_path + '"\n}\n')
+            put(L.bundle_path, open(os.path.join(root, "server-bundle.pem"), "rb").read()); put(os.path.join(root, "agent-list.json"), agent_list())
+            put(L.tmpfiles_path, "".join("d %s 0755 %s %s -\n" % (d, user, group) for d in L.runtime_dirs))
+            put(L.installed_helper_path, mod.read_own_helper(L, for_install=False))
+            os.chmod(os.path.dirname(L.installed_helper_path), 0o755); os.chmod(os.path.dirname(os.path.dirname(L.installed_helper_path)), 0o755)
+            units = {L.server_unit: {"ActiveState": "active", "LoadState": "loaded"}, L.agent_unit: {"ActiveState": "active", "LoadState": "loaded"}, "es.service": {"ActiveState": "active", "LoadState": "loaded"}}
+            for path, text in mod.refresh_unit_texts(L).items():
+                put(path, text); units[os.path.basename(path)] = {"LoadState": "loaded", "Result": "success", "UnitFileState": "enabled", "ActiveState": "active", "FragmentPath": path, "DropInPaths": "", "NeedDaemonReload": "no"}
+            json.dump({"units": units}, open(os.path.join(root, "systemd.json"), "w"))
+        def run(args, L2):
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()): code = mod.main(args, L2)
+            except BaseException as exc:
+                return 99, "", {"result": "exception", "message": repr(exc), "checks": []}
+            text = buf.getvalue()
+            return code, text, (json.loads(text) if "--json" in args else None)
+        check_of = lambda rpt, name: next((c for c in rpt.get("checks", []) if c.get("name") == name), {})
+        def unit_props(unit, **props):
+            st = json.load(open(os.path.join(root, "systemd.json"))); st["units"].setdefault(unit, {}).update(props); json.dump(st, open(os.path.join(root, "systemd.json"), "w"))
+        def outcome(fn):
+            try: return {"ok": True, "value": fn()}
+            except (mod.Refusal, mod.Failure) as exc: return {"ok": False, "kind": type(exc).__name__, "reason": str(exc)}
+        def with_stamp(value, fn):
+            old, mod.stamp_utc = mod.stamp_utc, lambda: value
+            try: return fn()
+            finally: mod.stamp_utc = old
+        units_now = lambda: json.load(open(os.path.join(root, "systemd.json"))).get("units", {})
+        mod.Runner.unit = lambda self, unit: dict(units_now().get(unit, {}))
+        mod.Runner.unit_props = lambda self, unit, props: {p: units_now().get(unit, {}).get(p, "") for p in props}
+        mod.spire_confirms_pinned = lambda r: (True, "")
+        rec("wait_for_timeout_returns_falsy", not mod.wait_for(lambda: False, 0.01, 0.01), "timeout returned truthy")
+        def fake_spire_view(r, request, max_output):
+            if request["op"] == "agent":
+                delta = {"valid": 48 * 3600, "short": 3600}[open(os.path.join(root, "fixtures/fake-agent")).read().strip()]
+                return {"state": "attested", "agent_id": "spiffe://" + td + "/spire/agent/join_token/0123", "not_after": time.time() + delta, "reattestable": True}
+            server = {"ok": True, "pem": open(os.path.join(root, "server-bundle.pem")).read(), "count": 1} if request["fetch_server"] else None
+            f = None
+            if request["file"] is not None:
+                pem = open(os.path.join(root, "server-bundle.pem"), "rb").read()
+                f = {"state": "matches"} if base64.b64decode(request["file"]) == pem else {"state": "differs", "coverage": {"state": "ok", "detail": "differs from the server bundle only in expired CA certificates"}}
+            return {"server": server, "file": f}
+        mod.spire_view = fake_spire_view
+        def pin_world(mode=0o644, config=None):
+            reset()
+            for n in os.listdir(os.path.dirname(L.agent_config)):
+                if ".bak-" in n: erase(os.path.join(os.path.dirname(L.agent_config), n))
+            erase(L.bundle_path); erase(L.tmpfiles_path); os.makedirs(os.path.dirname(L.tmpfiles_path), exist_ok=True)
+            rd = os.path.join(root, "run/rules-dir"); os.makedirs(rd, exist_ok=True); os.chmod(rd, 0o755)
+            put(L.agent_config, config if config is not None else 'agent {\n    data_dir = "/nonexistent"\n    trust_domain = "' + td + '"\n    insecure_bootstrap = true\n}\n', mode)
+            return dataclasses.replace(L, runtime_dirs=(rd,))
+        def pin_inspect(L3):
+            rpt = mod.Report("pin", False); pin = mod.Pinning(mod.Runner(L3, rpt), rpt); pin.inspect(); return pin
+        dirs = tuple(os.path.join(root, "run", p) for p in ("spire", "spire/sockets", "spire/100%", "spire/bad%X", "spire/weird", "other", "other/deep"))
+        reset()
+        L3 = dataclasses.replace(L, runtime_dir_root=os.path.join(root, "run"), runtime_dirs=dirs)
+        put(L.tmpfiles_path, "# comment\nw %t/spire/weird - - - -\n" + "".join("%s %s %s %s %s -\n" % (t, p, m, user, group) for t, p, m in (("d", "%t/spire", "0755"), ("D", "%t/spire/sockets", "0750"), ("v", "%t/spire/100%%", "0755"), ("q", "%t/spire/bad%X", "0755"))))
+        json.dump({"units": {L.server_unit: {"RuntimeDirectory": "spire/sockets other/deep"}}}, open(os.path.join(root, "systemd.json"), "w"))
+        cov = mod.tmpfiles_coverage(mod.Runner(L3, mod.Report("status", False)))
+        rec("tmpfiles_rules_cover_only_directory_rules_with_specifiers", cov["covered"] == {dirs[0]: "tmpfiles", dirs[1]: "tmpfiles", dirs[2]: "tmpfiles", dirs[3]: "", dirs[4]: "", dirs[5]: "RuntimeDirectory", dirs[6]: "RuntimeDirectory"} and cov["missing"] == [dirs[3], dirs[4]], cov)
+        reset()
+        valid = os.path.join(root, "run/good"); os.makedirs(valid); os.chmod(valid, 0o750)
+        r = mod.Runner(L, mod.Report("status", False)); got = mod.tmpfiles_lines(r, [valid])
+        rec("tmpfiles_lines_copies_owner_and_mode", len(got) == 1 and got[0][0] == "d %s 0750 %s %s -" % (valid, user, group) and got[0][2] == 0o750 and (got[0][3], got[0][4]) == (os.stat(valid).st_uid, os.stat(valid).st_gid), got)
+        got = outcome(lambda: mod.tmpfiles_lines(r, [os.path.join(root, "run/missing")])); rec("tmpfiles_lines_refuses_missing_runtime_directory", not got["ok"] and "does not exist as a directory" in got["reason"], got)
+        spaced = os.path.join(root, "run/with space"); os.makedirs(spaced); got = outcome(lambda: mod.tmpfiles_lines(r, [spaced])); rec("tmpfiles_lines_refuses_a_path_with_whitespace", not got["ok"] and "cannot hold" in got["reason"], got)
+        L3 = pin_world(config='agent {\n    data_dir = "x"\n}\n'); got = outcome(lambda: pin_inspect(L3)); rec("pinning_refuses_unrecognized_config", not got["ok"] and "does not edit" in got["reason"], got)
+        L3 = pin_world()
+        def changed_config():
+            pin = pin_inspect(L3); open(L.agent_config, "a").write("# changed during the run\n"); pin.apply_config()
+        got = outcome(changed_config); rec("pinning_refuses_a_config_changed_during_the_run", not got["ok"] and "changed during this run" in got["reason"] and "# changed during the run" in open(L.agent_config).read(), got)
+        L3 = pin_world(mode=0o600); original = open(L.agent_config, "rb").read(); pin_inspect(L3).apply_config()
+        backups = [n for n in os.listdir(os.path.dirname(L.agent_config)) if ".bak-" in n]; written = open(L.agent_config, "rb").read()
+        rec("pinning_keeps_config_and_backup_mode_and_contents", len(backups) == 1 and stat.S_IMODE(os.stat(L.agent_config).st_mode) == 0o600 and stat.S_IMODE(os.stat(os.path.join(os.path.dirname(L.agent_config), backups[0])).st_mode) == 0o600 and open(os.path.join(os.path.dirname(L.agent_config), backups[0]), "rb").read() == original and b"trust_bundle_path" in written and b"insecure_bootstrap" not in written, backups)
+        for name, ctl, want in (("pinning_refuses_a_rule_systemd_tmpfiles_refuses", '{"fail": true}', "refused the new rule in a sandbox"), ("pinning_refuses_a_sandbox_directory_of_the_wrong_mode", '{"wrong_mode": "0700"}', "did not create")):
+            L3 = pin_world(); put(os.path.join(root, "tmpfiles-create-control.json"), ctl)
+            def apply_rule(): pin_inspect(L3).apply_tmpfiles()
+            got = outcome(apply_rule); rec(name, not got["ok"] and want in got["reason"] and not os.path.exists(L.tmpfiles_path), got)
+        L3 = pin_world(); put(os.path.join(root, "tmpfiles-ignore"), "")
+        def apply_unread(): pin_inspect(L3).apply_tmpfiles()
+        got = outcome(apply_unread); rec("pinning_removes_a_boot_rule_systemd_tmpfiles_does_not_read", not got["ok"] and "does not read the new" in got["reason"] and not os.path.exists(L.tmpfiles_path), got)
+        reset(); L3 = dataclasses.replace(L, bundle_path=os.path.join(root, "view-bundle.pem")); old_text, mod._IN_SPIRE_VIEW = mod.Runner.text, True
+        try:
+            mod.Runner.text = lambda self, argv, **kwargs: (_ for _ in ()).throw(mod.CommandError("server down"))
+            reply = mod.view_bundle(mod.Runner(L3, mod.Report("x", False)), {"op": "bundle", "fetch_server": True, "file": None}); rec("view_bundle_keeps_a_server_command_failure_as_command", reply["server"].get("kind") == "command", reply)
+            mod.Runner.text = lambda self, argv, **kwargs: "not a pem bundle"
+            reply = mod.view_bundle(mod.Runner(L3, mod.Report("x", False)), {"op": "bundle", "fetch_server": True, "file": None}); rec("view_bundle_keeps_a_refused_server_bundle_as_refusal", reply["server"].get("kind") == "refusal", reply)
+        finally: mod.Runner.text, mod._IN_SPIRE_VIEW = old_text, False
+        healthy(); code, text, rpt = run(["--json", "status"], L)
+        rec("status_healthy_reports_ok_and_schema", code == 0 and rpt.get("result") == "ok" and rpt.get("schema_version") == "execution-substrate.remote-alpha.spire-agent.v1", (code, rpt.get("result"), rpt.get("message")))
+        code, text, _ = run(["status"], dataclasses.replace(L, systemctl_bin=os.path.join(root, "missing-command")))
+        rec("status_refusal_prints_the_text_report", code == 1 and text.startswith("SPIRE agent status (") and "Result: refused - required command " in text and "; nothing was changed" in text, text)
+        healthy(); put(os.path.join(root, "healthcheck-rc"), "1"); code, _, rpt = run(["--json", "status"], L)
+        rec("status_one_fail_makes_attention", code == 1 and rpt.get("result") == "attention" and check_of(rpt, "agent health").get("state") == "fail", (code, rpt.get("result")))
+        healthy(); unit_props(L.agent_unit, ActiveState="inactive"); put(os.path.join(root, "fixtures/fake-agent"), "short"); put(os.path.join(root, "healthcheck-rc"), "1"); put(os.path.join(root, "agent-list.json"), agent_list(banned=True)); erase(L.bundle_path)
+        code, _, rpt = run(["--json", "status"], L)
+        for name, row, state, detail in (("status_inactive_unit_is_attention", L.agent_unit, "attention", "inactive"), ("status_svid_under_attention_seconds_is_attention", "agent identity", "attention", "not renewing"), ("status_banned_record_is_fail", "server agent record", "fail", "banned"), ("status_missing_bundle_for_pinned_config_is_attention", "bundle file", "attention", "is absent although agent.conf names it"), ("status_failing_healthcheck_is_fail_and_attention", "agent health", "fail", "healthcheck")):
+            c = check_of(rpt, row); rec(name, code == 1 and rpt.get("result") == "attention" and c.get("state") == state and detail in str(c.get("detail", "")), (code, rpt.get("result"), c, rpt.get("message")))
+        for name, setup, want_sub in (("refresh_refuses_an_inactive_server", lambda: unit_props(L.server_unit, ActiveState="inactive"), "is inactive; start it first"), ("refresh_refuses_a_non_utf8_config", lambda: open(L.agent_config, "wb").write(b"agent {\xff}\n"), "is not UTF-8")):
+            healthy(); setup(); code, _, rpt = run(["--json", "refresh", "--apply"], L); rec(name, code == 1 and rpt.get("result") == "refused" and want_sub in str(rpt.get("message")), (code, rpt.get("result"), rpt.get("message")))
+        healthy()
+        def sock_check(name, L3, want):
+            code, _, rpt = run(["--json", "refresh", "--apply"], L3); rec(name, code == 1 and rpt.get("result") == "refused" and want in str(rpt.get("message")), (code, rpt.get("message")))
+        sock_check("socket_refuses_missing_admin_socket", dataclasses.replace(L, server_socket=os.path.join(root, "missing.sock")), "is missing")
+        plain = os.path.join(root, "plain.sock"); put(plain, "x"); sock_check("socket_refuses_a_non_socket_path", dataclasses.replace(L, server_socket=plain), "is not a socket")
+        sock_check("socket_refuses_another_group", dataclasses.replace(L, spire_group="not-the-socket-group"), "expected " + user + ":not-the-socket-group 0600")
+        def make_socket(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True); s = socket.socket(socket.AF_UNIX); s.bind(path); os.chmod(path, 0o600); return s
+        for name, rel in (("socket_refuses_an_admin_socket_outside_the_runtime_root", "other/api.sock"), ("socket_refuses_an_admin_socket_directly_under_the_runtime_root", "run/api.sock")):
+            path = os.path.join(root, rel); s = make_socket(path)
+            try: sock_check(name, dataclasses.replace(L, server_socket=path), "is not below")
+            finally: s.close()
+        for name, setup, want in (("pin_refuses_an_inactive_agent", lambda: unit_props(L.agent_unit, ActiveState="inactive"), "is not active; pin restarts a running agent"), ("pin_refuses_an_invalid_local_state", None, "local state is unattested"), ("pin_refuses_without_an_unbanned_record", lambda: put(os.path.join(root, "agent-list.json"), '{"agents": []}'), "no unbanned record"), ("pin_refuses_a_failing_healthcheck", lambda: put(os.path.join(root, "healthcheck-rc"), "1"), "healthcheck fails before any change")):
+            healthy()
+            if setup is None: os.unlink(os.path.join(L.agent_data_dir, "agent-data.json")); os.rmdir(L.agent_data_dir)
+            else: setup()
+            code, _, rpt = run(["--json", "pin", "--apply"], L); rec(name, code == 1 and rpt.get("result") == "refused" and want in str(rpt.get("message")), (code, rpt.get("result"), rpt.get("message")))
+        healthy(); bad_data = os.path.join(root, "not-a-dir"); put(bad_data, "x"); code, _, rpt = run(["--json", "recover", "--apply"], dataclasses.replace(L, agent_data_dir=bad_data))
+        rec("recover_refuses_unreadable_local_state", code == 1 and rpt.get("result") == "refused" and "cannot be read" in str(rpt.get("message")), (code, rpt.get("message")))
+        for name, stamp, token, want in (("recover_failed_unattested_attestation_moves_new_data_dir_aside", "FAIL", None, "the attesting agent exited"), ("recover_refuses_a_token_that_is_not_a_uuid", "TOKEN", "not-a-uuid", "returned no token")):
+            healthy(); os.unlink(os.path.join(L.agent_data_dir, "agent-data.json")); os.rmdir(L.agent_data_dir); put(os.path.join(root, "entry-show.json"), entries_json())
+            if token is not None: put(os.path.join(root, "token-value"), token)
+            code, _, rpt = with_stamp(stamp, lambda: run(["--json", "recover", "--apply"], L)); failed = L.agent_data_dir + ".failed-" + stamp
+            rec(name, code == 1 and rpt.get("result") == "failed" and want in str(rpt.get("message")) and not os.path.exists(L.agent_data_dir) and os.path.isdir(failed) and stat.S_IMODE(os.stat(failed).st_mode) == 0o750, (code, rpt.get("result"), rpt.get("message")))
+        out = {"ok": True, "results": results}
     elif case == "write-then-unreadable":
         # The bundle is written, then reading it back is refused: the run
         # must say that the file was written, never "nothing was changed".
@@ -199,6 +346,11 @@ if len(args) == 3 and args[1] == "--now" and args[0] in ("enable", "disable"):
     u["UnitFileState"], u["ActiveState"] = ("enabled", "active") if args[0] == "enable" else ("disabled", "inactive")
     json.dump(st, open(STATE, "w"))
     sys.exit(0)
+if len(args) == 2 and args[0] in ("start", "stop", "restart"):
+    u = units.setdefault(args[1], {})
+    u["ActiveState"] = "inactive" if args[0] == "stop" else "active"
+    json.dump(st, open(STATE, "w"))
+    sys.exit(0)
 if args[0] == "show":
     fail_at = os.path.join(os.path.dirname(STATE), "fail-show-at")
     if os.path.exists(fail_at):
@@ -225,8 +377,15 @@ with open(os.path.join(ROOT, "setpriv.log"), "a") as log:
 os.execv(sys.argv[i + 1], sys.argv[i + 1:])
 `
 
-const spireAgentGuardServer = `import os, sys
+const spireAgentGuardServer = `import json, os, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if os.path.exists(os.path.join(ROOT, "server-fail")):
+    sys.stderr.write("injected spire-server failure\\n")
+    sys.exit(1)
+if sys.argv[1:3] == ["token", "generate"]:
+    value = open(os.path.join(ROOT, "token-value")).read() if os.path.exists(os.path.join(ROOT, "token-value")) else "0f0f0f0f-1e1e-4d4d-8c8c-7b7b7b7b7b7b"
+    sys.stdout.write(json.dumps({"value": value}))
+    sys.exit(0)
 if sys.argv[1:3] == ["bundle", "show"]:
     sys.stdout.write(open(os.path.join(ROOT, "server-bundle.pem")).read())
     sys.exit(0)
@@ -241,7 +400,44 @@ const spireAgentGuardAgent = `import os, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if sys.argv[1:2] == ["validate"]:
     sys.exit(int(open(os.path.join(ROOT, "validate-rc")).read()))
+if sys.argv[1:2] == ["healthcheck"]:
+    p = os.path.join(ROOT, "healthcheck-rc")
+    sys.exit(int(open(p).read()) if os.path.exists(p) else 1)
 sys.exit(1)
+`
+
+// Fake systemd-tmpfiles: --cat-config, --create, failure/wrong mode controls.
+const spireAgentGuardTmpfiles = `import grp, json, os, pwd, sys
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+args = sys.argv[1:]
+rootarg = next((a.split("=", 1)[1] for a in args if a.startswith("--root=")), "")
+if "--cat-config" in args:
+    d = os.path.join(rootarg, "etc/tmpfiles.d")
+    if rootarg and rootarg != "/" and os.path.isdir(d) and not os.path.exists(os.path.join(ROOT, "tmpfiles-ignore")):
+        for n in sorted(os.listdir(d)):
+            if n.endswith(".conf"):
+                sys.stdout.write(open(os.path.join(d, n)).read())
+    sys.exit(0)
+if "--create" in args:
+    p = os.path.join(ROOT, "tmpfiles-create-control.json")
+    c = json.load(open(p)) if os.path.exists(p) else {}
+    if c.get("fail"):
+        sys.stderr.write("injected systemd-tmpfiles failure\\n")
+        sys.exit(1)
+    for line in open(args[args.index("--create") + 1]):
+        f = line.split()
+        if len(f) < 5 or f[0] != "d":
+            continue
+        mode, dest = int(c.get("wrong_mode") or f[2], 8), rootarg + f[1]
+        if not os.path.isdir(os.path.dirname(dest)):
+            os.makedirs(os.path.dirname(dest), mode=0o755)
+        os.mkdir(dest, mode)
+        os.chmod(dest, mode)
+        uid, gid = pwd.getpwnam(f[3]).pw_uid, grp.getgrnam(f[4]).gr_gid
+        if (uid, gid) != (os.geteuid(), os.getegid()):
+            os.chown(dest, uid, gid)
+    sys.exit(0)
+sys.exit(0)
 `
 
 type spireAgentGuardRoot struct {
@@ -281,7 +477,7 @@ func newSPIREAgentGuardRoot(t *testing.T, python, openssl string) *spireAgentGua
 	a.chmod(filepath.Join(root, "run/s"), 0o700)
 	a.module = filepath.Join(root, "mod", "remote_alpha_spire_agent.py")
 	a.write(a.module, string(spireAgentHelperRead(t, spireAgentHelperModule)), 0o644)
-	for name, body := range map[string]string{"systemctl": spireAgentGuardSystemctl, "setpriv": spireAgentGuardSetpriv, "spire-server": spireAgentGuardServer, "spire-agent": spireAgentGuardAgent, "tmpfiles": "import sys\nsys.exit(0)\n"} {
+	for name, body := range map[string]string{"systemctl": spireAgentGuardSystemctl, "setpriv": spireAgentGuardSetpriv, "spire-server": spireAgentGuardServer, "spire-agent": spireAgentGuardAgent, "tmpfiles": spireAgentGuardTmpfiles} {
 		a.write(filepath.Join(root, "bin", name), "#!"+python+" -I\n"+body, 0o755)
 	}
 	sock := filepath.Join(root, "run/s/api.sock")
@@ -1150,5 +1346,61 @@ func TestRemoteAlphaSPIREAgentStatusFlagsAUnitSystemdDoesNotLoad(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Rules that no existing test held, one fake-command world per case.
+func TestRemoteAlphaSPIREAgentGuardRules(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skipf("needs python3: %v", err)
+	}
+	openssl, err := exec.LookPath("openssl")
+	if err != nil {
+		t.Skipf("needs openssl: %v", err)
+	}
+	a := newSPIREAgentGuardRoot(t, python, openssl)
+	if err := os.MkdirAll(filepath.Join(a.root, "fixtures"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agentID := "spiffe://" + spireAgentHelperTrustDomain + "/spire/agent/join_token/0123"
+	leaf := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: spireAgentHelperTestCert(t, false, agentID, time.Now().Add(48*time.Hour))})
+	data, err := json.Marshal(map[string]any{"svid": []string{base64.StdEncoding.EncodeToString(leaf)}, "reattestable": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.write(filepath.Join(a.root, "fixtures", "valid.json"), string(data), 0o644)
+	code, doc := a.run("rules")
+	if code != 0 || doc["ok"] != true {
+		t.Fatalf("rules driver: %d %v", code, doc)
+	}
+	got, _ := doc["results"].(map[string]any)
+	want := []string{
+		"wait_for_timeout_returns_falsy", "tmpfiles_rules_cover_only_directory_rules_with_specifiers", "tmpfiles_lines_copies_owner_and_mode",
+		"tmpfiles_lines_refuses_missing_runtime_directory", "tmpfiles_lines_refuses_a_path_with_whitespace",
+		"pinning_refuses_unrecognized_config", "pinning_refuses_a_config_changed_during_the_run",
+		"pinning_keeps_config_and_backup_mode_and_contents", "pinning_refuses_a_rule_systemd_tmpfiles_refuses",
+		"pinning_refuses_a_sandbox_directory_of_the_wrong_mode", "pinning_removes_a_boot_rule_systemd_tmpfiles_does_not_read",
+		"view_bundle_keeps_a_server_command_failure_as_command", "view_bundle_keeps_a_refused_server_bundle_as_refusal",
+		"status_healthy_reports_ok_and_schema", "status_refusal_prints_the_text_report", "status_one_fail_makes_attention", "status_inactive_unit_is_attention",
+		"status_svid_under_attention_seconds_is_attention", "status_banned_record_is_fail",
+		"status_missing_bundle_for_pinned_config_is_attention", "status_failing_healthcheck_is_fail_and_attention",
+		"refresh_refuses_an_inactive_server", "refresh_refuses_a_non_utf8_config",
+		"socket_refuses_missing_admin_socket", "socket_refuses_a_non_socket_path", "socket_refuses_another_group",
+		"socket_refuses_an_admin_socket_outside_the_runtime_root", "socket_refuses_an_admin_socket_directly_under_the_runtime_root",
+		"pin_refuses_an_inactive_agent", "pin_refuses_an_invalid_local_state", "pin_refuses_without_an_unbanned_record",
+		"pin_refuses_a_failing_healthcheck", "recover_refuses_unreadable_local_state",
+		"recover_failed_unattested_attestation_moves_new_data_dir_aside", "recover_refuses_a_token_that_is_not_a_uuid",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("rules driver ran %d results, want %d", len(got), len(want))
+	}
+	for _, name := range want {
+		t.Run(name, func(t *testing.T) {
+			res, ok := got[name].(map[string]any)
+			if !ok || res["ok"] != true {
+				t.Fatalf("%s: %v", name, res)
+			}
+		})
 	}
 }
