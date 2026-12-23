@@ -9313,26 +9313,40 @@ Operator interface, each `sudo scripts/remote_alpha_host_updates.sh <command>`
 from a clone that root owns:
 
 - `check` changes nothing. It prints one line for each part, starting `ok` or
-  `attention`, and exits 1 if any needs attention: Nomad against the pinned
-  release, an upgrade that was cut off, the window's files and timer against
-  this version, when the daily updates and the window last succeeded (3 and 8
-  days are too long ago), whether apt's daily updates are on, services that
-  still run files an update replaced, packages that no automatic update
-  covers, and a pending reboot
+  `attention`, and exits 1 if any needs attention: Nomad's version, program and
+  unit against the pinned release, whether only root can change Nomad's
+  configuration, data folder and the window's root-run files, an upgrade or a
+  window that did not end, the window's files and timer against this version,
+  when the daily updates and the window last succeeded (3 and 8 days are too
+  long ago), whether apt's daily updates are on, services that still run files
+  an update replaced, packages that no automatic update covers, and a pending
+  reboot
 - `upgrade-nomad` moves Nomad to the pinned release
 - `rollback-nomad --backup-dir <dir>` puts the Nomad of one backup back
 - `install-window` installs or refreshes the update window, and
   `remove-window` removes it
 - `run-window` is what the window runs; an operator may run it at any time
 
-`upgrade-nomad`, `rollback-nomad` and `run-window` hold the user identity
-helper's lock (`/run/execution-substrate-remote-alpha-user-identity.lock`,
-section "Remote Alpha User Caller Identities") for their whole run. They stop
-ES first, so that no new run starts, and refuse to go on while a container
-runs or Nomad has an allocation of ES's that has not ended; they look before
-and after they stop ES. Once ES is stopped, `SIGTERM`, `SIGHUP` and `SIGINT`
-do not end them, and every step has a time limit. None of them restarts
-Vault, which seals when it stops, or SPIRE, and none reboots the host.
+Every command but `check` holds the user identity helper's lock
+(`/run/execution-substrate-remote-alpha-user-identity.lock`, section "Remote
+Alpha User Caller Identities") for its whole run. `upgrade-nomad`,
+`rollback-nomad` and `run-window` stop ES first, so that no new run starts, and
+refuse to go on while a container runs or Nomad has an allocation of ES's that
+has not ended; they look before and after they stop ES. Once ES is stopped,
+`SIGTERM`, `SIGHUP` and `SIGINT` do not end them, and every step has a time
+limit. None of them restarts Vault, which seals when it stops, or SPIRE, and
+none reboots the host.
+
+Before one of these three stops ES, it notes on disk what ran
+(`/var/lib/execution-substrate-update-window/unfinished`), and it takes the
+note back only once ES and the rest are as they were. So a run that was killed,
+or that failed after it stopped ES, is known: `check` reports it, and the next
+`run-window`, by its timer or by hand, starts what the note names and repeats
+the proof that ES's jobs can be placed. ES is started again after a step
+fails, and if it was ready before, the tool waits until it is ready again. A
+run that fails after it stopped a service ends with one line for each: whether
+it runs again, whether ES is ready, or how to start it. "Refused, nothing was
+changed" means that no service was stopped either.
 
 ### Nomad's release
 
@@ -9348,18 +9362,28 @@ gives `/etc/nomad.d` to another account each time
 
 `upgrade-nomad` refuses, before it changes anything, when Nomad or Docker is
 stopped, ES runs but is not ready, a run is in progress, Nomad is newer than
-the pinned release, an earlier upgrade was cut off, or, on a host whose Nomad
-is HashiCorp's package, apt or dpkg is at work; it keeps those two out until it
-ends. It then
+the pinned release, an earlier upgrade was cut off, `/etc/nomad.d` holds
+something other than files and folders, or, on a host whose Nomad is
+HashiCorp's package, apt or dpkg is at work; it keeps those two out until it
+ends. It also refuses when the Nomad that is there does not pass the proof of
+step 4, since a failure after the upgrade would then say nothing about the
+upgrade. The observer token may belong to any account that
+`nomad_acl_setup.sh` gave it to. It then
 
 1. downloads the archive, checks it, and lets the new Nomad validate
    `/etc/nomad.d`;
 2. stops ES and Nomad and copies the program, the unit, `/etc/nomad.d` and
    Nomad's `server` and `client` state to
    `/var/backups/execution-substrate-nomad-upgrade/<time>-<from>-to-<to>`,
-   which only root can open, because it holds Nomad's keys and tokens;
+   which only root can open, because it holds Nomad's keys and tokens; once the
+   whole copy is on the disk, it writes the manifest, which has the SHA-256 of
+   each file and makes the backup complete;
 3. installs the new program and unit, purges HashiCorp's package if Nomad came
-   from it, and puts back the configuration files the purge takes;
+   from it, puts back the configuration files the purge takes, and makes
+   `/etc/nomad.d`, everything in it, and Nomad's data folder root's, as the
+   setup does ([configuration.md](configuration.md#nomad-requirements)); the
+   output names each path that someone other than root could change, so that
+   the operator can check what it holds;
 4. starts Nomad, and requires that ES's job shapes can be placed
    (`nomad_acl.py placement`), that access control is as designed
    (`nomad_acl.py check`), and, if ES ran before, that ES reports itself
@@ -9367,12 +9391,24 @@ ends. It then
 
 If anything fails after step 2, it puts the old Nomad back from the backup and
 says so. If that fails too, the output names the `rollback-nomad` command that
-repeats it, and no later upgrade starts before it has succeeded. A rollback
-restores Nomad's state as it was, since an older Nomad cannot read the state of
-a newer one, so it forgets every job since the upgrade. A Nomad that came from
-HashiCorp's package runs after a rollback as it did before, but dpkg no longer
-lists it, and the package's account `nomad`, which this setup does not use, is
-gone. Backups are kept until the operator removes them.
+repeats it, and no later upgrade starts before it has succeeded. Once the old
+Nomad runs again, it is back: if ES's jobs still cannot be placed on it, or ES
+is not ready, ES is started all the same, the command fails and says what is
+wrong, and repeating the rollback would not help.
+
+A rollback first compares the backup with its manifest, and refuses a damaged
+one before it stops anything. It restores Nomad's state as it was, since an
+older Nomad cannot read the state of a newer one. So it forgets every job since
+the upgrade, and every token: after a rotation (`nomad_acl_setup.sh rotate`)
+since then, the rollback fails its proof, and the output names the command that
+makes new tokens. Nomad's TLS files stay as they are on the host, because ES is
+pinned to them; a rollback brings back only one that is missing. A rollback
+cannot ask a Nomad that hangs whether a run is in progress, so it refuses; stop
+Nomad first (`sudo systemctl stop nomad`), and only Docker's containers count.
+A Nomad that came from HashiCorp's package runs after a rollback as it did
+before, but dpkg no longer lists it, the package's account `nomad`, which this
+setup does not use, is gone, and its configuration and data folder stay root's.
+Backups are kept until the operator removes them.
 
 ### The update window
 
@@ -9391,13 +9427,22 @@ files change three things:
 
 `execution-substrate-update-window.timer` runs `run-window` on Sundays at
 04:00 and, as a retry, at 05:00, local time, from root-owned copies in
-`/usr/local/libexec/execution-substrate`. If a held package has an update, it
-runs `unattended-upgrade` without the hold. It then restarts containerd, Docker
-and Nomad, each only if it still runs files that an update replaced, checks
-that ES's jobs can be placed, and starts ES. A window that finds nothing to do
-stops nothing, and one that has work refuses while a run is in progress. ES is
-started again also when a step fails. `check` says so once no window has
-succeeded for 8 days.
+`/usr/local/libexec/execution-substrate`. `install-window` refuses when someone
+other than root can change that folder or one above it. If a held package has an
+update that `unattended-upgrade --dry-run` would install, the window runs
+`unattended-upgrade` without the hold. It then restarts containerd, Docker and
+Nomad, each only if it still runs files that an update replaced, checks that
+ES's jobs can be placed, and starts ES. A window that finds nothing to do stops
+nothing, one that has work refuses while a run is in progress, and one that
+finds an upgrade cut off refuses and names the rollback. A window that finds
+the note of a run that did not end is not one with nothing to do: it succeeds
+only once the services run and the proof passes. `check` says so once no window
+has succeeded for 8 days.
+
+A host that is off on Sunday runs the window at its next start
+(`Persistent=true`). Installing the window never starts it: `remove-window`
+removes the time systemd remembers for the timer, and `install-window` does too
+when the timer is not active.
 
 The trade-off: a service named above can run up to a week with the old copy of
 a library whose fix is already on disk, and a security update of Ubuntu's

@@ -20,7 +20,8 @@ type fakeNomadForPlacement struct {
 	nodes       []map[string]any
 	detail      func(call int) map[string]any
 	plan        func(mode string) map[string]any
-	notLoaded   int // requests answered as before Nomad has loaded its tokens
+	noPlans     bool // the ES token is not one that Nomad knows
+	notLoaded   int  // requests answered as before Nomad has loaded its tokens
 	detailCalls int
 	requests    int
 	plans       []map[string]any
@@ -45,7 +46,7 @@ func (f *fakeNomadForPlacement) ServeHTTP(w http.ResponseWriter, r *http.Request
 		f.detailCalls++
 		_ = json.NewEncoder(w).Encode(f.detail(f.detailCalls))
 	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/job/") && strings.HasSuffix(r.URL.Path, "/plan") &&
-		token == testESNomadToken && r.URL.Query().Get("namespace") == nomadACLNamespace:
+		token == testESNomadToken && r.URL.Query().Get("namespace") == nomadACLNamespace && !f.noPlans:
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
@@ -245,6 +246,10 @@ func TestNomadACLToolPlacementChecksHostNetworkAndPlans(t *testing.T) {
 				return placementPlanPlaced(mode)
 			}}, nil,
 			[]string{`a plan of ES's jobs in es-submit-v1, datacenter dc-test, places nothing: network_mode bridge: its allocation would fail (ConstraintFiltered {"missing network": 1})`}, false},
+		// The node counts, so only this answer says that no job can be placed.
+		{"Nomad does not take the ES token", &fakeNomadForPlacement{nodes: []map[string]any{placementNodeStub("eligible")},
+			detail: healthy, plan: placementPlanPlaced, noPlans: true}, nil,
+			[]string{"after 0 s: nomad POST /v1/job/", "/plan?namespace=es-submit-v1 returned HTTP 403"}, true},
 		{"a plan places nothing", &fakeNomadForPlacement{nodes: []map[string]any{placementNodeStub("eligible")},
 			detail: healthy, plan: func(string) map[string]any { return map[string]any{} }}, nil,
 			[]string{"network_mode none: would place 0 of 1 | network_mode bridge: would place 0 of 1"}, false},

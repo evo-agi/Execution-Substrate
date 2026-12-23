@@ -199,7 +199,7 @@ skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerI
 # file they move gives files to another account, which needs root. The macOS
 # runner runs the tests without root, so it skips itself. go.yml runs it as
 # root.
-skips-itself execution-substrate/scripts TestHostUpdatesKeepsOwnersAsRoot
+skips-itself execution-substrate/scripts TestHostUpdatesTakesNomadsFilesBackAsRoot
 
 # The test that the AGS upgrade runs the payload's agsconfigcheck as AGS's
 # account with no other groups starts a program as another account, which

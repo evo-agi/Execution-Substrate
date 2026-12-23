@@ -21,8 +21,9 @@ and it gives the restarts that updates need a planned time, the update window.
                    an update replaced
 
 upgrade-nomad, rollback-nomad and run-window stop ES first, so that no new
-run starts, and refuse to go on while a run is unfinished. They never restart
-Vault, which seals when it stops, nor SPIRE.
+run starts, and refuse to go on while a run is unfinished. They note on disk
+what they stop, so that the next window can finish what one of them could not.
+They never restart Vault, which seals when it stops, nor SPIRE.
 
 Contract: .docs/system_overview/remote_supported_host_alpha.md, section
 "Host Updates".
@@ -31,6 +32,7 @@ Contract: .docs/system_overview/remote_supported_host_alpha.md, section
 import argparse
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 import pwd
@@ -52,6 +54,9 @@ NOMAD_ADDR = "https://127.0.0.1:4646"
 NOMAD_CONFIG_DIR = "/etc/nomad.d"
 NOMAD_CACERT = NOMAD_CONFIG_DIR + "/tls/ca.pem"
 NOMAD_DATA_DIR = "/opt/nomad/data"
+# Nomad runs as root, so only root may change these. Their modes are the ones
+# scripts/70_linux_setup.sh gives them.
+NOMAD_DATA_FOLDERS = ((os.path.dirname(NOMAD_DATA_DIR), 0o755), (NOMAD_DATA_DIR, 0o700))
 # What Nomad keeps about its jobs, tokens and node. The rest of the data
 # folder is the allocations' own folders, which an upgrade does not change.
 NOMAD_STATE = ("server", "client")
@@ -81,6 +86,10 @@ UNCOVERED_PACKAGES = ("containerd.io", "docker-ce", "vault")
 LIBEXEC = "/usr/local/libexec/execution-substrate"
 WINDOW = "execution-substrate-update-window"
 WINDOW_RECORD = "/var/lib/" + WINDOW + "/last-success"
+# What a run of this tool stopped and has not brought back yet.
+UNFINISHED = "/var/lib/" + WINDOW + "/unfinished"
+# When the window's timer last ran, which systemd keeps after its removal.
+WINDOW_TIMER_STAMP = "/var/lib/systemd/timers/stamp-" + WINDOW + ".timer"
 WINDOW_OVERDUE_DAYS = 8
 # apt touches it after each daily run that succeeded.
 DAILY_STAMP = "/var/lib/apt/periodic/upgrade-stamp"
@@ -121,7 +130,8 @@ After=network-online.target containerd.service docker.service nomad.service es.s
 Type=oneshot
 ExecStart=/usr/bin/python3 -I -B {LIBEXEC}/remote_alpha_host_updates.py run-window
 StateDirectory={WINDOW}
-TimeoutStartSec=45min
+# Longer than the time limits of all its steps together.
+TimeoutStartSec=2h
 TimeoutStopSec=5min
 """
 # The second time is a retry: a window that finds nothing to do changes nothing.
@@ -139,7 +149,11 @@ WantedBy=timers.target
 
 
 class Refusal(Exception):
-    """Nothing was changed."""
+    """Nothing was changed, apart from the services in STOPPED."""
+
+
+class Unknown(Refusal):
+    """Docker or Nomad did not say whether a run is in progress."""
 
 
 class Failed(Exception):
@@ -147,6 +161,9 @@ class Failed(Exception):
 
 
 HOST_ROOT = "/"
+# The services this run has stopped or restarted. A run that fails says of each
+# how it is now.
+STOPPED = []
 
 
 def host(path):
@@ -196,29 +213,48 @@ def active(name):
     return unit(name, "ActiveState") == "active"
 
 
+def stopped(name):
+    """Whether a service is down and stays down. One that systemd is about to
+    start again is neither this nor active."""
+    return unit(name, "ActiveState") in ("inactive", "failed", "")
+
+
 def read(path):
     with open(host(path), encoding="utf-8") as handle:
         return handle.read()
 
 
+def sync_folder(folder):
+    """Put a folder's names on the disk."""
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def put(path, data, mode):
-    """Write a file under a temporary name, then rename it into place."""
+    """Write a file under a temporary name, then rename it into place. It is on
+    the disk when this returns."""
     target = host(path)
     os.makedirs(os.path.dirname(target), mode=0o755, exist_ok=True)
     temporary = target + ".execution-substrate-new"
     if os.path.lexists(temporary):
         os.unlink(temporary)
-    with open(temporary, "xb") as handle:
+    # Only root can read it until it has its mode: it can be a key.
+    with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600), "wb") as handle:
         handle.write(data)
         os.fchmod(handle.fileno(), mode)
         handle.flush()
         os.fsync(handle.fileno())
     os.rename(temporary, target)
+    sync_folder(os.path.dirname(target))
 
 
 def remove(path):
     if os.path.lexists(host(path)):
         os.unlink(host(path))
+        sync_folder(os.path.dirname(host(path)))
 
 
 def copy(source, target):
@@ -235,6 +271,84 @@ def copy(source, target):
         shutil.copy2(source, target, follow_symlinks=False)
     st = os.lstat(source)
     os.chown(target, st.st_uid, st.st_gid, follow_symlinks=False)
+
+
+def acls(path):
+    """The names of the ACLs on a file or folder. macOS, where the tests also
+    run, keeps none there."""
+    if not hasattr(os, "listxattr"):
+        return []
+    return [name for name in os.listxattr(path, follow_symlinks=False) if name.startswith("system.posix_acl_")]
+
+
+def take_folder(path, mode):
+    """Make a folder root's, with a mode and no ACL. The owner comes first,
+    because an owner can set an ACL again."""
+    os.chown(host(path), os.geteuid(), os.getegid())
+    for name in acls(host(path)):
+        os.removexattr(host(path), name)
+    os.chmod(host(path), mode)
+
+
+def shown(path):
+    """A path for the output. Whoever could write in a folder chose the names
+    there, and one with a newline, say, could forge a line."""
+    return path if path.isascii() and path.isprintable() else ascii(path)
+
+
+def take_back(path):
+    """Make a folder and everything in it root's, with no write for anyone
+    else and no ACL. A file is written new, so that a handle someone opened
+    before does not reach it."""
+    st = os.lstat(host(path))
+    mode = stat.S_IMODE(st.st_mode) & 0o755
+    if stat.S_ISDIR(st.st_mode):
+        take_folder(path, mode)
+        for name in sorted(os.listdir(host(path))):
+            take_back(f"{path}/{name}")
+    elif stat.S_ISREG(st.st_mode):
+        with open(host(path), "rb") as handle:
+            put(path, handle.read(), mode)
+
+
+def roots_alone(path):
+    """Whether only root can change what is at a path."""
+    st = os.lstat(host(path))
+    return st.st_uid in (0, os.geteuid()) and (stat.S_ISLNK(st.st_mode) or not st.st_mode & 0o022 and not acls(host(path)))
+
+
+def below(path):
+    """A path and everything below it."""
+    yield path
+    if os.path.isdir(host(path)) and not os.path.islink(host(path)):
+        for name in sorted(os.listdir(host(path))):
+            yield from below(f"{path}/{name}")
+
+
+def not_roots_alone(top, use, everything=False):
+    """What is wrong when someone other than root can change a folder, or
+    everything in it, with the command that ends it; None if only root can."""
+    if not os.path.lexists(host(top)):
+        return None
+    found = [path for path in (below(top) if everything else (top,)) if not roots_alone(path)]
+    if not found:
+        return None
+    deep = " -R" if everything else ""
+    acl = f" && sudo setfacl{deep} -b {top}" if any(acls(host(path)) for path in found) else ""
+    more = f" and {len(found) - 5} more" if len(found) > 5 else ""
+    return f"someone other than root can change {', '.join(shown(path) for path in found[:5])}{more}, {use}: " \
+           f"sudo chown{deep} root:root {top} && sudo chmod{deep} go-w {top}{acl}"
+
+
+def window_folder_problem():
+    """What is wrong with a folder on the way to the window's root-run files,
+    or None. Whoever can write in one can replace what is below it."""
+    for path in (os.path.dirname(os.path.dirname(LIBEXEC)), os.path.dirname(LIBEXEC), LIBEXEC):
+        if os.path.lexists(host(path)) and not stat.S_ISDIR(os.lstat(host(path)).st_mode):
+            return f"{path} is not a folder, and the window runs a program from below it as root; put a folder there"
+        if problem := not_roots_alone(path, "and the window runs a program from below it as root"):
+            return problem
+    return None
 
 
 def take_lock():
@@ -327,7 +441,7 @@ def running_containers():
     try:
         return [container["Names"][0].lstrip("/") for container in json.loads(output)]
     except (ValueError, KeyError, TypeError, IndexError):
-        raise Refusal(f"Docker did not list its containers: {output.strip()[:200]}") from None
+        raise Unknown(f"Docker did not list its containers: {output.strip()[:200]}") from None
 
 
 def unfinished_runs():
@@ -344,7 +458,7 @@ def unfinished_runs():
             found += [f"allocation {allocation['ID'][:8]} ({allocation['ClientStatus']})" for allocation in allocations
                       if allocation["ClientStatus"] not in ("complete", "failed", "lost")]
         except (ValueError, KeyError, TypeError):
-            raise Refusal(f"Nomad did not list ES's allocations: {output.strip()[:200]}") from None
+            raise Unknown(f"Nomad did not list ES's allocations: {output.strip()[:200]}") from None
     return found
 
 
@@ -352,45 +466,78 @@ def refuse_unfinished_runs():
     try:
         found = unfinished_runs()
     except Failed as exc:
-        raise Refusal(f"it is unknown whether a run is finished: {exc}") from None
+        raise Unknown(f"it is unknown whether a run is finished: {exc}") from None
     if found:
         raise Refusal("a run is not finished: " + ", ".join(found))
 
 
-def stop_es():
-    """Stop ES, so that no new run starts, and return whether it ran. Refuse
-    while a run is unfinished. From here on signals do not end this program:
-    what it started it finishes or puts back, and every step has a time
-    limit."""
+def unfinished_work():
+    """The note of an earlier run that did not bring back what it stopped, or
+    None."""
+    return json.loads(read(UNFINISHED)) if os.path.exists(host(UNFINISHED)) else None
+
+
+def stop_es(command):
+    """Stop ES, so that no new run starts, and return how it ran: "ready",
+    "running" or, if it did not, "". Refuse while a run is unfinished. What ran
+    is noted on disk first, for a run that is killed. From here on signals do
+    not end this program: what it started it finishes or puts back, and every
+    step has a time limit."""
     refuse_unfinished_runs()
-    ran = active("es")
+    was = "" if stopped("es") else "running" if es_problem() else "ready"
     for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(signum, signal.SIG_IGN)
-    if ran:
+    earlier = unfinished_work() or {"es": "", "running": []}
+    was = "ready" if "ready" in (was, earlier["es"]) else was or earlier["es"]
+    running = [name for name in RESTARTED if active(name) or name in earlier["running"]]
+    now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    put(UNFINISHED, json.dumps({"command": command, "since": now, "es": was, "running": running}).encode(), 0o600)
+    try:
+        stop("es")
+        refuse_unfinished_runs()
+    except Exception as exc:
+        bring_back(exc, was)
+        raise
+    return was
+
+
+def bring_back(reason, es, *names):
+    """Start again what this run stopped before it changed anything, for the
+    reason that ends it."""
+    problems = []
+    for name in names:
         try:
-            stop("es")
-            refuse_unfinished_runs()
-        except Exception:
-            systemctl("start", "es")
-            raise
-    return ran
+            systemctl("start", name)
+        except Failed as exc:
+            problems.append(str(exc))
+    try:
+        start_es(es)
+    except Failed as exc:
+        problems.append(str(exc))
+    if problems:
+        raise Refusal("; then ".join([str(reason) or type(reason).__name__, *problems]))
+    remove(UNFINISHED)
 
 
 def stop(*names):
     for name in names:
-        if unit(name, "LoadState") == "not-found":
-            continue  # a host that has no ES yet
+        if stopped(name):
+            continue
+        STOPPED.append(name)
         systemctl("stop", name)
-        if unit(name, "ActiveState") not in ("inactive", "failed"):
+        if not stopped(name):
             raise Failed(f"{name} did not stop")
 
 
 def es_problem():
     """Why ES does not answer /health as ready, or None. ES answers 200 also
     while it is not ready."""
-    http = json.loads(read(ES_CONFIG))["http"]
-    settings = dict(line.split("=", 1) for line in read(HEALTHCHECK_ENV).splitlines() if "=" in line)
-    ca, cert, key = (settings[name].strip("\"'") for name in ("CA_CERT", "OPERATOR_CERT", "OPERATOR_KEY"))
+    try:
+        http = json.loads(read(ES_CONFIG))["http"]
+        settings = dict(line.split("=", 1) for line in read(HEALTHCHECK_ENV).splitlines() if "=" in line)
+        ca, cert, key = (settings[name].strip("\"'") for name in ("CA_CERT", "OPERATOR_CERT", "OPERATOR_KEY"))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return f"it is unknown whether ES is ready: {ES_CONFIG} and {HEALTHCHECK_ENV} do not say how to ask it ({exc!r})"
     result = run("/usr/bin/curl", "-q", "--noproxy", "*", "--proto", "=https", "-sS", "-m", "10", "-w", "\\n%{http_code}\\n",
                  "--cacert", ca, "--cert", cert, "--key", key, f"https://{http['bind_address']}:{http['port']}/health", check=False)
     body, _, code = result.stdout.rstrip("\n").rpartition("\n")
@@ -403,8 +550,12 @@ def es_problem():
     return f"ES is not ready: {' '.join(result.stdout.split())[:300]}"
 
 
-def start_es():
-    systemctl("start", "es")
+def start_es(was="ready"):
+    """Start ES if it ran, and wait until it is ready if it was."""
+    if was:
+        systemctl("start", "es")
+    if was != "ready":
+        return
     deadline = time.monotonic() + WAIT_SECONDS
     while (problem := es_problem()) is not None:
         if time.monotonic() >= deadline:
@@ -415,21 +566,34 @@ def start_es():
 
 def nomad_acl(command, *args):
     """Run a check of scripts/internal/nomad_acl.py with ES's token files."""
-    account = pwd.getpwnam(unit("es", "User") or "root")
+    name = unit("es", "User") or "root"
+    try:
+        account = pwd.getpwnam(name)
+    except KeyError:
+        raise Refusal(f"es.service runs as the account {name}, which does not exist") from None
+    # The setup gives the observer token to the operator who ran it, or to
+    # OBSERVER_USER, so any owner is right here.
+    observer = os.lstat(host(TOKENS + "/observer-token"))
     output = run("/usr/bin/python3", "-I", "-B", NOMAD_ACL_TOOL, command, "--addr", NOMAD_ADDR, "--ca-file", NOMAD_CACERT,
                  "--es-token-file", TOKENS + "/es-token", "--es-token-owner", f"{account.pw_uid}:{account.pw_gid}",
-                 "--observer-token-file", TOKENS + "/observer-token", "--observer-token-owner", "0:0", *args,
+                 "--observer-token-file", TOKENS + "/observer-token", "--observer-token-owner", f"{observer.st_uid}:{observer.st_gid}", *args,
                  timeout=WAIT_SECONDS + 60).stdout
     say(output.strip())
 
 
-def prove_placement(since):
-    """After a start of Nomad or Docker at the Unix time since: Nomad's node
-    is back and ES's job shapes can be placed on it."""
+def prove_placement(since, seconds=WAIT_SECONDS):
+    """ES's job shapes can be placed on Nomad's node, which has registered
+    again since the Unix time since, its last start; 0 is any time."""
     if has_tokens():
-        nomad_acl("placement", "--es-config", ES_CONFIG, "--fresh-after", str(since), "--wait-seconds", str(WAIT_SECONDS))
+        nomad_acl("placement", "--es-config", ES_CONFIG, "--fresh-after", str(since), "--wait-seconds", str(seconds))
     else:
         say("no ES token on this host, so no plan of ES's jobs was made")
+
+
+def prove_access_control():
+    """Access control in Nomad is as nomad_acl_setup.sh made it."""
+    if has_tokens():
+        nomad_acl("check", "--management-token-file", TOKENS + "/management-token")
 
 
 # Nomad's release.
@@ -472,44 +636,136 @@ def nomad_moves(pin):
 
 
 def start_nomad():
-    since = int(time.time())
+    """Start Nomad with the unit that is on the disk now, and return the Unix
+    time just before."""
     systemctl("daemon-reload")
     systemctl("reenable", "nomad")
+    since = int(time.time())
     systemctl("start", "nomad")
-    prove_placement(since)
+    return since
 
 
-def restore_nomad(backup, es=False):
+def contents(backup):
+    """What each entry of a backup is: a file by its SHA-256, a link by its
+    target. The manifest and the result are not part of it, nor is the folder
+    new, which the upgrade empties."""
+    found = {}
+    for part in ("nomad", "nomad.service", "nomad.d", "state"):
+        if not os.path.lexists(host(f"{backup}/{part}")):
+            continue
+        for path in below(f"{backup}/{part}"):
+            name = path.removeprefix(backup + "/")
+            if os.path.islink(host(path)):
+                found[name] = "link to " + os.readlink(host(path))
+            elif os.path.isdir(host(path)):
+                found[name] = "folder"
+            else:
+                with open(host(path), "rb") as handle:
+                    found[name] = hashlib.sha256(handle.read()).hexdigest()
+    return found
+
+
+def finish_backup(backup, manifest):
+    """Write the manifest, which makes the backup complete, once everything
+    else in it is on the disk."""
+    manifest = {**manifest, "contents": contents(backup)}
+    os.sync()
+    put(f"{backup}/manifest.json", json.dumps(manifest, indent=2).encode(), 0o600)
+
+
+def read_backup(backup):
+    """The manifest of a complete backup that is still as it was written."""
+    if os.path.dirname(backup) != BACKUPS or not os.path.exists(host(f"{backup}/manifest.json")):
+        raise Refusal(f"{backup} is not a complete backup in {BACKUPS}")
+    manifest = json.loads(read(f"{backup}/manifest.json"))
+    want, found = manifest.get("contents", {}), contents(backup)
+    different = sorted(name for name in {**want, **found} if want.get(name) != found.get(name))
+    if different or not want:
+        raise Refusal(f"{backup} is damaged, so it cannot be put back: its manifest does not match {', '.join(shown(name) for name in different[:5])}")
+    return manifest
+
+
+def restore_nomad(backup, manifest, es):
     """Put the backup's Nomad back: its program, unit, configuration and
     state, and start ES if it ran at the backup or, as es says, just now.
     Nothing this needs comes from the network. A Nomad that came from
-    HashiCorp's package runs as before, but dpkg no longer lists it."""
-    manifest = json.loads(read(f"{backup}/manifest.json"))
+    HashiCorp's package runs as before, but dpkg no longer lists it.
+
+    Return what is wrong with the host once that Nomad runs again. Another
+    rollback would not mend it, so the backup then counts as put back."""
     was, new = manifest["from"], manifest["to"]
     say(f"putting Nomad {dotted(was['version'])} back from {backup}")
+    # From here until the end the backup counts as one that must be put back.
+    remove(f"{backup}/result")
     stop("es", "nomad")
+    for path, mode in NOMAD_DATA_FOLDERS:
+        take_folder(path, mode)
     for name in NOMAD_STATE:
         folder = host(f"{NOMAD_DATA_DIR}/{name}")
         if os.path.lexists(folder):
             shutil.rmtree(folder)
         copy(host(f"{backup}/state/{name}"), folder)
-    copy(host(f"{backup}/nomad.d"), host(NOMAD_CONFIG_DIR))
+    put_configuration(backup)
     for key, name in (("program", "nomad"), ("unit", "nomad.service")):
         if new[key] != was[key]:
             remove(new[key])
         copy(host(f"{backup}/{name}"), host(was[key]))
-    start_nomad()
+    since = start_nomad()
+    problems = []
+    try:
+        prove_placement(since)
+    except (Refusal, Failed) as exc:
+        problems.append(f"ES's jobs cannot be placed on it: {exc}")
+        made = os.stat(host(f"{backup}/manifest.json")).st_mtime
+        if any(os.path.exists(host(f"{TOKENS}/{name}")) and os.stat(host(f"{TOKENS}/{name}")).st_mtime > made for name in ("es-token", "observer-token")):
+            problems.append("Nomad's tokens were made after this backup, so it does not know them: make new ones with "
+                            "scripts/nomad_acl_setup.sh rotate, with the ES_USER and OBSERVER_USER of this host, and restart ES")
+    if not active("nomad"):
+        raise Failed("; ".join(["Nomad did not keep running", *problems]))
     if es or manifest["es"]:
-        start_es()
+        try:
+            start_es()
+        except Failed as exc:
+            problems.append(str(exc))
+    return problems
 
 
-def finish(backup, result):
+def finish(backup, result, problems=()):
+    """Write how an upgrade ended, once what it changed is on the disk."""
+    os.sync()
     put(f"{backup}/result", (result + "\n").encode(), 0o600)
+    if not problems:
+        remove(UNFINISHED)
+
+
+def name_what_others_could_change():
+    """Name each path of Nomad's that is not root's alone, before it is taken
+    back, so that the operator can check what it holds."""
+    for path in (*below(NOMAD_CONFIG_DIR), *(path for path, _ in NOMAD_DATA_FOLDERS)):
+        if os.path.lexists(host(path)) and not roots_alone(path):
+            st = os.lstat(host(path))
+            say(f"someone other than root could change {shown(path)} (uid {st.st_uid}, gid {st.st_gid}, mode {stat.S_IMODE(st.st_mode):04o}), "
+                f"which Nomad uses as root; it is root's now, so check what it holds")
+
+
+def put_configuration(backup):
+    """Make Nomad's configuration root's, and write each of its files as the
+    backup holds it. Nomad's TLS files stay as they are, because ES is pinned
+    to them; one that is missing comes from the backup."""
+    os.makedirs(host(NOMAD_CONFIG_DIR), mode=0o755, exist_ok=True)
+    take_back(NOMAD_CONFIG_DIR)
+    for source in below(f"{backup}/nomad.d"):
+        path = NOMAD_CONFIG_DIR + source.removeprefix(f"{backup}/nomad.d")
+        if os.path.isdir(host(source)) or path.startswith(os.path.dirname(NOMAD_CACERT) + "/") and os.path.exists(host(path)):
+            continue
+        with open(host(source), "rb") as handle:
+            put(path, handle.read(), stat.S_IMODE(os.stat(host(source)).st_mode) & 0o755)
 
 
 def install_nomad(backup, pin, now):
     """Replace Nomad, which is stopped, with the release in the backup's
     folder new."""
+    name_what_others_could_change()
     with open(host(f"{backup}/new/nomad"), "rb") as handle:
         put(pin["program"], handle.read(), 0o755)
     put(pin["unit"], pin["unit_text"].encode(), 0o644)
@@ -518,7 +774,9 @@ def install_nomad(backup, pin, now):
         # configuration files it brought, so those come back from the backup.
         # A package only removed would delete them at a later purge.
         run("/usr/bin/dpkg", "--purge", "nomad", timeout=300, env={"DPKG_FRONTEND_LOCKED": "1"})
-        copy(host(f"{backup}/nomad.d"), host(NOMAD_CONFIG_DIR))
+    for path, mode in NOMAD_DATA_FOLDERS:
+        take_folder(path, mode)
+    put_configuration(backup)
     for key in ("program", "unit"):
         if now[key] != pin[key]:
             remove(now[key])
@@ -538,10 +796,17 @@ def cmd_upgrade_nomad(_args):
         raise Refusal("an earlier upgrade was cut off; run rollback-nomad --backup-dir " + cut_off_upgrades()[0])
     if not active("nomad") or not active("docker"):
         raise Refusal("Nomad and Docker must run before the upgrade, so that a fault it causes can be told from an older one")
-    ran = active("es")
-    if ran and es_problem():
-        raise Refusal(es_problem())
+    if not stopped("es") and (problem := es_problem()):
+        raise Refusal(problem)
+    for path in below(NOMAD_CONFIG_DIR):
+        if not stat.S_ISREG(os.lstat(host(path)).st_mode) and not stat.S_ISDIR(os.lstat(host(path)).st_mode):
+            raise Refusal(f"{shown(path)} is not a file or a folder, and Nomad reads {NOMAD_CONFIG_DIR} as root; remove it, or put a file there")
     refuse_unfinished_runs()
+    try:
+        prove_placement(0, seconds=10)
+        prove_access_control()
+    except Failed as exc:
+        raise Refusal(f"Nomad {was} does not pass the proof that Nomad {to} must pass after the upgrade: {exc}") from None
     if now["package"]:
         hold_dpkg()
 
@@ -561,50 +826,49 @@ def cmd_upgrade_nomad(_args):
         copy(host(now["unit"]), host(f"{backup}/nomad.service"))
         copy(host(NOMAD_CONFIG_DIR), host(f"{backup}/nomad.d"))
         say(f"moving Nomad {was} to {to}; backup in {backup}")
-        es = stop_es()
+        es = stop_es("upgrade-nomad")
         stop("nomad")
         for name in NOMAD_STATE:
             copy(host(f"{NOMAD_DATA_DIR}/{name}"), host(f"{backup}/state/{name}"))
-        put(f"{backup}/manifest.json", json.dumps({"from": now, "to": pin, "es": es}, indent=2).encode(), 0o600)
+        finish_backup(backup, {"from": now, "to": pin, "es": bool(es)})
         complete = True
         install_nomad(backup, pin, now)
-        start_nomad()
-        if has_tokens():
-            nomad_acl("check", "--management-token-file", TOKENS + "/management-token")
-        if es:
-            start_es()
+        prove_placement(start_nomad())
+        prove_access_control()
+        start_es(es)
     except BaseException as exc:
         if complete:
             say(f"the upgrade failed: {exc}", sys.stderr)
             try:
-                restore_nomad(backup)
+                problems = restore_nomad(backup, read_backup(backup), es)
             except (Refusal, Failed, OSError) as problem:
                 raise Failed(f"putting Nomad {was} back failed: {problem}. Its backup is {backup}; repeat this with "
                              f"rollback-nomad --backup-dir {backup}") from None
-            finish(backup, f"put back: {exc}")
-            raise Failed(f"Nomad {to} did not pass, and Nomad {was} is back") from None
-        if es is not None:
-            say(f"the upgrade stops before it changes Nomad: {exc}", sys.stderr)
-            systemctl("start", "nomad")
-            if es:
-                start_es()
+            finish(backup, f"put back: {exc}", problems)
+            raise Failed("; ".join([f"Nomad {to} did not pass, and Nomad {was} is back", *problems])) from None
         shutil.rmtree(host(backup))
         reason = str(exc) or type(exc).__name__
-        if ran and not active("es"):
-            raise Failed(f"Nomad was not changed, but ES is stopped: {reason}") from None
+        if es is not None:
+            say(f"the upgrade stops before it changes Nomad: {reason}", sys.stderr)
+            bring_back(reason, es, "nomad")
         raise Refusal(reason) from None
     shutil.rmtree(host(f"{backup}/new"))
     finish(backup, "upgraded")
-    say(f"Nomad {to} runs. To go back, which forgets every job since: rollback-nomad --backup-dir {backup}")
+    say(f"Nomad {to} runs. To go back, which forgets every job and token since: rollback-nomad --backup-dir {backup}")
 
 
 def cmd_rollback_nomad(args):
     take_lock()
     backup = os.path.normpath(args.backup_dir)
-    if os.path.dirname(backup) != BACKUPS or not os.path.exists(host(f"{backup}/manifest.json")):
-        raise Refusal(f"{args.backup_dir} is not a complete backup in {BACKUPS}")
-    restore_nomad(backup, stop_es())
-    finish(backup, "put back by rollback-nomad")
+    manifest = read_backup(backup)
+    try:
+        es = stop_es("rollback-nomad")
+    except Unknown as exc:
+        raise Refusal(f"{exc}. If Nomad does not answer, stop it and run this again: sudo systemctl stop nomad") from None
+    problems = restore_nomad(backup, manifest, es)
+    finish(backup, "put back by rollback-nomad", problems)
+    if problems:
+        raise Failed("; ".join([f"Nomad {dotted(manifest['from']['version'])} is back", *problems]))
     say("the rollback is complete")
 
 
@@ -640,9 +904,15 @@ def daily_updates_off():
 
 
 def cmd_install_window(_args):
+    take_lock()
     missing = [name for name in ("needrestart", "unattended-upgrades") if package_version(name) is None]
     if missing:
         raise Refusal(f"install {' and '.join(missing)} first: sudo apt-get install -y {' '.join(missing)}")
+    if problem := window_folder_problem():
+        raise Refusal(problem)
+    if systemctl("show", f"{WINDOW}.timer", "-p", "ActiveState", "--value") != "active":
+        # With an old time, systemd would run the window at once, to catch up.
+        remove(WINDOW_TIMER_STAMP)
     for path, data in window_files().items():
         put(path, data, 0o644)
     systemctl("daemon-reload")
@@ -653,32 +923,49 @@ def cmd_install_window(_args):
 
 
 def cmd_remove_window(_args):
+    take_lock()
     systemctl("disable", "--now", f"{WINDOW}.timer", check=False)
-    for path in window_files():
+    for path in (*window_files(), WINDOW_TIMER_STAMP):
         remove(path)
     systemctl("daemon-reload")
     say("the update window is removed; updates restart services at any time again")
 
 
 def held_updates():
-    """The held packages apt knows a newer version of. The daily run's own
-    rules then decide whether that version is a security update."""
+    """The held packages that unattended-upgrade would install now. It takes
+    security updates alone, so apt's newer version is not enough. It is asked
+    only if there is one, because that takes it a while."""
     installed = [name for name in HELD_PACKAGES if package_version(name)]
     if not installed:
         return []
     output = run("/usr/bin/apt-get", "-s", "install", "--only-upgrade", *installed).stdout
-    return [line.split()[1] for line in output.splitlines() if line.startswith("Inst ") and line.split()[1] in installed]
+    if not any(line.startswith("Inst ") and line.split()[1] in installed for line in output.splitlines()):
+        return []
+    output = run("/usr/bin/unattended-upgrade", "--dry-run", "-v", timeout=900).stdout
+    if match := re.search(r"^Packages that will be upgraded:(.*)$", output, re.M):
+        return [name for name in installed if name in match.group(1).split()]
+    if "No packages found that can be upgraded unattended" in output:
+        return []
+    raise Failed(f"unattended-upgrade --dry-run does not say what it would install: {output.strip()[-300:]}")
 
 
 def cmd_run_window(_args):
     take_lock()
-    updates = held_updates()
+    if cut_off_upgrades():
+        raise Refusal("an upgrade was cut off; run rollback-nomad --backup-dir " + cut_off_upgrades()[0])
+    earlier = unfinished_work()
+    es = earlier["es"] if earlier else ""
     done = []
-    if updates or any(replaced_files(name) for name in (*RESTARTED, "es")):
-        well = active("es") and es_problem() is None
-        es = stop_es()
-        try:
-            since = 0
+    try:
+        if earlier:
+            done.append(f"finished the {earlier['command']} of {earlier['since']}")
+            say(f"{earlier['command']} of {earlier['since']} did not bring back what it stopped; starting what is down")
+            for name in earlier["running"]:
+                systemctl("start", name)
+        updates = held_updates()
+        since = 0
+        if updates or any(replaced_files(name) for name in (*RESTARTED, "es")):
+            es = stop_es("run-window")
             if updates:
                 say(f"installing the security updates that the daily run holds back, of {', '.join(updates)}")
                 say(run("/usr/bin/unattended-upgrade", "-v", timeout=1800).stdout.strip())
@@ -686,21 +973,22 @@ def cmd_run_window(_args):
             for name in RESTARTED:
                 if files := replaced_files(name):
                     say(f"restarting {name}, which runs files that an update replaced: {', '.join(files)}")
-                    since = int(time.time()) if name == "nomad" else 0
+                    since = int(time.time()) if name == "nomad" else since
+                    STOPPED.append(name)
                     systemctl("restart", name)
                     done.append(f"restarted {name}")
-            if active("nomad"):
-                prove_placement(since)
             if es:
                 done.append("restarted es")
-        except Exception as exc:
-            say(f"the window stops: {exc}", sys.stderr)
-            raise
-        finally:
-            if well:
-                start_es()
-            elif es:
-                systemctl("start", "es")
+        if done and active("nomad"):
+            prove_placement(since)
+    except Exception as exc:
+        try:
+            start_es(es)
+        except Failed as problem:
+            raise Failed(f"{exc}; then {problem}") from None
+        raise
+    start_es(es)
+    remove(UNFINISHED)
     record = f"{datetime.datetime.now().astimezone().isoformat(timespec='seconds')} {', '.join(done) or 'nothing to do'}"
     put(WINDOW_RECORD, (record + "\n").encode(), 0o644)
     say(record)
@@ -722,11 +1010,18 @@ def cmd_check(_args):
         if os.path.exists(SETUP_SCRIPT):
             pin = pinned_release()
             needed, _ = nomad_moves(pin)
-            line(not needed, f"Nomad {version} ({program})" + (f"; upgrade-nomad moves it to the pinned {dotted(pin['version'])}" if needed else ", the pinned release"))
+            line(not needed, f"Nomad {version} ({program})" + (f"; upgrade-nomad moves it to the pinned {dotted(pin['version'])}" if needed else ", the pinned version, program and unit"))
         else:
             line(True, f"Nomad {version} ({program})")
+        for path in (NOMAD_CONFIG_DIR, *(path for path, _ in NOMAD_DATA_FOLDERS)):
+            if problem := not_roots_alone(path, "which Nomad uses as root", everything=path == NOMAD_CONFIG_DIR):
+                line(False, problem)
     for backup in cut_off_upgrades():
-        line(False, f"an upgrade was cut off: rollback-nomad --backup-dir {backup}")
+        line(False, f"an upgrade or its rollback was cut off: rollback-nomad --backup-dir {backup}")
+    if earlier := unfinished_work():
+        line(False, f"{earlier['command']} of {earlier['since']} did not bring back what it stopped, or its proof failed: run-window finishes it")
+    if problem := window_folder_problem():
+        line(False, problem)
 
     different = [path for path, data in window_files().items()
                  if not os.path.exists(host(path)) or open(host(path), "rb").read() != data]
@@ -761,6 +1056,21 @@ def cmd_check(_args):
     return 1 if attention else 0
 
 
+def say_what_runs():
+    """After a run that failed: how each service it stopped is now."""
+    for name in dict.fromkeys(STOPPED):
+        try:
+            state = unit(name, "ActiveState")
+            problem = es_problem() if name == "es" and state == "active" else None
+        except (Refusal, Failed, OSError) as exc:
+            state, problem = "in an unknown state", str(exc)
+        if state == "active":
+            now = "it runs again" + (f", but {problem}" if problem else " and is ready" if name == "es" else "")
+        else:
+            now = f"it is {state}; start it with: sudo systemctl start {name}"
+        say(f"host updates: this run stopped {name}: {now}", sys.stderr)
+
+
 def main(argv):
     global HOST_ROOT
     parser = argparse.ArgumentParser(prog="remote_alpha_host_updates.sh", description=__doc__, allow_abbrev=False,
@@ -788,9 +1098,10 @@ def main(argv):
     try:
         return args.function(args) or 0
     except Refusal as exc:
-        say(f"host updates: refused, nothing was changed: {exc}", sys.stderr)
+        say(f"host updates: refused, nothing was changed{' but the services below' if STOPPED else ''}: {exc}", sys.stderr)
     except (Failed, OSError) as exc:
         say(f"host updates: failed: {exc}", sys.stderr)
+    say_what_runs()
     return 1
 
 
