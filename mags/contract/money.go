@@ -25,10 +25,8 @@ func ParseSpendCap(text string) (Amount, error) {
 	if !spendCapPattern.MatchString(text) {
 		return 0, fmt.Errorf("max_run_spend_usd %q is not an amount in US dollars with two decimals, such as \"5.00\"", text)
 	}
-	cents, err := strconv.ParseInt(strings.Replace(text, ".", "", 1), 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("max_run_spend_usd %q: %w", text, err)
-	}
+	// This cannot fail: the pattern leaves at most nine digits.
+	cents, _ := strconv.ParseInt(strings.Replace(text, ".", "", 1), 10, 64)
 	amount := Amount(cents) * (dollar / 100)
 	if amount <= 0 || amount > MaxRunSpend {
 		return 0, fmt.Errorf("max_run_spend_usd %q must be more than 0.00 and at most %d.00", text, MaxRunSpend/dollar)
@@ -37,14 +35,8 @@ func ParseSpendCap(text string) (Amount, error) {
 }
 
 // String writes the amount in US dollars with nine decimals, the form of a
-// ledger.
-func (a Amount) String() string {
-	sign := ""
-	if a < 0 {
-		sign, a = "-", -a
-	}
-	return fmt.Sprintf("%s%d.%09d", sign, a/dollar, a%dollar)
-}
+// ledger. No amount of MAGS is negative.
+func (a Amount) String() string { return fmt.Sprintf("%d.%09d", a/dollar, a%dollar) }
 
 func (a Amount) MarshalText() ([]byte, error) { return []byte(a.String()), nil }
 
@@ -54,10 +46,8 @@ func (a *Amount) UnmarshalText(text []byte) error {
 	if !amountPattern.Match(text) {
 		return fmt.Errorf("%q is not an amount in US dollars with nine decimals", text)
 	}
-	value, err := strconv.ParseInt(strings.Replace(string(text), ".", "", 1), 10, 64)
-	if err != nil {
-		return err
-	}
+	// This cannot fail: the pattern leaves at most 18 digits.
+	value, _ := strconv.ParseInt(strings.Replace(string(text), ".", "", 1), 10, 64)
 	*a = Amount(value)
 	return nil
 }

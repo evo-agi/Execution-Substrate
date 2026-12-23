@@ -2,8 +2,10 @@ package anthropicmessages
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -180,6 +182,104 @@ func TestHeadersThatAreNotOnTheList(t *testing.T) {
 		r.Header.Set("Anthropic-Beta", value)
 		if _, err := Check(r, []byte(agentBody)); err != nil {
 			t.Errorf("beta %s: %v", value, err)
+		}
+	}
+}
+
+// Every part of a body is taken away once, and every object gets a field that
+// nobody knows once.
+func TestTheListIsClosedAtEveryDepth(t *testing.T) {
+	t.Parallel()
+
+	content := strings.NewReplacer(
+		`"signature": "c2lnbmF0dXJl"`, `"signature": "c2lnbmF0dXJl", "cache_control": {"type": "ephemeral"}`,
+		`"name": "Bash", "input"`, `"cache_control": {"type": "ephemeral"}, "name": "Bash", "input"`,
+	).Replace(agentBody)
+	var root map[string]any
+	if err := json.Unmarshal([]byte(content), &root); err != nil {
+		t.Fatal(err)
+	}
+	accepted := func() bool {
+		changed, err := json.Marshal(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = Check(agentRequest(), changed)
+		return err == nil
+	}
+	if !accepted() {
+		t.Fatal("the whole body is refused")
+	}
+
+	// A path names each object of a list by its type or role.
+	leftOut := map[string]bool{}
+	var walk func(path string, part any, free bool)
+	walk = func(path string, part any, free bool) {
+		switch part := part.(type) {
+		case []any:
+			for _, element := range part {
+				walk(path, element, free)
+			}
+		case map[string]any:
+			for _, name := range []string{"role", "type"} {
+				if text, ok := part[name].(string); ok && path != "" && !free {
+					path += "=" + text
+				}
+			}
+			part["unknown"] = 1
+			if accepted() != free {
+				t.Errorf("%s: a field that nobody knows is accepted: %v", path, !free)
+			}
+			delete(part, "unknown")
+			for name, value := range maps.Clone(part) {
+				place := strings.TrimPrefix(path+"/"+name, "/")
+				if !free {
+					delete(part, name)
+					if accepted() {
+						leftOut[place] = true
+					}
+					part[name] = value
+				}
+				walk(place, value, free || name == "input" || name == "input_schema")
+			}
+		}
+	}
+	walk("", root, false)
+	want := []string{
+		"context_management",
+		"context_management/edits",
+		"max_tokens",
+		"messages=assistant/content=thinking/cache_control",
+		"messages=assistant/content=tool_use/cache_control",
+		"messages=system/output_config",
+		"messages=system/output_config/effort",
+		"messages=user/content=text/cache_control",
+		"messages=user/content=tool_result/cache_control",
+		"messages=user/content=tool_result/content",
+		"messages=user/content=tool_result/is_error",
+		"metadata",
+		"metadata/user_id",
+		"output_config",
+		"output_config/effort",
+		"system",
+		"system=text/cache_control",
+		"thinking",
+		"thinking=adaptive/display",
+		"tools",
+		"tools/description",
+	}
+	if got := slices.Sorted(maps.Keys(leftOut)); !slices.Equal(got, want) {
+		t.Errorf("a request may leave out\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestTheHighestOutputLimit(t *testing.T) {
+	t.Parallel()
+
+	for limit, want := range map[string]int64{"1": 1, "1000000": 1_000_000, "1000001": 0} {
+		request, err := Check(agentRequest(), []byte(strings.Replace(agentBody, "128000", limit, 1)))
+		if (err == nil) != (want != 0) || request.MaxOutputTokens != want {
+			t.Errorf("%s: %+v, %v", limit, request, err)
 		}
 	}
 }

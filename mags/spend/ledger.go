@@ -28,8 +28,12 @@ const (
 // header is the first line of a ledger.
 type header struct {
 	Schema contract.Schema `json:"schema"`
-	RunID  string          `json:"run_id"`
+	Run    headerRun       `json:"run"`
 	Lane   string          `json:"lane"`
+}
+
+type headerRun struct {
+	ID string `json:"id"`
 }
 
 const (
@@ -53,15 +57,20 @@ type line struct {
 
 	ReservedUSD *contract.Amount `json:"reserved_usd,omitempty"`
 
-	Status          int                   `json:"status,omitempty"`
-	Refusal         string                `json:"refusal,omitempty"`
-	ResponseBytes   *int64                `json:"response_bytes,omitempty"`
-	VendorModel     string                `json:"vendor_model,omitempty"`
-	VendorRequestID string                `json:"vendor_request_id,omitempty"`
-	Tokens          *contract.TokenCounts `json:"tokens,omitempty"`
-	ChargedUSD      *contract.Amount      `json:"charged_usd,omitempty"`
+	Status        int                   `json:"status,omitempty"`
+	Refusal       string                `json:"refusal,omitempty"`
+	ResponseBytes *int64                `json:"response_bytes,omitempty"`
+	Vendor        *vendorAnswer         `json:"vendor,omitempty"`
+	Tokens        *contract.TokenCounts `json:"tokens,omitempty"`
+	ChargedUSD    *contract.Amount      `json:"charged_usd,omitempty"`
 	// EndsAllowance says why this request ended the run's allowance.
 	EndsAllowance string `json:"ends_allowance,omitempty"`
+}
+
+// vendorAnswer is what the vendor's answer says about itself.
+type vendorAnswer struct {
+	Model     string `json:"model,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
 }
 
 func encodeLine(value any) ([]byte, error) {
@@ -85,6 +94,14 @@ func recordableVendorText(text string) string {
 		return ""
 	}
 	return text
+}
+
+func recordableVendor(model, requestID string) *vendorAnswer {
+	answer := vendorAnswer{Model: recordableVendorText(model), RequestID: recordableVendorText(requestID)}
+	if answer == (vendorAnswer{}) {
+		return nil
+	}
+	return &answer
 }
 
 // account is what a ledger adds up to.
@@ -158,7 +175,7 @@ func readLedger(content []byte, runID, lane string) (*account, []byte, error) {
 			if first.Schema != LedgerSchema {
 				return nil, nil, fmt.Errorf("line 1: the format %s/%s is unknown", first.Schema.Name, first.Schema.Version)
 			}
-			if first.RunID != runID || first.Lane != lane {
+			if first.Run.ID != runID || first.Lane != lane {
 				return nil, nil, errors.New("line 1: it belongs to another run or lane")
 			}
 			continue

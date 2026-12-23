@@ -64,7 +64,7 @@ func NewMeter(model string) *Meter {
 // read makes the cost unclear.
 func (m *Meter) Write(chunk []byte) (int, error) {
 	size := len(chunk)
-	for len(chunk) > 0 && m.state != stopped && m.state != broken {
+	for m.state != stopped && m.state != broken {
 		end := bytes.IndexByte(chunk, '\n')
 		if end < 0 {
 			m.keep(&m.line, chunk)
@@ -97,7 +97,7 @@ func (m *Meter) endLine() {
 	if data, ok := bytes.CutPrefix(line, []byte("data:")); ok {
 		m.keep(&m.event, data)
 	}
-	if len(line) == 0 && len(m.event) > 0 && m.state != broken {
+	if len(line) == 0 && len(m.event) > 0 {
 		m.endEvent(m.event)
 		m.event = m.event[:0]
 	}
@@ -258,11 +258,7 @@ func (m *Meter) doubt(name string) {
 
 // surprise notes a price that the table does not hold. name is one of this
 // file, never one that only the vendor knows.
-func (m *Meter) surprise(name string) {
-	if m.price == "" {
-		m.price = name
-	}
-}
+func (m *Meter) surprise(name string) { m.price = name }
 
 // Complete reports whether the answer has come to its end. Nothing after it
 // changes the reading.
@@ -275,7 +271,7 @@ var snapshotDate = regexp.MustCompile(`^-[0-9]{8}$`)
 // Reading returns what the answer has said so far.
 func (m *Meter) Reading() Reading {
 	reading := Reading{VendorModel: m.model, Unclear: m.unclear, UnknownPrice: m.price}
-	if reading.UnknownPrice == "" && m.model != "" && m.model != m.asked {
+	if m.model != "" && m.model != m.asked {
 		date, sameModel := bytes.CutPrefix([]byte(m.model), []byte(m.asked))
 		if !sameModel || !snapshotDate.Match(date) {
 			reading.UnknownPrice = "model"
@@ -287,10 +283,11 @@ func (m *Meter) Reading() Reading {
 		}
 		return reading
 	}
-	if m.model == "" && reading.Unclear == "" {
+	switch {
+	case reading.Unclear != "":
+	case m.model == "":
 		reading.Unclear = "the answer names no model"
-	}
-	if _, ok := m.counts[inputTokens]; !ok && m.counts[cacheReadTokens] == 0 && m.counts[cacheWriteTokens] == 0 && reading.Unclear == "" {
+	case m.counts[inputTokens]+m.counts[cacheReadTokens]+m.counts[cacheWriteTokens] == 0:
 		reading.Unclear = "the answer has no count of its input"
 	}
 	hour := m.counts[cacheWrite1h]

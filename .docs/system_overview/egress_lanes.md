@@ -158,8 +158,7 @@ one. An allowance is one JSON object with these fields, all required:
 | Field | What it holds |
 | --- | --- |
 | `schema` | The name `execution-substrate.model-access-allowance` and the version `v1` |
-| `run_id` | The run ID |
-| `run_token_digest` | `sha256:` and the SHA-256 of the whole run token in hexadecimal digits |
+| `run` | An object with the run ID as `id`, and as `token_digest` `sha256:` and the SHA-256 of the whole run token in hexadecimal digits |
 | `lane` | The name of the run's lane |
 | `model_apis` | The model APIs of the lane with their key names and models, as in section 5 |
 | `max_run_spend_usd` | The cap, written as in section 5, and at most `1000000.00` |
@@ -391,9 +390,9 @@ line when it is reserved and one when it ends, and a request that MAGS refuses
 has one line:
 
 ```jsonl
-{"schema":{"name":"execution-substrate.model-spend-ledger","version":"v1"},"run_id":"run-0123456789abcdef","lane":"claude-coding"}
+{"schema":{"name":"execution-substrate.model-spend-ledger","version":"v1"},"run":{"id":"run-0123456789abcdef"},"lane":"claude-coding"}
 {"event":"reserved","request":1,"started_at":"2027-01-02T15:04:05Z","model_api":"anthropic-messages","path":"/v1/messages","model":"claude-sonnet-5-5","request_bytes":61234,"reserved_usd":"0.335040000"}
-{"event":"ended","request":1,"duration_ms":8120,"status":200,"response_bytes":20480,"vendor_model":"claude-sonnet-5-5","vendor_request_id":"req_011CExample","tokens":{"input_tokens":12,"cache_write_5m_tokens":15020,"cache_write_1h_tokens":0,"cache_read_tokens":0,"output_tokens":640},"charged_usd":"0.043974000"}
+{"event":"ended","request":1,"duration_ms":8120,"status":200,"response_bytes":20480,"vendor":{"model":"claude-sonnet-5-5","request_id":"req_011CExample"},"tokens":{"input_tokens":12,"cache_write_5m_tokens":15020,"cache_write_1h_tokens":0,"cache_read_tokens":0,"output_tokens":640},"charged_usd":"0.043974000"}
 {"event":"refused","request":2,"started_at":"2027-01-02T15:04:31Z","duration_ms":3,"model_api":"anthropic-messages","path":"/v1/messages","request_bytes":812,"status":403,"refusal":"model_not_allowed"}
 ```
 

@@ -61,7 +61,7 @@ func newFixture(t *testing.T, maxBytes int64) *fixture {
 
 func allowance(change ...func(*contract.Allowance)) string {
 	a := contract.Allowance{
-		Schema: contract.AllowanceSchema, RunID: runID, RunTokenDigest: "sha256:" + strings.Repeat("0a", 32), Lane: "agents",
+		Schema: contract.AllowanceSchema, Run: contract.Run{ID: runID, TokenDigest: "sha256:" + strings.Repeat("0a", 32)}, Lane: "agents",
 		ModelAPIs:      []contract.ModelAPIAccess{{API: contract.AnthropicMessages, KeyName: "dev", Models: []string{"claude-sonnet-5-5"}}},
 		MaxRunSpendUSD: "5.00", EndsAt: contract.FormatTime(testNow.Add(time.Hour)),
 	}
@@ -122,8 +122,7 @@ func TestAnAllowanceIsStoredOnce(t *testing.T) {
 	t.Parallel()
 
 	f := newFixture(t, 1<<40)
-	const answer = `{"run_id":"` + runID + `"}`
-	if status, body := f.put(target, allowance()); status != http.StatusCreated || body != answer {
+	if status, body := f.put(target, allowance()); status != http.StatusCreated || body != "" {
 		t.Fatalf("%d %s", status, body)
 	}
 	if f.stored() != allowance() {
@@ -135,7 +134,7 @@ func TestAnAllowanceIsStoredOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.now = testNow.Add(2 * time.Hour)
-	if status, body := f.put(target, allowance()); status != http.StatusOK || body != answer {
+	if status, body := f.put(target, allowance()); status != http.StatusOK || body != "" {
 		t.Fatalf("%d %s", status, body)
 	}
 	status, body := f.put(target, allowance(func(a *contract.Allowance) { a.MaxRunSpendUSD = "50.00" }))

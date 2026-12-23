@@ -323,7 +323,7 @@ func (d *Door) pass(ctx context.Context, w answerWriter, r *http.Request, reques
 		// The cost is settled before the run sees the end of the answer, so
 		// the money is back when it asks again.
 		if !settled && answer.StatusCode == http.StatusOK && (meter.Complete() || readErr != nil) {
-			price(&outcome, order, meter.Reading(), request.Allowance().RunID)
+			price(&outcome, order, meter.Reading(), request.Allowance().Run.ID)
 			settle()
 		}
 		if n > 0 {
@@ -333,7 +333,7 @@ func (d *Door) pass(ctx context.Context, w answerWriter, r *http.Request, reques
 			}
 			if writeErr != nil {
 				if !settled && answer.StatusCode == http.StatusOK {
-					price(&outcome, order, meter.Reading(), request.Allowance().RunID)
+					price(&outcome, order, meter.Reading(), request.Allowance().Run.ID)
 				}
 				// The run is gone. This drops its connection.
 				panic(http.ErrAbortHandler)

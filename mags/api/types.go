@@ -1,10 +1,5 @@
 package api
 
-// AllowanceResponse says that MAGS holds the allowance of a run.
-type AllowanceResponse struct {
-	RunID string `json:"run_id"`
-}
-
 type HealthResponse struct {
 	Status               string                     `json:"status"`
 	Ready                bool                       `json:"ready"`

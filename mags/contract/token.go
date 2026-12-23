@@ -16,12 +16,10 @@ const runTokenRandomBytes = 32
 // of the whole token.
 func NewRunToken(runID string) (string, error) {
 	if !ValidRunID(runID) {
-		return "", fmt.Errorf("run_id %q is not a run ID of ES", runID)
+		return "", fmt.Errorf("%q is not a run ID of ES", runID)
 	}
 	random := make([]byte, runTokenRandomBytes)
-	if _, err := rand.Read(random); err != nil {
-		return "", err
-	}
+	_, _ = rand.Read(random) // It never fails.
 	return runID + "." + base64.RawURLEncoding.EncodeToString(random), nil
 }
 

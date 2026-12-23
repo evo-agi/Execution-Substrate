@@ -88,7 +88,7 @@ func newFixture(t *testing.T, change ...func(*contract.Allowance)) *fixture {
 	}
 	f.token = token
 	allowance := contract.Allowance{
-		Schema: contract.AllowanceSchema, RunID: runID, RunTokenDigest: contract.RunTokenDigest(token), Lane: "agents",
+		Schema: contract.AllowanceSchema, Run: contract.Run{ID: runID, TokenDigest: contract.RunTokenDigest(token)}, Lane: "agents",
 		ModelAPIs:      []contract.ModelAPIAccess{{API: contract.AnthropicMessages, KeyName: "dev", Models: []string{model, "claude-haiku-5-5"}}},
 		MaxRunSpendUSD: "5.00", EndsAt: contract.FormatTime(time.Now().Add(time.Hour)),
 	}
@@ -200,9 +200,11 @@ type record struct {
 	ReservedUSD   string `json:"reserved_usd"`
 	Status        int
 	Refusal       string
-	ResponseBytes int64  `json:"response_bytes"`
-	VendorModel   string `json:"vendor_model"`
-	VendorRequest string `json:"vendor_request_id"`
+	ResponseBytes int64 `json:"response_bytes"`
+	Vendor        struct {
+		Model     string
+		RequestID string `json:"request_id"`
+	}
 	Tokens        *contract.TokenCounts
 	ChargedUSD    string `json:"charged_usd"`
 	EndsAllowance string `json:"ends_allowance"`
@@ -292,8 +294,8 @@ func TestARequestGoesThrough(t *testing.T) {
 		t.Errorf("first line %+v", got)
 	}
 	got := records[1]
-	if got.Event != "ended" || got.Request != 1 || got.Status != 200 || got.Refusal != "" || got.ResponseBytes != int64(len(text)) || got.VendorModel != model ||
-		got.VendorRequest != "req_1" || got.ChargedUSD != charged || got.EndsAllowance != "" || got.Tokens == nil || *got.Tokens != (contract.TokenCounts{Input: 100, Output: 20}) {
+	if got.Event != "ended" || got.Request != 1 || got.Status != 200 || got.Refusal != "" || got.ResponseBytes != int64(len(text)) || got.Vendor.Model != model ||
+		got.Vendor.RequestID != "req_1" || got.ChargedUSD != charged || got.EndsAllowance != "" || got.Tokens == nil || *got.Tokens != (contract.TokenCounts{Input: 100, Output: 20}) {
 		t.Errorf("second line %+v", got)
 	}
 }

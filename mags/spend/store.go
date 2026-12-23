@@ -119,7 +119,7 @@ func (s *Store) Put(allowance contract.Allowance) (created bool, err error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	stored, err := s.Lookup(allowance.RunID)
+	stored, err := s.Lookup(allowance.Run.ID)
 	if err != nil {
 		return false, err
 	}
@@ -137,11 +137,11 @@ func (s *Store) Put(allowance contract.Allowance) (created bool, err error) {
 	if used+folderBytes+MaxLedgerBytes > s.maxBytes {
 		return false, ErrFull
 	}
-	first, err := encodeLine(header{Schema: LedgerSchema, RunID: allowance.RunID, Lane: allowance.Lane})
+	first, err := encodeLine(header{Schema: LedgerSchema, Run: headerRun{ID: allowance.Run.ID}, Lane: allowance.Lane})
 	if err != nil {
 		return false, err
 	}
-	folder := s.runFolder(allowance.RunID)
+	folder := s.runFolder(allowance.Run.ID)
 	if err := durable.MakeFolder(folder); err != nil {
 		return false, err
 	}
@@ -221,7 +221,7 @@ func (s *Store) Begin(token, lane string) (*Request, error) {
 		return nil, err
 	}
 	if r == nil ||
-		subtle.ConstantTimeCompare([]byte(contract.RunTokenDigest(token)), []byte(r.allowance.RunTokenDigest)) != 1 ||
+		subtle.ConstantTimeCompare([]byte(contract.RunTokenDigest(token)), []byte(r.allowance.Run.TokenDigest)) != 1 ||
 		r.allowance.Lane != lane {
 		return nil, ErrRunToken
 	}
@@ -248,7 +248,7 @@ func (s *Store) find(runID string) (*run, error) {
 		if err == nil {
 			allowance, terms, err = contract.DecodeAllowance(encoded)
 		}
-		if err == nil && allowance.RunID != runID {
+		if err == nil && allowance.Run.ID != runID {
 			err = errors.New("it is for another run")
 		}
 		r = &run{store: s, folder: s.runFolder(runID), allowance: allowance, terms: terms}

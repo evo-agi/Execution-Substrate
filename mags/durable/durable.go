@@ -14,29 +14,25 @@ import (
 // read the file. It returns after both the file and its name are on disk.
 func ReplaceFile(path string, content []byte) error {
 	next := path + ".new"
-	// A crash can leave one behind.
-	if err := os.Remove(next); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
+	// A crash can leave one behind. One that stays makes the next step fail.
+	_ = os.Remove(next)
 	file, err := os.OpenFile(next, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
 	_, err = file.Write(content)
-	if err == nil {
-		err = file.Sync()
+	if err := errors.Join(err, syncFile(file), file.Close()); err != nil {
+		return err
 	}
-	if closeErr := file.Close(); err == nil {
-		err = closeErr
-	}
-	if err == nil {
-		err = os.Rename(next, path)
-	}
-	if err != nil {
+	if err := os.Rename(next, path); err != nil {
 		return err
 	}
 	return syncFolder(filepath.Dir(path))
 }
+
+// syncFile puts what was written to a file, or the names in a folder, on
+// disk. A test replaces it to see when it is called.
+var syncFile = (*os.File).Sync
 
 func syncFolder(path string) error {
 	folder, err := os.Open(path)
@@ -44,7 +40,7 @@ func syncFolder(path string) error {
 		return err
 	}
 	defer folder.Close()
-	return folder.Sync()
+	return syncFile(folder)
 }
 
 // MakeFolder makes a folder that only MAGS can enter, unless it is there, and
@@ -63,11 +59,12 @@ func LockFolder(path string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		err = errors.New("another process uses this folder: stop it first")
+	}
+	if err != nil {
 		lock.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, errors.New("another process uses this folder: stop it first")
-		}
 		return nil, err
 	}
 	return lock, nil

@@ -24,6 +24,7 @@ func TestTheAllowanceOnTheContractPage(t *testing.T) {
 	}
 	testutil.ContainsAll(t, page, testutil.Compact(section),
 		"| `schema` | The name `"+AllowanceSchema.Name+"` and the version `"+AllowanceSchema.Version+"` |",
+		"with the run ID as `id`, and as `token_digest` `sha256:` and the SHA-256 of the whole run token",
 		"at most `1000000.00` |",
 		"one that would end more than 7 days after it arrives.",
 		"`413` to one of more than 16 KiB",

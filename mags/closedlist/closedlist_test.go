@@ -135,6 +135,21 @@ func TestARefusalShowsNoValueAndNoLongName(t *testing.T) {
 	}
 }
 
+func TestALongNameIsCut(t *testing.T) {
+	t.Parallel()
+
+	for name, shown := range map[string]string{
+		strings.Repeat("a", 64):       strings.Repeat("a", 64),
+		strings.Repeat("a", 65):       strings.Repeat("a", 64) + "...",
+		strings.Repeat("a", 63) + "é": strings.Repeat("a", 63) + "...",
+	} {
+		_, err := Check([]byte(`{"name":"n","`+name+`":1}`), testShape)
+		if want := `the body has a field that is not on the closed list: "` + shown + `"`; err == nil || err.Error() != want {
+			t.Errorf("%v, want %s", err, want)
+		}
+	}
+}
+
 func TestNestingIsLimited(t *testing.T) {
 	t.Parallel()
 
@@ -198,6 +213,7 @@ func TestTextBytesCoverWhatAVendorCanAdd(t *testing.T) {
 		{`{"name":"n","json":"x"}`, 2},
 		// Two bytes that JSON may write as six, and four as twelve.
 		{`{"name":"n","json":"é"}`, 2 + 4},
+		{`{"name":"n","json":"` + "\u007f\u0080" + `"}`, 2 + 4},
 		{`{"name":"n","json":"🙂"}`, 2 + 8},
 		{`{"name":"n","free":"é"}`, 2 + 4},
 		{`{"name":"n","free":{"é":null}}`, 6 + 4},

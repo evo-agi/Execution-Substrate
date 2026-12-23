@@ -90,13 +90,13 @@ func (s *Server) handlePutAllowance(w http.ResponseWriter, r *http.Request) {
 		answer(w, http.StatusBadRequest, err)
 		return
 	}
-	if r.PathValue("run_id") != allowance.RunID {
-		answer(w, http.StatusBadRequest, errors.New("the path names another run than the allowance: use the run_id of the allowance"))
+	if r.PathValue("run_id") != allowance.Run.ID {
+		answer(w, http.StatusBadRequest, errors.New("the path names another run than the allowance: use the run.id of the allowance"))
 		return
 	}
 	// What was accepted once stays accepted: the checks below are for a new
 	// allowance, and their answer changes with the time.
-	stored, err := s.store.Lookup(allowance.RunID)
+	stored, err := s.store.Lookup(allowance.Run.ID)
 	if err == nil && stored == nil {
 		if err := s.checkNew(allowance, terms); err != nil {
 			answer(w, http.StatusBadRequest, err)
@@ -113,12 +113,12 @@ func (s *Server) handlePutAllowance(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, spend.ErrFull):
 		answer(w, http.StatusServiceUnavailable, errors.New("the ledgers could pass state.max_bytes: remove folders of ended runs from state.dir, or raise the limit"))
 	case err != nil:
-		log.Printf("mags: store the allowance of %s: %v", allowance.RunID, err)
+		log.Printf("mags: store the allowance of %s: %v", allowance.Run.ID, err)
 		answer(w, http.StatusServiceUnavailable, errors.New("the allowance cannot be stored: see the log of MAGS"))
 	case created:
-		httpx.WriteJSON(w, http.StatusCreated, AllowanceResponse{RunID: allowance.RunID})
+		w.WriteHeader(http.StatusCreated)
 	default:
-		httpx.WriteJSON(w, http.StatusOK, AllowanceResponse{RunID: allowance.RunID})
+		w.WriteHeader(http.StatusOK)
 	}
 }
 

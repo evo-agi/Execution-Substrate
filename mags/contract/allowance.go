@@ -26,16 +26,21 @@ var AllowanceSchema = Schema{Name: "execution-substrate.model-access-allowance",
 
 // Allowance is what ES tells MAGS about one run before the run starts.
 type Allowance struct {
-	Schema Schema `json:"schema"`
-	RunID  string `json:"run_id"`
-	// RunTokenDigest is the digest of the whole run token.
-	RunTokenDigest string           `json:"run_token_digest"`
+	Schema         Schema           `json:"schema"`
+	Run            Run              `json:"run"`
 	Lane           string           `json:"lane"`
 	ModelAPIs      []ModelAPIAccess `json:"model_apis"`
 	MaxRunSpendUSD string           `json:"max_run_spend_usd"`
 	// EndsAt is the time from which MAGS refuses the run, in UTC and whole
 	// seconds. Every allowance has one.
 	EndsAt string `json:"ends_at"`
+}
+
+// Run is the run that an allowance is for.
+type Run struct {
+	ID string `json:"id"`
+	// TokenDigest is the digest of the whole run token.
+	TokenDigest string `json:"token_digest"`
 }
 
 // ModelAPIAccess is what a run may ask of one model API.
@@ -92,11 +97,11 @@ func (a Allowance) Validate() (Terms, error) {
 	if a.Schema != AllowanceSchema {
 		return Terms{}, fmt.Errorf("schema %s/%s is not %s/%s", a.Schema.Name, a.Schema.Version, AllowanceSchema.Name, AllowanceSchema.Version)
 	}
-	if !ValidRunID(a.RunID) {
-		return Terms{}, fmt.Errorf("run_id %q is not a run ID of ES", a.RunID)
+	if !ValidRunID(a.Run.ID) {
+		return Terms{}, fmt.Errorf("run.id %q is not a run ID of ES", a.Run.ID)
 	}
-	if !digestPattern.MatchString(a.RunTokenDigest) {
-		return Terms{}, errors.New("run_token_digest is not \"sha256:\" and 64 lower-case hexadecimal digits")
+	if !digestPattern.MatchString(a.Run.TokenDigest) {
+		return Terms{}, errors.New("run.token_digest is not \"sha256:\" and 64 lower-case hexadecimal digits")
 	}
 	if !ValidName(a.Lane) {
 		return Terms{}, fmt.Errorf("lane %q is not a lane name", a.Lane)
@@ -151,20 +156,30 @@ func (a Allowance) Encode() ([]byte, error) {
 	if _, err := a.Validate(); err != nil {
 		return nil, err
 	}
-	encoded, err := json.Marshal(a)
-	if err != nil {
-		return nil, err
-	}
+	encoded := a.canonical()
 	if len(encoded) > MaxAllowanceBytes {
-		return nil, fmt.Errorf("the allowance takes %d bytes, more than %d: list fewer models", len(encoded), MaxAllowanceBytes)
+		return nil, tooLong(encoded)
 	}
 	return encoded, nil
+}
+
+func (a Allowance) canonical() []byte {
+	// Marshal cannot fail: every field is text.
+	encoded, _ := json.Marshal(a)
+	return encoded
+}
+
+func tooLong(encoded []byte) error {
+	return fmt.Errorf("the allowance takes %d bytes, more than %d: list fewer models", len(encoded), MaxAllowanceBytes)
 }
 
 // DecodeAllowance reads the bytes that Encode writes and refuses all others.
 // So a repeated key, a key in another letter case, an unknown field or a
 // second document cannot give two readers two different allowances.
 func DecodeAllowance(encoded []byte) (Allowance, Terms, error) {
+	if len(encoded) > MaxAllowanceBytes {
+		return Allowance{}, Terms{}, tooLong(encoded)
+	}
 	var a Allowance
 	if err := json.Unmarshal(encoded, &a); err != nil {
 		return Allowance{}, Terms{}, fmt.Errorf("the allowance is not JSON of the expected form: %w", err)
@@ -173,11 +188,7 @@ func DecodeAllowance(encoded []byte) (Allowance, Terms, error) {
 	if err != nil {
 		return Allowance{}, Terms{}, err
 	}
-	canonical, err := a.Encode()
-	if err != nil {
-		return Allowance{}, Terms{}, err
-	}
-	if !bytes.Equal(canonical, encoded) {
+	if !bytes.Equal(a.canonical(), encoded) {
 		return Allowance{}, Terms{}, errors.New("the allowance is not in its one accepted encoding: send the bytes that Allowance.Encode returns")
 	}
 	return a, terms, nil

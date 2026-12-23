@@ -58,7 +58,7 @@ func allowanceFor(t *testing.T, id string) (contract.Allowance, string) {
 		t.Fatal(err)
 	}
 	return contract.Allowance{
-		Schema: contract.AllowanceSchema, RunID: id, RunTokenDigest: contract.RunTokenDigest(token), Lane: "agents",
+		Schema: contract.AllowanceSchema, Run: contract.Run{ID: id, TokenDigest: contract.RunTokenDigest(token)}, Lane: "agents",
 		ModelAPIs:      []contract.ModelAPIAccess{{API: contract.AnthropicMessages, KeyName: "dev", Models: []string{model}}},
 		MaxRunSpendUSD: "5.00", EndsAt: "2026-12-23T13:00:00Z",
 	}, token
@@ -153,9 +153,9 @@ func TestTheLinesOfALedger(t *testing.T) {
 	third := f.reserve(usd)
 	third.End(Outcome{Status: 502, Refusal: "vendor_unreachable", Charge: usd, EndsAllowance: "a reason"})
 
-	want := `{"schema":{"name":"execution-substrate.model-spend-ledger","version":"v1"},"run_id":"run-0123456789abcdef","lane":"agents"}
+	want := `{"schema":{"name":"execution-substrate.model-spend-ledger","version":"v1"},"run":{"id":"run-0123456789abcdef"},"lane":"agents"}
 {"event":"reserved","request":1,"started_at":"2026-12-23T12:00:00Z","model_api":"anthropic-messages","path":"/v1/messages","model":"claude-sonnet-5-5","request_bytes":100,"reserved_usd":"2.000000000"}
-{"event":"ended","request":1,"duration_ms":2500,"status":200,"response_bytes":321,"vendor_model":"claude-sonnet-5-5-20261001","vendor_request_id":"req_1","tokens":{"input_tokens":1,"cache_write_5m_tokens":2,"cache_write_1h_tokens":3,"cache_read_tokens":4,"output_tokens":5},"charged_usd":"0.250000000"}
+{"event":"ended","request":1,"duration_ms":2500,"status":200,"response_bytes":321,"vendor":{"model":"claude-sonnet-5-5-20261001","request_id":"req_1"},"tokens":{"input_tokens":1,"cache_write_5m_tokens":2,"cache_write_1h_tokens":3,"cache_read_tokens":4,"output_tokens":5},"charged_usd":"0.250000000"}
 {"event":"refused","request":2,"started_at":"2026-12-23T12:00:02Z","duration_ms":0,"request_bytes":0,"status":400,"refusal":"request_not_supported"}
 {"event":"reserved","request":3,"started_at":"2026-12-23T12:00:02Z","model_api":"anthropic-messages","path":"/v1/messages","model":"claude-sonnet-5-5","request_bytes":100,"reserved_usd":"1.000000000"}
 {"event":"ended","request":3,"duration_ms":0,"status":502,"refusal":"vendor_unreachable","response_bytes":0,"charged_usd":"1.000000000","ends_allowance":"a reason"}
@@ -273,7 +273,7 @@ func TestWhichTokenIsAccepted(t *testing.T) {
 		}
 	}
 	request := f.begin()
-	if request.Allowance().RunID != runID || !request.Start().Equal(f.clock.now()) || !request.EndsAt().Equal(f.clock.now().Add(time.Hour)) {
+	if request.Allowance().Run.ID != runID || !request.Start().Equal(f.clock.now()) || !request.EndsAt().Equal(f.clock.now().Add(time.Hour)) {
 		t.Errorf("request of %+v from %v to %v", request.Allowance(), request.Start(), request.EndsAt())
 	}
 	if strings.Count(f.ledger(), "\n") != 1 {
@@ -593,10 +593,10 @@ func TestVendorTextThatIsNotPlainIsLeftOut(t *testing.T) {
 	f.reserve(usd).End(Outcome{Status: 200, VendorModel: "a\"b", VendorRequestID: strings.Repeat("r", 129)})
 	f.reserve(usd).End(Outcome{Status: 200, VendorModel: strings.Repeat("m", 128), VendorRequestID: "req_A-1.b:2"})
 	lines := strings.Split(f.ledger(), "\n")
-	if strings.Contains(lines[2], "vendor_") {
+	if strings.Contains(lines[2], "vendor") {
 		t.Errorf("line: %s", lines[2])
 	}
-	if !strings.Contains(lines[4], `"vendor_model":"`+strings.Repeat("m", 128)+`","vendor_request_id":"req_A-1.b:2"`) {
+	if !strings.Contains(lines[4], `"vendor":{"model":"`+strings.Repeat("m", 128)+`","request_id":"req_A-1.b:2"}`) {
 		t.Errorf("line: %s", lines[4])
 	}
 }
@@ -612,7 +612,7 @@ func TestTheLongestLineFits(t *testing.T) {
 		{Event: eventReserved, Request: MaxRequests, StartedAt: "2026-12-23T12:00:00Z", ModelAPI: contract.AnthropicMessages, Path: "/v1/messages", Model: strings.Repeat("m", 128), RequestBytes: &bytes, ReservedUSD: &most},
 		{
 			Event: eventEnded, Request: MaxRequests, DurationMS: &duration, Status: 999, Refusal: "spend_record_unavailable", ResponseBytes: &bytes,
-			VendorModel: strings.Repeat("m", 128), VendorRequestID: strings.Repeat("r", 128),
+			Vendor:     &vendorAnswer{Model: strings.Repeat("m", 128), RequestID: strings.Repeat("r", 128)},
 			Tokens:     &contract.TokenCounts{Input: 1e9, CacheWrite5m: 1e9, CacheWrite1h: 1e9, CacheRead: 1e9, Output: 1e9},
 			ChargedUSD: &most, EndsAllowance: "unknown price: server_tool_use",
 		},
@@ -649,7 +649,7 @@ func TestPutTakesOneAllowanceForARun(t *testing.T) {
 		t.Fatalf("another one: %v, %v", created, err)
 	}
 	invalid := same
-	invalid.RunID = "../x"
+	invalid.Run.ID = "../x"
 	if created, err := f.store.Put(invalid); err == nil || created {
 		t.Fatalf("an invalid one: %v, %v", created, err)
 	}
@@ -669,7 +669,7 @@ func TestAPutThatACrashCutOffCanBeSentAgain(t *testing.T) {
 	f := newFixture(t)
 	allowance, token := allowanceFor(t, "run-00000000000000aa")
 	// The ledger is there and the allowance is not.
-	folder := filepath.Join(f.folder, "runs", allowance.RunID)
+	folder := filepath.Join(f.folder, "runs", allowance.Run.ID)
 	if err := os.Mkdir(folder, 0o700); err != nil {
 		t.Fatal(err)
 	}

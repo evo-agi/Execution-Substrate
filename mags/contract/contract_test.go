@@ -12,8 +12,7 @@ var testNow = time.Date(2026, time.December, 23, 12, 0, 0, 0, time.UTC)
 func testAllowance() Allowance {
 	return Allowance{
 		Schema:         AllowanceSchema,
-		RunID:          "run-0123456789abcdef",
-		RunTokenDigest: "sha256:" + strings.Repeat("0a", 32),
+		Run:            Run{ID: "run-0123456789abcdef", TokenDigest: "sha256:" + strings.Repeat("0a", 32)},
 		Lane:           "agents",
 		ModelAPIs:      []ModelAPIAccess{{API: AnthropicMessages, KeyName: "dev", Models: []string{"claude-sonnet-5-5", "claude-haiku-5-5"}}},
 		MaxRunSpendUSD: "5.00",
@@ -30,7 +29,7 @@ func TestAnAllowanceHasOneEncoding(t *testing.T) {
 		t.Fatal(err)
 	}
 	const document = `{"schema":{"name":"execution-substrate.model-access-allowance","version":"v1"},` +
-		`"run_id":"run-0123456789abcdef","run_token_digest":"sha256:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",` +
+		`"run":{"id":"run-0123456789abcdef","token_digest":"sha256:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"},` +
 		`"lane":"agents","model_apis":[{"api":"anthropic-messages","key_name":"dev","models":["claude-sonnet-5-5","claude-haiku-5-5"]}],` +
 		`"max_run_spend_usd":"5.00","ends_at":"2026-12-23T13:00:00Z"}`
 	if string(encoded) != document {
@@ -40,7 +39,7 @@ func TestAnAllowanceHasOneEncoding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.RunID != want.RunID || got.ModelAPIs[0].Models[1] != "claude-haiku-5-5" {
+	if got.Run != want.Run || got.ModelAPIs[0].Models[1] != "claude-haiku-5-5" {
 		t.Fatalf("DecodeAllowance = %+v", got)
 	}
 	if terms.MaxRunSpend != 5_000_000_000 || !terms.EndsAt.Equal(testNow.Add(time.Hour)) {
@@ -70,12 +69,12 @@ func TestAnAllowanceIsRefusedForEachBadValue(t *testing.T) {
 	for name, change := range map[string]func(*Allowance){
 		"schema name":         func(a *Allowance) { a.Schema.Name = "other" },
 		"schema version":      func(a *Allowance) { a.Schema.Version = "v2" },
-		"no run ID":           func(a *Allowance) { a.RunID = "" },
-		"path as run ID":      func(a *Allowance) { a.RunID = "../0123456789abcdef" },
-		"long run ID":         func(a *Allowance) { a.RunID += "0" },
-		"line after run ID":   func(a *Allowance) { a.RunID += "\n" },
-		"digest without name": func(a *Allowance) { a.RunTokenDigest = strings.Repeat("0a", 32) },
-		"short digest":        func(a *Allowance) { a.RunTokenDigest = "sha256:0a" },
+		"no run ID":           func(a *Allowance) { a.Run.ID = "" },
+		"path as run ID":      func(a *Allowance) { a.Run.ID = "../0123456789abcdef" },
+		"long run ID":         func(a *Allowance) { a.Run.ID += "0" },
+		"line after run ID":   func(a *Allowance) { a.Run.ID += "\n" },
+		"digest without name": func(a *Allowance) { a.Run.TokenDigest = strings.Repeat("0a", 32) },
+		"short digest":        func(a *Allowance) { a.Run.TokenDigest = "sha256:0a" },
 		"lane":                func(a *Allowance) { a.Lane = "Agents" },
 		"no lane":             func(a *Allowance) { a.Lane = "" },
 		"no model API":        func(a *Allowance) { a.ModelAPIs = nil },
@@ -96,6 +95,29 @@ func TestAnAllowanceIsRefusedForEachBadValue(t *testing.T) {
 		if encoded, err := allowance.Encode(); err == nil {
 			t.Errorf("%s: accepted as %s", name, encoded)
 		}
+	}
+}
+
+func TestTheLongestAllowance(t *testing.T) {
+	t.Parallel()
+
+	allowance := testAllowance()
+	room := MaxAllowanceBytes - len(allowance.canonical())
+	allowance.ModelAPIs[0].Models[0] += strings.Repeat("m", room)
+	encoded, err := allowance.Encode()
+	if err != nil || len(encoded) != MaxAllowanceBytes {
+		t.Fatalf("%d bytes, %v", len(encoded), err)
+	}
+	if _, _, err := DecodeAllowance(encoded); err != nil {
+		t.Error(err)
+	}
+	allowance.ModelAPIs[0].Models[0] += "m"
+	const want = "the allowance takes 16385 bytes, more than 16384: list fewer models"
+	if _, err := allowance.Encode(); err == nil || err.Error() != want {
+		t.Errorf("encoded: %v", err)
+	}
+	if _, _, err := DecodeAllowance(allowance.canonical()); err == nil || err.Error() != want {
+		t.Errorf("decoded: %v", err)
 	}
 }
 

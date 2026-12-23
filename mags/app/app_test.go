@@ -153,7 +153,7 @@ func allow(t *testing.T, client *http.Client, address, lane string) string {
 		t.Fatal(err)
 	}
 	encoded, err := contract.Allowance{
-		Schema: contract.AllowanceSchema, RunID: runID, RunTokenDigest: contract.RunTokenDigest(token), Lane: lane,
+		Schema: contract.AllowanceSchema, Run: contract.Run{ID: runID, TokenDigest: contract.RunTokenDigest(token)}, Lane: lane,
 		ModelAPIs:      []contract.ModelAPIAccess{{API: contract.AnthropicMessages, KeyName: "dev", Models: []string{"claude-sonnet-5-5"}}},
 		MaxRunSpendUSD: "5.00", EndsAt: contract.FormatTime(time.Now().Add(time.Hour)),
 	}.Encode()

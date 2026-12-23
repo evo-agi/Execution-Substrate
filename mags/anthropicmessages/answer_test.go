@@ -105,6 +105,7 @@ func TestCacheWritesByLifetime(t *testing.T) {
 		// A total above its parts is not lost.
 		`"input_tokens":1,"cache_creation_input_tokens":12,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":6}`: {Input: 1, CacheWrite5m: 6, CacheWrite1h: 6, Output: 2},
 		`"input_tokens":0,"cache_read_input_tokens":9`: {CacheRead: 9, Output: 2},
+		`"cache_creation_input_tokens":9`:              {CacheWrite5m: 9, Output: 2},
 	} {
 		reading := read(t, withUsage(usage))
 		if reading.Tokens == nil || *reading.Tokens != want || reading.Unclear != "" || reading.UnknownPrice != "" {
@@ -118,7 +119,7 @@ func withUsage(usage string) string {
 		`data: {"type":"message_delta","usage":{"output_tokens":2}}` + "\n\n" + stopEvent
 }
 
-func TestAnAnswerThatDoesNotSettleItsCost(t *testing.T) {
+func TestAnAnswerThatDoesNotComeToItsEnd(t *testing.T) {
 	t.Parallel()
 
 	for name, test := range map[string]struct{ text, want string }{
@@ -126,6 +127,7 @@ func TestAnAnswerThatDoesNotSettleItsCost(t *testing.T) {
 		"broken off":                {startEvent + textEvents, "broke off"},
 		"no blank line at end":      {strings.TrimSuffix(answer, "\n"), "broke off"},
 		"no stop":                   {startEvent + textEvents + deltaEvent, "broke off"},
+		"an error document":         {`{"type":"error","error":{"type":"api_error","message":"x"}}`, "broke off"},
 		"no final counts":           {startEvent + textEvents + stopEvent, "final counts"},
 		"final counts are null":     {startEvent + `data: {"type":"message_delta","usage":{"output_tokens":null}}` + "\n\n" + stopEvent, "final counts"},
 		"a delta without usage":     {startEvent + `data: {"type":"message_delta"}` + "\n\n" + stopEvent, "final counts"},
@@ -134,31 +136,63 @@ func TestAnAnswerThatDoesNotSettleItsCost(t *testing.T) {
 		"two starts":                {startEvent + startEvent + deltaEvent + stopEvent, "start that MAGS cannot read"},
 		"an error":                  {startEvent + textEvents + "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n" + deltaEvent + stopEvent, "error"},
 		"not JSON":                  {startEvent + "data: {\n\n" + deltaEvent + stopEvent, "not JSON"},
+		"an event of one byte":      {startEvent + "data:x\n\n" + deltaEvent + stopEvent, "not JSON"},
 		"a start of another form":   {`data: {"type":"message_start","message":[]}` + "\n\n" + deltaEvent + stopEvent, "start that MAGS cannot read"},
 		"usage of another form":     {startEvent + `data: {"type":"message_delta","usage":[]}` + "\n\n" + stopEvent, "counts that MAGS cannot read"},
-		"an error document":         {`{"type":"error","error":{"type":"api_error","message":"x"}}`, "broke off"},
-		"an endless event":          {startEvent + "data: " + strings.Repeat("x", maxEventBytes) + "\n\n" + deltaEvent + stopEvent, "too long"},
 		"an endless event in lines": {startEvent + strings.Repeat("data: "+strings.Repeat("x", 1<<20)+"\n", 5) + "\n" + deltaEvent + stopEvent, "too long"},
-		"no input at all":           {withUsage(`"input_tokens":0`), "no count of its input"},
-		"no input count":            {withUsage(``), "no count of its input"},
-		"no model":                  {strings.Replace(answer, `"model":"claude-sonnet-5-5",`, "", 1), "names no model"},
-		"a negative count":          {withUsage(`"input_tokens":-1`), `"input_tokens"`},
-		"a broken count":            {withUsage(`"input_tokens":1.5`), `"input_tokens"`},
-		"a count as text":           {withUsage(`"input_tokens":"1"`), `"input_tokens"`},
-		"a huge count":              {withUsage(`"input_tokens":1000000001`), `"input_tokens"`},
-		"a negative cache count":    {withUsage(`"input_tokens":1,"cache_creation":{"ephemeral_1h_input_tokens":-5}`), "ephemeral_1h_input_tokens"},
-		"cache writes as a list":    {withUsage(`"input_tokens":1,"cache_creation":[1]`), `"cache_creation"`},
-		"iterations as a number":    {withUsage(`"input_tokens":1,"iterations":3`), `"iterations"`},
-		"tool uses as a number":     {withUsage(`"input_tokens":1,"server_tool_use":3`), `"server_tool_use"`},
-		"a new count":               {withUsage(`"input_tokens":1,"new_tokens":3`), `"new_tokens"`},
 	} {
-		reading := read(t, test.text)
-		if !strings.Contains(reading.Unclear, test.want) {
-			t.Errorf("%s: %q, want %q", name, reading.Unclear, test.want)
+		// Whatever follows, the counts stay unread and the answer has no end.
+		meter := NewMeter(testModel)
+		_, _ = meter.Write([]byte(test.text))
+		if reading := meter.Reading(); !strings.Contains(reading.Unclear, test.want) || reading.Tokens != nil || meter.Complete() {
+			t.Errorf("%s: %+v, complete %v, want %q", name, reading, meter.Complete(), test.want)
 		}
 	}
-	if reading := read(t, startEvent+textEvents+deltaEvent); reading.Tokens != nil || reading.VendorModel != testModel {
+	if reading := read(t, startEvent); reading.VendorModel != testModel {
 		t.Errorf("an answer without its end: %+v", reading)
+	}
+}
+
+// An event of 4 MiB is read, and one of a byte more is not.
+func TestTheLongestEvent(t *testing.T) {
+	t.Parallel()
+
+	const head, tail = `data:{"type":"ping","x":"`, `"}`
+	event := head + strings.Repeat("x", 4<<20-len(head)-len(tail)) + tail
+	if reading := read(t, startEvent+event+"\n\n"+deltaEvent+stopEvent); reading.Unclear != "" || reading.Tokens == nil {
+		t.Errorf("4 MiB: %+v", reading)
+	}
+	if reading := read(t, startEvent+event+" \n\n"+deltaEvent+stopEvent); !strings.Contains(reading.Unclear, "too long") || reading.Tokens != nil {
+		t.Errorf("4 MiB and a byte: %+v", reading)
+	}
+}
+
+func TestCountsThatMAGSCannotRead(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct{ text, want string }{
+		"no input at all":        {withUsage(`"input_tokens":0`), "no count of its input"},
+		"no input count":         {withUsage(``), "no count of its input"},
+		"no model":               {strings.Replace(answer, `"model":"claude-sonnet-5-5",`, "", 1), "names no model"},
+		"no model and no count":  {strings.Replace(withUsage(`"input_tokens":-1`), `"model":"claude-sonnet-5-5",`, "", 1), `"input_tokens"`},
+		"a negative count":       {withUsage(`"input_tokens":-1`), `"input_tokens"`},
+		"a broken count":         {withUsage(`"input_tokens":1.5`), `"input_tokens"`},
+		"a count as text":        {withUsage(`"input_tokens":"1"`), `"input_tokens"`},
+		"a huge count":           {withUsage(`"input_tokens":1000000001`), `"input_tokens"`},
+		"a negative cache count": {withUsage(`"input_tokens":1,"cache_creation":{"ephemeral_1h_input_tokens":-5}`), "ephemeral_1h_input_tokens"},
+		"cache writes as a list": {withUsage(`"input_tokens":1,"cache_creation":[1]`), `"cache_creation"`},
+		"iterations as a number": {withUsage(`"input_tokens":1,"iterations":3`), `"iterations"`},
+		"tool uses as a number":  {withUsage(`"input_tokens":1,"server_tool_use":3`), `"server_tool_use"`},
+		"a new count":            {withUsage(`"input_tokens":1,"new_tokens":3`), `"new_tokens"`},
+	} {
+		// The answer is complete, and a count that MAGS cannot read is none.
+		reading := read(t, test.text)
+		if !strings.Contains(reading.Unclear, test.want) || reading.Tokens == nil || reading.Tokens.Input > 25 || reading.Tokens.CacheWrite1h != 0 {
+			t.Errorf("%s: %q, tokens %+v, want %q", name, reading.Unclear, reading.Tokens, test.want)
+		}
+	}
+	if reading := read(t, withUsage(`"input_tokens":1000000000`)); reading.Unclear != "" || reading.Tokens.Input != 1_000_000_000 {
+		t.Errorf("the largest count: %+v", reading)
 	}
 }
 
@@ -188,7 +222,7 @@ func TestAnAnswerWithAPriceThatTheTableDoesNotHold(t *testing.T) {
 	for _, usage := range []string{
 		`"service_tier":null`, `"speed":null`, `"inference_geo":"not_available"`, `"inference_geo":""`, `"iterations":[]`, `"iterations":null`,
 		`"iterations":[{"type":"message","input_tokens":1}]`, `"server_tool_use":null`, `"server_tool_use":{"web_search_requests":0}`, `"fallback_credit":null`,
-		`"cache_creation":{"ephemeral_1d_input_tokens":0}`, `"new_tokens":0`, `"new_details":{}`,
+		`"cache_creation":{"ephemeral_1d_input_tokens":0}`, `"new_tokens":0`, `"new_details":{}`, `"new_list":[]`, `"new_flag":false`,
 	} {
 		if reading := read(t, withUsage(`"input_tokens":1,`+usage)); reading.UnknownPrice != "" || reading.Unclear != "" {
 			t.Errorf("%s: %+v", usage, reading)

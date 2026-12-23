@@ -118,11 +118,11 @@ func Check(document []byte, shape Shape) (Facts, error) {
 func (w *walk) next() (json.Token, error) {
 	token, err := w.decoder.Token()
 	if err != nil {
+		// Not after Valid, unless the two disagree.
 		return nil, errors.New("the body is not one JSON document")
 	}
-	if text, ok := token.(string); ok {
-		w.facts.TextBytes += normalizedGrowth(text)
-	}
+	text, _ := token.(string)
+	w.facts.TextBytes += normalizedGrowth(text)
 	return token, nil
 }
 
@@ -331,11 +331,8 @@ func (True) check(_ *walk, at string, token json.Token) error {
 }
 
 func (c Count) check(w *walk, at string, token json.Token) error {
-	number, ok := token.(json.Number)
-	digits := string(number)
-	if !ok || strings.Trim(digits, "0123456789") != "" || len(digits) > 18 {
-		return fmt.Errorf("%s must be a whole number from 1 to %d, in digits", at, c.Max)
-	}
+	// Int64 takes no fraction and no exponent.
+	number, _ := token.(json.Number)
 	value, err := number.Int64()
 	if err != nil || value < 1 || value > c.Max {
 		return fmt.Errorf("%s must be a whole number from 1 to %d, in digits", at, c.Max)

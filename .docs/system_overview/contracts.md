@@ -1624,8 +1624,8 @@ model API and how much it may spend, before the run starts.
 
 - `PUT /v1/allowances/{run_id}`, with the fields and the answers of
   `.docs/system_overview/egress_lanes.md`, section 7. An error answer is the
-  JSON object `{"error": "<one line>"}`, and an answer of `200` or `201` is
-  `{"run_id": "<run ID>"}`.
+  JSON object `{"error": "<one line>"}`, and an answer of `200` or `201` has
+  no body.
 - `GET /health`, whose `additional_properties.lanes` holds, for each lane, its
   `name` and `refused_run_tokens`: how many requests its door has refused for
   their run token since MAGS started.

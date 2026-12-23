@@ -60,25 +60,25 @@ func (r *run) load() error {
 		return r.damaged(err)
 	}
 	if err != nil {
-		return &RecordError{err: fmt.Errorf("read the ledger of %s: %w", r.allowance.RunID, err)}
+		return &RecordError{err: fmt.Errorf("read the ledger of %s: %w", r.allowance.Run.ID, err)}
 	}
-	sums, whole, err := readLedger(content, r.allowance.RunID, r.allowance.Lane)
+	sums, whole, err := readLedger(content, r.allowance.Run.ID, r.allowance.Lane)
 	if err != nil {
 		return r.damaged(err)
 	}
 	if err := durable.ReplaceFile(path, whole); err != nil {
-		return &RecordError{err: fmt.Errorf("write the ledger of %s: %w", r.allowance.RunID, err)}
+		return &RecordError{err: fmt.Errorf("write the ledger of %s: %w", r.allowance.Run.ID, err)}
 	}
 	ledger, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return &RecordError{err: fmt.Errorf("open the ledger of %s: %w", r.allowance.RunID, err)}
+		return &RecordError{err: fmt.Errorf("open the ledger of %s: %w", r.allowance.Run.ID, err)}
 	}
 	r.ledger, r.account = ledger, sums
 	return nil
 }
 
 func (r *run) damaged(reason error) error {
-	r.damage = &RecordError{Permanent: true, err: fmt.Errorf("the ledger of %s is damaged: %w", r.allowance.RunID, reason)}
+	r.damage = &RecordError{Permanent: true, err: fmt.Errorf("the ledger of %s is damaged: %w", r.allowance.Run.ID, reason)}
 	log.Printf("mags: %v", r.damage)
 	return r.damage
 }
@@ -94,7 +94,7 @@ func (r *run) write(l line) error {
 	}
 	if err != nil {
 		r.closeLedger()
-		return &RecordError{err: fmt.Errorf("write the ledger of %s: %w", r.allowance.RunID, err)}
+		return &RecordError{err: fmt.Errorf("write the ledger of %s: %w", r.allowance.Run.ID, err)}
 	}
 	return r.account.apply(l)
 }
@@ -241,7 +241,7 @@ func (q *Request) End(outcome Outcome) {
 	if err := r.write(line{
 		Event: eventEnded, Request: q.number,
 		DurationMS: q.duration(), Status: outcome.Status, Refusal: outcome.Refusal, ResponseBytes: &outcome.Bytes,
-		VendorModel: recordableVendorText(outcome.VendorModel), VendorRequestID: recordableVendorText(outcome.VendorRequestID),
+		Vendor: recordableVendor(outcome.VendorModel, outcome.VendorRequestID),
 		Tokens: outcome.Tokens, ChargedUSD: &outcome.Charge, EndsAllowance: outcome.EndsAllowance,
 	}); err != nil {
 		log.Printf("mags: a reservation stays open: %v", err)
