@@ -832,7 +832,7 @@ func TestWorkloadZoneVaultBlobReadinessReportsCABundleState(t *testing.T) {
 			"jwt_audience":  "vault",
 			"ca_bundle_pem": string(caPEM),
 		},
-	})))
+	})), "200")
 	if err != nil {
 		t.Fatalf("expected workload-zone Vault blob readiness to pass: %v output=%s", err, output)
 	}
@@ -845,7 +845,7 @@ func TestWorkloadZoneVaultBlobReadinessRejectsInvalidCABundle(t *testing.T) {
 	repoRoot := executionPlatformRepoRoot(t)
 	rootDir := t.TempDir()
 
-	output, err := runWorkloadZoneVaultBlobReadinessWithFakeCurl(t, repoRoot, rootDir, `{"vault_config":{"address":"https://vault.internal:8200","auth_mount":"jwt","auth_role":"service_execution","jwt_audience":"vault","ca_bundle_pem":"not pem"}}`)
+	output, err := runWorkloadZoneVaultBlobReadinessWithFakeCurl(t, repoRoot, rootDir, `{"vault_config":{"address":"https://vault.internal:8200","auth_mount":"jwt","auth_role":"service_execution","jwt_audience":"vault","ca_bundle_pem":"not pem"}}`, "200")
 	if err == nil {
 		t.Fatalf("expected invalid workload-zone Vault CA bundle to fail, got output=%s", output)
 	}
@@ -854,7 +854,57 @@ func TestWorkloadZoneVaultBlobReadinessRejectsInvalidCABundle(t *testing.T) {
 	}
 }
 
-func runWorkloadZoneVaultBlobReadinessWithFakeCurl(t *testing.T, repoRoot string, rootDir string, blob string) (string, error) {
+func TestWorkloadZoneVaultBlobReadinessRejectsNonUTF8Answer(t *testing.T) {
+	repoRoot := executionPlatformRepoRoot(t)
+	rootDir := t.TempDir()
+	blob := "{\"vault_config\":{\"address\":\"https://v.internal:8200\",\"auth_mount\":\"jwt\",\"auth_role\":\"r\",\"jwt_audience\":\"au" + string([]byte{0xff}) + "d\"}}"
+
+	output, err := runWorkloadZoneVaultBlobReadinessWithFakeCurl(t, repoRoot, rootDir, blob, "200")
+	if err == nil {
+		t.Fatalf("expected a non-UTF-8 blob answer to fail, got output=%s", output)
+	}
+	if !strings.Contains(output, "not valid UTF-8") {
+		t.Fatalf("expected a not valid UTF-8 refusal, got output=%s", output)
+	}
+	if strings.Contains(output, "Traceback") || strings.Contains(output, "ready=true") {
+		t.Fatalf("non-UTF-8 answer produced a traceback or ready result, got output=%s", output)
+	}
+}
+
+func TestWorkloadZoneVaultBlobReadinessAcceptsAccentedUTF8(t *testing.T) {
+	repoRoot := executionPlatformRepoRoot(t)
+	rootDir := t.TempDir()
+	blob := "{\"vault_config\":{\"address\":\"https://v.internal:8200\",\"auth_mount\":\"jwt\",\"auth_role\":\"r\",\"jwt_audience\":\"a\u00fad\"}}"
+
+	output, err := runWorkloadZoneVaultBlobReadinessWithFakeCurl(t, repoRoot, rootDir, blob, "200")
+	if err != nil {
+		t.Fatalf("expected a valid UTF-8 blob answer to pass: %v output=%s", err, output)
+	}
+	if !strings.Contains(output, "ready=true") {
+		t.Fatalf("expected ready=true for a valid UTF-8 blob answer, got output=%s", output)
+	}
+}
+
+func TestWorkloadZoneVaultBlobReadinessRequiresStatus200(t *testing.T) {
+	repoRoot := executionPlatformRepoRoot(t)
+	blob := "{\"vault_config\":{\"address\":\"https://v.internal:8200\",\"auth_mount\":\"jwt\",\"auth_role\":\"r\",\"jwt_audience\":\"a\u00fad\"}}"
+	for _, status := range []string{"201", "302", "503"} {
+		t.Run(status, func(t *testing.T) {
+			output, err := runWorkloadZoneVaultBlobReadinessWithFakeCurl(t, repoRoot, t.TempDir(), blob, status)
+			if err == nil {
+				t.Fatalf("expected status %s to be refused, got output=%s", status, output)
+			}
+			if !strings.Contains(output, "HTTP "+status) {
+				t.Fatalf("expected the refusal to name HTTP %s, got output=%s", status, output)
+			}
+			if strings.Contains(output, "ready=true") {
+				t.Fatalf("status %s reported ready=true: %s", status, output)
+			}
+		})
+	}
+}
+
+func runWorkloadZoneVaultBlobReadinessWithFakeCurl(t *testing.T, repoRoot string, rootDir string, blob string, status string) (string, error) {
 	t.Helper()
 
 	esConfigPath := writeJSONConfigFile(t, rootDir, "es-runtime-config.json", map[string]any{
@@ -884,8 +934,16 @@ done
 printf '%s' "$FAKE_ARS_BLOB"
 if [ -n "$wformat" ]; then
   http_code='%{http_code}'
-  printf '%s' "${wformat//"$http_code"/200}"
+  printf '%s' "${wformat//"$http_code"/${FAKE_ARS_STATUS:-200}}"
 fi
+case "${FAKE_ARS_STATUS:-200}" in
+  [0-9]*)
+    if [ "${FAKE_ARS_STATUS:-200}" -ge 400 ]; then
+      echo "curl: (22) The requested URL returned error: ${FAKE_ARS_STATUS}" >&2
+      exit 22
+    fi
+    ;;
+esac
 `))
 	if err := os.Chmod(fakeCurlPath, 0o755); err != nil {
 		t.Fatalf("chmod fake curl: %v", err)
@@ -906,6 +964,7 @@ fi
 		"ARS_READ_CERT="+filepath.Join(rootDir, "client.pem"),
 		"ARS_READ_KEY="+filepath.Join(rootDir, "client.key"),
 		"FAKE_ARS_BLOB="+blob,
+		"FAKE_ARS_STATUS="+status,
 	)
 	output, err := cmd.CombinedOutput()
 	return string(output), err

@@ -453,6 +453,10 @@ def run_command(args):
     return subprocess.run(args, check=False, capture_output=True, text=True)
 
 
+def run_command_bytes(args):
+    return subprocess.run(args, check=False, capture_output=True)
+
+
 def mode_string(mode_bits):
     return format(mode_bits & 0o7777, "04o")
 
@@ -1258,17 +1262,27 @@ def curl_json(url, health_env, cacert_override=""):
     if health_env.get("OPERATOR_KEY"):
         args.extend(["--key", health_env["OPERATOR_KEY"]])
     args.append(url)
-    proc = run_command(args)
-    body, _, code = proc.stdout.rpartition("\n")
-    code = code.strip()
-    if proc.returncode != 0:
-        if len(code) == 3 and code.isdigit() and code != "000":
-            return None, f"HTTP {code}"
-        return None, proc.stderr.strip() or proc.stdout.strip() or f"curl failed for {url}"
+    proc = run_command_bytes(args)
+    body_bytes, _, code_bytes = proc.stdout.rpartition(b"\n")
+    try:
+        code = code_bytes.strip().decode("ascii")
+    except UnicodeDecodeError:
+        code = ""
     if len(code) != 3 or not code.isdigit() or code == "000":
+        code = ""
+    stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+    if proc.returncode != 0:
+        if code and code != "200":
+            return None, f"HTTP {code}"
+        return None, stderr or f"curl failed for {url}"
+    if not code:
         return None, "HTTP status missing"
     if code != "200":
         return None, f"HTTP {code}"
+    try:
+        body = body_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "HTTP 200 answer is not valid UTF-8"
     try:
         return json.loads(body), ""
     except Exception as exc:  # noqa: BLE001

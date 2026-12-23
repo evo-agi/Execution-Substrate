@@ -285,6 +285,7 @@ exit 1
 url=""
 wformat=""
 prev=""
+cutoff=false
 for arg in "$@"; do
   if [ "$prev" = "--write-out" ]; then
     wformat="$arg"
@@ -320,6 +321,7 @@ case "$url" in
       body='{"status":"healthy","ready":true,"service":"execution"}'
     fi
     status="${REMOTE_ALPHA_TEST_CURL_ES_HEALTH_STATUS:-200}"
+    cutoff="${REMOTE_ALPHA_TEST_CURL_ES_HEALTH_CUTOFF:-false}"
     ;;
   https://127.0.0.1:8445/v1/executions:contract)
     if [ "${REMOTE_ALPHA_TEST_CURL_FAIL_CONTRACT:-false}" = "true" ]; then
@@ -338,6 +340,10 @@ printf '%s' "$body"
 if [ -n "$wformat" ]; then
   http_code='%{http_code}'
   printf '%s' "${wformat//"$http_code"/$status}"
+fi
+if [ "$cutoff" = "true" ]; then
+  echo "curl: (18) transfer closed with 1 bytes remaining to read" >&2
+  exit 18
 fi
 case "$status" in
   [0-9]*)
@@ -795,6 +801,7 @@ func TestRemoteAlphaVaultServiceUserMigrationApplyRejectsESHealthStatusOtherThan
 		status      string
 		setBody     bool
 		body        string
+		cutOff      bool
 		wantSummary string
 	}{
 		{name: "201 with a ready answer", status: "201", wantSummary: "HTTP 201"},
@@ -804,6 +811,8 @@ func TestRemoteAlphaVaultServiceUserMigrationApplyRejectsESHealthStatusOtherThan
 		{name: "200 with an answer that is not JSON", status: "200", setBody: true, body: "ok"},
 		{name: "200 with a JSON list", status: "200", setBody: true, body: "[]"},
 		{name: "without a status", status: "missing", wantSummary: "status missing"},
+		{name: "200 with a ready answer that is not valid UTF-8", status: "200", setBody: true, body: "{\"status\":\"healthy\",\"ready\":true,\"service\":\"exec" + string([]byte{0xff}) + "\"}", wantSummary: "not valid UTF-8"},
+		{name: "200 with a ready answer cut off by curl", status: "200", cutOff: true, wantSummary: "curl: (18)"},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
@@ -834,6 +843,9 @@ func TestRemoteAlphaVaultServiceUserMigrationApplyRejectsESHealthStatusOtherThan
 			if tc.setBody {
 				env = append(env, "REMOTE_ALPHA_TEST_CURL_ES_HEALTH_BODY="+tc.body)
 			}
+			if tc.cutOff {
+				env = append(env, "REMOTE_ALPHA_TEST_CURL_ES_HEALTH_CUTOFF=true")
+			}
 			shellBody := fmt.Sprintf(`
 remote_alpha_migrate_vault_service_user_main --apply --summary-path %q --preflight-path %q --backup-root-dir %q --es-config-path %q --healthcheck-env-path %q
 `, summaryPath, preflightPath, fixture.BackupRootDir, fixture.ESConfigPath, fixture.HealthEnvPath)
@@ -852,6 +864,11 @@ remote_alpha_migrate_vault_service_user_main --apply --summary-path %q --preflig
 			if tc.wantSummary != "" {
 				if got := fmt.Sprint(esHealth["summary"]); !strings.Contains(got, tc.wantSummary) {
 					t.Fatalf("es_health summary %q does not name %q", got, tc.wantSummary)
+				}
+			}
+			if tc.cutOff {
+				if got := fmt.Sprint(esHealth["summary"]); strings.Contains(got, "HTTP ") {
+					t.Fatalf("cut-off answer named an HTTP status: %q", got)
 				}
 			}
 		})

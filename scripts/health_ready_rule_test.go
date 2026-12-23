@@ -477,7 +477,7 @@ var healthProbeRule = map[string]struct {
 	// "status": "healthy" exactly when "ready" is true (handleHealth), so
 	// that is the same judgment; the supported-local stand-ins in its tests
 	// answer "status": "ok".
-	"internal/bringup.sh": {4, []string{
+	"internal/bringup.sh": {5, []string{
 		`ready = payload.get("ready") is True` + "\n" + `print(f"{service}: status={status} ready={str(ready).lower()}")` + "\n" + `raise SystemExit(0 if ready else 1)`,
 	}},
 	// Held: its public wrapper exits 2 before any host contact
@@ -563,7 +563,9 @@ func TestEveryHealthProbeInScriptsAppliesTheReadyRule(t *testing.T) {
 // that require HTTP 200. It answers with FAKE_CURL_HEALTH_BODY, when set, or
 // a ready answer, and with FAKE_CURL_HEALTH_STATUS, when set, or 200. It
 // prints what --write-out asks for with %{http_code} replaced, as curl does,
-// and fails a status of 400 or more as --fail-with-body does.
+// and fails a status of 400 or more as --fail-with-body does. With
+// FAKE_CURL_HEALTH_CUT_OFF=1 it writes the answer and status, then breaks off
+// with curl's exit 18 as a truncated transfer does.
 func writeHealthProbeCurlStandIn(t *testing.T, dir string) {
 	t.Helper()
 	writeExecutable(t, dir, "curl", `#!/bin/bash
@@ -588,6 +590,10 @@ printf '%s' "$body"
 if [ -n "$wformat" ] && [ "${FAKE_CURL_HEALTH_OMIT_STATUS:-}" != "1" ]; then
   http_code='%{http_code}'
   printf '%s' "${wformat//"$http_code"/$status}"
+fi
+if [ "${FAKE_CURL_HEALTH_CUT_OFF:-}" = "1" ]; then
+  echo "curl: (18) transfer closed with 3 bytes remaining to read" >&2
+  exit 18
 fi
 case "$status" in
   [0-9]*)
@@ -624,6 +630,7 @@ type healthProbeStatusCase struct {
 	setBody    bool
 	body       string
 	omitStatus bool
+	cutOff     bool
 	wantStatus string
 	wantError  string
 }
@@ -639,6 +646,8 @@ var healthProbeStatusCases = []healthProbeStatusCase{
 	{name: "200 with a JSON list", status: "200", setBody: true, body: `[{"status":"healthy","ready":true}]`, wantStatus: "fail"},
 	{name: "200 with ready as a string", status: "200", setBody: true, body: `{"status":"healthy","ready":"true"}`, wantStatus: "fail"},
 	{name: "200 without a status", status: "200", omitStatus: true, wantStatus: "fail", wantError: "status missing"},
+	{name: "200 with a ready answer that is not valid UTF-8", status: "200", setBody: true, body: "{\"status\":\"healthy\",\"ready\":true,\"service\":\"exec" + string([]byte{0xff}) + "\"}", wantStatus: "fail", wantError: "not valid UTF-8"},
+	{name: "200 with a ready answer cut off by curl", status: "200", cutOff: true, wantStatus: "fail", wantError: "curl: (18)"},
 }
 
 func healthProbeCaseEnv(tc healthProbeStatusCase) []string {
@@ -648,6 +657,9 @@ func healthProbeCaseEnv(tc healthProbeStatusCase) []string {
 	}
 	if tc.omitStatus {
 		env = append(env, "FAKE_CURL_HEALTH_OMIT_STATUS=1")
+	}
+	if tc.cutOff {
+		env = append(env, "FAKE_CURL_HEALTH_CUT_OFF=1")
 	}
 	return env
 }

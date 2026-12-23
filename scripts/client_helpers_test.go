@@ -1,6 +1,7 @@
 package scripts_test
 
 import (
+	"encoding/hex"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -162,6 +163,8 @@ func runClientHelpers(t *testing.T, bash string) {
 			body       string
 			omitStatus bool
 			curlExit   string
+			curlStderr string
+			bodyHex    string
 		}{
 			{name: "201 with a ready answer", status: "201"},
 			{name: "302 with a ready answer", status: "302"},
@@ -172,7 +175,9 @@ func runClientHelpers(t *testing.T, bash string) {
 			{name: "200 with a JSON list", status: "200", setBody: true, body: `[{"status":"ok","ready":true}]`},
 			{name: "200 with ready as a string", status: "200", setBody: true, body: `{"status":"ok","ready":"true"}`},
 			{name: "200 without a status", status: "200", setBody: true, body: "{\"status\":\"ok\",\n\"ready\":true}", omitStatus: true},
+			{name: "200 with a ready answer that is not valid UTF-8", status: "200", bodyHex: hex.EncodeToString([]byte("{\"status\":\"ok\",\"ready\":true,\"service\":\"exec" + string([]byte{0xff}) + "\"}"))},
 			{name: "curl fails", status: "200", curlExit: "7"},
+			{name: "200 with a ready answer cut off by curl", status: "200", curlExit: "18", curlStderr: "curl: (18) transfer closed with 1 bytes remaining to read"},
 		} {
 			tc := tc
 			t.Run(tc.name, func(t *testing.T) {
@@ -188,8 +193,14 @@ func runClientHelpers(t *testing.T, bash string) {
 				if tc.omitStatus {
 					env["STUB_HEALTH_OMIT_STATUS"] = "1"
 				}
+				if tc.bodyHex != "" {
+					env["STUB_HEALTH_BODY_HEX"] = tc.bodyHex
+				}
 				if tc.curlExit != "" {
 					env["STUB_HEALTH_CURL_EXIT"] = tc.curlExit
+				}
+				if tc.curlStderr != "" {
+					env["STUB_HEALTH_STDERR"] = tc.curlStderr
 				}
 				for name, value := range healthEnv {
 					env[name] = value
@@ -204,8 +215,17 @@ func runClientHelpers(t *testing.T, bash string) {
 				if tc.omitStatus {
 					wantOutput(t, run, "status missing")
 				}
+				if tc.bodyHex != "" {
+					wantOutput(t, run, "not valid UTF-8")
+					if strings.Contains(run.output, "Traceback") {
+						t.Fatalf("invalid UTF-8 printed a Python traceback:\n%s", run.output)
+					}
+				}
 				if tc.curlExit != "" {
 					wantOutput(t, run, "health request failed for")
+					if tc.curlStderr != "" {
+						wantOutput(t, run, tc.curlStderr)
+					}
 					if strings.Contains(run.output, "HTTP ") {
 						t.Fatalf("transport failure named an HTTP status:\n%s", run.output)
 					}
