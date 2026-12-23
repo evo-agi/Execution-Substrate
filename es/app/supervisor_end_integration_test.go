@@ -1,0 +1,293 @@
+package app_test
+
+import (
+	"encoding/json"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// supervisorEndScript is the workload of TestSupervisorHandsTheFilesBackHoweverTheRunEnds.
+// It leaves a pipe in its own folder, as a program that is stopped leaves its
+// sockets. MODE says how it goes on. result/ready says that it got there.
+const supervisorEndScript = `#!/bin/sh
+result=/execution/run/result
+echo part > "$result/so-far"
+mkfifo left-behind
+wait_forever() { while :; do sleep 0.1; done; }
+case "$MODE" in
+finish)
+  exit 3
+  ;;
+polite)
+  trap 'echo asked > "$result/asked"; exit 0' TERM
+  : > "$result/ready"
+  wait_forever
+  ;;
+wrapped)
+  # The shell has no trap, so SIGTERM ends it at once. Its program needs a second.
+  sh -c 'trap "sleep 1; echo asked > \"$0/asked\"; exit 0" TERM; : > "$0/ready"; while :; do sleep 0.1; done' "$result"
+  ;;
+stubborn)
+  trap 'echo asked > "$result/asked"' TERM
+  : > "$result/ready"
+  wait_forever
+  ;;
+kill)
+  kill -9 $$
+  ;;
+leftover)
+  # Processes in sessions of their own, which SIGTERM does not end and which
+  # never stop writing.
+  for name in one two three; do
+    setsid sh -c 'trap "" TERM; while :; do echo more; done > "$0"' "$result/$name" &
+  done
+  while [ ! -s "$result/three" ]; do sleep 0.1; done
+  exit 0
+  ;;
+full)
+  # No process or thread can start any more, also none of the supervisor, the
+  # parent of this shell. The last line waits without one.
+  sed -n 's/^Threads:[[:space:]]*//p' "/proc/$PPID/status" > "$result/supervisor-threads"
+  trap '' TERM
+  ( while :; do sleep 1000 & done ) 2>/dev/null
+  read -r nothing < left-behind
+  ;;
+pipe)
+  mkfifo "$result/pipe"
+  ;;
+esac
+`
+
+// TestSupervisorHandsTheFilesBackHoweverTheRunEnds runs ES's supervisor in a
+// container like that of an agent run and ends the run in every way. Each time
+// the files come back with a marker that says how the workload ended, or there
+// is no marker. A run with an identity has its real helper, which gets its
+// token from a stand-in for SPIRE.
+func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
+	requireHealthyDockerDaemon(t)
+	rootDir := newExecutionWorkspaceTempDir(t, "es-run-end-")
+	supervisor, err := os.ReadFile(buildRuntimeSupportBinary(t, rootDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := buildArchiveFromScript(t, supervisorEndScript)
+	spire := startMockWorkloadAPIServer(t, rootDir, mockWorkloadAPIServerOptions{})
+	t.Cleanup(spire.stop)
+
+	docker := func(t *testing.T, arguments ...string) string {
+		t.Helper()
+		output, err := exec.Command("docker", arguments...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("docker %s: %v\n%s", strings.Join(arguments, " "), err, output)
+		}
+		return strings.TrimSpace(string(output))
+	}
+	stop := func(t *testing.T, container string) { docker(t, "kill", "--signal", "TERM", container) }
+
+	for _, test := range []struct {
+		name     string
+		mode     string
+		identity bool
+		// options are the supervisor's, beyond those every run has.
+		options []string
+		// act is what happens to the run once result/ready, or the file that
+		// actAfter names, is there.
+		act      func(t *testing.T, container string)
+		actAfter string
+		exitCode int
+		// end is what the marker says, "" for no marker.
+		end   string
+		asked bool
+		// atLeast and atMost bound the time from the act, or from the start
+		// without one, to the end of the run.
+		atLeast, atMost time.Duration
+	}{
+		{name: "by itself", mode: "finish", exitCode: 3, end: "exited"},
+		{name: "by itself, with an identity", mode: "finish", identity: true, exitCode: 3, end: "exited"},
+		{name: "by itself, with processes left", mode: "leftover", exitCode: 0, end: "exited"},
+		{name: "killed", mode: "kill", exitCode: 137, end: "killed"},
+
+		{name: "time limit", mode: "polite", options: []string{"--timeout-seconds", "2", "--time-to-finish-seconds", "20"},
+			exitCode: 124, end: "timed_out", asked: true, atLeast: 2 * time.Second, atMost: 12 * time.Second},
+		{name: "time limit, the program below a shell finishes", mode: "wrapped", options: []string{"--timeout-seconds", "2", "--time-to-finish-seconds", "20"},
+			exitCode: 124, end: "timed_out", asked: true, atLeast: 3 * time.Second, atMost: 12 * time.Second},
+		{name: "time limit, the workload does not end", mode: "stubborn", options: []string{"--timeout-seconds", "2", "--time-to-finish-seconds", "3"},
+			exitCode: 124, end: "timed_out", asked: true, atLeast: 5 * time.Second, atMost: 15 * time.Second},
+		{name: "time limit at the process limit", mode: "full", options: []string{"--timeout-seconds", "2", "--time-to-finish-seconds", "1"},
+			exitCode: 124, end: "timed_out"},
+
+		{name: "told to stop", mode: "polite", options: []string{"--time-to-finish-seconds", "20"}, act: stop,
+			exitCode: 143, end: "stopped", asked: true, atMost: 10 * time.Second},
+		// Nomad kills a container 5 seconds after it told it to stop, when the
+		// job does not name another time.
+		{name: "told to stop within 5 seconds, the workload does not end", mode: "stubborn",
+			act:      func(t *testing.T, container string) { docker(t, "stop", "--time", "5", container) },
+			exitCode: 143, end: "stopped", asked: true, atLeast: 2 * time.Second},
+		// Then the 5 seconds it has at its time limit shrink to 2.
+		{name: "told to stop after the time limit", mode: "stubborn", options: []string{"--timeout-seconds", "2"}, act: stop, actAfter: "asked",
+			exitCode: 124, end: "timed_out", asked: true, atMost: 3500 * time.Millisecond},
+
+		{name: "the identity helper ends", mode: "polite", identity: true,
+			act: func(t *testing.T, container string) {
+				docker(t, "exec", container, "pkill", "-9", "-f", "es-runtime-support helper$")
+			},
+			exitCode: 1, end: "identity_lost", asked: true, atMost: 10 * time.Second},
+
+		{name: "the files cannot be handed back", mode: "pipe", exitCode: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			folder, err := os.MkdirTemp(rootDir, "run-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			runDir := filepath.Join(folder, "run")
+			platformDir := filepath.Join(runDir, "platform")
+			for _, dir := range []string{platformDir, filepath.Join(folder, "staged")} {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			markerPath := filepath.Join(platformDir, "ownership-normalization.json")
+			for path, file := range map[string]struct {
+				data []byte
+				mode os.FileMode
+			}{
+				filepath.Join(platformDir, "es-runtime-support"):   {supervisor, 0o755},
+				filepath.Join(folder, "staged", "artifact.tar.gz"): {archive, 0o644},
+				// A marker from an earlier start of the run says nothing about
+				// this one.
+				markerPath: {[]byte(`{"workload_end":"earlier"}`), 0o640},
+			} {
+				if err := os.WriteFile(path, file.data, file.mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			arguments := []string{
+				"create", "--init", "--network", "none", "--user", "0:0", "--pids-limit", "40",
+				"--security-opt", "no-new-privileges", "--cap-drop", "all",
+				"--entrypoint", "/execution/run/platform/es-runtime-support",
+				"--volume", runDir + ":/execution/run",
+				"--volume", filepath.Join(folder, "staged") + ":/execution/staged:ro",
+				"--env", "MODE=" + test.mode,
+				"--env", "EXEC_RUN_ID=run-0123456789abcdef",
+				"--env", "EXEC_PLATFORM_STATE_OWNER_SCHEMA=v1",
+				"--env", "EXEC_PLATFORM_STATE_OWNER_UID=" + strconv.Itoa(os.Geteuid()),
+				"--env", "EXEC_PLATFORM_STATE_OWNER_GID=" + strconv.Itoa(os.Getegid()),
+			}
+			for _, capability := range []string{"chown", "dac_override", "fowner", "kill", "setgid", "setpcap", "setuid"} {
+				arguments = append(arguments, "--cap-add", capability)
+			}
+			options := test.options
+			if test.identity {
+				const identityFolder = "/run/es-runtime-identity/run-0123456789abcdef"
+				arguments = append(arguments,
+					"--volume", spire.socketDir+":"+identityFolder+"/internal/source:ro",
+					"--env", "EXEC_WORKLOAD_IDENTITY_ENDPOINT=unix://"+identityFolder+"/identity.sock",
+					"--env", "EXEC_WORKLOAD_VAULT_AUTH_MODE=vault_identity_jwt",
+					"--env", "EXEC_WORKLOAD_VAULT_JWT_AUDIENCE=vault")
+			} else {
+				options = append([]string{"--no-identity"}, options...)
+			}
+			arguments = append(arguments, "alpine:3.20",
+				"supervisor",
+				"--payload-archive", "/execution/staged/artifact.tar.gz",
+				"--work-dir", "/execution/run/work",
+				"--result-dir", "/execution/run/result",
+				"--entrypoint", "/execution/run/work/entrypoint")
+			container := docker(t, append(append(arguments, options...), "--")...)
+			t.Cleanup(func() {
+				_ = exec.Command("docker", "rm", "--force", container).Run()
+				// A run without a marker leaves files of the workload user.
+				_ = exec.Command("docker", "run", "--rm", "--network", "none", "--volume", folder+":/folder", "alpine:3.20",
+					"chown", "-R", strconv.Itoa(os.Geteuid())+":"+strconv.Itoa(os.Getegid()), "/folder").Run()
+			})
+
+			docker(t, "start", container)
+			from := time.Now()
+			if test.act != nil {
+				actAfter := test.actAfter
+				if actAfter == "" {
+					actAfter = "ready"
+				}
+				for deadline := from.Add(30 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+					if _, err := os.Stat(filepath.Join(runDir, "result", actAfter)); err == nil {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("the workload never wrote %s\n%s", actAfter, docker(t, "logs", container))
+					}
+				}
+				from = time.Now()
+				test.act(t, container)
+			}
+			exitCode := docker(t, "wait", container)
+			took := time.Since(from)
+			logs := docker(t, "logs", container)
+			if exitCode != strconv.Itoa(test.exitCode) {
+				t.Fatalf("exit code %s, want %d\n%s", exitCode, test.exitCode, logs)
+			}
+			if took < test.atLeast || test.atMost != 0 && took > test.atMost {
+				t.Errorf("the run took %s to end, want from %s to %s\n%s", took, test.atLeast, test.atMost, logs)
+			}
+
+			data, err := os.ReadFile(markerPath)
+			if test.end == "" {
+				if !os.IsNotExist(err) {
+					t.Fatalf("there is a marker, %s (%v), although the files are not back\n%s", data, err, logs)
+				}
+				return
+			}
+			var marker struct {
+				WorkloadEnd string `json:"workload_end"`
+			}
+			if err != nil || json.Unmarshal(data, &marker) != nil || marker.WorkloadEnd != test.end {
+				t.Fatalf("marker %s (%v), want the end %s\n%s", data, err, test.end, logs)
+			}
+			if part, err := os.ReadFile(filepath.Join(runDir, "result", "so-far")); err != nil || string(part) != "part\n" {
+				t.Errorf("what the workload had written: %q, %v", part, err)
+			}
+			if _, err := os.Stat(filepath.Join(runDir, "result", "asked")); (err == nil) != test.asked {
+				t.Errorf("the workload was asked to finish: %v, want %t", err, test.asked)
+			}
+			if test.mode == "full" {
+				// It runs into the limit only now and then, so count.
+				data, err := os.ReadFile(filepath.Join(runDir, "result", "supervisor-threads"))
+				if threads, convertErr := strconv.Atoi(strings.TrimSpace(string(data))); err != nil || convertErr != nil || threads < 12 || threads > 20 {
+					t.Errorf("the supervisor has %q threads (%v), want from 12, enough for all it does until the run ends, to 20", data, err)
+				}
+			}
+			markerInfo, err := os.Stat(markerPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The marker is the last thing that happens to the files.
+			if err := filepath.WalkDir(runDir, func(path string, entry fs.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				info, err := entry.Info()
+				if err != nil {
+					return err
+				}
+				if owner := info.Sys().(*syscall.Stat_t); int(owner.Uid) != os.Geteuid() || int(owner.Gid) != os.Getegid() {
+					t.Errorf("%s belongs to %d:%d after the run", path, owner.Uid, owner.Gid)
+				}
+				if path != platformDir && info.ModTime().After(markerInfo.ModTime()) {
+					t.Errorf("%s changed after the marker was written", path)
+				}
+				return nil
+			}); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}

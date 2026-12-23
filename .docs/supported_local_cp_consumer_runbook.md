@@ -755,6 +755,12 @@ result reference.
 - the workload wrote output somewhere other than `/execution/run/result`
 - the CP-owned runner did not produce the expected artifact set
 
+`result_cut_off` means that the run was cut off, for example at its time limit
+or by a cancel, so its result may be incomplete. The message says how it ended,
+and `GET /v1/executions/{run_id}/result?allow_cut_off=true` returns what is there.
+`result_lost` means that the run is over and never handed its files back: no
+result can come, so submit the run again.
+
 ES does not fabricate a result bundle from stdout, status, staging metadata, or CP expectations. Logs remain the `GET /v1/executions/{run_id}/logs` surface. Retained results are opaque tar.gz output material, not CP checkpoints, review decisions, or finalization records.
 ES-retained result bundles remain opaque output artifacts owned by ES; CP may
 materialize, review, and finalize their contents semantically, but CP does not
@@ -813,6 +819,6 @@ Route based on the first failed boundary. Do not over-classify a later symptom u
 5. For `control-plane-normal-shell/v1`, confirm the request sets `invocation.annotations["execution_substrate.runtime_profile"]="control-plane-normal-shell/v1"` and the published artifact has `network_access=true`. A `403 network_access_not_granted` means ES configuration has no workload grant for that publisher, ES caller, signer key, artifact type and profile (`.docs/execution_lifecycle/contracts.md`, section 5B).
 6. Confirm the configured profile image exists in the Docker daemon used by Nomad and Nomad's Docker plugin reports `gc.image = false`.
 7. If the workload starts, inspect logs for endpoint/Vault/trust-material failures before treating the issue as submit readiness.
-8. If retained result fetch fails, distinguish `result_unavailable` from `result_not_found`, then check whether the workload wrote result files under `/execution/run/result`.
+8. If retained result fetch fails, distinguish `result_unavailable` (not yet), `result_cut_off`, `result_lost` and `result_not_found`, then check whether the workload wrote result files under `/execution/run/result`.
 
 Use `.runbooks/system/Governed Execution ES System Bring-Up.md` for the broader troubleshooting matrix and diagnostics collection. This runbook is the ES-side CP consumer overlay for that same accepted supported-local surface.

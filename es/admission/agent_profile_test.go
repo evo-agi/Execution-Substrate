@@ -266,11 +266,13 @@ func (run *agentRun) agentJob(t *testing.T, runID string, limits agentRunLimits)
 			"RestartPolicy":    map[string]any{"Attempts": 0, "Mode": "fail", "Interval": 60_000_000_000, "Delay": 10_000_000_000},
 			"ReschedulePolicy": map[string]any{"Attempts": 0, "Unlimited": false, "Delay": 0, "DelayFunction": "constant", "MaxDelay": 0},
 			"Tasks": []any{map[string]any{
-				"Name":      "task",
-				"Driver":    "docker",
-				"User":      "0:0",
-				"LogConfig": map[string]any{"MaxFiles": 10, "MaxFileSizeMB": 10},
-				"Resources": map[string]any{"CPU": limits.cpu, "MemoryMB": limits.memoryMB},
+				"Name":   "task",
+				"Driver": "docker",
+				"User":   "0:0",
+				// The workload's 20 seconds and 10 for the supervisor.
+				"KillTimeout": int64(30_000_000_000),
+				"LogConfig":   map[string]any{"MaxFiles": 10, "MaxFileSizeMB": 10},
+				"Resources":   map[string]any{"CPU": limits.cpu, "MemoryMB": limits.memoryMB},
 				"Env": map[string]any{
 					"APP_MODE":                         "test",
 					"EXEC_ARTIFACT_DIGEST":             identity.ArtifactDigest,
@@ -311,6 +313,7 @@ func (run *agentRun) agentJob(t *testing.T, runID string, limits agentRunLimits)
 						"--entrypoint", "/execution/run/work/entrypoint",
 						"--timeout-seconds", fmt.Sprint(limits.timeoutSeconds),
 						"--no-identity",
+						"--time-to-finish-seconds", "20",
 						"--private-dir", "/execution/run/home",
 						"--private-dir", "/execution/run/tmp",
 						"--closed-dir", "/alloc",

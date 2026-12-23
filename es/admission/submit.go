@@ -260,6 +260,7 @@ func applyAgentContainer(job map[string]any, group map[string]any, task map[stri
 	}
 	// Nomad kills the run at this age even when the supervisor does not.
 	group["MaxRunDuration"] = container.maxRunDuration
+	task["KillTimeout"] = container.killTimeout
 	task["LogConfig"] = map[string]any{"MaxFiles": 10, "MaxFileSizeMB": 10}
 
 	// The supervisor takes the place of the image's entrypoint, and the

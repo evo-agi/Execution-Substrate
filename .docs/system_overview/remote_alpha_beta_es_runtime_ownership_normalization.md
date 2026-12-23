@@ -15,8 +15,9 @@ inspection, staging, mutation, or evidence production.
 
 ## Current ES runtime rule
 
-Ownership-normalization evidence under an execution package may still be read
-by retained-result packaging under its existing bounded validation rules. It
+Ownership-normalization evidence under an execution package is read by
+retained-result packaging: ES keeps no result without it, and takes from it how
+the workload ended (`.docs/execution_lifecycle/contracts.md` section 9). It
 does not authorize staging deletion. Every exclusively created run root is
 retained after claim, whether Submit fails, registration is ambiguous or
 accepted, lifecycle evidence is successful or failed, or result publication is

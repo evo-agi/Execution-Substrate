@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"execution-substrate/es/internal/ownershipnorm"
 )
 
 func TestParseSupervisorArgsReadsTheOptionsOfARunWithoutAnIdentity(t *testing.T) {
@@ -149,7 +151,7 @@ func TestPostWorkloadNormalizationTakesBackPrivateFoldersUnread(t *testing.T) {
 	}
 	cfg.privateDirs = []string{home}
 
-	if err := postWorkloadNormalizationPhase(cfg); err != nil {
+	if err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadExited); err != nil {
 		t.Fatalf("normalize: %v", err)
 	}
 	if info, err := os.Lstat(home); err != nil || info.Mode() != os.ModeDir|0o700 {
@@ -167,7 +169,7 @@ func TestPostWorkloadNormalizationTakesBackPrivateFoldersUnread(t *testing.T) {
 	if err := os.Symlink("/etc", home); err != nil {
 		t.Fatal(err)
 	}
-	if err := postWorkloadNormalizationPhase(cfg); err == nil || !strings.Contains(err.Error(), "take back private workload dir") {
+	if err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadExited); err == nil || !strings.Contains(err.Error(), "take back private workload dir") {
 		t.Fatalf("a link in the folder's place: %v", err)
 	}
 }

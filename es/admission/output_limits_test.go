@@ -162,11 +162,11 @@ func writeNestedFile(t *testing.T, folder string, levels int) {
 	}
 }
 
-// newResultLimitTest is newResultTestService with a run whose result folder
+// newResultLimitTest is newFinishedRunTestService with a run whose result folder
 // exists and is empty.
 func newResultLimitTest(t *testing.T) (*Service, executionLocator, string) {
 	t.Helper()
-	service, locator, layout := newResultTestService(t)
+	service, locator, layout := newFinishedRunTestService(t)
 	if err := os.MkdirAll(layout.resultStageDir, 0o755); err != nil {
 		t.Fatal(err)
 	}

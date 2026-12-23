@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -24,6 +25,7 @@ type preparationService interface {
 	Status(ctx context.Context, runID string) (admission.ExecutionStatusResult, *admission.Error)
 	Logs(ctx context.Context, runID string) (admission.ExecutionLogsResult, *admission.Error)
 	Result(ctx context.Context, runID string) (admission.ExecutionResultBundle, *admission.Error)
+	ResultAllowingCutOff(ctx context.Context, runID string) (admission.ExecutionResultBundle, *admission.Error)
 	Cancel(ctx context.Context, runID string) (admission.ExecutionCancelResult, *admission.Error)
 }
 
@@ -189,7 +191,20 @@ func (s *Server) handleLifecycleGet(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(result.Payload)
 	case "result":
-		bundle, err := s.service.Result(ctx, runID)
+		allowCutOff, queryErr := allowCutOffFromQuery(r.URL.Query())
+		if queryErr != nil {
+			httpx.WriteJSON(w, http.StatusBadRequest, admission.ErrorResponse{
+				Success: false,
+				Error:   queryErr.Error(),
+				Code:    "invalid_request",
+			})
+			return
+		}
+		fetchResult := s.service.Result
+		if allowCutOff {
+			fetchResult = s.service.ResultAllowingCutOff
+		}
+		bundle, err := fetchResult(ctx, runID)
 		if err != nil {
 			httpx.WriteJSON(w, err.Status, admission.ErrorResponse{
 				Success: false,
@@ -200,9 +215,27 @@ func (s *Server) handleLifecycleGet(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", bundle.MediaType)
 		writeOutcomeEvidenceHeaders(w.Header(), bundle.OutcomeEvidence)
+		w.Header().Set(admission.ResultHeaderWorkloadEnd, string(bundle.WorkloadEnd))
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(bundle.Payload)
 	}
+}
+
+// queryAllowCutOff is the query parameter of a result request that also takes
+// the result of a run that was cut off.
+const queryAllowCutOff = "allow_cut_off"
+
+// allowCutOffFromQuery reads queryAllowCutOff. "true" is its only value: a
+// misspelled one must not look like a request for a complete result.
+func allowCutOffFromQuery(query url.Values) (bool, error) {
+	values, given := query[queryAllowCutOff]
+	if !given {
+		return false, nil
+	}
+	if len(values) != 1 || values[0] != "true" {
+		return false, fmt.Errorf("%s must be given once, as %s=true, or left out", queryAllowCutOff, queryAllowCutOff)
+	}
+	return true, nil
 }
 
 func writeOutcomeEvidenceHeaders(header http.Header, evidence admission.ExecutionOutcomeEvidence) {

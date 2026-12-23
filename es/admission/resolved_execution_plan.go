@@ -109,6 +109,7 @@ type resolvedAgentContainer struct {
 	processLimit        int
 	temporaryFilesBytes int64
 	maxRunDuration      int64
+	killTimeout         int64
 }
 
 type resolvedJobEnvelope struct {
@@ -796,6 +797,16 @@ func agentSemanticRuntimeEnvironment(invocation map[string]string, artifactDiges
 // supervisor stops the workload well before Nomad does.
 const agentStartAllowance = 600 * time.Second
 
+// An agent's result can be large, so a run on the agent profile that is told to
+// stop has agentTimeToFinish before the supervisor kills it. Nomad kills the
+// container agentKillTimeout after it told the supervisor to stop: the rest is
+// for the supervisor to hand the run's files back. Nomad caps it at the host's
+// max_kill_timeout, by default also 30 seconds.
+const (
+	agentTimeToFinish = 20 * time.Second
+	agentKillTimeout  = 30 * time.Second
+)
+
 // resolvedJobEnvelopeForProfile returns the job settings of a run on profile:
 // those of defaultResolvedJobEnvelope, and on the agent profile also the
 // agent container.
@@ -807,6 +818,7 @@ func resolvedJobEnvelopeForProfile(profile executionRuntimeProfile) resolvedJobE
 			processLimit:        profile.agent.maxProcesses,
 			temporaryFilesBytes: int64(profile.agent.memoryMB) << 20 / 2,
 			maxRunDuration:      int64(time.Duration(profile.agent.timeoutSeconds)*time.Second + agentStartAllowance),
+			killTimeout:         int64(agentKillTimeout),
 		}
 	}
 	return envelope

@@ -9,6 +9,9 @@ const (
 	OutcomeHeaderProviderTerminalObserved  = "Execution-Substrate-Provider-Terminal-Observed"
 	OutcomeHeaderLifecycleProjectionSource = "Execution-Substrate-Lifecycle-Projection-Source"
 	OutcomeHeaderLifecycleProjectionRev    = "Execution-Substrate-Lifecycle-Projection-Revision"
+	// ResultHeaderWorkloadEnd says on every result how the run's workload
+	// ended (contracts.md section 9).
+	ResultHeaderWorkloadEnd = "Execution-Substrate-Workload-End"
 
 	outcomeEvidenceSourceNomad                 = "nomad"
 	outcomeEvidenceSourceRetainedResultStore   = "es_retained_result_store"

@@ -22,7 +22,7 @@ func TestAlphaCompatibilityModeAcceptsMissingMarker(t *testing.T) {
 }
 
 func TestAlphaCompatibilityModeRejectsInvalidPresentMarker(t *testing.T) {
-	marker := NewNormalizedMarker("run-0123456789abcdef", 123, 456, mustTime(t, "2026-04-25T12:00:00Z"))
+	marker := NewNormalizedMarker("run-0123456789abcdef", 123, 456, WorkloadExited, mustTime(t, "2026-04-25T12:00:00Z"))
 	marker.CompletedAt = "not-a-timestamp"
 
 	if _, err := ValidateState(&marker, ValidationOptions{RunID: marker.RunID}); err == nil {
@@ -31,7 +31,7 @@ func TestAlphaCompatibilityModeRejectsInvalidPresentMarker(t *testing.T) {
 }
 
 func TestValidMarkerWithoutExpectedOwnerReportsTargetOwnerUnverified(t *testing.T) {
-	marker := NewNormalizedMarker("run-0123456789abcdef", 123, 456, mustTime(t, "2026-04-25T12:00:00Z"))
+	marker := NewNormalizedMarker("run-0123456789abcdef", 123, 456, WorkloadExited, mustTime(t, "2026-04-25T12:00:00Z"))
 
 	result, err := ValidateState(&marker, ValidationOptions{RunID: marker.RunID})
 	if err != nil {
@@ -64,7 +64,7 @@ func TestFutureNonRootRequiredModeBlocksMissingMarker(t *testing.T) {
 func TestFutureNonRootRequiredModeBlocksTargetOwnerMismatch(t *testing.T) {
 	expectedUID := 123
 	expectedGID := 456
-	marker := NewNormalizedMarker("run-0123456789abcdef", 999, expectedGID, mustTime(t, "2026-04-25T12:00:00Z"))
+	marker := NewNormalizedMarker("run-0123456789abcdef", 999, expectedGID, WorkloadExited, mustTime(t, "2026-04-25T12:00:00Z"))
 
 	result, err := ValidateState(&marker, ValidationOptions{
 		RunID:         marker.RunID,

@@ -3,14 +3,17 @@ package admission
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/es/internal/ownershipnorm"
 )
 
 func TestStageExecutionInputsSucceedsWithOwnerOnlyStagingRoot(t *testing.T) {
@@ -120,8 +123,8 @@ func TestRuntimeMountExtractionSucceedsWithOwnerOnlyMountStageRoot(t *testing.T)
 	}
 }
 
-func TestRetainTerminalResultPackagesOwnerOnlyReadableResultTreeWithoutNormalizationMarker(t *testing.T) {
-	service, locator, layout := newResultTestService(t)
+func TestRetainTerminalResultPackagesOwnerOnlyReadableResultTree(t *testing.T) {
+	service, locator, layout := newFinishedRunTestService(t)
 
 	mkdirWithMode(t, filepath.Join(layout.resultStageDir, "nested"), 0o700)
 	writeFileWithMode(t, filepath.Join(layout.resultStageDir, "summary.txt"), []byte("ok\n"), 0o600)
@@ -183,7 +186,7 @@ func TestRetainTerminalResultFailsClosedWhenOwnershipNormalizationMarkerIsInvali
 }
 
 func TestResultServesRetainedBundleWhileStageRemains(t *testing.T) {
-	service, locator, layout := newResultTestService(t)
+	service, locator, layout := newFinishedRunTestService(t)
 
 	writeFileWithMode(t, filepath.Join(layout.resultStageDir, "summary.txt"), []byte("retained\n"), 0o600)
 	retained, err := service.retainTerminalResult(locator, testRunSubmitter)
@@ -279,33 +282,38 @@ func TestStatusTerminalSuccessWithValidNormalizationMarkerRetainsResultAndStage(
 	}
 }
 
-func TestStatusTerminalSuccessWithoutNormalizationMarkerRemainsAlphaCompatible(t *testing.T) {
-	fixture := newSyntheticNormalizedRunFixture(t, "run-2222222222222222")
-	fixture.service.nomadClient = terminalSuccessNomadClient(t, fixture.locator.JobID())
-	fixture.writeNormalizedRunState(t, nil)
+// A run that is over without a marker never handed its files back. What lies
+// in its result folder can be half written, so ES keeps none of it, and the
+// answer is final.
+func TestResultOfAFinishedRunWithoutAMarkerIsLost(t *testing.T) {
+	for name, client := range map[string]func(*testing.T, string) *nomadClient{
+		"complete": terminalSuccessNomadClient,
+		"failed":   func(t *testing.T, jobID string) *nomadClient { return terminalFailedNomadClient(t, jobID, 137) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			fixture := newSyntheticNormalizedRunFixture(t, "run-2222222222222222")
+			fixture.service.nomadClient = client(t, fixture.locator.JobID())
+			fixture.writeNormalizedRunState(t, nil)
 
-	status, err := fixture.service.Status(testCallerContext(), fixture.locator.RunID)
-	if err != nil {
-		t.Fatalf("status: %+v", err)
-	}
-	if !status.Terminal || status.Status != executionLifecycleStatusTerminal {
-		t.Fatalf("expected terminal success status, got %+v", status)
-	}
-	requirePathExists(t, fixture.layout.stageRootDir)
-
-	bundle, ok, resultErr := fixture.service.readRetainedResultBundle(fixture.locator, testRunSubmitter)
-	if resultErr != nil {
-		t.Fatalf("read retained result bundle: %+v", resultErr)
-	}
-	if !ok {
-		t.Fatalf("expected retained result bundle in alpha-compatible mode without marker")
-	}
-	entries := readAdmissionResultBundleEntries(t, bundle.Payload)
-	if entries["summary.txt"] != "synthetic-ok\n" {
-		t.Fatalf("unexpected summary entry %q", entries["summary.txt"])
-	}
-	if _, err := os.Stat(fixture.service.retainedNormalizationEvidencePath(fixture.locator)); !os.IsNotExist(err) {
-		t.Fatalf("did not expect preserved normalization evidence without a marker, got %v", err)
+			status, err := fixture.service.Status(testCallerContext(), fixture.locator.RunID)
+			if err != nil {
+				t.Fatalf("status: %+v", err)
+			}
+			if !status.Terminal || status.Status != executionLifecycleStatusTerminal {
+				t.Fatalf("expected terminal status, got %+v", status)
+			}
+			requirePathExists(t, fixture.layout.stageRootDir)
+			for _, read := range []func(context.Context, string) (ExecutionResultBundle, *Error){fixture.service.Result, fixture.service.ResultAllowingCutOff} {
+				bundle, resultErr := read(testCallerContext(), fixture.locator.RunID)
+				if resultErr == nil || resultErr.Status != http.StatusConflict || resultErr.Code != codeResultLost || bundle.Payload != nil {
+					t.Fatalf("a result nobody handed back: bundle of %d bytes, %+v", len(bundle.Payload), resultErr)
+				}
+			}
+			if _, err := os.Lstat(fixture.service.retainedResultRunDir(fixture.locator)); !os.IsNotExist(err) {
+				t.Fatalf("ES kept something of a lost result: %v", err)
+			}
+			requirePathExists(t, filepath.Join(fixture.layout.resultStageDir, "summary.txt"))
+		})
 	}
 }
 
@@ -315,15 +323,7 @@ func TestResultFailsClosedWhenPreservedNormalizationEvidenceIsInvalid(t *testing
 	resultDir := service.retainedResultRunDir(locator)
 	mkdirWithMode(t, resultDir, retainedResultRunDirMode)
 	writeFileWithMode(t, service.retainedResultBundlePath(locator), []byte("already retained"), retainedResultBundleFileMode)
-	writeOwnershipNormalizationMarker(t, resultDir, ownershipNormalizationMarker{
-		SchemaVersion:   ownershipNormalizationMarkerSchemaVersion,
-		Status:          ownershipNormalizationMarkerStatus,
-		RunID:           "run-deadbeefdeadbeef",
-		TargetUID:       intPtr(os.Getuid()),
-		TargetGID:       intPtr(os.Getgid()),
-		PathsNormalized: append([]string(nil), ownershipNormalizationRequiredPaths...),
-		CompletedAt:     "2026-04-25T12:00:00Z",
-	}, retainedNormalizationEvidenceFileMode)
+	writeOwnershipNormalizationMarker(t, resultDir, validOwnershipNormalizationMarker("run-deadbeefdeadbeef"), retainedNormalizationEvidenceFileMode)
 
 	withSubmitterJob(t, service)
 	_, err := service.Result(testCallerContext(), locator.RunID)
@@ -500,7 +500,7 @@ func TestStatusTerminalCanceledWithInvalidNormalizationMarkerRetainsStageRootAnd
 }
 
 func TestRetainTerminalResultFailsClosedWhenResultTreeIsUnreadable(t *testing.T) {
-	service, locator, layout := newResultTestService(t)
+	service, locator, layout := newFinishedRunTestService(t)
 
 	mkdirWithMode(t, layout.resultStageDir, 0o700)
 	writeFileWithMode(t, filepath.Join(layout.resultStageDir, "summary.txt"), []byte("ok\n"), 0o600)
@@ -519,7 +519,7 @@ func TestRetainTerminalResultFailsClosedWhenResultTreeIsUnreadable(t *testing.T)
 }
 
 func TestResultReturnsUnavailableWhenTerminalResultTreeIsUnreadable(t *testing.T) {
-	service, locator, layout := newResultTestService(t)
+	service, locator, layout := newFinishedRunTestService(t)
 
 	mkdirWithMode(t, layout.resultStageDir, 0o700)
 	writeFileWithMode(t, filepath.Join(layout.resultStageDir, "summary.txt"), []byte("ok\n"), 0o600)
@@ -698,18 +698,10 @@ func requirePathExists(t *testing.T, path string) {
 	}
 }
 
+// validOwnershipNormalizationMarker is the marker of a run whose workload ended
+// by itself.
 func validOwnershipNormalizationMarker(runID string) ownershipNormalizationMarker {
-	targetUID := os.Getuid()
-	targetGID := os.Getgid()
-	return ownershipNormalizationMarker{
-		SchemaVersion:   ownershipNormalizationMarkerSchemaVersion,
-		Status:          ownershipNormalizationMarkerStatus,
-		RunID:           runID,
-		TargetUID:       &targetUID,
-		TargetGID:       &targetGID,
-		PathsNormalized: append([]string(nil), ownershipNormalizationRequiredPaths...),
-		CompletedAt:     "2026-04-25T12:00:00Z",
-	}
+	return ownershipnorm.NewNormalizedMarker(runID, os.Getuid(), os.Getgid(), ownershipnorm.WorkloadExited, time.Date(2026, 4, 25, 12, 0, 0, 0, time.UTC))
 }
 
 func writeOwnershipNormalizationMarker(t *testing.T, platformDir string, marker ownershipNormalizationMarker, mode os.FileMode) {

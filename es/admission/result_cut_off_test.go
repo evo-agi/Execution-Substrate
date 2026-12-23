@@ -1,0 +1,350 @@
+package admission
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"execution-substrate/es/internal/ownershipnorm"
+)
+
+type resultRead func(context.Context, string) (ExecutionResultBundle, *Error)
+
+// finishedRunWithEnd is a run that Nomad reports as over, whose supervisor
+// handed the files back after the workload ended as end says.
+func finishedRunWithEnd(t *testing.T, end ownershipnorm.WorkloadEnd) (*Service, executionLocator) {
+	t.Helper()
+	service, locator, layout := newResultTestService(t)
+	writeFileWithMode(t, filepath.Join(layout.resultStageDir, "summary.txt"), []byte("so far\n"), 0o600)
+	marker := ownershipnorm.NewNormalizedMarker(locator.RunID, os.Getuid(), os.Getgid(), end, time.Now())
+	writeOwnershipNormalizationMarker(t, layout.platformStageDir, marker, 0o600)
+	service.nomadClient = terminalFailedNomadClient(t, locator.JobID(), 124)
+	return service, locator
+}
+
+// requireCutOffResult checks both reads of a run that was cut off: the plain
+// one is refused with message, and the other returns the file and the end.
+func requireCutOffResult(t *testing.T, service *Service, runID string, end string, message string) {
+	t.Helper()
+	bundle, err := service.Result(testCallerContext(), runID)
+	want := Error{Status: http.StatusConflict, Code: "result_cut_off", Message: message + ": ask again with ?allow_cut_off=true to get what is there"}
+	if err == nil || *err != want || bundle.Payload != nil {
+		t.Fatalf("a plain read of a cut-off result = %d bytes, %+v, want %+v", len(bundle.Payload), err, want)
+	}
+	bundle, err = service.ResultAllowingCutOff(testCallerContext(), runID)
+	if err != nil || string(bundle.WorkloadEnd) != end {
+		t.Fatalf("the read that allows a cut-off result: end %q, %+v, want end %q", bundle.WorkloadEnd, err, end)
+	}
+	if got := readAdmissionResultBundleEntries(t, bundle.Payload)["summary.txt"]; got != "so far\n" {
+		t.Fatalf("the cut-off result holds %q", got)
+	}
+}
+
+// Only a workload that ended by itself has a result that a plain read
+// returns. Every other end is refused unless the caller asks for it, on the
+// read that keeps the result and on every later one.
+func TestResultOfACutOffRunIsReturnedOnlyWhenAskedFor(t *testing.T) {
+	for end, message := range map[ownershipnorm.WorkloadEnd]string{
+		"killed":        "the run was cut off by a signal, for example because memory ran out, so its result may be incomplete",
+		"timed_out":     "the run was cut off at its time limit, so its result may be incomplete",
+		"stopped":       "the run was cut off because it was told to stop, so its result may be incomplete",
+		"identity_lost": "the run was cut off because its identity helper stopped, so its result may be incomplete",
+	} {
+		t.Run(string(end), func(t *testing.T) {
+			service, locator := finishedRunWithEnd(t, end)
+			requireCutOffResult(t, service, locator.RunID, string(end), message)
+			// The kept result says the same without the run's files and Nomad.
+			if err := os.RemoveAll(filepath.Join(service.cfg.Execution.StagingRootDir, locator.RunID)); err != nil {
+				t.Fatal(err)
+			}
+			service.nomadClient = (&fakeRunNomad{absent: true}).client(t)
+			requireCutOffResult(t, service, locator.RunID, string(end), message)
+		})
+	}
+
+	t.Run("exited", func(t *testing.T) {
+		service, locator := finishedRunWithEnd(t, "exited")
+		for _, read := range []resultRead{service.Result, service.ResultAllowingCutOff, service.Result} {
+			bundle, err := read(testCallerContext(), locator.RunID)
+			if err != nil || bundle.WorkloadEnd != "exited" || readAdmissionResultBundleEntries(t, bundle.Payload)["summary.txt"] != "so far\n" {
+				t.Fatalf("end %q, %d bytes, %+v", bundle.WorkloadEnd, len(bundle.Payload), err)
+			}
+		}
+	})
+
+	// Status and logs keep a result too, before anyone reads it.
+	for name, observe := range map[string]func(*Service, string) *Error{
+		"status": func(service *Service, runID string) *Error {
+			_, err := service.Status(testCallerContext(), runID)
+			return err
+		},
+		"logs": func(service *Service, runID string) *Error {
+			_, err := service.Logs(testCallerContext(), runID)
+			return err
+		},
+	} {
+		t.Run("kept by "+name, func(t *testing.T) {
+			service, locator := finishedRunWithEnd(t, "timed_out")
+			service.nomadClient = runNomad(t, "dead", "failed")
+			if err := observe(service, locator.RunID); err != nil {
+				t.Fatal(err)
+			}
+			service.nomadClient = (&fakeRunNomad{absent: true}).client(t)
+			requireCutOffResult(t, service, locator.RunID, "timed_out", "the run was cut off at its time limit, so its result may be incomplete")
+		})
+	}
+}
+
+// runNomad is a Nomad that holds the test run's job in status jobStatus, with
+// one allocation in allocationStatus, or none when that is empty.
+func runNomad(t *testing.T, jobStatus string, allocationStatus string) *nomadClient {
+	t.Helper()
+	const job = "/v1/job/exec-run-0123456789abcdef"
+	return newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == job:
+			_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"` + jobStatus + `",` + testSubmitterJobMeta + `}`))
+		case r.URL.Path == job+"/allocations" && allocationStatus == "":
+			_, _ = w.Write([]byte(`[]`))
+		case r.URL.Path == job+"/allocations":
+			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1}]`))
+		case r.URL.Path == "/v1/allocation/alloc-1":
+			_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"` + allocationStatus + `","TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":1}]}}}`))
+		case r.URL.Path == "/v1/client/fs/logs/alloc-1":
+			_, _ = w.Write([]byte("logs\n"))
+		default:
+			t.Errorf("unexpected Nomad path %q", r.URL.Path)
+		}
+	}))
+}
+
+// Without a marker nothing says that the run's files are handed back, however
+// finished the run looks. The answer is final only when no supervisor can
+// write one any more.
+func TestResultWithoutAMarkerIsLostOnlyOnceTheRunIsOver(t *testing.T) {
+	for _, test := range []struct {
+		job, allocation string
+		want            string
+	}{
+		{"pending", "", "result_unavailable"},
+		{"pending", "pending", "result_unavailable"},
+		{"running", "", "result_unavailable"},
+		{"running", "running", "result_unavailable"},
+		{"running", "complete", "result_unavailable"},
+		{"running", "failed", "result_unavailable"},
+		// Nomad calls a cancelled job dead while its container still runs.
+		{"dead", "running", "result_unavailable"},
+		{"dead", "pending", "result_unavailable"},
+		// The host of a lost allocation can come back with the run on it.
+		{"dead", "lost", "result_unavailable"},
+		{"dead", "unknown", "result_unavailable"},
+		{"dead", "", "result_lost"},
+		{"dead", "complete", "result_lost"},
+		{"dead", "failed", "result_lost"},
+	} {
+		t.Run(test.job+" "+test.allocation, func(t *testing.T) {
+			service, locator, layout := newResultTestService(t)
+			writeFileWithMode(t, filepath.Join(layout.resultStageDir, "summary.txt"), []byte("half wri"), 0o600)
+			service.nomadClient = runNomad(t, test.job, test.allocation)
+			for _, read := range []resultRead{service.Result, service.ResultAllowingCutOff} {
+				bundle, err := read(testCallerContext(), locator.RunID)
+				if err == nil || err.Status != http.StatusConflict || err.Code != test.want || bundle.Payload != nil {
+					t.Fatalf("%d bytes, %+v, want 409 %s", len(bundle.Payload), err, test.want)
+				}
+				if test.want == "result_lost" && err.Message != "the run ended without handing its files back, so its result can never come: run it again" {
+					t.Fatalf("message = %q", err.Message)
+				}
+			}
+			assertDirectoryEmpty(t, service.cfg.Execution.ResultsRootDir)
+
+			// None of these answers is kept: once the marker is there, the
+			// result is too, if Nomad has seen the run end.
+			writeOwnershipNormalizationMarker(t, layout.platformStageDir, validOwnershipNormalizationMarker(locator.RunID), 0o600)
+			service.nomadClient = runNomad(t, "dead", "complete")
+			if bundle, err := service.Result(testCallerContext(), locator.RunID); err != nil || bundle.WorkloadEnd != "exited" {
+				t.Fatalf("with the marker: end %q, %+v", bundle.WorkloadEnd, err)
+			}
+		})
+	}
+}
+
+// A marker that ES cannot trust is neither a hand-back nor a proof that none
+// can come. The workload cannot write one, so this is a fault to look into.
+func TestResultWithAnUnusableMarkerIsUnavailable(t *testing.T) {
+	valid := validOwnershipNormalizationMarker("run-0123456789abcdef")
+	for name, change := range map[string]func(*ownershipNormalizationMarker){
+		"another run":      func(marker *ownershipNormalizationMarker) { marker.RunID = "run-deadbeefdeadbeef" },
+		"no workload end":  func(marker *ownershipNormalizationMarker) { marker.WorkloadEnd = "" },
+		"unknown end":      func(marker *ownershipNormalizationMarker) { marker.WorkloadEnd = "finished" },
+		"end not recorded": func(marker *ownershipNormalizationMarker) { marker.WorkloadEnd = "not_recorded" },
+		"unknown version": func(marker *ownershipNormalizationMarker) {
+			marker.Schema = &ownershipnorm.Schema{Name: marker.Schema.Name, Version: "v3"}
+		},
+		"no schema":          func(marker *ownershipNormalizationMarker) { marker.Schema = nil },
+		"another file owner": func(marker *ownershipNormalizationMarker) { marker.TargetUID = intPtr(os.Getuid() + 1) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			service, locator, layout := newResultTestService(t)
+			writeFileWithMode(t, filepath.Join(layout.resultStageDir, "summary.txt"), []byte("so far\n"), 0o600)
+			marker := valid
+			change(&marker)
+			writeOwnershipNormalizationMarker(t, layout.platformStageDir, marker, 0o600)
+			service.nomadClient = runNomad(t, "dead", "complete")
+			for _, read := range []resultRead{service.Result, service.ResultAllowingCutOff} {
+				if bundle, err := read(testCallerContext(), locator.RunID); err == nil || err.Code != codeResultUnavailable || bundle.Payload != nil {
+					t.Fatalf("%d bytes, %+v, want result_unavailable", len(bundle.Payload), err)
+				}
+			}
+			assertDirectoryEmpty(t, service.cfg.Execution.ResultsRootDir)
+		})
+	}
+}
+
+// The supervisor renames the marker into place, so a file under another name
+// is no marker.
+func TestAMarkerThatIsNotInPlaceDoesNotCount(t *testing.T) {
+	service, locator, layout := newResultTestService(t)
+	writeFileWithMode(t, filepath.Join(layout.resultStageDir, "summary.txt"), []byte("so far\n"), 0o600)
+	writeOwnershipNormalizationMarker(t, layout.platformStageDir, validOwnershipNormalizationMarker(locator.RunID), 0o600)
+	markerPath := ownershipnorm.MarkerPath(layout.platformStageDir)
+	if err := os.Rename(markerPath, markerPath+".tmp"); err != nil {
+		t.Fatal(err)
+	}
+	service.nomadClient = runNomad(t, "dead", "complete")
+	if _, err := service.ResultAllowingCutOff(testCallerContext(), locator.RunID); err == nil || err.Code != codeResultLost {
+		t.Fatalf("got %+v, want result_lost", err)
+	}
+}
+
+// A run that handed back an empty result folder has no result, however it
+// ended: there is nothing to mark as cut off.
+func TestResultOfARunThatWroteNothingIsNotFound(t *testing.T) {
+	for _, end := range []ownershipnorm.WorkloadEnd{"exited", "timed_out"} {
+		t.Run(string(end), func(t *testing.T) {
+			service, locator := finishedRunWithEnd(t, end)
+			if err := os.Remove(filepath.Join(service.cfg.Execution.StagingRootDir, locator.RunID, "run", "result", "summary.txt")); err != nil {
+				t.Fatal(err)
+			}
+			want := Error{Status: http.StatusNotFound, Code: "result_not_found", Message: "the run is over and left no result: it wrote no file to /execution/run/result"}
+			for _, read := range []resultRead{service.Result, service.ResultAllowingCutOff} {
+				if _, err := read(testCallerContext(), locator.RunID); err == nil || *err != want {
+					t.Fatalf("got %+v, want %+v", err, want)
+				}
+			}
+		})
+	}
+}
+
+const endNotRecordedMessage = "how this run ended was not recorded, so its result may be incomplete"
+
+// The supervisor of a run that an older ES submitted writes version 1 of the
+// marker, which does not say how the workload ended.
+func TestResultHandedBackByAnOlderSupervisorHasNoRecordedEnd(t *testing.T) {
+	service, locator, layout := newResultTestService(t)
+	writeFileWithMode(t, filepath.Join(layout.resultStageDir, "summary.txt"), []byte("so far\n"), 0o600)
+	mkdirWithMode(t, layout.platformStageDir, 0o700)
+	marker, err := json.Marshal(map[string]any{
+		"schema_version":   "execution-substrate.es.runtime-ownership-normalization.v1",
+		"status":           "normalized",
+		"run_id":           locator.RunID,
+		"target_uid":       os.Getuid(),
+		"target_gid":       os.Getgid(),
+		"paths_normalized": []string{"run/platform", "run/work", "run/result"},
+		"completed_at":     "2026-04-25T12:00:00Z",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFileWithMode(t, filepath.Join(layout.platformStageDir, "ownership-normalization.json"), marker, 0o600)
+	service.nomadClient = runNomad(t, "dead", "complete")
+	requireCutOffResult(t, service, locator.RunID, "not_recorded", endNotRecordedMessage)
+}
+
+// encodeRetainedResultRecordV2 writes a record the way an ES from before the
+// workload's end was recorded wrote it, without the code that reads it.
+func encodeRetainedResultRecordV2(auth *retainedResultAuthenticator, record retainedResultRecord) []byte {
+	payload := fmt.Sprintf("%s\nstore_id=%s\nkey_id=%s\nrun_id=%s\nsubmitter_sha256=%x\nroot=%s\nrun_dir=%s\nfinal=%s\nlength=%016x\nsha256=%x\n",
+		"es-retained-result-commit-v2", record.storeID, record.keyID, record.runID, record.submitter,
+		formatRetainedResultIdentity(record.root), formatRetainedResultIdentity(record.run), formatRetainedResultIdentity(record.final),
+		record.length, record.digest)
+	mac := hmac.New(sha256.New, auth.key[:])
+	_, _ = mac.Write([]byte(payload))
+	return []byte(payload + "mac=" + hex.EncodeToString(mac.Sum(nil)) + "\n")
+}
+
+// A result that an older ES kept has a version 2 record, which does not name
+// the workload's end. It stays readable for a caller that allows a cut-off
+// result.
+func TestResultKeptByAnOlderESHasNoRecordedEnd(t *testing.T) {
+	setup := func(t *testing.T) (*Service, executionLocator, retainedResultRecord, string) {
+		service, locator := finishedRunWithEnd(t, "exited")
+		if _, err := service.Result(testCallerContext(), locator.RunID); err != nil {
+			t.Fatal(err)
+		}
+		service.nomadClient = runNomad(t, "dead", "complete")
+		folder := service.retainedResultRunDir(locator)
+		data, err := os.ReadFile(filepath.Join(folder, "result.commit.v3"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		record, err := service.resultAuth.verifyRecord(retainedResultRecordCurrent, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return service, locator, record, folder
+	}
+	write := func(t *testing.T, service *Service, folder string, name string, format retainedResultRecordFormat, record retainedResultRecord) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(folder, name), service.resultAuth.encodeRecord(format, record), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	remove := func(t *testing.T, folder string, name string) {
+		t.Helper()
+		if err := os.Remove(filepath.Join(folder, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requireUnavailable := func(t *testing.T, service *Service, runID string) {
+		t.Helper()
+		for _, read := range []resultRead{service.Result, service.ResultAllowingCutOff} {
+			if bundle, err := read(testCallerContext(), runID); err == nil || err.Code != codeResultUnavailable || bundle.Payload != nil {
+				t.Fatalf("%d bytes, %+v, want result_unavailable", len(bundle.Payload), err)
+			}
+		}
+	}
+
+	t.Run("version 2 record", func(t *testing.T) {
+		service, locator, record, folder := setup(t)
+		remove(t, folder, "result.commit.v3")
+		if err := os.WriteFile(filepath.Join(folder, "result.commit.v2"), encodeRetainedResultRecordV2(service.resultAuth, record), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		requireCutOffResult(t, service, locator.RunID, "not_recorded", endNotRecordedMessage)
+	})
+	// Two records can say two things about one result, so neither counts.
+	t.Run("both records", func(t *testing.T) {
+		service, locator, record, folder := setup(t)
+		write(t, service, folder, "result.commit.v2", retainedResultRecordWithoutEnd, record)
+		requireUnavailable(t, service, locator.RunID)
+	})
+	t.Run("version 2 record under the name of version 3", func(t *testing.T) {
+		service, locator, record, folder := setup(t)
+		write(t, service, folder, "result.commit.v3", retainedResultRecordWithoutEnd, record)
+		requireUnavailable(t, service, locator.RunID)
+	})
+	t.Run("version 3 record under the name of version 2", func(t *testing.T) {
+		service, locator, record, folder := setup(t)
+		remove(t, folder, "result.commit.v3")
+		write(t, service, folder, "result.commit.v2", retainedResultRecordCurrent, record)
+		requireUnavailable(t, service, locator.RunID)
+	})
+}

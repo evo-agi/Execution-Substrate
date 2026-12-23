@@ -10,9 +10,46 @@ import (
 
 const (
 	MarkerFileName = "ownership-normalization.json"
-	SchemaVersion  = "execution-substrate.es.runtime-ownership-normalization.v1"
+	SchemaName     = "execution-substrate.es.runtime-ownership-normalization"
+	SchemaVersion  = "v2"
 	MarkerStatus   = "normalized"
+
+	// schemaV1 is the schema_version of version 1 of the marker,
+	// which does not say how the workload ended. A supervisor that an older
+	// ES staged still writes it.
+	schemaV1 = SchemaName + ".v1"
 )
+
+// WorkloadEnd is how a run's workload ended (contracts.md section 9).
+type WorkloadEnd string
+
+const (
+	WorkloadExited       WorkloadEnd = "exited"
+	WorkloadKilled       WorkloadEnd = "killed"
+	WorkloadTimedOut     WorkloadEnd = "timed_out"
+	WorkloadStopped      WorkloadEnd = "stopped"
+	WorkloadIdentityLost WorkloadEnd = "identity_lost"
+
+	// WorkloadEndNotRecorded is the end of a run whose marker or retained
+	// result is from before the end was recorded. No marker names it.
+	WorkloadEndNotRecorded WorkloadEnd = "not_recorded"
+)
+
+// CutOff says that the run's result may be incomplete: only a workload that
+// ended by itself is known to have finished it.
+func (end WorkloadEnd) CutOff() bool {
+	return end != WorkloadExited
+}
+
+// Recorded says that end is one a marker can name.
+func (end WorkloadEnd) Recorded() bool {
+	switch end {
+	case WorkloadExited, WorkloadKilled, WorkloadTimedOut, WorkloadStopped, WorkloadIdentityLost:
+		return true
+	default:
+		return false
+	}
+}
 
 type ValidationMode string
 
@@ -27,14 +64,32 @@ var requiredPaths = []string{
 	"run/result",
 }
 
+// Schema names the format of a marker.
+type Schema struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+}
+
+// Marker is the marker in the version this package writes, and in version 1,
+// which has SchemaV1 in place of Schema and WorkloadEnd.
 type Marker struct {
-	SchemaVersion   string   `json:"schema_version"`
-	Status          string   `json:"status"`
-	RunID           string   `json:"run_id"`
-	TargetUID       *int     `json:"target_uid"`
-	TargetGID       *int     `json:"target_gid"`
-	PathsNormalized []string `json:"paths_normalized"`
-	CompletedAt     string   `json:"completed_at"`
+	Schema          *Schema     `json:"schema,omitempty"`
+	SchemaV1        string      `json:"schema_version,omitempty"`
+	Status          string      `json:"status"`
+	RunID           string      `json:"run_id"`
+	TargetUID       *int        `json:"target_uid"`
+	TargetGID       *int        `json:"target_gid"`
+	PathsNormalized []string    `json:"paths_normalized"`
+	WorkloadEnd     WorkloadEnd `json:"workload_end,omitempty"`
+	CompletedAt     string      `json:"completed_at"`
+}
+
+// End is how the workload of a valid marker's run ended.
+func (marker Marker) End() WorkloadEnd {
+	if marker.WorkloadEnd == "" {
+		return WorkloadEndNotRecorded
+	}
+	return marker.WorkloadEnd
 }
 
 type ValidationOptions struct {
@@ -60,14 +115,15 @@ func RequiredPaths() []string {
 	return append([]string(nil), requiredPaths...)
 }
 
-func NewNormalizedMarker(runID string, targetUID int, targetGID int, completedAt time.Time) Marker {
+func NewNormalizedMarker(runID string, targetUID int, targetGID int, end WorkloadEnd, completedAt time.Time) Marker {
 	return Marker{
-		SchemaVersion:   SchemaVersion,
+		Schema:          &Schema{Name: SchemaName, Version: SchemaVersion},
 		Status:          MarkerStatus,
 		RunID:           strings.TrimSpace(runID),
 		TargetUID:       intPtr(targetUID),
 		TargetGID:       intPtr(targetGID),
 		PathsNormalized: RequiredPaths(),
+		WorkloadEnd:     end,
 		CompletedAt:     completedAt.UTC().Format(time.RFC3339),
 	}
 }
@@ -120,8 +176,8 @@ func ValidateState(marker *Marker, options ValidationOptions) (ValidationResult,
 }
 
 func validateMarkerStructure(marker Marker, options ValidationOptions) error {
-	if strings.TrimSpace(marker.SchemaVersion) != SchemaVersion {
-		return fmt.Errorf("ownership-normalization marker schema_version must be %q", SchemaVersion)
+	if err := validateMarkerSchema(marker); err != nil {
+		return err
 	}
 	if strings.TrimSpace(marker.Status) != MarkerStatus {
 		return fmt.Errorf("ownership-normalization marker status must be %q", MarkerStatus)
@@ -166,6 +222,27 @@ func validateMarkerStructure(marker Marker, options ValidationOptions) error {
 		if !slices.Contains(observedPaths, requiredPath) {
 			return fmt.Errorf("ownership-normalization marker is missing required path %q", requiredPath)
 		}
+	}
+	return nil
+}
+
+// validateMarkerSchema accepts exactly the two versions of the marker, each
+// with its own fields.
+func validateMarkerSchema(marker Marker) error {
+	if marker.Schema == nil {
+		if marker.SchemaV1 != schemaV1 {
+			return fmt.Errorf("ownership-normalization marker names no known schema")
+		}
+		if marker.WorkloadEnd != "" {
+			return fmt.Errorf("ownership-normalization marker of version 1 has workload_end %q", marker.WorkloadEnd)
+		}
+		return nil
+	}
+	if *marker.Schema != (Schema{Name: SchemaName, Version: SchemaVersion}) || marker.SchemaV1 != "" {
+		return fmt.Errorf("ownership-normalization marker names no known schema")
+	}
+	if !marker.WorkloadEnd.Recorded() {
+		return fmt.Errorf("ownership-normalization marker workload_end %q is not known", marker.WorkloadEnd)
 	}
 	return nil
 }

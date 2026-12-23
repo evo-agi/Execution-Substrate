@@ -252,7 +252,7 @@ func TestResolvedPlanCustodyHermeticAuthenticatedResultHTTPReaderRejectsMutation
 
 func TestResolvedPlanCustodyHermeticAuthenticatedResultHTTPReaderRejectsUnmarkedFinal(t *testing.T) {
 	stack, runID, committed, nomad := startHermeticCommittedResult(t)
-	recordPath := filepath.Join(stack.rootDir, "es-results", runID, "result.commit.v2")
+	recordPath := filepath.Join(stack.rootDir, "es-results", runID, "result.commit.v3")
 	if err := os.Remove(recordPath); err != nil {
 		t.Fatal(err)
 	}
