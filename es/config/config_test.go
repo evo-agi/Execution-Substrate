@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -816,7 +817,10 @@ func TestEGSAndNomadTimeoutsTogetherAreAtMostTheRevocationWaitAllows(t *testing.
 	if MaxEGSAndNomadTimeoutSeconds != 60 {
 		t.Fatalf("MaxEGSAndNomadTimeoutSeconds = %d; the revocation runbook's two-minute wait is sized for 60", MaxEGSAndNomadTimeoutSeconds)
 	}
-	const refusal = "dependencies.execution_governance.timeout_seconds plus nomad.timeout_seconds must be at most 60: the revocation runbook's two-minute wait relies on it"
+	const refusalFormat = "dependencies.execution_governance.timeout_seconds plus nomad.timeout_seconds is %d, above the limit of 60: lower one of them"
+	refusal := func(sum uint64) string {
+		return fmt.Sprintf(refusalFormat, sum)
+	}
 	for _, pair := range [][2]int{{5, 5}, {1, 59}, {30, 30}, {59, 1}} {
 		cfg := validSubmitTestConfig()
 		cfg.Dependencies.ExecutionGovernance.TimeoutSeconds, cfg.Nomad.TimeoutSeconds = pair[0], pair[1]
@@ -828,12 +832,28 @@ func TestEGSAndNomadTimeoutsTogetherAreAtMostTheRevocationWaitAllows(t *testing.
 	// number (check 01 of the revocation-in-flight repair). A Nomad timeout
 	// of math.MaxInt64 seconds would also give the Nomad client no timeout
 	// at all: as a time.Duration it is below 0.
-	for _, pair := range [][2]int{{30, 31}, {31, 30}, {1, 60}, {60, 1}, {5, 1 << 31}, {1 << 31, 5},
-		{1, math.MaxInt64}, {math.MaxInt64, 1}, {5, math.MaxInt64 - 4}, {math.MaxInt64 / 2, math.MaxInt64/2 + 2}, {1 << 62, 1 << 62}, {math.MaxInt64, math.MaxInt64}} {
+	for _, tc := range []struct {
+		egs, nomad int
+		sum        uint64
+	}{
+		{30, 31, 61},
+		{31, 30, 61},
+		{1, 60, 61},
+		{60, 1, 61},
+		{5, 1 << 31, 2147483653},
+		{1 << 31, 5, 2147483653},
+		{1, math.MaxInt64, 1 << 63},
+		{math.MaxInt64, 1, 1 << 63},
+		{5, math.MaxInt64 - 4, 1 << 63},
+		{math.MaxInt64 / 2, math.MaxInt64/2 + 2, 1 << 63},
+		{1 << 62, 1 << 62, 1 << 63},
+		{math.MaxInt64, math.MaxInt64, 1<<64 - 2},
+	} {
 		cfg := validSubmitTestConfig()
-		cfg.Dependencies.ExecutionGovernance.TimeoutSeconds, cfg.Nomad.TimeoutSeconds = pair[0], pair[1]
-		if err := cfg.Validate(); err == nil || err.Error() != refusal {
-			t.Fatalf("EGS timeout %d and Nomad timeout %d: got %v, want %q", pair[0], pair[1], err, refusal)
+		cfg.Dependencies.ExecutionGovernance.TimeoutSeconds, cfg.Nomad.TimeoutSeconds = tc.egs, tc.nomad
+		want := refusal(tc.sum)
+		if err := cfg.Validate(); err == nil || err.Error() != want {
+			t.Fatalf("EGS timeout %d and Nomad timeout %d: got %v, want %q", tc.egs, tc.nomad, err, want)
 		}
 	}
 	// The same refusal when ES starts from an es.json on disk.
@@ -847,8 +867,9 @@ func TestEGSAndNomadTimeoutsTogetherAreAtMostTheRevocationWaitAllows(t *testing.
 	if err := os.WriteFile(configPath, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Load(configPath); err == nil || err.Error() != refusal {
-		t.Fatalf("Load of EGS timeout 1 and Nomad timeout %d: got %v, want %q", math.MaxInt64, err, refusal)
+	wantRefusal := refusal(1 << 63)
+	if _, err := Load(configPath); err == nil || err.Error() != wantRefusal {
+		t.Fatalf("Load of EGS timeout 1 and Nomad timeout %d: got %v, want %q", math.MaxInt64, err, wantRefusal)
 	}
 	prepareOnly := validTestConfig()
 	if prepareOnly.SubmitConfigured() {
@@ -1546,5 +1567,40 @@ func TestStateDirIsOptionalAndOutsideTheExecutionRoots(t *testing.T) {
 	}
 	if err := withState(t, submit, `{"dir": "/abs/path/es-staging-state"}`).Validate(); err != nil {
 		t.Fatalf("control: a sibling whose name starts with a root's name: %v", err)
+	}
+}
+
+func TestSignerVerifierConfigValidateRejectsWrongPublicKeyLength(t *testing.T) {
+	const field = "verification.provenance"
+	const wantErr = field + ".public_key_hex must be a 32-byte Ed25519 public key"
+
+	control := validTestSignerVerifierConfig()
+	if err := control.Validate(field); err != nil {
+		t.Fatalf("control: valid signer verifier config rejected: %v", err)
+	}
+
+	tests := []struct {
+		name         string
+		publicKeyHex string
+	}{
+		{
+			name:         "33-byte key",
+			publicKeyHex: testVerificationPublicKeyHex + "00",
+		},
+		{
+			name:         "31-byte key",
+			publicKeyHex: testVerificationPublicKeyHex[:(ed25519.PublicKeySize-1)*2],
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := validTestSignerVerifierConfig()
+			cfg.PublicKeyHex = tt.publicKeyHex
+			err := cfg.Validate(field)
+			if err == nil || err.Error() != wantErr {
+				t.Fatalf("Validate(%q) = %v, want %q", field, err, wantErr)
+			}
+		})
 	}
 }
