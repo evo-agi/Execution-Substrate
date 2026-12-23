@@ -10,12 +10,11 @@ import (
 	"execution-substrate/internal/callerauth/callerauthtest"
 )
 
-// TestEGSNoncedTrustModelRouteMatchesTheContractPath pins the server's route
-// literal to contract.NoncedTrustModelPath. The server registers a literal
-// while the clients read the contract constant, so only a request on the
-// constant's path proves the two still name the same route. The answer must
-// hold a trust_model object, which the v1 route's answer does not: both routes
-// answer this request 200 after one signer call.
+// TestEGSNoncedTrustModelRouteMatchesTheContractPath checks that GET
+// contract.NoncedTrustModelPath with a valid nonce answers 200 after one
+// signer call and its body contains a trust_model object. The server
+// registers a path literal while clients read the contract constant, so a
+// request on the constant's path checks that the two name the same route.
 func TestEGSNoncedTrustModelRouteMatchesTheContractPath(t *testing.T) {
 	signer := &countingSigner{}
 	server := api.NewServer(contract.RuntimeTrustPolicy{}, contract.PublicationMetadata{UpdateRevision: 1}, signer, testBootstrapIssuer, func() bool { return true })
