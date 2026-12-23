@@ -1476,7 +1476,15 @@ func TestDefaultProfileNomadJobWithANetworkDiffersOnlyInTheNetwork(t *testing.T)
 	if err := json.Unmarshal([]byte(planDefaultNomadJobGolden), &literalJob); err != nil {
 		t.Fatal(err)
 	}
-	values := planDefaultGoldenTokenValues(result.RunID, stagingRoot, service.cfg.Execution.SPIREWorkloadAPISocketPath, os.Getuid(), os.Getgid())
+	stagingInfo, err := os.Stat(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagingStat, ok := stagingInfo.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatal("golden fixture did not expose native owner metadata")
+	}
+	values := planDefaultGoldenTokenValues(result.RunID, stagingRoot, service.cfg.Execution.SPIREWorkloadAPISocketPath, int(stagingStat.Uid), int(stagingStat.Gid))
 	wantJob, err := expandPlanExpectedGolden(literalJob, planDefaultNomadJobTokenLedger, values)
 	if err != nil {
 		t.Fatal(err)

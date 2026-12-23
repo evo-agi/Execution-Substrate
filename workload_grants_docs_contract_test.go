@@ -363,7 +363,7 @@ var f1StatusSentences = []struct {
 		[]string{"identity grants (WI-3)"}},
 	{namedWorkloadIdentitiesDoc, "Nothing on this page is implemented.",
 		[]string{"identity grants (WI-3)"}},
-	{standingWorkstreamsPath, "The others wait until a run needs a secret inside the run; until they land, ES refuses a configuration that names an identity.",
+	{standingWorkstreamsPath, "Until the others land, ES refuses a configuration that names an identity.",
 		[]string{"identity grants (WI-3)"}},
 }
 
@@ -479,6 +479,9 @@ func TestF1StatusSentencesAreAllClassified(t *testing.T) {
 // sentence is still in its document and a marker of a part it speaks for is
 // already in ES Go code: the pull request that lands a part moves that
 // part's status sentences to the current rule in the same change.
+// It also fails when a listed sentence is no longer in its document although
+// none of its parts has landed: otherwise a reworded sentence that the scan
+// does not find would drop out of the check unseen.
 func TestF1StatusSentencesSayNotYetLandedOnlyWhileTrue(t *testing.T) {
 	landed := map[string]string{}
 	for _, root := range []string{"es", "internal", "cmd"} {
@@ -505,6 +508,13 @@ func TestF1StatusSentencesSayNotYetLandedOnlyWhileTrue(t *testing.T) {
 	}
 	for _, known := range f1StatusSentences {
 		if !strings.Contains(compactText(mustRead(t, known.file)), known.sentence) {
+			partLanded := false
+			for _, part := range known.parts {
+				partLanded = partLanded || landed[part] != ""
+			}
+			if !partLanded {
+				t.Errorf("%s no longer says %q, and none of its parts has landed: list the sentence as it reads now", known.file, known.sentence)
+			}
 			continue
 		}
 		for _, part := range known.parts {
