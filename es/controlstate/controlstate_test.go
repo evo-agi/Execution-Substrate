@@ -1987,6 +1987,45 @@ func TestAnInstallationWhoseReadFailsReportsTheDatabaseUnavailable(t *testing.T)
 	}
 }
 
+func TestAFailedFloorWriteReportsTheDatabaseCorrupt(t *testing.T) {
+	const updateFails = `CREATE TEMP TRIGGER floor_fault BEFORE UPDATE ON main.es_floor BEGIN SELECT RAISE(ABORT, 'the write failed'); END`
+	const readBackFails = `PRAGMA ignore_check_constraints = ON; CREATE TEMP TRIGGER floor_fault AFTER UPDATE ON main.es_floor BEGIN UPDATE es_floor SET value = NEW.value + 1, digest = x'00', revision = NEW.revision + 1 WHERE name = NEW.name; END`
+	ctx := context.Background()
+	for _, test := range []struct {
+		name    string
+		fault   string
+		confirm bool
+	}{
+		{"RaiseFloor when its update fails", updateFails, false},
+		{"RaiseFloor when it cannot read the floor back", readBackFails, false},
+		{"ConfirmFloor when its update fails", updateFails, true},
+		{"ConfirmFloor when it cannot read the floor back", readBackFails, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := newFolder(t)
+			initAt(t, dir, 0)
+			store := openAt(t, dir)
+			if _, err := store.(*sqliteStore).conn.ExecContext(ctx, test.fault); err != nil {
+				t.Fatal(err)
+			}
+			var got Floor
+			var err error
+			if test.confirm {
+				got, err = store.ConfirmFloor(ctx, FloorTrustSequence, 1)
+			} else {
+				got, err = store.RaiseFloor(ctx, FloorTrustSequence, 1, 5, digestOf(5))
+			}
+			t.Logf("%s: %+v, %v", test.name, got, err)
+			if got != (Floor{}) || !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("%s: %+v, %v, want zero floor and ErrCorrupt", test.name, got, err)
+			}
+			if stored := floorOf(t, store); stored != (Floor{Revision: 1, Epoch: 1}) {
+				t.Fatalf("%s left the stored floor %+v, want value 0 at revision 1", test.name, stored)
+			}
+		})
+	}
+}
+
 func TestMapErrorGivesEachFailureItsKind(t *testing.T) {
 	if got := mapError(nil); got != nil {
 		t.Fatalf("mapError(nil) = %v, want nil", got)
