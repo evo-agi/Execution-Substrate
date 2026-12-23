@@ -248,6 +248,7 @@ func TestLoadRulesRefusesWhatESDoesNotTake(t *testing.T) {
 		"one action":       `@id("a") permit (principal, action == ES::Action::"run", resource);`,
 		"a tab":            "\t" + good,
 		"a comment":        "// why\n" + good,
+		"a tilde":          "// ~\n" + good,
 		"a Cedar escape":   ownerpolicytest.Rule("e", `resource.publisher == "caf\u{e9}"`, "run"),
 		"the longest text": good + strings.Repeat(" ", ownerpolicy.MaxRulesBytes-len(good)),
 	} {
