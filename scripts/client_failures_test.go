@@ -3,11 +3,13 @@ package scripts_test
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -2010,6 +2012,106 @@ func (ws clientStubWorkspace) runAfterClosingOutputPipeAfterFirstLine(t *testing
 	return run
 }
 
+// runAfterClosingOutputPipeDuringRequest starts a client helper with stdout
+// and stderr on a pipe, waits for the stand-in curl to write markerEnv's
+// marker while the request is waiting, closes the reading end without sending
+// a signal, then writes releaseEnv's release file so the request can finish.
+// It checks that the helper ends on its own within the limit.
+func (ws clientStubWorkspace) runAfterClosingOutputPipeDuringRequest(t *testing.T, bash string, script string, args []string, extra map[string]string, markerEnv string, releaseEnv string) clientScriptRun {
+	t.Helper()
+	if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(ws.dir, "request-waiting")
+	release := filepath.Join(ws.dir, "request-release")
+	for _, path := range []string{marker, release} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+	envExtra := map[string]string{markerEnv: marker, releaseEnv: release}
+	for name, value := range extra {
+		envExtra[name] = value
+	}
+	readEnd, writeEnd, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bash, append([]string{repoPath(script)}, args...)...)
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = ws.env(envExtra)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdout = writeEnd
+	cmd.Stderr = writeEnd
+	if err := cmd.Start(); err != nil {
+		writeEnd.Close()
+		readEnd.Close()
+		t.Fatalf("start %s: %v", script, err)
+	}
+	pgid := cmd.Process.Pid
+	defer func() {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		_ = readEnd.Close()
+		_ = writeEnd.Close()
+	}()
+	writeEnd.Close()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	const limit = 60 * time.Second
+	deadline := time.Now().Add(limit)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("%s ended before its request waited: %v", script, err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			<-done
+			t.Fatalf("%s: request did not wait within %s", script, limit)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := readEnd.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(release, []byte("release\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var waitErr error
+	timer := time.NewTimer(limit)
+	select {
+	case waitErr = <-done:
+		timer.Stop()
+	case <-timer.C:
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		<-done
+		t.Fatalf("%s did not end within %s after its output reader left", script, limit)
+	}
+	run := clientScriptRun{}
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(waitErr, &exitErr) {
+			t.Fatalf("%s after its output reader left: %v", script, waitErr)
+		}
+		run.exitCode = exitErr.ExitCode()
+	}
+	run.calls = readStubCurlCalls(t, ws.log)
+	if base, ok := extra["WORKDIR_BASE"]; ok {
+		entries, err := os.ReadDir(base)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			run.workdirs = append(run.workdirs, filepath.Join(base, entry.Name()))
+		}
+	}
+	return run
+}
+
 func TestSubmitScriptsFinishCleanupWhenOutputPipeIsClosed(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -2097,6 +2199,168 @@ func TestExecuteLoopEndsWhenOutputReaderLeavesAfterFirstLine(t *testing.T) {
 	summary := readExecuteLoopSummary(t, run)
 	if summary.Message == interruptedSubmitMessage {
 		t.Fatalf("summary after the reader left reports an interrupted submit: %+v", summary)
+	}
+	if summary.OK || !strings.Contains(summary.Message, "output could not be written") {
+		t.Fatalf("summary %+v, want a failure saying the output could not be written", summary)
+	}
+	switch summary.FailedPhase {
+	case "publish", "prepare", "submit", "execution", "result":
+	default:
+		t.Fatalf("summary %+v, want the phase the loop was in", summary)
+	}
+	if summary.FailureCategory == inputCategory || strings.Contains(summary.NextStep, "Check request JSON") {
+		t.Fatalf("summary %+v files a closed output reader as invalid input", summary)
+	}
+	wantNoLeftoverTempFiles(t, ws.dir)
+}
+
+func executeLoopSummaryJSON(t *testing.T, run clientScriptRun) map[string]any {
+	t.Helper()
+	if len(run.workdirs) != 1 {
+		t.Fatalf("expected one workdir, found %v", run.workdirs)
+	}
+	body, err := os.ReadFile(filepath.Join(run.workdirs[0], "summary.json"))
+	if err != nil {
+		t.Fatalf("read summary: %v", err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(body, &fields); err != nil {
+		t.Fatalf("decode summary %s: %v", body, err)
+	}
+	return fields
+}
+
+func TestExecuteLoopWritesSameFailureSummaryWithoutOutputReader(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		env        map[string]string
+		markerEnv  string
+		releaseEnv string
+		wantPhase  string
+	}{
+		{
+			name:       "submit without an answer",
+			env:        map[string]string{"STUB_SUBMIT_CURL_EXIT": "28", "STUB_SUBMIT_STDERR": "Operation timed out after 300 seconds\n"},
+			markerEnv:  "STUB_SUBMIT_WAIT_MARKER",
+			releaseEnv: "STUB_SUBMIT_WAIT_RELEASE",
+			wantPhase:  "submit",
+		},
+		{
+			name:       "submit refused with an HTTP error",
+			env:        map[string]string{"STUB_SUBMIT_STATUS": "503", "STUB_SUBMIT_BODY": `{"success":false,"error":"execution submission failed","code":"submission_failed"}`},
+			markerEnv:  "STUB_SUBMIT_WAIT_MARKER",
+			releaseEnv: "STUB_SUBMIT_WAIT_RELEASE",
+			wantPhase:  "submit",
+		},
+		{
+			name:       "status refused with an HTTP error",
+			env:        map[string]string{"STUB_STATUS_STATUS": "503", "STUB_STATUS_BODY": `{"success":false,"error":"execution status unavailable","code":"execution_runtime_unavailable"}`},
+			markerEnv:  "STUB_STATUS_WAIT_MARKER",
+			releaseEnv: "STUB_STATUS_WAIT_RELEASE",
+			wantPhase:  "execution",
+		},
+		{
+			name:       "submit answer refused by the script",
+			env:        map[string]string{"STUB_SUBMIT_STATUS": "202", "STUB_SUBMIT_BODY": `{"status":"submitted"}`},
+			markerEnv:  "STUB_SUBMIT_WAIT_MARKER",
+			releaseEnv: "STUB_SUBMIT_WAIT_RELEASE",
+			wantPhase:  "submit",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			isolateMktemp(t, ws)
+			spec := executeLoopSpec(t, t.TempDir(), false)
+			readerEnv := map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "reader-workdirs"), "AGS_URL": ""}
+			closedEnv := map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "closed-workdirs"), "AGS_URL": ""}
+			for name, value := range tc.env {
+				readerEnv[name] = value
+				closedEnv[name] = value
+			}
+			reader := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+				[]string{"--artifact-digest", stubRunDigest, spec}, readerEnv)
+			closed := ws.runAfterClosingOutputPipeDuringRequest(t, "bash", "scripts/60_execute_loop.sh",
+				[]string{"--artifact-digest", stubRunDigest, spec}, closedEnv, tc.markerEnv, tc.releaseEnv)
+			if reader.exitCode != 1 || closed.exitCode != reader.exitCode {
+				t.Fatalf("exit codes: with a reader %d, without one %d; want 1 and 1", reader.exitCode, closed.exitCode)
+			}
+			if got, want := strings.Join(stubCallPaths(closed.calls), "\n"), strings.Join(stubCallPaths(reader.calls), "\n"); got != want {
+				t.Fatalf("requests without a reader\n  %s\nwith a reader\n  %s", got, want)
+			}
+			readerSummary := readExecuteLoopSummary(t, reader)
+			closedSummary := readExecuteLoopSummary(t, closed)
+			if readerSummary.FailedPhase != tc.wantPhase || closedSummary.FailedPhase != tc.wantPhase {
+				t.Fatalf("failed phases: with a reader %q, without one %q; want %q", readerSummary.FailedPhase, closedSummary.FailedPhase, tc.wantPhase)
+			}
+			readerFields := executeLoopSummaryJSON(t, reader)
+			closedFields := executeLoopSummaryJSON(t, closed)
+			for _, field := range []string{"ok", "failed_phase", "failure_category", "message", "error_code", "http_status", "next_step"} {
+				if !reflect.DeepEqual(closedFields[field], readerFields[field]) {
+					t.Errorf("summary %s without a reader = %#v, with a reader = %#v", field, closedFields[field], readerFields[field])
+				}
+			}
+			wantNoLeftoverTempFiles(t, ws.dir)
+		})
+	}
+}
+
+func TestExecuteLoopReportsOutputFailureWhenSubmitIsAccepted(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	isolateMktemp(t, ws)
+	spec := executeLoopSpec(t, t.TempDir(), false)
+	run := ws.runAfterClosingOutputPipeDuringRequest(t, "bash", "scripts/60_execute_loop.sh",
+		[]string{"--artifact-digest", stubRunDigest, spec},
+		map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""},
+		"STUB_SUBMIT_WAIT_MARKER", "STUB_SUBMIT_WAIT_RELEASE")
+	if run.exitCode != 1 {
+		t.Fatalf("exit code %d, want 1 without termination by SIGPIPE", run.exitCode)
+	}
+	if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "POST /v1/executions:prepare\nPOST /v1/executions:submit"; got != want {
+		t.Fatalf("requests\n  %s\nwant\n  %s", got, want)
+	}
+	summary := readExecuteLoopSummary(t, run)
+	if summary.OK || summary.FailedPhase != "submit" || !strings.Contains(summary.Message, "output could not be written") {
+		t.Fatalf("summary %+v, want failed submit saying the output could not be written", summary)
+	}
+	if summary.FailureCategory == inputCategory || strings.Contains(summary.NextStep, "Check request JSON") {
+		t.Fatalf("summary %+v files a closed output reader as invalid input", summary)
+	}
+	if summary.RunID != "run-0123456789abcdef" {
+		t.Fatalf("summary run_id %q, want run-0123456789abcdef", summary.RunID)
+	}
+	for _, want := range []string{"run goes on", "scripts/50_lifecycle.sh", "RUN_ID=" + summary.RunID} {
+		if !strings.Contains(summary.NextStep, want) {
+			t.Errorf("next step lacks %q: %s", want, summary.NextStep)
+		}
+	}
+	for _, wrong := range []string{"may have started", "Do not submit again yet"} {
+		if strings.Contains(summary.NextStep, wrong) {
+			t.Errorf("next step for an accepted submit contains %q: %s", wrong, summary.NextStep)
+		}
+	}
+	wantNoLeftoverTempFiles(t, ws.dir)
+}
+
+func TestExecuteLoopWritesOKSummaryWhenOutputReaderLeavesAtTheEnd(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	isolateMktemp(t, ws)
+	spec := executeLoopSpec(t, t.TempDir(), false)
+	run := ws.runAfterClosingOutputPipeDuringRequest(t, "bash", "scripts/60_execute_loop.sh",
+		[]string{"--artifact-digest", stubRunDigest, spec},
+		map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""},
+		"STUB_LOGS_WAIT_MARKER", "STUB_LOGS_WAIT_RELEASE")
+	if run.exitCode != 1 {
+		t.Fatalf("exit code %d, want 1 without termination by SIGPIPE", run.exitCode)
+	}
+	if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "POST /v1/executions:prepare\nPOST /v1/executions:submit\nGET /v1/executions/run-0123456789abcdef/status\nGET /v1/executions/run-0123456789abcdef/logs"; got != want {
+		t.Fatalf("requests\n  %s\nwant\n  %s", got, want)
+	}
+	summary := readExecuteLoopSummary(t, run)
+	if !summary.OK || summary.FailedPhase != "" || summary.FailureCategory != "" || summary.Message != "execution completed successfully" {
+		t.Fatalf("summary %+v, want ok true with no failure", summary)
+	}
+	if summary.RunID != "run-0123456789abcdef" {
+		t.Fatalf("summary run_id %q, want run-0123456789abcdef", summary.RunID)
 	}
 	wantNoLeftoverTempFiles(t, ws.dir)
 }

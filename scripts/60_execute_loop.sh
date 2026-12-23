@@ -188,7 +188,7 @@ trap finalize EXIT
 # trap with SIGPIPE before it has written summary.json and exited cleanly.
 trap '' PIPE
 
-fail_phase() {
+record_failure() {
   local phase=$1
   local message=$2
   local error_code=${3:-}
@@ -203,6 +203,31 @@ fail_phase() {
   FAILURE_CATEGORY="${failure_category}"
   NEXT_STEP="${next_step}"
   OK="false"
+}
+
+fail_phase() {
+  record_failure "$@"
+  exit 1
+}
+
+progress_line() {
+  local phase=$1
+  local line=$2
+
+  if printf '%s\n' "${line}"; then
+    return 0
+  fi
+  if [[ "${OK}" != "true" ]]; then
+    OK="false"
+    FAILED_PHASE="${phase}"
+    FAILURE_CATEGORY="output write failure"
+    MESSAGE="progress output could not be written"
+    if [[ -n "${RUN_ID}" ]]; then
+      NEXT_STEP="ES accepted the submit, so the run goes on. Do not submit it again. Follow it with RUN_ID=${RUN_ID} scripts/50_lifecycle.sh."
+    else
+      NEXT_STEP="Restore the script's output reader and retry ${phase}."
+    fi
+  fi
   exit 1
 }
 
@@ -295,10 +320,11 @@ write_phase_http_error() {
 
   category="$(client_category_for_http_failure "${phase}" "${status}" "${code}" "${body}")"
   next_step="$(client_next_step_for_http_failure "${phase}" "${status}" "${code}" "${category}")"
+  record_failure "${phase}" "${message}" "${code}" "${status}" "${category}" "${next_step}"
   client_print_failure_report "${phase}" "${category}" "${message}" "${next_step}" "${status}" "${code}"
   printf 'response:\n' >&2
   client_print_payload "${response_path}" >&2
-  fail_phase "${phase}" "${message}" "${code}" "${status}" "${category}" "${next_step}"
+  exit 1
 }
 
 write_phase_transport_error() {
@@ -317,12 +343,13 @@ write_phase_transport_error() {
   fi
   next_step="$(client_next_step_for_transport_failure "${phase}" "${curl_exit}" "${detail}" "${category}")"
 
+  record_failure "${phase}" "${detail}" "curl_error" "" "${category}" "${next_step}"
   client_print_failure_report "${phase}" "${category}" "${detail}" "${next_step}"
   if [[ -s "${stderr_path}" ]]; then
     printf 'curl stderr:\n' >&2
     cat "${stderr_path}" >&2
   fi
-  fail_phase "${phase}" "${detail}" "curl_error" "" "${category}" "${next_step}"
+  exit 1
 }
 
 fail_local_phase() {
@@ -337,8 +364,9 @@ fail_local_phase() {
   if [[ -z "${next_step}" ]]; then
     next_step="$(client_next_step_for_category "${category}" "${phase}")"
   fi
+  record_failure "${phase}" "${message}" "${error_code}" "${http_status}" "${category}" "${next_step}"
   client_print_failure_report "${phase}" "${category}" "${message}" "${next_step}" "${http_status}" "${error_code}"
-  fail_phase "${phase}" "${message}" "${error_code}" "${http_status}" "${category}" "${next_step}"
+  exit 1
 }
 
 parse_status_snapshot() {
@@ -703,11 +731,11 @@ prepare_path.write_text(json.dumps(prepare_request, indent=2, sort_keys=True) + 
 submit_path.write_text(json.dumps(submit_request, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
 
-echo "workdir=${WORKDIR}"
+progress_line "publish" "workdir=${WORKDIR}"
 
 if [[ "${RUN_BY_DIGEST}" == "true" ]]; then
   ARTIFACT_DIGEST="${ARTIFACT_DIGEST_OPTION}"
-  echo "publish: skipped artifact_digest=${ARTIFACT_DIGEST}"
+  progress_line "publish" "publish: skipped artifact_digest=${ARTIFACT_DIGEST}"
 else
   publish_status=""
   publish_stderr="${WORKDIR}/publish.stderr"
@@ -726,7 +754,7 @@ else
   if [[ -z "${ARTIFACT_DIGEST}" ]]; then
     fail_local_phase "publish" "$(client_category_readiness)" "publish response did not include artifact_digest" "invalid_publish_response" "${publish_status}"
   fi
-  echo "publish: success artifact_digest=${ARTIFACT_DIGEST}"
+  progress_line "publish" "publish: success artifact_digest=${ARTIFACT_DIGEST}"
 
   python3 -I - <<'PY' "${PREPARE_JSON_PATH}" "${SUBMIT_JSON_PATH}" "${ARTIFACT_DIGEST}"
 import json
@@ -761,7 +789,7 @@ prepare_success="$(json_get "${PREPARE_RESPONSE_PATH}" 'payload.get("success", F
 if [[ "${prepare_success}" != "True" ]]; then
   fail_local_phase "prepare" "$(client_category_readiness)" "prepare response was not successful" "prepare_unsuccessful" "${prepare_status}"
 fi
-echo "prepare: success"
+progress_line "prepare" "prepare: success"
 
 submit_status=""
 submit_stderr="${WORKDIR}/submit.stderr"
@@ -788,7 +816,7 @@ if [[ -z "${RUN_ID}" ]]; then
   submit_ambiguity_next_step="$(client_next_step_for_submit_ambiguity "$(client_category_readiness)")"
   fail_local_phase "submit" "$(client_category_readiness)" "submit response omitted run_id" "invalid_submit_response" "${submit_status}" "${submit_ambiguity_next_step}"
 fi
-echo "submit: accepted run_id=${RUN_ID}"
+progress_line "submit" "submit: accepted run_id=${RUN_ID}"
 
 deadline_seconds="$(python3 -I - <<'PY' "${SUBMIT_JSON_PATH}" "${DEFAULT_TIMEOUT_SECONDS}"
 import json
@@ -951,9 +979,9 @@ while true; do
   ERROR_CODE=""
   HTTP_STATUS="${status_http}"
   NEXT_STEP=""
-  echo "execution: success run_id=${RUN_ID} exit_code=0"
+  progress_line "execution" "execution: success run_id=${RUN_ID} exit_code=0"
   if [[ "${FETCH_RESULT:-0}" == "1" ]]; then
-    echo "result: success bytes=${RESULT_BYTES}"
+    progress_line "result" "result: success bytes=${RESULT_BYTES}"
   fi
   break
 done

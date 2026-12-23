@@ -74,6 +74,25 @@ path = "/" + url.split("://", 1)[1].split("/", 1)[1]
 with open(os.environ["STUB_CURL_LOG"], "a", encoding="utf-8") as log:
     log.write(json.dumps({"method": method, "path": path, "body": body, "cert": cert, "key": key, "connect_timeout": connect_timeout, "max_time": max_time}) + "\n")
 
+def wait_for_release(marker_env, release_env):
+    marker = os.environ.get(marker_env)
+    if not marker:
+        return
+    with open(marker, "w", encoding="utf-8") as handle:
+        handle.write("request waiting\n")
+    release = os.environ.get(release_env)
+    while not release or not os.path.exists(release):
+        time.sleep(0.02)
+
+if path == "/v1/executions:submit":
+    wait_for_release("STUB_SUBMIT_WAIT_MARKER", "STUB_SUBMIT_WAIT_RELEASE")
+if path.endswith("/status"):
+    wait_for_release("STUB_STATUS_WAIT_MARKER", "STUB_STATUS_WAIT_RELEASE")
+if path.endswith("/logs"):
+    wait_for_release("STUB_LOGS_WAIT_MARKER", "STUB_LOGS_WAIT_RELEASE")
+if path.endswith("/result"):
+    wait_for_release("STUB_RESULT_WAIT_MARKER", "STUB_RESULT_WAIT_RELEASE")
+
 if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_HANG_MARKER"):
     with open(os.environ["STUB_SUBMIT_HANG_MARKER"], "w", encoding="utf-8") as marker:
         marker.write("submit request arrived\n")
@@ -121,6 +140,9 @@ elif path.endswith("/status"):
         status, answer = 200, {"status": "running", "terminal": False}
     if os.environ.get("STUB_STATUS_SUBMITTED_MARKER"):
         status, answer = 200, {"status": "submitted", "terminal": False}
+    if os.environ.get("STUB_STATUS_STATUS"):
+        status = int(os.environ["STUB_STATUS_STATUS"])
+        answer = os.environ.get("STUB_STATUS_BODY", "")
 elif path.endswith("/logs"):
     with open(os.environ["STUB_CURL_LOG"], encoding="utf-8") as log:
         logs_requests = sum(1 for line in log if json.loads(line)["path"] == path)
