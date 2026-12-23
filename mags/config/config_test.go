@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -74,7 +77,8 @@ func TestWhatAConfigMustNotBe(t *testing.T) {
 		{`"dir": "/var/lib/mags/state"`, `"Dir": "/var/lib/mags/state"`, `Dir`},
 		{`vendor-keys"}
 }`, `vendor-keys"}
-} {}`, `trailing data`},
+} {}`, `after top-level value`},
+		{`"port": 9446`, `"port": "9446"`, `http.port`},
 		{`"127.0.0.1"`, `" "`, "http.bind_address is required"},
 		{`"/etc/mags/server.pem"`, `""`, "tls.cert_file is required"},
 		{`"/etc/mags/server.key"`, `""`, "tls.key_file is required"},
@@ -89,21 +93,23 @@ func TestWhatAConfigMustNotBe(t *testing.T) {
 		{`"research"`, `"agents"`, `both named "agents"`},
 		{`"10.0.0.1"`, `"0.0.0.0"`, "lanes[0].bind_address"},
 		{`"10.0.0.1"`, `"::"`, "lanes[0].bind_address"},
+		{`"10.0.0.1"`, `"::ffff:0.0.0.0"`, "lanes[0].bind_address"},
 		{`"10.0.0.1"`, `""`, "lanes[0].bind_address"},
 		{`"10.0.0.1"`, `"localhost"`, "lanes[0].bind_address"},
 		{`"10.0.0.1", "port": 8080`, `"10.0.0.1", "port": 65536`, "lanes[0].port"},
 		{`"10.0.0.1", "port": 8080`, `"10.0.0.1", "port": -1`, "lanes[0].port"},
-		{`"10.0.0.0/24"`, `"10.0.0.1/24"`, "lanes[0].client_subnet"},
-		{`"10.0.0.0/24"`, `"10.0.0.0"`, "lanes[0].client_subnet"},
-		{`"10.0.0.0/24"`, `"0.0.0.0/0"`, "lanes[0].client_subnet"},
+		{`"10.0.0.0/24"`, `"10.0.0.1/24"`, `lanes[0].client_subnet "10.0.0.1/24" must be`},
+		{`"10.0.0.0/24"`, `"10.0.0.0"`, `lanes[0].client_subnet "10.0.0.0" must be`},
+		{`"10.0.0.0/24"`, `"0.0.0.0/0"`, `lanes[0].client_subnet "0.0.0.0/0" must be`},
+		{`"10.0.0.0/24"`, `"::ffff:10.0.0.0/120"`, `lanes[0].client_subnet "::ffff:10.0.0.0/120" must be`},
 		{`"10.0.0.0/24"`, `"10.0.0.0/16"`, "overlap"},
 		{`4294967296`, `0`, "state.max_bytes must be"},
-		{`"/var/lib/mags/state"`, `""`, "state.dir"},
-		{`"/var/lib/mags/state"`, `"state"`, "state.dir"},
-		{`"/var/lib/mags/state"`, `"/"`, "state.dir"},
-		{`"/var/lib/mags/state"`, `"/var/lib/mags/state/"`, "state.dir"},
-		{`"/var/lib/mags/state"`, `"/var/lib/mags/../state"`, "state.dir"},
-		{`"/var/lib/mags/vendor-keys"`, `""`, "vendor_keys.dir"},
+		{`"/var/lib/mags/state"`, `""`, `state.dir "" must be`},
+		{`"/var/lib/mags/state"`, `"state"`, `state.dir "state" must be`},
+		{`"/var/lib/mags/state"`, `"/"`, `state.dir "/" must be`},
+		{`"/var/lib/mags/state"`, `"/var/lib/mags/state/"`, `state.dir "/var/lib/mags/state/" must be`},
+		{`"/var/lib/mags/state"`, `"/var/lib/mags/../state"`, `state.dir "/var/lib/mags/../state" must be`},
+		{`"/var/lib/mags/vendor-keys"`, `""`, `vendor_keys.dir "" must be`},
 		{`"/var/lib/mags/vendor-keys"`, `"/var/lib/mags/state"`, "outside each other"},
 		{`"/var/lib/mags/vendor-keys"`, `"/var/lib/mags/state/keys"`, "outside each other"},
 		{`"/var/lib/mags/vendor-keys"`, `"/var/lib/mags"`, "outside each other"},
@@ -121,6 +127,11 @@ func TestWhatAConfigMustNotBe(t *testing.T) {
 	none := document[:strings.Index(document, `"lanes"`)] + `"lanes": [],` + document[strings.Index(document, `"state"`):]
 	if _, err := load(t, none); err == nil || !strings.Contains(err.Error(), "at least one lane") {
 		t.Errorf("no lanes: %v", err)
+	}
+	for _, limit := range [][2]string{{`9446`, `65535`}, {`"10.0.0.1", "port": 8080`, `"10.0.0.1", "port": 65535`}, {`4294967296`, `1`}} {
+		if _, err := load(t, strings.Replace(document, limit[0], limit[1], 1)); err != nil {
+			t.Error(err)
+		}
 	}
 	// Names that only begin alike are not inside each other.
 	if _, err := load(t, strings.Replace(document, "/var/lib/mags/vendor-keys", "/var/lib/mags/state-keys", 1)); err != nil {
@@ -162,5 +173,48 @@ func TestTheExampleConfig(t *testing.T) {
 	}
 	if len(cfg.Lanes) != 1 || cfg.State.MaxBytes != 4<<30 {
 		t.Errorf("config %+v", cfg)
+	}
+}
+
+// The settings page names every setting, and none that the code does not have.
+func TestTheSettingsOnThePage(t *testing.T) {
+	t.Parallel()
+
+	const page = ".docs/system_overview/configuration.md"
+	section := testutil.Section(t, testutil.Read(t, page), "\n## MAGS\n", "\n## Nomad")
+	names := func(value any) []string {
+		var names []string
+		for _, field := range reflect.VisibleFields(reflect.TypeOf(value)) {
+			names = append(names, field.Tag.Get("json"))
+		}
+		return names
+	}
+	bullet := regexp.MustCompile("(?m)^- `([a-z_]+)`")
+	var groups []string
+	for _, match := range bullet.FindAllStringSubmatch(testutil.Section(t, section, "### Required config groups", "### Required fields"), -1) {
+		groups = append(groups, match[1])
+	}
+	if want := names(Config{}); !slices.Equal(groups, want) {
+		t.Errorf("the page has the groups %q, and the code %q", groups, want)
+	}
+	var fields []string
+	list := testutil.Section(t, section, "### Required fields", "Every field is required but")
+	for line := range strings.Lines(list) {
+		item, isItem := strings.CutPrefix(strings.TrimSpace(line), "- `")
+		if !isItem {
+			continue
+		}
+		for name := range strings.SplitSeq(strings.SplitN(item, ",", 2)[0], " and `") {
+			fields = append(fields, strings.TrimSuffix(strings.TrimSpace(name), "`"))
+		}
+	}
+	want := []string{"security.bootstrap_issuer_common_name"}
+	want = append(want, names(LaneConfig{})...)
+	for _, name := range names(StateConfig{}) {
+		want = append(want, "state."+name)
+	}
+	want = append(want, "vendor_keys."+names(VendorKeysConfig{})[0])
+	if !slices.Equal(fields, want) {
+		t.Errorf("the page has the fields %q, and the code %q", fields, want)
 	}
 }

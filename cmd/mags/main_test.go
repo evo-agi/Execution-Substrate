@@ -61,7 +61,7 @@ func TestKeyImportTakesTheKeyFromStandardInput(t *testing.T) {
 
 	path, keys := writeConfig(t)
 	var stdout, stderr bytes.Buffer
-	if code := importKey([]string{"-config", path, "-api", "anthropic-messages", "-name", "dev"}, stdin(t, testKey+"\n"), &stdout, &stderr); code != 0 {
+	if code := run([]string{"key", "import", "-config", path, "-api", "anthropic-messages", "-name", "dev"}, stdin(t, testKey+"\n"), &stdout, &stderr); code != 0 {
 		t.Fatalf("exit %d: %s", code, stderr.String())
 	}
 	want := "imported anthropic-messages/dev, fingerprint " + vendorkeys.Fingerprint([]byte(testKey)) + "\n"
@@ -82,6 +82,7 @@ func TestKeyImportRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer terminal.Close()
+	command := []string{"key", "import"}
 	valid := []string{"-config", path, "-api", "anthropic-messages", "-name", "dev"}
 	for name, test := range map[string]struct {
 		arguments []string
@@ -94,13 +95,14 @@ func TestKeyImportRefusals(t *testing.T) {
 		"no model API":                         {append([]string{"-name", "dev"}, valid[:2]...), stdin(t, testKey), 2, "usage: mags key import"},
 		"no name":                              {valid[:4], stdin(t, testKey), 2, "usage: mags key import"},
 		"the key as argument":                  {append(append([]string{}, valid...), testKey), stdin(t, testKey), 2, "usage: mags key import"},
-		"an unknown flag":                      {[]string{"-key", "x"}, stdin(t, testKey), 2, "flag provided but not defined"},
+		"nothing":                              {nil, stdin(t, testKey), 2, "usage: mags key import"},
+		"an unknown flag":                      {append(append([]string{}, valid...), "-key", "x"), stdin(t, testKey), 2, "flag provided but not defined"},
 		"another file":                         {[]string{"-config", path + "x", "-api", "anthropic-messages", "-name", "dev"}, stdin(t, testKey), 1, "load config"},
 		"an unknown model API":                 {[]string{"-config", path, "-api", "other", "-name", "dev"}, stdin(t, testKey), 1, `model API "other" is unknown`},
 		"another text":                         {valid, stdin(t, "private text"), 1, "not an API key"},
 	} {
 		var stdout, stderr bytes.Buffer
-		code := importKey(test.arguments, test.stdin, &stdout, &stderr)
+		code := run(append(command[:2:2], test.arguments...), test.stdin, &stdout, &stderr)
 		if code != test.code || !strings.Contains(stderr.String(), test.want) || stdout.Len() != 0 {
 			t.Errorf("%s: exit %d, %q and %q", name, code, stdout.String(), stderr.String())
 		}
@@ -119,7 +121,7 @@ func TestKeyImportRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stdout, stderr bytes.Buffer
-	if code := importKey(valid, stdin(t, testKey), &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "vendor_keys.dir") {
+	if code := run(append(command[:2:2], valid...), stdin(t, testKey), &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "vendor_keys.dir") {
 		t.Errorf("a folder that others can write: exit %d, %q", code, stderr.String())
 	}
 }
@@ -196,6 +198,17 @@ func TestServeRefusals(t *testing.T) {
 	t.Parallel()
 
 	path, _ := writeConfig(t)
+	noCertificates, _ := writeConfig(t)
+	document, err := os.ReadFile(noCertificates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"server.pem", "server.key", "clients.pem"} {
+		document = bytes.Replace(document, []byte("/missing/"+name), []byte(noCertificates), 1)
+	}
+	if err := os.WriteFile(noCertificates, document, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	open := filepath.Join(t.TempDir(), "open")
 	if err := os.Mkdir(open, 0o700); err != nil {
 		t.Fatal(err)
@@ -212,16 +225,19 @@ func TestServeRefusals(t *testing.T) {
 		want      string
 	}{
 		"no config":                        {nil, 2, "usage: mags -config <file>"},
-		"an unknown command":               {[]string{"key", "import"}, 2, "usage: mags -config <file>"},
+		"half a command":                   {[]string{"key"}, 2, "usage: mags -config <file>"},
+		"an unknown command":               {[]string{"key", "export"}, 2, "usage: mags -config <file>"},
+		"another unknown command":          {[]string{"token", "import"}, 2, "usage: mags -config <file>"},
 		"something more":                   {[]string{"-config", path, "x"}, 2, "usage: mags -config <file>"},
-		"an unknown flag":                  {[]string{"-x"}, 2, "flag provided but not defined"},
+		"an unknown flag":                  {[]string{"-config", path, "-x"}, 2, "flag provided but not defined"},
 		"a missing config":                 {[]string{"-config", path + "x"}, 1, "load config"},
 		"a config that others can replace": {[]string{"-config", filepath.Join(open, "mags.json")}, 1, "above the config file, has mode 0777"},
-		"missing certificates":             {[]string{"-config", path}, 1, "tls.cert_file"},
+		"missing certificates":             {[]string{"-config", path}, 1, "build app: "},
+		"certificates that are none":       {[]string{"-config", noCertificates}, 1, "start app: load tls key pair: "},
 	} {
-		var stderr bytes.Buffer
-		if code := serve(test.arguments, &stderr); code != test.code || !strings.Contains(stderr.String(), test.want) {
-			t.Errorf("%s: exit %d, %q", name, code, stderr.String())
+		var stdout, stderr bytes.Buffer
+		if code := run(test.arguments, nil, &stdout, &stderr); code != test.code || !strings.Contains(stderr.String(), test.want) || stdout.Len() != 0 {
+			t.Errorf("%s: exit %d, %q and %q", name, code, stdout.String(), stderr.String())
 		}
 	}
 }

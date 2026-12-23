@@ -1,10 +1,8 @@
 package config
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -68,21 +66,19 @@ type VendorKeysConfig struct {
 	Dir string `json:"dir"`
 }
 
+// Service is what the parent-folder rule calls MAGS in its refusals.
+const Service = pathtrust.Service("MAGS")
+
 func Load(path string) (Config, error) {
 	document, err := os.ReadFile(path)
 	if err != nil {
 		return Config{}, fmt.Errorf("open config: %w", err)
 	}
 	var cfg Config
-	decoder := json.NewDecoder(bytes.NewReader(document))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&cfg); err != nil {
+	if err := json.Unmarshal(document, &cfg); err != nil {
 		return Config{}, fmt.Errorf("decode config: %w", err)
 	}
-	var trailing json.RawMessage
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		return Config{}, fmt.Errorf("decode config: trailing data after first JSON document")
-	}
+	// This also refuses a key that MAGS does not have.
 	if err := exactkeys.Check(document, cfg); err != nil {
 		return Config{}, fmt.Errorf("decode config: %w", err)
 	}
@@ -137,10 +133,10 @@ func (c Config) validateLanes() error {
 		if !contract.ValidName(lane.Name) {
 			return fmt.Errorf("%s.name %q must be lower-case letters, digits and hyphens, at most 63 of them", at, lane.Name)
 		}
-		// A lane must not listen on every address: other networks would
-		// reach its door.
+		// A lane must not listen on every address, in either spelling of an
+		// IPv4 one: other networks would reach its door.
 		address, err := netip.ParseAddr(lane.BindAddress)
-		if err != nil || address.IsUnspecified() {
+		if err != nil || address.Unmap().IsUnspecified() {
 			return fmt.Errorf("%s.bind_address %q must be one IP address of this host", at, lane.BindAddress)
 		}
 		if lane.Port < 0 || lane.Port > 65535 {
@@ -168,7 +164,8 @@ func (l LaneConfig) Clients() (netip.Prefix, error) {
 	if err != nil {
 		return netip.Prefix{}, err
 	}
-	if subnet != subnet.Masked() || subnet.Bits() == 0 {
+	// No client has an IPv4 address in its IPv6 spelling.
+	if subnet != subnet.Masked() || subnet.Bits() == 0 || subnet.Addr().Is4In6() {
 		return netip.Prefix{}, fmt.Errorf("%s is not a network", l.ClientSubnet)
 	}
 	return subnet, nil

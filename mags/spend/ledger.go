@@ -74,10 +74,7 @@ type vendorAnswer struct {
 }
 
 func encodeLine(value any) ([]byte, error) {
-	encoded, err := json.Marshal(value)
-	if err != nil {
-		return nil, err
-	}
+	encoded, _ := json.Marshal(value) // The types of a ledger always encode.
 	encoded = append(encoded, '\n')
 	if len(encoded) > MaxLineBytes {
 		return nil, fmt.Errorf("a ledger line of %d bytes is longer than %d", len(encoded), MaxLineBytes)
@@ -200,11 +197,7 @@ func decodeLine(text []byte, target any) error {
 	if err := json.Unmarshal(text, target); err != nil {
 		return err
 	}
-	again, err := encodeLine(target)
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(again, text) {
+	if again, _ := encodeLine(target); !bytes.Equal(again, text) {
 		return errors.New("it is not a line that MAGS writes")
 	}
 	return nil

@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"execution-substrate/mags/contract"
@@ -163,12 +167,39 @@ func TestTheLinesOfALedger(t *testing.T) {
 	if got := f.ledger(); got != want {
 		t.Fatalf("ledger:\n%s\nwant:\n%s", got, want)
 	}
-	for name, mode := range map[string]os.FileMode{"": os.ModeDir | 0o700, ledgerFile: 0o600, allowanceFile: 0o600} {
+	for name, mode := range map[string]os.FileMode{"": os.ModeDir | 0o700, "ledger.jsonl": 0o600, "allowance.json": 0o600} {
 		if info, err := os.Lstat(f.path(name)); err != nil || info.Mode() != mode {
 			t.Errorf("%s: %v, %v", name, info, err)
 		}
 	}
 	f.refusesToken("after a request that ended the allowance")
+	f.restart()
+	f.refusesToken("after that and a restart")
+}
+
+func TestAClockThatIsSetBack(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	request := f.reserve(usd)
+	f.clock.add(-time.Minute)
+	request.End(Outcome{Status: 200, Charge: usd})
+	if got := f.ledger(); !strings.Contains(got, `{"event":"ended","request":1,"duration_ms":0,`) {
+		t.Fatalf("ledger: %s", got)
+	}
+}
+
+func TestAnotherRequestDoesNotReviveAnAllowance(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	first, second, third := f.reserve(usd), f.reserve(usd), f.begin()
+	first.End(Outcome{Status: 200, Charge: usd, EndsAllowance: "a reason"})
+	second.End(Outcome{Status: 200, Charge: usd})
+	if err := third.Reserve(asked, 1); !errors.Is(err, ErrRunToken) {
+		t.Fatalf("Reserve = %v", err)
+	}
+	f.refusesToken("after the end of another request")
 	f.restart()
 	f.refusesToken("after that and a restart")
 }
@@ -465,6 +496,10 @@ func TestADamagedLedgerRefusesItsRun(t *testing.T) {
 		},
 		"a folder": func(path string) error { return errors.Join(os.Remove(path), os.Mkdir(path, 0o700)) },
 		"too long": func(path string) error { return os.Truncate(path, MaxLedgerBytes+MaxLineBytes+1) },
+		// The first line is right but for a space.
+		"another spelling": func(path string) error {
+			return os.WriteFile(path, []byte(strings.Replace(whole, `"lane":`, `"lane": `, 1)), 0o600)
+		},
 	} {
 		f := newFixture(t)
 		if err := change(f.path(ledgerFile)); err != nil {
@@ -486,36 +521,87 @@ func (f *fixture) isDamaged(name string) {
 func TestADamagedAllowanceRefusesItsRun(t *testing.T) {
 	t.Parallel()
 
-	for name, change := range map[string]func(path string, encoded []byte) error{
-		"cut off": func(path string, encoded []byte) error { return os.WriteFile(path, encoded[:len(encoded)-1], 0o600) },
-		"empty":   func(path string, _ []byte) error { return os.WriteFile(path, nil, 0o600) },
-		"another format": func(path string, encoded []byte) error {
+	for name, test := range map[string]struct {
+		change func(path string, encoded []byte) error
+		want   string
+	}{
+		"cut off": {func(path string, encoded []byte) error { return os.WriteFile(path, encoded[:len(encoded)-1], 0o600) }, "not JSON"},
+		"empty":   {func(path string, _ []byte) error { return os.WriteFile(path, nil, 0o600) }, "not JSON"},
+		"another format": {func(path string, encoded []byte) error {
 			return os.WriteFile(path, bytes.Replace(encoded, []byte(`"v1"`), []byte(`"v2"`), 1), 0o600)
-		},
-		"another run": func(path string, encoded []byte) error {
+		}, "/v2 is not"},
+		"another run": {func(path string, encoded []byte) error {
 			return os.WriteFile(path, bytes.Replace(encoded, []byte(runID), []byte("run-ffffffffffffffff"), 1), 0o600)
-		},
-		"a higher cap, written by hand": func(path string, encoded []byte) error {
+		}, "it is for another run"},
+		"a higher cap, written by hand": {func(path string, encoded []byte) error {
 			return os.WriteFile(path, append(bytes.Replace(encoded, []byte("5.00"), []byte("500.00"), 1), '\n'), 0o600)
-		},
-		"too long": func(path string, _ []byte) error { return os.Truncate(path, contract.MaxAllowanceBytes+1) },
-		"a link": func(path string, _ []byte) error {
+		}, "one accepted encoding"},
+		"too long": {func(path string, _ []byte) error { return os.Truncate(path, contract.MaxAllowanceBytes+1) }, "it is longer than 16384 bytes"},
+		"a link": {func(path string, _ []byte) error {
 			return errors.Join(os.Rename(path, path+"x"), os.Symlink(path+"x", path))
-		},
+		}, "it is a link"},
+		"a folder": {func(path string, _ []byte) error {
+			return errors.Join(os.Remove(path), os.Mkdir(path, 0o700))
+		}, "it is not a regular file"},
 	} {
 		f := newFixture(t)
 		encoded, err := os.ReadFile(f.path(allowanceFile))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := change(f.path(allowanceFile), encoded); err != nil {
+		if err := test.change(f.path(allowanceFile), encoded); err != nil {
 			t.Fatal(err)
 		}
 		f.isDamaged(name)
 		f.isDamaged(name + ", again")
+		if reason := f.store.runs[runID].unreadable.Error(); !strings.Contains(reason, "the allowance of "+runID+" is damaged: ") || !strings.Contains(reason, test.want) {
+			t.Errorf("%s: %s", name, reason)
+		}
 		if used, err := f.store.usedBytes(); err != nil || used != folderBytes+MaxLedgerBytes {
 			t.Errorf("%s: %d bytes in use, %v", name, used, err)
 		}
+		// Damage never gives the run a second budget.
+		before := f.ledger()
+		allowance, _, err := contract.DecodeAllowance(encoded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if created, err := f.store.Put(allowance); err == nil || created || f.ledger() != before {
+			t.Errorf("%s: stored again: %v, %v", name, created, err)
+		}
+	}
+}
+
+func TestAnAllowanceThatCannotBeReadNow(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	folder := f.path("")
+	if err := errors.Join(os.Rename(folder, folder+"x"), os.WriteFile(folder, nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	var record *RecordError
+	if request, err := f.store.Begin(f.token, "agents"); request != nil || !errors.As(err, &record) || record.Permanent || !strings.HasPrefix(err.Error(), "read the allowance of "+runID+": ") {
+		t.Fatalf("Begin = %v, %v", request, err)
+	}
+	if err := errors.Join(os.Remove(folder), os.Rename(folder+"x", folder)); err != nil {
+		t.Fatal(err)
+	}
+	f.begin()
+}
+
+func TestAFileIsReadWholeOrNotAtAll(t *testing.T) {
+	t.Parallel()
+
+	if content, err := readAll(strings.NewReader("12345"), 5); err != nil || string(content) != "12345" {
+		t.Errorf("as long as it may be: %q, %v", content, err)
+	}
+	if content, err := readAll(strings.NewReader("123456"), 5); !errors.Is(err, errForeignFile) || content != nil {
+		t.Errorf("a byte longer: %q, %v", content, err)
+	}
+	broken := io.MultiReader(strings.NewReader("12"), iotest.ErrReader(syscall.EIO))
+	if content, err := readAll(broken, 5); !errors.Is(err, syscall.EIO) || content != nil {
+		t.Errorf("a disk that fails: %q, %v", content, err)
 	}
 }
 
@@ -537,17 +623,17 @@ func TestALedgerThatCannotBeWrittenNow(t *testing.T) {
 	}
 	f.store.runs[runID].ledger.Close()
 
-	isTemporary := func(name string, err error) {
+	isTemporary := func(want string, err error) {
 		t.Helper()
 		var record *RecordError
-		if !errors.As(err, &record) || record.Permanent {
-			t.Errorf("%s: %v", name, err)
+		if !errors.As(err, &record) || record.Permanent || !strings.Contains(err.Error(), want+" the ledger of "+runID+": ") {
+			t.Errorf("%s: %v", want, err)
 		}
 	}
-	isTemporary("the write fails", first.Reserve(asked, usd))
-	isTemporary("the ledger cannot be opened again", first.Reserve(asked, usd))
+	isTemporary("write", first.Reserve(asked, usd))
+	isTemporary("write", first.Reserve(asked, usd))
 	_, err := f.store.Begin(f.token, "agents")
-	isTemporary("a new request", err)
+	isTemporary("write", err)
 	second.Refuse(Asked{}, 400, "x")
 	sent.End(Outcome{Status: 200, Charge: 0})
 	if f.ledger() != before {
@@ -557,6 +643,23 @@ func TestALedgerThatCannotBeWrittenNow(t *testing.T) {
 	if err := os.RemoveAll(blocked); err != nil {
 		t.Fatal(err)
 	}
+
+	// A file in place of the run's folder: the ledger is not missing, and
+	// cannot be opened.
+	folder := f.path("")
+	if err := errors.Join(os.Rename(folder, folder+"x"), os.WriteFile(folder, nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	isTemporary("read", first.Reserve(asked, usd))
+	// Requests that MAGS cannot record come to an end too.
+	begun := f.store.runs[runID].begun
+	f.store.runs[runID].begun = MaxRequests
+	f.refusesToken("after the last request, without a ledger")
+	f.store.runs[runID].begun = begun
+	if err := errors.Join(os.Remove(folder), os.Rename(folder+"x", folder)); err != nil {
+		t.Fatal(err)
+	}
+
 	// The end of the sent request was lost, so its reservation stays.
 	if err := first.Reserve(asked, 4*usd+1); !errors.Is(err, ErrSpendLimit) {
 		t.Fatalf("Reserve = %v", err)
@@ -574,16 +677,93 @@ func TestAReservationIsOnDiskBeforeItIsGiven(t *testing.T) {
 	t.Parallel()
 
 	f := newFixture(t)
-	f.reserve(3 * usd)
-	// Another process sees it at once.
-	content, err := os.ReadFile(f.path(ledgerFile))
+	request := f.begin()
+	var synced contract.Amount
+	f.store.sync = func(file *os.File) error {
+		// The whole line is written by now.
+		sums, whole, err := readLedger([]byte(f.ledger()), runID, "agents")
+		if err != nil || file.Name() != f.path(ledgerFile) || len(whole) != len(f.ledger()) {
+			t.Errorf("%s: %+v, %v", file.Name(), sums, err)
+		}
+		synced = sums.committed()
+		return file.Sync()
+	}
+	if err := request.Reserve(asked, 3*usd); err != nil || synced != 3*usd {
+		t.Fatalf("%s is on disk, %v", synced, err)
+	}
+
+	// When it is unknown whether it is on disk, the request does not go out,
+	// and what the ledger then holds counts.
+	f.store.sync = func(*os.File) error { return syscall.EIO }
+	var record *RecordError
+	if err := request.Reserve(asked, usd); !errors.As(err, &record) || record.Permanent || !errors.Is(err, syscall.EIO) {
+		t.Fatalf("Reserve = %v", err)
+	}
+	f.store.sync = (*os.File).Sync
+	if err := request.Reserve(asked, usd+1); !errors.Is(err, ErrSpendLimit) {
+		t.Fatalf("Reserve = %v", err)
+	}
+	if err := request.Reserve(asked, usd); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A ledger that is open is not read again, so no request of a long run waits
+// for a ledger of many megabytes.
+func TestALedgerIsReadOnce(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.reserve(usd)
+	before, err := os.Lstat(f.path(ledgerFile))
 	if err != nil {
 		t.Fatal(err)
 	}
-	sums, _, err := readLedger(content, runID, "agents")
-	if err != nil || sums.committed() != 3*usd {
-		t.Fatalf("%+v, %v", sums, err)
+	f.reserve(usd)
+	if after, err := os.Lstat(f.path(ledgerFile)); err != nil || !os.SameFile(before, after) {
+		t.Fatalf("the ledger was written anew: %v", err)
 	}
+}
+
+// Without t.Parallel, no other test writes to the log.
+func TestWhatOnlyTheLogSays(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	says := func(want string) {
+		t.Helper()
+		if !strings.Contains(logged.String(), want) || strings.Count(logged.String(), "\n") != 1 {
+			t.Errorf("the log says %q, want %q", logged.String(), want)
+		}
+		logged.Reset()
+	}
+
+	f := newFixture(t)
+	refused, sent := f.begin(), f.reserve(usd)
+	f.store.sync = func(*os.File) error { return syscall.EIO }
+	refused.Refuse(Asked{}, 400, "x")
+	says("mags: a refused request leaves no line: write the ledger of " + runID + ": input/output error")
+	sent.End(Outcome{Status: 200})
+	says("mags: a reservation stays open: write the ledger of " + runID + ": input/output error")
+
+	if err := os.WriteFile(f.path(ledgerFile), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.isDamaged("ledger")
+	f.isDamaged("ledger, again")
+	says("mags: the ledger of " + runID + " is damaged: it has no first line")
+	refused.Refuse(Asked{}, 400, "x")
+	says("mags: a refused request leaves no line: the ledger of " + runID + " is damaged: it has no first line")
+	sent.End(Outcome{Status: 200})
+	says("mags: a reservation stays open: the ledger of " + runID + " is damaged: it has no first line")
+
+	if err := os.WriteFile(f.path(allowanceFile), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.restart()
+	f.isDamaged("allowance")
+	f.isDamaged("allowance, again")
+	says("mags: the allowance of " + runID + " is damaged: ")
 }
 
 func TestVendorTextThatIsNotPlainIsLeftOut(t *testing.T) {
@@ -621,8 +801,16 @@ func TestTheLongestLineFits(t *testing.T) {
 			t.Errorf("%d bytes, %v", len(encoded), err)
 		}
 	}
-	if MaxLedgerBytes >= 40<<20 {
+	// Each request can have two lines, after the first one.
+	if MaxLedgerBytes != 20_001*2_048 {
 		t.Errorf("a ledger can take %d bytes", MaxLedgerBytes)
+	}
+	// The quotes and the newline are 3 bytes.
+	if encoded, err := encodeLine(strings.Repeat("x", MaxLineBytes-3)); err != nil || len(encoded) != MaxLineBytes {
+		t.Errorf("the longest line has %d bytes, %v", len(encoded), err)
+	}
+	if encoded, err := encodeLine(strings.Repeat("x", MaxLineBytes-2)); err == nil || encoded != nil {
+		t.Errorf("a longer line has %d bytes", len(encoded))
 	}
 }
 
@@ -656,7 +844,11 @@ func TestPutTakesOneAllowanceForARun(t *testing.T) {
 	if after, err := f.store.Lookup(runID); err != nil || !bytes.Equal(after, encoded) || f.ledger() != before {
 		t.Fatalf("the allowance or the ledger changed: %s, %v", after, err)
 	}
-	for _, id := range []string{"run-ffffffffffffffff", "../" + runID, ""} {
+	// Only a run ID leads to a folder.
+	if err := os.CopyFS(filepath.Join(f.folder, "other"), os.DirFS(f.path(""))); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"run-ffffffffffffffff", "../other", "../runs/" + runID, ""} {
 		if encoded, err := f.store.Lookup(id); encoded != nil || err != nil {
 			t.Errorf("Lookup(%q) = %s, %v", id, encoded, err)
 		}
@@ -689,13 +881,59 @@ func TestAPutThatACrashCutOffCanBeSentAgain(t *testing.T) {
 	request.Close()
 }
 
+func TestAPutThatFailsLeavesNoAllowance(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	allowance, token := allowanceFor(t, "run-00000000000000aa")
+	folder := filepath.Join(f.folder, "runs", allowance.Run.ID)
+	fails := func(name string) {
+		t.Helper()
+		if created, err := f.store.Put(allowance); err == nil || created {
+			t.Errorf("%s: Put = %v, %v", name, created, err)
+		}
+		if _, err := os.Stat(filepath.Join(folder, "allowance.json")); err == nil {
+			t.Errorf("%s: the allowance is there", name)
+		}
+	}
+	if err := os.WriteFile(folder, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fails("a file in place of the folder")
+	if err := os.Remove(folder); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"ledger.jsonl", "allowance.json"} {
+		blocked := filepath.Join(folder, name+".new")
+		if err := os.MkdirAll(filepath.Join(blocked, "x"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		fails(name)
+		if err := os.RemoveAll(blocked); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if created, err := f.store.Put(allowance); err != nil || !created {
+		t.Fatalf("Put = %v, %v", created, err)
+	}
+	request, err := f.store.Begin(token, "agents")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Close()
+}
+
 func TestTheRoomForLedgersIsBounded(t *testing.T) {
 	t.Parallel()
 
+	if folderBytes != 32<<10 {
+		t.Errorf("a run counts for %d bytes besides its ledger", folderBytes)
+	}
 	clock := newClock()
 	folder := filepath.Join(t.TempDir(), "state")
-	// Room for two runs in force and one that has ended.
-	store, err := Open(folder, 2*(folderBytes+MaxLedgerBytes)+folderBytes+1000, clock.now)
+	// Room for exactly two runs in force and one that has ended.
+	first := int64(len(`{"schema":{"name":"execution-substrate.model-spend-ledger","version":"v1"},"run":{"id":"run-0123456789abcdef"},"lane":"agents"}` + "\n"))
+	store, err := Open(folder, 2*(folderBytes+MaxLedgerBytes)+folderBytes+first, clock.now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -708,7 +946,10 @@ func TestTheRoomForLedgersIsBounded(t *testing.T) {
 			allowance.EndsAt = contract.FormatTime(clock.now().Add(end))
 			known[number] = allowance
 		}
-		_, err := store.Put(allowance)
+		created, err := store.Put(allowance)
+		if created != (err == nil && !ok) {
+			t.Errorf("run %d: created is %v, with %v", number, created, err)
+		}
 		return err
 	}
 	for number := range 2 {
@@ -726,14 +967,62 @@ func TestTheRoomForLedgersIsBounded(t *testing.T) {
 	if err := put(3, time.Hour); err != nil {
 		t.Fatalf("a third run after two have ended: %v", err)
 	}
+	delete(known, 4)
 	if err := put(4, time.Hour); !errors.Is(err, ErrFull) {
 		t.Fatalf("a fourth run: %v", err)
 	}
+	delete(known, 4)
 	if err := os.RemoveAll(filepath.Join(folder, "runs", "run-0000000000000000")); err != nil {
 		t.Fatal(err)
 	}
 	if err := put(4, time.Hour); err != nil {
 		t.Fatalf("a fourth run after the owner removed one: %v", err)
+	}
+}
+
+// What a run's folder counts for, by what is in it.
+func TestTheRoomOfOneLedger(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		change func(f *fixture) error
+		want   int64
+	}{
+		"in force": {func(*fixture) error { return nil }, folderBytes + MaxLedgerBytes},
+		"ended": {func(f *fixture) error {
+			f.clock.add(time.Hour)
+			return os.WriteFile(f.path(ledgerFile), make([]byte, 5000), 0o600)
+		}, folderBytes + 5000},
+		"ended, without a ledger":       {func(f *fixture) error { f.clock.add(time.Hour); return os.Remove(f.path(ledgerFile)) }, folderBytes},
+		"a damaged allowance":           {func(f *fixture) error { return os.WriteFile(f.path(allowanceFile), []byte("x"), 0o600) }, folderBytes + MaxLedgerBytes},
+		"an allowance that is too long": {func(f *fixture) error { return os.Truncate(f.path(allowanceFile), 1<<20) }, folderBytes + MaxLedgerBytes},
+		"a ledger without an allowance": {func(f *fixture) error {
+			return errors.Join(os.Remove(f.path(allowanceFile)), os.WriteFile(f.path(ledgerFile), make([]byte, 7), 0o600))
+		}, folderBytes + 7},
+		"a file in place of the folder": {func(f *fixture) error {
+			return errors.Join(os.RemoveAll(f.path("")), os.WriteFile(f.path(""), nil, 0o600))
+		}, folderBytes + MaxLedgerBytes},
+		"another folder and file": {func(f *fixture) error {
+			runs := filepath.Join(f.folder, "runs")
+			return errors.Join(os.RemoveAll(f.path("")), os.Mkdir(filepath.Join(runs, "lost+found"), 0o700), os.WriteFile(filepath.Join(runs, ".DS_Store"), make([]byte, 9), 0o600))
+		}, 0},
+	} {
+		f := newFixture(t)
+		if err := test.change(f); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := f.store.usedBytes(); err != nil || got != test.want {
+			t.Errorf("%s: %d bytes, %v, want %d", name, got, err, test.want)
+		}
+	}
+
+	f := newFixture(t)
+	if err := os.RemoveAll(filepath.Join(f.folder, "runs")); err != nil {
+		t.Fatal(err)
+	}
+	allowance, _ := allowanceFor(t, "run-00000000000000aa")
+	if created, err := f.store.Put(allowance); !errors.Is(err, os.ErrNotExist) || created {
+		t.Errorf("without a folder of runs: %v, %v", created, err)
 	}
 }
 
@@ -765,6 +1054,44 @@ func TestEndedRunsLeaveMemory(t *testing.T) {
 	if !strings.Contains(f.ledger(), `"event":"refused"`) {
 		t.Fatal("the last request left no line")
 	}
+
+	// A request can find its run just before the store drops it.
+	found := f.store.runs[runID]
+	held.Close()
+	f.store.forgetEnded()
+	if request, err := found.begin(); !errors.Is(err, ErrRunToken) || len(f.store.runs) != 0 {
+		t.Fatalf("begin = %v, %v, with %d runs in memory", request, err, len(f.store.runs))
+	}
+	if found.ledger != nil {
+		t.Fatal("the ledger of an ended run stays open")
+	}
+}
+
+func TestAFolderThatCannotBeUsed(t *testing.T) {
+	t.Parallel()
+
+	folder := t.TempDir()
+	// MAGS makes no folder around its own.
+	if store, err := Open(filepath.Join(folder, "missing", "state"), room, time.Now); store != nil || !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("%v, %v", store, err)
+	}
+	state := filepath.Join(folder, "state")
+	runs := filepath.Join(state, "runs")
+	if err := errors.Join(os.Mkdir(state, 0o700), os.WriteFile(runs, nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	if store, err := Open(state, room, time.Now); store != nil || err == nil {
+		t.Errorf("%v, %v", store, err)
+	}
+	// It did not keep the lock.
+	if err := os.Remove(runs); err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(state, room, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
 }
 
 func TestOneStoreForAFolder(t *testing.T) {

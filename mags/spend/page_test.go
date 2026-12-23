@@ -46,3 +46,18 @@ func TestTheLimitsOnTheContractPage(t *testing.T) {
 		t.Errorf("the code has %d, %d and %d", MaxConcurrentRequests, MaxRequests, MaxLineBytes)
 	}
 }
+
+// The settings page tells the owner how much room the ledgers need.
+func TestTheRoomOnTheSettingsPage(t *testing.T) {
+	t.Parallel()
+
+	const page = ".docs/system_overview/configuration.md"
+	testutil.ContainsAll(t, page, testutil.Compact(testutil.Read(t, page)),
+		"A run may write a ledger of up to 40 MiB, so MAGS counts that much for each run whose allowance is in force.",
+		"4 GiB is room for about 100 runs at the same time.",
+		"Remove a run's folder, `<state.dir>/runs/<run ID>`,",
+	)
+	if MaxLedgerBytes > 40<<20 || MaxLedgerBytes < 39<<20 {
+		t.Errorf("the longest ledger of the code has %d bytes", MaxLedgerBytes)
+	}
+}

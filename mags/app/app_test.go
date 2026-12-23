@@ -10,7 +10,9 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"io"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
@@ -242,6 +244,15 @@ func TestARunFromItsAllowanceToItsLedger(t *testing.T) {
 		t.Errorf("health: %d %s", status, text)
 	}
 	shutdown(t, app, 10*time.Second)
+	if app.started.Load() {
+		t.Error("it says that it runs")
+	}
+	for _, address := range append(addresses.Lanes, addresses.Control) {
+		if connection, err := net.Dial("tcp", address); err == nil {
+			connection.Close()
+			t.Errorf("%s still listens", address)
+		}
+	}
 
 	// A new MAGS on the same folder goes on where the first one stopped.
 	app, addresses = start(t, cfg, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, answer) })
@@ -251,7 +262,12 @@ func TestARunFromItsAllowanceToItsLedger(t *testing.T) {
 	if text := ledger(t, cfg); strings.Count(text, "\n") != 5 {
 		t.Errorf("ledger %s", text)
 	}
-	shutdown(t, app, 10*time.Second)
+	if err := app.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Shutdown(t.Context()); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("Shutdown = %v", err)
+	}
 }
 
 func TestShutdownLetsARequestEnd(t *testing.T) {
@@ -324,25 +340,84 @@ func TestStartListensForEveryoneOrNobody(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer taken.Close()
+	port := taken.Addr().(*net.TCPAddr).Port
 	cfg := testConfig(t, newIssuer(t))
-	cfg.Lanes[1].Port = taken.Addr().(*net.TCPAddr).Port
 	app, err := newApp(cfg, nil, time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer app.store.Close()
-	addresses, err := app.Start()
-	if err == nil || !strings.Contains(err.Error(), "listen for lane elsewhere") {
-		t.Fatalf("Start = %v, %v", addresses, err)
-	}
-	if app.started.Load() {
-		t.Error("it says that it has started")
-	}
-	for _, address := range append(addresses.Lanes, addresses.Control) {
-		if connection, err := net.Dial("tcp", address); err == nil {
-			connection.Close()
-			t.Errorf("%s still listens", address)
+	var opened []net.Listener
+	app.listen = func(network, address string) (net.Listener, error) {
+		listener, err := net.Listen(network, address)
+		if err == nil {
+			opened = append(opened, listener)
 		}
+		return listener, err
+	}
+	fails := func(want string, others int) {
+		t.Helper()
+		opened = nil
+		addresses, err := app.Start()
+		if err == nil || !strings.HasPrefix(err.Error(), want) || addresses.Control != "" || addresses.Lanes != nil || len(opened) != others {
+			t.Fatalf("Start = %v, %v, with %d listeners before it", addresses, err, len(opened))
+		}
+		if app.started.Load() {
+			t.Error("it says that it has started")
+		}
+		for _, listener := range opened {
+			if err := listener.Close(); !errors.Is(err, net.ErrClosed) {
+				t.Errorf("%s still listens: %v", listener.Addr(), err)
+			}
+		}
+	}
+	app.cfg.HTTP.Port = port
+	fails("listen for http: ", 0)
+	app.cfg.HTTP.Port, app.cfg.Lanes[1].Port = 0, port
+	fails("listen for lane elsewhere: ", 2)
+}
+
+func TestTheServersFollowTheConfig(t *testing.T) {
+	t.Parallel()
+
+	cfg := testConfig(t, newIssuer(t))
+	cfg.HTTP.ReadTimeoutSeconds, cfg.HTTP.WriteTimeoutSeconds = 7, 8
+	app, err := newApp(cfg, nil, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.store.Close()
+	if app.control.ReadTimeout != 7*time.Second || app.control.WriteTimeout != 8*time.Second || app.control.ErrorLog.Prefix() != "mags-http: " {
+		t.Errorf("the server for ES has %v, %v and %q", app.control.ReadTimeout, app.control.WriteTimeout, app.control.ErrorLog.Prefix())
+	}
+	for i, lane := range cfg.Lanes {
+		if got := app.lanes[i].ErrorLog.Prefix(); got != "mags-lane-"+lane.Name+": " {
+			t.Errorf("the log of lane %s starts with %q", lane.Name, got)
+		}
+	}
+}
+
+// Without t.Parallel, no other test writes to the log.
+func TestAServerThatFailsIsInTheLog(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener.Close()
+	server := &http.Server{}
+	serve(server, listener)
+	if !strings.Contains(logged.String(), "mags serve error: accept tcp") {
+		t.Errorf("the log says %q", logged.String())
+	}
+	logged.Reset()
+	server.Close()
+	serve(server, listener)
+	if logged.Len() != 0 {
+		t.Errorf("after a stop the log says %q", logged.String())
 	}
 }
 
@@ -350,23 +425,30 @@ func TestWhatKeepsMAGSFromStarting(t *testing.T) {
 	t.Parallel()
 
 	issuer := newIssuer(t)
-	for name, change := range map[string]func(*config.Config) error{
-		"an invalid config": func(c *config.Config) error { c.Lanes = nil; return nil },
-		"a state folder that others can write": func(c *config.Config) error {
-			if err := os.Mkdir(c.State.Dir, 0o700); err != nil {
-				return err
-			}
-			return os.Chmod(c.State.Dir, 0o777)
-		},
-		"a key folder that others can write": func(c *config.Config) error { return os.Chmod(c.VendorKeys.Dir, 0o777) },
+	for name, test := range map[string]struct {
+		change func(*config.Config) error
+		want   string
+	}{
+		"an invalid config": {func(c *config.Config) error { c.Lanes = nil; return nil }, "lanes must name"},
+		"a state folder that others can write": {func(c *config.Config) error {
+			return errors.Join(os.Mkdir(c.State.Dir, 0o700), os.Chmod(c.State.Dir, 0o777))
+		}, "state.dir"},
+		"a state folder that others can make first": {func(c *config.Config) error {
+			open := filepath.Join(filepath.Dir(c.State.Dir), "open")
+			c.State.Dir = filepath.Join(open, "state")
+			return errors.Join(os.Mkdir(open, 0o700), os.Chmod(open, 0o777|os.ModeSticky))
+		}, "before MAGS starts"},
+		"a key folder that others can write": {func(c *config.Config) error { return os.Chmod(c.VendorKeys.Dir, 0o777) }, "vendor_keys.dir"},
 	} {
 		cfg := testConfig(t, issuer)
-		if err := change(&cfg); err != nil {
+		if err := test.change(&cfg); err != nil {
 			t.Fatal(err)
 		}
 		if app, err := newApp(cfg, nil, time.Now); err == nil {
 			app.store.Close()
 			t.Errorf("%s: it starts", name)
+		} else if !strings.Contains(err.Error(), test.want) {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 	cfg := testConfig(t, issuer)

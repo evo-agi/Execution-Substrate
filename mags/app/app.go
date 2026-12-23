@@ -15,7 +15,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"execution-substrate/internal/pathtrust"
 	"execution-substrate/mags/api"
 	"execution-substrate/mags/config"
 	"execution-substrate/mags/door"
@@ -32,6 +31,7 @@ type App struct {
 	control *http.Server
 	lanes   []*http.Server // in the order of cfg.Lanes
 	started atomic.Bool
+	listen  func(network, address string) (net.Listener, error)
 }
 
 // Addresses are where a started App listens.
@@ -53,7 +53,7 @@ func newApp(cfg config.Config, client *vendorclient.Client, now func() time.Time
 		return nil, err
 	}
 	// Before the first of them is opened (internal/pathtrust).
-	if err := pathtrust.Service("MAGS").Check(cfg.TrustedPaths()...); err != nil {
+	if err := config.Service.Check(cfg.TrustedPaths()...); err != nil {
 		return nil, err
 	}
 	store, err := spend.Open(cfg.State.Dir, cfg.State.MaxBytes, now)
@@ -61,7 +61,7 @@ func newApp(cfg config.Config, client *vendorclient.Client, now func() time.Time
 		return nil, fmt.Errorf("open state.dir: %w", err)
 	}
 	keys := vendorkeys.New(cfg.VendorKeys.Dir)
-	app := &App{cfg: cfg, store: store, doors: door.New(store, keys, client, now)}
+	app := &App{cfg: cfg, listen: net.Listen, store: store, doors: door.New(store, keys, client, now)}
 	var lanes []api.Lane
 	for _, lane := range cfg.Lanes {
 		laneDoor := app.doors.Lane(lane.Name)
@@ -94,7 +94,7 @@ func (a *App) Start() (addresses Addresses, err error) {
 		}
 	}()
 	listen := func(name, address string, port int) (net.Listener, error) {
-		listener, err := net.Listen("tcp", net.JoinHostPort(address, strconv.Itoa(port)))
+		listener, err := a.listen("tcp", net.JoinHostPort(address, strconv.Itoa(port)))
 		if err != nil {
 			return nil, fmt.Errorf("listen for %s: %w", name, err)
 		}
@@ -108,10 +108,7 @@ func (a *App) Start() (addresses Addresses, err error) {
 	addresses.Control = control.Addr().String()
 	var doors []net.Listener
 	for _, lane := range a.cfg.Lanes {
-		clients, err := lane.Clients()
-		if err != nil {
-			return Addresses{}, err
-		}
+		clients, _ := lane.Clients() // newApp has validated it. An invalid one holds no address.
 		listener, err := listen("lane "+lane.Name, lane.BindAddress, lane.Port)
 		if err != nil {
 			return Addresses{}, err

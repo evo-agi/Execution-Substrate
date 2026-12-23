@@ -3,7 +3,6 @@ package durable
 
 import (
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -46,8 +45,10 @@ func syncFolder(path string) error {
 // MakeFolder makes a folder that only MAGS can enter, unless it is there, and
 // returns after its name is on disk.
 func MakeFolder(path string) error {
-	if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
-		return err
+	if err := os.Mkdir(path, 0o700); err != nil {
+		if there, statErr := os.Stat(path); statErr != nil || !there.IsDir() {
+			return err
+		}
 	}
 	return syncFolder(filepath.Dir(path))
 }

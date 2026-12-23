@@ -96,17 +96,13 @@ func (s *Server) handlePutAllowance(w http.ResponseWriter, r *http.Request) {
 	}
 	// What was accepted once stays accepted: the checks below are for a new
 	// allowance, and their answer changes with the time.
-	stored, err := s.store.Lookup(allowance.Run.ID)
-	if err == nil && stored == nil {
+	if stored, err := s.store.Lookup(allowance.Run.ID); err == nil && stored == nil {
 		if err := s.checkNew(allowance, terms); err != nil {
 			answer(w, http.StatusBadRequest, err)
 			return
 		}
 	}
-	created := false
-	if err == nil {
-		created, err = s.store.Put(allowance)
-	}
+	created, err := s.store.Put(allowance)
 	switch {
 	case errors.Is(err, spend.ErrDiffers):
 		answer(w, http.StatusConflict, errors.New("this run already has another allowance, and an allowance never changes: start a new run"))

@@ -1,13 +1,19 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
+	"log"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"execution-substrate/internal/callerauth/callerauthtest"
@@ -166,7 +172,7 @@ func TestAnAllowanceThatMAGSCannotServe(t *testing.T) {
 	} {
 		f := newFixture(t, 1<<40)
 		status, body := f.put(test.path, test.body)
-		if status != test.status || !strings.HasPrefix(body, `{"error":"`) || !strings.Contains(body, test.want) {
+		if want := `{"error":"`; status != test.status || !strings.HasPrefix(body, want) || strings.Count(body, "{") != 1 || !strings.Contains(body, test.want) {
 			t.Errorf("%s: %d %s", name, status, body)
 		}
 		if folders, err := os.ReadDir(filepath.Join(f.folder, "state", "runs")); err != nil || len(folders) != 0 {
@@ -201,6 +207,51 @@ func TestAnAllowanceThatCannotBeStoredNow(t *testing.T) {
 	}
 	if status, body := f.put(target, allowance()); status != http.StatusServiceUnavailable || body != `{"error":"the allowance cannot be stored: see the log of MAGS"}` {
 		t.Errorf("a file in the way: %d %s", status, body)
+	}
+	// MAGS does not know whether the run has this allowance already, so it
+	// does not judge it.
+	f.now = testNow.Add(2 * time.Hour)
+	if status, body := f.put(target, allowance()); status != http.StatusServiceUnavailable {
+		t.Errorf("a file in the way, later: %d %s", status, body)
+	}
+}
+
+func TestABodyThatDoesNotArriveWhole(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t, 1<<40)
+	request := httptest.NewRequest(http.MethodPut, target, io.MultiReader(strings.NewReader(allowance()), iotest.ErrReader(io.ErrUnexpectedEOF)))
+	request.TLS = callerauthtest.State(callerauthtest.Certificate(t, callerauthtest.RuntimeIssuer, callerauthtest.SPIFFEID("service/execution")))
+	response := httptest.NewRecorder()
+	f.handler.ServeHTTP(response, request)
+	if want := `{"error":"the body did not arrive whole: send it again"}`; response.Code != http.StatusBadRequest || strings.TrimSpace(response.Body.String()) != want {
+		t.Errorf("%d %s", response.Code, response.Body)
+	}
+	if f.stored() != "" {
+		t.Errorf("stored %s", f.stored())
+	}
+}
+
+// Without t.Parallel, no other test writes to the log.
+func TestWhatOnlyTheLogSays(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+
+	f := newFixture(t, 1<<40)
+	run := filepath.Join(f.folder, "state", "runs", runID)
+	if err := os.WriteFile(run, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.put(target, allowance())
+	if err := errors.Join(os.Remove(run), os.Chmod(filepath.Join(f.folder, "keys", contract.AnthropicMessages, "dev"), 0o644)); err != nil {
+		t.Fatal(err)
+	}
+	f.put(target, allowance())
+	for _, want := range []string{"mags: store the allowance of " + runID + ": ", "mags: the vendor key anthropic-messages/dev is unavailable: "} {
+		if !strings.Contains(logged.String(), want) {
+			t.Errorf("the log does not say %q: %s", want, logged.String())
+		}
 	}
 }
 

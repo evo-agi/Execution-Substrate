@@ -13,6 +13,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 
 	"execution-substrate/internal/pathtrust"
@@ -22,16 +23,28 @@ import (
 )
 
 func main() {
-	if len(os.Args) > 2 && os.Args[1] == "key" && os.Args[2] == "import" {
-		os.Exit(importKey(os.Args[3:], os.Stdin, os.Stdout, os.Stderr))
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}
+
+func run(arguments []string, stdin *os.File, stdout, stderr io.Writer) int {
+	if flags, ok := cutPrefix(arguments, "key", "import"); ok {
+		return importKey(flags, stdin, stdout, stderr)
 	}
-	os.Exit(serve(os.Args[1:], os.Stderr))
+	return serve(arguments, stderr)
+}
+
+// cutPrefix returns what follows the words of a command.
+func cutPrefix(arguments []string, words ...string) ([]string, bool) {
+	if len(arguments) < len(words) || !slices.Equal(arguments[:len(words)], words) {
+		return nil, false
+	}
+	return arguments[len(words):], true
 }
 
 // loadConfig reads the config. It names every other path that MAGS trusts, so
 // it is held to the parent-folder rule before it is read.
 func loadConfig(path string) (config.Config, error) {
-	if err := pathtrust.Service("MAGS").Check(pathtrust.Path{Name: "the config file", Value: path}); err != nil {
+	if err := config.Service.Check(pathtrust.Path{Name: "the config file", Value: path}); err != nil {
 		return config.Config{}, err
 	}
 	return config.Load(path)
@@ -107,7 +120,7 @@ func importKey(arguments []string, stdin *os.File, stdout, stderr io.Writer) int
 		fmt.Fprintf(stderr, "load config: %v\n", err)
 		return 1
 	}
-	if err := pathtrust.Service("MAGS").Check(cfg.VendorKeys.TrustedPath()); err != nil {
+	if err := config.Service.Check(cfg.VendorKeys.TrustedPath()); err != nil {
 		fmt.Fprintf(stderr, "import key: %v\n", err)
 		return 1
 	}

@@ -207,6 +207,9 @@ func TestMakeFolder(t *testing.T) {
 	if err := MakeFolder(filepath.Join(file, "folder")); err == nil {
 		t.Fatal("a folder inside a file")
 	}
+	if err := MakeFolder(file); err == nil {
+		t.Fatal("a file passes for a folder")
+	}
 }
 
 func TestOneHolderOfAFolder(t *testing.T) {

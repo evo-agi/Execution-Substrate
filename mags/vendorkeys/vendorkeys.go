@@ -111,11 +111,11 @@ func makeFolder(folder string) error {
 	if err := durable.MakeFolder(folder); err != nil {
 		return err
 	}
-	info, err := os.Lstat(folder)
+	info, err := os.Stat(folder)
 	if err != nil {
 		return err
 	}
-	if owner := info.Sys().(*syscall.Stat_t).Uid; !info.IsDir() || int(owner) != os.Geteuid() {
+	if owner := info.Sys().(*syscall.Stat_t).Uid; int(owner) != os.Geteuid() {
 		return fmt.Errorf("%s belongs to another account: run the import as the account that runs MAGS", folder)
 	}
 	return nil

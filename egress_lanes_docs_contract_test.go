@@ -2,7 +2,6 @@ package executionsubstrate_test
 
 import (
 	"regexp"
-	"strings"
 	"testing"
 )
 
@@ -227,15 +226,7 @@ var egressLanesRuntimeTerm = regexp.MustCompile(`(?i)envoy|docker|containerd?|no
 // the pages that point to it to what they say about it.
 func TestEgressLanesContractIsDocumented(t *testing.T) {
 	raw := mustRead(t, egressLanesDoc)
-	got := compactText(raw)
-	want := strings.Join(egressLanesText, " ")
-	if got != want {
-		i := 0
-		for i < len(got) && i < len(want) && got[i] == want[i] {
-			i++
-		}
-		t.Errorf("%s differs from the reviewed contract at byte %d:\n got: %q\nwant: %q\nupdate egressLanesText in the same change", egressLanesDoc, i, got[i:min(len(got), i+120)], want[i:min(len(want), i+120)])
-	}
+	assertDocIs(t, egressLanesDoc, compactText(raw), egressLanesText, "egressLanesText")
 	if term := egressLanesRuntimeTerm.FindString(raw); term != "" {
 		t.Errorf("%s names %q: the contract must stay free of runtime terms, so that another runtime can meet it", egressLanesDoc, term)
 	}

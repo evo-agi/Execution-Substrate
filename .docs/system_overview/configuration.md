@@ -956,8 +956,9 @@ in one object and a key in another letter case.
 - `state.max_bytes`, the most that they may take together
 - `vendor_keys.dir`, the folder of the vendor keys
 
-Every field is required. No field changes where a vendor is, which
-certificates MAGS trusts there, or a limit of `egress_lanes.md`, section 8.
+Every field is required but `port`: without it MAGS takes any free port and
+names it in its log. No field changes where a vendor is, which certificates
+MAGS trusts there, or a limit of `egress_lanes.md`, section 8.
 
 ### Required external dependencies
 

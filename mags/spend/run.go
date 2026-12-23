@@ -35,10 +35,8 @@ type run struct {
 }
 
 func (r *run) closeLedger() {
-	if r.ledger != nil {
-		r.ledger.Close()
-		r.ledger = nil
-	}
+	_ = r.ledger.Close() // When there is none, this does nothing.
+	r.ledger = nil
 }
 
 // load reads the ledger unless it is open. It puts the lines that count into
@@ -90,7 +88,7 @@ func (r *run) write(l line) error {
 		return err
 	}
 	if _, err = r.ledger.Write(encoded); err == nil {
-		err = r.ledger.Sync()
+		err = r.store.sync(r.ledger)
 	}
 	if err != nil {
 		r.closeLedger()

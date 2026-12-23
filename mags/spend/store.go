@@ -70,6 +70,7 @@ type Store struct {
 	maxBytes int64
 	now      func() time.Time
 	lock     *os.File
+	sync     func(*os.File) error // puts a ledger on disk
 
 	mu   sync.Mutex
 	runs map[string]*run // the runs that have made a request
@@ -89,7 +90,7 @@ func Open(folder string, maxBytes int64, now func() time.Time) (*Store, error) {
 		lock.Close()
 		return nil, err
 	}
-	return &Store{folder: folder, maxBytes: maxBytes, now: now, lock: lock, runs: map[string]*run{}}, nil
+	return &Store{folder: folder, maxBytes: maxBytes, now: now, lock: lock, sync: (*os.File).Sync, runs: map[string]*run{}}, nil
 }
 
 // Close lets another process use the folder.
@@ -156,40 +157,43 @@ func (s *Store) Put(allowance contract.Allowance) (created bool, err error) {
 	return true, nil
 }
 
-// usedBytes is what the stored runs may come to take. A run whose allowance is
-// in force, or cannot be read, counts with the longest ledger it can write.
+// usedBytes is what the stored runs may come to take.
 func (s *Store) usedBytes() (int64, error) {
 	folders, err := os.ReadDir(filepath.Join(s.folder, "runs"))
 	if err != nil {
 		return 0, err
 	}
-	now := s.now()
 	var used int64
 	for _, folder := range folders {
-		used += folderBytes
-		encoded, err := s.Lookup(folder.Name())
-		if err == nil && encoded != nil {
-			var terms contract.Terms
-			_, terms, err = contract.DecodeAllowance(encoded)
-			if now.Before(terms.EndsAt) {
-				used += MaxLedgerBytes
-				continue
-			}
-		}
-		if err != nil {
-			used += MaxLedgerBytes
-			continue
-		}
-		info, err := os.Lstat(filepath.Join(s.runFolder(folder.Name()), ledgerFile))
-		switch {
-		case errors.Is(err, fs.ErrNotExist):
-		case err != nil:
-			return 0, err
-		default:
-			used += info.Size()
+		if contract.ValidRunID(folder.Name()) {
+			used += folderBytes + s.ledgerRoom(folder.Name())
 		}
 	}
 	return used, nil
+}
+
+// ledgerRoom is what the ledger of a run may come to take: its size once the
+// allowance has ended, and the longest there can be when it has not or when
+// MAGS cannot tell.
+func (s *Store) ledgerRoom(runID string) int64 {
+	encoded, err := s.Lookup(runID)
+	if err != nil {
+		return MaxLedgerBytes
+	}
+	// A crash can leave a ledger without its allowance.
+	if encoded != nil {
+		if _, terms, err := contract.DecodeAllowance(encoded); err != nil || s.now().Before(terms.EndsAt) {
+			return MaxLedgerBytes
+		}
+	}
+	info, err := os.Lstat(filepath.Join(s.runFolder(runID), ledgerFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0
+	}
+	if err != nil {
+		return MaxLedgerBytes
+	}
+	return info.Size()
 }
 
 // forgetEnded drops ended runs from memory. Their files stay.
@@ -287,6 +291,11 @@ func readFile(path string, limit int64) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: it is not a regular file", errForeignFile)
 	}
+	return readAll(file, limit)
+}
+
+// readAll never returns a part of what is there.
+func readAll(file io.Reader, limit int64) ([]byte, error) {
 	content, err := io.ReadAll(io.LimitReader(file, limit+1))
 	if err != nil {
 		return nil, err
