@@ -81,7 +81,6 @@ func TestARSBlobVerificationContractNamesEveryCoveredReadAndRule(t *testing.T) {
 		"ES still trusts ARS for one choice: which sealed evidence document applies to an artifact, through the discovery record (see \"Outside this contract\").",
 		"These are all of ES's reads of `GET /v1/blobs/{digest}`. There is no other:",
 		"| Aggregate artifact evidence | `:json` | evidence digest |",
-		"| Workload-zone Vault runtime config | `:json` | configured reference digest |",
 		"| Admission-policy payload input | `:bytes` | `payload_digest` |",
 		"| Primary payload | `:bytes` | `payload_digest` |",
 		"| Governed mount payload | `:bytes` | mount `payload_digest` |",
@@ -160,7 +159,7 @@ func TestARSBlobVerificationIsStatedWhereDocsDescribeARSReads(t *testing.T) {
 		{
 			path: ".docs/execution_lifecycle/contracts.md",
 			required: []string{
-				"`:prepare` verifies every ARS blob it reads by digest, including the aggregate evidence, the workload-zone Vault config, and any policy payload input, against the requested digest before using it (section 5A). The discovery record is read by artifact digest and is not verified; section 5A states what binds it.",
+				"`:prepare` verifies every ARS blob it reads by digest, the aggregate evidence and any policy payload input, against the requested digest before using it (section 5A). The discovery record is read by artifact digest and is not verified; section 5A states what binds it.",
 				"Submit resolves payload bytes through the explicit payload digest carried in aggregate evidence, and uses only bytes that hash to that digest (section 5A).",
 			},
 		},

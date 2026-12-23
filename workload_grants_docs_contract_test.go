@@ -94,7 +94,7 @@ func TestWorkstreamFF1NamedWorkloadIdentityDecisionIsDocumented(t *testing.T) {
 		"| WI-3a | The caller authentication contract refuses `workload` caller paths |",
 		"| WI-3 | Named identities:",
 		"| WI-4 | Egress lanes:",
-		"| WI-5 | Durable replay and operational formats carry the identity name, the realized SPIFFE ID string and the lane name",
+		"| WI-5 | Durable replay and operational formats carry the lane name",
 	} {
 		assertContainsAll(t, "F1 delivery table", delivery, row)
 	}
@@ -110,7 +110,7 @@ func TestWorkloadGrantsContractIsDocumented(t *testing.T) {
 
 	assertContainsAll(t, "workload grants status", grants,
 		"The network part of this contract is implemented: WI-2 landed it.",
-		"The identity part is decided and not yet implemented; it lands with WI-3",
+		"The identity part is decided and not yet implemented; it lands with WI-3e (`.docs/system_overview/named_workload_identities.md`, section 2). Until then no run has a workload identity, whatever its runtime profile (section 14).",
 		"The pull request that lands it moves that text to this contract in the same change. The identity part is `workload_identities`, a rule's `workload_identity`, evaluation steps 4 and 5, and the identity values of the decision.",
 		"Steps 4 and 5 are the identity part.",
 	)
@@ -118,7 +118,7 @@ func TestWorkloadGrantsContractIsDocumented(t *testing.T) {
 	assertContainsAll(t, "workload grants configuration", grants,
 		"`admission_policy.workload_grants`",
 		"Requests cannot carry grants, CP does not define or supply them, and IM remains readiness, provenance and diagnostics only.",
-		"No setting turns grants off. A configuration without `workload_grants`, or with no rules, admits only runs that request no network and whose runtime profile needs no credential, and those runs receive no identity.",
+		"No setting turns grants off. A configuration without `workload_grants`, or with no rules, admits only runs that request no network and whose runtime profile needs no credential, and those runs receive no identity. No runtime profile needs a credential today, so such a configuration admits every run that requests no network.",
 		"A name is 1 to 63 characters from `a-z`, `0-9` and `-`, starting with a letter or a digit.",
 		"Until WI-4, the only accepted lane is `unrestricted` with `reaches_workload_vault=true`, realized as the current `bridge` network mode. On the Remote Supported Host Alpha box that network sits under the host firewall",
 		"Supported-local hosts have no host firewall, so there `unrestricted` is the full `bridge` network, which reaches the local network and host services.",
@@ -132,24 +132,23 @@ func TestWorkloadGrantsContractIsDocumented(t *testing.T) {
 		"a principal with fewer than two path segments; a principal that is a workload identity, since workload identities are never callers; a `caller_principal` that `authorization.allowed_spiffe_path_prefixes` does not admit, since ES would refuse that caller before admission;",
 		"a lane other than `unrestricted`, or `unrestricted` with `reaches_workload_vault=false`, before WI-4;",
 		"and a rule that grants an identity without a lane that reaches the workload-zone Vault.",
-		"Until WI-3, ES startup refuses `workload_identities` and a rule's `workload_identity` as unknown keys, so no configuration can name an identity that ES would not give.",
+		"Until WI-3e, ES startup refuses `workload_identities` and a rule's `workload_identity` as unknown keys, so no configuration can name an identity that ES would not give.",
 		"ES startup also refuses rules that could never match a run, and values that differ from a matching one only in what cannot be seen: a `signer_key_id` other than `verification.provenance.key_id`, the only key ES admits artifact evidence from; a `runtime_profile` other than `static-script/default` and `agent/v1`;",
 		"a lane without `reaches_workload_vault`; and two lanes with the same name.",
 	)
 
 	assertContainsAll(t, "workload grants evaluation", grants,
-		"They run on `:prepare` and on `:submit` alike, in the shared admission path after evidence verification and the workload-zone Vault config read, and before the content policies, so a refused run fetches no payload for policy inspection:",
+		"They run on `:prepare` and on `:submit` alike, in the shared admission path after evidence verification and before the content policies, so a refused run fetches no payload for policy inspection:",
 		"A request that names a runtime profile ES does not support gets no grant decision: the runtime-profile check refuses it with `400 unsupported_runtime_profile`, as it does without grants.",
 		"That refusal comes at the grant step, before the content policies, so such a request reads no payload, whoever the caller is.",
 		"A request selects the default profile only by naming none: the runtime-profile annotation does not accept `static-script/default`.",
-		"The decision holds the matching rule ID, the effective identity name and the effective lane name. These are safe, non-secret values. Until WI-3, nothing reads them: the only lane, `unrestricted`, is realized as the network mode signed `network_access` already selects.",
+		"The decision holds the matching rule ID, the effective identity name and the effective lane name. These are safe, non-secret values. Until WI-3e, nothing reads them: the only lane, `unrestricted`, is realized as the network mode signed `network_access` already selects. WI-3e hands the identity name to runtime realization and carries it into durable formats, and WI-5 does the latter for the lane name.",
 		"The effective lane is none when signed `network_access` is false, whatever the rule grants.",
 		"ES finds the rule whose five match fields equal the run's facts: the publisher principal and signer key ID from the verified evidence, with surrounding white space removed; the caller principal ES authenticated for the request; the artifact type; and the effective runtime profile, as the runtime-profile check resolves it.",
 		"A private reliable submit delivery, which has no public listener yet, matches on the caller its claim is bound to, the authenticated peer of its handoff (for a synthetic replay, the caller fact the replay is bound to), and on no other. A request or delivery that carries no authenticated ES caller matches no rule.",
 		"is refused by `execution-substrate.admission.network-grant/v1` with `403`, reason code `network_access_not_granted` and safe message `network access not granted by admission policy`.",
 		"is refused by `execution-substrate.admission.workload-identity-grant/v1` with `403`, reason code `workload_identity_not_granted` and safe message `workload identity not granted by admission policy`.",
 		"The network policy runs first, so a run refused by both reports `network_access_not_granted`.",
-		"A failure to read the workload-zone Vault config remains an unavailable dependency, not a grant denial.",
 		"Every delivery that can cause an effect evaluates the grants again with the configuration ES runs with at that time, and refuses when a grant was removed or narrowed. Read-only receipt recovery does not evaluate them. This settles, for workload grants only, the question that `.docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md` section 11 leaves open for mutable admission policy.",
 	)
 
@@ -177,10 +176,10 @@ func TestWorkloadGrantsContractIsDocumented(t *testing.T) {
 	c6 := compactText(lifecycleRaw)
 	assertContainsAll(t, "lifecycle C6 workload-grant follow-up", c6,
 		"The C6 workload-grant follow-up, decided in Workstream F slice F1, adds two built-in ES admission policies that read owner grants from ES deployment/admin configuration",
-		"Section 5B is their contract. The network policy is implemented; the identity policy is not yet implemented and lands with WI-3.",
+		"Section 5B is their contract. The network policy is implemented; the identity policy is not yet implemented and lands with WI-3e.",
 	)
 	assertContainsAll(t, "lifecycle network grant refusal on :prepare and :submit", c6,
-		"- `:prepare` evaluates the network grant policy of section 5B after the workload-zone Vault config read and before the content policies: signed `network_access=true` needs a workload grant that names the run's publisher and its authenticated ES caller and grants an egress lane, and is otherwise refused with `403 network_access_not_granted` before any payload read. `:submit` evaluates it again in the same place.",
+		"- `:prepare` evaluates the network grant policy of section 5B after evidence verification and before the content policies: signed `network_access=true` needs a workload grant that names the run's publisher and its authenticated ES caller and grants an egress lane, and is otherwise refused with `403 network_access_not_granted` before any payload read. `:submit` evaluates it again in the same place.",
 		"| Signed `network_access=true` without a workload grant that names an egress lane (section 5B) | `403` | `network_access_not_granted` |",
 		"| Signed `network_access=true` without a workload grant that names an egress lane | `:prepare`, `:submit` | `403` | JSON | `network_access_not_granted` |",
 		"- Submit evaluates the workload grants of section 5B again with the configuration ES runs with at that time. Signed `network_access=true` without a grant that names the run's publisher and its authenticated ES caller and grants an egress lane is refused with `403 network_access_not_granted` before payload staging, run ID creation and Nomad submission.",
@@ -315,7 +314,7 @@ var f1PartMarkers = map[string][]string{
 		"execution-substrate.admission.network-grant/v1",
 		"workload_grants",
 	},
-	"identity grants (WI-3)": {
+	"identity grants (WI-3e)": {
 		"workload_identity_not_granted",
 		"execution-substrate.admission.workload-identity-grant/v1",
 		"execution-substrate.workload-identity",
@@ -331,45 +330,55 @@ var f1StatusSentences = []struct {
 	parts    []string
 }{
 	{standingWorkstreamsPath, "The network policy is implemented; the identity policy is not yet implemented.",
-		[]string{"identity grants (WI-3)"}},
+		[]string{"identity grants (WI-3e)"}},
 	{standingWorkstreamsPath, "Its caller refusal (WI-3a) and network grants (WI-2) are implemented; the rest is not yet implemented.",
-		[]string{"identity grants (WI-3)"}},
-	{".docs/execution_lifecycle/contracts.md", "The network policy is implemented; the identity policy is not yet implemented and lands with WI-3.",
-		[]string{"identity grants (WI-3)"}},
-	{".docs/execution_lifecycle/contracts.md", "The identity part is decided and not yet implemented; it lands with WI-3 (`.docs/system_overview/runtime_identity_handoff.md`, section 11.10).",
-		[]string{"identity grants (WI-3)"}},
-	{".docs/execution_lifecycle/contracts.md", "Until it lands, sections 5 and 6 describe current behavior for it: every run receives the shared workload identity, except a run on the agent runtime profile, `agent/v1`, which receives none (section 6, agent runtime profile).",
-		[]string{"identity grants (WI-3)"}},
-	{".docs/execution_lifecycle/contracts.md", "Until WI-3, the credential condition and the identity do not apply: such a configuration admits every run that requests no network, and every run receives the shared workload identity, except a run on `agent/v1`, which receives none.",
-		[]string{"identity grants (WI-3)"}},
-	{".docs/execution_lifecycle/contracts.md", "- Until WI-3, ES startup refuses every rule whose `runtime_profile` is `agent/v1` and whose `egress_lane` names a lane with `reaches_workload_vault=true`, whether or not `execution.runtime_profiles.agent.enabled` is set.",
-		[]string{"identity grants (WI-3)"}},
+		[]string{"identity grants (WI-3e)"}},
+	{".docs/execution_lifecycle/contracts.md", "The network policy is implemented; the identity policy is not yet implemented and lands with WI-3e.",
+		[]string{"identity grants (WI-3e)"}},
+	{".docs/execution_lifecycle/contracts.md", "The identity part is decided and not yet implemented; it lands with WI-3e (`.docs/system_overview/named_workload_identities.md`, section 2).",
+		[]string{"identity grants (WI-3e)"}},
+	{".docs/execution_lifecycle/contracts.md", "Until then no run has a workload identity, whatever its runtime profile (section 14).",
+		[]string{"identity grants (WI-3e)"}},
+	{".docs/execution_lifecycle/contracts.md", "No runtime profile needs a credential today, so such a configuration admits every run that requests no network.",
+		[]string{"identity grants (WI-3e)"}},
+	{".docs/execution_lifecycle/contracts.md", "- Until WI-3f, ES startup refuses every rule whose `runtime_profile` is `agent/v1` and whose `egress_lane` names a lane with `reaches_workload_vault=true`, whether or not `execution.runtime_profiles.agent.enabled` is set.",
+		[]string{"identity grants (WI-3e)"}},
+	{".docs/execution_lifecycle/contracts.md", "- No run has a workload identity, whatever its runtime profile.",
+		[]string{"identity grants (WI-3e)"}},
+	{".docs/execution_lifecycle/contracts.md", "- The supervisor starts no identity helper.",
+		[]string{"identity grants (WI-3e)"}},
+	{".docs/execution_lifecycle/contracts.md", "- ES configuration has no setting for an identity.",
+		[]string{"identity grants (WI-3e)"}},
+	{".docs/execution_lifecycle/contracts.md", "It says that the run has no workload identity, as no run has one (section 14).",
+		[]string{"identity grants (WI-3e)"}},
 	{".docs/system_overview/configuration.md", "- Until WI-3, ES refuses to start when a rule for `agent/v1` grants an egress lane with `reaches_workload_vault=true`.",
-		[]string{"identity grants (WI-3)"}},
+		[]string{"identity grants (WI-3e)"}},
 	{"PLANS.md", "Until WI-3, ES refuses to start when a workload grant gives it an egress lane that reaches the workload-zone Vault.",
-		[]string{"identity grants (WI-3)"}},
-	{".docs/execution_lifecycle/contracts.md", "- Until WI-3, ES startup refuses `workload_identities` and a rule's `workload_identity` as unknown keys, so no configuration can name an identity that ES would not give.",
-		[]string{"identity grants (WI-3)"}},
-	{".docs/execution_lifecycle/contracts.md", "Until WI-3, nothing reads them: the only lane, `unrestricted`, is realized as the network mode signed `network_access` already selects.",
-		[]string{"identity grants (WI-3)"}},
+		[]string{"identity grants (WI-3e)"}},
+	{".docs/execution_lifecycle/contracts.md", "- Until WI-3e, ES startup refuses `workload_identities` and a rule's `workload_identity` as unknown keys, so no configuration can name an identity that ES would not give.",
+		[]string{"identity grants (WI-3e)"}},
+	{".docs/execution_lifecycle/contracts.md", "Until WI-3e, nothing reads them: the only lane, `unrestricted`, is realized as the network mode signed `network_access` already selects.",
+		[]string{"identity grants (WI-3e)"}},
 	{".docs/execution_lifecycle/es_execution_admission_model.md", "It adds two built-in ES policies that read owner grants from ES deployment/admin config, `admission_policy.workload_grants`: `execution-substrate.admission.network-grant/v1` (reason code `network_access_not_granted`, implemented by WI-2) and `execution-substrate.admission.workload-identity-grant/v1` (reason code `workload_identity_not_granted`, lands with WI-3).",
-		[]string{"identity grants (WI-3)"}},
+		[]string{"identity grants (WI-3e)"}},
 	{".docs/system_overview/configuration.md", "It lands with WI-3; until then this section describes current behavior.",
-		[]string{"identity grants (WI-3)"}},
+		[]string{"identity grants (WI-3e)"}},
 	{".docs/system_overview/configuration.md", "- The registered workload identity names (`workload_identities`) and a rule's `workload_identity` land with WI-3; until then ES refuses both as unknown keys.",
-		[]string{"identity grants (WI-3)"}},
+		[]string{"identity grants (WI-3e)"}},
 	{".docs/system_overview/configuration.md", "It lands with WI-3.",
-		[]string{"identity grants (WI-3)"}},
+		[]string{"identity grants (WI-3e)"}},
 	{".docs/system_overview/contracts.md", "It lands with WI-3.",
-		[]string{"identity grants (WI-3)"}},
+		[]string{"identity grants (WI-3e)"}},
 	{".docs/system_overview/contracts.md", "Until then this section describes current behavior.",
-		[]string{"identity grants (WI-3)"}},
+		[]string{"identity grants (WI-3e)"}},
 	{".docs/system_overview/remote_supported_host_alpha.md", "It lands with WI-3, with a box run and scripted rollback.",
-		[]string{"identity grants (WI-3)"}},
+		[]string{"identity grants (WI-3e)"}},
+	{namedWorkloadIdentitiesDoc, "So from WI-3e on, ES sets the label on every run, and leaves it empty for a run without an identity.",
+		[]string{"identity grants (WI-3e)"}},
 	{namedWorkloadIdentitiesDoc, "Nothing on this page is implemented.",
-		[]string{"identity grants (WI-3)"}},
+		[]string{"identity grants (WI-3e)"}},
 	{standingWorkstreamsPath, "The others wait until a run needs a secret inside the run; until they land, ES refuses a configuration that names an identity.",
-		[]string{"identity grants (WI-3)"}},
+		[]string{"identity grants (WI-3e)"}},
 }
 
 type f1StatusSentence struct {
@@ -378,14 +387,14 @@ type f1StatusSentence struct {
 }
 
 var (
-	f1StatusPhrase = regexp.MustCompile(`not yet implemented|\b(?:[Ll]ands? with|[Uu]ntil|[Ff]rom|[Ww]hen) WI-(?:2|3a|3)\b|\b[Uu]ntil (?:then|it lands)\b`)
+	f1StatusPhrase = regexp.MustCompile(`not yet implemented|\b(?:[Ll]ands? with|[Uu]ntil|[Ff]rom|[Ww]hen) WI-(?:2|3[a-g]?)\b|\b[Uu]ntil (?:then|it lands)\b`)
 	f1Term         = regexp.MustCompile(`WI-|\bF1\b|[Ww]orkload grant|workload_grants|[Ww]orkload identit`)
 )
 
 // scanF1StatusSentences returns every sentence of PLANS.md and .docs/ that
 // says a part of F1 has not landed: a sentence with a status phrase ("not
 // yet implemented", "lands with", "until", "from" or "when" followed by
-// WI-2, WI-3a or WI-3, "until then" or "until it lands") in a Markdown
+// WI-2, WI-3 or a step of WI-3, "until then" or "until it lands") in a Markdown
 // paragraph, list item or table row that mentions F1. A sentence is read
 // within its block. Other phrasings, and status text about WI-4 and WI-5,
 // are outside its scope; f1StatusSentences lists the status sentences of the

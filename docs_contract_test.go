@@ -5819,7 +5819,7 @@ func TestProducerContractPrepareBoundaryTestsAreDocumented(t *testing.T) {
 		"No Nomad job or eval ID is returned.",
 		"No scheduler handoff occurs.",
 		"No proto-execution state or durable ES execution record is created.",
-		"No workload-vault plan, signer detail, or workload identity detail is returned.",
+		"No signer detail is returned.",
 	)
 
 	for _, doc := range []struct {
@@ -6326,7 +6326,6 @@ func TestLifecycleProjectionAuthorityLabelsAreDocumented(t *testing.T) {
 		"execution locator/allocation projection",
 		"retained-result route evolution",
 		"runtime identity handoff ownership",
-		"workload-zone runtime-config ownership",
 		"ARS discovery/index long-term shape remain reopened seams",
 	)
 	assertContainsAll(t, "status result logs cancel relationship", lifecycleContracts,
@@ -7926,11 +7925,11 @@ func TestRuntimeProfileCompatibilityMatrixIsDocumented(t *testing.T) {
 		"| omitted or empty `execution_substrate.runtime_profile` | `Bounded slice rule` | Accepted. Resolves to the current default runtime name `static-script/default` and uses `execution.base_image`.",
 		"| `static-script/default` | `Bounded slice rule` | The default runtime name used in producer declarations, submit metadata, and `authority_handoff`. It is selected by omitting the annotation or leaving it empty; current source does not treat a non-empty annotation value of `static-script/default` as a separate opt-in selector.",
 		"| any other non-empty value, the retired `control-plane-normal-shell/v1` included | `Rejected/unsupported` | Rejected by `:prepare` and by the configured `:submit` path as `unsupported_runtime_profile` before run ID creation, staging, or scheduler handoff.",
-		"| long-term runtime-profile vocabulary, runtime identity handoff owner, and workload-zone runtime-config owner | `Reopened redesign seam` | Remain open beyond the current default runtime behavior.",
+		"| long-term runtime-profile vocabulary and runtime identity handoff owner | `Reopened redesign seam` | Remain open beyond the current default runtime behavior.",
 	)
 	assertContainsAll(t, "runtime profile matrix non-claims", matrix,
 		"No fallback profile is selected.",
-		"This cleanup does not settle final package layout, DTOs, runtime identity, workload-zone config, credential acquisition, or final runtime vocabulary.",
+		"This cleanup does not settle final package layout, DTOs, runtime identity, credential acquisition, or final runtime vocabulary.",
 	)
 	assertContainsAll(t, "runtime profile matrix redaction", matrix,
 		"Runtime-profile public surfaces remain non-secret.",
@@ -13469,7 +13468,6 @@ func TestResolvedPlanCustodyCandidateDocumentation(t *testing.T) {
 	for _, required := range []string{
 		"32 MiB for primary Submit payload",
 		"64 MiB aggregate",
-		"524,289 bytes",
 		"one Nomad registration",
 		"no-replace publication",
 		"fstat/statx mount ID",

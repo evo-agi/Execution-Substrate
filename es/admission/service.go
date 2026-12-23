@@ -193,8 +193,8 @@ var (
 
 		// Keys of the same kinds that the lists above do not name and that
 		// no prefix below covers (red-team report 19 and re-check 23 on PR
-		// #74): a switch the repository's own Vault login code reads to skip
-		// the TLS check (any key ending in INSECURE_SKIP_VERIFY is also
+		// #74): a switch that workloads built from an earlier Vault login
+		// example of this repository read to skip the TLS check (any key ending in INSECURE_SKIP_VERIFY is also
 		// reserved, below); client configuration files; other proxies and
 		// trust stores; Node.js keys that load or write files; other Java
 		// virtual machines' option keys; Python environments and settings
@@ -404,12 +404,11 @@ var (
 	}
 	reservedRuntimeEnvSuffixes = []string{
 		// Switches that turn off a client's TLS certificate check, named
-		// after the InsecureSkipVerify field of Go's crypto/tls. The
-		// repository's own Vault login code reads
-		// WORKLOAD_VAULT_INSECURE_SKIP_VERIFY and the legacy reference
-		// workload reads REFERENCE_VAULT_INSECURE_SKIP_VERIFY. A suffix, not
-		// a list, so that the next workload's switch of the same name is
-		// reserved too.
+		// after the InsecureSkipVerify field of Go's crypto/tls. Workloads
+		// built from earlier examples of this repository read
+		// WORKLOAD_VAULT_INSECURE_SKIP_VERIFY and
+		// REFERENCE_VAULT_INSECURE_SKIP_VERIFY. A suffix, not a list, so
+		// that the next workload's switch of the same name is reserved too.
 		"INSECURE_SKIP_VERIFY",
 	}
 )

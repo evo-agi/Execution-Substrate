@@ -11,7 +11,7 @@ Submit behavior remain unchanged.
 
 This uncommitted source is unaccepted. C's dated exact-source development acceptance and selected native evidence retain their original identities and limits; T is a preservation-only WIP, and its consumed one-time checkpoint exception confers no qualification or commit authority. This candidate requires changed-interaction review. Historical process `PARTIAL`, modeled ownership, compile-only results, operational key/topology/capacity/residence/reclamation gates, and publication limits remain open. Reliable submit remains runtime-unwired and unavailable.
 
-For current unkeyed Submit, one execution/placement snapshot is captured after successful `prepareAdmission` and reused through resolution, materialization, and handoff, including one staging/results pair. It does not promise atomic concurrent configuration capture, a snapshot of earlier admission/trust/Vault/policy reads, or lifetime consistency for later Status/Logs/Result calls. Artifact, capability, target, and profile gates precede placement errors. T's semantic plan is admission-owned and separate from placement. C's complete archive scan, exact mount and custody modes, retained incomplete leaves/probe fixtures, mandatory result authenticator, authenticated final/record pair, and no in-place metadata repair govern this candidate. Result refuses an invalid existing pair without Nomad fallback or a success body; Status and Logs retain their documented Nomad projections and best-effort retention attempts. The three retention failure events contain the fixed message and validated public run ID only.
+For current unkeyed Submit, one execution/placement snapshot is captured after successful `prepareAdmission` and reused through resolution, materialization, and handoff, including one staging/results pair. It does not promise atomic concurrent configuration capture, a snapshot of earlier admission/trust/policy reads, or lifetime consistency for later Status/Logs/Result calls. Artifact, capability, target, and profile gates precede placement errors. T's semantic plan is admission-owned and separate from placement. C's complete archive scan, exact mount and custody modes, retained incomplete leaves/probe fixtures, mandatory result authenticator, authenticated final/record pair, and no in-place metadata repair govern this candidate. Result refuses an invalid existing pair without Nomad fallback or a success body; Status and Logs retain their documented Nomad projections and best-effort retention attempts. The three retention failure events contain the fixed message and validated public run ID only.
 
 The paired-root topology contract is a **Bounded slice rule pending integrated review**. Retained roots and probe fixtures are a **Temporary compatibility edge** with capacity and sensitive-material residence costs. Governed whole-root reclamation is a **Reopened redesign seam** and remains unavailable. The six existing-host ES helper routes are retired tombstones; the separate operator-facade evidence cutoff does not retire underlying owner-local producers.
 
@@ -75,7 +75,8 @@ preserved unless an explicit migration/versioning plan exists.
 
 C4 is the focused tests/docs guardrail slice for runtime identity and Vault
 handoff boundaries. C4 is guardrail work, not runtime redesign and not live
-helper execution. Runtime identity acquisition is workload-side or
+helper execution. No run has a workload identity today (section 14); these
+boundaries bind whatever gives a run one. Runtime identity acquisition is workload-side or
 helper-mediated at runtime, not CP-owned and not IM-owned. ES may stage
 non-secret runtime identity and Vault configuration metadata, but ES must not
 mint, fetch, broker, parse, store, rotate, or validate Vault tokens. ES must
@@ -151,7 +152,7 @@ deployment/admin configuration: `execution-substrate.admission.network-grant/v1`
 `execution-substrate.admission.workload-identity-grant/v1` (reason code
 `workload_identity_not_granted`). Section 5B is their contract. The network
 policy is implemented; the identity policy is not yet implemented and lands
-with WI-3. Grants match exactly and keep the same deliberate absences as the
+with WI-3e. Grants match exactly and keep the same deliberate absences as the
 configured literal deny policy.
 
 A consumer may use the accepted lifecycle surface, but its documents, probes, examples, and proof harnesses do not define ES lifecycle contracts. Control Plane, the first non-operator consumer, is retired. Any widening or breaking change must be planned in `PLANS.md` and the ES docs before implementation spreads outward.
@@ -443,10 +444,10 @@ runtime-selection design.
 | `execution_substrate.runtime_profile` | `Temporary compatibility edge` | The only current request annotation key for runtime-profile selection. Omitted or empty keeps the default current `static-script` runtime behavior. | Not the final runtime-profile selection model, not a shared-kernel grammar, and not CP workflow authority. |
 | omitted or empty `execution_substrate.runtime_profile` | `Bounded slice rule` | Accepted. Resolves to the current default runtime name `static-script/default` and uses `execution.base_image`. | Not a package-kind redesign, not proof that every advertised runtime profile can prepare, and not a final default-runtime vocabulary. |
 | `static-script/default` | `Bounded slice rule` | The default runtime name used in producer declarations, submit metadata, and `authority_handoff`. It is selected by omitting the annotation or leaving it empty; current source does not treat a non-empty annotation value of `static-script/default` as a separate opt-in selector. | Not the final package model and not a promise that the explicit annotation value is accepted unless a future ES-owned migration documents that change. |
-| `agent/v1` | `Bounded slice rule` | Accepted only as an explicit opt-in annotation when submit is configured, `execution.runtime_profiles.agent.enabled=true` and the artifact is `static-script`. The run gets the agent container of section 6 (agent runtime profile): an image pinned by digest, a read-only root file system, the owner's caps on time, CPU, memory and processes, and no workload identity, workload-zone Vault settings or SPIRE socket. Until WI-4 it gets no network either: an artifact whose signed evidence has `network_access=true` is refused with `403 network_access_not_granted` (section 5B). | Not the default runtime model, not a sandbox for hostile code beyond the container boundary, not an identity, credential or egress decision, and not evidence that the image holds a particular agent. |
+| `agent/v1` | `Bounded slice rule` | Accepted only as an explicit opt-in annotation when submit is configured, `execution.runtime_profiles.agent.enabled=true` and the artifact is `static-script`. The run gets the agent container of section 6 (agent runtime profile): an image pinned by digest, a read-only root file system, and the owner's caps on time, CPU, memory and processes. Until WI-4 it gets no network: an artifact whose signed evidence has `network_access=true` is refused with `403 network_access_not_granted` (section 5B). | Not the default runtime model, not a sandbox for hostile code beyond the container boundary, not an identity, credential or egress decision, and not evidence that the image holds a particular agent. |
 | `execution.runtime_profiles.agent.*` | `Bounded slice rule` | ES deployment/admin config that enables the agent profile, names its image by digest, and sets the owner's maxima for time, CPU, memory and processes (section 6, agent runtime profile). | Not a public runtime-profile name, not request grammar, and not a capacity reservation. |
 | any other non-empty value, the retired `control-plane-normal-shell/v1` included | `Rejected/unsupported` | Rejected by `:prepare` and by the configured `:submit` path as `unsupported_runtime_profile` before run ID creation, staging, or scheduler handoff. | No fallback profile is selected. |
-| long-term runtime-profile vocabulary, runtime identity handoff owner, and workload-zone runtime-config owner | `Reopened redesign seam` | Remain open beyond the current default runtime behavior. | This cleanup does not settle final package layout, DTOs, runtime identity, workload-zone config, credential acquisition, or final runtime vocabulary. |
+| long-term runtime-profile vocabulary and runtime identity handoff owner | `Reopened redesign seam` | Remain open beyond the current default runtime behavior. | This cleanup does not settle final package layout, DTOs, runtime identity, credential acquisition, or final runtime vocabulary. |
 
 Runtime-profile public surfaces remain non-secret. Producer declarations expose
 only profile names, status, disabled reasons, and outcome-evidence declarations.
@@ -496,7 +497,7 @@ object or scheduler handoff.
 - `invocation.derivation_spec_digest` and `invocation.output_id` are the only currently shared derivation authorization inputs ES compares against aggregate artifact evidence during `:prepare`.
 - `timeout_seconds` must be non-negative and at most 2,147,483,647, on every runtime profile.
 - If `resources` is present, CPU must be greater than zero and `memory_mb` must be at least 10, the least memory Nomad registers a task with. Each is at most 2,147,483,647, on every runtime profile.
-- On `agent/v1`, `timeout_seconds` and `resources` are also held to the owner's maxima, and a value left out means the maximum (section 6, agent runtime profile). The other two profiles have no owner maxima: `timeout_seconds` of zero means no time limit there.
+- On `agent/v1`, `timeout_seconds` and `resources` are also held to the owner's maxima, and a value left out means the maximum (section 6, agent runtime profile). The default profile has no owner maxima: `timeout_seconds` of zero means no time limit there.
 - If `mode` is present, it must be `sync` or `async`.
 - `invocation.output_id`, every `argv` element, every environment key and value, and every mount target path must not contain `${`, `%{` or a NUL byte. Nomad's client evaluates `${...}` and `%{...}` in each string of a task's driver configuration as an HCL template (with node attributes, node metadata, the task environment and a set of functions), rewrites the escapes `$${` and `%%{`, and replaces `${name}` in environment and meta values; no process can receive a NUL byte. ES refuses such a request with `400 invalid_request` before anything is staged or sent, so the workload receives exactly the strings ES admitted. Other control bytes are passed on as written.
 - Every `argv` element and every mount target path must also be in Unicode Normalization Form C, must hold only code points that are assigned in the Unicode version of ES's normalization tables (today 15.0.0), and must not begin with a byte order mark (U+FEFF). Nomad's client parses each string of a task's driver configuration with HCL, which drops a byte order mark at the start of a string and holds every string in Normalization Form C, so it would pass such a string on in another form than ES admitted, and two mount targets that differ only in normal form would be one path for the container. A string that holds only assigned code points and is in Normalization Form C stays unchanged under every later version of the normalization tables. ES refuses such a request with `400 invalid_request` before anything is staged or sent. Environment keys and values and `invocation.output_id` are not parsed that way and are not held to this rule.
@@ -510,8 +511,8 @@ object or scheduler handoff.
   - every key starting with `PYTHON`, because CPython reads many such keys to load code or change how it runs;
   - the keys that send the run's traffic through a host the caller chooses or exempt hosts from a proxy (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `FTP_PROXY`, `NO_PROXY`), change which certificates the run trusts (`SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `NODE_TLS_REJECT_UNAUTHORIZED`), or write its TLS session keys to a file (`SSLKEYLOGFILE`);
   - whole families whose keys load code, name a program or a configuration file, or change TLS trust, the address a client talks to or its credentials. A family is reserved as a whole, so that the list does not have to keep up with each program's next key: every key starting with `VAULT_` (the Vault client), `XDG_` (per-user configuration directories, which stand in for `HOME`), `OPENSSL_`, `NPM_CONFIG_` (npm reads its settings in either letter case), `NOMAD_` (the scheduler's task variables), `CODEX_` or `OPENAI_` (the agent CLI the control-plane image installs), `PIP_`, `PYTEST_`, `PERL`, `RUBY`, `GEM_`, `BUNDLE_`, `JAVA_`, `MAVEN_`, `GRADLE_`, `DOTNET_`, `CORECLR_`, `COMPLUS_`, `PHP`, `LUA_`, `CARGO_`, `RUSTUP_`, `RUSTC`, `CGO_` (cgo's compiler and linker flags), `PKG_CONFIG` (the pkg-config program a cgo build runs, and the keys that choose the `.pc` files that give it flags and libraries), `DOCKER_`, `SSH_`, `GRPC_` or `CURL_`;
-  - single keys of the same kinds that no list above names and no prefix covers: `WORKLOAD_VAULT_INSECURE_SKIP_VERIFY`, which the repository's own Vault login code reads to skip the TLS check; client configuration files (`WGETRC`, `NETRC`, `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `KUBECONFIG`, `GNUPGHOME`); other proxies and trust stores (`WS_PROXY`, `WSS_PROXY`, `RSYNC_PROXY`, `SOCKS_PROXY`, `AWS_CA_BUNDLE`); Node.js keys that load or write files (`NODE_REPL_EXTERNAL_MODULE`, `NODE_COMPILE_CACHE` and others); the option keys of other Java virtual machines; Python environments and settings modules (`VIRTUAL_ENV`, `DJANGO_SETTINGS_MODULE`); programs that other programs start by name (`SHELL`, `PAGER`, `EDITOR`, `VISUAL`, `BROWSER` and others); the module paths and profiles of R and Tcl; build and archive tool options and helper programs (`MAKEFLAGS`, `TAR_OPTIONS`, `LESSOPEN`, `CC`, `CFLAGS`, `RUSTFLAGS` and others); the Go toolchain keys that choose which toolchain, compiler or helper command runs, where modules, sources and build results come from or go, or how the toolchain builds and fetches (`GOROOT`, `GOPATH`, `GOCACHE`, `GOCACHEPROG`, `GOAUTH`, `GOWORK`, `GOFLAGS`, `GOTOOLCHAIN`, `GOPROXY`, `GOEXPERIMENT`, `FC`, `PKG_CONFIG` and others, every such key `go help environment` lists in Go 1.26.5), and `GODEBUG` and `GOTRACEBACK`, which change how ES's own Go supervisor runs in the container; the GNU C compiler's keys that choose the programs it runs, the headers and libraries it builds with, extra options, or a file it writes with text the caller chooses (`GCC_EXEC_PREFIX`, `COMPILER_PATH`, `LIBRARY_PATH`, `LPATH`, `CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, `OBJC_INCLUDE_PATH`, `OBJCPLUS_INCLUDE_PATH`, `MSP430_GCC_INCLUDE_DIR`, `VSB_DIR`, `GCC_COMPARE_DEBUG`, `DEPENDENCIES_OUTPUT`, `SUNPRO_DEPENDENCIES`, `MAKE`, which names the program gcc's link-time optimizer runs for a parallel link, and `CXX_MODULE_MAPPER`, whose `|program` form names a program the C++ compiler starts: every such key a GCC program reads that the GCC 14.2.0 manual, `gcc/doc/gcc.texi` and the files it includes, names in any section, not only in its section on environment variables, and the two that gcc's driver and preprocessor read and the manual leaves out, `LPATH` and `OBJCPLUS_INCLUDE_PATH`); and `TEXTDOMAINDIR`, `TEXTDOMAIN` and `LANGUAGE`, the directory, domain and language list bash reads the translations of `$"..."` strings from, which it expands as double-quoted text, so a catalog the caller chooses could run commands in a script that translates its messages. Upstream glibc's gettext (`intl/dcigettext.c`, read in 2.39 and 2.42) skips a `LANGUAGE` entry that holds a path only in set-user-ID programs, so such an entry can name a catalog outside the directory; one Ubuntu build of glibc 2.39 ignored such entries, but the backstop does not rest on one build;
-  - every key that ends in `INSECURE_SKIP_VERIFY`, a switch named after InsecureSkipVerify, the setting of Go's TLS library that turns off the certificate check, so that a workload's own switch of that name is reserved without being listed: the repository's Vault login code reads `WORKLOAD_VAULT_INSECURE_SKIP_VERIFY` and the legacy reference workload reads `REFERENCE_VAULT_INSECURE_SKIP_VERIFY`.
+  - single keys of the same kinds that no list above names and no prefix covers: `WORKLOAD_VAULT_INSECURE_SKIP_VERIFY`, which workloads built from an earlier Vault login example of this repository read to skip the TLS check; client configuration files (`WGETRC`, `NETRC`, `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `KUBECONFIG`, `GNUPGHOME`); other proxies and trust stores (`WS_PROXY`, `WSS_PROXY`, `RSYNC_PROXY`, `SOCKS_PROXY`, `AWS_CA_BUNDLE`); Node.js keys that load or write files (`NODE_REPL_EXTERNAL_MODULE`, `NODE_COMPILE_CACHE` and others); the option keys of other Java virtual machines; Python environments and settings modules (`VIRTUAL_ENV`, `DJANGO_SETTINGS_MODULE`); programs that other programs start by name (`SHELL`, `PAGER`, `EDITOR`, `VISUAL`, `BROWSER` and others); the module paths and profiles of R and Tcl; build and archive tool options and helper programs (`MAKEFLAGS`, `TAR_OPTIONS`, `LESSOPEN`, `CC`, `CFLAGS`, `RUSTFLAGS` and others); the Go toolchain keys that choose which toolchain, compiler or helper command runs, where modules, sources and build results come from or go, or how the toolchain builds and fetches (`GOROOT`, `GOPATH`, `GOCACHE`, `GOCACHEPROG`, `GOAUTH`, `GOWORK`, `GOFLAGS`, `GOTOOLCHAIN`, `GOPROXY`, `GOEXPERIMENT`, `FC`, `PKG_CONFIG` and others, every such key `go help environment` lists in Go 1.26.5), and `GODEBUG` and `GOTRACEBACK`, which change how ES's own Go supervisor runs in the container; the GNU C compiler's keys that choose the programs it runs, the headers and libraries it builds with, extra options, or a file it writes with text the caller chooses (`GCC_EXEC_PREFIX`, `COMPILER_PATH`, `LIBRARY_PATH`, `LPATH`, `CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, `OBJC_INCLUDE_PATH`, `OBJCPLUS_INCLUDE_PATH`, `MSP430_GCC_INCLUDE_DIR`, `VSB_DIR`, `GCC_COMPARE_DEBUG`, `DEPENDENCIES_OUTPUT`, `SUNPRO_DEPENDENCIES`, `MAKE`, which names the program gcc's link-time optimizer runs for a parallel link, and `CXX_MODULE_MAPPER`, whose `|program` form names a program the C++ compiler starts: every such key a GCC program reads that the GCC 14.2.0 manual, `gcc/doc/gcc.texi` and the files it includes, names in any section, not only in its section on environment variables, and the two that gcc's driver and preprocessor read and the manual leaves out, `LPATH` and `OBJCPLUS_INCLUDE_PATH`); and `TEXTDOMAINDIR`, `TEXTDOMAIN` and `LANGUAGE`, the directory, domain and language list bash reads the translations of `$"..."` strings from, which it expands as double-quoted text, so a catalog the caller chooses could run commands in a script that translates its messages. Upstream glibc's gettext (`intl/dcigettext.c`, read in 2.39 and 2.42) skips a `LANGUAGE` entry that holds a path only in set-user-ID programs, so such an entry can name a catalog outside the directory; one Ubuntu build of glibc 2.39 ignored such entries, but the backstop does not rest on one build;
+  - every key that ends in `INSECURE_SKIP_VERIFY`, a switch named after InsecureSkipVerify, the setting of Go's TLS library that turns off the certificate check, so that a workload's own switch of that name is reserved without being listed: workloads built from earlier examples of this repository read `WORKLOAD_VAULT_INSECURE_SKIP_VERIFY` and `REFERENCE_VAULT_INSECURE_SKIP_VERIFY`.
   The exact list is `reservedRuntimeEnvKeys`, `reservedRuntimeEnvPrefixes` and `reservedRuntimeEnvSuffixes` in `es/admission/service.go`, and `TestReservedEnvironmentKeySetIsPinned` pins it. It is a backstop for a publisher's mistake, not the boundary: no list can name every variable every program reads. The boundary is the allowlist in the next rule. Some keys of these kinds stay open on purpose. `LANG` and `LC_ALL` stay open: glibc refuses a locale name that climbs out of the locale directory and looks a name up only under that directory unless `LOCPATH`, which is reserved, is set (`locale/findlocale.c`), so they select only installed locales. `GOOS`, `GOARCH` and the other target keys, `GO111MODULE` and `GOFIPS140` choose only among code the artifact or the Go toolchain already holds. gcc's `SOURCE_DATE_EPOCH` and `GCC_EXTRA_DIAGNOSTIC_OUTPUT` change only a timestamp and the text of its diagnostics. The gcc keys above are the ones a GCC program reads: keys the GCC manual names that a program built with gcc reads when it runs, such as the sanitizer runtime's `ASAN_OPTIONS` and the coverage runtime's `GCOV_PREFIX`, are outside that class and are not reserved.
 - Every environment key must be one the artifact declares in its signed `environment_variables` list, compared byte for byte with the declared entries after surrounding white space is trimmed from them, the form the evidence canonicalization signs. An empty or absent list admits no caller environment key. A publisher that declares a key accepts any value a caller ES admits gives it.
 - If mounts are provided, they must satisfy the current mount contract:
@@ -522,8 +523,8 @@ object or scheduler handoff.
   - no overlap between mount targets
   - each target path one the artifact declares in its signed `mount_targets` list, compared byte for byte with the declared entries after surrounding white space is trimmed from them. An artifact that declares no mount target admits no caller mount, and a declared target that breaks the rules above can never be used. A declared target admits a mount of any artifact that passes evidence and runtime-trust checks, whoever published it: the declaration says where the artifact reads caller-supplied files, not whose files it trusts.
 - A request that breaks a rule on environment keys or mount targets is refused with `400 invalid_request`, except overlapping mount targets, which keep `409 mount_conflict`. ES refuses it after it verifies the artifact evidence and before it reads the payload or any mount artifact, stages anything or contacts Nomad. ES checks environment keys in byte order of the key and reports the first that fails.
-- `invocation.argv` is not bounded by a declaration. The arguments go to the artifact's own entrypoint, and the artifact's code decides what they mean: an artifact that runs its arguments as a command lets every caller ES admits run that command with the artifact's network access and identity.
-- Every `invocation.env` key and value and every `invocation.argv` element goes into the job that `:submit` registers with Nomad. Nomad keeps that job, and shows it to every Nomad token that may read ES's jobs, until it collects the job: in the supported Nomad configuration, at least 24 hours after the job ends (`job_gc_threshold`, [configuration](../system_overview/configuration.md#nomad-requirements)). Nomad's data directory on the host can keep them longer, in its Raft log and snapshots, which Nomad trims by count, not by age. So a secret never goes in `env` or `argv`: the workload reads it from Vault with its own identity (section 14).
+- `invocation.argv` is not bounded by a declaration. The arguments go to the artifact's own entrypoint, and the artifact's code decides what they mean: an artifact that runs its arguments as a command lets every caller ES admits run that command with the artifact's network access.
+- Every `invocation.env` key and value and every `invocation.argv` element goes into the job that `:submit` registers with Nomad. Nomad keeps that job, and shows it to every Nomad token that may read ES's jobs, until it collects the job: in the supported Nomad configuration, at least 24 hours after the job ends (`job_gc_threshold`, [configuration](../system_overview/configuration.md#nomad-requirements)). Nomad's data directory on the host can keep them longer, in its Raft log and snapshots, which Nomad trims by count, not by age. So a secret never goes in `env` or `argv`. ES has no way to hand a run one today, because no run has a workload identity (section 14).
 - If `execution_substrate.runtime_profile` is present, it must name a runtime profile ES supports and has enabled in config. Unsupported or disabled profile selections fail during `:prepare` before any run ID exists.
 
 ### Response contract
@@ -546,9 +547,8 @@ Successful response is `200` JSON with these contract fields:
   current hot path.
 - `:prepare` verifies publish-time evidence and EGS runtime-trust constraints before success.
 - `:prepare` uses only the narrow shared execution/runtime claims ES currently enforces from aggregate artifact evidence: runtime env allowlist, declared mount targets, required capabilities, `target_platform`, and `network_access`.
-- `:prepare` resolves workload-zone vault information through the configured workload-zone Vault config reference and ARS before success.
-- `:prepare` evaluates the network grant policy of section 5B after the
-  workload-zone Vault config read and before the content policies: signed
+- `:prepare` evaluates the network grant policy of section 5B after evidence
+  verification and before the content policies: signed
   `network_access=true` needs a workload grant that names the run's
   publisher and its authenticated ES caller and grants an egress lane, and
   is otherwise refused with `403 network_access_not_granted` before any
@@ -557,22 +557,10 @@ Successful response is `200` JSON with these contract fields:
   enabled policy requires payload inspection, `:prepare` may fetch bounded
   payload bytes through the explicit ARS payload digest carried by the
   discovery/evidence relationship already cross-checked by admission.
-- `:prepare` verifies every ARS blob it reads by digest, including the
-  aggregate evidence, the workload-zone Vault config, and any policy payload
-  input, against the requested digest before using it (section 5A). The
+- `:prepare` verifies every ARS blob it reads by digest, the aggregate
+  evidence and any policy payload input, against the requested digest before using it (section 5A). The
   discovery record is read by artifact digest and is not verified; section 5A
   states what binds it.
-- The Workstream E E0 decision in
-  `.docs/system_overview/runtime_config_ownership.md` classifies this path:
-  runtime-config semantics live in `internal/contracts/runtimeconfig`, ARS
-  owns blob storage/read by digest only, ES is the current consumer and lookup
-  orchestrator, and no ACS hop exists.
-- ES startup-config placement of the required runtime-config reference is
-  compatibility/config residue on a reopened ownership seam, while startup
-  validation still guarantees the typed reference is configured before ES
-  serves governed execution traffic.
-- `workload_vault_auth.default_mode` is current ES config residue and bounded
-  current behavior, not a generalized runtime-auth-plan contract.
 - `.docs/system_overview/artifact_publication_storage.md` records the authoritative Workstream B publication/storage/discoverability decision that this prepare contract consumes. On the current hot path ES follows ARS discovery plus explicit evidence/payload references, keeps descriptor/manifest support paths as secondary compatibility support rather than ES public grammar, and preserves the explicit separation between `artifact_digest` and `payload_digest`.
 - `:prepare` does not surface EGS publication metadata or internal composition detail as part of its preparation result.
 - `:prepare` does not treat Control Plane orchestration, review, checkpoint, finalization, task-attempt, or proof-harness metadata as shared admission facts.
@@ -648,7 +636,7 @@ Successful response is `200` JSON with these contract fields:
 - No Nomad job or eval ID is returned.
 - No scheduler handoff occurs.
 - No proto-execution state or durable ES execution record is created.
-- No workload-vault plan, signer detail, or workload identity detail is returned.
+- No signer detail is returned.
 
 ### Error contract
 
@@ -665,7 +653,6 @@ Successful response is `200` JSON with these contract fields:
 | Aggregate artifact evidence not registered for the artifact | `404` | `artifact_evidence_not_found` |
 | Trust model unavailable | `503` | `trust_model_unavailable` |
 | Aggregate artifact evidence blob or response is unavailable after registration | `503` | `artifact_evidence_unavailable` |
-| Workload-zone vault lookup or blob unavailable | `503` | `workload_zone_vault_unavailable` |
 | Unsupported, disabled, or invalid runtime profile selection | `400` | `unsupported_runtime_profile` |
 | `timeout_seconds` or `resources` above the owner's maximum for the runtime profile (section 6, agent runtime profile) | `403` | `resource_limit_exceeded` |
 | Signed `network_access=true` without a workload grant that names an egress lane (section 5B) | `403` | `network_access_not_granted` |
@@ -707,7 +694,6 @@ There is no other:
 | Read | View | Digest it is verified against | Where that digest comes from |
 | --- | --- | --- | --- |
 | Aggregate artifact evidence | `:json` | evidence digest | ARS discovery record, which ES does not verify (evidence authenticity comes from the evidence seal) |
-| Workload-zone Vault runtime config | `:json` | configured reference digest | ES startup config `runtime_config.workload_zone_vault_config_ref` |
 | Admission-policy payload input | `:bytes` | `payload_digest` | signature-verified aggregate evidence, cross-checked with discovery |
 | Primary payload | `:bytes` | `payload_digest` | signature-verified aggregate evidence, cross-checked with discovery |
 | Governed mount payload | `:bytes` | mount `payload_digest` | that mount's signature-verified aggregate evidence, cross-checked with its discovery |
@@ -722,9 +708,9 @@ There is no other:
   existing per-read size limits, and computes SHA-256 over exactly that buffer.
   ES returns the buffer only when `sha256:<hex>` of it equals the requested
   digest. A mismatched buffer is dropped.
-- The verified buffer is the only copy ES uses. Strict JSON decoding, Vault
-  configuration resolution, admission-policy inspection, mount archive
-  parsing, and primary payload staging all consume that buffer. ES makes no
+- The verified buffer is the only copy ES uses. Strict JSON decoding,
+  admission-policy inspection, mount archive parsing, and primary payload
+  staging all consume that buffer. ES makes no
   second read of the same blob for use. When the admission policy already read
   the payload, Submit stages that same verified buffer as the primary payload.
 - A mismatch fails closed. Every covered read happens before the Submit freeze
@@ -744,7 +730,6 @@ byte is exposed.
 | Read | HTTP | Code | Exact public message on mismatch |
 | --- | --- | --- | --- |
 | Aggregate artifact evidence | `503` | `artifact_evidence_unavailable` | `artifact evidence blob does not match its discovery digest` |
-| Workload-zone Vault runtime config | `503` | `workload_zone_vault_unavailable` | `artifact registry workload-zone vault blob does not match its configured digest` |
 | Admission-policy payload input | `403` | `admission_policy_input_unavailable` | the existing fixed admission-policy input message |
 | Primary payload | `503` | `payload_unavailable` | `artifact payload bytes do not match the signed payload digest` |
 | Governed mount payload | `503` | `payload_unavailable` | `artifact payload bytes do not match the signed payload digest` |
@@ -794,15 +779,13 @@ workload identity it gets. The design is the F1 decision in
 ### Status
 
 The network part of this contract is implemented: WI-2 landed it. The
-identity part is decided and not yet implemented; it lands with WI-3
-(`.docs/system_overview/runtime_identity_handoff.md`, section 11.10). Until
-it lands, sections 5 and 6 describe current behavior for it: every run
-receives the shared workload identity, except a run on the agent runtime
-profile, `agent/v1`, which receives none (section 6, agent runtime
-profile). The pull request that lands it moves
-that text to this contract in the same change. The identity part is
-`workload_identities`, a rule's `workload_identity`, evaluation steps 4 and
-5, and the identity values of the decision.
+identity part is decided and not yet implemented; it lands with WI-3e
+(`.docs/system_overview/named_workload_identities.md`, section 2). Until then
+no run has a workload identity, whatever its runtime profile (section 14). The
+pull request that lands it moves that text to this contract in the same
+change. The identity part is `workload_identities`, a rule's
+`workload_identity`, evaluation steps 4 and 5, and the identity values of the
+decision.
 
 ### Configuration
 
@@ -838,12 +821,10 @@ Grants live in ES deployment configuration at
   diagnostics only.
 - No setting turns grants off. A configuration without `workload_grants`, or
   with no rules, admits only runs that request no network and whose runtime
-  profile needs no credential, and those runs receive no identity. Until
-  WI-3, the credential condition and the identity do not apply: such a
-  configuration admits every run that requests no network, and every run
-  receives the shared workload identity, except a run on `agent/v1`, which
-  receives none.
-- Until WI-3, ES startup refuses `workload_identities` and a rule's
+  profile needs no credential, and those runs receive no identity. No
+  runtime profile needs a credential today, so such a configuration admits
+  every run that requests no network.
+- Until WI-3e, ES startup refuses `workload_identities` and a rule's
   `workload_identity` as unknown keys, so no configuration can name an
   identity that ES would not give.
 - `workload_identities` lists the names the owner registered with the setup
@@ -933,24 +914,24 @@ Grants live in ES deployment configuration at
   `artifact_type` or `signer_key_id` longer than 256 bytes, not valid UTF-8,
   or with control, format or other unprintable characters; a lane without
   `reaches_workload_vault`; and two lanes with the same name.
-- Until WI-3, ES startup refuses every rule whose `runtime_profile` is
+- Until WI-3f, ES startup refuses every rule whose `runtime_profile` is
   `agent/v1` and whose `egress_lane` names a lane with
   `reaches_workload_vault=true`, whether or not
   `execution.runtime_profiles.agent.enabled` is set. An agent run may go
   before named workload identities only because it is cut off from the
-  workload-zone Vault: it has no identity, no Vault settings, no SPIRE socket
-  and no route to Vault. This refusal is what keeps the last of these true.
+  workload-zone Vault: it has no identity and no route to Vault. This refusal
+  is what keeps it without the route.
+
   Before WI-4 the only lane is `unrestricted`, which reaches Vault, so a rule
   for `agent/v1` can grant no lane at all. A rule that names `agent/v1`
-  without an `egress_lane` is accepted and grants nothing. WI-3 replaces the
+  without an `egress_lane` is accepted and grants nothing. WI-3f replaces the
   refusal with the identity a rule grants, and changes this text with it.
 
 ### Evaluation
 
 Two built-in ES admission policies read the same grants. They run on
 `:prepare` and on `:submit` alike, in the shared admission path after
-evidence verification and the workload-zone Vault config read, and before
-the content policies, so a refused run fetches no payload for policy
+evidence verification and before the content policies, so a refused run fetches no payload for policy
 inspection:
 
 1. ES finds the rule whose five match fields equal the run's facts: the
@@ -1001,14 +982,13 @@ Rules for these policies:
   depend on the startup refusal above: each of the two alone keeps an agent
   run off a network that reaches Vault.
 - Both refusals are deterministic policy denials in the existing redacted
-  error envelope. A failure to read the workload-zone Vault config remains an
-  unavailable dependency, not a grant denial.
+  error envelope.
 - The decision holds the matching rule ID, the effective identity name and
-  the effective lane name. These are safe, non-secret values. Until WI-3,
+  the effective lane name. These are safe, non-secret values. Until WI-3e,
   nothing reads them: the only lane, `unrestricted`, is realized as the
-  network mode signed `network_access` already selects. WI-3 hands the
-  identity name to runtime realization, and WI-5 carries the names into
-  durable formats.
+  network mode signed `network_access` already selects. WI-3e hands the
+  identity name to runtime realization and carries it into durable formats,
+  and WI-5 does the latter for the lane name.
 - Every delivery that can cause an effect evaluates the grants again with the
   configuration ES runs with at that time, and refuses when a grant was
   removed or narrowed. Read-only receipt recovery does not evaluate them.
@@ -1111,28 +1091,25 @@ bounded receipt, and Nomad submission through ES.
   runtime-profile identity and selected image, semantic profile/caller
   environment inputs, one typed runtime command, distinct
   artifact/payload/derivation/output identities, ordered governed mounts,
-  network permission, current authority inputs, runtime-support digest,
-  runtime-identity tmpfs size, and the fixed semantic job envelope. The
+  network permission, runtime-support digest, and the fixed semantic job
+  envelope. The
   source-grounded payload digest comes only from the discovery/evidence
   relationship already cross-checked by admission; raw payload bytes remain
   material and do not enter the plan or public/Nomad projections.
 - Captured host context contains only normalized qualified values: the cleaned
-  absolute staging root, qualified owner UID/GID, cleaned absolute SPIRE source
-  directory, and trimmed non-empty Nomad datacenter. The results root is
+  absolute staging root, qualified owner UID/GID, and trimmed non-empty Nomad
+  datacenter. The results root is
   trimmed, cleaned, and required absolute for current ES service/custody
   qualification, but remains outside the semantic plan, captured host context,
   provider-job projection, and B1 binding. The plan owns none of those
   placement facts and owns no run/job identity, owner-derived environment,
-  endpoint URI, staged path, workspace path, or other derived host/run path.
-  Runtime-identity tmpfs size remains
-  semantic plan state because it changes the workload resource contract.
+  staged path, workspace path, or other derived host/run path.
 - After freeze, the run projection combines only the semantic plan, captured
   host context, and assigned locator. It adds run/job identity,
-  owner/run/endpoint environment, host/staged mount sources, datacenter,
-  endpoint, and derived run paths. Submit builders consume those typed
-  projections and do not reread request, prepared admission, live service
-  config, runtime-profile maps, workload-Vault/trust/ARS sources, filesystem
-  owner state, SPIRE source, or datacenter.
+  owner/run environment, host/staged mount sources, datacenter, and derived
+  run paths. Submit builders consume those typed projections and do not reread
+  request, prepared admission, live service config, runtime-profile maps, ARS
+  sources, filesystem owner state, or datacenter.
 - Current authority handoff is structurally present and unconditional for every
   successful current Submit. There is no plan-level applicability flag.
 - The semantic plan is admitted semantic truth only. Semantic-plan equality
@@ -1195,8 +1172,8 @@ bounded receipt, and Nomad submission through ES.
 machine the owner controls. It is an overlay on the current `static-script`
 package path: the artifact, the supervisor, the staging tree, the workload user
 `10000:10000` and `/execution/run/result` are those of every run. What differs
-is the container and what the run is given. The other two profiles keep the
-Nomad job they had before this profile existed, byte for byte.
+is the container and its limits. The job of a run on the default profile holds
+none of these settings.
 
 Selection. A request selects the profile with the runtime-profile annotation.
 ES refuses it with `400 unsupported_runtime_profile` when
@@ -1259,23 +1236,13 @@ Container. ES submits the run with:
   does not know, such as that limit; under the constraint it never starts the
   run.
 
-What the run is not given. A run on this profile has no workload identity:
-
-- its environment, its Nomad job, its mounts and its staging tree hold no
-  `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, no `VAULT_ADDR`, `VAULT_CACERT` or
-  `SSL_CERT_FILE`, none of the `EXEC_WORKLOAD_VAULT_*` and `EXEC_CODEX_*`
-  values, no runtime-identity tmpfs, no SPIRE socket or its folder, no
-  workload-zone Vault CA and no digest of the workload-zone Vault config;
-- the supervisor starts no identity helper. ES tells it so with the argument
-  `--no-identity`, never by leaving a variable out, and with that argument the
-  supervisor refuses to start a workload when an identity, workload-zone Vault
-  or Codex credential variable is present, for example from the image;
-- before it starts the workload, the supervisor closes the folders Nomad
-  mounts into every container, `/alloc`, `/local` and `/secrets`, to every
-  user but root and their owner, the user Nomad runs as. Nomad's own API
-  socket is in `/secrets` and is open to every user of the container
-  otherwise. If the supervisor cannot close one, or one belongs to the
-  workload user, the run fails before the workload starts.
+Nomad's folders. Before it starts the workload, the supervisor closes the
+folders Nomad mounts into every container, `/alloc`, `/local` and `/secrets`,
+to every user but root and their owner, the user Nomad runs as. Nomad's own
+API socket is in `/secrets` and is open to every user of the container
+otherwise. If the supervisor cannot close one, or one belongs to the workload
+user, the run fails before the workload starts. ES names these folders to the
+supervisor for this profile only.
 
 Nomad adds variables of its own to the environment, named `NOMAD_*`. They name
 the run, its limits and its job's metadata, which includes the run submitter,
@@ -1301,7 +1268,7 @@ requirements for current Submit:
 
 | Resource | ES consumer limit | Accounting boundary |
 | --- | ---: | --- |
-| discovery, evidence, workload-zone runtime-config, and trust-model JSON | 256 KiB each | response bytes before strict JSON decode |
+| discovery, evidence, and trust-model JSON | 256 KiB each | response bytes before strict JSON decode |
 | admission-policy payload | 256 KiB | response bytes before archive inspection |
 | `:prepare` and `:submit` request body | 256 KiB | request bytes before strict JSON decode |
 | primary Submit payload | 32 MiB, the most ARS stores as one blob | response bytes before resolved material ownership |
@@ -1309,8 +1276,6 @@ requirements for current Submit:
 | complete decompressed mount stream | 16 MiB per mount; 64 MiB aggregate | bytes between gzip and tar, including metadata, headers, padding, bodies, end records, and trailing bytes |
 | extracted regular-file bodies | 8 MiB per mount; 32 MiB aggregate | declared and consumed regular body bytes before allocation |
 | runtime-support binary | 32 MiB | stable no-follow regular-file capture |
-| normalized Vault CA; selected system CA | 256 KiB each | normalized captured bytes |
-| combined workload trust bundle | 524,289 bytes | two bounded inputs plus at most one separator |
 
 Every bounded response rejects `Content-Length` above its effective limit
 before reading, reads at most effective-limit-plus-one for all other cases, and
@@ -1365,7 +1330,7 @@ governed reclamation is an ES-owned `Reopened redesign seam`.
 
 This local candidate refines the reopened internal Submit seam and bounded
 slice rules; it is not accepted for rollout. `prepareAdmission` owns a copied
-request and performs its established artifact, trust, Vault/auth and policy
+request and performs its established artifact, trust and policy
 reads and gates. Following successful admission, `Submit` takes one owned
 execution/placement configuration snapshot for subsequent profile, placement
 and materialization facts. This is not an atomic snapshot of earlier admission
@@ -1383,9 +1348,8 @@ Per-submission byte limits: 256 KiB for the request body, each dependency JSON
 body and admission policy payload; 32 MiB for primary Submit payload; 8 MiB per governed mount and
 32 MiB aggregate compressed transport; 8 MiB per mount and 32 MiB aggregate
 extracted regular-file bodies; 16 MiB per mount and 64 MiB aggregate for the
-complete decompressed tar stream, including headers and trailing bytes; 32 MiB
-for a stable no-follow runtime-support file; 256 KiB each for normalized Vault
-and system CA input; 524,289 bytes for the combined bundle. Limits are checked
+complete decompressed tar stream, including headers and trailing bytes; and
+32 MiB for a stable no-follow runtime-support file. Limits are checked
 before unsafe allocation or accumulation. No global concurrency/capacity budget
 or new ES mount entry/name cap is selected. Oversize material, unstable files,
 invalid roots, unavailable filesystem capabilities, malformed archives and
@@ -1515,10 +1479,9 @@ policy. Existing retained test material remains resident and protected pending
 its own disposition. No target, trust model, TTL, numeric product cap, cleanup
 authority or successful deployment-key-isolation result is selected here.
 
-Selected Submit-path fixed operational messages are `workload-zone vault
-configuration is invalid`, `derive execution host context failed`, `stage
-workload vault trust material failed`, `derive execution platform state owner
-failed` and `execution submission failed`. Registration response JSON is
+Selected Submit-path fixed operational messages are `derive execution host
+context failed`, `derive execution platform state owner failed` and `execution
+submission failed`. Registration response JSON is
 limited to 256 KiB and one compatible document; unknown provider fields remain
 accepted. Raw provider bodies, host paths and request values are not public
 error messages. Private admission formatting redacts ordinary output. No
@@ -1591,9 +1554,7 @@ B2 preserves every status and code above and the public
 
 | Cause family | HTTP | Code | Exact public message |
 | --- | --- | --- | --- |
-| Workload-zone Vault resolution | `503` | `workload_zone_vault_unavailable` | `workload-zone vault configuration is invalid` |
 | Host-context derivation | `500` | `submission_failed` | `derive execution host context failed` |
-| Workload Vault trust capture or materialization | `500` | `submission_failed` | `stage workload vault trust material failed` |
 | Platform-state owner derivation | `500` | `submission_failed` | `derive execution platform state owner failed` |
 | Nomad submission transport, bounded read, decode, trailing document, or missing EvalID | `503` | `submission_failed` | `execution submission failed` |
 | Nomad access control not enforced, an anonymous ACL policy present, or ES's own token not a client token | `503` | `execution_runtime_unavailable` | `execution runtime access control check failed` |
@@ -1776,9 +1737,7 @@ Successful response is `200` JSON with these current fields:
   revision, scheduler allocation id, result-reference id, or proof of global
   freshness outside the documented same-run status read model.
 - `authority_handoff`, when present, is recovered from the submitted runtime spec and remains a bounded non-secret read fact. It does not make status a run store, scheduler abstraction, live credential observation, or Control Plane orchestration record.
-- `authority_handoff.runtime_config_refs` is non-secret handoff evidence only.
-  It is not runtime-config authority, live credential truth, token or lease
-  truth, or workload-zone Vault semantic ownership.
+
 - The status JSON envelope remains lifecycle projection and evidence only. It
   must not add Control Plane run-control grammar such as review, checkpoint,
   finalization, intervention, approval, hold/resume/reject, Temporal, or
@@ -1807,37 +1766,6 @@ Successful response is `200` JSON with these current fields:
 
 Current shape:
 
-- `authority_path`
-- `runtime_profile`
-  - `name`
-- `identity_handoff`
-  - `mode`
-  - `endpoint_env`
-  - `endpoint_uri`
-  - `jwt_svid_target`
-- `workload_vault`
-  - `auth_mode`
-  - `address`
-  - `auth_mount`
-  - `auth_role`
-  - `jwt_audience`
-  - optional `ca_cert_env`
-  - optional `ca_cert_path`
-  - optional `tls_bundle_env`
-  - optional `tls_bundle_path`
-- `runtime_config_refs`
-  - `workload_zone_vault_config`
-    - `digest`
-- `evidence`
-  - `source`
-  - `runtime_profile`
-  - `identity_handoff`
-  - `workload_vault`
-  - `runtime_config_refs`
-
-A run without an identity, today every run on `agent/v1` and no other, has
-this shape, and the fields it does not list are absent, not empty:
-
 - `authority_path`, which is `none`
 - `runtime_profile`
   - `name`
@@ -1848,11 +1776,14 @@ this shape, and the fields it does not list are absent, not empty:
   - `runtime_profile`
   - `identity_handoff`
 
-ES recovers it for `status` from the submitted job when the job names a
-profile without an identity. When such a job also carries an identity
-endpoint, a workload-zone Vault value or a workload-zone Vault config digest,
-the two contradict each other, and ES reports no `authority_handoff` rather
-than choosing one.
+It says that the run has no workload identity, as no run has one (section 14).
+There are no other fields.
+
+ES recovers it for `status` from the submitted job. An ES from before runs
+lost the identity they all shared gave every run on the default profile an
+identity endpoint and workload-zone Vault values, and recorded a digest of the
+workload-zone Vault config in the job. ES reports no `authority_handoff` for a
+job that holds any of these, because `none` would be false for that run.
 
 **Current contract invariants**
 
@@ -1862,10 +1793,7 @@ than choosing one.
 - `authority_handoff` remains bounded non-secret runtime handoff evidence; it
   never becomes a live credential, lease, approval, or scheduler truth.
 - Its evidence labels identify the bounded source family for each fact; they are not write preconditions and not ordering tokens.
-- `authority_handoff.runtime_config_refs` is non-secret handoff evidence only.
-- `runtime_config_refs` inside `authority_handoff` identifies the selected
-  workload-zone Vault config digest as evidence only. It must not be used as
-  runtime-config authority or live credential truth.
+
 - F0 classifies `authority_handoff` as non-secret runtime-handoff evidence
   only. It is not runtime-identity authority, credential authority, proof of
   live JWT-SVID/Vault token/secret/lease possession, or Control Plane
@@ -1873,15 +1801,14 @@ than choosing one.
 
 **Bounded slice contract**
 
-- The current `authority_path` is `workload_identity_endpoint/workload_vault`, and `none` for a run without an identity.
-- The current identity handoff mode is `workload_identity_endpoint`, and `none` for a run without an identity.
-- The current JWT-SVID target label is `workload_vault`.
-- The current workload-vault auth mode is `vault_identity_jwt`.
+- The current `authority_path` is `none`.
+- The current identity handoff mode is `none`.
+
 
 **Deliberate absences**
 
-- No claim that the workload has successfully used the endpoint.
 - No claim that a JWT-SVID, Vault token, Codex token, or lease exists or is still valid.
+
 - No claim that ES has observed or approved Control Plane review/checkpoint/finalization state.
 - No claim that the submitted scheduler job or selected allocation identifiers are public contract.
 
@@ -1916,8 +1843,8 @@ than choosing one.
 - `outcome_evidence` is a current-slice status evidence descriptor. It does not make Nomad job IDs, allocation IDs, task IDs, task-state detail, or the current latest-allocation rule public contract.
 - Lifecycle vocabulary beyond this current Nomad-backed projection, execution
   locator/allocation projection, retained-result route evolution, runtime
-  identity handoff ownership, workload-zone runtime-config ownership, and ARS
-  discovery/index long-term shape remain reopened seams unless a future source
+  identity handoff ownership, and ARS discovery/index long-term shape remain
+  reopened seams unless a future source
   explicitly re-derives them.
 
 ### Reopened seams
@@ -2445,59 +2372,49 @@ Successful response is `200` JSON with these fields:
 
 - The Workstream F F0 ownership decision lives in
   `.docs/system_overview/runtime_identity_handoff.md`.
-- Runtime identity handoff is currently ES-selected and platform-delivered.
-  ES owns handoff selection, env injection, reserved path layout, mounts, and
-  Nomad job construction for the current slice.
-- A run on `agent/v1` gets no runtime identity handoff at all: none of the
-  environment, mounts, helper or trust files this section describes
-  (section 6, agent runtime profile). The rest of this section is about every
-  other run.
-- ES injects the current endpoint-discovery environment conventions:
-  - canonical `EXEC_WORKLOAD_IDENTITY_ENDPOINT=unix://<ES-owned run-scoped endpoint>`
-- ES also injects the current non-secret workload-vault runtime inputs derived from the resolved workload-vault auth plan.
-  - `VAULT_ADDR`
-  - `EXEC_WORKLOAD_VAULT_AUTH_MODE`
-  - `EXEC_WORKLOAD_VAULT_AUTH_MOUNT`
-  - `EXEC_WORKLOAD_VAULT_AUTH_ROLE`
-  - `EXEC_WORKLOAD_VAULT_JWT_AUDIENCE`
-  - when configured, `VAULT_CACERT=/execution/run/platform/workload-vault-ca.pem`
-  - when configured, `SSL_CERT_FILE=/execution/run/platform/workload-ca-bundle.pem`
-- The runtime-identity workspace is mounted as writable tmpfs in the current submit slice.
-- The bounded slice-1 implementation keeps the workload-visible endpoint but
-  puts the runtime-side owner behind it in a platform-owned helper launched by
-  a platform-owned supervisor.
-- The runtime supervisor/helper owns the in-task endpoint implementation,
-  helper-private SPIRE traversal, readiness-before-workload, and
-  root-to-workload privilege boundary for the current implementation.
-- SPIRE owns JWT-SVID issuance.
-- Vault owns token, secret, and lease issuance after workload-side login.
-- ES exposes the same bounded non-secret facts through `authority_handoff` on submit/status when available. That read surface is evidence of the submitted runtime handoff, not evidence of live credential possession.
+- No run has a workload identity, whatever its runtime profile. Its
+  environment, its Nomad job, its mounts and its staging tree hold no
+  `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, no `VAULT_ADDR`, `VAULT_CACERT` or
+  `SSL_CERT_FILE`, no variable whose name starts with `EXEC_WORKLOAD_VAULT_`
+  or `EXEC_CODEX_`, no memory-backed folder for identity tokens, no SPIRE
+  socket or its folder, no CA certificate for the workload-zone Vault and no
+  digest of its configuration.
+- The supervisor starts no identity helper. ES tells it so with the argument
+  `--no-identity`, never by leaving a variable out. With that argument the
+  supervisor refuses to start a workload when
+  `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, or a variable whose name starts with
+  `EXEC_WORKLOAD_VAULT_` or `VAULT_`, is present, for example from the image.
+- ES configuration has no setting for an identity. ES startup refuses
+  `runtime_config`, `workload_vault_auth`,
+  `execution.spire_workload_api_socket_path` and
+  `execution.runtime_identity_tmpfs_size` as unknown keys.
+- `authority_handoff` reports the absence of an identity (section 7).
+- A run gets an identity again only when a workload grant names one
+  (section 5B). `.docs/system_overview/named_workload_identities.md` says how
+  that is built; its step WI-3e brings it to ES. The platform-owned helper
+  that would serve the endpoint stays in `es/runtimehelper`, with its tests,
+  for that step.
 
 **Current contract invariants**
 
-- Caller runtime mounts must not overlap the ES-owned subtree that backs the discovered endpoint.
+- Caller runtime mounts must not overlap `/run/es-runtime-identity`, which
+  stays reserved for the endpoint of a run with an identity.
 - `EXEC_WORKLOAD_IDENTITY_ENDPOINT` is the bounded workload-visible discovery
   contract only. It is not raw SPIRE socket exposure, Vault token brokerage,
   runtime-config authority, or a secret payload.
-- ES derives the bounded workload-vault handoff from workload-zone vault runtime fields plus `workload_vault_auth.default_mode`.
-- If that runtime config supplies Vault CA trust material, ES stages it as workload-visible trust files and uses standard TLS environment rather than disabling verification.
+- SPIRE owns JWT-SVID issuance. Vault owns token, secret, and lease issuance
+  after workload-side login.
 - ES does not turn runtime identity or Vault-auth failures into a distinct ES lifecycle phase.
 - ES does not broker Vault tokens, Vault secrets, JWT-SVID payloads, leases,
-  Codex credential material, or credential payloads. The selected workload is
-  responsible for using the existing identity endpoint and workload-vault
-  metadata to read material it is allowed to read.
+  Codex credential material, or credential payloads.
 - Runtime identity and workload credential handoff remain non-secret and
   workload-side; ES must not become a Vault token broker or Codex credential
   broker.
 - ES does not expose live runtime credential state through `authority_handoff`.
-- The first platform-owned runtime-identity slice is intentionally limited to platform-controlled non-root workloads with no privilege-escalation path.
+- Runtime identity stays limited to platform-controlled non-root workloads with no privilege-escalation path.
 - The public runtime identity endpoint must remain a bounded platform endpoint, not a raw SPIRE proxy.
 - Current helper/root/Nomad task user/SPIRE traversal/reserved-path surfaces
   are bounded or compatibility-heavy, not final generalized architecture.
-- Runtime-config refs, `authority_handoff.runtime_config_refs`, ARS blob
-  storage/read mechanics, digest-only runtime-config refs, and
-  `workload_vault_auth.default_mode` are not runtime-identity or credential
-  authority.
 - CGS authorize output, `id.conf`, `policy.id_conf_path`,
   `audit.policy_version`, CGS v1/v2 design docs, EGS
   `publication.version`, EGS unsigned publication metadata, AGS
@@ -2524,7 +2441,7 @@ Successful response is `200` JSON with these fields:
 - Status is a minimal Nomad-backed projection.
 - Logs are a minimal latest-allocation stdout contract.
 - Result retrieval is a bounded retained opaque bundle contract for `/execution/run/result` in the current `static-script` slice.
-- `agent/v1` is a bounded runtime-profile slice rule layered on the same path, without an identity and, until WI-4, without a network.
+- `agent/v1` is a bounded runtime-profile slice rule layered on the same path and, until WI-4, without a network.
 - The `execution_substrate.runtime_profile` annotation remains preserved
   unless an explicit migration/versioning plan exists.
 - No retry or reschedule policy is exposed.
