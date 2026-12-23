@@ -59,7 +59,7 @@ func (v *replayStructure) scalar(f replayField, kind byte, max int, optional boo
 			return errReplayFormat
 		}
 	case 'd':
-		if len(f.value) != 41 || f.value[0] > 2 {
+		if len(f.value) != 41 || f.value[0] != 1 && f.value[0] != 2 {
 			return errReplayFormat
 		}
 		if f.value[0] != 1 && (binary.BigEndian.Uint64(f.value[1:9]) != 0 || !bytes.Equal(f.value[9:], make([]byte, 32))) {
@@ -258,7 +258,7 @@ func (v *replayStructure) original(f replayField) error {
 }
 
 func (v *replayStructure) plan(f replayField) error {
-	return v.object(f, 14, 2, false, func(a []replayField) error {
+	return v.object(f, 13, 2, false, func(a []replayField) error {
 		for group := 0; group < 7; group++ {
 			g := group
 			if err := v.object(a[group], 2, 3, false, func(pair []replayField) error {
@@ -316,29 +316,15 @@ func (v *replayStructure) plan(f replayField) error {
 		if err := v.scalar(a[9], 'b', 1, false); err != nil {
 			return err
 		}
-		if err := v.object(a[10], 9, 3, false, func(auth []replayField) error {
-			for i, f := range auth {
-				kind := byte('s')
-				max := 4096
-				if i == 7 || i == 8 {
-					kind = 'b'
-					max = 1
-				}
-				if err := v.scalar(f, kind, max, false); err != nil {
-					return err
-				}
-			}
-			return nil
+		if err := v.object(a[10], 1, 3, false, func(auth []replayField) error {
+			return v.scalar(auth[0], 's', 4096, false)
 		}); err != nil {
 			return err
 		}
 		if err := v.scalar(a[11], 's', 256, false); err != nil {
 			return err
 		}
-		if err := v.scalar(a[12], '8', 8, false); err != nil {
-			return err
-		}
-		return v.object(a[13], 17, 3, false, func(job []replayField) error {
+		return v.object(a[12], 17, 3, false, func(job []replayField) error {
 			for i, f := range job {
 				kind := byte('s')
 				max := 64
@@ -368,13 +354,13 @@ func (v *replayStructure) plan(f replayField) error {
 }
 
 func (v *replayStructure) material(f replayField) error {
-	return v.object(f, 5, 2, false, func(a []replayField) error {
+	return v.object(f, 3, 2, false, func(a []replayField) error {
 		for i := 0; i < 2; i++ {
 			if err := v.scalar(a[i], 'x', 262144, false); err != nil {
 				return err
 			}
 		}
-		if err := v.sequence(a[2], 8, 3, false, func(raw []byte) error {
+		return v.sequence(a[2], 8, 3, false, func(raw []byte) error {
 			return v.object(replayField{state: 1, value: raw}, 2, 4, false, func(m []replayField) error {
 				if err := v.scalar(m[0], 'x', 262144, false); err != nil {
 					return err
@@ -394,15 +380,7 @@ func (v *replayStructure) material(f replayField) error {
 					})
 				})
 			})
-		}); err != nil {
-			return err
-		}
-		for i := 3; i < 5; i++ {
-			if err := v.scalar(a[i], 'x', 262144, true); err != nil {
-				return err
-			}
-		}
-		return nil
+		})
 	})
 }
 
@@ -416,8 +394,8 @@ func (v *replayStructure) assessment(f replayField) error {
 				return err
 			}
 		}
-		return v.object(a[3], 5, 3, false, func(m []replayField) error {
-			for _, i := range []int{0, 1, 3, 4} {
+		return v.object(a[3], 3, 3, false, func(m []replayField) error {
+			for i := 0; i < 2; i++ {
 				if err := v.scalar(m[i], 'd', 41, false); err != nil {
 					return err
 				}
@@ -457,7 +435,7 @@ func (v *replayStructure) assessment(f replayField) error {
 const OperationalEvidenceLimit = 256 * 1024
 
 func (v *replayStructure) provenance(f replayField, scope byte) error {
-	return v.object(f, 6, 2, false, func(a []replayField) error {
+	return v.object(f, 5, 2, false, func(a []replayField) error {
 		variant := string(a[0].value)
 		// Scope 3 has exactly one provenance literal. Any other value,
 		// including the literal PR #12 first published, is refused here.
@@ -475,27 +453,17 @@ func (v *replayStructure) provenance(f replayField, scope byte) error {
 				v.scalar(a[4], 'x', OperationalEvidenceLimit, false) != nil {
 				return errReplayFormat
 			}
-		} else {
-			if err := v.sequence(a[4], 8, 3, false, func(raw []byte) error {
-				return v.object(replayField{state: 1, value: raw}, 3, 4, false, func(m []replayField) error {
-					for _, f := range m {
-						if err := v.scalar(f, 's', 256, false); err != nil {
-							return err
-						}
-					}
-					return nil
-				})
-			}); err != nil {
-				return err
-			}
-		}
-		return v.object(a[5], 2, 3, false, func(flags []replayField) error {
-			for _, f := range flags {
-				if err := v.scalar(f, 'b', 1, false); err != nil {
-					return err
-				}
-			}
 			return nil
+		}
+		return v.sequence(a[4], 8, 3, false, func(raw []byte) error {
+			return v.object(replayField{state: 1, value: raw}, 3, 4, false, func(m []replayField) error {
+				for _, f := range m {
+					if err := v.scalar(f, 's', 256, false); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
 		})
 	})
 }
@@ -552,13 +520,13 @@ func validateReplayPayloadStructureForScope(fields []replayField, scope byte) er
 	}); err != nil {
 		return err
 	}
-	if err := v.object(fields[6], 6, 2, false, func(placement []replayField) error {
-		for i := 0; i < 4; i++ {
+	if err := v.object(fields[6], 5, 2, false, func(placement []replayField) error {
+		for i := 0; i < 3; i++ {
 			if err := v.scalar(placement[i], 's', 4096, false); err != nil {
 				return err
 			}
 		}
-		for i := 4; i < 6; i++ {
+		for i := 3; i < 5; i++ {
 			if err := v.scalar(placement[i], '4', 4, false); err != nil {
 				return err
 			}

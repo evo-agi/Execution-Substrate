@@ -151,9 +151,9 @@ func operationalFixturePayload(t *testing.T, base durableClaimRecord, keys Priva
 	f := progressVectorFields(t, fixtureReplayPayload(t, base, keys)[14:])
 	realm := [][]byte{[]byte{0, 1}, bytes.Repeat([]byte{23}, 32), binary.BigEndian.AppendUint64(nil, 1), bytes.Repeat([]byte{24}, 32),
 		bytes.Repeat([]byte{25}, 32), []byte("127.0.0.1"), []byte{0x11, 0x22}, []byte("global"), []byte("dc1"), []byte("es-operational-v1"),
-		[]byte(root + "/stage"), []byte(root + "/results"), []byte(root + "/spire.sock"), bytes.Repeat([]byte{26}, 32), bytes.Repeat([]byte{27}, 32)}
+		[]byte(root + "/stage"), []byte(root + "/results"), bytes.Repeat([]byte{26}, 32), bytes.Repeat([]byte{27}, 32)}
 	placement := progressVectorFields(t, f[6])
-	placement[0], placement[1], placement[2], placement[3] = realm[10], realm[11], realm[12], realm[8]
+	placement[0], placement[1], placement[2] = realm[10], realm[11], realm[8]
 	f[6] = progressVectorObject(placement...)
 	digest := bytes.Repeat([]byte{28}, 32)
 	f[5] = progressVectorObject([]byte("fixture@sha256:"+fmtHex(digest)), digest, []byte("owned-proof"), []byte{2}, realm[8])

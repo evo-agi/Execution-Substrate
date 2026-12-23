@@ -124,19 +124,11 @@ func TestReplayCustodyMountAuthorityFraming(t *testing.T) {
 		!bytes.Equal(outer[:7], []byte{0, 9, 1, 0, 0, 0, 49}) {
 		t.Fatalf("mount framing len=%d field=%x", len(outer), outer[:7])
 	}
-	authorityLeaves := [][]byte{
-		[]byte("p"), []byte("m"), []byte("u"), []byte("a"),
-		[]byte("r"), []byte("j"), []byte("z"), {1}, {0},
-	}
-	fields := make([]replayField, len(authorityLeaves))
-	for i, value := range authorityLeaves {
-		fields[i] = replayField{id: uint16(i + 1), state: 1, value: value}
-	}
-	authority, err := encodeReplayObject(fields)
+	authority, err := encodeReplayObject([]replayField{{id: 1, state: 1, value: []byte("p")}})
 	if err != nil {
 		t.Fatalf("authority: %v", err)
 	}
-	if len(authority) != 74 || !bytes.Equal(authority[:2], []byte{0, 9}) {
-		t.Fatalf("authority framing len=%d", len(authority))
+	if !bytes.Equal(authority, []byte{0, 1, 0, 1, 1, 0, 0, 0, 1, 'p'}) {
+		t.Fatalf("authority framing %x", authority)
 	}
 }

@@ -307,7 +307,7 @@ func fixtureReplayObjectAbsent(t *testing.T, absent map[int]bool, values ...[]by
 func fixtureReplayPayload(t *testing.T, record durableClaimRecord, keys PrivateReplayKeys) []byte {
 	t.Helper()
 	emptySequence := []byte{0, 0}
-	zeroDescriptor := make([]byte, 41)
+	noDescriptor := append([]byte{2}, make([]byte, 40)...)
 	resolved, inapplicable, err := sqliteWitnessMasks(record.plan.Witness())
 	if err != nil {
 		t.Fatal(err)
@@ -315,20 +315,13 @@ func fixtureReplayPayload(t *testing.T, record durableClaimRecord, keys PrivateR
 	binding := make([]byte, 2+len(record.plan.binding.ref.value))
 	binary.BigEndian.PutUint16(binding[:2], uint16(len(record.plan.binding.ref.value)))
 	copy(binding[2:], record.plan.binding.ref.value)
-	materialIDs := fixtureReplayObject(t, zeroDescriptor, zeroDescriptor, emptySequence, zeroDescriptor, zeroDescriptor)
+	materialIDs := fixtureReplayObject(t, noDescriptor, noDescriptor, emptySequence)
 	assessment := fixtureReplayObject(t, binding, replayU16(uint16(resolved)), replayU16(uint16(inapplicable)), materialIDs)
 	identity := fixtureReplayObject(t, record.claim.caller.ref.value, record.claim.submitKey.ref.value)
 	keyGroup := fixtureReplayObject(t, replayU16(1), []byte(keys.bindingID), []byte(keys.envelopeID), replayU16(1), replayU16(1), replayU16(1))
 	original := fixtureReplayObjectAbsent(t, map[int]bool{4: true, 8: true, 9: true, 10: true, 11: true, 12: true, 13: true, 14: true, 15: true},
 		[]byte("execution-substrate.reliable-submit-request/v1"), []byte("execution-substrate.reliable-submit/v1"), []byte{1}, nil,
 		[]byte("artifact"), []byte("derivation"), []byte("output"), nil, nil, nil, nil, nil, nil, nil, nil)
-	authorityValues := make([][]byte, 9)
-	for i := range authorityValues {
-		authorityValues[i] = []byte("x")
-	}
-	for _, i := range []int{7, 8} {
-		authorityValues[i] = []byte{0}
-	}
 	plan := fixtureReplayObject(t,
 		fixtureReplayObject(t, []byte("v1"), []byte("v1")),
 		fixtureReplayObject(t, []byte("async"), replayU32(1)),
@@ -337,14 +330,14 @@ func fixtureReplayPayload(t *testing.T, record durableClaimRecord, keys PrivateR
 		fixtureReplayObject(t, []byte("artifact"), []byte("payload")),
 		fixtureReplayObject(t, []byte("derivation"), []byte("output")),
 		fixtureReplayObject(t, []byte("/bin/true"), emptySequence),
-		emptySequence, emptySequence, []byte{0}, fixtureReplayObject(t, authorityValues...),
-		[]byte("support"), make([]byte, 8),
+		emptySequence, emptySequence, []byte{0}, fixtureReplayObject(t, []byte("profile")),
+		[]byte("support"),
 		fixtureReplayObject(t, []byte("service"), []byte("group"), replayU32(1), []byte("task"), []byte("driver"), []byte("user"), []byte{0}, emptySequence, replayU32(0), []byte("restart"), make([]byte, 8), make([]byte, 8), replayU32(0), []byte{0}, make([]byte, 8), []byte("constant"), make([]byte, 8)),
 	)
-	material := fixtureReplayObjectAbsent(t, map[int]bool{4: true, 5: true}, []byte{1}, []byte{2}, emptySequence, nil, nil)
+	material := fixtureReplayObject(t, []byte{1}, []byte{2}, emptySequence)
 	image := fixtureReplayObject(t, []byte("image"), bytes.Repeat([]byte{3}, 32), []byte("synthetic issuer"), []byte{1}, []byte("dc"))
-	placement := fixtureReplayObject(t, []byte("/staging"), []byte("/results"), []byte("/spire"), []byte("dc"), replayU32(1), replayU32(1))
-	provenance := fixtureReplayObject(t, []byte("synthetic_signed_dependencies_v1"), []byte("artifact"), []byte("payload"), []byte("support"), emptySequence, fixtureReplayObject(t, []byte{0}, []byte{0}))
+	placement := fixtureReplayObject(t, []byte("/staging"), []byte("/results"), []byte("dc"), replayU32(1), replayU32(1))
+	provenance := fixtureReplayObject(t, []byte("synthetic_signed_dependencies_v1"), []byte("artifact"), []byte("payload"), []byte("support"), emptySequence)
 	values := [][]byte{
 		identity, original, plan, material, assessment, image,
 		placement, provenance, keyGroup, {1},
