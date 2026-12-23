@@ -57,8 +57,8 @@ compatibility. It does not redesign runtime behavior.
 C3 is the focused tests/docs guardrail slice for retained-result and
 `authority_handoff` boundaries. C3 is guardrail work, not runtime redesign.
 C3 pins that retained result bundles remain ES-owned opaque output artifacts
-and that CP may materialize, review, checkpoint, and finalize retained result
-contents semantically, but CP does not own the retained bundle as run-control
+and that a client may materialize, review, checkpoint, and finalize retained
+result contents semantically, but does not own the retained bundle as run-control
 state. Retained result references, paths, manifests, archives, `.out` copies,
 and materialized workspaces are evidence/projection or implementation detail,
 not orchestration authority. `GET /v1/executions/{run_id}/result`
@@ -92,7 +92,7 @@ and SVID material. ES must not expose raw SPIRE socket access to workloads as
 public ES grammar. `EXEC_WORKLOAD_IDENTITY_ENDPOINT` remains the
 workload-facing identity endpoint contract rather than raw SPIRE socket
 access. Runtime identity and Vault handoff evidence remains non-authoritative
-and redacted. CP may consume runtime identity/Vault handoff evidence, but CP
+and redacted. A client may consume runtime identity/Vault handoff evidence, but
 does not own credential acquisition, Vault tokens, SPIRE identity issuance, or
 ES runtime handoff boundaries. IM and Maintenance Agent may report
 diagnostics/readiness/status, but do not own runtime identity or Vault
@@ -117,8 +117,8 @@ payload/output surfaces governed by the existing compatibility contract and
 must not be newly sanitized, interpreted, or promoted into authority.
 
 C6 is ES Admission Policy Layer v0. It is a Workstream C admission extension
-and keeps ES as the final admission-policy gate for ES-bound executions. CP
-may later preflight or render ES policy decisions, but CP is not the final ES
+and keeps ES as the final admission-policy gate for ES-bound executions. A client
+may preflight or render ES policy decisions, but no client is the final ES
 gate. IM remains readiness, provenance, and diagnostics only. C6 adds a small
 ES-local replaceable policy seam to the shared `:prepare`/`:submit` admission
 path and one built-in selected-pattern static-script content policy. That
@@ -1884,9 +1884,9 @@ Successful response is:
 - The current `static-script` slice reserves `/execution/run/result` as the workload-authored terminal output directory.
 - The workload may create arbitrary regular result files and directories there.
 - ES packages retained result content opaquely and does not parse Control Plane semantics, checkpoint decisions, review outcomes, or finalization metadata from those files.
-- ES-retained result bundles remain opaque output artifacts owned by ES; CP
-  may materialize, review, and finalize their contents semantically, but CP
-  does not own the retained bundle as run-control state.
+- ES-retained result bundles remain opaque output artifacts owned by ES; a client
+  may materialize, review, and finalize their contents semantically, but does not
+  own the retained bundle as run-control state.
 - Host staging paths, Nomad allocation IDs, and Docker bind-mount sources are not part of the client-facing result contract.
 
 **Reopened lifecycle seam**
@@ -2106,9 +2106,9 @@ Successful response is:
   Workload-authored files under `/execution/run/result` remain opaque bundle
   content; this is not a sanitization guarantee over those workload-authored
   bytes.
-- The result route is not a CP artifact-serving authority. CP may consume and
-  interpret retrieved bytes semantically, but ES storage layout, retention
-  mechanics, and result availability do not become CP materialization,
+- The result route is not a CP artifact-serving authority. A client may consume
+  and interpret retrieved bytes semantically, but ES storage layout, retention
+  mechanics, and result availability do not become a client's materialization,
   checkpoint, review, finalization, or run-control state.
 - Logs are not the result contract; stdout remains a separate narrow logs surface.
 
