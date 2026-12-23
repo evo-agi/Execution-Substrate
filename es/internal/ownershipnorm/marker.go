@@ -14,10 +14,10 @@ const (
 	SchemaVersion  = "v2"
 	MarkerStatus   = "normalized"
 
-	// schemaV1 is the schema_version of version 1 of the marker,
-	// which does not say how the workload ended. A supervisor that an older
-	// ES staged still writes it.
-	schemaV1 = SchemaName + ".v1"
+	// oldSchema is the schema_version of version 1 of the marker, which does
+	// not say how the workload ended. A supervisor that an older ES staged
+	// still writes it.
+	oldSchema = SchemaName + ".v1"
 )
 
 // WorkloadEnd is how a run's workload ended (contracts.md section 9).
@@ -35,9 +35,9 @@ const (
 	WorkloadEndNotRecorded WorkloadEnd = "not_recorded"
 )
 
-// CutOff says that the run's result may be incomplete: only a workload that
-// ended by itself is known to have finished it.
-func (end WorkloadEnd) CutOff() bool {
+// ResultMayBeIncomplete says that the workload may have been stopped while it
+// was writing its result: only one that ended by itself was not.
+func (end WorkloadEnd) ResultMayBeIncomplete() bool {
 	return end != WorkloadExited
 }
 
@@ -71,10 +71,10 @@ type Schema struct {
 }
 
 // Marker is the marker in the version this package writes, and in version 1,
-// which has SchemaV1 in place of Schema and WorkloadEnd.
+// which has OldSchema in place of Schema and WorkloadEnd.
 type Marker struct {
 	Schema          *Schema     `json:"schema,omitempty"`
-	SchemaV1        string      `json:"schema_version,omitempty"`
+	OldSchema       string      `json:"schema_version,omitempty"`
 	Status          string      `json:"status"`
 	RunID           string      `json:"run_id"`
 	TargetUID       *int        `json:"target_uid"`
@@ -230,7 +230,7 @@ func validateMarkerStructure(marker Marker, options ValidationOptions) error {
 // with its own fields.
 func validateMarkerSchema(marker Marker) error {
 	if marker.Schema == nil {
-		if marker.SchemaV1 != schemaV1 {
+		if marker.OldSchema != oldSchema {
 			return fmt.Errorf("ownership-normalization marker names no known schema")
 		}
 		if marker.WorkloadEnd != "" {
@@ -238,7 +238,7 @@ func validateMarkerSchema(marker Marker) error {
 		}
 		return nil
 	}
-	if *marker.Schema != (Schema{Name: SchemaName, Version: SchemaVersion}) || marker.SchemaV1 != "" {
+	if *marker.Schema != (Schema{Name: SchemaName, Version: SchemaVersion}) || marker.OldSchema != "" {
 		return fmt.Errorf("ownership-normalization marker names no known schema")
 	}
 	if !marker.WorkloadEnd.Recorded() {

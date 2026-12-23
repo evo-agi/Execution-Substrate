@@ -303,7 +303,7 @@ func TestResultOfAFinishedRunWithoutAMarkerIsLost(t *testing.T) {
 				t.Fatalf("expected terminal status, got %+v", status)
 			}
 			requirePathExists(t, fixture.layout.stageRootDir)
-			for _, read := range []func(context.Context, string) (ExecutionResultBundle, *Error){fixture.service.Result, fixture.service.ResultAllowingCutOff} {
+			for _, read := range []func(context.Context, string) (ExecutionResultBundle, *Error){fixture.service.Result, fixture.service.ResultAllowingIncomplete} {
 				bundle, resultErr := read(testCallerContext(), fixture.locator.RunID)
 				if resultErr == nil || resultErr.Status != http.StatusConflict || resultErr.Code != codeResultLost || bundle.Payload != nil {
 					t.Fatalf("a result nobody handed back: bundle of %d bytes, %+v", len(bundle.Payload), resultErr)

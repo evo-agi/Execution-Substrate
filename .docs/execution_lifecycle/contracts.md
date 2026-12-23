@@ -355,9 +355,9 @@ These labels are intentionally different. A contract may be live today, relied o
   upgraded again: the older ES answers every run to every allowed caller,
   and it reads only `result.commit.v1` records, so a result retained under
   `result.commit.v2` or `result.commit.v3` answers `result_unavailable` on it.
-  The older ES neither changes nor replaces such a record, so after the upgrade those
-  results answer their submitters again. What the older ES did stays after
-  the upgrade: the runs it submitted have no run submitter, and the results
+  The older ES neither changes nor replaces such a record, so after the
+  upgrade those results answer their submitters again. What the older ES did
+  stays after the upgrade: the runs it submitted have no run submitter, and the results
   it retained have only a `result.commit.v1` record, so they answer as the
   bullet on a job without that meta says, to their submitter too.
 - Limits: the answers are the same, their timing is not claimed to be. A
@@ -2190,6 +2190,13 @@ The marker says how the workload ended:
   time limit stays `timed_out`, and gets at most the time a cancel leaves it.
 - The exit code alone does not tell the end: a workload can itself exit with
   `124` or `143`.
+- `exited` does not say that the work succeeded. A shell script ends by itself
+  also when a program it started failed or was killed. For that, read the exit
+  code in status and what the workload wrote.
+- The supervisor and Docker's init process count toward a run's process limit,
+  with at most 20 processes and threads. The supervisor starts all it needs
+  before the workload, so a workload that has used up the limit cannot keep it
+  from stopping the run and handing the files back.
 - On a cancel Nomad waits for the supervisor before it kills the container:
   30 seconds on `agent/v1`, and Nomad's default of 5 seconds on the other two
   profiles, whose Nomad job stays as it was. The time to finish is shorter than
@@ -2200,9 +2207,10 @@ The marker says how the workload ended:
   stop the hand-back. In `/execution/run/result` they do: a result holds only
   files and folders.
 
-A run is **cut off** when its workload ended in any way but `exited`. Its result
-is what the workload had written when it was stopped, and the last file can be
-half written. ES never hands out such a result unless the caller asks for it.
+ES calls the result of a run **incomplete** when its workload ended in any way
+but `exited`, or when the end was not recorded. Such a result is what the
+workload had written when it was stopped: a file can be missing, and the last
+one can be half written. ES never hands it out unless the caller asks for it.
 
 The marker is one JSON object: `schema`
 (`{"name": "execution-substrate.es.runtime-ownership-normalization", "version": "v2"}`),
@@ -2210,7 +2218,7 @@ The marker is one JSON object: `schema`
 `paths_normalized`, `workload_end` and `completed_at`. ES still reads version
 1, which a supervisor from an older ES writes: it names its format in
 `schema_version` and does not say how the workload ended, so ES keeps such a
-result with the end `not_recorded` and treats it like that of a cut-off run.
+result with the end `not_recorded`.
 
 ### Lookup and retention contract
 
@@ -2225,9 +2233,9 @@ result with the end `not_recorded` and treats it like that of a cut-off run.
   gets `execution_not_found`, or `execution_runtime_unavailable` while Nomad
   cannot answer, exactly as for a `run_id` that names no run. Only a caller
   that the record or the live job shows to be the submitter ever gets
-  `result_unavailable`, `result_cut_off`, `result_lost` or `result_not_found`.
-  A record that is invalid, or a
-  final with only a `result.commit.v1` record, therefore answers
+  `result_unavailable`, `result_incomplete`, `result_lost` or `result_not_found`.
+  A record that is invalid, or a final with only a `result.commit.v1` record,
+  therefore answers
   `result_unavailable` only while Nomad still holds the job and the job names
   the caller, and `execution_not_found` once Nomad has removed it. For such
   a pair ES asks Nomad only for the job: it reads no allocation and neither
@@ -2251,15 +2259,15 @@ result with the end `not_recorded` and treats it like that of a cut-off run.
   stay in the run's staging tree. An allocation that Nomad calls `lost` is not
   over: its host can come back with the run still on it.
 - A plain `GET /v1/executions/{run_id}/result` returns only the result of a
-  workload that ended by itself. For a cut-off run, and for a result whose end
-  is `not_recorded`, it answers `409 result_cut_off`, with a message that says
-  how the workload ended. A client that knows nothing of cut-off results can
-  therefore never take one for a complete result.
-- `GET /v1/executions/{run_id}/result?allow_cut_off=true` returns the result
-  however the workload ended. An `allow_cut_off` with any other value, or given
-  more than once, is `400 invalid_request`.
+  workload that ended by itself. For an incomplete result it answers
+  `409 result_incomplete`, with a message that says how the workload ended. A
+  client that knows nothing of incomplete results can therefore never take one
+  for a complete result.
+- `GET /v1/executions/{run_id}/result?allow_incomplete=true` returns the result
+  however the workload ended. An `allow_incomplete` with any other value, or
+  given more than once, is `400 invalid_request`.
 - A run that left no file in `/execution/run/result` answers
-  `404 result_not_found`, also when it was cut off. A `404` never says that the
+  `404 result_not_found`, however it ended. A `404` never says that the
   workload finished; its exit code in status does not either.
 - The current route shape, public `run_id` lookup, `application/gzip` encoding, and successful outcome-evidence headers are the active bounded compatibility retrieval path for those ES-owned bundles.
 - Result retention is idempotent:
@@ -2386,7 +2394,7 @@ mac=<64 lowercase hex digits>
 caller was checked against it; retention happens only after that check.
 `workload_end` is the end from the hand-back marker, or `not_recorded` for a
 marker of version 1. Because the HMAC covers it, nobody without the key can
-make a cut-off result look complete.
+make an incomplete result look complete.
 Version 2, `result.commit.v2` with first line `es-retained-result-commit-v2`,
 is version 3 without the `workload_end` line. ES still reads it, with the end
 `not_recorded`, and no longer writes it. An ES from before version 3 reads only
@@ -2455,7 +2463,7 @@ Successful response is:
 
 **Current contract invariants**
 
-- Without `allow_cut_off=true`, `Execution-Substrate-Workload-End` is always
+- Without `allow_incomplete=true`, `Execution-Substrate-Workload-End` is always
   `exited`.
 - The result endpoint is a retained output retrieval surface, not a lifecycle-state registry.
 - ES does not synthesize Control Plane checkpoints, review decisions, or task-finalization outcomes from retained result files.
@@ -2490,9 +2498,9 @@ Successful response is:
 | Disallowed or bootstrap caller | `403` | plain text |
 | Invalid `run_id` | `400` | `invalid_run_id` |
 | Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |
-| `allow_cut_off` has a value other than `true`, or is given more than once | `400` | `invalid_request` |
+| `allow_incomplete` has a value other than `true`, or is given more than once | `400` | `invalid_request` |
 | Execution is not terminal or retained bundle is not ready | `409` | `result_unavailable` |
-| The run was cut off, or how it ended was not recorded, and the request does not say `allow_cut_off=true` | `409` | `result_cut_off` |
+| The result is incomplete, and the request does not say `allow_incomplete=true` | `409` | `result_incomplete` |
 | The run is over and its files were never handed back | `409` | `result_lost` |
 | The run's result is over a result limit | `409` | `result_too_large` |
 | Execution is terminal but no retained result bundle exists | `404` | `result_not_found` |
@@ -2564,7 +2572,7 @@ Successful response is `200` JSON with these fields:
 - Cancel does not purge the Nomad job.
 - Cancel does not create a durable ES cancellation record.
 - Cancel does not return proof that the workload has stopped. Callers must use status reads for later terminal observation.
-- Cancel does not discard what the workload had written: the result of a cancelled run is handed back as that of a cut-off run (section 9).
+- Cancel does not discard what the workload had written: the result of a cancelled run is handed back as an incomplete one (section 9).
 
 ### Reopened seams
 
@@ -2643,9 +2651,9 @@ Successful response is `200` JSON with these fields:
 | Execution not found, or the caller is not the run's submitter | `status`, `logs`, `result`, `cancel` | `404` | JSON | `execution_not_found` |
 | Logs not ready | `logs` | `409` | JSON | `logs_unavailable` |
 | Logs longer than 64 MiB | `logs` | `409` | JSON | `logs_too_large` |
-| Invalid `allow_cut_off` query parameter | `result` | `400` | JSON | `invalid_request` |
+| Invalid `allow_incomplete` query parameter | `result` | `400` | JSON | `invalid_request` |
 | Result not ready | `result` | `409` | JSON | `result_unavailable` |
-| Result of a cut-off run, asked for without `allow_cut_off=true` | `result` | `409` | JSON | `result_cut_off` |
+| Incomplete result, asked for without `allow_incomplete=true` | `result` | `409` | JSON | `result_incomplete` |
 | Run over without handing its files back | `result` | `409` | JSON | `result_lost` |
 | Result over a result limit | `result` | `409` | JSON | `result_too_large` |
 | Terminal execution has no retained result bundle | `result` | `404` | JSON | `result_not_found` |

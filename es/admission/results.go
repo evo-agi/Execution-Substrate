@@ -41,20 +41,20 @@ var (
 	errResultNotHandedBack = errors.New("the run's files are not handed back")
 )
 
-// Result returns the result of a run whose workload ended by itself. That of a
-// run that was cut off is refused, so a caller that knows nothing of such
+// Result returns the result of a run whose workload ended by itself. Any other
+// may be incomplete and is refused, so a caller that knows nothing of such
 // results never takes one for a complete result.
 func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBundle, *Error) {
 	return s.result(ctx, runID, false)
 }
 
-// ResultAllowingCutOff returns a run's result however its workload ended. The
-// bundle's WorkloadEnd says how.
-func (s *Service) ResultAllowingCutOff(ctx context.Context, runID string) (ExecutionResultBundle, *Error) {
+// ResultAllowingIncomplete returns a run's result however its workload ended.
+// The bundle's WorkloadEnd says how.
+func (s *Service) ResultAllowingIncomplete(ctx context.Context, runID string) (ExecutionResultBundle, *Error) {
 	return s.result(ctx, runID, true)
 }
 
-func (s *Service) result(ctx context.Context, runID string, allowCutOff bool) (ExecutionResultBundle, *Error) {
+func (s *Service) result(ctx context.Context, runID string, allowIncomplete bool) (ExecutionResultBundle, *Error) {
 	locator, err := resolveExecutionLocator(runID)
 	if err != nil {
 		return ExecutionResultBundle{}, err
@@ -63,7 +63,7 @@ func (s *Service) result(ctx context.Context, runID string, allowCutOff bool) (E
 	submitter := runSubmitterFrom(ctx)
 	bundle, retained, runPair, retainedErr := s.readRetainedResultPair(locator, submitter)
 	if retained {
-		return releaseResult(bundle, allowCutOff)
+		return releaseResult(bundle, allowIncomplete)
 	}
 	if retainedErr != nil && !runPair {
 		// The results root failed before ES opened this run's folder: every
@@ -132,13 +132,13 @@ func (s *Service) result(ctx context.Context, runID string, allowCutOff bool) (E
 	if !ok {
 		return ExecutionResultBundle{}, resultUnavailableError("execution result bundle is not available")
 	}
-	return releaseResult(bundle, allowCutOff)
+	return releaseResult(bundle, allowIncomplete)
 }
 
 // releaseResult is the one way a result leaves the service.
-func releaseResult(bundle ExecutionResultBundle, allowCutOff bool) (ExecutionResultBundle, *Error) {
-	if bundle.WorkloadEnd.CutOff() && !allowCutOff {
-		return ExecutionResultBundle{}, resultCutOffError(bundle.WorkloadEnd)
+func releaseResult(bundle ExecutionResultBundle, allowIncomplete bool) (ExecutionResultBundle, *Error) {
+	if bundle.WorkloadEnd.ResultMayBeIncomplete() && !allowIncomplete {
+		return ExecutionResultBundle{}, resultIncompleteError(bundle.WorkloadEnd)
 	}
 	return bundle, nil
 }
@@ -1349,22 +1349,22 @@ func allocationTerminal(allocation *nomadAllocationDetail) bool {
 	return ok && strings.TrimSpace(taskState.State) == "dead"
 }
 
-func resultCutOffError(end ownershipnorm.WorkloadEnd) *Error {
+func resultIncompleteError(end ownershipnorm.WorkloadEnd) *Error {
 	how := "how this run ended was not recorded, so its result may be incomplete"
 	switch end {
 	case ownershipnorm.WorkloadTimedOut:
-		how = "the run was cut off at its time limit, so its result may be incomplete"
+		how = "the run was stopped at its time limit, so its result may be incomplete"
 	case ownershipnorm.WorkloadStopped:
-		how = "the run was cut off because it was told to stop, so its result may be incomplete"
+		how = "the run was told to stop, so its result may be incomplete"
 	case ownershipnorm.WorkloadKilled:
-		how = "the run was cut off by a signal, for example because memory ran out, so its result may be incomplete"
+		how = "the run was ended by a signal, for example because memory ran out, so its result may be incomplete"
 	case ownershipnorm.WorkloadIdentityLost:
-		how = "the run was cut off because its identity helper stopped, so its result may be incomplete"
+		how = "the run was stopped because its identity helper ended, so its result may be incomplete"
 	}
 	return &Error{
 		Status:  http.StatusConflict,
-		Code:    codeResultCutOff,
-		Message: how + ": ask again with ?allow_cut_off=true to get what is there",
+		Code:    codeResultIncomplete,
+		Message: how + ": ask again with ?allow_incomplete=true to get what is there",
 	}
 }
 

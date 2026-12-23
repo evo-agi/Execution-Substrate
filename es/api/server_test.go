@@ -66,10 +66,10 @@ func TestLifecycleHeadersExposeOutcomeEvidenceForLogsAndResult(t *testing.T) {
 	}
 }
 
-// Only allow_cut_off=true asks for the result of a run that was cut off. A
+// Only allow_incomplete=true asks for an incomplete result. A
 // request that says it in any other way is refused, so nobody believes to have
 // asked for the one kind of result and gets the other.
-func TestResultReadsAllowCutOffFromTheQuery(t *testing.T) {
+func TestResultReadsAllowIncompleteFromTheQuery(t *testing.T) {
 	for _, test := range []struct {
 		query   string
 		allowed bool
@@ -78,36 +78,36 @@ func TestResultReadsAllowCutOffFromTheQuery(t *testing.T) {
 		{query: ""},
 		{query: "?"},
 		{query: "?other=1"},
-		{query: "?allow_cut_off=true", allowed: true},
-		{query: "?other=1&allow_cut_off=true", allowed: true},
-		{query: "?allow_cut_off=%74rue", allowed: true},
-		{query: "?allow_cut_off", refused: true},
-		{query: "?allow_cut_off=", refused: true},
-		{query: "?allow_cut_off=false", refused: true},
-		{query: "?allow_cut_off=1", refused: true},
-		{query: "?allow_cut_off=TRUE", refused: true},
-		{query: "?allow_cut_off=true&allow_cut_off=true", refused: true},
-		{query: "?allow_cut_off=true&allow_cut_off=false", refused: true},
+		{query: "?allow_incomplete=true", allowed: true},
+		{query: "?other=1&allow_incomplete=true", allowed: true},
+		{query: "?allow_incomplete=%74rue", allowed: true},
+		{query: "?allow_incomplete", refused: true},
+		{query: "?allow_incomplete=", refused: true},
+		{query: "?allow_incomplete=false", refused: true},
+		{query: "?allow_incomplete=1", refused: true},
+		{query: "?allow_incomplete=TRUE", refused: true},
+		{query: "?allow_incomplete=true&allow_incomplete=true", refused: true},
+		{query: "?allow_incomplete=true&allow_incomplete=false", refused: true},
 	} {
 		t.Run(test.query, func(t *testing.T) {
-			calls, cutOffAllowedCalls := 0, 0
+			calls, incompleteAllowedCalls := 0, 0
 			server := NewServer(fakeLifecycleService{
-				resultBundle:       admission.ExecutionResultBundle{MediaType: "application/gzip", WorkloadEnd: "timed_out", Payload: []byte("bundle")},
-				resultCalls:        &calls,
-				cutOffAllowedCalls: &cutOffAllowedCalls,
+				resultBundle:           admission.ExecutionResultBundle{MediaType: "application/gzip", WorkloadEnd: "timed_out", Payload: []byte("bundle")},
+				resultCalls:            &calls,
+				incompleteAllowedCalls: &incompleteAllowedCalls,
 			}, "bootstrap", []string{"operator/local"}, func() bool { return true })
 			recorder := httptest.NewRecorder()
 			server.Handler().ServeHTTP(recorder, authorizedLifecycleRequest(http.MethodGet, "/v1/executions/run-0123456789abcdef/result"+test.query))
 			if test.refused {
 				if recorder.Code != http.StatusBadRequest || calls != 0 ||
 					!strings.Contains(recorder.Body.String(), `"code":"invalid_request"`) ||
-					!strings.Contains(recorder.Body.String(), "allow_cut_off must be given once, as allow_cut_off=true, or left out") {
+					!strings.Contains(recorder.Body.String(), "allow_incomplete must be given once, as allow_incomplete=true, or left out") {
 					t.Fatalf("HTTP %d after %d calls: %s", recorder.Code, calls, recorder.Body.String())
 				}
 				return
 			}
-			if recorder.Code != http.StatusOK || calls != 1 || (cutOffAllowedCalls == 1) != test.allowed {
-				t.Fatalf("HTTP %d, %d calls, %d of them allow a cut-off result", recorder.Code, calls, cutOffAllowedCalls)
+			if recorder.Code != http.StatusOK || calls != 1 || (incompleteAllowedCalls == 1) != test.allowed {
+				t.Fatalf("HTTP %d, %d calls, %d of them allow an incomplete result", recorder.Code, calls, incompleteAllowedCalls)
 			}
 			assertHeader(t, recorder.Result(), "Execution-Substrate-Workload-End", "timed_out")
 		})
@@ -1441,30 +1441,30 @@ func TestLifecycleRoutesHandAdmissionTheCallerOfTheConnection(t *testing.T) {
 }
 
 type fakeLifecycleService struct {
-	logsResult            admission.ExecutionLogsResult
-	resultBundle          admission.ExecutionResultBundle
-	resultErr             *admission.Error
-	statusResult          admission.ExecutionStatusResult
-	cancelResult          admission.ExecutionCancelResult
-	producerContract      admission.ProducerContractDeclaration
-	prepareResult         admission.PrepareResult
-	submitResult          admission.SubmitResult
-	prepareErr            *admission.Error
-	submitErr             *admission.Error
-	prepareRequestSink    *admission.PrepareRequest
-	submitRequestSink     *admission.PrepareRequest
-	prepareContextSink    *context.Context
-	submitContextSink     *context.Context
-	lifecycleContextSink  *context.Context
-	healthCalls           *int
-	producerContractCalls *int
-	prepareCalls          *int
-	submitCalls           *int
-	statusCalls           *int
-	logsCalls             *int
-	resultCalls           *int
-	cutOffAllowedCalls    *int
-	cancelCalls           *int
+	logsResult             admission.ExecutionLogsResult
+	resultBundle           admission.ExecutionResultBundle
+	resultErr              *admission.Error
+	statusResult           admission.ExecutionStatusResult
+	cancelResult           admission.ExecutionCancelResult
+	producerContract       admission.ProducerContractDeclaration
+	prepareResult          admission.PrepareResult
+	submitResult           admission.SubmitResult
+	prepareErr             *admission.Error
+	submitErr              *admission.Error
+	prepareRequestSink     *admission.PrepareRequest
+	submitRequestSink      *admission.PrepareRequest
+	prepareContextSink     *context.Context
+	submitContextSink      *context.Context
+	lifecycleContextSink   *context.Context
+	healthCalls            *int
+	producerContractCalls  *int
+	prepareCalls           *int
+	submitCalls            *int
+	statusCalls            *int
+	logsCalls              *int
+	resultCalls            *int
+	incompleteAllowedCalls *int
+	cancelCalls            *int
 }
 
 func (f fakeLifecycleService) Health(context.Context) admission.HealthSnapshot {
@@ -1543,9 +1543,9 @@ func (f fakeLifecycleService) Result(ctx context.Context, _ string) (admission.E
 	return f.resultBundle, f.resultErr
 }
 
-func (f fakeLifecycleService) ResultAllowingCutOff(ctx context.Context, runID string) (admission.ExecutionResultBundle, *admission.Error) {
-	if f.cutOffAllowedCalls != nil {
-		*f.cutOffAllowedCalls = *f.cutOffAllowedCalls + 1
+func (f fakeLifecycleService) ResultAllowingIncomplete(ctx context.Context, runID string) (admission.ExecutionResultBundle, *admission.Error) {
+	if f.incompleteAllowedCalls != nil {
+		*f.incompleteAllowedCalls = *f.incompleteAllowedCalls + 1
 	}
 	return f.Result(ctx, runID)
 }

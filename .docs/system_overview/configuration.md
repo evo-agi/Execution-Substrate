@@ -720,7 +720,7 @@ they were not passed or waived.
   - `execution.runtime_profiles.agent.max_timeout_seconds`: the longest time a run may ask for and the time a run gets that asks for none, 1 to 86,400 seconds
   - `execution.runtime_profiles.agent.max_cpu`: the most CPU a run may ask for, in Nomad's MHz, and what a run gets that asks for none; 100 to 2,147,483,647
   - `execution.runtime_profiles.agent.max_memory_mb`: the same for memory, in MiB; 64 to 2,147,483,647
-  - `execution.runtime_profiles.agent.max_processes`: the most processes and threads one run may have at a time, 32 to 32,768; every run gets this limit
+  - `execution.runtime_profiles.agent.max_processes`: the most processes and threads one run may have at a time, 32 to 32,768; every run gets this limit, and ES's supervisor and Docker's init process take up to 20 of it
   - the image must be present in the Docker daemon used by Nomad before `scripts/10_health_check.sh` reports `submit-ready`, and Nomad must keep it (`gc { image = false }`), as for the Control Plane profile image
   - Nomad must be 2.1.1 or later: Nomad never starts an agent run on an older client, so the run stays `submitted`
 - for the containerized operator bring-up path:

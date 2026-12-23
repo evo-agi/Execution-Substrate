@@ -30,49 +30,50 @@ func finishedRunWithEnd(t *testing.T, end ownershipnorm.WorkloadEnd) (*Service, 
 	return service, locator
 }
 
-// requireCutOffResult checks both reads of a run that was cut off: the plain
-// one is refused with message, and the other returns the file and the end.
-func requireCutOffResult(t *testing.T, service *Service, runID string, end string, message string) {
+// requireIncompleteResult checks both reads of a run that did not end by
+// itself: the plain one is refused with message, and the other returns the file
+// and the end.
+func requireIncompleteResult(t *testing.T, service *Service, runID string, end string, message string) {
 	t.Helper()
 	bundle, err := service.Result(testCallerContext(), runID)
-	want := Error{Status: http.StatusConflict, Code: "result_cut_off", Message: message + ": ask again with ?allow_cut_off=true to get what is there"}
+	want := Error{Status: http.StatusConflict, Code: "result_incomplete", Message: message + ": ask again with ?allow_incomplete=true to get what is there"}
 	if err == nil || *err != want || bundle.Payload != nil {
-		t.Fatalf("a plain read of a cut-off result = %d bytes, %+v, want %+v", len(bundle.Payload), err, want)
+		t.Fatalf("a plain read of an incomplete result = %d bytes, %+v, want %+v", len(bundle.Payload), err, want)
 	}
-	bundle, err = service.ResultAllowingCutOff(testCallerContext(), runID)
+	bundle, err = service.ResultAllowingIncomplete(testCallerContext(), runID)
 	if err != nil || string(bundle.WorkloadEnd) != end {
-		t.Fatalf("the read that allows a cut-off result: end %q, %+v, want end %q", bundle.WorkloadEnd, err, end)
+		t.Fatalf("the read that allows an incomplete result: end %q, %+v, want end %q", bundle.WorkloadEnd, err, end)
 	}
 	if got := readAdmissionResultBundleEntries(t, bundle.Payload)["summary.txt"]; got != "so far\n" {
-		t.Fatalf("the cut-off result holds %q", got)
+		t.Fatalf("the incomplete result holds %q", got)
 	}
 }
 
 // Only a workload that ended by itself has a result that a plain read
 // returns. Every other end is refused unless the caller asks for it, on the
 // read that keeps the result and on every later one.
-func TestResultOfACutOffRunIsReturnedOnlyWhenAskedFor(t *testing.T) {
+func TestIncompleteResultIsReturnedOnlyWhenAskedFor(t *testing.T) {
 	for end, message := range map[ownershipnorm.WorkloadEnd]string{
-		"killed":        "the run was cut off by a signal, for example because memory ran out, so its result may be incomplete",
-		"timed_out":     "the run was cut off at its time limit, so its result may be incomplete",
-		"stopped":       "the run was cut off because it was told to stop, so its result may be incomplete",
-		"identity_lost": "the run was cut off because its identity helper stopped, so its result may be incomplete",
+		"killed":        "the run was ended by a signal, for example because memory ran out, so its result may be incomplete",
+		"timed_out":     "the run was stopped at its time limit, so its result may be incomplete",
+		"stopped":       "the run was told to stop, so its result may be incomplete",
+		"identity_lost": "the run was stopped because its identity helper ended, so its result may be incomplete",
 	} {
 		t.Run(string(end), func(t *testing.T) {
 			service, locator := finishedRunWithEnd(t, end)
-			requireCutOffResult(t, service, locator.RunID, string(end), message)
+			requireIncompleteResult(t, service, locator.RunID, string(end), message)
 			// The kept result says the same without the run's files and Nomad.
 			if err := os.RemoveAll(filepath.Join(service.cfg.Execution.StagingRootDir, locator.RunID)); err != nil {
 				t.Fatal(err)
 			}
 			service.nomadClient = (&fakeRunNomad{absent: true}).client(t)
-			requireCutOffResult(t, service, locator.RunID, string(end), message)
+			requireIncompleteResult(t, service, locator.RunID, string(end), message)
 		})
 	}
 
 	t.Run("exited", func(t *testing.T) {
 		service, locator := finishedRunWithEnd(t, "exited")
-		for _, read := range []resultRead{service.Result, service.ResultAllowingCutOff, service.Result} {
+		for _, read := range []resultRead{service.Result, service.ResultAllowingIncomplete, service.Result} {
 			bundle, err := read(testCallerContext(), locator.RunID)
 			if err != nil || bundle.WorkloadEnd != "exited" || readAdmissionResultBundleEntries(t, bundle.Payload)["summary.txt"] != "so far\n" {
 				t.Fatalf("end %q, %d bytes, %+v", bundle.WorkloadEnd, len(bundle.Payload), err)
@@ -98,7 +99,7 @@ func TestResultOfACutOffRunIsReturnedOnlyWhenAskedFor(t *testing.T) {
 				t.Fatal(err)
 			}
 			service.nomadClient = (&fakeRunNomad{absent: true}).client(t)
-			requireCutOffResult(t, service, locator.RunID, "timed_out", "the run was cut off at its time limit, so its result may be incomplete")
+			requireIncompleteResult(t, service, locator.RunID, "timed_out", "the run was stopped at its time limit, so its result may be incomplete")
 		})
 	}
 }
@@ -154,7 +155,7 @@ func TestResultWithoutAMarkerIsLostOnlyOnceTheRunIsOver(t *testing.T) {
 			service, locator, layout := newResultTestService(t)
 			writeFileWithMode(t, filepath.Join(layout.resultStageDir, "summary.txt"), []byte("half wri"), 0o600)
 			service.nomadClient = runNomad(t, test.job, test.allocation)
-			for _, read := range []resultRead{service.Result, service.ResultAllowingCutOff} {
+			for _, read := range []resultRead{service.Result, service.ResultAllowingIncomplete} {
 				bundle, err := read(testCallerContext(), locator.RunID)
 				if err == nil || err.Status != http.StatusConflict || err.Code != test.want || bundle.Payload != nil {
 					t.Fatalf("%d bytes, %+v, want 409 %s", len(bundle.Payload), err, test.want)
@@ -198,7 +199,7 @@ func TestResultWithAnUnusableMarkerIsUnavailable(t *testing.T) {
 			change(&marker)
 			writeOwnershipNormalizationMarker(t, layout.platformStageDir, marker, 0o600)
 			service.nomadClient = runNomad(t, "dead", "complete")
-			for _, read := range []resultRead{service.Result, service.ResultAllowingCutOff} {
+			for _, read := range []resultRead{service.Result, service.ResultAllowingIncomplete} {
 				if bundle, err := read(testCallerContext(), locator.RunID); err == nil || err.Code != codeResultUnavailable || bundle.Payload != nil {
 					t.Fatalf("%d bytes, %+v, want result_unavailable", len(bundle.Payload), err)
 				}
@@ -219,13 +220,13 @@ func TestAMarkerThatIsNotInPlaceDoesNotCount(t *testing.T) {
 		t.Fatal(err)
 	}
 	service.nomadClient = runNomad(t, "dead", "complete")
-	if _, err := service.ResultAllowingCutOff(testCallerContext(), locator.RunID); err == nil || err.Code != codeResultLost {
+	if _, err := service.ResultAllowingIncomplete(testCallerContext(), locator.RunID); err == nil || err.Code != codeResultLost {
 		t.Fatalf("got %+v, want result_lost", err)
 	}
 }
 
 // A run that handed back an empty result folder has no result, however it
-// ended: there is nothing to mark as cut off.
+// ended: there is nothing to mark as incomplete.
 func TestResultOfARunThatWroteNothingIsNotFound(t *testing.T) {
 	for _, end := range []ownershipnorm.WorkloadEnd{"exited", "timed_out"} {
 		t.Run(string(end), func(t *testing.T) {
@@ -234,7 +235,7 @@ func TestResultOfARunThatWroteNothingIsNotFound(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := Error{Status: http.StatusNotFound, Code: "result_not_found", Message: "the run is over and left no result: it wrote no file to /execution/run/result"}
-			for _, read := range []resultRead{service.Result, service.ResultAllowingCutOff} {
+			for _, read := range []resultRead{service.Result, service.ResultAllowingIncomplete} {
 				if _, err := read(testCallerContext(), locator.RunID); err == nil || *err != want {
 					t.Fatalf("got %+v, want %+v", err, want)
 				}
@@ -265,7 +266,7 @@ func TestResultHandedBackByAnOlderSupervisorHasNoRecordedEnd(t *testing.T) {
 	}
 	writeFileWithMode(t, filepath.Join(layout.platformStageDir, "ownership-normalization.json"), marker, 0o600)
 	service.nomadClient = runNomad(t, "dead", "complete")
-	requireCutOffResult(t, service, locator.RunID, "not_recorded", endNotRecordedMessage)
+	requireIncompleteResult(t, service, locator.RunID, "not_recorded", endNotRecordedMessage)
 }
 
 // encodeRetainedResultRecordV2 writes a record the way an ES from before the
@@ -281,7 +282,7 @@ func encodeRetainedResultRecordV2(auth *retainedResultAuthenticator, record reta
 }
 
 // A result that an older ES kept has a version 2 record, which does not name
-// the workload's end. It stays readable for a caller that allows a cut-off
+// the workload's end. It stays readable for a caller that allows an incomplete
 // result.
 func TestResultKeptByAnOlderESHasNoRecordedEnd(t *testing.T) {
 	setup := func(t *testing.T) (*Service, executionLocator, retainedResultRecord, string) {
@@ -315,7 +316,7 @@ func TestResultKeptByAnOlderESHasNoRecordedEnd(t *testing.T) {
 	}
 	requireUnavailable := func(t *testing.T, service *Service, runID string) {
 		t.Helper()
-		for _, read := range []resultRead{service.Result, service.ResultAllowingCutOff} {
+		for _, read := range []resultRead{service.Result, service.ResultAllowingIncomplete} {
 			if bundle, err := read(testCallerContext(), runID); err == nil || err.Code != codeResultUnavailable || bundle.Payload != nil {
 				t.Fatalf("%d bytes, %+v, want result_unavailable", len(bundle.Payload), err)
 			}
@@ -328,7 +329,7 @@ func TestResultKeptByAnOlderESHasNoRecordedEnd(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(folder, "result.commit.v2"), encodeRetainedResultRecordV2(service.resultAuth, record), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		requireCutOffResult(t, service, locator.RunID, "not_recorded", endNotRecordedMessage)
+		requireIncompleteResult(t, service, locator.RunID, "not_recorded", endNotRecordedMessage)
 	})
 	// Two records can say two things about one result, so neither counts.
 	t.Run("both records", func(t *testing.T) {

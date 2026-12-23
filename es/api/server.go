@@ -25,7 +25,7 @@ type preparationService interface {
 	Status(ctx context.Context, runID string) (admission.ExecutionStatusResult, *admission.Error)
 	Logs(ctx context.Context, runID string) (admission.ExecutionLogsResult, *admission.Error)
 	Result(ctx context.Context, runID string) (admission.ExecutionResultBundle, *admission.Error)
-	ResultAllowingCutOff(ctx context.Context, runID string) (admission.ExecutionResultBundle, *admission.Error)
+	ResultAllowingIncomplete(ctx context.Context, runID string) (admission.ExecutionResultBundle, *admission.Error)
 	Cancel(ctx context.Context, runID string) (admission.ExecutionCancelResult, *admission.Error)
 }
 
@@ -191,7 +191,7 @@ func (s *Server) handleLifecycleGet(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(result.Payload)
 	case "result":
-		allowCutOff, queryErr := allowCutOffFromQuery(r.URL.Query())
+		allowIncomplete, queryErr := allowIncompleteFromQuery(r.URL.Query())
 		if queryErr != nil {
 			httpx.WriteJSON(w, http.StatusBadRequest, admission.ErrorResponse{
 				Success: false,
@@ -201,8 +201,8 @@ func (s *Server) handleLifecycleGet(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		fetchResult := s.service.Result
-		if allowCutOff {
-			fetchResult = s.service.ResultAllowingCutOff
+		if allowIncomplete {
+			fetchResult = s.service.ResultAllowingIncomplete
 		}
 		bundle, err := fetchResult(ctx, runID)
 		if err != nil {
@@ -221,19 +221,19 @@ func (s *Server) handleLifecycleGet(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// queryAllowCutOff is the query parameter of a result request that also takes
-// the result of a run that was cut off.
-const queryAllowCutOff = "allow_cut_off"
+// queryAllowIncomplete is the query parameter of a result request that also takes
+// an incomplete result (contracts.md section 9).
+const queryAllowIncomplete = "allow_incomplete"
 
-// allowCutOffFromQuery reads queryAllowCutOff. "true" is its only value: a
+// allowIncompleteFromQuery reads queryAllowIncomplete. "true" is its only value: a
 // misspelled one must not look like a request for a complete result.
-func allowCutOffFromQuery(query url.Values) (bool, error) {
-	values, given := query[queryAllowCutOff]
+func allowIncompleteFromQuery(query url.Values) (bool, error) {
+	values, given := query[queryAllowIncomplete]
 	if !given {
 		return false, nil
 	}
 	if len(values) != 1 || values[0] != "true" {
-		return false, fmt.Errorf("%s must be given once, as %s=true, or left out", queryAllowCutOff, queryAllowCutOff)
+		return false, fmt.Errorf("%s must be given once, as %s=true, or left out", queryAllowIncomplete, queryAllowIncomplete)
 	}
 	return true, nil
 }

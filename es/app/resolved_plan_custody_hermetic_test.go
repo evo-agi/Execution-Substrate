@@ -28,6 +28,7 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/es/internal/ownershipnorm"
 	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
@@ -345,6 +346,14 @@ func startHermeticCommittedResult(t *testing.T) (*submitStack, string, []byte, *
 	resultPath := filepath.Join(stack.rootDir, "es-stage", submitted.RunID, "run", "result", "summary.txt")
 	if err := os.WriteFile(resultPath, []byte("synthetic result\n"), 0o640); err != nil {
 		t.Fatalf("write synthetic staged result: %v", err)
+	}
+	// The run's supervisor would write this marker once it handed the files back.
+	marker, err := json.Marshal(ownershipnorm.NewNormalizedMarker(submitted.RunID, os.Geteuid(), os.Getegid(), ownershipnorm.WorkloadExited, time.Now()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ownershipnorm.MarkerPath(filepath.Join(stack.rootDir, "es-stage", submitted.RunID, "run", "platform")), marker, 0o640); err != nil {
+		t.Fatalf("write synthetic marker: %v", err)
 	}
 	first := executionResultRequestWithCaller(t, stack, submitted.RunID, "operator/local")
 	resultBytes := mustReadBody(t, first.Body)

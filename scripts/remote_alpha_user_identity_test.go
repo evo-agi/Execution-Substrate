@@ -824,6 +824,10 @@ func (s userIdentityESStub) Result(context.Context, string) (admission.Execution
 	return admission.ExecutionResultBundle{}, s.unexpected("result")
 }
 
+func (s userIdentityESStub) ResultAllowingIncomplete(context.Context, string) (admission.ExecutionResultBundle, *admission.Error) {
+	return admission.ExecutionResultBundle{}, s.unexpected("result")
+}
+
 func (s userIdentityESStub) Cancel(context.Context, string) (admission.ExecutionCancelResult, *admission.Error) {
 	return admission.ExecutionCancelResult{}, s.unexpected("cancel")
 }

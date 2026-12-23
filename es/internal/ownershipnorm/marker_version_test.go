@@ -46,10 +46,10 @@ func TestBothMarkerVersionsAreReadAndOnlyTheirOwnFields(t *testing.T) {
 		}
 	}
 	for name, change := range map[string]func(*Marker){
-		"version 1 with an end":            func(m *Marker) { m.Schema, m.SchemaV1 = nil, schemaV1 },
-		"version 1 of another format":      func(m *Marker) { m.Schema, m.SchemaV1, m.WorkloadEnd = nil, schemaV1+"x", "" },
+		"version 1 with an end":            func(m *Marker) { m.Schema, m.OldSchema = nil, oldSchema },
+		"version 1 of another format":      func(m *Marker) { m.Schema, m.OldSchema, m.WorkloadEnd = nil, oldSchema+"x", "" },
 		"no version":                       func(m *Marker) { m.Schema, m.WorkloadEnd = nil, "" },
-		"both versions":                    func(m *Marker) { m.SchemaV1 = schemaV1 },
+		"both versions":                    func(m *Marker) { m.OldSchema = oldSchema },
 		"version 2 of another format":      func(m *Marker) { m.Schema = &Schema{Name: "other", Version: "v2"} },
 		"an unknown version":               func(m *Marker) { m.Schema = &Schema{Name: SchemaName, Version: "v3"} },
 		"version 1 in the new field":       func(m *Marker) { m.Schema = &Schema{Name: SchemaName, Version: "v1"} },
@@ -67,8 +67,8 @@ func TestBothMarkerVersionsAreReadAndOnlyTheirOwnFields(t *testing.T) {
 }
 
 // Only a workload that ended by itself is known to have finished its result.
-func TestEveryEndButExitedIsCutOff(t *testing.T) {
-	for end, want := range map[WorkloadEnd]struct{ cutOff, recorded bool }{
+func TestEveryEndButExitedMayLeaveAnIncompleteResult(t *testing.T) {
+	for end, want := range map[WorkloadEnd]struct{ incomplete, recorded bool }{
 		"exited":        {false, true},
 		"killed":        {true, true},
 		"timed_out":     {true, true},
@@ -78,8 +78,8 @@ func TestEveryEndButExitedIsCutOff(t *testing.T) {
 		"":              {true, false},
 		"finished":      {true, false},
 	} {
-		if end.CutOff() != want.cutOff || end.Recorded() != want.recorded {
-			t.Errorf("%q: cut off %t, recorded %t, want %+v", end, end.CutOff(), end.Recorded(), want)
+		if end.ResultMayBeIncomplete() != want.incomplete || end.Recorded() != want.recorded {
+			t.Errorf("%q: may be incomplete %t, recorded %t, want %+v", end, end.ResultMayBeIncomplete(), end.Recorded(), want)
 		}
 	}
 }

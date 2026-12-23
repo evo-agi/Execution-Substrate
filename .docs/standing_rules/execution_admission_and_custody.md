@@ -880,9 +880,9 @@ following bounded slice rules without beginning the later semantic-plan repair:
 - ES retains a result only with the supervisor's hand-back marker, which the
   supervisor writes after the last workload process is gone and the run's
   folders are handed back, however the run ended. The marker and the
-  authenticated record say how the workload ended. A result of a run that was
-  cut off, or whose end was not recorded, is never handed out unless the
-  request asks for it
+  authenticated record say how the workload ended. An incomplete result, one
+  whose workload did not end by itself or whose end was not recorded, is never
+  handed out unless the request asks for it
   (`.docs/execution_lifecycle/contracts.md` section 9).
 - Retained-result publication constructs, validates, normalizes, and syncs a
   complete temporary bundle, then publishes it with the existing platform
