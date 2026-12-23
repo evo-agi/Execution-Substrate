@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -34,6 +35,73 @@ func TestValidateRuntimeMountsRejectsOverlappingTargets(t *testing.T) {
 	}
 	if err.Status != http.StatusConflict || err.Code != codeMountConflict {
 		t.Fatal("expected mount conflict error")
+	}
+}
+
+func TestValidateRuntimeMountsEnforcesCurrentMountContract(t *testing.T) {
+	const digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	mount := func(target string) RuntimeMount {
+		return RuntimeMount{Source: MountSource{ArtifactDigest: digest}, TargetPath: target, ReadOnly: true}
+	}
+	mounts := func(targets ...string) []RuntimeMount {
+		out := make([]RuntimeMount, 0, len(targets))
+		for _, target := range targets {
+			out = append(out, mount(target))
+		}
+		return out
+	}
+	atLimit := mounts("/execution/mounts/0", "/execution/mounts/1", "/execution/mounts/2", "/execution/mounts/3", "/execution/mounts/4", "/execution/mounts/5", "/execution/mounts/6", "/execution/mounts/7")
+	if err := validateRuntimeMounts(atLimit); err != nil {
+		t.Fatalf("%d mounts refused: %+v", len(atLimit), err)
+	}
+	assertAdmissionError(t, validateRuntimeMounts(append(atLimit, mount("/execution/mounts/8"))), http.StatusBadRequest, codeInvalidRequest)
+	badDigest := mount("/execution/mounts/config")
+	badDigest.Source.ArtifactDigest = "sha256:not-a-digest"
+	assertAdmissionError(t, validateRuntimeMounts([]RuntimeMount{badDigest}), http.StatusBadRequest, codeInvalidRequest)
+	writable := mount("/execution/mounts/config")
+	writable.ReadOnly = false
+	assertAdmissionError(t, validateRuntimeMounts([]RuntimeMount{writable}), http.StatusBadRequest, codeInvalidRequest)
+	for _, test := range []struct{ name, target, message string }{
+		{"empty", "", "mount target_path is required"},
+		{"relative", "execution/mounts/config", "mount target_path must be absolute"},
+		{"unclean repeat", "/execution/mounts//config", "mount target_path must already be cleaned"},
+		{"unclean parent", "/execution/mounts/../mounts/config", "mount target_path must already be cleaned"},
+		{"root itself", "/execution/mounts", "mount target_path must remain under /execution/mounts"},
+		{"prefix sibling", "/execution/mounts2/config", "mount target_path must remain under /execution/mounts"},
+		{"rewritten by Nomad", "/execution/mounts/cafe\u0301", "mount target_path " + nomadRewrittenText},
+	} {
+		assertFixedPublicError(t, validateRuntimeMounts([]RuntimeMount{mount(test.target)}), http.StatusBadRequest, codeInvalidRequest, test.message)
+	}
+	for _, targets := range [][]string{{"/execution/mounts/config", "/execution/mounts/config"}, {"/execution/mounts/config/env", "/execution/mounts/config"}, {"/execution/mounts/config", "/execution/mounts/config/env"}} {
+		assertAdmissionError(t, validateRuntimeMounts(mounts(targets...)), http.StatusConflict, codeMountConflict)
+	}
+	if err := validateRuntimeMounts(mounts("/execution/mounts/config", "/execution/mounts/configuration")); err != nil {
+		t.Fatalf("non-overlapping shared-prefix targets were refused: %+v", err)
+	}
+}
+
+func TestNormalizeArchiveEntryNameEnforcesRelativeCleanPaths(t *testing.T) {
+	for _, test := range []struct{ name, input, wantError string }{
+		{"empty", "", "empty path"}, {"whitespace", " \t\n", "empty path"}, {"absolute", "/etc/passwd", "absolute paths"},
+		{"dot", ".", "path traversal"}, {"dot dot", "..", "path traversal"}, {"parent", "../escape", "path traversal"}, {"nested parent", "a/../../b", "path traversal"},
+	} {
+		got, err := normalizeArchiveEntryName(test.input)
+		if err == nil || !strings.Contains(err.Error(), test.wantError) {
+			t.Fatalf("%s: normalize %q = %q, %v; want error containing %q", test.name, test.input, got, err, test.wantError)
+		}
+	}
+}
+
+func TestRemapMountArtifactPreparationErrorPreservesMountClassAndDefault(t *testing.T) {
+	for _, code := range []string{codeArtifactEvidenceNotFound, codeArtifactEvidenceInvalid, codeSignerNotAllowed, codeSignerRevoked, codeArtifactRevoked} {
+		got := remapMountArtifactPreparationError(&Error{Status: http.StatusForbidden, Code: code, Message: "refused: " + code})
+		if got == nil || got.Status != http.StatusConflict || got.Code != codeMountArtifactInvalid || got.Message != "refused: "+code {
+			t.Fatalf("%s remapped to %+v, want conflict %s with same message", code, got, codeMountArtifactInvalid)
+		}
+	}
+	unmapped := &Error{Status: http.StatusServiceUnavailable, Code: codeArtifactEvidenceUnavailable, Message: "unavailable"}
+	if got := remapMountArtifactPreparationError(unmapped); got != unmapped {
+		t.Fatalf("unmapped error changed: %+v", got)
 	}
 }
 
@@ -96,6 +164,7 @@ func TestRuntimeMountMaterializationUsesWorkloadReadableModesOnlyWithinClaimedRo
 		runtimeMountArchiveEntry{name: "config", typeflag: tar.TypeDir, mode: 0o1750},
 		runtimeMountArchiveEntry{name: "config/app.conf", typeflag: tar.TypeReg, mode: 0o2600, body: []byte("MOUNT-CONTENT\n")},
 		runtimeMountArchiveEntry{name: "config/nested/tool", typeflag: tar.TypeReg, mode: 0o6751, body: []byte("#!/bin/sh\nexit 0\n")},
+		runtimeMountArchiveEntry{name: "config/group-only", typeflag: tar.TypeReg, mode: 0o010, body: []byte("GROUP")},
 	)
 	archive, _, err := validateRuntimeMountArchive(archiveBytes, maxRuntimeMountBytes, maxRuntimeMountTotalBytes)
 	if err != nil {
@@ -128,6 +197,7 @@ func TestRuntimeMountMaterializationUsesWorkloadReadableModesOnlyWithinClaimedRo
 		{filepath.Join(staged[0].sourceDir, "config/nested"), governedMountDirMode, true},
 		{filepath.Join(staged[0].sourceDir, "config/app.conf"), governedMountFileMode, false},
 		{filepath.Join(staged[0].sourceDir, "config/nested/tool"), governedMountExecFileMode, false},
+		{filepath.Join(staged[0].sourceDir, "config/group-only"), 0o755, false},
 	}
 	for _, check := range paths {
 		info := assertStagedExactMode(t, check.path, check.mode, check.directory)
@@ -225,6 +295,131 @@ func TestRuntimeMountArchiveRejectsPathTraversalAndSymlinksBeforeMaterialization
 				t.Fatal("archive refusal did not preserve the expected fixed failure class")
 			}
 		})
+	}
+}
+
+func TestRuntimeMountArchiveRejectsUnsupportedEntriesAndMalformedStreams(t *testing.T) {
+	truncated := mustRuntimeMountArchiveBytes(t, runtimeMountArchiveEntry{name: "file", typeflag: tar.TypeReg, mode: 0o644, body: bytes.Repeat([]byte("x"), 100)})
+	truncated = gzipRuntimeMountBytes(t, decompressedRuntimeMountArchiveBytes(t, truncated)[:512+10])
+	raw := func(name string, typeflag byte) []byte {
+		return gzipRuntimeMountBytes(t, runtimeMountRawSpecialHeader(name, typeflag, 0))
+	}
+	for _, test := range []struct {
+		name      string
+		archive   []byte
+		wantError string
+	}{
+		{"absolute path", mustRuntimeMountArchiveBytes(t, runtimeMountArchiveEntry{name: "/etc/passwd", typeflag: tar.TypeReg, mode: 0o644, body: []byte("x")}), "absolute paths"},
+		{"hardlink", mustRuntimeMountArchiveBytes(t, runtimeMountArchiveEntry{name: "link", typeflag: tar.TypeLink, linkname: "config", mode: 0o644}), "symbolic or hard links"},
+		{"character device", raw("char", tar.TypeChar), "special files"},
+		{"block device", raw("block", tar.TypeBlock), "special files"},
+		{"fifo", raw("fifo", tar.TypeFifo), "special files"},
+		{"unknown type", raw("unknown", 'Z'), "unsupported entry type"},
+		{"invalid gzip", []byte("not a gzip stream"), "valid tar.gz archive"},
+		{"truncated file body", truncated, "file extraction failed"},
+	} {
+		if _, _, err := validateRuntimeMountArchive(test.archive, maxRuntimeMountBytes, maxRuntimeMountTotalBytes); err == nil || !strings.Contains(err.Error(), test.wantError) {
+			t.Fatalf("%s: archive err=%v, want containing %q", test.name, err, test.wantError)
+		}
+	}
+}
+
+func TestRuntimeMountArchiveEntrySizeBoundsAndStreamCutInBody(t *testing.T) {
+	if _, err := checkMountEntrySize(-1, 0, 10, 10); err == nil || !strings.Contains(err.Error(), "invalid file size") {
+		t.Fatalf("negative entry size = %v, want invalid file size", err)
+	}
+	if _, err := checkMountEntrySize(10, 0, 10, 100); err != nil {
+		t.Fatalf("per-mount exact size = %v, want accepted", err)
+	}
+	if _, err := checkMountEntrySize(11, 0, 10, 100); err == nil || !strings.Contains(err.Error(), "per-mount size limit") {
+		t.Fatalf("per-mount plus one = %v, want per-mount limit", err)
+	}
+	archive := mustRuntimeMountArchiveBytes(t, runtimeMountArchiveEntry{name: "file", typeflag: tar.TypeReg, mode: 0o644, body: bytes.Repeat([]byte("x"), 100)})
+	for _, totalLimit := range []int64{maxRuntimeMountTotalStreamBytes, 515} {
+		if _, _, _, err := validateRuntimeMountArchiveWithinBudgets(archive, maxRuntimeMountBytes, maxRuntimeMountTotalBytes, 515, totalLimit, nil); err == nil || err.Error() != "mount payload exceeds the per-mount decompressed-stream size limit" {
+			t.Fatalf("stream cut (total %d) result = %v, want per-mount stream limit", totalLimit, err)
+		}
+	}
+	if _, _, _, err := validateRuntimeMountArchiveWithinBudgets(gzipRuntimeMountBytes(t, nil), maxRuntimeMountBytes, maxRuntimeMountTotalBytes, maxRuntimeMountStreamBytes, 0, nil); err == nil || err.Error() != "mount payload streams exceed the total decompressed-stream size limit" {
+		t.Fatalf("zero remaining stream budget result = %v, want total stream limit", err)
+	}
+}
+
+func TestMaterializeValidatedRuntimeMountsPreservesEmptyAndFailureResults(t *testing.T) {
+	custody, layout := claimTestStagingCustody(t, physicalTestTempDir(t), "run-0123456789abcdef")
+	staged, materializeErr := materializeValidatedRuntimeMounts(custody, layout, nil, nil)
+	if materializeErr != nil || staged != nil {
+		t.Fatalf("empty mount material = %+v, %+v; want nil, nil", staged, materializeErr)
+	}
+	if _, err := os.Stat(layout.mountsStageRootDir); !os.IsNotExist(err) {
+		t.Fatalf("empty mount material created staging root: %v", err)
+	}
+	staged, materializeErr = materializeValidatedRuntimeMounts(custody, layout, []resolvedMountPlan{{targetPath: "/execution/mounts/config", readOnly: true}}, nil)
+	assertFixedPublicError(t, materializeErr, http.StatusInternalServerError, codeSubmissionFailed, "runtime mount material did not match the resolved plan")
+	if staged != nil {
+		t.Fatalf("mismatched mount material staged %+v", staged)
+	}
+	if err := custody.ensureDirectory("contents", governedMountDirMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := custody.writeFileWithParentMode("contents/blocked", []byte("x"), governedMountFileMode, governedMountDirMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := materializeValidatedMountEntries(custody, "contents", []validatedMountEntry{{name: "blocked/child", contents: []byte("x"), mode: governedMountFileMode}}); err == nil || err.Error() != "mount payload directory creation failed" {
+		t.Fatalf("blocked mount entry result = %v, want directory creation failure", err)
+	}
+}
+
+func TestResolveRuntimeMountsEnforcesMountBudgetsAndErrorMapping(t *testing.T) {
+	serve := func(t *testing.T, archive []byte) (*Service, preparedArtifactFixture) {
+		fixture := newPreparedArtifactFixture(t).withPayload(t, archive)
+		service := fixture.service()
+		service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, archive, nil))
+		return &service, fixture
+	}
+	mounts := func(count int, digest string) []RuntimeMount {
+		result := make([]RuntimeMount, count)
+		for index := range result {
+			result[index] = RuntimeMount{Source: MountSource{ArtifactDigest: digest}, TargetPath: fmt.Sprintf("/execution/mounts/m%d", index), ReadOnly: true}
+		}
+		return result
+	}
+	resolve := func(t *testing.T, archive []byte, count int) ([]resolvedMountPlan, *Error) {
+		service, fixture := serve(t, archive)
+		plans, _, _, err := service.resolveRuntimeMounts(context.Background(), fixture.trustModel, mounts(count, fixture.discovery.Artifact.ArtifactDigest))
+		return plans, err
+	}
+	_, err := resolve(t, []byte("not a gzip stream"), 1)
+	assertFixedPublicError(t, err, http.StatusConflict, codeMountArtifactInvalid, "mount payload must be a valid tar.gz archive")
+	archive := mustRuntimeMountArchiveBytes(t, runtimeMountArchiveEntry{name: "large", body: bytes.Repeat([]byte{'x'}, 9<<20), typeflag: tar.TypeReg, mode: 0o644})
+	_, err = resolve(t, archive, 1)
+	assertFixedPublicError(t, err, http.StatusConflict, codeMountArtifactInvalid, "mount payload exceeds the per-mount size limit")
+	archive = mustRuntimeMountArchiveBytes(t, runtimeMountArchiveEntry{name: "body", body: bytes.Repeat([]byte{'b'}, 5<<20), typeflag: tar.TypeReg, mode: 0o644})
+	plans, err := resolve(t, archive, 2)
+	if err != nil || len(plans) != 2 {
+		t.Fatalf("two 5 MiB mounts = %d plans, %+v; want accepted", len(plans), err)
+	}
+	_, err = resolve(t, archive, 7)
+	assertFixedPublicError(t, err, http.StatusConflict, codeMountArtifactInvalid, "mount payloads exceed the total size limit")
+	archive = mustRuntimeMountArchiveWithFormatAndTrailingBytes(t, tar.FormatUSTAR, "config", []byte("x"), bytes.Repeat([]byte{0}, 13<<20))
+	plans, err = resolve(t, archive, 4)
+	if err != nil || len(plans) != 4 {
+		t.Fatalf("four 13 MiB stream mounts = %d plans, %+v; want accepted", len(plans), err)
+	}
+	_, err = resolve(t, archive, 5)
+	assertFixedPublicError(t, err, http.StatusConflict, codeMountArtifactInvalid, "mount payload streams exceed the total decompressed-stream size limit")
+	body := make([]byte, 5<<20)
+	state := uint64(0x9e3779b97f4a7c15)
+	for index := range body {
+		state ^= state << 13
+		state ^= state >> 7
+		state ^= state << 17
+		body[index] = byte(state)
+	}
+	archive = mustRuntimeMountArchiveBytes(t, runtimeMountArchiveEntry{name: "entropy", body: body, typeflag: tar.TypeReg, mode: 0o644})
+	plans, err = resolve(t, archive, 2)
+	if err != nil || len(plans) != 2 {
+		t.Fatalf("two 5 MiB compressed mounts = %d plans, %+v; want accepted", len(plans), err)
 	}
 }
 
@@ -471,6 +666,11 @@ func TestRuntimeMountArchiveCompressedRadixPreservesNamespaceSemantics(t *testin
 			},
 			wantError: "mount payload file creation failed",
 		},
+		{name: "split terminal marks regular ancestor", entries: []runtimeMountArchiveEntry{{name: "ab", typeflag: tar.TypeReg, mode: 0o600}, {name: "a", typeflag: tar.TypeReg, mode: 0o600}, {name: "a/b", typeflag: tar.TypeReg, mode: 0o600}}, wantError: "mount payload directory creation failed"},
+		{name: "split branch keeps regular child", entries: []runtimeMountArchiveEntry{{name: "ab", typeflag: tar.TypeReg, mode: 0o600}, {name: "ac", typeflag: tar.TypeReg, mode: 0o600}, {name: "ab/c", typeflag: tar.TypeReg, mode: 0o600}}, wantError: "mount payload directory creation failed"},
+		{name: "split branch duplicate after split", entries: []runtimeMountArchiveEntry{{name: "ab", typeflag: tar.TypeReg, mode: 0o600}, {name: "ac", typeflag: tar.TypeReg, mode: 0o600}, {name: "ac", typeflag: tar.TypeReg, mode: 0o600}}, wantError: "mount payload file creation failed"},
+		{name: "split terminal branch marks regular", entries: []runtimeMountArchiveEntry{{name: "ab", typeflag: tar.TypeReg, mode: 0o600}, {name: "ac", typeflag: tar.TypeReg, mode: 0o600}, {name: "a", typeflag: tar.TypeReg, mode: 0o600}, {name: "a/b", typeflag: tar.TypeReg, mode: 0o600}}, wantError: "mount payload directory creation failed"},
+		{name: "branch node has descendant before file", entries: []runtimeMountArchiveEntry{{name: "ab", typeflag: tar.TypeReg, mode: 0o600}, {name: "ac", typeflag: tar.TypeReg, mode: 0o600}, {name: "a/x", typeflag: tar.TypeReg, mode: 0o600}, {name: "a", typeflag: tar.TypeReg, mode: 0o600}}, wantError: "mount payload file creation failed"},
 	}
 
 	for _, testCase := range testCases {

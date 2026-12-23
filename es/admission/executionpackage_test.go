@@ -274,6 +274,11 @@ func TestWorkloadTrustMaterialCaptureWritesVaultAndCombinedBundles(t *testing.T)
 	if digestBytes(combinedBundle) != expectedCombinedDigest {
 		t.Fatal("staged combined trust bytes changed after trust-source mutation")
 	}
+	if info, err := os.Stat(layout.workloadTLSBundleStagePath()); err != nil {
+		t.Fatal("stat combined CA bundle failed")
+	} else if info.Mode().Perm() != stableStageFileMode {
+		t.Fatalf("expected combined CA bundle mode %o, got %o", stableStageFileMode, info.Mode().Perm())
+	}
 	if info, err := os.Stat(layout.platformStageDir); err != nil {
 		t.Fatal("stat platform stage dir failed")
 	} else if info.Mode().Perm() != stableStageDirMode {
@@ -287,4 +292,88 @@ func TestWorkloadTrustMaterialCaptureWritesVaultAndCombinedBundles(t *testing.T)
 	if layout.workloadVaultCACertRuntimePath() != "/execution/run/platform/workload-vault-ca.pem" {
 		t.Fatalf("unexpected runtime Vault CA path %q", layout.workloadVaultCACertRuntimePath())
 	}
+}
+
+func TestRuntimePEMNormalizationAndBundleAssembly(t *testing.T) {
+	for _, test := range []struct{ name, input, want string }{
+		{"whitespace", " \n\t ", ""}, {"trimmed with newline", "  CERT\n", "CERT\n"},
+	} {
+		gotText, gotBytes := normalizePEMForRuntimeFile(test.input), normalizePEMBytesForRuntimeFile([]byte(test.input))
+		if test.want == "" {
+			if gotText != nil || gotBytes != nil {
+				t.Fatalf("%s: empty PEM normalized to %q / %q, want nil", test.name, gotText, gotBytes)
+			}
+			continue
+		}
+		if string(gotText) != test.want || string(gotBytes) != test.want {
+			t.Fatalf("%s: PEM normalized to %q / %q, want %q", test.name, gotText, gotBytes, test.want)
+		}
+	}
+	for _, test := range []struct{ name, base, extra, want string }{
+		{"both", "A", "B", "A\nB"}, {"base only", "A", "", "A"}, {"extra only", "", "B", "B"}, {"both empty", "", "", ""},
+	} {
+		if got := appendNormalizedPEMBundle([]byte(test.base), []byte(test.extra)); string(got) != test.want {
+			t.Fatalf("bundle %s = %q, want %q", test.name, got, test.want)
+		}
+	}
+}
+
+func TestReadSystemCABundleEnforcesConfiguredAndFallbackRules(t *testing.T) {
+	root := physicalTestTempDir(t)
+	write := func(name string, content []byte) string {
+		path := filepath.Join(root, name)
+		if err := os.WriteFile(path, content, 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return path
+	}
+	mustFail := func(name string) {
+		if _, err := readSystemCABundle(); err == nil {
+			t.Fatalf("%s: system CA bundle accepted", name)
+		}
+	}
+	whitespace := write("whitespace.pem", []byte(" \n\t "))
+	t.Setenv("SSL_CERT_FILE", whitespace)
+	mustFail("whitespace-only configured bundle")
+	t.Setenv("SSL_CERT_FILE", write("at-limit.pem", bytes.Repeat([]byte{'s'}, int(maxSystemCABundleBytes))))
+	mustFail("configured bundle over normalized limit")
+	good, missing := write("good.pem", []byte("  system-ca\n")), filepath.Join(root, "missing.pem")
+	previous := systemCABundleCandidatePaths
+	t.Cleanup(func() { systemCABundleCandidatePaths = previous })
+	systemCABundleCandidatePaths = []string{missing, whitespace, good}
+	t.Setenv("SSL_CERT_FILE", "  \t ")
+	if got, err := readSystemCABundle(); err != nil || string(got) != "system-ca\n" {
+		t.Fatalf("candidate fallback = %q, %v; want normalized good candidate", got, err)
+	}
+	overLimitCandidate := write("over-limit.pem", bytes.Repeat([]byte{'c'}, int(maxSystemCABundleBytes)))
+	systemCABundleCandidatePaths = []string{overLimitCandidate, good}
+	if got, err := readSystemCABundle(); err != nil || string(got) != "system-ca\n" {
+		t.Fatalf("candidate over-limit fallback = %q, %v; want next candidate", got, err)
+	}
+	systemCABundleCandidatePaths = []string{missing, whitespace}
+	t.Setenv("SSL_CERT_FILE", "")
+	mustFail("no usable candidate")
+}
+
+func TestMaterializeExecutionInputsReportsFixedStageFailures(t *testing.T) {
+	newCustody := func(t *testing.T) (*stagingCustody, executionPackageLayout) {
+		return claimTestStagingCustody(t, physicalTestTempDir(t), "run-0123456789abcdef")
+	}
+	material := resolvedExecutionMaterial{payloadBytes: []byte("payload"), runtimeSupportBytes: []byte("support")}
+	custody, layout := newCustody(t)
+	if err := custody.close(); err != nil {
+		t.Fatal(err)
+	}
+	_, publicErr := materializeExecutionInputs(custody, resolvedRunProjection{layout: layout}, material)
+	assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "stage artifact payload failed")
+	custody, layout = newCustody(t)
+	if err := custody.writeFile(executionRunStageDirName+"/platform/"+executionRuntimeSupportName, []byte("existing"), stableStageExecFileMode); err != nil {
+		t.Fatal(err)
+	}
+	_, publicErr = materializeExecutionInputs(custody, resolvedRunProjection{layout: layout}, material)
+	assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "stage artifact payload failed")
+	custody, layout = newCustody(t)
+	run := resolvedRunProjection{layout: layout, mounts: []resolvedMountPlan{{targetPath: "/execution/mounts/config", readOnly: true}}}
+	_, publicErr = materializeExecutionInputs(custody, run, material)
+	assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "runtime mount material did not match the resolved plan")
 }

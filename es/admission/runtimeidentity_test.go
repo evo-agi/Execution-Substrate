@@ -69,6 +69,8 @@ func TestValidateReservedRuntimePathsRejectsRuntimeIdentityWorkspaceOverlap(t *t
 		handoff.internalDir(),
 		handoff.spireSocketPath(),
 		" " + runtimeIdentityWorkspaceRoot + " ",
+		executionRuntimePayloadRoot,
+		executionRuntimeRunRoot,
 	}
 
 	for _, targetPath := range testCases {

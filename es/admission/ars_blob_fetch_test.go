@@ -251,9 +251,37 @@ func TestFetchVerifiedARSBlobClassifiesTransportFailuresWithoutBytes(t *testing.
 	}
 }
 
-// TestARSBlobDigestMismatchPublicMappings drives each covered read with bytes
-// that ARS answers with 200 but that do not hash to the requested digest, and
-// checks the public error each call site returns.
+type closeTrackedBody struct {
+	*bytes.Reader
+	closed bool
+}
+
+func (body *closeTrackedBody) Close() error {
+	body.closed = true
+	return nil
+}
+
+func TestFetchVerifiedARSBlobClosesTheResponseBody(t *testing.T) {
+	payload := []byte("{}")
+	body := &closeTrackedBody{Reader: bytes.NewReader(payload)}
+	client := &dependencyClient{dependencyName: "artifact-registry", baseURL: mustParseURL(t, "http://artifact-registry.test"), client: &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, ContentLength: int64(len(payload)), Header: make(http.Header), Body: body, Request: request}, nil
+	})}}
+	got, fetchErr := (&Service{arsClient: client}).fetchVerifiedARSBlob(context.Background(), digestBytes(payload), arsBlobViewBytes, 64)
+	if fetchErr != nil || !bytes.Equal(got, payload) || !body.closed {
+		t.Fatalf("verified blob read = %q, %+v, closed %t", got, fetchErr, body.closed)
+	}
+}
+
+func TestFetchVerifiedARSBlobClassifiesRequestFailureWithoutBytes(t *testing.T) {
+	log := newARSRequestLog()
+	service := newARSBlobTestService(t, log, func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
+	got, fetchErr := service.fetchVerifiedARSBlob(context.Background(), digestBytes([]byte("{}")), arsBlobViewBytes, 64)
+	if log.requests() != 1 || got != nil || fetchErr == nil || fetchErr.failure != arsBlobRequestFailed || fetchErr.cause == nil || fetchErr.status != 0 {
+		t.Fatalf("aborted ARS request result = %q, %+v requests=%d; want request failure with cause and no status", got, fetchErr, log.requests())
+	}
+}
+
 func TestARSBlobDigestMismatchPublicMappings(t *testing.T) {
 	signed := []byte("signed payload bytes")
 	signedDigest := digestBytes(signed)
@@ -266,14 +294,14 @@ func TestARSBlobDigestMismatchPublicMappings(t *testing.T) {
 	t.Run("primary payload", func(t *testing.T) {
 		got, publicErr := service.fetchPayloadBytes(context.Background(), signedDigest)
 		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codePayloadUnavailable)
-		if got != nil || publicErr.Message != artifactPayloadDigestMismatchMessage {
+		if got != nil || publicErr.Message != "artifact payload bytes do not match the signed payload digest" {
 			t.Fatalf("unexpected primary payload mismatch result: %+v", publicErr)
 		}
 	})
 	t.Run("mount payload", func(t *testing.T) {
 		got, acquisitionErr, publicErr := service.fetchPayloadBytesWithin(context.Background(), signedDigest, maxRuntimeMountBytes)
 		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codePayloadUnavailable)
-		if got != nil || publicErr.Message != artifactPayloadDigestMismatchMessage || acquisitionErr != errARSBlobDigestMismatch || boundedResponseTooLarge(acquisitionErr) {
+		if got != nil || publicErr.Message != "artifact payload bytes do not match the signed payload digest" || acquisitionErr != errARSBlobDigestMismatch || boundedResponseTooLarge(acquisitionErr) {
 			t.Fatalf("unexpected mount payload mismatch result: %+v cause=%v", publicErr, acquisitionErr)
 		}
 	})
@@ -286,14 +314,14 @@ func TestARSBlobDigestMismatchPublicMappings(t *testing.T) {
 	t.Run("artifact evidence", func(t *testing.T) {
 		_, publicErr := service.fetchArtifactEvidenceBlob(context.Background(), labeledDigest("aa"), signedDigest)
 		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codeArtifactEvidenceUnavailable)
-		if publicErr.Message != artifactEvidenceDigestMismatchMessage {
+		if publicErr.Message != "artifact evidence blob does not match its discovery digest" {
 			t.Fatalf("unexpected evidence mismatch message %q", publicErr.Message)
 		}
 	})
 	t.Run("workload-zone vault blob", func(t *testing.T) {
 		_, publicErr := service.fetchWorkloadZoneVaultConfig(context.Background(), runtimeconfig.WorkloadZoneVaultConfigRef{Digest: signedDigest})
 		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codeWorkloadZoneVaultUnavailable)
-		if publicErr.Message != workloadZoneVaultBlobDigestMismatchMessage {
+		if publicErr.Message != "artifact registry workload-zone vault blob does not match its configured digest" {
 			t.Fatalf("unexpected vault blob mismatch message %q", publicErr.Message)
 		}
 	})
@@ -607,7 +635,7 @@ func TestSubmitStagesOnlyThePayloadBytesThatHashToTheSignedDigest(t *testing.T) 
 				return
 			}
 			assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codePayloadUnavailable)
-			if publicErr.Message != artifactPayloadDigestMismatchMessage || result.Submitted || result.RunID != "" {
+			if publicErr.Message != "artifact payload bytes do not match the signed payload digest" || result.Submitted || result.RunID != "" {
 				t.Fatalf("substituted payload was not refused with the integrity message: result=%+v err=%+v", result, publicErr)
 			}
 			assertNoRunEffects(t, nomad, stagingRoot, resultsRoot)
