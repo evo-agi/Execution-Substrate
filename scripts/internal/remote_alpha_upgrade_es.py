@@ -836,7 +836,9 @@ def cmd_backup(args):
 
 def cmd_restore(args):
     take_user_identity_lock()
-    refuse_split_trust(load_backup(args.backup_dir), args.backup_dir)
+    manifest = load_backup(args.backup_dir)
+    refuse_split_trust(manifest, args.backup_dir)
+    refuse_without_spire(manifest, args.backup_dir)
     print(json.dumps(restore_files(args.backup_dir)))
 
 

@@ -2008,7 +2008,8 @@ for Vault, and then runs honest post-apply Vault `/v1/sys/health` or
 equivalent local health, ES `/health`, and ES `GET /v1/executions:contract`
 checks. Lowest-cost governed execution smoke must run only when the operator
 supplies the documented smoke profile plus command; otherwise the apply summary
-must record that smoke as `skipped`, not passed. This helper must preserve
+must record that smoke as `skipped`, not passed. The apply path refuses while
+Vault is switched off, because it restarts Vault. This helper must preserve
 workload-side Vault JWT login through `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, must
 keep `es_vault_token_brokerage=false`, must fail closed if its summary would
 persist Vault tokens, root tokens, unseal keys, JWT-SVIDs, PEM private keys,
@@ -2029,12 +2030,11 @@ or to a caller-selected artifact path such as
 mutate services, change ownership, restart services, archive files, or delete
 anything. It must classify the current Nomad server/client posture, the
 accepted MVP Nomad-client root dependency, the current Nomad task
-`User: "0:0"` edge, the root-start runtime helper/supervisor posture, the
-helper-private raw SPIRE traversal boundary, the broad root selector posture,
-the workload-visible `EXEC_WORKLOAD_IDENTITY_ENDPOINT` contract, Vault service
-account posture, Vault root/unseal/client-token leakage checks, the
-workload-zone handoff posture, the no-ES-Vault-token-brokerage rule, and the
-non-authority status of support/evidence artifacts. It may also emit
+`User: "0:0"` edge, the root-start runtime supervisor posture, whether runs
+have a workload identity (none has), the broad root selector posture, Vault
+service account posture, whether SPIRE and Vault are switched off, Vault
+root/unseal/client-token leakage checks, the no-ES-Vault-token-brokerage rule,
+and the non-authority status of support/evidence artifacts. It may also emit
 non-secret host/runtime/CVE inventory evidence, including kernel, OS release,
 package versions, service users, Docker/Nomad runtime chain observations,
 Docker storage-driver observation status, FUSE/fuse-overlayfs/rootless
