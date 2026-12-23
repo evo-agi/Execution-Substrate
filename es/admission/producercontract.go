@@ -25,7 +25,7 @@ func producerContractDeclaration(cfg esconfig.Config) ProducerContractDeclaratio
 	governedExecution := GovernedExecutionProducerContractDeclaration{
 		Contract:        governedExecutionProducerContract,
 		Enabled:         submitConfigured,
-		RuntimeProfiles: producerRuntimeProfileDeclarations(cfg, submitConfigured),
+		RuntimeProfiles: producerRuntimeProfileDeclarations(submitConfigured),
 		OutcomeEvidence: producerOutcomeEvidenceDeclaration(),
 	}
 	if !submitConfigured {
@@ -51,10 +51,9 @@ func producerContractDeclaration(cfg esconfig.Config) ProducerContractDeclaratio
 	}
 }
 
-func producerRuntimeProfileDeclarations(cfg esconfig.Config, submitConfigured bool) []ProducerRuntimeProfileDeclaration {
+func producerRuntimeProfileDeclarations(submitConfigured bool) []ProducerRuntimeProfileDeclaration {
 	return []ProducerRuntimeProfileDeclaration{
 		producerRuntimeProfileDeclaration(runtimeProfileDefaultStaticScript, submitConfigured, disabledReasonForProfile(submitConfigured, true)),
-		producerRuntimeProfileDeclaration(runtimeProfileControlPlaneNormalShell, submitConfigured && cfg.Execution.RuntimeProfiles.ControlPlaneNormalShell.Enabled, disabledReasonForProfile(submitConfigured, cfg.Execution.RuntimeProfiles.ControlPlaneNormalShell.Enabled)),
 	}
 }
 

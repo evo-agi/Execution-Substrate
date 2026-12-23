@@ -200,15 +200,15 @@ func AuthenticatedCallerPrincipal(ctx context.Context) string {
 // The effective runtime profile comes from the runtime-profile gate itself,
 // resolveExecutionRuntimeProfile, so the grant code keeps no list of profile
 // names: every profile the gate resolves gets a grant decision. When the gate
-// refuses the request (an unknown or disabled profile, or one the artifact
-// does not fit), its own 400 unsupported_runtime_profile is the answer, and
-// it is returned here, before the content policies. So every run leaves
+// refuses the request (a profile name it does not know), its own 400
+// unsupported_runtime_profile is the answer, and it is returned here, before
+// the content policies. So every run leaves
 // admission with a grant decision or a refusal, and a request that names a
 // profile ES refuses reads no payload, whoever the caller is (red-team 2,
 // RT73B-2). Prepare and submit run the same gate again later with the same
 // inputs.
 func (s *Service) decideWorkloadGrants(ctx context.Context, req PrepareRequest, artifact preparedArtifact) (workloadGrantDecision, *Error) {
-	profile, profileErr := resolveExecutionRuntimeProfile(s.cfg.Execution, req, artifact)
+	profile, profileErr := resolveExecutionRuntimeProfile(s.cfg.Execution, req)
 	if profileErr != nil {
 		return workloadGrantDecision{}, profileErr
 	}

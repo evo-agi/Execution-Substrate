@@ -735,8 +735,6 @@ func TestRemoteAlphaStageESConfigTLSPrepDoesNotRunGovernedProof(t *testing.T) {
 		mustRead(t, h.helperLogPath),
 	}, "\n")
 	for _, forbidden := range []string{
-		"73_supported_local_proof.sh",
-		"scripts/73_supported_local_proof.sh",
 		"governed proof",
 		"/v1/executions:submit",
 	} {

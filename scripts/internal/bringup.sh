@@ -544,26 +544,6 @@ check_docker_ready() {
   echo "docker: ready (docker info succeeded)"
 }
 
-runtime_profile_images_from_es_config() {
-  local config_path=$1
-  python3 -I - <<'PY' "$config_path"
-import json
-import pathlib
-import sys
-
-cfg = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-execution = cfg.get("execution") or {}
-runtime_profiles = execution.get("runtime_profiles") or {}
-normal_shell = runtime_profiles.get("control_plane_normal_shell") or {}
-
-if normal_shell.get("enabled") is True:
-    image = normal_shell.get("image")
-    if not isinstance(image, str) or not image.strip():
-        raise SystemExit("runtime profile image: missing execution.runtime_profiles.control_plane_normal_shell.image")
-    print(image.strip())
-PY
-}
-
 # workload_egress_line reports the temporary compatibility edge of the
 # workload grants contract (.docs/execution_lifecycle/contracts.md, section
 # 5B): while any grant rule in ES configuration gives the egress lane
@@ -624,94 +604,6 @@ if unrestricted:
 else:
     print("workload_egress_unrestricted=false (no workload grant rule gives the egress lane unrestricted)")
 PY
-}
-
-check_runtime_profile_images_once() {
-  local config_path=$1
-  local images
-  local image
-  local status=0
-
-  images="$(runtime_profile_images_from_es_config "${config_path}")" || return 1
-  if [[ -z "${images}" ]]; then
-    echo "runtime profile images: none enabled"
-    return 0
-  fi
-
-  while IFS= read -r image; do
-    if [[ -z "${image}" ]]; then
-      continue
-    fi
-    if ! docker image inspect "${image}" >/dev/null 2>&1; then
-      echo "runtime profile image: missing ${image} (execution.runtime_profiles.control_plane_normal_shell.image); build or pull it in the Docker daemon used by Nomad before submit" >&2
-      status=1
-      continue
-    fi
-    echo "runtime profile image: ${image} present"
-  done <<<"${images}"
-
-  return "${status}"
-}
-
-# The Python of check_runtime_profile_image_gc_policy_once (see the note at
-# the top of this file).
-runtime_profile_image_gc_policy_summary() {
-  python3 -I - <<'PY' "$1" "$2"
-import json
-import pathlib
-import sys
-
-payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-images = [line.strip() for line in sys.argv[2].splitlines() if line.strip()]
-config = payload.get("config") or {}
-# The supported Nomad sets image garbage collection in its explicit Docker
-# plugin block, so readiness reads it there (the older client option
-# docker.cleanup.image is no longer written).
-plugins = [plugin for plugin in (config.get("Plugins") or []) if isinstance(plugin, dict) and plugin.get("Name") == "docker"]
-plugin_config = (plugins[0].get("Config") or {}) if len(plugins) == 1 else {}
-gc = plugin_config.get("gc") if isinstance(plugin_config, dict) else None
-# Nomad 2.1 reports a plugin's nested block as an object, Nomad 2.0 as a
-# list that holds one object.
-if isinstance(gc, list) and len(gc) == 1:
-    gc = gc[0]
-if not isinstance(gc, dict) or gc.get("image") is not False:
-    image_list = ", ".join(images)
-    print(
-        "runtime profile image durability: missing nomad docker plugin setting "
-        f'gc.image = false for enabled runtime profile image(s): {image_list}',
-        file=sys.stderr,
-    )
-    raise SystemExit(1)
-print("runtime profile image durability: nomad docker plugin gc.image=false")
-PY
-}
-
-check_runtime_profile_image_gc_policy_once() {
-  local config_path=$1
-  local images
-  local response_path
-  local summary
-  local status=0
-
-  images="$(runtime_profile_images_from_es_config "${config_path}")" || return 1
-  if [[ -z "${images}" ]]; then
-    echo "runtime profile image durability: no enabled runtime-profile images"
-    return 0
-  fi
-
-  response_path="$(mktemp)"
-
-  if ! nomad_api_get "/v1/agent/self" "${response_path}"; then
-    echo "runtime profile image durability: nomad agent self request failed for ${NOMAD_ADDR}/v1/agent/self" >&2
-    status=1
-  elif ! summary="$(runtime_profile_image_gc_policy_summary "${response_path}" "${images}")"; then
-    status=1
-  else
-    echo "${summary}"
-  fi
-
-  rm -f "${response_path}"
-  return "${status}"
 }
 
 verify_es_submit_config_enabled() {

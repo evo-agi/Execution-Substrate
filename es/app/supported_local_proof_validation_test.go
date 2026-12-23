@@ -22,9 +22,6 @@ import (
 )
 
 // This is a native-Linux bootstrap validation for scripts/72_supported_local_setup.sh.
-// On the current Mac + Lima supported-local path, the canonical end-to-end validation
-// remains scripts/73_supported_local_proof.sh run because the guest consumes staged
-// host inputs and the mounted repo view is not the authoritative proof surface.
 func TestSupportedLocalSetupScriptBootstrapsRealSPIREAndVaultDevTarget(t *testing.T) {
 	for _, name := range []string{"go", "openssl", "python3", "vault", "curl", "tar"} {
 		if _, err := exec.LookPath(name); err != nil {
@@ -167,12 +164,6 @@ func TestSupportedLocalSetupScriptBootstrapsRealSPIREAndVaultDevTarget(t *testin
 		"PROOF_VAULT_SECRET_VALUE",
 		"PROOF_VAULT_ROOT_TOKEN",
 		"PROOF_VAULT_CA_CERT_FILE",
-		"PROOF_CODEX_RUNTIME_PROFILE_IMAGE",
-		"PROOF_CODEX_CLI_PATH",
-		"PROOF_CODEX_REALIZATION",
-		"PROOF_CODEX_CREDENTIAL_SECRET_PATH",
-		"PROOF_CODEX_CREDENTIAL_SECRET_FIELD",
-		"PROOF_CODEX_CREDENTIAL_VALUE",
 		"PROOF_SPIRE_VERSION",
 		"PROOF_SPIRE_TRUST_DOMAIN",
 		"PROOF_SPIRE_JWT_ISSUER",
@@ -276,17 +267,6 @@ func TestSupportedLocalSetupScriptBootstrapsRealSPIREAndVaultDevTarget(t *testin
 	)
 	if secretMessage != managed["PROOF_VAULT_SECRET_VALUE"] {
 		t.Fatalf("expected secret message %q, got %q", managed["PROOF_VAULT_SECRET_VALUE"], secretMessage)
-	}
-	codexCredential := readProofVaultField(
-		t,
-		managed["PROOF_VAULT_LOCAL_ADDR"],
-		managed["PROOF_VAULT_CA_CERT_FILE"],
-		managed["PROOF_CODEX_CREDENTIAL_SECRET_PATH"],
-		managed["PROOF_CODEX_CREDENTIAL_SECRET_FIELD"],
-		clientToken,
-	)
-	if codexCredential != managed["PROOF_CODEX_CREDENTIAL_VALUE"] {
-		t.Fatalf("expected codex credential material %q, got %q", managed["PROOF_CODEX_CREDENTIAL_VALUE"], codexCredential)
 	}
 
 	assertSupportedLocalVaultBlobAlignment(t, proofDir, managed)
@@ -1048,8 +1028,8 @@ func assertSupportedLocalVaultBootstrapState(t *testing.T, proofDir string, mana
 	if !strings.Contains(policyText, `path "`+managed["PROOF_VAULT_SECRET_PATH"]+`"`) {
 		t.Fatalf("expected policy to include secret path %q, got %s", managed["PROOF_VAULT_SECRET_PATH"], policyText)
 	}
-	if !strings.Contains(policyText, `path "`+managed["PROOF_CODEX_CREDENTIAL_SECRET_PATH"]+`"`) {
-		t.Fatalf("expected policy to include Codex credential path %q, got %s", managed["PROOF_CODEX_CREDENTIAL_SECRET_PATH"], policyText)
+	if got := strings.Count(policyText, "path "); got != 1 {
+		t.Fatalf("expected the policy to name the workload's one secret path, got %d paths: %s", got, policyText)
 	}
 }
 
@@ -1133,15 +1113,6 @@ func assertSupportedLocalSPIRERuntimeAlignment(t *testing.T, proofDir string, ma
 		Execution struct {
 			RuntimeSupportBinary   string `json:"runtime_support_binary"`
 			SPIREWorkloadAPISocket string `json:"spire_workload_api_socket_path"`
-			RuntimeProfiles        struct {
-				ControlPlaneNormalShell struct {
-					Enabled                    bool   `json:"enabled"`
-					Image                      string `json:"image"`
-					CodexCLIPath               string `json:"codex_cli_path"`
-					CredentialVaultSecretPath  string `json:"credential_vault_secret_path"`
-					CredentialVaultSecretField string `json:"credential_vault_secret_field"`
-				} `json:"control_plane_normal_shell"`
-			} `json:"runtime_profiles"`
 		} `json:"execution"`
 	}
 	if err := json.Unmarshal(configBytes, &payload); err != nil {
@@ -1153,24 +1124,5 @@ func assertSupportedLocalSPIRERuntimeAlignment(t *testing.T, proofDir string, ma
 	}
 	if payload.Execution.SPIREWorkloadAPISocket != managed["PROOF_SPIRE_AGENT_SOCKET_PATH"] {
 		t.Fatalf("expected ES SPIRE socket path %q, got %q", managed["PROOF_SPIRE_AGENT_SOCKET_PATH"], payload.Execution.SPIREWorkloadAPISocket)
-	}
-	profile := payload.Execution.RuntimeProfiles.ControlPlaneNormalShell
-	if !profile.Enabled {
-		t.Fatalf("expected control-plane normal-shell runtime profile to be enabled")
-	}
-	if profile.Image != managed["PROOF_CODEX_RUNTIME_PROFILE_IMAGE"] {
-		t.Fatalf("expected profile image %q, got %q", managed["PROOF_CODEX_RUNTIME_PROFILE_IMAGE"], profile.Image)
-	}
-	if profile.CodexCLIPath != managed["PROOF_CODEX_CLI_PATH"] {
-		t.Fatalf("expected Codex CLI path %q, got %q", managed["PROOF_CODEX_CLI_PATH"], profile.CodexCLIPath)
-	}
-	if managed["PROOF_CODEX_REALIZATION"] != "proof" {
-		t.Fatalf("expected supported-local Codex realization proof, got %q", managed["PROOF_CODEX_REALIZATION"])
-	}
-	if profile.CredentialVaultSecretPath != managed["PROOF_CODEX_CREDENTIAL_SECRET_PATH"] {
-		t.Fatalf("expected Codex credential secret path %q, got %q", managed["PROOF_CODEX_CREDENTIAL_SECRET_PATH"], profile.CredentialVaultSecretPath)
-	}
-	if profile.CredentialVaultSecretField != managed["PROOF_CODEX_CREDENTIAL_SECRET_FIELD"] {
-		t.Fatalf("expected Codex credential secret field %q, got %q", managed["PROOF_CODEX_CREDENTIAL_SECRET_FIELD"], profile.CredentialVaultSecretField)
 	}
 }

@@ -42,8 +42,7 @@ on implemented behavior.
   D seams, or widen CP, IM, support-bundle, report, trace, retained-bundle,
   profile, log, or `.out` authority.
 - F0 preserves ES public execution DTOs, `GET /v1/executions:contract`,
-  `POST /v1/executions:prepare`, `control-plane-normal-shell/v1`, CP
-  compatibility, and M6 support-bundle inputs.
+  `POST /v1/executions:prepare`, and M6 support-bundle inputs.
 - F0 does not claim full ES/runtime de-root, rootless Nomad client, production
   readiness, production Vault readiness, or generalized remote deployment
   architecture.
@@ -211,9 +210,8 @@ F0 intentionally leaves these Workstream F seams open for F1/F2:
 - how future Vault posture hardening preserves workload-side login and the
   no-ES-token-brokerage rule
 - how any replacement preserves ES public execution DTOs,
-  `GET /v1/executions:contract`, `POST /v1/executions:prepare`,
-  `control-plane-normal-shell/v1`, CP compatibility, and M6 support-bundle
-  input shapes
+  `GET /v1/executions:contract`, `POST /v1/executions:prepare`, and M6
+  support-bundle input shapes
 
 The next behavior-changing Workstream F slice must update `PLANS.md` and the
 authoritative `.docs/` pages before changing runtime source files.
@@ -314,9 +312,9 @@ F1 replaces this with:
   `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, no helper-private SPIRE socket mount, no
   runtime-identity tmpfs, and no workload-zone Vault environment. The
   supervisor still starts the workload as fixed `10000:10000`.
-- A runtime profile that needs a credential, today
-  `control-plane-normal-shell/v1`, is refused at admission with
-  `403 workload_identity_not_granted` when no identity is granted.
+- A runtime profile that needs a credential is refused at admission with
+  `403 workload_identity_not_granted` when no identity is granted. No
+  current profile needs one.
 - An identity is handed off only when the run's egress lane reaches the
   workload-zone Vault. ES startup refuses a rule that pairs an identity with a
   lane that does not.
@@ -598,11 +596,11 @@ open.
   Admission gains two refusal reason codes, `network_access_not_granted` and
   `workload_identity_not_granted`, in the existing redacted error envelope.
 - `authority_handoff` stays non-secret evidence, and F1 changes its shape.
-  Its field names are a temporary compatibility edge that CP and IM consume
+  Its field names are a temporary compatibility edge that clients and IM consume
   (`.docs/execution_lifecycle/es_execution_admission_model.md`, section 4C),
   so the identity pull request changes them only with a documented
   replacement handoff vocabulary and an explicit compatibility and
-  versioning plan, for CP and IM consumers alike. For a run with an identity
+  versioning plan, for clients and IM alike. For a run with an identity
   it keeps every current field, `workload_vault.auth_role` names that name's
   `workload-<name>` role, and `identity_handoff` gains the non-secret fields
   `workload_identity` (the name) and `spiffe_id` (the expected ID string). For
@@ -611,9 +609,7 @@ open.
   that describe an endpoint or a Vault login are absent: that run's response
   loses fields it carries today. The identity pull request records the exact
   shape, including `authority_path`, in
-  `.docs/execution_lifecycle/contracts.md` before it changes code. A
-  `control-plane-normal-shell/v1` run always has an identity, so it keeps
-  every field it carries today.
+  `.docs/execution_lifecycle/contracts.md` before it changes code.
 
 ### 11.10 Delivery
 

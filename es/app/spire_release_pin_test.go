@@ -17,8 +17,8 @@ import (
 // These tests pin that the supported-local scripts use a SPIRE release file
 // only after its SHA-256 matches the line that
 // scripts/internal/spire_release.sha256 holds for it: the shared helper
-// scripts/internal/spire_release.sh, the setup script, which unpacks the file,
-// and the proof wrapper, which stages it for the guest.
+// scripts/internal/spire_release.sh, and the setup script, which unpacks the
+// file.
 
 const (
 	spireTestAMD64Asset = "spire-1.14.4-linux-amd64-musl.tar.gz"
@@ -371,179 +371,6 @@ cp() { command cp "$@"; printf 'changed after the copy\n' > "$1"; }
 	})
 }
 
-// The proof wrapper's stage_spire_distribution stages the release file in
-// host bootstrap scratch for the guest, and prepare_host_tooling runs it as
-// the spire-stage phase.
-func TestSupportedLocalProofStagesOnlyAPinnedSpireDistribution(t *testing.T) {
-	repo := executionPlatformRepoRoot(t)
-	script := filepath.Join(repo, "scripts", "73_supported_local_proof.sh")
-	const fakes = `
-curl() {
-  printf 'curl %s\n' "$*" >> "$SPIRE_EVENTS"
-  local output=""
-  while [[ $# -gt 0 ]]; do
-    if [[ "$1" == -o ]]; then output=$2; shift; fi
-    shift
-  done
-  cp "$TEST_DOWNLOAD" "$output"
-}
-`
-	type run struct {
-		bootstrap, host, events string
-		output                  string
-		err                     error
-	}
-	stage := func(t *testing.T, body string, overrides ...string) run {
-		t.Helper()
-		workspace := t.TempDir()
-		bootstrap := filepath.Join(workspace, "bootstrap")
-		host := filepath.Join(workspace, "host-proof")
-		for _, dir := range []string{bootstrap, host} {
-			if err := os.Mkdir(dir, 0o700); err != nil {
-				t.Fatal(err)
-			}
-		}
-		events := filepath.Join(workspace, "events")
-		if err := os.WriteFile(events, nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		output, err := auditScriptSource(t, script, fakes+`
-SUPPORTED_LOCAL_HOST_BOOTSTRAP_DIR="$TEST_BOOTSTRAP"
-SUPPORTED_LOCAL_HOST_PROOF_DIR="$TEST_HOST"
-`+body, append([]string{"TEST_BOOTSTRAP=" + bootstrap, "TEST_HOST=" + host, "SPIRE_EVENTS=" + events}, overrides...)...)
-		recorded, readErr := os.ReadFile(events)
-		if readErr != nil {
-			t.Fatal(readErr)
-		}
-		return run{bootstrap: bootstrap, host: host, events: string(recorded), output: string(output), err: err}
-	}
-	const direct = `mkdir -m 0700 "$SUPPORTED_LOCAL_HOST_BOOTSTRAP_DIR/bin"
-stage_spire_distribution`
-	assertNotStaged := func(t *testing.T, r run) {
-		t.Helper()
-		if _, err := os.Lstat(filepath.Join(r.bootstrap, "bin", "spire.tar.gz")); !os.IsNotExist(err) {
-			t.Fatalf("refused SPIRE distribution stayed staged for the guest: %v output=%q", err, r.output)
-		}
-	}
-	pinned := spireTestRepoPins(t)[spireTestARM64Asset]
-
-	t.Run("prebuilt file that does not match its pin", func(t *testing.T) {
-		tarball, sum := spireTestDistribution(t, t.TempDir())
-		r := stage(t, direct, "SUPPORTED_LOCAL_PREBUILT_SPIRE_TARBALL="+tarball)
-		if r.err == nil || !strings.Contains(r.output, " has SHA-256 "+sum+", not "+pinned+", which ") ||
-			!strings.Contains(r.output, " pins for "+spireTestARM64Asset+"\n") || r.events != "" {
-			t.Fatalf("prebuilt file that does not match its pin was not refused: err=%v output=%q events=%q", r.err, r.output, r.events)
-		}
-		assertNotStaged(t, r)
-	})
-
-	t.Run("download that does not match its pin", func(t *testing.T) {
-		tarball, sum := spireTestDistribution(t, t.TempDir())
-		r := stage(t, direct, "TEST_DOWNLOAD="+tarball)
-		if r.err == nil || !strings.Contains(r.output, " has SHA-256 "+sum+", not "+pinned+", which ") {
-			t.Fatalf("download that does not match its pin was not refused: err=%v output=%q", r.err, r.output)
-		}
-		if !strings.HasPrefix(r.events, "curl ") || !strings.HasSuffix(r.events, " https://github.com/spiffe/spire/releases/download/v1.14.4/"+spireTestARM64Asset+"\n") ||
-			strings.Count(r.events, "\n") != 1 {
-			t.Fatalf("download path did not download the release file once: %q", r.events)
-		}
-		assertNotStaged(t, r)
-	})
-
-	t.Run("release file with no pin is refused before the download", func(t *testing.T) {
-		tarball, _ := spireTestDistribution(t, t.TempDir())
-		r := stage(t, direct, "TEST_DOWNLOAD="+tarball, "SUPPORTED_LOCAL_SPIRE_VERSION=9.9.9")
-		if r.err == nil || !strings.Contains(r.output, "no SHA-256 is pinned for the SPIRE release file spire-9.9.9-linux-arm64-musl.tar.gz: ") || r.events != "" {
-			t.Fatalf("release file with no pin was not refused before the download: err=%v output=%q events=%q", r.err, r.output, r.events)
-		}
-		assertNotStaged(t, r)
-	})
-
-	t.Run("the staged copy is checked, not the prebuilt file", func(t *testing.T) {
-		dir := t.TempDir()
-		tarball, sum := spireTestDistribution(t, dir)
-		pins := spireTestWritePins(t, filepath.Join(dir, "pins"), sum+"  "+spireTestARM64Asset+"\n")
-		swapped := sha256.Sum256([]byte(spireTestSwappedCopy))
-		r := stage(t, `SPIRE_RELEASE_PIN_FILE="$TEST_PINS"
-`+spireTestSwappingCopy+direct, "SUPPORTED_LOCAL_PREBUILT_SPIRE_TARBALL="+tarball, "TEST_PINS="+pins)
-		if r.err == nil || !strings.Contains(r.output, " has SHA-256 "+hex.EncodeToString(swapped[:])+", not "+sum+", which ") {
-			t.Fatalf("a staged copy that differs from the checked prebuilt file was not refused: err=%v output=%q", r.err, r.output)
-		}
-		assertNotStaged(t, r)
-	})
-
-	t.Run("pinned file is staged", func(t *testing.T) {
-		dir := t.TempDir()
-		tarball, sum := spireTestDistribution(t, dir)
-		pins := spireTestWritePins(t, filepath.Join(dir, "pins"), sum+"  "+spireTestARM64Asset+"\n")
-		r := stage(t, `SPIRE_RELEASE_PIN_FILE="$TEST_PINS"
-`+direct, "SUPPORTED_LOCAL_PREBUILT_SPIRE_TARBALL="+tarball, "TEST_PINS="+pins)
-		want, err := os.ReadFile(tarball)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := os.ReadFile(filepath.Join(r.bootstrap, "bin", "spire.tar.gz"))
-		if r.err != nil || len(r.output) != 0 || err != nil || !bytes.Equal(got, want) {
-			t.Fatalf("pinned SPIRE distribution was not staged: err=%v output=%q read=%v", r.err, r.output, err)
-		}
-	})
-
-	// The spire-stage phase of prepare_host_tooling, with a go command that
-	// builds nothing, fails and stages nothing.
-	t.Run("spire-stage phase refuses a file that does not match its pin", func(t *testing.T) {
-		dir := t.TempDir()
-		tarball, _ := spireTestDistribution(t, dir)
-		fakeBin := filepath.Join(dir, "bin")
-		if err := os.Mkdir(fakeBin, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(fakeBin, "go"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		r := stage(t, `require_supported_go_toolchain() { :; }
-prepare_host_tooling`, "SUPPORTED_LOCAL_PREBUILT_SPIRE_TARBALL="+tarball,
-			"PATH="+fakeBin+string(os.PathListSeparator)+auditSafeScriptPath(t))
-		if build, err := os.ReadFile(filepath.Join(r.host, "phase-runtime-support-build.json")); err != nil || !strings.Contains(string(build), `"success":true`) {
-			t.Fatalf("the runtime-support phase before spire-stage did not pass: %v %q output=%q", err, build, r.output)
-		}
-		if r.err == nil || r.output != "supported-local proof phase failed: spire-stage\n" {
-			t.Fatalf("spire-stage phase did not fail: err=%v output=%q", r.err, r.output)
-		}
-		phase, err := os.ReadFile(filepath.Join(r.host, "phase-spire-stage.json"))
-		if err != nil || !strings.Contains(string(phase), `"success":false`) {
-			t.Fatalf("spire-stage phase was not recorded as failed: %v %q", err, phase)
-		}
-		assertNotStaged(t, r)
-	})
-
-	// cp copies faithfully and then changes the prebuilt file: the guest is
-	// sent the staged copy that was checked.
-	t.Run("the checked staged copy is the file sent to the guest", func(t *testing.T) {
-		dir := t.TempDir()
-		tarball, sum := spireTestDistribution(t, dir)
-		want, err := os.ReadFile(tarball)
-		if err != nil {
-			t.Fatal(err)
-		}
-		pins := spireTestWritePins(t, filepath.Join(dir, "pins"), sum+"  "+spireTestARM64Asset+"\n")
-		capture := filepath.Join(dir, "capture")
-		if err := os.Mkdir(capture, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		r := stage(t, `SPIRE_RELEASE_PIN_FILE="$TEST_PINS"
-cp() { command cp "$@"; printf 'changed after the copy\n' > "$1"; }
-`+direct+`
-printf 'runtime support\n' > "$SUPPORTED_LOCAL_HOST_BOOTSTRAP_DIR/bin/es-runtime-support"
-test_calls=0
-limactl() { cat > "$TEST_CAPTURE/call-$test_calls"; test_calls=$((test_calls + 1)); }
-copy_tooling_to_guest`, "SUPPORTED_LOCAL_PREBUILT_SPIRE_TARBALL="+tarball, "TEST_PINS="+pins, "TEST_CAPTURE="+capture)
-		got, err := os.ReadFile(filepath.Join(capture, "call-2"))
-		if r.err != nil || err != nil || !bytes.Equal(got, want) {
-			t.Fatalf("the guest was not sent the checked staged copy: err=%v output=%q read=%v got=%q", r.err, r.output, err, got)
-		}
-	})
-}
-
 // The pin file is the one next to the helper; an exported
 // SPIRE_RELEASE_PIN_FILE does not replace it.
 func TestSpireReleasePinFileIgnoresTheEnvironment(t *testing.T) {
@@ -601,7 +428,6 @@ stop_background_process() { printf 'first effect\n' >> "$ROOT_EVENTS"; exit 97; 
 			"SUPPORTED_LOCAL_VAULT_PUBLIC_HOST=127.0.0.1",
 			"SUPPORTED_LOCAL_VAULT_ROOT_TOKEN=synthetic-token",
 			"SUPPORTED_LOCAL_VAULT_SECRET_VALUE=synthetic-value",
-			"SUPPORTED_LOCAL_CODEX_CREDENTIAL_VALUE=synthetic-value",
 			"SUPPORTED_LOCAL_NOMAD_CACERT=" + writeUnusedNomadCACertFile(workspace),
 			"ROOT_EVENTS=" + events,
 		}, overrides...)...)
@@ -651,72 +477,6 @@ stop_background_process() { printf 'first effect\n' >> "$ROOT_EVENTS"; exit 97; 
 		r := setup(t, `SPIRE_RELEASE_PIN_FILE="$TEST_PINS"`, "TEST_PINS="+pins, "SUPPORTED_LOCAL_SPIRE_VERSION=2.0.0")
 		if r.err == nil || r.events != "first effect\n" || r.output != "" {
 			t.Fatalf("version pinned for one supported architecture did not pass the preflight: err=%v output=%q events=%q", r.err, r.output, r.events)
-		}
-	})
-}
-
-// The proof wrapper refuses a SPIRE release file with no pin before it
-// creates its host proof directory, its first effect, which a recorder
-// replaces here to end the run.
-func TestSupportedLocalProofRefusesAnUnpinnedSpireReleaseFileBeforeEffects(t *testing.T) {
-	repo := executionPlatformRepoRoot(t)
-	script := filepath.Join(repo, "scripts", "73_supported_local_proof.sh")
-	const body = `
-require_command() { :; }
-require_supported_go_toolchain() { :; }
-create_private_host_proof_dir() { printf 'first effect\n' >> "$ROOT_EVENTS"; exit 97; }
-run`
-	type run struct {
-		events, output string
-		err            error
-	}
-	wrapper := func(t *testing.T, overrides ...string) run {
-		t.Helper()
-		workspace := t.TempDir()
-		host := filepath.Join(workspace, "host-proof")
-		events := filepath.Join(workspace, "events")
-		if err := os.WriteFile(events, nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		output, err := auditScriptSource(t, script, body, append([]string{
-			"SUPPORTED_LOCAL_PROOF_ID=spirepinfixture",
-			"SUPPORTED_LOCAL_HOST_PROOF_DIR=" + host,
-			"SUPPORTED_LOCAL_GUEST_PROOF_DIR=/tmp/es-proof-spirepinfixture",
-			"SUPPORTED_LOCAL_GUEST_BOOTSTRAP_DIR=/tmp/es-proof-spirepinfixture.bootstrap",
-			"SUPPORTED_LOCAL_GUEST_REPO_ROOT=/tmp/es-proof-spirepinfixture.bootstrap/repo",
-			"SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_STORE_ID=test_store",
-			"SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_ID=test_key",
-			"SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_FILE=/opt/external auth /keys/key",
-			"ROOT_EVENTS=" + events,
-		}, overrides...)...)
-		recorded, readErr := os.ReadFile(events)
-		if readErr != nil {
-			t.Fatal(readErr)
-		}
-		for _, path := range []string{host, filepath.Join(filepath.Dir(repo), "es-proof-bootstrap-spirepinfixture")} {
-			if _, statErr := os.Lstat(path); !os.IsNotExist(statErr) {
-				t.Fatalf("the wrapper created %s before its first effect: %v output=%q", path, statErr, output)
-			}
-		}
-		return run{events: string(recorded), output: string(output), err: err}
-	}
-
-	for _, test := range []struct{ name, variable, value, asset string }{
-		{"unpinned version", "SUPPORTED_LOCAL_SPIRE_VERSION", "9.9.9", "spire-9.9.9-linux-arm64-musl.tar.gz"},
-		{"unpinned asset", "SUPPORTED_LOCAL_SPIRE_ASSET", "spire-1.14.4-linux-riscv64-musl.tar.gz", "spire-1.14.4-linux-riscv64-musl.tar.gz"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			r := wrapper(t, test.variable+"="+test.value)
-			if r.err == nil || r.events != "" || strings.Count(r.output, "\n") != 1 ||
-				!strings.HasPrefix(r.output, "no SHA-256 is pinned for the SPIRE release file "+test.asset+": ") {
-				t.Fatalf("unpinned release file was not refused before the first effect: err=%v output=%q events=%q", r.err, r.output, r.events)
-			}
-		})
-	}
-	t.Run("pinned release file reaches the first effect", func(t *testing.T) {
-		r := wrapper(t)
-		if r.err == nil || r.events != "first effect\n" || r.output != "" {
-			t.Fatalf("pinned release file did not pass the preflight: err=%v output=%q events=%q", r.err, r.output, r.events)
 		}
 	})
 }

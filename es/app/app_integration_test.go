@@ -232,12 +232,12 @@ func TestPrepareReturns403WhenCallerIsDisallowed(t *testing.T) {
 	}
 }
 
-func TestPrepareAllowsConfiguredControlPlaneCaller(t *testing.T) {
+func TestPrepareAllowsConfiguredServiceCaller(t *testing.T) {
 	stack := startStack(t, stackOptions{
-		AllowedExecutionCallerPrefixes: []string{"service/control-plane"},
+		AllowedExecutionCallerPrefixes: []string{"service/release-bot"},
 	})
 
-	response := doJSONRequest(t, stack.es.Addr(), http.MethodPost, "/v1/executions:prepare", stack.fixture.clientTLSConfig(t, "service/control-plane", false), buildPrepareRequestBody(t, stack))
+	response := doJSONRequest(t, stack.es.Addr(), http.MethodPost, "/v1/executions:prepare", stack.fixture.clientTLSConfig(t, "service/release-bot", false), buildPrepareRequestBody(t, stack))
 	defer response.Body.Close()
 
 	if response.StatusCode != http.StatusOK {
@@ -294,7 +294,7 @@ func TestPrepareAppliesConfiguredNamespaceIssuers(t *testing.T) {
 // for the same artifact that requests the network, get different answers
 // when the one grant names only one of them.
 func TestPrepareGivesTheNetworkOnlyToTheCallerItsGrantNames(t *testing.T) {
-	const operator, controlPlane = "operator/local", "service/control-plane"
+	const operator, other = "operator/local", "user/alice"
 	grantTo := func(caller string) func(string) *esconfig.AdmissionPolicyConfig {
 		return func(keyID string) *esconfig.AdmissionPolicyConfig {
 			reaches := true
@@ -312,14 +312,14 @@ func TestPrepareGivesTheNetworkOnlyToTheCallerItsGrantNames(t *testing.T) {
 			}}
 		}
 	}
-	for _, granted := range []string{operator, controlPlane} {
+	for _, granted := range []string{operator, other} {
 		t.Run("grant names "+granted, func(t *testing.T) {
 			stack := startStack(t, stackOptions{
-				AllowedExecutionCallerPrefixes: []string{operator, controlPlane},
+				AllowedExecutionCallerPrefixes: []string{operator, other},
 				NetworkAccess:                  true,
 				AdmissionPolicy:                grantTo(granted),
 			})
-			for _, caller := range []string{operator, controlPlane} {
+			for _, caller := range []string{operator, other} {
 				response := doJSONRequest(t, stack.es.Addr(), http.MethodPost, "/v1/executions:prepare", stack.fixture.clientTLSConfig(t, caller, false), buildPrepareRequestBody(t, stack))
 				body := mustReadBody(t, response.Body)
 				response.Body.Close()

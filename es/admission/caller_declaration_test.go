@@ -512,11 +512,10 @@ func TestCallerMountNeedsATargetTheArtifactDeclares(t *testing.T) {
 // TestCallerCannotPutItsOwnCodeIntoAGrantedNetworkRun is red-team finding
 // RT73-4 (reports/Execution-Substrate/workload-identity/11-pr73-redteam.md)
 // as a permanent regression test. The artifact requests the network and
-// declares no environment key and no mount target, as the Control Plane
-// normal-shell example does. Before this rule, ES registered a bridge-network
-// job with the caller's LD_PRELOAD, BASH_ENV, ENV, PATH and HTTPS_PROXY,
-// pointing into files a different principal published and the caller
-// mounted.
+// declares no environment key and no mount target. Before this rule, ES
+// registered a bridge-network job with the caller's LD_PRELOAD, BASH_ENV, ENV,
+// PATH and HTTPS_PROXY, pointing into files a different principal published
+// and the caller mounted.
 func TestCallerCannotPutItsOwnCodeIntoAGrantedNetworkRun(t *testing.T) {
 	base, payload := signedStaticScriptFixture(t)
 	fixture := base.withEnvironmentVariables(t, []string{})

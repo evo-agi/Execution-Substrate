@@ -411,7 +411,6 @@ func TestPrivateReplayConcurrentWinnerClassification(t *testing.T) {
 			trustModel:               firstService.trustModel,
 		}
 		secondService.cfg.Execution.BaseImage = "synthetic-drift-image-b"
-		secondService.cfg.Execution.RuntimeProfiles.ControlPlaneNormalShell.Image = "synthetic-drift-image-b"
 		secondService.cfg.Nomad.Datacenter = "synthetic-drift-dc-b"
 		secondKeys, err := newPrivateSyntheticKeyBundle("Binding-B", bytes.Repeat([]byte{0x43}, 32), "Envelope-B", bytes.Repeat([]byte{0x44}, 32))
 		if err != nil {
@@ -429,10 +428,7 @@ func TestPrivateReplayConcurrentWinnerClassification(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		firstImageRef := strings.TrimSpace(firstService.cfg.Execution.RuntimeProfiles.ControlPlaneNormalShell.Image)
-		if firstImageRef == "" {
-			firstImageRef = strings.TrimSpace(firstService.cfg.Execution.BaseImage)
-		}
+		firstImageRef := strings.TrimSpace(firstService.cfg.Execution.BaseImage)
 		if firstImageRef == "synthetic-drift-image-b" || strings.TrimSpace(firstService.cfg.Nomad.Datacenter) == "synthetic-drift-dc-b" || firstImage.contentDigest == secondImage.contentDigest {
 			t.Fatal("controlled first proposals did not have different facts")
 		}

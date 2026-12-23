@@ -107,8 +107,8 @@ func TestMarkdownHeadingLinksResolve(t *testing.T) {
 			}
 		}
 	}
-	if checked < 90 {
-		t.Fatalf("checked %d links to a Markdown heading, want the repository's 90 or more; the link or heading pattern no longer matches", checked)
+	if checked < 80 {
+		t.Fatalf("checked %d links to a Markdown heading, want the repository's 80 or more; the link or heading pattern no longer matches", checked)
 	}
 	if len(broken) > 0 {
 		t.Fatalf("Markdown links whose heading anchor does not exist:\n%s", strings.Join(broken, "\n"))
@@ -142,227 +142,150 @@ func TestGithubHeadingAnchorsFollowGithubRules(t *testing.T) {
 	}
 }
 
-// claimLedgerPath is the commercialization claim ledger. It cites this
-// repository by section and the Control Plane and Infrastructure Manager
-// repositories by line, each citation prefixed with the repository's short
-// name.
-const claimLedgerPath = ".docs/commercialization/claim-ledger.md"
-
-// claimLedgerESCitation is one citation of this repository in a line of the
-// claim ledger: from "ES" to the next ";", the end of the table cell, the
-// start of a Control Plane or Infrastructure Manager citation ("CP `" or
-// "IM `"), or the end of the line.
-var claimLedgerESCitation = regexp.MustCompile("\\bES\\s[^;|]*?(?:;|\\||\\b(?:CP|IM)\\s+`|$)")
-
-// claimLedgerLineSpan is a code span that cites by line: a path that ends in
-// ":<line>" or "#L<line>", or only a line number or range such as `51-82`.
-var claimLedgerLineSpan = regexp.MustCompile("`(?:[^`\\n]*(?::|#L)\\d[^`\\n]*|L?\\d+(?:\\s*[-–]\\s*L?\\d+)?)`")
-
-// claimLedgerLineCitations returns every code span in a line of the claim
-// ledger that cites this repository by line, in order: each span of each ES
-// citation of the line, repeats included.
-func claimLedgerLineCitations(line string) []string {
-	var found []string
-	for _, citation := range claimLedgerESCitation.FindAllString(line, -1) {
-		found = append(found, claimLedgerLineSpan.FindAllString(citation, -1)...)
-	}
-	return found
-}
-
-// claimLedgerBaselineCellCitesLines reports whether a cell of the claim
-// ledger's Execution Substrate source baseline table cites by line: it holds
-// only line numbers and ranges, it holds a digit range anywhere, or it holds a
-// code span that cites by line.
-func claimLedgerBaselineCellCitesLines(cell string) bool {
-	cell = strings.TrimSpace(cell)
-	return numericCell.MatchString(cell) || lineRange.MatchString(cell) || claimLedgerLineSpan.MatchString(cell)
-}
-
-// The Execution Substrate source baseline table of the claim ledger lies
-// between these two headings.
+// The commercialization documents: the claim ledger and the page about the
+// first buyer. They cite this repository and Infrastructure Manager by
+// section, never by line.
 const (
-	claimLedgerBaselineStart = "### Execution Substrate"
-	claimLedgerBaselineEnd   = "### Control Plane"
+	claimLedgerPath = ".docs/commercialization/claim-ledger.md"
+	firstBuyerPath  = ".docs/commercialization/first-buyer-and-failure-mode.md"
 )
 
-// claimLedgerLineProblems returns one message for each place in a claim
-// ledger that cites this repository by line: each line-citing code span of
-// each ES citation, on every line, and each cell of the Execution Substrate
-// source baseline table that cites by line. A ledger without that table is a
-// problem too. TestClaimLedgerCitesThisRepositoryBySection runs it on the
-// real ledger, and TestClaimLedgerLineGuardFindsEachCitation on small
-// synthetic ones.
-func claimLedgerLineProblems(ledger string) []string {
+// lineCitation is a citation by line: a code span with a path that ends in
+// ":<line>" or "#L<line>", a code span with only a line number or range such
+// as `51-82`, or a link target that ends in "#L<line>".
+var lineCitation = regexp.MustCompile("`(?:[^`\\n]*(?::|#L)\\d[^`\\n]*|L?\\d+(?:\\s*[-–]\\s*L?\\d+)?)`|\\]\\([^()\\s]*#L\\d[^()\\s]*\\)")
+
+// lineCitationProblems returns one message for each citation by line in a
+// document, in order, and for each table cell that holds only line numbers or
+// ranges, or "line" or "lines" with a number.
+func lineCitationProblems(document string) []string {
 	var problems []string
-	lines := strings.Split(ledger, "\n")
-	for i, line := range lines {
-		for _, span := range claimLedgerLineCitations(line) {
-			problems = append(problems, fmt.Sprintf("line %d cites this repository by line (%s); link the section heading instead", i+1, span))
+	for i, line := range strings.Split(document, "\n") {
+		for _, citation := range lineCitation.FindAllString(line, -1) {
+			problems = append(problems, fmt.Sprintf("line %d cites by line (%s); cite the section instead", i+1, citation))
 		}
-	}
-	inBaseline, sawBaseline := false, false
-	for i, line := range lines {
-		switch strings.TrimSpace(line) {
-		case claimLedgerBaselineStart:
-			inBaseline, sawBaseline = true, true
-			continue
-		case claimLedgerBaselineEnd:
-			inBaseline = false
-			continue
-		}
-		if !inBaseline || !strings.HasPrefix(strings.TrimSpace(line), "|") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "|") {
 			continue
 		}
 		for _, cell := range strings.Split(strings.Trim(strings.TrimSpace(line), "|"), "|") {
-			if claimLedgerBaselineCellCitesLines(cell) {
-				problems = append(problems, fmt.Sprintf("line %d: a source baseline cell cites this repository by line (%s)", i+1, strings.TrimSpace(cell)))
+			cell = strings.TrimSpace(cell)
+			if !lineCitation.MatchString(cell) && (numericCell.MatchString(cell) || linesInWords.MatchString(cell)) {
+				problems = append(problems, fmt.Sprintf("line %d has a table cell with line numbers (%s); cite the section instead", i+1, cell))
 			}
 		}
-	}
-	if !sawBaseline {
-		problems = append(problems, fmt.Sprintf("no source baseline table under %q", claimLedgerBaselineStart))
 	}
 	return problems
 }
 
-// TestClaimLedgerCitesThisRepositoryBySection keeps the claim ledger's
-// citations of this repository on section headings: its lines move.
+var linesInWords = regexp.MustCompile(`(?i)\blines?\s+L?\d`)
+
+// TestCommercializationDocsCiteSections keeps the citations of the
+// commercialization documents on section headings: lines move with every edit.
 // TestMarkdownHeadingLinksResolve checks that each linked heading exists.
-func TestClaimLedgerCitesThisRepositoryBySection(t *testing.T) {
+func TestCommercializationDocsCiteSections(t *testing.T) {
 	ledger := mustRead(t, claimLedgerPath)
-	for _, problem := range claimLedgerLineProblems(ledger) {
-		t.Errorf("%s: %s", claimLedgerPath, problem)
+	for name, document := range map[string]string{claimLedgerPath: ledger, firstBuyerPath: mustRead(t, firstBuyerPath)} {
+		for _, problem := range lineCitationProblems(document) {
+			t.Errorf("%s: %s", name, problem)
+		}
 	}
 	assertContainsAll(t, "claim ledger citation rule", compactText(ledger),
-		"References into this repository cite sections, not lines, because lines move with every edit.",
-		"They were mapped from the 53 line ranges this ledger cited when it was written, at commit `6300b9591f2f5443a2bd61e05134fd5a425ad3bf`: each range is linked to the whole sections that contain it, named by their current headings.",
-		"Nine of the distinct ranges stopped inside a section, so their links are wider than the lines first cited, and a claim that cites one of them rests only on the part the range covered.",
-		"The Infrastructure Manager ranges match its commit `3c9d21b03fa5756ca853ecaaf7b0314ade647fea`",
-		"No Control Plane commit was recorded",
+		"References cite sections, never lines, because lines move with every edit.",
+		"its sections were read at its commit `9623f5c59d4290ff0e07d9ffd46b2f20e0c246aa`.",
 	)
-	if links := strings.Count(ledger, "ES [`"); links < 50 {
-		t.Errorf("%s has %d section links into this repository, want the 50 or more it cites", claimLedgerPath, links)
+	if links := strings.Count(ledger, "](../"); links < 34 {
+		t.Errorf("%s has %d links into this repository, want the 34 or more it cites", claimLedgerPath, links)
 	}
 }
 
-// TestClaimLedgerLineGuardFindsEachCitation shows that the guard above finds
-// every line citation it is meant to refuse, each one once, in any ES
-// citation of a line, and nothing else. Each case lists exactly what must be
-// found, so a guard that keeps only the first or the last citation of a line,
-// stops at the first find, keeps one span per citation, or drops repeats
-// fails here.
-func TestClaimLedgerLineGuardFindsEachCitation(t *testing.T) {
-	a, b, c := "ES [`a.md` § A](a.md#a)", "ES [`b.md` § B](b.md#b)", "ES [`c.md` § C](c.md#c)"
-	for _, tc := range []struct {
-		line string
-		want []string
-	}{
-		// One ES citation.
-		{"ES `.docs/mvp.md:40-68`", []string{"`.docs/mvp.md:40-68`"}},
-		{"ES `README.md:1`", []string{"`README.md:1`"}},
-		{"| ES `.docs/execution_lifecycle/contracts.md:77-158`; CP x |", []string{"`.docs/execution_lifecycle/contracts.md:77-158`"}},
-		{"ES `.docs/mvp.md#L40`", []string{"`.docs/mvp.md#L40`"}},
-		{a + ", `51-82`", []string{"`51-82`"}},
-		{a + ", `51–82`", []string{"`51–82`"}},
-		{a + ", `L70`", []string{"`L70`"}},
-		{a + ", `70`", []string{"`70`"}},
-		{"| ES [`x.md` § A](x.md#a) and [§ B](x.md#b), `L70` |", []string{"`L70`"}},
-		{a + " (CP compatibility), `160-228`; CP `README.md:1-12`", []string{"`160-228`"}},
-		{a + ", `51-82`, `L70`", []string{"`51-82`", "`L70`"}},
-		// Three ES citations on one line, in each of the forms that end one.
-		{a + ", `51-82`; " + b + "; " + c, []string{"`51-82`"}},
-		{a + "; " + b + ", `51-82`; " + c, []string{"`51-82`"}},
-		{a + "; " + b + "; " + c + ", `51-82`", []string{"`51-82`"}},
-		{"| " + a + ", `51-82` | " + b + " | " + c + " |", []string{"`51-82`"}},
-		{"| " + a + " | " + b + ", `51-82` | " + c + " |", []string{"`51-82`"}},
-		{"| " + a + " | " + b + " | " + c + ", `51-82` |", []string{"`51-82`"}},
-		{a + ", `51-82` CP `x.md:1` " + b + "; " + c, []string{"`51-82`"}},
-		{a + ", `51-82`; " + b + "; " + c + ", `90-95`", []string{"`51-82`", "`90-95`"}},
-		{a + ", `51-82`; " + b + ", `51-82`; " + c + ", `51-82`", []string{"`51-82`", "`51-82`", "`51-82`"}},
-		{a + ", `51-82`, `L70`; " + b + ", `README.md:3`; " + c + ", `90–95`", []string{"`51-82`", "`L70`", "`README.md:3`", "`90–95`"}},
-		// Nothing to find.
-		{"CP `README.md:1-12`", nil},
-		{"IM `.docs/commands.md:545-631`, `118-149`", nil},
-		{"ES [`.docs/mvp.md` § Explicit non-claims](../mvp.md#explicit-non-claims)", nil},
-		{"ES `AGENTS.md` section 12", nil},
-		{a + "; CP `README.md:1-12`, `118-149`", nil},
-		{"| " + a + " | IM `.docs/commands.md:545-631`, `296` |", nil},
-		{a + " and IM `.docs/commands.md:545-631`, `296`", nil},
-		{a + "; " + b + "; " + c, nil},
-	} {
-		if got := claimLedgerLineCitations(tc.line); strings.Join(got, " ") != strings.Join(tc.want, " ") || len(got) != len(tc.want) {
-			t.Errorf("claimLedgerLineCitations(%q) = %q, want %q", tc.line, got, tc.want)
-		}
-	}
-
-	for _, cell := range []string{"`229`", " 229 ", "Lines `1-229`", "Lines 1-229", "1-229", "`L12`, `L40-L68`", "`README.md:12`", "`.docs/mvp.md#L40`"} {
-		if !claimLedgerBaselineCellCitesLines(cell) {
-			t.Errorf("the source baseline check misses the cell %q", cell)
-		}
-	}
-	for _, cell := range []string{
-		"The whole file",
-		"Sections 1, 2, 3, 4 and 8",
-		"Sections 3 to 5, 7 and 10 to 12, cited by section because its lines move",
-		"[§ Primary Program Orientation](../../PLANS.md#primary-program-orientation)",
-		"`.docs/system_overview/boundaries.md`",
-	} {
-		if claimLedgerBaselineCellCitesLines(cell) {
-			t.Errorf("the source baseline check refuses the cell %q", cell)
-		}
-	}
-
-	// The whole check on small ledgers: every line is scanned, table rows and
-	// other lines alike, including the first, the last and the lines between
-	// the baseline headings; every cell of every row of the baseline table is
-	// checked, first, middle and last, and only that table; and a missing
-	// table is found.
+// TestLineCitationGuardFindsEachCitation shows that the guard above finds
+// every citation by line that it is meant to refuse, each one once, and
+// nothing else.
+func TestLineCitationGuardFindsEachCitation(t *testing.T) {
+	link := "[Lifecycle contracts § 5](../execution_lifecycle/contracts.md#5-prepare-contract)"
 	clean := strings.Join([]string{
 		"# Ledger",
-		"| C1 | claim | " + a + "; CP `README.md:1-12` |",
-		claimLedgerBaselineStart,
-		"| Source | Sections inspected | Why |",
+		"Read at commit `9623f5c59d4290ff0e07d9ffd46b2f20e0c246aa`; see `scripts/72_supported_local_setup.sh`.",
+		"The guideline 5 and the pipelines 2 and 3 are no line numbers.",
+		"| ID | Claim | Source |",
 		"| --- | --- | --- |",
-		"| `x.md` | The whole file | reason |",
-		claimLedgerBaselineEnd,
-		"| `README.md` | `1-12` | CP lines may stay |",
+		"| B1 | A cancel answers 200 | " + link + " and " + link + " |",
+		"| B2 | One profile, `static-script/default` | IM `.docs/commands.md`, \"Remote Alpha\" |",
+		"| B3 | Deadlines 5 to 10 | Sections 3 to 5, 7 and 10 to 12 |",
 	}, "\n")
-	if got := claimLedgerLineProblems(clean); len(got) != 0 {
-		t.Errorf("claimLedgerLineProblems finds %q in a clean ledger", got)
+	if got := lineCitationProblems(clean); len(got) != 0 {
+		t.Errorf("lineCitationProblems finds %q in a clean document", got)
 	}
 	dirty := strings.Join([]string{
-		"| C0 | claim | " + b + ", `1-2` |",
-		"| C1 | claim | " + a + ", `51-82`; " + b + ", `README.md:3` |",
-		"| C2 | claim | " + a + "; " + b + "; " + c + ", `L70` |",
-		claimLedgerBaselineStart,
-		"Sources: ES `x.md:5`.",
-		"| Source | Sections inspected | Why |",
-		"| --- | --- | --- |",
-		"| `x.md` | `229` | reason |",
-		"| `y.md:3` | The whole file | reason |",
-		"| `z.md` | Lines 1-229 | reason |",
-		"| `w.md` | `L12` | `1-12` |",
-		claimLedgerBaselineEnd,
-		"| `README.md` | `1-12` | CP lines may stay |",
-		"| C3 | claim | " + c + ", `90-95` |",
+		"See `README.md:1` and " + link + ".",
+		"| C1 | " + link + ", `51-82`; `x.md:3-4` | `51-82` |",
+		"| C2 | `.docs/mvp.md#L40` | `L70`, `90–95` | `7` |",
+		"| C3 | [code](../../es/api/server.go#L12-L20) | " + link + " |",
+		"| C4 | 1-229 | 12 | L12, L40-L68 |",
+		"  | C5 | Lines 1-229 | see line 7 |",
 	}, "\n")
 	want := []string{
-		"line 1 cites this repository by line (`1-2`); link the section heading instead",
-		"line 2 cites this repository by line (`51-82`); link the section heading instead",
-		"line 2 cites this repository by line (`README.md:3`); link the section heading instead",
-		"line 3 cites this repository by line (`L70`); link the section heading instead",
-		"line 5 cites this repository by line (`x.md:5`); link the section heading instead",
-		"line 14 cites this repository by line (`90-95`); link the section heading instead",
-		"line 8: a source baseline cell cites this repository by line (`229`)",
-		"line 9: a source baseline cell cites this repository by line (`y.md:3`)",
-		"line 10: a source baseline cell cites this repository by line (Lines 1-229)",
-		"line 11: a source baseline cell cites this repository by line (`L12`)",
-		"line 11: a source baseline cell cites this repository by line (`1-12`)",
+		"line 1 cites by line (`README.md:1`); cite the section instead",
+		"line 2 cites by line (`51-82`); cite the section instead",
+		"line 2 cites by line (`x.md:3-4`); cite the section instead",
+		"line 2 cites by line (`51-82`); cite the section instead",
+		"line 3 cites by line (`.docs/mvp.md#L40`); cite the section instead",
+		"line 3 cites by line (`L70`); cite the section instead",
+		"line 3 cites by line (`90–95`); cite the section instead",
+		"line 3 cites by line (`7`); cite the section instead",
+		"line 4 cites by line (](../../es/api/server.go#L12-L20)); cite the section instead",
+		"line 5 has a table cell with line numbers (1-229); cite the section instead",
+		"line 5 has a table cell with line numbers (12); cite the section instead",
+		"line 5 has a table cell with line numbers (L12, L40-L68); cite the section instead",
+		"line 6 has a table cell with line numbers (Lines 1-229); cite the section instead",
+		"line 6 has a table cell with line numbers (see line 7); cite the section instead",
 	}
-	if got := claimLedgerLineProblems(dirty); strings.Join(got, "\n") != strings.Join(want, "\n") {
-		t.Errorf("claimLedgerLineProblems on a ledger with %d line citations = %q, want %q", len(want), got, want)
+	if got := lineCitationProblems(dirty); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("lineCitationProblems = %q, want %q", got, want)
 	}
-	if got := claimLedgerLineProblems("# Ledger\n| C1 | claim | " + a + " |\n"); len(got) != 1 || !strings.Contains(got[0], "no source baseline table") {
-		t.Errorf("claimLedgerLineProblems on a ledger without a baseline table = %q, want the missing table", got)
+}
+
+// controlPlaneMentions is every place where the claim ledger and the MVP page
+// may still name the retired Control Plane, or CP: what was retired, what
+// ES never was for it, and that Infrastructure Manager still writes its
+// report for it. The first-buyer page does not name it.
+var controlPlaneMentions = map[string][]string{
+	claimLedgerPath: {
+		"belonged to claims about Control Plane, a console and orchestrator that is retired as a client of ES, or were folded into another claim.",
+		"IM still builds its profile and readiness report for Control Plane (G-19)",
+		"An IM report that does not need Control Plane.",
+	},
+	".docs/mvp.md": {
+		"Control Plane was the MVP's UI and orchestration layer when this claim was frozen. It is retired as an ES consumer",
+		"CP-owned final ES policy",
+		"semantic understanding of all Control Plane prompts",
+		"external evaluator service, CP-defined ES policy input, request-supplied policy entries",
+		"external evaluator service, CP-defined ES policy input, request-supplied policy entry path",
+		"IM's supported-local flow set up ES in a VM on a Mac for Control Plane. Both are retired",
+		"`control-plane.remote-supported-host-profile.v1` Remote Alpha profile emitter",
+		"IM still writes its Remote Alpha profile and readiness report for Control Plane; until IM changes that, the report cannot accept an ES that has no Control Plane client.",
+	},
+	firstBuyerPath: nil,
+}
+
+var controlPlaneName = regexp.MustCompile(`(?i)\bcontrol[- ]plane\b|\bCPs?\b`)
+
+// TestCommercializationDocsAreAboutES keeps the retired Control Plane, its
+// parts and its contracts out of the documents that say what ES is and may
+// claim.
+func TestCommercializationDocsAreAboutES(t *testing.T) {
+	for name, mentions := range controlPlaneMentions {
+		document := compactText(mustRead(t, name))
+		assertContainsNone(t, name, document, "Temporal", "WebAuthn", "ExecutionFlowSnapshot", "run console", "../../Control Plane/")
+		for _, mention := range mentions {
+			if strings.Count(document, mention) != 1 {
+				t.Errorf("%s has %d times, want once: %q", name, strings.Count(document, mention), mention)
+			}
+			document = strings.Replace(document, mention, "", 1)
+		}
+		if at := controlPlaneName.FindStringIndex(document); at != nil {
+			t.Errorf("%s names the retired Control Plane in a place that is not listed: ...%s", name, document[max(0, at[0]-80):min(len(document), at[1]+80)])
+		}
 	}
+	assertContainsNone(t, "commercialization documents", mustRead(t, claimLedgerPath)+mustRead(t, firstBuyerPath), "intervention")
 }
