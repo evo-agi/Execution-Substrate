@@ -143,9 +143,9 @@ func (s *Service) permitMount(ctx context.Context, run ownerpolicy.Run, mounted 
 // ownerPolicyError is the refusal of a question. The caller learns which
 // effect was refused and never what the rules say. What failed in a rule is in
 // ES's log, for the owner.
-func ownerPolicyError(err error, refused string) *Error {
+func ownerPolicyError(err error, message string) *Error {
 	if errors.Is(err, ownerpolicy.ErrNotPermitted) {
-		return &Error{Status: http.StatusForbidden, Code: codeOwnerPolicyRefused, Message: refused}
+		return &Error{Status: http.StatusForbidden, Code: codeOwnerPolicyRefused, Message: message}
 	}
 	log.Printf("es policy: refused a run: %q", err)
 	return &Error{Status: http.StatusForbidden, Code: codeOwnerPolicyRuleFailed, Message: ownerPolicyRuleFailedMessage}

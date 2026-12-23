@@ -26,7 +26,6 @@ var exampleLoaders = []struct {
 	{"egs.json", func(p string) error { _, err := egsconfig.Load(p); return err }, "signer.private_key_hex"},
 	{"es.json", func(p string) error { _, err := esconfig.Load(p); return err }, "verification.trust_model.public_key_hex"},
 	{"es.operator_and_control_plane.json", func(p string) error { _, err := esconfig.Load(p); return err }, "verification.trust_model.public_key_hex"},
-	{"es.configured_literal_policy_demo.json", func(p string) error { _, err := esconfig.Load(p); return err }, "verification.trust_model.public_key_hex"},
 }
 
 // TestExampleConfigurationsCarryOnlyKeysTheirServiceRefuses: the example

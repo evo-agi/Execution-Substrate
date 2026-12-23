@@ -26,6 +26,7 @@ import (
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
 	"execution-substrate/es/ownerpolicy"
+	"execution-substrate/es/ownerpolicy/ownerpolicytest"
 	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/knownkeys"
 )
@@ -352,6 +353,7 @@ write_env_file "$SUPPORTED_LOCAL_PROOF_DIR/env.sh"`, "bash", script)
 	if _, _, err := controlstate.Init(context.Background(), rendered.State.Dir, 0); err != nil {
 		t.Fatalf("create the installation database: %v", err)
 	}
+	ownerpolicytest.Install(t, rendered.State.Dir, ownerpolicytest.PermitEverything)
 	service, err := NewService(rendered)
 	if err != nil || service == nil || service.resultAuth == nil ||
 		service.resultAuth.storeID != auth.StoreID || service.resultAuth.keyID != auth.KeyID ||

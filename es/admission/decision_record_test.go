@@ -775,9 +775,6 @@ func TestEveryMessageThatIsNotFixedIsKnown(t *testing.T) {
 			`resolveExecutionForSubmit: reservedErr.Error()`,
 			`resolveRuntimeMounts: archiveErr.Error()`,
 			`validateRuntimeMounts: err.Error()`,
-			// A content policy's message, fixed where the policy denies
-			// (requireFixedErrors).
-			`policyDenialError: message`,
 		}
 		sortedWant := append([]string(nil), want...)
 		slices.Sort(sortedWant)
@@ -908,11 +905,10 @@ func messagesNotFixed(t *testing.T, pkg *typedProductionPackage) []string {
 }
 
 // requireFixedErrors requires that every error made in the files whose errors
-// become messages is fixed text, a format that takes in nothing but constants,
-// and that a content policy denies with a fixed message.
+// become messages is fixed text, a format that takes in nothing but constants.
 func requireFixedErrors(t *testing.T, pkg *typedProductionPackage) {
 	t.Helper()
-	made, denials := 0, 0
+	made := 0
 	for name, file := range pkg.files {
 		base := filepath.Base(name)
 		ast.Inspect(file, func(node ast.Node) bool {
@@ -920,17 +916,11 @@ func requireFixedErrors(t *testing.T, pkg *typedProductionPackage) {
 			if !ok {
 				return true
 			}
-			arguments := call.Args
-			switch called := types.ExprString(call.Fun); {
-			case called == "DenyAdmissionPolicyDecision":
-				denials++
-				arguments = call.Args[2:3]
-			case (base == "mounts.go" || base == "runtimeidentity.go") && (called == "fmt.Errorf" || called == "errors.New"):
-				made++
-			default:
+			if called := types.ExprString(call.Fun); (base != "mounts.go" && base != "runtimeidentity.go") || (called != "fmt.Errorf" && called != "errors.New") {
 				return true
 			}
-			for _, argument := range arguments {
+			made++
+			for _, argument := range call.Args {
 				if pkg.info.Types[argument].Value == nil {
 					t.Errorf("%s: a text that becomes a message takes in %s", base, types.ExprString(argument))
 				}
@@ -938,7 +928,7 @@ func requireFixedErrors(t *testing.T, pkg *typedProductionPackage) {
 			return true
 		})
 	}
-	if made < 30 || denials < 2 {
-		t.Errorf("control: read %d errors in mounts.go and runtimeidentity.go and %d denials", made, denials)
+	if made < 30 {
+		t.Errorf("control: read %d errors in mounts.go and runtimeidentity.go", made)
 	}
 }

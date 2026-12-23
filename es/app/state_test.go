@@ -18,10 +18,12 @@ import (
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
+	"execution-substrate/es/ownerpolicy/ownerpolicytest"
 )
 
 // newESStateFolder makes a folder with a new installation database, its
-// trust floor at 0, as `es state init -trust-floor 0` makes on a new host.
+// trust floor at 0, as `es state init -trust-floor 0` makes on a new host,
+// and installs an owner policy that permits everything.
 func newESStateFolder(t *testing.T) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "es-state")
@@ -31,6 +33,7 @@ func newESStateFolder(t *testing.T) string {
 	if _, _, err := controlstate.Init(context.Background(), dir, 0); err != nil {
 		t.Fatalf("make the installation database: %v", err)
 	}
+	ownerpolicytest.Install(t, dir, ownerpolicytest.PermitEverything)
 	return dir
 }
 

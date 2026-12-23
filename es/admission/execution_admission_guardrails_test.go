@@ -10637,7 +10637,7 @@ func validateReviewedStaticArchiveBoundary(admissionPkg, archivePkg, runtimePkg 
 		steps    []semanticCallDefinition
 	}{
 		{"shared reader construction", archivePkg, "", "Open", []semanticCallDefinition{{label: "gzip reader", importPath: "compress/gzip", name: "NewReader"}, {label: "tar reader", importPath: "archive/tar", name: "NewReader"}}},
-		{"policy traversal and completion", admissionPkg, "", "extractStaticScriptEntrypointText", []semanticCallDefinition{{label: "shared open", importPath: staticArchive, name: "Open"}, {label: "next entry", importPath: staticArchive, name: "Next"}, {label: "record namespace", importPath: staticArchive, name: "Add"}, {label: "verify tails", importPath: staticArchive, name: "Finish"}}},
+		{"payload traversal and completion", admissionPkg, "", "checkStaticScriptPayload", []semanticCallDefinition{{label: "shared open", importPath: staticArchive, name: "Open"}, {label: "next entry", importPath: staticArchive, name: "Next"}, {label: "record namespace", importPath: staticArchive, name: "Add"}, {label: "verify tails", importPath: staticArchive, name: "Finish"}}},
 		{"runtime traversal and completion", runtimePkg, "", "extractWorkloadArchive", []semanticCallDefinition{{label: "shared open", importPath: staticArchive, name: "Open"}, {label: "next entry", importPath: staticArchive, name: "Next"}, {label: "record namespace", importPath: staticArchive, name: "Add"}, {label: "verify tails", importPath: staticArchive, name: "Finish"}}},
 		{"shared namespace validation", archivePkg, "Namespace", "Add", []semanticCallDefinition{{label: "clean effective path", name: "CleanName"}}},
 	} {
