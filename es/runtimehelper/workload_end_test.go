@@ -48,10 +48,16 @@ func TestAWorkloadThatHadEndedBeforeTheStopEndedByItself(t *testing.T) {
 				helper, signal, timeout := make(chan error, 1), make(chan os.Signal, 1), make(chan time.Time, 1)
 				workload <- workloadErr
 				stop(helper, signal, timeout)
-				end, outcome := waitForWorkloadEnd(supervisorConfig{}, ended.Process, workload, helper, signal, timeout)
+				end, stopped, outcome := waitForWorkloadEnd(supervisorConfig{}, ended.Process, workload, helper, signal, timeout)
 				var exit *exitError
 				if end != ownershipnorm.WorkloadExited || !errors.As(outcome, &exit) || exit.code != 7 {
 					t.Fatalf("the workload's end is %q with outcome %v, want exited with its own exit code 7", end, outcome)
+				}
+				// Nomad kills the container soon after it told it to stop,
+				// however the workload ended. A signal that is still in the
+				// channel tells whoever waits next.
+				if told := len(signal) == 0 && name == "told to stop"; stopped != told {
+					t.Fatalf("stopped = %t, want %t", stopped, told)
 				}
 			}
 		})

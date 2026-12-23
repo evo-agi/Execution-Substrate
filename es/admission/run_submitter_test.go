@@ -433,6 +433,7 @@ func TestStatusAndLogsRetainTheResultForTheCheckedSubmitter(t *testing.T) {
 			if err := custody.close(); err != nil {
 				t.Fatal(err)
 			}
+			leaveStdoutRecord(t, service.cfg.Execution.StagingRootDir, locator.RunID, "alloc-1", "logs\n")
 			var gone atomic.Bool
 			var callsAfterGone atomic.Int32
 			service.nomadClient = newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -29,7 +29,7 @@ func TestAgentRuntimeProfileContractIsDocumented(t *testing.T) {
 		"- an init process, so that finished background processes do not count toward the process limit;",
 		"- every Linux capability dropped except the seven the supervisor needs to prepare the run's folders, start the workload as `10000:10000` and stop it (`chown`, `dac_override`, `fowner`, `kill`, `setgid`, `setpcap`, `setuid`), and `no-new-privileges`. The workload itself has no capability, as on every profile;",
 		"- the hard CPU limit, the memory limit and the process limit;",
-		"- Docker's own log at most 2 files of 2 MB, and Nomad's at most 10 files of 10 MB for each of stdout and stderr;",
+		"- Docker's own log at most 2 files of 256 MiB, and Nomad's at most 10 files of 10 MB for each of stdout and stderr. Docker's are that large because Docker drops its older file whether or not Nomad has copied it (section 8). They can take 512 MiB of the host's disk until the container is removed;",
 		"- a Nomad limit on the run's whole time of its `timeout_seconds` plus 600 seconds, after which Nomad stops the run even when the supervisor has not. Nomad counts from the time it creates the allocation, so pulling the image and staging count toward the 600 seconds. Nomad stops the run as on a cancel (section 9), so status then reports exit code `143`, or `137` when Nomad had to kill the container;",
 		"- a Nomad kill timeout of 30 seconds, so that a run that is told to stop has time to finish its result and the supervisor has time to hand it back (section 9);",
 		"- a constraint to Nomad 2.1.1 or later. An older Nomad could ignore a field it does not know, such as that limit; under the constraint it never starts the run.",
@@ -59,7 +59,10 @@ func TestAgentRuntimeProfileContractIsDocumented(t *testing.T) {
 		"Tranche B2 now completes fixed public operational messages, prepared-admission ordinary redaction, bounded result-retention logs, selected structured Nomad response bounds, an explicit unbounded job-summary compatibility policy, a second source-distinct control-plane-profile golden, and dedicated finite assurance.",
 		"No universal provider-response limit is selected; the logs limit is in section 8.",
 		"| `timeout_seconds` or `resources` above the owner's maximum for the runtime profile | `403` | `resource_limit_exceeded` |",
+		"| Allocation or logs not ready, or the stdout record not readable | `409` | `logs_unavailable` |",
+		"| Successful logs | `logs` | `200` | `text/plain` | stdout only; `Execution-Substrate-Logs-Complete` says whether it is complete |",
 		"| `timeout_seconds` or `resources` above the owner's maximum for the runtime profile | `:prepare`, `:submit` | `403` | JSON | `resource_limit_exceeded` |",
+		"| Logs of a run that has ended not complete, or not known to be | `logs` | `409` | JSON | `logs_incomplete` |",
 		"- A run on `agent/v1` gets no runtime identity handoff at all: none of the environment, mounts, helper or trust files this section describes (section 6, agent runtime profile). The rest of this section is about every other run.",
 		"- `agent/v1` is a bounded runtime-profile slice rule layered on the same path, without an identity and, until WI-4, without a network.",
 	)
@@ -78,9 +81,11 @@ func TestAgentRuntimeProfileStartupRefusalIsDocumented(t *testing.T) {
 // The logs and result limits hold for every runtime profile.
 func TestOutputLimitsAreDocumented(t *testing.T) {
 	assertContainsAll(t, "output limits", compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md")),
-		"- Successful Logs bytes are opaque authenticated workload output of at most 64 MiB (67,108,864 bytes), on every runtime profile. They are byte-identical, including empty bodies. ES truncates and normalizes nothing and knows no partial success: when Nomad holds more than 64 MiB of stdout, ES stops reading and answers `409 logs_too_large`.",
-		"- Nomad keeps at most 10 files of 10 MB of a run's stdout and drops the oldest, so once it has dropped one it still holds at least 90 MB. That is over the limit, so ES never returns a log whose start is missing as if it were complete. “Bounded Nomad log path” above means both the slice-bounded task/allocation selection and this limit.",
-		"| Logs longer than 64 MiB | `409` | `logs_too_large` |",
+		"Whether a log is complete is not part of this declaration; every successful logs response says it in the header `Execution-Substrate-Logs-Complete` (section 8).",
+		"- `agent/v1` is `enabled` only when submit is configured and `execution.runtime_profiles.agent.enabled=true`",
+		"- when submit configuration is present but the bounded Control Plane normal-shell profile or the agent profile is not enabled, that profile entry is disabled with `disabled_reason = \"profile_not_enabled\"`",
+		"- `Execution-Substrate-Logs-Complete: true|false`",
+		"- “Bounded Nomad log path” above means both the slice-bounded task/allocation selection and this limit.",
 		"- ES retains a result only within these limits, on every runtime profile:",
 		"| What | Limit |",
 		"| the bundle's tar archive before compression, with its headers and padding | 64 MiB (67,108,864 bytes) |",
@@ -90,6 +95,39 @@ func TestOutputLimitsAreDocumented(t *testing.T) {
 		"| The run's result is over a result limit | `409` | `result_too_large` |",
 		"| Logs longer than 64 MiB | `logs` | `409` | JSON | `logs_too_large` |",
 		"| Result over a result limit | `result` | `409` | JSON | `result_too_large` |",
+	)
+}
+
+// What makes a log complete, and what ES does with one that is not
+// (es/internal/runlog, es/admission/run_log.go, es/runtimehelper).
+func TestCompleteAndIncompleteLogsAreDocumented(t *testing.T) {
+	assertContainsAll(t, "complete and incomplete logs", compactDocSection(t, mustRead(t, ".docs/execution_lifecycle/contracts.md"), "## 8. Logs contract", "## 9."),
+		"### Complete and incomplete logs",
+		"The query parameter `allow_incomplete=true` asks for what there is of a log that ES otherwise refuses as incomplete or too large. `true` is its only value: ES refuses any other, and the parameter given twice, with `400 invalid_request`.",
+		"- Successful Logs bytes are opaque authenticated workload output of at most 64 MiB (67,108,864 bytes), on every runtime profile. They are the bytes Nomad holds, including empty bodies: ES normalizes nothing, and cuts a log at 64 MiB only for a request with `allow_incomplete=true`.",
+		"The output of a run reaches ES through Docker's log and Nomad's copy of it, and both can lose parts. Docker drops its older log file when the run prints faster than Nomad copies. Nomad stops copying within milliseconds of the container's end, and keeps at most 10 files of 10 MB of a run's stdout, of which it drops the oldest. ES therefore compares each log with what the run printed. These rules hold on every runtime profile:",
+		"- `Execution-Substrate-Logs-Complete: true` says that the run has ended and that nothing it printed is missing. `false` says that the run still goes on, or that parts of its log are missing or may be.",
+		"- While a run goes on, ES returns what there is of its log, with `false`, or refuses it with `409 logs_too_large` once it is over 64 MiB.",
+		"- Of a run that has ended, ES returns a complete log with `true`, and refuses any other: with `409 logs_too_large` when the run printed more than 64 MiB, and with `409 logs_incomplete` when parts are missing or ES cannot tell. A caller that knows nothing of incomplete logs therefore never takes one for a complete log.",
+		"- With `allow_incomplete=true`, ES returns what there is instead of either refusal, at most the first 64 MiB, with `false`. A complete log comes with `true` as before.",
+		"- ES asks Nomad once per request and does not repair a log. A part that is missing stays missing, so asking again changes neither refusal.",
+		"How ES knows what a run printed:",
+		"- The supervisor passes the run's stdout on and counts it. When the workload has ended, it writes the stdout record, `platform/stdout-record.json`, in the run's staging folder. That folder and the file belong to the platform state owner; the workload can write to neither.",
+		"- The record is one JSON object of at most 4 KiB with exactly these fields: `schema`, with `name` `execution-substrate.stdout-record` and `version` `v1`;",
+		"`allocation_id`, Nomad's ID of the start the record is about; `bytes`, how many bytes the run printed; and `ascii_sha256`, the SHA-256 in lowercase hex of the ASCII ones among them (`0x00` to `0x7f`).",
+		"- A log is complete when it has at least `bytes` bytes and its ASCII bytes have that SHA-256. Docker writes each byte that is not valid UTF-8 as U+FFFD, which takes three bytes, so a complete log can be longer than what the run printed, and only its ASCII bytes are sure to be the same.",
+		"- One loss therefore goes unnoticed: that of a part without any ASCII byte, so also without a space or a line break, when Docker made the rest of the log longer by at least as much.",
+		"- After it has written the record, the supervisor waits until Nomad's copy is complete: at most 30 seconds, at most 5 seconds in which the copy does not grow, and at most 2 seconds once Nomad has told it to stop. The run's status is `running` until then. It does not wait for the copy of more than 64 MiB, and a copy that stays incomplete does not change the run's exit code.",
+		"- The supervisor counts until every workload process has ended (section 9). When one of them cannot be killed, what it prints later can be left out, and the record does not count it then.",
+		"- A run has no record when its supervisor was killed before it could write one, for example by Nomad after its wait (section 9), or when an ES from before this rule started it. ES then answers `409 logs_incomplete`. A record about another start of the run, or one whose content is not exactly as above, counts as none.",
+		"- When ES cannot read the record, or its size, owner or mode is not as above, ES tries again up to four times, because the host's mounts can change at that moment. When that does not help, ES answers `409 logs_unavailable`.",
+		"- The record is evidence about the log and nothing else: it holds none of the output, and ES reads no lifecycle state from it.",
+		"| `allow_incomplete` given twice, or with a value other than `true` | `400` | `invalid_request` |",
+		"| Logs longer than 64 MiB, without `allow_incomplete=true` | `409` | `logs_too_large` |",
+		"| Logs of a run that has ended with parts missing, or that ES cannot tell to be complete, without `allow_incomplete=true` | `409` | `logs_incomplete` |",
+	)
+	assertContainsAll(t, "complete and incomplete logs outside their own section", compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md")),
+		"| `allow_incomplete` given twice, or with a value other than `true` | `logs`, `result` | `400` | JSON | `invalid_request` |",
 	)
 }
 
@@ -112,15 +150,16 @@ func TestAgentRuntimeProfileIsDocumentedOnThePagesItChanges(t *testing.T) {
 	}{
 		{".docs/execution_lifecycle/design.md", []string{
 			"- `agent/v1` is a second explicit opt-in runtime-profile overlay on the same path, for a program its owner does not fully trust. It exists to run one agent inside limits the owner sets, cut off from the workload-zone Vault and, until WI-4, from every network (contracts.md section 6, agent runtime profile). The profile is a separate name rather than a stricter default because the existing profiles serve callers whose runs need an identity and carry no owner limits.",
-			"Successful authenticated public Logs are opaque workload bytes of at most 64 MiB, and a longer log is refused, never cut (contracts.md section 8).",
+			"Successful authenticated public Logs are opaque workload bytes of at most 64 MiB. A longer log, or an incomplete one of a run that has ended, is refused unless the caller allows it, and is then marked as incomplete (contracts.md section 8).",
 			"- A run on `agent/v1` has none of this interaction: ES hands it no endpoint, no workload-vault metadata and no trust material, and its handoff fact says so.",
 		}},
 		{".docs/execution_lifecycle/es_execution_admission_model.md", []string{
-			"`fetchJob` remains explicitly unbounded but one-document because no rule bounds Nomad's echo of the job, which carries ES's own job fields and environment entries besides caller-environment aggregates (those are bounded by the 256 KiB `:prepare` and `:submit` request body); successful authenticated public Logs are opaque bytes of at most 64 MiB (contracts.md section 8). This is not a universal provider-response limit.",
+			"| Runtime-profile selection | `temporary compatibility edge` | `invocation.annotations[\"execution_substrate.runtime_profile\"]` plus `control-plane-normal-shell/v1` or `agent/v1` remains the current opt-in `static-script` runtime overlay.",
+			"`fetchJob` remains explicitly unbounded but one-document because no rule bounds Nomad's echo of the job, which carries ES's own job fields and environment entries besides caller-environment aggregates (those are bounded by the 256 KiB `:prepare` and `:submit` request body); successful authenticated public Logs are opaque bytes of at most 64 MiB, and say whether they are complete (contracts.md section 8). This is not a universal provider-response limit.",
 		}},
 		{".docs/execution_lifecycle/implementation.md", []string{
 			"| `es/admission/runtimeprofile.go` | Bounded runtime-profile selection, validation, image selection, non-secret profile environment metadata, and the owner's limits of `agent/v1` | Package-kind redesign, lifecycle semantics, secret brokerage | This keeps the Control Plane normal-shell runtime contract explicit without moving CP control behavior into ES |",
-			"Successful authenticated public Logs are opaque workload-output bytes of at most 64 MiB: `fetchTaskLogs` reads one byte past that at most and then answers `409 logs_too_large` (contracts.md section 8). There is no universal provider-response limit.",
+			"Successful authenticated public Logs are opaque workload-output bytes of at most 64 MiB: `fetchTaskLogs` reads one byte past that at most. For a run that has ended, `compareWithStdoutRecord` (`es/admission/run_log.go`) compares them with the record that the supervisor left of what the run printed (`es/runtimehelper/stdout_relay.go`, `es/internal/runlog`), and refuses them unless they are complete or the caller allows an incomplete log (contracts.md section 8). There is no universal provider-response limit.",
 			"- `bridge` when signed aggregate evidence execution claims carry `network_access=true`; admission admits such a run only with a workload grant whose egress lane is `unrestricted`, the only lane until WI-4, and never on `agent/v1`",
 			"- `agent/v1` executions use `execution.runtime_profiles.agent.image`, which is pinned by digest",
 			"- container restrictions, for `agent/v1` executions only (`resolvedAgentContainer` in `es/admission/resolved_execution_plan.go`, written into the job by `applyAgentContainer` in `es/admission/submit.go`): the settings, limits and Nomad version constraint of contracts.md section 6, agent runtime profile. The job of every other execution holds none of these fields",
@@ -132,17 +171,21 @@ func TestAgentRuntimeProfileIsDocumentedOnThePagesItChanges(t *testing.T) {
 		{".docs/standing_rules/execution_admission_and_custody.md", []string{
 			"Successful authenticated public Logs are opaque workload-output bytes of at most 64 MiB, the limit of `.docs/execution_lifecycle/contracts.md` section 8, and are not structured provider JSON. B2 selects no universal provider-response limit.",
 		}},
+		{".docs/supported_local_cp_consumer_runbook.md", []string{
+			"Successful logs responses also say whether the log is complete, in `Execution-Substrate-Logs-Complete`. ES refuses the log of a run that has ended with `409 logs_incomplete` when parts of it are missing (`.docs/execution_lifecycle/contracts.md`, section 8).",
+		}},
 		{".docs/system_overview/architecture.md", []string{
 			"A run on the agent runtime profile, `agent/v1`, takes no part in this flow: ES gives it no identity endpoint, no SPIRE channel and no workload-vault handoff, the supervisor starts no helper, and `authority_handoff` reports the absence of an identity (`.docs/execution_lifecycle/contracts.md`, sections 6 and 7).",
 		}},
 		{".docs/system_overview/boundaries.md", []string{
-			"Successful authenticated public Logs are opaque workload output of at most 64 MiB, and ES refuses a longer log rather than cutting it. ES selects no universal provider-response limit.",
+			"Successful authenticated public Logs are opaque workload output of at most 64 MiB. ES refuses a longer or an incomplete log of a run that has ended unless the caller allows an incomplete one, and then says so. ES selects no universal provider-response limit.",
 			"- One bounded opt-in runtime profile for agents, `agent/v1`: selected by the same annotation, realized by an ES-configured image pinned by digest, held to the owner's limits on time, CPU, memory and processes, and handed no runtime identity, no workload-zone Vault settings and, until WI-4, no network (`.docs/execution_lifecycle/contracts.md`, section 6)",
 		}},
 		{".docs/system_overview/configuration.md", []string{
 			"- `execution.runtime_profiles.agent.*` only when the agent runtime profile is enabled",
 			"- A rule's `signer_key_id` must be `verification.provenance.key_id`, the only key ES admits artifact evidence from, and its `runtime_profile` must be `static-script/default`, `control-plane-normal-shell/v1` or `agent/v1`.",
 			"- Until WI-3, ES refuses to start when a rule for `agent/v1` grants an egress lane with `reaches_workload_vault=true`. Before WI-4 that is the only kind of lane, so a rule for `agent/v1` grants none.",
+			"- Today's grants, written by the example configurations, `scripts/72_supported_local_setup.sh` and the Remote Alpha ES upgrade (`scripts/internal/remote_alpha_upgrade_es.py migrate-config`), give the lane `unrestricted` to `static-script` runs on `static-script/default` and `control-plane-normal-shell/v1`, and none to runs on `agent/v1`, for each `<prefix>` in `authorization.allowed_spiffe_path_prefixes`, where `spiffe://execution.internal/<prefix>` is both the publisher and the caller, signed with the provenance key.",
 			"- to enable the agent runtime profile, include: - `execution.runtime_profiles.agent.enabled=true` - `execution.runtime_profiles.agent.image` - `execution.runtime_profiles.agent.max_timeout_seconds` - `execution.runtime_profiles.agent.max_cpu` - `execution.runtime_profiles.agent.max_memory_mb` - `execution.runtime_profiles.agent.max_processes`",
 			"- the agent runtime profile `agent/v1` runs without a workload identity, without workload-zone Vault settings and, until WI-4, without a network; `.docs/execution_lifecycle/contracts.md`, section 6 (agent runtime profile), is its contract. When `execution.runtime_profiles.agent.enabled` is true, ES startup requires:",
 			"- `execution.runtime_profiles.agent.image`: the image, written `<name>@sha256:<64 lowercase hex digits>` without a tag; `docker image inspect --format '{{index .RepoDigests 0}}' <image>` prints this form for an image that was pulled from a registry",
@@ -154,7 +197,8 @@ func TestAgentRuntimeProfileIsDocumentedOnThePagesItChanges(t *testing.T) {
 			"- Nomad must be 2.1.1 or later: Nomad never starts an agent run on an older client, so the run stays `submitted`",
 		}},
 		{".docs/system_overview/contracts.md", []string{
-			"Successful authenticated public Logs are byte-identical opaque workload output of at most 64 MiB; ES refuses a longer log with `409 logs_too_large` and never cuts one (`.docs/execution_lifecycle/contracts.md`, section 8). ES selects no universal control-response size policy.",
+			"- `agent/v1`: opt in to the agent runtime profile",
+			"Successful authenticated public Logs are opaque workload output of at most 64 MiB, the bytes Nomad holds. ES refuses a longer log with `409 logs_too_large` and an incomplete one with `409 logs_incomplete`, unless the request has `allow_incomplete=true` (`.docs/execution_lifecycle/contracts.md`, section 8). ES selects no universal control-response size policy.",
 			"- A run on the agent runtime profile, `agent/v1`, gets no runtime identity handoff: no endpoint, no helper, no SPIRE channel and no workload-zone Vault settings (`.docs/execution_lifecycle/contracts.md`, section 6). The other invariants here are about every other run.",
 		}},
 		{".docs/system_overview/runtime_identity_handoff.md", []string{
@@ -163,9 +207,9 @@ func TestAgentRuntimeProfileIsDocumentedOnThePagesItChanges(t *testing.T) {
 		}},
 		{".runbooks/system/Governed Execution ES System Bring-Up.md", []string{
 			"- any enabled `control-plane-normal-shell/v1` or `agent/v1` profile image is present in the Docker daemon used by Nomad before submit-ready is claimed",
-			"| execution outcome after successful submit | `:submit` returned a `run_id` and the workload later reached any observable outcome, or ES refused to return its output because it is over a limit (`409 logs_too_large`, `409 result_too_large`), because the result may be incomplete (`409 result_incomplete`), or because no result can come (`409 result_lost`). | `scripts/50_lifecycle.sh` or `scripts/60_execute_loop.sh`. | Workload logs from `scripts/50_lifecycle.sh` or the per-run `logs.txt` from `scripts/60_execute_loop.sh`, plus `es.log` and `nomad.log` if the runtime handoff itself looks suspicious. | Yes.",
-			"For `409 logs_too_large` and `409 result_too_large`, asking again gives the same answer: run it again with less output, as the message says; the files of a result that is too large are still in the retained staging. For `409 result_incomplete`, the result may be incomplete: ask with `GET /v1/executions/{run_id}/result?allow_incomplete=true` to get what is there. For `409 result_lost`, the run ended without handing its files back: run it again; the files are still in the retained staging. |",
-			"- **2026-12-23:** the agent runtime profile, `agent/v1`: `submit-ready` also requires its image when it is enabled, and \"What do the failures mean?\" files `403 resource_limit_exceeded` under invalid input, `409 logs_too_large` and `409 result_too_large` under the execution outcome, and says that no grant gives such a run the network yet. The helpers' categories and next steps match. No step's commands changed; the image check is tested (`TestRuntimeProfileImageReadinessCoversTheAgentProfile`), not run end to end.",
+			"| execution outcome after successful submit | `:submit` returned a `run_id` and the workload later reached any observable outcome, or ES refused to return its output because it is over a limit (`409 logs_too_large`, `409 result_too_large`), because it cannot show that the log is complete (`409 logs_incomplete`), because the result may be incomplete (`409 result_incomplete`), or because no result can come (`409 result_lost`). | `scripts/50_lifecycle.sh` or `scripts/60_execute_loop.sh`. | Workload logs from `scripts/50_lifecycle.sh` or the per-run `logs.txt` from `scripts/60_execute_loop.sh`, plus `es.log` and `nomad.log` if the runtime handoff itself looks suspicious. | Yes.",
+			"For `409 logs_too_large` and `409 result_too_large`, asking again gives the same answer: run it again with less output, as the message says; the files of a result that is too large are still in the retained staging. For `409 logs_incomplete`, asking again gives the same answer too: to see what there is of the log, request `/v1/executions/<run_id>/logs?allow_incomplete=true`; to get all of it, run the work again with less output, or write the output to `/execution/run/result`. For `409 result_incomplete`, the result may be incomplete: ask with `GET /v1/executions/{run_id}/result?allow_incomplete=true` to get what is there. For `409 result_lost`, the run ended without handing its files back: run it again; the files are still in the retained staging. |",
+			"- **2026-12-23:** the agent runtime profile, `agent/v1`: `submit-ready` also requires its image when it is enabled, and \"What do the failures mean?\" files `403 resource_limit_exceeded` under invalid input, `409 logs_too_large`, `409 logs_incomplete` and `409 result_too_large` under the execution outcome, and says that no grant gives such a run the network yet. The helpers' categories and next steps match. No step's commands changed; the image check is tested (`TestRuntimeProfileImageReadinessCoversTheAgentProfile`), not run end to end.",
 		}},
 		{"PLANS.md", []string{
 			"- ES now also supports an opt-in agent runtime profile, `agent/v1`: one `static-script` run in a container pinned by image digest, with a read-only root and the owner's limits on time, CPU, memory and processes, and without an identity, workload-zone Vault settings, a SPIRE socket or, until WI-4, a network. Until WI-3, ES refuses to start when a workload grant gives it an egress lane that reaches the workload-zone Vault. For every profile, ES refuses logs over 64 MiB and retains no result over its result limits. The contract is `.docs/execution_lifecycle/contracts.md`, sections 5B, 6, 8 and 9.",

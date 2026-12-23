@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -66,6 +67,56 @@ func TestLifecycleHeadersExposeOutcomeEvidenceForLogsAndResult(t *testing.T) {
 	}
 }
 
+// Only allow_incomplete=true asks for a log that may have parts missing. A
+// request that says it in any other way is refused, so nobody believes to have
+// asked for the one kind of log and gets the other. Every log says what it is.
+func TestLogsReadAllowIncompleteFromTheQuery(t *testing.T) {
+	for _, test := range []struct {
+		query   string
+		allowed bool
+		refused bool
+	}{
+		{query: ""},
+		{query: "?"},
+		{query: "?other=1"},
+		{query: "?allow_incomplete=true", allowed: true},
+		{query: "?other=1&allow_incomplete=true", allowed: true},
+		{query: "?allow_incomplete=%74rue", allowed: true},
+		{query: "?allow_incomplete", refused: true},
+		{query: "?allow_incomplete=", refused: true},
+		{query: "?allow_incomplete=false", refused: true},
+		{query: "?allow_incomplete=1", refused: true},
+		{query: "?allow_incomplete=TRUE", refused: true},
+		{query: "?allow_incomplete=true&allow_incomplete=true", refused: true},
+		{query: "?allow_incomplete=true&allow_incomplete=false", refused: true},
+	} {
+		for _, complete := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s complete=%t", test.query, complete), func(t *testing.T) {
+				calls, incompleteAllowed := 0, 0
+				server := NewServer(fakeLifecycleService{
+					logsResult:        admission.ExecutionLogsResult{Complete: complete, Payload: []byte("log")},
+					logsCalls:         &calls,
+					incompleteAllowed: &incompleteAllowed,
+				}, "bootstrap", []string{"operator/local"}, func() bool { return true })
+				recorder := httptest.NewRecorder()
+				server.Handler().ServeHTTP(recorder, authorizedLifecycleRequest(http.MethodGet, "/v1/executions/run-0123456789abcdef/logs"+test.query))
+				if test.refused {
+					if recorder.Code != http.StatusBadRequest || calls != 0 ||
+						!strings.Contains(recorder.Body.String(), `"code":"invalid_request"`) ||
+						!strings.Contains(recorder.Body.String(), "allow_incomplete must be given once, as allow_incomplete=true, or left out") {
+						t.Fatalf("HTTP %d after %d calls: %s", recorder.Code, calls, recorder.Body.String())
+					}
+					return
+				}
+				if recorder.Code != http.StatusOK || recorder.Body.String() != "log" || calls != 1 || (incompleteAllowed == 1) != test.allowed {
+					t.Fatalf("HTTP %d, %q, %d calls, %d of them allow an incomplete log", recorder.Code, recorder.Body.String(), calls, incompleteAllowed)
+				}
+				assertHeader(t, recorder.Result(), "Execution-Substrate-Logs-Complete", strconv.FormatBool(complete))
+			})
+		}
+	}
+}
+
 // Only allow_incomplete=true asks for an incomplete result. A
 // request that says it in any other way is refused, so nobody believes to have
 // asked for the one kind of result and gets the other.
@@ -90,11 +141,11 @@ func TestResultReadsAllowIncompleteFromTheQuery(t *testing.T) {
 		{query: "?allow_incomplete=true&allow_incomplete=false", refused: true},
 	} {
 		t.Run(test.query, func(t *testing.T) {
-			calls, incompleteAllowedCalls := 0, 0
+			calls, incompleteAllowed := 0, 0
 			server := NewServer(fakeLifecycleService{
-				resultBundle:           admission.ExecutionResultBundle{MediaType: "application/gzip", WorkloadEnd: "timed_out", Payload: []byte("bundle")},
-				resultCalls:            &calls,
-				incompleteAllowedCalls: &incompleteAllowedCalls,
+				resultBundle:      admission.ExecutionResultBundle{MediaType: "application/gzip", WorkloadEnd: "timed_out", Payload: []byte("bundle")},
+				resultCalls:       &calls,
+				incompleteAllowed: &incompleteAllowed,
 			}, "bootstrap", []string{"operator/local"}, func() bool { return true })
 			recorder := httptest.NewRecorder()
 			server.Handler().ServeHTTP(recorder, authorizedLifecycleRequest(http.MethodGet, "/v1/executions/run-0123456789abcdef/result"+test.query))
@@ -106,8 +157,8 @@ func TestResultReadsAllowIncompleteFromTheQuery(t *testing.T) {
 				}
 				return
 			}
-			if recorder.Code != http.StatusOK || calls != 1 || (incompleteAllowedCalls == 1) != test.allowed {
-				t.Fatalf("HTTP %d, %d calls, %d of them allow an incomplete result", recorder.Code, calls, incompleteAllowedCalls)
+			if recorder.Code != http.StatusOK || calls != 1 || (incompleteAllowed == 1) != test.allowed {
+				t.Fatalf("HTTP %d, %d calls, %d of them allow an incomplete result", recorder.Code, calls, incompleteAllowed)
 			}
 			assertHeader(t, recorder.Result(), "Execution-Substrate-Workload-End", "timed_out")
 		})
@@ -1441,30 +1492,30 @@ func TestLifecycleRoutesHandAdmissionTheCallerOfTheConnection(t *testing.T) {
 }
 
 type fakeLifecycleService struct {
-	logsResult             admission.ExecutionLogsResult
-	resultBundle           admission.ExecutionResultBundle
-	resultErr              *admission.Error
-	statusResult           admission.ExecutionStatusResult
-	cancelResult           admission.ExecutionCancelResult
-	producerContract       admission.ProducerContractDeclaration
-	prepareResult          admission.PrepareResult
-	submitResult           admission.SubmitResult
-	prepareErr             *admission.Error
-	submitErr              *admission.Error
-	prepareRequestSink     *admission.PrepareRequest
-	submitRequestSink      *admission.PrepareRequest
-	prepareContextSink     *context.Context
-	submitContextSink      *context.Context
-	lifecycleContextSink   *context.Context
-	healthCalls            *int
-	producerContractCalls  *int
-	prepareCalls           *int
-	submitCalls            *int
-	statusCalls            *int
-	logsCalls              *int
-	resultCalls            *int
-	incompleteAllowedCalls *int
-	cancelCalls            *int
+	logsResult            admission.ExecutionLogsResult
+	resultBundle          admission.ExecutionResultBundle
+	resultErr             *admission.Error
+	statusResult          admission.ExecutionStatusResult
+	cancelResult          admission.ExecutionCancelResult
+	producerContract      admission.ProducerContractDeclaration
+	prepareResult         admission.PrepareResult
+	submitResult          admission.SubmitResult
+	prepareErr            *admission.Error
+	submitErr             *admission.Error
+	prepareRequestSink    *admission.PrepareRequest
+	submitRequestSink     *admission.PrepareRequest
+	prepareContextSink    *context.Context
+	submitContextSink     *context.Context
+	lifecycleContextSink  *context.Context
+	healthCalls           *int
+	producerContractCalls *int
+	prepareCalls          *int
+	submitCalls           *int
+	statusCalls           *int
+	logsCalls             *int
+	incompleteAllowed     *int
+	resultCalls           *int
+	cancelCalls           *int
 }
 
 func (f fakeLifecycleService) Health(context.Context) admission.HealthSnapshot {
@@ -1533,6 +1584,13 @@ func (f fakeLifecycleService) Logs(ctx context.Context, _ string) (admission.Exe
 	return f.logsResult, nil
 }
 
+func (f fakeLifecycleService) LogsAllowingIncomplete(ctx context.Context, runID string) (admission.ExecutionLogsResult, *admission.Error) {
+	if f.incompleteAllowed != nil {
+		*f.incompleteAllowed = *f.incompleteAllowed + 1
+	}
+	return f.Logs(ctx, runID)
+}
+
 func (f fakeLifecycleService) Result(ctx context.Context, _ string) (admission.ExecutionResultBundle, *admission.Error) {
 	if f.lifecycleContextSink != nil {
 		*f.lifecycleContextSink = ctx
@@ -1544,8 +1602,8 @@ func (f fakeLifecycleService) Result(ctx context.Context, _ string) (admission.E
 }
 
 func (f fakeLifecycleService) ResultAllowingIncomplete(ctx context.Context, runID string) (admission.ExecutionResultBundle, *admission.Error) {
-	if f.incompleteAllowedCalls != nil {
-		*f.incompleteAllowedCalls = *f.incompleteAllowedCalls + 1
+	if f.incompleteAllowed != nil {
+		*f.incompleteAllowed = *f.incompleteAllowed + 1
 	}
 	return f.Result(ctx, runID)
 }

@@ -9,6 +9,9 @@ const (
 	OutcomeHeaderProviderTerminalObserved  = "Execution-Substrate-Provider-Terminal-Observed"
 	OutcomeHeaderLifecycleProjectionSource = "Execution-Substrate-Lifecycle-Projection-Source"
 	OutcomeHeaderLifecycleProjectionRev    = "Execution-Substrate-Lifecycle-Projection-Revision"
+	// LogsHeaderComplete says on every log whether it is complete (contracts.md
+	// section 8).
+	LogsHeaderComplete = "Execution-Substrate-Logs-Complete"
 	// ResultHeaderWorkloadEnd says on every result how the run's workload
 	// ended (contracts.md section 9).
 	ResultHeaderWorkloadEnd = "Execution-Substrate-Workload-End"

@@ -169,6 +169,10 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 		// end is what the marker says, "" for no marker.
 		end   string
 		asked bool
+		// noLogCopy gives the run Nomad's log folder, but no copy of its log
+		// ever comes there. The supervisor waits 2 seconds for one after it was
+		// told to stop, and 5 otherwise.
+		noLogCopy bool
 		// atLeast and atMost bound the time from the act, or from the start
 		// without one, to the end of the run.
 		atLeast, atMost time.Duration
@@ -205,9 +209,13 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 		{name: "told to stop within 5 seconds, the workload does not end", mode: "stubborn",
 			act:      func(t *testing.T, container string) { docker(t, "stop", "--time", "5", container) },
 			exitCode: 143, end: "stopped", asked: true, atLeast: 2 * time.Second, atMost: 4 * time.Second},
+		{name: "told to stop, neither the workload ends nor its log is copied", mode: "stubborn", noLogCopy: true, act: stop,
+			exitCode: 143, end: "stopped", asked: true, atLeast: 4 * time.Second, atMost: 6 * time.Second},
 		// Then the 5 seconds it has at its time limit shrink to 2.
 		{name: "told to stop after the time limit", mode: "stubborn", options: []string{"--timeout-seconds", "2"}, act: stop, actAfter: "asked",
 			exitCode: 124, end: "timed_out", asked: true, atMost: 3500 * time.Millisecond},
+		{name: "told to stop after the time limit, the log is not copied", mode: "stubborn", noLogCopy: true, options: []string{"--timeout-seconds", "2"}, act: stop, actAfter: "asked",
+			exitCode: 124, end: "timed_out", asked: true, atLeast: 4 * time.Second, atMost: 6 * time.Second},
 
 		// But they never grow: 3 seconds after its time limit it is over.
 		{name: "told to stop just before its time to finish is over", mode: "stubborn",
@@ -278,6 +286,14 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 			}
 			for _, capability := range []string{"chown", "dac_override", "fowner", "kill", "setgid", "setpcap", "setuid"} {
 				arguments = append(arguments, "--cap-add", capability)
+			}
+			if test.noLogCopy {
+				allocation := filepath.Join(folder, "alloc")
+				if err := os.Mkdir(allocation, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				arguments = append(arguments, "--volume", allocation+":/alloc:ro",
+					"--env", "NOMAD_ALLOC_DIR=/alloc", "--env", "NOMAD_ALLOC_ID=allocation-1", "--env", "NOMAD_TASK_NAME=task")
 			}
 			options := test.options
 			if test.identity {
@@ -362,7 +378,8 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// The marker is the last thing that happens to the files.
+			// The marker is the last thing that happens to the files. Only the
+			// record of what the run printed comes later.
 			if err := filepath.WalkDir(runDir, func(path string, entry fs.DirEntry, err error) error {
 				if err != nil {
 					return err
@@ -374,7 +391,7 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 				if owner := info.Sys().(*syscall.Stat_t); int(owner.Uid) != os.Geteuid() || int(owner.Gid) != os.Getegid() {
 					t.Errorf("%s belongs to %d:%d after the run", path, owner.Uid, owner.Gid)
 				}
-				if path != platformDir && info.ModTime().After(markerInfo.ModTime()) {
+				if path != platformDir && entry.Name() != "stdout-record.json" && info.ModTime().After(markerInfo.ModTime()) {
 					t.Errorf("%s changed after the marker was written", path)
 				}
 				return nil

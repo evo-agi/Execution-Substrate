@@ -1036,7 +1036,9 @@ func TestRetainedResultReviewRepeatedTerminalObservationsReuseAuthenticatedPair(
 			if status, err := service.Status(testCallerContext(), locator.RunID); err != nil || !status.Terminal {
 				t.Fatalf("repeat status: status=%+v err=%+v", status, err)
 			}
-			if logs, err := service.Logs(testCallerContext(), locator.RunID); err != nil || string(logs.Payload) != "synthetic logs\n" {
+			// The log is compared with a record in the staging folder, which phase
+			// 1 has moved away.
+			if logs, err := service.LogsAllowingIncomplete(testCallerContext(), locator.RunID); err != nil || string(logs.Payload) != "synthetic logs\n" {
 				t.Fatalf("repeat logs: logs=%q err=%+v", logs.Payload, err)
 			}
 			if retained, err := service.retainTerminalResult(locator, testRunSubmitter); err != nil || !retained {
@@ -2058,6 +2060,7 @@ func TestIntegratedAuthenticatedRetentionPrivacyAndNoRepair(t *testing.T) {
 					t.Fatalf("terminal Status changed: result=%+v err=%+v", got, publicErr)
 				}
 			case "logs":
+				leaveStdoutRecord(t, service.cfg.Execution.StagingRootDir, runID, "alloc-1", "synthetic-log-body")
 				got, publicErr := service.Logs(testCallerContext(), runID)
 				if publicErr != nil || string(got.Payload) != "synthetic-log-body" {
 					t.Fatalf("terminal Logs changed: payload=%q err=%+v", got.Payload, publicErr)

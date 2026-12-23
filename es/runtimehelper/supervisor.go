@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"execution-substrate/es/internal/ownershipnorm"
+	"execution-substrate/es/internal/runlimit"
 	"execution-substrate/es/internal/staticarchive"
 )
 
@@ -34,9 +35,6 @@ const (
 	activePlatformTraversalDirMode = 0o711
 	activeTrustFileMode            = 0o644
 	privateDirMode                 = 0o700
-	// ES takes no longer time limit from a request (es/config,
-	// MaximumRunLimit).
-	maximumTimeoutSeconds = 1<<31 - 1
 	// How long a workload that is told to stop has to finish its result, when
 	// ES names no time (--time-to-finish-seconds). Nomad kills the container 5
 	// seconds after it told the supervisor to stop, and the files must be
@@ -50,10 +48,10 @@ const (
 	workloadGonePollInterval   = 10 * time.Millisecond
 	workloadFinishPollInterval = 100 * time.Millisecond
 	// supervisorProcs and reservedThreads are for reserveThreads. The
-	// supervisor does one thing at a time and waits for two processes, a
-	// signal and a timer beside it.
+	// supervisor does one thing at a time. Beside it, it waits for two
+	// processes, a signal and a timer, and passes on what the run prints.
 	supervisorProcs                = 2
-	reservedThreads                = 8
+	reservedThreads                = 9
 	normalizedDirMode              = 0o750
 	normalizedFileMode             = 0o640
 	normalizedExecFileMode         = 0o750
@@ -91,10 +89,28 @@ func runSupervisor(args []string) error {
 	if err := prepareRuntimeFilesystem(cfg, paths); err != nil {
 		return err
 	}
+	reserveThreads()
+	stdout, err := startStdoutRelay(os.Stdout)
+	if err != nil {
+		return err
+	}
+	signalCh := make(chan os.Signal, 1)
+	defer signal.Stop(signalCh)
 
+	stopped, outcome := superviseRun(cfg, paths, stdout.writer, signalCh)
+	if err := finishRunLog(stdout, platformDirectory(cfg), stopped, signalCh); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+	}
+	return outcome
+}
+
+// superviseRun starts the workload and returns once it has ended and the
+// supervisor has done everything for it but its log. stopped says that Nomad
+// told the supervisor to stop, and kills the container soon.
+func superviseRun(cfg supervisorConfig, paths runtimePaths, stdout *os.File, signalCh chan os.Signal) (stopped bool, outcome error) {
 	executablePath, err := os.Executable()
 	if err != nil {
-		return fmt.Errorf("resolve runtime support path: %w", err)
+		return false, fmt.Errorf("resolve runtime support path: %w", err)
 	}
 
 	// Without an identity there is no helper: its channel stays nil, which no
@@ -103,11 +119,11 @@ func runSupervisor(args []string) error {
 	stopHelper := func() {}
 	if !cfg.noIdentity {
 		helperCmd := exec.Command(executablePath, "helper")
-		helperCmd.Stdout = os.Stdout
+		helperCmd.Stdout = stdout
 		helperCmd.Stderr = os.Stderr
 		helperCmd.Env = os.Environ()
 		if err := helperCmd.Start(); err != nil {
-			return fmt.Errorf("start runtime identity helper: %w", err)
+			return false, fmt.Errorf("start runtime identity helper: %w", err)
 		}
 		helperErrCh = make(chan error, 1)
 		go func() {
@@ -121,24 +137,21 @@ func runSupervisor(args []string) error {
 
 		if err := waitForHelperReadiness(paths.endpointPath, helperErrCh); err != nil {
 			terminateProcess(helperCmd.Process)
-			return err
+			return false, err
 		}
 	}
 
 	workloadArgs := append([]string{"exec-workload", "--entrypoint", cfg.entrypoint, "--work-dir", cfg.workDir, "--"}, cfg.workloadArgv...)
 	workloadCmd := exec.Command(executablePath, workloadArgs...)
-	workloadCmd.Stdout = os.Stdout
+	workloadCmd.Stdout = stdout
 	workloadCmd.Stderr = os.Stderr
 	workloadCmd.Env = os.Environ()
 	// From here on a signal must not end the supervisor before the workload
 	// is stopped and the run's files are handed back.
-	signalCh := make(chan os.Signal, 1)
 	signal.Notify(signalCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(signalCh)
-	reserveThreads()
 	if err := workloadCmd.Start(); err != nil {
 		stopHelper()
-		return fmt.Errorf("start workload process: %w", err)
+		return false, fmt.Errorf("start workload process: %w", err)
 	}
 	workloadErrCh := make(chan error, 1)
 	go func() {
@@ -150,43 +163,17 @@ func runSupervisor(args []string) error {
 		timeoutCh = time.After(time.Duration(cfg.timeoutSeconds) * time.Second)
 	}
 
-	end, outcome := waitForWorkloadEnd(cfg, workloadCmd.Process, workloadErrCh, helperErrCh, signalCh, timeoutCh)
+	end, stopped, outcome := waitForWorkloadEnd(cfg, workloadCmd.Process, workloadErrCh, helperErrCh, signalCh, timeoutCh)
 	handBackErr := handBackRun(cfg, end)
 	stopHelper()
-	return combineWorkloadAndNormalizationError(outcome, handBackErr)
-}
-
-// reserveThreads makes the Go runtime start the threads the supervisor can need
-// until the run ends, and keep them. Threads count toward the container's
-// process limit. A workload can use that up, and the runtime ends a program
-// that needs a thread and cannot start one: the run's files would then never
-// be handed back.
-func reserveThreads() {
-	runtime.GOMAXPROCS(supervisorProcs)
-	var started, ended sync.WaitGroup
-	release := make(chan struct{})
-	started.Add(reservedThreads)
-	ended.Add(reservedThreads)
-	for range reservedThreads {
-		go func() {
-			defer ended.Done()
-			// A goroutine that waits while it is locked to its thread keeps the
-			// thread to itself, so each of them needs one of its own.
-			runtime.LockOSThread()
-			defer runtime.UnlockOSThread()
-			started.Done()
-			<-release
-		}()
-	}
-	started.Wait()
-	close(release)
-	ended.Wait()
+	return stopped, combineWorkloadAndNormalizationError(outcome, handBackErr)
 }
 
 // waitForWorkloadEnd waits until the workload's first process has ended by
 // itself, or the run has to stop and the workload has had its time to finish.
-// It returns how the workload ended and the supervisor's own outcome. The first
-// process has ended by then; others of the workload can be left.
+// It returns how the workload ended, whether Nomad has told the supervisor to
+// stop, which it can do after another end too, and the supervisor's own outcome.
+// The first process has ended by then; others of the workload can be left.
 func waitForWorkloadEnd(
 	cfg supervisorConfig,
 	workload *os.Process,
@@ -194,13 +181,11 @@ func waitForWorkloadEnd(
 	helperErrCh <-chan error,
 	signalCh <-chan os.Signal,
 	timeoutCh <-chan time.Time,
-) (ownershipnorm.WorkloadEnd, error) {
-	var end ownershipnorm.WorkloadEnd
-	var outcome error
+) (end ownershipnorm.WorkloadEnd, stopped bool, outcome error) {
 	timeToFinish := cfg.timeToFinish
 	select {
 	case workloadErr := <-workloadErrCh:
-		return workloadEndedByItself(workloadErr), workloadExitError(workloadErr)
+		return workloadEndedByItself(workloadErr), false, workloadExitError(workloadErr)
 	case helperErr := <-helperErrCh:
 		end = ownershipnorm.WorkloadIdentityLost
 		outcome = fmt.Errorf("runtime identity helper exited unexpectedly")
@@ -209,6 +194,7 @@ func waitForWorkloadEnd(
 		}
 	case sig := <-signalCh:
 		end = ownershipnorm.WorkloadStopped
+		stopped = true
 		outcome = newExitError(128+int(sig.(syscall.Signal)), fmt.Errorf("received %s", sig.String()))
 		timeToFinish = cfg.timeToFinishWhenStopped
 	case <-timeoutCh:
@@ -219,7 +205,7 @@ func waitForWorkloadEnd(
 	// before it was told to stop ended by itself.
 	select {
 	case workloadErr := <-workloadErrCh:
-		return workloadEndedByItself(workloadErr), workloadExitError(workloadErr)
+		return workloadEndedByItself(workloadErr), stopped, workloadExitError(workloadErr)
 	default:
 	}
 
@@ -235,8 +221,9 @@ func waitForWorkloadEnd(
 		case <-signalCh:
 			// Nomad now waits for the supervisor too, so the workload has no
 			// more time than after any other stop.
-			if stopped := time.Now().Add(cfg.timeToFinishWhenStopped); stopped.Before(deadline) {
-				deadline = stopped
+			stopped = true
+			if sooner := time.Now().Add(cfg.timeToFinishWhenStopped); sooner.Before(deadline) {
+				deadline = sooner
 			}
 		case <-poll.C:
 		}
@@ -244,7 +231,7 @@ func waitForWorkloadEnd(
 		// the program it started still finishes its result.
 		if firstProcessEnded {
 			if left, err := workloadProcessesLeft(); err != nil || !left {
-				return end, outcome
+				return end, stopped, outcome
 			}
 		}
 	}
@@ -252,7 +239,7 @@ func waitForWorkloadEnd(
 		_ = workload.Kill()
 		<-workloadErrCh
 	}
-	return end, outcome
+	return end, stopped, outcome
 }
 
 // workloadEndedByItself is the end of a workload that the supervisor did not
@@ -316,6 +303,33 @@ func endWorkloadProcesses() error {
 	}
 }
 
+// reserveThreads makes the Go runtime start the threads the supervisor can need
+// until the run ends, and keep them. Threads count toward the container's
+// process limit. A workload can use that up, and the runtime ends a program
+// that needs a thread and cannot start one: the run's files would then never
+// be handed back.
+func reserveThreads() {
+	runtime.GOMAXPROCS(supervisorProcs)
+	var started, ended sync.WaitGroup
+	release := make(chan struct{})
+	started.Add(reservedThreads)
+	ended.Add(reservedThreads)
+	for range reservedThreads {
+		go func() {
+			defer ended.Done()
+			// A goroutine that waits while it is locked to its thread keeps the
+			// thread to itself, so each of them needs one of its own.
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			started.Done()
+			<-release
+		}()
+	}
+	started.Wait()
+	close(release)
+	ended.Wait()
+}
+
 type supervisorConfig struct {
 	payloadArchive string
 	workDir        string
@@ -368,8 +382,8 @@ func parseSupervisorArgs(args []string) (supervisorConfig, error) {
 	if strings.TrimSpace(cfg.entrypoint) == "" {
 		return supervisorConfig{}, fmt.Errorf("--entrypoint is required")
 	}
-	if cfg.timeoutSeconds < 0 || cfg.timeoutSeconds > maximumTimeoutSeconds {
-		return supervisorConfig{}, fmt.Errorf("--timeout-seconds must be from 0 to %d", maximumTimeoutSeconds)
+	if cfg.timeoutSeconds < 0 || cfg.timeoutSeconds > runlimit.Maximum {
+		return supervisorConfig{}, fmt.Errorf("--timeout-seconds must be from 0 to %d", runlimit.Maximum)
 	}
 	if timeToFinishSeconds < 0 || timeToFinishSeconds > maximumTimeToFinishSeconds {
 		return supervisorConfig{}, fmt.Errorf("--time-to-finish-seconds must be from 0 to %d", maximumTimeToFinishSeconds)
@@ -390,6 +404,12 @@ func appendDirectoryArgument(directories *[]string) func(string) error {
 		*directories = append(*directories, value)
 		return nil
 	}
+}
+
+// platformDirectory is the folder of the run in which ES and the supervisor
+// leave each other files. The workload cannot write there.
+func platformDirectory(cfg supervisorConfig) string {
+	return filepath.Join(filepath.Dir(cfg.workDir), "platform")
 }
 
 // refuseIdentityEnvironment ends a run without an identity whose environment
@@ -420,7 +440,7 @@ func prepareRuntimeFilesystem(cfg supervisorConfig, paths runtimePaths) error {
 		}
 	}
 
-	platformDir := filepath.Join(filepath.Dir(cfg.workDir), "platform")
+	platformDir := platformDirectory(cfg)
 	if err := validateStablePlatformDir(platformDir, targetUID, targetGID); err != nil {
 		return fmt.Errorf("validate platform runtime dir: %w", err)
 	}
@@ -637,7 +657,7 @@ func postWorkloadNormalizationPhase(cfg supervisorConfig, end ownershipnorm.Work
 	if err != nil {
 		return err
 	}
-	platformDir := filepath.Join(filepath.Dir(cfg.workDir), "platform")
+	platformDir := platformDirectory(cfg)
 	if err := normalizePostWorkloadTree(platformDir, targetUID, targetGID, refuseSpecialFiles); err != nil {
 		return fmt.Errorf("normalize platform runtime dir: %w", err)
 	}

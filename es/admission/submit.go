@@ -281,10 +281,13 @@ func applyAgentContainer(job map[string]any, group map[string]any, task map[stri
 	// An init process reaps finished background processes, which would
 	// otherwise count toward the process limit until the run ends.
 	taskConfig["init"] = true
-	// Nomad's Docker driver takes these log settings only as a list of maps.
+	// Docker deletes its older log file when the newer one is full, whether or
+	// not Nomad has copied it. These sizes let Nomad fall far behind a run that
+	// prints fast. Nomad's Docker driver takes the settings only as a list of
+	// maps.
 	taskConfig["logging"] = map[string]any{
 		"type":   "json-file",
-		"config": []any{map[string]any{"max-file": "2", "max-size": "2m"}},
+		"config": []any{map[string]any{"max-file": "2", "max-size": "256m"}},
 	}
 	mounts, _ := taskConfig["mounts"].([]any)
 	taskConfig["mounts"] = append(mounts, map[string]any{

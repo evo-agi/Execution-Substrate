@@ -31,32 +31,31 @@ func (body *longBody) Read(buffer []byte) (int, error) {
 
 func (*longBody) Close() error { return nil }
 
-func TestLogsAreReturnedWholeOrRefused(t *testing.T) {
-	fetch := func(body io.ReadCloser) ([]byte, *Error) {
+func TestFetchedLogStopsAtTheLimit(t *testing.T) {
+	fetch := func(body io.ReadCloser) taskLog {
 		client := fakeNomadClientWithResponse(t, func(*http.Request) *http.Response {
 			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: body, ContentLength: -1}
 		})
-		return client.fetchTaskLogs(context.Background(), "alloc-1", nomadTaskName)
-	}
-	refusal := &Error{
-		Status:  http.StatusConflict,
-		Code:    "logs_too_large",
-		Message: "the run's logs are over 64 MiB: print less, or write the output to /execution/run/result",
+		fetched, err := client.fetchTaskLogs(context.Background(), "alloc-1", nomadTaskName)
+		if err != nil {
+			t.Fatalf("fetch: %+v", err)
+		}
+		return fetched
 	}
 
 	longest := bytes.Repeat([]byte("0123456789abcde\n"), 64<<20/16)
-	got, err := fetch(io.NopCloser(bytes.NewReader(longest)))
-	if err != nil || !bytes.Equal(got, longest) {
-		t.Fatalf("a log of exactly 64 MiB: %d bytes, %+v", len(got), err)
+	got := fetch(io.NopCloser(bytes.NewReader(longest)))
+	if got.tooLong || !bytes.Equal(got.payload, longest) {
+		t.Fatalf("a log of exactly 64 MiB: %d bytes, too long = %t", len(got.payload), got.tooLong)
 	}
-	got, err = fetch(io.NopCloser(bytes.NewReader(append(longest, 'x'))))
-	if len(got) != 0 || !reflect.DeepEqual(err, refusal) {
-		t.Fatalf("a log of 64 MiB and one byte: %d bytes, %+v, want %+v", len(got), err, refusal)
+	got = fetch(io.NopCloser(bytes.NewReader(append(longest, 'x'))))
+	if !got.tooLong || !bytes.Equal(got.payload, longest) {
+		t.Fatalf("a log of 64 MiB and one byte: %d bytes, too long = %t", len(got.payload), got.tooLong)
 	}
 	long := &longBody{}
-	got, err = fetch(long)
-	if len(got) != 0 || !reflect.DeepEqual(err, refusal) {
-		t.Fatalf("a log of 128 MiB: %d bytes, %+v, want %+v", len(got), err, refusal)
+	got = fetch(long)
+	if !got.tooLong || len(got.payload) != 64<<20 {
+		t.Fatalf("a log of 128 MiB: %d bytes, too long = %t", len(got.payload), got.tooLong)
 	}
 	if long.read != 64<<20+1 {
 		t.Fatalf("ES read %d bytes of a log of 128 MiB, want 64 MiB and one", long.read)

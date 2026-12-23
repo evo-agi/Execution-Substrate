@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	arscontract "execution-substrate/ars/contract"
+	"execution-substrate/es/internal/runlog"
 	"execution-substrate/internal/contracts/runtimeconfig"
 	"golang.org/x/sys/unix"
 )
@@ -94,7 +95,7 @@ func TestResourceLimitLedgerConstantsAndAggregateCeiling(t *testing.T) {
 		{name: "retained material ceiling", got: maxResolvedExecutionMaterialBytes, want: 168558593},
 		{name: "temporary material ceiling", got: maxResolvedExecutionTemporaryMaterialBytes, want: 262144},
 		{name: "accounted peak", got: maxResolvedExecutionAccountedPeakBytes, want: 168820737},
-		{name: "logs", got: maximumLogBytes, want: 67_108_864},
+		{name: "logs", got: runlog.MaximumBytes, want: 67_108_864},
 		{name: "result archive before compression", got: maximumResultArchiveBytes, want: 67_108_864},
 		{name: "result files and folders", got: maximumResultEntries, want: 10_000},
 		{name: "result folder levels", got: maximumResultFolderLevels, want: 128},
