@@ -37,11 +37,13 @@ method = "GET"
 body = None
 cert = None
 key = None
+connect_timeout = None
+max_time = None
 url = None
 index = 0
 while index < len(args):
     arg = args[index]
-    if arg in ("--output", "--write-out", "-X", "--data", "--cacert", "--cert", "--key", "--resolve", "-H"):
+    if arg in ("--output", "--write-out", "-X", "--data", "--cacert", "--cert", "--key", "--resolve", "-H", "--connect-timeout", "--max-time"):
         value = args[index + 1]
         if arg == "--output":
             output = value
@@ -56,6 +58,10 @@ while index < len(args):
             cert = value
         elif arg == "--key":
             key = value
+        elif arg == "--connect-timeout":
+            connect_timeout = value
+        elif arg == "--max-time":
+            max_time = value
         index += 2
         continue
     if arg == "--fail-with-body":
@@ -66,7 +72,7 @@ while index < len(args):
 
 path = "/" + url.split("://", 1)[1].split("/", 1)[1]
 with open(os.environ["STUB_CURL_LOG"], "a", encoding="utf-8") as log:
-    log.write(json.dumps({"method": method, "path": path, "body": body, "cert": cert, "key": key}) + "\n")
+    log.write(json.dumps({"method": method, "path": path, "body": body, "cert": cert, "key": key, "connect_timeout": connect_timeout, "max_time": max_time}) + "\n")
 
 if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_CURL_EXIT"):
     detail = os.environ.get("STUB_SUBMIT_STDERR", "")
@@ -123,11 +129,13 @@ const (
 )
 
 type stubCurlCall struct {
-	Method string         `json:"method"`
-	Path   string         `json:"path"`
-	Body   map[string]any `json:"body"`
-	Cert   string         `json:"cert"`
-	Key    string         `json:"key"`
+	Method         string         `json:"method"`
+	Path           string         `json:"path"`
+	Body           map[string]any `json:"body"`
+	Cert           string         `json:"cert"`
+	Key            string         `json:"key"`
+	ConnectTimeout string         `json:"connect_timeout"`
+	MaxTime        string         `json:"max_time"`
 }
 
 type clientScriptRun struct {

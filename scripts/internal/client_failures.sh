@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 
+# Every request through client_run_request has these two curl limits, so a
+# service that accepts the connection and never answers cannot make a helper
+# wait forever.
+CLIENT_CONNECT_TIMEOUT_SECONDS=10
+CLIENT_MAX_TIME_SECONDS=300
+
 CLIENT_FAILURES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLIENT_FAILURES_REPO_ROOT="$(cd "${CLIENT_FAILURES_DIR}/../.." && pwd)"
 CLIENT_TROUBLESHOOTING_RUNBOOK="${CLIENT_FAILURES_REPO_ROOT}/.runbooks/system/Governed Execution ES System Bring-Up.md"
@@ -317,6 +323,8 @@ client_run_request() {
   args=(
     --silent
     --show-error
+    --connect-timeout "${CLIENT_CONNECT_TIMEOUT_SECONDS}"
+    --max-time "${CLIENT_MAX_TIME_SECONDS}"
     --cacert "${CA_CERT}"
     --cert "${cert}"
     --key "${key}"

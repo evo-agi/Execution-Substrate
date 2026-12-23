@@ -1,6 +1,9 @@
 package scripts_test
 
 import (
+	"context"
+	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -8,7 +11,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"execution-substrate/internal/contracts/evidence"
 )
@@ -916,6 +921,122 @@ func TestSubmitScriptReportsALostAnswerMayHaveStartedARun(t *testing.T) {
 				t.Errorf("next step lacks %q: %s", tc.wantAdvice, next)
 			}
 		})
+	}
+}
+
+// copySubmitScriptWithMaxTime copies the submit helper and the files it
+// sources, with CLIENT_MAX_TIME_SECONDS lowered to maxTime, so the real
+// curl test can wait for the request limit without waiting for the
+// production limit.
+func copySubmitScriptWithMaxTime(t *testing.T, maxTime string) string {
+	t.Helper()
+	root := t.TempDir()
+	for _, rel := range []string{
+		"scripts/40_submit.sh",
+		"scripts/internal/bringup.sh",
+		"scripts/internal/client_failures.sh",
+		"scripts/internal/control_plane.sh",
+		"scripts/internal/nomad_acl.sh",
+	} {
+		body, err := os.ReadFile(repoPath(rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(body)
+		if rel == "scripts/internal/client_failures.sh" {
+			setting := regexp.MustCompile(`(?m)^CLIENT_MAX_TIME_SECONDS=[0-9]+$`)
+			if got := len(setting.FindAllString(text, -1)); got != 1 {
+				t.Fatalf("%s sets CLIENT_MAX_TIME_SECONDS on its own line %d times, want 1", rel, got)
+			}
+			text = setting.ReplaceAllString(text, "CLIENT_MAX_TIME_SECONDS="+maxTime)
+		}
+		path := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return filepath.Join(root, "scripts/40_submit.sh")
+}
+
+// With the real curl, a service that accepts the connection and never
+// answers must end the submit helper at the lowered request limit, with
+// curl's timeout exit code and the report that says the run may have started.
+func TestSubmitScriptStopsAtTheRequestMaxTimeWithRealCurl(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				<-done
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() {
+		close(done)
+		listener.Close()
+	})
+
+	ws := newClientStubWorkspace(t)
+	script := copySubmitScriptWithMaxTime(t, "1")
+	port := listener.Addr().(*net.TCPAddr).Port
+	const limit = 5 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "bash", script)
+	cmd.Dir = ws.dir
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + ws.dir,
+		"TMPDIR=" + ws.dir,
+		"LANG=C",
+		"ES_URL=http://127.0.0.1:" + strconv.Itoa(port),
+		"CA_CERT=" + filepath.Join(ws.dir, "ca.pem"),
+		"CALLER_CERT=" + filepath.Join(ws.dir, "caller-cert.pem"),
+		"CALLER_KEY=" + filepath.Join(ws.dir, "caller-key.pem"),
+		"SUBMIT_JSON=" + writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
+	}
+	// On a timeout, end the whole process group: otherwise the curl child
+	// keeps waiting and holds the output pipes open.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 2 * time.Second
+	started := time.Now()
+	output, err := cmd.CombinedOutput()
+	elapsed := time.Since(started)
+	if ctx.Err() != nil {
+		t.Fatalf("submit helper did not end within %s (%v):\n%s", limit, err, output)
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("submit helper took %s with the max time lowered to 1s:\n%s", elapsed, output)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("submit helper: %v\n%s", err, output)
+	}
+	if exitErr.ExitCode() != 28 {
+		t.Fatalf("exit code %d, want 28:\n%s", exitErr.ExitCode(), output)
+	}
+	for _, want := range []string{
+		"submit: failed\n",
+		"failure category: " + readinessCategory + "\n",
+		"message: curl: (28)",
+		"next: " + submitLostAnswerAdvice,
+		"curl stderr:\n",
+	} {
+		if !strings.Contains(string(output), want) {
+			t.Errorf("output lacks %q:\n%s", want, output)
+		}
 	}
 }
 
