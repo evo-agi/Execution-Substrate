@@ -16092,6 +16092,24 @@ func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 		"Steps 2 and 6 leave `publication.update_revision` as it is.")
 }
 
+func TestReadmeSaysPrepareLeavesMountedArtifactsUnchecked(t *testing.T) {
+	readme := compactText(mustRead(t, "README.md"))
+	assertContainsAll(t, "README prepare and mounted artifacts", readme,
+		"`prepare` runs these checks on the requested package without starting anything; `submit` runs them and then hands the run off.",
+		"For a mount, `prepare` checks only the form of the mount request: its digest, target path and declared target.",
+		"It does not look up a mounted artifact, its signature or a revocation; `submit` does.",
+	)
+	assertContainsNone(t, "README prepare and mounted artifacts", readme,
+		"`prepare` runs these checks without starting anything",
+		"`prepare` runs all the checks",
+		"`prepare` checks mounted artifacts",
+		"`prepare` checks the mounted artifacts",
+		"`prepare` checks a mounted artifact",
+		"`prepare` verifies a mounted artifact",
+		"`prepare` checks the artifact of a mount",
+	)
+}
+
 // workflowSourcing finds source or "." where a shell command starts: at the
 // start of the line, after "run:" (also with the value in quotes), after a
 // control operator, an opening bracket (; & | ( { and so $( too) or the ")"
