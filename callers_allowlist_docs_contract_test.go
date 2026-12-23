@@ -61,49 +61,33 @@ var callersDefaultClaims = []struct{ path, text string }{
 }
 
 // callersScriptDefaults are the lines of the scripts that decide which
-// callers a supported-local setup or proof allows, each with the bullet of
-// the list (its allowlist, as written there) that must name the script and
-// the words that bullet must say about it. A change to one of these lines
-// fails the test until the list says what the new line does.
+// callers the supported-local setup or the AGS upgrade allows, each with the
+// bullet of the list (its allowlist, as written there) that must name the
+// script and the words that bullet must say about it. A change to one of
+// these lines fails the test until the list says what the new line does.
 var callersScriptDefaults = []struct {
 	path, line, bullet, says string
 }{
-	{"scripts/72_supported_local_setup.sh", `ALLOW_CONTROL_PLANE_CALLER="${SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE:-0}"`, `["operator/local"]`, "`scripts/72_supported_local_setup.sh setup`\n    writes when `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE` is unset or `0`"},
-	{"scripts/72_supported_local_setup.sh", `allow_control_plane = os.environ.get("SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE", "0").strip().lower() in {"1", "true", "yes"}`, `["operator/local"]`, "`scripts/72_supported_local_setup.sh setup`\n    writes when `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE` is unset or `0`"},
-	{"scripts/72_supported_local_setup.sh", `operator_and_maybe_control_plane = ["operator/local"]`, `["operator/local"]`, "`scripts/72_supported_local_setup.sh setup`"},
-	{"scripts/72_supported_local_setup.sh", `    operator_and_maybe_control_plane.append("service/control-plane")`, `["operator/local", "service/control-plane"]`, "`scripts/72_supported_local_setup.sh setup` writes with\n    `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1`"},
-	{"scripts/72_supported_local_setup.sh", `        for prefix in operator_and_maybe_control_plane`, `["operator/local", "service/control-plane"]`, "With `1` the setup also writes\n    the ES workload grants for `service/control-plane`"},
-	{"scripts/72_supported_local_setup.sh", `    make_leaf_certificate "${PROOF_DIR}/tls" "${PROOF_DIR}/tls/runtime-ca.pem" "${PROOF_DIR}/tls/runtime-ca-key.pem" "control-plane-client" "client.control-plane" "DNS:client.control-plane,URI:spiffe://execution.internal/service/control-plane"`, `["operator/local", "service/control-plane"]`, "makes that\n    caller's client certificate"},
-	{"scripts/73_supported_local_proof.sh", `    "SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=${SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE:-1}"`, `["operator/local", "service/control-plane"]`, "`scripts/73_supported_local_proof.sh` runs: it hands the setup\n    `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1` when that variable is unset or\n    empty, and passes your value on otherwise"},
+	{"scripts/72_supported_local_setup.sh", `allowed_callers = ["operator/local"]`, `["operator/local"]`, "the AGS and ES configs that `scripts/72_supported_local_setup.sh setup`\n    writes.\n"},
 	{"scripts/internal/remote_alpha_upgrade_ags.py", `ALLOWLIST_MOVES = {"operator": "operator/local"}`, "", "the AGS upgrade\nchanges only a single-segment `operator` entry, which it turns into\n`operator/local`"},
 }
 
-// callersDecidingNames are the names whose lines decide which callers a
-// supported-local setup or proof allows: the config key that holds the
-// allowlist and the key above it, the setup's two variables and the
-// environment variable. Every line of the scripts in callersDecidingLines
-// that holds one of them must be one of that script's lines there, as often
-// as listed, so a new or changed line that names one of them fails until the
-// list in configuration.md says what it does. A line that adds a caller
-// without naming any of them, such as a key built from parts or keys copied
-// from another config by a filter, is not caught.
-var callersDecidingNames = []string{"authorization", "allowed_spiffe_path_prefixes", "operator_and_maybe_control_plane", "allow_control_plane", "ALLOW_CONTROL_PLANE_CALLER", "SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE"}
+// callersDecidingNames are the names whose lines decide which callers the
+// supported-local setup allows: the config key that holds the allowlist, the
+// key above it and the setup's variable. Every line of the scripts in
+// callersDecidingLines that holds one of them must be one of that script's
+// lines there, as often as listed, so a new or changed line that names one
+// of them fails until the list in configuration.md says what it does. A line
+// that adds a caller without naming any of them, such as a key built from
+// parts or keys copied from another config by a filter, is not caught.
+var callersDecidingNames = []string{"authorization", "allowed_spiffe_path_prefixes", "allowed_callers"}
 
 var callersDecidingLines = map[string]map[string]int{
 	"scripts/72_supported_local_setup.sh": {
-		`ALLOW_CONTROL_PLANE_CALLER="${SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE:-0}"`:                                                   1,
-		`  SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1`:                                                                                  1, // the usage text
-		`allow_control_plane = os.environ.get("SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE", "0").strip().lower() in {"1", "true", "yes"}`: 1,
-		`operator_and_maybe_control_plane = ["operator/local"]`:                                                                    1,
-		`if allow_control_plane:`: 1,
-		`    operator_and_maybe_control_plane.append("service/control-plane")`:                                                           1,
+		`allowed_callers = ["operator/local"]`: 1,
 		`    "authorization": {"allowed_spiffe_path_prefixes": ["service/execution", "service/artifact-governance", "operator/local"]},`: 1, // ARS's own allowlist
-		`    "authorization": {"allowed_spiffe_path_prefixes": operator_and_maybe_control_plane},`:                                       2, // AGS and ES
-		`        for prefix in operator_and_maybe_control_plane`:                                                                         1,
-		`  if [[ "${ALLOW_CONTROL_PLANE_CALLER}" == "1" ]]; then`:                                                                        2, // env file, certificate
-	},
-	"scripts/73_supported_local_proof.sh": {
-		`    "SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=${SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE:-1}"`: 1,
+		`    "authorization": {"allowed_spiffe_path_prefixes": allowed_callers},`:                                                        2, // AGS and ES
+		`        for prefix in allowed_callers`: 1, // ES's workload grants
 	},
 }
 
@@ -475,6 +459,11 @@ func TestCallersListCheckRefusesEachDrift(t *testing.T) {
 		changed[path] = content
 		return changed
 	}
+	withoutExample := func(path string) map[string]string {
+		changed := withExample(path, "")
+		delete(changed, path)
+		return changed
+	}
 	withScript := func(path, old, new string) map[string]string {
 		changed := map[string]string{}
 		for p, text := range scripts {
@@ -483,9 +472,16 @@ func TestCallersListCheckRefusesEachDrift(t *testing.T) {
 		changed[path] = replaced(changed[path], old, new)
 		return changed
 	}
-	const widened = `"allowed_spiffe_path_prefixes": ["operator/local", "service/control-plane"]`
-	esExample := examples[".examples/config/es.json"]
-	esWidened := strings.Replace(esExample, `"operator/local"`, `"operator/local", "service/control-plane"`, 1)
+	const operatorBullet = "- `[\"operator/local\"]`, the operator alone:"
+	const setupScript = "scripts/72_supported_local_setup.sh"
+	const policyDemo = ".examples/config/es.configured_literal_policy_demo.json"
+	widened := func(path string) string {
+		return replaced(examples[path], `"operator/local"`, `"operator/local", "service/release-bot"`)
+	}
+	// The list with the policy demo config moved to a bullet of its own.
+	demoMoved := replaced(replaced(doc,
+		"    `.examples/config/es.json` and\n    `.examples/config/es.configured_literal_policy_demo.json`, and the\n", "    `.examples/config/es.json`, and the\n"),
+		"- `user/<name>`, ", "- `[\"operator/local\", \"service/release-bot\"]`, the operator and one service:\n  - the policy demo config\n    `.examples/config/es.configured_literal_policy_demo.json`.\n- `user/<name>`, ")
 	for _, test := range []struct {
 		name     string
 		doc      string
@@ -493,34 +489,30 @@ func TestCallersListCheckRefusesEachDrift(t *testing.T) {
 		scripts  map[string]string
 		want     string
 	}{
-		{"a default example config gains the Control Plane caller", doc, withExample(".examples/config/es.json", esWidened), scripts, "names .examples/config/es.json under another allowlist"},
-		{"the policy demo config gains a caller, the list follows, the default claims do not", replaced(replaced(doc, "    `.examples/config/es.json` and\n    `.examples/config/es.configured_literal_policy_demo.json`, and the\n", "    `.examples/config/es.json`, and the\n"), "    `.examples/config/es.operator_and_control_plane.json`, which\n", "    `.examples/config/es.operator_and_control_plane.json` and\n    `.examples/config/es.configured_literal_policy_demo.json`, which\n"), withExample(".examples/config/es.configured_literal_policy_demo.json", strings.Replace(examples[".examples/config/es.configured_literal_policy_demo.json"], `"operator/local"`, `"operator/local", "service/control-plane"`, 1)), scripts, "say the default example configs allow only operator/local"},
-		{"a new example config the list does not name", doc, withExample(".examples/config/es.user_demo.json", `{"authorization": {`+widened+`}}`), scripts, "names .examples/config/es.user_demo.json 0 times"},
-		{"an example config with an allowlist no bullet holds", doc, withExample(".examples/config/ags.json", `{"authorization": {"allowed_spiffe_path_prefixes": ["operator/local", "user/alice"]}}`), scripts, "has no bullet for that allowlist"},
+		{"a default example config gains a caller", doc, withExample(".examples/config/es.json", widened(".examples/config/es.json")), scripts, "es.json allows [\"operator/local\", \"service/release-bot\"], and the callers list has no bullet for that allowlist"},
+		{"the policy demo config gains a caller, the list follows, the default claims do not", demoMoved, withExample(policyDemo, widened(policyDemo)), scripts, "say the default example configs allow only operator/local"},
+		{"the list says the policy demo config allows another caller", demoMoved, examples, scripts, "names " + policyDemo + " under another allowlist"},
+		{"a new example config the list does not name", doc, withExample(".examples/config/es.user_demo.json", `{"authorization": {"allowed_spiffe_path_prefixes": ["operator/local"]}}`), scripts, "names .examples/config/es.user_demo.json 0 times"},
+		{"an example config without an allowlist", doc, withExample(".examples/config/ags.json", `{"authorization": {}}`), scripts, ".examples/config/ags.json: no authorization.allowed_spiffe_path_prefixes"},
+		{"a default example config is gone", replaced(doc, "    `.examples/config/es.json` and\n    `.examples/config/es.configured_literal_policy_demo.json`, and the\n", "    `.examples/config/es.json`, and the\n"), withoutExample(policyDemo), scripts, policyDemo + ": no such default example config"},
 		{"the list names an example config that does not exist", replaced(doc, "`.examples/config/es.json` and", "`.examples/config/es.json`, `.examples/config/es.gone.json` and"), examples, scripts, "es.gone.json, which is no AGS or ES example config"},
 		{"the list names an example config twice", replaced(doc, "`.examples/config/es.json` and", "`.examples/config/es.json`, `.examples/config/es.json` and"), examples, scripts, "names .examples/config/es.json 2 times"},
-		{"the list moves the Control Plane configs to the operator bullet", replaced(replaced(doc, "  - the Control Plane example configs\n    `.examples/config/ags.operator_and_control_plane.json` and\n    `.examples/config/es.operator_and_control_plane.json`, which\n", "  - the Control Plane example configs, which\n"), "    bring-up configs an operator copies from them;\n", "    bring-up configs an operator copies from them, and `.examples/config/ags.operator_and_control_plane.json` and `.examples/config/es.operator_and_control_plane.json`;\n"), examples, scripts, "under another allowlist"},
-		{"the proof's default turns to 0", doc, examples, withScript("scripts/73_supported_local_proof.sh", "${SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE:-1}", "${SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE:-0}"), "scripts/73_supported_local_proof.sh: want the line"},
-		{"the proof passes the variable twice", doc, examples, withScript("scripts/73_supported_local_proof.sh", "    \"SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=${SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE:-1}\"\n", "    \"SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=${SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE:-1}\"\n    \"SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=${SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE:-1}\"\n"), "found it 2 times"},
-		{"the two bullets swap their allowlists", replaced(replaced(replaced(doc, "- `[\"operator/local\"]`, the operator alone:", "- `SWAP`, the operator alone:"), "- `[\"operator/local\", \"service/control-plane\"]`, the operator and the Control", "- `[\"operator/local\"]`, the operator and the Control"), "- `SWAP`, the operator alone:", "- `[\"operator/local\", \"service/control-plane\"]`, the operator alone:"), examples, scripts, "does not say, under"},
-		{"the setup's default turns to 1", doc, examples, withScript("scripts/72_supported_local_setup.sh", `"${SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE:-0}"`, `"${SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE:-1}"`), "scripts/72_supported_local_setup.sh: want the line"},
-		{"the setup's Python default turns to 1", doc, examples, withScript("scripts/72_supported_local_setup.sh", `os.environ.get("SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE", "0")`, `os.environ.get("SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE", "1")`), "scripts/72_supported_local_setup.sh: want the line"},
-		{"the setup adds a caller by default", doc, examples, withScript("scripts/72_supported_local_setup.sh", `operator_and_maybe_control_plane = ["operator/local"]`, `operator_and_maybe_control_plane = ["operator/local", "user/demo"]`), "scripts/72_supported_local_setup.sh: want the line"},
-		{"the AGS upgrade moves another entry", doc, examples, withScript("scripts/internal/remote_alpha_upgrade_ags.py", `ALLOWLIST_MOVES = {"operator": "operator/local"}`, `ALLOWLIST_MOVES = {"operator": "operator/local", "service": "service/control-plane"}`), "remote_alpha_upgrade_ags.py: want the line"},
-		{"the list stops saying the proof adds the Control Plane caller", replaced(doc, "`scripts/73_supported_local_proof.sh` runs: it hands the setup\n    `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1` when that variable is unset or\n    empty, and passes your value on otherwise", "`scripts/73_supported_local_proof.sh` runs with\n    `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1`"), examples, scripts, "which scripts/73_supported_local_proof.sh does"},
-		{"the list says the setup's default allows the Control Plane caller", replaced(doc, "writes when `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE` is unset or `0`", "writes when `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE` is `0`"), examples, scripts, "which scripts/72_supported_local_setup.sh does"},
-		{"a script's line moved into a paragraph after the list's bullet", replaced(doc, "    bring-up configs an operator copies from them;\n  - the AGS and ES configs that `scripts/72_supported_local_setup.sh setup`\n    writes when `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE` is unset or `0`.\n", "    bring-up configs an operator copies from them.\n\nAlso:\n  the AGS and ES configs that `scripts/72_supported_local_setup.sh setup`\n    writes when `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE` is unset or `0`.\n\n"), examples, scripts, "which scripts/72_supported_local_setup.sh does"},
+		{"the bullets swap their allowlists", replaced(replaced(replaced(doc, operatorBullet, "- `SWAP`, the operator alone:"), "- `user/<name>`, ", "- `[\"operator/local\"]`, "), "- `SWAP`, the operator alone:", "- `user/<name>`, the operator alone:"), examples, scripts, "does not say, under"},
+		{"the setup adds a caller", doc, examples, withScript(setupScript, `allowed_callers = ["operator/local"]`, `allowed_callers = ["operator/local", "user/demo"]`), setupScript + ": want the line"},
+		{"the setup sets its callers twice", doc, examples, withScript(setupScript, "allowed_callers = [\"operator/local\"]\n", "allowed_callers = [\"operator/local\"]\nallowed_callers = [\"operator/local\"]\n"), "found it 2 times"},
+		{"the setup appends a caller", doc, examples, withScript(setupScript, "allowed_callers = [\"operator/local\"]\n", "allowed_callers = [\"operator/local\"]\nallowed_callers.append(\"service/release-bot\")\n"), "is there 1 times, want 0"},
+		{"the AGS upgrade moves another entry", doc, examples, withScript("scripts/internal/remote_alpha_upgrade_ags.py", `ALLOWLIST_MOVES = {"operator": "operator/local"}`, `ALLOWLIST_MOVES = {"operator": "operator/local", "service": "service/release-bot"}`), "remote_alpha_upgrade_ags.py: want the line"},
+		{"the list stops naming the setup", replaced(doc, "    bring-up configs an operator copies from them;\n  - the AGS and ES configs that `scripts/72_supported_local_setup.sh setup`\n    writes.\n", "    bring-up configs an operator copies from them.\n"), examples, scripts, "which " + setupScript + " does"},
+		{"the list says the setup writes the operator only on request", replaced(doc, "`scripts/72_supported_local_setup.sh setup`\n    writes.\n", "`scripts/72_supported_local_setup.sh setup`\n    writes when asked to.\n"), examples, scripts, "which " + setupScript + " does"},
+		{"the setup's line moved into a paragraph after the list's bullet", replaced(doc, "    bring-up configs an operator copies from them;\n  - the AGS and ES configs that `scripts/72_supported_local_setup.sh setup`\n    writes.\n", "    bring-up configs an operator copies from them.\n\nAlso:\n  - the AGS and ES configs that `scripts/72_supported_local_setup.sh setup`\n    writes.\n\n"), examples, scripts, "which " + setupScript + " does"},
 		{"two bullets for one allowlist", replaced(doc, "- `user/<name>`, one entry more on the Remote Alpha box", "- `[\"operator/local\"]`, one entry more on the Remote Alpha box"), examples, scripts, "two bullets for [\"operator/local\"]"},
 		{"a bullet that names no allowlist", replaced(doc, "- `user/<name>`, one entry more on the Remote Alpha box", "- On the Remote Alpha box, one `user/<name>`"), examples, scripts, "does not start with its allowlist in backticks"},
 		{"no section", replaced(doc, callersSectionHeading, "## Callers\n"), examples, scripts, "want one"},
-		{"the setup appends the Control Plane caller whatever the variable says", doc, examples, withScript("scripts/72_supported_local_setup.sh", "if allow_control_plane:\n", "if True:\n"), "\"if allow_control_plane:\", which decides which callers it allows, is there 0 times"},
-		{"the setup writes one more caller into ES's allowlist", doc, examples, withScript("scripts/72_supported_local_setup.sh", "    \"authorization\": {\"allowed_spiffe_path_prefixes\": operator_and_maybe_control_plane},\n    \"dependencies\": {\n        \"artifact_registry\": {\n            \"base_url\": f\"https://127.0.0.1:{ars_port}\",\n            \"server_name\": ars_host,\n            \"client_cert_file\": str(tls_dir / \"execution-client-cert.pem\"),\n", "    \"authorization\": {\"allowed_spiffe_path_prefixes\": operator_and_maybe_control_plane + [\"user/demo\"]},\n    \"dependencies\": {\n        \"artifact_registry\": {\n            \"base_url\": f\"https://127.0.0.1:{ars_port}\",\n            \"server_name\": ars_host,\n            \"client_cert_file\": str(tls_dir / \"execution-client-cert.pem\"),\n"), "is there 1 times, want 2"},
-		{"the proof sets the variable again after the operator's value", doc, examples, withScript("scripts/73_supported_local_proof.sh", "  cmd+=(bash -s -- setup)\n", "  cmd+=(\"SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1\")\n  cmd+=(bash -s -- setup)\n"), "is there 1 times, want 0"},
-		{"the certificate's condition changes", doc, examples, withScript("scripts/72_supported_local_setup.sh", "  if [[ \"${ALLOW_CONTROL_PLANE_CALLER}\" == \"1\" ]]; then\n    make_leaf_certificate", "  if [[ \"${ALLOW_CONTROL_PLANE_CALLER}\" != \"0\" ]]; then\n    make_leaf_certificate"), "is there 1 times, want 2"},
-		{"the setup gives AGS a second authorization key", doc, examples, withScript("scripts/72_supported_local_setup.sh", "    \"signer\": ags_signer,\n}\n", "    \"signer\": ags_signer,\n    \"authorization\": dict(ars_cfg[\"authorization\"]),\n}\n"), "is there 1 times, want 0"},
-		{"the setup replaces ES's authorization before it writes the configs", doc, examples, withScript("scripts/72_supported_local_setup.sh", "# ags.json and egs.json hold this install's private signing keys, so every\n", "es_cfg[\"authorization\"] = ars_cfg[\"authorization\"]\n# ags.json and egs.json hold this install's private signing keys, so every\n"), "is there 1 times, want 0"},
-		{"the operator bullet names the proof too", replaced(doc, "  - the default example configs `.examples/config/ags.json`,\n", "  - the configs of each proof that `scripts/73_supported_local_proof.sh` runs;\n  - the default example configs `.examples/config/ags.json`,\n"), examples, scripts, "names scripts/73_supported_local_proof.sh under [\"operator/local\"]"},
-		{"the user bullet names the setup", replaced(doc, "- `user/<name>`, ", "- `user/<name>`, as `scripts/72_supported_local_setup.sh setup` writes it, "), examples, scripts, "names scripts/72_supported_local_setup.sh under user/<name>"},
+		{"the setup writes one more caller into ES's allowlist", doc, examples, withScript(setupScript, "    \"authorization\": {\"allowed_spiffe_path_prefixes\": allowed_callers},\n    \"dependencies\": {\n        \"artifact_registry\": {\n            \"base_url\": f\"https://127.0.0.1:{ars_port}\",\n            \"server_name\": ars_host,\n            \"client_cert_file\": str(tls_dir / \"execution-client-cert.pem\"),\n", "    \"authorization\": {\"allowed_spiffe_path_prefixes\": allowed_callers + [\"user/demo\"]},\n    \"dependencies\": {\n        \"artifact_registry\": {\n            \"base_url\": f\"https://127.0.0.1:{ars_port}\",\n            \"server_name\": ars_host,\n            \"client_cert_file\": str(tls_dir / \"execution-client-cert.pem\"),\n"), "is there 1 times, want 2"},
+		{"the setup gives AGS a second authorization key", doc, examples, withScript(setupScript, "    \"signer\": ags_signer,\n}\n", "    \"signer\": ags_signer,\n    \"authorization\": dict(ars_cfg[\"authorization\"]),\n}\n"), "is there 1 times, want 0"},
+		{"the setup replaces ES's authorization before it writes the configs", doc, examples, withScript(setupScript, "# ags.json and egs.json hold this install's private signing keys, so every\n", "es_cfg[\"authorization\"] = ars_cfg[\"authorization\"]\n# ags.json and egs.json hold this install's private signing keys, so every\n"), "is there 1 times, want 0"},
+		{"the setup grants network access to other callers than it allows", doc, examples, withScript(setupScript, "        for prefix in allowed_callers\n", "        for prefix in allowed_callers + [\"user/demo\"]\n"), "is there 1 times, want 0"},
+		{"the user bullet names the setup", replaced(doc, "- `user/<name>`, ", "- `user/<name>`, as `scripts/72_supported_local_setup.sh setup` writes it, "), examples, scripts, "names " + setupScript + " under user/<name>"},
 		{"a bullet without its closing backtick", replaced(doc, "- `user/<name>`, one entry more", "- `user/<name>, one entry more"), examples, scripts, "has no closing backtick"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -572,9 +564,8 @@ func TestDocsPointToTheCallersList(t *testing.T) {
 			t.Errorf("%s: holds %q %d times, want once", claim.path, claim.text, n)
 		}
 	}
-	// The sentences check 01 of PR #159 found false: the supported-local
-	// proof adds service/control-plane by default. And the old pointer's
-	// copies of the list's facts (check 02, N1).
+	// Sentences that were false when they were written (check 01 of PR #159)
+	// and the old pointer's copies of the list's facts (check 02, N1).
 	retired := []string{
 		"and so by default each proof that",
 		"adds one named caller, `spiffe://execution.internal/user/<name>`, to the AGS and ES allowlists",
