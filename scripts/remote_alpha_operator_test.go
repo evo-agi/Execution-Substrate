@@ -87,19 +87,19 @@ type remoteAlphaPrivacyRun struct {
 	elapsed  time.Duration
 }
 
-func remoteAlphaPrivacyRunner(t *testing.T) func(string, time.Duration, ...string) remoteAlphaPrivacyRun {
+func remoteAlphaPrivacyRunner(t *testing.T) func(*testing.T, string, time.Duration, ...string) remoteAlphaPrivacyRun {
 	t.Helper()
-	root := t.TempDir()
-	shimDir := filepath.Join(root, "effect-shims")
+	shimDir := filepath.Join(t.TempDir(), "effect-shims")
 	if err := os.Mkdir(shimDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"ssh", "scp", "sudo", "mktemp", "python3", "dirname", "cp", "rm", "chmod", "install", "tee", "curl", "bash"} {
 		writeExecutable(t, shimDir, name, "#!/bin/sh\nprintf 'effect\\n' >> \"$ES_OPERATOR_EFFECT_SENTINEL\"\nexit 97\n")
 	}
-	sentinel := filepath.Join(root, "effect-sentinel")
-	return func(locale string, limit time.Duration, args ...string) remoteAlphaPrivacyRun {
+	return func(t *testing.T, locale string, limit time.Duration, args ...string) remoteAlphaPrivacyRun {
 		t.Helper()
+		root := t.TempDir()
+		sentinel := filepath.Join(root, "effect-sentinel")
 		ctx, cancel := context.WithTimeout(context.Background(), limit)
 		defer cancel()
 		scriptPath := remoteAlphaOperatorScriptPath()
@@ -824,7 +824,7 @@ func TestRemoteAlphaOperatorByteStableUnicodeDelimiterMatrix(t *testing.T) {
 					t.Run(surface+"/"+boundary.name+"/"+family.name+"/"+locale, func(t *testing.T) {
 						t.Parallel()
 						value := family.before + boundary.value + "=" + marker
-						result := run(locale, 60*time.Second, remoteAlphaPrintValueArgs(surface, value)...)
+						result := run(t, locale, 60*time.Second, remoteAlphaPrintValueArgs(surface, value)...)
 						assertRemoteAlphaPrivacyRefusal(t, result, marker)
 					})
 				}
@@ -840,7 +840,7 @@ func TestRemoteAlphaOperatorLinearCompleteTokenMatrix(t *testing.T) {
 	for _, fragments := range []int{1024, 2048, 4096} {
 		t.Run(fmt.Sprintf("benign_%d", fragments), func(t *testing.T) {
 			value := "ordinary" + strings.Repeat("--not-sensitive-option", fragments)
-			result := run("C", 5*time.Second, remoteAlphaPrintValueArgs("print-refresh-command", value)...)
+			result := run(t, "C", 5*time.Second, remoteAlphaPrintValueArgs("print-refresh-command", value)...)
 			t.Logf("benign fragments=%d bytes=%d elapsed_ms=%d timeout=%t", fragments, len(value), result.elapsed.Milliseconds(), result.timedOut)
 			if result.timedOut || result.err != nil || result.stderr != "" || !strings.Contains(result.stdout, value) {
 				t.Fatal("long benign print value did not complete with ordinary print behavior before five seconds")
@@ -853,7 +853,7 @@ func TestRemoteAlphaOperatorLinearCompleteTokenMatrix(t *testing.T) {
 		{"end", strings.Repeat("--not-sensitive-option", 4096) + "--api-key=" + marker},
 	} {
 		t.Run("secret_"+placement.name, func(t *testing.T) {
-			result := run("C", 5*time.Second, remoteAlphaPrintValueArgs("print-refresh-command", placement.value)...)
+			result := run(t, "C", 5*time.Second, remoteAlphaPrintValueArgs("print-refresh-command", placement.value)...)
 			t.Logf("secret placement=%s bytes=%d elapsed_ms=%d timeout=%t", placement.name, len(placement.value), result.elapsed.Milliseconds(), result.timedOut)
 			assertRemoteAlphaPrivacyRefusal(t, result, marker)
 		})
@@ -882,7 +882,7 @@ func TestRemoteAlphaOperatorByteStableFalsePositiveMatrix(t *testing.T) {
 			for _, item := range values {
 				t.Run(surface+"/"+locale+"/"+item.name, func(t *testing.T) {
 					t.Parallel()
-					result := run(locale, 60*time.Second, remoteAlphaPrintValueArgs(surface, item.value)...)
+					result := run(t, locale, 60*time.Second, remoteAlphaPrintValueArgs(surface, item.value)...)
 					if result.timedOut || result.err != nil || result.stderr != "" || !strings.Contains(result.stdout, item.value) {
 						t.Fatal("documented ordinary value did not preserve effect-free print behavior")
 					}
