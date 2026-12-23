@@ -108,6 +108,86 @@ func TestReleaseReturnsAPortToItsPart(t *testing.T) {
 	}
 }
 
+func TestReleaseRefusesAPortThatIsNotHandedOut(t *testing.T) {
+	port, err := ReserveValue(ownTests)
+	if err != nil {
+		t.Fatalf("reserve port: %v", err)
+	}
+	Release(t, ownTests, port)
+	recorder := &releaseRecorder{TB: t}
+	Release(recorder, ownTests, port)
+	if recorder.fatal == "" || !strings.Contains(recorder.fatal, fmt.Sprintf("port %d", port)) || !strings.Contains(recorder.fatal, "not handed out") {
+		t.Fatalf("releasing port %d twice: Release reported %q, want an error naming port %d that is not handed out", port, recorder.fatal, port)
+	}
+}
+
+func TestReleaseLeavesOtherHandedOutPortsAlone(t *testing.T) {
+	first, err := ReserveValue(ownTests)
+	if err != nil {
+		t.Fatalf("reserve first port: %v", err)
+	}
+	second, err := ReserveValue(ownTests)
+	if err != nil {
+		t.Fatalf("reserve second port: %v", err)
+	}
+	if first == second {
+		t.Fatalf("ReserveValue handed out port %d twice", first)
+	}
+	Release(t, ownTests, first)
+	if got, err := reserveTestPortIn(second, second+1, 0); err == nil {
+		t.Fatalf("releasing port %d also released port %d, which was handed out as %d again", first, second, got)
+	}
+}
+
+func TestReleaseAcceptsTheLowestPortOfAPart(t *testing.T) {
+	port := ownTests.low
+	testPorts.Lock()
+	testPorts.handedOut[port] = true
+	testPorts.Unlock()
+	defer func() {
+		testPorts.Lock()
+		delete(testPorts.handedOut, port)
+		testPorts.Unlock()
+	}()
+	Release(t, ownTests, port)
+	testPorts.Lock()
+	handedOut := testPorts.handedOut[port]
+	testPorts.Unlock()
+	if handedOut {
+		t.Fatalf("Release left the lowest port %d of %v handed out", port, ownTests)
+	}
+}
+
+// TestReleaseRefusesAPartOfAnotherPackage checks that Release asks on behalf
+// of its caller, not of the part it is given.
+func TestReleaseRefusesAPartOfAnotherPackage(t *testing.T) {
+	port, err := reserveTestPortIn(Scripts.low, Scripts.high, 0)
+	if err != nil {
+		t.Fatalf("reserve port from %v: %v", Scripts, err)
+	}
+	recorder := &releaseRecorder{TB: t}
+	Release(recorder, Scripts, port)
+	if recorder.fatal == "" || !strings.Contains(recorder.fatal, "belongs to the tests of "+Scripts.owner) {
+		t.Fatalf("Release(%v, %d) from internal/testports reported %q, want the refusal of another package's part", Scripts, port, recorder.fatal)
+	}
+	if got, err := reserveTestPortIn(port, port+1, 0); err == nil {
+		t.Fatalf("a refused Release released port %d, which was handed out again as %d", port, got)
+	}
+}
+
+// releaseRecorder stands in for the testing.TB of Release, so that a test can
+// see what Release reports instead of ending the test.
+type releaseRecorder struct {
+	testing.TB
+	fatal string
+}
+
+func (recorder *releaseRecorder) Helper() {}
+
+func (recorder *releaseRecorder) Fatalf(format string, args ...any) {
+	recorder.fatal = fmt.Sprintf(format, args...)
+}
+
 func TestReleaseRefusesARangeOfAnotherPackageOrAPortOutsideIt(t *testing.T) {
 	port, err := ReserveValue(ownTests)
 	if err != nil {
