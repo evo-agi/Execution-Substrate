@@ -314,100 +314,6 @@ func exampleWorkloadGrantsFor(t *testing.T, prefixes ...any) map[string]any {
 	return policy
 }
 
-// An es.json that an earlier upgrade already moved to HTTPS still has the
-// retired runtime profile's config and a grant for it beside each default
-// one. Current ES refuses it; migrate-config takes exactly those out, and ES
-// accepts the result.
-func TestRemoteAlphaUpgradeESMigrateConfigDropsTheRetiredRuntimeProfile(t *testing.T) {
-	helper := buildESConfigCheck(t)
-	after := exampleESConfig(t)
-	after["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": []any{"operator/local", "service/release-bot"}}
-	after["admission_policy"] = exampleWorkloadGrantsFor(t, "operator/local", "service/release-bot")
-	after["nomad"].(map[string]any)["server_spki_sha256"] = upgradeTestPin
-	clone := func() map[string]any {
-		data, err := json.Marshal(after)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var doc map[string]any
-		if err := json.Unmarshal(data, &doc); err != nil {
-			t.Fatal(err)
-		}
-		return doc
-	}
-	grantsOf := func(doc map[string]any) map[string]any {
-		return doc["admission_policy"].(map[string]any)["workload_grants"].(map[string]any)
-	}
-	addRetiredGrants := func(doc map[string]any) {
-		var rules []any
-		for _, rule := range grantsOf(doc)["rules"].([]any) {
-			rules = append(rules, rule, retiredProfileGrant(rule.(map[string]any)))
-		}
-		grantsOf(doc)["rules"] = rules
-	}
-	const config, grants = `"execution.runtime_profiles.control_plane_normal_shell (removed)"`, `"admission_policy.workload_grants.rules (grants for the retired profile removed)"`
-	for _, c := range []struct {
-		name    string
-		edit    func(map[string]any)
-		changes string
-		refusal string
-	}{
-		{"config and grants", func(doc map[string]any) { addRetiredRuntimeProfile(doc); addRetiredGrants(doc) }, config + ", " + grants, ""},
-		{"config only", addRetiredRuntimeProfile, config, ""},
-		{"grants only", addRetiredGrants, grants, ""},
-		{"another grant", func(doc map[string]any) {
-			addRetiredGrants(doc)
-			other := maps.Clone(grantsOf(doc)["rules"].([]any)[0].(map[string]any))
-			other["id"], other["artifact_type"] = "another", "static-service"
-			grantsOf(doc)["rules"] = append(grantsOf(doc)["rules"].([]any), other)
-		}, "", "already has an admission_policy other than the workload grants this upgrade writes"},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			dir := t.TempDir()
-			oldPath, newPath := filepath.Join(dir, "old.json"), filepath.Join(dir, "new.json")
-			old := clone()
-			c.edit(old)
-			writeJSONFile(t, oldPath, old)
-			refuses := exec.Command(helper, oldPath)
-			refuses.Dir = dir
-			if out, err := refuses.CombinedOutput(); err == nil && c.name != "another grant" {
-				t.Fatalf("current ES accepts the config before the migration, so this row proves nothing: %s", out)
-			}
-			stdout, stderr, code := runUpgradeESPython(t, "migrate-config", "--input", oldPath, "--output", newPath, "--spki-sha256", upgradeTestPin)
-			if c.refusal != "" {
-				if code != 1 || !strings.Contains(stderr, c.refusal) {
-					t.Fatalf("exit %d, stderr %q, want a refusal with %q", code, stderr, c.refusal)
-				}
-				if _, err := os.Lstat(newPath); !os.IsNotExist(err) {
-					t.Fatalf("a refused migration wrote its output: %v", err)
-				}
-				return
-			}
-			if code != 0 || strings.TrimSpace(stdout) != `{"changes": [`+c.changes+`]}` {
-				t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
-			}
-			data, err := os.ReadFile(newPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var migrated map[string]any
-			if err := json.Unmarshal(data, &migrated); err != nil {
-				t.Fatal(err)
-			}
-			want, _ := json.Marshal(after)
-			got, _ := json.Marshal(migrated)
-			if !bytes.Equal(want, got) {
-				t.Fatalf("migrated es.json\n%s\nwant\n%s", got, want)
-			}
-			accepts := exec.Command(helper, newPath)
-			accepts.Dir = dir
-			if out, err := accepts.CombinedOutput(); err != nil {
-				t.Fatalf("ES refuses the migrated config: %v %s", err, out)
-			}
-		})
-	}
-}
-
 // The migration takes out the retired profile's config and leaves the config
 // of any other profile as it is, for ES's own config check to judge.
 func TestRemoteAlphaUpgradeESMigrateConfigKeepsAnotherProfilesConfig(t *testing.T) {
@@ -461,6 +367,7 @@ func TestRemoteAlphaUpgradeESMigrateConfigRefusesWhatItWasNotWrittenFor(t *testi
 			paths = append(paths, prefix)
 		}
 	}
+	delete(doc["execution"].(map[string]any), "runtime_profiles")
 	walk("", doc)
 	if err := os.WriteFile(expectedPaths, []byte(strings.Join(paths, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -480,6 +387,8 @@ func TestRemoteAlphaUpgradeESMigrateConfigRefusesWhatItWasNotWrittenFor(t *testi
 	}
 	nomad := func(d map[string]any) map[string]any { return d["nomad"].(map[string]any) }
 	run("expected shape", func(map[string]any) {}, upgradeTestPin, 0, "")
+	// The retired profile's keys do not count: they are taken out anyway.
+	run("without the retired profile", func(d map[string]any) { delete(d["execution"].(map[string]any), "runtime_profiles") }, upgradeTestPin, 0, "")
 	run("unexpected key", func(d map[string]any) { d["http"].(map[string]any)["extra"] = 1 }, upgradeTestPin, 1, "unexpected ['http.extra']")
 	run("missing key", func(d map[string]any) { delete(nomad(d), "datacenter") }, upgradeTestPin, 1, "missing ['nomad.datacenter']")
 	run("no nomad", func(d map[string]any) { delete(d, "nomad") }, upgradeTestPin, 1, "no nomad.base_url")

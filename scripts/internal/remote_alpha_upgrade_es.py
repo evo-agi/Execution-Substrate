@@ -27,12 +27,17 @@ host steps:
                   before anything stops, a backup whose es.json would leave
                   ES trusting a CA without its namespace binding or would
                   admit a user name again, or that holds a client CA file
+  drop-retired-profile
+                  (root) back up the installed es.json and take the runtime
+                  profile current ES no longer has out of it, with the
+                  workload grants for that profile and nothing else
 
 and the host-independent pieces they are built on:
 
-  migrate-config  add the Nomad TLS keys and today's workload grants
-                  current ES requires to the box's es.json, and take out
-                  the runtime profile current ES no longer has
+  migrate-config  turn an es.json that reaches Nomad over plain HTTP into
+                  the one current ES needs: add the Nomad TLS keys and
+                  today's workload grants, and take the retired runtime
+                  profile out
   provision-key   create the retained-result key file, or accept an
                   existing one that already meets ES's rules (check and
                   apply use it to verify the key the first upgrade made)
@@ -41,9 +46,9 @@ and the host-independent pieces they are built on:
   restore         put every file of such a backup back exactly, with the
                   same refusal as rollback
 
-apply, rollback and restore hold the user identity helper's lock from their
-first read of es.json to their last write, and refuse while another run holds
-it.
+apply, rollback, restore and drop-retired-profile hold the user identity
+helper's lock from their first read of es.json to their last write, and refuse
+while another run holds it.
 
 Everything refuses what it does not recognise rather than guess. Nothing
 prints key or token material.
@@ -163,10 +168,15 @@ def migrate_config(doc, spki_sha256, expected_source_paths=None):
     one reaches it at the HTTPS address, trusting only Nomad's CA for
     Nomad's server name, and pins spki_sha256, the SHA-256 of the server
     certificate's public key. When expected_source_paths is given, the
-    input's key paths must equal it exactly, so an es.json with any key this
-    upgrade was not written for is refused. A document that already carries
-    exactly these values is returned unchanged with no changes; one that
-    carries other values is refused."""
+    input's key paths, the retired runtime profile's aside, must equal it
+    exactly, so an es.json with any key this upgrade was not written for is
+    refused.
+
+    A document that already reaches Nomad over HTTPS is never changed: it is
+    returned as it is when it carries exactly the values above and today's
+    workload grants, and refused otherwise. The ES that reads such a document
+    enforces grants, so a grant added there would give a caller a network it
+    does not have."""
     if not isinstance(doc, dict):
         raise Refusal("es.json is not a JSON object")
     if not valid_spki(spki_sha256):
@@ -178,19 +188,26 @@ def migrate_config(doc, spki_sha256, expected_source_paths=None):
     target = {"base_url": nomad_https_addr(), "server_name": NOMAD_SERVER_NAME,
               "root_ca_file": NOMAD_CA_FILE, "server_spki_sha256": spki_sha256}
     if any(key in nomad for key in NOMAD_TLS_KEYS):
-        if all(nomad.get(key) == value for key, value in target.items()):
-            new_doc, retired_changes = drop_retired_runtime_profile(doc)
-            new_doc, grant_changes = add_workload_grants(new_doc)
-            return new_doc, [*retired_changes, *grant_changes]
-        raise Refusal(
-            "es.json already has Nomad TLS settings with other values; "
-            "it was changed by something other than this upgrade"
-        )
+        if not all(nomad.get(key) == value for key, value in target.items()):
+            raise Refusal(
+                "es.json already has Nomad TLS settings with other values; "
+                "it was changed by something other than this upgrade"
+            )
+        if drop_retired_runtime_profile(doc)[1]:
+            raise Refusal(f"es.json still has the retired runtime profile {RETIRED_RUNTIME_PROFILE}; "
+                          "drop-retired-profile takes it out")
+        if "admission_policy" not in doc:
+            raise Refusal(
+                "es.json already reaches Nomad over HTTPS and has no workload grants, and this upgrade writes them only "
+                "when it moves es.json to HTTPS; the owner adds one by hand for a run that should have the network"
+            )
+        return add_workload_grants(doc)
     if nomad["base_url"] != nomad_http_addr():
         raise Refusal(f"es.json's nomad.base_url is {nomad['base_url']!r}, not {nomad_http_addr()!r}")
 
+    new_doc, retired_changes = drop_retired_runtime_profile(doc)
     if expected_source_paths is not None:
-        found = leaf_paths(doc)
+        found = leaf_paths(new_doc)
         expected = set(expected_source_paths)
         if found != expected:
             raise Refusal(
@@ -203,38 +220,38 @@ def migrate_config(doc, spki_sha256, expected_source_paths=None):
     for key in NOMAD_TLS_KEYS:
         new_nomad = insert_after(new_nomad, after, key, target[key])
         after = key
-    new_doc = dict(doc)
-    new_doc["nomad"] = new_nomad
-    new_doc, retired_changes = drop_retired_runtime_profile(new_doc)
-    new_doc, grant_changes = add_workload_grants(new_doc)
+    new_doc, grant_changes = add_workload_grants(dict(new_doc, nomad=new_nomad))
     return new_doc, ["nomad.base_url", *[f"nomad.{key}" for key in NOMAD_TLS_KEYS], *retired_changes, *grant_changes]
 
 
 # The runtime profile ES had for a retired agent, Codex, and the execution
 # config it read. Current ES refuses an es.json that still has the config
-# block or a workload grant for the profile, so the migration takes both out.
+# block or a workload grant for the profile, so the migration takes both out,
+# and drop-retired-profile does it on a box that is already on HTTPS.
 RETIRED_RUNTIME_PROFILE = "control-plane-normal-shell/v1"
-RETIRED_RUNTIME_PROFILE_PATHS = tuple(
-    f"execution.runtime_profiles.control_plane_normal_shell.{field}"
-    for field in ("codex_cli_path", "credential_vault_secret_field", "credential_vault_secret_path", "enabled", "image"))
 
 
 def drop_retired_runtime_profile(doc):
     """Return (new_doc, changes): doc without the retired runtime profile's
     config and without the workload grants for it. The config of any other
-    profile stays; ES's own config check judges it."""
+    profile stays; ES's own config check judges it. A runtime_profiles that
+    holds no profile goes too: current ES refuses the key itself."""
     changes = []
     execution = doc.get("execution")
-    profiles = execution.get("runtime_profiles") if isinstance(execution, dict) else None
-    if isinstance(profiles, dict) and "control_plane_normal_shell" in profiles:
-        execution, profiles = dict(execution), dict(profiles)
-        del profiles["control_plane_normal_shell"]
-        if profiles:
-            execution["runtime_profiles"] = profiles
-        else:
-            del execution["runtime_profiles"]
-        doc = dict(doc, execution=execution)
-        changes.append("execution.runtime_profiles.control_plane_normal_shell (removed)")
+    if isinstance(execution, dict) and "runtime_profiles" in execution:
+        profiles = execution["runtime_profiles"]
+        kept = profiles
+        if profiles is None or profiles == {}:
+            kept = None
+            changes.append("execution.runtime_profiles (held no profile, removed)")
+        elif isinstance(profiles, dict) and "control_plane_normal_shell" in profiles:
+            kept = {name: config for name, config in profiles.items() if name != "control_plane_normal_shell"}
+            changes.append("execution.runtime_profiles.control_plane_normal_shell (removed)")
+        if changes:
+            execution = dict(execution, runtime_profiles=kept)
+            if not kept:
+                del execution["runtime_profiles"]
+            doc = dict(doc, execution=execution)
     policy = doc.get("admission_policy")
     grants = policy.get("workload_grants") if isinstance(policy, dict) else None
     rules = grants.get("rules") if isinstance(grants, dict) else None
@@ -309,11 +326,6 @@ def add_workload_grants(doc):
         "es.json already has an admission_policy other than the workload grants this upgrade writes; "
         "it was changed by something other than this upgrade"
     )
-
-
-def workload_grant_paths(doc):
-    """The key paths today's workload grants add to doc."""
-    return leaf_paths({"admission_policy": {"workload_grants": today_workload_grants(doc)}})
 
 
 def render_json(doc):
@@ -696,7 +708,8 @@ def take_user_identity_lock():
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         os.close(fd)
-        raise Refusal(f"another apply, rollback or restore of this upgrade, a run of the user identity helper "
+        raise Refusal(f"another apply, rollback, restore or drop-retired-profile of this upgrade, a run of the user "
+                      f"identity helper "
                       f"(scripts/remote_alpha_user_identity.sh), of the signing key rotation "
                       f"(scripts/remote_alpha_rotate_signing_keys.sh), of the AGS upgrade "
                       f"(scripts/remote_alpha_upgrade_ags.sh) or of the recovery reissue, or a shell "
@@ -894,7 +907,8 @@ PLACEHOLDER_PIN = "0" * 64
 BOX_ES_COMMIT = "16cbf739eea8c6a673aef8048aefb69cebd5121b"
 
 # The key paths of the box's es.json: those the preflight read (ES build
-# 74748063) and the four that ES PR #54's upgrade added. Any other set is
+# 74748063) and the four that ES PR #54's upgrade added, without the five of
+# the retired runtime profile, which this upgrade takes out. Any other set is
 # refused.
 START_ES_PATHS = (
     "authorization.allowed_spiffe_path_prefixes[]",
@@ -903,7 +917,6 @@ START_ES_PATHS = (
     "execution.base_image",
     "execution.results_root_dir",
     *[f"execution.retained_result_auth.{field}" for field in ("key_file", "key_id", "store_id")],
-    *RETIRED_RUNTIME_PROFILE_PATHS,
     "execution.runtime_support_binary",
     "execution.spire_workload_api_socket_path",
     "execution.staging_root_dir",
@@ -1382,41 +1395,45 @@ def es_config_shape(doc, pin):
     execution = doc.get("execution") if isinstance(doc.get("execution"), dict) else {}
     if nomad.get("token_file") != ES_TOKEN_FILE or execution.get("retained_result_auth") != retained_result_auth():
         return None, "unknown (nomad.token_file or execution.retained_result_auth is not what ES PR #54's upgrade set)"
-    found, start = leaf_paths(doc), set(START_ES_PATHS)
-    if found == start:
+    clean, retired = drop_retired_runtime_profile(doc)
+    if not all(key in nomad for key in NOMAD_TLS_KEYS):
+        problem = es_config_key_problem(clean, START_ES_PATHS)
+        if problem:
+            return None, problem
         if nomad.get("base_url") == nomad_http_addr():
             return "locked-http", f"locked-http (Nomad at {nomad_http_addr()})"
         return None, f"unknown (nomad.base_url {nomad.get('base_url')!r})"
-    old_https_keys = start | {f"nomad.{key}" for key in NOMAD_TLS_KEYS}
-    https_keys = old_https_keys - set(RETIRED_RUNTIME_PROFILE_PATHS)
-    if found == old_https_keys:
-        # Where an upgrade before workload grants (ES PR #60's) left the box.
-        # It is not this upgrade's end state, because current ES refuses every
-        # network run without grants, and this upgrade starts only from
-        # locked-http. The upgrade that moves ES between https commits (ES PR
-        # #67) moves it and writes the grants.
-        return None, ("https without workload grants (where an upgrade before workload grants left it; "
-                      "this upgrade starts from locked-http, and the upgrade between https commits moves it)")
+    if retired:
+        # Where an upgrade before the profile was retired left the box,
+        # whatever grants the owner has written since. Current ES refuses the
+        # file.
+        return None, (f"https with the retired runtime profile {RETIRED_RUNTIME_PROFILE} (where an earlier upgrade left it; "
+                      "drop-retired-profile takes it out)")
+    problem = es_config_key_problem({key: value for key, value in clean.items() if key != "admission_policy"},
+                                    [*START_ES_PATHS, *[f"nomad.{key}" for key in NOMAD_TLS_KEYS]])
+    if problem:
+        return None, problem
+    if "admission_policy" not in doc:
+        # An upgrade before workload grants (ES PR #60's) wrote none. That is
+        # not this upgrade's end state, and this upgrade starts only from
+        # locked-http; a grant here is the owner's to write.
+        return None, ("https without workload grants (this upgrade starts from locked-http; "
+                      "the ES binary deployment moves ES from here)")
     try:
-        grant_paths = workload_grant_paths(doc)
+        migrate_config(doc, nomad.get("server_spki_sha256"))
     except Refusal as exc:
         return None, f"unknown ({exc})"
-    if found == old_https_keys | grant_paths:
-        # Where an upgrade before the profile was retired left the box.
-        # Current ES refuses the file; migrate-config takes the profile out.
-        return None, (f"https with the retired runtime profile {RETIRED_RUNTIME_PROFILE} (where an earlier upgrade left it; "
-                      "migrate-config takes the profile out)")
-    if found == https_keys | grant_paths:
-        try:
-            _, changes = migrate_config(doc, nomad.get("server_spki_sha256"))
-        except Refusal as exc:
-            return None, f"unknown ({exc})"
-        if changes:
-            return None, "unknown (Nomad TLS keys or workload grants this upgrade did not write)"
-        if pin != nomad["server_spki_sha256"]:
-            return None, "https keys, but nomad.server_spki_sha256 is not the key of the server certificate on disk"
-        return "https", f"https (Nomad at {nomad_https_addr()}, its server key pinned)"
-    return None, f"unknown (keys: unexpected {sorted(found - start)}, missing {sorted(start - found)})"
+    if pin != nomad["server_spki_sha256"]:
+        return None, "https keys, but nomad.server_spki_sha256 is not the key of the server certificate on disk"
+    return "https", f"https (Nomad at {nomad_https_addr()}, its server key pinned)"
+
+
+def es_config_key_problem(doc, expected_paths):
+    """What differs between doc's key paths and the expected ones, or None."""
+    found, expected = leaf_paths(doc), set(expected_paths)
+    if found == expected:
+        return None
+    return f"unknown (keys: unexpected {sorted(found - expected)}, missing {sorted(expected - found)})"
 
 
 def binaries_shape(commit, prov):
@@ -1656,7 +1673,10 @@ def backup_host(backup_dir):
 
 
 def load_created(backup_dir):
-    data, _ = read_regular_file(os.path.join(backup_dir, CREATED_MANIFEST))
+    try:
+        data, _ = read_regular_file(os.path.join(backup_dir, CREATED_MANIFEST))
+    except FileNotFoundError:
+        raise Refusal(f"the backup has no {CREATED_MANIFEST}, so apply did not write it; restore puts its files back")
     created = json.loads(data)
     if not isinstance(created, list) or not set(created) <= set(CREATED_BY_APPLY):
         raise Refusal(f"the backup's {CREATED_MANIFEST} names paths that apply does not create")
@@ -2009,6 +2029,29 @@ def cmd_rollback(args):
     say(json.dumps({"restored": result, "after": after}, indent=2, sort_keys=True))
     if not ok:
         raise Refusal("ES's and AGS's /health do not both answer ready, or ES's contract does not answer 200, after the rollback")
+
+
+def cmd_drop_retired_profile(args):
+    """Take the retired runtime profile, and nothing else, out of the installed
+    es.json. The running ES keeps the config it started with: this restarts
+    nothing."""
+    if not args.dry_run:
+        take_user_identity_lock()
+    path = host(ES_CONFIG)
+    try:
+        data, st = read_regular_file(path)
+        # Refuses what Go could read otherwise than json.loads does.
+        trust_view(data)
+    except (OSError, ValueError) as exc:
+        raise Refusal(f"cannot read {ES_CONFIG} ({exc}); nothing was changed")
+    new_doc, changes = drop_retired_runtime_profile(json.loads(data))
+    report = {"changes": changes}
+    if changes and not args.dry_run:
+        report["backup_dir"] = os.path.join(backup_root_ready(),
+                                            time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-drop-retired-profile")
+        backup_files(report["backup_dir"], [path])
+        atomic_replace(path, render_json(new_doc).encode(), st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
+    say(json.dumps(report))
 
 
 # --- go build info ---
@@ -3003,6 +3046,10 @@ def main(argv):
     rb = sub.add_parser("rollback")
     rb.add_argument("--backup-dir", required=True)
     rb.set_defaults(func=cmd_rollback)
+
+    dp = sub.add_parser("drop-retired-profile")
+    dp.add_argument("--dry-run", action="store_true")
+    dp.set_defaults(func=cmd_drop_retired_profile)
 
     bd = sub.add_parser("build")
     bd.add_argument("--out", required=True)

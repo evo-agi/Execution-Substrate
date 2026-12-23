@@ -29,7 +29,7 @@ Alpha/systemd hosts use `/etc/execution-substrate/es.json`.
 
 The configured-literal demo is a prepare-denial template. It is not the default
 success path, and it should not be copied into the default examples by inertia.
-CP may receive and render ES admission outcomes, but CP does not define,
+A client may receive and render ES admission outcomes, but it does not define,
 configure, or supply ES admission-policy inputs.
 
 This template is not OPA/Rego, a DSL, regex support, a policy bundle, an

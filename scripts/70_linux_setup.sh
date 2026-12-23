@@ -780,7 +780,7 @@ client {
 # that driver is enabled and the Docker plugin is limited (audit INF-02): no
 # privileged containers, and only the capabilities the helper uses to prepare
 # a run and drop to the workload user. ES's bind mounts need volumes enabled.
-# Runtime profile images must survive image garbage collection.
+# ES's local base image must survive image garbage collection.
 plugin "docker" {
   config {
     allow_privileged = false
@@ -1374,7 +1374,7 @@ echo "- The supported Linux profile is Docker healthy plus a root-managed non-de
 echo "- Nomad takes the node's host network from loopback (network_interface = \"lo\"), so the setup works on Wi-Fi or a cable and assumes neither."
 echo "- This script writes /etc/nomad.d/nomad.hcl for the single-node loopback Nomad service used by the current one-host workload-zone profile."
 echo "- That Nomad config enables ACLs; the bootstrap management token is in ${NOMAD_ACL_MANAGEMENT_TOKEN_FILE} (root only). Keep it out of ES and operator scripts."
-echo "- That Nomad config disables Docker image cleanup so local runtime-profile images survive completed allocations for repeated supported-local client runs."
+echo "- That Nomad config disables Docker image cleanup so ES's local base image survives completed allocations for repeated supported-local client runs."
 echo "- That Nomad config enables only the Docker driver, refuses privileged containers and allows only the capabilities ES's runtime helper uses; it and Nomad's data directory are root-owned."
 echo "- That Nomad config serves its API and RPC over TLS 1.3 only, with a certificate this script issued in ${NOMAD_TLS_DIR} (key root-only; the CA's key was destroyed after signing). A rerun keeps it until fewer than ${NOMAD_TLS_RENEW_DAYS} days remain, then issues a new one: update nomad.server_spki_sha256 and restart ES after that."
 if [[ "${SUPPORTED_SUBSTRATE_READY}" == "1" ]]; then
