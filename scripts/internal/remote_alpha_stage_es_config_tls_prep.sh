@@ -271,7 +271,8 @@ staging_root=$1
 staged_wrapper=$2
 staged_internal=$3
 
-sudo stat -c '%U\t%G\t%a\t%n' \
+# Not stat -c, which prints \t as two characters.
+sudo stat --printf '%U\t%G\t%a\t%n\n' \
   "${staging_root}" \
   "${staging_root}/scripts" \
   "${staging_root}/scripts/internal" \
@@ -551,6 +552,12 @@ remote_alpha_stage_es_config_tls_prep_main() {
   fi
   remote_alpha_stage_es_config_tls_prep_finalize_paths
 
+  # An output folder can be used again: an earlier apply's files must not
+  # stay in it when this run stops, wherever that is.
+  if [[ "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_MODE}" == "apply" ]]; then
+    rm -f -- "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_SUMMARY_OUTPUT_PATH}" "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_STDOUT_OUTPUT_PATH}" || return 1
+  fi
+
   remote_alpha_stage_es_config_tls_prep_require_command python3 || return 1
   remote_alpha_stage_es_config_tls_prep_require_command "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_SSH_BIN}" || return 1
   remote_alpha_stage_es_config_tls_prep_require_command "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_SCP_BIN}" || return 1
@@ -591,12 +598,6 @@ remote_alpha_stage_es_config_tls_prep_main() {
   git_commit="$(remote_alpha_stage_es_config_tls_prep_git_commit)"
   remote_alpha_stage_es_config_tls_prep_write_provenance "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_LOCAL_FILE_META_PATH}" "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_META_PATH}" "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_PROVENANCE_OUTPUT_PATH}" "${git_commit}" || return 1
 
-  # An output folder can be used again. From here on it holds this run's
-  # files, so an earlier apply's must not stay in it when this one stops.
-  if [[ "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_MODE}" == "apply" ]]; then
-    rm -f -- "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_SUMMARY_OUTPUT_PATH}" "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_STDOUT_OUTPUT_PATH}" || return 1
-  fi
-
   if remote_alpha_stage_es_config_tls_prep_run_remote_check_only "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_CHECK_OUTPUT_PATH}"; then
     check_only_status=0
   else
@@ -626,7 +627,7 @@ remote_alpha_stage_es_config_tls_prep_main() {
   # last on stdout once it has written it, so without that line a summary
   # there is an earlier run's, or that of a run that holds the lock now.
   if [[ "$(tail -n 1 -- "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_STDOUT_OUTPUT_PATH}")" != "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH}" ]]; then
-    echo "remote apply wrote no summary, so none was saved; read its error output above" >&2
+    echo "remote apply did not report that it wrote its summary, so none was saved; read its error output above. If the connection broke, apply may still run and write ${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH} on the host" >&2
     return 1
   fi
   remote_alpha_stage_es_config_tls_prep_fetch_remote_file "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH}" "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_SUMMARY_OUTPUT_PATH}" || {

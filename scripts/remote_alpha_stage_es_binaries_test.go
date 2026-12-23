@@ -372,6 +372,9 @@ if [[ "${1:-}" == */scripts/remote_alpha_deploy_es_binaries.sh ]]; then
   if [[ -n "${summary_path}" && -f %q ]]; then
     mkdir -p "$(dirname "${summary_path}")"
     cp %q "${summary_path}"
+    if [[ -z "${FAKE_REMOTE_APPLY_UNNAMED:-}" ]]; then
+      printf '%%s\n' "$(unmap_path "${summary_path}")"
+    fi
   fi
   exit "${FAKE_REMOTE_APPLY_EXIT:-0}"
 fi

@@ -2039,7 +2039,9 @@ stages through `--ssh-target`, root writes the summary instead to
 `--remote-summary-path` names another file. The SSH user makes that folder
 `0700`, and root writes the summary as mode `0644` whatever its umask, so
 the SSH user can fetch it (section "Remote ES Binary Deployment Surface" of
-`.docs/system_overview/remote_supported_host_alpha.md`).
+`.docs/system_overview/remote_supported_host_alpha.md`). The wrapper saves
+`es-binary-deployment-apply-summary.json` only when this run's apply wrote
+it, and with `--apply` first removes an earlier run's from the output folder.
 
 Check-only must not create that file; instead it must emit stdout JSON in the
 same schema family with `mode.name=check_only`, `mode.non_mutating=true`,

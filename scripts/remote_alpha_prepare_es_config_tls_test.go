@@ -259,10 +259,26 @@ func TestRemoteAlphaESConfigTLSPrepPassWritesSummaryAndRewritesConfig(t *testing
 	runESConfigTLSPrep(t, "")
 }
 
+// The wrapper on another machine fetches whatever is at the path that the
+// tool names last on stdout, so the tool must not name a summary that it
+// could not write.
+func TestRemoteAlphaESConfigTLSPrepDoesNotNameASummaryItCannotWrite(t *testing.T) {
+	t.Parallel()
+	runESConfigTLSPrepWith(t, "", true)
+}
+
 // runESConfigTLSPrep runs the whole tool and checks what it writes. With silentURL,
 // the service at that URL accepts the call and never answers: then it checks
 // only that the tool ends and lets go of the lock.
 func runESConfigTLSPrep(t *testing.T, silentURL string) {
+	t.Helper()
+	runESConfigTLSPrepWith(t, silentURL, false)
+}
+
+// runESConfigTLSPrepWith is runESConfigTLSPrep, and with summaryIsFolder a
+// folder stands where the tool writes its summary: then it checks only that
+// the tool fails and names no summary.
+func runESConfigTLSPrepWith(t *testing.T, silentURL string, summaryIsFolder bool) {
 	t.Helper()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
@@ -479,7 +495,12 @@ ExecStart=%s -config %s
 	setupFakeESConfigTLSPrepCommands(t, fakeBin, unitPath, esConfigPath, esBinaryPath, agsBinaryPath, agsConfigPath, arsBinaryPath, arsConfigPath, egsBinaryPath, egsConfigPath, "es", "ds adm wheel", ownerships)
 
 	call := "remote_alpha_es_config_tls_prep_main"
-	if silentURL != "" {
+	if summaryIsFolder {
+		if err := os.Mkdir(summaryPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if silentURL != "" || summaryIsFolder {
 		call += " | sed 's/^/stdout: /'"
 	}
 	output, err := runSourcedESConfigTLSPrepHelper(t, envWithPath(fakeBin, append(serviceConfigSilentService(t, silentURL),
@@ -492,6 +513,12 @@ ExecStart=%s -config %s
 		"REMOTE_ALPHA_TEST_BACKUP_TIMESTAMP="+backupTimestamp,
 		"REMOTE_ALPHA_TEST_MUTATION_LOG_PATH="+mutationLogPath,
 	)...), esConfigTLSPrepExpectedSliceShell(esBinaryPath, esConfigPath, healthcheckEnvPath, unitPath, dedicatedTLSDir)+call)
+	if summaryIsFolder {
+		if err == nil || !strings.Contains(string(output), "Is a directory") || strings.Contains(string(output), "stdout: "+summaryPath) {
+			t.Fatalf("the tool returned %v with a folder at its summary's path, want a failure that says so and names no summary:\n%s", err, output)
+		}
+		return
+	}
 	if silentURL != "" {
 		requireServiceConfigToolEndedAfterASilentService(t, serviceConfigLockPath(esConfigPath), summaryPath, output, err)
 		// The wrapper for another machine fetches a summary only when stdout

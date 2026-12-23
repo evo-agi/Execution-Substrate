@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -765,6 +766,13 @@ func runESBinaryDeploymentApplyWith(t *testing.T, o esBinaryDeploymentApplyOptio
 			t.Fatal(readErr)
 		}
 		run.summary = parseESBinaryDeploymentOutput(t, data)
+	}
+	// The wrapper on another machine saves the summary only when apply names
+	// it last on stdout, so apply does that for one it wrote and no other.
+	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
+	wrote, named := run.summary != nil, slices.Contains(lines, summaryPath)
+	if named != wrote || named && lines[len(lines)-1] != summaryPath {
+		t.Errorf("apply wrote a summary: %v, but its output names %s: %v, and ends with %q", wrote, summaryPath, named, lines[len(lines)-1])
 	}
 	return run
 }

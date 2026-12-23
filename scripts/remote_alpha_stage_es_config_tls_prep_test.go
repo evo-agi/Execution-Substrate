@@ -4,10 +4,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -227,6 +230,11 @@ owner="root"
 group="root"
 args=()
 
+if [[ -n "${FAKE_REMOTE_INSTALL_FAIL:-}" ]]; then
+  echo "install: no space left on the device" >&2
+  exit 1
+fi
+
 set_meta() {
   python3 - "$1" "$2" "$3" "$4" %q <<'PY'
 import json
@@ -301,7 +309,7 @@ set_meta "$dest" "$owner" "$group" "$mode"
 
 	writeExecutable(t, remoteBin, "stat", fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
-if [[ "${1:-}" != "-c" ]]; then
+if [[ "${1:-}" != "--printf" ]]; then
   echo "unexpected stat args: $*" >&2
   exit 64
 fi
@@ -332,7 +340,7 @@ for raw_path in sys.argv[3:]:
     line = line.replace("%%G", item["group"])
     line = line.replace("%%a", item["mode"])
     line = line.replace("%%n", display_path)
-    print(line)
+    print(line, end="")
 PY
 if [[ "$#" -eq 5 ]]; then
   : > %q
@@ -705,15 +713,17 @@ func TestRemoteAlphaStageESConfigTLSPrepSavesOnlyThisRunsApplySummary(t *testing
 
 	const earlier = `{"result":{"ok":true},"run":"earlier"}` + "\n"
 	const none = "<missing>"
-	const wroteNone = "remote apply wrote no summary, so none was saved; read its error output above\n"
+	const wroteNone = "remote apply did not report that it wrote its summary, so none was saved; read its error output above. If the connection broke, apply may still run and write " + remoteAlphaStageDefaultSummaryPath + " on the host\n"
 	for _, tc := range []struct {
 		name       string
 		env        []string
 		lockHeld   bool
 		checkFails bool
+		stops      bool // before its check-only
 		noSummary  bool
 		saved      bool
 		checkOnly  bool   // no --apply: the earlier apply's files stay
+		folder     bool   // stands at the saved summary's place and cannot be removed
 		want       string // the end of the output of a run that fails
 	}{
 		{name: "apply passes", saved: true},
@@ -724,6 +734,9 @@ func TestRemoteAlphaStageESConfigTLSPrepSavesOnlyThisRunsApplySummary(t *testing
 		{name: "the fetch fails", env: []string{"FAKE_SCP_FETCH_FAIL=true"},
 			want: "could not fetch the apply summary; it stays on the host at " + remoteAlphaStageDefaultSummaryPath + "\n"},
 		{name: "check-only finds a blocker", checkFails: true, want: "check-only result.ok must be true\n"},
+		{name: "staging fails", stops: true, env: []string{"FAKE_REMOTE_INSTALL_FAIL=true"}, want: "install: no space left on the device\n"},
+		{name: "scp is missing", stops: true, env: []string{"REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_SCP_BIN=missing-scp"}, want: "missing-scp is required\n"},
+		{name: "the earlier summary cannot be removed", stops: true, folder: true, want: "Is a directory\n"},
 		{name: "check-only", checkOnly: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -755,6 +768,11 @@ func TestRemoteAlphaStageESConfigTLSPrepSavesOnlyThisRunsApplySummary(t *testing
 					t.Fatal(err)
 				}
 			}
+			if tc.folder {
+				if err := errors.Join(os.Remove(savedPath), os.Mkdir(savedPath, 0o755)); err != nil {
+					t.Fatal(err)
+				}
+			}
 			lock := filepath.Join(tmpDir, "user-identity.lock")
 			if tc.lockHeld {
 				holdServiceConfigLock(t, lock, syscall.LOCK_EX)
@@ -782,13 +800,16 @@ func TestRemoteAlphaStageESConfigTLSPrepSavesOnlyThisRunsApplySummary(t *testing
 				t.Errorf("the output folder's apply summary is %q, want %q", got, want)
 			}
 			wantOnHost := earlier
-			if !tc.lockHeld && !tc.noSummary && !tc.checkFails && !tc.checkOnly {
+			if !tc.lockHeld && !tc.noSummary && !tc.checkFails && !tc.stops && !tc.checkOnly {
 				wantOnHost = mustRead(t, applySummaryPath)
+			}
+			if log := readIfExists(h.sshLogPath); tc.folder && log != none {
+				t.Errorf("the wrapper went on to the host: %s", log)
 			}
 			if got := readIfExists(onHost); got != wantOnHost {
 				t.Errorf("the host's summary is %q, want %q", got, wantOnHost)
 			}
-			if got := readIfExists(stdoutPath); (tc.checkFails && got != none) || (tc.checkOnly && got == none) {
+			if got := readIfExists(stdoutPath); ((tc.checkFails || tc.stops) && got != none) || (tc.checkOnly && got == none) {
 				t.Errorf("the output folder's apply stdout is %q", got)
 			}
 		})
@@ -818,6 +839,75 @@ func TestRemoteAlphaStageESConfigTLSPrepVerifiesRootOwnedStagingBeforeHelperExec
 	remoteStaging := jsonMap(t, provenance["remote_staging"])
 	if got := remoteStaging["root_owned_before_execution"]; got != true {
 		t.Fatalf("expected root-owned staging proof, got %v", got)
+	}
+}
+
+// The wrapper reads the staged files' owner, group and mode from the host's
+// own stat, whose format rules the harness's stand-in only repeats.
+func TestRemoteAlphaStageESConfigTLSPrepReadsTheRealStat(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" {
+		t.Skip("needs the stat of the Linux host")
+	}
+
+	tmpDir := t.TempDir()
+	h := setupFakeRemoteStageHarness(t, filepath.Join(tmpDir, "unused-check.json"), filepath.Join(tmpDir, "unused-summary.json"))
+	if err := os.Remove(filepath.Join(h.remoteBin, "stat")); err != nil {
+		t.Fatal(err)
+	}
+	const staging = "/var/tmp/execution-substrate-remote-alpha/helper-staging/real-stat"
+	wrapper := staging + "/scripts/remote_alpha_prepare_es_config_tls.sh"
+	internal := staging + "/scripts/internal/remote_alpha_prepare_es_config_tls.sh"
+	onHost := func(path string) string { return fakeRemotePath(h.remoteRoot, path) }
+	if err := os.MkdirAll(onHost(filepath.Dir(internal)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	modes := map[string]os.FileMode{staging: 0o755, staging + "/scripts": 0o750, staging + "/scripts/internal": 0o755, wrapper: 0o755, internal: 0o644}
+	for _, path := range []string{wrapper, internal} {
+		if err := os.WriteFile(onHost(path), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, mode := range modes {
+		if err := os.Chmod(onHost(path), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	listing := filepath.Join(tmpDir, "stat.txt")
+	record := filepath.Join(tmpDir, "stat.json")
+	cmd := exec.Command("/bin/bash", "-c", fmt.Sprintf(`set -euo pipefail
+source scripts/internal/remote_alpha_stage_es_config_tls_prep.sh
+remote_alpha_stage_es_config_tls_prep_defaults
+REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_SSH_TARGET=ds@m75q-test
+REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_STAGING_ROOT=%[1]q
+REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_STAGED_WRAPPER_PATH=%[2]q
+REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_STAGED_INTERNAL_PATH=%[3]q
+remote_alpha_stage_es_config_tls_prep_remote_stage_stat %[4]q
+sed -i "s#${FAKE_REMOTE_ROOT}##" %[4]q
+remote_alpha_stage_es_config_tls_prep_validate_stage_stat %[4]q %[5]q
+`, staging, wrapper, internal, listing, record))
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = h.env()
+	output, err := cmd.CombinedOutput()
+	// The files are the test user's, so the wrapper takes them only from root.
+	if asRoot := os.Geteuid() == 0; (err == nil) != asRoot {
+		t.Fatalf("the wrapper's check of the staged files returned %v as root=%v\n%s\n%s", err, asRoot, output, readIfExists(listing))
+	}
+	owner, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, _ := readJSONFile(t, record)["items"].([]any)
+	if len(items) != len(modes) {
+		t.Fatalf("the wrapper read %d staged files, want %d:\n%s", len(items), len(modes), readIfExists(listing))
+	}
+	for _, raw := range items {
+		item := jsonMap(t, raw)
+		mode, listed := modes[fmt.Sprint(item["path"])]
+		if !listed || item["owner"] != owner.Username || item["mode"] != fmt.Sprintf("%04o", mode) {
+			t.Errorf("the wrapper read %v, want the owner %s and one of the modes %v", item, owner.Username, modes)
+		}
 	}
 }
 

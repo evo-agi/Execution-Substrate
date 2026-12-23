@@ -6149,7 +6149,9 @@ wrote it, also after failed checks: apply names the summary on its stdout once
 it has written it. With `--apply` the wrapper first removes an earlier run's
 apply summary and stdout from the output folder. So after an apply that was
 refused, for example because another tool holds the lock, the folder holds no
-apply summary.
+apply summary. When the connection breaks during apply, the wrapper cannot
+see whether apply still runs, and its message names the path to look at on
+the host.
 
 That machine-readable prep record must keep the live bridge explicit through
 `slice.classification`, `slice.not_a_new_happy_path_proof`, and
@@ -6666,8 +6668,13 @@ The required operator flow for this binary-deployment surface is:
    `/tmp/execution-substrate-es-binary-deployment-artifacts-<run-id>/`,
    which the SSH user makes `0700`, so the SSH user can read it, unless
    `--remote-summary-path` names another file; the wrapper then fetches it
-   to `es-binary-deployment-apply-summary.json`. Before it runs apply, the
-   wrapper removes an earlier run's file of that name from the output folder.
+   to `es-binary-deployment-apply-summary.json`. It does so only when apply
+   names the summary last on its stdout, which apply does once it has written
+   it: without that line, a file at the path is incomplete or an earlier
+   run's. With `--apply` the wrapper first removes an earlier run's file of
+   that name from the output folder, so a run that stops, at whatever step,
+   leaves none there.
+   `scripts/remote_alpha_stage_es_binaries_apply_summary_test.go` holds this.
    Root refuses to write the
    summary through a symbolic link, and then names the backup path in its
    error instead. A hard link at that path is not refused: root writes the
@@ -6689,12 +6696,15 @@ The required operator flow for this binary-deployment surface is:
    the artifact root, which may hold the summary's only copy, and the
    wrapper names the summary's path; if the host shows that apply wrote no
    summary, the wrapper says so and the cleanup removes the artifact root
-   as always. Either way the wrapper fails as `wrapper_tooling_error`, and
-   when it keeps the artifact root the staging record says transient
-   staging was not removed. A kept summary is in `/tmp`, so copy it before
-   the host restarts. `scripts/remote_alpha_stage_es_binaries_test.go`
-   holds the summary paths, the fetch, the host's three answers and the
-   kept artifact root, with and without `--interactive-sudo`.
+   as always. When the connection broke while apply ran, an absent summary
+   counts as an answer the host cannot give, because apply may still write
+   it. The same holds when apply's stdout cannot be fetched. Either way the
+   wrapper fails as `wrapper_tooling_error`, and when it keeps the artifact
+   root the staging record says transient staging was not removed.
+   A kept summary is in `/tmp`, so copy it before the host restarts.
+   `scripts/remote_alpha_stage_es_binaries_test.go` holds the summary paths,
+   the fetch, the host's three answers and the kept artifact root, with and
+   without `--interactive-sudo`.
 6. Do not widen this helper flow into service-user changes, config/TLS
    rewrites, staging/results ownership changes, Nomad task-user changes,
    helper or selector redesign, Vault handoff redesign, or governed proof.

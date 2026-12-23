@@ -46,6 +46,7 @@ REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT=""
 REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_STAGING_ROOT=""
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_WRAPPER_PATH=""
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_INTERNAL_PATH=""
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_STDOUT_ARTIFACT_PATH=""
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGE_STAT_ARTIFACT_PATH=""
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_CHECK_OUTPUT_ARTIFACT_PATH=""
 # The stage step's local upload tree, which the build writes from its clone
@@ -1133,6 +1134,9 @@ def main():
             f"apply ended as {summary['overall_classification']} and its backup is {backup}\n"
         )
         raise SystemExit(1)
+    # Last on stdout, and only now: the wrapper takes the file at this path
+    # for this run's summary when apply names it.
+    print(SUMMARY_PATH)
     raise SystemExit(1 if summary["overall_classification"] == "blocker" else 0)
 
 
@@ -1553,18 +1557,50 @@ exit 4' \
   esac
 }
 
-# After apply ran and its summary could not be fetched: the summary is the
-# apply's record of its backup and rollback notes, so the cleanup keeps the
-# artifact folder that holds it, unless the host shows that apply wrote
-# none. The operator is told which of the three it is.
+# Fetches the summary of this run's apply, which apply names last on stdout
+# once it has written it. Returns 2 when apply ended without naming it: a file
+# at its path is then cut short or, with --remote-summary-path, an earlier
+# run's. Returns 3 when that cannot be seen: apply's stdout cannot be fetched,
+# or the connection broke (ssh's exit status 255) and apply may still run.
+remote_alpha_deploy_es_binaries_stage_fetch_apply_summary() {
+  local local_stdout=$1
+  remote_alpha_deploy_es_binaries_stage_fetch_remote_file \
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_STDOUT_ARTIFACT_PATH}" "${local_stdout}" || return 3
+  if [[ "$(tail -n 1 -- "${local_stdout}")" != "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}" ]]; then
+    if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE}" == "255" ]]; then
+      return 3
+    fi
+    return 2
+  fi
+  remote_alpha_deploy_es_binaries_stage_fetch_remote_file \
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}" \
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_APPLY_SUMMARY_OUTPUT_PATH}" || return 1
+}
+
+# After apply ran and remote_alpha_deploy_es_binaries_stage_fetch_apply_summary
+# ended with FETCH_STATUS: the summary is the apply's record of its backup and
+# rollback notes, so the cleanup keeps the artifact folder that may hold it,
+# unless the host shows that apply wrote none. The operator is told which of
+# the four it is.
 remote_alpha_deploy_es_binaries_stage_note_unfetched_summary() {
+  local fetch_status=$1
   local path="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}"
   local state in_artifact_root="false"
   if [[ "${path}" == "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}/"* ]]; then
     in_artifact_root="true"
   fi
   state="$(remote_alpha_deploy_es_binaries_stage_remote_summary_state)"
+  if [[ "${fetch_status}" == "3" ]]; then
+    state="unknown"
+  elif [[ "${fetch_status}" == "2" && "${state}" == "present" ]]; then
+    state="unnamed"
+  fi
   case "${state}" in
+    unnamed)
+      REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT="${in_artifact_root}"
+      echo "remote alpha ES binary deployment: apply did not report that it wrote its summary, so none was saved; the file at ${path} on the host is incomplete or an earlier run's: read apply's error output above" >&2
+      remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "remote ES binary deployment apply did not report that it wrote its summary; the file at ${path} on the host is incomplete or an earlier run's"
+      ;;
     present)
       REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT="${in_artifact_root}"
       echo "remote alpha ES binary deployment: could not fetch the apply summary; it stays on the host at ${path}: copy it from there" >&2
@@ -1877,12 +1913,14 @@ remote_alpha_deploy_es_binaries_stage_run_remote_apply() {
 set -euo pipefail
 staged_wrapper=\$1
 summary_path=\$2
-sudo -n "\${staged_wrapper}" --apply --summary-path "\${summary_path}" >/dev/null
+apply_stdout=\$3
+sudo -n "\${staged_wrapper}" --apply --summary-path "\${summary_path}" >"\${apply_stdout}"
 EOF
 )"
   remote_alpha_deploy_es_binaries_stage_run_remote_batch "${script}" \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_WRAPPER_PATH}" \
-    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}"
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}" \
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_STDOUT_ARTIFACT_PATH}"
 }
 
 remote_alpha_deploy_es_binaries_stage_run_interactive_apply_sequence() {
@@ -1893,6 +1931,7 @@ upload_root=\$1
 staging_root=\$2
 staged_wrapper=\$3
 summary_path=\$4
+apply_stdout=\$5
 
 sudo -v
 remote_alpha_prepare_output_dir_as_root "\$(dirname "\${staging_root}")"
@@ -1915,7 +1954,7 @@ sudo install -m 0755 -o root -g root "\${upload_root}/payload/egsconfigcheck" "\
 sudo install -m 0644 -o root -g root "\${upload_root}/payload/build-provenance.json" "\${staging_root}/payload/build-provenance.json"
 rm -rf -- "\${upload_root}"
 
-sudo "\${staged_wrapper}" --apply --summary-path "\${summary_path}" >/dev/null
+sudo "\${staged_wrapper}" --apply --summary-path "\${summary_path}" >"\${apply_stdout}"
 EOF
 )"
   script="$(remote_alpha_deploy_es_binaries_stage_remote_batch_with_output_dir_check "${body}")" || return 1
@@ -1924,7 +1963,8 @@ EOF
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT}" \
     "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_STAGING_ROOT}" \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_WRAPPER_PATH}" \
-    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}"
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}" \
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_STDOUT_ARTIFACT_PATH}"
   status=$?
   set -e
   return "${status}"
@@ -2127,6 +2167,12 @@ remote_alpha_deploy_es_binaries_stage_main() {
   remote_alpha_deploy_es_binaries_stage_parse_args "$@" || return $?
   remote_alpha_deploy_es_binaries_stage_finalize_paths
 
+  # An output folder can be used again: an earlier apply's summary must not
+  # stay in it when this run stops, wherever that is.
+  if [[ "${REMOTE_ALPHA_OPERATION_MODE}" == "apply" ]]; then
+    rm -f -- "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_APPLY_SUMMARY_OUTPUT_PATH}" || return 1
+  fi
+
   remote_alpha_deploy_es_binaries_require_command python3 || return 1
   remote_alpha_deploy_es_binaries_require_command ssh || return 1
   remote_alpha_deploy_es_binaries_require_command scp || return 1
@@ -2175,6 +2221,7 @@ remote_alpha_deploy_es_binaries_stage_main() {
   REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_STAGING_ROOT="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGE_ROOT}/${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_RUN_ID}"
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_WRAPPER_PATH="${REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_STAGING_ROOT}/scripts/remote_alpha_deploy_es_binaries.sh"
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_INTERNAL_PATH="${REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_STAGING_ROOT}/scripts/internal/remote_alpha_deploy_es_binaries.sh"
+  REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_STDOUT_ARTIFACT_PATH="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}/es-binary-deployment-apply-stdout.txt"
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGE_STAT_ARTIFACT_PATH="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}/stage-stat.txt"
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_CHECK_OUTPUT_ARTIFACT_PATH="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}/es-binary-deployment-check-only.json"
   # Root writes the apply summary into the run's artifact folder unless
@@ -2295,9 +2342,6 @@ done' \
     return 0
   fi
 
-  # An output folder can be used again: an earlier apply's summary must not
-  # stay in it when this one's cannot be fetched.
-  rm -f -- "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_APPLY_SUMMARY_OUTPUT_PATH}" || return 1
   # Apply runs also when the binaries are in place already: it then changes
   # nothing and reports whether ES runs them and is ready.
   if [[ "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE}" == "interactive" ]]; then
@@ -2321,10 +2365,8 @@ done' \
   fi
   REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_RAN="true"
 
-  remote_alpha_deploy_es_binaries_stage_fetch_remote_file \
-    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}" \
-    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_APPLY_SUMMARY_OUTPUT_PATH}" || {
-    remote_alpha_deploy_es_binaries_stage_note_unfetched_summary
+  remote_alpha_deploy_es_binaries_stage_fetch_apply_summary "${tmpdir}/apply-stdout.txt" || {
+    remote_alpha_deploy_es_binaries_stage_note_unfetched_summary "$?"
     return 1
   }
   remote_alpha_deploy_es_binaries_stage_visible_cleanup_if_needed || return 1

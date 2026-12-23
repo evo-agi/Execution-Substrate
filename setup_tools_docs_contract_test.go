@@ -34,10 +34,15 @@ func TestRemoteAlphaSetupToolsDocsHoldTheirChecks(t *testing.T) {
 		"The wrapper saves `es-config-tls-apply-summary.json` only when this run's apply wrote it, also after failed checks: apply names the summary on its stdout once it has written it.",
 		"With `--apply` the wrapper first removes an earlier run's apply summary and stdout from the output folder.",
 		"So after an apply that was refused, for example because another tool holds the lock, the folder holds no apply summary.",
-		"Before it runs apply, the wrapper removes an earlier run's file of that name from the output folder.",
+		"When the connection breaks during apply, the wrapper cannot see whether apply still runs, and its message names the path to look at on the host.",
+		"It does so only when apply names the summary last on its stdout, which apply does once it has written it: without that line, a file at the path is incomplete or an earlier run's.",
+		"With `--apply` the wrapper first removes an earlier run's file of that name from the output folder, so a run that stops, at whatever step, leaves none there.",
+		"`scripts/remote_alpha_stage_es_binaries_apply_summary_test.go` holds this.",
+		"When the connection broke while apply ran, an absent summary counts as an answer the host cannot give, because apply may still write it. The same holds when apply's stdout cannot be fetched.",
 	)
 	assertContainsAll(t, "whose apply summary the wrappers save", configuration,
 		"The wrapper saves `es-config-tls-apply-summary.json` only when this run's apply wrote it, and with `--apply` first removes an earlier run's from the output folder.",
+		"The wrapper saves `es-binary-deployment-apply-summary.json` only when this run's apply wrote it, and with `--apply` first removes an earlier run's from the output folder.",
 	)
 
 	assertContainsAll(t, "Vault service-user migration, the health URL", remote,
