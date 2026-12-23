@@ -1,0 +1,239 @@
+#!/usr/bin/env -S python3 -I
+"""Check a service's paths on the host before a launcher starts it in a container.
+
+ARS, EGS, AGS and ES refuse a secret, trust or state path that someone other
+than root or their own user could replace through a folder above it
+(.docs/system_overview/configuration.md, "Paths a service trusts";
+internal/pathtrust). In a container a service sees only the files and
+folders bound into it: Docker makes the folders above a bind mount for the
+container, and follows a link in the host path before the service starts. So
+scripts/02_start_ars.sh to 05_start_es.sh apply the same rule to the host's
+folders, at every start.
+
+Usage: service_paths_host_check.py <service> <config> <UID the service runs as> <UID of the launcher>
+       service_paths_host_check.py --list <service> <config>
+
+<service> is ars, egs, ags or es. The paths are the config file itself,
+every "*_file" of the config, ARS's storage.root_dir and storage.runtime_dir
+and ES's state.dir and execution roots. execution.runtime_support_binary is
+not one of them: in its container ES runs the image's copy. --list prints
+each path's field and value, separated by a tab, and checks nothing.
+
+A folder may belong to root, to the user the service runs as or, except for
+state.dir and the folders above it, to the user of the launcher: in
+supported-local ES runs as root in its container and reads the files of the
+operator, who starts that container and so controls it anyway.
+
+Exit 0: every path is accepted. Exit 1: refused, with one line on standard
+error naming what is wrong and the next action.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import sys
+import unicodedata
+
+GUIDE = '.docs/system_overview/configuration.md, "Paths a service trusts"'
+STATE_GUIDE = '.docs/system_overview/configuration.md, "state"'
+UID = re.compile(r"[0-9]{1,10}\Z", re.ASCII)
+SERVICES = ("ars", "egs", "ags", "es")
+FOLDERS = {
+    "ars": (("storage", "root_dir"), ("storage", "runtime_dir")),
+    "es": (("execution", "staging_root_dir"), ("execution", "results_root_dir")),
+}
+
+
+class Refusal(Exception):
+    """One line for the operator: what is wrong and the next action."""
+
+
+class TrustedPath:
+    """One path, what a refusal calls it, and who may own a folder above it."""
+
+    def __init__(self, name: str, value: str, folder: bool, owners: dict[int, str], guide: str = GUIDE, what: str = ""):
+        self.name = name
+        self.value = value
+        self.folder = folder
+        self.owners = owners
+        self.guide = guide
+        self.what = what or ("the folder" if folder else "the file")
+
+    def refuse(self, message: str) -> None:
+        raise Refusal(f"{message} ({self.guide})")
+
+
+def load(service: str, config_path: str) -> dict:
+    try:
+        with open(config_path, "rb") as config_file:
+            config = json.loads(config_file.read().decode("utf-8"))
+    except UnicodeDecodeError as err:
+        raise Refusal(f"the {service.upper()} config {config_path} is not valid UTF-8 (byte {err.start}: {err.reason}): write it in UTF-8 ({STATE_GUIDE if service == 'es' else GUIDE})") from None
+    except (OSError, ValueError) as err:
+        raise Refusal(f"cannot read the {service.upper()} config {config_path}: {err}") from None
+    if not isinstance(config, dict):
+        raise Refusal(f"cannot read the {service.upper()} config {config_path}: it is not a JSON object")
+    return config
+
+
+def files_of(value, prefix: str = ""):
+    """Every "*_file" of the config, as control_plane_mount_specs mounts it.
+
+    An empty one is left out: the service's own config check says which are
+    required.
+    """
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if isinstance(child, str) and key.endswith("_file"):
+                if child:
+                    yield prefix + key, child
+            else:
+                yield from files_of(child, f"{prefix}{key}.")
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            yield from files_of(child, f"{prefix}{index}.")
+
+
+def owners_for(service: str, service_uid: int, launcher_uid: int | None = None) -> dict[int, str]:
+    owners = {0: "root"}
+    owners.setdefault(service_uid, f"user {service_uid}, the user {service.upper()} runs as")
+    if launcher_uid is not None:
+        owners.setdefault(launcher_uid, f"user {launcher_uid}, who starts it")
+    return owners
+
+
+def trusted_paths(service: str, config_path: str, config: dict, service_uid: int, launcher_uid: int) -> list[TrustedPath]:
+    """The paths that the config names, state.dir first."""
+    owners = owners_for(service, service_uid, launcher_uid)
+    paths = []
+    if service == "es":
+        state = config.get("state")
+        state_dir = state.get("dir") if isinstance(state, dict) else None
+        if not isinstance(state_dir, str) or state_dir == "":
+            raise Refusal(f"state.dir is not set in {config_path}: ES keeps its trust floor there; set it and run `es state init` once ({STATE_GUIDE})")
+        paths.append(TrustedPath("state.dir", state_dir, True, owners_for(service, service_uid), STATE_GUIDE, "the folder of ES's installation database"))
+    paths += [TrustedPath(name, value, False, owners) for name, value in files_of(config)]
+    for group, key in FOLDERS.get(service, ()):
+        fields = config.get(group)
+        value = fields.get(key) if isinstance(fields, dict) else None
+        if not isinstance(value, str) or not value.strip():
+            continue
+        if service == "es":
+            # ES opens an execution root without white space around it and in
+            # its shortest form, and its mount is made the same way.
+            value = os.path.normpath(value.strip())
+        paths.append(TrustedPath(f"{group}.{key}", value, True, owners))
+    return paths
+
+
+def check_form(path: TrustedPath, config_path: str) -> None:
+    """Refuse a value that the service, this check and Docker could read as different paths."""
+    name, value, place = path.name, path.value, f" in {config_path}"
+    if name == "the config file":
+        place = ""
+    if "\x00" in value:
+        path.refuse(f"{name}{place} contains a NUL character, which no path on this host can hold: name {path.what}")
+    if any(unicodedata.category(char) == "Cc" for char in value):
+        path.refuse(f"{name}{place} contains a control character, such as a line break or a tab: name {path.what} by a path without one")
+    # The service (Go) reads an escaped lone surrogate such as \udc80 as
+    # U+FFFD, this check would read it as a byte that is not UTF-8, and
+    # Docker as U+FFFD again: three names for one path. A U+FFFD that the
+    # config holds as itself is refused too: the service cannot tell it from
+    # one that stands in for something else.
+    if any(0xD800 <= ord(char) <= 0xDFFF or char == "\ufffd" for char in value):
+        path.refuse(f"{name}{place} holds U+FFFD or an escaped lone surrogate such as \\udc80: name {path.what} by a path in valid UTF-8 without U+FFFD")
+    if ":" in value:
+        path.refuse(f"{name} {value}{place} contains a colon, which `docker run -v` reads as a separator: name {path.what} by a path without one")
+    if not value.startswith("/") or "//" in value or os.path.normpath(value) != value or value == "/":
+        path.refuse(f"{name} {value}{place} must be an absolute path without a trailing slash, . or ..")
+
+
+def others_can_write(info: os.stat_result) -> bool:
+    return bool(info.st_mode & 0o022)
+
+
+def check_owner(path: TrustedPath, where: str, info: os.stat_result) -> None:
+    if info.st_uid not in path.owners:
+        path.refuse(f"{where} belongs to user {info.st_uid}: give it to {' or to '.join(path.owners.values())}")
+
+
+def check(path: TrustedPath) -> None:
+    try:
+        check_on_host(path)
+    except PermissionError:
+        path.refuse(f"cannot check {path.name} {path.value} on this host: user {os.geteuid()} cannot enter a folder above it: let that user in, or run the launcher as root")
+    except OSError as err:
+        path.refuse(f"cannot check {path.name} on this host: {err}")
+
+
+def check_on_host(path: TrustedPath) -> None:
+    name, value = path.name, path.value
+    try:
+        info = os.lstat(value)
+    except FileNotFoundError:
+        if name == "state.dir":
+            path.refuse(f"state.dir {value} does not exist on this host: on a new host run `es state init` once before ES first starts")
+        path.refuse(f"{name} {value} does not exist on this host: name {path.what}")
+    if stat.S_ISLNK(info.st_mode):
+        path.refuse(f"{name} {value} is a symbolic link on this host: name {name} by a path with no link in it")
+    if path.folder and not stat.S_ISDIR(info.st_mode):
+        path.refuse(f"{name} {value} is not a folder on this host: name {path.what}")
+    if not path.folder and not stat.S_ISREG(info.st_mode):
+        path.refuse(f"{name} {value} is not a regular file on this host: name {path.what}")
+    # state.dir itself is mounted, so ES sees its owner and mode and judges
+    # them more strictly.
+    if name != "state.dir":
+        where = f"{name} {value} on this host"
+        if path.folder or others_can_write(os.lstat(os.path.dirname(value))):
+            check_owner(path, where, info)
+        if others_can_write(info):
+            path.refuse(f"{where} has mode {stat.S_IMODE(info.st_mode):04o}: remove its group and other write permission (chmod go-w)")
+    folder = value
+    while os.path.dirname(folder) != folder:
+        folder = os.path.dirname(folder)
+        info = os.lstat(folder)
+        where = f"{folder}, above {name} {value} on this host,"
+        if stat.S_ISLNK(info.st_mode):
+            path.refuse(f"{where} is a symbolic link: name {name} by a path with no link in it")
+        if not stat.S_ISDIR(info.st_mode):
+            path.refuse(f"{where} is not a folder: name {name} by a path of folders only")
+        check_owner(path, where, info)
+        if others_can_write(info) and not info.st_mode & stat.S_ISVTX:
+            path.refuse(f"{where} has mode {stat.S_IMODE(info.st_mode):04o}: remove its group and other write permission, or move {name}")
+
+
+def main(args: list[str]) -> int:
+    label = "Service"
+    try:
+        listing = args[:1] == ["--list"]
+        if listing:
+            args = args[1:] + ["0", "0"]
+        if len(args) != 4 or args[0] not in SERVICES or not UID.match(args[2]) or not UID.match(args[3]):
+            raise Refusal("usage: service_paths_host_check.py <ars|egs|ags|es> <config> <numeric UID the service runs as> <numeric UID of the launcher>")
+        service, config_path = args[0], args[1]
+        label = service.upper()
+        service_uid, launcher_uid = int(args[2]), int(args[3])
+        if not listing:
+            # The config names every other path, so it is judged first.
+            config_file = TrustedPath("the config file", config_path, False, owners_for(service, service_uid, launcher_uid))
+            check_form(config_file, config_path)
+            check(config_file)
+        paths = trusted_paths(service, config_path, load(service, config_path), service_uid, launcher_uid)
+        if listing:
+            for path in paths:
+                print(f"{path.name}\t{path.value}")
+            return 0
+        for path in paths:
+            check_form(path, config_path)
+        for path in paths:
+            check(path)
+    except Refusal as refusal:
+        print(f"{label} start refused: {refusal}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

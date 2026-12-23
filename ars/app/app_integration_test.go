@@ -122,7 +122,7 @@ func TestNewRejectsMissingArtifactIndex(t *testing.T) {
 	}
 
 	_, err = app.New(cfg)
-	if err == nil || !strings.Contains(err.Error(), "open artifact index") {
+	if err == nil || !strings.Contains(err.Error(), "storage.index_file") {
 		t.Fatalf("expected missing-index error, got %v", err)
 	}
 }

@@ -199,7 +199,7 @@ skips-itself execution-substrate/es/controlstate TestControlStateChildProcess
 
 # es/app: the ES launcher's host check of state.dir must accept a folder
 # above state.dir of the UID ES runs as when that UID is not the caller's
-# (scripts/internal/es_state_dir_host_check.py). Giving a folder to another
+# (scripts/internal/service_paths_host_check.py). Giving a folder to another
 # user needs root, and the runner runs the tests without root, so the test
 # skips itself there. TestESLauncherChecksStateDirOnTheHost runs the check's
 # refusals, the UID's among them, in the gate without root.

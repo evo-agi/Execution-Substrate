@@ -196,15 +196,19 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			// Storage the caller owns and shares with the identity's GID,
 			// which is the caller's primary GID. The identity is another UID,
 			// so only the group class lets it in. Python cannot read ACLs
-			// here, as on every host but Linux; the check no longer reads
-			// them, so that changes nothing.
-			name: "storage shared through the identity's GID accepted where Python cannot read ACLs", idMode: "fake", fakeUID: "4242", fakeGID: callerGID,
-			wantUser: "4242:" + callerGID, wantEvents: launchEvents, pythonHook: "no-acl-reads",
+			// here, as on every host but Linux; the storage check no longer
+			// reads them, so that changes nothing: it passes, and the check of
+			// ARS's paths on the host then refuses what the group can write
+			// (configuration.md, "Paths a service trusts").
+			name: "storage shared through the identity's GID refused where Python cannot read ACLs", idMode: "fake", fakeUID: "4242", fakeGID: callerGID,
+			wantEvents: checkRefusalEvents, pythonHook: "no-acl-reads",
+			refusal: "ARS start refused: ", refusalTailFor: testSharedIndexDirRefusalTail,
 			arrange: shareTestStorageThroughGroup,
 		},
 		{
-			name: "storage shared through the identity's GID accepted where reading an ACL fails", idMode: "fake", fakeUID: "4242", fakeGID: callerGID,
-			wantUser: "4242:" + callerGID, wantEvents: launchEvents, pythonHook: "acl-read-error",
+			name: "storage shared through the identity's GID refused where reading an ACL fails", idMode: "fake", fakeUID: "4242", fakeGID: callerGID,
+			wantEvents: checkRefusalEvents, pythonHook: "acl-read-error",
+			refusal: "ARS start refused: ", refusalTailFor: testSharedIndexDirRefusalTail,
 			arrange: shareTestStorageThroughGroup,
 		},
 		{
@@ -625,12 +629,11 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			// a runtime directory of the identity that the caller can search.
 			name: "runtime record of a container identity other than the caller accepted", idMode: "fake", fakeUID: "4242", fakeGID: "4343", wantUser: "4242:4343", wantEvents: launchEvents,
 			arrange: func(t *testing.T, storage, index string) {
-				for path, mode := range map[string]os.FileMode{filepath.Dir(index): 0o777, index: 0o644, storage: 0o777} {
-					if err := os.Chmod(path, mode); err != nil {
-						t.Fatal(err)
-					}
-				}
 				docker := requireTestStorageCheckDocker(t)
+				if err := os.Chmod(index, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				lendTestDirs(t, docker, "4242:4343", filepath.Dir(index), storage)
 				docker.run(t, "run", "--rm", "--network", "none", "--user", "0:0", "-v", testRuntimeDir(index)+":/runtime",
 					"--entrypoint", "/bin/sh", testStorageCheckImage, "-c", "chmod 0755 /runtime && umask 077 && : > /runtime/ars-sync-state && chown 4242:4343 /runtime/ars-sync-state")
 			},
@@ -888,8 +891,10 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 		},
 		{
 			// Root owns the storage and shares it with the caller's primary
-			// group, which the container keeps.
-			name: "storage shared through the primary group accepted", idMode: "real", wantUser: callerUser, wantEvents: launchEvents,
+			// group, which the container keeps, so ARS could use it, but so
+			// could everyone else in the group.
+			name: "storage shared through the primary group refused", idMode: "real", wantEvents: checkRefusalEvents,
+			refusal: "ARS start refused: storage.root_dir ", refusalTailFor: testSharedStorageRefusalTail,
 			needsNonRoot: true, needsSudo: true,
 			arrange: func(t *testing.T, storage, index string) {
 				giveTestStorageToRoot(t, storage, os.Getegid(), 0o770, 0o640)
@@ -898,8 +903,11 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 		{
 			// Root owns the storage with a group the caller is not in, so the
 			// mode bits deny the caller, and an access ACL entry for the
-			// caller's UID grants it. The kernel decides by the ACL.
-			name: "storage with an access ACL that grants the identity accepted", idMode: "real", wantUser: callerUser, wantEvents: launchEvents,
+			// caller's UID grants it. The kernel decides by the ACL, and the
+			// group bits of the mode show the ACL's mask, so they tell that
+			// someone other than the owner can write.
+			name: "storage with an access ACL that grants the identity refused", idMode: "real", wantEvents: checkRefusalEvents,
+			refusal: "ARS start refused: storage.root_dir ", refusalTailFor: testSharedStorageRefusalTail,
 			needsNonRoot: true, needsSudo: true, needsSetfacl: true,
 			arrange: func(t *testing.T, storage, index string) {
 				giveTestStorageToRoot(t, storage, 0, 0o770, 0o640)
@@ -951,11 +959,10 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			name: "storage root below the index directory accepted", idMode: "fake", fakeUID: "4242", fakeGID: "4343", wantUser: "4242:4343", wantEvents: launchEvents,
 			storageUnderIndexDir: "data",
 			arrange: func(t *testing.T, storage, index string) {
-				for path, mode := range map[string]os.FileMode{filepath.Dir(index): 0o777, index: 0o644, filepath.Dir(storage): 0o755, storage: 0o777} {
-					if err := os.Chmod(path, mode); err != nil {
-						t.Fatal(err)
-					}
+				if err := os.Chmod(index, 0o644); err != nil {
+					t.Fatal(err)
 				}
+				lendTestDirs(t, requireTestStorageCheckDocker(t), "4242:4343", storage, filepath.Dir(index))
 			},
 		},
 		{
@@ -965,11 +972,10 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			name: "storage root behind a directory named - accepted", idMode: "fake", fakeUID: "4242", fakeGID: "4343", wantUser: "4242:4343", wantEvents: launchEvents,
 			storageUnderIndexDir: "-",
 			arrange: func(t *testing.T, storage, index string) {
-				for path, mode := range map[string]os.FileMode{filepath.Dir(index): 0o777, index: 0o644, filepath.Dir(storage): 0o755, storage: 0o777} {
-					if err := os.Chmod(path, mode); err != nil {
-						t.Fatal(err)
-					}
+				if err := os.Chmod(index, 0o644); err != nil {
+					t.Fatal(err)
 				}
+				lendTestDirs(t, requireTestStorageCheckDocker(t), "4242:4343", storage, filepath.Dir(index))
 			},
 		},
 		{
@@ -1032,9 +1038,14 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			},
 		},
 		{
-			// O-12-2 (Q27): Docker resolves a bind source that is a symbolic
-			// link, so a symlinked storage root works for ARS and passes.
-			name: "symlinked storage root accepted", idMode: "real", wantUser: callerUser, wantEvents: launchEvents, symlinkedStorage: true,
+			// Docker resolves a bind source that is a symbolic link, so ARS
+			// would work, but whoever owns the link or a folder above its
+			// target could give ARS another storage at its next start.
+			name: "symlinked storage root refused", idMode: "real", wantEvents: checkRefusalEvents, symlinkedStorage: true,
+			refusal: "ARS start refused: storage.root_dir ",
+			refusalTailFor: func(storage, index string) string {
+				return "storage.root_dir " + storage + " is a symbolic link on this host: name storage.root_dir by a path with no link in it (.docs/system_overview/configuration.md, \"Paths a service trusts\")"
+			},
 		},
 		{
 			// ARS never creates a symbolic link in its storage, but it would
@@ -1394,7 +1405,10 @@ exit 97
 					}
 				}
 				configVar := strings.ToUpper(service.name) + "_CONFIG"
-				command := exec.Command("/bin/bash", filepath.Join(repo, "scripts", service.script))
+				// The storage check makes missing directories that its group
+				// cannot write, as ARS needs, although the caller's umask
+				// would let it.
+				command := exec.Command("/bin/bash", "-c", `umask 002; exec /bin/bash "$1"`, "bash", filepath.Join(repo, "scripts", service.script))
 				command.Dir = workspace
 				command.Env = auditControlledScriptEnv(t, append([]string{
 					"PATH=" + bin + string(os.PathListSeparator) + auditSafeScriptPath(t),
@@ -2907,6 +2921,35 @@ func giveTestRuntimeDir(t *testing.T, docker testStorageCheckDocker, runtime, ow
 	t.Helper()
 	docker.run(t, "run", "--rm", "--network", "none", "--user", "0:0", "-v", runtime+":/runtime",
 		"--entrypoint", "/bin/chown", testStorageCheckImage, "-R", owner, "/runtime")
+}
+
+// lendTestDirs gives each folder alone, not what it holds, mode 0755 and to
+// owner, as root in a container, and hands it back to the caller for the
+// cleanup, in the reverse order, so that a folder inside another comes first.
+func lendTestDirs(t *testing.T, docker testStorageCheckDocker, owner string, dirs ...string) {
+	t.Helper()
+	give := func(owner, dir string) {
+		docker.run(t, "run", "--rm", "--network", "none", "--user", "0:0", "-v", dir+":/lent",
+			"--entrypoint", "/bin/chown", testStorageCheckImage, owner, "/lent")
+	}
+	for _, dir := range dirs {
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		give(owner, dir)
+		t.Cleanup(func() { give(strconv.Itoa(os.Getuid())+":"+strconv.Itoa(os.Getgid()), dir) })
+	}
+}
+
+// testSharedIndexDirRefusalTail and testSharedStorageRefusalTail are what
+// the check of ARS's paths on the host says about an index directory and a
+// storage root that a group shares with mode 0770.
+func testSharedIndexDirRefusalTail(storage, index string) string {
+	return filepath.Dir(index) + ", above storage.index_file " + index + " on this host, has mode 0770: remove its group and other write permission, or move storage.index_file"
+}
+
+func testSharedStorageRefusalTail(storage, index string) string {
+	return "storage.root_dir " + storage + " on this host has mode 0770: remove its group and other write permission (chmod go-w)"
 }
 
 // linkTestRuntimeDir arranges a link beside the runtime directory, named

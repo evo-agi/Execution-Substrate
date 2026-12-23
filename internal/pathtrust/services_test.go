@@ -1,0 +1,476 @@
+package pathtrust_test
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+
+	agsapp "execution-substrate/ags/app"
+	agsconfig "execution-substrate/ags/config"
+	arsapp "execution-substrate/ars/app"
+	arsconfig "execution-substrate/ars/config"
+	egsapp "execution-substrate/egs/app"
+	egsconfig "execution-substrate/egs/config"
+	esapp "execution-substrate/es/app"
+	esconfig "execution-substrate/es/config"
+	"execution-substrate/internal/pathtrust"
+	"execution-substrate/internal/testutil"
+)
+
+// service is one service that holds its paths to the parent-folder rule.
+type service struct {
+	name string
+	// config is the zero value of its config, for the fields it has.
+	config any
+	// load reads the config at path. It returns the paths the service
+	// trusts and its start, which goes as far as app.New.
+	load func(path string) ([]pathtrust.Path, func() error, error)
+	// notTrusted are the fields that name a path and that the service does
+	// not hold to the rule itself, each with the reason.
+	notTrusted map[string]string
+	// notOnHost are trusted paths that the launcher does not check on the
+	// host, and onlyOnHost paths that it checks and that TrustedPaths
+	// leaves out.
+	notOnHost, onlyOnHost []string
+}
+
+var services = []service{
+	{name: "ars", config: arsconfig.Config{}, load: func(path string) ([]pathtrust.Path, func() error, error) {
+		cfg, err := arsconfig.Load(path)
+		return cfg.TrustedPaths(), func() error { _, err := arsapp.New(cfg); return err }, err
+	}},
+	{name: "egs", config: egsconfig.Config{}, load: func(path string) ([]pathtrust.Path, func() error, error) {
+		cfg, err := egsconfig.Load(path)
+		return cfg.TrustedPaths(), func() error { _, err := egsapp.New(cfg); return err }, err
+	}},
+	{name: "ags", config: agsconfig.Config{}, load: func(path string) ([]pathtrust.Path, func() error, error) {
+		cfg, err := agsconfig.Load(path)
+		return cfg.TrustedPaths(), func() error { _, err := agsapp.New(cfg); return err }, err
+	}},
+	{
+		name: "es", config: esconfig.Config{}, load: func(path string) ([]pathtrust.Path, func() error, error) {
+			cfg, err := esconfig.Load(path)
+			return cfg.TrustedPaths(), func() error { _, err := esapp.New(cfg); return err }, err
+		},
+		notTrusted: map[string]string{
+			"state.dir": "es/controlstate holds it to the same rule and more",
+			"execution.spire_workload_api_socket_path": "ES mounts it into runs and does not open it",
+		},
+		notOnHost:  []string{"execution.runtime_support_binary"},
+		onlyOnHost: []string{"state.dir"},
+	},
+}
+
+// upper is the service's name as its refusals write it.
+func (s service) upper() string { return strings.ToUpper(s.name) }
+
+// hostConfig is the service's example config, with each path that it names
+// replaced by one of its own, in a folder of its own below dir. The paths
+// exist: folders where the field is a folder's, else files.
+type hostConfig struct {
+	path  string
+	paths map[string]string
+}
+
+func newHostConfig(t *testing.T, s service) hostConfig {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(testutil.Read(t, filepath.Join(".examples", "config", s.name+".json"))), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if s.name != "ars" {
+		doc = testutil.WithFreshSigningKeys(t, doc)
+	}
+	h := hostConfig{path: filepath.Join(dir, "config", s.name+".json"), paths: map[string]string{}}
+	var place func(prefix string, value any) any
+	place = func(prefix string, value any) any {
+		switch value := value.(type) {
+		case map[string]any:
+			for key, child := range value {
+				value[key] = place(strings.TrimPrefix(prefix+"."+key, "."), child)
+			}
+		case string:
+			if !strings.HasPrefix(value, "/") {
+				return value
+			}
+			folder := filepath.Join(dir, prefix)
+			if err := os.Mkdir(folder, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(folder, "it")
+			if strings.HasSuffix(prefix, "_dir") || strings.HasSuffix(prefix, ".dir") {
+				err = os.Mkdir(path, 0o700)
+			} else {
+				err = os.WriteFile(path, []byte("{}\n"), 0o600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.paths[prefix] = path
+			return path
+		}
+		return value
+	}
+	h.write(t, place("", doc))
+	return h
+}
+
+func (h hostConfig) write(t *testing.T, doc any) {
+	t.Helper()
+	data, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(h.path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// set gives the field another path in the config.
+func (h hostConfig) set(t *testing.T, field, path string) {
+	t.Helper()
+	data, err := os.ReadFile(h.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	names := strings.Split(field, ".")
+	in := doc
+	for _, name := range names[:len(names)-1] {
+		in = in[name].(map[string]any)
+	}
+	in[names[len(names)-1]] = path
+	h.write(t, doc)
+}
+
+func (h hostConfig) trusted(t *testing.T, s service) ([]pathtrust.Path, func() error) {
+	t.Helper()
+	paths, start, err := s.load(h.path)
+	if err != nil {
+		t.Fatalf("load the %s config: %v", s.name, err)
+	}
+	return paths, start
+}
+
+// Every service checks each of its paths in app.New, before it opens one:
+// the files here hold no key and no certificate, so a service whose app.New
+// opened one first would fail with another error.
+func TestEveryServiceRefusesEachPathThatOthersCouldReplace(t *testing.T) {
+	for _, s := range services {
+		t.Run(s.name, func(t *testing.T) {
+			h := newHostConfig(t, s)
+			paths, start := h.trusted(t, s)
+			if len(paths) == 0 {
+				t.Fatal("the service trusts no path")
+			}
+			for _, path := range paths {
+				folder := filepath.Dir(path.Value)
+				if err := os.Chmod(folder, 0o775); err != nil {
+					t.Fatal(err)
+				}
+				want := folder + ", above " + path.Name + ", has mode 0775: its group and others must not write it"
+				if err := start(); err == nil || err.Error() != want {
+					t.Errorf("%s: got  %v\nwant %s", path.Name, err, want)
+				}
+				if err := os.Chmod(folder, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := start(); errors.As(err, new(pathtrust.Refusal)) {
+				t.Errorf("paths only this user can replace are refused: %v", err)
+			}
+		})
+	}
+}
+
+// pathField is how the name of a config field that holds a path ends.
+var pathField = regexp.MustCompile(`(^|_)(file|files|dir|dirs|directory|folder|path|paths|binary|socket|root|roots)$`)
+
+// notAPath are the fields that pathField takes for a path and that hold
+// none on this host, with what they hold.
+var notAPath = map[string]string{
+	"execution.runtime_profiles.control_plane_normal_shell.codex_cli_path":               "a path inside the run's image",
+	"execution.runtime_profiles.control_plane_normal_shell.credential_vault_secret_path": "a path in Vault",
+}
+
+// Every field of a config that names a path is one that the service trusts,
+// or is listed here with the reason why not, so that a new one cannot be
+// left out unseen.
+func TestEveryPathOfAConfigIsTrustedOrListed(t *testing.T) {
+	used := map[string]bool{}
+	for _, s := range services {
+		h := newHostConfig(t, s)
+		paths, _ := h.trusted(t, s)
+		trusted := map[string]string{}
+		for _, path := range paths {
+			trusted[path.Name] = path.Value
+		}
+		fields := map[string]bool{}
+		for _, field := range stringFields(reflect.TypeOf(s.config), "") {
+			if pathField.MatchString(field) {
+				fields[field] = true
+			}
+		}
+		// A path whose field has another name shows in the example.
+		for field := range h.paths {
+			fields[field] = true
+		}
+		for field := range fields {
+			value, isTrusted := trusted[field]
+			_, isListed := s.notTrusted[field]
+			_, isNoPath := notAPath[field]
+			used[field] = true
+			if isTrusted == (isListed || isNoPath) {
+				t.Errorf("%s: %s must be one of TrustedPaths, or in this test's lists with the reason, and not both", s.name, field)
+			}
+			if isTrusted && value != h.paths[field] {
+				t.Errorf("%s: %s is checked as %q and is %q in the config", s.name, field, value, h.paths[field])
+			}
+		}
+		for field := range trusted {
+			if !fields[field] {
+				t.Errorf("%s: TrustedPaths names %s, which is no path of the config", s.name, field)
+			}
+		}
+		for field := range s.notTrusted {
+			if !fields[field] {
+				t.Errorf("%s: %s is no path of the config; remove it from this test", s.name, field)
+			}
+		}
+	}
+	for field := range notAPath {
+		if !used[field] {
+			t.Errorf("%s is no field of a config; remove it from notAPath", field)
+		}
+	}
+}
+
+// stringFields names the string fields of a config type, and those that
+// hold lists or maps of strings, as the config writes them.
+func stringFields(of reflect.Type, prefix string) []string {
+	switch of.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
+		return stringFields(of.Elem(), prefix)
+	case reflect.String:
+		return []string{prefix}
+	case reflect.Struct:
+		var names []string
+		for i := range of.NumField() {
+			field := of.Field(i)
+			name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+			if name == "" || name == "-" {
+				continue
+			}
+			names = append(names, stringFields(field.Type, strings.TrimPrefix(prefix+"."+name, "."))...)
+		}
+		return names
+	}
+	return nil
+}
+
+// The launchers' host check reads the paths out of the config itself. For
+// each service they are the ones that the service trusts, by the same names
+// and values.
+func TestHostCheckReadsTheSamePathsAsTheServices(t *testing.T) {
+	for _, s := range services {
+		h := newHostConfig(t, s)
+		paths, _ := h.trusted(t, s)
+		var want []string
+		for _, path := range paths {
+			want = append(want, path.Name+"\t"+path.Value)
+		}
+		for _, field := range s.notOnHost {
+			line := field + "\t" + h.paths[field]
+			kept := want[:0]
+			for _, other := range want {
+				if other != line {
+					kept = append(kept, other)
+				}
+			}
+			if len(kept) != len(want)-1 {
+				t.Errorf("%s does not trust %s; remove it from notOnHost", s.name, field)
+			}
+			want = kept
+		}
+		for _, field := range s.onlyOnHost {
+			want = append(want, field+"\t"+h.paths[field])
+		}
+		output, code := pathtrust.HostCheck(t, "--list", s.name, h.path)
+		got := strings.Split(strings.TrimSuffix(output, "\n"), "\n")
+		sort.Strings(want)
+		sort.Strings(got)
+		if code != 0 || strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Errorf("%s: exit %d, the host check reads\n%s\nand the service trusts\n%s", s.name, code, strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+	}
+}
+
+// The host check and the services judge the same layouts alike. ARS's
+// config has a path of each kind: a file and a folder that holds state.
+// Folders that a service makes at its start are the one difference: a
+// launcher makes them first, so the host check wants them there.
+func TestHostCheckJudgesLikeTheServices(t *testing.T) {
+	ars, es := services[0], services[3]
+	me := strconv.Itoa(os.Geteuid())
+	chmod := func(t *testing.T, path string, mode fs.FileMode) {
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const key, root = "tls.key_file", "storage.root_dir"
+	link := func(t *testing.T, h hostConfig, field, target, below string) {
+		link := filepath.Join(filepath.Dir(h.path), "link")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		h.set(t, field, link+below)
+	}
+	for _, test := range []struct {
+		name    string
+		service service
+		arrange func(t *testing.T, h hostConfig)
+		refusal string // what the host check says; empty when both accept
+	}{
+		{"as made", ars, func(*testing.T, hostConfig) {}, ""},
+		{"a file its group can read", ars, func(t *testing.T, h hostConfig) { chmod(t, h.paths[key], 0o640) }, ""},
+		{"a file its group can write", ars, func(t *testing.T, h hostConfig) { chmod(t, h.paths[key], 0o620) }, "has mode 0620: remove its group and other write permission (chmod go-w)"},
+		{"a file others can write", ars, func(t *testing.T, h hostConfig) { chmod(t, h.paths[key], 0o602) }, "has mode 0602: remove its group and other write permission (chmod go-w)"},
+		{"a file that is a link", ars, func(t *testing.T, h hostConfig) { link(t, h, key, h.paths[key], "") }, "is a symbolic link on this host: name tls.key_file by a path with no link in it"},
+		{"a file that is a folder", ars, func(t *testing.T, h hostConfig) { h.set(t, key, h.paths[root]) }, "is not a regular file on this host"},
+		{"a file that is missing", ars, func(t *testing.T, h hostConfig) { h.set(t, key, h.paths[key]+"-none") }, "does not exist on this host"},
+		{"a file below a link", ars, func(t *testing.T, h hostConfig) { link(t, h, key, filepath.Dir(h.paths[key]), "/it") }, "on this host, is a symbolic link: name tls.key_file by a path with no link in it"},
+		{"a file in a folder its group can write", ars, func(t *testing.T, h hostConfig) { chmod(t, filepath.Dir(h.paths[key]), 0o775) }, "has mode 0775: remove its group and other write permission, or move tls.key_file"},
+		{"a file in a folder others can write", ars, func(t *testing.T, h hostConfig) { chmod(t, filepath.Dir(h.paths[key]), 0o757) }, "has mode 0757: remove its group and other write permission, or move tls.key_file"},
+		{"a file in a folder with the sticky bit", ars, func(t *testing.T, h hostConfig) { chmod(t, filepath.Dir(h.paths[key]), 0o777|fs.ModeSticky) }, ""},
+		{"every path below a folder its group can write", ars, func(t *testing.T, h hostConfig) { chmod(t, filepath.Dir(filepath.Dir(h.path)), 0o775) }, "has mode 0775: remove its group and other write permission, or move the config file"},
+		{"every path below a folder with the sticky bit", ars, func(t *testing.T, h hostConfig) {
+			chmod(t, filepath.Dir(filepath.Dir(h.path)), 0o777|fs.ModeSticky)
+		}, ""},
+		{"a file with .. in its path", ars, func(t *testing.T, h hostConfig) {
+			h.set(t, key, filepath.Dir(h.paths[key])+"/../"+key+"/it")
+		}, "must be an absolute path without a trailing slash, . or .."},
+		// Python's normal form keeps two slashes at the front.
+		{"a file whose path starts with two slashes", ars, func(t *testing.T, h hostConfig) { h.set(t, key, "/"+h.paths[key]) }, "must be an absolute path without a trailing slash, . or .."},
+		{"a state folder its group can read", ars, func(t *testing.T, h hostConfig) { chmod(t, h.paths[root], 0o750) }, ""},
+		{"a state folder its group can write", ars, func(t *testing.T, h hostConfig) { chmod(t, h.paths[root], 0o770) }, "has mode 0770: remove its group and other write permission (chmod go-w)"},
+		{"a state folder with the sticky bit that others can write", ars, func(t *testing.T, h hostConfig) { chmod(t, h.paths[root], 0o777|fs.ModeSticky) }, "remove its group and other write permission (chmod go-w)"},
+		{"a state folder that is a link", ars, func(t *testing.T, h hostConfig) { link(t, h, root, h.paths[root], "") }, "is a symbolic link on this host: name storage.root_dir by a path with no link in it"},
+		{"a state folder that is a file", ars, func(t *testing.T, h hostConfig) { h.set(t, root, h.paths[key]) }, "is not a folder on this host"},
+		{"a state folder below a link", ars, func(t *testing.T, h hostConfig) { link(t, h, root, filepath.Dir(h.paths[root]), "/it") }, "on this host, is a symbolic link: name storage.root_dir by a path with no link in it"},
+		{"an execution root with white space around it", es, func(t *testing.T, h hostConfig) {
+			h.set(t, "execution.staging_root_dir", " "+h.paths["execution.staging_root_dir"]+"/ ")
+		}, ""},
+		{"an execution root its group can write", es, func(t *testing.T, h hostConfig) {
+			chmod(t, h.paths["execution.results_root_dir"], 0o770)
+		}, "has mode 0770: remove its group and other write permission (chmod go-w)"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newHostConfig(t, test.service)
+			test.arrange(t, h)
+			paths, _ := h.trusted(t, test.service)
+			err := pathtrust.Service(test.service.upper()).Check(paths...)
+			output, code := pathtrust.HostCheck(t, test.service.name, h.path, me, me)
+			refused := test.refusal != ""
+			if (err != nil) != refused || (code != 0) != refused {
+				t.Fatalf("refused: want %v; the service: %v; the host check: exit %d, %s", refused, err, code, output)
+			}
+			if refused && (code != 1 || !strings.Contains(output, test.refusal) || !strings.HasPrefix(output, test.service.upper()+" start refused: ") || strings.Count(output, "\n") != 1) {
+				t.Fatalf("the host check does not refuse in one line with %q: exit %d, %q", test.refusal, code, output)
+			}
+		})
+	}
+}
+
+// The host check also refuses a path that Docker would read as another one,
+// in the config file's own name too.
+func TestHostCheckRefusesAConfigFileThatDockerCannotName(t *testing.T) {
+	folder, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, me := filepath.Join(folder, "a:b.json"), strconv.Itoa(os.Geteuid())
+	if err := os.WriteFile(config, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	want := "ARS start refused: the config file " + config + " contains a colon, which `docker run -v` reads as a separator: "
+	if output, code := pathtrust.HostCheck(t, "ars", config, me, me); code != 1 || !strings.HasPrefix(output, want) {
+		t.Fatalf("exit %d, %q; want exit 1, %q", code, output, want)
+	}
+}
+
+// Each program holds its config file to the rule before it reads it, since
+// the config names every other path: the config here is no JSON. `es state`
+// does not, because an operator may run it as root over a config of their
+// own.
+func TestEveryProgramRefusesAConfigThatOthersCouldReplace(t *testing.T) {
+	bin := t.TempDir()
+	build := exec.Command("go", "build", "-o", bin+"/", "execution-substrate/cmd/ars", "execution-substrate/cmd/egs", "execution-substrate/cmd/ags", "execution-substrate/cmd/es")
+	build.Dir = testutil.Root
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build the programs: %v: %s", err, output)
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder := filepath.Join(dir, "etc")
+	if err := os.Mkdir(folder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(folder, "config.json")
+	if err := os.WriteFile(config, []byte("no JSON"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := func(program string, args ...string) (string, int) {
+		command := exec.Command(filepath.Join(bin, program), args...)
+		command.Dir = dir
+		output, err := command.CombinedOutput()
+		if err != nil && !errors.As(err, new(*exec.ExitError)) {
+			t.Fatal(err)
+		}
+		return string(output), command.ProcessState.ExitCode()
+	}
+	refusal := fmt.Sprintf("load config: %s, above the config file, has mode 0775: its group and others must not write it\n", folder)
+	for _, s := range services {
+		if output, code := run(s.name, "-config", config); code == 0 || strings.Contains(output, "above the config file") || !strings.Contains(output, "load config: ") {
+			t.Errorf("%s over a config only this user can replace: exit %d, %s", s.name, code, output)
+		}
+		if err := os.Chmod(folder, 0o775); err != nil {
+			t.Fatal(err)
+		}
+		if output, code := run(s.name, "-config", config); code == 0 || !strings.HasSuffix(output, refusal) {
+			t.Errorf("%s: exit %d, %q, want %q", s.name, code, output, refusal)
+		}
+		if output, code := run(s.name); code == 0 || !strings.Contains(output, "-config is required") {
+			t.Errorf("%s without -config: exit %d, %q", s.name, code, output)
+		}
+		if s.name == "es" {
+			if output, code := run("es", "state", "show", "-config", config); code == 0 || strings.Contains(output, "above the config file") {
+				t.Errorf("es state: exit %d, %q", code, output)
+			}
+		}
+		if err := os.Chmod(folder, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

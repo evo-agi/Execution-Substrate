@@ -41,6 +41,10 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 verify_ars_storage_for_operator "${ARS_CONFIG}" "${CONTAINER_USER}"
 trap - TERM HUP
+# In the container ARS sees only what is bound into it, so the host's folders
+# above its files are checked here, at every start, once the check above has
+# made the storage directories that were missing.
+verify_service_paths_on_host ars "${ARS_CONFIG}" "${CONTAINER_USER%%:*}"
 # scripts/01_bringup.sh up starts ARS's readiness wait only once this check
 # has passed, because on large storage the check takes a while. It names a file
 # for this launcher to create then. The file only reports a passed check; there

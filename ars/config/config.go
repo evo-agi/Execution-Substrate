@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"execution-substrate/internal/callerallowlist"
+	"execution-substrate/internal/pathtrust"
 )
 
 type Config struct {
@@ -126,6 +127,20 @@ func (c Config) Validate() error {
 	}
 
 	return nil
+}
+
+// TrustedPaths are the paths of c that ARS holds to the parent-folder rule
+// when it starts (internal/pathtrust): its TLS files and its storage.
+// The config file itself is not here; cmd/ars checks it.
+func (c Config) TrustedPaths() []pathtrust.Path {
+	return []pathtrust.Path{
+		{Name: "tls.cert_file", Value: c.TLS.CertFile},
+		{Name: "tls.key_file", Value: c.TLS.KeyFile},
+		{Name: "tls.client_ca_file", Value: c.TLS.ClientCAFile},
+		{Name: "storage.root_dir", Value: c.Storage.RootDir, Folder: true},
+		{Name: "storage.index_file", Value: c.Storage.IndexFile},
+		{Name: "storage.runtime_dir", Value: c.Storage.RuntimeDir, Folder: true},
+	}
 }
 
 func (c Config) ReadTimeout() time.Duration {

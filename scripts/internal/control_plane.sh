@@ -269,6 +269,10 @@ if user_match is None:
     raise SystemExit(1)
 IDENTITY = f"{user_match.group(1)}:{user_match.group(2)}"
 IDENTITY_UID = int(user_match.group(1))
+# ARS refuses a storage or runtime directory, or a folder above one, that its
+# group or others can write, so the ones made below never are, whatever the
+# caller's umask.
+os.umask(os.umask(0o022) | 0o022)
 IMAGE = sys.argv[3]
 CONTAINER_NAME = sys.argv[4]
 MOUNT_SPECS = sys.argv[5:]
@@ -699,7 +703,7 @@ def get_path(*segments):
     return current.strip() if isinstance(current, str) else ""
 
 def get_exact_path(*segments):
-    # state.dir is mounted exactly as ES and es_state_dir_host_check.py read
+    # state.dir is mounted exactly as ES and service_paths_host_check.py read
     # it: stripped, a name ending in white space would check one folder on
     # the host and mount another.
     current = cfg
@@ -726,7 +730,7 @@ elif service == "es":
     results_root = get_path("execution", "results_root_dir")
     spire_socket = get_path("execution", "spire_workload_api_socket_path")
     state_dir = get_exact_path("state", "dir")
-    # A lone surrogate or U+FFFD in state.dir is es_state_dir_host_check.py's
+    # A lone surrogate or U+FFFD in state.dir is service_paths_host_check.py's
     # to refuse, in one line, before any container starts; printed here, a
     # lone high surrogate would stop this step with a traceback instead.
     if any(0xD800 <= ord(char) <= 0xDFFF or char == "\ufffd" for char in state_dir):
@@ -824,15 +828,23 @@ verify_supported_local_es_root_profile() {
   fi
 }
 
-# verify_es_state_dir_on_host applies ES's rule for state.dir and the folders
-# above it (.docs/system_overview/configuration.md, "state") to the host's
-# folders, before ES starts in a container: there ES sees only the folders
-# bound into it, which Docker makes, and a link in the host path is followed
-# before ES starts. The second argument is the UID ES runs as in the
-# container. -X utf8, as in control_plane_mount_specs: the check names the
-# folder that ES opens, whatever the host's locale.
-verify_es_state_dir_on_host() {
-  python3 -I -X utf8 "$(bringup_repo_root)/scripts/internal/es_state_dir_host_check.py" "$1" "$2"
+# verify_service_paths_on_host holds the paths that a service trusts to the
+# parent-folder rule on the host (.docs/system_overview/configuration.md,
+# "Paths a service trusts"), before the service starts in a container: there
+# it sees only what is bound into it, below folders that Docker makes, and a
+# link in the host path is followed before it starts. The arguments are the
+# service, its config and the UID it runs as in the container; EUID is the
+# user of this launcher. In supported-local ES runs as root and reads a key
+# from a folder that only root can enter, so for a service that runs as root
+# the check runs as root too where sudo asks for no password; without that, it
+# refuses what it cannot see. -X utf8, as in control_plane_mount_specs: the
+# check names the paths that the service opens, whatever the host's locale.
+verify_service_paths_on_host() {
+  local -a as_root=()
+  if [[ "$3" == 0 ]] && (( EUID != 0 )) && command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+    as_root=(sudo -n)
+  fi
+  ${as_root[@]+"${as_root[@]}"} python3 -I -X utf8 "$(bringup_repo_root)/scripts/internal/service_paths_host_check.py" "$1" "$2" "$3" "${EUID}"
 }
 
 verify_es_staging_invariant() {
@@ -913,11 +925,13 @@ PY
     verify_supported_local_es_root_profile "${config_path}" "ES staging invariant failed" || return 1
   fi
   if [[ -z "${roots_profile}" ]]; then
+    # ES refuses an execution root, or a folder above one, that its group or
+    # others can write, whatever the caller's umask.
     if [[ ! -d "${staging_root}" ]]; then
-      mkdir -p "${staging_root}"
+      (umask g-w,o-w && mkdir -p "${staging_root}")
     fi
     if [[ ! -d "${results_root}" ]]; then
-      mkdir -p "${results_root}"
+      (umask g-w,o-w && mkdir -p "${results_root}")
     fi
     if [[ ! -d "${staging_root}" ]]; then
       echo "ES staging invariant failed: staging root does not exist: ${staging_root}" >&2
