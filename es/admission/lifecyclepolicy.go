@@ -7,16 +7,22 @@ import "sort"
 // ad hoc helpers.
 type currentLifecycleProjectionPolicy struct{}
 
-func (currentLifecycleProjectionPolicy) selectAllocation(entries []nomadAllocationListEntry) (nomadAllocationListEntry, bool) {
-	if len(entries) == 0 {
-		return nomadAllocationListEntry{}, false
+// selectAllocation picks the allocation that status, logs and result answer
+// from. A run can have more than one: Nomad places a new allocation when it
+// lost contact with the client that runs the first, although ES's jobs allow
+// no reschedule. An allocation that has not ended goes before one that has,
+// and then the most recently modified one goes first. othersEnded says that
+// every allocation except the selected one has ended.
+func (currentLifecycleProjectionPolicy) selectAllocation(allocations []nomadAllocation) (selected nomadAllocation, othersEnded bool, ok bool) {
+	if len(allocations) == 0 {
+		return nomadAllocation{}, false, false
 	}
 
-	// The current lifecycle slice treats the most recently modified allocation
-	// as the one meaningful public projection target until a broader
-	// retry/reschedule model exists.
-	sort.SliceStable(entries, func(i, j int) bool {
-		return entries[i].ModifyIndex > entries[j].ModifyIndex
+	sort.SliceStable(allocations, func(i, j int) bool {
+		if iEnded, jEnded := allocations[i].ended(), allocations[j].ended(); iEnded != jEnded {
+			return jEnded
+		}
+		return allocations[i].ModifyIndex > allocations[j].ModifyIndex
 	})
-	return entries[0], true
+	return allocations[0], len(allocations) == 1 || allocations[1].ended(), true
 }

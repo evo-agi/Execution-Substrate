@@ -17,8 +17,8 @@ import (
 // stops them. ES answers a run's lifecycle routes only to its run submitter
 // (.docs/execution_lifecycle/contracts.md, section 4, run submitter), so the
 // operator stops another caller's run on the box, as root, with ES's own
-// Nomad token. The test below cuts step 5's two box blocks out of the
-// runbook byte for byte and runs them, without sudo, against a real Nomad
+// Nomad token. The tests below cut step 5's three box blocks out of the
+// runbook byte for byte and run them, without sudo, against a real Nomad
 // that the operator tool provisioned with ACLs, as on the box; only the
 // box's fixed Nomad address, CA path and token paths are replaced, each
 // exactly once.
@@ -26,7 +26,7 @@ import (
 const (
 	step5Start         = "### 5. Cancel runs that must not finish\n"
 	step5ListFirstLine = "sudo bash -s <<'SH'"
-	step5StopFirstLine = "sudo bash -s -- '<run id>' <<'SH'"
+	step5RunFirstLine  = "sudo bash -s -- '<run id>' <<'SH'"
 	boxNomadEnvLine    = "export NOMAD_ADDR=https://127.0.0.1:4646 NOMAD_CACERT=/etc/nomad.d/tls/ca.pem"
 	runSubmitterKey    = "execution_substrate.run_submitter"
 	// step5NoNodeDatacenter is a datacenter no node of the test Nomad is in.
@@ -54,8 +54,8 @@ func revokeRunbookStep5(t *testing.T) string {
 	return section[:end]
 }
 
-// step5Blocks returns step 5's bash blocks: the listing, the Mac cancel and
-// the box stop.
+// step5Blocks returns step 5's bash blocks: the listing, the Mac cancel, the
+// box stop and the search for the containers of a lost run.
 func step5Blocks(t *testing.T) []string {
 	t.Helper()
 	section := revokeRunbookStep5(t)
@@ -63,8 +63,8 @@ func step5Blocks(t *testing.T) []string {
 	for _, m := range regexp.MustCompile("(?ms)^```bash\n(.*?)\n```$").FindAllStringSubmatch(section, -1) {
 		blocks = append(blocks, m[1])
 	}
-	if len(blocks) != 3 {
-		t.Fatalf("step 5 has %d bash blocks, want 3 (the listing, the Mac cancel, the box stop)", len(blocks))
+	if len(blocks) != 4 {
+		t.Fatalf("step 5 has %d bash blocks, want 4 (the listing, the Mac cancel, the box stop, the containers of a lost run)", len(blocks))
 	}
 	return blocks
 }
@@ -236,7 +236,7 @@ func TestRevokeRunbookStep5BlocksListAndStopRunsOnARealNomad(t *testing.T) {
 		}
 	}
 
-	stop := step5Program(t, blocks[2], step5StopFirstLine, map[string]string{
+	stop := step5Program(t, blocks[2], step5RunFirstLine, map[string]string{
 		boxNomadEnvLine: boxEnv,
 		"/etc/execution-substrate/nomad-acl/es-token": harness.esTokenFile,
 	})
@@ -388,7 +388,43 @@ func TestRevokeRunbookStep5WaitsForTheWorkloadNotTheJobStatus(t *testing.T) {
 		t.Fatalf("Docker runs %d of the job's two containers before the stop, want both", running)
 	}
 
-	stop := step5Program(t, blocks[2], step5StopFirstLine, map[string]string{
+	// The block for a run that stays lost asks Docker, not the Nomad client,
+	// so it answers the same whatever client status Nomad has.
+	containers := step5Program(t, blocks[3], step5RunFirstLine, map[string]string{
+		boxNomadEnvLine: boxEnv,
+		"/etc/execution-substrate/nomad-acl/observer-token": harness.observerTokenFile,
+	})
+	requireContainerLines := func(containerPattern string) {
+		t.Helper()
+		output, code := runStep5Program(t, containers, runID)
+		lines := strings.Split(strings.TrimSuffix(output, "\n"), "\n")
+		if code != 0 || len(lines) != 2 {
+			t.Fatalf("container block exited %d:\n%s\nwant exit 0 and one line for each allocation", code, output)
+		}
+		for _, allocation := range allocationIDs {
+			if want := regexp.MustCompile("(?m)^allocation " + allocation.ID + " container: " + containerPattern + "$"); !want.MatchString(output) {
+				t.Fatalf("container block printed\n%s\nwant a line %q", output, want)
+			}
+		}
+	}
+	requireContainerLines("[0-9a-f]{12}")
+	for _, refused := range []struct{ arg, want string }{
+		{"run-5555555555555555; true", "not a run ID: run-5555555555555555; true"},
+		{"run-3333333333333333", "could not read exec-run-3333333333333333"},
+	} {
+		if output, code := runStep5Program(t, containers, refused.arg); code != 1 || !strings.Contains(output, refused.want) || strings.Contains(output, "container:") {
+			t.Fatalf("container block with %q exited %d:\n%s\nwant exit 1 and %q", refused.arg, code, output, refused.want)
+		}
+	}
+	noDocker := t.TempDir()
+	if err := os.WriteFile(filepath.Join(noDocker, "docker"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if output, code := runStep5ProgramOnPath(t, containers, noDocker+string(os.PathListSeparator)+os.Getenv("PATH"), runID); code != 1 || output != "Docker did not answer\n" {
+		t.Fatalf("container block without Docker exited %d:\n%s\nwant exit 1 and only that Docker did not answer", code, output)
+	}
+
+	stop := step5Program(t, blocks[2], step5RunFirstLine, map[string]string{
 		boxNomadEnvLine: boxEnv,
 		"/etc/execution-substrate/nomad-acl/es-token": harness.esTokenFile,
 	})
@@ -431,6 +467,7 @@ func TestRevokeRunbookStep5WaitsForTheWorkloadNotTheJobStatus(t *testing.T) {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+	requireContainerLines("none")
 	if deadWhileRunning == 0 {
 		t.Fatal("the listing never showed the job dead while its container still ran: the test no longer shows why step 5 waits for the allocations")
 	}
@@ -439,8 +476,10 @@ func TestRevokeRunbookStep5WaitsForTheWorkloadNotTheJobStatus(t *testing.T) {
 		"A job shows `dead` as soon as Nomad accepts a stop, while its workload can still run:",
 		"A run's workload has ended only once each status after `allocations:` on its line is `complete` or `failed`.",
 		"A `dead` job whose line shows `allocations: none` was stopped before Nomad placed it, so it never ran: list once more a few seconds later to see that it stays so.",
-		"`lost` or `unknown` means Nomad has lost touch with the client that runs it: do not count that run as stopped until a later listing shows `complete` or `failed` for it.",
-		"ES counts an allocation that Nomad reports `lost` as terminal too, so check the run's line in the listing block as after a stop on the box.",
+		"`lost` or `unknown` means Nomad has lost touch with the client that runs it: do not count that run as stopped until a later listing shows `complete` or `failed` for it, or the end of this step has shown that nothing of it runs.",
+		"A run with a `lost` or `unknown` allocation stays `running` in ES, so the script gives up on it: go on below. An ES from before this rule called such a run terminal: if the box runs one, check the run's line in the listing block as after a stop on the box.",
+		"If the line of a stopped run still shows `lost` or `unknown`, look at the Nomad client first. On the box, `systemctl is-active nomad.service` must print `active`; if it does not, start Nomad with `sudo systemctl start nomad.service`. A client that is back reports how the workload ended: run the listing block again after a minute. If the line does not change, that client no longer knows the allocation, and will not start it. Then only a container that is still there can run the workload. Look for it on the box (replace `<run id>`):",
+		"Expect one line for each allocation of the run. `container: none` on every line means that nothing of the run runs on the box. A container ID means that the workload still runs: stop it with `sudo docker stop <container ID>` and run the block again.",
 	} {
 		if !strings.Contains(prose, sentence) {
 			t.Fatalf("step 5 does not say %q", sentence)

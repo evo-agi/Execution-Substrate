@@ -27,6 +27,7 @@ const (
 	helperReadinessTimeout         = 10 * time.Second
 	processKillTimeout             = 5 * time.Second
 	workloadTimeoutExit            = 124
+	runStartedAgainExit            = 125
 	markerFileMode                 = 0o640
 	activeRunTraversalDirMode      = 0o711
 	activePlatformTraversalDirMode = 0o711
@@ -53,6 +54,9 @@ func runSupervisor(args []string) error {
 
 	paths, err := runtimePathsFromEnvironment()
 	if err != nil {
+		return err
+	}
+	if err := claimOnlyStart(filepath.Join(filepath.Dir(cfg.workDir), "platform")); err != nil {
 		return err
 	}
 	if err := prepareRuntimeFilesystem(cfg, paths); err != nil {

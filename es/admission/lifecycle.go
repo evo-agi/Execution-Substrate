@@ -39,16 +39,22 @@ type nomadJobTask struct {
 	Env  map[string]string `json:"Env"`
 }
 
-type nomadAllocationListEntry struct {
-	ID          string `json:"ID"`
-	ModifyIndex uint64 `json:"ModifyIndex"`
-}
-
-type nomadAllocationDetail struct {
+// nomadAllocation is one allocation of a job, as Nomad answers it alone and in
+// the job's list of allocations.
+type nomadAllocation struct {
 	ID           string                    `json:"ID"`
 	ClientStatus string                    `json:"ClientStatus"`
 	ModifyIndex  uint64                    `json:"ModifyIndex"`
 	TaskStates   map[string]nomadTaskState `json:"TaskStates"`
+}
+
+// projectedAllocation is the allocation that status, logs and result answer
+// from.
+type projectedAllocation struct {
+	nomadAllocation
+	// runEnded says that the run is over: this allocation and every other
+	// allocation of the run have ended.
+	runEnded bool
 }
 
 type nomadTaskState struct {
@@ -117,30 +123,17 @@ func (s *Service) Status(ctx context.Context, runID string) (ExecutionStatusResu
 	result.LifecycleProjection = lifecycleProjectionFromNomad(job.ModifyIndex, allocation.ModifyIndex)
 
 	result.Status = executionLifecycleStatusRunning
-	result.Terminal = isTerminalAllocationStatus(strings.TrimSpace(allocation.ClientStatus))
-	observation := outcomeObservationNomadProjectedAllocation
-
-	taskState, ok := allocation.TaskStates[nomadTaskName]
-	if !ok {
-		if result.Terminal {
-			result.Status = executionLifecycleStatusTerminal
-			s.maybeRetainTerminalResult(locator, submitter, allocation)
-		}
-		result.OutcomeEvidence = statusOutcomeEvidence(observation, result.LifecycleProjection, result.Terminal)
-		return result, nil
-	}
-	observation = outcomeObservationNomadTaskStateProjection
-	if !result.Terminal && strings.TrimSpace(taskState.State) == "dead" {
-		result.Terminal = true
-	}
+	result.Terminal = allocation.runEnded
 	if result.Terminal {
 		result.Status = executionLifecycleStatusTerminal
-	}
-	if exitCode, ok := taskState.exitCode(); ok {
-		result.ExitCode = &exitCode
-	}
-	if result.Terminal {
 		s.maybeRetainTerminalResult(locator, submitter, allocation)
+	}
+	observation := outcomeObservationNomadProjectedAllocation
+	if taskState, ok := allocation.TaskStates[nomadTaskName]; ok {
+		observation = outcomeObservationNomadTaskStateProjection
+		if exitCode, ok := taskState.exitCode(); ok && result.Terminal {
+			result.ExitCode = &exitCode
+		}
 	}
 	result.OutcomeEvidence = statusOutcomeEvidence(observation, result.LifecycleProjection, result.Terminal)
 
@@ -225,12 +218,9 @@ func (s *Service) Logs(ctx context.Context, runID string) (ExecutionLogsResult, 
 	if err != nil {
 		return ExecutionLogsResult{}, err
 	}
-	terminalObserved := allocationTerminal(allocation)
-	if terminalObserved {
-		s.maybeRetainTerminalResult(locator, submitter, allocation)
-	}
+	s.maybeRetainTerminalResult(locator, submitter, allocation)
 	return ExecutionLogsResult{
-		OutcomeEvidence: logsOutcomeEvidence(terminalObserved),
+		OutcomeEvidence: logsOutcomeEvidence(allocation.runEnded),
 		Payload:         logs,
 	}, nil
 }
@@ -271,12 +261,16 @@ func (s *Service) lifecycleRuntimeUnavailableError() *Error {
 	return nil
 }
 
-func isTerminalAllocationStatus(status string) bool {
-	switch strings.TrimSpace(status) {
-	case "complete", "failed", "lost":
+// ended reports whether the allocation's workload has ended. The client status
+// "lost" or "unknown" does not say so: Nomad has no contact with the client
+// that runs the allocation, the workload may still be running, and the client
+// reports how it ended once it is back.
+func (allocation *nomadAllocation) ended() bool {
+	switch strings.TrimSpace(allocation.ClientStatus) {
+	case "complete", "failed":
 		return true
 	default:
-		return false
+		return strings.TrimSpace(allocation.TaskStates[nomadTaskName].State) == "dead"
 	}
 }
 
@@ -301,7 +295,7 @@ func (c *nomadClient) fetchJob(ctx context.Context, jobID string) (nomadJobSumma
 	}
 }
 
-func (c *nomadClient) fetchProjectedAllocation(ctx context.Context, jobID string) (*nomadAllocationDetail, *Error) {
+func (c *nomadClient) fetchProjectedAllocation(ctx context.Context, jobID string) (*projectedAllocation, *Error) {
 	response, err := c.get(ctx, "/v1/job/"+jobID+"/allocations", nil)
 	if err != nil {
 		return nil, nomadUnavailableError("execution runtime is unavailable")
@@ -312,11 +306,11 @@ func (c *nomadClient) fetchProjectedAllocation(ctx context.Context, jobID string
 		return nil, nomadUnavailableError(fmt.Sprintf("execution runtime returned status %d", response.StatusCode))
 	}
 
-	var payload []nomadAllocationListEntry
+	var payload []nomadAllocation
 	if err := decodeBoundedCompatibleJSONDocumentResponse(response, &payload); err != nil {
 		return nil, nomadUnavailableError("execution runtime returned an invalid allocation response")
 	}
-	selected, ok := currentLifecycleProjectionPolicy{}.selectAllocation(payload)
+	selected, othersEnded, ok := currentLifecycleProjectionPolicy{}.selectAllocation(payload)
 	if !ok {
 		return nil, nil
 	}
@@ -328,7 +322,10 @@ func (c *nomadClient) fetchProjectedAllocation(ctx context.Context, jobID string
 	if selected.ModifyIndex > detail.ModifyIndex {
 		detail.ModifyIndex = selected.ModifyIndex
 	}
-	return &detail, nil
+	return &projectedAllocation{
+		nomadAllocation: detail,
+		runEnded:        othersEnded && detail.ended(),
+	}, nil
 }
 
 func lifecycleProjectionFromNomad(indices ...uint64) LifecycleProjection {
@@ -344,28 +341,28 @@ func lifecycleProjectionFromNomad(indices ...uint64) LifecycleProjection {
 	}
 }
 
-func (c *nomadClient) fetchAllocation(ctx context.Context, allocationID string) (nomadAllocationDetail, *Error) {
+func (c *nomadClient) fetchAllocation(ctx context.Context, allocationID string) (nomadAllocation, *Error) {
 	response, err := c.get(ctx, "/v1/allocation/"+allocationID, nil)
 	if err != nil {
-		return nomadAllocationDetail{}, nomadUnavailableError("execution runtime is unavailable")
+		return nomadAllocation{}, nomadUnavailableError("execution runtime is unavailable")
 	}
 	defer response.Body.Close()
 
 	switch response.StatusCode {
 	case http.StatusOK:
-		var payload nomadAllocationDetail
+		var payload nomadAllocation
 		if err := decodeBoundedCompatibleJSONDocumentResponse(response, &payload); err != nil {
-			return nomadAllocationDetail{}, nomadUnavailableError("execution runtime returned an invalid allocation response")
+			return nomadAllocation{}, nomadUnavailableError("execution runtime returned an invalid allocation response")
 		}
 		return payload, nil
 	case http.StatusNotFound:
-		return nomadAllocationDetail{}, &Error{
+		return nomadAllocation{}, &Error{
 			Status:  http.StatusConflict,
 			Code:    codeLogsUnavailable,
 			Message: "execution allocation is not ready",
 		}
 	default:
-		return nomadAllocationDetail{}, nomadUnavailableError(fmt.Sprintf("execution runtime returned status %d", response.StatusCode))
+		return nomadAllocation{}, nomadUnavailableError(fmt.Sprintf("execution runtime returned status %d", response.StatusCode))
 	}
 }
 

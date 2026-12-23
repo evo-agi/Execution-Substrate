@@ -14417,8 +14417,8 @@ func TestProofAllocationExactOneDocsContract(t *testing.T) {
 		phrases []string
 	}{
 		{standingAdmissionRulesPath, []string{"Review-12 PROOF-RUN-LINEAGE-01 exact-one allocation repair", "exactly one", "internal allocation-selection policy", "independent Review-12 audit"}},
-		{".docs/execution_lifecycle/contracts.md", []string{"exactly one", "Zero or multiple allocations", "latest-`ModifyIndex`", "explicit redesign"}},
-		{".docs/supported_local_cp_consumer_runbook.md", []string{"Review-12 exact-one proof allocation lineage", "Zero or multiple entries", "latest-`ModifyIndex`", "independent Review-12 audit"}},
+		{".docs/execution_lifecycle/contracts.md", []string{"exactly one", "Zero or multiple allocations", "internal allocation-selection rule (section 12)", "explicit redesign"}},
+		{".docs/supported_local_cp_consumer_runbook.md", []string{"Review-12 exact-one proof allocation lineage", "Zero or multiple entries", "ES's internal allocation selection", "independent Review-12 audit"}},
 		{"scripts/73_supported_local_proof.sh", []string{"proof allocation count must be exactly one", "proof allocation entry invalid", "proof allocation id invalid"}},
 	}
 	for _, check := range checks {
@@ -15926,9 +15926,9 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 		// Check 01 of PR #147 (C01-N2): `dead` with `allocations: none` has no
 		// statuses to wait for.
 		"A `dead` job whose line shows `allocations: none` was stopped before Nomad placed it, so it never ran: list once more a few seconds later to see that it stays so.",
-		"`lost` or `unknown` means Nomad has lost touch with the client that runs it: do not count that run as stopped until a later listing shows `complete` or `failed` for it.",
+		"`lost` or `unknown` means Nomad has lost touch with the client that runs it: do not count that run as stopped until a later listing shows `complete` or `failed` for it, or the end of this step has shown that nothing of it runs.",
 		"Then run the listing block again until the run's line shows `dead` and each status after `allocations:` is `complete` or `failed`; `dead` alone shows only that Nomad accepted the stop.",
-		"ES counts an allocation that Nomad reports `lost` as terminal too, so check the run's line in the listing block as after a stop on the box.",
+		"A run with a `lost` or `unknown` allocation stays `running` in ES, so the script gives up on it: go on below.",
 		"- `TestRevokeRunbookStep5WaitsForTheWorkloadNotTheJobStatus` in the same file runs one job shaped like ES's, with two allocations, on a real Nomad 2.1.1 with ACLs and a Docker client, as a workload that ignores the stop signal, stops it with the box stop block and runs the listing block until the run's line says the workload has ended: the line never says so while Docker still runs the container, and it first shows the job `dead` with its allocations `running`, which is why step 5 waits for the allocations.",
 		"- **2026-12-18:** red-team pass B of PR #107: Nomad showed a stopped job `dead` about five seconds before its workload ended, so the listing prints each allocation's client status, and step 5 waits for `complete` or `failed` instead of `dead` (RT107-1); a `dead` job whose line shows `allocations: none` never ran (check 01 of PR #147).",
 		"`TestSubmitRecordsTheMountArtifactDigestsInTaskMeta` in `es/admission/submit_trust_recheck_test.go` checks that a run with mounts also records its mount artifact digests, sorted and each once, and a run without mounts no such key, and `TestRevocationRunbookStep5PrintsTheArtifactKeysSubmitWrites` that step 5's block prints all three keys.",

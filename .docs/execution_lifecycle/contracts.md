@@ -152,7 +152,7 @@ closed without a Nomad execution projection or a successful proof. Honest
 summary, status, and log-assertion projections may remain as partial failure
 evidence in the exclusive failure generation. This is a bounded proof rule,
 not a general Nomad retry, reschedule, or multi-allocation policy; it does not
-change ES's internal latest-`ModifyIndex` allocation-selection rule. A proof
+change ES's internal allocation-selection rule (section 12). A proof
 contract for multiple meaningful allocations requires explicit redesign.
 Node-detail admission parses a loopback-only URL with explicit port and no
 userinfo, query, fragment, or non-root path; responses are individually and
@@ -1744,9 +1744,10 @@ Successful response is `200` JSON with these current fields:
   private keys, API keys, proof secrets, secret payloads, lease IDs, or lease
   durations.
 - If the job exists but no allocation is yet selected, status still succeeds with `status = "submitted"`.
-- Once an allocation is selected and not terminal, status returns `status = "running"`.
-- Once the selected job/allocation path reaches a terminal state, status returns `status = "terminal"`.
-- Failed workloads still return `200`; failure is expressed through terminal state plus `exit_code` when available.
+- While an allocation of the run has not ended (section 12), status returns `status = "running"`.
+- Once the run is over (section 12), status returns `status = "terminal"`.
+- Failed workloads still return `200`; failure is expressed through terminal state plus `exit_code` when available. A status that is not terminal has no `exit_code`.
+- `exit_code` `125` says that the runtime started the run's container again and that this start ran nothing (section 12A), unless the workload itself exited with `125`.
 - ES must not synthesize richer lifecycle phases than the current Nomad-backed projection exposes.
 - `outcome_evidence` is an additive read-only descriptor for the status observation ES just served. In the current slice its `source` is `nomad`; its `observation` label is one of `nomad_job_projection`, `nomad_projected_allocation`, or `nomad_task_state_projection`; its nested `lifecycle_projection` repeats the opaque status read token; and `provider_terminal_observed` says whether this status read observed a terminal provider state.
 - `outcome_evidence` remains bounded evidence/projection; current labels are
@@ -1858,7 +1859,7 @@ Current shape:
 - The public response no longer carries scheduler job/allocation identifiers or task-state detail.
 - The projection revision is the only current status lifecycle read-coordination fact; it does not imply an ES-owned lifecycle-state store.
 - `authority_handoff`, when present, is a separate runtime-handoff evidence fact, not a lifecycle revision or write-coordination token.
-- `outcome_evidence` is a current-slice status evidence descriptor. It does not make Nomad job IDs, allocation IDs, task IDs, task-state detail, or the current latest-allocation rule public contract.
+- `outcome_evidence` is a current-slice status evidence descriptor. It does not make Nomad job IDs, allocation IDs, task IDs, task-state detail, or the current allocation-selection rule public contract.
 - Lifecycle vocabulary beyond this current Nomad-backed projection, execution
   locator/allocation projection, retained-result route evolution, runtime
   identity handoff ownership, workload-zone runtime-config ownership, and ARS
@@ -1914,7 +1915,7 @@ Successful response is:
   contract; ES does not sanitize, interpret, or promote raw log content into
   scheduler, CP run-control, credential, or policy authority.
 - No streaming, pagination, tailing, stderr aggregation, or multi-allocation merge exists in the current contract.
-- If logs observes a terminal task, ES first attempts idempotent retention of any files under `/execution/run/result`.
+- If logs observes that the run is over (section 12), ES first attempts idempotent retention of any files under `/execution/run/result`.
 - Logs retrieval and its result-retention attempt never authorize staging
   deletion or any other staging mutation.
 - Successful Logs bytes are intentionally unbounded opaque authenticated
@@ -1938,7 +1939,7 @@ Successful response is:
 
 **Bounded slice contract**
 
-- Latest-allocation-only lookup is a bounded rule.
+- Lookup through one allocation only is a bounded rule.
 - The logs contract is intentionally narrow:
   - task `task`
   - stdout only
@@ -2315,21 +2316,42 @@ Successful response is `200` JSON with these fields:
 
 **Observed current contract**
 
-- ES uses one explicit internal projected-allocation policy that currently selects the latest Nomad allocation by `ModifyIndex` for detailed status/log lookup.
+- An allocation has ended when Nomad reports its client status as `complete` or `failed`, or its task as `dead`. The client statuses `lost` and `unknown` are not an end: Nomad has no contact with the client that runs the allocation, the workload may still be running, and the client reports how it ended once it is back.
+- A run is over when every one of its allocations has ended. Nomad reports a job as `dead` as soon as it accepts a stop, so the job's status decides only for a run that has no allocation.
+- ES uses one explicit internal projected-allocation policy that selects one allocation for detailed status/log lookup: an allocation that has not ended before one that has, and then the latest by `ModifyIndex`.
 
 **Current contract invariant**
 
 - Current logs and detailed status fields are derived from that selected allocation.
+- Status, logs and result use the same rule for when a run is over, and ES retains no result before.
+- A run whose client does not come back stays `running` until Nomad removes the job; after that, ES answers `execution_not_found`.
 - That allocation-selection rule does not define public `lifecycle_projection.revision` semantics or a scheduler ordering promise.
 
 **Bounded slice contract**
 
-- This rule is valid only because retries and reschedule are out of scope in the current slice.
+- This rule is valid only because a run's workload starts at most once (section 12A), so at most one of its allocations ran it. When every allocation has ended, the latest can be one that ran nothing.
 - It is not a general multi-allocation lifecycle model.
 
 **Reopened lifecycle seam**
 
 - If multiple meaningful allocations become normal, this rule must be revisited explicitly before contract changes land.
+
+## 12A. One start per run
+
+**Current contract invariants**
+
+- The workload of a run starts at most once. ES checks trust when it admits a run, not when the runtime starts the run's container.
+- The runtime can start that container again without asking ES, although ES's jobs set restart and reschedule attempts to `0`. Nomad does so when its host lost power and it cannot attach to the container again, when it replaces an allocation whose client it lost contact with, and when an operator restarts or stops the allocation.
+- The runtime supervisor, the container's first process, therefore records the start before it changes anything of the run: it creates the empty file `run-started` in the run's `platform` folder, which the workload cannot write, and syncs the file and the folder to stable storage. Only then does it prepare the run's folders and start the workload.
+- When something already has that name, the supervisor starts nothing, changes nothing the first start left behind, and exits with code `125`.
+- When it cannot create or sync the file, it starts nothing and exits with code `1`.
+
+**What this contract does not imply**
+
+- Exit code `125` does not say how the first start ended, and a workload can exit with `125` itself.
+- A start that ended after the file was written and before the workload started, for example in a power cut, also used up the run. To run the workload then, submit a new run, which ES admits anew.
+- It sets no limit on the time between a run's admission and its first start: Nomad can hold a job until a client can run it.
+- It does not cover a run that an ES without this rule submitted.
 
 ## 13. Failure and status-code matrix
 
@@ -2443,9 +2465,9 @@ Successful response is `200` JSON with these fields:
 
 - `:prepare` is active today but bounded.
 - `:submit` is bounded async-only submission.
-- Latest-allocation selection is a slice rule, not a general lifecycle model.
+- Allocation selection is a slice rule, not a general lifecycle model.
 - Status is a minimal Nomad-backed projection.
-- Logs are a minimal latest-allocation stdout contract.
+- Logs are a minimal single-allocation stdout contract.
 - Result retrieval is a bounded retained opaque bundle contract for `/execution/run/result` in the current `static-script` slice.
 - `control-plane-normal-shell/v1` is a bounded runtime-profile slice rule layered on the current `static-script` package/runtime path.
 - `control-plane-normal-shell/v1` and `execution_substrate.runtime_profile`
@@ -2480,7 +2502,7 @@ These rules are active today, but they should not be preserved by inertia.
 - The public role of `:prepare`
 - The bounded receipt shape of `:submit`
 - The internal execution-locator policy behind `run_id` lookup
-- Latest-allocation selection
+- Allocation selection
 - Runtime identity reserved-path conventions
 - Current logs minimalism
 - Current retained-result bundle convention and `/execution/run/result` runtime path

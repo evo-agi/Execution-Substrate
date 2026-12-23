@@ -67,7 +67,7 @@ func TestGovernedResultRetentionLogsContainOnlyValidatedRunID(t *testing.T) {
 	if _, publicErr := newService().Result(testCallerContext(), runID); publicErr == nil || publicErr.Code != codeResultUnavailable {
 		t.Fatalf("result did not preserve unavailable mapping: %+v", publicErr)
 	}
-	newService().maybeRetainTerminalResult(newExecutionLocatorFromRunID(runID), testRunSubmitter, &nomadAllocationDetail{ClientStatus: "complete"})
+	newService().maybeRetainTerminalResult(newExecutionLocatorFromRunID(runID), testRunSubmitter, terminalSuccessAllocation())
 
 	wantLine := "es result retention failed run_id=" + runID
 	lines := strings.Split(strings.TrimSpace(captured.String()), "\n")

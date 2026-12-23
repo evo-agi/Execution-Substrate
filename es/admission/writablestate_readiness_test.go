@@ -653,17 +653,20 @@ func terminalNomadClient(t *testing.T, jobID string, clientStatus string, exitCo
 	}))
 }
 
-func terminalSuccessAllocation() *nomadAllocationDetail {
-	return &nomadAllocationDetail{
-		ClientStatus: "complete",
-		TaskStates: map[string]nomadTaskState{
-			nomadTaskName: {
-				State: "dead",
-				Events: []nomadTaskEvent{
-					{Type: "Terminated", ExitCode: 0},
+func terminalSuccessAllocation() *projectedAllocation {
+	return &projectedAllocation{
+		nomadAllocation: nomadAllocation{
+			ClientStatus: "complete",
+			TaskStates: map[string]nomadTaskState{
+				nomadTaskName: {
+					State: "dead",
+					Events: []nomadTaskEvent{
+						{Type: "Terminated", ExitCode: 0},
+					},
 				},
 			},
 		},
+		runEnded: true,
 	}
 }
 

@@ -851,7 +851,7 @@ Implementation details and current slice constraints must not be promoted into s
 
 - host staging roots, bind-mount source paths, local proof workspaces, guest scratch, and generated helper artifacts
 - internal Nomad job IDs such as `exec-<run_id>`
-- latest-allocation projection, stdout-only log retrieval, one task named `task`, async-only submit, and no-retry/no-reschedule behavior
+- single-allocation projection, stdout-only log retrieval, one task named `task`, async-only submit, and no-retry/no-reschedule behavior
 - proof-only Codex shim behavior and supported-local proof bootstrap details
 - shell helpers and examples as client contracts
 
@@ -1148,7 +1148,8 @@ Current successful response shapes:
   - ES may include `authority_handoff` in status from submitted runtime handoff metadata/environment, but that fact remains read-only runtime handoff evidence and is not lifecycle state
   - logs are stdout-only for task `task`
   - result bundles are retained opaque output artifacts keyed by `run_id`, not lifecycle-state records
-  - ES uses one explicit projected-allocation policy that currently chooses the latest allocation in the current no-retry, no-reschedule slice
+  - ES uses one explicit projected-allocation policy, and a run is `terminal` only once every one of its allocations has ended: an allocation that Nomad reports `lost` has not (`.docs/execution_lifecycle/contracts.md` section 12)
+  - a run's workload starts at most once, also when Nomad starts the run's container again (`.docs/execution_lifecycle/contracts.md` section 12A)
 
 ### Ownership boundary
 

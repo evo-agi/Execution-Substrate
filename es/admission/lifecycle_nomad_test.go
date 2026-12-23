@@ -61,7 +61,7 @@ func TestStatusReturnsTerminalWithExitCodeFromProjectedAllocation(t *testing.T) 
 			case "/v1/job/exec-run-0123456789abcdef":
 				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":10,` + testSubmitterJobMeta + `}`))
 			case "/v1/job/exec-run-0123456789abcdef/allocations":
-				_, _ = w.Write([]byte(`[{"ID":"alloc-old","ModifyIndex":1},{"ID":"alloc-new","ModifyIndex":20}]`))
+				_, _ = w.Write([]byte(`[{"ID":"alloc-old","ClientStatus":"complete","ModifyIndex":1},{"ID":"alloc-new","ClientStatus":"complete","ModifyIndex":20}]`))
 			case "/v1/allocation/alloc-new":
 				_, _ = w.Write([]byte(`{"ID":"alloc-new","ClientStatus":"complete","ModifyIndex":25,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":7}]}}}`))
 			default:

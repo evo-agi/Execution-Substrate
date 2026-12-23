@@ -71,9 +71,11 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 		return ExecutionResultBundle{}, err
 	}
 
+	// A job is dead as soon as Nomad accepts its stop, so the job's status
+	// decides only for a run that Nomad never placed.
 	terminal := strings.TrimSpace(job.Status) == "dead"
 	if allocation != nil {
-		terminal = terminal || allocationTerminal(allocation)
+		terminal = allocation.runEnded
 	}
 	if !terminal {
 		return ExecutionResultBundle{}, resultUnavailableError("execution is not terminal")
@@ -100,8 +102,8 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 	return bundle, nil
 }
 
-func (s *Service) maybeRetainTerminalResult(locator executionLocator, submitter runSubmitter, allocation *nomadAllocationDetail) {
-	if !allocationTerminal(allocation) {
+func (s *Service) maybeRetainTerminalResult(locator executionLocator, submitter runSubmitter, allocation *projectedAllocation) {
+	if !allocation.runEnded {
 		return
 	}
 	if _, err := s.retainTerminalResult(locator, submitter); err != nil {
@@ -1218,17 +1220,6 @@ func resultBundleEntryName(root string, path string) (string, error) {
 		return "", fmt.Errorf("result entry escapes result directory: %s", path)
 	}
 	return relativePath, nil
-}
-
-func allocationTerminal(allocation *nomadAllocationDetail) bool {
-	if allocation == nil {
-		return false
-	}
-	if isTerminalAllocationStatus(strings.TrimSpace(allocation.ClientStatus)) {
-		return true
-	}
-	taskState, ok := allocation.TaskStates[nomadTaskName]
-	return ok && strings.TrimSpace(taskState.State) == "dead"
 }
 
 func resultUnavailableError(message string) *Error {

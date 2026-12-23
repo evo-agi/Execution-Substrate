@@ -236,7 +236,7 @@ projection. Zero or multiple entries, a malformed entry, or an invalid ID fail
 closed without that projection, later result validation, or proof success.
 Previously written summary, status, and log assertions remain honest partial
 evidence in the exclusive failure generation. This proof-only rule does not
-alter ES's internal latest-`ModifyIndex` selection and does not define a
+alter ES's internal allocation selection and does not define a
 general Nomad retry or reschedule policy. Multiple meaningful allocations
 require an explicit proof-contract redesign. The base staging check and private
 one-writer host-manifest behavior retain their Review-11 posture. Live proof,
