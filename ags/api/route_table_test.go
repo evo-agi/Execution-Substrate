@@ -80,7 +80,7 @@ func serverRoutePatterns(t *testing.T) []string {
 				return true
 			}
 			fail := func(reason string) {
-				t.Fatalf("%s: %s; write the route as Handle or HandleFunc(\"METHOD /path\", ...) and add it to the table", fset.Position(call.Pos()), reason)
+				t.Fatalf("%s: %s; write the route as Handle or HandleFunc(\"METHOD /path\", ...) and add it to the table", fset.PositionFor(call.Pos(), false), reason)
 			}
 			if len(call.Args) == 0 {
 				fail("route registration has no pattern")
