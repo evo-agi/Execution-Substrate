@@ -1,10 +1,13 @@
 package api_test
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"os"
-	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -45,24 +48,78 @@ func TestCGSRoutesAnswerOnlyTheirDocumentedMethodAndPath(t *testing.T) {
 		}
 	}
 	if got := serverRoutePatterns(t); !slices.Equal(got, patterns) {
-		t.Fatalf("server.go registers routes %v, table has %v", got, patterns)
+		t.Fatalf("the package registers routes %v, table has %v", got, patterns)
 	}
 }
 
 func serverRoutePatterns(t *testing.T) []string {
 	t.Helper()
-	source, err := os.ReadFile("server.go")
+	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)
 	}
-	text := string(source)
-	matches := regexp.MustCompile(`(?m)^[ \t]*mux\.HandleFunc\("([^"]+)"`).FindAllStringSubmatch(text, -1)
-	if handles := strings.Count(text, "mux.Handle"); handles != len(matches) {
-		t.Fatalf("server.go has %d mux.Handle route registrations but only %d are written as mux.HandleFunc(\"METHOD /path\", ...); write every route that way and add it to the table", handles, len(matches))
-	}
-	patterns := make([]string, len(matches))
-	for i, match := range matches {
-		patterns[i] = match[1]
+	fset := token.NewFileSet()
+	var patterns []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		failAt := func(pos token.Pos, reason string) {
+			t.Fatalf("%s: %s; write the route as mux.HandleFunc(\"METHOD /path\", ...) and add it to the table", fset.PositionFor(pos, false), reason)
+		}
+		direct := make(map[*ast.SelectorExpr]bool)
+		var selectors []*ast.SelectorExpr
+		ast.Inspect(file, func(node ast.Node) bool {
+			call, ok := node.(*ast.CallExpr)
+			if !ok {
+				if selector, ok := node.(*ast.SelectorExpr); ok {
+					selectors = append(selectors, selector)
+				}
+				return true
+			}
+			selector, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			direct[selector] = true
+			if selector.Sel.Name != "Handle" && selector.Sel.Name != "HandleFunc" {
+				return true
+			}
+			if len(call.Args) == 0 {
+				failAt(call.Pos(), "route registration has no pattern")
+				return true
+			}
+			literal, ok := call.Args[0].(*ast.BasicLit)
+			if !ok || literal.Kind != token.STRING {
+				failAt(call.Pos(), "route pattern must be a string literal")
+				return true
+			}
+			pattern, err := strconv.Unquote(literal.Value)
+			if err != nil {
+				failAt(call.Pos(), "route pattern must be a valid string literal")
+				return true
+			}
+			method, path, ok := strings.Cut(pattern, " ")
+			if !ok || method == "" || path == "" || strings.Count(pattern, " ") != 1 {
+				failAt(call.Pos(), "route pattern must have a method, one space and a path")
+				return true
+			}
+			patterns = append(patterns, pattern)
+			return true
+		})
+		for _, selector := range selectors {
+			if selector.Sel.Name != "Handle" && selector.Sel.Name != "HandleFunc" {
+				continue
+			}
+			if !direct[selector] {
+				failAt(selector.Pos(), "Handle or HandleFunc must be called directly to register a route")
+			}
+		}
 	}
 	return patterns
 }
