@@ -487,7 +487,7 @@ func TestOperationalHandoffStageParentRequalification(t *testing.T) {
 			}
 		}
 	})
-	for _, cut := range []string{"before-stage", "before-stamp", "before-marker", "before-entry", "sibling-after-stamp"} {
+	for _, cut := range []string{"before-stage", "before-create", "before-stamp", "before-marker", "before-entry", "sibling-after-stamp"} {
 		t.Run(cut, func(t *testing.T) {
 			f := makeOperationalFixture(t, "positive")
 			path := f.domain.stage.path
@@ -511,6 +511,8 @@ func TestOperationalHandoffStageParentRequalification(t *testing.T) {
 			switch cut {
 			case "before-stage":
 				f.domain.proof.beforePrestage = drift
+			case "before-create":
+				f.domain.proof.beforeStageCreate = drift
 			case "before-stamp":
 				f.domain.proof.beforeStamp = drift
 			case "before-marker":
@@ -531,11 +533,15 @@ func TestOperationalHandoffStageParentRequalification(t *testing.T) {
 			if err := f.db.QueryRow("SELECT revision FROM reliable_submit_claims").Scan(&revision); err != nil {
 				t.Fatal(err)
 			}
-			wantRevision := map[string]int{"before-stage": 3, "before-stamp": 3, "before-marker": 4, "before-entry": 5, "sibling-after-stamp": 6}[cut]
+			wantRevision := map[string]int{"before-stage": 3, "before-create": 3, "before-stamp": 3, "before-marker": 4, "before-entry": 5, "sibling-after-stamp": 6}[cut]
 			if !changed || revision != wantRevision || (posts == 1) != (cut == "sibling-after-stamp") || posts > 1 {
 				t.Fatalf("stage boundary %s not witnessed: changed=%v revision=%d posts=%d outcome=%v", cut, changed, revision, posts, out.kind)
 			}
-			if cut == "before-stage" || cut == "before-stamp" || cut == "before-marker" {
+			stages, err := os.ReadDir(path)
+			if early := cut == "before-stage" || cut == "before-create"; err != nil || early != (len(stages) == 0) {
+				t.Fatalf("%s left %d stages: %v", cut, len(stages), err)
+			}
+			if cut != "before-entry" && cut != "sibling-after-stamp" {
 				if out.run != "" || out.receipt.Valid() {
 					t.Fatal("stage qualification failure disclosed a projection")
 				}
