@@ -858,24 +858,69 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 	})
 	// The plan line's ending says what a failed install puts back: the files
 	// this run writes, or the timer it enables when it writes none. The rest
-	// of the line stays the same in all three cases.
+	// of the line stays the same in every case, and names every file it writes.
 	t.Run("plan_ending_matches_what_a_failed_install_puts_back", func(t *testing.T) {
 		for _, c := range []struct {
 			name, ending string
 			setup        func(t *testing.T, a *spireAgentGuardRoot)
+			writes       func(a *spireAgentGuardRoot) []string
 		}{
-			{"two_or_more_files", "; on a failure put these files back as they were", nil},
-			{"one_file", "; on a failure put this file back as it was", func(t *testing.T, a *spireAgentGuardRoot) {
-				if _, doc := a.run("inspect-seeded"); doc["ok"] != true {
-					t.Fatalf("seeding the timer files: %v", doc)
-				}
-				a.chmod(a.layout["installed_helper_path"].(string), 0o664)
-			}},
-			{"no_file", "; on a failure disable " + spireAgentHelperRefreshUnit + ".timer again", func(t *testing.T, a *spireAgentGuardRoot) {
-				if _, doc := a.run("inspect-seeded"); doc["ok"] != true {
-					t.Fatalf("seeding the timer files: %v", doc)
-				}
-			}},
+			{
+				name:   "two_or_more_files",
+				ending: "; on a failure put these files back as they were",
+				writes: func(a *spireAgentGuardRoot) []string {
+					return []string{a.layout["installed_helper_path"].(string), a.unitPath(".service"), a.unitPath(".timer")}
+				},
+			},
+			{
+				name:   "exactly_two_files",
+				ending: "; on a failure put these files back as they were",
+				setup: func(t *testing.T, a *spireAgentGuardRoot) {
+					if _, doc := a.run("inspect-seeded"); doc["ok"] != true {
+						t.Fatalf("seeding the timer files: %v", doc)
+					}
+					a.chmod(a.layout["installed_helper_path"].(string), 0o664)
+					if err := os.Remove(a.unitPath(".service")); err != nil {
+						t.Fatal(err)
+					}
+				},
+				writes: func(a *spireAgentGuardRoot) []string {
+					return []string{a.layout["installed_helper_path"].(string), a.unitPath(".service")}
+				},
+			},
+			{
+				name:   "one_file",
+				ending: "; on a failure put this file back as it was",
+				setup: func(t *testing.T, a *spireAgentGuardRoot) {
+					if _, doc := a.run("inspect-seeded"); doc["ok"] != true {
+						t.Fatalf("seeding the timer files: %v", doc)
+					}
+					a.chmod(a.layout["installed_helper_path"].(string), 0o664)
+				},
+				writes: func(a *spireAgentGuardRoot) []string {
+					return []string{a.layout["installed_helper_path"].(string)}
+				},
+			},
+			{
+				name:   "no_file",
+				ending: "; on a failure disable " + spireAgentHelperRefreshUnit + ".timer again",
+				setup: func(t *testing.T, a *spireAgentGuardRoot) {
+					if _, doc := a.run("inspect-seeded"); doc["ok"] != true {
+						t.Fatalf("seeding the timer files: %v", doc)
+					}
+				},
+			},
+			{
+				name:   "no_file_enabled_but_not_active",
+				ending: "; on a failure run systemctl daemon-reload again",
+				setup: func(t *testing.T, a *spireAgentGuardRoot) {
+					if _, doc := a.run("inspect-seeded"); doc["ok"] != true {
+						t.Fatalf("seeding the timer files: %v", doc)
+					}
+					a.units[spireAgentHelperRefreshUnit+".timer"]["UnitFileState"] = "enabled"
+					a.units[spireAgentHelperRefreshUnit+".timer"]["ActiveState"] = "inactive"
+				},
+			},
 		} {
 			t.Run(c.name, func(t *testing.T) {
 				a := newSPIREAgentGuardRoot(t, python, openssl)
@@ -895,6 +940,22 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 					a.layout["installed_helper_path"].(string) + " at *-*-* 00/6:00:00"
 				if !strings.Contains(line, middle) || !strings.HasSuffix(line, c.ending) {
 					t.Fatalf("plan line %q does not keep %q and end with %q", line, middle, c.ending)
+				}
+				if c.writes != nil {
+					writeStart := strings.Index(line, "write ")
+					if writeStart < 0 {
+						t.Fatalf("plan line %q does not say which files it writes", line)
+					}
+					writeEnd := len(line)
+					if end := strings.Index(line[writeStart:], ", run systemctl daemon-reload"); end >= 0 {
+						writeEnd = writeStart + end
+					}
+					written := line[writeStart:writeEnd]
+					for _, path := range c.writes(a) {
+						if !strings.Contains(written, path) {
+							t.Fatalf("plan line %q does not name file %s that it writes", line, path)
+						}
+					}
 				}
 			})
 		}

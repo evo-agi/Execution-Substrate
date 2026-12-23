@@ -154,11 +154,17 @@ func TestLogsReturnsTaskStdoutFromNomad(t *testing.T) {
 
 func TestLogsFailureRetainsResultOnlyForTerminalRun(t *testing.T) {
 	const (
-		terminalAllocation = `{"ID":"alloc-1","ClientStatus":"complete","TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":0}]}}}`
-		runningAllocation  = `{"ID":"alloc-1","ClientStatus":"running","TaskStates":{"task":{"State":"running"}}}`
-		resultContent      = "finished\n"
+		terminalAllocation        = `{"ID":"alloc-1","ClientStatus":"complete","TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":0}]}}}`
+		deadTaskRunningAllocation = `{"ID":"alloc-1","ClientStatus":"running","TaskStates":{"task":{"State":"dead","FinishedAt":"2026-12-23T12:00:00Z","Events":[{"Type":"Terminated","ExitCode":0}]}}}`
+		runningAllocation         = `{"ID":"alloc-1","ClientStatus":"running","TaskStates":{"task":{"State":"running"}}}`
+		resultContent             = "finished\n"
 	)
-	newService := func(t *testing.T, allocation string, logsStatus int) (*Service, executionLocator) {
+	type logsAnswer struct {
+		status             int
+		cutOff             bool
+		closeWithoutAnswer bool
+	}
+	newService := func(t *testing.T, allocation string, logs logsAnswer) (*Service, executionLocator) {
 		t.Helper()
 		service, locator, _ := newResultTestService(t)
 		custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
@@ -177,10 +183,23 @@ func TestLogsFailureRetainsResultOnlyForTerminalRun(t *testing.T) {
 			case "/v1/allocation/alloc-1":
 				_, _ = w.Write([]byte(allocation))
 			case "/v1/client/fs/logs/alloc-1":
-				if logsStatus == 0 {
+				switch {
+				case logs.closeWithoutAnswer:
+					conn, _, err := w.(http.Hijacker).Hijack()
+					if err != nil {
+						t.Errorf("hijack Nomad log connection: %v", err)
+						return
+					}
+					_ = conn.Close()
+				case logs.cutOff:
+					w.Header().Set("Content-Length", "100")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte("cut off"))
+				case logs.status != 0:
+					http.Error(w, "synthetic log failure", logs.status)
+				default:
 					t.Fatal("unexpected logs request")
 				}
-				http.Error(w, "synthetic log failure", logsStatus)
 			default:
 				t.Fatalf("unexpected path %q", r.URL.Path)
 			}
@@ -188,8 +207,11 @@ func TestLogsFailureRetainsResultOnlyForTerminalRun(t *testing.T) {
 		return service, locator
 	}
 	wantErr := &Error{Status: http.StatusConflict, Code: codeLogsUnavailable, Message: "execution logs are not available"}
+	runtimeUnavailable := func(message string) *Error {
+		return &Error{Status: http.StatusServiceUnavailable, Code: codeExecutionRuntimeUnavailable, Message: message}
+	}
 
-	statusService, statusLocator := newService(t, terminalAllocation, 0)
+	statusService, statusLocator := newService(t, terminalAllocation, logsAnswer{})
 	if status, err := statusService.Status(testCallerContext(), statusLocator.RunID); err != nil || !status.Terminal {
 		t.Fatalf("terminal status: status=%+v err=%+v", status, err)
 	}
@@ -197,24 +219,49 @@ func TestLogsFailureRetainsResultOnlyForTerminalRun(t *testing.T) {
 	if readErr != nil || !ok {
 		t.Fatalf("terminal status retained no result: ok=%t err=%+v", ok, readErr)
 	}
+	assertRetained := func(t *testing.T, service *Service, locator executionLocator, label string) {
+		t.Helper()
+		bundle, ok, readErr := service.readRetainedResultBundle(locator, testRunSubmitter)
+		if readErr != nil || !ok {
+			t.Fatalf("%s retained no result: ok=%t err=%+v", label, ok, readErr)
+		}
+		if !bytes.Equal(bundle.Payload, statusBundle.Payload) {
+			t.Fatalf("%s stored a different result than status", label)
+		}
+		if entries := readAdmissionResultBundleEntries(t, bundle.Payload); entries["summary.txt"] != resultContent {
+			t.Fatalf("%s retained result entries = %v, want summary.txt=%q", label, entries, resultContent)
+		}
+	}
 
-	terminalService, terminalLocator := newService(t, terminalAllocation, http.StatusNotFound)
+	terminalService, terminalLocator := newService(t, terminalAllocation, logsAnswer{status: http.StatusNotFound})
 	_, err := terminalService.Logs(testCallerContext(), terminalLocator.RunID)
 	if err == nil || *err != *wantErr {
 		t.Fatalf("terminal logs failure = %+v, want %+v", err, wantErr)
 	}
-	terminalBundle, ok, readErr := terminalService.readRetainedResultBundle(terminalLocator, testRunSubmitter)
-	if readErr != nil || !ok {
-		t.Fatalf("terminal logs failure retained no result: ok=%t err=%+v", ok, readErr)
-	}
-	if !bytes.Equal(terminalBundle.Payload, statusBundle.Payload) {
-		t.Fatal("terminal logs failure stored a different result than status")
-	}
-	if entries := readAdmissionResultBundleEntries(t, terminalBundle.Payload); entries["summary.txt"] != resultContent {
-		t.Fatalf("retained result entries = %v, want summary.txt=%q", entries, resultContent)
+	assertRetained(t, terminalService, terminalLocator, "terminal logs failure")
+
+	for _, c := range []struct {
+		name       string
+		allocation string
+		logs       logsAnswer
+		wantErr    *Error
+	}{
+		{"nomad_answers_500", terminalAllocation, logsAnswer{status: http.StatusInternalServerError}, runtimeUnavailable("execution logs returned status 500")},
+		{"nomad_answer_cut_off", terminalAllocation, logsAnswer{cutOff: true}, runtimeUnavailable("execution logs read failed")},
+		{"nomad_closes_without_answer", terminalAllocation, logsAnswer{closeWithoutAnswer: true}, runtimeUnavailable("execution runtime is unavailable")},
+		{"dead_task_of_running_allocation", deadTaskRunningAllocation, logsAnswer{status: http.StatusNotFound}, wantErr},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			service, locator := newService(t, c.allocation, c.logs)
+			_, err := service.Logs(testCallerContext(), locator.RunID)
+			if err == nil || *err != *c.wantErr {
+				t.Fatalf("%s logs failure = %+v, want %+v", c.name, err, c.wantErr)
+			}
+			assertRetained(t, service, locator, c.name)
+		})
 	}
 
-	runningService, runningLocator := newService(t, runningAllocation, http.StatusNotFound)
+	runningService, runningLocator := newService(t, runningAllocation, logsAnswer{status: http.StatusNotFound})
 	_, err = runningService.Logs(testCallerContext(), runningLocator.RunID)
 	if err == nil || *err != *wantErr {
 		t.Fatalf("running logs failure = %+v, want %+v", err, wantErr)
