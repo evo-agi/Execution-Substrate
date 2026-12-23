@@ -382,6 +382,26 @@ func TestReliableSubmitBindingHostAndMutableImageLimits(t *testing.T) {
 	}
 }
 
+// The binding takes both captured folders only as absolute, cleaned paths.
+func TestReliableSubmitBindingRefusesAPlacementThatIsNotAnAbsolutePath(t *testing.T) {
+	base, family, key, _, _ := reliableBindingResolvedFixture(t)
+	reliableBindingMustBuild(t, base, family, key)
+	for _, path := range []string{"", "relative", "/not/../clean", "/slash/"} {
+		for name, change := range map[string]func(*resolvedExecution){
+			"staging": func(v *resolvedExecution) {
+				v.host.stagingRootDir, v.custodyPlacement.stagingRootDir = path, path
+			},
+			"results": func(v *resolvedExecution) { v.custodyPlacement.resultsRootDir = path },
+		} {
+			t.Run(name+" "+path, func(t *testing.T) {
+				changed := reliableBindingCloneResolved(base)
+				change(&changed)
+				reliableBindingMustRefuse(t, changed, family, key)
+			})
+		}
+	}
+}
+
 func TestReliableSubmitBindingKeyVersionAndRotation(t *testing.T) {
 	base, family, key, _, _ := reliableBindingResolvedFixture(t)
 	original := reliableBindingMustBuild(t, base, family, key)
