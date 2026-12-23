@@ -751,9 +751,9 @@ func TestTheRecordHoldsADigestWithoutTheSpaceAroundIt(t *testing.T) {
 					if refusal != nil {
 						t.Fatal(refusal)
 					}
-					want := f.entry(operation, knowsProfile)
+					want := f.entry(operation, knowsPermitted)
 					if operation == OperationSubmit {
-						want = f.entry(operation, knowsMountPublisher)
+						want = f.entry(operation, knowsMountPermitted)
 						want.Run = &controlstate.DecisionRun{ID: runID}
 					}
 					requireEntries(t, f.record, want)
@@ -818,7 +818,7 @@ func TestNoArtifactTypeKeepsADecisionOutOfTheRecord(t *testing.T) {
 			if refusal != nil {
 				t.Fatal(refusal)
 			}
-			want := f.entry(OperationSubmit, knowsMountPublisher)
+			want := f.entry(OperationSubmit, knowsMountPermitted)
 			want.Run = &controlstate.DecisionRun{ID: runID}
 			want.Mounts[0].Type = recorded
 			requireEntries(t, f.record, want)
