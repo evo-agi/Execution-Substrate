@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -596,6 +597,40 @@ func TestARecordedFailureWinsOverAMark(t *testing.T) {
 	}
 }
 
+// A write that waited for its sync while another write's sync failed starts no
+// sync and leaves the runtime record alone. A mark written over the failure
+// would lose it, and the registration it names.
+func TestAWriteThatWaitedForAFailedSyncLeavesTheRecordAlone(t *testing.T) {
+	useBootID(t, bootA)
+	runtimeDir, storageRoot, indexDir := indexWriteLayout(t)
+	syncs := recordSyncs(t, filepath.Join(storageRoot, "blob"), func(string, bool) bool { return true })
+	if err := OpenSyncFailureRecords(runtimeDir, storageRoot, indexDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteIndexAtomically(filepath.Join(indexDir, "index.json"), []byte("{}\n"), ".artifact-index-", indexDir, registrationA); err == nil {
+		t.Fatal("the write with a failed sync succeeded")
+	}
+	requireFailedRegistration(t, registrationA, runtimeDir)
+	path := filepath.Join(runtimeDir, runtimeRecordName)
+	before, started := readOrAbsent(t, path), len(*syncs)
+
+	directory, err := os.Open(storageRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer directory.Close()
+	var refusal EarlierSyncFailedError
+	if err := syncOne(directory, false); !errors.As(err, &refusal) {
+		t.Fatalf("syncOne after a failed sync = %v, want the refusal", err)
+	}
+	if len(*syncs) != started {
+		t.Fatal("a sync started after a failed one")
+	}
+	if after := readOrAbsent(t, path); after != before {
+		t.Fatalf("runtime record = %q, want the failure %q unchanged", strings.TrimRight(after, " "), strings.TrimRight(before, " "))
+	}
+}
+
 // Where ARS cannot read a boot ID, a mark names none, and only the operator
 // can clear the stop of an interrupted sync, after a reboot.
 func TestWithoutABootIDTheOperatorRemovesTheMark(t *testing.T) {
@@ -705,7 +740,7 @@ func TestASecondARSDoesNotStartOnTheSameRuntimeRecord(t *testing.T) {
 		}
 		return read(record, data)
 	}
-	want := "ARS cannot use its runtime record " + path + " (another ARS process holds it); stop that process, then start ARS"
+	want := "ARS cannot use its runtime record " + path + " (another ARS process or a storage check holds it); stop that one, then start ARS"
 	if err := OpenSyncFailureRecords(runtimeDir, storageRoot); err == nil || err.Error() != want {
 		t.Fatalf("OpenSyncFailureRecords = %v, want %q", err, want)
 	}
@@ -749,42 +784,71 @@ func TestARSDoesNotStartWhenItCannotLockItsRuntimeRecord(t *testing.T) {
 }
 
 // FinishSyncs returns only once the sync under way has ended and its mark is
-// gone, and no sync starts after it, so a process that exits then leaves no
-// mark.
+// gone. No sync starts after it was called, also none that already waited for
+// the lock, however many wait: a slow disk would otherwise keep ARS from
+// ending until whoever stops it kills it. The writes that need those syncs
+// never return, so ARS answers them neither way.
 func TestFinishSyncsWaitsForTheSyncUnderWayAndLetsNoOtherStart(t *testing.T) {
 	useBootID(t, bootA)
 	runtimeDir, storageRoot := t.TempDir(), t.TempDir()
 	recordSyncs(t, filepath.Join(storageRoot, "watched"), nil)
 	recorded := syncFile
-	started, release := make(chan string, 8), make(chan struct{})
+	const waiting = 20
+	started, release := make(chan string, 8*waiting), make(chan struct{})
 	endSync := sync.OnceFunc(func() { close(release) })
 	syncFile = func(f *os.File) error {
 		started <- f.Name()
 		<-release
 		return recorded(f)
 	}
+	// A write that must not return ends its goroutine here instead of
+	// waiting for the process to end.
+	unanswered := make(chan struct{}, 2*waiting)
+	endlessly := waitForExit
+	waitForExit = func() {
+		unanswered <- struct{}{}
+		runtime.Goexit()
+	}
 	if err := OpenSyncFailureRecords(runtimeDir, storageRoot); err != nil {
 		t.Fatal(err)
 	}
-	written := make(chan error, 1)
-	go func() {
-		written <- WriteFileAtomically(filepath.Join(storageRoot, "file"), []byte("content\n"), ".write-test-", storageRoot)
-	}()
+	var writes sync.WaitGroup
+	returned := make(chan error, 2*waiting)
+	write := func(name string) {
+		writes.Add(1)
+		go func() {
+			defer writes.Done()
+			returned <- WriteFileAtomically(filepath.Join(storageRoot, name), []byte("content\n"), ".write-test-", storageRoot)
+		}()
+	}
+	write("under way")
 	<-started
+	for i := range waiting {
+		write(fmt.Sprintf("waiting %d", i))
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		if written, err := filepath.Glob(filepath.Join(storageRoot, ".write-test-*")); err != nil || len(written) == 1+waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the waiting writes did not reach their sync")
+		}
+	}
 	finished := make(chan struct{})
 	go func() { FinishSyncs(); close(finished) }()
 	// Only a test goes on after FinishSyncs. It gives the lock back for the
 	// tests after it, unless it found that FinishSyncs had not kept it.
 	kept := true
-	unlock := func() {
+	defer func() {
 		endSync()
 		<-finished
 		if kept {
-			kept = false
 			syncLock.Unlock()
 		}
-	}
-	defer unlock()
+		writes.Wait()
+		finishingSyncs.Store(false)
+		waitForExit = endlessly
+	}()
 	select {
 	case <-finished:
 		kept = false
@@ -795,9 +859,6 @@ func TestFinishSyncsWaitsForTheSyncUnderWayAndLetsNoOtherStart(t *testing.T) {
 		t.Fatal("the sync under way has no mark")
 	}
 
-	// The write's second sync, of the directory, competes with FinishSyncs
-	// for the lock. Whichever gets it first, FinishSyncs returns only while no
-	// sync runs, and none starts afterwards.
 	endSync()
 	select {
 	case <-finished:
@@ -807,30 +868,26 @@ func TestFinishSyncsWaitsForTheSyncUnderWayAndLetsNoOtherStart(t *testing.T) {
 	if _, found := readRuntimeRecord(t, runtimeDir); found {
 		t.Fatal("FinishSyncs returned with a mark in the runtime record")
 	}
-	before := len(started)
-	blocked := make(chan error, 1)
-	go func() {
-		directory, err := os.Open(storageRoot)
-		if err == nil {
-			defer directory.Close()
-			err = syncOne(directory, false)
-		}
-		blocked <- err
-	}()
+	if syncLock.TryLock() {
+		t.Fatal("FinishSyncs gave back the lock that every sync takes")
+	}
+	syncLock.Unlock()
+	kept = false
+	writes.Wait()
+	if len(started) != 0 {
+		t.Fatalf("%d syncs started after FinishSyncs, the first of %s", len(started), <-started)
+	}
+	if len(returned) != 0 || len(unanswered) != 1+waiting {
+		t.Fatalf("%d writes returned (the first: %v) and %d never did, want none of the %d to return", len(returned), firstOf(returned), len(unanswered), 1+waiting)
+	}
+}
+
+// firstOf returns what channel holds first, or nil when it holds nothing.
+func firstOf(channel <-chan error) error {
 	select {
-	case err := <-blocked:
-		kept = false
-		t.Fatalf("a sync ran after FinishSyncs (%v)", err)
-	case <-time.After(200 * time.Millisecond):
-	}
-	if len(started) != before {
-		t.Fatal("a sync started after FinishSyncs")
-	}
-	unlock()
-	if err := <-blocked; err != nil {
-		t.Fatal(err)
-	}
-	if err := <-written; err != nil {
-		t.Fatal(err)
+	case err := <-channel:
+		return err
+	default:
+		return nil
 	}
 }

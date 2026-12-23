@@ -35,8 +35,14 @@ func run() int {
 
 	// Before app.New, which writes and syncs the index: a signal that ended
 	// the process during a sync would leave its mark, and the next ARS would
-	// not write until the host rebooted (ars/store/durable.go).
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// not write until the host rebooted (ars/store/durable.go). SIGHUP comes
+	// when the terminal ARS runs in closes; an ARS started to outlive its
+	// terminal (nohup) ignores it, and still does.
+	endSignals := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) {
+		endSignals = append(endSignals, syscall.SIGHUP)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), endSignals...)
 	defer stop()
 
 	service, err := app.New(cfg)

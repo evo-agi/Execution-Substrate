@@ -201,12 +201,23 @@ control_plane_operator_user() {
 # starts a container, so its owner could point it elsewhere after this check.
 #
 # In the container, as ARS's identity, it then:
-#   1. changes into every directory on the way to the storage root and to the
+#   1. changes into every directory on the way to the runtime directory,
+#      refuses a runtime record there that is a symbolic link or not a
+#      regular file (ARS opens it without following a link and uses only a
+#      regular file), and opens the record for reading and writing, creating
+#      it empty with mode 0600 when it is missing, as ARS does at startup (an
+#      empty record holds no failed sync); a chmod of the record it created
+#      keeps that mode where a default ACL on the directory would widen it.
+#      It then takes the lock (flock) that ARS holds on the record while it
+#      runs, and keeps it until it ends, so that it never touches the storage
+#      of a running ARS: Docker keeps the two apart only while they have the
+#      same container name;
+#   2. changes into every directory on the way to the storage root and to the
 #      index directory;
-#   2. creates a file in the index directory, finds it again by listing that
+#   3. creates a file in the index directory, finds it again by listing that
 #      directory (ARS opens it for reading to sync it after every write of the
 #      index), removes it, and reads the index;
-#   3. walks the storage root: creates a file in every directory, finds it
+#   4. walks the storage root: creates a file in every directory, finds it
 #      again by listing that directory, and opens every regular file for
 #      reading. Any other entry (a symbolic link, FIFO, socket or device) is
 #      refused: ARS never creates one, and ARS would pass through a link at a
@@ -214,22 +225,19 @@ control_plane_operator_user() {
 #      follow one. It removes the files it created in batches, the files of
 #      every 256 walked directories and the rest when the walk is done, and
 #      refuses the first directory where one could not be removed;
-#   4. changes into every directory on the way to the runtime directory,
-#      refuses a runtime record there that is a symbolic link or not a
-#      regular file (ARS opens it without following a link and uses only a
-#      regular file), and opens the record for reading and writing, creating
-#      it empty with mode 0600 when it is missing, as ARS does at startup (an
-#      empty record holds no failed sync); a chmod of the record it created
-#      keeps that mode where a default ACL on the directory would widen it;
 #   5. last, only when everything above passed, writes the index the way ARS
 #      does: a new 0600 file with the index's current content, renamed over
-#      it. The index then belongs to ARS's identity, as after ARS's first write.
+#      it. The index then belongs to ARS's identity, as after ARS's first
+#      write. The copy is not synced, because ARS writes the index again and
+#      syncs it when it starts. An ARS whose writes are stopped does not, so
+#      the check leaves the index alone when the runtime record holds
+#      anything but spaces or a marker of a failed sync is there.
 # Each step is one ARS takes, so a refusal names a step ARS would fail.
 # The walk starts no process per directory (the shell's own cd, redirections
 # and pattern matching do the work), because ARS's sha256/xx/yy layout grows to
 # 65,794 directories. A refusal before step 5 leaves storage as it was, except
 # for a root or runtime directory created in the host step, an empty runtime
-# record created in step 4, and a file the check could not remove.
+# record created in step 1, and a file the check could not remove.
 # So does a check stopped by SIGHUP, SIGINT or SIGTERM: the host part passes
 # the signal on to the probe and waits for it, and the probe removes its files
 # before it exits. A probe killed outright, for example by docker rm -f, can
@@ -238,8 +246,8 @@ control_plane_operator_user() {
 # Storage that an earlier bring-up wrote as root, or that is shared through
 # another group, fails with the exact sudo chown that hands it back; the check
 # does not repair ownership itself. The
-# image must provide /bin/sh with mktemp, xargs, rm, cat, chmod and mv, as the
-# generated control-plane image does through Alpine's BusyBox.
+# image must provide /bin/sh with mktemp, flock, xargs, rm, wc, tr, cat, chmod
+# and mv, as the generated control-plane image does through Alpine's BusyBox.
 verify_ars_storage_for_operator() {
   local config_path=$1
   local container_user=$2
@@ -511,6 +519,24 @@ left_behind() {
   done
   return 1
 }
+reach "$runtime" runtime "ARS cannot search this directory on its way to storage.runtime_dir"
+created=
+[ -e "$runtime/ars-sync-state" ] || created=1
+if [ -L "$runtime/ars-sync-state" ] || { [ -e "$runtime/ars-sync-state" ] && [ ! -f "$runtime/ars-sync-state" ]; }; then
+  refuse "runtime record" "$runtime/ars-sync-state" "ARS cannot use its runtime record, which is a symbolic link or not a regular file"
+fi
+umask 077
+true 2>/dev/null 4<> "$runtime/ars-sync-state" || refuse runtime "$runtime/ars-sync-state" "ARS cannot open its runtime record for reading and writing"
+# A default ACL on the directory overrides the umask; ARS's own 0600 create
+# leaves the ACL mask empty, and so does this chmod of the record just made.
+[ -z "$created" ] || chmod 600 "$runtime/ars-sync-state" 2>/dev/null || refuse "runtime mode" "$runtime/ars-sync-state" "ARS cannot set the mode of its runtime record"
+# ARS holds this lock while it runs. The check holds it from here to its end,
+# so it never touches the storage of a running ARS, and no ARS starts beside it.
+exec 4<> "$runtime/ars-sync-state"
+lock_error=$(flock -xn 4 2>&1) || {
+  [ -z "$lock_error" ] || refuse "runtime lock" "$runtime/ars-sync-state" "ARS cannot lock its runtime record ($lock_error)"
+  refuse "runtime in use" "$runtime/ars-sync-state" "another ARS, or another storage check, uses this runtime record"
+}
 reach "$root" storage "ARS cannot search this directory on its way to storage.root_dir"
 reach "$dir" "index directory" "ARS cannot search this directory on its way to storage.index_file"
 writable "$dir" "index directory"
@@ -529,17 +555,18 @@ remove_walk_files
 exec 3>&-
 rm -f -- "$list"
 list=
-reach "$runtime" runtime "ARS cannot search this directory on its way to storage.runtime_dir"
-created=
-[ -e "$runtime/ars-sync-state" ] || created=1
-if [ -L "$runtime/ars-sync-state" ] || { [ -e "$runtime/ars-sync-state" ] && [ ! -f "$runtime/ars-sync-state" ]; }; then
-  refuse "runtime record" "$runtime/ars-sync-state" "ARS cannot use its runtime record, which is a symbolic link or not a regular file"
-fi
-umask 077
-true 2>/dev/null 4<> "$runtime/ars-sync-state" || refuse runtime "$runtime/ars-sync-state" "ARS cannot open its runtime record for reading and writing"
-# A default ACL on the directory overrides the umask; ARS's own 0600 create
-# leaves the ACL mask empty, and so does this chmod of the record just made.
-[ -z "$created" ] || chmod 600 "$runtime/ars-sync-state" 2>/dev/null || refuse "runtime mode" "$runtime/ars-sync-state" "ARS cannot set the mode of its runtime record"
+# A runtime record that is neither empty nor the 4096 spaces ARS fills it with,
+# or a marker of a failed sync, starts ARS with its writes stopped, unless the
+# host rebooted since. Such an ARS never writes the index, so nothing would
+# sync a copy put in its place here. After a reboot, ARS writes it itself.
+record_size=$(wc -c < "$runtime/ars-sync-state") && record_text=$(tr -d ' ' < "$runtime/ars-sync-state" | wc -c) || exit 1
+case $record_size:$record_text in
+  0:0 | 4096:0) ;;
+  *) exit 0 ;;
+esac
+for e in "$root/.ars-sync-failed" "$dir/.ars-sync-failed"; do
+  [ ! -e "$e" ] || exit 0
+done
 current_tmp=$(mktemp -p "$dir" .artifact-index-check.XXXXXX 2>/dev/null) || {
   current_tmp=
   refuse "index directory" "$dir" "ARS cannot create files in this directory"
@@ -612,7 +639,11 @@ if result.returncode == 42 and record.startswith("REFUSE\t"):
                 message, path + ". ARS creates its runtime record as a regular file and never follows a link to it;"
                 " remove this entry, and the check creates the record"
             )
+        if kind == "runtime in use":
+            refuse(message, path + "; stop that ARS, or wait for that check to end, and start ARS again")
         message += f" as {IDENTITY}"
+        if kind == "runtime lock":
+            refuse(message, path + "; use a runtime directory on a file system with file locks (flock)")
         if kind == "storage":
             refuse(message, path, fix=root, recursive=True)
         if kind == "index directory":

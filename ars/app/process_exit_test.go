@@ -3,10 +3,12 @@ package app_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
+	ossignal "os/signal"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -20,13 +22,15 @@ import (
 )
 
 // holdSyncsVariable names, for the ARS binary these tests build, a file that
-// holds every sync while it exists.
+// holds every sync while it exists, and beside it a file that names each sync
+// ARS starts.
 const holdSyncsVariable = "ARS_TEST_HOLD_SYNCS"
 
 // holdSyncsSource is the one file that the tests add to package store in that
 // build: a sync that starts while the file named by holdSyncsVariable exists
 // writes what it syncs to <file>.under-way and runs only once the file is
-// gone, as on a disk that hangs. It changes nothing else of ARS.
+// gone, as on a disk that hangs. Every sync adds a line to <file>.started. It
+// changes nothing else of ARS.
 const holdSyncsSource = `package store
 
 import (
@@ -39,6 +43,14 @@ func init() {
 	held := func() bool { _, err := os.Stat(hold); return err == nil }
 	sync := syncFile
 	syncFile = func(file *os.File) error {
+		started, err := os.OpenFile(hold+".started", os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+		if err != nil {
+			return err
+		}
+		if _, err := started.WriteString(file.Name() + "\n"); err != nil {
+			return err
+		}
+		started.Close()
 		if held() {
 			if err := os.WriteFile(hold+".under-way", []byte(file.Name()), 0o600); err != nil {
 				return err
@@ -113,12 +125,12 @@ type arsProcessLayout struct {
 	seeded                               seededStorage
 }
 
-func newARSProcessLayout(t *testing.T, binary string) arsProcessLayout {
+func newARSProcessLayout(t *testing.T, binary string, shutdownTimeoutSeconds int) arsProcessLayout {
 	t.Helper()
 	fixture, seeded := newTLSFixture(t), seedStorageFixture(t)
 	runtimeDir := t.TempDir()
 	cfg := buildConfig(fixture, seeded.RootDir, seeded.IndexPath, runtimeDir)
-	cfg.HTTP.ShutdownTimeoutSeconds = 1
+	cfg.HTTP.ShutdownTimeoutSeconds = shutdownTimeoutSeconds
 	// A held upload must outlast the shutdown timeout.
 	cfg.HTTP.ReadTimeoutSeconds, cfg.HTTP.WriteTimeoutSeconds = 60, 60
 	configPath := filepath.Join(t.TempDir(), "ars.json")
@@ -133,8 +145,14 @@ func newARSProcessLayout(t *testing.T, binary string) arsProcessLayout {
 
 func (l arsProcessLayout) start(t *testing.T) *arsProcess {
 	t.Helper()
+	return l.startAs(t, l.binary, "-config", l.configPath)
+}
+
+// startAs starts the ARS through the command line given.
+func (l arsProcessLayout) startAs(t *testing.T, name string, arguments ...string) *arsProcess {
+	t.Helper()
 	process := &arsProcess{log: &syncedBuffer{}, exited: make(chan struct{})}
-	process.command = exec.Command(l.binary, "-config", l.configPath)
+	process.command = exec.Command(name, arguments...)
 	process.command.Dir = t.TempDir()
 	process.command.Env = append(os.Environ(), holdSyncsVariable+"="+l.hold)
 	process.command.Stdout, process.command.Stderr = process.log, process.log
@@ -171,6 +189,16 @@ func (l arsProcessLayout) waitForHeldSync(t *testing.T, process *arsProcess) str
 		return err == nil && held != ""
 	})
 	return held
+}
+
+// startedSyncs returns what ARS synced so far, one line for each sync.
+func (l arsProcessLayout) startedSyncs(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile(l.hold + ".started")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
 }
 
 func (l arsProcessLayout) record(t *testing.T) string {
@@ -211,7 +239,7 @@ func (p *arsProcess) requireRunning(t *testing.T, d time.Duration) {
 	t.Helper()
 	select {
 	case <-p.exited:
-		t.Fatalf("ARS ended (%v) while a sync was under way:\n%s", p.command.ProcessState, p.log)
+		t.Fatalf("ARS ended (%v) although it should still run:\n%s", p.command.ProcessState, p.log)
 	case <-time.After(d):
 	}
 }
@@ -267,21 +295,28 @@ func (l arsProcessLayout) startUpload(t *testing.T, address string, content stri
 	return status
 }
 
-// The real ARS program, on a disk that hangs: SIGTERM and SIGINT never leave
-// the mark of a sync under way, because ARS waits for the sync before it ends,
-// also while it starts and also past its shutdown timeout, and a second
-// signal does not cut that short. SIGKILL does leave it, and the next ARS in
-// the same boot starts with its writes stopped and says that the sync was
-// interrupted. While one ARS runs, another does not start on its runtime
-// record.
+// The real ARS program, on a disk that hangs: SIGTERM, SIGINT and SIGHUP never
+// leave the mark of a sync under way, because ARS waits for the sync before it
+// ends, also while it starts and also past its shutdown timeout, and a second
+// signal does not cut that short. An upload whose syncs end within that
+// timeout is still stored and answered. Past it ARS starts no other sync, also
+// none that already waited. An ARS started with SIGHUP ignored, as nohup does,
+// still ignores it. SIGKILL does leave the mark, and the next ARS in the same
+// boot starts with its writes stopped and says that the sync was interrupted.
+// While one ARS runs, another does not start on its runtime record.
 func TestHowTheARSProgramEndsDecidesWhetherItsMarkStays(t *testing.T) {
 	binary := buildARSWithHeldSyncs(t)
 
-	for _, signal := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
+	for _, signal := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP} {
 		t.Run(signal.String()+" during the sync at startup", func(t *testing.T) {
-			l := newARSProcessLayout(t, binary)
+			l := newARSProcessLayout(t, binary, 1)
 			release := l.holdSyncs(t)
+			// Tests started with nohup ignore SIGHUP, and an ARS they start
+			// would inherit that. A signal they catch it does not inherit.
+			caught := make(chan os.Signal, 1)
+			ossignal.Notify(caught, signal)
 			process := l.start(t)
+			ossignal.Stop(caught)
 			held := l.waitForHeldSync(t, process)
 			if record := l.record(t); !strings.Contains(record, `"sync_under_way":"`+held+`"`) {
 				t.Fatalf("runtime record = %q, want the mark of %s", record, held)
@@ -296,8 +331,27 @@ func TestHowTheARSProgramEndsDecidesWhetherItsMarkStays(t *testing.T) {
 		})
 	}
 
+	t.Run("SIGTERM during the sync of an upload that ends within the shutdown timeout", func(t *testing.T) {
+		l := newARSProcessLayout(t, binary, 30)
+		process := l.start(t)
+		address := process.address(t)
+		release := l.holdSyncs(t)
+		upload := l.startUpload(t, address, "an upload that ends within the shutdown timeout")
+		l.waitForHeldSync(t, process)
+		process.signal(t, syscall.SIGTERM)
+		process.requireRunning(t, 300*time.Millisecond)
+		release()
+		if status := <-upload; status != http.StatusCreated {
+			t.Fatalf("the upload was answered %d, want 201:\n%s", status, process.log)
+		}
+		process.requireExit(t, 0)
+		if record := l.record(t); record != "" {
+			t.Fatalf("runtime record after an orderly end = %q, want it empty", record)
+		}
+	})
+
 	t.Run("SIGTERM during the sync of an upload", func(t *testing.T) {
-		l := newARSProcessLayout(t, binary)
+		l := newARSProcessLayout(t, binary, 1)
 		process := l.start(t)
 		address := process.address(t)
 		release := l.holdSyncs(t)
@@ -318,17 +372,65 @@ func TestHowTheARSProgramEndsDecidesWhetherItsMarkStays(t *testing.T) {
 		}
 	})
 
+	t.Run("SIGTERM while uploads wait for their sync", func(t *testing.T) {
+		l := newARSProcessLayout(t, binary, 1)
+		process := l.start(t)
+		address := process.address(t)
+		release := l.holdSyncs(t)
+		const uploads = 8
+		var answers []<-chan int
+		for i := range uploads {
+			answers = append(answers, l.startUpload(t, address, fmt.Sprintf("upload %d", i)))
+		}
+		l.waitForHeldSync(t, process)
+		waitFor(t, "every upload to wait for its sync", process, func() bool {
+			waiting, err := filepath.Glob(filepath.Join(l.seeded.RootDir, "sha256", "*", "*", ".ars-upload-*"))
+			return err == nil && len(waiting) == uploads
+		})
+		before := l.startedSyncs(t)
+		process.signal(t, syscall.SIGTERM)
+		// The shutdown timeout is 1 s. The rest is for ARS to get past it on
+		// a busy host.
+		process.requireRunning(t, 4*time.Second)
+		release()
+		process.requireExit(t, 1)
+		if after := l.startedSyncs(t); after != before {
+			t.Fatalf("ARS started these syncs after its shutdown timeout:\n%s", strings.TrimPrefix(after, before))
+		}
+		for _, answer := range answers {
+			if status := <-answer; status != 0 {
+				t.Fatalf("an upload that ARS did not sync was answered %d", status)
+			}
+		}
+		if record := l.record(t); record != "" {
+			t.Fatalf("runtime record after an orderly end = %q, want it empty", record)
+		}
+	})
+
+	t.Run("SIGHUP to an ARS started with it ignored", func(t *testing.T) {
+		l := newARSProcessLayout(t, binary, 1)
+		process := l.startAs(t, "/bin/sh", "-c", `trap "" HUP; exec "$0" -config "$1"`, l.binary, l.configPath)
+		address := process.address(t)
+		process.signal(t, syscall.SIGHUP)
+		process.requireRunning(t, 300*time.Millisecond)
+		if status := <-l.startUpload(t, address, "an upload after the terminal closed"); status != http.StatusCreated {
+			t.Fatalf("an upload after SIGHUP was answered %d, want 201", status)
+		}
+		process.signal(t, syscall.SIGTERM)
+		process.requireExit(t, 0)
+	})
+
 	t.Run("SIGKILL during the sync of an upload", func(t *testing.T) {
 		if hostBootID() == "" {
 			t.Skip("this host has no boot ID that ARS can read")
 		}
-		l := newARSProcessLayout(t, binary)
+		l := newARSProcessLayout(t, binary, 1)
 		process := l.start(t)
 		address := process.address(t)
 
 		second := l.start(t)
 		second.requireExit(t, 1)
-		if want := "ARS cannot use its runtime record " + l.recordPath + " (another ARS process holds it); stop that process, then start ARS\n"; !strings.HasSuffix(second.log.String(), want) {
+		if want := "ARS cannot use its runtime record " + l.recordPath + " (another ARS process or a storage check holds it); stop that one, then start ARS\n"; !strings.HasSuffix(second.log.String(), want) {
 			t.Fatalf("a second ARS on the same runtime record logs %q, want %q", second.log, want)
 		}
 

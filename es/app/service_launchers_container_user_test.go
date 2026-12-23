@@ -89,10 +89,10 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 		// with passwordless sudo; needsSupplementaryGroup and needsSetfacl
 		// mark the other fixture requirements.
 		needsSudo, needsSupplementaryGroup, needsSetfacl bool
-		// checkRefusesChmod runs the storage check's container under a
-		// seccomp profile that refuses every chmod, as a file system that
-		// refuses a chmod by the file's owner would.
-		checkRefusesChmod bool
+		// checkRefusesCalls runs the storage check's container under a
+		// seccomp profile that refuses these system calls, as a file system
+		// that refuses a chmod by the file's owner, or has no locks, would.
+		checkRefusesCalls []string
 		// refusalTail, when set, is more text the refusal must contain.
 		refusalTail string
 		// after, when set, runs after the launcher with the index as it was
@@ -647,7 +647,7 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			// A failed chmod of the record the check just created is refused,
 			// not ignored: under a default ACL the record would keep mode 0660
 			// (check 05, mutant C5).
-			name: "runtime record the check creates but cannot chmod refused", idMode: "real", wantEvents: checkRefusalEvents, needsSetfacl: true, checkRefusesChmod: true,
+			name: "runtime record the check creates but cannot chmod refused", idMode: "real", wantEvents: checkRefusalEvents, needsSetfacl: true, checkRefusesCalls: []string{"chmod", "fchmod", "fchmodat", "fchmodat2"},
 			refusal: "ARS storage check failed: ARS cannot set the mode of its runtime record as " + callerUser + ": ",
 			arrange: func(t *testing.T, storage, index string) {
 				if output, err := exec.Command("setfacl", "-d", "-m", "u:4242:rwx", testRuntimeDir(index)).CombinedOutput(); err != nil {
@@ -672,6 +672,54 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 					t.Fatalf("runtime record = %v (err=%v), want the empty file of mode 0600 ARS would create", info, err)
 				}
 			},
+		},
+		// ARS holds the lock of its runtime record while it runs, also an ARS
+		// that Docker cannot tell from this one by its container name. The
+		// check takes that lock before it touches the storage, so beside a
+		// running ARS it changes nothing.
+		{
+			name: "runtime record that a running ARS holds refused before the storage is touched", idMode: "real", wantEvents: checkRefusalEvents,
+			refusal: "ARS storage check failed: another ARS, or another storage check, uses this runtime record: ",
+			arrange: func(t *testing.T, storage, index string) {
+				writeTestRuntimeRecord(0o600)(t, storage, index)
+				record, err := os.OpenFile(filepath.Join(testRuntimeDir(index), "ars-sync-state"), os.O_RDWR, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = record.Close() })
+				if err := syscall.Flock(int(record.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+					t.Fatal(err)
+				}
+				for _, dir := range []string{storage, filepath.Dir(index)} {
+					if err := os.Chtimes(dir, testUntouchedTime, testUntouchedTime); err != nil {
+						t.Fatal(err)
+					}
+				}
+			},
+			refusalTailFor: func(storage, index string) string {
+				return filepath.Join(testRuntimeDir(index), "ars-sync-state") + "; stop that ARS, or wait for that check to end, and start ARS again\n"
+			},
+			after: func(t *testing.T, storage, index string, before testIndexSnapshot) {
+				requireTestRuntimeRecordUntouched(0o600)(t, storage, index, before)
+				for _, dir := range []string{storage, filepath.Dir(index)} {
+					if info, err := os.Stat(dir); err != nil || !info.ModTime().Equal(testUntouchedTime) {
+						t.Fatalf("%s changed at %v (err=%v), want nothing created or removed there", dir, info.ModTime(), err)
+					}
+				}
+			},
+		},
+		{
+			name: "runtime record that cannot be locked refused", idMode: "real", wantEvents: checkRefusalEvents, checkRefusesCalls: []string{"flock"},
+			refusal: "ARS storage check failed: ARS cannot lock its runtime record (flock: Operation not permitted) as " + callerUser + ": ",
+			arrange: writeTestRuntimeRecord(0o600),
+			refusalTailFor: func(storage, index string) string {
+				return filepath.Join(testRuntimeDir(index), "ars-sync-state") + "; use a runtime directory on a file system with file locks (flock)\n"
+			},
+			after: requireTestRuntimeRecordUntouched(0o600),
+		},
+		{
+			name: "runtime record as ARS leaves it lets the check write the index", idMode: "real", wantUser: callerUser, wantEvents: launchEvents,
+			arrange: writeTestRuntimeRecord(0o600), after: requireTestIndexRewrittenLikeARS,
 		},
 		{
 			name: "relative runtime directory refused", idMode: "real", wantEvents: hostRefusalEvents,
@@ -1201,6 +1249,49 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 		}
 	}
 
+	// An ARS whose writes are stopped never writes the index, so nothing
+	// would sync a copy the check put in its place. The check passes, so that
+	// this ARS still serves reads, but leaves the index alone. It takes a
+	// record for one that stops ARS as ARS does (OpenSyncFailureRecords in
+	// ars/store/durable.go): anything but an empty one or 4096 spaces.
+	for name, stop := range map[string]struct {
+		record string
+		marker func(storage, index string) string
+	}{
+		"a runtime record with a sync under way":           {record: fmt.Sprintf("%-4096s", `{"boot_id":"x","error":"","sync_under_way":"/x"}`)},
+		"a runtime record whose last byte is no space":     {record: strings.Repeat(" ", 4095) + "x"},
+		"a runtime record of zero bytes":                   {record: strings.Repeat("\x00", 4096)},
+		"a runtime record of fewer spaces than ARS writes": {record: strings.Repeat(" ", 4095)},
+		"a runtime record of more spaces than ARS writes":  {record: strings.Repeat(" ", 4097)},
+		"a marker in the storage root": {
+			record: testRuntimeRecordContent, marker: func(storage, index string) string { return storage },
+		},
+		"a marker in the index directory": {
+			record: testRuntimeRecordContent, marker: func(storage, index string) string { return filepath.Dir(index) },
+		},
+	} {
+		arsStorageCases = append(arsStorageCases, testCase{
+			name: "index left alone beside " + name, idMode: "real", wantUser: callerUser, wantEvents: launchEvents,
+			arrange: func(t *testing.T, storage, index string) {
+				writeTestRuntimeRecord(0o600)(t, storage, index)
+				if err := os.WriteFile(filepath.Join(testRuntimeDir(index), "ars-sync-state"), []byte(stop.record), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if stop.marker != nil {
+					if err := os.WriteFile(filepath.Join(stop.marker(storage, index), ".ars-sync-failed"), []byte("{}\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			},
+			after: func(t *testing.T, storage, index string, before testIndexSnapshot) {
+				requireTestIndexUntouched(t, storage, index, before)
+				if got, err := os.ReadFile(filepath.Join(testRuntimeDir(index), "ars-sync-state")); err != nil || string(got) != stop.record {
+					t.Fatalf("the check changed the runtime record to %q (err=%v)", got, err)
+				}
+			},
+		})
+	}
+
 	for _, service := range []struct {
 		name, script, label string
 		cases               []testCase
@@ -1390,9 +1481,9 @@ exit 97
 					t.Cleanup(func() { _ = exec.Command(docker.path, "rm", "-f", name).Run() })
 				}
 				checkSeccomp := ""
-				if test.checkRefusesChmod {
-					checkSeccomp = filepath.Join(t.TempDir(), "refuse-chmod.json")
-					profile := `{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["chmod","fchmod","fchmodat","fchmodat2"],"action":"SCMP_ACT_ERRNO","errnoRet":1}]}`
+				if len(test.checkRefusesCalls) > 0 {
+					checkSeccomp = filepath.Join(t.TempDir(), "refuse-calls.json")
+					profile := `{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["` + strings.Join(test.checkRefusesCalls, `","`) + `"],"action":"SCMP_ACT_ERRNO","errnoRet":1}]}`
 					if err := os.WriteFile(checkSeccomp, []byte(profile), 0o644); err != nil {
 						t.Fatal(err)
 					}
@@ -2238,6 +2329,11 @@ func (namespace testPIDNamespace) pidMaxOnThisKernel(t *testing.T) int {
 // interrupted and exit with 130, as a process stopped by SIGINT does.
 func TestARSStorageCheckInterruptedLeavesNothingBehind(t *testing.T) {
 	check := startTestARSStorageCheck(t)
+	// No ARS and no other check runs beside the check while it walks, not even
+	// one that would share the lock, and an ARS can start afterwards.
+	if err := check.tryLock(syscall.LOCK_SH); err != syscall.EWOULDBLOCK {
+		t.Fatalf("lock of the runtime record while the check walks the storage = %v, want %v: %s", err, syscall.EWOULDBLOCK, check.kill())
+	}
 	if err := syscall.Kill(-check.command.Process.Pid, syscall.SIGINT); err != nil {
 		t.Fatalf("interrupt the storage check: %v: %s", err, check.kill())
 	}
@@ -2245,6 +2341,41 @@ func TestARSStorageCheckInterruptedLeavesNothingBehind(t *testing.T) {
 	if code := check.command.ProcessState.ExitCode(); code != 130 {
 		t.Fatalf("the interrupted storage check exited with %d, want 130: %s", code, check.output.String())
 	}
+	if err := check.tryLock(syscall.LOCK_EX); err != nil {
+		t.Fatalf("lock of the runtime record after the check = %v", err)
+	}
+}
+
+// TestARSStorageCheckKeepsTheLockUntilItWroteTheIndex requires that no ARS can
+// start between the check's walk and its write of the index, which would take
+// back a registration such an ARS had already confirmed: whoever gets the lock
+// of the runtime record finds the check's new index in place.
+func TestARSStorageCheckKeepsTheLockUntilItWroteTheIndex(t *testing.T) {
+	check := startTestARSStorageCheck(t)
+	old, err := os.Stat(check.index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(60 * time.Second); ; {
+		err := check.tryLock(syscall.LOCK_SH)
+		if err == nil {
+			break
+		}
+		if err != syscall.EWOULDBLOCK || time.Now().After(deadline) {
+			t.Fatalf("lock of the runtime record = %v: %s", err, check.kill())
+		}
+	}
+	index, err := os.Stat(check.index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(old, index) {
+		t.Fatalf("the check gave the lock back before it wrote the index: %s", check.kill())
+	}
+	if err := check.wait(t, "the storage check"); err != nil {
+		t.Fatalf("the storage check failed: %v: %s", err, check.output.String())
+	}
+	requireTestIndexRewrittenLikeARS(t, check.storage, check.index, check.before)
 }
 
 // TestARSStorageCheckInterruptedRepeatedlyStillWaitsForItsProbe interrupts the
@@ -2568,6 +2699,17 @@ func startTestARSStorageCheck(t *testing.T) *testRunningStorageCheck {
 		t.Fatalf("the storage check created no file in storage within 60 s: %s", check.kill())
 	}
 	return check
+}
+
+// tryLock tries to take the lock of the runtime record, as how says, and gives
+// it back at once.
+func (check *testRunningStorageCheck) tryLock(how int) error {
+	record, err := os.OpenFile(filepath.Join(filepath.Dir(check.storage), "ars-runtime", "ars-sync-state"), os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer record.Close()
+	return syscall.Flock(int(record.Fd()), how|syscall.LOCK_NB)
 }
 
 // kill ends what is left of the check's process group and returns its output,
@@ -2928,6 +3070,10 @@ func chmodTestRuntimeDir(mode os.FileMode) func(t *testing.T, storage, index str
 // testRuntimeRecordContent is what writeTestRuntimeRecord puts in a runtime
 // record: a page of spaces, as ARS writes it at startup.
 var testRuntimeRecordContent = strings.Repeat(" ", 4096)
+
+// testUntouchedTime is a modification time that nothing sets by itself, for a
+// directory in which a check must create and remove nothing.
+var testUntouchedTime = time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC)
 
 // writeTestRuntimeRecord returns an arrange that puts a runtime record of mode
 // in the fixture's runtime directory.

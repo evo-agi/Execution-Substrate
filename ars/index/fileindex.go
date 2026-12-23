@@ -32,25 +32,36 @@ type FileIndex struct {
 	mu      sync.RWMutex
 }
 
-func Load(path string) (*FileIndex, error) {
+// Read returns the entries of the artifact index at path, by artifact digest,
+// checked as Load checks them. It writes nothing, unlike Load, so a command
+// that only looks at an index uses Read: one that runs as root would leave
+// ARS an index of root's.
+func Read(path string) (map[string]Entry, error) {
+	_, entries, err := readIndexFile(path)
+	return entries, err
+}
+
+// readIndexFile returns the bytes of the artifact index at path and the
+// entries they hold.
+func readIndexFile(path string) ([]byte, map[string]Entry, error) {
 	if strings.TrimSpace(path) == "" {
-		return nil, fmt.Errorf("storage.index_file is required")
+		return nil, nil, fmt.Errorf("storage.index_file is required")
 	}
 
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("open artifact index: %w", err)
+		return nil, nil, fmt.Errorf("open artifact index: %w", err)
 	}
 
 	var entries map[string]Entry
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&entries); err != nil {
-		return nil, fmt.Errorf("decode artifact index: %w", err)
+		return nil, nil, fmt.Errorf("decode artifact index: %w", err)
 	}
 	var trailing json.RawMessage
 	if err := decoder.Decode(&trailing); err != io.EOF {
-		return nil, fmt.Errorf("decode artifact index: trailing data after first JSON document")
+		return nil, nil, fmt.Errorf("decode artifact index: trailing data after first JSON document")
 	}
 
 	if entries == nil {
@@ -59,8 +70,18 @@ func Load(path string) (*FileIndex, error) {
 
 	for artifactDigest, entry := range entries {
 		if err := validateEntry(artifactDigest, entry); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+	}
+	return data, entries, nil
+}
+
+// Load reads the artifact index at path for ARS to serve, and writes it
+// again.
+func Load(path string) (*FileIndex, error) {
+	data, entries, err := readIndexFile(path)
+	if err != nil {
+		return nil, err
 	}
 
 	// An earlier ARS process may have renamed a new index into place and

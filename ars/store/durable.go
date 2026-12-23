@@ -80,6 +80,7 @@ var syncFile = (*os.File).Sync
 // startup name (WithheldRegistrations).
 var (
 	syncLock              sync.Mutex
+	finishingSyncs        atomic.Bool
 	firstSyncFailure      atomic.Pointer[stoppedWrites]
 	runtimeRecord         *os.File
 	runtimeRecordPath     string
@@ -175,9 +176,14 @@ func WithheldRegistrations() []string {
 // last sync of an index write: once it succeeded and its mark, which names
 // the registration, is cleared, the registration is on the disk, so it clears
 // pendingRegistration in the same hold of the lock, before any later failure
-// could record it.
+// could record it. Once ARS ends (FinishSyncs) it starts no sync and never
+// returns, so the write that needs it is answered neither way.
 func syncOne(file *os.File, confirmsRegistration bool) error {
 	syncLock.Lock()
+	if finishingSyncs.Load() {
+		syncLock.Unlock()
+		waitForExit()
+	}
 	defer syncLock.Unlock()
 	if err := SyncFailure(); err != nil {
 		return err
@@ -229,11 +235,19 @@ func clearSyncMark(path string) error {
 // FinishSyncs waits until the sync under way, if there is one, has ended, and
 // lets no other sync start: it keeps syncLock. ARS calls it last before its
 // process exits, so that an orderly stop never interrupts a sync and leaves
-// its mark. While the disk hangs, so does FinishSyncs. The process then ends
-// only when it is killed, and the mark stays, as it should.
+// its mark. The syncs that already wait for syncLock get it first, because a
+// Go mutex serves long waiters in order; finishingSyncs keeps them from
+// starting, so that ARS ends after one sync, not after all that wait, before
+// whoever stops it kills it. While the disk hangs, so does FinishSyncs. The
+// process then ends only when it is killed, and the mark stays, as it should.
 func FinishSyncs() {
+	finishingSyncs.Store(true)
 	syncLock.Lock()
 }
+
+// waitForExit never returns: the process is about to end. Tests replace it to
+// end only the goroutine.
+var waitForExit = func() { select {} }
 
 // setPendingRegistration sets pendingRegistration under syncLock.
 func setPendingRegistration(artifactDigest string) {
@@ -579,7 +593,7 @@ func OpenSyncFailureRecords(runtimeDir string, storageDirs ...string) error {
 		return fmt.Errorf("ARS cannot use its runtime record %s (group or others can write it); remove the group and other write permission from it", recordPath)
 	}
 	if err := lockRuntimeRecord(record); errors.Is(err, syscall.EWOULDBLOCK) {
-		return fmt.Errorf("ARS cannot use its runtime record %s (another ARS process holds it); stop that process, then start ARS", recordPath)
+		return fmt.Errorf("ARS cannot use its runtime record %s (another ARS process or a storage check holds it); stop that one, then start ARS", recordPath)
 	} else if err != nil {
 		return fmt.Errorf("ARS cannot lock its runtime record %s (%v); give ARS's identity a directory there that only a reboot clears", recordPath, err)
 	}

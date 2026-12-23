@@ -119,6 +119,55 @@ func TestLoadWritesTheIndexAgainBeforeServing(t *testing.T) {
 	}
 }
 
+// Read gives a command that is not ARS the entries Load would serve, refuses
+// what Load refuses, and writes nothing.
+func TestReadReturnsTheEntriesAndWritesNothing(t *testing.T) {
+	path := writeEmptyIndex(t)
+	index, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := Entry{ArtifactDigest: testArtifactDigest, DiscoveryDigest: testDiscoveryDigest, CreatedAt: "2026-12-23T00:00:00Z"}
+	if _, err := index.Register(entry); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	calls := replaceIndexWrite(t, false)
+	entries, err := Read(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[testArtifactDigest] != entry {
+		t.Fatalf("Read = %+v, want the one entry %+v", entries, entry)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(*calls) != 0 || !os.SameFile(before, after) || !after.ModTime().Equal(before.ModTime()) {
+		t.Fatalf("Read wrote the index (writes %+v), want it left alone", *calls)
+	}
+
+	for _, invalid := range []string{
+		`{"not": a valid index`,
+		`{} {}`,
+		`{"` + testArtifactDigest + `": {"artifact_digest": "` + testDiscoveryDigest + `"}}`,
+		`{"` + testArtifactDigest + `": {"unknown": 1}}`,
+	} {
+		if err := os.WriteFile(path, []byte(invalid), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, loadErr := Load(path)
+		if _, err := Read(path); err == nil || loadErr == nil || err.Error() != loadErr.Error() {
+			t.Fatalf("Read of %s = %v, want Load's refusal %v", invalid, err, loadErr)
+		}
+	}
+}
+
 // A registration reaches the disk through the durable write, with the index's
 // own directory as the sync root. When that write fails, the registration
 // fails and this ARS does not serve the entry.
