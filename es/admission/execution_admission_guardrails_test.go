@@ -2918,7 +2918,7 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 		}},
 		// The record of admission decisions, and what names es.json and the build
 		// in it, are set once, by NewService, and read only to begin a decision.
-		{"Service", "decisions", map[string]int{service + "NewService|initializer": 1, "es/admission/decision_record.go:Service.beginDecision|read": 2}},
+		{"Service", "decisions", map[string]int{service + "NewService|initializer": 1, "es/admission/decision_record.go:Service.beginDecision|read": 2, "es/admission/decision_record.go:Service.checkDecisionRecord|read": 2}},
 		{"Service", "decisionConfig", map[string]int{service + "NewService|initializer": 1, "es/admission/decision_record.go:Service.beginDecision|read": 1}},
 		{"Service", "decisionRelease", map[string]int{service + "NewService|assignment": 1, service + "NewService|zero-initializer": 1, "es/admission/decision_record.go:Service.beginDecision|read": 1}},
 		// What a confirmation, a commission and an advance ask, with which key

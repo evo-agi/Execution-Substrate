@@ -293,6 +293,15 @@ func (d *decision) write(ctx context.Context, entry controlstate.Decision) bool 
 	return true
 }
 
+// checkDecisionRecord says why the record takes no entry, or nil when it does.
+// A caller that has left does not change the answer.
+func (s *Service) checkDecisionRecord(ctx context.Context) error {
+	if s.decisions == nil {
+		return nil
+	}
+	return s.decisions.CheckDecisionRecord(context.WithoutCancel(ctx))
+}
+
 // RefuseRequest records a refusal of a :prepare or :submit whose body ES could
 // not read as a request, and returns the refusal to answer with.
 func (s *Service) RefuseRequest(ctx context.Context, operation string, refusal *Error) *Error {

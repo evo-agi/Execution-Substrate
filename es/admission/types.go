@@ -185,10 +185,13 @@ type ErrorResponse struct {
 
 // HealthSnapshot is what Service.Health found while answering one request.
 // TrustModelLoaded is true when EGS answered with a trust model that an
-// admission would have accepted at that moment.
+// admission would have accepted at that moment. DecisionRecordAvailable is
+// true when the record of admission decisions takes entries: without one ES
+// refuses every request.
 type HealthSnapshot struct {
 	ArtifactRegistryHealthy bool
 	TrustModelLoaded        bool
+	DecisionRecordAvailable bool
 }
 
 // ProducerContractDeclaration is the narrow producer-side compatibility

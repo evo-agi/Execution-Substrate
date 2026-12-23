@@ -882,10 +882,14 @@ of the installation is to join this database rather than a second store.
   ES serves.
 - When ES answers `503` `decision_record_unavailable`, its log names the cause
   on a line that starts with `es decision: ES could not record a decision`. When
-  the record is full, or the caller has no room left in it, trim it. When the
-  log says that the outcome of an earlier write is unknown, or names a disk
-  error, free or check the disk that holds `state.dir`, then restart ES.
-  `GET /health` does not look at the record.
+  the record is full, or the caller has no room left in it, trim it. When the log
+  says that the disk refused a write, make room on the disk that holds
+  `state.dir`, or raise the quota there: ES goes on by itself. When it says that
+  the outcome of an earlier write is unknown, or names another error of the disk,
+  check that disk, then restart ES. While the record takes no entry from any
+  caller, `GET /health` says that ES is not ready, with `"decision_record":
+  "unavailable"`, and ES logs the cause on a line that starts with `es health: the
+  record of admission decisions takes no entry`.
 - The database has a format, 3 since it holds the owner policy. The first ES,
   `es state` or `es policy` command that opens a database of an older format
   brings it to format 3, and keeps the installation, the floors and the record. An

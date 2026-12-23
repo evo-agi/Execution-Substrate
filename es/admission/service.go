@@ -919,7 +919,8 @@ func (s *Service) recheckTrustBeforeRegister(ctx context.Context, subjects []adm
 
 // Health asks ARS whether it is ready and asks EGS for the trust model the way
 // an admission does, so TrustModelLoaded says whether an admission could get
-// a trust model now.
+// a trust model now. It asks the record of admission decisions whether it
+// takes entries.
 func (s *Service) Health(ctx context.Context) HealthSnapshot {
 	type result struct {
 		ok bool
@@ -935,11 +936,16 @@ func (s *Service) Health(ctx context.Context) HealthSnapshot {
 	if trustErr != nil {
 		log.Printf("es health: trust model unavailable: %v", trustErr)
 	}
+	recordErr := s.checkDecisionRecord(ctx)
+	if recordErr != nil {
+		log.Printf("es health: the record of admission decisions takes no entry: %v", recordErr)
+	}
 	arsResult := <-arsCh
 
 	return HealthSnapshot{
 		ArtifactRegistryHealthy: arsResult.ok,
 		TrustModelLoaded:        trustErr == nil,
+		DecisionRecordAvailable: recordErr == nil,
 	}
 }
 

@@ -47,9 +47,9 @@ var healthNotReadyAnswers = []struct{ name, body string }{
 // package (service_layout_test.go), so the answer is written out here.
 func esHealthBody(ready bool) string {
 	if ready {
-		return `{"status":"healthy","ready":true,"service":"execution-substrate","additional_properties":{"dependencies":{"artifact_registry":"healthy"},"readiness":{"server_started":"started","trust_model":"loaded"}}}`
+		return `{"status":"healthy","ready":true,"service":"execution-substrate","additional_properties":{"dependencies":{"artifact_registry":"healthy"},"readiness":{"server_started":"started","trust_model":"loaded","decision_record":"available"}}}`
 	}
-	return `{"status":"unhealthy","ready":false,"service":"execution-substrate","additional_properties":{"dependencies":{"artifact_registry":"healthy"},"readiness":{"server_started":"not_started","trust_model":"loaded"}}}`
+	return `{"status":"unhealthy","ready":false,"service":"execution-substrate","additional_properties":{"dependencies":{"artifact_registry":"healthy"},"readiness":{"server_started":"not_started","trust_model":"loaded","decision_record":"available"}}}`
 }
 
 // indentedJSON is body over several lines: a ready answer is ready however

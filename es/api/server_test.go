@@ -752,6 +752,38 @@ func TestProducerContractEndpointRequiresAuthorizedCallerAndReturnsDeclaration(t
 	}
 }
 
+// ES is ready only when nothing it would refuse every request for is missing,
+// and the answer names each part.
+func TestHealthIsReadyOnlyWhenEveryPartIs(t *testing.T) {
+	for parts := range 1 << 4 {
+		started := parts&1 != 0
+		snapshot := admission.HealthSnapshot{
+			ArtifactRegistryHealthy: parts&2 != 0,
+			TrustModelLoaded:        parts&4 != 0,
+			DecisionRecordAvailable: parts&8 != 0,
+		}
+		either := func(ok bool, yes, no string) string {
+			if ok {
+				return yes
+			}
+			return no
+		}
+		ready := parts == 1<<4-1
+		want := fmt.Sprintf(`{"status":"%s","ready":%t,"service":"execution","additional_properties":{"dependencies":{"artifact_registry":"%s"},"readiness":{"server_started":"%s","trust_model":"%s","decision_record":"%s"}}}`+"\n",
+			either(ready, "healthy", "unhealthy"), ready,
+			either(snapshot.ArtifactRegistryHealthy, "healthy", "unhealthy"),
+			either(started, "started", "not_started"),
+			either(snapshot.TrustModelLoaded, "loaded", "missing"),
+			either(snapshot.DecisionRecordAvailable, "available", "unavailable"))
+		server := NewServer(fakeLifecycleService{health: snapshot}, "", nil, func() bool { return started })
+		recorder := httptest.NewRecorder()
+		server.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/health", nil))
+		if recorder.Code != http.StatusOK || recorder.Body.String() != want {
+			t.Errorf("started %t, %+v: %d %s, want %s", started, snapshot, recorder.Code, recorder.Body, want)
+		}
+	}
+}
+
 func TestProducerContractEndpointStaysReadOnlyProducerDeclaration(t *testing.T) {
 	healthCalls := 0
 	contractCalls := 0
@@ -1363,6 +1395,7 @@ type fakeLifecycleService struct {
 	// refuseWith, when set, answers in its place.
 	refusals              *[]fakeRefusal
 	refuseWith            *admission.Error
+	health                admission.HealthSnapshot
 	logsResult            admission.ExecutionLogsResult
 	resultBundle          admission.ExecutionResultBundle
 	resultErr             *admission.Error
@@ -1392,7 +1425,7 @@ func (f fakeLifecycleService) Health(context.Context) admission.HealthSnapshot {
 	if f.healthCalls != nil {
 		*f.healthCalls = *f.healthCalls + 1
 	}
-	return admission.HealthSnapshot{}
+	return f.health
 }
 
 func (f fakeLifecycleService) ProducerContract(context.Context) admission.ProducerContractDeclaration {

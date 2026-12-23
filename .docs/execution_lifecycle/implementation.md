@@ -188,7 +188,7 @@ Observability placement:
 - `app.New` validates config, constructs `admission.Service`, constructs the API server, and builds the TLS HTTP server.
 - `App.Start` calls `service.Initialize(ctx)` before the HTTP listener starts serving.
 - `service.Initialize` fetches the signed runtime-trust payload from EGS, canonicalizes it, verifies its signature, normalizes it, and caches it in memory.
-- `service.Health` checks ARS readiness and combines that check with the cached trust-policy-loaded state.
+- `service.Health` checks ARS readiness, asks EGS for the trust model as an admission does, and asks the record of admission decisions whether it takes entries (contracts section 5C). ES is ready only when all three are.
 
 Dependency wiring:
 

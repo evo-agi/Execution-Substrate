@@ -107,16 +107,22 @@ var decisionRecordContract = []string{
 		"Of the owner's rules it holds at most 4 ids for each effect. " +
 		"It also holds SPIFFE IDs: the owner's SPIRE registrations choose those, and must keep to the 2,048 bytes that the SPIFFE standard allows, because ES does not check that.",
 	"- The owner reads and trims the record with `es state decisions` and `es state trim-decisions`, with ES stopped (`.docs/system_overview/configuration.md`, ES, \"state\"). " +
-		"Only the user ES runs as, and root, can read it: no route serves it, and `GET /health` says nothing about it.",
+		"Only the user ES runs as, and root, can read it: no route serves it, and `GET /health` says only whether it takes entries.",
 	"### Without a record there is no admission",
 	"- When ES cannot store the entry of a decision, it answers `503` `decision_record_unavailable` in place of that decision, admits nothing, and writes the reason to its log. " +
 		"For a `:submit` that is before anything is staged or sent to Nomad. " +
 		"The message is `ES could not record its decision, so it admitted nothing: send the request again, and tell the operator if this repeats`.",
 	"- That holds for a refusal too, so that every refusal with another code is in the record. " +
 		"Two answers are not: the second entry of an admitted run, which ES tries once and whose failure it only logs, because the answer about the run says more; and an answer to a caller that section 4 refuses.",
-	"- When ES cannot tell whether the disk holds an entry, as after a disk error at the last sync of a write or a disk that was full at that moment, the record takes no further entry, and ES answers every `:prepare` and `:submit` as above, until it is restarted: free the disk or check it, then restart ES.",
+	"- When the disk has no room for an entry, because it is full or a quota is used up, nothing was stored. " +
+		"ES answers as above for as long as that lasts, tries the disk again with each request, and goes on without a restart once there is room.",
+	"- When ES cannot tell whether the disk holds an entry, as after a disk error at the last sync of a write, the record takes no further entry, and ES answers every `:prepare` and `:submit` as above, until it is restarted: check the disk, then restart ES.",
 	"- When the record is full, ES refuses every decision in the same way until the owner trims it. " +
 		"When one caller has no room left, ES refuses the requests of that caller in the same way until a trim has removed entries of it, and decides on those of the other callers as before.",
+	"- `GET /health` answers `\"ready\": false`, with `\"decision_record\": " +
+		"\"unavailable\"` under `readiness`, while the record takes no entry from any caller: after a write of unknown outcome, when the record is full, and after an entry that ES could not store, until it has stored one again. " +
+		"When the disk had no room for that entry, ES is ready again as soon as there is room: to see that, each `GET /health` until then writes a file of 64 KiB to `state.dir`, syncs it and removes it. " +
+		"ES notices a disk without room at the first entry it cannot store, not before.",
 	"- A caller that leaves before the answer does not keep its request out of the record.",
 	"### Showing a decision to others",
 	"- An entry is private: it names callers, publishers and artifacts. ES signs none and sends none anywhere. " +
@@ -148,9 +154,11 @@ var decisionRecordContract = []string{
 		"Of the owner policy it holds the revision, the digest and the ids of rules, and not what a rule says. " +
 		"Of the request it holds the artifact digests it names, the trace ID and one of the fixed runtime profile names, and no other text: no environment key or value, argument, annotation, path or unknown field. " +
 		"A message of ES that quotes the request is recorded without the quote.",
-	"- No admission, answer, claim or readiness value reads what an entry says. In admission, ES's code adds entries and has no other use of the record. " +
+	"- No admission, answer, claim or readiness value reads what an entry says. " +
+		"In admission, ES's code adds entries, asks whether the record takes them, and has no other use of the record. " +
 		"ES counts the entries, in all and for each caller, only to know whether the record has room for one more.",
-	"- The record is not a public surface: no request field, response field or producer declaration names it, and only the code above tells a caller that it exists.",
+	"- The record is not a public surface: no request field and no producer declaration names it. " +
+		"The code above and `decision_record` in `GET /health` tell a caller that it exists and whether it takes entries, and nothing else does.",
 	"- `sequence`, `previous` and the entry's exact bytes are for checking the record. They are no idempotency key, no claim and no proof to a third party.",
 }
 
@@ -181,8 +189,10 @@ var decisionRecordProcedures = []string{
 		"When it should not have, stop it: `authorization.allowed_spiffe_path_prefixes` says which callers ES serves.",
 	"- When ES answers `503` `decision_record_unavailable`, its log names the cause on a line that starts with `es decision: ES could not record a decision`. " +
 		"When the record is full, or the caller has no room left in it, trim it. " +
-		"When the log says that the outcome of an earlier write is unknown, or names a disk error, free or check the disk that holds `state.dir`, then restart ES. " +
-		"`GET /health` does not look at the record.",
+		"When the log says that the disk refused a write, make room on the disk that holds `state.dir`, or raise the quota there: ES goes on by itself. " +
+		"When it says that the outcome of an earlier write is unknown, or names another error of the disk, check that disk, then restart ES. " +
+		"While the record takes no entry from any caller, `GET /health` says that ES is not ready, with `\"decision_record\": " +
+		"\"unavailable\"`, and ES logs the cause on a line that starts with `es health: the record of admission decisions takes no entry`.",
 	"- The database has a format, 3 since it holds the owner policy. " +
 		"The first ES, `es state` or `es policy` command that opens a database of an older format brings it to format 3, and keeps the installation, the floors and the record. " +
 		"An older ES refuses a database of format 3. So before you upgrade ES on a host where you may go back, stop ES and copy the folder. " +
@@ -243,8 +253,8 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 		"- No ES-owned checkpoint or terminal decision persistence: the record of admission decisions (section 14) says what ES admitted and refused, not how a run ended",
 	)
 	assertContainsAll(t, "lock inventory", compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")),
-		"| Lock | `es/controlstate:sqliteStore.mu:sync.Mutex` | The one connection to the installation database, which holds the database's lock for as long as it is open, its closed state, `decisionUnknown bool`, which stops further entries in the record of admission decisions after one of unknown outcome, and `entriesOf map[string]int64`, how many entries of that record each caller has | `sqliteStore.Close`; "+
-			"`sqliteStore.AppendDecision`, which writes `decisionUnknown` and `entriesOf`; `sqliteStore.TrimDecisions` and `sqliteStore.verify`, which write `entriesOf` | `sqliteStore.Installation`, `sqliteStore.Floor`, `sqliteStore.RaiseFloor`, `sqliteStore.ConfirmFloor`, `sqliteStore.AddOwnerPolicy`, `sqliteStore.OwnerPolicyRevisions`, `sqliteStore.AppendDecision`, `sqliteStore.DecisionRange`, `sqliteStore.Decisions`, `sqliteStore.TrimDecisions`, `sqliteStore.upgrade`, `sqliteStore.verify` | One open installation database, one ES process |",
+		"| Lock | `es/controlstate:sqliteStore.mu:sync.Mutex` | The one connection to the installation database, which holds the database's lock for as long as it is open, its closed state, `decisionFailure error`, why the record of admission decisions did not take the newest entry, which stops further entries after one of unknown outcome, and `entriesOf map[string]int64`, how many entries of that record each caller has | `sqliteStore.Close`; "+
+			"`sqliteStore.AppendDecision`, which writes `decisionFailure` and `entriesOf`; `sqliteStore.CheckDecisionRecord`, which writes `decisionFailure`; `sqliteStore.TrimDecisions` and `sqliteStore.verify`, which write `entriesOf` | `sqliteStore.Installation`, `sqliteStore.Floor`, `sqliteStore.RaiseFloor`, `sqliteStore.ConfirmFloor`, `sqliteStore.AddOwnerPolicy`, `sqliteStore.OwnerPolicyRevisions`, `sqliteStore.AppendDecision`, `sqliteStore.CheckDecisionRecord`, `sqliteStore.DecisionRange`, `sqliteStore.Decisions`, `sqliteStore.TrimDecisions`, `sqliteStore.upgrade`, `sqliteStore.verify` | One open installation database, one ES process |",
 	)
 	assertContainsAll(t, "map beside a lock", compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")),
 		"It also finds one map, `sqliteStore.entriesOf`: how many entries each caller has in the record of admission decisions. "+
@@ -260,6 +270,7 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 		"ES logs one plain line outside this event model for each entry of its record of admission decisions (`.docs/execution_lifecycle/contracts.md`, section 5C): "+
 			"`es decision: entry <n>, <hash>: <operation>, <outcome>, trace <trace ID>`. When it cannot store an entry it logs `es decision: "+
 			"ES could not record a decision (<operation>, <outcome>, trace <trace ID>): <error>`, and once the record has little room left, in all or for one caller, it logs how much, every 1,000 entries. "+
+			"For a `GET /health` while the record takes no entry from any caller it logs `es health: the record of admission decisions takes no entry: <error>`. "+
 			"The line about one caller's room, and the error once that caller has none left, name the caller by its SPIFFE ID. "+
 			"The lines carry nothing else of the request or the decision: the record is where the decision is kept, and a log line is no decision.",
 	)
