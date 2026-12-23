@@ -42,6 +42,12 @@ func refused(code string) Decision {
 	}
 }
 
+// of is decision about a request of caller.
+func of(caller string, decision Decision) Decision {
+	decision.Caller = caller
+	return decision
+}
+
 func appendTo(t *testing.T, record DecisionRecord, decision Decision) StoredDecision {
 	t.Helper()
 	stored, _, err := record.AppendDecision(context.Background(), decision)
@@ -98,18 +104,21 @@ func (c recordConformance) run(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		first, held, err := record.AppendDecision(ctx, admitted("run-0000000000000001"))
-		if err != nil || held != (DecisionRange{First: 1, Last: 1}) {
-			t.Fatalf("the first entry: %v, range %+v", err, held)
+		first, room, err := record.AppendDecision(ctx, admitted("run-0000000000000001"))
+		if err != nil || room != (DecisionRoom{Record: MaxDecisions - 1, Caller: MaxDecisionsPerCaller - 1}) {
+			t.Fatalf("the first entry: %v, room %+v", err, room)
 		}
 		second := appendTo(t, record, refused("artifact_revoked"))
 		if err := record.Close(); err != nil {
 			t.Fatal(err)
 		}
 		record = reopen(t)
-		stored, held, err := record.AppendDecision(ctx, refused("signer_revoked"))
-		if err != nil || held != (DecisionRange{First: 1, Last: 3}) || held.Count() != 3 {
-			t.Fatalf("the third entry: %v, range %+v", err, held)
+		stored, room, err := record.AppendDecision(ctx, refused("signer_revoked"))
+		if err != nil || room != (DecisionRoom{Record: MaxDecisions - 3, Caller: MaxDecisionsPerCaller - 3}) {
+			t.Fatalf("the third entry: %v, room %+v", err, room)
+		}
+		if held, err := record.DecisionRange(ctx); err != nil || held != (DecisionRange{First: 1, Last: 3}) || held.Count() != 3 {
+			t.Fatalf("the record has the range %+v, %v", held, err)
 		}
 		entries := decisionsOf(t, record, 0)
 		if len(entries) != 3 {
@@ -261,6 +270,45 @@ func (c recordConformance) run(t *testing.T) {
 		if sequencesOf(left) != "4 5 6" || left[0].Hash != entries[3].Hash {
 			t.Fatalf("after the trim the record holds %q", sequencesOf(left))
 		}
+	})
+
+	t.Run("each caller has room of its own, across a reopen and a trim", func(t *testing.T) {
+		record, reopen := c.open(t)
+		const a, b = "spiffe://example.org/agent/a", "spiffe://example.org/agent/b"
+		var entries []StoredDecision
+		total := int64(0)
+		add := func(caller string, used int64) {
+			t.Helper()
+			stored, room, err := record.AppendDecision(ctx, of(caller, refused("artifact_revoked")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			entries = append(entries, stored)
+			total++
+			if want := (DecisionRoom{Record: MaxDecisions - total, Caller: MaxDecisionsPerCaller - used}); room != want {
+				t.Fatalf("after entry %d, of %q: room %+v, want %+v", stored.Sequence, caller, room, want)
+			}
+		}
+		add(a, 1)
+		add(a, 2)
+		add(b, 1)
+		add("", 1)
+		add(a, 3)
+		if err := record.Close(); err != nil {
+			t.Fatal(err)
+		}
+		record = reopen(t)
+		add(b, 2)
+		add("", 2)
+		add(a, 4)
+		// Entries 1 to 3 are two of a and one of b.
+		if _, err := record.TrimDecisions(ctx, 3, entries[2].Hash); err != nil {
+			t.Fatal(err)
+		}
+		total -= 3
+		add(a, 3)
+		add(b, 2)
+		add("", 3)
 	})
 
 	t.Run("a context that has ended stores, reads and removes nothing", func(t *testing.T) {
@@ -624,6 +672,156 @@ func TestAFullRecordTakesNoEntryUntilItIsTrimmed(t *testing.T) {
 	}
 }
 
+// A caller that has used its room is refused, and the others are not, until a
+// trim removes entries of that caller. What became of an admitted run is
+// stored all the same, and counts.
+func TestACallerWithoutRoomIsRefusedAndTheOthersAreNot(t *testing.T) {
+	ctx := context.Background()
+	const a, b = "spiffe://example.org/agent/a", "spiffe://example.org/agent/b"
+	const noRoom = "the caller has no room left in the record of admission decisions: " + a + " has "
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	open := func() *sqliteStore {
+		store := openAt(t, dir).(*sqliteStore)
+		if store.maxDecisionsPerCaller != MaxDecisionsPerCaller || MaxDecisionsPerCaller != 100_000 {
+			t.Fatalf("the record takes %d entries of one caller", store.maxDecisionsPerCaller)
+		}
+		store.maxDecisionsPerCaller = 3
+		return store
+	}
+	store := open()
+	requireRefused := func(entries string) {
+		t.Helper()
+		for _, decision := range []Decision{refused("code"), admitted("run-0000000000000009")} {
+			stored, room, err := store.AppendDecision(ctx, of(a, decision))
+			if !errors.Is(err, ErrCallerRoomUsed) || errors.Is(err, ErrRecordFull) || err.Error() != noRoom+entries+" entries" || stored.Sequence != 0 || room != (DecisionRoom{}) {
+				t.Fatalf("a decision for a caller without room: %+v, %+v, %v", stored, room, err)
+			}
+		}
+	}
+	requireRoom := func(decision Decision, want int64) StoredDecision {
+		t.Helper()
+		stored, room, err := store.AppendDecision(ctx, decision)
+		if err != nil || room.Caller != want {
+			t.Fatalf("a decision for %s: room %+v, %v, want %d", decision.Caller, room, err, want)
+		}
+		return stored
+	}
+
+	requireRoom(of(a, refused("code")), 2)
+	requireRoom(of(a, admitted("run-0000000000000001")), 1)
+	third := requireRoom(of(a, admitted("run-0000000000000002")), 0)
+	requireRefused("3")
+	// ES could not stage one of the admitted runs, and Nomad did not confirm
+	// the other.
+	for i, outcome := range []string{DecisionRefuse, DecisionUnknown} {
+		stopped := of(a, admitted(fmt.Sprintf("run-000000000000000%d", i+1)))
+		stopped.Outcome, stopped.Stage, stopped.Answer = outcome, "stage", &DecisionAnswer{Status: 503, Code: "code", Message: "message"}
+		requireRoom(stopped, 0)
+	}
+	requireRefused("5")
+	// The message of b's refusal looks like the caller field of an entry of a.
+	disguised := of(b, refused("code"))
+	disguised.Answer.Message = `","caller":"` + a + `","x":"`
+	requireRoom(disguised, 2)
+	requireRoom(of(b, refused("code")), 1)
+	if got := sequencesOf(decisionsOf(t, store, 0)); got != "1 2 3 4 5 6 7" {
+		t.Fatalf("the record holds the entries %q", got)
+	}
+
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store = open()
+	requireRefused("5")
+	if _, err := store.TrimDecisions(ctx, 3, [32]byte{}); !errors.Is(err, ErrNotInRecord) {
+		t.Fatalf("a trim with a wrong hash: %v", err)
+	}
+	requireRefused("5")
+	if _, err := store.TrimDecisions(ctx, 3, third.Hash); err != nil {
+		t.Fatal(err)
+	}
+	requireRoom(of(a, refused("code")), 0)
+	requireRefused("3")
+	requireRoom(of(b, refused("code")), 0)
+	if got := sequencesOf(decisionsOf(t, store, 0)); got != "4 5 6 7 8 9" {
+		t.Fatalf("the record holds the entries %q", got)
+	}
+}
+
+// An entry that was not stored takes no room of its caller, and a trim that
+// removed nothing gives none back.
+func TestOnlyStoredEntriesTakeTheRoomOfACaller(t *testing.T) {
+	ctx := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	store := openAt(t, dir).(*sqliteStore)
+	run := func(statement string) {
+		t.Helper()
+		if _, err := store.conn.ExecContext(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requireUsed := func(want int64) {
+		t.Helper()
+		_, room, err := store.AppendDecision(ctx, refused("code"))
+		if err != nil || room.Caller != MaxDecisionsPerCaller-want {
+			t.Fatalf("room %+v, %v, want %d entries used", room, err, want)
+		}
+	}
+	first := appendTo(t, store, refused("code"))
+	run(`CREATE TEMP TRIGGER refused BEFORE INSERT ON main.es_decision BEGIN SELECT RAISE(ABORT, 'refused'); END`)
+	if _, _, err := store.AppendDecision(ctx, refused("code")); err == nil {
+		t.Fatal("the entry was stored")
+	}
+	run(`DROP TRIGGER refused`)
+	requireUsed(2)
+	run(`CREATE TEMP TRIGGER refused BEFORE DELETE ON main.es_decision BEGIN SELECT RAISE(ABORT, 'refused'); END`)
+	if _, err := store.TrimDecisions(ctx, 1, first.Hash); err == nil {
+		t.Fatal("the entry was removed")
+	}
+	run(`DROP TRIGGER refused`)
+	requireUsed(3)
+	if _, err := store.TrimDecisions(ctx, 1, first.Hash); err != nil {
+		t.Fatal(err)
+	}
+	requireUsed(3)
+}
+
+// A trim gives each caller back the room of its removed entries, so it fails
+// when it cannot read one of them, and removes nothing.
+func TestATrimThatCannotReadAnOldEntryRemovesNothing(t *testing.T) {
+	ctx := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	store := openAt(t, dir).(*sqliteStore)
+	appendTo(t, store, refused("code"))
+	appendTo(t, store, refused("code"))
+	third := appendTo(t, store, refused("code"))
+	appendTo(t, store, refused("code"))
+	// SQLite cannot evaluate abs of the lowest integer.
+	if _, err := store.conn.ExecContext(ctx, `ALTER TABLE es_decision RENAME TO kept;
+CREATE VIEW es_decision AS SELECT sequence, CASE sequence WHEN 2 THEN abs(-9223372036854775807 - 1) ELSE entry END AS entry FROM kept;
+CREATE TRIGGER removal INSTEAD OF DELETE ON es_decision BEGIN DELETE FROM kept WHERE sequence = OLD.sequence; END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		entriesOf, err := countOldDecisions(ctx, tx, 3)
+		if err == nil {
+			t.Errorf("the count is %v", entriesOf)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := store.TrimDecisions(ctx, 3, third.Hash); err == nil || held != (DecisionRange{}) {
+		t.Fatalf("a trim over an entry that cannot be read: %+v, %v", held, err)
+	}
+	if held, err := store.DecisionRange(ctx); err != nil || held.Count() != 4 {
+		t.Fatalf("the record has the range %+v, %v, want 4 entries", held, err)
+	}
+}
+
 // After a commit whose outcome is unknown the record takes no further entry
 // until the database is opened again. Here SQLite's commit hook makes the
 // commit fail.
@@ -665,6 +863,8 @@ func TestAfterAnUnknownCommitTheRecordTakesNoEntryUntilReopened(t *testing.T) {
 
 // ES killed at a random moment while it writes entries leaves every entry it
 // reported stored, and at most the one it was writing, in a chain that holds.
+// A write of an entry can change several pages, and what undoes one cut short is
+// the -journal file: only the whole folder is the database then.
 func TestAfterACrashTheRecordHoldsEveryEntryReportedStored(t *testing.T) {
 	ctx := context.Background()
 	rng := rand.New(rand.NewSource(7001))
@@ -675,18 +875,35 @@ func TestAfterACrashTheRecordHoldsEveryEntryReportedStored(t *testing.T) {
 		time.Sleep(time.Duration(rng.Intn(40_000)) * time.Microsecond)
 		last, lines := running.kill(t)
 		last = max(last, 0)
-		for name, folder := range map[string]string{"the file alone": copyFileAlone(t, dir), "the whole folder": dir} {
-			store, err := Open(ctx, folder)
-			if err != nil {
-				t.Fatalf("round %d: open %s after the crash: %v (child: %v)", round, name, err, lines)
-			}
-			held, err := store.DecisionRange(ctx)
-			if err != nil || held.Last < last || held.Last > last+1 {
-				t.Fatalf("round %d: %s holds %+v (%v) after the child reported entry %d stored", round, name, held, err, last)
-			}
-			if err := store.Close(); err != nil {
-				t.Fatal(err)
-			}
+		store, err := Open(ctx, dir)
+		if err != nil {
+			t.Fatalf("round %d: open after the crash: %v (child: %v)", round, err, lines)
+		}
+		held, err := store.DecisionRange(ctx)
+		if err != nil || held.Last < last || held.Last > last+1 {
+			t.Fatalf("round %d: the record holds %+v (%v) after the child reported entry %d stored", round, held, err, last)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Every stored entry is in es-state.sqlite3 itself, also while ES runs, and in
+// no other file that a write log would keep.
+func TestTheDatabaseFileAloneHoldsEveryStoredEntry(t *testing.T) {
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	store := openAt(t, dir)
+	for range 12 {
+		stored := appendTo(t, store, refused("code"))
+		alone := openAt(t, copyFileAlone(t, dir))
+		held := decisionsOf(t, alone, stored.Sequence-1)
+		if len(held) != 1 || held[0].Hash != stored.Hash {
+			t.Fatalf("after entry %d was stored the file alone ends with %+v", stored.Sequence, held)
+		}
+		if err := alone.Close(); err != nil {
+			t.Fatal(err)
 		}
 	}
 }
@@ -889,9 +1106,9 @@ CREATE TRIGGER removal INSTEAD OF DELETE ON es_decision BEGIN INSERT INTO remove
 			if _, err := store.conn.ExecContext(ctx, test.damage); err != nil {
 				t.Fatal(err)
 			}
-			stored, held, appendErr := store.AppendDecision(ctx, refused("later"))
-			if appendErr != nil && (errors.Is(appendErr, ErrCommitUnknown) || stored.Sequence != 0 || held != (DecisionRange{})) {
-				t.Errorf("append: %+v, %+v, %v", stored, held, appendErr)
+			stored, room, appendErr := store.AppendDecision(ctx, refused("later"))
+			if appendErr != nil && (errors.Is(appendErr, ErrCommitUnknown) || stored.Sequence != 0 || room != (DecisionRoom{})) {
+				t.Errorf("append: %+v, %+v, %v", stored, room, appendErr)
 			}
 			readErr := store.Decisions(ctx, 0, func(StoredDecision) error { return nil })
 			held, rangeErr := store.DecisionRange(ctx)

@@ -83,12 +83,17 @@ func TestDecisionRecordContractNamesWhatTheCodeWrites(t *testing.T) {
 		"| `outcome` | `" + controlstate.DecisionAdmit + "`, `" + controlstate.DecisionRefuse + "` or `" + controlstate.DecisionUnknown + "`. |",
 		"The record takes " + withThousands(controlstate.MaxDecisions) + " entries, of at most " + strconv.Itoa(controlstate.MaxDecisionBytes>>10) + " KiB each",
 		"Once it has room for fewer than " + withThousands(decisionRoomWarning) + " more, ES says in its log, every " + withThousands(decisionRoomStep) + " entries, how much room is left.",
+		"At most " + withThousands(controlstate.MaxDecisionsPerCaller) + " of them are of one caller,",
+		"Once a caller has room for fewer than " + withThousands(callerRoomWarning) + " more, ES says in its log, every " + withThousands(decisionRoomStep) + " entries of that caller,",
 		"it answers `" + strconv.Itoa(http.StatusServiceUnavailable) + "` `" + codeDecisionRecordUnavailable + "` in place of that decision",
 		"The message is `" + decisionRecordUnavailableMessage + "`.",
 	} {
 		if !strings.Contains(section, want) {
 			t.Errorf("section 5C does not say %q, as the code does", want)
 		}
+	}
+	if controlstate.MaxDecisions != 10*controlstate.MaxDecisionsPerCaller {
+		t.Errorf("section 5C says that ten callers together can fill the record, and it takes %d entries of %d", controlstate.MaxDecisionsPerCaller, controlstate.MaxDecisions)
 	}
 }
 

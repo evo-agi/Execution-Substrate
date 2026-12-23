@@ -46,6 +46,8 @@ const (
 	// in its log, every decisionRoomStep entries, how much there is.
 	decisionRoomWarning = controlstate.MaxDecisions / 10
 	decisionRoomStep    = 1000
+	// callerRoomWarning is the same for the room of one caller.
+	callerRoomWarning = controlstate.MaxDecisionsPerCaller / 10
 )
 
 // recordedArtifactTypePattern is what an entry holds as the type of an
@@ -249,14 +251,17 @@ func (d *decision) close(ctx context.Context, refusal **Error) {
 // kept elsewhere then shows a record that was changed or cut later. A caller
 // that has left does not stop it.
 func (d *decision) write(ctx context.Context, entry controlstate.Decision) bool {
-	stored, held, err := d.record.AppendDecision(context.WithoutCancel(ctx), entry)
+	stored, room, err := d.record.AppendDecision(context.WithoutCancel(ctx), entry)
 	if err != nil {
 		log.Printf("es decision: ES could not record a decision (%s, %s, trace %s): %v", entry.Operation, entry.Outcome, entry.Request.TraceID, err)
 		return false
 	}
 	log.Printf("es decision: entry %d, %s: %s, %s, trace %s", stored.Sequence, controlstate.DigestText(stored.Hash), entry.Operation, entry.Outcome, entry.Request.TraceID)
-	if room := controlstate.MaxDecisions - held.Count(); room < decisionRoomWarning && room%decisionRoomStep == 0 {
-		log.Printf("es decision: the record has room for %d more entries, and without room ES admits nothing: copy the oldest entries elsewhere and remove them with es state trim-decisions (.docs/system_overview/configuration.md, \"state\")", room)
+	if room.Record < decisionRoomWarning && room.Record%decisionRoomStep == 0 {
+		log.Printf("es decision: the record has room for %d more entries, and without room ES admits nothing: copy the oldest entries elsewhere and remove them with es state trim-decisions (.docs/system_overview/configuration.md, \"state\")", room.Record)
+	}
+	if room.Caller < callerRoomWarning && room.Caller%decisionRoomStep == 0 {
+		log.Printf("es decision: the record has room for %d more entries of the caller %s, and without room ES refuses that caller: check why it sends so many requests, and trim the record with es state trim-decisions (.docs/system_overview/configuration.md, \"state\")", room.Caller, entry.Caller)
 	}
 	return true
 }

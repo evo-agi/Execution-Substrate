@@ -119,9 +119,14 @@ type sqliteStore struct {
 	// decisionUnknown says that the outcome of an entry's write is unknown, so
 	// the record takes no further entry (AppendDecision).
 	decisionUnknown bool
-	// maxDecisions and now are MaxDecisions and the clock; tests set others.
-	maxDecisions int64
-	now          func() time.Time
+	// entriesOf says how many entries of the record each caller has. The table
+	// is what counts: Open reads it, and each stored entry and trim follows.
+	entriesOf map[string]int64
+	// maxDecisions, maxDecisionsPerCaller and now are MaxDecisions,
+	// MaxDecisionsPerCaller and the clock; tests set others.
+	maxDecisions          int64
+	maxDecisionsPerCaller int64
+	now                   func() time.Time
 }
 
 // Open opens the installation database in dir, which must exist. It refuses
@@ -470,7 +475,7 @@ func openSQLite(ctx context.Context, path string) (*sqliteStore, error) {
 		_ = db.Close()
 		return nil, mapError(err)
 	}
-	store := &sqliteStore{db: db, conn: conn, maxDecisions: MaxDecisions, now: time.Now}
+	store := &sqliteStore{db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
 	if err := store.settle(ctx); err != nil {
 		_ = store.Close()
 		return nil, err
@@ -632,7 +637,15 @@ func (s *sqliteStore) verifyLocked(ctx context.Context, format int64, objects []
 	if format == 1 {
 		return nil
 	}
-	return s.readDecisions(ctx, 0, func(StoredDecision) error { return nil })
+	entriesOf := map[string]int64{}
+	if err := s.readDecisions(ctx, 0, func(stored StoredDecision) error {
+		entriesOf[decisionCaller(stored.Entry)]++
+		return nil
+	}); err != nil {
+		return err
+	}
+	s.entriesOf = entriesOf
+	return nil
 }
 
 func (s *sqliteStore) transaction(ctx context.Context, body func(context.Context, *sql.Tx) error) error {
@@ -862,7 +875,7 @@ func syncFolder(dir string) error {
 }
 
 func isOwnError(err error) bool {
-	for _, own := range []error{ErrNotFound, ErrExists, ErrHeld, ErrStale, ErrNotHigher, ErrCommitUnknown, ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed, ErrRecordFull, ErrDecisionTooLong, ErrNotInRecord} {
+	for _, own := range []error{ErrNotFound, ErrExists, ErrHeld, ErrStale, ErrNotHigher, ErrCommitUnknown, ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed, ErrRecordFull, ErrCallerRoomUsed, ErrDecisionTooLong, ErrNotInRecord} {
 		if errors.Is(err, own) {
 			return true
 		}

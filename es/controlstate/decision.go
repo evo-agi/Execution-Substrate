@@ -28,6 +28,10 @@ const (
 	// itself: at the limit AppendDecision refuses with ErrRecordFull until the
 	// owner trims the record.
 	MaxDecisions = 1_000_000
+	// MaxDecisionsPerCaller is how many of them are of one caller, so that no
+	// caller can fill the record alone: at the limit AppendDecision refuses that
+	// caller's decisions with ErrCallerRoomUsed until a trim removes some.
+	MaxDecisionsPerCaller = MaxDecisions / 10
 	// MaxDecisionBytes is the longest entry the record takes.
 	MaxDecisionBytes = 32 << 10
 
@@ -38,6 +42,9 @@ const (
 var (
 	// ErrRecordFull: the record holds MaxDecisions entries.
 	ErrRecordFull = errors.New("the record of admission decisions is full")
+	// ErrCallerRoomUsed: the record holds MaxDecisionsPerCaller entries of the
+	// decision's caller.
+	ErrCallerRoomUsed = errors.New("the caller has no room left in the record of admission decisions")
 	// ErrDecisionTooLong: the entry would be longer than MaxDecisionBytes.
 	ErrDecisionTooLong = errors.New("the entry is too long for the record of admission decisions")
 	// ErrNotInRecord: the record has no entry with the sequence and hash that
@@ -171,17 +178,25 @@ func (r DecisionRange) Count() int64 {
 	return r.Last - r.First + 1
 }
 
+// DecisionRoom is how many more entries the record takes: of all callers
+// together, and of the caller of the entry it was returned with.
+type DecisionRoom struct {
+	Record, Caller int64
+}
+
 // DecisionRecord is the port to the record of ES's admission decisions. Its
 // entries are only ever added at the end and removed from the start. ES adds
-// to it and reads nothing back: no admission, answer or claim depends on it.
+// to it and reads nothing back: no admission, answer or claim depends on what
+// an entry says, only on whether the record has room for one more.
 type DecisionRecord interface {
 	// AppendDecision stores decision as the next entry and returns that entry
-	// once the disk holds it, with the range the record then has. Any error
-	// means the caller must act as if nothing was stored. ErrCommitUnknown says
-	// that the entry may be stored all the same: after it this record takes no
-	// further entry until it is opened again, because an entry added on top of
-	// one the disk may not hold could be left without it.
-	AppendDecision(ctx context.Context, decision Decision) (StoredDecision, DecisionRange, error)
+	// once the disk holds it, with the room that is then left. Any error means
+	// that ES must act as if nothing was stored. ErrCommitUnknown says that the
+	// entry may be stored all the same: after it this record takes no further
+	// entry until it is opened again, because an entry added on top of one the
+	// disk may not hold could be left without it. The entry that follows a run's
+	// admit is stored even when its caller has no room left.
+	AppendDecision(ctx context.Context, decision Decision) (StoredDecision, DecisionRoom, error)
 	// DecisionRange returns the range of entries the record holds.
 	DecisionRange(ctx context.Context) (DecisionRange, error)
 	// Decisions calls visit for each entry with a sequence above after, in
@@ -210,36 +225,39 @@ const (
 	oneDecisionSQL    = `SELECT entry FROM es_decision WHERE sequence = ?`
 	listDecisionsSQL  = `SELECT sequence, entry FROM es_decision ORDER BY sequence`
 	appendDecisionSQL = `INSERT INTO es_decision (sequence, entry) VALUES (?, ?)`
+	oldDecisionsSQL   = `SELECT entry FROM es_decision WHERE sequence <= ?`
 	trimDecisionsSQL  = `DELETE FROM es_decision WHERE sequence <= ?`
 )
 
-func (s *sqliteStore) AppendDecision(ctx context.Context, decision Decision) (StoredDecision, DecisionRange, error) {
+func (s *sqliteStore) AppendDecision(ctx context.Context, decision Decision) (StoredDecision, DecisionRoom, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return StoredDecision{}, DecisionRange{}, ErrClosed
+		return StoredDecision{}, DecisionRoom{}, ErrClosed
 	}
 	if s.decisionUnknown {
-		return StoredDecision{}, DecisionRange{}, fmt.Errorf("%w: of an earlier entry, so the record takes no further one until it is opened again", ErrCommitUnknown)
+		return StoredDecision{}, DecisionRoom{}, fmt.Errorf("%w: of an earlier entry, so the record takes no further one until it is opened again", ErrCommitUnknown)
 	}
 	if err := decision.check(); err != nil {
-		return StoredDecision{}, DecisionRange{}, err
+		return StoredDecision{}, DecisionRoom{}, err
 	}
 	var stored StoredDecision
-	var held DecisionRange
+	var caller string
+	var held int64
 	err := s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		installation, err := loadInstallation(ctx, tx)
 		if err != nil {
 			return err
 		}
-		if held, err = loadDecisionRange(ctx, tx); err != nil {
+		before, err := loadDecisionRange(ctx, tx)
+		if err != nil {
 			return err
 		}
-		if held.Count() >= s.maxDecisions {
-			return fmt.Errorf("%w: it holds %d entries", ErrRecordFull, held.Count())
+		if before.Count() >= s.maxDecisions {
+			return fmt.Errorf("%w: it holds %d entries", ErrRecordFull, before.Count())
 		}
 		previous := [32]byte{}
-		if held.Last > 0 {
+		if before.Last > 0 {
 			var last int64
 			var entry []byte
 			if err := tx.QueryRowContext(ctx, lastDecisionSQL).Scan(&last, &entry); err != nil {
@@ -249,25 +267,30 @@ func (s *sqliteStore) AppendDecision(ctx context.Context, decision Decision) (St
 		}
 		var salt [16]byte
 		rand.Read(salt[:]) // never fails: Go ends the program instead
-		entry, err := encodeDecision(installation, held.Last+1, previous, s.now(), salt, decision)
+		entry, err := encodeDecision(installation, before.Last+1, previous, s.now(), salt, decision)
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, appendDecisionSQL, held.Last+1, entry); err != nil {
+		// What became of an admitted run is not left out for want of room: each
+		// admit has room of its own, and at most one such entry.
+		followsAdmit := decision.Run != nil && decision.Outcome != DecisionAdmit
+		caller = decisionCaller(entry)
+		if held := s.entriesOf[caller]; held >= s.maxDecisionsPerCaller && !followsAdmit {
+			return fmt.Errorf("%w: %s has %d entries", ErrCallerRoomUsed, caller, held)
+		}
+		if _, err := tx.ExecContext(ctx, appendDecisionSQL, before.Last+1, entry); err != nil {
 			return err
 		}
-		stored = StoredDecision{Sequence: held.Last + 1, Hash: sha256.Sum256(entry), Entry: entry}
-		held.Last = stored.Sequence
-		if held.First == 0 {
-			held.First = stored.Sequence
-		}
+		stored = StoredDecision{Sequence: before.Last + 1, Hash: sha256.Sum256(entry), Entry: entry}
+		held = before.Count() + 1
 		return nil
 	})
 	if err != nil {
 		s.decisionUnknown = errors.Is(err, ErrCommitUnknown)
-		return StoredDecision{}, DecisionRange{}, err
+		return StoredDecision{}, DecisionRoom{}, err
 	}
-	return stored, held, nil
+	s.entriesOf[caller]++
+	return stored, DecisionRoom{Record: s.maxDecisions - held, Caller: max(s.maxDecisionsPerCaller-s.entriesOf[caller], 0)}, nil
 }
 
 func (s *sqliteStore) DecisionRange(ctx context.Context) (DecisionRange, error) {
@@ -335,6 +358,7 @@ func (s *sqliteStore) TrimDecisions(ctx context.Context, through int64, hash [32
 		return DecisionRange{}, ErrClosed
 	}
 	var held DecisionRange
+	var removed map[string]int64
 	err := s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var entry []byte
 		err := tx.QueryRowContext(ctx, oneDecisionSQL, through).Scan(&entry)
@@ -353,6 +377,9 @@ func (s *sqliteStore) TrimDecisions(ctx context.Context, through int64, hash [32
 		if through >= held.Last {
 			return fmt.Errorf("%w that a trim can remove: entry %d is the newest, and the next entry names it", ErrNotInRecord, through)
 		}
+		if removed, err = countOldDecisions(ctx, tx, through); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, trimDecisionsSQL, through); err != nil {
 			return err
 		}
@@ -362,7 +389,29 @@ func (s *sqliteStore) TrimDecisions(ctx context.Context, through int64, hash [32
 	if err != nil {
 		return DecisionRange{}, err
 	}
+	for caller, entries := range removed {
+		s.entriesOf[caller] -= entries
+	}
 	return held, nil
+}
+
+// countOldDecisions says how many of the entries up to number through each
+// caller has.
+func countOldDecisions(ctx context.Context, tx *sql.Tx, through int64) (map[string]int64, error) {
+	rows, err := tx.QueryContext(ctx, oldDecisionsSQL, through)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	entriesOf := map[string]int64{}
+	for rows.Next() {
+		var entry sql.RawBytes
+		if err := rows.Scan(&entry); err != nil {
+			return nil, err
+		}
+		entriesOf[decisionCaller(entry)]++
+	}
+	return entriesOf, rows.Err()
 }
 
 func loadDecisionRange(ctx context.Context, q queryer) (DecisionRange, error) {
@@ -447,6 +496,16 @@ func checkDecision(installation Installation, last, next StoredDecision, epoch i
 		return damaged("names an epoch out of order")
 	}
 	return named, nil
+}
+
+// decisionCaller returns the SPIFFE ID of the caller that a stored entry names.
+// JSON puts a backslash before each quote inside a text, so these bytes are only
+// where the entry's own field begins, and a SPIFFE ID has no character that JSON
+// writes in another way.
+func decisionCaller(entry []byte) string {
+	_, rest, _ := bytes.Cut(entry, []byte(`"caller":"`))
+	caller, _, _ := bytes.Cut(rest, []byte(`"`))
+	return string(caller)
 }
 
 // DigestText writes a SHA-256 as entries do.

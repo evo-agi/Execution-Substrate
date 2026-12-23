@@ -886,13 +886,20 @@ of the installation is to join this database rather than a second store.
   `scripts/10_health_check.sh` wait 30 seconds for ES: give them a higher
   `READY_TIMEOUT_SECONDS` when the record is large. Once there is room for fewer
   than 100,000 more entries, ES says so in its log, every 1,000 entries. A full
-  record stops every admission until you trim it, and any caller ES serves can
-  fill it.
+  record stops every admission until you trim it.
+- At most 100,000 entries of the record are of one caller, which is one SPIFFE ID.
+  Once a caller has room for fewer than 10,000 more, ES says so in its log, every
+  1,000 entries of that caller, and names it. ES refuses a caller that has no room
+  left until you trim the record, and goes on with the others. A trim gives a
+  caller back the room of the entries of that caller that it removes. Find out
+  first why the caller sent that many requests. When it should not have, stop it:
+  `authorization.allowed_spiffe_path_prefixes` says which callers ES serves.
 - When ES answers `503` `decision_record_unavailable`, its log names the cause
-  on a line that starts with `es decision: ES could not record a decision`. On
-  a full record, trim it. When it says that the outcome of an earlier write is
-  unknown, or names a disk error, free or check the disk that holds
-  `state.dir`, then restart ES. `GET /health` does not look at the record.
+  on a line that starts with `es decision: ES could not record a decision`. When
+  the record is full, or the caller has no room left in it, trim it. When the log
+  says that the outcome of an earlier write is unknown, or names a disk error,
+  free or check the disk that holds `state.dir`, then restart ES. `GET /health`
+  does not look at the record.
 - The database has a format, 2 since it holds the record. The first ES or
   `es state` command that reads the record and opens a database of format 1
   brings it to format 2, and keeps the installation and the floor. An older ES
