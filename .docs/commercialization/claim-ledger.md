@@ -180,7 +180,7 @@ No existing commercialization claim ledger was found. No broad docs index was fo
 | Forbidden wording | Why it is unsafe | Safer replacement |
 | --- | --- | --- |
 | Production-ready autonomous execution platform | Current repo docs explicitly avoid production readiness, HA, multi-tenancy, and general deployment claims. | Governed execution substrate for accepted ES-backed paths in the current bounded MVP slice. |
-| Full enterprise IAM for agents | Current docs define bounded workload identity handoff, not full IAM, and no run has an identity today. | Named workload identities are planned; until then no run has an identity. |
+| Full enterprise IAM for agents | Current docs define bounded workload identity handoff, not full IAM, and no run has an identity today. | Named workload identities are planned; no run has an identity today. |
 | Okta replacement | Unsupported identity-platform replacement claim. | Designed to integrate with enterprise identity later while preserving ES authority boundaries. |
 | Microsoft Entra replacement | Unsupported identity-platform replacement claim. | Current repo-backed claims are bounded runtime identity and credential handoff, not enterprise IAM replacement. |
 | Temporal replacement | CP currently uses Temporal shell state as CP run-control truth. | CP owns workflow state and currently uses a Temporal-backed shell in the MVP architecture. |
