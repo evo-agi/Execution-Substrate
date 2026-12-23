@@ -1481,7 +1481,9 @@ execution existed, and a key is never reused.
   receipt on positive proof only. Its timer runs well inside Nomad's
   garbage-collection windows. It sends nothing and adds no claim; it is
   neither a lifecycle store nor a capability probe, and status, logs and
-  results stay projected from Nomad.
+  results stay projected from Nomad. The [run record](run_record.md), which is
+  not implemented either, uses the same pass (its section 6) and changes where
+  they come from once a run has ended (its section 7).
 - Where ES proves that no request byte reached Nomad, because no connection
   was ever obtained, it records that durably and may dispatch again under a
   new first marker with the same `run_id` and job ID. Nomad's register-if-new

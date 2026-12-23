@@ -223,6 +223,22 @@ Current bounded decision status for Milestone 2C.1:
 - Nomad remains authoritative for submitted execution lifecycle. ES status,
   logs, and cancel remain bounded read-through projections, and result
   retrieval remains ES-owned opaque bundle access.
+- Run record (accepted direction, not implemented): ES is to keep one record of
+  its own for each run that it admits: its submitter, its handoff to a runtime,
+  the runtime's final report, and what ES kept of the output. Its contract is
+  `.docs/execution_lifecycle/run_record.md`.
+  - It narrows the ban on a broad ES lifecycle store and does not lift it. The
+    record never says that a run is waiting or running, holds no history of
+    states and no list of attempts, and starts, retries, moves and stops
+    nothing. The runtime stays the authority on a run that it holds.
+  - ES reads it to answer about a run and to decide who may ask, never to admit
+    or refuse a request or to answer a resent submit.
+  - It is separate from the record of admission decisions (Workstream D
+    decision record): that one says what ES decided about a request, this one
+    where a run went and how it ended.
+  - How long ES keeps a finished run's result and log, whether the owner may
+    read every run through ES, and the names in the record and in the answers
+    are open, and the owner decides them.
 - ES admission composition remains limited to caller auth/allowlist plus ARS
   discovery/evidence/payload refs, narrow `internal/contracts/evidence`
   execution claims, EGS runtime-trust output, the configured workload-zone

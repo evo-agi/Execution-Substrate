@@ -2475,6 +2475,11 @@ These rules are active today, but they should not be preserved by inertia.
   readiness authority, CP run-control authority, or maintenance-agent
   authority.
 
+The [run record](run_record.md) is the one accepted exception to the first two
+absences: one record for each run that ES admits, with its submitter, its
+handoff and its end, but no state in between. It is not implemented, and no
+other section of this document includes it.
+
 ## 17. Reopened lifecycle seams
 
 - The public role of `:prepare`

@@ -448,6 +448,7 @@ Purpose:
 - Redesign ES public admission and execution surfaces.
 - Re-derive the preparation and submission boundary, scheduler handoff, and runtime package resolution from the Go codebase rather than from current inherited grammar.
 - Decide what ES should own, what ES should compose, and what ES should stop carrying.
+- Give ES a run record, its own record of how each run began and ended (`.docs/execution_lifecycle/run_record.md`). It is not implemented.
 - Deliver the primary ES milestone package after the Workstream A and B input-boundary gates are explicit enough for ES not to inherit their ambiguities.
 - Preserve the accepted CP governed-execution compatibility edge without letting CP orchestration, review, checkpoint, or finalization assumptions become ES-owned semantics.
 

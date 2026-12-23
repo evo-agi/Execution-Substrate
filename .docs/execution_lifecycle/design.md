@@ -333,6 +333,11 @@ These rules are active today, but they should be treated as scoped slice design 
 
 These absences are part of the current design shape, not missing implementation work.
 
+One exception is accepted and not implemented: the [run record](run_record.md).
+ES keeps one record for each run that it admits, and looks after the open ones
+in one read-only pass. It is no lifecycle-state store, and the pass repairs,
+retries and schedules nothing.
+
 Selected for the reliable keyed path, not implemented yet
 ([submit and recovery](submit_idempotency_correlation_and_recovery.md) section
 18): one ES-owned, observe-only reconciler that records the registration

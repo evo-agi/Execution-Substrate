@@ -1,0 +1,282 @@
+# Run Record
+
+The run record is what ES itself keeps about a run it hands to a runtime: who
+submitted it, where it went, what the runtime said at its end, and which
+output ES kept. A runtime is what runs the work for ES, today Nomad with
+Docker. This page owns the contract of the run record. The answers of the
+public routes stay in [the lifecycle contracts](contracts.md), which change
+with the code.
+
+## 1. Status
+
+Nothing on this page is implemented. ES keeps no record of a run today, and
+the lifecycle contracts describe what it does instead. Each change of section
+11 moves its part of this page, and of the lifecycle contracts, to current
+behavior.
+
+## 2. The gaps it closes
+
+Today ES reads a run's Nomad job each time a caller asks about the run. That
+leaves three gaps:
+
+- What Nomad removes is gone. Once Nomad has collected the finished job,
+  `status`, `logs` and `cancel` answer `execution_not_found`, as if the run
+  had never existed. Nomad can remove the logs even sooner. ES keeps the
+  result only when the submitter happened to ask for the status, the logs or
+  the result between the end of the run and that moment.
+- Only a run with a Nomad job has a submitter. ES reads who may ask about a
+  run from the job, so it could not tell for a runtime that has no place for
+  that name.
+- A status is Nomad's answer and nothing else. With a second runtime, ES has
+  to know which runtime holds a run, and an answer has to mean the same
+  whichever that is.
+
+## 3. What it is, and what it is not
+
+ES keeps one run record for each run that it admits on a `:submit`.
+
+- The runtime stays the authority on a run that it holds. The record never
+  says that a run is waiting or running: while a run goes on, ES asks the
+  runtime.
+- The record decides one thing, who may ask about the run or cancel it
+  (section 7). ES never reads it to admit or refuse a request, to answer a
+  resent submit, or to start, retry, move or stop a run.
+- It is not a broad ES lifecycle store, which stays prohibited. That would be
+  a store that follows a run: its states while it goes on, their history, its
+  attempts, a queue, or the review and approval steps of Control Plane. The
+  run record holds a beginning and an end.
+- It is ES's own word. The record is not signed, and whoever can write ES's
+  database can change it.
+
+It is separate from the record of ES's admission decisions, which the
+[Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)
+owns:
+
+| | Record of admission decisions | Run record |
+| --- | --- | --- |
+| Says | What ES decided about one request, and on which facts | Where one run went and how it ended |
+| Covers | Every admission decision on a submit, refusals too | Only runs that ES admitted |
+| Changes | Never, once written | Until it is closed (section 5); after that only when ES deletes kept output |
+| ES reads it | Never, for any decision or answer | To answer about the run |
+
+The run record names its entry in the other record and repeats only the run ID
+and the submitter from it. It needs its own copy because access depends on the
+submitter, and the owner may trim the other record.
+
+## 4. What it holds
+
+| Part | What it holds | Whose word | Written |
+| --- | --- | --- | --- |
+| Opening | The run ID; the submitter's SPIFFE ID; the entry of the admission decision, by installation epoch, number and SHA-256; the name of the runtime that ES chose; the reference under which that runtime will hold the run, when ES chooses it; the time | ES | Before ES stages or sends anything |
+| Handoff | Whether the runtime took the run: not confirmed, confirmed, or never taken; the runtime's reference, when the runtime chooses it; the time | ES | When ES knows |
+| Stop | That ES sent the runtime a stop for the submitter, and when it first did | ES | When ES sends it |
+| Final report | How the run ended; its exit code; when it started and finished, by the runtime's clock; how often the runtime started it; when ES read the report | The runtime | Once, at the end |
+| Kept output | For the result and for the log, each on its own: kept, with its length and SHA-256; none; not kept, with the reason; or deleted, with the time | ES | When ES has copied it or cannot |
+
+Rules for all parts:
+
+- Each fact is marked as ES's own or as the runtime's. ES copies what the
+  runtime reports and measures nothing itself. A fact that the runtime does
+  not report is left out, never guessed.
+- No field is named after a runtime. The runtime is a value, and its own terms
+  are translated where ES talks to it (section 8).
+- The record holds no secret, environment value, argument, payload text, log
+  text or result content. Of the output it holds lengths and digests.
+- A later change may add a fact with another source, such as a name that the
+  submitter gave the run, or a digest of what the service behind an egress lane
+  logged about it. It is marked as that source's word in the same way.
+
+## 5. When ES writes it
+
+### The opening
+
+- ES stores the opening after every check of the request has passed, and before
+  it creates anything for the run in the staging folder or sends the runtime
+  anything. So ES knows where to look for a run even when it never got an
+  answer.
+- The opening and the entry of the admission decision are stored together or
+  not at all.
+- When ES cannot store them, it admits nothing: the caller gets the refusal
+  that the record of admission decisions defines for this, and nothing is
+  staged or sent.
+- For a keyed submit, ES stores the opening before the claim's dispatch marker.
+  A resend of the same key is the same run and gets no second record. The claim
+  alone answers resends.
+
+### The handoff
+
+- A run starts as not confirmed. That is also how a crash leaves it.
+- It becomes confirmed only when the runtime itself shows the run, in its
+  answer to the submit or later.
+- It becomes never taken only on proof: ES sent nothing, or the runtime refused
+  the run in a way that rules out that it took it. That a runtime does not show
+  the run is no such proof, because it may have run and be gone.
+
+### The final report
+
+- ES stores a final report only when the runtime says that the run is over and
+  that the runtime will not start it again. A runtime that lost contact with
+  the run has not said so.
+- ES stores one final report and never changes it.
+- When the runtime says that it does not hold the run, ES goes on asking for as
+  long as that runtime keeps a finished run. Then it closes the record without a
+  report. ES then does not know how the run ended, and never says that it
+  succeeded, failed or did not exist.
+- A runtime that does not answer changes nothing in the record.
+
+### The kept output
+
+- ES copies output only of a run with a final report. Without one ES cannot know
+  that the output is complete.
+- ES keeps an output whole or not at all. An output over its size limit, or one
+  that the runtime removed before ES could copy it, is recorded as not kept,
+  with that reason.
+- ES writes the file and has the disk hold it before the record names it. ES
+  serves a kept log only when the record names it and its bytes match.
+- A kept result stays the retained bundle with its authenticated
+  `result.commit.v2` record ([the lifecycle contracts](contracts.md), section
+  9). The run record names the same bytes by their digest. When the two differ,
+  ES serves no result.
+- ES keeps the log that `logs` serves, today the standard output of the run's
+  task, and no other.
+
+A record is closed when the run was never taken, or when it has a final report
+or was closed without one, and both outputs are settled. A write that fails
+after the handoff refuses nothing: ES logs it and tries again on its next pass.
+
+## 6. How ES sees the end of a run
+
+- ES looks after its open records itself, without a caller asking: once at
+  startup, then on a timer of at most a minute, one pass at a time. For each
+  open record it asks the runtime about that one run, stores the final report
+  and copies the output.
+- A `status`, `logs` or `result` request that sees the end first does the same
+  through the same code.
+- The pass reads. It starts, sends, stops, retries and deletes nothing at the
+  runtime. It asks only about runs that have an open record, so it finds no run
+  that ES did not submit.
+- It is the same pass as the reconciler of keyed claims
+  ([submit and recovery](submit_idempotency_correlation_and_recovery.md),
+  section 18), not a second loop.
+- One run that cannot be read does not hold up the others.
+
+## 7. Who may ask, and what ES answers
+
+- The record decides who may ask. `status`, `logs`, `result` and `cancel`
+  answer only the submitter that it names. Any other caller gets exactly the
+  answer for a run that does not exist, before ES asks the runtime or reads any
+  output.
+- A run without a record is one that an older ES submitted, or one whose record
+  was lost with the database. ES then decides as today, by the submitter in the
+  runtime's own copy of the run and in the record of the kept result. ES
+  therefore goes on writing the submitter in both, where the runtime has a place
+  for it. For a runtime that has none, such a run is not found.
+- `status` comes from the runtime until the record has a final report, and from
+  the record after that. The answer then says that it is ES's stored copy, whose
+  report it is and when ES read it.
+- `logs` comes from the runtime until ES has kept the log, and from the kept log
+  after that. `result` serves only a kept result, as today.
+- While the runtime says that it does not hold the run, and after the record was
+  closed without a report, `status` says that ES does not know what became of
+  the run. For a run that was never taken, it says that the run never started.
+- An output that was not kept, or was deleted, gets an answer that says so and
+  why. It is not reported as a run that does not exist.
+- `cancel` sends the runtime nothing once there is a final report or the run was
+  never taken. In every other case ES sends the stop, also for a record closed
+  without a report.
+
+## 8. What ES needs from a runtime
+
+The interface between ES and a runtime is a separate decision. For the run
+record, whatever connects ES to a runtime must be able to do this:
+
+- say whether the runtime holds a given run, and tell "it does not" apart from
+  "it did not answer";
+- say whether a run is over for good, as section 5 needs it;
+- hand over the log and the result within ES's size limits;
+- state how long the runtime keeps a finished run, so that ES's timer is well
+  inside that time.
+
+ES cannot use a runtime that cannot do the first two. Where one cannot do the
+others, ES records the output that it could not copy as not kept. What a runtime
+does not report, such as the exit code or the times, is left out of the record.
+
+For Nomad this means:
+
+- ES chooses the reference, the job `exec-<run_id>`, so the opening holds it.
+- Nomad keeps the job for the time that
+  [the configuration page](../system_overview/configuration.md) sets. It
+  promises no time for the log, which it can remove much sooner when many runs
+  have finished or the disk fills up. A log that ES did not copy before that is
+  not kept.
+- The allocation status `lost` means that Nomad lost contact with the node. It
+  is not an end. After the node went down or restarted, Nomad can start the same
+  run again, although ES's jobs allow no restart and no reschedule. The run is
+  over when the job is `dead` and its newest allocation ended by itself or was
+  stopped.
+
+## 9. Where it is kept, and for how long
+
+- The record is part of ES's installation database
+  ([configuration](../system_overview/configuration.md), ES, "state"), not a
+  second store. Kept output is stored as files under
+  `execution.results_root_dir`, which only root and the user ES runs as can
+  read.
+- ES deletes no record itself. The owner trims closed records with ES stopped.
+  An open record cannot be trimmed, and trimming a record deletes its kept
+  output first.
+- How long ES keeps the result and the log is open (section 12). Until that is
+  decided ES deletes neither. Whatever the period is, ES deletes output only of
+  a closed record, and the record goes on saying what was kept and when it was
+  deleted.
+- After the database is restored from a copy, records that were open in the copy
+  are open again, and ES asks the runtime about them. A result that ES had
+  already kept is still there with its own authenticated record, and the run
+  record names it again. Runs that the copy does not know are runs without a
+  record (section 7).
+- When ES was stopped for longer than the runtime keeps a finished run, the
+  report of a run that ended in between is lost. Its record is closed without a
+  report.
+
+## 10. What it does not bring
+
+- No list of runs, no search and no route that serves the record. A later change
+  may add a list of a caller's own runs on top of it.
+- No access for anyone but the submitter. Whether the owner may read every run
+  through ES is open (section 12).
+- No standard error, no live stream and no reading of what a result means.
+- No retry, no restart and no choice between runtimes.
+- No proof for someone who does not trust the host. A signed digest of the
+  record, or a copy of it on another host, is a separate change.
+
+## 11. Order of the work
+
+Each step is one change with its own tests:
+
+1. The record of admission decisions, which this record names.
+2. The opening and the handoff. Access is decided by the record.
+3. The pass, the final report and the kept result. `status` answers from a final
+   report.
+4. The kept log. This step waits for the decision on how long output is kept.
+5. Deleting output after that time.
+6. A second runtime, on the interface between ES and a runtime.
+
+Steps 3 and 4 also need the size limits on results and logs. The schema of the
+installation database goes up by one format in step 2, and
+`run_record_docs_contract_test.go` fails when a table that it does not know
+joins that schema, so the code cannot land while this page still says that
+nothing is implemented.
+
+## 12. Open questions for the owner
+
+- How long ES keeps the result and the log of a finished run. Today ES never
+  deletes a result, and a log is gone when Nomad removes it. A kept log can
+  hold whatever the run printed, a secret included, and output takes disk space
+  on the host.
+- Whether the owner may read every run through ES, and not only the runs that
+  they submitted. A page that shows all runs needs it.
+- The names that callers and the owner will see: the fields and values of the
+  record and of the answers in section 7, the setting for how long output is
+  kept, and the commands that read and trim the record. This page describes them
+  in words and fixes none. They are agreed before the code is written
+  ([naming rules](../system_overview/naming.md), section 1).
