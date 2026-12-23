@@ -367,6 +367,10 @@ var f1StatusSentences = []struct {
 		[]string{"identity grants (WI-3)"}},
 	{".docs/system_overview/remote_supported_host_alpha.md", "It lands with WI-3, with a box run and scripted rollback.",
 		[]string{"identity grants (WI-3)"}},
+	{namedWorkloadIdentitiesDoc, "Nothing on this page is implemented.",
+		[]string{"identity grants (WI-3)"}},
+	{standingWorkstreamsPath, "The others wait until a run needs a secret inside the run; until they land, ES refuses a configuration that names an identity.",
+		[]string{"identity grants (WI-3)"}},
 }
 
 type f1StatusSentence struct {
@@ -385,7 +389,8 @@ var (
 // WI-2, WI-3a or WI-3, "until then" or "until it lands") in a Markdown
 // paragraph, list item or table row that mentions F1. A sentence is read
 // within its block. Other phrasings, and status text about WI-4 and WI-5,
-// are outside its scope.
+// are outside its scope; f1StatusSentences lists the status sentences of the
+// design of named workload identities by hand.
 func scanF1StatusSentences(t *testing.T) []f1StatusSentence {
 	t.Helper()
 	files := []string{"PLANS.md"}

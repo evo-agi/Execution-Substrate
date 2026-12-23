@@ -1021,7 +1021,7 @@ func TestPayloadDigestIsAbsentFromEveryCurrentProfileProjection(t *testing.T) {
 	const payloadSentinel = "sha256:feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface"
 	// The profiles come from the producer contract, so a profile added there
 	// is projected here too.
-	declared := producerRuntimeProfileDeclarations(true)
+	declared := producerRuntimeProfileDeclarations(esconfig.Config{}, true)
 	if len(declared) == 0 {
 		t.Fatal("the producer contract declares no runtime profile")
 	}

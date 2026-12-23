@@ -450,6 +450,11 @@ F1 - Named Workload Identities And Workload Grants:
   its box run. No named identity goes live on any host, the Remote Alpha box
   or a supported-local host, before those tests pass
   (`.docs/system_overview/runtime_identity_handoff.md`, section 11.7).
+- WI-3 lands in steps, WI-3b to WI-3g
+  (`.docs/system_overview/named_workload_identities.md`). The first gives no
+  identity to a run without a grant and removes the shared one. The others
+  wait until a run needs a secret inside the run; until they land, ES refuses
+  a configuration that names an identity.
 - F1 keeps `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, the root-start helper, the Nomad
   task user `0:0`, the fixed `10000:10000` workload user, helper-private SPIRE
   traversal and ES's no-brokering rule. It does not mark full Workstream F
