@@ -114,10 +114,20 @@ EOF
 esac
 exit 1
 `, binaryPath, binaryPath, configPath, unitPath))
-	writeExecutable(t, dir, "curl", `#!/bin/sh
+	writeExecutable(t, dir, "curl", `#!/bin/bash
 url=""
+wformat=""
+prev=""
 for arg in "$@"; do
+  if [ "$prev" = "--write-out" ]; then
+    wformat="$arg"
+    prev=""
+    continue
+  fi
   case "$arg" in
+    --write-out)
+      prev="--write-out"
+      ;;
     http://*|https://*)
       url="$arg"
       ;;
@@ -139,6 +149,10 @@ EOF
     exit 1
     ;;
 esac
+if [ -n "$wformat" ]; then
+  http_code='%{http_code}'
+  printf '%s' "${wformat//"$http_code"/200}"
+fi
 `)
 }
 
@@ -556,5 +570,39 @@ exec /usr/bin/id "$@"
 	}
 	if !strings.Contains(string(output), "must run as root") {
 		t.Fatalf("expected root failure message, got %q", output)
+	}
+}
+
+func TestRemoteAlphaAGSHardeningHealthProbeRequiresStatus200(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range healthProbeStatusCases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tmpDir := t.TempDir()
+			fakeBin := filepath.Join(tmpDir, "bin")
+			if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+				t.Fatalf("mkdir fake bin: %v", err)
+			}
+			writeHealthProbeCurlStandIn(t, fakeBin)
+
+			runtimeMetaPath := filepath.Join(tmpDir, "runtime-meta.json")
+			writeJSONFile(t, runtimeMetaPath, map[string]any{
+				"health_url": "https://10.0.0.10:8444/health",
+			})
+			healthEnvMetaPath := filepath.Join(tmpDir, "health-env-meta.json")
+			writeHealthEnvMeta(t, healthEnvMetaPath, tmpDir)
+
+			output, err := runSourcedAGSHardeningHelper(t, envWithPath(fakeBin, healthProbeCaseEnv(tc)...), fmt.Sprintf(
+				"remote_alpha_ags_hardening_health_probe_meta %q %q %q %q || exit $?",
+				runtimeMetaPath,
+				healthEnvMetaPath,
+				filepath.Join(tmpDir, "health.out"),
+				filepath.Join(tmpDir, "health.err"),
+			))
+			checkHealthProbeStatusCase(t, tc, output, err)
+		})
 	}
 }

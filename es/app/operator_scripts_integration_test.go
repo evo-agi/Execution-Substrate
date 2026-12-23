@@ -868,7 +868,25 @@ func runWorkloadZoneVaultBlobReadinessWithFakeCurl(t *testing.T, repoRoot string
 	if err := os.MkdirAll(fakeBinDir, 0o755); err != nil {
 		t.Fatalf("mkdir fake bin dir: %v", err)
 	}
-	fakeCurlPath := writeBytesFile(t, fakeBinDir, "curl", []byte("#!/bin/sh\nprintf '%s' \"$FAKE_ARS_BLOB\"\n"))
+	fakeCurlPath := writeBytesFile(t, fakeBinDir, "curl", []byte(`#!/bin/bash
+wformat=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--write-out" ]; then
+    wformat="$arg"
+    prev=""
+    continue
+  fi
+  if [ "$arg" = "--write-out" ]; then
+    prev="--write-out"
+  fi
+done
+printf '%s' "$FAKE_ARS_BLOB"
+if [ -n "$wformat" ]; then
+  http_code='%{http_code}'
+  printf '%s' "${wformat//"$http_code"/200}"
+fi
+`))
 	if err := os.Chmod(fakeCurlPath, 0o755); err != nil {
 		t.Fatalf("chmod fake curl: %v", err)
 	}

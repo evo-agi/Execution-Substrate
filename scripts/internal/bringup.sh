@@ -191,6 +191,7 @@ curl_tls_get_to_file() {
     --fail-with-body
     --silent
     --show-error
+    --write-out $'\n%{http_code}'
     --cacert "${CA_CERT}"
   )
 
@@ -204,7 +205,32 @@ curl_tls_get_to_file() {
   done
 
   args+=("$url")
-  curl "${args[@]}" >"$output_path"
+  local curl_status=0
+  if curl "${args[@]}" >"$output_path"; then
+    curl_status=0
+  else
+    curl_status=$?
+  fi
+
+  local status
+  status="$(python3 -I - "$output_path" <<'PY'
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+text = path.read_text(encoding="utf-8", errors="replace")
+body, separator, code = text.rpartition("\n")
+code = code.strip()
+if separator and len(code) == 3 and code.isdigit():
+    path.write_text(body, encoding="utf-8")
+    print(code)
+else:
+    print("")
+PY
+)" || status=""
+
+  CURL_TLS_GET_TO_FILE_STATUS="${status}"
+  return "${curl_status}"
 }
 
 resolve_health_check_credentials() {
@@ -248,6 +274,7 @@ check_service_ready_once() {
   local response_path
   local summary
   local status=0
+  local http_status=""
 
   cert_key="$(resolve_health_check_credentials)" || return 1
   cert="$(printf '%s\n' "${cert_key}" | sed -n '1p')"
@@ -256,7 +283,22 @@ check_service_ready_once() {
   response_path="$(mktemp)"
 
   if ! curl_tls_get_to_file "${response_path}" "${url}/health" "${resolve}" --cert "${cert}" --key "${key}"; then
-    echo "${fallback_service}: health request failed for ${url}/health" >&2
+    http_status="${CURL_TLS_GET_TO_FILE_STATUS:-}"
+    case "${http_status}" in
+      [1-9][0-9][0-9])
+        echo "${fallback_service}: health request failed for ${url}/health: HTTP ${http_status}" >&2
+        ;;
+      *)
+        echo "${fallback_service}: health request failed for ${url}/health" >&2
+        ;;
+    esac
+    status=1
+  elif [[ "${CURL_TLS_GET_TO_FILE_STATUS:-}" != "200" ]]; then
+    http_status="${CURL_TLS_GET_TO_FILE_STATUS:-}"
+    if [[ -z "${http_status}" ]]; then
+      http_status="status missing"
+    fi
+    echo "${fallback_service}: health request failed for ${url}/health: HTTP ${http_status}" >&2
     status=1
   elif ! summary="$(service_health_summary "${response_path}" "${fallback_service}")"; then
     echo "${summary}" >&2

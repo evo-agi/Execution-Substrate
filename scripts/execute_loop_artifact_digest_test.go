@@ -31,7 +31,7 @@ import json, os, sys
 
 args = sys.argv[1:]
 output = None
-write_out = False
+write_out = None
 fail_with_body = False
 method = "GET"
 body = None
@@ -46,7 +46,7 @@ while index < len(args):
         if arg == "--output":
             output = value
         elif arg == "--write-out":
-            write_out = True
+            write_out = value
         elif arg == "-X":
             method = value
         elif arg == "--data":
@@ -73,10 +73,21 @@ if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_CURL_EXIT"):
     if detail:
         sys.stderr.write(detail)
     raise SystemExit(int(os.environ["STUB_SUBMIT_CURL_EXIT"]))
+if path == "/health" and os.environ.get("STUB_HEALTH_CURL_EXIT"):
+    detail = os.environ.get("STUB_HEALTH_STDERR", "")
+    if detail:
+        sys.stderr.write(detail)
+    raise SystemExit(int(os.environ["STUB_HEALTH_CURL_EXIT"]))
 
 status, answer = 404, {"code": "not_found"}
 if path == "/health":
-    status, answer = 200, {"status": "ok", "ready": True}
+    status = int(os.environ.get("STUB_HEALTH_STATUS", "200"))
+    if os.environ.get("STUB_HEALTH_EMPTY_ANSWER") == "1":
+        answer = ""
+    elif "STUB_HEALTH_BODY" in os.environ:
+        answer = os.environ["STUB_HEALTH_BODY"]
+    else:
+        answer = {"status": "ok", "ready": True}
 elif path == "/v1/artifacts:publish":
     status, answer = 200, {"artifact_digest": os.environ["STUB_PUBLISHED_DIGEST"]}
 elif path == "/v1/executions:prepare":
@@ -109,8 +120,8 @@ if output is None:
 else:
     with open(output, "w", encoding="utf-8") as handle:
         handle.write(text)
-if write_out:
-    sys.stdout.write(str(status))
+if write_out is not None and os.environ.get("STUB_HEALTH_OMIT_STATUS") != "1":
+    sys.stdout.write(write_out.replace("%{http_code}", str(status)))
 if fail_with_body and status >= 400:
     raise SystemExit(22)
 `

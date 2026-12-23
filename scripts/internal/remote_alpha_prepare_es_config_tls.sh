@@ -1302,27 +1302,52 @@ remote_alpha_es_config_tls_prep_health_probe_meta() {
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \
+    --write-out $'\n%{http_code}' \
     "${url}" >"${response_path}" 2>"${error_path}"; then
-    python3 -I - "${url}" "${error_path}" <<'PY'
+    python3 -I - "${url}" "${response_path}" "${error_path}" <<'PY'
 import json
 import pathlib
 import sys
 
+response = pathlib.Path(sys.argv[2])
+text = response.read_text(encoding="utf-8", errors="replace") if response.exists() else ""
+_, _, code = text.rpartition("\n")
+code = code.strip()
+if len(code) != 3 or not code.isdigit() or code == "000":
+    code = ""
+error = f"HTTP {code}" if code else pathlib.Path(sys.argv[3]).read_text(encoding="utf-8", errors="replace").strip()
 print(json.dumps({
     "status": "fail",
     "url": sys.argv[1],
-    "error": pathlib.Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace").strip(),
+    "error": error,
 }, sort_keys=True))
 PY
     return 1
   fi
 
-  python3 -I - "${url}" "${response_path}" "${dependency_field}" <<'PY'
+  python3 -I - "${url}" "${response_path}" "${dependency_field}" <<'PY' || return 1
 import json
 import pathlib
 import sys
 
-payload = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+text = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace")
+body, _, code = text.rpartition("\n")
+code = code.strip()
+if len(code) != 3 or not code.isdigit() or code == "000":
+    code = ""
+if code != "200":
+    print(json.dumps({
+        "status": "fail",
+        "url": sys.argv[1],
+        "error": f"HTTP {code or 'status missing'}",
+    }, sort_keys=True))
+    raise SystemExit(1)
+try:
+    payload = json.loads(body)
+except ValueError:
+    payload = None
+if not isinstance(payload, dict):
+    payload = {}
 dependencies = ((payload.get("additional_properties") or {}).get("dependencies") or {})
 dependency_field = sys.argv[3].strip()
 result = {

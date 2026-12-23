@@ -154,6 +154,65 @@ func runClientHelpers(t *testing.T, bash string) {
 		ws.wantRequests(t, run, "GET /health", "GET /health", "GET /health", "GET /health")
 		wantOutput(t, run, "execution: status=ok ready=true", "submit-ready: skipped (BRINGUP_PROFILE=prepare-only)")
 	})
+	t.Run("10_health_check_refuses_other_health_answers", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			status     string
+			setBody    bool
+			body       string
+			omitStatus bool
+			curlExit   string
+		}{
+			{name: "201 with a ready answer", status: "201"},
+			{name: "302 with a ready answer", status: "302"},
+			{name: "503 with a ready answer", status: "503"},
+			{name: "200 not ready", status: "200", setBody: true, body: `{"status":"ok","ready":false}`},
+			{name: "200 with an empty answer", status: "200", setBody: true, body: ""},
+			{name: "200 with an answer that is not JSON", status: "200", setBody: true, body: "ok"},
+			{name: "200 with a JSON list", status: "200", setBody: true, body: `[{"status":"ok","ready":true}]`},
+			{name: "200 with ready as a string", status: "200", setBody: true, body: `{"status":"ok","ready":"true"}`},
+			{name: "200 without a status", status: "200", setBody: true, body: "{\"status\":\"ok\",\n\"ready\":true}", omitStatus: true},
+			{name: "curl fails", status: "200", curlExit: "7"},
+		} {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				ws := newClientStubWorkspace(t)
+				env := map[string]string{"STUB_HEALTH_STATUS": tc.status}
+				if tc.setBody {
+					if tc.body == "" {
+						env["STUB_HEALTH_EMPTY_ANSWER"] = "1"
+					} else {
+						env["STUB_HEALTH_BODY"] = tc.body
+					}
+				}
+				if tc.omitStatus {
+					env["STUB_HEALTH_OMIT_STATUS"] = "1"
+				}
+				if tc.curlExit != "" {
+					env["STUB_HEALTH_CURL_EXIT"] = tc.curlExit
+				}
+				for name, value := range healthEnv {
+					env[name] = value
+				}
+				run := ws.run(t, bash, "scripts/10_health_check.sh", nil, env)
+				if run.exitCode == 0 {
+					t.Fatalf("health check accepted %s:\n%s", tc.name, run.output)
+				}
+				if tc.status != "200" {
+					wantOutput(t, run, "HTTP "+tc.status)
+				}
+				if tc.omitStatus {
+					wantOutput(t, run, "status missing")
+				}
+				if tc.curlExit != "" {
+					wantOutput(t, run, "health request failed for")
+					if strings.Contains(run.output, "HTTP ") {
+						t.Fatalf("transport failure named an HTTP status:\n%s", run.output)
+					}
+				}
+			})
+		}
+	})
 	t.Run("10_health_check_refuses_the_retired_names", func(t *testing.T) {
 		ws := newClientStubWorkspace(t)
 		env := map[string]string{
