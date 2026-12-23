@@ -1,0 +1,410 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"strings"
+
+	"execution-substrate/es/config"
+	"execution-substrate/es/controlstate"
+	"execution-substrate/es/ownerpolicy"
+)
+
+// policyUsage is how `es policy` is called.
+const policyUsage = `usage: es policy draft -installation <id> -rules <file> -owner-key <role>:<name>:<public key file> -owner-key ...
+       es policy draft -after <policy file> -rules <file>
+       es policy draft -after <policy file> -owner-key <role>:<name>:<public key file> -owner-key ...
+       es policy statement -policy <policy file> -role everyday|spare|new
+       es policy install -config <es.json> -policy <policy file> -signature <role>:<file> ... [-trust-owner-key <sha256:...> ...]
+       es policy show -config <es.json> [-revision <n>]`
+
+var policyCommands = map[string]command{
+	"draft":     draftCommand,
+	"statement": statementCommand,
+	"install":   withConfig(installCommand),
+	"show":      withConfig(showCommand),
+}
+
+// maxKeyFileBytes is more than the PEM file of a P-256 public key has.
+const maxKeyFileBytes = 4 << 10
+
+// RunPolicy runs a command of `es policy` with the arguments after
+// `es policy`, and returns the process's exit code: 0 done, 1 refused, 2 a
+// usage error (.docs/system_overview/configuration.md, "The owner policy").
+// It holds no private key: the owner signs with a tool of their own. draft
+// and statement read only the files they name, so they also run on a machine
+// that has no ES. install and show need ES stopped.
+func RunPolicy(args []string, stdout, stderr io.Writer) int {
+	return runCommand("es policy", policyUsage, policyCommands, args, stdout, stderr)
+}
+
+// repeated is a flag that may be given more than once.
+type repeated []string
+
+func (r *repeated) String() string { return strings.Join(*r, " ") }
+
+func (r *repeated) Set(value string) error {
+	*r = append(*r, value)
+	return nil
+}
+
+// readFile reads a file of at most limit bytes that a person named.
+func readFile(path string, limit int64) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%s is longer than %d bytes", path, limit)
+	}
+	return data, nil
+}
+
+func policySummary(document []byte, d ownerpolicy.Document) string {
+	keys := make([]string, 0, len(d.OwnerKeys))
+	for _, key := range d.OwnerKeys {
+		keys = append(keys, fmt.Sprintf("%s (%s) %s", key.Name, key.Role, key.Fingerprint()))
+	}
+	return fmt.Sprintf("revision %d of the owner policy of installation %s, digest %s, owner keys: %s",
+		d.Revision, d.Installation, controlstate.DigestText(ownerpolicy.Digest(document)), strings.Join(keys, ", "))
+}
+
+// draftCommand writes a new revision for the owner to read and sign: on
+// stdout the policy file, on stderr what it is.
+func draftCommand(flags *flag.FlagSet) func() (commandWork, error) {
+	installation := flags.String("installation", "", "the installation ID that es state init printed, for revision 1")
+	after := flags.String("after", "", "the policy file of the newest installed revision, for the revision after it")
+	rules := flags.String("rules", "", "the file with the Cedar rules")
+	var ownerKeys repeated
+	flags.Var(&ownerKeys, "owner-key", "<role>:<name>:<file> of one owner key: role everyday or spare, and the PEM file of its public key; give every key the revision is to have")
+	return func() (commandWork, error) {
+		switch {
+		case (*installation == "") == (*after == ""):
+			return nil, errors.New("give -installation for revision 1, or -after for a later one")
+		case *installation != "" && (*rules == "" || len(ownerKeys) == 0):
+			return nil, errors.New("revision 1 needs -rules, and -owner-key for each owner key")
+		case *after != "" && (*rules == "") == (len(ownerKeys) == 0):
+			return nil, errors.New("a revision changes either the rules, with -rules, or the owner keys, with -owner-key for each key it is to have")
+		}
+		return func(_ context.Context, stdout, stderr io.Writer) error {
+			document := ownerpolicy.Document{
+				Schema:       ownerpolicy.DocumentSchema{Name: ownerpolicy.SchemaName, Version: ownerpolicy.SchemaVersion},
+				Installation: *installation,
+				Revision:     1,
+				Previous:     ownerpolicy.NoRevision,
+			}
+			if *after != "" {
+				data, err := readFile(*after, ownerpolicy.MaxDocumentBytes)
+				if err != nil {
+					return fmt.Errorf("-after: %w", err)
+				}
+				if document, err = ownerpolicy.Decode(data); err != nil {
+					return fmt.Errorf("-after %s: %w", *after, err)
+				}
+				document.Revision++
+				document.Previous = controlstate.DigestText(ownerpolicy.Digest(data))
+			}
+			if *rules != "" {
+				text, err := readFile(*rules, ownerpolicy.MaxRulesBytes)
+				if err != nil {
+					return fmt.Errorf("-rules: %w", err)
+				}
+				document.Rules = string(text)
+			}
+			if len(ownerKeys) > 0 {
+				document.OwnerKeys = nil
+				for _, text := range ownerKeys {
+					key, err := readOwnerKey(text)
+					if err != nil {
+						return fmt.Errorf("-owner-key %s: %w", text, err)
+					}
+					document.OwnerKeys = append(document.OwnerKeys, key)
+				}
+			}
+			encoded, err := document.Encode()
+			if err != nil {
+				return err
+			}
+			policy, err := ownerpolicy.Load(encoded)
+			if err != nil {
+				return err
+			}
+			if _, err := stdout.Write(encoded); err != nil {
+				return fmt.Errorf("write the policy: %w", err)
+			}
+			fmt.Fprintf(stderr, "es policy draft: %s; %d rules; read the policy file before you sign it\n", policySummary(encoded, document), policy.Rules.Count())
+			warnOfFewKeys("draft", document, stderr)
+			return nil
+		}, nil
+	}
+}
+
+// warnOfFewKeys says what two owner keys cannot do.
+func warnOfFewKeys(command string, d ownerpolicy.Document, stderr io.Writer) {
+	if len(d.OwnerKeys) == ownerpolicy.MinOwnerKeys {
+		fmt.Fprintf(stderr, "es policy %s: warning: with %d owner keys, one lost key means that the keys can never change again: name a third\n", command, len(d.OwnerKeys))
+	}
+}
+
+func readOwnerKey(text string) (ownerpolicy.OwnerKey, error) {
+	fields := strings.SplitN(text, ":", 3)
+	if len(fields) != 3 {
+		return ownerpolicy.OwnerKey{}, errors.New("write it as <role>:<name>:<public key file>")
+	}
+	data, err := readFile(fields[2], maxKeyFileBytes)
+	if err != nil {
+		return ownerpolicy.OwnerKey{}, err
+	}
+	block, rest := pem.Decode(data)
+	if block == nil || block.Type != "PUBLIC KEY" || len(bytes.TrimSpace(rest)) != 0 {
+		return ownerpolicy.OwnerKey{}, errors.New("the file is not one PEM block PUBLIC KEY: give the public key alone")
+	}
+	parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		return ownerpolicy.OwnerKey{}, fmt.Errorf("the file has no public key: %w", err)
+	}
+	public, _ := parsed.(*ecdsa.PublicKey)
+	return ownerpolicy.NewOwnerKey(fields[1], fields[0], public)
+}
+
+// statementCommand writes the bytes that an owner key signs. It checks the
+// policy first, so that the owner is not asked to sign one that ES refuses.
+func statementCommand(flags *flag.FlagSet) func() (commandWork, error) {
+	path := flags.String("policy", "", "the policy file")
+	role := flags.String("role", "", "the role the key signs in: everyday, spare, or new for a key that this revision adds")
+	return func() (commandWork, error) {
+		if *path == "" {
+			return nil, errors.New("-policy is required: give the policy file")
+		}
+		if !slices.Contains([]string{ownerpolicy.RoleEveryday, ownerpolicy.RoleSpare, ownerpolicy.RoleNew}, *role) {
+			return nil, fmt.Errorf("-role %q is not one: give everyday, spare or new", *role)
+		}
+		return func(_ context.Context, stdout, stderr io.Writer) error {
+			document, err := readFile(*path, ownerpolicy.MaxDocumentBytes)
+			if err != nil {
+				return fmt.Errorf("-policy: %w", err)
+			}
+			policy, err := ownerpolicy.Load(document)
+			if err != nil {
+				return fmt.Errorf("-policy %s: %w", *path, err)
+			}
+			if _, err := stdout.Write(ownerpolicy.Statement(document, *role)); err != nil {
+				return fmt.Errorf("write the statement: %w", err)
+			}
+			fmt.Fprintf(stderr, "es policy statement: sign these bytes with ECDSA P-256 over their SHA-256, for revision %d with the digest %s and %d rules\n",
+				policy.Revision, controlstate.DigestText(policy.Digest), policy.Rules.Count())
+			return nil
+		}, nil
+	}
+}
+
+// signatureFile is one -signature.
+type signatureFile struct {
+	role, path string
+}
+
+// installPolicy verifies document with signatures as the next revision of the
+// policy of the installation database in cfg's state.dir, stores it, and
+// returns the line `es policy install` prints. Nobody signed for the keys of
+// revision 1 but those keys themselves, so it needs trusted, the fingerprint
+// of each, which the person running it compared with the owner's own record.
+func installPolicy(ctx context.Context, cfg config.Config, document []byte, signatures []signatureFile, trusted []string) (string, ownerpolicy.Document, error) {
+	database, err := openState(ctx, cfg)
+	if err != nil {
+		return "", ownerpolicy.Document{}, err
+	}
+	defer database.Close()
+	chain, err := controlstate.OwnerPolicyChain(ctx, database)
+	if err != nil {
+		return "", ownerpolicy.Document{}, err
+	}
+	if current, installed, ok := chain.Current(); ok && bytes.Equal(installed, document) {
+		return "", ownerpolicy.Document{}, fmt.Errorf("revision %d of the owner policy is installed already", current.Revision)
+	}
+	var identified []ownerpolicy.Signature
+	for _, file := range signatures {
+		data, err := readFile(file.path, ownerpolicy.MaxSignatureBytes)
+		if err != nil {
+			return "", ownerpolicy.Document{}, fmt.Errorf("-signature: %w", err)
+		}
+		signature, err := chain.Identify(document, file.role, data)
+		if err != nil {
+			return "", ownerpolicy.Document{}, fmt.Errorf("-signature %s: %w", file.path, err)
+		}
+		identified = append(identified, signature)
+	}
+	_, _, later := chain.Current()
+	if err := chain.Add(document, identified); err != nil {
+		return "", ownerpolicy.Document{}, err
+	}
+	installed, _, _ := chain.Current()
+	if err := checkTrustedKeys(installed, !later, trusted); err != nil {
+		return "", ownerpolicy.Document{}, err
+	}
+	floor, err := database.Floor(ctx, controlstate.FloorOwnerPolicy)
+	if err != nil {
+		return "", ownerpolicy.Document{}, err
+	}
+	// ES never decides by a revision below the floor, and an older ES may have
+	// taken rules that this one does not. A restore needs them all back.
+	if installed.Revision >= floor.Value {
+		if _, err := ownerpolicy.Load(document); err != nil {
+			return "", ownerpolicy.Document{}, err
+		}
+	}
+	stored, err := ownerpolicy.EncodeSignatures(identified)
+	if err != nil {
+		return "", ownerpolicy.Document{}, err
+	}
+	digest := ownerpolicy.Digest(document)
+	err = database.AddOwnerPolicy(ctx, controlstate.OwnerPolicyRevision{Revision: installed.Revision, Document: document, Signatures: stored}, digest)
+	if errors.Is(err, controlstate.ErrCommitUnknown) {
+		return "", ownerpolicy.Document{}, fmt.Errorf("store revision %d: %w: run es policy show to see which revision is installed", installed.Revision, err)
+	}
+	if err != nil {
+		return "", ownerpolicy.Document{}, fmt.Errorf("store revision %d: %w; nothing was installed", installed.Revision, err)
+	}
+	next := "start ES to put it in force"
+	if installed.Revision < floor.Value {
+		next = fmt.Sprintf("ES starts only under revision %d or a later one: install revision %d next", floor.Value, installed.Revision+1)
+	}
+	return fmt.Sprintf("es policy install: installed %s; %s; keep the policy file, its signatures and the number %d in your record off this host",
+		policySummary(document, installed), next, installed.Revision), installed, nil
+}
+
+func checkTrustedKeys(d ownerpolicy.Document, first bool, trusted []string) error {
+	if !first {
+		if len(trusted) > 0 {
+			return errors.New("-trust-owner-key is only for revision 1: the keys of a later one are trusted because the present keys signed it")
+		}
+		return nil
+	}
+	var fingerprints, named []string
+	for _, key := range d.OwnerKeys {
+		fingerprints = append(fingerprints, key.Fingerprint())
+		named = append(named, fmt.Sprintf("%s (%s) %s", key.Name, key.Role, key.Fingerprint()))
+	}
+	trusted = slices.Clone(trusted)
+	slices.Sort(trusted)
+	slices.Sort(fingerprints)
+	if !slices.Equal(trusted, fingerprints) {
+		return fmt.Errorf("revision 1 decides whose signatures ES trusts from then on: compare each of its keys with the owner's own record and give the fingerprint of each with -trust-owner-key: %s", strings.Join(named, ", "))
+	}
+	return nil
+}
+
+func installCommand(flags *flag.FlagSet) func() (stateWork, error) {
+	path := flags.String("policy", "", "the policy file")
+	var signatureTexts, trusted repeated
+	flags.Var(&signatureTexts, "signature", "<role>:<file> of one signature: the role it was made in, and the file with the ECDSA signature in ASN.1 form")
+	flags.Var(&trusted, "trust-owner-key", "for revision 1, the fingerprint of an owner key you compared with the owner's own record; give each")
+	return func() (stateWork, error) {
+		if *path == "" || len(signatureTexts) == 0 {
+			return nil, errors.New("give the policy file with -policy, and each signature with -signature <role>:<file>")
+		}
+		var signatures []signatureFile
+		for _, text := range signatureTexts {
+			role, file, ok := strings.Cut(text, ":")
+			if !ok || role == "" || file == "" {
+				return nil, fmt.Errorf("-signature %q: write it as <role>:<file>", text)
+			}
+			signatures = append(signatures, signatureFile{role: role, path: file})
+		}
+		return func(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) error {
+			ctx, cancel := context.WithTimeout(ctx, stateTimeout)
+			defer cancel()
+			document, err := readFile(*path, ownerpolicy.MaxDocumentBytes)
+			if err != nil {
+				return fmt.Errorf("-policy: %w", err)
+			}
+			line, installed, err := installPolicy(ctx, cfg, document, signatures, trusted)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintln(stdout, line)
+			warnOfFewKeys("install", installed, stderr)
+			return nil
+		}, nil
+	}
+}
+
+// showCommand writes an installed revision's policy file on stdout and what
+// it is on stderr.
+func showCommand(flags *flag.FlagSet) func() (stateWork, error) {
+	text := flags.String("revision", "", "the revision to show; without it, the newest")
+	return func() (stateWork, error) {
+		wanted := int64(0)
+		if *text != "" {
+			var err error
+			if wanted, err = parseNumber("-revision", *text, 1, "a revision"); err != nil {
+				return nil, err
+			}
+		}
+		return func(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) error {
+			database, err := openState(ctx, cfg)
+			if err != nil {
+				return err
+			}
+			defer database.Close()
+			chain, err := controlstate.OwnerPolicyChain(ctx, database)
+			if err != nil {
+				return err
+			}
+			newest, document, ok := chain.Current()
+			if !ok {
+				installation, err := database.Installation(ctx)
+				if err != nil {
+					return err
+				}
+				return fmt.Errorf("no owner policy is installed: make revision 1 with es policy draft -installation %s", hex.EncodeToString(installation.ID[:]))
+			}
+			floor, err := database.Floor(ctx, controlstate.FloorOwnerPolicy)
+			if err != nil {
+				return err
+			}
+			shown := newest
+			if wanted > newest.Revision {
+				return fmt.Errorf("revision %d is not installed: the newest is %d", wanted, newest.Revision)
+			}
+			if wanted != 0 && wanted != newest.Revision {
+				if err := database.OwnerPolicyRevisions(ctx, func(stored controlstate.OwnerPolicyRevision) error {
+					if stored.Revision != wanted {
+						return nil
+					}
+					document = stored.Document
+					shown, err = ownerpolicy.Decode(document)
+					return err
+				}); err != nil {
+					return err
+				}
+			}
+			if _, err := stdout.Write(document); err != nil {
+				return fmt.Errorf("write the policy: %w", err)
+			}
+			place := "the newest one installed, which ES decides by"
+			switch {
+			case shown.Revision != newest.Revision:
+				place = fmt.Sprintf("not in force: the newest one installed is %d", newest.Revision)
+			case newest.Revision < floor.Value:
+				place = fmt.Sprintf("the newest one installed; ES starts only under revision %d or a later one: install the missing ones", floor.Value)
+			}
+			fmt.Fprintf(stderr, "es policy show: %s; %s\n", policySummary(document, shown), place)
+			return nil
+		}, nil
+	}
+}

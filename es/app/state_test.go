@@ -70,29 +70,31 @@ func TestStateInitAndRestoreLines(t *testing.T) {
 	cfg := esconfig.Config{State: esconfig.StateConfig{Dir: dir}, AdmissionPolicy: nil}
 	line, err := esapp.InitState(ctx, cfg, 5)
 	if err != nil || !strings.HasPrefix(line, "es state init: installation ") ||
-		!strings.HasSuffix(line, ", epoch 1, trust floor sequence 5; ES accepts only EGS trust under a sequence above 5") {
+		!strings.Contains(line, ", epoch 1, trust floor sequence 5; ES accepts only EGS trust under a sequence above 5, ") {
 		t.Fatalf("init: %q %v", line, err)
 	}
 	if _, err := esapp.InitState(ctx, cfg, 5); !errors.Is(err, controlstate.ErrExists) {
 		t.Fatalf("a second init: %v, want %v", err, controlstate.ErrExists)
 	}
 	for _, step := range []struct {
-		given int64
-		want  string
+		given, policy int64
+		want          string
 	}{
-		{3, ", epoch 1 to 2, trust floor sequence 5 (restored 5, given 3); ES accepts only EGS trust under a sequence above 5: "},
-		{9, ", epoch 2 to 3, trust floor sequence 9 (restored 5, given 9); ES accepts only EGS trust under a sequence above 9: "},
+		{3, 2, ", epoch 1 to 2, trust floor sequence 5 (restored 5, given 3), policy floor revision 2 (restored 0, given 2); ES accepts only EGS trust under a sequence above 5: "},
+		{9, 1, ", epoch 2 to 3, trust floor sequence 9 (restored 5, given 9), policy floor revision 2 (restored 2, given 1); ES accepts only EGS trust under a sequence above 9: "},
 	} {
-		line, err := esapp.RestoreState(ctx, cfg, step.given)
+		line, err := esapp.RestoreState(ctx, cfg, step.given, step.policy)
 		if err != nil || !strings.HasPrefix(line, "es state restore: installation ") || !strings.Contains(line, step.want) ||
-			!strings.HasSuffix(line, "set EGS's update_revision above it and restart EGS before you start ES") {
-			t.Fatalf("restore with %d: %q %v", step.given, line, err)
+			!strings.HasSuffix(line, "set EGS's update_revision above it and restart EGS before you start ES; "+
+				"ES starts only under revision 2 of the owner policy or a later one: es policy show says which one is installed") {
+			t.Fatalf("restore with %d and %d: %q %v", step.given, step.policy, line, err)
 		}
 	}
-	for name, run := range map[string]func(context.Context, esconfig.Config, int64) (string, error){
-		"init": esapp.InitState, "restore": esapp.RestoreState,
+	for name, run := range map[string]func() (string, error){
+		"init":    func() (string, error) { return esapp.InitState(ctx, esconfig.Config{AdmissionPolicy: nil}, 0) },
+		"restore": func() (string, error) { return esapp.RestoreState(ctx, esconfig.Config{AdmissionPolicy: nil}, 0, 0) },
 	} {
-		if _, err := run(ctx, esconfig.Config{AdmissionPolicy: nil}, 0); err == nil || !strings.Contains(err.Error(), "state.dir is not set in the config") {
+		if _, err := run(); err == nil || !strings.Contains(err.Error(), "state.dir is not set in the config") {
 			t.Fatalf("%s without state.dir: %v", name, err)
 		}
 	}
@@ -164,7 +166,8 @@ func TestRunStateInitsAndRestoresTheConfigsInstallationDatabase(t *testing.T) {
 		}
 		return floor
 	}
-	usage := "usage: es state init|restore -config <es.json> -trust-floor <n>\n" +
+	usage := "usage: es state init -config <es.json> -trust-floor <n>\n" +
+		"       es state restore -config <es.json> -trust-floor <n> -policy-floor <n>\n" +
 		"       es state decisions -config <es.json> [-after <n>]\n" +
 		"       es state trim-decisions -config <es.json> -through <n> -hash <sha256:...>\n"
 	for _, args := range [][]string{nil, {"start"}, {"init", "-config", configPath, "-trust-floor", "4", "extra"}} {
@@ -175,10 +178,15 @@ func TestRunStateInitsAndRestoresTheConfigsInstallationDatabase(t *testing.T) {
 	if code, _, stderr := run("init", "-config", configPath); code != 2 || !strings.Contains(stderr, "es state init: -trust-floor is required") {
 		t.Fatalf("init without -trust-floor: exit %d, %q", code, stderr)
 	}
+	for text, want := range map[string]string{"": "-policy-floor is required", "-1": `-policy-floor "-1" is not the number of a revision`, "01": `-policy-floor "01" is not the number of a revision`} {
+		if code, _, stderr := run("restore", "-config", configPath, "-trust-floor", "4", "-policy-floor", text); code != 2 || !strings.Contains(stderr, "es state restore: "+want) {
+			t.Fatalf("restore with -policy-floor %q: exit %d, %q", text, code, stderr)
+		}
+	}
 	if code, _, stderr := run("init", "-config", filepath.Join(t.TempDir(), "missing.json"), "-trust-floor", "4"); code != 1 || !strings.Contains(stderr, "es state init: load config: ") {
 		t.Fatalf("init with a missing config: exit %d, %q", code, stderr)
 	}
-	if code, _, stderr := run("restore", "-config", configPath, "-trust-floor", "4"); code != 1 ||
+	if code, _, stderr := run("restore", "-config", configPath, "-trust-floor", "4", "-policy-floor", "0"); code != 1 ||
 		stderr != "es state restore: restore the installation database in "+dir+": the installation database does not exist; fix this and run es state restore again before you start ES\n" {
 		t.Fatalf("restore before init: exit %d, %q", code, stderr)
 	}
@@ -186,7 +194,8 @@ func TestRunStateInitsAndRestoresTheConfigsInstallationDatabase(t *testing.T) {
 		t.Fatalf("the refusals left %d files in state.dir (%v)", len(entries), err)
 	}
 	if code, stdout, stderr := run("init", "-config", configPath, "-trust-floor", "4"); code != 0 || stderr != "" ||
-		!strings.HasPrefix(stdout, "es state init: installation ") || !strings.HasSuffix(stdout, "trust floor sequence 4; ES accepts only EGS trust under a sequence above 4\n") {
+		!strings.HasPrefix(stdout, "es state init: installation ") || !strings.HasSuffix(stdout, "trust floor sequence 4; ES accepts only EGS trust under a sequence above 4, "+
+			"and starts only once es policy install has installed the owner policy of this installation\n") {
 		t.Fatalf("init: exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
 	if got := floor(); got.Value != 4 || got.DigestKnown || got.Epoch != 1 {
@@ -195,8 +204,8 @@ func TestRunStateInitsAndRestoresTheConfigsInstallationDatabase(t *testing.T) {
 	if code, _, stderr := run("init", "-config", configPath, "-trust-floor", "9"); code != 1 || !strings.Contains(stderr, "es state init: make the installation database in "+dir) {
 		t.Fatalf("a second init: exit %d, %q", code, stderr)
 	}
-	if code, stdout, stderr := run("restore", "-config", configPath, "-trust-floor", "7"); code != 0 || stderr != "" ||
-		!strings.Contains(stdout, ", epoch 1 to 2, trust floor sequence 7 (restored 4, given 7); ") {
+	if code, stdout, stderr := run("restore", "-config", configPath, "-trust-floor", "7", "-policy-floor", "0"); code != 0 || stderr != "" ||
+		!strings.Contains(stdout, ", epoch 1 to 2, trust floor sequence 7 (restored 4, given 7), policy floor revision 0 (restored 0, given 0); ") {
 		t.Fatalf("restore: exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
 	if got := floor(); got.Value != 7 || got.DigestKnown || got.Epoch != 2 {
@@ -217,7 +226,7 @@ func TestStateRestoreThatFailsNamesTheNextAction(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	_, err = esapp.RestoreState(ctx, esconfig.Config{State: esconfig.StateConfig{Dir: dir}, AdmissionPolicy: nil}, 5)
+	_, err = esapp.RestoreState(ctx, esconfig.Config{State: esconfig.StateConfig{Dir: dir}, AdmissionPolicy: nil}, 5, 0)
 	if !errors.Is(err, controlstate.ErrHeld) || !strings.HasPrefix(err.Error(), "restore the installation database in "+dir+": another process has the installation database open") ||
 		!strings.HasSuffix(err.Error(), "; fix this and run es state restore again before you start ES") {
 		t.Fatalf("es state restore while the database is held: %v", err)

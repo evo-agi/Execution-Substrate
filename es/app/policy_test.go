@@ -1,0 +1,489 @@
+package app_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/x509"
+	"encoding/pem"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+
+	esapp "execution-substrate/es/app"
+	"execution-substrate/es/controlstate"
+	"execution-substrate/es/ownerpolicy"
+	"execution-substrate/es/ownerpolicy/ownerpolicytest"
+)
+
+// policyHost is a host whose installation database exists, and an owner with
+// key files, who runs es policy.
+type policyHost struct {
+	config, stateDir, folder, installation string
+	keys                                   map[string]ownerpolicytest.Key
+}
+
+func newPolicyHost(t *testing.T) *policyHost {
+	t.Helper()
+	h := &policyHost{folder: t.TempDir(), keys: map[string]ownerpolicytest.Key{}}
+	h.config, h.stateDir = exampleConfigWithStateDir(t)
+	var stdout, stderr bytes.Buffer
+	if code := esapp.RunState([]string{"init", "-config", h.config, "-trust-floor", "0"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("es state init: %s", stderr.String())
+	}
+	// The line gives the whole ID, which revision 1 names.
+	match := regexp.MustCompile(`^es state init: installation ([0-9a-f]{64}), `).FindStringSubmatch(stdout.String())
+	if match == nil {
+		t.Fatalf("es state init printed no installation ID: %q", stdout.String())
+	}
+	h.installation = match[1]
+	for name, role := range map[string]string{"desk": "everyday", "bag": "everyday", "safe": "spare", "later": "spare"} {
+		h.addKey(t, name, role)
+	}
+	h.write(t, "rules", ownerpolicytest.PermitEverything)
+	h.write(t, "narrow", ownerpolicytest.Rule("runs", "", "run"))
+	return h
+}
+
+func (h *policyHost) path(name string) string { return filepath.Join(h.folder, name) }
+
+func (h *policyHost) write(t *testing.T, name, content string) {
+	t.Helper()
+	if err := os.WriteFile(h.path(name), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (h *policyHost) addKey(t *testing.T, name, role string) {
+	t.Helper()
+	key := ownerpolicytest.NewKey(t, name, role)
+	h.keys[name] = key
+	encoded, err := x509.MarshalPKIXPublicKey(&key.Private.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.write(t, name+".pem", string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: encoded})))
+}
+
+func (h *policyHost) ownerKeys(names ...string) []string {
+	var args []string
+	for _, name := range names {
+		args = append(args, "-owner-key", h.keys[name].Role+":"+name+":"+h.path(name+".pem"))
+	}
+	return args
+}
+
+func (h *policyHost) trusted(names ...string) []string {
+	var args []string
+	for _, name := range names {
+		args = append(args, "-trust-owner-key", h.keys[name].Fingerprint())
+	}
+	return args
+}
+
+func runPolicy(args ...string) (code int, stdout, stderr string) {
+	var out, errOut bytes.Buffer
+	code = esapp.RunPolicy(args, &out, &errOut)
+	return code, out.String(), errOut.String()
+}
+
+// draft runs es policy draft and keeps its output in the file name.
+func (h *policyHost) draft(t *testing.T, name string, args ...string) {
+	t.Helper()
+	code, stdout, stderr := runPolicy(append([]string{"draft"}, args...)...)
+	if code != 0 {
+		t.Fatalf("es policy draft %q: exit %d, %s", args, code, stderr)
+	}
+	h.write(t, name, stdout)
+}
+
+func (h *policyHost) draftFirst(t *testing.T) {
+	t.Helper()
+	h.draft(t, "policy-1", append([]string{"-installation", h.installation, "-rules", h.path("rules")}, h.ownerKeys("desk", "bag", "safe")...)...)
+}
+
+// sign signs the policy file as each <name>:<role> says and returns the
+// -signature arguments.
+func (h *policyHost) sign(t *testing.T, policy string, signers ...string) []string {
+	t.Helper()
+	document, err := os.ReadFile(h.path(policy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var args []string
+	for _, signer := range signers {
+		name, role, _ := strings.Cut(signer, ":")
+		file := policy + "." + name + "." + role + ".sig"
+		h.write(t, file, string(h.keys[name].Sign(t, document, role).Signature))
+		args = append(args, "-signature", role+":"+h.path(file))
+	}
+	return args
+}
+
+func (h *policyHost) install(policy string, args ...string) (code int, stdout, stderr string) {
+	return runPolicy(append([]string{"install", "-config", h.config, "-policy", h.path(policy)}, args...)...)
+}
+
+func (h *policyHost) installFirst(t *testing.T) {
+	t.Helper()
+	h.draftFirst(t)
+	if code, _, stderr := h.install("policy-1", append(h.sign(t, "policy-1", "desk:new", "bag:new", "safe:new"), h.trusted("desk", "bag", "safe")...)...); code != 0 {
+		t.Fatalf("install revision 1: %s", stderr)
+	}
+}
+
+func (h *policyHost) requireNewest(t *testing.T, policy string, revision, floor int64) {
+	t.Helper()
+	want, err := os.ReadFile(h.path(policy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, stdout, stderr := runPolicy("show", "-config", h.config); code != 0 || stdout != string(want) {
+		t.Fatalf("es policy show: exit %d, %q\n%s", code, stderr, stdout)
+	}
+	database, err := controlstate.Open(context.Background(), h.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	chain, err := controlstate.OwnerPolicyChain(context.Background(), database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current, document, ok := chain.Current(); !ok || current.Revision != revision || !bytes.Equal(document, want) {
+		t.Fatalf("the newest revision is %d (%v)", current.Revision, ok)
+	}
+	if held, err := database.Floor(context.Background(), controlstate.FloorOwnerPolicy); err != nil || held.Value != floor {
+		t.Fatalf("the policy floor is %+v (%v), want %d", held, err, floor)
+	}
+}
+
+// The owner drafts, signs and installs revision 1, then changes the rules
+// with one everyday key, then the keys with two present ones and the new one.
+func TestTheOwnerInstallsAndChangesThePolicy(t *testing.T) {
+	h := newPolicyHost(t)
+	h.installFirst(t)
+	h.requireNewest(t, "policy-1", 1, 1)
+
+	h.draft(t, "policy-2", "-after", h.path("policy-1"), "-rules", h.path("narrow"))
+	code, stdout, stderr := h.install("policy-2", h.sign(t, "policy-2", "bag:everyday")...)
+	if code != 0 || stderr != "" || !strings.HasPrefix(stdout, "es policy install: installed revision 2 of the owner policy of installation "+h.installation+", digest sha256:") ||
+		!strings.Contains(stdout, "bag (everyday) "+h.keys["bag"].Fingerprint()) ||
+		!strings.HasSuffix(stdout, "; start ES to put it in force; keep the policy file, its signatures and the number 2 in your record off this host\n") {
+		t.Fatalf("install revision 2: exit %d, %q %q", code, stdout, stderr)
+	}
+	h.requireNewest(t, "policy-2", 2, 2)
+
+	h.draft(t, "policy-3", append([]string{"-after", h.path("policy-2")}, h.ownerKeys("bag", "safe", "later")...)...)
+	if code, _, stderr := h.install("policy-3", h.sign(t, "policy-3", "desk:everyday", "safe:spare", "later:new")...); code != 0 {
+		t.Fatalf("install revision 3: %s", stderr)
+	}
+	h.requireNewest(t, "policy-3", 3, 3)
+
+	// An older revision can be read, and is said to be out of force.
+	first, err := os.ReadFile(h.path("policy-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr = runPolicy("show", "-config", h.config, "-revision", "1")
+	if code != 0 || stdout != string(first) || !strings.Contains(stderr, "es policy show: revision 1 of the owner policy") || !strings.HasSuffix(stderr, "not in force: the newest one installed is 3\n") {
+		t.Fatalf("show revision 1: exit %d, %q", code, stderr)
+	}
+	if code, _, stderr = runPolicy("show", "-config", h.config, "-revision", "3"); code != 0 || !strings.HasSuffix(stderr, "; the newest one installed, which ES decides by\n") {
+		t.Fatalf("show revision 3: exit %d, %q", code, stderr)
+	}
+	if code, stdout, stderr = runPolicy("show", "-config", h.config, "-revision", "4"); code != 1 || stdout != "" || stderr != "es policy show: revision 4 is not installed: the newest is 3\n" {
+		t.Fatalf("show revision 4: exit %d, %q", code, stderr)
+	}
+}
+
+// openssl, a tool that knows nothing of ES, makes the keys and signs what es
+// policy statement prints. It stands for the tool of a hardware key.
+func TestAToolThatKnowsNothingOfESSignsAPolicy(t *testing.T) {
+	h := newPolicyHost(t)
+	openssl := func(stdin string, args ...string) string {
+		t.Helper()
+		command := exec.Command("openssl", args...)
+		command.Stdin = strings.NewReader(stdin)
+		var stdout, stderr bytes.Buffer
+		command.Stdout, command.Stderr = &stdout, &stderr
+		if err := command.Run(); err != nil {
+			t.Fatalf("openssl %q: %v\n%s", args, err, stderr.String())
+		}
+		return stdout.String()
+	}
+	draft := []string{"-installation", h.installation, "-rules", h.path("rules")}
+	for _, key := range []string{"everyday:one", "everyday:two", "spare:three"} {
+		_, name, _ := strings.Cut(key, ":")
+		openssl("", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", h.path(name+".key"))
+		openssl("", "pkey", "-in", h.path(name+".key"), "-pubout", "-out", h.path(name+".pub"))
+		draft = append(draft, "-owner-key", key+":"+h.path(name+".pub"))
+	}
+	h.draft(t, "policy", draft...)
+	code, statement, stderr := runPolicy("statement", "-policy", h.path("policy"), "-role", "new")
+	if code != 0 || !strings.Contains(stderr, "for revision 1 with the digest sha256:") || !strings.HasSuffix(stderr, " and 1 rules\n") {
+		t.Fatalf("es policy statement: exit %d, %s", code, stderr)
+	}
+	var signatures []string
+	for _, name := range []string{"one", "two", "three"} {
+		h.write(t, name+".sig", openssl(statement, "dgst", "-sha256", "-sign", h.path(name+".key")))
+		signatures = append(signatures, "-signature", "new:"+h.path(name+".sig"))
+	}
+	// The refusal without the fingerprints gives what the owner compares.
+	code, _, stderr = h.install("policy", signatures...)
+	fingerprints := regexp.MustCompile(`sha256:[0-9a-f]{64}`).FindAllString(stderr, -1)
+	if code != 1 || len(fingerprints) != 3 {
+		t.Fatalf("install without the fingerprints: exit %d, %s", code, stderr)
+	}
+	for _, fingerprint := range fingerprints {
+		signatures = append(signatures, "-trust-owner-key", fingerprint)
+	}
+	if code, _, stderr := h.install("policy", signatures...); code != 0 {
+		t.Fatalf("install: %s", stderr)
+	}
+	h.requireNewest(t, "policy", 1, 1)
+}
+
+// Revision 1 needs the fingerprint of each of its keys and no other, because
+// nothing before it says whose the keys are.
+func TestRevisionOneNeedsTheFingerprintOfEachKey(t *testing.T) {
+	h := newPolicyHost(t)
+	h.draftFirst(t)
+	signatures := h.sign(t, "policy-1", "desk:new", "bag:new", "safe:new")
+	for name, trusted := range map[string][]string{
+		"none":          nil,
+		"one missing":   h.trusted("desk", "bag"),
+		"one more":      h.trusted("desk", "bag", "safe", "later"),
+		"another key's": h.trusted("desk", "bag", "later"),
+		"one twice":     h.trusted("desk", "bag", "bag"),
+	} {
+		code, stdout, stderr := h.install("policy-1", append(trusted, signatures...)...)
+		if code != 1 || stdout != "" || !strings.Contains(stderr, "es policy install: revision 1 decides whose signatures ES trusts from then on") ||
+			!strings.Contains(stderr, "safe (spare) "+h.keys["safe"].Fingerprint()) || strings.Count(stderr, "\n") != 1 {
+			t.Fatalf("%s: exit %d, %q", name, code, stderr)
+		}
+	}
+	if code, _, stderr := runPolicy("show", "-config", h.config); code != 1 || stderr != "es policy show: no owner policy is installed: make revision 1 with es policy draft -installation "+h.installation+"\n" {
+		t.Fatalf("a refused install left a policy: exit %d, %q", code, stderr)
+	}
+	h.installFirst(t)
+	h.draft(t, "policy-2", "-after", h.path("policy-1"), "-rules", h.path("narrow"))
+	if code, _, stderr := h.install("policy-2", append(h.sign(t, "policy-2", "desk:everyday"), h.trusted("desk")...)...); code != 1 || !strings.Contains(stderr, "-trust-owner-key is only for revision 1") {
+		t.Fatalf("revision 2 with a fingerprint: exit %d, %q", code, stderr)
+	}
+}
+
+// What es policy install refuses changes nothing.
+func TestARefusedInstallChangesNothing(t *testing.T) {
+	h := newPolicyHost(t)
+	h.installFirst(t)
+	h.draft(t, "policy-2", "-after", h.path("policy-1"), "-rules", h.path("narrow"))
+	good := h.sign(t, "policy-2", "desk:everyday")
+	altered, err := os.ReadFile(h.path("policy-2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.write(t, "altered", strings.Replace(string(altered), `@id(\"runs\")`, `@id(\"hers\")`, 1))
+	// Signed, but ES cannot decide by it: es policy draft would not write it.
+	decoded, err := ownerpolicy.Decode(altered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded.Rules = "permit (principal, action, resource);"
+	h.write(t, "unusable", string(ownerpolicytest.Encode(t, decoded)))
+	h.write(t, "long.sig", strings.Repeat("x", ownerpolicy.MaxSignatureBytes+1))
+	h.write(t, "long", strings.Repeat(" ", ownerpolicy.MaxDocumentBytes+1))
+	for name, c := range map[string]struct {
+		policy string
+		args   []string
+		want   string
+	}{
+		"another text under the signature": {"altered", good, "is of none of the keys that may sign revision 2 in that role"},
+		"a signature of another role":      {"policy-2", h.sign(t, "policy-2", "desk:new"), "is of none of the keys"},
+		"a spare's signature alone":        {"policy-2", h.sign(t, "policy-2", "safe:spare"), "keys with the role everyday sign it"},
+		"a signature that is too long":     {"policy-2", []string{"-signature", "everyday:" + h.path("long.sig")}, "is longer than 72 bytes"},
+		"a missing signature file":         {"policy-2", []string{"-signature", "everyday:" + h.path("none")}, "-signature: open "},
+		"a missing policy file":            {"none", good, "-policy: open "},
+		"a policy file that is too long":   {"long", good, "-policy: "},
+		"rules that ES does not take":      {"unusable", h.sign(t, "unusable", "desk:everyday"), "revision 2 of the owner policy: rule 1, on line 1, needs its own @id"},
+		"the revision installed already":   {"policy-1", h.sign(t, "policy-1", "desk:new"), "revision 1 of the owner policy is installed already"},
+	} {
+		code, stdout, stderr := h.install(c.policy, c.args...)
+		if code != 1 || stdout != "" || !strings.HasPrefix(stderr, "es policy install: ") || !strings.Contains(stderr, c.want) || strings.Count(stderr, "\n") != 1 {
+			t.Fatalf("%s: exit %d, %q, want %q", name, code, stderr, c.want)
+		}
+		h.requireNewest(t, "policy-1", 1, 1)
+	}
+	database, err := controlstate.Open(context.Background(), h.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{append([]string{"install", "-config", h.config, "-policy", h.path("policy-2")}, good...), {"show", "-config", h.config}} {
+		if code, _, stderr := runPolicy(args...); code != 1 || !strings.Contains(stderr, "stop ES first") {
+			t.Fatalf("es policy %s while ES runs: exit %d, %q", args[0], code, stderr)
+		}
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := h.install("policy-2", good...); code != 0 {
+		t.Fatalf("the good install: %s", stderr)
+	}
+}
+
+// After a restore of an older copy, the owner installs the missing revisions
+// again, and the tool says when ES can start.
+func TestARestoredHostGetsItsRevisionsBack(t *testing.T) {
+	h := newPolicyHost(t)
+	h.installFirst(t)
+	var stdout, stderr bytes.Buffer
+	if code := esapp.RunState([]string{"restore", "-config", h.config, "-trust-floor", "0", "-policy-floor", "3"}, &stdout, &stderr); code != 0 {
+		t.Fatal(stderr.String())
+	}
+	h.requireNewest(t, "policy-1", 1, 3)
+	if _, _, text := runPolicy("show", "-config", h.config); !strings.HasSuffix(text, "; the newest one installed; ES starts only under revision 3 or a later one: install the missing ones\n") {
+		t.Fatalf("es policy show: %q", text)
+	}
+	// Revision 2 had rules that this ES no longer takes. ES never decides by
+	// it, so it is stored for the revisions after it.
+	document, err := os.ReadFile(h.path("policy-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := ownerpolicy.Decode(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.Revision, old.Previous, old.Rules = 2, controlstate.DigestText(ownerpolicy.Digest(document)), "retired syntax"
+	h.write(t, "policy-2", string(ownerpolicytest.Encode(t, old)))
+	code, line, text := h.install("policy-2", h.sign(t, "policy-2", "desk:everyday")...)
+	if code != 0 || !strings.Contains(line, "; ES starts only under revision 3 or a later one: install revision 3 next; ") {
+		t.Fatalf("install revision 2: exit %d, %q %q", code, line, text)
+	}
+	h.draft(t, "policy-3", "-after", h.path("policy-2"), "-rules", h.path("narrow"))
+	if code, line, text := h.install("policy-3", h.sign(t, "policy-3", "desk:everyday")...); code != 0 || !strings.Contains(line, "; start ES to put it in force; ") {
+		t.Fatalf("install revision 3: exit %d, %q %q", code, line, text)
+	}
+	h.requireNewest(t, "policy-3", 3, 3)
+}
+
+// es policy draft refuses what ES would refuse, before anyone signs it.
+func TestDraftRefusesWhatESWouldRefuse(t *testing.T) {
+	h := newPolicyHost(t)
+	h.draftFirst(t)
+	h.write(t, "forbid", `@id("no") forbid (principal, action == ES::Action::"run", resource);`)
+	h.write(t, "long", strings.Repeat(" ", ownerpolicy.MaxRulesBytes+1))
+	private, err := x509.MarshalPKCS8PrivateKey(h.keys["desk"].Private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.write(t, "private.pem", string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: private})))
+	h.write(t, "broken.pem", string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: []byte("x")})))
+	desk, err := os.ReadFile(h.path("desk.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.write(t, "two.pem", string(desk)+string(desk))
+	_, ed25519 := exampleEd25519PublicKey(t)
+	h.write(t, "ed25519.pem", ed25519)
+	first := append([]string{"-installation", h.installation, "-rules", h.path("rules")}, h.ownerKeys("desk", "bag")...)
+	withKey := func(key string) []string { return append(first[:6:6], "-owner-key", key) }
+	for _, c := range []struct {
+		name string
+		args []string
+		code int
+		want string
+	}{
+		{"nothing", nil, 2, "give -installation for revision 1, or -after for a later one"},
+		{"both", append(first[:len(first):len(first)], "-after", h.path("policy-1")), 2, "give -installation for revision 1, or -after for a later one"},
+		{"no rules", append([]string{"-installation", h.installation}, h.ownerKeys("desk", "bag")...), 2, "revision 1 needs -rules, and -owner-key"},
+		{"no keys", first[:4:4], 2, "revision 1 needs -rules, and -owner-key"},
+		{"no change", []string{"-after", h.path("policy-1")}, 2, "a revision changes either the rules"},
+		{"two changes", append([]string{"-after", h.path("policy-1"), "-rules", h.path("rules")}, h.ownerKeys("desk", "bag")...), 2, "a revision changes either the rules"},
+		{"a missing rules file", []string{"-after", h.path("policy-1"), "-rules", h.path("none")}, 1, "-rules: open "},
+		{"rules over the limit", []string{"-after", h.path("policy-1"), "-rules", h.path("long")}, 1, "is longer than 131072 bytes"},
+		{"a forbid", []string{"-after", h.path("policy-1"), "-rules", h.path("forbid")}, 1, "rule no is a forbid"},
+		{"a missing policy file", []string{"-after", h.path("none"), "-rules", h.path("rules")}, 1, "-after: open "},
+		{"a policy file that is none", []string{"-after", h.path("rules"), "-rules", h.path("rules")}, 1, "is not a policy document"},
+		{"a wrong installation", append([]string{"-installation", h.installation[:16], "-rules", h.path("rules")}, h.ownerKeys("desk", "bag")...), 1, "is not an installation ID"},
+		{"one key", first[:6:6], 1, "names 1 owner keys, and it needs 2 to 8"},
+		{"a key without a file", withKey("spare:name"), 1, "write it as <role>:<name>:<public key file>"},
+		{"a key with a missing file", withKey("spare:name:" + h.path("none")), 1, "no such file"},
+		{"a key in no role", withKey("owner:name:" + h.path("safe.pem")), 1, `owner key name has the role "owner"`},
+		{"a private key", withKey("spare:name:" + h.path("private.pem")), 1, "is not one PEM block PUBLIC KEY: give the public key alone"},
+		{"two keys in a file", withKey("spare:name:" + h.path("two.pem")), 1, "is not one PEM block PUBLIC KEY"},
+		{"a file without PEM", withKey("spare:name:" + h.path("rules")), 1, "is not one PEM block PUBLIC KEY"},
+		{"a broken key", withKey("spare:name:" + h.path("broken.pem")), 1, "the file has no public key"},
+		{"a key of another kind", withKey("spare:name:" + h.path("ed25519.pem")), 1, "owner key name is not an ECDSA P-256 key"},
+		{"an argument too many", append(first[:len(first):len(first)], "extra"), 2, "usage: es policy draft"},
+	} {
+		code, stdout, stderr := runPolicy(append([]string{"draft"}, c.args...)...)
+		if code != c.code || stdout != "" || !strings.Contains(stderr, c.want) || strings.Contains(stderr, "PRIVATE") {
+			t.Fatalf("%s: exit %d, stdout %q, stderr %q, want %d and %q", c.name, code, stdout, stderr, c.code, c.want)
+		}
+	}
+	code, _, stderr := runPolicy(append([]string{"draft"}, first...)...)
+	if code != 0 || !strings.Contains(stderr, "; 1 rules; read the policy file before you sign it\n") || !strings.Contains(stderr, "es policy draft: warning: with 2 owner keys, one lost key means") {
+		t.Fatalf("a draft with two keys: exit %d, %q", code, stderr)
+	}
+}
+
+// es policy statement prints only a statement for a policy that ES takes.
+func TestStatementRefusesAPolicyThatESWouldRefuse(t *testing.T) {
+	h := newPolicyHost(t)
+	h.draftFirst(t)
+	document, err := os.ReadFile(h.path("policy-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.write(t, "unusable", strings.Replace(string(document), "permit", "forbid", 1))
+	for _, role := range []string{"everyday", "spare", "new"} {
+		code, stdout, _ := runPolicy("statement", "-policy", h.path("policy-1"), "-role", role)
+		if code != 0 || stdout != string(ownerpolicy.Statement(document, role)) {
+			t.Fatalf("statement for %s: exit %d, %q", role, code, stdout)
+		}
+	}
+	for _, c := range []struct {
+		args []string
+		code int
+		want string
+	}{
+		{[]string{"-role", "new"}, 2, "-policy is required"},
+		{[]string{"-policy", h.path("policy-1")}, 2, `-role "" is not one`},
+		{[]string{"-policy", h.path("policy-1"), "-role", "owner"}, 2, `-role "owner" is not one: give everyday, spare or new`},
+		{[]string{"-policy", h.path("none"), "-role", "new"}, 1, "-policy: open "},
+		{[]string{"-policy", h.path("unusable"), "-role", "new"}, 1, "rule everything is a forbid"},
+	} {
+		if code, stdout, stderr := runPolicy(append([]string{"statement"}, c.args...)...); code != c.code || stdout != "" || !strings.Contains(stderr, c.want) {
+			t.Fatalf("statement %q: exit %d, %q %q", c.args, code, stdout, stderr)
+		}
+	}
+	for _, args := range [][]string{nil, {"sign"}, {"show", "-config", h.config, "extra"}} {
+		if code, stdout, stderr := runPolicy(args...); code != 2 || stdout != "" || !strings.Contains(stderr, "usage: es policy draft ") {
+			t.Fatalf("es policy %q: exit %d, %q %q", args, code, stdout, stderr)
+		}
+	}
+	for want, args := range map[string][]string{
+		"give the policy file with -policy, and each signature": {"install", "-config", h.config, "-policy", h.path("policy-1")},
+		`-signature "x": write it as <role>:<file>`:             {"install", "-config", h.config, "-policy", h.path("policy-1"), "-signature", "x"},
+		`-signature "new:": write it as <role>:<file>`:          {"install", "-config", h.config, "-policy", h.path("policy-1"), "-signature", "new:"},
+		`-signature ":x": write it as <role>:<file>`:            {"install", "-config", h.config, "-policy", h.path("policy-1"), "-signature", ":x"},
+		`-revision "0" is not the number of a revision`:         {"show", "-config", h.config, "-revision", "0"},
+	} {
+		if code, stdout, stderr := runPolicy(args...); code != 2 || stdout != "" || !strings.Contains(stderr, want) {
+			t.Fatalf("es policy %q: exit %d, %q, want %q", args, code, stderr, want)
+		}
+	}
+}
+
+func exampleEd25519PublicKey(t *testing.T) (any, string) {
+	t.Helper()
+	encoded := append([]byte{0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00}, bytes.Repeat([]byte{9}, 32)...)
+	key, err := x509.ParsePKIXPublicKey(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key, string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: encoded}))
+}

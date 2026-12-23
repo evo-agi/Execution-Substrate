@@ -43,40 +43,36 @@ func InitState(ctx context.Context, cfg config.Config, trustFloor int64) (string
 	if err != nil {
 		return "", fmt.Errorf("make the installation database in %s: %w", cfg.State.Dir, err)
 	}
-	return fmt.Sprintf("es state init: installation %x, epoch %d, trust floor sequence %d; ES accepts only EGS trust under a sequence above %d",
-		installation.ID[:8], installation.Epoch, floor.Value, floor.Value), nil
+	return fmt.Sprintf("es state init: installation %x, epoch %d, trust floor sequence %d; ES accepts only EGS trust under a sequence above %d, "+
+		"and starts only once es policy install has installed the owner policy of this installation",
+		installation.ID, installation.Epoch, floor.Value, floor.Value), nil
 }
 
 // RestoreState applies the restore rule to the installation database in
-// cfg's state.dir, with trustFloor as the value proven off the host, and
-// returns the line `es state restore` prints.
-func RestoreState(ctx context.Context, cfg config.Config, trustFloor int64) (string, error) {
+// cfg's state.dir, with trustFloor and policyFloor as the values proven off
+// the host, and returns the line `es state restore` prints.
+func RestoreState(ctx context.Context, cfg config.Config, trustFloor, policyFloor int64) (string, error) {
 	if cfg.State.Dir == "" {
 		return "", errors.New("state.dir is not set in the config: set it to the folder of the restored installation database")
 	}
-	before, after, installation, err := controlstate.Restore(ctx, cfg.State.Dir, trustFloor)
+	before, after, installation, err := controlstate.Restore(ctx, cfg.State.Dir, trustFloor, policyFloor)
 	if err != nil {
 		return "", fmt.Errorf("restore the installation database in %s: %w; fix this and run es state restore again before you start ES", cfg.State.Dir, err)
 	}
-	return fmt.Sprintf("es state restore: installation %x, epoch %d to %d, trust floor sequence %d (restored %d, given %d); "+
-		"ES accepts only EGS trust under a sequence above %d: set EGS's update_revision above it and restart EGS before you start ES",
-		installation.ID[:8], before.Epoch, installation.Epoch, after.Value, before.Value, trustFloor, after.Value), nil
+	return fmt.Sprintf("es state restore: installation %x, epoch %d to %d, trust floor sequence %d (restored %d, given %d), policy floor revision %d (restored %d, given %d); "+
+		"ES accepts only EGS trust under a sequence above %d: set EGS's update_revision above it and restart EGS before you start ES; "+
+		"ES starts only under revision %d of the owner policy or a later one: es policy show says which one is installed",
+		installation.ID[:8], before.Trust.Epoch, installation.Epoch, after.Trust.Value, before.Trust.Value, trustFloor,
+		after.OwnerPolicy.Value, before.OwnerPolicy.Value, policyFloor, after.Trust.Value, after.OwnerPolicy.Value), nil
 }
 
-// openState opens the installation database in cfg's state.dir for a command
-// that reads or trims the record of admission decisions.
-func openState(ctx context.Context, cfg config.Config) (controlstate.Database, error) {
-	if cfg.State.Dir == "" {
-		return nil, errors.New("state.dir is not set in the config: set it to the folder of ES's installation database")
+// parsePolicyFloor reads the value of `es state restore`'s -policy-floor: a
+// whole number from 0, which means that no policy was ever installed.
+func parsePolicyFloor(text string) (int64, error) {
+	if text == "" {
+		return 0, errors.New("-policy-floor is required: give the highest revision of the owner policy ever installed for this installation, from your record kept off it, or 0 if there was none")
 	}
-	database, err := controlstate.Open(ctx, cfg.State.Dir)
-	if errors.Is(err, controlstate.ErrHeld) {
-		return nil, fmt.Errorf("open the installation database in %s: %w: stop ES first", cfg.State.Dir, err)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("open the installation database in %s: %w", cfg.State.Dir, err)
-	}
-	return database, nil
+	return parseNumber("-policy-floor", text, 0, "a revision")
 }
 
 // PrintDecisions writes each entry of the record of admission decisions with
@@ -151,50 +147,68 @@ func TrimDecisions(ctx context.Context, cfg config.Config, through int64, hash [
 }
 
 // stateUsage is how `es state` is called.
-const stateUsage = `usage: es state init|restore -config <es.json> -trust-floor <n>
+const stateUsage = `usage: es state init -config <es.json> -trust-floor <n>
+       es state restore -config <es.json> -trust-floor <n> -policy-floor <n>
        es state decisions -config <es.json> [-after <n>]
        es state trim-decisions -config <es.json> -through <n> -hash <sha256:...>`
 
-// stateWork is what a command of `es state` does once its arguments and its
-// configuration are read.
-type stateWork func(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) error
-
-// stateCommand returns a command of `es state` by its name, or nil. The
-// command adds its own flags and returns the function that reads them after
-// they are parsed.
-func stateCommand(name string) func(*flag.FlagSet) func() (stateWork, error) {
-	switch name {
-	case "init":
-		return trustFloorCommand(InitState)
-	case "restore":
-		return trustFloorCommand(RestoreState)
-	case "decisions":
-		return decisionsCommand
-	case "trim-decisions":
-		return trimDecisionsCommand
-	}
-	return nil
+var stateCommands = map[string]command{
+	"init":           withConfig(initCommand),
+	"restore":        withConfig(restoreCommand),
+	"decisions":      withConfig(decisionsCommand),
+	"trim-decisions": withConfig(trimDecisionsCommand),
 }
 
-func trustFloorCommand(run func(context.Context, config.Config, int64) (string, error)) func(*flag.FlagSet) func() (stateWork, error) {
-	return func(flags *flag.FlagSet) func() (stateWork, error) {
-		text := flags.String("trust-floor", "", "the highest EGS update_revision ever published for this host, from a record kept off it; 0 on a new host")
-		return func() (stateWork, error) {
-			trustFloor, err := ParseTrustFloor(*text)
-			if err != nil {
-				return nil, err
-			}
-			return func(ctx context.Context, cfg config.Config, stdout, _ io.Writer) error {
-				ctx, cancel := context.WithTimeout(ctx, time.Minute)
-				defer cancel()
-				line, err := run(ctx, cfg, trustFloor)
-				if err != nil {
-					return err
-				}
-				fmt.Fprintln(stdout, line)
-				return nil
-			}, nil
+// stateTimeout bounds a command that writes the installation database.
+const stateTimeout = time.Minute
+
+func trustFloorFlag(flags *flag.FlagSet) *string {
+	return flags.String("trust-floor", "", "the highest EGS update_revision ever published for this host, from a record kept off it; 0 on a new host")
+}
+
+func initCommand(flags *flag.FlagSet) func() (stateWork, error) {
+	text := trustFloorFlag(flags)
+	return func() (stateWork, error) {
+		trustFloor, err := ParseTrustFloor(*text)
+		if err != nil {
+			return nil, err
 		}
+		return printLine(func(ctx context.Context, cfg config.Config) (string, error) {
+			return InitState(ctx, cfg, trustFloor)
+		}), nil
+	}
+}
+
+func restoreCommand(flags *flag.FlagSet) func() (stateWork, error) {
+	trustText := trustFloorFlag(flags)
+	policyText := flags.String("policy-floor", "", "the highest revision of the owner policy ever installed for this installation, from a record kept off it; 0 if there was none")
+	return func() (stateWork, error) {
+		trustFloor, err := ParseTrustFloor(*trustText)
+		if err != nil {
+			return nil, err
+		}
+		policyFloor, err := parsePolicyFloor(*policyText)
+		if err != nil {
+			return nil, err
+		}
+		return printLine(func(ctx context.Context, cfg config.Config) (string, error) {
+			return RestoreState(ctx, cfg, trustFloor, policyFloor)
+		}), nil
+	}
+}
+
+// printLine is the work of a command that changes the installation database
+// and prints one line about it.
+func printLine(run func(context.Context, config.Config) (string, error)) stateWork {
+	return func(ctx context.Context, cfg config.Config, stdout, _ io.Writer) error {
+		ctx, cancel := context.WithTimeout(ctx, stateTimeout)
+		defer cancel()
+		line, err := run(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(stdout, line)
+		return nil
 	}
 }
 
@@ -203,7 +217,7 @@ func trustFloorCommand(run func(context.Context, config.Config, int64) (string, 
 func decisionsCommand(flags *flag.FlagSet) func() (stateWork, error) {
 	text := flags.String("after", "0", "print only the entries after this one")
 	return func() (stateWork, error) {
-		after, err := parseSequence("-after", *text, 0)
+		after, err := parseNumber("-after", *text, 0, "an entry")
 		if err != nil {
 			return nil, err
 		}
@@ -222,7 +236,7 @@ func trimDecisionsCommand(flags *flag.FlagSet) func() (stateWork, error) {
 	throughText := flags.String("through", "", "remove every entry up to and including this one")
 	hashText := flags.String("hash", "", "the SHA-256 of that entry, sha256: and 64 hexadecimal digits")
 	return func() (stateWork, error) {
-		through, err := parseSequence("-through", *throughText, 1)
+		through, err := parseNumber("-through", *throughText, 1, "an entry")
 		if err != nil {
 			return nil, err
 		}
@@ -241,11 +255,11 @@ func trimDecisionsCommand(flags *flag.FlagSet) func() (stateWork, error) {
 	}
 }
 
-// parseSequence reads the number of an entry given to flag name.
-func parseSequence(name, text string, least int64) (int64, error) {
+// parseNumber reads the number given to flag name, of what it names.
+func parseNumber(name, text string, least int64, what string) (int64, error) {
 	value, err := strconv.ParseInt(text, 10, 64)
 	if err != nil || value < least || strconv.FormatInt(value, 10) != text {
-		return 0, fmt.Errorf("%s %q is not the number of an entry: give a whole number from %d", name, text, least)
+		return 0, fmt.Errorf("%s %q is not the number of %s: give a whole number from %d", name, text, what, least)
 	}
 	return value, nil
 }
@@ -255,39 +269,5 @@ func parseSequence(name, text string, least int64) (int64, error) {
 // (.docs/system_overview/configuration.md, "state"). ES must not be running:
 // the installation database is open to one process at a time.
 func RunState(args []string, stdout, stderr io.Writer) int {
-	command := ""
-	if len(args) > 0 {
-		command = args[0]
-	}
-	addFlags := stateCommand(command)
-	if addFlags == nil {
-		fmt.Fprintln(stderr, stateUsage)
-		return 2
-	}
-	flags := flag.NewFlagSet("es state "+command, flag.ContinueOnError)
-	flags.SetOutput(stderr)
-	configPath := flags.String("config", "", "absolute path to ES config JSON")
-	read := addFlags(flags)
-	if err := flags.Parse(args[1:]); err != nil {
-		return 2
-	}
-	if flags.NArg() != 0 {
-		fmt.Fprintln(stderr, stateUsage)
-		return 2
-	}
-	work, err := read()
-	if err != nil {
-		fmt.Fprintf(stderr, "es state %s: %v\n", command, err)
-		return 2
-	}
-	cfg, err := config.Load(*configPath)
-	if err != nil {
-		fmt.Fprintf(stderr, "es state %s: load config: %v\n", command, err)
-		return 1
-	}
-	if err := work(context.Background(), cfg, stdout, stderr); err != nil {
-		fmt.Fprintf(stderr, "es state %s: %v\n", command, err)
-		return 1
-	}
-	return 0
+	return runCommand("es state", stateUsage, stateCommands, args, stdout, stderr)
 }
