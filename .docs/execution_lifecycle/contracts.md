@@ -2190,6 +2190,9 @@ The marker says how the workload ended:
   time limit stays `timed_out`, and gets at most the time a cancel leaves it.
 - The exit code alone does not tell the end: a workload can itself exit with
   `124` or `143`.
+- A workload has ended by itself once its first process has. The supervisor
+  waits for no background process, so the entrypoint has to: what a background
+  process had not written by then is missing from the result.
 - `exited` does not say that the work succeeded. A shell script ends by itself
   also when a program it started failed or was killed. For that, read the exit
   code in status and what the workload wrote.

@@ -28,6 +28,7 @@ func TestHowARunEndsIsDocumented(t *testing.T) {
 		"| `identity_lost` | was stopped because the identity helper ended | `1` | has no identity | 5 seconds |",
 		"- The first cause counts. A run that is cancelled while it finishes after its time limit stays `timed_out`, and gets at most the time a cancel leaves it.",
 		"- The exit code alone does not tell the end: a workload can itself exit with `124` or `143`.",
+		"- A workload has ended by itself once its first process has. The supervisor waits for no background process, so the entrypoint has to: what a background process had not written by then is missing from the result.",
 		"- `exited` does not say that the work succeeded. A shell script ends by itself also when a program it started failed or was killed. For that, read the exit code in status and what the workload wrote.",
 		"- The supervisor and Docker's init process count toward a run's process limit, with at most 20 processes and threads. The supervisor starts all it needs before the workload, so a workload that has used up the limit cannot keep it from stopping the run and handing the files back.",
 		"- On a cancel Nomad waits for the supervisor before it kills the container: 30 seconds on `agent/v1`, and Nomad's default of 5 seconds on the other two profiles, whose Nomad job stays as it was. The time to finish is shorter than that wait, so that the hand-back fits into the rest. If it does not fit, or the host's Nomad caps the wait (`max_kill_timeout`), the run ends without a marker.",
@@ -52,6 +53,9 @@ func TestHowARunEndsIsDocumented(t *testing.T) {
 		"| Invalid `allow_incomplete` query parameter | `result` | `400` | JSON | `invalid_request` |",
 		"| Incomplete result, asked for without `allow_incomplete=true` | `result` | `409` | JSON | `result_incomplete` |",
 		"| Run over without handing its files back | `result` | `409` | JSON | `result_lost` |",
+		"- successful result responses to preserve `application/gzip`, expose outcome evidence through `Execution-Substrate-Outcome-*` headers, and say how the workload ended in `Execution-Substrate-Workload-End` (section 9)",
+		"The marker then decides whether there is a result to retain.",
+		"Of the retained-internal metadata, only how the workload ended enters the public response envelope. Workload-authored files under `/execution/run/result` remain opaque bundle content; this is not a sanitization guarantee over those workload-authored bytes.",
 	)
 	for path, text := range map[string][]string{
 		".docs/execution_lifecycle/implementation.md": {
@@ -60,12 +64,14 @@ func TestHowARunEndsIsDocumented(t *testing.T) {
 			"- The shared ownership-normalization validator exposes two documented modes. Retention requires the marker, with `target_uid` and `target_gid` equal to the owner of the execution roots. The check of evidence beside an already retained result accepts that there is none, because an older ES retained results without a marker.",
 			"- Before that preflight, retention requires the ownership-normalization marker under `run/platform`. A missing marker is the error `errResultNotHandedBack`, which `Result` turns into `result_unavailable` or, once Nomad shows that the run is over, `result_lost`. Status and logs also retain, and only log a failure.",
 			"- `Result` refuses an incomplete result unless its caller asked for one (`ResultAllowingIncomplete`, the API's `allow_incomplete=true`). Every retained bundle carries its workload end, so the refusal and the `Execution-Substrate-Workload-End` header use the same authenticated value.",
+			"- `es/admission/writablestate_readiness_test.go` covers repo-local non-root writable-state readiness using owner-only temp-dir permissions as the future `es:es` stand-in, including submit-side staging, retained-result fail-closed behavior, successful, failed, lost, and canceled terminal-state staging semantics, repeat retained-result reads without staging mutation, preserved independent normalization evidence, pre-dispatch custody refusal without partial deletion, and the marker that retention requires, with its expected owner.",
 		},
 		".docs/standing_rules/execution_admission_and_custody.md": {
 			"- ES retains a result only with the supervisor's hand-back marker, which the supervisor writes after the last workload process is gone and the run's folders are handed back, however the run ended. The marker and the authenticated record say how the workload ended. An incomplete result, one whose workload did not end by itself or whose end was not recorded, is never handed out unless the request asks for it (`.docs/execution_lifecycle/contracts.md` section 9).",
 		},
 		".docs/supported_local_cp_consumer_runbook.md": {
 			"`result_incomplete` means that the run was stopped before it ended by itself, for example at its time limit or by a cancel, so its result may be incomplete. The message says how it ended, and `GET /v1/executions/{run_id}/result?allow_incomplete=true` returns what is there. `result_lost` means that the run is over and never handed its files back: no result can come, so submit the run again.",
+			"8. If retained result fetch fails, distinguish `result_unavailable` (not yet), `result_incomplete`, `result_lost` and `result_not_found`, then check whether the workload wrote result files under `/execution/run/result`.",
 		},
 		".docs/system_overview/contracts.md": {
 			"- ES reserves `/execution/run/result` as the current bounded workload-authored terminal result directory for the `static-script` slice, then stores non-empty terminal result contents as an opaque tar.gz bundle under `execution.results_root_dir`. It does so only once the supervisor has stopped every workload process and handed the files back, and it hands out an incomplete result only to a request that asks for it (`.docs/execution_lifecycle/contracts.md`, section 9).",
