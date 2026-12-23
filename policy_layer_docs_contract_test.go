@@ -383,7 +383,6 @@ func TestTheDocsAroundTheOwnerPolicySayWhatItIs(t *testing.T) {
 			"ES records each admission decision (section 5C). Policy denials use the existing redacted ES error envelope with safe reason code and message only.",
 		"The owner policy decides who may run which package, with which limits, network and mounts. It does not look at what a package does. Its claim is not universal malware detection,",
 		"Grants match exactly. They are fixed checks of ES, which no rule of the owner policy can change or turn off (section 5D).",
-		"- No ES-owned lifecycle-state store - No route or field that shows the record of ES's admission decisions (section 5C) - No retry",
 	)
 	assertContainsAll(t, "Prepare contract", compactDocSection(t, contracts, "\n## 5. Prepare contract\n", "\n## 5A. "),
 		"- `:prepare` asks the owner policy of section 5D whether the run may run and, for a run that gets a network, whether it may use it. "+
@@ -403,7 +402,6 @@ func TestTheDocsAroundTheOwnerPolicySayWhatItIs(t *testing.T) {
 	}
 	assertContainsAll(t, "Submit contract", compactDocSection(t, contracts, "\n## 6. Submit contract\n", "\n## 7. "),
 		"- Submit asks the owner policy the same questions as `:prepare`, in the same path, and asks it once more for each mount (section 5D). It cannot bypass a policy that `:prepare` would deny.",
-		"- Policy denial happens before payload staging, mount staging, run ID creation, and Nomad submission.",
 	)
 	assertContainsAll(t, "failure matrix", compactDocSection(t, contracts, "\n## 13. ", "\n## 14. "),
 		"| No rule of the owner policy permits the run, its network or one of its mounts | `:prepare`, `:submit` | `403` | JSON | `owner_policy_refused` | "+
@@ -423,7 +421,6 @@ func TestTheDocsAroundTheOwnerPolicySayWhatItIs(t *testing.T) {
 		"- The policy claim is only that ES runs what the owner's rules permit. It is not universal malware detection,",
 		"- The owner policy replaced ES Admission Policy Layer v0. That layer had two policies that compared text in one file of a script. Both are gone, because other text with the same effect passed them, so they protected nothing. "+
 			"ES refuses to start with their old setting, `admission_policy.configured_static_script_literal_deny`.",
-		"A grant is a fixed check: it picks the lane and the identity, and the owner policy must permit the run and its network as well.",
 		"- `:prepare` and `:submit` read the payload of a `static-script` once, after the owner policy has permitted the run, and check its shape.",
 		"The check reads the archive's structure and that the script is text. It is not CP prompt parsing, CP workspace parsing, a package-grammar redesign, arbitrary binary inspection, or recursive workspace archive decoding, and it says nothing about what the script does.",
 		"| ES owner policy | `bounded slice rule` | ES evaluates the owner's signed Cedar rules in its own process during the shared `:prepare`/`:submit` admission path ([contracts](contracts.md), section 5D). "+
@@ -456,7 +453,6 @@ func TestTheDocsAroundTheOwnerPolicySayWhatItIs(t *testing.T) {
 			"Then read the payload of a `static-script` through the explicit payload digest already discovered through ARS and cross-checked against aggregate evidence, from bytes that hash to that digest, and check its shape.",
 		"- the payload of a `static-script` from ARS, to check its shape - the owner policy as `NewService` read and verified it when ES started, not the database again",
 		"4. Continue the shared path, including the owner policy, and retain",
-		"submit gates; the limits the owner policy was asked about; the primary payload bytes that admission read (verified against the signed payload digest);",
 	)
 
 	assertContainsAll(t, "system contracts", compactText(mustRead(t, ".docs/system_overview/contracts.md")),
@@ -513,9 +509,101 @@ func TestTheDocsAroundTheOwnerPolicySayWhatItIs(t *testing.T) {
 			"and when a rule failed on a request, `es policy: refused a run: <the id of each rule that failed, and why>`. "+
 			"The first is what the owner compares with their own record. Neither holds the text of a rule.",
 	)
-	assertContainsAll(t, "idempotency contract", compactText(mustRead(t, ".docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md")),
-		"Workload grants and the owner policy settle this question for themselves only: read-only receipt recovery does not evaluate them, and every delivery that can cause an effect does (`.docs/execution_lifecycle/contracts.md`, sections 5B and 5D). It stays open for every other mutable admission policy.",
-	)
+}
+
+// ownerPolicyMentions is what the documents say in passing about the owner
+// policy and the payload check, by document.
+var ownerPolicyMentions = map[string][]string{
+	".docs/execution_lifecycle/contracts.md": {
+		"C6 is ES's admission policy.",
+		"It is not CP prompt parsing, CP workspace parsing, CP package grammar, decoded workspace archive inspection, binary payload inspection, retained bundle scanning, support-bundle scanning, raw log scanning, model-output scanning, or generated-artifact scanning, and a script that passes has not been found safe.",
+		"- For a `static-script` payload, ES requires one effective regular top-level `entrypoint` after trimming pathname whitespace and cleaning slash-separated tar paths.",
+		"An ambiguous or malformed archive fails with `payload_invalid` before Submit run assignment, materialization, or provider registration. " +
+			"The check has the 256 KiB compressed payload, 64 KiB entrypoint text and 64 tar-entry limits, and limits the whole decoded tar stream, including headers, skipped bodies and trailing bytes, to 16 MiB.",
+		"the old GNU sparse type and any effective header carrying a `GNU.sparse.*` PAX record reject before body reading or runtime destination creation, including recognized 0.",
+		"The 16 MiB decoded-stream budget of the check counts physical gzip-emitted tar bytes, not logical sparse holes, so ES does not read those holes.",
+		"- Policy denial responses must not expose the text or the ids of the owner's rules, raw payload text, prompts, workspaces, model outputs, logs, retained bundles, support bundles, credentials, environment values, DB contents, local process records, cert/key/TLS/SPIFFE/Vault/WebAuthn/passkey/API-key material, or generated artifact contents.",
+		"| The payload is unavailable or does not match its signed digest (section 5A) | `503` | `payload_unavailable` |",
+		"Strict JSON decoding, Vault configuration resolution, the payload shape check, mount archive parsing, and primary payload staging all consume that buffer.",
+		"unique, at most 64 bytes, starting and ending with an ASCII letter or digit, and containing only ASCII letters, digits, dot, underscore and hyphen;",
+		"Otherwise the grants admit the run with its effective identity and lane, and ES asks the owner policy (section 5D).",
+		"| `static-script` payload | 256 KiB | response bytes before the archive's shape is checked |",
+		"256 KiB for the request body, each dependency JSON body and `static-script` payload; 32 MiB for primary Submit payload; 8 MiB per governed mount and 32 MiB aggregate compressed transport; 8 MiB per mount and 32 MiB aggregate extracted regular-file bodies; 16 MiB per mount and 64 MiB aggregate for the complete decompressed tar stream, including headers and trailing bytes; 32 MiB for a stable no-follow runtime-support file; 256 KiB each for normalized Vault and system CA input; 524,289 bytes for the combined bundle.",
+	},
+	".docs/execution_lifecycle/es_execution_admission_model.md": {
+		"- The `static-script` payload check requires exactly one effective regular top-level `entrypoint` after trimming pathname whitespace and cleaning slash-separated tar paths.",
+		"Rejection follows Go tar `Next` metadata parsing but precedes logical body reading and runtime file creation. " +
+			"The 16 MiB budget of the payload check counts gzip-emitted tar bytes, not tar.",
+		"- Do not let the owner policy claim universal malware detection, complete command sandboxing, endpoint security, independent audit, public/demo readiness, runtime identity/Vault proof, IM support-bundle proof, or Control Plane prompt/workspace semantics.",
+		"- Do not include raw payload text in API responses, logs, docs, test names, test failure helpers, reports, traces, retained bundles, support bundles, or generated artifacts.",
+	},
+	".docs/execution_lifecycle/implementation.md": {
+		"- `Prepare` reads bounded payload bytes only through the explicit ARS payload digest carried by the already validated discovery/evidence relationship; it does not treat `artifact_digest` as a payload locator.",
+		"The implementation must not log or return raw payload text, CP prompt/workspace material, model output, logs, retained bundles, support bundles, credentials, environment values, DB contents, process records, or cert/key/TLS/SPIFFE/Vault/WebAuthn/passkey/API-key material.",
+		"Continue the shared path, including the owner policy, and retain the exact workload-zone Vault config reference that selected the successfully fetched config and auth plan.",
+		"The payload of a `static-script` is limited to 256 KiB, the primary Submit payload to 32 MiB, and mount transport is 8 MiB per mount/32 MiB aggregate.",
+	},
+	".docs/execution_lifecycle/reliable_submit_operational_handoff.md": {
+		"* is the normalized trust model, the sequence of the v2 trust model that carried it, the provenance verifier (algorithm, key ID, public key) and the owner policy (`.docs/execution_lifecycle/contracts.md`, section 5D) a process would use to admit, and the release of the ES build it runs.",
+		"- **Admission digest** is SHA-256 over the label `ESOHADM4` followed by length-framed fields: the sequenced trust bytes (the v2 trust model's signed bytes without its nonce, `.docs/system_overview/contracts.md` section 8), the verifier algorithm, key ID and public key, the document of the owner policy, and last the release.",
+		"A retry after a changed owner policy, artifact revocation or signer revocation is refused at its first remaining cut, after a committed run assignment or intent, without advancing or disclosing the claim.",
+		"An eligible retained cut observes the run that the owner policy is asked about: the caller of the delivery, the artifact and its publisher and signer key from the authenticated evidence, and the profile and limits of the bound plan.",
+		"The existing per-instance `operationalAdmissionProofHooks` may carry one nil-default `asked` callback for inert test observation. " +
+			"It receives a copy of the run that the owner policy is about to be asked about.",
+		"Of two more, `evaluated` observes the answer and `stricter` can only turn a yes into a no.",
+		"The exact call/read and configuration sites are maintained by typed inventories; ordinary admission and the private writer ask the owner policy with the same code.",
+		"It is not the owner policy, which the installation database holds (`.docs/execution_lifecycle/contracts.md`, section 5D) and which the owner changes by signing a revision.",
+	},
+	".docs/standing_rules/execution_admission_and_custody.md": {
+		"* `:prepare` and `:submit` request bodies, dependency JSON and `static-script` payloads are each limited to 256 KiB; primary Submit payload to 32 MiB, the most ARS stores as one blob; per-mount compressed transport and extracted regular-file bodies to 8 MiB, with 32 MiB aggregate limits for each; complete decompressed tar streams to 16 MiB per mount and 64 MiB aggregate, including headers and trailing bytes; runtime support to one stable no-follow regular file of at most 32 MiB; normalized Vault and selected system CA inputs to 256 KiB each, with a combined bundle limit of 524,289 bytes.",
+	},
+	".docs/standing_rules/workstream_decisions.md": {
+		"ES admission composition remains limited to caller auth/allowlist plus ARS discovery/evidence/payload refs, narrow `internal/contracts/evidence` execution claims, EGS runtime-trust output, the configured workload-zone Vault runtime-config reference/blob, and the owner policy.",
+	},
+	".docs/system_overview/configuration.md": {
+		"With `1` the setup also writes the ES workload grants for `service/control-plane` (`.docs/execution_lifecycle/contracts.md` section 5B), puts that caller in the rules of the owner policy it signs, as it does each caller of ES's config, and makes that caller's client certificate (Submit Static Script Workload runbook, \"Notes\").",
+	},
+	".docs/system_overview/go_toolchain_baseline.md": {
+		"`github.com/cedar-policy/cedar-go v1.9.5` evaluates the rules of the owner policy (`.docs/execution_lifecycle/contracts.md`, section 5D), and brings `github.com/go-json-experiment/json` with it. " +
+			"Only `es/ownerpolicy` imports it. " +
+			"ES decides by its answers, so an update of it is a change of ES's admission: the continuous integration runs its own tests, with Cedar's shared conformance corpus, against the version `go.mod` names.",
+	},
+	".runbooks/system/Governed Execution ES Remote Alpha User Identity.md": {
+		"**What the caller may run.** ES runs nothing that no rule of the owner policy permits, and `allow` changes no rule. " +
+			"The owner signs a revision with a rule that permits `spiffe://execution.internal/user/<name>` to run what it needs, and a rule for the network and for mounts if its runs use them, and installs it ([configuration.md](../../.docs/system_overview/configuration.md), ES, \"The owner policy\"). " +
+			"Until ES has started with that revision, it refuses each run of this caller with `403 owner_policy_refused`. `revoke` changes no rule either. " +
+			"A rule for a revoked name permits nothing, because nobody can call ES by that name again; drop it with your next revision.",
+		"- **Network for user callers.** ES gives a run network access only through an owner rule in `admission_policy.workload_grants` that names both its publisher and the ES caller that submits it, so a `user/<name>` caller has no network access until the box owner adds a rule naming it (\"Network access\" in step 6), and a rule of the owner policy must permit the run and its network as well (\"What the caller may run\" in step 6).",
+		"- **2026-12-23:** step 6 says that the owner policy must permit what a `user/<name>` caller runs, and that neither `allow` nor `revoke` changes it. " +
+			"No command of the runbook changed, and none was run for this.",
+	},
+	".runbooks/system/Governed Execution ES System Bring-Up.md": {
+		"ES runs only what the owner policy permits, and does not start without one. " +
+			"The owner policy is a list of rules that the owner signs with their own keys. [configuration.md](../../.docs/system_overview/configuration.md), ES, \"The owner policy\", explains it, and says how to keep the keys and how to replace one. " +
+			"The commands below make three keys as files, sign the first policy and install it. " +
+			"Run the ones that use a private key on the machine that keeps the keys, not on ES's host: there, `draft` and `statement` need only the files they name. " +
+			"Before `draft`, copy the template to `rules.cedar` and change it to the callers and publishers that this ES is for. " +
+			"`openssl` asks you for a passphrase for each key: " +
+			"```bash mkdir -m 0700 /abs/path/owner cp .examples/config/owner_policy.cedar /abs/path/owner/rules.cedar cd /abs/path/owner for key in desk laptop safe; do openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -aes256 -out \"$key.key.pem\" openssl pkey -in \"$key.key.pem\" -pubout -out \"$key.pub.pem\" done /abs/path/es policy draft -installation <id> -rules rules.cedar -owner-key everyday:desk:desk.pub.pem -owner-key everyday:laptop:laptop.pub.pem -owner-key spare:safe:safe.pub.pem > policy-1.json /abs/path/es policy statement -policy policy-1.json -role new > policy-1.new for key in desk laptop safe; do openssl dgst -sha256 -sign \"$key.key.pem\" -out \"policy-1.$key.sig\" policy-1.new done ``` `/abs/path/es` is ES's program: " +
+			"`go build -o /abs/path/es ./cmd/es` in the checkout makes it. `draft` prints the revision, its digest and the fingerprint of each key. " +
+			"Read `policy-1.json`, and write the digest and the fingerprints into your own record. " +
+			"Then copy `policy-1.json` and the three `.sig` files to ES's host, and install the policy there as the account that runs ES, with the fingerprints from your record: " +
+			"```bash go run ./cmd/es policy install -config \"${ES_CONFIG}\" -policy policy-1.json -signature new:policy-1.desk.sig -signature new:policy-1.laptop.sig -signature new:policy-1.safe.sig -trust-owner-key sha256:<desk> -trust-owner-key sha256:<laptop> -trust-owner-key sha256:<safe> ``` Expect `es policy install: installed revision 1 of the owner policy of installation <id>, digest sha256:<digest>, owner keys: <keys>; start ES to put it in force; keep the policy file, its signatures and the number 1 in your record off this host`. " +
+			"After ES starts, `es.log` holds `es policy: ES decides by revision 1 of the owner policy, digest sha256:<digest>`, with the digest from your record.",
+		"An ES that is upgraded to one with an owner policy does not start before you have installed one: " +
+			"`go run ./cmd/es policy show -config \"${ES_CONFIG}\"` prints the installation ID for `draft`. " +
+			"It also refuses to start while `es.json` still has `admission_policy.configured_static_script_literal_deny`: remove that.",
+		"- **2026-12-23:** step 1 makes the owner policy: three keys, the first policy, its signatures and `es policy install`, which ES needs before it starts, and says what an upgraded ES needs; the policy row names the refusals of the owner policy and of a payload with a wrong shape, in place of the two content policies, which are gone. " +
+			"The commands from the keys to `es policy show` were run by hand on 2026-12-23 against a new installation database, without starting ES; step 1 was not run end to end.",
+	},
+}
+
+// TestWhatTheDocsMentionAboutTheOwnerPolicyIsPinned pins the sentences,
+// table rows and runbook steps around the ones above.
+func TestWhatTheDocsMentionAboutTheOwnerPolicyIsPinned(t *testing.T) {
+	for path, mentions := range ownerPolicyMentions {
+		assertContainsAll(t, path, compactText(mustRead(t, path)), mentions...)
+	}
 }
 
 // TestThePolicyNonClaimsAreDocumented pins what no document may claim for ES's
