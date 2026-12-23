@@ -1569,3 +1569,38 @@ func TestStateDirIsOptionalAndOutsideTheExecutionRoots(t *testing.T) {
 		t.Fatalf("control: a sibling whose name starts with a root's name: %v", err)
 	}
 }
+
+func TestSignerVerifierConfigValidateRejectsWrongPublicKeyLength(t *testing.T) {
+	const field = "verification.provenance"
+	const wantErr = field + ".public_key_hex must be a 32-byte Ed25519 public key"
+
+	control := validTestSignerVerifierConfig()
+	if err := control.Validate(field); err != nil {
+		t.Fatalf("control: valid signer verifier config rejected: %v", err)
+	}
+
+	tests := []struct {
+		name         string
+		publicKeyHex string
+	}{
+		{
+			name:         "33-byte key",
+			publicKeyHex: testVerificationPublicKeyHex + "00",
+		},
+		{
+			name:         "31-byte key",
+			publicKeyHex: testVerificationPublicKeyHex[:(ed25519.PublicKeySize-1)*2],
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := validTestSignerVerifierConfig()
+			cfg.PublicKeyHex = tt.publicKeyHex
+			err := cfg.Validate(field)
+			if err == nil || err.Error() != wantErr {
+				t.Fatalf("Validate(%q) = %v, want %q", field, err, wantErr)
+			}
+		})
+	}
+}
