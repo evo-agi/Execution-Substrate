@@ -15,11 +15,9 @@ import (
 // (.docs/system_overview/configuration.md, ES, "state"). Every folder above
 // state.dir must belong to root or to ES's user, so the folder is not in
 // the operator's proof folder: it is <SUPPORTED_LOCAL_ES_STATE_PARENT>/
-// <proof-id>/es-state, /run/execution-substrate/supported-local by default,
-// and the proof wrapper names the same parent to setup and to both of its
-// cleanups. The function runs here with stand-ins for go, sudo and the es
-// tool it builds, and a mkdir that records its arguments before it runs the
-// real one. Root makes the parents 0755 whatever the caller's umask, and the
+// <proof-id>/es-state, /run/execution-substrate/supported-local by default.
+// The function runs here with stand-ins for go, sudo and the es tool it
+// builds, and a mkdir that records its arguments before it runs the real one. Root makes the parents 0755 whatever the caller's umask, and the
 // folder itself new: a folder or a link already at its name, or a parent
 // that is not a clean absolute path, stops setup before anything is made.
 func TestSupportedLocalSetupCreatesTheInstallationDatabase(t *testing.T) {
@@ -34,7 +32,7 @@ func TestSupportedLocalSetupCreatesTheInstallationDatabase(t *testing.T) {
 	for _, pin := range []string{
 		`ES_STATE_PARENT="${SUPPORTED_LOCAL_ES_STATE_PARENT:-` + parentDefault + `}"` + "\n",
 		"    \"${SUPPORTED_LOCAL_NOMAD_SERVER_SPKI_SHA256}\" \\\n    \"${ES_STATE_PARENT}/${PROOF_ID}/es-state\"\nimport hashlib\n",
-		"es_state_dir = sys.argv[34]\n",
+		"es_state_dir = sys.argv[30]\n",
 		`    "state": {"dir": es_state_dir},` + "\n",
 	} {
 		if strings.Count(setup, pin) != 1 {
@@ -47,33 +45,6 @@ func TestSupportedLocalSetupCreatesTheInstallationDatabase(t *testing.T) {
 	env := strings.Index(setup, "  write_env_file \"${PROOF_DIR}/env.sh\"\n")
 	if rendered < 0 || checked < rendered || created < checked || env < created || strings.Count(setup, "create_supported_local_es_state \"") != 1 {
 		t.Fatalf("setup does not create the installation database once, after the checked configs and before the env file: %d %d %d %d", rendered, checked, created, env)
-	}
-	cleanup, err := os.ReadFile(filepath.Join(repo, "scripts", "internal", "supported_local_proof_cleanup.sh"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	wrapper, err := os.ReadFile(filepath.Join(repo, "scripts", "73_supported_local_proof.sh"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, pins := range map[string]struct {
-		text string
-		want []string
-	}{
-		"the stale cleanup": {string(cleanup), []string{`ES_STATE_PARENT="${SUPPORTED_LOCAL_ES_STATE_PARENT:-` + parentDefault + `}"` + "\n"}},
-		"the proof wrapper": {string(wrapper), []string{
-			`SUPPORTED_LOCAL_GUEST_ES_STATE_PARENT="` + parentDefault + `"` + "\n",
-			"    \"SUPPORTED_LOCAL_PROOF_ID=${SUPPORTED_LOCAL_PROOF_ID}\"\n    \"SUPPORTED_LOCAL_ES_STATE_PARENT=${SUPPORTED_LOCAL_GUEST_ES_STATE_PARENT}\"\n",
-			"      \"SUPPORTED_LOCAL_PROOF_DIR=${SUPPORTED_LOCAL_GUEST_PROOF_DIR}\" \\\n      \"SUPPORTED_LOCAL_ES_STATE_PARENT=${SUPPORTED_LOCAL_GUEST_ES_STATE_PARENT}\" \\\n    bash -s -- cleanup-stale ",
-			"      GUEST_ES_STATE_DIR=\"${SUPPORTED_LOCAL_GUEST_ES_STATE_PARENT}/${SUPPORTED_LOCAL_PROOF_ID}\" \\\n",
-			"remove_path \"$GUEST_ES_STATE_DIR\"\nremove_path \"$GUEST_PROOF_DIR\"\n",
-		}},
-	} {
-		for _, pin := range pins.want {
-			if strings.Count(pins.text, pin) != 1 {
-				t.Fatalf("%s does not hold %q once", name, pin)
-			}
-		}
 	}
 	version := regexp.MustCompile(`(?m)^GO_REQUIRED_VERSION="([^"]+)"$`).FindStringSubmatch(setup)
 	if version == nil {

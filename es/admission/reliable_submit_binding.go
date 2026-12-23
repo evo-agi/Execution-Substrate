@@ -157,7 +157,9 @@ func buildReliableSubmitAdmissionBinding(resolved resolvedExecution, family reli
 		{category: reliablesubmit.EffectivePlanCategoryCommandAndArgv, complete: bindingCommandValid(resolved)},
 		{category: reliablesubmit.EffectivePlanCategoryEnvironmentAdditions, complete: bindingEnvironmentValid(resolved)},
 		{category: reliablesubmit.EffectivePlanCategoryMounts, complete: bindingMountsValid(resolved)},
-		{category: reliablesubmit.EffectivePlanCategoryNetworkPosture, complete: bindingNetworkValid(resolved)},
+		// The admitted network-access flag is a plain boolean: both values
+		// are concrete.
+		{category: reliablesubmit.EffectivePlanCategoryNetworkPosture, complete: true},
 		{category: reliablesubmit.EffectivePlanCategoryAuthorityHandoffApplicability, complete: bindingAuthorityValid(resolved)},
 	}
 	for _, check := range checks {
@@ -269,7 +271,7 @@ func bindingProfileValid(resolved resolvedExecution) bool {
 		profile.name != resolved.plan.authority.runtimeProfileName {
 		return false
 	}
-	return profile.name == runtimeProfileDefaultStaticScript || profile.name == runtimeProfileControlPlaneNormalShell
+	return profile.name == runtimeProfileDefaultStaticScript
 }
 
 func bindingExactDigest(value string) bool {
@@ -329,22 +331,6 @@ func bindingEnvironmentValid(resolved resolvedExecution) bool {
 	if auth.trustMaterial.workloadTLSBundle && env["SSL_CERT_FILE"] != executionRuntimePlatformDir+"/"+executionWorkloadTLSBundleName {
 		return false
 	}
-	location := auth.codexCredential
-	for key, expected := range map[string]string{
-		codexCLIPathEnvKey:                    location.cliPath,
-		codexCredentialSourceEnvKey:           location.credentialSource,
-		codexCredentialVaultSecretPathEnvKey:  location.vaultSecretPath,
-		codexCredentialVaultSecretFieldEnvKey: location.vaultSecretField,
-	} {
-		value, exists := env[key]
-		if location.applicable {
-			if !exists || value != expected {
-				return false
-			}
-		} else if exists {
-			return false
-		}
-	}
 	return true
 }
 
@@ -397,10 +383,6 @@ func bindingMountsValid(resolved resolvedExecution) bool {
 	return true
 }
 
-func bindingNetworkValid(resolved resolvedExecution) bool {
-	return resolved.plan.runtimeProfile.name != runtimeProfileControlPlaneNormalShell || resolved.plan.networkAccess
-}
-
 func bindingAuthorityValid(resolved resolvedExecution) bool {
 	auth := resolved.plan.authority
 	if auth.runtimeProfileName != resolved.plan.runtimeProfile.name || !bindingExactDigest(auth.workloadZoneVaultConfigDigest) ||
@@ -413,17 +395,7 @@ func bindingAuthorityValid(resolved resolvedExecution) bool {
 		auth.workloadVault.jwtAudience != strings.TrimSpace(auth.workloadVault.jwtAudience) {
 		return false
 	}
-	location := auth.codexCredential
-	if !location.applicable {
-		return location.cliPath == "" && location.credentialSource == "" && location.vaultSecretPath == "" && location.vaultSecretField == "" &&
-			resolved.plan.runtimeProfile.name != runtimeProfileControlPlaneNormalShell
-	}
-	return resolved.plan.runtimeProfile.name == runtimeProfileControlPlaneNormalShell &&
-		location.credentialSource == codexCredentialSourceWorkloadVault &&
-		strings.TrimSpace(location.cliPath) != "" && strings.TrimSpace(location.vaultSecretPath) != "" && strings.TrimSpace(location.vaultSecretField) != "" &&
-		location.cliPath == strings.TrimSpace(location.cliPath) &&
-		location.vaultSecretPath == strings.TrimSpace(location.vaultSecretPath) &&
-		location.vaultSecretField == strings.TrimSpace(location.vaultSecretField)
+	return true
 }
 
 func bindingSupportValid(resolved resolvedExecution) bool {

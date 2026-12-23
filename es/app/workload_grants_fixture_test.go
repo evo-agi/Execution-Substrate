@@ -1,7 +1,6 @@
 package app_test
 
 import (
-	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -19,9 +18,8 @@ import (
 // (.docs/system_overview/configuration.md). For each <prefix> in
 // esAllowedPrefixes, ES's caller allowlist, the principal
 // spiffe://execution.internal/<prefix> gets the lane unrestricted for the
-// static-script runs it published and calls itself, on both runtime
-// profiles, signed with signerKeyID, the key ES verifies artifact evidence
-// with. ES admits a run that requests the network only with a grant that
+// static-script runs it published and calls itself, signed with
+// signerKeyID, the key ES verifies artifact evidence with. ES admits a run that requests the network only with a grant that
 // names its publisher and its caller.
 func todaysWorkloadGrants(esAllowedPrefixes []string, signerKeyID string) *esconfig.AdmissionPolicyConfig {
 	reaches := true
@@ -29,20 +27,15 @@ func todaysWorkloadGrants(esAllowedPrefixes []string, signerKeyID string) *escon
 		EgressLanes: []esconfig.WorkloadEgressLaneConfig{{Name: esconfig.WorkloadEgressLaneUnrestricted, ReachesWorkloadVault: &reaches}},
 	}
 	for _, prefix := range esAllowedPrefixes {
-		for _, profile := range []struct{ id, name string }{
-			{"default", esconfig.WorkloadGrantRuntimeProfileDefault},
-			{"normal-shell", esconfig.WorkloadGrantRuntimeProfileControlPlaneNormalShell},
-		} {
-			grants.Rules = append(grants.Rules, esconfig.WorkloadGrantRuleConfig{
-				ID:                 fmt.Sprintf("%s-%s", strings.ReplaceAll(prefix, "/", "-"), profile.id),
-				PublisherPrincipal: "spiffe://execution.internal/" + prefix,
-				CallerPrincipal:    "spiffe://execution.internal/" + prefix,
-				SignerKeyID:        signerKeyID,
-				ArtifactType:       "static-script",
-				RuntimeProfile:     profile.name,
-				EgressLane:         esconfig.WorkloadEgressLaneUnrestricted,
-			})
-		}
+		grants.Rules = append(grants.Rules, esconfig.WorkloadGrantRuleConfig{
+			ID:                 strings.ReplaceAll(prefix, "/", "-") + "-default",
+			PublisherPrincipal: "spiffe://execution.internal/" + prefix,
+			CallerPrincipal:    "spiffe://execution.internal/" + prefix,
+			SignerKeyID:        signerKeyID,
+			ArtifactType:       "static-script",
+			RuntimeProfile:     esconfig.WorkloadGrantRuntimeProfileDefault,
+			EgressLane:         esconfig.WorkloadEgressLaneUnrestricted,
+		})
 	}
 	return &esconfig.AdmissionPolicyConfig{WorkloadGrants: grants}
 }

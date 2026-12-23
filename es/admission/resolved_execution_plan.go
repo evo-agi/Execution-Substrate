@@ -32,11 +32,6 @@ type submitConfigSnapshot struct {
 	runtimeIdentityTmpfsSize   int64
 	runtimeSupportBinary       string
 	spireWorkloadAPISocketPath string
-	controlPlaneEnabled        bool
-	controlPlaneImage          string
-	controlPlaneCodexCLIPath   string
-	controlPlaneVaultPath      string
-	controlPlaneVaultField     string
 	datacenter                 string
 }
 
@@ -107,19 +102,9 @@ type resolvedJobEnvelope struct {
 	reschedulePolicy resolvedReschedulePolicy
 }
 
-type resolvedCodexCredentialLocation struct {
-	privateExecutionValue
-	applicable       bool
-	cliPath          string
-	credentialSource string
-	vaultSecretPath  string
-	vaultSecretField string
-}
-
 type resolvedAuthorityPlan struct {
 	privateExecutionValue
 	runtimeProfileName            string
-	codexCredential               resolvedCodexCredentialLocation
 	workloadVault                 resolvedWorkloadVaultPlan
 	workloadZoneVaultConfigDigest string
 	trustMaterial                 stagedWorkloadTrustMaterial
@@ -316,7 +301,6 @@ func snapshotRuntimeTrustModel(model egscontract.RuntimeTrustPolicy) egscontract
 }
 
 func newSubmitConfigSnapshot(cfg esconfig.Config) submitConfigSnapshot {
-	profile := cfg.Execution.RuntimeProfiles.ControlPlaneNormalShell
 	return submitConfigSnapshot{
 		stagingRootDir:             cfg.Execution.StagingRootDir,
 		resultsRootDir:             cfg.Execution.ResultsRootDir,
@@ -324,11 +308,6 @@ func newSubmitConfigSnapshot(cfg esconfig.Config) submitConfigSnapshot {
 		runtimeIdentityTmpfsSize:   cfg.Execution.EffectiveRuntimeIdentityTmpfsSize(),
 		runtimeSupportBinary:       cfg.Execution.RuntimeSupportBinary,
 		spireWorkloadAPISocketPath: cfg.Execution.SPIREWorkloadAPISocketPath,
-		controlPlaneEnabled:        profile.Enabled,
-		controlPlaneImage:          profile.Image,
-		controlPlaneCodexCLIPath:   profile.CodexCLIPath,
-		controlPlaneVaultPath:      profile.CredentialVaultSecretPath,
-		controlPlaneVaultField:     profile.CredentialVaultSecretField,
 		datacenter:                 cfg.Nomad.Datacenter,
 	}
 }
@@ -337,15 +316,6 @@ func (snapshot submitConfigSnapshot) executionConfig() esconfig.ExecutionConfig 
 	return esconfig.ExecutionConfig{
 		BaseImage:                snapshot.baseImage,
 		RuntimeIdentityTmpfsSize: snapshot.runtimeIdentityTmpfsSize,
-		RuntimeProfiles: esconfig.RuntimeProfilesConfig{
-			ControlPlaneNormalShell: esconfig.ControlPlaneNormalShellProfileConfig{
-				Enabled:                    snapshot.controlPlaneEnabled,
-				Image:                      snapshot.controlPlaneImage,
-				CodexCLIPath:               snapshot.controlPlaneCodexCLIPath,
-				CredentialVaultSecretPath:  snapshot.controlPlaneVaultPath,
-				CredentialVaultSecretField: snapshot.controlPlaneVaultField,
-			},
-		},
 	}
 }
 
@@ -478,7 +448,7 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 			Message: "only docker target_platform is supported in this execution slice",
 		}
 	}
-	runtimeProfile, profileErr := resolveExecutionRuntimeProfile(config.executionConfig(), prepared.admittedRequest, prepared.artifact)
+	runtimeProfile, profileErr := resolveExecutionRuntimeProfile(config.executionConfig(), prepared.admittedRequest)
 	if profileErr != nil {
 		return resolvedExecution{}, profileErr
 	}
@@ -562,7 +532,6 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 	}
 	authority := resolvedAuthorityPlan{
 		runtimeProfileName:            profile.name,
-		codexCredential:               resolveCodexCredentialLocation(runtimeProfile.env),
 		workloadVault:                 workloadVault,
 		workloadZoneVaultConfigDigest: strings.TrimSpace(prepared.workloadZoneVaultConfigRef.Digest),
 		trustMaterial:                 trustFlags,
@@ -581,7 +550,6 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 		runtimeCommand:          newResolvedRuntimeCommand(prepared.admittedRequest.Invocation.Argv, prepared.admittedRequest.TimeoutSeconds),
 		semanticEnvironment: resolvedSemanticRuntimeEnvironment(
 			prepared.admittedRequest.Invocation.Env,
-			runtimeProfile.env,
 			prepared.admittedRequest.Invocation.ArtifactDigest,
 			workloadVault,
 			trustFlags,
@@ -687,12 +655,9 @@ func validateResolvedExecutionMaterialBudget(facts resolvedMaterialFacts) error 
 	return nil
 }
 
-func resolvedSemanticRuntimeEnvironment(invocation map[string]string, profileEnvironment map[string]string, artifactDigest string, vault resolvedWorkloadVaultPlan, trust stagedWorkloadTrustMaterial) map[string]string {
-	environment := make(map[string]string, len(invocation)+len(profileEnvironment)+13)
+func resolvedSemanticRuntimeEnvironment(invocation map[string]string, artifactDigest string, vault resolvedWorkloadVaultPlan, trust stagedWorkloadTrustMaterial) map[string]string {
+	environment := make(map[string]string, len(invocation)+13)
 	for key, value := range invocation {
-		environment[key] = value
-	}
-	for key, value := range profileEnvironment {
 		environment[key] = value
 	}
 	environment["EXEC_ARTIFACT_DIGEST"] = artifactDigest

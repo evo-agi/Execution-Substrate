@@ -17,9 +17,8 @@ import (
 )
 
 var intentionalGeneratedArtifacts = map[string]string{
-	".examples/control_plane_normal_shell_runtime/dist/control_plane_normal_shell_runtime.tar.gz": "non-authoritative fixture",
-	".examples/execution_loop/artifacts/static-script-success.tar.gz":                             "non-authoritative fixture",
-	".examples/runtime_identity_reference/dist/runtime_identity_reference.tar.gz":                 "non-authoritative fixture",
+	".examples/execution_loop/artifacts/static-script-success.tar.gz":             "non-authoritative fixture",
+	".examples/runtime_identity_reference/dist/runtime_identity_reference.tar.gz": "non-authoritative fixture",
 	".out/Dockerfile": "temporary compatibility edge; generated projection",
 }
 
@@ -132,7 +131,6 @@ func TestArtifactHygieneDocumentationClassifiesIntentionalFixtures(t *testing.T)
 		"Generated or proof artifacts are evidence/projection/diagnostics only.",
 		"not hidden runtime authority",
 		".examples/execution_loop/artifacts/static-script-success.tar.gz",
-		".examples/control_plane_normal_shell_runtime/dist/control_plane_normal_shell_runtime.tar.gz",
 		".examples/runtime_identity_reference/dist/runtime_identity_reference.tar.gz",
 		".out/Dockerfile",
 		"non-authoritative fixture",

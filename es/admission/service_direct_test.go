@@ -247,7 +247,7 @@ generate_supported_local_signing_keys "$SUPPORTED_LOCAL_PROOF_DIR"`, "bash", scr
 		command := exec.Command("/bin/bash", "-c", `source "$1"
 SUPPORTED_LOCAL_NOMAD_SERVER_SPKI_SHA256="$TEST_NOMAD_PIN"
 preflight_supported_local_setup_retained_result_auth
-write_runtime_blob_and_configs "$SUPPORTED_LOCAL_PROOF_DIR" "https://127.0.0.1:18460" "jwt" "service_execution" "vault" "execution-substrate/control-plane-normal-shell:supported-local" "/usr/local/bin/codex" "proof-secrets/data/codex-runtime-profile" "api_key"
+write_runtime_blob_and_configs "$SUPPORTED_LOCAL_PROOF_DIR" "https://127.0.0.1:18460" "jwt" "service_execution" "vault"
 write_env_file "$SUPPORTED_LOCAL_PROOF_DIR/env.sh"`, "bash", script)
 		command.Env = append(os.Environ(),
 			"SUPPORTED_LOCAL_PROOF_DIR="+proofDir,

@@ -33,9 +33,8 @@ func TestReadinessReportsWorkloadEgressUnrestricted(t *testing.T) {
 		file  string
 		rules string
 	}{
-		{"es.json", "2"},
-		{"es.operator_and_control_plane.json", "4"},
-		{"es.configured_literal_policy_demo.json", "2"},
+		{"es.json", "1"},
+		{"es.configured_literal_policy_demo.json", "1"},
 	} {
 		output, err := runWorkloadEgressLine(t, filepath.Join(repoRoot, ".examples", "config", example.file))
 		if err != nil || !strings.HasPrefix(output, "workload_egress_unrestricted=true ("+example.rules+" workload grant rule(s) give the egress lane unrestricted") {
@@ -59,7 +58,16 @@ func TestReadinessReportsWorkloadEgressUnrestricted(t *testing.T) {
 		}
 	}
 
-	path := writeJSONConfigFile(t, rootDir, "rules-not-a-list.json", map[string]any{
+	path := writeJSONConfigFile(t, rootDir, "three-rules-two-unrestricted.json", map[string]any{
+		"admission_policy": map[string]any{"workload_grants": map[string]any{"rules": []any{
+			map[string]any{"egress_lane": "unrestricted"}, map[string]any{"egress_lane": "another"}, map[string]any{"egress_lane": "unrestricted"},
+		}}},
+	})
+	if output, err := runWorkloadEgressLine(t, path); err != nil || !strings.HasPrefix(output, "workload_egress_unrestricted=true (2 workload grant rule(s)") {
+		t.Errorf("two of three rules give the lane: %v %q", err, output)
+	}
+
+	path = writeJSONConfigFile(t, rootDir, "rules-not-a-list.json", map[string]any{
 		"admission_policy": map[string]any{"workload_grants": map[string]any{"rules": "unrestricted"}},
 	})
 	if output, err := runWorkloadEgressLine(t, path); err == nil || !strings.Contains(output, "admission_policy.workload_grants.rules must be a list") {

@@ -298,7 +298,7 @@ func TestAHandlerCannotChangeTheCallerOfItsConnection(t *testing.T) {
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 		URIs:                  []*url.URL{mustURL(t, "spiffe://execution.internal/operator/local")},
 	}, leafKey, &root)
-	const forged = `{"TLS":{"VerifiedChains":[[{"URIs":[{"Scheme":"spiffe","Host":"execution.internal","Path":"/service/control-plane"}]}]]}}`
+	const forged = `{"TLS":{"VerifiedChains":[[{"URIs":[{"Scheme":"spiffe","Host":"execution.internal","Path":"/service/release-bot"}]}]]}}`
 	before := func(t *testing.T, r *http.Request) {
 		if r.TLS != nil {
 			t.Errorf("the request carries the connection's TLS state")
@@ -309,7 +309,7 @@ func TestAHandlerCannotChangeTheCallerOfItsConnection(t *testing.T) {
 		if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.VerifiedChains[0]) == 0 {
 			t.Fatalf("the decoded request has no verified chain")
 		}
-		r.TLS.VerifiedChains[0][0].URIs = []*url.URL{{Scheme: "spiffe", Host: "execution.internal", Path: "/service/control-plane"}}
+		r.TLS.VerifiedChains[0][0].URIs = []*url.URL{{Scheme: "spiffe", Host: "execution.internal", Path: "/service/release-bot"}}
 	}
 	status, body := serveMutualTLSWith(t, root, [][]byte{leaf.der}, leafKey, true, http.Header{"X-Forged": {forged}}, before)
 	if status != http.StatusOK || body != "spiffe://execution.internal/operator/local" {

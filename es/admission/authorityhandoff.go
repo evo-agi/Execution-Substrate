@@ -16,7 +16,6 @@ const (
 	executionAuthorityEvidenceIdentityHandoff            = "submitted_runtime_environment"
 	executionAuthorityEvidenceWorkloadVault              = "submitted_runtime_environment"
 	executionAuthorityEvidenceRuntimeConfigRefs          = "submitted_runtime_metadata"
-	executionAuthorityEvidenceCodexCredentialLocation    = "submitted_runtime_environment"
 
 	executionAuthorityMetadataSchemaKey                  = "execution_substrate.authority_handoff.schema"
 	executionAuthorityMetadataSchemaVersion              = "v1"
@@ -27,7 +26,6 @@ const (
 type executionAuthorityHandoffProjection struct {
 	privateExecutionValue
 	runtimeProfileName            string
-	codexCredential               resolvedCodexCredentialLocation
 	runtimeIdentity               runtimeIdentityHandoff
 	workloadVault                 resolvedWorkloadVaultPlan
 	workloadZoneVaultConfigDigest string
@@ -53,7 +51,6 @@ func newExecutionAuthorityHandoffProjection(
 	}
 	return executionAuthorityHandoffProjection{
 		runtimeProfileName: runtimeProfileName,
-		codexCredential:    resolveCodexCredentialLocation(runtimeProfile.env),
 		runtimeIdentity: runtimeIdentityHandoff{
 			endpointEnvKey: strings.TrimSpace(runtimeIdentity.endpointEnvKey),
 			endpointURI:    strings.TrimSpace(runtimeIdentity.endpointURI),
@@ -73,7 +70,6 @@ func newExecutionAuthorityHandoffProjection(
 func newExecutionAuthorityHandoffProjectionFromResolvedPlan(plan resolvedAuthorityPlan, runtimeIdentity runtimeIdentityHandoff) executionAuthorityHandoffProjection {
 	return executionAuthorityHandoffProjection{
 		runtimeProfileName: plan.runtimeProfileName,
-		codexCredential:    plan.codexCredential,
 		runtimeIdentity: runtimeIdentityHandoff{
 			endpointEnvKey: strings.TrimSpace(runtimeIdentity.endpointEnvKey),
 			endpointURI:    strings.TrimSpace(runtimeIdentity.endpointURI),
@@ -101,7 +97,7 @@ func buildResolvedExecutionAuthorityHandoff(projection executionAuthorityHandoff
 		workloadVault.TLSBundlePath = executionRuntimePlatformDir + "/" + executionWorkloadTLSBundleName
 	}
 
-	result := ExecutionAuthorityHandoff{
+	return ExecutionAuthorityHandoff{
 		AuthorityPath: executionAuthorityPathWorkloadVault,
 		RuntimeProfile: ExecutionAuthorityRuntimeProfile{
 			Name: projection.runtimeProfileName,
@@ -126,12 +122,6 @@ func buildResolvedExecutionAuthorityHandoff(projection executionAuthorityHandoff
 			RuntimeConfigRefs: executionAuthorityEvidenceRuntimeConfigRefs,
 		},
 	}
-
-	if codex := executionAuthorityCodexCredential(projection.codexCredential); codex != nil {
-		result.CodexCredentialLocation = codex
-		result.Evidence.CodexCredentialLocation = executionAuthorityEvidenceCodexCredentialLocation
-	}
-	return result
 }
 
 func buildExecutionAuthorityHandoff(
@@ -148,32 +138,6 @@ func buildExecutionAuthorityHandoff(
 		workloadZoneVaultConfigDigest,
 		trustMaterial,
 	))
-}
-
-func resolveCodexCredentialLocation(environment map[string]string) resolvedCodexCredentialLocation {
-	source := strings.TrimSpace(environment[codexCredentialSourceEnvKey])
-	if source == "" {
-		return resolvedCodexCredentialLocation{}
-	}
-	return resolvedCodexCredentialLocation{
-		applicable:       true,
-		cliPath:          strings.TrimSpace(environment[codexCLIPathEnvKey]),
-		credentialSource: source,
-		vaultSecretPath:  strings.TrimSpace(environment[codexCredentialVaultSecretPathEnvKey]),
-		vaultSecretField: strings.TrimSpace(environment[codexCredentialVaultSecretFieldEnvKey]),
-	}
-}
-
-func executionAuthorityCodexCredential(location resolvedCodexCredentialLocation) *ExecutionAuthorityCodexCredential {
-	if !location.applicable {
-		return nil
-	}
-	return &ExecutionAuthorityCodexCredential{
-		CLIPath:          location.cliPath,
-		CredentialSource: location.credentialSource,
-		VaultSecretPath:  location.vaultSecretPath,
-		VaultSecretField: location.vaultSecretField,
-	}
 }
 
 func executionAuthorityMetadata(projection executionAuthorityMetadataProjection) map[string]any {
@@ -196,17 +160,8 @@ func executionAuthorityHandoffFromSubmittedRuntimeSpec(runtimeProfileName string
 		return nil, false
 	}
 
-	runtimeProfile := executionRuntimeProfile{
-		name: strings.TrimSpace(runtimeProfileName),
-		env: map[string]string{
-			codexCLIPathEnvKey:                    strings.TrimSpace(env[codexCLIPathEnvKey]),
-			codexCredentialSourceEnvKey:           strings.TrimSpace(env[codexCredentialSourceEnvKey]),
-			codexCredentialVaultSecretPathEnvKey:  strings.TrimSpace(env[codexCredentialVaultSecretPathEnvKey]),
-			codexCredentialVaultSecretFieldEnvKey: strings.TrimSpace(env[codexCredentialVaultSecretFieldEnvKey]),
-		},
-	}
 	handoff := buildResolvedExecutionAuthorityHandoff(newExecutionAuthorityHandoffProjection(
-		runtimeProfile,
+		executionRuntimeProfile{name: strings.TrimSpace(runtimeProfileName)},
 		runtimeIdentityHandoff{
 			endpointEnvKey: runtimeIdentityEndpointEnvKey,
 			endpointURI:    strings.TrimSpace(env[runtimeIdentityEndpointEnvKey]),

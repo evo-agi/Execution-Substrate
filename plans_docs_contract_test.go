@@ -549,9 +549,8 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 			"The strict legacy decoder rejects a structural `reliable_submit` body, even when a schema string alone is supplied.",
 			"mode defaults to async, timeout to zero, and omitted CPU/memory to 10/128.",
 		}},
-		{standingAdmissionRulesPath, "Review-09 proof-artifact collection", []string{
-			"The selected repair collects only explicitly classified top-level proof evidence, records a deterministic relative-path and SHA-256 manifest, uses a private `0700` host proof directory",
-			"The proof collector is evidence projection, not ES, Nomad, Vault, SPIRE, result-auth, or cleanup authority.",
+		{standingAdmissionRulesPath, "Supported-local proof wrapper, retired", []string{
+			"so it collects only named, classified evidence files and never the workspace.",
 		}},
 		{standingAdmissionRulesPath, "B2 provider response limits", []string{
 			"Submit registration, projected-allocation list, and allocation-detail JSON use the existing 256 KiB transport boundary and one compatible JSON document",
@@ -717,11 +716,9 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 			"no supplemental groups that collapse the helper/workload boundary",
 			"That runtime narrowing is part of the claim-preserving slice boundary, not an accidental compatibility gap.",
 		}},
-		{standingWorkstreamsPath, "Workstream F credential flow, normal-shell profile and supported host", []string{
+		{standingWorkstreamsPath, "Workstream F credential flow and supported host", []string{
 			"Useful credential flow is now proved on top of slice `1A` and slice `1B`:",
 			"the slice still avoids platform-owned Vault token brokerage",
-			"The bounded `control-plane-normal-shell/v1` runtime profile builds on that same identity boundary:",
-			"the proof intentionally does not prove real upstream Codex service behavior because this repo cannot own a non-sensitive production Codex credential or external Codex service availability",
 			"The supported-host follow-through after that credential-flow proof is now landed in bounded form:",
 			"distinguish supported, bounded-fallback, and unsupported substrate states in operator output and runbooks",
 		}},

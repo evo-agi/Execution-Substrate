@@ -9,28 +9,21 @@ import (
 )
 
 const (
-	runtimeProfileAnnotationKey           = "execution_substrate.runtime_profile"
-	runtimeProfileDefaultStaticScript     = "static-script/default"
-	runtimeProfileControlPlaneNormalShell = "control-plane-normal-shell/v1"
-	codexCredentialSourceWorkloadVault    = "workload_vault"
-	codexCLIPathEnvKey                    = "EXEC_CODEX_CLI_PATH"
-	codexCredentialSourceEnvKey           = "EXEC_CODEX_CREDENTIAL_SOURCE"
-	codexCredentialVaultSecretPathEnvKey  = "EXEC_CODEX_CREDENTIAL_VAULT_SECRET_PATH"
-	codexCredentialVaultSecretFieldEnvKey = "EXEC_CODEX_CREDENTIAL_VAULT_SECRET_FIELD"
+	runtimeProfileAnnotationKey       = "execution_substrate.runtime_profile"
+	runtimeProfileDefaultStaticScript = "static-script/default"
 )
 
 type executionRuntimeProfile struct {
 	name  string
 	image string
-	env   map[string]string
 }
 
-func (s *Service) validateRuntimeProfileForPrepare(req PrepareRequest, prepared preparedAdmission) *Error {
-	_, err := resolveExecutionRuntimeProfile(s.cfg.Execution, req, prepared.artifact)
+func (s *Service) validateRuntimeProfileForPrepare(req PrepareRequest) *Error {
+	_, err := resolveExecutionRuntimeProfile(s.cfg.Execution, req)
 	return err
 }
 
-func resolveExecutionRuntimeProfile(cfg esconfig.ExecutionConfig, req PrepareRequest, artifact preparedArtifact) (executionRuntimeProfile, *Error) {
+func resolveExecutionRuntimeProfile(cfg esconfig.ExecutionConfig, req PrepareRequest) (executionRuntimeProfile, *Error) {
 	requested := strings.TrimSpace(req.Invocation.Annotations[runtimeProfileAnnotationKey])
 	if requested == "" {
 		return executionRuntimeProfile{
@@ -39,36 +32,7 @@ func resolveExecutionRuntimeProfile(cfg esconfig.ExecutionConfig, req PrepareReq
 		}, nil
 	}
 
-	switch requested {
-	case runtimeProfileControlPlaneNormalShell:
-		return resolveControlPlaneNormalShellRuntimeProfile(cfg, artifact)
-	default:
-		return executionRuntimeProfile{}, unsupportedRuntimeProfileError(fmt.Sprintf("unsupported runtime profile %q", requested))
-	}
-}
-
-func resolveControlPlaneNormalShellRuntimeProfile(cfg esconfig.ExecutionConfig, artifact preparedArtifact) (executionRuntimeProfile, *Error) {
-	profileCfg := cfg.RuntimeProfiles.ControlPlaneNormalShell
-	if !profileCfg.Enabled {
-		return executionRuntimeProfile{}, unsupportedRuntimeProfileError("runtime profile control-plane-normal-shell/v1 is not enabled")
-	}
-	if artifact.manifest.ArtifactType != "static-script" {
-		return executionRuntimeProfile{}, unsupportedRuntimeProfileError("runtime profile control-plane-normal-shell/v1 requires static-script artifacts")
-	}
-	if !artifact.networkAccess {
-		return executionRuntimeProfile{}, unsupportedRuntimeProfileError("runtime profile control-plane-normal-shell/v1 requires network_access=true")
-	}
-
-	return executionRuntimeProfile{
-		name:  runtimeProfileControlPlaneNormalShell,
-		image: strings.TrimSpace(profileCfg.Image),
-		env: map[string]string{
-			codexCLIPathEnvKey:                    strings.TrimSpace(profileCfg.CodexCLIPath),
-			codexCredentialSourceEnvKey:           codexCredentialSourceWorkloadVault,
-			codexCredentialVaultSecretPathEnvKey:  strings.TrimSpace(profileCfg.CredentialVaultSecretPath),
-			codexCredentialVaultSecretFieldEnvKey: strings.TrimSpace(profileCfg.CredentialVaultSecretField),
-		},
-	}, nil
+	return executionRuntimeProfile{}, unsupportedRuntimeProfileError(fmt.Sprintf("unsupported runtime profile %q", requested))
 }
 
 func unsupportedRuntimeProfileError(message string) *Error {

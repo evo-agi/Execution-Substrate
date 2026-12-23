@@ -13,9 +13,8 @@ The owner retired the Mac VM as an ES host on 2026-12-18, and no host is qualifi
 The preferred operator path on the Mac VM was:
 
 - repo-owned supported-local proof environment setup inside the guest: `scripts/72_supported_local_setup.sh setup`
-- supported-local proof wrapper for the Mac VM: `scripts/73_supported_local_proof.sh run`
-- inside that wrapper, clean supported-host qualification still happens first: `BRINGUP_PROFILE=prepare-only scripts/01_bringup.sh up`, then `BRINGUP_PROFILE=full scripts/01_bringup.sh check`
-- inside that wrapper, the canonical higher-value proof workload is now the bounded runtime-identity Vault-login path through `scripts/60_execute_loop.sh`
+- clean supported-host qualification: `BRINGUP_PROFILE=prepare-only scripts/01_bringup.sh up`, then `BRINGUP_PROFILE=full scripts/01_bringup.sh check`
+- the higher-value proof workload, the bounded runtime-identity Vault-login path, through `scripts/60_execute_loop.sh`
 - bounded local fallback bootstrap when the repo must manage Nomad itself: `BRINGUP_PROFILE=full scripts/01_bringup.sh up`
 - teardown of repo-managed services: `scripts/01_bringup.sh down`
 
@@ -25,9 +24,8 @@ The readiness vocabulary for that primary path is now:
 
 - `service health`: the public health surfaces for ARS, EGS, AGS, and ES are up and reporting ready
 - `prepare-ready`: service health plus successful workload-zone Vault runtime-config blob verification through ARS, including structural validation of any supplied Vault CA bundle
-- `submit-ready`: prepare-ready plus ES submit config present, Docker available, required enabled runtime-profile images present, Nomad leader present, and at least one ready Nomad client node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
+- `submit-ready`: prepare-ready plus ES submit config present, Docker available, Nomad leader present, and at least one ready Nomad client node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
 - `submit-ready` also requires Nomad to enable only the Docker driver, with its Docker plugin refusing privileged containers and allowing only ES's runtime-helper capabilities
-- for enabled local runtime-profile images, `submit-ready` also requires Nomad Docker image garbage collection to be disabled through the Docker plugin's `gc { image = false }`, because the supported-local CP normal-shell proof image is local runtime material rather than a pullable product registry image
 
 When an operator-facing script fails, it points at this runbook. Its section [What do the failures mean?](#what-do-the-failures-mean) is the troubleshooting matrix.
 
@@ -61,7 +59,7 @@ That helper currently:
 
 - installs the base packages used by the operator path
 - writes the single-node `/etc/nomad.d/nomad.hcl` used for the one-host workload-zone baseline
-- disables Nomad Docker image cleanup in that config so locally built runtime-profile images survive completed allocations for repeated supported-local client runs
+- disables Nomad Docker image cleanup in that config so locally built images survive completed allocations
 - enables Docker
 - tries to enable and start the root-managed non-`-dev` `nomad.service`
 - exits nonzero if the VM still cannot qualify the supported substrate baseline
@@ -91,8 +89,6 @@ The current bounded system still assumes:
 - single-node loopback Nomad configs set explicit `advertise` addresses for `http`, `rpc`, and `serf`
 - Nomad configs pin the client's host network to loopback with `client { network_interface = "lo" }`, so the host works on Wi-Fi or a cable and assumes neither. ES's jobs need a host-mode network on the node: pinned to a wired port, the node has none while the cable is out and every job fails to place (`missing network`); unpinned, Nomad does not start while there is no default route. After every Nomad start, `sudo scripts/nomad_acl_setup.sh placement` checks that ES's job shapes plan with ES's token
 - the configured ES base image is available or pullable
-- any enabled `control-plane-normal-shell/v1` profile image is present in the Docker daemon used by Nomad before submit-ready is claimed
-- Nomad Docker image cleanup is disabled for local runtime-profile image durability when that profile is enabled
 
 ## How to use it?
 
@@ -132,19 +128,17 @@ The database is the whole folder: copy or move it only while ES is stopped, and 
 
 For the clean supported-host path, use `BRINGUP_PROFILE=prepare-only scripts/01_bringup.sh up` for the control plane and `BRINGUP_PROFILE=full scripts/01_bringup.sh check` against the already-running pre-managed Nomad endpoint.
 
-Before a configured Submit setup or supported-local proof, provide stable
+Before a configured Submit setup, provide stable
 `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_STORE_ID` and
 `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_ID` identifiers and
 `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_FILE`, a reference to an already
-provisioned key on the machine running ES. Through the proof wrapper, this is
-a guest-local path, not a Mac file to upload. The file must be in an external
-private directory outside staging, results, the replaceable proof workspace,
-and guest bootstrap/scratch cleanup scopes. The helpers validate metadata and
-lexical placement but do not read, generate, copy, repair, or qualify key bytes;
-ES startup performs its own file checks. Fresh-store example identifiers are
-placeholders. Existing retained data requires the original stable identifiers
-and key; no automatic lost-key recovery, rotation, or old-result adoption is
-provided.
+provisioned key on the machine running ES. The file must be in an external
+private directory outside staging, results, and the replaceable proof
+workspace. The helpers validate metadata and lexical placement but do not read,
+generate, copy, repair, or qualify key bytes; ES startup performs its own file
+checks. Fresh-store example identifiers are placeholders. Existing retained
+data requires the original stable identifiers and key; no automatic lost-key
+recovery, rotation, or old-result adoption is provided.
 
 ### 2. Export the TLS material for API calls and bring-up verification
 
@@ -202,21 +196,7 @@ export ES_RESOLVE="server.execution.internal:8445:127.0.0.1"
 
 ### 4. Bring up the stack
 
-Use one of the paths below: the proof wrapper for the Mac VM, the supported-host qualification path where Nomad already runs as a pre-managed service, the full execution profile when the repo is to start Nomad itself, or the prepare-only profile.
-
-#### On the Mac VM: the proof wrapper
-
-The Mac VM was the supported local reference host until the owner retired it as an ES host on 2026-12-18, and no host is qualified for this wrapper now ([host qualification](../../.docs/system_overview/supported_linux_host_qualification.md) section 5). On that VM, you did not need the earlier out-of-repo `/tmp` harnesses. The supported-local proof path was:
-
-```bash
-scripts/73_supported_local_proof.sh run
-```
-
-That repo-owned wrapper creates the canonical proof workspace under `.out/es-proof-<id>/`, packages the bounded runtime-identity Vault-login workload, removes stale proof-owned guest `/tmp/es-proof-*` scratch from earlier wrapper runs, stages a fresh snapshot of the current host worktree into guest proof bootstrap scratch, invokes the guest-side `scripts/72_supported_local_setup.sh setup` from that staged snapshot, runs the supported-host qualification sequence, runs the higher-value useful credential-flow proof, and collects the resulting guest evidence back into that canonical workspace.
-
-The wrapper uses guest `/tmp/es-proof-<id>` plus `/tmp/es-proof-<id>.bootstrap` internally because Lima mounts the repo tree read-only inside the `qemu` guest and that mounted view is not the repo-owned proof source of truth. Those guest paths are proof-owned transient implementation detail: the wrapper stages a fresh repo snapshot into the bootstrap scratch before the run, cleans stale proof-owned guest scratch before a new run, and removes the current guest scratch after a successful host evidence copy. The canonical proof workspace is the host-side `.out/es-proof-<id>/`.
-
-The repo also carries a native-Linux bootstrap validation at `go test ./es/app -run TestSupportedLocalSetupScriptBootstrapsRealSPIREAndVaultDevTarget -count=1`, but on the Mac VM that test was not the canonical supported-local validation path. The supported-local closure proof there was the wrapper run above because it stages and exercises a fresh host-worktree snapshot inside the guest and records the canonical evidence under `.out/es-proof-<id>/`.
+Use one of the paths below: the supported-host qualification path where Nomad already runs as a pre-managed service, the full execution profile when the repo is to start Nomad itself, or the prepare-only profile.
 
 #### Supported-host qualification path
 
@@ -236,7 +216,6 @@ Pass only if the check reports:
 - `submit-ready-mode: natural`
 - `supported-environment: supported`
 - `nomad: drivers=docker docker_privileged=refused docker_caps=chown,dac_override,fowner,kill,setgid,setpcap,setuid tls=1.3 gossip=encrypted`
-- `runtime profile image durability: nomad docker plugin gc.image=false`
 - `submit-ready: true`
 
 Lima `qemu` + Ubuntu 24.04 arm64 on an Apple Silicon Mac was the supported local reference profile for this path until 2026-12-18; no host is qualified for it now. The Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles investigated on that Mac did not qualify, because natural `cpu.totalcompute` stayed `0`.
@@ -247,8 +226,6 @@ The current guest-side helper is intentionally narrow:
 - it boots the proof-scoped real SPIRE server/agent path that backs the helper-private Workload API socket used by ES submit config
 - it seeds the bounded workload-zone Vault runtime fields used by ES, including the proof-scoped real Vault dev/test target for the current runtime-identity Vault-login workload
 - it does not broaden the slice beyond the bounded workload-vault login and one-secret-read proof
-
-For CP consumer-specific diagnosis, do not infer extra ES ownership from this helper. Use the canonical ES-side CP consumer runbook, [supported_local_cp_consumer_runbook.md](../../.docs/supported_local_cp_consumer_runbook.md).
 
 #### Full execution profile
 
@@ -369,16 +346,13 @@ For the full profile, `submit-ready: true` means:
 - `docker info` succeeds
 - ES submit config still includes `nomad.base_url`, `nomad.server_name`, `nomad.root_ca_file`, `nomad.server_spki_sha256`, `nomad.datacenter`, `execution.staging_root_dir`, `execution.results_root_dir`, and `execution.base_image`
 - Nomad at `nomad.base_url` (which must be `NOMAD_ADDR`) presents, over TLS 1.3, a certificate from `nomad.root_ca_file` for `nomad.server_name` whose key matches `nomad.server_spki_sha256`, with at least 14 days left
-- required enabled runtime-profile images are present according to `docker image inspect`
 - Nomad enables only the Docker driver and its Docker plugin refuses privileged containers and allows only ES's runtime-helper capabilities
-- enabled local runtime-profile images are protected from Nomad stopped-task image cleanup by the Docker plugin's `gc { image = false }`
 - the workload-zone Vault blob named by `runtime_config.workload_zone_vault_config_ref.digest` is readable through ARS and validates structurally, including any `vault_config.ca_bundle_pem` certificate material
 - the current ES same-path staging invariant has already been recorded at `${BRINGUP_DIR}/staging-invariant.json`
 
 Current limitation:
 
 - this readiness result now rejects `cpu.totalcompute=0` and Docker-unhealthy nodes, but it still does not guarantee successful placement for every workload shape; later memory, device, or other constraint failures remain possible
-- the image-durability check only covers Nomad's Docker driver cleanup. Manual `docker image rm`, Docker daemon reset, or external pruning still makes the profile image absent and must be followed by a rebuild or refresh before another submit-ready claim.
 - if the host requires `NOMAD_CLIENT_CPU_TOTAL_COMPUTE` to become schedulable, that remains bounded fallback rather than clean evidence of natural substrate support
 - the current script-managed local Nomad path also remains bounded fallback/troubleshooting even when Nomad is schedulable; the supported-environment story for this slice is still a pre-managed non-`-dev` Nomad service on the Linux host/VM plus natural schedulability
 - a pre-managed `nomad agent -dev` environment is unsupported for that support claim even if it looks healthy and exposes positive compute
@@ -400,13 +374,7 @@ For `prepare-only`, success still means:
 
 ### 6. Run a first execution
 
-After bring-up succeeds, the preferred bounded end-to-end proof on the Mac VM, the supported local reference host until 2026-12-18, was:
-
-```bash
-scripts/73_supported_local_proof.sh run
-```
-
-This path still proves the one-host Linux substrate and same-path staging contract directly, and it now makes the bounded useful credential flow the canonical higher-value governed proof on that already-qualified host. The first platform-owned runtime identity boundary remains active through the real ES -> Nomad -> Docker path: same-container supervisor/helper, helper-private SPIRE channel, fixed non-root workload launch, and helper-death/task-fatal behavior are all active in the current slice.
+After bring-up succeeds, the preferred bounded end-to-end proof is the runtime-identity Vault-login workload, run through `scripts/60_execute_loop.sh`. It proves the one-host Linux substrate and same-path staging contract directly, and the bounded useful credential flow on top of them. The first platform-owned runtime identity boundary remains active through the real ES -> Nomad -> Docker path: same-container supervisor/helper, helper-private SPIRE channel, fixed non-root workload launch, and helper-death/task-fatal behavior are all active in the current slice.
 
 For the underlying credential-flow details, use [.runbooks/execution/Governed Execution ES Submit Runtime Identity Vault Login Workload.md](../execution/Governed%20Execution%20ES%20Submit%20Runtime%20Identity%20Vault%20Login%20Workload.md).
 
@@ -418,7 +386,7 @@ On Linux, keep the supported-environment story narrow and explicit:
 - `bounded-fallback`: the current script-managed local Nomad path, or any run that needs `NOMAD_CLIENT_CPU_TOTAL_COMPUTE`
 - `unsupported`: Docker unhealthy, Nomad `DevMode=true`, no Nomad leader, no ready Docker-capable node, or `cpu.totalcompute=0` without explicit bounded override; the Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles investigated on the Mac were in this bucket
 
-The wrapper runs that workload through `scripts/60_execute_loop.sh`, the operator's one-command smoke path, which `scripts/01_bringup.sh up` also suggests after a full-profile bring-up.
+`scripts/60_execute_loop.sh` is the operator's one-command smoke path, which `scripts/01_bringup.sh up` also suggests after a full-profile bring-up.
 
 That helper drives:
 
@@ -517,7 +485,7 @@ The run is the job there that was submitted after the failed submit began, with 
 | trust / evidence / admission failure | The published artifact, aggregate evidence, signer policy, or admission inputs were rejected after auth succeeded. | The failing publish / prepare / submit helper. | `ags.log` for publish-side evidence handling, `es.log` for prepare / submit rejection, `egs.log` when signer or artifact trust policy is the likely cause. | No. The failure is before runtime handoff. | Check the published artifact digest, aggregate evidence, and EGS trust inputs before retrying. |
 | runtime-config reference or blob failure | ES runtime-config points at a missing, unreadable, or structurally invalid workload-zone Vault blob in ARS, including malformed Vault CA bundle material when supplied. | `scripts/01_bringup.sh check` or `VERIFY_RUNTIME_CONFIG=1 scripts/10_health_check.sh`. | `es.log` and `ars.log`. | No. Fix the referenced blob first. | Re-run `scripts/01_bringup.sh check`, then confirm `ES_CONFIG.runtime_config.workload_zone_vault_config_ref.digest` still points at a readable ARS JSON blob with the expected address/auth shape and valid optional CA bundle. |
 | service health / readiness failure | A required service is down, unhealthy, or not ready enough to claim service health or prepare-ready; or ES could not read the artifact's payload or aggregate evidence from the artifact registry, or what it read does not match its digest (`503 payload_unavailable`, `503 artifact_evidence_unavailable`), got no trust model it accepts from EGS at prepare or submit (`503 trust_model_unavailable`), or has no logs because the run has not started yet or its logs are gone (`409 logs_unavailable`). | `scripts/01_bringup.sh check` or `scripts/10_health_check.sh`; for `409 logs_unavailable`, the run's status from `scripts/50_lifecycle.sh`. | The failing service log under `logs/`; if ES health is failing because an upstream dependency is sick, inspect that upstream log too. When AGS answered `503 artifact_registry_unavailable`, its message names the step and ARS's status, and the `artifact_registry_failure` line in `ags.log` holds the error and digest of ARS's answer, or the transport error. When ARS's health reports storage and index unhealthy with readiness `stopped`, a sync of its storage failed and ARS refuses every upload and registration: `ars.log` holds the line `ARS stopped writing after a sync of its storage failed`; reboot the host, then restart ARS. A restart without the reboot keeps it so: the runtime record `ars-sync-state` in `storage.runtime_dir` and the file `.ars-sync-failed` in the storage root and in the index directory keep ARS's writes stopped until ARS starts after the reboot, which removes the files and empties the record. If `ars.log` also says `ARS could not record its stopped writes in` for all three, reboot before you restart ARS, because nothing else stops a restarted ARS from writing. A registration ARS was writing when the sync failed was answered `500`, and AGS answered its publisher `503`; until the reboot a restarted ARS does not serve it and says so in `ars.log` (`ARS does not serve the registration of <digest>`). Publish that artifact again after the reboot. | No. Readiness must be restored first. | Re-run `scripts/01_bringup.sh check`, restore service health or prepare-ready, then retry publish / prepare / submit. A `503 trust_model_unavailable` answer at submit has started nothing: ES sends the job to Nomad only after its last trust read succeeds. It can have staged the run's files by then: see the staging guidance below this table. For `409 logs_unavailable`, the service is fine. The run has not started yet or its logs are gone: check the run's status, and ask again once it runs. |
-| substrate failure (Docker / Nomad / runtime availability) | ES submit wiring, Docker availability, required runtime-profile image availability, Nomad image-cleanup guardrail, Nomad leadership, or Nomad client readiness is missing for the full submit path. | `scripts/01_bringup.sh check` or `scripts/10_health_check.sh` in `BRINGUP_PROFILE=full`. | `nomad.log`, `es.log`, and Docker daemon logs if `docker info`, `docker image inspect`, or Nomad Docker client-option checks fail. | Depends on the failure boundary. There is no staging only when failure preceded both run assignment and exclusive run-root creation. A failed or ambiguous Submit after claim may retain partial or complete staging without returning a receipt or run ID. | Re-run `scripts/01_bringup.sh check`, then verify Docker, required runtime-profile images, Nomad Docker image cleanup config, Nomad leader/client readiness, and ES submit config before retrying. If the helper says that ES may have started the run, do not submit again yet: the two paragraphs above this table say what to do first. Treat any retained post-claim root as sensitive diagnostic state, not as proof of Nomad acceptance. |
+| substrate failure (Docker / Nomad / runtime availability) | ES submit wiring, Docker availability, Nomad leadership, or Nomad client readiness is missing for the full submit path. | `scripts/01_bringup.sh check` or `scripts/10_health_check.sh` in `BRINGUP_PROFILE=full`. | `nomad.log`, `es.log`, and Docker daemon logs if `docker info` or the check of Nomad's Docker driver fails. | Depends on the failure boundary. There is no staging only when failure preceded both run assignment and exclusive run-root creation. A failed or ambiguous Submit after claim may retain partial or complete staging without returning a receipt or run ID. | Re-run `scripts/01_bringup.sh check`, then verify Docker, Nomad leader/client readiness, and ES submit config before retrying. If the helper says that ES may have started the run, do not submit again yet: the two paragraphs above this table say what to do first. Treat any retained post-claim root as sensitive diagnostic state, not as proof of Nomad acceptance. |
 | execution outcome after successful submit | `:submit` returned a `run_id` and the workload later reached any observable outcome. | `scripts/50_lifecycle.sh` or `scripts/60_execute_loop.sh`. | Workload logs from `scripts/50_lifecycle.sh` or the per-run `logs.txt` from `scripts/60_execute_loop.sh`, plus `es.log` and `nomad.log` if the runtime handoff itself looks suspicious. | Yes. Successful, failed, canceled, lost, and ambiguous outcomes all retain the same root. | Inspect lifecycle status/logs for the `run_id`, then inspect retained host staging under `execution.staging_root_dir/<run_id>` when needed. |
 | invalid input | The helper caught missing env vars, unreadable files, malformed JSON, or an invalid `run_id`, or curl could not verify the service's certificate (exit `51`, `60` or `77`), or the service returned a bounded input-validation error, or AGS refused a publish with `409 artifact_fact_conflict`: the artifact registry already holds this artifact digest with other evidence or manifest, or AGS or ES refused a request as too long with `413 request_too_large`: from AGS, an artifact payload over 32 MiB (the most the artifact registry stores as one blob), a publish request over 45,005,484 bytes, an artifact, publication and admission over 256 KiB together, or an artifact type, output ID, runtime interface and policy decisions long enough to make a blob AGS builds from them (evidence, manifest, discovery record, descriptor) over 256 KiB, the most ES reads of one; from ES, a `:prepare` or `:submit` request over 256 KiB. | The failing helper itself. | Usually none: the helper's output says what was wrong, with its `http status` and `service code` when a service answered. If the request reached a service, `ags.log` or `es.log` shows only a `client_error` line for it, never the status code or the service code. For the conflict, `ags.log` shows `client_error` for `POST /v1/artifacts:publish` and for its call to the registry, `POST /v1/artifacts:register`. | No. Fix the input first. | Validate request JSON, env vars, readable file paths, and `run_id`, then retry. For curl exit `51`, `60` or `77`, check that `CA_CERT` is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator. For `artifact_fact_conflict`, retrying unchanged is refused again, because the registry keeps the first registration of an artifact digest, and the digest comes from the payload, the artifact type, the intent digest and the publisher, so only your own earlier publication of the same artifact holds it: publish under a new intent digest, or change the payload or the artifact type. Use the artifact already registered only if its signed claims are the ones you need; if ES refused it, publish under a new intent digest. For `request_too_large`, do what its message says: publish a smaller payload, publish with a shorter artifact type, output ID, runtime interface and policy decisions, or pass large run inputs in the artifact payload or a mount, not in `argv`, `env` or `annotations`. |
 | admission policy refusal | ES admission policy refused the run as requested: the run asks for the network and no workload grant matches its publisher, ES caller, signer key ID, artifact type and runtime profile with an egress lane (`network_access_not_granted`; `workload_identity_not_granted` is the same kind of refusal once WI-3 lands), or a content policy denied the script or command (`destructive_shell_command_denied`, `configured_static_script_content_denied`). | The failing prepare / submit helper. This is not a readiness, trust or input failure. | Usually none: the helper's `service code` names the refusal. `es.log` shows only a `client_error` line for the prepare or submit, never the reason code. | No. ES refused before any run existed. | Retrying unchanged is refused again. For a network refusal, only the operator can add or change a workload grant (`admission_policy.workload_grants` in ES configuration: a grant names exactly the publisher, the ES caller, the signer key ID, the artifact type and the runtime profile, and grants an egress lane); otherwise publish the artifact again without network access under a new intent digest, and run that one: under the same intent digest that publish is refused with `artifact_fact_conflict`, because the registry keeps the first registration, which is the artifact ES just refused. For a content denial, change the script or command. |
@@ -556,8 +524,6 @@ failed executions retain staging.
 
 ## Notes
 
-- For the ES-side supported-local Control Plane consumer story, including the real CP-facing API surface, `control-plane-normal-shell/v1`, workload-visible identity/Vault/trust-material handoff, retained-result meaning, and ownership boundaries, use [supported_local_cp_consumer_runbook.md](../../.docs/supported_local_cp_consumer_runbook.md).
-
 - CGS is not required for this bring-up runbook because it is not part of the current ES hot path.
 
 ## Test Evidence
@@ -590,3 +556,4 @@ failed executions retain staging.
 - **2026-12-19:** step 1 says that, to tell local storage from shared storage, ES checks only the type of `state.dir`'s file system (red-team 05 and red-team 06 of ES #160): keep it on a disk that only this host writes, never one that two hosts or VMs mount at once or that a sync tool copies, which ES cannot see; and which shares of Docker Desktop for macOS ES refuses and which it cannot see (check 07 and check 08 of ES #160). Docs only; not run end to end.
 - **2026-12-22:** "What do the failures mean?" says what to do when submit may have started the run although no `run_id` came back: not to submit again before looking in Nomad, how to know the run there, and when a missing job counts. `scripts/40_submit.sh` and `scripts/60_execute_loop.sh` now say so in their `next:` line, where they used to advise a retry, and the substrate row points at it. No step's commands changed (PR #176).
 - **2026-12-23:** "What do the failures mean?" files a service certificate curl cannot verify under invalid input; an unreadable artifact payload or evidence (`503 artifact_evidence_unavailable`, `503 payload_unavailable`) or trust model (`503 trust_model_unavailable`) under readiness; and says for `409 logs_unavailable` that the run has not started yet or its logs are gone. The helpers' categories and next steps match, and an unconfirmed submit still says what to do before retrying. No step's commands changed (PR #178).
+- **2026-12-23:** Control Plane and its runtime profile are retired, so the parts of this runbook that served them left: the proof wrapper `scripts/73_supported_local_proof.sh` for the Mac VM (step 4 and step 6), the checks that a runtime-profile image is present and kept, and the pointers to the Control Plane consumer runbook. No other command changed; not run end to end.

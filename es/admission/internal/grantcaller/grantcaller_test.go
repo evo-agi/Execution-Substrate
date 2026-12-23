@@ -22,7 +22,7 @@ func connectionCaller(t *testing.T, uri string) callerauth.ConnectionCaller {
 }
 
 func TestFromConnectionKeepsTheAuthenticatedCaller(t *testing.T) {
-	for _, uri := range []string{operator, operator + "/x", "spiffe://execution.internal/service/control-plane"} {
+	for _, uri := range []string{operator, operator + "/x", "spiffe://execution.internal/service/release-bot"} {
 		if got := FromConnection(connectionCaller(t, uri)).Principal(); got != uri {
 			t.Errorf("caller %q, want %q", got, uri)
 		}
@@ -35,12 +35,12 @@ func TestFromConnectionKeepsTheAuthenticatedCaller(t *testing.T) {
 func TestFromDeliveryTakesOnlyACanonicalESCaller(t *testing.T) {
 	for uri, want := range map[string]string{
 		operator: operator,
-		"spiffe://execution.internal/service/control-plane": "spiffe://execution.internal/service/control-plane",
-		"spiffe://synthetic.test/ns/admission":              "",
-		"spiffe://execution.internal/":                      "",
-		" " + operator:                                      "",
-		operator + " ":                                      "",
-		"SPIFFE://execution.internal/operator/local":        "",
+		"spiffe://execution.internal/service/release-bot": "spiffe://execution.internal/service/release-bot",
+		"spiffe://synthetic.test/ns/admission":            "",
+		"spiffe://execution.internal/":                    "",
+		" " + operator:                                    "",
+		operator + " ":                                    "",
+		"SPIFFE://execution.internal/operator/local":      "",
 		"": "",
 		"spiffe://execution.internal/workload/codex-agent": "",
 		"spiffe://execution.internal/Workload/codex-agent": "",
@@ -61,8 +61,8 @@ func TestAContextCarriesTheLastCallerPutThere(t *testing.T) {
 	if got := From(first).Principal(); got != operator {
 		t.Errorf("caller %q, want %q", got, operator)
 	}
-	second := With(first, FromDelivery("spiffe://execution.internal/service/control-plane"))
-	if got := From(second).Principal(); got != "spiffe://execution.internal/service/control-plane" {
+	second := With(first, FromDelivery("spiffe://execution.internal/service/release-bot"))
+	if got := From(second).Principal(); got != "spiffe://execution.internal/service/release-bot" {
 		t.Errorf("caller %q after a delivery caller replaced it", got)
 	}
 	cleared := With(second, FromDelivery("spiffe://synthetic.test/ns/admission"))

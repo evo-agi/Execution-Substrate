@@ -98,6 +98,34 @@ func TestReplayCustodyNestedFormatLiteralGolden(t *testing.T) {
 	}
 }
 
+// TestReplayCustodyRefusesATrustFlagThatIsNoBool sets each of the authority
+// object's two trust flags, its fields 8 and 9, to every kind of byte: 0 and
+// 1 are the only values the store takes.
+func TestReplayCustodyRefusesATrustFlagThatIsNoBool(t *testing.T) {
+	payload := readPublicReplayLiteral(t, "replay_payload_v1.hex")
+	flags := []byte{0, 8, 1, 0, 0, 0, 1, 0, 0, 9, 1, 0, 0, 0, 1, 0}
+	at := bytes.Index(payload, flags)
+	if at < 0 || bytes.Count(payload, flags) != 1 {
+		t.Fatalf("the literal payload holds the two trust flags %d times, want once", bytes.Count(payload, flags))
+	}
+	for _, field := range []struct {
+		name   string
+		offset int
+	}{{"Vault CA, field 8", at + 7}, {"TLS bundle, field 9", at + 15}} {
+		for _, value := range []byte{0, 1, 2, 'x'} {
+			changed := bytes.Clone(payload)
+			changed[field.offset] = value
+			fields, err := parsePrivateReplayPayload(changed)
+			if err == nil {
+				err = validateReplayPayloadStructure(fields)
+			}
+			if accepted := err == nil; accepted != (value <= 1) {
+				t.Errorf("%s with the byte %d: accepted = %v (%v), want %v", field.name, value, accepted, err, value <= 1)
+			}
+		}
+	}
+}
+
 func TestReplayCustodyMountAuthorityFraming(t *testing.T) {
 	mount, err := encodeReplayObject([]replayField{
 		{id: 1, state: 1, value: []byte("a")},
@@ -125,8 +153,7 @@ func TestReplayCustodyMountAuthorityFraming(t *testing.T) {
 		t.Fatalf("mount framing len=%d field=%x", len(outer), outer[:7])
 	}
 	authorityLeaves := [][]byte{
-		[]byte("p"), {1}, []byte("/c"), []byte("v"), []byte("/s"),
-		[]byte("f"), []byte("m"), []byte("u"), []byte("a"),
+		[]byte("p"), []byte("m"), []byte("u"), []byte("a"),
 		[]byte("r"), []byte("j"), []byte("z"), {1}, {0},
 	}
 	fields := make([]replayField, len(authorityLeaves))
@@ -137,7 +164,7 @@ func TestReplayCustodyMountAuthorityFraming(t *testing.T) {
 	if err != nil {
 		t.Fatalf("authority: %v", err)
 	}
-	if len(authority) != 116 || !bytes.Equal(authority[:2], []byte{0, 14}) {
+	if len(authority) != 74 || !bytes.Equal(authority[:2], []byte{0, 9}) {
 		t.Fatalf("authority framing len=%d", len(authority))
 	}
 }
