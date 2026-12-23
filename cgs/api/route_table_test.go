@@ -48,7 +48,7 @@ func TestCGSRoutesAnswerOnlyTheirDocumentedMethodAndPath(t *testing.T) {
 		}
 	}
 	if got := serverRoutePatterns(t); !slices.Equal(got, patterns) {
-		t.Fatalf("server.go registers routes %v, table has %v", got, patterns)
+		t.Fatalf("the package registers routes %v, table has %v", got, patterns)
 	}
 }
 
@@ -69,40 +69,57 @@ func serverRoutePatterns(t *testing.T) []string {
 		if err != nil {
 			t.Fatal(err)
 		}
+		failAt := func(pos token.Pos, reason string) {
+			t.Fatalf("%s: %s; write the route as mux.HandleFunc(\"METHOD /path\", ...) and add it to the table", fset.PositionFor(pos, false), reason)
+		}
+		direct := make(map[*ast.SelectorExpr]bool)
+		var selectors []*ast.SelectorExpr
 		ast.Inspect(file, func(node ast.Node) bool {
 			call, ok := node.(*ast.CallExpr)
 			if !ok {
+				if selector, ok := node.(*ast.SelectorExpr); ok {
+					selectors = append(selectors, selector)
+				}
 				return true
 			}
 			selector, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok || (selector.Sel.Name != "Handle" && selector.Sel.Name != "HandleFunc") {
+			if !ok {
 				return true
 			}
-			fail := func(reason string) {
-				t.Fatalf("%s: %s; write the route as Handle or HandleFunc(\"METHOD /path\", ...) and add it to the table", fset.PositionFor(call.Pos(), false), reason)
+			direct[selector] = true
+			if selector.Sel.Name != "Handle" && selector.Sel.Name != "HandleFunc" {
+				return true
 			}
 			if len(call.Args) == 0 {
-				fail("route registration has no pattern")
+				failAt(call.Pos(), "route registration has no pattern")
 				return true
 			}
 			literal, ok := call.Args[0].(*ast.BasicLit)
 			if !ok || literal.Kind != token.STRING {
-				fail("route pattern must be a string literal")
+				failAt(call.Pos(), "route pattern must be a string literal")
 				return true
 			}
 			pattern, err := strconv.Unquote(literal.Value)
 			if err != nil {
-				fail("route pattern must be a valid string literal")
+				failAt(call.Pos(), "route pattern must be a valid string literal")
 				return true
 			}
 			method, path, ok := strings.Cut(pattern, " ")
 			if !ok || method == "" || path == "" || strings.Count(pattern, " ") != 1 {
-				fail("route pattern must have a method, one space and a path")
+				failAt(call.Pos(), "route pattern must have a method, one space and a path")
 				return true
 			}
 			patterns = append(patterns, pattern)
 			return true
 		})
+		for _, selector := range selectors {
+			if selector.Sel.Name != "Handle" && selector.Sel.Name != "HandleFunc" {
+				continue
+			}
+			if !direct[selector] {
+				failAt(selector.Pos(), "Handle or HandleFunc must be called directly to register a route")
+			}
+		}
 	}
 	return patterns
 }
