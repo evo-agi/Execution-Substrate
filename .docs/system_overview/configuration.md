@@ -737,7 +737,7 @@ they were not passed or waived.
 - The primary bring-up/check path distinguishes:
   - service health: ARS, EGS, AGS, and ES public health surfaces
   - prepare-ready: service health plus successful workload-zone Vault runtime-config blob verification through ARS, including structural validation of any supplied Vault CA bundle
-  - submit-ready: prepare-ready plus ES submit config present (including a `nomad.token_file` that is a regular 0400/0600 file), Nomad presenting the pinned certificate over TLS 1.3 with at least 14 days of validity left, Docker available, required enabled runtime-profile images present, Nomad leader present, Nomad enforcing ACLs with no anonymous policy (read with the observer token named by `NOMAD_TOKEN_FILE`), and at least one ready Nomad client node that exposes positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
+  - submit-ready: prepare-ready plus ES submit config present (including a `nomad.token_file` that is a regular 0400/0600 file), Nomad presenting the pinned certificate over TLS 1.3 with at least 14 days of validity left, Docker available, required enabled runtime-profile images present, Nomad leader present, Nomad enforcing ACLs with no anonymous policy (read with the observer token named by `NOMAD_TOKEN_FILE`), and exactly one ready Nomad client node that exposes positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
 
 Minimal vault-auth example:
 
@@ -934,6 +934,7 @@ The current host-qualification boundary for the supported Linux environment is d
 
 - reachable over HTTPS (TLS 1.3 only) at `es.nomad.base_url`, presenting the certificate ES pins; see [Nomad HTTPS](#nomad-https) below
 - configured for the target datacenter in `es.nomad.datacenter`
+- exactly one ready client node: ES supports one Nomad client node, because its jobs mount folders of the host that ES prepared and name no node, so a second ready node could receive a run on a machine where those folders do not exist and the run would fail for a reason that is hard to see. Bring-up and supported-local readiness (`scripts/10_health_check.sh`) and `scripts/70_linux_setup.sh` qualification refuse more than one node with status `ready` before they inspect node details (`nomad: N ready client nodes (<names>); ES supports exactly one: stop the others`), and nodes that are not `ready` do not count
 - Docker driver available, and the only driver the client enables: `client.options["driver.allowlist"] = "docker"` (every ES task runs through its runtime helper on the Docker driver)
 - an explicit `plugin "docker"` block that refuses privileged containers (`allow_privileged = false`) and allows only the capabilities ES's runtime helper uses to prepare a run and drop to the workload user: `allow_caps = ["chown", "dac_override", "fowner", "kill", "setgid", "setuid", "setpcap"]` (each one is needed: removing any one fails the real Nomad and Docker submit tests)
 - bind mounts enabled in that block through `volumes { enabled = true }`
@@ -1221,7 +1222,7 @@ The current unified health check verifies:
 
 - ARS, EGS, AGS, and ES all report `ready=true`
 - those health checks succeeded with a real client certificate at the TLS boundary
-- Nomad has a leader and at least one ready node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network when `BRINGUP_PROFILE=full`
+- Nomad has a leader and exactly one ready node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network when `BRINGUP_PROFILE=full`
 - `docker info` succeeds when `BRINGUP_PROFILE=full`
 - any enabled `control-plane-normal-shell/v1` runtime-profile image is present according to `docker image inspect` in the Docker daemon used by Nomad when `BRINGUP_PROFILE=full`
 - when an enabled runtime-profile image is present, the Nomad Docker plugin reports `gc.image = false`, so Nomad will not remove that local image after stopped tasks as part of the supported-local runtime surface

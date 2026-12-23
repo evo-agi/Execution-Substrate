@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -893,10 +894,26 @@ func runWorkloadZoneVaultBlobReadinessWithFakeCurl(t *testing.T, repoRoot string
 	return string(output), err
 }
 
+type fakeNomadHealthCheckOptions struct {
+	devMode        bool
+	nodeNetworks   []map[string]any
+	nodesBody      string
+	detailRequests *atomic.Int64
+}
+
 // runFullHealthCheckAgainstFakeNomad runs scripts/10_health_check.sh in the
 // full profile against real control-plane services and a fake pre-managed,
 // ACL-enforcing Nomad whose one ready node has the given networks.
 func runFullHealthCheckAgainstFakeNomad(t *testing.T, devMode bool, nodeNetworks []map[string]any) (string, error) {
+	t.Helper()
+	return runFullHealthCheckAgainstFakeNomadOptions(t, fakeNomadHealthCheckOptions{
+		devMode:      devMode,
+		nodeNetworks: nodeNetworks,
+		nodesBody:    `[{"ID":"node-1","Name":"fake-node","Status":"ready"}]`,
+	})
+}
+
+func runFullHealthCheckAgainstFakeNomadOptions(t *testing.T, options fakeNomadHealthCheckOptions) (string, error) {
 	t.Helper()
 	stack := startSubmitStackWithoutNomad(t)
 
@@ -931,6 +948,9 @@ func runFullHealthCheckAgainstFakeNomad(t *testing.T, devMode bool, nodeNetworks
 
 	nomadServer, nomadTLS := startNomadTLSStandIn(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if strings.HasPrefix(r.URL.Path, "/v1/node/") && options.detailRequests != nil {
+			options.detailRequests.Add(1)
+		}
 		switch r.URL.Path {
 		case "/v1/status/leader":
 			_ = json.NewEncoder(w).Encode("127.0.0.1:4647")
@@ -943,7 +963,7 @@ func runFullHealthCheckAgainstFakeNomad(t *testing.T, devMode bool, nodeNetworks
 		case "/v1/agent/self":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"config": map[string]any{
-					"DevMode":    devMode,
+					"DevMode":    options.devMode,
 					"Datacenter": "dc1",
 					"Server":     map[string]any{"Enabled": true},
 					"Client":     map[string]any{"Enabled": true, "Options": map[string]any{"driver.allowlist": "docker"}},
@@ -953,9 +973,7 @@ func runFullHealthCheckAgainstFakeNomad(t *testing.T, devMode bool, nodeNetworks
 				"stats": supportedNomadAgentStats(),
 			})
 		case "/v1/nodes":
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"ID": "node-1", "Name": "fake-node", "Status": "ready"},
-			})
+			_, _ = io.WriteString(w, options.nodesBody)
 		case "/v1/node/node-1":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"Attributes": map[string]any{
@@ -967,7 +985,7 @@ func runFullHealthCheckAgainstFakeNomad(t *testing.T, devMode bool, nodeNetworks
 						"HealthDescription": "Healthy",
 					},
 				},
-				"NodeResources": map[string]any{"Networks": nodeNetworks},
+				"NodeResources": map[string]any{"Networks": options.nodeNetworks},
 			})
 		default:
 			http.NotFound(w, r)
@@ -1093,6 +1111,102 @@ func TestHealthCheckScriptRejectsNomadNodeWithoutHostNetwork(t *testing.T) {
 	}
 	if strings.Contains(text, "supported-environment: supported") || strings.Contains(text, "agent is running in -dev mode") {
 		t.Fatalf("unexpected readiness output for a node without a host network: %s", text)
+	}
+}
+
+// ES supports one Nomad client node: its jobs mount folders of the host ES
+// prepared and name no node, so a second ready node could receive a run where
+// those folders do not exist. Readiness refuses more than one ready node
+// before it inspects node detail.
+func TestHealthCheckScriptRefusesMoreThanOneReadyNomadNode(t *testing.T) {
+	var detailRequests atomic.Int64
+	text, err := runFullHealthCheckAgainstFakeNomadOptions(t, fakeNomadHealthCheckOptions{
+		nodeNetworks: fakeNomadLoopbackHostNetworks,
+		nodesBody: `[{"ID":"node-1","Name":"fake-node","Status":"ready"},` +
+			`{"ID":"node-2","Name":"second-node","Status":"ready"}]`,
+		detailRequests: &detailRequests,
+	})
+	if err == nil {
+		t.Fatalf("expected full health check to reject two ready Nomad nodes, got output=%s", text)
+	}
+	if want := "nomad: 2 ready client nodes (fake-node, second-node); ES supports exactly one: stop the others"; !strings.Contains(text, want) {
+		t.Fatalf("expected %q in the health check output, got %s", want, text)
+	}
+	if got := detailRequests.Load(); got != 0 {
+		t.Fatalf("readiness made %d node detail requests before refusing two ready nodes, want 0", got)
+	}
+	if strings.Contains(text, "supported-environment: supported") {
+		t.Fatalf("unexpected readiness success for two ready nodes: %s", text)
+	}
+}
+
+// One ready node beside a node that is not ready is accepted, and readiness
+// inspects only the ready node's detail.
+func TestHealthCheckScriptAcceptsOneReadyNomadNodeBesideOneDown(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		otherNode string
+	}{
+		{"down node", `{"ID":"node-2","Name":"second-node","Status":"down"}`},
+		{"node with a non-string status", `{"ID":"node-2","Name":"second-node","Status":1}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var detailRequests atomic.Int64
+			text, err := runFullHealthCheckAgainstFakeNomadOptions(t, fakeNomadHealthCheckOptions{
+				nodeNetworks:   fakeNomadLoopbackHostNetworks,
+				nodesBody:      `[{"ID":"node-1","Name":"fake-node","Status":"ready"},` + test.otherNode + `]`,
+				detailRequests: &detailRequests,
+			})
+			if err != nil {
+				t.Fatalf("full health check with one ready node beside a %s failed: %v output=%s", test.name, err, text)
+			}
+			if want := "nomad: leader=127.0.0.1:4647 mode=non-dev ready_nodes=1 schedulable_nodes=1 fake-node:cpu.totalcompute=4000"; !strings.Contains(text, want) {
+				t.Fatalf("expected %q in the health check output, got %s", want, text)
+			}
+			if got := detailRequests.Load(); got != 1 {
+				t.Fatalf("readiness made %d node detail requests, want 1 for the ready node", got)
+			}
+			if !strings.Contains(text, "supported-environment: supported") {
+				t.Fatalf("expected supported environment output for one ready node, got %s", text)
+			}
+		})
+	}
+}
+
+// A node list that is empty, cannot be parsed or has the wrong type is
+// refused, and only nodes whose status is ready count (and name other ready
+// nodes by their ID when their name is missing or not a string).
+func TestHealthCheckScriptRefusesMalformedNomadNodeList(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		nodesBody string
+		want      string
+	}{
+		{"empty answer", "", "nomad: the node list could not be read"},
+		{"unparseable answer", "{not json", "nomad: the node list could not be read"},
+		{"node list is not a JSON list", "{}", "nomad: the node list is not a JSON list of objects"},
+		{"node list is null", "null", "nomad: the node list is not a JSON list of objects"},
+		{"node entry is not an object", `["ready"]`, "nomad: the node list is not a JSON list of objects"},
+		{"empty node list", `[]`, "nomad: no ready client nodes"},
+		{"ready nodes with missing or non-string names fall back to IDs",
+			`[{"ID":"node-1","Name":7,"Status":"ready"},{"ID":"node-2","Status":"ready"}]`,
+			"nomad: 2 ready client nodes (node-1, node-2); ES supports exactly one: stop the others"},
+		{"ready node with no usable name or ID is unknown",
+			`[{"Status":"ready"},{"ID":"node-2","Name":"second-node","Status":"ready"}]`,
+			"nomad: 2 ready client nodes (unknown, second-node); ES supports exactly one: stop the others"},
+		{"ready node with a non-string ID is refused as missing an ID",
+			`[{"ID":7,"Name":"fake-node","Status":"ready"}]`,
+			"nomad: fake-node=missing-id"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			text, err := runFullHealthCheckAgainstFakeNomadOptions(t, fakeNomadHealthCheckOptions{
+				nodeNetworks: fakeNomadLoopbackHostNetworks,
+				nodesBody:    test.nodesBody,
+			})
+			if err == nil || !strings.Contains(text, test.want) {
+				t.Fatalf("health check with %s: %v output=%s", test.name, err, text)
+			}
+		})
 	}
 }
 

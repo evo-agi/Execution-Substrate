@@ -336,10 +336,34 @@ if config.get("DevMode") is True:
     )
     raise SystemExit(1)
 
-nodes = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
+try:
+    nodes = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
+except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    print("nomad: the node list could not be read", file=sys.stderr)
+    raise SystemExit(1)
+if not isinstance(nodes, list) or not all(isinstance(node, dict) for node in nodes):
+    print("nomad: the node list is not a JSON list of objects", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def node_display_name(node):
+    for key in ("Name", "ID"):
+        value = node.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return "unknown"
+
+
 ready_nodes = [node for node in nodes if node.get("Status") == "ready"]
 if not ready_nodes:
     print("nomad: no ready client nodes", file=sys.stderr)
+    raise SystemExit(1)
+if len(ready_nodes) > 1:
+    names = ", ".join(node_display_name(node) for node in ready_nodes)
+    print(
+        f"nomad: {len(ready_nodes)} ready client nodes ({names}); ES supports exactly one: stop the others",
+        file=sys.stderr,
+    )
     raise SystemExit(1)
 
 def parse_int(value):
@@ -352,8 +376,9 @@ schedulable = []
 reasons = []
 
 for node in ready_nodes:
-    node_id = (node.get("ID") or "").strip()
-    node_name = (node.get("Name") or node_id or "unknown").strip()
+    raw_id = node.get("ID")
+    node_id = raw_id.strip() if isinstance(raw_id, str) else ""
+    node_name = node_display_name(node)
     if not node_id:
         reasons.append(f"{node_name}=missing-id")
         continue

@@ -27,7 +27,7 @@ import (
 // --fail-with-body, and appends each request, with its JSON body and the
 // client certificate and key it names, to the file STUB_CURL_LOG names.
 const stubCurlProgram = `#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 
 args = sys.argv[1:]
 output = None
@@ -37,11 +37,13 @@ method = "GET"
 body = None
 cert = None
 key = None
+connect_timeout = None
+max_time = None
 url = None
 index = 0
 while index < len(args):
     arg = args[index]
-    if arg in ("--output", "--write-out", "-X", "--data", "--cacert", "--cert", "--key", "--resolve", "-H"):
+    if arg in ("--output", "--write-out", "-X", "--data", "--cacert", "--cert", "--key", "--resolve", "-H", "--connect-timeout", "--max-time"):
         value = args[index + 1]
         if arg == "--output":
             output = value
@@ -56,6 +58,10 @@ while index < len(args):
             cert = value
         elif arg == "--key":
             key = value
+        elif arg == "--connect-timeout":
+            connect_timeout = value
+        elif arg == "--max-time":
+            max_time = value
         index += 2
         continue
     if arg == "--fail-with-body":
@@ -66,7 +72,29 @@ while index < len(args):
 
 path = "/" + url.split("://", 1)[1].split("/", 1)[1]
 with open(os.environ["STUB_CURL_LOG"], "a", encoding="utf-8") as log:
-    log.write(json.dumps({"method": method, "path": path, "body": body, "cert": cert, "key": key}) + "\n")
+    log.write(json.dumps({"method": method, "path": path, "body": body, "cert": cert, "key": key, "connect_timeout": connect_timeout, "max_time": max_time}) + "\n")
+
+if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_HANG_MARKER"):
+    with open(os.environ["STUB_SUBMIT_HANG_MARKER"], "w", encoding="utf-8") as marker:
+        marker.write("submit request arrived\n")
+    while True:
+        time.sleep(1)
+
+if path == "/v1/executions:prepare" and os.environ.get("STUB_PREPARE_DELAY_MARKER"):
+    with open(os.environ["STUB_PREPARE_DELAY_MARKER"], "w", encoding="utf-8") as marker:
+        marker.write("prepare request arrived\n")
+    time.sleep(2)
+
+if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_DELAY_MARKER"):
+    with open(os.environ["STUB_SUBMIT_DELAY_MARKER"], "w", encoding="utf-8") as marker:
+        marker.write("submit request arrived\n")
+    time.sleep(2)
+
+if path.endswith("/status") and os.environ.get("STUB_STATUS_HANG_MARKER"):
+    with open(os.environ["STUB_STATUS_HANG_MARKER"], "w", encoding="utf-8") as marker:
+        marker.write("status request arrived\n")
+    while True:
+        time.sleep(1)
 
 if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_CURL_EXIT"):
     detail = os.environ.get("STUB_SUBMIT_STDERR", "")
@@ -91,6 +119,8 @@ elif path.endswith("/status"):
     status, answer = 200, {"status": "terminal", "terminal": True, "exit_code": 0}
     if os.environ.get("STUB_RUNNING_LOGS"):
         status, answer = 200, {"status": "running", "terminal": False}
+    if os.environ.get("STUB_STATUS_SUBMITTED_MARKER"):
+        status, answer = 200, {"status": "submitted", "terminal": False}
 elif path.endswith("/logs"):
     with open(os.environ["STUB_CURL_LOG"], encoding="utf-8") as log:
         logs_requests = sum(1 for line in log if json.loads(line)["path"] == path)
@@ -113,6 +143,9 @@ if write_out:
     sys.stdout.write(str(status))
 if fail_with_body and status >= 400:
     raise SystemExit(22)
+if path.endswith("/status") and os.environ.get("STUB_STATUS_SUBMITTED_MARKER"):
+    with open(os.environ["STUB_STATUS_SUBMITTED_MARKER"], "w", encoding="utf-8") as marker:
+        marker.write("submitted status answered\n")
 `
 
 const (
@@ -123,11 +156,13 @@ const (
 )
 
 type stubCurlCall struct {
-	Method string         `json:"method"`
-	Path   string         `json:"path"`
-	Body   map[string]any `json:"body"`
-	Cert   string         `json:"cert"`
-	Key    string         `json:"key"`
+	Method         string         `json:"method"`
+	Path           string         `json:"path"`
+	Body           map[string]any `json:"body"`
+	Cert           string         `json:"cert"`
+	Key            string         `json:"key"`
+	ConnectTimeout string         `json:"connect_timeout"`
+	MaxTime        string         `json:"max_time"`
 }
 
 type clientScriptRun struct {
@@ -308,6 +343,7 @@ type executeLoopSummary struct {
 	OK                   bool   `json:"ok"`
 	FailedPhase          string `json:"failed_phase"`
 	FailureCategory      string `json:"failure_category"`
+	Message              string `json:"message"`
 	ErrorCode            string `json:"error_code"`
 	NextStep             string `json:"next_step"`
 	ArtifactDigest       string `json:"artifact_digest"`

@@ -130,6 +130,18 @@ func (ws clientStubWorkspace) wantCallerCredential(t *testing.T, calls []stubCur
 	}
 }
 
+func (ws clientStubWorkspace) wantRequestTimeLimits(t *testing.T, run clientScriptRun) {
+	t.Helper()
+	if len(run.calls) == 0 {
+		t.Fatalf("made no requests:\n%s", run.output)
+	}
+	for _, call := range run.calls {
+		if call.ConnectTimeout != "10" || call.MaxTime != "300" {
+			t.Errorf("%s %s passed --connect-timeout %q and --max-time %q, want 10 and 300", call.Method, call.Path, call.ConnectTimeout, call.MaxTime)
+		}
+	}
+}
+
 func wantOutput(t *testing.T, run clientScriptRun, want ...string) {
 	t.Helper()
 	for _, text := range want {
@@ -137,6 +149,50 @@ func wantOutput(t *testing.T, run clientScriptRun, want ...string) {
 			t.Errorf("output lacks %q:\n%s", text, run.output)
 		}
 	}
+}
+
+// Every request through client_run_request passes both curl time limits
+// named at the top of scripts/internal/client_failures.sh. The health check
+// uses bringup's curl helper instead, so it is not part of this test.
+func TestClientHelpersPassBothRequestTimeLimits(t *testing.T) {
+	t.Run("20_publish", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		run := ws.run(t, "bash", "scripts/20_publish.sh", nil, map[string]string{"PUBLISH_JSON": writeClientRequest(t, ws, "publish.json", `{"artifact_type":"static-script"}`)})
+		ws.wantRequests(t, run, "POST /v1/artifacts:publish")
+		ws.wantRequestTimeLimits(t, run)
+	})
+	t.Run("30_prepare", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		run := ws.run(t, "bash", "scripts/30_prepare.sh", nil, map[string]string{"PREPARE_JSON": writeClientRequest(t, ws, "prepare.json", `{"invocation":{}}`)})
+		ws.wantRequests(t, run, "POST /v1/executions:prepare")
+		ws.wantRequestTimeLimits(t, run)
+	})
+	t.Run("40_submit", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		run := ws.run(t, "bash", "scripts/40_submit.sh", nil, map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{},"mode":"async"}`)})
+		ws.wantRequests(t, run, "POST /v1/executions:submit")
+		ws.wantRequestTimeLimits(t, run)
+	})
+	t.Run("50_lifecycle", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		run := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil, map[string]string{"RUN_ID": "run-0123456789abcdef", "DO_CANCEL": "1"})
+		ws.wantRequests(t, run, "GET /v1/executions/run-0123456789abcdef/status", "GET /v1/executions/run-0123456789abcdef/logs", "POST /v1/executions/run-0123456789abcdef:cancel")
+		ws.wantRequestTimeLimits(t, run)
+	})
+	t.Run("60_execute_loop", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+			[]string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)},
+			map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""})
+		ws.wantRequests(t, run, "POST /v1/executions:prepare", "POST /v1/executions:submit", "GET /v1/executions/run-0123456789abcdef/status", "GET /v1/executions/run-0123456789abcdef/logs")
+		ws.wantRequestTimeLimits(t, run)
+	})
+	t.Run("70_diagnostics", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		run := ws.run(t, "bash", "scripts/70_diagnostics.sh", []string{"--run-id", "run-0123456789abcdef"}, nil)
+		ws.wantRequests(t, run, "GET /v1/executions/run-0123456789abcdef/status", "GET /v1/executions/run-0123456789abcdef/logs")
+		ws.wantRequestTimeLimits(t, run)
+	})
 }
 
 // runClientHelpers runs each client helper with the given bash against the
@@ -210,6 +266,9 @@ func runClientHelpers(t *testing.T, bash string) {
 		run := ws.run(t, bash, "scripts/40_submit.sh", nil, map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{},"mode":"async"}`)})
 		ws.wantRequests(t, run, "POST /v1/executions:submit")
 		wantOutput(t, run, "RUN_ID=run-0123456789abcdef")
+		if strings.Contains(run.output, interruptedSubmitMessage) {
+			t.Errorf("successful submit reported an interrupted submit:\n%s", run.output)
+		}
 		if got := printedRequestLines(run); got != 1 {
 			t.Errorf("printed %d request lines, want 1:\n%s", got, run.output)
 		}
