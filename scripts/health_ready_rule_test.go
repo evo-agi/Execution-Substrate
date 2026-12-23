@@ -328,7 +328,7 @@ if [ -n "$fail" ] && [ "$status" -ge 400 ]; then
   exit 22
 fi
 `, fixture.curlLog, healthStatus, bodyPath, contractStatus)), 0o755)
-	env := fixture.helperEnv("PATH=" + fixture.localBin + string(os.PathListSeparator) + os.Getenv("PATH"))
+	env := fixture.helperEnv("PATH="+fixture.localBin+string(os.PathListSeparator)+os.Getenv("PATH"), "LC_ALL=C")
 	output, err := runRemoteAlphaOperatorHealthcheckTLSRenew(t, env, "--status", "--summary-path", fixture.summary)
 	if err != nil {
 		t.Fatalf("status: %v\n%s", err, output)
