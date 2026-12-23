@@ -3,6 +3,7 @@ package scripts_test
 import (
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -660,32 +661,45 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapHelpDocumentsSecretPosture(t *test
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsSecretArgsAndEnvLikeArgs(t *testing.T) {
 	t.Parallel()
-	for _, args := range [][]string{
-		{"--root-token", "dummy"},
-		{"--vault-token=dummy"},
-		{"--api-key=dummy"},
-		{"--proof-secret-value", "dummy"},
-		{"VAULT_TOKEN=dummy"},
-	} {
-		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+	type refusal struct {
+		name, env, want string
+		args            []string
+	}
+	var cases []refusal
+	for _, flag := range []string{"--root-token", "--unseal-key", "--client-token", "--vault-token", "--api-key", "--jwt-svid", "--private-key", "--password", "--secret", "--proof-secret-value", "--proof-runtime-secret-value", "--secret-value"} {
+		for _, arg := range []string{flag, flag + "=dummy"} {
+			cases = append(cases, refusal{name: strings.TrimLeft(arg, "-"), args: []string{arg}, want: "error: secret material must never be supplied through helper CLI arguments\n"})
+		}
+	}
+	for _, name := range []string{"VAULT_TOKEN", "ROOT_TOKEN", "REMOTE_ALPHA_BOOTSTRAP_ROOT_TOKEN", "REMOTE_ALPHA_BOOTSTRAP_VAULT_TOKEN", "REMOTE_ALPHA_BOOTSTRAP_PROOF_SECRET_VALUE", "REMOTE_ALPHA_PROOF_SECRET_VALUE"} {
+		cases = append(cases, refusal{name: "env_" + name, env: name + "=dummy", want: "error: " + name + " must not be supplied through the environment; use the remote TTY prompt only\n"})
+	}
+	cases = append(cases,
+		refusal{name: "env_like_arg", args: []string{"VAULT_TOKEN=dummy"}, want: "error: env-like assignments are not accepted as helper arguments; use documented non-secret environment configuration only\n"},
+		refusal{name: "unknown_arg", args: []string{"--bogus"}, want: "error: unknown argument: --bogus\n"},
+		refusal{name: "positional_arg", args: []string{"dummy"}, want: "error: unexpected positional argument: dummy\n"},
+	)
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			output, err := runRemoteAlphaBootstrapHelperWithEnv(os.Environ(), args...)
-			if err == nil {
-				t.Fatalf("expected bootstrap helper refusal for %v:\n%s", args, output)
+			env := os.Environ()
+			if tc.env != "" {
+				env = append(env, tc.env)
 			}
+			output, err := runRemoteAlphaBootstrapHelperWithEnv(env, tc.args...)
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+				t.Fatalf("expected exit 2 for %s: %v\n%s", tc.name, err, output)
+			}
+			assertContainsAll(t, "bootstrap helper refusal output", output, tc.want)
 			assertContainsNone(t, "bootstrap helper refusal output", output,
 				"Remote Alpha Vault workload-auth bootstrap helper finished.",
+				"Vault bootstrap authority token",
+				"Proof secret value",
 			)
 		})
 	}
-
-	output, err := runRemoteAlphaBootstrapHelperWithEnv(append(os.Environ(), "VAULT_TOKEN=dummy"))
-	if err == nil {
-		t.Fatalf("expected bootstrap helper to reject VAULT_TOKEN env:\n%s", output)
-	}
-	assertContainsAll(t, "bootstrap helper env refusal", output,
-		"VAULT_TOKEN must not be supplied through the environment",
-	)
 }
 
 func TestRemoteAlphaVaultWorkloadAuthBootstrapPreflightFailsBeforePromptsAndVaultWrites(t *testing.T) {
@@ -757,6 +771,71 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapPreflightFailsBeforePromptsAndVaul
 	}
 	if len(tmpMatches)+len(hiddenTmpMatches) != 0 {
 		t.Fatalf("preflight failure must not leave temp summaries, visible=%v hidden=%v", tmpMatches, hiddenTmpMatches)
+	}
+}
+
+func TestRemoteAlphaVaultWorkloadAuthBootstrapSummaryPathPreflightRefusals(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name, reason string
+		needsNonRoot bool
+		prepare      func(t *testing.T, dir string) string
+	}{
+		{"summary_path_is_directory", "summary_path_not_regular", false, func(t *testing.T, dir string) string {
+			path := filepath.Join(dir, "summary-dir")
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return path
+		}},
+		{"summary_path_not_writable", "summary_path_not_writable", true, func(t *testing.T, dir string) string {
+			path := filepath.Join(dir, "summary.json")
+			if err := os.WriteFile(path, []byte("existing summary\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, 0o400); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+			return path
+		}},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if tc.needsNonRoot && os.Geteuid() == 0 {
+				t.Skip("existing summary writability refusal requires a non-root user")
+			}
+			dir := t.TempDir()
+			summaryPath := tc.prepare(t, dir)
+			output, err := runRemoteAlphaBootstrapHelperWithEnv(append(os.Environ(), "REMOTE_ALPHA_BOOTSTRAP_SUMMARY_PATH="+summaryPath))
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+				t.Fatalf("expected exit 1 for %s: %v\n%s", tc.name, err, output)
+			}
+			assertContainsAll(t, "summary preflight refusal output", output,
+				"failure_class=summary_preflight_failed",
+				"error_classification="+tc.reason,
+				"summary_path="+summaryPath,
+				"summary_parent="+filepath.Dir(summaryPath),
+			)
+			assertContainsNone(t, "summary preflight refusal output", output,
+				"Vault bootstrap authority token", "Proof secret value",
+				"Remote Alpha Vault workload-auth bootstrap helper finished.",
+			)
+			info, statErr := os.Stat(summaryPath)
+			if statErr != nil {
+				t.Fatalf("summary path must be left in place: %v", statErr)
+			}
+			if tc.reason == "summary_path_not_regular" {
+				if !info.IsDir() {
+					t.Fatalf("summary path must remain a directory, got mode %v", info.Mode())
+				}
+			} else if mustRead(t, summaryPath) != "existing summary\n" || info.Mode().Perm() != 0o400 {
+				t.Fatalf("existing summary must not change, mode=%v", info.Mode())
+			}
+		})
 	}
 }
 
@@ -931,6 +1010,56 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapConfigUnreadablePreflightFailsBefo
 	}
 }
 
+func TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsMisalignedConfigBeforePrompts(t *testing.T) {
+	t.Parallel()
+	requireBootstrapNotDumpableCapability(t)
+	const sentinel = "RAW-CONFIG-SENTINEL-MUST-NOT-LEAK"
+	cases := []struct {
+		name, content, messageClass string
+		dir                         bool
+	}{
+		{"invalid_json", `{"vault_config": ` + sentinel, "invalid_json", false},
+		{"missing_vault_config", `{"unrelated":{}}`, "missing_vault_config", false},
+		{"address_not_https", `{"vault_config":{"address":"http://127.0.0.1:8200","auth_mount":"jwt","auth_role":"service_execution","jwt_audience":"vault"}}`, "vault_address_not_https", false},
+		{"auth_mount_mismatch", `{"vault_config":{"address":"https://127.0.0.1:8200","auth_mount":"token","auth_role":"service_execution","jwt_audience":"vault"}}`, "auth_mount_mismatch", false},
+		{"auth_role_mismatch", `{"vault_config":{"address":"https://127.0.0.1:8200","auth_mount":"jwt","auth_role":"other_role","jwt_audience":"vault"}}`, "auth_role_mismatch", false},
+		{"jwt_audience_mismatch", `{"vault_config":{"address":"https://127.0.0.1:8200","auth_mount":"jwt","auth_role":"service_execution","jwt_audience":"other"}}`, "jwt_audience_mismatch", false},
+		{"config_path_not_regular", "", "config_path_not_regular", true},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			configPath := filepath.Join(dir, "workload-zone-vault-config.json")
+			summaryPath := filepath.Join(dir, "summary", "vault-workload-auth-bootstrap-summary.json")
+			if tc.dir {
+				if err := os.Mkdir(configPath, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(configPath, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			output, err := runRemoteAlphaBootstrapHelperWithEnv(append(os.Environ(),
+				"REMOTE_ALPHA_BOOTSTRAP_WORKLOAD_ZONE_CONFIG_PATH="+configPath,
+				"REMOTE_ALPHA_BOOTSTRAP_SUMMARY_PATH="+summaryPath,
+			))
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+				t.Fatalf("expected exit 1 for %s: %v\n%s", tc.name, err, output)
+			}
+			assertContainsNone(t, "misaligned config failure output", output,
+				"Vault bootstrap authority token", "Proof secret value", sentinel, "Traceback",
+			)
+			assertContainsNone(t, "misaligned config failure summary", mustRead(t, summaryPath), sentinel, "X-Vault-Token", "Traceback")
+			summary := assertBootstrapFailureSummary(t, summaryPath, "config_load", "config_invalid", false, false)
+			if summary["failure_message_class"] != tc.messageClass {
+				t.Fatalf("expected failure_message_class=%s, got %#v", tc.messageClass, summary["failure_message_class"])
+			}
+		})
+	}
+}
+
 func TestRemoteAlphaVaultWorkloadAuthBootstrapSpireBundlePreflightFailsBeforePromptsAndVaultWrites(t *testing.T) {
 	t.Parallel()
 	tmpDir := t.TempDir()
@@ -1023,6 +1152,65 @@ exit 17
 	}
 }
 
+func TestRemoteAlphaVaultWorkloadAuthBootstrapSpirePreflightRefusals(t *testing.T) {
+	t.Parallel()
+	cases := []struct{ name, script, messageClass, raw string }{
+		{"command_missing", "", "spire_server_command_missing", ""},
+		{"invalid_json", "#!/bin/sh\nprintf 'RAW-INVALID-SPIRE-JSON'\n", "spire_bundle_json_invalid", "RAW-INVALID-SPIRE-JSON"},
+		{"json_not_object", "#!/bin/sh\nprintf '[\"RAW-SPIRE-ARRAY\"]\\n'\n", "spire_bundle_json_not_object", "RAW-SPIRE-ARRAY"},
+		{"trust_domain_missing", "#!/bin/sh\nprintf '{\"trust_domains\":{\"other.internal\":{\"keys\":[]}}}\\n'\n", "jwt_validation_trust_domain_missing", `"trust_domains"`},
+		{"trust_domain_keys_not_list", "#!/bin/sh\nprintf '{\"trust_domains\":{\"execution.internal\":{\"keys\":\"RAW-SPIRE-KEYS\"}}}\\n'\n", "jwt_validation_trust_domain_missing_keys", "RAW-SPIRE-KEYS"},
+		{"no_jwt_svid_rsa_key", "#!/bin/sh\nprintf '{\"keys\":[{\"kty\":\"RSA\",\"use\":\"x509-svid\",\"n\":\"AQ\",\"e\":\"AQAB\",\"raw\":\"RAW-SPIRE-X509\"}]}\\n'\n", "no_jwt_svid_rsa_key", "RAW-SPIRE-X509"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			fakeBin := filepath.Join(dir, "bin")
+			if err := os.Mkdir(fakeBin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if tc.script != "" {
+				writeExecutable(t, fakeBin, "spire-server", tc.script)
+			}
+			rootToken, proofSecret := "root-token-for-spire-refusal", "proof-value-for-spire-refusal"
+			server, state, caBundle := startFakeBootstrapVault(t, rootToken)
+			configPath := filepath.Join(dir, "workload-zone-vault-config.json")
+			summaryPath := filepath.Join(dir, "summary", "vault-workload-auth-bootstrap-summary.json")
+			writeWorkloadZoneConfig(t, configPath, server.URL, "jwt", "service_execution", "vault", caBundle)
+			env := []string{"REMOTE_ALPHA_BOOTSTRAP_WORKLOAD_ZONE_CONFIG_PATH=" + configPath, "REMOTE_ALPHA_BOOTSTRAP_SUMMARY_PATH=" + summaryPath}
+			if tc.name == "command_missing" {
+				env = append(env, "REMOTE_ALPHA_BOOTSTRAP_SPIRE_SERVER_COMMAND="+filepath.Join(dir, "missing-spire-server"))
+			}
+			output, err := runRemoteAlphaBootstrapHelperWithPTYInput(t, envWithPath(fakeBin, env...), rootToken+"\n"+proofSecret+"\n")
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+				t.Fatalf("expected exit 1 for %s: %v\n%s", tc.name, err, output)
+			}
+			forbidden := []string{"Vault bootstrap authority token", "Proof secret value", rootToken, proofSecret, "X-Vault-Token", "Traceback", `"keys"`, "jwt-svid"}
+			if tc.raw != "" {
+				forbidden = append(forbidden, tc.raw)
+			}
+			assertContainsNone(t, "SPIRE refusal output", output, forbidden...)
+			if len(state.requests) != 0 {
+				t.Fatalf("SPIRE preflight refusal must not call Vault, got %d requests", len(state.requests))
+			}
+			summaryRaw := mustRead(t, summaryPath)
+			assertContainsNone(t, "SPIRE refusal summary", summaryRaw, forbidden...)
+			assertBootstrapSummaryRedactionScanPasses(t, summaryPath, rootToken, proofSecret, tc.raw)
+			summary := readJSONFile(t, summaryPath)
+			spireOp := jsonMap(t, jsonMap(t, summary["operations"])["spire_jwt_validation_material"])
+			if summary["overall_status"] != "fail" || summary["failure_phase"] != "jwt_auth_config" || summary["failure_class"] != "invalid_response" ||
+				summary["secret_prompts_started"] != false || summary["vault_operations_started"] != false ||
+				summary["failure_message_class"] != tc.messageClass || summary["last_completed_operation"] != "workload_zone_config" ||
+				summary["next_operation"] != "jwt_auth_config" || spireOp["status"] != "fail" || spireOp["error_classification"] != "invalid_response" {
+				t.Fatalf("unexpected SPIRE refusal summary for %s: %#v", tc.name, summary)
+			}
+		})
+	}
+}
+
 func TestRemoteAlphaVaultWorkloadAuthBootstrapPromptUnavailableWritesSafeSummaryWithoutSecretValues(t *testing.T) {
 	t.Parallel()
 	requireBootstrapNotDumpableCapability(t)
@@ -1064,6 +1252,43 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapPromptUnavailableWritesSafeSummary
 	}
 }
 
+func TestRemoteAlphaVaultWorkloadAuthBootstrapEmptyPromptSecretsAreRefused(t *testing.T) {
+	t.Parallel()
+	requireBootstrapNotDumpableCapability(t)
+	const rootToken, proofSecret = "hvs.fakeRootTokenForEmptyPrompt1234567890", "sk-fakeProofSecretForEmptyPrompt1234567890"
+	cases := []struct {
+		name, input, phase string
+		proofPrompt        bool
+	}{
+		{"empty_authority", "\n" + proofSecret + "\n", "prompt_bootstrap_authority", false},
+		{"empty_proof", rootToken + "\n\n", "prompt_proof_secret", true},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			run := runRootTokenBootstrap(t, rootToken, proofSecret, tc.input)
+			var exitErr *exec.ExitError
+			if !errors.As(run.err, &exitErr) || exitErr.ExitCode() != 1 {
+				t.Fatalf("expected exit 1 for %s: %v\n%s", tc.name, run.err, run.output)
+			}
+			assertContainsNone(t, "empty prompt secret output", run.output, rootToken, proofSecret, "X-Vault-Token", "Traceback")
+			if tc.proofPrompt {
+				assertContainsAll(t, "empty proof prompt output", run.output, "Proof secret value")
+			} else {
+				assertContainsNone(t, "empty authority prompt output", run.output, "Proof secret value")
+			}
+			if len(run.state.requests) != 0 {
+				t.Fatalf("empty prompt secret must fail before any Vault request, got %d", len(run.state.requests))
+			}
+			summary := assertBootstrapFailureSummary(t, run.summaryPath, tc.phase, "prompt_unavailable", true, false, rootToken, proofSecret)
+			if summary["failure_message_class"] != "empty_prompt" {
+				t.Fatalf("expected failure_message_class=empty_prompt, got %#v", summary["failure_message_class"])
+			}
+		})
+	}
+}
+
 func TestRemoteAlphaVaultWorkloadAuthBootstrapVaultAPIFailuresWriteSafePhaseSummary(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -1074,6 +1299,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapVaultAPIFailuresWriteSafePhaseSumm
 		failureClass string
 	}{
 		{name: "jwt_auth_mount", failPath: "/v1/sys/auth", failStatus: http.StatusForbidden, phase: "jwt_auth_mount", failureClass: "vault_permission_denied"},
+		{name: "vault_auth_failed", failPath: "/v1/sys/auth", failStatus: http.StatusUnauthorized, phase: "jwt_auth_mount", failureClass: "vault_auth_failed"},
 		{name: "kv_v2_mount", failPath: "/v1/sys/mounts", failStatus: http.StatusInternalServerError, phase: "kv_v2_mount", failureClass: "vault_api_error"},
 		{name: "runtime_identity_policy", failPath: "/v1/sys/policies/acl/runtime-identity-proof", failStatus: http.StatusForbidden, phase: "runtime_identity_policy", failureClass: "vault_permission_denied"},
 		{name: "jwt_auth_config", failPath: "/v1/auth/jwt/config", failStatus: http.StatusInternalServerError, phase: "jwt_auth_config", failureClass: "vault_api_error"},
@@ -1296,6 +1522,22 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapFakeVaultWritesExpectedObjectsAndS
 		"POST /v1/proof-secrets/data/runtime-identity-vault-login",
 		"POST /v1/proof-secrets/data/codex-runtime-profile",
 	)
+	authMount := findFakeBootstrapRequest(t, state.requests, "POST", "/v1/sys/auth/jwt")
+	if got := authMount.Body["type"]; got != "jwt" {
+		t.Fatalf("expected auth mount type jwt, got %#v", got)
+	}
+	kvMount := findFakeBootstrapRequest(t, state.requests, "POST", "/v1/sys/mounts/proof-secrets")
+	kvOptions, _ := kvMount.Body["options"].(map[string]any)
+	if kvMount.Body["type"] != "kv" || kvOptions["version"] != "2" {
+		t.Fatalf("expected KV v2 mount, got %#v", kvMount.Body)
+	}
+	policyText := fmt.Sprint(findFakeBootstrapRequest(t, state.requests, "PUT", "/v1/sys/policies/acl/runtime-identity-proof").Body["policy"])
+	assertContainsAll(t, "runtime identity policy", policyText,
+		`path "proof-secrets/data/runtime-identity-vault-login" {`,
+		`path "proof-secrets/data/codex-runtime-profile" {`,
+		`capabilities = ["read"]`,
+	)
+	assertContainsNone(t, "runtime identity policy capabilities", policyText, `"write"`, `"update"`, `"delete"`, `"sudo"`)
 	// Earlier versions go before the new value is written, never after.
 	for _, path := range []string{"runtime-identity-vault-login", "codex-runtime-profile"} {
 		deleteIndex := strings.Index(joined, "DELETE /v1/proof-secrets/metadata/"+path)
@@ -1345,6 +1587,9 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapFakeVaultWritesExpectedObjectsAndS
 	}
 	if got := fmt.Sprint(roleRequest.Body["bound_subject"]); got != "spiffe://execution.internal/workload" {
 		t.Fatalf("unexpected bound_subject %q", got)
+	}
+	if fmt.Sprint(roleRequest.Body["bound_audiences"]) != "[vault]" || fmt.Sprint(roleRequest.Body["token_policies"]) != "[runtime-identity-proof]" {
+		t.Fatalf("unexpected role binding audiences=%v policies=%v", roleRequest.Body["bound_audiences"], roleRequest.Body["token_policies"])
 	}
 	if got := roleRequest.Body["token_ttl"]; got != "15m" {
 		t.Fatalf("expected token_ttl 15m, got %#v", got)
@@ -1441,10 +1686,13 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapFakeVaultWritesExpectedObjectsAndS
 	if len(tmpMatches)+len(hiddenTmpMatches) != 0 {
 		t.Fatalf("successful bootstrap must not leave temp summaries, visible=%v hidden=%v", tmpMatches, hiddenTmpMatches)
 	}
+	if info, err := os.Stat(summaryPath); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("summary must be written with mode 0600, stat=%v err=%v", info, err)
+	}
 
 	spireLogRaw := readIfExists(spireLog)
 	assertContainsAll(t, "fake spire log", spireLogRaw,
-		"bundle show -format spiffe",
+		"args=bundle show -format spiffe -socketPath /run/spire/server/private/api.sock\n",
 	)
 	assertContainsNone(t, "fake spire log must not receive secrets", spireLogRaw,
 		rootToken,
@@ -1547,13 +1795,13 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapWritesAllValidationKeysForWorkload
 	if len(digestSet) != 3 {
 		t.Fatalf("expected three safe public key digests, got %#v", digestSet)
 	}
-	for _, digest := range digestSet {
-		if !strings.HasPrefix(digest, "sha256:") {
-			t.Fatalf("expected safe sha256 digest, got %q", digest)
-		}
+	var wantDigests []string
+	for _, key := range []fakeSpireJWTValidationKey{firstKey, secondKey, thirdKey} {
+		wantDigests = append(wantDigests, fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(key.PEM))))
 	}
-	if aggregateDigest := fmt.Sprint(spireMaterial["public_key_digest"]); !strings.HasPrefix(aggregateDigest, "sha256:") {
-		t.Fatalf("expected aggregate public key digest, got %q", aggregateDigest)
+	wantAggregate := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(strings.Join(wantDigests, "\n"))))
+	if fmt.Sprint(digestSet) != fmt.Sprint(wantDigests) || fmt.Sprint(spireMaterial["public_key_digest"]) != wantAggregate {
+		t.Fatalf("unexpected digests %v / %v, want %v / %v", digestSet, spireMaterial["public_key_digest"], wantDigests, wantAggregate)
 	}
 	jwtAuthConfig := jsonMap(t, operations["jwt_auth_config"])
 	if got := jwtAuthConfig["jwt_validation_pubkeys_count"]; got != float64(3) {
@@ -2043,6 +2291,41 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapSummaryRedactionScanRejectsSecretL
 	)
 }
 
+func TestRemoteAlphaVaultWorkloadAuthBootstrapSummaryRedactionRefusesSecretValues(t *testing.T) {
+	t.Parallel()
+	cases := []struct{ name, rootToken, proofSecret string }{
+		{"authority_secret_in_summary", "workload_auth_success", "proof-value-for-redaction-test"},
+		{"proof_secret_in_summary", "root-token-for-redaction-test", "execution.internal"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			requireBootstrapNotDumpableCapability(t)
+			run := runRootTokenBootstrap(t, tc.rootToken, tc.proofSecret, tc.rootToken+"\n"+tc.proofSecret+"\n")
+			var exitErr *exec.ExitError
+			if !errors.As(run.err, &exitErr) || exitErr.ExitCode() != 1 {
+				t.Fatalf("expected exit 1 when summary redaction blocks: %v\n%s", run.err, run.output)
+			}
+			assertContainsAll(t, "redaction failure output", run.output,
+				"overall_status=fail", "failure_phase=final_redaction failure_class=redaction_blocked",
+			)
+			assertContainsNone(t, "redaction failure output", run.output, tc.rootToken, tc.proofSecret, "X-Vault-Token", "Traceback")
+			if len(run.state.requests) == 0 {
+				t.Fatalf("summary redaction failure must happen after Vault operations started:\n%s", run.output)
+			}
+			if _, statErr := os.Stat(run.summaryPath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("a summary that failed redaction must not be written, stat err=%v", statErr)
+			}
+			for _, pattern := range []string{"*.tmp", ".*.tmp"} {
+				if matches, _ := filepath.Glob(filepath.Join(filepath.Dir(run.summaryPath), pattern)); len(matches) != 0 {
+					t.Fatalf("failed redaction must not leave temp files, got %v", matches)
+				}
+			}
+		})
+	}
+}
+
 func findFakeBootstrapRequest(t *testing.T, requests []fakeBootstrapVaultRequest, method, path string) fakeBootstrapVaultRequest {
 	t.Helper()
 	for _, request := range requests {
@@ -2065,6 +2348,33 @@ func newFakeGenerateRoot() *fakeGenerateRoot {
 		nonce:      "2dbd10f1-8528-6246-09e7-82b25b8aba63",
 		required:   1,
 	}
+}
+
+type rootTokenBootstrapRun struct {
+	output      string
+	err         error
+	state       *fakeBootstrapVaultServer
+	summaryPath string
+}
+
+func runRootTokenBootstrap(t *testing.T, rootToken, proofSecret, input string, extraEnv ...string) rootTokenBootstrapRun {
+	t.Helper()
+	dir := t.TempDir()
+	fakeBin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(fakeBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setupFakeBootstrapSpireServer(t, fakeBin)
+	server, state, caBundle := startFakeBootstrapVault(t, rootToken)
+	configPath := filepath.Join(dir, "workload-zone-vault-config.json")
+	summaryPath := filepath.Join(dir, "summary", "vault-workload-auth-bootstrap-summary.json")
+	writeWorkloadZoneConfig(t, configPath, server.URL, "jwt", "service_execution", "vault", caBundle)
+	env := append([]string{
+		"REMOTE_ALPHA_BOOTSTRAP_WORKLOAD_ZONE_CONFIG_PATH=" + configPath,
+		"REMOTE_ALPHA_BOOTSTRAP_SUMMARY_PATH=" + summaryPath,
+	}, extraEnv...)
+	output, err := runRemoteAlphaBootstrapHelperWithPTYInput(t, envWithPath(fakeBin, env...), input)
+	return rootTokenBootstrapRun{output: output, err: err, state: state, summaryPath: summaryPath}
 }
 
 type unsealKeyBootstrapRun struct {
@@ -2255,6 +2565,39 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapUnsealKeyAuthorityRevokesGenerated
 	)
 }
 
+func TestRemoteAlphaVaultWorkloadAuthBootstrapShortLivedTokenRevokeFailureReportsWarning(t *testing.T) {
+	t.Parallel()
+	g := newFakeGenerateRoot()
+	g.failRevokeFor = g.childToken
+	run := runUnsealKeyBootstrap(t, g, "", 0, g.unsealKey+"\n")
+	if run.err != nil {
+		t.Fatalf("a short-lived revoke failure is reported and expires by itself: %v\n%s\nsummary=%s", run.err, run.output, readIfExists(run.summaryPath))
+	}
+	profile := findFakeBootstrapRequest(t, run.state.requests, http.MethodPost, "/v1/proof-secrets/data/codex-runtime-profile")
+	proofValue, _ := profile.Body["data"].(map[string]any)["api_key"].(string)
+	secrets := []string{g.unsealKey, g.rootToken, g.childToken, g.otp, g.nonce, proofValue}
+	assertContainsAll(t, "short-lived revoke failure output", run.output,
+		"WARNING: the short-lived token for this run could not be revoked; it expires by itself 15m after it was made. The root token made from the unseal key was already revoked.",
+		"overall_status=pass",
+	)
+	assertContainsNone(t, "short-lived revoke failure output", run.output, "the short-lived token for this run is revoked too.", "Proof secret value")
+	assertContainsNone(t, "short-lived revoke failure output", run.output, secrets...)
+	if fmt.Sprint(g.revoked) != fmt.Sprint([]string{g.rootToken}) {
+		t.Fatalf("expected only the root token revoked, got %v", g.revoked)
+	}
+	assertContainsNone(t, "short-lived revoke failure spire log", readIfExists(run.spireLog), secrets...)
+	summaryRaw := mustRead(t, run.summaryPath)
+	assertContainsNone(t, "short-lived revoke failure summary", summaryRaw, secrets...)
+	assertBootstrapSummaryRedactionScanPasses(t, run.summaryPath, secrets...)
+	summary := readJSONFile(t, run.summaryPath)
+	operations := jsonMap(t, summary["operations"])
+	childRevoke := jsonMap(t, operations["short_lived_authority_token_revoke"])
+	if summary["overall_status"] != "pass" || childRevoke["status"] != "fail" || childRevoke["error_classification"] != "vault_api_error" ||
+		childRevoke["failure_message_class"] != "http_500" || jsonMap(t, operations["generated_root_token_revoke"])["status"] != "pass" {
+		t.Fatalf("unexpected short-lived revoke failure summary: %s", summaryRaw)
+	}
+}
+
 func TestRemoteAlphaVaultWorkloadAuthBootstrapUnsealKeyAuthorityFailures(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -2308,6 +2651,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapUnsealKeyAuthorityFailures(t *test
 			failureClass: "vault_api_error",
 			want:         []string{"POST /v1/auth/token/revoke-self token=root"},
 			revoked:      func(g *fakeGenerateRoot) []string { return []string{g.rootToken} },
+			output:       []string{"The root token made from the unseal key was revoked at once."},
 		},
 		{
 			name:         "create_orphan_and_root_revoke_fail",
@@ -2424,6 +2768,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsInvalidChoicesBeforePrompts
 		{name: "authority", env: "REMOTE_ALPHA_BOOTSTRAP_AUTHORITY=root", messageClass: "authority_not_root_token_or_unseal_key"},
 		{name: "authority_partial", env: "REMOTE_ALPHA_BOOTSTRAP_AUTHORITY=unseal", messageClass: "authority_not_root_token_or_unseal_key"},
 		{name: "proof_value", env: "REMOTE_ALPHA_BOOTSTRAP_PROOF_VALUE=random", messageClass: "proof_value_not_prompt_or_generate"},
+		{name: "generate_root_access", env: "REMOTE_ALPHA_BOOTSTRAP_GENERATE_ROOT_ACCESS=always", messageClass: "generate_root_access_not_as_configured_or_temporary_config"},
 		{name: "standing_root_tokens", env: "REMOTE_ALPHA_BOOTSTRAP_STANDING_ROOT_TOKENS=delete", messageClass: "standing_root_tokens_not_report_or_revoke"},
 		{name: "standing_root_tokens_revoke_needs_unseal_key", env: "REMOTE_ALPHA_BOOTSTRAP_STANDING_ROOT_TOKENS=revoke REMOTE_ALPHA_BOOTSTRAP_AUTHORITY=root-token", messageClass: "standing_root_tokens_revoke_needs_unseal_key"},
 	}
@@ -2634,10 +2979,17 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapTemporaryGenerateRootAccess(t *tes
 		loadedExtra      string
 		afterFirstStatus bool
 		output           string
+		messageClass     string
+		extraEnv         []string
+		missingConfig    bool
 	}{
 		{name: "as_configured_refused", content: original, reloadMode: "ok", access: "as-configured", phase: "generate_root_access_preflight", failureClass: "generate_root_unauthenticated_access_disabled", vaultOps: true, reloads: "0"},
-		{name: "config_already_mentions_the_setting", content: original + "enable_unauthenticated_access = [\"rekey\"]\n", reloadMode: "ok", access: "temporary-config", phase: "vault_config_preflight", failureClass: "config_invalid", reloads: "0"},
+		{name: "config_already_mentions_the_setting", content: original + "enable_unauthenticated_access = [\"rekey\"]\n", reloadMode: "ok", access: "temporary-config", phase: "vault_config_preflight", failureClass: "config_invalid", messageClass: "vault_config_already_mentions_enable_unauthenticated_access", reloads: "0"},
 		{name: "needs_unseal_key_authority", content: original, reloadMode: "ok", access: "temporary-config", authority: "root-token", phase: "bootstrap_choices", failureClass: "config_invalid", reloads: "0"},
+		{name: "relative_config_path", content: original, reloadMode: "ok", access: "temporary-config", phase: "vault_config_preflight", failureClass: "config_invalid", messageClass: "vault_config_path_not_absolute", reloads: "0", extraEnv: []string{"REMOTE_ALPHA_BOOTSTRAP_VAULT_CONFIG_PATH=relative/vault.hcl"}},
+		{name: "missing_config", content: original, reloadMode: "ok", access: "temporary-config", phase: "vault_config_preflight", failureClass: "config_invalid", messageClass: "vault_config_not_a_regular_file", reloads: "0", missingConfig: true},
+		{name: "reload_command_missing", content: original, reloadMode: "ok", access: "temporary-config", phase: "vault_config_preflight", failureClass: "config_invalid", messageClass: "vault_reload_command_not_found", reloads: "0", extraEnv: []string{"REMOTE_ALPHA_BOOTSTRAP_VAULT_RELOAD_COMMAND=/nonexistent/fake-vault-reload"}},
+		{name: "reload_command_unparseable", content: original, reloadMode: "ok", access: "temporary-config", phase: "vault_config_preflight", failureClass: "config_invalid", messageClass: "vault_reload_command_not_found", reloads: "0", extraEnv: []string{"REMOTE_ALPHA_BOOTSTRAP_VAULT_RELOAD_COMMAND='unterminated"}},
 		{name: "reload_fails", content: original, reloadMode: "fail", access: "temporary-config", phase: "generate_root_access_enable", failureClass: "vault_reload_failed", prompts: true, vaultOps: true, reloads: "2", warning: true},
 		{name: "reload_has_no_effect", content: original, reloadMode: "noeffect", access: "temporary-config", phase: "generate_root_access_enable", failureClass: "generate_root_access_not_enabled", prompts: true, vaultOps: true, reloads: "2"},
 		{name: "restore_reload_fails", content: original, reloadMode: "fail-second", access: "temporary-config", phase: "generate_root_access_restore", failureClass: "vault_config_restore_failed", prompts: true, vaultOps: true, reloads: "2", warning: true, revoked: func(g *fakeGenerateRoot) []string { return []string{g.rootToken, g.childToken} }},
@@ -2656,6 +3008,11 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapTemporaryGenerateRootAccess(t *tes
 			g := newFakeGenerateRoot()
 			f, env := newTemporaryAccessFixture(t, tc.content, tc.reloadMode)
 			g.refuseUnauthenticated, g.loadedConfigPath = true, f.loadedPath
+			if tc.missingConfig {
+				if err := os.Remove(f.configPath); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if tc.loadedExtra != "" {
 				openInMemory := func(*fakeGenerateRoot) {
 					if err := os.WriteFile(f.loadedPath, append(append([]byte{}, f.original...), tc.loadedExtra...), 0o600); err != nil {
@@ -2672,11 +3029,18 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapTemporaryGenerateRootAccess(t *tes
 			if tc.authority != "" {
 				env = append(env, "REMOTE_ALPHA_BOOTSTRAP_AUTHORITY="+tc.authority)
 			}
+			env = append(env, tc.extraEnv...)
 			run := runUnsealKeyBootstrap(t, g, "", 0, g.unsealKey+"\n", env...)
 			if run.err == nil {
 				t.Fatalf("expected a failure:\n%s", run.output)
 			}
-			f.assertUnchanged(t)
+			if tc.missingConfig {
+				if _, err := os.Stat(f.configPath); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("missing vault config must stay absent, stat err=%v", err)
+				}
+			} else {
+				f.assertUnchanged(t)
+			}
 			if got := f.reloads(t); got != tc.reloads {
 				t.Fatalf("expected %s reloads, got %s", tc.reloads, got)
 			}
@@ -2708,7 +3072,10 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapTemporaryGenerateRootAccess(t *tes
 			}
 			secrets := []string{g.unsealKey, g.rootToken, g.childToken, g.otp, g.nonce}
 			assertContainsNone(t, "output", run.output, secrets...)
-			assertBootstrapFailureSummary(t, run.summaryPath, tc.phase, tc.failureClass, tc.prompts, tc.vaultOps, secrets...)
+			summary := assertBootstrapFailureSummary(t, run.summaryPath, tc.phase, tc.failureClass, tc.prompts, tc.vaultOps, secrets...)
+			if tc.messageClass != "" && summary["failure_message_class"] != tc.messageClass {
+				t.Fatalf("expected failure_message_class=%s, got %#v", tc.messageClass, summary["failure_message_class"])
+			}
 		})
 	}
 }
@@ -2774,6 +3141,9 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapStandingRootTokens(t *testing.T) {
 			standing := readJSONFile(t, run.summaryPath)["operations"].(map[string]any)["standing_root_tokens"].(map[string]any)
 			if got := fmt.Sprintf("%v %v %v", standing["found"], standing["revoked"], standing["action"]); got != tc.wantCounts {
 				t.Fatalf("expected found, revoked, action %q, got %q", tc.wantCounts, got)
+			}
+			if standing["accessors_recorded"] != false {
+				t.Fatalf("the summary must not record accessors, got %#v", standing)
 			}
 		})
 	}
