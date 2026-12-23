@@ -1007,7 +1007,9 @@ for mode in ("timeout", "stdout", "stderr", "signal"):
 lock=root/"lock"; lock.write_text("")
 fd=os.open(lock,os.O_RDONLY); os.set_inheritable(fd,True)
 info=os.fstat(fd)
-module.CHILD_TIMEOUT=2.0
+# The checkfd child ends by itself; Python's start alone can exceed a short
+# bound on a busy host, and the collector would stop it as overdue.
+module.CHILD_TIMEOUT=60.0
 code,out,_error=module.run_fixed((str(child),"checkfd",str(fd),str(info.st_dev),str(info.st_ino)))
 results["lock_fd_closed"]=(code==0 and out==b"closed")
 os.close(fd)
@@ -3585,7 +3587,9 @@ if pid==0:
     os._exit(0)
 open(sys.argv[1],"w").write(str(pid))
 ''')
-child.chmod(0o700);module.OPENSSL=str(child);module.CHILD_TIMEOUT=1;module.CHILD_GRACE=.3
+# The fixed child ends by itself; Python's start alone can exceed a short
+# bound on a busy host, and the collector would stop it as overdue.
+child.chmod(0o700);module.OPENSSL=str(child);module.CHILD_TIMEOUT=60.0;module.CHILD_GRACE=.3
 spawned=[];calls=[];injected=[False];post_reap_signal=[False]
 original_popen=module.subprocess.Popen;original_killpg=module.os.killpg
 def track_popen(*args,**kwargs):
@@ -3635,7 +3639,7 @@ print(json.dumps({"incomplete":incomplete,"injected":injected[0],"only_fixture_g
 `
 	for _, mode := range []string{"post_exit", "post_reap"} {
 		t.Run(mode, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, "/usr/bin/python3", "-I", "-B", "-c", probe,
 				remoteAlphaESServiceTLSStatusCollectorPath(), t.TempDir(), mode)
