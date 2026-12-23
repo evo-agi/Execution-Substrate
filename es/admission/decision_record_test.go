@@ -828,7 +828,8 @@ func TestTheRecordedArtifactTypeIsAShortName(t *testing.T) {
 
 // The longest entry that a request can make fits the record: eight mounts,
 // every part at its longest, in the second entry of a run, which is longer than
-// its admit. The SPIFFE standard limits an ID to 2,048 bytes.
+// its admit. The SPIFFE standard limits an ID to 2,048 bytes, and the owner's SPIRE
+// registrations keep to that.
 func TestTheLongestEntryFitsTheRecord(t *testing.T) {
 	f := newDecisionFixture(t)
 	longestID := "spiffe://" + strings.Repeat("i", 2048-len("spiffe://"))

@@ -95,7 +95,8 @@ var decisionRecordContract = []string{
 	"- ES deletes no entry. The record takes 1,000,000 entries, of at most 32 KiB each: usually about 1.4 KB, and about 4 KB for a run with eight mounts. " +
 		"Once it has room for fewer than 100,000 more, ES says in its log, every 1,000 entries, how much room is left.",
 	"- No request makes an entry too long. " +
-		"Of what a caller or a publisher chooses, an entry holds only digests and a trace ID, which have a fixed length, an artifact type of at most 128 characters for each artifact, and SPIFFE IDs, which the SPIFFE standard limits to 2,048 bytes.",
+		"Of what a caller or a publisher chooses, an entry holds only digests and a trace ID, which have a fixed length, and for each artifact a type of at most 128 characters. " +
+		"It also holds SPIFFE IDs: the owner's SPIRE registrations choose those, and must keep to the 2,048 bytes that the SPIFFE standard allows, because ES does not check that.",
 	"- The owner reads and trims the record with `es state decisions` and `es state trim-decisions`, with ES stopped (`.docs/system_overview/configuration.md`, ES, \"state\"). " +
 		"Only the user ES runs as, and root, can read it: no route serves it, and `GET /health` says nothing about it.",
 	"### Without a record there is no admission",
