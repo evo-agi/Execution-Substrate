@@ -148,6 +148,11 @@ type ConfiguredStaticScriptLiteralDenyEntryConfig struct {
 // again after Nomad was slow or did not answer.
 const MaxEGSAndNomadTimeoutSeconds = 60
 
+// MaxTimeoutSeconds bounds the HTTP server and dependency timeouts ES turns
+// into a time.Duration. A larger value is refused at startup, so a mistyped
+// number cannot wrap around to a negative duration.
+const MaxTimeoutSeconds = 3600
+
 type NomadConfig struct {
 	// BaseURL is Nomad's HTTPS API on loopback: https://<loopback IP>:<port>.
 	// ES dials exactly this address and uses no proxy.
@@ -274,14 +279,14 @@ func (c Config) Validate() error {
 	if c.HTTP.Port < 0 || c.HTTP.Port > 65535 {
 		return fmt.Errorf("http.port must be between 0 and 65535")
 	}
-	if c.HTTP.ReadTimeoutSeconds <= 0 {
-		return fmt.Errorf("http.read_timeout_seconds must be greater than 0")
+	if err := validateTimeoutSeconds("http.read_timeout_seconds", c.HTTP.ReadTimeoutSeconds); err != nil {
+		return err
 	}
-	if c.HTTP.WriteTimeoutSeconds <= 0 {
-		return fmt.Errorf("http.write_timeout_seconds must be greater than 0")
+	if err := validateTimeoutSeconds("http.write_timeout_seconds", c.HTTP.WriteTimeoutSeconds); err != nil {
+		return err
 	}
-	if c.HTTP.ShutdownTimeoutSeconds <= 0 {
-		return fmt.Errorf("http.shutdown_timeout_seconds must be greater than 0")
+	if err := validateTimeoutSeconds("http.shutdown_timeout_seconds", c.HTTP.ShutdownTimeoutSeconds); err != nil {
+		return err
 	}
 
 	if strings.TrimSpace(c.TLS.CertFile) == "" {
@@ -307,7 +312,7 @@ func (c Config) Validate() error {
 	if err := c.Dependencies.ArtifactRegistry.Validate("dependencies.artifact_registry"); err != nil {
 		return err
 	}
-	if err := c.Dependencies.ExecutionGovernance.Validate("dependencies.execution_governance"); err != nil {
+	if err := c.Dependencies.ExecutionGovernance.validateFields("dependencies.execution_governance"); err != nil {
 		return err
 	}
 	if c.AdmissionPolicy != nil {
@@ -358,6 +363,11 @@ func (c Config) Validate() error {
 		if err := validateNomadTokenFilePlacement(c.Nomad.TokenFile, c.Execution); err != nil {
 			return err
 		}
+	}
+	// The EGS and Nomad timeout sum rule above runs first, so a submit
+	// configuration above both limits gets that rule's refusal.
+	if err := c.Dependencies.ExecutionGovernance.validateTimeoutLimit("dependencies.execution_governance"); err != nil {
+		return err
 	}
 	if err := c.State.Validate("state", c); err != nil {
 		return err
@@ -425,6 +435,16 @@ func (c RuntimeConfigConfig) Validate() error {
 }
 
 func (c DependencyConfig) Validate(field string) error {
+	if err := c.validateFields(field); err != nil {
+		return err
+	}
+	return c.validateTimeoutLimit(field)
+}
+
+// validateFields checks the dependency settings other than the one-hour limit
+// on timeout_seconds. Config.Validate calls it before the EGS and Nomad
+// timeout sum rule, so that rule answers first when both limits are broken.
+func (c DependencyConfig) validateFields(field string) error {
 	if strings.TrimSpace(c.BaseURL) == "" {
 		return fmt.Errorf("%s.base_url is required", field)
 	}
@@ -446,6 +466,24 @@ func (c DependencyConfig) Validate(field string) error {
 	}
 	if c.TimeoutSeconds <= 0 {
 		return fmt.Errorf("%s.timeout_seconds must be greater than 0", field)
+	}
+	return nil
+}
+
+func (c DependencyConfig) validateTimeoutLimit(field string) error {
+	return refuseTimeoutAboveLimit(field+".timeout_seconds", c.TimeoutSeconds)
+}
+
+func validateTimeoutSeconds(field string, seconds int) error {
+	if seconds <= 0 {
+		return fmt.Errorf("%s must be greater than 0", field)
+	}
+	return refuseTimeoutAboveLimit(field, seconds)
+}
+
+func refuseTimeoutAboveLimit(field string, seconds int) error {
+	if seconds > MaxTimeoutSeconds {
+		return fmt.Errorf("%s is %d, above the limit of %d: lower it", field, seconds, MaxTimeoutSeconds)
 	}
 	return nil
 }

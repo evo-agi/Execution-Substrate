@@ -21,6 +21,8 @@ All current services require:
 - `tls.key_file`
 - `tls.client_ca_file`
 
+In ES, `http.read_timeout_seconds`, `http.write_timeout_seconds` and `http.shutdown_timeout_seconds` must be at most 3600 (one hour); ES refuses a larger value at startup.
+
 All path values are expected to be explicit local filesystem paths.
 
 For the current slice-0 operator path, ARS, EGS, AGS, and ES run as containers. Their config files, referenced TLS files, and any writable host state are mounted into those containers at the same absolute paths named in config. Relative paths are therefore not valid for the primary bring-up path.
@@ -446,6 +448,7 @@ changes only a single-segment `operator` entry, which it turns into
 - verifier key IDs and public keys must match the active EGS and AGS signers
 - ES refuses at startup a verifier public key whose private seed is one byte repeated, the keys of the example configurations (see "Signing keys" above)
 - all dependency base URLs must be absolute `https://` URLs
+- `dependencies.artifact_registry.timeout_seconds` and `dependencies.execution_governance.timeout_seconds` must be at most 3600 (one hour), the same limit as the `http.*_timeout_seconds` fields (see "Shared Conventions"); ES refuses a larger value at startup
 - the trust read of each Prepare, each Submit and each `GET /health` waits
   for EGS at most `dependencies.execution_governance.timeout_seconds` or
   four fifths of `http.write_timeout_seconds`, whichever is shorter, so a

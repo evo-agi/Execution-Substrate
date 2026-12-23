@@ -881,6 +881,123 @@ func TestEGSAndNomadTimeoutsTogetherAreAtMostTheRevocationWaitAllows(t *testing.
 	}
 }
 
+func TestConfigValidateRefusesTimeoutsAboveMaxTimeoutSeconds(t *testing.T) {
+	if MaxTimeoutSeconds != 3600 {
+		t.Fatalf("MaxTimeoutSeconds = %d; one hour is 3600", MaxTimeoutSeconds)
+	}
+	fields := []struct {
+		name string
+		set  func(*Config, int)
+	}{
+		{"http.read_timeout_seconds", func(c *Config, seconds int) { c.HTTP.ReadTimeoutSeconds = seconds }},
+		{"http.write_timeout_seconds", func(c *Config, seconds int) { c.HTTP.WriteTimeoutSeconds = seconds }},
+		{"http.shutdown_timeout_seconds", func(c *Config, seconds int) { c.HTTP.ShutdownTimeoutSeconds = seconds }},
+		{"dependencies.artifact_registry.timeout_seconds", func(c *Config, seconds int) { c.Dependencies.ArtifactRegistry.TimeoutSeconds = seconds }},
+		{"dependencies.execution_governance.timeout_seconds", func(c *Config, seconds int) { c.Dependencies.ExecutionGovernance.TimeoutSeconds = seconds }},
+	}
+	for _, field := range fields {
+		t.Run(field.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			if cfg.SubmitConfigured() {
+				t.Fatal("control: the base configuration must not submit")
+			}
+			field.set(&cfg, MaxTimeoutSeconds)
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("%s = %d refused: %v", field.name, MaxTimeoutSeconds, err)
+			}
+			raw, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(writeTempConfig(t, string(raw))); err != nil {
+				t.Fatalf("Load with %s = %d refused: %v", field.name, MaxTimeoutSeconds, err)
+			}
+			for _, seconds := range []int{MaxTimeoutSeconds + 1, 9300000000} {
+				cfg := validTestConfig()
+				field.set(&cfg, seconds)
+				want := fmt.Sprintf("%s is %d, above the limit of %d: lower it", field.name, seconds, MaxTimeoutSeconds)
+				if err := cfg.Validate(); err == nil || err.Error() != want {
+					t.Fatalf("%s = %d: got %v, want %q", field.name, seconds, err, want)
+				}
+				raw, err := json.Marshal(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := Load(writeTempConfig(t, string(raw))); err == nil || err.Error() != want {
+					t.Fatalf("Load with %s = %d: got %v, want %q", field.name, seconds, err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadRefusesEmptyMalformedAndWrongTypeTimeoutFields(t *testing.T) {
+	timeoutPaths := []struct {
+		name string
+		path []string
+	}{
+		{"http.read_timeout_seconds", []string{"http", "read_timeout_seconds"}},
+		{"http.write_timeout_seconds", []string{"http", "write_timeout_seconds"}},
+		{"http.shutdown_timeout_seconds", []string{"http", "shutdown_timeout_seconds"}},
+		{"dependencies.artifact_registry.timeout_seconds", []string{"dependencies", "artifact_registry", "timeout_seconds"}},
+		{"dependencies.execution_governance.timeout_seconds", []string{"dependencies", "execution_governance", "timeout_seconds"}},
+	}
+	parentAt := func(doc map[string]any, path []string) map[string]any {
+		for _, key := range path[:len(path)-1] {
+			doc = doc[key].(map[string]any)
+		}
+		return doc
+	}
+	for _, field := range timeoutPaths {
+		t.Run(field.name, func(t *testing.T) {
+			lastKey := field.path[len(field.path)-1]
+			for _, tc := range []struct {
+				name    string
+				change  func(map[string]any)
+				want    string
+				exactly bool
+			}{
+				{"missing", func(doc map[string]any) { delete(parentAt(doc, field.path), lastKey) }, field.name + " must be greater than 0", true},
+				{"null", func(doc map[string]any) { parentAt(doc, field.path)[lastKey] = nil }, field.name + " must be greater than 0", true},
+				{"string", func(doc map[string]any) { parentAt(doc, field.path)[lastKey] = "3600" }, "decode config: json: cannot unmarshal string", false},
+				{"fractional number", func(doc map[string]any) { parentAt(doc, field.path)[lastKey] = 3600.5 }, "decode config: json: cannot unmarshal number 3600.5", false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var doc map[string]any
+					if err := json.Unmarshal([]byte(validTestConfigJSON()), &doc); err != nil {
+						t.Fatal(err)
+					}
+					tc.change(doc)
+					raw, err := json.Marshal(doc)
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, err = Load(writeTempConfig(t, string(raw)))
+					if err == nil {
+						t.Fatalf("Load accepted %s %s", field.name, tc.name)
+					}
+					if tc.exactly && err.Error() != tc.want || !tc.exactly && !strings.HasPrefix(err.Error(), tc.want) {
+						t.Fatalf("Load with %s %s: got %v, want %q", field.name, tc.name, err, tc.want)
+					}
+				})
+			}
+		})
+	}
+	t.Run("config document", func(t *testing.T) {
+		for _, tc := range []struct{ name, raw string }{
+			{"empty", ""},
+			{"malformed", validTestConfigJSON()[:len(validTestConfigJSON())-1]},
+			{"array", "[]"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := Load(writeTempConfig(t, tc.raw)); err == nil || !strings.HasPrefix(err.Error(), "decode config: ") {
+					t.Fatalf("Load of %s config: got %v, want a decode config refusal", tc.name, err)
+				}
+			})
+		}
+	})
+}
+
 func TestLoadRejectsTrailingDataAfterFirstDocument(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "es.json")
 	if err := os.WriteFile(configPath, []byte(validTestConfigJSON()+"\n{}"), 0o600); err != nil {
