@@ -256,7 +256,7 @@ func TestRemoteAlphaSPIREAgentRootParsesNoSPIREData(t *testing.T) {
 	})
 
 	t.Run("the_check_is_stopped_at_its_output_bound_and_time_limit", func(t *testing.T) {
-		// Not parallel: this subtest gives the check a 1-second time limit and measures how long refresh takes.
+		// The parent test is parallel, so this subtest runs beside other tests though not its siblings; it allows 30 seconds for the check's 1-second time limit.
 		a := newSPIREAgentDataCheckRoot(t)
 		limit := 2*(1<<20) + (64 << 10)
 		a.write(filepath.Join(a.root, "view-reply-bundle"), strings.Repeat(" ", limit+1), 0o644)
