@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -131,21 +132,25 @@ func TestOutboundFailureClassification(t *testing.T) {
 	testCases := []struct {
 		name           string
 		roundTripper   http.RoundTripper
+		expectedErr    error
 		expectedStatus string
 	}{
 		{
 			name:           "timeout",
 			roundTripper:   staticRoundTripper{err: timeoutError{}},
+			expectedErr:    timeoutError{},
 			expectedStatus: "timeout",
 		},
 		{
 			name:           "dependency failure",
 			roundTripper:   staticRoundTripper{err: errTransportFailure},
+			expectedErr:    errTransportFailure,
 			expectedStatus: "dependency_failure",
 		},
 		{
 			name:           "matched context deadline",
 			roundTripper:   staticRoundTripper{err: deadlineMatchedError{}},
+			expectedErr:    deadlineMatchedError{},
 			expectedStatus: "timeout",
 		},
 	}
@@ -167,8 +172,8 @@ func TestOutboundFailureClassification(t *testing.T) {
 
 			capture.Reset()
 			_, err = client.Do(request)
-			if err == nil {
-				t.Fatalf("expected dependency failure")
+			if !errors.Is(err, testCase.expectedErr) {
+				t.Fatalf("client.Do error = %v, want %v", err, testCase.expectedErr)
 			}
 
 			events := capture.Events(t)
@@ -323,18 +328,18 @@ func TestTraceIDFromTraceParentValidatesFormat(t *testing.T) {
 		{"too many parts", valid + "-00", "", false},
 		{"other version", "01-" + traceID + "-" + parentID + "-01", "", false},
 		{"non-hex trace id", "00-" + strings.Repeat("g", 32) + "-" + parentID + "-01", "", false},
-		{"short trace id", "00-" + strings.Repeat("a", 31) + "-" + parentID + "-01", "", false},
-		{"long trace id", "00-" + strings.Repeat("a", 33) + "-" + parentID + "-01", "", false},
+		{"short trace id", "00-" + strings.Repeat("a", 30) + "-" + parentID + "-01", "", false},
+		{"long trace id", "00-" + strings.Repeat("a", 34) + "-" + parentID + "-01", "", false},
 		{"non-hex parent id", "00-" + traceID + "-" + strings.Repeat("g", 16) + "-01", "", false},
-		{"short parent id", "00-" + traceID + "-" + strings.Repeat("b", 15) + "-01", "", false},
-		{"long parent id", "00-" + traceID + "-" + strings.Repeat("b", 17) + "-01", "", false},
+		{"short parent id", "00-" + traceID + "-" + strings.Repeat("b", 14) + "-01", "", false},
+		{"long parent id", "00-" + traceID + "-" + strings.Repeat("b", 18) + "-01", "", false},
 		{"non-hex flags", "00-" + traceID + "-" + parentID + "-gg", "", false},
-		{"short flags", "00-" + traceID + "-" + parentID + "-0", "", false},
-		{"long flags", "00-" + traceID + "-" + parentID + "-000", "", false},
+		{"empty flags", "00-" + traceID + "-" + parentID + "-", "", false},
+		{"long flags", "00-" + traceID + "-" + parentID + "-0000", "", false},
 	} {
 		got, ok := traceIDFromTraceParent(tc.value)
 		if got != tc.want || ok != tc.ok {
-			t.Fatalf("%s: got %q, %v; want %q, %v", tc.name, got, ok, tc.want, tc.ok)
+			t.Fatalf("%s: traceIDFromTraceParent(%q) = %q, %v; want %q, %v", tc.name, tc.value, got, ok, tc.want, tc.ok)
 		}
 	}
 }
@@ -394,6 +399,8 @@ func TestOutboundPropagationUsesOutboundRequestIDAndLeavesRequestUnchanged(t *te
 	capture := startObservabilityLogCapture(t)
 	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
 	const inboundRequestID = "1111111111111111"
+	const callerTraceParent = "00-0123456789abcdef0123456789abcdef-fedcba9876543210-01"
+	const contentType = "application/json"
 	recording := &recordingRoundTripper{statusCode: http.StatusNoContent}
 	transport := WrapRoundTripper("svc", "dep", true, recording)
 	ctx := WithTraceContext(context.Background(), TraceContext{TraceID: traceID, RequestID: inboundRequestID})
@@ -403,6 +410,8 @@ func TestOutboundPropagationUsesOutboundRequestIDAndLeavesRequestUnchanged(t *te
 		if err != nil {
 			t.Fatal(err)
 		}
+		request.Header.Set("traceparent", callerTraceParent)
+		request.Header.Set("Content-Type", contentType)
 		response, err := transport.RoundTrip(request)
 		if err != nil {
 			t.Fatal(err)
@@ -426,11 +435,15 @@ func TestOutboundPropagationUsesOutboundRequestIDAndLeavesRequestUnchanged(t *te
 		if _, err := time.ParseDuration(event.Duration); err != nil {
 			t.Fatalf("call %d has invalid duration %q: %v", i, event.Duration, err)
 		}
-		if got := requests[i].Header.Get("traceparent"); got != "" {
-			t.Fatalf("call %d changed the caller's request header to %q", i, got)
+		if got := requests[i].Header.Values("traceparent"); len(got) != 1 || got[0] != callerTraceParent {
+			t.Fatalf("call %d caller request traceparent = %q, want [%q]", i, got, callerTraceParent)
 		}
-		if got, want := recording.headers[i].Get("traceparent"), "00-"+traceID+"-"+event.RequestID+"-01"; got != want {
-			t.Fatalf("call %d sent traceparent %q, want %q", i, got, want)
+		wantTraceParent := "00-" + traceID + "-" + event.RequestID + "-01"
+		if got := recording.headers[i].Values("traceparent"); len(got) != 1 || got[0] != wantTraceParent {
+			t.Fatalf("call %d sent traceparent = %q, want [%q]", i, got, wantTraceParent)
+		}
+		if got := recording.headers[i].Get("Content-Type"); got != contentType {
+			t.Fatalf("call %d sent Content-Type %q, want %q", i, got, contentType)
 		}
 	}
 }

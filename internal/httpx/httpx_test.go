@@ -41,8 +41,8 @@ func TestDecodeStrictJSONRejectsEmptyBody(t *testing.T) {
 		var payload struct {
 			Name string `json:"name"`
 		}
-		if err := DecodeStrictJSON(strings.NewReader(body), &payload); err == nil {
-			t.Fatalf("DecodeStrictJSON(%q) = nil, want an error", body)
+		if err := DecodeStrictJSON(strings.NewReader(body), &payload); err != io.EOF {
+			t.Fatalf("DecodeStrictJSON(%q) = %v, want io.EOF", body, err)
 		}
 	}
 }
@@ -71,8 +71,8 @@ func TestDecodeStrictJSONAndCloseClosesBodyWhenDecodingFails(t *testing.T) {
 		Name string `json:"name"`
 	}
 
-	if err := DecodeStrictJSONAndClose(body, &payload); err == nil {
-		t.Fatal("expected decoding to fail")
+	if err := DecodeStrictJSONAndClose(body, &payload); err != io.ErrUnexpectedEOF {
+		t.Fatalf("DecodeStrictJSONAndClose returned %v, want io.ErrUnexpectedEOF", err)
 	}
 	if !body.closed {
 		t.Fatal("expected body to be closed after a decode error")
