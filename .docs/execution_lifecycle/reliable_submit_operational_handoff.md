@@ -1895,7 +1895,10 @@ unchanged.
   `submit_key_expired`.
 - `CP-POLICY-CUSTODY`: the owner commissions, advances and withdraws through a
   root operator tool on the host. The installation policy is a root-owned file
-  under `/etc/execution-substrate/` that ES reads and never writes.
+  under `/etc/execution-substrate/` that ES reads and never writes. It is not
+  the owner policy, which the installation database holds
+  (`.docs/execution_lifecycle/contracts.md`, section 5D) and which the owner
+  changes by signing a revision.
 - `CP-NATIVE`: the first native target is the Remote Alpha host (Ubuntu 24.04,
   linux/amd64) instead of supported-local arm64. Default-off means
   uncommissioned: an uncommissioned ES refuses keyed submit with

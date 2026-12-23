@@ -339,7 +339,7 @@ func TestRunStateTakesOnlyEachCommandsFlags(t *testing.T) {
 		{[]string{"init", "-after", "1"}, "flag provided but not defined: -after\n"},
 		{[]string{"decisions", "-after", "-1"}, "es state decisions: -after \"-1\" is not the number of an entry: give a whole number from 0\n"},
 		{[]string{"decisions", "-after", "+1"}, "es state decisions: -after \"+1\" is not the number of an entry: give a whole number from 0\n"},
-		{[]string{"decisions", "extra"}, "usage: es state init|restore "},
+		{[]string{"decisions", "extra"}, "usage: es state init -config <es.json> -trust-floor <n>\n"},
 	} {
 		if code, stdout, stderr := runState(test.args...); code != 2 || stdout != "" || !strings.HasPrefix(stderr, test.says) {
 			t.Errorf("es state %q: exit %d, stdout %q, stderr %q, want %q", test.args, code, stdout, stderr, test.says)
