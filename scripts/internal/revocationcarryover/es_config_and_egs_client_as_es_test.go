@@ -890,6 +890,7 @@ func TestFollowsEveryPlaceESReadsItsParts(t *testing.T) {
 		"es/admission/service.go NewService reads cfg.Verification.Provenance in: provenanceVerifier, err := newEd25519Verifier(cfg.Verification.Provenance)",
 		"es/admission/service.go NewService uses egsClient in: Service{egsClient: egsClient}",
 		"es/admission/service.go NewService uses provenanceVerifier in: Service{provenanceVerifier: provenanceVerifier}",
+		"es/config/config.go (Config).Validate reads c.Dependencies.ExecutionGovernance in: egsAndNomadTimeout := uint64(c.Dependencies.ExecutionGovernance.TimeoutSeconds) + uint64(c.Nomad.TimeoutSeconds)",
 		"es/config/config.go (Config).Validate reads c.Dependencies.ExecutionGovernance in: err := c.Dependencies.ExecutionGovernance.Validate(\"dependencies.execution_governance\")",
 		// The limit on the EGS timeout plus nomad.timeout_seconds (SEC-1,
 		// the revocation runbook's two-minute wait): an es.json above it has
@@ -899,6 +900,7 @@ func TestFollowsEveryPlaceESReadsItsParts(t *testing.T) {
 		"es/config/config.go (Config).Validate reads c.Dependencies.ExecutionGovernance in: if c.Nomad.TimeoutSeconds > MaxEGSAndNomadTimeoutSeconds-c.Dependencies.ExecutionGovernance.TimeoutSeconds {",
 		"es/config/config.go (Config).Validate reads c.Verification.Provenance in: err := c.AdmissionPolicy.WorkloadGrants.validateAgainstConfig(\"admission_policy.workload_grants\", c.Verification.Provenance.KeyID, c.Authorization.AllowedSPIFFEPathPrefixes)",
 		"es/config/config.go (Config).Validate reads c.Verification.Provenance in: err := c.Verification.Provenance.Validate(\"verification.provenance\")",
+		"es/config/config.go (Config).Validate uses egsAndNomadTimeout in: return fmt.Errorf(\"dependencies.execution_governance.timeout_seconds plus nomad.timeout_seconds is %d, above the limit of %d: lower one of them\", egsAndNomadTimeout, MaxEGSAndNomadTimeoutSeconds)",
 		"es/config/config.go (package level) tags Dependencies DependenciesConfig `json:\"dependencies\"`",
 		"es/config/config.go (package level) tags ExecutionGovernance DependencyConfig `json:\"execution_governance\"`",
 		"es/config/config.go (package level) tags Provenance SignerVerifierConfig `json:\"provenance\"`",
