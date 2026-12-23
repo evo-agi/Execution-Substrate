@@ -1437,7 +1437,8 @@ def take_user_identity_lock():
         os.close(fd)
         raise Refusal(f"another apply or rollback of this rotation, a run of the user identity helper "
                       f"(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh), "
-                      f"of the AGS upgrade (scripts/remote_alpha_upgrade_ags.sh) or of the recovery reissue, or a shell "
+                      f"of the AGS upgrade (scripts/remote_alpha_upgrade_ags.sh), of the host updates "
+                      f"(scripts/remote_alpha_host_updates.sh) or of the recovery reissue, or a shell "
                       f"opened at step 6 of the user identity runbook (Network access), holds {USER_IDENTITY_LOCK}; "
                       f"nothing was changed. Run this again once it has finished (fuser -v {USER_IDENTITY_LOCK} lists "
                       "each process that has it open)") from None

@@ -9,8 +9,9 @@ import (
 	"testing"
 )
 
-// The user identity helper, the ES upgrade, the AGS upgrade and the signing
-// key rotation take one lock, /run/execution-substrate-remote-alpha-user-identity.lock, and
+// The user identity helper, the ES upgrade, the AGS upgrade, the signing key
+// rotation and the host updates tool take one lock,
+// /run/execution-substrate-remote-alpha-user-identity.lock, and
 // each refuses a lock file that another account owns: that account could
 // open it, and flock needs only a descriptor open for reading, so it could
 // hold the lock and keep every tool that takes it out (re-check 18, N18-1).
@@ -31,6 +32,9 @@ try:
     elif which == "upgrade":
         tool.HOST_ROOT = root
         tool.take_user_identity_lock()
+    elif which == "updates":
+        tool.HOST_ROOT = root
+        tool.take_lock()
     else:
         tool.set_host_root(root)
         tool.take_user_identity_lock()
@@ -53,6 +57,8 @@ func TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot(t *testing.T) {
 			"the lock file /run/execution-substrate-remote-alpha-user-identity.lock is not a regular file owned by this user; nothing was changed"},
 		{"the AGS upgrade", "ags", "scripts/internal/remote_alpha_upgrade_ags.py",
 			"the lock file /run/execution-substrate-remote-alpha-user-identity.lock is not a regular file owned by this user; nothing was changed"},
+		{"the host updates tool", "updates", hostUpdatesTool,
+			"/run/execution-substrate-remote-alpha-user-identity.lock is not a file that only root can open, so another account could hold it; remove it once no Remote Alpha tool runs"},
 	} {
 		t.Run(tool.name, func(t *testing.T) {
 			// 65534 (nobody) stands for a service account, 1000 for the first

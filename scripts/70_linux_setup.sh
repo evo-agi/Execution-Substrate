@@ -293,6 +293,105 @@ ensure_user_in_docker_group() {
   DOCKER_GROUP_CHANGED=1
 }
 
+# BEGIN nomad_release (scripts/remote_alpha_host_updates.sh and the tests run these functions on their own)
+# The one Nomad this repository supports: the release that CI tests ES
+# against, from HashiCorp's archive, checked against the SHA-256 below, which
+# comes from the release's own SHA256SUMS file. It is not HashiCorp's apt
+# package: that package has no version here, restarts Nomad whenever apt
+# upgrades it, and gives /etc/nomad.d, which root's Nomad reads, to another
+# account each time.
+NOMAD_RELEASE="2.1.1"
+NOMAD_BINARY="/usr/local/bin/nomad"
+NOMAD_UNIT_PATH="/etc/systemd/system/nomad.service"
+
+# nomad_release_fetch <folder>: download the release for this machine into
+# <folder>, check it, and unpack its nomad there.
+nomad_release_fetch() {
+  local dir=$1
+  local arch
+  local sha256
+
+  case "$(uname -m)" in
+    x86_64|amd64)
+      arch="amd64"
+      sha256="073084f7690fdaea756ff1eff8b669b25c3a6c17778f19ae0c47606973ed3f39"
+      ;;
+    aarch64|arm64)
+      arch="arm64"
+      sha256="ed7222af2f9b924262a8c4e053688ad9e7a7c82fa9485d6d147261072b3b8d50"
+      ;;
+    *)
+      echo "nomad: no release of Nomad ${NOMAD_RELEASE} is pinned for $(uname -m)" >&2
+      return 1
+      ;;
+  esac
+  curl --fail --location --proto =https --silent --show-error -o "${dir}/nomad.zip" \
+    "https://releases.hashicorp.com/nomad/${NOMAD_RELEASE}/nomad_${NOMAD_RELEASE}_linux_${arch}.zip" || return 1
+  if [[ "$(sha256sum "${dir}/nomad.zip" | awk '{print $1}')" != "${sha256}" ]]; then
+    echo "nomad: the archive of Nomad ${NOMAD_RELEASE} for ${arch} does not have its pinned SHA-256 ${sha256}" >&2
+    return 1
+  fi
+  unzip -q "${dir}/nomad.zip" nomad -d "${dir}"
+}
+
+# nomad_service_unit: print nomad.service, with the settings of HashiCorp's
+# own unit. Nomad runs as root, which its client needs.
+nomad_service_unit() {
+  cat <<EOF
+# Managed by Execution Substrate scripts/70_linux_setup.sh.
+[Unit]
+Description=Nomad
+Documentation=https://developer.hashicorp.com/nomad/docs
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=root
+Group=root
+Type=notify
+EnvironmentFile=-/etc/nomad.d/nomad.env
+ExecStart=${NOMAD_BINARY} agent -config /etc/nomad.d
+ExecReload=/bin/kill -HUP \$MAINPID
+KillMode=process
+KillSignal=SIGINT
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+LimitNPROC=infinity
+TasksMax=infinity
+OOMScoreAdjust=-1000
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+# END nomad_release
+
+# Install the pinned Nomad and its unit. A host that has another Nomad keeps
+# it and the setup stops: an upgrade needs a backup of Nomad's state, which
+# cannot go back to an older version.
+install_nomad_release() {
+  local installed
+  local work
+
+  if ! installed="$(command -v nomad)"; then
+    echo "==> Installing Nomad ${NOMAD_RELEASE}"
+    work="$(mktemp -d)"
+    if ! nomad_release_fetch "${work}"; then
+      rm -rf -- "${work}"
+      return 1
+    fi
+    sudo install -o root -g root -m 0755 "${work}/nomad" "${NOMAD_BINARY}"
+    rm -rf -- "${work}"
+  elif [[ "${installed}" != "${NOMAD_BINARY}" || "$(nomad version | head -n 1)" != "Nomad v${NOMAD_RELEASE}" ]]; then
+    echo "nomad: this host already has $(nomad version | head -n 1) at ${installed}. Move it to Nomad ${NOMAD_RELEASE} with 'sudo scripts/remote_alpha_host_updates.sh upgrade-nomad', from a clone that root owns, and rerun this script." >&2
+    return 1
+  fi
+  nomad_service_unit | sudo tee "${NOMAD_UNIT_PATH}" >/dev/null
+  sudo chmod 0644 "${NOMAD_UNIT_PATH}"
+  sudo systemctl daemon-reload
+}
+
 # BEGIN nomad_tls (the tests run these functions on their own)
 # Nomad's HTTPS identity: a server certificate for server.global.nomad,
 # localhost, 127.0.0.1 and ::1, signed by a CA that signs nothing else. The CA's
@@ -1229,6 +1328,25 @@ PY
   SUPPORTED_SUBSTRATE_READY=1
 }
 
+# Install the weekly update window from the new clone, so that Ubuntu's daily
+# security updates do not restart the services ES needs at any time of day.
+# Its tool refuses to run as root from a folder another account can change, so
+# it runs from a copy that only root can.
+install_update_window() {
+  local copy
+
+  if [[ ! -f "${CLONE_DIR}/scripts/remote_alpha_host_updates.sh" ]]; then
+    echo "update window: the clone has no scripts/remote_alpha_host_updates.sh, so it is not installed; install it from a later commit with 'sudo scripts/remote_alpha_host_updates.sh install-window'" >&2
+    return 0
+  fi
+  echo "==> Installing the update window"
+  copy="$(sudo mktemp -d /root/execution-substrate-setup.XXXXXX)"
+  sudo cp -R --no-preserve=all -- "${CLONE_DIR}/scripts" "${copy}/"
+  sudo chmod -R u=rwX,go=rX "${copy}/scripts"
+  sudo bash "${copy}/scripts/remote_alpha_host_updates.sh" install-window
+  sudo rm -rf -- "${copy}"
+}
+
 # Non-mutating Go archive selection must run before the first sudo invocation.
 select_go_toolchain_archive
 require_go_toolchain_archive_cleanup_trap_ownership
@@ -1250,12 +1368,14 @@ sudo apt-get install -y \
   python3 \
   software-properties-common \
   unzip \
+  needrestart \
+  unattended-upgrades \
   docker.io
 
 install_go_toolchain
 
-# Add the official HashiCorp apt repository so vault and nomad come from a
-# predictable source on Ubuntu/Debian systems.
+# Add the official HashiCorp apt repository so vault comes from a predictable
+# source on Ubuntu/Debian systems.
 echo "==> Configuring HashiCorp apt repository"
 curl -fsSL https://apt.releases.hashicorp.com/gpg | \
   sudo gpg --dearmor -o "$HASHICORP_KEYRING"
@@ -1263,9 +1383,11 @@ echo \
   "deb [signed-by=$HASHICORP_KEYRING] https://apt.releases.hashicorp.com $(lsb_release -cs) main" | \
   sudo tee "$HASHICORP_LIST" >/dev/null
 
-echo "==> Installing Nomad and Vault"
+echo "==> Installing Vault"
 sudo apt-get update
-sudo apt-get install -y nomad vault
+sudo apt-get install -y vault
+
+install_nomad_release
 
 echo "==> Enabling Docker"
 sudo systemctl enable --now docker
@@ -1338,6 +1460,8 @@ if ! git clone "$REPO_URL" "$CLONE_DIR"; then
   fi
   exit 1
 fi
+
+install_update_window
 
 echo "==> Verifying required tools"
 printf 'git: '; git --version

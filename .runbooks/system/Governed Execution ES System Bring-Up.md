@@ -59,7 +59,8 @@ Before treating any Linux host or VM as the repo's clean `supported` environment
 
 That helper currently:
 
-- installs the base packages used by the operator path
+- installs the base packages used by the operator path, and the pinned Nomad release from HashiCorp's archive; on a host that already has another Nomad it stops and names `sudo scripts/remote_alpha_host_updates.sh upgrade-nomad`
+- installs the weekly update window, so that Ubuntu's daily security updates restart nothing ES needs outside it ([Host Updates](../../.docs/system_overview/remote_supported_host_alpha.md#host-updates))
 - writes the single-node `/etc/nomad.d/nomad.hcl` used for the one-host workload-zone baseline
 - disables Nomad Docker image cleanup in that config so locally built runtime-profile images survive completed allocations for repeated supported-local client runs
 - enables Docker
@@ -590,3 +591,4 @@ failed executions retain staging.
 - **2026-12-19:** step 1 says that, to tell local storage from shared storage, ES checks only the type of `state.dir`'s file system (red-team 05 and red-team 06 of ES #160): keep it on a disk that only this host writes, never one that two hosts or VMs mount at once or that a sync tool copies, which ES cannot see; and which shares of Docker Desktop for macOS ES refuses and which it cannot see (check 07 and check 08 of ES #160). Docs only; not run end to end.
 - **2026-12-22:** "What do the failures mean?" says what to do when submit may have started the run although no `run_id` came back: not to submit again before looking in Nomad, how to know the run there, and when a missing job counts. `scripts/40_submit.sh` and `scripts/60_execute_loop.sh` now say so in their `next:` line, where they used to advise a retry, and the substrate row points at it. No step's commands changed (PR #176).
 - **2026-12-23:** "What do the failures mean?" files a service certificate curl cannot verify under invalid input; an unreadable artifact payload or evidence (`503 artifact_evidence_unavailable`, `503 payload_unavailable`) or trust model (`503 trust_model_unavailable`) under readiness; and says for `409 logs_unavailable` that the run has not started yet or its logs are gone. The helpers' categories and next steps match, and an unconfirmed submit still says what to do before retrying. No step's commands changed (PR #178).
+- **2026-12-23:** the fresh-VM helper installs the Nomad release CI tests from HashiCorp's archive, no longer HashiCorp's apt package, and the weekly update window. Both were rehearsed on a throwaway Ubuntu 24.04 machine. No step's commands changed.

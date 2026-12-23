@@ -9290,6 +9290,132 @@ binary deployment's build carry the build inputs block and the go build
 info block word for word. It runs the deployment's build with the real
 `go` the same way.
 
+## Host Updates
+
+`Bounded slice rule`: how the software around ES on a host is updated: Nomad
+by one upgrade with a backup and a rollback, and Ubuntu's packages every day,
+with every restart that ES would notice moved to one weekly window. Before
+this, Ubuntu's own daily update restarted Nomad and ES on the Remote Alpha
+box whenever it replaced a library they use, at a random minute between 06:00
+and 07:00, whether or not a run was in progress.
+
+Scripts:
+
+- public: `scripts/remote_alpha_host_updates.sh`, which checks the clone and
+  then runs the Python core with `python3 -I -B`. Its checks are the signing
+  key rotation wrapper's, word for word apart from the names (section "Remote
+  Signing Key Rotation"), and a test holds the two together.
+- internal: `scripts/internal/remote_alpha_host_updates.py`
+- reused, from the same checkout: the `nomad_release` functions of
+  `scripts/70_linux_setup.sh` and `scripts/internal/nomad_acl.py`
+
+Operator interface, each `sudo scripts/remote_alpha_host_updates.sh <command>`
+from a clone that root owns:
+
+- `check` changes nothing. It prints one line for each part, starting `ok` or
+  `attention`, and exits 1 if any needs attention: Nomad against the pinned
+  release, an upgrade that was cut off, the window's files and timer against
+  this version, when the daily updates and the window last succeeded (3 and 8
+  days are too long ago), whether apt's daily updates are on, services that
+  still run files an update replaced, packages that no automatic update
+  covers, and a pending reboot
+- `upgrade-nomad` moves Nomad to the pinned release
+- `rollback-nomad --backup-dir <dir>` puts the Nomad of one backup back
+- `install-window` installs or refreshes the update window, and
+  `remove-window` removes it
+- `run-window` is what the window runs; an operator may run it at any time
+
+`upgrade-nomad`, `rollback-nomad` and `run-window` hold the user identity
+helper's lock (`/run/execution-substrate-remote-alpha-user-identity.lock`,
+section "Remote Alpha User Caller Identities") for their whole run. They stop
+ES first, so that no new run starts, and refuse to go on while a container
+runs or Nomad has an allocation of ES's that has not ended; they look before
+and after they stop ES. Once ES is stopped, `SIGTERM`, `SIGHUP` and `SIGINT`
+do not end them, and every step has a time limit. None of them restarts
+Vault, which seals when it stops, or SPIRE, and none reboots the host.
+
+### Nomad's release
+
+One marked block of `scripts/70_linux_setup.sh` names the supported Nomad: the
+version, the SHA-256 of HashiCorp's archive for amd64 and arm64, the program
+`/usr/local/bin/nomad` and the unit `/etc/systemd/system/nomad.service`. It is
+the release CI runs ES against, and a test holds it to `.github/workflows/go.yml`.
+The setup installs it on a host without Nomad, and stops on a host with
+another one. It does not install HashiCorp's apt package, because that package
+has no version in this repository, restarts Nomad whenever apt upgrades it, and
+gives `/etc/nomad.d` to another account each time
+([configuration.md](configuration.md#nomad-requirements)).
+
+`upgrade-nomad` refuses, before it changes anything, when Nomad or Docker is
+stopped, ES runs but is not ready, a run is in progress, Nomad is newer than
+the pinned release, or an earlier upgrade was cut off. It then
+
+1. downloads the archive, checks it, and lets the new Nomad validate
+   `/etc/nomad.d`;
+2. stops ES and Nomad and copies the program, the unit, `/etc/nomad.d` and
+   Nomad's `server` and `client` state to
+   `/var/backups/execution-substrate-nomad-upgrade/<time>-<from>-to-<to>`,
+   which only root can open, because it holds Nomad's keys and tokens;
+3. installs the new program and unit, purges HashiCorp's package if Nomad came
+   from it, and puts back the configuration files the purge takes;
+4. starts Nomad, and requires that ES's job shapes can be placed
+   (`nomad_acl.py placement`), that access control is as designed
+   (`nomad_acl.py check`), and, if ES ran before, that ES reports itself
+   healthy and ready.
+
+If anything fails after step 2, it puts the old Nomad back from the backup and
+says so. If that fails too, the output names the `rollback-nomad` command that
+repeats it, and no later upgrade starts before it has succeeded. A rollback
+restores Nomad's state as it was, since an older Nomad cannot read the state of
+a newer one, so it forgets every job since the upgrade. A Nomad that came from
+HashiCorp's package runs after a rollback as it did before, but dpkg no longer
+lists it. Backups are kept until the operator removes them.
+
+### The update window
+
+`install-window` needs Ubuntu's `needrestart` and `unattended-upgrades`
+packages. Ubuntu keeps installing its security updates every day. The window's
+files change three things:
+
+- `/etc/needrestart/conf.d/execution-substrate.conf`: `needrestart`, which
+  restarts services after an update, leaves containerd, Docker, Nomad, ES, AGS,
+  ARS, EGS, Vault and SPIRE running
+- `/etc/apt/execution-substrate-daily-hold.conf`, which only the daily run
+  reads: it holds back Ubuntu's `containerd` and `docker.io`, whose own
+  installation restarts the service
+- `/etc/apt/apt.conf.d/52execution-substrate-updates`: the daily updates are
+  on, and never reboot the host
+
+`execution-substrate-update-window.timer` runs `run-window` on Sundays at
+04:00 and, as a retry, at 05:00, local time, from root-owned copies in
+`/usr/local/libexec/execution-substrate`. If a held package has an update, it
+runs `unattended-upgrade` without the hold. It then restarts containerd, Docker
+and Nomad, each only if it still runs files that an update replaced, checks
+that ES's jobs can be placed, and starts ES. A window that finds nothing to do
+stops nothing, and one that has work refuses while a run is in progress. ES is
+started again also when a step fails. `check` says so once no window has
+succeeded for 8 days.
+
+The trade-off: a service named above can run up to a week with the old copy of
+a library whose fix is already on disk, and a security update of Ubuntu's
+containerd or Docker waits as long. In return no update cuts off a run. An
+operator who cannot wait runs `run-window` at once. What stays by hand: a
+restart of Vault, SPIRE, AGS, ARS or EGS that `check` asks for, a reboot, after
+which Vault must be unsealed, and packages from other repositories than
+Ubuntu's (`docker-ce`, `containerd.io`, `vault`), which no automatic update
+covers and `check` compares with their repository.
+
+`scripts/70_linux_setup.sh` installs the window on a new host.
+
+Proof surface: `scripts/remote_alpha_host_updates_test.go` runs every command
+on a stand-in host, with each refusal, a failure after each step, the rollback
+and its repetition, signals, and every file of the window byte for byte;
+`scripts/linux_setup_nomad_release_test.go` runs the setup's functions.
+
+Non-claims: not a high-availability upgrade (ES is down for the minute or so an
+upgrade or a window takes), not an update of ES's own services, not kernel live
+patching, and not a check that an update is good.
+
 ## Claims Schema v2 Move
 
 `Bounded slice rule`: the one move of the Remote Alpha box from artifact
