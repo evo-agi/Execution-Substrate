@@ -603,6 +603,14 @@ func TestAnswersThatAreChargedInFull(t *testing.T) {
 			w.WriteHeader(529)
 			_, _ = io.WriteString(w, `{"type":"error"}`)
 		}, 529, `{"type":"error"}`, false, "", ""},
+		{"an error in pieces", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(500)
+			for range 2 {
+				_, _ = io.WriteString(w, "piece")
+				_ = http.NewResponseController(w).Flush()
+				time.Sleep(20 * time.Millisecond)
+			}
+		}, 500, "piecepiece", false, "", ""},
 		{"an error with counts", func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(400)
 			_, _ = io.WriteString(w, startEvent+deltaEvent+stopEvent)

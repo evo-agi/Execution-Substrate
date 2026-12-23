@@ -171,7 +171,7 @@ func TestTheExampleConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.Lanes) != 1 || cfg.State.MaxBytes != 4<<30 {
+	if len(cfg.Lanes) != 1 || cfg.Lanes[0].Port != 8080 || cfg.HTTP.Port != 8447 || cfg.State.MaxBytes != 4<<30 {
 		t.Errorf("config %+v", cfg)
 	}
 }
