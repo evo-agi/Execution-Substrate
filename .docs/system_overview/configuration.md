@@ -671,7 +671,7 @@ they were not passed or waived.
     limited to 256 KiB; the combined workload TLS bundle is limited to 524,289
     bytes. These are explicit compatibility/security bounds and add no config
     fields.
-- `execution.runtime_profiles`, which configured the retired `control-plane-normal-shell/v1` profile, is no longer a key ES knows: ES refuses to start with an `es.json` that still has it. `scripts/internal/remote_alpha_upgrade_es.py migrate-config` takes it out, with the workload grants for that profile.
+- `execution.runtime_profiles`, which configured the retired `control-plane-normal-shell/v1` profile, is no longer a key ES knows: ES refuses to start with an `es.json` that still has it. `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-profile` takes it out of a Remote Alpha box's `es.json`, with the workload grants for that profile, and adds nothing.
 - for the containerized operator bring-up path:
   - the default generated control-plane image now bundles `/usr/local/bin/es-runtime-support`
   - the long-lived ES process keeps `execution.spire_workload_api_socket_path` as a submit/runtime input, may validate only its config shape at startup, and does not need direct raw-socket traversal or `stat(2)` authority there
