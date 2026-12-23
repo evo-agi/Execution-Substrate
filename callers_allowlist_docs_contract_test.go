@@ -73,7 +73,8 @@ var callersScriptDefaults = []struct {
 	{"scripts/72_supported_local_setup.sh", `operator_and_maybe_control_plane = ["operator/local"]`, `["operator/local"]`, "`scripts/72_supported_local_setup.sh setup`"},
 	{"scripts/72_supported_local_setup.sh", `    operator_and_maybe_control_plane.append("service/control-plane")`, `["operator/local", "service/control-plane"]`, "`scripts/72_supported_local_setup.sh setup` writes with\n    `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1`"},
 	{"scripts/72_supported_local_setup.sh", `        for prefix in operator_and_maybe_control_plane`, `["operator/local", "service/control-plane"]`, "With `1` the setup also writes\n    the ES workload grants for `service/control-plane`"},
-	{"scripts/72_supported_local_setup.sh", `    make_leaf_certificate "${PROOF_DIR}/tls" "${PROOF_DIR}/tls/runtime-ca.pem" "${PROOF_DIR}/tls/runtime-ca-key.pem" "control-plane-client" "client.control-plane" "DNS:client.control-plane,URI:spiffe://execution.internal/service/control-plane"`, `["operator/local", "service/control-plane"]`, "makes that\n    caller's client certificate"},
+	{"scripts/72_supported_local_setup.sh", `    prefixes = json.load(handle)["authorization"]["allowed_spiffe_path_prefixes"]`, `["operator/local", "service/control-plane"]`, "puts that caller in\n    the rules of the owner policy it signs"},
+	{"scripts/72_supported_local_setup.sh", `    make_leaf_certificate "${PROOF_DIR}/tls" "${PROOF_DIR}/tls/runtime-ca.pem" "${PROOF_DIR}/tls/runtime-ca-key.pem" "control-plane-client" "client.control-plane" "DNS:client.control-plane,URI:spiffe://execution.internal/service/control-plane"`, `["operator/local", "service/control-plane"]`, "makes that caller's client certificate"},
 	{"scripts/73_supported_local_proof.sh", `    "SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=${SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE:-1}"`, `["operator/local", "service/control-plane"]`, "`scripts/73_supported_local_proof.sh` runs: it hands the setup\n    `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1` when that variable is unset or\n    empty, and passes your value on otherwise"},
 	{"scripts/internal/remote_alpha_upgrade_ags.py", `ALLOWLIST_MOVES = {"operator": "operator/local"}`, "", "the AGS upgrade\nchanges only a single-segment `operator` entry, which it turns into\n`operator/local`"},
 }
@@ -99,6 +100,7 @@ var callersDecidingLines = map[string]map[string]int{
 		`    operator_and_maybe_control_plane.append("service/control-plane")`:                                                           1,
 		`    "authorization": {"allowed_spiffe_path_prefixes": ["service/execution", "service/artifact-governance", "operator/local"]},`: 1, // ARS's own allowlist
 		`    "authorization": {"allowed_spiffe_path_prefixes": operator_and_maybe_control_plane},`:                                       2, // AGS and ES
+		`    prefixes = json.load(handle)["authorization"]["allowed_spiffe_path_prefixes"]`:                                              1, // the callers of ES's config, for the owner policy's rules
 		`        for prefix in operator_and_maybe_control_plane`:                                                                         1,
 		`  if [[ "${ALLOW_CONTROL_PLANE_CALLER}" == "1" ]]; then`:                                                                        2, // env file, certificate
 	},
@@ -157,7 +159,7 @@ var callersAllowlistMentions = map[string]struct {
 	count int
 	why   string
 }{
-	"scripts/72_supported_local_setup.sh":                                    {3, "listed: the supported-local setup"},
+	"scripts/72_supported_local_setup.sh":                                    {4, "listed: the supported-local setup, which also reads ES's allowlist back for the rules it signs"},
 	"scripts/internal/client_failures.sh":                                    {1, "an error message that names the setting"},
 	"scripts/internal/remote_alpha_upgrade_ags.py":                           {5, "listed: moves `operator` to `operator/local` (ALLOWLIST_MOVES)"},
 	"scripts/internal/remote_alpha_upgrade_es.py":                            {5, "listed: reads the allowlist for today's workload grants and checks its keys; writes no entry"},

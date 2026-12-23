@@ -114,7 +114,10 @@ tests of every package of the module. One more step runs
 `GOOS=darwin GOARCH=arm64 go vet ./...`. It type-checks the files that build
 only on macOS and runs no test. Another step fails when `gofmt -l .` names a
 file or exits with an error, so every Go file of the repository, whatever its
-build constraints, has to be as `gofmt` of that Go version writes it.
+build constraints, has to be as `gofmt` of that Go version writes it. One step
+runs the tests of the Cedar engine, `github.com/cedar-policy/cedar-go`, from the
+module cache, on the version that `go.mod` names. They hold the engine to the
+conformance corpus of the Cedar project.
 
 Before the tests, the workflow installs Nomad 2.1.1, Vault 2.2.2 and
 SPIRE 1.14.4 from release downloads that it checks against reviewed SHA-256

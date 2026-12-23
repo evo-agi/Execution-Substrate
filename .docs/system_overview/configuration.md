@@ -382,9 +382,10 @@ example configs and to the scripts' defaults.
   - the configs that `scripts/72_supported_local_setup.sh setup` writes with
     `SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1`. With `1` the setup also writes
     the ES workload grants for `service/control-plane`
-    (`.docs/execution_lifecycle/contracts.md` section 5B) and makes that
-    caller's client certificate (Submit Static Script Workload runbook,
-    "Notes").
+    (`.docs/execution_lifecycle/contracts.md` section 5B), puts that caller in
+    the rules of the owner policy it signs, as it does each caller of ES's
+    config, and makes that caller's client certificate (Submit Static Script
+    Workload runbook, "Notes").
 - `user/<name>`, one entry more on the Remote Alpha box: step 6 of the Remote
   Alpha User Identity runbook (`scripts/remote_alpha_user_identity.sh allow`)
   adds it to the box's AGS and ES allowlists, and its step 9
