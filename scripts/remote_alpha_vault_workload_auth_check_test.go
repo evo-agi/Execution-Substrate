@@ -25,18 +25,25 @@ const (
 )
 
 type fakeVaultServer struct {
-	t                  *testing.T
-	expectedJWT        string
-	clientToken        string
-	loginFail          bool
-	loginStatus        int
-	loginResponse      map[string]any
-	loginRawBody       string
-	proofPath          string
-	runtimeSecretPath  string
-	runtimeSecretField string
-	lookupCalls        int
-	revokeCalls        int
+	t                     *testing.T
+	expectedJWT           string
+	clientToken           string
+	loginFail             bool
+	loginStatus           int
+	loginResponse         map[string]any
+	loginRawBody          string
+	healthStatus          int
+	healthPayload         map[string]any
+	healthRawBody         string
+	proofPath             string
+	proofResponse         map[string]any
+	runtimeSecretPath     string
+	runtimeSecretField    string
+	runtimeSecretResponse map[string]any
+	lookupCalls           int
+	revokeCalls           int
+	lookupFail            bool
+	revokeFail            bool
 }
 
 func (f *fakeVaultServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -44,11 +51,20 @@ func (f *fakeVaultServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/v1/sys/health":
-		writeJSON(w, http.StatusOK, map[string]any{
-			"initialized":  true,
-			"sealed":       false,
-			"storage_type": "file",
-		})
+		status := f.healthStatus
+		if status == 0 {
+			status = http.StatusOK
+		}
+		if f.healthRawBody != "" {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(f.healthRawBody))
+			return
+		}
+		payload := f.healthPayload
+		if payload == nil {
+			payload = map[string]any{"initialized": true, "sealed": false, "storage_type": "file"}
+		}
+		writeJSON(w, status, payload)
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/jwt/login":
 		defer r.Body.Close()
 		var payload map[string]any
@@ -94,6 +110,10 @@ func (f *fakeVaultServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.t.Fatalf("unexpected lookup token %q", got)
 		}
 		f.lookupCalls++
+		if f.lookupFail {
+			writeJSON(w, http.StatusForbidden, map[string]any{"errors": []string{"permission denied"}})
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"data": map[string]any{
 				"policies": []string{"default", "runtime-identity-proof"},
@@ -105,10 +125,18 @@ func (f *fakeVaultServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.t.Fatalf("unexpected revoke token %q", got)
 		}
 		f.revokeCalls++
+		if f.revokeFail {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"errors": []string{"revoke failed"}})
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodGet && f.proofPath != "" && r.URL.Path == "/v1/"+strings.TrimPrefix(f.proofPath, "/"):
 		if got := r.Header.Get("X-Vault-Token"); got != f.clientToken {
 			f.t.Fatalf("unexpected proof token %q", got)
+		}
+		if f.proofResponse != nil {
+			writeJSON(w, http.StatusOK, f.proofResponse)
+			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"data": map[string]any{
@@ -118,6 +146,10 @@ func (f *fakeVaultServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && f.runtimeSecretPath != "" && r.URL.Path == "/v1/"+strings.TrimPrefix(f.runtimeSecretPath, "/"):
 		if got := r.Header.Get("X-Vault-Token"); got != f.clientToken {
 			f.t.Fatalf("unexpected runtime secret token %q", got)
+		}
+		if f.runtimeSecretResponse != nil {
+			writeJSON(w, http.StatusOK, f.runtimeSecretResponse)
+			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"data": map[string]any{
@@ -1406,5 +1438,368 @@ func TestRemoteAlphaVaultWorkloadAuthCheckFailsWhenRequiredProofRuntimeSecretDoe
 	}
 	if state.revokeCalls != 1 {
 		t.Fatalf("expected one revoke call, got %d", state.revokeCalls)
+	}
+}
+
+func require(t *testing.T, ok bool, format string, args ...any) {
+	t.Helper()
+	if !ok {
+		t.Fatalf(format, args...)
+	}
+}
+
+func parseJSONOutput(t *testing.T, output []byte) map[string]any {
+	t.Helper()
+	var payload map[string]any
+	err := json.Unmarshal(bytes.TrimSpace(output), &payload)
+	require(t, err == nil, "unmarshal helper output: %v\n%s", err, output)
+	return payload
+}
+
+func writeTestFile(t *testing.T, path, content string) {
+	t.Helper()
+	err := os.WriteFile(path, []byte(content), 0o600)
+	require(t, err == nil, "write %s: %v", path, err)
+}
+
+func writeTestCA(t *testing.T, ca string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "ca.pem")
+	writeTestFile(t, path, ca)
+	return path
+}
+
+func runHelperOutput(t *testing.T, body string) string {
+	t.Helper()
+	output, err := runSourcedHelper(t, os.Environ(), body)
+	require(t, err == nil, "sourced helper failed: %v\n%s", err, output)
+	return string(output)
+}
+
+func runHelperJSON(t *testing.T, body string) map[string]any {
+	t.Helper()
+	return parseJSONOutput(t, []byte(runHelperOutput(t, body)))
+}
+
+func TestRemoteAlphaVaultWorkloadAuthCheckPrepareOutputDirRules(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	open, real, link := filepath.Join(tmp, "open"), filepath.Join(tmp, "real"), filepath.Join(tmp, "link")
+	require(t, os.Mkdir(open, 0o777) == nil && os.Chmod(open, 0o777) == nil && os.Mkdir(real, 0o755) == nil && os.Symlink(real, link) == nil, "setup rules fixtures")
+	for _, tc := range []struct{ name, path, want string }{
+		{"dotdot", tmp + "/sub/../out", "has a '..' component"}, {"empty", "", "no folder given"},
+		{"world writable", open, "can be written by its group or others"}, {"symlink", link, "not a directory or is a symbolic link"},
+	} {
+		out, err := runSourcedHelper(t, os.Environ(), fmt.Sprintf("remote_alpha_prepare_output_dir %q", tc.path))
+		require(t, err != nil && strings.Contains(string(out), tc.want), "%s: expected refusal %q, err=%v output=%q", tc.name, tc.want, err, out)
+	}
+	created := filepath.Join(tmp, "created", "leaf")
+	out, err := runSourcedHelper(t, os.Environ(), fmt.Sprintf("umask 0\nremote_alpha_prepare_output_dir %q", created))
+	require(t, err == nil, "prepare failed: %v\n%s", err, out)
+	info, statErr := os.Stat(created)
+	require(t, statErr == nil && info.Mode().Perm() == 0o755, "created mode=%v err=%v", info, statErr)
+}
+func TestRemoteAlphaVaultWorkloadAuthCheckDefaults(t *testing.T) {
+	t.Parallel()
+	names := []string{"VAULT_ADDRESS", "VAULT_AUTH_MOUNT", "VAULT_ROLE", "VAULT_AUDIENCE", "WORKLOAD_SPIFFE_ID", "WORKLOAD_ZONE_CONFIG_PATH", "SUMMARY_PATH", "SPIRE_AGENT_SOCKET_PATH", "SPIRE_SERVER_SOCKET_PATH", "VAULT_SERVICE_NAME", "SPIRE_AGENT_SERVICE_NAME", "SPIRE_SERVER_SERVICE_NAME", "PROOF_READ_PATH", "PROOF_RUNTIME_SECRET_PATH", "PROOF_RUNTIME_SECRET_FIELD"}
+	body := "remote_alpha_vault_workload_auth_defaults\n"
+	for _, name := range names {
+		body += fmt.Sprintf("printf '%%s|' \"$REMOTE_ALPHA_%s\"\n", name)
+	}
+	output, err := runSourcedHelper(t, os.Environ(), body)
+	require(t, err == nil, "defaults failed: %v\n%s", err, output)
+	want := "https://172.17.0.1:8200|jwt|service_execution|vault|spiffe://execution.internal/workload|/etc/execution-substrate/vault/workload-zone-vault-config.json|/var/tmp/execution-substrate-remote-alpha/vault-workload-auth-summary.json|/run/spire/sockets/agent.sock|/run/spire/server/private/api.sock|vault|spire-agent|spire-server|proof-secrets/data/runtime-identity-vault-login|proof-secrets/data/codex-runtime-profile|api_key|"
+	require(t, string(output) == want, "defaults = %q, want %q", output, want)
+}
+
+func TestRemoteAlphaVaultWorkloadAuthCheckArgsAndRefusals(t *testing.T) {
+	t.Parallel()
+	flags := map[string]string{"--vault-address": "https://example.invalid:8443", "--auth-mount": "m", "--role": "r", "--audience": "a", "--workload-spiffe-id": "spiffe://example.invalid/workload", "--workload-zone-config-path": "/c", "--summary-path": "/s", "--proof-read-path": "p", "--proof-runtime-secret-path": "rp", "--proof-runtime-secret-field": "rf", "--container-probe-image": "img", "--spire-agent-socket-path": "as", "--spire-server-socket-path": "ss"}
+	var args strings.Builder
+	for key, value := range flags {
+		fmt.Fprintf(&args, " %s %q", key, value)
+	}
+	body := fmt.Sprintf("remote_alpha_vault_workload_auth_defaults\nremote_alpha_vault_workload_auth_parse_args%s\nprintf '%%s|%%s|%%s|%%s|%%s|%%s|%%s|%%s|%%s|%%s|%%s|%%s|%%s|%%s' \"$REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_SHOW_HELP\" \"$REMOTE_ALPHA_VAULT_ADDRESS\" \"$REMOTE_ALPHA_VAULT_AUTH_MOUNT\" \"$REMOTE_ALPHA_VAULT_ROLE\" \"$REMOTE_ALPHA_VAULT_AUDIENCE\" \"$REMOTE_ALPHA_WORKLOAD_SPIFFE_ID\" \"$REMOTE_ALPHA_WORKLOAD_ZONE_CONFIG_PATH\" \"$REMOTE_ALPHA_SUMMARY_PATH\" \"$REMOTE_ALPHA_PROOF_READ_PATH\" \"$REMOTE_ALPHA_PROOF_RUNTIME_SECRET_PATH\" \"$REMOTE_ALPHA_PROOF_RUNTIME_SECRET_FIELD\" \"$REMOTE_ALPHA_CONTAINER_PROBE_IMAGE\" \"$REMOTE_ALPHA_SPIRE_AGENT_SOCKET_PATH\" \"$REMOTE_ALPHA_SPIRE_SERVER_SOCKET_PATH\"", args.String())
+	out, err := runSourcedHelper(t, os.Environ(), body)
+	want := "false|https://example.invalid:8443|m|r|a|spiffe://example.invalid/workload|/c|/s|p|rp|rf|img|as|ss"
+	require(t, err == nil && string(out) == want, "parse args err=%v got=%q want=%q", err, out, want)
+	out, err = runSourcedHelper(t, os.Environ(), "rc=0\nremote_alpha_vault_workload_auth_parse_args --bogus || rc=$?\nprintf '\\nexit=%d\\n' \"$rc\"")
+	text := string(out)
+	require(t, err == nil && strings.Contains(text, "unknown argument: --bogus") && strings.Contains(text, "Usage:") && strings.Contains(text, "exit=2"), "unknown argument err=%v output=%q", err, out)
+	sumPath := filepath.Join(t.TempDir(), "missing", "summary.json")
+	body = "id() { echo 1000; }\nrc=0\nremote_alpha_vault_workload_auth_check_main --help || rc=$?\nprintf '\\nexit=%d\\n' \"$rc\""
+	out, err = runSourcedHelper(t, envWithPath(filepath.Join(t.TempDir(), "bin"), "REMOTE_ALPHA_SUMMARY_PATH="+sumPath), body)
+	text = string(out)
+	require(t, err == nil && strings.Contains(text, "Usage:") && strings.Contains(text, "exit=0") && !strings.Contains(text, "must run as root"), "help err=%v output=%q", err, out)
+	_, statErr := os.Stat(sumPath)
+	require(t, statErr != nil, "help wrote summary")
+	parent := filepath.Join(t.TempDir(), "missing")
+	body = "id() { echo 1000; }\nrc=0\nremote_alpha_vault_workload_auth_check_main || rc=$?\nprintf '\\nexit=%d\\n' \"$rc\""
+	out, err = runSourcedHelper(t, envWithPath(filepath.Join(t.TempDir(), "bin"), "REMOTE_ALPHA_SUMMARY_PATH="+filepath.Join(parent, "summary.json")), body)
+	text = string(out)
+	require(t, err == nil && strings.Contains(text, "must run as root") && strings.Contains(text, "exit=1") && !strings.Contains(text, "is required"), "root refusal err=%v output=%q", err, out)
+	_, statErr = os.Stat(parent)
+	require(t, statErr != nil, "root refusal created summary folder")
+	out, err = runSourcedHelper(t, os.Environ(), "remote_alpha_vault_require_command no-such-command-for-test")
+	require(t, err != nil && strings.Contains(string(out), "no-such-command-for-test is required"), "missing command err=%v output=%q", err, out)
+}
+func TestRemoteAlphaVaultWorkloadAuthCheckValidateConfigRefusals(t *testing.T) {
+	t.Parallel()
+	base := []string{"https://127.0.0.1:8200", "jwt", "service_execution", "vault"}
+	valid := func(address, mount, role, audience, ca string) func(*testing.T, string) {
+		return func(t *testing.T, path string) { writeWorkloadZoneConfig(t, path, address, mount, role, audience, ca) }
+	}
+	cases := []struct {
+		name  string
+		write func(*testing.T, string)
+		args  []string
+		want  string
+	}{
+		{"missing file", func(*testing.T, string) {}, base, "workload-zone config file does not exist"},
+		{"invalid json", func(t *testing.T, p string) { writeTestFile(t, p, "{") }, base, "decode workload-zone config json"},
+		{"missing vault_config", func(t *testing.T, p string) { writeTestFile(t, p, "{}") }, base, "missing vault_config"},
+		{"missing address", valid("", "jwt", "service_execution", "vault", ""), base, "vault_config.address is required"},
+		{"http address", valid("http://127.0.0.1:8200", "jwt", "service_execution", "vault", ""), []string{"http://127.0.0.1:8200", "jwt", "service_execution", "vault"}, "must be a valid absolute https URL"},
+		{"bad ca bundle", valid("https://127.0.0.1:8200", "jwt", "service_execution", "vault", "not-a-cert"), base, "ca_bundle_pem is invalid"},
+		{"mismatched address", valid("https://127.0.0.1:8200", "jwt", "service_execution", "vault", ""), []string{"https://127.0.0.1:9999", "jwt", "service_execution", "vault"}, "vault_config.address="},
+		{"mismatched mount", valid("https://127.0.0.1:8200", "jwt", "service_execution", "vault", ""), []string{"https://127.0.0.1:8200", "k8s", "service_execution", "vault"}, "vault_config.auth_mount="},
+		{"mismatched role", valid("https://127.0.0.1:8200", "jwt", "service_execution", "vault", ""), []string{"https://127.0.0.1:8200", "jwt", "other", "vault"}, "vault_config.auth_role="},
+		{"mismatched audience", valid("https://127.0.0.1:8200", "jwt", "service_execution", "vault", ""), []string{"https://127.0.0.1:8200", "jwt", "service_execution", "other"}, "vault_config.jwt_audience="},
+	}
+	for _, tc := range cases {
+		path := filepath.Join(t.TempDir(), "workload-zone-vault-config.json")
+		tc.write(t, path)
+		out, err := runSourcedHelper(t, os.Environ(), fmt.Sprintf("remote_alpha_vault_validate_workload_zone_config %q %q %q %q %q", path, tc.args[0], tc.args[1], tc.args[2], tc.args[3]))
+		require(t, err == nil, "%s validator failed: %v\n%s", tc.name, err, out)
+		payload := parseJSONOutput(t, out)
+		require(t, payload["validation_result"] == "fail" && strings.Contains(fmt.Sprint(payload["validation_error"]), tc.want), "%s expected refusal %q, got %s", tc.name, tc.want, out)
+	}
+}
+func TestRemoteAlphaVaultWorkloadAuthCheckWriteCaBundleRules(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	meta, out := filepath.Join(dir, "meta.json"), filepath.Join(dir, "ca.pem")
+	writeTestFile(t, meta, `{"ca_bundle_pem":"PEMDATA"}`)
+	output, err := runSourcedHelper(t, os.Environ(), fmt.Sprintf("remote_alpha_vault_write_ca_bundle %q %q", meta, out))
+	require(t, err == nil, "write CA bundle failed: %v\n%s", err, output)
+	data, readErr := os.ReadFile(out)
+	info, statErr := os.Stat(out)
+	require(t, readErr == nil && statErr == nil && string(data) == "PEMDATA" && info.Mode().Perm() == 0o600, "CA bundle data=%q info=%v read=%v stat=%v", data, info, readErr, statErr)
+	emptyOut := filepath.Join(dir, "empty.pem")
+	writeTestFile(t, meta, `{"ca_bundle_pem":""}`)
+	output, err = runSourcedHelper(t, os.Environ(), fmt.Sprintf("remote_alpha_vault_write_ca_bundle %q %q", meta, emptyOut))
+	_, statErr = os.Stat(emptyOut)
+	require(t, err != nil && statErr != nil, "empty CA bundle should refuse without writing: err=%v output=%s", err, output)
+}
+func TestRemoteAlphaVaultWorkloadAuthCheckValidateSummaryRejections(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, summary, deny, want string }{
+		{"jwt only", `{"bad":"eyJhbGciOiJub25lIn0.eyJzdWIiOiJ4In0.sig"}`, "", "summary contains secret-like material"},
+		{"hvs token only", `{"token":"hvs.secretmaterial123456"}`, "", "summary contains secret-like material"},
+		{"s token only", `{"token":"s.abcdefghijklmnop"}`, "", "summary contains secret-like material"},
+		{"b token only", `{"token":"b.abcdefghijklmnop"}`, "", "summary contains secret-like material"},
+		{"pem only", `{"pem":"-----BEGIN CERTIFICATE-----"}`, "", "summary contains secret-like material"},
+		{"denied value", `{"value":"plain-denied-value"}`, "plain-denied-value", "summary contains denied runtime secret material"},
+		{"safe summary", `{"ok":true}`, "", ""},
+	} {
+		path := filepath.Join(t.TempDir(), "summary.json")
+		writeTestFile(t, path, tc.summary)
+		out, err := runSourcedHelper(t, os.Environ(), fmt.Sprintf("remote_alpha_vault_validate_summary_file %q %q", path, tc.deny))
+		require(t, err == nil == (tc.want == ""), "%s unexpected exit err=%v output=%q", tc.name, err, out)
+		if tc.want != "" {
+			require(t, strings.Contains(string(out), tc.want), "%s expected refusal %q, output=%q", tc.name, tc.want, out)
+		}
+	}
+}
+func TestRemoteAlphaVaultWorkloadAuthCheckJWTMetadataRules(t *testing.T) {
+	t.Parallel()
+	jwtWith := func(sub, aud any) string {
+		return encodeJWTPart(t, map[string]any{"alg": "none"}) + "." + encodeJWTPart(t, map[string]any{"sub": sub, "aud": aud, "iss": "spiffe://execution.internal"}) + ".sig"
+	}
+	call := func(jwt string) map[string]any {
+		return runHelperJSON(t, fmt.Sprintf("printf '%%s' %q | remote_alpha_vault_jwt_metadata %q %q %q %q", jwt, "spiffe://execution.internal/workload", "vault", "spiffe://execution.internal", "source"))
+	}
+	require(t, call(jwtWith("spiffe://execution.internal/other", []string{"vault"}))["status"] == "fail", "mismatched subject passed")
+	payload := call(jwtWith("spiffe://execution.internal/workload", "vault"))
+	require(t, payload["status"] == "pass" && payload["audience_matches_expected"] == true, "string audience failed: %v", payload)
+}
+func TestRemoteAlphaVaultWorkloadAuthCheckLookupProofSecretAndRevokeRules(t *testing.T) {
+	t.Parallel()
+	jwt := buildJWT(t, "spiffe://execution.internal/workload", []string{"vault"})
+	start := func(t *testing.T) (*fakeVaultServer, string, string) {
+		server, state, ca := startFakeVault(t, jwt, false, remoteAlphaDefaultProofReadPath, remoteAlphaDefaultProofRuntimeSecretPath, remoteAlphaDefaultProofRuntimeSecretField)
+		return state, server.URL, writeTestCA(t, ca)
+	}
+	state, url, caPath := start(t)
+	payload := runHelperJSON(t, fmt.Sprintf("printf '%%s' %q | remote_alpha_vault_lookup_self %q %q", state.clientToken, url, caPath))
+	require(t, payload["status"] == "pass" && payload["token_ttl_seconds"] == float64(300) && len(jsonStringSlice(t, payload["policy_names"])) == 2, "unexpected lookup metadata %v", payload)
+	state, url, caPath = start(t)
+	state.proofResponse = map[string]any{"errors": []string{"oops"}}
+	payload = runHelperJSON(t, fmt.Sprintf("printf '%%s' %q | remote_alpha_vault_proof_read %q %q %q", state.clientToken, url, caPath, remoteAlphaDefaultProofReadPath))
+	require(t, payload["status"] == "fail" && strings.Contains(fmt.Sprint(payload["error"]), "did not include data"), "unexpected proof result %v", payload)
+	for _, tc := range []struct {
+		name     string
+		value    any
+		include  bool
+		shape    string
+		present  bool
+		nonempty bool
+		status   string
+		wantErr  string
+	}{
+		{"absent", nil, false, "absent", false, false, "fail", "was not present"},
+		{"null", nil, true, "null", true, false, "fail", "was null"},
+		{"whitespace", "   ", true, "string", true, false, "fail", "was empty"},
+		{"bool", true, true, "bool", true, true, "pass", ""},
+	} {
+		state, url, caPath = start(t)
+		data := map[string]any{}
+		if tc.include {
+			data[remoteAlphaDefaultProofRuntimeSecretField] = tc.value
+		}
+		state.runtimeSecretResponse = map[string]any{"data": map[string]any{"data": data}}
+		payload = runHelperJSON(t, fmt.Sprintf("printf '%%s' %q | remote_alpha_vault_secret_field_probe %q %q %q %q", state.clientToken, url, caPath, remoteAlphaDefaultProofRuntimeSecretPath, remoteAlphaDefaultProofRuntimeSecretField))
+		require(t, payload["status"] == tc.status && payload["field_shape"] == tc.shape && payload["field_present"] == tc.present && payload["field_nonempty"] == tc.nonempty && strings.Contains(fmt.Sprint(payload["error"]), tc.wantErr), "%s unexpected secret result %v", tc.name, payload)
+	}
+	state, url, caPath = start(t)
+	state.revokeFail = true
+	payload = runHelperJSON(t, fmt.Sprintf("printf '%%s' %q | remote_alpha_vault_revoke_self %q %q", state.clientToken, url, caPath))
+	require(t, payload["status"] == "fail" && strings.Contains(fmt.Sprint(payload["error"]), "token revoke failed with status 500"), "unexpected revoke result %v", payload)
+}
+
+const workloadAuthStubShell = `id() { if [ "$1" = "-u" ]; then echo "${STUB_UID:-0}"; elif [ "$1" = "-nG" ]; then echo "${STUB_GROUPS:-ds adm wheel}"; fi; }
+hostname() { echo m75q-test; }
+systemctl() { case "$1:$3" in is-active:vault|is-active:spire-agent|is-active:spire-server|is-enabled:vault|is-enabled:spire-agent|is-enabled:spire-server) return 0;; esac; return 1; }
+spire-agent() { if [ "$1" = "healthcheck" ]; then [ "${STUB_AGENT_HEALTHCHECK:-pass}" = pass ]; return; fi; if [ "$1" = "api" ] && [ "$2" = "fetch" ] && [ "$3" = "jwt" ]; then printf 'token: %s\n' "${STUB_JWT}"; return 0; fi; return 1; }
+spire-server() { if [ "$1" = "healthcheck" ]; then [ "${STUB_SERVER_HEALTHCHECK:-pass}" = pass ]; return; fi; if [ "$1" = "bundle" ] && [ "$2" = "show" ]; then printf '%s\n' "${STUB_BUNDLE_OUTPUT:-spiffe://execution.internal}"; return 0; fi; if [ "$1" = "entry" ] && [ "$2" = "show" ]; then if [ -n "${STUB_SELECTORS:-}" ]; then printf '%s\n' "${STUB_SELECTORS}"; else printf 'Selector         : unix:uid:0\nSelector         : unix:gid:0\n'; fi; return 0; fi; return 1; }
+ss() { printf 'LISTEN 0 128 %s 0.0.0.0:*\n' "${STUB_LISTENER:-172.17.0.1:8200}"; [ -z "${STUB_EXTRA_LISTENER:-}" ] || printf 'LISTEN 0 128 %s 0.0.0.0:*\n' "$STUB_EXTRA_LISTENER"; }
+docker() { if [ "$1" = "image" ]; then return 0; fi; [ "${STUB_DOCKER_RUN:-pass}" = pass ]; }`
+
+func runWorkloadAuthCheckStubbed(t *testing.T, jwt, serverURL, ca, preamble string, extra ...string) (map[string]any, string, []byte) {
+	t.Helper()
+	dir := t.TempDir()
+	configPath, summaryPath := filepath.Join(dir, "workload-zone-vault-config.json"), filepath.Join(dir, "summary.json")
+	writeWorkloadZoneConfig(t, configPath, serverURL, "jwt", "service_execution", "vault", ca)
+	extras := []string{"REMOTE_ALPHA_VAULT_ADDRESS=" + serverURL, "REMOTE_ALPHA_WORKLOAD_ZONE_CONFIG_PATH=" + configPath, "REMOTE_ALPHA_SUMMARY_PATH=" + summaryPath, "REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=false", "REMOTE_ALPHA_TEST_RAW_SPIRE_SOCKET_ACCESS_DS=false", "REMOTE_ALPHA_TEST_RAW_SPIRE_SOCKET_ACCESS_UID_10000=false", "STUB_JWT=" + jwt, "STUB_LISTENER=" + strings.TrimPrefix(serverURL, "https://")}
+	extras = append(extras, extra...)
+	body := workloadAuthStubShell + "\n" + preamble + "rc=0\nremote_alpha_vault_workload_auth_check_main || rc=$?\nprintf 'exit=%d\\n' \"$rc\"\n"
+	output, err := runSourcedHelper(t, envWithPath(filepath.Join(dir, "bin"), extras...), body)
+	require(t, err == nil, "stubbed run failed: %v\n%s", err, output)
+	_, statErr := os.Stat(summaryPath)
+	require(t, statErr == nil, "expected summary: %v\n%s", statErr, output)
+	return readJSONFile(t, summaryPath), summaryPath, output
+}
+
+func stubExitCode(t *testing.T, output []byte) int {
+	t.Helper()
+	for _, line := range strings.Split(string(output), "\n") {
+		if strings.HasPrefix(line, "exit=") {
+			var code int
+			if _, err := fmt.Sscanf(line, "exit=%d", &code); err == nil {
+				return code
+			}
+		}
+	}
+	t.Fatalf("missing exit code in %q", output)
+	return -1
+}
+
+func jsonPath(t *testing.T, summary map[string]any, path ...string) any {
+	t.Helper()
+	var cur any = summary
+	for _, key := range path {
+		cur = jsonMap(t, cur)[key]
+	}
+	return cur
+}
+
+func TestRemoteAlphaVaultWorkloadAuthCheckStubbedPass(t *testing.T) {
+	t.Parallel()
+	jwt := buildJWT(t, "spiffe://execution.internal/workload", []string{"vault"})
+	server, state, ca := startFakeVault(t, jwt, false, remoteAlphaDefaultProofReadPath, remoteAlphaDefaultProofRuntimeSecretPath, remoteAlphaDefaultProofRuntimeSecretField)
+	scriptTmp := filepath.Join(t.TempDir(), "tmp")
+	require(t, os.MkdirAll(scriptTmp, 0o755) == nil, "mkdir tmp")
+	summary, summaryPath, output := runWorkloadAuthCheckStubbed(t, jwt, server.URL, ca, "umask 077\n", "TMPDIR="+scriptTmp)
+	require(t, stubExitCode(t, output) == 0, "exit output=%s", output)
+	require(t, strings.Contains(string(output), "wrote "+summaryPath+"\n"), "missing wrote line %q", output)
+	for _, secret := range []string{jwt, state.clientToken, remoteAlphaDefaultProofRuntimeSecretValue, ca} {
+		require(t, secret == "" || !strings.Contains(string(output), secret), "output leaked %q: %s", secret, output)
+	}
+	info, err := os.Stat(summaryPath)
+	require(t, err == nil && info.Mode().Perm() == 0o644, "summary mode err=%v info=%v", err, info)
+	entries, err := os.ReadDir(scriptTmp)
+	require(t, err == nil && len(entries) == 0, "temp leftovers %v err=%v", entries, err)
+	checkedAt := fmt.Sprint(summary["checked_at"])
+	require(t, len(checkedAt) == 20 && strings.HasSuffix(checkedAt, "Z") && strings.Contains(checkedAt, "T"), "checked_at = %q", checkedAt)
+	host := jsonMap(t, summary["host_identity"])
+	require(t, host["hostname"] == "m75q-test" && host["euid"] == float64(0) && host["summary_kind"] == "safe_host_local", "host_identity = %v", host)
+	vault := jsonMap(t, summary["vault"])
+	listeners := jsonStringSlice(t, vault["listener_addresses"])
+	require(t, vault["token_ttl_seconds"] == float64(300) && vault["listener_scope_ok"] == true && vault["service_active"] == true && len(listeners) == 1 && listeners[0] == strings.TrimPrefix(server.URL, "https://"), "vault summary = %v", vault)
+	require(t, jsonMap(t, summary["spire"])["agent_service_active"] == true, "spire summary")
+	require(t, summary["vault_workload_auth_smoke"] == "pass", "smoke = %v", summary["vault_workload_auth_smoke"])
+}
+
+func TestRemoteAlphaVaultWorkloadAuthCheckStubbedVerdicts(t *testing.T) {
+	t.Parallel()
+	jwt := buildJWT(t, "spiffe://execution.internal/workload", []string{"vault"})
+	invalidSubject := buildJWT(t, "not-a-spiffe-id", []string{"vault"})
+	health := func(initialized, sealed bool) func(*fakeVaultServer) {
+		return func(s *fakeVaultServer) {
+			s.healthPayload = map[string]any{"initialized": initialized, "sealed": sealed, "storage_type": "file"}
+		}
+	}
+	cases := []struct {
+		name       string
+		jwtInvalid bool
+		configure  func(*fakeVaultServer)
+		env        []string
+		badConfig  bool
+		wantExit   int
+		field      []string
+		want       any
+		smoke      string
+	}{
+		{"health uninitialized", false, health(false, false), nil, false, 1, []string{"vault", "initialized"}, false, ""},
+		{"health sealed", false, health(true, true), nil, false, 1, []string{"vault", "sealed"}, true, ""},
+		{"health status fail", false, func(s *fakeVaultServer) { s.healthRawBody = "not json" }, nil, false, 1, []string{"reachability", "host_vault_health"}, "fail", ""},
+		{"agent health fail", false, nil, []string{"STUB_AGENT_HEALTHCHECK=fail"}, false, 1, []string{"spire", "agent_healthcheck"}, "fail", ""},
+		{"server health fail", false, nil, []string{"STUB_SERVER_HEALTHCHECK=fail"}, false, 1, []string{"spire", "server_healthcheck"}, "fail", ""},
+		{"trust unknown", true, nil, []string{"REMOTE_ALPHA_WORKLOAD_SPIFFE_ID=not-a-spiffe-id", "STUB_BUNDLE_OUTPUT=not-a-bundle"}, false, 1, []string{"spire", "trust_domain"}, "unknown", ""},
+		{"lookup fail", false, func(s *fakeVaultServer) { s.lookupFail = true }, nil, false, 1, []string{"auth_smoke", "token_lookup"}, "fail", "fail"},
+		{"revoke fail", false, func(s *fakeVaultServer) { s.revokeFail = true }, nil, false, 1, []string{"auth_smoke", "token_revoked"}, "fail", "fail"},
+		{"container fail", false, nil, []string{"REMOTE_ALPHA_CONTAINER_PROBE_IMAGE=probe-image", "STUB_DOCKER_RUN=fail"}, false, 1, []string{"reachability", "docker_bridge_vault_health"}, "fail", ""},
+		{"container pass", false, nil, []string{"REMOTE_ALPHA_CONTAINER_PROBE_IMAGE=probe-image", "STUB_DOCKER_RUN=pass"}, false, 0, []string{"reachability", "docker_bridge_vault_health"}, "pass", ""},
+		{"docker group", false, nil, []string{"STUB_GROUPS=ds adm docker"}, false, 1, []string{"security", "ds_not_in_docker_group"}, false, ""},
+		{"passwordless sudo", false, nil, []string{"REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=true"}, false, 1, []string{"security", "passwordless_sudo_for_ds"}, true, ""},
+		{"raw socket ds", false, nil, []string{"REMOTE_ALPHA_TEST_RAW_SPIRE_SOCKET_ACCESS_DS=true"}, false, 1, []string{"security", "raw_spire_socket_access_ds"}, true, ""},
+		{"raw socket uid", false, nil, []string{"REMOTE_ALPHA_TEST_RAW_SPIRE_SOCKET_ACCESS_UID_10000=true"}, false, 1, []string{"security", "raw_spire_socket_access_uid_10000"}, true, ""},
+		{"config validation fail", false, nil, nil, true, 1, []string{"workload_zone_config", "validation_result"}, "fail", ""},
+		{"mixed listener scope", false, nil, []string{"STUB_EXTRA_LISTENER=127.0.0.1:1"}, false, 0, []string{"vault", "listener_scope_ok"}, false, ""},
+		{"uid-only selector", false, nil, []string{"STUB_SELECTORS=Selector         : unix:uid:0"}, false, 0, []string{"workload", "registration_alpha_only"}, false, ""},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			jwtValue := jwt
+			if tc.jwtInvalid {
+				jwtValue = invalidSubject
+			}
+			server, state, ca := startFakeVault(t, jwtValue, false, remoteAlphaDefaultProofReadPath, remoteAlphaDefaultProofRuntimeSecretPath, remoteAlphaDefaultProofRuntimeSecretField)
+			if tc.configure != nil {
+				tc.configure(state)
+			}
+			env := tc.env
+			if tc.badConfig {
+				badConfig := filepath.Join(t.TempDir(), "bad-config.json")
+				writeWorkloadZoneConfig(t, badConfig, server.URL, "jwt", "service_execution", "wrong-audience", ca)
+				env = append([]string{"REMOTE_ALPHA_WORKLOAD_ZONE_CONFIG_PATH=" + badConfig}, env...)
+			}
+			summary, _, output := runWorkloadAuthCheckStubbed(t, jwtValue, server.URL, ca, "", env...)
+			require(t, stubExitCode(t, output) == tc.wantExit, "exit want %d output=%s", tc.wantExit, output)
+			require(t, jsonPath(t, summary, tc.field...) == tc.want, "%v = %#v want %#v", tc.field, jsonPath(t, summary, tc.field...), tc.want)
+			require(t, tc.smoke == "" || summary["vault_workload_auth_smoke"] == tc.smoke, "smoke = %v want %q", summary["vault_workload_auth_smoke"], tc.smoke)
+		})
 	}
 }
