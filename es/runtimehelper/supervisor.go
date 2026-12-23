@@ -162,7 +162,7 @@ type supervisorConfig struct {
 	noIdentity bool
 	// privateDirs are created empty for the workload alone.
 	privateDirs []string
-	// closedDirs are closed to everyone but root before the workload starts.
+	// closedDirs are closed to the workload before it starts.
 	closedDirs   []string
 	workloadArgv []string
 }
@@ -245,8 +245,8 @@ func prepareRuntimeFilesystem(cfg supervisorConfig, paths runtimePaths) error {
 		return err
 	}
 	for _, dir := range cfg.closedDirs {
-		if err := closeDirectoryToWorkload(dir); err != nil {
-			return err
+		if err := closeToWorkload(dir); err != nil {
+			return fmt.Errorf("close directory to workload: %w", err)
 		}
 	}
 
@@ -325,24 +325,47 @@ func prepareWorkloadOwnedDir(dir string, mode os.FileMode) error {
 	return nil
 }
 
-// closeDirectoryToWorkload leaves dir to root alone. A folder that is not
-// there is an error like any other: the container is then not the one this
-// argument was written for.
-func closeDirectoryToWorkload(dir string) error {
+// closeToWorkload closes the folder dir to everyone but its owner and root.
+// It leaves the owner in place: Nomad's folders belong to the user Nomad runs
+// as, which reads a run's logs there and need not be root. A folder that is
+// not there is an error like any other: the container is then not the one
+// this supervisor was told to prepare.
+func closeToWorkload(dir string) error {
+	owner, err := directoryOwner(dir)
+	if err != nil {
+		return err
+	}
+	if owner == workloadUID {
+		return fmt.Errorf("%s belongs to the workload user %d", dir, workloadUID)
+	}
+	return os.Chmod(dir, privateDirMode)
+}
+
+// takeBackPrivateDir gives a private folder of the workload to uid and gid
+// and closes it to everyone else. It does not look inside: the content is the
+// workload's, and nothing of it is retained.
+func takeBackPrivateDir(dir string, uid int, gid int) error {
+	if _, err := directoryOwner(dir); err != nil {
+		return err
+	}
+	if err := os.Lchown(dir, uid, gid); err != nil {
+		return err
+	}
+	return os.Chmod(dir, privateDirMode)
+}
+
+// directoryOwner is the user ID that the folder dir belongs to. A link to a
+// folder is an error.
+func directoryOwner(dir string) (int, error) {
 	info, err := os.Lstat(dir)
 	if err != nil {
-		return fmt.Errorf("close directory to workload: %w", err)
+		return 0, err
 	}
-	if !info.IsDir() {
-		return fmt.Errorf("close directory to workload: %s is not a directory", dir)
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.IsDir() {
+		return 0, fmt.Errorf("%s is not a directory", dir)
 	}
-	if err := os.Lchown(dir, 0, 0); err != nil {
-		return fmt.Errorf("close directory to workload: %w", err)
-	}
-	if err := os.Chmod(dir, privateDirMode); err != nil {
-		return fmt.Errorf("close directory to workload: %w", err)
-	}
-	return nil
+	return int(stat.Uid), nil
 }
 
 // prepareActiveWorkloadVisibility opens the run root to the workload, and
@@ -436,7 +459,7 @@ func postWorkloadNormalizationPhase(cfg supervisorConfig) error {
 	}
 	for _, dir := range cfg.privateDirs {
 		if err := takeBackPrivateDir(dir, targetUID, targetGID); err != nil {
-			return fmt.Errorf("take back private workload dir %s: %w", dir, err)
+			return fmt.Errorf("take back private workload dir: %w", err)
 		}
 	}
 	if err := restoreStableRunRoot(filepath.Dir(cfg.workDir), targetUID, targetGID); err != nil {
@@ -446,23 +469,6 @@ func postWorkloadNormalizationPhase(cfg supervisorConfig) error {
 		return fmt.Errorf("write ownership-normalization marker: %w", err)
 	}
 	return nil
-}
-
-// takeBackPrivateDir gives a private folder of the workload to the platform
-// state owner and closes it to everyone else. It does not look inside: the
-// content is the workload's, and nothing of it is retained.
-func takeBackPrivateDir(dir string, targetUID int, targetGID int) error {
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return err
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("path is not a directory")
-	}
-	if err := os.Lchown(dir, targetUID, targetGID); err != nil {
-		return err
-	}
-	return os.Chmod(dir, privateDirMode)
 }
 
 func restoreStableRunRoot(runRoot string, targetUID int, targetGID int) error {
