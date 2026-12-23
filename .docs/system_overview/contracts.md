@@ -713,8 +713,9 @@ Stable semantic contracts for the ES Admission And Runtime Boundary Realignment 
 - C3 is the focused tests/docs guardrail slice for retained-result and
   `authority_handoff` boundaries. C3 is guardrail work, not runtime redesign.
   C3 pins that retained result bundles remain ES-owned opaque output artifacts
-  and that CP may materialize, review, checkpoint, and finalize retained result
-  contents semantically, but CP does not own the retained bundle as run-control
+  and that a client may materialize, review, checkpoint, and finalize retained
+  result contents semantically, but does not own the retained bundle as
+  run-control
   state. Retained result references, paths, manifests, archives, `.out`
   copies, and materialized workspaces are evidence/projection or
   implementation detail, not orchestration authority.
@@ -748,8 +749,8 @@ Stable semantic contracts for the ES Admission And Runtime Boundary Realignment 
   socket access to workloads as public ES grammar.
   `EXEC_WORKLOAD_IDENTITY_ENDPOINT` remains the workload-facing identity
   endpoint contract rather than raw SPIRE socket access. Runtime identity and
-  Vault handoff evidence remains non-authoritative and redacted. CP may
-  consume runtime identity/Vault handoff evidence, but CP does not own
+  Vault handoff evidence remains non-authoritative and redacted. A client may
+  consume runtime identity/Vault handoff evidence, but does not own
   credential acquisition, Vault tokens, SPIRE identity issuance, or ES runtime
   handoff boundaries. IM and Maintenance Agent may report
   diagnostics/readiness/status, but do not own runtime identity or Vault
@@ -781,7 +782,12 @@ Stable semantic contracts for the ES Admission And Runtime Boundary Realignment 
   `:prepare`/`:submit` admission path, not a CGS/EGS policy-language
   redesign, OPA/Rego surface, DSL, customer regex configuration, signed
   policy-bundle system, external policy service, or durable policy-decision
-  store.
+  store. The
+  [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)
+  accepts three additions, each in its own change: Cedar rules that ES
+  evaluates itself, rules that the owner signs and an ES-owned record of each
+  admission decision, which may come while ES still decides by v0. None of
+  them is implemented.
 - ES does not own artifact publication, artifact storage, runtime-trust publication, scheduler state, Control Plane orchestration, checkpoint, review, finalization, Vault token brokerage, or Codex token brokerage.
 - Orchestration, workflow state, review, checkpoint, finalization,
   intervention, and operator-facing control semantics belong to a
@@ -807,9 +813,9 @@ Stable semantic contracts for the ES Admission And Runtime Boundary Realignment 
 - `authority_handoff` remains bounded non-secret runtime handoff evidence; it
   never becomes a live credential, lease, approval, or scheduler truth.
 - ES-retained result bundles are opaque output material. They are not logs wrappers, CP checkpoints, review decisions, finalization records, or ES-owned orchestration state.
-- ES-retained result bundles remain opaque output artifacts owned by ES; CP
-  may materialize, review, and finalize their contents semantically, but CP
-  does not own the retained bundle as run-control state.
+- ES-retained result bundles remain opaque output artifacts owned by ES; a client
+  may materialize, review, and finalize their contents semantically, but does not
+  own the retained bundle as run-control state.
 - The workload credential handoff is non-secret and workload-side: ES injects identity and credential-location metadata, while the workload uses the discovered endpoint and workload-Vault metadata to acquire material itself.
 - Runtime identity and workload credential handoff remain non-secret and
   workload-side; ES must not become a Vault token broker or Codex credential
@@ -1150,6 +1156,7 @@ Current successful response shapes:
 - The ES public request model is explicitly reopened in `PLANS.md`.
 - The current prepare/submit split, payload-resolution path, runtime mount model, and scheduler handoff shape are live today but not treated as settled architecture.
 - Whether runtime profiles remain annotation-selected overlays or become part of a later re-derived ES admission model remains reopened.
+- The long-term ES admission policy model is explicitly reopened in `PLANS.md` (Workstream D).
 
 ## 8. EGS Policy Contract
 
@@ -1760,6 +1767,7 @@ The following cross-service seams are active today and explicitly not fixed arch
 - The workload-zone Vault runtime-config ownership surface.
 - The AGS publish grammar and fact-assembly model.
 - The ES request model, payload-resolution path, and scheduler handoff shape.
+- The long-term ES admission policy model.
 - The EGS runtime-trust form and response wrapper.
 - The ES/runtime identity handoff surface, including reserved path conventions.
 - The runtime-profile selection vocabulary and whether it remains annotation based.
