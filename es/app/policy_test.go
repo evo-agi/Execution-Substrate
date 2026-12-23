@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -333,6 +334,36 @@ func TestARefusedInstallChangesNothing(t *testing.T) {
 	}
 }
 
+// A stored revision that its signatures do not cover stops both commands: the
+// one installs nothing after it, and the other does not show it as the owner's.
+func TestPolicyCommandsRefuseARevisionThatNobodySigned(t *testing.T) {
+	h := newPolicyHost(t)
+	h.draftFirst(t)
+	document, err := os.ReadFile(h.path("policy-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	database, err := controlstate.Open(context.Background(), h.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.AddOwnerPolicy(context.Background(), controlstate.OwnerPolicyRevision{Revision: 1, Document: document, Signatures: []byte("[]")}, ownerpolicy.Digest(document)); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h.draft(t, "policy-2", "-after", h.path("policy-1"), "-rules", h.path("narrow"))
+	for _, args := range [][]string{
+		append([]string{"install", "-config", h.config, "-policy", h.path("policy-2")}, h.sign(t, "policy-2", "desk:everyday")...),
+		{"show", "-config", h.config},
+	} {
+		if code, stdout, stderr := runPolicy(args...); code != 1 || stdout != "" || !strings.Contains(stderr, "revision 1 of the owner policy: the policy adds 3 owner keys, and 0 of them signed it") {
+			t.Fatalf("es policy %s: exit %d, %q %q", args[0], code, stdout, stderr)
+		}
+	}
+}
+
 // After a restore of an older copy, the owner installs the missing revisions
 // again, and the tool says when ES can start.
 func TestARestoredHostGetsItsRevisionsBack(t *testing.T) {
@@ -362,11 +393,69 @@ func TestARestoredHostGetsItsRevisionsBack(t *testing.T) {
 	if code != 0 || !strings.Contains(line, "; ES starts only under revision 3 or a later one: install revision 3 next; ") {
 		t.Fatalf("install revision 2: exit %d, %q %q", code, line, text)
 	}
+	// ES would start under revision 3, so it has to have rules that ES takes.
+	old.Revision, old.Previous = 3, controlstate.DigestText(ownerpolicy.Digest(ownerpolicytest.Encode(t, old)))
+	h.write(t, "unusable", string(ownerpolicytest.Encode(t, old)))
+	if code, _, text := h.install("unusable", h.sign(t, "unusable", "desk:everyday")...); code != 1 || !strings.Contains(text, "revision 3 of the owner policy: the rules are not Cedar") {
+		t.Fatalf("install rules for revision 3 that ES does not take: exit %d, %q", code, text)
+	}
 	h.draft(t, "policy-3", "-after", h.path("policy-2"), "-rules", h.path("narrow"))
 	if code, line, text := h.install("policy-3", h.sign(t, "policy-3", "desk:everyday")...); code != 0 || !strings.Contains(line, "; start ES to put it in force; ") {
 		t.Fatalf("install revision 3: exit %d, %q %q", code, line, text)
 	}
 	h.requireNewest(t, "policy-3", 3, 3)
+}
+
+// failingDatabase is an installation database whose disk fails.
+type failingDatabase struct {
+	controlstate.Database
+	floor, add error
+}
+
+func (d failingDatabase) Floor(ctx context.Context, name controlstate.FloorName) (controlstate.Floor, error) {
+	if d.floor != nil {
+		return controlstate.Floor{}, d.floor
+	}
+	return d.Database.Floor(ctx, name)
+}
+
+func (d failingDatabase) AddOwnerPolicy(ctx context.Context, next controlstate.OwnerPolicyRevision, digest [32]byte) error {
+	if d.add != nil {
+		return d.add
+	}
+	return d.Database.AddOwnerPolicy(ctx, next, digest)
+}
+
+// When a revision was not stored, or may not have been, es policy install
+// says so and never that it is installed.
+func TestInstallSaysWhenARevisionWasNotStored(t *testing.T) {
+	h := newPolicyHost(t)
+	h.installFirst(t)
+	h.draft(t, "policy-2", "-after", h.path("policy-1"), "-rules", h.path("narrow"))
+	document, err := os.ReadFile(h.path("policy-2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.sign(t, "policy-2", "desk:everyday")
+	database, err := controlstate.Open(context.Background(), h.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	disk := errors.New("disk I/O error")
+	for want, failing := range map[string]failingDatabase{
+		"disk I/O error": {floor: disk},
+		"store revision 2: disk I/O error; nothing was installed":                                                                {add: disk},
+		"store revision 2: " + controlstate.ErrCommitUnknown.Error() + ": run es policy show to see which revision is installed": {add: controlstate.ErrCommitUnknown},
+	} {
+		failing.Database = database
+		if line, err := esapp.InstallPolicyInto(failing, document, "everyday", h.path("policy-2.desk.everyday.sig")); line != "" || err == nil || err.Error() != want {
+			t.Fatalf("installed with %+v: %q, %v, want %q", failing, line, err, want)
+		}
+	}
+	if line, err := esapp.InstallPolicyInto(failingDatabase{Database: database}, document, "everyday", h.path("policy-2.desk.everyday.sig")); err != nil || !strings.HasPrefix(line, "es policy install: installed revision 2 ") {
+		t.Fatalf("control: installed with a good disk: %q, %v", line, err)
+	}
 }
 
 // es policy draft refuses what ES would refuse, before anyone signs it.
@@ -424,9 +513,14 @@ func TestDraftRefusesWhatESWouldRefuse(t *testing.T) {
 			t.Fatalf("%s: exit %d, stdout %q, stderr %q, want %d and %q", c.name, code, stdout, stderr, c.code, c.want)
 		}
 	}
-	code, _, stderr := runPolicy(append([]string{"draft"}, first...)...)
-	if code != 0 || !strings.Contains(stderr, "; 1 rules; read the policy file before you sign it\n") || !strings.Contains(stderr, "es policy draft: warning: with 2 owner keys, one lost key means") {
+	code, stdout, stderr := runPolicy(append([]string{"draft"}, first...)...)
+	const fewKeys = "with 2 owner keys, one lost key means that the keys can never change again: name a third\n"
+	if code != 0 || !strings.HasSuffix(stderr, "; 1 rules; read the policy file before you sign it\nes policy draft: warning: "+fewKeys) {
 		t.Fatalf("a draft with two keys: exit %d, %q", code, stderr)
+	}
+	h.write(t, "two-keys", stdout)
+	if code, _, stderr := h.install("two-keys", append(h.sign(t, "two-keys", "desk:new", "bag:new"), h.trusted("desk", "bag")...)...); code != 0 || stderr != "es policy install: warning: "+fewKeys {
+		t.Fatalf("an install with two keys: exit %d, %q", code, stderr)
 	}
 }
 
@@ -529,7 +623,8 @@ func TestStatementRefusesAPolicyThatESWouldRefuse(t *testing.T) {
 		`-signature "x": write it as <role>:<file>`:             {"install", "-config", h.config, "-policy", h.path("policy-1"), "-signature", "x"},
 		`-signature "new:": write it as <role>:<file>`:          {"install", "-config", h.config, "-policy", h.path("policy-1"), "-signature", "new:"},
 		`-signature ":x": write it as <role>:<file>`:            {"install", "-config", h.config, "-policy", h.path("policy-1"), "-signature", ":x"},
-		`-revision "0" is not the number of a revision`:         {"show", "-config", h.config, "-revision", "0"},
+		"give the policy file with -policy, and each":           {"install", "-config", h.config, "-signature", "new:" + h.path("policy-1")},
+		`-revision "0" is not the number of a revision: give`:   {"show", "-config", h.config, "-revision", "0"},
 	} {
 		if code, stdout, stderr := runPolicy(args...); code != 2 || stdout != "" || !strings.Contains(stderr, want) {
 			t.Fatalf("es policy %q: exit %d, %q, want %q", args, code, stderr, want)

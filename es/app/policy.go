@@ -217,16 +217,11 @@ type signatureFile struct {
 }
 
 // installPolicy verifies document with signatures as the next revision of the
-// policy of the installation database in cfg's state.dir, stores it, and
-// returns the line `es policy install` prints. Nobody signed for the keys of
-// revision 1 but those keys themselves, so it needs trusted, the fingerprint
-// of each, which the person running it compared with the owner's own record.
-func installPolicy(ctx context.Context, cfg config.Config, document []byte, signatures []signatureFile, trusted []string) (string, ownerpolicy.Document, error) {
-	database, err := openState(ctx, cfg)
-	if err != nil {
-		return "", ownerpolicy.Document{}, err
-	}
-	defer database.Close()
+// policy in database, stores it, and returns the line `es policy install`
+// prints. Nobody signed for the keys of revision 1 but those keys themselves,
+// so it needs trusted, the fingerprint of each, which the person running it
+// compared with the owner's own record.
+func installPolicy(ctx context.Context, database controlstate.Database, document []byte, signatures []signatureFile, trusted []string) (string, ownerpolicy.Document, error) {
 	chain, err := controlstate.OwnerPolicyChain(ctx, database)
 	if err != nil {
 		return "", ownerpolicy.Document{}, err
@@ -297,7 +292,6 @@ func checkTrustedKeys(d ownerpolicy.Document, first bool, trusted []string) erro
 		fingerprints = append(fingerprints, key.Fingerprint())
 		named = append(named, fmt.Sprintf("%s (%s) %s", key.Name, key.Role, key.Fingerprint()))
 	}
-	trusted = slices.Clone(trusted)
 	slices.Sort(trusted)
 	slices.Sort(fingerprints)
 	if !slices.Equal(trusted, fingerprints) {
@@ -317,8 +311,8 @@ func installCommand(flags *flag.FlagSet) func() (stateWork, error) {
 		}
 		var signatures []signatureFile
 		for _, text := range signatureTexts {
-			role, file, ok := strings.Cut(text, ":")
-			if !ok || role == "" || file == "" {
+			role, file, _ := strings.Cut(text, ":")
+			if role == "" || file == "" {
 				return nil, fmt.Errorf("-signature %q: write it as <role>:<file>", text)
 			}
 			signatures = append(signatures, signatureFile{role: role, path: file})
@@ -330,7 +324,12 @@ func installCommand(flags *flag.FlagSet) func() (stateWork, error) {
 			if err != nil {
 				return fmt.Errorf("-policy: %w", err)
 			}
-			line, installed, err := installPolicy(ctx, cfg, document, signatures, trusted)
+			database, err := openState(ctx, cfg)
+			if err != nil {
+				return err
+			}
+			defer database.Close()
+			line, installed, err := installPolicy(ctx, database, document, signatures, trusted)
 			if err != nil {
 				return err
 			}
