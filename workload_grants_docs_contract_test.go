@@ -95,7 +95,7 @@ func TestWorkstreamFF1NamedWorkloadIdentityDecisionIsDocumented(t *testing.T) {
 		"| WI-3a | The caller authentication contract refuses `workload` caller paths |",
 		"| WI-3 | Named identities:",
 		"| WI-4 | Egress lanes:",
-		"| WI-5 | Durable replay and operational formats carry the identity name, the realized SPIFFE ID string and the lane name",
+		"| WI-5 | Durable replay and operational formats carry the lane name",
 	} {
 		assertContainsAll(t, "F1 delivery table", delivery, row)
 	}

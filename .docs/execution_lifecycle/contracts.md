@@ -1064,8 +1064,8 @@ Rules for these policies:
   the effective lane name. These are safe, non-secret values. Until WI-3,
   nothing reads them: the only lane, `unrestricted`, is realized as the
   network mode signed `network_access` already selects. WI-3 hands the
-  identity name to runtime realization, and WI-5 carries the names into
-  durable formats.
+  identity name to runtime realization and carries it into durable formats,
+  and WI-5 does the latter for the lane name.
 - Every delivery that can cause an effect evaluates the grants again with the
   configuration ES runs with at that time, and refuses when a grant was
   removed or narrowed. Read-only receipt recovery does not evaluate them.

@@ -25,14 +25,22 @@ no new service, no change to Vault and no key from the owner. It comes first.
 
 | Step | What it lands | Gate |
 | --- | --- | --- |
-| WI-3b | A run without a granted identity gets none, and the shared identity and its Vault role are gone (section 3) | Audit, red-team and the merge gate |
-| WI-3c | A SPIRE version that cannot be misled about which container is asking (section 4) | Audit and the merge gate |
-| WI-3d | The setup side: one SPIRE entry, Vault role and Vault policy per name, the container lookup service, the key publisher and the setup login (sections 4 and 5) | Together with WI-3f |
+| WI-3b | A run without a granted identity gets none. The shared identity is gone, and nothing can log in with its Vault role (section 3) | Audit, red-team and the merge gate |
+| WI-3c | A SPIRE version that does not trust a process's own list of mounts (section 4) | Audit, red-team and the merge gate |
+| WI-3d | The setup side: one SPIRE entry, Vault role and Vault policy per name, the container lookup service, the key publisher and the cut-off login (sections 4 and 5) | Together with WI-3f |
 | WI-3e | The ES side: configuration, grants, the values a run gets, and the helper's check (section 6) | Together with WI-3f |
 | WI-3f | The cut-off of one named workload, with its tests and runbook (section 7) | Audit, red-team and the merge gate, over WI-3d to WI-3f as a whole |
 | WI-3g | Named identities on the Remote Supported Host Alpha box | A box run with scripted rollback, and the rehearsal of the cut-off |
 
 After WI-3b no run uses SPIRE or Vault, so a host that runs ES needs neither.
+
+WI-3b does not open the network to code the owner does not trust. A run that
+can reach Vault can send it the requests that need no login, and named
+identities are not there yet. So the rule stays that no such code gets a lane
+that reaches Vault before WI-3f has landed, unless the owner decides
+otherwise. An ES that has a runtime profile for agents keeps refusing to start
+when a grant gives that profile such a lane, and WI-3b does not remove that
+refusal.
 
 WI-3c to WI-3g wait until a run needs a secret inside the run. A key for a
 service on the network does not count: it belongs in a service outside the
@@ -44,9 +52,12 @@ start when its configuration names one (the grants contract). WI-3d, WI-3e
 and WI-3f reach `trunk_dev` together, so that ES never accepts a name that the
 owner could not cut off.
 
-An identity also needs an egress lane that reaches Vault. Once the egress
-lanes of WI-4 replace the lane `unrestricted`, no such lane exists until one is
-designed, so WI-3g waits for that design too.
+An identity also needs an egress lane that reaches Vault: ES refuses to start
+when a rule names an identity without one (the grants contract). The egress
+lanes of WI-4 replace the lane `unrestricted`, and from then on no lane reaches
+Vault. If that happens first, WI-3d to WI-3g wait for a new one, because their
+tests admit runs that hold an identity. Designing that lane is then the first
+part of WI-3d, and its design goes into the grants contract before any code.
 
 ## 3. Runs without an identity
 
@@ -59,7 +70,8 @@ What the run no longer gets:
 
 - the runtime helper and its endpoint: the supervisor starts only the
   workload;
-- the mount of the SPIRE socket and the memory-backed folder for tokens;
+- the mount of the folder that holds the SPIRE agent's socket, and the
+  memory-backed folder for tokens;
 - the variables `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, `VAULT_ADDR`,
   `VAULT_CACERT` and `SSL_CERT_FILE`, and every variable that starts with
   `EXEC_WORKLOAD_VAULT_`.
@@ -74,7 +86,8 @@ such a run:
   "identity_handoff": {"mode": "none"},
   "evidence": {
     "source": "submitted_runtime_spec",
-    "runtime_profile": "es_selected_runtime_profile"
+    "runtime_profile": "es_selected_runtime_profile",
+    "identity_handoff": "submitted_runtime_environment"
   }
 }
 ```
@@ -88,24 +101,37 @@ What changes around it:
   `execution.runtime_identity_tmpfs_size`. The ES upgrade takes them out of a
   configuration that has them, and its rollback puts the old file back. WI-3e
   brings them back, required exactly when the configuration lists an identity.
-- The stored formats of reliable submit gain a form for a run without an
+- The stored formats of reliable submit lose their fields for the shared
   identity. They hold no live state yet, so no old record has to be read.
+  WI-3e adds the fields it needs.
 - The setup scripts no longer create the shared SPIRE entry, the shared Vault
   role or its policy. The scripts that set up and check that role leave with
   it. The helper's code stays, with its tests, for WI-3e.
-- On a host that has the shared SPIRE entry, the ES upgrade deletes it once no
-  run of the older ES is left. From then on the shared Vault role is of no
-  use, because SPIRE issues no identity that it accepts. So the role can stay
-  in Vault until Vault is set up again, and this step needs no access to
-  Vault.
+- On a host that has the shared SPIRE entry, a step of its own deletes the
+  entry after the ES upgrade, once no run of the older ES is left. The upgrade
+  does not do it, because its rollback can bring the older ES back much later.
+  That ES starts the helper in every run, and without the entry every run
+  fails while ES's health still answers ready. So once the entry is gone, the
+  rollback refuses a backup of such an ES before it stops anything. The box
+  run proves this.
+- Without the entry SPIRE issues no identity that the shared Vault role
+  accepts. So the role can stay in Vault until Vault is set up again, and this
+  step needs no access to Vault. Whoever may use the SPIRE server's own socket
+  could create the entry again. The same step therefore leaves that socket to
+  root and the SPIRE server's own account.
+- Where ES's service is set up to stop with the SPIRE agent, as on the Remote
+  Supported Host Alpha box, the same step ends that.
 - Infrastructure Manager counts two summaries about the shared role toward
   readiness, `runtime-identity-helper-summary.json` and
   `vault-workload-auth-summary.json`. It stops asking for them before the
   scripts that write them leave.
 - The compatibility plan that the decision asks for (section 11.9) is short.
-  Neither Control Plane nor Infrastructure Manager reads `authority_handoff`
-  in its code, so the new shape needs no transition. WI-3b checks that again
-  before it lands.
+  Infrastructure Manager does not read `authority_handoff` in its code, and
+  ES's support for the Control Plane caller is removed before WI-3b lands. So
+  the new shape needs no transition. WI-3b checks both again before it lands.
+- The grants contract says in two places that every run receives the shared
+  workload identity. Both change with WI-3b, and a test holds them, and the
+  status of this page, to what ES gives a run.
 
 Tests prove, for a run with a network and for one without, that neither the
 job nor the container holds any of the items above, and that the setup scripts
@@ -115,17 +141,43 @@ leave no SPIRE entry that selects a workload by user or group alone.
 
 ES puts the name on the run's container as a label, and SPIRE gives a process
 the identity that belongs to the label of its container (the decision, section
-11.7). A run cannot change its own label. Only something that can start
-containers can set one.
+11.7). A run cannot change the label of its container. It can come from two
+places: from whoever starts the container, and from the image. So from WI-3e
+on, ES sets the label on every run, and leaves it empty for a run without an
+identity. ES's label replaces the image's, and no entry selects an empty one.
+A test starts a run without an identity from an image that carries another
+workload's label.
 
-### The SPIRE version
+### Posing as another container
 
-The SPIRE agent has to find out which container a process is in. Before
-version 1.16.0 it could take that from the process's own list of mounts. A
-process with the right to mount can rewrite that list, and so be taken for
-another container. Named identities therefore need SPIRE 1.16.0 or later, and
-the setup scripts refuse an older one. The rights that runs get today do not
-allow the trick, but which workload is asking must not depend on that alone.
+The SPIRE agent has to find out which container a process is in. A process
+with enough rights can mislead it in two ways:
+
+- **The list of mounts.** Before version 1.16.0 the agent could take the
+  container from the process's own list of mounts. A process with the right to
+  mount can rewrite that list. Later versions do not read it. Named identities
+  therefore need SPIRE 1.16.0 or later, and the setup scripts refuse an older
+  one.
+- **The control group.** Every version takes the container from the path of the
+  process's control group. A process that can create control groups can make
+  one below its own, name it after another container and move into it. No
+  SPIRE version closes this.
+
+So SPIRE's version alone does not keep workloads apart. What keeps them apart
+is what a run may do, and that makes this a rule for every runtime profile: a
+run never gets the right to mount (`CAP_SYS_ADMIN`), a privileged container or
+a control group file system it can write to. A profile that needs one of them,
+for example for an agent that builds a sandbox of its own, is not added to a
+host with named identities until there is another answer to this section.
+
+Three tests hold ES and Nomad to the rule. In `es/admission`,
+`TestDefaultProfileLiteralNomadJobAndAuthorityHandoff` compares ES's whole
+Nomad job, and every other runtime profile needs such a test. In `es/app`,
+`TestRealNomadOffersOnlyTheLimitedDockerDriver` shows that a real Nomad
+refuses a privileged container and `CAP_SYS_ADMIN`, and
+`TestNomadRuntimePostureCheckRefusesLoosenedDockerLimits` that the readiness
+check refuses a Nomad whose limits are looser. The red-teams of WI-3c and
+WI-3f try both ways with the rights a run has.
 
 ### The container lookup service
 
@@ -135,22 +187,25 @@ its own stands in between:
 
 - It runs under its own account, and only that account may use Docker's
   socket.
-- It listens on a socket that only the SPIRE agent's account can open.
+- It listens on a socket that only the SPIRE agent's account can open. That
+  socket and the SPIRE server's are outside the folder of the SPIRE agent's
+  socket, because ES mounts that folder into runs with an identity.
 - It answers four read requests, the only ones the agent makes: is Docker
   there, which version, one container by its full ID, and one image. It
   refuses everything else.
 - From a container it returns the ID, the image and the one label that carries
   the name. It leaves out the rest, above all the environment, which can hold
   secrets.
-- When it is down, no process gets an identity.
+- When it is down, no run gets an identity.
 
 ### One root process per container
 
 A label speaks for every process in the container, so the SPIRE entry also
-requires root, which only ES's helper is meant to be. A run with an identity
-therefore starts ES's supervisor as the first process of the container. The
-image's own entrypoint and health check never run, because both would run as
-root next to the helper.
+requires root, which only ES's helper is meant to be. The caller's program is
+not root, so SPIRE gives it no identity, not even that of its own run. A run
+with an identity therefore starts ES's supervisor as the first process of the
+container. The image's own entrypoint and health check never run, because both
+would run as root next to the helper.
 
 ### Accounts
 
@@ -184,39 +239,52 @@ current keys itself.
   offers it, and then makes one login that names an unknown key. That login
   fails, and the stolen key stops working.
 
-### The setup login
+### Who may change Vault
 
-Adding a name, cutting one off and checking for leftovers all need access to
-Vault's roles and policies. Without a further step each of them would need a
-new root token, and so the owner's unseal key. In an emergency that is too
-slow.
+Vault's first root token is revoked at the end of the first setup. After that
+there are two ways in, one for adding and one for taking away.
 
-So the first setup creates one more Vault role, `setup-workload-identities`.
+**Adding takes the owner's unseal key.** To add a name, or to enter or change a
+secret, the owner runs the setup script and types the unseal key and the
+secret. The script makes a root token from the key, uses it for this one run
+and revokes it at the end. The script that sets up the shared role today can
+already do this (`.docs/system_overview/remote_supported_host_alpha.md`,
+"Bootstrap authority"), and WI-3d takes that part over. So nothing stored on
+the host can give a workload access or write a secret.
+
+**Cutting off does not.** An emergency must not wait for the key. The first
+setup therefore creates one more Vault role, `cut-off-workload-identities`.
 Root on the SPIRE host asks the SPIRE server for a token of one minute for
-`spiffe://execution.internal/setup/workload-identities` and logs in with it.
+`spiffe://execution.internal/setup/cut-off` and logs in with it.
 
 - The login is good for five minutes, only from the host itself, and only for
-  the audience `vault-setup`.
-- It may list the names of all roles and policies, and read, write and delete
-  those whose names start with `workload-`. It may do nothing else: it cannot
-  read a secret, change its own policy or change how Vault checks tokens.
+  the audience `vault-cut-off`.
+- It may list the names of all roles and policies, and delete those whose names
+  start with `workload-`. It may do nothing else: it cannot read or write a
+  secret, a role or a policy, make another token, or change how Vault checks
+  logins. The check for leftovers uses it too.
+- Whoever misuses it can cut off every name, which stops the runs that need
+  one and gives away nothing. The owner then adds names again with the unseal
+  key.
 - Nothing is stored: the right to log in is the right to use the SPIRE
-  server's own socket. Before this role exists, no account but root and the
-  SPIRE server's own may open that socket.
-- It is still a powerful login. Whoever has it can write a policy that reads
-  every secret. Root on the SPIRE host can do that anyway, because it can ask
-  for the identity of any workload. The role adds no new power, but it is why
-  the socket matters.
+  server's own socket, which WI-3b leaves to root and the SPIRE server's own
+  account. That socket matters more than this role: whoever may use it can ask
+  for the identity of any registered name and read that name's secrets.
 
 The two new SPIFFE IDs, this one and the key publisher's
-`spiffe://execution.internal/jwks`, are not callers. A test checks that no
-service accepts them.
+`spiffe://execution.internal/jwks`, are not callers. The key publisher's entry
+carries no label, so any process of its account can get its ID. Tests check
+that no service accepts either ID, and that Vault accepts only the first, for
+the role above.
 
 ### Vault or OpenBao
 
 OpenBao is the open-source continuation of Vault. Everything in this section
-and in section 7 behaves the same on both. The choice is the owner's, and it is
-best made before WI-3g, because that step sets Vault up from empty.
+and in section 7 works on both, with one known difference. Neither makes a root
+token from the unseal key unless a setting allows it. Vault takes that setting
+up while it runs. OpenBao takes it up only when it restarts, and then the owner
+has to unseal it as well. The choice is the owner's, and it is best made before
+WI-3g, because that step sets Vault up from empty.
 
 ## 6. ES
 
@@ -232,6 +300,10 @@ best made before WI-3g, because that step sets Vault up from empty.
 - **The helper's check.** The helper asks SPIRE for that ID and no other, at
   the start and at every renewal, and compares the ID in the answer before it
   serves the token.
+- **The socket's folder.** Only a run with an identity gets the folder of the
+  SPIRE agent's socket. Whoever can replace that folder decides which program
+  answers the helper. So ES refuses to start when anyone but root and the SPIRE
+  agent's account can replace the folder or one above it.
 - **The Vault configuration.** The version 2 blob has no `auth_role`, because
   the role follows from the name.
 - **The answer.** For a run with an identity `authority_handoff` keeps today's
@@ -245,16 +317,19 @@ best made before WI-3g, because that step sets Vault up from empty.
 
 ## 7. The cut-off
 
-The decision fixes its steps, its order and its proofs (section 11.7). This page
-adds how the steps get their access and their limits:
+The decision fixes its steps, its order and its proofs (section 11.7). This
+page adds how the steps get their access and their limits:
 
-- Steps 2 and 3 use the setup login and the SPIRE server's socket. They need
+- Steps 2 and 3 use the cut-off login and the SPIRE server's socket. They need
   no unseal key.
 - While Vault is sealed, step 2 fails, but then no run can read a secret
   either. Readiness keeps refusing `submit-ready`, and running the cut-off
   again after Vault is unsealed finishes it.
 - The SPIRE agent sees a deleted entry a few seconds later. The cut-off does
   not wait for that, because step 2 has already closed Vault for the name.
+- The secrets of the name stay in Vault. Replacing one that may have leaked
+  happens where it was issued. Entering the new one, under a new name, takes
+  the unseal key (section 5).
 - A run in flight has two minutes from its cancellation to reach a terminal
   status. After that the step reports its run ID and fails.
 
@@ -264,14 +339,19 @@ adds how the steps get their access and their limits:
 | --- | --- | --- |
 | WI-3b | Nothing | It changes neither Vault nor SPIRE's keys |
 | Before WI-3g | Choose between Vault and OpenBao | A setup from empty is the moment at which changing costs least |
-| WI-3g | Run the setup on the box once, enter the secrets of the named workloads, and keep the new unseal key shares | The setup starts SPIRE and Vault from empty, so the old unseal key is not needed. Vault's first root token exists only during the setup, which revokes it at the end |
-| Each restart of Vault | Enter enough unseal key shares | Vault starts sealed. Until then runs with an identity fail, and all others go on |
-| Adding or cutting off a name, or a change of SPIRE's keys | No unseal key | The setup login and the key publisher cover it |
+| WI-3g | Run the setup on the box once, enter the secrets of the named workloads, and keep the new unseal key | The setup starts SPIRE and Vault from empty, so the old unseal key is not needed. Vault's first root token exists only during the setup, which revokes it at the end |
+| Each restart of Vault | Enter the unseal key | Vault starts sealed. Until then runs with an identity fail, and all others go on |
+| Adding a name, or entering or changing a secret | Run the setup script, and enter the unseal key and the secret | Nothing else may write to Vault (section 5) |
+| Cutting off a name, or a change of SPIRE's keys | No unseal key | The cut-off login and the key publisher cover it |
+| The unseal key is lost | Set Vault up from empty and enter every secret again | Vault goes on until its next restart and then stays sealed. Until then names can be cut off, but none can be added |
 
-Changing an existing Vault instead would take its unseal key once, to make a
-root token that is revoked at the end. Starting from empty is better: after
-WI-3b no run needs anything that an older Vault holds, and SPIRE does not have
-to go through every version between the old one and the new one.
+Changing an existing Vault instead would take its unseal key once. Starting
+from empty is better: after WI-3b no run needs anything that an older Vault
+holds, and SPIRE does not have to go through every version between the old one
+and the new one.
+
+It follows that Vault need not be set up again before WI-3g. That is this
+page's recommendation. The owner has not decided it.
 
 ## 9. What was tried
 
@@ -281,17 +361,20 @@ SPIRE 1.14.4 and 1.16.1, Vault 2.0.0, OpenBao 2.7.4 and Docker 29.10.1.
 | Question | Result |
 | --- | --- |
 | Does a container get its own name's identity and no other? | Yes. A container without a label, one with an unregistered name, one that spells the label in its environment, a process that is not root, and a root process on the host all get nothing |
-| Can a container pose as another? | With the right to mount, yes on SPIRE 1.14.4 and no on 1.16.1. With the rights a run has, no on both |
+| Can a container pose as another by rewriting its list of mounts? | With the right to mount, yes on SPIRE 1.14.4 and no on 1.16.1. With the rights a run has, no on both |
+| Can it do so by moving into a control group named after the other? | With the right to mount, yes on SPIRE 1.16.1. With the rights a run has, no |
+| Does a label in the image count? | Yes, unless the container is started with a label of its own, even an empty one |
 | Can the agent work with the lookup service alone, under its own account and without access to Docker? | Yes |
 | Can one name log in with another name's role, or read its secret? | No |
 | Do logins survive a change of SPIRE's signing key? | Yes, with no write to Vault |
 | Does a revoked signing key stop working by itself? | No. It stops after one login that names an unknown key |
 | Does a Vault token lose its secrets when its policy is deleted? | Yes, at once. After the role is deleted too, it can neither be renewed nor replaced |
-| Can names be added and removed after the root token is gone? | Yes, with the setup login |
+| What can the cut-off login do after the first root token is gone? | List the roles and policies, and cut off a name. Reading and writing roles, policies and secrets, making a token and changing how Vault checks logins are all refused |
+| Can the unseal key alone make a new root token? | Only when a setting allows it. Vault takes the setting up while it runs, OpenBao only when it restarts. With that token a name and its secret can be added |
 
-Vault and OpenBao gave the same result in every row that concerns them. The
-host used cgroup version 1. The tests of WI-3d and WI-3f repeat these checks on
-cgroup version 2.
+Apart from the last row, Vault and OpenBao gave the same result in every row
+that concerns them. The host used cgroup version 1. The tests of WI-3d and
+WI-3f repeat these checks on cgroup version 2.
 
 ## 10. What this does not protect against
 
@@ -312,8 +395,8 @@ cgroup version 2.
 
 ## 12. Still open
 
-- Which lane reaches Vault once `unrestricted` is gone. It needs its own
-  design before WI-3g.
+- Which lane reaches Vault once `unrestricted` is gone (section 2). WI-3d to
+  WI-3g need one.
 - Whether ES's Vault scripts run unchanged on OpenBao. That is tried before
   the owner is asked to choose.
 - How a runtime other than Docker reports which run is asking.

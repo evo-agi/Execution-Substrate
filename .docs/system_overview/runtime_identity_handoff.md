@@ -582,7 +582,7 @@ F1 keeps a path to per-run identities that adds pieces and removes no code:
 
 The ID layout of section 11.2, the realization seam of section 11.4, the
 expected-ID string of section 11.6, the realized ID string in durable formats
-(section 11.10, WI-5) and the `<name>/shared/` folder are what keep that path
+(section 11.10, WI-3) and the `<name>/shared/` folder are what keep that path
 open.
 
 ### 11.9 What F1 does not change
@@ -625,4 +625,4 @@ open.
 | WI-3a | The caller authentication contract refuses `workload` caller paths | Audit and the merge gate |
 | WI-3 | Named identities: sections 11.2 to 11.7, in the steps WI-3b to WI-3g of `.docs/system_overview/named_workload_identities.md`, the rewrite of the tests that pin the shared identity, CI integration tests with real SPIRE, Vault and Docker, and the cut-off of one named workload with its tests and runbook (section 11.7) | Audit, red-team, a box run with scripted rollback, and the merge gate |
 | WI-4 | Egress lanes: Docker `internal` networks whose only exit is a pinned filtering proxy, `network_mode` chosen by lane, the removal of `unrestricted`, and readiness checks. It starts with a box measurement of the hosts the Codex CLI contacts. | Audit, red-team, a box run, and the merge gate |
-| WI-5 | Durable replay and operational formats carry the identity name, the realized SPIFFE ID string and the lane name, with the runtime catalogue's vendor-neutral credential slot | Audit, red-team and the merge gate, before D3 makes those formats live state |
+| WI-5 | Durable replay and operational formats carry the lane name, with the runtime catalogue's vendor-neutral credential slot. WI-3e puts the identity name and the realized SPIFFE ID string there before it | Audit, red-team and the merge gate, before D3 makes those formats live state |

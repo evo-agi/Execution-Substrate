@@ -454,7 +454,10 @@ F1 - Named Workload Identities And Workload Grants:
   (`.docs/system_overview/named_workload_identities.md`). The first gives no
   identity to a run without a grant and removes the shared one. The others
   wait until a run needs a secret inside the run; until they land, ES refuses
-  a configuration that names an identity.
+  a configuration that names an identity. The first step alone does not open a
+  lane that reaches Vault to code the owner does not trust. Setting Vault up
+  from empty is recommended to wait for the last step; the owner has not
+  decided that.
 - F1 keeps `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, the root-start helper, the Nomad
   task user `0:0`, the fixed `10000:10000` workload user, helper-private SPIRE
   traversal and ES's no-brokering rule. It does not mark full Workstream F
