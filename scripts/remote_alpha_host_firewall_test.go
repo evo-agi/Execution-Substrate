@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -1012,6 +1013,79 @@ exit 0
 	}
 	if strings.Contains(string(log), "docker run") || strings.Contains(string(log), "nsenter") {
 		t.Fatalf("the probe started a container without a LAN address to check:\n%s", log)
+	}
+}
+
+// TestRemoteAlphaHostFirewallWithVaultSwitchedOff: a Vault that is switched
+// off must refuse the container's connection, and the source check is skipped
+// and says so. A Vault that stopped by itself is still expected to answer.
+func TestRemoteAlphaHostFirewallWithVaultSwitchedOff(t *testing.T) {
+	bash4 := exec.Command("/bin/bash", "-c", "declare -A counts=()")
+	bash4.Dir = t.TempDir()
+	if err := bash4.Run(); err != nil {
+		t.Skip("this /bin/bash has no associative arrays, which --probe uses; the box's bash has them")
+	}
+	const skipped = "host to Vault source: not checked (Vault is switched off)\n"
+	for _, tc := range []struct {
+		name, systemd string
+		off           bool
+	}{
+		{"switched off", "ActiveState=inactive\\nUnitFileState=disabled\\n", true},
+		{"running", "ActiveState=active\\nUnitFileState=enabled\\n", false},
+		{"running but not started at boot", "ActiveState=active\\nUnitFileState=disabled\\n", false},
+		{"stopped by itself", "ActiveState=inactive\\nUnitFileState=enabled\\n", false},
+		{"failed", "ActiveState=failed\\nUnitFileState=disabled\\n", false},
+		{"not on this host", "ActiveState=inactive\\nUnitFileState=\\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeBin, plan := t.TempDir(), filepath.Join(t.TempDir(), "plan.json")
+			writeExecutable(t, fakeBin, "id", "#!/bin/sh\nif [ \"$1\" = \"-u\" ]; then echo 0; exit 0; fi\nexec /usr/bin/id \"$@\"\n")
+			writeExecutable(t, fakeBin, "nft", "#!/bin/sh\nexit 0\n")
+			writeExecutable(t, fakeBin, "ip", "#!/bin/sh\necho '192.0.2.1 via 10.0.0.1 dev eth0 src 10.0.0.10 uid 0'\n")
+			writeExecutable(t, fakeBin, "docker", "#!/bin/sh\n[ \"$1\" = inspect ] || exit 0\ncase \"$3\" in *Pid*) echo 999999999 ;; *) echo 172.17.0.3 ;; esac\n")
+			writeExecutable(t, fakeBin, "nsenter", fmt.Sprintf("#!/bin/sh\nfor last; do :; done\ncp \"$last\" %q\n", plan))
+			writeExecutable(t, fakeBin, "systemctl", fmt.Sprintf("#!/bin/sh\n[ \"$*\" = \"show vault.service -p ActiveState -p UnitFileState\" ] || exit 1\nprintf '%s'\n", tc.systemd))
+			env := hostFirewallBaseEnv(t, fakeBin, "REMOTE_ALPHA_HOST_FIREWALL_PROBE_IMAGE=alpine:3.20", "REMOTE_ALPHA_HOST_FIREWALL_VAULT_ADDRESS=192.0.2.1")
+
+			stdout, stderr, _ := runHostFirewall(t, env, "--probe")
+			planBytes, err := os.ReadFile(plan)
+			if err != nil {
+				t.Fatalf("no probe plan: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+			}
+			var got struct {
+				Probes []struct{ Label, Expect string }
+			}
+			if err := json.Unmarshal(planBytes, &got); err != nil {
+				t.Fatal(err)
+			}
+			label, expect := "vault", "connected"
+			if tc.off {
+				label, expect = "vault (switched off)", "refused"
+			}
+			if len(got.Probes) == 0 || got.Probes[0].Label != label || got.Probes[0].Expect != expect {
+				t.Errorf("the Vault probe is %v, want %q expecting %q", got.Probes, label, expect)
+			}
+			if strings.Contains(stdout, "  SKIP "+skipped) != tc.off || strings.Contains(stdout, "  FAIL host to Vault source: unknown") == tc.off {
+				t.Errorf("the source check in the probe:\n%s", stdout)
+			}
+
+			// --plan and --status run the source check through this function.
+			script := fmt.Sprintf("set -euo pipefail\nsource %q\nremote_alpha_host_firewall_defaults\nremote_alpha_host_firewall_host_vault_source || true\n",
+				filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_host_firewall.sh"))
+			command := exec.Command("bash", "-c", script)
+			command.Env = env
+			output, err := command.CombinedOutput()
+			if err != nil {
+				t.Fatalf("source check: %v\n%s", err, output)
+			}
+			if tc.off != (string(output) == skipped) || tc.off == strings.Contains(string(output), "host to Vault source: unknown (192.0.2.1 is not an address of this host)") {
+				t.Errorf("the source check says %q", output)
+			}
+		})
+	}
+	raw := mustRead(t, filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_host_firewall.sh"))
+	if got := strings.Count(raw, "\n  remote_alpha_host_firewall_host_vault_source || true\n"); got != 2 {
+		t.Errorf("--plan and --status run the source check %d times, want 2", got)
 	}
 }
 
@@ -2060,7 +2134,9 @@ print("ready", flush=True)
 sys.stdin.read()
 `
 
-func (l *hostFirewallLab) serve(name string, specs ...string) {
+// serve starts lab servers in one namespace. They run until the test ends or
+// the returned function stops them.
+func (l *hostFirewallLab) serve(name string, specs ...string) (stop func()) {
 	l.t.Helper()
 	cmd := exec.Command("ip", append([]string{"netns", "exec", l.ns(name), "python3", "-I", "-c", hostFirewallLabServer}, specs...)...)
 	cmd.Dir = executionSubstrateRepoRoot
@@ -2076,16 +2152,18 @@ func (l *hostFirewallLab) serve(name string, specs ...string) {
 	if err := cmd.Start(); err != nil {
 		l.t.Fatal(err)
 	}
-	l.t.Cleanup(func() {
+	stop = sync.OnceFunc(func() {
 		_ = stdin.Close()
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 	})
+	l.t.Cleanup(stop)
 	line, err := bufio.NewReader(stdout).ReadString('\n')
 	if err != nil || strings.TrimSpace(line) != "ready" {
 		l.t.Fatalf("lab server in %s did not start: %q %v", name, line, err)
 	}
 	go func() { _, _ = io.Copy(io.Discard, stdout) }()
+	return stop
 }
 
 const hostFirewallLabProbe = `
@@ -2163,17 +2241,19 @@ func (l *hostFirewallLab) counter(family, name string) string {
 	return ""
 }
 
-func (l *hostFirewallLab) startLabServers() {
+// startLabServers starts every lab server and returns what stops Vault's.
+func (l *hostFirewallLab) startLabServers() (stopVault func()) {
 	if l.ipv6 {
 		// sshd and the unlisted service listen on both families, as on the box.
-		l.serve("box", "tcp,10.0.0.10,8445", "tcp,10.0.0.10,8444", "tcp,2001:db8:1::10,8445", "tcp,::,22", "tcp,172.17.0.1,8200", "tcp,::,5900")
+		l.serve("box", "tcp,10.0.0.10,8445", "tcp,10.0.0.10,8444", "tcp,2001:db8:1::10,8445", "tcp,::,22", "tcp,::,5900")
 		l.serve("lan", "tcp,10.0.0.1,80", "udp,10.0.0.1,53", "tcp,10.0.0.1,53", "tcp,2001:db8:1::1,80")
 	} else {
-		l.serve("box", "tcp,10.0.0.10,8445", "tcp,10.0.0.10,8444", "tcp,0.0.0.0,22", "tcp,172.17.0.1,8200", "tcp,0.0.0.0,5900")
+		l.serve("box", "tcp,10.0.0.10,8445", "tcp,10.0.0.10,8444", "tcp,0.0.0.0,22", "tcp,0.0.0.0,5900")
 		l.serve("lan", "tcp,10.0.0.1,80", "udp,10.0.0.1,53", "tcp,10.0.0.1,53")
 	}
 	l.serve("wan", "tcp,203.0.113.10,443")
 	l.serve("c2", "tcp,0.0.0.0,9", "tcp,0.0.0.0,8080")
+	return l.serve("box", "tcp,172.17.0.1,8200")
 }
 
 type hostFirewallExpectation struct {
@@ -2208,7 +2288,7 @@ func (l *hostFirewallLab) expectIPv6(label string, expectations []hostFirewallEx
 
 func TestRemoteAlphaHostFirewallRealKernelTraffic(t *testing.T) {
 	l := newHostFirewallLab(t)
-	l.startLabServers()
+	stopVault := l.startLabServers()
 
 	// Without the firewall every path is open: the finding this closes.
 	l.expectAll("without firewall", []hostFirewallExpectation{
@@ -2347,6 +2427,14 @@ func TestRemoteAlphaHostFirewallRealKernelTraffic(t *testing.T) {
 		{"c1", "tcp", "10.0.0.1", 80, "", "timeout"},
 		{"lan", "tcp", "10.0.0.10", 8445, "10.0.0.50", "timeout"},
 		{"c1", "tcp", "172.17.0.1", 8200, "", "connected"},
+	})
+
+	// With Vault switched off, a container is refused at Vault's port, which
+	// is what --probe then expects, and the LAN still gets no answer.
+	stopVault()
+	l.expectAll("with firewall and no Vault", []hostFirewallExpectation{
+		{"c1", "tcp", "172.17.0.1", 8200, "", "refused"},
+		{"lan", "tcp", "172.17.0.1", 8200, "10.0.0.30", "timeout"},
 	})
 }
 

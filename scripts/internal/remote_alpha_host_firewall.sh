@@ -454,7 +454,7 @@ remote_alpha_host_firewall_print_host_facts() {
   else
     printf 'rollback timer: none\n'
   fi
-  remote_alpha_host_firewall_py host-vault-source || true
+  remote_alpha_host_firewall_host_vault_source || true
 }
 
 # Runs every check that --apply needs. Prints a line per check. Writes the
@@ -1019,7 +1019,7 @@ remote_alpha_host_firewall_status() {
     [[ "${status}" -eq 0 ]] && status=1
   fi
   rm -f "${work}"
-  remote_alpha_host_firewall_py host-vault-source || true
+  remote_alpha_host_firewall_host_vault_source || true
   if nft list table inet "${remote_alpha_host_firewall_table}" >/dev/null 2>&1; then
     printf 'counters:\n'
     nft list counters table inet "${remote_alpha_host_firewall_table}" 2>/dev/null | awk '/counter /{name=$2} /packets/{print "  " name " " $0}' | sed 's/[[:space:]]\+/ /g'
@@ -1097,8 +1097,26 @@ remote_alpha_host_firewall_probe_lan_address() {
   printf '%s\n' "${address}"
 }
 
+# True when Vault is switched off, as scripts/remote_alpha_identity_services.sh
+# leaves it: stopped, and not started at boot. A Vault that stopped by itself
+# is not.
+remote_alpha_host_firewall_vault_switched_off() {
+  local state
+  state=$(systemctl show vault.service -p ActiveState -p UnitFileState 2>/dev/null) || return 1
+  [[ $'\n'"${state}"$'\n' == *$'\nActiveState=inactive\n'* && $'\n'"${state}"$'\n' == *$'\nUnitFileState=disabled\n'* ]]
+}
+
+# The source check, which needs a Vault that accepts connections.
+remote_alpha_host_firewall_host_vault_source() {
+  if remote_alpha_host_firewall_vault_switched_off; then
+    printf 'host to Vault source: not checked (Vault is switched off)\n'
+    return 0
+  fi
+  remote_alpha_host_firewall_py host-vault-source
+}
+
 remote_alpha_host_firewall_probe() {
-  local image lan_address gateway work label a b pid_a ip_b status=0 before after name family host_source
+  local image lan_address gateway work label a b pid_a ip_b status=0 before after name family host_source vault=on
   remote_alpha_host_firewall_require_root || return 1
   remote_alpha_host_firewall_require_commands nft ip docker nsenter python3 || return 1
   image="${REMOTE_ALPHA_HOST_FIREWALL_PROBE_IMAGE}"
@@ -1142,9 +1160,12 @@ remote_alpha_host_firewall_probe() {
     return 1
   fi
 
+  if remote_alpha_host_firewall_vault_switched_off; then
+    vault=off
+  fi
   if ! remote_alpha_host_firewall_py probe-plan "${lan_address}" "${gateway}" "${ip_b}" \
     "/proc/${pid_a}/root/etc/resolv.conf" "${REMOTE_ALPHA_HOST_FIREWALL_PROBE_DNS_NAME}" \
-    "${REMOTE_ALPHA_HOST_FIREWALL_PROBE_INTERNET_PORT}" >"${work}/plan.json"; then
+    "${REMOTE_ALPHA_HOST_FIREWALL_PROBE_INTERNET_PORT}" "${vault}" >"${work}/plan.json"; then
     return 1
   fi
 
@@ -1160,7 +1181,9 @@ remote_alpha_host_firewall_probe() {
   fi
 
   printf 'from the box itself:\n'
-  if host_source=$(remote_alpha_host_firewall_py host-vault-source); then
+  if [[ "${vault}" == "off" ]]; then
+    printf '  SKIP host to Vault source: not checked (Vault is switched off)\n'
+  elif host_source=$(remote_alpha_host_firewall_py host-vault-source); then
     printf '  PASS %s\n' "${host_source}"
   else
     printf '  FAIL %s\n' "${host_source}"

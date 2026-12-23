@@ -1038,11 +1038,12 @@ def cmd_bridge_check(_args):
 
 def cmd_probe_plan(args):
     """Print the probe plan as JSON. args: LAN_ADDRESS GATEWAY PEER_IP
-    RESOLV_CONF DNS_NAME INTERNET_PORT. GATEWAY may be '-' to skip the LAN
-    gateway probe."""
-    if len(args) != 6:
+    RESOLV_CONF DNS_NAME INTERNET_PORT VAULT. GATEWAY may be '-' to skip the
+    LAN gateway probe. VAULT is 'on' or 'off': a Vault that is switched off
+    must refuse, which also shows that the firewall lets the port through."""
+    if len(args) != 7 or args[6] not in ("on", "off"):
         raise SettingsError(
-            "probe-plan needs LAN_ADDRESS GATEWAY PEER_IP RESOLV_CONF DNS_NAME INTERNET_PORT"
+            "probe-plan needs LAN_ADDRESS GATEWAY PEER_IP RESOLV_CONF DNS_NAME INTERNET_PORT on|off"
         )
     settings = load_settings()
     lan_address = str(parse_address("PROBE lan address", args[0]))
@@ -1055,8 +1056,9 @@ def cmd_probe_plan(args):
     internet_port = parse_port("PROBE_INTERNET_PORT", args[5])
     servers = read_nameservers(resolv_conf) or []
     vault = str(settings["vault_address"])
+    label, expect = ("vault", "connected") if args[6] == "on" else ("vault (switched off)", "refused")
     probes = [
-        {"label": "vault", "kind": "tcp", "host": vault, "port": settings["vault_port"], "expect": "connected"},
+        {"label": label, "kind": "tcp", "host": vault, "port": settings["vault_port"], "expect": expect},
     ]
     for port in settings["service_ports"]:
         probes.append({"label": f"box lan tcp/{port}", "kind": "tcp", "host": lan_address, "port": port, "expect": "timeout"})

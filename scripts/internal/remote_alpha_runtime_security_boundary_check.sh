@@ -3,11 +3,9 @@ set -euo pipefail
 
 remote_alpha_runtime_security_boundary_schema="execution-substrate.remote-alpha.runtime-security-boundary-check.v1"
 remote_alpha_runtime_security_boundary_default_config_path="/etc/execution-substrate/es.json"
-remote_alpha_runtime_security_boundary_default_workload_zone_config_path="/etc/execution-substrate/vault/workload-zone-vault-config.json"
 
 remote_alpha_runtime_security_boundary_defaults() {
   REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH="${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH:-${remote_alpha_runtime_security_boundary_default_config_path}}"
-  REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_WORKLOAD_ZONE_CONFIG_PATH="${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_WORKLOAD_ZONE_CONFIG_PATH:-${remote_alpha_runtime_security_boundary_default_workload_zone_config_path}}"
   REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH="${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH:-}"
   REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_ACCEPT_CVE_31431_MITIGATION_RISK="${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_ACCEPT_CVE_31431_MITIGATION_RISK:-0}"
 }
@@ -19,7 +17,6 @@ Usage:
 
 Optional flags:
   --config-path </path/to/es.json>
-  --workload-zone-config-path </path/to/workload-zone-vault-config.json>
   --summary-path <runtime-security-boundary-check.json>
   --accept-cve-31431-mitigation-risk-for-internal-alpha
   --help
@@ -37,10 +34,6 @@ remote_alpha_runtime_security_boundary_parse_args() {
     case "$1" in
       --config-path)
         REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH="$2"
-        shift 2
-        ;;
-      --workload-zone-config-path)
-        REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_WORKLOAD_ZONE_CONFIG_PATH="$2"
         shift 2
         ;;
       --summary-path)
@@ -128,7 +121,6 @@ remote_alpha_runtime_security_boundary_main() {
   python3 -I - \
     "${remote_alpha_runtime_security_boundary_schema}" \
     "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH}" \
-    "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_WORKLOAD_ZONE_CONFIG_PATH}" \
     "${summary_tmp_path}" \
     "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_ACCEPT_CVE_31431_MITIGATION_RISK}" <<'PY'
 import json
@@ -145,9 +137,8 @@ from datetime import datetime, timezone
 
 SCHEMA = sys.argv[1]
 CONFIG_PATH = pathlib.Path(sys.argv[2])
-WORKLOAD_ZONE_CONFIG_PATH = pathlib.Path(sys.argv[3])
-SUMMARY_PATH = pathlib.Path(sys.argv[4])
-ACCEPT_CVE_31431_MITIGATION_RISK = str(sys.argv[5]).lower() in {"1", "true", "yes"}
+SUMMARY_PATH = pathlib.Path(sys.argv[3])
+ACCEPT_CVE_31431_MITIGATION_RISK = str(sys.argv[4]).lower() in {"1", "true", "yes"}
 
 NON_AUTHORITY_LABELS = [
     "not_service_health",
@@ -211,7 +202,7 @@ def run_command(args):
 
 def service_show(service_name):
     proc = run_command(
-        ["systemctl", "show", service_name, "--property=User,Group,UMask,FragmentPath,ExecStart", "--no-pager"]
+        ["systemctl", "show", service_name, "--property=User,Group,UMask,FragmentPath,ExecStart,ActiveState,UnitFileState", "--no-pager"]
     )
     if proc is None:
         return None, "systemctl command not found"
@@ -229,6 +220,8 @@ def service_show(service_name):
     raw_group = str(payload.get("Group") or "").strip()
     user = raw_user or "root"
     group = raw_group or "root"
+    active_state = str(payload.get("ActiveState") or "").strip()
+    unit_file_state = str(payload.get("UnitFileState") or "").strip()
     return {
         "service_name": service_name,
         "user": user,
@@ -237,6 +230,12 @@ def service_show(service_name):
         "fragment_path": str(payload.get("FragmentPath") or "").strip(),
         "exec_start": str(payload.get("ExecStart") or "").strip(),
         "root_managed": user in {"root", "0"},
+        "active_state": active_state,
+        "unit_file_state": unit_file_state,
+        # Stopped, and not started at boot: how
+        # scripts/remote_alpha_identity_services.sh off leaves SPIRE and Vault.
+        # A service that failed or stopped by itself is not switched off.
+        "switched_off": active_state == "inactive" and unit_file_state == "disabled",
     }, ""
 
 
@@ -1007,19 +1006,16 @@ if not isinstance(execution, dict):
     execution = {}
 
 runtime_support_binary = str(execution.get("runtime_support_binary") or "").strip()
+# Current ES gives no run an identity and refuses a configuration that names
+# the SPIRE agent's socket. An ES that takes one is older than this checker.
 spire_socket_path = str(execution.get("spire_workload_api_socket_path") or "").strip()
 spire_socket = socket_meta(spire_socket_path)
 
-workload_zone_payload, workload_zone_error = read_json_file(WORKLOAD_ZONE_CONFIG_PATH)
-vault_config = {}
-if isinstance(workload_zone_payload, dict):
-    vault_config = workload_zone_payload.get("vault_config") or {}
-if not isinstance(vault_config, dict):
-    vault_config = {}
-
 nomad_service, nomad_service_error = service_show("nomad")
 vault_service, vault_service_error = service_show("vault")
-selector_info, selector_error = spire_selectors()
+spire_server_service, spire_server_error = service_show("spire-server")
+spire_switched_off = bool(spire_server_service and spire_server_service["switched_off"])
+selector_info, selector_error = (None, "") if spire_switched_off else spire_selectors()
 nomad_role_context = collect_nomad_role_evidence(nomad_service)
 
 uname_proc = run_command(["uname", "-a"])
@@ -1046,6 +1042,8 @@ for service_name in ("nomad", "vault", "es", "ags", "ars", "egs", "docker", "spi
         service_payload, service_error = nomad_service, nomad_service_error
     elif service_name == "vault":
         service_payload, service_error = vault_service, vault_service_error
+    elif service_name == "spire-server":
+        service_payload, service_error = spire_server_service, spire_server_error
     else:
         service_payload, service_error = service_show(service_name)
     if service_payload is None:
@@ -1252,52 +1250,75 @@ add_surface(
     "runtime_helper_root_start_posture",
     "accepted_compatibility_edge",
     "warning",
-    "The ES runtime helper/supervisor still starts from root as a documented compatibility edge.",
+    "The ES runtime supervisor still starts from root as a documented compatibility edge.",
     **runtime_helper_details,
 )
 
-spire_traversal_details = {
-    "helper_private": True,
-    "raw_socket_visible_to_workloads": False,
-    "workload_endpoint_env": "EXEC_WORKLOAD_IDENTITY_ENDPOINT",
-    "configured_host_socket_path": spire_socket.get("path") or "",
-    "host_socket_exists": bool(spire_socket.get("exists")),
-    "host_socket_is_unix_socket": bool(spire_socket.get("is_socket")),
-    "observation_status": "observed",
-}
-if not spire_socket_path:
-    spire_traversal_details["observation_status"] = "not_evaluated"
-    spire_traversal_details["observation_reason"] = config_error or "execution.spire_workload_api_socket_path was not available"
-add_surface(
+def add_run_identity_surface(name, summary, older_summary, **details):
+    """A surface that depends on whether ES gives its runs an identity."""
+    details["runs_have_an_identity"] = bool(spire_socket_path)
+    details["observation_status"] = "observed"
+    if spire_socket_path:
+        add_surface(
+            name,
+            "accepted_compatibility_edge",
+            "warning",
+            older_summary + " This ES is older than this checker; current ES gives no run an identity.",
+            **details,
+        )
+        return
+    if config_error or not execution:
+        details["runs_have_an_identity"] = "unknown"
+        details["observation_status"] = "not_evaluated"
+        details["observation_reason"] = config_error or "the ES configuration has no execution part"
+        summary = "Not evaluated: only the ES configuration says whether runs have a workload identity."
+    add_surface(name, "current_invariant", "info", summary, **details)
+
+
+add_run_identity_surface(
     "spire_helper_private_socket_traversal",
-    "accepted_compatibility_edge",
-    "warning",
+    "No run has a workload identity, so no run gets the raw SPIRE socket and none starts the identity helper.",
     "Raw SPIRE traversal remains helper-private; workloads must not receive direct raw-socket access.",
-    **spire_traversal_details,
+    helper_private=True,
+    raw_socket_visible_to_workloads=False,
+    workload_endpoint_env="EXEC_WORKLOAD_IDENTITY_ENDPOINT",
+    configured_host_socket_path=spire_socket.get("path") or "",
+    host_socket_exists=bool(spire_socket.get("exists")),
+    host_socket_is_unix_socket=bool(spire_socket.get("is_socket")),
 )
 
-broad_root_details = {
-    "alpha_only": True,
-    "selectors": ["unix:gid:0", "unix:uid:0"],
-    "observation_status": "observed",
-}
-if selector_info is None:
-    broad_root_details["observation_status"] = "not_evaluated"
-    broad_root_details["observation_reason"] = selector_error
+if spire_switched_off:
+    add_surface(
+        "broad_root_selector_posture",
+        "evidence_only",
+        "info",
+        "SPIRE is switched off, so its broad root selectors give no process an identity.",
+        observation_status="observed",
+        switched_off=True,
+    )
 else:
-    broad_root_details.update(selector_info)
-add_surface(
-    "broad_root_selector_posture",
-    "accepted_compatibility_edge",
-    "warning",
-    "The current broad root selector posture remains an Alpha-only compatibility edge.",
-    **broad_root_details,
-)
+    broad_root_details = {
+        "alpha_only": True,
+        "selectors": ["unix:gid:0", "unix:uid:0"],
+        "observation_status": "observed",
+        "switched_off": False,
+    }
+    if selector_info is None:
+        broad_root_details["observation_status"] = "not_evaluated"
+        broad_root_details["observation_reason"] = selector_error
+    else:
+        broad_root_details.update(selector_info)
+    add_surface(
+        "broad_root_selector_posture",
+        "accepted_compatibility_edge",
+        "warning",
+        "The current broad root selector posture remains an Alpha-only compatibility edge.",
+        **broad_root_details,
+    )
 
-add_surface(
+add_run_identity_surface(
     "workload_visible_identity_endpoint_contract",
-    "current_invariant",
-    "info",
+    "No run has a workload identity, so none gets an identity endpoint or a raw SPIRE socket.",
     "Workloads must discover identity through the workload-visible endpoint contract, not a raw SPIRE socket.",
     endpoint_env_var="EXEC_WORKLOAD_IDENTITY_ENDPOINT",
     raw_spire_socket_exposed_to_workloads=False,
@@ -1316,6 +1337,8 @@ if vault_service is None:
     vault_service_details["observation_reason"] = vault_service_error
 else:
     vault_service_details.update(vault_service)
+    if vault_service.get("switched_off"):
+        vault_service_summary = "Vault is switched off: it is stopped and not started at boot, and no run uses it."
     if vault_service.get("root_managed"):
         vault_service_severity = "warning"
         vault_service_summary = (
@@ -1344,25 +1367,12 @@ add_surface(
     raw_secret_payload_persisted=False,
 )
 
-workload_zone_details = {
-    "workload_side_auth": True,
-    "es_brokers_vault_tokens": False,
-    "workload_zone_config_path": os.fspath(WORKLOAD_ZONE_CONFIG_PATH),
-    "vault_address": str(vault_config.get("address") or "").strip(),
-    "auth_mount": str(vault_config.get("auth_mount") or "").strip(),
-    "auth_role": str(vault_config.get("auth_role") or "").strip(),
-    "jwt_audience": str(vault_config.get("jwt_audience") or "").strip(),
-    "observation_status": "observed",
-}
-if not vault_config:
-    workload_zone_details["observation_status"] = "not_evaluated"
-    workload_zone_details["observation_reason"] = workload_zone_error or "vault_config was not available"
-add_surface(
+add_run_identity_surface(
     "workload_zone_handoff_posture",
-    "accepted_compatibility_edge",
-    "warning",
+    "No run logs in to Vault: ES hands no run a Vault address, role or login.",
     "Workload-side Vault auth remains a non-secret handoff boundary; ES stages metadata only and does not broker tokens.",
-    **workload_zone_details,
+    workload_side_auth=bool(spire_socket_path),
+    es_brokers_vault_tokens=False,
 )
 
 add_surface(
@@ -1491,7 +1501,6 @@ summary = {
         "effective_uid": os.geteuid(),
         "effective_user": effective_user,
         "config_path": os.fspath(CONFIG_PATH),
-        "workload_zone_config_path": os.fspath(WORKLOAD_ZONE_CONFIG_PATH),
     },
     "runtime_inventory": runtime_inventory,
     "cve_readiness": cve_readiness,

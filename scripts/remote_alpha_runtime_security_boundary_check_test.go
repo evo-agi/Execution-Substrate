@@ -37,31 +37,16 @@ func runSourcedRuntimeSecurityBoundaryHelper(t *testing.T, env []string, shellBo
 	return cmd.CombinedOutput()
 }
 
+// writeRuntimeSecurityBoundaryConfig writes the part of es.json that the
+// checker reads. Only an ES older than the checker names a SPIRE socket.
 func writeRuntimeSecurityBoundaryConfig(t *testing.T, path, runtimeSupportBinary, spireSocketPath string) {
 	t.Helper()
 
-	payload := map[string]any{
-		"execution": map[string]any{
-			"runtime_support_binary":         runtimeSupportBinary,
-			"spire_workload_api_socket_path": spireSocketPath,
-		},
+	execution := map[string]any{"runtime_support_binary": runtimeSupportBinary}
+	if spireSocketPath != "" {
+		execution["spire_workload_api_socket_path"] = spireSocketPath
 	}
-	writeJSONFile(t, path, payload)
-}
-
-func writeRuntimeSecurityBoundaryWorkloadZoneConfig(t *testing.T, path string) {
-	t.Helper()
-
-	payload := map[string]any{
-		"vault_config": map[string]any{
-			"address":       "https://172.17.0.1:8200",
-			"auth_mount":    "jwt",
-			"auth_role":     "service_execution",
-			"jwt_audience":  "vault",
-			"ca_bundle_pem": "",
-		},
-	}
-	writeJSONFile(t, path, payload)
+	writeJSONFile(t, path, map[string]any{"execution": execution})
 }
 
 type runtimeSecuritySpireFixtureTest interface {
@@ -443,13 +428,8 @@ func runRuntimeSecurityBoundaryCVEFixture(
 		t.Fatalf("write runtime support binary: %v", err)
 	}
 
-	spireFixture := newRuntimeSecuritySpireFixture(t)
-	spireSocketPath := spireFixture.socketPath
-
 	configPath := filepath.Join(tmpDir, "es.json")
-	workloadZoneConfigPath := filepath.Join(tmpDir, "workload-zone-vault-config.json")
-	writeRuntimeSecurityBoundaryConfig(t, configPath, runtimeSupportPath, spireSocketPath)
-	writeRuntimeSecurityBoundaryWorkloadZoneConfig(t, workloadZoneConfigPath)
+	writeRuntimeSecurityBoundaryConfig(t, configPath, runtimeSupportPath, "")
 
 	mutationLogPath := filepath.Join(tmpDir, "mutations.log")
 	setupFakeRuntimeSecurityBoundaryCommands(t, fakeBin, mutationLogPath, defaultFakeNomadExecStart, true, true)
@@ -476,7 +456,6 @@ exit 1
 
 	baseArgs := []string{
 		"--config-path", configPath,
-		"--workload-zone-config-path", workloadZoneConfigPath,
 	}
 	baseArgs = append(baseArgs, args...)
 	output, err := runRemoteRuntimeSecurityBoundaryCheckScript(
@@ -590,13 +569,8 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckDefaultsToNonMutating(t *testing
 		t.Fatalf("write runtime support binary: %v", err)
 	}
 
-	spireFixture := newRuntimeSecuritySpireFixture(t)
-	spireSocketPath := spireFixture.socketPath
-
 	configPath := filepath.Join(tmpDir, "es.json")
-	workloadZoneConfigPath := filepath.Join(tmpDir, "workload-zone-vault-config.json")
-	writeRuntimeSecurityBoundaryConfig(t, configPath, runtimeSupportPath, spireSocketPath)
-	writeRuntimeSecurityBoundaryWorkloadZoneConfig(t, workloadZoneConfigPath)
+	writeRuntimeSecurityBoundaryConfig(t, configPath, runtimeSupportPath, "")
 
 	mutationLogPath := filepath.Join(tmpDir, "mutations.log")
 	setupFakeRuntimeSecurityBoundaryCommands(t, fakeBin, mutationLogPath, defaultFakeNomadExecStart, true, true)
@@ -604,7 +578,6 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckDefaultsToNonMutating(t *testing
 
 	output, _ := runRemoteRuntimeSecurityBoundaryCheckScript(t, envWithPath(fakeBin),
 		"--config-path", configPath,
-		"--workload-zone-config-path", workloadZoneConfigPath,
 	)
 
 	payload := parseRuntimeSecurityBoundaryOutput(t, output)
@@ -633,19 +606,13 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckSchemaAndClassificationsAreStabl
 		t.Fatalf("write runtime support binary: %v", err)
 	}
 
-	spireFixture := newRuntimeSecuritySpireFixture(t)
-	spireSocketPath := spireFixture.socketPath
-
 	configPath := filepath.Join(tmpDir, "es.json")
-	workloadZoneConfigPath := filepath.Join(tmpDir, "workload-zone-vault-config.json")
-	writeRuntimeSecurityBoundaryConfig(t, configPath, runtimeSupportPath, spireSocketPath)
-	writeRuntimeSecurityBoundaryWorkloadZoneConfig(t, workloadZoneConfigPath)
+	writeRuntimeSecurityBoundaryConfig(t, configPath, runtimeSupportPath, "")
 
 	setupFakeRuntimeSecurityBoundaryCommands(t, fakeBin, filepath.Join(tmpDir, "mutations.log"), defaultFakeNomadExecStart, true, true)
 
 	output, _ := runRemoteRuntimeSecurityBoundaryCheckScript(t, envWithPath(fakeBin),
 		"--config-path", configPath,
-		"--workload-zone-config-path", workloadZoneConfigPath,
 	)
 	payload := parseRuntimeSecurityBoundaryOutput(t, output)
 
@@ -936,13 +903,8 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckCombinedSingleNodeNomadIsHonest(
 		t.Fatalf("write runtime support binary: %v", err)
 	}
 
-	spireFixture := newRuntimeSecuritySpireFixture(t)
-	spireSocketPath := spireFixture.socketPath
-
 	configPath := filepath.Join(tmpDir, "es.json")
-	workloadZoneConfigPath := filepath.Join(tmpDir, "workload-zone-vault-config.json")
-	writeRuntimeSecurityBoundaryConfig(t, configPath, runtimeSupportPath, spireSocketPath)
-	writeRuntimeSecurityBoundaryWorkloadZoneConfig(t, workloadZoneConfigPath)
+	writeRuntimeSecurityBoundaryConfig(t, configPath, runtimeSupportPath, "")
 
 	nomadConfigDir := filepath.Join(tmpDir, "nomad.d")
 	nomadConfigPath := filepath.Join(nomadConfigDir, "roles.hcl")
@@ -956,7 +918,6 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckCombinedSingleNodeNomadIsHonest(
 
 	output, _ := runRemoteRuntimeSecurityBoundaryCheckScript(t, envWithPath(fakeBin),
 		"--config-path", configPath,
-		"--workload-zone-config-path", workloadZoneConfigPath,
 	)
 	payload := parseRuntimeSecurityBoundaryOutput(t, output)
 	surfaces := mustJSONMapField(t, payload, "surfaces")
@@ -1016,17 +977,12 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckMissingToolsStayHonest(t *testin
 	if err := os.WriteFile(runtimeSupportPath, []byte("runtime-support\n"), 0o755); err != nil {
 		t.Fatalf("write runtime support binary: %v", err)
 	}
-	spireFixture := newRuntimeSecuritySpireFixture(t)
-	spireSocketPath := spireFixture.socketPath
-
 	configPath := filepath.Join(tmpDir, "es.json")
-	workloadZoneConfigPath := filepath.Join(tmpDir, "workload-zone-vault-config.json")
-	writeRuntimeSecurityBoundaryConfig(t, configPath, runtimeSupportPath, spireSocketPath)
-	writeRuntimeSecurityBoundaryWorkloadZoneConfig(t, workloadZoneConfigPath)
+	writeRuntimeSecurityBoundaryConfig(t, configPath, runtimeSupportPath, "")
 
 	output, _ := runRemoteRuntimeSecurityBoundaryCheckScript(t, envWithExactPath(t, fakeBin+string(os.PathListSeparator)+"/usr/bin"+string(os.PathListSeparator)+"/bin",
 		"HOME="+os.Getenv("HOME"),
-	), "--config-path", configPath, "--workload-zone-config-path", workloadZoneConfigPath)
+	), "--config-path", configPath)
 
 	payload := parseRuntimeSecurityBoundaryOutput(t, output)
 	notEvaluated := arrayMapBySurface(t, mustJSONArray(t, payload, "not_evaluated"))
@@ -1047,6 +1003,165 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckMissingToolsStayHonest(t *testin
 	}
 	if _, ok := blockers["nomad_client_privilege_posture"]; !ok {
 		t.Fatalf("expected nomad_client_privilege_posture blocker, got %v", blockers)
+	}
+}
+
+// TestRemoteAlphaRuntimeSecurityBoundaryCheckRunIdentities: what the checker
+// says of SPIRE, Vault and the runs, by what es.json names and by whether the
+// services run, are switched off or stopped by themselves.
+func TestRemoteAlphaRuntimeSecurityBoundaryCheckRunIdentities(t *testing.T) {
+	t.Parallel()
+
+	const (
+		on      = "active enabled"
+		off     = "inactive disabled"
+		stopped = "inactive enabled"
+		failed  = "failed disabled"
+	)
+	surfacesOfRuns := []string{"spire_helper_private_socket_traversal", "workload_visible_identity_endpoint_contract", "workload_zone_handoff_posture"}
+	run := func(t *testing.T, vaultUser, services string, writeConfig func(path string)) map[string]any {
+		t.Helper()
+		fakeBin := t.TempDir()
+		active, enabled, _ := strings.Cut(services, " ")
+		writeExecutable(t, fakeBin, "systemctl", fmt.Sprintf(`#!/bin/sh
+[ "$1" = show ] || exit 1
+case "$2" in
+  vault) echo User=%s ;;
+  spire-server|spire-agent) echo User=spire ;;
+  *) echo User=root; echo ActiveState=active; echo UnitFileState=enabled; exit 0 ;;
+esac
+echo ActiveState=%s
+echo UnitFileState=%s
+`, vaultUser, active, enabled))
+		// The server's socket is there only while the server runs.
+		writeExecutable(t, fakeBin, "spire-server", fmt.Sprintf(`#!/bin/sh
+[ %q = active ] || exit 1
+printf 'Selector : unix:uid:0\nSelector : unix:gid:0\n'
+`, active))
+		configPath := filepath.Join(t.TempDir(), "es.json")
+		writeConfig(configPath)
+		output, _ := runRemoteRuntimeSecurityBoundaryCheckScript(t, envWithPath(fakeBin), "--config-path", configPath)
+		return parseRuntimeSecurityBoundaryOutput(t, output)
+	}
+	current := func(path string) {
+		writeRuntimeSecurityBoundaryConfig(t, path, "/usr/local/bin/es-runtime-support", "")
+	}
+	// says checks one surface: its class, severity and words, and whether the
+	// checker counts it as not evaluated.
+	says := func(t *testing.T, payload map[string]any, surface, classification, severity, words string, evaluated bool) map[string]any {
+		t.Helper()
+		got := mustJSONMapField(t, mustJSONMapField(t, payload, "surfaces"), surface)
+		if got["classification"] != classification || !strings.Contains(got["summary"].(string), words) {
+			t.Errorf("%s: %v, want %s saying %q", surface, got, classification, words)
+		}
+		finding := arrayMapBySurface(t, mustJSONArray(t, payload, "least_privilege_findings"))[surface]
+		if finding["severity"] != severity {
+			t.Errorf("%s has severity %v, want %s", surface, finding["severity"], severity)
+		}
+		_, isEdge := arrayMapBySurface(t, mustJSONArray(t, payload, "accepted_compatibility_edges"))[surface]
+		if isEdge != (classification == "accepted_compatibility_edge") {
+			t.Errorf("%s: listed as a compatibility edge: %v", surface, isEdge)
+		}
+		_, notEvaluated := arrayMapBySurface(t, mustJSONArray(t, payload, "not_evaluated"))[surface]
+		if notEvaluated == evaluated {
+			t.Errorf("%s: not evaluated: %v", surface, notEvaluated)
+		}
+		return got
+	}
+	runsHaveNone := func(t *testing.T, payload map[string]any) {
+		t.Helper()
+		for surface, words := range map[string]string{
+			surfacesOfRuns[0]: "No run has a workload identity, so no run gets the raw SPIRE socket and none starts the identity helper.",
+			surfacesOfRuns[1]: "No run has a workload identity, so none gets an identity endpoint or a raw SPIRE socket.",
+			surfacesOfRuns[2]: "No run logs in to Vault: ES hands no run a Vault address, role or login.",
+		} {
+			if got := says(t, payload, surface, "current_invariant", "info", words, true); got["runs_have_an_identity"] != false {
+				t.Errorf("%s: %v", surface, got)
+			}
+		}
+		if handoff := mustJSONMapField(t, mustJSONMapField(t, payload, "surfaces"), surfacesOfRuns[2]); handoff["workload_side_auth"] != false || handoff["es_brokers_vault_tokens"] != false {
+			t.Errorf("Vault logins: %v", handoff)
+		}
+	}
+	switchedOff := func(t *testing.T, payload map[string]any, want bool) {
+		t.Helper()
+		services := mustJSONMapField(t, mustJSONMapField(t, payload, "runtime_inventory"), "services")
+		for _, name := range []string{"vault", "spire-server", "spire-agent"} {
+			if got := mustJSONMapField(t, services, name); got["switched_off"] != want {
+				t.Errorf("%s: %v, want switched_off %v", name, got, want)
+			}
+		}
+		if es := mustJSONMapField(t, services, "es"); es["switched_off"] != false || es["active_state"] != "active" || es["unit_file_state"] != "enabled" {
+			t.Errorf("es: %v", es)
+		}
+	}
+	const (
+		rootSelectors = "The current broad root selector posture remains an Alpha-only compatibility edge."
+		vaultOwned    = "Vault service posture is operator-owned"
+		vaultOff      = "Vault is switched off: it is stopped and not started at boot, and no run uses it."
+	)
+
+	t.Run("switched off", func(t *testing.T) {
+		payload := run(t, "vault", off, current)
+		runsHaveNone(t, payload)
+		switchedOff(t, payload, true)
+		got := says(t, payload, "broad_root_selector_posture", "evidence_only", "info", "SPIRE is switched off, so its broad root selectors give no process an identity.", true)
+		if _, claims := got["selectors"]; claims || got["switched_off"] != true {
+			t.Errorf("selectors of a server that does not run: %v", got)
+		}
+		says(t, payload, "vault_service_account_posture", "operator_owned_posture", "info", vaultOff, true)
+	})
+	t.Run("switched on", func(t *testing.T) {
+		payload := run(t, "vault", on, current)
+		runsHaveNone(t, payload)
+		switchedOff(t, payload, false)
+		if got := says(t, payload, "broad_root_selector_posture", "accepted_compatibility_edge", "warning", rootSelectors, true); fmt.Sprint(got["selectors"]) != "[unix:gid:0 unix:uid:0]" || got["switched_off"] != false {
+			t.Errorf("selectors: %v", got)
+		}
+		says(t, payload, "vault_service_account_posture", "operator_owned_posture", "info", vaultOwned, true)
+	})
+	for _, state := range []string{stopped, failed} {
+		t.Run("neither: "+state, func(t *testing.T) {
+			payload := run(t, "vault", state, current)
+			switchedOff(t, payload, false)
+			says(t, payload, "broad_root_selector_posture", "accepted_compatibility_edge", "warning", rootSelectors, false)
+			says(t, payload, "vault_service_account_posture", "operator_owned_posture", "info", vaultOwned, true)
+		})
+	}
+	t.Run("a switched off Vault that would run as root", func(t *testing.T) {
+		says(t, run(t, "root", off, current), "vault_service_account_posture", "operator_owned_posture", "warning", "root-managed", true)
+	})
+	t.Run("an older ES", func(t *testing.T) {
+		fixture := newRuntimeSecuritySpireFixture(t)
+		payload := run(t, "vault", on, func(path string) {
+			writeRuntimeSecurityBoundaryConfig(t, path, "/usr/local/bin/es-runtime-support", fixture.socketPath)
+		})
+		for _, surface := range surfacesOfRuns {
+			got := says(t, payload, surface, "accepted_compatibility_edge", "warning", "This ES is older than this checker; current ES gives no run an identity.", true)
+			if got["runs_have_an_identity"] != true {
+				t.Errorf("%s: %v", surface, got)
+			}
+		}
+		socket := mustJSONMapField(t, mustJSONMapField(t, payload, "surfaces"), surfacesOfRuns[0])
+		if socket["configured_host_socket_path"] != fixture.socketPath || socket["host_socket_exists"] != true || socket["host_socket_is_unix_socket"] != true {
+			t.Errorf("the socket of an older ES: %v", socket)
+		}
+		if handoff := mustJSONMapField(t, mustJSONMapField(t, payload, "surfaces"), surfacesOfRuns[2]); handoff["workload_side_auth"] != true {
+			t.Errorf("Vault logins of an older ES: %v", handoff)
+		}
+	})
+	for name, writeConfig := range map[string]func(path string){
+		"no es.json":                   func(string) {},
+		"an es.json without execution": func(path string) { writeJSONFile(t, path, map[string]any{}) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			payload := run(t, "vault", off, writeConfig)
+			for _, surface := range surfacesOfRuns {
+				if got := says(t, payload, surface, "current_invariant", "info", "Not evaluated: only the ES configuration says whether runs have a workload identity.", false); got["runs_have_an_identity"] != "unknown" {
+					t.Errorf("%s: %v", surface, got)
+				}
+			}
+		})
 	}
 }
 
