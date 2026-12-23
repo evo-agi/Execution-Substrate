@@ -63,6 +63,17 @@ func TestWhichConnectionsALaneTakes(t *testing.T) {
 	if _, ok := lane.open[first]; ok {
 		t.Error("an address without connections stays in memory")
 	}
+	// The connections that stay open still count.
+	for range maxConnectionsPerClient {
+		lane.release(netip.MustParseAddr("10.0.0.2"))
+		if _, ok := lane.admit(address("10.0.0.2:1")); !ok {
+			t.Fatal("no room for an address after one of its connections has closed")
+		}
+	}
+	lane.release(netip.MustParseAddr("10.0.0.99"))
+	if _, ok := lane.admit(address("10.0.0.2:1")); ok {
+		t.Error("one connection more than the limit of an address that had closed one")
+	}
 	if maxConnections != 64 || maxConnectionsPerClient != 16 {
 		t.Errorf("limits %d and %d", maxConnections, maxConnectionsPerClient)
 	}

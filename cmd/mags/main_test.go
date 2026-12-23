@@ -96,7 +96,7 @@ func TestKeyImportRefusals(t *testing.T) {
 		"no name":                              {valid[:4], stdin(t, testKey), 2, "usage: mags key import"},
 		"the key as argument":                  {append(append([]string{}, valid...), testKey), stdin(t, testKey), 2, "usage: mags key import"},
 		"nothing":                              {nil, stdin(t, testKey), 2, "usage: mags key import"},
-		"an unknown flag":                      {append(append([]string{}, valid...), "-key", "x"), stdin(t, testKey), 2, "flag provided but not defined"},
+		"an unknown flag":                      {append(append([]string{}, valid...), "-key=x"), stdin(t, testKey), 2, "flag provided but not defined"},
 		"another file":                         {[]string{"-config", path + "x", "-api", "anthropic-messages", "-name", "dev"}, stdin(t, testKey), 1, "load config"},
 		"an unknown model API":                 {[]string{"-config", path, "-api", "other", "-name", "dev"}, stdin(t, testKey), 1, `model API "other" is unknown`},
 		"another text":                         {valid, stdin(t, "private text"), 1, "not an API key"},

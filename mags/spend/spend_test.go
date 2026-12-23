@@ -943,6 +943,27 @@ func TestAPutThatFailsLeavesNoAllowance(t *testing.T) {
 	request.Close()
 }
 
+func TestAPutNeedsToSeeTheRoomThatIsTaken(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root can read every folder")
+	}
+	f := newFixture(t)
+	runs := filepath.Join(f.folder, "runs")
+	if err := os.Chmod(runs, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(runs, 0o700) })
+	allowance, _ := allowanceFor(t, "run-00000000000000aa")
+	if created, err := f.store.Put(allowance); created || !errors.Is(err, os.ErrPermission) {
+		t.Errorf("Put = %v, %v", created, err)
+	}
+	if _, err := os.Stat(filepath.Join(runs, allowance.Run.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the folder of the run: %v", err)
+	}
+}
+
 func TestTheRoomForLedgersIsBounded(t *testing.T) {
 	t.Parallel()
 

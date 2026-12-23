@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -127,7 +128,12 @@ func testConfig(t *testing.T, issuer *issuer) config.Config {
 // start runs MAGS with a stand-in as its vendor.
 func start(t *testing.T, cfg config.Config, vendor http.HandlerFunc) (*App, Addresses) {
 	t.Helper()
-	app, err := newApp(cfg, standin.Start(t, standin.Host, vendor).Client(), time.Now)
+	return startAt(t, cfg, vendor, time.Now)
+}
+
+func startAt(t *testing.T, cfg config.Config, vendor http.HandlerFunc, now func() time.Time) (*App, Addresses) {
+	t.Helper()
+	app, err := newApp(cfg, standin.Start(t, standin.Host, vendor).Client(), now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,12 +309,20 @@ func TestShutdownCutsOffARequestThatDoesNotEnd(t *testing.T) {
 	issuer := newIssuer(t)
 	cfg := testConfig(t, issuer)
 	arrived := make(chan struct{})
-	app, addresses := start(t, cfg, func(w http.ResponseWriter, r *http.Request) {
+	// The settlement asks for the time, and takes long here.
+	var stopping atomic.Bool
+	now := func() time.Time {
+		if stopping.Load() {
+			time.Sleep(300 * time.Millisecond)
+		}
+		return time.Now()
+	}
+	app, addresses := startAt(t, cfg, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, answer[:50])
 		_ = http.NewResponseController(w).Flush()
 		close(arrived)
 		<-r.Context().Done()
-	})
+	}, now)
 	token := allow(t, issuer.caller(t, "/service/execution"), addresses.Control, "agents")
 	done := make(chan string)
 	go func() {
@@ -316,6 +330,7 @@ func TestShutdownCutsOffARequestThatDoesNotEnd(t *testing.T) {
 		done <- text
 	}()
 	<-arrived
+	stopping.Store(true)
 	shutdown(t, app, 300*time.Millisecond)
 	// The ledger has its last line when Shutdown returns.
 	if text := ledger(t, cfg); strings.Count(text, "\n") != 3 || strings.Contains(text, `"tokens"`) {

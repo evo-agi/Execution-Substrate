@@ -3,6 +3,7 @@ package door
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -311,24 +312,30 @@ func TestAnAnswerPassesInPiecesAndSettlesBeforeItsEnd(t *testing.T) {
 
 	f := newFixture(t)
 	next := make(chan struct{})
-	f.answerWith(func(w http.ResponseWriter, _ *http.Request) {
-		for _, piece := range []string{startEvent, ": ping\n\n", deltaEvent + stopEvent} {
+	pieces := []string{startEvent, ":", " ping\n\n", deltaEvent + stopEvent}
+	f.answerWith(func(w http.ResponseWriter, r *http.Request) {
+		for _, piece := range pieces {
 			_, _ = io.WriteString(w, piece)
 			_ = http.NewResponseController(w).Flush()
-			<-next
+			select {
+			case <-next:
+			case <-r.Context().Done():
+			}
 		}
 	})
-	answer, err := http.DefaultTransport.RoundTrip(f.request(strings.NewReader(smallBody)))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	answer, err := http.DefaultTransport.RoundTrip(f.request(strings.NewReader(smallBody)).WithContext(ctx))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer answer.Body.Close()
-	for i, piece := range []string{startEvent, ": ping\n\n", deltaEvent + stopEvent} {
+	for i, piece := range pieces {
 		got := make([]byte, len(piece))
 		if _, err := io.ReadFull(answer.Body, got); err != nil || string(got) != piece {
 			t.Fatalf("piece %d: %q, %v", i, got, err)
 		}
-		if records := f.ledger(); (len(records) == 2) != (i == 2) {
+		if records := f.ledger(); (len(records) == 2) != (i == len(pieces)-1) {
 			t.Fatalf("after piece %d the ledger has %d lines", i, len(records))
 		}
 		next <- struct{}{}
