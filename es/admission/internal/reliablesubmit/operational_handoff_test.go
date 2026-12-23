@@ -328,6 +328,12 @@ func TestOperationalStageBindsToTheRetainedStamp(t *testing.T) {
 			generation: 1, digest: operationalStoreFixtureDigest}
 		for revision := int64(1); revision <= 5; revision++ {
 			p = operationalDriveTo(t, a, p, revision, held)
+			// The cut before the stage takes the same two revisions: no row
+			// without its intent, and none that has the marker.
+			cut := a.Prestage(context.Background(), p, testOperationalQualificationWith(a, held)).Disposition()
+			if want := revision == 3 || revision == 4; (cut == OperationalNoChange) != want {
+				t.Fatalf("revision %d: the cut before the stage: %d", revision, cut)
+			}
 			same := testOperationalStagePreimage(p)
 			// The same layout with other contents: the last file's digest differs.
 			other := bytes.Clone(same)
