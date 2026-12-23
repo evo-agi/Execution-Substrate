@@ -1,9 +1,6 @@
 package executionsubstrate_test
 
-import (
-	"strings"
-	"testing"
-)
+import "testing"
 
 // retirementSentences are the sentences and table rows that the retirement of
 // Control Plane and its runtime profile added or reworded and that no other
@@ -237,16 +234,5 @@ var retirementSentences = map[string][]string{
 }
 
 func TestDocsKeepTheRetirementSentences(t *testing.T) {
-	for path, sentences := range retirementSentences {
-		document := compactText(mustRead(t, path))
-		want := map[string]int{}
-		for _, sentence := range sentences {
-			want[sentence]++
-		}
-		for sentence, count := range want {
-			if got := strings.Count(document, sentence); got < count {
-				t.Errorf("%s has %d times, want %d: %q", path, got, count, sentence)
-			}
-		}
-	}
+	assertDocsHaveSentences(t, retirementSentences)
 }
