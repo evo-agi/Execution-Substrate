@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -328,6 +329,34 @@ func TestReliableSubmitBindingRefusesARunWithAnIdentity(t *testing.T) {
 		changed.plan.runtimeCommand.arguments = slices.Delete(arguments, index, index+1)
 		reliableBindingMustRefuse(t, changed, family, key)
 	})
+}
+
+// Everything before the caller's own arguments is ES's: the binding refuses a
+// captured command that differs from it in any one place.
+func TestReliableSubmitBindingRefusesAnotherSupervisorCommand(t *testing.T) {
+	base, family, key, _, _ := reliableBindingResolvedFixture(t)
+	reliableBindingMustBuild(t, base, family, key)
+	for index, argument := range base.plan.runtimeCommand.arguments[:boundCommandPrefixLength] {
+		t.Run(strconv.Itoa(index)+" "+argument, func(t *testing.T) {
+			changed := reliableBindingCloneResolved(base)
+			changed.plan.runtimeCommand.arguments[index] = argument + "x"
+			reliableBindingMustRefuse(t, changed, family, key)
+		})
+	}
+}
+
+// ES admits at most 100 arguments of a caller, and the binding holds a captured
+// plan to that.
+func TestReliableSubmitBindingLimitsTheCallersArguments(t *testing.T) {
+	base, family, key, _, _ := reliableBindingResolvedFixture(t)
+	withCallerArguments := func(count int) resolvedExecution {
+		changed := reliableBindingCloneResolved(base)
+		own := changed.plan.runtimeCommand.arguments[:boundCommandPrefixLength:boundCommandPrefixLength]
+		changed.plan.runtimeCommand.arguments = append(own, slices.Repeat([]string{"a"}, count)...)
+		return changed
+	}
+	reliableBindingMustBuild(t, withCallerArguments(100), family, key)
+	reliableBindingMustRefuse(t, withCallerArguments(101), family, key)
 }
 
 func TestReliableSubmitBindingHostAndMutableImageLimits(t *testing.T) {
