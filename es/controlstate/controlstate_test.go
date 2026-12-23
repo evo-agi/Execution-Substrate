@@ -326,6 +326,33 @@ func TestInitRefusesAFolderThatHoldsADatabaseOrOneOfItsFiles(t *testing.T) {
 	}
 }
 
+func TestInitReportsAnUnavailableStateFolder(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can use a folder whatever its mode")
+	}
+	ctx := context.Background()
+	for _, test := range []struct {
+		name string
+		mode fs.FileMode
+	}{
+		{"mode 0600, without search permission", 0o600},
+		{"mode 0500, without write permission", 0o500},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := newFolder(t)
+			if err := os.Chmod(dir, test.mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+			_, _, err := Init(ctx, dir, 0)
+			t.Logf("init in a folder with %s: %v", test.name, err)
+			if !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("init in a folder with %s: %v, want ErrUnavailable", test.name, err)
+			}
+		})
+	}
+}
+
 // A failed Init leaves no file behind, so the next es state init can run:
 // here the schema write fails because the context is already cancelled.
 func TestAFailedInitLeavesNoDatabaseFile(t *testing.T) {
@@ -634,6 +661,14 @@ func TestOpenRefusesAnUnsafeDatabaseFile(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
+		"beside a shared-memory file others can read": func(t *testing.T, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, FileName+"-shm"), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(filepath.Join(dir, FileName+"-shm"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
 		"beside a rollback journal others can read": func(t *testing.T, dir string) {
 			if err := os.WriteFile(filepath.Join(dir, FileName+"-journal"), nil, 0o644); err != nil {
 				t.Fatal(err)
@@ -647,7 +682,9 @@ func TestOpenRefusesAnUnsafeDatabaseFile(t *testing.T) {
 			dir := newFolder(t)
 			initAt(t, dir, 0)
 			spoil(t, dir)
-			if err := openWithin(t, dir, 30*time.Second); !errors.Is(err, ErrUnsafe) {
+			err := openWithin(t, dir, 30*time.Second)
+			t.Logf("open: %v", err)
+			if !errors.Is(err, ErrUnsafe) {
 				t.Fatalf("open: %v", err)
 			}
 		})
@@ -1877,6 +1914,76 @@ func TestATransactionWhoseCommitFailsReportsAnUnknownOutcome(t *testing.T) {
 	})
 	if !errors.Is(err, ErrCommitUnknown) {
 		t.Fatalf("a transaction whose commit failed: %v, want ErrCommitUnknown", err)
+	}
+}
+
+func TestARaiseFloorWhoseCommitFailsReportsAnUnknownOutcome(t *testing.T) {
+	ctx := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	store := openAt(t, dir).(*sqliteStore)
+	for _, statement := range []string{
+		`PRAGMA foreign_keys = ON`,
+		`CREATE TEMP TABLE commit_parent (id INTEGER PRIMARY KEY)`,
+		`CREATE TEMP TABLE commit_child (parent_id INTEGER NOT NULL REFERENCES commit_parent(id) DEFERRABLE INITIALLY DEFERRED)`,
+		`CREATE TEMP TRIGGER es_floor_commit_fails AFTER UPDATE ON main.es_floor BEGIN INSERT INTO commit_child (parent_id) VALUES (1); END`,
+	} {
+		if _, err := store.conn.ExecContext(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raised, err := store.RaiseFloor(ctx, FloorTrustSequence, 1, 5, digestOf(5))
+	t.Logf("raise whose commit fails: %+v, %v", raised, err)
+	if raised != (Floor{}) || !errors.Is(err, ErrCommitUnknown) {
+		t.Fatalf("raise whose commit fails: %+v, %v, want zero floor and ErrCommitUnknown", raised, err)
+	}
+	if got := floorOf(t, store); got != (Floor{Revision: 1, Epoch: 1}) {
+		t.Fatalf("a failed raise left the floor %+v", got)
+	}
+}
+
+func TestARaiseFloorWhoseBeginFailsReportsTheDatabaseUnavailable(t *testing.T) {
+	ctx := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	store := openAt(t, dir).(*sqliteStore)
+	if err := store.conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raised, err := store.RaiseFloor(ctx, FloorTrustSequence, 1, 5, digestOf(5))
+	t.Logf("raise after closing the connection: %+v, %v", raised, err)
+	if raised != (Floor{}) || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("raise after closing the connection: %+v, %v, want zero floor and ErrUnavailable", raised, err)
+	}
+}
+
+func TestAFloorWhoseReadFailsReportsTheDatabaseUnavailable(t *testing.T) {
+	ctx := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	store := openAt(t, dir).(*sqliteStore)
+	if err := store.conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	floor, err := store.Floor(ctx, FloorTrustSequence)
+	t.Logf("floor after closing the connection: %+v, %v", floor, err)
+	if floor != (Floor{}) || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("floor after closing the connection: %+v, %v, want zero floor and ErrUnavailable", floor, err)
+	}
+}
+
+func TestAnInstallationWhoseReadFailsReportsTheDatabaseUnavailable(t *testing.T) {
+	ctx := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	store := openAt(t, dir).(*sqliteStore)
+	if err := store.conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	installation, err := store.Installation(ctx)
+	t.Logf("installation after closing the connection: %+v, %v", installation, err)
+	if installation != (Installation{}) || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("installation after closing the connection: %+v, %v, want zero installation and ErrUnavailable", installation, err)
 	}
 }
 
