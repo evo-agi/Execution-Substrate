@@ -47,16 +47,24 @@ type capturedPublish struct {
 	registerAfterUploads int
 	registerContentType  string
 	registerCalls        int
+	calls                int
 }
 
 // publishCaptured publishes request to a stand-in registry and returns what it sent.
-func publishCaptured(t *testing.T, caller CallerIdentity, request PublishRequest, signer sign.Signer, uploadStatus, registerStatus int) (capturedPublish, *Error) {
+func publishCaptured(
+	t *testing.T,
+	caller CallerIdentity,
+	request PublishRequest,
+	signer sign.Signer,
+	uploadStatus, registerStatus int,
+) (capturedPublish, *Error) {
 	t.Helper()
 	var mu sync.Mutex
 	capture := capturedPublish{uploaded: map[string][]byte{}}
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
+		capture.calls++
 		switch {
 		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/v1/blobs/"):
 			data, err := io.ReadAll(r.Body)
@@ -147,44 +155,72 @@ func TestPublishRefusesInvalidRequestsAndCallers(t *testing.T) {
 	}{
 		{"invalid payload base64", func(r *PublishRequest) { r.ArtifactPayloadB64 = "not base64!" }, "artifact_payload_b64 must be valid base64"},
 		{"blank artifact type", func(r *PublishRequest) { r.Artifact.ArtifactType = "   " }, "artifact.artifact_type is required"},
-		{"upper-case intent digest", func(r *PublishRequest) { r.Artifact.IntentDigest = "sha256:" + strings.Repeat("AB", 32) }, "artifact.intent_digest must be a labeled sha256 digest"},
-		{"short build log digest", func(r *PublishRequest) { r.Publication.BuildLogDigest = "sha256:" + strings.Repeat("ab", 31) }, "publication.build_log_digest must be a labeled sha256 digest"},
+		{
+			"upper-case intent digest",
+			func(r *PublishRequest) { r.Artifact.IntentDigest = "sha256:" + strings.Repeat("AB", 32) },
+			"artifact.intent_digest must be a labeled sha256 digest",
+		},
+		{
+			"short build log digest",
+			func(r *PublishRequest) {
+				r.Publication.BuildLogDigest = "sha256:" + strings.Repeat("ab", 31)
+			},
+			"publication.build_log_digest must be a labeled sha256 digest",
+		},
 		{"long derivation digest", func(r *PublishRequest) {
 			r.Admission.Derivation.DerivationSpecDigest = "sha256:" + strings.Repeat("ab", 33)
 		}, "admission.derivation.derivation_spec_digest must be a labeled sha256 digest"},
-		{"trailing text on intent digest", func(r *PublishRequest) { r.Artifact.IntentDigest = validDigest + "x" }, "artifact.intent_digest must be a labeled sha256 digest"},
-		{"leading text on intent digest", func(r *PublishRequest) { r.Artifact.IntentDigest = "x" + validDigest }, "artifact.intent_digest must be a labeled sha256 digest"},
+		{
+			"trailing text on intent digest",
+			func(r *PublishRequest) { r.Artifact.IntentDigest = validDigest + "x" },
+			"artifact.intent_digest must be a labeled sha256 digest",
+		},
+		{
+			"leading text on intent digest",
+			func(r *PublishRequest) { r.Artifact.IntentDigest = "x" + validDigest },
+			"artifact.intent_digest must be a labeled sha256 digest",
+		},
 		{"blank output id", func(r *PublishRequest) { r.Admission.Derivation.OutputID = "   " }, "admission.derivation.output_id is required"},
-		{"non-docker target platform", func(r *PublishRequest) { r.Admission.Workload.TargetPlatform = "wasm" }, "admission.workload.target_platform must be empty or docker"},
+		{
+			"non-docker target platform",
+			func(r *PublishRequest) { r.Admission.Workload.TargetPlatform = "wasm" },
+			"admission.workload.target_platform must be empty or docker",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			request := base
 			tc.edit(&request)
 			capture, publishErr := publishCaptured(t, operatorTestCaller(), request, nil, http.StatusCreated, http.StatusCreated)
-			if publishErr == nil || publishErr.Status != http.StatusBadRequest || publishErr.Code != "invalid_request" || !strings.Contains(publishErr.Message, tc.want) {
+			if publishErr == nil ||
+				publishErr.Status != http.StatusBadRequest ||
+				publishErr.Code != "invalid_request" ||
+				!strings.Contains(publishErr.Message, tc.want) {
 				t.Fatalf("Publish = %+v, want 400 invalid_request naming %q", publishErr, tc.want)
 			}
-			if len(capture.uploaded) != 0 || capture.registerCalls != 0 {
-				t.Fatalf("a refused request uploaded %d blobs and registered %d times", len(capture.uploaded), capture.registerCalls)
+			if capture.calls != 0 {
+				t.Fatalf("a refused request made %d registry calls", capture.calls)
 			}
 		})
 	}
 	emptyPlatform := base
 	emptyPlatform.Admission.Workload.TargetPlatform = ""
-	if capture, publishErr := publishCaptured(t, operatorTestCaller(), emptyPlatform, nil, http.StatusCreated, http.StatusCreated); publishErr != nil || !capture.result.Published {
+	capture, publishErr := publishCaptured(t, operatorTestCaller(), emptyPlatform, nil, http.StatusCreated, http.StatusCreated)
+	if publishErr != nil || !capture.result.Published {
 		t.Fatalf("an empty target platform: %+v %+v", capture.result, publishErr)
 	}
 	for _, caller := range []CallerIdentity{
 		{Path: "", SPIFFEID: "spiffe://execution.internal/operator/local"},
 		{Path: "operator/local", SPIFFEID: ""},
 		{Path: "   ", SPIFFEID: "spiffe://execution.internal/operator/local"},
+		{Path: "operator/local", SPIFFEID: "   "},
 	} {
 		capture, publishErr := publishCaptured(t, caller, base, nil, http.StatusCreated, http.StatusCreated)
 		if publishErr == nil || publishErr.Status != http.StatusForbidden || publishErr.Code != "publish_forbidden" {
 			t.Fatalf("caller %+v: got %+v, want 403 publish_forbidden", caller, publishErr)
 		}
-		if len(capture.uploaded) != 0 || capture.registerCalls != 0 {
-			t.Fatalf("a forbidden caller's request uploaded %d blobs and registered %d times", len(capture.uploaded), capture.registerCalls)
+		t.Logf("caller %+v refused: %v", caller, publishErr)
+		if capture.calls != 0 {
+			t.Fatalf("a forbidden caller's request made %d registry calls", capture.calls)
 		}
 	}
 }
@@ -192,14 +228,24 @@ func TestPublishRefusesInvalidRequestsAndCallers(t *testing.T) {
 // Every request field reaches the records, and blobs upload under their digests.
 func TestPublishAssemblesSignsAndUploadsTheRequest(t *testing.T) {
 	request := validPublishRequest()
-	request.Publication.PolicyDecisions = []PolicyDecision{{Rule: "z", Result: "x"}, {Rule: "allow", Result: "c"}, {Rule: "allow", Result: "b"}}
+	request.Publication.PolicyDecisions = []PolicyDecision{
+		{Rule: "z", Result: "a"},
+		{Rule: "allow", Result: "c"},
+		{Rule: "allow", Result: "b"},
+	}
 	original := append([]PolicyDecision(nil), request.Publication.PolicyDecisions...)
 	capture, publishErr := publishCaptured(t, operatorTestCaller(), request, nil, http.StatusCreated, http.StatusCreated)
 	if publishErr != nil || !capture.result.Published {
 		t.Fatalf("publish = %+v %+v", capture.result, publishErr)
 	}
 	if len(capture.uploaded) != 5 || capture.registerCalls != 1 || capture.registerAfterUploads != 5 || capture.registerContentType != "application/json" {
-		t.Fatalf("uploads %d, register after %d uploads with content type %q, calls %d", len(capture.uploaded), capture.registerAfterUploads, capture.registerContentType, capture.registerCalls)
+		t.Fatalf(
+			"uploads %d, register after %d uploads with content type %q, calls %d",
+			len(capture.uploaded),
+			capture.registerAfterUploads,
+			capture.registerContentType,
+			capture.registerCalls,
+		)
 	}
 	for digest, data := range capture.uploaded {
 		if digestBytes(data) != digest {
@@ -209,15 +255,25 @@ func TestPublishAssemblesSignsAndUploadsTheRequest(t *testing.T) {
 	if got := digestBytes(nil); got != "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" {
 		t.Fatalf("digestBytes(nil) = %q", got)
 	}
-	if capture.registerRequest != (arscontract.RegisterArtifactRequest{DiscoveryDigest: capture.result.DiscoveryDigest, DescriptorDigest: capture.result.DescriptorDigest}) {
+	register := arscontract.RegisterArtifactRequest{
+		DiscoveryDigest:  capture.result.DiscoveryDigest,
+		DescriptorDigest: capture.result.DescriptorDigest,
+	}
+	if capture.registerRequest != register {
 		t.Fatalf("register request = %+v", capture.registerRequest)
 	}
 	var manifest Manifest
 	if err := json.Unmarshal(capture.uploaded[capture.result.ManifestDigest], &manifest); err != nil {
 		t.Fatal(err)
 	}
-	if want := (Manifest{ArtifactDigest: capture.result.ArtifactDigest, ArtifactType: "static-service", IntentDigest: testLabeledDigest("aa"), RuntimeInterface: request.Admission.Runtime}); !reflect.DeepEqual(manifest, want) {
-		t.Fatalf("manifest = %+v, want %+v", manifest, want)
+	wantManifest := Manifest{
+		ArtifactDigest:   capture.result.ArtifactDigest,
+		ArtifactType:     "static-service",
+		IntentDigest:     testLabeledDigest("aa"),
+		RuntimeInterface: request.Admission.Runtime,
+	}
+	if !reflect.DeepEqual(manifest, wantManifest) {
+		t.Fatalf("manifest = %+v, want %+v", manifest, wantManifest)
 	}
 	var record evidence.ArtifactEvidence
 	if err := json.Unmarshal(capture.uploaded[capture.result.EvidenceDigest], &record); err != nil {
@@ -226,7 +282,11 @@ func TestPublishAssemblesSignsAndUploadsTheRequest(t *testing.T) {
 	publication := record.Claims.Package.Publication
 	if publication.Invoker != (evidence.Invoker{Service: "operator/local", Principal: "spiffe://execution.internal/operator/local"}) ||
 		publication.BuildLogDigest != testLabeledDigest("ee") ||
-		!reflect.DeepEqual(publication.PolicyDecisions, []evidence.PolicyDecision{{Rule: "allow", Result: "b"}, {Rule: "allow", Result: "c"}, {Rule: "z", Result: "x"}}) ||
+		!reflect.DeepEqual(publication.PolicyDecisions, []evidence.PolicyDecision{
+			{Rule: "allow", Result: "b"},
+			{Rule: "allow", Result: "c"},
+			{Rule: "z", Result: "a"},
+		}) ||
 		!reflect.DeepEqual(request.Publication.PolicyDecisions, original) {
 		t.Fatalf("evidence publication = %+v (request decisions %+v)", publication, request.Publication.PolicyDecisions)
 	}
@@ -241,7 +301,11 @@ func TestPublishAssemblesSignsAndUploadsTheRequest(t *testing.T) {
 	if err := json.Unmarshal(capture.uploaded[capture.result.DiscoveryDigest], &discovery); err != nil {
 		t.Fatal(err)
 	}
-	artifactRef := arscontract.ArtifactIdentity{ArtifactDigest: capture.result.ArtifactDigest, ArtifactType: "static-service", IntentDigest: testLabeledDigest("aa")}
+	artifactRef := arscontract.ArtifactIdentity{
+		ArtifactDigest: capture.result.ArtifactDigest,
+		ArtifactType:   "static-service",
+		IntentDigest:   testLabeledDigest("aa"),
+	}
 	if want := (arscontract.ArtifactDiscovery{
 		SchemaVersion: arscontract.ArtifactDiscoverySchemaVersion,
 		Artifact:      artifactRef,
@@ -267,14 +331,56 @@ func TestPublishAssemblesSignsAndUploadsTheRequest(t *testing.T) {
 	}
 }
 
+// White space around the artifact type, intent digest, build log digest,
+// derivation spec digest and output ID reaches neither the manifest nor the
+// signed claims.
+func TestPublishTrimsKeyFieldsOutOfRecords(t *testing.T) {
+	base := validPublishRequest()
+	padded := validPublishRequest()
+	padded.Artifact.ArtifactType = "  " + padded.Artifact.ArtifactType + "\n"
+	padded.Artifact.IntentDigest = "\t" + padded.Artifact.IntentDigest + " "
+	padded.Publication.BuildLogDigest = " " + padded.Publication.BuildLogDigest + " "
+	padded.Admission.Derivation.DerivationSpecDigest = " " + padded.Admission.Derivation.DerivationSpecDigest + " "
+	padded.Admission.Derivation.OutputID = " " + padded.Admission.Derivation.OutputID + " "
+	first, firstErr := publishCaptured(t, operatorTestCaller(), base, nil, http.StatusCreated, http.StatusCreated)
+	second, secondErr := publishCaptured(t, operatorTestCaller(), padded, nil, http.StatusCreated, http.StatusCreated)
+	if firstErr != nil || secondErr != nil {
+		t.Fatalf("publish errors = %+v, %+v", firstErr, secondErr)
+	}
+	if first.result.ManifestDigest != second.result.ManifestDigest ||
+		first.result.ArtifactDigest != second.result.ArtifactDigest {
+		t.Fatalf("digests differ: %+v versus %+v", first.result, second.result)
+	}
+	var firstRecord, secondRecord evidence.ArtifactEvidence
+	if err := json.Unmarshal(first.uploaded[first.result.EvidenceDigest], &firstRecord); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(second.uploaded[second.result.EvidenceDigest], &secondRecord); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(firstRecord.Claims, secondRecord.Claims) {
+		t.Fatalf("signed claims differ: %+v versus %+v", firstRecord.Claims, secondRecord.Claims)
+	}
+}
+
 // A signing failure is 500 publish_failed and uploads nothing.
 func TestPublishReportsSigningFailureAs500PublishFailed(t *testing.T) {
-	capture, publishErr := publishCaptured(t, operatorTestCaller(), validPublishRequest(), failingSigner{errors.New("signer down")}, http.StatusCreated, http.StatusCreated)
-	if publishErr == nil || publishErr.Status != http.StatusInternalServerError || publishErr.Code != "publish_failed" || publishErr.Error() != publishErr.Message {
+	capture, publishErr := publishCaptured(
+		t,
+		operatorTestCaller(),
+		validPublishRequest(),
+		failingSigner{errors.New("signer down")},
+		http.StatusCreated,
+		http.StatusCreated,
+	)
+	if publishErr == nil ||
+		publishErr.Status != http.StatusInternalServerError ||
+		publishErr.Code != "publish_failed" ||
+		publishErr.Error() != publishErr.Message {
 		t.Fatalf("Publish = %+v, want 500 publish_failed", publishErr)
 	}
-	if len(capture.uploaded) != 0 || capture.registerCalls != 0 {
-		t.Fatalf("a failed signing uploaded %d blobs and registered %d times", len(capture.uploaded), capture.registerCalls)
+	if capture.calls != 0 {
+		t.Fatalf("a failed signing made %d registry calls", capture.calls)
 	}
 }
 
@@ -287,7 +393,14 @@ func TestReadinessCheckRefusesUnreachableNon200AndCutAnswer(t *testing.T) {
 		transport http.RoundTripper
 	}{
 		{"unreachable registry", failingTransport{}},
-		{"another status than 200", &answeringTransport{statuses: map[string]int{"GET /health": http.StatusServiceUnavailable}, answered: "GET /health", body: newEndlessAnswer(healthy, len(healthy))}},
+		{
+			"another status than 200",
+			&answeringTransport{
+				statuses: map[string]int{"GET /health": http.StatusServiceUnavailable},
+				answered: "GET /health",
+				body:     newEndlessAnswer(healthy, len(healthy)),
+			},
+		},
 		{"answer cut off", &cutTransport{body: &cutAnswer{content: strings.NewReader(healthy), err: io.ErrUnexpectedEOF}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -316,7 +429,12 @@ func TestHealthReportsEachFieldWhenReadyOrNot(t *testing.T) {
 		want      HealthSnapshot
 	}{
 		{"registry and signer ready", transport(http.StatusOK), failingSigner{}, HealthSnapshot{ArtifactRegistryHealthy: true, SignerReady: true}},
-		{"registry not ready, signer ready", transport(http.StatusServiceUnavailable), failingSigner{}, HealthSnapshot{ArtifactRegistryHealthy: false, SignerReady: true}},
+		{
+			"registry not ready, signer ready",
+			transport(http.StatusServiceUnavailable),
+			failingSigner{},
+			HealthSnapshot{ArtifactRegistryHealthy: false, SignerReady: true},
+		},
 		{"registry ready, signer not ready", transport(http.StatusOK), nil, HealthSnapshot{ArtifactRegistryHealthy: true, SignerReady: false}},
 		{"neither ready", transport(http.StatusServiceUnavailable), nil, HealthSnapshot{ArtifactRegistryHealthy: false, SignerReady: false}},
 	} {
@@ -341,7 +459,10 @@ func TestRegistrationConnectionBreakIsUnavailableNotPublished(t *testing.T) {
 		partial string
 	}{
 		{"before the answer", ""},
-		{"in the middle of the answer", "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\n"},
+		{
+			"in the middle of the answer",
+			"HTTP/1.1 201 Created\r\nX-Registry-Secret: /var/lib/ars/key\r\n",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			buffer := captureLog(t)
@@ -371,6 +492,11 @@ func TestRegistrationConnectionBreakIsUnavailableNotPublished(t *testing.T) {
 				!strings.HasSuffix(publishErr.Message, "; publish again once the artifact registry is reachable") {
 				t.Fatalf("result %+v error %+v", result, publishErr)
 			}
+			for _, leak := range []string{"X-Registry-Secret", "/var/lib/ars", "/key"} {
+				if strings.Contains(publishErr.Message, leak) {
+					t.Fatalf("caller message %q carries %q from the broken answer", publishErr.Message, leak)
+				}
+			}
 			events := registryFailureEvents(t, buffer)
 			if len(events) != 1 {
 				t.Fatalf("logged %d artifact_registry_failure events, want 1: %q", len(events), buffer.String())
@@ -390,7 +516,10 @@ func TestUnavailableRegistryDefaultErrorHidesDetailsAndLogsCause(t *testing.T) {
 	cause := errors.New("dial tcp 192.0.2.10:8443 failed: open /etc/ags/tls/client-key.pem: permission denied")
 	publishErr := registryUnavailable(context.Background(), cause)
 	const want = "AGS could not send its request to the artifact registry; publish again once the artifact registry is reachable"
-	if publishErr == nil || publishErr.Status != http.StatusServiceUnavailable || publishErr.Code != "artifact_registry_unavailable" || publishErr.Message != want {
+	if publishErr == nil ||
+		publishErr.Status != http.StatusServiceUnavailable ||
+		publishErr.Code != "artifact_registry_unavailable" ||
+		publishErr.Message != want {
 		t.Fatalf("registryUnavailable = %+v, want 503 artifact_registry_unavailable with the default text", publishErr)
 	}
 	for _, leak := range []string{"192.0.2.10", "8443", "/etc/ags", "client-key.pem"} {
@@ -447,7 +576,10 @@ func TestMissingAndEmptyListsInStoredAndSignedEvidence(t *testing.T) {
 			t.Fatal(err)
 		}
 		signed[i] = string(canonical)
-		if !strings.Contains(signed[i], `"environment_variables":[],"required_capabilities":[]`) || !strings.Contains(signed[i], `"policy_decisions":[]`) || strings.Contains(signed[i], "mount_targets") {
+		emptyLists := `"environment_variables":[],"required_capabilities":[]`
+		if !strings.Contains(signed[i], emptyLists) ||
+			!strings.Contains(signed[i], `"policy_decisions":[]`) ||
+			strings.Contains(signed[i], "mount_targets") {
 			t.Fatalf("signed claims = %s, want [] for empty lists and no mount_targets", signed[i])
 		}
 	}
@@ -483,12 +615,34 @@ func testServiceConfig(t *testing.T, certFile, keyFile string) config.Config {
 		t.Fatal(err)
 	}
 	return config.Config{
-		HTTP:          config.HTTPConfig{BindAddress: "127.0.0.1", Port: 0, ReadTimeoutSeconds: 5, WriteTimeoutSeconds: 5, ShutdownTimeoutSeconds: 5},
-		TLS:           config.TLSConfig{CertFile: "/etc/ags/tls/server.pem", KeyFile: "/etc/ags/tls/server-key.pem", ClientCAFile: "/etc/ags/tls/client-ca.pem"},
+		HTTP: config.HTTPConfig{
+			BindAddress:            "127.0.0.1",
+			Port:                   0,
+			ReadTimeoutSeconds:     5,
+			WriteTimeoutSeconds:    5,
+			ShutdownTimeoutSeconds: 5,
+		},
+		TLS: config.TLSConfig{
+			CertFile:     "/etc/ags/tls/server.pem",
+			KeyFile:      "/etc/ags/tls/server-key.pem",
+			ClientCAFile: "/etc/ags/tls/client-ca.pem",
+		},
 		Security:      config.SecurityConfig{BootstrapIssuerCommonName: "bootstrap-ca"},
 		Authorization: config.AuthorizationConfig{AllowedSPIFFEPathPrefixes: []string{"operator/local"}},
-		Dependencies:  config.DependenciesConfig{ArtifactRegistry: config.DependencyConfig{BaseURL: "https://ars.test:8443", ServerName: "server.ars.test", ClientCertFile: certFile, ClientKeyFile: keyFile, RootCAFile: certFile, TimeoutSeconds: 7}},
-		Signer:        config.SignerConfig{Algorithm: "ed25519", KeyID: "ags-test-signer", PrivateKeyHex: hex.EncodeToString(privateKey.Seed()), PublicKeyHex: hex.EncodeToString(publicKey)},
+		Dependencies: config.DependenciesConfig{ArtifactRegistry: config.DependencyConfig{
+			BaseURL:        "https://ars.test:8443",
+			ServerName:     "server.ars.test",
+			ClientCertFile: certFile,
+			ClientKeyFile:  keyFile,
+			RootCAFile:     certFile,
+			TimeoutSeconds: 7,
+		}},
+		Signer: config.SignerConfig{
+			Algorithm:     "ed25519",
+			KeyID:         "ags-test-signer",
+			PrivateKeyHex: hex.EncodeToString(privateKey.Seed()),
+			PublicKeyHex:  hex.EncodeToString(publicKey),
+		},
 	}
 }
 
@@ -501,8 +655,26 @@ func TestNewServiceBuildsItsRegistryClientAndRefusesBadSetup(t *testing.T) {
 	}
 	transport := service.arsClient.client.Transport.(interface{ Unwrap() http.RoundTripper }).Unwrap().(*http.Transport)
 	tlsConfig := transport.TLSClientConfig
-	if service.arsClient.client.Timeout != 7*time.Second || tlsConfig.MinVersion != tls.VersionTLS12 || tlsConfig.ServerName != "server.ars.test" || len(tlsConfig.Certificates) != 1 || tlsConfig.RootCAs == nil || service.signer == nil {
+	if service.arsClient.client.Timeout != 7*time.Second ||
+		tlsConfig.MinVersion != tls.VersionTLS12 ||
+		tlsConfig.ServerName != "server.ars.test" ||
+		len(tlsConfig.Certificates) != 1 ||
+		service.signer == nil {
 		t.Fatalf("timeout %v, TLS %+v, signer %v", service.arsClient.client.Timeout, tlsConfig, service.signer)
+	}
+	rootPEM, err := os.ReadFile(certFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedRoots := x509.NewCertPool()
+	if !expectedRoots.AppendCertsFromPEM(rootPEM) {
+		t.Fatal("the test client certificate is not a certificate")
+	}
+	if tlsConfig.InsecureSkipVerify {
+		t.Fatal("the registry client disables TLS certificate verification")
+	}
+	if tlsConfig.RootCAs == nil || !tlsConfig.RootCAs.Equal(expectedRoots) {
+		t.Fatal("the registry client RootCAs is not the pool made from the configured file")
 	}
 	for _, tc := range []struct {
 		name string
