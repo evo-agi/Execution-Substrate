@@ -118,7 +118,7 @@ func TestCompleteAndIncompleteLogsAreDocumented(t *testing.T) {
 		"- After it has written the record, the supervisor waits until Nomad's copy is complete: at most 30 seconds, at most 5 seconds in which the copy does not grow, and at most 2 seconds once Nomad has told it to stop. The run's status is `running` until then. It does not wait for the copy of more than 64 MiB, and a copy that stays incomplete does not change the run's exit code.",
 		"- What a process that outlives the workload prints after the workload's end can be left out. The record does not count it then.",
 		"- A run has no record when its supervisor was killed before it could write one, for example by Nomad's own time limit, or when an ES from before this rule started it. ES then answers `409 logs_incomplete`. A record about another start of the run, or one whose content is not exactly as above, counts as none.",
-		"- When ES cannot read the record, or its size, owner or mode is not as above, ES answers `409 logs_unavailable`.",
+		"- When ES cannot read the record, or its size, owner or mode is not as above, ES tries again up to four times, because the host's mounts can change at that moment. When that does not help, ES answers `409 logs_unavailable`.",
 		"- The record is evidence about the log and nothing else: it holds none of the output, and ES reads no lifecycle state from it.",
 		"| `allow_incomplete` given twice, or with a value other than `true` | `400` | `invalid_request` |",
 		"| Logs longer than 64 MiB, without `allow_incomplete=true` | `409` | `logs_too_large` |",

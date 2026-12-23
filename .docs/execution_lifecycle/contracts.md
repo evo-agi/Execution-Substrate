@@ -2169,7 +2169,8 @@ How ES knows what a run printed:
   start of the run, or one whose content is not exactly as above, counts as
   none.
 - When ES cannot read the record, or its size, owner or mode is not as above,
-  ES answers `409 logs_unavailable`.
+  ES tries again up to four times, because the host's mounts can change at that
+  moment. When that does not help, ES answers `409 logs_unavailable`.
 - The record is evidence about the log and nothing else: it holds none of the
   output, and ES reads no lifecycle state from it.
 

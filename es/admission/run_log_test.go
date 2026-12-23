@@ -3,6 +3,7 @@ package admission
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -10,8 +11,10 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"execution-substrate/es/internal/runlog"
+	"golang.org/x/sys/unix"
 )
 
 // leaveStdoutRecord leaves the record a supervisor would, of a run that printed
@@ -219,6 +222,63 @@ func TestLogsAreCompleteOrSayThatTheyAreNot(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReadWithRetries(t *testing.T) {
+	changing := errors.New("the mounts change")
+	for _, test := range []struct {
+		name     string
+		failures int
+		failure  error
+		reads    int
+		err      error
+	}{
+		{"at once", 0, nil, 1, nil},
+		{"after four failures", 4, changing, 5, nil},
+		{"never", 100, changing, 5, changing},
+		{"no file", 100, fmt.Errorf("open: %w", unix.ENOENT), 1, unix.ENOENT},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reads := 0
+			content, err := readWithRetries(func() ([]byte, error) {
+				reads++
+				if reads <= test.failures {
+					return nil, test.failure
+				}
+				return []byte("content"), nil
+			})
+			if !errors.Is(err, test.err) || (err == nil) != (string(content) == "content") || reads != test.reads {
+				t.Fatalf("%q, %v after %d reads, want %v after %d", content, err, reads, test.err, test.reads)
+			}
+		})
+	}
+}
+
+// A record that ES cannot read for a moment does not cost the caller the log. The
+// record becomes readable while ES waits between its tries. On a busy machine
+// that can come too late, so the test tries it several times.
+func TestLogIsReturnedWhenItsRecordIsReadableALittleLater(t *testing.T) {
+	const printed = "one\n"
+	service := logOfRun(t, "complete", "dead", []byte(printed))
+	leaveStdoutRecord(t, service.cfg.Execution.StagingRootDir, testLogRunID, "alloc-1", printed)
+	path := filepath.Join(service.cfg.Execution.StagingRootDir, testLogRunID, "run", "platform", "stdout-record.json")
+	var last *Error
+	for range 5 {
+		if err := os.Chmod(path, 0o666); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		time.AfterFunc(40*time.Millisecond, func() { done <- os.Chmod(path, 0o640) })
+		got, err := service.Logs(testCallerContext(), testLogRunID)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if err == nil && got.Complete {
+			return
+		}
+		last = err
+	}
+	t.Fatalf("the log was refused each time: %+v", last)
 }
 
 // A run whose staging folder is gone has no record, and ES does not guess.

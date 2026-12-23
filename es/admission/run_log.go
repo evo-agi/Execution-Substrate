@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"execution-substrate/es/internal/runlog"
 	"golang.org/x/sys/unix"
@@ -12,6 +13,11 @@ import (
 // errNoStdoutRecord says that the run left no record that ES can compare its
 // log with, and never will.
 var errNoStdoutRecord = errors.New("the run has no stdout record")
+
+const (
+	maximumReadAttempts = 5
+	readRetryPause      = 20 * time.Millisecond
+)
 
 // compareWithStdoutRecord says whether fetched is everything that a run that has
 // ended printed, and if not, with what error ES refuses it.
@@ -38,7 +44,7 @@ func (s *Service) compareWithStdoutRecord(runID string, allocationID string, fet
 // allocationID of the run printed. errNoStdoutRecord means that it left none, or
 // one that says nothing about that start.
 func (s *Service) readStdoutRecord(runID string, allocationID string) (runlog.Record, error) {
-	content, err := s.readStdoutRecordContent(runID)
+	content, err := readWithRetries(func() ([]byte, error) { return s.readStdoutRecordContent(runID) })
 	if errors.Is(err, unix.ENOENT) {
 		return runlog.Record{}, errNoStdoutRecord
 	}
@@ -52,6 +58,22 @@ func (s *Service) readStdoutRecord(runID string, allocationID string) (runlog.Re
 	return record, nil
 }
 
+// readWithRetries reads a file of the staging root again when that fails, unless
+// the file is not there. ES refuses to use its folders while the host's mounts
+// change, and Docker changes them when a container starts or ends, so also when
+// the caller asks for the log of a run that has just ended.
+func readWithRetries(read func() ([]byte, error)) ([]byte, error) {
+	for attempt := 1; ; attempt++ {
+		content, err := read()
+		if err == nil || errors.Is(err, unix.ENOENT) || attempt == maximumReadAttempts {
+			return content, err
+		}
+		time.Sleep(readRetryPause)
+	}
+}
+
+// readStdoutRecordContent reads the record's file, which the workload cannot
+// write. unix.ENOENT means that there is none.
 func (s *Service) readStdoutRecordContent(runID string) ([]byte, error) {
 	roots, err := qualifyExecutionRoots(s.cfg.Execution.StagingRootDir, s.cfg.Execution.ResultsRootDir, nil)
 	if err != nil {
