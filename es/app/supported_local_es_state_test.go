@@ -31,8 +31,8 @@ func TestSupportedLocalSetupCreatesTheInstallationDatabase(t *testing.T) {
 	const parentDefault = "/run/execution-substrate/supported-local"
 	for _, pin := range []string{
 		`ES_STATE_PARENT="${SUPPORTED_LOCAL_ES_STATE_PARENT:-` + parentDefault + `}"` + "\n",
-		"    \"${SUPPORTED_LOCAL_NOMAD_SERVER_SPKI_SHA256}\" \\\n    \"${ES_STATE_PARENT}/${PROOF_ID}/es-state\"\nimport hashlib\n",
-		"es_state_dir = sys.argv[30]\n",
+		"    \"${SUPPORTED_LOCAL_NOMAD_SERVER_SPKI_SHA256}\" \\\n    \"${ES_STATE_PARENT}/${PROOF_ID}/es-state\"\nimport json\n",
+		"es_state_dir = sys.argv[24]\n",
 		`    "state": {"dir": es_state_dir},` + "\n",
 	} {
 		if strings.Count(setup, pin) != 1 {

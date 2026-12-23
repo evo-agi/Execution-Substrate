@@ -1795,6 +1795,7 @@ func TestDiagnosticsScriptCategoryBundleAcceptsSurfacedFailureLabel(t *testing.T
 	cmd.Env = append(os.Environ(),
 		"BRINGUP_PROFILE=prepare-only",
 		"BRINGUP_DIR="+bringupDir,
+		"ES_CONFIG="+writeJSONConfigFile(t, t.TempDir(), "es.json", map[string]any{}),
 		"ARS_URL=https://"+stack.fixture.arsServerName+":"+arsPort,
 		"EGS_URL=https://"+stack.fixture.egsServerName+":"+closedPort,
 		"AGS_URL=https://"+stack.fixture.agsServerName+":"+agsPort,
