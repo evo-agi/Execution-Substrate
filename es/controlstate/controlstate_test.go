@@ -867,23 +867,58 @@ func TestOpenRefusesADatabaseOfAnotherKindFormatOrSchema(t *testing.T) {
 			t.Fatalf("open: %v", err)
 		}
 	})
-	t.Run("a floor above the installation's epoch", func(t *testing.T) {
-		dir := newFolder(t)
-		initAt(t, dir, 0)
-		// The trigger is put back exactly as it was, so only the row is wrong.
-		var forward string
+	// One floor is wrong and the other as ES wrote it. The trigger is put back
+	// exactly as it was, so only the row is wrong.
+	trigger := func(name string) string {
 		for _, object := range schemaOf(schemaVersion) {
-			if object.name == "es_floor_forward" {
-				forward = object.sql
+			if object.name == name {
+				return object.sql
 			}
 		}
-		if err := rawExec(t, dir, `DROP TRIGGER es_floor_forward; UPDATE es_floor SET epoch = 3; `+forward); err != nil {
-			t.Fatal(err)
+		t.Fatalf("the schema has no %s", name)
+		return ""
+	}
+	for _, floor := range []FloorName{FloorTrustSequence, FloorOwnerPolicy} {
+		for name, c := range map[string]struct{ change, want string }{
+			"above the installation's epoch": {fmt.Sprintf(`DROP TRIGGER es_floor_forward; UPDATE es_floor SET epoch = 3 WHERE name = '%s'; %s`, floor, trigger("es_floor_forward")),
+				fmt.Sprintf("the %s floor names epoch 3, after the installation's 1", floor)},
+			"missing": {fmt.Sprintf(`DROP TRIGGER es_floor_kept; DELETE FROM es_floor WHERE name = '%s'; %s`, floor, trigger("es_floor_kept")), string(floor)},
+		} {
+			t.Run(fmt.Sprintf("the floor %s %s", floor, name), func(t *testing.T) {
+				dir := newFolder(t)
+				initAt(t, dir, 0)
+				if err := rawExec(t, dir, c.change); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := Open(ctx, dir); !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), c.want) {
+					t.Fatalf("open: %v, want a corrupt database and %q", err, c.want)
+				}
+			})
 		}
-		if _, err := Open(ctx, dir); !errors.Is(err, ErrCorrupt) {
-			t.Fatalf("open: %v", err)
+	}
+}
+
+// A restore that cannot take a new epoch says so and changes no floor.
+func TestARestoreThatFailsIsNotReportedAsDone(t *testing.T) {
+	ctx := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 3)
+	var forward string
+	for _, object := range schemaOf(schemaVersion) {
+		if object.name == "es_installation_forward" {
+			forward = object.sql
 		}
-	})
+	}
+	if err := rawExec(t, dir, `DROP TRIGGER es_installation_forward; UPDATE es_installation SET epoch = 9223372036854775807; `+forward); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := Restore(ctx, dir, 5, 5); err == nil {
+		t.Fatal("a restore without a new epoch was reported as done")
+	}
+	store := openAt(t, dir)
+	if trust, policy := floorOf(t, store), policyFloorOf(t, store); trust.Value != 3 || policy.Value != 0 {
+		t.Fatalf("a restore that failed left the floors %+v and %+v", trust, policy)
+	}
 }
 
 func TestRestoreStartsANewEpochAndNeverLowersTheFloor(t *testing.T) {
