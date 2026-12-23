@@ -944,8 +944,8 @@ Implementation ordering is frozen:
 ## 10. Crash-Window Matrix
 
 The [Operational Handoff](reliable_submit_operational_handoff.md) history matrix selects the codec-5-only crash
-behavior, including the exclusive-stage rule and preservation of residue after
-marker rollback. The table below supplies the earlier general design context.
+behavior, including the lock of the run's one stage and its completion by the
+next attempt, also after a marker rollback. The table below supplies the earlier general design context.
 
 | Crash window | Durable facts | Could provider dispatch have occurred? | Duplicate delivery or first-effect behavior | Required reconciliation | Forbidden inference |
 | --- | --- | --- | --- | --- | --- |

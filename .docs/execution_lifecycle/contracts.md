@@ -1307,7 +1307,10 @@ marker, cleanup eligibility state, mutation/adoption reopening path,
 quarantine rename, general residue or cleanup scan, or recursive whole-root
 deletion. The bounded pre-handoff enumeration above is operation-local
 completeness validation only and cannot be reused for discovery, adoption,
-cleanup, quarantine, or reclamation.
+cleanup, quarantine, or reclamation. These are the rules of an ordinary
+Submit. The private keyed handoff, which has no production caller, completes in
+place the locked root that a stopped attempt at the same run left
+([Operational Handoff](reliable_submit_operational_handoff.md) section 5).
 
 Result packaging may call `openStagingTree` to reopen a retained root read-only.
 That read-only handle exposes only visibility verification, no-follow directory

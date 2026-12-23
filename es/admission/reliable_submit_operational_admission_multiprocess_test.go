@@ -128,8 +128,8 @@ func assertDurableAfterCrash(t *testing.T, f *operationalFixture, before operati
 
 // finishWithSurvivor lets the fixture's own Service, a live process of the same
 // generation, take the claim after the others ended, and names the end state.
-// Every end state other than completion is one the owner document accepts
-// after a crash: charged stage residue, or a marker without its sender.
+// The one end state other than completion that the owner document accepts after
+// a crash is a marker whose sender ended with its process.
 func finishWithSurvivor(t *testing.T, f *operationalFixture, before operationalPrestageState, what string) string {
 	t.Helper()
 	ctx := context.Background()
@@ -143,8 +143,6 @@ func finishWithSurvivor(t *testing.T, f *operationalFixture, before operationalP
 		return "completed"
 	case after.Posts == 0 && after.Marker:
 		return "marker without sender"
-	case after.Posts == 0 && (after.Stamp || after.StageEntries > 0):
-		return "stage residue"
 	case after.Posts == 1:
 		again := f.service.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
 		assertDurableAfterCrash(t, f, after, what+": second survivor call")
@@ -183,8 +181,8 @@ func foreignCheckpoints(f *operationalFixture, enabled bool) func() {
 // what the first left. In half of the rounds a foreign connection truncates
 // the write-ahead log throughout. Whatever the two instants are, the store
 // stays sound, the claim never moves backwards, nothing is sent twice, and
-// the surviving process completes the claim with exactly one POST or leaves it
-// in a documented stopped state without a second POST.
+// the surviving process completes the claim with exactly one POST, unless a
+// killed process left a marker.
 func TestOperationalAdmissionTwoSIGKILLsThenASurvivor(t *testing.T) {
 	random := rand.New(rand.NewSource(raceSeed(t)))
 	low, span := killWindow(t)

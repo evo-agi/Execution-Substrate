@@ -771,7 +771,8 @@ Submission has visible local side effects under the configured staging root.
   `resolveExecutionForSubmit`; after that resolver freezes the typed plan,
   Submit qualifies a fresh root pair, compares the held owner with the frozen
   owner, reobserves immediately before claim, and transfers the qualified
-  staging descriptor to `claimStagingCustodyFromQualifiedRoot`.
+  staging descriptor to `claimStagingCustodyFromQualifiedRoot`, which makes a
+  new run root through the one constructor `claimRunRoot`.
   `materializeExecutionInputs` then consumes only the resolved run, host, and
   material projections plus that claimed custody to create the current
   run-scoped execution-package layout:

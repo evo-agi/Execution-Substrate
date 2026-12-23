@@ -194,6 +194,7 @@ var operationalCuts = []operationalCut{
 	{"Intent", OperationalIntent, 2, OperationalApplied},
 	{"Prestage", 0, 3, OperationalNoChange},
 	{"Stamp", OperationalStamp, 3, OperationalApplied},
+	{"PrestageStamped", 0, 4, OperationalNoChange},
 	{"Mark", OperationalMark, 4, OperationalMarkerDirect},
 }
 

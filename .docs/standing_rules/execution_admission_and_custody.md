@@ -856,7 +856,10 @@ following bounded slice rules without beginning the later semantic-plan repair:
   without symlink traversal. Submit exclusively creates the descriptor-held
   run-root name and refuses every pre-existing object type. It never adopts,
   mutates, quarantines, renames, or recursively deletes a pre-existing run
-  root. General residue discovery and cleanup scanning remain prohibited. The
+  root. Only the private keyed handoff reuses one: it completes in place the
+  locked root that a stopped attempt at the same run left
+  (`../execution_lifecycle/reliable_submit_operational_handoff.md`, section
+  5). General residue discovery and cleanup scanning remain prohibited. The
   sole enumeration exception is the bounded operation-local direct-child
   completeness check immediately before handoff; it neither follows nor
   changes an unexpected entry.

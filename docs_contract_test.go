@@ -368,7 +368,10 @@ func TestResolvedPlanDocumentationTruthAndFiniteInventoriesContract(t *testing.T
 		"not lifecycle truth, scheduler truth, retained-result truth, a replay identity, a witness, a commitment, a `PlanBinding`, or hidden run truth",
 		"`es/admission/staging_custody.go:validateExpectedDirectoryEntries` | `1`",
 		"`es/admission/staging_custody.go:readDirectoryEntries` | `64`",
-		"`es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot` is the sole constructor on a production path",
+		"`es/admission/staging_custody.go:claimRunRoot` is the sole constructor of a `*stagingCustody`",
+		"`claimStagingCustodyFromQualifiedRoot` calls it for a new, unlocked run root and is the only entry of the ordinary path",
+		"The other caller of the constructor is the private keyed handoff (section 7.4), which locks the run root and may take over the one that a stopped attempt at the same run left",
+		"reject every `unix.Flock` but the one reviewed call in `claimRunRoot`",
 		"The path-taking `claimStagingCustody` wrapper is test-only",
 		"`es/admission/executionpackage.go:materializeExecutionInputs` is the only production function",
 		"The remaining direct test-only callers of `claimStagingCustody` are exactly",
@@ -14570,11 +14573,12 @@ func operationalHandoffTables() []handoffContractTable {
 			end:     "K1 indistinguishable histories:",
 			headers: []string{"Scenario", "Evidence", "Sender count", "Permission", "Projection"},
 			rows: []handoffContractRow{
-				{"FreshPrestage", "Fresh qualified writer turn, absent stamp and physical stage, exclusive-create only", "0", "CreateOneStage", "Same run, pending until first marker"},
+				{"FreshPrestage", "Fresh qualified writer turn, no marker and no physical stage, exclusive-create only", "0", "CreateOneStage", "Same run, pending until first marker"},
 				{"UnlockedAbsence", "Snapshot, cache, preflight or unlocked marker absence", "0", "Stop", "No effect eligibility"},
-				{"StageOwnerLost", "Stage residue or retained stamp without original live owner", "0", "Stop", "Same run pending or ambiguous, residue charged"},
-				{"PrestageUnknownSettled", "Prior invocation stopped, fresh checked turn and no stamp or physical stage", "0", "CreateOneStage", "Earlier response preserved, independent same-run eligibility"},
-				{"MarkerRollbackAfterStage", "Real marker rollback or failed marker with completed stage residue", "0", "StopBothInvocations", "Fresh absent marker cannot confer stage ownership"},
+				{"StageHeld", "Stage locked by another live attempt", "0", "Stop", "Same run pending, stage unchanged"},
+				{"StageOwnerLost", "Stage left without a live owner, then locked, then a fresh qualified writer turn without a marker", "0", "CompleteOneStage", "Same run, pending until first marker, same stage and charge"},
+				{"PrestageUnknownSettled", "Prior invocation stopped, fresh checked turn and no marker", "0", "CreateOrCompleteOneStage", "Earlier response preserved, independent same-run eligibility"},
+				{"MarkerRollbackAfterStage", "Real marker rollback after a completed stage, stage then locked by a later invocation, fresh qualified writer turn without a marker", "0", "CompleteOneStage", "The rolled-back invocation stops, a later one may apply the first marker"},
 				{"MarkerCommitReplyLost", "Real marker COMMIT, response lost, even with exact readback", "0", "NeverPost", "Same-run ambiguity until positive proof"},
 				{"MarkerDirectOwnerConsumed", "Directly acknowledged first marker and one valid consumed live owner", "1", "AtMostOneReceiverDelivery", "Receiver-count positive witness has exactly one ingress total"},
 				{"MarkerDirectOwnerLost", "Known marker with canceled, failed or crashed owner before entry", "0", "NeverPost", "Possibly indefinite ambiguity"},
@@ -14645,8 +14649,71 @@ func checkOperationalHandoffTable(section string, table handoffContractTable) st
 	return ""
 }
 
+// operationalStageRule holds the sentences that say who may write in the
+// stage of a keyed run and when (section 5), each with an unsafe rewording.
+func operationalStageRule() []struct{ name, sentence, from, to string } {
+	return []struct{ name, sentence, from, to string }{
+		{"SecondStage", "A run has one stage: the directory of its exact run component under the qualified parent.", "one stage", "a stage for each attempt"},
+		{"CutAfterTheMkdir", "The attempt makes the new checked cut, tries one exclusive descriptor-relative mkdir at mode 0750 and locks the new stage.",
+			"makes the new checked cut, tries one exclusive descriptor-relative mkdir at mode 0750 and locks the new stage", "tries one exclusive descriptor-relative mkdir at mode 0750 and makes the checked cut later"},
+		{"CutBeforeTheLock", "The attempt opens it without following links and locks it, and only then makes the checked cut.", "locks it, and only then makes the checked cut", "makes the checked cut, and only then locks it"},
+		{"StageLinkFollowed", "The attempt opens it without following links and locks it, and only then makes the checked cut.", "without following links", "by its path"},
+		{"LockShared", "The lock is a non-blocking exclusive `flock` on the stage root.", "a non-blocking exclusive", "a shared"},
+		{"LockEndsBeforeTheAttempt", "The attempt holds it until it ends, and the kernel releases it with the process,", "until it ends", "until the stamp"},
+		{"LiveOwnerDisplaced", "An attempt that finds the stage locked changes nothing in it and answers Pending with Occupied.", "changes nothing in it", "takes it over"},
+		{"MarkerWithoutTheLock", "Only the holder of the stage lock can apply a marker.", "Only the holder", "Not only the holder"},
+		{"MarkedStageChanged", "A cut that finds a marker or a receipt stops the attempt before it changes anything inside the stage.", "stops the attempt before it changes", "lets the attempt change"},
+		{"CompleteFileWrittenAgain", "A file that holds exactly its retained bytes is not written again.", "is not written again", "is written again"},
+		{"AnyFileReplaced", "Any other regular file at an allowed path, with one link, on the stage's device and owned by the stage's user, is emptied and written.",
+			"regular file at an allowed path, with one link, on the stage's device and owned by the stage's user,", "object at an allowed path"},
+		{"UnsyncedStage", "Owner and mode are set and everything is synced as in a new stage.", " and everything is synced", ""},
+		{"StoppedAttemptStrandsItsKey", "So the next submit with the same key finishes a stage that a stopped attempt left at any point, with or without a stamp, and makes a stage again that is gone.",
+			"with or without a stamp, and makes a stage again that is gone", "if it has no stamp"},
+		{"ForeignObjectAccepted", "Anything else, such as an unexpected name, a file in the result directory, a link, a special file or another owner, refuses with `OperationalIntegrity` until it is removed; the same key then completes.",
+			"refuses with `OperationalIntegrity` until it is removed", "is replaced"},
+		{"StageDeleted", "ES deletes and renames nothing in the stage, and the run keeps its one stage and one capacity charge.", "deletes and renames nothing", "may delete or rename anything"},
+		{"StageRefBindsInodes", "The stage ref S binds what was staged and not which inodes hold it, so in one realm every attempt at one original measures the same S.", "and not which inodes hold it", "and which inodes hold it"},
+		{"StampReplaced", "An attempt writes the stamp only into a row that has none.", "only into a row that has none", "again"},
+		{"RetainedStampTrusted", "With a retained stamp it continues only if it measured exactly that S.", "only if it measured exactly that S", "without measuring the stage"},
+		{"ParentCountsCompared", "They say nothing about this run, so no check compares them and S does not bind them.", "no check compares them and S does not bind them", "every check compares them"},
+		{"ParentObjectNotCompared", "The held parent and its visible entry must each be the object of the domain's original anchor, with the commissioned owner and the anchored permitted mode.", "must each be", "may differ from"},
+		{"LookupErrorAsAbsence", "That no stage exists is known only from a descriptor-relative no-follow lookup of the exact child returning ENOENT under the held qualified parent.", "returning ENOENT", "failing"},
+		{"RunComponentMoved", "Compare it, and the device, inode and link count that S does not bind, against both held and visible descriptor identities.", ", and the device, inode and link count that S does not bind,", ""},
+	}
+}
+
+// compactOperationalStageSection returns the owner document with section 5 on
+// one line, so that a sentence can be replaced wherever its lines break.
+func compactOperationalStageSection(t *testing.T, owner string) string {
+	t.Helper()
+	const start, end = "\n## 5. Exclusive staging and exact bindings\n", "\n## 6. Provider exchange and receipt\n"
+	before, rest, found := strings.Cut(owner, start)
+	custody, after, ended := strings.Cut(rest, end)
+	if !found || !ended {
+		t.Fatal("section 5 is missing")
+	}
+	return before + start + compactText(custody) + end + after
+}
+
+// operationalStageRuleMissing returns the first sentence of the stage rule
+// that section 5 lacks.
+func operationalStageRuleMissing(owner string) string {
+	_, custody, found := strings.Cut(owner, "\n## 5. Exclusive staging and exact bindings\n")
+	custody, _, end := strings.Cut(custody, "\n## 6. Provider exchange and receipt\n")
+	if !found || !end {
+		return "section 5"
+	}
+	custody = compactText(custody)
+	for _, rule := range operationalStageRule() {
+		if !strings.Contains(custody, rule.sentence) {
+			return rule.sentence
+		}
+	}
+	return ""
+}
+
 func operationalPrestageOwnerRule(owner string) bool {
-	return strings.Contains(owner, "| Pre-stage turn | Only a complete NoChange plus ReasonNone result allows one following exclusive attempt.")
+	return strings.Contains(owner, "| Pre-stage turn | Only a complete NoChange plus ReasonNone result allows writes in the locked existing stage or one following exclusive attempt.")
 }
 
 func TestOperationalSubmitHandoffContractSelection(t *testing.T) {
@@ -14655,7 +14722,7 @@ func TestOperationalSubmitHandoffContractSelection(t *testing.T) {
 		t.Fatal("owner lacks the complete positive pre-stage prerequisite")
 	}
 	assertContainsAll(t, "complete pre-stage prerequisite", owner,
-		"Only a complete NoChange plus ReasonNone result allows one following exclusive attempt",
+		"Only a complete NoChange plus ReasonNone result allows writes in the locked existing stage or one following exclusive attempt",
 		"Failed cleanup, release, observed cancellation, denied or stale cuts stop effects",
 		"direct exchange-method entry", "standard HTTP GetConn callbacks", "receiver ingress")
 	prestageSource := mustRead(t, "es/admission/reliable_submit_operational_handoff.go")
@@ -14708,8 +14775,10 @@ func TestOperationalSubmitHandoffContractSelection(t *testing.T) {
 		t.Fatal("the removed v1 scope row is still selected")
 	}
 	custody := compactDocSection(t, owner, "## 5. Exclusive staging and exact bindings", "## 6. Provider exchange and receipt")
-	assertContainsAll(t, "staging qualification", custody, "one exclusive descriptor-relative mkdir", "stamp without its live owner",
-		"No cross-invocation stamp authority", "Preserve every residue and capacity charge",
+	if missing := operationalStageRuleMissing(owner); missing != "" {
+		t.Fatalf("the stage rule lacks %q", missing)
+	}
+	assertContainsAll(t, "staging qualification", custody, "one exclusive descriptor-relative mkdir",
 		"Job0 has no carrier, stage digest or filesystem inode")
 	transport := compactDocSection(t, owner, "### Exchange limits and positive witness", "## 7. Authority and history matrix")
 	assertContainsAll(t, "pinned provider observation", transport, "EnforceIndex=true and JobModifyIndex=0",
@@ -14723,15 +14792,26 @@ func TestOperationalSubmitHandoffContractSelection(t *testing.T) {
 func TestOperationalSubmitHandoffContractRejectsUnsafeMutants(t *testing.T) {
 	owner := mustRead(t, operationalHandoffOwnerDoc)
 	t.Run("PrestageReasonOmitted", func(t *testing.T) {
-		row := "Only a complete NoChange plus ReasonNone result allows one following exclusive attempt"
+		row := "Only a complete NoChange plus ReasonNone result allows writes in the locked existing stage or one following exclusive attempt"
 		if !strings.Contains(owner, row) {
 			t.Fatal("real pre-stage owner rule missing")
 		}
-		mutant := strings.Replace(owner, row, "NoChange allows one following exclusive attempt", 1)
+		mutant := strings.Replace(owner, row, "NoChange allows writes in the locked existing stage or one following exclusive attempt", 1)
 		if mutant == owner || operationalPrestageOwnerRule(mutant) {
 			t.Fatal("unsafe disposition-only owner rule survived")
 		}
 	})
+	for _, rule := range operationalStageRule() {
+		t.Run("Stage"+rule.name, func(t *testing.T) {
+			if strings.Count(rule.sentence, rule.from) != 1 {
+				t.Fatalf("sentence lacks a unique mutation target %q", rule.from)
+			}
+			changed := strings.Replace(rule.sentence, rule.from, rule.to, 1)
+			if got := operationalStageRuleMissing(strings.Replace(compactOperationalStageSection(t, owner), rule.sentence, changed, 1)); got != rule.sentence {
+				t.Fatalf("unsafe stage rule survived: missing %q", got)
+			}
+		})
+	}
 	tables := operationalHandoffTables()
 	for _, mutant := range []struct {
 		name, row, from, to string
@@ -14744,9 +14824,16 @@ func TestOperationalSubmitHandoffContractRejectsUnsafeMutants(t *testing.T) {
 		{"MarkerUnknownPosts", "UnknownCommit", "| 0 | Stop |", "| 1 | ConsumeOnce |", 0},
 		{"MarkerUnknownRetries", "UnknownCommit", "| 0 | Stop |", "| 0 | RetryMarker |", 0},
 		{"UnlockedAbsenceAuthorizes", "UnlockedAbsence", "| 0 | Stop |", "| 0 | CreateOneStage |", 1},
-		{"OmittedPhysicalPrerequisite", "PrestageUnknownSettled", "no stamp or physical stage", "no stamp", 1},
-		{"AdoptAbandonedStage", "StageOwnerLost", "| 0 | Stop |", "| 0 | AdoptStage |", 1},
-		{"RolledBackMarkerAllowsDistinctOwner", "MarkerRollbackAfterStage", "| 0 | StopBothInvocations |", "| 0 | CreateOneStage |", 1},
+		{"OmittedPhysicalPrerequisite", "FreshPrestage", "no marker and no physical stage", "no marker", 1},
+		{"OmittedMarkerPrerequisite", "PrestageUnknownSettled", "fresh checked turn and no marker", "fresh checked turn", 1},
+		{"HeldStageCompleted", "StageHeld", "| 0 | Stop |", "| 0 | CompleteOneStage |", 1},
+		{"StoppedStageStrandsItsKey", "StageOwnerLost", "| 0 | CompleteOneStage |", "| 0 | Stop |", 1},
+		{"StoppedStageCompletedWithoutItsLock", "StageOwnerLost", "then locked, then a fresh", "then a fresh", 1},
+		{"StoppedStageLockedAfterTheCut", "StageOwnerLost", "then locked, then a fresh qualified writer turn without a marker", "then a fresh qualified writer turn without a marker, then locked", 1},
+		{"MarkedStageCompleted", "StageOwnerLost", "turn without a marker", "turn", 1},
+		{"RolledBackMarkerStrandsItsKey", "MarkerRollbackAfterStage", "| 0 | CompleteOneStage |", "| 0 | StopBothInvocations |", 1},
+		{"RolledBackMarkerWithoutTheStageLock", "MarkerRollbackAfterStage", "stage then locked by a later invocation, ", "", 1},
+		{"RolledBackInvocationContinues", "MarkerRollbackAfterStage", "The rolled-back invocation stops, a later one", "The rolled-back invocation", 1},
 		{"LostMarkerReplyPermitsPost", "MarkerCommitReplyLost", "| 0 | NeverPost |", "| 1 | ConsumeOnce |", 1},
 		{"KnownMarkerGuaranteesSend", "MarkerDirectOwnerLost", "Possibly indefinite ambiguity", "Guaranteed send, acceptance and execution", 1},
 		{"FixtureConvertsToOperational", "SyntheticAuthority", "| 0 | OccupancyOnly |", "| 1 | ConsumeOnce |", 1},
@@ -14821,14 +14908,16 @@ func operationalAdmissionOutcomeRule(owner string) bool {
 		strings.Contains(owner, "`OperationalDenied` is the answer of the re-judgment only.") &&
 		strings.Contains(owner, "an ended context reports the cancellation and not `OperationalUnavailable` or") &&
 		strings.Contains(owner, "also when the\ncontext has ended meanwhile") &&
-		strings.Contains(owner, "That holds whatever stopped the call between staging and the stamp") &&
+		strings.Contains(owner, "After staging too,\nthe next submit with the same key finishes the same run in the same stage\n(§5).") &&
+		strings.Contains(owner, "That holds whatever stopped the call between staging and the marker: a\ndenial, a fence, a confirmation deadline that passed while the tree was\nstaged, a cancelled call or the end of the ES process.") &&
 		strings.Contains(owner, "| No view, token not equal to the row, withdrawn, superseded, deadline passed, unsupported required input or missing bounded payload | `OperationalUnavailable` | No |") &&
 		strings.Contains(owner, "an existing original whose realm is not the domain's | `OperationalIntegrity` | No |") &&
 		strings.Contains(owner, "the authority\nrefusal is reported, at reconciliation and at the final sender entry alike") &&
 		strings.Contains(owner, "reports the last writer\nattempted in that call") &&
 		strings.Contains(owner, "returns the stored run to the\nauthenticated original caller under any authority and sends no trust request") &&
-		strings.Contains(owner, "so before staging a denial does not poison the claim") &&
-		strings.Contains(owner, "it needs a new submit key") &&
+		strings.Contains(owner, "so before the marker a denial does not poison the claim") &&
+		strings.Contains(owner, "The caller resends the\nsame body and key and never moves the work to a new key.") &&
+		!strings.Contains(owner, "needs a new submit key") &&
 		strings.Contains(owner, "one\nsender already past its release re-read may still POST")
 }
 
@@ -15395,11 +15484,13 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 		{"PublicMappingLeftToALaterGate", "names it as the prerequisite `CP-PUBLIC-MAPPING`", "leaves it to a later gate"},
 		{"CancelledStepReportsItsOwnReason", "an ended context reports the cancellation and not `OperationalUnavailable` or", "an ended context reports its own reason, `OperationalUnavailable` or"},
 		{"CancellationBeatsDenial", "also when the\ncontext has ended meanwhile", "unless the\ncontext has ended meanwhile"},
-		{"ResidueOnlyAfterDenial", "That holds whatever stopped the call between staging and the stamp", "That holds only for a denial between staging and the stamp"},
+		{"StagingStrandsTheKey", "After staging too,\nthe next submit with the same key finishes the same run in the same stage\n(§5).", "After staging the claim\ncannot stage again."},
+		{"FinishedOnlyAfterDenial", "That holds whatever stopped the call between staging and the marker", "That holds only for a denial between staging and the marker"},
+		{"PendingNeedsANewKey", "The caller resends the\nsame body and key and never moves the work to a new key.", "After staging it\nneeds a new submit key."},
 		{"DenialDisclosesRun", "built-in policy denies | `OperationalDenied` | No |", "built-in policy denies | `OperationalDenied` | Yes |"},
 		{"FenceReportedDenied", "missing bounded payload | `OperationalUnavailable` | No |", "missing bounded payload | `OperationalDenied` | No |"},
 		{"CancellationWins", "at reconciliation and at the final sender entry alike", "except at reconciliation and at the final sender entry"},
-		{"DenialPoisonsEverywhere", "so before staging a denial does not poison the claim", "so a denial never poisons the claim"},
+		{"DenialNeverPoisons", "so before the marker a denial does not poison the claim", "so a denial never poisons the claim"},
 		{"WithdrawalRetractsSender", "one\nsender already past its release re-read may still POST", "no sender can POST afterwards"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

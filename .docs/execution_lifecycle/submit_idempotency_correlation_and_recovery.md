@@ -980,7 +980,7 @@ missing, revoked or mixed keys and unauthorized callers remain nondisclosing
 refusals. A refused unmarked first-effect cut withholds run/receipt and
 reports denied or unavailable while its
 earlier acknowledged or uncertain write disposition remains accurate. A retry
-that attempts no cut, such as recovery or a stamped-but-unmarked retry,
+that attempts no cut, such as recovery or the retry of a marked claim,
 returns the stored run to its authenticated original caller and sends no
 trust request.
 
@@ -1391,6 +1391,11 @@ The section 10 classes map as follows.
 | conflict | 409 | `rejected` | `submit_key_conflict` | no |
 | expired or unavailable correlation | 410 | the class its tombstone recorded (`accepted`, `rejected` or `unknown`); `unknown` for a key that names another installation | `submit_key_expired` | no |
 | unauthorized | the current caller-authorization refusal | none | none | no claim disclosed |
+
+A `pending` answer never needs a new key. A resend of the same body and key
+goes on with the same run where the earlier attempt stopped, also after the
+end of the ES process
+([Operational Handoff](reliable_submit_operational_handoff.md) section 5).
 
 A 410 answer does not change on resend; with `unknown`, the caller checks
 whether the work ran before sending it under a new key. Another body under an
