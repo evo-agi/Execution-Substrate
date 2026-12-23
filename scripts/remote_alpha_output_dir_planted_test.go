@@ -47,8 +47,8 @@ func TestRemoteAlphaOutputDirRootHelpersRefusePlantedOutputFolder(t *testing.T) 
 		name string
 		// seed is the existing summary behind the planted folder, for the one
 		// script that reads a summary instead of writing one. forbid is text
-		// from that summary that must not appear, so the read happens after
-		// the refusal.
+		// from that summary that must not appear: the script refuses the
+		// folder and never reads the summary behind it.
 		seed   string
 		forbid []string
 		run    func(t *testing.T, fakeBin, outputPath string) (string, error)
