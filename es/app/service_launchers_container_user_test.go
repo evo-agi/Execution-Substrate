@@ -54,7 +54,8 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 	const launchEvents = idCalls + "docker image\ndocker rm\ndocker run\n"
 	// ARS runs its storage check container before its own container. The
 	// launcher removes the ARS container it replaces first, because the
-	// check uses ARS's container name.
+	// check uses ARS's container name, and lets it end by itself before that
+	// (docker stop; see testARSLauncherEvents).
 	const arsLaunchEvents = launchEvents + "docker run\n"
 	const hostRefusalEvents = idCalls + "docker image\ndocker rm\n"
 	const checkRefusalEvents = hostRefusalEvents + "docker run\n"
@@ -1219,6 +1220,9 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 				if service.name == "ars" && test.refusal == "" && wantEvents == launchEvents {
 					wantEvents = arsLaunchEvents
 				}
+				if service.name == "ars" {
+					wantEvents = testARSLauncherEvents(wantEvents)
+				}
 				var docker testStorageCheckDocker
 				if service.name == "ars" && strings.HasSuffix(wantEvents, "docker run\n") {
 					docker = requireTestStorageCheckDocker(t)
@@ -1354,7 +1358,7 @@ exit 96
 					"docker": `#!/bin/sh
 printf 'docker %s\n' "$1" >> "$LAUNCHER_EVENTS"
 case "$1 $2" in
-  "image inspect"|"rm -f") exit 0 ;;
+  "image inspect"|"stop "*|"rm -f") exit 0 ;;
   "run --rm")
     for arg in "$@"; do
       if [ "$arg" = ars-storage-probe ]; then
@@ -1571,6 +1575,71 @@ func TestBringupUpChecksARSStorageBeforeStartingServices(t *testing.T) {
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			testBringupUpARSStorageRefusal(t, scenario.fakeID, scenario.withIndex, scenario.refusal, scenario.beforeAnyEffect, scenario.runsCheck)
+		})
+	}
+}
+
+// testARSLauncherEvents is events, the Docker calls of a service launcher, for
+// ARS's launcher: it stops the container it replaces before it removes it.
+func testARSLauncherEvents(events string) string {
+	return strings.Replace(events, "docker rm\n", "docker stop\ndocker rm\n", 1)
+}
+
+// An ARS that is killed while it syncs its storage leaves the next one with
+// its writes stopped until the host reboots, so the scripts that replace or
+// stop an ARS container let it end by itself first: 02_start_ars.sh, which
+// replaces a container that still runs, and 01_bringup.sh down when ARS's
+// launcher is gone but its container is not. A real container with ARS's
+// name, which records the SIGTERM it gets before it ends, stands in for ARS.
+func TestTheScriptsLetARunningARSContainerEndByItself(t *testing.T) {
+	docker := requireTestStorageCheckDocker(t)
+	for name, script := range map[string][]string{
+		"02_start_ars.sh":                          {"02_start_ars.sh"},
+		"01_bringup.sh down, the launcher is gone": {"01_bringup.sh", "down"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			up := newTestBringupUp(t, true, docker)
+			// The new ARS container is not started; everything else is real.
+			up.writeFakes(t, map[string]string{"docker": `#!/bin/sh
+probe=
+for arg in "$@"; do [ "$arg" != ars-storage-probe ] || probe=1; done
+[ "$1 $2 $3$probe" != "run --rm --name" ] || exit 0
+exec "$ROOT_REAL_DOCKER" "$@"
+`})
+			ended := filepath.Join(filepath.Dir(up.bin), "ended")
+			if err := os.Mkdir(ended, 0o777); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(ended, 0o777); err != nil {
+				t.Fatal(err)
+			}
+			container := testControlPlaneContainerName(up.bringupDir, "ars")
+			docker.run(t, "run", "-d", "--rm", "--name", container, "--network", "none", "--user", strconv.Itoa(os.Getuid())+":"+strconv.Itoa(os.Getgid()),
+				"-v", ended+":/ended", "--entrypoint", "/bin/sh", testStorageCheckImage, "-c",
+				`trap 'sleep 1; : > /ended/by-itself; exit 0' TERM; : > /ended/started; while :; do sleep 0.1; done`)
+			t.Cleanup(func() { _ = docker.command("rm", "-f", container).Run() })
+			for deadline := time.Now().Add(time.Minute); ; time.Sleep(50 * time.Millisecond) {
+				if _, err := os.Stat(filepath.Join(ended, "started")); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("the container did not start in a minute")
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			command := exec.CommandContext(ctx, "/bin/bash", append([]string{filepath.Join(up.repo, "scripts", script[0])}, script[1:]...)...)
+			command.Dir = filepath.Dir(up.bin)
+			command.Env = auditControlledScriptEnv(t, up.env...)
+			if output, err := command.CombinedOutput(); err != nil {
+				t.Fatalf("%v: %v\n%s", script, err, output)
+			}
+			if _, err := os.Stat(filepath.Join(ended, "by-itself")); err != nil {
+				t.Fatalf("%v killed the running ARS container instead of letting it end by itself: %v", script, err)
+			}
+			if output, err := docker.command("container", "inspect", container).CombinedOutput(); err == nil {
+				t.Fatalf("%v left the container it was to remove:\n%s", script, output)
+			}
 		})
 	}
 }
@@ -1837,7 +1906,7 @@ case "$1 $2 $3" in
 esac
 printf 'docker %s\n' "$1" >> "$ROOT_EVENTS"
 case "$1 $2" in
-  "info "|"image inspect"|"rm -f") exit 0 ;;
+  "info "|"image inspect"|"stop "*|"rm -f") exit 0 ;;
   "run --rm") printf 'bringup-host-loopback-ok\n'; exit 0 ;;
 esac
 exit 97
@@ -1881,7 +1950,7 @@ printf '{"service":"artifact-registry","status":"ok","ready":true}\n'
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(eventBytes), "docker storage-check\ndocker image\ndocker rm\ndocker launcher-storage-check\ndocker ars\n") {
+	if !strings.Contains(string(eventBytes), "docker storage-check\ndocker image\ndocker stop\ndocker rm\ndocker launcher-storage-check\ndocker ars\n") {
 		t.Fatalf("bring-up up events = %q, want its own storage check, then the launcher's, then ARS", eventBytes)
 	}
 	if elapsed < 6*time.Second {
@@ -1919,7 +1988,7 @@ case "$1 $2 $3" in
 esac
 printf 'docker %s\n' "$1" >> "$ROOT_EVENTS"
 case "$1 $2" in
-  "info "|"image inspect"|"rm -f") exit 0 ;;
+  "info "|"image inspect"|"stop "*|"rm -f") exit 0 ;;
   "run --rm") printf 'bringup-host-loopback-ok\n'; exit 0 ;;
 esac
 exit 97
@@ -2229,7 +2298,7 @@ case "$1 $2 $3" in
     exec sleep 600 ;;
 esac
 case "$1 $2" in
-  "image inspect"|"rm -f") exit 0 ;;
+  "image inspect"|"stop "*|"rm -f") exit 0 ;;
 esac
 printf 'docker %s\n' "$*" >> "$ROOT_EVENTS"
 exit 97
@@ -2350,8 +2419,8 @@ func TestBringupUpInterruptedDuringLauncherCheckLeavesNothingBehind(t *testing.T
 	writeTestARSShards(t, storage, 64)
 	container := testControlPlaneContainerName(up.bringupDir, "ars")
 	t.Cleanup(func() { _ = docker.command("rm", "-f", container).Run() })
-	// Both storage checks and removing ARS's container by name go to the real
-	// daemon; ARS itself would only be recorded.
+	// Both storage checks and stopping and removing ARS's container by name go
+	// to the real daemon; ARS itself would only be recorded.
 	up.writeFakes(t, map[string]string{
 		"docker": `#!/bin/sh
 for arg in "$@"; do
@@ -2371,7 +2440,7 @@ case "$1 $2 $3" in
 esac
 printf 'docker %s\n' "$1" >> "$ROOT_EVENTS"
 case "$1 $2" in
-  "rm -f") exec "$ROOT_REAL_DOCKER" "$@" ;;
+  "stop "*|"rm -f") exec "$ROOT_REAL_DOCKER" "$@" ;;
   "info "|"image inspect") exit 0 ;;
   "run --rm") printf 'bringup-host-loopback-ok\n'; exit 0 ;;
 esac

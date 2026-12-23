@@ -11,6 +11,7 @@ import (
 
 	"execution-substrate/ars/app"
 	"execution-substrate/ars/config"
+	"execution-substrate/ars/store"
 )
 
 func main() {
@@ -32,14 +33,17 @@ func run() int {
 		return 1
 	}
 
+	// Before app.New, which writes and syncs the index: a signal that ended
+	// the process during a sync would leave its mark, and the next ARS would
+	// not write until the host rebooted (ars/store/durable.go).
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	service, err := app.New(cfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "build app: %v\n", err)
 		return 1
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	addr, err := service.Start(ctx)
 	if err != nil {
@@ -54,8 +58,11 @@ func run() int {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout())
 	defer cancel()
 
-	if err := service.Shutdown(shutdownCtx); err != nil {
-		fmt.Fprintf(os.Stderr, "shutdown app: %v\n", err)
+	shutdownErr := service.Shutdown(shutdownCtx)
+	// A request that outlasted the shutdown timeout may still be syncing.
+	store.FinishSyncs()
+	if shutdownErr != nil {
+		fmt.Fprintf(os.Stderr, "shutdown app: %v\n", shutdownErr)
 		return 1
 	}
 

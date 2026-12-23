@@ -17,9 +17,9 @@ import (
 
 // writeIndexFile is how the index reaches the disk, through ars/store's
 // durable writes, syncFailure says whether those writes have stopped after a
-// failed sync, and withheldRegistrations names the registrations that the
-// ARS process whose sync failed answered with a failure. Tests replace them
-// to see that the index uses them.
+// failed or interrupted sync, and withheldRegistrations names the
+// registrations that were being written then and that ARS did not answer with
+// success. Tests replace them to see that the index uses them.
 var (
 	writeIndexFile        = store.WriteIndexAtomically
 	syncFailure           = store.SyncFailure
@@ -71,11 +71,12 @@ func Load(path string) (*FileIndex, error) {
 	// so ARS writes the same bytes again as a new index and renames it into
 	// place. That also proves at startup that ARS can write and open the index
 	// directory, which every registration does. When ARS starts with its
-	// writes stopped by an earlier failed sync, it writes nothing: it serves
-	// the index for reading and refuses every registration. It does not serve
-	// a registration that the process whose sync failed was writing: that
-	// process answered it with a failure, but its rename may have put it in
-	// the index found.
+	// writes stopped because an earlier process's sync failed or was
+	// interrupted, it writes nothing: it serves the index for reading and
+	// refuses every registration. It does not serve the registration that
+	// the earlier process was writing then: that process answered it with a
+	// failure or not at all, but its rename may have put it in the index
+	// found.
 	if syncFailure() == nil {
 		if err := writeIndexFile(path, data, ".artifact-index-", filepath.Dir(path), ""); err != nil {
 			return nil, fmt.Errorf("write artifact index again: %w", err)
@@ -84,7 +85,7 @@ func Load(path string) (*FileIndex, error) {
 		for _, artifactDigest := range withheldRegistrations() {
 			if _, held := entries[artifactDigest]; held {
 				delete(entries, artifactDigest)
-				log.Printf("ARS does not serve the registration of %s, which it answered with a failure when a sync failed; publish it again once the host rebooted", artifactDigest)
+				log.Printf("ARS does not serve the registration of %s, which it did not answer with success before its writes stopped; publish it again once the host rebooted", artifactDigest)
 			}
 		}
 	}

@@ -276,7 +276,7 @@ func TestAStoppedIndexDoesNotServeARegistrationAnsweredWithAFailure(t *testing.T
 	if now, err := os.ReadFile(path); err != nil || string(now) != string(stored) {
 		t.Fatalf("index after Load = %q, %v, want it untouched", now, err)
 	}
-	want := "ARS does not serve the registration of " + testArtifactDigest + ", which it answered with a failure when a sync failed; publish it again once the host rebooted\n"
+	want := "ARS does not serve the registration of " + testArtifactDigest + ", which it did not answer with success before its writes stopped; publish it again once the host rebooted\n"
 	if logged.String() != want {
 		t.Fatalf("log = %q, want only %q", logged.String(), want)
 	}

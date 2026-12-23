@@ -28,8 +28,10 @@ func systemOverviewContractSection(t *testing.T, heading string, next string) st
 // Bring-Up runbook say about ARS syncing what it writes before it answers,
 // writing a stored blob and the index again instead of syncing them, stopping
 // every write after a failed sync and recording that stop in its runtime
-// record and markers, withholding until a reboot the registration a failed
-// sync left on the disk, what remains when nothing can be recorded, and the
+// record and markers, marking each sync while it runs so that a killed ARS
+// stops the next one, withholding until a reboot the registration a failed or
+// interrupted sync left on the disk, what remains when nothing can be
+// recorded, stopping ARS so that it leaves no mark, and the
 // storage check listing the index directory that ARS syncs and opening the
 // runtime record, against the code that does each.
 func TestARSDurableWritesDocsContract(t *testing.T) {
@@ -43,21 +45,29 @@ func TestARSDurableWritesDocsContract(t *testing.T) {
 		"A failed sync is a `500`. After it ARS answers every upload and registration with `500`, even one it already holds, and its health reports storage and index unhealthy (readiness `stopped`), until it is started again after a reboot of the host: a restart alone leaves the kernel's copy of what the failed sync did not write in place, and a sync of a directory that no later write renames into, such as one above a blob's shard directory, could then succeed without writing it.",
 		"ARS logs `ARS stopped writing after a sync of its storage failed (<error>); reboot the host, then restart ARS` once, and records the failure with the host's boot ID (`/proc/sys/kernel/random/boot_id`) first in its runtime record, the file `ars-sync-state` in `storage.runtime_dir`, and then in a file `.ars-sync-failed` in `storage.root_dir` and in the index directory.",
 		"`storage.runtime_dir` is a directory for this ARS alone, meant to be on a file system that only a reboot clears, such as one under `/run` on Linux, so that the record does not depend on the storage whose sync failed.",
-		"ARS fills the runtime record with 4096 spaces when it starts and keeps it open, and after a failed sync overwrites it in place with the failure, so that recording it needs no new directory entry and no permission on the directory, and on a memory file system such as tmpfs no new block; ARS does not start when it cannot open, read or write that record.",
+		"ARS fills the runtime record with 4096 spaces when it starts and keeps it open, and overwrites it in place with a failed sync, and with the mark of each sync (below), so that writing it needs no new directory entry and no permission on the directory, and on a memory file system such as tmpfs no new block; ARS does not start when it cannot open, lock, read or write that record. ARS holds an exclusive lock (`flock`) on the runtime record from before it reads it until it ends, because a second ARS would overwrite its marks: an ARS does not start on a runtime record that another ARS process holds.",
 		"The runtime record must be a regular file, and ARS opens it without following a symbolic link: ARS does not start when it is a link, wherever it points, or anything but a regular file, because a record written through a link to `/dev/null`, or into a device, would hold nothing for a later start while ARS took the failure as recorded.",
 		"Only ARS's identity may be able to write the runtime directory and the runtime record: ARS does not start when group or others can write either of them, because another account could then clear a failure ARS recorded there, and an ARS restarted in the same boot would write again.",
 		"ARS checks only their mode bits. On Linux an access ACL that grants write shows in them, through the ACL's mask; whether a macOS ACL on a directory that Docker Desktop shares does is not tested. ARS checks neither who owns the directory or the record nor the directories above the runtime directory, although an account that owns either could change its mode while ARS starts.",
 		"The bring-up storage check, which runs on the host and sees the real owner, refuses a runtime directory that is a symbolic link or that an account other than ARS's identity or root owns, and a runtime record that an account other than ARS's identity owns. ARS's own owner check waits for a run on Docker Desktop that shows which owner ARS sees for these files in its container.",
-		"An ARS started while any of these records names the current boot keeps its writes stopped and serves reads, except a registration it answered with `500`; one started after a reboot finds an earlier boot's ID in them, or a runtime record the reboot cleared, removes the marker files, empties the runtime record and writes again, with no step from the operator.",
-		"A failed sync can leave on the disk a registration ARS answered with `500`: once ARS renamed a new index into place, the sync of the index directory, or another write's sync before that one succeeded, can still fail.",
-		"Each record therefore also names the artifact digest of a registration whose index write was under way when the sync failed (`failed_registration`), and an ARS started with its writes stopped serves the index without that registration and logs `ARS does not serve the registration of <digest>, which it answered with a failure when a sync failed; publish it again once the host rebooted`.",
-		"After a reboot ARS serves what the disk holds, that registration included when its index reached the disk: what a failed sync did not write is unknown.",
+		"ARS can record a failure only once the sync has returned, and it can be killed before that, or while the sync hangs, although the kernel may have reported the failure to that process alone.",
+		"ARS therefore marks each sync as under way in the runtime record before it starts it, with the boot ID and the file or directory it syncs (`sync_under_way`), and clears the mark once the sync succeeded, before it answers; a failure overwrites the mark of its sync.",
+		"A sync that ARS cannot mark does not start, and one whose mark it cannot clear is not reported as done: each counts as a failed sync.",
+		"An ARS that finds a mark of the current boot starts with its writes stopped, as after a failed sync, because the marked sync may have failed: it logs `ARS stopped writing: an earlier ARS process in this boot ended while a sync of its storage was under way (<path>), so ARS cannot tell whether that sync failed; reboot the host, then restart ARS`, and its health reports readiness `interrupted` instead of `stopped`.",
+		"When a record of a failed sync is there too, ARS reports the failed sync.",
+		"On SIGTERM or SIGINT ARS ends only once the sync under way has ended and starts no other, so an orderly stop leaves no mark, and an ARS killed while no sync is under way leaves none either.",
+		"A kill during the overwrite can cut the record short; ARS then takes a record that begins with a boot ID as a mark of that boot, and leaves `(<path>)` out of the line.",
+		"The mark is in the runtime record only, so it is lost with it.",
+		"An ARS started while any of these records names the current boot keeps its writes stopped and serves reads, except a registration it answered with `500` or had not answered when it was killed; one started after a reboot finds an earlier boot's ID in them, or a runtime record the reboot cleared, removes the marker files, empties the runtime record and writes again, with no step from the operator.",
+		"A failed or interrupted sync can leave on the disk a registration that ARS answered with `500` or never answered: once ARS renamed a new index into place, the sync of the index directory, or another write's sync before that one succeeded, can still fail, or ARS can be killed in it.",
+		"Each record and each mark therefore also names the artifact digest of a registration whose index write was under way then (`failed_registration`), and an ARS started with its writes stopped serves the index without that registration and logs `ARS does not serve the registration of <digest>, which it did not answer with success before its writes stopped; publish it again once the host rebooted`.",
+		"After a reboot ARS serves what the disk holds, that registration included when its index reached the disk: what a failed or interrupted sync did not write is unknown.",
 		"The publisher, whom AGS answered `503`, publishes again; ARS answers that as registered when the registration that reached the disk has the same digests, and as a conflict (`409`) when it has others.",
-		"Artifact reads become visible only after successful registration, or, for a registration ARS answered with `500` after a failed sync, after a reboot of the host when its index reached the disk (the sync rule above).",
+		"Artifact reads become visible only after successful registration, or, for a registration ARS answered with `500` after a failed sync or did not answer because it was killed, when its index reached the disk, once an ARS starts that writes: after a reboot of the host when the sync failed or was interrupted (the sync rule above).",
 		"Where ARS cannot read a boot ID in the kernel's form (a host without that file, such as macOS for an ARS that runs there directly), or a record names none, ARS cannot see a reboot: its log line then ends `reboot the host, then remove <files> and restart ARS`, and its writes stay stopped until the operator has removed the files it names.",
 		"For each record ARS could not write, it logs `ARS could not record its stopped writes in <file> (<error>); reboot the host before ARS restarts`, and it keeps its writes stopped while it runs.",
 		"When it could write none of them, nothing carries the stop over a restart: an ARS restarted in the same boot then writes again, and serves the index it finds, and only a reboot before that restart prevents it.",
-		"That takes the runtime record being lost, its directory removed while ARS runs, at the same time as both storage directories refusing their marker.",
+		"That takes the runtime record being lost, its directory removed while the sync that fails is running, at the same time as both storage directories refusing their marker: once the record is lost, ARS cannot mark a sync, so none starts.",
 		"ARS opens a directory for reading to sync it, so it needs read permission on the index directory and on every directory under `storage.root_dir`; the bring-up storage check lists both",
 		"A directory ARS cannot open to sync it after a write, for example because it lost that permission or ARS ran out of file descriptors, counts as a failed sync, since what the write renamed into place may then not survive a crash.",
 	)
@@ -74,16 +84,17 @@ func TestARSDurableWritesDocsContract(t *testing.T) {
 		"creates and removes a file in the index directory, creates a file in every directory")
 	assertContainsNone(t, "contracts.md section 6 stale re-sync", arsSection,
 		"sent again syncs again", "at startup it syncs the index file", "until it restarts,",
-		"records the failure with the host's boot ID (`/proc/sys/kernel/random/boot_id`) in a file", "or the file names none", "removes the file and writes again", "no new directory entry, no new block")
+		"records the failure with the host's boot ID (`/proc/sys/kernel/random/boot_id`) in a file", "or the file names none", "removes the file and writes again", "no new directory entry, no new block",
+		"which it answered with a failure when a sync failed", "its directory removed while ARS runs,")
 
 	// The runtime directory: required, what it must be, and what the
 	// storage check does with it.
 	assertContainsAll(t, "configuration.md ARS runtime directory", compactText(mustRead(t, ".docs/system_overview/configuration.md")),
 		"- `storage.root_dir` - `storage.index_file` - `storage.runtime_dir` ### Required external dependencies",
 		"### Required external dependencies - local filesystem storage for blobs - local filesystem index file for artifact registration - a runtime directory for ARS alone, on a file system that only a reboot clears where the host has one ### Minimal valid configuration",
-		"- `storage.runtime_dir` must point to an existing directory in which ARS's identity can create, read and write its runtime record `ars-sync-state`; ARS does not start otherwise. The record must be a regular file, not a symbolic link, and group and others must not be able to write the directory or the record (`contracts.md` section 6). ARS records a failed sync there first, so that a restart before the host reboots keeps its writes stopped (`contracts.md` section 6). It belongs to one ARS,",
-		"It belongs to one ARS, and is meant to be on a file system that only a reboot clears, apart from the storage: on Linux a directory under `/run`.",
-		"Under systemd, give it with `RuntimeDirectory=` and `RuntimeDirectoryPreserve=yes`, or with a `tmpfiles.d` rule, because a runtime directory removed when ARS stops loses the record.",
+		"- `storage.runtime_dir` must point to an existing directory in which ARS's identity can create, read and write its runtime record `ars-sync-state`; ARS does not start otherwise. The record must be a regular file, not a symbolic link, and group and others must not be able to write the directory or the record (`contracts.md` section 6). ARS records a failed sync there first, and marks each sync there while it runs, so that a restart before the host reboots keeps its writes stopped (`contracts.md` section 6). It belongs to one ARS, which locks the record while it runs, so that a second ARS with the same directory does not start,",
+		"It belongs to one ARS, which locks the record while it runs, so that a second ARS with the same directory does not start, and is meant to be on a file system that only a reboot clears, apart from the storage: on Linux a directory under `/run`.",
+		"Under systemd, give it with `RuntimeDirectory=` and `RuntimeDirectoryPreserve=yes`, or with a `tmpfiles.d` rule, because a runtime directory removed when ARS stops loses the record, and with it the only trace of a sync that ARS was killed in.",
 		"The record carries the host's boot ID, so a directory that survives a reboot also works, as in a supported-local proof root, which keeps it at `<proof root>/ars-runtime`",
 		"refuses unless `storage.runtime_dir` is absolute and in normal form and creates it as the operator with mode `0700` when it is missing, refuses a runtime directory, or a runtime record in it, that group or others can write, as ARS does, or that an account other than ARS's identity owns (root may own the directory), refuses a runtime directory that is a symbolic link (whoever owns the link could point it elsewhere before ARS starts), and then does",
 		"refuses any symbolic link or special file below the storage root (ARS never creates one), refuses a runtime record that is a symbolic link or not a regular file, opens ARS's runtime record in the runtime directory for reading and writing, creating it empty with mode `0600` when it is missing, as ARS does at startup,",
@@ -94,18 +105,19 @@ func TestARSDurableWritesDocsContract(t *testing.T) {
 		"- systemd drop-in path `/etc/systemd/system/ars.service.d/10-account.conf` An ARS built from the current tree also needs `storage.runtime_dir`, which this step neither sets nor gives a directory for; the box's ARS upgrade adds it to `ars.json`, and the directory in its own drop-in, as `.docs/system_overview/configuration.md` describes at the end of its list of this step's inputs. `Current invariant`:",
 	)
 	assertContainsAll(t, standingHostRuntimePath+" ARS runtime directory", compactText(mustRead(t, standingHostRuntimePath)),
+		"so Docker refuses the check while an ARS container still exists (`02_start_ars.sh` first stops the container it replaces with `docker stop`, which gives a running ARS 10 s to end by itself, because an ARS killed in a sync leaves the next one with its writes stopped (`.docs/system_overview/contracts.md` section 6), and then removes it; `scripts/01_bringup.sh` does the same for a container whose launcher is gone).",
 		"`storage.runtime_dir`, where ARS records a failed sync first (`.docs/system_overview/contracts.md` section 6), must be absolute and in normal form too; a missing one is created as the caller with mode `0700`, and the check refuses one that is not a directory or that is a symbolic link, and, as ARS does, a runtime directory or a runtime record `ars-sync-state` in it that group or others can write, and one that an account other than ARS's identity owns (root may own the directory).",
 		"therefore decides every step for that identity through the mounts ARS will see; apart from the owner and mode rule for the runtime directory and record, which the host step applies itself, owners, groups, modes, POSIX ACLs and the sticky rule are not emulated, and UID 0 gets what root gets in a container.",
 		"then changes into every directory on the way to the runtime directory, refuses ARS's runtime record `ars-sync-state` there when it is a symbolic link or not a regular file (ARS opens it without following a link and uses only a regular file), and otherwise opens it for reading and writing, creating it empty with mode `0600` when it is missing, as ARS does at startup (an empty record holds no failed sync)",
 	)
 
 	assertContainsAll(t, "observability.md ARS sync failure line", compactText(mustRead(t, ".docs/system_overview/observability.md")),
-		"ARS logs one plain line outside this event model when a sync of a file or directory it wrote fails and it starts refusing every upload and registration, and when it starts with its writes still stopped by such a failure in the same boot of the host",
+		"ARS logs one plain line outside this event model when a sync of a file or directory it wrote fails and it starts refusing every upload and registration, and when it starts with its writes still stopped by such a failure, or by a sync that an earlier ARS was killed in, in the same boot of the host",
 		"`ARS stopped writing after a sync of its storage failed (<error>); reboot the host, then restart ARS`, or, where ARS cannot see a reboot (it cannot read the host's boot ID, or a record names none), `ARS stopped writing after a sync of its storage failed (<error>); reboot the host, then remove <files> and restart ARS`.",
 		"For each file it could not record the failure in, it logs `ARS could not record its stopped writes in <file> (<error>); reboot the host before ARS restarts`.",
 		"In the line of the process whose sync failed, `<error>` is the operating system's error for that sync, or for opening the directory it was to sync, which names the path.",
 		"In the line of a process that starts with its writes stopped, it is `recorded by an earlier ARS process since the host started: <errors>`, or `recorded by an earlier ARS process: <errors>` where ARS cannot see a reboot, and each of `<errors>` is the error a record holds or ARS's own reason that a record stops writes (`cannot read <file>: <error>`, `<file> is not a marker ARS wrote`, `<file> is not a record ARS wrote`).",
-		"The lines carry nothing else.",
+		"For a sync that an earlier ARS was killed in, the line is `ARS stopped writing: an earlier ARS process in this boot ended while a sync of its storage was under way (<path>), so ARS cannot tell whether that sync failed; reboot the host, then restart ARS`, or, where ARS cannot see a reboot, `ARS stopped writing: an earlier ARS process ended while a sync of its storage was under way (<path>), so ARS cannot tell whether that sync failed; reboot the host, then remove <files> and restart ARS`, where `<path>` is the file or directory that was being synced. The lines carry nothing else.",
 	)
 	assertContainsNone(t, "observability.md stale ARS line wording", compactText(mustRead(t, ".docs/system_overview/observability.md")),
 		"The error is the operating system's, which names the synced path;", "or, where ARS cannot read the host's boot ID, `ARS stopped",
@@ -118,9 +130,11 @@ func TestARSDurableWritesDocsContract(t *testing.T) {
 		"If `ars.log` also says `ARS could not record its stopped writes in` for all three, reboot before you restart ARS, because nothing else stops a restarted ARS from writing.",
 		"- `storage.runtime_dir` is an absolute path in normal form too; a missing one is created as you with mode `0700`. The check refuses it, or a runtime record `ars-sync-state` in it, when group or others can write it, because ARS does not start then. It also refuses a runtime directory that an account other than you or root owns, and a record that another account owns, because that account could change their mode while ARS starts. It refuses a runtime directory that is a symbolic link as well, because whoever owns the link could point it elsewhere before ARS starts; write the directory's own path. ARS records a failed sync there first (see the readiness row in the failure table below) - ARS itself could use the storage:",
 		"refuses any symbolic link or special file below the storage root (ARS never creates one), refuses a runtime record that is a symbolic link or not a regular file, opens ARS's runtime record `ars-sync-state` in the runtime directory for reading and writing, creating it empty with mode `0600` when it is missing, and last",
-		"A registration ARS was writing when the sync failed was answered `500`, and AGS answered its publisher `503`; until the reboot a restarted ARS does not serve it and says so in `ars.log` (`ARS does not serve the registration of <digest>`). Publish that artifact again after the reboot.",
+		"A registration ARS was writing when the sync failed or was interrupted was not answered with success, and AGS answered its publisher `503`; until the reboot a restarted ARS does not serve it and says so in `ars.log` (`ARS does not serve the registration of <digest>`). Publish that artifact again after the reboot.",
 		"- **2026-12-11:** the readiness row says where AGS's `503 artifact_registry_unavailable` details are: AGS no longer puts ARS's answer in that message, only the step and ARS's status, and logs the error and digest of ARS's answer as an `artifact_registry_failure` line in `ags.log`. The row also says what ARS's unhealthy storage and index mean after a failed sync, which now stops every ARS write until ARS starts again after a reboot of the host. Step 4's storage check also lists the index directory, because ARS now opens it to sync the index after every write, and checks ARS's new required `storage.runtime_dir`, where ARS records a failed sync first. No step's commands changed (PR #117).",
 		"- **2026-12-18:** the readiness row says that after a failed sync ARS does not serve, until the host rebooted, the registration it was writing and answered with `500`, and that its publisher publishes that artifact again after the reboot. No step's commands changed (PR #117).",
+		"Readiness `interrupted` means that an earlier ARS was killed while it synced its storage, so ARS cannot tell whether that sync failed (`ars.log` holds `ARS stopped writing: an earlier ARS process`); it needs the same reboot and restart.",
+		"- **2026-12-23:** the readiness row says what ARS's readiness `interrupted` means and that a registration ARS was writing when it was killed is withheld until the reboot too. `scripts/02_start_ars.sh` and `scripts/01_bringup.sh` now let an ARS container that still runs end by itself (`docker stop`) before they remove it, because an ARS killed while it syncs its storage leaves the next one with its writes stopped. Tested against real Docker with a stand-in container (`TestTheScriptsLetARunningARSContainerEndByItself`); not run end to end. No step's commands changed (PR #224).",
 	)
 
 	// The code the docs describe: the probe lists the index directory, and
@@ -199,15 +213,39 @@ if not stat.S_ISDIR(runtime_info.st_mode):`,
 	}
 	if info.Mode().Perm()&0o022 != 0 {
 		return fmt.Errorf("ARS cannot use its runtime record %s (group or others can write it); remove the group and other write permission from it", recordPath)
-	}`,
+	}
+	if err := lockRuntimeRecord(record); errors.Is(err, syscall.EWOULDBLOCK) {
+		return fmt.Errorf("ARS cannot use its runtime record %s (another ARS process holds it); stop that process, then start ARS", recordPath)
+	} else if err != nil {
+		return fmt.Errorf("ARS cannot lock its runtime record %s (%v); give ARS's identity a directory there that only a reboot clears", recordPath, err)
+	}
+	data := make([]byte, runtimeRecordSize+1)
+	n, err := readRuntimeRecordAt(record, data)`,
 		`	runtimeDir = filepath.Clean(runtimeDir)
 	if info, err := os.Stat(runtimeDir); err == nil && info.Mode().Perm()&0o022 != 0 {
 		return fmt.Errorf("ARS cannot use its runtime directory %s (group or others can write it); give ARS's identity a directory there that only it can write and only a reboot clears", runtimeDir)
 	}
 	recordPath := filepath.Join(runtimeDir, runtimeRecordName)
 	record, err := os.OpenFile(recordPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)`,
-		`if _, err := record.WriteAt(page, 0); err != nil {`,
-		`marker := syncFailureMarker{BootID: bootID, Error: err.Error(), FailedRegistration: pendingRegistration}`,
+		`		return record.WriteAt(page, 0)`,
+		`	return syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)`,
+		`marker := syncFailureMarker{BootID: recordBootID, Error: err.Error(), FailedRegistration: pendingRegistration}`,
+		`mark := syncFailureMarker{BootID: recordBootID, SyncUnderWay: path, FailedRegistration: pendingRegistration}`,
+		"SyncUnderWay       string `json:\"sync_under_way,omitempty\"`",
+		`	if err := markSync(file.Name()); err != nil {
+		stopWrites(err)
+		return err
+	}
+	if err := syncFile(file); err != nil {
+		stopWrites(err)
+		return err
+	}
+	if err := clearSyncMark(file.Name()); err != nil {
+		stopWrites(err)
+		return err
+	}`,
+		`return fmt.Sprintf("ARS stopped writing: an earlier ARS process in this boot ended while a sync of its storage was under way%s, so ARS cannot tell whether that sync failed; reboot the host, then restart ARS", of)`,
+		`return fmt.Sprintf("ARS stopped writing: an earlier ARS process ended while a sync of its storage was under way%s, so ARS cannot tell whether that sync failed; reboot the host, then remove %s and restart ARS", of, strings.Join(e.Remove, " and "))`,
 		"FailedRegistration string `json:\"failed_registration,omitempty\"`",
 		`	if runtimeRecord != nil {
 		recorded(runtimeRecordPath, writeRuntimeRecord(runtimeRecord, runtimeRecordPath, runtimeRecordPage(marker)))
@@ -235,7 +273,7 @@ if not stat.S_ISDIR(runtime_info.st_mode):`,
 		for _, artifactDigest := range withheldRegistrations() {
 			if _, held := entries[artifactDigest]; held {
 				delete(entries, artifactDigest)
-				log.Printf("ARS does not serve the registration of %s, which it answered with a failure when a sync failed; publish it again once the host rebooted", artifactDigest)`,
+				log.Printf("ARS does not serve the registration of %s, which it did not answer with success before its writes stopped; publish it again once the host rebooted", artifactDigest)`,
 		`if err := writeIndexFile(path, payload, ".artifact-index-", filepath.Dir(path), artifactDigest); err != nil {`,
 		`if err := syncFailure(); err != nil {
 		return false, err
@@ -243,15 +281,39 @@ if not stat.S_ISDIR(runtime_info.st_mode):`,
 	)
 	assertContainsAll(t, "ars/api/server.go health after a failed sync", mustRead(t, "ars/api/server.go"),
 		"syncFailure:         store.SyncFailure,",
-		`if s.syncFailure() != nil {
+		`if err := s.syncFailure(); err != nil {
+		readiness := writesStoppedLabel
+		var interrupted store.EarlierSyncInterruptedError
+		if errors.As(err, &interrupted) {
+			readiness = writesInterruptedLabel
+		}
 		if storageHealthy {
-			storageReadiness = writesStoppedLabel
+			storageReadiness = readiness
 		}
 		if indexHealthy {
-			indexReadiness = writesStoppedLabel
+			indexReadiness = readiness
 		}
 		storageHealthy = false
 		indexHealthy = false`,
-		`const writesStoppedLabel = "stopped"`,
+		`writesStoppedLabel     = "stopped"`,
+		`writesInterruptedLabel = "interrupted"`,
+	)
+	// SIGTERM and SIGINT are caught before ARS writes anything, and ARS ends
+	// only once no sync is under way.
+	assertContainsInOrder(t, "cmd/ars/main.go orderly end", mustRead(t, "cmd/ars/main.go"),
+		"signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)",
+		"service, err := app.New(cfg)",
+		"shutdownErr := service.Shutdown(shutdownCtx)",
+		"store.FinishSyncs()",
+		"if shutdownErr != nil {",
+	)
+	assertContainsInOrder(t, "scripts/02_start_ars.sh stops ARS before it removes it", mustRead(t, "scripts/02_start_ars.sh"),
+		`docker stop "${CONTAINER_NAME}" >/dev/null 2>&1 || true`,
+		`docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true`,
+	)
+	assertContainsInOrder(t, "scripts/01_bringup.sh stops a container whose launcher is gone before it removes it", mustRead(t, "scripts/01_bringup.sh"),
+		`if ! pid_is_running "${pid}"; then`,
+		`docker stop "${container_name}" >/dev/null 2>&1 || true`,
+		`docker rm -f "${container_name}" >/dev/null 2>&1 || true`,
 	)
 }

@@ -71,7 +71,7 @@ func clearSyncFailure(t *testing.T) {
 	forgetRecords := func() {
 		firstSyncFailure.Store(nil)
 		markerDirs = nil
-		pendingRegistration, withheldRegistrations = "", nil
+		recordBootID, pendingRegistration, withheldRegistrations = "", "", nil
 		if runtimeRecord != nil {
 			_ = runtimeRecord.Close()
 		}
@@ -767,6 +767,37 @@ func TestAFailedSyncIsRecordedInTheRuntimeRecordFirstThenInTheMarkers(t *testing
 	}
 }
 
+// The records of a failed sync name the boot ID that ARS read at startup, so
+// a reboot clears them even when ARS could not read the ID at the moment of
+// the failure.
+func TestAFailedSyncIsRecordedWithTheBootIDReadAtStartup(t *testing.T) {
+	useBootID(t, bootA)
+	runtimeDir, storageRoot := t.TempDir(), t.TempDir()
+	recordSyncs(t, filepath.Join(storageRoot, "watched"), func(string, bool) bool { return true })
+	if err := OpenSyncFailureRecords(runtimeDir, storageRoot); err != nil {
+		t.Fatal(err)
+	}
+	useBootID(t, "")
+	if err := WriteFileAtomically(filepath.Join(storageRoot, "file"), []byte("content\n"), ".write-test-", storageRoot); err == nil {
+		t.Fatal("the write with a failed sync succeeded")
+	}
+	record, _ := readRuntimeRecord(t, runtimeDir)
+	marker, _ := readMarker(t, storageRoot)
+	if record.BootID != bootA || marker.BootID != bootA {
+		t.Fatalf("runtime record = %+v, marker = %+v, want both to name boot %s", record, marker, bootA)
+	}
+	if err := SyncFailure(); err == nil || !strings.HasSuffix(err.Error(), "; reboot the host, then restart ARS") {
+		t.Fatalf("SyncFailure() = %v, want the refusal that a reboot clears", err)
+	}
+	useBootID(t, bootB)
+	if err := restartARS(t, runtimeDir, storageRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncFailure(); err != nil {
+		t.Fatalf("SyncFailure() after a reboot = %v, want none", err)
+	}
+}
+
 // Writing the runtime record in place needs no permission on its directory,
 // so the record holds the failure even when the directory became read-only.
 func TestTheRuntimeRecordIsWrittenWithoutTouchingItsDirectory(t *testing.T) {
@@ -882,39 +913,59 @@ func TestTheRuntimeRecordAloneKeepsWritesStopped(t *testing.T) {
 // When nothing can be recorded, the process keeps its writes stopped and
 // logs each place it could not write. That is all ARS can do: a restart in
 // the same boot finds no record and writes again, which is why every line
-// says to reboot the host before ARS restarts.
+// says to reboot the host before ARS restarts. A record that was lost before
+// the sync takes no mark, so that sync does not start and cannot fail; only
+// one lost while the sync runs leaves a failed sync that a restart cannot
+// see.
 func TestAFailureNothingRecordedStopsOnlyThisProcess(t *testing.T) {
 	useBootID(t, bootA)
-	for name, lose := range map[string]func(t *testing.T, recordPath string){
-		"removed": func(t *testing.T, recordPath string) {
-			if err := os.Remove(recordPath); err != nil {
-				t.Fatal(err)
-			}
-		},
-		"replaced": func(t *testing.T, recordPath string) {
-			if err := os.Remove(recordPath); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(recordPath, bytes.Repeat([]byte{' '}, runtimeRecordSize), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		},
+	remove := func(t *testing.T, recordPath string) {
+		if err := os.Remove(recordPath); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replace := func(t *testing.T, recordPath string) {
+		remove(t, recordPath)
+		if err := os.WriteFile(recordPath, bytes.Repeat([]byte{' '}, runtimeRecordSize), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, c := range map[string]struct {
+		lose       func(t *testing.T, recordPath string)
+		duringSync bool
+	}{
+		"removed before the sync":  {remove, false},
+		"replaced before the sync": {replace, false},
+		"removed during the sync":  {remove, true},
+		"replaced during the sync": {replace, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			runtimeDir, root := t.TempDir(), t.TempDir()
 			storageRoot := filepath.Join(root, "missing-storage")
-			recordSyncs(t, filepath.Join(root, "watched"), func(name string, isDir bool) bool { return !isDir })
+			recordPath := filepath.Join(runtimeDir, runtimeRecordName)
+			syncs := recordSyncs(t, filepath.Join(root, "watched"), func(name string, isDir bool) bool {
+				if c.duringSync {
+					c.lose(t, recordPath)
+				}
+				return !isDir
+			})
 			logged := captureLog(t)
 			if err := OpenSyncFailureRecords(runtimeDir, storageRoot); err != nil {
 				t.Fatal(err)
 			}
-			recordPath := filepath.Join(runtimeDir, runtimeRecordName)
-			lose(t, recordPath)
-			if err := WriteFileAtomically(filepath.Join(root, "file"), []byte("content\n"), ".write-test-", root); err == nil {
-				t.Fatal("the write with a failed sync succeeded")
+			wantSyncs, wantFailure := 1, "synthetic sync failure"
+			if !c.duringSync {
+				c.lose(t, recordPath)
+				wantSyncs, wantFailure = 0, "cannot mark the sync of "
 			}
-			if err := SyncFailure(); err == nil {
-				t.Fatal("the process writes again although nothing recorded its failure")
+			if err := WriteFileAtomically(filepath.Join(root, "file"), []byte("content\n"), ".write-test-", root); err == nil || !strings.Contains(err.Error(), wantFailure) {
+				t.Fatalf("write = %v, want it to fail with %q", err, wantFailure)
+			}
+			if len(*syncs) != wantSyncs {
+				t.Fatalf("syncs = %+v, want %d", *syncs, wantSyncs)
+			}
+			if err := SyncFailure(); err == nil || !strings.Contains(err.Error(), wantFailure) {
+				t.Fatalf("SyncFailure() = %v, want %q although nothing recorded it", err, wantFailure)
 			}
 			lines := strings.Split(strings.TrimSuffix(logged.String(), "\n"), "\n")
 			if len(lines) != 3 || !strings.HasPrefix(lines[1], "ARS could not record its stopped writes in "+recordPath+" (") ||
