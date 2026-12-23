@@ -101,13 +101,16 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (SubmitResult,
 	// receipt. The reserved runtime-identity workspace is provisioned as tmpfs
 	// and is not host-backed by the submit path.
 
-	stage, stageErr := materializeExecutionInputs(custody, run, resolved.material)
+	stage, stageErr := materializeExecutionInputs(ctx, custody, run, resolved.material)
 	if stageErr != nil {
 		return SubmitResult{}, stageErr
 	}
 	authorityHandoff := buildResolvedExecutionAuthorityHandoff(run.authorityHandoff)
 	jobSpec := buildNomadJobSpec(run.nomadJobProjection(stage.mounts))
-	if err := custody.revalidateBeforeHandoff(); err != nil {
+	if err := custody.revalidateBeforeHandoff(ctx); err != nil {
+		if ctx.Err() != nil {
+			return SubmitResult{}, requestEndedSubmissionError()
+		}
 		return SubmitResult{}, &Error{
 			Status:  http.StatusInternalServerError,
 			Code:    codeSubmissionFailed,
@@ -135,6 +138,17 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (SubmitResult,
 		Status:           "submitted",
 		AuthorityHandoff: &authorityHandoff,
 	}, nil
+}
+
+// requestEndedSubmissionError answers a Submit whose request ended while ES was
+// staging or checking the run's files, normally because the caller left. ES
+// has sent nothing to Nomad by then.
+func requestEndedSubmissionError() *Error {
+	return &Error{
+		Status:  http.StatusServiceUnavailable,
+		Code:    codeSubmissionFailed,
+		Message: "the request ended before ES sent the run to Nomad, so no run was started: submit again",
+	}
 }
 
 func stagingClaimSubmissionError(_ error) *Error {

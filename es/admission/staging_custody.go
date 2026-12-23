@@ -2,6 +2,7 @@ package admission
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -828,110 +829,151 @@ func (custody *stagingCustody) openRegisteredDirectoryNode(relativePath string) 
 	return currentFD, currentNode, nil
 }
 
-type custodyDirectoryValidation struct {
+type custodyExpectedChild struct {
+	name string
 	node *custodyExpectedNode
-	path string
 }
 
-func (custody *stagingCustody) revalidateBeforeHandoff() error {
+// custodyHeldDirectory is one directory on the path from the claimed run root
+// down to where the handoff validation is: its name in its parent, its open
+// descriptor, its state when the validation entered it, and the directories
+// in it that the validation has not entered yet.
+type custodyHeldDirectory struct {
+	custodyExpectedChild
+	fd        int
+	entered   unix.Stat_t
+	remaining []custodyExpectedChild
+}
+
+// revalidateBeforeHandoff compares the whole staged tree with what this claim
+// registered. It walks down from the claimed run root and opens every
+// directory once, by its name in the parent it holds open, so its work grows
+// with the number of staged files and folders and not with their depth. It
+// holds one descriptor for each directory on the path it is on. It checks a
+// directory when it enters it, and again when it has checked everything below
+// it, so a change made in between is refused too. It stops at the next
+// directory once ctx has ended.
+func (custody *stagingCustody) revalidateBeforeHandoff(ctx context.Context) error {
 	if beforeStagingHandoffValidationForTest != nil {
 		beforeStagingHandoffValidationForTest(custody)
 	}
-	if err := custody.verifyVisibleRootIdentity(); err != nil {
+	rootFD, rootNode, err := custody.openRegisteredDirectoryNode("")
+	if err != nil {
 		return err
 	}
-	stack := []custodyDirectoryValidation{{node: custody.expectedRoot, path: ""}}
-	for len(stack) != 0 {
-		index := len(stack) - 1
-		current := stack[index]
-		stack = stack[:index]
-		currentFD, currentNode, err := custody.openRegisteredDirectoryNode(current.path)
-		if err != nil {
+	root := custodyExpectedChild{name: custody.rootName, node: rootNode}
+	path := []custodyHeldDirectory{{custodyExpectedChild: root, fd: rootFD}}
+	defer func() {
+		for _, directory := range path {
+			_ = unix.Close(directory.fd)
+		}
+	}()
+	if err := custody.revalidateDirectoryChildren(&path[0]); err != nil {
+		return err
+	}
+	for len(path) != 0 {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if currentNode != current.node {
-			_ = unix.Close(currentFD)
-			return fmt.Errorf("staging directory registration changed during handoff validation")
+		last := len(path) - 1
+		current := &path[last]
+		if count := len(current.remaining); count != 0 {
+			child := current.remaining[count-1]
+			current.remaining = current.remaining[:count-1]
+			childFD, err := custody.revalidateExpectedChildAt(current.fd, child.name, child.node)
+			if err != nil {
+				return err
+			}
+			path = append(path, custodyHeldDirectory{custodyExpectedChild: child, fd: childFD})
+			if err := custody.revalidateDirectoryChildren(&path[last+1]); err != nil {
+				return err
+			}
+			continue
 		}
-		children, validationErr := custody.revalidateDirectoryChildren(currentFD, current.node, current.path)
-		closeErr := unix.Close(currentFD)
-		if validationErr != nil {
-			return validationErr
+		parentFD := custody.parentFD
+		if last > 0 {
+			parentFD = path[last-1].fd
 		}
-		if closeErr != nil {
-			return closeErr
+		if err := custody.revalidateFinishedDirectory(parentFD, current); err != nil {
+			return err
 		}
-		stack = append(stack, children...)
+		path = path[:last]
+		if err := unix.Close(current.fd); err != nil {
+			return err
+		}
 	}
-	return nil
+	return custody.verifyVisibleRootIdentity()
 }
 
-func (custody *stagingCustody) revalidateDirectoryChildren(directoryFD int, expectedDirectory *custodyExpectedNode, parentPath string) ([]custodyDirectoryValidation, error) {
-	if !expectedDirectory.isDirectory() {
-		return nil, fmt.Errorf("staging expected tree contains a non-directory traversal node")
+// revalidateDirectoryChildren records the state of a directory the handoff
+// validation has just opened, compares its entries with the expected ones,
+// checks the files among them, and leaves the directories among them in
+// directory.remaining.
+func (custody *stagingCustody) revalidateDirectoryChildren(directory *custodyHeldDirectory) error {
+	if !directory.node.isDirectory() {
+		return fmt.Errorf("staging expected tree contains a non-directory traversal node")
 	}
-	var directoryBefore unix.Stat_t
-	if err := unix.Fstat(directoryFD, &directoryBefore); err != nil {
-		return nil, err
+	if err := unix.Fstat(directory.fd, &directory.entered); err != nil {
+		return err
 	}
-	if !custody.validExpectedIdentity(expectedDirectory.identity, custodyIdentityFromStat(directoryBefore)) {
-		return nil, fmt.Errorf("staging directory changed before handoff validation")
+	if !custody.validExpectedIdentity(directory.node.identity, custodyIdentityFromStat(directory.entered)) {
+		return fmt.Errorf("staging directory changed before handoff validation")
 	}
 
-	enumerationFD, err := platformOpenAtNoFollow(directoryFD, ".", unix.O_RDONLY|unix.O_DIRECTORY, 0, true)
+	enumerationFD, err := platformOpenAtNoFollow(directory.fd, ".", unix.O_RDONLY|unix.O_DIRECTORY, 0, true)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	var enumerationStat unix.Stat_t
 	if err := unix.Fstat(enumerationFD, &enumerationStat); err != nil {
 		_ = unix.Close(enumerationFD)
-		return nil, err
+		return err
 	}
-	if !platformStatSnapshotStable(directoryBefore, enumerationStat) ||
-		!custody.validExpectedIdentity(expectedDirectory.identity, custodyIdentityFromStat(enumerationStat)) {
+	if !platformStatSnapshotStable(directory.entered, enumerationStat) ||
+		!custody.validExpectedIdentity(directory.node.identity, custodyIdentityFromStat(enumerationStat)) {
 		_ = unix.Close(enumerationFD)
-		return nil, fmt.Errorf("staging directory changed before handoff validation")
+		return fmt.Errorf("staging directory changed before handoff validation")
 	}
 	stream := os.NewFile(uintptr(enumerationFD), "custody-directory")
 	if stream == nil {
 		_ = unix.Close(enumerationFD)
-		return nil, fmt.Errorf("open custody directory stream")
+		return fmt.Errorf("open custody directory stream")
 	}
-	children := make([]custodyDirectoryValidation, 0, len(expectedDirectory.children))
-	validationErr := validateExpectedDirectoryEntries(stream, expectedDirectory.children, func(name string, expected *custodyExpectedNode) error {
-		childFD, err := custody.revalidateExpectedChildAt(directoryFD, name, expected)
-		if err != nil {
-			return err
+	validationErr := validateExpectedDirectoryEntries(stream, directory.node.children, func(name string, expected *custodyExpectedNode) error {
+		if expected.isDirectory() {
+			directory.remaining = append(directory.remaining, custodyExpectedChild{name: name, node: expected})
+			return nil
 		}
-		if childFD >= 0 {
-			if err := unix.Close(childFD); err != nil {
-				return err
-			}
-			childPath := name
-			if parentPath != "" {
-				childPath = parentPath + "/" + name
-			}
-			children = append(children, custodyDirectoryValidation{node: expected, path: childPath})
-		}
-		return nil
+		_, err := custody.revalidateExpectedChildAt(directory.fd, name, expected)
+		return err
 	})
 	closeStreamErr := stream.Close()
 	if validationErr != nil {
-		return nil, validationErr
+		return validationErr
 	}
-	if closeStreamErr != nil {
-		return nil, closeStreamErr
-	}
+	return closeStreamErr
+}
 
-	var directoryAfter unix.Stat_t
-	if err := unix.Fstat(directoryFD, &directoryAfter); err != nil {
-		return nil, err
+// revalidateFinishedDirectory checks a directory again after everything below
+// it was checked: it has not changed since the validation entered it, and its
+// name in the parent still leads to it.
+func (custody *stagingCustody) revalidateFinishedDirectory(parentFD int, directory *custodyHeldDirectory) error {
+	var finished unix.Stat_t
+	if err := unix.Fstat(directory.fd, &finished); err != nil {
+		return err
 	}
-	if !platformStatSnapshotStable(directoryBefore, directoryAfter) ||
-		!custody.validExpectedIdentity(expectedDirectory.identity, custodyIdentityFromStat(directoryAfter)) {
-		return nil, fmt.Errorf("staging directory changed during handoff validation")
+	if !platformStatSnapshotStable(directory.entered, finished) ||
+		!custody.validExpectedIdentity(directory.node.identity, custodyIdentityFromStat(finished)) {
+		return fmt.Errorf("staging directory changed during handoff validation")
 	}
-	return children, nil
+	var visible unix.Stat_t
+	if err := unix.Fstatat(parentFD, directory.name, &visible, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	if !sameCustodyObject(directory.node.identity, custodyIdentityFromStat(visible)) {
+		return fmt.Errorf("staging directory was replaced during handoff validation")
+	}
+	return nil
 }
 
 type directoryEntryReader interface {
@@ -1389,9 +1431,13 @@ func operationalStageParentIdentityMatches(identity, anchor custodyIdentity, own
 		sameCustodyRecordedMode(identity.Mode, anchor.Mode) && identity.UID == owner.UID && identity.GID == owner.GID
 }
 
+// measureOperationalStage checks and describes the stage of a keyed submit,
+// which has no mounts: at most eight files and folders. It finishes the check
+// even when the request has ended, because the keyed handoff decides itself
+// what an ended request means for its claim.
 func measureOperationalStage(c *stagingCustody, material resolvedExecutionMaterial, original [32]byte,
 	run string, intent, project [32]byte, parentLinks *uint64, sync bool) ([]byte, error) {
-	if c == nil || c.rootFD < 0 || run != c.runID || parentLinks == nil || !sync && *parentLinks == 0 || c.revalidateBeforeHandoff() != nil {
+	if c == nil || c.rootFD < 0 || run != c.runID || parentLinks == nil || !sync && *parentLinks == 0 || c.revalidateBeforeHandoff(context.Background()) != nil {
 		return nil, errPrivateReplayUnavailable
 	}
 	entries := []operationalStageEntry{
@@ -1439,7 +1485,7 @@ func measureOperationalStage(c *stagingCustody, material resolvedExecutionMateri
 	}
 	var finalRoot unix.Stat_t
 	finalParent, err := qualifyOperationalStageParent(c.stagingRoot, c.parentIdentity, c.owner)
-	if err != nil || c.revalidateBeforeHandoff() != nil || unix.Fstat(c.rootFD, &finalRoot) != nil ||
+	if err != nil || c.revalidateBeforeHandoff(context.Background()) != nil || unix.Fstat(c.rootFD, &finalRoot) != nil ||
 		!platformStatSnapshotStable(root, finalRoot) || !platformStatSnapshotStable(parent, finalParent) {
 		return nil, errPrivateReplayUnavailable
 	}

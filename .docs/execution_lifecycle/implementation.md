@@ -688,6 +688,7 @@ Cancel path:
   - read-only mounts only
   - absolute cleaned target paths
   - target paths under `/execution/mounts`
+  - target paths of at most 1,024 bytes, in names of at most 255 bytes
   - no overlapping mount targets
 - Submit resolution validates mount archives before freeze. For each mount
   artifact it:
@@ -704,7 +705,11 @@ Cancel path:
   - validates regular-body declared size against the 8 MiB per-mount and
     32 MiB aggregate body budgets before creating a checked allocation size
   - preserves PAX local-header and GNU long-name support under the stream
-    budget, without a separate 4096-entry or 4096-byte-name rule
+    budget
+  - refuses a path of more than 64 names or a name of more than 255 bytes
+    before the namespace ledger sees it, and stops at the entry that brings
+    all mounts of the request above 4,096 files and folders; the ledger's
+    probe says how many of them each entry creates
   - validates entry types and archive-relative paths before transferring file
     contents into private material
 - Post-freeze mount materialization does not parse gzip or tar. It:
@@ -809,7 +814,13 @@ Staging custody and retention visible in code:
   identity descriptor separate, opens a fresh independent no-follow open-file
   description at `"."`, proves the fresh description identifies the expected
   directory, and uses that fresh description directly as the enumeration
-  stream. It rejects missing, duplicate, malformed, or unexpected names and
+  stream. `revalidateBeforeHandoff` walks down the tree with a stack of held
+  directories, one for each level of its current path, and opens each child
+  directory by name from its held parent. It never resolves a path from the
+  root again, so the walk is linear in the staged objects. On the way back it
+  compares each directory with the state recorded on entry and with its name
+  in the parent (`revalidateFinishedDirectory`). It rejects missing,
+  duplicate, malformed, or unexpected names and
   rechecks every expected child's no-follow type, device, retained identity,
   owner/group, mode, and link-count policy. Construction is linear in traversed
   path-segment occurrences; retained variable data is linear in unique
@@ -824,6 +835,13 @@ Staging custody and retention visible in code:
 - Payload, runtime-support, trust, and mount descendants are created through
   the held descriptor. Direct staging `MkdirAll`, `WriteFile`, path-separated
   `Lstat`/`Lchown`/`Chmod`, and post-hoc `EvalSymlinks` containment are not used.
+- Mount staging asks the request context before each entry, and the handoff
+  revalidation before each step into or out of a directory. Once the context
+  has ended, Submit returns `requestEndedSubmissionError` without a further
+  file, trust read or Nomad request. The keyed path's stage measurement runs
+  the revalidation to its end instead: a keyed stage has no mounts, so it is
+  small, and the keyed handoff decides itself what an ended request means for
+  its claim.
 - Every post-claim return retains the visible run root. Failed or partial
   materialization, ambiguous or successful registration, all lifecycle states,
   and all retained-result outcomes have the same retention consequence.

@@ -170,8 +170,8 @@ func TestResolvedExecutionPlanPostFreezeConsumerGuardrails(t *testing.T) {
 	}
 	mountSource := mustReadAdmissionSource(t, "mounts.go")
 	mountParserSource := admissionSourceSection(t, mountSource, "func validateRuntimeMountArchive", "func materializeValidatedMountEntries")
-	assertAdmissionFoundationOmitsAll(t, "governed mount parser candidate-only limits", mountParserSource,
-		"maxRuntimeMountEntries", "maxRuntimeMountEntryName", "make([]byte, int(header.Size))",
+	assertAdmissionFoundationOmitsAll(t, "governed mount parser body allocation", mountParserSource,
+		"make([]byte, int(header.Size))",
 	)
 
 	mountFile := mustParseAdmissionSource(t, "mounts.go")
@@ -8918,6 +8918,7 @@ es/admission/staging_custody.go:stagingCustody.openRegisteredDirectoryNode
 es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff
 es/admission/staging_custody.go:stagingCustody.revalidateDirectoryChildren
 es/admission/staging_custody.go:stagingCustody.revalidateExpectedChildAt
+es/admission/staging_custody.go:stagingCustody.revalidateFinishedDirectory
 es/admission/staging_custody.go:stagingCustody.validExpectedIdentity
 es/admission/staging_custody.go:stagingCustody.verifyRootIdentity
 es/admission/staging_custody.go:stagingCustody.verifyVisibleRootIdentity
@@ -8934,6 +8935,7 @@ es/admission/submit.go:Service.Submit#post-freeze
 es/admission/submit.go:buildNomadJobSpec
 es/admission/submit.go:nomadClient.submitJob
 es/admission/submit.go:nomadTaskMeta
+es/admission/submit.go:requestEndedSubmissionError
 es/admission/submit.go:stagingClaimSubmissionError
 `),
 		external: planInventoryOccurrences(`
@@ -8941,7 +8943,7 @@ builtin.append 17
 builtin.copy 3
 builtin.delete 1
 builtin.len 34
-builtin.make 12
+builtin.make 11
 bytes:bytes.NewReader 1
 crypto/rand:crypto/rand.Read 1
 crypto/subtle:crypto/subtle.ConstantTimeCompare 1
@@ -8954,11 +8956,11 @@ errors:errors.Join 4
 execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
 fmt:fmt.Errorf 115
 fmt:fmt.Sprintf 3
-golang.org/x/sys/unix:golang.org/x/sys/unix.Close 57
+golang.org/x/sys/unix:golang.org/x/sys/unix.Close 56
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fchmod 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fchown 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fstat 25
-golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatat 8
+golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatat 9
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatfs 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fsync 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Getfsstat 2
@@ -9002,12 +9004,15 @@ strings:strings.TrimPrefix 3
 strings:strings.TrimSpace 8
 `),
 		dynamic: planInventoryOccurrences(`
+es/admission/mounts.go:materializeValidatedMountEntries->context:(context.Context).Err 1
 es/admission/mounts.go:materializeValidatedRuntimeMounts-><builtin>:(error).Error 1
+es/admission/mounts.go:materializeValidatedRuntimeMounts->context:(context.Context).Err 1
 es/admission/nomad_access.go:nomadClient.verifyAccessControl->io:(io.Closer).Close 2
 es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot->call-through-failAfterCreation 10
 es/admission/staging_custody.go:stagingCustody.ensureDirectory->call-through-beforeStagingChildRegistrationStatForTest 1
 es/admission/staging_custody.go:stagingCustody.ensureDirectory->reviewed-package-global.beforeStagingChildRegistrationStatForTest 2
 es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff->call-through-beforeStagingHandoffValidationForTest 1
+es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff->context:(context.Context).Err 1
 es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff->reviewed-package-global.beforeStagingHandoffValidationForTest 2
 es/admission/staging_custody.go:stagingCustody.writeFileWithHookAndParentMode->call-through-afterCreate 1
 es/admission/staging_custody.go:stagingCustody.writeFileWithHookAndParentMode->call-through-beforeStagingChildRegistrationStatForTest 1
@@ -9015,12 +9020,14 @@ es/admission/staging_custody.go:stagingCustody.writeFileWithHookAndParentMode->r
 es/admission/staging_custody.go:validateExpectedDirectoryEntries->call-through-validateExpected 1
 es/admission/staging_custody.go:validateExpectedDirectoryEntries->execution-substrate/es/admission:(execution-substrate/es/admission.directoryEntryReader).ReadDir 1
 es/admission/staging_custody.go:validateExpectedDirectoryEntries->io/fs:(io/fs.DirEntry).Name 1
+es/admission/submit.go:Service.Submit#post-freeze->context:(context.Context).Err 1
 es/admission/submit.go:Service.Submit#post-freeze->reviewed-trust-recheck.recheckTrustBeforeRegister 1
 es/admission/submit.go:nomadClient.submitJob->io:(io.Closer).Close 1
 `),
 		closures: planInventoryWords(`
 es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot:func-literal
 es/admission/staging_custody.go:openQualifiedDirectoryClean:func-literal
+es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff:func-literal
 es/admission/staging_custody.go:stagingCustody.revalidateDirectoryChildren:func-literal
 es/admission/staging_custody.go:stagingCustody.revalidateExpectedChildAt:func-literal
 es/admission/submit.go:Service.Submit#post-freeze:func-literal
@@ -9063,7 +9070,7 @@ builtin.append 20
 builtin.copy 3
 builtin.delete 1
 builtin.len 57
-builtin.make 14
+builtin.make 13
 bytes:bytes.Equal 1
 bytes:bytes.NewReader 1
 bytes:bytes.Split 1
@@ -9078,11 +9085,11 @@ errors:errors.Join 4
 execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
 fmt:fmt.Errorf 139
 fmt:fmt.Sprintf 4
-golang.org/x/sys/unix:golang.org/x/sys/unix.Close 57
+golang.org/x/sys/unix:golang.org/x/sys/unix.Close 56
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fchmod 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fchown 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fstat 25
-golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatat 8
+golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatat 9
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fsync 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Major 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Minor 1
@@ -10959,7 +10966,7 @@ func TestResourceAndFilesystemCustodySourceGuardrails(t *testing.T) {
 	custodySource := mustReadAdmissionSource(t, "staging_custody.go")
 	assertAdmissionFoundationContainsAll(t, "retained custody and no pathname cleanup", custodySource,
 		"type custodyExpectedNode struct", "children map[string]*custodyExpectedNode", "expectedRoot", "*custodyExpectedNode", "strings.Clone(component)", "strings.Clone(name)",
-		"func (custody *stagingCustody) revalidateBeforeHandoff", "stack := []custodyDirectoryValidation", "func validateExpectedDirectoryEntries", "reader.ReadDir(1)", "maximumObserved := len(expectedChildren) + 1",
+		"func (custody *stagingCustody) revalidateBeforeHandoff", "path := []custodyHeldDirectory", "func validateExpectedDirectoryEntries", "reader.ReadDir(1)", "maximumObserved := len(expectedChildren) + 1",
 	)
 	assertAdmissionFoundationOmitsAll(t, "hierarchical expected tree has no cumulative-path index", custodySource,
 		"nodes map[string]custodyIdentity", "map[string]custodyIdentity", "custody.nodes", "expectedPaths", "expectedByPath",
@@ -10977,18 +10984,22 @@ func TestResourceAndFilesystemCustodySourceGuardrails(t *testing.T) {
 	)
 	directoryValidationSource := admissionSourceSection(t, custodySource, "func (custody *stagingCustody) revalidateDirectoryChildren", "type directoryEntryReader interface")
 	assertAdmissionFoundationContainsAll(t, "fresh independent directory enumeration", directoryValidationSource,
-		"unix.Fstat(directoryFD, &directoryBefore)",
-		"enumerationFD, err := platformOpenAtNoFollow(directoryFD, \".\", unix.O_RDONLY|unix.O_DIRECTORY, 0, true)",
+		"unix.Fstat(directory.fd, &directory.entered)",
+		"enumerationFD, err := platformOpenAtNoFollow(directory.fd, \".\", unix.O_RDONLY|unix.O_DIRECTORY, 0, true)",
 		"stream := os.NewFile(uintptr(enumerationFD), \"custody-directory\")",
-		"unix.Fstat(directoryFD, &directoryAfter)",
+		"unix.Fstat(directory.fd, &finished)",
 	)
 	assertAdmissionFoundationOmitsAll(t, "enumeration cannot share the identity descriptor cursor", directoryValidationSource,
-		"unix.Dup(directoryFD)", "unix.Dup(enumerationFD)", "ReadDir(-1)",
+		"unix.Dup(", "ReadDir(-1)",
 	)
 	revalidationSource := admissionSourceSection(t, custodySource, "func (custody *stagingCustody) revalidateBeforeHandoff", "func (custody *stagingCustody) revalidateDirectoryChildren")
 	assertAdmissionFoundationContainsAll(t, "iterative expected-tree validation", revalidationSource,
-		"stack := []custodyDirectoryValidation", "for len(stack) != 0", "stack = append(stack, children...)",
+		"path := []custodyHeldDirectory", "for len(path) != 0", "path = append(path, custodyHeldDirectory{",
+		"custody.revalidateExpectedChildAt(current.fd, child.name, child.node)",
 	)
+	if opened := strings.Count(revalidationSource, "openRegisteredDirectoryNode("); opened != 1 {
+		t.Fatalf("handoff validation resolves %d paths from the run root, want only the run root itself: a path resolved again for each directory costs the square of the depth", opened)
+	}
 	resultsSource := mustReadAdmissionSource(t, "results.go")
 	assertAdmissionFoundationOmitsAll(t, "retained result path fallbacks", resultsSource,
 		"filepath.Walk", "filepath.WalkDir", "os.Lstat", "os.Rename(", "os.CreateTemp", "unix.Linkat",
@@ -11044,7 +11055,7 @@ func TestResourceAndFilesystemCustodySourceGuardrails(t *testing.T) {
 		"maybeCleanupSuccessfulStageRoot", "representsUnambiguousSuccessfulCompletion", "openClaimedStagingCustody", "custody.cleanup()", "StagingRootDir",
 	)
 	submitSource := mustReadAdmissionSource(t, "submit.go")
-	assertAdmissionFoundationContainsAll(t, "submit closes and retains custody", submitSource, "_ = custody.close()", "custody.revalidateBeforeHandoff()")
+	assertAdmissionFoundationContainsAll(t, "submit closes and retains custody", submitSource, "_ = custody.close()", "custody.revalidateBeforeHandoff(ctx)")
 	assertAdmissionFoundationOmitsAll(t, "submit has no whole-root cleanup", submitSource, "custody.cleanup()", "custody.retain()", "submission failed and staged execution cleanup failed")
 
 	darwinSource := mustReadAdmissionSource(t, "staging_custody_darwin.go")

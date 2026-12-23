@@ -1175,7 +1175,9 @@ compressed byte-radix constructor, probe, constant-size commit plan, commit,
 and optional work ledger. Work counters are attached to actual production
 comparison, lookup, allocation, and commit sites. The exact reachable suite
 covers namespace/error semantics, 32,768 EOF-terminated empty headers at the
-16-MiB boundary, parser-reachable PAX/GNU deep and shared-prefix names, and
+16-MiB boundary with the 4,096 file-and-folder limit raised for the
+measurement, PAX/GNU names at the deepest path and longest names ES admits,
+their refusal above that, shared-prefix names, and
 separately labeled dependency refusals above the pinned reader's hidden
 special-file limit.
 

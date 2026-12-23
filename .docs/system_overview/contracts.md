@@ -919,7 +919,9 @@ workload as written. Each `argv` element and each mount `target_path` must
 also be in Unicode Normalization Form C, hold only code points assigned in
 the Unicode version of ES's normalization tables and not begin with a byte
 order mark, because Nomad's client would pass it on in another form
-(`.docs/execution_lifecycle/contracts.md`).
+(`.docs/execution_lifecycle/contracts.md`). Each `argv` element, and each `env`
+key with its equals sign and value, is at most 131,071 bytes, the most Linux
+starts a program with.
 
 Current runtime-profile annotation:
 
@@ -1117,10 +1119,12 @@ Current successful response shapes:
   - absolute
   - already cleaned
   - under `/execution/mounts`
+  - at a target path of at most 1,024 bytes, in names of at most 255 bytes
   - non-overlapping
   - at a target path the artifact declares in its signed `mount_targets`; an artifact that declares none admits no caller mount
 - Caller environment keys are limited to portable names that the artifact declares in its signed `environment_variables` and that ES does not reserve; an empty list admits none (`.docs/execution_lifecycle/contracts.md`, section 5).
 - Each runtime mount artifact is revalidated through ARS and runtime-trust enforcement before staging.
+- All mounts of a request together hold at most 4,096 files and folders, and a path in a mount archive has at most 64 names of at most 255 bytes (`.docs/execution_lifecycle/contracts.md`, "Tranche A resource and filesystem custody contract").
 - Once ES exclusively creates `execution.staging_root_dir/<run_id>/`, every
   post-claim outcome retains that visible root: failed or partial Submit,
   ambiguous or accepted registration, terminal success or failure,

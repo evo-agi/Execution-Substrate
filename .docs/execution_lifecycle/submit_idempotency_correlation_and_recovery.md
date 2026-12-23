@@ -524,7 +524,8 @@ and trust presence/bytes are mandatory additional effect-shaping checks; they
 do not add model categories or change its masks. The builder applies the
 existing aggregate captured-material budget first. It revalidates each
 already captured compressed mount sequentially with the existing governed
-mount parser and the same per-mount and aggregate body/stream limits, and
+mount parser and the same per-mount and aggregate body/stream limits and shared
+file-and-folder limit, and
 compares ordered parsed names, kinds, full normalized modes, content lengths
 and bytes. It does not refetch, reread signed evidence, write staging, invent
 a signed digest, run a third archive interpreter, or reinterpret a stored name

@@ -619,7 +619,6 @@ func TestFilesystemAndResourceCustodyDocsContract(t *testing.T) {
 	assertContainsAll(t, "Tranche A lifecycle contract", contracts,
 		"### Tranche A resource and filesystem custody contract",
 		"reads at most effective-limit-plus-one",
-		"no separate ES entry-count or resolved-name-length limit",
 		"There is no claim marker, cleanup eligibility state, mutation/adoption reopening path",
 		"bounded pre-handoff enumeration above is operation-local completeness validation only",
 		"`openStagingTree` to reopen a retained root read-only",
@@ -728,6 +727,110 @@ func TestFilesystemAndResourceCustodyDocsContract(t *testing.T) {
 	)
 }
 
+// TestMountAndRequestStringLimitsAreDocumented pins the limits on a request's
+// strings and mounts, how ES checks a staged tree, and what ES does once a
+// request has ended. The numbers are the ones es/admission enforces; its tests
+// spell them out too.
+func TestMountAndRequestStringLimitsAreDocumented(t *testing.T) {
+	for _, page := range []struct {
+		path      string
+		sentences []string
+	}{
+		{path: ".docs/execution_lifecycle/contracts.md", sentences: []string{
+			"Each `argv` element and each environment entry (the key, an equals sign and the value) is at most 131,071 bytes, the longest single argument or environment entry with which Linux starts a program (`MAX_ARG_STRLEN`, 32 pages of 4 KiB, less the closing NUL).",
+			"ES refuses a longer one with `400 invalid_request` before anything is staged or sent, because Nomad would take the run and it could never start.",
+			"Larger data goes in a mount.",
+			"each target path at most 1,024 bytes long, and each name in it at most 255 bytes, the longest name Linux creates.",
+			"The whole path is held far below the 4,095 bytes Linux takes, because Docker creates the target below the container's root folder on the host, whose own path counts too, and the workload opens files below the target.",
+			"Each expected child is then checked descriptor-relative and no-follow for type, device, retained identity, owner/group, mode, and link-count policy.",
+			"The revalidation walks down from the run root and opens each directory by its name in the parent it still holds, never again from the root, so its work is linear in the staged files and folders however deep they are.",
+			"It holds one descriptor for each directory on its current path and none for siblings.",
+			"When everything below a directory is checked, it checks the directory again: the directory's state is the one recorded on entry, and its name in the parent still leads to it.",
+			"The visible run root and staging root are checked before the walk and after it.",
+			"Missing, replaced, malformed, duplicate, unexpected, symlink, special-file, or cross-device state fails closed before Nomad without changing the entry.",
+			"| files and folders of all mounts | 4,096 aggregate | each archive entry, and each folder that only an entry's path names, as its header is read; an entry that names a folder again counts once more |",
+			"| one path in a mount archive | 64 names; 255 bytes per name | the entry's cleaned name, before anything is recorded for it |",
+			"PAX local headers and GNU long names remain supported under that stream budget.",
+			"ES stages every file and folder of a mount on its own, and syncs each file, so the bytes of an archive do not bound its work: headers compress to almost nothing.",
+			"The file-and-folder limit does.",
+			"All mounts of a request share it, and an archive mounted at two targets counts twice, because ES stages it twice.",
+			"4,096 comes from a measurement: ES staged that many files in 1 to 3 seconds on a disk that creates and syncs an empty file in 0.2 milliseconds.",
+			"That is within 5 seconds, the `http.write_timeout_seconds` of the generated configurations, after which the caller gets no answer.",
+			"A disk that syncs files more slowly takes longer.",
+			"A larger tree is mounted as one archive file inside the mount, which the workload unpacks.",
+			"The 64-name limit bounds the folders ES opens on the way to one entry and the descriptors the handoff revalidation holds.",
+			"A name over 255 bytes cannot be created on Linux at all.",
+			"ES refuses an archive over one of these limits with `409 mount_artifact_invalid`, at the first entry that breaks it, before it claims a run root.",
+			"The message names the limit and what to change.",
+			"Zero remaining aggregate regular-body budget still permits directories and empty regular files when compressed and whole-stream budgets remain available; any positive regular-file body is rejected before allocation.",
+			"Limits are checked before unsafe allocation or accumulation.",
+			"All mounts of one submission together hold at most 4,096 files and folders, and a path in a mount archive at most 64 names of at most 255 bytes.",
+			"No global concurrency/capacity budget is selected.",
+			"Oversize material, unstable files, invalid roots, unavailable filesystem capabilities, malformed archives and unsafe links now reject.",
+			"| Request ended before ES sent the run to Nomad | `503` | `submission_failed` |",
+			"| The request ended while ES staged or checked the run's files | `503` | `submission_failed` | `the request ended before ES sent the run to Nomad, so no run was started: submit again` |",
+			"A request ends when its caller closes the connection, for example at the caller's own time limit.",
+			"ES's `http.read_timeout_seconds` and `http.write_timeout_seconds` do not end it.",
+			"Once it has ended, ES stages no further mount entry and checks no further directory, reads no further trust model and sends nothing to Nomad.",
+			"The run root stays, like that of every other failed submission.",
+			"This structural repair preserves repeated directories, implicit-parent completion, normalized-alias behavior, duplicate/file-directory/ancestor refusals, entry order, and all existing compressed, body, aggregate, and complete decompressed-stream limits.",
+			"The ledger also says how many files and folders a name creates, which is what the file-and-folder limit in section 6 counts, so ES keeps no second index for it.",
+			"Reachable PAX/GNU deep/shared-prefix fixtures and the exact 32,768-header EOF boundary instrument real production probe, comparison, lookup, allocation, and commit sites.",
+			"The pinned Go `archive/tar` reader's 1-MiB hidden special-file processing limit is inherited dependency behavior.",
+			"ES's own limits on a path's names, a name's bytes and the files and folders of all mounts are separate and lower, and dependency refusal is not radix coverage.",
+		}},
+		{path: ".docs/execution_lifecycle/es_execution_admission_model.md", sentences: []string{
+			"The exact reachable suite covers namespace/error semantics, 32,768 EOF-terminated empty headers at the 16-MiB boundary with the 4,096 file-and-folder limit raised for the measurement, PAX/GNU names at the deepest path and longest names ES admits, their refusal above that, shared-prefix names, and separately labeled dependency refusals above the pinned reader's hidden special-file limit.",
+		}},
+		{path: ".docs/execution_lifecycle/implementation.md", sentences: []string{
+			"target paths of at most 1,024 bytes, in names of at most 255 bytes",
+			"preserves PAX local-header and GNU long-name support under the stream budget",
+			"refuses a path of more than 64 names or a name of more than 255 bytes before the namespace ledger sees it, and stops at the entry that brings all mounts of the request above 4,096 files and folders; the ledger's probe says how many of them each entry creates",
+			"Revalidation keeps a directory's identity descriptor separate, opens a fresh independent no-follow open-file description at `\".\"`, proves the fresh description identifies the expected directory, and uses that fresh description directly as the enumeration stream.",
+			"`revalidateBeforeHandoff` walks down the tree with a stack of held directories, one for each level of its current path, and opens each child directory by name from its held parent.",
+			"It never resolves a path from the root again, so the walk is linear in the staged objects.",
+			"On the way back it compares each directory with the state recorded on entry and with its name in the parent (`revalidateFinishedDirectory`).",
+			"It rejects missing, duplicate, malformed, or unexpected names and rechecks every expected child's no-follow type, device, retained identity, owner/group, mode, and link-count policy.",
+			"Mount staging asks the request context before each entry, and the handoff revalidation before each step into or out of a directory.",
+			"Once the context has ended, Submit returns `requestEndedSubmissionError` without a further file, trust read or Nomad request.",
+			"The keyed path's stage measurement runs the revalidation to its end instead: a keyed stage has no mounts, so it is small, and the keyed handoff decides itself what an ended request means for its claim.",
+		}},
+		{path: ".docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md", sentences: []string{
+			"It revalidates each already captured compressed mount sequentially with the existing governed mount parser and the same per-mount and aggregate body/stream limits and shared file-and-folder limit, and compares ordered parsed names, kinds, full normalized modes, content lengths and bytes.",
+		}},
+		{path: ".docs/standing_rules/execution_admission_and_custody.md", sentences: []string{
+			"**Bounded material and custody rules:** `:prepare` and `:submit` request bodies, dependency JSON and admission-policy payloads are each limited to 256 KiB; primary Submit payload to 32 MiB, the most ARS stores as one blob; per-mount compressed transport and extracted regular-file bodies to 8 MiB, with 32 MiB aggregate limits for each; complete decompressed tar streams to 16 MiB per mount and 64 MiB aggregate, including headers and trailing bytes; all mounts together to 4,096 files and folders, and each path in a mount archive to 64 names of at most 255 bytes; runtime support to one stable no-follow regular file of at most 32 MiB; normalized Vault and selected system CA inputs to 256 KiB each, with a combined bundle limit of 524,289 bytes.",
+			"Each observation is processed immediately and validation stops after at most the expected-child count plus one observed entry, so it never materializes or sorts the complete untrusted directory inventory.",
+			"The validation opens each directory from its held parent, never again from the root, so its work is linear in the staged objects however deep they are, and it holds one descriptor for each level of its current path.",
+			"These are structural bounds, not exact Go heap, allocator, stack, descriptor, RSS, or secure-erasure claims.",
+			"Each expected object's no-follow identity and policy is revalidated, and each directory is checked once more after everything below it.",
+			"The complete decompressed tar stream is additionally bounded to 16 MiB per mount and 64 MiB aggregate before `archive/tar` parsing so headers, PAX/GNU extension records, names, padding, bodies, end records, and trailing decompressed bytes share one budget.",
+			"All mounts of a request together hold at most 4,096 files and folders, counting folders that only a path names, and an entry that names a folder again once more.",
+			"A path in a mount archive has at most 64 names of at most 255 bytes.",
+			"A change to this work keeps staging and handoff validation linear in the files and folders, and bounds any new cost that grows with depth.",
+			"A mount target is at most 1,024 bytes long, in names of at most 255 bytes.",
+			"One `argv` element, and one environment key with its equals sign and value, is at most 131,071 bytes, the most Linux starts a program with.",
+			"ES stops staging and checking once the request has ended, and then starts no run.",
+			"It retains existing namespace/error precedence and the 16/64-MiB complete decompressed- stream budgets, and counts the files and folders each name creates for the 4,096 limit above.",
+			"Reachable PAX/GNU and 32,768-header EOF cases exercise production probe/commit counters.",
+			"The pinned `archive/tar` implementation's 1-MiB hidden special-file processing ceiling is dependency behavior; ES's own limits on names and entries are lower.",
+		}},
+		{path: ".docs/system_overview/contracts.md", sentences: []string{
+			"Each `argv` element and each mount `target_path` must also be in Unicode Normalization Form C, hold only code points assigned in the Unicode version of ES's normalization tables and not begin with a byte order mark, because Nomad's client would pass it on in another form (`.docs/execution_lifecycle/contracts.md`).",
+			"Each `argv` element, and each `env` key with its equals sign and value, is at most 131,071 bytes, the most Linux starts a program with.",
+			"at a target path of at most 1,024 bytes, in names of at most 255 bytes",
+			"All mounts of a request together hold at most 4,096 files and folders, and a path in a mount archive has at most 64 names of at most 255 bytes (`.docs/execution_lifecycle/contracts.md`, \"Tranche A resource and filesystem custody contract\").",
+		}},
+	} {
+		assertContainsAll(t, page.path, compactText(mustRead(t, page.path)), page.sentences...)
+	}
+	for _, page := range []string{".docs/execution_lifecycle/contracts.md", ".docs/execution_lifecycle/implementation.md", ".docs/standing_rules/execution_admission_and_custody.md"} {
+		assertContainsNone(t, page, compactText(mustRead(t, page)),
+			"no separate ES entry-count", "no separate ES 4096-entry", "without a separate 4096-entry", "no new ES mount entry", "without adding an ES name or entry cap",
+		)
+	}
+}
+
 func TestESExecutionAdmissionModelFinalAuditRepairContract(t *testing.T) {
 	custody := standingRuleSection(t, standingAdmissionRulesPath, pairedRootCustodyHeading)
 	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
@@ -758,7 +861,6 @@ func TestESExecutionAdmissionModelFinalAuditRepairContract(t *testing.T) {
 		"Two missing roots under the same deepest existing object",
 		"never turn a topology failure into Nomad fallback",
 		"one invocation-local iterative compressed byte-radix ledger",
-		"dependency behavior, not an ES resolved-name or entry-count policy",
 	)
 	assertContainsAll(t, "execution-root configuration contract and pending acceptance", configuration,
 		"lexical separation is only an early non-mutating configuration check, not physical proof",

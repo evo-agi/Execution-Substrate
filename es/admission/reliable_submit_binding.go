@@ -353,6 +353,7 @@ func bindingMountsValid(resolved resolvedExecution) bool {
 		return false
 	}
 	var totalCompressed, totalBody, totalStream int64
+	remainingEntries := maxRuntimeMountEntries
 	targets := make([]string, 0, len(resolved.plan.mounts))
 	for index, mount := range resolved.plan.mounts {
 		archive := resolved.material.mounts[index]
@@ -373,13 +374,14 @@ func bindingMountsValid(resolved resolvedExecution) bool {
 		}
 		parsed, body, stream, err := validateRuntimeMountArchiveWithinBudgets(
 			archive.compressedBytes, maxRuntimeMountBytes, maxRuntimeMountTotalBytes-totalBody,
-			maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes-totalStream, nil,
+			maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes-totalStream, remainingEntries, nil,
 		)
 		if err != nil || len(parsed.entries) != len(archive.entries) {
 			return false
 		}
 		totalBody += body
 		totalStream += stream
+		remainingEntries -= parsed.countedEntries
 		for entryIndex, expected := range parsed.entries {
 			captured := archive.entries[entryIndex]
 			if captured.name != expected.name || captured.directory != expected.directory || captured.mode != expected.mode ||

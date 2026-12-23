@@ -579,6 +579,7 @@ object or scheduler handoff.
 - If `mode` is present, it must be `sync` or `async`.
 - `invocation.output_id`, every `argv` element, every environment key and value, and every mount target path must not contain `${`, `%{` or a NUL byte. Nomad's client evaluates `${...}` and `%{...}` in each string of a task's driver configuration as an HCL template (with node attributes, node metadata, the task environment and a set of functions), rewrites the escapes `$${` and `%%{`, and replaces `${name}` in environment and meta values; no process can receive a NUL byte. ES refuses such a request with `400 invalid_request` before anything is staged or sent, so the workload receives exactly the strings ES admitted. Other control bytes are passed on as written.
 - Every `argv` element and every mount target path must also be in Unicode Normalization Form C, must hold only code points that are assigned in the Unicode version of ES's normalization tables (today 15.0.0), and must not begin with a byte order mark (U+FEFF). Nomad's client parses each string of a task's driver configuration with HCL, which drops a byte order mark at the start of a string and holds every string in Normalization Form C, so it would pass such a string on in another form than ES admitted, and two mount targets that differ only in normal form would be one path for the container. A string that holds only assigned code points and is in Normalization Form C stays unchanged under every later version of the normalization tables. ES refuses such a request with `400 invalid_request` before anything is staged or sent. Environment keys and values and `invocation.output_id` are not parsed that way and are not held to this rule.
+- Each `argv` element and each environment entry (the key, an equals sign and the value) is at most 131,071 bytes, the longest single argument or environment entry with which Linux starts a program (`MAX_ARG_STRLEN`, 32 pages of 4 KiB, less the closing NUL). ES refuses a longer one with `400 invalid_request` before anything is staged or sent, because Nomad would take the run and it could never start. Larger data goes in a mount.
 - The artifact's signed runtime interface, `claims.admission.execution.runtime` in the aggregate evidence, is the only source of what a caller may set in `invocation.env` or mount through `invocation.mounts`. Neither the request nor ES configuration widens it. ES applies the rules below in the shared admission path, so `:prepare`, `:submit` and every other path that admits a request apply them alike.
 - Every environment key must be a portable name: an ASCII letter or underscore, followed by ASCII letters, digits and underscores. A key outside that form could carry an equals sign, which ends the name in the environment string the container receives, so a key such as `VAULT_ADDR=x` would set a reserved variable.
 - Environment keys must not use reserved keys, whether or not the artifact declares them. ES matches reserved keys with ASCII letters folded to upper case, so `http_proxy` is reserved with `HTTPS_PROXY`. The reserved keys are:
@@ -598,6 +599,7 @@ object or scheduler handoff.
   - read-only
   - absolute cleaned target paths
   - target paths under `/execution/mounts`
+  - each target path at most 1,024 bytes long, and each name in it at most 255 bytes, the longest name Linux creates. The whole path is held far below the 4,095 bytes Linux takes, because Docker creates the target below the container's root folder on the host, whose own path counts too, and the workload opens files below the target.
   - no overlap between mount targets
   - each target path one the artifact declares in its signed `mount_targets` list, compared byte for byte with the declared entries after surrounding white space is trimmed from them. An artifact that declares no mount target admits no caller mount, and a declared target that breaks the rules above can never be used. A declared target admits a mount of any artifact that passes evidence and runtime-trust checks, whoever published it: the declaration says where the artifact reads caller-supplied files, not whose files it trusts.
 - A request that breaks a rule on environment keys or mount targets is refused with `400 invalid_request`, except overlapping mount targets, which keep `409 mount_conflict`. ES refuses it after it verifies the artifact evidence and before it reads the payload or any mount artifact, stages anything or contacts Nomad. ES checks environment keys in byte order of the key and reports the first that fails.
@@ -1235,7 +1237,15 @@ bounded receipt, and Nomad submission through ES.
   position zero. That fresh description is used directly, and its observed
   direct-child set must equal the owning node's map exactly. Each expected child
   is then checked descriptor-relative and no-follow for type, device,
-  retained identity, owner/group, mode, and link-count policy. Missing,
+  retained identity, owner/group, mode, and link-count policy. The
+  revalidation walks down from the run root and opens each directory by its
+  name in the parent it still holds, never again from the root, so its work is
+  linear in the staged files and folders however deep they are. It holds one
+  descriptor for each directory on its current path and none for siblings.
+  When everything below a directory is checked, it checks the directory again:
+  the directory's state is the one recorded on entry, and its name in the
+  parent still leads to it. The visible run root and staging root are checked
+  before the walk and after it. Missing,
   replaced, malformed, duplicate, unexpected, symlink, special-file, or
   cross-device state fails closed before Nomad without changing the entry.
   Regular expected children require link count exactly one. Expected
@@ -1266,6 +1276,8 @@ requirements for current Submit:
 | governed mount transport | 8 MiB per mount; 32 MiB aggregate | response bytes, including unknown/chunked bodies |
 | complete decompressed mount stream | 16 MiB per mount; 64 MiB aggregate | bytes between gzip and tar, including metadata, headers, padding, bodies, end records, and trailing bytes |
 | extracted regular-file bodies | 8 MiB per mount; 32 MiB aggregate | declared and consumed regular body bytes before allocation |
+| files and folders of all mounts | 4,096 aggregate | each archive entry, and each folder that only an entry's path names, as its header is read; an entry that names a folder again counts once more |
+| one path in a mount archive | 64 names; 255 bytes per name | the entry's cleaned name, before anything is recorded for it |
 | runtime-support binary | 32 MiB | stable no-follow regular-file capture |
 | normalized Vault CA; selected system CA | 256 KiB each | normalized captured bytes |
 | combined workload trust bundle | 524,289 bytes | two bounded inputs plus at most one separator |
@@ -1276,10 +1288,26 @@ accepts equality only with EOF. A governed mount read receives the smaller of
 its per-mount limit and remaining aggregate transport budget. The archive
 stream budget is installed before `tar.NewReader`, and the remaining gzip
 stream is drained through the same budget after logical tar EOF. PAX local
-headers and GNU long names remain supported under that stream budget. There is
-no separate ES entry-count or resolved-name-length limit. Zero remaining
-aggregate regular-body budget still permits directories and empty regular
-files when compressed and whole-stream budgets remain available; any positive
+headers and GNU long names remain supported under that stream budget.
+
+ES stages every file and folder of a mount on its own, and syncs each file, so
+the bytes of an archive do not bound its work: headers compress to almost
+nothing. The file-and-folder limit does. All mounts of a request share it, and
+an archive mounted at two targets counts twice, because ES stages it twice.
+4,096 comes from a measurement: ES staged that many files in 1 to 3 seconds on
+a disk that creates and syncs an empty file in 0.2 milliseconds. That is within
+5 seconds, the `http.write_timeout_seconds` of the generated configurations,
+after which the caller gets no answer. A disk that syncs files more slowly
+takes longer. A larger tree is mounted as one archive file inside the mount,
+which the workload unpacks. The 64-name limit bounds the folders ES opens on
+the way to one entry and the descriptors the handoff revalidation holds. A name
+over 255 bytes cannot be created on Linux at all. ES refuses an archive over
+one of these limits with `409 mount_artifact_invalid`, at the first entry that
+breaks it, before it claims a run root. The message names the limit and what to
+change.
+
+Zero remaining aggregate regular-body budget still permits directories and empty
+regular files when compressed and whole-stream budgets remain available; any positive
 regular-file body is rejected before allocation. The parser itself performs no
 body allocation: it converts a checked header size to a closed internal token,
 and a narrow reader allocates only from that token.
@@ -1344,8 +1372,10 @@ extracted regular-file bodies; 16 MiB per mount and 64 MiB aggregate for the
 complete decompressed tar stream, including headers and trailing bytes; 32 MiB
 for a stable no-follow runtime-support file; 256 KiB each for normalized Vault
 and system CA input; 524,289 bytes for the combined bundle. Limits are checked
-before unsafe allocation or accumulation. No global concurrency/capacity budget
-or new ES mount entry/name cap is selected. Oversize material, unstable files,
+before unsafe allocation or accumulation. All mounts of one submission together
+hold at most 4,096 files and folders, and a path in a mount archive at most 64
+names of at most 255 bytes. No global concurrency/capacity budget is selected.
+Oversize material, unstable files,
 invalid roots, unavailable filesystem capabilities, malformed archives and
 unsafe links now reject. Startup fails when configured Submit cannot prove a
 required capability; prepare-only does not acquire run/staging effects. Two
@@ -1541,6 +1571,7 @@ Successful response is `202` JSON with these fields:
 | Payload unavailable | `503` | `payload_unavailable` |
 | Execution runtime unavailable | `503` | `execution_runtime_unavailable` |
 | Nomad submission failed | `503` | `submission_failed` |
+| Request ended before ES sent the run to Nomad | `503` | `submission_failed` |
 
 B2 preserves every status and code above and the public
 `{success,error,code}` DTO. The selected cause-bearing messages are fixed:
@@ -1552,7 +1583,15 @@ B2 preserves every status and code above and the public
 | Workload Vault trust capture or materialization | `500` | `submission_failed` | `stage workload vault trust material failed` |
 | Platform-state owner derivation | `500` | `submission_failed` | `derive execution platform state owner failed` |
 | Nomad submission transport, bounded read, decode, trailing document, or missing EvalID | `503` | `submission_failed` | `execution submission failed` |
+| The request ended while ES staged or checked the run's files | `503` | `submission_failed` | `the request ended before ES sent the run to Nomad, so no run was started: submit again` |
 | Nomad access control not enforced, an anonymous ACL policy present, or ES's own token not a client token | `503` | `execution_runtime_unavailable` | `execution runtime access control check failed` |
+
+A request ends when its caller closes the connection, for example at the
+caller's own time limit. ES's `http.read_timeout_seconds` and
+`http.write_timeout_seconds` do not end it. Once it has ended, ES stages no
+further mount entry and checks no further directory, reads no further trust
+model and sends nothing to Nomad. The run root stays, like that of every other
+failed submission.
 
 No underlying cause, provider body, cause field, diagnostic field, or new code
 is included. Existing safe specific errors outside these families remain
@@ -2514,12 +2553,15 @@ the ordered entry append.
 This structural repair preserves repeated directories, implicit-parent
 completion, normalized-alias behavior, duplicate/file-directory/ancestor
 refusals, entry order, and all existing compressed, body, aggregate, and
-complete decompressed-stream limits. Reachable PAX/GNU deep/shared-prefix
+complete decompressed-stream limits. The ledger also says how many files and
+folders a name creates, which is what the file-and-folder limit in section 6
+counts, so ES keeps no second index for it. Reachable PAX/GNU deep/shared-prefix
 fixtures and the exact 32,768-header EOF boundary instrument real production
 probe, comparison, lookup, allocation, and commit sites. The pinned Go
 `archive/tar` reader's 1-MiB hidden special-file processing limit is inherited
-dependency behavior; it is not a new ES resolved-name or entry-count limit and
-dependency refusal is not radix coverage.
+dependency behavior. ES's own limits on a path's names, a name's bytes and the
+files and folders of all mounts are separate and lower, and dependency refusal
+is not radix coverage.
 
 `execution.staging_root_dir` and `execution.results_root_dir` are one
 operation-local qualified root set. Lexical non-overlap is an early shape

@@ -17,6 +17,7 @@ package admission
 // the CI workflow does.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -322,7 +323,7 @@ func stageTestRunLikeSubmit(staging string, results string, owner executionPlatf
 	if err := custody.writeFileWithParentMode(mountDir+"/exec", []byte("m"), governedMountExecFileMode, governedMountDirMode); err != nil {
 		return fmt.Errorf("stage executable mount file: %w", err)
 	}
-	if err := custody.revalidateBeforeHandoff(); err != nil {
+	if err := custody.revalidateBeforeHandoff(context.Background()); err != nil {
 		return fmt.Errorf("revalidate before handoff: %w", err)
 	}
 	return nil
