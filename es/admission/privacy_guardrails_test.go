@@ -175,8 +175,8 @@ var providerJSONOwners = map[string]reflect.Type{
 }
 
 func TestCompactPublicJSONFieldInventory(t *testing.T) {
-	if len(publicJSONFieldRecords) != 79 {
-		t.Fatalf("public execution field record count = %d, want 79", len(publicJSONFieldRecords))
+	if len(publicJSONFieldRecords) != 55 {
+		t.Fatalf("public execution field record count = %d, want 55", len(publicJSONFieldRecords))
 	}
 	assertJSONFieldInventory(t, publicJSONFieldRecords, publicJSONOwners)
 }
@@ -185,8 +185,8 @@ func TestCompactProviderJSONFieldInventory(t *testing.T) {
 	if len(providerJSONFieldRecords) != 20 {
 		t.Fatalf("Nomad provider field record count = %d, want 20", len(providerJSONFieldRecords))
 	}
-	if got := len(publicJSONFieldRecords) + len(providerJSONFieldRecords); got != 99 {
-		t.Fatalf("direct semantic field record count = %d, want 99", got)
+	if got := len(publicJSONFieldRecords) + len(providerJSONFieldRecords); got != 75 {
+		t.Fatalf("direct semantic field record count = %d, want 75", got)
 	}
 	assertJSONFieldInventory(t, providerJSONFieldRecords, providerJSONOwners)
 }
@@ -378,10 +378,9 @@ func TestGoldenDeclarationsAndDirectEqualityAreLocal(t *testing.T) {
 	}
 
 	wantValues := map[string]ast.Expr{
-		"fullRequestNomadJobGolden":              nil,
-		"fullRequestAuthorityHandoffGolden":      nil,
-		"fullRequestNomadJobTokenLedger":         nil,
-		"fullRequestAuthorityHandoffTokenLedger": nil,
+		"fullRequestNomadJobGolden":         nil,
+		"planDefaultAuthorityHandoffGolden": nil,
+		"fullRequestNomadJobTokenLedger":    nil,
 	}
 	var owningTest *ast.FuncDecl
 	for _, declaration := range file.Decls {
@@ -414,15 +413,14 @@ func TestGoldenDeclarationsAndDirectEqualityAreLocal(t *testing.T) {
 
 	for _, name := range []string{
 		"fullRequestNomadJobGolden",
-		"fullRequestAuthorityHandoffGolden",
+		"planDefaultAuthorityHandoffGolden",
 	} {
 		literal, ok := wantValues[name].(*ast.BasicLit)
 		if !ok || literal.Kind != token.STRING {
 			t.Fatalf("%s must be one direct string literal", name)
 		}
 	}
-	assertDirectTokenLedger(t, wantValues["fullRequestNomadJobTokenLedger"], 14)
-	assertDirectTokenLedger(t, wantValues["fullRequestAuthorityHandoffTokenLedger"], 1)
+	assertDirectTokenLedger(t, wantValues["fullRequestNomadJobTokenLedger"], 10)
 	if owningTest == nil || owningTest.Body == nil {
 		t.Fatal("B2 golden owning test is missing")
 	}

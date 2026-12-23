@@ -391,11 +391,6 @@ func startResolvedPlanCustodyHermeticStack(t *testing.T, handler http.Handler) *
 	nomadBaseURL := nomadServer.URL
 	nomadTokenFile := writeFakeNomadTokenFile(t, rootDir)
 	runtimeSupportBinary := buildResolvedPlanCustodyHermeticRuntimeSupport(t, rootDir)
-	mockSPIRE := startMockWorkloadAPIServer(t, rootDir, mockWorkloadAPIServerOptions{
-		jwtTTL:    firstNonZeroDuration(opts.mockSPIREJWTTTL, 20*time.Second),
-		failFetch: opts.mockSPIREFetchError,
-	})
-
 	arsRootDir := filepath.Join(rootDir, "ars-storage")
 	if err := os.MkdirAll(arsRootDir, 0o755); err != nil {
 		t.Fatalf("mkdir ars storage root: %v", err)
@@ -404,20 +399,6 @@ func startResolvedPlanCustodyHermeticStack(t *testing.T, handler http.Handler) *
 	if err := os.WriteFile(indexPath, []byte("{}\n"), 0o600); err != nil {
 		t.Fatalf("write empty artifact index: %v", err)
 	}
-
-	vaultConfig := map[string]any{
-		"address":      firstNonEmpty(opts.workloadVaultAddress, "https://vault.internal:8200"),
-		"auth_mount":   "jwt",
-		"auth_role":    "service_execution",
-		"jwt_audience": "vault",
-	}
-	if strings.TrimSpace(opts.workloadVaultCABundlePEM) != "" {
-		vaultConfig["ca_bundle_pem"] = opts.workloadVaultCABundlePEM
-	}
-	workloadZoneVaultBytes := mustMarshalJSON(t, map[string]any{
-		"vault_config": vaultConfig,
-	})
-	workloadZoneVaultDigest := writeBlobBytes(t, arsRootDir, workloadZoneVaultBytes)
 
 	allowedAGSCallerPrefixes := []string{"operator/local"}
 	if len(opts.allowedAGSCallerPrefixes) > 0 {
@@ -431,19 +412,17 @@ func startResolvedPlanCustodyHermeticStack(t *testing.T, handler http.Handler) *
 	executionCallerPath := firstNonEmpty(opts.executionCallerPath, "operator/local")
 
 	stack := &submitStack{
-		fixture:                 fixture,
-		rootDir:                 rootDir,
-		arsRootDir:              arsRootDir,
-		indexPath:               indexPath,
-		publishCallerPath:       publishCallerPath,
-		executionCallerPath:     executionCallerPath,
-		nomad:                   nomad,
-		nomadServer:             nomadServer,
-		mockSPIRE:               mockSPIRE,
-		intentDigest:            labeledDigest("aa"),
-		derivationSpecDigest:    labeledDigest("bb"),
-		outputID:                "runtime",
-		workloadZoneVaultDigest: workloadZoneVaultDigest,
+		fixture:              fixture,
+		rootDir:              rootDir,
+		arsRootDir:           arsRootDir,
+		indexPath:            indexPath,
+		publishCallerPath:    publishCallerPath,
+		executionCallerPath:  executionCallerPath,
+		nomad:                nomad,
+		nomadServer:          nomadServer,
+		intentDigest:         labeledDigest("aa"),
+		derivationSpecDigest: labeledDigest("bb"),
+		outputID:             "runtime",
 	}
 
 	arsCfg := arsconfig.Config{
@@ -606,11 +585,6 @@ func startResolvedPlanCustodyHermeticStack(t *testing.T, handler http.Handler) *
 				TimeoutSeconds: 5,
 			},
 		},
-		RuntimeConfig: esconfig.RuntimeConfigConfig{
-			WorkloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{
-				Digest: workloadZoneVaultDigest,
-			},
-		},
 		Verification: esconfig.VerificationConfig{
 			TrustModel: esconfig.SignerVerifierConfig{
 				Algorithm:    "ed25519",
@@ -633,18 +607,13 @@ func startResolvedPlanCustodyHermeticStack(t *testing.T, handler http.Handler) *
 				PublicKeyHex: fixture.agsPublicKeyHex,
 			},
 		},
-		WorkloadVaultAuth: esconfig.WorkloadVaultAuthConfig{
-			DefaultMode: esconfig.WorkloadVaultAuthModeVaultIdentityJWT,
-		},
 		Nomad: nomadTLS.esNomadConfig(nomadBaseURL, nomadTokenFile),
 		Execution: esconfig.ExecutionConfig{
-			StagingRootDir:             stagingRoot,
-			ResultsRootDir:             resultsRoot,
-			RetainedResultAuth:         resultAuth,
-			BaseImage:                  firstNonEmpty(opts.baseImage, "alpine:3.20"),
-			RuntimeIdentityTmpfsSize:   opts.runtimeIdentityTmpfsSize,
-			RuntimeSupportBinary:       runtimeSupportBinary,
-			SPIREWorkloadAPISocketPath: mockSPIRE.socketPath,
+			StagingRootDir:       stagingRoot,
+			ResultsRootDir:       resultsRoot,
+			RetainedResultAuth:   resultAuth,
+			BaseImage:            firstNonEmpty(opts.baseImage, "alpine:3.20"),
+			RuntimeSupportBinary: runtimeSupportBinary,
 		},
 	}
 	esService, err := esapp.New(esCfg)

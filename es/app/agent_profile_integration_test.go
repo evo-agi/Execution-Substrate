@@ -93,7 +93,7 @@ esac
 // part: ES, a Nomad under the supported settings, Docker, and ES's supervisor
 // in a container of an image pinned by digest.
 func TestAgentRunOnRealNomadAndDocker(t *testing.T) {
-	requireRuntimeIdentityCapabilities(t)
+	requireHealthyDockerBackedNomadClient(t)
 	limits := esconfig.AgentRuntimeProfileConfig{
 		Enabled:           true,
 		Image:             pinnedTestImage(t, "alpine:3.20"),

@@ -15,7 +15,7 @@ import (
 )
 
 func TestExecutionResultBundleAndStageRetainedAcrossStatusAndRepeatFetch(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStack(t)
+	stack := startSubmitStack(t)
 	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, `#!/bin/sh
 set -eu
 echo START-BANNER
@@ -57,7 +57,7 @@ echo RESULT-WROTE
 }
 
 func TestExecutionResultReturns404ForTerminalExecutionWithoutResultOutput(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStack(t)
+	stack := startSubmitStack(t)
 	submitted := submitExecution(t, stack, 10, 128)
 	stageRoot := filepath.Join(stack.rootDir, "es-stage", submitted.RunID)
 	stack.nomad.waitForTerminalExecutionAllocation(t, submitted.RunID)

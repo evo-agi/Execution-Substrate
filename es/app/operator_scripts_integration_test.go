@@ -29,7 +29,7 @@ import (
 
 func TestBringupScriptUpCheckDownFullProfile(t *testing.T) {
 	requireBringupCapabilities(t)
-	requireRuntimeIdentityCapabilities(t)
+	requireHealthyDockerBackedNomadClient(t)
 	keepWorkspace := os.Getenv("EXECUTION_PLATFORM_KEEP_TEST_WORKSPACE") == "1"
 
 	repoRoot := executionPlatformRepoRoot(t)
@@ -1883,7 +1883,7 @@ func TestExampleNomadConfigDisablesDockerImageCleanup(t *testing.T) {
 }
 
 func TestLifecycleScriptObservesExecutionViaPublicRunID(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStack(t)
+	stack := startSubmitStack(t)
 	submitted := submitExecution(t, stack, 10, 128)
 
 	repoRoot := executionPlatformRepoRoot(t)
@@ -2042,7 +2042,7 @@ func TestDiagnosticsScriptRuntimeConfigCategoryBundleAcceptsSurfacedFailureLabel
 }
 
 func TestDiagnosticsScriptRunIDBundleCollectsLifecycleSignalsAndStaging(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStack(t)
+	stack := startSubmitStack(t)
 	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, `#!/bin/sh
 set -eu
 echo FAIL-BANNER
@@ -2411,7 +2411,7 @@ func TestSubmitScriptCategorizesSubstrateFailure(t *testing.T) {
 }
 
 func TestLifecycleScriptCategorizesExecutionFailure(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStack(t)
+	stack := startSubmitStack(t)
 	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, `#!/bin/sh
 set -eu
 echo FAIL-BANNER

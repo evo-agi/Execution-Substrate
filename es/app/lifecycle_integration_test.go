@@ -15,7 +15,7 @@ import (
 )
 
 func TestExecutionStatusReflectsNomadJobState(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStack(t)
+	stack := startSubmitStack(t)
 	submitted := submitExecution(t, stack, 10, 128)
 	jobID := stack.nomad.waitForExecutionJob(t, submitted.RunID)
 
@@ -91,7 +91,7 @@ func TestExecutionStatusReflectsNomadJobState(t *testing.T) {
 }
 
 func TestExecutionLogsReturnRealContainerOutput(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStack(t)
+	stack := startSubmitStack(t)
 	submitted := submitExecution(t, stack, 10, 128)
 	allocation := stack.nomad.waitForTerminalExecutionAllocation(t, submitted.RunID)
 	if allocation.ClientStatus != "complete" {
@@ -133,7 +133,7 @@ func TestExecutionLogsReturnRealContainerOutput(t *testing.T) {
 }
 
 func TestExecutionCancelStopsNomadJob(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStack(t)
+	stack := startSubmitStack(t)
 	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, `#!/bin/sh
 set -eu
 echo START-BANNER
@@ -189,7 +189,7 @@ echo "{\"status\":\"ok\",\"artifact_digest\":\"${EXEC_ARTIFACT_DIGEST}\"}"
 // refused cancel leaves the run going.
 func TestExecutionLifecycleForAnotherAllowedCaller(t *testing.T) {
 	const caller, disallowed = "user/alice", "service/deployment"
-	stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{
+	stack := startSubmitStackWithOptions(t, submitStackOptions{
 		allowedAGSCallerPrefixes:       []string{"operator/local", caller},
 		allowedExecutionCallerPrefixes: []string{"operator/local", caller},
 		publishCallerPath:              caller,
@@ -380,7 +380,7 @@ func TestExecutionStatusReturns503WhenNomadUnavailable(t *testing.T) {
 }
 
 func TestExecutionStatusReflectsFailedAllocation(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStack(t)
+	stack := startSubmitStack(t)
 	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, `#!/bin/sh
 set -eu
 echo START-BANNER

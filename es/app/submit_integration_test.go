@@ -51,14 +51,11 @@ import (
 )
 
 const (
-	workloadIdentityEndpointEnvKey = "EXEC_WORKLOAD_IDENTITY_ENDPOINT"
-	helperReadyLogMarker           = "RUNTIME-HELPER-READY"
-	helperCapsLogPrefix            = "RUNTIME-HELPER-CAPS"
-	workloadBoundaryLogPrefix      = "RUNTIME-WORKLOAD-BOUNDARY"
+	helperReadyLogMarker      = "RUNTIME-HELPER-READY"
+	workloadBoundaryLogPrefix = "RUNTIME-WORKLOAD-BOUNDARY"
 
 	dockerDaemonCapabilitySkipPrefix      = "integration test requires healthy Docker daemon"
 	dockerBackedNomadCapabilitySkipPrefix = "integration test requires healthy Docker-backed Nomad client"
-	runtimeIdentityCapabilitySkipPrefix   = "runtime identity integration requires Linux/Nomad/Docker substrate with bind-mounted SPIRE Workload API Unix socket support"
 )
 
 var dockerDaemonCapabilityProbe struct {
@@ -71,17 +68,8 @@ var dockerBackedNomadCapabilityProbe struct {
 	reason string
 }
 
-var runtimeIdentityCapabilityProbe struct {
-	once   sync.Once
-	reason string
-}
-
-func TestRuntimeIdentityIntegrationCapabilityProbe(t *testing.T) {
-	requireRuntimeIdentityCapabilities(t)
-}
-
 func TestSubmitFlowRunsStaticScriptInNomadDocker(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStack(t)
+	stack := startSubmitStack(t)
 
 	response := doJSONRequest(
 		t,
@@ -162,7 +150,7 @@ func TestSubmitValidOperatorCallerReturnsAcceptedSubmissionReceipt(t *testing.T)
 	if !payload.Success || !payload.Submitted || strings.TrimSpace(payload.RunID) == "" {
 		t.Fatalf("expected accepted operator submission receipt, got %+v", payload)
 	}
-	assertDefaultAuthorityHandoff(t, payload.AuthorityHandoff, stack, payload.RunID)
+	assertDefaultAuthorityHandoff(t, payload.AuthorityHandoff)
 
 	jobID := stack.nomad.waitForExecutionJob(t, payload.RunID)
 	if jobID != "exec-"+payload.RunID {
@@ -182,41 +170,24 @@ func TestSubmitValidOperatorCallerReturnsAcceptedSubmissionReceipt(t *testing.T)
 	if !statusPayload.Success || statusPayload.RunID != payload.RunID {
 		t.Fatalf("expected operator status for run %q, got %+v", payload.RunID, statusPayload)
 	}
-	assertDefaultAuthorityHandoff(t, statusPayload.AuthorityHandoff, stack, payload.RunID)
+	assertDefaultAuthorityHandoff(t, statusPayload.AuthorityHandoff)
 }
 
-func assertDefaultAuthorityHandoff(t *testing.T, handoff *admission.ExecutionAuthorityHandoff, stack *submitStack, runID string) {
+func assertDefaultAuthorityHandoff(t *testing.T, handoff *admission.ExecutionAuthorityHandoff) {
 	t.Helper()
 
-	if handoff == nil {
-		t.Fatalf("expected authority_handoff for submitted run")
+	want := &admission.ExecutionAuthorityHandoff{
+		AuthorityPath:   "none",
+		RuntimeProfile:  admission.ExecutionAuthorityRuntimeProfile{Name: "static-script/default"},
+		IdentityHandoff: admission.ExecutionAuthorityIdentityHandoff{Mode: "none"},
+		Evidence: admission.ExecutionAuthorityEvidence{
+			Source:          "submitted_runtime_spec",
+			RuntimeProfile:  "es_selected_runtime_profile",
+			IdentityHandoff: "submitted_runtime_environment",
+		},
 	}
-	if handoff.AuthorityPath != "workload_identity_endpoint/workload_vault" {
-		t.Fatalf("unexpected authority path %+v", handoff)
-	}
-	if handoff.RuntimeProfile.Name != "static-script/default" {
-		t.Fatalf("unexpected runtime profile %+v", handoff.RuntimeProfile)
-	}
-	if handoff.IdentityHandoff.Mode != "workload_identity_endpoint" ||
-		handoff.IdentityHandoff.EndpointEnv != workloadIdentityEndpointEnvKey ||
-		!strings.HasPrefix(handoff.IdentityHandoff.EndpointURI, "unix:///run/es-runtime-identity/"+runID+"/") ||
-		handoff.IdentityHandoff.JWTSVIDTarget != "workload_vault" {
-		t.Fatalf("unexpected identity handoff %+v", handoff.IdentityHandoff)
-	}
-	if handoff.WorkloadVault.AuthMode != string(esconfig.WorkloadVaultAuthModeVaultIdentityJWT) ||
-		handoff.WorkloadVault.Address != "https://vault.internal:8200" ||
-		handoff.WorkloadVault.AuthMount != "jwt" ||
-		handoff.WorkloadVault.AuthRole != "service_execution" ||
-		handoff.WorkloadVault.JWTAudience != "vault" {
-		t.Fatalf("unexpected workload vault handoff %+v", handoff.WorkloadVault)
-	}
-	if handoff.RuntimeConfigRefs.WorkloadZoneVaultConfig.Digest != stack.workloadZoneVaultDigest {
-		t.Fatalf("unexpected runtime config refs %+v", handoff.RuntimeConfigRefs)
-	}
-	if handoff.Evidence.Source != "submitted_runtime_spec" ||
-		handoff.Evidence.IdentityHandoff != "submitted_runtime_environment" ||
-		handoff.Evidence.RuntimeConfigRefs != "submitted_runtime_metadata" {
-		t.Fatalf("unexpected authority evidence %+v", handoff.Evidence)
+	if !reflect.DeepEqual(handoff, want) {
+		t.Fatalf("authority handoff = %+v, want %+v", handoff, want)
 	}
 }
 
@@ -233,7 +204,7 @@ func TestExecutionWorkspaceTempDirUsesDotOut(t *testing.T) {
 }
 
 func TestSubmitFlowUsesBridgeNetworkWhenNetworkAccessEnabled(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStackWithNetworkAccess(t, true)
+	stack := startSubmitStackWithNetworkAccess(t, true)
 
 	response := doJSONRequest(
 		t,
@@ -307,107 +278,6 @@ func TestSubmitReturns403WhenDeploymentCallerIsUsed(t *testing.T) {
 	}
 }
 
-func TestSubmitFlowInjectsWorkloadIdentityEndpointAndLifecycleStillWorks(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{
-		baseImage: "python:3.13-alpine",
-	})
-
-	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, `#!/bin/sh
-set -eu
-echo "${EXEC_WORKLOAD_IDENTITY_ENDPOINT}"
-echo "${EXEC_WORKLOAD_VAULT_AUTH_MODE}"
-echo "IDENTITY-ENDPOINT-ENV-OK"
-echo "{\"status\":\"ok\",\"artifact_digest\":\"${EXEC_ARTIFACT_DIGEST}\"}"
-`))
-
-	response := submitExecutionRequest(t, stack, buildSubmitRequestBody(t, stack))
-	defer response.Body.Close()
-
-	if response.StatusCode != http.StatusAccepted {
-		t.Fatalf("expected 202, got %d body=%s", response.StatusCode, strings.TrimSpace(string(mustReadBody(t, response.Body))))
-	}
-
-	var payload admission.SubmitResult
-	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
-		t.Fatalf("decode submit response: %v", err)
-	}
-
-	jobID := stack.nomad.waitForExecutionJob(t, payload.RunID)
-	job := stack.nomad.fetchJobDetail(t, jobID)
-	if networkMode := job.taskConfig(t)["network_mode"]; networkMode != "none" {
-		t.Fatalf("expected network_mode=none, got %#v", networkMode)
-	}
-
-	taskConfig := job.task(t)
-	endpointURI := taskConfig.Env[workloadIdentityEndpointEnvKey]
-	if !strings.HasPrefix(endpointURI, "unix://") {
-		t.Fatalf("expected canonical workload identity endpoint env to carry a unix URI, got %q", endpointURI)
-	}
-	if strings.Contains(endpointURI, "/execution/") {
-		t.Fatalf("did not expect canonical workload identity endpoint env to expose container runtime path conventions, got %q", endpointURI)
-	}
-
-	mountConfig := findTaskMountByTarget(t, job.taskConfig(t)["mounts"], runtimeIdentityWorkspaceFromEndpoint(t, endpointURI))
-	if mountType := mountConfig["type"]; mountType != "tmpfs" {
-		t.Fatalf("expected tmpfs runtime identity workspace mount, got %#v", mountType)
-	}
-	if _, ok := mountConfig["source"]; ok {
-		t.Fatalf("did not expect host source for tmpfs runtime identity mount, got %#v", mountConfig["source"])
-	}
-	if readonly, ok := mountConfig["readonly"].(bool); !ok || readonly {
-		t.Fatalf("expected writable runtime identity workspace mount, got %#v", mountConfig["readonly"])
-	}
-	tmpfsOptions, ok := mountConfig["tmpfs_options"].(map[string]any)
-	if !ok {
-		t.Fatalf("expected tmpfs_options for runtime identity mount, got %#v", mountConfig["tmpfs_options"])
-	}
-	if size := tmpfsOptions["size"]; size != float64(1<<20) && size != int64(1<<20) && size != int(1<<20) {
-		t.Fatalf("expected default tmpfs size 1048576, got %#v", size)
-	}
-
-	allocation := stack.nomad.waitForTerminalAllocation(t, jobID)
-	if allocation.ClientStatus != "complete" {
-		t.Fatalf("expected complete allocation, got %q", allocation.ClientStatus)
-	}
-
-	statusResponse := doJSONRequest(
-		t,
-		stack.es.Addr(),
-		http.MethodGet,
-		"/v1/executions/"+payload.RunID+"/status",
-		stack.fixture.clientTLSConfigForServer(t, stack.fixture.esServerName, "operator/local", false),
-		nil,
-	)
-	defer statusResponse.Body.Close()
-	if statusResponse.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 from status, got %d body=%s", statusResponse.StatusCode, strings.TrimSpace(string(mustReadBody(t, statusResponse.Body))))
-	}
-
-	logsResponse := doJSONRequest(
-		t,
-		stack.es.Addr(),
-		http.MethodGet,
-		"/v1/executions/"+payload.RunID+"/logs",
-		stack.fixture.clientTLSConfigForServer(t, stack.fixture.esServerName, "operator/local", false),
-		nil,
-	)
-	defer logsResponse.Body.Close()
-	if logsResponse.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 from logs, got %d body=%s", logsResponse.StatusCode, strings.TrimSpace(string(mustReadBody(t, logsResponse.Body))))
-	}
-
-	logs := string(mustReadBody(t, logsResponse.Body))
-	if !strings.Contains(logs, endpointURI) || !strings.Contains(logs, "IDENTITY-ENDPOINT-ENV-OK") {
-		t.Fatalf("expected workload identity endpoint env markers in logs, got %q", logs)
-	}
-	if strings.Contains(logs, "unix:///execution/runtime-identity/endpoint") {
-		t.Fatalf("did not expect logs to depend on the legacy fixed workload identity endpoint value, got %q", logs)
-	}
-	if !strings.Contains(logs, "vault_identity_jwt") {
-		t.Fatalf("expected bounded auth mode marker in logs, got %q", logs)
-	}
-}
-
 const mountFixtureDiagnosticStreamLimit = 4096
 
 func formatMountFixtureAllocationFailure(status string, stdout string, stdoutErr error, stderr string, stderrErr error) string {
@@ -438,114 +308,11 @@ func TestSubmitMountFixtureFailureDiagnosticIsBounded(t *testing.T) {
 	}
 }
 
-func TestWorkloadCanCreateAndUseLocalRuntimeIdentityEndpointFromTmpfsWorkspace(t *testing.T) {
-	requireHealthyDockerDaemon(t)
-
-	const endpointEnvValue = "unix:///runtime-identity-smoke/endpoint"
-	command := exec.Command(
-		"docker", "run", "--rm",
-		"--tmpfs", runtimeIdentityWorkspaceFromEndpoint(t, endpointEnvValue)+":rw,size=1048576",
-		"-e", workloadIdentityEndpointEnvKey+"="+endpointEnvValue,
-		"python:3.13-alpine",
-		"sh", "-lc",
-		`python3 - <<'PY'
-import os
-import socket
-import threading
-
-endpoint = os.environ["EXEC_WORKLOAD_IDENTITY_ENDPOINT"]
-if not endpoint.startswith("unix://"):
-    raise SystemExit(f"unexpected endpoint: {endpoint}")
-path = endpoint[len("unix://"):]
-os.makedirs(os.path.dirname(path), exist_ok=True)
-try:
-    os.remove(path)
-except FileNotFoundError:
-    pass
-
-server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-server.bind(path)
-server.listen(1)
-
-def serve():
-    connection, _ = server.accept()
-    connection.sendall(b"identity-ok\n")
-    connection.close()
-    server.close()
-
-thread = threading.Thread(target=serve, daemon=True)
-thread.start()
-
-client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-client.settimeout(5)
-client.connect(path)
-print(client.recv(64).decode().strip())
-client.close()
-print("ENDPOINT-ACCESS-OK")
-PY`,
-	)
-	output, err := command.CombinedOutput()
-	logs := string(output)
-	if err != nil {
-		t.Fatalf("docker runtime identity workspace smoke failed: %v output=%s", err, strings.TrimSpace(logs))
-	}
-	if !strings.Contains(logs, "identity-ok") || !strings.Contains(logs, "ENDPOINT-ACCESS-OK") {
-		t.Fatalf("expected workload identity endpoint access markers, got %q", logs)
-	}
-}
-
-func runtimeIdentityWorkspaceFromEndpoint(t *testing.T, endpointURI string) string {
-	t.Helper()
-
-	if !strings.HasPrefix(endpointURI, "unix://") {
-		t.Fatalf("expected unix endpoint URI, got %q", endpointURI)
-	}
-	endpointPath := strings.TrimPrefix(endpointURI, "unix://")
-	if strings.TrimSpace(endpointPath) == "" {
-		t.Fatalf("expected endpoint path in %q", endpointURI)
-	}
-	return path.Dir(endpointPath)
-}
-
-func runtimeIdentitySPIRESourceDirFromEndpoint(t *testing.T, endpointURI string) string {
-	t.Helper()
-	return path.Join(runtimeIdentityWorkspaceFromEndpoint(t, endpointURI), "internal", "source")
-}
-
-func TestSubmitFlowUsesConfiguredRuntimeIdentityTmpfsSize(t *testing.T) {
-	stack := startSubmitStackWithOptions(t, submitStackOptions{
-		runtimeIdentityTmpfsSize: 2 << 20,
-	})
-
-	response := submitExecutionRequest(t, stack, buildSubmitRequestBody(t, stack))
-	defer response.Body.Close()
-
-	if response.StatusCode != http.StatusAccepted {
-		t.Fatalf("expected 202, got %d body=%s", response.StatusCode, strings.TrimSpace(string(mustReadBody(t, response.Body))))
-	}
-
-	var payload admission.SubmitResult
-	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
-		t.Fatalf("decode submit response: %v", err)
-	}
-
-	job := stack.nomad.fetchExecutionJobDetail(t, payload.RunID)
-	taskConfig := job.task(t)
-	mountConfig := findTaskMountByTarget(t, job.taskConfig(t)["mounts"], runtimeIdentityWorkspaceFromEndpoint(t, taskConfig.Env[workloadIdentityEndpointEnvKey]))
-	tmpfsOptions, ok := mountConfig["tmpfs_options"].(map[string]any)
-	if !ok {
-		t.Fatalf("expected tmpfs_options for runtime identity mount, got %#v", mountConfig["tmpfs_options"])
-	}
-	if size := tmpfsOptions["size"]; size != float64(2<<20) && size != int64(2<<20) && size != int(2<<20) {
-		t.Fatalf("expected configured tmpfs size %d, got %#v", 2<<20, size)
-	}
-}
-
-func TestSubmitFlowProvidesPlatformOwnedRuntimeIdentityThroughBoundedEndpoint(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{
-		baseImage:       "python:3.13-alpine",
-		mockSPIREJWTTTL: 20 * time.Second,
-	})
+// TestSubmitFlowStartsTheWorkloadConfinedAndWithoutAnIdentity runs a workload
+// on the default profile through a real Nomad and Docker. The workload looks
+// at its own process, environment and mounts and prints what it found.
+func TestSubmitFlowStartsTheWorkloadConfinedAndWithoutAnIdentity(t *testing.T) {
+	stack := startSubmitStackWithOptions(t, submitStackOptions{baseImage: "python:3.13-alpine"})
 
 	publishSubmitArtifactArchive(t, stack, buildArchiveWithEntries(t, []archiveEntry{
 		{
@@ -554,71 +321,35 @@ func TestSubmitFlowProvidesPlatformOwnedRuntimeIdentityThroughBoundedEndpoint(t 
 			Body: []byte(`#!/usr/bin/env python3
 import json
 import os
-import socket
 import stat
-import urllib.parse
-
-print("WORKLOAD-START", flush=True)
-endpoint = os.environ["EXEC_WORKLOAD_IDENTITY_ENDPOINT"]
-parsed = urllib.parse.urlparse(endpoint)
-if parsed.scheme != "unix":
-    raise SystemExit("unexpected endpoint scheme")
-socket_path = parsed.path
-if not socket_path:
-    raise SystemExit("missing endpoint path")
-
-if os.getuid() != 10000 or os.getgid() != 10000:
-    raise SystemExit(f"unexpected uid/gid: {os.getuid()}:{os.getgid()}")
-if os.getgroups():
-    raise SystemExit(f"unexpected supplemental groups: {os.getgroups()}")
-if os.stat("/execution/run/work/modeprobe").st_mode & 0o6000:
-    raise SystemExit("setuid/setgid bits survived sanitization")
-print("MODEPROBE-SANITIZED", flush=True)
 
 status = {}
-with open("/proc/self/status", "r", encoding="utf-8") as handle:
+with open("/proc/self/status", encoding="utf-8") as handle:
     for line in handle:
-        if ":" in line:
-            key, value = line.split(":", 1)
-            status[key.strip()] = value.strip()
-if status.get("NoNewPrivs") != "1":
-    raise SystemExit(f"NoNewPrivs not set: {status.get('NoNewPrivs')}")
-for key in ("CapEff", "CapPrm", "CapAmb", "CapBnd"):
-    if status.get(key) != "0000000000000000":
-        raise SystemExit(f"{key} not cleared: {status.get(key)}")
-
-env_dump = "\n".join(f"{k}={v}" for k, v in os.environ.items())
-if "spire-agent.sock" in env_dump:
-    raise SystemExit("raw spire path leaked into workload env")
-
-raw_spire = os.path.join(os.path.dirname(socket_path), "internal", "spire-agent.sock")
-client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-client.settimeout(1)
-try:
-    client.connect(raw_spire)
-    raise SystemExit("raw spire socket unexpectedly reachable")
-except OSError:
-    print("RAW-SPIRE-DENIED", flush=True)
-finally:
-    client.close()
-
-client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-client.settimeout(5)
-client.connect(socket_path)
-client.sendall((json.dumps({"kind": "jwt_svid", "target": "workload_vault"}) + "\n").encode("utf-8"))
-response = b""
-while b"\n" not in response:
-    chunk = client.recv(4096)
-    if not chunk:
-        break
-    response += chunk
-client.close()
-payload = json.loads(response.decode("utf-8").strip())
-jwt_value = str(payload.get("jwt", "")).strip()
-if not jwt_value:
-    raise SystemExit(f"missing jwt in response: {payload}")
-print("JWT-RECEIVED", flush=True)
-print(json.dumps({"status": "ok", "artifact_digest": os.environ.get("EXEC_ARTIFACT_DIGEST", "")}, sort_keys=True), flush=True)
+        key, _, value = line.partition(":")
+        status[key] = value.strip()
+sockets = []
+for root, _, names in os.walk("/", onerror=None):
+    if root.startswith(("/proc", "/sys")):
+        continue
+    for name in names:
+        path = os.path.join(root, name)
+        try:
+            if stat.S_ISSOCK(os.lstat(path).st_mode):
+                sockets.append(path)
+        except OSError:
+            pass
+with open("/proc/self/mountinfo", encoding="utf-8") as handle:
+    mounts = sorted(line.split()[4] for line in handle)
+print("FOUND " + json.dumps({
+    "user": [os.getuid(), os.getgid(), os.getgroups()],
+    "setid": os.stat("/execution/run/work/modeprobe").st_mode & 0o6000,
+    "no_new_privs": status["NoNewPrivs"],
+    "capabilities": sorted({status[key] for key in ("CapEff", "CapPrm", "CapInh", "CapAmb", "CapBnd")}),
+    "environment": dict(os.environ),
+    "sockets": sockets,
+    "mounts": mounts,
+}), flush=True)
 `),
 		},
 		{
@@ -633,240 +364,95 @@ print(json.dumps({"status": "ok", "artifact_digest": os.environ.get("EXEC_ARTIFA
 	if response.StatusCode != http.StatusAccepted {
 		t.Fatalf("expected 202, got %d body=%s", response.StatusCode, strings.TrimSpace(string(mustReadBody(t, response.Body))))
 	}
-
 	var payload admission.SubmitResult
 	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
 		t.Fatalf("decode submit response: %v", err)
 	}
+	assertDefaultAuthorityHandoff(t, payload.AuthorityHandoff)
 
 	jobID := stack.nomad.waitForExecutionJob(t, payload.RunID)
 	job := stack.nomad.fetchJobDetail(t, jobID)
-	taskConfig := job.task(t)
-	if got := taskConfig.User; got != "0:0" {
-		t.Fatalf("expected task to start as platform-owned root supervisor, got %#v", got)
+	task := job.task(t)
+	if task.User != "0:0" {
+		t.Errorf("the supervisor starts as %q, want 0:0", task.User)
 	}
-	if got := taskConfig.Config["privileged"]; got != false {
-		t.Fatalf("expected privileged=false, got %#v", got)
+	if got := task.Config["privileged"]; got != false {
+		t.Errorf("privileged = %#v, want false", got)
 	}
-	securityOpt, ok := taskConfig.Config["security_opt"].([]any)
-	if !ok || len(securityOpt) != 1 || securityOpt[0] != "no-new-privileges" {
-		t.Fatalf("expected no-new-privileges docker security_opt, got %#v", taskConfig.Config["security_opt"])
+	if got := fmt.Sprint(task.Config["security_opt"]); got != "[no-new-privileges]" {
+		t.Errorf("security_opt = %s, want [no-new-privileges]", got)
 	}
-	assertNoRawSPIREEnvLeak(t, taskConfig.Env, stack.mockSPIRE.socketPath)
-
-	endpointURI := taskConfig.Env[workloadIdentityEndpointEnvKey]
-	spireMount := findTaskMountByTarget(t, job.taskConfig(t)["mounts"], runtimeIdentitySPIRESourceDirFromEndpoint(t, endpointURI))
-	if spireMount["source"] != filepath.Dir(stack.mockSPIRE.socketPath) {
-		t.Fatalf("expected helper-private SPIRE mount source dir %q, got %#v", filepath.Dir(stack.mockSPIRE.socketPath), spireMount["source"])
+	staged := filepath.Join(stack.rootDir, "es-stage", payload.RunID) + string(filepath.Separator)
+	mounts, _ := task.Config["mounts"].([]any)
+	for _, mount := range mounts {
+		mount := mount.(map[string]any)
+		if source, _ := mount["source"].(string); mount["type"] != "bind" || !strings.HasPrefix(source, staged) {
+			t.Errorf("mount %v is not a bind mount of a folder under %s", mount, staged)
+		}
 	}
-	if spireMount["target"] != runtimeIdentitySPIRESourceDirFromEndpoint(t, endpointURI) {
-		t.Fatalf("expected helper-private SPIRE source dir target %q, got %#v", runtimeIdentitySPIRESourceDirFromEndpoint(t, endpointURI), spireMount["target"])
+	if len(mounts) != 2 {
+		t.Errorf("the task has %d mounts, want 2: %v", len(mounts), mounts)
 	}
 
 	alloc := stack.nomad.waitForTerminalAllocation(t, jobID)
-	if alloc.ClientStatus != "complete" {
-		t.Fatalf("expected complete allocation, got %q", alloc.ClientStatus)
-	}
-	taskState := alloc.TaskStates["task"]
-	if taskState.Failed || taskState.exitCode() != 0 {
-		t.Fatalf("expected successful task state, got %+v", taskState)
-	}
-
 	logs := stack.nomad.allocLogs(t, alloc.ID)
-	if !strings.Contains(logs, helperReadyLogMarker) {
-		t.Fatalf("expected helper readiness marker in logs, got %q", logs)
+	if state := alloc.TaskStates["task"]; alloc.ClientStatus != "complete" || state.Failed || state.exitCode() != 0 {
+		t.Fatalf("allocation %s, task state %+v, logs %q, stderr %q", alloc.ClientStatus, state, logs, stack.nomad.allocStderrLogs(t, alloc.ID))
 	}
-	if !strings.Contains(logs, helperCapsLogPrefix+" cap_eff=0000000000000000") ||
-		!strings.Contains(logs, "cap_prm=0000000000000000") ||
-		!strings.Contains(logs, "cap_amb=0000000000000000") {
-		t.Fatalf("expected helper capability drop markers in logs, got %q", logs)
+	if !strings.Contains(logs, workloadBoundaryLogPrefix+" uid=10000 gid=10000 groups=[]") {
+		t.Errorf("no workload boundary line in the logs: %q", logs)
 	}
-	if !strings.Contains(logs, workloadBoundaryLogPrefix+" uid=10000 gid=10000 groups=[]") || !strings.Contains(logs, "no_new_privs=true") {
-		t.Fatalf("expected workload boundary marker in logs, got %q", logs)
+	if strings.Contains(logs, helperReadyLogMarker) {
+		t.Errorf("an identity helper ran: %q", logs)
 	}
-	if !strings.Contains(logs, "MODEPROBE-SANITIZED") || !strings.Contains(logs, "RAW-SPIRE-DENIED") || !strings.Contains(logs, "JWT-RECEIVED") {
-		t.Fatalf("expected workload runtime identity markers in logs, got %q", logs)
+	_, line, _ := strings.Cut(logs, "FOUND ")
+	line, _, _ = strings.Cut(line, "\n")
+	var found struct {
+		User         []any             `json:"user"`
+		SetID        int               `json:"setid"`
+		NoNewPrivs   string            `json:"no_new_privs"`
+		Capabilities []string          `json:"capabilities"`
+		Environment  map[string]string `json:"environment"`
+		Sockets      []string          `json:"sockets"`
+		Mounts       []string          `json:"mounts"`
 	}
-	if !strings.Contains(logs, `"status":"ok"`) && !strings.Contains(logs, `"status": "ok"`) {
-		t.Fatalf("expected final success marker in logs, got %q", logs)
+	if err := json.Unmarshal([]byte(line), &found); err != nil {
+		t.Fatalf("the workload's findings %q: %v", line, err)
 	}
-	helperReadyIndex := strings.Index(logs, helperReadyLogMarker)
-	workloadStartIndex := strings.Index(logs, "WORKLOAD-START")
-	if helperReadyIndex < 0 || workloadStartIndex < 0 || helperReadyIndex > workloadStartIndex {
-		t.Fatalf("expected helper readiness before workload start, got logs=%q", logs)
+	if got := fmt.Sprint(found.User); got != "[10000 10000 []]" {
+		t.Errorf("the workload runs as %s, want user and group 10000 and no other group", got)
 	}
-}
-
-func TestSubmitFlowRejectsRuntimeIdentityPassthroughRequests(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{
-		baseImage: "python:3.13-alpine",
-	})
-
-	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, `#!/usr/bin/env python3
-import json
-import os
-import socket
-import urllib.parse
-
-parsed = urllib.parse.urlparse(os.environ["EXEC_WORKLOAD_IDENTITY_ENDPOINT"])
-socket_path = parsed.path
-client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-client.settimeout(5)
-client.connect(socket_path)
-client.sendall(b'{"kind":"jwt_request","audience":"vault"}\n')
-response = b""
-while b"\n" not in response:
-    chunk = client.recv(4096)
-    if not chunk:
-        break
-    response += chunk
-client.close()
-payload = json.loads(response.decode("utf-8").strip())
-if payload.get("error") != "unsupported_request":
-    raise SystemExit(f"unexpected passthrough response: {payload}")
-print("PASSTHROUGH-REJECTED", flush=True)
-client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-client.settimeout(5)
-client.connect(socket_path)
-client.sendall((json.dumps({"kind": "jwt_svid", "target": "workload_vault"}) + "\n").encode("utf-8"))
-response = b""
-while b"\n" not in response:
-    chunk = client.recv(4096)
-    if not chunk:
-        break
-    response += chunk
-client.close()
-payload = json.loads(response.decode("utf-8").strip())
-if not payload.get("jwt"):
-    raise SystemExit(f"missing bounded jwt response: {payload}")
-print("VALID-JWT-RECEIVED", flush=True)
-print(json.dumps({"status": "ok", "artifact_digest": os.environ.get("EXEC_ARTIFACT_DIGEST", "")}, sort_keys=True), flush=True)
-`))
-
-	response := submitExecutionRequest(t, stack, buildSubmitRequestBody(t, stack))
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusAccepted {
-		t.Fatalf("expected 202, got %d body=%s", response.StatusCode, strings.TrimSpace(string(mustReadBody(t, response.Body))))
+	if found.SetID != 0 {
+		t.Errorf("setuid or setgid bits of the archive survived: %o", found.SetID)
 	}
-	var payload admission.SubmitResult
-	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
-		t.Fatalf("decode submit response: %v", err)
+	if found.NoNewPrivs != "1" || !slices.Equal(found.Capabilities, []string{"0000000000000000"}) {
+		t.Errorf("no_new_privs %q, capability sets %v; want 1 and only empty sets", found.NoNewPrivs, found.Capabilities)
 	}
-
-	alloc := stack.nomad.waitForTerminalExecutionAllocation(t, payload.RunID)
-	if alloc.ClientStatus != "complete" {
-		t.Fatalf("expected complete allocation, got %q", alloc.ClientStatus)
+	if len(found.Sockets) != 0 {
+		t.Errorf("sockets in the container: %v", found.Sockets)
 	}
-	logs := stack.nomad.allocLogs(t, alloc.ID)
-	if !strings.Contains(logs, "PASSTHROUGH-REJECTED") || !strings.Contains(logs, "VALID-JWT-RECEIVED") {
-		t.Fatalf("expected bounded helper endpoint markers in logs, got %q", logs)
+	for _, mount := range found.Mounts {
+		if strings.HasPrefix(mount, "/run/") || strings.HasPrefix(mount, "/var/run/") {
+			t.Errorf("mount %s in the container", mount)
+		}
 	}
-}
-
-func TestSubmitFlowDoesNotStartWorkloadBeforeHelperReadiness(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{
-		baseImage:           "python:3.13-alpine",
-		mockSPIREFetchError: true,
-	})
-
-	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, `#!/usr/bin/env python3
-print("WORKLOAD-STARTED", flush=True)
-`))
-
-	response := submitExecutionRequest(t, stack, buildSubmitRequestBody(t, stack))
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusAccepted {
-		t.Fatalf("expected 202, got %d body=%s", response.StatusCode, strings.TrimSpace(string(mustReadBody(t, response.Body))))
-	}
-	var payload admission.SubmitResult
-	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
-		t.Fatalf("decode submit response: %v", err)
-	}
-
-	alloc := stack.nomad.waitForTerminalExecutionAllocation(t, payload.RunID)
-	if alloc.ClientStatus != "failed" {
-		t.Fatalf("expected failed allocation when helper cannot prove readiness, got %q", alloc.ClientStatus)
-	}
-	taskState := alloc.TaskStates["task"]
-	if !taskState.Failed {
-		t.Fatalf("expected failed task state when helper readiness fails, got %+v", taskState)
-	}
-	logs := stack.nomad.allocLogs(t, alloc.ID)
-	if strings.Contains(logs, "WORKLOAD-STARTED") {
-		t.Fatalf("did not expect workload to start before helper readiness, got %q", logs)
-	}
-}
-
-func TestSubmitFlowHelperDeathIsTaskFatal(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{
-		baseImage:       "python:3.13-alpine",
-		mockSPIREJWTTTL: 4 * time.Second,
-	})
-
-	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, `#!/usr/bin/env python3
-import json
-import os
-import socket
-import time
-import urllib.parse
-
-parsed = urllib.parse.urlparse(os.environ["EXEC_WORKLOAD_IDENTITY_ENDPOINT"])
-socket_path = parsed.path
-client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-client.settimeout(5)
-client.connect(socket_path)
-client.sendall((json.dumps({"kind": "jwt_svid", "target": "workload_vault"}) + "\n").encode("utf-8"))
-response = b""
-while b"\n" not in response:
-    chunk = client.recv(4096)
-    if not chunk:
-        break
-    response += chunk
-client.close()
-payload = json.loads(response.decode("utf-8").strip())
-if not payload.get("jwt"):
-    raise SystemExit("missing jwt")
-print("WORKLOAD-STARTED", flush=True)
-for i in range(30):
-    print(f"WORKLOAD-HEARTBEAT:{i}", flush=True)
-    time.sleep(1)
-print("WORKLOAD-COMPLETE", flush=True)
-`))
-
-	response := submitExecutionRequest(t, stack, buildSubmitRequestBody(t, stack))
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusAccepted {
-		t.Fatalf("expected 202, got %d body=%s", response.StatusCode, strings.TrimSpace(string(mustReadBody(t, response.Body))))
-	}
-	var payload admission.SubmitResult
-	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
-		t.Fatalf("decode submit response: %v", err)
-	}
-
-	jobID := stack.nomad.waitForExecutionJob(t, payload.RunID)
-	alloc := stack.nomad.waitForLatestAllocation(t, jobID)
-	stack.nomad.waitForAllocationLogsContaining(t, alloc.ID, "WORKLOAD-STARTED", 15*time.Second)
-	stack.mockSPIRE.setFailFetch(true)
-
-	terminalAlloc := stack.nomad.waitForTerminalAllocation(t, jobID)
-	if terminalAlloc.ClientStatus != "failed" {
-		t.Fatalf("expected helper death to fail the task, got %q", terminalAlloc.ClientStatus)
-	}
-	taskState := terminalAlloc.TaskStates["task"]
-	if !taskState.Failed {
-		t.Fatalf("expected task failure after helper death, got %+v", taskState)
-	}
-	logs := stack.nomad.allocLogs(t, terminalAlloc.ID)
-	if !strings.Contains(logs, "WORKLOAD-STARTED") {
-		t.Fatalf("expected workload to reach steady state before helper death, got %q", logs)
-	}
-	if strings.Contains(logs, "WORKLOAD-COMPLETE") {
-		t.Fatalf("did not expect workload to continue after helper death, got %q", logs)
+	for name, value := range found.Environment {
+		// Nomad passes a job's metadata on, and the run submitter in it is a
+		// SPIFFE name. It says who asked for the run and proves nothing.
+		if strings.HasPrefix(strings.ToUpper(name), "NOMAD_META_EXECUTION_SUBSTRATE.RUN_SUBMITTER") ||
+			strings.HasPrefix(strings.ToUpper(name), "NOMAD_META_EXECUTION_SUBSTRATE_RUN_SUBMITTER") {
+			continue
+		}
+		for _, word := range []string{"vault", "spiffe", "spire", "identity", "ssl_cert", "nomad_token"} {
+			if strings.Contains(strings.ToLower(name+"="+value), word) {
+				t.Errorf("the environment of the workload holds %q: %s=%s", word, name, value)
+			}
+		}
 	}
 }
 
 func TestSubmitFlowRejectsWorkloadArchiveWithSymlinkEntry(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{
+	stack := startSubmitStackWithOptions(t, submitStackOptions{
 		baseImage: "python:3.13-alpine",
 	})
 
@@ -959,7 +545,7 @@ func listNomadJobIDs(t *testing.T, harness *nomadHarness) []string {
 }
 
 func TestSubmitFlowMountsGovernedArtifactAndLifecycleStillWorks(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStack(t)
+	stack := startSubmitStack(t)
 	publishSubmitArtifactArchiveWithOptions(t, stack, buildArchiveFromScript(t, `#!/bin/sh
 set -eu
 echo START-BANNER
@@ -1010,7 +596,7 @@ func TestSubmitFlowMountsGovernedArtifactAndLifecycleWithInstalledSourceIdentity
 	requireMountedSourceNativeCapabilities(t)
 	envelope := requireMountedSourceWitnessEnvelope(t)
 	capture := &mountedSourceRegistrationCapture{}
-	stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{
+	stack := startSubmitStackWithOptions(t, submitStackOptions{
 		mountRegistrationCapture:         capture,
 		mountedSourceDockerTaskNameLabel: true,
 	})
@@ -1148,7 +734,7 @@ func requireMountedSourceNativeCapabilities(t *testing.T) {
 	if _, err := readMountedBootID(); err != nil {
 		t.Skip("mounted-source native witness not qualified by this test: host boot ID unavailable")
 	}
-	requireRuntimeIdentityCapabilities(t)
+	requireHealthyDockerBackedNomadClient(t)
 }
 
 func TestSubmitFlowRemovesRuntimeMountArchiveResidueAfterExtraction(t *testing.T) {
@@ -1377,7 +963,6 @@ type submitStack struct {
 
 	nomad       *nomadHarness
 	nomadServer *httptest.Server
-	mockSPIRE   *mockWorkloadAPIServer
 
 	ars *arsapp.App
 	egs *egsapp.App
@@ -1389,11 +974,10 @@ type submitStack struct {
 	agsRunning bool
 	esRunning  bool
 
-	publishResponse         submitPublishResponse
-	intentDigest            string
-	derivationSpecDigest    string
-	outputID                string
-	workloadZoneVaultDigest string
+	publishResponse      submitPublishResponse
+	intentDigest         string
+	derivationSpecDigest string
+	outputID             string
 }
 
 type submitPublishResponse struct {
@@ -1404,11 +988,6 @@ type submitPublishResponse struct {
 type submitStackOptions struct {
 	networkAccess                    bool
 	baseImage                        string
-	runtimeIdentityTmpfsSize         int64
-	mockSPIREJWTTTL                  time.Duration
-	mockSPIREFetchError              bool
-	workloadVaultAddress             string
-	workloadVaultCABundlePEM         string
 	allowedAGSCallerPrefixes         []string
 	allowedExecutionCallerPrefixes   []string
 	publishCallerPath                string
@@ -1552,10 +1131,9 @@ func TestRetainedResultReviewLegacySubmitFixtureAuthSetup(t *testing.T) {
 	auth := newSubmitStackSyntheticRetainedResultAuth(t, rootDir)
 	cfg := esconfig.ExecutionConfig{
 		StagingRootDir: stage, ResultsRootDir: results,
-		RetainedResultAuth:         auth,
-		BaseImage:                  "alpine:3.20",
-		RuntimeSupportBinary:       "/synthetic/es-runtime-support",
-		SPIREWorkloadAPISocketPath: "/synthetic/spire-agent.sock",
+		RetainedResultAuth:   auth,
+		BaseImage:            "alpine:3.20",
+		RuntimeSupportBinary: "/synthetic/es-runtime-support",
 	}
 	if err := cfg.Validate("execution"); err != nil {
 		t.Fatalf("shared submit fixture authentication config: %v", err)
@@ -1620,11 +1198,6 @@ func startSubmitStackWithOptions(t *testing.T, opts submitStackOptions) *submitS
 		}
 	}
 	runtimeSupportBinary := buildRuntimeSupportBinary(t, rootDir)
-	mockSPIRE := startMockWorkloadAPIServer(t, rootDir, mockWorkloadAPIServerOptions{
-		jwtTTL:    firstNonZeroDuration(opts.mockSPIREJWTTTL, 20*time.Second),
-		failFetch: opts.mockSPIREFetchError,
-	})
-
 	arsRootDir := filepath.Join(rootDir, "ars-storage")
 	if err := os.MkdirAll(arsRootDir, 0o755); err != nil {
 		t.Fatalf("mkdir ars storage root: %v", err)
@@ -1633,20 +1206,6 @@ func startSubmitStackWithOptions(t *testing.T, opts submitStackOptions) *submitS
 	if err := os.WriteFile(indexPath, []byte("{}\n"), 0o600); err != nil {
 		t.Fatalf("write empty artifact index: %v", err)
 	}
-
-	vaultConfig := map[string]any{
-		"address":      firstNonEmpty(opts.workloadVaultAddress, "https://vault.internal:8200"),
-		"auth_mount":   "jwt",
-		"auth_role":    "service_execution",
-		"jwt_audience": "vault",
-	}
-	if strings.TrimSpace(opts.workloadVaultCABundlePEM) != "" {
-		vaultConfig["ca_bundle_pem"] = opts.workloadVaultCABundlePEM
-	}
-	workloadZoneVaultBytes := mustMarshalJSON(t, map[string]any{
-		"vault_config": vaultConfig,
-	})
-	workloadZoneVaultDigest := writeBlobBytes(t, arsRootDir, workloadZoneVaultBytes)
 
 	allowedAGSCallerPrefixes := []string{"operator/local"}
 	if len(opts.allowedAGSCallerPrefixes) > 0 {
@@ -1660,19 +1219,17 @@ func startSubmitStackWithOptions(t *testing.T, opts submitStackOptions) *submitS
 	executionCallerPath := firstNonEmpty(opts.executionCallerPath, "operator/local")
 
 	stack := &submitStack{
-		fixture:                 fixture,
-		rootDir:                 rootDir,
-		arsRootDir:              arsRootDir,
-		indexPath:               indexPath,
-		publishCallerPath:       publishCallerPath,
-		executionCallerPath:     executionCallerPath,
-		nomad:                   nomad,
-		nomadServer:             nomadServer,
-		mockSPIRE:               mockSPIRE,
-		intentDigest:            labeledDigest("aa"),
-		derivationSpecDigest:    labeledDigest("bb"),
-		outputID:                "runtime",
-		workloadZoneVaultDigest: workloadZoneVaultDigest,
+		fixture:              fixture,
+		rootDir:              rootDir,
+		arsRootDir:           arsRootDir,
+		indexPath:            indexPath,
+		publishCallerPath:    publishCallerPath,
+		executionCallerPath:  executionCallerPath,
+		nomad:                nomad,
+		nomadServer:          nomadServer,
+		intentDigest:         labeledDigest("aa"),
+		derivationSpecDigest: labeledDigest("bb"),
+		outputID:             "runtime",
 	}
 
 	arsCfg := arsconfig.Config{
@@ -1835,11 +1392,6 @@ func startSubmitStackWithOptions(t *testing.T, opts submitStackOptions) *submitS
 				TimeoutSeconds: 5,
 			},
 		},
-		RuntimeConfig: esconfig.RuntimeConfigConfig{
-			WorkloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{
-				Digest: workloadZoneVaultDigest,
-			},
-		},
 		Verification: esconfig.VerificationConfig{
 			TrustModel: esconfig.SignerVerifierConfig{
 				Algorithm:    "ed25519",
@@ -1862,19 +1414,14 @@ func startSubmitStackWithOptions(t *testing.T, opts submitStackOptions) *submitS
 				PublicKeyHex: fixture.agsPublicKeyHex,
 			},
 		},
-		WorkloadVaultAuth: esconfig.WorkloadVaultAuthConfig{
-			DefaultMode: esconfig.WorkloadVaultAuthModeVaultIdentityJWT,
-		},
 		Nomad: nomadTLS.esNomadConfig(nomadBaseURL, nomadTokenFile),
 		Execution: esconfig.ExecutionConfig{
-			StagingRootDir:             stagingRoot,
-			ResultsRootDir:             resultsRoot,
-			RetainedResultAuth:         resultAuth,
-			BaseImage:                  firstNonEmpty(opts.baseImage, "alpine:3.20"),
-			RuntimeIdentityTmpfsSize:   opts.runtimeIdentityTmpfsSize,
-			RuntimeSupportBinary:       runtimeSupportBinary,
-			SPIREWorkloadAPISocketPath: mockSPIRE.socketPath,
-			RuntimeProfiles:            esconfig.RuntimeProfilesConfig{Agent: opts.agentProfile},
+			StagingRootDir:       stagingRoot,
+			ResultsRootDir:       resultsRoot,
+			RetainedResultAuth:   resultAuth,
+			BaseImage:            firstNonEmpty(opts.baseImage, "alpine:3.20"),
+			RuntimeSupportBinary: runtimeSupportBinary,
+			RuntimeProfiles:      esconfig.RuntimeProfilesConfig{Agent: opts.agentProfile},
 		},
 	}
 	if opts.nomadESConfig != nil {
@@ -1899,31 +1446,6 @@ func firstNonEmpty(value string, fallback string) string {
 		return fallback
 	}
 	return value
-}
-
-func firstNonZeroDuration(value time.Duration, fallback time.Duration) time.Duration {
-	if value <= 0 {
-		return fallback
-	}
-	return value
-}
-
-func startRuntimeIdentitySubmitStack(t *testing.T) *submitStack {
-	t.Helper()
-	requireRuntimeIdentityCapabilities(t)
-	return startSubmitStack(t)
-}
-
-func startRuntimeIdentitySubmitStackWithOptions(t *testing.T, opts submitStackOptions) *submitStack {
-	t.Helper()
-	requireRuntimeIdentityCapabilities(t)
-	return startSubmitStackWithOptions(t, opts)
-}
-
-func startRuntimeIdentitySubmitStackWithNetworkAccess(t *testing.T, networkAccess bool) *submitStack {
-	t.Helper()
-	requireRuntimeIdentityCapabilities(t)
-	return startSubmitStackWithNetworkAccess(t, networkAccess)
 }
 
 func requireHealthyDockerDaemon(t *testing.T) {
@@ -1984,70 +1506,6 @@ func probeHealthyDockerBackedNomadClientCapability() string {
 	return ""
 }
 
-func requireRuntimeIdentityCapabilities(t *testing.T) {
-	t.Helper()
-	requireHealthyDockerBackedNomadClient(t)
-
-	runtimeIdentityCapabilityProbe.once.Do(func() {
-		probeRoot, err := socketTestRootDirPath()
-		if err != nil {
-			runtimeIdentityCapabilityProbe.reason = runtimeIdentityCapabilitySkipReason(fmt.Sprintf("socket probe root unavailable: %v", err))
-			return
-		}
-		if err := os.MkdirAll(probeRoot, 0o755); err != nil {
-			runtimeIdentityCapabilityProbe.reason = runtimeIdentityCapabilitySkipReason(fmt.Sprintf("create socket probe root: %v", err))
-			return
-		}
-		socketDir, err := os.MkdirTemp(probeRoot, "execution-substrate-socket-probe-")
-		if err != nil {
-			runtimeIdentityCapabilityProbe.reason = runtimeIdentityCapabilitySkipReason(fmt.Sprintf("create socket probe dir: %v", err))
-			return
-		}
-		defer os.RemoveAll(socketDir)
-
-		socketPath := filepath.Join(socketDir, "spire-agent.sock")
-		listener, err := net.Listen("unix", socketPath)
-		if err != nil {
-			runtimeIdentityCapabilityProbe.reason = runtimeIdentityCapabilitySkipReason(fmt.Sprintf("listen on socket probe path: %v", err))
-			return
-		}
-		defer listener.Close()
-		go acceptRuntimeIdentitySocketProbeConnections(listener)
-
-		if reason := probeDockerRuntimeIdentitySocketMount(socketDir); reason != "" {
-			runtimeIdentityCapabilityProbe.reason = runtimeIdentityCapabilitySkipReason(reason)
-			return
-		}
-
-		probeWorkspace, err := runtimeIdentityCapabilityProbeWorkspace()
-		if err != nil {
-			runtimeIdentityCapabilityProbe.reason = runtimeIdentityCapabilitySkipReason(fmt.Sprintf("create Nomad allocation probe workspace: %v", err))
-			return
-		}
-		defer os.RemoveAll(probeWorkspace)
-
-		if reason := probeNomadRuntimeIdentitySocketAllocation(probeWorkspace, socketDir); reason != "" {
-			runtimeIdentityCapabilityProbe.reason = runtimeIdentityCapabilitySkipReason(reason)
-			return
-		}
-	})
-
-	if runtimeIdentityCapabilityProbe.reason != "" {
-		t.Skip(runtimeIdentityCapabilityProbe.reason)
-	}
-}
-
-func runtimeIdentityCapabilitySkipReason(detail string) string {
-	detail = strings.TrimSpace(detail)
-	if runtimeIdentityProbeLooksLikeDockerDesktopMacOS(detail) {
-		return runtimeIdentityCapabilitySkipPrefix + "; Docker Desktop/macOS failed capability probe: " + detail
-	}
-	if detail == "" {
-		return runtimeIdentityCapabilitySkipPrefix + "; capability probe failed"
-	}
-	return runtimeIdentityCapabilitySkipPrefix + "; capability probe failed: " + detail
-}
-
 func dockerBackedNomadCapabilitySkipReason(detail string) string {
 	if strings.TrimSpace(detail) == "" {
 		return dockerBackedNomadCapabilitySkipPrefix + "; capability probe failed"
@@ -2060,13 +1518,6 @@ func dockerDaemonCapabilitySkipReason(detail string) string {
 		return dockerDaemonCapabilitySkipPrefix + "; capability probe failed"
 	}
 	return dockerDaemonCapabilitySkipPrefix + "; capability probe failed: " + detail
-}
-
-func runtimeIdentityProbeLooksLikeDockerDesktopMacOS(detail string) bool {
-	lower := strings.ToLower(detail)
-	return strings.Contains(detail, "OSError: [Errno 95]") ||
-		strings.Contains(detail, "Errno 95") ||
-		strings.Contains(lower, "not supported")
 }
 
 func unexpectedNomadDependencyHandler() http.Handler {
@@ -2084,154 +1535,6 @@ func missingExecutionNomadHandler(runID string) http.Handler {
 		}
 		http.Error(w, "test unexpectedly reached Nomad dependency; this scenario should only probe a missing execution lookup", http.StatusServiceUnavailable)
 	})
-}
-
-func acceptRuntimeIdentitySocketProbeConnections(listener net.Listener) {
-	for {
-		connection, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		_ = connection.Close()
-	}
-}
-
-func probeDockerRuntimeIdentitySocketMount(socketDir string) string {
-	command := exec.Command("docker", "run", "--rm",
-		"--tmpfs", "/runtime:rw,size=1048576",
-		"--mount", "type=bind,src="+socketDir+",dst=/runtime/internal/source",
-		"python:3.13-alpine",
-		"sh", "-ceu", runtimeIdentitySocketProbeScript("DOCKER-RUNTIME-IDENTITY-SOCKET-PROBE-OK"),
-	)
-	output, err := command.CombinedOutput()
-	if err != nil {
-		return fmt.Sprintf("Docker bind-mounted SPIRE socket source directory probe failed: %v output=%s", err, strings.TrimSpace(string(output)))
-	}
-	if !strings.Contains(string(output), "DOCKER-RUNTIME-IDENTITY-SOCKET-PROBE-OK") {
-		return fmt.Sprintf("Docker bind-mounted SPIRE socket source directory probe did not report success output=%s", strings.TrimSpace(string(output)))
-	}
-	return ""
-}
-
-func probeNomadRuntimeIdentitySocketAllocation(rootDir string, socketDir string) string {
-	harness, reason := startNomadHarnessForCapabilityProbe(rootDir)
-	if reason != "" {
-		return fmt.Sprintf("Nomad Docker allocation execution probe failed: %s", reason)
-	}
-	defer harness.stop()
-
-	jobID := fmt.Sprintf("runtime-identity-capability-probe-%d", time.Now().UnixNano())
-	jobSpec := map[string]any{
-		"Job": map[string]any{
-			"ID":          jobID,
-			"Name":        jobID,
-			"Type":        "batch",
-			"Datacenters": []string{"dc1"},
-			"TaskGroups": []any{
-				map[string]any{
-					"Name":  "group",
-					"Count": 1,
-					"RestartPolicy": map[string]any{
-						"Attempts": 0,
-						"Mode":     "fail",
-						"Interval": int64(time.Minute),
-						"Delay":    int64(10 * time.Second),
-					},
-					"ReschedulePolicy": map[string]any{
-						"Attempts":      0,
-						"Unlimited":     false,
-						"Delay":         int64(0),
-						"DelayFunction": "constant",
-						"MaxDelay":      int64(0),
-					},
-					"Tasks": []any{
-						map[string]any{
-							"Name":   "task",
-							"Driver": "docker",
-							"Config": map[string]any{
-								"image":   "python:3.13-alpine",
-								"command": "sh",
-								"args": []string{
-									"-ceu",
-									runtimeIdentitySocketProbeScript("NOMAD-RUNTIME-IDENTITY-SOCKET-PROBE-OK"),
-								},
-								"network_mode": "none",
-								"mounts": []any{
-									map[string]any{
-										"type":     "tmpfs",
-										"target":   "/runtime",
-										"readonly": false,
-										"tmpfs_options": map[string]any{
-											"size": int64(1 << 20),
-										},
-									},
-									map[string]any{
-										"type":     "bind",
-										"source":   socketDir,
-										"target":   "/runtime/internal/source",
-										"readonly": true,
-									},
-								},
-							},
-							"Resources": map[string]any{
-								"CPU":      10,
-								"MemoryMB": 64,
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	body, err := json.Marshal(jobSpec)
-	if err != nil {
-		return fmt.Sprintf("marshal Nomad allocation probe job failed: %v", err)
-	}
-	response, err := harness.httpClient(5*time.Second).Post(harness.addr+"/v1/jobs", "application/json", bytes.NewReader(body))
-	if err != nil {
-		return fmt.Sprintf("submit Nomad allocation probe job failed: %v", err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		payload, _ := io.ReadAll(response.Body)
-		return fmt.Sprintf("submit Nomad allocation probe job returned status %d body=%s", response.StatusCode, strings.TrimSpace(string(payload)))
-	}
-
-	allocation, waitReason := harness.waitForTerminalAllocationResult(jobID, 45*time.Second)
-	if waitReason != "" {
-		return waitReason
-	}
-	stdout, stdoutErr := harness.tryAllocLogs(allocation.ID)
-	if allocation.ClientStatus != "complete" {
-		stderr, _ := harness.tryAllocStderrLogs(allocation.ID)
-		return fmt.Sprintf("Nomad Docker allocation probe expected complete status, got %q task_state=%+v stdout=%q stderr=%q", allocation.ClientStatus, allocation.TaskStates["task"], stdout, stderr)
-	}
-	taskState := allocation.TaskStates["task"]
-	if taskState.Failed || taskState.exitCode() != 0 {
-		stderr, _ := harness.tryAllocStderrLogs(allocation.ID)
-		return fmt.Sprintf("Nomad Docker allocation probe task failed: task_state=%+v stdout=%q stderr=%q", taskState, stdout, stderr)
-	}
-	if stdoutErr != nil {
-		return fmt.Sprintf("Nomad Docker allocation probe log read failed: %v output=%s", stdoutErr, strings.TrimSpace(stdout))
-	}
-	if !strings.Contains(stdout, "NOMAD-RUNTIME-IDENTITY-SOCKET-PROBE-OK") {
-		return fmt.Sprintf("Nomad Docker allocation probe did not report mounted socket reachability: stdout=%q", stdout)
-	}
-	return ""
-}
-
-func runtimeIdentitySocketProbeScript(successMarker string) string {
-	return `ln -s /runtime/internal/source/spire-agent.sock /runtime/internal-spire-agent.sock
-python3 - <<'PY'
-import socket
-
-client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-client.settimeout(5)
-client.connect("/runtime/internal-spire-agent.sock")
-client.close()
-print("` + successMarker + `", flush=True)
-PY`
 }
 
 func runtimeIdentityCapabilityProbeWorkspace() (string, error) {
@@ -2640,19 +1943,6 @@ func findTaskMountByTarget(t *testing.T, rawMounts any, target string) map[strin
 	}
 	t.Fatalf("expected mount targeting %q in %#v", target, rawMounts)
 	return nil
-}
-
-func assertNoRawSPIREEnvLeak(t *testing.T, env map[string]string, rawSPIREPath string) {
-	t.Helper()
-
-	for key, value := range env {
-		if strings.Contains(strings.TrimSpace(value), "spire-agent.sock") {
-			t.Fatalf("did not expect workload env %q to expose helper-private SPIRE socket path: %q", key, value)
-		}
-		if strings.TrimSpace(rawSPIREPath) != "" && strings.Contains(strings.TrimSpace(value), strings.TrimSpace(rawSPIREPath)) {
-			t.Fatalf("did not expect workload env %q to expose raw SPIRE source path: %q", key, value)
-		}
-	}
 }
 
 type nomadHarness struct {
@@ -3481,133 +2771,6 @@ func (s *submitStack) shutdownAll(t *testing.T) {
 		s.nomadServer = nil
 	}
 	s.nomad.shutdown(t)
-}
-
-type mockWorkloadAPIServerOptions struct {
-	jwtTTL    time.Duration
-	failFetch bool
-}
-
-type mockWorkloadAPIServer struct {
-	workloadpb.UnimplementedSpiffeWorkloadAPIServer
-
-	socketDir  string
-	socketPath string
-	listener   net.Listener
-	server     *grpc.Server
-	signer     jose.Signer
-	subject    string
-
-	mu        sync.RWMutex
-	jwtTTL    time.Duration
-	failFetch bool
-}
-
-func startMockWorkloadAPIServer(t *testing.T, rootDir string, opts mockWorkloadAPIServerOptions) *mockWorkloadAPIServer {
-	t.Helper()
-
-	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("generate mock workload api signing key: %v", err)
-	}
-	signer, err := jose.NewSigner(
-		jose.SigningKey{Algorithm: jose.RS256, Key: privateKey},
-		(&jose.SignerOptions{}).WithType("JWT").WithHeader("kid", "mock-workload-api"),
-	)
-	if err != nil {
-		t.Fatalf("build mock workload api signer: %v", err)
-	}
-
-	socketDir, err := os.MkdirTemp(socketTestRootDir(t), "execution-substrate-spire-")
-	if err != nil {
-		t.Fatalf("create mock workload api socket dir: %v", err)
-	}
-	socketPath := filepath.Join(socketDir, "spire-agent.sock")
-	_ = os.Remove(socketPath)
-	listener, err := net.Listen("unix", socketPath)
-	if err != nil {
-		_ = os.RemoveAll(socketDir)
-		t.Fatalf("listen on mock workload api socket: %v", err)
-	}
-
-	server := &mockWorkloadAPIServer{
-		socketDir:  socketDir,
-		socketPath: socketPath,
-		listener:   listener,
-		server:     grpc.NewServer(),
-		signer:     signer,
-		subject:    "spiffe://execution.internal/workload",
-		jwtTTL:     firstNonZeroDuration(opts.jwtTTL, 20*time.Second),
-		failFetch:  opts.failFetch,
-	}
-	workloadpb.RegisterSpiffeWorkloadAPIServer(server.server, server)
-
-	go func() {
-		_ = server.server.Serve(listener)
-	}()
-
-	return server
-}
-
-func (s *mockWorkloadAPIServer) stop() {
-	if s == nil {
-		return
-	}
-	s.server.Stop()
-	if s.listener != nil {
-		_ = s.listener.Close()
-	}
-	if strings.TrimSpace(s.socketPath) != "" {
-		_ = os.Remove(s.socketPath)
-	}
-	if strings.TrimSpace(s.socketDir) != "" {
-		_ = os.RemoveAll(s.socketDir)
-	}
-}
-
-func (s *mockWorkloadAPIServer) setFailFetch(value bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.failFetch = value
-}
-
-func (s *mockWorkloadAPIServer) FetchJWTSVID(ctx context.Context, request *workloadpb.JWTSVIDRequest) (*workloadpb.JWTSVIDResponse, error) {
-	s.mu.RLock()
-	failFetch := s.failFetch
-	jwtTTL := s.jwtTTL
-	s.mu.RUnlock()
-
-	if failFetch {
-		return nil, status.Error(codes.Unavailable, "mock workload api is configured to fail fetches")
-	}
-	if len(request.Audience) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "audience is required")
-	}
-	if strings.TrimSpace(request.SpiffeId) != "" && strings.TrimSpace(request.SpiffeId) != s.subject {
-		return nil, status.Error(codes.NotFound, "unknown spiffe id")
-	}
-
-	claims := jwt.Claims{
-		Subject:  s.subject,
-		Audience: jwt.Audience(request.Audience),
-		IssuedAt: jwt.NewNumericDate(time.Now().UTC()),
-		Expiry:   jwt.NewNumericDate(time.Now().UTC().Add(jwtTTL)),
-	}
-
-	token, err := jwt.Signed(s.signer).Claims(claims).Serialize()
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "mint jwt-svid: %v", err)
-	}
-
-	return &workloadpb.JWTSVIDResponse{
-		Svids: []*workloadpb.JWTSVID{
-			{
-				SpiffeId: s.subject,
-				Svid:     token,
-				Hint:     "default",
-			},
-		},
-	}, nil
 }
 
 func buildRuntimeSupportBinary(t *testing.T, rootDir string) string {

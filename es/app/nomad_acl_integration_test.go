@@ -663,7 +663,7 @@ func assertESAccessControlRefusal(t *testing.T, label string, status int, payloa
 // it registers anything, and submits once the anonymous policy is gone.
 func TestSubmitRefusesANomadThatDoesNotEnforceACLs(t *testing.T) {
 	t.Run("anonymous policy", func(t *testing.T) {
-		stack := startRuntimeIdentitySubmitStack(t)
+		stack := startSubmitStack(t)
 		status, body := nomadRawRequest(t, http.MethodPost, stack.nomad.addr+"/v1/acl/policy/anonymous", stack.nomad.managementToken,
 			mustMarshalJSON(t, map[string]string{"Name": "anonymous", "Rules": `namespace "default" { policy = "read" }`}))
 		if status != http.StatusOK {
@@ -684,7 +684,7 @@ func TestSubmitRefusesANomadThatDoesNotEnforceACLs(t *testing.T) {
 	})
 
 	t.Run("ACLs disabled", func(t *testing.T) {
-		stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{nomadACLDisabled: true})
+		stack := startSubmitStackWithOptions(t, submitStackOptions{nomadACLDisabled: true})
 		refusedStatus, payload := submitExecutionExpectingRefusal(t, stack)
 		assertESAccessControlRefusal(t, "ACLs disabled", refusedStatus, payload)
 		if jobs := nomadJobIDsInEveryNamespace(t, stack.nomad); len(jobs) != 0 {

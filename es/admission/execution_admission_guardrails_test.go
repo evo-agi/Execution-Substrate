@@ -35,9 +35,7 @@ func TestResolvedExecutionPlanSourcePrivacyGuardrails(t *testing.T) {
 		"submitConfigSnapshot":           false,
 		"resolvedTaskResources":          false,
 		"resolvedRuntimeProfile":         false,
-		"resolvedWorkloadVaultPlan":      false,
 		"resolvedMountPlan":              false,
-		"resolvedRuntimeMountInputs":     false,
 		"resolvedRestartPolicy":          false,
 		"resolvedReschedulePolicy":       false,
 		"resolvedAgentContainer":         false,
@@ -45,7 +43,6 @@ func TestResolvedExecutionPlanSourcePrivacyGuardrails(t *testing.T) {
 		"resolvedAuthorityPlan":          false,
 		"resolvedPlanFacts":              false,
 		"resolvedExecutionPlan":          false,
-		"resolvedTrustMaterial":          false,
 		"validatedMountArchive":          false,
 		"validatedMountEntry":            false,
 		"resolvedMaterialFacts":          false,
@@ -87,7 +84,7 @@ func TestResolvedExecutionPlanSourcePrivacyGuardrails(t *testing.T) {
 							t.Fatalf("private type %s exports field %s", typeSpec.Name.Name, name.Name)
 						}
 						fieldType := exprSourceName(field.Type)
-						if fieldType == "PrepareRequest" || fieldType == "esconfig.Config" || fieldType == "executionRuntimeProfile" || fieldType == "esconfig.ResolvedWorkloadVaultAuthPlan" {
+						if fieldType == "PrepareRequest" || fieldType == "esconfig.Config" || fieldType == "executionRuntimeProfile" {
 							t.Fatalf("private type %s retains unresolved source type %s", typeSpec.Name.Name, fieldType)
 						}
 					}
@@ -133,19 +130,16 @@ func TestResolvedExecutionPlanSourcePrivacyGuardrails(t *testing.T) {
 
 func TestResolvedExecutionPlanPostFreezeConsumerGuardrails(t *testing.T) {
 	assertSingleTypedParameter(t, "submit.go", "buildNomadJobSpec", "resolvedNomadJobProjection")
-	assertSingleTypedParameter(t, "authorityhandoff.go", "buildResolvedExecutionAuthorityHandoff", "executionAuthorityHandoffProjection")
+	assertSingleTypedParameter(t, "authorityhandoff.go", "buildExecutionAuthorityHandoff", "string")
+	assertSingleTypedParameter(t, "authorityhandoff.go", "executionAuthorityMetadata", "resolvedAuthorityPlan")
 	authoritySource := mustReadAdmissionSource(t, "authorityhandoff.go")
-	authorityProjection := admissionSourceSection(t, authoritySource, "type executionAuthorityHandoffProjection struct", "func newExecutionAuthorityHandoffProjection")
-	assertAdmissionFoundationOmitsAll(t, "post-freeze authority projections", authorityProjection,
-		"map[string]string", "executionRuntimeProfile", "esconfig.ResolvedWorkloadVaultAuthPlan",
-	)
-	authorityBuilder := admissionSourceSection(t, authoritySource, "func buildResolvedExecutionAuthorityHandoff", "func buildExecutionAuthorityHandoff")
+	authorityBuilder := admissionSourceSection(t, authoritySource, "func buildExecutionAuthorityHandoff", "func executionAuthorityMetadata")
 	assertAdmissionFoundationOmitsAll(t, "typed authority builder defaults", authorityBuilder,
-		"strings.TrimSpace", "map[string]string", "executionRuntimeProfile", "esconfig.ResolvedWorkloadVaultAuthPlan",
+		"strings.TrimSpace", "map[string]string", "executionRuntimeProfile",
 	)
 	metadataBuilder := admissionSourceSection(t, authoritySource, "func executionAuthorityMetadata", "func executionAuthorityHandoffFromSubmittedRuntimeSpec")
 	assertAdmissionFoundationOmitsAll(t, "typed authority metadata defaults", metadataBuilder,
-		"strings.TrimSpace", "map[string]string", "executionRuntimeProfile", "esconfig.ResolvedWorkloadVaultAuthPlan",
+		"strings.TrimSpace", "map[string]string", "executionRuntimeProfile",
 	)
 
 	submitSource := mustReadAdmissionSource(t, "submit.go")
@@ -518,7 +512,7 @@ func TestFiniteSemanticShapeGuardrailsRejectMutants(t *testing.T) {
 				return validatePlanPayloadProjectionSources(sources)
 			},
 			mutate: func(sources map[string]string) {
-				sources["authorityhandoff.go"] = strings.Replace(sources["authorityhandoff.go"], "\t\texecutionAuthorityMetadataSchemaKey:                  executionAuthorityMetadataSchemaVersion,", "\t\t\"payload_digest\": \"private\",\n\t\texecutionAuthorityMetadataSchemaKey:                  executionAuthorityMetadataSchemaVersion,", 1)
+				sources["authorityhandoff.go"] = strings.Replace(sources["authorityhandoff.go"], "\t\texecutionAuthorityMetadataSchemaKey:         executionAuthorityMetadataSchemaVersion,", "\t\t\"payload_digest\": \"private\",\n\t\texecutionAuthorityMetadataSchemaKey:         executionAuthorityMetadataSchemaVersion,", 1)
 			},
 		},
 		{
@@ -534,7 +528,7 @@ func TestFiniteSemanticShapeGuardrailsRejectMutants(t *testing.T) {
 				return validatePlanPayloadProjectionSources(sources)
 			},
 			mutate: func(sources map[string]string) {
-				sources["authorityhandoff.go"] = strings.Replace(sources["authorityhandoff.go"], "\treturn result\n}\n\nfunc buildExecutionAuthorityHandoff", "\tresult.Evidence.Source = \"payload_digest:\" + projection.runtimeProfileName\n\treturn result\n}\n\nfunc buildExecutionAuthorityHandoff", 1)
+				sources["authorityhandoff.go"] = strings.Replace(sources["authorityhandoff.go"], "\t\t\tSource:          executionAuthorityEvidenceSourceSubmittedRuntimeSpec,", "\t\t\tSource:          \"payload_digest:\" + runtimeProfileName,", 1)
 			},
 		},
 		{
@@ -670,7 +664,7 @@ func (s *Service) Submit() { s.resolveExecutionForSubmit(); cleanHelper() }
 func newResolvedRunProjection() {}
 func (resolvedRunProjection) nomadJobProjection() {}
 func buildNomadJobSpec() {}
-func buildResolvedExecutionAuthorityHandoff() {}
+func buildExecutionAuthorityHandoff() {}
 func executionAuthorityMetadata() {}
 func (executionPackageLayout) runtimeMountSpecs() {}
 func cleanHelper() {}
@@ -935,7 +929,7 @@ func (s *Service) Submit() { s.resolveExecutionForSubmit(); newResolvedRunProjec
 func newResolvedRunProjection() { cleanHelper() }
 func (resolvedRunProjection) nomadJobProjection() {}
 func buildNomadJobSpec() {}
-func buildResolvedExecutionAuthorityHandoff() {}
+func buildExecutionAuthorityHandoff() {}
 func executionAuthorityMetadata() {}
 func (executionPackageLayout) runtimeMountSpecs() {}
 func cleanHelper() {}
@@ -1010,7 +1004,7 @@ func (s *Service) Submit(response *http.Response) {
 func newResolvedRunProjection() {}
 func (resolvedRunProjection) nomadJobProjection() {}
 func buildNomadJobSpec() {}
-func buildResolvedExecutionAuthorityHandoff() {}
+func buildExecutionAuthorityHandoff() {}
 func executionAuthorityMetadata() {}
 func (executionPackageLayout) runtimeMountSpecs() {}
 func (c *nomadClient) submitJob(response *http.Response) error {
@@ -1110,7 +1104,7 @@ func (run resolvedRunProjection) nomadJobProjection() resolvedNomadJobProjection
 func buildNomadJobSpec(provider resolvedNomadJobProjection) *nomadJob {
 	return &nomadJob{Datacenters: append([]string(nil), provider.datacenters...), Meta: map[string]string{}}
 }
-func buildResolvedExecutionAuthorityHandoff() {}
+func buildExecutionAuthorityHandoff() {}
 func executionAuthorityMetadata() {}
 func (executionPackageLayout) runtimeMountSpecs() {}
 func (c *nomadClient) submitJob(job *nomadJob) { c.client.CloseIdleConnections(); _ = job }
@@ -1195,28 +1189,28 @@ func validatePlanStructInventories(sources map[string]string) error {
 			"privateExecutionValue", "artifactDigest:string", "verifiedArtifactDigest:string", "payloadDigest:string", "targetPath:string", "readOnly:bool",
 		},
 		"resolvedPlanFacts": {
-			"privateExecutionValue", "requestSchemaVersion:string", "invocationSchemaVersion:string", "mode:ExecutionMode", "timeoutSeconds:int", "resources:resolvedTaskResources", "runtimeProfile:resolvedRuntimeProfile", "artifactDigest:string", "payloadDigest:string", "derivationSpecDigest:string", "outputID:string", "runtimeCommand:resolvedRuntimeCommand", "semanticEnvironment:map[string]string", "mounts:[]resolvedMountPlan", "networkAccess:bool", "authority:resolvedAuthorityPlan", "runtimeSupportDigest:string", "runtimeIdentityTmpfsSize:int64", "jobEnvelope:resolvedJobEnvelope",
+			"privateExecutionValue", "requestSchemaVersion:string", "invocationSchemaVersion:string", "mode:ExecutionMode", "timeoutSeconds:int", "resources:resolvedTaskResources", "runtimeProfile:resolvedRuntimeProfile", "artifactDigest:string", "payloadDigest:string", "derivationSpecDigest:string", "outputID:string", "runtimeCommand:resolvedRuntimeCommand", "semanticEnvironment:map[string]string", "mounts:[]resolvedMountPlan", "networkAccess:bool", "authority:resolvedAuthorityPlan", "runtimeSupportDigest:string", "jobEnvelope:resolvedJobEnvelope",
 		},
 		"resolvedExecutionPlan": {
-			"privateExecutionValue", "requestSchemaVersion:string", "invocationSchemaVersion:string", "mode:ExecutionMode", "timeoutSeconds:int", "resources:resolvedTaskResources", "runtimeProfile:resolvedRuntimeProfile", "artifactDigest:string", "payloadDigest:string", "derivationSpecDigest:string", "outputID:string", "runtimeCommand:resolvedRuntimeCommand", "semanticEnvironment:map[string]string", "mounts:[]resolvedMountPlan", "networkAccess:bool", "authority:resolvedAuthorityPlan", "runtimeSupportDigest:string", "runtimeIdentityTmpfsSize:int64", "jobEnvelope:resolvedJobEnvelope",
+			"privateExecutionValue", "requestSchemaVersion:string", "invocationSchemaVersion:string", "mode:ExecutionMode", "timeoutSeconds:int", "resources:resolvedTaskResources", "runtimeProfile:resolvedRuntimeProfile", "artifactDigest:string", "payloadDigest:string", "derivationSpecDigest:string", "outputID:string", "runtimeCommand:resolvedRuntimeCommand", "semanticEnvironment:map[string]string", "mounts:[]resolvedMountPlan", "networkAccess:bool", "authority:resolvedAuthorityPlan", "runtimeSupportDigest:string", "jobEnvelope:resolvedJobEnvelope",
 		},
 		"resolvedMaterialFacts": {
-			"privateExecutionValue", "payloadBytes:[]byte", "runtimeSupportBytes:[]byte", "mounts:[]validatedMountArchive", "trust:resolvedTrustMaterial",
+			"privateExecutionValue", "payloadBytes:[]byte", "runtimeSupportBytes:[]byte", "mounts:[]validatedMountArchive",
 		},
 		"resolvedExecutionMaterial": {
-			"privateExecutionValue", "payloadBytes:[]byte", "runtimeSupportBytes:[]byte", "mounts:[]validatedMountArchive", "trust:resolvedTrustMaterial",
+			"privateExecutionValue", "payloadBytes:[]byte", "runtimeSupportBytes:[]byte", "mounts:[]validatedMountArchive",
 		},
 		"hostMaterializationContext": {
-			"privateExecutionValue", "stagingRootDir:string", "owner:executionPlatformStateOwner", "spireSourceDir:string", "datacenter:string",
+			"privateExecutionValue", "stagingRootDir:string", "owner:executionPlatformStateOwner", "datacenter:string",
 		},
 		"normalizedSubmitPlacementFacts": {
-			"privateExecutionValue", "stagingRootDir:string", "resultsRootDir:string", "spireSourceDir:string", "datacenter:string",
+			"privateExecutionValue", "stagingRootDir:string", "resultsRootDir:string", "datacenter:string",
 		},
 		"resolvedRunProjection": {
-			"privateExecutionValue", "runID:string", "jobID:string", "submitter:grantcaller.Caller", "layout:executionPackageLayout", "runtimeCommand:resolvedRuntimeCommand", "runtimeImage:string", "environment:map[string]string", "mounts:[]resolvedMountPlan", "networkMode:string", "resources:resolvedTaskResources", "runtimeMountInputs:resolvedRuntimeMountInputs", "jobEnvelope:resolvedJobEnvelope", "datacenters:[]string", "artifactDigest:string", "derivationDigest:string", "outputID:string", "authorityHandoff:executionAuthorityHandoffProjection",
+			"privateExecutionValue", "runID:string", "jobID:string", "submitter:grantcaller.Caller", "layout:executionPackageLayout", "runtimeCommand:resolvedRuntimeCommand", "runtimeImage:string", "environment:map[string]string", "mounts:[]resolvedMountPlan", "networkMode:string", "resources:resolvedTaskResources", "jobEnvelope:resolvedJobEnvelope", "datacenters:[]string", "artifactDigest:string", "derivationDigest:string", "outputID:string", "authority:resolvedAuthorityPlan",
 		},
 		"resolvedNomadJobProjection": {
-			"privateExecutionValue", "runID:string", "jobID:string", "submitter:grantcaller.Caller", "layout:executionPackageLayout", "runtimeCommand:resolvedRuntimeCommand", "runtimeImage:string", "environment:map[string]string", "stagedMounts:[]stagedRuntimeMount", "networkMode:string", "resources:resolvedTaskResources", "runtimeMountInputs:resolvedRuntimeMountInputs", "jobEnvelope:resolvedJobEnvelope", "datacenters:[]string", "artifactDigest:string", "mountArtifactDigests:string", "derivationDigest:string", "outputID:string", "authorityMetadata:executionAuthorityMetadataProjection",
+			"privateExecutionValue", "runID:string", "jobID:string", "submitter:grantcaller.Caller", "layout:executionPackageLayout", "runtimeCommand:resolvedRuntimeCommand", "runtimeImage:string", "environment:map[string]string", "stagedMounts:[]stagedRuntimeMount", "networkMode:string", "resources:resolvedTaskResources", "jobEnvelope:resolvedJobEnvelope", "datacenters:[]string", "artifactDigest:string", "mountArtifactDigests:string", "derivationDigest:string", "outputID:string", "authority:resolvedAuthorityPlan",
 		},
 	}
 	got := make(map[string][]string, len(want))
@@ -1292,11 +1286,11 @@ func validatePlanBoundedSourceInventories(sources map[string]string) error {
 	if resolved == "" || executionPackage == "" || service == "" || submit == "" {
 		return fmt.Errorf("B1 source inventory is incomplete")
 	}
-	planSection, err := planSourceSection(resolved, "type resolvedPlanFacts struct", "type resolvedTrustMaterial struct")
+	planSection, err := planSourceSection(resolved, "type resolvedPlanFacts struct", "type validatedMountEntry struct")
 	if err != nil {
 		return err
 	}
-	for _, forbidden := range []string{"stagingRootDir", "resultsRootDir", "owner", "spireSourceDir", "datacenter", "runID", "jobID", "networkMode", "runtimeArguments", "[]byte", "PrepareRequest", "esconfig.Config"} {
+	for _, forbidden := range []string{"stagingRootDir", "resultsRootDir", "owner", "datacenter", "runID", "jobID", "networkMode", "runtimeArguments", "[]byte", "PrepareRequest", "esconfig.Config"} {
 		if strings.Contains(planSection, forbidden) {
 			return fmt.Errorf("semantic plan retains forbidden host/run/raw fact %q", forbidden)
 		}
@@ -1318,7 +1312,6 @@ func validatePlanBoundedSourceInventories(sources map[string]string) error {
 		}
 	}
 	for value, count := range map[string]int{
-		"host.spireSourceDir":                         1,
 		"host.datacenter":                             1,
 		"environment[platformStateOwnerUIDEnvKey]":    1,
 		"environment[platformStateOwnerGIDEnvKey]":    1,
@@ -1366,9 +1359,6 @@ func validatePlanBoundedSourceInventories(sources map[string]string) error {
 	for _, required := range []string{
 		`normalizeAbsoluteSubmitPath("execution staging root", config.stagingRootDir)`,
 		`normalizeAbsoluteSubmitPath("execution results root", config.resultsRootDir)`,
-		`normalizeAbsoluteSubmitPath("SPIRE workload API socket", config.spireWorkloadAPISocketPath)`,
-		"spireSourceDir := filepath.Dir(spireSocketPath)",
-		"filepath.IsAbs(spireSourceDir)",
 		"datacenter := strings.TrimSpace(config.datacenter)",
 	} {
 		if strings.Count(placementSection, required) != 1 {
@@ -1379,13 +1369,13 @@ func validatePlanBoundedSourceInventories(sources map[string]string) error {
 	if err != nil {
 		return err
 	}
-	wantLiterals := []string{"--", "--entrypoint", "--payload-archive", "--result-dir", "--timeout-seconds", "--work-dir", "supervisor"}
+	wantLiterals := []string{"--", "--entrypoint", "--no-identity", "--payload-archive", "--result-dir", "--timeout-seconds", "--work-dir", "supervisor"}
 	for _, literal := range wantLiterals {
 		if !reflect.DeepEqual(literalSites[literal], []string{"executionpackage.go:newResolvedRuntimeCommand"}) {
 			return fmt.Errorf("runtime command grammar inventory changed for %q: %v", literal, literalSites[literal])
 		}
 	}
-	for literal, count := range map[string]int{"--no-identity": 1, "--private-dir": 2, "--closed-dir": 3} {
+	for literal, count := range map[string]int{"--private-dir": 2, "--closed-dir": 3} {
 		sites := literalSites[literal]
 		if len(sites) != count {
 			return fmt.Errorf("agent supervisor option inventory changed for %q: %v", literal, sites)
@@ -1431,14 +1421,13 @@ func validatePlanBoundedSourceInventories(sources map[string]string) error {
 		"placement, placementErr := normalizeSubmitPlacementFacts(config)",
 		"resolveExecutionPlatformStateOwnerModel(placement.stagingRootDir, placement.resultsRootDir, nil)",
 		"placement.stagingRootDir",
-		"placement.spireSourceDir",
 		"placement.datacenter",
 	} {
 		if !strings.Contains(resolverSection, required) {
 			return fmt.Errorf("normalized host-context capture lost %q", required)
 		}
 	}
-	for _, raw := range []string{"filepath.Dir(config.spireWorkloadAPISocketPath)", "newHostMaterializationContext(\n\t\tconfig.stagingRootDir", "\n\t\tconfig.datacenter"} {
+	for _, raw := range []string{"newHostMaterializationContext(\n\t\tconfig.stagingRootDir", "\n\t\tconfig.datacenter"} {
 		if strings.Contains(resolverSection, raw) {
 			return fmt.Errorf("host-context capture rereads raw configured fact %q", raw)
 		}
@@ -1469,7 +1458,7 @@ func validatePlanPayloadProjectionSources(sources map[string]string) error {
 	if err != nil {
 		return err
 	}
-	authorityBuilder, err := planSourceSection(authority, "func buildResolvedExecutionAuthorityHandoff", "func buildExecutionAuthorityHandoff")
+	authorityBuilder, err := planSourceSection(authority, "func buildExecutionAuthorityHandoff", "func executionAuthorityMetadata")
 	if err != nil {
 		return err
 	}
@@ -1490,9 +1479,8 @@ func validatePlanPayloadProjectionSources(sources map[string]string) error {
 		}
 	}
 	for value, count := range map[string]int{
-		"executionAuthorityMetadataSchemaKey:                  executionAuthorityMetadataSchemaVersion":  1,
-		"executionAuthorityMetadataRuntimeProfileKey:          projection.runtimeProfileName":            1,
-		"executionAuthorityMetadataWorkloadZoneVaultConfigKey: projection.workloadZoneVaultConfigDigest": 1,
+		"executionAuthorityMetadataSchemaKey:         executionAuthorityMetadataSchemaVersion": 1,
+		"executionAuthorityMetadataRuntimeProfileKey: authority.runtimeProfileName":           1,
 	} {
 		if strings.Count(metadata, value) != count {
 			return fmt.Errorf("provider authority metadata key/source inventory changed for %q", value)
@@ -1548,8 +1536,7 @@ func validatePlanLiteralGoldenSource(resolvedTestSource string, submitTestSource
 		"planDefaultAuthorityHandoffGolden": false,
 	}
 	directLedgers := map[string]bool{
-		"planDefaultNomadJobTokenLedger":         false,
-		"planDefaultAuthorityHandoffTokenLedger": false,
+		"planDefaultNomadJobTokenLedger": false,
 	}
 	var goldenTest *ast.FuncDecl
 	for _, declaration := range file.Decls {
@@ -1627,7 +1614,7 @@ func validatePlanLiteralGoldenSource(resolvedTestSource string, submitTestSource
 		"rejectPlanActualGoldenTokens(actualJob)",
 		"rejectPlanActualGoldenTokens(actualHandoff)",
 		"expandPlanExpectedGolden(expectedJob, planDefaultNomadJobTokenLedger, values)",
-		"expandPlanExpectedGolden(expectedHandoff, planDefaultAuthorityHandoffTokenLedger, values)",
+		"expandPlanExpectedGolden(expectedHandoff, nil, values)",
 		"registrationCalls != 1",
 	} {
 		if strings.Count(section, required) != 1 {
@@ -1999,12 +1986,6 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			want:         map[string]int{"es/admission/executionpackage.go:materializeExecutionInputs": 1},
 		},
 		{
-			label:        "workload trust stage",
-			receiverName: "executionPackageLayout",
-			functionName: "stageWorkloadVaultTrustMaterial",
-			want:         map[string]int{"es/admission/executionpackage.go:materializeExecutionInputs": 1},
-		},
-		{
 			label:        "runtime support stage",
 			receiverName: "executionPackageLayout",
 			functionName: "stageCapturedRuntimeSupportBinary",
@@ -2026,7 +2007,6 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			functionName: "ensureDirectory",
 			want: map[string]int{
 				"es/admission/executionpackage.go:executionPackageLayout.stagePayload":                    1,
-				"es/admission/executionpackage.go:executionPackageLayout.stageWorkloadVaultTrustMaterial": 1,
 				"es/admission/mounts.go:materializeValidatedRuntimeMounts":                                2,
 				"es/admission/mounts.go:materializeValidatedMountEntries":                                 2,
 				"es/admission/staging_custody.go:stagingCustody.writeFileWithHookAndParentMode":           1,
@@ -2038,7 +2018,6 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			functionName: "writeFile",
 			want: map[string]int{
 				"es/admission/executionpackage.go:executionPackageLayout.stagePayload":                      1,
-				"es/admission/executionpackage.go:executionPackageLayout.stageWorkloadVaultTrustMaterial":   2,
 				"es/admission/executionpackage.go:executionPackageLayout.stageCapturedRuntimeSupportBinary": 1,
 			},
 		},
@@ -2158,7 +2137,6 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 	wantCustodyAcceptors := []string{
 		"es/admission/executionpackage.go:executionPackageLayout.stageCapturedRuntimeSupportBinary",
 		"es/admission/executionpackage.go:executionPackageLayout.stagePayload",
-		"es/admission/executionpackage.go:executionPackageLayout.stageWorkloadVaultTrustMaterial",
 		"es/admission/executionpackage.go:materializeExecutionInputs",
 		"es/admission/mounts.go:materializeValidatedMountEntries",
 		"es/admission/mounts.go:materializeValidatedRuntimeMounts",
@@ -8838,9 +8816,8 @@ func planExpectedPostFreezeInventory(target productionBuildTarget) planPostFreez
 	}
 	inventory := planPostFreezeInventory{
 		reachable: planInventoryWords(`
-es/admission/authorityhandoff.go:buildResolvedExecutionAuthorityHandoff
+es/admission/authorityhandoff.go:buildExecutionAuthorityHandoff
 es/admission/authorityhandoff.go:executionAuthorityMetadata
-es/admission/authorityhandoff.go:newExecutionAuthorityHandoffProjectionFromResolvedPlan
 es/admission/execution_roots.go:classifyExecutionRootCoordinateRelation
 es/admission/execution_roots.go:classifyExecutionRootPlatformObservations
 es/admission/execution_roots.go:classifyVisibleExecutionRootAncestry
@@ -8873,7 +8850,6 @@ es/admission/executionpackage.go:executionPackageLayout.mountStageDir
 es/admission/executionpackage.go:executionPackageLayout.runtimeMountSpecs
 es/admission/executionpackage.go:executionPackageLayout.stageCapturedRuntimeSupportBinary
 es/admission/executionpackage.go:executionPackageLayout.stagePayload
-es/admission/executionpackage.go:executionPackageLayout.stageWorkloadVaultTrustMaterial
 es/admission/executionpackage.go:materializeExecutionInputs
 es/admission/executionpackage.go:newExecutionPackageLayoutFromHost
 es/admission/lifecycle.go:nomadUnavailableError
@@ -8891,11 +8867,6 @@ es/admission/resolved_execution_plan.go:mountArtifactDigestsMeta
 es/admission/resolved_execution_plan.go:newResolvedRunProjection
 es/admission/resolved_execution_plan.go:resolvedRunProjection.nomadJobProjection
 es/admission/resource_limits.go:readBoundedResponseBody
-es/admission/runtimeidentity.go:runtimeIdentityHandoff.endpointPath
-es/admission/runtimeidentity.go:runtimeIdentityHandoff.internalDir
-es/admission/runtimeidentity.go:runtimeIdentityHandoff.spireSourceDirPath
-es/admission/runtimeidentity.go:runtimeIdentityHandoff.workspaceDir
-es/admission/runtimeidentity.go:runtimeIdentityHandoffForRun
 es/admission/service.go:decodeBoundedCompatibleJSONDocumentResponse
 es/admission/service.go:decodeCompatibleJSONDocument
 es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot
@@ -9797,7 +9768,6 @@ func planBuildPostFreezeClosure(pkg *typedProductionPackage) (planPostFreezeInve
 		"fetchPayloadBytes":                       true,
 		"fetchPayloadBytesWithin":                 true,
 		"captureRuntimeSupport":                   true,
-		"captureWorkloadTrustMaterial":            true,
 	}
 
 	resolver, resolverOK := planLookupMethod(pkg, "Service", "resolveExecutionForSubmit")
@@ -9819,7 +9789,7 @@ func planBuildPostFreezeClosure(pkg *typedProductionPackage) (planPostFreezeInve
 		{"", "newResolvedRunProjection"},
 		{"resolvedRunProjection", "nomadJobProjection"},
 		{"", "buildNomadJobSpec"},
-		{"", "buildResolvedExecutionAuthorityHandoff"},
+		{"", "buildExecutionAuthorityHandoff"},
 		{"", "executionAuthorityMetadata"},
 		{"executionPackageLayout", "runtimeMountSpecs"},
 	}
@@ -10498,7 +10468,7 @@ func validateResolvedPlanSemanticCallFlow(pkg *typedProductionPackage) error {
 		{label: "transfer the qualified staging descriptor", receiver: "qualifiedExecutionRoots", name: "takeStagingQualifiedDirectory"},
 		{label: "claim staging custody through the qualified descriptor", name: "claimStagingCustodyFromQualifiedRoot"},
 		{label: "materialize captured inputs", name: "materializeExecutionInputs"},
-		{label: "construct authority handoff", name: "buildResolvedExecutionAuthorityHandoff"},
+		{label: "construct authority handoff", name: "buildExecutionAuthorityHandoff"},
 		{label: "construct Nomad job", name: "buildNomadJobSpec"},
 		{label: "revalidate custody before handoff", receiver: "stagingCustody", name: "revalidateBeforeHandoff"},
 		{label: "register one Nomad job", receiver: "nomadClient", name: "submitJob"},
@@ -10514,7 +10484,6 @@ func validateResolvedPlanSemanticCallFlow(pkg *typedProductionPackage) error {
 		{label: "acquire payload", receiver: "Service", name: "fetchPayloadBytes"},
 		{label: "capture runtime support", name: "captureRuntimeSupport"},
 		{label: "resolve mounts", receiver: "Service", name: "resolveRuntimeMounts"},
-		{label: "capture workload trust", name: "captureWorkloadTrustMaterial"},
 		{label: "observe platform-state owner", name: "resolveExecutionPlatformStateOwnerModel"},
 		{label: "freeze semantic plan", name: "newResolvedExecutionPlan"},
 		{label: "freeze byte material", name: "newResolvedExecutionMaterial"},
@@ -11035,14 +11004,6 @@ func TestResourceAndFilesystemCustodySourceGuardrails(t *testing.T) {
 	assertAdmissionFoundationContainsAll(t, "bounded Darwin canonical descriptor topology proof", darwinRootSource,
 		"darwinMountRecordLimit = 65536", "unix.Getfsstat", "unix.Fstatfs", "unix.F_GETPATH",
 		"darwinHasDescendantMount", "descriptor filesystem does not select exactly one getfsstat record",
-	)
-	trustSource := admissionSourceSection(t, mustReadAdmissionSource(t, "executionpackage.go"), "func appendNormalizedPEMBundle", "func readSystemCABundle")
-	assertAdmissionFoundationOmitsAll(t, "normalized trust bundle assembly", trustSource,
-		"normalizePEMBytesForRuntimeFile",
-	)
-	vaultNormalizeSource := admissionSourceSection(t, mustReadAdmissionSource(t, "executionpackage.go"), "func normalizePEMForRuntimeFile", "func normalizePEMBytesForRuntimeFile")
-	assertAdmissionFoundationOmitsAll(t, "normalized Vault CA capture", vaultNormalizeSource,
-		"[]byte(value)", "normalizePEMBytesForRuntimeFile",
 	)
 	lifecycleSource := mustReadAdmissionSource(t, "lifecycle.go")
 	assertAdmissionFoundationContainsAll(t, "terminal result attempt remains independent", lifecycleSource,
