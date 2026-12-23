@@ -30,6 +30,10 @@ var retiredCGSLines = map[string][]string{
 			"No CGS v2 or other versioned CGS contract will be built, and nothing reuses its authorize request shape or its `id.conf` policy format. " +
 			"The slices D1b and D1d set rules for the CGS v1 surface until its removal and ended with it.",
 	},
+	".docs/system_overview/contracts.md": {
+		"This section held the contract of CGS, which is retired and removed ([Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)). " +
+			"The number stays unused, so that references to the later sections keep their meaning.",
+	},
 	".docs/system_overview/boundaries.md": {
 		"This section described CGS, which is retired and removed ([Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)). " +
 			"The number stays unused, so that references to the later sections keep their meaning.",

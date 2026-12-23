@@ -353,36 +353,36 @@ func TestBringUpOrderCheckRefusesEachDrift(t *testing.T) {
 		{"script starts ES before Nomad", strings.Replace(strings.Replace(script, nomadStart, "", 1), esStart, esStart+nomadStart, 1), runbook, "earlier than the step before it"},
 		{"script checks Docker after the image", swapLines(script, "  check_docker_ready\n", "  ensure_control_plane_image \"${LOGS_DIR}/control-plane-image-build.log\"\n"), runbook, "earlier than the step before it"},
 		{"script drops the staging proof", strings.Replace(script, "  verify_es_staging_invariant \"${ES_CONFIG}\"\n", "", 1), runbook, "0 times, want once"},
-		{"script adds a launcher step", strings.Replace(script, esStart, esStart+"  start_managed_service \"cgs\" \"${SCRIPT_DIR}/07_start_cgs.sh\"\n", 1), runbook, "no known other line"},
-		{"script adds a check step", strings.Replace(script, esStart, esStart+"  verify_cgs_storage \"${CGS_CONFIG}\"\n", 1), runbook, "no known other line"},
+		{"script adds a launcher step", strings.Replace(script, esStart, esStart+"  start_managed_service \"zgs\" \"${SCRIPT_DIR}/07_start_zgs.sh\"\n", 1), runbook, "no known other line"},
+		{"script adds a check step", strings.Replace(script, esStart, esStart+"  verify_zgs_storage \"${ZGS_CONFIG}\"\n", 1), runbook, "no known other line"},
 		{"script calls the health check twice", strings.Replace(script, "  VERIFY_RUNTIME_CONFIG=1 \"${SCRIPT_DIR}/10_health_check.sh\"\n", "  VERIFY_RUNTIME_CONFIG=1 \"${SCRIPT_DIR}/10_health_check.sh\"\n  VERIFY_RUNTIME_CONFIG=1 \"${SCRIPT_DIR}/10_health_check.sh\"\n", 1), runbook, "2 times, want once"},
 		{"runbook lists ES before Nomad, as before", script, swapLines(runbook, nomadBullet, esBullet), "the full-profile steps are listed as"},
 		{"runbook checks Docker last", script, strings.Replace(strings.Replace(runbook, dockerBullet, "", 1), esBullet, esBullet+dockerBullet, 1), "the full-profile steps are listed as"},
 		{"runbook records the proof after ES", script, strings.Replace(strings.Replace(runbook, proofBullet, "", 1), esBullet, esBullet+proofBullet, 1), "the full-profile steps are listed as"},
 		{"runbook drops the Docker bullet", script, strings.Replace(runbook, dockerBullet, "", 1), "the full-profile steps are listed as"},
-		{"runbook adds an unknown step", script, strings.Replace(runbook, esBullet, esBullet+"- starts CGS\n", 1), "a bullet no step or note names"},
+		{"runbook adds an unknown step", script, strings.Replace(runbook, esBullet, esBullet+"- starts ZGS\n", 1), "a bullet no step or note names"},
 		{"runbook lists a step twice", script, strings.Replace(runbook, esBullet, esBullet+esBullet, 1), "the full-profile steps are listed as"},
 		// The shapes check 01 of PR #159 found the old prefix check
 		// accepted (G1 to G12 and H1a there), and the others the shape
 		// rules refuse.
 		{"G1: a new step whose name starts with fi", insertBefore(script, esStart, "  firewall_check_es_host \"${ES_CONFIG}\"\n"), runbook, "is no step of the runbook's full-profile list"},
-		{"G1: a new step whose name starts with echo", insertBefore(script, esStart, "  echo_and_start_cgs\n"), runbook, "is no step of the runbook's full-profile list"},
-		{"G1: a new step whose name starts with else", insertBefore(script, esStart, "  elsewhere_start_cgs\n"), runbook, "is no step of the runbook's full-profile list"},
-		{"G2b: a new command chained before a step with &&", strings.Replace(script, "  probe_control_plane_host_loopback\n", "  verify_cgs_storage \"${CGS_CONFIG}\" && probe_control_plane_host_loopback\n", 1), runbook, "has a shape the check does not read"},
-		{"a step chained after a known step with ;", strings.Replace(script, "  check_docker_ready\n", "  check_docker_ready; start_managed_service \"cgs\" \"${SCRIPT_DIR}/07_start_cgs.sh\"\n", 1), runbook, "has a shape the check does not read"},
-		{"G3: a step chained after mkdir with &&", insertBefore(script, esStart, "  mkdir -p \"${BRINGUP_DIR}/cgs\" && start_managed_service \"cgs\" \"${SCRIPT_DIR}/07_start_cgs.sh\"\n"), runbook, "has a shape the check does not read"},
-		{"G4: a step chained after echo with ;", insertBefore(script, esStart, "  echo \"starting cgs\"; start_managed_service \"cgs\" \"${SCRIPT_DIR}/07_start_cgs.sh\"\n"), runbook, "has a shape the check does not read"},
-		{"a step after ||", insertBefore(script, esStart, "  rm -f \"${PIDS_DIR}/cgs.pid\" || start_managed_service \"cgs\" \"${SCRIPT_DIR}/07_start_cgs.sh\"\n"), runbook, "has a shape the check does not read"},
-		{"a step piped from echo", insertBefore(script, esStart, "  echo cgs | start_managed_service \"cgs\" \"${SCRIPT_DIR}/07_start_cgs.sh\"\n"), runbook, "has a shape the check does not read"},
-		{"a step in the background", insertBefore(script, esStart, "  start_managed_service \"cgs\" \"${SCRIPT_DIR}/07_start_cgs.sh\" &\n"), runbook, "has a shape the check does not read"},
-		{"a step in a command substitution", insertBefore(script, esStart, "  echo \"$(start_managed_service \"cgs\" \"${SCRIPT_DIR}/07_start_cgs.sh\")\"\n"), runbook, "has a shape the check does not read"},
-		{"a step in backticks", insertBefore(script, esStart, "  echo \"`start_managed_service cgs`\"\n"), runbook, "has a shape the check does not read"},
-		{"a step in a trap", insertBefore(script, esStart, "  trap \"start_managed_service cgs\" RETURN\n"), runbook, "is no step of the runbook's full-profile list"},
+		{"G1: a new step whose name starts with echo", insertBefore(script, esStart, "  echo_and_start_zgs\n"), runbook, "is no step of the runbook's full-profile list"},
+		{"G1: a new step whose name starts with else", insertBefore(script, esStart, "  elsewhere_start_zgs\n"), runbook, "is no step of the runbook's full-profile list"},
+		{"G2b: a new command chained before a step with &&", strings.Replace(script, "  probe_control_plane_host_loopback\n", "  verify_zgs_storage \"${ZGS_CONFIG}\" && probe_control_plane_host_loopback\n", 1), runbook, "has a shape the check does not read"},
+		{"a step chained after a known step with ;", strings.Replace(script, "  check_docker_ready\n", "  check_docker_ready; start_managed_service \"zgs\" \"${SCRIPT_DIR}/07_start_zgs.sh\"\n", 1), runbook, "has a shape the check does not read"},
+		{"G3: a step chained after mkdir with &&", insertBefore(script, esStart, "  mkdir -p \"${BRINGUP_DIR}/zgs\" && start_managed_service \"zgs\" \"${SCRIPT_DIR}/07_start_zgs.sh\"\n"), runbook, "has a shape the check does not read"},
+		{"G4: a step chained after echo with ;", insertBefore(script, esStart, "  echo \"starting zgs\"; start_managed_service \"zgs\" \"${SCRIPT_DIR}/07_start_zgs.sh\"\n"), runbook, "has a shape the check does not read"},
+		{"a step after ||", insertBefore(script, esStart, "  rm -f \"${PIDS_DIR}/zgs.pid\" || start_managed_service \"zgs\" \"${SCRIPT_DIR}/07_start_zgs.sh\"\n"), runbook, "has a shape the check does not read"},
+		{"a step piped from echo", insertBefore(script, esStart, "  echo zgs | start_managed_service \"zgs\" \"${SCRIPT_DIR}/07_start_zgs.sh\"\n"), runbook, "has a shape the check does not read"},
+		{"a step in the background", insertBefore(script, esStart, "  start_managed_service \"zgs\" \"${SCRIPT_DIR}/07_start_zgs.sh\" &\n"), runbook, "has a shape the check does not read"},
+		{"a step in a command substitution", insertBefore(script, esStart, "  echo \"$(start_managed_service \"zgs\" \"${SCRIPT_DIR}/07_start_zgs.sh\")\"\n"), runbook, "has a shape the check does not read"},
+		{"a step in backticks", insertBefore(script, esStart, "  echo \"`start_managed_service zgs`\"\n"), runbook, "has a shape the check does not read"},
+		{"a step in a trap", insertBefore(script, esStart, "  trap \"start_managed_service zgs\" RETURN\n"), runbook, "is no step of the runbook's full-profile list"},
 		{"a comment after a step", strings.Replace(script, "  check_docker_ready\n", "  check_docker_ready # Docker first\n", 1), runbook, "has a shape the check does not read"},
 		{"G5: the Vault blob check after ES", moveLine(script, "  check_workload_zone_vault_blob ", esStart), runbook, "check_workload_zone_vault_blob earlier than the step before it"},
 		{"G6: the Nomad wait after ES", moveLine(script, "    wait_for_nomad_ready ", esStart), runbook, "earlier than the step before it"},
 		{"G8b: a step commented out", strings.Replace(script, "  probe_control_plane_host_loopback\n", "  # probe_control_plane_host_loopback\n", 1), runbook, "probe_control_plane_host_loopback 0 times, want once"},
-		{"G12: a step line that sets another variable", insertBefore(script, esStart, "  CGS_MODE=1 start_managed_service \"cgs\" \"${SCRIPT_DIR}/07_start_cgs.sh\"\n"), runbook, "sets CGS_MODE for its command"},
+		{"G12: a step line that sets another variable", insertBefore(script, esStart, "  ZGS_MODE=1 start_managed_service \"zgs\" \"${SCRIPT_DIR}/07_start_zgs.sh\"\n"), runbook, "sets ZGS_MODE for its command"},
 		{"a known step that sets another variable", strings.Replace(script, "  check_docker_ready\n", "  DOCKER_HOST=x check_docker_ready\n", 1), runbook, "sets DOCKER_HOST for its command"},
 		{"a step in the prepare-only branch", strings.Replace(script, "    echo \"prepare-ready: true (prepare-only profile; submit readiness is intentionally skipped)\"\n", "    echo \"prepare-ready: true (prepare-only profile; submit readiness is intentionally skipped)\"\n    start_managed_service \"nomad\" \"${SCRIPT_DIR}/06_start_nomad.sh\"\n", 1), runbook, "runs a step in the profile switch's else"},
 		{"an else outside the profile switch", insertBefore(script, esStart, "  else\n"), runbook, "an else outside the profile switch"},
@@ -393,23 +393,23 @@ func TestBringUpOrderCheckRefusesEachDrift(t *testing.T) {
 		{"a profile switch that does not close", strings.Replace(script, "    echo \"  scripts/30_prepare.sh   # after exporting PREPARE_JSON and the usual TLS/URL env\"\n  fi\n", "    echo \"  scripts/30_prepare.sh   # after exporting PREPARE_JSON and the usual TLS/URL env\"\n", 1), runbook, "does not close the profile switch"},
 		{"a word that runs into a semicolon", insertBefore(script, esStart, "  echo hi;\n"), runbook, "has a shape the check does not read"},
 		{"H1a: the note bullet with other text before it", script, strings.Replace(runbook, "- ARS, EGS and AGS read their config file", "- Files - ARS, EGS and AGS read their config file", 1), "a bullet no step or note names"},
-		{"runbook adds a bullet after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n- starts CGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
-		{"runbook adds a '*' bullet inside the list", script, strings.Replace(runbook, "- verifies Docker readiness (`docker info`)\n", "- verifies Docker readiness (`docker info`)\n* starts CGS and waits for it\n", 1), "neither a \"- \" bullet nor indented under one"},
-		{"runbook adds a '+' bullet inside the list", script, strings.Replace(runbook, "- verifies Docker readiness (`docker info`)\n", "- verifies Docker readiness (`docker info`)\n+ starts CGS and waits for it\n", 1), "neither a \"- \" bullet nor indented under one"},
-		{"runbook adds a numbered item inside the list", script, strings.Replace(runbook, "- verifies Docker readiness (`docker info`)\n", "- verifies Docker readiness (`docker info`)\n1. starts CGS and waits for it\n", 1), "neither a \"- \" bullet nor indented under one"},
-		{"runbook adds a '*' bullet after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n* starts CGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
-		{"runbook adds a numbered item after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n10) starts CGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
-		{"runbook adds a '+' bullet after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n+ starts CGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
-		{"runbook adds a '1.' item after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n1. starts CGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
-		{"runbook adds a '-' and a tab after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n-\tstarts CGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
-		{"runbook adds an item that starts on its next line after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n-\n  starts CGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
-		{"runbook adds a tab-indented line after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n\tstarts CGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
-		{"runbook adds a space-indented line after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n   starts CGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
+		{"runbook adds a bullet after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n- starts ZGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
+		{"runbook adds a '*' bullet inside the list", script, strings.Replace(runbook, "- verifies Docker readiness (`docker info`)\n", "- verifies Docker readiness (`docker info`)\n* starts ZGS and waits for it\n", 1), "neither a \"- \" bullet nor indented under one"},
+		{"runbook adds a '+' bullet inside the list", script, strings.Replace(runbook, "- verifies Docker readiness (`docker info`)\n", "- verifies Docker readiness (`docker info`)\n+ starts ZGS and waits for it\n", 1), "neither a \"- \" bullet nor indented under one"},
+		{"runbook adds a numbered item inside the list", script, strings.Replace(runbook, "- verifies Docker readiness (`docker info`)\n", "- verifies Docker readiness (`docker info`)\n1. starts ZGS and waits for it\n", 1), "neither a \"- \" bullet nor indented under one"},
+		{"runbook adds a '*' bullet after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n* starts ZGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
+		{"runbook adds a numbered item after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n10) starts ZGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
+		{"runbook adds a '+' bullet after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n+ starts ZGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
+		{"runbook adds a '1.' item after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n1. starts ZGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
+		{"runbook adds a '-' and a tab after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n-\tstarts ZGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
+		{"runbook adds an item that starts on its next line after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n-\n  starts ZGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
+		{"runbook adds a tab-indented line after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n\tstarts ZGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
+		{"runbook adds a space-indented line after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n   starts ZGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
 		{"runbook ends with an empty item after a blank line", script, runbook[:strings.Index(runbook, "submit-ready\n\nNote:")+len("submit-ready\n")] + "\n-", "goes on after a blank line"},
-		{"runbook adds a '1.' and a tab after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n1.\tstarts CGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
-		{"runbook adds a numbered item that starts on its next line after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n1)\n   starts CGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
+		{"runbook adds a '1.' and a tab after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n1.\tstarts ZGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
+		{"runbook adds a numbered item that starts on its next line after a blank line", script, strings.Replace(runbook, "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\nNote:", "- runs the unified readiness check once more before reporting success as both prepare-ready and submit-ready\n\n1)\n   starts ZGS and waits for it\n\nNote:", 1), "goes on after a blank line"},
 		{"runbook ends with an empty numbered item after a blank line", script, runbook[:strings.Index(runbook, "submit-ready\n\nNote:")+len("submit-ready\n")] + "\n1.", "goes on after a blank line"},
-		{"runbook adds a '*' item one space in, inside the list", script, strings.Replace(runbook, "- verifies Docker readiness (`docker info`)\n", "- verifies Docker readiness (`docker info`)\n * starts CGS and waits for it\n", 1), "neither a \"- \" bullet nor indented under one"},
+		{"runbook adds a '*' item one space in, inside the list", script, strings.Replace(runbook, "- verifies Docker readiness (`docker info`)\n", "- verifies Docker readiness (`docker info`)\n * starts ZGS and waits for it\n", 1), "neither a \"- \" bullet nor indented under one"},
 		{"a fi outside the profile switch", insertBefore(script, esStart, "  fi\n"), runbook, "a fi outside the profile switch"},
 		{"a second cmd_up", script + "\ncmd_up() {\n  check_docker_ready\n}\n", runbook, "want one cmd_up"},
 	} {
@@ -437,7 +437,7 @@ const (
 // image bundles: the path, and the words just before and just after the
 // list.
 var imageBundleSentences = []struct{ path, opener, closer string }{
-	{bringUpRunbookPath, "that image currently bundles ", " even though"},
+	{bringUpRunbookPath, "that image currently bundles ", "; the minimal operator path"},
 	{configurationDocPath, "(currently bundling ", ")"},
 }
 
@@ -514,21 +514,21 @@ func TestDocsNameEveryBinaryTheServiceImageBundles(t *testing.T) {
 		changed[path] = strings.Replace(changed[path], old, new, 1)
 		return changed
 	}
-	const list = "`es`, `es-runtime-support`, and `cgs`"
+	const list = "`es`, and `es-runtime-support`"
 	for _, test := range []struct {
 		name      string
 		generator string
 		docs      map[string]string
 	}{
-		{"configuration leaves out es-runtime-support, as before", generator, with(configurationDocPath, "(currently bundling `ars`, `ags`, `egs`, "+list+")", "(currently bundling `ars`, `ags`, `egs`, `es`, and `cgs`)")},
-		{"runbook leaves out es-runtime-support", generator, with(bringUpRunbookPath, "bundles `ars`, `ags`, `egs`, "+list, "bundles `ars`, `ags`, `egs`, `es`, and `cgs`")},
+		{"configuration leaves out es-runtime-support, as before", generator, with(configurationDocPath, "(currently bundling `ars`, `ags`, `egs`, "+list+")", "(currently bundling `ars`, `ags`, `egs`, and `es`)")},
+		{"runbook leaves out es-runtime-support", generator, with(bringUpRunbookPath, "bundles `ars`, `ags`, `egs`, "+list, "bundles `ars`, `ags`, `egs`, and `es`")},
 		{"runbook names a binary twice", generator, with(bringUpRunbookPath, "bundles `ars`, `ags`, `egs`, "+list, "bundles `ars`, `ags`, `egs`, `es`, "+list)},
 		{"configuration drops its list", generator, with(configurationDocPath, "(currently bundling ", "(currently with ")},
-		{"runbook names a binary outside the backticks", generator, with(bringUpRunbookPath, "bundles `ars`, `ags`, `egs`, "+list+" even though", "bundles `ars`, `ags`, `egs`, "+list+" and busybox even though")},
-		{"configuration names a binary outside the backticks", generator, with(configurationDocPath, "(currently bundling `ars`, `ags`, `egs`, "+list+")", "(currently bundling `ars`, `ags`, `egs`, `es`, `es-runtime-support`, `cgs` and an SSH server)")},
+		{"runbook names a binary outside the backticks", generator, with(bringUpRunbookPath, "bundles `ars`, `ags`, `egs`, "+list+";", "bundles `ars`, `ags`, `egs`, "+list+" and busybox;")},
+		{"configuration names a binary outside the backticks", generator, with(configurationDocPath, "(currently bundling `ars`, `ags`, `egs`, "+list+")", "(currently bundling `ars`, `ags`, `egs`, `es`, `es-runtime-support` and an SSH server)")},
 		{"configuration lists one binary only", generator, with(configurationDocPath, "(currently bundling `ars`, `ags`, `egs`, "+list+")", "(currently bundling `ars`)")},
 		{"generator adds a binary", strings.Replace(generator, "  es-runtime-support\n", "  es-runtime-support\n  ars-sync\n", 1), docs},
-		{"generator drops cgs", strings.Replace(generator, "  es-runtime-support\n  cgs\n", "  es-runtime-support\n", 1), docs},
+		{"generator drops es-runtime-support", strings.Replace(generator, "  es\n  es-runtime-support\n", "  es\n", 1), docs},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if test.generator == generator && fmt.Sprint(test.docs) == fmt.Sprint(docs) {

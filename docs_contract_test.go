@@ -6619,7 +6619,6 @@ func TestConfigurableAdmissionPolicyInputsAreDocumented(t *testing.T) {
 		"there is no regex, glob, shell expression, Boolean policy language, OPA/Rego, DSL, customer policy bundle, external evaluator service",
 		"request-supplied policy entry",
 		"CP-supplied policy input",
-		"CGS `id.conf` reuse",
 	)
 
 	assertContainsAll(t, "MVP C6 configurable input non-claims", mvp,
@@ -6786,7 +6785,7 @@ func TestPolicyAuthorizationBoundaryClarificationIsDocumented(t *testing.T) {
 	workstreamE := compactDocSection(t, plansRaw, "### Workstream E - Lookup And Config Indirection Reset", "### Workstream F - Runtime Identity Handoff Reset")
 	workstreamF := compactDocSection(t, plansRaw, "### Workstream F - Runtime Identity Handoff Reset", "## Host And Runtime Boundary Rules")
 
-	egsContractSection := compactDocSection(t, contractsRaw, "## 8. EGS Policy Contract", "## 9. CGS Authorization Contract")
+	egsContractSection := compactDocSection(t, contractsRaw, "## 8. EGS Policy Contract", "## 9. Retired contract")
 	egsBoundarySection := compactDocSection(t, boundariesRaw, "## 9. EGS boundary", "## 10. Retired boundary")
 	esBoundarySection := compactDocSection(t, boundariesRaw, "## 8. ES boundary", "## 9. EGS boundary")
 
@@ -6843,7 +6842,7 @@ func TestPolicyAuthorizationBoundaryClarificationIsDocumented(t *testing.T) {
 
 	assertContainsAll(t, "configuration residue note", configuration,
 		"`verification.derivation_attestation.*` and `verification.workload_identity_binding.*` remain required because the current ES startup path still constructs those verifier shapes",
-		"those two verifier config groups are current configuration/startup-verifier residue, not active shared-kernel authorization meaning, not CGS policy truth, and not a settlement of Workstream E runtime-config ownership or Workstream F runtime-identity handoff",
+		"those two verifier config groups are current configuration/startup-verifier residue, not active shared-kernel authorization meaning and not a settlement of Workstream E runtime-config ownership or Workstream F runtime-identity handoff",
 	)
 
 	assertContainsAll(t, "admission model policy split", admissionModel,
@@ -6869,7 +6868,7 @@ func TestVersioningGuardrailBeforeSemanticExpansionIsDocumented(t *testing.T) {
 	architectureRaw := mustRead(t, ".docs/system_overview/architecture.md")
 
 	recordD := workstreamRecord(t, "D")
-	egsContractSection := compactDocSection(t, contractsRaw, "## 8. EGS Policy Contract", "## 9. CGS Authorization Contract")
+	egsContractSection := compactDocSection(t, contractsRaw, "## 8. EGS Policy Contract", "## 9. Retired contract")
 	egsBoundarySection := compactDocSection(t, boundariesRaw, "## 9. EGS boundary", "## 10. Retired boundary")
 	architecture := compactText(architectureRaw)
 
@@ -6929,7 +6928,7 @@ func TestEGSVersionedRuntimeTrustWrapperDesignIsDocumented(t *testing.T) {
 	admissionModelRaw := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
 
 	recordD := workstreamRecord(t, "D")
-	egsContractSection := compactDocSection(t, contractsRaw, "## 8. EGS Policy Contract", "## 9. CGS Authorization Contract")
+	egsContractSection := compactDocSection(t, contractsRaw, "## 8. EGS Policy Contract", "## 9. Retired contract")
 	esBoundarySection := compactDocSection(t, boundariesRaw, "## 8. ES boundary", "## 9. EGS boundary")
 	egsBoundarySection := compactDocSection(t, boundariesRaw, "## 9. EGS boundary", "## 10. Retired boundary")
 	architecture := compactText(architectureRaw)
@@ -6967,7 +6966,7 @@ func TestEGSVersionedRuntimeTrustWrapperDesignIsDocumented(t *testing.T) {
 		"compatibility routing or API version",
 		"non-authoritative service metadata",
 		"That future wrapper must not carry:",
-		"CGS authorization decisions",
+		"That future wrapper must not carry: - authorization decisions - Control Plane",
 		"Control Plane review/approval/checkpoint/finalization semantics",
 		"runtime auth plans",
 		"Vault token material",
@@ -7359,7 +7358,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 		"Runtime identity handoff is currently ES-selected and platform-delivered.",
 		"ES does not broker Vault tokens, Vault secrets, JWT-SVID payloads, leases, Codex credential material, or credential payloads.",
 		"Runtime-config refs, `authority_handoff.runtime_config_refs`, ARS blob storage/read mechanics, digest-only runtime-config refs, and `workload_vault_auth.default_mode` are not runtime-identity or credential authority.",
-		"CGS authorize output, `id.conf`, `policy.id_conf_path`, `audit.policy_version`, CGS v1/v2 design docs, EGS `publication.version`, EGS unsigned publication metadata, and AGS `policy_decisions` are not runtime-identity or credential authority.",
+		"- EGS `publication.version`, EGS unsigned publication metadata, and AGS `policy_decisions` are not runtime-identity or credential authority.",
 		"Retained bundles, `outcome_evidence`, `authority_handoff`, IM profiles, support bundles, logs, traces, reports, `.out` artifacts, and CP review/approval/checkpoint/finalization state remain evidence/projection",
 		"Helper start as `0:0`, Nomad task `User: \"0:0\"`, fixed workload `10000:10000`, helper-private SPIRE traversal, and current reserved runtime paths are bounded or compatibility-heavy first-slice surfaces.",
 	)
@@ -15614,7 +15613,7 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 // floor answers and leaves open in the owner document. Since backlog SEC-1 ES
 // reads the v2 route for each admission and refuses older trust while it runs.
 func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
-	contracts := compactDocSection(t, mustRead(t, ".docs/system_overview/contracts.md"), "## 8. EGS Policy Contract", "## 9. CGS Authorization Contract")
+	contracts := compactDocSection(t, mustRead(t, ".docs/system_overview/contracts.md"), "## 8. EGS Policy Contract", "## 9. Retired contract")
 	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
 	boundaries := compactDocSection(t, mustRead(t, ".docs/system_overview/boundaries.md"), "## 9. EGS boundary", "## 10. Retired boundary")
 	decisions := compactText(mustRead(t, ".docs/standing_rules/workstream_decisions.md"))
