@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 	"unicode"
 
 	"execution-substrate/internal/callerauth"
@@ -119,6 +120,9 @@ func TestRetainedResultAuthConfigRequiresCanonicalExplicitInputs(t *testing.T) {
 		{"unclean key path", func(c *ExecutionConfig) { c.RetainedResultAuth.KeyFile = "/tmp/es-auth/../key" }},
 		{"key in results", func(c *ExecutionConfig) { c.RetainedResultAuth.KeyFile = "/tmp/es-results/key" }},
 		{"key in staging", func(c *ExecutionConfig) { c.RetainedResultAuth.KeyFile = "/tmp/es-stage/key" }},
+		{"missing key id", func(c *ExecutionConfig) { c.RetainedResultAuth.KeyID = "" }},
+		{"key path with trailing whitespace", func(c *ExecutionConfig) { c.RetainedResultAuth.KeyFile = "/tmp/es-auth/key " }},
+		{"key path with NUL", func(c *ExecutionConfig) { c.RetainedResultAuth.KeyFile = "/tmp/es-auth/key\x00" }},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -126,6 +130,33 @@ func TestRetainedResultAuthConfigRequiresCanonicalExplicitInputs(t *testing.T) {
 			test.edit(&cfg)
 			if err := cfg.Validate("execution"); err == nil || !strings.Contains(err.Error(), "retained_result_auth") {
 				t.Fatalf("unsafe result auth config accepted or misclassified: %v", err)
+			}
+		})
+	}
+}
+
+func TestRetainedResultAuthIdentifierShapeAndBounds(t *testing.T) {
+	for _, id := range []string{"a", "test_store", "a1", "a-b", "a_b", strings.Repeat("a", 32)} {
+		cfg := RetainedResultAuthConfig{StoreID: id, KeyID: id, KeyFile: "/tmp/external-auth/key"}
+		if err := cfg.Validate("execution.retained_result_auth", "/tmp/stage", "/tmp/results"); err != nil {
+			t.Fatalf("valid retained result identifier %q refused: %v", id, err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		id   string
+	}{
+		{"too long", strings.Repeat("a", 33)},
+		{"starts with digit", "1a"},
+		{"starts with punctuation above z", "{a"},
+		{"uppercase letter later", "aB"},
+		{"space", "a b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := RetainedResultAuthConfig{StoreID: tc.id, KeyID: "test_key", KeyFile: "/tmp/external-auth/key"}
+			err := cfg.Validate("execution.retained_result_auth", "/tmp/stage", "/tmp/results")
+			if err == nil || !strings.Contains(err.Error(), "retained_result_auth.store_id") || !strings.Contains(err.Error(), "canonical 1-32 byte identifier") {
+				t.Fatalf("Validate() = %v, want the store_id identifier refusal", err)
 			}
 		})
 	}
@@ -235,6 +266,85 @@ func TestExecutionConfigValidateRejectsIncompleteControlPlaneNormalShellProfile(
 	err = cfg.Validate("execution")
 	if err == nil || !strings.Contains(err.Error(), "codex_cli_path") {
 		t.Fatalf("expected codex_cli_path validation error, got %v", err)
+	}
+}
+
+func TestExecutionConfigValidateRejectsInvalidControlPlaneNormalShellCredentialFields(t *testing.T) {
+	profile := ControlPlaneNormalShellProfileConfig{
+		Enabled:                    true,
+		Image:                      "execution-substrate/control-plane-normal-shell:supported-local",
+		CodexCLIPath:               "/usr/local/bin/codex",
+		CredentialVaultSecretPath:  "proof-secrets/data/codex-runtime-profile",
+		CredentialVaultSecretField: "api_key",
+	}
+	for _, tc := range []struct {
+		name string
+		want string
+		edit func(*ControlPlaneNormalShellProfileConfig)
+	}{
+		{"missing codex CLI path", "control_plane_normal_shell.codex_cli_path is required when enabled", func(p *ControlPlaneNormalShellProfileConfig) { p.CodexCLIPath = "" }},
+		{"missing credential secret path", "control_plane_normal_shell.credential_vault_secret_path is required when enabled", func(p *ControlPlaneNormalShellProfileConfig) { p.CredentialVaultSecretPath = "" }},
+		{"credential secret path with leading slash", "control_plane_normal_shell.credential_vault_secret_path must be a Vault API path without a leading slash", func(p *ControlPlaneNormalShellProfileConfig) {
+			p.CredentialVaultSecretPath = "/proof-secrets/data/codex-runtime-profile"
+		}},
+		{"credential secret path with traversal", "control_plane_normal_shell.credential_vault_secret_path must not contain path traversal segments", func(p *ControlPlaneNormalShellProfileConfig) {
+			p.CredentialVaultSecretPath = "proof-secrets/../codex-runtime-profile"
+		}},
+		{"missing credential secret field", "control_plane_normal_shell.credential_vault_secret_field is required when enabled", func(p *ControlPlaneNormalShellProfileConfig) { p.CredentialVaultSecretField = "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validSubmitTestConfig().Execution
+			cfg.RuntimeProfiles.ControlPlaneNormalShell = profile
+			tc.edit(&cfg.RuntimeProfiles.ControlPlaneNormalShell)
+			err := cfg.Validate("execution")
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Validate() = %v, want an error containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestExecutionConfigValidateChecksRequiredShapesAndBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want string
+		edit func(*ExecutionConfig)
+	}{
+		{"missing staging root", "execution.staging_root_dir is required", func(c *ExecutionConfig) { c.StagingRootDir = "" }},
+		{"missing base image", "execution.base_image is required", func(c *ExecutionConfig) { c.BaseImage = "" }},
+		{"missing results root", "execution.results_root_dir is required", func(c *ExecutionConfig) { c.ResultsRootDir = "" }},
+		{"relative staging root", "execution.staging_root_dir must be an absolute path", func(c *ExecutionConfig) { c.StagingRootDir = "relative/stage" }},
+		{"relative results root", "execution.results_root_dir must be an absolute path", func(c *ExecutionConfig) { c.ResultsRootDir = "relative/results" }},
+		{"missing runtime support binary", "execution.runtime_support_binary is required", func(c *ExecutionConfig) { c.RuntimeSupportBinary = "" }},
+		{"relative runtime support binary", "execution.runtime_support_binary must be an absolute path", func(c *ExecutionConfig) { c.RuntimeSupportBinary = "bin/es-runtime-support" }},
+		{"missing SPIRE socket path", "execution.spire_workload_api_socket_path is required", func(c *ExecutionConfig) { c.SPIREWorkloadAPISocketPath = "" }},
+		{"relative SPIRE socket path", "execution.spire_workload_api_socket_path must be an absolute path", func(c *ExecutionConfig) { c.SPIREWorkloadAPISocketPath = "run/spire/agent.sock" }},
+		{"negative tmpfs size", "execution.runtime_identity_tmpfs_size must be greater than or equal to 0", func(c *ExecutionConfig) { c.RuntimeIdentityTmpfsSize = -1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validSubmitTestConfig().Execution
+			tc.edit(&cfg)
+			err := cfg.Validate("execution")
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Validate() = %v, want an error containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestExecutionConfigRuntimeIdentityTmpfsSizeBoundsAndDefaultArePinned(t *testing.T) {
+	cfg := validSubmitTestConfig().Execution
+	cfg.RuntimeIdentityTmpfsSize = 8388608
+	if err := cfg.Validate("execution"); err != nil {
+		t.Fatalf("8 MiB runtime_identity_tmpfs_size refused: %v", err)
+	}
+	cfg.RuntimeIdentityTmpfsSize = 8388609
+	if err := cfg.Validate("execution"); err == nil || !strings.Contains(err.Error(), "must not exceed 8388608 bytes") {
+		t.Fatalf("8 MiB + 1 runtime_identity_tmpfs_size: %v, want the 8 MiB refusal", err)
+	}
+	cfg.RuntimeIdentityTmpfsSize = 0
+	if got := cfg.EffectiveRuntimeIdentityTmpfsSize(); got != 1048576 {
+		t.Fatalf("default runtime identity tmpfs size = %d, want 1048576", got)
 	}
 }
 
@@ -349,6 +459,19 @@ func TestRuntimeConfigValidateAcceptsValidWorkloadZoneVaultConfigRef(t *testing.
 	}
 }
 
+func TestConfigValidateChecksRuntimeConfigAndWorkloadVaultAuth(t *testing.T) {
+	cfg := validTestConfig()
+	cfg.RuntimeConfig.WorkloadZoneVaultConfigRef.Digest = "not-a-digest"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "runtime_config.workload_zone_vault_config_ref") {
+		t.Fatalf("invalid runtime_config: %v", err)
+	}
+	cfg = validTestConfig()
+	cfg.WorkloadVaultAuth.DefaultMode = WorkloadVaultAuthMode("other")
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "workload_vault_auth.default_mode") {
+		t.Fatalf("invalid workload_vault_auth.default_mode: %v", err)
+	}
+}
+
 func TestWorkloadVaultAuthResolveUsesVaultRuntimeFields(t *testing.T) {
 	cfg := WorkloadVaultAuthConfig{
 		DefaultMode: WorkloadVaultAuthModeVaultIdentityJWT,
@@ -369,6 +492,22 @@ func TestWorkloadVaultAuthResolveUsesVaultRuntimeFields(t *testing.T) {
 	}
 	if plan.Address != "https://vault.internal:8200" || plan.AuthMount != "jwt" || plan.AuthRole != "service_execution" || plan.JWTAudience != "vault" {
 		t.Fatalf("unexpected resolved plan: %+v", plan)
+	}
+}
+
+func TestWorkloadVaultAuthResolveNormalizesVaultRuntimeFields(t *testing.T) {
+	cfg := WorkloadVaultAuthConfig{DefaultMode: WorkloadVaultAuthModeVaultIdentityJWT}
+	plan, err := cfg.Resolve(runtimeconfig.WorkloadZoneVaultConfig{
+		Address:     " https://vault.internal:8200 ",
+		AuthMount:   " jwt ",
+		AuthRole:    " service_execution ",
+		JWTAudience: " vault ",
+	})
+	if err != nil {
+		t.Fatalf("padded vault runtime config refused: %v", err)
+	}
+	if plan.Address != "https://vault.internal:8200" || plan.AuthMount != "jwt" || plan.AuthRole != "service_execution" || plan.JWTAudience != "vault" {
+		t.Fatalf("resolved plan = %+v, want trimmed Vault fields", plan)
 	}
 }
 
@@ -444,11 +583,175 @@ func TestConfigValidateAllowsPrepareOnlyConfiguration(t *testing.T) {
 	}
 }
 
+func TestConfigValidateRequiresCoreFields(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		field string
+		edit  func(*Config)
+	}{
+		{"http.bind_address empty", "http.bind_address", func(c *Config) { c.HTTP.BindAddress = "" }},
+		{"http.bind_address whitespace", "http.bind_address", func(c *Config) { c.HTTP.BindAddress = " \t" }},
+		{"tls.cert_file empty", "tls.cert_file", func(c *Config) { c.TLS.CertFile = "" }},
+		{"tls.cert_file whitespace", "tls.cert_file", func(c *Config) { c.TLS.CertFile = " \t" }},
+		{"tls.key_file empty", "tls.key_file", func(c *Config) { c.TLS.KeyFile = "" }},
+		{"tls.client_ca_file empty", "tls.client_ca_file", func(c *Config) { c.TLS.ClientCAFile = "" }},
+		{"security.bootstrap_issuer_common_name empty", "security.bootstrap_issuer_common_name", func(c *Config) { c.Security.BootstrapIssuerCommonName = "" }},
+		{"security.bootstrap_issuer_common_name whitespace", "security.bootstrap_issuer_common_name", func(c *Config) { c.Security.BootstrapIssuerCommonName = " \t" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			tc.edit(&cfg)
+			err := cfg.Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.field+" is required") {
+				t.Fatalf("Validate() = %v, want %s is required", err, tc.field)
+			}
+		})
+	}
+}
+
+func TestConfigValidateBoundsHTTPPort(t *testing.T) {
+	for _, port := range []int{0, 65535} {
+		cfg := validTestConfig()
+		cfg.HTTP.Port = port
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("http.port %d refused: %v", port, err)
+		}
+	}
+	for _, port := range []int{-1, 65536} {
+		cfg := validTestConfig()
+		cfg.HTTP.Port = port
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "http.port") {
+			t.Fatalf("http.port %d: %v, want a port range refusal", port, err)
+		}
+	}
+}
+
+func TestConfigValidateChecksDependencySettings(t *testing.T) {
+	dependencies := []struct {
+		name string
+		dep  func(*Config) *DependencyConfig
+	}{
+		{"artifact_registry", func(c *Config) *DependencyConfig { return &c.Dependencies.ArtifactRegistry }},
+		{"execution_governance", func(c *Config) *DependencyConfig { return &c.Dependencies.ExecutionGovernance }},
+	}
+	for _, dependency := range dependencies {
+		t.Run(dependency.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				want string
+				edit func(*DependencyConfig)
+			}{
+				{"missing base URL", "base_url is required", func(d *DependencyConfig) { d.BaseURL = "" }},
+				{"plain http base URL", "base_url must be a valid absolute https URL", func(d *DependencyConfig) { d.BaseURL = "http://ars.internal:8443" }},
+				{"base URL without host", "base_url must be a valid absolute https URL", func(d *DependencyConfig) { d.BaseURL = "https://" }},
+				{"missing server name", "server_name is required", func(d *DependencyConfig) { d.ServerName = "" }},
+				{"whitespace server name", "server_name is required", func(d *DependencyConfig) { d.ServerName = " \t" }},
+				{"missing client cert file", "client_cert_file is required", func(d *DependencyConfig) { d.ClientCertFile = "" }},
+				{"missing client key file", "client_key_file is required", func(d *DependencyConfig) { d.ClientKeyFile = "" }},
+				{"missing root CA file", "root_ca_file is required", func(d *DependencyConfig) { d.RootCAFile = "" }},
+				{"negative timeout", "timeout_seconds must be greater than 0", func(d *DependencyConfig) { d.TimeoutSeconds = -1 }},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					cfg := validTestConfig()
+					tc.edit(dependency.dep(&cfg))
+					err := cfg.Validate()
+					want := "dependencies." + dependency.name + "." + tc.want
+					if err == nil || !strings.Contains(err.Error(), want) {
+						t.Fatalf("Validate() = %v, want an error containing %q", err, want)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestAdmissionPolicyConfigValidateAcceptsHarmlessStaticScriptLiteralMarker(t *testing.T) {
 	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
 
 	if err := cfg.Validate("admission_policy.configured_static_script_literal_deny"); err != nil {
 		t.Fatalf("expected configured static-script literal deny policy to validate, got %v", err)
+	}
+}
+
+func TestAdmissionPolicyConfigValidateChecksConfiguredLiteralDenyPolicy(t *testing.T) {
+	policy := validConfiguredStaticScriptLiteralDenyPolicyConfig()
+	policy.Entries[0].Literal = ""
+	cfg := AdmissionPolicyConfig{ConfiguredStaticScriptLiteralDeny: &policy}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "entries[0].literal") {
+		t.Fatalf("AdmissionPolicyConfig.Validate = %v, want an entries[0].literal refusal", err)
+	}
+}
+
+func TestConfiguredLiteralDenyPolicyLimitsArePinned(t *testing.T) {
+	entry := func(id, literal string) ConfiguredStaticScriptLiteralDenyEntryConfig {
+		return ConfiguredStaticScriptLiteralDenyEntryConfig{
+			ID:         id,
+			InputClass: ConfiguredStaticScriptLiteralDenyInputClassStaticScriptPayloadText,
+			Literal:    literal,
+		}
+	}
+	entries := make([]ConfiguredStaticScriptLiteralDenyEntryConfig, 0, 33)
+	for i := 0; i < 32; i++ {
+		entries = append(entries, entry(fmt.Sprintf("marker-%d", i), "literal"))
+	}
+	policy := ConfiguredStaticScriptLiteralDenyPolicyConfig{Mode: ConfiguredStaticScriptLiteralDenyModeEnforce, Entries: entries}
+	if err := policy.Validate("policy"); err != nil {
+		t.Fatalf("32 entries: %v", err)
+	}
+	policy.Entries = append(policy.Entries, entry("marker-32", "literal"))
+	if err := policy.Validate("policy"); err == nil || !strings.Contains(err.Error(), "more than 32 entries") {
+		t.Fatalf("33 entries: %v, want the 32-entry refusal", err)
+	}
+
+	policy = validConfiguredStaticScriptLiteralDenyPolicyConfig()
+	policy.Entries[0].Literal = strings.Repeat("a", 256)
+	if err := policy.Validate("policy"); err != nil {
+		t.Fatalf("256-byte literal: %v", err)
+	}
+	policy.Entries[0].Literal = strings.Repeat("a", 257)
+	if err := policy.Validate("policy"); err == nil || !strings.Contains(err.Error(), "must not exceed 256 bytes") {
+		t.Fatalf("257-byte literal: %v, want the 256-byte refusal", err)
+	}
+
+	policy = validConfiguredStaticScriptLiteralDenyPolicyConfig()
+	policy.Entries[0].ID = strings.Repeat("a", 64)
+	if err := policy.Validate("policy"); err != nil {
+		t.Fatalf("64-byte entry ID: %v", err)
+	}
+	policy.Entries[0].ID = strings.Repeat("a", 65)
+	if err := policy.Validate("policy"); err == nil || !strings.Contains(err.Error(), "must not exceed 64 bytes") {
+		t.Fatalf("65-byte entry ID: %v, want the 64-byte refusal", err)
+	}
+}
+
+func TestConfiguredLiteralDenyEntryIDRules(t *testing.T) {
+	for _, id := range []string{"marker", "A.b_c-9", strings.Repeat("a", 64)} {
+		policy := validConfiguredStaticScriptLiteralDenyPolicyConfig()
+		policy.Entries[0].ID = id
+		if err := policy.Validate("policy"); err != nil {
+			t.Fatalf("valid entry ID %q refused: %v", id, err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		id   string
+		want string
+	}{
+		{"empty", "", "is required"},
+		{"padded", " marker", "leading or trailing whitespace"},
+		{"starts with hyphen", "-marker", "must start and end with an ASCII letter or digit"},
+		{"ends with hyphen", "marker-", "must start and end with an ASCII letter or digit"},
+		{"starts with dot", ".marker", "must start and end with an ASCII letter or digit"},
+		{"ends with underscore", "marker_", "must start and end with an ASCII letter or digit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := validConfiguredStaticScriptLiteralDenyPolicyConfig()
+			policy.Entries[0].ID = tc.id
+			err := policy.Validate("policy")
+			if err == nil || !strings.Contains(err.Error(), "entries[0].id") || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Validate() = %v, want an entries[0].id error containing %q", err, tc.want)
+			}
+		})
 	}
 }
 
@@ -808,6 +1111,42 @@ func TestConfigValidateRequiresExecutionWhenSubmitConfigured(t *testing.T) {
 	}
 }
 
+func TestConfigValidateRefusesNegativeHTTPTimeouts(t *testing.T) {
+	fields := []struct {
+		name string
+		set  func(*Config, int)
+	}{
+		{"http.read_timeout_seconds", func(c *Config, seconds int) { c.HTTP.ReadTimeoutSeconds = seconds }},
+		{"http.write_timeout_seconds", func(c *Config, seconds int) { c.HTTP.WriteTimeoutSeconds = seconds }},
+		{"http.shutdown_timeout_seconds", func(c *Config, seconds int) { c.HTTP.ShutdownTimeoutSeconds = seconds }},
+	}
+	for _, field := range fields {
+		t.Run(field.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			field.set(&cfg, -1)
+			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), field.name+" must be greater than 0") {
+				t.Fatalf("Validate() = %v, want %s must be greater than 0", err, field.name)
+			}
+		})
+	}
+}
+
+func TestConfigTimeoutMethodsConvertSecondsToDurations(t *testing.T) {
+	cfg := validTestConfig()
+	cfg.HTTP.ReadTimeoutSeconds = 5
+	cfg.HTTP.WriteTimeoutSeconds = 7
+	cfg.HTTP.ShutdownTimeoutSeconds = 11
+	if got := cfg.ReadTimeout(); got != 5*time.Second {
+		t.Fatalf("ReadTimeout() = %v, want 5s", got)
+	}
+	if got := cfg.WriteTimeout(); got != 7*time.Second {
+		t.Fatalf("WriteTimeout() = %v, want 7s", got)
+	}
+	if got := cfg.ShutdownTimeout(); got != 11*time.Second {
+		t.Fatalf("ShutdownTimeout() = %v, want 11s", got)
+	}
+}
+
 // When ES submits, the EGS timeout plus the Nomad timeout is at most
 // MaxEGSAndNomadTimeoutSeconds: the revocation runbook's two-minute wait
 // covers Submit's last trust read and the Nomad request after it
@@ -1010,6 +1349,17 @@ func TestLoadRejectsTrailingDataAfterFirstDocument(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "trailing data") {
 		t.Fatalf("expected trailing data error, got %v", err)
+	}
+}
+
+func TestLoadRequiresAConfigPathAndReportsReadErrors(t *testing.T) {
+	for _, path := range []string{"", strings.Repeat(" \t", 1)} {
+		if _, err := Load(path); err == nil || err.Error() != "config path is required" {
+			t.Fatalf("Load(%q) = %v, want config path is required", path, err)
+		}
+	}
+	if _, err := Load(filepath.Join(t.TempDir(), "missing.json")); err == nil || !strings.HasPrefix(err.Error(), "open config: ") {
+		t.Fatalf("Load(missing) = %v, want an open config error", err)
 	}
 }
 
@@ -1388,11 +1738,20 @@ func TestNomadConfigRequiresHTTPSOnLoopbackWithAPinnedServerKey(t *testing.T) {
 			t.Fatalf("nomad.base_url %q rejected: %v", accepted, err)
 		}
 	}
+	longServerName := strings.Join([]string{strings.Repeat("a", 63), strings.Repeat("b", 63), strings.Repeat("c", 63), strings.Repeat("d", 61)}, ".")
+	for _, name := range []string{"server.global.nomad", "nomad1.example", "nomad-node.example", longServerName} {
+		cfg := validSubmitTestConfig()
+		cfg.Nomad.ServerName = name
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("nomad.server_name %q rejected: %v", name, err)
+		}
+	}
 	for _, test := range []struct {
 		name   string
 		edit   func(*NomadConfig)
 		reason string
 	}{
+		{"no base URL", func(c *NomadConfig) { c.BaseURL = "" }, "nomad.base_url is required"},
 		{"plain http", func(c *NomadConfig) { c.BaseURL = "http://127.0.0.1:4646" }, "nomad.base_url"},
 		{"host name", func(c *NomadConfig) { c.BaseURL = "https://localhost:4646" }, "nomad.base_url"},
 		{"server name as host", func(c *NomadConfig) { c.BaseURL = "https://server.global.nomad:4646" }, "nomad.base_url"},
@@ -1401,22 +1760,33 @@ func TestNomadConfigRequiresHTTPSOnLoopbackWithAPinnedServerKey(t *testing.T) {
 		{"no port", func(c *NomadConfig) { c.BaseURL = "https://127.0.0.1" }, "nomad.base_url"},
 		{"port zero", func(c *NomadConfig) { c.BaseURL = "https://127.0.0.1:0" }, "nomad.base_url"},
 		{"port with leading zero", func(c *NomadConfig) { c.BaseURL = "https://127.0.0.1:04646" }, "nomad.base_url"},
+		{"port above range", func(c *NomadConfig) { c.BaseURL = "https://127.0.0.1:65536" }, "nomad.base_url"},
+		{"empty query marker", func(c *NomadConfig) { c.BaseURL = "https://127.0.0.1:4646/?" }, "nomad.base_url"},
 		{"path", func(c *NomadConfig) { c.BaseURL = "https://127.0.0.1:4646/nomad" }, "nomad.base_url"},
 		{"query", func(c *NomadConfig) { c.BaseURL = "https://127.0.0.1:4646/?region=global" }, "nomad.base_url"},
 		{"fragment", func(c *NomadConfig) { c.BaseURL = "https://127.0.0.1:4646#x" }, "nomad.base_url"},
 		{"user", func(c *NomadConfig) { c.BaseURL = "https://user@127.0.0.1:4646" }, "nomad.base_url"},
 		{"zoned address", func(c *NomadConfig) { c.BaseURL = "https://[fe80::1%25lo]:4646" }, "nomad.base_url"},
+		{"zoned loopback address", func(c *NomadConfig) { c.BaseURL = "https://[::1%25lo]:4646" }, "nomad.base_url"},
+		{"non-canonical IPv6 address", func(c *NomadConfig) { c.BaseURL = "https://[0:0:0:0:0:0:0:1]:4646" }, "nomad.base_url"},
 		{"no server name", func(c *NomadConfig) { c.ServerName = "" }, "nomad.server_name"},
 		{"server name is an IP", func(c *NomadConfig) { c.ServerName = "127.0.0.1" }, "nomad.server_name"},
 		{"upper-case server name", func(c *NomadConfig) { c.ServerName = "Server.Global.Nomad" }, "nomad.server_name"},
 		{"server name with space", func(c *NomadConfig) { c.ServerName = "server.global.nomad " }, "nomad.server_name"},
 		{"server name with empty label", func(c *NomadConfig) { c.ServerName = "server..nomad" }, "nomad.server_name"},
 		{"server name label starts with hyphen", func(c *NomadConfig) { c.ServerName = "-server.global.nomad" }, "nomad.server_name"},
+		{"server name label ends with hyphen", func(c *NomadConfig) { c.ServerName = "nomad-.example" }, "nomad.server_name"},
+		{"server name label too long", func(c *NomadConfig) { c.ServerName = strings.Repeat("a", 64) + ".example" }, "nomad.server_name"},
+		{"server name too long", func(c *NomadConfig) {
+			c.ServerName = strings.Join([]string{strings.Repeat("a", 63), strings.Repeat("b", 63), strings.Repeat("c", 63), strings.Repeat("d", 62)}, ".")
+		}, "nomad.server_name"},
 		{"no root CA file", func(c *NomadConfig) { c.RootCAFile = "" }, "nomad.root_ca_file"},
 		{"relative root CA file", func(c *NomadConfig) { c.RootCAFile = "tls/ca.pem" }, "nomad.root_ca_file"},
 		{"unclean root CA file", func(c *NomadConfig) { c.RootCAFile = "/etc/nomad.d/tls/../ca.pem" }, "nomad.root_ca_file"},
 		{"no pin", func(c *NomadConfig) { c.ServerSPKISHA256 = "" }, "nomad.server_spki_sha256"},
 		{"short pin", func(c *NomadConfig) { c.ServerSPKISHA256 = testNomadServerSPKISHA256[:62] }, "nomad.server_spki_sha256"},
+		{"long pin", func(c *NomadConfig) { c.ServerSPKISHA256 = strings.Repeat("a", 65) }, "nomad.server_spki_sha256"},
+		{"non-hex letter pin", func(c *NomadConfig) { c.ServerSPKISHA256 = strings.Repeat("g", 64) }, "nomad.server_spki_sha256"},
 		{"upper-case pin", func(c *NomadConfig) { c.ServerSPKISHA256 = strings.ToUpper(testNomadServerSPKISHA256) }, "nomad.server_spki_sha256"},
 		{"pin with prefix", func(c *NomadConfig) { c.ServerSPKISHA256 = "sha256:" + testNomadServerSPKISHA256[7:] }, "nomad.server_spki_sha256"},
 	} {
@@ -1445,6 +1815,33 @@ func TestNomadTLSFieldsAloneMakeSubmitConfigured(t *testing.T) {
 			}
 			if err := cfg.Validate(); err == nil {
 				t.Fatalf("a lone nomad.%s passed validation without the rest of the submit configuration", name)
+			}
+		})
+	}
+}
+
+func TestEverySubmitSettingAloneMakesSubmitConfigured(t *testing.T) {
+	for name, edit := range map[string]func(*Config){
+		"nomad.base_url":                           func(c *Config) { c.Nomad.BaseURL = "https://127.0.0.1:4646" },
+		"nomad.datacenter":                         func(c *Config) { c.Nomad.Datacenter = "dc1" },
+		"nomad.timeout_seconds":                    func(c *Config) { c.Nomad.TimeoutSeconds = 5 },
+		"execution.staging_root_dir":               func(c *Config) { c.Execution.StagingRootDir = "/tmp/es-stage" },
+		"execution.results_root_dir":               func(c *Config) { c.Execution.ResultsRootDir = "/tmp/es-results" },
+		"execution.base_image":                     func(c *Config) { c.Execution.BaseImage = "alpine:3.20" },
+		"execution.runtime_support_binary":         func(c *Config) { c.Execution.RuntimeSupportBinary = "/usr/local/bin/es-runtime-support" },
+		"execution.spire_workload_api_socket_path": func(c *Config) { c.Execution.SPIREWorkloadAPISocketPath = "/run/spire/sockets/agent.sock" },
+		"execution.runtime_profiles.control_plane_normal_shell.enabled": func(c *Config) {
+			c.Execution.RuntimeProfiles.ControlPlaneNormalShell.Enabled = true
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := validTestConfig()
+			edit(&cfg)
+			if !cfg.SubmitConfigured() {
+				t.Fatalf("%s alone did not make the configuration submit-configured", name)
+			}
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("a lone %s passed validation without the rest of the submit configuration", name)
 			}
 		})
 	}
@@ -1487,8 +1884,11 @@ func TestConfigValidateRefusesSubmitOnlyFieldsWhenSubmitIsNotConfigured(t *testi
 		want bool
 	}{
 		{"execution.retained_result_auth.store_id", func(c *Config) { c.Execution.RetainedResultAuth.StoreID = "test_store" }, true},
+		{"execution.retained_result_auth.store_id", func(c *Config) { c.Execution.RetainedResultAuth.StoreID = " " }, true},
 		{"execution.retained_result_auth.key_id", func(c *Config) { c.Execution.RetainedResultAuth.KeyID = "test_key" }, true},
+		{"execution.retained_result_auth.key_id", func(c *Config) { c.Execution.RetainedResultAuth.KeyID = " " }, true},
 		{"execution.retained_result_auth.key_file", func(c *Config) { c.Execution.RetainedResultAuth.KeyFile = "/external/private/retained-result-auth/key" }, true},
+		{"execution.retained_result_auth.key_file", func(c *Config) { c.Execution.RetainedResultAuth.KeyFile = " " }, true},
 		{"execution.runtime_identity_tmpfs_size", func(c *Config) { c.Execution.RuntimeIdentityTmpfsSize = 2 << 20 }, true},
 		{"prepare-only without them", func(c *Config) {}, false},
 	} {
@@ -1764,9 +2164,69 @@ func TestStateDirIsOptionalAndOutsideTheExecutionRoots(t *testing.T) {
 			t.Fatalf("state %s with the execution roots: %v", state, err)
 		}
 	}
+	paddedRoots := submit
+	paddedRoots.Execution.StagingRootDir = " /abs/path/es-staging "
+	paddedRoots.Execution.ResultsRootDir = " /abs/path/es-results "
+	for _, state := range []string{`{"dir": "/abs/path/es-staging/state"}`, `{"dir": "/abs/path/es-results/state"}`} {
+		if err := withState(t, paddedRoots, state).Validate(); err == nil || !strings.Contains(err.Error(), "state.dir must be outside execution.") {
+			t.Fatalf("state %s with padded execution roots: %v", state, err)
+		}
+	}
 	if err := withState(t, submit, `{"dir": "/abs/path/es-staging-state"}`).Validate(); err != nil {
 		t.Fatalf("control: a sibling whose name starts with a root's name: %v", err)
 	}
+}
+
+func TestConfigValidateChecksEveryVerificationSigner(t *testing.T) {
+	groups := []struct {
+		name  string
+		group func(*Config) *SignerVerifierConfig
+	}{
+		{"verification.trust_model", func(c *Config) *SignerVerifierConfig { return &c.Verification.TrustModel }},
+		{"verification.provenance", func(c *Config) *SignerVerifierConfig { return &c.Verification.Provenance }},
+		{"verification.derivation_attestation", func(c *Config) *SignerVerifierConfig { return &c.Verification.DerivationAttestation }},
+		{"verification.workload_identity_binding", func(c *Config) *SignerVerifierConfig { return &c.Verification.WorkloadIdentityBinding }},
+	}
+	for _, g := range groups {
+		t.Run(g.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			g.group(&cfg).PublicKeyHex = "00"
+			err := cfg.Validate()
+			want := g.name + ".public_key_hex must be a 32-byte Ed25519 public key"
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("Validate() = %v, want %q", err, want)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		want string
+		edit func(*SignerVerifierConfig)
+	}{
+		{"unsupported algorithm", "verification.provenance.algorithm must be ed25519", func(s *SignerVerifierConfig) { s.Algorithm = "rsa" }},
+		{"upper-case algorithm", "verification.provenance.algorithm must be ed25519", func(s *SignerVerifierConfig) { s.Algorithm = "ED25519" }},
+		{"missing key ID", "verification.provenance.key_id is required", func(s *SignerVerifierConfig) { s.KeyID = "" }},
+		{"missing public key", "verification.provenance.public_key_hex is required", func(s *SignerVerifierConfig) { s.PublicKeyHex = "" }},
+		{"invalid hex public key", "verification.provenance.public_key_hex must be valid hex", func(s *SignerVerifierConfig) { s.PublicKeyHex = "zz" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			tc.edit(&cfg.Verification.Provenance)
+			err := cfg.Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Validate() = %v, want %q", err, tc.want)
+			}
+		})
+	}
+	t.Run("padded signer fields accepted", func(t *testing.T) {
+		cfg := validTestConfig()
+		cfg.Verification.Provenance.Algorithm = " ed25519 "
+		cfg.Verification.Provenance.KeyID = " test-key "
+		cfg.Verification.Provenance.PublicKeyHex = " " + testVerificationPublicKeyHex + "\n"
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("padded verification.provenance refused: %v", err)
+		}
+	})
 }
 
 func TestSignerVerifierConfigValidateRejectsWrongPublicKeyLength(t *testing.T) {
