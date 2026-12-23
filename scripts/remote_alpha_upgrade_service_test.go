@@ -23,7 +23,7 @@ import (
 	"execution-substrate/internal/callerallowlist"
 )
 
-// The AGS upgrade (scripts/remote_alpha_upgrade_ags.sh) moves the box's AGS
+// The service upgrade (scripts/remote_alpha_upgrade_service.sh) moves the box's AGS
 // to a build of a named commit and moves the allowlist entry "operator",
 // which that build refuses, to "operator/local". These tests run its Python
 // core on a host-shaped folder: the box's ags.json (the example config with
@@ -33,13 +33,13 @@ import (
 // so that the verdicts on the config are AGS's own config.Load.
 
 const (
-	upgradeAGSPython     = "scripts/internal/remote_alpha_upgrade_ags.py"
-	upgradeAGSWrapper    = "scripts/remote_alpha_upgrade_ags.sh"
-	agsUpgradeBackupRoot = "var/backups/execution-substrate-ags-upgrade"
-	agsUpgradeConfig     = "etc/execution-substrate/ags.json"
-	agsUpgradeBinary     = "usr/local/lib/execution-substrate/bin/ags"
-	agsUpgradeLock       = "run/execution-substrate-remote-alpha-user-identity.lock"
-	agsUpgradeSchema     = "execution-substrate.remote-alpha.ags-upgrade.v1"
+	upgradeServicePython  = "scripts/internal/remote_alpha_upgrade_service.py"
+	upgradeServiceWrapper = "scripts/remote_alpha_upgrade_service.sh"
+	agsUpgradeBackupRoot  = "var/backups/execution-substrate-ags-upgrade"
+	agsUpgradeConfig      = "etc/execution-substrate/ags.json"
+	agsUpgradeBinary      = "usr/local/lib/execution-substrate/bin/ags"
+	agsUpgradeLock        = "run/execution-substrate-remote-alpha-user-identity.lock"
+	agsUpgradeSchema      = "execution-substrate.remote-alpha.ags-upgrade.v1"
 	// The commit the payload is built from, and the one the box's AGS was
 	// built from. Neither has to exist: only the build info names them.
 	agsUpgradeCommit = "0123456789abcdef0123456789abcdef01234567"
@@ -189,7 +189,7 @@ func newAGSHost(t *testing.T, checker string) *agsHost {
 		t.Fatal(err)
 	}
 	gid := fmt.Sprint(info.Sys().(*syscall.Stat_t).Gid)
-	h.env = []string{"AGS_UPGRADE_TEST_ROOT_GID=" + gid, "AGS_UPGRADE_TEST_GID_AGS=" + gid}
+	h.env = []string{"SERVICE_UPGRADE_TEST_ROOT_GID=" + gid, "SERVICE_UPGRADE_TEST_GID_AGS=" + gid}
 	return h
 }
 
@@ -308,20 +308,21 @@ func (h *agsHost) serviceCalls() []string {
 	return out
 }
 
+// command is the upgrade's command args[0] for AGS, with the rest of args.
 func (h *agsHost) command(args ...string) *exec.Cmd {
-	cmd := exec.Command("python3", append([]string{"-I", "-B", repoPath(upgradeAGSPython), "--host-root", h.root}, args...)...)
+	cmd := exec.Command("python3", append([]string{"-I", "-B", repoPath(upgradeServicePython), "--host-root", h.root, args[0], "--service", "ags"}, args[1:]...)...)
 	cmd.Dir = h.state
 	var env []string
 	for _, entry := range os.Environ() {
-		if !strings.HasPrefix(entry, "AGS_UPGRADE_TEST_") {
+		if !strings.HasPrefix(entry, "SERVICE_UPGRADE_TEST_") {
 			env = append(env, entry)
 		}
 	}
 	cmd.Env = append(append(env,
-		"AGS_UPGRADE_TEST_SYSTEMCTL="+filepath.Join(h.bin, "systemctl"),
-		"AGS_UPGRADE_TEST_CURL="+filepath.Join(h.bin, "curl"),
-		"AGS_UPGRADE_TEST_PROC="+filepath.Join(h.state, "proc"),
-		"AGS_UPGRADE_TEST_WAIT_SECONDS=1",
+		"SERVICE_UPGRADE_TEST_SYSTEMCTL="+filepath.Join(h.bin, "systemctl"),
+		"SERVICE_UPGRADE_TEST_CURL="+filepath.Join(h.bin, "curl"),
+		"SERVICE_UPGRADE_TEST_PROC="+filepath.Join(h.state, "proc"),
+		"SERVICE_UPGRADE_TEST_WAIT_SECONDS=1",
 	), h.env...)
 	return cmd
 }
@@ -428,13 +429,13 @@ func (h *agsHost) onlyBackup() string {
 }
 
 // pausedRun starts the upgrade with args and waits until it is paused at
-// point (AGS_UPGRADE_TEST_PAUSE_AT). resume lets it go on and returns its
+// point (SERVICE_UPGRADE_TEST_PAUSE_AT). resume lets it go on and returns its
 // output and exit status.
 func (h *agsHost) pausedRun(point string, args ...string) (resume func() (string, int)) {
 	h.t.Helper()
 	marker := filepath.Join(h.state, "paused")
 	cmd := h.command(args...)
-	cmd.Env = append(cmd.Env, "AGS_UPGRADE_TEST_PAUSE_AT="+point, "AGS_UPGRADE_TEST_PAUSE_MARKER="+marker)
+	cmd.Env = append(cmd.Env, "SERVICE_UPGRADE_TEST_PAUSE_AT="+point, "SERVICE_UPGRADE_TEST_PAUSE_MARKER="+marker)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	if err := cmd.Start(); err != nil {
@@ -683,7 +684,7 @@ func TestAGSUpgradeCheckReportsEveryChangeAndChangesNothing(t *testing.T) {
 func TestAGSUpgradeRunsTheCheckerOutsideRun(t *testing.T) {
 	h := newAGSHost(t, buildConfigCheck(t, "agsconfigcheck"))
 	marker := filepath.Join(h.state, "paused")
-	h.env = append(h.env, "AGS_UPGRADE_TEST_PAUSE_AT=config-check-written", "AGS_UPGRADE_TEST_PAUSE_MARKER="+marker)
+	h.env = append(h.env, "SERVICE_UPGRADE_TEST_PAUSE_AT=config-check-written", "SERVICE_UPGRADE_TEST_PAUSE_MARKER="+marker)
 	cmd := h.command("check", "--payload", h.payload, "--commit", agsUpgradeCommit)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
@@ -758,7 +759,7 @@ func TestAGSUpgradeRunsTheCheckerOutsideRun(t *testing.T) {
 // The payload's agsconfigcheck runs as AGS's account with no other groups,
 // never as root, so no code of the payload runs as root (mutants M01, M02
 // and M25 of the audits of the AGS upgrade). The test host root names a uid
-// for ags (AGS_UPGRADE_TEST_UID_AGS: 65534, nobody) and a group ags other
+// for ags (SERVICE_UPGRADE_TEST_UID_AGS: 65534, nobody) and a group ags other
 // than root's (4243); the upgrade itself runs with root's group and a
 // supplementary group, 4242, that it must not pass on; and the
 // payload's checker is a script that prints whom it runs as. Starting a
@@ -817,8 +818,8 @@ func TestAGSUpgradeRunsTheCheckerAsAGSWithNoOtherGroupsAsRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, entry := range h.env {
-		if strings.HasPrefix(entry, "AGS_UPGRADE_TEST_GID_AGS=") {
-			h.env[i] = fmt.Sprintf("AGS_UPGRADE_TEST_GID_AGS=%d", agsGID)
+		if strings.HasPrefix(entry, "SERVICE_UPGRADE_TEST_GID_AGS=") {
+			h.env[i] = fmt.Sprintf("SERVICE_UPGRADE_TEST_GID_AGS=%d", agsGID)
 		}
 	}
 	credential := &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 0, Gid: gid, Groups: []uint32{extraGroup}}}
@@ -830,7 +831,7 @@ func TestAGSUpgradeRunsTheCheckerAsAGSWithNoOtherGroupsAsRoot(t *testing.T) {
 		t.Fatalf("a process started like the upgrade has groups %q (%v), want %d among them", out, err, extraGroup)
 	}
 
-	h.env = append(h.env, fmt.Sprintf("AGS_UPGRADE_TEST_UID_AGS=%d", agsUID))
+	h.env = append(h.env, fmt.Sprintf("SERVICE_UPGRADE_TEST_UID_AGS=%d", agsUID))
 	cmd := h.command("check", "--payload", h.payload, "--commit", agsUpgradeCommit)
 	cmd.SysProcAttr = credential
 	var stdout, stderr bytes.Buffer
@@ -861,7 +862,7 @@ func TestAGSUpgradeRefusesAnAGSAccountThatIsRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := newAGSHost(t, fake)
-	h.env = append(h.env, "AGS_UPGRADE_TEST_UID_AGS=0")
+	h.env = append(h.env, "SERVICE_UPGRADE_TEST_UID_AGS=0")
 	before := h.tree()
 	report, _, code := h.check()
 	if code != 1 || report["result"] != nil {
@@ -1126,7 +1127,7 @@ func TestAGSUpgradeRollback(t *testing.T) {
 		h.upgrade()
 		newConfig := h.read(agsUpgradeConfig)
 		dir := h.onlyBackup()
-		h.env = append(h.env, "AGS_UPGRADE_TEST_KILL_AT=restored-ags")
+		h.env = append(h.env, "SERVICE_UPGRADE_TEST_KILL_AT=restored-ags")
 		_, _, code := h.run("rollback", "--backup-dir", dir)
 		if code != -1 && code != 137 {
 			t.Fatalf("rollback was not killed: exit %d", code)
@@ -1226,9 +1227,9 @@ func TestAGSUpgradeApplyRollsBackOnFailure(t *testing.T) {
 			"SIGINT received", "systemctl restart ags | systemctl restart ags"},
 		{"SIGQUIT as AGS restarts", func(h *agsHost) { h.mark("signal-QUIT-at-restart-ags", "") },
 			"SIGQUIT received", "systemctl restart ags | systemctl restart ags"},
-		{"a full disk as ags.json is written", func(h *agsHost) { h.env = append(h.env, "AGS_UPGRADE_TEST_FAIL_AT=temp-written:ags.json") },
+		{"a full disk as ags.json is written", func(h *agsHost) { h.env = append(h.env, "SERVICE_UPGRADE_TEST_FAIL_AT=temp-written:ags.json") },
 			"No space left on device", "systemctl restart ags"},
-		{"a full disk as the binary is written", func(h *agsHost) { h.env = append(h.env, "AGS_UPGRADE_TEST_FAIL_AT=temp-written:ags") },
+		{"a full disk as the binary is written", func(h *agsHost) { h.env = append(h.env, "SERVICE_UPGRADE_TEST_FAIL_AT=temp-written:ags") },
 			"No space left on device", "systemctl restart ags"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1480,7 +1481,7 @@ func TestAGSUpgradeAfterAKill(t *testing.T) {
 		t.Run(tc.point, func(t *testing.T) {
 			h := newAGSHost(t, checker)
 			oldConfig := h.read(agsUpgradeConfig)
-			h.env = append(h.env, "AGS_UPGRADE_TEST_KILL_AT="+tc.point)
+			h.env = append(h.env, "SERVICE_UPGRADE_TEST_KILL_AT="+tc.point)
 			_, _, code := h.run("apply", "--payload", h.payload, "--commit", agsUpgradeCommit)
 			if code != -1 && code != 137 {
 				t.Fatalf("apply was not killed: exit %d", code)
@@ -1943,7 +1944,7 @@ func TestAGSUpgradeTakesTheUserIdentityLock(t *testing.T) {
 		h := newAGSHost(t, checker)
 		marker := filepath.Join(h.state, "paused")
 		for _, point := range []string{"user-identity-locked", "inspected", "backup-written", "config-check-written"} {
-			h.env = append(h.env, "AGS_UPGRADE_TEST_PAUSE_AT="+point, "AGS_UPGRADE_TEST_PAUSE_MARKER="+marker)
+			h.env = append(h.env, "SERVICE_UPGRADE_TEST_PAUSE_AT="+point, "SERVICE_UPGRADE_TEST_PAUSE_MARKER="+marker)
 			cmd := h.command("apply", "--payload", h.payload, "--commit", agsUpgradeCommit)
 			var out bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &out, &out
@@ -2029,7 +2030,7 @@ func TestAGSUpgradeAllowlistMovesAreTheOnesTheNewAGSNeeds(t *testing.T) {
 spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
 tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
-print(json.dumps(tool.ALLOWLIST_MOVES))`, repoPath(upgradeAGSPython))
+print(json.dumps(tool.ALLOWLIST_MOVES))`, repoPath(upgradeServicePython))
 	cmd.Dir = t.TempDir()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -2070,7 +2071,7 @@ print(json.dumps({"version": version, "main": main, "settings": settings}))`
 		paths = append(paths, checker)
 	}
 	for _, path := range paths {
-		cmd := exec.Command("python3", "-I", "-B", "-c", driver, repoPath(upgradeAGSPython), path)
+		cmd := exec.Command("python3", "-I", "-B", "-c", driver, repoPath(upgradeServicePython), path)
 		cmd.Dir = t.TempDir()
 		out, err := cmd.CombinedOutput()
 		if err != nil {

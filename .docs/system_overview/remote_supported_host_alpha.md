@@ -5029,7 +5029,7 @@ configs that rotation wrote or replaced, so it refuses after an `allow` or a
 
 ### AGS upgrade interaction
 
-The AGS upgrade (`scripts/remote_alpha_upgrade_ags.sh`, section "Remote AGS
+The AGS upgrade (`scripts/remote_alpha_upgrade_service.sh`, section "Remote AGS
 Upgrade") is how the box gets an AGS that has the binding `allow` writes. It
 writes `ags.json` too, but changes only the allowlist entry `operator`,
 which AGS builds since ES PR #38 refuse, to `operator/local`, so the `user`
@@ -8833,9 +8833,9 @@ client CA file, or another service's binary or config.
 
 Scripts:
 
-- public: `scripts/remote_alpha_upgrade_ags.sh`, which checks the clone and
+- public: `scripts/remote_alpha_upgrade_service.sh`, which checks the clone and
   then runs the Python core with `python3 -I -B`
-- internal: `scripts/internal/remote_alpha_upgrade_ags.py`
+- internal: `scripts/internal/remote_alpha_upgrade_service.py`
 
 The wrapper's checks of the clone are the signing key rotation wrapper's,
 word for word apart from the names (section "Remote Signing Key Rotation"),
@@ -8845,7 +8845,7 @@ user owns passes, and root later runs what it builds.
 
 Operator interface:
 
-- `scripts/remote_alpha_upgrade_ags.sh build --out <dir> --commit <sha>`,
+- `scripts/remote_alpha_upgrade_service.sh build --service ags --out <dir> --commit <sha>`,
   unprivileged, on the box, from a clone whose `HEAD` is the commit and
   whose tracked files are the commit's (its untracked and ignored files do
   not matter, since they never reach go). It builds `./cmd/ags` and
@@ -8974,7 +8974,7 @@ Operator interface:
   dynamic loader. go's builds run with umask `077`.
 - Root then takes the clone and the payload (`chown -R root:root`,
   `chmod -R go-w`), in folders only root can change.
-- `sudo scripts/remote_alpha_upgrade_ags.sh check --payload <dir> --commit <sha>`
+- `sudo scripts/remote_alpha_upgrade_service.sh check --service ags --payload <dir> --commit <sha>`
   changes nothing: it writes only the two folders of the config check
   (below), and removes them before it ends. It prints a JSON report (schema
   `execution-substrate.remote-alpha.ags-upgrade.v1`) with the installed
@@ -8985,9 +8985,9 @@ Operator interface:
   moves), and the problems. It exits 1 with nothing changed when there is
   one; otherwise the result is `ready`, or `nothing to do` when the binary is
   the payload's and no entry moves.
-- `sudo scripts/remote_alpha_upgrade_ags.sh apply --payload <dir> --commit <sha>`
+- `sudo scripts/remote_alpha_upgrade_service.sh apply --service ags --payload <dir> --commit <sha>`
   runs the same checks, then the steps below.
-- `sudo scripts/remote_alpha_upgrade_ags.sh rollback --backup-dir <dir>`
+- `sudo scripts/remote_alpha_upgrade_service.sh rollback --service ags --backup-dir <dir>`
   puts a backup back.
 
 Run `apply` under `systemd-run`, as for the rotation, with `-p
@@ -9174,7 +9174,7 @@ rollback to the older build is wanted. The Archived-Runbooks Remote Alpha
 Linux Recovery runbook's topology check must accept `operator/local` in
 `ags.json`.
 
-The tests (`scripts/remote_alpha_upgrade_ags_test.go`) run `check`,
+The tests (`scripts/remote_alpha_upgrade_service_test.go`) run `check`,
 `apply` and `rollback` on a host-shaped folder holding the box's
 `ags.json` (the example config with `operator`, `service/control-plane`
 and a key of its own) and an AGS binary that carries only Go build info,
@@ -9215,7 +9215,7 @@ after its reading) and `rollback` refused while it does; the allowlist
 moves held to entries the current AGS refuses and targets it accepts; and
 the Go build info reader held to `debug/buildinfo` on a synthetic and a
 real binary. The two mutants of the audits that no test can kill are named
-in the test file. `scripts/remote_alpha_upgrade_ags_build_test.go` runs
+in the test file. `scripts/remote_alpha_upgrade_service_build_test.go` runs
 `build` against a throwaway git repository with a fake `go`: the payload
 and its provenance from a checkout with untracked and ignored files, which
 `build` leaves as they were; the go commands, each building into the build

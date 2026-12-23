@@ -228,7 +228,7 @@ func TestSigningKeyRotationCheckRequiresTheContractToAnswer200(t *testing.T) {
 	}
 }
 
-// The AGS upgrade's check passes a ready answer with AGS's fields, and
+// The service upgrade's check passes a ready answer with AGS's fields, and
 // refuses every 200 that is not ready.
 func TestAGSUpgradeCheckRequiresAReadyHealthAnswer(t *testing.T) {
 	checker := buildConfigCheck(t, "agsconfigcheck")
@@ -426,7 +426,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusProbeRequiresStatus200(t *testin
 // alone passes a service that is not ready.
 //
 // The pinned text judges the answer's body. How a file judges the HTTP
-// status is not pinned here: the ES upgrade, the rotation, the AGS upgrade
+// status is not pinned here: the ES upgrade, the rotation, the service upgrade
 // and the operator healthcheck status require exactly 200, and their tests
 // above pin that, as the ES deploy tool's own tests do for it. The
 // hardening tools, the ES config TLS preparation, the Vault service-user
@@ -446,7 +446,7 @@ var healthProbeRule = map[string]struct {
 		`result[url] = ready_answer(body, code.strip())`,
 		`and all(answer == ("ready" if url.endswith("/health") else "200") for url, answer in answers.items())`,
 	}},
-	"internal/remote_alpha_upgrade_ags.py": {9, []string{
+	"internal/remote_alpha_upgrade_service.py": {9, []string{
 		`    if answer.get("status") == "healthy" and answer.get("ready") is True:` + "\n        return url, \"ready\"",
 		`return state == "active" and answer == "ready", {"unit": state, "health": {url: answer}}`,
 	}},

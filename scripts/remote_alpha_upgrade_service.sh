@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Move the Remote Alpha box's AGS to one named commit, built on the box, with
 # the one config change that build needs.
-#   scripts/remote_alpha_upgrade_ags.sh build --out <dir outside the checkout> --commit <sha>
-#   sudo scripts/remote_alpha_upgrade_ags.sh check --payload <dir> --commit <sha>
-#   sudo scripts/remote_alpha_upgrade_ags.sh apply --payload <dir> --commit <sha>
-#   sudo scripts/remote_alpha_upgrade_ags.sh rollback --backup-dir <dir>
+#   scripts/remote_alpha_upgrade_service.sh build --service ags --out <dir outside the checkout> --commit <sha>
+#   sudo scripts/remote_alpha_upgrade_service.sh check --service ags --payload <dir> --commit <sha>
+#   sudo scripts/remote_alpha_upgrade_service.sh apply --service ags --payload <dir> --commit <sha>
+#   sudo scripts/remote_alpha_upgrade_service.sh rollback --service ags --backup-dir <dir>
 # Contract: .docs/system_overview/remote_supported_host_alpha.md, section
 # "Remote AGS Upgrade".
 set -euo pipefail
@@ -16,7 +16,7 @@ set -euo pipefail
 # this keeps a ".." from being read the other way anywhere.
 case "/${BASH_SOURCE[0]}/" in
   */../*)
-    echo "remote alpha AGS upgrade refused: start it by a path without \"..\" (${BASH_SOURCE[0]}); nothing was changed" >&2
+    echo "remote alpha service upgrade refused: start it by a path without \"..\" (${BASH_SOURCE[0]}); nothing was changed" >&2
     exit 1 ;;
 esac
 
@@ -30,12 +30,12 @@ esac
 #      folder belongs to one of them and is writable by neither its group
 #      nor others, unless it has the sticky bit; this file's folder, its
 #      internal folder, this file and
-#      internal/remote_alpha_upgrade_ags.py belong to one of them,
+#      internal/remote_alpha_upgrade_service.py belong to one of them,
 #      are not symbolic links and are writable by neither group nor others
 #      (the sticky bit does not help there);
 #   2. unless the path it was started by is that physical path: a symbolic
 #      link to this file, or a path through one, is refused on its own.
-# Only then does it run internal/remote_alpha_upgrade_ags.py by that
+# Only then does it run internal/remote_alpha_upgrade_service.py by that
 # physical path, which checks the whole scripts folder again. -I: ignore
 # PYTHON* variables, the user site directory and the current folder on the
 # import path. -B: write no bytecode. The program holds no single quote, so
@@ -54,7 +54,7 @@ owners = (0, euid)
 
 
 def refuse(why):
-    sys.stderr.write("remote alpha AGS upgrade refused: " + why + "; nothing was changed\n")
+    sys.stderr.write("remote alpha service upgrade refused: " + why + "; nothing was changed\n")
     sys.exit(1)
 
 
@@ -87,7 +87,7 @@ named = os.path.join(here, start)
 wrapper = os.path.realpath(named)
 scripts = os.path.dirname(wrapper)
 internal = os.path.join(scripts, "internal")
-helper = os.path.join(internal, "remote_alpha_upgrade_ags.py")
+helper = os.path.join(internal, "remote_alpha_upgrade_service.py")
 
 problems = []
 above = []
