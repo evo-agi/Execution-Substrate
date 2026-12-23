@@ -9,7 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -203,20 +203,71 @@ func TestEveryServiceRefusesEachPathThatOthersCouldReplace(t *testing.T) {
 	}
 }
 
-// pathField is how the name of a config field that holds a path ends.
-var pathField = regexp.MustCompile(`(^|_)(file|files|dir|dirs|directory|folder|path|paths|binary|socket|root|roots)$`)
+// noPath are the fields of the four configs that name no file or folder of
+// this host. codex_cli_path is a path inside a run's image, and
+// credential_vault_secret_path is one in Vault.
+var noPath = strings.Fields(`
+	admission_policy.configured_static_script_literal_deny.entries.id
+	admission_policy.configured_static_script_literal_deny.entries.input_class
+	admission_policy.configured_static_script_literal_deny.entries.literal
+	admission_policy.configured_static_script_literal_deny.mode
+	admission_policy.workload_grants.egress_lanes.name
+	admission_policy.workload_grants.rules.artifact_type
+	admission_policy.workload_grants.rules.caller_principal
+	admission_policy.workload_grants.rules.egress_lane
+	admission_policy.workload_grants.rules.id
+	admission_policy.workload_grants.rules.publisher_principal
+	admission_policy.workload_grants.rules.runtime_profile
+	admission_policy.workload_grants.rules.signer_key_id
+	authorization.allowed_spiffe_path_prefixes
+	dependencies.artifact_registry.base_url
+	dependencies.artifact_registry.server_name
+	dependencies.execution_governance.base_url
+	dependencies.execution_governance.server_name
+	execution.base_image
+	execution.retained_result_auth.key_id
+	execution.retained_result_auth.store_id
+	execution.runtime_profiles.control_plane_normal_shell.codex_cli_path
+	execution.runtime_profiles.control_plane_normal_shell.credential_vault_secret_field
+	execution.runtime_profiles.control_plane_normal_shell.credential_vault_secret_path
+	execution.runtime_profiles.control_plane_normal_shell.image
+	http.bind_address
+	nomad.base_url
+	nomad.datacenter
+	nomad.server_name
+	nomad.server_spki_sha256
+	publication.version
+	runtime_config.workload_zone_vault_config_ref.digest
+	runtime_trust.artifact_policy.revoked_artifacts
+	runtime_trust.signer_policy.allowed_signers
+	runtime_trust.signer_policy.revoked_signers
+	security.bootstrap_issuer_common_name
+	security.namespace_issuers.issuer_certificate_sha256
+	security.namespace_issuers.path_prefix
+	signer.algorithm
+	signer.key_id
+	signer.private_key_hex
+	signer.public_key_hex
+	verification.derivation_attestation.algorithm
+	verification.derivation_attestation.key_id
+	verification.derivation_attestation.public_key_hex
+	verification.provenance.algorithm
+	verification.provenance.key_id
+	verification.provenance.public_key_hex
+	verification.trust_model.algorithm
+	verification.trust_model.key_id
+	verification.trust_model.public_key_hex
+	verification.workload_identity_binding.algorithm
+	verification.workload_identity_binding.key_id
+	verification.workload_identity_binding.public_key_hex
+	workload_vault_auth.default_mode
+`)
 
-// notAPath are the fields that pathField takes for a path and that hold
-// none on this host, with what they hold.
-var notAPath = map[string]string{
-	"execution.runtime_profiles.control_plane_normal_shell.codex_cli_path":               "a path inside the run's image",
-	"execution.runtime_profiles.control_plane_normal_shell.credential_vault_secret_path": "a path in Vault",
-}
-
-// Every field of a config that names a path is one that the service trusts,
-// or is listed here with the reason why not, so that a new one cannot be
-// left out unseen.
-func TestEveryPathOfAConfigIsTrustedOrListed(t *testing.T) {
+// Every field of a config that holds text is a path that the service trusts,
+// or is listed as another path with the reason, or is listed as no path. So
+// a new field fails here until someone has said which it is, and a new path
+// cannot be left out unseen.
+func TestEveryFieldOfAConfigIsATrustedPathOrListed(t *testing.T) {
 	used := map[string]bool{}
 	for _, s := range services {
 		h := newHostConfig(t, s)
@@ -226,22 +277,19 @@ func TestEveryPathOfAConfigIsTrustedOrListed(t *testing.T) {
 			trusted[path.Name] = path.Value
 		}
 		fields := map[string]bool{}
-		for _, field := range stringFields(reflect.TypeOf(s.config), "") {
-			if pathField.MatchString(field) {
-				fields[field] = true
-			}
-		}
-		// A path whose field has another name shows in the example.
-		for field := range h.paths {
+		for _, field := range textFields(reflect.TypeOf(s.config), "") {
 			fields[field] = true
-		}
-		for field := range fields {
-			value, isTrusted := trusted[field]
-			_, isListed := s.notTrusted[field]
-			_, isNoPath := notAPath[field]
 			used[field] = true
-			if isTrusted == (isListed || isNoPath) {
-				t.Errorf("%s: %s must be one of TrustedPaths, or in this test's lists with the reason, and not both", s.name, field)
+			lists := 0
+			value, isTrusted := trusted[field]
+			_, isOther := s.notTrusted[field]
+			for _, listed := range []bool{isTrusted, isOther, slices.Contains(noPath, field)} {
+				if listed {
+					lists++
+				}
+			}
+			if lists != 1 {
+				t.Errorf("%s: %s is in %d of TrustedPaths, notTrusted and noPath: put a path into TrustedPaths of %s/config, or into notTrusted here with the reason, and another field into noPath here", s.name, field, lists, s.name)
 			}
 			if isTrusted && value != h.paths[field] {
 				t.Errorf("%s: %s is checked as %q and is %q in the config", s.name, field, value, h.paths[field])
@@ -249,43 +297,51 @@ func TestEveryPathOfAConfigIsTrustedOrListed(t *testing.T) {
 		}
 		for field := range trusted {
 			if !fields[field] {
-				t.Errorf("%s: TrustedPaths names %s, which is no path of the config", s.name, field)
+				t.Errorf("%s: TrustedPaths names %s, which is no field of the config", s.name, field)
 			}
 		}
 		for field := range s.notTrusted {
 			if !fields[field] {
-				t.Errorf("%s: %s is no path of the config; remove it from this test", s.name, field)
+				t.Errorf("%s: %s is no field of the config; remove it from notTrusted", s.name, field)
+			}
+		}
+		for field := range h.paths {
+			if slices.Contains(noPath, field) {
+				t.Errorf("%s: %s is in noPath, and the example config gives it a path", s.name, field)
 			}
 		}
 	}
-	for field := range notAPath {
+	for _, field := range noPath {
 		if !used[field] {
-			t.Errorf("%s is no field of a config; remove it from notAPath", field)
+			t.Errorf("%s is no field of a config; remove it from noPath", field)
 		}
 	}
 }
 
-// stringFields names the string fields of a config type, and those that
-// hold lists or maps of strings, as the config writes them.
-func stringFields(of reflect.Type, prefix string) []string {
+// textFields names the fields of a config type that can hold text, and those
+// that hold lists or maps of it, as the config writes them.
+func textFields(of reflect.Type, prefix string) []string {
 	switch of.Kind() {
 	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
-		return stringFields(of.Elem(), prefix)
-	case reflect.String:
-		return []string{prefix}
+		return textFields(of.Elem(), prefix)
 	case reflect.Struct:
 		var names []string
 		for i := range of.NumField() {
 			field := of.Field(i)
 			name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
-			if name == "" || name == "-" {
+			if name == "-" {
 				continue
 			}
-			names = append(names, stringFields(field.Type, strings.TrimPrefix(prefix+"."+name, "."))...)
+			if name == "" {
+				name = field.Name
+			}
+			names = append(names, textFields(field.Type, strings.TrimPrefix(prefix+"."+name, "."))...)
 		}
 		return names
+	case reflect.Bool, reflect.Int, reflect.Int64, reflect.Uint32, reflect.Uint64:
+		return nil
 	}
-	return nil
+	return []string{prefix}
 }
 
 // The launchers' host check reads the paths out of the config itself. For
