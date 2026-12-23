@@ -317,36 +317,55 @@ func TestOperationalStageChecksIgnoreNeighbours(t *testing.T) {
 	}
 }
 
-// What a neighbour may do beside the stage nobody may do in it: a change
-// between the first and the last look of one measurement refuses the attempt.
-// The same key completes once the change is gone.
+// What a neighbour may do beside the stage nobody may do in it, and the shared
+// folder must keep its mode. One measurement looks at the start and at the
+// end: a change that only one of the two can see refuses the attempt. The same
+// key completes once the change is gone.
 func TestOperationalStageChangedDuringItsCheckIsRefused(t *testing.T) {
-	for name, change := range map[string]func(root string) (undo func() error, err error){
-		"a new file": func(root string) (func() error, error) {
+	parentMode := func(root string) (func() error, error) {
+		parent := filepath.Dir(root)
+		info, err := os.Stat(parent)
+		if err != nil {
+			return nil, err
+		}
+		return func() error { return os.Chmod(parent, info.Mode().Perm()) }, os.Chmod(parent, info.Mode().Perm()&^0o011)
+	}
+	for name, row := range map[string]struct {
+		at     int // the look that sees the change; the next look undoes it
+		change func(root string) (undo func() error, err error)
+	}{
+		"a new file": {2, func(root string) (func() error, error) {
 			extra := filepath.Join(root, "payload", "extra")
 			return func() error { return os.Remove(extra) }, os.WriteFile(extra, nil, 0o600)
-		},
-		"new times of the root": func(root string) (func() error, error) {
+		}},
+		"new times of the root": {2, func(root string) (func() error, error) {
 			return func() error { return nil }, os.Chtimes(root, time.Unix(1, 0), time.Unix(1, 0))
-		},
+		}},
+		"the shared folder's mode at the start": {1, parentMode},
+		"the shared folder's mode at the end":   {2, parentMode},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := makeOperationalFixture(t, "")
-			calls, undo := 0, func() error { return nil }
+			looks, undo := 0, func() error { return errors.New("nothing was changed") }
 			beforeStagingHandoffValidationForTest = func(c *stagingCustody) {
-				if calls++; calls != 2 {
-					return
-				}
+				looks++
 				var err error
-				if undo, err = change(filepath.Join(c.stagingRootPath, c.runID)); err != nil {
+				switch looks {
+				case row.at:
+					undo, err = row.change(filepath.Join(c.stagingRootPath, c.runID))
+				case row.at + 1:
+					err = undo()
+				}
+				if err != nil {
 					t.Error(err)
 				}
 			}
 			defer func() { beforeStagingHandoffValidationForTest = nil }()
 			out := f.submit()
-			if state := operationalPrestageStateAt(t, f); calls != 2 || out.reason != reliablesubmit.OperationalIntegrity ||
+			beforeStagingHandoffValidationForTest = nil
+			if state := operationalPrestageStateAt(t, f); looks != row.at || out.reason != reliablesubmit.OperationalIntegrity ||
 				state.Stamp || state.Marker || state.Posts != 0 {
-				t.Fatalf("a stage changed during its check: checks=%d %s state=%+v", calls, operationalResultText(out), state)
+				t.Fatalf("a stage changed during its check: looks=%d %s state=%+v", looks, operationalResultText(out), state)
 			}
 			mustOperational(t, undo())
 			assertOperationalCompleted(t, f, f.submit(), "the resend")

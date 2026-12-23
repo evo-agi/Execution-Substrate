@@ -1531,7 +1531,7 @@ func measureOperationalStage(c *stagingCustody, material resolvedExecutionMateri
 		out = append(out, digest[:]...)
 	}
 	var finalRoot unix.Stat_t
-	if qualifyOperationalStageParent(c.stagingRoot, c.parentIdentity, c.owner) != nil || c.revalidateBeforeHandoff() != nil ||
+	if c.revalidateBeforeHandoff() != nil || qualifyOperationalStageParent(c.stagingRoot, c.parentIdentity, c.owner) != nil ||
 		unix.Fstat(c.rootFD, &finalRoot) != nil || !platformStatSnapshotStable(root, finalRoot) {
 		return nil, errPrivateReplayUnavailable
 	}
