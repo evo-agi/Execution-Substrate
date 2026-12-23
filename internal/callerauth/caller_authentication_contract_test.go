@@ -20,7 +20,7 @@ import (
 // name-based half fails when a production package in a directory named api
 // is missing from it, so an entry cannot be dropped, nor a new service API
 // package left out, without a failure.
-var callerIdentityAPIDirs = []string{"ars/api", "ags/api", "egs/api", "cgs/api", "es/api", "mags/api"}
+var callerIdentityAPIDirs = []string{"ars/api", "ags/api", "egs/api", "cgs/api", "es/api", "opt/mags/api"}
 
 // No production code outside internal/callerauth reads a certificate's URI
 // SANs or issuer common name, and the six service API packages do not

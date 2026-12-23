@@ -23,7 +23,7 @@ This document records the repository's current service ownership in the bounded 
 | EGS | Trust model publication service | Signed signer/artifact runtime-trust publication plus separate EGS-owned publication metadata |
 | CGS | Authorization service | Direct authorize-only decision surface backed by caller/workload identity checks and explicit `id.conf` subject policy |
 | ES | Admission, submission, and lifecycle projection service | Execution request validation, composition across upstream services, Nomad submission, and bounded execution status/log projection |
-| MAGS | Door from runs to model APIs | Vendor keys, the closed list of requests to a model API, the price table, and the allowance and spend ledger of each run |
+| MAGS (optional add-on) | Door from runs to model APIs | Vendor keys, the closed list of requests to a model API, the price table, and the allowance and spend ledger of each run |
 
 Important absences in the current Go repo:
 
@@ -986,7 +986,7 @@ Provide a separate authorize-only decision surface for workload credential acces
 
 **Purpose**
 
-Be the only way from a run on an egress lane to a model API, so that a run never holds a vendor key and never spends more than its cap. ES does not depend on it: a run that calls no model needs no MAGS. The contract is `egress_lanes.md`.
+Be the only way from a run on an egress lane to a model API, so that a run never holds a vendor key and never spends more than its cap. MAGS is an optional add-on in `opt/mags`. ES does not depend on it: a run that calls no model needs no MAGS, and nothing outside `opt/mags` may import from it. The contract is `egress_lanes.md`.
 
 **Current ownership**
 

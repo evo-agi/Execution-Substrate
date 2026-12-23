@@ -61,8 +61,9 @@ itself. [Components](#components) below says what each part does.
    ES, and can ask ES to cancel. Status is derived from what Nomad reports. A
    cancel is a request to stop, not proof that the workload has stopped.
 
-Each of the six services in this repository (ARS, AGS, EGS, CGS, ES and MAGS)
-requires mutual TLS on every connection from another service or an operator. Routes that check who is calling read
+Each of the five core services in this repository (ARS, AGS, EGS, CGS and ES),
+and MAGS, an optional add-on, requires mutual TLS on every connection from
+another service or an operator. Routes that check who is calling read
 a SPIFFE ID from the caller's certificate, and each service allows only the
 identities named for it.
 
@@ -95,13 +96,19 @@ ES is a working, bounded platform. It is not a finished product.
 | EGS (Execution Governance Service) | Runtime trust. Publishes the signed statement of which signers and artifacts ES may trust. |
 | CGS (Credential Governance Service) | A separate, authorize-only policy service. It is not on the path ES uses to run work today. Its removal was [decided](.docs/standing_rules/workstream_decisions.md#workstream-d-decision-record) on 2026-11-27 and has not been done yet. |
 | ES (Execution Substrate) | Admission and execution. Checks a request, submits the run to Nomad, and reports status, logs, results and cancellation. |
-| MAGS (Model Access Governance Service) | The way from a run to a model API. Holds the vendor keys, lets a run use only the models it was given, and stops it at its spending cap. ES and every run that calls no model work without it. No run uses it yet: ES gives no run a way to it. |
 | Nomad | Schedules runs. Once a run is submitted, Nomad is the source of truth for its lifecycle. |
 | Docker | Runs the workload's container under Nomad. |
 | SPIRE | Issues workload identities (SPIFFE IDs). |
 | Vault | Holds secrets. A workload gets them by logging in with its own identity. |
 
-ARS, AGS, EGS, CGS, ES and MAGS are the Go services in this repository. Nomad,
+Optional add-ons live in `opt/`. ES and every run that does not use an add-on
+work without it, and no other code in this repository may need it.
+
+| Add-on | What it does |
+| --- | --- |
+| MAGS (Model Access Governance Service) | The way from a run to a model API, for runs such as coding agents. Holds the vendor keys, lets a run use only the models it was given, and stops it at its spending cap. No run uses it yet: ES gives no run a way to it. |
+
+ARS, AGS, EGS, CGS and ES are the core Go services in this repository. Nomad,
 Docker, SPIRE and Vault are third-party software that ES uses. In the terms of
 the design docs, this repository contains the current Go implementation of the
 platform's governed publication, storage, policy, admission, and bounded
@@ -178,14 +185,15 @@ The Control Plane-owned long-running operator mode, releaseability, and scaling 
 
 High-level layout:
 
-- `ars/`, `ags/`, `egs/`, `cgs/`, `es/`, `mags/` for the six Go services, one folder each
-- `cmd/` for the programs: one per service, plus `es-runtime-support` and `es-workload-api-mock`
+- `ars/`, `ags/`, `egs/`, `cgs/`, `es/` for the five core Go services, one folder each
+- `opt/` for optional add-ons, one folder each: `opt/mags/`
+- `cmd/` for the programs: one per core service, plus `es-runtime-support` and `es-workload-api-mock`. An add-on keeps its programs in its own folder, such as `opt/mags/cmd/mags`
 - `internal/` for code that several services share: the shared contracts in `internal/contracts/`, caller authentication in `internal/callerauth/` and `internal/callerallowlist/`, the exact-key check of config files in `internal/exactkeys/`, HTTP and logging helpers in `internal/httpx/` and `internal/observability/`, the refusal of signing keys anyone can know in `internal/knownkeys/`, and test helpers in `internal/testports/`, `internal/testroot/`, `internal/testtmpdir/` and `internal/testutil/`
 - `.docs/` for authoritative design, contract, boundary, lifecycle, and governance docs
 - `.runbooks/` for operator-facing bring-up and verification steps
 - `scripts/` and `.examples/` for local verification helpers and inputs
 
-Every service folder has the same shape:
+The folder of every service and add-on has the same shape:
 
 - `api/` holds the HTTP handlers.
 - `app/` starts the service.
@@ -194,7 +202,7 @@ Every service folder has the same shape:
 - Other packages are named for what they do, such as `ars/store` or `es/admission`.
 - `internal/` holds packages that only that service may use. For example, `es/internal/staticarchive` is shared by ES's admission code and its runtime helper.
 
-Apart from the repository-wide tests at the repository root, Go code lives only in the six service folders, `cmd/`, `internal/` and `scripts/`. One service's code reaches another service only through that service's `contract/` package. A test may also start another service in-process through its `app/` and `config/` packages. `service_layout_test.go` checks these rules and lists by file, each with its reason, the few imports that go further: some test files, and a few tools under `scripts/internal/` that check or read a service's files with that service's own code, such as the ES upgrade script's config check (`scripts/internal/esconfigcheck`).
+Apart from the repository-wide tests at the repository root, Go code lives only in the five service folders, `opt/`, `cmd/`, `internal/` and `scripts/`. Nothing outside the folder of an add-on may import from it, not even a test, so everything else builds without it. One service's code reaches another service only through that service's `contract/` package. A test may also start another service in-process through its `app/` and `config/` packages. `service_layout_test.go` checks these rules and lists by file, each with its reason, the few imports that go further: some test files, and a few tools under `scripts/internal/` that check or read a service's files with that service's own code, such as the ES upgrade script's config check (`scripts/internal/esconfigcheck`).
 
 ## Where To Start
 

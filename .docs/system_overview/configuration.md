@@ -927,8 +927,9 @@ CGS is not required for the current ES hot path and is not part of the minimal g
 ## MAGS
 
 MAGS, the Model Access Governance Service, is the door from a run to a model
-API (`.docs/system_overview/egress_lanes.md`). ES does not use it yet, so no
-bring-up runbook starts it. `.examples/config/mags.json` is a template.
+API (`.docs/system_overview/egress_lanes.md`). It is an optional add-on: its
+code and its program are in `opt/mags`. ES does not use it yet, so no bring-up
+runbook starts it. `.examples/config/mags.json` is a template.
 
 MAGS reads its config with exact keys, as ES does: it refuses a key repeated
 in one object and a key in another letter case.

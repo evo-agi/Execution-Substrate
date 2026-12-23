@@ -199,8 +199,8 @@ func (c Config) validateFolders() error {
 }
 
 // TrustedPaths are the paths of c that MAGS holds to the parent-folder rule
-// when it starts (internal/pathtrust). The config file itself is not here;
-// cmd/mags checks it.
+// when it starts (internal/pathtrust). The config file itself is not here:
+// the program checks it.
 func (c Config) TrustedPaths() []pathtrust.Path {
 	return []pathtrust.Path{
 		{Name: "tls.cert_file", Value: c.TLS.CertFile},

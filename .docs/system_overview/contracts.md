@@ -1637,7 +1637,7 @@ model API and how much it may spend, before the run starts.
   their run token since MAGS started.
 - The Go types, the run token and the one accepted encoding of an allowance are
   in `es/contract`. It holds nothing about models or money: MAGS reads the door
-  settings in `mags/modelaccess`.
+  settings in `opt/mags/modelaccess`.
 - A run does not use this surface. What a run may send to the door of its
   lane, and what it gets back, is in
   `.docs/system_overview/egress_lanes.md`, sections 8 to 10.

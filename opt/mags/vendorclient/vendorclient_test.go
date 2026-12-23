@@ -369,7 +369,7 @@ func TestOnlyTestsUseAStandIn(t *testing.T) {
 		}
 		read++
 		text := testutil.Read(t, path)
-		if strings.Contains(text, "NewStandIn") && relative != "mags/vendorclient/vendorclient.go" && relative != "mags/vendorclient/standin/standin.go" {
+		if strings.Contains(text, "NewStandIn") && relative != "opt/mags/vendorclient/vendorclient.go" && relative != "opt/mags/vendorclient/standin/standin.go" {
 			t.Errorf("%s names NewStandIn", relative)
 		}
 		if strings.Contains(text, "mags/vendorclient/standin\"") {
@@ -380,7 +380,7 @@ func TestOnlyTestsUseAStandIn(t *testing.T) {
 	if err != nil || read < 100 {
 		t.Fatalf("read %d files: %v", read, err)
 	}
-	if uses := strings.Count(testutil.Read(t, "mags/vendorclient/vendorclient.go"), "NewStandIn("); uses != 1 {
+	if uses := strings.Count(testutil.Read(t, "opt/mags/vendorclient/vendorclient.go"), "NewStandIn("); uses != 1 {
 		t.Errorf("vendorclient.go has NewStandIn( %d times, want its declaration only", uses)
 	}
 }

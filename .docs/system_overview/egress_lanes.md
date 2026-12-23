@@ -11,8 +11,9 @@ The owner decided the main lines of this page: a run reaches only listed
 destinations, the first lanes reach only a model API, vendor keys stay out of
 the run, and each run has a hard spending cap.
 
-MAGS, the service behind the first door, is implemented: what sections 7 to 10
-say about it is current behavior. Its settings are in
+MAGS, the service behind the first door, is implemented as an optional add-on
+in `opt/mags`: what sections 7 to 10 say about it is current behavior. Its
+settings are in
 `.docs/system_overview/configuration.md`, section "MAGS". It has been tested
 against a stand-in for the vendor only, never with a real key.
 

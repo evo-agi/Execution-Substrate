@@ -122,11 +122,11 @@ func PriceOf(api, model string, now time.Time) (ModelPrice, error) {
 			continue
 		}
 		if !now.Before(row.ValidUntil) {
-			return ModelPrice{}, fmt.Errorf("the price of model %q was valid until %s: update the price table in mags/modelapi", model, row.ValidUntil.Format(time.DateOnly))
+			return ModelPrice{}, fmt.Errorf("the price of model %q was valid until %s: update the price table in opt/mags/modelapi", model, row.ValidUntil.Format(time.DateOnly))
 		}
 		return row, nil
 	}
-	return ModelPrice{}, fmt.Errorf("model %q of model API %q is not in the price table: use a model that mags/modelapi lists", model, api)
+	return ModelPrice{}, fmt.Errorf("model %q of model API %q is not in the price table: use a model that opt/mags/modelapi lists", model, api)
 }
 
 // UnpublishedPromptTokens stands for what the vendor adds to a request without

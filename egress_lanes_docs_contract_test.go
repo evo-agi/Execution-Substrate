@@ -12,14 +12,14 @@ const egressLanesDoc = ".docs/system_overview/egress_lanes.md"
 // is a security contract, and parts of it are written before their code, so
 // the test holds it word for word: a change that adds, drops or rewords a
 // rule fails here until the change updates this list too, which puts the
-// edit in front of review. Tests under mags/ hold MAGS to the tables of the
+// edit in front of review. Tests under opt/mags/ hold MAGS to the tables of the
 // page.
 var egressLanesText = []string{
 	"# Egress Lanes",
 	"This page is the contract for what a run may reach over the network: which doors a lane has, what a runtime must guarantee before it runs anything on a lane, and what the service behind the first door must do. It names no runtime, scheduler or firewall product, so that more than one runtime can meet it.",
 	"## 1. Status",
 	"The owner decided the main lines of this page: a run reaches only listed destinations, the first lanes reach only a model API, vendor keys stay out of the run, and each run has a hard spending cap.",
-	"MAGS, the service behind the first door, is implemented: what sections 7 to 10 say about it is current behavior. Its settings are in `.docs/system_overview/configuration.md`, section \"MAGS\". It has been tested against a stand-in for the vendor only, never with a real key.",
+	"MAGS, the service behind the first door, is implemented as an optional add-on in `opt/mags`: what sections 7 to 10 say about it is current behavior. Its settings are in `.docs/system_overview/configuration.md`, section \"MAGS\". It has been tested against a stand-in for the vendor only, never with a real key.",
 	"No run uses MAGS yet. What a lane, a runtime and ES do on this page is not implemented: it is the design that later changes build and test. Until those changes merge, `.docs/execution_lifecycle/contracts.md`, section 5B, describes what a run reaches today and how grants work. Each implementing change moves its part of this page to current behavior and updates section 5B in the same change. The order of those changes is in `.docs/system_overview/runtime_identity_handoff.md`, section 11.10. Section 13 lists what is still open.",
 	"## 2. Terms",
 	"- **Egress lane**: a named answer to the question \"what can this run reach over the network?\". The owner lists lanes in ES configuration, and a grant rule gives a run at most one.",

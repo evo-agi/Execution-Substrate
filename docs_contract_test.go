@@ -12063,7 +12063,7 @@ func TestRemoteAlphaExternalTLSOneTimeIncidentClosureAndSunset(t *testing.T) {
 		namesRoute := strings.Contains(lower, "external") && strings.Contains(lower, "tls") && (strings.Contains(lower, "incident") || strings.Contains(lower, "single-use"))
 		requireRemoteAlphaTLS(t, !namesRoute, "operator source names a single-use external TLS route at line %d", lineNumber+1)
 	}
-	for _, root := range []string{"ags", "ars", "cgs", "cmd", "egs", "es", "internal", "mags", "scripts"} {
+	for _, root := range []string{"ags", "ars", "cgs", "cmd", "egs", "es", "internal", "opt", "scripts"} {
 		err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 			if walkErr != nil || entry.IsDir() || strings.HasSuffix(path, "_test.go") || (!strings.HasSuffix(path, ".go") && !strings.HasSuffix(path, ".sh")) {
 				return walkErr
