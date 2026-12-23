@@ -18,7 +18,6 @@ const (
 	bindingTagSHA256 byte = 7
 	bindingTagState  byte = 8
 
-	bindingStateAbsent       byte = 0
 	bindingStatePresent      byte = 1
 	bindingStateInapplicable byte = 2
 )
@@ -154,7 +153,7 @@ func bindingEmitBool(encoder *bindingEncoder, id uint16, value bool) error {
 }
 
 func bindingEmitState(encoder *bindingEncoder, id uint16, state byte) error {
-	if state > bindingStateInapplicable {
+	if state != bindingStatePresent && state != bindingStateInapplicable {
 		return bindingInvalidFacts()
 	}
 	active, err := encoder.fieldHeader(id, bindingTagState, 1)
@@ -174,7 +173,7 @@ func bindingEmitDigestOfBytes(encoder *bindingEncoder, id uint16, content []byte
 }
 
 func bindingEmitMaterialDescriptor(encoder *bindingEncoder, id uint16, state byte, content []byte) error {
-	if state > bindingStateInapplicable {
+	if state != bindingStatePresent && state != bindingStateInapplicable {
 		return bindingInvalidFacts()
 	}
 	payloadLength := int64(12)

@@ -26,10 +26,7 @@ import (
 
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/internal/contracts/evidence"
-	"execution-substrate/internal/contracts/runtimeconfig"
 )
-
-const validWorkloadZoneVaultConfigBlob = `{"vault_config":{"address":"https://vault.internal:8200","auth_mount":"jwt","auth_role":"execution","jwt_audience":"vault"}}`
 
 func TestResolvedExecutionPlanSourcePrivacyGuardrails(t *testing.T) {
 	file := mustParseAdmissionSource(t, "resolved_execution_plan.go")
@@ -11148,8 +11145,6 @@ func TestPrepareStaysBoundedAndAvoidsDescriptorGrammar(t *testing.T) {
 			writeJSONResponse(t, w, http.StatusOK, fixture.discovery)
 		case "/v1/blobs/" + fixture.discovery.Evidence.Digest + ":json":
 			writeJSONResponse(t, w, http.StatusOK, fixture.evidence)
-		case "/v1/blobs/" + testWorkloadZoneVaultConfigDigest + ":json":
-			_, _ = w.Write([]byte(validWorkloadZoneVaultConfigBlob))
 		case "/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes":
 			_, _ = w.Write(policyPayload)
 		default:
@@ -11173,10 +11168,9 @@ func TestPrepareStaysBoundedAndAvoidsDescriptorGrammar(t *testing.T) {
 	assertDirectoryEmpty(t, resultsRoot)
 	assertExactCallCount(t, arsCalls, "/v1/artifacts/"+fixture.discovery.Artifact.ArtifactDigest+"/discovery", 1)
 	assertExactCallCount(t, arsCalls, "/v1/blobs/"+fixture.discovery.Evidence.Digest+":json", 1)
-	assertExactCallCount(t, arsCalls, "/v1/blobs/"+testWorkloadZoneVaultConfigDigest+":json", 1)
 	assertExactCallCount(t, arsCalls, "/v1/blobs/"+fixture.discovery.Payload.Digest+":bytes", 1)
-	if len(arsCalls) != 4 {
-		t.Fatalf("expected prepare to use discovery, evidence, runtime-config, and bounded policy payload reads, got %v", arsCalls)
+	if len(arsCalls) != 3 {
+		t.Fatalf("expected prepare to use discovery, evidence, and bounded policy payload reads, got %v", arsCalls)
 	}
 
 	payload := mustMarshalAdmissionTestJSON(t, result)
@@ -11303,8 +11297,6 @@ func TestPrepareRejectsUnsupportedRuntimeProfileWithoutRunState(t *testing.T) {
 			writeJSONResponse(t, w, http.StatusOK, fixture.discovery)
 		case "/v1/blobs/" + fixture.discovery.Evidence.Digest + ":json":
 			writeJSONResponse(t, w, http.StatusOK, fixture.evidence)
-		case "/v1/blobs/" + testWorkloadZoneVaultConfigDigest + ":json":
-			_, _ = w.Write([]byte(validWorkloadZoneVaultConfigBlob))
 		case "/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes":
 			_, _ = w.Write(policyPayload)
 		default:
@@ -11321,8 +11313,8 @@ func TestPrepareRejectsUnsupportedRuntimeProfileWithoutRunState(t *testing.T) {
 	assertDirectoryEmpty(t, resultsRoot)
 	// The runtime-profile refusal comes at the grant step, before the
 	// content policies, so the payload is never read (red-team 2 of ES PR
-	// #73, RT73B-2): discovery, evidence and the workload-zone Vault config.
-	if len(arsCalls) != 3 || arsCalls["/v1/blobs/"+fixture.discovery.Payload.Digest+":bytes"] != 0 {
+	// #73, RT73B-2): discovery and evidence.
+	if len(arsCalls) != 2 || arsCalls["/v1/blobs/"+fixture.discovery.Payload.Digest+":bytes"] != 0 {
 		t.Fatalf("expected runtime-profile failure to remain admission-bounded without a payload read, got ARS calls %v", arsCalls)
 	}
 }
@@ -11381,7 +11373,7 @@ func TestSubmitDoesNotBypassAdmissionBeforePayloadOrNomad(t *testing.T) {
 	assertExactCallCount(t, arsCalls, "/v1/artifacts/"+fixture.discovery.Artifact.ArtifactDigest+"/discovery", 1)
 	assertExactCallCount(t, arsCalls, "/v1/blobs/"+fixture.discovery.Evidence.Digest+":json", 1)
 	if len(arsCalls) != 2 {
-		t.Fatalf("expected submit admission failure to stop before runtime-config or payload reads, got %v", arsCalls)
+		t.Fatalf("expected submit admission failure to stop before payload reads, got %v", arsCalls)
 	}
 }
 
@@ -11403,8 +11395,6 @@ func TestSubmitReceiptRemainsBoundedAndHidesSchedulerIdentifiers(t *testing.T) {
 			writeJSONResponse(t, w, http.StatusOK, fixture.discovery)
 		case "/v1/blobs/" + fixture.discovery.Evidence.Digest + ":json":
 			writeJSONResponse(t, w, http.StatusOK, fixture.evidence)
-		case "/v1/blobs/" + testWorkloadZoneVaultConfigDigest + ":json":
-			_, _ = w.Write([]byte(validWorkloadZoneVaultConfigBlob))
 		case "/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes":
 			_, _ = w.Write(policyPayload)
 		default:
@@ -11460,8 +11450,8 @@ func TestSubmitReceiptRemainsBoundedAndHidesSchedulerIdentifiers(t *testing.T) {
 		`"workflow_id"`,
 		`"cp_workflow_id"`,
 	)
-	if len(arsCalls) != 4 {
-		t.Fatalf("expected submit to use discovery, evidence, runtime-config, and payload reads only, got %v", arsCalls)
+	if len(arsCalls) != 3 {
+		t.Fatalf("expected submit to use discovery, evidence, and payload reads only, got %v", arsCalls)
 	}
 
 	payload := mustMarshalAdmissionTestJSON(t, result)
@@ -11516,8 +11506,6 @@ func TestPublicSubmitAndLifecycleDTOsExcludeCPRunControlGrammar(t *testing.T) {
 		ExecutionAuthorityHandoff{},
 		ExecutionAuthorityRuntimeProfile{},
 		ExecutionAuthorityIdentityHandoff{},
-		ExecutionAuthorityWorkloadVault{},
-		ExecutionAuthorityRuntimeConfigRefs{},
 		ExecutionAuthorityEvidence{},
 	)
 
@@ -11568,9 +11556,6 @@ func TestPublicResultAuthorityAndOutcomeDTOsExcludeRunControlAndLiveAuthorityFie
 		ExecutionAuthorityHandoff{},
 		ExecutionAuthorityRuntimeProfile{},
 		ExecutionAuthorityIdentityHandoff{},
-		ExecutionAuthorityWorkloadVault{},
-		ExecutionAuthorityRuntimeConfigRefs{},
-		ExecutionAuthorityRuntimeConfigRef{},
 		ExecutionAuthorityEvidence{},
 	)
 
@@ -11638,9 +11623,6 @@ func TestRuntimeIdentityVaultPublicDTOsExcludeCredentialLeaseAndRawSPIREFields(t
 		ExecutionAuthorityHandoff{},
 		ExecutionAuthorityRuntimeProfile{},
 		ExecutionAuthorityIdentityHandoff{},
-		ExecutionAuthorityWorkloadVault{},
-		ExecutionAuthorityRuntimeConfigRefs{},
-		ExecutionAuthorityRuntimeConfigRef{},
 		ExecutionAuthorityEvidence{},
 		ProducerContractDeclaration{},
 		GovernedExecutionProducerContractDeclaration{},
@@ -11657,89 +11639,32 @@ func TestRuntimeIdentityVaultPublicDTOsExcludeCredentialLeaseAndRawSPIREFields(t
 
 	for _, result := range []any{SubmitResult{}, ExecutionStatusResult{}} {
 		assertJSONKeyPathsWritten(t, result, "non-secret C4 compatibility metadata field",
-			"authority_handoff.identity_handoff.endpoint_env",
-			"authority_handoff.identity_handoff.endpoint_uri",
-			"authority_handoff.identity_handoff.jwt_svid_target",
-			"authority_handoff.workload_vault",
-			"authority_handoff.runtime_config_refs",
-			"authority_handoff.evidence.workload_vault",
-			"authority_handoff.evidence.runtime_config_refs",
+			"authority_handoff.authority_path",
+			"authority_handoff.identity_handoff.mode",
+			"authority_handoff.evidence.identity_handoff",
 		)
 	}
 }
 
-func TestAuthorityHandoffCarriesOnlyNonSecretRuntimeIdentityVaultMetadata(t *testing.T) {
-	handoff := buildResolvedExecutionAuthorityHandoff(newExecutionAuthorityHandoffProjection(
-		executionRuntimeProfile{name: runtimeProfileDefaultStaticScript},
-		runtimeIdentityHandoff{
-			endpointEnvKey: runtimeIdentityEndpointEnvKey,
-			endpointURI:    "unix:///run/es-runtime-identity/run-0123456789abcdef/endpoint",
-		},
-		esconfig.ResolvedWorkloadVaultAuthPlan{
-			Mode:        esconfig.WorkloadVaultAuthModeVaultIdentityJWT,
-			Address:     "https://vault.internal:8200",
-			AuthMount:   "jwt",
-			AuthRole:    "service_execution",
-			JWTAudience: "vault",
-		},
-		testWorkloadZoneVaultConfigDigest,
-		stagedWorkloadTrustMaterial{
-			vaultCACert:       true,
-			workloadTLSBundle: true,
-		},
-	))
-
-	if handoff.IdentityHandoff.EndpointEnv != runtimeIdentityEndpointEnvKey {
-		t.Fatalf("expected workload-visible identity endpoint env, got %+v", handoff.IdentityHandoff)
-	}
-	if strings.Contains(handoff.IdentityHandoff.EndpointURI, "spire") || strings.Contains(handoff.IdentityHandoff.EndpointURI, "/internal/") {
-		t.Fatalf("authority_handoff endpoint URI must not expose raw SPIRE internals, got %q", handoff.IdentityHandoff.EndpointURI)
-	}
-	if handoff.WorkloadVault.AuthMode != string(esconfig.WorkloadVaultAuthModeVaultIdentityJWT) ||
-		handoff.WorkloadVault.Address != "https://vault.internal:8200" ||
-		handoff.WorkloadVault.AuthMount != "jwt" ||
-		handoff.WorkloadVault.AuthRole != "service_execution" ||
-		handoff.WorkloadVault.JWTAudience != "vault" ||
-		handoff.RuntimeConfigRefs.WorkloadZoneVaultConfig.Digest != testWorkloadZoneVaultConfigDigest {
-		t.Fatalf("expected workload-zone Vault handoff metadata only, got %+v", handoff)
-	}
-
-	payload := mustMarshalAdmissionTestJSON(t, handoff)
-	assertTextOmitsAll(t, payload, forbiddenCredentialJSONKeys()...)
-	assertTextOmitsAll(t, payload,
-		"/run/spire/sockets/agent.sock",
-		"/run/spire/server/private/api.sock",
-		"/run/es-runtime-identity/run-0123456789abcdef/internal/spire-agent.sock",
-		`"raw_spire_socket_path":`,
-	)
-}
-
 func TestAuthorityHandoffRecoveryIgnoresCredentialLikeSubmittedEnv(t *testing.T) {
 	env := map[string]string{
-		runtimeIdentityEndpointEnvKey:      "unix:///run/es-runtime-identity/run-0123456789abcdef/endpoint",
-		"VAULT_ADDR":                       "https://vault.internal:8200",
-		"EXEC_WORKLOAD_VAULT_AUTH_MODE":    string(esconfig.WorkloadVaultAuthModeVaultIdentityJWT),
-		"EXEC_WORKLOAD_VAULT_AUTH_MOUNT":   "jwt",
-		"EXEC_WORKLOAD_VAULT_AUTH_ROLE":    "service_execution",
-		"EXEC_WORKLOAD_VAULT_JWT_AUDIENCE": "vault",
-		"VAULT_TOKEN":                      "blocked-test-value",
-		"CLIENT_TOKEN":                     "blocked-test-value",
-		"ROOT_TOKEN":                       "blocked-test-value",
-		"UNSEAL_KEY":                       "blocked-test-value",
-		"JWT_SVID":                         "blocked-test-value",
-		"X509_SVID":                        "blocked-test-value",
-		"PRIVATE_KEY":                      "blocked-test-value",
-		"API_KEY":                          "blocked-test-value",
-		"PROOF_SECRET":                     "blocked-test-value",
-		"SECRET_PAYLOAD":                   "blocked-test-value",
-		"LEASE_ID":                         "blocked-test-value",
-		"LEASE_DURATION":                   "blocked-test-value",
-		"SPIRE_WORKLOAD_API_SOCKET":        "/run/spire/sockets/agent.sock",
+		"VAULT_TOKEN":               "blocked-test-value",
+		"CLIENT_TOKEN":              "blocked-test-value",
+		"ROOT_TOKEN":                "blocked-test-value",
+		"UNSEAL_KEY":                "blocked-test-value",
+		"JWT_SVID":                  "blocked-test-value",
+		"X509_SVID":                 "blocked-test-value",
+		"PRIVATE_KEY":               "blocked-test-value",
+		"API_KEY":                   "blocked-test-value",
+		"PROOF_SECRET":              "blocked-test-value",
+		"SECRET_PAYLOAD":            "blocked-test-value",
+		"LEASE_ID":                  "blocked-test-value",
+		"LEASE_DURATION":            "blocked-test-value",
+		"SPIRE_WORKLOAD_API_SOCKET": "/run/spire/sockets/agent.sock",
 	}
 
 	handoff, ok := executionAuthorityHandoffFromSubmittedRuntimeSpec(
-		runtimeProfileDefaultStaticScript,
-		testWorkloadZoneVaultConfigDigest,
+		map[string]string{executionAuthorityMetadataRuntimeProfileKey: runtimeProfileDefaultStaticScript},
 		env,
 	)
 	if !ok {
@@ -11760,7 +11685,7 @@ func TestLifecycleProjectionAndCancelReceiptsHideNomadIdentifiers(t *testing.T) 
 		nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/job/exec-run-0123456789abcdef":
-				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":10,"Meta":{"` + runSubmitterMetaKey + `":"` + testGrantCaller + `","execution_substrate.authority_handoff.schema":"v1","execution_substrate.authority_handoff.runtime_profile":"static-script/default","execution_substrate.authority_handoff.workload_zone_vault_config_digest":"` + testWorkloadZoneVaultConfigDigest + `"},"TaskGroups":[{"Tasks":[{"Name":"task","Env":{"EXEC_WORKLOAD_IDENTITY_ENDPOINT":"unix:///run/es-runtime-identity/run-0123456789abcdef/endpoint","VAULT_ADDR":"https://vault.internal:8200","EXEC_WORKLOAD_VAULT_AUTH_MODE":"vault_identity_jwt","EXEC_WORKLOAD_VAULT_AUTH_MOUNT":"jwt","EXEC_WORKLOAD_VAULT_AUTH_ROLE":"execution","EXEC_WORKLOAD_VAULT_JWT_AUDIENCE":"vault"}}]}]}`))
+				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":10,"Meta":{"` + runSubmitterMetaKey + `":"` + testGrantCaller + `","execution_substrate.authority_handoff.schema":"v1","execution_substrate.authority_handoff.runtime_profile":"static-script/default"},"TaskGroups":[{"Tasks":[{"Name":"task","Env":{"HOME":"/execution/run/home"}}]}]}`))
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/job/exec-run-0123456789abcdef/allocations":
 				_, _ = w.Write([]byte(`[{"ID":"alloc-new","ModifyIndex":20}]`))
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/allocation/alloc-new":
@@ -11891,28 +11816,7 @@ func TestLifecycleProjectionRevisionIsOpaqueNomadReadCoordinationOnly(t *testing
 }
 
 func TestAuthorityHandoffAndOutcomeEvidenceRemainBoundedNonAuthority(t *testing.T) {
-	handoff := buildResolvedExecutionAuthorityHandoff(newExecutionAuthorityHandoffProjection(
-		executionRuntimeProfile{name: runtimeProfileDefaultStaticScript},
-		runtimeIdentityHandoff{
-			endpointEnvKey: runtimeIdentityEndpointEnvKey,
-			endpointURI:    "unix:///run/es-runtime-identity/run-0123456789abcdef/endpoint",
-		},
-		esconfig.ResolvedWorkloadVaultAuthPlan{
-			Mode:        esconfig.WorkloadVaultAuthModeVaultIdentityJWT,
-			Address:     "https://vault.internal:8200",
-			AuthMount:   "jwt",
-			AuthRole:    "execution",
-			JWTAudience: "vault",
-		},
-		testWorkloadZoneVaultConfigDigest,
-		stagedWorkloadTrustMaterial{},
-	))
-	if handoff.Evidence.Source != executionAuthorityEvidenceSourceSubmittedRuntimeSpec ||
-		handoff.Evidence.RuntimeProfile != executionAuthorityEvidenceRuntimeProfile ||
-		handoff.Evidence.IdentityHandoff != executionAuthorityEvidenceIdentityHandoff ||
-		handoff.Evidence.WorkloadVault != executionAuthorityEvidenceWorkloadVault {
-		t.Fatalf("expected bounded handoff evidence labels, got %+v", handoff.Evidence)
-	}
+	handoff := buildExecutionAuthorityHandoff(runtimeProfileDefaultStaticScript)
 
 	projection := LifecycleProjection{Source: lifecycleProjectionSourceNomad, Revision: "opaque-c1-read-token"}
 	payload := mustMarshalAdmissionTestJSON(t, struct {
@@ -11960,46 +11864,6 @@ func TestAuthorityHandoffAndOutcomeEvidenceRemainBoundedNonAuthority(t *testing.
 		`"private_key_pem"`,
 		`"pem_body"`,
 		`"raw_spire_socket"`,
-	)
-}
-
-func TestDefaultAuthorityHandoffExcludesLiveCredentialAndRetainedResultAuthority(t *testing.T) {
-	handoff := buildResolvedExecutionAuthorityHandoff(newExecutionAuthorityHandoffProjection(
-		executionRuntimeProfile{name: runtimeProfileDefaultStaticScript},
-		runtimeIdentityHandoff{
-			endpointEnvKey: runtimeIdentityEndpointEnvKey,
-			endpointURI:    "unix:///run/es-runtime-identity/run-0123456789abcdef/endpoint",
-		},
-		esconfig.ResolvedWorkloadVaultAuthPlan{
-			Mode:        esconfig.WorkloadVaultAuthModeVaultIdentityJWT,
-			Address:     "https://vault.internal:8200",
-			AuthMount:   "jwt",
-			AuthRole:    "execution",
-			JWTAudience: "vault",
-		},
-		testWorkloadZoneVaultConfigDigest,
-		stagedWorkloadTrustMaterial{},
-	))
-
-	payload := mustMarshalAdmissionTestJSON(t, handoff)
-	assertTextOmitsAll(t, payload,
-		`"token"`,
-		`"lease"`,
-		`"approval"`,
-		`"credential"`,
-		`"secret"`,
-		`"api_key"`,
-		`"vault_token"`,
-		`"codex_credential"`,
-		`"scheduler_id"`,
-		`"operator_authorization"`,
-		`"workflow"`,
-		`"workflow_id"`,
-		`"checkpoint"`,
-		`"finalization"`,
-		`"retained_result_authority"`,
-		`"retained_result_id"`,
-		`"retained_result_path"`,
 	)
 }
 
@@ -12083,9 +11947,6 @@ func TestLifecycleCompatibilityDTOsAndEvidenceStayNonAuthority(t *testing.T) {
 		ExecutionAuthorityHandoff{},
 		ExecutionAuthorityRuntimeProfile{},
 		ExecutionAuthorityIdentityHandoff{},
-		ExecutionAuthorityWorkloadVault{},
-		ExecutionAuthorityRuntimeConfigRefs{},
-		ExecutionAuthorityRuntimeConfigRef{},
 		ExecutionAuthorityEvidence{},
 	)
 
@@ -12153,12 +12014,8 @@ func TestLifecycleCompatibilityDTOsAndEvidenceStayNonAuthority(t *testing.T) {
 		"lifecycle_projection.revision",
 		"authority_handoff",
 		"authority_handoff.runtime_profile",
-		"authority_handoff.workload_vault",
-		"authority_handoff.runtime_config_refs",
 		"authority_handoff.evidence.source",
 		"authority_handoff.evidence.runtime_profile",
-		"authority_handoff.evidence.workload_vault",
-		"authority_handoff.evidence.runtime_config_refs",
 	)
 
 	if runtimeProfileAnnotationKey != "execution_substrate.runtime_profile" {
@@ -12399,29 +12256,19 @@ func newAdmissionTestService(t *testing.T, fixture preparedArtifactFixture) (*Se
 
 	service := fixture.service()
 	service.cfg = esconfig.Config{
-		RuntimeConfig: esconfig.RuntimeConfigConfig{
-			WorkloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{
-				Digest: testWorkloadZoneVaultConfigDigest,
-			},
-		},
-		WorkloadVaultAuth: esconfig.WorkloadVaultAuthConfig{
-			DefaultMode: esconfig.WorkloadVaultAuthModeVaultIdentityJWT,
-		},
 		Nomad: esconfig.NomadConfig{
 			BaseURL:        "https://127.0.0.1:4646",
 			Datacenter:     "dc1",
 			TimeoutSeconds: 1,
 		},
 		Execution: esconfig.ExecutionConfig{
-			StagingRootDir:             stagingRoot,
-			ResultsRootDir:             resultsRoot,
-			BaseImage:                  "alpine:3.20",
-			RuntimeSupportBinary:       runtimeSupportPath,
-			SPIREWorkloadAPISocketPath: "/run/spire/sockets/agent.sock",
+			StagingRootDir:       stagingRoot,
+			ResultsRootDir:       resultsRoot,
+			BaseImage:            "alpine:3.20",
+			RuntimeSupportBinary: runtimeSupportPath,
 		},
 	}
 	grantFixtureNetwork(&service.cfg, fixture)
-	service.workloadZoneVaultConfigRef = service.cfg.RuntimeConfig.WorkloadZoneVaultConfigRef
 	// Each admission asks EGS for the trust model; this synthetic EGS serves
 	// the fixture's. The Service holds it as startup would have accepted it.
 	egs := attachOperationalTrustAuthority(t, &service, fixture.trustModel)

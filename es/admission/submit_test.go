@@ -9,12 +9,11 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
-	esconfig "execution-substrate/es/config"
 	"golang.org/x/sys/unix"
 )
 
@@ -409,76 +408,32 @@ func TestSubmitRejectsRootTopologyDriftBeforeStagingClaimAndNomad(t *testing.T) 
 }
 
 func TestResolvedSubmitLegacyEquivalencePreservesEnvironmentAndPlatformFields(t *testing.T) {
-	owner := executionPlatformStateOwner{UID: os.Getuid(), GID: os.Getgid()}
-	run := newRuntimeEnvironmentTestRun(map[string]string{
-		"USER_DEFINED": "1",
-	}, executionRuntimeProfile{}, stagedWorkloadTrustMaterial{}, owner, esconfig.ResolvedWorkloadVaultAuthPlan{
-		Mode:        esconfig.WorkloadVaultAuthModeVaultIdentityJWT,
-		Address:     "https://vault.internal:8200",
-		AuthMount:   "jwt",
-		AuthRole:    "execution",
-		JWTAudience: "vault",
+	plan := newResolvedExecutionPlan(resolvedPlanFacts{
+		artifactDigest: "sha256:artifact",
+		semanticEnvironment: resolvedSemanticRuntimeEnvironment(
+			map[string]string{"USER_DEFINED": "1"},
+			"sha256:artifact",
+		),
 	})
-	env := run.environment
+	host := newHostMaterializationContext("/tmp/es-stage", "/tmp/es-results", executionPlatformStateOwner{UID: 501, GID: 502}, "dc1")
+	run := newResolvedRunProjection(plan, host, grantCaller(testGrantCaller), newExecutionLocatorFromRunID("run-0123456789abcdef"))
 
-	if env["USER_DEFINED"] != "1" {
-		t.Fatal("expected invocation environment to be preserved")
+	want := map[string]string{
+		"USER_DEFINED":                     "1",
+		"EXEC_ARTIFACT_DIGEST":             "sha256:artifact",
+		"EXEC_PLATFORM_STATE_OWNER_GID":    "502",
+		"EXEC_PLATFORM_STATE_OWNER_SCHEMA": "v1",
+		"EXEC_PLATFORM_STATE_OWNER_UID":    "501",
+		"EXEC_RUN_ID":                      "run-0123456789abcdef",
+		"EXEC_WORK_DIR":                    "/execution/run/work",
+		"SERVICE_ID":                       "execution",
 	}
-	if env["EXEC_RUN_ID"] != run.runID {
-		t.Fatal("expected run ID injection")
-	}
-	if env[runtimeIdentityEndpointEnvKey] != run.layout.runtimeIdentity.endpointURI {
-		t.Fatal("expected runtime identity endpoint injection")
-	}
-	if env["EXEC_WORKLOAD_VAULT_AUTH_MODE"] != string(esconfig.WorkloadVaultAuthModeVaultIdentityJWT) {
-		t.Fatal("expected workload Vault auth mode injection")
-	}
-	if env["VAULT_ADDR"] != "https://vault.internal:8200" {
-		t.Fatal("expected Vault address injection")
-	}
-	if env[platformStateOwnerUIDEnvKey] != fmt.Sprintf("%d", os.Getuid()) {
-		t.Fatal("expected platform-state owner UID injection")
-	}
-	if env[platformStateOwnerGIDEnvKey] != fmt.Sprintf("%d", os.Getgid()) {
-		t.Fatal("expected platform-state owner GID injection")
-	}
-	if env[platformStateOwnerSchemaEnvKey] != platformStateOwnerSchema {
-		t.Fatal("expected platform-state owner schema injection")
-	}
-}
-
-func TestResolvedSubmitLegacyEquivalenceInjectsWorkloadVaultTrustMaterial(t *testing.T) {
-	run := newRuntimeEnvironmentTestRun(nil, executionRuntimeProfile{}, stagedWorkloadTrustMaterial{
-		vaultCACert:       true,
-		workloadTLSBundle: true,
-	}, executionPlatformStateOwner{UID: os.Getuid(), GID: os.Getgid()}, esconfig.ResolvedWorkloadVaultAuthPlan{
-		Mode:        esconfig.WorkloadVaultAuthModeVaultIdentityJWT,
-		Address:     "https://vault.internal:8200",
-		AuthMount:   "jwt",
-		AuthRole:    "execution",
-		JWTAudience: "vault",
-	})
-	env := run.environment
-
-	if env["VAULT_CACERT"] != "/execution/run/platform/workload-vault-ca.pem" {
-		t.Fatal("expected VAULT_CACERT injection")
-	}
-	if env["SSL_CERT_FILE"] != "/execution/run/platform/workload-ca-bundle.pem" {
-		t.Fatal("expected SSL_CERT_FILE injection")
+	if !reflect.DeepEqual(run.environment, want) {
+		t.Fatalf("the run's environment is %v, want %v", run.environment, want)
 	}
 }
 
 func TestResolvedSubmitLegacyEquivalenceDefaultProfileJob(t *testing.T) {
-	cfg := esconfig.Config{
-		Nomad: esconfig.NomadConfig{
-			Datacenter: "dc1",
-		},
-		Execution: esconfig.ExecutionConfig{
-			BaseImage:                "alpine:3.20",
-			RuntimeIdentityTmpfsSize: 2 << 20,
-		},
-	}
-	cfg.RuntimeConfig.WorkloadZoneVaultConfigRef.Digest = testWorkloadZoneVaultConfigDigest
 	stage := stagedExecutionInputs{
 		layout: executionPackageLayout{
 			payloadStageDir:    "/tmp/stage/payload",
@@ -488,9 +443,6 @@ func TestResolvedSubmitLegacyEquivalenceDefaultProfileJob(t *testing.T) {
 			runtimeWorkDir:     executionRuntimeWorkDir,
 			runtimeResultDir:   executionRuntimeResultDir,
 			runtimeEntrypoint:  executionRuntimeEntrypointPath,
-			runtimeIdentity: runtimeIdentityHandoff{
-				endpointURI: "unix:///run/es-runtime-identity/run-0123456789abcdef/public.sock",
-			},
 		},
 	}
 
@@ -503,15 +455,9 @@ func TestResolvedSubmitLegacyEquivalenceDefaultProfileJob(t *testing.T) {
 		environment:    map[string]string{"EXEC_RUN_ID": "run-0123456789abcdef"},
 		networkMode:    "bridge",
 		resources:      resolvedTaskResources{cpu: defaultSubmitCPU, memoryMB: defaultSubmitMemoryMB},
-		runtimeMountInputs: resolvedRuntimeMountInputs{
-			identityTmpfsSize: cfg.Execution.EffectiveRuntimeIdentityTmpfsSize(),
-		},
-		jobEnvelope: defaultResolvedJobEnvelope(),
-		datacenters: []string{"dc1"},
-		authorityMetadata: executionAuthorityMetadataProjection{
-			runtimeProfileName:            runtimeProfileDefaultStaticScript,
-			workloadZoneVaultConfigDigest: testWorkloadZoneVaultConfigDigest,
-		},
+		jobEnvelope:    defaultResolvedJobEnvelope(),
+		datacenters:    []string{"dc1"},
+		authority:      resolvedAuthorityPlan{runtimeProfileName: runtimeProfileDefaultStaticScript},
 	})
 
 	job, ok := jobSpec["Job"].(map[string]any)
@@ -523,8 +469,7 @@ func TestResolvedSubmitLegacyEquivalenceDefaultProfileJob(t *testing.T) {
 		t.Fatal("expected run_id metadata in job spec")
 	}
 	if meta[executionAuthorityMetadataSchemaKey] != executionAuthorityMetadataSchemaVersion ||
-		meta[executionAuthorityMetadataRuntimeProfileKey] != runtimeProfileDefaultStaticScript ||
-		meta[executionAuthorityMetadataWorkloadZoneVaultConfigKey] != testWorkloadZoneVaultConfigDigest {
+		meta[executionAuthorityMetadataRuntimeProfileKey] != runtimeProfileDefaultStaticScript {
 		t.Fatal("expected authority handoff metadata in job spec")
 	}
 
@@ -560,11 +505,6 @@ func TestResolvedSubmitLegacyEquivalenceDefaultProfileJob(t *testing.T) {
 }
 
 func TestResolvedSubmitLegacyEquivalenceUsesSelectedRuntimeProfileImage(t *testing.T) {
-	cfg := esconfig.Config{
-		Nomad: esconfig.NomadConfig{
-			Datacenter: "dc1",
-		},
-	}
 	stage := stagedExecutionInputs{
 		layout: executionPackageLayout{
 			payloadStageDir:    "/tmp/stage/payload",
@@ -574,9 +514,6 @@ func TestResolvedSubmitLegacyEquivalenceUsesSelectedRuntimeProfileImage(t *testi
 			runtimeWorkDir:     executionRuntimeWorkDir,
 			runtimeResultDir:   executionRuntimeResultDir,
 			runtimeEntrypoint:  executionRuntimeEntrypointPath,
-			runtimeIdentity: runtimeIdentityHandoff{
-				endpointURI: "unix:///run/es-runtime-identity/run-0123456789abcdef/public.sock",
-			},
 		},
 	}
 
@@ -589,15 +526,9 @@ func TestResolvedSubmitLegacyEquivalenceUsesSelectedRuntimeProfileImage(t *testi
 		environment:    map[string]string{"SELECTED": "yes"},
 		networkMode:    "bridge",
 		resources:      resolvedTaskResources{cpu: defaultSubmitCPU, memoryMB: defaultSubmitMemoryMB},
-		runtimeMountInputs: resolvedRuntimeMountInputs{
-			identityTmpfsSize: cfg.Execution.EffectiveRuntimeIdentityTmpfsSize(),
-		},
-		jobEnvelope: defaultResolvedJobEnvelope(),
-		datacenters: []string{"dc1"},
-		authorityMetadata: executionAuthorityMetadataProjection{
-			runtimeProfileName:            "selected-profile/v1",
-			workloadZoneVaultConfigDigest: testWorkloadZoneVaultConfigDigest,
-		},
+		jobEnvelope:    defaultResolvedJobEnvelope(),
+		datacenters:    []string{"dc1"},
+		authority:      resolvedAuthorityPlan{runtimeProfileName: "selected-profile/v1"},
 	})
 
 	job := jobSpec["Job"].(map[string]any)
@@ -618,116 +549,4 @@ func TestResolvedSubmitLegacyEquivalenceUsesSelectedRuntimeProfileImage(t *testi
 	if len(securityOptions) != 1 || securityOptions[0] != "no-new-privileges" || environment["SELECTED"] != "yes" {
 		t.Fatal("job fixture changed security options or environment")
 	}
-}
-
-func TestResolvedSubmitLegacyEquivalenceKeepsRawSPIREPathHelperPrivate(t *testing.T) {
-	cfg := esconfig.Config{
-		Nomad: esconfig.NomadConfig{
-			Datacenter: "dc1",
-		},
-		Execution: esconfig.ExecutionConfig{
-			BaseImage:                  "alpine:3.20",
-			SPIREWorkloadAPISocketPath: "/run/spire/sockets/agent.sock",
-		},
-	}
-	stage := stagedExecutionInputs{
-		layout: executionPackageLayout{
-			payloadStageDir:    "/tmp/stage/payload",
-			runStageDir:        "/tmp/stage/run",
-			runtimePayloadRoot: executionRuntimePayloadRoot,
-			runtimeRunRoot:     executionRuntimeRunRoot,
-			runtimeWorkDir:     executionRuntimeWorkDir,
-			runtimeResultDir:   executionRuntimeResultDir,
-			runtimeEntrypoint:  executionRuntimeEntrypointPath,
-			runtimeIdentity: runtimeIdentityHandoff{
-				endpointEnvKey: runtimeIdentityEndpointEnvKey,
-				endpointURI:    "unix:///run/es-runtime-identity/run-0123456789abcdef/public.sock",
-			},
-		},
-	}
-	run := newRuntimeEnvironmentTestRun(nil, executionRuntimeProfile{}, stagedWorkloadTrustMaterial{}, executionPlatformStateOwner{UID: os.Getuid(), GID: os.Getgid()}, esconfig.ResolvedWorkloadVaultAuthPlan{
-		Mode:        esconfig.WorkloadVaultAuthModeVaultIdentityJWT,
-		Address:     "https://vault.internal:8200",
-		AuthMount:   "jwt",
-		AuthRole:    "execution",
-		JWTAudience: "vault",
-	})
-	env := run.environment
-
-	jobSpec := buildNomadJobSpec(resolvedNomadJobProjection{
-		jobID:          "exec-run-0123456789abcdef",
-		runID:          "run-0123456789abcdef",
-		layout:         stage.layout,
-		runtimeCommand: newResolvedRuntimeCommand(nil, 0),
-		runtimeImage:   "alpine:3.20",
-		environment:    copyStringMap(env),
-		networkMode:    "bridge",
-		resources:      resolvedTaskResources{cpu: defaultSubmitCPU, memoryMB: defaultSubmitMemoryMB},
-		runtimeMountInputs: resolvedRuntimeMountInputs{
-			identityTmpfsSize: cfg.Execution.EffectiveRuntimeIdentityTmpfsSize(),
-			spireSourceDir:    path.Dir(cfg.Execution.SPIREWorkloadAPISocketPath),
-		},
-		jobEnvelope: defaultResolvedJobEnvelope(),
-		datacenters: []string{"dc1"},
-		authorityMetadata: executionAuthorityMetadataProjection{
-			runtimeProfileName:            runtimeProfileDefaultStaticScript,
-			workloadZoneVaultConfigDigest: testWorkloadZoneVaultConfigDigest,
-		},
-	})
-
-	job := jobSpec["Job"].(map[string]any)
-	taskGroups := job["TaskGroups"].([]any)
-	group := taskGroups[0].(map[string]any)
-	tasks := group["Tasks"].([]any)
-	task := tasks[0].(map[string]any)
-	taskEnv := task["Env"].(map[string]string)
-	for key, value := range taskEnv {
-		if strings.Contains(value, cfg.Execution.SPIREWorkloadAPISocketPath) {
-			t.Fatalf("workload environment key %q exposed the raw SPIRE path", key)
-		}
-		if strings.Contains(value, runtimeIdentitySPIRESocketName) {
-			t.Fatalf("workload environment key %q exposed the helper-private SPIRE alias", key)
-		}
-	}
-
-	config := task["Config"].(map[string]any)
-	mounts := config["mounts"].([]any)
-	spireMount := mounts[3].(map[string]any)
-	if spireMount["source"] != path.Dir(cfg.Execution.SPIREWorkloadAPISocketPath) {
-		t.Fatal("expected raw SPIRE source-directory mount")
-	}
-	if spireMount["target"] != path.Join(stage.layout.runtimeIdentity.internalDir(), runtimeIdentitySPIRESourceDir) {
-		t.Fatal("expected helper-private SPIRE mount target")
-	}
-}
-
-func newRuntimeEnvironmentTestRun(invocationEnvironment map[string]string, runtimeProfile executionRuntimeProfile, trust stagedWorkloadTrustMaterial, owner executionPlatformStateOwner, vaultPlan esconfig.ResolvedWorkloadVaultAuthPlan) resolvedRunProjection {
-	profile := resolvedRuntimeProfile{
-		name:  runtimeProfile.name,
-		image: runtimeProfile.image,
-	}
-	vault := resolvedWorkloadVaultPlan{
-		mode:        string(vaultPlan.Mode),
-		address:     vaultPlan.Address,
-		authMount:   vaultPlan.AuthMount,
-		authRole:    vaultPlan.AuthRole,
-		jwtAudience: vaultPlan.JWTAudience,
-	}
-	plan := newResolvedExecutionPlan(resolvedPlanFacts{
-		runtimeProfile: profile,
-		artifactDigest: "sha256:artifact",
-		semanticEnvironment: resolvedSemanticRuntimeEnvironment(
-			invocationEnvironment,
-			"sha256:artifact",
-			vault,
-			trust,
-		),
-		authority: resolvedAuthorityPlan{
-			runtimeProfileName: profile.name,
-			workloadVault:      vault,
-			trustMaterial:      trust,
-		},
-	})
-	host := newHostMaterializationContext("/tmp/es-stage", "/tmp/es-results", owner, "/run/spire/sockets", "dc1")
-	return newResolvedRunProjection(plan, host, grantCaller(testGrantCaller), newExecutionLocatorFromRunID("run-0123456789abcdef"))
 }

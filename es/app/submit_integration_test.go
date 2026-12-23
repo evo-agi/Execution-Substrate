@@ -48,7 +48,6 @@ import (
 	"execution-substrate/es/admission"
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
-	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
 const (

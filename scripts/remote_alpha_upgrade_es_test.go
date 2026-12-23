@@ -43,12 +43,13 @@ func runUpgradeESPython(t *testing.T, args ...string) (string, string, int) {
 
 // preHTTPSExample is the submit example as the box's es.json has it before
 // this upgrade: Nomad at its plain-HTTP loopback address, the retired runtime
-// profile's config, and none of the Nomad TLS keys or workload grants current
-// ES requires.
+// profile's config, the settings of the retired shared workload identity, and
+// none of the Nomad TLS keys or workload grants current ES requires.
 func preHTTPSExample(t *testing.T) map[string]any {
 	t.Helper()
 	doc := exampleESConfig(t)
 	addRetiredRuntimeProfile(doc)
+	addWorkloadIdentitySettings(doc)
 	delete(doc, "admission_policy")
 	nomad := doc["nomad"].(map[string]any)
 	if nomad["base_url"] != "https://127.0.0.1:4646" {
@@ -71,6 +72,18 @@ func addRetiredRuntimeProfile(doc map[string]any) {
 		"credential_vault_secret_field": "codex_token",
 	}}
 }
+
+// addWorkloadIdentitySettings gives an es.json the settings of an ES that gave
+// every run one shared workload identity, as the box's has them. Current ES
+// gives no run an identity and refuses each of them.
+func addWorkloadIdentitySettings(doc map[string]any) {
+	doc["runtime_config"] = map[string]any{"workload_zone_vault_config_ref": map[string]any{"digest": "sha256:" + strings.Repeat("a", 64)}}
+	doc["workload_vault_auth"] = map[string]any{"default_mode": "vault_identity_jwt"}
+	doc["execution"].(map[string]any)["spire_workload_api_socket_path"] = "/run/spire/sockets/agent.sock"
+}
+
+// workloadIdentityChanges is how migrate-config reports that it took them out.
+const workloadIdentityChanges = `"runtime_config (removed)", "workload_vault_auth (removed)", "execution.spire_workload_api_socket_path (removed)"`
 
 // retiredProfileGrant is the workload grant earlier upgrades wrote beside
 // rule, for the same principals on the retired runtime profile.
@@ -114,7 +127,7 @@ func TestRemoteAlphaUpgradeESMigratedConfigIsAcceptedByES(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("migrate-config exited %d: %s", code, stderr)
 	}
-	if strings.TrimSpace(stdout) != `{"changes": ["nomad.base_url", "nomad.server_name", "nomad.root_ca_file", "nomad.server_spki_sha256", "execution.runtime_profiles (removed)", "admission_policy.workload_grants"]}` {
+	if strings.TrimSpace(stdout) != `{"changes": ["nomad.base_url", "nomad.server_name", "nomad.root_ca_file", "nomad.server_spki_sha256", "execution.runtime_profiles (removed)", "admission_policy.workload_grants", `+workloadIdentityChanges+`]}` {
 		t.Fatalf("migrate-config reported %q", stdout)
 	}
 	accepts := exec.Command(helper, newPath)
@@ -143,9 +156,10 @@ func TestRemoteAlphaUpgradeESMigratedConfigIsAcceptedByES(t *testing.T) {
 	if err := json.Unmarshal(data, &migrated); err != nil {
 		t.Fatal(err)
 	}
-	// The workload grants follow workload_vault_auth, as in the examples.
-	if !bytes.Contains(data, []byte("\"workload_vault_auth\": {\n    \"default_mode\": \"vault_identity_jwt\"\n  },\n  \"admission_policy\": {")) {
-		t.Fatalf("migrated es.json does not carry admission_policy right after workload_vault_auth:\n%s", data)
+	// The workload grants follow verification, as in the examples.
+	_, afterVerification, _ := bytes.Cut(data, []byte("\n  \"verification\": {"))
+	if _, next, _ := bytes.Cut(afterVerification, []byte("\n  \"")); !bytes.HasPrefix(next, []byte("admission_policy\": {")) {
+		t.Fatalf("migrated es.json does not carry admission_policy right after verification:\n%s", data)
 	}
 	// Nothing else changed.
 	nomad := migrated["nomad"].(map[string]any)
@@ -158,10 +172,11 @@ func TestRemoteAlphaUpgradeESMigratedConfigIsAcceptedByES(t *testing.T) {
 		t.Fatal("the migrated es.json still has execution.runtime_profiles")
 	}
 	addRetiredRuntimeProfile(migrated)
+	addWorkloadIdentitySettings(migrated)
 	want, _ := json.Marshal(preHTTPSExample(t))
 	got, _ := json.Marshal(migrated)
 	if !bytes.Equal(want, got) {
-		t.Fatalf("migrate-config changed more than Nomad's address and TLS keys, the retired runtime profile and the workload grants:\nwant %s\ngot  %s", want, got)
+		t.Fatalf("migrate-config changed more than Nomad's address and TLS keys, the retired runtime profile, the workload identity settings and the workload grants:\nwant %s\ngot  %s", want, got)
 	}
 	if st, err := os.Stat(newPath); err != nil || st.Mode().Perm() != 0o600 {
 		t.Fatalf("migrated file mode: %v %v", st.Mode(), err)
@@ -377,7 +392,7 @@ func TestRemoteAlphaUpgradeESMigrateConfigDropsTheRetiredRuntimeProfile(t *testi
 			writeJSONFile(t, oldPath, old)
 			refuses := exec.Command(helper, oldPath)
 			refuses.Dir = dir
-			if out, err := refuses.CombinedOutput(); err == nil && c.name != "another grant" {
+			if out, err := refuses.CombinedOutput(); err == nil && c.name != "another grant" && c.name != "empty config" {
 				t.Fatalf("current ES accepts the config before the migration, so this row proves nothing: %s", out)
 			}
 			stdout, stderr, code := runUpgradeESPython(t, "migrate-config", "--input", oldPath, "--output", newPath, "--spki-sha256", upgradeTestPin)
@@ -404,6 +419,64 @@ func TestRemoteAlphaUpgradeESMigrateConfigDropsTheRetiredRuntimeProfile(t *testi
 			want, _ := json.Marshal(after)
 			got, _ := json.Marshal(migrated)
 			if !bytes.Equal(want, got) {
+				t.Fatalf("migrated es.json\n%s\nwant\n%s", got, want)
+			}
+			accepts := exec.Command(helper, newPath)
+			accepts.Dir = dir
+			if out, err := accepts.CombinedOutput(); err != nil {
+				t.Fatalf("ES refuses the migrated config: %v %s", err, out)
+			}
+		})
+	}
+}
+
+// An es.json that an earlier upgrade already moved to HTTPS still has the
+// settings only a run with a workload identity needs. Current ES refuses each
+// of them; migrate-config takes out those the file has, and ES accepts the
+// result.
+func TestRemoteAlphaUpgradeESMigrateConfigDropsTheWorkloadIdentitySettings(t *testing.T) {
+	helper := buildESConfigCheck(t)
+	after := exampleESConfig(t)
+	after["nomad"].(map[string]any)["server_spki_sha256"] = upgradeTestPin
+	want, _ := json.Marshal(after)
+	for name, c := range map[string]struct {
+		edit    func(doc map[string]any)
+		changes string
+	}{
+		"all the box has":          {addWorkloadIdentitySettings, workloadIdentityChanges},
+		"runtime_config only":      {func(doc map[string]any) { doc["runtime_config"] = map[string]any{} }, `"runtime_config (removed)"`},
+		"workload_vault_auth only": {func(doc map[string]any) { doc["workload_vault_auth"] = map[string]any{} }, `"workload_vault_auth (removed)"`},
+		"runtime_identity_tmpfs_size only": {func(doc map[string]any) {
+			doc["execution"].(map[string]any)["runtime_identity_tmpfs_size"] = 1 << 20
+		}, `"execution.runtime_identity_tmpfs_size (removed)"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			oldPath, newPath := filepath.Join(dir, "old.json"), filepath.Join(dir, "new.json")
+			var old map[string]any
+			if err := json.Unmarshal(want, &old); err != nil {
+				t.Fatal(err)
+			}
+			c.edit(old)
+			writeJSONFile(t, oldPath, old)
+			refuses := exec.Command(helper, oldPath)
+			refuses.Dir = dir
+			if out, err := refuses.CombinedOutput(); err == nil {
+				t.Fatalf("current ES accepts the config before the migration, so this row proves nothing: %s", out)
+			}
+			stdout, stderr, code := runUpgradeESPython(t, "migrate-config", "--input", oldPath, "--output", newPath, "--spki-sha256", upgradeTestPin)
+			if code != 0 || strings.TrimSpace(stdout) != `{"changes": [`+c.changes+`]}` {
+				t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
+			}
+			var migrated map[string]any
+			data, err := os.ReadFile(newPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(data, &migrated); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := json.Marshal(migrated); !bytes.Equal(want, got) {
 				t.Fatalf("migrated es.json\n%s\nwant\n%s", got, want)
 			}
 			accepts := exec.Command(helper, newPath)

@@ -1,49 +1,109 @@
 package admission
 
 import (
-	"path"
+	"bytes"
+	"io/fs"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
 
-func TestRuntimeIdentityHandoffUsesCanonicalEndpointDiscovery(t *testing.T) {
-	handoff := runtimeIdentityHandoffForRun("run-0123456789abcdef")
+// Everything ES hands a run is in its Nomad job and its staging tree. Neither
+// may hold a part of a workload identity or of a Vault, and no job may mount
+// a host folder outside the run's own staging tree: ES used to mount the
+// folder of the SPIRE agent's socket into every run.
+func TestNoRunIsHandedAnIdentityOrAVault(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		agent         bool
+		networkAccess bool
+		networkMode   string
+	}{
+		{name: "default profile, no network", networkMode: "none"},
+		{name: "default profile, a granted network", networkAccess: true, networkMode: "bridge"},
+		{name: "agent profile", agent: true, networkMode: "none"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// A run that is handed a CA bundle gets the one of the ES host,
+			// and this one cannot be read.
+			t.Setenv("SSL_CERT_FILE", filepath.Join(physicalTestTempDir(t), "missing.pem"))
+			run := newAgentRun(t, test.networkAccess)
+			if !test.agent {
+				run.request.Invocation.Annotations = nil
+			}
+			result, decoded := run.submit(t)
+			job := run.submitted[0]
 
-	if handoff.endpointEnvKey != runtimeIdentityEndpointEnvKey {
-		t.Fatalf("expected endpoint env key %q, got %q", runtimeIdentityEndpointEnvKey, handoff.endpointEnvKey)
-	}
-	if !strings.HasPrefix(handoff.endpointURI, "unix://") {
-		t.Fatalf("expected unix endpoint URI, got %q", handoff.endpointURI)
-	}
-	if strings.Contains(handoff.endpointURI, "/execution/") {
-		t.Fatalf("did not expect endpoint URI to expose container runtime path conventions, got %q", handoff.endpointURI)
-	}
-	if workspaceDir := handoff.workspaceDir(); workspaceDir != path.Dir(strings.TrimPrefix(handoff.endpointURI, "unix://")) {
-		t.Fatalf("expected workspace dir to be derived from endpoint URI, got %q", workspaceDir)
-	}
-	if !strings.HasPrefix(handoff.workspaceDir(), runtimeIdentityWorkspaceRoot+"/") {
-		t.Fatalf("expected workspace dir to stay under %q, got %q", runtimeIdentityWorkspaceRoot, handoff.workspaceDir())
-	}
-	if handoff.internalDir() != path.Join(handoff.workspaceDir(), runtimeIdentityInternalDirName) {
-		t.Fatalf("expected internal dir under workspace dir, got %q", handoff.internalDir())
-	}
-	if handoff.spireSocketPath() != path.Join(handoff.internalDir(), runtimeIdentitySPIRESocketName) {
-		t.Fatalf("expected helper-private SPIRE socket path under internal dir, got %q", handoff.spireSocketPath())
+			config := decoded.(map[string]any)["Job"].(map[string]any)["TaskGroups"].([]any)[0].(map[string]any)["Tasks"].([]any)[0].(map[string]any)["Config"].(map[string]any)
+			if config["network_mode"] != test.networkMode {
+				t.Fatalf("the run has network mode %v, want %s", config["network_mode"], test.networkMode)
+			}
+			for _, value := range []string{
+				"BEGIN CERTIFICATE", "SSL_CERT_FILE", "vault", "exec_workload", "exec_codex",
+				"spire", "spiffe", "unix://", "/execution/identity", runtimeIdentityWorkspaceRoot,
+			} {
+				if bytes.Contains(bytes.ToLower(job), []byte(strings.ToLower(value))) {
+					t.Errorf("the job holds %q", value)
+				}
+			}
+			if arguments := config["args"].([]any); !slices.Contains(arguments, any("--no-identity")) {
+				t.Errorf("the supervisor is started with %q, without --no-identity", arguments)
+			}
+
+			root := filepath.Join(run.stagingRoot, result.RunID)
+			binds := 0
+			for _, mount := range config["mounts"].([]any) {
+				mount := mount.(map[string]any)
+				if mount["type"] == "tmpfs" {
+					continue
+				}
+				binds++
+				source, _ := mount["source"].(string)
+				if mount["type"] != "bind" || !strings.HasPrefix(source, root+"/") || filepath.Clean(source) != source {
+					t.Errorf("the job mounts %v, which is not in the run's staging tree", mount)
+				}
+			}
+			if binds != 2 {
+				t.Errorf("the job has %d bind mounts, want the payload and the run folder", binds)
+			}
+			for _, key := range []string{"volumes", "devices", "ipc_mode", "pid_mode", "userns_mode", "cgroupns"} {
+				if value, present := config[key]; present {
+					t.Errorf("the job sets %s to %v", key, value)
+				}
+			}
+
+			var files []string
+			err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				if !entry.IsDir() {
+					relative, err := filepath.Rel(root, path)
+					if err != nil {
+						return err
+					}
+					files = append(files, relative)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := []string{"payload/artifact.tar.gz", "run/platform/es-runtime-support"}; !slices.Equal(files, want) {
+				t.Errorf("the run's staging tree holds %q, want %q", files, want)
+			}
+		})
 	}
 }
 
-func TestValidateReservedRuntimePathsRejectsRuntimeIdentityWorkspaceOverlap(t *testing.T) {
-	handoff := runtimeIdentityHandoffForRun("run-0123456789abcdef")
-	testCases := []string{
-		runtimeIdentityWorkspaceRoot,
-		handoff.workspaceDir(),
-		handoff.endpointPath(),
-		handoff.internalDir(),
-		handoff.spireSocketPath(),
-	}
-
-	for _, targetPath := range testCases {
-		targetPath := targetPath
+func TestValidateReservedRuntimePathsRejectsTheIdentityHelpersFolder(t *testing.T) {
+	for _, targetPath := range []string{
+		"/run/es-runtime-identity",
+		"/run/es-runtime-identity/run-0123456789abcdef",
+		"/run/es-runtime-identity/run-0123456789abcdef/endpoint",
+		"/run",
+	} {
 		t.Run(targetPath, func(t *testing.T) {
 			err := ValidateReservedRuntimePaths([]string{targetPath})
 			if err == nil || !strings.Contains(err.Error(), "must not overlap reserved runtime paths") {

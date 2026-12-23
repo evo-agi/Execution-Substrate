@@ -25,7 +25,6 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
-	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/knownkeys"
 )
 
@@ -704,16 +703,12 @@ func newExecutionRootStartupTestConfig(t *testing.T, stagingRoot string, results
 			ArtifactRegistry:    dependency,
 			ExecutionGovernance: dependency,
 		},
-		RuntimeConfig: esconfig.RuntimeConfigConfig{
-			WorkloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{Digest: testWorkloadZoneVaultConfigDigest},
-		},
 		Verification: esconfig.VerificationConfig{
 			TrustModel:              verifier,
 			Provenance:              verifier,
 			DerivationAttestation:   verifier,
 			WorkloadIdentityBinding: verifier,
 		},
-		WorkloadVaultAuth: esconfig.WorkloadVaultAuthConfig{DefaultMode: esconfig.WorkloadVaultAuthModeVaultIdentityJWT},
 		Nomad: esconfig.NomadConfig{
 			BaseURL:          "https://127.0.0.1:4646",
 			ServerName:       testNomadServerName,
@@ -724,12 +719,11 @@ func newExecutionRootStartupTestConfig(t *testing.T, stagingRoot string, results
 			TokenFile:        nomadTokenPath,
 		},
 		Execution: esconfig.ExecutionConfig{
-			StagingRootDir:             stagingRoot,
-			ResultsRootDir:             resultsRoot,
-			RetainedResultAuth:         esconfig.RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: resultKeyPath},
-			BaseImage:                  "alpine:3.20",
-			RuntimeSupportBinary:       runtimeSupportPath,
-			SPIREWorkloadAPISocketPath: filepath.Join(configDir, "spire", "spire-agent.sock"),
+			StagingRootDir:       stagingRoot,
+			ResultsRootDir:       resultsRoot,
+			RetainedResultAuth:   esconfig.RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: resultKeyPath},
+			BaseImage:            "alpine:3.20",
+			RuntimeSupportBinary: runtimeSupportPath,
 		},
 		State: esconfig.StateConfig{Dir: newTestStateDir(t)},
 	}
@@ -740,8 +734,6 @@ func TestPreparedAdmissionOrdinaryFormattingAndJSONPrivacy(t *testing.T) {
 		admittedRequest:             PrepareRequest{SchemaVersion: "private-schema"},
 		result:                      PrepareResult{Success: true},
 		artifact:                    preparedArtifact{payloadDigest: "private-payload"},
-		workloadVaultPlan:           esconfig.ResolvedWorkloadVaultAuthPlan{Address: "https://private-vault.invalid"},
-		workloadZoneVaultConfigRef:  runtimeconfig.WorkloadZoneVaultConfigRef{Digest: labeledDigest("91")},
 		trustModel:                  egscontract.RuntimeTrustPolicy{SignerPolicy: egscontract.SignerPolicy{AllowedSigners: []string{"private-signer"}}},
 		policyPayloadBytes:          []byte("private-bytes"),
 		policyPayloadBytesAvailable: true,
@@ -780,7 +772,7 @@ func TestPreparedAdmissionOrdinaryFormattingAndJSONPrivacy(t *testing.T) {
 	}
 }
 
-func TestValidateExecutionRuntimeInputsAcceptsRegularBinaryWithoutLiveSPIRESocketAccess(t *testing.T) {
+func TestValidateExecutionRuntimeInputsAcceptsRegularBinary(t *testing.T) {
 	rootDir := physicalTestTempDir(t)
 
 	binaryPath := filepath.Join(rootDir, "es-runtime-support")
@@ -789,8 +781,7 @@ func TestValidateExecutionRuntimeInputsAcceptsRegularBinaryWithoutLiveSPIRESocke
 	}
 
 	err := validateExecutionRuntimeInputs(esconfig.ExecutionConfig{
-		RuntimeSupportBinary:       binaryPath,
-		SPIREWorkloadAPISocketPath: filepath.Join(rootDir, "missing-spire.sock"),
+		RuntimeSupportBinary: binaryPath,
 	})
 	if err != nil {
 		t.Fatalf("expected runtime inputs to validate, got %v", err)
@@ -806,28 +797,10 @@ func TestValidateExecutionRuntimeInputsRejectsNonRegularBinary(t *testing.T) {
 	}
 
 	err := validateExecutionRuntimeInputs(esconfig.ExecutionConfig{
-		RuntimeSupportBinary:       binaryPath,
-		SPIREWorkloadAPISocketPath: filepath.Join(rootDir, "ignored-spire.sock"),
+		RuntimeSupportBinary: binaryPath,
 	})
 	if err == nil || !strings.Contains(err.Error(), "regular file") {
 		t.Fatalf("expected regular file validation error, got %v", err)
-	}
-}
-
-func TestValidateExecutionRuntimeInputsRejectsNonAbsoluteSPIRESocketPath(t *testing.T) {
-	rootDir := physicalTestTempDir(t)
-
-	binaryPath := filepath.Join(rootDir, "es-runtime-support")
-	if err := os.WriteFile(binaryPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatalf("write runtime support binary: %v", err)
-	}
-
-	err := validateExecutionRuntimeInputs(esconfig.ExecutionConfig{
-		RuntimeSupportBinary:       binaryPath,
-		SPIREWorkloadAPISocketPath: "relative/spire.sock",
-	})
-	if err == nil || !strings.Contains(err.Error(), "spire_workload_api_socket_path") {
-		t.Fatalf("expected SPIRE path shape validation error, got %v", err)
 	}
 }
 
@@ -944,82 +917,6 @@ func TestHealthReflectsArtifactRegistryReadinessAndTheTrustModelEGSServes(t *tes
 	if !health.ArtifactRegistryHealthy || !health.TrustModelLoaded {
 		t.Fatalf("expected health to reflect ready ARS and the trust model EGS serves, got %+v", health)
 	}
-}
-
-func TestFetchWorkloadZoneVaultConfigDecodesValidBlobAndRejectsInvalidBlob(t *testing.T) {
-	var payload string
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.URL.Path, "/v1/blobs/sha256:") || !strings.HasSuffix(r.URL.Path, ":json") {
-			t.Fatalf("unexpected path %q", r.URL.Path)
-		}
-		_, _ = w.Write([]byte(payload))
-	}))
-	defer server.Close()
-
-	service := Service{
-		arsClient: &dependencyClient{
-			dependencyName: "artifact-registry",
-			baseURL:        mustParseURL(t, server.URL),
-			client: &http.Client{
-				Timeout:   time.Second,
-				Transport: server.Client().Transport,
-			},
-		},
-	}
-	// ES verifies the blob against the configured digest, so each case names
-	// the digest of the exact blob it serves.
-	payload = `{"vault_config":{"address":"https://vault.internal:8200","auth_mount":"jwt","auth_role":"execution","jwt_audience":"vault"}}`
-	ref := runtimeconfig.WorkloadZoneVaultConfigRef{Digest: digestBytes([]byte(payload))}
-	config, err := service.fetchWorkloadZoneVaultConfig(context.Background(), ref)
-	if err != nil {
-		t.Fatalf("expected workload-zone vault config fetch to succeed, got %+v", err)
-	}
-	if config.Address != "https://vault.internal:8200" || config.AuthRole != "execution" {
-		t.Fatalf("unexpected workload-zone vault config %+v", config)
-	}
-
-	payload = `{"vault_config":{"address":"http://bad","auth_mount":"","auth_role":"","jwt_audience":""}}`
-	ref = runtimeconfig.WorkloadZoneVaultConfigRef{Digest: digestBytes([]byte(payload))}
-	_, err = service.fetchWorkloadZoneVaultConfig(context.Background(), ref)
-	if err == nil || err.Code != codeWorkloadZoneVaultUnavailable || err.Message != "artifact registry workload-zone vault blob was invalid" {
-		t.Fatalf("expected invalid workload-zone vault blob to map to unavailable, got %+v", err)
-	}
-}
-
-func TestSubmitFailsAtAdmissionWhenWorkloadZoneVaultBlobIsUnavailable(t *testing.T) {
-	fixture := newPreparedArtifactFixture(t)
-	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
-	request := fixture.prepareRequest()
-	request.Mode = ExecutionModeAsync
-
-	arsCalls := map[string]int{}
-	service.arsClient = newArtifactRegistryTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		arsCalls[r.URL.Path]++
-		switch r.URL.Path {
-		case "/v1/artifacts/" + fixture.discovery.Artifact.ArtifactDigest + "/discovery":
-			writeJSONResponse(t, w, http.StatusOK, fixture.discovery)
-		case "/v1/blobs/" + fixture.discovery.Evidence.Digest + ":json":
-			writeJSONResponse(t, w, http.StatusOK, fixture.evidence)
-		case "/v1/blobs/" + testWorkloadZoneVaultConfigDigest + ":json":
-			writeJSONResponse(t, w, http.StatusNotFound, artifactRegistryErrorResponse{Error: "blob not found"})
-		default:
-			t.Fatalf("submit reached unexpected ARS path before runtime-config failure: %q", r.URL.Path)
-		}
-	}))
-	service.nomadClient = newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Fatalf("submit must not call nomad when runtime-config admission fails, got %s %q", r.Method, r.URL.Path)
-	}))
-
-	_, err := service.Submit(testCallerContext(), request)
-	assertAdmissionError(t, err, http.StatusServiceUnavailable, codeWorkloadZoneVaultUnavailable)
-	assertExactCallCount(t, arsCalls, "/v1/artifacts/"+fixture.discovery.Artifact.ArtifactDigest+"/discovery", 1)
-	assertExactCallCount(t, arsCalls, "/v1/blobs/"+fixture.discovery.Evidence.Digest+":json", 1)
-	assertExactCallCount(t, arsCalls, "/v1/blobs/"+testWorkloadZoneVaultConfigDigest+":json", 1)
-	if len(arsCalls) != 3 {
-		t.Fatalf("expected submit admission to stop after runtime-config read failure, got %v", arsCalls)
-	}
-	assertDirectoryEmpty(t, stagingRoot)
-	assertDirectoryEmpty(t, resultsRoot)
 }
 
 func mustParseURL(t *testing.T, raw string) *url.URL {

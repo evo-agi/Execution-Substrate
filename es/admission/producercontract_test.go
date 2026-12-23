@@ -318,12 +318,9 @@ func TestProducerContractRuntimeProfileMatrixStaysBoundedAndNonSecret(t *testing
 
 func TestProducerContractDeclarationDoesNotExposeSecretPayloadOrPathMaterial(t *testing.T) {
 	cfg := producerContractSubmitConfig()
-	cfg.Execution.SPIREWorkloadAPISocketPath = "/run/spire/sockets/agent.sock"
-
 	payload := mustMarshalAdmissionTestJSON(t, producerContractDeclaration(cfg))
 	assertTextOmitsAll(t, payload,
 		"api_key",
-		"/run/spire/sockets/agent.sock",
 		"-----BEGIN",
 		"BEGIN CERTIFICATE",
 		"BEGIN PRIVATE KEY",
@@ -398,11 +395,10 @@ func producerContractSubmitConfig() esconfig.Config {
 			TimeoutSeconds: 1,
 		},
 		Execution: esconfig.ExecutionConfig{
-			StagingRootDir:             "/tmp/es-staging",
-			ResultsRootDir:             "/tmp/es-results",
-			BaseImage:                  "alpine:3.20",
-			RuntimeSupportBinary:       "/usr/local/bin/es-runtime-support",
-			SPIREWorkloadAPISocketPath: "/run/spire/sockets/agent.sock",
+			StagingRootDir:       "/tmp/es-staging",
+			ResultsRootDir:       "/tmp/es-results",
+			BaseImage:            "alpine:3.20",
+			RuntimeSupportBinary: "/usr/local/bin/es-runtime-support",
 		},
 	}
 }

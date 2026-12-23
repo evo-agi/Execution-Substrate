@@ -292,9 +292,6 @@ func TestStartupRefusesStagingThatCannotHoldGovernedMountModes(t *testing.T) {
 	if err := layout.stageCapturedRuntimeSupportBinary(custody, []byte("#!/bin/sh\n")); err != nil {
 		t.Fatalf("stage runtime-support binary: %v", err)
 	}
-	if _, err := layout.stageWorkloadVaultTrustMaterial(custody, resolvedTrustMaterial{vaultCACertBytes: []byte("ca\n"), workloadTLSBundleBytes: []byte("bundle\n")}); err != nil {
-		t.Fatalf("stage workload trust material: %v", err)
-	}
 	if err := custody.revalidateBeforeHandoff(); err != nil {
 		t.Fatalf("revalidate a run without governed mounts: %v", err)
 	}

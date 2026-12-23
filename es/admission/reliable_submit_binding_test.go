@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -56,8 +57,6 @@ func reliableBindingCloneResolved(input resolvedExecution) resolvedExecution {
 	result.plan.jobEnvelope = copyResolvedJobEnvelope(input.plan.jobEnvelope)
 	result.material.payloadBytes = bytes.Clone(input.material.payloadBytes)
 	result.material.runtimeSupportBytes = bytes.Clone(input.material.runtimeSupportBytes)
-	result.material.trust.vaultCACertBytes = bytes.Clone(input.material.trust.vaultCACertBytes)
-	result.material.trust.workloadTLSBundleBytes = bytes.Clone(input.material.trust.workloadTLSBundleBytes)
 	if input.material.mounts != nil {
 		result.material.mounts = make([]validatedMountArchive, len(input.material.mounts))
 		for index, archive := range input.material.mounts {
@@ -153,10 +152,6 @@ func TestReliableSubmitBindingCategories(t *testing.T) {
 			reliableBindingAttachMount(t, v, mustRuntimeMountArchiveBytes(t, runtimeMountArchiveEntry{name: "config", body: []byte("x"), typeflag: '0', mode: 0o644}), "/execution/mounts/config", v.plan.artifactDigest)
 		}},
 		{"network", func(v *resolvedExecution) { v.plan.networkAccess = !v.plan.networkAccess }},
-		{"authority", func(v *resolvedExecution) {
-			v.plan.authority.workloadVault.authRole = "other"
-			v.plan.semanticEnvironment["EXEC_WORKLOAD_VAULT_AUTH_ROLE"] = "other"
-		}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -307,6 +302,34 @@ func TestReliableSubmitBindingEmptyUnresolvedAndApplicability(t *testing.T) {
 	}
 }
 
+// No run has a workload identity. The binding holds a captured plan to that
+// too: it refuses one that hands the run a part of an identity, or that starts
+// the supervisor as if there were one.
+func TestReliableSubmitBindingRefusesARunWithAnIdentity(t *testing.T) {
+	base, family, key, _, _ := reliableBindingResolvedFixture(t)
+	reliableBindingMustBuild(t, base, family, key)
+	for _, name := range submittedIdentityEnvKeys {
+		// An empty value is still a variable the run has.
+		for _, value := range []string{"x", ""} {
+			t.Run(name+"="+value, func(t *testing.T) {
+				changed := reliableBindingCloneResolved(base)
+				changed.plan.semanticEnvironment[name] = value
+				reliableBindingMustRefuse(t, changed, family, key)
+			})
+		}
+	}
+	t.Run("a supervisor that expects an identity", func(t *testing.T) {
+		changed := reliableBindingCloneResolved(base)
+		arguments := changed.plan.runtimeCommand.arguments
+		index := slices.Index(arguments, "--no-identity")
+		if index < 0 {
+			t.Fatalf("the supervisor is started with %q", arguments)
+		}
+		changed.plan.runtimeCommand.arguments = slices.Delete(arguments, index, index+1)
+		reliableBindingMustRefuse(t, changed, family, key)
+	})
+}
+
 func TestReliableSubmitBindingHostAndMutableImageLimits(t *testing.T) {
 	base, family, key, _, _ := reliableBindingResolvedFixture(t)
 	original := reliableBindingMustBuild(t, base, family, key)
@@ -315,7 +338,6 @@ func TestReliableSubmitBindingHostAndMutableImageLimits(t *testing.T) {
 	changed.custodyPlacement.stagingRootDir = changed.host.stagingRootDir
 	changed.custodyPlacement.resultsRootDir = "/different/results"
 	changed.host.owner.UID++
-	changed.host.spireSourceDir = "/different/spire"
 	changed.host.datacenter = "different-dc"
 	other := reliableBindingMustBuild(t, changed, family, key)
 	if !original.boundPlan.EqualBinding(other.boundPlan.Binding()) || original.effectReady || other.effectReady {
@@ -384,7 +406,7 @@ func TestReliableSubmitBindingInvalidWitnessBeforeEffect(t *testing.T) {
 
 func TestReliableSubmitBindingCapturedMaterialProvenance(t *testing.T) {
 	base, family, key, _, _ := reliableBindingResolvedFixture(t)
-	original := reliableBindingMustBuild(t, base, family, key)
+	reliableBindingMustBuild(t, base, family, key)
 	for _, test := range []struct {
 		name   string
 		change func(*resolvedExecution)
@@ -400,37 +422,10 @@ func TestReliableSubmitBindingCapturedMaterialProvenance(t *testing.T) {
 			reliableBindingMustRefuse(t, changed, family, key)
 		})
 	}
-	t.Run("tmpfs size is bound", func(t *testing.T) {
-		changed := reliableBindingCloneResolved(base)
-		changed.plan.runtimeIdentityTmpfsSize++
-		if original.boundPlan.EqualBinding(reliableBindingMustBuild(t, changed, family, key).boundPlan.Binding()) {
-			t.Fatal("changed runtime-identity tmpfs size retained binding")
-		}
-	})
 	t.Run("fixed job envelope coherence", func(t *testing.T) {
 		changed := reliableBindingCloneResolved(base)
 		changed.plan.jobEnvelope.securityOptions[0] = "other"
 		reliableBindingMustRefuse(t, changed, family, key)
-	})
-	t.Run("trust bytes and flags", func(t *testing.T) {
-		changed := reliableBindingCloneResolved(base)
-		changed.material.trust.vaultCACertBytes = []byte("synthetic-vault-ca")
-		changed.material.trust.workloadTLSBundleBytes = []byte("synthetic-combined-ca")
-		changed.plan.authority.trustMaterial.vaultCACert = true
-		changed.plan.authority.trustMaterial.workloadTLSBundle = true
-		changed.plan.semanticEnvironment["VAULT_CACERT"] = executionRuntimePlatformDir + "/" + executionWorkloadVaultCAName
-		changed.plan.semanticEnvironment["SSL_CERT_FILE"] = executionRuntimePlatformDir + "/" + executionWorkloadTLSBundleName
-		other := reliableBindingMustBuild(t, changed, family, key)
-		if original.boundPlan.EqualBinding(other.boundPlan.Binding()) || other.material.vaultCA.state != bindingStatePresent || other.material.tls.state != bindingStatePresent ||
-			other.material.vaultCA.length != int64(len(changed.material.trust.vaultCACertBytes)) ||
-			other.material.vaultCA.digest != sha256.Sum256(changed.material.trust.vaultCACertBytes) ||
-			other.material.tls.length != int64(len(changed.material.trust.workloadTLSBundleBytes)) ||
-			other.material.tls.digest != sha256.Sum256(changed.material.trust.workloadTLSBundleBytes) {
-			t.Fatal("captured trust bytes or applicability did not affect private binding")
-		}
-		invalid := reliableBindingCloneResolved(changed)
-		invalid.plan.authority.trustMaterial.vaultCACert = false
-		reliableBindingMustRefuse(t, invalid, family, key)
 	})
 }
 
@@ -493,8 +488,6 @@ func TestReliableSubmitBindingRejectsMismatchedSignedMountArtifact(t *testing.T)
 					writeJSONResponse(t, w, http.StatusOK, fixtureA.evidence)
 				case "/v1/blobs/" + fixtureB.discovery.Evidence.Digest + ":json":
 					writeJSONResponse(t, w, http.StatusOK, fixtureB.evidence)
-				case "/v1/blobs/" + testWorkloadZoneVaultConfigDigest + ":json":
-					_, _ = w.Write([]byte(validWorkloadZoneVaultConfigBlob))
 				case "/v1/blobs/" + fixtureA.discovery.Payload.Digest + ":bytes":
 					payloadReads++
 					if payloadReads == 1 {
@@ -617,9 +610,8 @@ func TestReliableSubmitBindingRejectsParsedMountDrift(t *testing.T) {
 	assessment := reliableBindingMustBuild(t, base, family, key)
 	if len(assessment.material.mounts) != 1 || assessment.material.mounts[0].compressed.state != bindingStatePresent ||
 		assessment.material.mounts[0].compressed.length != int64(len(archive)) ||
-		assessment.material.mounts[0].compressed.digest != sha256.Sum256(archive) ||
-		assessment.material.vaultCA.state != bindingStateAbsent || assessment.material.tls.state != bindingStateAbsent {
-		t.Fatal("captured compressed or optional absent trust descriptor changed")
+		assessment.material.mounts[0].compressed.digest != sha256.Sum256(archive) {
+		t.Fatal("captured compressed mount descriptor changed")
 	}
 	identities := assessment.material.mounts[0].entries
 	if len(identities) != len(parsed) {
@@ -668,12 +660,6 @@ func TestReliableSubmitBindingInputOwnershipAndBounds(t *testing.T) {
 	base, family, key, _, _ := reliableBindingResolvedFixture(t)
 	archive := mustRuntimeMountArchiveBytes(t, runtimeMountArchiveEntry{name: "owned", body: []byte("nested"), typeflag: '0', mode: 0o644})
 	reliableBindingAttachMount(t, &base, archive, "/execution/mounts/owned", base.plan.artifactDigest)
-	base.material.trust.vaultCACertBytes = []byte("synthetic-ca")
-	base.material.trust.workloadTLSBundleBytes = []byte("synthetic-combined-ca")
-	base.plan.authority.trustMaterial.vaultCACert = true
-	base.plan.authority.trustMaterial.workloadTLSBundle = true
-	base.plan.semanticEnvironment["VAULT_CACERT"] = executionRuntimePlatformDir + "/" + executionWorkloadVaultCAName
-	base.plan.semanticEnvironment["SSL_CERT_FILE"] = executionRuntimePlatformDir + "/" + executionWorkloadTLSBundleName
 	before := reliableBindingCloneResolved(base)
 	beforeFamily, beforeKey := family, key
 	assessment := reliableBindingMustBuild(t, base, family, key)
@@ -684,21 +670,18 @@ func TestReliableSubmitBindingInputOwnershipAndBounds(t *testing.T) {
 	priorMaterialDigest := assessment.material.primary.digest
 	priorMountDigest := assessment.material.mounts[0].compressed.digest
 	priorEntry := assessment.material.mounts[0].entries[0]
-	priorCA := assessment.material.vaultCA
 	base.material.payloadBytes[0] ^= 1
 	base.material.mounts[0].compressedBytes[0] ^= 1
 	base.material.mounts[0].entries[0].contents[0] ^= 1
 	base.material.mounts[0].entries[0].name = "changed"
-	base.material.trust.vaultCACertBytes[0] ^= 1
 	base.plan.mounts[0].targetPath = "/execution/mounts/changed"
 	base.plan.runtimeCommand.arguments[0] = "changed"
 	base.plan.jobEnvelope.securityOptions[0] = "changed"
-	base.plan.semanticEnvironment["VAULT_ADDR"] = "mutated"
+	base.plan.semanticEnvironment["APP_MODE"] = "mutated"
 	base.host.stagingRootDir = "/mutated"
 	if !assessment.boundPlan.EqualBinding(prior) || assessment.material.primary.digest != priorMaterialDigest ||
 		assessment.material.mounts[0].compressed.digest != priorMountDigest ||
-		!reflect.DeepEqual(assessment.material.mounts[0].entries[0], priorEntry) ||
-		!reflect.DeepEqual(assessment.material.vaultCA, priorCA) || assessment.effectReady {
+		!reflect.DeepEqual(assessment.material.mounts[0].entries[0], priorEntry) || assessment.effectReady {
 		t.Fatal("returned assessment retained a mutable source alias")
 	}
 	secret := bytes.Repeat([]byte{0x0b}, 32)
@@ -804,7 +787,7 @@ func TestReliableSubmitBindingRedactionAndIsolation(t *testing.T) {
 			t.Fatal("private value JSON projection exposed fields")
 		}
 	}
-	for _, leak := range []string{stagingRoot, resultsRoot, base.plan.semanticEnvironment["VAULT_ADDR"], base.plan.artifactDigest} {
+	for _, leak := range []string{stagingRoot, resultsRoot, base.plan.runtimeProfile.image, base.plan.artifactDigest} {
 		if strings.Contains(fmt.Sprint(assessment), leak) {
 			t.Fatal("assessment formatted private data")
 		}
@@ -835,37 +818,28 @@ func TestReliableSubmitBindingCanonicalGoldenVectors(t *testing.T) {
 		"3161386432366432000304000000000000004a0001080000000000000001010002020000000000000008000000000000000100030700000000000000205c62e0" +
 		"91b8c0565f1bafad0dad5934276143ae2ccef7a5381e8ada5b1a8d26d200080100000000000000477368613235363a6262626262626262626262626262626262" +
 		"626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626200090100000000000000016f000a040000" +
-		"000000000160000101000000000000002a2f657865637574696f6e2f72756e2f706c6174666f726d2f65732d72756e74696d652d737570706f72740002050000" +
-		"000000000120000000000000000c000000000000000a73757065727669736f7200000000000000112d2d7061796c6f61642d6172636869766500000000000000" +
+		"000000000175000101000000000000002a2f657865637574696f6e2f72756e2f706c6174666f726d2f65732d72756e74696d652d737570706f72740002050000" +
+		"000000000135000000000000000d000000000000000a73757065727669736f7200000000000000112d2d7061796c6f61642d6172636869766500000000000000" +
 		"212f657865637574696f6e2f7374616765642f61727469666163742e7461722e677a000000000000000a2d2d776f726b2d64697200000000000000132f657865" +
 		"637574696f6e2f72756e2f776f726b000000000000000c2d2d726573756c742d64697200000000000000152f657865637574696f6e2f72756e2f726573756c74" +
 		"000000000000000c2d2d656e747279706f696e74000000000000001e2f657865637574696f6e2f72756e2f776f726b2f656e747279706f696e74000000000000" +
-		"00112d2d74696d656f75742d7365636f6e647300000000000000013000000000000000022d2d000b0600000000000001b8000000000000000800000000000000" +
-		"14455845435f41525449464143545f44494745535400000000000000477368613235363a61616161616161616161616161616161616161616161616161616161" +
-		"616161616161616161616161616161616161616161616161616161616161616161616161000000000000001d455845435f574f524b4c4f41445f5641554c545f" +
-		"415554485f4d4f444500000000000000127661756c745f6964656e746974795f6a7774000000000000001e455845435f574f524b4c4f41445f5641554c545f41" +
-		"5554485f4d4f554e5400000000000000036a7774000000000000001d455845435f574f524b4c4f41445f5641554c545f415554485f524f4c4500000000000000" +
-		"01720000000000000020455845435f574f524b4c4f41445f5641554c545f4a57545f41554449454e4345000000000000000176000000000000000d455845435f" +
-		"574f524b5f44495200000000000000132f657865637574696f6e2f72756e2f776f726b000000000000000a534552564943455f49440000000000000009657865" +
-		"637574696f6e000000000000000a5641554c545f41444452000000000000000968747470733a2f2f76000c0500000000000000080000000000000000000d0300" +
-		"0000000000000100000e04000000000000010300010800000000000000010100020100000000000000157374617469632d7363726970742f64656661756c7400" +
-		"0304000000000000005700010100000000000000127661756c745f6964656e746974795f6a7774000201000000000000000968747470733a2f2f760003010000" +
-		"0000000000036a777400040100000000000000017200050100000000000000017600040100000000000000477368613235363a63636363636363636363636363" +
-		"63636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636300050400000000000000180001" +
-		"03000000000000000100000203000000000000000100000f0400000000000000a700010100000000000000477368613235363a38646530623363343766313132" +
-		"633539373435663731376136323639333232363463343232613735363339353438373265323337623232336166346164363433000204000000000000004a0001" +
-		"080000000000000001010002020000000000000008000000000000000100030700000000000000208de0b3c47f112c59745f717a626932264c422a7563954872" +
-		"e237b223af4ad64300100200000000000000080000000000100000001104000000000000014f0001010000000000000005626174636800020100000000000000" +
-		"0567726f75700003020000000000000008000000000000000100040100000000000000047461736b0005010000000000000006646f636b657200060100000000" +
-		"00000003303a300007030000000000000001000008050000000000000021000000000000000100000000000000116e6f2d6e65772d70726976696c6567657300" +
-		"090400000000000000480001020000000000000008000000000000000000020100000000000000046661696c00030200000000000000080000000df847580000" +
-		"0402000000000000000800000002540be400000a0400000000000000580001020000000000000008000000000000000000020300000000000000010000030200" +
-		"0000000000000800000000000000000004010000000000000008636f6e7374616e7400050200000000000000080000000000000000001204000000000000002e" +
-		"000104000000000000000c000108000000000000000100000204000000000000000c000108000000000000000100"
-	const canonicalSHA256 = "b85860ae8fdb3bbe9d363ecc5ebda1ed5eacce17cde406bfbe241bcdb4fc57b6"
-	const bindingHex = "455352532d504200010009676f6c64656e2d76319f8518ddbea70d0ba55460237d729bd031a5b54b03ce0319c042f2f9ddf31196"
+		"00112d2d74696d656f75742d7365636f6e6473000000000000000130000000000000000d2d2d6e6f2d6964656e7469747900000000000000022d2d000b060000" +
+		"0000000000c600000000000000030000000000000014455845435f41525449464143545f44494745535400000000000000477368613235363a61616161616161" +
+		"61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000000000000" +
+		"0d455845435f574f524b5f44495200000000000000132f657865637574696f6e2f72756e2f776f726b000000000000000a534552564943455f49440000000000" +
+		"000009657865637574696f6e000c0500000000000000080000000000000000000d03000000000000000100000e04000000000000002c00010800000000000000" +
+		"010100020100000000000000157374617469632d7363726970742f64656661756c74000f0400000000000000a700010100000000000000477368613235363a38" +
+		"64653062336334376631313263353937343566373137613632363933323236346334323261373536333935343837326532333762323233616634616436343300" +
+		"0204000000000000004a0001080000000000000001010002020000000000000008000000000000000100030700000000000000208de0b3c47f112c59745f717a" +
+		"626932264c422a7563954872e237b223af4ad643001004000000000000014f00010100000000000000056261746368000201000000000000000567726f757000" +
+		"03020000000000000008000000000000000100040100000000000000047461736b0005010000000000000006646f636b65720006010000000000000003303a30" +
+		"0007030000000000000001000008050000000000000021000000000000000100000000000000116e6f2d6e65772d70726976696c656765730009040000000000" +
+		"0000480001020000000000000008000000000000000000020100000000000000046661696c00030200000000000000080000000df84758000004020000000000" +
+		"00000800000002540be400000a040000000000000058000102000000000000000800000000000000000002030000000000000001000003020000000000000008" +
+		"00000000000000000004010000000000000008636f6e7374616e7400050200000000000000080000000000000000"
+	const canonicalSHA256 = "eb0d0a42b928f600717b041276d244db8ad14d71edb2334db25796daf2b960c3"
+	const bindingHex = "455352532d504200010009676f6c64656e2d7631e0a885b6d5b6158ab90f70dacc0340e6e7b854d75ff9e137f916bae7ce7dc15f"
 	artifactDigest := "sha256:" + strings.Repeat("a", 64)
-	vault := resolvedWorkloadVaultPlan{mode: "vault_identity_jwt", address: "https://v", authMount: "jwt", authRole: "r", jwtAudience: "v"}
 	resolved := resolvedExecution{
 		plan: resolvedExecutionPlan{
 			requestSchemaVersion: "v1", invocationSchemaVersion: "v1", mode: ExecutionModeAsync,
@@ -875,24 +849,17 @@ func TestReliableSubmitBindingCanonicalGoldenVectors(t *testing.T) {
 			derivationSpecDigest: "sha256:" + strings.Repeat("b", 64), outputID: "o",
 			runtimeCommand: newResolvedRuntimeCommand(nil, 0),
 			semanticEnvironment: map[string]string{
-				"EXEC_ARTIFACT_DIGEST":             artifactDigest,
-				"EXEC_WORK_DIR":                    "/execution/run/work",
-				"SERVICE_ID":                       "execution",
-				"VAULT_ADDR":                       "https://v",
-				"EXEC_WORKLOAD_VAULT_AUTH_MODE":    "vault_identity_jwt",
-				"EXEC_WORKLOAD_VAULT_AUTH_MOUNT":   "jwt",
-				"EXEC_WORKLOAD_VAULT_AUTH_ROLE":    "r",
-				"EXEC_WORKLOAD_VAULT_JWT_AUDIENCE": "v",
+				"EXEC_ARTIFACT_DIGEST": artifactDigest,
+				"EXEC_WORK_DIR":        "/execution/run/work",
+				"SERVICE_ID":           "execution",
 			},
-			networkAccess: false,
-			authority: resolvedAuthorityPlan{runtimeProfileName: runtimeProfileDefaultStaticScript,
-				workloadVault: vault, workloadZoneVaultConfigDigest: "sha256:" + strings.Repeat("c", 64)},
-			runtimeSupportDigest:     digestBytes([]byte("S")),
-			runtimeIdentityTmpfsSize: 1 << 20,
-			jobEnvelope:              defaultResolvedJobEnvelope(),
+			networkAccess:        false,
+			authority:            resolvedAuthorityPlan{runtimeProfileName: runtimeProfileDefaultStaticScript},
+			runtimeSupportDigest: digestBytes([]byte("S")),
+			jobEnvelope:          defaultResolvedJobEnvelope(),
 		},
 		material:         resolvedExecutionMaterial{payloadBytes: []byte("P"), runtimeSupportBytes: []byte("S")},
-		host:             hostMaterializationContext{stagingRootDir: "/stage", owner: executionPlatformStateOwner{UID: 0, GID: 0}, spireSourceDir: "/spire", datacenter: "dc"},
+		host:             hostMaterializationContext{stagingRootDir: "/stage", owner: executionPlatformStateOwner{UID: 0, GID: 0}, datacenter: "dc"},
 		custodyPlacement: resolvedCustodyPlacement{stagingRootDir: "/stage", resultsRootDir: "/result"},
 	}
 	family, err := newReliableBindingFamily(reliableSubmitRequestSchema, reliableSubmitContract)
@@ -908,7 +875,7 @@ func TestReliableSubmitBindingCanonicalGoldenVectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	measured, err := bindingMeasureCanonical(resolved, family)
-	if err != nil || measured != int64(len(wantCanonical)) || measured != 2350 {
+	if err != nil || measured != int64(len(wantCanonical)) || measured != 1838 {
 		t.Fatalf("canonical counted length changed: measured=%d err=%v", measured, err)
 	}
 	var actual bytes.Buffer
@@ -954,8 +921,8 @@ func TestReliableSubmitBindingCanonicalGoldenVectors(t *testing.T) {
 	// The following literal vectors describe a synthetic encoding fixture.
 	// Its mount bytes are deliberately not a parsed archive; it proves framing,
 	// states and MAC inputs only, and does not establish admission.
-	const nonemptyCanonicalLength = 3401
-	const nonemptyCanonicalSHA256 = "69cde3121a45035ce81eee1cbd0a81e962e62421a9278df99950ee92f634c88f"
+	const nonemptyCanonicalLength = 2616
+	const nonemptyCanonicalSHA256 = "dd886de06252d73dc4c0d76a4881e0fd7e91807daf2949d20666238976dd6da9"
 	const mountHex = "000c05000000000000030e000000000000000100000000000002fe00010100000000000000477368613235363a616161616161616161616161616161" +
 		"616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610002010000000000000047" +
 		"7368613235363a6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161" +
@@ -970,24 +937,12 @@ func TestReliableSubmitBindingCanonicalGoldenVectors(t *testing.T) {
 		"000000000000000372756e0002010000000000000007726567756c6172000302000000000000000800000000000001ed000404000000000000004a00" +
 		"01080000000000000001010002020000000000000008000000000000000100030700000000000000204b68ab3847feda7d6c62c1fbcbeebfa35eab73" +
 		"51ed5e78f4ddadea5df64b8015"
-	const authorityHex = "000e04000000000000010300010800000000000000010100020100000000000000157374617469632d7363726970742f64656661756c740003040000" +
-		"00000000005700010100000000000000127661756c745f6964656e746974795f6a7774000201000000000000000968747470733a2f2f760003010000" +
-		"0000000000036a777400040100000000000000017200050100000000000000017600040100000000000000477368613235363a636363636363636363" +
-		"636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363630005040000" +
-		"000000000018000103000000000000000101000203000000000000000101"
-	const trustHex = "00120400000000000000aa000104000000000000004a0001080000000000000001010002020000000000000008000000000000000200030700000000" +
-		"000000204b650e5c4785025dee7bd65e3c5c527356717d7a1c0bfef5b4ada8ca1e9cbe17000204000000000000004a00010800000000000000010100" +
-		"0202000000000000000800000000000000030003070000000000000020d1c18ec0b109268324269c2da5f0c0dfafbe1058ea4af5653284d714064904" +
-		"a1"
-	const bindingVectorV1 = "455352532d504200010009766563746f722d763134c76a67d7ecf9d55ca835be74cb8ab4dec03e178c3c98f38af58fe07d901006"
-	const bindingVectorV2 = "455352532d504200010009766563746f722d7632f561c742ab7abd3bb9544ed9b9c8c5804cb20a05f1ee4d051179732969c9c5fb"
+	const authorityHex = "000e04000000000000002c00010800000000000000010100020100000000000000157374617469632d7363726970742f64656661756c74"
+	const bindingVectorV1 = "455352532d504200010009766563746f722d76318cb479a557fcb50162ad458713f89b48aea0f0a1b882fecdee39f8c9142a4210"
+	const bindingVectorV2 = "455352532d504200010009766563746f722d763273b9af26d36b04ea1b77cfa3aee049f273f65b745f88cf531b28810b43aa0035"
 	nonempty := reliableBindingCloneResolved(resolved)
 	nonempty.plan.runtimeProfile = resolvedRuntimeProfile{name: runtimeProfileDefaultStaticScript, image: "example:profile"}
 	nonempty.plan.networkAccess = true
-	nonempty.plan.authority.trustMaterial.vaultCACert = true
-	nonempty.plan.authority.trustMaterial.workloadTLSBundle = true
-	nonempty.plan.semanticEnvironment["VAULT_CACERT"] = "/execution/run/platform/workload-vault-ca.pem"
-	nonempty.plan.semanticEnvironment["SSL_CERT_FILE"] = "/execution/run/platform/workload-tls-bundle.pem"
 	nonempty.plan.mounts = []resolvedMountPlan{{
 		artifactDigest: artifactDigest, verifiedArtifactDigest: artifactDigest,
 		payloadDigest: digestBytes([]byte("Z")), targetPath: "/execution/mounts/m", readOnly: true,
@@ -997,8 +952,6 @@ func TestReliableSubmitBindingCanonicalGoldenVectors(t *testing.T) {
 		{name: "dir", directory: true, mode: 0o755},
 		{name: "run", mode: 0o755, contents: []byte("X")},
 	}}}
-	nonempty.material.trust.vaultCACertBytes = []byte("CA")
-	nonempty.material.trust.workloadTLSBundleBytes = []byte("TLS")
 	checkLiteralField := func(label, expected string, emit func(*bindingEncoder) error) {
 		t.Helper()
 		want, err := hex.DecodeString(expected)
@@ -1013,11 +966,8 @@ func TestReliableSubmitBindingCanonicalGoldenVectors(t *testing.T) {
 	checkLiteralField("mount and ordered entries", mountHex, func(e *bindingEncoder) error {
 		return bindingEmitMountSequence(e, 12, nonempty, family)
 	})
-	checkLiteralField("authority with both trust flags", authorityHex, func(e *bindingEncoder) error {
+	checkLiteralField("authority", authorityHex, func(e *bindingEncoder) error {
 		return bindingEmitRecord(e, 14, bindingAuthorityRecord, nonempty, family, 0, 0)
-	})
-	checkLiteralField("present trust descriptors", trustHex, func(e *bindingEncoder) error {
-		return bindingEmitRecord(e, 18, bindingTrustRecord, nonempty, family, 0, 0)
 	})
 	var nonemptyCanonical bytes.Buffer
 	if err := bindingEncodeCanonical(&bindingEncoder{writer: &nonemptyCanonical}, nonempty, family); err != nil {

@@ -25,7 +25,6 @@ import (
 	egsconfig "execution-substrate/egs/config"
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
-	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
 func TestBringupScriptUpCheckDownFullProfile(t *testing.T) {

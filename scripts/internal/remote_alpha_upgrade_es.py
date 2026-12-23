@@ -179,9 +179,7 @@ def migrate_config(doc, spki_sha256, expected_source_paths=None):
               "root_ca_file": NOMAD_CA_FILE, "server_spki_sha256": spki_sha256}
     if any(key in nomad for key in NOMAD_TLS_KEYS):
         if all(nomad.get(key) == value for key, value in target.items()):
-            new_doc, retired_changes = drop_retired_runtime_profile(doc)
-            new_doc, grant_changes = add_workload_grants(new_doc)
-            return new_doc, [*retired_changes, *grant_changes]
+            return migrate_admission_settings(doc)
         raise Refusal(
             "es.json already has Nomad TLS settings with other values; "
             "it was changed by something other than this upgrade"
@@ -205,9 +203,35 @@ def migrate_config(doc, spki_sha256, expected_source_paths=None):
         after = key
     new_doc = dict(doc)
     new_doc["nomad"] = new_nomad
-    new_doc, retired_changes = drop_retired_runtime_profile(new_doc)
-    new_doc, grant_changes = add_workload_grants(new_doc)
-    return new_doc, ["nomad.base_url", *[f"nomad.{key}" for key in NOMAD_TLS_KEYS], *retired_changes, *grant_changes]
+    new_doc, changes = migrate_admission_settings(new_doc)
+    return new_doc, ["nomad.base_url", *[f"nomad.{key}" for key in NOMAD_TLS_KEYS], *changes]
+
+
+def migrate_admission_settings(doc):
+    """The changes to es.json that do not depend on Nomad's identity."""
+    changes = []
+    for step in (drop_retired_runtime_profile, add_workload_grants, drop_workload_identity_settings):
+        doc, made = step(doc)
+        changes += made
+    return doc, changes
+
+
+# The settings only a run with a workload identity needs. Current ES gives no
+# run an identity and refuses an es.json that still has one of them.
+WORKLOAD_IDENTITY_SETTINGS = ("runtime_config", "workload_vault_auth")
+WORKLOAD_IDENTITY_EXECUTION_SETTINGS = ("spire_workload_api_socket_path", "runtime_identity_tmpfs_size")
+
+
+def drop_workload_identity_settings(doc):
+    """Return (new_doc, changes): doc without the settings only a run with a
+    workload identity needs."""
+    changes = [f"{key} (removed)" for key in WORKLOAD_IDENTITY_SETTINGS if key in doc]
+    new_doc = {key: value for key, value in doc.items() if key not in WORKLOAD_IDENTITY_SETTINGS}
+    execution = doc.get("execution")
+    if isinstance(execution, dict):
+        changes += [f"execution.{key} (removed)" for key in WORKLOAD_IDENTITY_EXECUTION_SETTINGS if key in execution]
+        new_doc["execution"] = {key: value for key, value in execution.items() if key not in WORKLOAD_IDENTITY_EXECUTION_SETTINGS}
+    return new_doc, changes
 
 
 # The runtime profile ES had for a retired agent, Codex, and the execution
@@ -295,7 +319,7 @@ def add_workload_grants(doc):
     returned unchanged; one with any other admission_policy is refused."""
     grants = today_workload_grants(doc)
     if "admission_policy" not in doc:
-        return insert_after(doc, "workload_vault_auth", "admission_policy", {"workload_grants": grants}), \
+        return insert_after(doc, "verification", "admission_policy", {"workload_grants": grants}), \
             ["admission_policy.workload_grants"]
     policy = doc["admission_policy"]
     if policy == {"workload_grants": grants}:

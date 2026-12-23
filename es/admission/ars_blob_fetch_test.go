@@ -19,8 +19,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-
-	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
 // arsRequestLog records every ARS request path a test server receives. The
@@ -290,19 +288,12 @@ func TestARSBlobDigestMismatchPublicMappings(t *testing.T) {
 			t.Fatalf("unexpected evidence mismatch message %q", publicErr.Message)
 		}
 	})
-	t.Run("workload-zone vault blob", func(t *testing.T) {
-		_, publicErr := service.fetchWorkloadZoneVaultConfig(context.Background(), runtimeconfig.WorkloadZoneVaultConfigRef{Digest: signedDigest})
-		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codeWorkloadZoneVaultUnavailable)
-		if publicErr.Message != workloadZoneVaultBlobDigestMismatchMessage {
-			t.Fatalf("unexpected vault blob mismatch message %q", publicErr.Message)
-		}
-	})
-	for _, message := range []string{artifactPayloadDigestMismatchMessage, artifactEvidenceDigestMismatchMessage, workloadZoneVaultBlobDigestMismatchMessage} {
+	for _, message := range []string{artifactPayloadDigestMismatchMessage, artifactEvidenceDigestMismatchMessage} {
 		if strings.Contains(message, "sha256") || strings.Contains(message, string(served)) || strings.Contains(message, strings.TrimPrefix(signedDigest, "sha256:")) {
 			t.Fatalf("public mismatch message leaks digest or bytes: %q", message)
 		}
 	}
-	if log.requests() != 5 {
+	if log.requests() != 4 {
 		t.Fatalf("expected one ARS read per covered call site, got %d", log.requests())
 	}
 }
@@ -314,7 +305,7 @@ func TestARSBlobDigestMismatchPublicMappings(t *testing.T) {
 // and send no request. Evidence validation accepts uppercase hex, so a sealed
 // uppercase payload_digest reaches the payload reads in this form.
 func TestARSBlobCallSitesRequestTheDigestExactlyAsGiven(t *testing.T) {
-	blob := []byte(validWorkloadZoneVaultConfigBlob)
+	blob := []byte(`{"any":"document"}`)
 	canonical := digestBytes(blob)
 	hex := strings.TrimPrefix(canonical, "sha256:")
 	for _, digest := range []string{
@@ -352,13 +343,6 @@ func TestARSBlobCallSitesRequestTheDigestExactlyAsGiven(t *testing.T) {
 				assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codeArtifactEvidenceUnavailable)
 				if publicErr.Message != "artifact evidence is unavailable" {
 					t.Fatalf("evidence call site did not refuse the digest as given: %q", publicErr.Message)
-				}
-			})
-			t.Run("workload-zone vault blob", func(t *testing.T) {
-				_, publicErr := service.fetchWorkloadZoneVaultConfig(context.Background(), runtimeconfig.WorkloadZoneVaultConfigRef{Digest: digest})
-				assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codeWorkloadZoneVaultUnavailable)
-				if publicErr.Message != "artifact registry workload-zone vault blob is unavailable" {
-					t.Fatalf("vault call site did not refuse the digest as given: %q", publicErr.Message)
 				}
 			})
 			if log.requests() != 0 {
@@ -404,34 +388,8 @@ func TestARSBlobCallSitesMapNotFound(t *testing.T) {
 			t.Fatalf("unexpected evidence not-found message %q", publicErr.Message)
 		}
 	})
-	t.Run("workload-zone vault blob", func(t *testing.T) {
-		_, publicErr := service.fetchWorkloadZoneVaultConfig(context.Background(), runtimeconfig.WorkloadZoneVaultConfigRef{Digest: digest})
-		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codeWorkloadZoneVaultUnavailable)
-		if publicErr.Message != "artifact registry workload-zone vault blob is unavailable" {
-			t.Fatalf("unexpected vault blob not-found message %q", publicErr.Message)
-		}
-	})
-	if log.requests() != 5 {
+	if log.requests() != 4 {
 		t.Fatalf("expected one ARS read per covered call site, got %d", log.requests())
-	}
-}
-
-// TestWorkloadZoneVaultBlobIsDecodedStrictlyFromVerifiedBytes names each body
-// by its own digest, so the read verifies and the strict decoder refuses it.
-func TestWorkloadZoneVaultBlobIsDecodedStrictlyFromVerifiedBytes(t *testing.T) {
-	for _, body := range []string{
-		`{"vault_config":`,
-		`{"vault_config":{"address":"https://vault.internal:8200","auth_mount":"jwt","auth_role":"execution","jwt_audience":"vault"},"unknown_field":true}`,
-		validWorkloadZoneVaultConfigBlob + `{}`,
-	} {
-		service := newARSBlobTestService(t, newARSRequestLog(), func(w http.ResponseWriter, r *http.Request) {
-			_, _ = w.Write([]byte(body))
-		})
-		_, publicErr := service.fetchWorkloadZoneVaultConfig(context.Background(), runtimeconfig.WorkloadZoneVaultConfigRef{Digest: digestBytes([]byte(body))})
-		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codeWorkloadZoneVaultUnavailable)
-		if publicErr.Message != "artifact registry workload-zone vault blob was invalid" {
-			t.Fatalf("vault blob %q was not refused by the strict decoder: %q", body, publicErr.Message)
-		}
 	}
 }
 
@@ -443,7 +401,6 @@ type signedPayloadHandler struct {
 	fixture          preparedArtifactFixture
 	payload          []byte
 	evidenceDocument []byte
-	vaultBlob        []byte
 	mount            *preparedArtifactFixture
 	mountPayload     []byte
 	mountEvidence    []byte
@@ -456,7 +413,6 @@ func newSignedPayloadHandler(t *testing.T, fixture preparedArtifactFixture, payl
 		fixture:          fixture,
 		payload:          payload,
 		evidenceDocument: servedJSONDocument(t, fixture.evidence),
-		vaultBlob:        []byte(validWorkloadZoneVaultConfigBlob),
 	}
 }
 
@@ -475,9 +431,6 @@ func (h *signedPayloadHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		return
 	case "/v1/blobs/" + h.fixture.discovery.Evidence.Digest + ":json":
 		_, _ = w.Write(h.evidenceDocument)
-		return
-	case "/v1/blobs/" + testWorkloadZoneVaultConfigDigest + ":json":
-		_, _ = w.Write(h.vaultBlob)
 		return
 	case "/v1/blobs/" + h.fixture.discovery.Payload.Digest + ":bytes":
 		_, _ = w.Write(h.payload)
@@ -765,64 +718,38 @@ func TestSubmitRefusesAMountDiscoveryRecordForAnotherArtifact(t *testing.T) {
 	}
 }
 
-func TestPrepareRefusesEvidenceAndVaultBlobsThatDoNotHashToTheirDigests(t *testing.T) {
+func TestAdmissionRefusesEvidenceThatDoesNotHashToItsDigest(t *testing.T) {
 	fixture, signed := signedStaticScriptFixture(t)
-	substitutedVault, err := json.Marshal(runtimeconfig.WorkloadZoneVaultConfigBlob{VaultConfig: runtimeconfig.WorkloadZoneVaultConfig{
-		Address:     "https://vault.substituted.invalid:8200",
-		AuthMount:   "jwt",
-		AuthRole:    "execution",
-		JWTAudience: "vault",
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, test := range []struct {
-		name        string
-		evidence    []byte
-		vault       []byte
-		wantCode    string
-		wantMessage string
-	}{
-		{name: "re-encoded evidence", evidence: reencodedJSONDocument(t, fixture.evidence), wantCode: codeArtifactEvidenceUnavailable, wantMessage: artifactEvidenceDigestMismatchMessage},
-		{name: "valid but different vault config", vault: substitutedVault, wantCode: codeWorkloadZoneVaultUnavailable, wantMessage: workloadZoneVaultBlobDigestMismatchMessage},
-		{name: "re-encoded vault config", vault: append([]byte(validWorkloadZoneVaultConfigBlob), '\n'), wantCode: codeWorkloadZoneVaultUnavailable, wantMessage: workloadZoneVaultBlobDigestMismatchMessage},
-	} {
-		for _, mode := range []ExecutionMode{"", ExecutionModeAsync} {
-			t.Run(string(mode)+" "+test.name, func(t *testing.T) {
-				service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
-				handler := newSignedPayloadHandler(t, fixture, signed)
-				if test.evidence != nil {
-					handler.evidenceDocument = test.evidence
-				}
-				if test.vault != nil {
-					handler.vaultBlob = test.vault
-				}
-				service.arsClient = newResolvedPlanDependencyClient(t, handler)
-				nomad := &nomadRegistrationLog{}
-				service.nomadClient = newCountingNomadClient(t, nomad)
-				request := fixture.prepareRequest()
-				request.Mode = mode
+	for _, mode := range []ExecutionMode{"", ExecutionModeAsync} {
+		t.Run("mode "+string(mode), func(t *testing.T) {
+			service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
+			handler := newSignedPayloadHandler(t, fixture, signed)
+			handler.evidenceDocument = reencodedJSONDocument(t, fixture.evidence)
+			service.arsClient = newResolvedPlanDependencyClient(t, handler)
+			nomad := &nomadRegistrationLog{}
+			service.nomadClient = newCountingNomadClient(t, nomad)
+			request := fixture.prepareRequest()
+			request.Mode = mode
 
-				var publicErr *Error
-				if mode == ExecutionModeAsync {
-					result, err := service.Submit(testCallerContext(), request)
-					if result.Submitted || result.RunID != "" {
-						t.Fatalf("refused dependency blob produced a run receipt: %+v", result)
-					}
-					publicErr = err
-				} else {
-					_, publicErr = service.Prepare(testCallerContext(), request)
+			var publicErr *Error
+			if mode == ExecutionModeAsync {
+				result, err := service.Submit(testCallerContext(), request)
+				if result.Submitted || result.RunID != "" {
+					t.Fatalf("refused evidence produced a run receipt: %+v", result)
 				}
-				assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, test.wantCode)
-				if publicErr.Message != test.wantMessage {
-					t.Fatalf("unexpected integrity message %q", publicErr.Message)
-				}
-				if reads := handler.log.count("/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes"); reads != 0 {
-					t.Fatalf("payload was read %d times after a dependency blob was refused", reads)
-				}
-				assertNoRunEffects(t, nomad, stagingRoot, resultsRoot)
-			})
-		}
+				publicErr = err
+			} else {
+				_, publicErr = service.Prepare(testCallerContext(), request)
+			}
+			assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codeArtifactEvidenceUnavailable)
+			if publicErr.Message != artifactEvidenceDigestMismatchMessage {
+				t.Fatalf("unexpected integrity message %q", publicErr.Message)
+			}
+			if reads := handler.log.count("/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes"); reads != 0 {
+				t.Fatalf("payload was read %d times after the evidence was refused", reads)
+			}
+			assertNoRunEffects(t, nomad, stagingRoot, resultsRoot)
+		})
 	}
 }
 
@@ -1210,7 +1137,7 @@ func TestESBinaryRepositoryPackageDirsSeesEveryLinkedRepositoryPackage(t *testin
 // TestARSBlobReadsKeepTheirOwnReadLimits serves one byte more than each read's
 // limit with no Content-Length, so the limit and not the header must stop the
 // read. A wider limit would read the body and then answer differently: the
-// evidence, Vault and payload reads with their mismatch message (the digest
+// evidence and payload reads with their mismatch message (the digest
 // does not match), the policy read with the bytes (the digest matches).
 func TestARSBlobReadsKeepTheirOwnReadLimits(t *testing.T) {
 	serve := func(t *testing.T, body []byte) *Service {
@@ -1226,13 +1153,6 @@ func TestARSBlobReadsKeepTheirOwnReadLimits(t *testing.T) {
 		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codeArtifactEvidenceUnavailable)
 		if publicErr.Message != "artifact evidence payload was invalid" {
 			t.Fatalf("evidence read was not stopped at its limit: %q", publicErr.Message)
-		}
-	})
-	t.Run("workload-zone vault blob", func(t *testing.T) {
-		_, publicErr := serve(t, overLimit(maxDependencyJSONResponseBytes)).fetchWorkloadZoneVaultConfig(context.Background(), runtimeconfig.WorkloadZoneVaultConfigRef{Digest: labeledDigest("ac")})
-		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codeWorkloadZoneVaultUnavailable)
-		if publicErr.Message != "artifact registry workload-zone vault blob was invalid" {
-			t.Fatalf("vault read was not stopped at its limit: %q", publicErr.Message)
 		}
 	})
 	t.Run("admission policy payload", func(t *testing.T) {

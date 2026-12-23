@@ -402,8 +402,7 @@ func TestPrivateReplayConcurrentWinnerClassification(t *testing.T) {
 		// dependencies serve the same signed artifact, while defaults drift.
 		secondService := &Service{
 			cfg: firstService.cfg, resultAuth: firstService.resultAuth,
-			workloadZoneVaultConfigRef: firstService.workloadZoneVaultConfigRef,
-			arsClient:                  firstService.arsClient, egsClient: firstService.egsClient,
+			arsClient: firstService.arsClient, egsClient: firstService.egsClient,
 			trustModelVerifier:       firstService.trustModelVerifier,
 			provenanceVerifier:       firstService.provenanceVerifier,
 			nomadClient:              firstService.nomadClient,

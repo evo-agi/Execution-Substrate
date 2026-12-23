@@ -6,7 +6,6 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"io"
 	"log"
@@ -25,7 +24,6 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/internal/contracts/evidence"
-	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
 func TestResolvedExecutionAdmissionSnapshotDeepCopiesAndPreservesCollectionPresence(t *testing.T) {
@@ -107,9 +105,7 @@ func TestResolvedExecutionPrivateValuesFormatAsOneFixedRedaction(t *testing.T) {
 		submitConfigSnapshot{}, &submitConfigSnapshot{},
 		resolvedTaskResources{}, &resolvedTaskResources{},
 		resolvedRuntimeProfile{}, &resolvedRuntimeProfile{},
-		resolvedWorkloadVaultPlan{}, &resolvedWorkloadVaultPlan{},
 		resolvedMountPlan{}, &resolvedMountPlan{},
-		resolvedRuntimeMountInputs{}, &resolvedRuntimeMountInputs{},
 		resolvedRuntimeCommand{}, &resolvedRuntimeCommand{},
 		resolvedRestartPolicy{}, &resolvedRestartPolicy{},
 		resolvedReschedulePolicy{}, &resolvedReschedulePolicy{},
@@ -117,7 +113,6 @@ func TestResolvedExecutionPrivateValuesFormatAsOneFixedRedaction(t *testing.T) {
 		resolvedAuthorityPlan{}, &resolvedAuthorityPlan{},
 		resolvedPlanFacts{}, &resolvedPlanFacts{},
 		plan, &plan,
-		resolvedTrustMaterial{}, &resolvedTrustMaterial{},
 		archive, &archive,
 		entry, &entry,
 		resolvedMaterialFacts{}, &resolvedMaterialFacts{},
@@ -125,8 +120,6 @@ func TestResolvedExecutionPrivateValuesFormatAsOneFixedRedaction(t *testing.T) {
 		host, &host,
 		run, &run,
 		job, &job,
-		executionAuthorityHandoffProjection{}, &executionAuthorityHandoffProjection{},
-		executionAuthorityMetadataProjection{}, &executionAuthorityMetadataProjection{},
 		resolvedExecution{}, &resolvedExecution{},
 	}
 	formats := []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%X", "%20v", "%-20v", "%.3v"}
@@ -163,7 +156,7 @@ func TestResolvedExecutionPlanAndRunProjectionOwnMutableFacts(t *testing.T) {
 		t.Fatal("resolved plan retained mutable mount or job-envelope aliases")
 	}
 
-	host := newHostMaterializationContext(t.TempDir(), t.TempDir(), executionPlatformStateOwner{UID: os.Getuid(), GID: os.Getgid()}, "/run/spire/sockets", "dc1")
+	host := newHostMaterializationContext(t.TempDir(), t.TempDir(), executionPlatformStateOwner{UID: os.Getuid(), GID: os.Getgid()}, "dc1")
 	run := newResolvedRunProjection(plan, host, grantCaller(testGrantCaller), newExecutionLocatorFromRunID("run-0123456789abcdef"))
 	run.runtimeCommand.arguments[2] = "projection-mutation"
 	run.environment["APP_MODE"] = "projection-mutation"
@@ -205,15 +198,9 @@ func TestResolvedExecutionPlanCoversEffectiveCategoriesAndExecutionEnvelope(t *t
 		}},
 		networkAccess: true,
 		authority: resolvedAuthorityPlan{
-			runtimeProfileName:            runtimeProfileDefaultStaticScript,
-			workloadZoneVaultConfigDigest: testWorkloadZoneVaultConfigDigest,
-			trustMaterial: stagedWorkloadTrustMaterial{
-				vaultCACert:       true,
-				workloadTLSBundle: true,
-			},
+			runtimeProfileName: runtimeProfileDefaultStaticScript,
 		},
-		runtimeSupportDigest:     labeledDigest("44"),
-		runtimeIdentityTmpfsSize: 2 << 20,
+		runtimeSupportDigest: labeledDigest("44"),
 		jobEnvelope: resolvedJobEnvelope{
 			jobType:         "batch",
 			groupName:       "group",
@@ -260,8 +247,8 @@ func TestResolvedExecutionPlanCoversEffectiveCategoriesAndExecutionEnvelope(t *t
 	if len(plan.jobEnvelope.securityOptions) != 1 || plan.jobEnvelope.restartPolicy.mode != "fail" || plan.jobEnvelope.reschedulePolicy.delayFunction != "constant" {
 		t.Fatal("resolved plan lost security, restart, or reschedule envelope facts")
 	}
-	if plan.runtimeIdentityTmpfsSize != 2<<20 || plan.runtimeSupportDigest != labeledDigest("44") {
-		t.Fatal("resolved plan lost runtime-identity placement or runtime-support identity")
+	if plan.runtimeSupportDigest != labeledDigest("44") {
+		t.Fatal("resolved plan lost runtime-support identity")
 	}
 	if plan.semanticEnvironment["PLAN_FIELD"] != "plan-value" {
 		t.Fatal("resolved plan retained a mutable environment alias")
@@ -313,12 +300,10 @@ func TestResolvedExecutionTrustAndConfigSnapshotsOwnMutableInputs(t *testing.T) 
 
 	config := esconfig.Config{
 		Execution: esconfig.ExecutionConfig{
-			StagingRootDir:             "/stage-a",
-			ResultsRootDir:             "/results-a",
-			BaseImage:                  "base-a",
-			RuntimeSupportBinary:       "/support-a",
-			SPIREWorkloadAPISocketPath: "/run/spire/a.sock",
-			RuntimeIdentityTmpfsSize:   2 << 20,
+			StagingRootDir:       "/stage-a",
+			ResultsRootDir:       "/results-a",
+			BaseImage:            "base-a",
+			RuntimeSupportBinary: "/support-a",
 		},
 		Nomad: esconfig.NomadConfig{Datacenter: " dc-a "},
 	}
@@ -339,8 +324,6 @@ func TestResolvedExecutionMaterialOwnsBytesBeforeHostMaterialization(t *testing.
 	runtimeSupport := []byte("captured-runtime-support")
 	mountCompressed := []byte("captured-compressed-mount")
 	mountContents := []byte("captured-mount-entry")
-	vaultCA := []byte("captured-vault-ca")
-	combinedTrust := []byte("captured-combined-trust")
 	mounts := []validatedMountArchive{{
 		compressedBytes: mountCompressed,
 		entries: []validatedMountEntry{{
@@ -353,24 +336,20 @@ func TestResolvedExecutionMaterialOwnsBytesBeforeHostMaterialization(t *testing.
 		payloadBytes:        payload,
 		runtimeSupportBytes: runtimeSupport,
 		mounts:              mounts,
-		trust: resolvedTrustMaterial{
-			vaultCACertBytes:       vaultCA,
-			workloadTLSBundleBytes: combinedTrust,
-		},
 	}
 	material, materialErr := newResolvedExecutionMaterial(&facts)
 	if materialErr != nil {
 		t.Fatal("transfer resolved material ownership failed")
 	}
-	if facts.payloadBytes != nil || facts.runtimeSupportBytes != nil || facts.mounts != nil || facts.trust.vaultCACertBytes != nil || facts.trust.workloadTLSBundleBytes != nil {
+	if facts.payloadBytes != nil || facts.runtimeSupportBytes != nil || facts.mounts != nil {
 		t.Fatal("resolved material facts retained ownership after transfer")
 	}
-	if &material.payloadBytes[0] != &payload[0] || &material.runtimeSupportBytes[0] != &runtimeSupport[0] || &material.mounts[0].compressedBytes[0] != &mountCompressed[0] || &material.mounts[0].entries[0].contents[0] != &mountContents[0] || &material.trust.vaultCACertBytes[0] != &vaultCA[0] || &material.trust.workloadTLSBundleBytes[0] != &combinedTrust[0] {
+	if &material.payloadBytes[0] != &payload[0] || &material.runtimeSupportBytes[0] != &runtimeSupport[0] || &material.mounts[0].compressedBytes[0] != &mountCompressed[0] || &material.mounts[0].entries[0].contents[0] != &mountContents[0] {
 		t.Fatal("resolved material transfer introduced an avoidable bulk copy")
 	}
 
 	assertDirectoryEmpty(t, stagingRoot)
-	host := newHostMaterializationContext(stagingRoot, resultsRoot, executionPlatformStateOwner{UID: os.Getuid(), GID: os.Getgid()}, "/run/spire/sockets", "dc1")
+	host := newHostMaterializationContext(stagingRoot, resultsRoot, executionPlatformStateOwner{UID: os.Getuid(), GID: os.Getgid()}, "dc1")
 	run := newResolvedRunProjection(newResolvedExecutionPlan(resolvedPlanFacts{
 		mounts: []resolvedMountPlan{{targetPath: "/execution/mounts/config", readOnly: true}},
 	}), host, grantCaller(testGrantCaller), newExecutionLocatorFromRunID("run-0123456789abcdef"))
@@ -399,14 +378,9 @@ func TestResolvedExecutionMaterialOwnsBytesBeforeHostMaterialization(t *testing.
 	if readMountErr != nil || !bytes.Equal(stagedMount, []byte("captured-mount-entry")) {
 		t.Fatal("materialization did not use captured parsed mount-entry ownership")
 	}
-	stagedVault, readVaultErr := os.ReadFile(stage.layout.workloadVaultCACertStagePath())
-	stagedCombined, readCombinedErr := os.ReadFile(stage.layout.workloadTLSBundleStagePath())
-	if readVaultErr != nil || readCombinedErr != nil || !bytes.Equal(stagedVault, []byte("captured-vault-ca")) || !bytes.Equal(stagedCombined, []byte("captured-combined-trust")) {
-		t.Fatal("materialization did not use captured trust-byte ownership")
-	}
 }
 
-func TestResolvedExecutionPrepareAdmissionRetainsExactVaultReferenceAndAdmittedRequest(t *testing.T) {
+func TestResolvedExecutionPrepareAdmissionRetainsAdmittedRequest(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service, _, _ := newAdmissionTestService(t, fixture)
 	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
@@ -417,42 +391,18 @@ func TestResolvedExecutionPrepareAdmissionRetainsExactVaultReferenceAndAdmittedR
 	request.SchemaVersion = ""
 	request.Invocation.SchemaVersion = ""
 	request.Invocation.Argv = []string{"first"}
-	originalRef := service.workloadZoneVaultConfigRef
-	mutatedDigest := labeledDigest("99")
-
-	service.arsClient = newResolvedPlanDependencyClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/artifacts/" + fixture.discovery.Artifact.ArtifactDigest + "/discovery":
-			writeJSONResponse(t, w, http.StatusOK, fixture.discovery)
-		case "/v1/blobs/" + fixture.discovery.Evidence.Digest + ":json":
-			writeJSONResponse(t, w, http.StatusOK, fixture.evidence)
-		case "/v1/blobs/" + originalRef.Digest + ":json":
-			_, _ = w.Write([]byte(validWorkloadZoneVaultConfigBlob))
-			service.workloadZoneVaultConfigRef.Digest = mutatedDigest
-			service.cfg.RuntimeConfig.WorkloadZoneVaultConfigRef.Digest = mutatedDigest
-		case "/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes":
-			_, _ = w.Write(policyPayload)
-		default:
-			t.Fatalf("prepare reached unexpected ARS path %q", r.URL.Path)
-		}
-	}))
+	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
 
 	prepared, admissionErr := service.prepareAdmission(testCallerContext(), request, admissionIntentPrepare)
 	if admissionErr != nil {
 		t.Fatal("prepare admission failed")
 	}
 	request.Invocation.Argv[0] = "mutated"
-	if prepared.workloadZoneVaultConfigRef.Digest != originalRef.Digest {
-		t.Fatalf("prepared admission lost exact successful Vault ref: got %q want %q", prepared.workloadZoneVaultConfigRef.Digest, originalRef.Digest)
-	}
 	if prepared.admittedRequest.Invocation.Argv[0] != "first" {
 		t.Fatal("prepared admission retained a mutable caller request alias")
 	}
 	if prepared.admittedRequest.SchemaVersion != "v1" || prepared.admittedRequest.Invocation.SchemaVersion != "v1" || request.SchemaVersion != "" || request.Invocation.SchemaVersion != "" {
 		t.Fatal("prepare admission did not default only its owned request snapshot")
-	}
-	if prepared.workloadZoneVaultConfigRef.Digest == service.cfg.RuntimeConfig.WorkloadZoneVaultConfigRef.Digest {
-		t.Fatal("prepared admission re-derived the Vault ref from later mutable config")
 	}
 }
 
@@ -542,11 +492,7 @@ func TestResolvedSubmitLegacyEquivalenceOneNomadRegistrationAndAuthorityRecovery
 	request.TimeoutSeconds = 17
 	request.Resources = nil
 	request.Invocation.Argv = []string{"--flag"}
-	originalVaultRef := service.workloadZoneVaultConfigRef
-	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, func() {
-		service.workloadZoneVaultConfigRef.Digest = labeledDigest("99")
-		service.cfg.RuntimeConfig.WorkloadZoneVaultConfigRef.Digest = labeledDigest("99")
-	}))
+	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
 
 	nomadCalls := 0
 	var submitted resolvedNomadFixture
@@ -569,11 +515,8 @@ func TestResolvedSubmitLegacyEquivalenceOneNomadRegistrationAndAuthorityRecovery
 	if submitted.Job.ID != "exec-"+result.RunID || submitted.Job.Name != submitted.Job.ID || submitted.Job.Type != "batch" || len(submitted.Job.Datacenters) != 1 || submitted.Job.Datacenters[0] != "dc1" {
 		t.Fatal("resolved legacy submit changed the job identity or envelope")
 	}
-	if submitted.Job.Meta["run_id"] != result.RunID || submitted.Job.Meta[executionAuthorityMetadataSchemaKey] != executionAuthorityMetadataSchemaVersion || submitted.Job.Meta[executionAuthorityMetadataRuntimeProfileKey] != runtimeProfileDefaultStaticScript || submitted.Job.Meta[executionAuthorityMetadataWorkloadZoneVaultConfigKey] != originalVaultRef.Digest {
+	if submitted.Job.Meta["run_id"] != result.RunID || submitted.Job.Meta[executionAuthorityMetadataSchemaKey] != executionAuthorityMetadataSchemaVersion || submitted.Job.Meta[executionAuthorityMetadataRuntimeProfileKey] != runtimeProfileDefaultStaticScript {
 		t.Fatal("resolved legacy submit changed job metadata")
-	}
-	if result.AuthorityHandoff.RuntimeConfigRefs.WorkloadZoneVaultConfig.Digest != originalVaultRef.Digest {
-		t.Fatal("resolved legacy submit did not preserve the exact admitted Vault reference")
 	}
 	if len(submitted.Job.TaskGroups) != 1 {
 		t.Fatal("resolved legacy submit changed task-group cardinality")
@@ -589,18 +532,17 @@ func TestResolvedSubmitLegacyEquivalenceOneNomadRegistrationAndAuthorityRecovery
 	if task.Name != "task" || task.Driver != "docker" || task.User != "0:0" || task.Config.Image != "alpine:3.20" || task.Config.Command != executionRuntimeSupportPath || task.Config.Privileged || task.Config.NetworkMode != "bridge" {
 		t.Fatal("resolved legacy submit changed task runtime selection or security posture")
 	}
-	if len(task.Config.SecurityOptions) != 1 || task.Config.SecurityOptions[0] != "no-new-privileges" || len(task.Config.Mounts) != 4 || len(task.Config.Arguments) != 13 || task.Config.Arguments[0] != "supervisor" || task.Config.Arguments[11] != "--" || task.Config.Arguments[12] != "--flag" {
+	if len(task.Config.SecurityOptions) != 1 || task.Config.SecurityOptions[0] != "no-new-privileges" || len(task.Config.Mounts) != 2 || len(task.Config.Arguments) != 14 || task.Config.Arguments[0] != "supervisor" || task.Config.Arguments[11] != "--no-identity" || task.Config.Arguments[12] != "--" || task.Config.Arguments[13] != "--flag" {
 		t.Fatal("resolved legacy submit changed task arguments, security options, or base mounts")
 	}
 	if task.Resources.CPU != defaultSubmitCPU || task.Resources.MemoryMB != defaultSubmitMemoryMB || task.Meta["run_id"] != result.RunID || task.Meta["artifact_digest"] != request.Invocation.ArtifactDigest || task.Meta["derivation_spec_digest"] != request.Invocation.DerivationSpecDigest || task.Meta["output_id"] != request.Invocation.OutputID {
 		t.Fatal("resolved legacy submit changed resources or task metadata")
 	}
-	if task.Environment["APP_MODE"] != "test" || task.Environment["EXEC_RUN_ID"] != result.RunID || task.Environment["SERVICE_ID"] != "execution" || task.Environment["VAULT_ADDR"] != "https://vault.internal:8200" || task.Environment[runtimeIdentityEndpointEnvKey] == "" {
+	if task.Environment["APP_MODE"] != "test" || task.Environment["EXEC_RUN_ID"] != result.RunID || task.Environment["SERVICE_ID"] != "execution" {
 		t.Fatal("resolved legacy submit changed effective environment semantics")
 	}
 	recovered, ok := executionAuthorityHandoffFromSubmittedRuntimeSpec(
-		submitted.Job.Meta[executionAuthorityMetadataRuntimeProfileKey],
-		submitted.Job.Meta[executionAuthorityMetadataWorkloadZoneVaultConfigKey],
+		submitted.Job.Meta,
 		task.Environment,
 	)
 	if !ok || !authorityHandoffsEquivalent(*result.AuthorityHandoff, *recovered) {
@@ -613,11 +555,9 @@ func TestResolvedSubmitLegacyEquivalenceEnvironmentPrecedence(t *testing.T) {
 	semanticEnvironment := resolvedSemanticRuntimeEnvironment(
 		map[string]string{"SHARED": "invocation", "SERVICE_ID": "invocation-service"},
 		labeledDigest("11"),
-		resolvedWorkloadVaultPlan{},
-		stagedWorkloadTrustMaterial{},
 	)
 	plan := newResolvedExecutionPlan(resolvedPlanFacts{semanticEnvironment: semanticEnvironment})
-	host := newHostMaterializationContext("/stage", "/results", owner, "/spire", "dc1")
+	host := newHostMaterializationContext("/stage", "/results", owner, "dc1")
 	environment := newResolvedRunProjection(plan, host, grantCaller(testGrantCaller), newExecutionLocatorFromRunID("run-0123456789abcdef")).environment
 	if environment["SHARED"] != "invocation" || environment["SERVICE_ID"] != "execution" {
 		t.Fatal("resolved environment changed invocation and platform precedence")
@@ -643,7 +583,7 @@ func TestRuntimeSupportMaterialIdentityMatchesCapturedBytes(t *testing.T) {
 	if identity != digestBytes(content) || string(captured) != string(content) {
 		t.Fatal("runtime-support capture changed after source mutation and removal")
 	}
-	host := newHostMaterializationContext(physicalTestTempDir(t), physicalTestTempDir(t), executionPlatformStateOwner{UID: os.Getuid(), GID: os.Getgid()}, "/run/spire/sockets", "dc1")
+	host := newHostMaterializationContext(physicalTestTempDir(t), physicalTestTempDir(t), executionPlatformStateOwner{UID: os.Getuid(), GID: os.Getgid()}, "dc1")
 	run := newResolvedRunProjection(newResolvedExecutionPlan(resolvedPlanFacts{}), host, grantCaller(testGrantCaller), newExecutionLocatorFromRunID("run-0123456789abcdef"))
 	materialFacts := resolvedMaterialFacts{
 		payloadBytes:        []byte("payload"),
@@ -679,32 +619,23 @@ func TestSemanticPlanIsHostInvariantAndHostProjectionIsFinite(t *testing.T) {
 			name:  runtimeProfileDefaultStaticScript,
 			image: "alpine:3.20",
 		},
-		artifactDigest:           labeledDigest("11"),
-		payloadDigest:            labeledDigest("22"),
-		derivationSpecDigest:     labeledDigest("33"),
-		outputID:                 "runtime",
-		runtimeCommand:           newResolvedRuntimeCommand([]string{"first", "second"}, 17),
-		semanticEnvironment:      map[string]string{"CALLER_SEMANTIC": "caller", "PROFILE_SEMANTIC": "profile"},
-		mounts:                   []resolvedMountPlan{{artifactDigest: labeledDigest("55"), targetPath: "/workspace/config", readOnly: true}},
-		networkAccess:            false,
-		runtimeSupportDigest:     labeledDigest("44"),
-		runtimeIdentityTmpfsSize: 2 << 20,
+		artifactDigest:       labeledDigest("11"),
+		payloadDigest:        labeledDigest("22"),
+		derivationSpecDigest: labeledDigest("33"),
+		outputID:             "runtime",
+		runtimeCommand:       newResolvedRuntimeCommand([]string{"first", "second"}, 17),
+		semanticEnvironment:  map[string]string{"CALLER_SEMANTIC": "caller", "PROFILE_SEMANTIC": "profile"},
+		mounts:               []resolvedMountPlan{{artifactDigest: labeledDigest("55"), targetPath: "/workspace/config", readOnly: true}},
+		networkAccess:        false,
+		runtimeSupportDigest: labeledDigest("44"),
 		authority: resolvedAuthorityPlan{
 			runtimeProfileName: runtimeProfileDefaultStaticScript,
-			workloadVault: resolvedWorkloadVaultPlan{
-				mode:        string(esconfig.WorkloadVaultAuthModeVaultIdentityJWT),
-				address:     "https://vault.internal:8200",
-				authMount:   "jwt",
-				authRole:    "execution",
-				jwtAudience: "vault",
-			},
-			workloadZoneVaultConfigDigest: testWorkloadZoneVaultConfigDigest,
 		},
 		jobEnvelope: defaultResolvedJobEnvelope(),
 	}
 	plan := newResolvedExecutionPlan(facts)
 	planBeforeProjection := newResolvedExecutionPlan(facts)
-	baseHost := newHostMaterializationContext("/qualified/a/staging", "/qualified/a/results", executionPlatformStateOwner{UID: 111, GID: 222}, "/qualified/a/spire", "dc-a")
+	baseHost := newHostMaterializationContext("/qualified/a/staging", "/qualified/a/results", executionPlatformStateOwner{UID: 111, GID: 222}, "dc-a")
 	locator := newExecutionLocatorFromRunID("run-0123456789abcdef")
 	providerJob := func(host hostMaterializationContext) any {
 		t.Helper()
@@ -715,19 +646,17 @@ func TestSemanticPlanIsHostInvariantAndHostProjectionIsFinite(t *testing.T) {
 	baseJob := providerJob(baseHost)
 
 	resultsA, err := normalizeSubmitPlacementFacts(submitConfigSnapshot{
-		stagingRootDir:             baseHost.stagingRootDir,
-		resultsRootDir:             "/qualified/a/results",
-		spireWorkloadAPISocketPath: baseHost.spireSourceDir + "/agent.sock",
-		datacenter:                 baseHost.datacenter,
+		stagingRootDir: baseHost.stagingRootDir,
+		resultsRootDir: "/qualified/a/results",
+		datacenter:     baseHost.datacenter,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	resultsB, err := normalizeSubmitPlacementFacts(submitConfigSnapshot{
-		stagingRootDir:             baseHost.stagingRootDir,
-		resultsRootDir:             "/qualified/b/results",
-		spireWorkloadAPISocketPath: baseHost.spireSourceDir + "/agent.sock",
-		datacenter:                 baseHost.datacenter,
+		stagingRootDir: baseHost.stagingRootDir,
+		resultsRootDir: "/qualified/b/results",
+		datacenter:     baseHost.datacenter,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -745,41 +674,35 @@ func TestSemanticPlanIsHostInvariantAndHostProjectionIsFinite(t *testing.T) {
 	}{
 		{
 			name:          "staging root with governed mount",
-			host:          newHostMaterializationContext("/qualified/b/staging", "/qualified/a/results", baseHost.owner, baseHost.spireSourceDir, baseHost.datacenter),
+			host:          newHostMaterializationContext("/qualified/b/staging", "/qualified/a/results", baseHost.owner, baseHost.datacenter),
 			wantHostDiffs: []string{"stagingRootDir"},
 			wantProviderDiffs: []string{
 				"/Job/TaskGroups/0/Tasks/0/Config/mounts/0/source",
 				"/Job/TaskGroups/0/Tasks/0/Config/mounts/1/source",
-				"/Job/TaskGroups/0/Tasks/0/Config/mounts/4/source",
+				"/Job/TaskGroups/0/Tasks/0/Config/mounts/2/source",
 			},
 		},
 		{
 			name:              "owner UID",
-			host:              newHostMaterializationContext(baseHost.stagingRootDir, "/qualified/a/results", executionPlatformStateOwner{UID: 333, GID: baseHost.owner.GID}, baseHost.spireSourceDir, baseHost.datacenter),
+			host:              newHostMaterializationContext(baseHost.stagingRootDir, "/qualified/a/results", executionPlatformStateOwner{UID: 333, GID: baseHost.owner.GID}, baseHost.datacenter),
 			wantHostDiffs:     []string{"owner.UID"},
 			wantProviderDiffs: []string{"/Job/TaskGroups/0/Tasks/0/Env/EXEC_PLATFORM_STATE_OWNER_UID"},
 		},
 		{
 			name:              "owner GID",
-			host:              newHostMaterializationContext(baseHost.stagingRootDir, "/qualified/a/results", executionPlatformStateOwner{UID: baseHost.owner.UID, GID: 444}, baseHost.spireSourceDir, baseHost.datacenter),
+			host:              newHostMaterializationContext(baseHost.stagingRootDir, "/qualified/a/results", executionPlatformStateOwner{UID: baseHost.owner.UID, GID: 444}, baseHost.datacenter),
 			wantHostDiffs:     []string{"owner.GID"},
 			wantProviderDiffs: []string{"/Job/TaskGroups/0/Tasks/0/Env/EXEC_PLATFORM_STATE_OWNER_GID"},
 		},
 		{
-			name:              "SPIRE source",
-			host:              newHostMaterializationContext(baseHost.stagingRootDir, "/qualified/a/results", baseHost.owner, "/qualified/b/spire", baseHost.datacenter),
-			wantHostDiffs:     []string{"spireSourceDir"},
-			wantProviderDiffs: []string{"/Job/TaskGroups/0/Tasks/0/Config/mounts/3/source"},
-		},
-		{
 			name:              "Nomad datacenter",
-			host:              newHostMaterializationContext(baseHost.stagingRootDir, "/qualified/a/results", baseHost.owner, baseHost.spireSourceDir, "dc-b"),
+			host:              newHostMaterializationContext(baseHost.stagingRootDir, "/qualified/a/results", baseHost.owner, "dc-b"),
 			wantHostDiffs:     []string{"datacenter"},
 			wantProviderDiffs: []string{"/Job/Datacenters/0"},
 		},
 		{
 			name:              "results root outside B1 provider binding",
-			host:              newHostMaterializationContext(baseHost.stagingRootDir, resultsB.resultsRootDir, baseHost.owner, baseHost.spireSourceDir, baseHost.datacenter),
+			host:              newHostMaterializationContext(baseHost.stagingRootDir, resultsB.resultsRootDir, baseHost.owner, baseHost.datacenter),
 			wantHostDiffs:     []string{},
 			wantProviderDiffs: []string{},
 			resultsDimension:  true,
@@ -820,9 +743,6 @@ func planHostContextDifferences(first hostMaterializationContext, second hostMat
 	if first.owner.GID != second.owner.GID {
 		differences = append(differences, "owner.GID")
 	}
-	if first.spireSourceDir != second.spireSourceDir {
-		differences = append(differences, "spireSourceDir")
-	}
 	if first.datacenter != second.datacenter {
 		differences = append(differences, "datacenter")
 	}
@@ -845,7 +765,6 @@ func TestQualifiedHostCaptureNormalizesEquivalentConfiguration(t *testing.T) {
 	}
 	service.cfg.Execution.StagingRootDir = "  " + filepath.Join(stagingRoot, "unused", "..") + "  "
 	service.cfg.Execution.ResultsRootDir = "\t" + filepath.Join(resultsRoot, "unused", "..") + "\n"
-	service.cfg.Execution.SPIREWorkloadAPISocketPath = "  /run/spire/sockets/../sockets/agent.sock  "
 	service.cfg.Nomad.Datacenter = "  dc1\t"
 	normalized, normalizedErr := service.resolveExecutionForSubmit(testCallerContext(), fixture.prepareRequest())
 	if normalizedErr != nil {
@@ -863,17 +782,16 @@ func TestQualifiedHostCaptureNormalizesEquivalentConfiguration(t *testing.T) {
 	if !reflect.DeepEqual(canonicalJob, normalizedJob) {
 		t.Fatal("equivalent host configuration changed provider values")
 	}
-	if normalized.host.stagingRootDir != filepath.Clean(stagingRoot) || !filepath.IsAbs(normalized.host.spireSourceDir) || normalized.host.spireSourceDir != "/run/spire/sockets" || normalized.host.datacenter != "dc1" {
+	if normalized.host.stagingRootDir != filepath.Clean(stagingRoot) || normalized.host.datacenter != "dc1" {
 		t.Fatalf("captured host values were not normalized and absolute: %+v", normalized.host)
 	}
 }
 
 func TestQualifiedHostCaptureRejectsEmptyOrRelativeFacts(t *testing.T) {
 	base := submitConfigSnapshot{
-		stagingRootDir:             "/stage",
-		resultsRootDir:             "/results",
-		spireWorkloadAPISocketPath: "/run/spire/agent.sock",
-		datacenter:                 "dc1",
+		stagingRootDir: "/stage",
+		resultsRootDir: "/results",
+		datacenter:     "dc1",
 	}
 	for _, test := range []struct {
 		name   string
@@ -883,8 +801,6 @@ func TestQualifiedHostCaptureRejectsEmptyOrRelativeFacts(t *testing.T) {
 		{"relative staging", func(value *submitConfigSnapshot) { value.stagingRootDir = "stage" }},
 		{"empty results", func(value *submitConfigSnapshot) { value.resultsRootDir = " " }},
 		{"relative results", func(value *submitConfigSnapshot) { value.resultsRootDir = "results" }},
-		{"empty SPIRE socket", func(value *submitConfigSnapshot) { value.spireWorkloadAPISocketPath = " " }},
-		{"relative SPIRE socket", func(value *submitConfigSnapshot) { value.spireWorkloadAPISocketPath = "run/spire/agent.sock" }},
 		{"empty datacenter", func(value *submitConfigSnapshot) { value.datacenter = " \n " }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -931,7 +847,7 @@ func TestPayloadDigestLineageIsDistinctPrivateAndPreEffect(t *testing.T) {
 	if jobErr != nil {
 		t.Fatal(jobErr)
 	}
-	handoffBytes, handoffErr := json.Marshal(buildResolvedExecutionAuthorityHandoff(run.authorityHandoff))
+	handoffBytes, handoffErr := json.Marshal(buildExecutionAuthorityHandoff(run.authority.runtimeProfileName))
 	if handoffErr != nil {
 		t.Fatal(handoffErr)
 	}
@@ -1003,7 +919,6 @@ func TestResolvedMountProvenanceCarriesSignedPayloadDigest(t *testing.T) {
 		"/v1/artifacts/" + fixture.discovery.Artifact.ArtifactDigest + "/discovery": 3,
 		"/v1/blobs/" + fixture.discovery.Evidence.Digest + ":json":                  3,
 		"/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes":                  3,
-		"/v1/blobs/" + testWorkloadZoneVaultConfigDigest + ":json":                  1,
 	} {
 		if readCounts[path] != want {
 			t.Fatalf("source resolver acquisition count for %s = %d, want %d", path, readCounts[path], want)
@@ -1034,27 +949,18 @@ func TestPayloadDigestIsAbsentFromEveryCurrentProfileProjection(t *testing.T) {
 		t.Run(profile.name, func(t *testing.T) {
 			authority := resolvedAuthorityPlan{
 				runtimeProfileName: profile.name,
-				workloadVault: resolvedWorkloadVaultPlan{
-					mode:        string(esconfig.WorkloadVaultAuthModeVaultIdentityJWT),
-					address:     "https://vault.internal:8200",
-					authMount:   "jwt",
-					authRole:    "execution",
-					jwtAudience: "vault",
-				},
-				workloadZoneVaultConfigDigest: testWorkloadZoneVaultConfigDigest,
 			}
 			plan := newResolvedExecutionPlan(resolvedPlanFacts{
-				payloadDigest:            payloadSentinel,
-				runtimeProfile:           profile,
-				runtimeCommand:           newResolvedRuntimeCommand(nil, 0),
-				authority:                authority,
-				runtimeIdentityTmpfsSize: 1 << 20,
-				jobEnvelope:              defaultResolvedJobEnvelope(),
+				payloadDigest:  payloadSentinel,
+				runtimeProfile: profile,
+				runtimeCommand: newResolvedRuntimeCommand(nil, 0),
+				authority:      authority,
+				jobEnvelope:    defaultResolvedJobEnvelope(),
 			})
-			host := newHostMaterializationContext("/stage", "/results", executionPlatformStateOwner{UID: 1, GID: 2}, "/run/spire", "dc1")
+			host := newHostMaterializationContext("/stage", "/results", executionPlatformStateOwner{UID: 1, GID: 2}, "dc1")
 			run := newResolvedRunProjection(plan, host, grantCaller(testGrantCaller), newExecutionLocatorFromRunID("run-0123456789abcdef"))
 			job := buildNomadJobSpec(run.nomadJobProjection(nil))
-			handoff := buildResolvedExecutionAuthorityHandoff(run.authorityHandoff)
+			handoff := buildExecutionAuthorityHandoff(run.authority.runtimeProfileName)
 			receipt := SubmitResult{Success: true, Submitted: true, RunID: run.runID, Status: executionLifecycleStatusSubmitted, AuthorityHandoff: &handoff}
 			publicDTOs := []any{
 				PrepareResult{Success: true},
@@ -1166,20 +1072,12 @@ func TestAuthorityApplicabilityIsStructuralForCurrentProfiles(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			authority := resolvedAuthorityPlan{
 				runtimeProfileName: test.profile.name,
-				workloadVault: resolvedWorkloadVaultPlan{
-					mode:        string(esconfig.WorkloadVaultAuthModeVaultIdentityJWT),
-					address:     "https://vault.internal:8200",
-					authMount:   "jwt",
-					authRole:    "execution",
-					jwtAudience: "vault",
-				},
-				workloadZoneVaultConfigDigest: testWorkloadZoneVaultConfigDigest,
 			}
 			plan := newResolvedExecutionPlan(resolvedPlanFacts{runtimeProfile: test.profile, authority: authority})
-			host := newHostMaterializationContext("/stage", "/results", executionPlatformStateOwner{UID: 1, GID: 2}, "/spire", "dc1")
+			host := newHostMaterializationContext("/stage", "/results", executionPlatformStateOwner{UID: 1, GID: 2}, "dc1")
 			run := newResolvedRunProjection(plan, host, grantCaller(testGrantCaller), newExecutionLocatorFromRunID("run-0123456789abcdef"))
-			handoff := buildResolvedExecutionAuthorityHandoff(run.authorityHandoff)
-			if handoff.AuthorityPath == "" || handoff.RuntimeProfile.Name != test.profile.name || handoff.IdentityHandoff.EndpointURI == "" {
+			handoff := buildExecutionAuthorityHandoff(run.authority.runtimeProfileName)
+			if handoff.AuthorityPath == "" || handoff.RuntimeProfile.Name != test.profile.name || handoff.IdentityHandoff.Mode == "" {
 				t.Fatal("currently admitted profile did not produce an authority handoff")
 			}
 		})
@@ -1222,50 +1120,6 @@ func TestPreSubmissionOperationalCausesUseFixedPublicMessages(t *testing.T) {
 		}))
 		_, publicErr := service.Submit(testCallerContext(), fixture.prepareRequest())
 		assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "derive execution host context failed", marker)
-		assertMarkerAbsentFromLogs(t)
-	})
-
-	t.Run("trust capture", func(t *testing.T) {
-		captured.Reset()
-		service, _, _ := newAdmissionTestService(t, fixture)
-		tlsFixture := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-		certificateDER := tlsFixture.TLS.Certificates[0].Certificate[0]
-		tlsFixture.Close()
-		vaultBlob, err := json.Marshal(runtimeconfig.WorkloadZoneVaultConfigBlob{VaultConfig: runtimeconfig.WorkloadZoneVaultConfig{
-			Address:     "https://vault.internal:8200",
-			AuthMount:   "jwt",
-			AuthRole:    "execution",
-			JWTAudience: "vault",
-			CABundlePEM: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificateDER})),
-		}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("SSL_CERT_FILE", filepath.Join(physicalTestTempDir(t), marker, "missing-ca.pem"))
-		// ES verifies the Vault blob against its configured digest, so the
-		// configuration names the digest of the blob this case serves.
-		vaultBlobDigest := digestBytes(vaultBlob)
-		service.cfg.RuntimeConfig.WorkloadZoneVaultConfigRef.Digest = vaultBlobDigest
-		service.workloadZoneVaultConfigRef = service.cfg.RuntimeConfig.WorkloadZoneVaultConfigRef
-		service.arsClient = newResolvedPlanDependencyClient(t, http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-			switch request.URL.Path {
-			case "/v1/artifacts/" + fixture.discovery.Artifact.ArtifactDigest + "/discovery":
-				writeJSONResponse(t, w, http.StatusOK, fixture.discovery)
-			case "/v1/blobs/" + fixture.discovery.Evidence.Digest + ":json":
-				writeJSONResponse(t, w, http.StatusOK, fixture.evidence)
-			case "/v1/blobs/" + vaultBlobDigest + ":json":
-				_, _ = w.Write(vaultBlob)
-			case "/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes":
-				_, _ = w.Write(policyPayload)
-			default:
-				t.Fatalf("unexpected dependency path %q", request.URL.Path)
-			}
-		}))
-		service.nomadClient = newResolvedPlanNomadClient(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-			t.Fatal("trust-capture failure reached Nomad")
-		}))
-		_, publicErr := service.Submit(testCallerContext(), fixture.prepareRequest())
-		assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "stage workload vault trust material failed", marker)
 		assertMarkerAbsentFromLogs(t)
 	})
 
@@ -1363,7 +1217,7 @@ func TestDefaultProfileLiteralNomadJobAndAuthorityHandoff(t *testing.T) {
 	if !ok {
 		t.Fatal("golden fixture did not expose native owner metadata")
 	}
-	values := planDefaultGoldenTokenValues(result.RunID, stagingRoot, service.cfg.Execution.SPIREWorkloadAPISocketPath, int(stagingStat.Uid), int(stagingStat.Gid))
+	values := planDefaultGoldenTokenValues(result.RunID, stagingRoot, int(stagingStat.Uid), int(stagingStat.Gid))
 	if actualErr := rejectPlanActualGoldenTokens(actualJob); actualErr != nil {
 		t.Fatal(actualErr)
 	}
@@ -1385,7 +1239,7 @@ func TestDefaultProfileLiteralNomadJobAndAuthorityHandoff(t *testing.T) {
 	if actualErr := rejectPlanActualGoldenTokens(actualHandoff); actualErr != nil {
 		t.Fatal(actualErr)
 	}
-	expandedHandoff, expandHandoffErr := expandPlanExpectedGolden(expectedHandoff, planDefaultAuthorityHandoffTokenLedger, values)
+	expandedHandoff, expandHandoffErr := expandPlanExpectedGolden(expectedHandoff, nil, values)
 	if expandHandoffErr != nil {
 		t.Fatal(expandHandoffErr)
 	}
@@ -1397,7 +1251,7 @@ func TestDefaultProfileLiteralNomadJobAndAuthorityHandoff(t *testing.T) {
 }
 
 func TestFullRequestLiteralNomadJobAndAuthorityHandoff(t *testing.T) {
-	if len(fullRequestNomadJobTokenLedger) != 14 || len(fullRequestAuthorityHandoffTokenLedger) != 1 {
+	if len(fullRequestNomadJobTokenLedger) != 10 {
 		t.Fatal("full request golden token occurrence inventory changed")
 	}
 	fixture := newPreparedArtifactFixture(t).withMountTargets(t, "/execution/mounts/config")
@@ -1464,7 +1318,6 @@ func TestFullRequestLiteralNomadJobAndAuthorityHandoff(t *testing.T) {
 		"<STAGING_ROOT>": filepath.Join(stagingRoot, result.RunID),
 		"<UID>":          strconv.Itoa(int(stagingStat.Uid)),
 		"<GID>":          strconv.Itoa(int(stagingStat.Gid)),
-		"<SPIRE_SOURCE>": filepath.Dir(service.cfg.Execution.SPIREWorkloadAPISocketPath),
 	}
 	if err := rejectPlanActualGoldenTokens(actualJob); err != nil {
 		t.Fatal(err)
@@ -1484,13 +1337,13 @@ func TestFullRequestLiteralNomadJobAndAuthorityHandoff(t *testing.T) {
 
 	actualHandoff := planGenericJSON(t, result.AuthorityHandoff)
 	var expectedHandoff any
-	if err := json.Unmarshal([]byte(fullRequestAuthorityHandoffGolden), &expectedHandoff); err != nil {
+	if err := json.Unmarshal([]byte(planDefaultAuthorityHandoffGolden), &expectedHandoff); err != nil {
 		t.Fatal(err)
 	}
 	if err := rejectPlanActualGoldenTokens(actualHandoff); err != nil {
 		t.Fatal(err)
 	}
-	expandedHandoff, err := expandPlanExpectedGolden(expectedHandoff, fullRequestAuthorityHandoffTokenLedger, values)
+	expandedHandoff, err := expandPlanExpectedGolden(expectedHandoff, nil, values)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1511,7 +1364,7 @@ func TestFullRequestLiteralNomadJobAndAuthorityHandoff(t *testing.T) {
 	}{
 		{name: "runtime command", pointer: "/Job/TaskGroups/0/Tasks/0/Config/command", replacement: "/execution/run/platform/not-the-runtime"},
 		{name: "workload environment", pointer: "/Job/TaskGroups/0/Tasks/0/Env/APP_MODE", replacement: "wrong-mode"},
-		{name: "governed mount", pointer: "/Job/TaskGroups/0/Tasks/0/Config/mounts/4/target", replacement: "/execution/mounts/wrong"},
+		{name: "governed mount", pointer: "/Job/TaskGroups/0/Tasks/0/Config/mounts/2/target", replacement: "/execution/mounts/wrong"},
 		{name: "job metadata", pointer: "/Job/TaskGroups/0/Tasks/0/Meta/output_id", replacement: "wrong-output"},
 		{name: "job envelope", pointer: "/Job/Type", replacement: "service"},
 	} {
@@ -1533,8 +1386,8 @@ func TestFullRequestLiteralNomadJobAndAuthorityHandoff(t *testing.T) {
 		replacement any
 	}{
 		{name: "runtime profile identity", pointer: "/runtime_profile/name", replacement: "wrong-profile/v1"},
-		{name: "workload Vault address", pointer: "/workload_vault/address", replacement: "https://wrong.internal:8200"},
-		{name: "workload identity endpoint", pointer: "/identity_handoff/endpoint_uri", replacement: "unix:///wrong/endpoint"},
+		{name: "authority path", pointer: "/authority_path", replacement: "wrong-path"},
+		{name: "identity mode", pointer: "/identity_handoff/mode", replacement: "wrong-mode"},
 	} {
 		t.Run("wrong handoff "+negative.name, func(t *testing.T) {
 			mutatedExpected := planCloneGenericJSON(t, expandedHandoff)
@@ -1552,7 +1405,7 @@ func TestFullRequestLiteralNomadJobAndAuthorityHandoff(t *testing.T) {
 }
 
 func TestLiteralGoldenTokenStrictness(t *testing.T) {
-	values := planDefaultGoldenTokenValues("run-0123456789abcdef", "/stage", "/spire/agent.sock", os.Getuid(), os.Getgid())
+	values := planDefaultGoldenTokenValues("run-0123456789abcdef", "/stage", os.Getuid(), os.Getgid())
 	assertFailure := func(name string, expected any, ledger []planGoldenTokenOccurrence, tokenValues map[string]string, want string) {
 		t.Helper()
 		if _, err := expandPlanExpectedGolden(expected, ledger, tokenValues); err == nil || !strings.Contains(err.Error(), want) {
@@ -1574,7 +1427,7 @@ func TestLiteralGoldenTokenStrictness(t *testing.T) {
 }
 
 func TestLiteralGoldenTokenObjectKeys(t *testing.T) {
-	values := planDefaultGoldenTokenValues("run-0123456789abcdef", "/stage", "/spire/agent.sock", 1, 2)
+	values := planDefaultGoldenTokenValues("run-0123456789abcdef", "/stage", 1, 2)
 	assertActualRejected := func(name string, actual any, want string) {
 		t.Helper()
 		before := planCloneGenericJSON(t, actual)
@@ -1693,7 +1546,7 @@ func TestLiteralGoldenPointerOwnershipHandlesEqualAndOverlappingValues(t *testin
 				{token: "<RUN_ID>", pointer: "/run", template: "<RUN_ID>"},
 				{token: "<JOB_ID>", pointer: "/job", template: "<JOB_ID>"},
 			}
-			values := planDefaultGoldenTokenValues("unused", "/stage", "/spire/agent.sock", 1, 2)
+			values := planDefaultGoldenTokenValues("unused", "/stage", 1, 2)
 			for token, value := range test.values {
 				values[token] = value
 			}
@@ -1713,7 +1566,7 @@ func TestLiteralGoldenRejectsMateriallyWrongLeaves(t *testing.T) {
 	if err := json.Unmarshal([]byte(planDefaultNomadJobGolden), &literal); err != nil {
 		t.Fatal(err)
 	}
-	values := planDefaultGoldenTokenValues("run-0123456789abcdef", "/stage", "/run/spire/agent.sock", 1, 2)
+	values := planDefaultGoldenTokenValues("run-0123456789abcdef", "/stage", 1, 2)
 	expected, err := expandPlanExpectedGolden(literal, planDefaultNomadJobTokenLedger, values)
 	if err != nil {
 		t.Fatal(err)
@@ -1725,7 +1578,7 @@ func TestLiteralGoldenRejectsMateriallyWrongLeaves(t *testing.T) {
 	}{
 		{"command", "/Job/TaskGroups/0/Tasks/0/Config/command", "/wrong-command"},
 		{"environment", "/Job/TaskGroups/0/Tasks/0/Env/SERVICE_ID", "wrong-service"},
-		{"mount", "/Job/TaskGroups/0/Tasks/0/Config/mounts/3/target", "/wrong-mount"},
+		{"mount", "/Job/TaskGroups/0/Tasks/0/Config/mounts/1/target", "/wrong-mount"},
 		{"metadata", "/Job/Meta/execution_substrate.authority_handoff.schema", "wrong-schema"},
 		{"envelope", "/Job/Type", "service"},
 	} {
@@ -1748,7 +1601,7 @@ type planGoldenTokenOccurrence struct {
 	template string
 }
 
-var planGoldenTokens = []string{"<RUN_ID>", "<JOB_ID>", "<STAGING_ROOT>", "<UID>", "<GID>", "<SPIRE_SOURCE>"}
+var planGoldenTokens = []string{"<RUN_ID>", "<JOB_ID>", "<STAGING_ROOT>", "<UID>", "<GID>"}
 
 var planDefaultNomadJobTokenLedger = []planGoldenTokenOccurrence{
 	{token: "<JOB_ID>", pointer: "/Job/ID", template: "<JOB_ID>"},
@@ -1756,49 +1609,32 @@ var planDefaultNomadJobTokenLedger = []planGoldenTokenOccurrence{
 	{token: "<RUN_ID>", pointer: "/Job/Meta/run_id", template: "<RUN_ID>"},
 	{token: "<STAGING_ROOT>", pointer: "/Job/TaskGroups/0/Tasks/0/Config/mounts/0/source", template: "<STAGING_ROOT>/payload"},
 	{token: "<STAGING_ROOT>", pointer: "/Job/TaskGroups/0/Tasks/0/Config/mounts/1/source", template: "<STAGING_ROOT>/run"},
-	{token: "<RUN_ID>", pointer: "/Job/TaskGroups/0/Tasks/0/Config/mounts/2/target", template: "/run/es-runtime-identity/<RUN_ID>"},
-	{token: "<SPIRE_SOURCE>", pointer: "/Job/TaskGroups/0/Tasks/0/Config/mounts/3/source", template: "<SPIRE_SOURCE>"},
-	{token: "<RUN_ID>", pointer: "/Job/TaskGroups/0/Tasks/0/Config/mounts/3/target", template: "/run/es-runtime-identity/<RUN_ID>/internal/source"},
 	{token: "<GID>", pointer: "/Job/TaskGroups/0/Tasks/0/Env/EXEC_PLATFORM_STATE_OWNER_GID", template: "<GID>"},
 	{token: "<UID>", pointer: "/Job/TaskGroups/0/Tasks/0/Env/EXEC_PLATFORM_STATE_OWNER_UID", template: "<UID>"},
 	{token: "<RUN_ID>", pointer: "/Job/TaskGroups/0/Tasks/0/Env/EXEC_RUN_ID", template: "<RUN_ID>"},
-	{token: "<RUN_ID>", pointer: "/Job/TaskGroups/0/Tasks/0/Env/EXEC_WORKLOAD_IDENTITY_ENDPOINT", template: "unix:///run/es-runtime-identity/<RUN_ID>/endpoint"},
 	{token: "<RUN_ID>", pointer: "/Job/TaskGroups/0/Tasks/0/Meta/run_id", template: "<RUN_ID>"},
-}
-
-var planDefaultAuthorityHandoffTokenLedger = []planGoldenTokenOccurrence{
-	{token: "<RUN_ID>", pointer: "/identity_handoff/endpoint_uri", template: "unix:///run/es-runtime-identity/<RUN_ID>/endpoint"},
 }
 
 var fullRequestNomadJobTokenLedger = []planGoldenTokenOccurrence{
 	{token: "<JOB_ID>", pointer: "/Job/ID", template: "<JOB_ID>"},
 	{token: "<JOB_ID>", pointer: "/Job/Name", template: "<JOB_ID>"},
 	{token: "<RUN_ID>", pointer: "/Job/Meta/run_id", template: "<RUN_ID>"},
-	{token: "<RUN_ID>", pointer: "/Job/TaskGroups/0/Tasks/0/Config/mounts/2/target", template: "/run/es-runtime-identity/<RUN_ID>"},
-	{token: "<RUN_ID>", pointer: "/Job/TaskGroups/0/Tasks/0/Config/mounts/3/target", template: "/run/es-runtime-identity/<RUN_ID>/internal/source"},
 	{token: "<RUN_ID>", pointer: "/Job/TaskGroups/0/Tasks/0/Env/EXEC_RUN_ID", template: "<RUN_ID>"},
-	{token: "<RUN_ID>", pointer: "/Job/TaskGroups/0/Tasks/0/Env/EXEC_WORKLOAD_IDENTITY_ENDPOINT", template: "unix:///run/es-runtime-identity/<RUN_ID>/endpoint"},
 	{token: "<RUN_ID>", pointer: "/Job/TaskGroups/0/Tasks/0/Meta/run_id", template: "<RUN_ID>"},
 	{token: "<STAGING_ROOT>", pointer: "/Job/TaskGroups/0/Tasks/0/Config/mounts/0/source", template: "<STAGING_ROOT>/payload"},
 	{token: "<STAGING_ROOT>", pointer: "/Job/TaskGroups/0/Tasks/0/Config/mounts/1/source", template: "<STAGING_ROOT>/run"},
-	{token: "<STAGING_ROOT>", pointer: "/Job/TaskGroups/0/Tasks/0/Config/mounts/4/source", template: "<STAGING_ROOT>/mounts/00/contents"},
-	{token: "<SPIRE_SOURCE>", pointer: "/Job/TaskGroups/0/Tasks/0/Config/mounts/3/source", template: "<SPIRE_SOURCE>"},
+	{token: "<STAGING_ROOT>", pointer: "/Job/TaskGroups/0/Tasks/0/Config/mounts/2/source", template: "<STAGING_ROOT>/mounts/00/contents"},
 	{token: "<UID>", pointer: "/Job/TaskGroups/0/Tasks/0/Env/EXEC_PLATFORM_STATE_OWNER_UID", template: "<UID>"},
 	{token: "<GID>", pointer: "/Job/TaskGroups/0/Tasks/0/Env/EXEC_PLATFORM_STATE_OWNER_GID", template: "<GID>"},
 }
 
-var fullRequestAuthorityHandoffTokenLedger = []planGoldenTokenOccurrence{
-	{token: "<RUN_ID>", pointer: "/identity_handoff/endpoint_uri", template: "unix:///run/es-runtime-identity/<RUN_ID>/endpoint"},
-}
-
-func planDefaultGoldenTokenValues(runID string, stagingRoot string, spireSocketPath string, ownerUID int, ownerGID int) map[string]string {
+func planDefaultGoldenTokenValues(runID string, stagingRoot string, ownerUID int, ownerGID int) map[string]string {
 	return map[string]string{
 		"<JOB_ID>":       "exec-" + runID,
 		"<RUN_ID>":       runID,
 		"<STAGING_ROOT>": filepath.Join(stagingRoot, runID),
 		"<UID>":          strconv.Itoa(ownerUID),
 		"<GID>":          strconv.Itoa(ownerGID),
-		"<SPIRE_SOURCE>": filepath.Dir(spireSocketPath),
 	}
 }
 
@@ -2162,7 +1998,6 @@ const planDefaultNomadJobGolden = `{
     "Meta": {
       "execution_substrate.authority_handoff.runtime_profile": "static-script/default",
       "execution_substrate.authority_handoff.schema": "v1",
-      "execution_substrate.authority_handoff.workload_zone_vault_config_digest": "sha256:5b095c7783ea05fa76caada31d6d2cb1206319b8e25df18da447e455a98c0ff4",
       "execution_substrate.run_submitter": "spiffe://execution.internal/operator/local",
       "run_id": "<RUN_ID>"
     },
@@ -2200,6 +2035,7 @@ const planDefaultNomadJobGolden = `{
                 "/execution/run/work/entrypoint",
                 "--timeout-seconds",
                 "0",
+                "--no-identity",
                 "--"
               ],
               "command": "/execution/run/platform/es-runtime-support",
@@ -2216,20 +2052,6 @@ const planDefaultNomadJobGolden = `{
                   "source": "<STAGING_ROOT>/run",
                   "target": "/execution/run",
                   "type": "bind"
-                },
-                {
-                  "readonly": false,
-                  "target": "/run/es-runtime-identity/<RUN_ID>",
-                  "tmpfs_options": {
-                    "size": 1048576
-                  },
-                  "type": "tmpfs"
-                },
-                {
-                  "readonly": true,
-                  "source": "<SPIRE_SOURCE>",
-                  "target": "/run/es-runtime-identity/<RUN_ID>/internal/source",
-                  "type": "bind"
                 }
               ],
               "network_mode": "none",
@@ -2245,14 +2067,8 @@ const planDefaultNomadJobGolden = `{
               "EXEC_PLATFORM_STATE_OWNER_SCHEMA": "v1",
               "EXEC_PLATFORM_STATE_OWNER_UID": "<UID>",
               "EXEC_RUN_ID": "<RUN_ID>",
-              "EXEC_WORKLOAD_IDENTITY_ENDPOINT": "unix:///run/es-runtime-identity/<RUN_ID>/endpoint",
-              "EXEC_WORKLOAD_VAULT_AUTH_MODE": "vault_identity_jwt",
-              "EXEC_WORKLOAD_VAULT_AUTH_MOUNT": "jwt",
-              "EXEC_WORKLOAD_VAULT_AUTH_ROLE": "execution",
-              "EXEC_WORKLOAD_VAULT_JWT_AUDIENCE": "vault",
               "EXEC_WORK_DIR": "/execution/run/work",
-              "SERVICE_ID": "execution",
-              "VAULT_ADDR": "https://vault.internal:8200"
+              "SERVICE_ID": "execution"
             },
             "Meta": {
               "artifact_digest": "sha256:b554ce19bbdfe2eb13af4d3abc3835e2dbccd0a88a88bc955389cda952c70776",
@@ -2275,34 +2091,17 @@ const planDefaultNomadJobGolden = `{
 }`
 
 const planDefaultAuthorityHandoffGolden = `{
-  "authority_path": "workload_identity_endpoint/workload_vault",
+  "authority_path": "none",
   "evidence": {
     "identity_handoff": "submitted_runtime_environment",
-    "runtime_config_refs": "submitted_runtime_metadata",
     "runtime_profile": "es_selected_runtime_profile",
-    "source": "submitted_runtime_spec",
-    "workload_vault": "submitted_runtime_environment"
+    "source": "submitted_runtime_spec"
   },
   "identity_handoff": {
-    "endpoint_env": "EXEC_WORKLOAD_IDENTITY_ENDPOINT",
-    "endpoint_uri": "unix:///run/es-runtime-identity/<RUN_ID>/endpoint",
-    "jwt_svid_target": "workload_vault",
-    "mode": "workload_identity_endpoint"
-  },
-  "runtime_config_refs": {
-    "workload_zone_vault_config": {
-      "digest": "sha256:5b095c7783ea05fa76caada31d6d2cb1206319b8e25df18da447e455a98c0ff4"
-    }
+    "mode": "none"
   },
   "runtime_profile": {
     "name": "static-script/default"
-  },
-  "workload_vault": {
-    "address": "https://vault.internal:8200",
-    "auth_mode": "vault_identity_jwt",
-    "auth_mount": "jwt",
-    "auth_role": "execution",
-    "jwt_audience": "vault"
   }
 }`
 
@@ -2315,7 +2114,6 @@ const fullRequestNomadJobGolden = `{
     "Meta": {
       "execution_substrate.authority_handoff.runtime_profile": "static-script/default",
       "execution_substrate.authority_handoff.schema": "v1",
-      "execution_substrate.authority_handoff.workload_zone_vault_config_digest": "sha256:5b095c7783ea05fa76caada31d6d2cb1206319b8e25df18da447e455a98c0ff4",
       "execution_substrate.run_submitter": "spiffe://execution.internal/operator/local",
       "run_id": "<RUN_ID>"
     },
@@ -2353,6 +2151,7 @@ const fullRequestNomadJobGolden = `{
                 "/execution/run/work/entrypoint",
                 "--timeout-seconds",
                 "17",
+                "--no-identity",
                 "--",
                 "--input",
                 "two words"
@@ -2370,20 +2169,6 @@ const fullRequestNomadJobGolden = `{
                   "readonly": false,
                   "source": "<STAGING_ROOT>/run",
                   "target": "/execution/run",
-                  "type": "bind"
-                },
-                {
-                  "readonly": false,
-                  "target": "/run/es-runtime-identity/<RUN_ID>",
-                  "tmpfs_options": {
-                    "size": 1048576
-                  },
-                  "type": "tmpfs"
-                },
-                {
-                  "readonly": true,
-                  "source": "<SPIRE_SOURCE>",
-                  "target": "/run/es-runtime-identity/<RUN_ID>/internal/source",
                   "type": "bind"
                 },
                 {
@@ -2407,14 +2192,8 @@ const fullRequestNomadJobGolden = `{
               "EXEC_PLATFORM_STATE_OWNER_SCHEMA": "v1",
               "EXEC_PLATFORM_STATE_OWNER_UID": "<UID>",
               "EXEC_RUN_ID": "<RUN_ID>",
-              "EXEC_WORKLOAD_IDENTITY_ENDPOINT": "unix:///run/es-runtime-identity/<RUN_ID>/endpoint",
-              "EXEC_WORKLOAD_VAULT_AUTH_MODE": "vault_identity_jwt",
-              "EXEC_WORKLOAD_VAULT_AUTH_MOUNT": "jwt",
-              "EXEC_WORKLOAD_VAULT_AUTH_ROLE": "execution",
-              "EXEC_WORKLOAD_VAULT_JWT_AUDIENCE": "vault",
               "EXEC_WORK_DIR": "/execution/run/work",
-              "SERVICE_ID": "execution",
-              "VAULT_ADDR": "https://vault.internal:8200"
+              "SERVICE_ID": "execution"
             },
             "Meta": {
               "artifact_digest": "sha256:b554ce19bbdfe2eb13af4d3abc3835e2dbccd0a88a88bc955389cda952c70776",
@@ -2434,38 +2213,6 @@ const fullRequestNomadJobGolden = `{
       }
     ],
     "Type": "batch"
-  }
-}`
-
-const fullRequestAuthorityHandoffGolden = `{
-  "authority_path": "workload_identity_endpoint/workload_vault",
-  "evidence": {
-    "identity_handoff": "submitted_runtime_environment",
-    "runtime_config_refs": "submitted_runtime_metadata",
-    "runtime_profile": "es_selected_runtime_profile",
-    "source": "submitted_runtime_spec",
-    "workload_vault": "submitted_runtime_environment"
-  },
-  "identity_handoff": {
-    "endpoint_env": "EXEC_WORKLOAD_IDENTITY_ENDPOINT",
-    "endpoint_uri": "unix:///run/es-runtime-identity/<RUN_ID>/endpoint",
-    "jwt_svid_target": "workload_vault",
-    "mode": "workload_identity_endpoint"
-  },
-  "runtime_config_refs": {
-    "workload_zone_vault_config": {
-      "digest": "sha256:5b095c7783ea05fa76caada31d6d2cb1206319b8e25df18da447e455a98c0ff4"
-    }
-  },
-  "runtime_profile": {
-    "name": "static-script/default"
-  },
-  "workload_vault": {
-    "address": "https://vault.internal:8200",
-    "auth_mode": "vault_identity_jwt",
-    "auth_mount": "jwt",
-    "auth_role": "execution",
-    "jwt_audience": "vault"
   }
 }`
 
@@ -2510,7 +2257,7 @@ func newResolvedPlanNomadClient(t *testing.T, handler http.Handler) *nomadClient
 	}
 }
 
-func resolvedPlanArtifactHandler(t *testing.T, fixture preparedArtifactFixture, policyPayload []byte, vaultHook func()) http.Handler {
+func resolvedPlanArtifactHandler(t *testing.T, fixture preparedArtifactFixture, policyPayload []byte, evidenceHook func()) http.Handler {
 	t.Helper()
 	return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
@@ -2518,10 +2265,8 @@ func resolvedPlanArtifactHandler(t *testing.T, fixture preparedArtifactFixture, 
 			writeJSONResponse(t, w, http.StatusOK, fixture.discovery)
 		case "/v1/blobs/" + fixture.discovery.Evidence.Digest + ":json":
 			writeJSONResponse(t, w, http.StatusOK, fixture.evidence)
-		case "/v1/blobs/" + testWorkloadZoneVaultConfigDigest + ":json":
-			_, _ = w.Write([]byte(validWorkloadZoneVaultConfigBlob))
-			if vaultHook != nil {
-				vaultHook()
+			if evidenceHook != nil {
+				evidenceHook()
 			}
 		case "/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes":
 			_, _ = w.Write(policyPayload)
@@ -2595,7 +2340,7 @@ func TestSubmitUsesSingleCapturedPlacementSnapshot(t *testing.T) {
 	fixture = fixture.withPayload(t, policyPayload)
 	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
 	request := fixture.prepareRequest()
-	// The successful Vault read occurs before the resolver's configuration
+	// The evidence is read before the resolver's configuration
 	// snapshot. An independent Submit results-root read sees the earlier value.
 	service.cfg.Execution.ResultsRootDir = "relative/pre-capture-results-root"
 	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, func() {

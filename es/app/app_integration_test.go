@@ -40,7 +40,6 @@ import (
 	"execution-substrate/es/controlstate"
 	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/contracts/evidence"
-	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
 func TestPrepareFlowReturnsBoundedPreflightSuccess(t *testing.T) {

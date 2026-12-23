@@ -56,7 +56,7 @@ type jsonFieldRecord struct {
 	nested    string
 }
 
-// These 79 records are direct test-owned truth for current public execution
+// These 55 records are direct test-owned truth for current public execution
 // request, Submit/lifecycle/cancel, and error JSON. PrepareResult's single
 // success key remains owned by the existing endpoint behavior tests. Opaque
 // Logs and result-bundle payload bytes are also intentionally absent: their
@@ -104,30 +104,12 @@ var publicJSONFieldRecords = []jsonFieldRecord{
 	{"ExecutionAuthorityHandoff", "AuthorityPath", "string", "authority_path", "authority_path", false, ""},
 	{"ExecutionAuthorityHandoff", "RuntimeProfile", "admission.ExecutionAuthorityRuntimeProfile", "runtime_profile", "runtime_profile", false, "ExecutionAuthorityRuntimeProfile"},
 	{"ExecutionAuthorityHandoff", "IdentityHandoff", "admission.ExecutionAuthorityIdentityHandoff", "identity_handoff", "identity_handoff", false, "ExecutionAuthorityIdentityHandoff"},
-	{"ExecutionAuthorityHandoff", "WorkloadVault", "admission.ExecutionAuthorityWorkloadVault", "workload_vault", "workload_vault,omitzero", true, "ExecutionAuthorityWorkloadVault"},
-	{"ExecutionAuthorityHandoff", "RuntimeConfigRefs", "admission.ExecutionAuthorityRuntimeConfigRefs", "runtime_config_refs", "runtime_config_refs,omitzero", true, "ExecutionAuthorityRuntimeConfigRefs"},
 	{"ExecutionAuthorityHandoff", "Evidence", "admission.ExecutionAuthorityEvidence", "evidence", "evidence", false, "ExecutionAuthorityEvidence"},
 	{"ExecutionAuthorityRuntimeProfile", "Name", "string", "name", "name", false, ""},
 	{"ExecutionAuthorityIdentityHandoff", "Mode", "string", "mode", "mode", false, ""},
-	{"ExecutionAuthorityIdentityHandoff", "EndpointEnv", "string", "endpoint_env", "endpoint_env,omitempty", true, ""},
-	{"ExecutionAuthorityIdentityHandoff", "EndpointURI", "string", "endpoint_uri", "endpoint_uri,omitempty", true, ""},
-	{"ExecutionAuthorityIdentityHandoff", "JWTSVIDTarget", "string", "jwt_svid_target", "jwt_svid_target,omitempty", true, ""},
-	{"ExecutionAuthorityWorkloadVault", "AuthMode", "string", "auth_mode", "auth_mode", false, ""},
-	{"ExecutionAuthorityWorkloadVault", "Address", "string", "address", "address", false, ""},
-	{"ExecutionAuthorityWorkloadVault", "AuthMount", "string", "auth_mount", "auth_mount", false, ""},
-	{"ExecutionAuthorityWorkloadVault", "AuthRole", "string", "auth_role", "auth_role", false, ""},
-	{"ExecutionAuthorityWorkloadVault", "JWTAudience", "string", "jwt_audience", "jwt_audience", false, ""},
-	{"ExecutionAuthorityWorkloadVault", "CACertEnv", "string", "ca_cert_env", "ca_cert_env,omitempty", true, ""},
-	{"ExecutionAuthorityWorkloadVault", "CACertPath", "string", "ca_cert_path", "ca_cert_path,omitempty", true, ""},
-	{"ExecutionAuthorityWorkloadVault", "TLSBundleEnv", "string", "tls_bundle_env", "tls_bundle_env,omitempty", true, ""},
-	{"ExecutionAuthorityWorkloadVault", "TLSBundlePath", "string", "tls_bundle_path", "tls_bundle_path,omitempty", true, ""},
-	{"ExecutionAuthorityRuntimeConfigRefs", "WorkloadZoneVaultConfig", "admission.ExecutionAuthorityRuntimeConfigRef", "workload_zone_vault_config", "workload_zone_vault_config", false, "ExecutionAuthorityRuntimeConfigRef"},
-	{"ExecutionAuthorityRuntimeConfigRef", "Digest", "string", "digest", "digest", false, ""},
 	{"ExecutionAuthorityEvidence", "Source", "string", "source", "source", false, ""},
 	{"ExecutionAuthorityEvidence", "RuntimeProfile", "string", "runtime_profile", "runtime_profile", false, ""},
 	{"ExecutionAuthorityEvidence", "IdentityHandoff", "string", "identity_handoff", "identity_handoff", false, ""},
-	{"ExecutionAuthorityEvidence", "WorkloadVault", "string", "workload_vault", "workload_vault,omitempty", true, ""},
-	{"ExecutionAuthorityEvidence", "RuntimeConfigRefs", "string", "runtime_config_refs", "runtime_config_refs,omitempty", true, ""},
 	{"ExecutionCancelResult", "Success", "bool", "success", "success", false, ""},
 	{"ExecutionCancelResult", "RunID", "string", "run_id", "run_id", false, ""},
 	{"ExecutionCancelResult", "Status", "string", "status", "status", false, ""},
@@ -138,24 +120,21 @@ var publicJSONFieldRecords = []jsonFieldRecord{
 }
 
 var publicJSONOwners = map[string]reflect.Type{
-	"PrepareRequest":                      reflect.TypeOf(PrepareRequest{}),
-	"ArtifactInvocation":                  reflect.TypeOf(ArtifactInvocation{}),
-	"ExecutionResources":                  reflect.TypeOf(ExecutionResources{}),
-	"RuntimeMount":                        reflect.TypeOf(RuntimeMount{}),
-	"MountSource":                         reflect.TypeOf(MountSource{}),
-	"SubmitResult":                        reflect.TypeOf(SubmitResult{}),
-	"ExecutionStatusResult":               reflect.TypeOf(ExecutionStatusResult{}),
-	"LifecycleProjection":                 reflect.TypeOf(LifecycleProjection{}),
-	"ExecutionOutcomeEvidence":            reflect.TypeOf(ExecutionOutcomeEvidence{}),
-	"ExecutionAuthorityHandoff":           reflect.TypeOf(ExecutionAuthorityHandoff{}),
-	"ExecutionAuthorityRuntimeProfile":    reflect.TypeOf(ExecutionAuthorityRuntimeProfile{}),
-	"ExecutionAuthorityIdentityHandoff":   reflect.TypeOf(ExecutionAuthorityIdentityHandoff{}),
-	"ExecutionAuthorityWorkloadVault":     reflect.TypeOf(ExecutionAuthorityWorkloadVault{}),
-	"ExecutionAuthorityRuntimeConfigRefs": reflect.TypeOf(ExecutionAuthorityRuntimeConfigRefs{}),
-	"ExecutionAuthorityRuntimeConfigRef":  reflect.TypeOf(ExecutionAuthorityRuntimeConfigRef{}),
-	"ExecutionAuthorityEvidence":          reflect.TypeOf(ExecutionAuthorityEvidence{}),
-	"ExecutionCancelResult":               reflect.TypeOf(ExecutionCancelResult{}),
-	"ErrorResponse":                       reflect.TypeOf(ErrorResponse{}),
+	"PrepareRequest":                    reflect.TypeOf(PrepareRequest{}),
+	"ArtifactInvocation":                reflect.TypeOf(ArtifactInvocation{}),
+	"ExecutionResources":                reflect.TypeOf(ExecutionResources{}),
+	"RuntimeMount":                      reflect.TypeOf(RuntimeMount{}),
+	"MountSource":                       reflect.TypeOf(MountSource{}),
+	"SubmitResult":                      reflect.TypeOf(SubmitResult{}),
+	"ExecutionStatusResult":             reflect.TypeOf(ExecutionStatusResult{}),
+	"LifecycleProjection":               reflect.TypeOf(LifecycleProjection{}),
+	"ExecutionOutcomeEvidence":          reflect.TypeOf(ExecutionOutcomeEvidence{}),
+	"ExecutionAuthorityHandoff":         reflect.TypeOf(ExecutionAuthorityHandoff{}),
+	"ExecutionAuthorityRuntimeProfile":  reflect.TypeOf(ExecutionAuthorityRuntimeProfile{}),
+	"ExecutionAuthorityIdentityHandoff": reflect.TypeOf(ExecutionAuthorityIdentityHandoff{}),
+	"ExecutionAuthorityEvidence":        reflect.TypeOf(ExecutionAuthorityEvidence{}),
+	"ExecutionCancelResult":             reflect.TypeOf(ExecutionCancelResult{}),
+	"ErrorResponse":                     reflect.TypeOf(ErrorResponse{}),
 }
 
 // These 20 records freeze only the eight Nomad response/decode structs and
