@@ -13,7 +13,9 @@
 //
 // A check looks at the path once, before the service opens it. That is
 // enough because of what it refuses: on an accepted path only root and the
-// service's user can put something else there afterwards.
+// service's user can put something else there afterwards, as long as what
+// is there stays. The sticky bit keeps others from replacing what exists;
+// once root or the service's user removes it, anyone can make it again.
 package pathtrust
 
 import (
@@ -31,7 +33,7 @@ type Service string
 // Path is one path that a service trusts.
 type Path struct {
 	// Name is what a refusal calls the path: the field of the config that
-	// holds it, such as "tls.key_file".
+	// holds it, such as "tls.key_file", or where else it comes from.
 	Name string
 	// Value is the path exactly as the service opens it.
 	Value string
@@ -92,21 +94,29 @@ func (s Service) check(p Path) error {
 		if !mode.IsRegular() {
 			return refuse("%s %s is not a regular file: name a regular file", p.Name, p.Value)
 		}
-		// Whoever owns a file in a folder with the sticky bit can replace it.
-		// Elsewhere only the folder's owner can, and CheckAbove judges that
-		// one. A file's owner is not judged there: in supported-local, ES
-		// runs as root in its container and reads the operator's files.
-		folder, err := os.Lstat(filepath.Dir(p.Value))
-		if err != nil {
-			return fmt.Errorf("check %s: %w", p.Name, err)
+		// Whoever owns a file can change it. ES that runs as root is the one
+		// exception: in supported-local it reads the files of the operator,
+		// whom it does not know, and the launcher has judged them on the
+		// host. Even then it judges the owner of a file that lies directly
+		// in a folder others can write, who can also put another one there.
+		judged := s != "ES" || os.Geteuid() != 0
+		if !judged {
+			folder, err := os.Lstat(filepath.Dir(p.Value))
+			if err != nil {
+				return fmt.Errorf("check %s: %w", p.Name, err)
+			}
+			judged = groupOrOthersCanWrite(folder.Mode())
 		}
-		if groupOrOthersCanWrite(folder.Mode()) {
+		if judged {
 			if err := s.checkOwner(p.Name, p.Value, info); err != nil {
 				return err
 			}
 		}
 	}
 	if groupOrOthersCanWrite(mode) {
+		if p.Folder && mode&fs.ModeSticky != 0 {
+			return refuse("%s %s is a folder that other users can write, and its sticky bit does not protect the state in it: name a folder that other users cannot write", p.Name, p.Value)
+		}
 		return refuse("%s %s has mode %04o: remove its group and other write permission (chmod go-w)", p.Name, p.Value, mode.Perm())
 	}
 	return s.checkAbove(p.Name, p.Value)

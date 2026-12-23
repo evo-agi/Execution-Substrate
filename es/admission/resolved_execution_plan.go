@@ -524,7 +524,7 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 		}
 	}
 
-	trust, trustErr := captureWorkloadTrustMaterial(prepared.workloadVaultPlan)
+	trust, trustErr := captureWorkloadTrustMaterial(prepared.workloadVaultPlan, s.cfg.SystemCABundleFile)
 	if trustErr != nil {
 		return resolvedExecution{}, &Error{
 			Status:  http.StatusInternalServerError,
@@ -635,7 +635,7 @@ func captureRuntimeSupport(sourcePath string) ([]byte, string, error) {
 	return content, digestBytes(content), nil
 }
 
-func captureWorkloadTrustMaterial(plan esconfig.ResolvedWorkloadVaultAuthPlan) (resolvedTrustMaterial, error) {
+func captureWorkloadTrustMaterial(plan esconfig.ResolvedWorkloadVaultAuthPlan, systemCABundleFile string) (resolvedTrustMaterial, error) {
 	vaultCA := normalizePEMForRuntimeFile(plan.CABundlePEM)
 	if len(vaultCA) == 0 {
 		return resolvedTrustMaterial{}, nil
@@ -643,7 +643,7 @@ func captureWorkloadTrustMaterial(plan esconfig.ResolvedWorkloadVaultAuthPlan) (
 	if int64(len(vaultCA)) > maxWorkloadVaultCABytes {
 		return resolvedTrustMaterial{}, fmt.Errorf("workload Vault CA bundle exceeds the governed limit")
 	}
-	systemCA, err := readSystemCABundle()
+	systemCA, err := readSystemCABundle(systemCABundleFile)
 	if err != nil {
 		return resolvedTrustMaterial{}, err
 	}

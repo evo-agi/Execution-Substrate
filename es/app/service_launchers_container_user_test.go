@@ -1014,8 +1014,14 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 		},
 		{
 			// The identity owns the index, so the sticky rule lets it replace
-			// it (C24 of the audit).
-			name: "index the identity owns in a sticky directory accepted", idMode: "real", wantUser: callerUser, wantEvents: launchEvents,
+			// it (C24 of the audit) and the storage check passes. But anyone
+			// could put a record of a failed sync beside the index, so the
+			// check of ARS's paths on the host refuses the folder.
+			name: "index the identity owns in a sticky directory refused", idMode: "real", wantEvents: checkRefusalEvents,
+			refusal: "ARS start refused: the folder of storage.index_file ",
+			refusalTailFor: func(storage, index string) string {
+				return filepath.Dir(index) + " on this host is a folder that other users can write, and its sticky bit does not protect the state in it: name a folder that other users cannot write (.docs/system_overview/configuration.md, \"Paths a service trusts\")"
+			},
 			arrange: func(t *testing.T, storage, index string) {
 				if err := os.Chmod(filepath.Dir(index), 0o777|os.ModeSticky); err != nil {
 					t.Fatal(err)

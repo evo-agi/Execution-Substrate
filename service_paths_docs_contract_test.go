@@ -21,32 +21,36 @@ func TestPathsAServiceTrustsAreDocumented(t *testing.T) {
 	assertContainsAll(t, "configuration.md, Paths a service trusts", compactText(section),
 		"ARS, EGS, AGS and ES each refuse to start when someone other than root and the service's own user could replace a file or folder that the service trusts. Whoever can write a folder can put something else in the place of whatever lies below it, whatever the mode of the file itself: another key, another CA, an older index. So the rule looks at every folder above each path (`internal/pathtrust`).",
 		"The parent-folder rule: every folder above the path, up to `/`, - is a folder, not a symbolic link; - belongs to root or to the user the service runs as; - cannot be written by its group or by others, unless it has the sticky bit, as `/tmp` has.",
-		"The path itself is absolute, without a trailing or doubled slash, `.` or `..`, and no symbolic link, and its group and others cannot write it. A file is a regular file; one that lies directly in a folder with the sticky bit that others can write also belongs to root or to the service's user. A folder that holds state belongs to root or to the service's user, and the sticky bit does not excuse one that its group or others can write.",
+		"The path itself is absolute, without a trailing or doubled slash, `.` or `..`, and no symbolic link; it belongs to root or to the service's user, and its group and others cannot write it. A file is a regular file. The sticky bit does not excuse a folder that holds state and that its group or others can write.",
 		"- Certificates and CAs are not secret, but who replaces a CA decides whom the service believes. `execution.runtime_support_binary` is a program that ES copies into every run.",
+		"- `SSL_CERT_FILE` is the one path that a service takes from its environment. When the workload-zone Vault config carries a CA, ES gives each run a TLS bundle of that CA and the system's CAs. It reads the system's CAs from the file that `SSL_CERT_FILE` names when ES starts, and without that variable from the first of the usual files below `/etc`, which belong to the host. The launchers do not pass the variable to ES.",
+		"- ARS writes its index anew beside the old one, and keeps its record of a failed sync there, so the folder of `storage.index_file` holds state.",
 		"- An execution root that is missing is accepted when ES makes it at its start, in a folder that only root and ES's user can write: in one with the sticky bit someone else could make it first.",
-		"- A refusal is one line at startup that names the path, the folder, what is wrong with it and what to do. Take the write permission away (`chmod go-w <folder>`), give the folder to root or to the service's user, or name the path without a link in it.",
+		"- A refusal is one line at startup that names the path, the folder, what is wrong with it and what to do. Take the write permission away (`chmod go-w <folder>`), give the file or folder to root or to the service's user, or name the path without a link in it.",
 		"- On Ubuntu a user's umask is `002`, so a folder that a user makes, a clone of this repository among them, can be written by that user's group. The scripts of this repository make no folder for a service that way; check the folders you make yourself.",
 		"- The mode's group bits show the mask of a POSIX ACL, so a folder that an ACL lets someone else write is refused too. ACLs of other systems, such as macOS, are not looked at.",
 		"- In a container a service sees only what is bound into it, below folders that Docker makes, and Docker follows a link in the host's path before the service starts. So `scripts/02_start_ars.sh` to `scripts/05_start_es.sh` hold the same paths to the same rule on the host before every start (`scripts/internal/service_paths_host_check.py`), with the user the service will run as.",
-		"They differ in three things. A folder may also belong to the user who starts the launcher, except for `state.dir`: that user controls the container anyway, and in supported-local ES runs as root and reads that user's files. `execution.runtime_support_binary` is not looked at, because ES then uses the copy in its image. And a path must also hold no control character, no colon and no U+FFFD, which `docker run -v` and the service could read as different paths.",
+		"They differ in three things. A file or folder may also belong to the user who starts the launcher, except for `state.dir`: that user controls the container anyway, and in supported-local ES runs as root and reads that user's files. `execution.runtime_support_binary` is not looked at, because ES then uses the copy in its image. And a path must also hold no control character, no colon and no U+FFFD, which `docker run -v` and the service could read as different paths.",
 		"- Where a service runs as root, as ES does in supported-local, and the launcher does not, the launcher runs that check as root through `sudo -n` when sudo asks for no password, because the retained-result key may lie in a folder that only root can enter. Without that, the launcher refuses a path it cannot see.",
 		"What the rule does not cover:",
-		"- The owner of a file outside a folder with the sticky bit is not judged: in supported-local ES runs as root and reads files of the operator. Whoever owns a file can change it, so give each file to root or to the service's user.",
-		"the retained-result key and the Nomad token must belong to ES's user, and AGS and EGS refuse a config that other users can read (see \"Signing keys\").",
-		"- `execution.spire_workload_api_socket_path` is not held to the rule: ES does not open the socket, it binds the socket's folder into every run, and the SPIRE agent may run as another user. Whoever can write a folder above the socket's folder can have ES bind something else in its place, so let only root and the agent's user write those folders.",
+		"- ES that runs as root does not judge who owns a file, unless the file lies directly in a folder with the sticky bit that others can write: in supported-local it reads the files of the operator, whom it does not know, and the launcher judges them. Whoever owns a file can change it, so where ES runs as root without a launcher, give each file to root.",
+		"- The rule believes the owner and the mode that the file system reports. A FUSE file system that a user mounts can report any, and where `/etc/fuse.conf` has `user_allow_other`, that user can open it to a service: leave the option off, which is the default. On macOS a volume that ignores ownership shows every user its files as their own: keep no path of a service on one.",
+		"- Some files have stricter rules of their own: the retained-result key and the Nomad token must belong to ES's user, and AGS and EGS refuse a config that other users can read (see \"Signing keys\").",
+		"- `execution.spire_workload_api_socket_path` is not on the list: ES does not open the socket, and the SPIRE agent may run as another user. Let only root and the agent's user write the folders above it.",
 		"- `es state init` and `es state restore` hold `state.dir` to the rule, and not the config file they read, because an operator may run them as root over a config of their own.",
-		"- The check is made once, at startup. On a path it accepted, only root and the service's user can put something else there later.",
+		"- The check is made once, at startup. On a path it accepted, only root and the service's user can put something else there later, as long as what is there stays. The sticky bit protects only what exists: once root or the service's user removes a file or folder below `/tmp`, as a cleaner of old files does, anyone can make it again. So keep no secret and no state that has to last below `/tmp`.",
 		"- CGS does not hold its paths to the rule. It is retired and will be removed.",
 	)
 	assertContainsAll(t, "configuration.md, ARS", compactText(doc),
 		"The launcher then holds ARS's paths to the rule in \"Paths a service trusts\" on the host, before it starts ARS",
-		"- `storage.root_dir`, `storage.index_file` and `storage.runtime_dir` are also held to the rule in \"Paths a service trusts\". So `storage.root_dir`, and the folder that holds `storage.index_file`, cannot be shared with a group or through an ACL, although ARS could use them: whoever can write there can change the index and remove blobs. Give them to the user ARS runs as, or to root, and take the group's write permission away (`chmod go-w`). `storage.root_dir` cannot be a symbolic link either",
+		"- `storage.root_dir`, `storage.index_file` and `storage.runtime_dir` are also held to the rule in \"Paths a service trusts\". So `storage.root_dir`, and the folder that holds `storage.index_file`, cannot be shared with a group or through an ACL, and neither can be a folder like `/tmp`, although ARS could use them: whoever can write there can change the index, remove blobs or put ARS's record of a failed sync there. Give them to the user ARS runs as, or to root, and take the group's write permission away (`chmod go-w`). `storage.root_dir` cannot be a symbolic link either",
 		"AGS and EGS refuse at startup a config that other users can read or write, that its group can write, or that is not a regular file. Whoever writes the config chooses the key.",
 	)
 	assertContainsAll(t, "configuration.md, ES", compactDocSection(t, doc, "## ES", "## CGS"),
 		"`key_file` is a clean absolute path with a non-root parent directory, outside the folders that runs reach (\"Folders that runs reach\"), to an externally provisioned regular file",
+		"exclusion compares the key path with the effective `Clean(TrimSpace(root))` staging/results roots and with the folder of the SPIRE socket's path, trimmed and cleaned in the same way;",
 		"failure stops configured Submit without repair or key-path/value diagnostics. The check of the folders above it comes first and names the folder to repair (\"Paths a service trusts\")",
-		"### Folders that runs reach With submit configured, three folders of the host are open to runs: `execution.staging_root_dir` and `execution.results_root_dir`, which hold what runs read and write, and the folder of `execution.spire_workload_api_socket_path`, which ES binds into every run. ES refuses a config in which `state.dir` or any file of \"Paths a service trusts\" lies inside one of the three, or one of the three inside it: a run could read a key there, or replace it. The refusal names the field and the folder's field. ES compares the names of the paths, and a link in the socket's path is not refused, so name the socket by a path with no link in it.",
+		"### Folders that runs reach With submit configured, three folders of the host are open to runs: `execution.staging_root_dir` and `execution.results_root_dir`, which hold what runs read and write, and the folder of `execution.spire_workload_api_socket_path`, which ES binds into every run. ES refuses a config in which `state.dir` or any file of \"Paths a service trusts\" lies inside one of the three, or one of the three inside it: a run could read a key there, or replace it. The refusal names the field and the folder's field. ES compares the names of the paths, so name the socket by a path with no link in it.",
 	)
 	assertContainsAll(t, "configuration.md, Nomad's ES token", compactText(doc),
 		"The file must lie outside the folders that runs reach (ES, \"Folders that runs reach\"), and must differ from the retained-result key file. No error names the token, and only the check of the folders above the file, which names the folder to repair, names the path (\"Paths a service trusts\").",
@@ -61,8 +65,8 @@ func TestPathsAServiceTrustsAreDocumented(t *testing.T) {
 		"The first section holds the four named rules that were bullets of \"Current bounded implementation status\" in the `PLANS.md` section \"Document Scope And Current Implementation\"; the other sections that moved are the `PLANS.md` sections of the same names.",
 	)
 	assertContainsAll(t, "standing rule", hostRuntimeSection(t, servicePathsHeading),
-		"- `SERVICE-PARENT-FOLDER-01` is a **Bounded slice rule** for what ARS, EGS, AGS and ES trust on the host. None of them starts when someone other than root and its own user could replace its config file, a secret, a trust anchor, its state or a program it runs, through the path itself or a folder above it: every folder above the path is a folder and no symbolic link, belongs to root or to the service's user, and cannot be written by its group or by others unless it has the sticky bit.",
-		"The rule has one implementation, `internal/pathtrust`; each service's `config` package lists its paths in `TrustedPaths`, a test fails for a path of a config that is neither listed there nor named with a reason, and a new path of a service joins that list.",
+		"- `SERVICE-PARENT-FOLDER-01` is a **Bounded slice rule** for what ARS, EGS, AGS and ES trust on the host. None of them starts when someone other than root and its own user could replace its config file, a secret, a trust anchor, its state or a program it runs, through the path itself or a folder above it: every folder above the path is a folder and no symbolic link, belongs to root or to the service's user, and cannot be written by its group or by others unless it has the sticky bit. The path itself belongs to root or to the service's user too, and only its owner can write it; for ES that runs as root, the launcher judges who owns a file.",
+		"The rule has one implementation, `internal/pathtrust`; each service's `config` package lists its paths in `TrustedPaths`, tests fail for a path of a config that is neither listed there nor named with a reason and for a new read of the environment, and a new path of a service joins that list.",
 		"A service in a container cannot see the host's folders, so the launchers `scripts/02_start_ars.sh` to `scripts/05_start_es.sh` hold the same paths to the same rule on the host before every start, with `scripts/internal/service_paths_host_check.py`, which tests hold against the services' own lists and verdicts.",
 		"Nothing repairs an owner or a mode: a refusal names the folder and the operator changes it. Scripts that make a folder for a service's path make it so that its group and others cannot write it, whatever the caller's umask.",
 		"The paths, the launchers' differences and what the rule leaves out are in `.docs/system_overview/configuration.md`, \"Paths a service trusts\".",
@@ -74,7 +78,8 @@ func TestPathsAServiceTrustsAreDocumented(t *testing.T) {
 		"- `internal/pathtrust` is the cross-cutting startup check that ARS, AGS, EGS, and ES hold their paths to, so that only root and the service's user can replace a secret, a trust anchor, state or code it runs. Each service's `config` package lists its paths.",
 	)
 	assertContainsAll(t, "bring-up runbook", compactText(mustRead(t, bringUpRunbookPath)),
-		"- before each start of ARS, EGS, AGS and ES, the launcher checks on the host the config file and every file and folder it names, and does not start the service when someone other than you and root could replace one: a folder above it is a symbolic link, belongs to another account, or can be written by its group or others without the sticky bit. The refusal is one line that begins with `ARS start refused:` (or `EGS`, `AGS`, `ES`), names the folder and says what to do; for a folder of yours that is `chmod go-w <folder>`. On Ubuntu your umask is `002`, so folders you made with `mkdir` and a clone of this repository are writable by your group: run `chmod go-w` on each folder on the way to your configs, TLS files, tokens, keys and storage before the first bring-up",
+		"- **2026-12-23:** the notes say what the launchers refuse before each start: a config file, or a file or folder it names, that someone other than you and root could change or replace, for example because it belongs to another account or lies below a folder that your group can write, and that `chmod go-w` repairs a file or folder of yours. Step 1 says that AGS and EGS also refuse a config their group can write. The launchers' check is tested against the services' own (`TestHostCheckJudgesLikeTheServices`, `TestLaunchersCheckServicePathsOnTheHost`). Not run end to end (PR #221).",
+		"- before each start of ARS, EGS, AGS and ES, the launcher checks on the host the config file and every file and folder it names, except `execution.runtime_support_binary` and `execution.spire_workload_api_socket_path`, and does not start the service when someone other than you and root could change or replace one: it or a folder above it is a symbolic link, belongs to another account, or can be written by its group or others; the sticky bit excuses only a folder above it, and not the folder of ARS's index. The refusal is one line that begins with `ARS start refused:` (or `EGS`, `AGS`, `ES`), names the file or folder and says what to do; for one of yours that is `chmod go-w`. On Ubuntu your umask is `002`, so folders you made with `mkdir` and a clone of this repository are writable by your group: run `chmod go-w` on each folder on the way to your configs, TLS files, tokens, keys and storage before the first bring-up",
 		"AGS and EGS refuse to start on a config that other users can read or that its group can write.",
 	)
 }
@@ -83,20 +88,22 @@ func TestPathsAServiceTrustsAreDocumented(t *testing.T) {
 // each service's own and no other.
 func TestPathsAServiceTrustsTableMatchesTheServices(t *testing.T) {
 	section := markedDocSection(t, "configuration.md", mustRead(t, ".docs/system_overview/configuration.md"), "### Paths a service trusts", "## Workload-Zone Vault Runtime Config")
-	code := regexp.MustCompile("`([a-z_.]+)`")
+	code := regexp.MustCompile("(the folder of |the file that )?`([A-Za-z_.]+)`")
 	fields := func(cell string) []string {
 		var names []string
 		group := ""
 		for _, match := range code.FindAllStringSubmatch(cell, -1) {
-			name := match[1]
+			before, name := match[1], match[2]
 			// `client_key_file` after `dependencies.x.client_cert_file` is
 			// another field of the same group.
 			if dot := strings.LastIndex(name, "."); dot >= 0 {
 				group = name[:dot+1]
+			} else if before == "the file that " {
+				before = "environment variable "
 			} else {
 				name = group + name
 			}
-			names = append(names, name)
+			names = append(names, before+name)
 		}
 		return names
 	}
@@ -132,7 +139,8 @@ func TestPathsAServiceTrustsTableMatchesTheServices(t *testing.T) {
 	}
 	all := rows["all four"][0]
 	es := rows["ES with submit configured"]
-	esSubmit := esconfig.Config{}
+	esPrepare := esconfig.Config{SystemCABundleFile: "/x"}
+	esSubmit := esPrepare
 	esSubmit.Execution.StagingRootDir = "/x"
 	for _, service := range []struct {
 		name           string
@@ -142,7 +150,7 @@ func TestPathsAServiceTrustsTableMatchesTheServices(t *testing.T) {
 		{"ARS", arsconfig.Config{}.TrustedPaths(), join(all, rows["ARS"][0]), rows["ARS"][1]},
 		{"EGS", egsconfig.Config{}.TrustedPaths(), all, nil},
 		{"AGS", agsconfig.Config{}.TrustedPaths(), join(all, registry), rows["AGS"][1]},
-		{"ES", esconfig.Config{}.TrustedPaths(), join(all, registry, governance), nil},
+		{"ES", esPrepare.TrustedPaths(), join(all, registry, governance), nil},
 		{"ES with submit configured", esSubmit.TrustedPaths(), join(all, registry, governance, es[0]), es[1]},
 	} {
 		var files, folders []string

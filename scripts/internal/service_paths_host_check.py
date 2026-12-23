@@ -14,15 +14,19 @@ Usage: service_paths_host_check.py <service> <config> <UID the service runs as> 
        service_paths_host_check.py --list <service> <config>
 
 <service> is ars, egs, ags or es. The paths are the config file itself,
-every "*_file" of the config, ARS's storage.root_dir and storage.runtime_dir
-and ES's state.dir and execution roots. execution.runtime_support_binary is
-not one of them: in its container ES runs the image's copy. --list prints
-each path's field and value, separated by a tab, and checks nothing.
+every "*_file" of the config, ARS's storage.root_dir, storage.runtime_dir and
+the folder of its storage.index_file, and ES's state.dir and execution roots.
+Two paths that ES checks are not here: execution.runtime_support_binary,
+because ES runs the image's copy in its container, and the CA file that
+SSL_CERT_FILE names, because the launcher does not pass that variable on.
+--list prints each path's name and value, separated by a tab, and checks
+nothing.
 
-A folder may belong to root, to the user the service runs as or, except for
-state.dir and the folders above it, to the user of the launcher: in
-supported-local ES runs as root in its container and reads the files of the
-operator, who starts that container and so controls it anyway.
+A file or folder may belong to root, to the user the service runs as or,
+except for state.dir and the folders above it, to the user of the launcher:
+in supported-local ES runs as root in its container and reads the files of
+the operator, who starts that container and so controls it anyway. ES does
+not judge the owner of a file there, so this check is the one that does.
 
 Exit 0: every path is accepted. Exit 1: refused, with one line on standard
 error naming what is wrong and the next action.
@@ -96,6 +100,15 @@ def files_of(value, prefix: str = ""):
             yield from files_of(child, f"{prefix}{index}.")
 
 
+def trim_space(value: str) -> str:
+    """value without white space around it, as Go's strings.TrimSpace leaves it.
+
+    str.strip() would also take U+001C to U+001F away, and so hide from
+    check_form that the service opens a path that ends in one.
+    """
+    return re.sub(r"\A[^\S\x1c-\x1f]+|[^\S\x1c-\x1f]+\Z", "", value)
+
+
 def owners_for(service: str, service_uid: int, launcher_uid: int | None = None) -> dict[int, str]:
     owners = {0: "root"}
     owners.setdefault(service_uid, f"user {service_uid}, the user {service.upper()} runs as")
@@ -115,15 +128,21 @@ def trusted_paths(service: str, config_path: str, config: dict, service_uid: int
             raise Refusal(f"state.dir is not set in {config_path}: ES keeps its trust floor there; set it and run `es state init` once ({STATE_GUIDE})")
         paths.append(TrustedPath("state.dir", state_dir, True, owners_for(service, service_uid), STATE_GUIDE, "the folder of ES's installation database"))
     paths += [TrustedPath(name, value, False, owners) for name, value in files_of(config)]
+    if service == "ars":
+        # ARS keeps state beside its index (ars/config, TrustedPaths).
+        storage = config.get("storage")
+        index_file = storage.get("index_file") if isinstance(storage, dict) else None
+        if isinstance(index_file, str) and index_file:
+            paths.append(TrustedPath("the folder of storage.index_file", os.path.dirname(index_file), True, owners))
     for group, key in FOLDERS.get(service, ()):
         fields = config.get(group)
         value = fields.get(key) if isinstance(fields, dict) else None
-        if not isinstance(value, str) or not value.strip():
+        if not isinstance(value, str) or not trim_space(value):
             continue
         if service == "es":
             # ES opens an execution root without white space around it and in
             # its shortest form, and its mount is made the same way.
-            value = os.path.normpath(value.strip())
+            value = os.path.normpath(trim_space(value))
         paths.append(TrustedPath(f"{group}.{key}", value, True, owners))
     return paths
 
@@ -186,8 +205,9 @@ def check_on_host(path: TrustedPath) -> None:
     # them more strictly.
     if name != "state.dir":
         where = f"{name} {value} on this host"
-        if path.folder or others_can_write(os.lstat(os.path.dirname(value))):
-            check_owner(path, where, info)
+        check_owner(path, where, info)
+        if path.folder and others_can_write(info) and info.st_mode & stat.S_ISVTX:
+            path.refuse(f"{where} is a folder that other users can write, and its sticky bit does not protect the state in it: name a folder that other users cannot write")
         if others_can_write(info):
             path.refuse(f"{where} has mode {stat.S_IMODE(info.st_mode):04o}: remove its group and other write permission (chmod go-w)")
     folder = value

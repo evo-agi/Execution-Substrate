@@ -1278,7 +1278,7 @@ func TestPreSubmissionOperationalCausesUseFixedPublicMessages(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Setenv("SSL_CERT_FILE", filepath.Join(physicalTestTempDir(t), marker, "missing-ca.pem"))
+		service.cfg.SystemCABundleFile = filepath.Join(physicalTestTempDir(t), marker, "missing-ca.pem")
 		// ES verifies the Vault blob against its configured digest, so the
 		// configuration names the digest of the blob this case serves.
 		vaultBlobDigest := digestBytes(vaultBlob)

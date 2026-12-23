@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -130,7 +131,9 @@ func (c Config) Validate() error {
 }
 
 // TrustedPaths are the paths of c that ARS holds to the parent-folder rule
-// when it starts (internal/pathtrust): its TLS files and its storage.
+// when it starts (internal/pathtrust): its TLS files and its storage. The
+// folder of the index holds state too: ARS writes each new index and its
+// record of a failed sync there, and reads that record when it starts.
 // The config file itself is not here; cmd/ars checks it.
 func (c Config) TrustedPaths() []pathtrust.Path {
 	return []pathtrust.Path{
@@ -139,6 +142,7 @@ func (c Config) TrustedPaths() []pathtrust.Path {
 		{Name: "tls.client_ca_file", Value: c.TLS.ClientCAFile},
 		{Name: "storage.root_dir", Value: c.Storage.RootDir, Folder: true},
 		{Name: "storage.index_file", Value: c.Storage.IndexFile},
+		{Name: "the folder of storage.index_file", Value: filepath.Dir(c.Storage.IndexFile), Folder: true},
 		{Name: "storage.runtime_dir", Value: c.Storage.RuntimeDir, Folder: true},
 	}
 }

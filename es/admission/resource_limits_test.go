@@ -240,15 +240,14 @@ func TestLocalMaterialBoundariesUseSelectedLimits(t *testing.T) {
 	if err := os.WriteFile(systemCA, exactCA, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("SSL_CERT_FILE", systemCA)
-	capturedCA, err := readSystemCABundle()
+	capturedCA, err := readSystemCABundle(systemCA)
 	if err != nil || int64(len(capturedCA)) != maxSystemCABundleBytes {
 		t.Fatalf("exact system-CA limit failed: bytes=%d err=%v", len(capturedCA), err)
 	}
 	if err := os.WriteFile(systemCA, bytes.Repeat([]byte{'s'}, int(maxSystemCABundleBytes)+1), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readSystemCABundle(); err == nil {
+	if _, err := readSystemCABundle(systemCA); err == nil {
 		t.Fatal("expected configured system-CA plus-one refusal")
 	}
 

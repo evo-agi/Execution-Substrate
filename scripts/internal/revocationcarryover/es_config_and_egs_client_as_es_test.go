@@ -899,6 +899,7 @@ func TestFollowsEveryPlaceESReadsItsParts(t *testing.T) {
 		"es/config/config.go (Config).TrustedPaths reads c.Dependencies.ExecutionGovernance in: paths := []pathtrust.Path{",
 		"es/config/config.go (Config).TrustedPaths reads c.Dependencies.ExecutionGovernance in: paths := []pathtrust.Path{",
 		"es/config/config.go (Config).TrustedPaths reads c.Dependencies.ExecutionGovernance in: paths := []pathtrust.Path{",
+		"es/config/config.go (Config).TrustedPaths uses paths in: paths = append(paths, pathtrust.Path{Name: \"environment variable SSL_CERT_FILE\", Value: c.SystemCABundleFile})",
 		"es/config/config.go (Config).TrustedPaths uses paths in: return append(paths,",
 		"es/config/config.go (Config).TrustedPaths uses paths in: return paths",
 		"es/config/config.go (Config).Validate reads c.Dependencies.ExecutionGovernance in: egsAndNomadTimeout := uint64(c.Dependencies.ExecutionGovernance.TimeoutSeconds) + uint64(c.Nomad.TimeoutSeconds)",

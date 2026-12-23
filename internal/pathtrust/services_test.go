@@ -4,7 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -38,16 +43,24 @@ type service struct {
 	// notTrusted are the fields that name a path and that the service does
 	// not hold to the rule itself, each with the reason.
 	notTrusted map[string]string
+	// noField are the trusted paths that are not the value of a field in the
+	// config file, each with what it comes from.
+	noField map[string]string
 	// notOnHost are trusted paths that the launcher does not check on the
 	// host, and onlyOnHost paths that it checks and that TrustedPaths
 	// leaves out.
 	notOnHost, onlyOnHost []string
 }
 
+// caFileOfES is the trusted path that ES takes from its environment.
+const caFileOfES = "environment variable SSL_CERT_FILE"
+
 var services = []service{
 	{name: "ars", config: arsconfig.Config{}, load: func(path string) ([]pathtrust.Path, func() error, error) {
 		cfg, err := arsconfig.Load(path)
 		return cfg.TrustedPaths(), func() error { _, err := arsapp.New(cfg); return err }, err
+	}, noField: map[string]string{
+		"the folder of storage.index_file": "storage.index_file",
 	}},
 	{name: "egs", config: egsconfig.Config{}, load: func(path string) ([]pathtrust.Path, func() error, error) {
 		cfg, err := egsconfig.Load(path)
@@ -66,7 +79,10 @@ var services = []service{
 			"state.dir": "es/controlstate holds it to the same rule and more",
 			"execution.spire_workload_api_socket_path": "ES mounts it into runs and does not open it",
 		},
-		notOnHost:  []string{"execution.runtime_support_binary"},
+		noField: map[string]string{
+			caFileOfES: "SystemCABundleFile",
+		},
+		notOnHost:  []string{"execution.runtime_support_binary", caFileOfES},
 		onlyOnHost: []string{"state.dir"},
 	},
 }
@@ -76,7 +92,8 @@ func (s service) upper() string { return strings.ToUpper(s.name) }
 
 // hostConfig is the service's example config, with each path that it names
 // replaced by one of its own, in a folder of its own below dir. The paths
-// exist: folders where the field is a folder's, else files.
+// exist: folders where the field is a folder's, else files. SSL_CERT_FILE
+// names a file of the same kind.
 type hostConfig struct {
 	path  string
 	paths map[string]string
@@ -126,6 +143,7 @@ func newHostConfig(t *testing.T, s service) hostConfig {
 		return value
 	}
 	h.write(t, place("", doc))
+	t.Setenv("SSL_CERT_FILE", place(caFileOfES, "/").(string))
 	return h
 }
 
@@ -184,6 +202,9 @@ func TestEveryServiceRefusesEachPathThatOthersCouldReplace(t *testing.T) {
 				t.Fatal("the service trusts no path")
 			}
 			for _, path := range paths {
+				if path.Name == "the folder of storage.index_file" {
+					continue // TestARSRefusesAnIndexInASharedFolder
+				}
 				folder := filepath.Dir(path.Value)
 				if err := os.Chmod(folder, 0o775); err != nil {
 					t.Fatal(err)
@@ -200,6 +221,173 @@ func TestEveryServiceRefusesEachPathThatOthersCouldReplace(t *testing.T) {
 				t.Errorf("paths only this user can replace are refused: %v", err)
 			}
 		})
+	}
+}
+
+// ARS keeps its record of a failed sync beside its index and reads it when
+// it starts, so the sticky bit does not excuse that folder: anyone could make
+// the record first. The folder's own parent is judged with the index file.
+func TestARSRefusesAnIndexInASharedFolder(t *testing.T) {
+	ars := services[0]
+	h := newHostConfig(t, ars)
+	folder := filepath.Dir(h.paths["storage.index_file"])
+	if err := os.Chmod(folder, 0o777|fs.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	_, start := h.trusted(t, ars)
+	want := "the folder of storage.index_file " + folder + " is a folder that other users can write, and its sticky bit does not protect the state in it: name a folder that other users cannot write"
+	if err := start(); err == nil || err.Error() != want {
+		t.Fatalf("got  %v\nwant %s", err, want)
+	}
+}
+
+// ES takes the CA file for the bundles of its runs from SSL_CERT_FILE, once,
+// when it loads its config, and before it judges where the paths lie.
+func TestESTakesACAFileFromItsEnvironment(t *testing.T) {
+	es := services[3]
+	h := newHostConfig(t, es)
+	named := h.paths[caFileOfES]
+	for value, want := range map[string][]string{named: {named}, " " + named + "\t": {named}, "": nil, "  ": nil, "ca.pem": {"ca.pem"}} {
+		t.Setenv("SSL_CERT_FILE", value)
+		paths, _ := h.trusted(t, es)
+		var got []string
+		for _, path := range paths {
+			if path.Name == caFileOfES {
+				got = append(got, path.Value)
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("SSL_CERT_FILE=%q: ES trusts %q, want %q", value, got, want)
+		}
+	}
+	t.Setenv("SSL_CERT_FILE", filepath.Join(h.paths["execution.staging_root_dir"], "ca.pem"))
+	if _, _, err := es.load(h.path); err == nil || !strings.HasPrefix(err.Error(), caFileOfES+" must be outside execution.staging_root_dir") {
+		t.Errorf("a CA file in the staging root: %v", err)
+	}
+}
+
+// environmentReads are the places where the four services read their
+// environment, in the packages of this module that they are built from. A
+// variable that names a path belongs into TrustedPaths of the service's
+// config package, like a field of its config. The packages of Go and of
+// other modules are not looked at.
+var environmentReads = []string{
+	`es/config: os.Getenv("SSL_CERT_FILE")`,
+}
+
+func TestEveryReadOfTheEnvironmentIsListed(t *testing.T) {
+	list := exec.Command("go", "list", "-deps", "-f", "{{with .Module}}{{if .Main}}{{$.ImportPath}}\t{{$.Dir}}{{end}}{{end}}",
+		"execution-substrate/cmd/ars", "execution-substrate/cmd/egs", "execution-substrate/cmd/ags", "execution-substrate/cmd/es")
+	list.Dir = testutil.Root
+	output, err := list.Output()
+	if err != nil {
+		t.Fatalf("list the packages of the services: %v", err)
+	}
+	reads := []string{}
+	packages := strings.Fields(string(output))
+	if len(packages) < 2*len(services) {
+		t.Fatalf("the services are built from the packages %q", packages)
+	}
+	for i := 0; i < len(packages); i += 2 {
+		name, dir := strings.TrimPrefix(packages[i], "execution-substrate/"), packages[i+1]
+		files, err := filepath.Glob(filepath.Join(dir, "*.go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range files {
+			if strings.HasSuffix(path, "_test.go") {
+				continue
+			}
+			source, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			found, err := environmentReadsIn(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, read := range found {
+				reads = append(reads, name+": "+read)
+			}
+		}
+	}
+	sort.Strings(reads)
+	if !slices.Equal(reads, environmentReads) {
+		t.Errorf("the services read their environment at\n%s\nand environmentReads lists\n%s\nPut a variable that names a path into TrustedPaths of the service's config package, then list the read", strings.Join(reads, "\n"), strings.Join(environmentReads, "\n"))
+	}
+}
+
+// environmentReadsIn finds the calls and other uses of the functions that
+// read the environment, whatever name the file imports their package by.
+func environmentReadsIn(source []byte) ([]string, error) {
+	file, err := parser.ParseFile(token.NewFileSet(), "", source, parser.SkipObjectResolution)
+	if err != nil {
+		return nil, err
+	}
+	readers := []string{"Getenv", "LookupEnv", "Environ", "ExpandEnv"}
+	reads := []string{}
+	var visit func(ast.Node) bool
+	visit = func(node ast.Node) bool {
+		if call, isCall := node.(*ast.CallExpr); isCall {
+			node = call.Fun
+			if name := readerName(node, readers); name != "" {
+				var arguments []string
+				for _, argument := range call.Args {
+					arguments = append(arguments, types.ExprString(argument))
+					ast.Inspect(argument, visit)
+				}
+				reads = append(reads, name+"("+strings.Join(arguments, ", ")+")")
+				return false
+			}
+			return true
+		}
+		if expression, isExpression := node.(ast.Expr); isExpression {
+			if name := readerName(expression, readers); name != "" {
+				reads = append(reads, name)
+				return false
+			}
+		}
+		return true
+	}
+	ast.Inspect(file, visit)
+	return reads, nil
+}
+
+// readerName is the name of expression when it ends in one of readers: a
+// selector such as os.Getenv, or, after a dot import, a plain name.
+func readerName(expression ast.Node, readers []string) string {
+	switch expression := expression.(type) {
+	case *ast.SelectorExpr:
+		if slices.Contains(readers, expression.Sel.Name) {
+			return types.ExprString(expression)
+		}
+	case *ast.Ident:
+		if slices.Contains(readers, expression.Name) {
+			return expression.Name
+		}
+	}
+	return ""
+}
+
+func TestEnvironmentReadsAreFound(t *testing.T) {
+	source := `package p
+import ("os"; other "syscall"; . "os")
+var get = os.Getenv
+func f() {
+	_ = other.Environ()
+	_, _ = LookupEnv("A")
+	_ = os.ExpandEnv(os.Getenv("B") + name)
+	_ = os.Setenv("C", "")
+	_ = strings.TrimSpace(os.Getenv(key()))
+}`
+	got, err := environmentReadsIn([]byte(source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(got)
+	want := []string{`LookupEnv("A")`, `os.ExpandEnv(os.Getenv("B") + name)`, `os.Getenv`, `os.Getenv("B")`, `os.Getenv(key())`, `other.Environ()`}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got  %q\nwant %q", got, want)
 	}
 }
 
@@ -296,8 +484,18 @@ func TestEveryFieldOfAConfigIsATrustedPathOrListed(t *testing.T) {
 			}
 		}
 		for field := range trusted {
-			if !fields[field] {
+			if !fields[field] && s.noField[field] == "" {
 				t.Errorf("%s: TrustedPaths names %s, which is no field of the config", s.name, field)
+			}
+		}
+		for name, from := range s.noField {
+			if trusted[name] == "" || !fields[from] && !slices.Contains(notInFile(reflect.TypeOf(s.config)), from) {
+				t.Errorf("%s: %s is not in TrustedPaths, or %s is no field of the config; remove it from noField", s.name, name, from)
+			}
+		}
+		for _, field := range notInFile(reflect.TypeOf(s.config)) {
+			if !slices.Contains(slices.Collect(maps.Values(s.noField)), field) {
+				t.Errorf("%s: the config file does not set %s; if it holds a path, put the path into TrustedPaths of %s/config and into noField here", s.name, field, s.name)
 			}
 		}
 		for field := range s.notTrusted {
@@ -318,6 +516,18 @@ func TestEveryFieldOfAConfigIsATrustedPathOrListed(t *testing.T) {
 	}
 }
 
+// notInFile names the fields at the top of a config type that the config
+// file does not set, by their names in Go.
+func notInFile(of reflect.Type) []string {
+	var names []string
+	for i := range of.NumField() {
+		if field := of.Field(i); field.Tag.Get("json") == "-" {
+			names = append(names, field.Name)
+		}
+	}
+	return names
+}
+
 // textFields names the fields of a config type that can hold text, and those
 // that hold lists or maps of it, as the config writes them.
 func textFields(of reflect.Type, prefix string) []string {
@@ -330,6 +540,9 @@ func textFields(of reflect.Type, prefix string) []string {
 			field := of.Field(i)
 			name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
 			if name == "-" {
+				if prefix != "" {
+					names = append(names, prefix+"."+field.Name+" (not in the file)")
+				}
 				continue
 			}
 			if name == "" {
@@ -411,6 +624,7 @@ func TestHostCheckJudgesLikeTheServices(t *testing.T) {
 		{"a file its group can read", ars, func(t *testing.T, h hostConfig) { chmod(t, h.paths[key], 0o640) }, ""},
 		{"a file its group can write", ars, func(t *testing.T, h hostConfig) { chmod(t, h.paths[key], 0o620) }, "has mode 0620: remove its group and other write permission (chmod go-w)"},
 		{"a file others can write", ars, func(t *testing.T, h hostConfig) { chmod(t, h.paths[key], 0o602) }, "has mode 0602: remove its group and other write permission (chmod go-w)"},
+		{"a file with the sticky bit that others can write", ars, func(t *testing.T, h hostConfig) { chmod(t, h.paths[key], 0o602|fs.ModeSticky) }, "remove its group and other write permission (chmod go-w)"},
 		{"a file that is a link", ars, func(t *testing.T, h hostConfig) { link(t, h, key, h.paths[key], "") }, "is a symbolic link on this host: name tls.key_file by a path with no link in it"},
 		{"a file that is a folder", ars, func(t *testing.T, h hostConfig) { h.set(t, key, h.paths[root]) }, "is not a regular file on this host"},
 		{"a file that is missing", ars, func(t *testing.T, h hostConfig) { h.set(t, key, h.paths[key]+"-none") }, "does not exist on this host"},
@@ -429,7 +643,11 @@ func TestHostCheckJudgesLikeTheServices(t *testing.T) {
 		{"a file whose path starts with two slashes", ars, func(t *testing.T, h hostConfig) { h.set(t, key, "/"+h.paths[key]) }, "must be an absolute path without a trailing slash, . or .."},
 		{"a state folder its group can read", ars, func(t *testing.T, h hostConfig) { chmod(t, h.paths[root], 0o750) }, ""},
 		{"a state folder its group can write", ars, func(t *testing.T, h hostConfig) { chmod(t, h.paths[root], 0o770) }, "has mode 0770: remove its group and other write permission (chmod go-w)"},
-		{"a state folder with the sticky bit that others can write", ars, func(t *testing.T, h hostConfig) { chmod(t, h.paths[root], 0o777|fs.ModeSticky) }, "remove its group and other write permission (chmod go-w)"},
+		{"a state folder with the sticky bit that others can write", ars, func(t *testing.T, h hostConfig) { chmod(t, h.paths[root], 0o777|fs.ModeSticky) }, "is a folder that other users can write, and its sticky bit does not protect the state in it: name a folder that other users cannot write"},
+		{"a state folder with the sticky bit that only its owner can write", ars, func(t *testing.T, h hostConfig) { chmod(t, h.paths[root], 0o755|fs.ModeSticky) }, ""},
+		{"an index in a folder with the sticky bit", ars, func(t *testing.T, h hostConfig) {
+			chmod(t, filepath.Dir(h.paths["storage.index_file"]), 0o777|fs.ModeSticky)
+		}, "is a folder that other users can write, and its sticky bit does not protect the state in it: name a folder that other users cannot write"},
 		{"a state folder that is a link", ars, func(t *testing.T, h hostConfig) { link(t, h, root, h.paths[root], "") }, "is a symbolic link on this host: name storage.root_dir by a path with no link in it"},
 		{"a state folder that is a file", ars, func(t *testing.T, h hostConfig) { h.set(t, root, h.paths[key]) }, "is not a folder on this host"},
 		{"a state folder below a link", ars, func(t *testing.T, h hostConfig) { link(t, h, root, filepath.Dir(h.paths[root]), "/it") }, "on this host, is a symbolic link: name storage.root_dir by a path with no link in it"},
@@ -454,6 +672,38 @@ func TestHostCheckJudgesLikeTheServices(t *testing.T) {
 				t.Fatalf("the host check does not refuse in one line with %q: exit %d, %q", test.refusal, code, output)
 			}
 		})
+	}
+}
+
+// ES takes white space off an execution root, and the host check has to take
+// off the same characters: Python counts more of them as white space than Go,
+// and the two would then look at different folders.
+func TestHostCheckTrimsAnExecutionRootLikeES(t *testing.T) {
+	const field = "execution.staging_root_dir"
+	es := services[3]
+	h := newHostConfig(t, es)
+	root := h.paths[field]
+	spaces := "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+	for value, want := range map[string]string{
+		spaces + root + spaces: root,
+		root + "\x1c":          root + "\x1c",
+		root + "\x1d ":         root + "\x1d",
+		root + " \x1e":         root + " \x1e",
+		root + "\x1f":          root + "\x1f",
+		root + "\u200b":        root + "\u200b",
+	} {
+		h.set(t, field, value)
+		paths, _ := h.trusted(t, es)
+		opened := ""
+		for _, path := range paths {
+			if path.Name == field {
+				opened = path.Value
+			}
+		}
+		output, code := pathtrust.HostCheck(t, "--list", "es", h.path)
+		if opened != want || code != 0 || !strings.Contains("\n"+output, "\n"+field+"\t"+want+"\n") {
+			t.Errorf("%q: want %q, ES opens %q, and the host check (exit %d) reads\n%s", value, want, opened, code, output)
+		}
 	}
 }
 

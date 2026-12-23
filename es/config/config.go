@@ -41,6 +41,11 @@ type Config struct {
 	// trust floor (.docs/system_overview/configuration.md, "state"). The
 	// loader accepts a config without it; ES does not start without it.
 	State StateConfig `json:"state,omitempty"`
+	// SystemCABundleFile is no field of es.json: Load takes it from
+	// SSL_CERT_FILE in ES's own environment. When it is set, ES reads the
+	// system's CAs for the TLS bundle of its runs from that file, and not
+	// from the usual files below /etc (es/admission, readSystemCABundle).
+	SystemCABundleFile string `json:"-"`
 }
 
 type StateConfig struct {
@@ -261,6 +266,8 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("decode config: %w", err)
 	}
 
+	cfg.SystemCABundleFile = strings.TrimSpace(os.Getenv("SSL_CERT_FILE"))
+
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -371,11 +378,11 @@ func (c Config) Validate() error {
 
 // TrustedPaths are the paths of c that ES holds to the parent-folder rule
 // when it starts (internal/pathtrust): each file and folder of es.json that
-// is a secret, a trust anchor, state or code ES runs. Three paths are not
-// here: state.dir, which es/controlstate holds to the same rule and more
-// each time it opens the database, the SPIRE socket, which ES does not open
-// but mounts into every run, and the config file itself, which cmd/es
-// checks.
+// is a secret, a trust anchor, state or code ES runs, and the CA file that
+// its environment names. Three paths are not here: state.dir, which
+// es/controlstate holds to the same rule and more each time it opens the
+// database, the SPIRE socket, which ES does not open but mounts into every
+// run, and the config file itself, which cmd/es checks.
 func (c Config) TrustedPaths() []pathtrust.Path {
 	paths := []pathtrust.Path{
 		{Name: "tls.cert_file", Value: c.TLS.CertFile},
@@ -390,6 +397,9 @@ func (c Config) TrustedPaths() []pathtrust.Path {
 	}
 	if !c.SubmitConfigured() {
 		return paths
+	}
+	if c.SystemCABundleFile != "" {
+		paths = append(paths, pathtrust.Path{Name: "environment variable SSL_CERT_FILE", Value: c.SystemCABundleFile})
 	}
 	return append(paths,
 		pathtrust.Path{Name: "nomad.root_ca_file", Value: c.Nomad.RootCAFile},
@@ -411,9 +421,8 @@ func cleanRoot(root string) string {
 // roots themselves out of the folders that runs can reach, and those folders
 // out of them: the execution roots, which hold what runs read and write, and
 // the folder of the SPIRE Workload API socket, which every run mounts. It
-// compares the names of the paths. ES refuses a link in each of them when it
-// starts, apart from the socket's, whose folder an operator who names it
-// through a link has to place with care.
+// compares the names of the paths, so an operator names the socket by a path
+// with no link in it; the check of the trusted paths refuses links in those.
 func (c Config) validatePlacement() error {
 	reachable := []struct{ name, path string }{
 		{"execution.staging_root_dir", cleanRoot(c.Execution.StagingRootDir)},

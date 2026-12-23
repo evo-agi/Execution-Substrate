@@ -1404,8 +1404,10 @@ func TestTrustedPathsMustStayOutsideTheFoldersRunsReach(t *testing.T) {
 		"execution.retained_result_auth.key_file":            func(c *Config, v string) { c.Execution.RetainedResultAuth.KeyFile = v },
 		"execution.runtime_support_binary":                   func(c *Config, v string) { c.Execution.RuntimeSupportBinary = v },
 		"state.dir":                                          func(c *Config, v string) { c.State.Dir = v },
+		"environment variable SSL_CERT_FILE":                 func(c *Config, v string) { c.SystemCABundleFile = v },
 	}
 	base := validSubmitTestConfig()
+	base.SystemCABundleFile = "/srv/es-own/ca.pem"
 	names := map[string]bool{"state.dir": true}
 	for _, path := range base.TrustedPaths() {
 		if !path.MadeAtStart {

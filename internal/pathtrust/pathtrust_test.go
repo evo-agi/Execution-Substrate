@@ -147,8 +147,10 @@ func TestCheckHoldsEveryPathToTheParentFolderRule(t *testing.T) {
 		{"a file for a folder", plain(func(l layout) Path { return folder(l.secret) }), "storage.root_dir {secret} is not a folder: name a folder"},
 		{"a file its group can write", withMode(secretOf, 0o620, secret), "tls.key_file {secret} has mode 0620: remove its group and other write permission (chmod go-w)"},
 		{"a file others can write", withMode(secretOf, 0o602, secret), "tls.key_file {secret} has mode 0602: remove its group and other write permission (chmod go-w)"},
+		{"a file with the sticky bit that others can write", withMode(secretOf, 0o602|fs.ModeSticky, secret), "tls.key_file {secret} has mode 0602: remove its group and other write permission (chmod go-w)"},
 		{"a state folder its group can write", withMode(stateOf, 0o770, state), "storage.root_dir {state} has mode 0770: remove its group and other write permission (chmod go-w)"},
-		{"a state folder with the sticky bit that others can write", withMode(stateOf, 0o777|fs.ModeSticky, state), "storage.root_dir {state} has mode 0777: remove its group and other write permission (chmod go-w)"},
+		{"a state folder with the sticky bit that others can write", withMode(stateOf, 0o777|fs.ModeSticky, state), "storage.root_dir {state} is a folder that other users can write, and its sticky bit does not protect the state in it: name a folder that other users cannot write"},
+		{"a state folder with the sticky bit that only its owner can write", withMode(stateOf, 0o755|fs.ModeSticky, state), ""},
 
 		{"a parent its group can write", withMode(folderOf, 0o775, secret), "{folder}, above tls.key_file, has mode 0775: its group and others must not write it"},
 		{"a parent others can write", withMode(folderOf, 0o757, secret), "{folder}, above tls.key_file, has mode 0757: its group and others must not write it"},
@@ -163,6 +165,8 @@ func TestCheckHoldsEveryPathToTheParentFolderRule(t *testing.T) {
 			"{folder}, above execution.staging_root_dir, has mode 0775: its group and others must not write it"},
 		{"a missing folder in one with the sticky bit", withMode(folderOf, 0o777|fs.ModeSticky, func(l layout) Path { return made(l.folder + "/a/b") }),
 			"execution.staging_root_dir {folder}/a/b does not exist, and other users can make it first in {folder}: make it yourself before ARS starts, or name a folder elsewhere"},
+		{"a missing folder in one with the sticky bit that only its group can write", withMode(folderOf, 0o770|fs.ModeSticky, func(l layout) Path { return made(l.folder + "/a") }),
+			"execution.staging_root_dir {folder}/a does not exist, and other users can make it first in {folder}: make it yourself before ARS starts, or name a folder elsewhere"},
 		{"a missing folder whose first one is in one with the sticky bit", withMode(folderOf, 0o777|fs.ModeSticky, func(l layout) Path { return made(l.folder + "/a") }),
 			"execution.staging_root_dir {folder}/a does not exist, and other users can make it first in {folder}: make it yourself before ARS starts, or name a folder elsewhere"},
 		{"a missing folder below a link", func(t *testing.T, l layout) Path { return made(symlink(t, l.folder, l.upper+"/link") + "/a/b") },
@@ -279,8 +283,8 @@ func TestCheckRefusesPathsOfAnotherUser(t *testing.T) {
 			"storage.root_dir {state} belongs to user 65534: it must belong to root or to ARS's user 0"},
 		{"the folder a missing one goes into", give(func(l layout) string { return l.state }, false, func(l layout) Path { return made(l.state + "/a") }),
 			"{state}, above execution.staging_root_dir, belongs to user 65534: every folder above it must belong to root or to ARS's user 0"},
-		// Supported-local: ES runs as root and reads the operator's files.
-		{"a file in a folder only its owner can write", give(func(l layout) string { return l.secret }, false, secret), ""},
+		{"a file in a folder only its owner can write", give(func(l layout) string { return l.secret }, false, secret),
+			"tls.key_file {secret} belongs to user 65534: it must belong to root or to ARS's user 0"},
 		{"a file in a folder with the sticky bit", give(func(l layout) string { return l.secret }, true, secret),
 			"tls.key_file {secret} belongs to user 65534: it must belong to root or to ARS's user 0"},
 	}, func(t *testing.T, path Path, refused bool) {
@@ -299,15 +303,50 @@ func TestCheckRefusesPathsOfAnotherUser(t *testing.T) {
 	})
 }
 
-// A service that is not root accepts the folders of root and its own, and
-// refuses those of a third user. The test takes each user's rights in turn
-// and gives them back.
+// Supported-local: ES runs as root and reads the operator's files. It is the
+// one service that then accepts a file of another user, and only where that
+// user could not put another file in its place.
+func TestCheckAcceptsTheOperatorsFilesForESAsRoot(t *testing.T) {
+	if !continueAsRoot(t) {
+		return
+	}
+	l := newLayout(t)
+	if err := os.Chown(l.secret, nobody, nobody); err != nil {
+		t.Fatal(err)
+	}
+	refusal := fmt.Sprintf("tls.key_file %s belongs to user %d: it must belong to root or to ", l.secret, nobody)
+	if err := Service("ES").Check(file(l.secret)); err != nil {
+		t.Errorf("ES: %v", err)
+	}
+	for _, service := range []Service{"ARS", "EGS", "AGS"} {
+		if err := service.Check(file(l.secret)); err == nil || err.Error() != refusal+string(service)+"'s user 0" {
+			t.Errorf("%s: got %v, want %s%s's user 0", service, err, refusal, service)
+		}
+	}
+	for _, mode := range []fs.FileMode{0o777, 0o770, 0o757} {
+		chmod(t, l.folder, mode|fs.ModeSticky)
+		if err := Service("ES").Check(file(l.secret)); err == nil || err.Error() != refusal+"ES's user 0" {
+			t.Errorf("ES, in a folder with the sticky bit and mode %o: got %v, want %sES's user 0", mode, err, refusal)
+		}
+	}
+}
+
+// A service that is not root accepts the files and folders of root and its
+// own, and refuses those of a third user. The test takes each user's rights
+// in turn and gives them back.
 func TestCheckAcceptsRootAndTheServicesOwnUser(t *testing.T) {
 	if !continueAsRoot(t) {
 		return
 	}
 	l := newLayout(t)
 	if err := os.Chown(l.state, nobody, nobody); err != nil {
+		t.Fatal(err)
+	}
+	theirs := filepath.Join(l.folder, "theirs")
+	if err := os.WriteFile(theirs, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(theirs, nobody, nobody); err != nil {
 		t.Fatal(err)
 	}
 	// The test's own folders above l.upper belong to root here and must let
@@ -317,21 +356,32 @@ func TestCheckAcceptsRootAndTheServicesOwnUser(t *testing.T) {
 	}
 	key := filepath.Join(l.state, "key")
 	for _, test := range []struct {
-		uid  int
-		want string
+		uid         int
+		above, file string
 	}{
-		{nobody, "<nil>"},
-		{nobody - 1, fmt.Sprintf("%s, above the key, belongs to user %d: every folder above it must belong to root or to ES's user %d", l.state, nobody, nobody-1)},
+		{nobody, "<nil>", "<nil>"},
+		{
+			nobody - 1,
+			fmt.Sprintf("%s, above the key, belongs to user %d: every folder above it must belong to root or to ES's user %d", l.state, nobody, nobody-1),
+			fmt.Sprintf("tls.key_file %s belongs to user %d: it must belong to root or to ES's user %d", theirs, nobody, nobody-1),
+		},
 	} {
 		if err := syscall.Seteuid(test.uid); err != nil {
 			t.Fatal(err)
 		}
-		err := Service("ES").CheckAbove("the key", key)
+		above := Service("ES").CheckAbove("the key", key)
+		theirFile, rootsFile := Service("ES").Check(file(theirs)), Service("ES").Check(file(l.secret))
 		if back := syscall.Seteuid(0); back != nil {
 			t.Fatal(back)
 		}
-		if got := fmt.Sprint(err); got != test.want {
-			t.Errorf("as user %d: got  %s\nwant %s", test.uid, got, test.want)
+		if got := fmt.Sprint(above); got != test.above {
+			t.Errorf("a folder above, as user %d: got  %s\nwant %s", test.uid, got, test.above)
+		}
+		if got := fmt.Sprint(theirFile); got != test.file {
+			t.Errorf("a file, as user %d: got  %s\nwant %s", test.uid, got, test.file)
+		}
+		if rootsFile != nil {
+			t.Errorf("root's file, as user %d: %v", test.uid, rootsFile)
 		}
 	}
 }
