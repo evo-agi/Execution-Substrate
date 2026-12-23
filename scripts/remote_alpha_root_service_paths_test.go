@@ -894,7 +894,10 @@ func byPathOwnershipChangeLines(source string) []string {
 // nomad_folder_take_back, which also removes the folders' ACLs; and
 // nomad_config_write's new chmod 0640 sets the mode of the temporary file
 // that the same root shell has just created exclusively in the root-owned
-// /etc/nomad.d.
+// /etc/nomad.d. Its two lines for the pinned Nomad and the update window set
+// the mode of /etc/systemd/system/nomad.service, in a folder that only root
+// can change, and of a copy of the clone's scripts that the same shell has
+// just made as root in its own mktemp -d folder (0700) in /root.
 //
 // control_plane.sh's fourth line (ES #117) is the ARS storage probe's chmod
 // 600 of the runtime record it has just created, as ARS's identity in its
@@ -905,11 +908,12 @@ func byPathOwnershipChangeLines(source string) []string {
 // remote_alpha_rotate_signing_keys.sh's two lines came with ES PR #76 and
 // are the text of its refusals (the advice to hand the clone to root, and
 // to make it writable by no one else); the wrapper changes no owner or
-// mode itself. remote_alpha_upgrade_ags.sh carries the same check word for
-// word, and its two lines are the same two refusals.
+// mode itself. remote_alpha_upgrade_ags.sh and remote_alpha_host_updates.sh
+// carry the same check word for word, and their two lines are the same two
+// refusals.
 var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/01_bringup.sh":                                           1,
-	"scripts/70_linux_setup.sh":                                       8,
+	"scripts/70_linux_setup.sh":                                       10,
 	"scripts/72_supported_local_setup.sh":                             7,
 	"scripts/73_supported_local_proof.sh":                             1,
 	"scripts/internal/control_plane.sh":                               4,
@@ -927,6 +931,7 @@ var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh":  1,
 	"scripts/internal/remote_alpha_vault_workload_auth_check.sh":      2,
 	"scripts/nomad_acl_setup.sh":                                      1,
+	"scripts/remote_alpha_host_updates.sh":                            2,
 	"scripts/remote_alpha_operator.sh":                                10,
 	"scripts/remote_alpha_rotate_signing_keys.sh":                     2,
 	"scripts/remote_alpha_upgrade_ags.sh":                             2,

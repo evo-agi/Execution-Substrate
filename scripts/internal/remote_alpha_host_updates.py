@@ -386,20 +386,21 @@ def stop(*names):
 
 
 def es_problem():
-    """Why ES does not answer /health as ready, or None."""
+    """Why ES does not answer /health as ready, or None. ES answers 200 also
+    while it is not ready."""
     http = json.loads(read(ES_CONFIG))["http"]
-    settings = dict(line.split("=", 1) for line in read(HEALTHCHECK_ENV).splitlines()
-                    if "=" in line and not line.startswith("#"))
+    settings = dict(line.split("=", 1) for line in read(HEALTHCHECK_ENV).splitlines() if "=" in line)
     ca, cert, key = (settings[name].strip("\"'") for name in ("CA_CERT", "OPERATOR_CERT", "OPERATOR_KEY"))
-    result = run("/usr/bin/curl", "-q", "--noproxy", "*", "--proto", "=https", "-sS", "-m", "10", "--cacert", ca,
-                 "--cert", cert, "--key", key, f"https://{http['bind_address']}:{http['port']}/health", check=False)
+    result = run("/usr/bin/curl", "-q", "--noproxy", "*", "--proto", "=https", "-sS", "-m", "10", "-w", "\\n%{http_code}\\n",
+                 "--cacert", ca, "--cert", cert, "--key", key, f"https://{http['bind_address']}:{http['port']}/health", check=False)
+    body, _, code = result.stdout.rstrip("\n").rpartition("\n")
     try:
-        answer = json.loads(result.stdout)
-        if result.returncode == 0 and answer["status"] == "healthy" and answer["ready"] is True:
+        answer = json.loads(body)
+        if result.returncode == 0 and code == "200" and answer["status"] == "healthy" and answer["ready"] is True:
             return None
     except (ValueError, KeyError, TypeError):
         pass
-    return f"ES is not ready: {result.stdout.strip()[:300] or 'no answer'}"
+    return f"ES is not ready: {' '.join(result.stdout.split())[:300]}"
 
 
 def start_es():

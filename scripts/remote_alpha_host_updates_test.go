@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -114,9 +115,10 @@ case $name in
       ends curl
     fi
     [[ $(cat "$fake/units/es.service/ActiveState") == active ]] || { echo "connection refused"; exit 7; }
-    [[ "$*" == "-q --noproxy * --proto =https -sS -m 10 --cacert /tls/ca.pem --cert /tls/op.pem --key /tls/op-key.pem https://127.0.0.1:8445/health" ]] ||
+    [[ "$*" == "-q --noproxy * --proto =https -sS -m 10 -w \n%{http_code}\n --cacert /tls/ca.pem --cert /tls/op.pem --key /tls/op-key.pem https://127.0.0.1:8445/health" ]] ||
       { echo "unexpected curl $*"; exit 2; }
     cat "$fake/health"
+    printf '\n%s\n' "$(cat "$fake/health-code")"
     ends health ;;
   sha256sum) echo "$(cat "$fake/archive-sha256")  $1" ;;
   uname) expects -m; echo x86_64 ;;
@@ -207,7 +209,7 @@ func newUpdatesHost(t *testing.T) *updatesHost {
 	}
 	h.write("/opt/nomad/data/alloc/one/log", "a run's log\n", 0o600)
 	h.write("/etc/execution-substrate/es.json", `{"http": {"bind_address": "127.0.0.1", "port": 8445}}`, 0o644)
-	h.write("/etc/execution-substrate/healthcheck.env", "# comment\nCA_CERT=/tls/ca.pem\nOPERATOR_CERT=\"/tls/op.pem\"\nOPERATOR_KEY='/tls/op-key.pem'\n", 0o600)
+	h.write("/etc/execution-substrate/healthcheck.env", "# comment\nOTHER=a=b=c\nCA_CERT=/tls/ca.pem\nOPERATOR_CERT=\"/tls/op.pem\"\nOPERATOR_KEY='/tls/op-key.pem'\n", 0o600)
 	h.write("/etc/execution-substrate/nomad-acl/observer-token", "observer-secret\n", 0o400)
 	h.write("/run/lock-folder", "", 0o644) // makes /run
 	h.write(dpkgLock, "", 0o640)
@@ -219,6 +221,7 @@ func newUpdatesHost(t *testing.T) *updatesHost {
 	h.write("/fake/containers", "[]", 0o644)
 	h.write("/fake/allocations", `[{"ID": "aaaaaaaa-1", "ClientStatus": "complete"}, {"ID": "bbbbbbbb-2", "ClientStatus": "failed"}, {"ID": "cccccccc-3", "ClientStatus": "lost"}]`, 0o644)
 	h.write("/fake/health", `{"status": "healthy", "ready": true}`, 0o644)
+	h.write("/fake/health-code", "200", 0o644)
 	h.write("/fake/apt-simulation", "", 0o644)
 	h.write("/fake/apt-config", "APT::Periodic \"\";\nAPT::Periodic::Enable \"1\";\nAPT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n", 0o644)
 	for _, unit := range []string{"nomad.service", "docker.service", "containerd.service", "es.service", "vault.service", "spire-agent.service", "apt-daily.timer", "apt-daily-upgrade.timer"} {
@@ -417,6 +420,7 @@ func TestHostUpdatesUpgradeNomadAndRollback(t *testing.T) {
 	t.Parallel()
 	h := newUpdatesHost(t)
 	h.write("/opt/nomad/data/client/state.db", "state 2.0.0\n", 0o600)
+	h.write("/fake/units/es.service/User", "daemon\n", 0o644)
 	before := h.files()
 	// The new Nomad changes its state in place.
 	h.write("/fake/on/start-nomad.service", "#!/bin/bash\n[[ -e '"+h.path("/usr/bin/nomad")+"' ]] || echo 'raft 2.1.1' >'"+h.path("/opt/nomad/data/server/raft/raft.db")+"'\n", 0o755)
@@ -439,13 +443,25 @@ func TestHostUpdatesUpgradeNomadAndRollback(t *testing.T) {
 			t.Fatalf("%s: %v %v, want mode %o", name, info, err, want)
 		}
 	}
+	account, err := user.Lookup("daemon")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nomadACL := func(command string) string {
+		return "-I -B " + repoPath("scripts/internal/nomad_acl.py") + " " + command + " --addr https://127.0.0.1:4646 --ca-file /etc/nomad.d/tls/ca.pem" +
+			" --es-token-file /etc/execution-substrate/nomad-acl/es-token --es-token-owner " + account.Uid + ":" + account.Gid +
+			" --observer-token-file /etc/execution-substrate/nomad-acl/observer-token --observer-token-owner 0:0"
+	}
 	placement := h.read("/fake/nomad_acl-placement")
-	fresh := regexp.MustCompile(` --fresh-after (\d+) --wait-seconds 120\n$`).FindStringSubmatch(placement)
-	if fresh == nil || fresh[1] < fmt.Sprint(started) || !strings.Contains(placement, " --es-config /etc/execution-substrate/es.json ") {
+	fresh := regexp.MustCompile(` --fresh-after (\d+) `).FindStringSubmatch(placement)
+	if fresh == nil || fresh[1] < fmt.Sprint(started) {
 		t.Fatalf("placement ran as %q; a node must count only once it registered after this start", placement)
 	}
-	if check := h.read("/fake/nomad_acl-check"); !strings.HasSuffix(check, " --management-token-file /etc/execution-substrate/nomad-acl/management-token\n") {
-		t.Fatalf("check ran as %q", check)
+	if want := nomadACL("placement") + " --es-config /etc/execution-substrate/es.json --fresh-after " + fresh[1] + " --wait-seconds 120\n"; placement != want {
+		t.Fatalf("placement ran as\n%s\nwant\n%s", placement, want)
+	}
+	if check, want := h.read("/fake/nomad_acl-check"), nomadACL("check")+" --management-token-file /etc/execution-substrate/nomad-acl/management-token\n"; check != want {
+		t.Fatalf("check ran as\n%s\nwant\n%s", check, want)
 	}
 	if link, err := os.Readlink(h.path(h.backup() + "/nomad.d/tls-link")); err != nil || link != "tls" {
 		t.Fatalf("the backup did not keep a link as a link: %q %v", link, err)
@@ -577,13 +593,16 @@ func TestHostUpdatesUpgradeRefusesBeforeItChangesAnything(t *testing.T) {
 			"Nomad did not list ES's allocations: Permission denied", nil},
 		{"ES is unhealthy", func(h *updatesHost) { h.write("/fake/health", `{"status": "unhealthy", "ready": true}`, 0o644) }, "ES is not ready", nil},
 		{"ES is not ready", func(h *updatesHost) { h.write("/fake/health", `{"status": "healthy", "ready": false}`, 0o644) }, "ES is not ready", nil},
-		{"ES's answer is cut off", func(h *updatesHost) { h.write("/fake/fails/health", " curl: (18) transfer closed", 0o644) },
-			`ES is not ready: {"status": "healthy", "ready": true} curl: (18) transfer closed`, nil},
+		{"ES's answer is cut off", func(h *updatesHost) { h.write("/fake/fails/health", "", 0o644) },
+			`ES is not ready: {"status": "healthy", "ready": true} 200` + "\n", nil},
+		{"ES answers with another status", func(h *updatesHost) { h.write("/fake/health-code", "203", 0o644) },
+			`ES is not ready: {"status": "healthy", "ready": true} 203` + "\n", nil},
 		{"ES does not answer", func(h *updatesHost) {
 			h.write("/fake/health", "", 0o644)
-			h.write("/fake/fails/health", "", 0o644)
-		}, "ES is not ready: no answer", nil},
-		{"ES does not answer JSON", func(h *updatesHost) { h.write("/fake/health", "bad gateway", 0o644) }, "ES is not ready: bad gateway", nil},
+			h.write("/fake/health-code", "000", 0o644)
+			h.write("/fake/fails/health", "curl: (7) refused\n", 0o644)
+		}, "ES is not ready: 000 curl: (7) refused\n", nil},
+		{"ES does not answer JSON", func(h *updatesHost) { h.write("/fake/health", "bad\ngateway", 0o644) }, "ES is not ready: bad gateway 200\n", nil},
 		{"Nomad is stopped", func(h *updatesHost) { h.write("/fake/units/nomad.service/ActiveState", "failed\n", 0o644) }, "Nomad and Docker must run before the upgrade", nil},
 		{"Docker is stopped", func(h *updatesHost) { h.write("/fake/units/docker.service/ActiveState", "inactive\n", 0o644) }, "Nomad and Docker must run before the upgrade", nil},
 		{"there is no Nomad", func(h *updatesHost) { _ = os.Remove(h.path("/usr/lib/systemd/system/nomad.service")) }, "this host has no nomad.service", nil},
@@ -651,6 +670,66 @@ func TestHostUpdatesUpgradeRefusesBeforeItChangesAnything(t *testing.T) {
 				if left, _ := filepath.Glob(h.path(nomadBackups) + "/*"); len(left) != 0 {
 					t.Fatalf("a refused upgrade left %v", left)
 				}
+			}
+		})
+	}
+}
+
+// Only a backup with a manifest was ever complete, so only that one can be
+// an upgrade that was cut off.
+func TestHostUpdatesIgnoresAnUnfinishedBackup(t *testing.T) {
+	t.Parallel()
+	h := newUpdatesHost(t)
+	h.write(nomadBackups+"/20260101T000000Z-1.0.0-to-2.0.0/nomad", "half", 0o600)
+	output, code, log := h.run("upgrade-nomad")
+	wantHostUpdates(t, output, code, 0, "Nomad 2.1.1 runs")
+	h.wantLog(log, updatesHostUpgrade...)
+}
+
+// The window's own copy has no setup script beside it.
+func TestHostUpdatesUpgradeNeedsTheClone(t *testing.T) {
+	t.Parallel()
+	h := newUpdatesHost(t)
+	clone := h.ownClone()
+	if err := os.Remove(filepath.Join(clone, "70_linux_setup.sh")); err != nil {
+		t.Fatal(err)
+	}
+	output, code, log := h.run("upgrade-nomad")
+	wantHostUpdates(t, output, code, 1, "refused, nothing was changed: ", "70_linux_setup.sh with its nomad_release block is not here; run this from the clone")
+	h.wantLog(log)
+}
+
+// ES gets its time to become ready, and no more than that.
+func TestHostUpdatesWaitsForES(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct{ name, onHealth, want string }{
+		{"it becomes ready", `[[ $(wc -l <"$looks") -lt 3 ]] || echo '{"status": "healthy", "ready": true}' >"${looks%/*}/health"`, "ES is ready\n"},
+		{"it does not", ":", `failed: ES is not ready: {"status": "healthy", "ready": false} 200 (4 s after its start)` + "\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			h := newUpdatesHost(t)
+			h.write("/fake/health", `{"status": "healthy", "ready": false}`, 0o644)
+			h.write("/fake/on/health", "#!/bin/bash\nlooks='"+h.path("/fake/looks")+"'\necho look >>\"$looks\"\n"+test.onHealth+"\n", 0o755)
+			cmd := exec.Command("python3", "-I", "-B", "-c", `
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("tool", sys.argv[1])
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+tool.HOST_ROOT = sys.argv[2]
+tool.WAIT_SECONDS = 4
+try:
+    tool.start_es()
+except tool.Failed as exc:
+    print("failed:", exc)
+`, h.tool, h.root)
+			cmd.Dir = h.root
+			output, err := cmd.CombinedOutput()
+			if err != nil || string(output) != test.want {
+				t.Fatalf("%v %q, want %q", err, output, test.want)
+			}
+			if looks := strings.Count(h.read("/fake/looks"), "look"); looks > 8 {
+				t.Fatalf("ES was asked %d times in 4 seconds", looks)
 			}
 		})
 	}
