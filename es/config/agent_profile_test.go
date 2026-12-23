@@ -139,7 +139,7 @@ func agentGrantsConfig(lane string) *WorkloadGrantsConfig {
 	return grants
 }
 
-// Until WI-3, ES does not start when a grant gives the agent profile a lane
+// Until WI-3f, ES does not start when a grant gives the agent profile a lane
 // that reaches the workload-zone Vault, whether or not the profile is
 // enabled (contracts.md section 5B).
 func TestStartupRefusesAnAgentProfileGrantOfALaneThatReachesVault(t *testing.T) {

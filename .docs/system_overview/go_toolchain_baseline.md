@@ -118,15 +118,12 @@ digests, and tags each with the name that the tests use.
 ECR Public takes one pull a second from a client that has not signed in, so
 a pull that fails waits and tries again, five tries in all.
 It reads the SPIRE value from `scripts/internal/spire_release.sha256`, the pin
-file that `scripts/72_supported_local_setup.sh` checks SPIRE against, so CI
-and that script accept the same SPIRE file. The step reads that file as text
-and sources no script, because it also writes `GITHUB_PATH` and `GITHUB_ENV`:
-it runs nothing that the self-check does not hold. Like the script's reader,
-it refuses the file when any line is not a SHA-256, two spaces and a file
-name, and wants exactly one line for the SPIRE file; an `es/app` test runs the
-step's lines next to the script's reader on the same pin files and wants the
-same answer. So the `es/app` integration tests that start a Nomad agent with
-the Docker driver, and the supported-local setup test that runs Vault and
+file that the test of the SPIRE agent script also checks its SPIRE against. The
+step reads that file as text and refuses it when any line is not a SHA-256, two
+spaces and a file name, or when not exactly one line is for the SPIRE file; an
+`es/app` test runs the step's lines on whole and on broken pin files. So the
+`es/app` integration tests that start a Nomad agent with
+the Docker driver, and the tests of the Remote Alpha scripts that run Vault and
 SPIRE, run on that runner. The job sets `AWS_EC2_METADATA_DISABLED=true`: the
 runner's EC2 metadata endpoint does not answer, and Nomad's AWS fingerprinter
 would otherwise fail the client of a test agent.

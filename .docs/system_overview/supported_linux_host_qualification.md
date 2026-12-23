@@ -32,7 +32,7 @@ This spec is not:
 The bounded platform direction remains unchanged:
 
 - governed execution
-- platform-owned runtime identity
+- platform-owned runtime identity, for a run that is granted one
 - Docker/Nomad as the current bounded execution substrate
 - Unix/Linux as the intended workload-zone direction
 - SPIFFE/SPIRE integration as a real milestone rather than optional polish
@@ -117,7 +117,7 @@ The supported host still has to satisfy the other active slice-0 runtime assumpt
 - Docker host networking can reach host loopback from the control-plane containers
 - Nomad Docker bind mounts are enabled
 - the supported-local single-node Nomad baseline disables Nomad Docker image cleanup so that local images last; external Docker image pruning remains outside the support claim
-- the configured ES runtime support binary and SPIRE socket paths are valid for the execution path
+- the configured ES runtime support binary path is valid for the execution path
 - the normal governed operator flow can proceed through the existing runbooks
 
 ### Tranche A filesystem-custody validation posture
@@ -370,7 +370,7 @@ If the output instead shows `managed-local`, `bounded-override`, or a failed sub
 
 Do not use `BRINGUP_PROFILE=full scripts/01_bringup.sh up` as the supported proof path. That path manages Nomad locally and remains `bounded-fallback` by definition.
 
-On the Mac VM (section 5), `scripts/72_supported_local_setup.sh setup` was the guest-side repo-owned replacement for the earlier out-of-repo experiment harnesses. It prepares the bounded supported-local proof environment, including the proof-scoped real SPIRE server/agent path and the proof-scoped real Vault dev/test target used by the higher-value runtime-identity credential-flow proof, but it still does not qualify the host by itself.
+On the Mac VM (section 5), `scripts/72_supported_local_setup.sh setup` was the guest-side repo-owned replacement for the earlier out-of-repo experiment harnesses. It prepares the bounded supported-local proof environment, but it still does not qualify the host by itself.
 
 ## 7. Evidence Collection Checklist
 

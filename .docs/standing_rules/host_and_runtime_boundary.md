@@ -56,7 +56,8 @@ unrelated current EGS hardening v2 schema remains current.
   SPIRE entry all runs shared, the broad root selector posture remains until
   the last step of WI-3b deletes the entry
   (`.docs/system_overview/named_workload_identities.md`, section 3).
-- ES has no setting for the SPIRE Workload API socket.
+- ES has no setting for the SPIRE Workload API socket and mounts neither the
+  socket nor its folder into a run.
 - Old root-era staging/results roots remain preserved as rollback/debug/evidence
   state until a later explicit cleanup/archive action after the rollback window
   expires; they must not be recursively re-owned or deleted by inertia.

@@ -40,7 +40,7 @@ func TestWorkstreamFF1NamedWorkloadIdentityDecisionIsDocumented(t *testing.T) {
 		"A workload identity name is a single SPIFFE path segment of 1 to 63 characters from `a-z`, `0-9` and `-`, starting with a letter or a digit.",
 		"A named identity is `spiffe://execution.internal/workload/<name>`.",
 		"`spiffe://execution.internal/workload/<name>/run/<run_id>` is reserved for per-run identities. F1 registers none. Every other path under `workload/` is reserved and unused.",
-		"The shared ID `spiffe://execution.internal/workload` is retired when the identity part of F1 lands.",
+		"The shared ID `spiffe://execution.internal/workload` is retired: ES gives it to no run and no setup script registers it.",
 		"The caller authentication contract refuses every caller whose path is `workload` or starts with `workload/`",
 		"for ARS, AGS, EGS, CGS and ES alike, including the reserved per-run paths.",
 		"This part is implemented: WI-3a landed it, and the refusal ignores letter case.",
@@ -62,7 +62,8 @@ func TestWorkstreamFF1NamedWorkloadIdentityDecisionIsDocumented(t *testing.T) {
 	)
 
 	assertContainsAll(t, "F1 runs without an identity and the helper check", f1,
-		"no runtime helper endpoint, no `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, no helper-private SPIRE socket mount, no runtime-identity tmpfs, and no workload-zone Vault environment.",
+		"no runtime helper endpoint, no `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, no helper-private SPIRE socket mount, no runtime-identity tmpfs, and no workload-zone Vault environment. The supervisor still starts the workload as fixed `10000:10000`. This part is implemented: WI-3b landed it, and until WI-3e it holds for every run, because no rule can name an identity (`.docs/execution_lifecycle/contracts.md`, section 14).",
+		"WI-3f decides whether an agent run may be granted an identity, and replaces that refusal in the same change.",
 		"is refused at admission with `403 workload_identity_not_granted` when no identity is granted.",
 		"ES startup refuses a rule that pairs an identity with a lane that does not.",
 		"The helper refuses to serve the endpoint unless the JWT-SVID that SPIRE returns names exactly that ID. A mismatch is task-fatal before the workload starts.",
@@ -70,11 +71,11 @@ func TestWorkstreamFF1NamedWorkloadIdentityDecisionIsDocumented(t *testing.T) {
 
 	assertContainsAll(t, "F1 SPIRE and Vault posture", f1,
 		"selectors `docker:label:execution-substrate.workload-identity:<name>` and `unix:uid:0`.",
-		"The broad entry that gives `spiffe://execution.internal/workload` to every root process is removed in the same change.",
+		"No script registers the broad entry that gave `spiffe://execution.internal/workload` to every root process. A step of its own deletes one that a host still has (`.docs/system_overview/named_workload_identities.md`, section 3).",
 		"Readiness refuses `submit-ready` while any `workload` entry uses only `unix` selectors or lacks the label selector, or while the registered names differ from the names ES configuration lists, in either direction: an entry that names an identity ES configuration does not list, and a listed identity with no registered entry, Vault role or Vault policy.",
 		"Each name gets a Vault JWT role and a Vault policy, both named `workload-<name>`, with `bound_subject` set to the name's exact SPIFFE ID and explicit `token_ttl`, `token_max_ttl` and `token_bound_cidrs`.",
 		"A name's secrets live under `<name>/shared/` in the workload secret mount. `<name>/runs/` stays free for later per-run secrets.",
-		"The workload-zone Vault runtime config moves to a version 2 blob without a single `auth_role`",
+		"The configuration of the workload-zone Vault that WI-3e brings back has no role field, because the role follows from the name. The Workstream E record in `.docs/standing_rules/workstream_decisions.md` holds the rules that bind it.",
 	)
 
 	assertContainsAll(t, "F1 per-run path and non-changes", f1,
@@ -84,8 +85,9 @@ func TestWorkstreamFF1NamedWorkloadIdentityDecisionIsDocumented(t *testing.T) {
 		"SPIRE issues JWT-SVIDs and Vault issues tokens, secrets and leases. ES brokers none of them.",
 		"The ES public execution request DTO, the response DTOs apart from their `authority_handoff` field, `GET /v1/executions:contract`, `outcome_evidence`, and M6 support-bundle inputs keep their shapes.",
 		"`authority_handoff` stays non-secret evidence, and F1 changes its shape.",
-		"so the identity pull request changes them only with a documented replacement handoff vocabulary and an explicit compatibility and versioning plan, for clients and IM alike.",
-		"For a run without an identity, including a `static-script/default` run whose grant names no identity, `identity_handoff.mode` is `none`, and the fields that describe an endpoint or a Vault login are absent: that run's response loses fields it carries today.",
+		"so they change only with a documented replacement handoff vocabulary and an explicit compatibility and versioning plan, for clients and IM alike.",
+		"For a run without an identity, which today is every run, `authority_path` and `identity_handoff.mode` are `none`, and no field describes an endpoint or a Vault login. This part is implemented: WI-3b landed it (`.docs/execution_lifecycle/contracts.md`, section 7).",
+		"For a run with an identity WI-3e brings back the fields that describe the endpoint and the Vault login: `workload_vault.auth_role` names that name's `workload-<name>` role, and `identity_handoff` gains the non-secret fields `workload_identity` (the name) and `spiffe_id` (the expected ID string). It records the exact shape, including `authority_path`, in `.docs/execution_lifecycle/contracts.md` before it changes code.",
 	)
 
 	for _, row := range []string{
@@ -197,7 +199,7 @@ func TestWorkstreamFF1IsPlannedAndPointedTo(t *testing.T) {
 		"[`"+standingWorkstreamsPath+"` § Workstream F decision record]("+standingWorkstreamsPath+"#workstream-f-decision-record)",
 	)
 	assertContainsAll(t, "Workstream F record F1", f1,
-		"F1 is the next behavior-changing Workstream F slice, approved by the project owner. Its caller refusal (WI-3a) and network grants (WI-2) are implemented; the rest is not yet implemented. The decision is section 11 of `.docs/system_overview/runtime_identity_handoff.md`; the workload grants it adds to C6 are section 5B of `.docs/execution_lifecycle/contracts.md`.",
+		"F1 is the next behavior-changing Workstream F slice, approved by the project owner. Its caller refusal (WI-3a), its network grants (WI-2) and the end of the identity all runs shared (WI-3b) are implemented; the rest is not yet implemented. The decision is section 11 of `.docs/system_overview/runtime_identity_handoff.md`; the workload grants it adds to C6 are section 5B of `.docs/execution_lifecycle/contracts.md`.",
 		"It closes two gaps that existed before F1: every workload run shared one SPIFFE ID and one Vault role, so any workload could read any other workload's secrets; and the publisher's signed `network_access` alone decided network access.",
 		"`spiffe://execution.internal/workload/<name>`, with its own SPIRE entry (Docker label selector plus `unix:uid:0`) and its own Vault role and policy.",
 		"The entry that gives `spiffe://execution.internal/workload` to every root process on the host is removed. ES picks the name from owner grant rules and holds no SPIRE or Vault administrative access; publishers request no name.",
@@ -212,7 +214,8 @@ func TestWorkstreamFF1IsPlannedAndPointedTo(t *testing.T) {
 		"The C6 workload-grant follow-up is part of Workstream F slice F1: two built-in policies read exact-match owner grants from ES deployment/admin configuration, keep every absence listed for the configurable-input follow-up, and cannot be turned off. The network policy is implemented; the identity policy is not yet implemented.",
 	)
 	assertContainsAll(t, "hardening tranche F1 edges", hostRuntimeSection(t, raHardeningHeading),
-		"Workstream F slice F1 removes the broad root selector posture and the one shared Vault role with WI-3; it keeps the other three.",
+		"The root-start runtime supervisor and Nomad task `User: \"0:0\"` remain bounded compatibility edges. No run has a workload identity, so no run uses the SPIRE Workload API socket or the workload-zone Vault. On a host that still has the SPIRE entry all runs shared, the broad root selector posture remains until the last step of WI-3b deletes the entry (`.docs/system_overview/named_workload_identities.md`, section 3).",
+		"ES has no setting for the SPIRE Workload API socket and mounts neither the socket nor its folder into a run.",
 	)
 	assertContainsAll(t, "host network slice F1 firewall", hostRuntimeSection(t, raHostNetworkHeading),
 		"Workstream F slice F1 builds on this firewall rather than replacing it.",

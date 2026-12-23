@@ -818,10 +818,14 @@ func TestReliableSubmitReleaseAnswerRejectsUnsafeMutants(t *testing.T) {
 func TestReliableSubmitDocsListTheAuthorityFields(t *testing.T) {
 	recovery := mustRead(t, submitRecoveryDoc)
 	assertContainsAll(t, "canonical-v1 authority record", recovery,
-		"| `14` authority record | `1` applicability state (present for current Submit); `2` runtime profile name; `3` workload Vault record; `4` workload-zone Vault config digest; `5` trust-flag record. Vault record: `1` mode, `2` address, `3` auth mount, `4` auth role, `5` JWT audience (strings). Trust-flag record: `1` Vault-CA present and `2` combined-TLS present (booleans). |",
+		"| `14` authority record | `1` applicability state (present for current Submit); `2` runtime profile name. |",
 	)
-	assertContainsAll(t, "frozen original authority leaves", compactText(recovery),
-		"ID11 authority count-9; ID12 support digest;",
-		"Authority leaves, in order, are profile, Vault mode/address/auth mount/auth role/JWT audience, zone-config digest and CA/TLS applicability. Job leaves,",
+	assertContainsAll(t, "frozen original", compactText(recovery),
+		"3 original effective plan (count-13); 4 captured material (count-3); 5 PB1 assessment (count-4); 6 image (count-5); 7 placement (count-5); 8 provenance (count-5);",
+		"ID11 authority count-1, the profile; ID12 support digest; ID13 job envelope count-17. Job leaves,",
+		"Captured material count-3 is exact payload bytes, support bytes and ordered mount archives.",
+		"material identity count-3 (primary, support, ordered mount identities).",
+		"Placement count-5 stores original staging/results/datacenter strings and UID/GID u32;",
+		"Provenance count-5 stores exact synthetic marker, primary artifact/payload/support digests and ordered count-3 mount-source identities",
 	)
 }

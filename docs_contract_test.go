@@ -437,8 +437,6 @@ func TestSemanticOwnershipDocsContract(t *testing.T) {
 	assertContainsAll(t, "Tranche B1 semantic ownership", combined,
 		"one private Prepare-versus-Submit intent",
 		"distinct artifact/payload/derivation/output identities",
-		"runtime-identity tmpfs size",
-		"absolute SPIRE source",
 		"Nomad datacenter",
 		"one typed runtime command",
 		"Current authority handoff is unconditionally applicable",
@@ -525,9 +523,7 @@ func TestPrivacyIndependentAssuranceDocsContract(t *testing.T) {
 
 	combined := strings.Join(sections, " ")
 	assertContainsAll(t, "Tranche B2 bounded contract", combined,
-		"workload-zone vault configuration is invalid",
 		"derive execution host context failed",
-		"stage workload vault trust material failed",
 		"derive execution platform state owner failed",
 		"execution submission failed",
 		"routes, http statuses, codes, dto fields",
@@ -593,7 +589,6 @@ func TestFilesystemAndResourceCustodyDocsContract(t *testing.T) {
 	design := compactText(mustRead(t, ".docs/execution_lifecycle/design.md"))
 	implementation := compactText(mustRead(t, ".docs/execution_lifecycle/implementation.md"))
 	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
-	runtimeConfig := compactText(mustRead(t, ".docs/system_overview/runtime_config_ownership.md"))
 	publication := compactText(mustRead(t, ".docs/system_overview/artifact_publication_storage.md"))
 	capabilities := compactText(mustRead(t, ".docs/system_overview/capability_probing.md"))
 	writableState := compactText(mustRead(t, ".docs/system_overview/remote_alpha_beta_es_writable_state_ownership.md"))
@@ -628,8 +623,7 @@ func TestFilesystemAndResourceCustodyDocsContract(t *testing.T) {
 		"governed reclamation is an ES-owned `Reopened redesign seam`",
 	)
 	assertContainsAll(t, "Tranche A implementation accounting", implementation,
-		"portable retained variable byte-content ceiling is 168,558,593 bytes",
-		"168,820,737 bytes as the peak accounted content",
+		"portable retained variable byte-content ceiling is 167,772,160 bytes: the primary payload, runtime support, the 32 MiB of compressed mounts and the 64 MiB that their archives may hold unpacked",
 		"Exclusive `mkdirat` of `<staging_root>/<run_id>` is the first filesystem mutation",
 		"Every post-claim return retains the visible run root",
 		"Incomplete exclusive leaves, unpublished result or normalization temporaries, and startup capability-probe fixtures remain retained",
@@ -651,11 +645,6 @@ func TestFilesystemAndResourceCustodyDocsContract(t *testing.T) {
 		"failed, partial, ambiguous, accepted, terminal, canceled, lost, unknown, and result-publication outcomes all retain `<staging_root>/<run_id>`",
 		"ES does not quarantine, rename, scan, or recursively delete a run root",
 		"existing final bundle is never owner- or mode-reconciled in place",
-	)
-	assertContainsAll(t, "Tranche A runtime-config consumer bounds", runtimeConfig,
-		"enclosing workload-zone runtime-config JSON response to 256 KiB before strict decode",
-		"combined workload bundle to 524,289 bytes",
-		"168,820,737-byte peak ledger includes one temporary system-CA input and no redundant normalized copies",
 	)
 	assertContainsAll(t, "Tranche A artifact consumer bounds", publication,
 		"explicit compatibility/security bounds without changing ARS ownership",
@@ -935,10 +924,9 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"Before the tests, the workflow installs Nomad 2.1.1, Vault 2.2.2 and SPIRE 1.14.4 from release downloads that it checks against reviewed SHA-256 values, and pulls the container images that the tests run by reviewed digest",
 		"It pulls them from `public.ecr.aws/docker/library`, the copy of the Docker official images on Amazon ECR Public, which serves them under the same digests, and tags each with the name that the tests use",
 		"ECR Public takes one pull a second from a client that has not signed in, so a pull that fails waits and tries again, five tries in all",
-		"It reads the SPIRE value from `scripts/internal/spire_release.sha256`, the pin file that `scripts/72_supported_local_setup.sh` checks SPIRE against, so CI and that script accept the same SPIRE file",
-		"The step reads that file as text and sources no script, because it also writes `GITHUB_PATH` and `GITHUB_ENV`: it runs nothing that the self-check does not hold",
-		"Like the script's reader, it refuses the file when any line is not a SHA-256, two spaces and a file name, and wants exactly one line for the SPIRE file; an `es/app` test runs the step's lines next to the script's reader on the same pin files and wants the same answer",
-		"So the `es/app` integration tests that start a Nomad agent with the Docker driver, and the supported-local setup test that runs Vault and SPIRE, run on that runner",
+		"It reads the SPIRE value from `scripts/internal/spire_release.sha256`, the pin file that the test of the SPIRE agent script also checks its SPIRE against",
+		"The step reads that file as text and refuses it when any line is not a SHA-256, two spaces and a file name, or when not exactly one line is for the SPIRE file; an `es/app` test runs the step's lines on whole and on broken pin files",
+		"So the `es/app` integration tests that start a Nomad agent with the Docker driver, and the tests of the Remote Alpha scripts that run Vault and SPIRE, run on that runner",
 		"The job sets `AWS_EC2_METADATA_DISABLED=true`: the runner's EC2 metadata endpoint does not answer, and Nomad's AWS fingerprinter would otherwise fail the client of a test agent",
 		"The tests run in shards, so that the workflow takes about as long as its slowest shard and not as long as all of them together",
 		"`.github/ci/gate-shards.txt` gives each unit to one shard",
@@ -1247,7 +1235,7 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"# Exact Go preflight for local-Go-required setup paths must precede proof/process/workspace mutation.",
 		"preflight_supported_local_setup_go_if_required",
 		"supported_local_setup_repair_test_sentinel",
-		"stop_background_process",
+		`mkdir -- "${PROOF_DIR}"`,
 	)
 
 	operatorScriptTests := mustRead(t, "es/app/operator_scripts_integration_test.go")
@@ -3331,7 +3319,7 @@ func TestReliableSubmitContractAdapterFoundationDocsAndSourceContract(t *testing
 		"implemented `resolved-execution-plan-extraction-foundation` derives one private semantic plan from actual current ES admission and runtime resolution",
 		"That plan is authoritative only for admitted semantics",
 		"the unwired private v1 `PlanBinding` producer consumes its actual frozen tuple rather than re-resolving the same categories",
-		"Separate owned material contains all primary payload, runtime-support, compressed/parsed mount, Vault CA, and combined trust-bundle bytes",
+		"Separate owned material contains all primary payload, runtime-support, and compressed/parsed mount bytes",
 		"The separate private v1 producer now selects only an unwired encoding, commitment and completeness assessment",
 		"does not synthesize `PrepareRequest` or `Manifest` proof from the plan, create a parallel admission engine, change environment or mount admission, or infer authority-handoff inapplicability contrary to current Submit",
 		"Environment and mount validation belong to the shared admission path, which the plan consumes and does not repeat",
@@ -3508,11 +3496,11 @@ func TestReliableSubmitBindingProducerDocsContract(t *testing.T) {
 		assertContainsAll(t, "private binding exact type tags", binding, tag)
 	}
 	table := docSection(t, recoveryRaw,
-		"The eighteen top-level fields and complete nested record field IDs are:",
+		"The sixteen top-level fields and complete nested record field IDs are:",
 		"All scalar integer conversions must fit signed 64-bit range.")
 	rows := strings.Split(table, "\n")
 	last := -1
-	for id := 1; id <= 18; id++ {
+	for id := 1; id <= 16; id++ {
 		marker := fmt.Sprintf("| `%d` ", id)
 		matches := 0
 		position := -1
@@ -5125,7 +5113,7 @@ func TestSharedKernelDecisionIsDocumented(t *testing.T) {
 		"Reason",
 		"Scope",
 		"Removal condition",
-		"AGS publication claims, ARS discoverability/index shapes, ES public execution/lifecycle grammar, and the long-term workload-zone Vault runtime-config owner remain service-owned or reopened elsewhere",
+		"AGS publication claims, ARS discoverability/index shapes, and ES public execution/lifecycle grammar remain service-owned or reopened elsewhere",
 		"generated evidence, support bundles, retained bundles, reports, traces, logs, summaries, proof artifacts",
 		"This A0 decision does not change the runtime path or the runtime-profile selection mechanism.",
 	} {
@@ -5546,7 +5534,6 @@ func TestESExecutionAdmissionModelDecisionIsDocumented(t *testing.T) {
 	for _, required := range []string{
 		"Workstream C ES public admission/execution model decision",
 		"Workstream D policy/authorization redesign",
-		"Workstream E runtime-config ownership redesign",
 		"Workstream F runtime-identity redesign",
 		"ES owns admission composition, prepare-time preflight, submit-time execution handoff, Nomad-backed lifecycle projection, retained opaque result-bundle ownership, and runtime handoff boundary enforcement.",
 		"`internal/contracts/evidence`",
@@ -5608,7 +5595,7 @@ func TestESExecutionAdmissionModelDecisionIsDocumented(t *testing.T) {
 
 	for _, required := range []string{
 		"`.docs/execution_lifecycle/es_execution_admission_model.md`",
-		"Runtime identity endpoint handoff and ES-owned subtree protection for the backing workspace",
+		"Runtime-identity handoff selection, environment injection, reserved path layout, mount assembly, and Nomad job construction. No run has an identity today, so ES hands over none; the path `/run/es-runtime-identity` stays reserved",
 		"Current client compatibility for publish -> prepare -> submit -> status/logs/result/cancel is a retained consumer edge.",
 	} {
 		if !strings.Contains(boundaries, required) {
@@ -5646,7 +5633,7 @@ func TestESExecutionAdmissionModelDecisionIsDocumented(t *testing.T) {
 		"`GET /v1/executions:contract` producer declaration",
 		"`POST /v1/executions:prepare` bounded preflight surface",
 		"`invocation.annotations[\"execution_substrate.runtime_profile\"]`",
-		"Current `/execution/staged`, `/execution/run`, `/execution/run/result`, and run-scoped runtime-identity path conventions",
+		"Current `/execution/staged`, `/execution/run`, `/execution/run/result`, and reserved `/run/es-runtime-identity` path conventions",
 		"Current `authority_handoff` field names and evidence-source labels",
 		"Current `outcome_evidence` JSON field layout and successful logs/result evidence headers",
 		"Current `GET /v1/executions/{run_id}/result` route plus retained `application/gzip` bundles keyed by public `run_id`",
@@ -5808,7 +5795,7 @@ func TestProducerContractPrepareBoundaryTestsAreDocumented(t *testing.T) {
 	)
 
 	assertContainsAll(t, "README on what /health proves", compactText(mustRead(t, "README.md")),
-		"In the current slice, ES `/health` proves only admission-oriented service health; the operator path now layers workload-zone Vault runtime-config validation plus Nomad/Docker checks on top before claiming submit readiness.",
+		"In the current slice, ES `/health` proves only admission-oriented service health; the operator path layers Nomad/Docker checks on top before claiming submit readiness.",
 	)
 
 	assertContainsAll(t, "prepare boundary contract", prepareSection,
@@ -6741,7 +6728,7 @@ func TestPolicyAuthorizationBoundaryClarificationIsDocumented(t *testing.T) {
 	)
 
 	assertContainsAll(t, "ES boundary section", esBoundarySection,
-		"Composition across startup-owned runtime-config references, ARS, and EGS during prepare and submit, with CGS explicitly outside the current hot path",
+		"Composition across ARS and EGS during prepare and submit, with CGS explicitly outside the current hot path",
 		"CGS authorize decisions, policy-approval state, or runtime auth-plan truth as ES hot-path admission inputs, `authority_handoff` facts, `outcome_evidence`, or producer-contract truth",
 		"`verification.derivation_attestation.*` and `verification.workload_identity_binding.*` config/startup verifier shapes are residue from earlier admission forms.",
 	)
@@ -6751,23 +6738,23 @@ func TestPolicyAuthorizationBoundaryClarificationIsDocumented(t *testing.T) {
 		"CGS provides a direct authorize-only surface backed by authenticated caller/workload identity matching and explicit `id.conf` subject records.",
 		"CGS responses remain bounded to decision and audit facts; they do not become runtime auth plans or ES runtime handoff facts.",
 		"CGS is active, but it is intentionally not part of the current ES hot path.",
-		"This current split clarifies today’s boundary only. It does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
+		"This current split clarifies today’s boundary only. It does not settle Workstream F runtime-identity handoff ownership.",
 	)
 
 	assertContainsAll(t, "configuration residue note", configuration,
 		"`verification.derivation_attestation.*` and `verification.workload_identity_binding.*` remain required because the current ES startup path still constructs those verifier shapes",
-		"those two verifier config groups are current configuration/startup-verifier residue, not active shared-kernel authorization meaning, not CGS policy truth, and not a settlement of Workstream E runtime-config ownership or Workstream F runtime-identity handoff",
+		"those two verifier config groups are current configuration/startup-verifier residue, not active shared-kernel authorization meaning, not CGS policy truth, and not a settlement of Workstream F runtime-identity handoff",
 	)
 
 	assertContainsAll(t, "admission model policy split", admissionModel,
 		"ES admission composition remains CGS-independent in the current hot path.",
-		"This decision does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
+		"This decision does not settle Workstream F runtime-identity handoff ownership.",
 		"CGS authorize remains outside the current hot path.",
 	)
 
 	assertContainsAll(t, "implementation residue and independence", implementation,
 		"The current `verification.derivation_attestation` and `verification.workload_identity_binding` config groups remain startup verifier residue from earlier admission shapes.",
-		"they do not add active shared-kernel authorization meaning, CGS policy meaning, Workstream E runtime-config ownership, or Workstream F runtime-identity ownership.",
+		"they do not add active shared-kernel authorization meaning, CGS policy meaning, or Workstream F runtime-identity ownership.",
 		"CGS is not a current read dependency of `Prepare` or `Submit`",
 		"`Prepare` does not call CGS or consume a CGS authorize response.",
 		"`Submit` does not call CGS, and `authority_handoff` remains assembled from ES-selected runtime facts rather than CGS authorize output or policy-approval state.",
@@ -6859,7 +6846,7 @@ func TestVersioningGuardrailBeforeSemanticExpansionIsDocumented(t *testing.T) {
 		"D1a preserves that ES consumes no CGS facts.",
 		"any later ES-consumed authorization fact must be separately versioned and bounded",
 		"current CGS v1 authorize shape, subject grammar, or audit fields.",
-		"This decision does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
+		"This decision does not settle Workstream F runtime-identity handoff ownership.",
 	)
 }
 
@@ -6923,7 +6910,7 @@ func TestCGSV2AuthorizeContractDesignIsDocumented(t *testing.T) {
 		"Control Plane review/approval/checkpoint/finalization semantics",
 		"ES remains a non-consumer in D1b.",
 		"`id.conf` evaluation behavior",
-		"D1b does not expand EGS beyond signer/artifact runtime-trust publication and does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff.",
+		"D1b does not expand EGS beyond signer/artifact runtime-trust publication and does not settle Workstream F runtime-identity handoff.",
 	)
 
 	assertContainsAll(t, "CGS D1b boundary design", cgsBoundarySection,
@@ -6954,7 +6941,7 @@ func TestCGSV2AuthorizeContractDesignIsDocumented(t *testing.T) {
 		"workload-zone Vault ownership facts",
 		"Control Plane review/approval/checkpoint/finalization semantics",
 		"D1b does not expand EGS beyond signer/artifact runtime-trust publication.",
-		"This current split clarifies today’s boundary only. It does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
+		"This current split clarifies today’s boundary only. It does not settle Workstream F runtime-identity handoff ownership.",
 	)
 
 	assertContainsAll(t, "configuration D1b id.conf residue note", configuration,
@@ -6987,7 +6974,7 @@ func TestCGSV2AuthorizeContractDesignIsDocumented(t *testing.T) {
 		"workload-zone Vault ownership facts",
 		"identity-handoff facts",
 		"Control Plane review/approval/checkpoint/finalization semantics",
-		"This decision does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
+		"This decision does not settle Workstream F runtime-identity handoff ownership.",
 	)
 
 	assertContainsAll(t, "EGS D1b non-expansion contract", egsContractSection,
@@ -7088,7 +7075,7 @@ func TestEGSVersionedRuntimeTrustWrapperDesignIsDocumented(t *testing.T) {
 		"Any future EGS versioned trust wrapper must distinguish signed runtime-trust payload facts, unsigned publication/discovery metadata, compatibility routing or API version, and non-authoritative service metadata.",
 		"That hypothetical future wrapper must not carry CGS authorization decisions, Control Plane review/approval/checkpoint/finalization semantics, runtime auth plans, Vault token material, JWT-SVIDs, credential payloads, scheduler truth, ES lifecycle/admission truth, runtime-config refs, workload-zone Vault ownership facts, runtime identity handoff facts, or AGS/ARS artifact-publication authority.",
 		"D1c keeps ES consuming EGS only for signer/artifact runtime trust from the signed payload and keeps ES consuming no CGS facts.",
-		"D1c does not change the accepted Workstream B artifact publication/storage/discoverability semantics, does not change the accepted Workstream C ES admission/runtime public model, and does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
+		"D1c does not change the accepted Workstream B artifact publication/storage/discoverability semantics, does not change the accepted Workstream C ES admission/runtime public model, and does not settle Workstream F runtime-identity handoff ownership.",
 	)
 
 	assertContainsAll(t, "configuration D1c metadata note", configuration,
@@ -7102,15 +7089,15 @@ func TestEGSVersionedRuntimeTrustWrapperDesignIsDocumented(t *testing.T) {
 		"D1c keeps ES consuming EGS only for signed signer/artifact runtime trust.",
 		"EGS publication metadata remains outside the signed payload and outside ES hot-path admission facts.",
 		"D1c keeps any future EGS versioned runtime-trust wrapper design-only and requires explicit wrapper/payload/versioning before implementation.",
-		"D1c does not change the Workstream B AGS/ARS artifact publication/storage/discoverability decision, does not change the Workstream C ES admission/runtime public model, does not reopen the accepted Workstream A/B/C decisions, and does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff.",
+		"D1c does not change the Workstream B AGS/ARS artifact publication/storage/discoverability decision, does not change the Workstream C ES admission/runtime public model, does not reopen the accepted Workstream A/B/C decisions, and does not settle Workstream F runtime-identity handoff.",
 	)
 
 	assertContainsAll(t, "admission model D1c guardrail", admissionModel,
 		"D1c keeps any future EGS versioned runtime-trust wrapper design-only.",
 		"ES continues to consume EGS only for signed signer/artifact runtime trust, and EGS publication metadata remains outside the signed payload and outside ES hot-path admission facts.",
-		"Any future EGS semantic expansion must use explicit wrapper/payload/versioning before implementation and must not import CGS decisions, runtime-config ownership, runtime identity handoff, AGS/ARS artifact-publication authority, or Control Plane orchestration semantics into the EGS trust surface.",
+		"Any future EGS semantic expansion must use explicit wrapper/payload/versioning before implementation and must not import CGS decisions, runtime identity handoff, AGS/ARS artifact-publication authority, or Control Plane orchestration semantics into the EGS trust surface.",
 		"D1c does not change the accepted Workstream B artifact publication/storage/discoverability semantics or the accepted Workstream C ES admission/runtime public model.",
-		"This decision still does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
+		"This decision still does not settle Workstream F runtime-identity handoff ownership.",
 	)
 }
 
@@ -7159,7 +7146,7 @@ func TestIDConfCompatibilityDowngradeIsDocumented(t *testing.T) {
 		"`id.conf`, the current CGS v1 subject grammar, and `policy.id_conf_path` remain local to current CGS v1 evaluation only.",
 		"They are not a shared policy language, not ES admission policy truth, not EGS trust truth, not Control Plane review/approval/checkpoint/finalization policy truth, and not Infrastructure Manager readiness/profile/support-bundle authority truth.",
 		"`policy.id_conf_path` remains a CGS-local configuration pointer for current v1 only. It is not a repo-wide policy registry.",
-		"`id.conf` must not move into runtime-config ownership before Workstream E and must not fold into runtime-identity handoff before Workstream F.",
+		"`id.conf` must not fold into runtime-identity handoff before Workstream F.",
 		"The checked-in `cgs/policy/id.conf` baseline is implementation/config residue, not future product policy architecture.",
 		"D1d is design-only and docs/tests-only.",
 		"It does not change current `POST /v1/credential/authorize` behavior, does not implement CGS v2, and does not change the current `id.conf` grammar, `policy.id_conf_path`, or checked-in `cgs/policy/id.conf` baseline.",
@@ -7169,15 +7156,15 @@ func TestIDConfCompatibilityDowngradeIsDocumented(t *testing.T) {
 	assertContainsAll(t, "CGS D1d boundary seam", cgsBoundarySection,
 		"D1d keeps `id.conf`, the current CGS v1 subject grammar, and `policy.id_conf_path` as CGS-local current-v1 compatibility/config residue rather than a shared policy language or repo-wide policy registry.",
 		"D1d keeps those surfaces out of ES admission policy truth, EGS trust truth, Control Plane review/approval/checkpoint/finalization policy truth, and Infrastructure Manager readiness/profile/support-bundle authority truth.",
-		"D1d keeps `id.conf` out of Workstream E runtime-config ownership and Workstream F runtime-identity handoff.",
+		"D1d keeps `id.conf` out of Workstream F runtime-identity handoff.",
 		"D1d is design-only and docs/tests-only.",
-		"It does not change current `POST /v1/credential/authorize` behavior, does not implement CGS v2, and does not change EGS trust semantics, ES admission behavior, Workstream E runtime-config ownership, or Workstream F runtime-identity handoff.",
+		"It does not change current `POST /v1/credential/authorize` behavior, does not implement CGS v2, and does not change EGS trust semantics, ES admission behavior, or Workstream F runtime-identity handoff.",
 	)
 
 	assertContainsAll(t, "architecture D1d seam", architecture,
 		"D1d keeps `id.conf`, the current CGS v1 subject grammar, and `policy.id_conf_path` as current-CGS-v1 compatibility/config residue local to CGS v1 evaluation only.",
 		"They are not a shared policy language, not ES admission policy input, not EGS trust input, not Control Plane review/approval/checkpoint/finalization policy input, and not Infrastructure Manager readiness/profile/support-bundle authority input.",
-		"D1d keeps `id.conf` out of Workstream E runtime-config ownership and Workstream F runtime-identity handoff.",
+		"D1d keeps `id.conf` out of Workstream F runtime-identity handoff.",
 		"Future policy-input redesign requires explicit Workstream D follow-up and a versioned CGS contract if CGS semantics change.",
 	)
 
@@ -7188,214 +7175,64 @@ func TestIDConfCompatibilityDowngradeIsDocumented(t *testing.T) {
 		"they are not EGS trust truth",
 		"they are not Control Plane review/approval/checkpoint/finalization policy truth",
 		"they are not Infrastructure Manager readiness/profile/support-bundle authority truth",
-		"D1d does not move `id.conf` into Workstream E runtime-config ownership or Workstream F runtime-identity handoff",
+		"D1d does not move `id.conf` into Workstream F runtime-identity handoff",
 	)
 
 	assertContainsAll(t, "ES boundary D1d non-consumer seam", esBoundarySection,
 		"D1 keeps ES consuming no CGS facts.",
 		"D1d keeps `id.conf`, the current CGS v1 subject grammar, and `policy.id_conf_path` outside the ES admission model.",
-		"They remain CGS-local current-v1 compatibility/config residue, not ES admission policy truth, runtime-config ownership input, or runtime-identity handoff input.",
+		"They remain CGS-local current-v1 compatibility/config residue, not ES admission policy truth or runtime-identity handoff input.",
 	)
 
 	assertContainsAll(t, "admission model D1d seam", admissionModel,
 		"D1d keeps `id.conf`, the current CGS v1 subject grammar, and `policy.id_conf_path` outside the ES admission model.",
-		"They remain CGS-local current-v1 compatibility/config residue, not ES admission policy truth, runtime-config ownership input, or runtime-identity handoff input.",
-		"D1d does not implement CGS v2, does not change EGS trust semantics, does not change ES admission behavior, and still does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
+		"They remain CGS-local current-v1 compatibility/config residue, not ES admission policy truth or runtime-identity handoff input.",
+		"D1d does not implement CGS v2, does not change EGS trust semantics, does not change ES admission behavior, and still does not settle Workstream F runtime-identity handoff ownership.",
 	)
 }
 
-func TestRuntimeConfigOwnershipDecisionIsDocumented(t *testing.T) {
-	plansRaw := mustRead(t, "PLANS.md")
-	decisionRaw := mustRead(t, ".docs/system_overview/runtime_config_ownership.md")
-	contractsRaw := mustRead(t, ".docs/system_overview/contracts.md")
-	boundariesRaw := mustRead(t, ".docs/system_overview/boundaries.md")
-	architectureRaw := mustRead(t, ".docs/system_overview/architecture.md")
-	configurationRaw := mustRead(t, ".docs/system_overview/configuration.md")
-	admissionModelRaw := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
-	lifecycleContractsRaw := mustRead(t, ".docs/execution_lifecycle/contracts.md")
-	implementationRaw := mustRead(t, ".docs/execution_lifecycle/implementation.md")
-
-	decision := compactText(decisionRaw)
-	architecture := compactText(architectureRaw)
-	configuration := compactText(configurationRaw)
-	admissionModel := compactText(admissionModelRaw)
-
-	recordD := workstreamRecord(t, "D")
-	recordE := workstreamRecord(t, "E")
-	workstreamF := compactDocSection(t, plansRaw, "### Workstream F - Runtime Identity Handoff Reset", "## Host And Runtime Boundary Rules")
-	runtimeConfigContract := compactDocSection(t, contractsRaw, "## 4. Workload-Zone Vault Runtime-Config Contract", "## 5. AGS Publication Contract")
-	runtimeConfigBoundary := compactDocSection(t, boundariesRaw, "## 5. Workload-zone Vault runtime-config surface", "## 6. ARS boundary")
-	esBoundary := compactDocSection(t, boundariesRaw, "## 8. ES boundary", "## 9. EGS boundary")
-	prepareContract := compactDocSection(t, lifecycleContractsRaw, "## 5. Prepare contract", "## 6. Submit contract")
-	authorityHandoffContract := compactDocSection(t, lifecycleContractsRaw, "### Authority handoff read surface", "### Error contract")
-	implementationApp := compactDocSection(t, implementationRaw, "## 5. Application wiring", "## 6. Prepare path implementation")
-	implementationPrepare := compactDocSection(t, implementationRaw, "## 6. Prepare path implementation", "## 7. Submit path implementation")
-
-	assertContainsAll(t, "Workstream D record checkpoint remains open", recordD,
-		"D0-D1d completed the guardrail/design phase.",
-		"Workstream D remains open;",
-		"No D2 behavior-changing slice is required before Workstream E planning.",
-		"D1 does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff.",
+// TestNoWorkloadVaultConfigurationIsDocumented holds what the removal of the
+// workload-zone Vault configuration left behind: the rules of the Workstream E
+// record, which bind the configuration that WI-3e brings, and nothing that
+// sends a reader to the page or the package that went.
+func TestNoWorkloadVaultConfigurationIsDocumented(t *testing.T) {
+	assertContainsAll(t, "Workstream E record", workstreamRecord(t, "E"),
+		"Workstream E was about one configuration, that of the workload-zone Vault. It is gone: no run has a workload identity, so ES has no reason to read it. The reference in `es.json`, `workload_vault_auth`, `internal/contracts/runtimeconfig` and the page `runtime_config_ownership.md`, which recorded the E0 ownership decision, were removed with it.",
+		"WI-3e brings a configuration of that Vault back, together with named workload identities (`.docs/system_overview/named_workload_identities.md`, section 6). Its owner and its versions are decided there. These rules of E0 bind it:",
+		"- Its meaning is owned by the contract that defines its type, not by ARS blob mechanics, ES startup placement, CGS, EGS publication metadata, IM profiles, support bundles, or CP orchestration.",
+		"- ARS owns blob storage and read by digest only.",
+		"- It does not broker Vault tokens, JWT-SVIDs, secret payloads, leases, Codex credential material, or runtime identity handoff.",
+		"- A CA certificate for the workload-zone Vault in it is non-secret TLS/env-based trust configuration only.",
+		"- ES never serves a run that needs it before the reference to it is configured and validated.",
+		"- CGS authorize output, `id.conf`, `policy.id_conf_path`, `audit.policy_version`, EGS `publication.version`, EGS unsigned publication metadata, AGS `policy_decisions`, ES retained bundles, ES `outcome_evidence`, ES `authority_handoff`, IM profiles, support bundles, logs, traces, reports, `.out` artifacts, and CP review/approval/checkpoint/finalization state are not authority for it.",
 	)
-	assertContainsAll(t, "Workstream E record E0 status", recordE,
-		"The Workstream E runtime-config ownership decision is recorded in `.docs/system_overview/runtime_config_ownership.md`.",
-		"E0 is docs/tests-only.",
-		"Runtime-config semantics are owned by the runtime-config contract surface.",
-		"The current typed shared schema for workload-zone Vault runtime config is `internal/contracts/runtimeconfig`.",
-		"ARS owns blob storage and read by digest only.",
-		"ES is the current runtime-config consumer and lookup orchestrator during `:prepare` and `:submit`.",
-		"ES startup config currently carries the required workload-zone Vault runtime-config reference. That placement is compatibility/config residue on a reopened ownership seam, not the declared final owner.",
-		"The startup guarantee remains: the required typed runtime-config reference must be configured and validated before ES serves governed execution traffic.",
-		"The digest-only ref shape is active as a temporary compatibility edge and bounded current surface",
-		"There is no ACS hop in the runtime-config path.",
-		"Runtime-config does not broker Vault tokens, JWT-SVIDs, secret payloads, leases, Codex credential material, or runtime identity handoff.",
-		"`workload_vault_auth.default_mode` is current ES config residue and bounded current behavior, not a generalized runtime-auth-plan contract.",
-		"`authority_handoff.runtime_config_refs` is non-secret handoff evidence only, not runtime-config authority or live credential truth.",
-		"E0 preserves `GET /v1/executions:contract`, `POST /v1/executions:prepare`, and M6 support-bundle inputs.",
-		"E0 does not settle Workstream F runtime-identity handoff, does not reopen Workstreams A/B/C, does not mark full Workstream D complete, and does not mark full Workstream E complete.",
-	)
-	assertContainsAll(t, "PLANS Workstream F dependency", workstreamF,
+	assertContainsAll(t, "PLANS Workstream F dependency", compactDocSection(t, mustRead(t, "PLANS.md"), "### Workstream F - Runtime Identity Handoff Reset", "## Host And Runtime Boundary Rules"),
 		"Dependencies: - Workstream C - Workstream D - Workstream E",
 	)
-
-	assertContainsAll(t, "runtime-config ownership decision summary", decision,
-		"E0 documents the current ownership model before any behavior-changing Workstream E implementation.",
-		"Runtime-config semantics are owned by the runtime-config contract surface, not by ARS blob mechanics, ES startup placement, CGS, EGS publication metadata, IM profiles, support bundles, or CP orchestration.",
-		"The current typed shared schema for workload-zone Vault runtime config is `internal/contracts/runtimeconfig`.",
-		"ARS owns blob storage and blob read by digest.",
-		"ES is the current runtime-config consumer and lookup orchestrator during `:prepare` and `:submit`.",
-		"That placement is compatibility/config residue on a reopened ownership seam, not the declared final owner.",
-		"This is a reference-availability guarantee, not a new E0 guarantee that the ARS blob has been fetched before startup completes.",
-		"The digest-only reference shape is active today as a temporary compatibility edge and bounded current surface.",
-		"There is no ACS hop in the runtime-config path.",
-		"Runtime-config does not broker Vault tokens, JWT-SVIDs, secret payloads, leases, Codex credential material, or runtime identity handoff.",
-		"Optional workload-zone Vault CA trust material remains standard non-secret TLS/env-based trust configuration only.",
-		"`workload_vault_auth.default_mode` is current ES config residue and bounded current behavior.",
-		"`authority_handoff.runtime_config_refs` is non-secret handoff evidence only.",
-		"E0 preserves ES public execution DTOs, `GET /v1/executions:contract`, and `POST /v1/executions:prepare`.",
-		"E0 does not settle Workstream F runtime-identity handoff.",
-		"E0 does not reopen Workstream A, Workstream B, or Workstream C. It does not mark full Workstream D complete and does not mark full Workstream E complete.",
+	assertContainsAll(t, "system contracts workload-zone Vault configuration", compactDocSection(t, mustRead(t, ".docs/system_overview/contracts.md"), "## 4. Workload-Zone Vault Runtime-Config Contract", "## 5. AGS Publication Contract"),
+		"There is no such contract today. No run has a workload identity (section 10), so ES has no configuration of the workload-zone Vault: `es.json` has no reference to one, no shared type describes one, and ES reads none from ARS.",
+		"WI-3e brings such a configuration back together with named workload identities (`named_workload_identities.md`, section 6). The rules that then bind it are in the Workstream E record of `.docs/standing_rules/workstream_decisions.md`: its meaning is owned by the contract that defines its type, ARS only stores and returns its bytes by digest, and it carries no token, secret or lease.",
+	)
+	assertContainsAll(t, "system boundaries workload-zone Vault configuration", compactDocSection(t, mustRead(t, ".docs/system_overview/boundaries.md"), "## 5. Workload-zone Vault runtime-config surface", "## 6. ARS boundary"),
+		"There is no such surface today: no run has a workload identity, so ES has no configuration of the workload-zone Vault. WI-3e brings one back (`named_workload_identities.md`, section 6), under the rules of the Workstream E record in `.docs/standing_rules/workstream_decisions.md`.",
 	)
 
-	dExclusions := compactDocSection(t, decisionRaw, "## 6. Required D exclusions", "## 7. Workstream F stop lines")
-	assertContainsAll(t, "runtime-config ownership D exclusions", dExclusions,
-		"CGS authorize output",
-		"`id.conf`",
-		"`policy.id_conf_path`",
-		"`audit.policy_version`",
-		"EGS `publication.version`",
-		"EGS unsigned publication metadata",
-		"AGS `policy_decisions`",
-		"ES retained bundles",
-		"ES `outcome_evidence`",
-		"ES `authority_handoff`",
-		"IM profiles",
-		"support bundles",
-		"logs, traces, reports, and `.out` artifacts",
-		"CP review/approval/checkpoint/finalization state",
-		"These exclusions preserve the accepted D0-D1d guardrails.",
-	)
-
-	fStopLines := compactDocSection(t, decisionRaw, "## 7. Workstream F stop lines", "## 8. Remaining Workstream E seams")
-	assertContainsAll(t, "runtime-config ownership F stop lines", fStopLines,
-		"runtime identity handoff ownership",
-		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT`",
-		"SPIRE or Vault handoff implementation",
-		"reserved runtime paths",
-		"runtime helper behavior",
-		"workload UID/GID or task-user semantics",
-		"Vault JWT login protocol",
-		"token, lease, or credential lifecycle semantics",
-		"That remains Workstream F.",
-	)
-
-	assertContainsAll(t, "system contracts runtime-config E0 alignment", runtimeConfigContract,
-		"`runtime_config_ownership.md`",
-		"There is no ACS hop in the runtime-config path.",
-		"Runtime-config semantics are owned by the runtime-config contract surface",
-		"Runtime-config does not broker Vault tokens, JWT-SVIDs, secret payloads, leases, Codex credential material, or runtime identity handoff.",
-		"ES is the current runtime-config consumer and lookup orchestrator during `:prepare` and `:submit`.",
-		"ARS owns blob storage and retrieval by digest only. ARS does not own workload-zone Vault runtime-config semantics.",
-		"ES startup-config placement of `runtime_config.workload_zone_vault_config_ref` is compatibility/config residue on a reopened ownership seam",
-		"`workload_vault_auth.default_mode` is current ES config residue and bounded current behavior, not a generalized runtime-auth-plan contract.",
-		"`authority_handoff.runtime_config_refs` is non-secret handoff evidence only, not runtime-config authority or live credential truth.",
-	)
-
-	assertContainsAll(t, "system boundaries runtime-config E0 alignment", runtimeConfigBoundary,
-		"Runtime-config semantics for the current workload-zone Vault reference/blob surface",
-		"ARS blob mechanics as semantic ownership of workload-zone Vault config",
-		"Runtime-config authority from CGS authorize output, `id.conf`, `policy.id_conf_path`, `audit.policy_version`, EGS `publication.version`, EGS unsigned publication metadata, AGS `policy_decisions`, ES retained bundles, ES `outcome_evidence`, ES `authority_handoff`, IM profiles, support bundles, logs, traces, reports, `.out` artifacts, or CP review/approval/checkpoint/finalization state",
-		"Vault tokens, JWT-SVIDs, secret payloads, leases, Codex credential material, or runtime identity handoff",
-		"No ACS hop exists in the current runtime-config path",
-		"ES startup-config placement of `runtime_config.workload_zone_vault_config_ref` is compatibility/config residue on a reopened ownership seam.",
-		"The digest-only ref shape is an active temporary compatibility edge and bounded current surface.",
-		"`workload_vault_auth.default_mode` is current ES config residue and bounded current behavior, not a generalized runtime-auth-plan contract.",
-		"`authority_handoff.runtime_config_refs` is non-secret handoff evidence only, not runtime-config authority or live credential truth.",
-	)
-
-	assertContainsAll(t, "ES boundary runtime-config E0 alignment", esBoundary,
-		"Current runtime-config consumer and lookup orchestration during prepare and submit",
-		"`internal/contracts/runtimeconfig`",
-		"Runtime-config semantic ownership beyond ES's current consumer/lookup role",
-		"`authority_handoff.runtime_config_refs` as runtime-config authority or live credential truth",
-	)
-
-	assertContainsAll(t, "architecture runtime-config E0 alignment", architecture,
-		"`.docs/system_overview/runtime_config_ownership.md`: runtime-config semantics live in the runtime-config contract surface, ARS owns blob storage/read by digest only, and ES is the current consumer and lookup orchestrator.",
-		"ES startup config currently carries the required workload-zone Vault runtime-config reference as compatibility/config residue on a reopened ownership seam",
-		"does that runtime-config lookup directly, with no ACS hop",
-		"`internal/contracts/runtimeconfig` owns the typed semantics, ARS owns blob storage/read by digest",
-		"ARS blob mechanics, ES startup placement, CGS, EGS publication metadata, IM profiles, support bundles, CP orchestration state, and evidence/report artifacts are not runtime-config authority.",
-		"ES startup-config placement of `runtime_config.workload_zone_vault_config_ref`, the digest-only ref shape, and `workload_vault_auth.default_mode` are compatibility/config residue or bounded current surfaces for Workstream E",
-	)
-
-	assertContainsAll(t, "configuration runtime-config E0 alignment", configuration,
-		"Runtime-config semantics live in the runtime-config contract surface; the current typed shared schema is `internal/contracts/runtimeconfig`.",
-		"ARS owns blob storage/read by digest only. ES is the current runtime-config consumer and lookup orchestrator during prepare and submit.",
-		"There is no ACS hop in the runtime-config path.",
-		"the required typed runtime-config reference must be configured and validated before ES serves governed execution traffic",
-		"not a startup blob-fetch guarantee",
-		"the digest-only ref shape is active as a temporary compatibility edge and bounded current surface",
-		"optional `ca_bundle_pem` remains non-secret TLS trust material",
-		"runtime-config does not broker Vault tokens, JWT-SVIDs, secret payloads, leases, Codex credential material, or runtime identity handoff",
-		"`workload_vault_auth.default_mode` is current ES config residue and bounded current behavior, not a generalized runtime-auth-plan contract",
-	)
-
-	assertContainsAll(t, "admission model runtime-config E0 alignment", admissionModel,
-		"`.docs/system_overview/runtime_config_ownership.md`",
-		"`internal/contracts/runtimeconfig` owns the typed semantics, ARS owns blob storage/read by digest only, and ES is the current consumer and lookup orchestrator during `:prepare` and `:submit`. There is no ACS hop.",
-		"ES startup-config placement of the required runtime-config ref is compatibility/config residue on a reopened Workstream E ownership seam.",
-		"The startup guarantee is that the typed ref is configured and validated before ES serves governed execution traffic",
-		"`authority_handoff.runtime_config_refs` is non-secret handoff evidence only.",
-		"Workload-zone Vault runtime-config lookup | `bounded slice rule`",
-		"Current `authority_handoff.runtime_config_refs` digest evidence",
-		"Do not treat ARS blob mechanics, ES startup placement, CGS authorize output, EGS publication metadata, IM profiles, support bundles, logs, traces, reports, retained bundles, `.out` artifacts, CP review/approval/checkpoint/finalization state, `authority_handoff`, or `outcome_evidence` as runtime-config authority.",
-	)
-
-	assertContainsAll(t, "execution lifecycle prepare runtime-config E0 alignment", prepareContract,
-		"`.docs/system_overview/runtime_config_ownership.md`",
-		"runtime-config semantics live in `internal/contracts/runtimeconfig`, ARS owns blob storage/read by digest only, ES is the current consumer and lookup orchestrator, and no ACS hop exists.",
-		"ES startup-config placement of the required runtime-config reference is compatibility/config residue on a reopened ownership seam",
-		"`workload_vault_auth.default_mode` is current ES config residue and bounded current behavior, not a generalized runtime-auth-plan contract.",
-	)
-	assertContainsAll(t, "execution lifecycle authority handoff runtime-config E0 alignment", authorityHandoffContract,
-		"`authority_handoff.runtime_config_refs` is non-secret handoff evidence only.",
-		"`runtime_config_refs` inside `authority_handoff` identifies the selected workload-zone Vault config digest as evidence only.",
-		"must not be used as runtime-config authority or live credential truth",
-	)
-
-	assertContainsAll(t, "execution implementation runtime-config E0 alignment", compactText(implementationApp+" "+implementationPrepare),
-		"`.docs/system_overview/runtime_config_ownership.md`",
-		"Runtime-config semantics live in `internal/contracts/runtimeconfig`; ARS owns blob storage/read by digest only; ES is the current consumer and lookup orchestrator.",
-		"That startup rule is a typed reference-availability guarantee, not a startup blob-fetch guarantee and not final runtime-config ownership by ES startup config.",
-		"There is no ACS hop in this runtime-config path.",
-		"CGS is not a current read dependency of `Prepare` or `Submit`",
-		"`workload_vault_auth.default_mode` is current ES config residue and bounded current behavior, not a generalized runtime-auth-plan contract.",
-	)
-
-	assertContainsAll(t, "Workstream E record E0 global docs", recordE,
-		"E0 preserves `GET /v1/executions:contract`, `POST /v1/executions:prepare`, and M6 support-bundle inputs.",
-	)
+	for _, gone := range []string{".docs/system_overview/runtime_config_ownership.md", "internal/contracts/runtimeconfig"} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Errorf("%s is back (%v): WI-3e decides where the workload-zone Vault configuration lives, and this test changes with it", gone, err)
+		}
+	}
+	files, _ := repositoryFiles(t)
+	for _, page := range files {
+		if !strings.HasSuffix(page, ".md") {
+			continue
+		}
+		text := mustRead(t, page)
+		if page == ".docs/standing_rules/workstream_decisions.md" {
+			text = strings.Replace(compactText(text), workstreamRecord(t, "E"), "", 1)
+		}
+		assertContainsNone(t, page, text, "runtime_config_ownership", "contracts/runtimeconfig")
+	}
 }
 
 func TestRuntimeConfigOwnershipKeepsESCGSOutOfESInternal(t *testing.T) {
@@ -7457,8 +7294,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 		"F0 - Runtime Identity Handoff Ownership Decision",
 		"F0 is docs/tests-only.",
 		"The F0 decision is recorded in `.docs/system_overview/runtime_identity_handoff.md`.",
-		"Runtime identity handoff is currently ES-selected and platform-delivered.",
-		"ES owns handoff selection, env injection, reserved path layout, mounts, and Nomad job construction for the current slice.",
+		"Runtime identity handoff is ES-selected and platform-delivered. For a run with an identity, ES owns handoff selection, env injection, reserved path layout, mounts, and Nomad job construction. No run has one today.",
 		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` is the bounded workload-visible discovery contract.",
 		"It is not raw SPIRE socket exposure, Vault token brokerage, runtime-config authority, or a secret payload.",
 		"The runtime supervisor/helper owns the in-task endpoint implementation, helper-private SPIRE traversal, readiness-before-workload, and root-to-workload privilege boundary",
@@ -7467,17 +7303,17 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 		"ES does not broker Vault tokens, Vault secrets, JWT-SVID payloads, leases, Codex credential material, or credential payloads.",
 		"Current helper/root/Nomad task user/SPIRE traversal/reserved-path surfaces are bounded or compatibility-heavy, not final generalized architecture.",
 		"Capability validation remains behavior-based and local to validation boundaries",
-		"F0 does not change runtime-config ownership from E0/E1",
-		"does not change M6 support-bundle inputs",
+		"F0 does not consume or promote D seams, and does not change M6 support-bundle inputs.",
 		"F0 does not reopen Workstreams A/B/C, does not mark full Workstream D complete, does not mark full Workstream E complete, and does not mark full Workstream F complete.",
 		"Full Workstream F remains open",
 		"F0 does not claim full ES/runtime de-root, rootless Nomad client, production readiness, production Vault readiness, or generalized remote deployment architecture.",
 	)
 
 	assertContainsAll(t, "runtime-identity ownership decision summary", decision,
+		"No run has a workload identity today: the one that all runs shared is gone (section 11.5). Sections 2 to 10 say who owns what in the handoff to a run that has one. The code they describe stays in `es/runtimehelper`, with its tests, and WI-3e puts it back to use for named identities (`.docs/system_overview/named_workload_identities.md`).",
 		"F0 documents the current ownership model before any behavior-changing Workstream F implementation.",
-		"Runtime identity handoff is currently ES-selected and platform-delivered.",
-		"ES owns handoff selection, environment injection, reserved path layout, mounts, and Nomad job construction for the current slice.",
+		"Runtime identity handoff is ES-selected and platform-delivered.",
+		"ES owns handoff selection, environment injection, reserved path layout, mounts, and Nomad job construction.",
 		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` is the bounded workload-visible discovery contract.",
 		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` is not raw SPIRE socket exposure, not Vault token brokerage, not runtime-config authority, and not a secret payload.",
 		"The runtime supervisor/helper owns the in-task endpoint implementation, helper-private SPIRE traversal, readiness-before-workload, and the root-to-workload privilege boundary",
@@ -7487,7 +7323,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 		"Current helper/root/Nomad task user/SPIRE traversal/reserved-path surfaces are bounded or compatibility-heavy.",
 		"Capability validation remains behavior-based and local to validation boundaries",
 		"Workload-visible discovery is explicit while implementation remains platform-owned.",
-		"F0 does not change runtime-config ownership from E0/E1",
+		"F0 does not consume or promote D seams, or widen CP, IM, support-bundle, report, trace, retained-bundle, profile, log, or `.out` authority.",
 		"F0 preserves ES public execution DTOs, `GET /v1/executions:contract`, `POST /v1/executions:prepare`, and M6 support-bundle inputs.",
 		"F0 does not claim full ES/runtime de-root, rootless Nomad client, production readiness, production Vault readiness, or generalized remote deployment architecture.",
 		"F0 does not reopen Workstream A, Workstream B, or Workstream C. It does not mark full Workstream D complete, does not mark full Workstream E complete, and does not mark full Workstream F complete.",
@@ -7498,10 +7334,12 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 		"| `EXEC_WORKLOAD_IDENTITY_ENDPOINT` | `Current invariant`, `Bounded slice rule` |",
 		"| Raw SPIRE Workload API socket | `Security-sensitive secret-bearing surface`, `Temporary compatibility edge` |",
 		"| Runtime supervisor/helper endpoint implementation | `Bounded slice rule`, `Implementation detail`, `Workstream F stop line` |",
-		"| Helper start as `0:0`, Nomad task `User: \"0:0\"`, fixed workload `10000:10000`, no supplemental groups | `Temporary compatibility edge`, `Bounded slice rule` |",
+		"| Helper and supervisor start as `0:0`, Nomad task `User: \"0:0\"`, fixed workload `10000:10000`, no supplemental groups | `Temporary compatibility edge`, `Bounded slice rule` | These are current compatibility-heavy runtime boundaries needed by the landed slice. Every run has them, with or without an identity.",
+		"| `Temporary compatibility edge`, `Reopened redesign seam` | No run has these paths today. `/run/es-runtime-identity` stays reserved, so no caller mount overlaps it, but the path layout remains reopened. |",
+		"| A configuration of the workload-zone Vault and a reference to it | `Workstream F stop line` | None exists today. WI-3e brings one back under the rules of the Workstream E record. It is not runtime-identity or credential authority. |",
 		"| SPIRE JWT-SVID issuance | `Current invariant`, `Security-sensitive secret-bearing surface` |",
 		"| Vault token, secret, and lease issuance | `Current invariant`, `Security-sensitive secret-bearing surface` |",
-		"| `authority_handoff` and `authority_handoff.runtime_config_refs` | `Non-authority evidence/projection` |",
+		"| `authority_handoff` | `Non-authority evidence/projection` |",
 	)
 
 	dExclusions := compactDocSection(t, decisionRaw, "## 6. Required D exclusions", "## 7. Required E exclusions")
@@ -7519,14 +7357,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 
 	eExclusions := compactDocSection(t, decisionRaw, "## 7. Required E exclusions", "## 8. Required evidence exclusions")
 	assertContainsAll(t, "runtime-identity E exclusions", eExclusions,
-		"runtime-config refs",
-		"`authority_handoff.runtime_config_refs`",
-		"ARS blob storage/read mechanics",
-		"digest-only runtime-config refs",
-		"`workload_vault_auth.default_mode`",
-		"runtime-config ownership docs/tests",
-		"E0/E1 startup-guarantee tests",
-		"These exclusions preserve the accepted E0/E1 guardrails.",
+		"None of the following are runtime-identity or credential authority: - a configuration of the workload-zone Vault - a reference to that configuration, by digest or otherwise - ARS blob storage/read mechanics",
 	)
 
 	evidenceExclusions := compactDocSection(t, decisionRaw, "## 8. Required evidence exclusions", "## 9. Workstream F stop lines")
@@ -7549,7 +7380,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 		"public DTOs, route handlers, or wire shapes",
 		"`GET /v1/executions:contract`",
 		"`POST /v1/executions:prepare`",
-		"runtime-config schema/source files or ownership",
+		"the owner of a configuration of the workload-zone Vault",
 		"ES-to-CGS dependency",
 		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` behavior",
 		"SPIRE/Vault handoff implementation",
@@ -7563,76 +7394,70 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 
 	assertContainsAll(t, "system contracts runtime-identity F0 alignment", runtimeIdentityContract,
 		"`runtime_identity_handoff.md`",
-		"`ES` selects the handoff and provisions the backing runtime-identity workspace, environment marker, reserved path layout, mounts, and Nomad job construction",
-		"The platform-owned runtime supervisor/helper implements the endpoint inside the task.",
+		"No run has a workload identity today.",
+		"`ES` tells the runtime supervisor that the run has no identity, with the argument `--no-identity`.",
+		"The platform-owned runtime supervisor starts the workload without the identity helper.",
+		"No service, run or helper calls SPIRE or the workload-zone Vault today.",
+		"No run gets the SPIRE agent's socket or the folder that holds it, whatever its runtime profile.",
+		"ES reserves `/run/es-runtime-identity`, the place of the endpoint of a run with an identity, and refuses a caller mount that overlaps it.",
+		"ES owns handoff selection, env injection, reserved path layout, mounts, and Nomad job construction.",
+		"For a run with an identity, F0 gives the platform-owned runtime helper these; its code stays in `es/runtimehelper` for WI-3e, and no run starts it today:",
 		"SPIRE owns JWT-SVID issuance.",
 		"Vault owns token, secret, and lease issuance after workload-side login.",
-		"F0 classifies `EXEC_WORKLOAD_IDENTITY_ENDPOINT` as the bounded workload-visible discovery contract only.",
-		"It is not raw SPIRE socket exposure, Vault token brokerage, runtime-config authority, or a secret payload.",
-		"Runtime identity handoff is currently ES-selected and platform-delivered.",
+		"F0 classifies `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, the variable that names the endpoint of a run with an identity, as the bounded workload-visible discovery contract only. It is not raw SPIRE socket exposure, Vault token brokerage, runtime-config authority, or a secret payload.",
+		"Runtime identity handoff is ES-selected and platform-delivered. A run gets one only through a workload grant that names an identity, and ES refuses a configuration with such a grant until WI-3e.",
 		"ES does not broker Vault tokens, Vault secrets, JWT-SVID payloads, leases, Codex credential material, or credential payloads.",
-		"Runtime-config refs, `authority_handoff.runtime_config_refs`, ARS blob storage/read mechanics, digest-only runtime-config refs, and `workload_vault_auth.default_mode` are not runtime-identity or credential authority.",
-		"CGS authorize output, `id.conf`, `policy.id_conf_path`, `audit.policy_version`, CGS v1/v2 design docs, EGS `publication.version`, EGS unsigned publication metadata, and AGS `policy_decisions` are not runtime-identity or credential authority.",
+		"CGS authorize output, `id.conf`, `policy.id_conf_path`, `audit.policy_version`, CGS v1/v2 design docs, EGS `publication.version`, EGS unsigned publication metadata, AGS `policy_decisions`, and ARS blob storage/read mechanics are not runtime-identity or credential authority.",
 		"Retained bundles, `outcome_evidence`, `authority_handoff`, IM profiles, support bundles, logs, traces, reports, `.out` artifacts, and CP review/approval/checkpoint/finalization state remain evidence/projection",
-		"Helper start as `0:0`, Nomad task `User: \"0:0\"`, fixed workload `10000:10000`, helper-private SPIRE traversal, and current reserved runtime paths are bounded or compatibility-heavy first-slice surfaces.",
+		"Supervisor start as `0:0`, Nomad task `User: \"0:0\"`, fixed workload `10000:10000`, and current reserved runtime paths are bounded or compatibility-heavy first-slice surfaces.",
 	)
 
 	assertContainsAll(t, "system boundaries runtime-identity F0 alignment", esBoundary,
-		"Current runtime-identity handoff selection, environment injection, reserved path layout, mount assembly, and Nomad job construction for the bounded slice",
-		"Runtime identity endpoint implementation inside the task; the current supervisor/helper owns endpoint serving, helper-private SPIRE traversal, readiness-before-workload, and root-to-workload privilege boundary",
+		"Runtime-identity handoff selection, environment injection, reserved path layout, mount assembly, and Nomad job construction. No run has an identity today, so ES hands over none; the path `/run/es-runtime-identity` stays reserved",
+		"Runtime identity endpoint implementation inside the task; the runtime supervisor/helper owns endpoint serving, helper-private SPIRE traversal, readiness-before-workload, and root-to-workload privilege boundary",
 		"Raw SPIRE socket exposure to workloads",
 		"JWT-SVID issuance or payload brokerage",
 		"Vault token, secret, or lease issuance after workload-side login",
 		"Runtime identity or credential authority from CGS authorize output",
 		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` is the bounded workload-visible discovery contract only.",
-		"Helper start as `0:0`, Nomad task `User: \"0:0\"`, fixed workload `10000:10000`, helper-private SPIRE traversal, and current reserved runtime paths are bounded or compatibility-heavy first-slice surfaces.",
+		"Supervisor start as `0:0`, Nomad task `User: \"0:0\"`, fixed workload `10000:10000`, and current reserved runtime paths are bounded or compatibility-heavy first-slice surfaces.",
 		"The long-term runtime-identity owner, helper/root/task-user model, SPIRE selector posture, Vault posture, and reserved-path architecture",
 	)
 
 	assertContainsAll(t, "architecture runtime-identity F0 alignment", architecture,
-		"`.docs/system_overview/runtime_identity_handoff.md`: runtime identity handoff is currently ES-selected and platform-delivered",
+		"`.docs/system_overview/runtime_identity_handoff.md`: runtime identity handoff is ES-selected and platform-delivered",
+		"No run has an identity today; WI-3e brings identities to ES by name (`.docs/system_overview/named_workload_identities.md`).",
 		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` is the bounded workload-visible discovery contract",
 		"the runtime supervisor/helper owns the in-task endpoint implementation and helper-private SPIRE traversal",
 		"SPIRE owns JWT-SVID issuance",
 		"Vault owns token/secret/lease issuance after workload-side login",
-		"F0 records this current ownership split without making helper/root/Nomad task user/SPIRE traversal/reserved-path surfaces final generalized architecture.",
+		"F0 records this ownership split without making helper/root/Nomad task user/SPIRE traversal/reserved-path surfaces final generalized architecture.",
 		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` is not raw SPIRE socket exposure, Vault token brokerage, runtime-config authority, or a secret payload.",
 		"ES does not broker Vault tokens, Vault secrets, JWT-SVID payloads, leases, Codex credential material, or credential payloads.",
 	)
 
 	assertContainsAll(t, "configuration runtime-identity F0 alignment", configuration,
-		"`.docs/system_overview/runtime_identity_handoff.md`",
-		"Runtime identity handoff is currently ES-selected and platform-delivered.",
-		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` is the bounded workload-visible discovery contract; it is not raw SPIRE socket exposure, Vault token brokerage, runtime-config authority, or a secret payload.",
-		"The runtime supervisor/helper owns the in-task endpoint implementation, helper-private SPIRE traversal, readiness-before-workload, and the root-to-workload privilege boundary",
-		"SPIRE owns JWT-SVID issuance.",
-		"Vault owns token, secret, and lease issuance after workload-side login.",
-		"Current helper/root/Nomad task user/SPIRE traversal/reserved-path surfaces are bounded or compatibility-heavy, not final generalized architecture.",
-		"F0 does not claim full ES/runtime de-root, rootless Nomad client, production readiness, production Vault readiness, or generalized remote deployment architecture.",
+		"The Workstream F F0 ownership decision is recorded in `.docs/system_overview/runtime_identity_handoff.md`.",
+		"No run has a workload identity, and no service has a setting for one. ES refuses an `es.json` that still has `runtime_config`, `workload_vault_auth`, `execution.spire_workload_api_socket_path` or `execution.runtime_identity_tmpfs_size`: the settings of the identity that all runs shared before. `scripts/internal/remote_alpha_upgrade_es.py migrate-config` takes them out. A host that runs ES needs neither SPIRE nor a workload-zone Vault.",
 	)
 
 	assertContainsAll(t, "admission model runtime-identity F0 alignment", admissionModel,
 		"`.docs/system_overview/runtime_identity_handoff.md`",
-		"F0 records that runtime identity handoff is currently ES-selected and platform-delivered.",
+		"No run has a workload identity today (`.docs/execution_lifecycle/contracts.md`, section 14). F0 records who owns what for a run that has one: runtime identity handoff is ES-selected and platform-delivered.",
 		"the runtime supervisor/helper owns in-task endpoint implementation, helper-private SPIRE traversal, readiness-before-workload, and root-to-workload privilege boundary",
 		"SPIRE owns JWT-SVID issuance; Vault owns token, secret, and lease issuance after workload-side login.",
 		"F0 classifies `EXEC_WORKLOAD_IDENTITY_ENDPOINT` as the bounded workload-visible discovery contract only.",
-		"F0 does not change runtime-config ownership from E0/E1",
-		"Runtime identity handoff ownership | `bounded slice rule`",
+		"Runtime identity handoff ownership | `bounded slice rule` | The handoff is ES-selected and platform-delivered, and no run has an identity today.",
 		"Do not reinterpret `EXEC_WORKLOAD_IDENTITY_ENDPOINT` as raw SPIRE socket exposure, Vault token brokerage, runtime-config authority, or a secret payload.",
 	)
 
 	assertContainsAll(t, "execution lifecycle runtime-identity F0 alignment", lifecycleRuntimeIdentity,
 		"`.docs/system_overview/runtime_identity_handoff.md`",
-		"Runtime identity handoff is currently ES-selected and platform-delivered.",
-		"ES owns handoff selection, env injection, reserved path layout, mounts, and Nomad job construction for the current slice.",
-		"The runtime supervisor/helper owns the in-task endpoint implementation, helper-private SPIRE traversal, readiness-before-workload, and root-to-workload privilege boundary",
-		"SPIRE owns JWT-SVID issuance.",
-		"Vault owns token, secret, and lease issuance after workload-side login.",
-		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` is the bounded workload-visible discovery contract only.",
+		"SPIRE owns JWT-SVID issuance. Vault owns token, secret, and lease issuance after workload-side login.",
+		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` is the bounded workload-visible discovery contract only. It is not raw SPIRE socket exposure, Vault token brokerage, runtime-config authority, or a secret payload.",
 		"ES does not broker Vault tokens, Vault secrets, JWT-SVID payloads, leases, Codex credential material, or credential payloads.",
+		"The public runtime identity endpoint must remain a bounded platform endpoint, not a raw SPIRE proxy.",
 		"Current helper/root/Nomad task user/SPIRE traversal/reserved-path surfaces are bounded or compatibility-heavy, not final generalized architecture.",
-		"Runtime-config refs, `authority_handoff.runtime_config_refs`, ARS blob storage/read mechanics, digest-only runtime-config refs, and `workload_vault_auth.default_mode` are not runtime-identity or credential authority.",
 	)
 	assertContainsAll(t, "execution lifecycle authority handoff F0 alignment", authorityHandoffContract,
 		"F0 classifies `authority_handoff` as non-secret runtime-handoff evidence only.",
@@ -7640,11 +7465,11 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 	)
 
 	assertContainsAll(t, "execution implementation runtime-identity F0 alignment", implementationRuntimeIdentity,
-		"The current supervisor/helper implementation owns endpoint serving, helper-private SPIRE traversal, readiness-before-workload, helper death handling, and fixed root-to-workload privilege boundary enforcement.",
+		"The supervisor/helper implementation in `es/runtimehelper` owns endpoint serving, helper-private SPIRE traversal, readiness-before-workload, helper death handling, and fixed root-to-workload privilege boundary enforcement. ES starts every supervisor with `--no-identity`, so of these only the last is at work today.",
 		"SPIRE owns JWT-SVID issuance behind the helper. Vault owns token, secret, and lease issuance after workload-side login.",
 		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` is bounded workload-visible discovery only.",
 		"It is not raw SPIRE socket exposure, Vault token brokerage, runtime-config authority, or a secret payload.",
-		"Current helper start as `0:0`, Nomad task `User: \"0:0\"`, fixed workload `10000:10000`, helper-private SPIRE traversal, and reserved-path surfaces are bounded or compatibility-heavy implementation surfaces",
+		"Supervisor start as `0:0`, Nomad task `User: \"0:0\"`, fixed workload `10000:10000`, and reserved-path surfaces are bounded or compatibility-heavy implementation surfaces",
 		"`authority_handoff`, `outcome_evidence`, retained bundles, support bundles, logs, traces, reports, profiles, and `.out` artifacts remain non-authority evidence/projection",
 		"ES does not broker Vault tokens, Vault secrets, JWT-SVID payloads, leases, Codex credential material, or credential payloads.",
 	)
@@ -7827,7 +7652,7 @@ func TestRuntimeProfileBoundaryStaysNarrow(t *testing.T) {
 
 	mvpExecutionSubstrate := compactDocSection(t, mvpRaw, "### Execution Substrate", "### Control Plane")
 	decisionRuntimeProfile := compactDocSection(t, decisionRaw, "| Runtime-profile selection |", "| `authority_handoff` read surface |")
-	decisionRuntimeProfileCompatibility := compactDocSection(t, decisionRaw, "| `invocation.annotations[\"execution_substrate.runtime_profile\"]` |", "| Current `/execution/staged`, `/execution/run`, `/execution/run/result`, and run-scoped runtime-identity path conventions |")
+	decisionRuntimeProfileCompatibility := compactDocSection(t, decisionRaw, "| `invocation.annotations[\"execution_substrate.runtime_profile\"]` |", "| Current `/execution/staged`, `/execution/run`, `/execution/run/result`, and reserved `/run/es-runtime-identity` path conventions |")
 	esContracts := compactDocSection(t, contractsRaw, "## 7. ES Admission And Execution Contract", "## 8. EGS Policy Contract")
 	esBoundary := compactDocSection(t, boundariesRaw, "## 8. ES boundary", "## 9. EGS boundary")
 	submitContract := compactDocSection(t, lifecycleContractsRaw, "## 6. Submit contract", "## 7. Status contract")
@@ -8008,9 +7833,8 @@ func TestMilestone1LeastPrivilegeBoundaryCloseoutIsDocumented(t *testing.T) {
 		"Do not call this milestone `rootless everything` or full ES/runtime de-root.",
 		"Nomad remains lifecycle authority after ES submission.",
 		"ES remains a lifecycle projector, not a parallel scheduler.",
-		"The raw SPIRE Workload API socket remains helper-private.",
-		"Workloads see `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, not the raw SPIRE Workload API socket.",
-		"Workload-side Vault credential acquisition remains preserved.",
+		"No run gets the raw SPIRE Workload API socket or the folder that holds it.",
+		"A run with an identity, which WI-3e brings, sees `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, not the raw SPIRE Workload API socket, and logs in to Vault itself.",
 		"ES does not fetch, mint, broker, store, rotate, parse, or validate Vault tokens.",
 		"Infrastructure Manager support bundles and readiness/support artifacts remain evidence/projection/diagnostics only. They are not authority and are not governed execution proof by themselves.",
 	} {
@@ -8031,11 +7855,20 @@ func TestMilestone1BoundaryPostureMatrixIsDocumented(t *testing.T) {
 		"Milestone 1 does not claim a rootless Nomad client or full Nomad least-privilege closeout.",
 		"SPIRE raw-socket traversal and selector posture",
 		"`accepted MVP compatibility edge`",
+		"No run has a workload identity, so no run gets the SPIRE Workload API socket. The broad root selector scope matters only on a host that still has the SPIRE entry all runs shared.",
+		"`TestNoRunIsHandedAnIdentityOrAVault` in `es/admission` finds no mount from outside a run's own folder in any kind of run. Retired existing-host migration artifacts are historical evidence only and are not current boundary proof.",
+		"The last step of WI-3b deletes the shared entry on such a host. WI-3d registers one entry per name instead, for one container label, and keeps the raw SPIRE path private to the helper.",
 		"Workloads do not receive the raw SPIRE Workload API socket, and this milestone does not claim final SPIRE selector least privilege.",
 		"Vault workload-side auth / workload-zone handoff",
+		"No run logs in to Vault today. For a run with an identity, the least-privilege direction is workload-side credential acquisition without ES token brokerage.",
 		"the intended direction is a dedicated unprivileged Vault service account rather than root",
-		"ES runtime helper",
+		"`authority_handoff` reports that the run has no identity",
+		"ES runtime supervisor and helper",
+		"The supervisor isolates privileged runtime bootstrap from the long-lived ES service path, but it still starts from root and therefore remains a bounded compatibility edge rather than a full runtime de-root result. No run starts the identity helper today.",
+		"Revisit only if a later redesign re-proves equivalent workload launch, result-path guarantees and, once WI-3e brings it back, runtime identity delivery with a narrower startup privilege model.",
 		"Nomad task user",
+		"The supervisor still needs task-start `0:0` so it can prepare the run's folders and exec the workload as fixed non-root `10000:10000`.",
+		"Revisit only as part of a broader runtime-boundary redesign that re-derives supervisor launch, workload launch, and SPIRE/Vault handoff together.",
 		"Evidence/support artifacts",
 		"Support bundles, readiness reports, and apply summaries are not ES/CP/IM authority and are not governed execution proof by themselves.",
 	} {

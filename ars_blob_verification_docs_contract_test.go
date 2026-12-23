@@ -174,13 +174,6 @@ func TestARSBlobVerificationIsStatedWhereDocsDescribeARSReads(t *testing.T) {
 			absent: []string{"ES does not trust ARS for byte integrity."},
 		},
 		{
-			path: ".docs/system_overview/runtime_config_ownership.md",
-			required: []string{
-				"ES does not rely on ARS integrity for this blob: it decodes the workload-zone Vault runtime-config blob only after the received bytes hash to the configured reference digest",
-			},
-			absent: []string{"ES does not rely on ARS integrity for the bytes it reads"},
-		},
-		{
 			path: standingAdmissionRulesPath,
 			required: []string{
 				"ES does not rely on ARS for their integrity: every ARS blob read by digest is hashed by ES and used only when it equals the requested digest",
@@ -197,7 +190,6 @@ func TestARSBlobVerificationIsStatedWhereDocsDescribeARSReads(t *testing.T) {
 			path: ".docs/execution_lifecycle/implementation.md",
 			required: []string{
 				"whose bytes must hash to the discovery evidence digest before decoding (`fetchVerifiedARSBlob`, contracts section 5A).",
-				"decode it only after its bytes hash to the reference digest.",
 				"primary payload bytes (verified against the signed payload digest)",
 				"fetches payload bytes, which must hash to the mount's signed payload digest,",
 			},

@@ -794,7 +794,7 @@ section "Remote ES Upgrade And Nomad HTTPS".
   - they are not EGS trust truth
   - they are not Control Plane review/approval/checkpoint/finalization policy truth
   - they are not Infrastructure Manager readiness/profile/support-bundle authority truth
-  - D1d does not move `id.conf` into Workstream E runtime-config ownership or Workstream F runtime-identity handoff
+  - D1d does not move `id.conf` into Workstream F runtime-identity handoff
 - the current `id.conf` grammar uses explicit `subject` records with:
   - `type`
   - `principal`
@@ -1113,7 +1113,7 @@ Readiness does **not** prove that a workload can use a credential: no run has a 
 
 The runtime supervisor starts as `0:0` and launches the workload as fixed UID:GID `10000:10000` with no supplemental groups and no privilege-escalation path. Root workloads and arbitrary image-user execution are out of scope for this slice.
 
-The Remote Supported-Host Alpha helper scripts for the identity all runs shared still register `spiffe://execution.internal/workload` in SPIRE with the selectors `unix:uid:0` plus `unix:gid:0`. That selector set is broad across root-owned processes. No run uses the entry anymore, and it must be deleted before a run gets an identity again. Workstream F slice F1 replaces it (`.docs/system_overview/runtime_identity_handoff.md`, section 11): one entry per named workload with the selectors `docker:label:execution-substrate.workload-identity:<name>` and `unix:uid:0`, and no entry that matches every root process.
+A Remote Supported-Host Alpha box still has the SPIRE entry of the identity all runs shared, `spiffe://execution.internal/workload` with the selectors `unix:uid:0` plus `unix:gid:0`, and scripts for that box still check it. That selector set is broad across root-owned processes. No run uses the entry anymore, and it must be deleted before a run gets an identity again. Workstream F slice F1 replaces it (`.docs/system_overview/runtime_identity_handoff.md`, section 11): one entry per named workload with the selectors `docker:label:execution-substrate.workload-identity:<name>` and `unix:uid:0`, and no entry that matches every root process.
 
 For the current Remote Supported-Host Alpha service hardening tranche, scoped
 honestly as `AGS sealed + ARS de-root + EGS de-root`:

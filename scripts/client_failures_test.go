@@ -466,7 +466,7 @@ func TestInputCategoryAcceptsItsAliasesAndLabel(t *testing.T) {
 //
 //   - ES's lifecycle contract, every "reason code `<code>`" it names
 //     (.docs/execution_lifecycle/contracts.md), which includes
-//     workload_identity_not_granted, the code WI-3 implements;
+//     workload_identity_not_granted, the code WI-3e implements;
 //   - es/admission, every string constant whose value ends in "_denied" or
 //     "_not_granted", the naming of every policy denial code there.
 //

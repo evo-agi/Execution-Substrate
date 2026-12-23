@@ -240,21 +240,17 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bindfs=1.14.7-1.1build2
 
       # The es/app integration tests start a Nomad agent with the Docker
-      # driver, the supported-local setup test runs Vault and SPIRE, and the
+      # driver, tests of the Remote Alpha scripts run Vault and SPIRE, and the
       # runner image has none of them. Each download is checked against the
       # SHA-256 that was reviewed before anything uses it: the HashiCorp
       # files were checked against HashiCorp's signed SHA256SUMS, and the
       # SPIRE file against the unsigned checksum file of its GitHub release.
       # The SPIRE value comes from scripts/internal/spire_release.sha256, the
-      # pin file that the supported-local setup scripts check SPIRE against,
-      # so CI and those scripts accept the same file. The step reads that
-      # file as text and sources no script: it writes GITHUB_PATH and
-      # GITHUB_ENV, so it runs nothing that the self-check does not hold
-      # (backlog CI-SPIRE-SOURCE). Like the scripts' reader, it refuses the
-      # file when any line is not a SHA-256, two spaces and a file name, and
-      # wants exactly one line for the file; es/app's
-      # TestCIReadsTheSPIREPinFileAsTheScriptsDo runs these lines next to
-      # that reader.
+      # pin file that the test of the SPIRE agent script also checks its SPIRE
+      # against. The step reads that file as text and refuses it when any line
+      # is not a SHA-256, two spaces and a file name, or when not exactly one
+      # line is for the file; es/app's TestCIReadsTheSPIREPinFile runs these
+      # lines on whole and on broken pin files.
       - name: Install Nomad, Vault and SPIRE
         run: |
           set -euo pipefail

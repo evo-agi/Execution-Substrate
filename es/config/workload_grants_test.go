@@ -84,7 +84,7 @@ func TestWorkloadGrantsLoadFromJSONAndRefuseIdentityFieldsUntilIdentitiesLand(t 
 		t.Fatalf("workload grants not loaded: %#v", cfg.AdmissionPolicy)
 	}
 
-	// Named workload identities land with WI-3. Until then the identity
+	// Named workload identities land with WI-3e. Until then the identity
 	// fields are unknown keys, which ES config refuses.
 	for name, replace := range map[string][2]string{
 		"workload_identities": {`"egress_lanes"`, `"workload_identities": ["codex-agent"], "egress_lanes"`},
@@ -585,7 +585,7 @@ func setStringFields(value reflect.Value, name string) {
 //   - the grant types gain a field, or decide or decideWorkloadGrants return
 //     something else.
 //
-// Identity grants (WI-3) will keep the decision too. Then this test fails
+// Identity grants (WI-3e) will keep the decision too. Then this test fails
 // early, and that change narrows it to lane reads. (Re-audit 18 of ES PR #73,
 // L-1.)
 func TestNoCodeUsesAnEgressLaneWhileUnrestrictedStillIs(t *testing.T) {

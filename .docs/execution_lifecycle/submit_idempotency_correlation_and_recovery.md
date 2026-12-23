@@ -656,9 +656,9 @@ The synthetic caller URI helper is syntax, not real peer authentication.
 Payload is ASCII ESRSPAY1 (8 bytes) | format u16=1 | bodyLength u32 | one
 fixed count-10 object. Its exact ordered IDs are: 1 identity (count-2:
 CallerRef bytes32, SubmitKeyRef bytes32); 2 original intent (count-15);
-3 original effective plan (count-14); 4 captured material (count-5);
-5 PB1 assessment (count-4); 6 image (count-5); 7 placement (count-6);
-8 provenance (count-6); 9 key/format (count-6); 10 scope u8=1.
+3 original effective plan (count-13); 4 captured material (count-3);
+5 PB1 assessment (count-4); 6 image (count-5); 7 placement (count-5);
+8 provenance (count-5); 9 key/format (count-6); 10 scope u8=1.
 Each field is ID:u16 | state:u8 | length:u32 | value, with exact ascending
 IDs. State 0 means absent with zero length; state 1 means present; state 2
 is invalid as a field state. Nested objects begin count:u16. Ordered sequences
