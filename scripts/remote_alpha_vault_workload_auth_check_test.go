@@ -1624,6 +1624,8 @@ func TestRemoteAlphaVaultWorkloadAuthCheckJWTMetadataRules(t *testing.T) {
 	workloadAuthRequire(t, payload["status"] == "pass" && payload["audience_matches_expected"] == true, "string audience failed: %v", payload)
 	malformed := workloadAuthRunHelperJSON(t, `printf 'not-a-jwt' | remote_alpha_vault_jwt_metadata "spiffe://execution.internal/workload" vault "spiffe://execution.internal" source`)
 	workloadAuthRequire(t, malformed["status"] == "fail" && strings.Contains(fmt.Sprint(malformed["error"]), "at least two segments"), "undecodable jwt passed: %v", malformed)
+	otherAudience := call(jwtWith("spiffe://execution.internal/workload", []string{"other"}))
+	workloadAuthRequire(t, otherAudience["status"] == "fail" && otherAudience["audience_matches_expected"] == false && strings.Contains(fmt.Sprint(otherAudience["error"]), "jwt claims did not match expected subject/audience"), "wrong audience passed: %v", otherAudience)
 }
 func TestRemoteAlphaVaultWorkloadAuthCheckLookupProofSecretAndRevokeRules(t *testing.T) {
 	t.Parallel()
@@ -1670,26 +1672,34 @@ func TestRemoteAlphaVaultWorkloadAuthCheckLookupProofSecretAndRevokeRules(t *tes
 }
 
 const workloadAuthStubShell = `id() { if [ "$1" = "-u" ]; then echo "${STUB_UID:-0}"; elif [ "$1" = "-nG" ]; then echo "${STUB_GROUPS:-ds adm wheel}"; fi; }
-hostname() { echo m75q-test; }
+hostname() { echo "${STUB_HOSTNAME:-m75q-test}"; }
 systemctl() { case "$1:$3" in is-active:vault|is-active:spire-agent|is-active:spire-server|is-enabled:vault|is-enabled:spire-agent|is-enabled:spire-server) return 0;; esac; return 1; }
 spire-agent() { if [ "$1" = "healthcheck" ]; then [ "${STUB_AGENT_HEALTHCHECK:-pass}" = pass ]; return; fi; if [ "$1" = "api" ] && [ "$2" = "fetch" ] && [ "$3" = "jwt" ]; then printf 'token: %s\n' "${STUB_JWT}"; return 0; fi; return 1; }
 spire-server() { if [ "$1" = "healthcheck" ]; then [ "${STUB_SERVER_HEALTHCHECK:-pass}" = pass ]; return; fi; if [ "$1" = "bundle" ] && [ "$2" = "show" ]; then printf '%s\n' "${STUB_BUNDLE_OUTPUT:-spiffe://execution.internal}"; return 0; fi; if [ "$1" = "entry" ] && [ "$2" = "show" ]; then if [ -n "${STUB_ENTRY_FAIL:-}" ]; then return 1; fi; if [ -n "${STUB_SELECTORS:-}" ]; then printf '%s\n' "${STUB_SELECTORS}"; else printf 'Selector         : unix:uid:0\nSelector         : unix:gid:0\n'; fi; return 0; fi; return 1; }
 ss() { printf 'LISTEN 0 128 %s 0.0.0.0:*\n' "${STUB_LISTENER:-172.17.0.1:8200}"; [ -z "${STUB_EXTRA_LISTENER:-}" ] || printf 'LISTEN 0 128 %s 0.0.0.0:*\n' "$STUB_EXTRA_LISTENER"; }
 docker() { if [ "$1" = "image" ]; then return 0; fi; [ "${STUB_DOCKER_RUN:-pass}" = pass ]; }`
 
-func runWorkloadAuthCheckStubbed(t *testing.T, jwt, serverURL, ca, preamble string, extra ...string) (map[string]any, string, []byte) {
+func workloadAuthRunStubbed(t *testing.T, jwt, serverURL, ca, preamble string, wantSummary bool, extra ...string) (map[string]any, string, []byte) {
 	t.Helper()
 	dir := t.TempDir()
 	configPath, summaryPath := filepath.Join(dir, "workload-zone-vault-config.json"), filepath.Join(dir, "summary.json")
 	writeWorkloadZoneConfig(t, configPath, serverURL, "jwt", "service_execution", "vault", ca)
 	extras := []string{"REMOTE_ALPHA_VAULT_ADDRESS=" + serverURL, "REMOTE_ALPHA_WORKLOAD_ZONE_CONFIG_PATH=" + configPath, "REMOTE_ALPHA_SUMMARY_PATH=" + summaryPath, "REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=false", "REMOTE_ALPHA_TEST_RAW_SPIRE_SOCKET_ACCESS_DS=false", "REMOTE_ALPHA_TEST_RAW_SPIRE_SOCKET_ACCESS_UID_10000=false", "STUB_JWT=" + jwt, "STUB_LISTENER=" + strings.TrimPrefix(serverURL, "https://")}
 	extras = append(extras, extra...)
-	body := workloadAuthStubShell + "\n" + preamble + "rc=0\nremote_alpha_vault_workload_auth_check_main || rc=$?\nprintf 'exit=%d\\n' \"$rc\"\n"
+	body := workloadAuthStubShell + "\n" + preamble + "set +e\n(set -e; remote_alpha_vault_workload_auth_check_main)\nprintf 'exit=%d\\n' \"$?\"\n"
 	output, err := runSourcedHelper(t, envWithPath(filepath.Join(dir, "bin"), extras...), body)
 	workloadAuthRequire(t, err == nil, "stubbed run failed: %v\n%s", err, output)
+	if !wantSummary {
+		return nil, summaryPath, output
+	}
 	_, statErr := os.Stat(summaryPath)
 	workloadAuthRequire(t, statErr == nil, "expected summary: %v\n%s", statErr, output)
 	return readJSONFile(t, summaryPath), summaryPath, output
+}
+
+func runWorkloadAuthCheckStubbed(t *testing.T, jwt, serverURL, ca, preamble string, extra ...string) (map[string]any, string, []byte) {
+	t.Helper()
+	return workloadAuthRunStubbed(t, jwt, serverURL, ca, preamble, true, extra...)
 }
 
 func workloadAuthStubExitCode(t *testing.T, output []byte) int {
@@ -1976,4 +1986,16 @@ func TestRemoteAlphaVaultWorkloadAuthCheckWriteSummaryRules(t *testing.T) {
 			workloadAuthRequire(t, summary["vault_workload_auth_smoke"] == "fail", "%s fail smoke=%v", failing, summary["vault_workload_auth_smoke"])
 		})
 	}
+}
+
+func TestRemoteAlphaVaultWorkloadAuthCheckRejectsSecretInSummary(t *testing.T) {
+	t.Parallel()
+	jwt := buildJWT(t, "spiffe://execution.internal/workload", []string{"vault"})
+	server, state, ca := startFakeVault(t, jwt, false, remoteAlphaDefaultProofReadPath, remoteAlphaDefaultProofRuntimeSecretPath, remoteAlphaDefaultProofRuntimeSecretField)
+	_, summaryPath, output := workloadAuthRunStubbed(t, jwt, server.URL, ca, "", false, "STUB_HOSTNAME="+state.clientToken)
+	text := string(output)
+	code := workloadAuthStubExitCode(t, output)
+	workloadAuthRequire(t, code != 0 && strings.Count(text, "summary contains denied runtime secret material") == 1 && !strings.Contains(text, state.clientToken), "expected summary secret refusal, exit=%d output=%q", code, text)
+	_, statErr := os.Stat(summaryPath)
+	workloadAuthRequire(t, statErr != nil, "summary should not remain, stat err=%v", statErr)
 }
