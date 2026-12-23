@@ -1437,7 +1437,9 @@ qualified parent. After known durable run assignment and intent an attempt
 gets it in one of two ways:
 
 - No stage exists. The attempt makes the new checked cut, tries one exclusive
-  descriptor-relative mkdir at mode 0750 and locks the new stage.
+  descriptor-relative mkdir at mode 0750 and locks the new stage. It creates
+  every entry of the new stage exclusively too, so it stops without a write if
+  another attempt locked that stage first and staged anything in it.
 - A stage exists: an earlier attempt left it, or holds it now. The attempt
   opens it without following links and locks it, and only then makes the
   checked cut.
@@ -1465,9 +1467,9 @@ until it is removed; the same key then completes. ES deletes and renames
 nothing in the stage, and the run keeps its one stage and one capacity charge.
 
 The stage ref S binds what was staged and not which inodes hold it, so in one
-realm every attempt at one original measures the same S. An attempt writes the stamp only
-into a row that has none. With a retained stamp it continues only if it
-measured exactly that S. Before stamp, marker and consume compare actual
+realm every attempt at one original measures the same S. An attempt writes the
+stamp only into a row that has none. With a retained stamp it continues only if
+it measured exactly that S. Before stamp, marker and consume compare actual
 ordered entries, contents and held and visible identities under that owner.
 On failure burn, close and withhold. Evidence inspection may observe old files
 without taking stage ownership.

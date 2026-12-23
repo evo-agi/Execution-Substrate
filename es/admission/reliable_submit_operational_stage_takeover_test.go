@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -316,6 +317,43 @@ func TestOperationalStageChecksIgnoreNeighbours(t *testing.T) {
 	}
 }
 
+// What a neighbour may do beside the stage nobody may do in it: a change
+// between the first and the last look of one measurement refuses the attempt.
+// The same key completes once the change is gone.
+func TestOperationalStageChangedDuringItsCheckIsRefused(t *testing.T) {
+	for name, change := range map[string]func(root string) (undo func() error, err error){
+		"a new file": func(root string) (func() error, error) {
+			extra := filepath.Join(root, "payload", "extra")
+			return func() error { return os.Remove(extra) }, os.WriteFile(extra, nil, 0o600)
+		},
+		"new times of the root": func(root string) (func() error, error) {
+			return func() error { return nil }, os.Chtimes(root, time.Unix(1, 0), time.Unix(1, 0))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := makeOperationalFixture(t, "")
+			calls, undo := 0, func() error { return nil }
+			beforeStagingHandoffValidationForTest = func(c *stagingCustody) {
+				if calls++; calls != 2 {
+					return
+				}
+				var err error
+				if undo, err = change(filepath.Join(c.stagingRootPath, c.runID)); err != nil {
+					t.Error(err)
+				}
+			}
+			defer func() { beforeStagingHandoffValidationForTest = nil }()
+			out := f.submit()
+			if state := operationalPrestageStateAt(t, f); calls != 2 || out.reason != reliablesubmit.OperationalIntegrity ||
+				state.Stamp || state.Marker || state.Posts != 0 {
+				t.Fatalf("a stage changed during its check: checks=%d %s state=%+v", calls, operationalResultText(out), state)
+			}
+			mustOperational(t, undo())
+			assertOperationalCompleted(t, f, f.submit(), "the resend")
+		})
+	}
+}
+
 // Another process with the same key may write in the stage only while no
 // attempt is alive, and only while the claim has no marker. So the lock of a
 // stage that exists is held when the row is read at the cut, and until the
@@ -521,18 +559,29 @@ func TestStagingCustodyReusesEntriesOnlyInATakenOverRoot(t *testing.T) {
 		}
 		mustOperational(t, custody.close())
 	}
-	// In a taken-over root, a file of another user is refused unread and
-	// unchanged. The owner is modelled: only root can give a file away.
+	// In a taken-over root, a pipe is no file, and a file of another user or
+	// device is refused unread and unchanged. Owner and device are modelled:
+	// only root can give a file away or mount one here.
 	parent, err := openQualifiedDirectoryExact(root)
 	mustOperational(t, err)
 	custody, err := claimRunRoot(parent, "run-1", owner, stoppedKeyedRunRoot)
 	mustOperational(t, err)
 	defer custody.close()
-	custody.owner.UID++
-	if fd, complete, err := custody.reopenStagedFile(custody.rootFD, "file", []byte("other")); err == nil || fd != -1 || complete {
-		t.Fatalf("a file of another user was used: fd=%d complete=%t err=%v", fd, complete, err)
+	refused := func(what, name string, content []byte) {
+		t.Helper()
+		if fd, complete, err := custody.reopenStagedFile(custody.rootFD, name, content); err == nil || fd != -1 || complete {
+			t.Fatalf("%s was used: fd=%d complete=%t err=%v", what, fd, complete, err)
+		}
 	}
+	mustOperational(t, unix.Mkfifo(filepath.Join(root, "run-1", "pipe"), 0o640))
+	refused("a pipe", "pipe", nil)
+	custody.owner.UID++
+	refused("a file of another user", "file", []byte("other"))
+	custody.owner.UID--
+	custody.rootIdentity.Device++
+	refused("a file of another device", "file", []byte("other"))
+	custody.rootIdentity.Device--
 	if raw, err := os.ReadFile(filepath.Join(root, "run-1", "file")); err != nil || string(raw) != "same" {
-		t.Fatalf("a file of another user was changed: %q %v", raw, err)
+		t.Fatalf("a refused file was changed: %q %v", raw, err)
 	}
 }

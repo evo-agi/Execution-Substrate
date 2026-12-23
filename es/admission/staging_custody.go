@@ -592,9 +592,10 @@ func claimRunRoot(parent *qualifiedDirectory, runID string, owner executionPlatf
 		return failAfterCreation(fmt.Errorf("exclusive run staging claim identity changed"))
 	}
 	if claim != newRunRoot {
-		if err := unix.Flock(rootFD, unix.LOCK_EX|unix.LOCK_NB); errors.Is(err, unix.EWOULDBLOCK) {
-			return failAfterCreation(runRootBusyError{})
-		} else if err != nil {
+		if err := unix.Flock(rootFD, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			if errors.Is(err, unix.EWOULDBLOCK) {
+				err = runRootBusyError{}
+			}
 			return failAfterCreation(fmt.Errorf("lock run staging root: %w", err))
 		}
 	}
@@ -820,8 +821,7 @@ func (custody *stagingCustody) writeFileWithHookAndParentMode(relativePath strin
 // this claim took over. A file that holds exactly content is complete and is
 // left as it is; any other is emptied, for the caller to write.
 func (custody *stagingCustody) reopenStagedFile(parentFD int, name string, content []byte) (fd int, complete bool, err error) {
-	// Without O_NONBLOCK a FIFO in the file's place could block the open.
-	fd, err = platformOpenAtNoFollow(parentFD, name, unix.O_RDWR|unix.O_NONBLOCK, 0, true)
+	fd, err = platformOpenAtNoFollow(parentFD, name, unix.O_RDWR, 0, true)
 	if err != nil {
 		return -1, false, err
 	}

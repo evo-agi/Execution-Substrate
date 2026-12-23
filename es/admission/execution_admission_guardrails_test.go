@@ -9028,7 +9028,7 @@ strings:strings.TrimSpace 8
 		dynamic: planInventoryOccurrences(`
 es/admission/mounts.go:materializeValidatedRuntimeMounts-><builtin>:(error).Error 1
 es/admission/nomad_access.go:nomadClient.verifyAccessControl->io:(io.Closer).Close 2
-es/admission/staging_custody.go:claimRunRoot->call-through-failAfterCreation 12
+es/admission/staging_custody.go:claimRunRoot->call-through-failAfterCreation 11
 es/admission/staging_custody.go:stagingCustody.ensureDirectory->call-through-beforeStagingChildRegistrationStatForTest 1
 es/admission/staging_custody.go:stagingCustody.ensureDirectory->reviewed-package-global.beforeStagingChildRegistrationStatForTest 2
 es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff->call-through-beforeStagingHandoffValidationForTest 1

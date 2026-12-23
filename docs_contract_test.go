@@ -14650,62 +14650,109 @@ func checkOperationalHandoffTable(section string, table handoffContractTable) st
 }
 
 // operationalStageRule holds the sentences that say who may write in the
-// stage of a keyed run and when (section 5), each with an unsafe rewording.
-func operationalStageRule() []struct{ name, sentence, from, to string } {
-	return []struct{ name, sentence, from, to string }{
-		{"SecondStage", "A run has one stage: the directory of its exact run component under the qualified parent.", "one stage", "a stage for each attempt"},
-		{"CutAfterTheMkdir", "The attempt makes the new checked cut, tries one exclusive descriptor-relative mkdir at mode 0750 and locks the new stage.",
+// stage of a keyed run and when, each with its document and an unsafe
+// rewording.
+func operationalStageRule() []struct{ doc, name, sentence, from, to string } {
+	return []struct{ doc, name, sentence, from, to string }{
+		{operationalHandoffOwnerDoc, "SecondStage", "A run has one stage: the directory of its exact run component under the qualified parent.", "one stage", "a stage for each attempt"},
+		{operationalHandoffOwnerDoc, "CutAfterTheMkdir", "After known durable run assignment and intent an attempt gets it in one of two ways: - No stage exists. The attempt makes the new checked cut, tries one exclusive descriptor-relative mkdir at mode 0750 and locks the new stage.",
 			"makes the new checked cut, tries one exclusive descriptor-relative mkdir at mode 0750 and locks the new stage", "tries one exclusive descriptor-relative mkdir at mode 0750 and makes the checked cut later"},
-		{"CutBeforeTheLock", "The attempt opens it without following links and locks it, and only then makes the checked cut.", "locks it, and only then makes the checked cut", "makes the checked cut, and only then locks it"},
-		{"StageLinkFollowed", "The attempt opens it without following links and locks it, and only then makes the checked cut.", "without following links", "by its path"},
-		{"LockShared", "The lock is a non-blocking exclusive `flock` on the stage root.", "a non-blocking exclusive", "a shared"},
-		{"LockEndsBeforeTheAttempt", "The attempt holds it until it ends, and the kernel releases it with the process,", "until it ends", "until the stamp"},
-		{"LiveOwnerDisplaced", "An attempt that finds the stage locked changes nothing in it and answers Pending with Occupied.", "changes nothing in it", "takes it over"},
-		{"MarkerWithoutTheLock", "Only the holder of the stage lock can apply a marker.", "Only the holder", "Not only the holder"},
-		{"MarkedStageChanged", "A cut that finds a marker or a receipt stops the attempt before it changes anything inside the stage.", "stops the attempt before it changes", "lets the attempt change"},
-		{"CompleteFileWrittenAgain", "A file that holds exactly its retained bytes is not written again.", "is not written again", "is written again"},
-		{"AnyFileReplaced", "Any other regular file at an allowed path, with one link, on the stage's device and owned by the stage's user, is emptied and written.",
+		{operationalHandoffOwnerDoc, "CutBeforeTheLock", "- A stage exists: an earlier attempt left it, or holds it now. The attempt opens it without following links and locks it, and only then makes the checked cut.", "locks it, and only then makes the checked cut", "makes the checked cut, and only then locks it"},
+		{operationalHandoffOwnerDoc, "StageLinkFollowed", "- A stage exists: an earlier attempt left it, or holds it now. The attempt opens it without following links and locks it, and only then makes the checked cut.", "without following links", "by its path"},
+		{operationalHandoffOwnerDoc, "LockShared", "The lock is a non-blocking exclusive `flock` on the stage root.", "a non-blocking exclusive", "a shared"},
+		{operationalHandoffOwnerDoc, "LockEndsBeforeTheAttempt", "The attempt holds it until it ends, and the kernel releases it with the process,", "until it ends", "until the stamp"},
+		{operationalHandoffOwnerDoc, "LiveOwnerDisplaced", "An attempt that finds the stage locked changes nothing in it and answers Pending with Occupied.", "changes nothing in it", "takes it over"},
+		{operationalHandoffOwnerDoc, "MarkerWithoutTheLock", "Only the holder of the stage lock can apply a marker.", "Only the holder", "Not only the holder"},
+		{operationalHandoffOwnerDoc, "MarkedStageChanged", "A cut that finds a marker or a receipt stops the attempt before it changes anything inside the stage.", "stops the attempt before it changes", "lets the attempt change"},
+		{operationalHandoffOwnerDoc, "CompleteFileWrittenAgain", "A file that holds exactly its retained bytes is not written again.", "is not written again", "is written again"},
+		{operationalHandoffOwnerDoc, "AnyFileReplaced", "Any other regular file at an allowed path, with one link, on the stage's device and owned by the stage's user, is emptied and written.",
 			"regular file at an allowed path, with one link, on the stage's device and owned by the stage's user,", "object at an allowed path"},
-		{"UnsyncedStage", "Owner and mode are set and everything is synced as in a new stage.", " and everything is synced", ""},
-		{"StoppedAttemptStrandsItsKey", "So the next submit with the same key finishes a stage that a stopped attempt left at any point, with or without a stamp, and makes a stage again that is gone.",
+		{operationalHandoffOwnerDoc, "UnsyncedStage", "Owner and mode are set and everything is synced as in a new stage.", " and everything is synced", ""},
+		{operationalHandoffOwnerDoc, "StoppedAttemptStrandsItsKey", "So the next submit with the same key finishes a stage that a stopped attempt left at any point, with or without a stamp, and makes a stage again that is gone.",
 			"with or without a stamp, and makes a stage again that is gone", "if it has no stamp"},
-		{"ForeignObjectAccepted", "Anything else, such as an unexpected name, a file in the result directory, a link, a special file or another owner, refuses with `OperationalIntegrity` until it is removed; the same key then completes.",
+		{operationalHandoffOwnerDoc, "ForeignObjectAccepted", "Anything else, such as an unexpected name, a file in the result directory, a link, a special file or another owner, refuses with `OperationalIntegrity` until it is removed; the same key then completes.",
 			"refuses with `OperationalIntegrity` until it is removed", "is replaced"},
-		{"StageDeleted", "ES deletes and renames nothing in the stage, and the run keeps its one stage and one capacity charge.", "deletes and renames nothing", "may delete or rename anything"},
-		{"StageRefBindsInodes", "The stage ref S binds what was staged and not which inodes hold it, so in one realm every attempt at one original measures the same S.", "and not which inodes hold it", "and which inodes hold it"},
-		{"StampReplaced", "An attempt writes the stamp only into a row that has none.", "only into a row that has none", "again"},
-		{"RetainedStampTrusted", "With a retained stamp it continues only if it measured exactly that S.", "only if it measured exactly that S", "without measuring the stage"},
-		{"ParentCountsCompared", "They say nothing about this run, so no check compares them and S does not bind them.", "no check compares them and S does not bind them", "every check compares them"},
-		{"ParentObjectNotCompared", "The held parent and its visible entry must each be the object of the domain's original anchor, with the commissioned owner and the anchored permitted mode.", "must each be", "may differ from"},
-		{"LookupErrorAsAbsence", "That no stage exists is known only from a descriptor-relative no-follow lookup of the exact child returning ENOENT under the held qualified parent.", "returning ENOENT", "failing"},
-		{"RunComponentMoved", "Compare it, and the device, inode and link count that S does not bind, against both held and visible descriptor identities.", ", and the device, inode and link count that S does not bind,", ""},
+		{operationalHandoffOwnerDoc, "StageDeleted", "ES deletes and renames nothing in the stage, and the run keeps its one stage and one capacity charge.", "deletes and renames nothing", "may delete or rename anything"},
+		{operationalHandoffOwnerDoc, "StageRefBindsInodes", "The stage ref S binds what was staged and not which inodes hold it, so in one realm every attempt at one original measures the same S.", "and not which inodes hold it", "and which inodes hold it"},
+		{operationalHandoffOwnerDoc, "StampReplaced", "An attempt writes the stamp only into a row that has none.", "only into a row that has none", "again"},
+		{operationalHandoffOwnerDoc, "RetainedStampTrusted", "With a retained stamp it continues only if it measured exactly that S.", "only if it measured exactly that S", "without measuring the stage"},
+		{operationalHandoffOwnerDoc, "ParentCountsCompared", "The parent is shared: its link count, size and times change whenever another run is staged. They say nothing about this run, so no check compares them and S does not bind them.", "no check compares them and S does not bind them", "every check compares them"},
+		{operationalHandoffOwnerDoc, "ParentObjectNotCompared", "The held parent and its visible entry must each be the object of the domain's original anchor, with the commissioned owner and the anchored permitted mode.", "must each be", "may differ from"},
+		{operationalHandoffOwnerDoc, "LookupErrorAsAbsence", "That no stage exists is known only from a descriptor-relative no-follow lookup of the exact child returning ENOENT under the held qualified parent.", "returning ENOENT", "failing"},
+		{operationalHandoffOwnerDoc, "RunComponentMoved", "Compare it, and the device, inode and link count that S does not bind, against both held and visible descriptor identities.", ", and the device, inode and link count that S does not bind,", ""},
+		{operationalHandoffOwnerDoc, "MakerWritesInATakenStage", "It creates every entry of the new stage exclusively too, so it stops without a write if another attempt locked that stage first and staged anything in it.",
+			"so it stops without a write", "and it goes on"},
+		{operationalHandoffOwnerDoc, "CutUnderTheLockNotTrusted", "A row that has no marker at a cut made under the lock therefore keeps none while this attempt writes in the stage, and no run was sent with that stage.",
+			"made under the lock", "made before the lock"},
+		{operationalHandoffOwnerDoc, "StageLeftUnfinished", "The attempt then completes the stage in place.",
+			"completes the stage in place", "leaves the stage as it is"},
+		{operationalHandoffOwnerDoc, "MissingDirectoryRefused", "It makes the directories that are missing.",
+			"makes the directories", "refuses if directories"},
+		{operationalHandoffOwnerDoc, "ReopenedParentNotCompared", "The independently opened parent for creation or lock is checked against the same anchor.",
+			"is checked against", "need not match"},
+		{operationalHandoffOwnerDoc, "LookupAfterTheCut", "Look it up outside SQLite before the checked cut, then rely on exclusive mkdir for the race.",
+			"before the checked cut", "after the checked cut"},
+		{operationalHandoffOwnerDoc, "StageRefWithoutContent", "| S durable stage ref | `ESOHSTG2`, O, F(run), I, P, root metadata, u16 child-entry count, then for each sorted child F(relative path), metadata, u64 size, and content digest B32 |",
+			"u64 size, and content digest B32", "and u64 size"},
+		{operationalHandoffOwnerDoc, "StageMetadataWithoutOwner", "Stage metadata encoding is type u8 (1 directory, 2 regular), u32 uid, u32 gid, u32 POSIX mode bits 07777.",
+			"u32 uid, u32 gid, ", ""},
+		{operationalHandoffOwnerDoc, "DenialChangesTheStage", "A pre-stage denial creates no new stage and changes nothing inside an existing one; denial after legitimate staging leaves the stage in place; a marker after withdrawal may remain but grants no sender.",
+			"changes nothing inside", "may complete"},
+		{operationalHandoffOwnerDoc, "StageLockDropped", "The complete `OperationalNoChange` **and** `OperationalReasonNone` pre-stage gate, exact revision CAS, permanent marker, direct-only one-use sender and the stage lock (§5) remain in force.",
+			"and the stage lock (§5) remain in force", "remain in force"},
+		{operationalHandoffOwnerDoc, "StampStopsTheCut", "The pre-stage turn accepts a row with or without the stamp of a stopped attempt.",
+			"with or without", "only without"},
+		{operationalHandoffOwnerDoc, "MarkerOnAForeignStamp", "Marker turn requires the stamp that the live stage owner measured and a revalidated snapshot.",
+			"that the live stage owner measured", "of any attempt"},
+		{operationalHandoffOwnerDoc, "WritesWithoutTheLock", "allows this invocation to write in one stage with the checked revision and original: the existing stage whose lock it took before the cut or, where none existed, the stage of one immediately following exclusive creation attempt.",
+			"whose lock it took before the cut", "that it finds"},
+		{operationalHandoffOwnerDoc, "OtherReasonGrantsWrites", "No other disposition or reason grants that.",
+			"No other", "Any other"},
+		{operationalHandoffOwnerDoc, "StaleContenderWrites", "A contender whose cut becomes stale can at most leave a stage after exclusive creation.",
+			"can at most leave", "may complete"},
+		{operationalHandoffOwnerDoc, "HeldStageGivesAuthority", "If a contender already holds the stage, another lock or exclusive create fails and produces no authority.",
+			"fails and produces no authority", "waits for it"},
+		{operationalHandoffOwnerDoc, "MarkerAfterTheLockEnded", "A marker can be applied only while the attempt that measured the stage holds its lock and its verified descriptors through CAS and transport entry.",
+			"holds its lock and its verified descriptors through CAS and transport entry", "keeps its stage ref"},
+		{operationalHandoffOwnerDoc, "OccupiedStageAdvances", "| Stage lock, creation, materialization or stamp | A stage that another live attempt holds returns Pending with Occupied. Integrity failure withholds. Stamp reports its own disposition and only direct applied advances. A row that already has the measured stamp advances without a second one. |",
+			"returns Pending with Occupied", "is taken over"},
+		{operationalHandoffOwnerDoc, "SecondFlock", "The stage lock of §5 is the only `flock` of ES's admission code.",
+			"is the only", "is one"},
+		{operationalHandoffOwnerDoc, "RolledBackMarkerWithoutATurn", "A rolled-back marker minted no sender, and a checked writer turn under the stage lock finds no marker, so a later invocation may complete the stage and seek the first marker, as after A and B.",
+			"and a checked writer turn under the stage lock finds no marker, ", ""},
+		{operationalHandoffOwnerDoc, "CommittedMarkerSeekAgain", "A marker whose COMMIT happened is C or D: the turn finds it.",
+			"the turn finds it", "a later invocation may mark again"},
+		{operationalHandoffOwnerDoc, "StageForEachInvocation", "With equal qualified current inputs, both later explicit invocations may acquire the single stage and then seek the first marker.",
+			"the single stage", "a stage each"},
+		{operationalHandoffOwnerDoc, "CompletionAddsASender", "Completing the stage of a stopped attempt adds no sender: it happens under the stage lock and before any marker.",
+			"under the stage lock and before any marker", "at any time"},
+		{operationalHandoffOwnerDoc, "SecondStageCharged", "Allow at most one stage per assigned operational run, hence four proof-stage roots and ≤4 MiB payload bytes total plus bounded metadata.",
+			"at most one stage per assigned operational run", "one stage per attempt"},
+		{operationalHandoffOwnerDoc, "ForeignObjectsNotTested", "Refuse path mutation, replaced file identity and every object in a stage that no attempt leaves there.",
+			" and every object in a stage that no attempt leaves there", ""},
+		{operationalHandoffOwnerDoc, "StoppedStagesNotTested", "Leave the stage of a stopped attempt in every state a stop can leave, partial, complete, stamped and missing, and require the same key to complete it with one POST.",
+			"in every state a stop can leave, partial, complete, stamped and missing,", "complete"},
+		{operationalHandoffOwnerDoc, "KillsNotTested", "Kill the process at each of those points, let submits with one key compete for one stage, and stage other runs beside it during every check.",
+			"Kill the process at each of those points, let", "Let"},
+		{".docs/execution_lifecycle/contracts.md", "OrdinarySubmitReusesARoot", "These are the rules of an ordinary Submit. The private keyed handoff, which has no production caller, completes in place the locked root that a stopped attempt at the same run left ([Operational Handoff](reliable_submit_operational_handoff.md) section 5).",
+			"the locked root that a stopped attempt at the same run left", "any root it finds"},
+		{".docs/execution_lifecycle/es_execution_admission_model.md", "KeyedStageOfAnotherRun", "`operationalDomain.claimOperationalStage` directly claims that stage, new or left by a stopped attempt at the same run.",
+			"a stopped attempt at the same run", "any run"},
+		{".docs/execution_lifecycle/es_execution_admission_model.md", "OrdinaryEntryTakesOver", "`claimStagingCustodyFromQualifiedRoot` calls it for a new, unlocked run root and is the only entry of the ordinary path;",
+			"a new, unlocked run root", "a new or existing run root"},
+		{".docs/execution_lifecycle/reliable_submit_persistence_and_concurrency.md", "CrashBehaviorWithoutTheLock", "selects the codec-5-only crash behavior, including the lock of the run's one stage and its completion by the next attempt, also after a marker rollback.",
+			"the lock of the run's one stage and its completion by the next attempt", "a new stage for the next attempt"},
+		{".docs/standing_rules/execution_admission_and_custody.md", "AnyCallerReusesARoot", "Only the private keyed handoff reuses one: it completes in place the locked root that a stopped attempt at the same run left (`../execution_lifecycle/reliable_submit_operational_handoff.md`, section 5).",
+			"Only the private keyed handoff reuses one", "Every Submit may reuse one"},
 	}
-}
-
-// compactOperationalStageSection returns the owner document with section 5 on
-// one line, so that a sentence can be replaced wherever its lines break.
-func compactOperationalStageSection(t *testing.T, owner string) string {
-	t.Helper()
-	const start, end = "\n## 5. Exclusive staging and exact bindings\n", "\n## 6. Provider exchange and receipt\n"
-	before, rest, found := strings.Cut(owner, start)
-	custody, after, ended := strings.Cut(rest, end)
-	if !found || !ended {
-		t.Fatal("section 5 is missing")
-	}
-	return before + start + compactText(custody) + end + after
 }
 
 // operationalStageRuleMissing returns the first sentence of the stage rule
-// that section 5 lacks.
-func operationalStageRuleMissing(owner string) string {
-	_, custody, found := strings.Cut(owner, "\n## 5. Exclusive staging and exact bindings\n")
-	custody, _, end := strings.Cut(custody, "\n## 6. Provider exchange and receipt\n")
-	if !found || !end {
-		return "section 5"
-	}
-	custody = compactText(custody)
+// that the text of doc lacks.
+func operationalStageRuleMissing(doc, text string) string {
+	text = compactText(text)
 	for _, rule := range operationalStageRule() {
-		if !strings.Contains(custody, rule.sentence) {
+		if rule.doc == doc && !strings.Contains(text, rule.sentence) {
 			return rule.sentence
 		}
 	}
@@ -14775,8 +14822,10 @@ func TestOperationalSubmitHandoffContractSelection(t *testing.T) {
 		t.Fatal("the removed v1 scope row is still selected")
 	}
 	custody := compactDocSection(t, owner, "## 5. Exclusive staging and exact bindings", "## 6. Provider exchange and receipt")
-	if missing := operationalStageRuleMissing(owner); missing != "" {
-		t.Fatalf("the stage rule lacks %q", missing)
+	for _, rule := range operationalStageRule() {
+		if missing := operationalStageRuleMissing(rule.doc, mustRead(t, rule.doc)); missing != "" {
+			t.Fatalf("%s lacks the stage rule %q", rule.doc, missing)
+		}
 	}
 	assertContainsAll(t, "staging qualification", custody, "one exclusive descriptor-relative mkdir",
 		"Job0 has no carrier, stage digest or filesystem inode")
@@ -14807,7 +14856,8 @@ func TestOperationalSubmitHandoffContractRejectsUnsafeMutants(t *testing.T) {
 				t.Fatalf("sentence lacks a unique mutation target %q", rule.from)
 			}
 			changed := strings.Replace(rule.sentence, rule.from, rule.to, 1)
-			if got := operationalStageRuleMissing(strings.Replace(compactOperationalStageSection(t, owner), rule.sentence, changed, 1)); got != rule.sentence {
+			text := strings.Replace(compactText(mustRead(t, rule.doc)), rule.sentence, changed, 1)
+			if got := operationalStageRuleMissing(rule.doc, text); got != rule.sentence {
 				t.Fatalf("unsafe stage rule survived: missing %q", got)
 			}
 		})
