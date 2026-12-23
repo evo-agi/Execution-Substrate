@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -97,7 +98,7 @@ if [ "$1" = "group" ] && [ "$2" = "es" ]; then
   if [ "$prep_state" = "missing" ]; then
     exit 2
   fi
-  echo "es:x:994:"
+  echo "es:x:$(/usr/bin/id -g):"
   exit 0
 fi
 if [ "$1" = "passwd" ]; then
@@ -107,9 +108,9 @@ root:x:0:0:root:/root:/bin/bash
 EOF
     exit 0
   fi
-  cat <<'EOF'
+  cat <<EOF
 root:x:0:0:root:/root:/bin/bash
-es:x:994:994::/nonexistent:/usr/sbin/nologin
+es:x:994:$(/usr/bin/id -g)::/nonexistent:/usr/sbin/nologin
 EOF
   exit 0
 fi
@@ -453,6 +454,7 @@ ExecStart=%s -config %s
 	backupPathFile := filepath.Join(tmpDir, "backup-path.txt")
 	mutationLogPath := filepath.Join(tmpDir, "mutation.log")
 	backupTimestamp := "20260425T120304Z"
+	comparedPath := filepath.Join(tmpDir, "compared.txt")
 
 	ownerships := map[string]string{
 		esConfigPath:    fmt.Sprintf("root:es 640 %s", esConfigPath),
@@ -478,7 +480,16 @@ ExecStart=%s -config %s
 		"REMOTE_ALPHA_TEST_BACKUP_PATH_FILE="+backupPathFile,
 		"REMOTE_ALPHA_TEST_BACKUP_TIMESTAMP="+backupTimestamp,
 		"REMOTE_ALPHA_TEST_MUTATION_LOG_PATH="+mutationLogPath,
-	), esConfigTLSPrepExpectedSliceShell(esBinaryPath, esConfigPath, healthcheckEnvPath, unitPath, dedicatedTLSDir)+"remote_alpha_es_config_tls_prep_main")
+		// The helper compares its copies of the config in its temporary
+		// folder; the wrapper below writes down their modes first.
+		"COMPARED_PATH="+comparedPath,
+	), esConfigTLSPrepExpectedSliceShell(esBinaryPath, esConfigPath, healthcheckEnvPath, unitPath, dedicatedTLSDir)+`
+eval "original_$(declare -f remote_alpha_es_config_tls_prep_config_rewrite_scope_meta)"
+remote_alpha_es_config_tls_prep_config_rewrite_scope_meta() {
+  ls -ld -- "$1" "$2" >>"${COMPARED_PATH}"
+  original_remote_alpha_es_config_tls_prep_config_rewrite_scope_meta "$@"
+}
+remote_alpha_es_config_tls_prep_main`)
 	if err != nil {
 		t.Fatalf("ES config/TLS prep helper failed: %v\n%s", err, output)
 	}
@@ -500,8 +511,25 @@ ExecStart=%s -config %s
 	if !strings.Contains(filepath.Base(backupPath), backupTimestamp) {
 		t.Fatalf("backup path %q missing timestamp %q", backupPath, backupTimestamp)
 	}
-	if got := mustRead(t, filepath.Join(backupPath, "es.json")); got != originalConfig {
-		t.Fatalf("backup config copy mismatch:\nwant=%s\ngot=%s", originalConfig, got)
+	backupConfig := rootPathStat(t, filepath.Join(backupPath, "es.json"))
+	if backupConfig.bytes != originalConfig {
+		t.Fatalf("backup config copy mismatch:\nwant=%s\ngot=%s", originalConfig, backupConfig.bytes)
+	}
+	if backupConfig.mode != 0o600 {
+		t.Fatalf("backup config copy has mode %04o, want 0600", backupConfig.mode)
+	}
+	compared := strings.Split(strings.TrimSpace(mustRead(t, comparedPath)), "\n")
+	if len(compared) != 4 {
+		t.Fatalf("compared %q, want the copy of the config with the planned and then with the new config", compared)
+	}
+	for i, want := range []string{"-rw------- source-es-config.json", "-rw------- planned-es-config.json", "-rw------- source-es-config.json", "-rw-r----- es.json"} {
+		mode, name, _ := strings.Cut(want, " ")
+		// ls sorts its arguments, so a pair may come in either order.
+		if !slices.ContainsFunc(compared[i/2*2:i/2*2+2], func(line string) bool {
+			return strings.HasPrefix(line, mode) && strings.HasSuffix(line, "/"+name)
+		}) {
+			t.Errorf("compared %q, want %s among the files of comparison %d", compared, want, i/2+1)
+		}
 	}
 	mutationLog := strings.Fields(mustRead(t, mutationLogPath))
 	if len(mutationLog) == 0 {
@@ -1630,6 +1658,31 @@ ExecStart=%s -config %s
 	}
 	if got := jsonMap(t, validation["es_service_posture"])["effective_user"]; got != "root(default)" {
 		t.Fatalf("unexpected es posture %v", got)
+	}
+}
+
+// A backup without the config's copy is no backup: the step fails before it
+// writes the snapshot that says there is one.
+func TestRemoteAlphaESConfigTLSPrepBackupFailsWithoutTheConfigCopy(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	backupRoot, meta := filepath.Join(tmpDir, "backup-root"), filepath.Join(tmpDir, "backup.json")
+	output, err := runSourcedESConfigTLSPrepHelper(t, append(os.Environ(), "REMOTE_ALPHA_TEST_BACKUP_ROOT="+backupRoot), fmt.Sprintf(`
+remote_alpha_es_config_tls_prep_defaults
+echo '{}' >%[1]q/other.json
+remote_alpha_es_config_tls_prep_capture_config_copy() { echo partial >"$2"; return 1; }
+remote_alpha_es_config_tls_prep_create_backup_snapshot %[1]q/backup.json %[1]q/other.json %[1]q/other.json %[1]q/other.json %[1]q/other.json || exit 7
+`, tmpDir))
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 7 {
+		t.Fatalf("%v, want exit status 7\n%s", err, output)
+	}
+	if _, err := os.Lstat(meta); !os.IsNotExist(err) {
+		t.Fatalf("the failed backup wrote %s: %v", meta, err)
+	}
+	if manifests, err := filepath.Glob(filepath.Join(backupRoot, "*", "pre-apply-snapshot.json")); err != nil || len(manifests) != 0 {
+		t.Fatalf("the failed backup wrote %q (%v)", manifests, err)
 	}
 }
 

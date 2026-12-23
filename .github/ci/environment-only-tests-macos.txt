@@ -214,6 +214,17 @@ skips-itself execution-substrate/scripts TestAGSUpgradeBuildRefusesGoFoldersOfAn
 skips-itself execution-substrate/scripts TestSupportedLocalRendererKeepsTheSigningKeysPrivate
 skips-itself execution-substrate/scripts TestSupportedLocalRendererRefusesASigningKeyFileAnotherUserOwns
 
+# The tests of the files that the supported-local setup writes secrets into
+# source the same script, for the same reason. go.yml runs all three.
+skips-itself execution-substrate/scripts TestSupportedLocalSecretFilesAreMadePrivate
+skips-itself execution-substrate/scripts TestSupportedLocalSecretFilesRefuseAnExistingName
+skips-itself execution-substrate/scripts TestSupportedLocalLeafKeysAreMadePrivate
+
+# The test runs the ES service TLS renewal's internal helper, which works with
+# the openssl and install of the Linux box; the test skips itself on any other
+# system. go.yml runs it.
+skips-itself execution-substrate/scripts TestRemoteAlphaESServiceTLSRenewLeavesNoTemporaryFiles
+
 # The SPIRE agent helper's pin refusing a copy directory that another account
 # owns, for the reason that environment-only-tests.txt gives: giving a
 # directory another owner needs root, and the runner runs the tests without

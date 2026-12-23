@@ -1238,9 +1238,11 @@ remote_alpha_operator_healthcheck_tls_renew_main() {
   fi
   remote_alpha_operator_healthcheck_tls_require_command openssl || return 1
 
-  tmpdir="$(mktemp -d)"
+  tmpdir="$(mktemp -d)" || return 1
+  # The trap runs after this function has returned and its locals are gone,
+  # so its text holds the folder's name.
+  trap "rm -rf -- '${tmpdir}'" EXIT
   work_dir="${tmpdir}/new-material"
-  trap 'rm -rf -- "${tmpdir:-}" 2>/dev/null || true' EXIT
   probe_meta_path="${tmpdir}/probes.json"
   backup_meta_path="${tmpdir}/backup.json"
   install_meta_path="${tmpdir}/install-policy.json"

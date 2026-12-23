@@ -61,6 +61,47 @@ finally:
 REMOTE_ALPHA_OUTPUT_DIR_PY
 }
 
+# Copy of remote_alpha_write_service_file from
+# scripts/internal/remote_alpha_service_file.sh, which explains it;
+# TestRemoteAlphaServiceFileCopiesMatch keeps the two identical.
+remote_alpha_write_service_file() {
+  local group_id
+  group_id="$(getent group "$2" | cut -d: -f3)" || group_id=""
+  # The program below takes standard input, so the content moves to
+  # descriptor 3 first.
+  python3 -I - "$1" "${group_id}" 3<&0 <<'REMOTE_ALPHA_SERVICE_FILE_PY'
+import os
+import sys
+
+path, group_id = sys.argv[1:3]
+if not group_id.isdigit():
+    sys.exit(f"remote alpha service file: the group for {path} does not exist or has no numeric ID; the file was not changed")
+with open(3, "rb") as source:
+    content = source.read()
+if not content:
+    sys.exit(f"remote alpha service file: there is nothing to write to {path}; the file was not changed")
+folder, name = os.path.split(path)
+new_name = f".{name}.{os.urandom(8).hex()}.tmp"
+try:
+    folder_fd = os.open(folder, os.O_RDONLY)
+    new_fd = os.open(new_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder_fd)
+    try:
+        with os.fdopen(new_fd, "wb") as new_file:
+            os.fchown(new_fd, -1, int(group_id))
+            os.fchmod(new_fd, 0o640)
+            new_file.write(content)
+            new_file.flush()
+            os.fsync(new_fd)
+        os.replace(new_name, name, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
+    except BaseException:
+        os.unlink(new_name, dir_fd=folder_fd)
+        raise
+    os.fsync(folder_fd)
+except OSError as exc:
+    sys.exit(f"remote alpha service file: cannot write {path}: {exc.strerror}")
+REMOTE_ALPHA_SERVICE_FILE_PY
+}
+
 remote_alpha_egs_hardening_init_expected_slice_inputs() {
   remote_alpha_egs_hardening_expected_service_name="${remote_alpha_egs_hardening_expected_service_name:-egs}"
   remote_alpha_egs_hardening_expected_service_user="${remote_alpha_egs_hardening_expected_service_user:-egs}"
@@ -877,40 +918,24 @@ remote_alpha_egs_hardening_prepare_tls_material() {
   key_source="$(remote_alpha_egs_hardening_json_field "${runtime_meta_path}" "tls.key_file")"
   ca_source="$(remote_alpha_egs_hardening_json_field "${runtime_meta_path}" "tls.client_ca_file")"
 
-  python3 -I - \
-    "${cert_source}" "${REMOTE_ALPHA_TLS_CERT_PATH}" \
-    "${key_source}" "${REMOTE_ALPHA_TLS_KEY_PATH}" \
-    "${ca_source}" "${REMOTE_ALPHA_TLS_CLIENT_CA_PATH}" <<'PY'
-from pathlib import Path
-import sys
+  # The folder gets its group and mode before any file goes into it.
+  mkdir -p -- "${REMOTE_ALPHA_TLS_DIR}" || return 1
+  chown root:"${REMOTE_ALPHA_SERVICE_GROUP}" "${REMOTE_ALPHA_TLS_DIR}" || return 1
+  chmod 0710 "${REMOTE_ALPHA_TLS_DIR}" || return 1
 
-pairs = [
-    (Path(sys.argv[1]), Path(sys.argv[2])),
-    (Path(sys.argv[3]), Path(sys.argv[4])),
-    (Path(sys.argv[5]), Path(sys.argv[6])),
-]
-
-for source, destination in pairs:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    if source.resolve() == destination.resolve():
-        continue
-    destination.write_bytes(source.read_bytes())
-PY
-
-  chown root:"${REMOTE_ALPHA_SERVICE_GROUP}" "${REMOTE_ALPHA_TLS_DIR}"
-  chmod 0710 "${REMOTE_ALPHA_TLS_DIR}"
-
-  local path=""
-  for path in "${REMOTE_ALPHA_TLS_CERT_PATH}" "${REMOTE_ALPHA_TLS_KEY_PATH}" "${REMOTE_ALPHA_TLS_CLIENT_CA_PATH}"; do
-    chown root:"${REMOTE_ALPHA_SERVICE_GROUP}" "${path}"
-    chmod 0640 "${path}"
-  done
+  # On a later run each source is the destination itself: it is then written
+  # again with the same content.
+  remote_alpha_write_service_file "${REMOTE_ALPHA_TLS_CERT_PATH}" "${REMOTE_ALPHA_SERVICE_GROUP}" <"${cert_source}" || return 1
+  remote_alpha_write_service_file "${REMOTE_ALPHA_TLS_KEY_PATH}" "${REMOTE_ALPHA_SERVICE_GROUP}" <"${key_source}" || return 1
+  remote_alpha_write_service_file "${REMOTE_ALPHA_TLS_CLIENT_CA_PATH}" "${REMOTE_ALPHA_SERVICE_GROUP}" <"${ca_source}" || return 1
 }
 
 remote_alpha_egs_hardening_rewrite_config() {
-  python3 -I - "${REMOTE_ALPHA_CONFIG_PATH}" "${REMOTE_ALPHA_TLS_CERT_PATH}" "${REMOTE_ALPHA_TLS_KEY_PATH}" "${REMOTE_ALPHA_TLS_CLIENT_CA_PATH}" <<'PY'
+  local rendered
+
+  # The whole new config comes first, so a render that fails changes nothing.
+  rendered="$(python3 -I - "${REMOTE_ALPHA_CONFIG_PATH}" "${REMOTE_ALPHA_TLS_CERT_PATH}" "${REMOTE_ALPHA_TLS_KEY_PATH}" "${REMOTE_ALPHA_TLS_CLIENT_CA_PATH}" <<'PY'
 import json
-import os
 import sys
 
 config_path = sys.argv[1]
@@ -926,15 +951,11 @@ payload["tls"]["cert_file"] = cert_path
 payload["tls"]["key_file"] = key_path
 payload["tls"]["client_ca_file"] = ca_path
 
-temp_path = config_path + ".tmp"
-with open(temp_path, "w", encoding="utf-8") as f:
-    json.dump(payload, f, indent=2, sort_keys=True)
-    f.write("\n")
-os.replace(temp_path, config_path)
+print(json.dumps(payload, indent=2, sort_keys=True))
 PY
+)" || return 1
 
-  chown root:"${REMOTE_ALPHA_SERVICE_GROUP}" "${REMOTE_ALPHA_CONFIG_PATH}"
-  chmod 0640 "${REMOTE_ALPHA_CONFIG_PATH}"
+  printf '%s\n' "${rendered}" | remote_alpha_write_service_file "${REMOTE_ALPHA_CONFIG_PATH}" "${REMOTE_ALPHA_SERVICE_GROUP}" || return 1
 }
 
 remote_alpha_egs_hardening_write_dropin() {

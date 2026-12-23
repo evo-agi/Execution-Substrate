@@ -65,6 +65,47 @@ finally:
 REMOTE_ALPHA_OUTPUT_DIR_PY
 }
 
+# Copy of remote_alpha_write_service_file from
+# scripts/internal/remote_alpha_service_file.sh, which explains it;
+# TestRemoteAlphaServiceFileCopiesMatch keeps the two identical.
+remote_alpha_write_service_file() {
+  local group_id
+  group_id="$(getent group "$2" | cut -d: -f3)" || group_id=""
+  # The program below takes standard input, so the content moves to
+  # descriptor 3 first.
+  python3 -I - "$1" "${group_id}" 3<&0 <<'REMOTE_ALPHA_SERVICE_FILE_PY'
+import os
+import sys
+
+path, group_id = sys.argv[1:3]
+if not group_id.isdigit():
+    sys.exit(f"remote alpha service file: the group for {path} does not exist or has no numeric ID; the file was not changed")
+with open(3, "rb") as source:
+    content = source.read()
+if not content:
+    sys.exit(f"remote alpha service file: there is nothing to write to {path}; the file was not changed")
+folder, name = os.path.split(path)
+new_name = f".{name}.{os.urandom(8).hex()}.tmp"
+try:
+    folder_fd = os.open(folder, os.O_RDONLY)
+    new_fd = os.open(new_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder_fd)
+    try:
+        with os.fdopen(new_fd, "wb") as new_file:
+            os.fchown(new_fd, -1, int(group_id))
+            os.fchmod(new_fd, 0o640)
+            new_file.write(content)
+            new_file.flush()
+            os.fsync(new_fd)
+        os.replace(new_name, name, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
+    except BaseException:
+        os.unlink(new_name, dir_fd=folder_fd)
+        raise
+    os.fsync(folder_fd)
+except OSError as exc:
+    sys.exit(f"remote alpha service file: cannot write {path}: {exc.strerror}")
+REMOTE_ALPHA_SERVICE_FILE_PY
+}
+
 remote_alpha_es_config_tls_prep_init_expected_slice_inputs() {
   remote_alpha_es_config_tls_prep_expected_service_name="${remote_alpha_es_config_tls_prep_expected_service_name:-es}"
   remote_alpha_es_config_tls_prep_expected_prep_user="${remote_alpha_es_config_tls_prep_expected_prep_user:-es}"
@@ -755,7 +796,9 @@ remote_alpha_es_config_tls_prep_capture_config_copy() {
   local source_path=$1
   local destination_path=$2
 
-  python3 -I - "${source_path}" "${destination_path}" <<'PY'
+  # es.json is readable only by root and ES's group, so its copy is private
+  # from the start as well.
+  (umask 077 && exec python3 -I - "${source_path}" "${destination_path}") <<'PY'
 from pathlib import Path
 import sys
 
@@ -808,7 +851,7 @@ PY
 
   config_backup_path="${backup_dir}/es.json"
   snapshot_manifest_path="${backup_dir}/pre-apply-snapshot.json"
-  remote_alpha_es_config_tls_prep_capture_config_copy "${source_config_path}" "${config_backup_path}"
+  remote_alpha_es_config_tls_prep_capture_config_copy "${source_config_path}" "${config_backup_path}" || return 1
 
   python3 -I - \
     "${backup_meta_path}" \
@@ -962,57 +1005,29 @@ remote_alpha_es_config_tls_prep_prepare_tls_material() {
   egs_client_key_source="$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "execution_governance.client_key_file")"
   egs_root_ca_source="$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "execution_governance.root_ca_file")"
 
-  python3 -I - \
-    "${server_cert_source}" "${REMOTE_ALPHA_SERVER_CERT_PATH}" \
-    "${server_key_source}" "${REMOTE_ALPHA_SERVER_KEY_PATH}" \
-    "${server_ca_source}" "${REMOTE_ALPHA_SERVER_CLIENT_CA_PATH}" \
-    "${ars_client_cert_source}" "${REMOTE_ALPHA_ARTIFACT_REGISTRY_CLIENT_CERT_PATH}" \
-    "${ars_client_key_source}" "${REMOTE_ALPHA_ARTIFACT_REGISTRY_CLIENT_KEY_PATH}" \
-    "${ars_root_ca_source}" "${REMOTE_ALPHA_ARTIFACT_REGISTRY_ROOT_CA_PATH}" \
-    "${egs_client_cert_source}" "${REMOTE_ALPHA_EXECUTION_GOVERNANCE_CLIENT_CERT_PATH}" \
-    "${egs_client_key_source}" "${REMOTE_ALPHA_EXECUTION_GOVERNANCE_CLIENT_KEY_PATH}" \
-    "${egs_root_ca_source}" "${REMOTE_ALPHA_EXECUTION_GOVERNANCE_ROOT_CA_PATH}" <<'PY'
-from pathlib import Path
-import sys
+  # The folder gets its group and mode before any file goes into it.
+  mkdir -p -- "${REMOTE_ALPHA_TLS_DIR}" || return 1
+  chown root:"${REMOTE_ALPHA_PREP_GROUP}" "${REMOTE_ALPHA_TLS_DIR}" || return 1
+  chmod 0710 "${REMOTE_ALPHA_TLS_DIR}" || return 1
 
-pairs = []
-args = sys.argv[1:]
-for i in range(0, len(args), 2):
-    pairs.append((Path(args[i]), Path(args[i + 1])))
-
-for source, destination in pairs:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    if source.resolve() == destination.resolve():
-        continue
-    destination.write_bytes(source.read_bytes())
-PY
-
-  chown root:"${REMOTE_ALPHA_PREP_GROUP}" "${REMOTE_ALPHA_TLS_DIR}"
-  chmod 0710 "${REMOTE_ALPHA_TLS_DIR}"
-
-  local path=""
-  for path in \
-    "${REMOTE_ALPHA_SERVER_CERT_PATH}" \
-    "${REMOTE_ALPHA_SERVER_KEY_PATH}" \
-    "${REMOTE_ALPHA_SERVER_CLIENT_CA_PATH}" \
-    "${REMOTE_ALPHA_ARTIFACT_REGISTRY_CLIENT_CERT_PATH}" \
-    "${REMOTE_ALPHA_ARTIFACT_REGISTRY_CLIENT_KEY_PATH}" \
-    "${REMOTE_ALPHA_ARTIFACT_REGISTRY_ROOT_CA_PATH}" \
-    "${REMOTE_ALPHA_EXECUTION_GOVERNANCE_CLIENT_CERT_PATH}" \
-    "${REMOTE_ALPHA_EXECUTION_GOVERNANCE_CLIENT_KEY_PATH}" \
-    "${REMOTE_ALPHA_EXECUTION_GOVERNANCE_ROOT_CA_PATH}"; do
-    chown root:"${REMOTE_ALPHA_PREP_GROUP}" "${path}"
-    chmod 0640 "${path}"
-  done
+  # On a later run each source is the destination itself: it is then written
+  # again with the same content.
+  remote_alpha_write_service_file "${REMOTE_ALPHA_SERVER_CERT_PATH}" "${REMOTE_ALPHA_PREP_GROUP}" <"${server_cert_source}" || return 1
+  remote_alpha_write_service_file "${REMOTE_ALPHA_SERVER_KEY_PATH}" "${REMOTE_ALPHA_PREP_GROUP}" <"${server_key_source}" || return 1
+  remote_alpha_write_service_file "${REMOTE_ALPHA_SERVER_CLIENT_CA_PATH}" "${REMOTE_ALPHA_PREP_GROUP}" <"${server_ca_source}" || return 1
+  remote_alpha_write_service_file "${REMOTE_ALPHA_ARTIFACT_REGISTRY_CLIENT_CERT_PATH}" "${REMOTE_ALPHA_PREP_GROUP}" <"${ars_client_cert_source}" || return 1
+  remote_alpha_write_service_file "${REMOTE_ALPHA_ARTIFACT_REGISTRY_CLIENT_KEY_PATH}" "${REMOTE_ALPHA_PREP_GROUP}" <"${ars_client_key_source}" || return 1
+  remote_alpha_write_service_file "${REMOTE_ALPHA_ARTIFACT_REGISTRY_ROOT_CA_PATH}" "${REMOTE_ALPHA_PREP_GROUP}" <"${ars_root_ca_source}" || return 1
+  remote_alpha_write_service_file "${REMOTE_ALPHA_EXECUTION_GOVERNANCE_CLIENT_CERT_PATH}" "${REMOTE_ALPHA_PREP_GROUP}" <"${egs_client_cert_source}" || return 1
+  remote_alpha_write_service_file "${REMOTE_ALPHA_EXECUTION_GOVERNANCE_CLIENT_KEY_PATH}" "${REMOTE_ALPHA_PREP_GROUP}" <"${egs_client_key_source}" || return 1
+  remote_alpha_write_service_file "${REMOTE_ALPHA_EXECUTION_GOVERNANCE_ROOT_CA_PATH}" "${REMOTE_ALPHA_PREP_GROUP}" <"${egs_root_ca_source}" || return 1
 }
 
 remote_alpha_es_config_tls_prep_render_rewritten_config() {
   local source_config_path=$1
-  local destination_config_path=$2
 
   python3 -I - \
     "${source_config_path}" \
-    "${destination_config_path}" \
     "${REMOTE_ALPHA_SERVER_CERT_PATH}" \
     "${REMOTE_ALPHA_SERVER_KEY_PATH}" \
     "${REMOTE_ALPHA_SERVER_CLIENT_CA_PATH}" \
@@ -1026,16 +1041,15 @@ import json
 import sys
 
 config_path = sys.argv[1]
-destination_path = sys.argv[2]
-server_cert = sys.argv[3]
-server_key = sys.argv[4]
-server_ca = sys.argv[5]
-ars_client_cert = sys.argv[6]
-ars_client_key = sys.argv[7]
-ars_root_ca = sys.argv[8]
-egs_client_cert = sys.argv[9]
-egs_client_key = sys.argv[10]
-egs_root_ca = sys.argv[11]
+server_cert = sys.argv[2]
+server_key = sys.argv[3]
+server_ca = sys.argv[4]
+ars_client_cert = sys.argv[5]
+ars_client_key = sys.argv[6]
+ars_root_ca = sys.argv[7]
+egs_client_cert = sys.argv[8]
+egs_client_key = sys.argv[9]
+egs_root_ca = sys.argv[10]
 
 with open(config_path, encoding="utf-8") as f:
     payload = json.load(f)
@@ -1056,25 +1070,16 @@ execution_governance["client_cert_file"] = egs_client_cert
 execution_governance["client_key_file"] = egs_client_key
 execution_governance["root_ca_file"] = egs_root_ca
 
-with open(destination_path, "w", encoding="utf-8") as f:
-    json.dump(payload, f, indent=2, sort_keys=True)
-    f.write("\n")
+print(json.dumps(payload, indent=2, sort_keys=True))
 PY
 }
 
 remote_alpha_es_config_tls_prep_rewrite_config() {
-  local temp_path="${REMOTE_ALPHA_CONFIG_PATH}.tmp"
+  local rendered
 
-  remote_alpha_es_config_tls_prep_render_rewritten_config "${REMOTE_ALPHA_CONFIG_PATH}" "${temp_path}"
-  python3 -I - "${temp_path}" "${REMOTE_ALPHA_CONFIG_PATH}" <<'PY'
-import os
-import sys
-
-os.replace(sys.argv[1], sys.argv[2])
-PY
-
-  chown root:"${REMOTE_ALPHA_PREP_GROUP}" "${REMOTE_ALPHA_CONFIG_PATH}"
-  chmod 0640 "${REMOTE_ALPHA_CONFIG_PATH}"
+  # The whole new config comes first, so a render that fails changes nothing.
+  rendered="$(remote_alpha_es_config_tls_prep_render_rewritten_config "${REMOTE_ALPHA_CONFIG_PATH}")" || return 1
+  printf '%s\n' "${rendered}" | remote_alpha_write_service_file "${REMOTE_ALPHA_CONFIG_PATH}" "${REMOTE_ALPHA_PREP_GROUP}" || return 1
 }
 
 remote_alpha_es_config_tls_prep_config_rewrite_scope_meta() {
@@ -1994,7 +1999,7 @@ remote_alpha_es_config_tls_prep_main() {
 
   remote_alpha_es_config_tls_prep_verify_runtime_paths "${source_runtime_meta_path}" "${health_env_meta_path}" || return 1
   remote_alpha_es_config_tls_prep_assert_unit_execstart || return 1
-  remote_alpha_es_config_tls_prep_capture_config_copy "${REMOTE_ALPHA_CONFIG_PATH}" "${source_config_copy_path}"
+  remote_alpha_es_config_tls_prep_capture_config_copy "${REMOTE_ALPHA_CONFIG_PATH}" "${source_config_copy_path}" || return 1
 
   remote_alpha_es_config_tls_prep_service_account_meta >"${pre_service_account_meta_path}"
   service_account_status="$(remote_alpha_es_config_tls_prep_json_field "${pre_service_account_meta_path}" "status" 2>/dev/null || true)"
@@ -2005,7 +2010,7 @@ remote_alpha_es_config_tls_prep_main() {
 
   remote_alpha_es_config_tls_prep_service_meta "${REMOTE_ALPHA_SERVICE_NAME}" >"${pre_es_meta_path}"
 
-  remote_alpha_es_config_tls_prep_render_rewritten_config "${REMOTE_ALPHA_CONFIG_PATH}" "${planned_config_path}" || return 1
+  (umask 077 && remote_alpha_es_config_tls_prep_render_rewritten_config "${REMOTE_ALPHA_CONFIG_PATH}" >"${planned_config_path}") || return 1
   remote_alpha_es_config_tls_prep_runtime_meta "${planned_config_path}" "${REMOTE_ALPHA_CONFIG_PATH}" >"${runtime_meta_path}"
   if [[ "$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "status" 2>/dev/null || true)" != "pass" ]]; then
     cat "${runtime_meta_path}" >&2

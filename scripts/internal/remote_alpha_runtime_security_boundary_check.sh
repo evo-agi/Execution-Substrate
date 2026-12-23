@@ -114,7 +114,7 @@ PY
 }
 
 remote_alpha_runtime_security_boundary_main() {
-  local summary_tmp_path=""
+  local tmpdir summary_tmp_path
 
   remote_alpha_runtime_security_boundary_defaults
   remote_alpha_runtime_security_boundary_parse_args "$@" || return $?
@@ -123,14 +123,20 @@ remote_alpha_runtime_security_boundary_main() {
   fi
   remote_alpha_runtime_security_boundary_require_command python3 || return 1
 
-  summary_tmp_path="${TMPDIR:-/tmp}/remote-alpha-runtime-security-boundary.${PPID:-0}.$$.$RANDOM.json"
+  # The summary is made in a new folder that only this user can open, and it
+  # leaves that folder only once it has passed the check for secrets.
+  tmpdir="$(mktemp -d)" || return 1
+  # The trap runs after this function has returned and its locals are gone,
+  # so its text holds the folder's name.
+  trap "rm -rf -- '${tmpdir}'" EXIT
+  summary_tmp_path="${tmpdir}/runtime-security-boundary-check.json"
 
   python3 -I - \
     "${remote_alpha_runtime_security_boundary_schema}" \
     "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH}" \
     "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_WORKLOAD_ZONE_CONFIG_PATH}" \
     "${summary_tmp_path}" \
-    "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_ACCEPT_CVE_31431_MITIGATION_RISK}" <<'PY'
+    "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_ACCEPT_CVE_31431_MITIGATION_RISK}" <<'PY' || return 1
 import json
 import os
 import pathlib
@@ -1518,11 +1524,11 @@ summary = {
 SUMMARY_PATH.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
 
-  remote_alpha_runtime_security_boundary_validate_summary_file "${summary_tmp_path}"
+  remote_alpha_runtime_security_boundary_validate_summary_file "${summary_tmp_path}" || return 1
 
   if [[ -n "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH}" ]]; then
     mkdir -p "$(dirname "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH}")"
-    install -m 0644 "${summary_tmp_path}" "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH}"
+    install -m 0644 "${summary_tmp_path}" "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH}" || return 1
   fi
 
   cat "${summary_tmp_path}"

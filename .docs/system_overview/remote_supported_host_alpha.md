@@ -170,7 +170,10 @@ The sourced internal implementation is:
 
 This checker is evidence/projection only. Default behavior is `check_only`,
 non-mutating, and must not SSH by default, mutate services, change ownership,
-restart services, archive files, or delete anything.
+restart services, archive files, or delete anything. It makes its summary in a
+private temporary folder, which it removes when it ends, also when it fails or
+a signal such as Ctrl-C stops it, and prints or writes the summary only once it
+has passed the check for secrets.
 
 The current schema name for that checker is:
 
@@ -3387,7 +3390,10 @@ copied to `.out`. Both `es-service-tls-renew` and
 `es-governance-tls-renew` refuse before stage, SSH, SCP, sudo, or contact.
 `--execute-renew` on status refuses before contact. The direct public renewal
 wrapper fails locally and does not source the old internal helper. The old
-internal helper remains committed, historical, and undispatched.
+internal helper remains committed, historical, and undispatched. It makes new
+keys only inside its private temporary folder, which it removes when it ends,
+also when it fails or a signal such as Ctrl-C stops it. It stops at the first
+key, certificate or install that fails, before any service restart.
 The fixed remote wrapper is delivered as a bounded, single-quoted SSH remote
 command derived only from source-controlled bytes and validated stage
 directory, custody identity, scope, and digest operands; it is independent of
@@ -4380,6 +4386,8 @@ Renew behavior:
   custody/signing design.
 - It does not restart ES; client certificate renewal is recorded as not
   requiring service restart in this bounded route.
+- Status and renew remove the helper's private temporary folder when the
+  helper ends, also when it fails or a signal such as Ctrl-C stops it.
 
 Summary/evidence behavior:
 
@@ -5603,6 +5611,36 @@ The active repo-derived AGS service inputs for that landed step remain:
 - systemd unit path `/etc/systemd/system/ags.service`
 - systemd drop-in dir `/etc/systemd/system/ags.service.d`
 - systemd drop-in path `/etc/systemd/system/ags.service.d/10-account.conf`
+
+### How Root Writes A Service's Config And TLS Files
+
+`Current invariant`: the ARS and EGS hardening helpers and the ES config/TLS
+preparation write a service's config and the files of its TLS folder only with
+`remote_alpha_write_service_file`
+(`scripts/internal/remote_alpha_service_file.sh`; each of the three carries an
+identical copy, because a helper is staged on its own, and a test keeps the
+copies identical). It writes a new file in the same folder, gives it the
+service's group and mode `0640` before the first byte, and renames it over the
+old one when it is complete and on disk. So:
+
+- no account but root and the service's group can open the new content at any
+  time
+- a reader sees the old file or the complete new one, and a descriptor opened
+  on the old file never shows the new content
+- a link at the file's name is replaced, not followed
+- a write that fails leaves the old file as it was and removes the new one,
+  and empty content and a group that does not exist are refused; a helper that
+  is killed in the middle of a write can leave the new file behind, as
+  `.<file name>.<random>.tmp` with the owner and mode it already had
+
+The TLS folder has its group and mode `0710` before the first file goes into
+it, and a helper stops at the first file that it cannot write. On a later run
+the source of each TLS file is the file itself, which is then written again
+with the same content.
+
+The helpers do not set a umask of their own: the summary folder and the
+systemd drop-in folder that they create must stay readable for the accounts
+that read them.
 
 ### Landed ARS De-root Step
 
