@@ -368,6 +368,8 @@ func TestTheContractPrintsTheAnswersOfTheOwnerPolicyAndThePayloadCheck(t *testin
 		refusal("No rule permits one of its mounts", codeOwnerPolicyRefused, ownerPolicyMountRefusedMessage),
 		refusal("A rule failed", codeOwnerPolicyRuleFailed, ownerPolicyRuleFailedMessage),
 		"is refused with `403 " + codePayloadInvalid + "` and the fixed message `" + payloadInvalidMessage + "`.",
+		fmt.Sprintf("the ids of the rules that permitted it, at most %d, with the number of the others in `more_rules`", controlstate.MaxDecisionRules),
+		fmt.Sprintf("Of the owner's rules it holds at most %d ids for each effect.", controlstate.MaxDecisionRules),
 	} {
 		if !strings.Contains(contracts, want) {
 			t.Errorf("contracts.md does not say %q, as the code does", want)
