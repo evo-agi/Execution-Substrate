@@ -34,6 +34,12 @@ wrapped)
   # The shell has no trap, so SIGTERM ends it at once. Its program needs a second.
   sh -c 'trap "sleep 1; echo asked > \"$0/asked\"; exit 0" TERM; : > "$0/ready"; while :; do sleep 0.1; done' "$result"
   ;;
+identity)
+  # Its helper is still there while it finishes, so it can still use its identity.
+  trap 'sleep 1; pgrep -f "es-runtime-support helper$" && echo asked > "$result/asked"; exit 0' TERM
+  : > "$result/ready"
+  wait_forever
+  ;;
 stubborn)
   trap 'echo asked > "$result/asked"' TERM
   : > "$result/ready"
@@ -65,6 +71,22 @@ pipe)
 esac
 `
 
+// buildBeyondSignals builds testdata/beyond-signals for a container.
+func buildBeyondSignals(t *testing.T, folder string) []byte {
+	t.Helper()
+	path := filepath.Join(folder, "beyond-signals")
+	command := exec.Command("go", "build", "-o", path, "./testdata/beyond-signals")
+	command.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("build beyond-signals: %v\n%s", err, output)
+	}
+	program, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return program
+}
+
 // TestSupervisorHandsTheFilesBackHoweverTheRunEnds runs ES's supervisor in a
 // container like that of an agent run and ends the run in every way. Each time
 // the files come back with a marker that says how the workload ended, or there
@@ -78,6 +100,7 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 		t.Fatal(err)
 	}
 	archive := buildArchiveFromScript(t, supervisorEndScript)
+	beyondSignals := buildBeyondSignals(t, rootDir)
 	spire := startMockWorkloadAPIServer(t, rootDir, mockWorkloadAPIServerOptions{})
 	t.Cleanup(spire.stop)
 
@@ -123,6 +146,9 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 		{name: "time limit at the process limit", mode: "full", options: []string{"--timeout-seconds", "2", "--time-to-finish-seconds", "1"},
 			exitCode: 124, end: "timed_out"},
 
+		{name: "time limit, with an identity", mode: "identity", identity: true, options: []string{"--timeout-seconds", "2"},
+			exitCode: 124, end: "timed_out", asked: true, atLeast: 3 * time.Second},
+
 		{name: "told to stop", mode: "polite", options: []string{"--time-to-finish-seconds", "20"}, act: stop,
 			exitCode: 143, end: "stopped", asked: true, atMost: 10 * time.Second},
 		// Nomad kills a container 5 seconds after it told it to stop, when the
@@ -134,6 +160,15 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 		{name: "told to stop after the time limit", mode: "stubborn", options: []string{"--timeout-seconds", "2"}, act: stop, actAfter: "asked",
 			exitCode: 124, end: "timed_out", asked: true, atMost: 3500 * time.Millisecond},
 
+		// But they never grow: 3 seconds after its time limit it is over.
+		{name: "told to stop just before its time to finish is over", mode: "stubborn",
+			options: []string{"--timeout-seconds", "2", "--time-to-finish-seconds", "3"}, actAfter: "asked",
+			act: func(t *testing.T, container string) {
+				time.Sleep(2 * time.Second)
+				stop(t, container)
+			},
+			exitCode: 124, end: "timed_out", asked: true, atMost: 4 * time.Second},
+
 		{name: "the identity helper ends", mode: "polite", identity: true,
 			act: func(t *testing.T, container string) {
 				docker(t, "exec", container, "pkill", "-9", "-f", "es-runtime-support helper$")
@@ -141,6 +176,14 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 			exitCode: 1, end: "identity_lost", asked: true, atMost: 10 * time.Second},
 
 		{name: "the files cannot be handed back", mode: "pipe", exitCode: 1},
+		// No signal of the supervisor reaches this process, but as the
+		// workload user it can change the workload's files.
+		{name: "a process is left that cannot be killed", mode: "polite", exitCode: 143,
+			act: func(t *testing.T, container string) {
+				docker(t, "exec", "--detach", container, "/execution/run/platform/beyond-signals")
+				docker(t, "exec", container, "sh", "-c", "while [ ! -e /execution/run/result/beyond-signals ]; do sleep 0.1; done")
+				stop(t, container)
+			}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -161,6 +204,7 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 				mode os.FileMode
 			}{
 				filepath.Join(platformDir, "es-runtime-support"):   {supervisor, 0o755},
+				filepath.Join(platformDir, "beyond-signals"):       {beyondSignals, 0o755},
 				filepath.Join(folder, "staged", "artifact.tar.gz"): {archive, 0o644},
 				// A marker from an earlier start of the run says nothing about
 				// this one.

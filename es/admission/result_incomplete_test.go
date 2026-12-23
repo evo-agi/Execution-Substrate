@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	"execution-substrate/es/internal/ownershipnorm"
+
+	"golang.org/x/sys/unix"
 )
 
 type resultRead func(context.Context, string) (ExecutionResultBundle, *Error)
@@ -174,6 +177,23 @@ func TestResultWithoutAMarkerIsLostOnlyOnceTheRunIsOver(t *testing.T) {
 				t.Fatalf("with the marker: end %q, %+v", bundle.WorkloadEnd, err)
 			}
 		})
+	}
+}
+
+// Until the marker is there, ES does not look at the result at all: the
+// workload can still be changing it, so nothing in it says anything yet.
+func TestResultIsNotReadBeforeTheMarkerIsThere(t *testing.T) {
+	service, locator, layout := newResultTestService(t)
+	mkdirWithMode(t, layout.resultStageDir, 0o700)
+	if err := unix.Mkfifo(filepath.Join(layout.resultStageDir, "pipe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.retainTerminalResult(locator, testRunSubmitter); !errors.Is(err, errResultNotHandedBack) {
+		t.Fatalf("without a marker: %v, want %v", err, errResultNotHandedBack)
+	}
+	writeOwnershipNormalizationMarker(t, layout.platformStageDir, validOwnershipNormalizationMarker(locator.RunID), 0o600)
+	if _, err := service.retainTerminalResult(locator, testRunSubmitter); err == nil || errors.Is(err, errResultNotHandedBack) {
+		t.Fatalf("with a marker and a pipe in the result: %v, want a refusal of the pipe", err)
 	}
 }
 

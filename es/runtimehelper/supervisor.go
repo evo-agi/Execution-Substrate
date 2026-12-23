@@ -63,7 +63,10 @@ const (
 	platformStateOwnerSchema       = "v1"
 )
 
-var writeMarkerFile = writeSyncedFile
+var (
+	writeMarkerFile = writeSyncedFile
+	syncFile        = (*os.File).Sync
+)
 
 func runSupervisor(args []string) error {
 	cfg, err := parseSupervisorArgs(args)
@@ -794,7 +797,7 @@ func syncTree(root string) error {
 		if err != nil {
 			return err
 		}
-		return errors.Join(file.Sync(), file.Close())
+		return errors.Join(syncFile(file), file.Close())
 	})
 }
 
@@ -843,7 +846,7 @@ func writeSyncedFile(path string, data []byte, mode os.FileMode) error {
 	}
 	_, err = file.Write(data)
 	if err == nil {
-		err = file.Sync()
+		err = syncFile(file)
 	}
 	return errors.Join(err, file.Close())
 }

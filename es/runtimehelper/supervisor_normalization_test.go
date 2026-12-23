@@ -199,6 +199,77 @@ func TestPostWorkloadNormalizationPhaseNamesTheMarkerLast(t *testing.T) {
 	}
 }
 
+// The marker vouches for the result, so after a power loss it must not be there
+// while a part of the result is missing: everything of the result is on disk
+// before the marker has its name, and so is the marker's text.
+func TestPostWorkloadNormalizationPhaseHasTheResultOnDiskBeforeTheMarker(t *testing.T) {
+	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
+	restore := syncFile
+	t.Cleanup(func() { syncFile = restore })
+	setup := func() (cfg supervisorConfig, markerPath string, want map[string]bool) {
+		cfg, platformDir := newPostWorkloadNormalizationFixture(t, "run-deadbeefdeadbeef")
+		folder := filepath.Join(cfg.resultDir, "folder")
+		if err := os.MkdirAll(folder, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(folder, "last"), []byte("last"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		markerPath = ownershipnorm.MarkerPath(platformDir)
+		return cfg, markerPath, map[string]bool{cfg.resultDir: true, folder: true, filepath.Join(folder, "last"): true, markerPath + ".tmp": true}
+	}
+
+	cfg, markerPath, want := setup()
+	synced := map[string]bool{}
+	syncFile = func(file *os.File) error {
+		if _, err := os.Lstat(markerPath); !os.IsNotExist(err) {
+			t.Errorf("the marker is in place before %s is on disk", file.Name())
+		}
+		synced[file.Name()] = true
+		return restore(file)
+	}
+	if err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadExited); err != nil {
+		t.Fatal(err)
+	}
+	for path := range want {
+		if !synced[path] {
+			t.Errorf("%s was not written to disk", path)
+		}
+	}
+
+	for failing := range want {
+		cfg, markerPath, _ := setup()
+		name := filepath.Base(failing)
+		syncFile = func(file *os.File) error {
+			if filepath.Base(file.Name()) == name {
+				return errors.New("disk full")
+			}
+			return restore(file)
+		}
+		if err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadExited); err == nil {
+			t.Errorf("%s did not get to disk, and the hand-back went on", name)
+		}
+		if _, err := os.Lstat(markerPath); !os.IsNotExist(err) {
+			t.Errorf("%s did not get to disk, and the marker is in place: %v", name, err)
+		}
+	}
+}
+
+// ES refuses a marker whose end it does not know, so the supervisor writes none:
+// its own error is easier to find.
+func TestPostWorkloadNormalizationPhaseWritesNoUnknownEnd(t *testing.T) {
+	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
+	for _, end := range []ownershipnorm.WorkloadEnd{"", ownershipnorm.WorkloadEndNotRecorded} {
+		cfg, platformDir := newPostWorkloadNormalizationFixture(t, "run-deadbeefdeadbeef")
+		if err := postWorkloadNormalizationPhase(cfg, end); err == nil {
+			t.Errorf("the end %q was accepted", end)
+		}
+		if _, err := os.Lstat(ownershipnorm.MarkerPath(platformDir)); !os.IsNotExist(err) {
+			t.Errorf("a marker with the end %q is in place: %v", end, err)
+		}
+	}
+}
+
 // A program that is stopped leaves its sockets behind. They must not keep ES
 // from the result, but in the result itself they are no file ES can keep.
 func TestPostWorkloadNormalizationPhaseLeavesSocketsOnlyInTheWorkFolder(t *testing.T) {

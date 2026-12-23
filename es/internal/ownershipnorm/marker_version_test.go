@@ -37,7 +37,7 @@ func TestBothMarkerVersionsAreReadAndOnlyTheirOwnFields(t *testing.T) {
 		text string
 		end  WorkloadEnd
 	}{
-		{"version 1", markerV1Text, WorkloadEndNotRecorded},
+		{"version 1", markerV1Text, "not_recorded"},
 		{"version 2", markerV2Text, WorkloadTimedOut},
 	} {
 		marker := decodeMarker(t, test.text)
