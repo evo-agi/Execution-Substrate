@@ -427,6 +427,57 @@ func TestOperationalOriginalBindingAndCustody(t *testing.T) {
 	}
 }
 
+// TestReplayPlanKeepsEachAuthorityFieldInItsPlace gives each of the nine
+// authority fields of the replay payload a value of its own, one trust flag
+// set and the other not, and checks the bytes against an encoder written for
+// the tests and the values that the reader takes from them. In the fixtures
+// both flags are equal, so an exchange of the two would show nowhere else.
+func TestReplayPlanKeepsEachAuthorityFieldInItsPlace(t *testing.T) {
+	f := makeOperationalFixture(t, "")
+	caller, err := newSyntheticCallerFact(f.domain.caller.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := parsePrivateReplayDelivery(f.raw, caller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, failure := f.service.resolveExecutionForSubmit(context.Background(), request.request)
+	if failure != nil {
+		t.Fatalf("resolve selected fixture: %s", failure.Code)
+	}
+	for _, trust := range []stagedWorkloadTrustMaterial{{vaultCACert: true}, {workloadTLSBundle: true}} {
+		plan := resolved.plan
+		plan.authority = resolvedAuthorityPlan{
+			runtimeProfileName: "authority-profile",
+			workloadVault: resolvedWorkloadVaultPlan{
+				mode: "authority-mode", address: "authority-address", authMount: "authority-mount",
+				authRole: "authority-role", jwtAudience: "authority-audience",
+			},
+			workloadZoneVaultConfigDigest: "authority-digest",
+			trustMaterial:                 trust,
+		}
+		encoder := privateReplayEncoder{}
+		wire := encoder.plan(plan)
+		if encoder.err != nil {
+			t.Fatal(encoder.err)
+		}
+		want := operationalVectorObject([]byte("authority-profile"), []byte("authority-mode"), []byte("authority-address"),
+			[]byte("authority-mount"), []byte("authority-role"), []byte("authority-audience"), []byte("authority-digest"),
+			operationalVectorBool(trust.vaultCACert), operationalVectorBool(trust.workloadTLSBundle))
+		if !bytes.Contains(wire, want) {
+			t.Errorf("trust %+v: the plan does not hold the authority object %x", trust, want)
+		}
+		facts, err := (&privateReplayReader{}).plan(wire)
+		if err != nil {
+			t.Fatalf("trust %+v: read the plan back: %v", trust, err)
+		}
+		if facts.authority != plan.authority {
+			t.Errorf("read back the authority %+v, want %+v", facts.authority, plan.authority)
+		}
+	}
+}
+
 func TestOperationalHandoffIndependentBindingVectors(t *testing.T) {
 	t.Run("complete signed v2 outer wire and PB1 commitment", func(t *testing.T) {
 		f := makeOperationalFixture(t, "")
