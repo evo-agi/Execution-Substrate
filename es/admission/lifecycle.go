@@ -80,18 +80,16 @@ func (s nomadTaskState) exitCode() (int, bool) {
 // end, or never started it. When Nomad loses its connection to Docker, it
 // reports exit code 0 with an error as the exit message, although the container
 // can still run. After a cancel it does not even call such a task failed. It
-// can also report no end after the task's last start. A task that ended with 0
-// after memory ran out in it has a message too, and did end.
+// can also report no end after the task's last start. The error can be the one
+// for memory, when a process of the task was killed for it earlier, so a task
+// that then did end with 0 counts as not seen either.
 func (s nomadTaskState) endSeen() bool {
 	for i := len(s.Events) - 1; i >= 0; i-- {
 		switch event := s.Events[i]; event.Type {
 		case "Started":
 			return false
 		case "Terminated":
-			if event.ExitCode != 0 || event.Details["oom_killed"] == "true" {
-				return true
-			}
-			return !s.Failed && event.Details["exit_message"] == ""
+			return event.ExitCode != 0 || !s.Failed && event.Details["exit_message"] == ""
 		}
 	}
 	return s.StartedAt.IsZero()
