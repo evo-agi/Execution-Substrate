@@ -1,6 +1,7 @@
 package reliablesubmit
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 	"time"
@@ -584,6 +585,317 @@ func TestDurableCodecRejectsInvalidTypedNilAndAliases(t *testing.T) {
 	if _, err := bytesToOptionalFactRef(nil); err != nil {
 		t.Fatalf("empty optional fact ref error = %v", err)
 	}
+	if ref, err := bytesToOptionalFactRef([]byte{}); err != nil || ref.valid() {
+		t.Fatalf("empty non-nil optional fact ref = valid %t, err %v", ref.valid(), err)
+	}
+}
+
+func requireDurableTrue(t *testing.T, ok bool, format string, args ...any) {
+	t.Helper()
+	if !ok {
+		t.Fatalf(format, args...)
+	}
+}
+
+func TestDurablePhaseSnapshotValidationAndHydrate(t *testing.T) {
+	f := newDurableFixture(t)
+	valid := []durablePhaseSnapshot{
+		{tag: durablePhasePendingBeforeAssignment}, {tag: durablePhaseAmbiguousBeforeAssignment},
+		{tag: durablePhaseEffectCapableAssigned, run: f.run}, {tag: durablePhasePendingAfterAssignment, run: f.run},
+		{tag: durablePhaseAmbiguousAfterAssignment, run: f.run}, {tag: durablePhaseAccepted, run: f.run, receipt: f.receipt},
+		{tag: durablePhaseProvablyNotAcceptedAfterAssignment, run: f.run},
+	}
+	for _, snapshot := range valid {
+		hydrated, err := snapshot.hydrate(f.claim, f.plan)
+		run, hasRun := hydrated.AssignedRunRef()
+		receipt, hasReceipt := hydrated.ReceiptRef()
+		requireDurableTrue(t, snapshot.valid() && err == nil && hasRun == snapshot.run.Valid() && (!hasRun || run.Equal(snapshot.run)) && hasReceipt == snapshot.receipt.Valid() && (!hasReceipt || receipt.Equal(snapshot.receipt)), "snapshot %+v rejected or lost data: %v", snapshot, err)
+	}
+	invalid := []durablePhaseSnapshot{
+		{tag: durablePhasePendingBeforeAssignment, run: f.run}, {tag: durablePhasePendingBeforeAssignment, receipt: f.receipt},
+		{tag: durablePhaseEffectCapableAssigned}, {tag: durablePhaseEffectCapableAssigned, run: f.run, receipt: f.receipt},
+		{tag: durablePhaseAccepted, run: f.run}, {tag: durablePhaseAccepted, receipt: f.receipt}, {tag: durablePhaseAccepted}, {tag: durablePhaseTag(99)},
+	}
+	for _, snapshot := range invalid {
+		_, err := snapshot.hydrate(f.claim, f.plan)
+		requireDurableTrue(t, !snapshot.valid() && errors.Is(err, errInvalidDurableRecord), "invalid snapshot %+v valid=%t err=%v", snapshot, snapshot.valid(), err)
+	}
+	accepted := valid[5]
+	_, claimErr := accepted.hydrate(ClaimID{}, f.plan)
+	_, planErr := accepted.hydrate(f.claim, BoundPlan{})
+	requireDurableTrue(t, errors.Is(claimErr, errInvalidDurableRecord) && errors.Is(planErr, errInvalidDurableRecord), "invalid claim/plan hydrate errors = %v, %v", claimErr, planErr)
+}
+
+func TestDurableEffectEvidenceValidation(t *testing.T) {
+	f := newDurableFixture(t)
+	full := newDurableEffectRefTime(f.intent, f.now)
+	for _, tc := range []struct {
+		name           string
+		value          durableEffectRefTime
+		present, valid bool
+	}{
+		{"zero", durableEffectRefTime{}, false, true}, {"ref only", durableEffectRefTime{ref: f.intent}, true, false},
+		{"time only", durableEffectRefTime{at: someClaimTime(f.now)}, true, false}, {"full", full, true, true},
+	} {
+		requireDurableTrue(t, tc.value.present() == tc.present && tc.value.valid() == tc.valid, "effect ref time %s: present=%t valid=%t", tc.name, tc.value.present(), tc.value.valid())
+	}
+	providerFull := durableProviderObservation{kind: durableProviderObservationPending, fact: newDurableEffectRefTime(f.observation, f.now)}
+	for _, tc := range []struct {
+		name           string
+		value          durableProviderObservation
+		present, valid bool
+	}{
+		{"zero", durableProviderObservation{}, false, true}, {"kind only", durableProviderObservation{kind: durableProviderObservationPending}, true, false},
+		{"invalid kind with fact", durableProviderObservation{fact: full}, true, false},
+		{"valid kind one-sided fact", durableProviderObservation{kind: durableProviderObservationPending, fact: durableEffectRefTime{ref: f.observation}}, true, false},
+		{"full", providerFull, true, true},
+	} {
+		requireDurableTrue(t, tc.value.present() == tc.present && tc.value.valid() == tc.valid, "provider observation %s: present=%t valid=%t", tc.name, tc.value.present(), tc.value.valid())
+	}
+	reconciliationFull := durableReconciliationFact{kind: durableReconciliationPending, fact: newDurableEffectRefTime(f.reconcile, f.now)}
+	for _, tc := range []struct {
+		name           string
+		value          durableReconciliationFact
+		present, valid bool
+	}{
+		{"zero", durableReconciliationFact{}, false, true}, {"kind only", durableReconciliationFact{kind: durableReconciliationPending}, true, false},
+		{"invalid kind with fact", durableReconciliationFact{fact: full}, true, false},
+		{"valid kind one-sided fact", durableReconciliationFact{kind: durableReconciliationPending, fact: durableEffectRefTime{ref: f.reconcile}}, true, false},
+		{"full", reconciliationFull, true, true},
+	} {
+		requireDurableTrue(t, tc.value.present() == tc.present && tc.value.valid() == tc.valid, "reconciliation fact %s: present=%t valid=%t", tc.name, tc.value.present(), tc.value.valid())
+	}
+	for _, tc := range []struct {
+		name  string
+		value durableRetentionFact
+		valid bool
+	}{
+		{"active", activeDurableRetention(), true}, {"active with reason", durableRetentionFact{state: durableRetentionActive, reason: "unexpected"}, false},
+		{"active with time", durableRetentionFact{state: durableRetentionActive, unavailableAt: someClaimTime(f.now)}, false},
+		{"expired", durableRetentionFact{state: durableRetentionExpired, unavailableAt: someClaimTime(f.now), reason: "expired"}, true},
+		{"expired without time", durableRetentionFact{state: durableRetentionExpired, reason: "expired"}, false},
+		{"expired without reason", durableRetentionFact{state: durableRetentionExpired, unavailableAt: someClaimTime(f.now)}, false},
+		{"unknown state", durableRetentionFact{state: durableRetentionState(99)}, false},
+	} {
+		requireDurableTrue(t, tc.value.valid() == tc.valid, "retention fact %s valid=%t, want %t", tc.name, tc.value.valid(), tc.valid)
+	}
+}
+
+func TestDurableEffectFactsValidationAndCompatibility(t *testing.T) {
+	f := newDurableFixture(t)
+	intent, dispatch := newDurableEffectRefTime(f.intent, f.now), newDurableEffectRefTime(f.dispatch, f.now)
+	observation, reconcile := newDurableEffectRefTime(f.observation, f.now), newDurableEffectRefTime(f.reconcile, f.now)
+	providerPending := durableProviderObservation{kind: durableProviderObservationPending, fact: observation}
+	providerNotAccepted := durableProviderObservation{kind: durableProviderObservationNotAccepted, fact: observation}
+	pendingReconciliation := durableReconciliationFact{kind: durableReconciliationPending, fact: reconcile}
+	noDispatch := durableReconciliationFact{kind: durableReconciliationNoDispatch, fact: reconcile}
+	for _, tc := range []struct {
+		name     string
+		effects  durableEffectFacts
+		tag      durablePhaseTag
+		progress bool
+		want     bool
+	}{
+		{"intent on assigned phase", durableEffectFacts{intent: intent}, durablePhaseEffectCapableAssigned, false, true},
+		{"effects on pre-assignment phase", durableEffectFacts{intent: intent}, durablePhasePendingBeforeAssignment, false, false},
+		{"invalid intent", durableEffectFacts{intent: durableEffectRefTime{ref: f.intent}}, durablePhaseEffectCapableAssigned, false, false},
+		{"invalid staging", durableEffectFacts{intent: intent, staging: durableEffectRefTime{ref: f.staging}}, durablePhaseEffectCapableAssigned, false, false},
+		{"invalid dispatch", durableEffectFacts{intent: intent, dispatch: durableEffectRefTime{ref: f.dispatch}}, durablePhaseEffectCapableAssigned, false, false},
+		{"invalid provider", durableEffectFacts{intent: intent, dispatch: dispatch, provider: durableProviderObservation{kind: durableProviderObservationPending, fact: durableEffectRefTime{ref: f.observation}}}, durablePhasePendingAfterAssignment, false, false},
+		{"invalid reconciliation", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: durableReconciliationFact{kind: durableReconciliationPending, fact: durableEffectRefTime{ref: f.reconcile}}}, durablePhasePendingAfterAssignment, false, false},
+		{"staging without intent", durableEffectFacts{staging: newDurableEffectRefTime(f.staging, f.now)}, durablePhaseEffectCapableAssigned, false, false},
+		{"dispatch without intent", durableEffectFacts{dispatch: dispatch}, durablePhaseEffectCapableAssigned, false, false},
+		{"provider without dispatch", durableEffectFacts{intent: intent, provider: providerPending}, durablePhasePendingAfterAssignment, false, false},
+		{"provider incompatible phase", durableEffectFacts{intent: intent, dispatch: dispatch, provider: providerPending}, durablePhaseAmbiguousAfterAssignment, false, false},
+		{"accepted without accepted provider", durableEffectFacts{}, durablePhaseAccepted, false, false},
+		{"reconciliation without intent", durableEffectFacts{reconciliation: noDispatch}, durablePhaseEffectCapableAssigned, false, false},
+		{"no-dispatch reconciliation", durableEffectFacts{intent: intent, reconciliation: noDispatch}, durablePhaseEffectCapableAssigned, false, true},
+		{"no-dispatch reconciliation with marker", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: noDispatch}, durablePhaseEffectCapableAssigned, false, false},
+		{"provider pending on pending-after", durableEffectFacts{intent: intent, dispatch: dispatch, provider: providerPending}, durablePhasePendingAfterAssignment, false, true},
+		{"call uncertain on ambiguous-after", durableEffectFacts{intent: intent, dispatch: dispatch, provider: durableProviderObservation{kind: durableProviderObservationCallUncertain, fact: observation}}, durablePhaseAmbiguousAfterAssignment, false, true},
+		{"accepted provider on accepted", durableEffectFacts{intent: intent, dispatch: dispatch, provider: durableProviderObservation{kind: durableProviderObservationAccepted, fact: observation}}, durablePhaseAccepted, false, true},
+		{"not-accepted provider on not-accepted", durableEffectFacts{intent: intent, dispatch: dispatch, provider: providerNotAccepted}, durablePhaseProvablyNotAcceptedAfterAssignment, false, true},
+		{"not-accepted provider on pending-after", durableEffectFacts{intent: intent, dispatch: dispatch, provider: providerNotAccepted}, durablePhasePendingAfterAssignment, false, false},
+		{"unknown provider kind", durableEffectFacts{intent: intent, dispatch: dispatch, provider: durableProviderObservation{kind: durableProviderObservationKind(99), fact: observation}}, durablePhasePendingAfterAssignment, false, false},
+		{"not-accepted without evidence", durableEffectFacts{}, durablePhaseProvablyNotAcceptedAfterAssignment, false, false},
+		{"pending reconciliation", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: pendingReconciliation}, durablePhasePendingAfterAssignment, false, true},
+		{"pending reconciliation missing dispatch", durableEffectFacts{intent: intent, reconciliation: pendingReconciliation}, durablePhasePendingAfterAssignment, false, false},
+		{"ambiguous reconciliation", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: durableReconciliationFact{kind: durableReconciliationAmbiguous, fact: reconcile}}, durablePhaseAmbiguousAfterAssignment, false, true},
+		{"ambiguous reconciliation missing dispatch", durableEffectFacts{intent: intent, reconciliation: durableReconciliationFact{kind: durableReconciliationAmbiguous, fact: reconcile}}, durablePhaseAmbiguousAfterAssignment, false, false},
+		{"inconsistent reconciliation", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: durableReconciliationFact{kind: durableReconciliationInconsistent, fact: reconcile}}, durablePhaseAmbiguousAfterAssignment, false, true},
+		{"accepted reconciliation", durableEffectFacts{intent: intent, dispatch: dispatch, provider: durableProviderObservation{kind: durableProviderObservationAccepted, fact: observation}, reconciliation: durableReconciliationFact{kind: durableReconciliationAccepted, fact: reconcile}}, durablePhaseAccepted, false, true},
+		{"not-accepted reconciliation", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: durableReconciliationFact{kind: durableReconciliationNotAccepted, fact: reconcile}}, durablePhaseProvablyNotAcceptedAfterAssignment, false, true},
+		{"not-accepted reconciliation missing dispatch", durableEffectFacts{intent: intent, reconciliation: durableReconciliationFact{kind: durableReconciliationNotAccepted, fact: reconcile}}, durablePhaseProvablyNotAcceptedAfterAssignment, false, false},
+		{"unknown reconciliation kind", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: durableReconciliationFact{kind: durableReconciliationKind(99), fact: reconcile}}, durablePhasePendingAfterAssignment, false, false},
+		{"progress reconciliation before intent", durableEffectFacts{intent: newDurableEffectRefTime(f.intent, f.later), dispatch: dispatch, reconciliation: pendingReconciliation}, durablePhasePendingAfterAssignment, true, false},
+		{"non-progress reconciliation before intent", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: durableReconciliationFact{kind: durableReconciliationPending, fact: newDurableEffectRefTime(f.reconcile, f.now.Add(-time.Second))}}, durablePhasePendingAfterAssignment, false, true},
+		{"progress no-dispatch at dispatch time", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: noDispatch}, durablePhaseEffectCapableAssigned, true, true},
+		{"progress no-dispatch after dispatch", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: durableReconciliationFact{kind: durableReconciliationNoDispatch, fact: newDurableEffectRefTime(f.reconcile, f.later)}}, durablePhaseEffectCapableAssigned, true, false},
+		{"progress no-marker on pending-after", durableEffectFacts{intent: intent, reconciliation: noDispatch}, durablePhasePendingAfterAssignment, true, false},
+		{"progress pending reconciliation missing dispatch", durableEffectFacts{intent: intent, reconciliation: pendingReconciliation}, durablePhasePendingAfterAssignment, true, false},
+		{"progress unknown reconciliation", durableEffectFacts{intent: intent, dispatch: dispatch, reconciliation: durableReconciliationFact{kind: durableReconciliationKind(99), fact: reconcile}}, durablePhasePendingAfterAssignment, true, false},
+	} {
+		requireDurableTrue(t, tc.effects.validForCodecPhase(tc.tag, tc.progress) == tc.want, "%s valid=%t, want %t", tc.name, tc.effects.validForCodecPhase(tc.tag, tc.progress), tc.want)
+	}
+
+}
+
+func TestDurableClaimRecordRejectsMalformedState(t *testing.T) {
+	f := newDurableFixture(t)
+	pending := mustPrivateRecord(t, mustPrivatePendingBefore(t, f), f)
+	requireDurableTrue(t, pending.validate() == nil, "valid pending record: %v", pending.validate())
+	for name, mutate := range map[string]func(*durableClaimRecord){
+		"revision below initial": func(r *durableClaimRecord) { r.revision = initialClaimRevision - 1 },
+		"zero createdAt":         func(r *durableClaimRecord) { r.createdAt = time.Time{} },
+		"updated before created": func(r *durableClaimRecord) { r.updatedAt = r.createdAt.Add(-time.Second) },
+		"malformed retention": func(r *durableClaimRecord) {
+			r.retention = durableRetentionFact{state: durableRetentionActive, reason: "unexpected"}
+		},
+		"non-progress row id":       func(r *durableClaimRecord) { r.progressRowID = 1 },
+		"non-synthetic replay":      func(r *durableClaimRecord) { r.replay = replayClaimDescriptor{scope: 1} },
+		"pre-assignment assignedAt": func(r *durableClaimRecord) { r.assignedAt = someClaimTime(r.createdAt) },
+	} {
+		record := pending.clone()
+		mutate(&record)
+		requireDurableTrue(t, errors.Is(record.validate(), errInvalidDurableRecord), "%s validated: %v", name, record.validate())
+	}
+	assigned := mustPrivateRecord(t, mustPrivateAssigned(t, f), f)
+	requireDurableTrue(t, assigned.validate() == nil, "valid assigned record: %v", assigned.validate())
+	for name, mutate := range map[string]func(*durableClaimRecord){
+		"assigned missing assignedAt": func(r *durableClaimRecord) { r.assignedAt = noClaimTime() },
+		"assignedAt before created":   func(r *durableClaimRecord) { r.assignedAt = someClaimTime(r.createdAt.Add(-time.Second)) },
+	} {
+		record := assigned.clone()
+		mutate(&record)
+		requireDurableTrue(t, errors.Is(record.validate(), errInvalidDurableRecord), "%s validated: %v", name, record.validate())
+	}
+	unvalidated := pending.clone()
+	unvalidated.revision = initialClaimRevision - 1
+	_, err := unvalidated.hydratePhase()
+	requireDurableTrue(t, errors.Is(err, errInvalidDurableRecord), "hydratePhase skipped validation: %v", err)
+}
+
+func syntheticProgressFixture(t *testing.T) (durableClaimRecord, durableFixture) {
+	t.Helper()
+	record, descriptor := syntheticReplayRecordFixture(t)
+	descriptor.scope, descriptor.wrapperFormat, descriptor.payloadFormat = 2, 2, 2
+	record.codecVersion, record.replay = durableClaimCodecVersionProgress, descriptor
+	f := newDurableFixture(t)
+	for i, dst := range []*durableFactRef{&f.intent, &f.staging, &f.dispatch, &f.observation, &f.reconcile} {
+		*dst = mustPrivateFactRef(t, bytes.Repeat([]byte{byte(i + 1)}, 32))
+	}
+	return record, f
+}
+
+func TestDurableFixtureProgressValidationRules(t *testing.T) {
+	base, f := syntheticProgressFixture(t)
+	requireDurableTrue(t, base.validate() == nil, "valid fixture progress record: %v", base.validate())
+	shortMutation := durableMutationRef{ref: opaqueRef{value: []byte("short")}}
+	assignedPhase := func(r *durableClaimRecord, run RunRef) durablePhaseSnapshot {
+		pending, err := NewPendingBeforeAssignment(r.claim, r.plan)
+		requireDurableTrue(t, err == nil, "NewPendingBeforeAssignment: %v", err)
+		assigned, err := AssignRun(pending, run)
+		requireDurableTrue(t, err == nil, "AssignRun: %v", err)
+		_, _, snapshot, err := durablePhaseSnapshotFromPhase(assigned)
+		requireDurableTrue(t, err == nil, "durablePhaseSnapshotFromPhase: %v", err)
+		return snapshot
+	}
+	run32 := func() RunRef { return mustPrivateRunRef(t, bytes.Repeat([]byte{7}, 32)) }
+	later := func(r *durableClaimRecord) {
+		r.revision, r.progressRowID, r.latestOperation.kind = initialClaimRevision+1, 1, durableOperationAssignRun
+	}
+	for name, mutate := range map[string]func(*durableClaimRecord){
+		"replay scope": func(r *durableClaimRecord) { r.replay.scope = 1 }, "short caller": func(r *durableClaimRecord) { r.claim.caller.ref.value = []byte("short") },
+		"short submit key": func(r *durableClaimRecord) { r.claim.submitKey.ref.value = []byte("short") }, "long binding": func(r *durableClaimRecord) { r.plan.binding.ref.value = bytes.Repeat([]byte{9}, 257) },
+		"short mutation": func(r *durableClaimRecord) { r.lastMutation, r.latestOperation.mutation = shortMutation, shortMutation }, "expiresAt": func(r *durableClaimRecord) { r.expiresAt = someClaimTime(f.now) },
+		"inactive retention": func(r *durableClaimRecord) {
+			r.retention = durableRetentionFact{state: durableRetentionExpired, unavailableAt: someClaimTime(f.now), reason: "expired"}
+		},
+		"epoch createdAt":        func(r *durableClaimRecord) { r.createdAt, r.updatedAt = time.Unix(0, 0), time.Unix(0, 0) },
+		"later with zero row id": func(r *durableClaimRecord) { later(r); r.progressRowID = 0 }, "later with establish": func(r *durableClaimRecord) { r.revision, r.progressRowID = initialClaimRevision+1, 1 },
+		"initial updated time differs": func(r *durableClaimRecord) { r.updatedAt = r.createdAt.Add(time.Second) },
+		"initial assigned phase": func(r *durableClaimRecord) {
+			r.phase = assignedPhase(r, run32())
+			r.assignedAt = someClaimTime(r.createdAt)
+		},
+		"later with short run ref": func(r *durableClaimRecord) {
+			later(r)
+			r.phase = assignedPhase(r, mustPrivateRunRef(t, []byte("short")))
+			r.assignedAt = someClaimTime(r.createdAt)
+		},
+		"later timestamp before created": func(r *durableClaimRecord) {
+			later(r)
+			r.phase = assignedPhase(r, run32())
+			r.assignedAt = someClaimTime(r.createdAt)
+			r.effects = durableEffectFacts{intent: newDurableEffectRefTime(f.intent, r.createdAt.Add(-time.Second))}
+		},
+		"later timestamp after updated": func(r *durableClaimRecord) {
+			later(r)
+			r.phase = assignedPhase(r, run32())
+			r.assignedAt = someClaimTime(r.createdAt)
+			r.effects = durableEffectFacts{intent: newDurableEffectRefTime(f.intent, r.updatedAt.Add(time.Second))}
+		},
+		"updated time outside nano range": func(r *durableClaimRecord) { later(r); r.updatedAt = time.Date(2500, 1, 1, 0, 0, 0, 0, time.UTC) },
+		"provider before dispatch": func(r *durableClaimRecord) {
+			later(r)
+			pending, err := NewPendingBeforeAssignment(r.claim, r.plan)
+			requireDurableTrue(t, err == nil, "NewPendingBeforeAssignment: %v", err)
+			assigned, err := AssignRun(pending, run32())
+			requireDurableTrue(t, err == nil, "AssignRun: %v", err)
+			pendingAfter, err := NewPendingAfterAssignment(assigned)
+			requireDurableTrue(t, err == nil, "NewPendingAfterAssignment: %v", err)
+			var snapshot durablePhaseSnapshot
+			_, _, snapshot, err = durablePhaseSnapshotFromPhase(pendingAfter)
+			requireDurableTrue(t, err == nil, "durablePhaseSnapshotFromPhase: %v", err)
+			r.phase = snapshot
+			r.updatedAt, r.assignedAt = f.later, someClaimTime(r.createdAt)
+			r.effects = durableEffectFacts{intent: newDurableEffectRefTime(f.intent, f.now), dispatch: newDurableEffectRefTime(f.dispatch, f.later), provider: durableProviderObservation{kind: durableProviderObservationPending, fact: newDurableEffectRefTime(f.observation, f.now)}}
+		},
+	} {
+		record := base.clone()
+		mutate(&record)
+		requireDurableTrue(t, errors.Is(record.validate(), errInvalidDurableRecord), "%s validated: %v", name, record.validate())
+	}
+}
+
+func TestDurableProgressOriginalActiveAtAndRecordEquality(t *testing.T) {
+	base, f := syntheticProgressFixture(t)
+	progress := base.clone()
+	progress.revision, progress.progressRowID, progress.latestOperation.kind = initialClaimRevision+1, 9, durableOperationAssignRun
+	requireDurableTrue(t, progress.validate() == nil, "valid later progress record: %v", progress.validate())
+	otherWitness := base.plan.Witness()
+	otherWitness.resolutions[int(EffectivePlanCategoryOutputIdentity)-1] = EffectivePlanExplicitlyInapplicable
+	requireDurableTrue(t, progress.sameProgressOriginal(progress.clone()), "identical progress original did not match")
+	for name, mutate := range map[string]func(*durableClaimRecord){
+		"claim": func(r *durableClaimRecord) {
+			r.claim = mustPrivateClaimID(t, mustPrivateCallerRef(t, []byte("other-caller")), progress.claim.submitKey)
+		},
+		"plan":      func(r *durableClaimRecord) { r.plan = mustPrivateBoundPlan(t, f.otherBind, f.witness) },
+		"witness":   func(r *durableClaimRecord) { r.plan = mustPrivateBoundPlan(t, progress.plan.Binding(), otherWitness) },
+		"createdAt": func(r *durableClaimRecord) { r.createdAt = progress.createdAt.Add(time.Second) },
+		"replay":    func(r *durableClaimRecord) { altered := progress.replay; altered.intentMAC[0] ^= 1; r.replay = altered },
+		"row id":    func(r *durableClaimRecord) { r.progressRowID++ }, "codec": func(r *durableClaimRecord) { r.codecVersion = durableClaimCodecVersionOperational },
+	} {
+		changed := progress.clone()
+		mutate(&changed)
+		requireDurableTrue(t, !progress.sameProgressOriginal(changed), "sameProgressOriginal ignored %s", name)
+	}
+	nonProgress := progress.clone()
+	nonProgress.codecVersion = durableClaimCodecVersionOperational
+	requireDurableTrue(t, !nonProgress.sameProgressOriginal(nonProgress.clone()), "sameProgressOriginal accepted non-progress codec")
+	cloned := progress.clone()
+	requireDurableTrue(t, progress.equal(cloned) && progress.sameProgressOriginal(cloned), "progress clone changed value")
+	nonUTC := progress.clone()
+	nonUTC.createdAt = nonUTC.createdAt.In(time.FixedZone("offset", 3600))
+	requireDurableTrue(t, nonUTC.clone().createdAt.Location() == time.UTC, "clone did not normalize createdAt to UTC")
+	active := mustPrivateRecord(t, mustPrivatePendingBefore(t, f), f)
+	active.expiresAt = someClaimTime(f.now)
+	requireDurableTrue(t, active.activeAt(f.now.Add(-time.Second)) && !active.activeAt(f.now) && !active.activeAt(f.now.Add(time.Second)), "activeAt expiry boundary inverted")
+	active.expiresAt = noClaimTime()
+	requireDurableTrue(t, active.activeAt(f.now), "active record without expiry became inactive")
+	expired := active.clone()
+	expired.retention = durableRetentionFact{state: durableRetentionExpired, unavailableAt: someClaimTime(f.now), reason: "expired"}
+	requireDurableTrue(t, !expired.activeAt(f.now.Add(-time.Second)), "non-active retention treated as active")
 }
 
 type typedNilClaimPhase struct{}
