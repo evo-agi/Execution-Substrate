@@ -1691,12 +1691,17 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapFakeVaultWritesExpectedObjectsAndS
 		t.Fatalf("expected KV v2 mount, got %#v", kvMount.Body)
 	}
 	policyText := fmt.Sprint(findFakeBootstrapRequest(t, state.requests, "PUT", "/v1/sys/policies/acl/runtime-identity-proof").Body["policy"])
-	assertContainsAll(t, "runtime identity policy", policyText,
-		`path "proof-secrets/data/runtime-identity-vault-login" {`,
-		`path "proof-secrets/data/codex-runtime-profile" {`,
-		`capabilities = ["read"]`,
-	)
-	assertContainsNone(t, "runtime identity policy capabilities", policyText, `"write"`, `"update"`, `"delete"`, `"sudo"`, `"list"`)
+	const wantPolicy = `path "proof-secrets/data/runtime-identity-vault-login" {
+  capabilities = ["read"]
+}
+
+path "proof-secrets/data/codex-runtime-profile" {
+  capabilities = ["read"]
+}
+`
+	if policyText != wantPolicy {
+		t.Fatalf("runtime identity policy must match the expected policy exactly, got:\n%s", policyText)
+	}
 	// Earlier versions go before the new value is written, never after.
 	for _, path := range []string{"runtime-identity-vault-login", "codex-runtime-profile"} {
 		deleteIndex := strings.Index(joined, "DELETE /v1/proof-secrets/metadata/"+path)
@@ -2508,6 +2513,46 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapSummaryRedactionRefusesSecretValue
 			assertContainsNone(t, "redaction failure output", run.output, tc.rootToken, tc.proofSecret, "X-Vault-Token", "Traceback")
 			if len(run.state.requests) == 0 {
 				t.Fatalf("summary redaction failure must happen after Vault operations started:\n%s", run.output)
+			}
+			if _, statErr := os.Stat(run.summaryPath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("a summary that failed redaction must not be written, stat err=%v", statErr)
+			}
+			for _, pattern := range []string{"*.tmp", ".*.tmp"} {
+				if matches, _ := filepath.Glob(filepath.Join(filepath.Dir(run.summaryPath), pattern)); len(matches) != 0 {
+					t.Fatalf("failed redaction must not leave temp files, got %v", matches)
+				}
+			}
+		})
+	}
+}
+
+func TestRemoteAlphaVaultWorkloadAuthBootstrapSummaryRedactionRefusesGeneratedTokens(t *testing.T) {
+	t.Parallel()
+	cases := []struct{ name, rootToken, childToken string }{
+		{"generated_root_token_in_summary", "workload_auth_success", "child-token-for-root-redaction-row"},
+		{"short_lived_token_in_summary", "root-token-for-child-redaction-row", "execution.internal"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := newFakeGenerateRoot()
+			g.rootToken, g.childToken = tc.rootToken, tc.childToken
+			g.otp = strings.Repeat("O", len(g.rootToken))
+			run := runUnsealKeyBootstrap(t, g, "", 0, g.unsealKey+"\n")
+			var exitErr *exec.ExitError
+			if !errors.As(run.err, &exitErr) || exitErr.ExitCode() != 1 {
+				t.Fatalf("expected exit 1 for %s: %v\n%s", tc.name, run.err, run.output)
+			}
+			assertContainsAll(t, "generated token redaction failure output", run.output,
+				"overall_status=fail",
+				"failure_phase=final_redaction failure_class=redaction_blocked",
+			)
+			assertContainsNone(t, "generated token redaction failure output", run.output,
+				tc.rootToken, tc.childToken, g.unsealKey, g.otp, g.nonce, "Traceback", "X-Vault-Token",
+			)
+			if fmt.Sprint(g.revoked) != fmt.Sprint([]string{g.rootToken, g.childToken}) {
+				t.Fatalf("both generated tokens must be revoked, got %v", g.revoked)
 			}
 			if _, statErr := os.Stat(run.summaryPath); !errors.Is(statErr, os.ErrNotExist) {
 				t.Fatalf("a summary that failed redaction must not be written, stat err=%v", statErr)
