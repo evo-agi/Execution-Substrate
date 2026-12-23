@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -999,6 +1000,26 @@ func TestPutTakesOneAllowanceForARun(t *testing.T) {
 		if encoded, err := f.store.Lookup(id); encoded != nil || err != nil {
 			t.Errorf("Lookup(%q) = %s, %v", id, encoded, err)
 		}
+	}
+}
+
+func TestOnlyANewAllowanceIsChecked(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	allowance, _ := allowanceFor(t, "run-00000000000000aa")
+	unfit := errors.New("MAGS cannot serve it")
+	if created, err := f.store.Put(allowance, func() error { return unfit }); !errors.Is(err, unfit) || created {
+		t.Fatalf("a new one that does not fit: %v, %v", created, err)
+	}
+	if _, err := os.Lstat(filepath.Join(f.folder, "runs", allowance.Run.ID)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("it left a folder: %v", err)
+	}
+	if created, err := f.store.Put(allowance, fits); err != nil || !created {
+		t.Fatalf("a new one that fits: %v, %v", created, err)
+	}
+	if created, err := f.store.Put(allowance, func() error { return unfit }); err != nil || created {
+		t.Fatalf("the same again: %v, %v", created, err)
 	}
 }
 
