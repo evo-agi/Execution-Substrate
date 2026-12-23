@@ -5497,8 +5497,7 @@ That command must be run as root because the current live Alpha posture keeps
 AGS config and TLS material root-owned before the slice is applied, and `ds`
 must still not rely on passwordless sudo for this path.
 
-For this sealed AGS step within the current hardening tranche, the host-local
-hardening helper must not accept `REMOTE_ALPHA_SERVICE_NAME`,
+The AGS hardening script must not accept `REMOTE_ALPHA_SERVICE_NAME`,
 `REMOTE_ALPHA_SERVICE_USER`, `REMOTE_ALPHA_SERVICE_GROUP`,
 `REMOTE_ALPHA_BINARY_PATH`, `REMOTE_ALPHA_CONFIG_PATH`,
 `REMOTE_ALPHA_HEALTHCHECK_ENV_PATH`, `REMOTE_ALPHA_SERVICE_UNIT_PATH`,
@@ -5642,8 +5641,7 @@ model. Instead, it stages only the ARS server cert, ARS server key, and ARS
 client-CA bundle into dedicated ARS-readable paths under
 `/etc/execution-substrate/ars-tls`.
 
-For this sealed ARS de-root step within the current hardening tranche, the
-host-local hardening helper must not accept `REMOTE_ALPHA_SERVICE_NAME`,
+The ARS hardening script must not accept `REMOTE_ALPHA_SERVICE_NAME`,
 `REMOTE_ALPHA_SERVICE_USER`, `REMOTE_ALPHA_SERVICE_GROUP`,
 `REMOTE_ALPHA_BINARY_PATH`, `REMOTE_ALPHA_CONFIG_PATH`,
 `REMOTE_ALPHA_HEALTHCHECK_ENV_PATH`, `REMOTE_ALPHA_SERVICE_UNIT_PATH`,
@@ -5816,8 +5814,7 @@ model. Instead, it stages only the EGS server cert, EGS server key, and EGS
 client-CA bundle into dedicated EGS-readable paths under
 `/etc/execution-substrate/egs-tls`.
 
-For this sealed EGS de-root step within the current hardening tranche, the
-host-local hardening helper must not accept `REMOTE_ALPHA_SERVICE_NAME`,
+The EGS hardening script must not accept `REMOTE_ALPHA_SERVICE_NAME`,
 `REMOTE_ALPHA_SERVICE_USER`, `REMOTE_ALPHA_SERVICE_GROUP`,
 `REMOTE_ALPHA_BINARY_PATH`, `REMOTE_ALPHA_CONFIG_PATH`,
 `REMOTE_ALPHA_HEALTHCHECK_ENV_PATH`, `REMOTE_ALPHA_SERVICE_UNIT_PATH`,

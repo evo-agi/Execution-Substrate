@@ -188,7 +188,7 @@ remote_alpha_deploy_es_binaries_reject_slice_override_env() {
     return 0
   fi
   if [[ "${actual}" != "${expected}" ]]; then
-    printf 'remote alpha ES binary deployment does not accept %s override for this sealed binary-parity slice; expected repo-owned value %q (got %q)\n' "${name}" "${expected}" "${actual}" >&2
+    printf 'remote alpha ES binary deployment does not accept %s: it always uses %q (got %q)\n' "${name}" "${expected}" "${actual}" >&2
     return 1
   fi
   return 0
@@ -260,27 +260,27 @@ remote_alpha_deploy_es_binaries_parse_host_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --service-name)
-        echo "remote alpha ES binary deployment does not accept --service-name for this sealed binary-parity slice" >&2
+        echo "remote alpha ES binary deployment does not accept --service-name: it always uses the value in this repository" >&2
         return 2
         ;;
       --binary-path)
-        echo "remote alpha ES binary deployment does not accept --binary-path for this sealed binary-parity slice" >&2
+        echo "remote alpha ES binary deployment does not accept --binary-path: it always uses the value in this repository" >&2
         return 2
         ;;
       --runtime-support-path)
-        echo "remote alpha ES binary deployment does not accept --runtime-support-path for this sealed binary-parity slice" >&2
+        echo "remote alpha ES binary deployment does not accept --runtime-support-path: it always uses the value in this repository" >&2
         return 2
         ;;
       --config-path)
-        echo "remote alpha ES binary deployment does not accept --config-path for this sealed binary-parity slice" >&2
+        echo "remote alpha ES binary deployment does not accept --config-path: it always uses the value in this repository" >&2
         return 2
         ;;
       --healthcheck-env-path)
-        echo "remote alpha ES binary deployment does not accept --healthcheck-env-path for this sealed binary-parity slice" >&2
+        echo "remote alpha ES binary deployment does not accept --healthcheck-env-path: it always uses the value in this repository" >&2
         return 2
         ;;
       --service-unit-path)
-        echo "remote alpha ES binary deployment does not accept --service-unit-path for this sealed binary-parity slice" >&2
+        echo "remote alpha ES binary deployment does not accept --service-unit-path: it always uses the value in this repository" >&2
         return 2
         ;;
       --check-only|--dry-run)

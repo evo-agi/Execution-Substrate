@@ -473,6 +473,140 @@ remote_alpha_deploy_es_binaries_main --summary-path %q
 	}
 }
 
+func TestRemoteAlphaESBinaryDeploymentRejectsSliceOverrideEnv(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name     string
+		env      string
+		snippet  string
+		wantLine string
+	}{
+		{
+			name:     "service name",
+			env:      "REMOTE_ALPHA_SERVICE_NAME=other",
+			snippet:  "REMOTE_ALPHA_SERVICE_NAME",
+			wantLine: "remote alpha ES binary deployment does not accept REMOTE_ALPHA_SERVICE_NAME: it always uses es (got other)",
+		},
+		{
+			name:    "binary path",
+			env:     "REMOTE_ALPHA_BINARY_PATH=/tmp/not-es",
+			snippet: "REMOTE_ALPHA_BINARY_PATH",
+		},
+		{
+			name:    "runtime support path",
+			env:     "REMOTE_ALPHA_RUNTIME_SUPPORT_PATH=/tmp/not-es-runtime-support",
+			snippet: "REMOTE_ALPHA_RUNTIME_SUPPORT_PATH",
+		},
+		{
+			name:    "config path",
+			env:     "REMOTE_ALPHA_CONFIG_PATH=/tmp/not-es.json",
+			snippet: "REMOTE_ALPHA_CONFIG_PATH",
+		},
+		{
+			name:    "healthcheck env path",
+			env:     "REMOTE_ALPHA_HEALTHCHECK_ENV_PATH=/tmp/not-healthcheck.env",
+			snippet: "REMOTE_ALPHA_HEALTHCHECK_ENV_PATH",
+		},
+		{
+			name:    "service unit path",
+			env:     "REMOTE_ALPHA_SERVICE_UNIT_PATH=/tmp/not-es.service",
+			snippet: "REMOTE_ALPHA_SERVICE_UNIT_PATH",
+		},
+	}
+
+	for _, tc := range testCases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			output, err := runSourcedESBinaryDeploymentHelper(
+				t,
+				envWithPath(t.TempDir(), tc.env),
+				"remote_alpha_deploy_es_binaries_require_pinned_slice_inputs",
+			)
+			if err == nil {
+				t.Fatalf("expected slice override rejection for %s, got success\n%s", tc.name, output)
+			}
+			if !strings.Contains(string(output), tc.snippet) {
+				t.Fatalf("expected output to mention %q, got %q", tc.snippet, output)
+			}
+			if tc.wantLine != "" {
+				if got := strings.TrimSpace(string(output)); got != tc.wantLine {
+					t.Fatalf("expected output line %q, got %q", tc.wantLine, got)
+				}
+			}
+		})
+	}
+}
+
+func TestRemoteAlphaESBinaryDeploymentRejectsSliceOverrideFlags(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name     string
+		body     string
+		snippet  string
+		wantLine string
+	}{
+		{
+			name:     "service name",
+			body:     "remote_alpha_deploy_es_binaries_host_main --service-name other",
+			snippet:  "--service-name",
+			wantLine: "remote alpha ES binary deployment does not accept --service-name: it always uses the value in this repository",
+		},
+		{
+			name:    "binary path",
+			body:    "remote_alpha_deploy_es_binaries_host_main --binary-path /tmp/not-es",
+			snippet: "--binary-path",
+		},
+		{
+			name:    "runtime support path",
+			body:    "remote_alpha_deploy_es_binaries_host_main --runtime-support-path /tmp/not-es-runtime-support",
+			snippet: "--runtime-support-path",
+		},
+		{
+			name:    "config path",
+			body:    "remote_alpha_deploy_es_binaries_host_main --config-path /tmp/not-es.json",
+			snippet: "--config-path",
+		},
+		{
+			name:    "healthcheck env path",
+			body:    "remote_alpha_deploy_es_binaries_host_main --healthcheck-env-path /tmp/not-healthcheck.env",
+			snippet: "--healthcheck-env-path",
+		},
+		{
+			name:    "service unit path",
+			body:    "remote_alpha_deploy_es_binaries_host_main --service-unit-path /tmp/not-es.service",
+			snippet: "--service-unit-path",
+		},
+	}
+
+	for _, tc := range testCases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			output, err := runSourcedESBinaryDeploymentHelper(
+				t,
+				envWithPath(t.TempDir()),
+				tc.body,
+			)
+			if err == nil {
+				t.Fatalf("expected slice flag rejection for %s, got success\n%s", tc.name, output)
+			}
+			if !strings.Contains(string(output), tc.snippet) {
+				t.Fatalf("expected output to mention %q, got %q", tc.snippet, output)
+			}
+			if tc.wantLine != "" {
+				if got := strings.TrimSpace(string(output)); got != tc.wantLine {
+					t.Fatalf("expected output line %q, got %q", tc.wantLine, got)
+				}
+			}
+		})
+	}
+}
+
 func TestRemoteAlphaESBinaryDeploymentApplyReplacesOnlyPinnedBinariesAndRestartsOnce(t *testing.T) {
 	t.Parallel()
 
