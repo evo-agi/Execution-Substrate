@@ -688,15 +688,36 @@ func TestAnswersThatAreChargedInFull(t *testing.T) {
 func TestAChargeAboveTheReservationEndsTheAllowance(t *testing.T) {
 	t.Parallel()
 
+	for start, ends := range map[string]string{
+		startEvent: "charge above reservation",
+		strings.Replace(startEvent, `"usage":{`, `"usage":{"service_tier":"priority",`, 1): "unknown price: service_tier",
+	} {
+		f := newFixture(t)
+		f.answerWith(streams(start + strings.Replace(deltaEvent, "20", "20000", 1) + stopEvent))
+		if status, _, _, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
+			t.Fatalf("%d, %v", status, err)
+		}
+		if got := f.last(1); got.ChargedUSD != "0.200200000" || got.EndsAllowance != ends {
+			t.Errorf("ledger line %+v, want the end %q", got, ends)
+		}
+		f.refuses("the next request", f.request(strings.NewReader(smallBody)), 403, "permission_error", runTokenRefused)
+	}
+}
+
+func TestAChargeOfTheWholeReservationEndsNothing(t *testing.T) {
+	t.Parallel()
+
 	f := newFixture(t)
-	f.answerWith(streams(startEvent + strings.Replace(deltaEvent, "20", "20000", 1) + stopEvent))
-	if status, _, _, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
-		t.Fatalf("%d, %v", status, err)
+	// 4204 cache writes at 2.5 and 1000 tokens of output at 10.
+	f.answerWith(streams(strings.Replace(startEvent, `"input_tokens":100`, `"input_tokens":0,"cache_creation_input_tokens":4204`, 1) + strings.Replace(deltaEvent, "20", "1000", 1) + stopEvent))
+	for number := range 2 {
+		if status, _, _, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
+			t.Fatalf("%d, %v", status, err)
+		}
+		if got := f.last(number + 1); got.ChargedUSD != reserved || got.Tokens == nil || got.EndsAllowance != "" {
+			t.Errorf("ledger line %+v", got)
+		}
 	}
-	if got := f.last(1); got.ChargedUSD != "0.200200000" || got.EndsAllowance != "charge above reservation" {
-		t.Errorf("ledger line %+v", got)
-	}
-	f.refuses("the next request", f.request(strings.NewReader(smallBody)), 403, "permission_error", runTokenRefused)
 }
 
 // An allowance can end between the start of a request and its reservation.

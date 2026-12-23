@@ -116,6 +116,37 @@ func TestAConnectionThatIsNotTakenIsClosed(t *testing.T) {
 	}
 }
 
+// strangers is a listener with one connection, from outside the lane.
+type strangers struct {
+	net.Listener
+	accepted, closed bool
+}
+
+type stranger struct {
+	net.Conn
+	from *strangers
+}
+
+func (l *strangers) Accept() (net.Conn, error) {
+	if l.accepted {
+		return nil, io.EOF
+	}
+	l.accepted = true
+	return stranger{from: l}, nil
+}
+
+func (stranger) RemoteAddr() net.Addr { return address("10.0.1.1:1") }
+func (s stranger) Close() error       { s.from.closed = true; return nil }
+
+func TestAConnectionFromOutsideIsClosedAtOnce(t *testing.T) {
+	t.Parallel()
+
+	listener := &strangers{}
+	if _, err := Limit(listener, netip.MustParsePrefix("10.0.0.0/24")).Accept(); err != io.EOF || !listener.closed {
+		t.Errorf("%v, closed %v", err, listener.closed)
+	}
+}
+
 func isReset(err error) bool {
 	timeout, ok := err.(net.Error)
 	return !ok || !timeout.Timeout()
