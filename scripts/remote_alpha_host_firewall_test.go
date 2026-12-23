@@ -1440,7 +1440,7 @@ func TestRemoteAlphaHostFirewallApplyRefusesSSHPeerOutsideSources(t *testing.T) 
 // reach the LAN's IPv6 prefix, so --plan and --apply refuse both.
 func TestRemoteAlphaHostFirewallApplyRefusesOtherBridgesAndContainerIPv6(t *testing.T) {
 	t.Parallel()
-	fakeBin, _ := hostFirewallFakes(t, "0 0 10.0.0.10:22 10.0.0.30:50000\n")
+	fakeBin, state := hostFirewallFakes(t, "0 0 10.0.0.10:22 10.0.0.30:50000\n")
 	root := t.TempDir()
 	base := hostFirewallBaseEnv(t, fakeBin,
 		"REMOTE_ALPHA_HOST_FIREWALL_STATE_DIR="+filepath.Join(root, "state"),
@@ -1460,6 +1460,7 @@ func TestRemoteAlphaHostFirewallApplyRefusesOtherBridgesAndContainerIPv6(t *test
 	if !strings.Contains(stdout, want) {
 		t.Fatalf("plan must report br_netfilter from /proc/sys/net/bridge (want %q):\n%s", want, stdout)
 	}
+	assertContainsNone(t, "calls", readCalls(t, state), "nft -f", "systemd-run", "systemctl reload")
 	cases := []struct{ name, env, fail string }{
 		{"other_bridge", "FAKE_IP_BRIDGES=12: virbr0: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state DOWN mode DEFAULT", "every bridge is a container interface: FAIL"},
 		{"container_ipv6", "FAKE_IP_V6=3: docker0    inet6 fd00:dead:beef::1/64 scope global", "no container interface has IPv6: FAIL"},
