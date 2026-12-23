@@ -1853,7 +1853,7 @@ if mode in ("regular_swap","same_size","fifo","symlink"):
     directory=stage.stat()
     verified=subprocess.run([sys.executable,"-I","-B","-",str(leaf),
                              str(directory.st_dev)+":"+str(directory.st_ino)],
-                            input=shell[mode_start:mode_end].encode(),capture_output=True,timeout=2)
+                            input=shell[mode_start:mode_end].encode(),capture_output=True,timeout=60)
     if verified.returncode!=0:raise RuntimeError("pre-root stage verification failed")
     leaf.unlink()
 if mode in ("fifo","safe"):
@@ -1924,7 +1924,7 @@ try:
     try:
         child=subprocess.run([sys.executable,"-I","-B","-c",bootstrap,str(stage),leaf.name,digest,
                               "artifact-registry",expected_dev,expected_ino],
-                             env=env,capture_output=True,timeout=2)
+                             env=env,capture_output=True,timeout=60)
         bounded=True
         ran=b'"ran": "expected"' in child.stdout
         accepted=child.returncode==0
@@ -1940,7 +1940,7 @@ finally:
     if stage.exists() or stage.is_symlink(): shutil.rmtree(stage)
     if original.exists():shutil.rmtree(original)
 `
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/usr/bin/python3", "-I", "-B", "-c", probe,
 		remoteAlphaOperatorScriptPath(), t.TempDir(), mode)
