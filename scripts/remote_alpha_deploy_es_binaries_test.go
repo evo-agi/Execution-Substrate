@@ -1,6 +1,7 @@
 package scripts_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -40,6 +41,20 @@ func runSourcedESBinaryDeploymentHelper(t *testing.T, env []string, shellBody st
 	cmd.Dir = executionSubstrateRepoRoot
 	cmd.Env = env
 	return cmd.CombinedOutput()
+}
+
+func runSourcedESBinaryDeploymentHelperStreams(t *testing.T, env []string, shellBody string) ([]byte, []byte, error) {
+	t.Helper()
+	helperPath := filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_deploy_es_binaries.sh")
+	script := fmt.Sprintf("set -euo pipefail\nsource %q\n%s\n", helperPath, shellBody)
+	cmd := exec.Command("/bin/bash", "-c", script)
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = env
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return stdout.Bytes(), stderr.Bytes(), err
 }
 
 // esBinaryStageFakeScripts is shell for a stand-in of
@@ -470,6 +485,140 @@ remote_alpha_deploy_es_binaries_main --summary-path %q
 		if got := nestedMap(t, checks, service)["classification"]; got != "pass" {
 			t.Fatalf("config check of %s: %v", service, nestedMap(t, checks, service))
 		}
+	}
+}
+
+func TestRemoteAlphaESBinaryDeploymentRejectsSliceOverrideEnv(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name     string
+		env      string
+		wantLine string
+	}{
+		{
+			name:     "service name",
+			env:      "REMOTE_ALPHA_SERVICE_NAME=other",
+			wantLine: "remote alpha ES binary deployment does not accept REMOTE_ALPHA_SERVICE_NAME: it always uses es (got other)",
+		},
+		{
+			name:     "binary path",
+			env:      "REMOTE_ALPHA_BINARY_PATH=/tmp/not-es",
+			wantLine: "remote alpha ES binary deployment does not accept REMOTE_ALPHA_BINARY_PATH: it always uses /usr/local/lib/execution-substrate/bin/es (got /tmp/not-es)",
+		},
+		{
+			name:     "runtime support path",
+			env:      "REMOTE_ALPHA_RUNTIME_SUPPORT_PATH=/tmp/not-es-runtime-support",
+			wantLine: "remote alpha ES binary deployment does not accept REMOTE_ALPHA_RUNTIME_SUPPORT_PATH: it always uses /usr/local/bin/es-runtime-support (got /tmp/not-es-runtime-support)",
+		},
+		{
+			name:     "config path",
+			env:      "REMOTE_ALPHA_CONFIG_PATH=/tmp/not-es.json",
+			wantLine: "remote alpha ES binary deployment does not accept REMOTE_ALPHA_CONFIG_PATH: it always uses /etc/execution-substrate/es.json (got /tmp/not-es.json)",
+		},
+		{
+			name:     "healthcheck env path",
+			env:      "REMOTE_ALPHA_HEALTHCHECK_ENV_PATH=/tmp/not-healthcheck.env",
+			wantLine: "remote alpha ES binary deployment does not accept REMOTE_ALPHA_HEALTHCHECK_ENV_PATH: it always uses /etc/execution-substrate/healthcheck.env (got /tmp/not-healthcheck.env)",
+		},
+		{
+			name:     "service unit path",
+			env:      "REMOTE_ALPHA_SERVICE_UNIT_PATH=/tmp/not-es.service",
+			wantLine: "remote alpha ES binary deployment does not accept REMOTE_ALPHA_SERVICE_UNIT_PATH: it always uses /etc/systemd/system/es.service (got /tmp/not-es.service)",
+		},
+	}
+
+	for _, tc := range testCases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(
+				t,
+				envWithPath(t.TempDir(), tc.env),
+				"remote_alpha_deploy_es_binaries_main --help",
+			)
+			if err == nil {
+				t.Fatalf("expected slice override rejection for %s, got success\nstdout=%q\nstderr=%q", tc.name, stdout, stderr)
+			}
+			exitErr, ok := err.(*exec.ExitError)
+			if !ok || exitErr.ExitCode() != 1 {
+				t.Fatalf("expected exit status 1 for %s, got %v\nstdout=%q\nstderr=%q", tc.name, err, stdout, stderr)
+			}
+			if len(stdout) != 0 {
+				t.Fatalf("expected no stdout for %s, got %q", tc.name, stdout)
+			}
+			if got := string(stderr); got != tc.wantLine+"\n" {
+				t.Fatalf("expected stderr line %q, got %q", tc.wantLine+"\n", got)
+			}
+		})
+	}
+}
+
+func TestRemoteAlphaESBinaryDeploymentRejectsSliceOverrideFlags(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name     string
+		body     string
+		snippet  string
+		wantLine string
+	}{
+		{
+			name:     "service name",
+			body:     "remote_alpha_deploy_es_binaries_host_main --service-name other",
+			snippet:  "--service-name",
+			wantLine: "remote alpha ES binary deployment does not accept --service-name: it always uses the value in this repository",
+		},
+		{
+			name:    "binary path",
+			body:    "remote_alpha_deploy_es_binaries_host_main --binary-path /tmp/not-es",
+			snippet: "--binary-path",
+		},
+		{
+			name:    "runtime support path",
+			body:    "remote_alpha_deploy_es_binaries_host_main --runtime-support-path /tmp/not-es-runtime-support",
+			snippet: "--runtime-support-path",
+		},
+		{
+			name:    "config path",
+			body:    "remote_alpha_deploy_es_binaries_host_main --config-path /tmp/not-es.json",
+			snippet: "--config-path",
+		},
+		{
+			name:    "healthcheck env path",
+			body:    "remote_alpha_deploy_es_binaries_host_main --healthcheck-env-path /tmp/not-healthcheck.env",
+			snippet: "--healthcheck-env-path",
+		},
+		{
+			name:    "service unit path",
+			body:    "remote_alpha_deploy_es_binaries_host_main --service-unit-path /tmp/not-es.service",
+			snippet: "--service-unit-path",
+		},
+	}
+
+	for _, tc := range testCases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			output, err := runSourcedESBinaryDeploymentHelper(
+				t,
+				envWithPath(t.TempDir()),
+				tc.body,
+			)
+			if err == nil {
+				t.Fatalf("expected slice flag rejection for %s, got success\n%s", tc.name, output)
+			}
+			if !strings.Contains(string(output), tc.snippet) {
+				t.Fatalf("expected output to mention %q, got %q", tc.snippet, output)
+			}
+			if tc.wantLine != "" {
+				if got := strings.TrimSpace(string(output)); got != tc.wantLine {
+					t.Fatalf("expected output line %q, got %q", tc.wantLine, got)
+				}
+			}
+		})
 	}
 }
 

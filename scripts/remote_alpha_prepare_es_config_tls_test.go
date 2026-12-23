@@ -190,10 +190,20 @@ EOF
 esac
 exit 1
 `, esBinaryPath, esBinaryPath, esConfigPath, esUnitPath, agsBinaryPath, agsBinaryPath, agsConfigPath, arsBinaryPath, arsBinaryPath, arsConfigPath, egsBinaryPath, egsBinaryPath, egsConfigPath))
-	writeExecutable(t, dir, "curl", `#!/bin/sh
+	writeExecutable(t, dir, "curl", `#!/bin/bash
 url=""
+wformat=""
+prev=""
 for arg in "$@"; do
+  if [ "$prev" = "--write-out" ]; then
+    wformat="$arg"
+    prev=""
+    continue
+  fi
   case "$arg" in
+    --write-out)
+      prev="--write-out"
+      ;;
     http://*|https://*)
       url="$arg"
       ;;
@@ -215,6 +225,10 @@ EOF
     exit 1
     ;;
 esac
+if [ -n "$wformat" ]; then
+  http_code='%{http_code}'
+  printf '%s' "${wformat//"$http_code"/200}"
+fi
 `)
 	writeExecutable(t, dir, "stat", fmt.Sprintf(`#!/bin/sh
 if [ "$1" != "-c" ]; then
@@ -1690,14 +1704,16 @@ func TestRemoteAlphaESConfigTLSPrepRejectsSliceOverrideEnv(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
-		name    string
-		env     string
-		snippet string
+		name     string
+		env      string
+		snippet  string
+		wantLine string
 	}{
 		{
-			name:    "service name",
-			env:     "REMOTE_ALPHA_SERVICE_NAME=other",
-			snippet: "REMOTE_ALPHA_SERVICE_NAME",
+			name:     "service name",
+			env:      "REMOTE_ALPHA_SERVICE_NAME=other",
+			snippet:  "REMOTE_ALPHA_SERVICE_NAME",
+			wantLine: "remote alpha ES config/TLS prep does not accept REMOTE_ALPHA_SERVICE_NAME: it always uses es (got other)",
 		},
 		{
 			name:    "prep user",
@@ -1749,6 +1765,11 @@ func TestRemoteAlphaESConfigTLSPrepRejectsSliceOverrideEnv(t *testing.T) {
 			if !strings.Contains(string(output), tc.snippet) {
 				t.Fatalf("expected output to mention %q, got %q", tc.snippet, output)
 			}
+			if tc.wantLine != "" {
+				if got := strings.TrimSpace(string(output)); got != tc.wantLine {
+					t.Fatalf("expected output line %q, got %q", tc.wantLine, got)
+				}
+			}
 		})
 	}
 }
@@ -1757,14 +1778,16 @@ func TestRemoteAlphaESConfigTLSPrepRejectsSliceOverrideFlags(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
-		name    string
-		body    string
-		snippet string
+		name     string
+		body     string
+		snippet  string
+		wantLine string
 	}{
 		{
-			name:    "service name",
-			body:    "remote_alpha_es_config_tls_prep_main --service-name other",
-			snippet: "--service-name",
+			name:     "service name",
+			body:     "remote_alpha_es_config_tls_prep_main --service-name other",
+			snippet:  "--service-name",
+			wantLine: "remote alpha ES config/TLS prep does not accept --service-name: it always uses the value in this repository",
 		},
 		{
 			name:    "prep user",
@@ -1816,6 +1839,11 @@ func TestRemoteAlphaESConfigTLSPrepRejectsSliceOverrideFlags(t *testing.T) {
 			if !strings.Contains(string(output), tc.snippet) {
 				t.Fatalf("expected output to mention %q, got %q", tc.snippet, output)
 			}
+			if tc.wantLine != "" {
+				if got := strings.TrimSpace(string(output)); got != tc.wantLine {
+					t.Fatalf("expected output line %q, got %q", tc.wantLine, got)
+				}
+			}
 		})
 	}
 }
@@ -1843,5 +1871,35 @@ exec /usr/bin/id "$@"
 	}
 	if !strings.Contains(string(output), "must run as root") {
 		t.Fatalf("expected root failure message, got %q", output)
+	}
+}
+
+func TestRemoteAlphaESConfigTLSPrepHealthProbeRequiresStatus200(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range healthProbeStatusCases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tmpDir := t.TempDir()
+			fakeBin := filepath.Join(tmpDir, "bin")
+			if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+				t.Fatalf("mkdir fake bin: %v", err)
+			}
+			writeHealthProbeCurlStandIn(t, fakeBin)
+			healthEnvMetaPath := filepath.Join(tmpDir, "health-env-meta.json")
+			writeHealthEnvMeta(t, healthEnvMetaPath, tmpDir)
+
+			output, err := runSourcedESConfigTLSPrepHelper(t, envWithPath(fakeBin, healthProbeCaseEnv(tc)...), fmt.Sprintf(
+				"remote_alpha_es_config_tls_prep_health_probe_meta %q %q %q %q %q || exit $?",
+				"https://10.0.0.10:8445/health",
+				healthEnvMetaPath,
+				filepath.Join(tmpDir, "health.out"),
+				filepath.Join(tmpDir, "health.err"),
+				"artifact_registry",
+			))
+			checkHealthProbeStatusCase(t, tc, output, err)
+		})
 	}
 }

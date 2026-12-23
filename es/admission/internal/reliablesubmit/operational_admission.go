@@ -2,10 +2,8 @@ package reliablesubmit
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"math"
-	"time"
 )
 
 // OperationalAdmissionToken names the admission row a process presents at a
@@ -91,73 +89,6 @@ func (r operationalAdmissionRow) enabled() OperationalAdmissionToken {
 	return r.token
 }
 
-const sqliteSelectOperationalAdmissionSQL = `SELECT installation, epoch, generation, admission_digest, state, updated_at_unix_ns,
-trust_sequence, trust_digest
-FROM reliable_submit_operational_admission WHERE singleton=1`
-
-func selectOperationalAdmission(ctx context.Context, conn *sql.Conn) (operationalAdmissionRow, error) {
-	var installation, digest, trustDigest []byte
-	var epoch, generation, state, updated, sequence int64
-	err := conn.QueryRowContext(ctx, sqliteSelectOperationalAdmissionSQL).Scan(
-		&installation, &epoch, &generation, &digest, &state, &updated, &sequence, &trustDigest)
-	if errors.Is(err, sql.ErrNoRows) {
-		return operationalAdmissionRow{}, nil
-	}
-	if err != nil {
-		return operationalAdmissionRow{}, mapSQLiteError(err)
-	}
-	if len(installation) != 32 || len(digest) != 32 || epoch <= 0 || generation <= 0 || updated <= 0 ||
-		(state != operationalAdmissionEnabled && state != operationalAdmissionWithdrawn) ||
-		len(trustDigest) != 32 || sequence < 0 || sequence > MaxOperationalTrustSequence {
-		return operationalAdmissionRow{}, errClaimStoreCorrupt
-	}
-	row := operationalAdmissionRow{present: true, state: state, updatedAt: updated}
-	copy(row.token.installation[:], installation)
-	copy(row.token.digest[:], digest)
-	row.token.epoch, row.token.generation = uint64(epoch), uint64(generation)
-	row.floor.Sequence = sequence
-	copy(row.floor.Digest[:], trustDigest)
-	// Only a row that migration 6 carried over has no floor, and it is
-	// withdrawn until an advance writes one.
-	if !row.token.Valid() || (!row.floor.Valid() && (row.floor != OperationalTrustFloor{} || state != operationalAdmissionWithdrawn)) {
-		return operationalAdmissionRow{}, errClaimStoreCorrupt
-	}
-	return row, nil
-}
-
-// operationalAdmissionForTurn reads the enabled token through a writer turn's
-// own connection, so the comparison is serialized with the claim write.
-func operationalAdmissionForTurn(ctx context.Context, conn *sql.Conn) (OperationalAdmissionToken, bool) {
-	row, err := selectOperationalAdmission(ctx, conn)
-	if err != nil {
-		return OperationalAdmissionToken{}, false
-	}
-	return row.enabled(), true
-}
-
-// pooledOperationalAdmission reads the enabled token on a pooled connection.
-// It is the hint before establishment and the release re-read after COMMIT;
-// the writer turn's own read stays the authority.
-func (s *sqliteClaimStore) pooledOperationalAdmission(ctx context.Context) (OperationalAdmissionToken, bool) {
-	if ctx.Err() != nil {
-		return OperationalAdmissionToken{}, false
-	}
-	conn, err := s.checkedConn(ctx)
-	if err != nil {
-		return OperationalAdmissionToken{}, false
-	}
-	row, err := selectOperationalAdmission(ctx, conn)
-	if err != nil || ctx.Err() != nil {
-		_ = discardUncertainSQLiteConn(conn)
-		_ = conn.Close()
-		return OperationalAdmissionToken{}, false
-	}
-	if conn.Close() != nil {
-		return OperationalAdmissionToken{}, false
-	}
-	return row.enabled(), true
-}
-
 // AdmissionHint reads the enabled admission token outside a writer turn, so a
 // caller that has been fenced can refuse before it asks for one. It decides
 // nothing: only the comparison inside a writer turn does.
@@ -165,7 +96,7 @@ func (a *OperationalAccess) AdmissionHint(ctx context.Context) (OperationalAdmis
 	if a == nil || a.self != a || !a.life.live() || ctx.Err() != nil || a.issuer.qualify() != nil {
 		return OperationalAdmissionToken{}, false
 	}
-	return a.issuer.base.store.pooledOperationalAdmission(ctx)
+	return a.issuer.base.store.operationalAdmissionHint(ctx)
 }
 
 // operationalAdmissionWrite owns the one writer transaction of commission,
@@ -176,7 +107,7 @@ func (a *OperationalAccess) AdmissionHint(ctx context.Context) (OperationalAdmis
 // It holds the custody lock in read mode, which is not reentrant: it must not
 // be reached from a callback of a borrow on the same handle.
 func (c *OperationalCustody) operationalAdmissionWrite(ctx context.Context,
-	step func(conn *sql.Conn, row operationalAdmissionRow, now int64) (operationalAdmissionRow, bool, error)) (out operationalAdmissionRow, outErr error) {
+	step func(operationalAdmissionWriter, operationalAdmissionRow, int64) (operationalAdmissionRow, bool, error)) (operationalAdmissionRow, error) {
 	if c == nil || c.self != c {
 		return operationalAdmissionRow{}, errClaimStoreUnavailable
 	}
@@ -185,60 +116,9 @@ func (c *OperationalCustody) operationalAdmissionWrite(ctx context.Context,
 	if c.base == nil || ctx.Err() != nil || c.qualify() != nil {
 		return operationalAdmissionRow{}, errClaimStoreUnavailable
 	}
-	conn, err := c.base.store.checkedConn(ctx)
-	if err != nil {
-		return operationalAdmissionRow{}, errClaimStoreUnavailable
-	}
-	defer conn.Close()
-	if err := beginImmediate(ctx, conn); err != nil {
-		return operationalAdmissionRow{}, errClaimStoreUnavailable
-	}
-	commitAttempted := false
-	defer func() {
-		if commitAttempted {
-			return
-		}
-		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_, err := conn.ExecContext(cleanup, "ROLLBACK")
-		timely := cleanup.Err() == nil
-		cancel()
-		if err != nil || !timely {
-			_ = discardUncertainSQLiteConn(conn)
-			out, outErr = operationalAdmissionRow{}, errClaimStoreUnavailable
-		}
-	}()
-	if c.qualify() != nil || verifySQLiteStoreCurrent(ctx, conn) != nil {
-		return operationalAdmissionRow{}, errClaimStoreUnavailable
-	}
-	row, err := selectOperationalAdmission(ctx, conn)
-	if err != nil {
-		return operationalAdmissionRow{}, err
-	}
-	now := time.Now().UnixNano()
-	if row.present && now < row.updatedAt {
-		now = row.updatedAt
-	}
-	want, wrote, err := step(conn, row, now)
-	if err != nil {
-		return operationalAdmissionRow{}, err
-	}
-	if !wrote {
-		return want, nil
-	}
-	written, err := selectOperationalAdmission(ctx, conn)
-	if err != nil || written != want || ctx.Err() != nil {
-		return operationalAdmissionRow{}, errClaimStoreUnavailable
-	}
-	commitAttempted = true
-	attempt := commit
-	if c.admissionCommit != nil {
-		attempt = c.admissionCommit
-	}
-	if err := attempt(ctx, conn); err != nil {
-		_ = discardUncertainSQLiteConn(conn)
-		return operationalAdmissionRow{}, errClaimStoreCommitUnknown
-	}
-	return want, nil
+	return c.base.store.writeOperationalAdmission(ctx, operationalAdmissionTurn{
+		qualify: c.qualify, step: step, commitAttempt: c.admissionCommit,
+	})
 }
 
 // CommissionOperationalAdmission creates generation 1 on an empty domain, or
@@ -251,7 +131,16 @@ func (c *OperationalCustody) CommissionOperationalAdmission(ctx context.Context,
 	if !first.storable() || !floor.Valid() {
 		return OperationalAdmissionToken{}, errOperationalAdmissionRefused
 	}
-	row, err := c.operationalAdmissionWrite(ctx, func(conn *sql.Conn, row operationalAdmissionRow, now int64) (operationalAdmissionRow, bool, error) {
+	row, err := c.operationalAdmissionWrite(ctx, operationalAdmissionCommissionStep(ctx, installation, epoch, digest, floor, first))
+	if err != nil {
+		return OperationalAdmissionToken{}, err
+	}
+	return row.enabled(), nil
+}
+
+func operationalAdmissionCommissionStep(ctx context.Context, installation [32]byte, epoch uint64, digest [32]byte, floor OperationalTrustFloor,
+	first OperationalAdmissionToken) func(operationalAdmissionWriter, operationalAdmissionRow, int64) (operationalAdmissionRow, bool, error) {
+	return func(writer operationalAdmissionWriter, row operationalAdmissionRow, now int64) (operationalAdmissionRow, bool, error) {
 		if row.present {
 			if row.state != operationalAdmissionEnabled || row.token.installation != installation ||
 				row.token.epoch != epoch || row.token.digest != digest || row.floor != floor {
@@ -259,17 +148,11 @@ func (c *OperationalCustody) CommissionOperationalAdmission(ctx context.Context,
 			}
 			return row, false, nil
 		}
-		if _, err := conn.ExecContext(ctx, `INSERT INTO reliable_submit_operational_admission
-(singleton, installation, epoch, generation, admission_digest, state, updated_at_unix_ns, trust_sequence, trust_digest)
-VALUES (1, ?, ?, 1, ?, 1, ?, ?, ?)`, installation[:], int64(epoch), digest[:], now, floor.Sequence, floor.Digest[:]); err != nil {
-			return operationalAdmissionRow{}, false, mapSQLiteError(err)
+		if err := writer.insertOperationalAdmission(ctx, installation, epoch, digest, floor, now); err != nil {
+			return operationalAdmissionRow{}, false, err
 		}
 		return operationalAdmissionRow{present: true, token: first, floor: floor, state: operationalAdmissionEnabled, updatedAt: now}, true, nil
-	})
-	if err != nil {
-		return OperationalAdmissionToken{}, err
 	}
-	return row.enabled(), nil
 }
 
 // AdvanceOperationalAdmission replaces the domain's admission content. The
@@ -288,7 +171,16 @@ func (c *OperationalCustody) AdvanceOperationalAdmission(ctx context.Context, in
 	if !next.storable() {
 		return OperationalAdmissionToken{}, errOperationalAdmissionRefused
 	}
-	row, err := c.operationalAdmissionWrite(ctx, func(conn *sql.Conn, row operationalAdmissionRow, now int64) (operationalAdmissionRow, bool, error) {
+	row, err := c.operationalAdmissionWrite(ctx, operationalAdmissionAdvanceStep(ctx, installation, epoch, digest, floor, expectedGeneration, next))
+	if err != nil {
+		return OperationalAdmissionToken{}, err
+	}
+	return row.enabled(), nil
+}
+
+func operationalAdmissionAdvanceStep(ctx context.Context, installation [32]byte, epoch uint64, digest [32]byte,
+	floor OperationalTrustFloor, expectedGeneration uint64, next OperationalAdmissionToken) func(operationalAdmissionWriter, operationalAdmissionRow, int64) (operationalAdmissionRow, bool, error) {
+	return func(writer operationalAdmissionWriter, row operationalAdmissionRow, now int64) (operationalAdmissionRow, bool, error) {
 		if !row.present || row.token.installation != installation || row.token.epoch != epoch {
 			return operationalAdmissionRow{}, false, errOperationalAdmissionRefused
 		}
@@ -301,21 +193,11 @@ func (c *OperationalCustody) AdvanceOperationalAdmission(ctx context.Context, in
 		if !floor.covers(row.floor) {
 			return operationalAdmissionRow{}, false, errOperationalAdmissionBelowFloor
 		}
-		result, err := conn.ExecContext(ctx, `UPDATE reliable_submit_operational_admission
-SET generation=?, admission_digest=?, state=1, updated_at_unix_ns=?, trust_sequence=?, trust_digest=?
-WHERE singleton=1 AND generation=?`, int64(next.generation), digest[:], now, floor.Sequence, floor.Digest[:], int64(expectedGeneration))
-		if err != nil {
-			return operationalAdmissionRow{}, false, mapSQLiteError(err)
-		}
-		if affected, err := result.RowsAffected(); err != nil || affected != 1 {
-			return operationalAdmissionRow{}, false, errClaimStoreUnavailable
+		if err := writer.advanceOperationalAdmission(ctx, next.generation, digest, floor, now, expectedGeneration); err != nil {
+			return operationalAdmissionRow{}, false, err
 		}
 		return operationalAdmissionRow{present: true, token: next, floor: floor, state: operationalAdmissionEnabled, updatedAt: now}, true, nil
-	})
-	if err != nil {
-		return OperationalAdmissionToken{}, err
 	}
-	return row.enabled(), nil
 }
 
 // WithdrawOperationalAdmission disables first effects for the whole domain.
@@ -327,26 +209,24 @@ func (c *OperationalCustody) WithdrawOperationalAdmission(ctx context.Context, t
 	if !token.Valid() {
 		return errOperationalAdmissionRefused
 	}
-	_, err := c.operationalAdmissionWrite(ctx, func(conn *sql.Conn, row operationalAdmissionRow, now int64) (operationalAdmissionRow, bool, error) {
+	_, err := c.operationalAdmissionWrite(ctx, operationalAdmissionWithdrawStep(ctx, token))
+	return err
+}
+
+func operationalAdmissionWithdrawStep(ctx context.Context, token OperationalAdmissionToken) func(operationalAdmissionWriter, operationalAdmissionRow, int64) (operationalAdmissionRow, bool, error) {
+	return func(writer operationalAdmissionWriter, row operationalAdmissionRow, now int64) (operationalAdmissionRow, bool, error) {
 		if !row.present || row.token.installation != token.installation || row.token.epoch != token.epoch {
 			return operationalAdmissionRow{}, false, errOperationalAdmissionRefused
 		}
 		if row.state == operationalAdmissionWithdrawn {
 			return row, false, nil
 		}
-		result, err := conn.ExecContext(ctx, `UPDATE reliable_submit_operational_admission
-SET state=2, updated_at_unix_ns=?
-WHERE singleton=1 AND state=1`, now)
-		if err != nil {
-			return operationalAdmissionRow{}, false, mapSQLiteError(err)
-		}
-		if affected, err := result.RowsAffected(); err != nil || affected != 1 {
-			return operationalAdmissionRow{}, false, errClaimStoreUnavailable
+		if err := writer.withdrawOperationalAdmission(ctx, now); err != nil {
+			return operationalAdmissionRow{}, false, err
 		}
 		row.state, row.updatedAt = operationalAdmissionWithdrawn, now
 		return row, true, nil
-	})
-	return err
+	}
 }
 
 // ConfigureOperationalReleaseProofForProof installs a nil-default observer

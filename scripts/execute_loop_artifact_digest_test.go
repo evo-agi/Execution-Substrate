@@ -31,7 +31,7 @@ import json, os, sys, time
 
 args = sys.argv[1:]
 output = None
-write_out = False
+write_out = None
 fail_with_body = False
 method = "GET"
 body = None
@@ -48,7 +48,7 @@ while index < len(args):
         if arg == "--output":
             output = value
         elif arg == "--write-out":
-            write_out = True
+            write_out = value
         elif arg == "-X":
             method = value
         elif arg == "--data":
@@ -120,10 +120,17 @@ if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_CURL_EXIT"):
     if detail:
         sys.stderr.write(detail)
     raise SystemExit(int(os.environ["STUB_SUBMIT_CURL_EXIT"]))
-
 status, answer = 404, {"code": "not_found"}
 if path == "/health":
-    status, answer = 200, {"status": "ok", "ready": True}
+    status = int(os.environ.get("STUB_HEALTH_STATUS", "200"))
+    if os.environ.get("STUB_HEALTH_EMPTY_ANSWER") == "1":
+        answer = b""
+    elif "STUB_HEALTH_BODY_HEX" in os.environ:
+        answer = bytes.fromhex(os.environ["STUB_HEALTH_BODY_HEX"])
+    elif "STUB_HEALTH_BODY" in os.environ:
+        answer = os.environ["STUB_HEALTH_BODY"].encode("utf-8")
+    else:
+        answer = json.dumps({"status": "ok", "ready": True}).encode("utf-8")
 elif path == "/v1/artifacts:publish":
     status, answer = 200, {"artifact_digest": os.environ["STUB_PUBLISHED_DIGEST"]}
 elif path == "/v1/executions:prepare":
@@ -155,14 +162,24 @@ elif path.endswith("/logs"):
         status, answer = 200, "STUB-WORKLOAD-LOG\n"
 elif path.endswith(":cancel") and method == "POST":
     status, answer = 200, {"status": "cancel_requested"}
-text = answer if isinstance(answer, str) else json.dumps(answer)
-if output is None:
-    sys.stdout.write(text)
+if isinstance(answer, str):
+    text = answer.encode("utf-8")
+elif isinstance(answer, bytes):
+    text = answer
 else:
-    with open(output, "w", encoding="utf-8") as handle:
+    text = json.dumps(answer).encode("utf-8")
+if output is None:
+    sys.stdout.buffer.write(text)
+else:
+    with open(output, "wb") as handle:
         handle.write(text)
-if write_out:
-    sys.stdout.write(str(status))
+if write_out is not None and os.environ.get("STUB_HEALTH_OMIT_STATUS") != "1":
+    sys.stdout.buffer.write(write_out.replace("%{http_code}", str(status)).encode("utf-8"))
+if path == "/health" and os.environ.get("STUB_HEALTH_CURL_EXIT"):
+    detail = os.environ.get("STUB_HEALTH_STDERR", "")
+    if detail:
+        sys.stderr.write(detail)
+    raise SystemExit(int(os.environ["STUB_HEALTH_CURL_EXIT"]))
 if fail_with_body and status >= 400:
     raise SystemExit(22)
 if path.endswith("/status") and os.environ.get("STUB_STATUS_SUBMITTED_MARKER"):
