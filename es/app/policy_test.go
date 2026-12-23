@@ -364,6 +364,30 @@ func TestPolicyCommandsRefuseARevisionThatNobodySigned(t *testing.T) {
 	}
 }
 
+// Beside a running ES, which holds the installation database, the commands
+// that need it say to stop ES and do nothing.
+func TestPolicyCommandsSayToStopES(t *testing.T) {
+	h := newPolicyHost(t)
+	h.draftFirst(t)
+	install := append(append([]string{"install", "-config", h.config, "-policy", h.path("policy-1")}, h.sign(t, "policy-1", "desk:new", "bag:new", "safe:new")...), h.trusted("desk", "bag", "safe")...)
+	database, err := controlstate.Open(context.Background(), h.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{install, {"show", "-config", h.config}} {
+		code, stdout, stderr := runPolicy(args...)
+		if code != 1 || stdout != "" || !strings.HasPrefix(stderr, "es policy "+args[0]+": open the installation database in "+h.stateDir+": ") || !strings.HasSuffix(stderr, ": stop ES first\n") {
+			t.Errorf("es policy %s beside a running ES: exit %d, %q %q", args[0], code, stdout, stderr)
+		}
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := runPolicy(install...); code != 0 {
+		t.Fatalf("install once ES is stopped: exit %d, %q", code, stderr)
+	}
+}
+
 // After a restore of an older copy, the owner installs the missing revisions
 // again, and the tool says when ES can start.
 func TestARestoredHostGetsItsRevisionsBack(t *testing.T) {
