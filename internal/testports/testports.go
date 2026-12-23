@@ -17,11 +17,12 @@
 // range (Linux's default is 32768-60999; macOS and Windows use 49152-65535)
 // and below Nomad's default range for dynamic task ports (20000-32000), so
 // nothing takes one of these ports unless it binds that exact port. Each
-// port is handed out at most once per test process, and only when nothing
-// listens on it over TCP or UDP (Nomad's Serf port uses both). Before it
-// hands out any port, it reads the kernel's actual ephemeral range and
-// refuses if that range overlaps the ports it hands out from or cannot be
-// read.
+// port is handed out at most once at a time per test process, and only when
+// nothing listens on it over TCP or UDP (Nomad's Serf port uses both); a
+// test releases a port once the service that used it has stopped, and a
+// later Reserve may hand it out again. Before it hands out any port, it
+// reads the kernel's actual ephemeral range and refuses if that range
+// overlaps the ports it hands out from or cannot be read.
 //
 // go test runs the tests of each package in a process of its own, and runs
 // those processes side by side. A process does not know which ports another
@@ -29,8 +30,8 @@
 // restarting, looks free to every other process. The test port range is
 // therefore split into parts, one for each test package that uses it, and a
 // package's tests draw only from their own part. parts holds every part.
-// Reserve refuses any other range, and a part that belongs to a package other
-// than the one whose code called it.
+// Reserve and Release refuse any other range, and a part that belongs to a
+// package other than the one whose code called them.
 package testports
 
 import (
@@ -73,12 +74,14 @@ var (
 	AGSApp = Range{low: 15000, high: 16000, owner: "ags/app"}
 	// ownTests is the part of this package's own tests.
 	ownTests = Range{low: 16000, high: 16500, owner: "internal/testports"}
+	// Scripts is the part of the tests of the scripts package.
+	Scripts = Range{low: 16500, high: 17000, owner: "scripts"}
 )
 
 // parts holds every part. Its test checks that each lies inside the test port
 // range and below the supported-local default ports, and that no two
 // overlap.
-var parts = []Range{ESApp, AGSApp, ownTests}
+var parts = []Range{ESApp, AGSApp, ownTests, Scripts}
 
 var testPorts = struct {
 	sync.Mutex
@@ -103,9 +106,21 @@ func ReserveValue(r Range) (int, error) {
 	return reserveFor(callerDir(), r)
 }
 
+// Release hands port back to the part r, so that a later Reserve in this
+// process can hand it out again once nothing listens on it. A test releases
+// a port only after the service that used it has stopped. The code that
+// calls it must lie in the directory of r's package.
+func Release(t testing.TB, r Range, port int) {
+	t.Helper()
+
+	if err := releaseFor(callerDir(), r, port); err != nil {
+		t.Fatalf("release tcp port: %v", err)
+	}
+}
+
 // callerDir returns the directory of the source file of the code that called
-// Reserve or ReserveValue, as the compiler recorded it: an absolute path, or,
-// in a build with -trimpath, one that starts with the module path.
+// Reserve, ReserveValue or Release, as the compiler recorded it: an absolute
+// path, or, in a build with -trimpath, one that starts with the module path.
 func callerDir() string {
 	_, file, _, ok := runtime.Caller(2)
 	if !ok {
@@ -119,6 +134,22 @@ func reserveFor(dir string, r Range) (int, error) {
 		return 0, fmt.Errorf("%v belongs to the tests of %s, and the code in %q asked for it; draw from the part of your own package", r, r.owner, dir)
 	}
 	return reserveTestPort(r, ephemeralPortRange)
+}
+
+func releaseFor(dir string, r Range, port int) error {
+	if !strings.HasSuffix(dir, "/"+r.owner) {
+		return fmt.Errorf("%v belongs to the tests of %s, and the code in %q asked for it; draw from the part of your own package", r, r.owner, dir)
+	}
+	if !isPart(r) {
+		return fmt.Errorf("%v is not a part of the test port range: add it to parts in internal/testports", r)
+	}
+	if port < r.low || port >= r.high {
+		return fmt.Errorf("port %d is outside %v", port, r)
+	}
+	testPorts.Lock()
+	defer testPorts.Unlock()
+	delete(testPorts.handedOut, port)
+	return nil
 }
 
 // reserveTestPort hands out a port from the part r, but only after r is
