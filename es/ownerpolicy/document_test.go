@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"math/big"
 	"strings"
 	"testing"
 
@@ -75,25 +76,28 @@ func TestADocumentHasOneSpelling(t *testing.T) {
 		t.Fatalf("the fingerprint is %s", got)
 	}
 
-	for name, other := range map[string]string{
-		"a missing last line break": strings.TrimSuffix(want, "\n"),
-		"a space more":              want + " ",
-		"a second document":         want + want,
-		"another indent":            strings.Replace(want, "  \"schema\"", "\t\"schema\"", 1),
-		"a key ES does not know":    strings.Replace(want, `"revision": 1,`, `"revision": 1,`+"\n"+`  "expires": 9,`, 1),
-		"a key twice":               strings.Replace(want, `"revision": 1,`, `"revision": 2,`+"\n"+`  "revision": 1,`, 1),
-		"a key in another case":     strings.Replace(want, `"revision"`, `"Revision"`, 1),
-		"an escaped character":      strings.Replace(want, `cpu < 3`, `cpu \u003c 3`, 1),
-		"a missing key":             strings.Replace(want, "  \"revision\": 1,\n", "", 1),
-		"a fraction":                strings.Replace(want, `"revision": 1,`, `"revision": 1.0,`, 1),
-		"a key in upper case":       strings.Replace(want, "046b17d1", "046B17D1", 1),
-		"another schema version":    strings.Replace(want, `"v1"`, `"v2"`, 1),
-		"another schema name":       strings.Replace(want, `owner-policy"`, `other"`, 1),
-		"nothing":                   "",
-		"a list":                    "[]",
+	other := strings.Replace
+	const oneWay, none, version = "is not written the one way ES takes", "is not a policy document", "and this ES reads only"
+	for name, c := range map[string]struct{ text, want string }{
+		"a missing last line break": {strings.TrimSuffix(want, "\n"), oneWay},
+		"a space more":              {want + " ", oneWay},
+		"a second document":         {want + want, oneWay},
+		"another indent":            {other(want, "  \"schema\"", "\t\"schema\"", 1), oneWay},
+		"a key ES does not know":    {other(want, `"revision": 1,`, `"revision": 1,`+"\n"+`  "expires": 9,`, 1), none + `: json: unknown field "expires"`},
+		"a key twice":               {other(want, `"revision": 1,`, `"revision": 2,`+"\n"+`  "revision": 1,`, 1), oneWay},
+		"a key in another case":     {other(want, `"revision"`, `"Revision"`, 1), oneWay},
+		"an escaped character":      {other(want, `cpu < 3`, `cpu \u003c 3`, 1), oneWay},
+		"a missing key":             {other(want, "  \"revision\": 1,\n", "", 1), "the revision is 0"},
+		"a fraction":                {other(want, `"revision": 1,`, `"revision": 1.0,`, 1), none},
+		"a key in upper case":       {other(want, "046b17d1", "046B17D1", 1), "is not lowercase hexadecimal"},
+		"a key with a digit more":   {other(want, `bf51f5"`, `bf51f50"`, 1), "is not lowercase hexadecimal"},
+		"another schema version":    {other(want, `"v1"`, `"v2"`, 1), version},
+		"another schema name":       {other(want, `owner-policy"`, `other"`, 1), version},
+		"nothing":                   {"", none},
+		"a list":                    {"[]", none},
 	} {
-		if _, err := ownerpolicy.Decode([]byte(other)); err == nil {
-			t.Fatalf("Decode took %s", name)
+		if _, err := ownerpolicy.Decode([]byte(c.text)); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Fatalf("Decode of %s: %v, want %q", name, err, c.want)
 		}
 	}
 }
@@ -169,6 +173,40 @@ func TestADocumentWithAWrongFieldIsRefused(t *testing.T) {
 	}
 }
 
+// The longest rules fit a document whatever they hold, and a document has its
+// limit.
+func TestADocumentHoldsTheLongestRules(t *testing.T) {
+	document := goodDocument(t)
+	document.OwnerKeys = nil
+	for i := range ownerpolicy.MaxOwnerKeys {
+		document.OwnerKeys = append(document.OwnerKeys, ownerpolicytest.NewKey(t, strings.Repeat("k", 63)+fmt.Sprint(i), ownerpolicy.RoleEveryday).OwnerKey)
+	}
+	document.Rules = strings.Repeat("\n", ownerpolicy.MaxRulesBytes)
+	encoded, err := document.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ownerpolicy.Load(encoded); err != nil {
+		t.Fatalf("the longest rules: %v", err)
+	}
+	document.Rules += strings.Repeat(" ", 278528-len(encoded))
+	encoded, err = document.Encode()
+	if err != nil || len(encoded) != 278528 {
+		t.Fatalf("the longest document is %d bytes: %v", len(encoded), err)
+	}
+	if _, err := ownerpolicy.Decode(encoded); err != nil {
+		t.Fatalf("the longest document: %v", err)
+	}
+	document.Rules += " "
+	const want = "the policy is 278529 bytes long, and ES takes at most 278528"
+	if _, err := document.Encode(); err == nil || err.Error() != want {
+		t.Fatalf("a document over the limit was written: %v", err)
+	}
+	if _, err := ownerpolicy.Decode(append(encoded, ' ')); err == nil || err.Error() != want {
+		t.Fatalf("a document over the limit was read: %v", err)
+	}
+}
+
 // Only an ECDSA P-256 key becomes an owner key.
 func TestNewOwnerKeyTakesOnlyP256(t *testing.T) {
 	other, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
@@ -179,5 +217,9 @@ func TestNewOwnerKeyTakesOnlyP256(t *testing.T) {
 		if key, err := ownerpolicy.NewOwnerKey("k", ownerpolicy.RoleSpare, public); err == nil || !strings.Contains(err.Error(), "is not an ECDSA P-256 key") {
 			t.Fatalf("%s became %+v (%v)", name, key, err)
 		}
+	}
+	off := &ecdsa.PublicKey{Curve: elliptic.P256(), X: big.NewInt(1), Y: big.NewInt(1)}
+	if key, err := ownerpolicy.NewOwnerKey("k", ownerpolicy.RoleSpare, off); err == nil || !strings.HasPrefix(err.Error(), "owner key k: ") {
+		t.Fatalf("a point off the curve became %+v (%v)", key, err)
 	}
 }

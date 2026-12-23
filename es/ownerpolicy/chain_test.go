@@ -247,8 +247,8 @@ func TestIdentifyFindsTheKeyThatSigned(t *testing.T) {
 			t.Fatalf("%s's signature as %s, given as %s: %+v %v", c.key.Name, c.signed, c.role, got, err)
 		}
 	}
-	if _, err := o.chain.Identify([]byte("{"), ownerpolicy.RoleNew, nil); err == nil {
-		t.Fatal("a document that is none was identified")
+	if _, err := o.chain.Identify([]byte("{"), ownerpolicy.RoleNew, nil); err == nil || !strings.Contains(err.Error(), "the policy is not a policy document") {
+		t.Fatalf("a document that is none was identified: %v", err)
 	}
 }
 
@@ -271,9 +271,14 @@ func TestSignaturesHaveOneStoredForm(t *testing.T) {
 			t.Fatalf("another spelling was read: %q", other)
 		}
 	}
-	most[0].Signature = make([]byte, ownerpolicy.MaxSignaturesBytes)
-	if _, err := ownerpolicy.EncodeSignatures(most); err == nil {
-		t.Fatal("signatures over the limit were written")
+	// The limit itself: a longer role fills what the signatures leave.
+	most[0].Role += strings.Repeat("x", 8192-len(stored))
+	if stored, err := ownerpolicy.EncodeSignatures(most); err != nil || len(stored) != 8192 {
+		t.Fatalf("signatures of %d bytes: %v", len(stored), err)
+	}
+	most[0].Role += "x"
+	if _, err := ownerpolicy.EncodeSignatures(most); err == nil || !strings.Contains(err.Error(), "are 8193 bytes long, and ES takes at most 8192") {
+		t.Fatalf("signatures over the limit: %v", err)
 	}
 }
 
@@ -283,7 +288,7 @@ func TestLoadCompilesTheRulesOfARevision(t *testing.T) {
 	o := newOwner(t)
 	document := o.next(t, newRules)
 	policy, err := ownerpolicy.Load(document)
-	if err != nil || policy.Revision != 2 || policy.Digest != ownerpolicy.Digest(document) || policy.Rules.Count() != 1 {
+	if err != nil || policy.Revision != 2 || policy.Digest != ownerpolicy.Digest(document) || !bytes.Equal(policy.Document, document) || policy.Rules.Count() != 1 {
 		t.Fatalf("load: %+v %v", policy, err)
 	}
 	if _, err := ownerpolicy.Load([]byte("{}")); err == nil {

@@ -50,7 +50,6 @@ var ruleID = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 // it lets through fails when it is evaluated, and that refuses the run.
 var factsValidator = sync.OnceValue(func() *validate.Validator {
 	var facts schema.Schema
-	facts.SetFilename("FactsSchema")
 	if err := facts.UnmarshalCedar([]byte(FactsSchema)); err != nil {
 		panic(fmt.Sprintf("ownerpolicy: the schema of ES's facts: %v", err))
 	}
@@ -210,15 +209,13 @@ func (p Package) entity() cedar.Entity {
 
 // question builds what ES asks Cedar.
 func question(action cedar.String, run Run, resource Package, facts cedar.RecordMap) (cedar.Request, cedar.EntityMap) {
-	caller := cedar.NewEntityUID(callerType, cedar.String(run.Caller))
 	request := cedar.Request{
-		Principal: caller,
+		Principal: cedar.NewEntityUID(callerType, cedar.String(run.Caller)),
 		Action:    cedar.NewEntityUID(actionType, action),
 		Resource:  resource.uid(),
 		Context:   cedar.NewRecord(facts),
 	}
 	entities := cedar.EntityMap{
-		caller:            cedar.Entity{UID: caller},
 		run.Package.uid(): run.Package.entity(),
 		resource.uid():    resource.entity(),
 	}

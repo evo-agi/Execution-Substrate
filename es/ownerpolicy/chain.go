@@ -46,11 +46,8 @@ func Statement(document []byte, role string) []byte {
 
 func (k OwnerKey) verifies(document []byte, role string, signature []byte) bool {
 	public, err := k.public()
-	if err != nil || len(signature) > MaxSignatureBytes {
-		return false
-	}
 	statement := sha256.Sum256(Statement(document, role))
-	return ecdsa.VerifyASN1(public, statement[:], signature)
+	return err == nil && ecdsa.VerifyASN1(public, statement[:], signature)
 }
 
 // EncodeSignatures writes the signatures of a revision for the installation

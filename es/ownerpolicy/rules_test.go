@@ -115,10 +115,13 @@ func TestARunWithoutATimeLimitHasNoTimeoutFact(t *testing.T) {
 	bounded := ownerpolicytest.Rules(t, ownerpolicytest.Rule("bounded", "context has timeout_seconds && context.timeout_seconds <= 600", "run", "use_network", "mount"))
 	for name, ask := range questions {
 		run := testRun()
-		got, err := ask(bounded, run)
-		requirePermitted(t, name, got, err, "bounded")
+		for _, seconds := range []int{1, 600} {
+			run.TimeoutSeconds = seconds
+			got, err := ask(bounded, run)
+			requirePermitted(t, fmt.Sprintf("%s for %d seconds", name, seconds), got, err, "bounded")
+		}
 		run.TimeoutSeconds = 0
-		got, err = ask(bounded, run)
+		got, err := ask(bounded, run)
 		requireNot(t, name+" without a time limit", got, err, ownerpolicy.ErrNotPermitted)
 	}
 	if _, err := ownerpolicy.LoadRules(ownerpolicytest.Rule("careless", "context.timeout_seconds <= 600", "run")); err == nil || !strings.Contains(err.Error(), "rule careless does not fit the facts ES gives") {
@@ -158,6 +161,21 @@ func TestAFailedRuleRefusesWhateverTheOthersPermit(t *testing.T) {
 	}
 }
 
+// The refusal names every failed rule and why, in one order.
+func TestEveryFailedRuleIsNamed(t *testing.T) {
+	text, want := ownerpolicytest.PermitEverything, []string{}
+	for _, id := range []string{"e", "a", "d", "b", "c"} {
+		text += ownerpolicytest.Rule(id, fmt.Sprintf("context.cpu + %d > 0", int64(math.MaxInt64)), "run")
+	}
+	for _, id := range []string{"a", "b", "c", "d", "e"} {
+		want = append(want, id+": integer overflow while attempting to add `100` with `9223372036854775807`")
+	}
+	_, err := ownerpolicytest.Rules(t, text).PermitRun(testRun())
+	if err == nil || err.Error() != "a rule of the owner policy failed: "+strings.Join(want, "; ") {
+		t.Fatalf("the refusal is %v", err)
+	}
+}
+
 // Every rule that permits is named, in one order.
 func TestThePermittingRulesAreNamedInOrder(t *testing.T) {
 	rules := ownerpolicytest.Rules(t, ownerpolicytest.Rule("b", "", "run")+ownerpolicytest.Rule("c", "context.cpu > 100", "run")+ownerpolicytest.Rule("a", "", "run", "mount")+ownerpolicytest.Rule("d", "", "mount"))
@@ -188,7 +206,7 @@ func TestLoadRulesRefusesWhatESDoesNotTake(t *testing.T) {
 	good := ownerpolicytest.Rule("good", "", "run")
 	for _, c := range []struct{ name, rules, want string }{
 		{"text that is not Cedar", "allow everything", "the rules are not Cedar"},
-		{"a rule that stops halfway", good + `@id("half") permit (principal,`, "the rules are not Cedar"},
+		{"a rule that stops halfway", good + "\n" + `@id("half") permit (principal,`, "the rules are not Cedar: parser error: parse error at <input>:4:31"},
 		{"a template", `@id("t") permit (principal == ?principal, action == ES::Action::"run", resource);`, "the rules are not Cedar"},
 		{"a rule without an id", good + `permit (principal, action == ES::Action::"run", resource);`, "rule 2, on line 3, needs its own @id"},
 		{"an empty id", `@id("") permit (principal, action == ES::Action::"run", resource);`, "rule 1, on line 1, needs its own @id"},

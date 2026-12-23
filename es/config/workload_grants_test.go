@@ -216,6 +216,34 @@ func TestWorkloadGrantsRefuseInvalidConfiguration(t *testing.T) {
 	}
 }
 
+// The id of a grant rule is what the log names it by: at most 64 ASCII letters,
+// digits, dots, underscores and hyphens, with a letter or a digit at each end.
+func TestWorkloadGrantRuleIDs(t *testing.T) {
+	for id, want := range map[string]string{
+		"a": "", "azAZ09": "", "0": "", "9": "", "Z": "", "z": "", "a.b_c-d": "", strings.Repeat("a", 64): "",
+		"":                      "is required",
+		" a":                    "must not contain leading or trailing whitespace",
+		strings.Repeat("a", 65): "must not exceed 64 bytes",
+		".a":                    "must start and end with an ASCII letter or digit",
+		"a_":                    "must start and end with an ASCII letter or digit",
+		"é":                     "must start and end with an ASCII letter or digit",
+		"a/b":                   "may contain only ASCII letters",
+		"a:b":                   "may contain only ASCII letters",
+		"a@b":                   "may contain only ASCII letters",
+		"a[b":                   "may contain only ASCII letters",
+		"a`b":                   "may contain only ASCII letters",
+		"a{b":                   "may contain only ASCII letters",
+		"a b":                   "may contain only ASCII letters",
+	} {
+		grants := validWorkloadGrantsConfig()
+		grants.Rules[0].ID = id
+		err := configWithWorkloadGrants(grants).Validate()
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), "rules[0].id "+want)) {
+			t.Errorf("the id %q: %v, want %q", id, err, want)
+		}
+	}
+}
+
 // ES verifies evidence against the trimmed verification.provenance.key_id,
 // so a rule naming the trimmed key matches that evidence and validates.
 func TestWorkloadGrantSignerKeyIsComparedWithTheTrimmedProvenanceKey(t *testing.T) {
