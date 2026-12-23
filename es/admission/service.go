@@ -68,6 +68,7 @@ const (
 	codeExecutionNotFound               = "execution_not_found"
 	codeLogsUnavailable                 = "logs_unavailable"
 	codeLogsTooLarge                    = "logs_too_large"
+	codeLogsIncomplete                  = "logs_incomplete"
 	codeResultUnavailable               = "result_unavailable"
 	codeResultNotFound                  = "result_not_found"
 	codeResultTooLarge                  = "result_too_large"

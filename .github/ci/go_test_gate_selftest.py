@@ -83,7 +83,7 @@ ROOT_STEP = os.path.join(HERE, "go_test_as_root.py")
 WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go.yml")
 # SHA-256 of that file as it was last reviewed. See
 # test_the_workflow_file_is_the_text_that_was_reviewed.
-WORKFLOW_SHA256 = "4489204efacb6535c83cdbe540d61635f6ea2edfa6e28e2b9998f705cb400c31"
+WORKFLOW_SHA256 = "496c6d4a5b77e3c5fea486ac75e2f5191648ff58131946eda77a371b8422c0ab"
 # The workflow that runs the gate on macOS, and its SHA-256 as it was last
 # reviewed. See MacOSWorkflowKeepsWhatTheGateDependsOn.
 MACOS_WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go-macos.yml")

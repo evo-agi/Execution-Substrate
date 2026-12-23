@@ -996,8 +996,9 @@ Current successful response shapes:
   that echo: caller-environment aggregates are bounded by the 256 KiB
   `:prepare` and `:submit` request body, but the echo also carries ES's own
   job fields and environment entries. Successful authenticated public Logs
-  are byte-identical opaque workload output of at most 64 MiB; ES refuses a
-  longer log with `409 logs_too_large` and never cuts one
+  are opaque workload output of at most 64 MiB, the bytes Nomad holds. ES
+  refuses a longer log with `409 logs_too_large` and an incomplete one with
+  `409 logs_incomplete`, unless the request has `allow_incomplete=true`
   (`.docs/execution_lifecycle/contracts.md`, section 8). ES selects no
   universal control-response size policy.
 - `preparedAdmission` is a private fixed-redacted aggregate under ordinary

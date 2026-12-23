@@ -549,7 +549,7 @@ func TestSuccessfulPublicTaskLogsAreOpaqueAndMayExceedTheControlLimit(t *testing
 	if publicErr != nil {
 		t.Fatalf("oversized successful public Logs failed: %+v", publicErr)
 	}
-	if !bytes.Equal(got, want) {
+	if !bytes.Equal(got.payload, want) || got.tooLong {
 		t.Fatal("successful public Logs bytes changed")
 	}
 	if !logsProbe.closed {

@@ -38,9 +38,9 @@ No run has a workload identity, and no service has a setting for one. ES
 refuses an `es.json` that still has `runtime_config`, `workload_vault_auth`,
 `execution.spire_workload_api_socket_path` or
 `execution.runtime_identity_tmpfs_size`: the settings of the identity that all
-runs shared before. `scripts/internal/remote_alpha_upgrade_es.py
-migrate-config` takes them out. A host that runs ES needs neither SPIRE nor a
-workload-zone Vault.
+runs shared before. `sudo scripts/remote_alpha_upgrade_es.sh
+drop-retired-settings` takes them out of a Remote Alpha box's `es.json`. A
+host that runs ES needs neither SPIRE nor a workload-zone Vault.
 
 Workstream F slice F1, recorded in section 11 of the same document, gives each
 named workload an identity of its own, picked by owner grants in
@@ -447,12 +447,12 @@ changes only a single-segment `operator` entry, which it turns into
   - Today's grants, written by the example configurations,
     `scripts/72_supported_local_setup.sh` and the Remote Alpha ES upgrade
     (`scripts/internal/remote_alpha_upgrade_es.py migrate-config`), give the
-    lane `unrestricted` to `static-script` runs on the
-    `static-script/default` profile, for each `<prefix>` in
-    `authorization.allowed_spiffe_path_prefixes`, where
-    `spiffe://execution.internal/<prefix>` is both the publisher and the
-    caller, signed with the provenance key. A prefix whose first segment is
-    `user`, in any letter case, gets no grant: a person's caller gets a
+    lane `unrestricted` to `static-script` runs on `static-script/default`,
+    and none to runs on `agent/v1`,
+    for each `<prefix>` in `authorization.allowed_spiffe_path_prefixes`,
+    where `spiffe://execution.internal/<prefix>` is both the publisher and
+    the caller, signed with the provenance key. A prefix whose first segment
+    is `user`, in any letter case, gets no grant: a person's caller gets a
     network only where the owner writes a rule that names it. A tool that
     writes its own ES configuration must write grants for the runs that need
     a network.
@@ -608,7 +608,7 @@ they were not passed or waived.
   - `execution.runtime_profiles.agent.max_processes`: the most processes and threads one run may have at a time, 32 to 32,768; every run gets this limit
   - the image must be present in the Docker daemon used by Nomad before `scripts/10_health_check.sh` reports `submit-ready`, and Nomad must keep it (`gc { image = false }`)
   - Nomad must be 2.1.1 or later: Nomad never starts an agent run on an older client, so the run stays `submitted`
-- `execution.runtime_profiles.control_plane_normal_shell`, which configured the retired `control-plane-normal-shell/v1` profile, is no longer a key ES knows: ES refuses to start with an `es.json` that still has it. `scripts/internal/remote_alpha_upgrade_es.py migrate-config` takes it out, with the workload grants for that profile.
+- `execution.runtime_profiles.control_plane_normal_shell`, which configured the retired `control-plane-normal-shell/v1` profile, is no longer a key ES knows: ES refuses to start with an `es.json` that still has it. `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes it out of a Remote Alpha box's `es.json`, with the workload grants for that profile, and adds nothing.
 - for the containerized operator bring-up path:
   - the default generated control-plane image now bundles `/usr/local/bin/es-runtime-support`
 - for fresh Linux workload-zone VMs, `scripts/70_linux_setup.sh` now installs Docker, Nomad, and Go, writes the current single-node `/etc/nomad.d/nomad.hcl` with bind mounts enabled and Nomad Docker image cleanup disabled, and then tries to qualify the root-managed `nomad.service` baseline
@@ -818,7 +818,7 @@ The current host-qualification boundary for the supported Linux environment is d
 - Docker driver available, and the only driver the client enables: `client.options["driver.allowlist"] = "docker"` (every ES task runs through its runtime helper on the Docker driver)
 - an explicit `plugin "docker"` block that refuses privileged containers (`allow_privileged = false`) and allows only the capabilities ES's runtime helper uses to prepare a run and drop to the workload user: `allow_caps = ["chown", "dac_override", "fowner", "kill", "setgid", "setuid", "setpcap"]` (each one is needed: removing any one fails the real Nomad and Docker submit tests)
 - bind mounts enabled in that block through `volumes { enabled = true }`
-- Nomad Docker image garbage collection disabled in that block through `gc { image = false }`, so Nomad does not remove a local image after a stopped allocation (the supported config no longer writes the older `client.options` keys `docker.cleanup.image` and `docker.volumes.enabled`, and readiness reads the plugin block instead, which Nomad 2.1 reports as an object and Nomad 2.0 as a list holding one object; both are accepted)
+- Nomad Docker image garbage collection disabled in that block through `gc { image = false }`, so Nomad does not remove a local image after a stopped allocation (the supported config no longer writes the older `client.options` keys `docker.cleanup.image` and `docker.volumes.enabled`; readiness does not check this setting)
 - Nomad's configuration directory and its data directory (Raft state and keyring) owned by root (`/etc/nomad.d` 0755 with `nomad.hcl` root:root 0640, data directory 0700), because Nomad runs as root. HashiCorp's package gives `/etc/nomad.d` and everything in it to the `nomad` account, and the data directory (not what is in it) as well, on every install or upgrade, so the setup takes the folders back first (owner, mode, and no ACL: an account that owns a folder may set one, and a default ACL there would decide the mode of each file root then creates in it, whatever the umask). It then takes back each other file Nomad's unit reads as root, `nomad.env` (its `EnvironmentFile`) and every other `*.hcl` and `*.json` Nomad loads from the folder: each is copied, contents kept, into a new root-owned file with no write for group or others and no ACL, renamed over the old one, and reported, so that the operator can check what it sets (a name that is not plain printable ASCII is shown quoted and escaped, so that it cannot forge a line of the report); a link or other entry there that is not a regular file or a folder stops the setup. And it follows no link it finds at a name it writes there: it writes `nomad.hcl` as a new file (root:root 0640) and renames it into place, so a link at `nomad.hcl` is replaced and a handle kept open on the old file no longer reaches the config; it reads and backs up the old `nomad.hcl` only when it is a regular file, and copies the backup onto its own name, replacing a link there (a folder there stops the setup before it records a restart or writes `nomad.hcl`, and says to remove it and rerun); it replaces a link at the `tls` folder with a folder, and the certificate files replace links at their names. A later install or upgrade of the package gives the folders and files to the `nomad` account again, until the setup runs again
 - readiness (`scripts/10_health_check.sh`, bring-up and supported-local setup) refuses a Nomad whose agent does not report the Docker-only allowlist, `allow_privileged = false` and capabilities within the list above (`nomad: drivers=docker docker_privileged=refused docker_caps=...`)
 - explicit local data directory for repeatable manual bring-up
