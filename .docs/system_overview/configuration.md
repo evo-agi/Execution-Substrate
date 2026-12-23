@@ -430,7 +430,6 @@ changes only a single-segment `operator` entry, which it turns into
 - `state.dir`: ES loads a config without it, and does not start without it (see "state" below)
 - `nomad.base_url`, `nomad.server_name`, `nomad.root_ca_file`, `nomad.server_spki_sha256`, `nomad.datacenter`, `nomad.timeout_seconds`, `nomad.token_file` when submit is enabled (see [Nomad HTTPS](#nomad-https))
 - `execution.staging_root_dir`, `execution.results_root_dir`, `execution.base_image`, `execution.runtime_support_binary`, `execution.spire_workload_api_socket_path` and `execution.retained_result_auth.*` when submit is enabled (each is listed for full execution under this section's Minimal valid configuration below); ES refuses to start if any of them is missing
-- `execution.retained_result_auth.store_id`, `execution.retained_result_auth.key_id`, `execution.retained_result_auth.key_file` and `execution.runtime_identity_tmpfs_size` only when submit is configured: ES refuses to start if any of them is set while submit is not configured, and they do not make submit configured by themselves
 - `execution.runtime_profiles.control_plane_normal_shell.*` only when the bounded Control Plane normal-shell runtime profile is enabled
 
 ### Required external dependencies
