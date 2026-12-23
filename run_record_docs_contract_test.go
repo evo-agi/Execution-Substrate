@@ -68,7 +68,7 @@ var runRecordText = []string{
 	"- For a keyed submit the only such proof is that its claim holds the record of that refusal ([submit and recovery](submit_idempotency_correlation_and_recovery.md), section 18). A claim without a dispatch marker is no proof, and neither is one that says that ES got no connection: a database that was restored from a copy can miss a later send.",
 	"- While the claim of a keyed submit can still send the run, its record stays open and not confirmed, and a later send belongs to that same record. It becomes never taken, or is closed without a report, only once the claim can send nothing more.",
 	"### The final report",
-	"- ES stores a final report only when the runtime says that the run is over: nothing of it still works or writes, and the runtime will not start it again. A runtime that lost contact with the run has not said so. Neither has one that only says that it is to stop the run.",
+	"- ES stores a final report only when the runtime says that the run is over: nothing of it still works or writes, and the runtime will not start it again. A runtime that lost contact with the run has not said so. Neither has one that only says that it is to stop the run. Until the runtime has said so, `status` does not say that the run is over, and ES keeps no output of it.",
 	"- ES stores one final report and never changes it.",
 	"- When the runtime says that it does not hold the run, ES goes on asking for as long as that runtime keeps a finished run. For a keyed submit that time does not begin while its claim can still send the run. Then ES closes the record without a report. ES then does not know how the run ended, and never says that it succeeded, failed or did not exist.",
 	"- A runtime that does not answer changes nothing in the record.",
@@ -103,14 +103,18 @@ var runRecordText = []string{
 	"For Nomad this means:",
 	"- ES chooses the reference, the job `exec-<run_id>`, so the opening holds it.",
 	"- Nomad keeps the job for the time that [the configuration page](../system_overview/configuration.md) sets. It promises no time for the log, which it can remove much sooner when many runs have finished or the disk fills up. A log that ES did not copy before that is not kept.",
-	"- The run is over when the job is `dead`, Nomad shows at least one allocation for it, and every allocation that it shows has the client status `complete` or `failed`. The report is that of the allocation that ran the workload, and of the one created last when more than one did.",
+	"- The run is over when the job is `dead`, Nomad shows at least one allocation for it, and every allocation that it shows has ended.",
+	"- An allocation has ended when Nomad reports its client status as `complete` or `failed`, or its task as `dead`, and Nomad saw its task end. Nomad did not see that when it started the task and reports no termination of it after its last start, or reports one with exit code `0` and an error other than out of memory. It then lost its connection to Docker, and the workload may still be running.",
+	"- That rule also holds for the answers of `status`, `logs` and `result`. As soon as [the lifecycle contracts](contracts.md), section 12, state it, they own it, and this page only repeats it in the same words.",
+	"- Nomad does not find such a task again. The run gets no final report: its record stays open while Nomad holds the job and is then closed without one, as section 5 says.",
+	"- The report and the kept log are those of the allocation that ran the workload, and of the one created last when more than one did. An exit code counts only when it is that of a start that ran the workload. When no allocation ran it, the report is that of the one created last, and it says that the workload never started, whatever Nomad calls the allocation.",
 	"- A `dead` job alone is no end. A job is `dead` as soon as Nomad is told to stop it, while its task can still run and write.",
 	"- The end of the newest allocation alone is no end either. After Nomad lost contact with the node, an older allocation can still write when the newest one has ended.",
-	"- The client status `lost` means that Nomad lost contact with the node. It is not an end. After the node went down or restarted, Nomad can start the run's task again, although ES's jobs allow no restart and no reschedule.",
+	"- The client status `lost` means that Nomad lost contact with the node. That is no end of its own. After the node went down or restarted, Nomad can start the run's task again, although ES's jobs allow no restart and no reschedule.",
 	"- A `dead` job without any allocation says neither how the run ended nor whether it began. Nomad shows that for a run that it was told to stop before it placed it, and it can remove the allocation of a run before the job. ES treats such a run as one that Nomad does not hold.",
 	"## 9. Where it is kept, and for how long",
 	"- The record is part of ES's installation database ([configuration](../system_overview/configuration.md), ES, \"state\"), not a second store. Kept output is stored as files under `execution.results_root_dir`, which only root and the user ES runs as can read.",
-	"- ES deletes no record itself. The owner trims closed records with ES stopped. An open record cannot be trimmed. Trimming a record first deletes the output of its run under the conditions below, without waiting for the time to be over. It tells the owner which files it had to leave, because no record names them after that.",
+	"- ES deletes no record itself. The owner trims closed records with ES stopped. An open record cannot be trimmed. Trimming a record first deletes the output of its run under the conditions below, without waiting for the time to be over. It tells the owner which files it had to leave, because no record names them after that. A record can be trimmed only once the runtime says that it no longer holds the run. Before that, a request could bring back output that the trim had deleted, because ES treats a run without a record as today (section 7).",
 	"- ES keeps the result and the log of a run for 30 days after it stored the final report, by its own clock, and then deletes both. The owner can set another time. The record stays, and goes on saying what was kept and when it was deleted. It says so only once the file is gone.",
 	"- Deleting a result includes the run's result files in the staging folder, also when ES did not keep the result, for example because it was too large. Today ES keeps every run's staging folder ([lifecycle design](design.md), section 6), so the result would otherwise stay on the disk. This is the one exception to that rule. The right to delete comes from the owner, who set the time or trims the record, not from the end of the run or from its result.",
 	"- The run chose the names of those files and can have made links among them. ES therefore deletes there only when the run has a final report, and only what is inside that run's own `run/result` folder. ES goes there from the staging folder one folder at a time and follows no link on the way or inside. It removes a link itself, never what the link points to. Everything else in the staging folder stays.",
@@ -213,7 +217,7 @@ const runRecordDecision = "- Run record (accepted direction, not implemented): E
 	"- It narrows the ban on a broad ES lifecycle store and does not lift it. The record never says that a run is waiting or running, holds no history of states and no list of attempts, and starts, retries, moves and stops nothing. The runtime stays the authority on a run that it holds. " +
 	"- ES reads it to answer about a run, to decide who may ask, and to tell whether a `cancel` still has anything to stop, never to admit or refuse a request or to answer a resent submit. " +
 	"- It is separate from the record of admission decisions (Workstream D decision record): that one says what ES decided about a request, this one where a run went and how it ended. " +
-	"- ES keeps a finished run's result and log for 30 days, a time that the owner can change, and then deletes them, with the run's own result files in the staging folder and nothing else there. The record stays. " +
+	"- ES keeps a finished run's result and log for 30 days, a time that the owner can change, and then deletes them, with the run's own result files in the staging folder and nothing else there. The record stays until the owner trims it, which deletes that output sooner. " +
 	"- Whether the owner may read every run through ES, and the names in the record and in the answers, are open, and the owner decides them."
 
 var nestedListItem = regexp.MustCompile(`(?m)^[ \t]+(?:[-*+]|[0-9]+[.)])[ \t].*$`)
@@ -245,6 +249,30 @@ func TestRunRecordContractIsDocumented(t *testing.T) {
 		assertContainsAll(t, "what "+pointer.path+" says about the run record", compactText(mustRead(t, pointer.path)), pointer.text)
 	}
 	assertContainsAll(t, "the Workstream C record accepts the run record", workstreamRecord(t, "C"), runRecordDecision)
+}
+
+// endedAllocation is the start of the rule for when Nomad's answer is the end of
+// an allocation. ES's answers and the run record need the same rule.
+const endedAllocation = "An allocation has ended when "
+
+// TestRunRecordHasTheLifecycleContractsRuleForAnEnd fails when the lifecycle
+// contracts state when an allocation has ended in other words than the page.
+func TestRunRecordHasTheLifecycleContractsRuleForAnEnd(t *testing.T) {
+	rule := func(path string) string {
+		for _, block := range markdownBlocks(mustRead(t, path)) {
+			if text := strings.TrimPrefix(compactText(block), "- "); strings.HasPrefix(text, endedAllocation) {
+				return text
+			}
+		}
+		return ""
+	}
+	page, contracts := rule(runRecordDoc), rule(".docs/execution_lifecycle/contracts.md")
+	if page == "" {
+		t.Fatalf("%s no longer says when an allocation has ended", runRecordDoc)
+	}
+	if contracts != "" && contracts != page {
+		t.Errorf("two rules for when an allocation has ended:\nlifecycle contracts: %q\n         run record: %q", contracts, page)
+	}
 }
 
 // controlStateTables lists the tables of ES's installation database that are

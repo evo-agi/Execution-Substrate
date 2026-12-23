@@ -132,7 +132,8 @@ Rules for all parts:
 - ES stores a final report only when the runtime says that the run is over:
   nothing of it still works or writes, and the runtime will not start it again.
   A runtime that lost contact with the run has not said so. Neither has one that
-  only says that it is to stop the run.
+  only says that it is to stop the run. Until the runtime has said so, `status`
+  does not say that the run is over, and ES keeps no output of it.
 - ES stores one final report and never changes it.
 - When the runtime says that it does not hold the run, ES goes on asking for as
   long as that runtime keeps a finished run. For a keyed submit that time does
@@ -232,18 +233,32 @@ For Nomad this means:
   promises no time for the log, which it can remove much sooner when many runs
   have finished or the disk fills up. A log that ES did not copy before that is
   not kept.
-- The run is over when the job is `dead`, Nomad shows at least one allocation for
-  it, and every allocation that it shows has the client status `complete` or
-  `failed`. The report is that of the allocation that ran the workload, and of
-  the one created last when more than one did.
+- The run is over when the job is `dead`, Nomad shows at least one allocation
+  for it, and every allocation that it shows has ended.
+- An allocation has ended when Nomad reports its client status as `complete` or
+  `failed`, or its task as `dead`, and Nomad saw its task end. Nomad did not see
+  that when it started the task and reports no termination of it after its last
+  start, or reports one with exit code `0` and an error other than out of memory.
+  It then lost its connection to Docker, and the workload may still be running.
+- That rule also holds for the answers of `status`, `logs` and `result`. As soon
+  as [the lifecycle contracts](contracts.md), section 12, state it, they own it,
+  and this page only repeats it in the same words.
+- Nomad does not find such a task again. The run gets no final report: its record
+  stays open while Nomad holds the job and is then closed without one, as
+  section 5 says.
+- The report and the kept log are those of the allocation that ran the workload,
+  and of the one created last when more than one did. An exit code counts only
+  when it is that of a start that ran the workload. When no allocation ran it,
+  the report is that of the one created last, and it says that the workload never
+  started, whatever Nomad calls the allocation.
 - A `dead` job alone is no end. A job is `dead` as soon as Nomad is told to stop
   it, while its task can still run and write.
 - The end of the newest allocation alone is no end either. After Nomad lost
   contact with the node, an older allocation can still write when the newest one
   has ended.
-- The client status `lost` means that Nomad lost contact with the node. It is not
-  an end. After the node went down or restarted, Nomad can start the run's task
-  again, although ES's jobs allow no restart and no reschedule.
+- The client status `lost` means that Nomad lost contact with the node. That is
+  no end of its own. After the node went down or restarted, Nomad can start the
+  run's task again, although ES's jobs allow no restart and no reschedule.
 - A `dead` job without any allocation says neither how the run ended nor whether
   it began. Nomad shows that for a run that it was told to stop before it placed
   it, and it can remove the allocation of a run before the job. ES treats such a
@@ -260,7 +275,9 @@ For Nomad this means:
   An open record cannot be trimmed. Trimming a record first deletes the output of
   its run under the conditions below, without waiting for the time to be over. It
   tells the owner which files it had to leave, because no record names them after
-  that.
+  that. A record can be trimmed only once the runtime says that it no longer
+  holds the run. Before that, a request could bring back output that the trim
+  had deleted, because ES treats a run without a record as today (section 7).
 - ES keeps the result and the log of a run for 30 days after it stored the
   final report, by its own clock, and then deletes both. The owner can set
   another time. The record stays, and goes on saying what was kept and when it

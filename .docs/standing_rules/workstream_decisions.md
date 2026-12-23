@@ -243,7 +243,8 @@ Current bounded decision status for Milestone 2C.1:
     where a run went and how it ended.
   - ES keeps a finished run's result and log for 30 days, a time that the owner
     can change, and then deletes them, with the run's own result files in the
-    staging folder and nothing else there. The record stays.
+    staging folder and nothing else there. The record stays until the owner trims
+    it, which deletes that output sooner.
   - Whether the owner may read every run through ES, and the names in the record
     and in the answers, are open, and the owner decides them.
 - ES admission composition remains limited to caller auth/allowlist plus ARS
