@@ -207,12 +207,13 @@ skips-itself execution-substrate/scripts TestAGSUpgradeRunsTheCheckerAsAGSWithNo
 # it as root.
 skips-itself execution-substrate/scripts TestAGSUpgradeBuildRefusesGoFoldersOfAnotherAccountAsRoot
 
-# The supported-local renderer's signing key tests source
-# scripts/72_supported_local_setup.sh, which runs on Linux. Both tests
-# skip themselves on any other system. go.yml runs the first, and runs the
-# second as root.
+# The supported-local renderer's tests source
+# scripts/72_supported_local_setup.sh, which runs on Linux. All three skip
+# themselves on any other system. go.yml runs the first and the third, and
+# runs the second as root.
 skips-itself execution-substrate/scripts TestSupportedLocalRendererKeepsTheSigningKeysPrivate
 skips-itself execution-substrate/scripts TestSupportedLocalRendererRefusesASigningKeyFileAnotherUserOwns
+skips-itself execution-substrate/scripts TestSupportedLocalRendererWritesEachValueWhereItBelongs
 
 # The SPIRE agent helper's pin refusing a copy directory that another account
 # owns, for the reason that environment-only-tests.txt gives: giving a
