@@ -1912,3 +1912,156 @@ func TestPrivateReplayScope1PublicationPreflight(t *testing.T) {
 }
 
 func probeMode[T ~uint16 | ~uint32](_ T, v uint32) T { return T(v) }
+
+func TestReplayCustodyOpenRootRules(t *testing.T) {
+	ctx := context.Background()
+	marker := "synthetic-replay-v1.marker"
+	for _, tc := range []struct {
+		name    string
+		mutate  func(t *testing.T, root string) string
+		wantErr error
+	}{
+		{"relative", func(t *testing.T, root string) string { return "synthetic" }, errClaimStoreUnsupported}, {"unclean", func(t *testing.T, root string) string { return root + "/." }, errClaimStoreUnsupported},
+		{"symlink", func(t *testing.T, root string) string {
+			link := filepath.Join(filepath.Dir(root), "link")
+			replayRequireOK(t, os.Symlink(root, link))
+			return link
+		}, errClaimStoreUnsupported}, {"missing", func(t *testing.T, root string) string { return root + "-missing" }, errClaimStoreUnavailable},
+		{"root_mode", func(t *testing.T, root string) string { replayRequireOK(t, os.Chmod(root, 0o755)); return root }, errClaimStoreUnsupported}, {"marker_missing", func(t *testing.T, root string) string {
+			replayRequireOK(t, os.Remove(filepath.Join(root, marker)))
+			return root
+		}, errClaimStoreUnsupported},
+		{"marker_content", func(t *testing.T, root string) string {
+			replayRequireOK(t, os.WriteFile(filepath.Join(root, marker), []byte("wrong\n"), 0o600))
+			return root
+		}, errClaimStoreUnsupported}, {"marker_mode", func(t *testing.T, root string) string {
+			replayRequireOK(t, os.Chmod(filepath.Join(root, marker), 0o644))
+			return root
+		}, errClaimStoreUnsupported},
+		{"marker_hardlink", func(t *testing.T, root string) string {
+			replayRequireOK(t, os.Link(filepath.Join(root, marker), filepath.Join(root, "link")))
+			return root
+		}, errClaimStoreUnsupported}, {"objects_mode", func(t *testing.T, root string) string {
+			replayRequireOK(t, os.Chmod(filepath.Join(root, "objects"), 0o755))
+			return root
+		}, errClaimStoreUnsupported},
+		{"v1_mode", func(t *testing.T, root string) string {
+			replayRequireOK(t, os.Chmod(filepath.Join(root, "objects", "v1"), 0o755))
+			return root
+		}, errClaimStoreUnsupported}, {"db_mode", func(t *testing.T, root string) string {
+			replayRequireOK(t, os.WriteFile(filepath.Join(root, "reliable-submit.sqlite3"), []byte("x"), 0o640))
+			return root
+		}, errClaimStoreUnavailable},
+		{"db_hardlink", func(t *testing.T, root string) string {
+			db := filepath.Join(root, "reliable-submit.sqlite3")
+			replayRequireOK(t, os.WriteFile(db, []byte("x"), 0o600))
+			replayRequireOK(t, os.Link(db, filepath.Join(root, "db-link")))
+			return root
+		}, errClaimStoreUnavailable},
+		{"db_oversize", func(t *testing.T, root string) string {
+			db := filepath.Join(root, "reliable-submit.sqlite3")
+			replayRequireOK(t, os.WriteFile(db, nil, 0o600))
+			replayRequireOK(t, os.Truncate(db, 16<<20+1))
+			return root
+		}, errClaimStoreUnavailable},
+		{"db_journal", func(t *testing.T, root string) string {
+			replayRequireOK(t, os.WriteFile(filepath.Join(root, "reliable-submit.sqlite3-journal"), []byte("x"), 0o640))
+			return root
+		}, errClaimStoreUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			custody, err := OpenPrivateReplayCustody(ctx, tc.mutate(t, fixtureReplayRoot(t)))
+			if custody != nil {
+				_ = custody.Close()
+			}
+			if custody != nil || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("open error = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+func TestReplayCustodyHeaderFieldRefusals(t *testing.T) {
+	record, _ := syntheticReplayRecordFixture(t)
+	keys := fixtureReplayKeys(t, 22)
+	frozen, sealed, descriptor := unclaimedReplaySealedFixture(t, record, keys)
+	fields, header, err := parsePrivateReplayHeader(sealed)
+	replayRequireOK(t, err)
+	check := func(index int, value []byte) {
+		copied := append([]replayField(nil), fields...)
+		copied[index].value = value
+		body, err := encodeReplayObject(copied)
+		replayRequireOK(t, err)
+		newHeader := binary.BigEndian.AppendUint16([]byte("ESRSENV1"), 1)
+		newHeader = binary.BigEndian.AppendUint32(newHeader, uint32(14+len(body)))
+		changed := append(append(newHeader, body...), sealed[len(header):]...)
+		desc := descriptor
+		desc.size, desc.fileSHA = int64(len(changed)), sha256.Sum256(changed)
+		_, err = verifyReplayFileBytes(changed, record.claim, record.plan, keys, desc)
+		replayRequireErr(t, err, errReplayFormat)
+	}
+	check(0, []byte{0, 2})
+	check(1, []byte{0, 2})
+	check(2, []byte{2})
+	check(3, []byte{0, 2})
+	check(4, []byte("Other-Binding"))
+	check(5, []byte("Other-Envelope"))
+	check(6, bytes.Repeat([]byte{0x77}, 32))
+	check(7, bytes.Repeat([]byte{0x77}, 32))
+	check(8, bytes.Repeat([]byte{0x77}, 32))
+	check(9, []byte("other-binding"))
+	check(10, make([]byte, 32))
+	check(11, make([]byte, 32))
+	check(12, []byte{0, 0, 0, 0})
+	check(13, []byte{0, 0, 0, 1})
+	for _, tc := range []struct {
+		name     string
+		old, new []byte
+	}{
+		{"payload_intent", []byte("execution-substrate.reliable-submit-request/v1"), []byte("fxecution-substrate.reliable-submit-request/v1")}, {"payload_context", []byte("synthetic_signed_dependencies_v1"), []byte("synthetic_signed_dependencies_v2")},
+	} {
+		plain := append([]byte(nil), frozen.plaintext...)
+		at := bytes.Index(plain, tc.old)
+		if at < 0 || len(tc.old) != len(tc.new) {
+			t.Fatal("payload mutation fixture missing")
+		}
+		copy(plain[at:], tc.new)
+		block, err := aes.NewCipher(keys.envelope[:])
+		replayRequireOK(t, err)
+		gcm, err := cipher.NewGCMWithRandomNonce(block)
+		replayRequireOK(t, err)
+		changed := append(append([]byte(nil), frozen.header...), gcm.Seal(nil, nil, plain, frozen.aad)...)
+		desc := descriptor
+		desc.size, desc.fileSHA = int64(len(changed)), sha256.Sum256(changed)
+		_, err = verifyReplayFileBytes(changed, record.claim, record.plan, keys, desc)
+		replayRequireErr(t, err, errReplayFormat)
+	}
+	desc := descriptor
+	desc.size++
+	_, err = verifyReplayFileBytes(sealed, record.claim, record.plan, keys, desc)
+	replayRequireErr(t, err, errReplayFormat)
+}
+func TestReplayCustodyReplacedRootObjectChainRefused(t *testing.T) {
+	ctx := context.Background()
+	for _, target := range []string{"root", "objects"} {
+		t.Run(target, func(t *testing.T) {
+			root := fixtureReplayRoot(t)
+			custody, err := OpenPrivateReplayCustody(ctx, root)
+			replayRequireOK(t, err)
+			defer func() { _ = custody.Close() }()
+			record, _ := syntheticReplayRecordFixture(t)
+			keys := fixtureReplayKeys(t, 23)
+			frozen, err := NewPrivateReplayFrozen(record.claim, record.plan, keys, fixtureReplayPayload(t, record, keys))
+			replayRequireOK(t, err)
+			path := root
+			if target == "objects" {
+				path = filepath.Join(root, "objects")
+			}
+			replayRequireOK(t, os.Rename(path, path+"-detached"))
+			replayRequireOK(t, os.Mkdir(path, 0o700))
+			_, err = custody.ReserveSealUse(ctx, frozen)
+			replayRequireErr(t, err, errClaimStoreUnavailable)
+			_, err = custody.LoadSyntheticClaim(ctx, record.claim)
+			replayRequireErr(t, err, errClaimStoreUnavailable)
+		})
+	}
+}
