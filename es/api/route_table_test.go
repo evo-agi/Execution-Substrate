@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -88,8 +89,15 @@ func serverRoutePatterns(t *testing.T) []string {
 		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		file, err := parser.ParseFile(fset, name, nil, 0)
+		src, err := os.ReadFile(name)
 		if err != nil {
+			t.Fatal(err)
+		}
+		file, err := parser.ParseFile(fset, name, src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := muxHandoff(fset, file, src); err != nil {
 			t.Fatal(err)
 		}
 		failAt := func(pos token.Pos, reason string) {
@@ -145,4 +153,109 @@ func serverRoutePatterns(t *testing.T) []string {
 		}
 	}
 	return patterns
+}
+
+func walkMuxNames(node ast.Node, visit func(string)) {
+	ast.Inspect(node, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.Ident:
+			visit(x.Name)
+		case *ast.CallExpr:
+			if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "NewServeMux" {
+				visit(sel.Sel.Name)
+			}
+			return false
+		}
+		return true
+	})
+}
+
+func muxHandoff(fset *token.FileSet, file *ast.File, src []byte) error {
+	obs := ""
+	for _, spec := range file.Imports {
+		if path, _ := strconv.Unquote(spec.Path.Value); path == "execution-substrate/internal/observability" {
+			obs = "observability"
+			if spec.Name != nil {
+				obs = spec.Name.Name
+			}
+		}
+	}
+	mux := make(map[string]bool)
+	mark := func(expr ast.Expr) {
+		walkMuxNames(expr, func(name string) { mux[name] = true })
+	}
+	mentions := func(node ast.Node) bool {
+		found := false
+		walkMuxNames(node, func(name string) {
+			if mux[name] || name == "NewServeMux" || name == "ServeMux" {
+				found = true
+			}
+		})
+		return found
+	}
+	var calls []*ast.CallExpr
+	ast.Inspect(file, func(node ast.Node) bool {
+		switch n := node.(type) {
+		case *ast.Field:
+			if mentions(n.Type) {
+				for _, name := range n.Names {
+					mux[name.Name] = true
+				}
+			}
+		case *ast.AssignStmt:
+			for i, lhs := range n.Lhs {
+				if mentions(n.Rhs[min(i, len(n.Rhs)-1)]) {
+					mark(lhs)
+				}
+			}
+		case *ast.CallExpr:
+			calls = append(calls, n)
+		}
+		return true
+	})
+	for _, call := range calls {
+		if _, ok := call.Fun.(*ast.Ident); ok {
+			continue
+		}
+		if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+			if id, ok := sel.X.(*ast.Ident); ok && sel.Sel.Name == "WrapHandler" && id.Name == obs {
+				continue
+			}
+		}
+		for _, arg := range call.Args {
+			if !mentions(arg) {
+				continue
+			}
+			pos, end := fset.PositionFor(call.Pos(), false), fset.PositionFor(call.End(), false)
+			return fmt.Errorf("%s: %s gives the mux to another package; only observability.WrapHandler may receive it", pos, strings.Join(strings.Fields(string(src[pos.Offset:end.Offset])), " "))
+		}
+	}
+	return nil
+}
+
+func TestMuxHandoff(t *testing.T) {
+	rows := []struct{ name, src, refuse string }{
+		{"the exception", `package api; import ("net/http"; "execution-substrate/internal/observability"); func f() http.Handler { router := http.NewServeMux(); router.HandleFunc("GET /health", nil); wrapped := observability.WrapHandler("service", router); return http.HandlerFunc(wrapped.ServeHTTP) }`, ""},
+		{"the exception under another import name", `package api; import ("net/http"; obs "execution-substrate/internal/observability"); func f(mux *http.ServeMux) http.Handler { return obs.WrapHandler("service", mux) }`, ""},
+		{"another function of the same package path", `package api; import ("net/http"; "execution-substrate/internal/observability"); func f(mux *http.ServeMux) { observability.Other(mux) }`, "observability.Other(mux)"},
+		{"a function of another package", `package api; import ("net/http"; "example.com/extraroutes"); func f(mux *http.ServeMux) { extraroutes.Add(mux) }`, "extraroutes.Add(mux)"},
+		{"a local name for another package", `package api; import ("net/http"; observability "example.com/extraroutes"); func f(mux *http.ServeMux) { observability.WrapHandler("service", mux) }`, `observability.WrapHandler("service", mux)`},
+		{"the mux inside a struct handed over", `package api; import ("net/http"; "example.com/extraroutes"); type holder struct { handler *http.ServeMux }; func makeHolder() holder { return holder{handler: http.NewServeMux()} }; func f() { h := makeHolder(); extraroutes.Add(h.handler) }`, "extraroutes.Add(h.handler)"},
+		{"the mux inside a slice handed over", `package api; import ("net/http"; "example.com/extraroutes"); func f() { router := http.NewServeMux(); extraroutes.Add([]http.Handler{router}) }`, "extraroutes.Add([]http.Handler{router})"},
+		{"the mux handed to a function of the own package", `package api; import "net/http"; type holder struct { mux *http.ServeMux }; func addRoutes(mux *http.ServeMux) { mux.HandleFunc("GET /health", nil) }; func f() { h := holder{mux: http.NewServeMux()}; addRoutes(h.mux) }`, ""},
+	}
+	for _, row := range rows {
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, "row.go", row.src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = muxHandoff(fset, file, []byte(row.src))
+		if row.refuse == "" && err != nil || row.refuse != "" && (err == nil || !strings.HasPrefix(err.Error(), "row.go:") || !strings.Contains(err.Error(), row.refuse)) {
+			t.Fatalf("%s: got %v, want a row.go position naming %q", row.name, err, row.refuse)
+		}
+		if err != nil {
+			t.Logf("%s: refused: %v", row.name, err)
+		}
+	}
 }
