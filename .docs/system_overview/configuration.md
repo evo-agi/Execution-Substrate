@@ -21,6 +21,8 @@ All current services require:
 - `tls.key_file`
 - `tls.client_ca_file`
 
+In ES, `http.read_timeout_seconds`, `http.write_timeout_seconds` and `http.shutdown_timeout_seconds` must be at most 3600 (one hour); ES refuses a larger value at startup.
+
 All path values are expected to be explicit local filesystem paths.
 
 For the current slice-0 operator path, ARS, EGS, AGS, and ES run as containers. Their config files, referenced TLS files, and any writable host state are mounted into those containers at the same absolute paths named in config. Relative paths are therefore not valid for the primary bring-up path.
@@ -446,6 +448,7 @@ changes only a single-segment `operator` entry, which it turns into
 - verifier key IDs and public keys must match the active EGS and AGS signers
 - ES refuses at startup a verifier public key whose private seed is one byte repeated, the keys of the example configurations (see "Signing keys" above)
 - all dependency base URLs must be absolute `https://` URLs
+- `dependencies.artifact_registry.timeout_seconds` and `dependencies.execution_governance.timeout_seconds` must be at most 3600 (one hour), the same limit as the `http.*_timeout_seconds` fields (see "Shared Conventions"); ES refuses a larger value at startup
 - the trust read of each Prepare, each Submit and each `GET /health` waits
   for EGS at most `dependencies.execution_governance.timeout_seconds` or
   four fifths of `http.write_timeout_seconds`, whichever is shorter, so a
@@ -557,6 +560,7 @@ changes only a single-segment `operator` entry, which it turns into
 - those two verifier config groups are current configuration/startup-verifier residue, not active shared-kernel authorization meaning, not CGS policy truth, and not a settlement of Workstream E runtime-config ownership or Workstream F runtime-identity handoff
 - `runtime_config.workload_zone_vault_config_ref.digest` must point at the current workload-zone Vault config blob in ARS
 - if `nomad` and `execution` are omitted, ES can still support `:prepare` but not `:submit`
+- `execution.retained_result_auth.store_id`, `execution.retained_result_auth.key_id`, `execution.retained_result_auth.key_file` and `execution.runtime_identity_tmpfs_size` are submit-only: setting them alone does not configure submit, and ES refuses to start when submit is not configured and any of them is set, naming that field and saying to configure submit or remove it
 - the caller allowlist is deployment-configured rather than hard-coded in ES; section "Callers the repository's configs allow" above lists the callers each repo-owned config, script and runbook puts in it
 - the first repo-owned non-operator caller activation path uses `service/control-plane`; prefer a narrow allowlist such as `["operator/local", "service/control-plane"]` over a broad `service/` prefix
 - a named person or agent gets an exact `user/<name>` entry, never a bare `user` prefix; on the Remote Alpha box only `scripts/remote_alpha_user_identity.sh` adds and removes these entries (`.docs/system_overview/remote_supported_host_alpha.md`, section "Remote Alpha User Caller Identities")
@@ -576,11 +580,11 @@ changes only a single-segment `operator` entry, which it turns into
   - `nomad.token_file`
   - `execution.staging_root_dir`
   - `execution.results_root_dir`
-  - `execution.retained_result_auth.store_id`, `key_id`, and `key_file`
+  - `execution.retained_result_auth.store_id`, `key_id`, and `key_file` (submit-only)
   - `execution.base_image`
   - `execution.runtime_support_binary`
   - `execution.spire_workload_api_socket_path`
-  - optionally `execution.runtime_identity_tmpfs_size`
+  - optionally `execution.runtime_identity_tmpfs_size` (submit-only)
 - to enable the bounded Control Plane normal-shell runtime profile, include:
   - `execution.runtime_profiles.control_plane_normal_shell.enabled=true`
   - `execution.runtime_profiles.control_plane_normal_shell.image`
@@ -660,6 +664,7 @@ fixtures, native linux/amd64 and linux/arm64 validation, and fresh independent
 audit complete. Those gates were deferred until after local implementation;
 they were not passed or waived.
 - `execution.retained_result_auth` is a configured-Submit prerequisite for the isolated R1 candidate
+  - ES refuses to start when submit is not configured and any of `store_id`, `key_id` or `key_file` is set; these fields do not make submit configured themselves, so configure submit or remove the field
   - `store_id` and `key_id` are stable non-secret 1–32 byte ASCII identifiers matching `[a-z][a-z0-9_-]{0,31}`
   - `key_file` is a clean absolute path with a non-root parent directory, outside the staging/results roots, to an externally provisioned regular file containing exactly 32 raw HMAC-SHA-256 key bytes; `/key` and `/` are outside the supported placement contract; ES itself has no default, generator, fallback, reuse of an existing service key, or automatic rotation for it. On the Remote Alpha box, the `provision-key` command of the ES upgrade script (`scripts/internal/remote_alpha_upgrade_es.py`) writes such a file from 32 random bytes, or accepts an existing one when it is a regular file with one link, owned by ES's user, with mode `0400` or `0600` and exactly 32 bytes, in a parent directory that is no symbolic link, is owned by ES's user or root and is not writable by group or others; it does not check that the file is outside the staging and results roots, which ES checks when it starts. The box's first ES upgrade made its key that way, and each later upgrade only checks that the key is still there. Elsewhere the operator provisions it
   - exclusion compares the key path with the effective `Clean(TrimSpace(root))` staging/results roots; no-follow key lookup preserves every component of the canonical configured key path, including a space in a parent component
@@ -688,7 +693,7 @@ they were not passed or waived.
 - the runtime identity contract no longer requires ES-local identity plumbing configuration
 - ES currently backs the injected runtime identity endpoint with a memory-backed tmpfs workspace under a run-scoped subtree rooted at `/run/es-runtime-identity/`
   - this backing workspace is not persisted to host staging
-  - `execution.runtime_identity_tmpfs_size` controls that ES-owned backing workspace and defaults to `1048576` bytes (`1 MiB`); it must not exceed `8388608` bytes (`8 MiB`)
+  - `execution.runtime_identity_tmpfs_size` controls that ES-owned backing workspace and defaults to `1048576` bytes (`1 MiB`); it must not exceed `8388608` bytes (`8 MiB`). It is submit-only: ES refuses to start when submit is not configured and it is set, and it does not make submit configured itself, so configure submit or remove the field
 - slice `1A` and `1B` additionally require:
   - `execution.runtime_support_binary`: absolute path to the platform-owned runtime supervisor/helper binary staged into the workload task
   - `execution.spire_workload_api_socket_path`: absolute path to the local SPIRE Workload API Unix socket source that ES records and later bind-mounts into the helper-private runtime path
