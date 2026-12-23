@@ -1,15 +1,21 @@
 package scripts_test
 
 import (
+	"crypto/tls"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 const defaultFakeNomadExecStart = "{ path=/usr/bin/nomad ; argv[]=/usr/bin/nomad agent -config=/etc/nomad.d ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }"
@@ -1206,6 +1212,7 @@ case "$n" in
 systemctl) [ "$1" = show ] && [ -f "$d/systemctl/$2" ] && { cat "$d/systemctl/$2"; exit 0; }; exit 1;;
 spire-server) [ "$1" = entry ] && [ "$2" = show ] && [ -f "$d/spire-selectors" ] && { cat "$d/spire-selectors"; exit 0; }; exit 1;;
 pro) [ "$1" = fix ] && [ "$3" = --dry-run ] && [ -f "$d/pro/$2" ] && { cat "$d/pro/$2"; exit 0; }; exit 1;;
+dnf|yum) [ "$1" = updateinfo ] && [ "$2" = info ] && [ -f "$d/$n/$4" ] && { cat "$d/$n/$4"; exit "$(cat "$d/$n-rc" 2>/dev/null || echo 0)"; }; exit 1;;
 lsmod) if [ -f "$d/lsmod" ]; then cat "$d/lsmod"; else echo Header; fi; exit 0;;
 modinfo) [ -f "$d/modinfo" ] && { cat "$d/modinfo"; exit 0; }; exit 1;;
 modprobe) [ "$1" = --showconfig ] && [ -f "$d/modprobe-showconfig" ] && { cat "$d/modprobe-showconfig"; exit 0; }
@@ -1222,6 +1229,8 @@ esac
 type runtimeSecurityBoundaryFakeHost struct {
 	binDir      string
 	spireSocket string
+	target      string
+	pythonPath  string
 }
 
 func newRuntimeSecurityBoundaryFakeHost(t *testing.T) runtimeSecurityBoundaryFakeHost {
@@ -1233,11 +1242,11 @@ func newRuntimeSecurityBoundaryFakeHost(t *testing.T) runtimeSecurityBoundaryFak
 	if err != nil {
 		t.Fatalf("look up python3: %v", err)
 	}
-	host := runtimeSecurityBoundaryFakeHost{filepath.Join(root, "bin"), newRuntimeSecuritySpireFixture(t).socketPath}
+	host := runtimeSecurityBoundaryFakeHost{binDir: filepath.Join(root, "bin"), spireSocket: newRuntimeSecuritySpireFixture(t).socketPath, target: target, pythonPath: pythonPath}
 	if err := os.MkdirAll(host.binDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"systemctl", "spire-server", "pro", "lsmod", "modinfo", "modprobe", "uname", "docker", "ps"} {
+	for _, name := range []string{"systemctl", "spire-server", "pro", "lsmod", "modinfo", "modprobe", "uname", "docker", "ps", "dnf", "yum"} {
 		if err := os.Symlink(target, filepath.Join(host.binDir, name)); err != nil {
 			t.Fatal(err)
 		}
@@ -1246,6 +1255,19 @@ func newRuntimeSecurityBoundaryFakeHost(t *testing.T) runtimeSecurityBoundaryFak
 		t.Fatal(err)
 	}
 	return host
+}
+func (h runtimeSecurityBoundaryFakeHost) binWithout(t *testing.T, omit ...string) string {
+	dir := t.TempDir()
+	links := map[string]string{"systemctl": h.target, "spire-server": h.target, "pro": h.target, "lsmod": h.target, "modinfo": h.target, "modprobe": h.target, "uname": h.target, "docker": h.target, "ps": h.target, "dnf": h.target, "yum": h.target, "python3": h.pythonPath, "cat": "/bin/cat"}
+	for _, name := range omit {
+		delete(links, name)
+	}
+	for name, target := range links {
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
 }
 func writeRuntimeSecurityBoundaryTestFile(t *testing.T, dir, name, content string) {
 	t.Helper()
@@ -1258,25 +1280,18 @@ func writeRuntimeSecurityBoundaryTestFile(t *testing.T, dir, name, content strin
 	}
 }
 func newRuntimeSecurityBoundaryFakeData(t *testing.T) string {
-	t.Helper()
 	dir := t.TempDir()
 	writeRuntimeSecurityBoundaryTestFile(t, dir, "systemctl/nomad", "User=\nGroup=\nFragmentPath=/etc/systemd/system/nomad.service\nExecStart="+defaultFakeNomadExecStart+"\n")
 	writeRuntimeSecurityBoundaryTestFile(t, dir, "uname-a", "Linux m75q-test 6.17.0-14-generic x86_64 GNU/Linux\n")
 	writeRuntimeSecurityBoundaryTestFile(t, dir, "uname-r", "6.17.0-14-generic\n")
 	return dir
 }
-
 func runRuntimeSecurityBoundaryFakeHost(t *testing.T, binDir, dataDir string, extraEnv []string, args ...string) ([]byte, error) {
-	t.Helper()
-	env := append([]string{
-		"FAKE_DATA_DIR=" + dataDir,
-		"REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_PROC_MODULES_PATH=" + filepath.Join(dataDir, "proc_modules"),
-	}, extraEnv...)
+	env := append([]string{"FAKE_DATA_DIR=" + dataDir, "REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_PROC_MODULES_PATH=" + filepath.Join(dataDir, "proc_modules"), "NOMAD_CACERT=" + filepath.Join(dataDir, "missing-ca.pem")}, extraEnv...)
 	path := binDir + string(os.PathListSeparator) + "/usr/bin" + string(os.PathListSeparator) + "/bin"
 	return runRemoteRuntimeSecurityBoundaryCheckScript(t, envWithExactPath(t, path, env...), args...)
 }
 func runRuntimeSecurityBoundaryFakePayload(t *testing.T, binDir, dataDir string, extraEnv []string, args ...string) map[string]any {
-	t.Helper()
 	output, err := runRuntimeSecurityBoundaryFakeHost(t, binDir, dataDir, extraEnv, args...)
 	if err == nil {
 		t.Fatal("expected checker to exit non-zero while blockers are present")
@@ -1284,7 +1299,6 @@ func runRuntimeSecurityBoundaryFakePayload(t *testing.T, binDir, dataDir string,
 	return parseRuntimeSecurityBoundaryOutput(t, output)
 }
 func writeRuntimeSecurityBoundaryStandardConfig(t *testing.T, host runtimeSecurityBoundaryFakeHost) (string, string, []string) {
-	t.Helper()
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "es.json")
 	workloadPath := filepath.Join(dir, "workload-zone-vault-config.json")
@@ -1555,10 +1569,14 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 			t.Fatal(err)
 		}
 		writeRuntimeSecurityBoundaryTestFile(t, dir, "bad-token", "not-a-token\n")
+		writeRuntimeSecurityBoundaryTestFile(t, dir, "upper-token", "01234567-89AB-CDEF-0123-456789ABCDEF\n")
+		writeRuntimeSecurityBoundaryTestFile(t, dir, "extra-token", "01234567-89ab-cdef-0123-456789abcdef\nextra\n")
 		writeRuntimeSecurityBoundaryTestFile(t, dir, "token-dir/child", "x\n")
 		for _, tc := range []struct{ name, path, want string }{
 			{"symlink", link, link},
 			{"content", filepath.Join(dir, "bad-token"), "does not hold one token"},
+			{"uppercase UUID", filepath.Join(dir, "upper-token"), "does not hold one token"},
+			{"extra content", filepath.Join(dir, "extra-token"), "does not hold one token"},
 			{"directory", filepath.Join(dir, "token-dir"), "not a regular file"},
 		} {
 			output, err := runRuntimeSecurityBoundaryFakeHost(t, host.binDir, dataDir, []string{"NOMAD_TOKEN_FILE=" + tc.path}, args...)
@@ -1573,4 +1591,225 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 			}
 		}
 	})
+	t.Run("SPIRE alpha-only selector requires both root uid and gid", func(t *testing.T) {
+		t.Parallel()
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		for _, selectors := range []string{"Selector : unix:uid:0\n", "Selector : unix:gid:0\n"} {
+			writeRuntimeSecurityBoundaryTestFile(t, dataDir, "spire-selectors", selectors)
+			payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
+			if surface := mustJSONMapField(t, mustJSONMapField(t, payload, "surfaces"), "broad_root_selector_posture"); surface["alpha_only"] != false {
+				t.Fatalf("%q: %v, want alpha_only=false", selectors, surface)
+			}
+		}
+	})
+	t.Run("host inventory observed and uname unavailable", func(t *testing.T) {
+		t.Parallel()
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		observed := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
+		if surface := mustJSONMapField(t, mustJSONMapField(t, observed, "surfaces"), "host_runtime_inventory"); surface["observation_status"] != "observed" || !strings.Contains(fmt.Sprint(mustJSONMapField(t, observed, "runtime_inventory")["uname"]), "Linux") {
+			t.Fatalf("host inventory=%v, want observed Linux uname", surface)
+		}
+		unavailable := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, []string{"PATH=" + host.binWithout(t, "uname")}, args...)
+		if surface := mustJSONMapField(t, mustJSONMapField(t, unavailable, "surfaces"), "host_runtime_inventory"); surface["observation_status"] != "not_evaluated" || mustJSONMapField(t, unavailable, "runtime_inventory")["uname"] != "" {
+			t.Fatalf("host inventory=%v, want not_evaluated with no uname", surface)
+		}
+	})
+	t.Run("Docker service inventory observed and unavailable", func(t *testing.T) {
+		t.Parallel()
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "systemctl/docker", "User=root\nGroup=docker\nFragmentPath=/etc/systemd/system/docker.service\nExecStart={ path=/usr/bin/dockerd ; argv[]=/usr/bin/dockerd ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n")
+		observed := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
+		services := mustJSONMapField(t, mustJSONMapField(t, observed, "runtime_inventory"), "services")
+		if docker := mustJSONMapField(t, services, "docker"); docker["observed"] != true || docker["user"] != "root" || docker["group"] != "docker" {
+			t.Fatalf("docker service observed=%v, want observed root:docker", docker)
+		}
+		_ = os.Remove(filepath.Join(dataDir, "systemctl/docker"))
+		unavailable := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
+		services = mustJSONMapField(t, mustJSONMapField(t, unavailable, "runtime_inventory"), "services")
+		if docker := mustJSONMapField(t, services, "docker"); docker["observed"] != false || !strings.Contains(fmt.Sprint(docker["error"]), "systemctl show docker failed") {
+			t.Fatalf("docker service unavailable=%v, want unobserved error", docker)
+		}
+	})
+	t.Run("non-Linux host reports no CVE-2026-31431 blocker", func(t *testing.T) {
+		t.Parallel()
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "uname-a", "Darwin m75q-test 24.0.0 arm64\n")
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "uname-r", "24.0.0\n")
+		for _, class := range []string{"vulnerable", "unknown"} {
+			writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", fakeUbuntuProCVEOutput("CVE-2026-31431", class)+"\n")
+			payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
+			surface := mustJSONMapField(t, mustJSONMapField(t, payload, "surfaces"), "cve_2026_31431_readiness")
+			_, blocked := arrayMapBySurface(t, mustJSONArray(t, payload, "blockers"))["cve_2026_31431_readiness"]
+			if surface["classification"] != "evidence_only" || surface["classification_value"] != class || blocked {
+				t.Fatalf("non-Linux %s surface=%v blocked=%v, want evidence_only not blocked", class, surface, blocked)
+			}
+		}
+	})
+	for _, tc := range [][5]string{
+		{"dnf fixed", "dnf", "No matching packages to update\n", "0", "not_affected"},
+		{"dnf vulnerable", "dnf", "CVE-2026-31431 update available\n", "0", "vulnerable"},
+		{"dnf tool failure", "dnf", "Error: metadata unavailable\n", "1", "unknown"},
+		{"yum fixed", "yum", "No matching packages to update\n", "0", "not_affected"},
+		{"yum vulnerable", "yum", "CVE-2026-31431 update available\n", "0", "vulnerable"},
+		{"yum tool failure", "yum", "Error: metadata unavailable\n", "1", "unknown"},
+	} {
+		name, tool, output, rc, want := tc[0], tc[1], tc[2], tc[3], tc[4]
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dataDir := newRuntimeSecurityBoundaryFakeData(t)
+			_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+			writeRuntimeSecurityBoundaryTestFile(t, dataDir, tool+"/CVE-2026-31431", output)
+			writeRuntimeSecurityBoundaryTestFile(t, dataDir, tool+"-rc", rc)
+			omit := []string{"pro"}
+			if tool == "yum" {
+				omit = append(omit, "dnf")
+			}
+			payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, []string{"PATH=" + host.binWithout(t, omit...)}, args...)
+			cve := mustJSONMapField(t, mustJSONMapField(t, payload, "cve_readiness"), "cve_2026_31431")
+			if cve["classification"] != want || cve["vendor_status_directly_observed"] != (want != "unknown") || cve["evidence_source"] != tool+"_updateinfo" || fmt.Sprint(cve["command"]) != tool+" updateinfo info --cve CVE-2026-31431" || fmt.Sprint(cve["returncode"]) != rc {
+				t.Fatalf("%s: cve=%v, want %s directly_observed=%v rc=%s", name, cve, want, want != "unknown", rc)
+			}
+		})
+	}
+}
+func startRuntimeSecurityBoundaryNomadServer(t *testing.T, handler http.Handler, mode string) string {
+	listener, err := net.Listen("tcp", "127.0.0.1:4646")
+	if err != nil {
+		t.Fatalf("listen 127.0.0.1:4646: %v", err)
+	}
+	server := httptest.NewUnstartedServer(handler)
+	server.Listener = listener
+	t.Cleanup(server.Close)
+	if mode == "http" {
+		server.Start()
+		return ""
+	}
+	if mode == "tls12" {
+		server.TLS = &tls.Config{MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12}
+	}
+	server.StartTLS()
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return caPath
+}
+
+type runtimeSecurityBoundaryNomadStandIn struct {
+	mu       sync.Mutex
+	requests []string
+	respond  func(http.ResponseWriter, *http.Request)
+}
+
+func (s *runtimeSecurityBoundaryNomadStandIn) handler(writer http.ResponseWriter, request *http.Request) {
+	s.mu.Lock()
+	s.requests = append(s.requests, fmt.Sprintf("%s|%s|%s", request.URL.Path, request.URL.RawQuery, request.Header.Get("X-Nomad-Token")))
+	s.mu.Unlock()
+	if s.respond != nil {
+		s.respond(writer, request)
+		return
+	}
+	runtimeSecurityBoundaryNomadOK(writer, request.URL.Path)
+}
+func (s *runtimeSecurityBoundaryNomadStandIn) take() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	got := append([]string(nil), s.requests...)
+	s.requests = nil
+	return got
+}
+func runtimeSecurityBoundaryNomadOK(writer http.ResponseWriter, path string) {
+	pad := strings.Repeat("x", 4096)
+	body := map[string]string{"/v1/agent/self": fmt.Sprintf(`{"config":{"Datacenter":"dc1","Server":{"Enabled":true}},"member":{"name":"nomad-one","addr":"127.0.0.1"},"Pad":"%s"}`, pad), "/v1/nodes": fmt.Sprintf(`[{"ID":"node-1","Pad":"%s"}]`, pad), "/v1/node/node-1": fmt.Sprintf(`{"ID":"node-1","Name":"node-one","Status":"ready","Attributes":{"driver.docker":"1"},"Pad":"%s"}`, pad)}[path]
+	if body == "" {
+		writer.WriteHeader(http.StatusNotFound)
+		return
+	}
+	fmt.Fprint(writer, body)
+}
+func TestRemoteAlphaRuntimeSecurityBoundaryNomadAPI(t *testing.T) {
+	t.Parallel()
+	host := newRuntimeSecurityBoundaryFakeHost(t)
+	dataDir := newRuntimeSecurityBoundaryFakeData(t)
+	configPath, workloadPath, _ := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+	args := []string{"--config-path", configPath, "--workload-zone-config-path", workloadPath}
+	token := "7a6b5c4d-3e2f-4a1b-9c8d-7e6f5a4b3c2d"
+	tokenPath := filepath.Join(t.TempDir(), "observer-token")
+	writeRuntimeSecurityBoundaryTestFile(t, filepath.Dir(tokenPath), filepath.Base(tokenPath), token+"\n")
+	otherCA := repoPath("testdata/remote_alpha_es_tls_status/openssl3_public_cert.pem")
+	standIn := &runtimeSecurityBoundaryNomadStandIn{}
+	run := func(t *testing.T, caPath string) ([]byte, map[string]any) {
+		output, err := runRuntimeSecurityBoundaryFakeHost(t, host.binDir, dataDir, []string{"NOMAD_CACERT=" + caPath, "NOMAD_TOKEN_FILE=" + tokenPath}, args...)
+		if err == nil {
+			t.Fatal("expected checker to exit non-zero while blockers are present")
+		}
+		return output, parseRuntimeSecurityBoundaryOutput(t, output)
+	}
+	secondHit := 0
+	second := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) { secondHit++ }))
+	t.Cleanup(second.Close)
+	badJSON := func(path string) func(http.ResponseWriter, *http.Request) {
+		return func(writer http.ResponseWriter, request *http.Request) {
+			if request.URL.Path == path {
+				fmt.Fprint(writer, "not json")
+				return
+			}
+			runtimeSecurityBoundaryNomadOK(writer, request.URL.Path)
+		}
+	}
+	slowAgent := func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/v1/agent/self" {
+			time.Sleep(4 * time.Second)
+		}
+		runtimeSecurityBoundaryNomadOK(writer, request.URL.Path)
+	}
+	statusError := func(writer http.ResponseWriter, request *http.Request) {
+		writer.WriteHeader(http.StatusInternalServerError)
+	}
+	for _, tc := range []struct {
+		name, mode string
+		otherCA    bool
+		respond    func(http.ResponseWriter, *http.Request)
+		requests   int
+		wantOK     bool
+	}{
+		{"header endpoints TLS 1.3 large answer and token stripping", "tls13", false, nil, 3, true},
+		{"redirect to another address never contacts it", "tls13", false, func(writer http.ResponseWriter, request *http.Request) {
+			http.Redirect(writer, request, second.URL+"/stolen", http.StatusFound)
+		}, 1, false},
+		{"TLS 1.2 only server is refused", "tls12", false, nil, 0, false},
+		{"plain HTTP on the port is refused", "http", true, nil, 0, false},
+		{"certificate signed by another CA is refused", "tls13", true, nil, 0, false},
+		{"agent self answer is not JSON", "tls13", false, badJSON("/v1/agent/self"), 1, false},
+		{"nodes answer is not JSON", "tls13", false, badJSON("/v1/nodes"), 2, false},
+		{"node detail answer is not JSON", "tls13", false, badJSON("/v1/node/node-1"), 3, false},
+		{"status other than 200 is refused", "tls13", false, statusError, 1, false},
+		{"slow answer hits the time limit", "tls13", false, slowAgent, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			standIn.respond = tc.respond
+			caPath := startRuntimeSecurityBoundaryNomadServer(t, http.HandlerFunc(standIn.handler), tc.mode)
+			if tc.otherCA {
+				caPath = otherCA
+			}
+			output, payload := run(t, caPath)
+			nomad := mustJSONMapField(t, mustJSONMapField(t, payload, "runtime_chain"), "nomad")
+			got := standIn.take()
+			apiError := fmt.Sprint(nomad["api_error"])
+			if tc.wantOK {
+				want := "/v1/agent/self||" + token + "\n/v1/nodes||" + token + "\n/v1/node/node-1||" + token
+				if strings.Join(got, "\n") != want || nomad["agent_api_observed"] != true || nomad["node_api_observed"] != true || !strings.Contains(fmt.Sprint(nomad), "nomad-one") || !strings.Contains(fmt.Sprint(nomad), "node-one") || apiError != "" || strings.Contains(string(output), token) {
+					t.Fatalf("requests=%q nomad=%v, want three requests with header token only", got, nomad)
+				}
+				return
+			}
+			if len(got) != tc.requests || (tc.requests > 0 && !strings.HasSuffix(got[0], "|"+token)) || nomad["agent_api_observed"] != (tc.requests > 1) || nomad["node_api_observed"] != false || apiError == "" || strings.Contains(apiError, "nomad observer token file") || strings.Contains(apiError, "missing-ca.pem") || strings.Contains(apiError, "/etc/nomad.d/tls/ca.pem") || strings.Contains(string(output), token) || secondHit != 0 {
+				t.Fatalf("%s: requests=%q agent_observed=%v node_observed=%v api_error=%q secondHit=%d, want %d request(s) refused with API error", tc.name, got, nomad["agent_api_observed"], nomad["node_api_observed"], apiError, secondHit, tc.requests)
+			}
+		})
+	}
 }
