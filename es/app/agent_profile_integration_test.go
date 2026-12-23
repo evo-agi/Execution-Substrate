@@ -55,9 +55,10 @@ look)
 background)
   # More finished background processes than the process limit: each one is
   # left behind by a shell that is gone, so only the init process can reap it.
+  # At the limit that shell can still start, but not its background process.
   started=0
   while [ "$started" -lt 200 ]; do
-    ( : & )
+    ( : & ) || exit 1
     started=$((started + 1))
   done
   echo "$started" > "$result/started"
@@ -284,6 +285,7 @@ func TestSupervisorStartsNothingInAContainerThatIsNotCutOff(t *testing.T) {
 		refusal string
 	}{
 		{"cut off", []string{"--tmpfs", "/secrets"}, ""},
+		{"certificates of the image", []string{"--tmpfs", "/secrets", "--env", "SSL_CERT_FILE=/etc/ssl/cert.pem"}, ""},
 		{"identity endpoint", []string{"--tmpfs", "/secrets", "--env", "EXEC_WORKLOAD_IDENTITY_ENDPOINT=unix:///x"}, "must not have the environment variable EXEC_WORKLOAD_IDENTITY_ENDPOINT"},
 		{"Vault address", []string{"--tmpfs", "/secrets", "--env", "VAULT_ADDR=https://vault.internal:8200"}, "must not have the environment variable VAULT_ADDR"},
 		{"no folder to close", nil, "close directory to workload: lstat /secrets: no such file or directory"},
