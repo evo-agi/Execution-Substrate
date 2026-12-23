@@ -248,9 +248,7 @@ func TestSupervisorLeavesTheRecordAndWaitsForNomadsCopy(t *testing.T) {
 	relay := finishedRelay(t, first+second+third)
 
 	recordPath := filepath.Join(platformDir, "stdout-record.json")
-	copied := make(chan struct{})
 	go func() {
-		defer close(copied)
 		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
 			if _, err := os.Lstat(recordPath); err == nil {
 				break
@@ -269,10 +267,8 @@ func TestSupervisorLeavesTheRecordAndWaitsForNomadsCopy(t *testing.T) {
 	if err := finishRunLog(relay, platformDir, false, nil); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-copied:
-	case <-time.After(time.Second):
-		t.Fatal("the supervisor did not wait for Nomad's copy")
+	if last, err := os.ReadFile(filepath.Join(folder, "task.stdout.1")); err != nil || string(last) != third {
+		t.Fatalf("the supervisor did not wait for Nomad's copy: its second file holds %q (%v)", last, err)
 	}
 
 	content, err := os.ReadFile(recordPath)
@@ -290,6 +286,44 @@ func TestSupervisorLeavesTheRecordAndWaitsForNomadsCopy(t *testing.T) {
 	entries, err := filepath.Glob(filepath.Join(platformDir, "stdout-record*"))
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("the platform folder holds %q (%v)", entries, err)
+	}
+}
+
+// A supervisor that was killed can leave a half-written record. The next one
+// replaces it as a whole.
+func TestRecordTakesThePlaceOfWhatIsThere(t *testing.T) {
+	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
+	_, platformDir := newPostWorkloadNormalizationFixture(t, "run-0123456789abcdef")
+	recordPath := filepath.Join(platformDir, "stdout-record.json")
+	earlier := filepath.Join(platformDir, "earlier")
+	for _, path := range []string{earlier, recordPath + ".tmp"} {
+		if err := os.WriteFile(path, bytes.Repeat([]byte("half"), 1000), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Link(earlier, recordPath); err != nil {
+		t.Fatal(err)
+	}
+
+	want := stdoutRecordOf([]byte("one\n"))
+	if err := writeStdoutRecord(platformDir, want); err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(recordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record, err := runlog.ParseRecord(content, "run-0123456789abcdef", "allocation-1"); err != nil || record != want {
+		t.Errorf("record %s (%v)", content, err)
+	}
+	if info, err := os.Lstat(recordPath); err != nil || info.Mode() != 0o640 {
+		t.Errorf("record mode %v (%v), want 0640", info.Mode(), err)
+	}
+	if info, err := os.Lstat(earlier); err != nil || info.Size() != 4000 {
+		t.Errorf("the earlier record was written over: %d bytes (%v)", info.Size(), err)
+	}
+	if _, err := os.Lstat(recordPath + ".tmp"); !os.IsNotExist(err) {
+		t.Errorf("the temporary file is still there (%v)", err)
 	}
 }
 
