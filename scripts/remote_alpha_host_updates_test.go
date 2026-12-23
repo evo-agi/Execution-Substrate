@@ -1232,9 +1232,19 @@ func TestHostUpdatesRunWindow(t *testing.T) {
 			t.Parallel()
 			h := newUpdatesHost(t)
 			test.prepare(h)
+			started := time.Now().Unix()
 			output, code, log := h.run("run-window")
 			wantHostUpdates(t, output, code, test.code, test.want)
 			h.wantLog(log, test.log...)
+			// Nomad's node registers again only when Nomad was restarted.
+			steps := strings.Join(test.log, "\n") + "\n"
+			if strings.Contains(steps, "nomad_acl placement\n") {
+				placement := h.read("/fake/nomad_acl-placement")
+				fresh := regexp.MustCompile(` --fresh-after (\d+) `).FindStringSubmatch(placement)
+				if restarted := strings.Contains(steps, "systemctl restart nomad\n"); fresh == nil || restarted && fresh[1] < fmt.Sprint(started) || !restarted && fresh[1] != "0" {
+					t.Fatalf("placement ran as %q; Nomad restarted: %v", placement, restarted)
+				}
+			}
 			if test.record == "" {
 				if h.exists(windowRecord) {
 					t.Fatalf("a window that did not succeed left the record %q", h.read(windowRecord))
