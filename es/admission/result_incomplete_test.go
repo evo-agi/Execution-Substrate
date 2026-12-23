@@ -112,6 +112,10 @@ func TestIncompleteResultIsReturnedOnlyWhenAskedFor(t *testing.T) {
 func runNomad(t *testing.T, jobStatus string, allocationStatus string) *nomadClient {
 	t.Helper()
 	const job = "/v1/job/exec-run-0123456789abcdef"
+	task := `{"State":"running"}`
+	if allocationStatus == "complete" || allocationStatus == "failed" {
+		task = `{"State":"dead","Events":[{"Type":"Terminated","ExitCode":1}]}`
+	}
 	return newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == job:
@@ -121,7 +125,7 @@ func runNomad(t *testing.T, jobStatus string, allocationStatus string) *nomadCli
 		case r.URL.Path == job+"/allocations":
 			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1}]`))
 		case r.URL.Path == "/v1/allocation/alloc-1":
-			_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"` + allocationStatus + `","TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":1}]}}}`))
+			_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"` + allocationStatus + `","TaskStates":{"task":` + task + `}}`))
 		case r.URL.Path == "/v1/client/fs/logs/alloc-1":
 			_, _ = w.Write([]byte("logs\n"))
 		default:
