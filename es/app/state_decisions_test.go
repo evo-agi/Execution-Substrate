@@ -337,6 +337,7 @@ func TestRunStateTakesOnlyEachCommandsFlags(t *testing.T) {
 		{[]string{"decisions", "-trust-floor", "1"}, "flag provided but not defined: -trust-floor\n"},
 		{[]string{"trim-decisions", "-after", "1"}, "flag provided but not defined: -after\n"},
 		{[]string{"init", "-after", "1"}, "flag provided but not defined: -after\n"},
+		{[]string{"restore", "-policy-floor", "1"}, "es state restore: -trust-floor is required"},
 		{[]string{"decisions", "-after", "-1"}, "es state decisions: -after \"-1\" is not the number of an entry: give a whole number from 0\n"},
 		{[]string{"decisions", "-after", "+1"}, "es state decisions: -after \"+1\" is not the number of an entry: give a whole number from 0\n"},
 		{[]string{"decisions", "extra"}, "usage: es state init -config <es.json> -trust-floor <n>\n"},
