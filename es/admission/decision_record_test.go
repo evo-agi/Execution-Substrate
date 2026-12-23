@@ -484,10 +484,8 @@ func TestWithoutARecordESAdmitsNothing(t *testing.T) {
 				}
 				assertDirectoryEmpty(t, f.stagingRoot)
 				requireEntries(t, f.record)
-				line := "es decision: ES could not record a decision (" + operation + ", "
-				if got := logs.String(); strings.Count(got, line) != 1 || !strings.Contains(got, "trace "+testTraceID+"): "+why) {
-					t.Fatalf("log %q", got)
-				}
+				outcome := map[string]string{"an admit": "admit", "a refusal": "refuse"}[name]
+				requireLogLine(t, logs.String(), "es decision: ES could not record a decision ("+operation+", "+outcome+", trace "+testTraceID+"): "+why)
 			})
 		}
 	}
@@ -512,8 +510,21 @@ func TestAnAdmittedRunKeepsItsAnswerWhenTheRecordFailsLater(t *testing.T) {
 	if entries := recordedEntries(t, f.record); len(entries) != 1 || entries[0].Outcome != controlstate.DecisionAdmit {
 		t.Fatalf("the record holds %+v, want the admit only", entries)
 	}
-	if got := logs.String(); !strings.Contains(got, "es decision: ES could not record a decision (submit, unknown, trace "+testTraceID+"): no room") {
-		t.Fatalf("log %q", got)
+	requireLogLine(t, logs.String(), "es decision: ES could not record a decision (submit, unknown, trace "+testTraceID+"): no room")
+}
+
+// requireLogLine wants line in the log once, as a whole line: the operator
+// finds it by how it starts.
+func requireLogLine(t *testing.T, logs, line string) {
+	t.Helper()
+	found := 0
+	for got := range strings.Lines(logs) {
+		if got == line+"\n" {
+			found++
+		}
+	}
+	if found != 1 {
+		t.Fatalf("log %q, want the line %q once", logs, line)
 	}
 }
 
@@ -586,8 +597,8 @@ func TestESSaysInItsLogWhenTheRecordIsNearlyFull(t *testing.T) {
 			if test.says == "" && strings.Contains(got, line) {
 				t.Fatalf("log %q", got)
 			}
-			if want := line + test.says + " more entries, and without room ES admits nothing: copy the oldest entries elsewhere and remove them with es state trim-decisions"; test.says != "" && strings.Count(got, want) != 1 {
-				t.Fatalf("log %q, want %q", got, want)
+			if test.says != "" {
+				requireLogLine(t, got, line+test.says+" more entries, and without room ES admits nothing: copy the oldest entries elsewhere and remove them with es state trim-decisions (.docs/system_overview/configuration.md, \"state\")")
 			}
 		})
 	}
