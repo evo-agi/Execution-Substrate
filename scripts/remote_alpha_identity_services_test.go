@@ -784,6 +784,7 @@ func TestRemoteAlphaIdentityServicesTakesTheSPIREAgentHelpersLock(t *testing.T) 
 		t.Fatal(err)
 	}
 	held := exec.Command(b.python, "-I", "-c", "import fcntl, sys; f = open(sys.argv[1], 'w'); fcntl.flock(f, fcntl.LOCK_EX); print('held', flush=True); sys.stdin.read()", lock)
+	held.Dir = b.root
 	stdin, err := held.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -818,7 +819,9 @@ func TestRemoteAlphaIdentityServicesLayoutPinsBoxValues(t *testing.T) {
 	if err := os.WriteFile(driver, []byte(identityServicesDriver), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	out, err := exec.Command(python, "-I", "-B", driver, filepath.Join(executionSubstrateRepoRoot, "scripts/internal/remote_alpha_identity_services.py"), "--dump-layout").Output()
+	dump := exec.Command(python, "-I", "-B", driver, filepath.Join(executionSubstrateRepoRoot, "scripts/internal/remote_alpha_identity_services.py"), "--dump-layout")
+	dump.Dir = filepath.Dir(driver)
+	out, err := dump.Output()
 	if err != nil {
 		t.Fatal(err)
 	}
