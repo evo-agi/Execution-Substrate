@@ -5934,7 +5934,7 @@ func TestBoundarySurfaceAssertionsAreDocumented(t *testing.T) {
 		"`lifecycle_projection` | `stable contract` | Keep `source=nomad` and `revision` as an opaque same-run read-coordination token, not a scheduler id or write guard.",
 		"`outcome_evidence` on status or cancel JSON and successful logs or result responses | `compatibility edge` | Keep the current evidence carriers and labels for the MVP, but do not treat the present vocabulary as the final scheduler, result, log, or cancellation model.",
 		"`authority_handoff` on submit or status | `compatibility edge` | Keep this as bounded non-secret runtime handoff evidence only. It never becomes live credential, lease, approval, or scheduler truth.",
-		"ES-retained result bundles remain opaque output artifacts owned by ES; CP may materialize, review, and finalize their contents semantically, but CP does not own the retained bundle as run-control state.",
+		"ES-retained result bundles remain opaque output artifacts owned by ES; a consumer may materialize, review, and finalize their contents semantically, but it does not own the retained bundle as run-control state.",
 		"`execution_substrate.runtime_profile` compatibility | `compatibility edge` | Keep the annotation as the way a request selects a runtime profile. It is not a general package-kind redesign.",
 	)
 
@@ -6610,9 +6610,13 @@ func TestExternalAuthorityAndEvidenceNonOwnershipIsDocumented(t *testing.T) {
 		{label: "lifecycle design external authority", text: lifecycleDesign},
 		{label: "MVP external authority", text: mvp},
 	} {
+		imAuthority := "IM readiness/profile/support-bundle/provenance artifacts remain evidence/projection/diagnostics only; they do not become ES or CP authority."
+		if doc.text == mvp {
+			imAuthority = "IM readiness/profile/support-bundle/provenance artifacts remain evidence/projection/diagnostics only; they do not become ES authority."
+		}
 		assertContainsAll(t, doc.label, doc.text,
 			"Orchestration, workflow state, review, checkpoint, finalization, intervention, and operator-facing control semantics belong to a consumer, not to ES, and no consumer defines ES core contracts.",
-			"IM readiness/profile/support-bundle/provenance artifacts remain evidence/projection/diagnostics only; they do not become ES or CP authority.",
+			imAuthority,
 			"Maintenance Agent summaries remain scheduler/notifier/local-evidence outputs only and do not define ES route semantics.",
 		)
 	}
@@ -7694,7 +7698,7 @@ func TestResultSurfaceClassificationStaysConsistent(t *testing.T) {
 	lifecycleRaw := mustRead(t, ".docs/execution_lifecycle/contracts.md")
 	lifecycleDesignRaw := mustRead(t, ".docs/execution_lifecycle/design.md")
 
-	mvpExecutionSubstrate := compactDocSection(t, mvpRaw, "### Execution Substrate", "### Control Plane")
+	mvpExecutionSubstrate := compactDocSection(t, mvpRaw, "### Execution Substrate", "### Infrastructure Manager")
 	decisionPublic := compactDocSection(t, decisionRaw, "### 4A. Public execution surfaces", "### 4B. Admission, handoff, and projection ownership surfaces")
 	decisionOwnership := compactDocSection(t, decisionRaw, "### 4B. Admission, handoff, and projection ownership surfaces", "### 4C. Temporary compatibility edge metadata")
 	decisionCompatibility := compactDocSection(t, decisionRaw, "### 4C. Temporary compatibility edge metadata", "### 4D. Current relationship map")
@@ -7712,13 +7716,13 @@ func TestResultSurfaceClassificationStaysConsistent(t *testing.T) {
 
 	assertContainsAll(t, "mvp retained-result compatibility row", mvpExecutionSubstrate,
 		"`GET /v1/executions/{run_id}/logs`, `GET /v1/executions/{run_id}/result`, and `POST /v1/executions/{run_id}:cancel` current consumer path | `compatibility edge`",
-		"Preserve the current CP-consumed lifecycle, logs, result, and cancel path for MVP continuity without promoting it into a broader orchestration or scheduler contract.",
+		"Preserve the current lifecycle, logs, result, and cancel path for MVP continuity without promoting it into a broader orchestration or scheduler contract.",
 	)
 	assertContainsNone(t, "mvp retained-result compatibility row", mvpExecutionSubstrate,
 		"`GET /v1/executions/{run_id}/logs`, `GET /v1/executions/{run_id}/result`, and `POST /v1/executions/{run_id}:cancel` current consumer path | `stable contract`",
 	)
 	assertContainsAll(t, "mvp retained-result ownership row", mvpExecutionSubstrate,
-		"ES-retained opaque result bundles | `stable contract` | Freeze the ownership rule that ES retains opaque output bundles and CP interprets them semantically.",
+		"ES-retained opaque result bundles | `stable contract` | Freeze the ownership rule that ES retains opaque output bundles and a consumer interprets them semantically.",
 	)
 	assertContainsNone(t, "mvp retained-result ownership row", mvpExecutionSubstrate,
 		"ES-retained opaque result bundles | `compatibility edge`",
@@ -7827,7 +7831,7 @@ func TestRuntimeProfileBoundaryStaysNarrow(t *testing.T) {
 	lifecycleContractsRaw := mustRead(t, ".docs/execution_lifecycle/contracts.md")
 	lifecycleDesignRaw := mustRead(t, ".docs/execution_lifecycle/design.md")
 
-	mvpExecutionSubstrate := compactDocSection(t, mvpRaw, "### Execution Substrate", "### Control Plane")
+	mvpExecutionSubstrate := compactDocSection(t, mvpRaw, "### Execution Substrate", "### Infrastructure Manager")
 	decisionRuntimeProfile := compactDocSection(t, decisionRaw, "| Runtime-profile selection |", "| `authority_handoff` read surface |")
 	decisionRuntimeProfileCompatibility := compactDocSection(t, decisionRaw, "| `invocation.annotations[\"execution_substrate.runtime_profile\"]` |", "| Current `/execution/staged`, `/execution/run`, `/execution/run/result`, and run-scoped runtime-identity path conventions |")
 	esContracts := compactDocSection(t, contractsRaw, "## 7. ES Admission And Execution Contract", "## 8. EGS Policy Contract")
