@@ -126,6 +126,7 @@ These labels matter because implementation shape and public contract are related
 | `es/app/app.go` | App construction, service/server assembly, TLS HTTP server startup/shutdown, startup initialization sequencing | Admission rules, submit logic, lifecycle projection logic | This is the lifecycle slice's top-level wiring entrypoint |
 | `es/admission/service.go` | Core service construction, dependency clients, verifier setup, runtime-trust initialization, health snapshot, `Prepare` path, shared fetch/verify helpers | Nomad job construction, logs/cancel projection, runtime token ownership | This is the main admission implementation hub |
 | `es/admission/policy.go` and `es/admission/policy_payload.go` | ES-local admission policy seam, typed policy context/decision structures, built-in selected static-script content policy, and bounded static-script payload text extraction | CGS/EGS policy-language redesign, OPA/Rego, customer policy config, external policy services, durable policy-decision storage, CP prompt/workspace parsing | This keeps ES final admission policy local and replaceable without turning policy into a broad language or cross-service authority surface |
+| `es/admission/decision_record.go` | What ES puts into its record of admission decisions for one `:prepare` or `:submit`, the refusal when an entry cannot be stored, and the log line of each entry | How the record is stored, checked and trimmed (`es/controlstate/decision.go`), what a run does after its admission, any decision | This keeps every admit and refusal in one record without letting the record decide |
 | `es/admission/executionpackage.go` | Run-scoped staging layout, container-visible runtime layout, payload staging, reserved result-path staging, and shared mount-spec/wrapper assembly inputs | Artifact verification, lifecycle projection, public DTOs | This localizes the current submit-side package-resolution and staging conventions |
 | `es/admission/runtimeprofile.go` | Bounded runtime-profile selection, validation, image selection, and non-secret profile environment metadata | Package-kind redesign, lifecycle semantics, secret brokerage | This keeps the Control Plane normal-shell runtime contract explicit without moving CP control behavior into ES |
 | `es/admission/authorityhandoff.go` | Bounded non-secret authority handoff DTO assembly and recovery from submitted runtime specs | Live credential state, policy approval state, scheduler identity, lifecycle storage | This keeps the CP-consumable handoff read surface grounded in facts ES selected and injected |
@@ -283,7 +284,17 @@ What the app layer delegates:
    inspection, read only bounded static-script payload text through the
    explicit payload digest already discovered through ARS and cross-checked
    against aggregate evidence, from payload bytes that hash to that digest.
-10. Assemble and return `PrepareResult`.
+10. Store the admit in the record of admission decisions (contracts section
+    5C), then return the `PrepareResult`. When the entry cannot be stored,
+    refuse with `503 decision_record_unavailable`.
+
+`Prepare` and `Submit` each begin one `decision` (`es/admission/decision_record.go`)
+and hand it down in the request's context. Each step above names its stage
+there and adds the facts it has established, so the entry of a refusal says
+where ES stopped and what it knew by then. `decision.close`, deferred by both,
+stores the entry of a refusal and turns the answer into
+`503 decision_record_unavailable` when it cannot. A body that the ES API cannot
+read as a request reaches the record through `Service.RefuseRequest`.
 
 There is no ACS hop in this runtime-config path.
 
@@ -366,6 +377,11 @@ What `Prepare` reads:
 9. Generate the current internal execution locator:
   - public `run_id`
   - internal `nomad_job_id = exec-<run_id>`
+
+    Then store the admit, with the run ID, in the record of admission decisions
+    (`decision.admit`, contracts section 5C). When the entry cannot be stored,
+    refuse with `503 decision_record_unavailable`: nothing below happens. A
+    failure of a later step stores a second entry with the same run ID.
 10. Derive the run projection from only the plan, captured host context, and
     locator. The semantic plan is admitted semantic truth only; this host/run
     projection adds additional execution-shaping facts: owner/run/endpoint
@@ -1164,6 +1180,7 @@ Operator helper ownership in the current slice:
 
 - `Prepare` is a bounded but live code path.
 - `Prepare` and `Submit` now share one internal admission helper instead of maintaining separate admission pipelines.
+- ES stores each admission decision in its installation database and reads none back to decide anything (`es/controlstate/decision.go`, contracts section 5C). The entries are no run state.
 - ES has no lifecycle store and uses one explicit internal execution-locator policy whose current lookup is `run_id -> exec-<run_id>`.
 - Lifecycle uses one explicit projected-allocation policy instead of a broader allocation model.
 - Log retrieval is a minimal latest-allocation stdout path.
@@ -1189,7 +1206,7 @@ These are active implementation choices, not automatically permanent design comm
 - No streaming log implementation
 - No streaming result implementation
 - No result-content interpretation by ES
-- No ES-owned checkpoint or terminal decision persistence
+- No ES-owned checkpoint or terminal decision persistence: the record of admission decisions (section 14) says what ES admitted and refused, not how a run ended
 - No token minting or token population in the ES runtime-identity workspace
 - No scheduler abstraction above Nomad in the current slice
 
