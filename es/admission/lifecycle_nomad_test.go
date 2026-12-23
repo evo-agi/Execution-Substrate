@@ -535,7 +535,7 @@ func TestFetchJobRemainsUnboundedCompatibleAndOneDocument(t *testing.T) {
 	}
 }
 
-func TestSuccessfulPublicTaskLogsRemainOpaqueAndUnbounded(t *testing.T) {
+func TestSuccessfulPublicTaskLogsAreOpaqueAndMayExceedTheControlLimit(t *testing.T) {
 	want := bytes.Repeat([]byte{0x00, 0xff, 'x', '\n'}, int(maxDependencyJSONResponseBytes/4)+1)
 	if len(want) <= int(maxDependencyJSONResponseBytes) {
 		t.Fatal("public Logs fixture is not above the structured-control limit")

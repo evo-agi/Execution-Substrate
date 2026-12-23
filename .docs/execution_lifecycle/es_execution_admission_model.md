@@ -638,9 +638,8 @@ ES does not own:
    of the job, which carries ES's own job fields and environment entries
    besides caller-environment aggregates (those are bounded by the 256 KiB
    `:prepare` and `:submit` request body); successful authenticated public Logs
-   remain unbounded
-   opaque bytes. This is not a universal provider-response or workload-output
-   limit. `preparedAdmission` ordinary formatting is fixed-redacted and its
+   are opaque bytes of at most 64 MiB (contracts.md section 8). This is not a
+   universal provider-response limit. `preparedAdmission` ordinary formatting is fixed-redacted and its
    ordinary JSON is `{}`; the protection does not claim reflection, `unsafe`,
    malicious same-package, arbitrary-serialization, or secure-erasure safety.
    The rejected 2.9 MB position-indexed B2 guard is not accepted assurance.

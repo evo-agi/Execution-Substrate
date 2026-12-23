@@ -22,6 +22,8 @@ const (
 	executionRuntimeWorkDir        = executionRuntimeRunRoot + "/work"
 	executionRuntimeResultDir      = executionRuntimeRunRoot + "/result"
 	executionRuntimeEntrypointPath = executionRuntimeWorkDir + "/entrypoint"
+	executionRuntimeHomeDir        = executionRuntimeRunRoot + "/home"
+	executionRuntimeTemporaryDir   = executionRuntimeRunRoot + "/tmp"
 	executionRuntimeSupportName    = "es-runtime-support"
 	executionRuntimeSupportPath    = executionRuntimePlatformDir + "/" + executionRuntimeSupportName
 	executionWorkloadVaultCAName   = "workload-vault-ca.pem"
@@ -75,7 +77,10 @@ type resolvedRuntimeCommand struct {
 	arguments  []string
 }
 
-func newResolvedRuntimeCommand(workloadArgv []string, timeoutSeconds int) resolvedRuntimeCommand {
+// newResolvedRuntimeCommand is the supervisor's command line for a run.
+// supervisorOptions are the options only some runs have
+// (agentSupervisorOptions).
+func newResolvedRuntimeCommand(workloadArgv []string, timeoutSeconds int, supervisorOptions ...string) resolvedRuntimeCommand {
 	arguments := []string{
 		"supervisor",
 		"--payload-archive", executionRuntimePayloadRoot + "/" + executionPayloadArchiveName,
@@ -83,11 +88,27 @@ func newResolvedRuntimeCommand(workloadArgv []string, timeoutSeconds int) resolv
 		"--result-dir", executionRuntimeResultDir,
 		"--entrypoint", executionRuntimeEntrypointPath,
 		"--timeout-seconds", strconv.Itoa(timeoutSeconds),
-		"--",
 	}
+	arguments = append(arguments, supervisorOptions...)
+	arguments = append(arguments, "--")
 	return resolvedRuntimeCommand{
 		executable: executionRuntimeSupportPath,
 		arguments:  append(arguments, workloadArgv...),
+	}
+}
+
+// agentSupervisorOptions tell the supervisor of a run on the agent profile
+// that the run has no identity, which folders to create for the workload
+// alone, and which to close to it: those Nomad's Docker driver mounts into
+// every container. Nomad's own API socket is in /secrets.
+func agentSupervisorOptions() []string {
+	return []string{
+		"--no-identity",
+		"--private-dir", executionRuntimeHomeDir,
+		"--private-dir", executionRuntimeTemporaryDir,
+		"--closed-dir", "/alloc",
+		"--closed-dir", "/local",
+		"--closed-dir", "/secrets",
 	}
 }
 
@@ -272,20 +293,27 @@ func (l executionPackageLayout) runtimeMountSpecs(inputs resolvedRuntimeMountInp
 			"target":   l.runtimeRunRoot,
 			"readonly": false,
 		},
-		map[string]any{
-			"type":     "tmpfs",
-			"target":   l.runtimeIdentity.workspaceDir(),
-			"readonly": false,
-			"tmpfs_options": map[string]any{
-				"size": inputs.identityTmpfsSize,
+	}
+	// The layout of a run without a workload identity has no identity handoff
+	// (newResolvedRunProjection), so its job mounts neither the identity
+	// workspace nor the folder of the SPIRE socket.
+	if l.runtimeIdentity != (runtimeIdentityHandoff{}) {
+		mounts = append(mounts,
+			map[string]any{
+				"type":     "tmpfs",
+				"target":   l.runtimeIdentity.workspaceDir(),
+				"readonly": false,
+				"tmpfs_options": map[string]any{
+					"size": inputs.identityTmpfsSize,
+				},
 			},
-		},
-		map[string]any{
-			"type":     "bind",
-			"source":   inputs.spireSourceDir,
-			"target":   l.runtimeIdentity.spireSourceDirPath(),
-			"readonly": true,
-		},
+			map[string]any{
+				"type":     "bind",
+				"source":   inputs.spireSourceDir,
+				"target":   l.runtimeIdentity.spireSourceDirPath(),
+				"readonly": true,
+			},
+		)
 	}
 
 	for _, mount := range stagedMounts {

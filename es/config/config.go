@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -178,6 +179,7 @@ type ExecutionConfig struct {
 	RuntimeIdentityTmpfsSize   int64                    `json:"runtime_identity_tmpfs_size,omitempty"`
 	RuntimeSupportBinary       string                   `json:"runtime_support_binary,omitempty"`
 	SPIREWorkloadAPISocketPath string                   `json:"spire_workload_api_socket_path,omitempty"`
+	RuntimeProfiles            RuntimeProfilesConfig    `json:"runtime_profiles,omitempty"`
 }
 
 type RetainedResultAuthConfig struct {
@@ -186,7 +188,42 @@ type RetainedResultAuthConfig struct {
 	KeyFile string `json:"key_file"`
 }
 
+type RuntimeProfilesConfig struct {
+	Agent AgentRuntimeProfileConfig `json:"agent,omitempty"`
+}
+
+// AgentRuntimeProfileConfig is execution.runtime_profiles.agent: the image
+// and the owner's limits of the agent runtime profile
+// (.docs/execution_lifecycle/contracts.md, section 6, agent runtime
+// profile). A run that asks for no time, CPU or memory gets the maximum, and
+// ES refuses a run that asks for more. Every run gets MaxProcesses.
+type AgentRuntimeProfileConfig struct {
+	Enabled bool `json:"enabled"`
+	// Image names the image by its content: <name>@sha256:<64 lowercase hex
+	// digits>, without a tag.
+	Image string `json:"image,omitempty"`
+	// MaxTimeoutSeconds is the longest time a run may take.
+	MaxTimeoutSeconds int `json:"max_timeout_seconds,omitempty"`
+	// MaxCPU is the most CPU a run may have, in Nomad's MHz.
+	MaxCPU int `json:"max_cpu,omitempty"`
+	// MaxMemoryMB is the most memory a run may have, in MiB.
+	MaxMemoryMB int `json:"max_memory_mb,omitempty"`
+	// MaxProcesses is the most processes and threads a run may have at a
+	// time.
+	MaxProcesses int `json:"max_processes,omitempty"`
+}
+
 const (
+	// MinimumAgentCPU is the least CPU an agent run may have, in Nomad's
+	// MHz. Docker refuses a container whose hard CPU limit is less than 1
+	// percent of one CPU, which 100 MHz is above on every CPU up to 10 GHz.
+	MinimumAgentCPU = 100
+
+	minimumAgentMaxMemoryMB       = 64
+	minimumAgentMaxProcesses      = 32
+	maximumAgentMaxProcesses      = 32768
+	maximumAgentMaxTimeoutSeconds = 24 * 60 * 60
+
 	defaultRuntimeIdentityTmpfsSizeBytes int64 = 1 << 20
 	maxRuntimeIdentityTmpfsSizeBytes     int64 = 8 << 20
 )
@@ -691,6 +728,9 @@ func (c ExecutionConfig) Validate(field string) error {
 	if c.RuntimeIdentityTmpfsSize > maxRuntimeIdentityTmpfsSizeBytes {
 		return fmt.Errorf("%s.runtime_identity_tmpfs_size must not exceed %d bytes", field, maxRuntimeIdentityTmpfsSizeBytes)
 	}
+	if err := c.RuntimeProfiles.Validate(field + ".runtime_profiles"); err != nil {
+		return err
+	}
 	if err := c.RetainedResultAuth.Validate(field+".retained_result_auth", c.StagingRootDir, c.ResultsRootDir); err != nil {
 		return err
 	}
@@ -730,6 +770,67 @@ func validRetainedResultAuthIdentifier(value string) bool {
 	}
 	return true
 }
+
+func (c RuntimeProfilesConfig) Validate(field string) error {
+	return c.Agent.Validate(field + ".agent")
+}
+
+// Validate checks the agent runtime profile when it is enabled.
+func (c AgentRuntimeProfileConfig) Validate(field string) error {
+	if !c.Enabled {
+		return nil
+	}
+	if !isDigestPinnedImage(c.Image) {
+		return fmt.Errorf("%s.image must be an image pinned by digest, written <name>@sha256:<64 lowercase hex digits> without a tag", field)
+	}
+	if c.MaxTimeoutSeconds < 1 || c.MaxTimeoutSeconds > maximumAgentMaxTimeoutSeconds {
+		return fmt.Errorf("%s.max_timeout_seconds must be from 1 to %d", field, maximumAgentMaxTimeoutSeconds)
+	}
+	if c.MaxCPU < MinimumAgentCPU {
+		return fmt.Errorf("%s.max_cpu must be at least %d", field, MinimumAgentCPU)
+	}
+	if c.MaxMemoryMB < minimumAgentMaxMemoryMB {
+		return fmt.Errorf("%s.max_memory_mb must be at least %d", field, minimumAgentMaxMemoryMB)
+	}
+	if c.MaxProcesses < minimumAgentMaxProcesses || c.MaxProcesses > maximumAgentMaxProcesses {
+		return fmt.Errorf("%s.max_processes must be from %d to %d", field, minimumAgentMaxProcesses, maximumAgentMaxProcesses)
+	}
+	return nil
+}
+
+// isDigestPinnedImage reports whether image is <name>@sha256:<64 lowercase
+// hex digits> with a name that carries no tag. The name is an optional
+// registry host, with an optional port, and path components, each of the
+// characters Docker allows there. A colon anywhere but before the host's port
+// would start a tag, which names whatever was last pushed under it, and
+// which Nomad drops when a digest follows, so an image with both would not
+// run what its text says.
+func isDigestPinnedImage(image string) bool {
+	name, digest, found := strings.Cut(image, "@sha256:")
+	if !found || !isLowerHexSHA256(digest) || len(name) > maximumImageNameBytes {
+		return false
+	}
+	components := strings.Split(name, "/")
+	if len(components) > 1 && imageRegistryHost.MatchString(components[0]) {
+		components = components[1:]
+	}
+	for _, component := range components {
+		if !imagePathComponent.MatchString(component) {
+			return false
+		}
+	}
+	return true
+}
+
+// maximumImageNameBytes is Docker's limit for an image name.
+const maximumImageNameBytes = 255
+
+// The parts of Docker's image reference grammar: a registry host with an
+// optional port, and one path component.
+var (
+	imageRegistryHost  = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*(?::[0-9]{1,5})?$`)
+	imagePathComponent = regexp.MustCompile(`^[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*$`)
+)
 
 func pathsOverlap(left string, right string) bool {
 	if left == right {
@@ -845,5 +946,6 @@ func (c Config) SubmitConfigured() bool {
 		strings.TrimSpace(c.Execution.ResultsRootDir) != "" ||
 		strings.TrimSpace(c.Execution.BaseImage) != "" ||
 		strings.TrimSpace(c.Execution.RuntimeSupportBinary) != "" ||
-		strings.TrimSpace(c.Execution.SPIREWorkloadAPISocketPath) != ""
+		strings.TrimSpace(c.Execution.SPIREWorkloadAPISocketPath) != "" ||
+		c.Execution.RuntimeProfiles.Agent.Enabled
 }

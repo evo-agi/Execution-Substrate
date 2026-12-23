@@ -32,6 +32,12 @@ type submitConfigSnapshot struct {
 	runtimeIdentityTmpfsSize   int64
 	runtimeSupportBinary       string
 	spireWorkloadAPISocketPath string
+	agentEnabled               bool
+	agentImage                 string
+	agentMaxTimeoutSeconds     int
+	agentMaxCPU                int
+	agentMaxMemoryMB           int
+	agentMaxProcesses          int
 	datacenter                 string
 }
 
@@ -88,6 +94,18 @@ type resolvedReschedulePolicy struct {
 	maxDelay      int64
 }
 
+// resolvedAgentContainer is what the job of a run on the agent profile sets
+// beyond the settings every run has (contracts.md section 6, agent runtime
+// profile). Its zero value is the container of every other run: their job
+// holds none of these settings.
+type resolvedAgentContainer struct {
+	privateExecutionValue
+	selected            bool
+	processLimit        int
+	temporaryFilesBytes int64
+	maxRunDuration      int64
+}
+
 type resolvedJobEnvelope struct {
 	privateExecutionValue
 	jobType          string
@@ -100,11 +118,15 @@ type resolvedJobEnvelope struct {
 	securityOptions  []string
 	restartPolicy    resolvedRestartPolicy
 	reschedulePolicy resolvedReschedulePolicy
+	agentContainer   resolvedAgentContainer
 }
 
 type resolvedAuthorityPlan struct {
 	privateExecutionValue
-	runtimeProfileName            string
+	runtimeProfileName string
+	// withoutIdentity says that the run gets no workload identity and nothing
+	// of the workload-zone Vault. Every field below it is then empty.
+	withoutIdentity               bool
 	workloadVault                 resolvedWorkloadVaultPlan
 	workloadZoneVaultConfigDigest string
 	trustMaterial                 stagedWorkloadTrustMaterial
@@ -301,6 +323,7 @@ func snapshotRuntimeTrustModel(model egscontract.RuntimeTrustPolicy) egscontract
 }
 
 func newSubmitConfigSnapshot(cfg esconfig.Config) submitConfigSnapshot {
+	agent := cfg.Execution.RuntimeProfiles.Agent
 	return submitConfigSnapshot{
 		stagingRootDir:             cfg.Execution.StagingRootDir,
 		resultsRootDir:             cfg.Execution.ResultsRootDir,
@@ -308,6 +331,12 @@ func newSubmitConfigSnapshot(cfg esconfig.Config) submitConfigSnapshot {
 		runtimeIdentityTmpfsSize:   cfg.Execution.EffectiveRuntimeIdentityTmpfsSize(),
 		runtimeSupportBinary:       cfg.Execution.RuntimeSupportBinary,
 		spireWorkloadAPISocketPath: cfg.Execution.SPIREWorkloadAPISocketPath,
+		agentEnabled:               agent.Enabled,
+		agentImage:                 agent.Image,
+		agentMaxTimeoutSeconds:     agent.MaxTimeoutSeconds,
+		agentMaxCPU:                agent.MaxCPU,
+		agentMaxMemoryMB:           agent.MaxMemoryMB,
+		agentMaxProcesses:          agent.MaxProcesses,
 		datacenter:                 cfg.Nomad.Datacenter,
 	}
 }
@@ -316,6 +345,16 @@ func (snapshot submitConfigSnapshot) executionConfig() esconfig.ExecutionConfig 
 	return esconfig.ExecutionConfig{
 		BaseImage:                snapshot.baseImage,
 		RuntimeIdentityTmpfsSize: snapshot.runtimeIdentityTmpfsSize,
+		RuntimeProfiles: esconfig.RuntimeProfilesConfig{
+			Agent: esconfig.AgentRuntimeProfileConfig{
+				Enabled:           snapshot.agentEnabled,
+				Image:             snapshot.agentImage,
+				MaxTimeoutSeconds: snapshot.agentMaxTimeoutSeconds,
+				MaxCPU:            snapshot.agentMaxCPU,
+				MaxMemoryMB:       snapshot.agentMaxMemoryMB,
+				MaxProcesses:      snapshot.agentMaxProcesses,
+			},
+		},
 	}
 }
 
@@ -448,7 +487,7 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 			Message: "only docker target_platform is supported in this execution slice",
 		}
 	}
-	runtimeProfile, profileErr := resolveExecutionRuntimeProfile(config.executionConfig(), prepared.admittedRequest)
+	runtimeProfile, profileErr := resolveExecutionRuntimeProfile(config.executionConfig(), prepared.admittedRequest, prepared.artifact)
 	if profileErr != nil {
 		return resolvedExecution{}, profileErr
 	}
@@ -462,6 +501,23 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 	}
 	resources := resolvedTaskResources{}
 	resources.cpu, resources.memoryMB = resolveTaskResources(prepared.admittedRequest.Resources)
+	timeoutSeconds := prepared.admittedRequest.TimeoutSeconds
+	workloadVaultPlan := prepared.workloadVaultPlan
+	workloadZoneVaultConfigDigest := strings.TrimSpace(prepared.workloadZoneVaultConfigRef.Digest)
+	runtimeIdentityTmpfsSize := config.runtimeIdentityTmpfsSize
+	var supervisorOptions []string
+	withoutIdentity := runtimeProfile.agent != nil
+	if withoutIdentity {
+		// The run gets the owner's limits, and from here on nothing of the
+		// workload-zone Vault that admission read: every value of the plan
+		// that would carry some of it is built from these empty ones.
+		resources.cpu, resources.memoryMB = runtimeProfile.agent.cpu, runtimeProfile.agent.memoryMB
+		timeoutSeconds = runtimeProfile.agent.timeoutSeconds
+		workloadVaultPlan = esconfig.ResolvedWorkloadVaultAuthPlan{}
+		workloadZoneVaultConfigDigest = ""
+		runtimeIdentityTmpfsSize = 0
+		supervisorOptions = agentSupervisorOptions()
+	}
 
 	payloadBytes := prepared.policyPayloadBytes
 	prepared.policyPayloadBytes = nil
@@ -494,7 +550,7 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 		}
 	}
 
-	trust, trustErr := captureWorkloadTrustMaterial(prepared.workloadVaultPlan)
+	trust, trustErr := captureWorkloadTrustMaterial(workloadVaultPlan)
 	if trustErr != nil {
 		return resolvedExecution{}, &Error{
 			Status:  http.StatusInternalServerError,
@@ -520,11 +576,11 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 		profile.image = config.baseImage
 	}
 	workloadVault := resolvedWorkloadVaultPlan{
-		mode:        strings.TrimSpace(string(prepared.workloadVaultPlan.Mode)),
-		address:     strings.TrimSpace(prepared.workloadVaultPlan.Address),
-		authMount:   strings.TrimSpace(prepared.workloadVaultPlan.AuthMount),
-		authRole:    strings.TrimSpace(prepared.workloadVaultPlan.AuthRole),
-		jwtAudience: strings.TrimSpace(prepared.workloadVaultPlan.JWTAudience),
+		mode:        strings.TrimSpace(string(workloadVaultPlan.Mode)),
+		address:     strings.TrimSpace(workloadVaultPlan.Address),
+		authMount:   strings.TrimSpace(workloadVaultPlan.AuthMount),
+		authRole:    strings.TrimSpace(workloadVaultPlan.AuthRole),
+		jwtAudience: strings.TrimSpace(workloadVaultPlan.JWTAudience),
 	}
 	trustFlags := stagedWorkloadTrustMaterial{
 		vaultCACert:       len(trust.vaultCACertBytes) > 0,
@@ -532,34 +588,41 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 	}
 	authority := resolvedAuthorityPlan{
 		runtimeProfileName:            profile.name,
+		withoutIdentity:               withoutIdentity,
 		workloadVault:                 workloadVault,
-		workloadZoneVaultConfigDigest: strings.TrimSpace(prepared.workloadZoneVaultConfigRef.Digest),
+		workloadZoneVaultConfigDigest: workloadZoneVaultConfigDigest,
 		trustMaterial:                 trustFlags,
 	}
-	plan := newResolvedExecutionPlan(resolvedPlanFacts{
-		requestSchemaVersion:    prepared.admittedRequest.SchemaVersion,
-		invocationSchemaVersion: prepared.admittedRequest.Invocation.SchemaVersion,
-		mode:                    prepared.admittedRequest.Mode,
-		timeoutSeconds:          prepared.admittedRequest.TimeoutSeconds,
-		resources:               resources,
-		runtimeProfile:          profile,
-		artifactDigest:          prepared.admittedRequest.Invocation.ArtifactDigest,
-		payloadDigest:           prepared.artifact.payloadDigest,
-		derivationSpecDigest:    prepared.admittedRequest.Invocation.DerivationSpecDigest,
-		outputID:                prepared.admittedRequest.Invocation.OutputID,
-		runtimeCommand:          newResolvedRuntimeCommand(prepared.admittedRequest.Invocation.Argv, prepared.admittedRequest.TimeoutSeconds),
-		semanticEnvironment: resolvedSemanticRuntimeEnvironment(
+	var semanticEnvironment map[string]string
+	if withoutIdentity {
+		semanticEnvironment = agentSemanticRuntimeEnvironment(prepared.admittedRequest.Invocation.Env, prepared.admittedRequest.Invocation.ArtifactDigest)
+	} else {
+		semanticEnvironment = resolvedSemanticRuntimeEnvironment(
 			prepared.admittedRequest.Invocation.Env,
 			prepared.admittedRequest.Invocation.ArtifactDigest,
 			workloadVault,
 			trustFlags,
-		),
+		)
+	}
+	plan := newResolvedExecutionPlan(resolvedPlanFacts{
+		requestSchemaVersion:     prepared.admittedRequest.SchemaVersion,
+		invocationSchemaVersion:  prepared.admittedRequest.Invocation.SchemaVersion,
+		mode:                     prepared.admittedRequest.Mode,
+		timeoutSeconds:           timeoutSeconds,
+		resources:                resources,
+		runtimeProfile:           profile,
+		artifactDigest:           prepared.admittedRequest.Invocation.ArtifactDigest,
+		payloadDigest:            prepared.artifact.payloadDigest,
+		derivationSpecDigest:     prepared.admittedRequest.Invocation.DerivationSpecDigest,
+		outputID:                 prepared.admittedRequest.Invocation.OutputID,
+		runtimeCommand:           newResolvedRuntimeCommand(prepared.admittedRequest.Invocation.Argv, timeoutSeconds, supervisorOptions...),
+		semanticEnvironment:      semanticEnvironment,
 		mounts:                   mountPlans,
 		networkAccess:            prepared.artifact.networkAccess,
 		authority:                authority,
 		runtimeSupportDigest:     runtimeSupportDigest,
-		runtimeIdentityTmpfsSize: config.runtimeIdentityTmpfsSize,
-		jobEnvelope:              defaultResolvedJobEnvelope(),
+		runtimeIdentityTmpfsSize: runtimeIdentityTmpfsSize,
+		jobEnvelope:              resolvedJobEnvelopeForProfile(runtimeProfile),
 	})
 	materialFacts := resolvedMaterialFacts{
 		payloadBytes:        payloadBytes,
@@ -677,6 +740,45 @@ func resolvedSemanticRuntimeEnvironment(invocation map[string]string, artifactDi
 	return environment
 }
 
+// agentSemanticRuntimeEnvironment is the environment of a run on the agent
+// profile. It holds nothing of a workload identity or the workload-zone
+// Vault, and no variable that says so either: the supervisor learns it from
+// its arguments (agentSupervisorOptions).
+func agentSemanticRuntimeEnvironment(invocation map[string]string, artifactDigest string) map[string]string {
+	environment := make(map[string]string, len(invocation)+5)
+	for key, value := range invocation {
+		environment[key] = value
+	}
+	environment["EXEC_ARTIFACT_DIGEST"] = artifactDigest
+	environment["EXEC_WORK_DIR"] = executionRuntimeWorkDir
+	environment["SERVICE_ID"] = "execution"
+	environment["HOME"] = executionRuntimeHomeDir
+	environment["TMPDIR"] = executionRuntimeTemporaryDir
+	return environment
+}
+
+// agentStartAllowance is how much longer than its time limit Nomad lets a run
+// on the agent profile exist. Nomad counts from the allocation's creation, so
+// it covers pulling the image and preparing the run's folders, and the
+// supervisor stops the workload well before Nomad does.
+const agentStartAllowance = 600 * time.Second
+
+// resolvedJobEnvelopeForProfile returns the job settings of a run on profile:
+// those of defaultResolvedJobEnvelope, and on the agent profile also the
+// agent container.
+func resolvedJobEnvelopeForProfile(profile executionRuntimeProfile) resolvedJobEnvelope {
+	envelope := defaultResolvedJobEnvelope()
+	if profile.agent != nil {
+		envelope.agentContainer = resolvedAgentContainer{
+			selected:            true,
+			processLimit:        profile.agent.maxProcesses,
+			temporaryFilesBytes: int64(profile.agent.memoryMB) << 20 / 2,
+			maxRunDuration:      int64(time.Duration(profile.agent.timeoutSeconds)*time.Second + agentStartAllowance),
+		}
+	}
+	return envelope
+}
+
 func defaultResolvedJobEnvelope() resolvedJobEnvelope {
 	return resolvedJobEnvelope{
 		jobType:         "batch",
@@ -717,33 +819,40 @@ func newResolvedRunProjection(plan resolvedExecutionPlan, host hostMaterializati
 	environment[platformStateOwnerGIDEnvKey] = strconv.Itoa(host.owner.GID)
 	environment[platformStateOwnerSchemaEnvKey] = platformStateOwnerSchema
 	environment["EXEC_RUN_ID"] = locator.RunID
-	environment[layout.runtimeIdentity.endpointEnvKey] = layout.runtimeIdentity.endpointURI
+	mountInputs := resolvedRuntimeMountInputs{}
 	networkMode := "none"
-	if plan.networkAccess {
-		networkMode = "bridge"
+	if plan.authority.withoutIdentity {
+		// No endpoint, no identity workspace and no SPIRE folder. And no
+		// network: until WI-4 the only one there is reaches the workload-zone
+		// Vault, so whatever the plan says, this run stays off it.
+		layout.runtimeIdentity = runtimeIdentityHandoff{}
+	} else {
+		environment[layout.runtimeIdentity.endpointEnvKey] = layout.runtimeIdentity.endpointURI
+		mountInputs.identityTmpfsSize = plan.runtimeIdentityTmpfsSize
+		mountInputs.spireSourceDir = host.spireSourceDir
+		if plan.networkAccess {
+			networkMode = "bridge"
+		}
 	}
 	authority := newExecutionAuthorityHandoffProjectionFromResolvedPlan(plan.authority, layout.runtimeIdentity)
 	return resolvedRunProjection{
-		runID:          locator.RunID,
-		jobID:          locator.JobID(),
-		submitter:      submitter,
-		layout:         layout,
-		runtimeCommand: copyResolvedRuntimeCommand(plan.runtimeCommand),
-		runtimeImage:   plan.runtimeProfile.image,
-		environment:    environment,
-		mounts:         copyResolvedMountPlans(plan.mounts),
-		networkMode:    networkMode,
-		resources:      plan.resources,
-		runtimeMountInputs: resolvedRuntimeMountInputs{
-			identityTmpfsSize: plan.runtimeIdentityTmpfsSize,
-			spireSourceDir:    host.spireSourceDir,
-		},
-		jobEnvelope:      copyResolvedJobEnvelope(plan.jobEnvelope),
-		datacenters:      []string{host.datacenter},
-		artifactDigest:   plan.artifactDigest,
-		derivationDigest: plan.derivationSpecDigest,
-		outputID:         plan.outputID,
-		authorityHandoff: authority,
+		runID:              locator.RunID,
+		jobID:              locator.JobID(),
+		submitter:          submitter,
+		layout:             layout,
+		runtimeCommand:     copyResolvedRuntimeCommand(plan.runtimeCommand),
+		runtimeImage:       plan.runtimeProfile.image,
+		environment:        environment,
+		mounts:             copyResolvedMountPlans(plan.mounts),
+		networkMode:        networkMode,
+		resources:          plan.resources,
+		runtimeMountInputs: mountInputs,
+		jobEnvelope:        copyResolvedJobEnvelope(plan.jobEnvelope),
+		datacenters:        []string{host.datacenter},
+		artifactDigest:     plan.artifactDigest,
+		derivationDigest:   plan.derivationSpecDigest,
+		outputID:           plan.outputID,
+		authorityHandoff:   authority,
 	}
 }
 
@@ -768,6 +877,7 @@ func (run resolvedRunProjection) nomadJobProjection(stagedMounts []stagedRuntime
 		outputID:             run.outputID,
 		authorityMetadata: executionAuthorityMetadataProjection{
 			runtimeProfileName:            run.authorityHandoff.runtimeProfileName,
+			withoutIdentity:               run.authorityHandoff.withoutIdentity,
 			workloadZoneVaultConfigDigest: run.authorityHandoff.workloadZoneVaultConfigDigest,
 		},
 	}

@@ -199,49 +199,101 @@ func buildNomadJobSpec(projection resolvedNomadJobProjection) map[string]any {
 	taskConfig["mounts"] = projection.layout.runtimeMountSpecs(projection.runtimeMountInputs, projection.stagedMounts)
 	taskConfig["network_mode"] = projection.networkMode
 
-	return map[string]any{
-		"Job": map[string]any{
-			"ID":          projection.jobID,
-			"Name":        projection.jobID,
-			"Namespace":   nomadSubmitNamespace,
-			"Meta":        jobMeta,
-			"Type":        projection.jobEnvelope.jobType,
-			"Datacenters": copyStringSlice(projection.datacenters),
-			"TaskGroups": []any{
-				map[string]any{
-					"Name":  projection.jobEnvelope.groupName,
-					"Count": projection.jobEnvelope.groupCount,
-					"RestartPolicy": map[string]any{
-						"Attempts": projection.jobEnvelope.restartPolicy.attempts,
-						"Mode":     projection.jobEnvelope.restartPolicy.mode,
-						"Interval": projection.jobEnvelope.restartPolicy.interval,
-						"Delay":    projection.jobEnvelope.restartPolicy.delay,
-					},
-					"ReschedulePolicy": map[string]any{
-						"Attempts":      projection.jobEnvelope.reschedulePolicy.attempts,
-						"Unlimited":     projection.jobEnvelope.reschedulePolicy.unlimited,
-						"Delay":         projection.jobEnvelope.reschedulePolicy.delay,
-						"DelayFunction": projection.jobEnvelope.reschedulePolicy.delayFunction,
-						"MaxDelay":      projection.jobEnvelope.reschedulePolicy.maxDelay,
-					},
-					"Tasks": []any{
-						map[string]any{
-							"Name":   projection.jobEnvelope.taskName,
-							"Driver": projection.jobEnvelope.driver,
-							"User":   projection.jobEnvelope.user,
-							"Config": taskConfig,
-							"Env":    copyStringMap(projection.environment),
-							"Resources": map[string]any{
-								"CPU":      projection.resources.cpu,
-								"MemoryMB": projection.resources.memoryMB,
-							},
-							"Meta": nomadTaskMeta(projection),
-						},
-					},
-				},
-			},
+	task := map[string]any{
+		"Name":   projection.jobEnvelope.taskName,
+		"Driver": projection.jobEnvelope.driver,
+		"User":   projection.jobEnvelope.user,
+		"Config": taskConfig,
+		"Env":    copyStringMap(projection.environment),
+		"Resources": map[string]any{
+			"CPU":      projection.resources.cpu,
+			"MemoryMB": projection.resources.memoryMB,
 		},
+		"Meta": nomadTaskMeta(projection),
 	}
+	group := map[string]any{
+		"Name":  projection.jobEnvelope.groupName,
+		"Count": projection.jobEnvelope.groupCount,
+		"RestartPolicy": map[string]any{
+			"Attempts": projection.jobEnvelope.restartPolicy.attempts,
+			"Mode":     projection.jobEnvelope.restartPolicy.mode,
+			"Interval": projection.jobEnvelope.restartPolicy.interval,
+			"Delay":    projection.jobEnvelope.restartPolicy.delay,
+		},
+		"ReschedulePolicy": map[string]any{
+			"Attempts":      projection.jobEnvelope.reschedulePolicy.attempts,
+			"Unlimited":     projection.jobEnvelope.reschedulePolicy.unlimited,
+			"Delay":         projection.jobEnvelope.reschedulePolicy.delay,
+			"DelayFunction": projection.jobEnvelope.reschedulePolicy.delayFunction,
+			"MaxDelay":      projection.jobEnvelope.reschedulePolicy.maxDelay,
+		},
+		"Tasks": []any{task},
+	}
+	job := map[string]any{
+		"ID":          projection.jobID,
+		"Name":        projection.jobID,
+		"Namespace":   nomadSubmitNamespace,
+		"Meta":        jobMeta,
+		"Type":        projection.jobEnvelope.jobType,
+		"Datacenters": copyStringSlice(projection.datacenters),
+		"TaskGroups":  []any{group},
+	}
+	if container := projection.jobEnvelope.agentContainer; container.selected {
+		applyAgentContainer(job, group, task, taskConfig, container)
+	}
+	return map[string]any{"Job": job}
+}
+
+// The least Nomad an agent run is placed on, the version every setting of
+// applyAgentContainer was checked with. Nomad's API ignores a field it does
+// not know, so an older Nomad could start the run without its time limit.
+// The constraint is one every Nomad knows, and an older one never places the
+// run.
+const agentMinimumNomadVersion = "2.1.1"
+
+// applyAgentContainer writes the agent container into the parts of a run's
+// job (contracts.md section 6, agent runtime profile). Only a run on the
+// agent profile gets it.
+func applyAgentContainer(job map[string]any, group map[string]any, task map[string]any, taskConfig map[string]any, container resolvedAgentContainer) {
+	job["Constraints"] = []any{
+		map[string]any{"LTarget": "${attr.nomad.version}", "Operand": "semver", "RTarget": ">= " + agentMinimumNomadVersion},
+	}
+	// Nomad kills the run at this age even when the supervisor does not.
+	group["MaxRunDuration"] = container.maxRunDuration
+	task["LogConfig"] = map[string]any{"MaxFiles": 10, "MaxFileSizeMB": 10}
+
+	// The supervisor takes the place of the image's entrypoint, and the
+	// image's health check is off, so no program of the image runs as root.
+	taskConfig["entrypoint"] = []any{taskConfig["command"]}
+	delete(taskConfig, "command")
+	taskConfig["healthchecks"] = map[string]any{"disable": true}
+
+	taskConfig["readonly_rootfs"] = true
+	// The supervisor needs these as root to prepare the run's folders (chown,
+	// dac_override, fowner), to start the workload as its own user without
+	// privileges (setgid, setuid, setpcap) and to stop it (kill). The
+	// workload has none.
+	taskConfig["cap_drop"] = []string{"all"}
+	taskConfig["cap_add"] = []string{"chown", "dac_override", "fowner", "kill", "setgid", "setpcap", "setuid"}
+	taskConfig["pids_limit"] = container.processLimit
+	taskConfig["cpu_hard_limit"] = true
+	// An init process reaps finished background processes, which would
+	// otherwise count toward the process limit until the run ends.
+	taskConfig["init"] = true
+	taskConfig["logging"] = map[string]any{
+		"type":   "json-file",
+		"config": map[string]any{"max-file": "2", "max-size": "2m"},
+	}
+	mounts, _ := taskConfig["mounts"].([]any)
+	taskConfig["mounts"] = append(mounts, map[string]any{
+		"type":     "tmpfs",
+		"target":   "/tmp",
+		"readonly": false,
+		"tmpfs_options": map[string]any{
+			"size": container.temporaryFilesBytes,
+			"mode": 0o1777,
+		},
+	})
 }
 
 // nomadTaskMetaMountArtifactDigestsKey names the task meta key that holds a

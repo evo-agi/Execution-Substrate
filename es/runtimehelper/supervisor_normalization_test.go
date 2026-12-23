@@ -179,7 +179,7 @@ func TestPrepareActiveWorkloadVisibilityMakesRunRootTraversableAndTrustFilesRead
 	t.Setenv("VAULT_CACERT", filepath.Join(platformDir, "workload-vault-ca.pem"))
 	t.Setenv("SSL_CERT_FILE", filepath.Join(platformDir, "workload-ca-bundle.pem"))
 
-	if err := prepareActiveWorkloadVisibility(cfg.workDir, platformDir); err != nil {
+	if err := prepareActiveWorkloadVisibility(cfg.workDir, platformDir, true); err != nil {
 		t.Fatalf("prepare active workload visibility: %v", err)
 	}
 
@@ -221,7 +221,7 @@ func TestPrepareActiveWorkloadVisibilityFailsWhenTrustPathEscapesPlatformDir(t *
 	cfg, platformDir := newPostWorkloadNormalizationFixture(t, runID)
 	t.Setenv("VAULT_CACERT", filepath.Join(filepath.Dir(platformDir), "not-under-platform.pem"))
 
-	err := prepareActiveWorkloadVisibility(cfg.workDir, platformDir)
+	err := prepareActiveWorkloadVisibility(cfg.workDir, platformDir, true)
 	if err == nil || !strings.Contains(err.Error(), "VAULT_CACERT must remain under") {
 		t.Fatalf("expected trust path escape to fail closed, got %v", err)
 	}

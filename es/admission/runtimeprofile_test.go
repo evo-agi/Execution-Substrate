@@ -22,7 +22,7 @@ func TestResolveExecutionRuntimeProfileKeepsDefaultWhenAnnotationAbsentOrBlank(t
 		"blank":          {runtimeProfileAnnotationKey: "   "},
 	} {
 		t.Run(name, func(t *testing.T) {
-			profile, err := resolveExecutionRuntimeProfile(cfg, PrepareRequest{Invocation: ArtifactInvocation{Annotations: annotations}})
+			profile, err := resolveExecutionRuntimeProfile(cfg, PrepareRequest{Invocation: ArtifactInvocation{Annotations: annotations}}, preparedArtifact{})
 			if err != nil {
 				t.Fatalf("expected the default profile to resolve, got %+v", err)
 			}
@@ -48,7 +48,7 @@ func TestResolveExecutionRuntimeProfileRefusesEveryNamedProfile(t *testing.T) {
 			t.Run(spelling, func(t *testing.T) {
 				profile, err := resolveExecutionRuntimeProfile(cfg, PrepareRequest{Invocation: ArtifactInvocation{
 					Annotations: map[string]string{runtimeProfileAnnotationKey: spelling},
-				}})
+				}}, preparedArtifact{})
 				if profile != (executionRuntimeProfile{}) {
 					t.Fatalf("a refused request still resolved %+v", profile)
 				}

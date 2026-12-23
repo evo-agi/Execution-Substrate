@@ -369,6 +369,11 @@ func (c *nomadClient) fetchAllocation(ctx context.Context, allocationID string) 
 	}
 }
 
+// maximumLogBytes is the most stdout ES returns for a run (contracts.md
+// section 8). It is below what Nomad always keeps of a longer log, so a log
+// whose start Nomad has dropped is over it.
+const maximumLogBytes = 64 << 20
+
 func (c *nomadClient) fetchTaskLogs(ctx context.Context, allocationID string, taskName string) ([]byte, *Error) {
 	query := url.Values{}
 	query.Set("task", taskName)
@@ -386,9 +391,16 @@ func (c *nomadClient) fetchTaskLogs(ctx context.Context, allocationID string, ta
 
 	switch response.StatusCode {
 	case http.StatusOK:
-		payload, readErr := io.ReadAll(response.Body)
+		payload, readErr := io.ReadAll(io.LimitReader(response.Body, maximumLogBytes+1))
 		if readErr != nil {
 			return nil, nomadUnavailableError("execution logs read failed")
+		}
+		if len(payload) > maximumLogBytes {
+			return nil, &Error{
+				Status:  http.StatusConflict,
+				Code:    codeLogsTooLarge,
+				Message: "the run's logs are over 64 MiB: print less, or write the output to /execution/run/result",
+			}
 		}
 		return payload, nil
 	case http.StatusNotFound:
