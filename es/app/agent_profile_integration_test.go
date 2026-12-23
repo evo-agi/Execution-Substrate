@@ -262,20 +262,8 @@ func TestAgentRunOnRealNomadAndDocker(t *testing.T) {
 // supervisor the way an agent run does, as root in a container, where the
 // container breaks one of the promises made to such a run.
 func TestSupervisorStartsNothingInAContainerThatIsNotCutOff(t *testing.T) {
-	requireHealthyDockerDaemon(t)
-	rootDir := newExecutionWorkspaceTempDir(t, "es-supervisor-")
-	platformDir := filepath.Join(rootDir, "run", "platform")
-	stagedDir := filepath.Join(rootDir, "staged")
-	for _, dir := range []string{platformDir, stagedDir} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	supervisor := buildRuntimeSupportBinary(t, platformDir)
 	const workloadRan = "THE WORKLOAD RAN"
-	if err := os.WriteFile(filepath.Join(stagedDir, "artifact.tar.gz"), buildArchiveFromScript(t, "#!/bin/sh\necho "+workloadRan+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	container := newSupervisorContainer(t, "#!/bin/sh\necho "+workloadRan+"\n")
 
 	for _, test := range []struct {
 		name string
@@ -292,24 +280,7 @@ func TestSupervisorStartsNothingInAContainerThatIsNotCutOff(t *testing.T) {
 		{"folder of the workload user", []string{"--tmpfs", "/secrets:uid=10000"}, "close directory to workload: /secrets belongs to the workload user 10000"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			arguments := append([]string{
-				"run", "--rm", "--network", "none", "--user", "0:0",
-				"--entrypoint", "/execution/run/platform/" + filepath.Base(supervisor),
-				"--volume", filepath.Join(rootDir, "run") + ":/execution/run",
-				"--volume", stagedDir + ":/execution/staged:ro",
-				"--env", "EXEC_RUN_ID=run-0123456789abcdef",
-				"--env", "EXEC_PLATFORM_STATE_OWNER_SCHEMA=v1",
-				"--env", "EXEC_PLATFORM_STATE_OWNER_UID=" + strconv.Itoa(os.Geteuid()),
-				"--env", "EXEC_PLATFORM_STATE_OWNER_GID=" + strconv.Itoa(os.Getegid()),
-			}, test.options...)
-			arguments = append(arguments, "alpine:3.20",
-				"supervisor",
-				"--payload-archive", "/execution/staged/artifact.tar.gz",
-				"--work-dir", "/execution/run/work",
-				"--result-dir", "/execution/run/result",
-				"--entrypoint", "/execution/run/work/entrypoint",
-				"--no-identity", "--closed-dir", "/secrets", "--")
-			output, err := exec.Command("docker", arguments...).CombinedOutput()
+			output, err := container.command(test.options...).CombinedOutput()
 			if ran := strings.Contains(string(output), workloadRan); ran != (test.refusal == "") {
 				t.Fatalf("the workload ran = %t: %v\n%s", ran, err, output)
 			}
@@ -320,7 +291,61 @@ func TestSupervisorStartsNothingInAContainerThatIsNotCutOff(t *testing.T) {
 	}
 }
 
+// supervisorContainer starts ES's supervisor as root in a container, the way an
+// agent run does, but without Nomad.
+type supervisorContainer struct {
+	// rootDir holds the run's folder and the staged one.
+	rootDir    string
+	supervisor string
+}
+
+func newSupervisorContainer(t *testing.T, script string) supervisorContainer {
+	t.Helper()
+	requireHealthyDockerDaemon(t)
+	rootDir := newExecutionWorkspaceTempDir(t, "es-supervisor-")
+	platformDir := filepath.Join(rootDir, "run", "platform")
+	stagedDir := filepath.Join(rootDir, "staged")
+	for _, dir := range []string{platformDir, stagedDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	supervisor := buildRuntimeSupportBinary(t, platformDir)
+	if err := os.WriteFile(filepath.Join(stagedDir, "artifact.tar.gz"), buildArchiveFromScript(t, script), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return supervisorContainer{rootDir: rootDir, supervisor: "/execution/run/platform/" + filepath.Base(supervisor)}
+}
+
+// command starts the container with options of docker run.
+func (container supervisorContainer) command(options ...string) *exec.Cmd {
+	arguments := append([]string{
+		"run", "--rm", "--network", "none", "--user", "0:0",
+		"--entrypoint", container.supervisor,
+		"--volume", filepath.Join(container.rootDir, "run") + ":/execution/run",
+		"--volume", filepath.Join(container.rootDir, "staged") + ":/execution/staged:ro",
+		"--env", "EXEC_RUN_ID=run-0123456789abcdef",
+		"--env", "EXEC_PLATFORM_STATE_OWNER_SCHEMA=v1",
+		"--env", "EXEC_PLATFORM_STATE_OWNER_UID=" + strconv.Itoa(os.Geteuid()),
+		"--env", "EXEC_PLATFORM_STATE_OWNER_GID=" + strconv.Itoa(os.Getegid()),
+	}, options...)
+	return exec.Command("docker", append(arguments, "alpine:3.20",
+		"supervisor",
+		"--payload-archive", "/execution/staged/artifact.tar.gz",
+		"--work-dir", "/execution/run/work",
+		"--result-dir", "/execution/run/result",
+		"--entrypoint", "/execution/run/work/entrypoint",
+		"--no-identity", "--closed-dir", "/secrets", "--")...)
+}
+
 func submitAgentRun(t *testing.T, stack *submitStack, mode string, timeoutSeconds int) admission.SubmitResult {
+	t.Helper()
+	return submitProfileRun(t, stack, "agent/v1", mode, timeoutSeconds)
+}
+
+// submitProfileRun starts the stack's artifact on a runtime profile, "" for the
+// default one.
+func submitProfileRun(t *testing.T, stack *submitStack, profile string, mode string, timeoutSeconds int) admission.SubmitResult {
 	t.Helper()
 	response := submitExecutionRequest(t, stack, mustMarshalJSON(t, admission.PrepareRequest{
 		SchemaVersion: "v1",
@@ -330,7 +355,7 @@ func submitAgentRun(t *testing.T, stack *submitStack, mode string, timeoutSecond
 			DerivationSpecDigest: stack.derivationSpecDigest,
 			OutputID:             stack.outputID,
 			Env:                  map[string]string{"APP_MODE": mode},
-			Annotations:          map[string]string{"execution_substrate.runtime_profile": "agent/v1"},
+			Annotations:          map[string]string{"execution_substrate.runtime_profile": profile},
 		},
 		Mode:           admission.ExecutionModeAsync,
 		TimeoutSeconds: timeoutSeconds,

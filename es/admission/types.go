@@ -168,7 +168,10 @@ type ExecutionCancelResult struct {
 
 type ExecutionLogsResult struct {
 	OutcomeEvidence ExecutionOutcomeEvidence
-	Payload         []byte
+	// Complete says that Payload is everything the run printed. It is false
+	// when ES cannot tell.
+	Complete bool
+	Payload  []byte
 }
 
 type ExecutionResultBundle struct {

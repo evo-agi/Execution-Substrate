@@ -1811,6 +1811,7 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 				"es/admission/results.go:Service.readRetainedResultPair":           1,
 				"es/admission/results.go:Service.reconcileRetainedResultArtifacts": 1,
 				"es/admission/results.go:Service.retainTerminalResultWithHooks":    1,
+				"es/admission/run_log.go:Service.readStdoutRecordContent":          1,
 				"es/admission/submit.go:Service.Submit":                            1,
 			},
 		},
@@ -1829,6 +1830,7 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			functionName: "openStagingTreeFromQualifiedRoot",
 			want: map[string]int{
 				"es/admission/results.go:Service.retainTerminalResultWithHooks": 1,
+				"es/admission/run_log.go:Service.readStdoutRecordContent":       1,
 				"es/admission/staging_custody.go:openStagingTree":               1,
 			},
 		},
@@ -1889,7 +1891,10 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			label:        "qualified staging descriptor duplication",
 			receiverName: "qualifiedExecutionRoots",
 			functionName: "duplicateStagingQualifiedDirectory",
-			want:         map[string]int{"es/admission/results.go:Service.retainTerminalResultWithHooks": 1},
+			want: map[string]int{
+				"es/admission/results.go:Service.retainTerminalResultWithHooks": 1,
+				"es/admission/run_log.go:Service.readStdoutRecordContent":       1,
+			},
 		},
 		{
 			label:        "qualified results descriptor duplication",

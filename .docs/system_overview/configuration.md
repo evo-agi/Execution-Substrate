@@ -536,7 +536,8 @@ changes only a single-segment `operator` entry, which it turns into
   - Today's grants, written by the example configurations,
     `scripts/72_supported_local_setup.sh` and the Remote Alpha ES upgrade
     (`scripts/internal/remote_alpha_upgrade_es.py migrate-config`), give the
-    lane `unrestricted` to `static-script` runs on both runtime profiles,
+    lane `unrestricted` to `static-script` runs on `static-script/default`
+    and `control-plane-normal-shell/v1`, and none to runs on `agent/v1`,
     for each `<prefix>` in `authorization.allowed_spiffe_path_prefixes`,
     where `spiffe://execution.internal/<prefix>` is both the publisher and
     the caller, signed with the provenance key. A prefix whose first segment

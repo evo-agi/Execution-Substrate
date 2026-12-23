@@ -491,8 +491,9 @@ document. Job lookup remains unbounded but one-document because no rule bounds
 Nomad's echo of the job: caller-environment aggregates are bounded by the
 256 KiB `:prepare` and `:submit` request body, but the echo also carries ES's
 own job fields and environment entries. Successful authenticated public Logs
-are opaque workload bytes of at most 64 MiB, and a longer log is refused, never
-cut (contracts.md section 8). The private
+are opaque workload bytes of at most 64 MiB. A longer log, or an incomplete one
+of a run that has ended, is refused unless the caller allows it, and is then
+marked as incomplete (contracts.md section 8). The private
 `preparedAdmission` aggregate gains fixed ordinary-formatting redaction and
 ordinary `{}` JSON, and a second complete source-distinct direct literal golden
 covers the `control-plane-normal-shell/v1` provider job and handoff as ES

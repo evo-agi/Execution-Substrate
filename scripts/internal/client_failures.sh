@@ -138,7 +138,7 @@ client_next_step_for_category() {
   local category=$1
   local phase=${2:-}
   # An optional cause narrows a category whose advice depends on its code:
-  # the HTTP service code logs_unavailable, logs_too_large or
+  # the HTTP service code logs_unavailable, logs_incomplete, logs_too_large or
   # result_too_large, or curl_certificate_verify.
   local cause=${3:-}
   local reference
@@ -170,6 +170,8 @@ client_next_step_for_category() {
     "$(client_category_execution)")
       if [[ "${cause}" == "logs_too_large" || "${cause}" == "result_too_large" ]]; then
         printf '%s\n' "The run's output is over a limit of ES, so asking again gives the same answer: run it again with less output, as the message says. The files of a result that is too large are still in the host staging folder execution.staging_root_dir/<run_id>. ${diagnostics} ${reference}"
+      elif [[ "${cause}" == "logs_incomplete" ]]; then
+        printf '%s\n' "ES cannot show that the run's log is complete, and asking again gives the same answer. To see what there is of it, request /v1/executions/<run_id>/logs?allow_incomplete=true; to get all of it, run the work again with less output, or write the output to /execution/run/result. ${diagnostics} ${reference}"
       else
         printf '%s\n' "Inspect lifecycle status/logs for the run. Every post-claim outcome retains host staging under execution.staging_root_dir/<run_id>, including successful, failed, canceled, lost, and ambiguous outcomes. ${diagnostics} ${reference}"
       fi
@@ -428,7 +430,7 @@ client_category_for_http_failure() {
     network_access_not_granted|workload_identity_not_granted|destructive_shell_command_denied|configured_static_script_content_denied)
       client_category_policy
       ;;
-    logs_too_large|result_too_large)
+    logs_incomplete|logs_too_large|result_too_large)
       client_category_execution
       ;;
     workload_zone_vault_unavailable)

@@ -213,7 +213,8 @@ Those absences are current facts, not design commitments.
   aggregates are bounded by the 256 KiB `:prepare` and `:submit` request body,
   but the echo also carries ES's own job fields and environment entries.
   Successful authenticated public Logs are opaque workload output of at most
-  64 MiB, and ES refuses a longer log rather than cutting it. ES selects no
+  64 MiB. ES refuses a longer or an incomplete log of a run that has ended
+  unless the caller allows an incomplete one, and then says so. ES selects no
   universal provider-response limit.
 - `preparedAdmission` embeds the existing private formatter marker first. Its
   ordinary formatting and formatted standard-library logging are fixed to

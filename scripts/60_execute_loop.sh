@@ -858,10 +858,22 @@ while true; do
       LOGS_AVAILABLE="true"
       ;;
     409)
-      if [[ "${LOGS_AVAILABLE}" != "true" ]]; then
-        sleep "${POLL_INTERVAL_SECONDS}"
-        continue
-      fi
+      case "$(client_response_error_code "${logs_response_path}")" in
+        logs_incomplete|logs_too_large)
+          # Asking again gives the same answer. A run that failed is reported
+          # as that, below.
+          if [[ "${EXIT_CODE_JSON}" == "0" ]]; then
+            write_phase_http_error "logs" "${logs_http}" "${logs_response_path}" "execution logs refused"
+          fi
+          ;;
+        *)
+          # What logs.txt holds from while the run went on is not the whole log.
+          if [[ "${LOGS_AVAILABLE}" != "true" || "${EXIT_CODE_JSON}" == "0" ]]; then
+            sleep "${POLL_INTERVAL_SECONDS}"
+            continue
+          fi
+          ;;
+      esac
       ;;
     404)
       write_phase_http_error "logs" "${logs_http}" "${logs_response_path}" "execution logs not found"
