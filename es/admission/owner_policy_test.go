@@ -295,6 +295,14 @@ func TestTheOwnersRulesAreAskedAboutEachMount(t *testing.T) {
 	}
 }
 
+// A Service that has no policy permits nothing. NewService makes none.
+func TestAServiceWithoutAnOwnerPolicyPermitsNothing(t *testing.T) {
+	run := ownerpolicy.Run{Caller: testGrantCaller, Package: ownerpolicy.Package{Digest: labeledDigest("ab")}}
+	service := &Service{}
+	assertAdmissionError(t, service.permitRun(context.Background(), run, true, "unrestricted"), http.StatusForbidden, codeOwnerPolicyRefused)
+	assertAdmissionError(t, service.permitMount(context.Background(), run, run.Package, "/execution/mounts/data"), http.StatusForbidden, codeOwnerPolicyRefused)
+}
+
 // An entry names the first rules that permitted an effect and counts the rest.
 func TestTheRecordNamesEightRulesAndCountsTheRest(t *testing.T) {
 	for _, count := range []int{controlstate.MaxDecisionRules, controlstate.MaxDecisionRules + 1, controlstate.MaxDecisionRules + 5} {

@@ -49,15 +49,32 @@ func TestStaticScriptPayloadCheckAgreesWithTheRuntime(t *testing.T) {
 
 func TestStaticScriptPayloadCheckRefusesWhatIsNoStaticScript(t *testing.T) {
 	script := []byte(testScript)
+	// cutOff is an archive of two entries whose tar stream ends after length
+	// bytes. The headers are at 0 and 1024, each 512 bytes long.
+	cutOff := func(length int) []byte {
+		decoded, err := testcorpus.Tar([]testcorpus.Entry{{Name: "entrypoint", Body: script}, {Name: "late", Body: script}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, err := testcorpus.Gzip(decoded[:length])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return payload
+	}
 	for name, test := range map[string]struct {
 		payload []byte
 		want    string
 	}{
-		"empty":                {nil, "it is 0 bytes long"},
-		"too long":             {make([]byte, maxStaticScriptPayloadBytes+1), "it is 262145 bytes long"},
-		"no archive":           {[]byte("not a static-script archive"), "open the archive"},
-		"path out of the root": {buildStaticScriptArchive(t, map[string][]byte{"../entrypoint": script}), ""},
-		"no entrypoint":        {buildStaticScriptArchive(t, map[string][]byte{"other.sh": script}), "the archive has no entrypoint"},
+		"empty":                        {nil, "it is 0 bytes long"},
+		"too long":                     {make([]byte, maxStaticScriptPayloadBytes+1), "it is 262145 bytes long"},
+		"no archive":                   {[]byte("not a static-script archive"), "open the archive"},
+		"path out of the root":         {buildStaticScriptArchive(t, map[string][]byte{"../entrypoint": script}), ""},
+		"no archive of the most bytes": {make([]byte, 256<<10), "open the archive"},
+		"cut off in a header":          {cutOff(1024 + 100), "read the archive"},
+		"cut off in the entrypoint":    {cutOff(512 + 10), "read the entrypoint"},
+		"cut off in another entry":     {cutOff(1536 + 10), "read an entry of the archive"},
+		"no entrypoint":                {buildStaticScriptArchive(t, map[string][]byte{"other.sh": script}), "the archive has no entrypoint"},
 		"entrypoint not at the top": {buildStaticScriptArchive(t, map[string][]byte{"bin/entrypoint": script}),
 			"the archive has no entrypoint"},
 		"entrypoint not UTF-8": {buildStaticScriptArchive(t, map[string][]byte{"entrypoint": []byte("echo \xff")}),
