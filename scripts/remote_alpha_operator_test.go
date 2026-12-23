@@ -1729,8 +1729,18 @@ func TestRemoteAlphaOperatorSSHTargetValidationRejectsUnsafeShapesBeforeContact(
 		{"es governance status", []string{"recovery-session", "es-governance-tls-status", "--ssh-target", "TARGET", "--interactive-tty"}},
 		{"grammar diagnostic", []string{"recovery-session", "es-governance-tls-grammar-diagnostic", "--ssh-target", "TARGET", "--interactive-tty"}},
 	}
+	routeErrors := map[string]string{
+		"vault unseal":          "vault-unseal-existing --ssh-target must be a single SSH target",
+		"vault reset":           "vault-reset-disposable --ssh-target must be a single SSH target",
+		"workload bootstrap":    "vault-workload-auth-bootstrap --ssh-target must be a single SSH target",
+		"operator healthcheck":  "es-service-tls --ssh-target must be a single SSH target",
+		"noninteractive status": "noninteractive --ssh-target must be a single SSH target",
+		"es service status":     "es-service-tls-status --ssh-target must be a single SSH target",
+		"es governance status":  "es-governance-tls-status --ssh-target must be a single SSH target",
+		"grammar diagnostic":    "es-governance-tls-grammar-diagnostic --ssh-target must be a single SSH target",
+	}
 	for _, route := range routes {
-		for _, target := range []string{"host extra", "host`id`", "host$(id)", "host;id", "host|id"} {
+		for _, target := range []string{"host extra", "host`id`", "host$(id)", "host;id", "host|id", "host&id", "host<id", "host>id", "-oProxyCommand=id"} {
 			t.Run(route.name+"/"+target, func(t *testing.T) {
 				t.Parallel()
 				args := append([]string{}, route.args...)
@@ -1740,9 +1750,10 @@ func TestRemoteAlphaOperatorSSHTargetValidationRejectsUnsafeShapesBeforeContact(
 					}
 				}
 				stdout, stderr, err := runRemoteAlphaOperatorScriptWithHostShims(t, remoteAlphaOperatorScriptPath(), args...)
+				t.Logf("target refusal: %s", strings.TrimSpace(stderr))
 				exit, ok := err.(*exec.ExitError)
-				if !ok || exit.ExitCode() != 2 || stdout != "" || !strings.Contains(stderr, "must be a single SSH target") {
-					t.Fatalf("unsafe target was accepted or misreported: exit=%v stdout=%q stderr=%q", err, stdout, stderr)
+				if !ok || exit.ExitCode() != 2 || stdout != "" || !strings.Contains(stderr, routeErrors[route.name]) {
+					t.Fatalf("unsafe target was accepted or misreported: exit=%v stdout=%q", err, stdout)
 				}
 			})
 		}
