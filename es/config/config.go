@@ -118,9 +118,9 @@ const (
 )
 
 const (
-	MaxConfiguredStaticScriptLiteralDenyEntries      = 32
-	MaxConfiguredStaticScriptLiteralDenyLiteralBytes = 256
-	MaxConfiguredStaticScriptLiteralDenyEntryIDBytes = 64
+	maxConfiguredStaticScriptLiteralDenyEntries      = 32
+	maxConfiguredStaticScriptLiteralDenyLiteralBytes = 256
+	maxConfiguredStaticScriptLiteralDenyEntryIDBytes = 64
 )
 
 type ConfiguredStaticScriptLiteralDenyPolicyConfig struct {
@@ -513,8 +513,8 @@ func (c ConfiguredStaticScriptLiteralDenyPolicyConfig) Validate(field string) er
 		return fmt.Errorf("%s.mode must be disabled or enforce", field)
 	}
 
-	if len(c.Entries) > MaxConfiguredStaticScriptLiteralDenyEntries {
-		return fmt.Errorf("%s.entries must not contain more than %d entries", field, MaxConfiguredStaticScriptLiteralDenyEntries)
+	if len(c.Entries) > maxConfiguredStaticScriptLiteralDenyEntries {
+		return fmt.Errorf("%s.entries must not contain more than %d entries", field, maxConfiguredStaticScriptLiteralDenyEntries)
 	}
 	if ConfiguredStaticScriptLiteralDenyPolicyMode(mode) == ConfiguredStaticScriptLiteralDenyModeEnforce && len(c.Entries) == 0 {
 		return fmt.Errorf("%s.entries is required when mode is enforce", field)
@@ -547,8 +547,8 @@ func (e ConfiguredStaticScriptLiteralDenyEntryConfig) Validate(field string) err
 	if e.Literal == "" || strings.TrimSpace(e.Literal) == "" {
 		return fmt.Errorf("%s.literal must be non-empty printable text", field)
 	}
-	if len(e.Literal) > MaxConfiguredStaticScriptLiteralDenyLiteralBytes {
-		return fmt.Errorf("%s.literal must not exceed %d bytes", field, MaxConfiguredStaticScriptLiteralDenyLiteralBytes)
+	if len(e.Literal) > maxConfiguredStaticScriptLiteralDenyLiteralBytes {
+		return fmt.Errorf("%s.literal must not exceed %d bytes", field, maxConfiguredStaticScriptLiteralDenyLiteralBytes)
 	}
 	if !utf8.ValidString(e.Literal) {
 		return fmt.Errorf("%s.literal must be valid UTF-8 text", field)
@@ -572,8 +572,8 @@ func validateConfiguredStaticScriptLiteralDenyEntryID(field string, id string) e
 	if id != strings.TrimSpace(id) {
 		return fmt.Errorf("%s must not contain leading or trailing whitespace", field)
 	}
-	if len(id) > MaxConfiguredStaticScriptLiteralDenyEntryIDBytes {
-		return fmt.Errorf("%s must not exceed %d bytes", field, MaxConfiguredStaticScriptLiteralDenyEntryIDBytes)
+	if len(id) > maxConfiguredStaticScriptLiteralDenyEntryIDBytes {
+		return fmt.Errorf("%s must not exceed %d bytes", field, maxConfiguredStaticScriptLiteralDenyEntryIDBytes)
 	}
 	if !isConfiguredStaticScriptLiteralDenyEntryIDAlnum(id[0]) || !isConfiguredStaticScriptLiteralDenyEntryIDAlnum(id[len(id)-1]) {
 		return fmt.Errorf("%s must start and end with an ASCII letter or digit", field)

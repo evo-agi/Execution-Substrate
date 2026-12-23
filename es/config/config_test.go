@@ -518,7 +518,7 @@ func TestAdmissionPolicyConfigValidateRejectsDuplicateEntryIDs(t *testing.T) {
 
 func TestAdmissionPolicyConfigValidateRejectsOversizedLiteralWithoutEchoingValue(t *testing.T) {
 	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-	unsafeLiteral := "ES_PRIVATE_MARKER_" + strings.Repeat("X", MaxConfiguredStaticScriptLiteralDenyLiteralBytes+1)
+	unsafeLiteral := "ES_PRIVATE_MARKER_" + strings.Repeat("X", maxConfiguredStaticScriptLiteralDenyLiteralBytes+1)
 	cfg.Entries[0].Literal = unsafeLiteral
 
 	err := cfg.Validate("admission_policy.configured_static_script_literal_deny")
@@ -563,7 +563,7 @@ func TestAdmissionPolicyConfigValidateRejectsWhitespaceOnlyLiteral(t *testing.T)
 
 func TestAdmissionPolicyConfigValidateRejectsTooManyEntries(t *testing.T) {
 	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-	for len(cfg.Entries) <= MaxConfiguredStaticScriptLiteralDenyEntries {
+	for len(cfg.Entries) <= maxConfiguredStaticScriptLiteralDenyEntries {
 		cfg.Entries = append(cfg.Entries, ConfiguredStaticScriptLiteralDenyEntryConfig{
 			ID:         "marker-extra",
 			InputClass: ConfiguredStaticScriptLiteralDenyInputClassStaticScriptPayloadText,
