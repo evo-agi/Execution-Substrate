@@ -456,7 +456,20 @@ func TestRemoteAlphaIdentityServicesOffPutsTheUnitFileBack(t *testing.T) {
 
 func TestRemoteAlphaIdentityServicesStatus(t *testing.T) {
 	b := newIdentityServicesBox(t)
-	b.services("status").expect(t, 0, "on")
+	config := string(spireAgentHelperRead(t, b.esConfig))
+	for text, want := range map[string]string{
+		config: "no ES run uses them",
+		`{"execution": {"spire_workload_api_socket_path": "/run/spire/sockets/agent.sock"}}`: "ES's runs use them",
+		"{": b.esConfig + " is not an ES configuration",
+	} {
+		b.write(b.esConfig, text, 0o644)
+		on := b.services("status")
+		on.expect(t, 0, "on")
+		if message := identityServicesMessage(on); message != want {
+			t.Errorf("with the ES configuration %s the message is %q, want %q", text, message, want)
+		}
+	}
+	b.write(b.esConfig, config, 0o644)
 
 	// Stopped but still enabled, failed, and running but not enabled: someone
 	// or something else did that, and it is not "off".

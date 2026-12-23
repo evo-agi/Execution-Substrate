@@ -17,7 +17,7 @@ var identityServicesSection = []string{
 	"- `sudo scripts/remote_alpha_identity_services.sh off` and `sudo scripts/remote_alpha_identity_services.sh off --apply`",
 	"- `sudo scripts/remote_alpha_identity_services.sh on` and `sudo scripts/remote_alpha_identity_services.sh on --apply`",
 	"- `--json` prints the report as JSON with schema `execution-substrate.remote-alpha.identity-services.v1`",
-	"Without `--apply`, `off` and `on` check, print their plan and change nothing. Exit status: 0 for success, a plan, or a status that is all on, all off or without any of the services; 1 for a refusal, a failure or a status that is neither; 2 for a usage error or a caller that is not root. `off` and `on` take the lock of the SPIRE agent helper, and either may run again after a failure: it does what is still missing.",
+	"Without `--apply`, `off` and `on` check, print their plan and change nothing. Exit status: 0 for success, a plan, or a status that is all on, all off or without any of the services; 1 for a refusal, a failure or a status that is neither; 2 for a usage error or a caller that is not root. When all are on, `status` also says whether ES gives its runs an identity from them. `off` and `on` take the lock of the SPIRE agent helper, and either may run again after a failure: it does what is still missing.",
 	"`off` refuses before it changes anything when:",
 	"- the ES configuration names the SPIRE agent's socket, or cannot be read: that ES still gives its runs an identity, so upgrade it first",
 	"- a running container still has a SPIRE folder mounted",

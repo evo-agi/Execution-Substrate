@@ -98,19 +98,24 @@ def main_pid(r, unit: str) -> str:
 # What must hold before the services go off
 
 
-def require_no_user(r, rep) -> None:
-    """Nothing on the box asks SPIRE for an identity: ES's configuration
-    names no SPIRE socket, and no container of an older ES still has it."""
-    L = r.L
+def es_uses_spire(L: Layout) -> bool:
+    """Whether ES's configuration names the SPIRE agent's socket, which only
+    an ES that gives its runs an identity has."""
     read = spire.read_regular_file(L.es_config)
     if read is None:
         raise Refusal(f"{L.es_config} is not there, so this helper cannot tell whether ES uses SPIRE")
     try:
         execution = json.loads(read[0])["execution"]
-        uses_spire = "spire_workload_api_socket_path" in execution
+        return "spire_workload_api_socket_path" in execution
     except (ValueError, KeyError, TypeError, RecursionError):
         raise Refusal(f"{L.es_config} is not an ES configuration") from None
-    if uses_spire:
+
+
+def require_no_user(r, rep) -> None:
+    """Nothing on the box asks SPIRE for an identity: ES's configuration
+    names no SPIRE socket, and no container of an older ES still has it."""
+    L = r.L
+    if es_uses_spire(L):
         raise Refusal(f"{L.es_config} names the SPIRE agent's socket, so ES's runs still use it; upgrade ES first with scripts/remote_alpha_upgrade_es.sh")
     rep.check("ES configuration", "ok", f"{L.es_config} names no SPIRE socket")
 
@@ -250,7 +255,11 @@ def mode_status(r, rep) -> None:
     if kinds == {"off"}:
         rep.result, rep.message = "off", f"switched off on purpose; sudo {PUBLIC_SCRIPT} on --apply switches them on"
     elif kinds == {"on"}:
-        rep.result, rep.message = "on", "no ES run uses them"
+        rep.result = "on"
+        try:
+            rep.message = "ES's runs use them" if es_uses_spire(r.L) else "no ES run uses them"
+        except Refusal as exc:
+            rep.message = str(exc)
     elif not present:
         rep.result, rep.message = "absent", "this host has neither SPIRE nor Vault"
     else:

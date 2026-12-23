@@ -7741,9 +7741,10 @@ Operator interface (run as root on the host):
 Without `--apply`, `off` and `on` check, print their plan and change nothing.
 Exit status: 0 for success, a plan, or a status that is all on, all off or
 without any of the services; 1 for a refusal, a failure or a status that is
-neither; 2 for a usage error or a caller that is not root. `off` and `on` take
-the lock of the SPIRE agent helper, and either may run again after a failure:
-it does what is still missing.
+neither; 2 for a usage error or a caller that is not root. When all are on,
+`status` also says whether ES gives its runs an identity from them. `off` and
+`on` take the lock of the SPIRE agent helper, and either may run again after a
+failure: it does what is still missing.
 
 `off` refuses before it changes anything when:
 
