@@ -653,13 +653,17 @@ func TestHostUpdatesTakesNomadsFilesBackAsRoot(t *testing.T) {
 		16, 0, 7, 0, 255, 255, 255, 255,
 		32, 0, 5, 0, 255, 255, 255, 255}
 	const setACL = "import os, sys\nos.setxattr(sys.argv[1], sys.argv[2], sys.stdin.buffer.read())"
-	for _, target := range [][2]string{{"/etc/nomad.d", "default"}, {"/etc/nomad.d", "access"}, {"/etc/nomad.d/tls", "default"}, {"/etc/nomad.d/nomad.env", "access"}, {"/opt/nomad/data", "default"}} {
-		cmd := exec.Command("python3", "-I", "-c", setACL, h.path(target[0]), "system.posix_acl_"+target[1])
+	giveACL := func(name, kind string) {
+		t.Helper()
+		cmd := exec.Command("python3", "-I", "-c", setACL, h.path(name), "system.posix_acl_"+kind)
 		cmd.Dir = h.root
 		cmd.Stdin = bytes.NewReader(acl)
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%v: %s", err, output)
 		}
+	}
+	for _, target := range [][2]string{{"/etc/nomad.d", "default"}, {"/etc/nomad.d", "access"}, {"/etc/nomad.d/tls", "default"}, {"/etc/nomad.d/nomad.env", "access"}, {"/opt/nomad/data", "default"}} {
+		giveACL(target[0], target[1])
 	}
 	// The report needs no upgrade to see them.
 	output, _, _ := h.run("check")
@@ -686,6 +690,13 @@ func TestHostUpdatesTakesNomadsFilesBackAsRoot(t *testing.T) {
 		t.Fatal(output)
 	}
 	check("after the rollback")
+	// A default ACL shows in no mode, and gives away what root puts there later.
+	giveACL("/opt/nomad/data", "default")
+	output, _, _ = h.run("check")
+	wantHostUpdates(t, output, 1, 1, "attention  someone other than root can change /opt/nomad/data, which Nomad uses as root: ")
+	if strings.Count(output, "someone other than root") != 1 {
+		t.Fatal(output)
+	}
 }
 
 // A host whose Nomad is already outside the package keeps no trace of it.
@@ -1210,7 +1221,7 @@ func TestHostUpdatesOldNomadIsBackButTheProofFails(t *testing.T) {
 			wantHostUpdates(t, output, code, 1, "host updates: failed: Nomad 2.0.0 is back; ES's jobs cannot be placed on it: /usr/bin/python3 -I -B failed: HTTP 403; "+newTokens,
 				"\nhost updates: this run stopped es: it runs again and is ready\n")
 			h.wantLog(log, append([]string{"systemctl stop es", "systemctl stop nomad"}, updatesHostRestore...)...)
-			if got := h.read(h.backup() + "/result"); got != "put back by rollback-nomad\n" || strings.Contains(output, "the rollback is complete") {
+			if got := h.read(h.backup() + "/result"); got != "put back by rollback-nomad\n" || strings.Contains(output, "the rollback is complete") || !strings.HasPrefix(h.read(unfinishedNote), `{"command": "rollback-nomad", `) {
 				t.Fatalf("result %q", got)
 			}
 		})
@@ -1626,6 +1637,8 @@ func TestHostUpdatesInstallAndRemoveWindow(t *testing.T) {
 		h.write("/fake/packages/"+missing, version, 0o644)
 	}
 	before := h.files()
+	// systemd knows the files that are there at its last reload.
+	h.write("/fake/on/daemon-reload", "#!/bin/bash\nls '"+h.path(dailyDropIn)+"' '"+h.path(windowUnit+".timer")+"' 2>/dev/null | wc -l | tr -d ' ' >'"+h.path("/fake/loaded")+"'\n", 0o755)
 	for again := range 2 {
 		// systemd remembers when an earlier installation's timer last ran, and
 		// would run the window at once to catch up.
@@ -1638,6 +1651,9 @@ func TestHostUpdatesInstallAndRemoveWindow(t *testing.T) {
 			t.Fatal(output)
 		}
 		h.wantLog(log, "systemctl daemon-reload", "systemctl enable --now execution-substrate-update-window.timer")
+		if loaded := h.read("/fake/loaded"); loaded != "2\n" {
+			t.Fatalf("systemd was told to read the files when %s were there", loaded)
+		}
 		if installed := again == 1; h.exists(windowStamp) != installed {
 			t.Fatalf("installed before: %v; the timer's own time is still there: %v", installed, !installed)
 		}
@@ -1670,6 +1686,9 @@ func TestHostUpdatesInstallAndRemoveWindow(t *testing.T) {
 		h.wantLog(log, "systemctl disable --now execution-substrate-update-window.timer", "systemctl daemon-reload")
 		if after := h.files(); after != before {
 			t.Fatalf("remove-window left\n%s\nwant\n%s", after, before)
+		}
+		if loaded := h.read("/fake/loaded"); loaded != "0\n" {
+			t.Fatalf("systemd was told to read the files when %s were still there", loaded)
 		}
 		if turn == 0 && h.read("/fake/units/execution-substrate-update-window.timer/ActiveState") != "inactive\n" {
 			t.Fatal("remove-window left the timer running")
@@ -1988,6 +2007,16 @@ func TestHostUpdatesTheNextWindowStartsOnlyWhatRan(t *testing.T) {
 	output, code, log := h.run("run-window")
 	wantHostUpdates(t, output, code, 0, "finished the run-window of 20")
 	h.wantLog(log, "systemctl start containerd", "systemctl start docker", "systemctl restart docker")
+
+	// It starts them before it asks apt, which can fail.
+	h = newUpdatesHost(t)
+	h.write(unfinishedNote, `{"command": "run-window", "since": "2026-12-27T04:00:00-05:00", "es": "ready", "running": ["docker"]}`, 0o600)
+	h.write("/fake/packages/docker.io", "29.1", 0o644)
+	h.write("/fake/apt-simulation", "Inst docker.io [29.1] (29.2 Ubuntu)\n", 0o644)
+	h.write("/fake/fails/dry-run", "no lock", 0o644)
+	output, code, log = h.run("run-window")
+	wantHostUpdates(t, output, code, 1, "no lock")
+	h.wantLog(log, "systemctl start docker", "systemctl start es")
 
 	// A second run that fails before the first is finished keeps what the
 	// first one knew.
