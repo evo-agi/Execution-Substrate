@@ -1311,7 +1311,7 @@ an archive mounted at two targets counts twice, because ES stages it twice.
 ES stages all that lies below a folder together, so it opens each folder once,
 however deep it lies, and most of the time goes to creating and syncing the
 files. 4,096 comes from a measurement: ES staged the slowest trees within these
-limits in 1 to 2 seconds on a disk that creates and syncs an empty file in 0.2
+limits in 1 to 2.5 seconds on a disk that creates and syncs an empty file in 0.2
 milliseconds. A slower disk takes longer, and when a Submit runs out of time
 there ("Error contract" below), ES refuses it and starts no run. A larger
 tree is mounted as one archive file inside the mount, which the workload
@@ -1612,7 +1612,8 @@ A Submit ends before ES has answered it in three cases:
   answer.
 - More data arrives on the connection after the request. From then on ES's HTTP
   server no longer notices that the caller leaves. Data that arrives together
-  with the end of the request does not have that effect and ends nothing.
+  with the end of the request can go unnoticed. It then ends nothing, and ES's
+  HTTP server still notices that the caller leaves.
 
 Once it has ended, ES stages no further mount entry and checks no further
 directory, reads no further trust model and sends no job to Nomad. The run root

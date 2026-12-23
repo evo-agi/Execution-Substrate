@@ -138,6 +138,8 @@ func TestUntilMoreDataEndsWhenTheCallerSendsMore(t *testing.T) {
 	sendText(t, conn, postNext[1:])
 	second := nextRequest(t, requests, "/two")
 	assertGoesOn(t, second.ctx)
+	sendText(t, conn, postNext[:1])
+	assertEndsWith(t, second.ctx, callerauth.ErrMoreData)
 	close(second.answer)
 	assertAnswer(t, reader, "/two")
 }
@@ -163,9 +165,22 @@ func TestUntilMoreDataDoesNotEndWithTheBody(t *testing.T) {
 	}
 }
 
+// A byte sent together with the end of the body can go unnoticed: Go's HTTP
+// server reads the end of a short body through its buffer, and the byte stays
+// there. It reads the end of a long body straight from the TLS connection,
+// where the byte is then the first thing it finds, and the context ends.
+func TestUntilMoreDataCanEndWithAByteSentWithTheBody(t *testing.T) {
+	requests, conn := moreDataServer(t)
+	sendText(t, conn, "POST /one HTTP/1.1\r\nHost: es\r\nContent-Length: 40000\r\n\r\n"+string(make([]byte, 40000))+"\n")
+	request := nextRequest(t, requests, "/one")
+	assertEndsWith(t, request.ctx, callerauth.ErrMoreData)
+	close(request.answer)
+	assertAnswer(t, bufio.NewReader(conn), "/one")
+}
+
 // A caller who leaves ends the context, also when it sent a byte too many
-// before: with the body, where Go's HTTP server reads it together with the
-// body and goes on watching, or after it.
+// before: with a short body, where Go's HTTP server reads it together with
+// the body and goes on watching, or after it.
 func TestUntilMoreDataEndsWhenTheCallerLeaves(t *testing.T) {
 	for name, test := range map[string]struct {
 		texts []string
