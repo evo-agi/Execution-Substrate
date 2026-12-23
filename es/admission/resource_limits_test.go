@@ -13,6 +13,7 @@ import (
 
 	arscontract "execution-substrate/ars/contract"
 	"execution-substrate/internal/contracts/runtimeconfig"
+	"execution-substrate/internal/pathtrust"
 	"golang.org/x/sys/unix"
 )
 
@@ -317,6 +318,86 @@ func TestStableLocalCaptureEnforcesExactLimitNoFollowSingleLinkAndLeafIdentity(t
 	})
 	if err == nil || !strings.Contains(err.Error(), "source") {
 		t.Fatalf("expected opened-source replacement refusal, got %v", err)
+	}
+}
+
+// Each read of a file that ES trusts holds its path to the parent-folder
+// rule, and takes the file when the rule accepts it.
+func TestEveryReadOfATrustedFileHoldsItsPathToTheRule(t *testing.T) {
+	for _, read := range []struct {
+		name string
+		file func(path string) ([]byte, error)
+	}{
+		{"environment variable SSL_CERT_FILE", readSystemCABundle},
+		{"execution.runtime_support_binary", func(path string) ([]byte, error) {
+			content, _, err := captureRuntimeSupport(path)
+			return content, err
+		}},
+	} {
+		folder := filepath.Join(physicalTestTempDir(t), "folder")
+		if err := os.Mkdir(folder, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(folder, "file")
+		if err := os.WriteFile(path, []byte("content\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		chmod := func(path string, mode os.FileMode) {
+			t.Helper()
+			if err := os.Chmod(path, mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		accepted := func(when string) {
+			t.Helper()
+			if content, err := read.file(path); err != nil || string(content) != "content\n" {
+				t.Errorf("%s, %s: got %q, %v", read.name, when, content, err)
+			}
+		}
+		refused := func(want string) {
+			t.Helper()
+			content, err := read.file(path)
+			if content != nil || !errors.As(err, new(pathtrust.Refusal)) || !strings.HasSuffix(err.Error(), want) {
+				t.Errorf("%s: got %q, %v, want a refusal that ends in %q", read.name, content, err, want)
+			}
+		}
+		accepted("as made")
+		chmod(folder, 0o770)
+		refused(folder + ", above " + read.name + ", has mode 0770: its group and others must not write it")
+		chmod(folder, 0o700)
+		chmod(path, 0o602)
+		refused(read.name + " " + path + " has mode 0602: remove its group and other write permission (chmod go-w)")
+		chmod(path, 0o600)
+		accepted("repaired")
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if content, err := read.file(path); content != nil || !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s, missing: got %q, %v", read.name, content, err)
+		}
+	}
+}
+
+// The path is judged while the file is open: whatever happens to it before
+// that is seen, and what happens later the capture itself sees.
+func TestATrustedFileIsJudgedWhileItIsOpen(t *testing.T) {
+	folder := filepath.Join(physicalTestTempDir(t), "folder")
+	if err := os.Mkdir(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := pathtrust.Path{Name: "execution.runtime_support_binary", Value: filepath.Join(folder, "file")}
+	if err := os.WriteFile(path.Value, []byte("content\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opened := false
+	content, err := captureTrustedFileWithHook(path, 100, func() {
+		opened = true
+		if err := os.Chmod(folder, 0o770); err != nil {
+			t.Error(err)
+		}
+	})
+	if !opened || content != nil || !errors.As(err, new(pathtrust.Refusal)) {
+		t.Fatalf("opened = %v, content = %q, error = %v, want a refusal", opened, content, err)
 	}
 }
 

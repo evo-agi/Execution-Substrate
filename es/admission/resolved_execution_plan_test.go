@@ -1262,7 +1262,8 @@ func TestPreSubmissionOperationalCausesUseFixedPublicMessages(t *testing.T) {
 		assertMarkerAbsentFromLogs(t)
 	})
 
-	t.Run("trust capture", func(t *testing.T) {
+	trustCapture := func(t *testing.T, systemCABundle string) {
+		t.Helper()
 		captured.Reset()
 		service, _, _ := newAdmissionTestService(t, fixture)
 		tlsFixture := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
@@ -1278,7 +1279,7 @@ func TestPreSubmissionOperationalCausesUseFixedPublicMessages(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		service.cfg.SystemCABundleFile = filepath.Join(physicalTestTempDir(t), marker, "missing-ca.pem")
+		service.cfg.SystemCABundleFile = systemCABundle
 		// ES verifies the Vault blob against its configured digest, so the
 		// configuration names the digest of the blob this case serves.
 		vaultBlobDigest := digestBytes(vaultBlob)
@@ -1304,6 +1305,50 @@ func TestPreSubmissionOperationalCausesUseFixedPublicMessages(t *testing.T) {
 		_, publicErr := service.Submit(testCallerContext(), fixture.prepareRequest())
 		assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "stage workload vault trust material failed", marker)
 		assertMarkerAbsentFromLogs(t)
+	}
+	t.Run("trust capture", func(t *testing.T) {
+		trustCapture(t, filepath.Join(physicalTestTempDir(t), marker, "missing-ca.pem"))
+	})
+
+	// ES reads these two files for every run, and holds them to the
+	// parent-folder rule each time: here another user can write the folder
+	// by the time of the submit.
+	sharedFile := func(t *testing.T) string {
+		t.Helper()
+		folder := filepath.Join(physicalTestTempDir(t), marker)
+		if err := os.Mkdir(folder, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(folder, "file")
+		if err := os.WriteFile(file, []byte("-----BEGIN CERTIFICATE-----\nsystem\n-----END CERTIFICATE-----\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(folder, 0o770); err != nil {
+			t.Fatal(err)
+		}
+		return file
+	}
+	const noLongerPasses = " no longer passes ES's check of the paths it trusts; restart ES to see what is wrong\n"
+	t.Run("CA file that others can replace", func(t *testing.T) {
+		trustCapture(t, sharedFile(t))
+		if got, want := captured.String(), "es submit refused: environment variable SSL_CERT_FILE"+noLongerPasses; got != want {
+			t.Fatalf("logged %q, want %q", got, want)
+		}
+	})
+	t.Run("support binary that others can replace", func(t *testing.T) {
+		captured.Reset()
+		service, _, _ := newAdmissionTestService(t, fixture)
+		service.cfg.Execution.RuntimeSupportBinary = sharedFile(t)
+		service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
+		service.nomadClient = newResolvedPlanNomadClient(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			t.Fatal("a support binary that others can replace reached Nomad")
+		}))
+		_, publicErr := service.Submit(testCallerContext(), fixture.prepareRequest())
+		assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "stage artifact payload failed", marker)
+		assertMarkerAbsentFromLogs(t)
+		if got, want := captured.String(), "es submit refused: execution.runtime_support_binary"+noLongerPasses; got != want {
+			t.Fatalf("logged %q, want %q", got, want)
+		}
 	})
 
 	t.Run("platform owner", func(t *testing.T) {

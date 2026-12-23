@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"execution-substrate/internal/pathtrust"
 )
 
 const (
@@ -227,9 +229,9 @@ func appendNormalizedPEMBundle(base []byte, extra []byte) []byte {
 // or, when that is empty, from the first usable one of the usual files.
 func readSystemCABundle(configured string) ([]byte, error) {
 	if configured != "" {
-		content, err := captureStableRegularFile(configured, maxSystemCABundleBytes)
+		content, err := captureTrustedFile(pathtrust.Path{Name: "environment variable SSL_CERT_FILE", Value: configured}, maxSystemCABundleBytes)
 		if err != nil {
-			return nil, fmt.Errorf("configured system CA bundle is not a stable bounded regular file: %w", err)
+			return nil, fmt.Errorf("configured system CA bundle: %w", err)
 		}
 		normalized := normalizePEMBytesForRuntimeFile(content)
 		if len(normalized) == 0 || int64(len(normalized)) > maxSystemCABundleBytes {

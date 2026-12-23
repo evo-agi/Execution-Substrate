@@ -95,6 +95,7 @@ Top-level interaction notes:
 - `internal/callerauth` is cross-cutting caller authentication shared by all five services; authorization stays in each service.
 - `internal/callerallowlist` is the cross-cutting path-prefix allowlist rule shared by ARS, AGS, and ES: which configured prefixes are valid and how a caller's path matches one. Each of those services owns its own allowlist.
 - `internal/pathtrust` is the cross-cutting startup check that ARS, AGS, EGS, and ES hold their paths to, so that only root and the service's user can replace a secret, a trust anchor, state or code it runs. Each service's `config` package lists its paths.
+- `internal/mountinfo` is the cross-cutting reader of Linux's table of mounts that `internal/pathtrust` and `es/admission` share.
 
 ## 5. Primary system flows
 

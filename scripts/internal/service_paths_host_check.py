@@ -28,6 +28,11 @@ in supported-local ES runs as root in its container and reads the files of
 the operator, who starts that container and so controls it anyway. ES does
 not judge the owner of a file there, so this check is the one that does.
 
+On Linux a bind mount is followed to its source, whose folders are held to
+the same rule, and a FUSE file system must be run by root or the service's
+user (internal/pathtrust, mounts_linux.go). The container does not see the
+host's mounts, so this check is the one that does.
+
 Exit 0: every path is accepted. Exit 1: refused, with one line on standard
 error naming what is wrong and the next action.
 """
@@ -44,6 +49,9 @@ GUIDE = '.docs/system_overview/configuration.md, "Paths a service trusts"'
 STATE_GUIDE = '.docs/system_overview/configuration.md, "state"'
 UID = re.compile(r"[0-9]{1,10}\Z", re.ASCII)
 SERVICES = ("ars", "egs", "ags", "es")
+MOUNT_TABLE = "/proc/self/mountinfo"
+FUSE = re.compile(r"fuse|fuseblk|fuse\..*", re.ASCII)
+FUSE_USER = re.compile(r"(?:^|,)user_id=([0-9]{1,10})(?=,|$)", re.ASCII)
 FOLDERS = {
     "ars": (("storage", "root_dir"), ("storage", "runtime_dir")),
     "es": (("execution", "staging_root_dir"), ("execution", "results_root_dir")),
@@ -57,11 +65,12 @@ class Refusal(Exception):
 class TrustedPath:
     """One path, what a refusal calls it, and who may own a folder above it."""
 
-    def __init__(self, name: str, value: str, folder: bool, owners: dict[int, str], guide: str = GUIDE, what: str = ""):
+    def __init__(self, name: str, value: str, folder: bool, owners: dict[int, str], service_uid: int, guide: str = GUIDE, what: str = ""):
         self.name = name
         self.value = value
         self.folder = folder
         self.owners = owners
+        self.service_uid = service_uid
         self.guide = guide
         self.what = what or ("the folder" if folder else "the file")
 
@@ -126,14 +135,14 @@ def trusted_paths(service: str, config_path: str, config: dict, service_uid: int
         state_dir = state.get("dir") if isinstance(state, dict) else None
         if not isinstance(state_dir, str) or state_dir == "":
             raise Refusal(f"state.dir is not set in {config_path}: ES keeps its trust floor there; set it and run `es state init` once ({STATE_GUIDE})")
-        paths.append(TrustedPath("state.dir", state_dir, True, owners_for(service, service_uid), STATE_GUIDE, "the folder of ES's installation database"))
-    paths += [TrustedPath(name, value, False, owners) for name, value in files_of(config)]
+        paths.append(TrustedPath("state.dir", state_dir, True, owners_for(service, service_uid), service_uid, STATE_GUIDE, "the folder of ES's installation database"))
+    paths += [TrustedPath(name, value, False, owners, service_uid) for name, value in files_of(config)]
     if service == "ars":
         # ARS keeps state beside its index (ars/config, TrustedPaths).
         storage = config.get("storage")
         index_file = storage.get("index_file") if isinstance(storage, dict) else None
         if isinstance(index_file, str) and index_file:
-            paths.append(TrustedPath("the folder of storage.index_file", os.path.dirname(index_file), True, owners))
+            paths.append(TrustedPath("the folder of storage.index_file", os.path.dirname(index_file), True, owners, service_uid))
     for group, key in FOLDERS.get(service, ()):
         fields = config.get(group)
         value = fields.get(key) if isinstance(fields, dict) else None
@@ -143,7 +152,7 @@ def trusted_paths(service: str, config_path: str, config: dict, service_uid: int
             # ES opens an execution root without white space around it and in
             # its shortest form, and its mount is made the same way.
             value = os.path.normpath(trim_space(value))
-        paths.append(TrustedPath(f"{group}.{key}", value, True, owners))
+        paths.append(TrustedPath(f"{group}.{key}", value, True, owners, service_uid))
     return paths
 
 
@@ -210,11 +219,20 @@ def check_on_host(path: TrustedPath) -> None:
             path.refuse(f"{where} is a folder that other users can write, and its sticky bit does not protect the state in it: name a folder that other users cannot write")
         if others_can_write(info):
             path.refuse(f"{where} has mode {stat.S_IMODE(info.st_mode):04o}: remove its group and other write permission (chmod go-w)")
-    folder = value
+    check_folders_above(path, f"{name} {value} on this host", value, set())
+
+
+def check_folders_above(path: TrustedPath, called: str, value: str, followed: set[int]) -> None:
+    """Hold the folders above value to the rule, and the mounts on the way to it.
+
+    value is the path itself or the source of a mount on the way to it, and
+    called is what a refusal calls it.
+    """
+    name, folder = path.name, value
     while os.path.dirname(folder) != folder:
         folder = os.path.dirname(folder)
         info = os.lstat(folder)
-        where = f"{folder}, above {name} {value} on this host,"
+        where = f"{folder}, above {called},"
         if stat.S_ISLNK(info.st_mode):
             path.refuse(f"{where} is a symbolic link: name {name} by a path with no link in it")
         if not stat.S_ISDIR(info.st_mode):
@@ -222,6 +240,118 @@ def check_on_host(path: TrustedPath) -> None:
         check_owner(path, where, info)
         if others_can_write(info) and not info.st_mode & stat.S_ISVTX:
             path.refuse(f"{where} has mode {stat.S_IMODE(info.st_mode):04o}: remove its group and other write permission, or move {name}")
+    if sys.platform == "linux":
+        check_mounts(path, value, followed)
+
+
+class Mount:
+    """One record of the mount table (proc_pid_mountinfo(5); internal/mountinfo)."""
+
+    def __init__(self, line: str):
+        fields = line.split(" ")
+        separator = fields.index("-", 6)
+        self.id = int(fields[0])
+        self.device = fields[2]
+        self.root = unescape(fields[3])
+        self.point = unescape(fields[4])
+        self.type = fields[separator + 1]
+        self.options = fields[separator + 3]
+
+
+def unescape(value: str) -> str:
+    return re.sub(r"\\(040|011|012|134)", lambda found: chr(int(found[1], 8)), value)
+
+
+def mount_table() -> list[Mount]:
+    """The mounts whose record can be read.
+
+    A mount whose source was removed has no path there, only one that ends in
+    "//deleted". mounts_above refuses when it needs a record left out here.
+    """
+    with open(MOUNT_TABLE, encoding="utf-8", errors="surrogateescape") as table:
+        lines = table.read().split("\n")
+    mounts = []
+    for line in lines:
+        try:
+            mount = Mount(line)
+        except (ValueError, IndexError):
+            continue
+        if mount.root[:1] != "/" or os.path.normpath(mount.root) == mount.root:
+            mounts.append(mount)
+    return mounts
+
+
+def mount_id(place: str) -> int:
+    """The ID of the mount that holds what place names, not following a link."""
+    opened = os.open(place, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        with open(f"/proc/self/fdinfo/{opened}", encoding="ascii") as facts:
+            for line in facts:
+                if line.startswith("mnt_id:"):
+                    return int(line.split()[1])
+    finally:
+        os.close(opened)
+    raise OSError(f"this kernel does not say which mount holds {place}")
+
+
+def mounts_above(value: str) -> tuple[list[Mount], list[Mount]]:
+    """The mounts of value and of each folder above it, and the whole table.
+
+    The table can change while it is read, so it is read again when it lacks
+    one of them.
+    """
+    ids, place = [mount_id(value)], value
+    while os.path.dirname(place) != place:
+        place = os.path.dirname(place)
+        ids.append(mount_id(place))
+    for _ in range(3):
+        table = mount_table()
+        mounts = [mount for wanted in ids for mount in table if mount.id == wanted]
+        if len(mounts) == len(ids):
+            return mounts, table
+    raise OSError(f"{MOUNT_TABLE} has no complete record of the mounts on the way to {value}")
+
+
+def check_mounts(path: TrustedPath, value: str, followed: set[int]) -> None:
+    mounts, table = mounts_above(value)
+    for mount in mounts:
+        if mount.id in followed:
+            continue
+        followed.add(mount.id)
+        if FUSE.fullmatch(mount.type):
+            user = FUSE_USER.search(mount.options)
+            if user is None:
+                raise OSError(f"{MOUNT_TABLE} does not say which user runs the file system on {mount.point}")
+            # Not the launcher's user: the service would refuse that one.
+            if int(user[1]) not in (0, path.service_uid):
+                path.refuse(f"{mount.point}, on the way to {path.name} {path.value} on this host, is a FUSE file system that user {user[1]} runs: that user decides what it shows, so name {path.name} on another file system")
+        source = source_of(mount, table)
+        if source:
+            check_folders_above(path, f"{source}, which {path.name} {path.value} is mounted from on this host", source, followed)
+
+
+def source_of(mount: Mount, table: list[Mount]) -> str:
+    """The first name of what a bind mount shows, or "" when nothing shows it.
+
+    Of several mounts that show more of the same file system, the one that
+    shows the most counts. A whole file system comes from its device, and not
+    from a folder that someone could replace.
+    """
+    if mount.root == "/":
+        return ""
+    here, source, shown = os.lstat(mount.point), "", ""
+    for other in table:
+        above = other.root.rstrip("/") + "/"
+        if other.device != mount.device or not mount.root.startswith(above) or (source and len(other.root) >= len(shown)):
+            continue
+        candidate = os.path.join(other.point, mount.root[len(above):])
+        try:
+            there = os.lstat(candidate)
+        except (FileNotFoundError, NotADirectoryError):
+            continue  # another mount hides it
+        if os.path.samestat(here, there):
+            source, shown = candidate, other.root
+    return source
 
 
 def main(args: list[str]) -> int:
@@ -237,7 +367,7 @@ def main(args: list[str]) -> int:
         service_uid, launcher_uid = int(args[2]), int(args[3])
         if not listing:
             # The config names every other path, so it is judged first.
-            config_file = TrustedPath("the config file", config_path, False, owners_for(service, service_uid, launcher_uid))
+            config_file = TrustedPath("the config file", config_path, False, owners_for(service, service_uid, launcher_uid), service_uid)
             check_form(config_file, config_path)
             check(config_file)
         paths = trusted_paths(service, config_path, load(service, config_path), service_uid, launcher_uid)

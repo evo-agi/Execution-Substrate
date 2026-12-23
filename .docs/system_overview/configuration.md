@@ -69,8 +69,19 @@ can write.
   from the first of the usual files below `/etc`, which belong to the host.
   ES checks the named file at every start, also when that config carries no
   CA. The launchers do not pass the variable to ES.
+- ES reads two of these files again for every run: the one that `SSL_CERT_FILE`
+  names and `execution.runtime_support_binary`. It holds each to the rule again
+  each time, and answers the submit with `500` when the rule refuses it. Its
+  log then names the setting (`es submit refused: <setting> no longer passes
+  ES's check of the paths it trusts; restart ES to see what is wrong`), and the
+  refusal at the next start names the folder.
 - ARS writes its index anew beside the old one, and keeps its record of a
   failed sync there, so the folder of `storage.index_file` holds state.
+- Below `storage.root_dir`, ARS holds what an earlier owner of that folder
+  could have left to the rule for a path itself: the folders of its blobs when
+  it starts, and each blob when a request asks for it, which is answered `500`
+  when the rule refuses the blob. It believes a record of a failed sync only
+  when the record passes the same rule (`contracts.md` section 6).
 - An execution root that is missing is accepted when ES makes it at its start,
   in a folder that only root and ES's user can write: in one with the sticky
   bit someone else could make it first.
@@ -88,18 +99,24 @@ can write.
 - The mode's group bits show the mask of a POSIX ACL, so a folder that an ACL
   lets someone else write is refused too. ACLs of other systems, such as
   macOS, are not looked at.
+- On Linux the rule also follows the mounts on the way to a path, by the table
+  that the kernel shows the service (`/proc/self/mountinfo`; the check needs
+  Linux 5.8 or later). A bind mount shows a file or folder under a second name,
+  so the folders above its source are held to the rule too. A FUSE file system
+  shows the owners and modes that the user who runs it chooses, so that user
+  must be root or the service's user.
 - In a container a service sees only what is bound into it, below folders that
-  Docker makes, and Docker follows a link in the host's path before the
-  service starts. So `scripts/02_start_ars.sh` to `scripts/05_start_es.sh`
-  hold the same paths to the same rule on the host before every start
-  (`scripts/internal/service_paths_host_check.py`), with the user the service
-  will run as. They differ in three things. A file or folder may also belong
-  to the user who starts the launcher, except for `state.dir`: that user
-  controls the container anyway, and in supported-local ES runs as root and
-  reads that user's files. `execution.runtime_support_binary` is not looked
-  at, because ES then uses the copy in its image. And a path must also hold no
-  control character, no colon and no U+FFFD, which `docker run -v` and the
-  service could read as different paths.
+  Docker makes, and neither the host's mounts nor a link in the host's path,
+  which Docker follows before the service starts. So `scripts/02_start_ars.sh`
+  to `scripts/05_start_es.sh` hold the same paths to the same rule on the host
+  before every start (`scripts/internal/service_paths_host_check.py`), with the
+  user the service will run as. They differ in three things. A file or folder
+  may also belong to the user who starts the launcher, except for `state.dir`:
+  that user controls the container anyway, and in supported-local ES runs as
+  root and reads that user's files. `execution.runtime_support_binary` is not
+  looked at, because ES then uses the copy in its image. And a path must also
+  hold no control character, no colon and no U+FFFD, which `docker run -v` and
+  the service could read as different paths.
 - Where a service runs as root, as ES does in supported-local, and the
   launcher does not, the launcher runs that check as root through `sudo -n`
   when sudo asks for no password, because the retained-result key may lie in
@@ -116,26 +133,25 @@ What the rule does not cover:
 - Some files have stricter rules of their own: the retained-result key and
   the Nomad token must belong to ES's user, and AGS and EGS refuse a config
   that other users can read (see "Signing keys").
-- The rule believes the owner and the mode that the file system reports. A
-  FUSE file system that a user mounts can report any, and where
-  `/etc/fuse.conf` has `user_allow_other`, that user can open it to a service:
-  leave the option off, which is the default. On macOS a volume that ignores
-  ownership shows every user its files as their own: keep no path of a service
-  on one.
-- The rule sees the folders above the name in the config. So name a folder
-  itself, and not a bind mount of one that lies below a folder others can
-  write.
+- The rule believes the owner and the mode that the file system reports. On
+  macOS it looks at no mounts, and a volume that ignores ownership shows every
+  user its files as their own: keep no path of a service on one.
+- The rule follows a bind mount only to a source that the table of mounts
+  shows. Where only a part of a file system is mounted, nothing shows the
+  folders above that part: let only root and the service's user write them.
 - `execution.spire_workload_api_socket_path` is not on the list: ES does not
   open the socket, and the SPIRE agent may run as another user. Let only root
   and the agent's user write the folders above it.
 - `es state init` and `es state restore` hold `state.dir` to the rule, and not
   the config file they read, because an operator may run them as root over a
   config of their own.
-- The check is made once, at startup. On a path it accepted, only root and the
-  service's user can put something else there later, as long as what is there
-  stays. The sticky bit protects only what exists: once root or the service's
-  user removes a file or folder below `/tmp`, as a cleaner of old files does,
-  anyone can make it again. So keep no path of a service below `/tmp`.
+- The check is made when the service starts, and later only for the two files
+  that ES reads again and for ARS's blobs. On a path it accepted, only root and
+  the service's user can put something else there later, as long as what is
+  there stays. The sticky bit protects only what exists: once root or the
+  service's user removes a file or folder below `/tmp`, as a cleaner of old
+  files does, anyone can make it again. So keep no path of a service below
+  `/tmp`.
 - CGS does not hold its paths to the rule. It is retired and will be removed.
 
 ## Workload-Zone Vault Runtime Config

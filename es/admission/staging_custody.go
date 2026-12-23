@@ -9,12 +9,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"execution-substrate/internal/pathtrust"
 )
 
 type custodyIdentity struct {
@@ -1212,6 +1215,30 @@ func readStableRegularFileAtWithHook(parentFD int, name string, limit int64, exp
 
 func captureStableRegularFile(path string, limit int64) ([]byte, error) {
 	return captureStableRegularFileWithHook(path, limit, nil)
+}
+
+// captureTrustedFile is captureStableRegularFile for a file that ES trusts
+// and reads again for each run: it holds the path to the parent-folder rule
+// at each read as at the start. In a folder with the sticky bit anyone can
+// make a file again once it is gone. The path is judged while the file is
+// open, before the capture makes sure that the path still names that file.
+// path is one of esconfig.Config.TrustedPaths. The log names the setting and
+// not the path, like every other cause of a refused submit.
+func captureTrustedFile(path pathtrust.Path, limit int64) ([]byte, error) {
+	return captureTrustedFileWithHook(path, limit, func() {})
+}
+
+func captureTrustedFileWithHook(path pathtrust.Path, limit int64, afterOpen func()) ([]byte, error) {
+	var refusal error
+	content, err := captureStableRegularFileWithHook(path.Value, limit, func() {
+		afterOpen()
+		refusal = pathtrust.Service("ES").Check(path)
+	})
+	if refusal != nil {
+		log.Printf("es submit refused: %s no longer passes ES's check of the paths it trusts; restart ES to see what is wrong", path.Name)
+		return nil, refusal
+	}
+	return content, err
 }
 
 func captureStableRegularFileWithHook(path string, limit int64, afterOpen func()) ([]byte, error) {

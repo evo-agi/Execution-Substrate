@@ -1254,10 +1254,10 @@ error order is unchanged.
 ownership, missing-suffix intent, revalidation schedule, and idempotent close.
 `execution_roots_linux.go` binds `fstat` to complete `statx` identity,
 canonical `/proc/self/fd` presentation, strict no-follow rewalk, and a stable
-bounded mount-ID-selected mountinfo snapshot. The parser accepts unknown
-bounded optional fields, parents outside the visible root, and one unique `/`
-top self-parent. Its tagged root representation distinguishes canonical
-pathname roots from opaque `nsfs` namespace-object roots. The latter accept
+bounded mount-ID-selected mountinfo snapshot. The parser of one record,
+`internal/mountinfo`, accepts unknown bounded optional fields, parents outside
+the visible root, and one unique `/` top self-parent. Its tagged root
+representation distinguishes canonical pathname roots from opaque `nsfs` namespace-object roots. The latter accept
 only the upstream operation names `mnt`, `net`, `uts`, `ipc`, `pid`, `user`,
 `cgroup`, and `time` with a canonical decimal inode envelope; the digits are
 not parsed and receive no limit beyond the existing bounded record. All such

@@ -44,6 +44,9 @@ func New(cfg config.Config) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := blobStore.CheckFolders(); err != nil {
+		return nil, err
+	}
 
 	// Before anything is written: a sync that failed in an earlier ARS
 	// process since the host started keeps this one's writes stopped.

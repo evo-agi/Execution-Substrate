@@ -267,16 +267,56 @@ func TestESTakesACAFileFromItsEnvironment(t *testing.T) {
 }
 
 // environmentReads are the places where the four services read their
-// environment, in the packages of this module that they are built from. A
-// variable that names a path belongs into TrustedPaths of the service's
-// config package, like a field of its config. The packages of Go and of
-// other modules are not looked at, so a call that reads the environment
-// inside them is not found: x509.SystemCertPool or a tls.Config without
-// RootCAs (SSL_CERT_FILE, SSL_CERT_DIR), os.TempDir and os.CreateTemp or
-// os.MkdirTemp without a folder (TMPDIR), exec.LookPath and exec.Command with
-// a bare name (PATH), os.UserHomeDir (HOME), and the time zone (TZ).
-var environmentReads = []string{
-	`es/config: os.Getenv("SSL_CERT_FILE")`,
+// environment, or use something of Go that takes a path from it when it is
+// not told otherwise, in the packages of this module that they are built
+// from, each with what keeps such a path out or judges it. A variable that
+// names a path belongs into TrustedPaths of the service's config package,
+// like a field of its config.
+//
+// environmentReaders and environmentDefaults are what counts as such a
+// place. Not found are a certificate pool or a folder that is given but
+// empty, the time zone (TZ), and what the packages of Go and of other modules
+// read for themselves.
+var environmentReads = map[string]string{
+	`es/config: os.Getenv("SSL_CERT_FILE")`: "TrustedPaths holds the file",
+
+	`ags/app: tls.Config without RootCAs`: "of a server: it trusts ClientCAs",
+	`ars/app: tls.Config without RootCAs`: "of a server: it trusts ClientCAs",
+	`egs/app: tls.Config without RootCAs`: "of a server: it trusts ClientCAs",
+	`es/app: tls.Config without RootCAs`:  "of a server: it trusts ClientCAs",
+
+	`es/admission: http.DefaultTransport`:           "newNomadTransport gives its copy the CAs of the config, and no proxy",
+	`internal/observability: http.DefaultTransport`: "only for a caller that gives no transport, and each gives one",
+
+	`ars/store: os.CreateTemp(dir, tempPrefix + "*")`:                            "dir is the folder of the file to replace",
+	`ars/store: os.CreateTemp(filepath.Dir(path), syncFailureMarkerName + "-*")`: "path is a record in ARS's storage",
+}
+
+// environmentReaders are the functions and variables that read the
+// environment, by the import path of their package. PATH decides what
+// exec.Command starts for a bare name, TMPDIR where a temporary file lies
+// that is given no folder, and SSL_CERT_FILE and SSL_CERT_DIR which CAs a
+// client trusts that is given none.
+var environmentReaders = strings.Fields(`
+	os.Getenv os.LookupEnv os.Environ os.ExpandEnv
+	syscall.Getenv syscall.Environ
+	golang.org/x/sys/unix.Getenv golang.org/x/sys/unix.Environ
+	os.TempDir os.CreateTemp os.MkdirTemp io/ioutil.TempDir io/ioutil.TempFile
+	os.UserHomeDir os.UserCacheDir os.UserConfigDir os/user.Current
+	os/exec.LookPath os/exec.Command os/exec.CommandContext
+	crypto/x509.SystemCertPool crypto/tls.Dial crypto/tls.DialWithDialer
+	net/http.DefaultTransport net/http.DefaultClient net/http.ProxyFromEnvironment
+	net/http.Get net/http.Head net/http.Post net/http.PostForm
+	time.LoadLocation`)
+
+// environmentDefaults are the types that take their CAs from the environment
+// unless the field named here is set.
+var environmentDefaults = map[string]string{
+	"crypto/tls.Config":         "RootCAs",
+	"crypto/tls.Dialer":         "Config",
+	"crypto/x509.VerifyOptions": "Roots",
+	"net/http.Client":           "Transport",
+	"net/http.Transport":        "TLSClientConfig",
 }
 
 func TestEveryReadOfTheEnvironmentIsListed(t *testing.T) {
@@ -316,38 +356,105 @@ func TestEveryReadOfTheEnvironmentIsListed(t *testing.T) {
 		}
 	}
 	sort.Strings(reads)
-	if !slices.Equal(reads, environmentReads) {
-		t.Errorf("the services read their environment at\n%s\nand environmentReads lists\n%s\nPut a variable that names a path into TrustedPaths of the service's config package, then list the read", strings.Join(reads, "\n"), strings.Join(environmentReads, "\n"))
+	listed := slices.Sorted(maps.Keys(environmentReads))
+	if !slices.Equal(reads, listed) {
+		t.Errorf("the services read their environment at\n%s\nand environmentReads lists\n%s\nPut a variable that names a path into TrustedPaths of the service's config package, then list the read", strings.Join(reads, "\n"), strings.Join(listed, "\n"))
 	}
 }
 
-// environmentReadsIn finds the calls and other uses of the functions that
-// read the environment, whatever name the file imports their package by.
+// environmentReadsIn finds the calls and other uses of environmentReaders,
+// and the uses of the types in environmentDefaults without their field,
+// whatever name the file imports their package by.
 func environmentReadsIn(source []byte) ([]string, error) {
 	file, err := parser.ParseFile(token.NewFileSet(), "", source, parser.SkipObjectResolution)
 	if err != nil {
 		return nil, err
 	}
-	readers := []string{"Getenv", "LookupEnv", "Environ", "ExpandEnv"}
+	imported, dotted := map[string]string{}, []string{}
+	for _, spec := range file.Imports {
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			return nil, err
+		}
+		switch {
+		case spec.Name == nil:
+			imported[path[strings.LastIndex(path, "/")+1:]] = path
+		case spec.Name.Name == ".":
+			dotted = append(dotted, path)
+		default:
+			imported[spec.Name.Name] = path
+		}
+	}
+	// known says whether node names one of environmentReaders, and which
+	// field node must set when it names one of environmentDefaults.
+	known := func(node ast.Node) (reader bool, field string) {
+		var names []string
+		switch node := node.(type) {
+		case *ast.SelectorExpr:
+			if of, isName := node.X.(*ast.Ident); isName {
+				names = append(names, imported[of.Name]+"."+node.Sel.Name)
+			}
+		case *ast.Ident:
+			for _, path := range dotted {
+				names = append(names, path+"."+node.Name)
+			}
+		}
+		for _, name := range names {
+			reader = reader || slices.Contains(environmentReaders, name)
+			field += environmentDefaults[name]
+		}
+		return reader, field
+	}
 	reads := []string{}
 	var visit func(ast.Node) bool
+	visitAll := func(nodes []ast.Expr) {
+		for _, node := range nodes {
+			ast.Inspect(node, visit)
+		}
+	}
 	visit = func(node ast.Node) bool {
-		if call, isCall := node.(*ast.CallExpr); isCall {
-			node = call.Fun
-			if name := readerName(node, readers); name != "" {
-				var arguments []string
-				for _, argument := range call.Args {
-					arguments = append(arguments, types.ExprString(argument))
-					ast.Inspect(argument, visit)
-				}
-				reads = append(reads, name+"("+strings.Join(arguments, ", ")+")")
+		switch node := node.(type) {
+		case *ast.CallExpr:
+			if reader, _ := known(node.Fun); reader {
+				reads = append(reads, types.ExprString(node))
+				visitAll(node.Args)
 				return false
 			}
-			return true
-		}
-		if expression, isExpression := node.(ast.Expr); isExpression {
-			if name := readerName(expression, readers); name != "" {
-				reads = append(reads, name)
+		case *ast.CompositeLit:
+			if _, field := known(node.Type); field != "" {
+				set := slices.ContainsFunc(node.Elts, func(element ast.Expr) bool {
+					pair, isPair := element.(*ast.KeyValueExpr)
+					return isPair && types.ExprString(pair.Key) == field
+				})
+				if !set {
+					reads = append(reads, types.ExprString(node.Type)+" without "+field)
+				}
+				visitAll(node.Elts)
+				return false
+			}
+		case *ast.KeyValueExpr:
+			if _, isName := node.Key.(*ast.Ident); isName { // of a field
+				ast.Inspect(node.Value, visit)
+				return false
+			}
+		case *ast.StarExpr:
+			// A pointer points to a value that was made elsewhere.
+			if _, field := known(node.X); field != "" {
+				return false
+			}
+		case ast.Expr:
+			reader, field := known(node)
+			if reader {
+				reads = append(reads, types.ExprString(node))
+			}
+			if field != "" {
+				reads = append(reads, types.ExprString(node)+" without "+field)
+			}
+			if reader || field != "" {
+				return false
+			}
+			if of, isSelector := node.(*ast.SelectorExpr); isSelector {
+				ast.Inspect(of.X, visit) // its other half is no name of its own
 				return false
 			}
 		}
@@ -357,41 +464,85 @@ func environmentReadsIn(source []byte) ([]string, error) {
 	return reads, nil
 }
 
-// readerName is the name of expression when it ends in one of readers: a
-// selector such as os.Getenv, or, after a dot import, a plain name.
-func readerName(expression ast.Node, readers []string) string {
-	switch expression := expression.(type) {
-	case *ast.SelectorExpr:
-		if slices.Contains(readers, expression.Sel.Name) {
-			return types.ExprString(expression)
-		}
-	case *ast.Ident:
-		if slices.Contains(readers, expression.Name) {
-			return expression.Name
-		}
-	}
-	return ""
-}
-
 func TestEnvironmentReadsAreFound(t *testing.T) {
-	source := `package p
-import ("os"; other "syscall"; . "os")
-var get = os.Getenv
-func f() {
-	_ = other.Environ()
-	_, _ = LookupEnv("A")
-	_ = os.ExpandEnv(os.Getenv("B") + name)
-	_ = os.Setenv("C", "")
-	_ = strings.TrimSpace(os.Getenv(key()))
-}`
-	got, err := environmentReadsIn([]byte(source))
-	if err != nil {
-		t.Fatal(err)
-	}
-	sort.Strings(got)
-	want := []string{`LookupEnv("A")`, `os.ExpandEnv(os.Getenv("B") + name)`, `os.Getenv`, `os.Getenv("B")`, `os.Getenv(key())`, `other.Environ()`}
-	if !slices.Equal(got, want) {
-		t.Fatalf("got  %q\nwant %q", got, want)
+	const imports = `package p
+import (
+	"os"
+	"os/exec"
+	"os/user"
+	"io/ioutil"
+	"crypto/tls"
+	"crypto/x509"
+	"net/http"
+	"time"
+	other "syscall"
+	"golang.org/x/sys/unix"
+	. "os"
+	. "crypto/tls"
+)
+`
+	for source, want := range map[string][]string{
+		`var get = os.Getenv`:                             {`os.Getenv`},
+		`var a = other.Environ()`:                         {`other.Environ()`},
+		`var a = other.Getenv`:                            {`other.Getenv`},
+		`var a, b = unix.Getenv("A")`:                     {`unix.Getenv("A")`},
+		`var a = unix.Environ()`:                          {`unix.Environ()`},
+		`var a, b = LookupEnv("A")`:                       {`LookupEnv("A")`},
+		`var a = os.Environ()`:                            {`os.Environ()`},
+		`var a = os.ExpandEnv(os.Getenv("B") + c)`:        {`os.ExpandEnv(os.Getenv("B") + c)`, `os.Getenv("B")`},
+		`var a = trim(os.Getenv(key()))`:                  {`os.Getenv(key())`},
+		`var a = os.TempDir()`:                            {`os.TempDir()`},
+		`var a, b = os.CreateTemp("", "x")`:               {`os.CreateTemp("", "x")`},
+		`var a, b = os.MkdirTemp(folder, "x")`:            {`os.MkdirTemp(folder, "x")`},
+		`var a, b = ioutil.TempDir("", "x")`:              {`ioutil.TempDir("", "x")`},
+		`var a, b = ioutil.TempFile("", "x")`:             {`ioutil.TempFile("", "x")`},
+		`var a, b = os.UserHomeDir()`:                     {`os.UserHomeDir()`},
+		`var a, b = os.UserCacheDir()`:                    {`os.UserCacheDir()`},
+		`var a, b = os.UserConfigDir()`:                   {`os.UserConfigDir()`},
+		`var a, b = user.Current()`:                       {`user.Current()`},
+		`var a, b = exec.LookPath("x")`:                   {`exec.LookPath("x")`},
+		`var a = exec.Command("x").Run()`:                 {`exec.Command("x")`},
+		`var a = exec.CommandContext(ctx, "x")`:           {`exec.CommandContext(ctx, "x")`},
+		`var a, b = x509.SystemCertPool()`:                {`x509.SystemCertPool()`},
+		`var a, b = tls.Dial("tcp", c, nil)`:              {`tls.Dial("tcp", c, nil)`},
+		`var a, b = tls.DialWithDialer(d, "tcp", c, nil)`: {`tls.DialWithDialer(d, "tcp", c, nil)`},
+		`var a = http.DefaultTransport.(*http.Transport)`: {`http.DefaultTransport`},
+		`var a, b = http.DefaultClient.Do(c)`:             {`http.DefaultClient`},
+		`var a = http.ProxyFromEnvironment`:               {`http.ProxyFromEnvironment`},
+		`var a, b = http.Get(c)`:                          {`http.Get(c)`},
+		`var a, b = http.Head(c)`:                         {`http.Head(c)`},
+		`var a, b = http.Post(c, d, e)`:                   {`http.Post(c, d, e)`},
+		`var a, b = http.PostForm(c, d)`:                  {`http.PostForm(c, d)`},
+		`var a, b = time.LoadLocation(c)`:                 {`time.LoadLocation(c)`},
+
+		`var a = &tls.Config{ServerName: os.Getenv("A")}`:           {`os.Getenv("A")`, `tls.Config without RootCAs`},
+		`var a = &tls.Config{RootCAs: roots}`:                       nil,
+		`var a = &tls.Config{RootCAs: pool(x509.SystemCertPool())}`: {`x509.SystemCertPool()`},
+		`var a tls.Config`:        {`tls.Config without RootCAs`},
+		`var a = new(tls.Config)`: {`tls.Config without RootCAs`},
+		`var a = Config{}`:        {`Config without RootCAs`},
+		`func f(a *tls.Config) *http.Client { return nil }`:      nil,
+		`var a = tls.Dialer{}`:                                   {`tls.Dialer without Config`},
+		`var a = tls.Dialer{Config: b}`:                          nil,
+		`var a = x509.VerifyOptions{KeyUsages: b}`:               {`x509.VerifyOptions without Roots`},
+		`var a = x509.VerifyOptions{Roots: b}`:                   nil,
+		`var a = http.Client{Timeout: b}`:                        {`http.Client without Transport`},
+		`var a = http.Client{Transport: b}`:                      nil,
+		`var a = http.Transport{Proxy: nil}`:                     {`http.Transport without TLSClientConfig`},
+		`var a = http.Transport{TLSClientConfig: &tls.Config{}}`: {`tls.Config without RootCAs`},
+
+		`var a = os.Setenv("A", "")`:                  nil,
+		`var a, b = os.Open("x")`:                     nil,
+		`var a = config.Command(b.Getenv, Config2{})`: nil,
+	} {
+		got, err := environmentReadsIn([]byte(imports + source))
+		if err != nil {
+			t.Fatalf("%s: %v", source, err)
+		}
+		sort.Strings(got)
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: got %q, want %q", source, got, want)
+		}
 	}
 }
 

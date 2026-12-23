@@ -208,6 +208,20 @@ func TestCheckAboveRefusesAFileAboveThePath(t *testing.T) {
 	}
 }
 
+// CheckItself judges each path and none of the folders above it.
+func TestCheckItselfLooksAtNoFolderAbove(t *testing.T) {
+	l := newLayout(t)
+	chmod(t, l.folder, 0o777)
+	if err := Service("ARS").CheckItself(file(l.secret), folder(l.state)); err != nil {
+		t.Fatalf("sound paths in a folder that others can write: %v", err)
+	}
+	chmod(t, l.state, 0o770)
+	want := "storage.root_dir " + l.state + " has mode 0770: remove its group and other write permission (chmod go-w)"
+	if err := Service("ARS").CheckItself(file(l.secret), folder(l.state)); !errors.As(err, new(Refusal)) || err.Error() != want {
+		t.Fatalf("got  %v\nwant %s", err, want)
+	}
+}
+
 // Check looks at every path, and answers with the first refusal.
 func TestCheckLooksAtEveryPath(t *testing.T) {
 	l := newLayout(t)
@@ -224,42 +238,11 @@ func TestCheckLooksAtEveryPath(t *testing.T) {
 	}
 }
 
-// continueAsRoot reports whether the calling test may go on in this
-// process. As root it may. Otherwise the same test runs again as root
-// through passwordless sudo, as on the CI runner, and this run reports that
-// result; without passwordless sudo the test skips itself.
-func continueAsRoot(t *testing.T) bool {
-	t.Helper()
-	if os.Geteuid() == 0 {
-		return true
-	}
-	probe := exec.Command("sudo", "-n", "true")
-	probe.Dir = t.TempDir()
-	if output, err := probe.CombinedOutput(); err != nil {
-		t.Skipf("needs root or passwordless sudo to give a file or folder another owner: %v: %s", err, strings.TrimSpace(string(output)))
-	}
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	again := exec.Command("sudo", "-n", self, "-test.run", "^"+t.Name()+"$", "-test.v", "-test.count=1")
-	again.Dir = t.TempDir()
-	output, err := again.CombinedOutput()
-	t.Logf("the same test as root:\n%s", output)
-	if err != nil {
-		t.Fatalf("the test failed as root: %v", err)
-	}
-	if !strings.Contains(string(output), "--- PASS: "+t.Name()) {
-		t.Fatal("the test did not run as root")
-	}
-	return false
-}
-
 // The owner rule with real owners, in the service and in the launchers' host
 // check. Giving a file or folder away needs root, so the service's user is
 // root here, and nobody is someone else.
 func TestCheckRefusesPathsOfAnotherUser(t *testing.T) {
-	if !continueAsRoot(t) {
+	if !testutil.ContinueAsRoot(t) {
 		return
 	}
 	give := func(which func(layout) string, sticky bool, path func(layout) Path) func(*testing.T, layout) Path {
@@ -307,7 +290,7 @@ func TestCheckRefusesPathsOfAnotherUser(t *testing.T) {
 // one service that then accepts a file of another user, and only where that
 // user could not put another file in its place.
 func TestCheckAcceptsTheOperatorsFilesForESAsRoot(t *testing.T) {
-	if !continueAsRoot(t) {
+	if !testutil.ContinueAsRoot(t) {
 		return
 	}
 	l := newLayout(t)
@@ -335,7 +318,7 @@ func TestCheckAcceptsTheOperatorsFilesForESAsRoot(t *testing.T) {
 // own, and refuses those of a third user. The test takes each user's rights
 // in turn and gives them back.
 func TestCheckAcceptsRootAndTheServicesOwnUser(t *testing.T) {
-	if !continueAsRoot(t) {
+	if !testutil.ContinueAsRoot(t) {
 		return
 	}
 	l := newLayout(t)

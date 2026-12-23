@@ -14,6 +14,7 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	"execution-substrate/es/admission/internal/grantcaller"
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/internal/pathtrust"
 )
 
 const privateExecutionValueRedaction = "<private execution value redacted>"
@@ -628,7 +629,7 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 }
 
 func captureRuntimeSupport(sourcePath string) ([]byte, string, error) {
-	content, err := captureStableRegularFile(sourcePath, maxRuntimeSupportBytes)
+	content, err := captureTrustedFile(pathtrust.Path{Name: "execution.runtime_support_binary", Value: sourcePath}, maxRuntimeSupportBytes)
 	if err != nil {
 		return nil, "", err
 	}
