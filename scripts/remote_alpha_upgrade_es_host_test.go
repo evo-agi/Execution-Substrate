@@ -1098,6 +1098,9 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 		{"es.json has a key the box's build lacks", func(h *upgradeHost) {
 			writeESConfig(h, func(doc map[string]any) { doc["http"].(map[string]any)["idle_timeout_seconds"] = 5 })
 		}, "shape", "es.json: unknown (keys: unexpected ['http.idle_timeout_seconds'], missing [])"},
+		{"es.json has one of the three Nomad TLS keys", func(h *upgradeHost) {
+			writeESConfig(h, func(doc map[string]any) { doc["nomad"].(map[string]any)["server_name"] = "server.global.nomad" })
+		}, "shape", "es.json: unknown (keys: unexpected ['nomad.server_name'], missing [])"},
 		{"es.json reaches Nomad elsewhere", func(h *upgradeHost) {
 			writeESConfig(h, func(doc map[string]any) { doc["nomad"].(map[string]any)["base_url"] = "http://localhost:4646" })
 		}, "shape", "es.json: unknown (nomad.base_url 'http://localhost:4646')"},
