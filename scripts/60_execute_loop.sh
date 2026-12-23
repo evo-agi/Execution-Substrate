@@ -70,7 +70,8 @@ Required environment variables:
   CALLER_KEY
 
 Optional environment variables:
-  WORKDIR_BASE   Base directory for per-run output workdirs
+  WORKDIR_BASE   Base directory for per-run output workdirs; without it, a
+                 workdir is made as execution-loop-* in $TMPDIR, or in /tmp
   AGS_RESOLVE    Optional curl --resolve value for AGS
   ES_RESOLVE     Optional curl --resolve value for ES
   FETCH_RESULT   Set to 1 to fetch GET /v1/executions/{run_id}/result after terminal success
@@ -440,9 +441,6 @@ print(pathlib.Path(sys.argv[1]).resolve())
 PY
 )"
 
-WORKDIR_BASE="${WORKDIR_BASE:-${TMPDIR:-/tmp}/execution-loop}"
-mkdir -p "${WORKDIR_BASE}"
-
 SPEC_NAME="$(python3 -I - <<'PY' "${SPEC_PATH}"
 import json
 import pathlib
@@ -458,8 +456,14 @@ PY
 )"
 
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-WORKDIR="${WORKDIR_BASE}/${SPEC_NAME}-${timestamp}-$$"
-mkdir -p "${WORKDIR}"
+workdir_name="${SPEC_NAME}-${timestamp}"
+if [[ -z "${WORKDIR_BASE:-}" ]]; then
+  WORKDIR_BASE="${TMPDIR:-/tmp}"
+  workdir_name="execution-loop-${workdir_name}"
+fi
+mkdir -p -- "${WORKDIR_BASE}"
+# mktemp makes a new directory with mode 0700, whatever the umask.
+WORKDIR="$(mktemp -d "${WORKDIR_BASE%/}/${workdir_name}-XXXXXX")"
 
 SUMMARY_PATH="${WORKDIR}/summary.json"
 INPUT_COPY_PATH="${WORKDIR}/input.json"

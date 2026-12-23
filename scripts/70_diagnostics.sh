@@ -8,7 +8,7 @@ source "${SCRIPT_DIR}/internal/bringup.sh"
 # shellcheck source=scripts/internal/client_failures.sh
 source "${SCRIPT_DIR}/internal/client_failures.sh"
 
-OUTPUT_DIR_BASE="${DIAGNOSTICS_OUTPUT_DIR:-${TMPDIR:-/tmp}/client-diagnostics}"
+OUTPUT_DIR_BASE="${DIAGNOSTICS_OUTPUT_DIR:-}"
 BRINGUP_DIR="${BRINGUP_DIR:-${REPO_ROOT}/.tmp/bringup}"
 BRINGUP_LOGS_DIR="${BRINGUP_DIR}/logs"
 
@@ -32,13 +32,16 @@ Usage:
 Options:
   --category <value>    Accepts the short aliases above or the surfaced failure labels
   --run-id <run_id>     Collect post-submit diagnostics through the public ES lifecycle path
-  --output-dir <path>   Base directory for created bundles
+  --output-dir <path>   Base directory for created bundles; without it, and
+                        without DIAGNOSTICS_OUTPUT_DIR, a bundle is made as
+                        client-diagnostics-* in $TMPDIR, or in /tmp
   -h, --help            Show this help
 
 Notes:
   The troubleshooting matrix remains the human-readable source of truth:
     .runbooks/system/Governed Execution ES System Bring-Up.md
   This helper only gathers the bounded checks, logs, lifecycle output, and staging signals already referenced there.
+  A bundle is a new directory that only the caller can open.
   After collection, run scripts/71_diagnostics_summary.sh <bundle_dir|bundle.json> for a compact summary.
 EOF
 }
@@ -586,12 +589,17 @@ else
 fi
 
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-BUNDLE_DIR="${OUTPUT_DIR_BASE}/${bundle_name}-${timestamp}-$$"
+if [[ -z "${OUTPUT_DIR_BASE}" ]]; then
+  OUTPUT_DIR_BASE="${TMPDIR:-/tmp}"
+  bundle_name="client-diagnostics-${bundle_name}"
+fi
+mkdir -p -- "${OUTPUT_DIR_BASE}"
+# mktemp makes a new directory with mode 0700, whatever the umask.
+BUNDLE_DIR="$(mktemp -d "${OUTPUT_DIR_BASE%/}/${bundle_name}-${timestamp}-XXXXXX")"
 SUMMARY_PATH="${BUNDLE_DIR}/summary.txt"
 COMPONENTS_PATH="${BUNDLE_DIR}/components.tsv"
 BUNDLE_JSON_PATH="${BUNDLE_DIR}/bundle.json"
 
-mkdir -p "${BUNDLE_DIR}"
 : >"${SUMMARY_PATH}"
 : >"${COMPONENTS_PATH}"
 

@@ -313,11 +313,11 @@ func runClientHelpers(t *testing.T, bash string) {
 		wantOutput(t, summary, "invalid input")
 	})
 	t.Run("70_diagnostics_for_a_run", func(t *testing.T) {
-		// Without --output-dir the bundle goes under $TMPDIR/client-diagnostics.
+		// Without --output-dir the bundle is made in $TMPDIR.
 		ws := newClientStubWorkspace(t)
 		run := ws.run(t, bash, "scripts/70_diagnostics.sh", []string{"--run-id", "run-0123456789abcdef"}, nil)
 		ws.wantRequests(t, run, "GET /v1/executions/run-0123456789abcdef/status", "GET /v1/executions/run-0123456789abcdef/logs")
-		wantOutput(t, run, "diagnostics bundle ready", "bundle_status=complete", "bundle_dir="+filepath.Join(ws.dir, "client-diagnostics", "run-0123456789abcdef-"))
+		wantOutput(t, run, "diagnostics bundle ready", "bundle_status=complete", "bundle_dir="+filepath.Join(ws.dir, "client-diagnostics-run-0123456789abcdef-"))
 	})
 }
 
