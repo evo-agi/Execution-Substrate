@@ -300,13 +300,14 @@ done
 rm -f -- "${nodes_file}" "${detail_file}"
 ```
 
-Pass only if exactly one ready node reports:
+Pass only if there is exactly one ready node, and that node reports:
 
 - positive natural `cpu.totalcompute`
 - Docker driver `Healthy`
 
 Fail if:
 
+- more than one node is ready
 - all ready nodes report `cpu.totalcompute=0`
 - Docker driver is unhealthy
 
