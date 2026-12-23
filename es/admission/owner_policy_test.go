@@ -346,11 +346,22 @@ func TestARuleThatFailsIsNamedInTheLogOnly(t *testing.T) {
 // policyDatabase is an installation database whose methods a test replaces.
 type policyDatabase struct {
 	controlstate.Database
-	floor   func(controlstate.Floor) controlstate.Floor
-	confirm error
+	revisions         func(visit func(controlstate.OwnerPolicyRevision) error) error
+	floor             func(controlstate.Floor) controlstate.Floor
+	floorErr, confirm error
+}
+
+func (d policyDatabase) OwnerPolicyRevisions(ctx context.Context, visit func(controlstate.OwnerPolicyRevision) error) error {
+	if d.revisions != nil {
+		return d.revisions(visit)
+	}
+	return d.Database.OwnerPolicyRevisions(ctx, visit)
 }
 
 func (d policyDatabase) Floor(ctx context.Context, name controlstate.FloorName) (controlstate.Floor, error) {
+	if d.floorErr != nil {
+		return controlstate.Floor{}, d.floorErr
+	}
 	floor, err := d.Database.Floor(ctx, name)
 	if err == nil && d.floor != nil && name == controlstate.FloorOwnerPolicy {
 		floor = d.floor(floor)
@@ -407,11 +418,33 @@ func TestESStartsOnlyUnderTheNewestOwnerPolicy(t *testing.T) {
 	}
 
 	diskError := errors.New("the disk failed")
+	// Rules that this ES does not take, in a revision signed as it should be.
+	installation, err := database.Installation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desk, safe := ownerpolicytest.NewKey(t, "desk", ownerpolicy.RoleEveryday), ownerpolicytest.NewKey(t, "safe", ownerpolicy.RoleSpare)
+	unreadable := ownerpolicytest.Encode(t, ownerpolicytest.First(installation.ID, "permit (principal, action, resource);", desk, safe))
+	signatures, err := ownerpolicy.EncodeSignatures([]ownerpolicy.Signature{desk.Sign(t, unreadable, ownerpolicy.RoleNew), safe.Sign(t, unreadable, ownerpolicy.RoleNew)})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for name, test := range map[string]struct {
 		database policyDatabase
 		want     string
 		corrupt  bool
 	}{
+		"no policy was ever installed": {policyDatabase{revisions: func(func(controlstate.OwnerPolicyRevision) error) error { return nil }},
+			"state.dir " + dir + " has no owner policy, and ES runs nothing that the owner's rules do not permit: install revision 1 with es policy install", false},
+		"the revisions cannot be read": {policyDatabase{revisions: func(func(controlstate.OwnerPolicyRevision) error) error { return diskError }},
+			"read the owner policy in state.dir " + dir + ": the disk failed", false},
+		"a stored revision no one signed": {policyDatabase{revisions: func(visit func(controlstate.OwnerPolicyRevision) error) error {
+			return visit(controlstate.OwnerPolicyRevision{Revision: 1, Document: document, Signatures: []byte("[]")})
+		}}, "read the owner policy in state.dir " + dir + ": ", true},
+		"the floor cannot be read": {policyDatabase{floorErr: diskError}, "read the owner policy's floor in state.dir " + dir + ": the disk failed", false},
+		"this ES does not take the rules": {policyDatabase{revisions: func(visit func(controlstate.OwnerPolicyRevision) error) error {
+			return visit(controlstate.OwnerPolicyRevision{Revision: 1, Document: unreadable, Signatures: signatures})
+		}}, "the owner policy in state.dir " + dir + ": revision 1 of the owner policy: rule 1, on line 1, needs its own @id", false},
 		"a newer revision was in force": {policyDatabase{floor: func(f controlstate.Floor) controlstate.Floor { f.Value, f.DigestKnown = 3, false; return f }},
 			"the newest owner policy in state.dir " + dir + " is revision 1, and this installation has had revision 3: install the revisions after 1 again with es policy install", false},
 		"the floor names another policy": {policyDatabase{floor: func(f controlstate.Floor) controlstate.Floor { f.Digest[0] ^= 1; return f }},
