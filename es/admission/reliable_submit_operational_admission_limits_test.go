@@ -54,8 +54,8 @@ func operationalLimitPrepareRequest(t *testing.T, f *operationalFixture) Prepare
 // process that never commissioned the private path refuses the same way
 // without calling Initialize again.
 func TestOperationalOrdinaryPathRefusesARevocationWithoutAReload(t *testing.T) {
-	ctx := context.Background()
 	f := makeOperationalFixture(t, "")
+	ctx := deliveredBy(context.Background(), f.domain)
 	request := operationalLimitPrepareRequest(t, f)
 	if _, err := f.service.Prepare(ctx, request); err != nil {
 		t.Fatalf("baseline ordinary Prepare refused: %+v", err)

@@ -16,7 +16,7 @@ import (
 )
 
 // testScript is an ordinary entrypoint.
-const testScript = "#!/bin/sh\necho ok\n"
+const testScript = "#!/bin/sh\nprintf '%s\\n' policy-fixture-ok\n"
 
 // The payload check and the runtime that unpacks the payload in the job read
 // one corpus: es/runtimehelper compares the entrypoint it materializes with

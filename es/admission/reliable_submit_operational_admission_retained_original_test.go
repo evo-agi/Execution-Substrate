@@ -120,7 +120,7 @@ func TestOperationalAdmissionEveryComposedOriginalReadsBack(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: the delivery parser refuses a request the table holds as valid", name)
 		}
-		original, err := f.service.composeOperationalOriginal(ctx, delivery, f.domain.keys, f.domain.realm)
+		original, err := f.service.composeOperationalOriginal(deliveredBy(ctx, f.domain), delivery, f.domain.keys, f.domain.realm)
 		if err != nil {
 			t.Fatalf("%s: the composer refuses a request the table holds as valid", name)
 		}

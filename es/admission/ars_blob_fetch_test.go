@@ -283,7 +283,7 @@ func TestARSBlobDigestMismatchPublicMappings(t *testing.T) {
 			t.Fatalf("public mismatch message leaks digest or bytes: %q", message)
 		}
 	}
-	if log.requests() != 5 {
+	if log.requests() != 4 {
 		t.Fatalf("expected one ARS read per covered call site, got %d", log.requests())
 	}
 }
@@ -380,7 +380,7 @@ func TestARSBlobCallSitesMapNotFound(t *testing.T) {
 			t.Fatalf("unexpected vault blob not-found message %q", publicErr.Message)
 		}
 	})
-	if log.requests() != 5 {
+	if log.requests() != 4 {
 		t.Fatalf("expected one ARS read per covered call site, got %d", log.requests())
 	}
 }

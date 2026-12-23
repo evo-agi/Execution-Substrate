@@ -48,7 +48,7 @@ func operationalV2Original(t *testing.T, f *operationalFixture) verifiedOperatio
 	if err != nil {
 		t.Fatal(err)
 	}
-	original, err := f.service.composeOperationalOriginal(context.Background(), delivery, f.domain.keys, f.domain.realm)
+	original, err := f.service.composeOperationalOriginal(deliveredBy(context.Background(), f.domain), delivery, f.domain.keys, f.domain.realm)
 	if err != nil {
 		t.Fatal(err)
 	}
