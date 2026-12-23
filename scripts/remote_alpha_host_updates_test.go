@@ -650,6 +650,10 @@ func TestHostUpdatesUpgradeRefusesBeforeItChangesAnything(t *testing.T) {
 		{"the download fails", func(h *updatesHost) { h.write("/fake/fails/curl", "no route", 0o644) }, "no route", []string{nomadArchive}},
 		{"the archive has another digest", func(h *updatesHost) { h.write("/fake/archive-sha256", strings.Repeat("0", 64), 0o644) },
 			"does not have its pinned SHA-256", []string{nomadArchive}},
+		{"the download fails and ES was stopped before", func(h *updatesHost) {
+			h.write("/fake/units/es.service/ActiveState", "inactive\n", 0o644)
+			h.write("/fake/fails/curl", "no route", 0o644)
+		}, "no route", []string{nomadArchive}},
 		{"the archive holds another version", func(h *updatesHost) { h.write("/fake/archive-nomad", updatesHostNomad("2.1.0"), 0o755) },
 			"the pinned archive holds Nomad 2.1.0", []string{nomadArchive}},
 		{"the new Nomad refuses the configuration", func(h *updatesHost) {
@@ -884,6 +888,26 @@ func TestHostUpdatesFailedRollbackCanBeRepeated(t *testing.T) {
 
 // Once ES is stopped, a signal (a closed terminal, a stopped unit, Ctrl-C)
 // does not leave the host halfway.
+// Before ES is stopped an interrupt ends the upgrade, which clears up.
+func TestHostUpdatesUpgradeEndsAtAnInterruptOfTheDownload(t *testing.T) {
+	t.Parallel()
+	h := newUpdatesHost(t)
+	h.write("/fake/on/curl", "#!/bin/bash\nwhile [[ ! -s '"+h.path("/fake/tool-pid")+"' ]]; do sleep 0.05; done\nkill -INT \"$(cat '"+h.path("/fake/tool-pid")+"')\"\nsleep 0.2\n", 0o755)
+	cmd := h.command("upgrade-nomad")
+	var output bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &output
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	h.write("/fake/tool-pid", fmt.Sprint(cmd.Process.Pid), 0o644)
+	_ = cmd.Wait()
+	wantHostUpdates(t, output.String(), cmd.ProcessState.ExitCode(), 1, "host updates: refused, nothing was changed: KeyboardInterrupt\n")
+	h.wantLog(h.log(), nomadArchive)
+	if left, _ := filepath.Glob(h.path(nomadBackups) + "/*"); len(left) != 0 {
+		t.Fatalf("the interrupted upgrade left %v", left)
+	}
+}
+
 func TestHostUpdatesFinishesTheUpgradeAfterASignal(t *testing.T) {
 	t.Parallel()
 	for _, signal := range []string{"TERM", "HUP", "INT"} {
