@@ -81,7 +81,8 @@ Rules for all parts:
 - No field is named after a runtime. The runtime is a value, and its own terms
   are translated where ES talks to it (section 8).
 - The record holds no secret, environment value, argument, payload text, log
-  text or result content. Of the output it holds lengths and digests.
+  text or result content. Of the output it holds lengths and digests. The kept
+  output itself can hold a secret that the run printed or wrote.
 - A later change may add a fact with another source, such as a name that the
   submitter gave the run, or a digest of what the service behind an egress lane
   logged about it. It is marked as that source's word in the same way.
@@ -225,10 +226,16 @@ For Nomad this means:
 - ES deletes no record itself. The owner trims closed records with ES stopped.
   An open record cannot be trimmed, and trimming a record deletes its kept
   output first.
-- How long ES keeps the result and the log is open (section 12). Until that is
-  decided ES deletes neither. Whatever the period is, ES deletes output only of
-  a closed record, and the record goes on saying what was kept and when it was
-  deleted.
+- ES keeps the result and the log of a run for 30 days after it stored the
+  final report, by its own clock, and then deletes both. The owner can set
+  another time. The record stays, and goes on saying what was kept and when it
+  was deleted.
+- Deleting a result includes the run's result files in the staging folder.
+  Today ES keeps every run's staging folder
+  ([lifecycle design](design.md), section 6), so the result would otherwise
+  stay on the disk.
+- ES deletes no output of an open record, and none that has no record, such as a
+  result that an older ES kept.
 - After the database is restored from a copy, records that were open in the copy
   are open again, and ES asks the runtime about them. A result that ES had
   already kept is still there with its own authenticated record, and the run
@@ -257,9 +264,9 @@ Each step is one change with its own tests:
 2. The opening and the handoff. Access is decided by the record.
 3. The pass, the final report and the kept result. `status` answers from a final
    report.
-4. The kept log. This step waits for the decision on how long output is kept.
-5. Deleting output after that time.
-6. A second runtime, on the interface between ES and a runtime.
+4. The kept log, and deleting output after its time. They come together, so that
+   ES never keeps a log without an end.
+5. A second runtime, on the interface between ES and a runtime.
 
 Steps 3 and 4 also need the size limits on results and logs. The schema of the
 installation database goes up by one format in step 2, and
@@ -269,10 +276,6 @@ nothing is implemented.
 
 ## 12. Open questions for the owner
 
-- How long ES keeps the result and the log of a finished run. Today ES never
-  deletes a result, and a log is gone when Nomad removes it. A kept log can
-  hold whatever the run printed, a secret included, and output takes disk space
-  on the host.
 - Whether the owner may read every run through ES, and not only the runs that
   they submitted. A page that shows all runs needs it.
 - The names that callers and the owner will see: the fields and values of the

@@ -51,7 +51,7 @@ var runRecordText = []string{
 	"Rules for all parts:",
 	"- Each fact is marked as ES's own or as the runtime's. ES copies what the runtime reports and measures nothing itself. A fact that the runtime does not report is left out, never guessed.",
 	"- No field is named after a runtime. The runtime is a value, and its own terms are translated where ES talks to it (section 8).",
-	"- The record holds no secret, environment value, argument, payload text, log text or result content. Of the output it holds lengths and digests.",
+	"- The record holds no secret, environment value, argument, payload text, log text or result content. Of the output it holds lengths and digests. The kept output itself can hold a secret that the run printed or wrote.",
 	"- A later change may add a fact with another source, such as a name that the submitter gave the run, or a digest of what the service behind an egress lane logged about it. It is marked as that source's word in the same way.",
 	"## 5. When ES writes it",
 	"### The opening",
@@ -103,7 +103,9 @@ var runRecordText = []string{
 	"## 9. Where it is kept, and for how long",
 	"- The record is part of ES's installation database ([configuration](../system_overview/configuration.md), ES, \"state\"), not a second store. Kept output is stored as files under `execution.results_root_dir`, which only root and the user ES runs as can read.",
 	"- ES deletes no record itself. The owner trims closed records with ES stopped. An open record cannot be trimmed, and trimming a record deletes its kept output first.",
-	"- How long ES keeps the result and the log is open (section 12). Until that is decided ES deletes neither. Whatever the period is, ES deletes output only of a closed record, and the record goes on saying what was kept and when it was deleted.",
+	"- ES keeps the result and the log of a run for 30 days after it stored the final report, by its own clock, and then deletes both. The owner can set another time. The record stays, and goes on saying what was kept and when it was deleted.",
+	"- Deleting a result includes the run's result files in the staging folder. Today ES keeps every run's staging folder ([lifecycle design](design.md), section 6), so the result would otherwise stay on the disk.",
+	"- ES deletes no output of an open record, and none that has no record, such as a result that an older ES kept.",
 	"- After the database is restored from a copy, records that were open in the copy are open again, and ES asks the runtime about them. A result that ES had already kept is still there with its own authenticated record, and the run record names it again. Runs that the copy does not know are runs without a record (section 7).",
 	"- When ES was stopped for longer than the runtime keeps a finished run, the report of a run that ended in between is lost. Its record is closed without a report.",
 	"## 10. What it does not bring",
@@ -117,12 +119,10 @@ var runRecordText = []string{
 	"1. The record of admission decisions, which this record names.",
 	"2. The opening and the handoff. Access is decided by the record.",
 	"3. The pass, the final report and the kept result. `status` answers from a final report.",
-	"4. The kept log. This step waits for the decision on how long output is kept.",
-	"5. Deleting output after that time.",
-	"6. A second runtime, on the interface between ES and a runtime.",
+	"4. The kept log, and deleting output after its time. They come together, so that ES never keeps a log without an end.",
+	"5. A second runtime, on the interface between ES and a runtime.",
 	"Steps 3 and 4 also need the size limits on results and logs. The schema of the installation database goes up by one format in step 2, and `run_record_docs_contract_test.go` fails when a table that it does not know joins that schema, so the code cannot land while this page still says that nothing is implemented.",
 	"## 12. Open questions for the owner",
-	"- How long ES keeps the result and the log of a finished run. Today ES never deletes a result, and a log is gone when Nomad removes it. A kept log can hold whatever the run printed, a secret included, and output takes disk space on the host.",
 	"- Whether the owner may read every run through ES, and not only the runs that they submitted. A page that shows all runs needs it.",
 	"- The names that callers and the owner will see: the fields and values of the record and of the answers in section 7, the setting for how long output is kept, and the commands that read and trim the record. This page describes them in words and fixes none. They are agreed before the code is written ([naming rules](../system_overview/naming.md), section 1).",
 }
@@ -167,7 +167,8 @@ const runRecordDecision = "- Run record (accepted direction, not implemented): E
 	"- It narrows the ban on a broad ES lifecycle store and does not lift it. The record never says that a run is waiting or running, holds no history of states and no list of attempts, and starts, retries, moves and stops nothing. The runtime stays the authority on a run that it holds. " +
 	"- ES reads it to answer about a run and to decide who may ask, never to admit or refuse a request or to answer a resent submit. " +
 	"- It is separate from the record of admission decisions (Workstream D decision record): that one says what ES decided about a request, this one where a run went and how it ended. " +
-	"- How long ES keeps a finished run's result and log, whether the owner may read every run through ES, and the names in the record and in the answers are open, and the owner decides them."
+	"- ES keeps a finished run's result and log for 30 days, a time that the owner can change, and then deletes them. The record stays. " +
+	"- Whether the owner may read every run through ES, and the names in the record and in the answers, are open, and the owner decides them."
 
 // TestRunRecordContractIsDocumented holds the page to its text, and the pages
 // that point to it to what they say about it.
