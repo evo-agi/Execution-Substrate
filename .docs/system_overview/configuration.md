@@ -502,6 +502,9 @@ turns into `operator/local`.
     bundle, external evaluator service, user-defined reason code,
     user-defined API message, request-supplied policy entry, CP-supplied policy
     input, or CGS `id.conf` reuse
+  - this policy compares exact text in one file, the package's top-level
+    `entrypoint`, and is not protection: a script that does the same with other
+    text, or from another file, passes
   - configured literals and matched content must not be exposed through API
     responses, the producer contract, logs, retained bundles, support bundles,
     docs examples other than harmless placeholder markers, or test output
