@@ -348,7 +348,7 @@ client_run_request() {
   local client_request_status_path
   local http_status=""
   local curl_exit=0
-  if ! client_request_status_path="$(mktemp "${TMPDIR:-/tmp}/client-run-request-status.XXXXXXXXXX" 2>/dev/null)"; then
+  if ! client_request_status_path="$(mktemp "${TMPDIR:-/tmp}/client-run-request-status.$$.XXXXXXXXXX" 2>/dev/null)"; then
     printf 'client_run_request: cannot create a temporary file in %s\n' "${TMPDIR:-/tmp}" >&2
     return 7
   fi
@@ -373,6 +373,10 @@ client_run_request() {
   fi
 
   printf -v "${status_var}" '%s' "${http_status}"
+}
+
+client_cleanup_request_status_files() {
+  rm -f "${TMPDIR:-/tmp}/client-run-request-status.$$".*
 }
 
 client_transport_failure_is_certificate_verify_failure() {

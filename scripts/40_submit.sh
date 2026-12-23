@@ -35,13 +35,16 @@ cleanup() {
   local category
   local next_step
 
-  # Bash resets the ignored disposition on entering its EXIT trap; clear the
-  # already-ignored trap so setting it again reinstalls SIG_IGN.
+  trap '' INT TERM HUP
+  # On macOS /bin/bash 3.2.57, trap '' PIPE here is a no-op when PIPE was
+  # already ignored before the signal; clear it first so setting it re-installs SIG_IGN.
   trap - PIPE; trap '' PIPE
+  client_cleanup_request_status_files
   if [[ "${SUBMIT_IN_FLIGHT}" == "true" ]]; then
     if [[ -n "${SUBMIT_RESPONSE:-}" ]]; then
       cp "${tmp_response}" "${SUBMIT_RESPONSE}" 2>/dev/null || true
     fi
+    rm -f "${tmp_response}" "${tmp_stderr}"
     category="$(client_category_readiness)"
     next_step="$(client_submit_ambiguity_next_step "${category}" "No answer to submit arrived, so ES may have started this run.")"
     client_print_failure_report "${PHASE}" "${category}" "interrupted before an answer to submit arrived" "${next_step}"
