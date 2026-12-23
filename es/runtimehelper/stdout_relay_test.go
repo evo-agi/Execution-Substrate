@@ -3,10 +3,12 @@ package runtimehelper
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -289,41 +291,135 @@ func TestSupervisorLeavesTheRecordAndWaitsForNomadsCopy(t *testing.T) {
 	}
 }
 
-// A supervisor that was killed can leave a half-written record. The next one
-// replaces it as a whole.
-func TestRecordTakesThePlaceOfWhatIsThere(t *testing.T) {
+// The record is always a file of its own, whatever has its name or the name it
+// has while it is being written. A supervisor that was killed can leave either.
+func TestRecordIsANewFile(t *testing.T) {
+	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
+	other := strings.Repeat("another file, longer than a record\n", 100)
+	for _, name := range []string{"stdout-record.json", "stdout-record.json.tmp"} {
+		for kind, put := range otherFileKinds {
+			t.Run(kind+" at "+name, func(t *testing.T) {
+				_, platformDir := newPostWorkloadNormalizationFixture(t, "run-0123456789abcdef")
+				otherPath := filepath.Join(filepath.Dir(platformDir), "other")
+				if err := os.WriteFile(otherPath, []byte(other), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := put(otherPath, filepath.Join(platformDir, name)); err != nil {
+					t.Fatal(err)
+				}
+
+				want := stdoutRecordOf([]byte("one\n"))
+				if err := writeStdoutRecord(platformDir, want); err != nil {
+					t.Fatal(err)
+				}
+				requireFile(t, otherPath, other, 0o600)
+				recordPath := filepath.Join(platformDir, "stdout-record.json")
+				content, err := json.Marshal(want)
+				if err != nil {
+					t.Fatal(err)
+				}
+				requireFile(t, recordPath, string(content)+"\n", 0o640)
+				if _, err := os.Lstat(recordPath + ".tmp"); !os.IsNotExist(err) {
+					t.Errorf("the temporary file is still there (%v)", err)
+				}
+			})
+		}
+	}
+}
+
+func TestNoRecordWhenItsTemporaryNameCannotBeFreed(t *testing.T) {
 	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
 	_, platformDir := newPostWorkloadNormalizationFixture(t, "run-0123456789abcdef")
 	recordPath := filepath.Join(platformDir, "stdout-record.json")
-	earlier := filepath.Join(platformDir, "earlier")
-	for _, path := range []string{earlier, recordPath + ".tmp"} {
-		if err := os.WriteFile(path, bytes.Repeat([]byte("half"), 1000), 0o600); err != nil {
+	if err := os.MkdirAll(filepath.Join(recordPath+".tmp", "folder"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeStdoutRecord(platformDir, stdoutRecordOf([]byte("one\n"))); !errors.Is(err, syscall.ENOTEMPTY) {
+		t.Fatalf("err = %v, want %v", err, syscall.ENOTEMPTY)
+	}
+	if _, err := os.Lstat(recordPath); !os.IsNotExist(err) {
+		t.Fatalf("there is a record (%v)", err)
+	}
+}
+
+func TestWriteNewFileFailsWhenTheNameIsTaken(t *testing.T) {
+	for kind, put := range otherFileKinds {
+		t.Run(kind, func(t *testing.T) {
+			folder := t.TempDir()
+			otherPath, path := filepath.Join(folder, "other"), filepath.Join(folder, "new")
+			if err := os.WriteFile(otherPath, []byte("other"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := put(otherPath, path); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeNewFile(path, []byte("new"), 0o640, os.Getuid(), os.Getgid()); !errors.Is(err, os.ErrExist) {
+				t.Fatalf("err = %v, want that the name is taken", err)
+			}
+			requireFile(t, otherPath, "other", 0o600)
+		})
+	}
+}
+
+func TestWriteNewFileGivesTheModeWhateverTheUmask(t *testing.T) {
+	defer syscall.Umask(syscall.Umask(0o077))
+	path := filepath.Join(t.TempDir(), "new")
+	if err := writeNewFile(path, []byte("new"), 0o640, os.Getuid(), os.Getgid()); err != nil {
+		t.Fatal(err)
+	}
+	requireFile(t, path, "new", 0o640)
+}
+
+func TestWriteNewFileFailsWhenItCannotFinishTheFile(t *testing.T) {
+	t.Run("no room", func(t *testing.T) {
+		signal.Ignore(syscall.SIGXFSZ)
+		defer signal.Reset(syscall.SIGXFSZ)
+		var limit syscall.Rlimit
+		if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := os.Link(earlier, recordPath); err != nil {
-		t.Fatal(err)
-	}
+		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: 2, Max: limit.Max}); err != nil {
+			t.Fatal(err)
+		}
+		err := writeNewFile(filepath.Join(t.TempDir(), "new"), []byte("new"), 0o640, os.Getuid(), os.Getgid())
+		if restoreErr := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); restoreErr != nil {
+			t.Fatal(restoreErr)
+		}
+		if !errors.Is(err, syscall.EFBIG) {
+			t.Fatalf("err = %v, want %v", err, syscall.EFBIG)
+		}
+	})
+	t.Run("an owner it cannot give", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root can give a file to anyone")
+		}
+		err := writeNewFile(filepath.Join(t.TempDir(), "new"), []byte("new"), 0o640, 0, 0)
+		if !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("err = %v, want %v", err, os.ErrPermission)
+		}
+	})
+}
 
-	want := stdoutRecordOf([]byte("one\n"))
-	if err := writeStdoutRecord(platformDir, want); err != nil {
-		t.Fatal(err)
-	}
-	content, err := os.ReadFile(recordPath)
+// otherFileKinds are the ways in which a name can be taken by the file other.
+var otherFileKinds = map[string]func(other string, path string) error{
+	"a symbolic link": os.Symlink,
+	"a hard link":     os.Link,
+	"a file": func(_ string, path string) error {
+		return os.WriteFile(path, []byte("half"), 0o600)
+	},
+}
+
+func requireFile(t *testing.T, path string, content string, mode os.FileMode) {
+	t.Helper()
+	info, err := os.Lstat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if record, err := runlog.ParseRecord(content, "run-0123456789abcdef", "allocation-1"); err != nil || record != want {
-		t.Errorf("record %s (%v)", content, err)
+	if info.Mode() != mode {
+		t.Errorf("%s has the mode %v, want %v", path, info.Mode(), mode)
 	}
-	if info, err := os.Lstat(recordPath); err != nil || info.Mode() != 0o640 {
-		t.Errorf("record mode %v (%v), want 0640", info.Mode(), err)
-	}
-	if info, err := os.Lstat(earlier); err != nil || info.Size() != 4000 {
-		t.Errorf("the earlier record was written over: %d bytes (%v)", info.Size(), err)
-	}
-	if _, err := os.Lstat(recordPath + ".tmp"); !os.IsNotExist(err) {
-		t.Errorf("the temporary file is still there (%v)", err)
+	if got, err := os.ReadFile(path); err != nil || string(got) != content {
+		t.Errorf("%s holds %q (%v), want %q", path, got, err, content)
 	}
 }
 
