@@ -481,18 +481,21 @@ Purpose:
 - Re-derive policy ownership across EGS and the other services.
 - Decide what belongs to trust publication, what belongs to authorization, and what belongs nowhere in the long-term architecture.
 - Reassess the remaining policy/trust ownership seams.
+- Give ES an admission policy the owner sets: rules in Cedar that the owner signs and ES evaluates itself, and an ES-owned record of each admit and each refusal. None of it is implemented; its conditions, and what stays excluded, are in the Workstream D decision record.
 
 Target files and packages:
 
 - `egs/api/`
 - `egs/contract/`
 - `egs/sign/`
+- `es/admission/`, for ES's own admission policy
 
 Success condition:
 
 - Policy publication and authorization ownership are explicit.
 - EGS no longer carries accidental compatibility behavior without documented ownership.
 - ES can consume policy and authorization outputs through designed contracts rather than through legacy compatibility DTOs.
+- ES admits a run only under rules the owner signed, and keeps a record of each admission decision.
 
 Dependencies:
 
